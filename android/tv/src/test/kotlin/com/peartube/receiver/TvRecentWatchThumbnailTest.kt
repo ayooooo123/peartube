@@ -28,7 +28,9 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import java.io.File
+import java.net.HttpURLConnection
 import java.net.ServerSocket
+import java.net.URL
 import java.nio.file.Files
 import java.util.Base64
 import java.util.concurrent.CopyOnWriteArrayList
@@ -45,6 +47,7 @@ class TvRecentWatchThumbnailTest {
     fun tearDown() {
         ExternalDiscoveryApi.clearnetRequestHook = null
         ExternalImageCache.diskReadHook = null
+        ExternalImageCache.connectionFactoryForTesting = null
         ExternalImageCache.clearNegativeCache()
         ExternalDiscoveryApi.configureLocalMeta(apiBaseUrl = null, failClosed = false)
     }
@@ -144,6 +147,156 @@ class TvRecentWatchThumbnailTest {
                 stop()
             }
         } finally {
+            ExternalImageCache.setDiskDirectoryForTesting(prevDir)
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun relativeSavedWatchRecordRecoversPreUpgradeRawDiskBitmapAcrossIpcRebase() = runBlocking {
+        val tempDir = Files.createTempDirectory("pt-tv-relative-legacy-test").toFile()
+        val prevDir = ExternalImageCache.diskDirectory()
+        val token = "99887766554433221100"
+        val oldOrigin = "http://127.0.0.1:43125"
+        val relativeThumbPath = "/v1/discover/thumb/$token"
+        val oldRawUrl = "$oldOrigin$relativeThumbPath"
+        // Real TvModel.kt records watch.thumbnail verbatim as a relative `/v1/discover/thumb/<token>` path.
+        val relativeItem = TvRecentWatchItem(
+            id = "ext:https://rumble.com/v99887-relative.html",
+            kind = "external_video",
+            title = "Relative Path Demo",
+            mediaType = "video",
+            externalUrl = "https://rumble.com/v99887-relative.html",
+            source = "rumble",
+            thumbnailUrl = relativeThumbPath,
+        )
+        try {
+            ExternalImageCache.setDiskDirectoryForTesting(tempDir)
+            // Simulate previous run recording its loopback origin + writing raw-URL disk cache file.
+            ExternalDiscoveryApi.configureLocalMeta(apiBaseUrl = oldOrigin, failClosed = false)
+            File(tempDir, "${ExternalImageCache.sha256Hex(oldRawUrl)}.img").writeBytes(samplePngBytes)
+
+            // Simulate app restart & upgrade onto http://peartube.ipc in fail-closed mode.
+            ExternalImageCache.setDiskDirectoryForTesting(tempDir)
+            ExternalDiscoveryApi.configureLocalMeta(apiBaseUrl = "http://peartube.ipc", failClosed = true)
+
+            val (primary, fallback) = TvImageCache.resolveRecentWatchImageUrls(
+                item = relativeItem,
+                apiUrl = "http://peartube.ipc",
+                failClosed = true,
+            )
+            val legacyUrls = TvImageCache.legacyLoopbackUrlsFor(relativeItem)
+            assertEquals("http://peartube.ipc$relativeThumbPath", primary)
+            assertEquals("", fallback)
+            assertTrue("Expected persisted pre-upgrade origin expansion in $legacyUrls", legacyUrls.contains(oldRawUrl))
+
+            val (_, received, stop) = startMockHrpcBridge(supportsTitleArt = false) {
+                ArtGetRes(false, "", "", ByteArray(0))
+            }
+            try {
+                val loaded = ExternalImageCache.load(
+                    rawUrl = primary,
+                    maxWidthPx = TvImageCache.THUMB_16_9_MAX_W,
+                    maxHeightPx = TvImageCache.THUMB_16_9_MAX_H,
+                    opaque = false,
+                    legacyCacheUrls = legacyUrls,
+                )
+                assertNotNull("Relative watch record must recover pre-upgrade raw-origin disk bitmap", loaded)
+                assertEquals(1, loaded?.width)
+                assertEquals(1, loaded?.height)
+                assertEquals("Disk recovery must not call engine artGet", emptyList<ArtGetReq>(), received.toList())
+                assertTrue("Canonical file must be migrated on disk", ExternalImageCache.diskFileFor(primary)?.isFile == true)
+            } finally {
+                stop()
+            }
+        } finally {
+            ExternalImageCache.setDiskDirectoryForTesting(prevDir)
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun coldStartFallbackHitDoesNotSuppressAutomaticPrimaryRetryOnBridgeAttach() = runBlocking {
+        val tempDir = Files.createTempDirectory("pt-tv-fallback-retry-test").toFile()
+        val prevDir = ExternalImageCache.diskDirectory()
+        val token = "aabbccddeeff00112233"
+        val ipcUrl = "http://peartube.ipc/v1/discover/thumb/$token"
+        val ytFallbackUrl = "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg"
+        val server = ServerSocket(0)
+        val serverThread = Thread {
+            while (!server.isClosed) {
+                try {
+                    server.accept().use { sock ->
+                        val reader = sock.getInputStream().bufferedReader()
+                        while (true) {
+                            val line = reader.readLine() ?: break
+                            if (line.isEmpty()) break
+                        }
+                        val out = sock.getOutputStream()
+                        val header = "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: ${samplePngBytes.size}\r\n\r\n"
+                        out.write(header.toByteArray(Charsets.US_ASCII))
+                        out.write(samplePngBytes)
+                        out.flush()
+                    }
+                } catch (_: Exception) {
+                    break
+                }
+            }
+        }.apply { isDaemon = true; start() }
+
+        try {
+            ExternalImageCache.setDiskDirectoryForTesting(tempDir)
+            ExternalDiscoveryApi.configureLocalMeta(apiBaseUrl = "http://peartube.ipc", failClosed = false)
+            ExternalImageCache.connectionFactoryForTesting = { _ ->
+                URL("http://127.0.0.1:${server.localPort}/yt.png").openConnection() as HttpURLConnection
+            }
+            assertNull("Precondition: no active binary bridge", ActiveEngineBridge.current())
+
+            val fallbackDelivered = CompletableDeferred<ImageBitmap>()
+            val primaryUpgraded = CompletableDeferred<ImageBitmap>()
+            var emissionCount = 0
+
+            val job = launch(Dispatchers.IO) {
+                TvImageCache.loadImageResolvingBridgeAttach(
+                    primaryUrl = ipcUrl,
+                    fallbackUrl = ytFallbackUrl,
+                    maxWidthPx = TvImageCache.THUMB_16_9_MAX_W,
+                    maxHeightPx = TvImageCache.THUMB_16_9_MAX_H,
+                    opaque = false,
+                ) { bmp ->
+                    emissionCount++
+                    if (emissionCount == 1 && bmp != null && !fallbackDelivered.isCompleted) {
+                        fallbackDelivered.complete(bmp)
+                    } else if (emissionCount >= 2 && bmp != null && !primaryUpgraded.isCompleted) {
+                        primaryUpgraded.complete(bmp)
+                    }
+                }
+            }
+
+            // Cold start immediately delivers the clearnet fallback (no blank flash)...
+            val firstBmp = withTimeout(5_000L) { fallbackDelivered.await() }
+            assertEquals(1, firstBmp.width)
+
+            // ...and attaching the HRPC bridge MUST still retry primaryUrl over HRPC!
+            val (_, received, stop) = startMockHrpcBridge(supportsTitleArt = false) { req ->
+                if (req == ArtGetReq("discover-thumb", token, "")) {
+                    ArtGetRes(true, "image/png", "", samplePngBytes)
+                } else {
+                    ArtGetRes(false, "", "", ByteArray(0))
+                }
+            }
+            try {
+                val upgradedBmp = withTimeout(5_000L) { primaryUpgraded.await() }
+                job.join()
+                assertEquals(1, upgradedBmp.width)
+                assertEquals(listOf(ArtGetReq("discover-thumb", token, "")), received.toList())
+            } finally {
+                stop()
+            }
+        } finally {
+            ExternalImageCache.connectionFactoryForTesting = null
+            runCatching { server.close() }
+            serverThread.join(1_000)
             ExternalImageCache.setDiskDirectoryForTesting(prevDir)
             tempDir.deleteRecursively()
         }

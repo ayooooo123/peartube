@@ -183,16 +183,35 @@ object TvImageCache {
     /**
      * Pre-rebase loopback URLs persisted on [item] so [ExternalImageCache] can recover and migrate
      * pre-upgrade raw-origin disk cache files after rebasing onto `http://peartube.ipc` or a new port.
+     * Handles both absolute loopback URLs and relative `/v1/...` watch paths returned by the engine.
      */
-    fun legacyLoopbackUrlsFor(item: TvRecentWatchItem): List<String> =
-        listOf(item.thumbnailUrl.trim(), item.backdropUrl.trim())
-            .filter { it.isNotEmpty() && ExternalImageCache.isLoopbackUrl(it) }
-            .distinct()
+    fun legacyLoopbackUrlsFor(
+        item: TvRecentWatchItem,
+        legacyOrigins: List<String> = ExternalImageCache.knownLegacyLoopbackOrigins(),
+    ): List<String> {
+        val out = LinkedHashSet<String>()
+        for (raw in listOf(item.thumbnailUrl.trim(), item.backdropUrl.trim())) {
+            if (raw.isEmpty()) continue
+            when {
+                ExternalImageCache.isLoopbackUrl(raw) -> out.add(raw)
+                raw.startsWith("/") -> {
+                    for (origin in legacyOrigins) {
+                        val base = origin.trim().trimEnd('/')
+                        if (base.isNotEmpty() && ExternalImageCache.isLoopbackUrl(base)) {
+                            out.add("$base$raw")
+                        }
+                    }
+                }
+            }
+        }
+        return out.toList()
+    }
 
     /**
      * Loads [primaryUrl] (falling back to [fallbackUrl] on miss), and when a virtual `peartube.ipc`
-     * artwork load misses before [ActiveEngineBridge] attaches, waits on [ActiveEngineBridge.epoch]
-     * and automatically retries once a binary HRPC bridge attaches.
+     * artwork load runs before [ActiveEngineBridge] attaches, waits on [ActiveEngineBridge.epoch]
+     * and automatically retries once a binary HRPC bridge attaches — even if a cold-start fallback
+     * or clearnet stand-in was shown in the meantime.
      */
     internal suspend fun loadImageResolvingBridgeAttach(
         primaryUrl: String,
@@ -216,31 +235,42 @@ object TvImageCache {
             )
         }
 
-        suspend fun attempt(): ImageBitmap? {
-            val primaryLoaded = fetchUrl(primaryUrl)
-            if (primaryLoaded != null) return primaryLoaded
-            return if (fallbackUrl.isNotBlank() && fallbackUrl != primaryUrl) {
-                fetchUrl(fallbackUrl)
-            } else {
-                null
-            }
-        }
-
         val epochBefore = ActiveEngineBridge.epoch.value
-        val initial = attempt()
+        val bridgeReadyBefore = ActiveEngineBridge.current()?.isBinaryRpc == true
+        val primaryLoaded = fetchUrl(primaryUrl)
+        val initial = primaryLoaded ?: if (fallbackUrl.isNotBlank() && fallbackUrl != primaryUrl) {
+            fetchUrl(fallbackUrl)
+        } else {
+            null
+        }
         onResult(initial)
-        if (initial != null) return
-        val needsIpcBridge = ExternalImageCache.isVirtualIpcUrl(primaryUrl) ||
-            ExternalImageCache.isVirtualIpcUrl(fallbackUrl)
-        if (!needsIpcBridge) return
+
+        val primaryIsIpc = ExternalImageCache.isVirtualIpcUrl(primaryUrl)
+        val fallbackIsIpc = ExternalImageCache.isVirtualIpcUrl(fallbackUrl)
+        // Clearnet stand-ins stay out of ExternalImageCache's memory cache, whereas genuine local/disk/P2P
+        // hits are cached under primaryUrl. Only skip retry when primaryUrl already resolved locally.
+        val primaryResolvedLocally = primaryLoaded != null &&
+            (!primaryIsIpc || ExternalImageCache.get(primaryUrl, maxWidthPx, maxHeightPx) != null)
+        val shouldRetryPrimary = primaryIsIpc && !bridgeReadyBefore && !primaryResolvedLocally
+        val shouldRetryFallback = initial == null && fallbackIsIpc && !bridgeReadyBefore
+        if (!shouldRetryPrimary && !shouldRetryFallback) return
+
         if (ActiveEngineBridge.current()?.isBinaryRpc != true) {
             ActiveEngineBridge.epoch.first { ActiveEngineBridge.current()?.isBinaryRpc == true }
         } else if (ActiveEngineBridge.epoch.value == epochBefore) {
             return
         }
-        val retried = attempt()
-        if (retried != null) {
-            onResult(retried)
+
+        val retriedPrimary = if (shouldRetryPrimary) fetchUrl(primaryUrl) else null
+        if (retriedPrimary != null) {
+            onResult(retriedPrimary)
+            return
+        }
+        if (initial == null && fallbackUrl.isNotBlank() && fallbackUrl != primaryUrl) {
+            val retriedFallback = fetchUrl(fallbackUrl)
+            if (retriedFallback != null) {
+                onResult(retriedFallback)
+            }
         }
     }
 

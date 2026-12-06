@@ -1295,6 +1295,7 @@ fun resolveLoopbackThumbUrl(apiUrl: String?, rawPath: String): String? {
     }
     if (path.startsWith("http://127.0.0.1:", ignoreCase = true) ||
         path.startsWith("http://localhost:", ignoreCase = true) ||
+        path.startsWith("http://[::1]:", ignoreCase = true) ||
         path.startsWith("http://peartube.ipc/", ignoreCase = true)
     ) {
         val base = apiUrl?.trim()?.trimEnd('/')

@@ -543,7 +543,7 @@ private fun TvRecentWatchCard(
     ) {
         TvImageCache.resolveRecentWatchImageUrls(item, apiUrl, failClosed)
     }
-    val legacyCacheUrls = remember(item.thumbnailUrl, item.backdropUrl) {
+    val legacyCacheUrls = remember(item.thumbnailUrl, item.backdropUrl, apiUrl) {
         TvImageCache.legacyLoopbackUrlsFor(item)
     }
     val badgeText = item.remainingMs?.let { "${TvClockLogic.formatDurationShort(it)} left" }
@@ -1317,7 +1317,7 @@ private fun TvLibraryScreen(
         runCatching { initialLibraryFocus.requestFocus() }
     }
 
-    val historyLegacyCacheUrls = remember(filter, effectiveHistoryBackdropItem) {
+    val historyLegacyCacheUrls = remember(filter, effectiveHistoryBackdropItem, apiUrl) {
         if (filter == TvLibraryFilter.History && effectiveHistoryBackdropItem != null) {
             TvImageCache.legacyLoopbackUrlsFor(effectiveHistoryBackdropItem)
         } else {
@@ -2172,7 +2172,7 @@ private fun TvWatchHistoryScreen(
         runCatching { firstFocus.requestFocus() }
     }
 
-    val activeLegacyCacheUrls = remember(activeItem) {
+    val activeLegacyCacheUrls = remember(activeItem, apiUrl) {
         activeItem?.let(TvImageCache::legacyLoopbackUrlsFor) ?: emptyList()
     }
     val settledBackdrop = rememberDebouncedBackdrop(

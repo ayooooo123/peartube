@@ -7800,10 +7800,14 @@ class AppModel(private val app: Application) {
         metaBusy.value = true
         metaError.value = null
         metaMessage.value = null
+        if (on) {
+            ExternalImageCache.updateFailClosedPolicy(true)
+        }
         scope.launch {
             runCatching { loopbackApi.setMetaToggles(p2pOnlyMetadata = on) }
                 .onSuccess { updated ->
                     _metaSourcesState.value = updated
+                    syncLocalMetaConfig()
                     persistMetaSettings(updated)
                     metaBusy.value = false
                     metaMessage.value = if (updated.p2pOnlyMetadata) {
@@ -7813,13 +7817,13 @@ class AppModel(private val app: Application) {
                     }
                     cinemaDiscoverCache.clear()
                     resetCatalogShelvesForPrivacy()
-                    syncLocalMetaConfig()
                     if (!catalogShelvesBlockedByPrivacy()) {
                         refreshHomeCatalogShelves(force = true)
                         refreshBecauseYouWatchedShelves(force = true)
                     }
                 }
                 .onFailure { err ->
+                    syncLocalMetaConfig()
                     metaBusy.value = false
                     metaError.value = err.message ?: "Could not update P2P-only metadata setting."
                 }
@@ -9619,8 +9623,9 @@ class AppModel(private val app: Application) {
             relayThrough = prefs.relayThrough,
             bootstrap = prefs.bootstrap,
         )
-        runCatching { saveSettingsToDisk(next) }
         settings.value = next
+        syncLocalMetaConfig()
+        runCatching { saveSettingsToDisk(next) }
         if (!vaultStatus.value.configured) {
             starts.trySend(next)
         } else if (!unlockVaultKey.isNullOrBlank()) {

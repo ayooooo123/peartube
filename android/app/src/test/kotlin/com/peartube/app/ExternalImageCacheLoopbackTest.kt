@@ -9,6 +9,8 @@ import com.peartube.shared.CompactEncoder
 import com.peartube.shared.EngineBridge
 import com.peartube.shared.EngineTransport
 import com.peartube.shared.PearTubeIpcCommands
+import com.peartube.shared.isP2PMediaTarget
+import com.peartube.shared.parseIpcArtUrl
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -411,5 +413,165 @@ class ExternalImageCacheLoopbackTest {
         assertEquals("tt0133093", extractImdbId("tt0133093:1:2"))
         assertEquals("tt0133093", extractImdbId("TT0133093"))
         assertNull(extractImdbId("tt0133093/../../evil"))
+
+        // Bracketed IPv6 loopback URLs must be classified identically to 127.0.0.1 / localhost.
+        val ipv6Thumb = "http://[::1]:8174/v1/discover/thumb/0123456789abcdef0123"
+        assertEquals(ArtGetReq("discover-thumb", "0123456789abcdef0123", ""), parseIpcArtUrl(ipv6Thumb))
+        assertTrue(isP2PMediaTarget("imdb:tt0133093", "http://[::1]:49343/?key=aaa"))
+        assertEquals(ipv6Thumb, resolveLoopbackThumbUrl("http://[::1]:8174", ipv6Thumb))
+        assertTrue(ExternalImageCache.isClearnetProxiedLocalArt(ipv6Thumb))
+    }
+
+    @Test
+    fun inFlightEngineProxyDiscoverThumbIsDiscardedAndNotCachedWhenFailClosedTogglesOn() = runBlocking {
+        val tempDir = Files.createTempDirectory("pt-inflight-proxy-test").toFile()
+        val prevDir = ExternalImageCache.diskDirectory()
+        val token = "11223344556677889900"
+        val ipcUrl = "http://peartube.ipc/v1/discover/thumb/$token"
+        val started = CountDownLatch(1)
+        val allowReply = CountDownLatch(1)
+        try {
+            ExternalImageCache.setDiskDirectoryForTesting(tempDir)
+            ExternalDiscoveryApi.configureLocalMeta(apiBaseUrl = "http://peartube.ipc", failClosed = false)
+            val (_, _, stop) = startMockHrpcBridge(supportsTitleArt = false) {
+                started.countDown()
+                allowReply.await(5, TimeUnit.SECONDS)
+                ArtGetRes(true, "image/png", "", samplePngBytes)
+            }
+            try {
+                val deferred = async(Dispatchers.IO) { ExternalImageCache.loadBitmap(ipcUrl) }
+                assertTrue("Engine artGet must be in flight before toggle", started.await(5, TimeUnit.SECONDS))
+                ExternalDiscoveryApi.configureLocalMeta(apiBaseUrl = "http://peartube.ipc", failClosed = true)
+                allowReply.countDown()
+                val res = deferred.await()
+                assertNull("In-flight proxied discover-thumb must be discarded after fail-closed toggles on", res)
+                assertFalse(
+                    "In-flight proxied discover-thumb bytes must not be written to disk after fail-closed toggles on",
+                    ExternalImageCache.diskFileFor(ipcUrl)?.exists() == true,
+                )
+            } finally {
+                allowReply.countDown()
+                stop()
+            }
+        } finally {
+            ExternalImageCache.setDiskDirectoryForTesting(prevDir)
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun coldStartFallbackFailureDoesNotPoisonNegativeCacheForVirtualIpcUrl() = runBlocking {
+        val hash = "8".repeat(64)
+        val url = "http://peartube.ipc/v1/poster/tt0133093?hash=$hash"
+        val server = ServerSocket(0)
+        val acceptThread = Thread {
+            while (!server.isClosed) {
+                try {
+                    server.accept().use { sock ->
+                        val reader = sock.getInputStream().bufferedReader()
+                        while (true) {
+                            val line = reader.readLine() ?: break
+                            if (line.isEmpty()) break
+                        }
+                        val out = sock.getOutputStream()
+                        out.write("HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n".toByteArray(Charsets.US_ASCII))
+                        out.flush()
+                    }
+                } catch (_: Exception) {
+                    break
+                }
+            }
+        }.apply { isDaemon = true; start() }
+
+        try {
+            ExternalDiscoveryApi.configureLocalMeta(apiBaseUrl = "http://peartube.ipc", failClosed = false)
+            ExternalImageCache.connectionFactoryForTesting = { _ ->
+                URL("http://127.0.0.1:${server.localPort}/fail").openConnection() as HttpURLConnection
+            }
+            assertNull("Precondition: no active binary bridge", ActiveEngineBridge.current())
+
+            // Cold-start fallback returns 500 while bridge is not attached; must NOT poison failedUrls[url].
+            assertNull(ExternalImageCache.loadBitmap(url))
+
+            // Without clearing negative cache, attaching the bridge must immediately query P2P artGet.
+            val (_, received, stop) = startMockHrpcBridge(supportsTitleArt = false) {
+                ArtGetRes(false, "", "", ByteArray(0))
+            }
+            try {
+                ExternalImageCache.loadBitmap(url)
+                assertEquals(listOf(ArtGetReq("p2p", hash, "")), received.toList())
+            } finally {
+                stop()
+            }
+        } finally {
+            ExternalImageCache.connectionFactoryForTesting = null
+            runCatching { server.close() }
+            acceptThread.join(1_000)
+        }
+    }
+
+    @Test
+    fun configureLocalMetaPreservesP2pArtHashesAcrossOriginAndPrivacyTransitions() = runBlocking {
+        val posterHash = "d".repeat(64)
+        val backdropHash = "e".repeat(64)
+        val body = """{"id":"imdb:tt0133093","kind":"movie","title":"The Matrix","posterHash":"$posterHash","backdropHash":"$backdropHash","posterUrl":"/v1/art/$posterHash","backdropUrl":"/v1/art/$backdropHash"}"""
+        val server = ServerSocket(0)
+        val serverThread = Thread {
+            while (!server.isClosed) {
+                try {
+                    server.accept().use { sock ->
+                        val reader = sock.getInputStream().bufferedReader()
+                        while (true) {
+                            val line = reader.readLine() ?: break
+                            if (line.isEmpty()) break
+                        }
+                        val out = sock.getOutputStream()
+                        val resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.toByteArray().size}\r\n\r\n$body"
+                        out.write(resp.toByteArray(Charsets.UTF_8))
+                        out.flush()
+                    }
+                } catch (_: Exception) {
+                    break
+                }
+            }
+        }.apply { isDaemon = true; start() }
+
+        try {
+            val oldOrigin = "http://127.0.0.1:${server.localPort}"
+            ExternalDiscoveryApi.configureLocalMeta(apiBaseUrl = oldOrigin, failClosed = false)
+            assertEquals("$oldOrigin/v1/poster/tt0133093?hash=$posterHash", ExternalDiscoveryApi.resolveImdbPosterUrl("tt0133093"))
+
+            // Transition origin AND turn on fail-closed privacy: P2P ?hash= entries must survive rebased.
+            ExternalDiscoveryApi.configureLocalMeta(apiBaseUrl = "http://peartube.ipc", failClosed = true)
+            assertEquals(
+                "http://peartube.ipc/v1/poster/tt0133093?hash=$posterHash",
+                ExternalDiscoveryApi.cachedImdbPosterUrl("tt0133093"),
+            )
+            assertEquals(
+                "http://peartube.ipc/v1/backdrop/tt0133093?hash=$backdropHash",
+                ExternalDiscoveryApi.cachedImdbBackdropUrl("tt0133093"),
+            )
+
+            // Even a hashless /v1/poster/<tt> load on pinned Rust in private mode recovers the preserved hash.
+            val clearnetCalls = Collections.synchronizedList(mutableListOf<String>())
+            ExternalDiscoveryApi.clearnetRequestHook = { clearnetCalls.add(it) }
+            val (_, received, stop) = startMockHrpcBridge(supportsTitleArt = false) { req ->
+                if (req == ArtGetReq("p2p", posterHash, "")) {
+                    ArtGetRes(true, "image/png", "\"$posterHash\"", samplePngBytes)
+                } else {
+                    ArtGetRes(false, "", "", ByteArray(0))
+                }
+            }
+            try {
+                ExternalImageCache.loadBitmap("http://peartube.ipc/v1/poster/tt0133093")
+                assertEquals(listOf(ArtGetReq("p2p", posterHash, "")), received.toList())
+                assertEquals(emptyList<String>(), clearnetCalls.toList())
+            } finally {
+                stop()
+            }
+        } finally {
+            runCatching { server.close() }
+            serverThread.join(1_000)
+        }
     }
 }

@@ -283,7 +283,7 @@ fun isP2PMediaTarget(
         return false
     }
     if (stream.startsWith("/v1/blob")) return true
-    val host = runCatching { URI(stream).host?.lowercase() }.getOrNull() ?: return false
+    val host = runCatching { URI(stream).host?.lowercase()?.removeSurrounding("[", "]") }.getOrNull() ?: return false
     return host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "peartube.ipc"
 }
 
@@ -304,7 +304,7 @@ fun parseIpcArtUrl(rawUrl: String): ArtGetReq? {
         trimmed.substringBefore('?')
     } else {
         val uri = runCatching { URI(trimmed) }.getOrNull() ?: return null
-        val host = uri.host?.lowercase().orEmpty()
+        val host = uri.host?.lowercase().orEmpty().removeSurrounding("[", "]")
         if (host != "127.0.0.1" && host != "localhost" && host != "::1" && host != "peartube.ipc") {
             return null
         }

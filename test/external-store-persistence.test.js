@@ -14,6 +14,7 @@ import { join } from 'node:path'
 import test from 'node:test'
 import { createExternalStreaming } from '../src/external/manager.js'
 import { createExternalStore } from '../src/external/store.js'
+import { recoverExternalLegacyDirs, rememberLegacyDirs } from '../worklet/helpers.js'
 
 test('createExternalStore migrates external-providers.json from legacy storage dir to stable dir on open', (t) => {
   const root = mkdtempSync(join(tmpdir(), 'peartube-ext-migrate-'))
@@ -330,4 +331,310 @@ test('real save/export/import round-trip syncs explicit last-provider removal an
   assert.equal(bReopened.get().debrid.length, 1)
   assert.equal(bReopened.get().debrid[0].apiKey, 'tb-restored-789')
   assert.equal(bReopened.get().debridCleared, false)
+})
+
+test('importing newer never-configured peer preserves local deletion markers against USB resurrection', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'peartube-ext-clear-retain-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+
+  const dirA = join(root, 'device-a')
+  const dirFresh = join(root, 'device-fresh')
+  const usbDir = join(root, 'usb-peer-seed')
+  mkdirSync(dirA, { recursive: true })
+  mkdirSync(dirFresh, { recursive: true })
+  mkdirSync(usbDir, { recursive: true })
+
+  // Old USB drive still holds the deleted TorBox + indexer keys.
+  createExternalStore(usbDir).update({
+    debrid: [{ id: 'tb-1', type: 'torbox', name: 'TorBox', apiKey: 'tb-old-usb-key' }],
+    indexers: [
+      {
+        id: 'ix-1',
+        type: 'torznab',
+        name: 'Indexer',
+        url: 'https://indexer.example/api',
+        apiKey: 'ix-old-usb-key'
+      }
+    ],
+    updatedAt: 1_000
+  })
+
+  // Device A had providers, then explicitly deleted both lists.
+  const storeA = createExternalStore(dirA)
+  storeA.update({
+    debrid: [{ id: 'tb-1', type: 'torbox', name: 'TorBox', apiKey: 'tb-old-usb-key' }],
+    indexers: [
+      {
+        id: 'ix-1',
+        type: 'torznab',
+        name: 'Indexer',
+        url: 'https://indexer.example/api',
+        apiKey: 'ix-old-usb-key'
+      }
+    ],
+    updatedAt: 2_000
+  })
+  storeA.update({ debrid: [], indexers: [], updatedAt: 3_000 })
+  assert.equal(storeA.get().debridCleared, true)
+  assert.equal(storeA.get().indexersCleared, true)
+
+  // Never-configured Device Fresh saves a newer ranking preference and exports normally (clear flags false).
+  const storeFresh = createExternalStore(dirFresh)
+  storeFresh.update({ ranking: { maxResolution: '1080p', preferHdr: false }, updatedAt: 5_000 })
+  const freshExport = storeFresh.exportForSync()
+  assert.equal(freshExport.debridCleared, false)
+  assert.equal(freshExport.indexersCleared, false)
+
+  // Device A imports Fresh's newer export: ranking updates, but local deletion markers MUST be retained.
+  assert.equal(storeA.importFromSync(freshExport), true)
+  assert.equal(storeA.get().ranking.maxResolution, '1080p')
+  assert.equal(storeA.get().debridCleared, true)
+  assert.equal(storeA.get().indexersCleared, true)
+
+  // Reopen from disk and attempt legacy USB recovery: deleted keys MUST stay deleted.
+  const reopenedA = createExternalStore(dirA)
+  assert.equal(reopenedA.get().debridCleared, true)
+  assert.equal(reopenedA.get().indexersCleared, true)
+  assert.equal(reopenedA.recoverLegacyStorage([usbDir]), false)
+  assert.equal(reopenedA.get().debrid.length, 0)
+  assert.equal(reopenedA.get().indexers.length, 0)
+})
+
+test('importFromSync rejects missing or zero updatedAt clears while keeping non-destructive legacy imports', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'peartube-ext-ts-clear-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+
+  const dirPop = join(root, 'populated')
+  const dirEmpty = join(root, 'empty')
+  const dirLegacy = join(root, 'legacy-import')
+  const usbDir = join(root, 'usb-peer-seed')
+  mkdirSync(dirPop, { recursive: true })
+  mkdirSync(dirEmpty, { recursive: true })
+  mkdirSync(dirLegacy, { recursive: true })
+  mkdirSync(usbDir, { recursive: true })
+
+  createExternalStore(usbDir).update({
+    debrid: [{ id: 'tb-u', type: 'torbox', name: 'TorBox', apiKey: 'tb-usb-recovery-key' }],
+    updatedAt: 500
+  })
+
+  const populated = createExternalStore(dirPop)
+  populated.update({
+    debrid: [{ id: 'tb-1', type: 'torbox', name: 'TorBox', apiKey: 'tb-keep-me' }],
+    indexers: [
+      {
+        id: 'ix-1',
+        type: 'torznab',
+        name: 'Indexer',
+        url: 'https://indexer.example/api',
+        apiKey: 'ix-keep-me'
+      }
+    ],
+    updatedAt: 1_000
+  })
+
+  // Missing or zero updatedAt MUST NOT delete populated providers.
+  assert.equal(
+    populated.importFromSync({
+      debrid: [],
+      debridCleared: true,
+      indexers: [],
+      indexersCleared: true
+    }),
+    false
+  )
+  assert.equal(
+    populated.importFromSync({
+      debrid: [],
+      debridCleared: true,
+      indexers: [],
+      indexersCleared: true,
+      updatedAt: 0
+    }),
+    false
+  )
+  assert.equal(populated.get().debrid[0].apiKey, 'tb-keep-me')
+  assert.equal(populated.get().debridCleared, false)
+  assert.equal(populated.get().indexers[0].apiKey, 'ix-keep-me')
+  assert.equal(populated.get().indexersCleared, false)
+
+  // Missing or zero updatedAt MUST NOT persist clear markers on an empty store.
+  const empty = createExternalStore(dirEmpty)
+  assert.equal(
+    empty.importFromSync({ debrid: [], debridCleared: true, indexers: [], indexersCleared: true }),
+    false
+  )
+  assert.equal(
+    empty.importFromSync({
+      debrid: [],
+      debridCleared: true,
+      indexers: [],
+      indexersCleared: true,
+      updatedAt: 0
+    }),
+    false
+  )
+  assert.equal(empty.get().debridCleared, false)
+  assert.equal(empty.get().indexersCleared, false)
+  assert.equal(empty.recoverLegacyStorage([usbDir]), true)
+  assert.equal(empty.get().debrid[0].apiKey, 'tb-usb-recovery-key')
+
+  // Non-destructive legacy import without updatedAt still works and never sets clear markers.
+  const legacyTarget = createExternalStore(dirLegacy)
+  assert.equal(
+    legacyTarget.importFromSync({
+      debrid: [{ id: 'tb-leg', type: 'torbox', name: 'TorBox', apiKey: 'tb-legacy-ok' }],
+      indexers: [],
+      indexersCleared: true
+    }),
+    true
+  )
+  assert.equal(legacyTarget.get().debrid[0].apiKey, 'tb-legacy-ok')
+  assert.equal(legacyTarget.get().indexersCleared, false)
+})
+
+test('malformed nonempty primary config is kept intact and surfaces error instead of being overwritten', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'peartube-ext-malformed-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+
+  const stableDir = join(root, 'cast')
+  const legacyDir = join(root, 'usb-peer-seed')
+  mkdirSync(stableDir, { recursive: true })
+  mkdirSync(legacyDir, { recursive: true })
+
+  const primaryPath = join(stableDir, 'external-providers.json')
+  const corruptBytes = '{"debrid": [{"type": "torbox", "apiKey": "salvage-me"'
+  writeFileSync(primaryPath, corruptBytes, 'utf8')
+
+  createExternalStore(legacyDir).update({
+    debrid: [{ id: 'tb-old', type: 'torbox', name: 'TorBox', apiKey: 'tb-older-backup' }]
+  })
+
+  let surfaced = null
+  const store = createExternalStore(stableDir, {
+    legacyStorageDirs: [legacyDir],
+    onError: (err) => {
+      surfaced = err
+    }
+  })
+  assert.ok(surfaced)
+  assert.ok(store.getMigrationError())
+  assert.equal(store.get().debrid.length, 0)
+  assert.equal(readFileSync(primaryPath, 'utf8'), corruptBytes)
+  assert.throws(() => store.recoverLegacyStorage([legacyDir]))
+  assert.equal(readFileSync(primaryPath, 'utf8'), corruptBytes)
+})
+
+test('late legacy recovery produces strictly newer updatedAt even when primary timestamp is ahead of local clock', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'peartube-ext-monotonic-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+
+  const stableDir = join(root, 'cast')
+  const usbDir = join(root, 'usb-peer-seed')
+  const peerDir = join(root, 'linked-peer')
+  mkdirSync(stableDir, { recursive: true })
+  mkdirSync(usbDir, { recursive: true })
+  mkdirSync(peerDir, { recursive: true })
+
+  createExternalStore(usbDir).update({
+    debrid: [{ id: 'tb-1', type: 'torbox', name: 'TorBox', apiKey: 'tb-future-clock-key' }],
+    updatedAt: 1_000
+  })
+
+  const futureAt = Date.now() + 60_000
+  const store = createExternalStore(stableDir)
+  store.update({ ranking: { maxResolution: '1080p' }, updatedAt: futureAt })
+
+  const peerStore = createExternalStore(peerDir)
+  assert.equal(peerStore.importFromSync(store.exportForSync()), true)
+  assert.equal(peerStore.get().updatedAt, futureAt)
+
+  assert.equal(store.recoverLegacyStorage([usbDir]), true)
+  assert.equal(store.get().debrid[0].apiKey, 'tb-future-clock-key')
+  assert.ok(store.get().updatedAt > futureAt)
+
+  assert.equal(peerStore.importFromSync(store.exportForSync()), true)
+  assert.equal(peerStore.get().debrid[0].apiKey, 'tb-future-clock-key')
+})
+
+test('recoverExternalLegacyDirs recovers late USB keys without closing peerApi and survives write errors', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'peartube-ext-live-recover-'))
+  const castDir = join(root, 'cast')
+  const usbDir = join(root, 'usb-peer-seed')
+  const roCastDir = join(root, 'readonly-cast')
+  t.after(() => {
+    try {
+      chmodSync(roCastDir, 0o700)
+    } catch (err) {
+      void err
+    }
+    rmSync(root, { recursive: true, force: true })
+  })
+
+  mkdirSync(castDir, { recursive: true })
+  mkdirSync(usbDir, { recursive: true })
+  mkdirSync(roCastDir, { recursive: true })
+
+  createExternalStore(usbDir).update({
+    debrid: [{ id: 'tb-1', type: 'torbox', name: 'TorBox', apiKey: 'tb-live-usb-key' }]
+  })
+
+  const ext = createExternalStreaming({
+    storage: castDir,
+    configStorage: castDir,
+    getNode: () => null,
+    getAcquirer: () => null,
+    getCinemetaUrl: () => 'https://v3-cinemeta.strem.io'
+  })
+  assert.equal(ext.getConfig().debrid.length, 0)
+
+  let closed = false
+  const fakePeerApi = {
+    state: { external: ext },
+    close: async () => {
+      closed = true
+    }
+  }
+  const extraLegacyDirs = rememberLegacyDirs([], usbDir, [usbDir])
+  const recovered = await recoverExternalLegacyDirs({
+    peerApi: fakePeerApi,
+    castStorage: castDir,
+    castPeerStorage: usbDir,
+    lastTrackersDir: null,
+    lastDefaultFolder: null,
+    extraLegacyDirs
+  })
+  assert.equal(recovered, true)
+  assert.equal(closed, false)
+  assert.equal(ext.getConfig().debrid.length, 1)
+  assert.equal(ext.getConfig().debrid[0].hasApiKey, true)
+
+  // Read-only destination failure must surface without throwing or closing the running API.
+  if (process.platform !== 'win32' && process.getuid?.() !== 0) {
+    const roExt = createExternalStreaming({
+      storage: roCastDir,
+      configStorage: roCastDir,
+      getNode: () => null,
+      getAcquirer: () => null,
+      getCinemetaUrl: () => 'https://v3-cinemeta.strem.io'
+    })
+    chmodSync(roCastDir, 0o500)
+    let roClosed = false
+    const roApi = {
+      state: { external: roExt },
+      close: async () => {
+        roClosed = true
+      }
+    }
+    const roRecovered = await recoverExternalLegacyDirs({
+      peerApi: roApi,
+      castStorage: roCastDir,
+      castPeerStorage: usbDir,
+      lastTrackersDir: null,
+      lastDefaultFolder: null,
+      extraLegacyDirs: [usbDir]
+    })
+    assert.equal(roRecovered, false)
+    assert.equal(roClosed, false)
+  }
 })

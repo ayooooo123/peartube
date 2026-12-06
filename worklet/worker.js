@@ -38,6 +38,9 @@ import {
   ipv4s,
   noteFor,
   openOrRecoverPeerApi,
+  receiverNodeExtra,
+  recoverExternalLegacyDirs,
+  rememberLegacyDirs,
   resolveSingleStore,
   withDownload as formatDownload,
   withTimeout
@@ -59,6 +62,7 @@ let apiUrl = null
 let cast = null
 let castStorage = null
 let castPeerStorage = null
+const extraLegacyDirs = []
 // Who opened `node`: 'app' (start) or 'receiver' (a cast call before any start, as on a TV box).
 let nodeOwner = null
 const serial = createQueue()
@@ -195,16 +199,21 @@ function attachNode(next, owner) {
 
 const isHrpcClient = () => bridge?.getMode() === 'hrpc'
 
+const externalCtx = () => ({
+  peerApi,
+  castStorage,
+  castPeerStorage,
+  lastTrackersDir,
+  lastDefaultFolder,
+  extraLegacyDirs
+})
+
 async function openNodePeerApi(storage) {
   peerApi = await openOrRecoverPeerApi({
-    peerApi,
+    ...externalCtx(),
     openPeerApi,
     node,
     storage,
-    castStorage,
-    castPeerStorage,
-    lastTrackersDir,
-    lastDefaultFolder,
     listen: !isHrpcClient(),
     getCast: () => cast,
     extraStatus: (url) => ({ lan: lanNote, apiUrl: url, lanStats: node?.lanStats?.() ?? null }),
@@ -244,20 +253,7 @@ async function openReceiverNode(receiverOpts = null) {
     )
   }
   const seed = opts ? opts.masterSeed : masterSeed || null
-  const extra = opts
-    ? {
-        tracker: opts.tracker,
-        mnemonic: opts.mnemonic,
-        join: opts.join,
-        sources: opts.sources,
-        relayThrough: opts.relayThrough,
-        bootstrap: opts.bootstrap,
-        privateRouting: opts.privateRouting,
-        metaSources: opts.metaSources,
-        p2pOnlyMetadata: opts.p2pOnlyMetadata,
-        seedFullMetadata: opts.seedFullMetadata
-      }
-    : { join: Boolean(seed) }
+  const extra = receiverNodeExtra(opts, seed)
   // Under the receiver's saved key, so the senders that paired with this TV find it again after a restart.
   attachNode(
     await createNode({
@@ -327,11 +323,14 @@ async function current() {
 const methods = {
   // Sent once, right after the host spawns the worklet: where this device keeps its TV pairings, so casting works
   // before (and between) node starts.
-  init: async ({ castStorage: castDir, peerStorage = null }) => {
-    castStorage = castDir
-    if (peerStorage) castPeerStorage = peerStorage
-    return { ok: true }
-  },
+  init: ({ castStorage: castDir, peerStorage = null, legacyExternalStorageDirs = [] } = {}) =>
+    serial(async () => {
+      if (castDir) castStorage = castDir
+      if (peerStorage) castPeerStorage = peerStorage
+      rememberLegacyDirs(extraLegacyDirs, peerStorage, legacyExternalStorageDirs)
+      await recoverExternalLegacyDirs(externalCtx())
+      return { ok: true }
+    }),
   // `settings` is the app's settings.json as saved; `trackersDir` and `defaultFolder` say where this platform keeps
   // its node folders.
   start: ({
@@ -341,10 +340,12 @@ const methods = {
     vaultKey = null,
     masterSeed = null,
     useReceiverKey = false,
-    peerStorage = null
+    peerStorage = null,
+    legacyExternalStorageDirs = []
   }) =>
     serial(async () => {
       if (peerStorage) castPeerStorage = peerStorage
+      rememberLegacyDirs(extraLegacyDirs, peerStorage, legacyExternalStorageDirs)
       const nextSettings = normalizeAppSettings(settings)
       const opts = nodeOptions(
         { ...nextSettings, masterSeed: masterSeed || settings?.masterSeed },
@@ -474,7 +475,10 @@ const methods = {
       ) {
         await close()
       }
-      if (nextPeer) castPeerStorage = nextPeer
+      if (nextPeer) {
+        castPeerStorage = nextPeer
+        rememberLegacyDirs(extraLegacyDirs, nextPeer)
+      }
       const c = await ensureCast()
       // Already inside serial: open the node here, so the controller's ensureNode (which queues) is never needed.
       await openReceiverNode({ settings, normalizedSettings, vaultKey, masterSeed })

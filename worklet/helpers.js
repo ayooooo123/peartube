@@ -83,6 +83,54 @@ export function createDebouncedUpdate({ hasNode, notifyApi, emit }) {
   return trigger
 }
 
+export function receiverNodeExtra(opts, seed) {
+  return opts
+    ? {
+        tracker: opts.tracker,
+        mnemonic: opts.mnemonic,
+        join: opts.join,
+        sources: opts.sources,
+        relayThrough: opts.relayThrough,
+        bootstrap: opts.bootstrap,
+        privateRouting: opts.privateRouting,
+        metaSources: opts.metaSources,
+        p2pOnlyMetadata: opts.p2pOnlyMetadata,
+        seedFullMetadata: opts.seedFullMetadata
+      }
+    : { join: Boolean(seed) }
+}
+
+export function rememberLegacyDirs(target, peerStorage, extraDirs = []) {
+  const incoming = [peerStorage, ...(Array.isArray(extraDirs) ? extraDirs : [])]
+  for (const dir of incoming) {
+    if (typeof dir === 'string' && dir && !target.includes(dir)) target.push(dir)
+  }
+  return target
+}
+
+export async function recoverExternalLegacyDirs({
+  peerApi,
+  castStorage,
+  castPeerStorage,
+  lastTrackersDir,
+  lastDefaultFolder,
+  extraLegacyDirs = []
+}) {
+  if (!peerApi) return false
+  const externalStorage = castStorage || castPeerStorage
+  if (!externalStorage) return false
+  const dirs = externalLegacyDirs(externalStorage, lastTrackersDir, lastDefaultFolder, [
+    castPeerStorage,
+    ...extraLegacyDirs
+  ])
+  try {
+    return Boolean(await peerApi.state?.external?.recoverFromLegacyStorage?.(dirs))
+  } catch (err) {
+    console.error('Failed to recover legacy external providers:', err?.message || err)
+    return false
+  }
+}
+
 export async function openOrRecoverPeerApi({
   peerApi,
   openPeerApi,
@@ -92,6 +140,7 @@ export async function openOrRecoverPeerApi({
   castPeerStorage,
   lastTrackersDir,
   lastDefaultFolder,
+  extraLegacyDirs = [],
   listen,
   getCast,
   extraStatus,
@@ -103,7 +152,7 @@ export async function openOrRecoverPeerApi({
     externalStorage,
     lastTrackersDir,
     lastDefaultFolder,
-    [storage, castPeerStorage]
+    [storage, castPeerStorage, ...extraLegacyDirs]
   )
   if (peerApi) {
     try {

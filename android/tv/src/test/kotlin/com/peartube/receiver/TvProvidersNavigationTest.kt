@@ -311,4 +311,96 @@ class TvProvidersNavigationTest {
             tempDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun lateUsbMountNotifiesPairedEngineWithoutRestartAndRefreshesOnAccountRestart(): Unit = runBlocking {
+        val tempDir = Files.createTempDirectory("pt-tv-late-usb-").toFile()
+        val castDir = File(tempDir, "cast").apply { mkdirs() }
+        val usbDir1 = File(tempDir, "usb-peer-1").apply { mkdirs() }
+        val usbDir2 = File(tempDir, "usb-peer-2").apply { mkdirs() }
+        var mountedDir = castDir
+        try {
+            val calls = mutableListOf<Pair<String, JSONObject>>()
+            val incoming = Channel<String>(Channel.UNLIMITED)
+            val transport = object : EngineTransport {
+                override suspend fun send(line: ByteArray) {
+                    val req = JSONObject(String(line, Charsets.UTF_8))
+                    val id = req.getInt("id")
+                    val method = req.getString("method")
+                    val params = req.optJSONObject("params") ?: JSONObject()
+                    calls += method to params
+                    val result = when (method) {
+                        "init" -> JSONObject().put("ok", true)
+                        "start" -> JSONObject()
+                            .put("tracker", "a".repeat(64))
+                            .put("channel", "a".repeat(64))
+                            .put("apiUrl", "http://127.0.0.1:18500")
+                        "receiverStart" -> JSONObject()
+                            .put("deviceId", "tv-late-usb")
+                            .put("apiUrl", "http://127.0.0.1:18500")
+                        else -> JSONObject()
+                    }
+                    incoming.trySend(JSONObject().put("id", id).put("result", result).toString())
+                }
+
+                override suspend fun read(onLine: (String) -> Unit) {
+                    for (line in incoming) onLine(line)
+                }
+
+                override fun suspend() {}
+                override fun resume() {}
+            }
+
+            val settings = Settings(tracker = "a".repeat(64))
+            val session = ReceiverWorkletSession(
+                storeDir = tempDir,
+                transport = transport,
+                pickPeerDir = { mountedDir },
+                autoRead = true,
+            )
+
+            // Cold paired startup before USB mounts uses castDir.
+            session.ensureStarted(name = "Shield TV", openAuth = true, settings = settings)
+            assertTrue(session.accountModeActive)
+            assertEquals(listOf("init", "start", "receiverStart"), calls.map { it.first })
+            assertFalse(calls[0].second.has("peerStorage"))
+
+            // USB mounts late while paired (even during active playback): notify engine via init without restart.
+            mountedDir = usbDir1
+            session.isStreaming = true
+            session.ensureStarted(
+                name = "Shield TV",
+                openAuth = true,
+                settings = settings,
+                forceRefreshStorage = true,
+            )
+            assertEquals(listOf("init", "start", "receiverStart", "init"), calls.map { it.first })
+            assertEquals(usbDir1.path, calls[3].second.getString("peerStorage"))
+            val legacyDirs = calls[3].second.getJSONArray("legacyExternalStorageDirs")
+            assertEquals(1, legacyDirs.length())
+            assertEquals(usbDir1.path, legacyDirs.getString(0))
+
+            // Repeated refresh with the same mounted path is a no-op.
+            session.ensureStarted(
+                name = "Shield TV",
+                openAuth = true,
+                settings = settings,
+                forceRefreshStorage = true,
+            )
+            assertEquals(4, calls.size)
+
+            // Subsequent account restart picks up the freshly mounted path instead of reusing a stale cached path.
+            mountedDir = usbDir2
+            session.startNodeAndReceiver(settings = settings, name = "Shield TV", openAuth = true)
+            assertEquals(
+                listOf("init", "start", "receiverStart", "init", "start", "receiverStart"),
+                calls.map { it.first },
+            )
+            assertEquals(usbDir2.path, calls[4].second.getString("peerStorage"))
+            assertEquals(usbDir2.path, calls[5].second.getString("peerStorage"))
+            incoming.close()
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
 }

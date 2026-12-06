@@ -2,10 +2,17 @@
 // direct torrent fallback, ranking preferences, and home relay handoff.
 // Secrets are never returned in API views and never written to Corestore; they sync across
 // linked devices solely via the encrypted Account Autobee (`external:config`).
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { DEFAULT_RANKING } from './release-parser.js'
+import {
+  collectLegacyCandidates,
+  inspectConfigFile,
+  mergeLegacyCandidates,
+  reconcileSyncImport,
+  resolveClearedFlag
+} from './store-sync.js'
 
 export const DEBRID_TYPES = new Set([
   'realdebrid',
@@ -294,43 +301,11 @@ function redactConfig(cfg) {
   }
 }
 
-function hasProviderData(cfg) {
-  return Boolean(
-    cfg &&
-    (cfg.debrid.length > 0 ||
-      cfg.indexers.length > 0 ||
-      cfg.usenet.servers.length > 0 ||
-      cfg.usenet.bridge.apiKey ||
-      cfg.usenet.bridge.url ||
-      cfg.homeRelay.apiToken ||
-      cfg.homeRelay.url ||
-      cfg.tmdbApiKey)
-  )
-}
-
-function resolveClearedFlag(list, patch, { curCleared, clearKey, legacyKey, explicitUpdate }) {
-  if (list.length > 0) return false
-  if (Object.hasOwn(patch, clearKey)) return Boolean(patch[clearKey])
-  if (Object.hasOwn(patch, legacyKey)) return Boolean(patch[legacyKey])
-  return explicitUpdate ? true : Boolean(curCleared)
-}
-
 export function createExternalStore(storage, { legacyStorageDirs = [], onError = null } = {}) {
   const file = join(storage, 'external-providers.json')
-
-  function readConfigFile(path) {
-    if (!existsSync(path)) return null
-    try {
-      const text = readFileSync(path, 'utf8')
-      if (!text.trim()) return null
-      const raw = JSON.parse(text)
-      if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
-        return mergeUpdate(defaultConfig(), raw, { explicitUpdate: false })
-      }
-    } catch (err) {
-      void err
-    }
-    return null
+  const reportError = (err) => {
+    if (typeof onError === 'function') onError(err)
+    else console.error('Failed to migrate external-providers.json:', err?.message || err)
   }
 
   function persistState(nextState) {
@@ -410,53 +385,30 @@ export function createExternalStore(storage, { legacyStorageDirs = [], onError =
     return next
   }
 
+  const parseConfig = (raw) => mergeUpdate(defaultConfig(), raw, { explicitUpdate: false })
   let state = defaultConfig()
   let hasPrimaryOnDisk = false
   let lastMigrationError = null
 
-  const loaded = readConfigFile(file)
-  if (loaded) {
-    state = loaded
+  const primary = inspectConfigFile(file, parseConfig)
+  if (primary.status === 'loaded') {
+    state = primary.config
     hasPrimaryOnDisk = true
+  } else if (primary.status === 'corrupt') {
+    lastMigrationError = primary.error
+    reportError(primary.error)
   }
 
   function recoverLegacyStorage(dirs = []) {
     if (!Array.isArray(dirs) || dirs.length === 0) return false
-    const seen = new Set([storage])
-    const candidates = []
-    for (const dir of dirs) {
-      if (!dir || seen.has(dir)) continue
-      seen.add(dir)
-      const parsed = readConfigFile(join(dir, 'external-providers.json'))
-      if (parsed) candidates.push(parsed)
+    const target = inspectConfigFile(file, parseConfig)
+    if (target.status === 'corrupt') {
+      lastMigrationError = target.error
+      throw target.error
     }
-    if (candidates.length === 0) return false
-
-    let next = state
-    let changed = false
-    if (!hasPrimaryOnDisk) {
-      const chosen = candidates.find((c) => hasProviderData(c)) || candidates[0]
-      next = {
-        ...chosen,
-        debrid: chosen.debrid.map((d) => ({ ...d })),
-        indexers: chosen.indexers.map((ix) => ({ ...ix }))
-      }
-      changed = true
-    }
-    for (const cand of candidates) {
-      if (next.debrid.length === 0 && !next.debridCleared && cand.debrid.length > 0) {
-        next = { ...next, debrid: cand.debrid.map((d) => ({ ...d })), debridCleared: false }
-        changed = true
-      }
-      if (next.indexers.length === 0 && !next.indexersCleared && cand.indexers.length > 0) {
-        next = { ...next, indexers: cand.indexers.map((ix) => ({ ...ix })), indexersCleared: false }
-        changed = true
-      }
-    }
-    if (!changed) return false
-    if (hasPrimaryOnDisk) {
-      next = { ...next, updatedAt: Math.max(Number(next.updatedAt) || 0, Date.now()) }
-    }
+    const candidates = collectLegacyCandidates(storage, dirs, parseConfig)
+    const next = mergeLegacyCandidates(state, hasPrimaryOnDisk, candidates)
+    if (!next) return false
     persistState(next)
     state = next
     hasPrimaryOnDisk = true
@@ -464,13 +416,16 @@ export function createExternalStore(storage, { legacyStorageDirs = [], onError =
     return true
   }
 
-  if (Array.isArray(legacyStorageDirs) && legacyStorageDirs.length > 0) {
+  if (
+    primary.status !== 'corrupt' &&
+    Array.isArray(legacyStorageDirs) &&
+    legacyStorageDirs.length > 0
+  ) {
     try {
       recoverLegacyStorage(legacyStorageDirs)
     } catch (err) {
       lastMigrationError = err
-      if (typeof onError === 'function') onError(err)
-      else console.error('Failed to migrate external-providers.json:', err?.message || err)
+      reportError(err)
     }
   }
 
@@ -486,36 +441,15 @@ export function createExternalStore(storage, { legacyStorageDirs = [], onError =
       persistState(next)
       state = next
       hasPrimaryOnDisk = true
+      lastMigrationError = null
       return redactConfig(state)
     },
     exportForSync() {
       return JSON.parse(JSON.stringify(state))
     },
     importFromSync(remote) {
-      if (!remote || typeof remote !== 'object' || Array.isArray(remote)) return false
-      const remoteAt = Number(remote.updatedAt) || 0
-      if (remoteAt && state.updatedAt && remoteAt <= state.updatedAt) return false
-      let next
-      try {
-        next = mergeUpdate(defaultConfig(), remote, { explicitUpdate: false })
-      } catch (err) {
-        void err
-        return false
-      }
-      const clearDebrid = remote.debridCleared === true || remote.clearDebrid === true
-      const clearIndexers = remote.indexersCleared === true || remote.clearIndexers === true
-      if (state.debrid.length > 0 && next.debrid.length === 0 && !clearDebrid) {
-        next.debrid = state.debrid.map((d) => ({ ...d }))
-        next.debridCleared = false
-      } else if (next.debrid.length === 0 && clearDebrid) {
-        next.debridCleared = true
-      }
-      if (state.indexers.length > 0 && next.indexers.length === 0 && !clearIndexers) {
-        next.indexers = state.indexers.map((ix) => ({ ...ix }))
-        next.indexersCleared = false
-      } else if (next.indexers.length === 0 && clearIndexers) {
-        next.indexersCleared = true
-      }
+      const next = reconcileSyncImport(state, remote, parseConfig)
+      if (!next) return false
       persistState(next)
       state = next
       hasPrimaryOnDisk = true

@@ -158,6 +158,8 @@ fun TvSourcesPickerOverlay(model: TvModel) {
     val externalConfig by model.externalConfig.collectAsState()
     val resolvingId by model.resolvingCandidateId.collectAsState()
     val savingId by model.savingCandidateId.collectAsState()
+    val firstRunState by model.firstRunState.collectAsState()
+    val isGuest = firstRunState.accountMode.isGuestLike
     val target = searchState.target ?: return
     val result = searchState.result
     val debridCount = externalConfig?.capabilities?.debridCount ?: 0
@@ -268,16 +270,28 @@ fun TvSourcesPickerOverlay(model: TvModel) {
                     }
                     Text(headerText, color = TvInk, fontSize = 14.sp, fontWeight = FontWeight.Bold)
                 }
+                if (isGuest) {
+                    item {
+                        TvGuestChannelGate(
+                            onLinkTv = {
+                                model.closeSourcesPicker()
+                                model.startLinkCandidate()
+                            },
+                        )
+                    }
+                }
                 items(playable, key = { it.id }) { cand ->
                     val localTorrentOnly = cand.kind.equals("magnet", ignoreCase = true) && !cand.cached && debridCount == 0
-                    val canSaveRelay = result?.homeRelayConfigured == true && !localTorrentOnly
+                    val canSaveRelay = !isGuest && result?.homeRelayConfigured == true && !localTorrentOnly
                     TvExternalCandidateRow(
                         candidate = cand,
                         resolving = resolvingId == cand.id || searchState.resolvingCandidateId == cand.id,
                         saving = savingId == cand.id || searchState.savingCandidateId == cand.id,
                         homeRelayConfigured = canSaveRelay,
                         onPlay = { model.playExternalCandidate(cand) },
-                        onSaveLocal = { model.saveExternalCandidate(cand, target = "local") },
+                        onSaveLocal = if (isGuest) null else {
+                            { model.saveExternalCandidate(cand, target = "local") }
+                        },
                         onSaveRelay = if (canSaveRelay) {
                             { model.saveExternalCandidate(cand, target = "relay") }
                         } else null,
@@ -361,7 +375,7 @@ fun TvExternalCandidateRow(
     saving: Boolean,
     homeRelayConfigured: Boolean,
     onPlay: () -> Unit,
-    onSaveLocal: () -> Unit,
+    onSaveLocal: (() -> Unit)?,
     onSaveRelay: (() -> Unit)?,
 ) {
     val qualityTag = candidate.resolution.ifBlank { candidate.quality }.ifBlank {
@@ -452,7 +466,9 @@ fun TvExternalCandidateRow(
             if (homeRelayConfigured && onSaveRelay != null) {
                 TvFocusButton("Save Relay", busy = saving, onClick = onSaveRelay)
             }
-            TvFocusButton("Save", busy = saving, onClick = onSaveLocal)
+            if (onSaveLocal != null) {
+                TvFocusButton("Save", busy = saving, onClick = onSaveLocal)
+            }
         }
     }
 }

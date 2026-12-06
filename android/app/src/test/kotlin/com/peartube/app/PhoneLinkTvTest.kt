@@ -1,0 +1,185 @@
+package com.peartube.app
+
+import com.peartube.shared.mapLoopbackRouteToHrpc
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class PhoneLinkTvTest {
+    private val validToken = "A".repeat(64) // 64 base64url chars -> 48 decoded bytes
+    private val validPk = "0123456789abcdef".repeat(4)
+
+    @Test
+    fun candidateQrValidatorAcceptsValidPkPinnedQrAndRejectsShortCodesAndMissingPk() {
+        val validUri = "peartube://pair/$validToken?m=c&pk=$validPk&lan=192.168.1.42%3A49737"
+        val parsed = parseCandidatePairUri(validUri).getOrThrow()
+        assertEquals(validToken, parsed.token)
+        assertEquals(validPk, parsed.peerKey)
+        assertEquals("192.168.1.42", parsed.lanHost)
+        assertEquals(49737, parsed.lanPort)
+
+        assertTrue(parseCandidatePairUri("peartube://pair/$validToken?m=c").isFailure)
+        assertTrue(parseCandidatePairUri("peartube://pair/$validToken?m=c&pk=1234abcd").isFailure)
+        assertTrue(parseCandidatePairUri("peartube://pair/$validToken?m=c&pk=${"z".repeat(64)}").isFailure)
+        assertTrue(parseCandidatePairUri("peartube://pair/$validToken?pk=$validPk").isFailure)
+        assertTrue(parseCandidatePairUri("ABCD-1234").isFailure)
+        assertTrue(parseCandidatePairUri("PT-ABCD-EFGH-IJKL-MNOP").isFailure)
+        assertTrue(parseCandidatePairUri("peartube://pair/AAAA?m=c&pk=$validPk").isFailure)
+    }
+
+    @Test
+    fun linkTvStateFlowHandlesHappyPathVaultLockedAndFriendlyErrors() {
+        assertEquals(PhoneLinkTvStep.VaultLocked, PhoneLinkTvLogic.initialStep(vaultLocked = true))
+        assertEquals(PhoneLinkTvStep.Scan, PhoneLinkTvLogic.initialStep(vaultLocked = false))
+
+        val (badStep, badParsed) = PhoneLinkTvLogic.onQrScanned("PT-1234-5678", vaultLocked = false)
+        assertEquals(null, badParsed)
+        assertEquals(PhoneLinkTvLogic.ERROR_INVALID_QR, (badStep as PhoneLinkTvStep.Error).message)
+
+        val validUri = "peartube://pair/$validToken?m=c&pk=$validPk"
+        val (connStep, parsed) = PhoneLinkTvLogic.onQrScanned(validUri, vaultLocked = false)
+        assertEquals(PhoneLinkTvStep.Connecting, connStep)
+        assertNotNull(parsed)
+
+        val acceptResult = PairAcceptResult.from(
+            JSONObject()
+                .put("mode", "candidate")
+                .put("requestId", "req-42")
+                .put("sessionId", "a".repeat(32))
+                .put("sasCode", "4817")
+                .put("deviceName", "Living Room TV")
+                .put("peerKey", validPk)
+                .put("state", "sas"),
+        )
+        val sasStep = PhoneLinkTvLogic.onAcceptSucceeded(acceptResult) as PhoneLinkTvStep.ConfirmSas
+        assertEquals("4817", sasStep.sasCode)
+        assertEquals("Living Room TV", sasStep.tvName)
+        assertEquals("4 8 1 7", formatSasSpaced(sasStep.sasCode))
+        assertEquals("4, 8, 1, 7", formatSasAccessible(sasStep.sasCode))
+
+        val linkingStep = PhoneLinkTvLogic.onApproveStarted(sasStep) as PhoneLinkTvStep.Linking
+        assertEquals("Living Room TV", linkingStep.tvName)
+
+        val successStep = PhoneLinkTvLogic.onApproveResult(
+            linkingStep,
+            PairCandidateApproveResult(approved = true, linked = true, deviceName = "Living Room TV"),
+        ) as PhoneLinkTvStep.Success
+        assertEquals("Living Room TV", successStep.tvName)
+
+        assertEquals(PhoneLinkTvLogic.ERROR_EXPIRED, PhoneLinkTvLogic.friendlyErrorMessage("expired"))
+        assertEquals(PhoneLinkTvLogic.ERROR_ALREADY_USED, PhoneLinkTvLogic.friendlyErrorMessage("offer_limit_exceeded"))
+        assertEquals(PhoneLinkTvLogic.ERROR_ALREADY_USED, PhoneLinkTvLogic.friendlyErrorMessage("invalid_session"))
+        assertEquals(
+            PhoneLinkTvLogic.ERROR_UNREACHABLE,
+            PhoneLinkTvLogic.friendlyErrorMessage("Could not reach the TV. Check the QR code."),
+        )
+        assertEquals(PhoneLinkTvStep.VaultLocked, PhoneLinkTvLogic.mapErrorToStep("vault_locked"))
+    }
+
+    @Test
+    fun closeAndReopenDropsStaleTvSasAndCancelsStaleSessionWhileScopingRemoteEvents(): Unit = runBlocking {
+        val tvAUri = "peartube://pair/$validToken?m=c&pk=$validPk"
+        val tvBUri = "peartube://pair/${"B".repeat(64)}?m=c&pk=${"f".repeat(64)}"
+        val tvAAcceptEntered = CompletableDeferred<Unit>()
+        val tvAAcceptGate = CompletableDeferred<Unit>()
+        val staleDenied = CompletableDeferred<Pair<String, String>>()
+
+        val sheetOpen = MutableStateFlow(false)
+        val stepFlow = MutableStateFlow<PhoneLinkTvStep>(PhoneLinkTvStep.Scan)
+        val host = object : PhoneLinkTvHost {
+            override fun isVaultLocked() = false
+            override fun defaultDeviceName() = "Phone"
+            override suspend fun pairAccept(uri: String, phoneName: String): Result<PairAcceptResult> {
+                return if (uri == tvAUri) {
+                    tvAAcceptEntered.complete(Unit)
+                    tvAAcceptGate.await()
+                    Result.success(
+                        PairAcceptResult(
+                            requestId = "req-tv-a",
+                            sessionId = "sess-a",
+                            sasCode = "1111",
+                            deviceName = "Old TV",
+                            peerKey = validPk,
+                            state = "sas",
+                        ),
+                    )
+                } else {
+                    Result.success(
+                        PairAcceptResult(
+                            requestId = "req-tv-b",
+                            sessionId = "sess-b",
+                            sasCode = "9999",
+                            deviceName = "New TV",
+                            peerKey = "f".repeat(64),
+                            state = "sas",
+                        ),
+                    )
+                }
+            }
+            override suspend fun pairApprove(requestId: String) =
+                Result.success(PairCandidateApproveResult(approved = true, linked = true, deviceName = "New TV"))
+            override suspend fun pairDeny(requestId: String, reason: String): Result<JSONObject> {
+                if (requestId == "req-tv-a" && !staleDenied.isCompleted) {
+                    staleDenied.complete(requestId to reason)
+                }
+                return Result.success(JSONObject().put("denied", true))
+            }
+            override suspend fun pairCancel(reason: String) = Result.success(PairStatus())
+        }
+
+        val controller = PhoneLinkTvController(this, sheetOpen, stepFlow, host)
+
+        // 1. Open sheet, scan TV A -> suspend in pairAccept -> close and reopen sheet.
+        controller.open()
+        controller.onQrScanned(tvAUri)
+        tvAAcceptEntered.await()
+        assertEquals(PhoneLinkTvStep.Connecting, stepFlow.value)
+
+        controller.close()
+        controller.open()
+        assertEquals(PhoneLinkTvStep.Scan, stepFlow.value)
+
+        // 2. Late completion of TV A MUST NOT display TV A's SAS and MUST cancel req-tv-a!
+        tvAAcceptGate.complete(Unit)
+        val (deniedId, deniedReason) = withTimeout(2_000L) { staleDenied.await() }
+        assertEquals("req-tv-a", deniedId)
+        assertEquals("cancelled", deniedReason)
+        assertEquals(PhoneLinkTvStep.Scan, stepFlow.value)
+
+        // 3. Scan TV B -> reaches ConfirmSas(sess-b, 9999). Stale remote event for sess-a is ignored.
+        controller.onQrScanned(tvBUri)
+        val sasB = withTimeout(2_000L) {
+            stepFlow.first { it is PhoneLinkTvStep.ConfirmSas } as PhoneLinkTvStep.ConfirmSas
+        }
+        assertEquals("sess-b", sasB.sessionId)
+        assertEquals("9999", sasB.sasCode)
+
+        controller.onRemotePairEvent(PairEvent(type = "failed", sessionId = "sess-a", reason = "expired"))
+        assertEquals(sasB, stepFlow.value)
+
+        // 4. Matching remote event for sess-b updates state cleanly.
+        controller.onRemotePairEvent(PairEvent(type = "failed", sessionId = "sess-b", reason = "expired"))
+        assertEquals(PhoneLinkTvStep.Error(PhoneLinkTvLogic.ERROR_EXPIRED), stepFlow.value)
+    }
+
+    @Test
+    fun loopbackRoutesMapCandidatePairingAndEnsureVaultToHrpc() {
+        val accept = mapLoopbackRouteToHrpc("POST", "/v1/pair/accept", JSONObject().put("uri", "peartube://pair/x"))
+        assertEquals("pair.accept", accept?.first)
+        assertEquals("peartube://pair/x", accept?.second?.optString("uri"))
+
+        assertEquals("pair.start", mapLoopbackRouteToHrpc("POST", "/v1/pair/start", JSONObject().put("mode", "candidate"))?.first)
+        assertEquals("pair.cancel", mapLoopbackRouteToHrpc("POST", "/v1/pair/cancel", JSONObject().put("reason", "cancelled"))?.first)
+        assertEquals("pair.status", mapLoopbackRouteToHrpc("GET", "/v1/pair/status")?.first)
+        assertEquals("pair.approve", mapLoopbackRouteToHrpc("POST", "/v1/pair/approve", JSONObject().put("requestId", "r1"))?.first)
+        assertEquals("pair.deny", mapLoopbackRouteToHrpc("POST", "/v1/pair/deny", JSONObject().put("requestId", "r1"))?.first)
+        assertEquals("identity.ensureVault", mapLoopbackRouteToHrpc("POST", "/v1/identity/ensure-vault")?.first)
+    }
+}

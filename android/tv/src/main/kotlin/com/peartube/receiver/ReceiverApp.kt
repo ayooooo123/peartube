@@ -69,7 +69,16 @@ class ReceiverApp : Application() {
         val castDir = File(noBackupFilesDir, "cast")
         appScope.launch {
             val savedSettings = Settings.scrubMnemonic(castDir)
-            runCatching { worker.ensureStarted(tvName, openAuth = true, settings = savedSettings) }
+            val bootGuest = model.shouldBootAsGuest()
+            runCatching {
+                worker.ensureStarted(
+                    tvName,
+                    openAuth = true,
+                    settings = savedSettings,
+                    guest = bootGuest,
+                    skipAutoMigrate = model.hasKeptGuestData(),
+                )
+            }
                 .onFailure { err ->
                     Log.e("PearTubeTV", "Receiver ensureStarted failed", err)
                     if (worker.apiUrl.value.isNullOrBlank()) {
@@ -85,6 +94,8 @@ class ReceiverApp : Application() {
                         openAuth = true,
                         settings = savedSettings,
                         forceRefreshStorage = true,
+                        guest = model.shouldBootAsGuest(),
+                        skipAutoMigrate = model.hasKeptGuestData(),
                     )
                 }.onFailure { err ->
                     Log.e("PearTubeTV", "Receiver refresh ensureStarted failed", err)
@@ -108,6 +119,8 @@ class ReceiverApp : Application() {
                             openAuth = true,
                             settings = savedSettings,
                             forceRefreshStorage = true,
+                            guest = model.shouldBootAsGuest(),
+                            skipAutoMigrate = model.hasKeptGuestData(),
                         )
                     }
                 }

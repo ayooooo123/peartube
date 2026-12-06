@@ -17,8 +17,6 @@ import os from 'bare-os'
 import runtime from 'bare-stow-runtime'
 import Suspendify from 'suspendify'
 import { logger } from '#logger'
-import { existsSync } from 'node:fs'
-import { join } from 'node:path'
 import { createNode, followedSources, idleStatus } from '../src/index.js'
 import { parseUri } from '../src/protocol.js'
 import { nodeOptions, normalizeAppSettings } from '../src/app-settings.js'
@@ -41,7 +39,8 @@ import {
   receiverNodeExtra,
   recoverExternalLegacyDirs,
   rememberLegacyDirs,
-  resolveSingleStore,
+  resolveStartStorageDir,
+  scheduleLegacyMigrate,
   withDownload as formatDownload,
   withTimeout
 } from './helpers.js'
@@ -65,6 +64,7 @@ let castPeerStorage = null
 const extraLegacyDirs = []
 // Who opened `node`: 'app' (start) or 'receiver' (a cast call before any start, as on a TV box).
 let nodeOwner = null
+let currentStorageDir = null
 const serial = createQueue()
 const serialLan = createQueue()
 
@@ -95,6 +95,7 @@ async function close() {
   apiUrl = null
   cast = null
   nodeOwner = null
+  currentStorageDir = null
   lanHost = null
   lanError = null
   lanNote = null
@@ -271,6 +272,7 @@ async function openReceiverNode(receiverOpts = null) {
     }),
     'receiver'
   )
+  currentStorageDir = peerDir
   try {
     // A TV box has little storage to spare: keep a small rolling window of
     // whatever it is playing instead of the whole film.
@@ -345,7 +347,10 @@ const methods = {
     useReceiverKey = false,
     guest = false,
     peerStorage = null,
-    legacyExternalStorageDirs = []
+    legacyExternalStorageDirs = [],
+    storageDir: explicitStorageDir = null,
+    keepCurrentStorage = false,
+    skipAutoMigrate = false
   }) =>
     serial(async () => {
       if (peerStorage) castPeerStorage = peerStorage
@@ -355,7 +360,14 @@ const methods = {
         { ...nextSettings, masterSeed: masterSeed || settings?.masterSeed },
         { trackersDir, defaultFolder }
       )
-      const storageDir = resolveSingleStore(opts, trackersDir, defaultFolder)
+      const storageDir = resolveStartStorageDir({
+        opts,
+        trackersDir,
+        defaultFolder,
+        explicitStorageDir,
+        keepCurrentStorage,
+        currentStorageDir
+      })
       const carryVaultKey =
         !vaultKey && node && !node.vaultStatus().locked ? node.reopenVaultKey?.() || null : null
       lastTrackersDir = trackersDir || null
@@ -386,6 +398,7 @@ const methods = {
         }),
         'app'
       )
+      currentStorageDir = storageDir
       send({ event: 'vault', vault: node.vaultStatus() })
       try {
         // Bound playback caching: one watched 4K remux used to fill the disk.
@@ -393,24 +406,15 @@ const methods = {
         lanWanted = opts.lan
         await moveLan()
         await openNodePeerApi(storageDir)
-        if (
-          opts.tracker &&
-          !node.vaultStatus().locked &&
-          trackersDir &&
-          defaultFolder &&
-          defaultFolder !== '.'
-        ) {
-          const primaryDir = join(trackersDir, defaultFolder)
-          if (storageDir !== primaryDir && existsSync(join(primaryDir, 'corestore'))) {
-            const runningNode = node
-            setTimeout(() => {
-              if (node !== runningNode || runningNode.closing) return
-              runningNode
-                .migrateLocalLibrary({ legacyDirs: [primaryDir], cleanupGhosts: true })
-                .catch(() => {})
-            }, 1500).unref?.()
-          }
-        }
+        scheduleLegacyMigrate({
+          skipAutoMigrate,
+          opts,
+          getNode: () => node,
+          runningNode: node,
+          storageDir,
+          trackersDir,
+          defaultFolder
+        })
         const discovered = await node.discoveredSources()
         return { ...report(), discoveredSources: discovered }
       } catch (err) {

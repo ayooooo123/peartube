@@ -11,7 +11,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -46,6 +45,7 @@ import org.json.JSONObject
 
 @Composable
 fun TvAccountScreen(model: TvModel) {
+    val firstRun by model.firstRunState.collectAsState()
     val identity by model.identity.collectAsState()
     val syncStatus by model.accountSyncStatus.collectAsState()
     val vaultStatus by model.vaultStatus.collectAsState()
@@ -54,12 +54,18 @@ fun TvAccountScreen(model: TvModel) {
     val apiUrl by model.apiUrl.collectAsState()
     val scope = rememberCoroutineScope()
 
+    val accountMode = firstRun.accountMode
+    val isGuest = accountMode.isGuestLike
+    val isLinked = accountMode == TvAccountMode.Linked
+    val isStandalone = accountMode == TvAccountMode.Standalone
+
     var lanDiscovery by remember(settings) { mutableStateOf(settings.lanDiscovery) }
     var privateRouting by remember(settings) { mutableStateOf(settings.privateRouting) }
     var p2pOnlyMeta by remember(settings) { mutableStateOf(settings.p2pOnlyMetadata) }
     var cacheMaxGb by remember(settings) { mutableIntStateOf(settings.cacheMaxGb.coerceIn(0, 500)) }
     var renameKey by remember { mutableStateOf<String?>(null) }
     var renameDraft by remember { mutableStateOf("") }
+    var showChannelDetails by remember { mutableStateOf(false) }
     var showRelayAdvanced by remember { mutableStateOf(false) }
     var relayDraft by remember { mutableStateOf(RelayPeerSettings()) }
     var relayBusy by remember { mutableStateOf(false) }
@@ -75,27 +81,41 @@ fun TvAccountScreen(model: TvModel) {
         relayBusy = false
     }
 
-    val syncFocus = remember { FocusRequester() }
+    val primaryFocus = remember { FocusRequester() }
     val accountListState = rememberLazyListState()
-    LaunchedEffect(Unit) {
+    LaunchedEffect(accountMode) {
         delay(180)
-        runCatching { syncFocus.requestFocus() }
+        runCatching { primaryFocus.requestFocus() }
         accountListState.scrollToItem(0)
     }
+
+    val writers = identity?.writers.orEmpty()
+    val deviceCount = writers.size.coerceAtLeast(1)
+    val guestSummary = remember(firstRun.hasKeptGuestData, firstRun.accountMode) {
+        model.guestDataSummary()
+    }
+    val accountLabel = firstRun.accountName.ifBlank { "your phone" }
 
     Column(
         modifier = Modifier.fillMaxSize(),
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
         TvSectionHeader(
-            title = "Account, Sync & TV Settings",
-            subtitle = "Link this TV to your PearTube account, approve other devices, or adjust network privacy.",
-            trailing = {
-                TvFocusButton(
-                    label = "Sync Now",
-                    modifier = Modifier.focusRequester(syncFocus),
-                    onClick = { model.syncFromAccount() },
-                )
+            title = "Account & TV Settings",
+            subtitle = if (isGuest) {
+                "Link this TV to your phone or adjust network and storage settings."
+            } else {
+                "Manage linked devices, passphrase vault, and network settings."
+            },
+            trailing = if (!isGuest) {
+                {
+                    TvFocusButton(
+                        label = "Sync Now",
+                        onClick = { model.syncFromAccount() },
+                    )
+                }
+            } else {
+                null
             },
         )
         LazyColumn(
@@ -104,80 +124,7 @@ fun TvAccountScreen(model: TvModel) {
             verticalArrangement = Arrangement.spacedBy(16.dp),
             contentPadding = PaddingValues(top = 2.dp, bottom = 28.dp),
         ) {
-
-        // Sync & Linking Card
-        item {
-            Column(
-                Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(18.dp))
-                    .background(TvCard)
-                    .border(1.dp, TvLine, RoundedCornerShape(18.dp))
-                    .padding(18.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text("Account Sync", color = TvInk, fontSize = 18.sp, fontWeight = FontWeight.Bold)
-                        val syncLine = when {
-                            vaultStatus.configured && vaultStatus.locked -> "Vault locked · unlock to sync account state"
-                            syncStatus.open -> "Encrypted sync active · ${syncStatus.recordCount} records · ${syncStatus.authenticatedPeers} peers"
-                            else -> "Standalone TV identity · pair with your phone or Mac to share library & providers"
-                        }
-                        Text(syncLine, color = TvDim, fontSize = 13.sp)
-                        identity?.channel?.takeIf { it.isNotBlank() }?.let { ch ->
-                            Text("Channel: ${ch.take(16)}…${ch.takeLast(8)}", color = TvMuted, fontSize = 12.sp)
-                        }
-                    }
-                    TvBadge(
-                        text = if (syncStatus.open && !vaultStatus.locked) "Synced" else if (vaultStatus.locked) "Locked" else "Local",
-                        color = if (syncStatus.open && !vaultStatus.locked) TvAccent else TvWarn,
-                        background = if (syncStatus.open && !vaultStatus.locked) TvAccentSoft else TvWarnSoft,
-                    )
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    TvFocusButton("Link TV to Account", primary = true, onClick = model::openPairJoinOverlay)
-                    TvFocusButton("Add Another Device", onClick = model::startAddDevice)
-                }
-            }
-        }
-
-        // Vault Card
-        item {
-            Column(
-                Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(18.dp))
-                    .background(TvCard)
-                    .border(1.dp, TvLine, RoundedCornerShape(18.dp))
-                    .padding(18.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text("Passphrase Vault", color = TvInk, fontSize = 18.sp, fontWeight = FontWeight.Bold)
-                        val desc = when {
-                            !vaultStatus.configured -> "Optional passphrase protection for account keys on this TV."
-                            vaultStatus.locked -> "Vault is locked (${vaultStatus.pendingCount} pending updates queued)."
-                            else -> "Vault is unlocked and syncing."
-                        }
-                        Text(desc, color = TvDim, fontSize = 13.sp)
-                    }
-                    if (!vaultStatus.configured) {
-                        TvFocusButton("Set Up Passphrase", onClick = model::openVaultUnlockOverlay)
-                    } else if (vaultStatus.locked) {
-                        TvFocusButton("Unlock Vault", primary = true, onClick = model::openVaultUnlockOverlay)
-                    } else {
-                        TvFocusButton("Lock Vault", accent = TvWarn, onClick = model::lockVault)
-                    }
-                }
-            }
-        }
-
-        // Linked Devices (equal owners)
-        val writers = identity?.writers.orEmpty()
-        val ownerCount = writers.count { it.role.equals("owner", ignoreCase = true) }
-        if (writers.isNotEmpty()) {
+            // Top Account Card (state-specific: Guest / Linked / Standalone)
             item {
                 Column(
                     Modifier
@@ -185,277 +132,472 @@ fun TvAccountScreen(model: TvModel) {
                         .clip(RoundedCornerShape(18.dp))
                         .background(TvCard)
                         .border(1.dp, TvLine, RoundedCornerShape(18.dp))
-                        .padding(18.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                        .padding(20.dp),
+                    verticalArrangement = Arrangement.spacedBy(14.dp),
                 ) {
-                    Text("Paired Devices (${writers.size})", color = TvInk, fontSize = 18.sp, fontWeight = FontWeight.Bold)
-                    writers.forEach { w ->
-                        val customAlias = w.alias.takeIf { it.isNotBlank() && !it.equals("primary", ignoreCase = true) }
-                        val title = customAlias ?: if (w.selfDevice) "This TV" else "Paired device (${w.key.take(6)})"
-                        val canRemove = !w.selfDevice && identity?.role == "owner" && (!w.role.equals("owner", ignoreCase = true) || ownerCount > 1)
-                        Column(
-                            Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(TvSurface)
-                                .border(1.dp, TvLine, RoundedCornerShape(12.dp))
-                                .padding(12.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
+                    when {
+                        isGuest -> {
+                            Text(
+                                text = "This TV isn't linked",
+                                color = TvInk,
+                                fontSize = 22.sp,
+                                fontWeight = FontWeight.Bold,
+                            )
+                            Text(
+                                text = "Link it to see your library and history from your phone.",
+                                color = TvDim,
+                                fontSize = 18.sp,
+                                lineHeight = 25.sp,
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                TvFocusButton(
+                                    label = "Link with your phone",
+                                    primary = true,
+                                    onClick = model::startLinkCandidate,
+                                    modifier = Modifier.focusRequester(primaryFocus),
+                                )
+                                TvFocusButton(
+                                    label = "Start a new channel",
+                                    onClick = model::openStartNewChannelConfirm,
+                                )
+                            }
+                        }
+
+                        isLinked -> {
+                            val devicesWord = if (deviceCount == 1) "device" else "devices"
+                            val statusLine = when {
+                                vaultStatus.configured && vaultStatus.locked ->
+                                    "Vault locked · unlock to sync account state"
+                                syncStatus.open ->
+                                    "Up to date · $deviceCount $devicesWord"
+                                else ->
+                                    "Linked · $deviceCount $devicesWord"
+                            }
                             Row(
                                 Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(12.dp),
                             ) {
-                                Column(Modifier.weight(1f)) {
-                                    Text(if (w.selfDevice && customAlias != null) "$title (This TV)" else title, color = TvInk, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
-                                    Text(if (w.selfDevice) "This TV · Owner" else "Paired device · Owner", color = TvDim, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Text(
+                                        text = "Linked to $accountLabel",
+                                        color = TvInk,
+                                        fontSize = 22.sp,
+                                        fontWeight = FontWeight.Bold,
+                                    )
+                                    Text(
+                                        text = statusLine,
+                                        color = TvDim,
+                                        fontSize = 18.sp,
+                                    )
                                 }
-                                TvFocusButton("Rename", onClick = {
-                                    renameKey = w.key
-                                    renameDraft = customAlias.orEmpty()
-                                })
-                                if (canRemove) {
-                                    TvFocusButton("Remove", accent = TvDanger, onClick = { model.revokeWriter(w.key) })
+                                TvBadge(
+                                    text = if (vaultStatus.configured && vaultStatus.locked) "Locked" else "Linked",
+                                    color = if (vaultStatus.configured && vaultStatus.locked) TvWarn else TvAccent,
+                                    background = if (vaultStatus.configured && vaultStatus.locked) TvWarnSoft else TvAccentSoft,
+                                    fontSize = 15.sp,
+                                )
+                            }
+                            if (showChannelDetails) {
+                                identity?.channel?.takeIf { it.isNotBlank() }?.let { ch ->
+                                    Text(
+                                        text = "Channel key: ${ch.take(16)}…${ch.takeLast(8)}",
+                                        color = TvDim,
+                                        fontSize = 15.sp,
+                                    )
                                 }
                             }
-                            if (renameKey == w.key) {
-                                TvTextField(
-                                    value = renameDraft,
-                                    onValueChange = { renameDraft = it },
-                                    placeholder = title,
-                                    imeAction = ImeAction.Done,
-                                    onSubmit = {
-                                        val clean = renameDraft.trim()
-                                        if (clean.isNotEmpty()) {
-                                            model.renameWriter(w.key, clean)
-                                            renameKey = null
-                                        }
-                                    },
+                            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                TvFocusButton(
+                                    label = "Add Another Device",
+                                    primary = true,
+                                    onClick = model::startAddDevice,
+                                    modifier = Modifier.focusRequester(primaryFocus),
                                 )
-                                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                    TvFocusButton("Save", primary = true, onClick = {
-                                        val clean = renameDraft.trim()
-                                        if (clean.isNotEmpty()) {
-                                            model.renameWriter(w.key, clean)
-                                            renameKey = null
-                                        }
-                                    })
-                                    TvFocusButton("Cancel", onClick = { renameKey = null })
+                                if (!identity?.channel.isNullOrBlank()) {
+                                    TvFocusButton(
+                                        label = if (showChannelDetails) "Hide Details" else "Details",
+                                        onClick = { showChannelDetails = !showChannelDetails },
+                                    )
+                                }
+                            }
+                            if (firstRun.hasKeptGuestData && guestSummary.hasAny) {
+                                Row(
+                                    Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .background(TvSurface)
+                                        .border(1.dp, TvLine, RoundedCornerShape(14.dp))
+                                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                        Text(
+                                            text = "Guest history on this TV",
+                                            color = TvInk,
+                                            fontSize = 18.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                        )
+                                        Text(
+                                            text = guestSummary.nonZeroLines().joinToString(" · "),
+                                            color = TvDim,
+                                            fontSize = 15.sp,
+                                        )
+                                    }
+                                    TvFocusButton(
+                                        label = "Add to my account",
+                                        primary = true,
+                                        onClick = model::openGuestDataImportFromAccount,
+                                    )
+                                }
+                            }
+                        }
+
+                        isStandalone -> {
+                            Row(
+                                Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Text(
+                                        text = "This TV's own channel",
+                                        color = TvInk,
+                                        fontSize = 22.sp,
+                                        fontWeight = FontWeight.Bold,
+                                    )
+                                    Text(
+                                        text = "Add your phone so you don't lose this channel.",
+                                        color = TvDim,
+                                        fontSize = 18.sp,
+                                    )
+                                }
+                                TvBadge(
+                                    text = "This TV",
+                                    color = TvWarn,
+                                    background = TvWarnSoft,
+                                    fontSize = 15.sp,
+                                )
+                            }
+                            if (showChannelDetails) {
+                                identity?.channel?.takeIf { it.isNotBlank() }?.let { ch ->
+                                    Text(
+                                        text = "Channel key: ${ch.take(16)}…${ch.takeLast(8)}",
+                                        color = TvDim,
+                                        fontSize = 15.sp,
+                                    )
+                                }
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                TvFocusButton(
+                                    label = "Add a phone",
+                                    primary = true,
+                                    onClick = model::startAddDevice,
+                                    modifier = Modifier.focusRequester(primaryFocus),
+                                )
+                                TvFocusButton(
+                                    label = "Link with your phone",
+                                    onClick = model::startLinkCandidate,
+                                )
+                                if (!identity?.channel.isNullOrBlank()) {
+                                    TvFocusButton(
+                                        label = if (showChannelDetails) "Hide Details" else "Details",
+                                        onClick = { showChannelDetails = !showChannelDetails },
+                                    )
                                 }
                             }
                         }
                     }
                 }
             }
-        }
 
-        // Network & Storage Settings
-        item {
-            Column(
-                Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(18.dp))
-                    .background(TvCard)
-                    .border(1.dp, TvLine, RoundedCornerShape(18.dp))
-                    .padding(18.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                TvSectionHeader("Network & Storage")
-                TvSwitchRow(
-                    title = "LAN Discovery & Direct Cast",
-                    subtitle = "Discover peers and cast devices over local Wi-Fi/Ethernet.",
-                    checked = lanDiscovery,
-                    onToggle = { lanDiscovery = it },
-                )
-                TvSwitchRow(
-                    title = "Private 2-Hop P2P Routing",
-                    subtitle = "Route P2P traffic through privacy guard relays.",
-                    checked = privateRouting,
-                    onToggle = { privateRouting = it },
-                )
-                TvSwitchRow(
-                    title = "P2P-Only Metadata & Artwork",
-                    subtitle = "Never contact clearnet metadata/artwork servers; fail closed.",
-                    checked = p2pOnlyMeta,
-                    onToggle = { p2pOnlyMeta = it },
-                )
-                Row(
+            // Vault Card (hidden in Guest mode)
+            if (!isGuest) {
+                item {
+                    Column(
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(18.dp))
+                            .background(TvCard)
+                            .border(1.dp, TvLine, RoundedCornerShape(18.dp))
+                            .padding(20.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text("Passphrase Vault", color = TvInk, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                                val desc = when {
+                                    !vaultStatus.configured -> "Optional passphrase protection for account keys on this TV."
+                                    vaultStatus.locked -> "Vault is locked (${vaultStatus.pendingCount} pending updates queued)."
+                                    else -> "Vault is unlocked and syncing."
+                                }
+                                Text(desc, color = TvDim, fontSize = 15.sp)
+                            }
+                            if (!vaultStatus.configured) {
+                                TvFocusButton("Set Up Passphrase", onClick = model::openVaultUnlockOverlay)
+                            } else if (vaultStatus.locked) {
+                                TvFocusButton("Unlock Vault", primary = true, onClick = model::openVaultUnlockOverlay)
+                            } else {
+                                TvFocusButton("Lock Vault", accent = TvWarn, onClick = model::lockVault)
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Linked Devices (hidden in Guest mode)
+            val ownerCount = writers.count { it.role.equals("owner", ignoreCase = true) }
+            if (!isGuest && writers.isNotEmpty()) {
+                item {
+                    Column(
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(18.dp))
+                            .background(TvCard)
+                            .border(1.dp, TvLine, RoundedCornerShape(18.dp))
+                            .padding(20.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Text("Paired Devices (${writers.size})", color = TvInk, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                        writers.forEach { w ->
+                            val customAlias = w.alias.takeIf { it.isNotBlank() && !it.equals("primary", ignoreCase = true) }
+                            val title = customAlias ?: if (w.selfDevice) "This TV" else "Paired device (${w.key.take(6)})"
+                            val canRemove = !w.selfDevice && identity?.role == "owner" &&
+                                (!w.role.equals("owner", ignoreCase = true) || ownerCount > 1)
+                            Column(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(TvSurface)
+                                    .border(1.dp, TvLine, RoundedCornerShape(12.dp))
+                                    .padding(14.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Row(
+                                    Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                ) {
+                                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                        Text(
+                                            text = if (w.selfDevice && customAlias != null) "$title (This TV)" else title,
+                                            color = TvInk,
+                                            fontSize = 18.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                        )
+                                        Text(
+                                            text = if (w.selfDevice) "This TV · Owner" else "Paired device · Owner",
+                                            color = TvDim,
+                                            fontSize = 15.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                    TvFocusButton("Rename", onClick = {
+                                        renameKey = w.key
+                                        renameDraft = customAlias.orEmpty()
+                                    })
+                                    if (canRemove) {
+                                        TvFocusButton("Remove", accent = TvDanger, onClick = { model.revokeWriter(w.key) })
+                                    }
+                                }
+                                if (renameKey == w.key) {
+                                    TvTextField(
+                                        value = renameDraft,
+                                        onValueChange = { renameDraft = it },
+                                        placeholder = title,
+                                        imeAction = ImeAction.Done,
+                                        onSubmit = {
+                                            val clean = renameDraft.trim()
+                                            if (clean.isNotEmpty()) {
+                                                model.renameWriter(w.key, clean)
+                                                renameKey = null
+                                            }
+                                        },
+                                    )
+                                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                        TvFocusButton("Save", primary = true, onClick = {
+                                            val clean = renameDraft.trim()
+                                            if (clean.isNotEmpty()) {
+                                                model.renameWriter(w.key, clean)
+                                                renameKey = null
+                                            }
+                                        })
+                                        TvFocusButton("Cancel", onClick = { renameKey = null })
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Network & Storage Settings
+            item {
+                Column(
                     Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(TvSurface)
-                        .border(1.dp, TvLine, RoundedCornerShape(14.dp))
-                        .padding(14.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                        .clip(RoundedCornerShape(18.dp))
+                        .background(TvCard)
+                        .border(1.dp, TvLine, RoundedCornerShape(18.dp))
+                        .padding(20.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    Column(Modifier.weight(1f)) {
-                        val ceilingText = if (cacheMaxGb == 0) "Unlimited (Relay)" else "$cacheMaxGb GB"
-                        Text("Cache Ceiling: $ceilingText", color = TvInk, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
-                        val usedTxt = status?.let { "Using ${formatBytes(it.cachedBytes)} of ${formatBytes(it.cacheMaxBytes)}" } ?: ""
-                        if (usedTxt.isNotEmpty()) Text(usedTxt, color = TvDim, fontSize = 12.sp)
-                    }
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        TvFocusButton("-5 GB", onClick = { cacheMaxGb = (cacheMaxGb - 5).coerceAtLeast(0) })
-                        TvFocusButton("+5 GB", onClick = { cacheMaxGb = (cacheMaxGb + 5).coerceAtMost(500) })
-                        TvFocusButton("Clear Cache", accent = TvWarn, onClick = model::clearCache)
-                    }
-                }
-                TvFocusButton("Apply Network & Storage Settings", primary = true, onClick = {
-                    model.updateNetworkSettings(
-                        lanDiscovery = lanDiscovery,
-                        privateRouting = privateRouting,
-                        p2pOnlyMetadata = p2pOnlyMeta,
-                        cacheMaxGb = cacheMaxGb,
+                    TvSectionHeader("Network & Storage")
+                    TvSwitchRow(
+                        title = "LAN Discovery & Direct Cast",
+                        subtitle = "Discover peers and cast devices over local Wi-Fi/Ethernet.",
+                        checked = lanDiscovery,
+                        onToggle = { lanDiscovery = it },
                     )
-                })
+                    TvSwitchRow(
+                        title = "Private 2-Hop P2P Routing",
+                        subtitle = "Route P2P traffic through privacy guard relays.",
+                        checked = privateRouting,
+                        onToggle = { privateRouting = it },
+                    )
+                    TvSwitchRow(
+                        title = "P2P-Only Metadata & Artwork",
+                        subtitle = "Never contact clearnet metadata/artwork servers; fail closed.",
+                        checked = p2pOnlyMeta,
+                        onToggle = { p2pOnlyMeta = it },
+                    )
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(TvSurface)
+                            .border(1.dp, TvLine, RoundedCornerShape(14.dp))
+                            .padding(14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            val ceilingText = if (cacheMaxGb == 0) "Unlimited (Relay)" else "$cacheMaxGb GB"
+                            Text("Cache Ceiling: $ceilingText", color = TvInk, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
+                            val usedTxt = status?.let { "Using ${formatBytes(it.cachedBytes)} of ${formatBytes(it.cacheMaxBytes)}" } ?: ""
+                            if (usedTxt.isNotEmpty()) Text(usedTxt, color = TvDim, fontSize = 15.sp)
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            TvFocusButton("-5 GB", onClick = { cacheMaxGb = (cacheMaxGb - 5).coerceAtLeast(0) })
+                            TvFocusButton("+5 GB", onClick = { cacheMaxGb = (cacheMaxGb + 5).coerceAtMost(500) })
+                            TvFocusButton("Clear Cache", accent = TvWarn, onClick = model::clearCache)
+                        }
+                    }
+                    TvFocusButton("Apply Network & Storage Settings", primary = true, onClick = {
+                        model.updateNetworkSettings(
+                            lanDiscovery = lanDiscovery,
+                            privateRouting = privateRouting,
+                            p2pOnlyMetadata = p2pOnlyMeta,
+                            cacheMaxGb = cacheMaxGb,
+                        )
+                    })
+                }
             }
-        }
 
-        // Progressive Disclosure: Full Relay & Advanced Mode
-        item {
-            Column(
-                Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(18.dp))
-                    .background(TvCard)
-                    .border(1.dp, TvLine, RoundedCornerShape(18.dp))
-                    .padding(18.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                Row(
-                    Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
+            // Progressive Disclosure: Full Relay & Advanced Mode
+            item {
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(18.dp))
+                        .background(TvCard)
+                        .border(1.dp, TvLine, RoundedCornerShape(18.dp))
+                        .padding(20.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text("Relay & Advanced Mode", color = TvInk, fontSize = 18.sp, fontWeight = FontWeight.Bold)
-                        Text(
-                            "Optionally run this TV as a full PearTube relay: answer global searches, mirror channels, and seed P2P metadata.",
-                            color = TvDim,
-                            fontSize = 13.sp,
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text("Relay & Advanced Mode", color = TvInk, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                            Text(
+                                "Optionally run this TV as a full PearTube relay: answer global searches, mirror channels, and seed P2P metadata.",
+                                color = TvDim,
+                                fontSize = 15.sp,
+                            )
+                        }
+                        TvFocusButton(
+                            label = if (showRelayAdvanced) "Hide Advanced" else "Configure Relay",
+                            onClick = { showRelayAdvanced = !showRelayAdvanced },
                         )
                     }
-                    TvFocusButton(
-                        label = if (showRelayAdvanced) "Hide Advanced" else "Configure Relay",
-                        onClick = { showRelayAdvanced = !showRelayAdvanced },
-                    )
-                }
 
-                if (showRelayAdvanced) {
-                    TvSwitchRow(
-                        title = "Answer Global Searches",
-                        subtitle = "Offer verified media held on this TV to other PearTube peers.",
-                        checked = relayDraft.globalSearch,
-                        onToggle = { relayDraft = relayDraft.copy(globalSearch = it) },
-                    )
-                    TvSwitchRow(
-                        title = "List Followed Channels in Directory",
-                        subtitle = "Publish followed channels so other peers can discover them.",
-                        checked = relayDraft.directory,
-                        onToggle = { relayDraft = relayDraft.copy(directory = it) },
-                    )
-                    TvSwitchRow(
-                        title = "Mirror & Replicate Channels",
-                        subtitle = "Keep followed libraries seeded in the background (${relayDraft.replicateMbps} Mbps cap).",
-                        checked = relayDraft.replicate,
-                        onToggle = { relayDraft = relayDraft.copy(replicate = it) },
-                    )
-                    TvSwitchRow(
-                        title = "Seed Full P2P Metadata & Artwork",
-                        subtitle = "Share posters, backdrops, and metadata graphs with other peers.",
-                        checked = relayDraft.seedFullMetadata,
-                        onToggle = { relayDraft = relayDraft.copy(seedFullMetadata = it) },
-                    )
-                    TvSwitchRow(
-                        title = "Auto-Rechunk Legacy Blobs",
-                        subtitle = "Convert older shared blob slots into uniform 512 KiB cores.",
-                        checked = relayDraft.rechunk,
-                        onToggle = { relayDraft = relayDraft.copy(rechunk = it) },
-                    )
-                    relayMessage?.let { msg ->
-                        Text(msg, color = TvAccent, fontSize = 13.sp)
-                    }
-                    TvFocusButton(
-                        label = "Apply Relay Settings",
-                        primary = true,
-                        busy = relayBusy,
-                        onClick = {
-                            val base = apiUrl?.takeIf { it.isNotBlank() } ?: return@TvFocusButton
-                            scope.launch {
-                                relayBusy = true
-                                relayMessage = null
-                                val payload = JSONObject()
-                                    .put("globalSearch", relayDraft.globalSearch)
-                                    .put("directory", relayDraft.directory)
-                                    .put("replicate", relayDraft.replicate)
-                                    .put("seedFullMetadata", relayDraft.seedFullMetadata)
-                                    .put("rechunk", relayDraft.rechunk)
-                                LoopbackApi { base }.updateRelaySettings(payload)
-                                    .onSuccess { updated ->
-                                        relayDraft = updated
-                                        relayMessage = if (updated.restartNeeded.isEmpty()) {
-                                            "Relay settings applied live."
-                                        } else {
-                                            "Saved. Reconnect required for: ${updated.restartNeeded.joinToString(", ")}"
+                    if (showRelayAdvanced) {
+                        TvSwitchRow(
+                            title = "Answer Global Searches",
+                            subtitle = "Offer verified media held on this TV to other PearTube peers.",
+                            checked = relayDraft.globalSearch,
+                            onToggle = { relayDraft = relayDraft.copy(globalSearch = it) },
+                        )
+                        TvSwitchRow(
+                            title = "List Followed Channels in Directory",
+                            subtitle = "Publish followed channels so other peers can discover them.",
+                            checked = relayDraft.directory,
+                            onToggle = { relayDraft = relayDraft.copy(directory = it) },
+                        )
+                        TvSwitchRow(
+                            title = "Mirror & Replicate Channels",
+                            subtitle = "Keep followed libraries seeded in the background (${relayDraft.replicateMbps} Mbps cap).",
+                            checked = relayDraft.replicate,
+                            onToggle = { relayDraft = relayDraft.copy(replicate = it) },
+                        )
+                        TvSwitchRow(
+                            title = "Seed Full P2P Metadata & Artwork",
+                            subtitle = "Share posters, backdrops, and metadata graphs with other peers.",
+                            checked = relayDraft.seedFullMetadata,
+                            onToggle = { relayDraft = relayDraft.copy(seedFullMetadata = it) },
+                        )
+                        TvSwitchRow(
+                            title = "Auto-Rechunk Legacy Blobs",
+                            subtitle = "Convert older shared blob slots into uniform 512 KiB cores.",
+                            checked = relayDraft.rechunk,
+                            onToggle = { relayDraft = relayDraft.copy(rechunk = it) },
+                        )
+                        relayMessage?.let { msg ->
+                            Text(msg, color = TvAccent, fontSize = 15.sp)
+                        }
+                        TvFocusButton(
+                            label = "Apply Relay Settings",
+                            primary = true,
+                            busy = relayBusy,
+                            onClick = {
+                                val base = apiUrl?.takeIf { it.isNotBlank() } ?: return@TvFocusButton
+                                scope.launch {
+                                    relayBusy = true
+                                    relayMessage = null
+                                    val payload = JSONObject()
+                                        .put("globalSearch", relayDraft.globalSearch)
+                                        .put("directory", relayDraft.directory)
+                                        .put("replicate", relayDraft.replicate)
+                                        .put("seedFullMetadata", relayDraft.seedFullMetadata)
+                                        .put("rechunk", relayDraft.rechunk)
+                                    LoopbackApi { base }.updateRelaySettings(payload)
+                                        .onSuccess { updated ->
+                                            relayDraft = updated
+                                            relayMessage = if (updated.restartNeeded.isEmpty()) {
+                                                "Relay settings applied live."
+                                            } else {
+                                                "Saved. Reconnect required for: ${updated.restartNeeded.joinToString(", ")}"
+                                            }
                                         }
-                                    }
-                                    .onFailure { err ->
-                                        relayMessage = err.message ?: "Failed to update relay settings."
-                                    }
-                                relayBusy = false
-                            }
-                        },
-                    )
+                                        .onFailure { err ->
+                                            relayMessage = err.message ?: "Failed to update relay settings."
+                                        }
+                                    relayBusy = false
+                                }
+                            },
+                        )
+                    }
                 }
             }
-        }
-        }
-    }
-}
-
-@Composable
-fun TvPairJoinOverlay(model: TvModel) {
-    val pairBusy by model.pairBusy.collectAsState()
-    val pairError by model.pairError.collectAsState()
-    var input by remember { mutableStateOf("") }
-
-    TvModalOverlay(
-        title = "Link This TV to Your Account",
-        subtitle = "On your phone or Mac, open Settings → Account & Devices → Add a device, then enter the PT-... code here (or enter your 12/24-word recovery phrase).",
-        onDismiss = model::dismissOverlay,
-        maxWidth = 720.dp,
-    ) {
-        pairError?.let { err ->
-            TvBanner(text = err, isError = true)
-        }
-        TvTextField(
-            value = input,
-            onValueChange = { input = it },
-            placeholder = "PT-XXXX-XXXX-... or 12/24 recovery words",
-            imeAction = ImeAction.Done,
-            onSubmit = {
-                val trimmed = input.trim()
-                if (trimmed.contains(' ') && trimmed.split(Regex("\\s+")).size >= 12) {
-                    model.linkWithRecoveryPhrase(trimmed)
-                } else {
-                    model.joinDeviceWithInvite(trimmed)
-                }
-            },
-        )
-        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            TvFocusButton(
-                label = "Link with Invite Code",
-                primary = true,
-                busy = pairBusy,
-                onClick = { model.joinDeviceWithInvite(input) },
-            )
-            TvFocusButton(
-                label = "Link with Recovery Phrase",
-                busy = pairBusy,
-                onClick = { model.linkWithRecoveryPhrase(input) },
-            )
         }
     }
 }
@@ -480,7 +622,7 @@ fun TvPairApproveOverlay(model: TvModel) {
 
     TvModalOverlay(
         title = "Add Another Device to This TV's Account",
-        subtitle = "Scan this QR code on a new device to join this TV's account. To join your phone's existing account instead, use Link TV to Account.",
+        subtitle = "Scan this QR code on a new device to join this TV's account.",
         onDismiss = model::cancelAddDevice,
         maxWidth = 760.dp,
         autoFocusClose = false,
@@ -500,7 +642,7 @@ fun TvPairApproveOverlay(model: TvModel) {
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 Text("Pairing Request from ${req.deviceName}", color = TvInk, fontSize = 18.sp, fontWeight = FontWeight.Bold)
-                Text("Confirm that the security code matches on both devices:", color = TvDim, fontSize = 14.sp)
+                Text("Confirm that the security code matches on both devices:", color = TvDim, fontSize = 15.sp)
                 Text(req.sasCode, color = TvAccent, fontSize = 28.sp, fontWeight = FontWeight.Bold, letterSpacing = 2.sp)
                 Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     TvFocusButton(
@@ -521,10 +663,10 @@ fun TvPairApproveOverlay(model: TvModel) {
                 }
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     if (pairStatus.code.isNotBlank()) {
-                        Text("Pairing Code", color = TvDim, fontSize = 13.sp)
+                        Text("Pairing Code", color = TvDim, fontSize = 15.sp)
                         Text(pairStatus.code, color = TvInk, fontSize = 20.sp, fontWeight = FontWeight.Bold)
                     }
-                    Text("Waiting for device to connect…", color = TvDim, fontSize = 14.sp)
+                    Text("Waiting for device to connect…", color = TvDim, fontSize = 15.sp)
                     TvFocusButton(
                         label = "Refresh Status",
                         onClick = model::refreshAccountDetails,
@@ -574,38 +716,5 @@ fun TvVaultUnlockOverlay(model: TvModel) {
                 else model.setupPassphraseVault(passphrase)
             },
         )
-    }
-}
-
-@Composable
-fun TvPendingMigrationOverlay(model: TvModel) {
-    val pending by model.pendingMigration.collectAsState()
-    val pairBusy by model.pairBusy.collectAsState()
-    val pairError by model.pairError.collectAsState()
-    val item = pending ?: return
-
-    TvModalOverlay(
-        title = "Keep Existing TV Library?",
-        subtitle = "This TV currently holds ${item.localEntryCount} local item(s). Choose whether to import them into your linked account or replace them.",
-        onDismiss = model::dismissLocalMigration,
-        maxWidth = 680.dp,
-    ) {
-        pairError?.let { err ->
-            TvBanner(text = err, isError = true)
-        }
-        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            TvFocusButton(
-                label = "Import & Link",
-                primary = true,
-                busy = pairBusy,
-                onClick = { model.resolveLocalMigration(importLocalItems = true) },
-            )
-            TvFocusButton(
-                label = "Replace with Account",
-                accent = TvWarn,
-                busy = pairBusy,
-                onClick = { model.resolveLocalMigration(importLocalItems = false) },
-            )
-        }
     }
 }

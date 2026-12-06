@@ -1070,6 +1070,39 @@ class AppModel(private val app: Application) {
     val pairError = MutableStateFlow<String?>(null)
     val showAddDeviceSheet = MutableStateFlow(false)
     val showLinkDeviceSheet = MutableStateFlow(false)
+    val showLinkTvSheet = MutableStateFlow(false)
+    val linkTvState = MutableStateFlow<PhoneLinkTvStep>(PhoneLinkTvStep.Scan)
+
+    private val linkTvController by lazy {
+        PhoneLinkTvController(
+            scope = scope,
+            sheetOpen = showLinkTvSheet,
+            stepFlow = linkTvState,
+            host = object : PhoneLinkTvHost {
+                override fun isVaultLocked(): Boolean =
+                    vaultStatus.value.configured && vaultStatus.value.locked
+
+                override fun defaultDeviceName(): String = this@AppModel.defaultDeviceName()
+
+                override suspend fun pairAccept(uri: String, phoneName: String): Result<PairAcceptResult> =
+                    loopbackApi.pairAccept(uri = uri, phoneName = phoneName)
+
+                override suspend fun pairApprove(requestId: String): Result<PairCandidateApproveResult> =
+                    loopbackApi.pairApprove(requestId)
+
+                override suspend fun pairDeny(requestId: String, reason: String): Result<JSONObject> =
+                    loopbackApi.pairDeny(requestId, reason = reason)
+
+                override suspend fun pairCancel(reason: String): Result<PairStatus> =
+                    loopbackApi.pairCancel(reason)
+
+                override suspend fun onLinkedSuccess() {
+                    refresh()
+                    refreshPairStatus()
+                }
+            },
+        )
+    }
     val linkDeviceInitialCode = MutableStateFlow("")
     val pendingLocalMigration = MutableStateFlow<PendingLocalMigration?>(null)
     val entries = MutableStateFlow<List<Entry>>(emptyList())
@@ -5411,6 +5444,9 @@ class AppModel(private val app: Application) {
                     is Worker.Event.Pair -> {
                         pairStatus.value = event.status
                     }
+                    is Worker.Event.PairUpdate -> {
+                        linkTvController.onRemotePairEvent(event.event)
+                    }
                     is Worker.Event.Fatal -> error.value = event.message
                     Worker.Event.Exited -> error.value = "The P2P worker stopped"
                 }
@@ -8866,6 +8902,30 @@ class AppModel(private val app: Application) {
         pairBusy.value = false
         pairStatus.value = pairStatus.value.copy(joining = null)
         pairError.value = null
+    }
+
+    fun openLinkTvSheet() {
+        linkTvController.open()
+    }
+
+    fun closeLinkTvSheet() {
+        linkTvController.close()
+    }
+
+    fun retryLinkTvScan() {
+        linkTvController.retryScan()
+    }
+
+    fun onLinkTvQrScanned(rawQr: String) {
+        linkTvController.onQrScanned(rawQr)
+    }
+
+    fun approveLinkTv() {
+        linkTvController.approve()
+    }
+
+    fun denyLinkTv(reason: String = "mismatch") {
+        linkTvController.deny(reason)
     }
 
     fun startAddDevice(deviceName: String = defaultDeviceName(), ttlMs: Long = 300_000L) {

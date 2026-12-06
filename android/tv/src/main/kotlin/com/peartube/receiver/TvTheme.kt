@@ -70,6 +70,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -494,11 +495,12 @@ fun TvBadge(
     color: Color = TvInk,
     background: Color = TvSurface,
     modifier: Modifier = Modifier,
+    fontSize: TextUnit = 11.sp,
 ) {
     Text(
         text = text,
         color = color,
-        fontSize = 11.sp,
+        fontSize = fontSize,
         fontWeight = FontWeight.SemiBold,
         maxLines = 1,
         overflow = TextOverflow.Ellipsis,
@@ -692,9 +694,9 @@ fun TvSwitchRow(
         horizontalArrangement = Arrangement.spacedBy(16.dp),
     ) {
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text(title, color = if (focused) TvWhite else TvInk, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+            Text(title, color = if (focused) TvWhite else TvInk, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
             if (!subtitle.isNullOrBlank()) {
-                Text(subtitle, color = TvDim, fontSize = 13.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Text(subtitle, color = TvDim, fontSize = 15.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
             }
         }
         // Clean Apple TV / Wholphin pill toggle switch
@@ -730,9 +732,9 @@ fun TvSectionHeader(
         horizontalArrangement = Arrangement.SpaceBetween,
     ) {
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-            Text(title, color = TvInk, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+            Text(title, color = TvInk, fontSize = 22.sp, fontWeight = FontWeight.Bold)
             if (!subtitle.isNullOrBlank()) {
-                Text(subtitle, color = TvDim, fontSize = 13.sp)
+                Text(subtitle, color = TvDim, fontSize = 15.sp)
             }
         }
         if (trailing != null) {

@@ -239,6 +239,7 @@ data class Status(
     val channel: String = "",
     val writer: String,
     val writable: Boolean = false,
+    val guest: Boolean = false,
     val blobs: String,
     val blobBytes: Long,
     val cachedBytes: Long = 0,
@@ -268,6 +269,7 @@ data class Status(
                 channel = json.optString("channel"),
                 writer = json.optString("writer"),
                 writable = json.optBoolean("writable"),
+                guest = json.optBoolean("guest", false),
                 blobs = json.optString("blobs"),
                 blobBytes = json.optLong("blobBytes"),
                 cachedBytes = json.optLong("cachedBytes"),
@@ -1111,30 +1113,277 @@ data class PairJoining(
     }
 }
 
+data class PairPhoneConnected(
+    val phoneName: String = "",
+    val ownerPub: String = "",
+) {
+    companion object {
+        fun from(json: JSONObject?): PairPhoneConnected? {
+            if (json == null) return null
+            val phoneName = json.optString("phoneName")
+            val ownerPub = json.optString("ownerPub")
+            if (phoneName.isBlank() && ownerPub.isBlank()) return null
+            return PairPhoneConnected(
+                phoneName = phoneName.ifBlank { "PearTube Phone" },
+                ownerPub = ownerPub,
+            )
+        }
+    }
+}
+
+data class PairAccepting(
+    val requestId: String = "",
+    val sessionId: String = "",
+    val sasCode: String = "",
+    val deviceName: String = "",
+    val peerKey: String = "",
+    val state: String = "",
+) {
+    companion object {
+        fun from(json: JSONObject?): PairAccepting? {
+            if (json == null) return null
+            val requestId = json.optString("requestId")
+            val sessionId = json.optString("sessionId")
+            val sasCode = json.optString("sasCode")
+            if (requestId.isBlank() && sessionId.isBlank() && sasCode.isBlank()) return null
+            return PairAccepting(
+                requestId = requestId,
+                sessionId = sessionId,
+                sasCode = sasCode,
+                deviceName = json.optString("deviceName").ifBlank { "PearTube TV" },
+                peerKey = json.optString("peerKey"),
+                state = json.optString("state"),
+            )
+        }
+    }
+}
+
+data class PairEvent(
+    val type: String = "",
+    val role: String = "",
+    val sessionId: String = "",
+    val requestId: String = "",
+    val code: String = "",
+    val phoneName: String = "",
+    val deviceName: String = "",
+    val ownerPub: String = "",
+    val peerKey: String = "",
+    val channelKey: String = "",
+    val accountKey: String = "",
+    val inviterName: String = "",
+    val reopenNeeded: Boolean = false,
+    val step: String = "",
+    val reason: String = "",
+    val rolledBack: Boolean = false,
+    val at: Long = 0L,
+) {
+    companion object {
+        fun from(json: JSONObject?): PairEvent? {
+            if (json == null) return null
+            val type = json.optString("type").trim()
+            if (type.isEmpty()) return null
+            return PairEvent(
+                type = type,
+                role = json.optString("role"),
+                sessionId = json.optString("sessionId"),
+                requestId = json.optString("requestId"),
+                code = json.optString("code").ifBlank { json.optString("sasCode") },
+                phoneName = json.optString("phoneName"),
+                deviceName = json.optString("deviceName"),
+                ownerPub = json.optString("ownerPub"),
+                peerKey = json.optString("peerKey"),
+                channelKey = json.optString("channelKey"),
+                accountKey = json.optString("accountKey"),
+                inviterName = json.optString("inviterName"),
+                reopenNeeded = json.optBoolean("reopenNeeded", false),
+                step = json.optString("step"),
+                reason = json.optString("reason"),
+                rolledBack = json.optBoolean("rolledBack", false),
+                at = json.optLong("at", 0L).coerceAtLeast(0L),
+            )
+        }
+    }
+}
+
 data class PairStatus(
     val active: Boolean = false,
+    val mode: String = "",
     val sessionId: String = "",
     val uri: String = "",
+    val qrPayload: String = "",
     val code: String = "",
     val expiresAt: Long = 0L,
+    val state: String = "",
+    val sasCode: String = "",
+    val phoneConnected: PairPhoneConnected? = null,
     val pendingRequest: PairPendingRequest? = null,
     val joining: PairJoining? = null,
+    val accepting: PairAccepting? = null,
+    val lastEvent: PairEvent? = null,
 ) {
+    val effectiveQrPayload: String get() = qrPayload.ifBlank { uri }
+
     companion object {
         fun from(json: JSONObject?): PairStatus {
             if (json == null) return PairStatus()
             return PairStatus(
                 active = json.optBoolean("active", false),
+                mode = json.optString("mode"),
                 sessionId = json.optString("sessionId"),
                 uri = json.optString("uri"),
+                qrPayload = json.optString("qrPayload"),
                 code = json.optString("code"),
                 expiresAt = json.optLong("expiresAt", 0L).coerceAtLeast(0L),
+                state = json.optString("state"),
+                sasCode = json.optString("sasCode"),
+                phoneConnected = PairPhoneConnected.from(json.optJSONObject("phoneConnected")),
                 pendingRequest = PairPendingRequest.from(json.optJSONObject("pendingRequest")),
                 joining = PairJoining.from(json.optJSONObject("joining")),
+                accepting = PairAccepting.from(json.optJSONObject("accepting")),
+                lastEvent = PairEvent.from(json.optJSONObject("lastEvent")),
             )
         }
     }
 }
+
+data class PairAcceptResult(
+    val mode: String = "candidate",
+    val requestId: String = "",
+    val sessionId: String = "",
+    val sasCode: String = "",
+    val deviceName: String = "PearTube TV",
+    val peerKey: String = "",
+    val state: String = "",
+) {
+    companion object {
+        fun from(json: JSONObject?): PairAcceptResult {
+            if (json == null) return PairAcceptResult()
+            return PairAcceptResult(
+                mode = json.optString("mode", "candidate"),
+                requestId = json.optString("requestId"),
+                sessionId = json.optString("sessionId"),
+                sasCode = json.optString("sasCode"),
+                deviceName = json.optString("deviceName").ifBlank { "PearTube TV" },
+                peerKey = json.optString("peerKey"),
+                state = json.optString("state"),
+            )
+        }
+    }
+}
+
+data class PairCandidateApproveResult(
+    val approved: Boolean = false,
+    val linked: Boolean = false,
+    val reason: String = "",
+    val rolledBack: Boolean = false,
+    val sasCode: String = "",
+    val deviceName: String = "",
+    val channelKey: String = "",
+) {
+    companion object {
+        fun from(json: JSONObject?): PairCandidateApproveResult {
+            if (json == null) return PairCandidateApproveResult()
+            val linked = json.optBoolean("linked", false)
+            return PairCandidateApproveResult(
+                approved = json.optBoolean("approved", linked),
+                linked = linked,
+                reason = json.optString("reason"),
+                rolledBack = json.optBoolean("rolledBack", false),
+                sasCode = json.optString("sasCode"),
+                deviceName = json.optString("deviceName"),
+                channelKey = json.optString("channelKey"),
+            )
+        }
+    }
+}
+
+data class CandidatePairUri(
+    val uri: String,
+    val token: String,
+    val peerKey: String,
+    val lanHost: String = "",
+    val lanPort: Int = 0,
+)
+
+private val PAIR_CANDIDATE_URI_RE = Regex("^peartube:(?://)?pair/([^?#]+)(?:\\?([^#]*))?$", RegexOption.IGNORE_CASE)
+private val HEX64_LOWER_RE = Regex("^[0-9a-f]{64}$")
+private val BASE64URL_RE = Regex("^[A-Za-z0-9_-]+$")
+
+private fun base64UrlDecodedByteLength(token: String): Int? {
+    if (token.isEmpty() || !BASE64URL_RE.matches(token)) return null
+    val mod = token.length % 4
+    if (mod == 1) return null
+    return (token.length / 4) * 3 + when (mod) {
+        2 -> 1
+        3 -> 2
+        else -> 0
+    }
+}
+
+/**
+ * Strictly validates a QR-only candidate pairing URI (`peartube://pair/<token>?m=c&pk=<64-hex>`).
+ * Rejects short codes (`PT-…`, 8-char codes), inviter-mode URIs without `m=c`, missing/invalid `pk`,
+ * or tokens that do not decode to the 48-byte `(sessionId[16] || candidateSecret[32])` payload.
+ */
+fun parseCandidatePairUri(raw: String): Result<CandidatePairUri> {
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty()) {
+        return Result.failure(IllegalArgumentException("Scan the QR code shown on your TV."))
+    }
+    val match = PAIR_CANDIDATE_URI_RE.matchEntire(trimmed)
+        ?: return Result.failure(IllegalArgumentException("Candidate pairing requires a QR code from your TV."))
+    val token = match.groupValues[1].trim()
+    val queryRaw = match.groupValues[2]
+    val decodedLen = base64UrlDecodedByteLength(token)
+    if (decodedLen != 48) {
+        return Result.failure(IllegalArgumentException("Malformed TV pairing QR payload."))
+    }
+    val query = LinkedHashMap<String, String>()
+    if (queryRaw.isNotBlank()) {
+        for (part in queryRaw.split('&')) {
+            if (part.isEmpty()) continue
+            val eq = part.indexOf('=')
+            val k = (if (eq >= 0) part.substring(0, eq) else part).trim()
+            val v = if (eq >= 0) part.substring(eq + 1).trim() else ""
+            if (k.isNotEmpty()) query[k] = v
+        }
+    }
+    val mode = query["m"] ?: query["mode"] ?: ""
+    val isCandidate = mode.equals("c", ignoreCase = true) || mode.equals("candidate", ignoreCase = true)
+    if (!isCandidate) {
+        return Result.failure(IllegalArgumentException("This QR code is not a TV candidate link code."))
+    }
+    val pk = (query["pk"] ?: "").trim().lowercase(Locale.ROOT)
+    if (!HEX64_LOWER_RE.matches(pk)) {
+        return Result.failure(IllegalArgumentException("TV pairing QR code is missing a valid 64-hex peer key."))
+    }
+    var lanHost = ""
+    var lanPort = 0
+    val rawLan = query["lan"].orEmpty()
+    if (rawLan.isNotBlank()) {
+        val decodedLan = runCatching { java.net.URLDecoder.decode(rawLan, "UTF-8") }.getOrDefault(rawLan)
+        val colon = decodedLan.lastIndexOf(':')
+        if (colon > 0) {
+            lanHost = decodedLan.substring(0, colon).trim()
+            lanPort = decodedLan.substring(colon + 1).trim().toIntOrNull() ?: 0
+        }
+    }
+    return Result.success(
+        CandidatePairUri(
+            uri = trimmed,
+            token = token,
+            peerKey = pk,
+            lanHost = lanHost,
+            lanPort = lanPort,
+        ),
+    )
+}
+
+fun formatSasSpaced(code: String): String =
+    code.filter { it.isDigit() }.toCharArray().joinToString(" ")
+
+fun formatSasAccessible(code: String): String =
+    code.filter { it.isDigit() }.toCharArray().joinToString(", ")
 
 data class RecoveryPhraseDraft(
     val mnemonic: String,

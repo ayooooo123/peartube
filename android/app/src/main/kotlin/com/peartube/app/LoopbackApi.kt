@@ -2252,6 +2252,75 @@ class LoopbackApi(private val baseUrlProvider: () -> String?) {
         ).map { EntryInfoResult.from(it) }
     }
 
+    suspend fun ensureVault(): Result<JSONObject> = requestJson(
+        method = "POST",
+        path = "/v1/identity/ensure-vault",
+        body = JSONObject(),
+        readTimeoutMs = 15_000,
+    )
+
+    suspend fun pairStatus(): Result<PairStatus> = requestJson(
+        method = "GET",
+        path = "/v1/pair/status",
+        readTimeoutMs = 10_000,
+    ).map { PairStatus.from(it) }
+
+    suspend fun pairStart(
+        mode: String = "inviter",
+        deviceName: String = "",
+        ttlMs: Long? = null,
+    ): Result<PairStatus> {
+        val body = JSONObject().put("mode", mode)
+        if (deviceName.isNotBlank()) body.put("deviceName", deviceName)
+        if (ttlMs != null && ttlMs > 0L) body.put("ttlMs", ttlMs)
+        return requestJson(
+            method = "POST",
+            path = "/v1/pair/start",
+            body = body,
+            readTimeoutMs = 15_000,
+        ).map { PairStatus.from(it) }
+    }
+
+    suspend fun pairCancel(reason: String = "cancelled"): Result<PairStatus> = requestJson(
+        method = "POST",
+        path = "/v1/pair/cancel",
+        body = JSONObject().put("reason", reason),
+        readTimeoutMs = 10_000,
+    ).map { PairStatus.from(it) }
+
+    suspend fun pairAccept(
+        uri: String,
+        phoneName: String = "",
+        timeoutMs: Long = 120_000L,
+    ): Result<PairAcceptResult> {
+        val body = JSONObject()
+            .put("uri", uri.trim())
+            .put("timeoutMs", timeoutMs)
+        if (phoneName.isNotBlank()) body.put("phoneName", phoneName)
+        return requestJson(
+            method = "POST",
+            path = "/v1/pair/accept",
+            body = body,
+            readTimeoutMs = (timeoutMs + 10_000L).coerceAtMost(Int.MAX_VALUE.toLong()).toInt(),
+        ).map { PairAcceptResult.from(it) }
+    }
+
+    suspend fun pairApprove(requestId: String = ""): Result<PairCandidateApproveResult> = requestJson(
+        method = "POST",
+        path = "/v1/pair/approve",
+        body = JSONObject().put("requestId", requestId),
+        readTimeoutMs = 70_000,
+    ).map { PairCandidateApproveResult.from(it) }
+
+    suspend fun pairDeny(requestId: String = "", reason: String = "denied"): Result<JSONObject> = requestJson(
+        method = "POST",
+        path = "/v1/pair/deny",
+        body = JSONObject()
+            .put("requestId", requestId)
+            .put("reason", reason),
+        readTimeoutMs = 15_000,
+    )
+
     internal suspend fun requestJson(
         method: String,
         path: String,

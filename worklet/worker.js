@@ -316,7 +316,12 @@ async function castOnLan() {
 
 const withDownload = (e) => formatDownload(apiUrl, e)
 
-const report = () => ({ ...(node ? node.status() : idleStatus()), lan: lanNote, apiUrl })
+const report = () => ({
+  ...(node ? node.status() : idleStatus()),
+  lan: lanNote,
+  apiUrl,
+  ...(currentStorageDir ? { storageDir: currentStorageDir } : {})
+})
 
 // Reads wait for a queued start or stop, so they never see the node being replaced.
 async function current() {

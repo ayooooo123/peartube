@@ -170,6 +170,118 @@ class PhoneLinkTvTest {
     }
 
     @Test
+    fun overlappingPhoneScansSerializeAgainstSingleSlotDialerWithoutUnscopedCancelClobberingScanB(): Unit = runBlocking {
+        val tvAUri = "peartube://pair/$validToken?m=c&pk=$validPk"
+        val tvBUri = "peartube://pair/${"B".repeat(64)}?m=c&pk=${"f".repeat(64)}"
+        val tvAAcceptEntered = CompletableDeferred<Unit>()
+        val tvAAcceptGate = CompletableDeferred<Unit>()
+        val events = mutableListOf<String>()
+
+        var inFlightAccepts = 0
+        var maxConcurrentAccepts = 0
+        var activeSlot: PairAcceptResult? = null
+        var unscopedCancelCalls = 0
+
+        val sheetOpen = MutableStateFlow(false)
+        val stepFlow = MutableStateFlow<PhoneLinkTvStep>(PhoneLinkTvStep.Scan)
+        val host = object : PhoneLinkTvHost {
+            override fun isVaultLocked() = false
+            override fun defaultDeviceName() = "Phone"
+            override suspend fun pairAccept(uri: String, phoneName: String): Result<PairAcceptResult> {
+                inFlightAccepts++
+                if (inFlightAccepts > maxConcurrentAccepts) maxConcurrentAccepts = inFlightAccepts
+                try {
+                    return if (uri == tvAUri) {
+                        events += "accept-a-start"
+                        tvAAcceptEntered.complete(Unit)
+                        tvAAcceptGate.await()
+                        val res = PairAcceptResult(
+                            requestId = "req-tv-a",
+                            sessionId = "sess-a",
+                            sasCode = "1111",
+                            deviceName = "Old TV",
+                            peerKey = validPk,
+                            state = "sas",
+                        )
+                        activeSlot = res
+                        events += "accept-a-done"
+                        Result.success(res)
+                    } else {
+                        events += "accept-b-start"
+                        // Single-slot dialer must already have been cleaned up before scan B starts.
+                        assertEquals(null, activeSlot)
+                        val res = PairAcceptResult(
+                            requestId = "req-tv-b",
+                            sessionId = "sess-b",
+                            sasCode = "9999",
+                            deviceName = "New TV",
+                            peerKey = "f".repeat(64),
+                            state = "sas",
+                        )
+                        activeSlot = res
+                        events += "accept-b-done"
+                        Result.success(res)
+                    }
+                } finally {
+                    inFlightAccepts--
+                }
+            }
+            override suspend fun pairApprove(requestId: String): Result<PairCandidateApproveResult> {
+                events += "approve-$requestId"
+                assertEquals(requestId, activeSlot?.requestId)
+                activeSlot = null
+                return Result.success(PairCandidateApproveResult(approved = true, linked = true, deviceName = "New TV"))
+            }
+            override suspend fun pairDeny(requestId: String, reason: String): Result<JSONObject> {
+                events += "deny-$requestId"
+                if (activeSlot?.requestId == requestId) activeSlot = null
+                return Result.success(JSONObject().put("denied", true))
+            }
+            override suspend fun pairCancel(reason: String): Result<PairStatus> {
+                unscopedCancelCalls++
+                events += "cancel-$reason"
+                activeSlot = null
+                return Result.success(PairStatus())
+            }
+        }
+
+        val controller = PhoneLinkTvController(this, sheetOpen, stepFlow, host)
+
+        // Start scan A -> suspend -> close -> reopen -> immediately scan B while A is still in flight.
+        controller.open()
+        controller.onQrScanned(tvAUri)
+        tvAAcceptEntered.await()
+
+        controller.close()
+        controller.open()
+        controller.onQrScanned(tvBUri)
+        assertEquals(PhoneLinkTvStep.Connecting, stepFlow.value)
+
+        // Release A: A must finish & deny its own req-tv-a BEFORE B enters pairAccept.
+        tvAAcceptGate.complete(Unit)
+        val sasB = withTimeout(2_000L) {
+            stepFlow.first { it is PhoneLinkTvStep.ConfirmSas } as PhoneLinkTvStep.ConfirmSas
+        }
+        assertEquals("req-tv-b", sasB.requestId)
+        assertEquals("sess-b", sasB.sessionId)
+        assertEquals("9999", sasB.sasCode)
+        assertEquals(1, maxConcurrentAccepts)
+        assertEquals(0, unscopedCancelCalls)
+        assertEquals("req-tv-b", activeSlot?.requestId)
+        assertEquals(
+            listOf("accept-a-start", "accept-a-done", "deny-req-tv-a", "accept-b-start", "accept-b-done"),
+            events,
+        )
+
+        // Approving scan B succeeds cleanly with scan B's slot intact.
+        controller.approve()
+        val done = withTimeout(2_000L) {
+            stepFlow.first { it is PhoneLinkTvStep.Success } as PhoneLinkTvStep.Success
+        }
+        assertEquals("New TV", done.tvName)
+    }
+
+    @Test
     fun loopbackRoutesMapCandidatePairingAndEnsureVaultToHrpc() {
         val accept = mapLoopbackRouteToHrpc("POST", "/v1/pair/accept", JSONObject().put("uri", "peartube://pair/x"))
         assertEquals("pair.accept", accept?.first)

@@ -6628,6 +6628,15 @@ class TvModel(
     fun hasKeptGuestData(): Boolean =
         _firstRunState.value.hasKeptGuestData
 
+    fun linkedStorageDirOrNull(): String? =
+        _firstRunState.value.linkedStorageDir.takeIf { it.isNotBlank() }
+
+    fun shouldSkipAutoMigrate(): Boolean =
+        TvFirstRunLogic.shouldSkipAutoMigrate(
+            state = _firstRunState.value,
+            hasPendingGuestData = guestDataSummary().hasAny,
+        )
+
     fun chooseJustBrowse() {
         val next = TvFirstRunLogic.chooseJustBrowse(_firstRunState.value)
         _firstRunState.value = next
@@ -6669,7 +6678,10 @@ class TvModel(
                 _settings.value = finalSettings
                 saveSettingsToDisk(finalSettings)
                 clearKeptGuestSnapshot()
-                val done = TvFirstRunLogic.startNewChannelSucceeded(_firstRunState.value)
+                val done = TvFirstRunLogic.startNewChannelSucceeded(
+                    state = _firstRunState.value,
+                    storageDir = started.storageDir,
+                )
                 _firstRunState.value = done
                 persistAccountChoice(done)
                 _navState.value = TvStateLogic.selectTab(_navState.value, TvTab.Home)
@@ -6820,6 +6832,7 @@ class TvModel(
             mode = settled,
             accountName = state.accountName,
             hasKeptGuestData = state.hasKeptGuestData,
+            linkedStorageDir = state.linkedStorageDir,
         )
         scope.launch(diskIo) {
             runCatching { TvPersistedAccountChoice.save(castDir, choice) }
@@ -7037,6 +7050,8 @@ class TvModel(
                     name = defaultTvName(),
                     openAuth = true,
                     vaultKey = effectiveVaultKey,
+                    storageDirOverride = linkedStorageDirOrNull(),
+                    skipAutoMigrate = shouldSkipAutoMigrate(),
                 )
             }.onSuccess { (st, rec) ->
                 _status.value = st
@@ -7164,7 +7179,7 @@ class TvModel(
         val plan = TvStateLogic.planNetworkSettingsUpdate(
             prev = prev,
             next = next,
-            hasLinkedStorage = worker.hasLinkedAccountStorage(),
+            hasLinkedStorage = worker.hasLinkedAccountStorage() || linkedStorageDirOrNull() != null,
         )
         scope.launch {
             if (!plan.shouldReopenNode) {
@@ -7215,6 +7230,8 @@ class TvModel(
                     name = defaultTvName(),
                     openAuth = true,
                     vaultKey = sessionVaultKey,
+                    storageDirOverride = linkedStorageDirOrNull(),
+                    skipAutoMigrate = shouldSkipAutoMigrate(),
                 )
             }.onSuccess { (st, rec) ->
                 _status.value = st

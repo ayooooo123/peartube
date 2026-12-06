@@ -206,7 +206,10 @@ export function resolveStartStorageDir({
   keepCurrentStorage = false,
   currentStorageDir = null
 }) {
-  if (keepCurrentStorage && currentStorageDir) return currentStorageDir
+  if (keepCurrentStorage) {
+    if (!currentStorageDir) throw new Error('No active storage directory to reopen')
+    return currentStorageDir
+  }
   if (explicitStorageDir) return explicitStorageDir
   return resolveSingleStore(opts, trackersDir, defaultFolder)
 }
@@ -218,7 +221,8 @@ export function scheduleLegacyMigrate({
   runningNode,
   storageDir,
   trackersDir,
-  defaultFolder
+  defaultFolder,
+  delayMs = 1500
 }) {
   if (
     skipAutoMigrate ||
@@ -237,6 +241,6 @@ export function scheduleLegacyMigrate({
     runningNode
       .migrateLocalLibrary({ legacyDirs: [primaryDir], cleanupGhosts: true })
       .catch(() => {})
-  }, 1500).unref?.()
+  }, delayMs).unref?.()
   return true
 }

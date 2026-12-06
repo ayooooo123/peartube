@@ -36,6 +36,19 @@ test('resolveStartStorageDir keeps active candidate store and honours explicit e
     })
     assert.equal(explicit, externalDir)
 
+    // keepCurrentStorage=true must fail explicitly if no active storage directory exists.
+    assert.throws(
+      () =>
+        helpers.resolveStartStorageDir({
+          opts,
+          trackersDir,
+          defaultFolder: 'channels-v2',
+          keepCurrentStorage: true,
+          currentStorageDir: null
+        }),
+      /No active storage directory to reopen/
+    )
+
     // Default behaviour falls back to resolveSingleStore (channels-v2).
     const fallback = helpers.resolveStartStorageDir({
       opts,
@@ -48,7 +61,7 @@ test('resolveStartStorageDir keeps active candidate store and honours explicit e
   }
 })
 
-test('scheduleLegacyMigrate suppresses 1.5s auto-migration when skipAutoMigrate is true', async () => {
+test('scheduleLegacyMigrate suppresses auto-migration timer when skipAutoMigrate is true and fires when false', async () => {
   const helpers = await import('../worklet/helpers.js')
   assert.equal(typeof helpers.scheduleLegacyMigrate, 'function')
 
@@ -60,10 +73,16 @@ test('scheduleLegacyMigrate suppresses 1.5s auto-migration when skipAutoMigrate 
     mkdirSync(join(primaryDir, 'corestore'), { recursive: true })
     mkdirSync(activeDir, { recursive: true })
 
+    let migrateCalls = 0
+    let lastMigrateArgs = null
     const fakeNode = {
       closing: false,
       vaultStatus: () => ({ locked: false }),
-      migrateLocalLibrary: async () => ({ migrated: 0 })
+      migrateLocalLibrary: async (opts) => {
+        migrateCalls++
+        lastMigrateArgs = opts
+        return { migrated: 1 }
+      }
     }
 
     const suppressed = helpers.scheduleLegacyMigrate({
@@ -73,9 +92,28 @@ test('scheduleLegacyMigrate suppresses 1.5s auto-migration when skipAutoMigrate 
       runningNode: fakeNode,
       storageDir: activeDir,
       trackersDir,
-      defaultFolder: 'channels-v2'
+      defaultFolder: 'channels-v2',
+      delayMs: 10
     })
     assert.equal(suppressed, false)
+    await new Promise((resolve) => setTimeout(resolve, 40))
+    assert.equal(migrateCalls, 0)
+
+    // Positive control: when skipAutoMigrate is false, the timer actually runs migrateLocalLibrary.
+    const scheduled = helpers.scheduleLegacyMigrate({
+      skipAutoMigrate: false,
+      opts: { tracker: 'a'.repeat(64) },
+      getNode: () => fakeNode,
+      runningNode: fakeNode,
+      storageDir: activeDir,
+      trackersDir,
+      defaultFolder: 'channels-v2',
+      delayMs: 10
+    })
+    assert.equal(scheduled, true)
+    await new Promise((resolve) => setTimeout(resolve, 40))
+    assert.equal(migrateCalls, 1)
+    assert.deepEqual(lastMigrateArgs, { legacyDirs: [primaryDir], cleanupGhosts: true })
   } finally {
     rmSync(base, { recursive: true, force: true })
   }

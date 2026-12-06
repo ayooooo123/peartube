@@ -314,10 +314,12 @@ class ReceiverWorkletSession(
         masterSeed: String? = null,
         forceRefreshStorage: Boolean = false,
         guest: Boolean = false,
+        storageDirOverride: String? = null,
         skipAutoMigrate: Boolean = false,
     ): TvReceiverInfo = startLock.withLock {
-        val legacyIdentityDir = if (!guest) findLegacyReceiverIdentityDir() else null
-        val chosenPeer = legacyIdentityDir?.path ?: pickPeerDir().path
+        val explicitStore = if (guest) null else storageDirOverride?.trim()?.takeIf { it.isNotEmpty() }
+        val legacyIdentityDir = if (!guest && explicitStore == null) findLegacyReceiverIdentityDir() else null
+        val chosenPeer = explicitStore ?: legacyIdentityDir?.path ?: pickPeerDir().path
         val existing = _info.value
         if (existing != null && (accountModeActive || guestModeActive || isStreaming || !forceRefreshStorage || chosenPeer == activePeerDir)) {
             if ((accountModeActive || guestModeActive) && forceRefreshStorage && chosenPeer != castDir) {
@@ -325,7 +327,7 @@ class ReceiverWorkletSession(
             }
             return@withLock existing
         }
-        val shouldStartAccount = !guest && ((settings != null && settings.hasSources) || hasLinkedAccountStorage())
+        val shouldStartAccount = !guest && (explicitStore != null || (settings != null && settings.hasSources) || hasLinkedAccountStorage())
         if (existing == null && (guest || shouldStartAccount)) {
             val effectiveSettings = settings ?: Settings()
             return@withLock startNodeAndReceiverLocked(
@@ -335,7 +337,7 @@ class ReceiverWorkletSession(
                 masterSeed = if (guest) null else masterSeed,
                 vaultKey = if (guest) null else vaultKey,
                 guest = guest,
-                storageDirOverride = if (guest) null else legacyIdentityDir?.path,
+                storageDirOverride = if (guest) null else (explicitStore ?: legacyIdentityDir?.path),
                 skipAutoMigrate = skipAutoMigrate,
             ).second
         }
@@ -858,6 +860,7 @@ class ReceiverWorker(private val appContext: Context) {
         masterSeed: String? = null,
         forceRefreshStorage: Boolean = false,
         guest: Boolean = false,
+        storageDirOverride: String? = null,
         skipAutoMigrate: Boolean = false,
     ): TvReceiverInfo = session.ensureStarted(
         name = name,
@@ -867,6 +870,7 @@ class ReceiverWorker(private val appContext: Context) {
         masterSeed = masterSeed,
         forceRefreshStorage = forceRefreshStorage,
         guest = guest,
+        storageDirOverride = storageDirOverride,
         skipAutoMigrate = skipAutoMigrate,
     )
 

@@ -495,6 +495,23 @@ private fun TvLinkQrScreen(
                     )
                 }
             }
+
+            TvLinkQrSubState.UnsupportedEngine -> {
+                Text(
+                    text = "Update PearTube on this TV to link with your phone.",
+                    color = TvInk,
+                    fontSize = 20.sp,
+                    lineHeight = 28.sp,
+                    modifier = Modifier.widthIn(max = 720.dp),
+                )
+                Spacer(Modifier.height(24.dp))
+                TvFocusButton(
+                    label = "Cancel",
+                    primary = true,
+                    onClick = onCancel,
+                    modifier = Modifier.focusRequester(primaryFocus),
+                )
+            }
         }
     }
 }

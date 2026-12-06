@@ -76,7 +76,8 @@ class ReceiverApp : Application() {
                     openAuth = true,
                     settings = savedSettings,
                     guest = bootGuest,
-                    skipAutoMigrate = model.hasKeptGuestData(),
+                    storageDirOverride = model.linkedStorageDirOrNull(),
+                    skipAutoMigrate = model.shouldSkipAutoMigrate(),
                 )
             }
                 .onFailure { err ->
@@ -95,7 +96,8 @@ class ReceiverApp : Application() {
                         settings = savedSettings,
                         forceRefreshStorage = true,
                         guest = model.shouldBootAsGuest(),
-                        skipAutoMigrate = model.hasKeptGuestData(),
+                        storageDirOverride = model.linkedStorageDirOrNull(),
+                        skipAutoMigrate = model.shouldSkipAutoMigrate(),
                     )
                 }.onFailure { err ->
                     Log.e("PearTubeTV", "Receiver refresh ensureStarted failed", err)
@@ -120,7 +122,8 @@ class ReceiverApp : Application() {
                             settings = savedSettings,
                             forceRefreshStorage = true,
                             guest = model.shouldBootAsGuest(),
-                            skipAutoMigrate = model.hasKeptGuestData(),
+                            storageDirOverride = model.linkedStorageDirOrNull(),
+                            skipAutoMigrate = model.shouldSkipAutoMigrate(),
                         )
                     }
                 }

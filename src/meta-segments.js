@@ -1,5 +1,6 @@
 import b4a from 'b4a'
 import { httpJson } from './external/http-client.js'
+import { validateUpstreamSegmentsPayload } from './meta-segments-upstream.js'
 
 export const DEFAULT_INTRODB_URL = 'https://api.introdb.app'
 export const MAX_SEGMENTS_BYTES = 4096
@@ -203,52 +204,6 @@ function validateWireFields(src) {
   }
 }
 
-function validateUpstreamSegmentsPayload(data, req) {
-  if (!data || typeof data !== 'object' || Array.isArray(data)) return null
-  const rawImdb = data.imdbId !== undefined ? data.imdbId : data.imdb_id
-  if (rawImdb !== undefined) {
-    if (typeof rawImdb !== 'string' || rawImdb.trim().toLowerCase() !== req.imdbId) return null
-  }
-  const rawMediaType = data.mediaType !== undefined ? data.mediaType : data.media_type
-  if (rawMediaType !== undefined) {
-    if (typeof rawMediaType !== 'string') return null
-    const cleanType = rawMediaType.trim().toLowerCase()
-    if (req.isMovie && cleanType !== 'movie') return null
-    if (!req.isMovie && cleanType !== 'tv' && cleanType !== 'series' && cleanType !== 'episode') {
-      return null
-    }
-  }
-  const rawIsMovie = data.isMovie !== undefined ? data.isMovie : data.is_movie
-  if (rawIsMovie !== undefined) {
-    if (typeof rawIsMovie !== 'boolean' || rawIsMovie !== Boolean(req.isMovie)) return null
-  }
-  if (req.isMovie) {
-    if (data.season !== undefined && data.season !== null && data.season !== 0) return null
-    if (data.episode !== undefined && data.episode !== null && data.episode !== 0) return null
-  } else {
-    if (data.season !== undefined && data.season !== null) {
-      if (parsePositiveInt(data.season) !== req.season) return null
-    }
-    if (data.episode !== undefined && data.episode !== null) {
-      if (parsePositiveInt(data.episode) !== req.episode) return null
-    }
-  }
-  const fields = validateSegmentsFields(data)
-  if (!fields) return null
-  if (!hasSegmentsData(fields)) {
-    // Only cache a 200 miss when it matches IntroDB's documented all-null response shape.
-    if (data.intro !== null || data.recap !== null || data.outro !== null) return null
-  }
-  return {
-    imdbId: req.imdbId,
-    season: req.isMovie ? null : req.season,
-    episode: req.isMovie ? null : req.episode,
-    isMovie: Boolean(req.isMovie),
-    source: 'introdb',
-    ...fields
-  }
-}
-
 export function normalizeSegmentsPayload(raw, req, source = 'introdb') {
   const src = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}
   const noIntro = parseStrictBool(src.noIntro !== undefined ? src.noIntro : src.no_intro)
@@ -440,7 +395,12 @@ export async function fetchIntroDbSegments(
     if (typeof allowHop === 'function') opts.allowHop = allowHop
     const res = await fetchJson(url, opts)
     if (res?.status === 200) {
-      const validated = validateUpstreamSegmentsPayload(res.data, req)
+      const validated = validateUpstreamSegmentsPayload(res.data, req, {
+        normalizeSegmentSpan,
+        parseStrictSpan,
+        parseStrictBool,
+        hasSegmentsData
+      })
       if (!validated) {
         return {
           ok: false,

@@ -642,12 +642,20 @@ private fun TvAppRoot(
         quickSeekTapCount = 0
     }
 
+    fun issueUserSeek(targetMs: Long, targetHandle: Long = handle) {
+        if (targetHandle == 0L || targetHandle != handle) return
+        val clamped = state.durationMs?.takeIf { it > 0L }?.let { targetMs.coerceIn(0L, it) }
+            ?: targetMs.coerceAtLeast(0L)
+        promptReadiness = TvStateLogic.onUserSeek(promptReadiness, latestHolder.snap ?: state)
+        NativePlayer.seek(targetHandle, clamped)
+        syncStateSoon()
+    }
+
     fun commitQuickSeekNow() {
         val target = quickSeekTargetMs ?: return
         quickSeekCommitJob?.cancel()
         if (handle != 0L) {
-            NativePlayer.seek(handle, target)
-            syncStateSoon()
+            issueUserSeek(target)
         }
         clearQuickSeekUi()
     }
@@ -675,8 +683,7 @@ private fun TvAppRoot(
         quickSeekCommitJob = scope.launch {
             delay(280)
             if (handle == h) {
-                NativePlayer.seek(h, clamped)
-                syncStateSoon()
+                issueUserSeek(clamped, h)
             }
         }
         quickSeekHideJob?.cancel()
@@ -779,6 +786,7 @@ private fun TvAppRoot(
                 if (h == 0L) return
                 val clamped = state.durationMs?.takeIf { it > 0L }?.let { positionMs.coerceIn(0L, it) }
                     ?: positionMs.coerceAtLeast(0L)
+                promptReadiness = TvStateLogic.onUserSeek(promptReadiness, latestHolder.snap ?: state)
                 NativePlayer.seek(h, clamped)
                 val next = state.copy(positionMs = clamped)
                 state = next
@@ -790,6 +798,7 @@ private fun TvAppRoot(
                 if (h == 0L) return
                 val raw = (state.positionMs + deltaMs).coerceAtLeast(0L)
                 val clamped = state.durationMs?.takeIf { it > 0L }?.let { raw.coerceAtMost(it) } ?: raw
+                promptReadiness = TvStateLogic.onUserSeek(promptReadiness, latestHolder.snap ?: state)
                 NativePlayer.seek(h, clamped)
                 val next = state.copy(positionMs = clamped)
                 state = next
@@ -1056,14 +1065,11 @@ private fun TvAppRoot(
                     toggleActiveStreamPlayPause()
                 }
                 "seek" -> if (handle != 0L && loadedPlayback?.kind == TvPlaybackKind.Cast && cmd.positionMs != null) {
-                    NativePlayer.seek(handle, cmd.positionMs.coerceAtLeast(0L))
-                    syncStateSoon()
+                    issueUserSeek(cmd.positionMs.coerceAtLeast(0L))
                 }
                 "skip" -> if (handle != 0L && loadedPlayback?.kind == TvPlaybackKind.Cast && cmd.deltaMs != null) {
                     val next = (state.positionMs + cmd.deltaMs).coerceAtLeast(0L)
-                    val clamped = state.durationMs?.let { next.coerceAtMost(it) } ?: next
-                    NativePlayer.seek(handle, clamped)
-                    syncStateSoon()
+                    issueUserSeek(next)
                 }
                 "selectAudio" -> if (handle != 0L && loadedPlayback?.kind == TvPlaybackKind.Cast && cmd.stream != null) {
                     NativePlayer.selectAudio(handle, cmd.stream)
@@ -1103,7 +1109,10 @@ private fun TvAppRoot(
             curPlay.external?.hasSearchTarget == true
         while (handle == h) {
             val uiOpen = hudVisible || overlaySheet != null
-            val fast = uiOpen || promptReadiness.pendingSeekMs != null || promptReadiness.awaitingResumeSeekMs != null || state.buffering
+            val fast = uiOpen ||
+                promptReadiness.pendingSeekMs != null ||
+                !promptReadiness.hasPresentedFrame ||
+                state.buffering
             if (fast || ticks % 4 == 0) {
                 val snap = runCatching { PlayerState.parse(NativePlayer.state(h)) }.getOrNull()
                 if (snap != null) {
@@ -1332,27 +1341,40 @@ private fun TvAppRoot(
         skipPillPrimaryFocused = false
         skipPillDismissFocused = false
         if (prompt.actionIsNext) {
-            val liveSnap = latestHolder.snap ?: state
-            val liveChapters = normalizePlaybackChapters(
-                containerChapters = liveSnap.chapters,
-                discoverChapters = currentExternal?.discoverChapters.orEmpty(),
-                durationMs = liveSnap.durationMs,
-            )
+            val expectedHandle = handle
+            val expectedSessionId = currentPlay?.sessionId
+            val expectedNextKey = videoQueue.nextItem?.prewarmDedupeKey
+            val freshSnap = if (expectedHandle != 0L) {
+                runCatching { PlayerState.parse(NativePlayer.state(expectedHandle)) }.getOrNull()
+            } else {
+                null
+            }
+            if (freshSnap != null && handle == expectedHandle) {
+                latestHolder.snap = freshSnap
+                state = freshSnap
+            }
+            val liveQueue = model.videoQueue.value
+            val liveSessionId = model.activePlayback.value?.sessionId
             val liveSegments = TvStateLogic.segmentsForSession(
                 model.activePlaybackSegments.value,
-                currentPlay?.sessionId,
+                expectedSessionId,
             )
-            val livePrompt = detectSkipCreditsOrNextPrompt(
-                positionMs = liveSnap.positionMs,
-                durationMs = liveSnap.durationMs,
-                chapters = liveChapters,
+            val confirmed = TvStateLogic.shouldConfirmCreditsAdvance(
+                prompt = prompt,
+                expectedHandle = expectedHandle,
+                liveHandle = handle,
+                expectedSessionId = expectedSessionId,
+                liveSessionId = liveSessionId,
+                expectedNextKey = expectedNextKey,
+                liveQueue = liveQueue,
+                freshSnap = freshSnap,
+                discoverChapters = currentExternal?.discoverChapters.orEmpty(),
                 isEpisode = isEpisodePlayback,
-                isExternalVideo = isDiscoverPlayback,
-                hasNext = hasNextQueueItem,
-                nextTitle = nextQueuedTitle,
-                segments = liveSegments,
+                isDiscoverVideo = isDiscoverPlayback,
+                isCast = currentPlay?.kind == TvPlaybackKind.Cast,
+                liveSegments = liveSegments,
             )
-            if (livePrompt != null && livePrompt.actionIsNext) {
+            if (confirmed) {
                 upNextCountdown = null
                 model.playNextInVideoQueue()
             } else if (!hudVisible) {
@@ -1370,8 +1392,7 @@ private fun TvAppRoot(
             if (handle != 0L) {
                 val clamped = liveDur?.let { seekTarget.coerceIn(0L, it) } ?: seekTarget.coerceAtLeast(0L)
                 if (clamped > livePos) {
-                    NativePlayer.seek(handle, clamped)
-                    syncStateSoon()
+                    issueUserSeek(clamped)
                 }
             }
             if (!hudVisible) {
@@ -1510,8 +1531,7 @@ private fun TvAppRoot(
                         } else {
                             touchHud()
                             val stepMs = TvClockLogic.seekStepMs(ev.nativeKeyEvent.repeatCount)
-                            NativePlayer.seek(handle, (state.positionMs - stepMs).coerceAtLeast(0L))
-                            syncStateSoon()
+                            issueUserSeek((state.positionMs - stepMs).coerceAtLeast(0L))
                         }
                         return@onPreviewKeyEvent true
                     }
@@ -1521,9 +1541,7 @@ private fun TvAppRoot(
                         } else {
                             touchHud()
                             val stepMs = TvClockLogic.seekStepMs(ev.nativeKeyEvent.repeatCount)
-                            val next = state.positionMs + stepMs
-                            NativePlayer.seek(handle, state.durationMs?.let { next.coerceAtMost(it) } ?: next)
-                            syncStateSoon()
+                            issueUserSeek(state.positionMs + stepMs)
                         }
                         return@onPreviewKeyEvent true
                     }
@@ -1858,8 +1876,7 @@ private fun TvAppRoot(
                         durationMs = state.durationMs,
                         chapters = normalizedChapters,
                         onSeek = { targetMs ->
-                            NativePlayer.seek(handle, targetMs)
-                            syncStateSoon()
+                            issueUserSeek(targetMs)
                         },
                         onInteraction = ::touchHud,
                     )
@@ -1884,17 +1901,14 @@ private fun TvAppRoot(
                                 label = "-10s",
                                 onInteraction = ::touchHud,
                                 onClick = {
-                                    NativePlayer.seek(handle, (state.positionMs - 10_000L).coerceAtLeast(0L))
-                                    syncStateSoon()
+                                    issueUserSeek((state.positionMs - 10_000L).coerceAtLeast(0L))
                                 },
                             )
                             TvHudButton(
                                 label = "+10s",
                                 onInteraction = ::touchHud,
                                 onClick = {
-                                    val next = state.positionMs + 10_000L
-                                    NativePlayer.seek(handle, state.durationMs?.let { next.coerceAtMost(it) } ?: next)
-                                    syncStateSoon()
+                                    issueUserSeek(state.positionMs + 10_000L)
                                 },
                             )
                             if (currentPlay?.kind != TvPlaybackKind.Cast && videoQueue.hasNext) {
@@ -2417,9 +2431,8 @@ private fun TvAppRoot(
                                                 primary = active,
                                                 onInteraction = ::touchHud,
                                                 onClick = {
-                                                    NativePlayer.seek(handle, chap.startMs)
+                                                    issueUserSeek(chap.startMs)
                                                     overlaySheet = null
-                                                    syncStateSoon()
                                                 },
                                                 modifier = Modifier
                                                     .fillMaxWidth()

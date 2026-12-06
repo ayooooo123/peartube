@@ -215,8 +215,16 @@ test('meta-segments request validation, cache key formatting, and span bounds', 
     { ...baseWire, isMovie: true },
     { ...baseWire, noIntro: 'false' },
     { ...baseWire, noIntro: null },
+    { ...baseWire, noOutro: undefined },
+    { ...baseWire, postCredits: undefined },
+    { ...baseWire, intro: { start_ms: 2500, end_ms: 58000 } },
     { ...baseWire, intro: { startMs: 2500.5, endMs: 58000 } },
-    { ...baseWire, recap: { startMs: 5000, endMs: 1000 } }
+    { ...baseWire, recap: { startMs: 5000, endMs: 1000 } },
+    {
+      ...JSON.parse(moviePositiveJson),
+      season: undefined,
+      episode: undefined
+    }
   ]
   for (const bad of badWires) {
     assert.equal(
@@ -304,7 +312,7 @@ test('fetchIntroDbSegments handles real TV/movie schemas, documented all-null mi
   assert.deepEqual(movieHit.record.outro, { startMs: 7_800_000, endMs: 8_100_000 })
   assert.deepEqual(movieHit.record.postCredits, { startMs: 8_100_000, endMs: 8_160_000 })
 
-  // Documented IntroDB 200 all-null response (including movie 0/0) is a confirmed normal miss
+  // Documented IntroDB 200 all-null response (including movie 0/0 + is_movie) is a confirmed normal miss
   const miss200 = await fetchIntroDbSegments(movieReq, {
     baseUrl: 'https://introdb.test',
     fetchJson: async () => ({
@@ -312,6 +320,7 @@ test('fetchIntroDbSegments handles real TV/movie schemas, documented all-null mi
       data: {
         imdb_id: 'tt0133093',
         media_type: 'movie',
+        is_movie: true,
         season: 0,
         episode: 0,
         intro: null,
@@ -329,13 +338,67 @@ test('fetchIntroDbSegments handles real TV/movie schemas, documented all-null mi
   assert.equal(miss200.cacheNegative, true)
   assert.equal(miss200.temporaryError, false)
 
-  // Malformed or unrecognizable 200 payloads MUST NOT be cached as 6h confirmed misses
+  // Full TV all-null positive control vs incomplete 3-null-only negative rejection
+  const fullTvMiss = await fetchIntroDbSegments(req, {
+    baseUrl: 'https://introdb.test',
+    fetchJson: async () => ({
+      status: 200,
+      data: {
+        imdb_id: 'tt0903747',
+        media_type: 'tv',
+        is_movie: false,
+        season: 1,
+        episode: 1,
+        intro: null,
+        recap: null,
+        outro: null,
+        post_credits: null,
+        no_intro: false,
+        no_recap: false,
+        no_outro: false
+      }
+    })
+  })
+  assert.equal(fullTvMiss.ok, true)
+  assert.equal(fullTvMiss.found, false)
+  assert.equal(fullTvMiss.cacheNegative, true)
+  assert.equal(fullTvMiss.temporaryError, false)
+
+  // Incomplete, contradictory-alias, string/null-coord, or malformed 200s MUST NOT cache for 6 hours
   const malformedTvPayloads = [
     {},
     { status: 'ok' },
     { intro: null },
+    { intro: null, recap: null, outro: null },
+    {
+      imdb_id: 'tt0903747',
+      media_type: 'tv',
+      is_movie: false,
+      season: 1,
+      episode: 1,
+      intro: null,
+      recap: null,
+      outro: null
+    },
     { intro: null, recap: null, outro: null, no_intro: null },
     { no_intro: 'false' },
+    {
+      imdb_id: 'tt0903747',
+      imdbId: 'tt0000001',
+      intro: { start_ms: 1000, end_ms: 5000 }
+    },
+    {
+      no_intro: false,
+      noIntro: true,
+      intro: { start_ms: 1000, end_ms: 5000 }
+    },
+    {
+      is_movie: false,
+      isMovie: true,
+      intro: { start_ms: 1000, end_ms: 5000 }
+    },
+    { season: null, episode: 1, intro: { start_ms: 1000, end_ms: 5000 } },
+    { season: '1', episode: '1', intro: { start_ms: 1000, end_ms: 5000 } },
     { media_type: 'movie', intro: { start_ms: 1000, end_ms: 5000 } },
     { imdb_id: 'tt9999999', intro: { start_ms: 1000, end_ms: 5000 } },
     { season: 2, episode: 1, intro: { start_ms: 1000, end_ms: 5000 } },
@@ -749,6 +812,7 @@ test(
           JSON.stringify({
             imdb_id: 'tt0133093',
             media_type: 'movie',
+            is_movie: true,
             season: 0,
             episode: 0,
             intro: null,

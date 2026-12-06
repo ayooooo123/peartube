@@ -1,6 +1,7 @@
 package com.peartube.app
 
 import com.peartube.app.player.Chapter
+import com.peartube.app.player.PlayerState
 import com.peartube.shared.mapLoopbackRouteToHrpc
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -328,5 +329,42 @@ class MediaSegmentsAndContinuityTest {
         )
         assertNotNull(beforeLatePreview)
         assertEquals("fallback:next-episode", beforeLatePreview?.key)
+    }
+
+    @Test
+    fun parsesNativePresentationTelemetryFieldsFromPlayerStateJson() {
+        val raw = """
+            {
+              "positionMs": 20100,
+              "durationMs": 2700000,
+              "playing": true,
+              "buffering": false,
+              "ended": false,
+              "error": null,
+              "tracks": [],
+              "chapters": [],
+              "audio": null,
+              "subtitle": null,
+              "videoWidth": 1920,
+              "videoHeight": 1080,
+              "videoPixelAspect": null,
+              "videoFps": 23.976,
+              "videoDecoder": "c2.mtk.hevc",
+              "videoDynamicRange": "SDR",
+              "videoBitDepth": 8,
+              "videoChroma": "4:2:0",
+              "audioOutput": "PCM",
+              "droppedFrames": 0,
+              "presentedFrames": 42,
+              "presentedSeekGeneration": 2,
+              "requestedSeekGeneration": 2,
+              "lastPresentedPtsMs": 20050
+            }
+        """.trimIndent()
+        val parsed = PlayerState.parse(raw)
+        assertEquals(42L, parsed.presentedFrames)
+        assertEquals(2L, parsed.presentedSeekGeneration)
+        assertEquals(2L, parsed.requestedSeekGeneration)
+        assertEquals(20_050L, parsed.lastPresentedPtsMs)
     }
 }

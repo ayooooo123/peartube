@@ -2,8 +2,11 @@ package com.peartube.receiver
 
 import com.peartube.app.BufferingStallTracker
 import com.peartube.app.Entry
+import com.peartube.app.ExternalPlayResult
 import com.peartube.app.MediaSegmentSpan
 import com.peartube.app.MediaSegments
+import com.peartube.app.SkipPrompt
+import com.peartube.app.SkipPromptKind
 import com.peartube.app.player.PlayerState
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.runBlocking
@@ -38,7 +41,16 @@ class TvSegmentsAndSourceSwitchTest {
     )
 
     @Test
-    fun hudReplacementPreservesTwoItemShuffledMixedQueueRejectsStaleAndOverridesConflictingTags() {
+    fun hudReplacementPreservesTwoItemShuffledMixedQueueAndEnforcesAtomicMovieAndEpisodeIdentity() {
+        val movieItem = TvVideoQueueItem(
+            kind = TvVideoQueueItemKind.External,
+            title = "The Matrix",
+            externalId = "imdb:tt0133093",
+            imdbId = "tt0133093",
+            mediaType = "movie",
+            showTitle = "The Matrix",
+            year = 1999,
+        )
         val ep3 = TvVideoQueueItem(
             kind = TvVideoQueueItemKind.External,
             title = "Sample Show · S01E03",
@@ -56,20 +68,97 @@ class TvSegmentsAndSourceSwitchTest {
             season = 2,
             episode = 1,
         )
+        val twoItemShuffledMovieQueue = TvVideoQueueState(
+            items = listOf(movieItem, otherShow),
+            currentIndex = 0,
+            shuffleMode = true,
+            sourceLabel = "Shuffled Movie Mix",
+        )
+        val activeMoviePlayback = TvActivePlayback(
+            kind = TvPlaybackKind.External,
+            title = "The Matrix",
+            streamUrl = "https://cdn.example/matrix-1.mkv",
+            sessionId = 41L,
+        )
+        val movieHudTarget = TvExternalSourcesTarget(
+            id = "imdb:tt0133093",
+            imdbId = "tt0133093",
+            type = "movie",
+            title = "The Matrix",
+            year = 1999,
+            replacePlaybackSessionId = 41L,
+            replaceQueueItem = movieItem,
+        )
+
+        // 1. Movie HUD external candidate with S01E03 in provider filename MUST stay an atomic movie (null S/E)!
+        val externalMovieWithEpisodeFilename = ExternalPlayResult(
+            mode = "external",
+            streamUrl = "https://cdn.example/The.Matrix.S01E03.2160p.mkv",
+            provider = "torbox",
+            token = "tok-movie-ext",
+            filename = "The.Matrix.S01E03.2160p.mkv",
+        )
+        val movieExtTransition = TvStateLogic.applyExternalPickerTransition(
+            queue = twoItemShuffledMovieQueue,
+            activePlayback = activeMoviePlayback,
+            target = movieHudTarget,
+            playResult = externalMovieWithEpisodeFilename,
+            candidateDisplayTitle = "The.Matrix.S01E03.2160p.mkv",
+        )
+        val (queueAfterMovieExt, playAfterMovieExt) = requireNotNull(movieExtTransition)
+        assertEquals(twoItemShuffledMovieQueue, queueAfterMovieExt)
+        assertNull(playAfterMovieExt.external?.season)
+        assertNull(playAfterMovieExt.external?.episode)
+        assertEquals("movie", playAfterMovieExt.external?.mediaType)
+        assertEquals("imdb:tt0133093", playAfterMovieExt.external?.id)
+        val movieExtSpec = TvStateLogic.segmentsLookupSpec(playAfterMovieExt)
+        assertEquals("segments:tt0133093:movie", movieExtSpec?.mediaKey)
+        assertTrue(movieExtSpec?.isMovie == true)
+        assertNull(movieExtSpec?.season)
+        assertNull(movieExtSpec?.episode)
+
+        // 2. External resolve returning a PearTube entry tagged with S01E03 / wrong IMDb MUST stay atomic movie!
+        val misTaggedP2pMovie = sampleEntry(
+            key = "p2p-movie-blob",
+            id = "imdb:tt9999999:s01e03",
+            title = "The.Matrix.S01E03.Remux.mkv",
+            season = 1,
+            episode = 3,
+            baseTitle = "Wrong Series",
+        )
+        val movieP2pTransition = TvStateLogic.applyExternalPickerTransition(
+            queue = twoItemShuffledMovieQueue,
+            activePlayback = activeMoviePlayback,
+            target = movieHudTarget,
+            playResult = ExternalPlayResult(
+                mode = "peartube",
+                entry = misTaggedP2pMovie,
+                filename = "The.Matrix.S01E03.Remux.mkv",
+            ),
+        )
+        val (queueAfterMovieP2p, playAfterMovieP2p) = requireNotNull(movieP2pTransition)
+        assertEquals(twoItemShuffledMovieQueue, queueAfterMovieP2p)
+        assertEquals("p2p-movie-blob", playAfterMovieP2p.entry?.key)
+        assertEquals("imdb:tt0133093", playAfterMovieP2p.entry?.id)
+        assertNull(playAfterMovieP2p.entry?.season)
+        assertNull(playAfterMovieP2p.entry?.episode)
+        val movieP2pSpec = TvStateLogic.segmentsLookupSpec(playAfterMovieP2p)
+        assertEquals("segments:tt0133093:movie", movieP2pSpec?.mediaKey)
+        assertTrue(movieP2pSpec?.isMovie == true)
+
+        // 3. Two-item shuffled mixed episode queue: catalog upgrade blocked, stale async rejected, conflicting tags overridden.
         val twoItemShuffledMixedQueue = TvVideoQueueState(
             items = listOf(ep3, otherShow),
             currentIndex = 0,
             shuffleMode = true,
             sourceLabel = "Shuffled Mix",
         )
-        val activePlayback = TvActivePlayback(
+        val activeEpPlayback = TvActivePlayback(
             kind = TvPlaybackKind.External,
             title = "Sample Show S01E03",
             streamUrl = "https://cdn.example/s01e03.mkv",
             sessionId = 42L,
         )
-
-        // 1. Two-item shuffled or mixed queues must NEVER be rewritten by catalog series queue upgrade.
         assertFalse(
             TvStateLogic.canUpgradeQueueWithCatalogSeries(
                 curQueue = twoItemShuffledMixedQueue,
@@ -84,23 +173,7 @@ class TvSegmentsAndSourceSwitchTest {
                 fullQueueSize = 10,
             ),
         )
-        // Same-series unshuffled 2-item fallback queue IS eligible for catalog upgrade.
-        val sameSeriesTwoItem = TvVideoQueueState(
-            items = listOf(ep3, ep3.copy(episode = 4, externalId = "imdb:tt0903747:s01e04")),
-            currentIndex = 0,
-            shuffleMode = false,
-            sourceLabel = "Sample Show",
-        )
-        assertTrue(
-            TvStateLogic.canUpgradeQueueWithCatalogSeries(
-                curQueue = sameSeriesTwoItem,
-                imdbId = "tt0903747",
-                fullQueueSize = 10,
-            ),
-        )
-
-        // 2. Explicit HUD replacement plan validates captured session & queue slot.
-        val hudTarget = TvExternalSourcesTarget(
+        val epHudTarget = TvExternalSourcesTarget(
             id = "imdb:tt0903747:s01e03",
             imdbId = "tt0903747",
             type = "series",
@@ -110,36 +183,25 @@ class TvSegmentsAndSourceSwitchTest {
             replacePlaybackSessionId = 42L,
             replaceQueueItem = ep3,
         )
-        val validPlan = TvStateLogic.resolvePickerReplacementPlan(
-            queue = twoItemShuffledMixedQueue,
-            activePlayback = activePlayback,
-            target = hudTarget,
+        // Stale async completion after session change or queue advance returns null.
+        assertNull(
+            TvStateLogic.applyExternalPickerTransition(
+                queue = twoItemShuffledMixedQueue,
+                activePlayback = activeEpPlayback.copy(sessionId = 99L),
+                target = epHudTarget,
+                playResult = ExternalPlayResult(mode = "external", streamUrl = "https://cdn.example/late.mkv", token = "late"),
+            ),
         )
-        assertTrue(validPlan.preserveQueue)
-        assertFalse(validPlan.staleReplacement)
-        assertEquals("tt0903747", validPlan.canonicalTarget?.imdbId)
-        assertEquals(1, validPlan.canonicalTarget?.season)
-        assertEquals(3, validPlan.canonicalTarget?.episode)
-
-        // Late async completion after the user switched to another session or advanced the queue is rejected as stale.
-        val staleAfterSessionChange = TvStateLogic.resolvePickerReplacementPlan(
-            queue = twoItemShuffledMixedQueue,
-            activePlayback = activePlayback.copy(sessionId = 99L),
-            target = hudTarget,
+        assertNull(
+            TvStateLogic.applyExternalPickerTransition(
+                queue = twoItemShuffledMixedQueue.copy(currentIndex = 1),
+                activePlayback = activeEpPlayback,
+                target = epHudTarget,
+                playResult = ExternalPlayResult(mode = "external", streamUrl = "https://cdn.example/late.mkv", token = "late"),
+            ),
         )
-        assertTrue(staleAfterSessionChange.staleReplacement)
-        assertFalse(staleAfterSessionChange.preserveQueue)
-
-        val staleAfterQueueAdvance = TvStateLogic.resolvePickerReplacementPlan(
-            queue = twoItemShuffledMixedQueue.copy(currentIndex = 1),
-            activePlayback = activePlayback,
-            target = hudTarget,
-        )
-        assertTrue(staleAfterQueueAdvance.staleReplacement)
-        assertFalse(staleAfterQueueAdvance.preserveQueue)
-
-        // 3. Conflicting tags on a replacement P2P/library entry must NOT override the picker's canonical target.
-        val conflictingP2pEntry = sampleEntry(
+        // Library / Global P2P replacement with conflicting episode S01E04 keeps atomic target S01E03 & blob key.
+        val conflictingP2pEp = sampleEntry(
             key = "p2p-blob-key-conflict",
             id = "imdb:tt9999999:s01e04",
             title = "Wrong Show S01E04.mkv",
@@ -147,111 +209,315 @@ class TvSegmentsAndSourceSwitchTest {
             episode = 4,
             baseTitle = "Wrong Show",
         )
-        val replacedEntry = TvStateLogic.enrichP2PEntryWithTarget(
-            entry = conflictingP2pEntry,
-            target = hudTarget,
-            forceTargetIdentity = true,
+        val epP2pTransition = TvStateLogic.applyExternalPickerTransition(
+            queue = twoItemShuffledMixedQueue,
+            activePlayback = activeEpPlayback,
+            target = epHudTarget,
+            playResult = ExternalPlayResult(mode = "peartube", entry = conflictingP2pEp),
         )
-        assertEquals("p2p-blob-key-conflict", replacedEntry.key)
-        assertEquals("imdb:tt0903747:s01e03", replacedEntry.id)
-        assertEquals(1, replacedEntry.season)
-        assertEquals(3, replacedEntry.episode)
-        assertEquals("Sample Show", replacedEntry.baseTitle)
-
-        // Even if a playback carries an un-rewritten entry, canonicalTarget drives segmentsLookupSpec.
-        val playbackWithCanonical = TvActivePlayback(
-            kind = TvPlaybackKind.Local,
-            title = conflictingP2pEntry.title,
-            streamUrl = conflictingP2pEntry.streamUrl,
-            entry = conflictingP2pEntry,
-            sessionId = 43L,
-            canonicalTarget = validPlan.canonicalTarget,
-        )
-        val spec = TvStateLogic.segmentsLookupSpec(playbackWithCanonical)
-        assertNotNull(spec)
-        assertEquals("segments:tt0903747:s1e3", spec?.mediaKey)
-        assertEquals("tt0903747", spec?.imdbId)
-        assertEquals(1, spec?.season)
-        assertEquals(3, spec?.episode)
+        val (queueAfterEpP2p, playAfterEpP2p) = requireNotNull(epP2pTransition)
+        assertEquals(twoItemShuffledMixedQueue, queueAfterEpP2p)
+        assertEquals("p2p-blob-key-conflict", playAfterEpP2p.entry?.key)
+        assertEquals("imdb:tt0903747:s01e03", playAfterEpP2p.entry?.id)
+        assertEquals(1, playAfterEpP2p.entry?.season)
+        assertEquals(3, playAfterEpP2p.entry?.episode)
+        assertEquals("segments:tt0903747:s1e3", TvStateLogic.segmentsLookupSpec(playAfterEpP2p)?.mediaKey)
     }
 
     @Test
-    fun resumeReadinessRejectsSmallStaleSamplesImmediateTargetEchoAndDoesNotBlockStallRecovery() {
-        val resumeMs = 4_000L
-        var readiness = TvPromptReadinessState(pendingSeekMs = resumeMs)
+    fun readinessRequiresRealPresentationAckSupersedesPendingResumeOnUserSeekAndKeepsStallRecovery() {
+        // 1. Master-clock movement BEFORE any presented picture must NOT mark prompt ready!
+        val clockMovedWithoutPresentation = TvStateLogic.advancePromptReadiness(
+            current = TvPromptReadinessState(),
+            snap = PlayerState(
+                positionMs = 2_500L,
+                durationMs = 2_700_000L,
+                playing = true,
+                buffering = false,
+                videoWidth = 1920,
+                presentedFrames = 0L,
+                presentedSeekGeneration = 0L,
+                requestedSeekGeneration = 0L,
+            ),
+        )
+        assertFalse(clockMovedWithoutPresentation.promptReady)
+        assertFalse(clockMovedWithoutPresentation.state.hasPresentedFrame)
+
+        // Once first picture is genuinely presented (`presentedFrames > 0`), prompts become ready.
+        val firstPresented = TvStateLogic.advancePromptReadiness(
+            current = clockMovedWithoutPresentation.state,
+            snap = PlayerState(
+                positionMs = 2_600L,
+                durationMs = 2_700_000L,
+                playing = true,
+                buffering = false,
+                videoWidth = 1920,
+                presentedFrames = 1L,
+                presentedSeekGeneration = 0L,
+                requestedSeekGeneration = 0L,
+            ),
+        )
+        assertTrue(firstPresented.promptReady)
+
+        // 2. Resume seek to 30 minutes (1_800_000ms), then user seeks to 20s (20_000ms) while resume is awaiting!
+        val resume30m = 1_800_000L
+        var readiness = TvPromptReadinessState(pendingSeekMs = resume30m)
         val stallTracker = BufferingStallTracker(
             sustainedStallMs = 15_000L,
             startupStallMs = 15_000L,
             seekGraceMs = 4_000L,
         )
 
-        // 1. Duration arrives while position is 0ms -> issues resume seek & one-shot notifySeek; NOT ready.
-        val step1 = TvStateLogic.advancePromptReadiness(
+        val issued = TvStateLogic.advancePromptReadiness(
             current = readiness,
-            snap = PlayerState(positionMs = 0L, durationMs = 2_700_000L, playing = true, buffering = false, videoWidth = 1920),
+            snap = PlayerState(positionMs = 0L, durationMs = 2_700_000L, playing = true, buffering = false),
             nowUptimeMs = 1_000L,
         )
-        assertEquals(resumeMs, step1.seekToMs)
-        assertFalse(step1.promptReady)
+        assertEquals(resume30m, issued.seekToMs)
+        assertEquals(1L, issued.state.awaitingSeekGeneration)
+        assertFalse(issued.promptReady)
         stallTracker.notifySeek(1_000L)
-        readiness = step1.state
+        readiness = issued.state
 
-        // 2. Small stale pre-seek sample (500ms for a 4,000ms resume!) MUST be rejected (no 5s tolerance).
-        val staleSmall = TvStateLogic.advancePromptReadiness(
-            current = readiness,
-            snap = PlayerState(positionMs = 500L, durationMs = 2_700_000L, playing = true, buffering = false, videoWidth = 1920),
-            nowUptimeMs = 1_200L,
+        // Synchronous target echo AND master-clock tick before generation 1 presents: still NOT ready.
+        val prePresentSnap = PlayerState(
+            positionMs = resume30m + 500L,
+            durationMs = 2_700_000L,
+            playing = true,
+            buffering = false,
+            presentedFrames = 1L,
+            presentedSeekGeneration = 0L,
+            requestedSeekGeneration = 1L,
         )
-        assertFalse(staleSmall.promptReady)
-        readiness = staleSmall.state
+        val echoStep = TvStateLogic.advancePromptReadiness(readiness, prePresentSnap)
+        assertFalse(echoStep.promptReady)
+        readiness = echoStep.state
 
-        // 3. Engine publishes requested target position synchronously before rendering advances -> still NOT ready!
-        val echoedTarget = TvStateLogic.advancePromptReadiness(
+        // User seeks to 20s while 30m resume is still awaiting -> supersedes 30m resume with generation 2!
+        readiness = TvStateLogic.onUserSeek(readiness, prePresentSnap)
+        assertNull(readiness.pendingSeekMs)
+        assertEquals(2L, readiness.awaitingSeekGeneration)
+
+        // Late presentation from superseded generation 1 must NOT unlock generation 2.
+        val staleGen1 = TvStateLogic.advancePromptReadiness(
             current = readiness,
-            snap = PlayerState(positionMs = resumeMs, durationMs = 2_700_000L, playing = true, buffering = false, videoWidth = 1920),
-            nowUptimeMs = 1_400L,
+            snap = PlayerState(
+                positionMs = resume30m,
+                durationMs = 2_700_000L,
+                playing = true,
+                buffering = false,
+                presentedFrames = 2L,
+                presentedSeekGeneration = 1L,
+                requestedSeekGeneration = 2L,
+            ),
         )
-        assertFalse(echoedTarget.promptReady)
-        readiness = echoedTarget.state
+        assertFalse(staleGen1.promptReady)
 
-        // 4. Continuous buffering after seek: NEVER marks timeout as rendered frame AND stall recovery fires!
+        // Continuous buffering after seek still triggers BufferingStallTracker without marking ready.
         var stallReason: String? = null
         var nowMs = 2_000L
         while (nowMs <= 30_000L) {
             val bufSnap = PlayerState(
-                positionMs = resumeMs,
+                positionMs = 20_000L,
                 durationMs = 2_700_000L,
                 playing = true,
                 buffering = true,
-                videoWidth = 1920,
+                presentedFrames = 2L,
+                presentedSeekGeneration = 1L,
+                requestedSeekGeneration = 2L,
             )
-            val bufStep = TvStateLogic.advancePromptReadiness(readiness, bufSnap, nowUptimeMs = nowMs)
-            assertFalse("Continuous buffering must never mark prompt ready", bufStep.promptReady)
-            readiness = bufStep.state
+            assertFalse(TvStateLogic.advancePromptReadiness(readiness, bufSnap).promptReady)
             val reason = stallTracker.onSample(
                 nowMs = nowMs,
                 buffering = true,
-                positionMs = resumeMs,
+                positionMs = 20_000L,
                 paused = false,
-                seeking = false, // ReceiverActivity only passes quickSeekTargetMs != null here.
+                seeking = false,
                 ended = false,
             )
-            if (reason != null && stallReason == null) {
-                stallReason = reason
-            }
+            if (reason != null && stallReason == null) stallReason = reason
             nowMs += 1_000L
         }
-        assertNotNull("Continuous buffering after resume seek must still trigger automatic StreamRecovery", stallReason)
+        assertNotNull("Continuous buffering after seek must reach automatic StreamRecovery", stallReason)
 
-        // 5. Once playback stops buffering AND clock advances past target (4,250ms > 4,000ms), prompt becomes ready!
-        val readyStep = TvStateLogic.advancePromptReadiness(
+        // Real presentation ack for generation 2 at 20s IMMEDIATELY enables prompts at 20s (never waits for 30m)!
+        val ackGen2At20s = TvStateLogic.advancePromptReadiness(
             current = readiness,
-            snap = PlayerState(positionMs = resumeMs + 250L, durationMs = 2_700_000L, playing = true, buffering = false, videoWidth = 1920),
-            nowUptimeMs = 31_000L,
+            snap = PlayerState(
+                positionMs = 20_100L,
+                durationMs = 2_700_000L,
+                playing = true,
+                buffering = false,
+                presentedFrames = 3L,
+                presentedSeekGeneration = 2L,
+                requestedSeekGeneration = 2L,
+                lastPresentedPtsMs = 20_000L,
+            ),
         )
-        assertTrue(readyStep.promptReady)
-        assertNull(readyStep.state.awaitingResumeSeekMs)
-        assertTrue(TvStateLogic.isPromptReady(readyStep.state, PlayerState(positionMs = resumeMs + 250L, playing = true, buffering = false)))
+        assertTrue(ackGen2At20s.promptReady)
+        assertTrue(
+            TvStateLogic.isPromptReady(
+                ackGen2At20s.state,
+                PlayerState(
+                    positionMs = 20_100L,
+                    buffering = false,
+                    presentedFrames = 3L,
+                    presentedSeekGeneration = 2L,
+                    requestedSeekGeneration = 2L,
+                ),
+            ),
+        )
+    }
+
+    @Test
+    fun creditsConfirmReadsFreshPositionAndFailsClosedInsidePostCreditsOrChangedSession() {
+        val dur = 50L * 60_000L // 3_000_000ms
+        val segs = MediaSegments(
+            imdbId = "tt0903747",
+            season = 1,
+            episode = 1,
+            source = "introdb",
+            outro = MediaSegmentSpan(startMs = dur - 180_000L, endMs = dur - 60_000L),
+            postCredits = MediaSegmentSpan(startMs = dur - 60_000L, endMs = dur),
+        )
+        val queue = TvVideoQueueState(
+            items = listOf(
+                TvVideoQueueItem(
+                    kind = TvVideoQueueItemKind.External,
+                    title = "Show · S01E01",
+                    externalId = "imdb:tt0903747:s01e01",
+                    imdbId = "tt0903747",
+                    season = 1,
+                    episode = 1,
+                ),
+                TvVideoQueueItem(
+                    kind = TvVideoQueueItemKind.External,
+                    title = "Show · S01E02",
+                    externalId = "imdb:tt0903747:s01e02",
+                    imdbId = "tt0903747",
+                    season = 1,
+                    episode = 2,
+                ),
+            ),
+            currentIndex = 0,
+        )
+        val visibleCreditsPrompt = SkipPrompt(
+            kind = SkipPromptKind.CreditsNextEpisode,
+            label = "Skip Credits · Next Episode",
+            targetMs = null,
+            actionIsNext = true,
+            key = "segment:outro:${dur - 180_000L}",
+            subtitle = "Show · S01E02",
+        )
+        val nextKey = queue.nextItem?.prewarmDedupeKey
+
+        // Positive control: fresh native position still inside outro -> confirmed!
+        assertTrue(
+            TvStateLogic.shouldConfirmCreditsAdvance(
+                prompt = visibleCreditsPrompt,
+                expectedHandle = 100L,
+                liveHandle = 100L,
+                expectedSessionId = 55L,
+                liveSessionId = 55L,
+                expectedNextKey = nextKey,
+                liveQueue = queue,
+                freshSnap = PlayerState(positionMs = dur - 120_000L, durationMs = dur, buffering = false),
+                discoverChapters = emptyList(),
+                isEpisode = true,
+                isDiscoverVideo = false,
+                isCast = false,
+                liveSegments = segs,
+            ),
+        )
+
+        // Old visible credits card clicked right after native playback crossed into postCredits -> FAIL CLOSED!
+        assertFalse(
+            TvStateLogic.shouldConfirmCreditsAdvance(
+                prompt = visibleCreditsPrompt,
+                expectedHandle = 100L,
+                liveHandle = 100L,
+                expectedSessionId = 55L,
+                liveSessionId = 55L,
+                expectedNextKey = nextKey,
+                liveQueue = queue,
+                freshSnap = PlayerState(positionMs = dur - 55_000L, durationMs = dur, buffering = false),
+                discoverChapters = emptyList(),
+                isEpisode = true,
+                isDiscoverVideo = false,
+                isCast = false,
+                liveSegments = segs,
+            ),
+        )
+
+        // Changed handle, changed session, changed next item, or failed native read -> FAIL CLOSED!
+        assertFalse(
+            TvStateLogic.shouldConfirmCreditsAdvance(
+                prompt = visibleCreditsPrompt,
+                expectedHandle = 100L,
+                liveHandle = 101L,
+                expectedSessionId = 55L,
+                liveSessionId = 55L,
+                expectedNextKey = nextKey,
+                liveQueue = queue,
+                freshSnap = PlayerState(positionMs = dur - 120_000L, durationMs = dur, buffering = false),
+                discoverChapters = emptyList(),
+                isEpisode = true,
+                isDiscoverVideo = false,
+                isCast = false,
+                liveSegments = segs,
+            ),
+        )
+        assertFalse(
+            TvStateLogic.shouldConfirmCreditsAdvance(
+                prompt = visibleCreditsPrompt,
+                expectedHandle = 100L,
+                liveHandle = 100L,
+                expectedSessionId = 55L,
+                liveSessionId = 56L,
+                expectedNextKey = nextKey,
+                liveQueue = queue,
+                freshSnap = PlayerState(positionMs = dur - 120_000L, durationMs = dur, buffering = false),
+                discoverChapters = emptyList(),
+                isEpisode = true,
+                isDiscoverVideo = false,
+                isCast = false,
+                liveSegments = segs,
+            ),
+        )
+        assertFalse(
+            TvStateLogic.shouldConfirmCreditsAdvance(
+                prompt = visibleCreditsPrompt,
+                expectedHandle = 100L,
+                liveHandle = 100L,
+                expectedSessionId = 55L,
+                liveSessionId = 55L,
+                expectedNextKey = "other-next-item",
+                liveQueue = queue,
+                freshSnap = PlayerState(positionMs = dur - 120_000L, durationMs = dur, buffering = false),
+                discoverChapters = emptyList(),
+                isEpisode = true,
+                isDiscoverVideo = false,
+                isCast = false,
+                liveSegments = segs,
+            ),
+        )
+        assertFalse(
+            TvStateLogic.shouldConfirmCreditsAdvance(
+                prompt = visibleCreditsPrompt,
+                expectedHandle = 100L,
+                liveHandle = 100L,
+                expectedSessionId = 55L,
+                liveSessionId = 55L,
+                expectedNextKey = nextKey,
+                liveQueue = queue,
+                freshSnap = null,
+                discoverChapters = emptyList(),
+                isEpisode = true,
+                isDiscoverVideo = false,
+                isCast = false,
+                liveSegments = segs,
+            ),
+        )
     }
 
     @Test

@@ -204,6 +204,74 @@ class MediaSegmentsAndContinuityTest {
             ),
         )
 
+        // 1b. Overlapping outro and postCredits: postCredits takes priority and suppresses card during overlap.
+        val overlappingPostCredits = MediaSegments(
+            imdbId = "tt0903747",
+            season = 1,
+            episode = 1,
+            source = "introdb",
+            outro = MediaSegmentSpan(startMs = dur - 180_000L, endMs = dur - 20_000L),
+            postCredits = MediaSegmentSpan(startMs = dur - 70_000L, endMs = dur - 10_000L),
+        )
+        assertNotNull(
+            detectSkipCreditsOrNextPrompt(
+                positionMs = dur - 100_000L,
+                durationMs = dur,
+                chapters = competingCredits,
+                isEpisode = true,
+                isExternalVideo = false,
+                hasNext = true,
+                nextTitle = "Show · S01E02",
+                segments = overlappingPostCredits,
+            ),
+        )
+        assertNull(
+            detectSkipCreditsOrNextPrompt(
+                positionMs = dur - 50_000L,
+                durationMs = dur,
+                chapters = competingCredits,
+                isEpisode = true,
+                isExternalVideo = false,
+                hasNext = true,
+                nextTitle = "Show · S01E02",
+                segments = overlappingPostCredits,
+            ),
+        )
+
+        // 1c. Post-credits-only result (outro == null) suppresses competing End Credits chapter inside postCredits.
+        val postCreditsOnly = MediaSegments(
+            imdbId = "tt0903747",
+            season = 1,
+            episode = 1,
+            source = "introdb",
+            outro = null,
+            postCredits = MediaSegmentSpan(startMs = dur - 90_000L, endMs = dur - 20_000L),
+        )
+        assertNotNull(
+            detectSkipCreditsOrNextPrompt(
+                positionMs = dur - 150_000L,
+                durationMs = dur,
+                chapters = competingCredits,
+                isEpisode = true,
+                isExternalVideo = false,
+                hasNext = true,
+                nextTitle = "Show · S01E02",
+                segments = postCreditsOnly,
+            ),
+        )
+        assertNull(
+            detectSkipCreditsOrNextPrompt(
+                positionMs = dur - 60_000L,
+                durationMs = dur,
+                chapters = competingCredits,
+                isEpisode = true,
+                isExternalVideo = false,
+                hasNext = true,
+                nextTitle = "Show · S01E02",
+                segments = postCreditsOnly,
+            ),
+        )
+
         // 2. Confirmed noOutro suppresses fallback credits prompt
         val segsNoOutro = MediaSegments(imdbId = "tt0903747", season = 1, episode = 1, noOutro = true)
         assertNull(

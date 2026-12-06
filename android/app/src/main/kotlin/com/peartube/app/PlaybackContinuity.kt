@@ -310,6 +310,16 @@ fun detectSkipCreditsOrNextPrompt(
     val minStartMs = ((safeDuration ?: 0L) * 65L) / 100L
     val cleanNextTitle = nextTitle.trim()
 
+    // 0. Suppress credits/Up Next card inside a known post-credits scene (even when outro overlaps
+    // or only postCredits is present alongside a credits chapter). Separate EOF countdown handles hard EOF.
+    val segPostCredits = segments?.postCredits?.takeIf { it.isValid }
+    if (segPostCredits != null) {
+        val postEndMs = safeDuration?.let { it.coerceAtMost(segPostCredits.endMs) } ?: segPostCredits.endMs
+        if (postEndMs > segPostCredits.startMs && positionMs in segPostCredits.startMs until postEndMs) {
+            return null
+        }
+    }
+
     // 1. Verified IntroDB / P2P outro segment or confirmed no-outro flag.
     if (!isExternalVideo) {
         val segOutro = segments?.outro?.takeIf { it.isValid && !segments.noOutro }

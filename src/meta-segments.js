@@ -24,9 +24,22 @@ function parseBoolFlag(raw) {
 }
 
 function parseStrictBool(raw) {
-  if (raw === undefined || raw === null) return { ok: true, value: false }
+  if (raw === undefined) return { ok: true, value: false }
   if (typeof raw === 'boolean') return { ok: true, value: raw }
   return { ok: false, value: false }
+}
+
+function parseStrictWireSpan(raw) {
+  if (raw === null) return { ok: true, value: null }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return { ok: false, value: null }
+  const { startMs, endMs } = raw
+  if (!Number.isSafeInteger(startMs) || !Number.isSafeInteger(endMs)) {
+    return { ok: false, value: null }
+  }
+  if (startMs < 0 || startMs >= endMs || endMs > MAX_SEGMENT_MS) {
+    return { ok: false, value: null }
+  }
+  return { ok: true, value: { startMs, endMs } }
 }
 
 function parseStrictSpan(raw) {
@@ -166,19 +179,52 @@ function validateSegmentsFields(src) {
   }
 }
 
+function validateWireFields(src) {
+  const intro = parseStrictWireSpan(src.intro)
+  const recap = parseStrictWireSpan(src.recap)
+  const outro = parseStrictWireSpan(src.outro)
+  const postCredits = parseStrictWireSpan(src.postCredits)
+  if (!intro.ok || !recap.ok || !outro.ok || !postCredits.ok) return null
+  if (
+    typeof src.noIntro !== 'boolean' ||
+    typeof src.noRecap !== 'boolean' ||
+    typeof src.noOutro !== 'boolean'
+  ) {
+    return null
+  }
+  return {
+    intro: intro.value,
+    recap: recap.value,
+    outro: outro.value,
+    postCredits: postCredits.value,
+    noIntro: src.noIntro,
+    noRecap: src.noRecap,
+    noOutro: src.noOutro
+  }
+}
+
 function validateUpstreamSegmentsPayload(data, req) {
   if (!data || typeof data !== 'object' || Array.isArray(data)) return null
   const rawImdb = data.imdbId !== undefined ? data.imdbId : data.imdb_id
-  if (rawImdb !== undefined && rawImdb !== null) {
+  if (rawImdb !== undefined) {
     if (typeof rawImdb !== 'string' || rawImdb.trim().toLowerCase() !== req.imdbId) return null
   }
+  const rawMediaType = data.mediaType !== undefined ? data.mediaType : data.media_type
+  if (rawMediaType !== undefined) {
+    if (typeof rawMediaType !== 'string') return null
+    const cleanType = rawMediaType.trim().toLowerCase()
+    if (req.isMovie && cleanType !== 'movie') return null
+    if (!req.isMovie && cleanType !== 'tv' && cleanType !== 'series' && cleanType !== 'episode') {
+      return null
+    }
+  }
   const rawIsMovie = data.isMovie !== undefined ? data.isMovie : data.is_movie
-  if (rawIsMovie !== undefined && rawIsMovie !== null) {
+  if (rawIsMovie !== undefined) {
     if (typeof rawIsMovie !== 'boolean' || rawIsMovie !== Boolean(req.isMovie)) return null
   }
   if (req.isMovie) {
-    if (data.season !== undefined && data.season !== null) return null
-    if (data.episode !== undefined && data.episode !== null) return null
+    if (data.season !== undefined && data.season !== null && data.season !== 0) return null
+    if (data.episode !== undefined && data.episode !== null && data.episode !== 0) return null
   } else {
     if (data.season !== undefined && data.season !== null) {
       if (parsePositiveInt(data.season) !== req.season) return null
@@ -189,6 +235,10 @@ function validateUpstreamSegmentsPayload(data, req) {
   }
   const fields = validateSegmentsFields(data)
   if (!fields) return null
+  if (!hasSegmentsData(fields)) {
+    // Only cache a 200 miss when it matches IntroDB's documented all-null response shape.
+    if (data.intro !== null || data.recap !== null || data.outro !== null) return null
+  }
   return {
     imdbId: req.imdbId,
     season: req.isMovie ? null : req.season,
@@ -300,29 +350,25 @@ export function decodeSegmentsCacheRecord(
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || parsed.v !== 1) {
     return null
   }
+  if (typeof parsed.id !== 'string') return null
   const keyInfo = parseSegmentsKey(parsed.id)
-  if (!keyInfo) return null
+  if (!keyInfo || parsed.id !== keyInfo.key) return null
   if (expectedKey && keyInfo.key !== expectedKey) return null
-  if (typeof parsed.imdbId !== 'string' || parsed.imdbId.trim().toLowerCase() !== keyInfo.imdbId) {
-    return null
-  }
+  if (typeof parsed.imdbId !== 'string' || parsed.imdbId !== keyInfo.imdbId) return null
   if (typeof parsed.isMovie !== 'boolean' || parsed.isMovie !== keyInfo.isMovie) return null
   if (keyInfo.isMovie) {
-    if (parsed.season !== null && parsed.season !== undefined) return null
-    if (parsed.episode !== null && parsed.episode !== undefined) return null
-  } else if (parsed.season !== keyInfo.season || parsed.episode !== keyInfo.episode) {
-    return null
-  }
-  if (
-    typeof parsed.cachedAt !== 'number' ||
-    !Number.isFinite(parsed.cachedAt) ||
-    parsed.cachedAt < 0
+    if (parsed.season !== null || parsed.episode !== null) return null
+  } else if (
+    !Number.isSafeInteger(parsed.season) ||
+    !Number.isSafeInteger(parsed.episode) ||
+    parsed.season !== keyInfo.season ||
+    parsed.episode !== keyInfo.episode
   ) {
     return null
   }
-  if (typeof parsed.expiresAt !== 'number' || !Number.isFinite(parsed.expiresAt)) return null
-  const cachedAt = Math.floor(parsed.cachedAt)
-  const expiresAt = Math.floor(parsed.expiresAt)
+  if (!Number.isSafeInteger(parsed.cachedAt) || parsed.cachedAt < 0) return null
+  if (!Number.isSafeInteger(parsed.expiresAt)) return null
+  const { cachedAt, expiresAt } = parsed
   if (
     expiresAt <= now ||
     expiresAt <= cachedAt ||
@@ -331,7 +377,7 @@ export function decodeSegmentsCacheRecord(
   ) {
     return null
   }
-  const fields = validateSegmentsFields(parsed)
+  const fields = validateWireFields(parsed)
   if (!fields) return null
   const normalized = {
     imdbId: keyInfo.imdbId,
@@ -393,15 +439,6 @@ export async function fetchIntroDbSegments(
     if (allowPrivate !== undefined) opts.allowPrivate = allowPrivate
     if (typeof allowHop === 'function') opts.allowHop = allowHop
     const res = await fetchJson(url, opts)
-    if (res?.status === 404) {
-      return {
-        ok: true,
-        found: false,
-        cacheNegative: true,
-        temporaryError: false,
-        record: emptySegmentsResponse(req)
-      }
-    }
     if (res?.status === 200) {
       const validated = validateUpstreamSegmentsPayload(res.data, req)
       if (!validated) {

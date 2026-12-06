@@ -261,7 +261,7 @@ export function listMetaSources(state) {
   const meta = state?.node?.meta
   return {
     sources: meta?.listSources?.() || [],
-    p2pOnlyMetadata: isClearnetMetaBlocked(state),
+    p2pOnlyMetadata: isP2pOnlyMetadata(state),
     seedFullMetadata: Boolean(meta?.isSeedFull?.()),
     peerMesh: meta?.peerStats?.() || null
   }
@@ -304,7 +304,7 @@ export async function updateMetaSources(state, payload, { requireNode, notify = 
   return {
     ...(source ? { source } : {}),
     sources,
-    p2pOnlyMetadata: isClearnetMetaBlocked(state),
+    p2pOnlyMetadata: isP2pOnlyMetadata(state),
     seedFullMetadata: Boolean(n.meta.isSeedFull?.()),
     peerMesh: n.meta.peerStats?.() || null
   }
@@ -323,7 +323,7 @@ export async function deleteMetaSource(state, key, { requireNode, notify = null 
   return {
     ...res,
     sources,
-    p2pOnlyMetadata: isClearnetMetaBlocked(state),
+    p2pOnlyMetadata: isP2pOnlyMetadata(state),
     seedFullMetadata: Boolean(n.meta.isSeedFull?.()),
     peerMesh: n.meta.peerStats?.() || null
   }

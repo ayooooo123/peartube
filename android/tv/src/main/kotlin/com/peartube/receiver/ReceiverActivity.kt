@@ -1199,9 +1199,7 @@ private fun TvAppRoot(
                         recoveryTriggeredForSession != curPlay.sessionId
                     ) {
                         val isPaused = (activity as? ReceiverActivity)?.userPaused == true
-                        val isSeeking = promptReadiness.pendingSeekMs != null ||
-                            promptReadiness.awaitingResumeSeekMs != null ||
-                            quickSeekTargetMs != null
+                        val isSeeking = quickSeekTargetMs != null
                         val stallReason = stallTracker.onSample(
                             nowMs = SystemClock.uptimeMillis(),
                             buffering = snap.buffering,
@@ -1337,8 +1335,32 @@ private fun TvAppRoot(
         skipPillPrimaryFocused = false
         skipPillDismissFocused = false
         if (prompt.actionIsNext) {
-            upNextCountdown = null
-            model.playNextInVideoQueue()
+            val liveSnap = latestHolder.snap ?: state
+            val liveChapters = normalizePlaybackChapters(
+                containerChapters = liveSnap.chapters,
+                discoverChapters = currentExternal?.discoverChapters.orEmpty(),
+                durationMs = liveSnap.durationMs,
+            )
+            val liveSegments = TvStateLogic.segmentsForSession(
+                model.activePlaybackSegments.value,
+                currentPlay?.sessionId,
+            )
+            val livePrompt = detectSkipCreditsOrNextPrompt(
+                positionMs = liveSnap.positionMs,
+                durationMs = liveSnap.durationMs,
+                chapters = liveChapters,
+                isEpisode = isEpisodePlayback,
+                isExternalVideo = isDiscoverPlayback,
+                hasNext = hasNextQueueItem,
+                nextTitle = nextQueuedTitle,
+                segments = liveSegments,
+            )
+            if (livePrompt != null && livePrompt.actionIsNext) {
+                upNextCountdown = null
+                model.playNextInVideoQueue()
+            } else if (!hudVisible) {
+                runCatching { stageFocus.requestFocus() }
+            }
         } else {
             val livePos = latestHolder.snap?.positionMs ?: state.positionMs
             val liveDur = latestHolder.snap?.durationMs ?: state.durationMs

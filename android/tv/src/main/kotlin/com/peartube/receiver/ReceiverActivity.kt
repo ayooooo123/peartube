@@ -116,6 +116,10 @@ class ReceiverActivity : ComponentActivity() {
     internal val suspendedByStop: Boolean
         get() = playerLifecycle.suspendedByStop
 
+    companion object {
+        private const val STATE_PAUSED_SESSION_ID = "peartube.tv.paused_session_id"
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setShowWhenLocked(true)
@@ -123,6 +127,12 @@ class ReceiverActivity : ComponentActivity() {
         // Opening the app must never be what keeps the receiver alive.
         ReceiverService.start(this)
         val app = application as ReceiverApp
+        val restoredPausedSessionId = savedInstanceState
+            ?.getLong(STATE_PAUSED_SESSION_ID, 0L)
+            ?.takeIf { it != 0L }
+            ?: app.retainedPausedSessionId
+        app.retainedPausedSessionId = 0L
+        playerLifecycle.restoreRetainedPausedSession(restoredPausedSessionId)
         player = PlayerHost(this)
         setContent {
             MaterialTheme(
@@ -266,10 +276,19 @@ class ReceiverActivity : ComponentActivity() {
         super.onStop()
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        val pausedSessionId = playerLifecycle.pausedSessionIdForRecreation()
+        if (pausedSessionId != 0L) {
+            outState.putLong(STATE_PAUSED_SESSION_ID, pausedSessionId)
+        }
+    }
+
     override fun onDestroy() {
         val app = application as ReceiverApp
         app.model.remoteKeyInjector = null
-        playerLifecycle.onActivityDestroy()
+        val retained = playerLifecycle.onActivityDestroy(preservePause = !isFinishing)
+        app.retainedPausedSessionId = retained
         player.destroy()
         super.onDestroy()
     }
@@ -723,7 +742,19 @@ private fun TvAppRoot(
         }
         handle = 0L
         loadedPlayback = null
-        (activity as? ReceiverActivity)?.playerLifecycle?.onStreamClosing()
+        val receiverActivity = activity as? ReceiverActivity
+        val preservePause = !clearModelPlayback && !reportCastIdle
+        val retainedPausedSession = receiverActivity?.playerLifecycle?.onStreamClosing(
+            preservePauseForRecreation = preservePause,
+            clearRetainedPause = clearModelPlayback,
+        ) ?: 0L
+        (receiverActivity?.application as? ReceiverApp)?.let { app ->
+            if (clearModelPlayback) {
+                app.retainedPausedSessionId = 0L
+            } else if (retainedPausedSession != 0L) {
+                app.retainedPausedSessionId = retainedPausedSession
+            }
+        }
         overlaySheet = null
         upNextCountdown = null
         pendingSeekMs = null
@@ -842,7 +873,9 @@ private fun TvAppRoot(
             if (handle != 0L) closeStream(clearModelPlayback = false, reportCastIdle = true)
             return@LaunchedEffect
         }
-        closeStream(clearModelPlayback = false, reportCastIdle = true)
+        if (handle != 0L) {
+            closeStream(clearModelPlayback = false, reportCastIdle = true)
+        }
         worker.isStreaming = true
         openError = null
         recoveryTriggeredForSession = null
@@ -877,7 +910,12 @@ private fun TvAppRoot(
         if (opened != 0L) {
             loadedPlayback = play
             handle = opened
-            (activity as? ReceiverActivity)?.playerLifecycle?.onStreamOpened(opened)
+            val startedPaused = (activity as? ReceiverActivity)
+                ?.playerLifecycle
+                ?.onStreamOpened(opened, play.sessionId) == true
+            if (startedPaused) {
+                state = state.copy(playing = false)
+            }
             runCatching { worker.setPlayerActive(true) }
         } else {
             loadedPlayback = null

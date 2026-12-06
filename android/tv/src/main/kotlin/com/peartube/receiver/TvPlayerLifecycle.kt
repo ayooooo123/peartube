@@ -39,13 +39,17 @@ internal object RealTvNativePlayerOps : TvNativePlayerOps {
  *
  * `peartube-media` scopes suspension per `Player` handle, so closing or destroying a
  * suspended handle simply drops its scope without restarting audio/decoders against a
- * dying surface. Meanwhile, returning to a foreground paused stream calls `resumePaused`
- * so surfaces and seeking recover cleanly without unpausing playback.
+ * dying surface. Returning to a foreground paused stream calls `resumePaused` so surfaces
+ * and seeking recover cleanly without unpausing playback, and Activity recreation preserves
+ * `userPaused` when the same retained playback session reopens.
  */
 internal class TvPlayerLifecycle(
     private val ops: TvNativePlayerOps = RealTvNativePlayerOps,
 ) {
     var activeHandle: Long = 0L
+        private set
+
+    var activeSessionId: Long = 0L
         private set
 
     var userPaused: Boolean = false
@@ -57,18 +61,39 @@ internal class TvPlayerLifecycle(
     var activityStopped: Boolean = false
         private set
 
+    private var retainedPausedSessionId: Long = 0L
+
     val isPlaybackPausedForStallCheck: Boolean
         get() = userPaused || suspendedByStop || activityStopped
 
-    fun onStreamOpened(handle: Long) {
+    fun restoreRetainedPausedSession(sessionId: Long) {
+        retainedPausedSessionId = sessionId.coerceAtLeast(0L)
+    }
+
+    fun pausedSessionIdForRecreation(): Long =
+        if (userPaused && activeSessionId != 0L) activeSessionId else retainedPausedSessionId
+
+    /**
+     * Binds a newly opened [handle] for [sessionId].
+     * Returns `true` if the stream was kept paused because the same paused session reopened
+     * after Activity recreation.
+     */
+    fun onStreamOpened(handle: Long, sessionId: Long = 0L): Boolean {
+        val keepPaused = sessionId != 0L && sessionId == retainedPausedSessionId
+        retainedPausedSessionId = 0L
         activeHandle = handle
-        userPaused = false
+        activeSessionId = sessionId
+        userPaused = keepPaused
         suspendedByStop = false
-        if (activityStopped && handle != 0L) {
+        if (handle == 0L) return keepPaused
+        if (activityStopped) {
             ops.pause(handle)
             ops.suspend(handle)
             suspendedByStop = true
+        } else if (keepPaused) {
+            ops.pause(handle)
         }
+        return keepPaused
     }
 
     fun onUserPause() {
@@ -115,18 +140,48 @@ internal class TvPlayerLifecycle(
         }
     }
 
-    /** Clears tracking before `NativePlayer.close` drops the handle and its suspend scope. */
-    fun onStreamClosing() {
+    /**
+     * Clears active handle tracking before `NativePlayer.close` drops the handle and its
+     * native suspend scope. When [preservePauseForRecreation] is `true`, retains the active
+     * paused `sessionId` so reopening the same session after Activity recreation stays paused.
+     * Calling this while no handle is active (for example before a recreated Activity opens
+     * its retained session) preserves any restored `retainedPausedSessionId` unless
+     * [clearRetainedPause] is `true`.
+     */
+    fun onStreamClosing(
+        preservePauseForRecreation: Boolean = false,
+        clearRetainedPause: Boolean = false,
+    ): Long {
+        val hadActive = activeHandle != 0L || activeSessionId != 0L
+        retainedPausedSessionId = when {
+            clearRetainedPause -> 0L
+            preservePauseForRecreation -> pausedSessionIdForRecreation()
+            hadActive -> 0L
+            else -> retainedPausedSessionId
+        }
         activeHandle = 0L
+        activeSessionId = 0L
         userPaused = false
         suspendedByStop = false
+        return retainedPausedSessionId
     }
 
-    /** Clears tracking during `onDestroy` before `PlayerHost.destroy` and Compose dispose run. */
-    fun onActivityDestroy() {
+    /**
+     * Clears tracking during `onDestroy` before `PlayerHost.destroy` and Compose dispose run.
+     * Returns the paused session id to keep across Activity recreation (or `0L` if finishing
+     * or not paused).
+     */
+    fun onActivityDestroy(preservePause: Boolean = true): Long {
+        retainedPausedSessionId = if (preservePause) {
+            pausedSessionIdForRecreation()
+        } else {
+            0L
+        }
         activeHandle = 0L
+        activeSessionId = 0L
         userPaused = false
         suspendedByStop = false
+        return retainedPausedSessionId
     }
 
     companion object {

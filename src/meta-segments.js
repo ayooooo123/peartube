@@ -1,6 +1,5 @@
 import b4a from 'b4a'
 import { httpJson } from './external/http-client.js'
-import { KIND_SEGMENTS, STATUS_BAD, STATUS_NOT_FOUND, STATUS_OK } from './meta-peer-wire.js'
 
 export const DEFAULT_INTRODB_URL = 'https://api.introdb.app'
 export const MAX_SEGMENTS_BYTES = 4096
@@ -8,6 +7,7 @@ export const INTRODB_TIMEOUT_MS = 5_000
 export const INTRODB_MAX_RESPONSE_BYTES = 64 * 1024
 export const SEGMENTS_POSITIVE_TTL_MS = 7 * 24 * 60 * 60 * 1000
 export const SEGMENTS_NEGATIVE_TTL_MS = 6 * 60 * 60 * 1000
+export const SEGMENTS_TEMP_ERROR_BACKOFF_MS = 30_000
 
 const MAX_SEGMENT_MS = 24 * 60 * 60 * 1000
 const IMDB_ID_RE = /^tt\d{5,12}$/
@@ -21,6 +21,18 @@ function parseBoolFlag(raw) {
     return clean === '1' || clean === 'true'
   }
   return false
+}
+
+function parseStrictBool(raw) {
+  if (raw === undefined || raw === null) return { ok: true, value: false }
+  if (typeof raw === 'boolean') return { ok: true, value: raw }
+  return { ok: false, value: false }
+}
+
+function parseStrictSpan(raw) {
+  if (raw === undefined || raw === null) return { ok: true, value: null }
+  const span = normalizeSegmentSpan(raw)
+  return span ? { ok: true, value: span } : { ok: false, value: null }
 }
 
 function parsePositiveInt(raw) {
@@ -37,9 +49,13 @@ function parsePositiveInt(raw) {
 }
 
 export function parseSegmentsRequest(params = {}) {
-  const rawImdb = String(params?.imdbId ?? params?.imdb_id ?? '')
-    .trim()
-    .toLowerCase()
+  const rawImdbVal = params?.imdbId !== undefined ? params.imdbId : params?.imdb_id
+  if (typeof rawImdbVal !== 'string') {
+    throw Object.assign(new Error('Invalid imdbId (expected tt followed by 5-12 digits)'), {
+      status: 400
+    })
+  }
+  const rawImdb = rawImdbVal.trim().toLowerCase()
   if (!IMDB_ID_RE.test(rawImdb)) {
     throw Object.assign(new Error('Invalid imdbId (expected tt followed by 5-12 digits)'), {
       status: 400
@@ -118,8 +134,76 @@ export function emptySegmentsResponse(req, source = 'none') {
   }
 }
 
+function validateSegmentsFields(src) {
+  const intro = parseStrictSpan(src.intro)
+  const recap = parseStrictSpan(src.recap)
+  const outro = parseStrictSpan(src.outro)
+  const postCredits = parseStrictSpan(
+    src.postCredits !== undefined ? src.postCredits : src.post_credits
+  )
+  const noIntro = parseStrictBool(src.noIntro !== undefined ? src.noIntro : src.no_intro)
+  const noRecap = parseStrictBool(src.noRecap !== undefined ? src.noRecap : src.no_recap)
+  const noOutro = parseStrictBool(src.noOutro !== undefined ? src.noOutro : src.no_outro)
+  if (
+    !intro.ok ||
+    !recap.ok ||
+    !outro.ok ||
+    !postCredits.ok ||
+    !noIntro.ok ||
+    !noRecap.ok ||
+    !noOutro.ok
+  ) {
+    return null
+  }
+  return {
+    intro: intro.value,
+    recap: recap.value,
+    outro: outro.value,
+    postCredits: postCredits.value,
+    noIntro: noIntro.value,
+    noRecap: noRecap.value,
+    noOutro: noOutro.value
+  }
+}
+
+function validateUpstreamSegmentsPayload(data, req) {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return null
+  const rawImdb = data.imdbId !== undefined ? data.imdbId : data.imdb_id
+  if (rawImdb !== undefined && rawImdb !== null) {
+    if (typeof rawImdb !== 'string' || rawImdb.trim().toLowerCase() !== req.imdbId) return null
+  }
+  const rawIsMovie = data.isMovie !== undefined ? data.isMovie : data.is_movie
+  if (rawIsMovie !== undefined && rawIsMovie !== null) {
+    if (typeof rawIsMovie !== 'boolean' || rawIsMovie !== Boolean(req.isMovie)) return null
+  }
+  if (req.isMovie) {
+    if (data.season !== undefined && data.season !== null) return null
+    if (data.episode !== undefined && data.episode !== null) return null
+  } else {
+    if (data.season !== undefined && data.season !== null) {
+      if (parsePositiveInt(data.season) !== req.season) return null
+    }
+    if (data.episode !== undefined && data.episode !== null) {
+      if (parsePositiveInt(data.episode) !== req.episode) return null
+    }
+  }
+  const fields = validateSegmentsFields(data)
+  if (!fields) return null
+  return {
+    imdbId: req.imdbId,
+    season: req.isMovie ? null : req.season,
+    episode: req.isMovie ? null : req.episode,
+    isMovie: Boolean(req.isMovie),
+    source: 'introdb',
+    ...fields
+  }
+}
+
 export function normalizeSegmentsPayload(raw, req, source = 'introdb') {
   const src = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}
+  const noIntro = parseStrictBool(src.noIntro !== undefined ? src.noIntro : src.no_intro)
+  const noRecap = parseStrictBool(src.noRecap !== undefined ? src.noRecap : src.no_recap)
+  const noOutro = parseStrictBool(src.noOutro !== undefined ? src.noOutro : src.no_outro)
   return {
     imdbId: req.imdbId,
     season: req.isMovie ? null : req.season,
@@ -132,9 +216,9 @@ export function normalizeSegmentsPayload(raw, req, source = 'introdb') {
     postCredits: normalizeSegmentSpan(
       src.postCredits !== undefined ? src.postCredits : src.post_credits
     ),
-    noIntro: Boolean(src.noIntro !== undefined ? src.noIntro : src.no_intro),
-    noRecap: Boolean(src.noRecap !== undefined ? src.noRecap : src.no_recap),
-    noOutro: Boolean(src.noOutro !== undefined ? src.noOutro : src.no_outro)
+    noIntro: noIntro.ok ? noIntro.value : false,
+    noRecap: noRecap.ok ? noRecap.value : false,
+    noOutro: noOutro.ok ? noOutro.value : false
   }
 }
 
@@ -154,10 +238,27 @@ export function hasSegmentsData(rec) {
 export function encodeSegmentsCacheRecord(record) {
   const req = parseSegmentsRequest(record)
   const id = segmentsCacheKey(req)
-  const normalized = normalizeSegmentsPayload(record, req, 'p2p')
-  const now = Number.isFinite(record?.cachedAt) ? Math.floor(record.cachedAt) : Date.now()
+  const fields = validateSegmentsFields(record || {})
+  if (!fields) throw new Error('Invalid segments payload fields')
+  const normalized = {
+    imdbId: req.imdbId,
+    season: req.isMovie ? null : req.season,
+    episode: req.isMovie ? null : req.episode,
+    isMovie: Boolean(req.isMovie),
+    ...fields
+  }
+  const hasCachedAt =
+    typeof record?.cachedAt === 'number' && Number.isFinite(record.cachedAt) && record.cachedAt >= 0
+  const cachedAt = hasCachedAt ? Math.floor(record.cachedAt) : Date.now()
   const ttl = hasSegmentsData(normalized) ? SEGMENTS_POSITIVE_TTL_MS : SEGMENTS_NEGATIVE_TTL_MS
-  const expiresAt = Number.isFinite(record?.expiresAt) ? Math.floor(record.expiresAt) : now + ttl
+  const hasExpiresAt =
+    typeof record?.expiresAt === 'number' &&
+    Number.isFinite(record.expiresAt) &&
+    record.expiresAt > cachedAt
+  const maxExpiresAt = cachedAt + SEGMENTS_POSITIVE_TTL_MS
+  const expiresAt = hasExpiresAt
+    ? Math.min(Math.floor(record.expiresAt), maxExpiresAt)
+    : cachedAt + ttl
   const wire = {
     v: 1,
     id,
@@ -172,7 +273,7 @@ export function encodeSegmentsCacheRecord(record) {
     noIntro: normalized.noIntro,
     noRecap: normalized.noRecap,
     noOutro: normalized.noOutro,
-    cachedAt: now,
+    cachedAt,
     expiresAt
   }
   const buf = b4a.from(JSON.stringify(wire), 'utf8')
@@ -202,21 +303,55 @@ export function decodeSegmentsCacheRecord(
   const keyInfo = parseSegmentsKey(parsed.id)
   if (!keyInfo) return null
   if (expectedKey && keyInfo.key !== expectedKey) return null
+  if (typeof parsed.imdbId !== 'string' || parsed.imdbId.trim().toLowerCase() !== keyInfo.imdbId) {
+    return null
+  }
+  if (typeof parsed.isMovie !== 'boolean' || parsed.isMovie !== keyInfo.isMovie) return null
+  if (keyInfo.isMovie) {
+    if (parsed.season !== null && parsed.season !== undefined) return null
+    if (parsed.episode !== null && parsed.episode !== undefined) return null
+  } else if (parsed.season !== keyInfo.season || parsed.episode !== keyInfo.episode) {
+    return null
+  }
+  if (
+    typeof parsed.cachedAt !== 'number' ||
+    !Number.isFinite(parsed.cachedAt) ||
+    parsed.cachedAt < 0
+  ) {
+    return null
+  }
   if (typeof parsed.expiresAt !== 'number' || !Number.isFinite(parsed.expiresAt)) return null
-  if (parsed.expiresAt <= now) return null
-  const normalized = normalizeSegmentsPayload(parsed, keyInfo, 'p2p')
+  const cachedAt = Math.floor(parsed.cachedAt)
+  const expiresAt = Math.floor(parsed.expiresAt)
+  if (
+    expiresAt <= now ||
+    expiresAt <= cachedAt ||
+    expiresAt > now + SEGMENTS_POSITIVE_TTL_MS ||
+    expiresAt - cachedAt > SEGMENTS_POSITIVE_TTL_MS
+  ) {
+    return null
+  }
+  const fields = validateSegmentsFields(parsed)
+  if (!fields) return null
+  const normalized = {
+    imdbId: keyInfo.imdbId,
+    season: keyInfo.isMovie ? null : keyInfo.season,
+    episode: keyInfo.isMovie ? null : keyInfo.episode,
+    isMovie: keyInfo.isMovie,
+    source: 'p2p',
+    ...fields
+  }
   if (requireData && !hasSegmentsData(normalized)) return null
   return {
     id: keyInfo.key,
     ...normalized,
-    cachedAt: Number.isFinite(parsed.cachedAt) ? Math.floor(parsed.cachedAt) : now,
-    expiresAt: Math.floor(parsed.expiresAt)
+    cachedAt,
+    expiresAt
   }
 }
 
 export function formatSegmentsResponse(record, req, source) {
-  const normalized = normalizeSegmentsPayload(record, req, source)
-  return normalized
+  return normalizeSegmentsPayload(record, req, source)
 }
 
 export function buildIntroDbUrl(req, baseUrl = '') {
@@ -236,12 +371,19 @@ export async function fetchIntroDbSegments(
     fetchJson = httpJson,
     baseUrl = '',
     timeoutMs = INTRODB_TIMEOUT_MS,
-    allowPrivate = undefined
+    allowPrivate = undefined,
+    allowHop = undefined
   } = {}
 ) {
   const url = buildIntroDbUrl(req, baseUrl)
   if (!url) {
-    return { ok: false, found: false, cacheNegative: false, record: emptySegmentsResponse(req) }
+    return {
+      ok: false,
+      found: false,
+      cacheNegative: false,
+      temporaryError: true,
+      record: emptySegmentsResponse(req)
+    }
   }
   try {
     const opts = {
@@ -249,127 +391,52 @@ export async function fetchIntroDbSegments(
       maxBytes: INTRODB_MAX_RESPONSE_BYTES
     }
     if (allowPrivate !== undefined) opts.allowPrivate = allowPrivate
+    if (typeof allowHop === 'function') opts.allowHop = allowHop
     const res = await fetchJson(url, opts)
     if (res?.status === 404) {
-      return { ok: true, found: false, cacheNegative: true, record: emptySegmentsResponse(req) }
+      return {
+        ok: true,
+        found: false,
+        cacheNegative: true,
+        temporaryError: false,
+        record: emptySegmentsResponse(req)
+      }
     }
-    if (
-      res?.status === 200 &&
-      res.data &&
-      typeof res.data === 'object' &&
-      !Array.isArray(res.data)
-    ) {
-      const record = normalizeSegmentsPayload(res.data, req, 'introdb')
-      const hasData = hasSegmentsData(record)
+    if (res?.status === 200) {
+      const validated = validateUpstreamSegmentsPayload(res.data, req)
+      if (!validated) {
+        return {
+          ok: false,
+          found: false,
+          cacheNegative: false,
+          temporaryError: true,
+          record: emptySegmentsResponse(req)
+        }
+      }
+      const hasData = hasSegmentsData(validated)
       return {
         ok: true,
         found: hasData,
         cacheNegative: !hasData,
-        record: hasData ? record : emptySegmentsResponse(req)
+        temporaryError: false,
+        record: hasData ? validated : emptySegmentsResponse(req)
       }
     }
-    return { ok: false, found: false, cacheNegative: false, record: emptySegmentsResponse(req) }
+    return {
+      ok: false,
+      found: false,
+      cacheNegative: false,
+      temporaryError: true,
+      record: emptySegmentsResponse(req)
+    }
   } catch (err) {
     void err
-    return { ok: false, found: false, cacheNegative: false, record: emptySegmentsResponse(req) }
-  }
-}
-
-export function createPeerSegmentsHelpers({
-  localGetSegments,
-  segmentsCache,
-  lru,
-  queryPeers,
-  sendRes,
-  timeoutMs,
-  peerTag,
-  counters
-}) {
-  async function serveSegments(state, req) {
-    const keyInfo = parseSegmentsKey(req.key)
-    if (!keyInfo) {
-      sendRes(state, { reqId: req.reqId, status: STATUS_BAD })
-      return
+    return {
+      ok: false,
+      found: false,
+      cacheNegative: false,
+      temporaryError: true,
+      record: emptySegmentsResponse(req)
     }
-    const val = localGetSegments ? await localGetSegments(keyInfo.key) : null
-    if (!val || !hasSegmentsData(val)) {
-      sendRes(state, { reqId: req.reqId, status: STATUS_NOT_FOUND })
-      return
-    }
-    const payload = encodeSegmentsCacheRecord(val)
-    counters.requestsServed++
-    sendRes(state, { reqId: req.reqId, status: STATUS_OK, payload })
   }
-
-  function getCachedSegments(rawKey) {
-    const keyInfo = parseSegmentsKey(rawKey)
-    if (!keyInfo) return null
-    const hit = lru.get(keyInfo.key)
-    if (!hit) return null
-    if (hit.expiresAt <= Date.now()) {
-      lru.delete(keyInfo.key)
-      return null
-    }
-    counters.cacheHits++
-    return { ...hit }
-  }
-
-  function invalidateSegments(rawKey) {
-    const keyInfo = parseSegmentsKey(rawKey)
-    if (!keyInfo) return
-    lru.delete(keyInfo.key)
-  }
-
-  async function querySegments(rawKey) {
-    const keyInfo = parseSegmentsKey(rawKey)
-    if (!keyInfo) return null
-    const hit = getCachedSegments(keyInfo.key)
-    if (hit) return hit
-    return queryPeers(KIND_SEGMENTS, keyInfo.key, timeoutMs, (res, peerHex) => {
-      const dec = decodeSegmentsCacheRecord(res.payload, {
-        expectedKey: keyInfo.key,
-        requireData: true
-      })
-      if (!dec) {
-        counters.rejectedCorrupt++
-        return null
-      }
-      try {
-        segmentsCache?.put(dec)
-      } catch (err) {
-        void err
-      }
-      const out = { ...dec, source: 'p2p', peer: peerTag(peerHex) }
-      lru.set(keyInfo.key, out)
-      counters.peerHits++
-      return { ...out }
-    })
-  }
-
-  return { serveSegments, getCachedSegments, invalidateSegments, querySegments }
-}
-
-export function createMetaSegmentsStore(segmentsCache, getPeerMesh) {
-  function getLocalSegments(rawKey) {
-    const keyInfo = parseSegmentsKey(rawKey)
-    return keyInfo ? segmentsCache.get(keyInfo.key) : null
-  }
-
-  function putSegments(record) {
-    const stored = segmentsCache.put(record)
-    if (stored?.id) getPeerMesh()?.invalidateSegments(stored.id)
-    return stored
-  }
-
-  async function getSegments(rawKey) {
-    const keyInfo = parseSegmentsKey(rawKey)
-    if (!keyInfo) return null
-    const localHit = segmentsCache.get(keyInfo.key)
-    if (localHit) return localHit
-    const mesh = getPeerMesh()
-    if (!mesh) return null
-    return mesh.getCachedSegments(keyInfo.key) || mesh.querySegments(keyInfo.key)
-  }
-
-  return { getLocalSegments, putSegments, getSegments }
 }

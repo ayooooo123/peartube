@@ -101,7 +101,7 @@ test('meta-segments request validation, cache key formatting, and span bounds', 
   assert.equal(normalizeSegmentSpan({ start_ms: 0, end_ms: Number.POSITIVE_INFINITY }), null)
   assert.equal(normalizeSegmentSpan({ start_ms: '0', end_ms: '5000' }), null)
 
-  // Cache record round-trip, key match, TTL expiry, and 4096 byte bound
+  // Cache record round-trip, key match, TTL expiry, and exact 4096 vs 4097 byte bound
   const now = Date.now()
   const encoded = encodeSegmentsCacheRecord({
     imdbId: 'tt0903747',
@@ -122,15 +122,54 @@ test('meta-segments request validation, cache key formatting, and span bounds', 
   assert.equal(decoded?.imdbId, 'tt0903747')
   assert.deepEqual(decoded?.intro, { startMs: 2500, endMs: 58000 })
   assert.equal(decoded?.noRecap, true)
+  assert.equal(decoded?.cachedAt, now)
+  assert.equal(decoded?.expiresAt, now + 60_000)
   assert.equal(
     decodeSegmentsCacheRecord(encoded, { now, expectedKey: 'segments:tt0903747:s1e2' }),
     null
   )
   assert.equal(decodeSegmentsCacheRecord(encoded, { now: now + 120_000 }), null)
-  assert.equal(decodeSegmentsCacheRecord(b4a.alloc(MAX_SEGMENTS_BYTES + 1, 0x20)), null)
+
+  // Non-string imdbId rejected with HTTP 400
+  for (const badImdb of [123456, {}, ['tt0903747'], null, true]) {
+    assert.throws(() => parseSegmentsRequest({ imdbId: badImdb, season: 1, episode: 1 }), {
+      status: 400
+    })
+  }
+
+  // Exact byte-limit guard: valid JSON padded to 4096 bytes accepted, 4097 bytes rejected
+  const jsonStr = b4a.toString(encoded, 'utf8')
+  const exact4096 = b4a.from(jsonStr + ' '.repeat(MAX_SEGMENTS_BYTES - encoded.byteLength), 'utf8')
+  const over4097 = b4a.from(
+    jsonStr + ' '.repeat(MAX_SEGMENTS_BYTES + 1 - encoded.byteLength),
+    'utf8'
+  )
+  assert.equal(exact4096.byteLength, MAX_SEGMENTS_BYTES)
+  assert.equal(over4097.byteLength, MAX_SEGMENTS_BYTES + 1)
+  assert.equal(decodeSegmentsCacheRecord(exact4096, { now })?.imdbId, 'tt0903747')
+  assert.equal(decodeSegmentsCacheRecord(over4097, { now }), null)
+
+  // Strict peer wire rejection: TTL > 7d, mismatched identity, non-boolean flags, bad spans
+  const baseWire = JSON.parse(jsonStr)
+  const badWires = [
+    { ...baseWire, expiresAt: now + 8 * 24 * 60 * 60 * 1000 },
+    { ...baseWire, cachedAt: now - 8 * 24 * 60 * 60 * 1000, expiresAt: now + 60_000 },
+    { ...baseWire, imdbId: 'tt0000001' },
+    { ...baseWire, season: 2 },
+    { ...baseWire, isMovie: true },
+    { ...baseWire, noIntro: 'false' },
+    { ...baseWire, recap: { startMs: 5000, endMs: 1000 } }
+  ]
+  for (const bad of badWires) {
+    assert.equal(
+      decodeSegmentsCacheRecord(b4a.from(JSON.stringify(bad), 'utf8'), { now }),
+      null,
+      `Expected wire payload rejection for ${JSON.stringify(bad)}`
+    )
+  }
 })
 
-test('fetchIntroDbSegments parses valid upstream payload, caches 404 negatively, and fails open on 500', async () => {
+test('fetchIntroDbSegments parses valid payload, caches normal misses, and rejects malformed responses', async () => {
   const { fetchIntroDbSegments, parseSegmentsRequest } = await loadSegmentsModule()
   const seenUrls = []
   const req = parseSegmentsRequest({ imdbId: 'tt0903747', season: 1, episode: 1 })
@@ -142,8 +181,11 @@ test('fetchIntroDbSegments parses valid upstream payload, caches 404 negatively,
       return {
         status: 200,
         data: {
+          imdb_id: 'tt0903747',
+          season: 1,
+          episode: 1,
           intro: { start_ms: 2500, end_ms: 58000 },
-          recap: { start_ms: 1000, end_ms: 500 }, // invalid: start >= end -> dropped
+          recap: null,
           outro: { start_ms: 2500000, end_ms: 2620000 },
           post_credits: { start_ms: 2630000, end_ms: 2650000 },
           no_intro: false,
@@ -154,8 +196,10 @@ test('fetchIntroDbSegments parses valid upstream payload, caches 404 negatively,
     }
   })
   assert.equal(seenUrls[0], 'https://introdb.test/segments?imdb_id=tt0903747&season=1&episode=1')
+  assert.equal(hit.ok, true)
   assert.equal(hit.found, true)
   assert.equal(hit.cacheNegative, false)
+  assert.equal(hit.temporaryError, false)
   assert.deepEqual(hit.record, {
     imdbId: 'tt0903747',
     season: 1,
@@ -171,10 +215,51 @@ test('fetchIntroDbSegments parses valid upstream payload, caches 404 negatively,
     noOutro: false
   })
 
+  // Documented IntroDB 200 all-null response is a confirmed normal miss (cached locally)
+  const miss200 = await fetchIntroDbSegments(req, {
+    baseUrl: 'https://introdb.test',
+    fetchJson: async () => ({
+      status: 200,
+      data: {
+        intro: null,
+        recap: null,
+        outro: null,
+        post_credits: null,
+        no_intro: false,
+        no_recap: false,
+        no_outro: false
+      }
+    })
+  })
+  assert.equal(miss200.ok, true)
+  assert.equal(miss200.found, false)
+  assert.equal(miss200.cacheNegative, true)
+  assert.equal(miss200.temporaryError, false)
+
+  // Malformed upstream payloads MUST NOT be cached negatively or coerced
+  const malformedPayloads = [
+    { no_intro: 'false' },
+    { imdb_id: 'tt9999999', intro: { start_ms: 1000, end_ms: 5000 } },
+    { season: 2, episode: 1, intro: { start_ms: 1000, end_ms: 5000 } },
+    { is_movie: true, intro: { start_ms: 1000, end_ms: 5000 } },
+    { intro: { start_ms: 2500, end_ms: 58000 }, recap: { start_ms: 1000, end_ms: 500 } }
+  ]
+  for (const data of malformedPayloads) {
+    const badRes = await fetchIntroDbSegments(req, {
+      baseUrl: 'https://introdb.test',
+      fetchJson: async () => ({ status: 200, data })
+    })
+    assert.equal(badRes.ok, false)
+    assert.equal(badRes.found, false)
+    assert.equal(badRes.cacheNegative, false)
+    assert.equal(badRes.temporaryError, true)
+  }
+
   const miss404 = await fetchIntroDbSegments(req, {
     baseUrl: 'https://introdb.test',
     fetchJson: async () => ({ status: 404, data: null })
   })
+  assert.equal(miss404.ok, true)
   assert.equal(miss404.found, false)
   assert.equal(miss404.cacheNegative, true)
   assert.equal(miss404.record.source, 'none')
@@ -183,8 +268,10 @@ test('fetchIntroDbSegments parses valid upstream payload, caches 404 negatively,
     baseUrl: 'https://introdb.test',
     fetchJson: async () => ({ status: 503, data: null })
   })
+  assert.equal(err500.ok, false)
   assert.equal(err500.found, false)
   assert.equal(err500.cacheNegative, false)
+  assert.equal(err500.temporaryError, true)
   assert.equal(err500.record.source, 'none')
 })
 
@@ -262,6 +349,225 @@ test('privacy gate: p2pOnlyMetadata blocks IntroDB fetch while privateRouting do
   assert.equal(allowedRes.source, 'introdb')
   assert.deepEqual(allowedRes.intro, { startMs: 5000, endMs: 65000 })
   assert.equal(stored.length, 1)
+
+  // 3. Persisted settings.get('p2pOnlyMetadata')=true MUST NOT be shadowed by node.meta.isP2pOnly()=false.
+  const shadowedState = {
+    node: {
+      privateRouting: false,
+      meta: {
+        isP2pOnly: () => false,
+        getLocalSegments: () => null,
+        getSegments: async () => null,
+        putSegments: () => {}
+      }
+    },
+    settings: { get: (k) => k === 'p2pOnlyMetadata' }
+  }
+  const shadowedRes = await getMetaSegmentsSerialized(
+    shadowedState,
+    { imdbId: 'tt0903747', season: 1, episode: 2 },
+    { fetchSegments: fakeFetch }
+  )
+  assert.equal(fetchCalls, 1)
+  assert.equal(shadowedRes.source, 'none')
+})
+
+test('in-flight coalescing, temporary-error backoff, and live allowHop redirect gating', async (t) => {
+  assert.equal(
+    typeof metaHttp.getMetaSegmentsSerialized,
+    'function',
+    'meta-http must export getMetaSegmentsSerialized'
+  )
+  const { getMetaSegmentsSerialized } = metaHttp
+
+  // 1. Concurrent cold requests coalesce into one upstream call.
+  let upstreamCalls = 0
+  let releaseUpstream = null
+  const coalesceState = {
+    node: {
+      meta: {
+        isP2pOnly: () => false,
+        getLocalSegments: () => null,
+        getSegments: async () => {
+          await new Promise((r) => setTimeout(r, 20))
+          return null
+        },
+        putSegments: () => {}
+      }
+    }
+  }
+  const slowFetch = async (req) => {
+    upstreamCalls++
+    await new Promise((resolve) => {
+      releaseUpstream = resolve
+    })
+    return {
+      ok: true,
+      found: true,
+      cacheNegative: false,
+      temporaryError: false,
+      record: {
+        imdbId: req.imdbId,
+        season: req.season,
+        episode: req.episode,
+        isMovie: false,
+        source: 'introdb',
+        intro: { startMs: 10_000, endMs: 50_000 },
+        recap: null,
+        outro: null,
+        postCredits: null,
+        noIntro: false,
+        noRecap: false,
+        noOutro: false
+      }
+    }
+  }
+  const p1 = getMetaSegmentsSerialized(
+    coalesceState,
+    { imdbId: 'tt0903747', season: 2, episode: 1 },
+    { fetchSegments: slowFetch }
+  )
+  const p2 = getMetaSegmentsSerialized(
+    coalesceState,
+    { imdbId: 'tt0903747', season: 2, episode: 1 },
+    { fetchSegments: slowFetch }
+  )
+  while (!releaseUpstream) await new Promise((r) => setTimeout(r, 5))
+  releaseUpstream()
+  const [r1, r2] = await Promise.all([p1, p2])
+  assert.equal(upstreamCalls, 1, 'Concurrent cold lookups must coalesce to a single upstream fetch')
+  assert.deepEqual(r1.intro, { startMs: 10_000, endMs: 50_000 })
+  assert.deepEqual(r2.intro, { startMs: 10_000, endMs: 50_000 })
+
+  // 2. Temporary error sets bounded backoff without caching as 6h confirmed absence.
+  let clock = 1_000_000
+  let backoffCalls = 0
+  let failNext = true
+  const putRecords = []
+  const backoffState = {
+    node: {
+      meta: {
+        isP2pOnly: () => false,
+        getLocalSegments: () => null,
+        getSegments: async () => null,
+        putSegments: (rec) => putRecords.push(rec)
+      }
+    }
+  }
+  const flakyFetch = async (req) => {
+    backoffCalls++
+    if (failNext) {
+      return {
+        ok: false,
+        found: false,
+        cacheNegative: false,
+        temporaryError: true,
+        record: {
+          imdbId: req.imdbId,
+          season: req.season,
+          episode: req.episode,
+          isMovie: false,
+          source: 'none',
+          intro: null,
+          recap: null,
+          outro: null,
+          postCredits: null,
+          noIntro: false,
+          noRecap: false,
+          noOutro: false
+        }
+      }
+    }
+    return {
+      ok: true,
+      found: true,
+      cacheNegative: false,
+      temporaryError: false,
+      record: {
+        imdbId: req.imdbId,
+        season: req.season,
+        episode: req.episode,
+        isMovie: false,
+        source: 'introdb',
+        intro: { startMs: 15_000, endMs: 65_000 },
+        recap: null,
+        outro: null,
+        postCredits: null,
+        noIntro: false,
+        noRecap: false,
+        noOutro: false
+      }
+    }
+  }
+  const errRes = await getMetaSegmentsSerialized(
+    backoffState,
+    { imdbId: 'tt0903747', season: 2, episode: 2 },
+    { fetchSegments: flakyFetch, now: () => clock, tempErrorBackoffMs: 10_000 }
+  )
+  assert.equal(errRes.source, 'none')
+  assert.equal(backoffCalls, 1)
+  assert.equal(putRecords.length, 0, 'Temporary errors must never be written to disk cache')
+
+  // Within cooldown window -> skips upstream
+  clock += 5_000
+  const cooledRes = await getMetaSegmentsSerialized(
+    backoffState,
+    { imdbId: 'tt0903747', season: 2, episode: 2 },
+    { fetchSegments: flakyFetch, now: () => clock, tempErrorBackoffMs: 10_000 }
+  )
+  assert.equal(cooledRes.source, 'none')
+  assert.equal(backoffCalls, 1)
+
+  // After cooldown expires -> retries upstream and succeeds
+  clock += 6_000
+  failNext = false
+  const recoveredRes = await getMetaSegmentsSerialized(
+    backoffState,
+    { imdbId: 'tt0903747', season: 2, episode: 2 },
+    { fetchSegments: flakyFetch, now: () => clock, tempErrorBackoffMs: 10_000 }
+  )
+  assert.equal(backoffCalls, 2)
+  assert.equal(recoveredRes.source, 'introdb')
+  assert.deepEqual(recoveredRes.intro, { startMs: 15_000, endMs: 65_000 })
+
+  // 3. Live allowHop blocks HTTP redirect if p2pOnlyMetadata flips on mid-request.
+  let p2pOnly = false
+  let targetHits = 0
+  const redirectSrv = await startMockServer((req, res) => {
+    const u = new URL(req.url, 'http://127.0.0.1')
+    if (u.pathname === '/segments') {
+      p2pOnly = true
+      res.writeHead(302, { location: '/redirected-target' })
+      res.end()
+      return
+    }
+    targetHits++
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({ intro: { start_ms: 1000, end_ms: 5000 } }))
+  })
+  t.after(() => redirectSrv.close())
+  const redirectState = {
+    p2pOnlyMetadata: () => p2pOnly,
+    introDbOpts: { baseUrl: redirectSrv.url, allowPrivate: true },
+    node: {
+      meta: {
+        getLocalSegments: () => null,
+        getSegments: async () => null,
+        putSegments: () => {}
+      }
+    }
+  }
+  const blockedRedirect = await getMetaSegmentsSerialized(redirectState, {
+    imdbId: 'tt0903747',
+    season: 3,
+    episode: 1
+  })
+  assert.equal(blockedRedirect.source, 'none')
+  assert.equal(
+    targetHits,
+    0,
+    'Redirect hop must be blocked when p2pOnlyMetadata turns on mid-flight'
+  )
 })
 
 test(
@@ -408,9 +714,20 @@ test(
     assert.deepEqual(fromPeer.outro, { startMs: 2600000, endMs: 2700000 })
     assert.equal(fromPeer.noRecap, true)
 
-    // 7. Peer hit wrote through to Node B local segments cache.
+    // 7. Peer hit wrote through to Node B local segments cache preserving TTL verbatim (no renewal).
+    const localOnA = nodeA.meta.getLocalSegments('segments:tt0903747:s1e1')
     const localOnB = nodeB.meta.getLocalSegments('segments:tt0903747:s1e1')
-    assert.ok(localOnB, 'Peer hit should write through to Node B local cache')
+    assert.ok(localOnA && localOnB, 'Peer hit should write through to Node B local cache')
     assert.deepEqual(localOnB.intro, { startMs: 2500, endMs: 58000 })
+    assert.equal(localOnB.cachedAt, localOnA.cachedAt, 'Peer hop must preserve original cachedAt')
+    assert.equal(localOnB.expiresAt, localOnA.expiresAt, 'Peer hop must not renew expiresAt TTL')
+
+    // 8. Negative misses stay local-only and are never served over P2P.
+    const negFromPeer = await cmdB.dispatchControl('meta.segments', {
+      imdbId: 'tt0133093',
+      isMovie: true
+    })
+    assert.equal(negFromPeer.source, 'none')
+    assert.equal(nodeB.meta.getLocalSegments('segments:tt0133093:movie'), null)
   }
 )

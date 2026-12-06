@@ -557,7 +557,7 @@ private fun TvAppRoot(
     val scope = rememberCoroutineScope()
     val info by worker.info.collectAsState()
     val activePlayback by model.activePlayback.collectAsState()
-    val activeSegments by model.activePlaybackSegments.collectAsState()
+    val activeSegmentsState by model.activePlaybackSegments.collectAsState()
     val videoQueue by model.videoQueue.collectAsState()
     val navState by model.navState.collectAsState()
     val externalPlayBusy by model.externalPlayBusy.collectAsState()
@@ -570,7 +570,7 @@ private fun TvAppRoot(
     var state by remember { mutableStateOf(PlayerState()) }
     var openError by remember { mutableStateOf<String?>(null) }
     var recoveryTriggeredForSession by remember { mutableStateOf<Long?>(null) }
-    var pendingSeekMs by remember { mutableStateOf<Long?>(null) }
+    var promptReadiness by remember { mutableStateOf(TvPromptReadinessState()) }
     var hudVisible by remember { mutableStateOf(true) }
     var hudTouches by remember { mutableIntStateOf(0) }
     var quickSeekTargetMs by remember(handle) { mutableStateOf<Long?>(null) }
@@ -736,7 +736,7 @@ private fun TvAppRoot(
         }
         overlaySheet = null
         upNextCountdown = null
-        pendingSeekMs = null
+        promptReadiness = TvPromptReadinessState()
         state = PlayerState()
         model.clearRemoteVideoSnapshot()
         if (h != 0L) {
@@ -858,7 +858,7 @@ private fun TvAppRoot(
         recoveryTriggeredForSession = null
         overlaySheet = null
         touchHud()
-        pendingSeekMs = play.startPositionMs.takeIf { it > 0L }
+        promptReadiness = TvPromptReadinessState(pendingSeekMs = play.startPositionMs.takeIf { it > 0L })
         host.open()
         (activity as? ReceiverActivity)?.ensureComposeFocus()
         var openFailureMsg: String? = null
@@ -971,14 +971,14 @@ private fun TvAppRoot(
     val isDiscoverPlayback = currentExternal?.isDiscoverVideo == true
     val hasNextQueueItem = currentPlay?.kind != TvPlaybackKind.Cast && videoQueue.hasNext
     val nextQueuedTitle = videoQueue.nextItem?.title.orEmpty()
-    val hasFirstFrame = state.videoWidth != null && (!state.buffering || state.positionMs > 0L)
+    val activeSegments = TvStateLogic.segmentsForSession(activeSegmentsState, currentPlay?.sessionId)
+    val isPromptReady = TvStateLogic.isPromptReady(promptReadiness, state)
     val activeSkipPrompt = remember(
         handle,
         currentPlay?.sessionId,
         state.positionMs,
         state.durationMs,
-        hasFirstFrame,
-        pendingSeekMs,
+        isPromptReady,
         normalizedChapters,
         activeSegments,
         isEpisodePlayback,
@@ -994,7 +994,7 @@ private fun TvAppRoot(
         externalPlayBusy,
         quickSeekTargetMs,
     ) {
-        if (handle == 0L || currentPlay == null || !hasFirstFrame || pendingSeekMs != null ||
+        if (handle == 0L || currentPlay == null || !isPromptReady ||
             upNextCountdown != null || overlaySheet != null || navState.overlay != TvOverlay.None ||
             state.error != null || playbackRecovery.active || externalPlayBusy || quickSeekTargetMs != null
         ) {
@@ -1107,7 +1107,7 @@ private fun TvAppRoot(
             curPlay.external?.hasSearchTarget == true
         while (handle == h) {
             val uiOpen = hudVisible || overlaySheet != null
-            val fast = uiOpen || pendingSeekMs != null || state.buffering
+            val fast = uiOpen || promptReadiness.pendingSeekMs != null || promptReadiness.awaitingResumeSeekMs != null || state.buffering
             if (fast || ticks % 4 == 0) {
                 val snap = runCatching { PlayerState.parse(NativePlayer.state(h)) }.getOrNull()
                 if (snap != null) {
@@ -1124,6 +1124,18 @@ private fun TvAppRoot(
                     }
                     snap.displayAspect?.let { host.fit(it) }
                     snap.videoFps?.let { host.matchFrameRate(it) }
+                    val nowUptimeMs = SystemClock.uptimeMillis()
+                    val readinessStep = TvStateLogic.advancePromptReadiness(
+                        current = promptReadiness,
+                        snap = snap,
+                        nowUptimeMs = nowUptimeMs,
+                    )
+                    val readinessChanged = readinessStep.state != promptReadiness
+                    promptReadiness = readinessStep.state
+                    readinessStep.seekToMs?.let { seekTarget ->
+                        stallTracker.notifySeek(nowUptimeMs)
+                        NativePlayer.seek(h, seekTarget)
+                    }
                     val snapChapters = normalizePlaybackChapters(
                         containerChapters = snap.chapters,
                         discoverChapters = curPlay.external?.discoverChapters.orEmpty(),
@@ -1134,29 +1146,34 @@ private fun TvAppRoot(
                         curPlay.external?.mediaType.equals("series", ignoreCase = true)
                     val snapIsDiscover = curPlay.external?.isDiscoverVideo == true
                     val snapQueue = model.videoQueue.value
-                    val snapSegments = model.activePlaybackSegments.value
+                    val snapSegments = TvStateLogic.segmentsForSession(model.activePlaybackSegments.value, curPlay.sessionId)
                     val snapHasNext = curPlay.kind != TvPlaybackKind.Cast && snapQueue.hasNext
                     val snapNextTitle = snapQueue.nextItem?.title.orEmpty()
-                    val snapPromptKey = (
-                        detectSkipCreditsOrNextPrompt(
-                            positionMs = snap.positionMs,
-                            durationMs = snap.durationMs,
-                            chapters = snapChapters,
-                            isEpisode = snapIsEpisode,
-                            isExternalVideo = snapIsDiscover,
-                            hasNext = snapHasNext,
-                            nextTitle = snapNextTitle,
-                            segments = snapSegments,
-                        )?.takeIf { it.key !in dismissedSkipKeys }
-                            ?: detectSkipIntroPrompt(
+                    val snapPromptKey = if (!readinessStep.promptReady) {
+                        null
+                    } else {
+                        (
+                            detectSkipCreditsOrNextPrompt(
                                 positionMs = snap.positionMs,
                                 durationMs = snap.durationMs,
                                 chapters = snapChapters,
                                 isEpisode = snapIsEpisode,
+                                isExternalVideo = snapIsDiscover,
+                                hasNext = snapHasNext,
+                                nextTitle = snapNextTitle,
                                 segments = snapSegments,
                             )?.takeIf { it.key !in dismissedSkipKeys }
-                        )?.key
+                                ?: detectSkipIntroPrompt(
+                                    positionMs = snap.positionMs,
+                                    durationMs = snap.durationMs,
+                                    chapters = snapChapters,
+                                    isEpisode = snapIsEpisode,
+                                    segments = snapSegments,
+                                )?.takeIf { it.key !in dismissedSkipKeys }
+                            )?.key
+                    }
                     val visibleChange = uiOpen ||
+                        readinessChanged ||
                         snapPromptKey != latestActivePromptKey ||
                         snapPromptKey != lastAppliedPromptKey ||
                         snapSegments != lastAppliedSegments ||
@@ -1175,12 +1192,6 @@ private fun TvAppRoot(
                         lastAppliedSegments = snapSegments
                         state = snap
                     }
-                    val seek = pendingSeekMs
-                    if (seek != null && snap.durationMs != null) {
-                        pendingSeekMs = null
-                        stallTracker.notifySeek(SystemClock.uptimeMillis())
-                        NativePlayer.seek(h, seek)
-                    }
                     if (canAutoMigrateOnStall &&
                         snap.error == null &&
                         !playbackRecovery.active &&
@@ -1188,7 +1199,9 @@ private fun TvAppRoot(
                         recoveryTriggeredForSession != curPlay.sessionId
                     ) {
                         val isPaused = (activity as? ReceiverActivity)?.userPaused == true
-                        val isSeeking = pendingSeekMs != null || quickSeekTargetMs != null
+                        val isSeeking = promptReadiness.pendingSeekMs != null ||
+                            promptReadiness.awaitingResumeSeekMs != null ||
+                            quickSeekTargetMs != null
                         val stallReason = stallTracker.onSample(
                             nowMs = SystemClock.uptimeMillis(),
                             buffering = snap.buffering,
@@ -1337,8 +1350,10 @@ private fun TvAppRoot(
             }
             if (handle != 0L) {
                 val clamped = liveDur?.let { seekTarget.coerceIn(0L, it) } ?: seekTarget.coerceAtLeast(0L)
-                NativePlayer.seek(handle, clamped)
-                syncStateSoon()
+                if (clamped > livePos) {
+                    NativePlayer.seek(handle, clamped)
+                    syncStateSoon()
+                }
             }
             if (!hudVisible) {
                 runCatching { stageFocus.requestFocus() }
@@ -1924,14 +1939,21 @@ private fun TvAppRoot(
                             )
                         }
                         if (currentPlay?.kind != TvPlaybackKind.Cast) {
-                            val targetId = currentExternal?.id?.ifBlank { currentPlay?.entry?.id.orEmpty() }
+                            val curQueueItem = videoQueue.currentItem
+                            val targetId = currentExternal?.id?.takeIf { it.isNotBlank() }
+                                ?: curQueueItem?.externalId?.takeIf { it.isNotBlank() }
                                 ?: currentPlay?.entry?.id.orEmpty()
                             val targetImdb = currentExternal?.imdbId?.takeIf { it.isNotBlank() }
+                                ?: curQueueItem?.imdbId?.takeIf { it.isNotBlank() }
                                 ?: TvRecentWatchLogic.normalizeImdbId(targetId)
-                            val targetType = if (isEpisodePlayback) {
+                                    .takeIf { it.length >= 7 && it.startsWith("tt") && it.drop(2).all(Char::isDigit) }
+                                    .orEmpty()
+                            val targetSeason = currentExternal?.season ?: currentPlay?.entry?.season ?: curQueueItem?.season
+                            val targetEpisode = currentExternal?.episode ?: currentPlay?.entry?.episode ?: curQueueItem?.episode
+                            val targetType = if (isEpisodePlayback || (targetSeason != null && targetEpisode != null)) {
                                 "series"
                             } else {
-                                currentExternal?.mediaType?.ifBlank { "movie" } ?: "movie"
+                                currentExternal?.mediaType?.ifBlank { curQueueItem?.mediaType.orEmpty() }?.ifBlank { "movie" } ?: "movie"
                             }
                             TvHudButton(
                                 label = "Sources / Versions",
@@ -1941,10 +1963,14 @@ private fun TvAppRoot(
                                         id = targetId,
                                         imdbId = targetImdb,
                                         type = targetType,
-                                        title = currentPlay?.entry?.baseTitle?.ifBlank { currentPlay.title } ?: currentPlay?.title.orEmpty(),
-                                        year = currentExternal?.year ?: currentPlay?.entry?.year?.toIntOrNull(),
-                                        season = currentExternal?.season ?: currentPlay?.entry?.season,
-                                        episode = currentExternal?.episode ?: currentPlay?.entry?.episode,
+                                        title = currentPlay?.entry?.baseTitle?.ifBlank { curQueueItem?.showTitle.orEmpty() }
+                                            ?.ifBlank { currentPlay.title }
+                                            ?: currentPlay?.title.orEmpty(),
+                                        year = currentExternal?.year ?: currentPlay?.entry?.year?.toIntOrNull() ?: curQueueItem?.year,
+                                        season = targetSeason,
+                                        episode = targetEpisode,
+                                        replacePlaybackSessionId = currentPlay?.sessionId,
+                                        replaceQueueItem = curQueueItem,
                                     )
                                 },
                             )

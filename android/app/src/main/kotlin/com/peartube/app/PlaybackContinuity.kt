@@ -203,8 +203,8 @@ fun detectSkipIntroPrompt(
 
     if (segRecap != null) {
         val endMs = safeDuration?.let { it.coerceAtMost(segRecap.endMs) } ?: segRecap.endMs
-        val activeEndMs = (endMs - 1_500L).coerceAtLeast(segRecap.startMs + 1_000L)
-        if (endMs > segRecap.startMs && positionMs in segRecap.startMs until activeEndMs) {
+        val activeEndMs = endMs - 1_500L
+        if (activeEndMs > segRecap.startMs && positionMs in segRecap.startMs until activeEndMs) {
             return SkipPrompt(
                 kind = SkipPromptKind.Recap,
                 label = "Skip Recap",
@@ -216,8 +216,8 @@ fun detectSkipIntroPrompt(
     }
     if (segIntro != null) {
         val endMs = safeDuration?.let { it.coerceAtMost(segIntro.endMs) } ?: segIntro.endMs
-        val activeEndMs = (endMs - 1_500L).coerceAtLeast(segIntro.startMs + 1_000L)
-        if (endMs > segIntro.startMs && positionMs in segIntro.startMs until activeEndMs) {
+        val activeEndMs = endMs - 1_500L
+        if (activeEndMs > segIntro.startMs && positionMs in segIntro.startMs until activeEndMs) {
             return SkipPrompt(
                 kind = SkipPromptKind.Intro,
                 label = "Skip Intro",
@@ -256,8 +256,8 @@ fun detectSkipIntroPrompt(
         } else {
             hasMatchingIntroChapter = true
         }
-        val activeEndMs = (endMs - 1_500L).coerceAtLeast(ch.startMs + 1_000L)
-        if (positionMs in ch.startMs until activeEndMs) {
+        val activeEndMs = endMs - 1_500L
+        if (activeEndMs > ch.startMs && positionMs in ch.startMs until activeEndMs) {
             val kind = if (isRecap) SkipPromptKind.Recap else SkipPromptKind.Intro
             val label = if (isRecap) "Skip Recap" else "Skip Intro"
             return SkipPrompt(
@@ -315,7 +315,8 @@ fun detectSkipCreditsOrNextPrompt(
         val segOutro = segments?.outro?.takeIf { it.isValid && !segments.noOutro }
         if (segOutro != null) {
             if (safeDuration == null || segOutro.startMs < safeDuration) {
-                return if (positionMs >= segOutro.startMs) {
+                val outroEndMs = safeDuration?.let { it.coerceAtMost(segOutro.endMs) } ?: segOutro.endMs
+                return if (outroEndMs > segOutro.startMs && positionMs in segOutro.startMs until outroEndMs) {
                     SkipPrompt(
                         kind = SkipPromptKind.CreditsNextEpisode,
                         label = "Skip Credits · Next Episode",

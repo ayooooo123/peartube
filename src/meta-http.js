@@ -1,13 +1,7 @@
 import b4a from 'b4a'
 import { canonicalMetaId } from './meta-wire.js'
-import {
-  emptySegmentsResponse,
-  fetchIntroDbSegments,
-  formatSegmentsResponse,
-  hasSegmentsData,
-  parseSegmentsRequest,
-  segmentsCacheKey
-} from './meta-segments.js'
+import { fetchIntroDbSegments } from './meta-segments.js'
+import { resolveMetaSegments } from './meta-segments-store.js'
 
 const HEX64_LOWER = /^[0-9a-f]{64}$/
 const IMDB_TT = /^tt\d{5,10}$/
@@ -151,9 +145,11 @@ export function isClearnetMetaBlocked(state) {
 
 // Segment lookups obey p2pOnlyMetadata exclusively; privateRouting only governs P2P video block sharing.
 export function isP2pOnlyMetadata(state) {
-  if (state?.node?.meta?.isP2pOnly) return Boolean(state.node.meta.isP2pOnly())
-  if (typeof state?.p2pOnlyMetadata === 'function') return Boolean(state.p2pOnlyMetadata())
-  return Boolean(state?.settings?.get?.('p2pOnlyMetadata'))
+  return Boolean(
+    state?.p2pOnlyMetadata?.() ||
+    state?.node?.meta?.isP2pOnly?.() ||
+    state?.settings?.get?.('p2pOnlyMetadata')
+  )
 }
 
 export async function handleArtRequest(req, res, url, state, cors) {
@@ -438,46 +434,14 @@ export async function getMetaListSerialized(meta, rawKind, rawSlug) {
 export async function getMetaSegmentsSerialized(
   state,
   params = {},
-  { fetchSegments = fetchIntroDbSegments } = {}
+  { fetchSegments = fetchIntroDbSegments, now = Date.now, tempErrorBackoffMs } = {}
 ) {
-  const req = parseSegmentsRequest(params)
-  const key = segmentsCacheKey(req)
-  const meta = state?.node?.meta
-
-  const localHit = meta?.getLocalSegments ? await meta.getLocalSegments(key) : null
-  if (localHit) {
-    const source = hasSegmentsData(localHit) ? 'p2p' : 'none'
-    return formatSegmentsResponse(localHit, req, source)
-  }
-
-  const peerHit = meta?.getSegments ? await meta.getSegments(key) : null
-  if (peerHit && hasSegmentsData(peerHit)) {
-    return formatSegmentsResponse(peerHit, req, 'p2p')
-  }
-
-  if (isP2pOnlyMetadata(state)) {
-    return emptySegmentsResponse(req, 'none')
-  }
-
-  const upstream = await fetchSegments(req, state?.introDbOpts || {})
-  if (upstream.found) {
-    if (meta?.putSegments) {
-      try {
-        meta.putSegments(upstream.record)
-      } catch (err) {
-        void err
-      }
-    }
-    return formatSegmentsResponse(upstream.record, req, 'introdb')
-  }
-  if (upstream.cacheNegative && meta?.putSegments) {
-    try {
-      meta.putSegments(upstream.record)
-    } catch (err) {
-      void err
-    }
-  }
-  return emptySegmentsResponse(req, 'none')
+  return resolveMetaSegments(state, params, {
+    isP2pOnly: isP2pOnlyMetadata,
+    fetchSegments,
+    now,
+    tempErrorBackoffMs
+  })
 }
 
 export async function handleMetaApiRoute(req, url, state, { body, requireNode, srv }) {

@@ -32,7 +32,7 @@ import {
   peekReqId,
   verifyPeerArtPayload
 } from './meta-peer-wire.js'
-import { createPeerSegmentsHelpers } from './meta-segments.js'
+import { createPeerSegmentsHelpers } from './meta-segments-store.js'
 
 export {
   KIND_ART,

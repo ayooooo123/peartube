@@ -36,7 +36,7 @@ import { cacheLocalMeta } from './meta-cache.js'
 import { createMetaCaches } from './meta-tombstones.js'
 import { createShardManager } from './meta-shards.js'
 import { createMetaPeerMesh } from '../meta-peer.js'
-import { createMetaSegmentsStore } from '../meta-segments.js'
+import { createMetaSegmentsStore } from '../meta-segments-store.js'
 
 export { makeMetaApply } from './meta-helpers.js'
 

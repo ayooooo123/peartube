@@ -1366,6 +1366,8 @@ suspend fun LoopbackApi.getCatalogTitle(
 }
 
 private val SEGMENTS_IMDB_RE = Regex("^tt\\d{5,12}$", RegexOption.IGNORE_CASE)
+internal const val SEGMENTS_HRPC_TIMEOUT_MS = 9_500
+internal const val SEGMENTS_OUTER_TIMEOUT_MS = 10_000L
 
 /**
  * Fetches IntroDB / P2P skip segments for an episode or movie via `/v1/meta/segments` (`meta.segments`).
@@ -1386,11 +1388,11 @@ suspend fun LoopbackApi.fetchSegments(
         "imdbId=${URLEncoder.encode(cleanImdb, "UTF-8")}&season=$season&episode=$episode"
     }
     return try {
-        withTimeoutOrNull(6_000L) {
+        withTimeoutOrNull(SEGMENTS_OUTER_TIMEOUT_MS) {
             requestJson(
                 method = "GET",
                 path = "/v1/meta/segments?$query",
-                readTimeoutMs = 5_500,
+                readTimeoutMs = SEGMENTS_HRPC_TIMEOUT_MS,
             ).getOrNull()?.let(MediaSegments::fromJson)
         }
     } catch (e: CancellationException) {

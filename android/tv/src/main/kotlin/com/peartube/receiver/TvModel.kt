@@ -242,6 +242,8 @@ data class TvExternalSourcesTarget(
     val season: Int? = null,
     val episode: Int? = null,
     val query: String = "",
+    val replacePlaybackSessionId: Long? = null,
+    val replaceQueueItem: TvVideoQueueItem? = null,
 ) {
     val displayTitle: String
         get() = buildString {
@@ -251,6 +253,34 @@ data class TvExternalSourcesTarget(
             }
         }
 }
+
+data class TvSegmentsLookupSpec(
+    val mediaKey: String,
+    val imdbId: String,
+    val season: Int?,
+    val episode: Int?,
+    val isMovie: Boolean,
+)
+
+data class TvPlaybackSegmentsState(
+    val sessionId: Long = 0L,
+    val mediaKey: String = "",
+    val segments: MediaSegments? = null,
+    val loading: Boolean = false,
+)
+
+data class TvPromptReadinessState(
+    val pendingSeekMs: Long? = null,
+    val awaitingResumeSeekMs: Long? = null,
+    val resumeSeekIssuedAtMs: Long = 0L,
+    val hasRenderedReadyFrame: Boolean = false,
+)
+
+data class TvPromptReadinessStep(
+    val state: TvPromptReadinessState,
+    val seekToMs: Long? = null,
+    val promptReady: Boolean = false,
+)
 
 data class TvExternalSearchState(
     val target: TvExternalSourcesTarget? = null,
@@ -1481,6 +1511,180 @@ object TvStateLogic {
 
         return null
     }
+
+    private fun canonicalImdbOrEmpty(raw: String): String {
+        val norm = TvRecentWatchLogic.normalizeImdbId(raw)
+        return if (norm.length >= 7 && norm.startsWith("tt") && norm.drop(2).all(Char::isDigit)) norm else ""
+    }
+
+    fun shouldPreserveQueueForPickerTarget(
+        queue: TvVideoQueueState,
+        activePlayback: TvActivePlayback?,
+        target: TvExternalSourcesTarget?,
+    ): Boolean {
+        if (!queue.isActive || target == null) return false
+        if (target.replacePlaybackSessionId != null && activePlayback?.sessionId == target.replacePlaybackSessionId) {
+            return true
+        }
+        val cur = queue.currentItem ?: return false
+        val targetImdb = canonicalImdbOrEmpty(target.imdbId).ifBlank { canonicalImdbOrEmpty(target.id) }
+        val curImdb = canonicalImdbOrEmpty(cur.imdbId).ifBlank { canonicalImdbOrEmpty(cur.externalId) }
+        return targetImdb.isNotEmpty() &&
+            targetImdb == curImdb &&
+            cur.season == target.season &&
+            cur.episode == target.episode
+    }
+
+    fun enrichP2PEntryWithTarget(
+        entry: Entry,
+        target: TvExternalSourcesTarget? = null,
+        fallbackId: String = "",
+        fallbackImdbId: String = "",
+        fallbackTitle: String = "",
+        season: Int? = null,
+        episode: Int? = null,
+        filename: String = "",
+    ): Entry {
+        val parsedSe = parseSeasonEpisodeFromTitle(fallbackTitle)
+            ?: parseSeasonEpisodeFromTitle(entry.title)
+            ?: parseSeasonEpisodeFromTitle(filename)
+            ?: target?.title?.let(::parseSeasonEpisodeFromTitle)
+        val effSeason = entry.season ?: target?.season ?: season ?: parsedSe?.first
+        val effEpisode = entry.episode ?: target?.episode ?: episode ?: parsedSe?.second
+        val existingImdb = canonicalImdbOrEmpty(entry.id)
+        val resolvedImdb = existingImdb.ifBlank {
+            listOf(
+                target?.imdbId.orEmpty(),
+                target?.id.orEmpty(),
+                fallbackImdbId,
+                fallbackId,
+                target?.replaceQueueItem?.imdbId.orEmpty(),
+                target?.replaceQueueItem?.externalId.orEmpty(),
+            ).firstNotNullOfOrNull { raw ->
+                canonicalImdbOrEmpty(raw).takeIf { it.isNotEmpty() }
+            }.orEmpty()
+        }
+        val enrichedId = if (existingImdb.isBlank() && resolvedImdb.isNotEmpty()) {
+            buildCanonicalExternalId(
+                id = "",
+                imdbId = resolvedImdb,
+                season = effSeason,
+                episode = effEpisode,
+            )
+        } else {
+            entry.id
+        }
+        val enrichedBaseTitle = entry.baseTitle.ifBlank {
+            val rawBase = target?.title.orEmpty().ifBlank { fallbackTitle.trim().ifBlank { entry.title } }
+            TvRecentWatchLogic.stripEpisodeSuffix(rawBase).ifBlank { rawBase }
+        }
+        return entry.copy(
+            id = enrichedId,
+            season = effSeason,
+            episode = effEpisode,
+            baseTitle = enrichedBaseTitle,
+        )
+    }
+
+    fun segmentsLookupSpec(playback: TvActivePlayback?): TvSegmentsLookupSpec? {
+        if (playback == null || playback.kind == TvPlaybackKind.Cast) return null
+        val ext = playback.external
+        if (ext != null && ext.isDiscoverVideo) return null
+        val entry = playback.entry
+        val imdb = listOf(
+            ext?.imdbId.orEmpty(),
+            ext?.id.orEmpty(),
+            entry?.id.orEmpty(),
+        ).firstNotNullOfOrNull { raw ->
+            canonicalImdbOrEmpty(raw).takeIf { it.isNotEmpty() }
+        }.orEmpty()
+        if (imdb.isEmpty()) return null
+        val parsedSe = parseSeasonEpisodeFromTitle(playback.title)
+            ?: entry?.title?.let(::parseSeasonEpisodeFromTitle)
+        val season = ext?.season ?: entry?.season ?: parsedSe?.first
+        val episode = ext?.episode ?: entry?.episode ?: parsedSe?.second
+        val isSeries = (season != null && episode != null) ||
+            ext?.mediaType.equals("series", ignoreCase = true) ||
+            entry?.isEpisode == true
+        val isMovie = !isSeries
+        if (!isMovie && (season == null || episode == null || season < 1 || episode < 1)) return null
+        val mediaKey = if (isMovie) {
+            "segments:$imdb:movie"
+        } else {
+            "segments:$imdb:s${season}e${episode}"
+        }
+        return TvSegmentsLookupSpec(
+            mediaKey = mediaKey,
+            imdbId = imdb,
+            season = if (isMovie) null else season,
+            episode = if (isMovie) null else episode,
+            isMovie = isMovie,
+        )
+    }
+
+    fun segmentsForSession(segmentsState: TvPlaybackSegmentsState, sessionId: Long?): MediaSegments? {
+        if (sessionId == null || sessionId == 0L) return null
+        return segmentsState.segments?.takeIf { segmentsState.sessionId == sessionId }
+    }
+
+    fun advancePromptReadiness(
+        current: TvPromptReadinessState,
+        snap: PlayerState,
+        nowUptimeMs: Long,
+    ): TvPromptReadinessStep {
+        val pending = current.pendingSeekMs
+        if (pending != null) {
+            val dur = snap.durationMs?.takeIf { it > 0L }
+            return if (dur != null) {
+                val target = pending.coerceAtMost(dur)
+                TvPromptReadinessStep(
+                    state = TvPromptReadinessState(
+                        pendingSeekMs = null,
+                        awaitingResumeSeekMs = target,
+                        resumeSeekIssuedAtMs = nowUptimeMs,
+                        hasRenderedReadyFrame = false,
+                    ),
+                    seekToMs = target,
+                    promptReady = false,
+                )
+            } else {
+                TvPromptReadinessStep(state = current, seekToMs = null, promptReady = false)
+            }
+        }
+        val awaiting = current.awaitingResumeSeekMs
+        if (awaiting != null) {
+            val landed = !snap.buffering &&
+                snap.error == null &&
+                !snap.ended &&
+                (
+                    kotlin.math.abs(snap.positionMs - awaiting) <= 5_000L ||
+                        snap.positionMs >= awaiting ||
+                        (nowUptimeMs - current.resumeSeekIssuedAtMs >= 10_000L && snap.positionMs > 0L)
+                    )
+            return if (landed) {
+                TvPromptReadinessStep(
+                    state = current.copy(awaitingResumeSeekMs = null, hasRenderedReadyFrame = true),
+                    seekToMs = null,
+                    promptReady = true,
+                )
+            } else {
+                TvPromptReadinessStep(state = current, seekToMs = null, promptReady = false)
+            }
+        }
+        val readySample = !snap.buffering && snap.error == null && !snap.ended && snap.positionMs > 0L
+        val nextRendered = current.hasRenderedReadyFrame || readySample
+        val nextState = current.copy(hasRenderedReadyFrame = nextRendered)
+        val promptReady = nextRendered && !snap.buffering && snap.error == null && !snap.ended
+        return TvPromptReadinessStep(state = nextState, seekToMs = null, promptReady = promptReady)
+    }
+
+    fun isPromptReady(readiness: TvPromptReadinessState, snap: PlayerState): Boolean =
+        readiness.hasRenderedReadyFrame &&
+            readiness.pendingSeekMs == null &&
+            readiness.awaitingResumeSeekMs == null &&
+            !snap.buffering &&
+            snap.error == null &&
+            !snap.ended
 }
 
 class TvModel(
@@ -1706,8 +1910,8 @@ class TvModel(
     private val _videoQueue = MutableStateFlow(TvVideoQueueState())
     val videoQueue: StateFlow<TvVideoQueueState> = _videoQueue.asStateFlow()
 
-    private val _activePlaybackSegments = MutableStateFlow<MediaSegments?>(null)
-    val activePlaybackSegments: StateFlow<MediaSegments?> = _activePlaybackSegments.asStateFlow()
+    private val _activePlaybackSegments = MutableStateFlow(TvPlaybackSegmentsState())
+    val activePlaybackSegments: StateFlow<TvPlaybackSegmentsState> = _activePlaybackSegments.asStateFlow()
 
     private val _musicState = MutableStateFlow(TvMusicPlayerState())
     val musicState: StateFlow<TvMusicPlayerState> = _musicState.asStateFlow()
@@ -1752,6 +1956,8 @@ class TvModel(
     private var prewarmJob: Job? = null
     private var seriesQueuePopulateJob: Job? = null
     private var segmentsFetchJob: Job? = null
+    private var segmentsFetchMediaKey: String = ""
+    private var segmentsFetchOwnerSessionId: Long = 0L
     private var lastPrewarmedKey: String? = null
     private val watchedDiscoverUrls = LinkedHashSet<String>()
     private var musicHandle: Long = 0L
@@ -3473,6 +3679,8 @@ class TvModel(
         season: Int? = null,
         episode: Int? = null,
         query: String = "",
+        replacePlaybackSessionId: Long? = null,
+        replaceQueueItem: TvVideoQueueItem? = null,
     ) {
         val target = TvExternalSourcesTarget(
             id = id.trim(),
@@ -3483,6 +3691,8 @@ class TvModel(
             season = season,
             episode = episode,
             query = query.trim(),
+            replacePlaybackSessionId = replacePlaybackSessionId,
+            replaceQueueItem = replaceQueueItem,
         )
         _externalSearchState.value = TvExternalSearchState(target = target, busy = true)
         _navState.value = TvStateLogic.openOverlay(_navState.value, TvOverlay.SourcesPicker)
@@ -3550,12 +3760,11 @@ class TvModel(
                     val targetImdb = TvRecentWatchLogic.normalizeImdbId(
                         target?.imdbId?.takeIf { it.isNotBlank() } ?: target?.id.orEmpty(),
                     )
-                    val keepQueue = _videoQueue.value.isActive && _videoQueue.value.currentItem?.let { cur ->
-                        val t = target ?: return@let true
-                        val curImdb = TvRecentWatchLogic.normalizeImdbId(cur.imdbId.ifBlank { cur.externalId })
-                        targetImdb.isNotEmpty() && targetImdb == curImdb &&
-                            cur.season == t.season && cur.episode == t.episode
-                    } == true
+                    val keepQueue = TvStateLogic.shouldPreserveQueueForPickerTarget(
+                        queue = _videoQueue.value,
+                        activePlayback = _activePlayback.value,
+                        target = target,
+                    )
                     if (!keepQueue) {
                         seriesQueuePopulateJob?.cancel()
                         seriesQueuePopulateJob = null
@@ -3604,21 +3813,47 @@ class TvModel(
         }
     }
 
+    fun playPickerLibraryEntry(entry: Entry) {
+        val target = _externalSearchState.value.target
+        closeSourcesPicker()
+        val enriched = TvStateLogic.enrichP2PEntryWithTarget(entry, target = target)
+        val titleOverride = target?.title?.takeIf { it.isNotBlank() }
+        if (TvStateLogic.shouldPreserveQueueForPickerTarget(_videoQueue.value, _activePlayback.value, target)) {
+            playLibraryEntryInternal(enriched, titleOverride, resumeIfPartial = true)
+        } else {
+            playLibraryEntry(enriched, titleOverride)
+        }
+    }
+
     fun playExternalGlobalHit(hit: ExternalGlobalHit) {
         val magnet = hit.magnetUrl.trim()
         if (magnet.isEmpty()) return
+        val target = _externalSearchState.value.target
         closeSourcesPicker()
-        playGlobalHit(GlobalHit(key = hit.id, id = hit.id, title = hit.title, size = hit.size, relays = 1, magnetUrl = magnet))
+        playGlobalHit(
+            GlobalHit(key = hit.id, id = hit.id, title = hit.title, size = hit.size, relays = 1, magnetUrl = magnet),
+            sourceTarget = target,
+        )
     }
 
-    fun playGlobalHit(hit: GlobalHit) {
+    fun playGlobalHit(hit: GlobalHit, sourceTarget: TvExternalSourcesTarget? = null) {
         val magnet = hit.magnetUrl.trim()
         if (magnet.isEmpty()) return
         scope.launch {
             runCatching { worker.openUri(magnet) }.onSuccess { res ->
                 val entry = res.entry
                 if (entry != null && entry.streamUrl.isNotBlank()) {
-                    playLibraryEntry(entry, hit.title)
+                    val enriched = TvStateLogic.enrichP2PEntryWithTarget(
+                        entry = entry,
+                        target = sourceTarget,
+                        fallbackTitle = hit.title,
+                    )
+                    val titleOverride = sourceTarget?.title?.takeIf { it.isNotBlank() } ?: hit.title
+                    if (TvStateLogic.shouldPreserveQueueForPickerTarget(_videoQueue.value, _activePlayback.value, sourceTarget)) {
+                        playLibraryEntryInternal(enriched, titleOverride, resumeIfPartial = true)
+                    } else {
+                        playLibraryEntry(enriched, titleOverride)
+                    }
                 } else {
                     _notice.value = "Added \"${hit.title}\" to library."
                     refreshCore()
@@ -3840,42 +4075,60 @@ class TvModel(
     private fun clearActivePlaybackSegments() {
         segmentsFetchJob?.cancel()
         segmentsFetchJob = null
-        _activePlaybackSegments.value = null
+        segmentsFetchMediaKey = ""
+        segmentsFetchOwnerSessionId = 0L
+        _activePlaybackSegments.value = TvPlaybackSegmentsState()
     }
 
     private fun loadSegmentsForActivePlayback(playback: TvActivePlayback?) {
-        clearActivePlaybackSegments()
-        if (playback == null || playback.kind == TvPlaybackKind.Cast) return
-        val ext = playback.external
-        if (ext != null && ext.isDiscoverVideo) return
-        val entry = playback.entry
-        val imdb = listOf(
-            ext?.imdbId.orEmpty(),
-            ext?.id.orEmpty(),
-            entry?.id.orEmpty(),
-        ).firstNotNullOfOrNull { raw ->
-            TvRecentWatchLogic.normalizeImdbId(raw).takeIf { it.startsWith("tt", ignoreCase = true) && it.length > 2 }
-        }.orEmpty()
-        if (imdb.isEmpty()) return
-        val parsedSe = TvStateLogic.parseSeasonEpisodeFromTitle(playback.title)
-            ?: entry?.title?.let(TvStateLogic::parseSeasonEpisodeFromTitle)
-        val season = ext?.season ?: entry?.season ?: parsedSe?.first
-        val episode = ext?.episode ?: entry?.episode ?: parsedSe?.second
-        val isSeries = (season != null && episode != null) ||
-            ext?.mediaType.equals("series", ignoreCase = true) ||
-            entry?.isEpisode == true
-        val isMovie = !isSeries
-        if (!isMovie && (season == null || episode == null || season < 1 || episode < 1)) return
-        val sessionId = playback.sessionId
+        val spec = TvStateLogic.segmentsLookupSpec(playback)
+        if (playback == null || spec == null) {
+            clearActivePlaybackSegments()
+            return
+        }
+        val current = _activePlaybackSegments.value
+        if (segmentsFetchMediaKey == spec.mediaKey && segmentsFetchJob?.isActive == true) {
+            segmentsFetchOwnerSessionId = playback.sessionId
+            _activePlaybackSegments.value = current.copy(
+                sessionId = playback.sessionId,
+                mediaKey = spec.mediaKey,
+                loading = true,
+            )
+            return
+        }
+        if (current.mediaKey == spec.mediaKey && current.segments != null) {
+            segmentsFetchMediaKey = spec.mediaKey
+            segmentsFetchOwnerSessionId = playback.sessionId
+            _activePlaybackSegments.value = current.copy(
+                sessionId = playback.sessionId,
+                loading = false,
+            )
+            return
+        }
+        segmentsFetchJob?.cancel()
+        segmentsFetchMediaKey = spec.mediaKey
+        segmentsFetchOwnerSessionId = playback.sessionId
+        _activePlaybackSegments.value = TvPlaybackSegmentsState(
+            sessionId = playback.sessionId,
+            mediaKey = spec.mediaKey,
+            segments = null,
+            loading = true,
+        )
         segmentsFetchJob = scope.launch {
             val fetched = loopbackApi.fetchSegments(
-                imdbId = imdb,
-                season = if (isMovie) null else season,
-                episode = if (isMovie) null else episode,
-                isMovie = isMovie,
+                imdbId = spec.imdbId,
+                season = spec.season,
+                episode = spec.episode,
+                isMovie = spec.isMovie,
             )
-            if (_activePlayback.value?.sessionId == sessionId) {
-                _activePlaybackSegments.value = fetched
+            val ownerSessionId = segmentsFetchOwnerSessionId
+            if (segmentsFetchMediaKey == spec.mediaKey && _activePlayback.value?.sessionId == ownerSessionId) {
+                _activePlaybackSegments.value = TvPlaybackSegmentsState(
+                    sessionId = ownerSessionId,
+                    mediaKey = spec.mediaKey,
+                    segments = fetched,
+                    loading = false,
+                )
             }
         }
     }
@@ -4329,6 +4582,8 @@ class TvModel(
             year = ext.year,
             season = ext.season,
             episode = ext.episode,
+            replacePlaybackSessionId = playback.sessionId,
+            replaceQueueItem = _videoQueue.value.currentItem,
         )
     }
 
@@ -4401,13 +4656,15 @@ class TvModel(
                             val updatedExt = ext?.copy(retryAttempt = action.attempt)
                             if (ext == null) localRetryAttempt = action.attempt
                             _playbackRecovery.value = TvPlaybackRecoveryState()
-                            _activePlayback.value = playback.copy(
+                            val retriedPlayback = playback.copy(
                                 streamUrl = nextUrl,
                                 startPositionMs = resumePositionMs.coerceAtLeast(0L),
                                 entry = playback.entry?.copy(streamUrl = nextUrl),
                                 external = updatedExt,
                                 sessionId = TvStateLogic.nextPlaybackSessionId(),
                             )
+                            _activePlayback.value = retriedPlayback
+                            loadSegmentsForActivePlayback(retriedPlayback)
                             syncStreamingFlag()
                             return@launch
                         }
@@ -4554,21 +4811,14 @@ class TvModel(
         if (result.isPearTube) {
             val ptEntry = result.entry
             if (ptEntry != null && ptEntry.streamUrl.isNotBlank()) {
-                val parsedPtSe = if (season != null && episode != null) {
-                    season to episode
-                } else {
-                    TvStateLogic.parseSeasonEpisodeFromTitle(fallbackTitle)
-                        ?: TvStateLogic.parseSeasonEpisodeFromTitle(ptEntry.title)
-                        ?: TvStateLogic.parseSeasonEpisodeFromTitle(result.filename)
-                }
-                val effPtSeason = ptEntry.season ?: parsedPtSe?.first ?: season
-                val effPtEpisode = ptEntry.episode ?: parsedPtSe?.second ?: episode
-                val enrichedEntry = ptEntry.copy(
-                    season = effPtSeason,
-                    episode = effPtEpisode,
-                    baseTitle = ptEntry.baseTitle.ifBlank {
-                        TvRecentWatchLogic.stripEpisodeSuffix(fallbackTitle.trim().ifBlank { ptEntry.title })
-                    },
+                val enrichedEntry = TvStateLogic.enrichP2PEntryWithTarget(
+                    entry = ptEntry,
+                    fallbackId = fallbackId,
+                    fallbackImdbId = fallbackImdbId,
+                    fallbackTitle = fallbackTitle,
+                    season = season,
+                    episode = episode,
+                    filename = result.filename,
                 )
                 if (fromQueue) {
                     playLibraryEntryInternal(enrichedEntry, fallbackTitle, resumeIfPartial = resumeIfPartial)
@@ -4708,9 +4958,7 @@ class TvModel(
             external = session,
         )
         _activePlayback.value = externalPlayback
-        if (!isRecovery) {
-            loadSegmentsForActivePlayback(externalPlayback)
-        }
+        loadSegmentsForActivePlayback(externalPlayback)
         syncStreamingFlag()
         if (!isRecovery && effSeason != null && effEpisode != null) {
             val baseShowTitle = TvRecentWatchLogic.stripEpisodeSuffix(fallbackTitle.trim().ifBlank { cleanTitle })

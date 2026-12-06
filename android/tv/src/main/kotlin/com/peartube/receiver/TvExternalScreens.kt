@@ -231,8 +231,7 @@ fun TvSourcesPickerOverlay(model: TvModel) {
                             )
                         }
                         TvFocusButton("Play", primary = true, onClick = {
-                            model.closeSourcesPicker()
-                            model.playLibraryEntry(entry)
+                            model.playPickerLibraryEntry(entry)
                         })
                     }
                 }

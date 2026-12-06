@@ -356,6 +356,11 @@ pub extern "system" fn Java_com_peartube_app_player_NativePlayer_resume(_env: JN
     player(handle).resume();
 }
 
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_peartube_app_player_NativePlayer_resumePaused(_env: JNIEnv, _class: JClass, handle: jlong) {
+    player(handle).resume_paused();
+}
+
 /// Drains video packets paced to the clock without requiring a video surface,
 /// letting audio continue uninterrupted with zero buffering across screen lock.
 #[unsafe(no_mangle)]

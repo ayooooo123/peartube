@@ -19,8 +19,8 @@ oxideav-pixfmt = "*"
 # bitstream, so the browser muxes display times instead of decode times.
 oxideav-h264 = "*"
 oxideav-h265 = "*"
-codecs = { git = "https://github.com/ayooooo123/peartube-media", rev = "8841403e96563be41198b16e73ce0e1886f19df0" }
-audio-trim = { git = "https://github.com/ayooooo123/peartube-media", rev = "8841403e96563be41198b16e73ce0e1886f19df0" }
+codecs = { git = "https://github.com/ayooooo123/peartube-media", rev = "4c2a3f311078226ccad74e69dad7ddfe5d89c2ac" }
+audio-trim = { git = "https://github.com/ayooooo123/peartube-media", rev = "4c2a3f311078226ccad74e69dad7ddfe5d89c2ac" }
 
 [lints.clippy]
 todo = "deny"

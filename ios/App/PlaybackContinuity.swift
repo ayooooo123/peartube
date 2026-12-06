@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 enum SkipPromptKind: Equatable {
@@ -389,6 +390,42 @@ struct StoryboardFrameSource: ChapterFrameSource {
 struct FurthestPosition: Codable, Equatable {
     var ms: Double
     var updatedAt: Double
+}
+
+/// Furthest positions at rest while a vault is set up. The records never sync, so the account store has no place
+/// for them; instead they live in one local file sealed with ChaCha20-Poly1305 under a key that HKDF derives from
+/// the vault master key. The app holds that key only between a biometric unlock and the next lock.
+enum SealedFurthest {
+    static let fileName = "furthest-positions.sealed"
+
+    static func key(vmkHex: String) -> SymmetricKey? {
+        let hex = Array(vmkHex.utf8)
+        guard hex.count == 64 else { return nil }
+        var bytes = [UInt8]()
+        bytes.reserveCapacity(32)
+        var i = 0
+        while i < 64 {
+            guard let byte = UInt8(String(decoding: hex[i..<i + 2], as: UTF8.self), radix: 16) else { return nil }
+            bytes.append(byte)
+            i += 2
+        }
+        return HKDF<SHA256>.deriveKey(
+            inputKeyMaterial: SymmetricKey(data: bytes),
+            info: Data("peartube furthest-positions v1".utf8),
+            outputByteCount: 32
+        )
+    }
+
+    static func seal(_ store: [String: FurthestPosition], key: SymmetricKey) throws -> Data {
+        try ChaChaPoly.seal(JSONEncoder().encode(store), using: key).combined
+    }
+
+    /// Nil when the file is damaged or was sealed under another vault key.
+    static func open(_ data: Data, key: SymmetricKey) -> [String: FurthestPosition]? {
+        guard let box = try? ChaChaPoly.SealedBox(combined: data),
+              let plain = try? ChaChaPoly.open(box, using: key) else { return nil }
+        return try? JSONDecoder().decode([String: FurthestPosition].self, from: plain)
+    }
 }
 
 /// Chapter navigation logic for the seek bar, Now card, filmstrip, and See all sheet.

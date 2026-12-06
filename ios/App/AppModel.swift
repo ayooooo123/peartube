@@ -406,6 +406,8 @@ final class AppModel: ObservableObject {
     private static let onboardingDefaultsKey = "peartube.onboarding.completed"
     private var historySaved = Date.distantPast
     private var furthestSaved = Date.distantPast
+    /// Seals furthest positions at rest while a vault is set up; present only between a biometric unlock and a lock.
+    private var furthestSealKey: SymmetricKey?
     private var evidenceSaved = Date.distantPast
     private var tickCount = 0
     private var applyingRemoteAccountSync = false
@@ -476,6 +478,7 @@ final class AppModel: ObservableObject {
         genreEnrichmentAttempted = []
         becauseYouWatchedTask?.cancel()
         furthestPositions = [:]
+        furthestSealKey = nil
         if vault.configured {
             storage?.remove("recent-watches.json")
         }
@@ -1767,10 +1770,7 @@ final class AppModel: ObservableObject {
                 do { try storage?.save(history, name: "watch-history.json"); historySaved = Date() } catch { self.error = error.localizedDescription }
             }
         }
-        if !vault.configured && (force || Date().timeIntervalSince(furthestSaved) > 5) {
-            try? storage?.save(furthestPositions, name: "furthest-positions.json")
-            furthestSaved = Date()
-        }
+        persistFurthest(force: force)
 
         // Update unified Recently Watched across library, external catalog, and Discover videos.
         let posMs = Int64(max(0, playback.positionMs))
@@ -1794,6 +1794,33 @@ final class AppModel: ObservableObject {
             }
         }
     }
+
+    /// Without a vault, furthest positions go to a plain file like watch history. With one, they go to a file sealed
+    /// under a key derived from the vault master key; while that key is absent (locked) nothing is written.
+    private func persistFurthest(force: Bool) {
+        guard let storage, force || Date().timeIntervalSince(furthestSaved) > 5 else { return }
+        if !vault.configured {
+            try? storage.save(furthestPositions, name: "furthest-positions.json")
+        } else if let key = furthestSealKey, !vault.locked, let sealed = try? SealedFurthest.seal(furthestPositions, key: key) {
+            try? sealed.write(
+                to: storage.privateFiles.appendingPathComponent(SealedFurthest.fileName),
+                options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication]
+            )
+        } else {
+            return
+        }
+        furthestSaved = Date()
+    }
+
+    /// Called after a biometric unlock: merge the sealed records into memory (the further position wins per key).
+    private func loadSealedFurthest() {
+        guard let storage, let key = furthestSealKey,
+              let data = try? Data(contentsOf: storage.privateFiles.appendingPathComponent(SealedFurthest.fileName)),
+              let sealed = SealedFurthest.open(data, key: key) else { return }
+        for (k, record) in sealed {
+            furthestPositions = ChapterNav.recordFurthest(furthestPositions, key: k, positionMs: record.ms, now: record.updatedAt)
+        }
+    }
     func clearHistory() {
         let keys = Array(history.keys)
         history = [:]
@@ -1805,6 +1832,7 @@ final class AppModel: ObservableObject {
         becauseYouWatchedTask?.cancel()
         furthestPositions = [:]
         storage?.remove("furthest-positions.json")
+        storage?.remove(SealedFurthest.fileName)
         if vault.configured {
             storage?.remove("watch-history.json")
             storage?.remove("recent-watches.json")
@@ -4473,6 +4501,7 @@ final class AppModel: ObservableObject {
                     "slotLabel": "\(UIDevice.current.name) (\(VaultKeychain.biometryLabel))"
                 ])
                 vault = VaultStatus(res.object("status"))
+                furthestSealKey = SealedFurthest.key(vmkHex: vmkHex)
             } catch {
                 VaultKeychain.deleteKey()
                 throw error
@@ -4508,6 +4537,8 @@ final class AppModel: ObservableObject {
             let res = try await worker.vaultUnlock(["vmkHex": vmkHex])
             pendingVaultLock = false
             vault = VaultStatus(res.object("status"))
+            furthestSealKey = SealedFurthest.key(vmkHex: vmkHex)
+            loadSealedFurthest()
             let pendingCount = res.objects("pending").count
             await migrateLocalStateToAccountStoreIfNeeded()
             await pullAccountSync()
@@ -4609,11 +4640,12 @@ final class AppModel: ObservableObject {
 
         storage.remove("watch-history.json")
         storage.remove("recent-watches.json")
-        // Furthest positions never sync, so the account store has no record for them. With a vault they live in
-        // memory only (as on Android TV); fold the plaintext records in before the file goes.
+        // Furthest positions never sync, so the account store has no record for them. Fold the plaintext records in,
+        // then keep them sealed on this device under the vault-derived key.
         for (key, record) in storage.load("furthest-positions.json", fallback: [String: FurthestPosition]()) {
             furthestPositions = ChapterNav.recordFurthest(furthestPositions, key: key, positionMs: record.ms, now: record.updatedAt)
         }
+        persistFurthest(force: true)
         storage.remove("furthest-positions.json")
         storage.remove("visited-shelves.json")
         storage.remove("music-state.json")

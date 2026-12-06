@@ -388,4 +388,17 @@ final class PlaybackContinuityTests: XCTestCase {
         XCTAssertEqual(ChapterNav.snapTarget(navChapters, fromMs: 300_000, forward: false), 60_000)
         XCTAssertEqual(ChapterNav.snapTarget(navChapters, fromMs: 61_000, forward: false), 0)
     }
+
+    func testSealedFurthestPositionsOpenOnlyUnderTheSameVaultKey() throws {
+        let vmk = String(repeating: "ab", count: 32)
+        let key = try XCTUnwrap(SealedFurthest.key(vmkHex: vmk))
+        let store = ["ext:https://www.youtube.com/watch?v=AbCdEfGh123": FurthestPosition(ms: 61_000, updatedAt: 5)]
+        let sealed = try SealedFurthest.seal(store, key: key)
+        XCTAssertNil(sealed.range(of: Data("youtube".utf8)), "the title key is not readable at rest")
+        XCTAssertEqual(SealedFurthest.open(sealed, key: try XCTUnwrap(SealedFurthest.key(vmkHex: vmk))), store)
+        let other = try XCTUnwrap(SealedFurthest.key(vmkHex: String(repeating: "cd", count: 32)))
+        XCTAssertNil(SealedFurthest.open(sealed, key: other), "another vault key cannot open the file")
+        XCTAssertNil(SealedFurthest.key(vmkHex: "zz" + String(repeating: "ab", count: 31)))
+        XCTAssertNil(SealedFurthest.key(vmkHex: "abcd"))
+    }
 }

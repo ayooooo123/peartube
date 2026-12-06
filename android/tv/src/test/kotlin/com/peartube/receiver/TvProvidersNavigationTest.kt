@@ -4,11 +4,23 @@ import android.app.Application
 import android.content.Context
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.test.core.app.ApplicationProvider
 import com.peartube.app.ExternalSearchResult
+import com.peartube.app.Settings
+import com.peartube.shared.EngineTransport
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.runBlocking
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -19,6 +31,8 @@ import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import java.io.File
+import java.nio.file.Files
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [29], application = Application::class)
@@ -51,7 +65,7 @@ class TvProvidersNavigationTest {
         }
 
     @Test
-    fun configureProvidersButtonStopsVideoAndOpensProvidersTab() {
+    fun configureProvidersButtonStopsVideoOpensProvidersAndBackReturnsHome() {
         val model = newModel()
         var stopCalls = 0
         model.remoteVideoController = fakeVideoController {
@@ -87,6 +101,12 @@ class TvProvidersNavigationTest {
         assertEquals(TvRoute.Main, model.navState.value.currentRoute)
         assertEquals(TvOverlay.None, model.navState.value.overlay)
         assertNull(model.externalSearchState.value.target)
+
+        // Back from Providers returns cleanly to Home root rather than previous detail route.
+        assertTrue(model.navigateBack())
+        assertEquals(TvTab.Home, model.navState.value.activeTab)
+        assertEquals(TvRoute.Main, model.navState.value.currentRoute)
+        assertFalse(model.navigateBack())
         controller.destroy()
     }
 
@@ -130,11 +150,11 @@ class TvProvidersNavigationTest {
     }
 
     @Test
-    fun remoteTabProvidersStopsActiveVideoAndMinimizesMusic() {
+    fun remoteTabAndSearchStopVideoMinimizeMusicAndBackReturnsHome() {
         val model = newModel()
-        var stopped = false
+        var stopCalls = 0
         model.remoteVideoController = fakeVideoController {
-            stopped = true
+            stopCalls += 1
             model.clearActivePlayback()
         }
         model.seedOverlayNavStateForTest(
@@ -152,12 +172,143 @@ class TvProvidersNavigationTest {
         )
 
         model.handleRemoteCommand(TvRemoteCommand(action = "tab", value = "providers"))
-
-        assertTrue(stopped)
+        assertEquals(1, stopCalls)
         assertNull(model.activePlayback.value)
         assertFalse(model.musicState.value.expanded)
         assertEquals(TvTab.Providers, model.navState.value.activeTab)
         assertEquals(TvRoute.Main, model.navState.value.currentRoute)
         assertEquals(TvOverlay.None, model.navState.value.overlay)
+
+        // Remote search during active playback stops video, minimizes music, opens Search tab, and sets query.
+        model.seedOverlayNavStateForTest(
+            navState = TvNavState(
+                activeTab = TvTab.Discover,
+                backStack = listOf(TvRoute.Main, TvRoute.TitleDetail(imdbId = "tt0133093")),
+                overlay = TvOverlay.SourcesPicker,
+            ),
+            activePlayback = samplePlayback(),
+            musicState = TvMusicPlayerState(
+                trackTitle = "Night Drive",
+                isCast = true,
+                expanded = true,
+            ),
+        )
+
+        model.handleRemoteCommand(TvRemoteCommand(action = "search", query = "Blade Runner"))
+        assertEquals(2, stopCalls)
+        assertNull(model.activePlayback.value)
+        assertFalse(model.musicState.value.expanded)
+        assertEquals(TvTab.Search, model.navState.value.activeTab)
+        assertEquals(TvRoute.Main, model.navState.value.currentRoute)
+        assertEquals(TvOverlay.None, model.navState.value.overlay)
+        assertEquals("Blade Runner", model.searchQuery.value)
+
+        // Back from Search returns cleanly to Home.
+        assertTrue(model.navigateBack())
+        assertEquals(TvTab.Home, model.navState.value.activeTab)
+        assertEquals(TvRoute.Main, model.navState.value.currentRoute)
+    }
+
+    @Test
+    fun topLevelRemoteNavigationDismissesQuickActionDialogIncludingSameTab() {
+        val model = newModel()
+        val sampleMenu = TvQuickActionMenu(
+            title = "Quick Menu Title",
+            subtitle = "Actions",
+            actions = listOf(TvQuickAction("Play Now", primary = true) {}),
+        )
+        var reopenedMenu: ((TvQuickActionMenu?) -> Unit)? = null
+
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        controller.get().setContent {
+            val topLevelNavTick by model.topLevelNavTick.collectAsState()
+            var quickMenu by remember { mutableStateOf<TvQuickActionMenu?>(sampleMenu) }
+            reopenedMenu = { quickMenu = it }
+            LaunchedEffect(topLevelNavTick) {
+                if (topLevelNavTick > 0L && quickMenu != null) {
+                    quickMenu = null
+                }
+            }
+            quickMenu?.let { menu ->
+                TvQuickActionDialog(menu = menu, onDismiss = { quickMenu = null })
+            }
+        }
+        rule.waitForIdle()
+        rule.onNodeWithText("Quick Menu Title").assertIsDisplayed()
+
+        // Same-tab remote navigation (already on Home) still increments topLevelNavTick and dismisses the dialog.
+        model.handleRemoteCommand(TvRemoteCommand(action = "tab", value = "home"))
+        rule.waitForIdle()
+        rule.onNodeWithText("Quick Menu Title").assertDoesNotExist()
+        assertEquals(TvTab.Home, model.navState.value.activeTab)
+
+        // Reopen modal, then switch to Providers via remote command: modal dismisses cleanly.
+        rule.runOnUiThread { reopenedMenu?.invoke(sampleMenu) }
+        rule.waitForIdle()
+        rule.onNodeWithText("Quick Menu Title").assertIsDisplayed()
+
+        model.handleRemoteCommand(TvRemoteCommand(action = "tab", value = "providers"))
+        rule.waitForIdle()
+        rule.onNodeWithText("Quick Menu Title").assertDoesNotExist()
+        assertEquals(TvTab.Providers, model.navState.value.activeTab)
+        controller.destroy()
+    }
+
+    @Test
+    fun coldPairedStartupPassesMountedUsbPeerStorageBeforeFirstApiOpen(): Unit = runBlocking {
+        val tempDir = Files.createTempDirectory("pt-tv-paired-usb-").toFile()
+        val usbDir = File(tempDir, "usb-peer-seed").apply { mkdirs() }
+        try {
+            val calls = mutableListOf<Pair<String, JSONObject>>()
+            val incoming = Channel<String>(Channel.UNLIMITED)
+            val transport = object : EngineTransport {
+                override suspend fun send(line: ByteArray) {
+                    val req = JSONObject(String(line, Charsets.UTF_8))
+                    val id = req.getInt("id")
+                    val method = req.getString("method")
+                    val params = req.optJSONObject("params") ?: JSONObject()
+                    calls += method to params
+                    val result = when (method) {
+                        "init" -> JSONObject().put("ok", true)
+                        "start" -> JSONObject()
+                            .put("tracker", "a".repeat(64))
+                            .put("channel", "a".repeat(64))
+                            .put("apiUrl", "http://127.0.0.1:18500")
+                        "receiverStart" -> JSONObject()
+                            .put("deviceId", "tv-usb")
+                            .put("apiUrl", "http://127.0.0.1:18500")
+                        else -> JSONObject()
+                    }
+                    incoming.trySend(JSONObject().put("id", id).put("result", result).toString())
+                }
+
+                override suspend fun read(onLine: (String) -> Unit) {
+                    for (line in incoming) onLine(line)
+                }
+
+                override fun suspend() {}
+                override fun resume() {}
+            }
+
+            val session = ReceiverWorkletSession(
+                storeDir = tempDir,
+                transport = transport,
+                pickPeerDir = { usbDir },
+                autoRead = true,
+            )
+            session.ensureStarted(
+                name = "Shield TV",
+                openAuth = true,
+                settings = Settings(tracker = "a".repeat(64)),
+            )
+
+            assertEquals(listOf("init", "start", "receiverStart"), calls.map { it.first })
+            assertEquals(usbDir.path, calls[0].second.getString("peerStorage"))
+            assertEquals(usbDir.path, calls[1].second.getString("peerStorage"))
+            assertEquals(usbDir.path, calls[2].second.getString("peerStorage"))
+            incoming.close()
+        } finally {
+            tempDir.deleteRecursively()
+        }
     }
 }

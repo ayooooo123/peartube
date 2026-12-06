@@ -20,9 +20,8 @@ import { logger } from '#logger'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { createNode, followedSources, idleStatus } from '../src/index.js'
-import { API_PORT, parseUri } from '../src/protocol.js'
+import { parseUri } from '../src/protocol.js'
 import { nodeOptions, normalizeAppSettings } from '../src/app-settings.js'
-import { openPeerApi } from '../src/peer-api.js'
 import { createMediaSessionManager } from '../src/media-session.js'
 import { createPeerCommands } from '../src/peer-commands.js'
 import { createLan, interfaceAdapter, lanAddress } from '../src/lan.js'
@@ -36,6 +35,7 @@ import {
   createQueue,
   ipv4s,
   noteFor,
+  openOrRecoverPeerApi,
   resolveSingleStore,
   withDownload as formatDownload,
   withTimeout
@@ -206,19 +206,18 @@ function attachNode(next, owner) {
 const isHrpcClient = () => bridge?.getMode() === 'hrpc'
 
 async function openNodePeerApi(storage) {
-  if (peerApi) return peerApi
-  const externalStorage = castStorage || storage
-  peerApi = await openPeerApi({
+  peerApi = await openOrRecoverPeerApi({
+    peerApi,
     node,
     storage,
-    externalStorage,
-    legacyExternalStorageDirs: [storage, castPeerStorage].filter((d) => d && d !== externalStorage),
-    preferredPort: API_PORT,
+    castStorage,
+    castPeerStorage,
+    lastTrackersDir,
+    lastDefaultFolder,
     listen: !isHrpcClient(),
     getCast: () => cast,
     extraStatus: (url) => ({ lan: lanNote, apiUrl: url, lanStats: node?.lanStats?.() ?? null }),
     onSourcesChanged: (list) => send({ event: 'sources', sources: followedSources(list) }),
-    allowPrivateUrls: true,
     onchange: update
   })
   apiUrl = peerApi.url
@@ -337,8 +336,9 @@ async function current() {
 const methods = {
   // Sent once, right after the host spawns the worklet: where this device keeps its TV pairings, so casting works
   // before (and between) node starts.
-  init: async ({ castStorage: castDir }) => {
+  init: async ({ castStorage: castDir, peerStorage = null }) => {
     castStorage = castDir
+    if (peerStorage) castPeerStorage = peerStorage
     return { ok: true }
   },
   // `settings` is the app's settings.json as saved; `trackersDir` and `defaultFolder` say where this platform keeps
@@ -349,9 +349,11 @@ const methods = {
     settings,
     vaultKey = null,
     masterSeed = null,
-    useReceiverKey = false
+    useReceiverKey = false,
+    peerStorage = null
   }) =>
     serial(async () => {
+      if (peerStorage) castPeerStorage = peerStorage
       const nextSettings = normalizeAppSettings(settings)
       const opts = nodeOptions(
         { ...nextSettings, masterSeed: masterSeed || settings?.masterSeed },

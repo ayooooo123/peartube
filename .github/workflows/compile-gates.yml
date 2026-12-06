@@ -109,8 +109,13 @@ jobs:
       - name: Kotlin unit tests
         working-directory: android
         run: ./gradlew --console=plain :app:testDebugUnitTest
+      - name: TV Kotlin unit tests
+        working-directory: android
+        run: ./gradlew --console=plain :tv:testDebugUnitTest
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
           name: android-unit-test-report
-          path: android/app/build/reports/tests/testDebugUnitTest
+          path: |
+            android/app/build/reports/tests/testDebugUnitTest
+            android/tv/build/reports/tests/testDebugUnitTest

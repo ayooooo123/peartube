@@ -1,5 +1,7 @@
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
+import { openPeerApi } from '../src/peer-api.js'
+import { API_PORT } from '../src/protocol.js'
 
 export function noteFor({ node, lanWanted, suspended, lanHost, lanError, seen }) {
   if (!node || !lanWanted) return null
@@ -47,6 +49,60 @@ export function defaultLegacyDirs(lastTrackersDir, lastDefaultFolder, extra = []
     )
   }
   return dirs
+}
+
+export function externalLegacyDirs(
+  externalStorage,
+  lastTrackersDir,
+  lastDefaultFolder,
+  extra = []
+) {
+  const raw = defaultLegacyDirs(lastTrackersDir, lastDefaultFolder, extra)
+  return [...new Set(raw.filter((d) => d && d !== externalStorage))]
+}
+
+export async function openOrRecoverPeerApi({
+  peerApi,
+  node,
+  storage,
+  castStorage,
+  castPeerStorage,
+  lastTrackersDir,
+  lastDefaultFolder,
+  listen,
+  getCast,
+  extraStatus,
+  onSourcesChanged,
+  onchange
+}) {
+  const externalStorage = castStorage || storage
+  const legacyExternalStorageDirs = externalLegacyDirs(
+    externalStorage,
+    lastTrackersDir,
+    lastDefaultFolder,
+    [storage, castPeerStorage]
+  )
+  if (peerApi) {
+    try {
+      await peerApi.state?.external?.recoverFromLegacyStorage?.(legacyExternalStorageDirs)
+    } catch (err) {
+      console.error('Failed to recover legacy external providers:', err?.message || err)
+    }
+    return peerApi
+  }
+  return openPeerApi({
+    node,
+    storage,
+    externalStorage,
+    legacyExternalStorageDirs,
+    preferredPort: API_PORT,
+    listen,
+    getCast,
+    extraStatus,
+    onSourcesChanged,
+    allowPrivateUrls: true,
+    onchange
+  })
 }
 
 export function createQueue() {

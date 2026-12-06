@@ -214,10 +214,16 @@ class ReceiverWorkletSession(
         return linkedIdentity.isFile
     }
 
-    private suspend fun ensureInit() {
+    private suspend fun ensureInit(peerStorage: String? = null) {
         initLock.withLock {
             if (initSent) return
-            bridge.call("init", JSONObject().put("castStorage", castDir))
+            val params = JSONObject().put("castStorage", castDir)
+            val candidatePeer = peerStorage?.takeIf { it.isNotBlank() }
+                ?: activePeerDir.ifEmpty { pickPeerDir().path }
+            if (candidatePeer.isNotBlank() && candidatePeer != castDir) {
+                params.put("peerStorage", candidatePeer)
+            }
+            bridge.call("init", params)
             initSent = true
         }
     }
@@ -289,15 +295,16 @@ class ReceiverWorkletSession(
         masterSeed: String?,
         vaultKey: String?,
     ): Pair<Status, TvReceiverInfo> {
-        ensureInit()
+        val peerDir = activePeerDir.ifEmpty { pickPeerDir().path }
+        activePeerDir = peerDir
+        ensureInit(peerStorage = peerDir)
         val st = startLocked(
             settings = settings,
             masterSeed = masterSeed,
             vaultKey = vaultKey,
             useReceiverKey = true,
+            peerStorage = peerDir,
         )
-        val peerDir = activePeerDir.ifEmpty { pickPeerDir().path }
-        activePeerDir = peerDir
         val recInfo = receiverStartLocked(
             peerStorage = peerDir,
             name = name,
@@ -317,8 +324,9 @@ class ReceiverWorkletSession(
         vaultKey: String? = null,
         useReceiverKey: Boolean = true,
     ): Status = startLock.withLock {
-        ensureInit()
-        startLocked(settings, masterSeed, vaultKey, useReceiverKey)
+        val peerDir = activePeerDir.ifEmpty { pickPeerDir().path }
+        ensureInit(peerStorage = peerDir)
+        startLocked(settings, masterSeed, vaultKey, useReceiverKey, peerDir)
     }
 
     private suspend fun startLocked(
@@ -326,6 +334,7 @@ class ReceiverWorkletSession(
         masterSeed: String?,
         vaultKey: String?,
         useReceiverKey: Boolean,
+        peerStorage: String? = null,
     ): Status {
         val trackersDir = File(storeDir, "trackers")
         val hasSeed = !masterSeed.isNullOrBlank()
@@ -337,6 +346,9 @@ class ReceiverWorkletSession(
             .put("defaultFolder", "channels-v2")
             .put("settings", effectiveSettings.toJson())
             .put("useReceiverKey", useReceiverKey)
+        if (!peerStorage.isNullOrBlank() && peerStorage != castDir) {
+            params.put("peerStorage", peerStorage)
+        }
         if (!masterSeed.isNullOrBlank()) params.put("masterSeed", masterSeed)
         if (!vaultKey.isNullOrBlank()) params.put("vaultKey", vaultKey)
         val res = Status.from(callRaw("start", params) as? JSONObject ?: JSONObject())

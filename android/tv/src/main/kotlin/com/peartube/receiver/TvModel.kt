@@ -1554,6 +1554,9 @@ class TvModel(
     private val _navState = MutableStateFlow(TvNavState())
     val navState: StateFlow<TvNavState> = _navState.asStateFlow()
 
+    private val _topLevelNavTick = MutableStateFlow(0L)
+    val topLevelNavTick: StateFlow<Long> = _topLevelNavTick.asStateFlow()
+
     private val _libraryFilter = MutableStateFlow(TvLibraryFilter.Movies)
     val libraryFilter: StateFlow<TvLibraryFilter> = _libraryFilter.asStateFlow()
 
@@ -1854,6 +1857,7 @@ class TvModel(
 
     fun selectTab(tab: TvTab) {
         _navState.value = TvStateLogic.selectTab(_navState.value, tab)
+        _topLevelNavTick.value += 1L
         when (tab) {
             TvTab.Discover -> {
                 if (_discoverType.value == "videos") {

@@ -219,6 +219,7 @@ test('HTTP: storyboard egress is checked against the privacy modes at request ti
       body: JSON.stringify(body)
     }).then((r) => r.json())
   const yt = await post({ url })
+  assert.ok(yt.storyboard?.sheets?.length, 'the watch reply carries storyboard sheets')
   const sheet = yt.storyboard.sheets[0]
   blocked = true
   const players = playerCalls(calls)
@@ -244,6 +245,7 @@ test('IPC: storyboard egress is checked against the privacy modes at request tim
   const commands = createPeerCommands(() => state)
   const url = 'https://www.youtube.com/watch?v=AbCdEfGh123'
   const yt = await commands.dispatchControl('discover.watch', { url })
+  assert.ok(yt.storyboard?.sheets?.length, 'the watch reply carries storyboard sheets')
   const id = yt.storyboard.sheets[0].split('/').pop()
   state.node = { privateRouting: true }
   const players = playerCalls(calls)

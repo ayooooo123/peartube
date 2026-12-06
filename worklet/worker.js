@@ -22,6 +22,7 @@ import { join } from 'node:path'
 import { createNode, followedSources, idleStatus } from '../src/index.js'
 import { parseUri } from '../src/protocol.js'
 import { nodeOptions, normalizeAppSettings } from '../src/app-settings.js'
+import { openPeerApi } from '../src/peer-api.js'
 import { createMediaSessionManager } from '../src/media-session.js'
 import { createPeerCommands } from '../src/peer-commands.js'
 import { createLan, interfaceAdapter, lanAddress } from '../src/lan.js'
@@ -32,6 +33,7 @@ import {
   resolvePeerStorage
 } from '../src/cast.js'
 import {
+  createDebouncedUpdate,
   createQueue,
   ipv4s,
   noteFor,
@@ -64,20 +66,11 @@ const serialLan = createQueue()
 
 // Any peer can publish a title with a lone surrogate, which serde_json rejects.
 const send = (msg) => bridge?.send(msg)
-let updateTimer = null
-let lastUpdateAt = 0
-const update = () => {
-  if (!node) return
-  peerApi?.notify('update')
-  if (updateTimer) return
-  const delay = Date.now() - lastUpdateAt < 3000 ? 1500 : 200
-  updateTimer = setTimeout(() => {
-    updateTimer = null
-    if (!node) return
-    lastUpdateAt = Date.now()
-    send({ event: 'update' })
-  }, delay)
-}
+const update = createDebouncedUpdate({
+  hasNode: () => Boolean(node),
+  notifyApi: () => peerApi?.notify('update'),
+  emit: () => send({ event: 'update' })
+})
 const sendCast = () => {
   peerApi?.notify('cast')
   if (cast) send({ event: 'cast', cast: cast.status() })
@@ -86,10 +79,7 @@ const sendCast = () => {
 // The old swarm's listener goes first: closing it fires 'update' per connection.
 // A closed tracker stops calling onchange on its own.
 async function close() {
-  if (updateTimer) {
-    clearTimeout(updateTimer)
-    updateTimer = null
-  }
+  update.cancel()
   const open = node
   const openMedia = mediaSessions
   const openApi = peerApi
@@ -208,6 +198,7 @@ const isHrpcClient = () => bridge?.getMode() === 'hrpc'
 async function openNodePeerApi(storage) {
   peerApi = await openOrRecoverPeerApi({
     peerApi,
+    openPeerApi,
     node,
     storage,
     castStorage,

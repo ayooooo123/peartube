@@ -1,6 +1,5 @@
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
-import { openPeerApi } from '../src/peer-api.js'
 import { API_PORT } from '../src/protocol.js'
 
 export function noteFor({ node, lanWanted, suspended, lanHost, lanError, seen }) {
@@ -61,8 +60,32 @@ export function externalLegacyDirs(
   return [...new Set(raw.filter((d) => d && d !== externalStorage))]
 }
 
+export function createDebouncedUpdate({ hasNode, notifyApi, emit }) {
+  let timer = null
+  let lastAt = 0
+  const trigger = () => {
+    if (!hasNode()) return
+    notifyApi()
+    if (timer) return
+    const delay = Date.now() - lastAt < 3000 ? 1500 : 200
+    timer = setTimeout(() => {
+      timer = null
+      if (!hasNode()) return
+      lastAt = Date.now()
+      emit()
+    }, delay)
+  }
+  trigger.cancel = () => {
+    if (!timer) return
+    clearTimeout(timer)
+    timer = null
+  }
+  return trigger
+}
+
 export async function openOrRecoverPeerApi({
   peerApi,
+  openPeerApi,
   node,
   storage,
   castStorage,

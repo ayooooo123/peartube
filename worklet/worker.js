@@ -207,9 +207,12 @@ const isHrpcClient = () => bridge?.getMode() === 'hrpc'
 
 async function openNodePeerApi(storage) {
   if (peerApi) return peerApi
+  const externalStorage = castStorage || storage
   peerApi = await openPeerApi({
     node,
     storage,
+    externalStorage,
+    legacyExternalStorageDirs: [storage, castPeerStorage].filter((d) => d && d !== externalStorage),
     preferredPort: API_PORT,
     listen: !isHrpcClient(),
     getCast: () => cast,

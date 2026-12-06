@@ -33,6 +33,8 @@ import { resolveUsenetCandidate } from './usenet.js'
 
 export function createExternalStreaming({
   storage,
+  configStorage = storage,
+  legacyConfigStorageDirs = [],
   getNode,
   getAcquirer,
   getCinemetaUrl,
@@ -42,7 +44,9 @@ export function createExternalStreaming({
   allowPrivateUrls = privateUrlsAllowed(),
   onchange = null
 }) {
-  const store = createExternalStore(storage)
+  const store = createExternalStore(configStorage || storage, {
+    legacyStorageDirs: legacyConfigStorageDirs
+  })
   const resolver =
     nativeTorrentResolver ||
     (embeddedTorrent

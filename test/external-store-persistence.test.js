@@ -14,7 +14,7 @@ import { join } from 'node:path'
 import test from 'node:test'
 import { createExternalStreaming } from '../src/external/manager.js'
 import { createExternalStore } from '../src/external/store.js'
-import { recoverExternalLegacyDirs, rememberLegacyDirs } from '../worklet/helpers.js'
+import * as workletHelpers from '../worklet/helpers.js'
 
 test('createExternalStore migrates external-providers.json from legacy storage dir to stable dir on open', (t) => {
   const root = mkdtempSync(join(tmpdir(), 'peartube-ext-migrate-'))
@@ -595,8 +595,10 @@ test('recoverExternalLegacyDirs recovers late USB keys without closing peerApi a
       closed = true
     }
   }
-  const extraLegacyDirs = rememberLegacyDirs([], usbDir, [usbDir])
-  const recovered = await recoverExternalLegacyDirs({
+  assert.equal(typeof workletHelpers.rememberLegacyDirs, 'function')
+  assert.equal(typeof workletHelpers.recoverExternalLegacyDirs, 'function')
+  const extraLegacyDirs = workletHelpers.rememberLegacyDirs([], usbDir, [usbDir])
+  const recovered = await workletHelpers.recoverExternalLegacyDirs({
     peerApi: fakePeerApi,
     castStorage: castDir,
     castPeerStorage: usbDir,
@@ -626,7 +628,7 @@ test('recoverExternalLegacyDirs recovers late USB keys without closing peerApi a
         roClosed = true
       }
     }
-    const roRecovered = await recoverExternalLegacyDirs({
+    const roRecovered = await workletHelpers.recoverExternalLegacyDirs({
       peerApi: roApi,
       castStorage: roCastDir,
       castPeerStorage: usbDir,

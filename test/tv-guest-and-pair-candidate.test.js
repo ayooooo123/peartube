@@ -1624,3 +1624,121 @@ test(
     }
   }
 )
+
+test(
+  '13. Connection drop mid-deliver (between deliver and result) emits exactly one terminal event and keeps identity consistent',
+  { timeout: 30_000 },
+  async () => {
+    requireCandidateModules()
+    const runDropScenario = async ({ verifyShouldPass }) => {
+      const dirHost = mkdtempSync(join(tmpdir(), 'pt-drop-host-'))
+      const dirDialer = mkdtempSync(join(tmpdir(), 'pt-drop-dialer-'))
+      const hostId = createIdentity({ storage: dirHost, guest: true })
+      const dialerId = createIdentity({ storage: dirDialer, mnemonic: PHRASE_PHONE })
+      const hostKeyPair = NoiseSecretStream.keyPair()
+      const dialerKeyPair = NoiseSecretStream.keyPair()
+      const makeNet = (keyPair) => ({
+        swarm: {
+          keyPair,
+          join: () => ({ refresh: () => Promise.resolve(), destroy: () => Promise.resolve() }),
+          joinPeer: () => {}
+        },
+        lan: null,
+        peerConns: new Set(),
+        connListeners: new Set(),
+        joinLanTopic: () => {},
+        leaveLanTopic: () => {}
+      })
+      const hostNet = makeNet(hostKeyPair)
+      const dialerNet = makeNet(dialerKeyPair)
+      const hostEvents = []
+      const host = candHostMod.createCandidateHost(
+        { identity: hostId, net: hostNet, life: { closing: false }, update: () => {} },
+        { notify: () => {}, emitEvent: (ev) => hostEvents.push(ev) }
+      )
+      const dialer = candDialerMod.createCandidateDialer(
+        { identity: dialerId, net: dialerNet, life: { closing: false }, update: () => {} },
+        { notify: () => {}, emitEvent: () => {} }
+      )
+
+      let sa = null
+      let sb = null
+      try {
+        let sawCloseMidDeliver = false
+        const started = host.start({
+          deviceName: 'Drop Race TV',
+          verifyLink: async () => {
+            // Destroy peer connection between deliver and result, and wait for host's socket
+            // close event to fire so serveCandidateOnConn.onClose runs while handleDeliver is in flight.
+            const closed = new Promise((resolve) => {
+              if (sa.destroyed) return resolve()
+              sa.once('close', resolve)
+            })
+            sb.destroy()
+            sa.destroy()
+            await closed
+            await new Promise((r) => setTimeout(r, 25))
+            sawCloseMidDeliver = true
+            return verifyShouldPass
+              ? { linked: true }
+              : { linked: false, reason: 'mid_deliver_verify_failed' }
+          }
+        })
+        ;[sa, sb] = await noisePair(hostKeyPair, dialerKeyPair)
+        hostNet.peerConns.add(sa)
+        for (const fn of hostNet.connListeners) fn(sa)
+        dialerNet.peerConns.add(sb)
+        for (const fn of dialerNet.connListeners) fn(sb)
+
+        const acc = await dialer.accept({
+          uri: started.qrPayload,
+          phoneName: 'Drop Phone',
+          timeoutMs: 5_000
+        })
+        assert.equal(acc.sasCode, host.status().sasCode)
+
+        // Phone's pairApprove may reject/fail because the connection drops before result returns.
+        await dialer.approve(acc.requestId).catch(() => {})
+        await waitFor(() => !host.status() && sawCloseMidDeliver, {
+          timeoutMs: 5_000,
+          label: 'host finishes deliver after mid-deliver disconnect'
+        })
+        await new Promise((r) => setTimeout(r, 25))
+
+        const terminalEvents = hostEvents.filter((e) => e.type === 'linked' || e.type === 'failed')
+        assert.equal(
+          terminalEvents.length,
+          1,
+          `expected exactly 1 terminal event, got ${JSON.stringify(terminalEvents)}`
+        )
+
+        if (verifyShouldPass) {
+          assert.equal(terminalEvents[0].type, 'linked')
+          assert.equal(hostId.isGuest(), false)
+          assert.equal(hostId.idVault?.channelKey, dialerId.idVault.channelKey)
+          assert.equal(hostId.idVault?.accountKey, dialerId.idVault.accountKey)
+          const disk = JSON.parse(readFileSync(join(dirHost, 'identity.json'), 'utf8'))
+          assert.equal(disk.masterSeed, b4a.toString(mnemonicToMasterSeed(PHRASE_PHONE), 'hex'))
+        } else {
+          assert.equal(terminalEvents[0].type, 'failed')
+          assert.equal(terminalEvents[0].reason, 'mid_deliver_verify_failed')
+          assert.equal(terminalEvents[0].step, 'verifying')
+          assert.equal(terminalEvents[0].rolledBack, true)
+          assert.equal(hostId.isGuest(), true)
+          assert.equal(hostId.idVault, null)
+          assert.equal(existsSync(join(dirHost, 'identity.json')), false)
+        }
+      } finally {
+        sa?.destroy()
+        sb?.destroy()
+        host.close()
+        dialer.close()
+        rmSync(dirHost, { recursive: true, force: true })
+        rmSync(dirDialer, { recursive: true, force: true })
+      }
+    }
+
+    await runDropScenario({ verifyShouldPass: true })
+    await runDropScenario({ verifyShouldPass: false })
+  }
+)

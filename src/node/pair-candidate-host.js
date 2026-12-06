@@ -84,10 +84,16 @@ export function createCandidateHost(ctx, { notify, emitEvent, verifyCandidateLin
 
   function endActive(
     reason = 'cancelled',
-    { closePeer = true, emitFailed = false, step = 'cancelled', rolledBack = false } = {}
+    {
+      closePeer = true,
+      emitFailed = false,
+      step = 'cancelled',
+      rolledBack = false,
+      target = null
+    } = {}
   ) {
     const cur = active
-    if (!cur) return
+    if (!cur || (target && cur !== target)) return
     active = null
     clearTimeout(cur.timer)
     unpairAll()
@@ -117,16 +123,14 @@ export function createCandidateHost(ctx, { notify, emitEvent, verifyCandidateLin
     notify()
   }
 
+  const failActive = (reason, step, extra) =>
+    endActive(reason, { closePeer: false, emitFailed: true, step, rolledBack: false, ...extra })
+
   function handleOffer(conn, req, control) {
     const cur = active
     if (!cur || Date.now() > cur.expiresAt) return rejectOffer('expired')
     if (ctx.identity.isVaultLocked()) {
-      endActive('vault_locked', {
-        closePeer: false,
-        emitFailed: true,
-        step: 'vault',
-        rolledBack: false
-      })
+      failActive('vault_locked', 'vault')
       return rejectOffer('vault_locked')
     }
     if (
@@ -154,26 +158,14 @@ export function createCandidateHost(ctx, { notify, emitEvent, verifyCandidateLin
     })
     if (!bufEqual(expectedMac, req.mac)) {
       cur.badMacs = (cur.badMacs || 0) + 1
-      if (cur.badMacs >= MAX_BAD_MACS) {
-        endActive('auth_failed', {
-          closePeer: false,
-          emitFailed: true,
-          step: 'offer',
-          rolledBack: false
-        })
-      }
+      if (cur.badMacs >= MAX_BAD_MACS) failActive('auth_failed', 'offer')
       return rejectOffer('auth_failed')
     }
 
     // Security cap: at most 1 valid offer per session (same or different ownerPub). Any 2nd valid offer
     // immediately invalidates the session and zeroizes secrets to prevent online nonceC/SAS grinding.
     if (cur.validOffers >= PAIR_CANDIDATE_MAX_VALID_OFFERS) {
-      endActive('offer_limit_exceeded', {
-        closePeer: true,
-        emitFailed: true,
-        step: 'offer',
-        rolledBack: false
-      })
+      failActive('offer_limit_exceeded', 'offer', { closePeer: true })
       return rejectOffer('offer_limit_exceeded')
     }
     cur.validOffers += 1
@@ -190,12 +182,7 @@ export function createCandidateHost(ctx, { notify, emitEvent, verifyCandidateLin
 
     const revealTimer = setTimeout(() => {
       if (active === cur && cur.peer && !cur.peer.revealed) {
-        endActive('reveal_timeout', {
-          closePeer: true,
-          emitFailed: true,
-          step: 'reveal',
-          rolledBack: false
-        })
+        failActive('reveal_timeout', 'reveal', { closePeer: true })
       }
     }, cur.revealTimeoutMs)
     revealTimer.unref?.()
@@ -240,22 +227,12 @@ export function createCandidateHost(ctx, { notify, emitEvent, verifyCandidateLin
     clearTimeout(peer.revealTimer)
     peer.revealTimer = null
     if (ctx.identity.isVaultLocked()) {
-      endActive('vault_locked', {
-        closePeer: false,
-        emitFailed: true,
-        step: 'vault',
-        rolledBack: false
-      })
+      failActive('vault_locked', 'vault')
       return { ok: false, error: 'vault_locked' }
     }
     const actualCommit = computePairNonceCommit(req.nonceO)
     if (!bufEqual(actualCommit, peer.nonceOCommit)) {
-      endActive('commit_mismatch', {
-        closePeer: false,
-        emitFailed: true,
-        step: 'reveal',
-        rolledBack: false
-      })
+      failActive('commit_mismatch', 'reveal')
       return { ok: false, error: 'commit_mismatch' }
     }
 
@@ -294,45 +271,30 @@ export function createCandidateHost(ctx, { notify, emitEvent, verifyCandidateLin
     if (!peer.revealed || !peer.nonceO) {
       return { linked: false, reason: 'not_revealed', rolledBack: false }
     }
+    if (cur.delivering) {
+      return { linked: false, reason: 'already_delivering', rolledBack: false }
+    }
     if (!req.ciphertext || req.ciphertext.byteLength > PAIR_CANDIDATE_MAX_CIPHERTEXT_BYTES) {
-      endActive('ciphertext_too_large', {
-        closePeer: false,
-        emitFailed: true,
-        step: 'decrypt',
-        rolledBack: false
-      })
+      failActive('ciphertext_too_large', 'decrypt')
       return { linked: false, reason: 'ciphertext_too_large', rolledBack: false }
     }
     if (ctx.identity.isVaultLocked()) {
-      endActive('vault_locked', {
-        closePeer: false,
-        emitFailed: true,
-        step: 'vault',
-        rolledBack: false
-      })
+      failActive('vault_locked', 'vault')
       return { linked: false, reason: 'vault_locked', rolledBack: false }
     }
 
     const parsed = decryptAndValidateDeliver(ctx.net.swarm.keyPair.publicKey, peer, req)
     if (!parsed.ok) {
-      endActive(parsed.reason, {
-        closePeer: false,
-        emitFailed: true,
-        step: parsed.step,
-        rolledBack: false
-      })
+      failActive(parsed.reason, parsed.step)
       return { linked: false, reason: parsed.reason, rolledBack: false }
     }
     if (ctx.identity.isVaultLocked()) {
-      endActive('vault_locked', {
-        closePeer: false,
-        emitFailed: true,
-        step: 'vault',
-        rolledBack: false
-      })
+      failActive('vault_locked', 'vault')
       return { linked: false, reason: 'vault_locked', rolledBack: false }
     }
 
+    cur.delivering = true
+    clearTimeout(cur.timer)
     let tx = null
     try {
       tx = ctx.identity.beginSeedSwitch()
@@ -344,7 +306,7 @@ export function createCandidateHost(ctx, { notify, emitEvent, verifyCandidateLin
         err?.code === 'vault_locked' || /locked/i.test(err?.message || '')
           ? 'vault_locked'
           : 'switch_failed'
-      endActive(reason, { closePeer: false, emitFailed: true, step: 'switch', rolledBack })
+      failActive(reason, 'switch', { target: cur, rolledBack })
       return { linked: false, reason, rolledBack }
     }
 
@@ -379,7 +341,7 @@ export function createCandidateHost(ctx, { notify, emitEvent, verifyCandidateLin
         inviterName: parsed.inviterName,
         reopenNeeded
       })
-      endActive('', { closePeer: false, emitFailed: false })
+      endActive('', { target: cur, closePeer: false, emitFailed: false })
       return { linked: true, reason: '', rolledBack: false }
     } catch (err) {
       tx.rollback()
@@ -387,7 +349,7 @@ export function createCandidateHost(ctx, { notify, emitEvent, verifyCandidateLin
         err?.code || err?.message || 'verification_failed',
         PAIR_CANDIDATE_MAX_ERROR_BYTES
       )
-      endActive(reason, { closePeer: false, emitFailed: true, step: 'verifying', rolledBack: true })
+      failActive(reason, 'verifying', { target: cur, rolledBack: true })
       return { linked: false, reason, rolledBack: true }
     }
   }
@@ -398,13 +360,8 @@ export function createCandidateHost(ctx, { notify, emitEvent, verifyCandidateLin
       spec: PAIR_CANDIDATE,
       label: 'DevicePairCandidate',
       onClose() {
-        if (active?.peer?.conn !== conn) return
-        endActive('disconnected', {
-          closePeer: false,
-          emitFailed: true,
-          step: 'connection',
-          rolledBack: false
-        })
+        if (active?.peer?.conn !== conn || active.delivering) return
+        failActive('disconnected', 'connection')
       },
       handlers: {
         offer: (req, control) => handleOffer(conn, req, control),
@@ -413,14 +370,9 @@ export function createCandidateHost(ctx, { notify, emitEvent, verifyCandidateLin
       },
       events: {
         result(res) {
-          if (active?.peer?.conn !== conn) return
+          if (active?.peer?.conn !== conn || active.delivering) return
           const reason = capUtf8Bytes(res?.reason || 'denied', PAIR_CANDIDATE_MAX_ERROR_BYTES)
-          endActive(reason, {
-            closePeer: false,
-            emitFailed: true,
-            step: 'approval',
-            rolledBack: Boolean(res?.rolledBack)
-          })
+          failActive(reason, 'approval', { rolledBack: Boolean(res?.rolledBack) })
         }
       }
     })
@@ -432,14 +384,7 @@ export function createCandidateHost(ctx, { notify, emitEvent, verifyCandidateLin
 
   ctx.net.connListeners.add(serveCandidateOnConn)
   const unsubLock = ctx.identity.onVaultLock(() => {
-    if (active && !active.peer) {
-      endActive('vault_locked', {
-        closePeer: true,
-        emitFailed: true,
-        step: 'vault',
-        rolledBack: false
-      })
-    }
+    if (active && !active.peer) failActive('vault_locked', 'vault', { closePeer: true })
   })
 
   function start({
@@ -471,12 +416,7 @@ export function createCandidateHost(ctx, { notify, emitEvent, verifyCandidateLin
     ctx.net.joinLanTopic('pair-cand:host', qrKeys.pairTopic)
 
     const timer = setTimeout(() => {
-      endActive('expired', {
-        closePeer: true,
-        emitFailed: true,
-        step: 'timeout',
-        rolledBack: false
-      })
+      failActive('expired', 'timeout', { closePeer: true })
     }, boundedTtl)
     timer.unref?.()
 
@@ -496,6 +436,7 @@ export function createCandidateHost(ctx, { notify, emitEvent, verifyCandidateLin
       sasCode: '',
       validOffers: 0,
       badMacs: 0,
+      delivering: false,
       timer,
       peer: null
     }

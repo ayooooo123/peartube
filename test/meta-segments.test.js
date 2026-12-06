@@ -9,16 +9,18 @@ import createTestnet from 'hyperdht/testnet.js'
 import { createNode } from '../src/index.js'
 import { openPeerApi } from '../src/peer-api.js'
 import { createPeerCommands } from '../src/peer-commands.js'
-import {
-  MAX_SEGMENTS_BYTES,
-  decodeSegmentsCacheRecord,
-  encodeSegmentsCacheRecord,
-  fetchIntroDbSegments,
-  normalizeSegmentSpan,
-  parseSegmentsRequest,
-  segmentsCacheKey
-} from '../src/meta-segments.js'
-import { getMetaSegmentsSerialized } from '../src/meta-http.js'
+import * as metaHttp from '../src/meta-http.js'
+
+async function loadSegmentsModule() {
+  let mod = null
+  try {
+    mod = await import('../src/meta-segments.js')
+  } catch (err) {
+    void err
+  }
+  assert.ok(mod, 'src/meta-segments.js must be present')
+  return mod
+}
 
 function startMockServer(handler) {
   return new Promise((resolve, reject) => {
@@ -56,7 +58,15 @@ async function httpGetJson(url) {
   })
 }
 
-test('meta-segments request validation, cache key formatting, and span bounds', () => {
+test('meta-segments request validation, cache key formatting, and span bounds', async () => {
+  const {
+    MAX_SEGMENTS_BYTES,
+    decodeSegmentsCacheRecord,
+    encodeSegmentsCacheRecord,
+    normalizeSegmentSpan,
+    parseSegmentsRequest,
+    segmentsCacheKey
+  } = await loadSegmentsModule()
   const tvReq = parseSegmentsRequest({ imdbId: 'TT0903747', season: '1', episode: '2' })
   assert.deepEqual(tvReq, { imdbId: 'tt0903747', season: 1, episode: 2, isMovie: false })
   assert.equal(segmentsCacheKey(tvReq), 'segments:tt0903747:s1e2')
@@ -121,6 +131,7 @@ test('meta-segments request validation, cache key formatting, and span bounds', 
 })
 
 test('fetchIntroDbSegments parses valid upstream payload, caches 404 negatively, and fails open on 500', async () => {
+  const { fetchIntroDbSegments, parseSegmentsRequest } = await loadSegmentsModule()
   const seenUrls = []
   const req = parseSegmentsRequest({ imdbId: 'tt0903747', season: 1, episode: 1 })
 
@@ -178,6 +189,12 @@ test('fetchIntroDbSegments parses valid upstream payload, caches 404 negatively,
 })
 
 test('privacy gate: p2pOnlyMetadata blocks IntroDB fetch while privateRouting does NOT block it', async () => {
+  assert.equal(
+    typeof metaHttp.getMetaSegmentsSerialized,
+    'function',
+    'meta-http must export getMetaSegmentsSerialized'
+  )
+  const { getMetaSegmentsSerialized } = metaHttp
   let fetchCalls = 0
   const fakeFetch = async (req) => {
     fetchCalls++

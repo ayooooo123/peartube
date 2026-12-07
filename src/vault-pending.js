@@ -56,10 +56,11 @@ export function createVaultPendingQueue(storage, getSealPublicKey) {
   function clearSealedPending(consumedLines = null) {
     if (!existsSync(pendingFile)) return 0
     if (consumedLines === null || consumedLines === undefined) {
-      // ast-grep-ignore: js-no-empty-catch -- pending file may already have been removed concurrently
       try {
         unlinkSync(pendingFile)
-      } catch {}
+      } catch (err) {
+        if (err?.code !== 'ENOENT') throw err
+      }
       return 0
     }
     const counts = new Map()
@@ -83,10 +84,11 @@ export function createVaultPendingQueue(storage, getSealPublicKey) {
       remaining.push(line)
     }
     if (remaining.length === 0) {
-      // ast-grep-ignore: js-no-empty-catch -- pending file may already have been removed concurrently
       try {
         unlinkSync(pendingFile)
-      } catch {}
+      } catch (err) {
+        if (err?.code !== 'ENOENT') throw err
+      }
       return 0
     }
     writeAtomic0600(pendingFile, remaining.join('\n') + '\n')

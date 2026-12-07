@@ -225,10 +225,14 @@ test('sealed pending updates drain to zero on unlock even when tracker is set to
   // drain all valid sealed updates, and prune unreadable lines so pendingCount drops to 0.
   phone.unlockVault({ passphrase: 'sealed-drain-test-passphrase' })
 
-  await until(
-    async () => phone.vaultStatus().pendingCount === 0,
-    15_000,
-    'sealed pending updates drain to 0 after vault unlock'
+  const drainDeadline = Date.now() + 15_000
+  while (phone.vaultStatus().pendingCount !== 0 && Date.now() < drainDeadline) {
+    await new Promise((resolve) => setTimeout(resolve, 150))
+  }
+  assert.equal(
+    phone.vaultStatus().pendingCount,
+    0,
+    'sealed pending updates must drain to 0 after vault unlock'
   )
 
   const st = await phone.accountSyncStatus()

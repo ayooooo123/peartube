@@ -459,9 +459,10 @@ export async function createSources(ctx) {
           for (const s of extraSources.values()) {
             if (!s.bee && !s.opening && !s.closing) dormant.push(s)
           }
-          dormant.sort((a, b) =>
-            a.hydrated === b.hydrated ? a.syncedAt - b.syncedAt : a.hydrated ? 1 : -1
-          )
+          dormant.sort((a, b) => {
+            if (a.hydrated === b.hydrated) return a.syncedAt - b.syncedAt
+            return a.hydrated ? 1 : -1
+          })
           const budget =
             extraSources.size > activeSourceCap ? Math.min(2, activeSourceCap) : dormant.length
           for (const s of dormant.slice(0, budget)) {

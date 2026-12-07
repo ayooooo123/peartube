@@ -10,10 +10,11 @@ export function createCatalogCache(ctx, { storage, extraSources, registerCachedK
   const catalogCacheEncFile = join(storage, 'catalog-cache.enc')
 
   function removePlaintextCatalogCache() {
-    // ast-grep-ignore: js-no-empty-catch -- file may not exist or already be removed
     try {
       unlinkSync(catalogCacheFile)
-    } catch {}
+    } catch (err) {
+      if (err?.code !== 'ENOENT') throw err
+    }
   }
 
   function loadPayload() {

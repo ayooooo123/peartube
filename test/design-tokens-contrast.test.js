@@ -23,7 +23,7 @@ function contrast(a, b) {
 }
 
 for (const theme of ['dark', 'light']) {
-  test(`${theme} text, dim and fieldEdge meet WCAG contrast on bg, surface and raised`, () => {
+  test(`${theme} text, dim, state colors and fieldEdge meet WCAG contrast on bg, surface and raised`, () => {
     const c = tokens.color[theme]
     assert.match(
       c.fieldEdge ?? '',
@@ -33,6 +33,9 @@ for (const theme of ['dark', 'light']) {
     const checks = [
       ['text', tokens.contrast.body],
       ['dim', tokens.contrast.body],
+      ['ok', tokens.contrast.body],
+      ['warn', tokens.contrast.body],
+      ['bad', tokens.contrast.body],
       ['fieldEdge', tokens.contrast.nonText]
     ]
     for (const [fg, min] of checks) {
@@ -40,7 +43,7 @@ for (const theme of ['dark', 'light']) {
         const ratio = contrast(c[fg], c[bg])
         assert.ok(
           ratio >= min,
-          `${theme} ${fg} ${c[fg]} on ${bg} ${c[bg]} is ${ratio.toFixed(2)}:1, below ${min}:1`
+          `${theme} ${fg} ${c[fg]} on ${bg} ${c[bg]} is ${ratio.toFixed(3)}:1, below ${min}:1`
         )
       }
     }

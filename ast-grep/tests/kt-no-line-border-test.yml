@@ -19,3 +19,5 @@ invalid:
     Box(Modifier.border(1.dp, Color.White.copy(alpha = 0.12f), CircleShape))
   - |
     Box(Modifier.border(1.dp, Color(0x24FFFFFF), CircleShape))
+  - |
+    Box(Modifier.border(1.dp, if (focused) TvBrandRing else TvWhite.copy(alpha = 0.14f), RoundedCornerShape(12.dp)))

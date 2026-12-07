@@ -257,7 +257,8 @@ function renderRust(tokens, contract) {
     const { hex, alpha } = parseColor(d[k])
     const name = toSnakeUpper(k)
     const out = ['#[allow(dead_code)]', `pub const ${name}: u32 = 0x${hex.toLowerCase()};`]
-    if (alpha !== 1) out.push('#[allow(dead_code)]', `pub const ${name}_ALPHA: f32 = ${alpha};`)
+    if (alpha !== 1)
+      out.push('#[allow(dead_code)]', `pub const ${name}_ALPHA: f32 = ${rustF32(alpha)};`)
     return out
   })
   const strokeLines = STROKE_KEYS.flatMap((k) => [

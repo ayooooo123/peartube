@@ -1,7 +1,7 @@
 id: kt-no-line-border
 language: kotlin
 severity: warning
-message: Do not draw a resting border with Line, TvLine, GlassBorder, FloatingDockBorder or a raw white alpha.
+message: Do not draw a resting border with Line, TvLine, GlassBorder, FloatingDockBorder or a raw white alpha (Color.White.copy, TvWhite.copy, 0x..FFFFFF).
 note: |
   Cards and panels separate by tone, not by a 1px line (design/ui-contract.json "borders").
   Use the edge token for the kept categories: FieldEdge / TvFieldEdge (text inputs), ArtEdge / TvArtEdge (artwork),
@@ -17,4 +17,4 @@ rule:
     - pattern: BorderStroke($$$ARGS)
   has:
     kind: call_suffix
-    regex: '\b(Line|TvLine|GlassBorder|FloatingDockBorder)\b|Color\.White\.copy|0[xX][0-9a-fA-F]{2}[fF]{6}\b'
+    regex: '\b(Line|TvLine|GlassBorder|FloatingDockBorder)\b|\b(Color\.White|TvWhite)\.copy|0[xX][0-9a-fA-F]{2}[fF]{6}\b'

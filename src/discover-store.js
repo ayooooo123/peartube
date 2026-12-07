@@ -2,13 +2,19 @@ import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileS
 import { dirname, join } from 'node:path'
 import { DISCOVER_SOURCE_SET } from './discover-feeds.js'
 
-function sanitizeCreatorList (list) {
+function sanitizeCreatorList(list) {
   return Array.isArray(list)
-    ? list.filter(c => c && DISCOVER_SOURCE_SET.has(c.source) && typeof c.id === 'string' && typeof c.url === 'string')
+    ? list.filter(
+        (c) =>
+          c &&
+          DISCOVER_SOURCE_SET.has(c.source) &&
+          typeof c.id === 'string' &&
+          typeof c.url === 'string'
+      )
     : []
 }
 
-function loadPlaintextCreators (file) {
+function loadPlaintextCreators(file) {
   if (!existsSync(file)) return []
   try {
     return sanitizeCreatorList(JSON.parse(readFileSync(file, 'utf8'))?.creators)
@@ -17,7 +23,7 @@ function loadPlaintextCreators (file) {
   }
 }
 
-function loadEncryptedCreators (file, decryptAtRest) {
+function loadEncryptedCreators(file, decryptAtRest) {
   if (typeof decryptAtRest !== 'function' || !existsSync(file)) return []
   try {
     const envelope = JSON.parse(readFileSync(file, 'utf8'))
@@ -27,14 +33,14 @@ function loadEncryptedCreators (file, decryptAtRest) {
   }
 }
 
-function savePlaintextCreators (file, creators) {
+function savePlaintextCreators(file, creators) {
   mkdirSync(dirname(file), { recursive: true })
   const tmp = `${file}.tmp.${process.pid}.${Date.now()}`
   writeFileSync(tmp, JSON.stringify({ version: 1, creators }, null, 2) + '\n', { mode: 0o600 })
   renameSync(tmp, file)
 }
 
-function saveEncryptedCreators (file, creators, encryptAtRest) {
+function saveEncryptedCreators(file, creators, encryptAtRest) {
   if (typeof encryptAtRest !== 'function') return false
   const enc = encryptAtRest({ version: 1, creators })
   if (!enc) return false
@@ -45,32 +51,40 @@ function saveEncryptedCreators (file, creators, encryptAtRest) {
   return true
 }
 
-export function buildDirectCreatorRecord (payload, now) {
+export function buildDirectCreatorRecord(payload, now) {
   const rawUrl = String(payload.url || payload.handle || '').trim()
-  const explicitSource = String(payload.source || '').trim().toLowerCase()
+  const explicitSource = String(payload.source || '')
+    .trim()
+    .toLowerCase()
   const rawId = String(payload.id || '').trim()
-  const derivedChannelId = String(payload.channelId || '').trim() ||
+  const derivedChannelId =
+    String(payload.channelId || '').trim() ||
     (explicitSource && rawId.toLowerCase().startsWith(`${explicitSource}:`)
       ? rawId.slice(explicitSource.length + 1).trim()
       : '')
   if (!explicitSource || !DISCOVER_SOURCE_SET.has(explicitSource) || !derivedChannelId || !rawUrl) {
     return null
   }
-  const fallbackName = String(payload.name || '').trim().slice(0, 120)
+  const fallbackName = String(payload.name || '')
+    .trim()
+    .slice(0, 120)
   const savedFollowedAt = Number(payload.followedAt || payload.addedAt)
   return {
     id: `${explicitSource}:${derivedChannelId}`,
     source: explicitSource,
-    handle: String(payload.handle || '').trim().slice(0, 80),
+    handle: String(payload.handle || '')
+      .trim()
+      .slice(0, 80),
     name: (fallbackName || derivedChannelId).slice(0, 120),
     url: rawUrl,
     channelId: derivedChannelId,
     avatarUrl: typeof payload.avatarUrl === 'string' ? payload.avatarUrl : '',
-    followedAt: Number.isFinite(savedFollowedAt) && savedFollowedAt > 0 ? Math.floor(savedFollowedAt) : now()
+    followedAt:
+      Number.isFinite(savedFollowedAt) && savedFollowedAt > 0 ? Math.floor(savedFollowedAt) : now()
   }
 }
 
-export function mergeCreatorLists (primary, fallback, maxCreators = 200) {
+export function mergeCreatorLists(primary, fallback, maxCreators = 200) {
   const merged = []
   const seen = new Set()
   for (const list of [primary, fallback]) {
@@ -88,7 +102,7 @@ export function mergeCreatorLists (primary, fallback, maxCreators = 200) {
  * plaintext `<storage>/discover.json` (0600) without a vault, or VMK AEAD-encrypted
  * `<storage>/discover.enc` (0600) when a Recovery Vault is configured.
  */
-export function createDiscoverStore ({
+export function createDiscoverStore({
   storage,
   maxCreators = 200,
   isVaultConfigured = () => false,
@@ -99,11 +113,14 @@ export function createDiscoverStore ({
   const file = join(storage, 'discover.json')
   const encFile = join(storage, 'discover.enc')
   const removePlaintext = () => {
-    // ast-grep-ignore: js-no-empty-catch -- discover.json may not exist
-    try { unlinkSync(file) } catch {}
+    try {
+      unlinkSync(file)
+    } catch (err) {
+      if (err?.code !== 'ENOENT') void err
+    }
   }
 
-  function loadInitial () {
+  function loadInitial() {
     if (!isVaultConfigured()) return loadPlaintextCreators(file)
     if (isVaultLocked()) {
       if (existsSync(encFile)) removePlaintext()
@@ -120,7 +137,7 @@ export function createDiscoverStore ({
     return merged
   }
 
-  function save (creators) {
+  function save(creators) {
     if (!isVaultConfigured()) {
       savePlaintextCreators(file, creators)
       return true
@@ -133,18 +150,22 @@ export function createDiscoverStore ({
     return false
   }
 
-  function loadForVaultUnlock (currentCreators) {
+  function loadForVaultUnlock(currentCreators) {
     if (!isVaultConfigured() || isVaultLocked()) return null
     const merged = mergeCreatorLists(
       currentCreators,
-      mergeCreatorLists(loadEncryptedCreators(encFile, decryptAtRest), loadPlaintextCreators(file), maxCreators),
+      mergeCreatorLists(
+        loadEncryptedCreators(encFile, decryptAtRest),
+        loadPlaintextCreators(file),
+        maxCreators
+      ),
       maxCreators
     )
     if (saveEncryptedCreators(encFile, merged, encryptAtRest)) removePlaintext()
     return merged
   }
 
-  function flushBeforeLock (currentCreators) {
+  function flushBeforeLock(currentCreators) {
     if (isVaultConfigured() && !isVaultLocked() && currentCreators.length > 0) {
       if (saveEncryptedCreators(encFile, currentCreators, encryptAtRest)) removePlaintext()
     }

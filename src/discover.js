@@ -3,23 +3,28 @@
 //   - Fetches public feeds via injected SSRF-guarded `fetchBytes` and proxies thumbnails through `/v1/discover/thumb/:token`
 //   - Supports on-demand browsing (`browse`) over YouTube, SoundCloud, and Rumble via the peer's mirror host
 import { buildDirectCreatorRecord, createDiscoverStore } from './discover-store.js'
-import { RUMBLE_CHALLENGE_ERROR, fetchYoutubeCreatorItems, searchYoutubeInnerTube } from './discover-channels.js'
+import { createDiscoverBrowse, createSoundcloudDiscover } from './discover-browse.js'
+import { fetchYoutubeCreatorItems } from './discover-channels.js'
 import {
   fetchOdyseeChannelItems,
   fetchPeertubeChannelItems,
   resolveOdyseeCreator,
-  resolvePeertubeCreator,
-  searchOdysee,
-  searchPeertube
+  resolvePeertubeCreator
 } from './discover-platforms.js'
-import { searchOdyseeCreators, searchPeertubeCreators, searchRumbleCreatorsViaUbit } from './discover-creators.js'
 import { createDiscoverVideo } from './discover-video.js'
-import { fetchRumbleCreatorItems, resolveRumbleCreatorRecord, searchRumbleViaUbit } from './discover-rumble.js'
+import { fetchRumbleCreatorItems, resolveRumbleCreatorRecord } from './discover-rumble.js'
 import {
-  BROWSER_HEADERS, DISCOVER_SOURCES, DISCOVER_SOURCE_SET, THUMB_HEADERS, acquireIdFor, asText,
-  browseRowToItem, buildLibraryMatcher, detectSourceFromInput, extractClientId,
-  extractScScripts, extractYoutubeChannelId, metaContent, normText,
-  parseYoutubeFeedXml, scArtwork, sha256Hex, sniffImageMime
+  BROWSER_HEADERS,
+  DISCOVER_SOURCES,
+  THUMB_HEADERS,
+  asText,
+  buildLibraryMatcher,
+  detectSourceFromInput,
+  extractYoutubeChannelId,
+  metaContent,
+  parseYoutubeFeedXml,
+  sha256Hex,
+  sniffImageMime
 } from './discover-feeds.js'
 
 export { DISCOVER_SOURCES, parseYoutubeFeedXml }
@@ -33,7 +38,7 @@ const THUMB_CACHE_MAX = 512
 const THUMB_TOKEN = /^[0-9a-f]{20}$/
 const IMAGE_MIME = /^image\/(jpe?g|png|webp|gif)\b/i
 
-async function runPool (items, concurrency, fn) {
+async function runPool(items, concurrency, fn) {
   const results = new Array(items.length)
   let next = 0
   const workers = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
@@ -46,7 +51,7 @@ async function runPool (items, concurrency, fn) {
   return results
 }
 
-export function createDiscover ({
+export function createDiscover({
   storage,
   fetchBytes = null,
   ubitInfo = null,
@@ -77,9 +82,8 @@ export function createDiscover ({
   const thumbUrls = new Map()
   const thumbCache = new Map()
   const feedCache = new Map()
-  let scClientId = null
 
-  function registerThumb (rawUrl) {
+  function registerThumb(rawUrl) {
     if (typeof rawUrl !== 'string' || !/^https?:\/\//i.test(rawUrl)) return ''
     const token = sha256Hex(rawUrl).slice(0, 20)
     thumbUrls.set(token, rawUrl)
@@ -87,7 +91,7 @@ export function createDiscover ({
     return `/v1/discover/thumb/${token}`
   }
 
-  function hydrateCreator (c) {
+  function hydrateCreator(c) {
     return {
       id: c.id,
       source: c.source,
@@ -95,12 +99,12 @@ export function createDiscover ({
       name: c.name || c.handle || c.id,
       url: c.url,
       channelId: c.channelId || '',
-      avatar: c.avatarUrl ? registerThumb(c.avatarUrl) : (c.avatar || ''),
+      avatar: c.avatarUrl ? registerThumb(c.avatarUrl) : c.avatar || '',
       followedAt: Number(c.followedAt) || 0
     }
   }
 
-  function registerCreatorThumbs (list) {
+  function registerCreatorThumbs(list) {
     for (const c of list) {
       if (c.avatarUrl) registerThumb(c.avatarUrl)
     }
@@ -114,17 +118,18 @@ export function createDiscover ({
     onchange?.()
   }
 
-  function reloadFromVault () {
+  function reloadFromVault() {
     const merged = store.loadForVaultUnlock(creators)
     if (!merged) return false
-    const changed = merged.length !== creators.length || merged.some((c, i) => c.id !== creators[i]?.id)
+    const changed =
+      merged.length !== creators.length || merged.some((c, i) => c.id !== creators[i]?.id)
     creators = merged
     registerCreatorThumbs(creators)
     if (changed) onchange?.()
     return changed
   }
 
-  function clearForVaultLock () {
+  function clearForVaultLock() {
     store.flushBeforeLock(creators)
     creators = []
     feedCache.clear()
@@ -133,50 +138,23 @@ export function createDiscover ({
   }
   const requireFetch = () => {
     if (typeof fetchBytes !== 'function') {
-      throw Object.assign(new Error('Network fetch is not available on this device'), { status: 503 })
+      throw Object.assign(new Error('Network fetch is not available on this device'), {
+        status: 503
+      })
     }
     return fetchBytes
   }
 
-  async function ensureScClientId (forceRefresh = false) {
-    if (scClientId && !forceRefresh) return scClientId
-    const fetch = requireFetch()
-    const res = await fetch(soundcloudSiteBase, { timeoutMs: FETCH_TIMEOUT_MS, maxBytes: 4 * 1024 * 1024, headers: { accept: 'text/html' } })
-    if (res.status < 200 || res.status >= 300) throw Object.assign(new Error(`SoundCloud homepage answered ${res.status}`), { status: 502 })
-    const html = asText(res.body)
-    const inline = extractClientId(html)
-    if (inline) { scClientId = inline; return inline }
-    for (const src of extractScScripts(html, soundcloudSiteBase).slice(-8).reverse()) {
-      try {
-        const sRes = await fetch(src, { timeoutMs: FETCH_TIMEOUT_MS, maxBytes: 6 * 1024 * 1024 })
-        if (sRes.status !== 200) continue
-        const found = extractClientId(asText(sRes.body))
-        if (found) { scClientId = found; return found }
-      } catch {
-        continue
-      }
-    }
-    throw Object.assign(new Error('Could not find a SoundCloud client_id'), { status: 502 })
-  }
+  const { resolveSoundcloudCreator, fetchSoundcloudItems } = createSoundcloudDiscover({
+    requireFetch,
+    registerThumb,
+    soundcloudSiteBase,
+    soundcloudApiBase,
+    fetchTimeoutMs: FETCH_TIMEOUT_MS,
+    now
+  })
 
-  async function scApiGet (pathAndQuery) {
-    const fetch = requireFetch()
-    const base = soundcloudApiBase.replace(/\/+$/, '')
-    for (let attempt = 0; attempt < 2; attempt++) {
-      const cid = await ensureScClientId(attempt > 0)
-      const sep = pathAndQuery.includes('?') ? '&' : '?'
-      const url = `${base}${pathAndQuery}${sep}client_id=${encodeURIComponent(cid)}`
-      const res = await fetch(url, { timeoutMs: FETCH_TIMEOUT_MS, maxBytes: 2 * 1024 * 1024, headers: { accept: 'application/json' } })
-      if ((res.status === 401 || res.status === 403) && attempt === 0) { scClientId = null; continue }
-      if (res.status < 200 || res.status >= 300) throw Object.assign(new Error(`SoundCloud answered ${res.status}`), { status: 502 })
-      try { return JSON.parse(asText(res.body)) } catch {
-        throw Object.assign(new Error('SoundCloud returned invalid JSON'), { status: 502 })
-      }
-    }
-    throw Object.assign(new Error('SoundCloud authorization failed'), { status: 502 })
-  }
-
-  async function resolveYoutubeCreator (info, fallbackName) {
+  async function resolveYoutubeCreator(info, fallbackName) {
     const fetch = requireFetch()
     let channelId = info.channelId || ''
     let handle = info.handle || ''
@@ -188,24 +166,39 @@ export function createDiscover ({
     if (handleMatch) handle = handleMatch[1]
 
     if (!channelId) {
-      const target = info.url.startsWith('http') ? info.url : `${youtubeSiteBase.replace(/\/+$/, '')}/${handle}`
+      const target = info.url.startsWith('http')
+        ? info.url
+        : `${youtubeSiteBase.replace(/\/+$/, '')}/${handle}`
       const isWatch = /\/watch\b|youtu\.be\//i.test(target)
-      const res = await fetch(target, { timeoutMs: FETCH_TIMEOUT_MS, maxBytes: 4 * 1024 * 1024, headers: BROWSER_HEADERS })
-      if (res.status < 200 || res.status >= 300) throw Object.assign(new Error(`YouTube answered ${res.status}`), { status: 502 })
+      const res = await fetch(target, {
+        timeoutMs: FETCH_TIMEOUT_MS,
+        maxBytes: 4 * 1024 * 1024,
+        headers: BROWSER_HEADERS
+      })
+      if (res.status < 200 || res.status >= 300)
+        throw Object.assign(new Error(`YouTube answered ${res.status}`), { status: 502 })
       const html = asText(res.body)
       channelId = extractYoutubeChannelId(html, isWatch)
-      if (!channelId) throw Object.assign(new Error('Could not find a YouTube channel ID for that link'), { status: 400 })
+      if (!channelId)
+        throw Object.assign(new Error('Could not find a YouTube channel ID for that link'), {
+          status: 400
+        })
       if (!isWatch) {
         name = metaContent(html, 'og:title') || name
         avatarUrl = metaContent(html, 'og:image') || avatarUrl
       } else {
-        const authorMatch = /"videoDetails"\s*:\s*\{[^}]{0,1200}?"author"\s*:\s*"([^"]+)"/.exec(html)
+        const authorMatch = /"videoDetails"\s*:\s*\{[^}]{0,1200}?"author"\s*:\s*"([^"]+)"/.exec(
+          html
+        )
         if (authorMatch) name = authorMatch[1]
       }
     }
     if (!name) {
       try {
-        const res = await fetch(`${youtubeFeedBase}?channel_id=${encodeURIComponent(channelId)}`, { timeoutMs: FETCH_TIMEOUT_MS, maxBytes: 1024 * 1024 })
+        const res = await fetch(`${youtubeFeedBase}?channel_id=${encodeURIComponent(channelId)}`, {
+          timeoutMs: FETCH_TIMEOUT_MS,
+          maxBytes: 1024 * 1024
+        })
         if (res.status >= 200 && res.status < 300) {
           const parsed = parseYoutubeFeedXml(asText(res.body), null, null)
           if (parsed.feedTitle) name = parsed.feedTitle
@@ -226,54 +219,62 @@ export function createDiscover ({
     }
   }
 
-  async function resolveSoundcloudCreator (info, fallbackName) {
-    const resolved = await scApiGet(`/resolve?url=${encodeURIComponent(info.url)}`)
-    const user = resolved?.kind === 'user' ? resolved : resolved?.user
-    const uid = String(user?.id ?? '').trim()
-    if (!uid) throw Object.assign(new Error('Could not resolve a SoundCloud artist from that link'), { status: 400 })
-    const permalink = String(user?.permalink || '').trim()
-    const url = typeof user?.permalink_url === 'string' && /^https?:\/\//i.test(user.permalink_url)
-      ? user.permalink_url
-      : `${soundcloudSiteBase.replace(/\/+$/, '')}/${permalink || uid}`
-    return {
-      id: `soundcloud:${uid}`,
-      source: 'soundcloud',
-      handle: permalink ? `@${permalink}` : '',
-      name: String(user?.username || user?.full_name || fallbackName || uid).trim().slice(0, 120),
-      url,
-      channelId: uid,
-      avatarUrl: scArtwork(user?.avatar_url),
-      followedAt: now()
-    }
+  function resolveRumbleCreator(info, fallbackName) {
+    return resolveRumbleCreatorRecord({
+      info,
+      fallbackName,
+      siteOrigin: rumbleSiteOrigin,
+      ubitInfo,
+      fetchBytes,
+      headers: BROWSER_HEADERS,
+      now
+    })
   }
 
-  function resolveRumbleCreator (info, fallbackName) {
-    return resolveRumbleCreatorRecord({ info, fallbackName, siteOrigin: rumbleSiteOrigin, ubitInfo, fetchBytes, headers: BROWSER_HEADERS, now })
-  }
-
-  function listCreators () {
+  function listCreators() {
     return { creators: creators.map(hydrateCreator) }
   }
 
-  async function followCreator (payload = {}) {
+  async function followCreator(payload = {}) {
     const rawUrl = String(payload.url || payload.handle || '').trim()
-    const fallbackName = String(payload.name || '').trim().slice(0, 120)
+    const fallbackName = String(payload.name || '')
+      .trim()
+      .slice(0, 120)
     let record = buildDirectCreatorRecord(payload, now)
     if (!record) {
       const detected = detectSourceFromInput(rawUrl)
-      if (!detected) throw Object.assign(new Error('Paste a YouTube (@handle or link), Rumble, Odysee, PeerTube, or SoundCloud creator link'), { status: 400 })
-      if (detected.source === 'youtube') record = await resolveYoutubeCreator(detected, fallbackName)
-      else if (detected.source === 'soundcloud') record = await resolveSoundcloudCreator(detected, fallbackName)
-      else if (detected.source === 'odysee') record = { ...(await resolveOdyseeCreator(detected.url, requireFetch(), { apiBase: odyseeApiBase })), followedAt: now() }
-      else if (detected.source === 'peertube') record = { ...(await resolvePeertubeCreator(detected.url, requireFetch())), followedAt: now() }
+      if (!detected)
+        throw Object.assign(
+          new Error(
+            'Paste a YouTube (@handle or link), Rumble, Odysee, PeerTube, or SoundCloud creator link'
+          ),
+          { status: 400 }
+        )
+      if (detected.source === 'youtube')
+        record = await resolveYoutubeCreator(detected, fallbackName)
+      else if (detected.source === 'soundcloud')
+        record = await resolveSoundcloudCreator(detected, fallbackName)
+      else if (detected.source === 'odysee')
+        record = {
+          ...(await resolveOdyseeCreator(detected.url, requireFetch(), { apiBase: odyseeApiBase })),
+          followedAt: now()
+        }
+      else if (detected.source === 'peertube')
+        record = {
+          ...(await resolvePeertubeCreator(detected.url, requireFetch())),
+          followedAt: now()
+        }
       else record = await resolveRumbleCreator(detected, fallbackName)
     }
-    const idx = creators.findIndex(c => c.id === record.id)
+    const idx = creators.findIndex((c) => c.id === record.id)
     if (idx >= 0) {
       record.followedAt = creators[idx].followedAt || record.followedAt
       creators[idx] = record
     } else {
-      if (creators.length >= MAX_CREATORS) throw Object.assign(new Error(`You can follow at most ${MAX_CREATORS} creators`), { status: 400 })
+      if (creators.length >= MAX_CREATORS)
+        throw Object.assign(new Error(`You can follow at most ${MAX_CREATORS} creators`), {
+          status: 400
+        })
       creators.unshift(record)
     }
     feedCache.delete(record.id)
@@ -281,53 +282,16 @@ export function createDiscover ({
     return { creator: hydrateCreator(record), creators: listCreators().creators }
   }
 
-  function unfollowCreator (rawId) {
+  function unfollowCreator(rawId) {
     const id = decodeURIComponent(String(rawId || '')).trim()
     const before = creators.length
-    creators = creators.filter(c => c.id !== id)
+    creators = creators.filter((c) => c.id !== id)
     feedCache.delete(id)
     if (creators.length !== before) persist()
     return { removed: creators.length !== before, creators: listCreators().creators }
   }
 
-  async function fetchSoundcloudItems (creator) {
-    const data = await scApiGet(`/users/${encodeURIComponent(creator.channelId)}/tracks?limit=12`)
-    let list = []
-    if (Array.isArray(data?.collection)) list = data.collection
-    else if (Array.isArray(data)) list = data
-    const items = []
-    for (const e of list) {
-      const trackId = String(e?.id ?? '').trim()
-      const url = typeof e?.permalink_url === 'string' ? e.permalink_url : ''
-      if (!trackId || !/^https?:\/\//i.test(url)) continue
-      const title = String(e?.title || trackId).trim().slice(0, 300)
-      const artist = String(e?.user?.username || creator.name).trim().slice(0, 120)
-      const durMs = Number(e?.duration ?? e?.full_duration)
-      const pubMs = e?.created_at ? Date.parse(e.created_at) : NaN
-      const rawArt = scArtwork(e?.artwork_url || e?.user?.avatar_url)
-      items.push({
-        id: `soundcloud:${trackId}`,
-        source: 'soundcloud',
-        kind: 'audio',
-        itemId: trackId,
-        title,
-        creatorId: creator.id,
-        creatorName: artist,
-        creatorUrl: creator.url,
-        url,
-        thumbnail: rawArt ? registerThumb(rawArt) : '',
-        duration: Number.isFinite(durMs) && durMs > 0 ? Math.round(durMs / 1000) : null,
-        publishedAt: Number.isFinite(pubMs) ? pubMs : 0,
-        acquireId: acquireIdFor('soundcloud', url),
-        audioOnly: true,
-        music: { title, artist },
-        inLibrary: false
-      })
-    }
-    return items
-  }
-
-  async function fetchCreatorItems (creator) {
+  async function fetchCreatorItems(creator) {
     const fetch = requireFetch()
     if (creator.source === 'youtube') {
       return fetchYoutubeCreatorItems(creator, fetch, registerThumb, {
@@ -337,31 +301,56 @@ export function createDiscover ({
       })
     }
     if (creator.source === 'soundcloud') return fetchSoundcloudItems(creator)
-    if (creator.source === 'odysee') return fetchOdyseeChannelItems(creator, fetch, registerThumb, { apiBase: odyseeApiBase })
-    if (creator.source === 'peertube') return fetchPeertubeChannelItems(creator, fetch, registerThumb)
-    return fetchRumbleCreatorItems({ creator, ubitInfo, fetchBytes: fetch, registerThumb, timeoutMs: FETCH_TIMEOUT_MS, headers: BROWSER_HEADERS, siteOrigin: rumbleSiteOrigin })
+    if (creator.source === 'odysee')
+      return fetchOdyseeChannelItems(creator, fetch, registerThumb, { apiBase: odyseeApiBase })
+    if (creator.source === 'peertube')
+      return fetchPeertubeChannelItems(creator, fetch, registerThumb)
+    return fetchRumbleCreatorItems({
+      creator,
+      ubitInfo,
+      fetchBytes: fetch,
+      registerThumb,
+      timeoutMs: FETCH_TIMEOUT_MS,
+      headers: BROWSER_HEADERS,
+      siteOrigin: rumbleSiteOrigin
+    })
   }
 
-  async function feed ({ source = '', creator: creatorFilter = '', refresh = false, limit = 40 } = {}) {
-    const srcFilter = String(source || '').trim().toLowerCase()
+  async function feed({
+    source = '',
+    creator: creatorFilter = '',
+    refresh = false,
+    limit = 40
+  } = {}) {
+    const srcFilter = String(source || '')
+      .trim()
+      .toLowerCase()
     const cidFilter = String(creatorFilter || '').trim()
     const cap = Math.max(1, Math.min(100, Math.trunc(Number(limit)) || 40))
-    const selected = creators.filter(c => (!srcFilter || c.source === srcFilter) && (!cidFilter || c.id === cidFilter))
+    const selected = creators.filter(
+      (c) => (!srcFilter || c.source === srcFilter) && (!cidFilter || c.id === cidFilter)
+    )
     const errors = []
     const tNow = now()
-    const batches = await runPool(selected, 4, async c => {
+    const batches = await runPool(selected, 4, async (c) => {
       const cached = feedCache.get(c.id)
-      if (!refresh && cached && (tNow - cached.at) < FEED_TTL_MS) return cached.items
+      if (!refresh && cached && tNow - cached.at < FEED_TTL_MS) return cached.items
       try {
         const items = await fetchCreatorItems(c)
         feedCache.set(c.id, { at: tNow, items })
         return items
       } catch (err) {
-        errors.push({ creatorId: c.id, source: c.source, name: c.name, message: String(err?.message || err).slice(0, 200) })
+        errors.push({
+          creatorId: c.id,
+          source: c.source,
+          name: c.name,
+          message: String(err?.message || err).slice(0, 200)
+        })
         return cached ? cached.items : []
       }
     })
-    const entries = typeof getEntries === 'function' ? await Promise.resolve(getEntries()).catch(() => []) : []
+    const entries =
+      typeof getEntries === 'function' ? await Promise.resolve(getEntries()).catch(() => []) : []
     const inLib = buildLibraryMatcher(entries)
     const merged = []
     const seen = new Set()
@@ -372,125 +361,56 @@ export function createDiscover ({
         merged.push({ ...item, inLibrary: inLib(item) })
       }
     }
-    merged.sort((a, b) => (b.publishedAt - a.publishedAt) || a.title.localeCompare(b.title))
-    return { creators: creators.map(hydrateCreator), items: merged.slice(0, cap), errors, updatedAt: tNow }
+    merged.sort((a, b) => b.publishedAt - a.publishedAt || a.title.localeCompare(b.title))
+    return {
+      creators: creators.map(hydrateCreator),
+      items: merged.slice(0, cap),
+      errors,
+      updatedAt: tNow
+    }
   }
 
-  async function browse ({ query = '', sources = DISCOVER_SOURCES, limit = 12 } = {}) {
-    const q = String(query || '').trim().slice(0, 200)
-    if (!q) throw Object.assign(new Error('query is required'), { status: 400 })
-    const picked = (Array.isArray(sources) ? sources : DISCOVER_SOURCES)
-      .map(s => String(s || '').trim().toLowerCase())
-      .filter(s => DISCOVER_SOURCE_SET.has(s))
-    const activeSources = picked.length ? picked : DISCOVER_SOURCES
-    const cap = Math.max(1, Math.min(20, Math.trunc(Number(limit)) || 12))
-    const mirror = typeof getMirror === 'function' ? getMirror() : null
-    const useYtDirect = activeSources.includes('youtube') && typeof fetchBytes === 'function'
-    const useRumbleDirect = activeSources.includes('rumble') && typeof ubitInfo === 'function'
-    const mirrorSources = activeSources.filter(s => s === 'soundcloud' || (s === 'rumble' && !useRumbleDirect) || (s === 'youtube' && !useYtDirect))
-    if (mirrorSources.length && activeSources.length === mirrorSources.length && (!mirror || typeof mirror.searchSources !== 'function')) {
-      throw Object.assign(new Error('Source search is not available on this device'), { status: 503 })
-    }
-    const errors = []
-    const tasks = []
-    const directCreators = []
-    if (useYtDirect) {
-      tasks.push(searchYoutubeInnerTube(q, fetchBytes, registerThumb, { limit: cap, apiBase: youtubeSiteBase }).then(r => {
-        if (Array.isArray(r?.creators)) directCreators.push(...r.creators)
-        return Array.isArray(r?.items) ? r.items : []
-      }).catch(async err => {
-        if (mirror && typeof mirror.searchSources === 'function') {
-          const fb = await mirror.searchSources({ query: q, sources: ['youtube'], limit: cap }).catch(() => null)
-          if (Array.isArray(fb?.results) && fb.results.length) return fb.results
-        }
-        errors.push({ source: 'youtube', status: Number(err?.status) || 502, message: String(err?.message || err).slice(0, 200) })
-        return []
-      }))
-    }
-    if (useRumbleDirect) {
-      tasks.push(searchRumbleViaUbit({ query: q, siteOrigin: rumbleSiteOrigin, ubitInfo, registerThumb, limit: cap }).catch(async err => {
-        if (mirror && typeof mirror.searchSources === 'function') {
-          const fb = await mirror.searchSources({ query: q, sources: ['rumble'], limit: cap }).catch(() => null)
-          if (Array.isArray(fb?.results) && fb.results.length) return fb.results
-        }
-        errors.push({ source: 'rumble', status: Number(err?.status) || 502, message: String(err?.message || err).slice(0, 200) })
-        return []
-      }))
-      tasks.push(searchRumbleCreatorsViaUbit({ query: q, siteOrigin: rumbleSiteOrigin, ubitInfo, fetchBytes, registerThumb }).then(list => {
-        directCreators.push(...list); return []
-      }).catch(() => []))
-    }
-    if (mirrorSources.length && mirror && typeof mirror.searchSources === 'function') {
-      tasks.push(mirror.searchSources({ query: q, sources: mirrorSources, limit: cap }).then(r => {
-        if (Array.isArray(r?.errors)) {
-          errors.push(...r.errors.map(e => (e?.source === 'rumble' && /403/.test(String(e?.message || ''))) ? { ...e, message: RUMBLE_CHALLENGE_ERROR } : e))
-        }
-        return Array.isArray(r?.results) ? r.results.filter(row => DISCOVER_SOURCE_SET.has(row?.source) && row?.url) : []
-      }).catch(err => { errors.push({ source: 'mirror', message: String(err?.message || err).slice(0, 200) }); return [] }))
-    }
-    if (activeSources.includes('odysee') && typeof fetchBytes === 'function') {
-      tasks.push(searchOdysee(q, fetchBytes, registerThumb, { limit: cap, apiBase: odyseeApiBase }).catch(err => {
-        errors.push({ source: 'odysee', status: Number(err?.status) || 502, message: String(err?.message || err).slice(0, 200) }); return []
-      }))
-      tasks.push(searchOdyseeCreators(q, fetchBytes, registerThumb, { limit: 6, apiBase: odyseeApiBase }).then(list => {
-        directCreators.push(...list); return []
-      }).catch(() => []))
-    }
-    if (activeSources.includes('peertube') && typeof fetchBytes === 'function') {
-      tasks.push(searchPeertube(q, fetchBytes, registerThumb, { limit: cap }).catch(err => {
-        errors.push({ source: 'peertube', status: Number(err?.status) || 502, message: String(err?.message || err).slice(0, 200) }); return []
-      }))
-      tasks.push(searchPeertubeCreators(q, fetchBytes, registerThumb, { limit: 6 }).then(list => {
-        directCreators.push(...list); return []
-      }).catch(() => []))
-    }
-    const batches = await Promise.all(tasks)
-    const entries = typeof getEntries === 'function' ? await Promise.resolve(getEntries()).catch(() => []) : []
-    const inLib = buildLibraryMatcher(entries)
-    const items = []
-    const seenItems = new Set()
-    const creatorMap = new Map()
-    const seenCreatorNames = new Set()
-    const followedUrls = new Set(creators.map(c => c.url.toLowerCase()))
-    const followedNames = new Set(creators.map(c => `${c.source}:${normText(c.name)}`))
-    for (const ch of directCreators) {
-      const nameKey = `${ch.source}:${normText(ch.name)}`
-      const dedupKey = ch.channelId ? `${ch.source}:${String(ch.channelId).toLowerCase()}` : nameKey
-      if (!creatorMap.has(dedupKey)) {
-        seenCreatorNames.add(nameKey)
-        creatorMap.set(dedupKey, { ...ch, followed: followedUrls.has(ch.url.toLowerCase()) || followedNames.has(nameKey) })
-      }
-    }
-    for (const batch of batches) {
-      for (const row of batch) {
-        const item = row.itemId && row.acquireId ? { ...row, inLibrary: inLib(row) } : browseRowToItem(row, inLib, soundcloudSiteBase)
-        if (seenItems.has(item.id)) continue
-        seenItems.add(item.id)
-        items.push(item)
-        const cKey = `${item.source}:${normText(item.creatorName)}`
-        if (item.creatorUrl && !seenCreatorNames.has(cKey) && !['YouTube', 'Rumble', 'Odysee', 'PeerTube'].includes(item.creatorName)) {
-          seenCreatorNames.add(cKey)
-          creatorMap.set(cKey, {
-            id: item.creatorId, source: item.source, handle: '', name: item.creatorName, url: item.creatorUrl,
-            channelId: '', avatar: item.thumbnail, followedAt: 0,
-            followed: followedUrls.has(item.creatorUrl.toLowerCase()) || followedNames.has(cKey)
-          })
-        }
-      }
-    }
-    return { query: q, sources: activeSources, creators: [...creatorMap.values()].slice(0, 24), items, errors }
-  }
+  const browse = createDiscoverBrowse({
+    fetchBytes,
+    ubitInfo,
+    getMirror,
+    getEntries,
+    getCreators: () => creators,
+    registerThumb,
+    youtubeSiteBase,
+    soundcloudSiteBase,
+    rumbleSiteOrigin,
+    odyseeApiBase
+  })
 
-  async function thumb (token) {
+  async function thumb(token) {
     if (!THUMB_TOKEN.test(String(token || ''))) return null
     const cached = thumbCache.get(token)
     if (cached) return cached
     const url = thumbUrls.get(token)
     if (!url || typeof fetchBytes !== 'function') return null
     let res
-    try { res = await fetchBytes(url, { timeoutMs: 8000, maxBytes: THUMB_MAX_BYTES, headers: THUMB_HEADERS }) } catch { return null }
-    if (!res || res.status !== 200 || !res.body || res.body.byteLength === 0 || res.body.byteLength > THUMB_MAX_BYTES) return null
-    const rawType = String(res.headers?.['content-type'] || '').split(';')[0].trim().toLowerCase()
+    try {
+      res = await fetchBytes(url, {
+        timeoutMs: 8000,
+        maxBytes: THUMB_MAX_BYTES,
+        headers: THUMB_HEADERS
+      })
+    } catch {
+      return null
+    }
+    if (
+      !res ||
+      res.status !== 200 ||
+      !res.body ||
+      res.body.byteLength === 0 ||
+      res.body.byteLength > THUMB_MAX_BYTES
+    )
+      return null
+    const rawType = String(res.headers?.['content-type'] || '')
+      .split(';')[0]
+      .trim()
+      .toLowerCase()
     const normalized = rawType === 'image/jpg' ? 'image/jpeg' : rawType
     const mime = IMAGE_MIME.test(normalized) ? normalized : sniffImageMime(res.body)
     if (!mime) return null
@@ -501,17 +421,34 @@ export function createDiscover ({
   }
 
   const video = createDiscoverVideo({
-    fetchBytes: (...a) => requireFetch()(...a), ubitInfo, registerThumb,
+    fetchBytes: (...a) => requireFetch()(...a),
+    ubitInfo,
+    registerThumb,
     getEntries: () => (typeof getEntries === 'function' ? getEntries() : []),
-    getFollowedCreators: () => creators, fetchCreatorItems,
-    resolveYoutubeCreator, resolveRumbleCreator, resolveSoundcloudCreator,
-    youtubeApiBase: youtubeSiteBase, odyseeApiBase, rumbleSiteOrigin, allowPrivateUrls
+    getFollowedCreators: () => creators,
+    fetchCreatorItems,
+    resolveYoutubeCreator,
+    resolveRumbleCreator,
+    resolveSoundcloudCreator,
+    youtubeApiBase: youtubeSiteBase,
+    odyseeApiBase,
+    rumbleSiteOrigin,
+    allowPrivateUrls
   })
 
   return {
-    listCreators, followCreator, unfollowCreator, feed, browse, thumb,
-    reloadFromVault, clearForVaultLock,
-    watch: video.watch, channel: video.channel, serveStream: video.serveStream, serveSubtitle: video.serveSubtitle,
+    listCreators,
+    followCreator,
+    unfollowCreator,
+    feed,
+    browse,
+    thumb,
+    reloadFromVault,
+    clearForVaultLock,
+    watch: video.watch,
+    channel: video.channel,
+    serveStream: video.serveStream,
+    serveSubtitle: video.serveSubtitle,
     describeStreamToken: video.describeStreamToken
   }
 }

@@ -1,19 +1,23 @@
 import { isBootstrapNode } from './app-settings.js'
-import { normalizeDiscoverValue, planDiscoverCreators } from './account-discover.js'
+import {
+  normalizeDiscoverValue,
+  planDiscoverCreators,
+  planSoulseek,
+  planVisitedShelves
+} from './account-discover.js'
 import { formatAccessUri } from './mnemonic.js'
 import { HEX64, cleanText } from './protocol.js'
 
 const MAX_KEY_LEN = 512
 const MAX_QUEUE_KEYS = 500
-const MAX_VISITED_SHELVES = 30
-const isPlainObj = v => v !== null && typeof v === 'object' && !Array.isArray(v)
+const isPlainObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v)
 
-function clampNonNegInt (v, fallback = 0) {
+function clampNonNegInt(v, fallback = 0) {
   const n = Number(v)
   return Number.isFinite(n) && n >= 0 ? Math.floor(n) : fallback
 }
 
-function uniqueFiltered (arr, mapFn, keepFn) {
+function uniqueFiltered(arr, mapFn, keepFn) {
   if (!Array.isArray(arr)) return []
   const out = []
   const seen = new Set()
@@ -26,10 +30,16 @@ function uniqueFiltered (arr, mapFn, keepFn) {
   return out
 }
 
-const uniqueHex64List = arr => uniqueFiltered(arr, r => (typeof r === 'string' ? r.trim().toLowerCase() : ''), s => HEX64.test(s))
-const uniqueBootstrapList = arr => uniqueFiltered(arr, r => (typeof r === 'string' ? r.trim() : ''), isBootstrapNode)
+const uniqueHex64List = (arr) =>
+  uniqueFiltered(
+    arr,
+    (r) => (typeof r === 'string' ? r.trim().toLowerCase() : ''),
+    (s) => HEX64.test(s)
+  )
+const uniqueBootstrapList = (arr) =>
+  uniqueFiltered(arr, (r) => (typeof r === 'string' ? r.trim() : ''), isBootstrapNode)
 
-function arraysEqual (a, b) {
+function arraysEqual(a, b) {
   if (a.length !== b.length) return false
   for (let i = 0; i < a.length; i++) {
     if (a[i] !== b[i]) return false
@@ -37,19 +47,20 @@ function arraysEqual (a, b) {
   return true
 }
 
-export function normalizeTsMs (ts, fallbackMs = 0) {
+export function normalizeTsMs(ts, fallbackMs = 0) {
   const n = Number(ts)
   if (!Number.isFinite(n) || n <= 0) return fallbackMs
   if (n >= 1e9 && n < 1e11) return Math.floor(n * 1000)
   return Math.floor(n)
 }
 
-export function canonicalizeAccountKey (logicalKey) {
+export function canonicalizeAccountKey(logicalKey) {
   if (typeof logicalKey !== 'string') throw new Error('Account key must be a string')
   const trimmed = logicalKey.trim()
   if (!trimmed || trimmed.length > MAX_KEY_LEN) throw new Error('Invalid logical account key')
   const lower = trimmed.toLowerCase()
-  if (lower === 'music:state' || lower === 'soulseek:config' || lower === 'prefs:network') return lower
+  if (lower === 'music:state' || lower === 'soulseek:config' || lower === 'prefs:network')
+    return lower
   if (lower.startsWith('source:')) {
     const ch = lower.slice(7).trim()
     if (!HEX64.test(ch)) throw new Error('Account source key must be 64 hex characters')
@@ -90,7 +101,7 @@ export function canonicalizeAccountKey (logicalKey) {
   return trimmed
 }
 
-function normalizeMusicOrder (rawOrder, len) {
+function normalizeMusicOrder(rawOrder, len) {
   if (len <= 0) return []
   if (Array.isArray(rawOrder) && rawOrder.length === len) {
     const seen = new Set()
@@ -98,7 +109,10 @@ function normalizeMusicOrder (rawOrder, len) {
     let valid = true
     for (const raw of rawOrder) {
       const n = Number(raw)
-      if (!Number.isSafeInteger(n) || n < 0 || n >= len || seen.has(n)) { valid = false; break }
+      if (!Number.isSafeInteger(n) || n < 0 || n >= len || seen.has(n)) {
+        valid = false
+        break
+      }
       seen.add(n)
       out.push(n)
     }
@@ -107,7 +121,7 @@ function normalizeMusicOrder (rawOrder, len) {
   return Array.from({ length: len }, (_, i) => i)
 }
 
-function normalizeWatchValue (entryKey, obj, now) {
+function normalizeWatchValue(entryKey, obj, now) {
   const durationMs = clampNonNegInt(obj.durationMs, 0)
   const rawPos = clampNonNegInt(obj.positionMs ?? obj.posMs, 0)
   const positionMs = durationMs > 0 ? Math.min(rawPos, durationMs) : rawPos
@@ -115,10 +129,13 @@ function normalizeWatchValue (entryKey, obj, now) {
   return { key: entryKey, id, positionMs, durationMs, updatedAt: normalizeTsMs(obj.updatedAt, now) }
 }
 
-function normalizeMusicValue (obj, now) {
+function normalizeMusicValue(obj, now) {
   const trackKey = typeof obj.trackKey === 'string' ? obj.trackKey.trim() : ''
   let queueKeys = Array.isArray(obj.queueKeys)
-    ? obj.queueKeys.map(k => (typeof k === 'string' ? k.trim() : '')).filter(Boolean).slice(0, MAX_QUEUE_KEYS)
+    ? obj.queueKeys
+        .map((k) => (typeof k === 'string' ? k.trim() : ''))
+        .filter(Boolean)
+        .slice(0, MAX_QUEUE_KEYS)
     : []
   if (queueKeys.length === 0 && trackKey) queueKeys = [trackKey]
   const order = normalizeMusicOrder(obj.order, queueKeys.length)
@@ -141,42 +158,79 @@ function normalizeMusicValue (obj, now) {
   }
 }
 
-function normalizeSourceValue (channelHex, obj, now) {
-  const kind = obj.kind === 'channel' || obj.kind === 'tracker' || !obj.kind ? 'channel' : cleanText(obj.kind)
-  return { key: channelHex, kind, alias: cleanText(obj.alias || ''), addedAt: normalizeTsMs(obj.addedAt ?? obj.updatedAt, now) }
+function normalizeSourceValue(channelHex, obj, now) {
+  const kind =
+    obj.kind === 'channel' || obj.kind === 'tracker' || !obj.kind ? 'channel' : cleanText(obj.kind)
+  return {
+    key: channelHex,
+    kind,
+    alias: cleanText(obj.alias || ''),
+    addedAt: normalizeTsMs(obj.addedAt ?? obj.updatedAt, now)
+  }
 }
 
-function normalizeAccessValue (key, obj, now) {
+function normalizeAccessValue(key, obj, now) {
   const [channel, epStr] = key.slice(7).split(':')
   const epoch = Number(epStr)
-  const keyHex = String(obj.key || obj.epochKey || '').trim().toLowerCase()
+  const keyHex = String(obj.key || obj.epochKey || '')
+    .trim()
+    .toLowerCase()
   if (!HEX64.test(keyHex)) throw new Error('Subscriber access key must be 64 hex characters')
-  if (obj.channel !== undefined && String(obj.channel).trim().toLowerCase() !== channel) throw new Error('Access pass channel mismatch')
-  if (obj.epoch !== undefined && Number(obj.epoch) !== epoch) throw new Error('Access pass epoch mismatch')
-  return { channel, epoch, key: keyHex, passUri: formatAccessUri(channel, epoch, keyHex), updatedAt: normalizeTsMs(obj.updatedAt ?? obj.addedAt, now) }
+  if (obj.channel !== undefined && String(obj.channel).trim().toLowerCase() !== channel)
+    throw new Error('Access pass channel mismatch')
+  if (obj.epoch !== undefined && Number(obj.epoch) !== epoch)
+    throw new Error('Access pass epoch mismatch')
+  return {
+    channel,
+    epoch,
+    key: keyHex,
+    passUri: formatAccessUri(channel, epoch, keyHex),
+    updatedAt: normalizeTsMs(obj.updatedAt ?? obj.addedAt, now)
+  }
 }
 
-function normalizeSoulseekValue (obj, now) {
+function normalizeSoulseekValue(obj, now) {
   const username = cleanText(obj.username ?? obj.user ?? '').trim()
-  const password = typeof obj.password === 'string' && obj.password.length > 0 ? obj.password : undefined
+  const password =
+    typeof obj.password === 'string' && obj.password.length > 0 ? obj.password : undefined
   const server = typeof obj.server === 'string' ? obj.server.trim() : ''
   const sharePublicMusic = Boolean(obj.sharePublicMusic ?? obj.share)
-  return { username, ...(password !== undefined ? { password } : {}), server, sharePublicMusic, updatedAt: normalizeTsMs(obj.updatedAt, now) }
+  return {
+    username,
+    ...(password !== undefined ? { password } : {}),
+    server,
+    sharePublicMusic,
+    updatedAt: normalizeTsMs(obj.updatedAt, now)
+  }
 }
 
-function normalizeShelfValue (keyPeer, obj, now) {
+function normalizeShelfValue(keyPeer, obj, now) {
   const peer = cleanText(obj.peer || keyPeer).trim() || keyPeer
-  const out = { peer, label: cleanText(obj.label || peer), visitedAt: normalizeTsMs(obj.visitedAt ?? obj.updatedAt, now) }
-  if (obj.trackCount !== undefined && obj.trackCount !== null && Number.isFinite(Number(obj.trackCount)) && Number(obj.trackCount) >= 0) {
+  const out = {
+    peer,
+    label: cleanText(obj.label || peer),
+    visitedAt: normalizeTsMs(obj.visitedAt ?? obj.updatedAt, now)
+  }
+  if (
+    obj.trackCount !== undefined &&
+    obj.trackCount !== null &&
+    Number.isFinite(Number(obj.trackCount)) &&
+    Number(obj.trackCount) >= 0
+  ) {
     out.trackCount = Math.floor(Number(obj.trackCount))
   }
-  if (obj.folderCount !== undefined && obj.folderCount !== null && Number.isFinite(Number(obj.folderCount)) && Number(obj.folderCount) >= 0) {
+  if (
+    obj.folderCount !== undefined &&
+    obj.folderCount !== null &&
+    Number.isFinite(Number(obj.folderCount)) &&
+    Number(obj.folderCount) >= 0
+  ) {
     out.folderCount = Math.floor(Number(obj.folderCount))
   }
   return out
 }
 
-function normalizeNetworkPrefsValue (obj, now) {
+function normalizeNetworkPrefsValue(obj, now) {
   return {
     privateRouting: Boolean(obj.privateRouting),
     relayThrough: uniqueHex64List(obj.relayThrough),
@@ -185,51 +239,82 @@ function normalizeNetworkPrefsValue (obj, now) {
   }
 }
 
-function normalizeDeviceValue (writerHex, obj, now) {
-  const acc = typeof obj.accountWriterKey === 'string' ? obj.accountWriterKey.trim().toLowerCase() : ''
-  return { key: writerHex, name: cleanText(obj.name || ''), ...(HEX64.test(acc) ? { accountWriterKey: acc } : {}), updatedAt: normalizeTsMs(obj.updatedAt, now) }
+function normalizeDeviceValue(writerHex, obj, now) {
+  const acc =
+    typeof obj.accountWriterKey === 'string' ? obj.accountWriterKey.trim().toLowerCase() : ''
+  return {
+    key: writerHex,
+    name: cleanText(obj.name || ''),
+    ...(HEX64.test(acc) ? { accountWriterKey: acc } : {}),
+    updatedAt: normalizeTsMs(obj.updatedAt, now)
+  }
 }
 
-export function canonicalizeAccountWrite (logicalKey, value, nowMs = Date.now()) {
+export function canonicalizeAccountWrite(logicalKey, value, nowMs = Date.now()) {
   const key = canonicalizeAccountKey(logicalKey)
   const now = normalizeTsMs(nowMs, Date.now())
   const obj = isPlainObj(value) ? value : {}
   if (key.startsWith('watch:')) return { key, value: normalizeWatchValue(key.slice(6), obj, now) }
   if (key === 'music:state') return { key, value: normalizeMusicValue(obj, now) }
   if (key.startsWith('source:')) return { key, value: normalizeSourceValue(key.slice(7), obj, now) }
-  if (key.startsWith('discover:')) return { key, value: normalizeDiscoverValue(key, obj, now, normalizeTsMs) }
+  if (key.startsWith('discover:'))
+    return { key, value: normalizeDiscoverValue(key, obj, now, normalizeTsMs) }
   if (key.startsWith('access:')) return { key, value: normalizeAccessValue(key, obj, now) }
   if (key === 'soulseek:config') return { key, value: normalizeSoulseekValue(obj, now) }
   if (key.startsWith('shelf:')) return { key, value: normalizeShelfValue(key.slice(6), obj, now) }
   if (key.startsWith('device:')) return { key, value: normalizeDeviceValue(key.slice(7), obj, now) }
   if (key === 'prefs:network') return { key, value: normalizeNetworkPrefsValue(obj, now) }
-  if (isPlainObj(value)) return { key, value: { ...value, updatedAt: normalizeTsMs(value.updatedAt, now) } }
+  if (isPlainObj(value))
+    return { key, value: { ...value, updatedAt: normalizeTsMs(value.updatedAt, now) } }
   return { key, value }
 }
 
-function normalizeTombstones (tombstones) {
+function normalizeTombstones(tombstones) {
   const out = {}
   if (!tombstones) return out
   const entries = tombstones instanceof Map ? tombstones.entries() : Object.entries(tombstones)
   for (const [rawKey, t] of entries) {
     let key
-    try { key = canonicalizeAccountKey(rawKey) } catch { continue }
-    out[key] = { rev: Number(t?.rev) || 0, ts: normalizeTsMs(t?.ts, 0), writer: typeof t?.writer === 'string' ? t.writer : '' }
+    try {
+      key = canonicalizeAccountKey(rawKey)
+    } catch {
+      continue
+    }
+    out[key] = {
+      rev: Number(t?.rev) || 0,
+      ts: normalizeTsMs(t?.ts, 0),
+      writer: typeof t?.writer === 'string' ? t.writer : ''
+    }
   }
   return out
 }
 
-export function groupAccountRecords (decrypted, tombstones = null) {
+export function groupAccountRecords(decrypted, tombstones = null) {
   const out = {
-    sources: [], metaSources: [], watchHistory: {}, musicState: null, discoverCreators: [],
-    accessKeys: {}, soulseek: null, visitedShelves: [], networkPrefs: null, externalConfig: null,
-    albumArt: {}, devices: {}, tombstones: normalizeTombstones(tombstones), raw: {}
+    sources: [],
+    metaSources: [],
+    watchHistory: {},
+    musicState: null,
+    discoverCreators: [],
+    accessKeys: {},
+    soulseek: null,
+    visitedShelves: [],
+    networkPrefs: null,
+    externalConfig: null,
+    albumArt: {},
+    devices: {},
+    tombstones: normalizeTombstones(tombstones),
+    raw: {}
   }
   const entries = decrypted instanceof Map ? decrypted.entries() : Object.entries(decrypted || {})
 
   for (const [rawKey, item] of entries) {
     let canon
-    try { canon = canonicalizeAccountWrite(rawKey, item?.value, item?.ts || 0) } catch { continue }
+    try {
+      canon = canonicalizeAccountWrite(rawKey, item?.value, item?.ts || 0)
+    } catch {
+      continue
+    }
     const { key, value } = canon
     out.raw[key] = { ...item, value }
     if (key.startsWith('source:')) out.sources.push(value)
@@ -248,18 +333,31 @@ export function groupAccountRecords (decrypted, tombstones = null) {
   return out
 }
 
-function planSources (local, remote, tombstones) {
-  const own = String(local.ownChannel || '').trim().toLowerCase()
-  const trk = String(local.trackerKey || '').trim().toLowerCase()
-  const skip = k => !HEX64.test(k) || k === own || k === trk
+function planSources(local, remote, tombstones) {
+  const own = String(local.ownChannel || '')
+    .trim()
+    .toLowerCase()
+  const trk = String(local.trackerKey || '')
+    .trim()
+    .toLowerCase()
+  const skip = (k) => !HEX64.test(k) || k === own || k === trk
   const localMap = new Map()
   for (const src of Array.isArray(local.sources) ? local.sources : []) {
-    const k = String(src?.key || '').trim().toLowerCase()
-    if (!skip(k)) localMap.set(k, { key: k, kind: cleanText(src.kind || 'channel') || 'channel', alias: cleanText(src.alias || '') })
+    const k = String(src?.key || '')
+      .trim()
+      .toLowerCase()
+    if (!skip(k))
+      localMap.set(k, {
+        key: k,
+        kind: cleanText(src.kind || 'channel') || 'channel',
+        alias: cleanText(src.alias || '')
+      })
   }
   const remoteMap = new Map()
   for (const src of Array.isArray(remote.sources) ? remote.sources : []) {
-    const k = String(src?.key || '').trim().toLowerCase()
+    const k = String(src?.key || '')
+      .trim()
+      .toLowerCase()
     if (!skip(k)) remoteMap.set(k, normalizeSourceValue(k, isPlainObj(src) ? src : {}, 0))
   }
   const add = []
@@ -279,10 +377,10 @@ function planSources (local, remote, tombstones) {
   return { add, updateAlias, remove }
 }
 
-function collectLocalWatchMap (rawWatch) {
+function collectLocalWatchMap(rawWatch) {
   const localMap = new Map()
   const items = Array.isArray(rawWatch)
-    ? rawWatch.map(v => [String(v?.entryKey || v?.key || v?.id || '').trim(), v])
+    ? rawWatch.map((v) => [String(v?.entryKey || v?.key || v?.id || '').trim(), v])
     : Object.entries(isPlainObj(rawWatch) ? rawWatch : {})
   for (const [mapKey, item] of items) {
     const entryKey = String(item?.entryKey || item?.key || mapKey || '').trim()
@@ -291,12 +389,15 @@ function collectLocalWatchMap (rawWatch) {
   return localMap
 }
 
-function planWatchHistory (local, remote, tombstones) {
+function planWatchHistory(local, remote, tombstones) {
   const localMap = collectLocalWatchMap(local.watchHistory)
   const remoteMap = new Map()
-  for (const [rawKey, rawVal] of Object.entries(isPlainObj(remote.watchHistory) ? remote.watchHistory : {})) {
+  for (const [rawKey, rawVal] of Object.entries(
+    isPlainObj(remote.watchHistory) ? remote.watchHistory : {}
+  )) {
     const entryKey = String(rawVal?.key || rawKey || '').trim()
-    if (entryKey) remoteMap.set(entryKey, normalizeWatchValue(entryKey, isPlainObj(rawVal) ? rawVal : {}, 0))
+    if (entryKey)
+      remoteMap.set(entryKey, normalizeWatchValue(entryKey, isPlainObj(rawVal) ? rawVal : {}, 0))
   }
   const put = []
   const remove = []
@@ -317,7 +418,7 @@ function planWatchHistory (local, remote, tombstones) {
   return { put, remove }
 }
 
-function planMusicState (local, remote, tombstones) {
+function planMusicState(local, remote, tombstones) {
   if (!remote.musicState) return { apply: null, deferred: false }
   const rem = normalizeMusicValue(isPlainObj(remote.musicState) ? remote.musicState : {}, 0)
   const tomb = tombstones['music:state']
@@ -328,18 +429,29 @@ function planMusicState (local, remote, tombstones) {
   return { apply: rem, deferred: false }
 }
 
-function planAccessKeys (local, remote, tombstones) {
+function planAccessKeys(local, remote, tombstones) {
   const applied = new Set()
   for (const id of Array.isArray(local.appliedAccessKeyIds) ? local.appliedAccessKeyIds : []) {
-    const clean = String(id || '').trim().toLowerCase()
+    const clean = String(id || '')
+      .trim()
+      .toLowerCase()
     if (clean) applied.add(clean)
   }
   const add = []
   const remoteIds = new Set()
-  for (const [rawId, rawVal] of Object.entries(isPlainObj(remote.accessKeys) ? remote.accessKeys : {})) {
-    const candKey = rawVal?.channel && rawVal?.epoch ? `access:${rawVal.channel}:${rawVal.epoch}` : `access:${rawId}`
+  for (const [rawId, rawVal] of Object.entries(
+    isPlainObj(remote.accessKeys) ? remote.accessKeys : {}
+  )) {
+    const candKey =
+      rawVal?.channel && rawVal?.epoch
+        ? `access:${rawVal.channel}:${rawVal.epoch}`
+        : `access:${rawId}`
     let val
-    try { val = canonicalizeAccountWrite(candKey, rawVal, 0).value } catch { continue }
+    try {
+      val = canonicalizeAccountWrite(candKey, rawVal, 0).value
+    } catch {
+      continue
+    }
     const id = `${val.channel}:${val.epoch}`
     remoteIds.add(id)
     if (!applied.has(id)) add.push({ id, ...val })
@@ -355,98 +467,26 @@ function planAccessKeys (local, remote, tombstones) {
   return { add, remove }
 }
 
-function planSoulseek (local, remote, tombstones) {
-  if (!remote.soulseek) return { apply: null }
-  const rem = normalizeSoulseekValue(isPlainObj(remote.soulseek) ? remote.soulseek : {}, 0)
-  if (!rem.username) return { apply: null }
-  const tomb = tombstones['soulseek:config']
-  if (tomb && tomb.ts > rem.updatedAt) return { apply: null }
-  const loc = isPlainObj(local.soulseek) ? local.soulseek : {}
-  const locUpdated = normalizeTsMs(loc.updatedAt, 0)
-  if (locUpdated > 0 && rem.updatedAt > 0 && rem.updatedAt < locUpdated) return { apply: null }
-  const locUser = cleanText(loc.username ?? loc.user ?? '').trim()
-  const locServer = typeof loc.server === 'string' ? loc.server.trim() : ''
-  const locShare = Boolean(loc.sharePublicMusic ?? loc.share)
-  const locPass = typeof loc.password === 'string' ? loc.password : ''
-  const locPassSet = Boolean(loc.passwordSet || locPass.length > 0)
-  const merged = { ...rem, ...(!rem.password && locPass ? { password: locPass } : {}) }
-  const passChanged = Boolean(rem.password && (!locPassSet || (locPass && rem.password !== locPass)))
-  if (merged.username === locUser && merged.server === locServer && merged.sharePublicMusic === locShare && !passChanged) {
-    return { apply: null }
-  }
-  return { apply: merged }
-}
-
-function shelvesEqual (a, b) {
-  if (a.length !== b.length) return false
-  for (let i = 0; i < a.length; i++) {
-    if (a[i].peer !== b[i].peer || a[i].label !== b[i].label || a[i].visitedAt !== b[i].visitedAt) return false
-    if (a[i].trackCount !== b[i].trackCount || a[i].folderCount !== b[i].folderCount) return false
-  }
-  return true
-}
-
-function mergeShelfEntry (cur, item) {
-  if (!cur) return item
-  if (item.visitedAt > cur.visitedAt) {
-    return {
-      ...item,
-      ...(item.trackCount === undefined && cur.trackCount !== undefined ? { trackCount: cur.trackCount } : {}),
-      ...(item.folderCount === undefined && cur.folderCount !== undefined ? { folderCount: cur.folderCount } : {})
-    }
-  }
-  if (item.visitedAt === cur.visitedAt) {
-    return {
-      ...cur,
-      ...(cur.trackCount === undefined && item.trackCount !== undefined ? { trackCount: item.trackCount } : {}),
-      ...(cur.folderCount === undefined && item.folderCount !== undefined ? { folderCount: item.folderCount } : {})
-    }
-  }
-  return cur
-}
-
-function planVisitedShelves (local, remote, tombstones) {
-  const tombPeers = new Map()
-  for (const [k, t] of Object.entries(tombstones)) {
-    if (k.startsWith('shelf:')) tombPeers.set(k.slice(6).trim().toLowerCase(), t)
-  }
-  const localNorm = []
-  const merged = new Map()
-  for (const raw of Array.isArray(local.visitedShelves) ? local.visitedShelves : []) {
-    const peer = cleanText(raw?.peer || '').trim()
-    if (!peer) continue
-    const item = normalizeShelfValue(peer, isPlainObj(raw) ? raw : {}, 0)
-    localNorm.push(item)
-    const tomb = tombPeers.get(peer.toLowerCase())
-    if (!tomb || (item.visitedAt > 0 && tomb.ts > 0 && item.visitedAt > tomb.ts)) merged.set(peer.toLowerCase(), item)
-  }
-  localNorm.sort((a, b) => (b.visitedAt - a.visitedAt) || a.peer.localeCompare(b.peer))
-  for (const raw of Array.isArray(remote.visitedShelves) ? remote.visitedShelves : []) {
-    const peer = cleanText(raw?.peer || '').trim()
-    if (!peer) continue
-    const item = normalizeShelfValue(peer, isPlainObj(raw) ? raw : {}, 0)
-    const k = peer.toLowerCase()
-    merged.set(k, mergeShelfEntry(merged.get(k), item))
-  }
-  const list = [...merged.values()].sort((a, b) => (b.visitedAt - a.visitedAt) || a.peer.localeCompare(b.peer)).slice(0, MAX_VISITED_SHELVES)
-  return { list, changed: !shelvesEqual(localNorm.slice(0, MAX_VISITED_SHELVES), list) }
-}
-
-function planNetworkPrefs (local, remote, tombstones) {
+function planNetworkPrefs(local, remote, tombstones) {
   if (!remote.networkPrefs) return { apply: null, restartNeeded: false }
-  const rem = normalizeNetworkPrefsValue(isPlainObj(remote.networkPrefs) ? remote.networkPrefs : {}, 0)
+  const rem = normalizeNetworkPrefsValue(
+    isPlainObj(remote.networkPrefs) ? remote.networkPrefs : {},
+    0
+  )
   const tomb = tombstones['prefs:network']
   if (tomb && tomb.ts > rem.updatedAt) return { apply: null, restartNeeded: false }
   const loc = isPlainObj(local.networkPrefs) ? local.networkPrefs : {}
   const locUpdated = normalizeTsMs(loc.updatedAt, 0)
-  if (locUpdated > 0 && rem.updatedAt > 0 && rem.updatedAt < locUpdated) return { apply: null, restartNeeded: false }
-  const same = rem.privateRouting === Boolean(loc.privateRouting) &&
+  if (locUpdated > 0 && rem.updatedAt > 0 && rem.updatedAt < locUpdated)
+    return { apply: null, restartNeeded: false }
+  const same =
+    rem.privateRouting === Boolean(loc.privateRouting) &&
     arraysEqual(rem.relayThrough, uniqueHex64List(loc.relayThrough)) &&
     arraysEqual(rem.bootstrap, uniqueBootstrapList(loc.bootstrap))
   return same ? { apply: null, restartNeeded: false } : { apply: rem, restartNeeded: true }
 }
 
-export function accountMergePlan (localSnapshot = {}, remoteState = {}) {
+export function accountMergePlan(localSnapshot = {}, remoteState = {}) {
   const local = isPlainObj(localSnapshot) ? localSnapshot : {}
   const remote = isPlainObj(remoteState) ? remoteState : {}
   const tombstones = normalizeTombstones(remote.tombstones)
@@ -457,8 +497,8 @@ export function accountMergePlan (localSnapshot = {}, remoteState = {}) {
     musicState: planMusicState(local, remote, tombstones),
     discoverCreators: planDiscoverCreators(local, remote, tombstones, normalizeTsMs),
     accessKeys: planAccessKeys(local, remote, tombstones),
-    soulseek: planSoulseek(local, remote, tombstones),
-    visitedShelves: planVisitedShelves(local, remote, tombstones),
+    soulseek: planSoulseek(local, remote, tombstones, normalizeSoulseekValue, normalizeTsMs),
+    visitedShelves: planVisitedShelves(local, remote, tombstones, normalizeShelfValue),
     networkPrefs: planNetworkPrefs(local, remote, tombstones),
     externalConfig: isPlainObj(remote.externalConfig) ? remote.externalConfig : null,
     albumArt: isPlainObj(remote.albumArt) ? remote.albumArt : {}

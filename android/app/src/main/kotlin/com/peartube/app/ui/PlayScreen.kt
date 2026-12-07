@@ -999,6 +999,8 @@ fun VideoSessionHost(
                                         fontSize = 12.sp,
                                         fontWeight = FontWeight.SemiBold,
                                         maxLines = 1,
+                                        softWrap = false,
+                                        overflow = TextOverflow.Ellipsis,
                                     )
                                 }
                             }
@@ -1009,12 +1011,13 @@ fun VideoSessionHost(
                             val saveLabel = when {
                                 externalSession.saved -> "Saved"
                                 externalSaveBusy -> "Saving…"
-                                !isDiscoverVideo && externalSession.homeRelayConfigured && !isLocalTorrent -> if (landscape) "Save to Home Relay" else "Save to Relay"
+                                !landscape -> "Save"
+                                !isDiscoverVideo && externalSession.homeRelayConfigured && !isLocalTorrent -> "Save to Home Relay"
                                 else -> "Save to PearTube"
                             }
                             Row(
                                 modifier = Modifier
-                                    .padding(horizontal = 6.dp)
+                                    .padding(horizontal = 4.dp)
                                     .clip(PillShape)
                                     .background(if (externalSession.saved) Accent.copy(alpha = 0.24f) else FloatingDockBg)
                                     .border(
@@ -1026,7 +1029,7 @@ fun VideoSessionHost(
                                         show()
                                         model.saveActiveExternalStream()
                                     }
-                                    .padding(horizontal = 11.dp, vertical = 6.dp),
+                                    .padding(horizontal = 10.dp, vertical = 6.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(5.dp),
                             ) {
@@ -1050,6 +1053,8 @@ fun VideoSessionHost(
                                     fontSize = 12.sp,
                                     fontWeight = FontWeight.SemiBold,
                                     maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
                             }
                         }
@@ -1094,8 +1099,13 @@ fun VideoSessionHost(
                         val renderActionPills: @Composable () -> Unit = {
                             if (normalizedChapters.size >= 2) {
                                 val chIdx = shownChapterIndex(normalizedChapters, shown)
+                                val chaptersLabel = if (landscape) {
+                                    "Chapters · ${chIdx + 1} of ${normalizedChapters.size}"
+                                } else {
+                                    "Ch. ${chIdx + 1}/${normalizedChapters.size}"
+                                }
                                 Text(
-                                    "Chapters · ${chIdx + 1} of ${normalizedChapters.size}",
+                                    chaptersLabel,
                                     color = Color.White,
                                     fontSize = 12.sp,
                                     fontWeight = FontWeight.SemiBold,
@@ -1106,7 +1116,7 @@ fun VideoSessionHost(
                                         .background(FloatingDockBg)
                                         .border(0.75.dp, FloatingDockBorder, PillShape)
                                         .clickable { infoOpen = true }
-                                        .padding(horizontal = 11.dp, vertical = 6.dp),
+                                        .padding(horizontal = 10.dp, vertical = 6.dp),
                                 )
                             }
                             if (videoQueue.hasNext) {
@@ -1126,10 +1136,10 @@ fun VideoSessionHost(
                                 }
                             }
                             if (videoQueue.items.size > 1) {
-                                val upNextLabel = if (videoQueue.upNextCount > 0) {
-                                    "Up Next · ${videoQueue.upNextCount}"
-                                } else {
-                                    "Up Next"
+                                val upNextLabel = when {
+                                    videoQueue.upNextCount > 0 && !landscape -> "Queue · ${videoQueue.upNextCount}"
+                                    videoQueue.upNextCount > 0 -> "Up Next · ${videoQueue.upNextCount}"
+                                    else -> "Up Next"
                                 }
                                 Row(
                                     modifier = Modifier
@@ -1405,21 +1415,21 @@ fun VideoSessionHost(
                                 manualRetry = true,
                             )
                         },
-                        modifier = Modifier.weight(1f).height(38.dp),
+                        modifier = Modifier.weight(1f).heightIn(min = 40.dp),
                     )
                     if (activeExternal != null && activeExternal?.discoverUrl.isNullOrBlank()) {
                         HeroGlassButton(
                             text = "Sources",
                             shape = PillShape,
                             onClick = { model.openSourcesForActiveExternal() },
-                            modifier = Modifier.height(38.dp),
+                            modifier = Modifier.heightIn(min = 40.dp),
                         )
                     }
                     HeroGlassButton(
                         text = "Close",
                         shape = PillShape,
                         onClick = ::leave,
-                        modifier = Modifier.height(38.dp),
+                        modifier = Modifier.heightIn(min = 40.dp),
                     )
                 }
             }
@@ -1616,13 +1626,13 @@ private fun UpNextBanner(
                 icon = PlayIcon,
                 shape = PillShape,
                 onClick = onPlayNow,
-                modifier = Modifier.weight(1f).height(40.dp),
+                modifier = Modifier.weight(1f).heightIn(min = 42.dp),
             )
             HeroGlassButton(
                 text = "Cancel",
                 shape = PillShape,
                 onClick = onCancel,
-                modifier = Modifier.height(40.dp),
+                modifier = Modifier.heightIn(min = 42.dp),
             )
         }
     }

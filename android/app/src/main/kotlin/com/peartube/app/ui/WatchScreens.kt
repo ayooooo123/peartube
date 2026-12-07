@@ -2993,7 +2993,7 @@ fun TitleDetailScreen(
                                             label = tile.title,
                                         )
                                     },
-                                    modifier = Modifier.weight(1f).height(42.dp),
+                                    modifier = Modifier.weight(1f).heightIn(min = 42.dp),
                                 )
                             } else if (!primaryEntry.locked) {
                                 HeroGlassButton(
@@ -3001,7 +3001,7 @@ fun TitleDetailScreen(
                                     icon = QueueMusicIcon,
                                     shape = PillShape,
                                     onClick = { model.enqueueVideo(primaryQueueItem) },
-                                    modifier = Modifier.weight(1f).height(42.dp),
+                                    modifier = Modifier.weight(1f).heightIn(min = 42.dp),
                                 )
                             }
                             if (supportsExternalSources) {
@@ -3016,7 +3016,7 @@ fun TitleDetailScreen(
                                             fallbackImdb = effectiveImdb,
                                         )
                                     },
-                                    modifier = Modifier.weight(1f).height(42.dp),
+                                    modifier = Modifier.weight(1f).heightIn(min = 42.dp),
                                 )
                             }
                         }

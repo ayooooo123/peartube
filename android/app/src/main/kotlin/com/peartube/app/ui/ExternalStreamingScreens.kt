@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -952,7 +953,7 @@ fun ExternalStreamingSettingsSection(
                         icon = AddIcon,
                         shape = PillShape,
                         onClick = { activeTray = StreamingTrayState.PickDebrid },
-                        modifier = Modifier.fillMaxWidth().height(42.dp),
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp),
                     )
                 }
             } else {
@@ -1039,21 +1040,21 @@ fun ExternalStreamingSettingsSection(
                     Row(
                         modifier = Modifier
                             .weight(1f)
-                            .height(44.dp)
+                            .heightIn(min = 44.dp)
                             .clip(PillShape)
                             .background(CardBg)
                             .opticalFrame(PillShape)
                             .tactilePress { activeTray = StreamingTrayState.PickIndexer }
-                            .padding(horizontal = 14.dp),
+                            .padding(horizontal = 12.dp, vertical = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
                     ) {
                         Icon(AddIcon, null, tint = Ink, modifier = Modifier.size(16.dp))
-                        Text("Add Indexer", color = Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                        Text("Add Indexer", color = Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                     }
                     Row(
                         modifier = Modifier
-                            .height(44.dp)
+                            .heightIn(min = 44.dp)
                             .clip(PillShape)
                             .background(CardBg)
                             .opticalFrame(PillShape)
@@ -1070,12 +1071,12 @@ fun ExternalStreamingSettingsSection(
                                     saveIndexerList(current.indexers + nextItem, msg = "Enabled Nyaa indexer.")
                                 }
                             }
-                            .padding(horizontal = 14.dp),
+                            .padding(horizontal = 12.dp, vertical = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         Box(Modifier.size(6.dp).clip(CircleShape).background(Accent))
-                        Text("Nyaa · 1-Tap", color = Ink, fontSize = 12.5.sp, fontWeight = FontWeight.Medium)
+                        Text("Nyaa · 1-Tap", color = Ink, fontSize = 12.5.sp, fontWeight = FontWeight.Medium, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                     }
                 }
             } else {

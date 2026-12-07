@@ -4383,43 +4383,39 @@ fun SearchScreen(
                     }
 
                     item(key = "empty-quick-jumps") {
-                        LazyRow(
-                            modifier = Modifier.fillMaxWidth(),
-                            contentPadding = PaddingValues(horizontal = 20.dp),
+                        FlowRow(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 20.dp),
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            item(key = "jump-cinema") {
-                                SearchQuickJumpChip(
-                                    label = "Browse Movies & TV",
-                                    icon = WatchIcon,
-                                    onClick = {
-                                        focusManager.clearFocus()
-                                        model.setDiscoverTab(DiscoverTab.Cinema)
-                                        model.selectRoom(Room.Discover)
-                                    },
-                                )
-                            }
-                            item(key = "jump-music") {
-                                SearchQuickJumpChip(
-                                    label = "Browse Music",
-                                    icon = ListenIcon,
-                                    onClick = {
-                                        focusManager.clearFocus()
-                                        model.setDiscoverTab(DiscoverTab.Music)
-                                        model.selectRoom(Room.Discover)
-                                    },
-                                )
-                            }
-                            item(key = "jump-link-qr") {
-                                SearchQuickJumpChip(
-                                    label = "Paste link or scan QR",
-                                    icon = QrCodeScannerIcon,
-                                    onClick = {
-                                        focusManager.clearFocus()
-                                        model.openAddSheet()
-                                    },
-                                )
-                            }
+                            SearchQuickJumpChip(
+                                label = "Browse Movies & TV",
+                                icon = WatchIcon,
+                                onClick = {
+                                    focusManager.clearFocus()
+                                    model.setDiscoverTab(DiscoverTab.Cinema)
+                                    model.selectRoom(Room.Discover)
+                                },
+                            )
+                            SearchQuickJumpChip(
+                                label = "Browse Music",
+                                icon = ListenIcon,
+                                onClick = {
+                                    focusManager.clearFocus()
+                                    model.setDiscoverTab(DiscoverTab.Music)
+                                    model.selectRoom(Room.Discover)
+                                },
+                            )
+                            SearchQuickJumpChip(
+                                label = "Paste link or scan QR",
+                                icon = QrCodeScannerIcon,
+                                onClick = {
+                                    focusManager.clearFocus()
+                                    model.openAddSheet()
+                                },
+                            )
                         }
                     }
 

@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -37,6 +38,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -275,14 +277,14 @@ fun PrimaryBrandButton(
             disabledContainerColor = CardElevated,
             disabledContentColor = Dim,
         ),
-        contentPadding = PaddingValues(horizontal = 18.dp, vertical = 11.dp),
-        modifier = modifier,
+        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 4.dp),
+        modifier = Modifier.defaultMinSize(minHeight = 44.dp).then(modifier),
     ) {
         if (icon != null) {
             Icon(icon, null, modifier = Modifier.size(18.dp))
             Spacer(Modifier.width(6.dp))
         }
-        Text(text, fontWeight = FontWeight.SemiBold, fontSize = 14.sp, maxLines = 1)
+        Text(text, fontWeight = FontWeight.SemiBold, fontSize = 14.sp, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
     }
 }
 
@@ -306,14 +308,14 @@ fun HeroPrimaryButton(
             disabledContainerColor = Pearl.copy(alpha = 0.25f),
             disabledContentColor = Pearl.copy(alpha = 0.6f),
         ),
-        contentPadding = PaddingValues(horizontal = 20.dp, vertical = 11.dp),
-        modifier = modifier,
+        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 4.dp),
+        modifier = Modifier.defaultMinSize(minHeight = 44.dp).then(modifier),
     ) {
         if (icon != null) {
             Icon(icon, null, modifier = Modifier.size(18.dp))
-            Spacer(Modifier.width(7.dp))
+            Spacer(Modifier.width(6.dp))
         }
-        Text(text, fontWeight = FontWeight.SemiBold, fontSize = 14.sp, maxLines = 1)
+        Text(text, fontWeight = FontWeight.SemiBold, fontSize = 14.sp, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
     }
 }
 
@@ -337,14 +339,14 @@ fun HeroGlassButton(
             disabledContainerColor = Color.White.copy(alpha = 0.08f),
             disabledContentColor = Color.White.copy(alpha = 0.45f),
         ),
-        contentPadding = PaddingValues(horizontal = 18.dp, vertical = 11.dp),
-        modifier = modifier,
+        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 4.dp),
+        modifier = Modifier.defaultMinSize(minHeight = 44.dp).then(modifier),
     ) {
         if (icon != null) {
             Icon(icon, null, modifier = Modifier.size(18.dp))
-            Spacer(Modifier.width(7.dp))
+            Spacer(Modifier.width(6.dp))
         }
-        Text(text, fontWeight = FontWeight.SemiBold, fontSize = 14.sp, maxLines = 1)
+        Text(text, fontWeight = FontWeight.SemiBold, fontSize = 14.sp, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
     }
 }
 
@@ -367,14 +369,14 @@ fun PrimaryLightButton(
             disabledContainerColor = CardElevated,
             disabledContentColor = Dim,
         ),
-        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
-        modifier = modifier,
+        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 4.dp),
+        modifier = Modifier.defaultMinSize(minHeight = 44.dp).then(modifier),
     ) {
         if (icon != null) {
             Icon(icon, null, modifier = Modifier.size(18.dp))
             Spacer(Modifier.width(6.dp))
         }
-        Text(text, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+        Text(text, fontWeight = FontWeight.SemiBold, fontSize = 14.sp, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
     }
 }
 
@@ -398,8 +400,8 @@ fun QuietActionButton(
             disabledContainerColor = CardBg,
             disabledContentColor = Dim,
         ),
-        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
-        modifier = modifier,
+        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 4.dp),
+        modifier = Modifier.defaultMinSize(minHeight = 44.dp).then(modifier),
     ) {
         if (icon != null) {
             Icon(
@@ -410,7 +412,7 @@ fun QuietActionButton(
             )
             Spacer(Modifier.width(6.dp))
         }
-        Text(text, fontWeight = FontWeight.Medium, fontSize = 14.sp)
+        Text(text, fontWeight = FontWeight.Medium, fontSize = 14.sp, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
     }
 }
 

@@ -20,13 +20,13 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.yield
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -264,7 +264,7 @@ class TvFirstRunAndQrLinkingTest {
                     reopenNeeded = true,
                 ),
             )
-            reopened.await()
+            withTimeout(5_000L) { reopened.await() }
             val failed = withTimeout(2_000L) {
                 stateFlow.first { (it.activeStep as? TvFirstRunStep.Finishing)?.failure != null }
             }
@@ -445,7 +445,7 @@ class TvFirstRunAndQrLinkingTest {
             override suspend fun pairCancel(reason: String): PairStatus {
                 if (reason == "replaced" && !cancelEntered.isCompleted) {
                     cancelEntered.complete(Unit)
-                    cancelGate.await()
+                    withTimeout(5_000L) { cancelGate.await() }
                 }
                 return PairStatus()
             }
@@ -474,31 +474,34 @@ class TvFirstRunAndQrLinkingTest {
         }
 
         val controller = TvCandidateLinkingController(this, stateFlow, host)
+        try {
+            // 1. Start linking -> suspend inside pairCancel("replaced") -> press Back -> resume.
+            // Old coroutine MUST NOT issue pairStart or reopen S2.
+            controller.startLinkCandidate()
+            withTimeout(5_000L) { cancelEntered.await() }
+            controller.cancelLinkCandidate()
+            assertEquals(TvAccountMode.Guest, stateFlow.value.accountMode)
+            assertNull(stateFlow.value.activeStep)
+            cancelGate.complete(Unit)
 
-        // 1. Start linking -> suspend inside pairCancel("replaced") -> press Back -> resume.
-        // Old coroutine MUST NOT issue pairStart or reopen S2.
-        controller.startLinkCandidate()
-        cancelEntered.await()
-        controller.cancelLinkCandidate()
-        assertEquals(TvAccountMode.Guest, stateFlow.value.accountMode)
-        assertNull(stateFlow.value.activeStep)
-        cancelGate.complete(Unit)
+            // 2. Start a fresh attempt -> becomes Waiting with sessionId "sess-1" (first actual pairStart).
+            controller.startLinkCandidate()
+            val waiting = withTimeout(2_000L) {
+                stateFlow.first { (it.activeStep as? TvFirstRunStep.ShowQr)?.subState == TvLinkQrSubState.Waiting }
+            }
+            assertEquals(1, pairStartCalls)
+            assertEquals("sess-1", waiting.activeSessionId)
 
-        // 2. Start a fresh attempt -> becomes Waiting with sessionId "sess-1" (first actual pairStart).
-        controller.startLinkCandidate()
-        val waiting = withTimeout(2_000L) {
-            stateFlow.first { (it.activeStep as? TvFirstRunStep.ShowQr)?.subState == TvLinkQrSubState.Waiting }
+            // 3. Stale `linked` event from a different sessionId MUST be dropped with zero side effects.
+            controller.handlePairEvent(
+                PairEvent(type = "linked", sessionId = "sess-stale", channelKey = "a".repeat(64), reopenNeeded = true),
+            )
+            assertEquals("sess-1", stateFlow.value.activeSessionId)
+            assertEquals(TvLinkQrSubState.Waiting, (stateFlow.value.activeStep as TvFirstRunStep.ShowQr).subState)
+            assertEquals(0, reopenCalls)
+        } finally {
+            cancelGate.complete(Unit)
         }
-        assertEquals(1, pairStartCalls)
-        assertEquals("sess-1", waiting.activeSessionId)
-
-        // 3. Stale `linked` event from a different sessionId MUST be dropped with zero side effects.
-        controller.handlePairEvent(
-            PairEvent(type = "linked", sessionId = "sess-stale", channelKey = "a".repeat(64), reopenNeeded = true),
-        )
-        assertEquals("sess-1", stateFlow.value.activeSessionId)
-        assertEquals(TvLinkQrSubState.Waiting, (stateFlow.value.activeStep as TvFirstRunStep.ShowQr).subState)
-        assertEquals(0, reopenCalls)
     }
 
     @Test
@@ -510,6 +513,9 @@ class TvFirstRunAndQrLinkingTest {
         val reopenStarted = CompletableDeferred<Unit>()
         val reopenBlocked = CompletableDeferred<Unit>()
         val reopenCancelled = CompletableDeferred<Boolean>()
+        val watchdogTrigger = CompletableDeferred<Unit>()
+        val watchdogFinished = CompletableDeferred<Unit>()
+        val pairCancelBlocked = CompletableDeferred<Unit>()
         var pairCancelDuringTimeoutCalls = 0
         var reopenCalls = 0
         var verifiedCalls = 0
@@ -524,8 +530,8 @@ class TvFirstRunAndQrLinkingTest {
             override suspend fun pairCancel(reason: String): PairStatus {
                 if (reason == "timeout") {
                     pairCancelDuringTimeoutCalls++
-                    // Would hang forever if timeout ever awaited pairCancel!
-                    CompletableDeferred<Unit>().await()
+                    // Bounded and released in finally so any regression fails cleanly without hanging runBlocking.
+                    withTimeout(5_000L) { pairCancelBlocked.await() }
                 }
                 return PairStatus()
             }
@@ -538,7 +544,7 @@ class TvFirstRunAndQrLinkingTest {
                 reopenCalls++
                 if (!reopenStarted.isCompleted) reopenStarted.complete(Unit)
                 try {
-                    reopenBlocked.await()
+                    withTimeout(5_000L) { reopenBlocked.await() }
                 } catch (e: CancellationException) {
                     if (!reopenCancelled.isCompleted) reopenCancelled.complete(true)
                     throw e
@@ -562,76 +568,91 @@ class TvFirstRunAndQrLinkingTest {
             }
         }
 
-        val controller = TvCandidateLinkingController(this, stateFlow, host, finishingTimeoutMs = 25L)
-        controller.startLinkCandidate()
-        withTimeout(2_000L) {
-            stateFlow.first { (it.activeStep as? TvFirstRunStep.ShowQr)?.subState == TvLinkQrSubState.Waiting }
+        val controller = TvCandidateLinkingController(
+            scope = this,
+            stateFlow = stateFlow,
+            host = host,
+            awaitFinishingTimeout = { withTimeout(5_000L) { watchdogTrigger.await() } },
+            onFinishingWatchdogFinished = { watchdogFinished.complete(Unit) },
+        )
+        try {
+            controller.startLinkCandidate()
+            withTimeout(5_000L) {
+                stateFlow.first { (it.activeStep as? TvFirstRunStep.ShowQr)?.subState == TvLinkQrSubState.Waiting }
+            }
+            controller.handlePairEvent(
+                PairEvent(
+                    type = "linked",
+                    sessionId = "sess-t",
+                    channelKey = expectedChannel,
+                    accountKey = expectedAccount,
+                    reopenNeeded = true,
+                ),
+            )
+            withTimeout(5_000L) { reopenStarted.await() }
+            controller.onBackFromFinishing()
+            assertEquals(
+                "Linking is almost done. Please wait.",
+                (stateFlow.value.activeStep as TvFirstRunStep.Finishing).backWaitNote,
+            )
+
+            // Fire the finishing timeout watchdog deterministically AFTER reopenStarted is reached.
+            watchdogTrigger.complete(Unit)
+            withTimeout(5_000L) { watchdogFinished.await() }
+            val timedOut = withTimeout(5_000L) {
+                stateFlow.first { (it.activeStep as? TvFirstRunStep.Finishing)?.failure != null }
+            }
+            assertTrue(withTimeout(5_000L) { reopenCancelled.await() })
+            val failure = (timedOut.activeStep as TvFirstRunStep.Finishing).failure
+            assertEquals(0, pairCancelDuringTimeoutCalls)
+            assertEquals("", timedOut.activeSessionId)
+            assertEquals(true, failure?.timedOut)
+            assertEquals(false, failure?.rolledBack)
+            assertEquals(
+                "Linking didn't finish. Restart PearTube on this TV, then try again.",
+                failure?.userMessage,
+            )
+
+            // Late linked/progress event for the timed-out session MUST be unconditionally ignored.
+            reopenBlocked.complete(Unit)
+            controller.handlePairEvent(
+                PairEvent(
+                    type = "linked",
+                    sessionId = "sess-t",
+                    channelKey = expectedChannel,
+                    accountKey = expectedAccount,
+                    reopenNeeded = true,
+                ),
+            )
+            assertEquals(1, reopenCalls)
+            assertEquals(0, verifiedCalls)
+            assertEquals(TvAccountMode.Linking, stateFlow.value.accountMode)
+            assertEquals(true, (stateFlow.value.activeStep as TvFirstRunStep.Finishing).failure?.timedOut)
+
+            // Contrast: explicit engine-confirmed rolledBack = true shows the rollback message.
+            val engineRolledBack = TvFirstRunLogic.onPairEvent(
+                TvFirstRunState(
+                    accountMode = TvAccountMode.Linking,
+                    activeSessionId = "sess-rb",
+                    activeStep = TvFirstRunStep.Finishing(sessionId = "sess-rb", stage = TvLinkingFinishStage.CheckingChannel),
+                ),
+                PairEvent(
+                    type = "failed",
+                    sessionId = "sess-rb",
+                    step = "verifying",
+                    reason = "channel_mismatch",
+                    rolledBack = true,
+                ),
+            )
+            assertEquals(
+                "Linking didn't finish. This TV is back the way it was.",
+                (engineRolledBack.activeStep as TvFirstRunStep.Finishing).failure?.userMessage,
+            )
+        } finally {
+            watchdogTrigger.complete(Unit)
+            reopenBlocked.complete(Unit)
+            pairCancelBlocked.complete(Unit)
         }
-        controller.handlePairEvent(
-            PairEvent(
-                type = "linked",
-                sessionId = "sess-t",
-                channelKey = expectedChannel,
-                accountKey = expectedAccount,
-                reopenNeeded = true,
-            ),
-        )
-        reopenStarted.await()
-        controller.onBackFromFinishing()
-        assertEquals(
-            "Linking is almost done. Please wait.",
-            (stateFlow.value.activeStep as TvFirstRunStep.Finishing).backWaitNote,
-        )
-
-        val timedOut = withTimeout(2_000L) {
-            stateFlow.first { (it.activeStep as? TvFirstRunStep.Finishing)?.failure != null }
-        }
-        assertTrue(withTimeout(2_000L) { reopenCancelled.await() })
-        val failure = (timedOut.activeStep as TvFirstRunStep.Finishing).failure
-        assertEquals(0, pairCancelDuringTimeoutCalls)
-        assertEquals("", timedOut.activeSessionId)
-        assertEquals(true, failure?.timedOut)
-        assertEquals(false, failure?.rolledBack)
-        assertEquals(
-            "Linking didn't finish. Restart PearTube on this TV, then try again.",
-            failure?.userMessage,
-        )
-
-        // Late linked/progress event for the timed-out session MUST be unconditionally ignored.
-        reopenBlocked.complete(Unit)
-        controller.handlePairEvent(
-            PairEvent(
-                type = "linked",
-                sessionId = "sess-t",
-                channelKey = expectedChannel,
-                accountKey = expectedAccount,
-                reopenNeeded = true,
-            ),
-        )
-        assertEquals(1, reopenCalls)
-        assertEquals(0, verifiedCalls)
-        assertEquals(TvAccountMode.Linking, stateFlow.value.accountMode)
-        assertEquals(true, (stateFlow.value.activeStep as TvFirstRunStep.Finishing).failure?.timedOut)
-
-        // Contrast: explicit engine-confirmed rolledBack = true shows the rollback message.
-        val engineRolledBack = TvFirstRunLogic.onPairEvent(
-            TvFirstRunState(
-                accountMode = TvAccountMode.Linking,
-                activeSessionId = "sess-rb",
-                activeStep = TvFirstRunStep.Finishing(sessionId = "sess-rb", stage = TvLinkingFinishStage.CheckingChannel),
-            ),
-            PairEvent(
-                type = "failed",
-                sessionId = "sess-rb",
-                step = "verifying",
-                reason = "channel_mismatch",
-                rolledBack = true,
-            ),
-        )
-        assertEquals(
-            "Linking didn't finish. This TV is back the way it was.",
-            (engineRolledBack.activeStep as TvFirstRunStep.Finishing).failure?.userMessage,
-        )
     }
 
     @Test
@@ -963,7 +984,7 @@ class TvFirstRunAndQrLinkingTest {
                     scope = this,
                     stateFlow = timeoutFlow,
                     host = timeoutHost,
-                    awaitFinishingTimeout = { fireTimeout1.await() },
+                    awaitFinishingTimeout = { withTimeout(5_000L) { fireTimeout1.await() } },
                     onFinishingWatchdogFinished = { watchdogFinished1.complete(Unit) },
                 )
                 try {
@@ -1064,7 +1085,7 @@ class TvFirstRunAndQrLinkingTest {
                     scope = this,
                     stateFlow = commitFlow,
                     host = commitHost,
-                    awaitFinishingTimeout = { fireTimeout2.await() },
+                    awaitFinishingTimeout = { withTimeout(5_000L) { fireTimeout2.await() } },
                     onFinishingWatchdogFinished = { watchdogCompleted.complete(Unit) },
                 )
                 try {
@@ -1654,10 +1675,44 @@ class TvFirstRunAndQrLinkingTest {
             }
         }
         val session = ReceiverWorkletSession(storeDir = tempRoot, transport = transport, autoRead = true)
+        val baseEngine = session.asLinkingEngine()
+        val accountAReopenQueued = CompletableDeferred<Unit>()
+        val candidatePairStartEntered = CompletableDeferred<Unit>()
+        val observedEngine = object : TvLinkingEngine by baseEngine {
+            override suspend fun startNodeAndReceiver(
+                settings: Settings,
+                name: String,
+                openAuth: Boolean,
+                vaultKey: String?,
+                guest: Boolean,
+                storageDirOverride: String?,
+                keepCurrentStorage: Boolean,
+                skipAutoMigrate: Boolean,
+                shouldProceed: () -> Boolean,
+            ): Pair<Status, TvReceiverInfo> {
+                accountAReopenQueued.complete(Unit)
+                return baseEngine.startNodeAndReceiver(
+                    settings = settings,
+                    name = name,
+                    openAuth = openAuth,
+                    vaultKey = vaultKey,
+                    guest = guest,
+                    storageDirOverride = storageDirOverride,
+                    keepCurrentStorage = keepCurrentStorage,
+                    skipAutoMigrate = skipAutoMigrate,
+                    shouldProceed = shouldProceed,
+                )
+            }
+
+            override suspend fun pairStart(deviceName: String, ttlMs: Long?, mode: String): PairStatus {
+                candidatePairStartEntered.complete(Unit)
+                return baseEngine.pairStart(deviceName = deviceName, ttlMs = ttlMs, mode = mode)
+            }
+        }
         val wiring = TvLinkingAndSyncWiring(
             scope = this,
             firstRunState = stateFlow,
-            engine = session.asLinkingEngine(),
+            engine = observedEngine,
             callbacks = object : TvLinkingAndSyncStateCallbacks {
                 override fun currentSettings() = currentSettings
                 override fun currentStatus() = currentStatus
@@ -1692,7 +1747,7 @@ class TvFirstRunAndQrLinkingTest {
                     storageDirOverride = storeA,
                 )
             }
-            withTimeout(2_000L) { holderInStart.await() }
+            withTimeout(5_000L) { holderInStart.await() }
 
             // 2. Queue Account A's mergeRemoteNetworkPrefs reopen waiting on startLock BEFORE Linking begins.
             val snapshotA = wiring.syncCoordinator.currentToken()
@@ -1702,24 +1757,26 @@ class TvFirstRunAndQrLinkingTest {
                     snapshotToken = snapshotA,
                 )
             }
-            // Wait until mergeRemoteNetworkPrefs has applied prefs locally and queued on startLock.
-            withTimeout(2_000L) {
-                while (currentSettings.relayThrough != prefsA.relayThrough) {
-                    delay(5L)
-                }
-            }
-            delay(20L)
+            // Wait deterministically until Account A's reopen has entered startNodeAndReceiver and parked on startLock.
+            withTimeout(5_000L) { accountAReopenQueued.await() }
+            yield()
 
             // 3. Start Linking while Account A's reopen is queued on startLock -> bumps epoch & enters Linking.
             assertTrue(wiring.linkingController.startLinkCandidate())
             assertEquals(TvAccountMode.Linking, stateFlow.value.accountMode)
 
+            // Wait deterministically until candidate pairStart has reached startLock, and assert pairStart
+            // has NOT yet been sent over transport while the initial start holder still holds startLock!
+            withTimeout(5_000L) { candidatePairStartEntered.await() }
+            yield()
+            assertFalse(transport.calls.any { it.first == "pairStart" })
+
             // 4. Release startLock holder: queued Account A reopen MUST abort inside startLock with ZERO start RPC,
-            // and candidate pairStart MUST succeed cleanly!
+            // and candidate pairStart MUST then acquire startLock and succeed cleanly!
             releaseHolder.complete(Unit)
-            withTimeout(2_000L) { holderJob.join() }
-            withTimeout(2_000L) { queuedAccountAReopenJob.join() }
-            val waiting = withTimeout(2_000L) {
+            withTimeout(5_000L) { holderJob.join() }
+            withTimeout(5_000L) { queuedAccountAReopenJob.join() }
+            val waiting = withTimeout(5_000L) {
                 stateFlow.first { (it.activeStep as? TvFirstRunStep.ShowQr)?.subState == TvLinkQrSubState.Waiting }
             }
             assertEquals("sess-lock", waiting.activeSessionId)

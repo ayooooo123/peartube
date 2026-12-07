@@ -32,6 +32,7 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
@@ -573,7 +574,7 @@ private val SheetTopRoundedShape = RoundedCornerShape(topStart = 24.dp, topEnd =
  * coordinate-stable swipe-down dismiss over the live browsing UI, segmented Now Playing | Up Next
  * switcher, editorial typography, audio quality badge, and pearl controls.
  */
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class, ExperimentalLayoutApi::class)
 @Composable
 fun MusicPlayerFullScreen(
     model: AppModel,
@@ -1137,12 +1138,13 @@ fun MusicPlayerFullScreen(
                         val copyLink = track.copyableSourceLink()
                         if (track.isExternalStream || copyLink != null) {
                             val copyMusicText = rememberCopyText()
-                            Row(
+                            FlowRow(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .padding(top = 4.dp),
-                                horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
-                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                                itemVerticalAlignment = Alignment.CenterVertically,
                             ) {
                                 if (track.isExternalStream) {
                                     if (saveState == StreamSaveState.Saved) {
@@ -1205,11 +1207,11 @@ fun MusicPlayerFullScreen(
                                         } else {
                                             Row(
                                                 modifier = Modifier
-                                                    .height(30.dp)
+                                                    .heightIn(min = 32.dp)
                                                     .clip(PillShape)
                                                     .background(CardElevated)
                                                     .clickable { model.saveStreamingTrackToLibrary(track) }
-                                                    .padding(horizontal = 12.dp),
+                                                    .padding(horizontal = 12.dp, vertical = 4.dp),
                                                 verticalAlignment = Alignment.CenterVertically,
                                                 horizontalArrangement = Arrangement.spacedBy(5.dp),
                                             ) {
@@ -1225,6 +1227,8 @@ fun MusicPlayerFullScreen(
                                                     fontSize = 12.sp,
                                                     fontWeight = FontWeight.Medium,
                                                     maxLines = 1,
+                                                    softWrap = false,
+                                                    overflow = TextOverflow.Ellipsis,
                                                 )
                                             }
                                         }
@@ -1233,14 +1237,14 @@ fun MusicPlayerFullScreen(
                                 if (copyLink != null) {
                                     Row(
                                         modifier = Modifier
-                                            .height(30.dp)
+                                            .heightIn(min = 32.dp)
                                             .clip(PillShape)
                                             .background(CardElevated)
                                             .clickable {
                                                 copyMusicText(copyLink)
                                                 model.notice.value = "Stream link copied"
                                             }
-                                            .padding(horizontal = 10.dp),
+                                            .padding(horizontal = 10.dp, vertical = 4.dp),
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.spacedBy(4.dp),
                                     ) {
@@ -1256,6 +1260,8 @@ fun MusicPlayerFullScreen(
                                             fontSize = 12.sp,
                                             fontWeight = FontWeight.Medium,
                                             maxLines = 1,
+                                            softWrap = false,
+                                            overflow = TextOverflow.Ellipsis,
                                         )
                                     }
                                 }
@@ -1692,30 +1698,30 @@ fun MusicPlayerFullScreen(
                     Row(
                         modifier = Modifier
                             .weight(1f)
-                            .height(40.dp)
+                            .heightIn(min = 40.dp)
                             .clip(PillShape)
                             .background(CardBg)
                             .clickable { activeTab = MusicSheetTab.NowPlaying }
-                            .padding(horizontal = 14.dp),
+                            .padding(horizontal = 12.dp, vertical = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
                     ) {
                         Icon(MusicNoteIcon, null, tint = Ink, modifier = Modifier.size(16.dp))
-                        Text("Now Playing", color = Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                        Text("Now Playing", color = Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                     }
                     Row(
                         modifier = Modifier
                             .weight(1f)
-                            .height(40.dp)
+                            .heightIn(min = 40.dp)
                             .clip(PillShape)
                             .background(CardBg)
                             .clickable { animateDismiss() }
-                            .padding(horizontal = 14.dp),
+                            .padding(horizontal = 12.dp, vertical = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
                     ) {
                         Icon(MinimizeIcon, null, tint = Dim, modifier = Modifier.size(16.dp))
-                        Text("Minimize", color = Dim, fontSize = 13.sp, fontWeight = FontWeight.Medium, maxLines = 1)
+                        Text("Minimize", color = Dim, fontSize = 13.sp, fontWeight = FontWeight.Medium, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                     }
                 }
             }

@@ -854,12 +854,12 @@ private fun LikedFacetPill(
 ) {
     Box(
         modifier = Modifier
-            .height(30.dp)
+            .heightIn(min = 32.dp)
             .clip(PillShape)
             .background(if (selected) Pearl else Color.Transparent)
             .border(1.dp, if (selected) Pearl else Line, PillShape)
             .clickable(onClick = onClick)
-            .padding(horizontal = 12.dp),
+            .padding(horizontal = 12.dp, vertical = 4.dp),
         contentAlignment = Alignment.Center,
     ) {
         Text(
@@ -868,6 +868,8 @@ private fun LikedFacetPill(
             fontSize = 12.sp,
             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
             maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis,
         )
     }
 }

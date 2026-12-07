@@ -153,7 +153,8 @@ export function createDiscoverVideo({
     if (!fmts.length) {
       const player = await fetchYoutubeInnerTubePlayer(entry.videoId, fetchBytes, {
         apiBase: youtubeApiBase,
-        forceRefresh: true
+        forceRefresh: true,
+        preferSeekable: true
       }).catch(() => null)
       if (player?._ytUserAgent && entry.headers) {
         Object.assign(entry.headers, { 'user-agent': player._ytUserAgent })

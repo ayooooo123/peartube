@@ -55,6 +55,13 @@ internal class TvPlaybackPauseState {
         }
     }
 
+    fun togglePaused(sessionId: Long?): Boolean {
+        if (sessionId == null) return false
+        val nextPaused = !isPaused(sessionId)
+        setPaused(sessionId, nextPaused)
+        return nextPaused
+    }
+
     fun clearSession(sessionId: Long?) {
         if (sessionId != null && pausedSessionId == sessionId) {
             pausedSessionId = null
@@ -63,6 +70,42 @@ internal class TvPlaybackPauseState {
 
     fun clearAll() {
         pausedSessionId = null
+    }
+}
+
+/**
+ * Coordinates remote transport commands (`play`, `pause`, `togglePlay`) against both an attached
+ * video controller and an in-flight Activity destroy/recreate handoff where [TvModel.activePlayback]
+ * is still active on the process model but the recreated Activity has not yet attached its
+ * controller and opened its native player handle.
+ */
+internal object TvRemotePlaybackHandoff {
+    fun dispatchTransportAction(
+        action: String,
+        hasAttachedVideo: Boolean,
+        activeVideoSessionId: Long?,
+        sessionPause: TvPlaybackPauseState,
+        onAttachedPlay: () -> Unit,
+        onAttachedPause: () -> Unit,
+        onAttachedTogglePlay: () -> Unit,
+    ): Boolean {
+        if (hasAttachedVideo) {
+            when (action) {
+                "play" -> onAttachedPlay()
+                "pause" -> onAttachedPause()
+                "togglePlay" -> onAttachedTogglePlay()
+                else -> return false
+            }
+            return true
+        }
+        if (activeVideoSessionId == null) return false
+        when (action) {
+            "play" -> sessionPause.setPaused(activeVideoSessionId, false)
+            "pause" -> sessionPause.setPaused(activeVideoSessionId, true)
+            "togglePlay" -> sessionPause.togglePaused(activeVideoSessionId)
+            else -> return false
+        }
+        return true
     }
 }
 
@@ -120,6 +163,25 @@ internal class TvPlayerLifecycle(
             suspendedByStop = true
         } else if (userPaused) {
             ops.pause(handle)
+        }
+    }
+
+    fun isCurrentSessionPaused(): Boolean =
+        activeSessionId?.let { sessionPause.isPaused(it) } ?: userPaused
+
+    /**
+     * Toggles play/pause from the live in-process session pause state ([TvPlaybackPauseState])
+     * rather than a delayed UI snapshot. Returns `true` when the toggle transitions to playing
+     * and `false` when it transitions to paused (or when no stream handle is active).
+     */
+    fun onUserTogglePlayPause(): Boolean {
+        if (activeHandle == 0L) return false
+        return if (isCurrentSessionPaused()) {
+            onUserPlay()
+            true
+        } else {
+            onUserPause()
+            false
         }
     }
 

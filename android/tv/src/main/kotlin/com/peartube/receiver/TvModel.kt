@@ -6151,29 +6151,42 @@ class TvModel(
     private fun applyRemoteCommandOnMain(cmd: TvRemoteCommand, action: String) {
         val videoCtrl = remoteVideoController
         val hasVideo = videoCtrl != null && remoteVideoSnapshot != null
+        val activeVideoSessionId = _activePlayback.value?.sessionId
         val hasMusic = _musicState.value.isActive
-        when (action) {
-            "play" -> {
-                if (hasVideo) {
+        if (TvRemotePlaybackHandoff.dispatchTransportAction(
+                action = action,
+                hasAttachedVideo = hasVideo,
+                activeVideoSessionId = activeVideoSessionId,
+                sessionPause = playbackPauseState,
+                onAttachedPlay = {
                     videoCtrl?.play()
                     videoCtrl?.showHud()
-                } else if (hasMusic && !_musicState.value.playing) {
+                },
+                onAttachedPause = {
+                    videoCtrl?.pause()
+                    videoCtrl?.showHud()
+                },
+                onAttachedTogglePlay = {
+                    videoCtrl?.togglePlay()
+                    videoCtrl?.showHud()
+                },
+            )
+        ) {
+            return
+        }
+        when (action) {
+            "play" -> {
+                if (hasMusic && !_musicState.value.playing) {
                     toggleMusicPlayPause()
                 }
             }
             "pause" -> {
-                if (hasVideo) {
-                    videoCtrl?.pause()
-                    videoCtrl?.showHud()
-                } else if (hasMusic && _musicState.value.playing) {
+                if (hasMusic && _musicState.value.playing) {
                     toggleMusicPlayPause()
                 }
             }
             "togglePlay" -> {
-                if (hasVideo) {
-                    videoCtrl?.togglePlay()
-                    videoCtrl?.showHud()
-                } else if (hasMusic) {
+                if (hasMusic) {
                     toggleMusicPlayPause()
                 }
             }
@@ -6212,6 +6225,8 @@ class TvModel(
             "stop" -> {
                 if (hasVideo) {
                     videoCtrl?.stop()
+                } else if (activeVideoSessionId != null) {
+                    clearActivePlayback()
                 } else if (hasMusic) {
                     stopMusic(reportCastIdle = true)
                 }

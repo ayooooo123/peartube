@@ -329,6 +329,169 @@ class TvPlayerLifecycleTest {
     }
 
     @Test
+    fun rapidConsecutiveLocalTogglesDeriveIntentFromLiveSessionPauseState() {
+        val player = FakeNativePlayer()
+        val sessionPause = TvPlaybackPauseState()
+        val sessionId = 42L
+        val lifecycle = TvPlayerLifecycle(player, sessionPause)
+
+        player.open(101L)
+        lifecycle.onStreamOpened(101L, sessionId)
+        assertTrue(player.isActuallyPlaying(101L))
+        assertFalse(sessionPause.isPaused(sessionId))
+
+        // Rapid consecutive local toggles before any delayed snapshot refresh must alternate cleanly.
+        assertFalse("first toggle must pause", lifecycle.onUserTogglePlayPause())
+        assertTrue(sessionPause.isPaused(sessionId))
+        assertTrue(lifecycle.userPaused)
+        assertFalse(player.isActuallyPlaying(101L))
+
+        assertTrue("immediate second toggle must resume instead of re-pausing", lifecycle.onUserTogglePlayPause())
+        assertFalse(sessionPause.isPaused(sessionId))
+        assertFalse(lifecycle.userPaused)
+        assertTrue(player.isActuallyPlaying(101L))
+
+        assertFalse("immediate third toggle must pause again", lifecycle.onUserTogglePlayPause())
+        assertTrue(sessionPause.isPaused(sessionId))
+        assertTrue(lifecycle.userPaused)
+        assertFalse(player.isActuallyPlaying(101L))
+
+        assertEquals(
+            listOf("open:101", "pause:101", "play:101", "pause:101"),
+            player.log,
+        )
+
+        // If TvModel clears session pause directly, the next toggle reads the live session state.
+        sessionPause.setPaused(sessionId, false)
+        assertFalse("toggle must derive intent from live TvPlaybackPauseState", lifecycle.onUserTogglePlayPause())
+        assertTrue(sessionPause.isPaused(sessionId))
+        assertFalse(player.isActuallyPlaying(101L))
+    }
+
+    @Test
+    fun remotePlayDuringActivityHandoffClearsPausedStateBeforeRecreate() {
+        val player = FakeNativePlayer()
+        val sessionPause = TvPlaybackPauseState()
+        val sessionId = 55L
+
+        val firstActivity = TvPlayerLifecycle(player, sessionPause)
+        player.open(101L)
+        firstActivity.onStreamOpened(101L, sessionId)
+        firstActivity.onUserPause()
+        firstActivity.onActivityStop()
+        firstActivity.onActivityDestroy()
+        firstActivity.onStreamClosing(clearSessionPause = false)
+        player.close(101L)
+        assertTrue("pause survives into Activity handoff", sessionPause.isPaused(sessionId))
+
+        // Remote Play arrives while no Activity controller or snapshot is attached.
+        var attachedCalls = 0
+        val handled = TvRemotePlaybackHandoff.dispatchTransportAction(
+            action = "play",
+            hasAttachedVideo = false,
+            activeVideoSessionId = sessionId,
+            sessionPause = sessionPause,
+            onAttachedPlay = { attachedCalls++ },
+            onAttachedPause = { attachedCalls++ },
+            onAttachedTogglePlay = { attachedCalls++ },
+        )
+        assertTrue("remote play during handoff must be handled by active video session", handled)
+        assertEquals(0, attachedCalls)
+        assertFalse("remote play during handoff must clear retained session pause", sessionPause.isPaused(sessionId))
+
+        // Recreated Activity opens the same session and must start playing, not paused.
+        val secondActivity = TvPlayerLifecycle(player, sessionPause)
+        player.open(202L)
+        secondActivity.onStreamOpened(202L, sessionId)
+        assertFalse("recreated Activity must open playing after handoff remote Play", secondActivity.userPaused)
+        assertTrue("recreated Activity stream must play", player.isActuallyPlaying(202L))
+        assertFalse(secondActivity.isPlaybackPausedForStallCheck)
+    }
+
+    @Test
+    fun remotePauseToggleDuringHandoffAndMusicFallbackWhenNoVideoSession() {
+        val player = FakeNativePlayer()
+        val sessionPause = TvPlaybackPauseState()
+        val sessionId = 66L
+
+        val firstActivity = TvPlayerLifecycle(player, sessionPause)
+        player.open(101L)
+        firstActivity.onStreamOpened(101L, sessionId)
+        firstActivity.onActivityStop()
+        firstActivity.onActivityDestroy()
+        firstActivity.onStreamClosing(clearSessionPause = false)
+        player.close(101L)
+
+        // Remote Pause during handoff marks session paused so recreated Activity opens paused.
+        assertTrue(
+            TvRemotePlaybackHandoff.dispatchTransportAction(
+                action = "pause",
+                hasAttachedVideo = false,
+                activeVideoSessionId = sessionId,
+                sessionPause = sessionPause,
+                onAttachedPlay = {},
+                onAttachedPause = {},
+                onAttachedTogglePlay = {},
+            ),
+        )
+        val secondActivity = TvPlayerLifecycle(player, sessionPause)
+        player.open(202L)
+        secondActivity.onStreamOpened(202L, sessionId)
+        assertTrue(secondActivity.userPaused)
+        assertFalse(player.isActuallyPlaying(202L))
+
+        // Destroy again and send remote togglePlay during handoff -> clears pause -> reopens playing.
+        secondActivity.onActivityStop()
+        secondActivity.onActivityDestroy()
+        secondActivity.onStreamClosing(clearSessionPause = false)
+        player.close(202L)
+        assertTrue(
+            TvRemotePlaybackHandoff.dispatchTransportAction(
+                action = "togglePlay",
+                hasAttachedVideo = false,
+                activeVideoSessionId = sessionId,
+                sessionPause = sessionPause,
+                onAttachedPlay = {},
+                onAttachedPause = {},
+                onAttachedTogglePlay = {},
+            ),
+        )
+        val thirdActivity = TvPlayerLifecycle(player, sessionPause)
+        player.open(303L)
+        thirdActivity.onStreamOpened(303L, sessionId)
+        assertFalse(thirdActivity.userPaused)
+        assertTrue(player.isActuallyPlaying(303L))
+
+        // With no active video session, remote transport falls through to music.
+        assertFalse(
+            TvRemotePlaybackHandoff.dispatchTransportAction(
+                action = "play",
+                hasAttachedVideo = false,
+                activeVideoSessionId = null,
+                sessionPause = sessionPause,
+                onAttachedPlay = {},
+                onAttachedPause = {},
+                onAttachedTogglePlay = {},
+            ),
+        )
+
+        // When a video controller is attached, dispatch invokes its live callbacks.
+        val attached = mutableListOf<String>()
+        assertTrue(
+            TvRemotePlaybackHandoff.dispatchTransportAction(
+                action = "togglePlay",
+                hasAttachedVideo = true,
+                activeVideoSessionId = sessionId,
+                sessionPause = sessionPause,
+                onAttachedPlay = { attached.add("play") },
+                onAttachedPause = { attached.add("pause") },
+                onAttachedTogglePlay = { attached.add("togglePlay") },
+            ),
+        )
+        assertEquals(listOf("togglePlay"), attached)
+    }
+
+    @Test
     fun overlappingActivityStopOnOldInstanceDoesNotSuspendReplacementActivity() {
         val player = FakeNativePlayer()
         val oldActivity = TvPlayerLifecycle(player)

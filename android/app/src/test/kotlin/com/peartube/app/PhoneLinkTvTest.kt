@@ -400,6 +400,114 @@ class PhoneLinkTvTest {
     }
 
     @Test
+    fun fullPhoneLinkTvControllerFlowCoversVaultUnlockScanSasDenyRescanAndSuccess(): Unit = runBlocking {
+        val tvUri1 = "peartube://pair/$validToken?m=c&pk=$validPk"
+        val tvUri2 = "peartube://pair/${"C".repeat(64)}?m=c&pk=${"e".repeat(64)}"
+        var vaultLocked = true
+        val deniedReasons = mutableListOf<Pair<String, String>>()
+        val deniedSignal = CompletableDeferred<Unit>()
+        var linkedSuccessCount = 0
+
+        val sheetOpen = MutableStateFlow(false)
+        val stepFlow = MutableStateFlow<PhoneLinkTvStep>(PhoneLinkTvStep.Scan)
+        val host = object : PhoneLinkTvHost {
+            override fun isVaultLocked() = vaultLocked
+            override fun defaultDeviceName() = "Pixel Phone"
+            override suspend fun pairAccept(uri: String, phoneName: String): Result<PairAcceptResult> {
+                return if (uri == tvUri1) {
+                    Result.success(
+                        PairAcceptResult(
+                            requestId = "req-1",
+                            sessionId = "sess-1",
+                            sasCode = "4817",
+                            deviceName = "Living Room TV",
+                            peerKey = validPk,
+                            state = "sas",
+                        ),
+                    )
+                } else {
+                    Result.success(
+                        PairAcceptResult(
+                            requestId = "req-2",
+                            sessionId = "sess-2",
+                            sasCode = "7391",
+                            deviceName = "Living Room TV",
+                            peerKey = "e".repeat(64),
+                            state = "sas",
+                        ),
+                    )
+                }
+            }
+
+            override suspend fun pairApprove(requestId: String): Result<PairCandidateApproveResult> {
+                assertEquals("req-2", requestId)
+                return Result.success(
+                    PairCandidateApproveResult(approved = true, linked = true, deviceName = "Living Room TV"),
+                )
+            }
+
+            override suspend fun pairDeny(requestId: String, reason: String): Result<JSONObject> {
+                deniedReasons += requestId to reason
+                if (!deniedSignal.isCompleted) deniedSignal.complete(Unit)
+                return Result.success(JSONObject().put("denied", true))
+            }
+
+            override suspend fun pairCancel(reason: String) = Result.success(PairStatus())
+            override suspend fun onLinkedSuccess() {
+                linkedSuccessCount++
+            }
+        }
+
+        val controller = PhoneLinkTvController(this, sheetOpen, stepFlow, host)
+
+        // 1. Vault locked -> open shows VaultLocked; unlocking + retryScan opens scanner.
+        controller.open()
+        assertEquals(true, sheetOpen.value)
+        assertEquals(PhoneLinkTvStep.VaultLocked, stepFlow.value)
+        vaultLocked = false
+        controller.retryScan()
+        assertEquals(PhoneLinkTvStep.Scan, stepFlow.value)
+
+        // 2. Non-candidate short code rejected cleanly with canRescan=true -> retryScan recovers.
+        controller.onQrScanned("PT-ABCD-1234")
+        val badQrErr = stepFlow.value as PhoneLinkTvStep.Error
+        assertEquals(PhoneLinkTvLogic.ERROR_INVALID_QR, badQrErr.message)
+        assertEquals(true, badQrErr.canRescan)
+        controller.retryScan()
+        assertEquals(PhoneLinkTvStep.Scan, stepFlow.value)
+
+        // 3. Valid candidate QR -> ConfirmSas -> user taps "Numbers don't match" -> denies with mismatch & closes.
+        controller.onQrScanned(tvUri1)
+        val sas1 = withTimeout(2_000L) {
+            stepFlow.first { it is PhoneLinkTvStep.ConfirmSas } as PhoneLinkTvStep.ConfirmSas
+        }
+        assertEquals("4817", sas1.sasCode)
+        assertEquals("Living Room TV", sas1.tvName)
+        controller.deny(reason = "mismatch")
+        withTimeout(2_000L) { deniedSignal.await() }
+        assertEquals(listOf("req-1" to "mismatch"), deniedReasons)
+        assertEquals(false, sheetOpen.value)
+        assertEquals(PhoneLinkTvStep.Scan, stepFlow.value)
+
+        // 4. Reopen -> scan second QR -> ConfirmSas -> approve -> Success + onLinkedSuccess called once.
+        controller.open()
+        controller.onQrScanned(tvUri2)
+        val sas2 = withTimeout(2_000L) {
+            stepFlow.first { it is PhoneLinkTvStep.ConfirmSas } as PhoneLinkTvStep.ConfirmSas
+        }
+        assertEquals("7391", sas2.sasCode)
+        controller.approve()
+        val success = withTimeout(2_000L) {
+            stepFlow.first { it is PhoneLinkTvStep.Success } as PhoneLinkTvStep.Success
+        }
+        assertEquals("Living Room TV", success.tvName)
+        assertEquals(1, linkedSuccessCount)
+        controller.close()
+        assertEquals(false, sheetOpen.value)
+        assertEquals(PhoneLinkTvStep.Scan, stepFlow.value)
+    }
+
+    @Test
     fun loopbackRoutesMapCandidatePairingAndEnsureVaultToHrpc() {
         val accept = mapLoopbackRouteToHrpc("POST", "/v1/pair/accept", JSONObject().put("uri", "peartube://pair/x"))
         assertEquals("pair.accept", accept?.first)

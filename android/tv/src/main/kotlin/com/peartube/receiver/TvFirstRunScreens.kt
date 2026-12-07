@@ -62,6 +62,47 @@ fun TvFirstRunHost(
     model: TvModel,
     onExitApp: () -> Unit,
 ) {
+    TvFirstRunHost(
+        step = step,
+        onLinkPhone = model::startLinkCandidate,
+        onJustBrowse = model::chooseJustBrowse,
+        onStartNewChannel = model::openStartNewChannelConfirm,
+        onNewCode = model::startLinkCandidate,
+        onExpired = model::onQrCodeExpired,
+        onUnlockVault = model::openVaultUnlockOverlay,
+        onCancel = model::cancelLinkCandidate,
+        onMismatch = model::reportSasMismatch,
+        onBackFromFinishing = model::onBackFromFinishing,
+        onRenameDevice = model::renameThisTv,
+        onContinue = model::continueFromLinked,
+        onImportGuestData = model::importGuestData,
+        onKeepGuestDataSeparate = model::keepGuestDataSeparate,
+        onConfirmNewChannel = model::confirmStartNewChannel,
+        onDismissNewChannel = model::dismissStartNewChannelConfirm,
+        onExitApp = onExitApp,
+    )
+}
+
+@Composable
+internal fun TvFirstRunHost(
+    step: TvFirstRunStep,
+    onLinkPhone: () -> Unit = {},
+    onJustBrowse: () -> Unit = {},
+    onStartNewChannel: () -> Unit = {},
+    onNewCode: () -> Unit = {},
+    onExpired: () -> Unit = {},
+    onUnlockVault: () -> Unit = {},
+    onCancel: () -> Unit = {},
+    onMismatch: () -> Unit = {},
+    onBackFromFinishing: () -> Unit = {},
+    onRenameDevice: (String) -> Unit = {},
+    onContinue: () -> Unit = {},
+    onImportGuestData: () -> Unit = {},
+    onKeepGuestDataSeparate: () -> Unit = {},
+    onConfirmNewChannel: () -> Unit = {},
+    onDismissNewChannel: () -> Unit = {},
+    onExitApp: () -> Unit = {},
+) {
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -70,44 +111,44 @@ fun TvFirstRunHost(
     ) {
         when (step) {
             TvFirstRunStep.Welcome -> TvWelcomeScreen(
-                onLinkPhone = model::startLinkCandidate,
-                onJustBrowse = model::chooseJustBrowse,
-                onStartNewChannel = model::openStartNewChannelConfirm,
+                onLinkPhone = onLinkPhone,
+                onJustBrowse = onJustBrowse,
+                onStartNewChannel = onStartNewChannel,
                 onExitApp = onExitApp,
             )
             is TvFirstRunStep.ShowQr -> TvLinkQrScreen(
                 step = step,
-                onNewCode = model::startLinkCandidate,
-                onExpired = model::onQrCodeExpired,
-                onUnlockVault = model::openVaultUnlockOverlay,
-                onCancel = model::cancelLinkCandidate,
+                onNewCode = onNewCode,
+                onExpired = onExpired,
+                onUnlockVault = onUnlockVault,
+                onCancel = onCancel,
             )
             is TvFirstRunStep.CheckSas -> TvLinkSasScreen(
                 step = step,
-                onMismatch = model::reportSasMismatch,
-                onTryAgain = model::startLinkCandidate,
-                onCancel = model::cancelLinkCandidate,
+                onMismatch = onMismatch,
+                onTryAgain = onNewCode,
+                onCancel = onCancel,
             )
             is TvFirstRunStep.Finishing -> TvLinkFinishingScreen(
                 step = step,
-                onBackPressed = model::onBackFromFinishing,
-                onTryAgain = model::startLinkCandidate,
-                onBackToBrowsing = model::cancelLinkCandidate,
+                onBackPressed = onBackFromFinishing,
+                onTryAgain = onNewCode,
+                onBackToBrowsing = onCancel,
             )
             is TvFirstRunStep.Linked -> TvLinkSuccessScreen(
                 step = step,
-                onRenameDevice = model::renameThisTv,
-                onContinue = model::continueFromLinked,
+                onRenameDevice = onRenameDevice,
+                onContinue = onContinue,
             )
             is TvFirstRunStep.GuestDataPrompt -> TvGuestDataImportScreen(
                 step = step,
-                onImport = model::importGuestData,
-                onKeepSeparate = model::keepGuestDataSeparate,
+                onImport = onImportGuestData,
+                onKeepSeparate = onKeepGuestDataSeparate,
             )
             is TvFirstRunStep.ConfirmNewChannel -> TvStartNewChannelScreen(
                 step = step,
-                onConfirm = model::confirmStartNewChannel,
-                onBack = model::dismissStartNewChannelConfirm,
+                onConfirm = onConfirmNewChannel,
+                onBack = onDismissNewChannel,
             )
         }
     }

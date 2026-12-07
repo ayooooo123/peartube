@@ -35,8 +35,11 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.peartube.app.AccountSyncStatus
+import com.peartube.app.IdentityInfo
 import com.peartube.app.LoopbackApi
 import com.peartube.app.RelayPeerSettings
+import com.peartube.app.VaultStatus
 import com.peartube.shared.QrCodeView
 import com.peartube.shared.formatBytes
 import kotlinx.coroutines.delay
@@ -57,7 +60,6 @@ fun TvAccountScreen(model: TvModel) {
     val accountMode = firstRun.accountMode
     val isGuest = accountMode.isGuestLike
     val isLinked = accountMode == TvAccountMode.Linked
-    val isStandalone = accountMode == TvAccountMode.Standalone
 
     var lanDiscovery by remember(settings) { mutableStateOf(settings.lanDiscovery) }
     var privateRouting by remember(settings) { mutableStateOf(settings.privateRouting) }
@@ -90,11 +92,9 @@ fun TvAccountScreen(model: TvModel) {
     }
 
     val writers = identity?.writers.orEmpty()
-    val deviceCount = writers.size.coerceAtLeast(1)
     val guestSummary = remember(firstRun.hasKeptGuestData, firstRun.hasPendingGuestImport, firstRun.accountMode) {
         model.guestDataSummary()
     }
-    val accountLabel = firstRun.accountName.ifBlank { "your phone" }
 
     Column(
         modifier = Modifier.fillMaxSize(),
@@ -126,190 +126,20 @@ fun TvAccountScreen(model: TvModel) {
         ) {
             // Top Account Card (state-specific: Guest / Linked / Standalone)
             item {
-                Column(
-                    Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(18.dp))
-                        .background(TvCard)
-                        .border(1.dp, TvLine, RoundedCornerShape(18.dp))
-                        .padding(20.dp),
-                    verticalArrangement = Arrangement.spacedBy(14.dp),
-                ) {
-                    when {
-                        isGuest -> {
-                            Text(
-                                text = "This TV isn't linked",
-                                color = TvInk,
-                                fontSize = 22.sp,
-                                fontWeight = FontWeight.Bold,
-                            )
-                            Text(
-                                text = "Link it to see your library and history from your phone.",
-                                color = TvDim,
-                                fontSize = 18.sp,
-                                lineHeight = 25.sp,
-                            )
-                            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                                TvFocusButton(
-                                    label = "Link with your phone",
-                                    primary = true,
-                                    onClick = model::startLinkCandidate,
-                                    modifier = Modifier.focusRequester(primaryFocus),
-                                )
-                                TvFocusButton(
-                                    label = "Start a new channel",
-                                    onClick = model::openStartNewChannelConfirm,
-                                )
-                            }
-                        }
-
-                        isLinked -> {
-                            val devicesWord = if (deviceCount == 1) "device" else "devices"
-                            val statusLine = when {
-                                vaultStatus.configured && vaultStatus.locked ->
-                                    "Vault locked · unlock to sync account state"
-                                syncStatus.open ->
-                                    "Up to date · $deviceCount $devicesWord"
-                                else ->
-                                    "Linked · $deviceCount $devicesWord"
-                            }
-                            Row(
-                                Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    Text(
-                                        text = "Linked to $accountLabel",
-                                        color = TvInk,
-                                        fontSize = 22.sp,
-                                        fontWeight = FontWeight.Bold,
-                                    )
-                                    Text(
-                                        text = statusLine,
-                                        color = TvDim,
-                                        fontSize = 18.sp,
-                                    )
-                                }
-                                TvBadge(
-                                    text = if (vaultStatus.configured && vaultStatus.locked) "Locked" else "Linked",
-                                    color = if (vaultStatus.configured && vaultStatus.locked) TvWarn else TvAccent,
-                                    background = if (vaultStatus.configured && vaultStatus.locked) TvWarnSoft else TvAccentSoft,
-                                    fontSize = 15.sp,
-                                )
-                            }
-                            if (showChannelDetails) {
-                                identity?.channel?.takeIf { it.isNotBlank() }?.let { ch ->
-                                    Text(
-                                        text = "Channel key: ${ch.take(16)}…${ch.takeLast(8)}",
-                                        color = TvDim,
-                                        fontSize = 15.sp,
-                                    )
-                                }
-                            }
-                            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                                TvFocusButton(
-                                    label = "Add Another Device",
-                                    primary = true,
-                                    onClick = model::startAddDevice,
-                                    modifier = Modifier.focusRequester(primaryFocus),
-                                )
-                                if (!identity?.channel.isNullOrBlank()) {
-                                    TvFocusButton(
-                                        label = if (showChannelDetails) "Hide Details" else "Details",
-                                        onClick = { showChannelDetails = !showChannelDetails },
-                                    )
-                                }
-                            }
-                            if (TvFirstRunLogic.shouldShowGuestImportInAccount(firstRun, guestSummary)) {
-                                Row(
-                                    Modifier
-                                        .fillMaxWidth()
-                                        .clip(RoundedCornerShape(14.dp))
-                                        .background(TvSurface)
-                                        .border(1.dp, TvLine, RoundedCornerShape(14.dp))
-                                        .padding(horizontal = 16.dp, vertical = 14.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                ) {
-                                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                        Text(
-                                            text = "Guest history on this TV",
-                                            color = TvInk,
-                                            fontSize = 18.sp,
-                                            fontWeight = FontWeight.SemiBold,
-                                        )
-                                        Text(
-                                            text = guestSummary.nonZeroLines().joinToString(" · "),
-                                            color = TvDim,
-                                            fontSize = 15.sp,
-                                        )
-                                    }
-                                    TvFocusButton(
-                                        label = "Add to my account",
-                                        primary = true,
-                                        onClick = model::openGuestDataImportFromAccount,
-                                    )
-                                }
-                            }
-                        }
-
-                        isStandalone -> {
-                            Row(
-                                Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    Text(
-                                        text = "This TV's own channel",
-                                        color = TvInk,
-                                        fontSize = 22.sp,
-                                        fontWeight = FontWeight.Bold,
-                                    )
-                                    Text(
-                                        text = "Add your phone so you don't lose this channel.",
-                                        color = TvDim,
-                                        fontSize = 18.sp,
-                                    )
-                                }
-                                TvBadge(
-                                    text = "This TV",
-                                    color = TvWarn,
-                                    background = TvWarnSoft,
-                                    fontSize = 15.sp,
-                                )
-                            }
-                            if (showChannelDetails) {
-                                identity?.channel?.takeIf { it.isNotBlank() }?.let { ch ->
-                                    Text(
-                                        text = "Channel key: ${ch.take(16)}…${ch.takeLast(8)}",
-                                        color = TvDim,
-                                        fontSize = 15.sp,
-                                    )
-                                }
-                            }
-                            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                                TvFocusButton(
-                                    label = "Add a phone",
-                                    primary = true,
-                                    onClick = model::startAddDevice,
-                                    modifier = Modifier.focusRequester(primaryFocus),
-                                )
-                                TvFocusButton(
-                                    label = "Link with your phone",
-                                    onClick = model::startLinkCandidate,
-                                )
-                                if (!identity?.channel.isNullOrBlank()) {
-                                    TvFocusButton(
-                                        label = if (showChannelDetails) "Hide Details" else "Details",
-                                        onClick = { showChannelDetails = !showChannelDetails },
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
+                TvAccountStatusCard(
+                    firstRun = firstRun,
+                    identity = identity,
+                    syncStatus = syncStatus,
+                    vaultStatus = vaultStatus,
+                    guestSummary = guestSummary,
+                    primaryFocus = primaryFocus,
+                    showChannelDetails = showChannelDetails,
+                    onToggleChannelDetails = { showChannelDetails = !showChannelDetails },
+                    onStartLinkCandidate = model::startLinkCandidate,
+                    onOpenStartNewChannelConfirm = model::openStartNewChannelConfirm,
+                    onStartAddDevice = model::startAddDevice,
+                    onOpenGuestDataImport = model::openGuestDataImportFromAccount,
+                )
             }
 
             // Vault Card (hidden in Guest mode)
@@ -716,5 +546,213 @@ fun TvVaultUnlockOverlay(model: TvModel) {
                 else model.setupPassphraseVault(passphrase)
             },
         )
+    }
+}
+
+@Composable
+internal fun TvAccountStatusCard(
+    firstRun: TvFirstRunState,
+    identity: IdentityInfo?,
+    syncStatus: AccountSyncStatus,
+    vaultStatus: VaultStatus,
+    guestSummary: TvGuestDataSummary,
+    primaryFocus: FocusRequester = remember { FocusRequester() },
+    showChannelDetails: Boolean = false,
+    onToggleChannelDetails: () -> Unit = {},
+    onStartLinkCandidate: () -> Unit = {},
+    onOpenStartNewChannelConfirm: () -> Unit = {},
+    onStartAddDevice: () -> Unit = {},
+    onOpenGuestDataImport: () -> Unit = {},
+) {
+    val accountMode = firstRun.accountMode
+    val isGuest = accountMode.isGuestLike
+    val isLinked = accountMode == TvAccountMode.Linked
+    val isStandalone = accountMode == TvAccountMode.Standalone
+    val deviceCount = identity?.writers.orEmpty().size.coerceAtLeast(1)
+    val accountLabel = firstRun.accountName.ifBlank { "your phone" }
+
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(18.dp))
+            .background(TvCard)
+            .border(1.dp, TvLine, RoundedCornerShape(18.dp))
+            .padding(20.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        when {
+            isGuest -> {
+                Text(
+                    text = "This TV isn't linked",
+                    color = TvInk,
+                    fontSize = 22.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+                Text(
+                    text = "Link it to see your library and history from your phone.",
+                    color = TvDim,
+                    fontSize = 18.sp,
+                    lineHeight = 25.sp,
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    TvFocusButton(
+                        label = "Link with your phone",
+                        primary = true,
+                        onClick = onStartLinkCandidate,
+                        modifier = Modifier.focusRequester(primaryFocus),
+                    )
+                    TvFocusButton(
+                        label = "Start a new channel",
+                        onClick = onOpenStartNewChannelConfirm,
+                    )
+                }
+            }
+
+            isLinked -> {
+                val devicesWord = if (deviceCount == 1) "device" else "devices"
+                val statusLine = when {
+                    vaultStatus.configured && vaultStatus.locked ->
+                        "Vault locked · unlock to sync account state"
+                    syncStatus.open ->
+                        "Up to date · $deviceCount $devicesWord"
+                    else ->
+                        "Linked · $deviceCount $devicesWord"
+                }
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            text = "Linked to $accountLabel",
+                            color = TvInk,
+                            fontSize = 22.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        Text(
+                            text = statusLine,
+                            color = TvDim,
+                            fontSize = 18.sp,
+                        )
+                    }
+                    TvBadge(
+                        text = if (vaultStatus.configured && vaultStatus.locked) "Locked" else "Linked",
+                        color = if (vaultStatus.configured && vaultStatus.locked) TvWarn else TvAccent,
+                        background = if (vaultStatus.configured && vaultStatus.locked) TvWarnSoft else TvAccentSoft,
+                        fontSize = 15.sp,
+                    )
+                }
+                if (showChannelDetails) {
+                    identity?.channel?.takeIf { it.isNotBlank() }?.let { ch ->
+                        Text(
+                            text = "Channel key: ${ch.take(16)}…${ch.takeLast(8)}",
+                            color = TvDim,
+                            fontSize = 15.sp,
+                        )
+                    }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    TvFocusButton(
+                        label = "Add Another Device",
+                        primary = true,
+                        onClick = onStartAddDevice,
+                        modifier = Modifier.focusRequester(primaryFocus),
+                    )
+                    if (!identity?.channel.isNullOrBlank()) {
+                        TvFocusButton(
+                            label = if (showChannelDetails) "Hide Details" else "Details",
+                            onClick = onToggleChannelDetails,
+                        )
+                    }
+                }
+                if (TvFirstRunLogic.shouldShowGuestImportInAccount(firstRun, guestSummary)) {
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(TvSurface)
+                            .border(1.dp, TvLine, RoundedCornerShape(14.dp))
+                            .padding(horizontal = 16.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(
+                                text = "Guest history on this TV",
+                                color = TvInk,
+                                fontSize = 18.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Text(
+                                text = guestSummary.nonZeroLines().joinToString(" · "),
+                                color = TvDim,
+                                fontSize = 15.sp,
+                            )
+                        }
+                        TvFocusButton(
+                            label = "Add to my account",
+                            primary = true,
+                            onClick = onOpenGuestDataImport,
+                        )
+                    }
+                }
+            }
+
+            isStandalone -> {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            text = "This TV's own channel",
+                            color = TvInk,
+                            fontSize = 22.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        Text(
+                            text = "Add your phone so you don't lose this channel.",
+                            color = TvDim,
+                            fontSize = 18.sp,
+                        )
+                    }
+                    TvBadge(
+                        text = "This TV",
+                        color = TvWarn,
+                        background = TvWarnSoft,
+                        fontSize = 15.sp,
+                    )
+                }
+                if (showChannelDetails) {
+                    identity?.channel?.takeIf { it.isNotBlank() }?.let { ch ->
+                        Text(
+                            text = "Channel key: ${ch.take(16)}…${ch.takeLast(8)}",
+                            color = TvDim,
+                            fontSize = 15.sp,
+                        )
+                    }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    TvFocusButton(
+                        label = "Add a phone",
+                        primary = true,
+                        onClick = onStartAddDevice,
+                        modifier = Modifier.focusRequester(primaryFocus),
+                    )
+                    TvFocusButton(
+                        label = "Link with your phone",
+                        onClick = onStartLinkCandidate,
+                    )
+                    if (!identity?.channel.isNullOrBlank()) {
+                        TvFocusButton(
+                            label = if (showChannelDetails) "Hide Details" else "Details",
+                            onClick = onToggleChannelDetails,
+                        )
+                    }
+                }
+            }
+        }
     }
 }

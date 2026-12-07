@@ -3633,13 +3633,21 @@ class AppModel(private val app: Application) {
 
     fun openExternalAlbum(browseId: String = "", title: String, artist: String = "", artUrl: String = "") {
         val cleanTitle = title.trim()
+        val cleanArtist = artist.trim()
         val cleanId = browseId.trim()
         if (cleanTitle.isEmpty() && cleanId.isEmpty()) return
+        // Prefer the user's downloaded local library album directly so locally saved albums
+        // always open instantaneously and never depend on clearnet/relay availability.
+        val localMatch = catalog.value.findAlbumByMeta(cleanTitle, cleanArtist)
+        if (localMatch != null && localMatch.saved > 0) {
+            pushScreen(Screen.AlbumDetail(localMatch.key))
+            return
+        }
         pushScreen(
             Screen.ExternalAlbumDetail(
                 browseId = cleanId,
                 title = cleanTitle,
-                artist = artist.trim(),
+                artist = cleanArtist,
                 artUrl = artUrl,
             ),
         )
@@ -9278,6 +9286,7 @@ class AppModel(private val app: Application) {
 
     private fun syncSettingsDiffToAccount(prev: Settings, next: Settings) {
         if (applyingRemoteSync) return
+        if (vaultStatus.value.configured && vaultStatus.value.locked) return
         val prevByKey = prev.sources.associateBy { it.key.lowercase(Locale.ROOT) }
         val nextByKey = next.sources.associateBy { it.key.lowercase(Locale.ROOT) }
         val now = System.currentTimeMillis()

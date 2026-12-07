@@ -6,11 +6,13 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.json.JSONObject
 import java.net.URI
 import java.net.URLDecoder
@@ -555,7 +557,9 @@ class IpcByteSource(
             if (cancelled.get()) return null
             handle?.let { return it }
             val opened = runBlocking {
-                bridge.mediaOpen(MediaOpenReq(kind = "p2p", key = entryKey, purpose = purpose))
+                withTimeout(MEDIA_OPEN_TIMEOUT_MS) {
+                    bridge.mediaOpen(MediaOpenReq(kind = "p2p", key = entryKey, purpose = purpose))
+                }
             }
             if (cancelled.get() || released.get()) {
                 closeScope.launch { runCatching { bridge.mediaClose(opened.handle) } }
@@ -571,6 +575,8 @@ class IpcByteSource(
         if (cancelled.get()) return -2
         val h = try {
             ensureHandle()
+        } catch (_: TimeoutCancellationException) {
+            return if (cancelled.get()) -2 else -1
         } catch (_: CancellationException) {
             return -2
         } catch (_: Exception) {
@@ -628,7 +634,9 @@ class IpcByteSource(
                         synchronized(lock) { resetStreamLocked() }
                         return@runBlocking -2
                     }
-                    val chunk = curStream?.next()
+                    val chunk = withTimeout(MEDIA_READ_CHUNK_TIMEOUT_MS) {
+                        curStream?.next()
+                    }
                     if (chunk == null) {
                         eof = true
                         synchronized(lock) {
@@ -681,6 +689,9 @@ class IpcByteSource(
                 }
                 filled
             }
+        } catch (_: TimeoutCancellationException) {
+            synchronized(lock) { resetStreamLocked() }
+            return if (cancelled.get()) -2 else if (filled > 0) filled else -1
         } catch (_: CancellationException) {
             synchronized(lock) { resetStreamLocked() }
             return -2
@@ -718,6 +729,8 @@ class IpcByteSource(
         // 8 MiB (16 x 512 KiB Hyperblobs blocks) engages ByteStream's parallel sliding window
         // while keeping in-flight JVM memory strictly bounded even when playback pauses.
         const val STREAM_WINDOW_BYTES = 8L * 1024L * 1024L
+        const val MEDIA_OPEN_TIMEOUT_MS = 15_000L
+        const val MEDIA_READ_CHUNK_TIMEOUT_MS = 20_000L
         val closeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     }
 }

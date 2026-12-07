@@ -1,5 +1,7 @@
 import b4a from 'b4a'
 import { canonicalMetaId } from './meta-wire.js'
+import { fetchIntroDbSegments } from './meta-segments.js'
+import { resolveMetaSegments } from './meta-segments-store.js'
 
 const HEX64_LOWER = /^[0-9a-f]{64}$/
 const IMDB_TT = /^tt\d{5,10}$/
@@ -141,6 +143,15 @@ export function isClearnetMetaBlocked(state) {
   return Boolean(state?.p2pOnlyMetadata?.())
 }
 
+// Segment lookups obey p2pOnlyMetadata exclusively; privateRouting only governs P2P video block sharing.
+export function isP2pOnlyMetadata(state) {
+  return Boolean(
+    state?.p2pOnlyMetadata?.() ||
+    state?.node?.meta?.isP2pOnly?.() ||
+    state?.settings?.get?.('p2pOnlyMetadata')
+  )
+}
+
 export async function handleArtRequest(req, res, url, state, cors) {
   if (req.method !== 'GET' && req.method !== 'HEAD') return false
   const match = url.pathname.match(ART_HASH_PATH)
@@ -250,7 +261,7 @@ export function listMetaSources(state) {
   const meta = state?.node?.meta
   return {
     sources: meta?.listSources?.() || [],
-    p2pOnlyMetadata: isClearnetMetaBlocked(state),
+    p2pOnlyMetadata: isP2pOnlyMetadata(state),
     seedFullMetadata: Boolean(meta?.isSeedFull?.()),
     peerMesh: meta?.peerStats?.() || null
   }
@@ -293,7 +304,7 @@ export async function updateMetaSources(state, payload, { requireNode, notify = 
   return {
     ...(source ? { source } : {}),
     sources,
-    p2pOnlyMetadata: isClearnetMetaBlocked(state),
+    p2pOnlyMetadata: isP2pOnlyMetadata(state),
     seedFullMetadata: Boolean(n.meta.isSeedFull?.()),
     peerMesh: n.meta.peerStats?.() || null
   }
@@ -312,7 +323,7 @@ export async function deleteMetaSource(state, key, { requireNode, notify = null 
   return {
     ...res,
     sources,
-    p2pOnlyMetadata: isClearnetMetaBlocked(state),
+    p2pOnlyMetadata: isP2pOnlyMetadata(state),
     seedFullMetadata: Boolean(n.meta.isSeedFull?.()),
     peerMesh: n.meta.peerStats?.() || null
   }
@@ -420,6 +431,19 @@ export async function getMetaListSerialized(meta, rawKind, rawSlug) {
   }
 }
 
+export async function getMetaSegmentsSerialized(
+  state,
+  params = {},
+  { fetchSegments = fetchIntroDbSegments, now = Date.now, tempErrorBackoffMs } = {}
+) {
+  return resolveMetaSegments(state, params, {
+    isP2pOnly: isP2pOnlyMetadata,
+    fetchSegments,
+    now,
+    tempErrorBackoffMs
+  })
+}
+
 export async function handleMetaApiRoute(req, url, state, { body, requireNode, srv }) {
   const path = url.pathname
   if (!path.startsWith('/v1/meta/')) return undefined
@@ -446,6 +470,14 @@ export async function handleMetaApiRoute(req, url, state, { body, requireNode, s
       kind: url.searchParams.get('kind') || '',
       q: url.searchParams.get('q') || '',
       limit: url.searchParams.get('limit')
+    })
+  }
+  if (req.method === 'GET' && path === '/v1/meta/segments') {
+    return getMetaSegmentsSerialized(state, {
+      imdbId: url.searchParams.get('imdbId') || url.searchParams.get('imdb_id') || '',
+      season: url.searchParams.get('season'),
+      episode: url.searchParams.get('episode'),
+      isMovie: url.searchParams.get('isMovie') ?? url.searchParams.get('is_movie')
     })
   }
   const cardMatch = req.method === 'GET' && path.match(META_CARD_PATH)

@@ -8,6 +8,7 @@ import {
   getMetaCardSerialized,
   getMetaDetailSerialized,
   getMetaListSerialized,
+  getMetaSegmentsSerialized,
   isClearnetMetaBlocked,
   listMetaSources,
   searchMetaSerialized,
@@ -258,6 +259,7 @@ function buildHandlers(getState, { ensureHttpBridge = null, notify = null } = {}
       getMetaDetailSerialized(requireFeature(S().node?.meta, 'Metadata'), id),
     'meta.list': async ({ kind, slug } = {}) =>
       getMetaListSerialized(requireFeature(S().node?.meta, 'Metadata'), kind, slug),
+    'meta.segments': async (params = {}) => getMetaSegmentsSerialized(S(), params),
     'meta.cache': async (params = {}) => {
       const st = S()
       return cacheLocalMetaPayload(st, params, {
@@ -287,7 +289,21 @@ function buildHandlers(getState, { ensureHttpBridge = null, notify = null } = {}
     },
     'chromecast.control': async (params = {}) =>
       requireFeature(S().chromecast, 'Chromecast').control(params),
-    'chromecast.stop': async () => requireFeature(S().chromecast, 'Chromecast').stop()
+    'chromecast.stop': async () => requireFeature(S().chromecast, 'Chromecast').stop(),
+
+    // Identity & Pairing
+    'identity.get': async () => requireFeature(S().node, 'Node').identity(),
+    'identity.ensureVault': async () => requireFeature(S().node, 'Node').ensureVault(),
+    'pair.status': async () => requireFeature(S().node, 'Node').pairStatus(),
+    'pair.start': async (params = {}) => requireFeature(S().node, 'Node').pairStart(params),
+    'pair.cancel': async ({ reason = 'cancelled' } = {}) =>
+      requireFeature(S().node, 'Node').pairCancel(reason),
+    'pair.accept': async (params = {}) => requireFeature(S().node, 'Node').pairAccept(params),
+    'pair.approve': async ({ requestId = '' } = {}) =>
+      requireFeature(S().node, 'Node').pairApprove(requestId),
+    'pair.deny': async ({ requestId = '', reason = 'denied' } = {}) =>
+      requireFeature(S().node, 'Node').pairDeny(requestId, reason),
+    'pair.join': async (params = {}) => requireFeature(S().node, 'Node').pairJoin(params)
   }
 }
 

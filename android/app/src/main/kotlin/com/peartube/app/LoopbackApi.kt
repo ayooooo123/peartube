@@ -1294,8 +1294,15 @@ fun resolveLoopbackThumbUrl(apiUrl: String?, rawPath: String): String? {
         return "$base$path"
     }
     if (path.startsWith("http://127.0.0.1:", ignoreCase = true) ||
-        path.startsWith("http://localhost:", ignoreCase = true)
+        path.startsWith("http://localhost:", ignoreCase = true) ||
+        path.startsWith("http://[::1]:", ignoreCase = true) ||
+        path.startsWith("http://peartube.ipc/", ignoreCase = true)
     ) {
+        val base = apiUrl?.trim()?.trimEnd('/')
+        if (!base.isNullOrEmpty() && path.startsWith("http://peartube.ipc/", ignoreCase = true)) {
+            val rest = path.substring("http://peartube.ipc".length)
+            return "$base$rest"
+        }
         return path
     }
     return null
@@ -1633,7 +1640,7 @@ class LoopbackApi(private val baseUrlProvider: () -> String?) {
     }
 
     internal companion object {
-        private val HRPC_BOUNDED_META_METHODS = setOf("meta.search", "meta.list")
+        private val HRPC_BOUNDED_META_METHODS = setOf("meta.search", "meta.list", "meta.segments")
 
         internal fun shouldEnforceHrpcReadTimeout(hrpcMethod: String): Boolean =
             hrpcMethod in HRPC_BOUNDED_META_METHODS

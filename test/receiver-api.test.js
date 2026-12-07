@@ -17,7 +17,8 @@ import { openPeerApi } from '../src/peer-api.js'
 const ROOT = new URL('..', import.meta.url).pathname
 const BARE_BIN = join(ROOT, 'node_modules/.bin/bare')
 const WORKER_URL = new URL('../worklet/worker.js', import.meta.url).href
-const TEST_MNEMONIC = 'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about'
+const TEST_MNEMONIC =
+  'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about'
 
 const BARE_HARNESS = [
   "import net from 'bare-net'",
@@ -29,7 +30,7 @@ const BARE_HARNESS = [
   'await import(env.PEARTUBE_TEST_WORKER_URL)'
 ].join('\n')
 
-function reqJson (baseUrl, path, { method = 'GET', headers = {}, body } = {}) {
+function reqJson(baseUrl, path, { method = 'GET', headers = {}, body } = {}) {
   const u = new URL(path, baseUrl)
   return new Promise((resolve, reject) => {
     const reqHeaders = { ...headers }
@@ -39,44 +40,47 @@ function reqJson (baseUrl, path, { method = 'GET', headers = {}, body } = {}) {
       if (!reqHeaders['content-type']) reqHeaders['content-type'] = 'application/json'
       reqHeaders['content-length'] = String(Buffer.byteLength(payload))
     }
-    const req = httpRequest({
-      host: u.hostname,
-      port: u.port,
-      path: `${u.pathname}${u.search}`,
-      method,
-      headers: reqHeaders
-    }, res => {
-      const chunks = []
-      res.on('data', chunk => chunks.push(chunk))
-      res.once('end', () => {
-        const text = Buffer.concat(chunks).toString('utf8')
-        let json = null
-        try {
-          json = text ? JSON.parse(text) : null
-        } catch {
-          json = { raw: text }
-        }
-        resolve({ status: res.statusCode, json, text })
-      })
-      res.once('error', reject)
-    })
+    const req = httpRequest(
+      {
+        host: u.hostname,
+        port: u.port,
+        path: `${u.pathname}${u.search}`,
+        method,
+        headers: reqHeaders
+      },
+      (res) => {
+        const chunks = []
+        res.on('data', (chunk) => chunks.push(chunk))
+        res.once('end', () => {
+          const text = Buffer.concat(chunks).toString('utf8')
+          let json = null
+          try {
+            json = text ? JSON.parse(text) : null
+          } catch {
+            json = { raw: text }
+          }
+          resolve({ status: res.statusCode, json, text })
+        })
+        res.once('error', reject)
+      }
+    )
     req.once('error', reject)
     if (payload !== null) req.write(payload)
     req.end()
   })
 }
 
-async function waitFor (fn, { timeoutMs = 15_000, intervalMs = 100, label = 'condition' } = {}) {
+async function waitFor(fn, { timeoutMs = 15_000, intervalMs = 100, label = 'condition' } = {}) {
   const deadline = Date.now() + timeoutMs
   while (Date.now() < deadline) {
     const val = await fn()
     if (val) return val
-    await new Promise(resolve => setTimeout(resolve, intervalMs))
+    await new Promise((resolve) => setTimeout(resolve, intervalMs))
   }
   throw new Error(`Timed out waiting for ${label}`)
 }
 
-async function spawnBareWorker (extraEnv = {}) {
+async function spawnBareWorker(extraEnv = {}) {
   const pending = new Map()
   const events = []
   const logs = []
@@ -84,7 +88,7 @@ async function spawnBareWorker (extraEnv = {}) {
   let socket = null
   let buf = ''
 
-  function failPending (reason) {
+  function failPending(reason) {
     for (const { reject, timer } of pending.values()) {
       clearTimeout(timer)
       reject(new Error(reason))
@@ -92,7 +96,7 @@ async function spawnBareWorker (extraEnv = {}) {
     pending.clear()
   }
 
-  function handleMessage (msg) {
+  function handleMessage(msg) {
     if (msg.id !== undefined) {
       const entry = pending.get(msg.id)
       if (!entry) return
@@ -105,10 +109,10 @@ async function spawnBareWorker (extraEnv = {}) {
     events.push(msg)
   }
 
-  const server = createTcpServer(conn => {
+  const server = createTcpServer((conn) => {
     const channel = attachStow(conn)
     socket = channel
-    channel.on('data', chunk => {
+    channel.on('data', (chunk) => {
       buf += chunk.toString('utf8')
       for (let idx = buf.indexOf('\n'); idx !== -1; idx = buf.indexOf('\n')) {
         const line = buf.slice(0, idx)
@@ -137,18 +141,29 @@ async function spawnBareWorker (extraEnv = {}) {
     },
     stdio: ['ignore', 'pipe', 'pipe']
   })
-  proc.stdout.on('data', d => logs.push(d.toString('utf8')))
-  proc.stderr.on('data', d => logs.push(d.toString('utf8')))
+  proc.stdout.on('data', (d) => logs.push(d.toString('utf8')))
+  proc.stderr.on('data', (d) => logs.push(d.toString('utf8')))
 
-  const exited = new Promise(resolve => proc.once('exit', (code, signal) => resolve({ code, signal })))
+  const exited = new Promise((resolve) =>
+    proc.once('exit', (code, signal) => resolve({ code, signal }))
+  )
 
   await new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error(`Bare worker IPC timed out: ${logs.join('')}`)), 15_000)
-    server.once('connection', () => { clearTimeout(timer); resolve() })
-    exited.then(e => { clearTimeout(timer); reject(new Error(`Bare worker exited early (${JSON.stringify(e)}): ${logs.join('')}`)) })
+    const timer = setTimeout(
+      () => reject(new Error(`Bare worker IPC timed out: ${logs.join('')}`)),
+      15_000
+    )
+    server.once('connection', () => {
+      clearTimeout(timer)
+      resolve()
+    })
+    exited.then((e) => {
+      clearTimeout(timer)
+      reject(new Error(`Bare worker exited early (${JSON.stringify(e)}): ${logs.join('')}`))
+    })
   })
 
-  function call (method, params = {}, timeoutMs = 30_000) {
+  function call(method, params = {}, timeoutMs = 30_000) {
     const id = nextId++
     return new Promise((resolve, reject) => {
       if (!socket || socket.destroyed) return reject(new Error('Worker IPC not connected'))
@@ -161,10 +176,10 @@ async function spawnBareWorker (extraEnv = {}) {
     })
   }
 
-  async function close () {
+  async function close() {
     failPending('Worker shutting down')
     if (socket && !socket.destroyed) socket.destroy()
-    await new Promise(resolve => server.close(() => resolve()))
+    await new Promise((resolve) => server.close(() => resolve()))
     if (proc.exitCode === null && proc.signalCode === null) {
       proc.kill('SIGTERM')
       const killTimer = setTimeout(() => {
@@ -178,6 +193,7 @@ async function spawnBareWorker (extraEnv = {}) {
   return { call, events, close }
 }
 
+// prettier-ignore
 test('receiverStart starts openPeerApi, returns apiUrl, serves /v1/external/* + /v1/catalog/*, and enforces owner guard', { timeout: 60_000 }, async t => {
   const dir = mkdtempSync(join(tmpdir(), 'peartube-rec-api-'))
   const castStorage = join(dir, 'cast')
@@ -233,7 +249,9 @@ test('receiverStart starts openPeerApi, returns apiUrl, serves /v1/external/* + 
   assert.equal(putCfg.status, 200)
   assert.equal(putCfg.json.ranking.maxResolution, '1080p')
   if (process.platform !== 'win32') {
-    assert.equal(statSync(join(peerStorage, 'external-providers.json')).mode & 0o777, 0o600)
+    const extCfgPath = join(castStorage, 'external-providers.json')
+    assert.equal(existsSync(extCfgPath), true)
+    assert.equal(statSync(extCfgPath).mode & 0o777, 0o600)
   }
 
   // Owner guard blocks DNS-rebinding Host and cross-origin reads on /v1/external/config.
@@ -262,6 +280,7 @@ test('receiverStart starts openPeerApi, returns apiUrl, serves /v1/external/* + 
   assert.equal(badTitle.status, 400)
 })
 
+// prettier-ignore
 test('receiverStart applies settings when !node and dispatches receiverCommand + receiverReportState', { timeout: 60_000 }, async t => {
   const dir = mkdtempSync(join(tmpdir(), 'peartube-rec-cmd-'))
   const castStorage = join(dir, 'cast')
@@ -313,6 +332,7 @@ test('receiverStart applies settings when !node and dispatches receiverCommand +
   assert.equal(castSt.receiverMode.state.positionMs, 4200)
 })
 
+// prettier-ignore
 test('start({ useReceiverKey: true }) followed by receiverStart preserves receiverKeyPair, node, and apiUrl', { timeout: 60_000 }, async t => {
   const dir = mkdtempSync(join(tmpdir(), 'peartube-rec-reopen-'))
   const castStorage = join(dir, 'cast')
@@ -374,6 +394,7 @@ test('start({ useReceiverKey: true }) followed by receiverStart preserves receiv
   assert.equal(browse.json.source, 'p2p-only')
 })
 
+// prettier-ignore
 test('start({ masterSeed, useReceiverKey: true }) joins paired channel in linked storage and receiverStart preserves receiverKeyPair + apiUrl', { timeout: 60_000 }, async t => {
   const dir = mkdtempSync(join(tmpdir(), 'peartube-rec-seed-'))
   const castStorage = join(dir, 'cast')
@@ -431,6 +452,7 @@ test('start({ masterSeed, useReceiverKey: true }) joins paired channel in linked
   assert.equal(browse.json.source, 'p2p-only')
 })
 
+// prettier-ignore
 test('receiverStart validates init and settings before tearing down running receiver or mutating peerStorage', { timeout: 60_000 }, async t => {
   const dir = mkdtempSync(join(tmpdir(), 'peartube-rec-order-'))
   const castStorage = join(dir, 'cast')
@@ -476,7 +498,8 @@ test('receiverStart validates init and settings before tearing down running rece
     body: { ranking: { maxResolution: '1080p', preferHdr: false } }
   })
   assert.equal(putA.status, 200)
-  assert.equal(existsSync(join(peerA, 'external-providers.json')), true)
+  assert.equal(existsSync(join(castStorage, 'external-providers.json')), true)
+  assert.equal(existsSync(join(peerA, 'external-providers.json')), false)
 
   await assert.rejects(
     worker.call('receiverStart', {
@@ -498,7 +521,7 @@ test('receiverStart validates init and settings before tearing down running rece
   assert.equal(existsSync(peerB), false)
 })
 
-async function startExternalMockServers () {
+async function startExternalMockServers() {
   const mediaBytes = Buffer.alloc(64 * 1024, 0x33)
   mediaBytes.set([0x1a, 0x45, 0xdf, 0xa3, 0x9f, 0x42, 0x86, 0x81, 0x01], 0)
   const infoHash = 'a'.repeat(40)
@@ -512,11 +535,16 @@ async function startExternalMockServers () {
       res.end(JSON.stringify(obj))
     }
     if (p === '/rd/user') {
-      if (req.headers.authorization !== 'Bearer rd-tok') return sendJson(401, { error: 'bad_token' })
+      if (req.headers.authorization !== 'Bearer rd-tok')
+        return sendJson(401, { error: 'bad_token' })
       return sendJson(200, { username: 'rd-tester', type: 'premium' })
     }
     if (p === '/rd/torrents/addMagnet') return sendJson(201, { id: 'rd-job-1' })
-    if (p === '/rd/torrents/selectFiles/rd-job-1') { res.writeHead(204); res.end(); return }
+    if (p === '/rd/torrents/selectFiles/rd-job-1') {
+      res.writeHead(204)
+      res.end()
+      return
+    }
     if (p === '/rd/torrents/info/rd-job-1') {
       return sendJson(200, {
         id: 'rd-job-1',
@@ -532,14 +560,17 @@ async function startExternalMockServers () {
         filesize: mediaBytes.length
       })
     }
-    if (p === '/stremio/manifest.json') return sendJson(200, { id: 'mock.stremio', name: 'MockStremio', version: '1.0.0' })
+    if (p === '/stremio/manifest.json')
+      return sendJson(200, { id: 'mock.stremio', name: 'MockStremio', version: '1.0.0' })
     if (p === '/torznab') {
       res.writeHead(200, { 'content-type': 'application/xml' })
       if (u.searchParams.get('t') === 'caps') {
         res.end('<caps><searching><movie-search available="yes"/></searching></caps>')
         return
       }
-      res.end(`<rss><channel><item><title>The.Matrix.1999.1080p.mkv</title><torznab:attr name="infohash" value="${infoHash}"/><torznab:attr name="seeders" value="20"/><torznab:attr name="size" value="${mediaBytes.length}"/></item></channel></rss>`)
+      res.end(
+        `<rss><channel><item><title>The.Matrix.1999.1080p.mkv</title><torznab:attr name="infohash" value="${infoHash}"/><torznab:attr name="seeders" value="20"/><torznab:attr name="size" value="${mediaBytes.length}"/></item></channel></rss>`
+      )
       return
     }
     if (p === '/torrent/echo') return sendJson(200, { ok: true })
@@ -549,7 +580,8 @@ async function startExternalMockServers () {
       if (range) {
         const m = /bytes=(\d+)-(\d*)/.exec(range)
         const start = m ? Number(m[1]) : 0
-        const end = m && m[2] ? Math.min(mediaBytes.length - 1, Number(m[2])) : mediaBytes.length - 1
+        const end =
+          m && m[2] ? Math.min(mediaBytes.length - 1, Number(m[2])) : mediaBytes.length - 1
         const slice = mediaBytes.subarray(start, end + 1)
         res.writeHead(206, {
           'content-type': 'video/x-matroska',
@@ -577,18 +609,20 @@ async function startExternalMockServers () {
   })
   httpUrl = `http://127.0.0.1:${httpSrv.address().port}`
 
-  const nntpSrv = createTcpServer(sock => {
+  const nntpSrv = createTcpServer((sock) => {
     sock.write('200 MockNNTP ready\r\n')
     let buf = ''
-    sock.on('data', chunk => {
+    sock.on('data', (chunk) => {
       buf += chunk.toString('latin1')
       for (let idx = buf.indexOf('\r\n'); idx !== -1; idx = buf.indexOf('\r\n')) {
         const line = buf.slice(0, idx)
         buf = buf.slice(idx + 2)
         if (line.startsWith('AUTHINFO USER ')) sock.write('381 Pass required\r\n')
         else if (line.startsWith('AUTHINFO PASS ')) sock.write('281 Auth ok\r\n')
-        else if (line === 'QUIT') { sock.write('205 Bye\r\n'); sock.end() }
-        else sock.write('500 Unknown\r\n')
+        else if (line === 'QUIT') {
+          sock.write('205 Bye\r\n')
+          sock.end()
+        } else sock.write('500 Unknown\r\n')
       }
     })
   })
@@ -601,13 +635,15 @@ async function startExternalMockServers () {
   return {
     httpUrl,
     nntpPort,
-    close: () => Promise.all([
-      new Promise(resolve => httpSrv.close(() => resolve())),
-      new Promise(resolve => nntpSrv.close(() => resolve()))
-    ])
+    close: () =>
+      Promise.all([
+        new Promise((resolve) => httpSrv.close(() => resolve())),
+        new Promise((resolve) => nntpSrv.close(() => resolve()))
+      ])
   }
 }
 
+// prettier-ignore
 test('receiverStart allows loopback provider tests for all 5 kinds while refusing 169.254.169.254', { timeout: 60_000 }, async t => {
   const dir = mkdtempSync(join(tmpdir(), 'peartube-rec-ext-test-'))
   const mocks = await startExternalMockServers()
@@ -663,6 +699,7 @@ test('receiverStart allows loopback provider tests for all 5 kinds while refusin
   }
 })
 
+// prettier-ignore
 test('resolve + save with 16-hex candidateId as id or omitted id falls back to canonical clip:... and completes', { timeout: 60_000 }, async t => {
   const dir = mkdtempSync(join(tmpdir(), 'peartube-rec-ext-save-'))
   const mocks = await startExternalMockServers()
@@ -746,6 +783,7 @@ test('resolve + save with 16-hex candidateId as id or omitted id falls back to c
   assert.equal(doneOmitted.id, saveOmitted.json.id)
 })
 
+// prettier-ignore
 test('openPeerApi respects PEARTUBE_ALLOW_PRIVATE_URLS when allowPrivateUrls is omitted', { timeout: 60_000 }, async t => {
   const dir = mkdtempSync(join(tmpdir(), 'peartube-peer-api-env-'))
   const mocks = await startExternalMockServers()

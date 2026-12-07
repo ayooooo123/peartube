@@ -608,6 +608,10 @@ built and signed only on the release Mac (`android/release.sh`, `android/release
 signed by the pinned release key) and attached to the release with `gh release upload`.
 The scripts pass `-Ppeartube.signRelease`; without it, `help`, debug and a hand-run `assembleRelease` read
 no passwords, and the release build is unsigned. A `-Ppeartube.dev` build never reads the release passwords.
+## Attribution
+
+- Skip-segment timestamps (`intro`, `recap`, `outro`, `post_credits`) fetched by `/v1/meta/segments` come from [IntroDB](https://introdb.app) and are licensed under the [Open Database License (ODbL) 1.0](https://opendatacommons.org/licenses/odbl/1-0/).
+
 ## History
 
 The previous platform (apps, channels, HRPC, transcoding, custody proofs) is tagged

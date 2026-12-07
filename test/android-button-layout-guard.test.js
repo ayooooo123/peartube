@@ -47,3 +47,19 @@ test('Android SettingsScreen and PlayScreen avoid rigid .height() clipping on He
     )
   }
 })
+
+test('Android MusicPlayerScreens wraps Copy link + Save to Library in FlowRow without rigid 30dp pills', () => {
+  const src = readFileSync(join(UI_DIR, 'MusicPlayerScreens.kt'), 'utf8')
+  const marker = src.indexOf('val copyLink = track.copyableSourceLink()')
+  assert.ok(marker >= 0, 'Missing copyableSourceLink block in MusicPlayerScreens.kt')
+  const block = src.slice(marker, marker + 3500)
+  assert.ok(
+    block.includes('FlowRow('),
+    'MusicPlayerScreens inline source + Save to Library + Copy link strip must use FlowRow so Copy link never clips off-screen'
+  )
+  assert.equal(
+    block.includes('.height(30.dp)'),
+    false,
+    'MusicPlayerScreens Save/Copy pills must use .heightIn(min = ...) instead of rigid .height(30.dp)'
+  )
+})

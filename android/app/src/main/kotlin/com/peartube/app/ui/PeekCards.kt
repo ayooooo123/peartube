@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -300,7 +301,7 @@ private fun LibraryTitlePeekContent(
                 },
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(44.dp),
+                    .heightIn(min = 44.dp),
             )
 
             Row(
@@ -478,7 +479,7 @@ private fun LibraryAlbumPeekContent(
                 },
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(44.dp),
+                    .heightIn(min = 44.dp),
             )
 
             Row(
@@ -659,7 +660,7 @@ private fun DiscoverCinemaPeekContent(
                 },
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(44.dp),
+                    .heightIn(min = 44.dp),
             )
 
             Row(
@@ -866,7 +867,7 @@ private fun DiscoverVideoPeekContent(
                 },
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(44.dp),
+                    .heightIn(min = 44.dp),
             )
 
             Row(
@@ -992,7 +993,7 @@ private fun DiscoverAlbumPeekContent(
                 },
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(44.dp),
+                    .heightIn(min = 44.dp),
             )
 
             PeekGlassPillButton(
@@ -1170,7 +1171,7 @@ fun TonightsPickDialog(
                                     onDismiss()
                                     model.selectRoom(Room.Discover)
                                 },
-                                modifier = Modifier.fillMaxWidth().height(44.dp),
+                                modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp),
                             )
                         }
                     }
@@ -1476,7 +1477,7 @@ private fun TonightsPickCardBody(
                 },
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(44.dp),
+                    .heightIn(min = 44.dp),
             )
 
             Row(
@@ -1683,11 +1684,11 @@ private fun PeekGlassPillButton(
     val effectiveTint = if (enabled) tint else tint.copy(alpha = 0.45f)
     Row(
         modifier = modifier
-            .height(38.dp)
+            .heightIn(min = 38.dp)
             .clip(PillShape)
             .background(if (enabled) CardElevated else CardElevated.copy(alpha = 0.50f))
             .then(if (enabled) Modifier.clickable(onClick = onClick) else Modifier)
-            .padding(horizontal = 10.dp),
+            .padding(horizontal = 10.dp, vertical = 4.dp),
         horizontalArrangement = Arrangement.Center,
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -1704,6 +1705,7 @@ private fun PeekGlassPillButton(
             fontSize = 12.sp,
             fontWeight = FontWeight.SemiBold,
             maxLines = 1,
+            softWrap = false,
             overflow = TextOverflow.Ellipsis,
         )
     }

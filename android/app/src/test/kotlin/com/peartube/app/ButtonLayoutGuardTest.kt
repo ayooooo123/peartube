@@ -62,4 +62,20 @@ class ButtonLayoutGuardTest {
             )
         }
     }
+
+    @Test
+    fun musicPlayerInlineActionsWrapInFlowRowWithoutRigidPillHeights() {
+        val src = uiFile("MusicPlayerScreens.kt")
+        val marker = src.indexOf("val copyLink = track.copyableSourceLink()")
+        assertTrue("Missing copyableSourceLink block in MusicPlayerScreens.kt", marker >= 0)
+        val block = src.substring(marker, minOf(src.length, marker + 3500))
+        assertTrue(
+            "MusicPlayerScreens inline source/Save/Copy actions must use FlowRow",
+            block.contains("FlowRow("),
+        )
+        assertTrue(
+            "MusicPlayerScreens inline Save/Copy pills must not use rigid .height(30.dp)",
+            !block.contains(".height(30.dp)"),
+        )
+    }
 }

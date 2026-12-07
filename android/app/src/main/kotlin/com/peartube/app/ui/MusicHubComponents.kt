@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -268,16 +269,16 @@ internal fun QuickPicksPagerSection(
                         }
                         Row(
                             modifier = Modifier
-                                .height(28.dp)
+                                .heightIn(min = 30.dp)
                                 .clip(PillShape)
                                 .background(CardBg)
                                 .clickable(onClick = onPlayAll)
-                                .padding(horizontal = 11.dp),
+                                .padding(horizontal = 11.dp, vertical = 4.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
                             Icon(PlayIcon, null, tint = Pearl, modifier = Modifier.size(13.dp))
-                            Text("Play all", color = Ink, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                            Text("Play all", color = Ink, fontSize = 12.sp, fontWeight = FontWeight.Medium, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                         }
                     }
                 }
@@ -295,11 +296,11 @@ internal fun QuickPicksPagerSection(
                     val active = mood.id == selectedMood
                     Box(
                         modifier = Modifier
-                            .height(30.dp)
+                            .heightIn(min = 32.dp)
                             .clip(PillShape)
                             .background(if (active) Pearl else CardBg)
                             .clickable { onSelectMood(mood.id) }
-                            .padding(horizontal = 12.dp),
+                            .padding(horizontal = 12.dp, vertical = 4.dp),
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
@@ -308,6 +309,8 @@ internal fun QuickPicksPagerSection(
                             fontSize = 12.sp,
                             fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
                             maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
                 }

@@ -263,15 +263,15 @@ class PearTubeIpcTest {
         val source = IpcByteSource(bridge, "album:test:s01e01")
         val direct = ByteBuffer.allocateDirect(100_000)
         val got = ByteArray(100_000)
-        var totalRead = 0
-        while (totalRead < 100_000) {
-            val n = source.readAt(12_345L + totalRead, direct, 100_000 - totalRead)
-            assertTrue("Expected positive read, got $n", n > 0)
+        var n = 0
+        while (n < 100_000) {
+            val read = source.readAt(12_345L + n, direct, 100_000 - n)
+            assertTrue("Expected positive read, got $read", read > 0)
             direct.flip()
-            direct.get(got, totalRead, n)
-            totalRead += n
+            direct.get(got, n, read)
+            n += read
         }
-        assertEquals(100_000, totalRead)
+        assertEquals(100_000, n)
         assertArrayEquals(payload.copyOfRange(12_345, 112_345), got)
         source.release()
 

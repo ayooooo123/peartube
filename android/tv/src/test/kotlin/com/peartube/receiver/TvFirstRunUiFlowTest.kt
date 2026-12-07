@@ -23,9 +23,11 @@ import com.peartube.app.IdentityInfo
 import com.peartube.app.PairEvent
 import com.peartube.app.PairStatus
 import com.peartube.app.Settings
+import com.peartube.app.SourceSpec
 import com.peartube.app.Status
 import com.peartube.app.TrafficRoutes
 import com.peartube.app.VaultStatus
+import com.peartube.app.WatchProgress
 import com.peartube.app.WriterInfo
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -34,6 +36,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.StandardTestDispatcher
+import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -45,6 +48,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.android.controller.ActivityController
 import org.robolectric.annotation.Config
 import java.io.File
 import java.nio.file.Files
@@ -59,14 +63,15 @@ class TvFirstRunUiFlowTest {
     @get:Rule
     val rule = createEmptyComposeRule(dispatcher)
 
-    private lateinit var activity: ComponentActivity
     private lateinit var tempDir: File
-    private lateinit var testScope: CoroutineScope
+    private val activeSessions = mutableListOf<TvUiTestSession>()
 
     private val validToken = "A".repeat(64)
     private val validPk = "0123456789abcdef".repeat(4)
     private val linkedChannel = "a".repeat(64)
+    private val standaloneChannel = "b".repeat(64)
     private val linkedStoragePath = "/data/user/0/com.peartube.receiver.dev/files/trackers/linked"
+    private val standaloneStoragePath = "/data/user/0/com.peartube.receiver.dev/files/trackers/channels-v2"
 
     private fun testStatus(
         guest: Boolean = false,
@@ -88,19 +93,269 @@ class TvFirstRunUiFlowTest {
         storageDir = storageDir,
     )
 
+    private inner class TvUiTestSession(
+        initialSettings: Settings = Settings(),
+        initialWatchHistory: Map<String, WatchProgress> = emptyMap(),
+        hasLinkedStorage: Boolean = false,
+        hasExistingIdentityOnDisk: Boolean = false,
+        var returnLegacyNonCandidateQr: Boolean = false,
+        var failNextAccountPut: Boolean = false,
+        awaitFinishingTimeout: (suspend () -> Unit)? = null,
+    ) {
+        val scope = CoroutineScope(SupervisorJob() + dispatcher)
+        val activityController: ActivityController<ComponentActivity> =
+            Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        val activity: ComponentActivity = activityController.get()
+
+        var settings: Settings = initialSettings
+        var status: Status = testStatus(guest = !hasExistingIdentityOnDisk)
+        var watchHistory: Map<String, WatchProgress> = initialWatchHistory
+        var showAccountS8 = mutableStateOf(false)
+
+        var ensureVaultCalls = 0
+        var migrateLibraryCalls = 0
+        var navigateHomeCalls = 0
+        var observedReopenFlags: Pair<Boolean, Boolean>? = null
+        val accountPutKeys = mutableListOf<String>()
+        val openedChannelUris = mutableListOf<String>()
+
+        // Boot strictly from persisted files in tempDir (mirrors TvModel cold startup).
+        val persistedOnBoot: TvPersistedAccountChoice = TvPersistedAccountChoice.load(tempDir)
+        val stateFlow = MutableStateFlow(
+            TvFirstRunLogic.initialState(
+                persisted = persistedOnBoot,
+                settings = settings,
+                hasLinkedStorage = hasLinkedStorage,
+                hasExistingIdentityOnDisk = hasExistingIdentityOnDisk,
+            ),
+        )
+
+        val actions: TvFirstRunAccountActions = TvFirstRunAccountActions(
+            scope = scope,
+            diskIo = dispatcher,
+            castDir = tempDir,
+            stateFlow = stateFlow,
+            host = object : TvFirstRunAccountActionsHost {
+                override fun isVaultLocked() = false
+                override fun defaultDeviceName() = "Living Room TV"
+                override fun currentSettings() = settings
+                override fun currentStatus() = status
+                override fun currentWatchHistory() = watchHistory
+                override fun localOwnPublishedEntryCount() = 0
+
+                override suspend fun ensureVault() {
+                    ensureVaultCalls++
+                }
+
+                override suspend fun startStandaloneNodeAndReceiver(
+                    settings: Settings,
+                    deviceName: String,
+                ): Pair<Status, String?> {
+                    val started = testStatus(
+                        guest = false,
+                        channel = standaloneChannel,
+                        writable = true,
+                        storageDir = standaloneStoragePath,
+                    )
+                    return started to "http://127.0.0.1:49737"
+                }
+
+                override suspend fun migrateLocalLibrary() {
+                    migrateLibraryCalls++
+                }
+
+                override suspend fun accountPut(key: String, value: JSONObject) {
+                    if (failNextAccountPut) {
+                        throw IllegalStateException("Simulated accountPut failure")
+                    }
+                    accountPutKeys += key
+                }
+
+                override suspend fun openChannelUri(uri: String) {
+                    openedChannelUris += uri
+                }
+
+                override fun onNodeStatusAndApiUpdated(status: Status, apiUrl: String?) {
+                    this@TvUiTestSession.status = status
+                }
+
+                override fun onSettingsUpdated(next: Settings) {
+                    settings = next
+                }
+
+                override fun onAccountEpochBumped() = Unit
+                override fun onNavigateHome() {
+                    navigateHomeCalls++
+                }
+
+                override fun onNotice(message: String) = Unit
+                override fun onRefreshCore() = Unit
+                override fun onSyncFromAccount() = Unit
+            },
+        ).also { it.loadKeptGuestSnapshotFromDisk() }
+
+        val linkingController: TvCandidateLinkingController = TvCandidateLinkingController(
+            scope = scope,
+            stateFlow = stateFlow,
+            awaitFinishingTimeout = awaitFinishingTimeout ?: {
+                kotlinx.coroutines.delay(TvFirstRunLogic.FINISHING_TIMEOUT_MS)
+            },
+            host = object : TvCandidateLinkingHost {
+                override fun isVaultLocked() = false
+                override fun defaultDeviceName() = "Living Room TV"
+                override fun currentSettings() = settings
+                override fun currentStatus() = status
+                override fun guestDataSummary() = actions.guestDataSummary()
+
+                override fun onBeforeStartLinking() {
+                    actions.snapshotPreLinkGuestData()
+                }
+
+                override suspend fun pairStartCandidate(deviceName: String, ttlMs: Long): PairStatus {
+                    return if (returnLegacyNonCandidateQr) {
+                        PairStatus(
+                            active = true,
+                            mode = "inviter",
+                            sessionId = "legacy-1",
+                            qrPayload = "peartube://pair/$validToken",
+                            expiresAt = System.currentTimeMillis() + ttlMs,
+                        )
+                    } else {
+                        PairStatus(
+                            active = true,
+                            mode = "candidate",
+                            sessionId = "sess-ui-1",
+                            qrPayload = "peartube://pair/$validToken?m=c&pk=$validPk",
+                            expiresAt = System.currentTimeMillis() + ttlMs,
+                            state = "waiting",
+                        )
+                    }
+                }
+
+                override suspend fun pairCancel(reason: String) = PairStatus(active = false)
+
+                override suspend fun reopenLinkedNode(
+                    settings: Settings,
+                    deviceName: String,
+                    keepCurrentStorage: Boolean,
+                    skipAutoMigrate: Boolean,
+                ): Pair<Status, String?> {
+                    observedReopenFlags = keepCurrentStorage to skipAutoMigrate
+                    val linked = testStatus(
+                        guest = false,
+                        channel = linkedChannel,
+                        writable = true,
+                        storageDir = linkedStoragePath,
+                    )
+                    status = linked
+                    return linked to "http://127.0.0.1:49737"
+                }
+
+                override suspend fun fetchStatus() = testStatus(
+                    guest = false,
+                    channel = linkedChannel,
+                    writable = true,
+                    storageDir = linkedStoragePath,
+                )
+
+                override suspend fun fetchIdentity() = IdentityInfo(
+                    channel = linkedChannel,
+                    writable = true,
+                    writers = listOf(
+                        WriterInfo(key = "w1", alias = "Pixel Phone"),
+                        WriterInfo(key = "w2", alias = "Living Room TV"),
+                    ),
+                )
+
+                override suspend fun fetchAccountSyncStatus() = AccountSyncStatus(open = true)
+                override suspend fun fetchLibraryEntries(): List<Entry> = emptyList()
+
+                override suspend fun persistLinkedChoice(
+                    newState: TvFirstRunState,
+                    guestDataSummary: TvGuestDataSummary,
+                    commitGate: TvFinishingCommitGate,
+                ): Boolean {
+                    if (guestDataSummary.hasAny) {
+                        actions.writeKeptGuestSnapshotToDisk()
+                    }
+                    if (!commitGate.tryBeginCommit()) return false
+                    actions.writeAccountChoiceToDisk(newState)
+                    commitGate.markCommitted()
+                    return true
+                }
+
+                override suspend fun onLinkedVerified(
+                    verifiedChannelKey: String,
+                    settings: Settings,
+                    status: Status,
+                    identity: IdentityInfo,
+                    syncStatus: AccountSyncStatus,
+                    entries: List<Entry>,
+                    newState: TvFirstRunState,
+                ) = Unit
+            },
+        )
+
+        init {
+            activeSessions += this
+            activityController.windowFocusChanged(true)
+            activity.setContent {
+                val state by stateFlow.collectAsState()
+                val step = state.activeStep
+                if (step != null) {
+                    TvFirstRunHost(
+                        step = step,
+                        onLinkPhone = { linkingController.startLinkCandidate() },
+                        onJustBrowse = { actions.chooseJustBrowse() },
+                        onStartNewChannel = { actions.openStartNewChannelConfirm() },
+                        onNewCode = { linkingController.startLinkCandidate() },
+                        onExpired = { linkingController.onQrCodeExpired() },
+                        onCancel = { linkingController.cancelLinkCandidate() },
+                        onMismatch = { linkingController.reportSasMismatch() },
+                        onBackFromFinishing = { linkingController.onBackFromFinishing() },
+                        onContinue = { actions.continueFromLinked() },
+                        onImportGuestData = { actions.importGuestData() },
+                        onKeepGuestDataSeparate = { actions.keepGuestDataSeparate() },
+                        onConfirmNewChannel = { actions.confirmStartNewChannel() },
+                        onDismissNewChannel = { actions.dismissStartNewChannelConfirm() },
+                    )
+                } else if (showAccountS8.value) {
+                    TvAccountStatusCard(
+                        firstRun = state,
+                        identity = IdentityInfo(
+                            channel = state.linkedChannelKey.ifBlank { linkedChannel },
+                            writable = state.accountMode.hasChannel,
+                            writers = listOf(
+                                WriterInfo(key = "w1", alias = "Pixel Phone"),
+                                WriterInfo(key = "w2", alias = "Living Room TV"),
+                            ),
+                        ),
+                        syncStatus = AccountSyncStatus(open = true),
+                        vaultStatus = VaultStatus(),
+                        guestSummary = actions.guestDataSummary(),
+                        onStartLinkCandidate = { linkingController.startLinkCandidate() },
+                        onOpenStartNewChannelConfirm = { actions.openStartNewChannelConfirm() },
+                        onOpenGuestDataImport = { actions.openGuestDataImportFromAccount() },
+                    )
+                }
+            }
+        }
+
+        fun destroy() {
+            scope.cancel()
+            activityController.pause().stop().destroy()
+            activeSessions.remove(this)
+        }
+    }
+
     @Before
     fun setUp() {
         tempDir = Files.createTempDirectory("tv-firstrun-ui-flow-").toFile()
-        testScope = CoroutineScope(SupervisorJob() + dispatcher)
-        activity = Robolectric.buildActivity(ComponentActivity::class.java)
-            .setup()
-            .windowFocusChanged(true)
-            .get()
     }
 
     @After
     fun tearDown() {
-        testScope.cancel()
+        activeSessions.toList().forEach { it.destroy() }
         tempDir.deleteRecursively()
     }
 
@@ -124,47 +379,11 @@ class TvFirstRunUiFlowTest {
     }
 
     @Test
-    fun welcomeRendersThreePathsWithoutRecoveryPhraseAndJustBrowsePersistsAcrossColdRecreation() {
-        val initialPersisted = TvPersistedAccountChoice.load(tempDir)
-        val stateFlow = MutableStateFlow(
-            TvFirstRunLogic.initialState(
-                persisted = initialPersisted,
-                settings = Settings(),
-                hasLinkedStorage = false,
-                hasExistingIdentityOnDisk = false,
-            ),
-        )
-        assertEquals(TvFirstRunStep.Welcome, stateFlow.value.activeStep)
-
-        val renderAccountCard = mutableStateOf(false)
-        activity.setContent {
-            val state by stateFlow.collectAsState()
-            val step = state.activeStep
-            if (step != null) {
-                TvFirstRunHost(
-                    step = step,
-                    onJustBrowse = {
-                        val next = TvFirstRunLogic.chooseJustBrowse(stateFlow.value)
-                        TvPersistedAccountChoice.save(
-                            tempDir,
-                            TvPersistedAccountChoice(mode = next.accountMode),
-                        )
-                        stateFlow.value = next
-                    },
-                )
-            } else if (renderAccountCard.value) {
-                TvAccountStatusCard(
-                    firstRun = state,
-                    identity = IdentityInfo(channel = linkedChannel),
-                    syncStatus = AccountSyncStatus(open = true),
-                    vaultStatus = VaultStatus(),
-                    guestSummary = TvGuestDataSummary(),
-                )
-            }
-        }
+    fun welcomeJustBrowseUsesProductionActionsAndPersistsAcrossFreshActivityRecreation() {
+        val session1 = TvUiTestSession()
         advanceUi()
 
-        // S1 Welcome renders all 3 paths and ZERO 12-word recovery phrase affordance.
+        assertEquals(TvFirstRunStep.Welcome, session1.stateFlow.value.activeStep)
         rule.onNodeWithText("Link with your phone").assertIsDisplayed()
         rule.onNodeWithText("Just browse").assertIsDisplayed()
         rule.onNodeWithText("Start a new channel").assertIsDisplayed()
@@ -179,214 +398,101 @@ class TvFirstRunUiFlowTest {
                 .fetchSemanticsNodes().size,
         )
 
-        // Choose "Just browse" -> persists Guest choice on disk and dismisses S1.
+        // Click "Just browse" -> executes REAL TvFirstRunAccountActions.chooseJustBrowse().
         rule.onNodeWithText("Just browse").performClick()
         advanceUi()
-        assertEquals(TvAccountMode.Guest, stateFlow.value.accountMode)
-        assertNull(stateFlow.value.activeStep)
+        assertEquals(TvAccountMode.Guest, session1.stateFlow.value.accountMode)
+        assertNull(session1.stateFlow.value.activeStep)
+        assertEquals(1, session1.navigateHomeCalls)
 
-        // Cold recreation from disk skips S1 straight into Guest mode.
-        val reloadedPersisted = TvPersistedAccountChoice.load(tempDir)
-        assertEquals(TvAccountMode.Guest, reloadedPersisted.mode)
-        val coldBootState = TvFirstRunLogic.initialState(
-            persisted = reloadedPersisted,
-            settings = Settings(),
-            hasLinkedStorage = false,
-            hasExistingIdentityOnDisk = false,
-        )
-        assertNull(coldBootState.activeStep)
-        assertEquals(TvAccountMode.Guest, coldBootState.accountMode)
-
-        // Account S8 renders Guest state cleanly.
-        stateFlow.value = coldBootState
-        renderAccountCard.value = true
+        // Real cold recreation: destroy session1 & Activity, create brand-new session2 solely from tempDir.
+        session1.destroy()
+        val session2 = TvUiTestSession()
+        session2.showAccountS8.value = true
         advanceUi()
+
+        assertEquals(TvAccountMode.Guest, session2.persistedOnBoot.mode)
+        assertEquals(TvAccountMode.Guest, session2.stateFlow.value.accountMode)
+        assertNull(session2.stateFlow.value.activeStep)
         rule.onNodeWithText("This TV isn't linked").assertIsDisplayed()
         rule.onNodeWithText("Link with your phone").assertIsDisplayed()
         rule.onNodeWithText("Start a new channel").assertIsDisplayed()
+    }
 
-        // Verify Account S8 badge font size >= 15sp in Standalone state as well.
-        stateFlow.value = coldBootState.copy(accountMode = TvAccountMode.Standalone)
+    @Test
+    fun startNewChannelConfirmationScreenBackAndConfirmPersistAcrossFreshActivityRecreation() {
+        val session1 = TvUiTestSession()
         advanceUi()
+
+        // Click "Start a new channel" on S1 -> opens S3 confirmation screen.
+        rule.onNodeWithText("Start a new channel").performClick()
+        advanceUi()
+        rule.onNodeWithText("Start a new channel on this TV?").assertIsDisplayed()
+        rule.onNodeWithText("Start channel").assertIsDisplayed()
+        rule.onNodeWithText("Back").assertIsDisplayed()
+
+        // Clicking Back on S3 returns cleanly to S1 Welcome without creating a channel.
+        rule.onNodeWithText("Back").performClick()
+        advanceUi()
+        assertEquals(TvFirstRunStep.Welcome, session1.stateFlow.value.activeStep)
+        assertEquals(0, session1.ensureVaultCalls)
+
+        // Re-enter S3 and click "Start channel" -> runs REAL TvFirstRunAccountActions.confirmStartNewChannel().
+        rule.onNodeWithText("Start a new channel").performClick()
+        advanceUi()
+        rule.onNodeWithText("Start channel").performClick()
+        advanceUi()
+
+        assertEquals(1, session1.ensureVaultCalls)
+        assertEquals(1, session1.migrateLibraryCalls)
+        assertEquals(TvAccountMode.Standalone, session1.stateFlow.value.accountMode)
+        assertEquals(standaloneChannel, session1.settings.tracker)
+        assertNull(session1.stateFlow.value.activeStep)
+
+        // Cold recreate brand-new Activity + controller from disk -> skips S1, S8 renders Standalone + >=15sp badge.
+        session1.destroy()
+        val session2 = TvUiTestSession(
+            initialSettings = Settings(tracker = standaloneChannel),
+            hasExistingIdentityOnDisk = true,
+        )
+        session2.showAccountS8.value = true
+        advanceUi()
+
+        assertEquals(TvAccountMode.Standalone, session2.persistedOnBoot.mode)
+        assertEquals(standaloneChannel, session2.persistedOnBoot.linkedChannelKey)
+        assertNull(session2.stateFlow.value.activeStep)
+        rule.onNodeWithText("This TV's own channel").assertIsDisplayed()
         rule.onNodeWithText("This TV").assertIsDisplayed()
         assertTextFontSizeAtLeast("This TV", 15f)
     }
 
     @Test
-    fun fullLinkFlowQrOnlyThroughKeepSeparateAndExplicitImportPersistsOnDiskAndAccountS8() {
-        val stateFlow = MutableStateFlow(
-            TvFirstRunLogic.initialState(
-                persisted = TvPersistedAccountChoice.load(tempDir),
-                settings = Settings(),
-                hasLinkedStorage = false,
-                hasExistingIdentityOnDisk = false,
-            ),
-        )
-        val guestSummaryFlow = MutableStateFlow(
-            TvGuestDataSummary(watchedCount = 3, sourcesCount = 1),
-        )
-        val showAccountS8 = mutableStateOf(false)
-        var observedReopenFlags: Pair<Boolean, Boolean>? = null
-
-        val host = object : TvCandidateLinkingHost {
-            override fun isVaultLocked() = false
-            override fun defaultDeviceName() = "Living Room TV"
-            override fun currentSettings() = Settings()
-            override fun currentStatus() = testStatus(guest = true)
-            override fun guestDataSummary() = guestSummaryFlow.value
-
-            override suspend fun pairStartCandidate(deviceName: String, ttlMs: Long): PairStatus {
-                return PairStatus(
-                    active = true,
-                    mode = "candidate",
-                    sessionId = "sess-ui-1",
-                    qrPayload = "peartube://pair/$validToken?m=c&pk=$validPk",
-                    expiresAt = System.currentTimeMillis() + ttlMs,
-                    state = "waiting",
-                )
-            }
-
-            override suspend fun pairCancel(reason: String) = PairStatus(active = false)
-
-            override suspend fun reopenLinkedNode(
-                settings: Settings,
-                deviceName: String,
-                keepCurrentStorage: Boolean,
-                skipAutoMigrate: Boolean,
-            ): Pair<Status, String?> {
-                observedReopenFlags = keepCurrentStorage to skipAutoMigrate
-                return testStatus(
-                    guest = false,
-                    channel = linkedChannel,
-                    writable = true,
-                    storageDir = linkedStoragePath,
-                ) to "http://127.0.0.1:49737"
-            }
-
-            override suspend fun fetchStatus() = testStatus(
-                guest = false,
-                channel = linkedChannel,
-                writable = true,
-                storageDir = linkedStoragePath,
-            )
-
-            override suspend fun fetchIdentity() = IdentityInfo(
-                channel = linkedChannel,
-                writable = true,
-                writers = listOf(
-                    WriterInfo(key = "w1", alias = "Pixel Phone"),
-                    WriterInfo(key = "w2", alias = "Living Room TV"),
-                ),
-            )
-
-            override suspend fun fetchAccountSyncStatus() = AccountSyncStatus(open = true)
-            override suspend fun fetchLibraryEntries(): List<Entry> = emptyList()
-
-            override suspend fun persistLinkedChoice(
-                newState: TvFirstRunState,
-                guestDataSummary: TvGuestDataSummary,
-                commitGate: TvFinishingCommitGate,
-            ): Boolean {
-                if (!commitGate.tryBeginCommit()) return false
-                TvPersistedAccountChoice.save(
-                    tempDir,
-                    TvPersistedAccountChoice(
-                        mode = newState.accountMode,
-                        accountName = newState.accountName,
-                        hasKeptGuestData = newState.hasKeptGuestData,
-                        hasPendingGuestImport = newState.hasPendingGuestImport,
-                        linkedStorageDir = newState.linkedStorageDir,
-                        linkedChannelKey = newState.linkedChannelKey,
-                    ),
-                )
-                commitGate.markCommitted()
-                return true
-            }
-
-            override suspend fun onLinkedVerified(
-                verifiedChannelKey: String,
-                settings: Settings,
-                status: Status,
-                identity: IdentityInfo,
-                syncStatus: AccountSyncStatus,
-                entries: List<Entry>,
-                newState: TvFirstRunState,
-            ) = Unit
-        }
-
-        val controller = TvCandidateLinkingController(
-            scope = testScope,
-            stateFlow = stateFlow,
-            host = host,
-        )
-
-        fun persistCurrentState(next: TvFirstRunState) {
-            stateFlow.value = next
-            TvPersistedAccountChoice.save(
-                tempDir,
-                TvPersistedAccountChoice(
-                    mode = next.accountMode,
-                    accountName = next.accountName,
-                    hasKeptGuestData = next.hasKeptGuestData,
-                    hasPendingGuestImport = next.hasPendingGuestImport,
-                    linkedStorageDir = next.linkedStorageDir,
-                    linkedChannelKey = next.linkedChannelKey,
-                ),
-            )
-        }
-
-        activity.setContent {
-            val state by stateFlow.collectAsState()
-            val guestSummary by guestSummaryFlow.collectAsState()
-            val step = state.activeStep
-            if (step != null) {
-                TvFirstRunHost(
-                    step = step,
-                    onLinkPhone = { controller.startLinkCandidate() },
-                    onNewCode = { controller.startLinkCandidate() },
-                    onExpired = { controller.onQrCodeExpired() },
-                    onCancel = { controller.cancelLinkCandidate() },
-                    onMismatch = { controller.reportSasMismatch() },
-                    onBackFromFinishing = { controller.onBackFromFinishing() },
-                    onContinue = {
-                        persistCurrentState(
-                            TvFirstRunLogic.onContinueFromLinked(stateFlow.value, guestSummary),
-                        )
-                    },
-                    onKeepGuestDataSeparate = {
-                        persistCurrentState(TvFirstRunLogic.onKeepGuestDataSeparate(stateFlow.value))
-                    },
-                    onImportGuestData = {
-                        guestSummaryFlow.value = TvGuestDataSummary()
-                        persistCurrentState(TvFirstRunLogic.onImportGuestDataSucceeded(stateFlow.value))
-                    },
-                )
-            } else if (showAccountS8.value) {
-                TvAccountStatusCard(
-                    firstRun = state,
-                    identity = IdentityInfo(
-                        channel = linkedChannel,
-                        writable = true,
-                        writers = listOf(
-                            WriterInfo(key = "w1", alias = "Pixel Phone"),
-                            WriterInfo(key = "w2", alias = "Living Room TV"),
-                        ),
-                    ),
-                    syncStatus = AccountSyncStatus(open = true),
-                    vaultStatus = VaultStatus(),
-                    guestSummary = guestSummary,
-                    onOpenGuestDataImport = {
-                        stateFlow.value = TvFirstRunLogic.openGuestDataImportFromAccount(
-                            stateFlow.value,
-                            guestSummary,
-                        )
-                    },
-                )
-            }
-        }
+    fun fullLinkFlowQrOnlyKeepSeparateColdRestartAndProductionImportWithFailureRetry() {
+        val watchedKey = "imdb:tt9900101"
+        val sourceKey = "c".repeat(64)
+        val session1 = TvUiTestSession()
         advanceUi()
 
-        // S1 -> S2 ShowQr: verify Settings route copy, QR code, buttons, and NO short code.
+        // Start on S1 Welcome -> pick "Just browse" -> accrue guest watch history & followed source -> link from Account S8.
+        rule.onNodeWithText("Just browse").performClick()
+        advanceUi()
+        session1.settings = Settings(
+            sources = listOf(SourceSpec(key = sourceKey, kind = "channel", alias = "Indie Cinema")),
+        )
+        session1.watchHistory = mapOf(
+            watchedKey to WatchProgress(
+                entryKey = watchedKey,
+                id = watchedKey,
+                positionMs = 420_000L,
+                durationMs = 3_600_000L,
+                updatedAt = 1_700_000_000L,
+            ),
+        )
+        session1.showAccountS8.value = true
+        advanceUi()
+        rule.onNodeWithText("This TV isn't linked").assertIsDisplayed()
+
+        // Account S8 -> S2 ShowQr: verify Settings route copy, QR semantics, buttons, and NO short code.
         rule.onNodeWithText("Link with your phone").performClick()
         advanceUi()
         rule.onNodeWithText("2. Go to Settings → Linked Devices → Link a TV.").assertIsDisplayed()
@@ -403,8 +509,8 @@ class TvFirstRunUiFlowTest {
             rule.onAllNodesWithText("PT-", substring = true).fetchSemanticsNodes().size,
         )
 
-        // S2 -> S3 CheckSas: verify 4-digit SAS banner and phone name.
-        controller.handlePairEvent(
+        // S2 -> S3 CheckSas -> S4 Finishing -> S5 Linked via real TvCandidateLinkingController.
+        session1.linkingController.handlePairEvent(
             PairEvent(type = "sas", sessionId = "sess-ui-1", code = "4817", phoneName = "Pixel Phone"),
         )
         advanceUi()
@@ -412,13 +518,12 @@ class TvFirstRunUiFlowTest {
         rule.onNodeWithText("Phone: Pixel Phone").assertIsDisplayed()
         rule.onNodeWithText("Numbers don't match").assertIsDisplayed()
 
-        // S3 -> S4 Finishing -> S5 Linked: verify S4 reopen uses keepCurrentStorage & skipAutoMigrate.
-        controller.handlePairEvent(PairEvent(type = "reopening", sessionId = "sess-ui-1"))
+        session1.linkingController.handlePairEvent(PairEvent(type = "reopening", sessionId = "sess-ui-1"))
         advanceUi()
         rule.onNodeWithText("Linking this TV").assertIsDisplayed()
         rule.onNodeWithText("Connecting to your account").assertIsDisplayed()
 
-        controller.handlePairEvent(
+        session1.linkingController.handlePairEvent(
             PairEvent(
                 type = "linked",
                 sessionId = "sess-ui-1",
@@ -427,10 +532,10 @@ class TvFirstRunUiFlowTest {
             ),
         )
         advanceUi()
-        assertEquals(true to true, observedReopenFlags)
+        assertEquals(true to true, session1.observedReopenFlags)
         rule.onNodeWithText("This TV is linked").assertIsDisplayed()
 
-        // S5 -> S6 GuestDataPrompt: NO Replace option; Keep separate gets initial focus and Back.
+        // S5 -> S6 GuestDataPrompt via REAL actions.continueFromLinked().
         rule.onNodeWithText("Continue").performClick()
         advanceUi()
         rule.onNodeWithText("Bring over what you watched?").assertIsDisplayed()
@@ -442,48 +547,75 @@ class TvFirstRunUiFlowTest {
                 .fetchSemanticsNodes().size,
         )
 
-        // Pressing Back on S6 maps directly to Keep separate and saves disk state.
-        activity.onBackPressedDispatcher.onBackPressed()
+        // Pressing Back on S6 runs REAL actions.keepGuestDataSeparate() writing both disk files.
+        session1.activity.onBackPressedDispatcher.onBackPressed()
         advanceUi()
-        assertNull(stateFlow.value.activeStep)
-        assertTrue(stateFlow.value.hasKeptGuestData)
+        assertNull(session1.stateFlow.value.activeStep)
+        assertTrue(session1.stateFlow.value.hasKeptGuestData)
+        assertTrue(File(tempDir, "guest-data-snapshot.json").isFile)
 
-        // Cold recreation from real disk file preserves linkedStorageDir, linkedChannelKey, hasKeptGuestData.
-        val diskAfterKeepSeparate = TvPersistedAccountChoice.load(tempDir)
-        assertEquals(TvAccountMode.Linked, diskAfterKeepSeparate.mode)
-        assertEquals(linkedStoragePath, diskAfterKeepSeparate.linkedStorageDir)
-        assertEquals(linkedChannel, diskAfterKeepSeparate.linkedChannelKey)
-        assertTrue(diskAfterKeepSeparate.hasKeptGuestData)
-        assertFalse(diskAfterKeepSeparate.hasPendingGuestImport)
-
-        val coldLinkedState = TvFirstRunLogic.initialState(
-            persisted = diskAfterKeepSeparate,
-            settings = Settings(tracker = linkedChannel),
+        // Real cold recreation #1: destroy session1, boot brand-new session2 solely from tempDir files.
+        session1.destroy()
+        val session2 = TvUiTestSession(
+            initialSettings = Settings(tracker = linkedChannel),
             hasLinkedStorage = true,
             hasExistingIdentityOnDisk = true,
         )
-        assertNull(coldLinkedState.activeStep)
-        stateFlow.value = coldLinkedState
-        showAccountS8.value = true
+        session2.showAccountS8.value = true
         advanceUi()
 
-        // S8 Account shows Linked badge (>= 15sp) and "Guest history on this TV" -> "Add to my account".
+        assertEquals(TvAccountMode.Linked, session2.persistedOnBoot.mode)
+        assertEquals(linkedStoragePath, session2.persistedOnBoot.linkedStorageDir)
+        assertEquals(linkedChannel, session2.persistedOnBoot.linkedChannelKey)
+        assertTrue(session2.persistedOnBoot.hasKeptGuestData)
+        assertNull(session2.stateFlow.value.activeStep)
+
+        // Account S8 renders Linked badge (>= 15sp) and persisted guest history summary from disk.
         rule.onNodeWithText("Linked to Pixel Phone").assertIsDisplayed()
         rule.onNodeWithText("Linked").assertIsDisplayed()
         assertTextFontSizeAtLeast("Linked", 15f)
         rule.onNodeWithText("Guest history on this TV").assertIsDisplayed()
         rule.onNodeWithText("Add to my account").assertIsDisplayed()
 
-        // Explicit import from S8 opens S6, imports guest data, persists clean state, and clears S8 card.
+        // Open S6 from Account S8 -> exercise REAL import failure recovery, then retry success.
         rule.onNodeWithText("Add to my account").performClick()
         advanceUi()
         rule.onNodeWithText("Bring over what you watched?").assertIsDisplayed()
+
+        session2.failNextAccountPut = true
         rule.onNodeWithText("Add to my account").performClick()
         advanceUi()
+        rule.onNodeWithText("Couldn't add your guest history. It's still on this TV.").assertIsDisplayed()
+        rule.onNodeWithText("Try again").assertIsDisplayed()
+        assertTrue(File(tempDir, "guest-data-snapshot.json").isFile)
 
-        val diskAfterImport = TvPersistedAccountChoice.load(tempDir)
-        assertFalse(diskAfterImport.hasKeptGuestData)
-        assertFalse(diskAfterImport.hasPendingGuestImport)
+        // Retry with accountPut succeeding -> executes real accountPut + openChannelUri + clears disk snapshot.
+        session2.failNextAccountPut = false
+        rule.onNodeWithText("Try again").performClick()
+        advanceUi()
+        assertTrue("Expected source import accountPut", session2.accountPutKeys.contains("source:$sourceKey"))
+        assertTrue("Expected watch import accountPut", session2.accountPutKeys.contains("watch:$watchedKey"))
+        assertTrue(
+            "Expected channel URI follow",
+            session2.openedChannelUris.any { it.startsWith("peartube://channel/$sourceKey") },
+        )
+        assertFalse(File(tempDir, "guest-data-snapshot.json").exists())
+        assertEquals(
+            0,
+            rule.onAllNodesWithText("Guest history on this TV").fetchSemanticsNodes().size,
+        )
+
+        // Real cold recreation #2: verify clean Linked state persists with zero kept-guest banner.
+        session2.destroy()
+        val session3 = TvUiTestSession(
+            initialSettings = Settings(tracker = linkedChannel),
+            hasLinkedStorage = true,
+            hasExistingIdentityOnDisk = true,
+        )
+        session3.showAccountS8.value = true
+        advanceUi()
+        assertFalse(session3.persistedOnBoot.hasKeptGuestData)
+        rule.onNodeWithText("Linked to Pixel Phone").assertIsDisplayed()
         assertEquals(
             0,
             rule.onAllNodesWithText("Guest history on this TV").fetchSemanticsNodes().size,
@@ -492,88 +624,12 @@ class TvFirstRunUiFlowTest {
 
     @Test
     fun unsupportedEngineAndFinishingTimeoutRenderSafeRecoveryWithoutLegacyQr() {
-        val stateFlow = MutableStateFlow(
-            TvFirstRunLogic.initialState(
-                persisted = TvPersistedAccountChoice(),
-                settings = Settings(),
-                hasLinkedStorage = false,
-                hasExistingIdentityOnDisk = false,
-            ),
-        )
-        var returnLegacyNonCandidateQr = true
         val timeoutGate = CompletableDeferred<Unit>()
-
-        val host = object : TvCandidateLinkingHost {
-            override fun isVaultLocked() = false
-            override fun defaultDeviceName() = "Living Room TV"
-            override fun currentSettings() = Settings()
-            override fun currentStatus() = testStatus(guest = true)
-            override fun guestDataSummary() = TvGuestDataSummary()
-
-            override suspend fun pairStartCandidate(deviceName: String, ttlMs: Long): PairStatus {
-                return if (returnLegacyNonCandidateQr) {
-                    // Older engine ignoring mode="candidate" and returning legacy non-candidate QR.
-                    PairStatus(
-                        active = true,
-                        mode = "inviter",
-                        sessionId = "legacy-1",
-                        qrPayload = "peartube://pair/$validToken",
-                        expiresAt = System.currentTimeMillis() + ttlMs,
-                    )
-                } else {
-                    PairStatus(
-                        active = true,
-                        mode = "candidate",
-                        sessionId = "sess-timeout-1",
-                        qrPayload = "peartube://pair/$validToken?m=c&pk=$validPk",
-                        expiresAt = System.currentTimeMillis() + ttlMs,
-                    )
-                }
-            }
-
-            override suspend fun pairCancel(reason: String) = PairStatus(active = false)
-            override suspend fun reopenLinkedNode(
-                settings: Settings,
-                deviceName: String,
-                keepCurrentStorage: Boolean,
-                skipAutoMigrate: Boolean,
-            ): Pair<Status, String?> = testStatus(guest = true) to null
-            override suspend fun fetchStatus() = testStatus(guest = true)
-            override suspend fun fetchIdentity() = IdentityInfo()
-            override suspend fun fetchAccountSyncStatus() = AccountSyncStatus()
-            override suspend fun fetchLibraryEntries(): List<Entry> = emptyList()
-            override suspend fun onLinkedVerified(
-                verifiedChannelKey: String,
-                settings: Settings,
-                status: Status,
-                identity: IdentityInfo,
-                syncStatus: AccountSyncStatus,
-                entries: List<Entry>,
-                newState: TvFirstRunState,
-            ) = Unit
-        }
-
-        val controller = TvCandidateLinkingController(
-            scope = testScope,
-            stateFlow = stateFlow,
-            host = host,
+        val session = TvUiTestSession(
+            returnLegacyNonCandidateQr = true,
             awaitFinishingTimeout = { timeoutGate.await() },
         )
-
         try {
-            activity.setContent {
-                val state by stateFlow.collectAsState()
-                val step = state.activeStep
-                if (step != null) {
-                    TvFirstRunHost(
-                        step = step,
-                        onLinkPhone = { controller.startLinkCandidate() },
-                        onNewCode = { controller.startLinkCandidate() },
-                        onCancel = { controller.cancelLinkCandidate() },
-                        onBackFromFinishing = { controller.onBackFromFinishing() },
-                    )
-                }
-            }
             advanceUi()
 
             // (a) Older engine without m=c / pk -> UnsupportedEngine screen, NEVER legacy QR!
@@ -588,16 +644,18 @@ class TvFirstRunUiFlowTest {
             )
             rule.onNodeWithText("Cancel").performClick()
             advanceUi()
-            assertEquals(TvFirstRunStep.Welcome, stateFlow.value.activeStep)
+            assertEquals(TvFirstRunStep.Welcome, session.stateFlow.value.activeStep)
 
             // (b) S4 Finishing timeout renders safe restart/retry recovery + Back to browsing.
-            returnLegacyNonCandidateQr = false
+            session.returnLegacyNonCandidateQr = false
             rule.onNodeWithText("Link with your phone").performClick()
             advanceUi()
-            controller.handlePairEvent(
-                PairEvent(type = "sas", sessionId = "sess-timeout-1", code = "1234", phoneName = "Phone"),
+            session.linkingController.handlePairEvent(
+                PairEvent(type = "sas", sessionId = "sess-ui-1", code = "1234", phoneName = "Phone"),
             )
-            controller.handlePairEvent(PairEvent(type = "reopening", sessionId = "sess-timeout-1"))
+            session.linkingController.handlePairEvent(
+                PairEvent(type = "reopening", sessionId = "sess-ui-1"),
+            )
             advanceUi()
             rule.onNodeWithText("Linking this TV").assertIsDisplayed()
 
@@ -610,7 +668,7 @@ class TvFirstRunUiFlowTest {
 
             rule.onNodeWithText("Back to browsing").performClick()
             advanceUi()
-            assertEquals(TvFirstRunStep.Welcome, stateFlow.value.activeStep)
+            assertEquals(TvFirstRunStep.Welcome, session.stateFlow.value.activeStep)
         } finally {
             if (!timeoutGate.isCompleted) timeoutGate.complete(Unit)
         }

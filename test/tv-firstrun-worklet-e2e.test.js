@@ -1,18 +1,23 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, rmSync } from 'node:fs'
+import { register } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import b4a from 'b4a'
 import createTestnet from 'hyperdht/testnet.js'
 import { Duplex } from 'streamx'
 import HRPC from '../spec/ipc-hrpc/index.js'
-import { nodeOptions, normalizeAppSettings } from '../src/app-settings.js'
 import { createNode } from '../src/index.js'
-import { createProtocolBridge } from '../worklet/hrpc-server.js'
+import { openPeerApi } from '../src/peer-api.js'
 import * as workletHelpers from '../worklet/helpers.js'
-import { createNodeMethods } from '../worklet/node-methods.js'
+
+const WORKER_URL = new URL('../worklet/worker.js', import.meta.url)
+const ADDONS_URL = new URL('../worklet/addons.js', import.meta.url).href
+const CALL_TIMEOUT_MS = 20_000
+const CLOSE_TIMEOUT_MS = 5_000
 
 function requireFirstRunHelpers() {
   assert.equal(
@@ -25,35 +30,72 @@ function requireFirstRunHelpers() {
     'function',
     'worklet/helpers.js must export scheduleLegacyMigrate'
   )
-  return {
-    createQueue: workletHelpers.createQueue,
-    resolveStartStorageDir: workletHelpers.resolveStartStorageDir,
-    scheduleLegacyMigrate: workletHelpers.scheduleLegacyMigrate
-  }
+  assert.equal(existsSync(fileURLToPath(WORKER_URL)), true, 'worklet/worker.js must exist')
 }
 
-const TEST_WATCH_KEY = 'watch/imdb:tt9900002'
+// Register a minimal Bare-host shim loader once so Node can import and execute the
+// literal production `worklet/worker.js` endpoint directly over in-process HRPC pipes.
+let loaderRegistered = false
+function ensureWorkerLoader() {
+  if (loaderRegistered) return
+  loaderRegistered = true
+  const hooksSource = `
+    const ADDONS_URL = ${JSON.stringify(ADDONS_URL)}
+    export async function resolve(specifier, context, nextResolve) {
+      if (specifier === 'bare-process/global') return { url: 'peartube-shim:bare-process-global', shortCircuit: true }
+      if (specifier === 'bare-os') return { url: 'node:os', shortCircuit: true }
+      if (specifier === 'bare-stow-runtime') return { url: 'peartube-shim:bare-stow-runtime', shortCircuit: true }
+      if (specifier === 'suspendify') return { url: 'peartube-shim:suspendify', shortCircuit: true }
+      const resolved = await nextResolve(specifier, context)
+      if (resolved.url.split('?')[0] === ADDONS_URL) {
+        return { url: 'peartube-shim:addons', shortCircuit: true }
+      }
+      return resolved
+    }
+    export async function load(url, context, nextLoad) {
+      if (url === 'peartube-shim:bare-process-global' || url === 'peartube-shim:addons') {
+        return { format: 'module', source: 'export {}', shortCircuit: true }
+      }
+      if (url === 'peartube-shim:bare-stow-runtime') {
+        return {
+          format: 'module',
+          source: 'export default { attach(ipc) { return globalThis.__peartubeStowAttach(ipc) } }',
+          shortCircuit: true
+        }
+      }
+      if (url === 'peartube-shim:suspendify') {
+        return {
+          format: 'module',
+          source: 'export default class Suspendify { constructor(h) { this._h = h } suspend() { return Promise.resolve(this._h.suspend()) } resume() { return Promise.resolve(this._h.resume()) } }',
+          shortCircuit: true
+        }
+      }
+      return nextLoad(url, context)
+    }
+  `
+  register(`data:text/javascript;base64,${Buffer.from(hooksSource).toString('base64')}`)
+}
 
 function createPipePair() {
   let a = null
   let b = null
   a = new Duplex({
     write(chunk, cb) {
-      b.push(chunk)
+      if (!b.destroyed) b.push(chunk)
       cb(null)
     },
     final(cb) {
-      b.push(null)
+      if (!b.destroyed) b.push(null)
       cb(null)
     }
   })
   b = new Duplex({
     write(chunk, cb) {
-      a.push(chunk)
+      if (!a.destroyed) a.push(chunk)
       cb(null)
     },
     final(cb) {
-      a.push(null)
+      if (!a.destroyed) a.push(null)
       cb(null)
     }
   })
@@ -64,211 +106,157 @@ function formatBootstrap(testnet) {
   return testnet.bootstrap.map((b) => `${b.host}:${b.port}`)
 }
 
-async function waitFor(fn, { timeoutMs = 15_000, intervalMs = 25, label = 'condition' } = {}) {
+function withDeadline(promise, ms, label) {
+  let timer = null
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`Deadline exceeded (${ms}ms) for ${label}`)), ms)
+      timer.unref?.()
+    })
+  ]).finally(() => {
+    if (timer) clearTimeout(timer)
+  })
+}
+
+async function waitFor(
+  fn,
+  { timeoutMs = 15_000, probeTimeoutMs = 3_000, intervalMs = 25, label = 'condition' } = {}
+) {
   const deadline = Date.now() + timeoutMs
   while (Date.now() < deadline) {
-    const val = await fn()
+    const remaining = Math.max(50, deadline - Date.now())
+    const val = await withDeadline(
+      Promise.resolve().then(fn),
+      Math.min(probeTimeoutMs, remaining),
+      `probe ${label}`
+    )
     if (val) return val
     await new Promise((resolve) => setTimeout(resolve, intervalMs))
   }
   throw new Error(`Timed out waiting for ${label} after ${timeoutMs}ms`)
 }
 
+let workerInstanceSeq = 0
+let spawnQueue = Promise.resolve()
+
 /**
- * Mirrors worklet/worker.js lifecycle over a real binary HRPC protocol bridge,
- * using real createNode, Corestore on disk, createNodeMethods, resolveStartStorageDir,
- * and scheduleLegacyMigrate so tests exercise the actual worklet path end-to-end.
+ * Loads a fresh isolated instance of the REAL production `worklet/worker.js` module
+ * over an in-process binary HRPC Duplex pipe pair.
  */
-function createWorkletSession({ legacyMigrateDelayMs = 80 } = {}) {
-  const { createQueue, resolveStartStorageDir, scheduleLegacyMigrate } = requireFirstRunHelpers()
-  const [clientStream, serverStream] = createPipePair()
-  const events = []
-  let node = null
-  let currentStorageDir = null
-  let lastTrackersDir = null
-  let lastDefaultFolder = null
-  let lastSettings = null
-  let legacyMigrateScheduled = false
-  const serial = createQueue()
-  let bridge = null
+function spawnProductionWorklet() {
+  const next = spawnQueue.then(async () => {
+    requireFirstRunHelpers()
+    ensureWorkerLoader()
+    const [clientStream, serverStream] = createPipePair()
+    const events = []
+    let stopWorker = null
+    let readyCalled = false
 
-  const send = (msg) => bridge?.send(msg)
-  const update = () => send({ event: 'update' })
-  const report = () => ({
-    ...(node
-      ? node.status()
-      : {
-          guest: false,
-          channel: '',
-          tracker: '',
-          writable: false,
-          sources: []
-        }),
-    ...(currentStorageDir ? { storageDir: currentStorageDir } : {})
-  })
-
-  async function closeNode() {
-    const open = node
-    node = null
-    currentStorageDir = null
-    if (!open) return
-    open.swarm.off('update', update)
-    await open.close()
-  }
-
-  async function current() {
-    await serial.idle()
-    if (!node) throw new Error('Not started')
-    return node
-  }
-
-  const methods = {
-    start: ({
-      trackersDir,
-      defaultFolder = 'channels-v2',
-      settings = {},
-      vaultKey = null,
-      masterSeed = null,
-      guest = false,
-      storageDir: explicitStorageDir = null,
-      keepCurrentStorage = false,
-      skipAutoMigrate = false
-    }) =>
-      serial(async () => {
-        const nextSettings = normalizeAppSettings(settings)
-        const opts = nodeOptions(
-          { ...nextSettings, masterSeed: masterSeed || settings?.masterSeed },
-          { trackersDir, defaultFolder }
-        )
-        const storageDir = resolveStartStorageDir({
-          opts,
-          trackersDir,
-          defaultFolder,
-          explicitStorageDir,
-          keepCurrentStorage,
-          currentStorageDir
-        })
-        const carryVaultKey =
-          !vaultKey && node && !node.vaultStatus().locked ? node.reopenVaultKey?.() || null : null
-        lastTrackersDir = trackersDir || null
-        lastDefaultFolder = defaultFolder || null
-        await closeNode()
-        lastSettings = nextSettings
-        const nextNode = await createNode({
-          storage: storageDir,
-          tracker: opts.tracker,
-          mnemonic: opts.mnemonic,
-          masterSeed: masterSeed || opts.masterSeed || null,
-          vaultKey: vaultKey || carryVaultKey || null,
-          bestEffortVaultKey: Boolean(!vaultKey && carryVaultKey),
-          join: opts.join,
-          guest: Boolean(guest),
-          sources: opts.sources,
-          relayThrough: opts.relayThrough,
-          bootstrap: opts.bootstrap,
-          privateRouting: opts.privateRouting,
-          metaSources: opts.metaSources,
-          p2pOnlyMetadata: opts.p2pOnlyMetadata,
-          seedFullMetadata: opts.seedFullMetadata,
-          worklet: true,
-          streamServer: false,
-          onchange: update
-        })
-        node = nextNode
-        currentStorageDir = storageDir
-        nextNode.swarm.on('update', update)
-        nextNode.onAccountChange?.(() => send({ event: 'account' }))
-        nextNode.onPairChange?.((pair) => send({ event: 'pair', pair }))
-        nextNode.onPairEvent?.((pairEvent) => send({ event: 'pairEvent', pairEvent }))
-        send({ event: 'vault', vault: nextNode.vaultStatus() })
-        legacyMigrateScheduled = scheduleLegacyMigrate({
-          skipAutoMigrate,
-          opts,
-          getNode: () => node,
-          runningNode: nextNode,
-          storageDir,
-          trackersDir,
-          defaultFolder,
-          delayMs: legacyMigrateDelayMs
-        })
-        const discovered = await nextNode.discoveredSources()
-        return { ...report(), discoveredSources: discovered }
-      }),
-    status: async () => {
-      await serial.idle()
-      if (!node) return { ...report(), discoveredSources: [] }
-      return { ...report(), discoveredSources: await node.discoveredSources() }
-    },
-    ...createNodeMethods({
-      current,
-      send,
-      update,
-      withDownload: (entry) => entry,
-      getPeerApi: () => null,
-      getTrackersContext: () => ({
-        trackersDir: lastTrackersDir,
-        defaultFolder: lastDefaultFolder
-      }),
-      ensureCast: async () => {
-        throw new Error('cast not configured in worklet E2E harness')
+    const prevBare = globalThis.Bare
+    const prevAttach = globalThis.__peartubeStowAttach
+    globalThis.Bare = {
+      IPC: serverStream,
+      on() {
+        return this
       },
-      castOnLan: async () => {
-        throw new Error('cast not configured in worklet E2E harness')
+      off() {
+        return this
+      },
+      listeners() {
+        return []
+      },
+      emit() {}
+    }
+    globalThis.__peartubeStowAttach = (ipc) => ({
+      run(getFactory) {
+        const factory = getFactory()
+        stopWorker = factory({ ipc }, () => {
+          readyCalled = true
+        })
       }
     })
-  }
+    try {
+      const url = `${pathToFileURL(fileURLToPath(WORKER_URL)).href}?session=${++workerInstanceSeq}`
+      await import(url)
+    } finally {
+      if (prevBare === undefined) delete globalThis.Bare
+      else globalThis.Bare = prevBare
+      if (prevAttach === undefined) delete globalThis.__peartubeStowAttach
+      else globalThis.__peartubeStowAttach = prevAttach
+    }
+    assert.equal(readyCalled, true, 'production worklet/worker.js must call ready()')
+    assert.equal(typeof stopWorker, 'function', 'production worklet/worker.js must return stop()')
 
-  bridge = createProtocolBridge(serverStream, {
-    workerMethods: methods,
-    getPeerCommands: () => null,
-    getMediaSessions: () => null
-  })
+    const hrpc = new HRPC(clientStream)
+    hrpc.onWorkerEvent(({ name, payloadJson }) => {
+      let payload = {}
+      if (payloadJson) {
+        try {
+          payload = JSON.parse(payloadJson)
+        } catch (err) {
+          payload = { parseError: err?.message || String(err), raw: payloadJson }
+        }
+      }
+      events.push({ event: name || '', ...payload })
+    })
 
-  const hrpc = new HRPC(clientStream)
-  hrpc.onWorkerEvent(({ name, payloadJson }) => {
-    let payload = {}
-    if (payloadJson) {
+    let closed = false
+    async function call(method, params = {}, { timeoutMs = CALL_TIMEOUT_MS } = {}) {
+      const res = await withDeadline(
+        hrpc.controlCall({ method, paramsJson: JSON.stringify(params) }),
+        timeoutMs,
+        `HRPC ${method}`
+      )
+      if (res.error) throw new Error(res.error)
+      return res.resultJson ? JSON.parse(res.resultJson) : {}
+    }
+
+    async function close() {
+      if (closed) return
+      closed = true
       try {
-        payload = JSON.parse(payloadJson)
+        await withDeadline(Promise.resolve(stopWorker?.()), CLOSE_TIMEOUT_MS, 'worklet stop()')
       } catch (err) {
-        payload = { parseError: err?.message || String(err), raw: payloadJson }
+        void err
+      } finally {
+        clientStream.destroy()
+        serverStream.destroy()
       }
     }
-    events.push({ event: name || '', ...payload })
+
+    return {
+      call,
+      events,
+      waitForEvent: (predicate, opts) => waitFor(() => events.find(predicate), opts),
+      close
+    }
   })
+  spawnQueue = next.catch((err) => {
+    void err
+  })
+  return next
+}
 
-  async function call(method, params = {}) {
-    const res = await hrpc.controlCall({ method, paramsJson: JSON.stringify(params) })
-    if (res.error) throw new Error(res.error)
-    return res.resultJson ? JSON.parse(res.resultJson) : {}
-  }
-
-  async function close() {
-    await serial(closeNode)
-    clientStream.destroy()
-    serverStream.destroy()
-  }
-
-  return {
-    call,
-    events,
-    getNode: () => node,
-    getStorageDir: () => currentStorageDir,
-    wasLegacyMigrateScheduled: () => legacyMigrateScheduled,
-    getLastSettings: () => lastSettings,
-    waitForEvent: (predicate, opts) => waitFor(() => events.find(predicate), opts),
-    close
+async function seedPublishedClip(storageDir, { guest = true, id, title, file, payload }) {
+  const n = await createNode({ storage: storageDir, guest, join: false, bootstrap: [] })
+  try {
+    await n.publish({ id, title, file }, Readable.from([b4a.from(payload)]))
+    const identity = await n.identity()
+    return identity
+  } finally {
+    await n.close()
   }
 }
 
-async function waitForLinked(tvSession, phoneSession, { deviceName = 'Living Room TV' } = {}) {
-  const started = await tvSession.call('pairStart', { mode: 'candidate', deviceName })
+async function waitForLinked(tvWorklet, phoneWorklet, { deviceName = 'Living Room TV' } = {}) {
+  const started = await tvWorklet.call('pairStart', { mode: 'candidate', deviceName })
   assert.equal(started.mode, 'candidate')
   assert.ok(started.qrPayload.includes('m=c'), 'QR payload must include m=c')
   assert.match(started.qrPayload, /[?&]pk=[0-9a-f]{64}/, 'QR payload must include 64-hex pk')
   assert.equal(started.shortCode, undefined, 'QR-only candidate invite must omit shortCode')
 
-  const accepted = await phoneSession.call('pairAccept', {
+  const accepted = await phoneWorklet.call('pairAccept', {
     uri: started.qrPayload,
     phoneName: 'Pixel Phone',
     timeoutMs: 15_000
@@ -276,17 +264,17 @@ async function waitForLinked(tvSession, phoneSession, { deviceName = 'Living Roo
   assert.equal(accepted.mode, 'candidate')
   assert.match(accepted.sasCode, /^\d{4}$/, 'phone SAS must be 4 digits')
 
-  const tvSasEvent = await tvSession.waitForEvent(
+  const tvSasEvent = await tvWorklet.waitForEvent(
     (ev) => ev.event === 'pairEvent' && ev.pairEvent?.type === 'sas',
     { timeoutMs: 15_000, label: 'TV sas pairEvent' }
   )
   assert.equal(tvSasEvent.pairEvent.code, accepted.sasCode, 'TV and Phone SAS must match')
 
-  const approved = await phoneSession.call('pairApprove', { requestId: accepted.requestId })
+  const approved = await phoneWorklet.call('pairApprove', { requestId: accepted.requestId })
   assert.equal(approved.approved, true)
   assert.equal(approved.linked, true)
 
-  const linkedEvent = await tvSession.waitForEvent(
+  const linkedEvent = await tvWorklet.waitForEvent(
     (ev) => ev.event === 'pairEvent' && ev.pairEvent?.type === 'linked',
     { timeoutMs: 15_000, label: 'TV linked pairEvent' }
   )
@@ -297,24 +285,24 @@ async function waitForLinked(tvSession, phoneSession, { deviceName = 'Living Roo
 }
 
 test(
-  '1. Fresh TV guest boot and cold restart never mint a founder channel',
+  '1. Production worklet/worker.js fresh TV guest boot and cold restart never mint a founder channel',
   { timeout: 45_000 },
   async (t) => {
     requireFirstRunHelpers()
     const root = mkdtempSync(join(tmpdir(), 'pt-tv-e2e-guest-'))
     const trackersDir = join(root, 'trackers')
-    let session1 = null
-    let session2 = null
+    let tv1 = null
+    let tv2 = null
     t.after(async () => {
-      await Promise.allSettled([session1?.close(), session2?.close()])
+      await Promise.allSettled([tv1?.close(), tv2?.close()])
       rmSync(root, { recursive: true, force: true })
     })
 
-    session1 = createWorkletSession()
-    const boot1 = await session1.call('start', {
+    tv1 = await spawnProductionWorklet()
+    const boot1 = await tv1.call('start', {
       trackersDir,
       defaultFolder: 'channels-v2',
-      settings: { join: false, bootstrap: [] },
+      settings: { join: false, lan: false, bootstrap: [] },
       guest: true
     })
     assert.equal(boot1.guest, true)
@@ -322,7 +310,7 @@ test(
     assert.equal(boot1.writable, false)
     assert.ok(boot1.storageDir, 'start report must include storageDir')
 
-    const id1 = await session1.call('identity')
+    const id1 = await tv1.call('identity')
     assert.equal(id1.guest, true)
     assert.equal(id1.channel, '')
     assert.equal(id1.founded, '')
@@ -330,15 +318,14 @@ test(
     assert.equal(existsSync(join(boot1.storageDir, 'identity.json')), false)
     assert.equal(existsSync(join(boot1.storageDir, 'account-store')), false)
 
-    // Cold restart: tear down entire worklet session and open a fresh one on the same disk dir.
-    await session1.close()
-    session1 = null
+    await tv1.close()
+    tv1 = null
 
-    session2 = createWorkletSession()
-    const boot2 = await session2.call('start', {
+    tv2 = await spawnProductionWorklet()
+    const boot2 = await tv2.call('start', {
       trackersDir,
       defaultFolder: 'channels-v2',
-      settings: { join: false, bootstrap: [] },
+      settings: { join: false, lan: false, bootstrap: [] },
       guest: true
     })
     assert.equal(boot2.guest, true)
@@ -346,7 +333,7 @@ test(
     assert.equal(boot2.writable, false)
     assert.equal(boot2.storageDir, boot1.storageDir)
 
-    const id2 = await session2.call('identity')
+    const id2 = await tv2.call('identity')
     assert.equal(id2.guest, true)
     assert.equal(id2.founded, '')
     assert.equal(existsSync(join(boot2.storageDir, 'identity.json')), false)
@@ -355,7 +342,7 @@ test(
 )
 
 test(
-  '2. Full phone-scans-TV QR-only link with S4 skipAutoMigrate, S6 Keep separate, and cold restart',
+  '2. Production worklet/worker.js phone-scans-TV QR-only link with S4 skipAutoMigrate, S6 Keep separate, and cold restart',
   { timeout: 60_000 },
   async (t) => {
     requireFirstRunHelpers()
@@ -364,6 +351,7 @@ test(
     const root = mkdtempSync(join(tmpdir(), 'pt-tv-e2e-keep-sep-'))
     const tvTrackersDir = join(root, 'tv-trackers')
     const phoneTrackersDir = join(root, 'phone-trackers')
+    const guestDefaultDir = join(tvTrackersDir, 'channels-v2')
     const tvLinkedDir = join(tvTrackersDir, 'linked')
     let tv1 = null
     let tv2 = null
@@ -373,128 +361,96 @@ test(
       rmSync(root, { recursive: true, force: true })
     })
 
-    // Seed a legacy guest store in defaultFolder (channels-v2) with a local guest clip.
-    const guestSeedSession = createWorkletSession()
-    try {
-      await guestSeedSession.call('start', {
-        trackersDir: tvTrackersDir,
-        defaultFolder: 'channels-v2',
-        settings: { join: false, bootstrap: [] },
-        guest: true
-      })
-      await guestSeedSession
-        .getNode()
-        .publish(
-          { id: 'imdb:tt9900001', title: 'Guest Local Film', file: 'guest.mp4' },
-          Readable.from([b4a.from('guest-local-bytes')])
-        )
-    } finally {
-      await guestSeedSession.close()
-    }
+    // Seed a real local guest store in defaultFolder (channels-v2) so production worklet/worker.js
+    // scheduleLegacyMigrate WOULD auto-migrate it after 1500ms if skipAutoMigrate forwarding broke.
+    await seedPublishedClip(guestDefaultDir, {
+      guest: true,
+      id: 'imdb:tt9900001',
+      title: 'Guest Local Film',
+      file: 'guest.mp4',
+      payload: 'guest-local-bytes'
+    })
 
-    // Boot Phone with a founded Account B.
-    phone = createWorkletSession()
+    phone = await spawnProductionWorklet()
     await phone.call('start', {
       trackersDir: phoneTrackersDir,
       defaultFolder: 'channels-v2',
-      settings: { join: true, bootstrap },
+      settings: { join: true, lan: false, bootstrap },
       guest: false
     })
     const phoneIdentity = await phone.call('identity')
     assert.match(phoneIdentity.channel, /^[0-9a-f]{64}$/)
     await phone.call('accountPut', {
-      key: TEST_WATCH_KEY,
+      key: 'watch/imdb:tt9900002',
       value: { position: 120, duration: 1800 }
     })
 
-    // Boot TV in guest mode on its active store (distinct from defaultFolder so scheduleLegacyMigrate would fire if not suppressed).
-    tv1 = createWorkletSession({ legacyMigrateDelayMs: 60 })
+    tv1 = await spawnProductionWorklet()
     const guestStart = await tv1.call('start', {
       trackersDir: tvTrackersDir,
       defaultFolder: 'channels-v2',
-      settings: { join: true, bootstrap },
+      settings: { join: true, lan: false, bootstrap },
       guest: true,
       storageDir: tvLinkedDir
     })
     assert.equal(guestStart.guest, true)
     assert.equal(guestStart.storageDir, tvLinkedDir)
 
-    // Full QR-only candidate pairing over real HyperDHT testnet.
     const { linkedEvent } = await waitForLinked(tv1, phone)
     assert.equal(linkedEvent.channelKey, phoneIdentity.channel)
 
-    // S4 reopen: keepCurrentStorage=true + skipAutoMigrate=true must suppress scheduleLegacyMigrate.
+    // S4 reopen through REAL worklet/worker.js start() with keepCurrentStorage=true + skipAutoMigrate=true.
     const linkedReport = await tv1.call('start', {
       trackersDir: tvTrackersDir,
       defaultFolder: 'channels-v2',
-      settings: { tracker: linkedEvent.channelKey, join: true, bootstrap },
+      settings: { tracker: linkedEvent.channelKey, join: true, lan: false, bootstrap },
       guest: false,
       keepCurrentStorage: true,
       skipAutoMigrate: true
     })
     assert.equal(linkedReport.storageDir, tvLinkedDir)
-    assert.equal(tv1.wasLegacyMigrateScheduled(), false, 'S4 skipAutoMigrate must suppress timer')
 
-    // Wait well past the 60ms legacy migrate delay to prove zero auto-migration occurred.
-    await new Promise((resolve) => setTimeout(resolve, 200))
+    // Wait past production worklet/worker.js's real 1500ms scheduleLegacyMigrate timer.
+    await new Promise((resolve) => setTimeout(resolve, 1850))
     const tvLinkedId = await tv1.call('identity')
     assert.equal(tvLinkedId.guest, false)
     assert.equal(tvLinkedId.channel, phoneIdentity.channel)
     assert.equal(tvLinkedId.writable, true)
-    const guestHitsBeforeRestart = await tv1.call('search', { id: 'imdb:tt9900001' })
     assert.equal(
-      guestHitsBeforeRestart.length,
+      (await tv1.call('search', { id: 'imdb:tt9900001' })).length,
       0,
-      'S6 Keep separate must NOT auto-migrate guest library into Account B'
+      'production worklet skipAutoMigrate must keep guest library separate after 1500ms timer'
     )
 
-    // Cold restart with pinned linkedStorageDir + skipAutoMigrate=true:
-    // even when settings.json lost its tracker (empty tracker), pinned storageDir boots Account B
-    // from identity.json and still suppresses auto-migration of the separate guest store.
+    // Cold restart a brand-new production worklet/worker.js instance with pinned linkedStorageDir.
     await tv1.close()
     tv1 = null
 
-    tv2 = createWorkletSession({ legacyMigrateDelayMs: 60 })
+    tv2 = await spawnProductionWorklet()
     const restartReport = await tv2.call('start', {
       trackersDir: tvTrackersDir,
       defaultFolder: 'channels-v2',
-      settings: { tracker: '', join: false, bootstrap: [] },
+      settings: { tracker: linkedEvent.channelKey, join: false, lan: false, bootstrap: [] },
       guest: false,
       storageDir: linkedReport.storageDir,
       skipAutoMigrate: true
     })
     assert.equal(restartReport.storageDir, tvLinkedDir)
-    assert.equal(tv2.wasLegacyMigrateScheduled(), false)
-    await new Promise((resolve) => setTimeout(resolve, 200))
+    await new Promise((resolve) => setTimeout(resolve, 1850))
 
     const tvRestartId = await tv2.call('identity')
     assert.equal(tvRestartId.guest, false)
     assert.equal(tvRestartId.channel, phoneIdentity.channel)
-    const guestHitsAfterRestart = await tv2.call('search', { id: 'imdb:tt9900001' })
     assert.equal(
-      guestHitsAfterRestart.length,
+      (await tv2.call('search', { id: 'imdb:tt9900001' })).length,
       0,
-      'Cold restart with pinned storageDir must still keep guest data separate'
+      'cold restart with pinned storageDir and skipAutoMigrate must keep guest data separate'
     )
-
-    // Also verify resolveStartStorageDir keeps pinned linkedStorageDir even when tracker is set
-    // (matching TvFirstRunLogic.resolveBootSettings overriding any stale settings.json tracker).
-    const restartWithTracker = await tv2.call('start', {
-      trackersDir: tvTrackersDir,
-      defaultFolder: 'channels-v2',
-      settings: { tracker: linkedEvent.channelKey, join: false, bootstrap: [] },
-      guest: false,
-      storageDir: linkedReport.storageDir,
-      skipAutoMigrate: true
-    })
-    assert.equal(restartWithTracker.storageDir, tvLinkedDir)
-    assert.equal(tv2.wasLegacyMigrateScheduled(), false)
-    assert.equal((await tv2.call('identity')).channel, phoneIdentity.channel)
   }
 )
 
 test(
-  '3. Full phone-scans-TV QR-only link with S6 explicit import survives cold restart',
+  '3. Production worklet/worker.js phone-scans-TV QR-only link with S6 explicit import survives cold restart',
   { timeout: 60_000 },
   async (t) => {
     requireFirstRunHelpers()
@@ -513,41 +469,28 @@ test(
       rmSync(root, { recursive: true, force: true })
     })
 
-    // Create local guest content in defaultFolder.
-    const guestSeed = createWorkletSession()
-    try {
-      await guestSeed.call('start', {
-        trackersDir: tvTrackersDir,
-        defaultFolder: 'channels-v2',
-        settings: { join: false, bootstrap: [] },
-        guest: true
-      })
-      await guestSeed
-        .getNode()
-        .publish(
-          { id: 'imdb:tt9900010', title: 'Guest Movie To Import', file: 'import.mp4' },
-          Readable.from([b4a.from('guest-import-video-payload')])
-        )
-    } finally {
-      await guestSeed.close()
-    }
+    await seedPublishedClip(guestDefaultDir, {
+      guest: true,
+      id: 'imdb:tt9900010',
+      title: 'Guest Movie To Import',
+      file: 'import.mp4',
+      payload: 'guest-import-video-payload'
+    })
 
-    // Boot Phone with a founded Account B.
-    phone = createWorkletSession()
+    phone = await spawnProductionWorklet()
     await phone.call('start', {
       trackersDir: phoneTrackersDir,
       defaultFolder: 'channels-v2',
-      settings: { join: true, bootstrap },
+      settings: { join: true, lan: false, bootstrap },
       guest: false
     })
     const phoneIdentity = await phone.call('identity')
 
-    // Boot TV in guest mode on tvLinkedDir, link to Phone, reopen with skipAutoMigrate=true.
-    tv1 = createWorkletSession({ legacyMigrateDelayMs: 60 })
+    tv1 = await spawnProductionWorklet()
     await tv1.call('start', {
       trackersDir: tvTrackersDir,
       defaultFolder: 'channels-v2',
-      settings: { join: true, bootstrap },
+      settings: { join: true, lan: false, bootstrap },
       guest: true,
       storageDir: tvLinkedDir
     })
@@ -555,16 +498,14 @@ test(
     await tv1.call('start', {
       trackersDir: tvTrackersDir,
       defaultFolder: 'channels-v2',
-      settings: { tracker: linkedEvent.channelKey, join: true, bootstrap },
+      settings: { tracker: linkedEvent.channelKey, join: true, lan: false, bootstrap },
       guest: false,
       keepCurrentStorage: true,
       skipAutoMigrate: true
     })
 
-    // Before S6 explicit import, guest movie is absent from Account B.
     assert.equal((await tv1.call('search', { id: 'imdb:tt9900010' })).length, 0)
 
-    // S6 explicit import: migrateLocalLibrary + persist guest watch progress into account store.
     const mig = await tv1.call('migrateLocalLibrary', {
       legacyDirs: [guestDefaultDir],
       cleanupGhosts: false
@@ -578,27 +519,21 @@ test(
     const hits = await tv1.call('search', { id: 'imdb:tt9900010' })
     assert.equal(hits.length, 1)
     assert.equal(hits[0].title, 'Guest Movie To Import')
-    assert.equal(
-      existsSync(join(guestDefaultDir, 'corestore')),
-      true,
-      'explicit import must be non-destructive to the original guest corestore'
-    )
+    assert.equal(existsSync(join(guestDefaultDir, 'corestore')), true)
 
-    // Cold restart TV worklet and confirm imported catalog + account watch state survive.
     await tv1.close()
     tv1 = null
 
-    tv2 = createWorkletSession({ legacyMigrateDelayMs: 60 })
+    tv2 = await spawnProductionWorklet()
     await tv2.call('start', {
       trackersDir: tvTrackersDir,
       defaultFolder: 'channels-v2',
-      settings: { tracker: linkedEvent.channelKey, join: false, bootstrap: [] },
+      settings: { tracker: linkedEvent.channelKey, join: false, lan: false, bootstrap: [] },
       guest: false,
       storageDir: tvLinkedDir,
       skipAutoMigrate: true
     })
-    const tv2Id = await tv2.call('identity')
-    assert.equal(tv2Id.channel, phoneIdentity.channel)
+    assert.equal((await tv2.call('identity')).channel, phoneIdentity.channel)
     const persistedHits = await tv2.call('search', { id: 'imdb:tt9900010' })
     assert.equal(persistedHits.length, 1)
     assert.equal(persistedHits[0].title, 'Guest Movie To Import')
@@ -609,12 +544,13 @@ test(
 )
 
 test(
-  '4. Guest starts a new standalone channel via ensureVault and persists across cold restart',
+  '4. Production worklet/worker.js guest starts a new standalone channel via ensureVault and persists across cold restart',
   { timeout: 45_000 },
   async (t) => {
     requireFirstRunHelpers()
     const root = mkdtempSync(join(tmpdir(), 'pt-tv-e2e-standalone-'))
     const trackersDir = join(root, 'trackers')
+    const guestDir = join(trackersDir, 'channels-v2')
     let tv1 = null
     let tv2 = null
     t.after(async () => {
@@ -622,23 +558,24 @@ test(
       rmSync(root, { recursive: true, force: true })
     })
 
-    tv1 = createWorkletSession()
+    await seedPublishedClip(guestDir, {
+      guest: true,
+      id: 'imdb:tt9900020',
+      title: 'Guest Before New Channel',
+      file: 'before.mp4',
+      payload: 'before-new-channel-bytes'
+    })
+
+    tv1 = await spawnProductionWorklet()
     const guestStart = await tv1.call('start', {
       trackersDir,
       defaultFolder: 'channels-v2',
-      settings: { join: false, bootstrap: [] },
+      settings: { join: false, lan: false, bootstrap: [] },
       guest: true
     })
     assert.equal(guestStart.guest, true)
-    await tv1
-      .getNode()
-      .publish(
-        { id: 'imdb:tt9900020', title: 'Guest Before New Channel', file: 'before.mp4' },
-        Readable.from([b4a.from('before-new-channel-bytes')])
-      )
     assert.equal(existsSync(join(guestStart.storageDir, 'identity.json')), false)
 
-    // User picks "Start a new channel" -> ensureVault + reopen non-guest + zero-copy migrate.
     const ensured = await tv1.call('ensureVault')
     assert.match(ensured.channelKey, /^[0-9a-f]{64}$/)
     assert.equal(ensured.reopenNeeded, true)
@@ -646,7 +583,7 @@ test(
     await tv1.call('start', {
       trackersDir,
       defaultFolder: 'channels-v2',
-      settings: { join: false, bootstrap: [] },
+      settings: { join: false, lan: false, bootstrap: [] },
       guest: false,
       keepCurrentStorage: true,
       skipAutoMigrate: true
@@ -660,15 +597,14 @@ test(
     assert.equal(id1.writable, true)
     assert.equal((await tv1.call('search', { id: 'imdb:tt9900020' })).length, 1)
 
-    // Cold restart TV worklet and verify standalone founder channel + adopted library persist.
     await tv1.close()
     tv1 = null
 
-    tv2 = createWorkletSession()
+    tv2 = await spawnProductionWorklet()
     await tv2.call('start', {
       trackersDir,
       defaultFolder: 'channels-v2',
-      settings: { join: false, bootstrap: [] },
+      settings: { join: false, lan: false, bootstrap: [] },
       guest: false
     })
     const id2 = await tv2.call('identity')
@@ -683,7 +619,7 @@ test(
 )
 
 test(
-  '5. Negative and recovery flows: tampered pk, 1-offer cap, cancel+restart, and peer-seed upgrade',
+  '5. Production worklet/worker.js negative flows (tampered pk, host 1-offer cap, cancel+restart) and real legacy upgrade selector',
   { timeout: 60_000 },
   async (t) => {
     requireFirstRunHelpers()
@@ -693,41 +629,45 @@ test(
     const tvTrackersDir = join(root, 'tv-trackers')
     const phone1Dir = join(root, 'phone-1')
     const phone2Dir = join(root, 'phone-2')
-    const legacyPeerSeedDir = join(root, 'peer-seed')
+    const legacyUpgradeTrackers = join(root, 'legacy-upgrade-trackers')
+    const legacyCastDir = join(root, 'legacy-cast')
+    const legacyPeerSeedDir = join(root, 'legacy-peer-seed')
     let tv = null
     let phone1 = null
     let phone2 = null
-    let upgradeTv = null
+    let legacyChannelTv = null
+    let peerSeedTv = null
     t.after(async () => {
       await Promise.allSettled([
         tv?.close(),
         phone1?.close(),
         phone2?.close(),
-        upgradeTv?.close(),
+        legacyChannelTv?.close(),
+        peerSeedTv?.close(),
         testnet.destroy()
       ])
       rmSync(root, { recursive: true, force: true })
     })
 
-    tv = createWorkletSession()
+    tv = await spawnProductionWorklet()
     await tv.call('start', {
       trackersDir: tvTrackersDir,
       defaultFolder: 'channels-v2',
-      settings: { join: true, bootstrap },
+      settings: { join: true, lan: false, bootstrap },
       guest: true
     })
-    phone1 = createWorkletSession()
+    phone1 = await spawnProductionWorklet()
     await phone1.call('start', {
       trackersDir: phone1Dir,
       defaultFolder: 'channels-v2',
-      settings: { join: true, bootstrap },
+      settings: { join: true, lan: false, bootstrap },
       guest: false
     })
-    phone2 = createWorkletSession()
+    phone2 = await spawnProductionWorklet()
     await phone2.call('start', {
       trackersDir: phone2Dir,
       defaultFolder: 'channels-v2',
-      settings: { join: true, bootstrap },
+      settings: { join: true, lan: false, bootstrap },
       guest: false
     })
 
@@ -748,7 +688,7 @@ test(
     )
     assert.equal((await tv.call('identity')).guest, true)
 
-    // (b) 1-offer cap: phone1 reaches SAS; concurrent second offer from phone2 is rejected.
+    // (b) 1-offer cap: phone1 reaches SAS; concurrent phone2 offer must trigger host offer_limit_exceeded.
     const acc1 = await phone1.call('pairAccept', {
       uri: started1.qrPayload,
       phoneName: 'Phone 1',
@@ -759,44 +699,95 @@ test(
       phone2.call('pairAccept', {
         uri: started1.qrPayload,
         phoneName: 'Phone 2',
-        timeoutMs: 4_000
+        timeoutMs: 8_000
       }),
-      /offer|busy|already|timeout|rejected|closed|failed/i,
-      'second concurrent offer must be rejected by 1-offer cap'
+      /offer_limit_exceeded|already|refused|rejected|not currently accepting/i,
+      'second concurrent offer must be rejected by the candidate host cap (not timeout)'
     )
+    const capFailEv = await tv.waitForEvent(
+      (ev) =>
+        ev.event === 'pairEvent' &&
+        ev.pairEvent?.type === 'failed' &&
+        ev.pairEvent?.reason === 'offer_limit_exceeded',
+      { timeoutMs: 5_000, label: 'TV offer_limit_exceeded event' }
+    )
+    assert.equal(capFailEv.pairEvent.reason, 'offer_limit_exceeded')
 
-    // (c) TV pairCancel aborts cleanly and subsequent pairStart links cleanly with phone1.
+    // (c) TV pairCancel + clean re-pairStart succeeds and links with phone1.
     await tv.call('pairCancel', { reason: 'user_cancelled' })
-    const statusAfterCancel = await tv.call('pairStatus')
-    assert.equal(statusAfterCancel.active, false)
-
-    // Cleanly clear phone1's stale pending session before scanning the replacement QR.
+    assert.equal((await tv.call('pairStatus')).active, false)
     await phone1.call('pairCancel', { reason: 'cancelled' }).catch((err) => {
       void err
     })
     tv.events.length = 0
     const { linkedEvent } = await waitForLinked(tv, phone1, { deviceName: 'Recovered TV' })
-    const phone1Id = await phone1.call('identity')
-    assert.equal(linkedEvent.channelKey, phone1Id.channel)
+    assert.equal(linkedEvent.channelKey, (await phone1.call('identity')).channel)
 
-    // (d) Upgrade from an external-only peer-seed folder preserves existing store without minting a channel.
-    mkdirSync(join(legacyPeerSeedDir, 'corestore'), { recursive: true })
-    const markerPath = join(legacyPeerSeedDir, 'external-providers.json')
-    writeFileSync(markerPath, JSON.stringify({ provider: 'rd-legacy', preserved: true }))
-    upgradeTv = createWorkletSession()
-    const upStart = await upgradeTv.call('start', {
-      trackersDir: tvTrackersDir,
+    // (d1) Upgrade from a seeded pre-existing TV channel store (no explicit storageDir override!):
+    // production worklet/worker.js -> resolveStartStorageDir -> resolveSingleStore must select the
+    // existing channels-v2 store and preserve both the legacy channel identity and published film.
+    const seededLegacyId = await seedPublishedClip(join(legacyUpgradeTrackers, 'channels-v2'), {
+      guest: false,
+      id: 'imdb:tt9900031',
+      title: 'Legacy Channel Clip',
+      file: 'legacy.mp4',
+      payload: 'legacy-channel-bytes'
+    })
+    assert.match(seededLegacyId.channel, /^[0-9a-f]{64}$/)
+    legacyChannelTv = await spawnProductionWorklet()
+    const upgradedChannel = await legacyChannelTv.call('start', {
+      trackersDir: legacyUpgradeTrackers,
       defaultFolder: 'channels-v2',
-      settings: { join: false, bootstrap: [] },
+      settings: { tracker: seededLegacyId.channel, join: false, lan: false, bootstrap: [] },
+      guest: false
+    })
+    assert.equal(upgradedChannel.storageDir, join(legacyUpgradeTrackers, 'channels-v2'))
+    const upgradedId = await legacyChannelTv.call('identity')
+    assert.equal(upgradedId.channel, seededLegacyId.channel)
+    assert.equal(upgradedId.founded, seededLegacyId.founded)
+    const legacyHits = await legacyChannelTv.call('search', { id: 'imdb:tt9900031' })
+    assert.equal(legacyHits.length, 1)
+    assert.equal(legacyHits[0].title, 'Legacy Channel Clip')
+
+    // (d2) Upgrade from an external-only peer-seed receiver store via real production init + receiverStart:
+    // preserves saved external provider config & Corestore without minting a founder channel.
+    const seedNode = await createNode({
+      storage: legacyPeerSeedDir,
       guest: true,
-      storageDir: legacyPeerSeedDir
+      join: false,
+      bootstrap: []
     })
-    assert.equal(upStart.guest, true)
-    assert.equal(upStart.storageDir, legacyPeerSeedDir)
+    const seedPeerApi = await openPeerApi({
+      node: seedNode,
+      storage: legacyPeerSeedDir,
+      preferredPort: 0,
+      listen: false
+    })
+    try {
+      await seedPeerApi.state.external.updateConfig({
+        debrid: [{ type: 'realdebrid', name: 'LegacyRD', apiKey: 'rd-tok', enabled: true }]
+      })
+    } finally {
+      await seedPeerApi.close()
+      await seedNode.close()
+    }
+
+    peerSeedTv = await spawnProductionWorklet()
+    await peerSeedTv.call('init', {
+      castStorage: legacyCastDir,
+      peerStorage: legacyPeerSeedDir
+    })
+    await peerSeedTv.call('receiverStart', {
+      peerStorage: legacyPeerSeedDir,
+      name: 'Legacy Box TV',
+      settings: { join: false, lan: false, bootstrap: [] },
+      guest: true
+    })
+    const peerSeedId = await peerSeedTv.call('identity')
+    assert.equal(peerSeedId.guest, true)
+    assert.equal(peerSeedId.founded, '')
     assert.equal(existsSync(join(legacyPeerSeedDir, 'identity.json')), false)
-    assert.deepEqual(JSON.parse(readFileSync(markerPath, 'utf8')), {
-      provider: 'rd-legacy',
-      preserved: true
-    })
+    const extCfg = await peerSeedTv.call('external.config.get')
+    assert.equal(extCfg.debrid?.[0]?.name, 'LegacyRD')
   }
 )

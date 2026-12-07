@@ -9,11 +9,13 @@ import com.peartube.app.OpenUriResult
 import com.peartube.app.PairEvent
 import com.peartube.app.PairStatus
 import com.peartube.app.Settings
+import com.peartube.app.SourceSpec
 import com.peartube.app.Status
 import com.peartube.app.VaultStatus
 import com.peartube.app.WatchProgress
 import com.peartube.app.parseCandidatePairUri
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -23,6 +25,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.net.URLEncoder
@@ -1852,4 +1855,282 @@ internal class TvLinkingAndSyncWiring(
             }
         },
     )
+}
+
+/**
+ * Host contract for [TvFirstRunAccountActions], shared directly by [TvModel] and Robolectric UI
+ * flow tests so first-run choice persistence, standalone channel creation, kept-guest snapshot
+ * persistence, and S6 guest-data import execute the exact same production code path.
+ */
+interface TvFirstRunAccountActionsHost {
+    fun isVaultLocked(): Boolean
+    fun defaultDeviceName(): String
+    fun currentSettings(): Settings
+    fun currentStatus(): Status?
+    fun currentWatchHistory(): Map<String, WatchProgress>
+    fun localOwnPublishedEntryCount(): Int
+    suspend fun ensureVault()
+    suspend fun startStandaloneNodeAndReceiver(
+        settings: Settings,
+        deviceName: String,
+    ): Pair<Status, String?>
+    suspend fun migrateLocalLibrary()
+    suspend fun accountPut(key: String, value: JSONObject)
+    suspend fun openChannelUri(uri: String)
+    fun onNodeStatusAndApiUpdated(status: Status, apiUrl: String?)
+    fun onSettingsUpdated(next: Settings)
+    fun onAccountEpochBumped()
+    fun onNavigateHome()
+    fun onNotice(message: String)
+    fun onRefreshCore()
+    fun onSyncFromAccount()
+}
+
+/**
+ * Production controller for TV first-run account actions (S1 Just browse, S3 Start a new channel,
+ * S5 Continue, S6 Keep separate / Import guest history, and disk-backed guest snapshot lifecycle).
+ */
+class TvFirstRunAccountActions(
+    private val scope: CoroutineScope,
+    private val diskIo: CoroutineDispatcher,
+    private val castDir: File,
+    private val stateFlow: MutableStateFlow<TvFirstRunState>,
+    private val host: TvFirstRunAccountActionsHost,
+) {
+    private val keptGuestSnapshotFile = File(castDir, "guest-data-snapshot.json")
+
+    private var preLinkWatchSnapshot: Map<String, WatchProgress> = emptyMap()
+    private var preLinkSourcesSnapshot: List<SourceSpec> = emptyList()
+    private var preLinkStandaloneItemCount: Int = 0
+    private var preLinkWasStandalone: Boolean = false
+
+    fun guestDataSummary(): TvGuestDataSummary = TvGuestDataSummary(
+        watchedCount = preLinkWatchSnapshot.size,
+        sourcesCount = preLinkSourcesSnapshot.size,
+        standaloneItemCount = if (preLinkWasStandalone) preLinkStandaloneItemCount else 0,
+        fromStandalone = preLinkWasStandalone,
+    )
+
+    fun chooseJustBrowse() {
+        val next = TvFirstRunLogic.chooseJustBrowse(stateFlow.value)
+        stateFlow.value = next
+        persistAccountChoice(next)
+        host.onNavigateHome()
+    }
+
+    fun openStartNewChannelConfirm() {
+        stateFlow.value = TvFirstRunLogic.openStartNewChannelConfirm(stateFlow.value)
+    }
+
+    fun dismissStartNewChannelConfirm() {
+        stateFlow.value = TvFirstRunLogic.dismissStartNewChannelConfirm(stateFlow.value)
+    }
+
+    fun confirmStartNewChannel() {
+        val curStep = stateFlow.value.activeStep as? TvFirstRunStep.ConfirmNewChannel
+        if (curStep?.busy == true) return
+        stateFlow.value = TvFirstRunLogic.startNewChannelBusy(stateFlow.value)
+        scope.launch {
+            try {
+                host.ensureVault()
+                val nextSettings = host.currentSettings().copy(tracker = "", mnemonic = "")
+                val (started, apiUrl) = host.startStandaloneNodeAndReceiver(
+                    settings = nextSettings,
+                    deviceName = host.defaultDeviceName(),
+                )
+                host.onNodeStatusAndApiUpdated(started, apiUrl)
+                runCatching { host.migrateLocalLibrary() }
+                val finalSettings = if (started.channel.isNotBlank()) {
+                    nextSettings.copy(tracker = started.channel)
+                } else {
+                    nextSettings
+                }
+                host.onSettingsUpdated(finalSettings)
+                clearKeptGuestSnapshot()
+                val done = TvFirstRunLogic.startNewChannelSucceeded(
+                    state = stateFlow.value,
+                    storageDir = started.storageDir,
+                    channelKey = started.channel,
+                )
+                host.onAccountEpochBumped()
+                stateFlow.value = done
+                persistAccountChoice(done)
+                host.onNavigateHome()
+                host.onNotice("Channel started")
+                host.onRefreshCore()
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                stateFlow.value = TvFirstRunLogic.startNewChannelFailed(
+                    stateFlow.value,
+                    e.message ?: "Could not start a new channel.",
+                )
+            }
+        }
+    }
+
+    fun continueFromLinked() {
+        val summary = guestDataSummary()
+        val next = TvFirstRunLogic.onContinueFromLinked(stateFlow.value, summary)
+        stateFlow.value = next
+        if (next.activeStep == null) {
+            persistAccountChoice(next)
+            host.onNavigateHome()
+        }
+    }
+
+    fun openGuestDataImportFromAccount() {
+        val summary = guestDataSummary()
+        if (!summary.hasAny) return
+        stateFlow.value = TvFirstRunLogic.openGuestDataImportFromAccount(stateFlow.value, summary)
+    }
+
+    fun importGuestData() {
+        val curStep = stateFlow.value.activeStep as? TvFirstRunStep.GuestDataPrompt ?: return
+        if (curStep.busy) return
+        stateFlow.value = TvFirstRunLogic.onImportGuestDataStarted(stateFlow.value)
+        scope.launch {
+            try {
+                if (host.isVaultLocked()) {
+                    throw IllegalStateException("Vault is locked")
+                }
+                val ownChannel = host.currentStatus()?.channel.orEmpty()
+                val now = System.currentTimeMillis()
+                for (src in preLinkSourcesSnapshot) {
+                    val key = src.key.trim().lowercase(Locale.ROOT)
+                    if (key.isEmpty() || key == ownChannel.lowercase(Locale.ROOT)) continue
+                    host.accountPut(
+                        "source:$key",
+                        JSONObject()
+                            .put("key", key)
+                            .put("kind", src.kind.ifBlank { "channel" })
+                            .put("alias", src.alias)
+                            .put("addedAt", now),
+                    )
+                    val querySuffix = if (src.alias.isNotBlank()) {
+                        "?name=${URLEncoder.encode(src.alias, "UTF-8")}"
+                    } else ""
+                    runCatching { host.openChannelUri("peartube://channel/$key$querySuffix") }
+                }
+                for ((key, prog) in preLinkWatchSnapshot) {
+                    host.accountPut("watch:$key", prog.json().put("key", key))
+                }
+                if (preLinkStandaloneItemCount > 0 || preLinkWasStandalone) {
+                    host.migrateLocalLibrary()
+                }
+                clearKeptGuestSnapshot()
+                val done = TvFirstRunLogic.onImportGuestDataSucceeded(stateFlow.value)
+                stateFlow.value = done
+                persistAccountChoice(done)
+                host.onNavigateHome()
+                host.onRefreshCore()
+                host.onSyncFromAccount()
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                stateFlow.value = TvFirstRunLogic.onImportGuestDataFailed(stateFlow.value)
+            }
+        }
+    }
+
+    fun keepGuestDataSeparate() {
+        saveKeptGuestSnapshotToDisk()
+        val done = TvFirstRunLogic.onKeepGuestDataSeparate(stateFlow.value)
+        stateFlow.value = done
+        persistAccountChoice(done)
+        host.onNavigateHome()
+    }
+
+    fun snapshotPreLinkGuestData() {
+        val mode = stateFlow.value.accountMode
+        if (mode == TvAccountMode.Linking) return
+        preLinkWatchSnapshot = host.currentWatchHistory().toMap()
+        preLinkSourcesSnapshot = host.currentSettings().sources.filter { it.key.isNotBlank() }
+        preLinkWasStandalone = mode == TvAccountMode.Standalone
+        preLinkStandaloneItemCount = if (preLinkWasStandalone) host.localOwnPublishedEntryCount() else 0
+    }
+
+    fun writeAccountChoiceToDisk(state: TvFirstRunState) {
+        val settled = when (state.accountMode) {
+            TvAccountMode.Guest, TvAccountMode.Linked, TvAccountMode.Standalone -> state.accountMode
+            else -> return
+        }
+        val choice = TvPersistedAccountChoice(
+            mode = settled,
+            accountName = state.accountName,
+            hasKeptGuestData = state.hasKeptGuestData,
+            hasPendingGuestImport = state.hasPendingGuestImport,
+            linkedStorageDir = state.linkedStorageDir,
+            linkedChannelKey = state.linkedChannelKey,
+        )
+        TvPersistedAccountChoice.save(castDir, choice)
+    }
+
+    fun writeKeptGuestSnapshotToDisk() {
+        val watchSnap = preLinkWatchSnapshot
+        val sourcesSnap = preLinkSourcesSnapshot
+        val standaloneCount = preLinkStandaloneItemCount
+        val wasStandalone = preLinkWasStandalone
+        castDir.mkdirs()
+        val watchObj = JSONObject()
+        for ((k, v) in watchSnap) watchObj.put(k, v.json())
+        val sourcesArr = JSONArray()
+        for (s in sourcesSnap) sourcesArr.put(s.toJson())
+        val out = JSONObject()
+            .put("watch", watchObj)
+            .put("sources", sourcesArr)
+            .put("standaloneItemCount", standaloneCount)
+            .put("fromStandalone", wasStandalone)
+        val tmp = File(castDir, "guest-data-snapshot.json.tmp")
+        tmp.writeText(out.toString())
+        if (!tmp.renameTo(keptGuestSnapshotFile)) {
+            keptGuestSnapshotFile.writeText(out.toString())
+            tmp.delete()
+        }
+    }
+
+    fun loadKeptGuestSnapshotFromDisk() {
+        if (!keptGuestSnapshotFile.isFile) return
+        runCatching {
+            val obj = JSONObject(keptGuestSnapshotFile.readText())
+            val watchObj = obj.optJSONObject("watch")
+            if (watchObj != null) {
+                val map = LinkedHashMap<String, WatchProgress>()
+                val keys = watchObj.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    watchObj.optJSONObject(k)?.let { raw ->
+                        runCatching { WatchProgress.from(raw) }.getOrNull()?.let { map[k] = it }
+                    }
+                }
+                preLinkWatchSnapshot = map
+            }
+            val srcArr = obj.optJSONArray("sources")
+            if (srcArr != null) {
+                preLinkSourcesSnapshot = List(srcArr.length()) { SourceSpec.from(srcArr.getJSONObject(it)) }
+            }
+            preLinkStandaloneItemCount = obj.optInt("standaloneItemCount", 0).coerceAtLeast(0)
+            preLinkWasStandalone = obj.optBoolean("fromStandalone", false)
+        }
+    }
+
+    fun clearKeptGuestSnapshot() {
+        preLinkWatchSnapshot = emptyMap()
+        preLinkSourcesSnapshot = emptyList()
+        preLinkStandaloneItemCount = 0
+        preLinkWasStandalone = false
+        scope.launch(diskIo) {
+            runCatching { if (keptGuestSnapshotFile.exists()) keptGuestSnapshotFile.delete() }
+        }
+    }
+
+    private fun persistAccountChoice(state: TvFirstRunState) {
+        scope.launch(diskIo) {
+            runCatching { writeAccountChoiceToDisk(state) }
+        }
+    }
+
+    private fun saveKeptGuestSnapshotToDisk() {
+        scope.launch(diskIo) {
+            runCatching { writeKeptGuestSnapshotToDisk() }
+        }
+    }
 }

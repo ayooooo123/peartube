@@ -82,18 +82,39 @@ public class WorkerError : Exception {
  * for the exit for [grace], failing with the exit and the failure as its cause, or calling [kill]
  * and failing with `TRANSPORT_ERROR` if the worker hasn't exited by then.
  */
-public class Ipc(
-  data: Flow<ByteArray>,
+public class Ipc private constructor(
+  readSlices: suspend ((ByteArray, Int) -> Unit) -> Unit,
   write: suspend (ByteArray) -> Unit,
   private val kill: () -> Unit,
   timeout: Duration? = null,
   private val grace: Duration = DEFAULT_GRACE,
 ) {
+  public constructor(
+    data: Flow<ByteArray>,
+    write: suspend (ByteArray) -> Unit,
+    kill: () -> Unit,
+    timeout: Duration? = null,
+    grace: Duration = DEFAULT_GRACE,
+  ) : this(
+    readSlices = { onSlice ->
+      data.collect { chunk ->
+        if (chunk.isNotEmpty()) onSlice(chunk, chunk.size)
+      }
+    },
+    write = write,
+    kill = kill,
+    timeout = timeout,
+    grace = grace,
+  )
+
   private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
   private val received = Channel<ByteArray>(Channel.UNLIMITED)
   private val writes = Channel<Pair<ByteArray, CompletableDeferred<Unit>?>>(Channel.UNLIMITED)
   private val readied = CompletableDeferred<Unit>()
   private val failed = CompletableDeferred<Unit>()
+  private val userDone = CompletableDeferred<Unit>()
+  private val userLock = Any()
+  @Volatile private var directUserConsumer: ((ByteArray, Int, Int) -> Unit)? = null
 
   private val lock = Any()
   private var closed = false
@@ -114,6 +135,28 @@ public class Ipc(
    */
   public val data: Flow<ByteArray> = received.consumeAsFlow()
 
+  /**
+   * Collects user data slices directly from the stow frame reader without allocating an
+   * intermediate `ByteArray` per frame or hopping through a channel. Slices passed to [onSlice]
+   * are valid only for the duration of the callback.
+   */
+  public suspend fun collectUserSlices(onSlice: (ByteArray, Int, Int) -> Unit) {
+    synchronized(userLock) {
+      while (true) {
+        val early = received.tryReceive().getOrNull() ?: break
+        if (early.isNotEmpty()) onSlice(early, 0, early.size)
+      }
+      directUserConsumer = onSlice
+    }
+    try {
+      userDone.await()
+    } finally {
+      synchronized(userLock) {
+        if (directUserConsumer === onSlice) directUserConsumer = null
+      }
+    }
+  }
+
   init {
     scope.launch {
       for ((frame, written) in writes) {
@@ -133,7 +176,7 @@ public class Ipc(
       Frame.control("configure", mapOf("grace" to grace.inWholeMilliseconds.toInt())) to null
     )
 
-    reading = scope.launch { readFrames(data) }
+    reading = scope.launch { readFrames(readSlices) }
 
     if (timeout != null) {
       val timer = scope.launch {
@@ -244,11 +287,15 @@ public class Ipc(
     }
   }
 
-  private suspend fun readFrames(data: Flow<ByteArray>) {
+  private suspend fun readFrames(readSlices: suspend ((ByteArray, Int) -> Unit) -> Unit) {
     val decoder = FrameDecoder()
 
     try {
-      data.collect { chunk -> for ((tag, payload) in decoder.feed(chunk)) onFrame(tag, payload) }
+      readSlices { chunk, length ->
+        decoder.feedSlices(chunk, 0, length) { tag, bytes, payloadOffset, payloadLength ->
+          onFrame(tag, bytes, payloadOffset, payloadLength)
+        }
+      }
     } catch (error: CancellationException) {
       throw error
     } catch (error: Exception) {
@@ -275,13 +322,21 @@ public class Ipc(
     onClose()
   }
 
-  private fun onFrame(tag: Byte, payload: ByteArray) {
+  private fun onFrame(tag: Byte, bytes: ByteArray, offset: Int, length: Int) {
     if (tag == Frame.USER) {
-      received.trySend(payload)
+      if (length <= 0) return
+      synchronized(userLock) {
+        val consumer = directUserConsumer
+        if (consumer != null) {
+          consumer(bytes, offset, length)
+        } else {
+          received.trySend(bytes.copyOfRange(offset, offset + length))
+        }
+      }
       return
     }
 
-    val message = (if (tag == Frame.CONTROL) decodeControl(payload) else null) ?: return
+    val message = (if (tag == Frame.CONTROL) decodeControl(bytes, offset, length) else null) ?: return
 
     when (message.string("type")) {
       "ready" -> settleReady(null)
@@ -322,6 +377,7 @@ public class Ipc(
 
     received.close()
     writes.close()
+    userDone.complete(Unit)
   }
 
   private fun fail(error: WorkerError) {
@@ -337,6 +393,7 @@ public class Ipc(
     settleReady(error)
 
     received.close(error)
+    userDone.completeExceptionally(error)
 
     failed.complete(Unit)
 
@@ -410,9 +467,18 @@ public class Ipc(
 
   private fun JsonObject.string(key: String): String? = (this[key] as? JsonPrimitive)?.contentOrNull
 
-  /** Defaults of an [Ipc]. */
+  /** Defaults and factories of an [Ipc]. */
   public companion object {
     /** The default time a terminating worker gets to stop and exit. */
     public val DEFAULT_GRACE: Duration = 5.seconds
+
+    /** Creates an [Ipc] fed by a zero-copy slice reader such as `bare.kit.Ipc.readSlices`. */
+    public fun fromSlices(
+      readSlices: suspend ((ByteArray, Int) -> Unit) -> Unit,
+      write: suspend (ByteArray) -> Unit,
+      kill: () -> Unit,
+      timeout: Duration? = null,
+      grace: Duration = DEFAULT_GRACE,
+    ): Ipc = Ipc(readSlices, write, kill, timeout, grace)
   }
 }

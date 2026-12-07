@@ -64,7 +64,7 @@ class Worker(context: Context) {
                     val worklet = Worklet(context)
                     val rawIpc = Ipc(worklet)
                     worklet.start("/worker.bundle", bundle)
-                    val stowIpc = StowIpc(rawIpc.data, rawIpc::write, kill = { worklet.terminate() }, timeout = 30.seconds)
+                    val stowIpc = StowIpc.fromSlices(rawIpc::readSlices, rawIpc::write, kill = { worklet.terminate() }, timeout = 30.seconds)
                     scope.launch { stowIpc.exited(worklet.wait()) }
                     stowIpc.ready()
                     this@Worker.worklet = worklet

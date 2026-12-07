@@ -676,7 +676,7 @@ class ReceiverWorker(private val appContext: Context) {
                     val w = Worklet(appContext)
                     val pipe = Ipc(w)
                     w.start("/worker.bundle", bundle)
-                    val stowPipe = StowIpc(pipe.data, pipe::write, kill = { w.terminate() }, timeout = 30.seconds)
+                    val stowPipe = StowIpc.fromSlices(pipe::readSlices, pipe::write, kill = { w.terminate() }, timeout = 30.seconds)
                     scope.launch { stowPipe.exited(w.wait()) }
                     stowPipe.ready()
                     worklet = w

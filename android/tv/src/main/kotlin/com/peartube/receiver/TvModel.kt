@@ -79,6 +79,7 @@ import com.peartube.app.saveExternalStream
 import com.peartube.app.searchExternalStreams
 import com.peartube.app.testExternalTarget
 import com.peartube.app.updateExternalConfig
+import com.peartube.shared.DiscoverAccountKeyLogic
 import com.peartube.shared.SealedFurthest
 import com.peartube.shared.SealedFurthestStore
 import com.peartube.shared.SimilarTitlesLogic
@@ -3832,7 +3833,15 @@ class TvModel(
                             _accountSyncStatus.value.open &&
                             _accountSyncStatus.value.writable
                         ) {
-                            runCatching { worker.accountDelete("discover:$syncSource:$targetId") }
+                            val canonKey = DiscoverAccountKeyLogic.canonicalKey(
+                                syncSource,
+                                targetId,
+                                matched?.channelId.orEmpty(),
+                            )
+                            if (canonKey.isNotBlank()) runCatching { worker.accountDelete(canonKey) }
+                            DiscoverAccountKeyLogic.legacyDoublePrefixedKey(syncSource, targetId)?.let { legacyKey ->
+                                runCatching { worker.accountDelete(legacyKey) }
+                            }
                         }
                         if (_discoverVideoTopic.value.isEmpty()) {
                             _discoverVideoItems.value = _discoverVideoItems.value.filterNot { it.creatorId == targetId }
@@ -3862,21 +3871,24 @@ class TvModel(
                         res.creator?.let { creator ->
                             val srcName = creator.source.ifBlank { cleanSource }.ifBlank { "web" }
                             val cId = creator.id.ifBlank { creator.url }
-                            if (cId.isNotBlank() &&
+                            val accountKey = DiscoverAccountKeyLogic.canonicalKey(srcName, cId, creator.channelId)
+                            if (accountKey.isNotBlank() &&
                                 !_vaultStatus.value.locked &&
                                 _accountSyncStatus.value.open &&
                                 _accountSyncStatus.value.writable
                             ) {
                                 runCatching {
                                     worker.accountPut(
-                                        "discover:$srcName:$cId",
-                                        JSONObject()
-                                            .put("source", srcName)
-                                            .put("id", cId)
-                                            .put("name", creator.name)
-                                            .put("url", creator.url)
-                                            .put("handle", creator.handle)
-                                            .put("addedAt", if (creator.followedAt > 0L) creator.followedAt else System.currentTimeMillis()),
+                                        accountKey,
+                                        DiscoverAccountKeyLogic.buildAccountPayload(
+                                            source = srcName,
+                                            id = cId,
+                                            name = creator.name,
+                                            url = creator.url,
+                                            handle = creator.handle,
+                                            channelId = creator.channelId,
+                                            followedAt = creator.followedAt,
+                                        ),
                                     )
                                 }
                             }
@@ -7062,6 +7074,10 @@ class TvModel(
                 refreshCore()
                 syncFromAccount()
                 loadExternalConfig()
+                loopbackApi.listDiscoverCreators().onSuccess { list ->
+                    _discoverCreators.value = list
+                    syncDiscoverFollowStates(list)
+                }
                 if (_firstRunState.value.resumeLinkAfterVaultUnlock) {
                     startLinkCandidate()
                 }

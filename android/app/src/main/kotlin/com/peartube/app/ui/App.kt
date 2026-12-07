@@ -130,6 +130,7 @@ fun App(model: AppModel, player: PlayerHost) {
     val hasCastRemote = cast.session != null || (castReconnecting && lastCastSession != null) || ccStatus.active
     val musicState by model.musicState.collectAsState()
     val activeVideo by model.activeVideo.collectAsState()
+    val isVideoPlaying by model.isVideoPlaying.collectAsState()
     val videoMode by model.videoMode.collectAsState()
     val showTvs by model.showTvsDialog.collectAsState()
     val showAdd by model.showAddSheet.collectAsState()
@@ -192,22 +193,6 @@ fun App(model: AppModel, player: PlayerHost) {
         model.dismissNotice(expected = msg)
     }
 
-    if (vaultLockedGate) {
-        VaultLockScreen(
-            busy = vaultBusy,
-            pendingCount = vaultStatus.pendingCount,
-            playbackActive = musicState.playing || hasCastRemote || activeTransferCount > 0,
-            vaultError = vaultError,
-            onUnlock = {
-                val activity = context.findFragmentActivity() ?: MainActivity.currentActivity()
-                if (activity != null) {
-                    model.unlockVaultWithBiometrics(activity)
-                }
-            },
-        )
-        return
-    }
-
     var showHood by remember { mutableStateOf(false) }
     var navExpanded by remember { mutableStateOf(false) }
     var measuredBottomChromePx by remember { mutableIntStateOf(0) }
@@ -218,7 +203,7 @@ fun App(model: AppModel, player: PlayerHost) {
     val videoFullscreen = activeVideo != null && videoMode == VideoDisplayMode.Fullscreen
     val videoPip = activeVideo != null && videoMode == VideoDisplayMode.Pip
     val videoMini = activeVideo != null && videoMode == VideoDisplayMode.Mini
-    val showBrowsing = !videoFullscreen && !videoPip
+    val showBrowsing = !vaultLockedGate && !videoFullscreen && !videoPip
 
     var displayedNotice by remember { mutableStateOf("") }
     LaunchedEffect(notice) {
@@ -242,7 +227,7 @@ fun App(model: AppModel, player: PlayerHost) {
 
     val showCinemaDetailOverlay = cinemaDetailItem != null && screen !is Screen.Play && screen != Screen.Settings
     BackHandler(
-        enabled = !videoFullscreen && !videoPip && !showMusicPlayer &&
+        enabled = !vaultLockedGate && !videoFullscreen && !videoPip && !showMusicPlayer &&
             (showAddDevice || showLinkDevice || showLinkTv || externalSearchState.target != null || trackMenuTarget != null || showCinemaDetailOverlay || (onboardingCompleted && (peekTarget != null || showTonightsPick || showTvs || navExpanded || showHood || showAdd || screen != Screen.Main || room != Room.Home))),
     ) {
         when {
@@ -737,12 +722,13 @@ fun App(model: AppModel, player: PlayerHost) {
                     mode = videoMode,
                     miniBottomClearance = extraBottomDp,
                     onMiniCutoutChanged = { rect -> miniCutoutRect = rect },
+                    vaultLocked = vaultLockedGate,
                 )
             }
         }
 
         // Fullscreen video auto-dismissing notice / error overlay pill
-        if (videoFullscreen) {
+        if (!vaultLockedGate && videoFullscreen) {
             val overlayText = error ?: notice
             val isErr = error != null
             AnimatedVisibility(
@@ -788,9 +774,30 @@ fun App(model: AppModel, player: PlayerHost) {
                 }
             }
         }
+
+        // Layer 3: Opaque Vault Lock Gate rendered above hoisted video so active video/YouTube audio
+        // continues seamlessly across screen lock without disposing NativePlayer.
+        if (vaultLockedGate) {
+            VaultLockScreen(
+                busy = vaultBusy,
+                pendingCount = vaultStatus.pendingCount,
+                playbackActive = musicState.playing ||
+                    isVideoPlaying ||
+                    (currentVideo != null && videoMode != VideoDisplayMode.Closed) ||
+                    hasCastRemote ||
+                    activeTransferCount > 0,
+                vaultError = vaultError,
+                onUnlock = {
+                    val activity = context.findFragmentActivity() ?: MainActivity.currentActivity()
+                    if (activity != null) {
+                        model.unlockVaultWithBiometrics(activity)
+                    }
+                },
+            )
+        }
     }
 
-    if (!videoPip) {
+    if (!vaultLockedGate && !videoPip) {
         if (showHood) {
             UnderTheHoodSheet(
                 model = model,

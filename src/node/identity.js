@@ -55,6 +55,7 @@ export function createIdentity({
   let vault = createVaultManager(storage)
   const lockListeners = new Set()
   const unlockListeners = new Set()
+  const setupListeners = new Set()
 
   let savedIdentity = {}
   try {
@@ -209,6 +210,12 @@ export function createIdentity({
     })
     writePlaintextIdentity({ masterSeed: '', founded: foundedKey || '', accessKeys: {} })
     dirty = false
+    for (const fn of setupListeners) {
+      try {
+        fn({ idVault })
+        // ast-grep-ignore: js-no-empty-catch -- listener errors must not block vault setup
+      } catch {}
+    }
     onUpdate?.()
     return res
   }
@@ -477,6 +484,10 @@ export function createIdentity({
     onVaultUnlock: (fn) => {
       unlockListeners.add(fn)
       return () => unlockListeners.delete(fn)
+    },
+    onVaultSetup: (fn) => {
+      setupListeners.add(fn)
+      return () => setupListeners.delete(fn)
     },
     accessKeys,
     saveIdentity,

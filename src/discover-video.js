@@ -112,7 +112,11 @@ export function createDiscoverVideo({
     isFollowed
   })
   const youtubeStoryboard = createYoutubeStoryboardLookup({
-    fetchPlayer: (id) => fetchYoutubeInnerTubePlayer(id, fetchBytes, { apiBase: youtubeApiBase }),
+    fetchPlayer: (id) =>
+      fetchYoutubeInnerTubePlayer(id, fetchBytes, {
+        apiBase: youtubeApiBase,
+        requireStreams: false
+      }),
     videoIdOf: extractYoutubeVideoId,
     registerThumb
   })

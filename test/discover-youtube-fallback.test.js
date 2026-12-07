@@ -2,12 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import b4a from 'b4a'
-import {
-  YT_ANDROID_UA,
-  YT_IOS_UA,
-  fetchYoutubeInnerTubePlayer,
-  resetYoutubeInnerTubeStateForTest
-} from '../src/discover-platforms.js'
+import * as platforms from '../src/discover-platforms.js'
 import { createDiscoverVideo } from '../src/discover-video.js'
 import {
   createVirtualWebmSession,
@@ -76,7 +71,7 @@ function makeMiniWebm(codecId, clusterTimes, payloadByte) {
 }
 
 test('fetchYoutubeInnerTubePlayer falls back from ANDROID bot-check to IOS client and caches visitorData + player', async () => {
-  resetYoutubeInnerTubeStateForTest()
+  platforms.resetYoutubeInnerTubeStateForTest?.()
   const seenClients = []
   const seenVisitorHeaders = []
   const fetchBytes = async (_url, opts) => {
@@ -114,23 +109,23 @@ test('fetchYoutubeInnerTubePlayer falls back from ANDROID bot-check to IOS clien
     }
   }
 
-  const player = await fetchYoutubeInnerTubePlayer('abc123def45', fetchBytes)
+  const player = await platforms.fetchYoutubeInnerTubePlayer('abc123def45', fetchBytes)
   assert.deepEqual(seenClients, ['ANDROID', 'IOS'])
-  assert.equal(player._ytUserAgent, YT_IOS_UA)
+  assert.equal(player._ytUserAgent, platforms.YT_IOS_UA)
   assert.equal(player.videoDetails.title, 'Test Video')
 
   // Second call within 60s reuses cached player response without hitting YouTube again.
-  const cached = await fetchYoutubeInnerTubePlayer('abc123def45', fetchBytes)
+  const cached = await platforms.fetchYoutubeInnerTubePlayer('abc123def45', fetchBytes)
   assert.equal(cached.videoDetails.title, 'Test Video')
   assert.equal(seenClients.length, 2)
 
   // Force refresh sends the cached visitorData header.
-  await fetchYoutubeInnerTubePlayer('abc123def45', fetchBytes, { forceRefresh: true })
+  await platforms.fetchYoutubeInnerTubePlayer('abc123def45', fetchBytes, { forceRefresh: true })
   assert.equal(seenVisitorHeaders[2], 'CgtWSVNJVE9SX1RFU1Q%3D')
 })
 
 test('discover-video prefers InnerTube before ubit and does not poison direct watch when both fail', async () => {
-  resetYoutubeInnerTubeStateForTest()
+  platforms.resetYoutubeInnerTubeStateForTest?.()
   let ubitCalls = 0
   let ytCalls = 0
   let shouldFailYt = true
@@ -245,7 +240,7 @@ test('virtual-webm coalesces consecutive contiguous video clusters into one upst
     audioUrl: 'https://cdn.example/audio',
     audioSize: aWebm.full.byteLength,
     audioIndexEnd: aWebm.indexEnd,
-    headers: { 'user-agent': YT_ANDROID_UA },
+    headers: { 'user-agent': platforms.YT_ANDROID_UA },
     allowPrivate: true,
     openStream
   })

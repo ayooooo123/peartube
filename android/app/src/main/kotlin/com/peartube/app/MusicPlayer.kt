@@ -74,10 +74,11 @@ data class TrackItem(
         externalVideoId.trim().takeIf { it.isNotEmpty() }?.let { return "https://www.youtube.com/watch?v=$it" }
         entry.magnetUrl.trim().takeIf { it.isNotEmpty() }?.let { return it }
         val raw = entry.streamUrl.trim()
-        if ((raw.startsWith("http://", ignoreCase = true) || raw.startsWith("https://", ignoreCase = true)) &&
-            !isLoopbackHttpUrl(raw)
-        ) {
-            return raw
+        if (raw.startsWith("http://", ignoreCase = true) || raw.startsWith("https://", ignoreCase = true)) {
+            val host = runCatching { java.net.URI(raw).host?.lowercase(Locale.ROOT) }.getOrNull().orEmpty()
+            if (host.isNotEmpty() && host !in setOf("127.0.0.1", "localhost", "::1", "[::1]")) {
+                return raw
+            }
         }
         return null
     }

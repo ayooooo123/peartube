@@ -113,14 +113,18 @@ function hasPlayableYoutubeUrl(data) {
 export async function fetchYoutubeInnerTubePlayer(
   videoId,
   fetchBytes,
-  { apiBase = 'https://www.youtube.com', forceRefresh = false } = {}
+  { apiBase = 'https://www.youtube.com', forceRefresh = false, requireStreams = true } = {}
 ) {
   const cleanBase = apiBase.replace(/\/+$/, '')
   const cacheKey = `${cleanBase}|${videoId}`
   const now = Date.now()
   if (!forceRefresh) {
     const cached = ytPlayerCache.get(cacheKey)
-    if (cached && now - cached.at < YT_PLAYER_CACHE_TTL_MS) {
+    if (
+      cached &&
+      now - cached.at < YT_PLAYER_CACHE_TTL_MS &&
+      (!requireStreams || hasPlayableYoutubeUrl(cached.data))
+    ) {
       return cached.data
     }
   }
@@ -176,7 +180,7 @@ export async function fetchYoutubeInnerTubePlayer(
       lastErr = Object.assign(new Error(`YouTube video unavailable: ${reason}`), { status: 403 })
       continue
     }
-    if (!hasPlayableYoutubeUrl(data)) {
+    if (requireStreams && !hasPlayableYoutubeUrl(data)) {
       lastErr = Object.assign(
         new Error('No playable stream formats found for this YouTube video'),
         { status: 502 }
@@ -184,9 +188,11 @@ export async function fetchYoutubeInnerTubePlayer(
       continue
     }
     const result = { ...data, _ytUserAgent: profile.ua }
-    ytPlayerCache.set(cacheKey, { at: Date.now(), data: result })
-    while (ytPlayerCache.size > YT_PLAYER_CACHE_MAX) {
-      ytPlayerCache.delete(ytPlayerCache.keys().next().value)
+    if (hasPlayableYoutubeUrl(data)) {
+      ytPlayerCache.set(cacheKey, { at: Date.now(), data: result })
+      while (ytPlayerCache.size > YT_PLAYER_CACHE_MAX) {
+        ytPlayerCache.delete(ytPlayerCache.keys().next().value)
+      }
     }
     return result
   }

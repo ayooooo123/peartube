@@ -3,11 +3,16 @@ package com.peartube.receiver
 import com.peartube.app.BUFFERING_STALL_SEEK_GRACE_MS
 import com.peartube.app.BUFFERING_STALL_STARTUP_MS
 import com.peartube.app.BufferingStallTracker
+import com.peartube.shared.EngineTransport
+import kotlinx.coroutines.flow.take
+import kotlinx.coroutines.runBlocking
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.nio.file.Files
 
 class TvPlayerLifecycleTest {
     /**
@@ -489,6 +494,193 @@ class TvPlayerLifecycleTest {
             ),
         )
         assertEquals(listOf("togglePlay"), attached)
+    }
+
+    @Test
+    fun castPlayFollowedBySeekDuringActivityHandoffReopensPlaying() = runBlocking {
+        val tempDir = Files.createTempDirectory("pt-tv-cast-handoff-play-seek-").toFile()
+        try {
+            val session = ReceiverWorkletSession(
+                storeDir = tempDir,
+                transport = object : EngineTransport {},
+                autoRead = false,
+            )
+            val player = FakeNativePlayer()
+            val sessionPause = TvPlaybackPauseState()
+            val sessionId = 77L
+
+            // Activity 1 opens Cast stream, pauses, and tears down for recreation.
+            val firstActivity = TvPlayerLifecycle(player, sessionPause)
+            player.open(101L)
+            firstActivity.onStreamOpened(101L, sessionId)
+            firstActivity.onUserPause()
+            firstActivity.onActivityStop()
+            firstActivity.onActivityDestroy()
+            firstActivity.onStreamClosing(clearSessionPause = false)
+            player.close(101L)
+            assertTrue("pause survives into Cast Activity handoff", sessionPause.isPaused(sessionId))
+
+            // While no Activity collector is attached, Play arrives followed by Seek.
+            session.dispatchEvent(
+                "receiverCommand",
+                JSONObject().put("command", JSONObject().put("seq", 1L).put("action", "play")),
+            )
+            session.dispatchEvent(
+                "receiverCommand",
+                JSONObject().put(
+                    "command",
+                    JSONObject().put("seq", 2L).put("action", "seek").put("positionMs", 45_000L),
+                ),
+            )
+
+            // Process-scoped ordered handoff consumes both commands in arrival order (Play is not overwritten by Seek).
+            val delivered = mutableListOf<String>()
+            session.commands.take(2).collect { cmd ->
+                delivered.add("${cmd.action}:${cmd.seq}")
+                TvCastCommandHandoff.handleCommand(
+                    cmd = cmd,
+                    lastHandledSeq = session.lastHandledSeq,
+                    onUpdateLastHandledSeq = { session.lastHandledSeq = it },
+                    onHandleCastMusic = { false },
+                    onLoad = {},
+                    hasAttachedCastVideo = false,
+                    activeCastVideoSessionId = sessionId,
+                    sessionPause = sessionPause,
+                    onShowHud = {},
+                    onAttachedPlay = {},
+                    onAttachedPause = {},
+                    onAttachedTogglePlay = {},
+                    onAttachedSeek = {},
+                    onAttachedSkip = {},
+                    onAttachedSelectAudio = {},
+                    onAttachedSelectSubtitle = {},
+                    onAttachedStop = {},
+                    onHandoffStop = {},
+                )
+            }
+
+            assertEquals(listOf("play:1", "seek:2"), delivered)
+            assertEquals(2L, session.lastHandledSeq)
+            assertFalse("Play before Seek must clear retained pause", sessionPause.isPaused(sessionId))
+
+            // Recreated Activity opens the same Cast session and must start playing, not paused.
+            val secondActivity = TvPlayerLifecycle(player, sessionPause)
+            player.open(202L)
+            secondActivity.onStreamOpened(202L, sessionId)
+            assertFalse("recreated Activity must open playing after Cast Play + Seek", secondActivity.userPaused)
+            assertTrue("recreated Activity stream must play", player.isActuallyPlaying(202L))
+            assertFalse(secondActivity.isPlaybackPausedForStallCheck)
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun castTwoRapidTogglesDuringActivityHandoffPreserveBothToggles() = runBlocking {
+        val tempDir = Files.createTempDirectory("pt-tv-cast-handoff-double-toggle-").toFile()
+        try {
+            val session = ReceiverWorkletSession(
+                storeDir = tempDir,
+                transport = object : EngineTransport {},
+                autoRead = false,
+            )
+            val player = FakeNativePlayer()
+            val sessionPause = TvPlaybackPauseState()
+            val sessionId = 88L
+
+            fun dispatchHandoff(cmd: TvCommand) {
+                TvCastCommandHandoff.handleCommand(
+                    cmd = cmd,
+                    lastHandledSeq = session.lastHandledSeq,
+                    onUpdateLastHandledSeq = { session.lastHandledSeq = it },
+                    onHandleCastMusic = { false },
+                    onLoad = {},
+                    hasAttachedCastVideo = false,
+                    activeCastVideoSessionId = sessionId,
+                    sessionPause = sessionPause,
+                    onShowHud = {},
+                    onAttachedPlay = {},
+                    onAttachedPause = {},
+                    onAttachedTogglePlay = {},
+                    onAttachedSeek = {},
+                    onAttachedSkip = {},
+                    onAttachedSelectAudio = {},
+                    onAttachedSelectSubtitle = {},
+                    onAttachedStop = {},
+                    onHandoffStop = {},
+                )
+            }
+
+            // 1. Starting from paused: two rapid Cast toggles during handoff -> paused -> playing -> paused.
+            val firstActivity = TvPlayerLifecycle(player, sessionPause)
+            player.open(101L)
+            firstActivity.onStreamOpened(101L, sessionId)
+            firstActivity.onUserPause()
+            firstActivity.onActivityStop()
+            firstActivity.onActivityDestroy()
+            firstActivity.onStreamClosing(clearSessionPause = false)
+            player.close(101L)
+            assertTrue(sessionPause.isPaused(sessionId))
+
+            session.dispatchEvent(
+                "receiverCommand",
+                JSONObject().put("command", JSONObject().put("seq", 10L).put("action", "togglePlay")),
+            )
+            session.dispatchEvent(
+                "receiverCommand",
+                JSONObject().put("command", JSONObject().put("seq", 11L).put("action", "togglePlay")),
+            )
+
+            val firstBurstSeqs = mutableListOf<Long>()
+            session.commands.take(2).collect { cmd ->
+                firstBurstSeqs.add(cmd.seq)
+                dispatchHandoff(cmd)
+            }
+            assertEquals(listOf(10L, 11L), firstBurstSeqs)
+            assertEquals(11L, session.lastHandledSeq)
+            assertTrue("two toggles from paused must preserve both and stay paused", sessionPause.isPaused(sessionId))
+
+            val secondActivity = TvPlayerLifecycle(player, sessionPause)
+            player.open(202L)
+            secondActivity.onStreamOpened(202L, sessionId)
+            assertTrue(secondActivity.userPaused)
+            assertFalse(player.isActuallyPlaying(202L))
+
+            // 2. Starting from playing: two rapid Cast toggles during handoff -> playing -> paused -> playing.
+            secondActivity.onUserPlay()
+            assertTrue(player.isActuallyPlaying(202L))
+            secondActivity.onActivityStop()
+            secondActivity.onActivityDestroy()
+            secondActivity.onStreamClosing(clearSessionPause = false)
+            player.close(202L)
+            assertFalse(sessionPause.isPaused(sessionId))
+
+            session.dispatchEvent(
+                "receiverCommand",
+                JSONObject().put("command", JSONObject().put("seq", 12L).put("action", "togglePlay")),
+            )
+            session.dispatchEvent(
+                "receiverCommand",
+                JSONObject().put("command", JSONObject().put("seq", 13L).put("action", "togglePlay")),
+            )
+
+            val secondBurstSeqs = mutableListOf<Long>()
+            session.commands.take(2).collect { cmd ->
+                secondBurstSeqs.add(cmd.seq)
+                dispatchHandoff(cmd)
+            }
+            assertEquals(listOf(12L, 13L), secondBurstSeqs)
+            assertEquals(13L, session.lastHandledSeq)
+            assertFalse("two toggles from playing must preserve both and stay playing", sessionPause.isPaused(sessionId))
+
+            val thirdActivity = TvPlayerLifecycle(player, sessionPause)
+            player.open(303L)
+            thirdActivity.onStreamOpened(303L, sessionId)
+            assertFalse("recreated Activity must open playing after double toggle", thirdActivity.userPaused)
+            assertTrue("recreated Activity stream must play after double toggle", player.isActuallyPlaying(303L))
+        } finally {
+            tempDir.deleteRecursively()
+        }
     }
 
     @Test

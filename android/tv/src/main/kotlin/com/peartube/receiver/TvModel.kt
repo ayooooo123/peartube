@@ -2435,6 +2435,11 @@ class TvModel(
             }
         }
         scope.launch {
+            worker.commands.collect { cmd ->
+                handleIncomingCastCommandOnMain(cmd)
+            }
+        }
+        scope.launch {
             worker.events.collect { ev ->
                 when (ev) {
                     ReceiverEvent.Update -> refreshCore()
@@ -6146,6 +6151,35 @@ class TvModel(
             mainHandler.post(runnable)
             runCatching { latch.await(450L, TimeUnit.MILLISECONDS) }
         }
+    }
+
+    private fun handleIncomingCastCommandOnMain(cmd: TvCommand) {
+        val videoCtrl = remoteVideoController
+        val hasAttachedCastVideo = videoCtrl != null &&
+            remoteVideoSnapshot?.kind == TvPlaybackKind.Cast.name.lowercase(Locale.ROOT)
+        val activeCastVideoSessionId = _activePlayback.value
+            ?.takeIf { it.kind == TvPlaybackKind.Cast }
+            ?.sessionId
+        TvCastCommandHandoff.handleCommand(
+            cmd = cmd,
+            lastHandledSeq = worker.lastHandledSeq,
+            onUpdateLastHandledSeq = { worker.lastHandledSeq = it },
+            onHandleCastMusic = ::handleCastMusicCommand,
+            onLoad = ::launchCastPlayback,
+            hasAttachedCastVideo = hasAttachedCastVideo,
+            activeCastVideoSessionId = activeCastVideoSessionId,
+            sessionPause = playbackPauseState,
+            onShowHud = { videoCtrl?.showHud() },
+            onAttachedPlay = { videoCtrl?.play() },
+            onAttachedPause = { videoCtrl?.pause() },
+            onAttachedTogglePlay = { videoCtrl?.togglePlay() },
+            onAttachedSeek = { pos -> videoCtrl?.seekTo(pos) },
+            onAttachedSkip = { delta -> videoCtrl?.skipBy(delta) },
+            onAttachedSelectAudio = { stream -> videoCtrl?.selectAudio(stream) },
+            onAttachedSelectSubtitle = { stream -> videoCtrl?.selectSubtitle(stream) },
+            onAttachedStop = { videoCtrl?.stop() },
+            onHandoffStop = ::clearActivePlayback,
+        )
     }
 
     private fun applyRemoteCommandOnMain(cmd: TvRemoteCommand, action: String) {

@@ -110,6 +110,94 @@ internal object TvRemotePlaybackHandoff {
 }
 
 /**
+ * Process-scoped ordered Cast command dispatcher.
+ * Consumes [TvCommand] items from [ReceiverWorkletSession.commands] in strict arrival order
+ * outside `ReceiverActivity` so playback-intent commands (`play`, `pause`, `togglePlay`, `stop`)
+ * update [TvPlaybackPauseState] / active Cast playback even while `ReceiverActivity` is torn down
+ * or recreating, without dropping `play` before `seek` or collapsing consecutive `togglePlay`.
+ */
+internal object TvCastCommandHandoff {
+    fun handleCommand(
+        cmd: TvCommand,
+        lastHandledSeq: Long,
+        onUpdateLastHandledSeq: (Long) -> Unit,
+        onHandleCastMusic: (TvCommand) -> Boolean,
+        onLoad: (TvCommand) -> Unit,
+        hasAttachedCastVideo: Boolean,
+        activeCastVideoSessionId: Long?,
+        sessionPause: TvPlaybackPauseState,
+        onShowHud: () -> Unit,
+        onAttachedPlay: () -> Unit,
+        onAttachedPause: () -> Unit,
+        onAttachedTogglePlay: () -> Unit,
+        onAttachedSeek: (Long) -> Unit,
+        onAttachedSkip: (Long) -> Unit,
+        onAttachedSelectAudio: (Int) -> Unit,
+        onAttachedSelectSubtitle: (Int) -> Unit,
+        onAttachedStop: () -> Unit,
+        onHandoffStop: () -> Unit,
+    ): Boolean {
+        if (cmd.seq <= lastHandledSeq) return false
+        onUpdateLastHandledSeq(cmd.seq)
+        if (cmd.action != "load" && onHandleCastMusic(cmd)) {
+            return true
+        }
+        if (cmd.action == "load") {
+            onShowHud()
+            onLoad(cmd)
+            return true
+        }
+        if (TvRemotePlaybackHandoff.dispatchTransportAction(
+                action = cmd.action,
+                hasAttachedVideo = hasAttachedCastVideo,
+                activeVideoSessionId = activeCastVideoSessionId,
+                sessionPause = sessionPause,
+                onAttachedPlay = {
+                    onShowHud()
+                    onAttachedPlay()
+                },
+                onAttachedPause = {
+                    onShowHud()
+                    onAttachedPause()
+                },
+                onAttachedTogglePlay = {
+                    onShowHud()
+                    onAttachedTogglePlay()
+                },
+            )
+        ) {
+            return true
+        }
+        when (cmd.action) {
+            "seek" -> if (hasAttachedCastVideo && cmd.positionMs != null) {
+                onShowHud()
+                onAttachedSeek(cmd.positionMs.coerceAtLeast(0L))
+            }
+            "skip" -> if (hasAttachedCastVideo && cmd.deltaMs != null) {
+                onShowHud()
+                onAttachedSkip(cmd.deltaMs)
+            }
+            "selectAudio" -> if (hasAttachedCastVideo && cmd.stream != null) {
+                onShowHud()
+                onAttachedSelectAudio(cmd.stream)
+            }
+            "selectSubtitle" -> if (hasAttachedCastVideo) {
+                onShowHud()
+                onAttachedSelectSubtitle(cmd.stream ?: -1)
+            }
+            "stop" -> {
+                if (hasAttachedCastVideo) {
+                    onAttachedStop()
+                } else if (activeCastVideoSessionId != null) {
+                    onHandoffStop()
+                }
+            }
+        }
+        return true
+    }
+}
+
+/**
  * Main-thread coordinator between TV Activity lifecycle (`onStart`/`onStop`/`onDestroy`),
  * user pause/play controls, and `NativePlayer.suspend`/`resume`/`resumePaused`.
  *

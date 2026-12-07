@@ -1093,53 +1093,7 @@ private fun TvAppRoot(
         }
     }
 
-    // Incoming Cast commands from connected sender devices.
-    LaunchedEffect(Unit) {
-        worker.commands.collect { cmd ->
-            if (cmd.seq <= worker.lastHandledSeq) return@collect
-            worker.lastHandledSeq = cmd.seq
-            if (cmd.action != "load" && model.handleCastMusicCommand(cmd)) {
-                return@collect
-            }
-            touchHud()
-            when (cmd.action) {
-                "load" -> model.launchCastPlayback(cmd)
-                "play" -> if ((handle != 0L && loadedPlayback?.kind == TvPlaybackKind.Cast) ||
-                    (handle == 0L && activePlayback?.kind == TvPlaybackKind.Cast)
-                ) {
-                    playActiveStream()
-                }
-                "pause" -> if ((handle != 0L && loadedPlayback?.kind == TvPlaybackKind.Cast) ||
-                    (handle == 0L && activePlayback?.kind == TvPlaybackKind.Cast)
-                ) {
-                    pauseActiveStream()
-                }
-                "togglePlay" -> if ((handle != 0L && loadedPlayback?.kind == TvPlaybackKind.Cast) ||
-                    (handle == 0L && activePlayback?.kind == TvPlaybackKind.Cast)
-                ) {
-                    toggleActiveStreamPlayPause()
-                }
-                "seek" -> if (handle != 0L && loadedPlayback?.kind == TvPlaybackKind.Cast && cmd.positionMs != null) {
-                    issueUserSeek(cmd.positionMs.coerceAtLeast(0L))
-                }
-                "skip" -> if (handle != 0L && loadedPlayback?.kind == TvPlaybackKind.Cast && cmd.deltaMs != null) {
-                    val next = (state.positionMs + cmd.deltaMs).coerceAtLeast(0L)
-                    issueUserSeek(next)
-                }
-                "selectAudio" -> if (handle != 0L && loadedPlayback?.kind == TvPlaybackKind.Cast && cmd.stream != null) {
-                    NativePlayer.selectAudio(handle, cmd.stream)
-                    syncStateSoon()
-                }
-                "selectSubtitle" -> if (handle != 0L && loadedPlayback?.kind == TvPlaybackKind.Cast) {
-                    NativePlayer.selectSubtitle(handle, cmd.stream ?: -1)
-                    syncStateSoon()
-                }
-                "stop" -> if (loadedPlayback?.kind == TvPlaybackKind.Cast || activePlayback?.kind == TvPlaybackKind.Cast) {
-                    closeStream(clearModelPlayback = true, reportCastIdle = true)
-                }
-            }
-        }
-    }
+    // Incoming Cast commands are consumed in arrival order by process-scoped TvModel.
 
     LaunchedEffect(hudVisible, overlaySheet, handle) {
         if ((hudVisible || overlaySheet != null) && handle != 0L) {

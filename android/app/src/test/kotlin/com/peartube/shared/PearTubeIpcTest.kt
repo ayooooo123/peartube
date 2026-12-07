@@ -262,11 +262,16 @@ class PearTubeIpcTest {
         // 3. DirectByteBuffer ByteSource streaming read + release
         val source = IpcByteSource(bridge, "album:test:s01e01")
         val direct = ByteBuffer.allocateDirect(100_000)
-        val n = source.readAt(12_345L, direct, 100_000)
-        assertEquals(100_000, n)
         val got = ByteArray(100_000)
-        direct.flip()
-        direct.get(got)
+        var n = 0
+        while (n < 100_000) {
+            val read = source.readAt(12_345L + n, direct, 100_000 - n)
+            assertTrue("Expected positive read, got $read", read > 0)
+            direct.flip()
+            direct.get(got, n, read)
+            n += read
+        }
+        assertEquals(100_000, n)
         assertArrayEquals(payload.copyOfRange(12_345, 112_345), got)
         source.release()
 
@@ -532,5 +537,250 @@ class PearTubeIpcTest {
             ),
             afterLate,
         )
+    }
+
+    @Test
+    fun frameDecoderFeedSlicesHandlesFastPathCoalescedAndSplitSlices() {
+        val f1 = Frame.encode(Frame.USER, ByteArray(128) { (it and 0xff).toByte() })
+        val f2 = Frame.encode(Frame.CONTROL, """{"type":"ready"}""".toByteArray())
+        val f3 = Frame.encode(Frame.USER, ByteArray(60 * 1024) { ((it * 7) and 0xff).toByte() })
+        val combined = ByteArray(f1.size + f2.size + f3.size)
+        System.arraycopy(f1, 0, combined, 0, f1.size)
+        System.arraycopy(f2, 0, combined, f1.size, f2.size)
+        System.arraycopy(f3, 0, combined, f1.size + f2.size, f3.size)
+
+        // 1. Fast path: all three coalesced inside a padded slice with non-zero offset.
+        val padded = ByteArray(17 + combined.size + 11)
+        System.arraycopy(combined, 0, padded, 17, combined.size)
+        val fastDec = FrameDecoder()
+        val fastOut = mutableListOf<Pair<Byte, ByteArray>>()
+        fastDec.feedSlices(padded, 17, combined.size) { tag, buf, off, len ->
+            fastOut += tag to buf.copyOfRange(off, off + len)
+        }
+        assertEquals(3, fastOut.size)
+        assertEquals(Frame.USER, fastOut[0].first)
+        assertEquals(128, fastOut[0].second.size)
+        assertEquals(Frame.CONTROL, fastOut[1].first)
+        assertEquals(Frame.USER, fastOut[2].first)
+        assertEquals(60 * 1024, fastOut[2].second.size)
+
+        // 2. Staged path: split across odd chunk boundaries.
+        val splitDec = FrameDecoder()
+        val splitOut = mutableListOf<Pair<Byte, ByteArray>>()
+        var pos = 0
+        val stepSizes = intArrayOf(3, 5, 19, 4097, 13, 16384, 70000)
+        var stepIdx = 0
+        while (pos < combined.size) {
+            val take = minOf(stepSizes[stepIdx % stepSizes.size], combined.size - pos)
+            stepIdx++
+            splitDec.feedSlices(combined, pos, take) { tag, buf, off, len ->
+                splitOut += tag to buf.copyOfRange(off, off + len)
+            }
+            pos += take
+        }
+        assertEquals(fastOut.size, splitOut.size)
+        for (i in fastOut.indices) {
+            assertEquals(fastOut[i].first, splitOut[i].first)
+            assertArrayEquals(fastOut[i].second, splitOut[i].second)
+        }
+    }
+
+    @Test
+    fun directRingMediaStreamBackpressureWrapAroundOverflowAndPoolReuse() = runBlocking {
+        DirectRingPool.clearForTest()
+        OverflowSlabPool.clearForTest()
+
+        val sentStreamFlags = mutableListOf<Long>()
+        val session = BareRpcSession(
+            sendFrame = { frame ->
+                val dec = CompactDecoder(frame, 4, frame.size)
+                val msgType = dec.uint()
+                dec.uint() // id
+                if (msgType == BareRpcWire.TYPE_STREAM) {
+                    sentStreamFlags += dec.uint()
+                }
+            },
+            onEvent = { _, _ -> },
+        )
+
+        fun encodeDataFrame(id: Long, bytes: ByteArray): ByteArray {
+            val enc = CompactEncoder(16 + bytes.size)
+            enc.uint(BareRpcWire.TYPE_STREAM)
+            enc.uint(id)
+            enc.uint(BareRpcWire.STREAM_RESPONSE or BareRpcWire.STREAM_DATA)
+            enc.buffer(bytes)
+            return BareRpcWire.frame(enc.toByteArray())
+        }
+
+        fun encodeEndFrame(id: Long): ByteArray {
+            val enc = CompactEncoder(16)
+            enc.uint(BareRpcWire.TYPE_STREAM)
+            enc.uint(id)
+            enc.uint(BareRpcWire.STREAM_RESPONSE or BareRpcWire.STREAM_END)
+            return BareRpcWire.frame(enc.toByteArray())
+        }
+
+        // Small ring (1024 B) so we deterministically exercise PAUSE, overflow spill, wrap-around, and RESUME.
+        val stream = session.requestMediaStream(
+            command = PearTubeIpcCommands.MEDIA_READ,
+            payload = MediaReadReq(1L, 0L, 4096L).encode(),
+            ringCapacity = 1024,
+            pauseHighWater = 768,
+            resumeLowWater = 256,
+        )
+
+        val expected = ByteArray(2500) { ((it * 31 + 7) and 0xff).toByte() }
+        // Push 400 B (below 768 high-water -> no PAUSE yet)
+        session.feed(encodeDataFrame(stream.requestId, expected.copyOfRange(0, 400)))
+        assertEquals(emptyList<Long>(), sentStreamFlags)
+
+        // Push 500 B (total 900 >= 768 -> exactly one STREAM_PAUSE)
+        val frame2 = encodeDataFrame(stream.requestId, expected.copyOfRange(400, 900))
+        // Split frame2 across two slices to cover staged in-place STREAM_DATA decode too.
+        session.feed(frame2, 0, 7)
+        session.feed(frame2, 7, frame2.size - 7)
+        assertEquals(listOf(BareRpcWire.STREAM_RESPONSE or BareRpcWire.STREAM_PAUSE), sentStreamFlags)
+
+        // Push 700 B more while paused (total 1600 > 1024 ring -> spills into OverflowSlabPool, NO duplicate PAUSE)
+        session.feed(encodeDataFrame(stream.requestId, expected.copyOfRange(900, 1600)))
+        assertEquals(
+            "Must never send duplicate STREAM_PAUSE while already paused",
+            listOf(BareRpcWire.STREAM_RESPONSE or BareRpcWire.STREAM_PAUSE),
+            sentStreamFlags,
+        )
+
+        // Drain 1400 B -> buffered drops to 200 <= 256 -> emits exactly one STREAM_RESUME and returns overflow slab.
+        val dest = ByteBuffer.allocateDirect(1400)
+        val read1 = stream.readInto(dest, 1400)
+        assertEquals(1400, read1)
+        val got1 = ByteArray(1400)
+        dest.flip()
+        dest.get(got1)
+        assertArrayEquals(expected.copyOfRange(0, 1400), got1)
+        assertEquals(
+            listOf(
+                BareRpcWire.STREAM_RESPONSE or BareRpcWire.STREAM_PAUSE,
+                BareRpcWire.STREAM_RESPONSE or BareRpcWire.STREAM_RESUME,
+            ),
+            sentStreamFlags,
+        )
+        assertTrue("Overflow slab must be returned to pool", OverflowSlabPool.pooledCountForTest() >= 1)
+
+        // Push remaining 900 B (200 B left in ring + 900 B = 1100 B, wrapping past 1024) + END.
+        session.feed(encodeDataFrame(stream.requestId, expected.copyOfRange(1600, 2500)))
+        session.feed(encodeEndFrame(stream.requestId))
+
+        val dest2 = ByteBuffer.allocateDirect(1200)
+        val read2 = stream.readInto(dest2, 1200)
+        assertEquals(1100, read2)
+        val got2 = ByteArray(1100)
+        dest2.flip()
+        dest2.get(got2)
+        assertArrayEquals(expected.copyOfRange(1400, 2500), got2)
+        assertEquals(0, stream.readInto(dest2.apply { clear() }, 1200))
+
+        // Verify default 2 MiB direct slab pooling and reuse across seeks.
+        val s1 = session.requestMediaStream(PearTubeIpcCommands.MEDIA_READ, MediaReadReq(2L, 0L, 10_000L).encode())
+        assertEquals(0, DirectRingPool.pooledCountForTest())
+        s1.cancel("Seek")
+        assertEquals(1, DirectRingPool.pooledCountForTest())
+
+        val s2 = session.requestMediaStream(PearTubeIpcCommands.MEDIA_READ, MediaReadReq(2L, 5000L, 5000L).encode())
+        assertEquals("Second stream must reuse pooled 2 MiB direct slab", 0, DirectRingPool.pooledCountForTest())
+        s2.cancel("Done")
+        assertEquals(1, DirectRingPool.pooledCountForTest())
+    }
+
+    @Test
+    fun ipcByteSourceWakesImmediatelyOnFirstSeekChunkAndReusesStreamSequentially() = runBlocking {
+        val stopSignal = CompletableDeferred<Unit>()
+        val mediaReadOffsets = CopyOnWriteArrayList<Long>()
+        val streamIds = CopyOnWriteArrayList<Long>()
+        lateinit var deliverToClient: (ByteArray) -> Unit
+
+        val firstChunk = ByteArray(60 * 1024) { ((it + 3) and 0xff).toByte() }
+        val secondChunk = ByteArray(60 * 1024) { ((it + 9) and 0xff).toByte() }
+
+        fun encodeResponse(id: Long, body: ByteArray): ByteArray {
+            val enc = CompactEncoder(16 + body.size)
+            enc.uint(BareRpcWire.TYPE_RESPONSE)
+            enc.uint(id)
+            enc.bool(false)
+            enc.uint(0L)
+            enc.buffer(body)
+            return BareRpcWire.frame(enc.toByteArray())
+        }
+
+        fun encodeStreamChunk(id: Long, chunk: ByteArray): ByteArray {
+            val enc = CompactEncoder(16 + chunk.size)
+            enc.uint(BareRpcWire.TYPE_STREAM)
+            enc.uint(id)
+            enc.uint(BareRpcWire.STREAM_RESPONSE or BareRpcWire.STREAM_DATA)
+            enc.buffer(chunk)
+            return BareRpcWire.frame(enc.toByteArray())
+        }
+
+        val transport = object : EngineTransport {
+            override val supportsBinaryRpc: Boolean = true
+
+            override suspend fun sendBytes(data: ByteArray) {
+                val dec = CompactDecoder(data, 4, data.size)
+                if (dec.uint() != BareRpcWire.TYPE_REQUEST) return
+                val id = dec.uint()
+                val cmd = dec.uint()
+                dec.uint() // stream
+                val body = dec.buffer()
+                when (cmd) {
+                    PearTubeIpcCommands.MEDIA_OPEN -> {
+                        val res = MediaOpenRes(99L, 10_000_000L, true, "video/x-matroska", "mkv", "movie.mkv")
+                        deliverToClient(encodeResponse(id, res.encode()))
+                    }
+                    PearTubeIpcCommands.MEDIA_READ -> {
+                        val req = MediaReadReq.decode(body)
+                        mediaReadOffsets += req.offset
+                        streamIds += id
+                        // Deliver ONLY the first 60 KiB chunk (leave stream open, do not fill 512 KiB).
+                        deliverToClient(encodeStreamChunk(id, firstChunk))
+                    }
+                    PearTubeIpcCommands.MEDIA_CLOSE -> {
+                        deliverToClient(encodeResponse(id, OkRes(true).encode()))
+                    }
+                }
+            }
+
+            override suspend fun readBytes(onBytes: (ByteArray) -> Unit) {
+                deliverToClient = onBytes
+                stopSignal.await()
+            }
+        }
+
+        val bridge = EngineBridge(transport = transport, onEvent = { _, _ -> })
+        val reader = launch(Dispatchers.IO) { bridge.read() }
+        val source = IpcByteSource(bridge, "imdb:tt15239678")
+        try {
+            val dest = ByteBuffer.allocateDirect(512 * 1024)
+            // Seek to 500_000L requesting 512 KiB: must return immediately with first 60 KiB chunk.
+            val n1 = source.readAt(500_000L, dest, 512 * 1024)
+            assertEquals(firstChunk.size, n1)
+            val got1 = ByteArray(n1)
+            dest.flip()
+            dest.get(got1)
+            assertArrayEquals(firstChunk, got1)
+            assertEquals(listOf(500_000L), mediaReadOffsets.toList())
+
+            // Push second chunk on the SAME open stream; sequential read must reuse it (no second MEDIA_READ).
+            deliverToClient(encodeStreamChunk(streamIds.first(), secondChunk))
+            val n2 = source.readAt(500_000L + firstChunk.size, dest, 512 * 1024)
+            assertEquals(secondChunk.size, n2)
+            val got2 = ByteArray(n2)
+            dest.flip()
+            dest.get(got2)
+            assertArrayEquals(secondChunk, got2)
+            assertEquals("Sequential read must reuse continuous stream", listOf(500_000L), mediaReadOffsets.toList())
+        } finally {
+            source.release()
+            stopSignal.complete(Unit)
+            reader.join()
+        }
     }
 }

@@ -559,20 +559,15 @@ class IpcByteSource(
     private val cancelled = AtomicBoolean(false)
     private val released = AtomicBoolean(false)
     @Volatile private var handle: Long? = null
+    @Volatile private var mediaSize: Long = -1L
     @Volatile private var activeStream: BareRpcIncomingStream? = null
     @Volatile private var activeJob: Job? = null
     private var streamPos: Long = -1L
-    private var streamRemaining: Long = 0L
-    private var leftover: ByteArray? = null
-    private var leftoverOff: Int = 0
 
     private fun resetStreamLocked() {
         activeStream?.cancel()
         activeStream = null
         streamPos = -1L
-        streamRemaining = 0L
-        leftover = null
-        leftoverOff = 0
     }
 
     private fun ensureHandle(): Long? {
@@ -590,6 +585,7 @@ class IpcByteSource(
                 closeScope.launch { runCatching { bridge.mediaClose(opened.handle) } }
                 return null
             }
+            mediaSize = opened.size
             handle = opened.handle
             return opened.handle
         }
@@ -610,133 +606,72 @@ class IpcByteSource(
             return -1
         } ?: return if (cancelled.get()) -2 else -1
 
-        var filled = 0
+        val knownSize = mediaSize
+        if (knownSize >= 0L && offset >= knownSize) return 0
+
         try {
             return runBlocking {
                 activeJob = coroutineContext[Job]
                 if (cancelled.get()) return@runBlocking -2
                 dest.clear()
 
-                // Reuse the open continuous streaming window on sequential reads; cancel and reopen on seek
-                // or when the previous 8 MiB streaming window has finished.
+                // Reuse one continuous media stream on sequential reads (backpressured via
+                // STREAM_PAUSE / STREAM_RESUME over the pooled off-heap direct ring); cancel
+                // and reopen cleanly on seek.
                 var curStream = activeStream
-                if (curStream == null || offset != streamPos || (leftover == null && streamRemaining <= 0L)) {
+                if (curStream == null || offset != streamPos) {
                     synchronized(lock) {
                         resetStreamLocked()
                         if (cancelled.get()) return@runBlocking -2
-                        val windowLen = maxOf(STREAM_WINDOW_BYTES, len.toLong())
+                        val windowLen = if (knownSize > offset) knownSize - offset else 0L
                         curStream = bridge.mediaRead(h, offset, windowLen)
                         activeStream = curStream
                         streamPos = offset
-                        streamRemaining = windowLen
                     }
                 }
 
-                // 1. Drain any leftover bytes carried over from the previous chunk.
-                leftover?.let { buf ->
-                    val avail = buf.size - leftoverOff
-                    if (avail > 0) {
-                        val take = minOf(avail, len - filled)
-                        dest.put(buf, leftoverOff, take)
-                        filled += take
-                        leftoverOff += take
-                        streamPos += take.toLong()
-                        if (leftoverOff >= buf.size) {
-                            leftover = null
-                            leftoverOff = 0
-                        }
-                    } else {
-                        leftover = null
-                        leftoverOff = 0
-                    }
+                // Drain all currently buffered bytes from the off-heap direct ring (up to len),
+                // or wake on the very first chunk after a seek/startup so ReadAheadSource feeds
+                // the demuxer immediately instead of waiting for a full 512 KiB block.
+                val n = withTimeout(MEDIA_READ_CHUNK_TIMEOUT_MS) {
+                    curStream?.readInto(dest, len) ?: 0
                 }
-
-                // 2. On offset 0 (initial container/FLAC header probe), return as soon as the first
-                // chunk(s) arrive so demuxing wakes immediately; otherwise fill the requested len
-                // from the persistent 8 MiB streaming window.
-                var eof = false
-                val returnEarlyOnHeader = offset == 0L
-                while ((if (returnEarlyOnHeader) filled == 0 else filled < len) && !eof && leftover == null) {
-                    if (cancelled.get()) {
-                        synchronized(lock) { resetStreamLocked() }
-                        return@runBlocking -2
-                    }
-                    val chunk = withTimeout(MEDIA_READ_CHUNK_TIMEOUT_MS) {
-                        curStream?.next()
-                    }
-                    if (chunk == null) {
-                        eof = true
-                        synchronized(lock) {
-                            if (activeStream === curStream) {
-                                activeStream = null
-                                streamRemaining = 0L
-                            }
-                        }
-                        break
-                    }
-                    if (chunk.isEmpty()) continue
-                    streamRemaining = (streamRemaining - chunk.size.toLong()).coerceAtLeast(0L)
-                    val take = minOf(chunk.size, len - filled)
-                    dest.put(chunk, 0, take)
-                    filled += take
-                    streamPos += take.toLong()
-                    if (take < chunk.size) {
-                        leftover = chunk
-                        leftoverOff = take
-                    }
+                if (cancelled.get()) {
+                    synchronized(lock) { resetStreamLocked() }
+                    return@runBlocking -2
                 }
-
-                // 3. On header early-return, coalesce any already-buffered chunks without blocking.
-                while (returnEarlyOnHeader && filled < len && !eof && leftover == null && !cancelled.get()) {
-                    when (val poll = curStream?.tryNext() ?: BareRpcIncomingStream.PollResult.End) {
-                        BareRpcIncomingStream.PollResult.Empty -> break
-                        BareRpcIncomingStream.PollResult.End -> {
-                            eof = true
-                            synchronized(lock) {
-                                if (activeStream === curStream) {
-                                    activeStream = null
-                                    streamRemaining = 0L
-                                }
-                            }
-                        }
-                        is BareRpcIncomingStream.PollResult.Chunk -> {
-                            val chunk = poll.bytes
-                            if (chunk.isEmpty()) continue
-                            streamRemaining = (streamRemaining - chunk.size.toLong()).coerceAtLeast(0L)
-                            val take = minOf(chunk.size, len - filled)
-                            dest.put(chunk, 0, take)
-                            filled += take
-                            streamPos += take.toLong()
-                            if (take < chunk.size) {
-                                leftover = chunk
-                                leftoverOff = take
-                            }
+                if (n <= 0) {
+                    synchronized(lock) {
+                        if (activeStream === curStream) {
+                            activeStream = null
                         }
                     }
+                    return@runBlocking 0
                 }
-                filled
+                streamPos += n.toLong()
+                n
             }
         } catch (e: TimeoutCancellationException) {
             synchronized(lock) { resetStreamLocked() }
-            if (!cancelled.get() && filled == 0) {
+            if (!cancelled.get()) {
                 runCatching { Log.e("PearTube", "IpcByteSource.readAt($entryKey, off=$offset) timed out", e) }
             }
-            return if (cancelled.get()) -2 else if (filled > 0) filled else -1
+            return if (cancelled.get()) -2 else -1
         } catch (_: CancellationException) {
             synchronized(lock) { resetStreamLocked() }
             return -2
         } catch (e: BareRpcRemoteException) {
             synchronized(lock) { resetStreamLocked() }
-            if (!cancelled.get() && filled == 0) {
+            if (!cancelled.get()) {
                 runCatching { Log.e("PearTube", "IpcByteSource.readAt($entryKey, off=$offset) remote error: ${e.message}", e) }
             }
-            return if (cancelled.get()) -2 else if (filled > 0) filled else -1
+            return if (cancelled.get()) -2 else -1
         } catch (e: Exception) {
             synchronized(lock) { resetStreamLocked() }
-            if (!cancelled.get() && filled == 0) {
+            if (!cancelled.get()) {
                 runCatching { Log.e("PearTube", "IpcByteSource.readAt($entryKey, off=$offset) failed: ${e.message}", e) }
             }
-            return if (cancelled.get()) -2 else if (filled > 0) filled else -1
+            return if (cancelled.get()) -2 else -1
         } finally {
             activeJob = null
         }
@@ -762,9 +697,6 @@ class IpcByteSource(
     }
 
     private companion object {
-        // 8 MiB (16 x 512 KiB Hyperblobs blocks) engages ByteStream's parallel sliding window
-        // while keeping in-flight JVM memory strictly bounded even when playback pauses.
-        const val STREAM_WINDOW_BYTES = 8L * 1024L * 1024L
         const val MEDIA_OPEN_TIMEOUT_MS = 15_000L
         const val MEDIA_READ_CHUNK_TIMEOUT_MS = 20_000L
         val closeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)

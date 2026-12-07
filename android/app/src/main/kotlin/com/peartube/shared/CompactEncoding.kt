@@ -150,19 +150,36 @@ class CompactDecoder(
         return (u ushr 1) xor -(u and 1L)
     }
 
-    fun buffer(): ByteArray {
+    /**
+     * Reads a compact-encoded buffer length and advances past its bytes without copying.
+     * Returns `(startOffset shl 32) or (length and 0xffffffffL)` into the backing array.
+     */
+    fun bufferSpan(): Long {
         val lenLong = uint()
         if (lenLong > Int.MAX_VALUE.toLong() || lenLong > remaining.toLong()) {
             throw EOFException("Buffer length $lenLong exceeds remaining $remaining")
         }
         val len = lenLong.toInt()
+        val start = pos
+        pos += len
+        return (start.toLong() shl 32) or (len.toLong() and 0xffff_ffffL)
+    }
+
+    fun buffer(): ByteArray {
+        val span = bufferSpan()
+        val start = (span ushr 32).toInt()
+        val len = (span and 0xffff_ffffL).toInt()
         val out = ByteArray(len)
         if (len > 0) {
-            System.arraycopy(buf, pos, out, 0, len)
-            pos += len
+            System.arraycopy(buf, start, out, 0, len)
         }
         return out
     }
 
-    fun utf8(): String = String(buffer(), Charsets.UTF_8)
+    fun utf8(): String {
+        val span = bufferSpan()
+        val start = (span ushr 32).toInt()
+        val len = (span and 0xffff_ffffL).toInt()
+        return if (len == 0) "" else String(buf, start, len, Charsets.UTF_8)
+    }
 }

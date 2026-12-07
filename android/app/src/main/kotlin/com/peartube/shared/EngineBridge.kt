@@ -49,6 +49,16 @@ interface EngineTransport {
         read { line -> onBytes((line + "\n").toByteArray(Charsets.UTF_8)) }
     }
 
+    /**
+     * Zero-allocation slice reader for binary transports. Slices passed to [onSlice] are valid
+     * only for the duration of the callback.
+     */
+    suspend fun readBytesSlices(onSlice: (ByteArray, Int, Int) -> Unit) {
+        readBytes { bytes ->
+            if (bytes.isNotEmpty()) onSlice(bytes, 0, bytes.size)
+        }
+    }
+
     /** Drops the engine's peers in the background; its storage stays open. */
     fun suspend() {}
 
@@ -173,7 +183,7 @@ class EngineBridge(
     fun mediaRead(handle: Long, offset: Long, length: Long): BareRpcIncomingStream {
         val session = rpc ?: throw WorkerException("HRPC transport unavailable")
         synchronized(lock) { failure?.let { throw WorkerException(it) } }
-        return session.requestStream(
+        return session.requestMediaStream(
             PearTubeIpcCommands.MEDIA_READ,
             MediaReadReq(handle, offset, length).encode(),
         )
@@ -214,7 +224,7 @@ class EngineBridge(
         if (binaryMode) ActiveEngineBridge.set(this)
         try {
             if (binaryMode) {
-                transport.readBytes { chunk -> rpc?.feed(chunk) }
+                transport.readBytesSlices { chunk, offset, length -> rpc?.feed(chunk, offset, length) }
             } else {
                 transport.read(::dispatchLine)
             }

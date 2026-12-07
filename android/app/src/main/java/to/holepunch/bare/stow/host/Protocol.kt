@@ -51,16 +51,16 @@ public class FrameDecoder {
   private var readPos = 0
   private var writePos = 0
 
-  private fun append(data: ByteArray) {
-    if (data.isEmpty()) return
+  private fun append(data: ByteArray, offset: Int, length: Int) {
+    if (length <= 0) return
     val unread = writePos - readPos
-    if (buffer.size - writePos < data.size) {
-      if (readPos > 0 && buffer.size - unread >= data.size) {
+    if (buffer.size - writePos < length) {
+      if (readPos > 0 && buffer.size - unread >= length) {
         System.arraycopy(buffer, readPos, buffer, 0, unread)
         readPos = 0
         writePos = unread
       } else {
-        val needed = unread + data.size
+        val needed = unread + length
         val nextCap = max(needed, max(buffer.size * 2, 4096))
         val grown = ByteArray(nextCap)
         if (unread > 0) System.arraycopy(buffer, readPos, grown, 0, unread)
@@ -69,44 +69,76 @@ public class FrameDecoder {
         writePos = unread
       }
     }
-    System.arraycopy(data, 0, buffer, writePos, data.size)
-    writePos += data.size
+    System.arraycopy(data, offset, buffer, writePos, length)
+    writePos += length
   }
 
-  /** Feeds [data] to the decoder and returns the frames it completes, as their tag and payload. */
-  public fun feed(data: ByteArray): List<Pair<Byte, ByteArray>> {
-    append(data)
+  /**
+   * Feeds a slice of [data] to the decoder and delivers each completed frame directly to
+   * [onFrame] as a zero-allocation view `(tag, bytes, payloadOffset, payloadLength)` valid
+   * for the duration of the callback.
+   */
+  public fun feedSlices(
+    data: ByteArray,
+    offset: Int = 0,
+    length: Int = data.size - offset,
+    onFrame: (tag: Byte, bytes: ByteArray, payloadOffset: Int, payloadLength: Int) -> Unit,
+  ) {
+    if (length <= 0) return
 
-    val frames = mutableListOf<Pair<Byte, ByteArray>>()
+    // Fast path: staging buffer is empty, so decode any complete frames straight out of `data`
+    // without copying into `buffer`.
+    if (readPos == writePos) {
+      var cur = offset
+      val limit = offset + length
+      while (limit - cur >= 4) {
+        val frameLen =
+          (data[cur].toInt() and 0xff) or
+            ((data[cur + 1].toInt() and 0xff) shl 8) or
+            ((data[cur + 2].toInt() and 0xff) shl 16) or
+            ((data[cur + 3].toInt() and 0xff) shl 24)
+
+        if (frameLen < 0) break
+        val start = cur + 4
+        val end = start + frameLen
+        if (end > limit || end < start) break
+
+        if (frameLen > 0) {
+          onFrame(data[start], data, start + 1, frameLen - 1)
+        }
+        cur = end
+      }
+      if (cur < limit) {
+        append(data, cur, limit - cur)
+      }
+      return
+    }
+
+    append(data, offset, length)
 
     while (writePos - readPos >= 4) {
-      val length =
+      val frameLen =
         (buffer[readPos].toInt() and 0xff) or
           ((buffer[readPos + 1].toInt() and 0xff) shl 8) or
           ((buffer[readPos + 2].toInt() and 0xff) shl 16) or
           ((buffer[readPos + 3].toInt() and 0xff) shl 24)
 
-      if (length < 0) break
+      if (frameLen < 0) break
       val start = readPos + 4
-      val end = start + length
+      val end = start + frameLen
       if (end > writePos || end < start) break
 
-      if (length > 0) {
-        val payload = ByteArray(length - 1)
-        if (payload.isNotEmpty()) {
-          System.arraycopy(buffer, start + 1, payload, 0, payload.size)
-        }
-        frames += buffer[start] to payload
-      }
-
       readPos = end
+      if (frameLen > 0) {
+        onFrame(buffer[start], buffer, start + 1, frameLen - 1)
+      }
     }
 
     if (readPos == writePos) {
       readPos = 0
       writePos = 0
       if (buffer.size > SHRINK_THRESHOLD) {
-        buffer = ByteArray(4096)
+        buffer = ByteArray(STEADY_CAPACITY)
       }
     } else if (readPos > buffer.size / 2) {
       val unread = writePos - readPos
@@ -114,19 +146,33 @@ public class FrameDecoder {
       readPos = 0
       writePos = unread
     }
+  }
 
+  /** Feeds [data] to the decoder and returns the frames it completes, as their tag and payload. */
+  public fun feed(data: ByteArray): List<Pair<Byte, ByteArray>> {
+    val frames = mutableListOf<Pair<Byte, ByteArray>>()
+    feedSlices(data, 0, data.size) { tag, bytes, payloadOffset, payloadLength ->
+      val payload =
+        if (payloadLength == 0) ByteArray(0)
+        else bytes.copyOfRange(payloadOffset, payloadOffset + payloadLength)
+      frames += tag to payload
+    }
     return frames
   }
 
   private companion object {
     const val SHRINK_THRESHOLD = 256 * 1024
+    const val STEADY_CAPACITY = 64 * 1024
   }
 }
 
 /** Decodes the JSON object of a control frame, or returns `null` if it isn't one. */
-public fun decodeControl(payload: ByteArray): JsonObject? =
+public fun decodeControl(payload: ByteArray): JsonObject? = decodeControl(payload, 0, payload.size)
+
+/** Decodes the JSON object of a control frame slice, or returns `null` if it isn't one. */
+public fun decodeControl(bytes: ByteArray, offset: Int, length: Int): JsonObject? =
   try {
-    Json.parseToJsonElement(payload.decodeToString()) as? JsonObject
+    Json.parseToJsonElement(bytes.decodeToString(offset, offset + length)) as? JsonObject
   } catch (error: IllegalArgumentException) {
     null
   }

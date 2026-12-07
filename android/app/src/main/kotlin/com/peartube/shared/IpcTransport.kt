@@ -32,6 +32,11 @@ class IpcTransport(
         }
     }
 
+    override suspend fun readBytesSlices(onSlice: (ByteArray, Int, Int) -> Unit) {
+        val ipc = ready.await() ?: throw EngineClosedException()
+        ipc.collectUserSlices(onSlice)
+    }
+
     override fun suspend() {
         worklet()?.suspend()
     }

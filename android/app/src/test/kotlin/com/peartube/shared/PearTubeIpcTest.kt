@@ -483,4 +483,54 @@ class PearTubeIpcTest {
         assertArrayEquals(chunk2, second)
         assertNull("STREAM_CLOSE without STREAM_ERROR must resolve as clean EOF", eof)
     }
+
+    @Test
+    fun bareRpcStreamCancelEmitsStreamDestroyOnlyNeverTypeCancel() {
+        val sentFrames = mutableListOf<Pair<Long, Long>>()
+        lateinit var session: BareRpcSession
+        session = BareRpcSession(
+            sendFrame = { frame ->
+                val dec = CompactDecoder(frame, 4, frame.size)
+                val msgType = dec.uint()
+                val id = dec.uint()
+                val detail = if (msgType == BareRpcWire.TYPE_STREAM) dec.uint() else id
+                sentFrames += msgType to detail
+            },
+            onEvent = { _, _ -> },
+        )
+
+        val stream = session.requestStream(PearTubeIpcCommands.MEDIA_READ, MediaReadReq(7L, 0L, 8_000_000L).encode())
+        stream.cancel("Seek")
+
+        // Cancelling a response stream must NOT emit TYPE_CANCEL (4), which hrpc@4.3.2's
+        // nested bare-rpc@1.5.0 rejects with UNKNOWN_MESSAGE and tears down the IPC pipe.
+        assertFalse(
+            "BareRpcIncomingStream.cancel() must never send TYPE_CANCEL (4)",
+            sentFrames.any { it.first == BareRpcWire.TYPE_CANCEL },
+        )
+        assertTrue(
+            "BareRpcIncomingStream.cancel() must send STREAM_RESPONSE | STREAM_DESTROY | STREAM_ERROR",
+            sentFrames.any {
+                it.first == BareRpcWire.TYPE_STREAM &&
+                    it.second == (BareRpcWire.STREAM_RESPONSE or BareRpcWire.STREAM_DESTROY or BareRpcWire.STREAM_ERROR)
+            },
+        )
+
+        // A late RESPONSE(STREAM_OPEN) arriving after local cancel must also emit STREAM_DESTROY cleanly.
+        val beforeLate = sentFrames.size
+        val enc = CompactEncoder(16)
+        enc.uint(BareRpcWire.TYPE_RESPONSE)
+        enc.uint(stream.requestId)
+        enc.bool(false)
+        enc.uint(BareRpcWire.STREAM_OPEN)
+        session.feed(BareRpcWire.frame(enc.toByteArray()))
+        val afterLate = sentFrames.drop(beforeLate)
+        assertEquals(
+            listOf(
+                BareRpcWire.TYPE_STREAM to
+                    (BareRpcWire.STREAM_RESPONSE or BareRpcWire.STREAM_DESTROY or BareRpcWire.STREAM_ERROR),
+            ),
+            afterLate,
+        )
+    }
 }

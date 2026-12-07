@@ -1,5 +1,6 @@
 package com.peartube.shared
 
+import android.util.Log
 import com.peartube.app.player.ByteSourceCallback
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -591,11 +592,13 @@ class IpcByteSource(
         if (cancelled.get()) return -2
         val h = try {
             ensureHandle()
-        } catch (_: TimeoutCancellationException) {
+        } catch (e: TimeoutCancellationException) {
+            if (!cancelled.get()) runCatching { Log.e("PearTube", "IpcByteSource.mediaOpen($entryKey) timed out", e) }
             return if (cancelled.get()) -2 else -1
         } catch (_: CancellationException) {
             return -2
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            if (!cancelled.get()) runCatching { Log.e("PearTube", "IpcByteSource.mediaOpen($entryKey) failed: ${e.message}", e) }
             return -1
         } ?: return if (cancelled.get()) -2 else -1
 
@@ -705,17 +708,26 @@ class IpcByteSource(
                 }
                 filled
             }
-        } catch (_: TimeoutCancellationException) {
+        } catch (e: TimeoutCancellationException) {
             synchronized(lock) { resetStreamLocked() }
+            if (!cancelled.get() && filled == 0) {
+                runCatching { Log.e("PearTube", "IpcByteSource.readAt($entryKey, off=$offset) timed out", e) }
+            }
             return if (cancelled.get()) -2 else if (filled > 0) filled else -1
         } catch (_: CancellationException) {
             synchronized(lock) { resetStreamLocked() }
             return -2
-        } catch (_: BareRpcRemoteException) {
+        } catch (e: BareRpcRemoteException) {
             synchronized(lock) { resetStreamLocked() }
+            if (!cancelled.get() && filled == 0) {
+                runCatching { Log.e("PearTube", "IpcByteSource.readAt($entryKey, off=$offset) remote error: ${e.message}", e) }
+            }
             return if (cancelled.get()) -2 else if (filled > 0) filled else -1
-        } catch (_: Exception) {
+        } catch (e: Exception) {
             synchronized(lock) { resetStreamLocked() }
+            if (!cancelled.get() && filled == 0) {
+                runCatching { Log.e("PearTube", "IpcByteSource.readAt($entryKey, off=$offset) failed: ${e.message}", e) }
+            }
             return if (cancelled.get()) -2 else if (filled > 0) filled else -1
         } finally {
             activeJob = null

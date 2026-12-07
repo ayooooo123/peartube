@@ -245,7 +245,11 @@ async function seedPublishedClip(storageDir, { guest = true, id, title, file, pa
     const identity = await n.identity()
     return identity
   } finally {
-    await n.close()
+    await withDeadline(n.close(), CLOSE_TIMEOUT_MS, 'seedPublishedClip node.close()').catch(
+      (err) => {
+        void err
+      }
+    )
   }
 }
 
@@ -357,7 +361,12 @@ test(
     let tv2 = null
     let phone = null
     t.after(async () => {
-      await Promise.allSettled([tv1?.close(), tv2?.close(), phone?.close(), testnet.destroy()])
+      await Promise.allSettled([
+        tv1?.close(),
+        tv2?.close(),
+        phone?.close(),
+        withDeadline(testnet.destroy(), CLOSE_TIMEOUT_MS, 'testnet.destroy()')
+      ])
       rmSync(root, { recursive: true, force: true })
     })
 
@@ -446,6 +455,26 @@ test(
       0,
       'cold restart with pinned storageDir and skipAutoMigrate must keep guest data separate'
     )
+
+    // Same-fixture positive control: flipping ONLY skipAutoMigrate=false on the exact same
+    // production worklet/worker.js + disk fixture MUST let the 1500ms scheduleLegacyMigrate timer
+    // auto-migrate 'Guest Local Film' into Account B.
+    await tv2.call('start', {
+      trackersDir: tvTrackersDir,
+      defaultFolder: 'channels-v2',
+      settings: { tracker: linkedEvent.channelKey, join: false, lan: false, bootstrap: [] },
+      guest: false,
+      storageDir: linkedReport.storageDir,
+      skipAutoMigrate: false
+    })
+    const migratedRows = await waitFor(
+      async () => {
+        const rows = await tv2.call('search', { id: 'imdb:tt9900001' })
+        return rows.length === 1 ? rows : null
+      },
+      { timeoutMs: 8_000, label: 'positive auto-migrate control with skipAutoMigrate=false' }
+    )
+    assert.equal(migratedRows[0].title, 'Guest Local Film')
   }
 )
 
@@ -465,7 +494,12 @@ test(
     let tv2 = null
     let phone = null
     t.after(async () => {
-      await Promise.allSettled([tv1?.close(), tv2?.close(), phone?.close(), testnet.destroy()])
+      await Promise.allSettled([
+        tv1?.close(),
+        tv2?.close(),
+        phone?.close(),
+        withDeadline(testnet.destroy(), CLOSE_TIMEOUT_MS, 'testnet.destroy()')
+      ])
       rmSync(root, { recursive: true, force: true })
     })
 
@@ -644,7 +678,7 @@ test(
         phone2?.close(),
         legacyChannelTv?.close(),
         peerSeedTv?.close(),
-        testnet.destroy()
+        withDeadline(testnet.destroy(), CLOSE_TIMEOUT_MS, 'testnet.destroy()')
       ])
       rmSync(root, { recursive: true, force: true })
     })
@@ -768,8 +802,10 @@ test(
         debrid: [{ type: 'realdebrid', name: 'LegacyRD', apiKey: 'rd-tok', enabled: true }]
       })
     } finally {
-      await seedPeerApi.close()
-      await seedNode.close()
+      await Promise.allSettled([
+        withDeadline(seedPeerApi.close(), CLOSE_TIMEOUT_MS, 'seedPeerApi.close()'),
+        withDeadline(seedNode.close(), CLOSE_TIMEOUT_MS, 'seedNode.close()')
+      ])
     }
 
     peerSeedTv = await spawnProductionWorklet()

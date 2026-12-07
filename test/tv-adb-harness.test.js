@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { execFileSync, spawnSync } from 'node:child_process'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -317,7 +317,7 @@ test('4. Screenshot QR decoder decodes real PNG pixels and fails closed on non-Q
   assert.equal(extractCandidateQrUri(`peartube://pair/${'A'.repeat(64)}?m=c`), null)
 })
 
-test('5. SAS extractor and cold-restart XML verifier fail closed on empty dumps or S1 regression', async () => {
+test('5. SAS extractor and cold-restart Account S8 verifier reject guest Home, stale S5, and empty dumps', async () => {
   const { extractSasCode, verifyColdRestartXml } = await loadHarness()
 
   assert.equal(
@@ -334,14 +334,85 @@ test('5. SAS extractor and cold-restart XML verifier fail closed on empty dumps 
     ).ok,
     false
   )
-  assert.equal(
-    verifyColdRestartXml('<hierarchy><node text="Unknown blank screen" /></hierarchy>').ok,
-    false
-  )
+  // Negative control: Guest Home with Home + Account tabs and Link TV must FAIL.
   assert.equal(
     verifyColdRestartXml(
-      '<hierarchy><node text="Linked to Pixel Phone" /><node text="Account" /></hierarchy>'
+      '<hierarchy><node text="Home" /><node text="Account" /><node text="Link TV" /></hierarchy>'
+    ).ok,
+    false
+  )
+  // Negative control: generic Home + Account tabs without opening Account S8 must FAIL.
+  assert.equal(
+    verifyColdRestartXml('<hierarchy><node text="Home" /><node text="Account" /></hierarchy>').ok,
+    false
+  )
+  // Negative control: Guest Account S8 card must FAIL.
+  assert.equal(
+    verifyColdRestartXml(
+      '<hierarchy><node text="Account &amp; TV Settings" /><node text="This TV isn&#39;t linked" /><node text="Link with your phone" /></hierarchy>'
+    ).ok,
+    false
+  )
+  // Negative control: stale S5 screen without navigating to Account S8 must FAIL.
+  assert.equal(
+    verifyColdRestartXml(
+      '<hierarchy><node text="This TV is linked" /><node text="Continue" /></hierarchy>'
+    ).ok,
+    false
+  )
+  // Genuine linked Account S8 card must PASS.
+  assert.equal(
+    verifyColdRestartXml(
+      '<hierarchy><node text="Account &amp; TV Settings" /><node text="Linked to Pixel Phone" /><node text="Linked" /><node text="Add Another Device" /></hierarchy>'
     ).ok,
     true
   )
+})
+
+test('6. Launcher resolver, Account bounds finder, and symlinked CLI entrypoint all behave safely', async (t) => {
+  const { ALLOWED_PHONE_PACKAGE, findNodeBoundsCenter, parseResolvedLauncherComponent } =
+    await loadHarness()
+
+  // Exported launcher alias parser accepts exact .dev package alias and rejects wrong package or missing output.
+  assert.equal(
+    parseResolvedLauncherComponent(
+      'priority=0 preferredOrder=0 match=0x108000 specificIndex=-1 isDefault=true\ncom.peartube.app.dev/com.peartube.app.LauncherAlias\n',
+      ALLOWED_PHONE_PACKAGE
+    ),
+    'com.peartube.app.dev/com.peartube.app.LauncherAlias'
+  )
+  assert.throws(
+    () =>
+      parseResolvedLauncherComponent(
+        'com.peartube.app/com.peartube.app.LauncherAlias\n',
+        ALLOWED_PHONE_PACKAGE
+      ),
+    /does not match allowed package/i
+  )
+  assert.throws(
+    () => parseResolvedLauncherComponent('No activity found\n', ALLOWED_PHONE_PACKAGE),
+    /Failed to resolve exported launcher/i
+  )
+
+  const boundsCenter = findNodeBoundsCenter(
+    '<hierarchy><node text="Account" bounds="[900,20][1060,80]" /></hierarchy>',
+    'Account'
+  )
+  assert.deepEqual(boundsCenter, { x: 980, y: 50 })
+
+  // Invoking CLI via a symlink (like /tmp -> /private/tmp on macOS) MUST execute and fail closed on unauthorized args.
+  const dir = mkdtempSync(join(tmpdir(), 'pt-adb-symlink-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const symlinkPath = join(dir, 'run-tv-e2e.mjs')
+  symlinkSync(SCRIPT_PATH, symlinkPath)
+  const run = spawnSync(
+    process.execPath,
+    [symlinkPath, '--tv-serial', 'unauthorized-tv', '--dry-run'],
+    {
+      encoding: 'utf8',
+      env: { ...process.env, PEARTUBE_LAB_ADB_ALLOWLIST: '' }
+    }
+  )
+  assert.notEqual(run.status, 0, 'symlinked unauthorized invocation must exit non-zero')
+  assert.match(run.stderr, /no local lab allowlist provided/i)
 })

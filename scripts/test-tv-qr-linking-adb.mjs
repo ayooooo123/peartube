@@ -16,19 +16,25 @@
  *   - App-scoped collection only: no global logcat -c, no /sdcard UI dump writes.
  */
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
+import { createInterface } from 'node:readline/promises'
 import { fileURLToPath } from 'node:url'
 import {
   ALLOWED_PHONE_PACKAGE,
   ALLOWED_TV_PACKAGE,
+  assertAllowlistedDevice,
   assertApkMatchesDevPackage,
   assertDevPackage,
+  buildExecutionPlan,
   decodeQrFromPng,
   defaultQrDecoders,
   extractCandidateQrUri,
   extractSasCode,
+  findNodeBoundsCenter,
+  loadAllowlist,
+  parseResolvedLauncherComponent,
   readApkPackageName,
   selectDownloadedApks,
   verifyColdRestartXml
@@ -37,61 +43,24 @@ import {
 export {
   ALLOWED_PHONE_PACKAGE,
   ALLOWED_TV_PACKAGE,
+  assertAllowlistedDevice,
   assertApkMatchesDevPackage,
   assertDevPackage,
+  buildExecutionPlan,
   decodeQrFromPng,
   defaultQrDecoders,
   extractCandidateQrUri,
   extractSasCode,
+  findNodeBoundsCenter,
+  loadAllowlist,
+  parseResolvedLauncherComponent,
   readApkPackageName,
   selectDownloadedApks,
   verifyColdRestartXml
 }
 
-export const TV_ACTIVITY = `${ALLOWED_TV_PACKAGE}/com.peartube.receiver.ReceiverActivity`
-export const PHONE_ACTIVITY = `${ALLOWED_PHONE_PACKAGE}/com.peartube.app.MainActivity`
-
 const DEFAULT_ADB_TIMEOUT_MS = 15_000
 const INSTALL_ADB_TIMEOUT_MS = 90_000
-
-export function loadAllowlist({ allowlistPath = '', env = process.env } = {}) {
-  const entries = new Set()
-  const addTokens = (raw) => {
-    for (const line of String(raw || '').split(/\r?\n/)) {
-      const stripped = line.replace(/#.*/, '').trim()
-      if (!stripped) continue
-      for (const token of stripped.split(',')) {
-        const clean = token.trim()
-        if (clean) entries.add(clean)
-      }
-    }
-  }
-  if (allowlistPath) {
-    const resolved = resolve(allowlistPath)
-    if (!existsSync(resolved)) throw new Error(`Allowlist file not found: ${resolved}`)
-    addTokens(readFileSync(resolved, 'utf8'))
-  }
-  if (env?.PEARTUBE_LAB_ADB_ALLOWLIST) addTokens(env.PEARTUBE_LAB_ADB_ALLOWLIST)
-  return entries
-}
-
-export function assertAllowlistedDevice(role, serial, allowlist) {
-  const clean = String(serial || '').trim()
-  if (!clean) {
-    throw new Error(`Missing required --${role}-serial target. Refusing to auto-select any device.`)
-  }
-  if (!allowlist || allowlist.size === 0) {
-    throw new Error(
-      'Refusing to touch any device: no local lab allowlist provided. Pass --allowlist <path> or set PEARTUBE_LAB_ADB_ALLOWLIST.'
-    )
-  }
-  if (!allowlist.has(clean)) {
-    throw new Error(
-      `Refusing unauthorized --${role}-serial "${clean}": not listed in local lab allowlist.`
-    )
-  }
-  return clean
-}
 
 export function parseArgs(argv, env = process.env) {
   const opts = {
@@ -192,78 +161,6 @@ export function parseArgs(argv, env = process.env) {
   return opts
 }
 
-export function buildExecutionPlan(opts) {
-  const steps = []
-  if (opts.installFromRun) {
-    steps.push({
-      id: 'download-and-verify-ci-apks',
-      target: 'host',
-      description: `Download debug APKs from run ${opts.installFromRun} (${opts.repo}) and verify AndroidManifest.xml package names`
-    })
-  }
-  if (opts.tvApk || opts.installFromRun) {
-    steps.push({
-      id: 'install-tv-apk',
-      target: 'tv',
-      description: `Verify manifest=${opts.tvPackage} and install TV APK onto allowlisted ${opts.tvSerial}`
-    })
-  }
-  if (opts.mode === 'two-device' && (opts.phoneApk || opts.installFromRun)) {
-    steps.push({
-      id: 'install-phone-apk',
-      target: 'phone',
-      description: `Verify manifest=${opts.phonePackage} and install Phone APK onto allowlisted ${opts.phoneSerial}`
-    })
-  }
-  steps.push(
-    {
-      id: 'reset-tv-dev-state',
-      target: 'tv',
-      description: `Clear ${opts.tvPackage} app data and launch S1 Welcome`
-    },
-    {
-      id: 'capture-s1-welcome',
-      target: 'tv',
-      description: 'Poll uiautomator /dev/tty for S1 Welcome and capture screenshot'
-    },
-    {
-      id: 'enter-s2-qr-decode-png',
-      target: 'tv',
-      description:
-        'Open S2 QR screen, capture PNG screenshot, decode pk-pinned m=c URI from PNG on host'
-    },
-    {
-      id: 'pair-verify-sas-approve',
-      target: opts.mode === 'two-device' ? 'phone' : 'headless-phone',
-      description:
-        opts.mode === 'two-device'
-          ? `Open ${opts.phonePackage} on ${opts.phoneSerial}, require observed matching 4-digit SAS on TV and phone, wait for S5 Linked`
-          : 'Dial decoded TV QR from headless JS phone node, require observed matching 4-digit TV SAS before approving'
-    },
-    {
-      id: 'verify-s5-and-cold-restart',
-      target: 'tv',
-      description: `Wait for S5 Linked, force-stop ${opts.tvPackage}, relaunch, require non-empty XML skipping S1 and verify Linked UI`
-    },
-    {
-      id: 'write-report',
-      target: 'host',
-      description: `Write report.json and app-scoped diagnostics to ${opts.outDir}`
-    }
-  )
-  return {
-    mode: opts.mode,
-    dryRun: opts.dryRun,
-    interactive: opts.interactive,
-    tvSerial: opts.tvSerial,
-    phoneSerial: opts.phoneSerial || null,
-    tvPackage: opts.tvPackage,
-    phonePackage: opts.phonePackage,
-    outDir: opts.outDir,
-    steps
-  }
-}
-
 function runAdb(serial, args, { allowFailure = false, timeoutMs = DEFAULT_ADB_TIMEOUT_MS } = {}) {
   try {
     return execFileSync('adb', ['-s', serial, ...args], {
@@ -324,6 +221,74 @@ async function pollUi(
     await new Promise((r) => setTimeout(r, intervalMs))
   }
   throw new Error(`Timed out waiting for ${label} on ${serial} after ${timeoutMs}ms`)
+}
+
+function resolveLauncherComponent(serial, pkg) {
+  const out = runAdb(serial, [
+    'shell',
+    'cmd',
+    'package',
+    'resolve-activity',
+    '--brief',
+    '-a',
+    'android.intent.action.MAIN',
+    '-c',
+    'android.intent.category.LAUNCHER',
+    pkg
+  ])
+  return parseResolvedLauncherComponent(out, pkg)
+}
+
+async function promptOperator(question) {
+  const rl = createInterface({ input: process.stdin, output: process.stdout })
+  try {
+    await rl.question(question)
+  } finally {
+    rl.close()
+  }
+}
+
+async function openTvAccountScreen(tvSerial, outDir) {
+  const { xml: homeXml } = await pollUi(
+    tvSerial,
+    (xml) => {
+      if (!xml.includes('<hierarchy')) return false
+      if (xml.includes('Start a new channel') && xml.includes('Just browse')) {
+        throw new Error('Cold restart regressed to S1 Welcome screen')
+      }
+      return (
+        xml.includes('Account &amp; TV Settings') ||
+        xml.includes('Account & TV Settings') ||
+        xml.includes('Account')
+      )
+    },
+    { timeoutMs: 25_000, label: 'post-restart TV navigation UI' }
+  )
+  if (homeXml.includes('Account &amp; TV Settings') || homeXml.includes('Account & TV Settings')) {
+    return captureArtifacts(tvSerial, outDir, '06-cold-restart-account')
+  }
+  const center = findNodeBoundsCenter(homeXml, 'Account')
+  if (center) {
+    runAdb(tvSerial, ['shell', 'input', 'tap', String(center.x), String(center.y)])
+  } else {
+    for (let i = 0; i < 8; i++) {
+      runAdb(tvSerial, ['shell', 'input', 'keyevent', 'KEYCODE_DPAD_RIGHT'])
+      const stepXml = dumpUiXml(tvSerial)
+      if (
+        stepXml.includes('Account &amp; TV Settings') ||
+        stepXml.includes('Account & TV Settings')
+      ) {
+        break
+      }
+    }
+    runAdb(tvSerial, ['shell', 'input', 'keyevent', 'KEYCODE_DPAD_CENTER'])
+  }
+  await pollUi(
+    tvSerial,
+    (xml) => xml.includes('Account &amp; TV Settings') || xml.includes('Account & TV Settings'),
+    { timeoutMs: 15_000, label: 'TV Account S8 screen after cold restart' }
+  )
+  return captureArtifacts(tvSerial, outDir, '06-cold-restart-account')
 }
 
 async function runHeadlessPhoneLink(qrUri, tvSerial, outDir) {
@@ -439,8 +404,9 @@ export async function runCli(argv, env = process.env) {
       report.steps.push({ id: 'install-phone-apk', ok: true, apk: phoneApkToInstall })
     }
 
+    const tvComponent = resolveLauncherComponent(opts.tvSerial, opts.tvPackage)
     runAdb(opts.tvSerial, ['shell', 'pm', 'clear', opts.tvPackage])
-    runAdb(opts.tvSerial, ['shell', 'am', 'start', '-n', TV_ACTIVITY])
+    runAdb(opts.tvSerial, ['shell', 'am', 'start', '-n', tvComponent])
     await pollUi(opts.tvSerial, (xml) => xml.includes('Link with your phone'), {
       timeoutMs: 20_000,
       label: 'S1 Welcome screen'
@@ -466,21 +432,27 @@ export async function runCli(argv, env = process.env) {
       const linkRes = await runHeadlessPhoneLink(qrUri, opts.tvSerial, opts.outDir)
       report.steps.push({ id: 'pair-verify-sas-approve', ok: true, ...linkRes })
     } else {
-      runAdb(opts.phoneSerial, ['shell', 'am', 'start', '-n', PHONE_ACTIVITY])
-      console.log(
-        'Scan the TV QR from phone Settings -> Linked Devices -> Link a TV and confirm SAS.'
+      const phoneComponent = resolveLauncherComponent(opts.phoneSerial, opts.phonePackage)
+      runAdb(opts.phoneSerial, ['shell', 'am', 'start', '-n', phoneComponent])
+      await promptOperator(
+        'Open Settings -> Linked Devices -> Link a TV on the phone, scan the TV QR, and STOP on the 4-digit SAS confirmation screen (do NOT tap Link TV yet). Press Enter once both devices show the 4-digit numbers: '
       )
       const { matched: tvSas } = await pollUi(opts.tvSerial, (xml) => extractSasCode(xml), {
-        timeoutMs: 90_000,
+        timeoutMs: 20_000,
         label: 'observed TV SAS during two-device scan'
       })
       const { matched: phoneSas } = await pollUi(opts.phoneSerial, (xml) => extractSasCode(xml), {
         timeoutMs: 20_000,
         label: 'observed Phone SAS during two-device scan'
       })
+      captureArtifacts(opts.tvSerial, opts.outDir, '03-s3-sas-tv')
+      captureArtifacts(opts.phoneSerial, opts.outDir, '03-s3-sas-phone')
       if (tvSas !== phoneSas) {
         throw new Error(`Two-device SAS mismatch: tv=${tvSas}, phone=${phoneSas}`)
       }
+      await promptOperator(
+        `Observed matching SAS ${tvSas} on TV and phone. Tap "Link TV" on the phone now, then press Enter: `
+      )
       report.steps.push({ id: 'pair-verify-sas-approve', ok: true, tvSas, phoneSas })
     }
 
@@ -500,14 +472,9 @@ export async function runCli(argv, env = process.env) {
     }
 
     runAdb(opts.tvSerial, ['shell', 'am', 'force-stop', opts.tvPackage])
-    runAdb(opts.tvSerial, ['shell', 'am', 'start', '-n', TV_ACTIVITY])
-    const { xml: postRestartXml } = await pollUi(
-      opts.tvSerial,
-      (xml) => verifyColdRestartXml(xml).ok,
-      { timeoutMs: 25_000, label: 'post-restart Linked home/account UI' }
-    )
-    const coldCheck = verifyColdRestartXml(postRestartXml)
-    captureArtifacts(opts.tvSerial, opts.outDir, '06-cold-restart')
+    runAdb(opts.tvSerial, ['shell', 'am', 'start', '-n', tvComponent])
+    const accountArtifacts = await openTvAccountScreen(opts.tvSerial, opts.outDir)
+    const coldCheck = verifyColdRestartXml(accountArtifacts.xml)
     if (!coldCheck.ok) throw new Error(`Cold restart verification failed: ${coldCheck.reason}`)
     report.steps.push({ id: 'verify-s5-and-cold-restart', ok: true })
     report.ok = true
@@ -524,8 +491,17 @@ export async function runCli(argv, env = process.env) {
   return { exitCode: 0, plan, report }
 }
 
-const isMain = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)
-if (isMain) {
+function isDirectCliInvocation() {
+  if (!process.argv[1]) return false
+  try {
+    return realpathSync(resolve(process.argv[1])) === realpathSync(fileURLToPath(import.meta.url))
+  } catch (err) {
+    void err
+    return resolve(process.argv[1]) === fileURLToPath(import.meta.url)
+  }
+}
+
+if (isDirectCliInvocation()) {
   runCli(process.argv.slice(2)).catch((err) => {
     console.error(err?.message || String(err))
     process.exit(1)

@@ -302,6 +302,43 @@ export function extractSasCode(text) {
   return null
 }
 
+export function parseResolvedLauncherComponent(stdout, expectedPkg) {
+  const lines = String(stdout || '')
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const m = lines[i].match(/^([a-zA-Z0-9_.]+)\/([a-zA-Z0-9_.$]+)$/)
+    if (!m) continue
+    if (m[1] !== expectedPkg) {
+      throw new Error(
+        `Resolved launcher component "${lines[i]}" does not match allowed package "${expectedPkg}".`
+      )
+    }
+    return `${m[1]}/${m[2]}`
+  }
+  throw new Error(
+    `Failed to resolve exported launcher activity for "${expectedPkg}" from output: ${String(stdout || '').trim()}`
+  )
+}
+
+export function findNodeBoundsCenter(xml, label) {
+  const escaped = String(label || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const nodeRe = new RegExp(
+    `<node[^>]+(?:text|content-desc)="${escaped}"[^>]*bounds="\\[(\\d+),(\\d+)\\]\\[(\\d+),(\\d+)\\]"`,
+    'i'
+  )
+  const altRe = new RegExp(
+    `<node[^>]+bounds="\\[(\\d+),(\\d+)\\]\\[(\\d+),(\\d+)\\]"[^>]*(?:text|content-desc)="${escaped}"`,
+    'i'
+  )
+  const m = String(xml || '').match(nodeRe) || String(xml || '').match(altRe)
+  if (!m) return null
+  const x = Math.round((Number(m[1]) + Number(m[3])) / 2)
+  const y = Math.round((Number(m[2]) + Number(m[4])) / 2)
+  return { x, y }
+}
+
 export function verifyColdRestartXml(xml) {
   const trimmed = String(xml || '').trim()
   if (!trimmed || !trimmed.includes('<hierarchy')) {
@@ -310,11 +347,143 @@ export function verifyColdRestartXml(xml) {
   if (trimmed.includes('Start a new channel') && trimmed.includes('Just browse')) {
     return { ok: false, reason: 'regressed_to_s1_welcome' }
   }
-  const hasLinkedSignal =
-    trimmed.includes('Linked to ') ||
-    trimmed.includes('This TV is linked') ||
-    trimmed.includes('Home') ||
-    trimmed.includes('Account')
-  if (!hasLinkedSignal) return { ok: false, reason: 'missing_post_link_home_or_account_ui' }
+  const hasGuestOrUnlinkedMarker =
+    trimmed.includes("This TV isn't linked") ||
+    trimmed.includes('This TV isn&#39;t linked') ||
+    trimmed.includes('Link with your phone') ||
+    trimmed.includes('Link TV')
+  if (hasGuestOrUnlinkedMarker) {
+    return { ok: false, reason: 'guest_or_unlinked_state' }
+  }
+  const hasAccountScreenMarker =
+    trimmed.includes('Account &amp; TV Settings') ||
+    trimmed.includes('Account & TV Settings') ||
+    trimmed.includes('Add Another Device') ||
+    trimmed.includes('Sync Now')
+  if (!hasAccountScreenMarker) {
+    if (trimmed.includes('This TV is linked')) {
+      return { ok: false, reason: 'stale_s5_screen_not_account_s8' }
+    }
+    return { ok: false, reason: 'not_on_account_screen' }
+  }
+  const hasLinkedCard =
+    trimmed.includes('Linked to ') &&
+    (trimmed.includes('text="Linked"') ||
+      trimmed.includes('text="Locked"') ||
+      trimmed.includes('Up to date'))
+  if (!hasLinkedCard) {
+    return { ok: false, reason: 'missing_linked_account_card' }
+  }
   return { ok: true, reason: '' }
+}
+
+export function loadAllowlist({ allowlistPath = '', env = process.env } = {}) {
+  const entries = new Set()
+  const addTokens = (raw) => {
+    for (const line of String(raw || '').split(/\r?\n/)) {
+      const stripped = line.replace(/#.*/, '').trim()
+      if (!stripped) continue
+      for (const token of stripped.split(',')) {
+        const clean = token.trim()
+        if (clean) entries.add(clean)
+      }
+    }
+  }
+  if (allowlistPath) {
+    const resolved = resolve(allowlistPath)
+    if (!existsSync(resolved)) throw new Error(`Allowlist file not found: ${resolved}`)
+    addTokens(readFileSync(resolved, 'utf8'))
+  }
+  if (env?.PEARTUBE_LAB_ADB_ALLOWLIST) addTokens(env.PEARTUBE_LAB_ADB_ALLOWLIST)
+  return entries
+}
+
+export function assertAllowlistedDevice(role, serial, allowlist) {
+  const clean = String(serial || '').trim()
+  if (!clean) {
+    throw new Error(`Missing required --${role}-serial target. Refusing to auto-select any device.`)
+  }
+  if (!allowlist || allowlist.size === 0) {
+    throw new Error(
+      'Refusing to touch any device: no local lab allowlist provided. Pass --allowlist <path> or set PEARTUBE_LAB_ADB_ALLOWLIST.'
+    )
+  }
+  if (!allowlist.has(clean)) {
+    throw new Error(
+      `Refusing unauthorized --${role}-serial "${clean}": not listed in local lab allowlist.`
+    )
+  }
+  return clean
+}
+
+export function buildExecutionPlan(opts) {
+  const steps = []
+  if (opts.installFromRun) {
+    steps.push({
+      id: 'download-and-verify-ci-apks',
+      target: 'host',
+      description: `Download debug APKs from run ${opts.installFromRun} (${opts.repo}) and verify AndroidManifest.xml package names`
+    })
+  }
+  if (opts.tvApk || opts.installFromRun) {
+    steps.push({
+      id: 'install-tv-apk',
+      target: 'tv',
+      description: `Verify manifest=${opts.tvPackage} and install TV APK onto allowlisted ${opts.tvSerial}`
+    })
+  }
+  if (opts.mode === 'two-device' && (opts.phoneApk || opts.installFromRun)) {
+    steps.push({
+      id: 'install-phone-apk',
+      target: 'phone',
+      description: `Verify manifest=${opts.phonePackage} and install Phone APK onto allowlisted ${opts.phoneSerial}`
+    })
+  }
+  steps.push(
+    {
+      id: 'reset-tv-dev-state',
+      target: 'tv',
+      description: `Clear ${opts.tvPackage} app data and launch S1 Welcome via resolved exported launcher`
+    },
+    {
+      id: 'capture-s1-welcome',
+      target: 'tv',
+      description: 'Poll uiautomator /dev/tty for S1 Welcome and capture screenshot'
+    },
+    {
+      id: 'enter-s2-qr-decode-png',
+      target: 'tv',
+      description:
+        'Open S2 QR screen, capture PNG screenshot, decode pk-pinned m=c URI from PNG on host'
+    },
+    {
+      id: 'pair-verify-sas-approve',
+      target: opts.mode === 'two-device' ? 'phone' : 'headless-phone',
+      description:
+        opts.mode === 'two-device'
+          ? `Launch exported ${opts.phonePackage} launcher on ${opts.phoneSerial}, stop on SAS to match both observed 4-digit codes, then approve`
+          : 'Dial decoded TV QR from headless JS phone node, require observed matching 4-digit TV SAS before approving'
+    },
+    {
+      id: 'verify-s5-and-cold-restart',
+      target: 'tv',
+      description: `Wait for S5 Linked, force-stop ${opts.tvPackage}, relaunch, open Account S8 and verify linked Account card`
+    },
+    {
+      id: 'write-report',
+      target: 'host',
+      description: `Write report.json and app-scoped diagnostics to ${opts.outDir}`
+    }
+  )
+  return {
+    mode: opts.mode,
+    dryRun: opts.dryRun,
+    interactive: opts.interactive,
+    tvSerial: opts.tvSerial,
+    phoneSerial: opts.phoneSerial || null,
+    tvPackage: opts.tvPackage,
+    phonePackage: opts.phonePackage,
+    outDir: opts.outDir,
+    steps
+  }
 }

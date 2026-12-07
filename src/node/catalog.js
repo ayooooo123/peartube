@@ -317,6 +317,15 @@ export function createCatalog(ctx) {
     return null
   }
 
+  async function viewGetBounded(view, keyBuf) {
+    try {
+      return await view.get(keyBuf, { timeout: 5_000 })
+    } catch (err) {
+      if (err?.code === 'REQUEST_TIMEOUT' || err?.code === 'BLOCK_NOT_AVAILABLE') return null
+      throw err
+    }
+  }
+
   async function findEntry(key) {
     if (ephemeralWatches.has(key)) return ephemeralWatches.get(key).entry
     const subMatch = key.match(/^(?:channel|tracker):([0-9a-f]{64})\/(.+)$/)
@@ -324,33 +333,31 @@ export function createCatalog(ctx) {
       if (subMatch[1] === ctx.channel.primaryKey) {
         const cached = primaryCachedEntry(subMatch[2])
         if (cached) {
+          if (cached.blobs)
+            ctx.replication.registerKey(cached.blobs, `channel:${ctx.channel.primaryKey}`)
           if (cached.wrappedKey) ctx.blobs.resolveVideoKey(cached, ctx.channel.primaryKey)
           return cached
         }
         await applied(ctx.channel.channel)
-        const n = await ctx.channel.channel.view.get(b4a.from(subMatch[2]))
+        const n = await viewGetBounded(ctx.channel.channel.view, b4a.from(subMatch[2]))
         const op = n ? decodeOp(n.value) : null
         if (op?.wrappedKey) ctx.blobs.resolveVideoKey(op, ctx.channel.primaryKey)
         return op
       }
       const src = ctx.sources.extraSources.get(subMatch[1])
       if (!src) return null
-      if (src.hydrated && src.bySub.has(subMatch[2])) {
+      if (src.bySub.has(subMatch[2])) {
         const cachedOp = src.bySub.get(subMatch[2])
+        if (cachedOp?.blobs) ctx.replication.registerKey(cachedOp.blobs, `channel:${src.key}`)
         if (cachedOp?.wrappedKey) ctx.blobs.resolveVideoKey(cachedOp, src.key)
         return cachedOp
       }
       const bee = await ctx.sources.wakeSource(src.key, { touch: true })
       if (!bee) return null
       await applied(bee)
-      const n = await bee.view.get(b4a.from(subMatch[2]))
+      const n = await viewGetBounded(bee.view, b4a.from(subMatch[2]))
       let op = n ? decodeOp(n.value) : null
-      if (
-        !op &&
-        (bee.view.head()?.length || 0) === 0 &&
-        src.hydrated &&
-        src.bySub.has(subMatch[2])
-      ) {
+      if (!op && src.bySub.has(subMatch[2])) {
         op = src.bySub.get(subMatch[2])
       }
       if (op?.wrappedKey) ctx.blobs.resolveVideoKey(op, src.key)
@@ -362,7 +369,7 @@ export function createCatalog(ctx) {
       return cached
     }
     await applied(ctx.channel.channel)
-    const n = await ctx.channel.channel.view.get(b4a.from(key))
+    const n = await viewGetBounded(ctx.channel.channel.view, b4a.from(key))
     const op = n ? decodeOp(n.value) : null
     if (op?.wrappedKey) ctx.blobs.resolveVideoKey(op, ctx.channel.primaryKey)
     return op

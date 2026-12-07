@@ -3,19 +3,24 @@ import ProtomuxWakeup from 'protomux-wakeup'
 import hypercoreCrypto from 'hypercore-crypto'
 import b4a from 'b4a'
 import { HEX64, str } from '../protocol.js'
-
-const STRICT_SCOPES = new Set(['search', 'magnet-index'])
-const isMetaScope = scopeId => scopeId.startsWith('meta:')
-const isStrictScope = scopeId => STRICT_SCOPES.has(scopeId) || isMetaScope(scopeId)
-const hasNonStrictScope = state => [...state.scopes].some(s => !isStrictScope(s))
-const toHex = buf => (typeof buf === 'string' ? buf.toLowerCase() : b4a.toString(buf, 'hex'))
+import {
+  STRICT_SCOPES,
+  addMapSet,
+  createScopeStore,
+  delMapSet,
+  hasNonStrictScope,
+  isMetaScope,
+  isStrictScope,
+  renameScopeState,
+  toHex
+} from './replication-scopes.js'
 
 // Single-Corestore scoped replication: keeps ONE RocksDB Corestore while tracking which Hypercores and
 // ProtomuxWakeup topics belong to each scope (`channel:<hex>`, `watch:<hex>`, `meta:<hex>`, `search`).
 // Unlike `store.replicate(conn)` (which broadcasts every open `active: true` core to every peer), each
 // connection only receives proactive opens for scopes it actually shares, and strict scopes (`search`,
 // `meta:*`) refuse discovery-key probes for cores outside their allowed boundary.
-export function createReplication (ctx) {
+export function createReplication(ctx) {
   const topicScopes = new Map() // topicHex -> Set<scopeId>
   const scopeCores = new Map() // scopeId -> Map<discHex, Set<Hypercore>>
   const coreScopes = new Map() // discHex -> Set<scopeId>
@@ -23,61 +28,66 @@ export function createReplication (ctx) {
   const scopeAliases = new Map() // oldScopeId -> currentScopeId
   const conns = new Map() // conn -> ConnState
 
-  function resolveScope (scopeId) {
+  function resolveScope(scopeId) {
     let cur = scopeId
     while (scopeAliases.has(cur)) cur = scopeAliases.get(cur)
     return cur
   }
 
-  function addMapSet (map, key, val) {
-    let set = map.get(key)
-    if (!set) { set = new Set(); map.set(key, set) }
-    set.add(val)
-  }
-
-  function delMapSet (map, key, val) {
-    const set = map.get(key)
-    if (!set) return
-    set.delete(val)
-    if (set.size === 0) map.delete(key)
-  }
-
-  function registerTopic (topic, scopeId) {
+  function registerTopic(topic, scopeId) {
     if (!topic || !scopeId) return
     const hex = toHex(topic)
     addMapSet(topicScopes, hex, scopeId)
   }
 
-  function unregisterTopic (topic, scopeId) {
+  function unregisterTopic(topic, scopeId) {
     if (!topic || !scopeId) return
     delMapSet(topicScopes, toHex(topic), scopeId)
   }
 
-  function registerDiscoveryKey (discKey, scopeId) {
-    if (!discKey || !scopeId) return
-    addMapSet(coreScopes, toHex(discKey), scopeId)
+  function registerDiscoveryKey(discKey, rawScopeId) {
+    if (!discKey || !rawScopeId) return
+    const discHex = toHex(discKey)
+    const scopeId = resolveScope(rawScopeId)
+    addMapSet(coreScopes, discHex, scopeId)
+    const seen = new Set(scopeCores.get(scopeId)?.get(discHex))
+    for (const byDisc of [...scopeCores.values()]) {
+      for (const core of byDisc.get(discHex) || []) {
+        if (!seen.has(core)) {
+          seen.add(core)
+          trackReadyCore(core, scopeId)
+        }
+      }
+    }
   }
 
-  function registerKey (keyHex, scopeId) {
+  function registerKey(keyHex, scopeId) {
     if (!str(keyHex, HEX64) || !scopeId) return
     const dk = hypercoreCrypto.discoveryKey(b4a.from(keyHex, 'hex'))
     registerDiscoveryKey(dk, scopeId)
   }
 
-  function attachCoreToConn (state, core) {
+  function attachCoreToConn(state, core) {
     if (state.closed || state.conn.destroyed || core.closed || core.closing || !core.opened) return
     core.replicate(state.stream)
   }
 
-  function trackReadyCore (core, rawScopeId) {
-    if (ctx.life.closing || core.closed || core.closing || !core.opened || !core.discoveryKey) return
+  function trackReadyCore(core, rawScopeId) {
+    if (ctx.life.closing || core.closed || core.closing || !core.opened || !core.discoveryKey)
+      return
     const scopeId = resolveScope(rawScopeId)
     const discHex = toHex(core.discoveryKey)
     addMapSet(coreScopes, discHex, scopeId)
     let byDisc = scopeCores.get(scopeId)
-    if (!byDisc) { byDisc = new Map(); scopeCores.set(scopeId, byDisc) }
+    if (!byDisc) {
+      byDisc = new Map()
+      scopeCores.set(scopeId, byDisc)
+    }
     let sessions = byDisc.get(discHex)
-    if (!sessions) { sessions = new Set(); byDisc.set(discHex, sessions) }
+    if (!sessions) {
+      sessions = new Set()
+      byDisc.set(discHex, sessions)
+    }
     const added = !sessions.has(core)
     if (added) {
       sessions.add(core)
@@ -98,7 +108,7 @@ export function createReplication (ctx) {
     }
   }
 
-  function registerBlobCore (core, keyHex) {
+  function registerBlobCore(core, keyHex) {
     if (!core || !str(keyHex, HEX64)) return core
     const discHex = toHex(hypercoreCrypto.discoveryKey(b4a.from(keyHex, 'hex')))
     const scopes = new Set([`watch:${keyHex}`])
@@ -108,38 +118,15 @@ export function createReplication (ctx) {
     return core
   }
 
-  function renameScope (oldId, newId) {
-    if (!oldId || !newId || oldId === newId) return
-    scopeAliases.set(oldId, newId)
-    for (const set of topicScopes.values()) {
-      if (set.delete(oldId)) set.add(newId)
-    }
-    const oldCores = scopeCores.get(oldId)
-    if (oldCores) {
-      scopeCores.delete(oldId)
-      let dest = scopeCores.get(newId)
-      if (!dest) { dest = new Map(); scopeCores.set(newId, dest) }
-      for (const [dHex, sessions] of oldCores) {
-        let ds = dest.get(dHex)
-        if (!ds) { ds = new Set(); dest.set(dHex, ds) }
-        for (const c of sessions) ds.add(c)
-      }
-    }
-    for (const set of coreScopes.values()) {
-      if (set.delete(oldId)) set.add(newId)
-    }
-    const w = scopeWakeups.get(oldId)
-    if (w) {
-      scopeWakeups.delete(oldId)
-      scopeWakeups.set(newId, w)
-    }
-    for (const state of conns.values()) {
-      if (state.scopes.delete(oldId)) state.scopes.add(newId)
-      if (state.wakeupScopes.delete(oldId)) state.wakeupScopes.add(newId)
-    }
+  function renameScope(oldId, newId) {
+    renameScopeState(
+      { scopeAliases, topicScopes, scopeCores, coreScopes, scopeWakeups, conns },
+      oldId,
+      newId
+    )
   }
 
-  function markStrictIfUnscoped (conn, scopeId) {
+  function markStrictIfUnscoped(conn, scopeId) {
     const state = conns.get(conn)
     if (!state || state.closed) return
     if (state.scopes.size === 0) {
@@ -148,48 +135,31 @@ export function createReplication (ctx) {
     }
   }
 
-  function registerCore (core, scopeId) {
+  function registerCore(core, scopeId) {
     if (!core || !scopeId) return core
     if (core.opened && core.discoveryKey) {
       trackReadyCore(core, scopeId)
     } else {
-      core.ready().then(() => trackReadyCore(core, scopeId), () => {})
+      core.ready().then(
+        () => trackReadyCore(core, scopeId),
+        () => {}
+      )
     }
     return core
   }
 
   // Wraps a Corestore namespace so every Hypercore opened by Autobee (bootstrap, local, system, view,
   // remote writers, fast-forward landings) is automatically registered under `scopeId`.
-  function scopeStore (storeSession, scopeId) {
-    const wrap = {
-      get ns () { return storeSession.ns },
-      get storage () { return storeSession.storage },
-      get primaryKey () { return storeSession.primaryKey },
-      get readOnly () { return storeSession.readOnly },
-      get manifestVersion () { return storeSession.manifestVersion },
-      ready: () => storeSession.ready(),
-      close: () => storeSession.close(),
-      findingPeers: () => storeSession.findingPeers(),
-      createKeyPair: (name, ns) => storeSession.createKeyPair(name, ns),
-      getAuth: dk => storeSession.getAuth(dk),
-      list: ns => storeSession.list(ns),
-      purge: (keys, opts) => storeSession.purge(keys, opts),
-      watch: fn => storeSession.watch(fn),
-      unwatch: fn => storeSession.unwatch(fn),
-      notifyGroup: topic => storeSession.notifyGroup(topic),
-      session: opts => scopeStore(storeSession.session(opts), scopeId),
-      namespace: (name, opts) => scopeStore(storeSession.namespace(name, opts), scopeId),
-      get: opts => registerCore(storeSession.get(opts), scopeId)
-    }
-    return wrap
+  function scopeStore(storeSession, scopeId) {
+    return createScopeStore(storeSession, scopeId, registerCore)
   }
 
-  function installWakeupRouter (state) {
+  function installWakeupRouter(state) {
     if (state.closed || state.conn.destroyed) return
-    state.muxer.pair({ protocol: 'wakeup' }, id => onIncomingWakeup(state, id))
+    state.muxer.pair({ protocol: 'wakeup' }, (id) => onIncomingWakeup(state, id))
   }
 
-  function attachWakeupScope (state, scopeId) {
+  function attachWakeupScope(state, scopeId) {
     if (state.closed || state.conn.destroyed || state.wakeupScopes.has(scopeId)) return
     const wakeup = scopeWakeups.get(scopeId)
     if (!wakeup) return
@@ -203,7 +173,7 @@ export function createReplication (ctx) {
     else state.conn.once('open', wire)
   }
 
-  function wakeupFor (scopeId) {
+  function wakeupFor(scopeId) {
     let w = scopeWakeups.get(scopeId)
     if (w) return w
     w = new ProtomuxWakeup()
@@ -214,12 +184,12 @@ export function createReplication (ctx) {
     return w
   }
 
-  function getWakeupSessions (scopeId, key, opts) {
+  function getWakeupSessions(scopeId, key, opts) {
     const w = scopeWakeups.get(scopeId)
     return w ? w.getSessions(key, opts) : []
   }
 
-  function destroyWakeup (scopeId) {
+  function destroyWakeup(scopeId) {
     const resolved = resolveScope(scopeId)
     const w = scopeWakeups.get(resolved)
     if (!w) return
@@ -228,7 +198,7 @@ export function createReplication (ctx) {
     w.destroy()
   }
 
-  function grantScope (state, rawScopeId) {
+  function grantScope(state, rawScopeId) {
     const scopeId = resolveScope(rawScopeId)
     if (!state || state.closed || state.conn.destroyed || !scopeId) return
     if (state.scopes.has(scopeId)) {
@@ -249,7 +219,7 @@ export function createReplication (ctx) {
     }
   }
 
-  function admitDirectTopicScopes (state, discHex, allowChannel) {
+  function admitDirectTopicScopes(state, discHex, allowChannel) {
     const directTopicScopes = topicScopes.get(discHex)
     if (!directTopicScopes || directTopicScopes.size === 0) return false
     let admitted = false
@@ -265,7 +235,7 @@ export function createReplication (ctx) {
     return admitted
   }
 
-  function onIncomingWakeup (state, id) {
+  function onIncomingWakeup(state, id) {
     if (state.closed || state.conn.destroyed || !id) return
     const scopes = topicScopes.get(toHex(id))
     if (!scopes || scopes.size === 0) {
@@ -283,7 +253,8 @@ export function createReplication (ctx) {
       if (isStrictScope(scopeId) && !isMeta) continue
       // Proving knowledge of a channel's or metadata channel's own 256-bit discoveryKey/topic
       // upgrades a strict connection for THAT scope alone (keeping `state.strict = true`).
-      if (state.strict && !state.scopes.has(scopeId) && !scopeId.startsWith('channel:') && !isMeta) continue
+      if (state.strict && !state.scopes.has(scopeId) && !scopeId.startsWith('channel:') && !isMeta)
+        continue
       if (isMeta && !hasNonStrictScope(state)) state.strict = true
       if (state.scopes.has(scopeId) && state.wakeupScopes.has(scopeId)) {
         // Re-pair if ProtomuxWakeup GC'd an idle peer channel while the connection stayed alive.
@@ -298,7 +269,7 @@ export function createReplication (ctx) {
     }
   }
 
-  function findLiveCore (discHex) {
+  function findLiveCore(discHex) {
     const scopes = coreScopes.get(discHex)
     if (scopes) {
       for (const scopeId of scopes) {
@@ -312,7 +283,7 @@ export function createReplication (ctx) {
     return null
   }
 
-  function isDiscAuthorized (state, discHex) {
+  function isDiscAuthorized(state, discHex) {
     if (state.allowedDisc.has(discHex)) return true
     const scopes = coreScopes.get(discHex)
     if (scopes) {
@@ -336,7 +307,7 @@ export function createReplication (ctx) {
     return !state.strict && state.scopes.size === 0
   }
 
-  async function openWeakCore (store, state, discoveryKey) {
+  async function openWeakCore(store, state, discoveryKey) {
     const core = store.get({ discoveryKey, active: false, weak: true })
     try {
       await core.ready()
@@ -353,7 +324,7 @@ export function createReplication (ctx) {
     core.once('close', () => state.weakCores.delete(core))
   }
 
-  async function onDiscoveryKey (state, discoveryKey) {
+  async function onDiscoveryKey(state, discoveryKey) {
     if (ctx.life.closing || state.closed || state.conn.destroyed) return
     const discHex = toHex(discoveryKey)
     if (isDiscAuthorized(state, discHex)) {
@@ -370,7 +341,7 @@ export function createReplication (ctx) {
     }
   }
 
-  function scopesFromTopics (topics) {
+  function scopesFromTopics(topics) {
     const out = new Set()
     if (!Array.isArray(topics)) return out
     for (const t of topics) {
@@ -381,7 +352,7 @@ export function createReplication (ctx) {
     return out
   }
 
-  function attach (conn, peerInfo = null) {
+  function attach(conn, peerInfo = null) {
     const existing = conns.get(conn)
     if (existing) {
       const extra = scopesFromTopics(peerInfo?.topics)
@@ -404,7 +375,7 @@ export function createReplication (ctx) {
       closed: false
     }
     state.stream = Hypercore.createProtocolStream(conn, {
-      ondiscoverykey: dk => {
+      ondiscoverykey: (dk) => {
         onDiscoveryKey(state, dk).catch(() => {})
       }
     })
@@ -432,13 +403,13 @@ export function createReplication (ctx) {
   // Attaches an isolated secondary Corestore (e.g. authenticated Account Sync) onto an existing
   // peer connection without letting `secondaryStore.replicate(conn)` or `secondaryWakeup.addStream`
   // clobber the main Corestore's `hypercore/alpha` discoveryKey or `wakeup` Protomux routers.
-  function attachSecondaryStore (conn, secondaryStore, secondaryWakeup = null) {
+  function attachSecondaryStore(conn, secondaryStore, secondaryWakeup = null) {
     const state = conns.get(conn)
     if (!state || state.closed || conn.destroyed || !secondaryStore) return null
     state.secondaryStores.add(secondaryStore)
     const stream = secondaryStore.replicate(conn)
     Hypercore.createProtocolStream(conn, {
-      ondiscoverykey: dk => {
+      ondiscoverykey: (dk) => {
         onDiscoveryKey(state, dk).catch(() => {})
       }
     })
@@ -450,14 +421,14 @@ export function createReplication (ctx) {
     return stream
   }
 
-  function detachSecondaryStore (secondaryStore, secondaryWakeup = null) {
+  function detachSecondaryStore(secondaryStore, secondaryWakeup = null) {
     for (const state of conns.values()) {
       if (secondaryStore) state.secondaryStores.delete(secondaryStore)
       if (secondaryWakeup) state.secondaryWakeups.delete(secondaryWakeup)
     }
   }
 
-  function grantTopicsOnConn (conn, topics) {
+  function grantTopicsOnConn(conn, topics) {
     const state = conns.get(conn)
     if (!state || state.closed) return
     // Topics here come from local Swarm/LAN discovery (never untrusted remote probes), so when a peer
@@ -475,19 +446,20 @@ export function createReplication (ctx) {
   }
 
   // Grants a single blob core on a specific connection (e.g. a public global-search hit returned on a strict `search` conn).
-  function allowCoreOnConn (conn, keyOrDisc) {
+  function allowCoreOnConn(conn, keyOrDisc) {
     const state = conns.get(conn)
     if (!state || state.closed || !keyOrDisc) return
-    const dk = typeof keyOrDisc === 'string' && HEX64.test(keyOrDisc)
-      ? hypercoreCrypto.discoveryKey(b4a.from(keyOrDisc, 'hex'))
-      : keyOrDisc
+    const dk =
+      typeof keyOrDisc === 'string' && HEX64.test(keyOrDisc)
+        ? hypercoreCrypto.discoveryKey(b4a.from(keyOrDisc, 'hex'))
+        : keyOrDisc
     const discHex = toHex(dk)
     state.allowedDisc.add(discHex)
     const live = findLiveCore(discHex)
     if (live) attachCoreToConn(state, live)
   }
 
-  function grantScopeOnPeerTopics (conn, peerInfo) {
+  function grantScopeOnPeerTopics(conn, peerInfo) {
     grantTopicsOnConn(conn, peerInfo?.topics)
   }
 
@@ -495,29 +467,44 @@ export function createReplication (ctx) {
   // direct `joinPeer` links) replicate only on unscoped, non-strict direct connections — never onto channel,
   // search, or metadata connections.
   const adHocCores = new Map() // discHex -> Hypercore
-  function onStoreWatch (raw) {
+  function onStoreWatch(raw) {
     if (ctx.life.closing || !raw?.discoveryKey) return
     const discHex = toHex(raw.discoveryKey)
     if (coreScopes.has(discHex)) return
     queueMicrotask(() => {
       if (ctx.life.closing || coreScopes.has(discHex) || adHocCores.has(discHex)) return
-      const direct = [...conns.values()].filter(s => !s.closed && !s.strict && s.scopes.size === 0)
+      const direct = [...conns.values()].filter(
+        (s) => !s.closed && !s.strict && s.scopes.size === 0
+      )
       if (direct.length === 0) return
-      const openOpts = raw.key ? { key: raw.key, active: false, weak: true } : { discoveryKey: raw.discoveryKey, active: false, weak: true }
+      const openOpts = raw.key
+        ? { key: raw.key, active: false, weak: true }
+        : { discoveryKey: raw.discoveryKey, active: false, weak: true }
       const sess = ctx.storage.store.get(openOpts)
       adHocCores.set(discHex, sess)
-      sess.once('close', () => { if (adHocCores.get(discHex) === sess) adHocCores.delete(discHex) })
-      sess.ready().then(() => {
-        if (ctx.life.closing || sess.closed || coreScopes.has(discHex)) { sess.close().catch(() => {}); return }
-        for (const state of conns.values()) {
-          if (!state.closed && !state.strict && state.scopes.size === 0) attachCoreToConn(state, sess)
+      sess.once('close', () => {
+        if (adHocCores.get(discHex) === sess) adHocCores.delete(discHex)
+      })
+      sess.ready().then(
+        () => {
+          if (ctx.life.closing || sess.closed || coreScopes.has(discHex)) {
+            sess.close().catch(() => {})
+            return
+          }
+          for (const state of conns.values()) {
+            if (!state.closed && !state.strict && state.scopes.size === 0)
+              attachCoreToConn(state, sess)
+          }
+        },
+        () => {
+          sess.close().catch(() => {})
         }
-      }, () => { sess.close().catch(() => {}) })
+      )
     })
   }
   ctx.storage.store.watch(onStoreWatch)
 
-  function destroy () {
+  function destroy() {
     ctx.storage.store.unwatch(onStoreWatch)
     for (const c of adHocCores.values()) c.close().catch(() => {})
     adHocCores.clear()
@@ -551,9 +538,11 @@ export function createReplication (ctx) {
     grantTopicsOnConn,
     grantScopeOnPeerTopics,
     allowCoreOnConn,
-    isSearchOnlyConn: conn => {
+    isSearchOnlyConn: (conn) => {
       const s = conns.get(conn)
-      return Boolean(s && s.strict && s.scopes.size > 0 && [...s.scopes].every(id => STRICT_SCOPES.has(id)))
+      return Boolean(
+        s && s.strict && s.scopes.size > 0 && [...s.scopes].every((id) => STRICT_SCOPES.has(id))
+      )
     },
     destroy
   }

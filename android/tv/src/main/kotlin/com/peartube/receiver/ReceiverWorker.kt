@@ -32,12 +32,15 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -172,8 +175,8 @@ class ReceiverWorkletSession(
     private val _events = MutableSharedFlow<ReceiverEvent>(extraBufferCapacity = 64)
     val events: SharedFlow<ReceiverEvent> = _events.asSharedFlow()
 
-    private val _commands = MutableSharedFlow<TvCommand>(replay = 1, extraBufferCapacity = 32)
-    val commands: SharedFlow<TvCommand> = _commands.asSharedFlow()
+    private val _commands = Channel<TvCommand>(Channel.UNLIMITED)
+    val commands: Flow<TvCommand> = _commands.receiveAsFlow()
 
     @Volatile var isStreaming: Boolean = false
     @Volatile var activityResumed: Boolean = false
@@ -730,7 +733,7 @@ class ReceiverWorkletSession(
                     if (cmd.action == "load" && !activityResumed) {
                         onCommandWake?.invoke(cmd)
                     }
-                    _commands.tryEmit(cmd)
+                    _commands.trySend(cmd)
                     _events.tryEmit(ReceiverEvent.Command(cmd))
                 }
             }
@@ -763,7 +766,7 @@ class ReceiverWorker(private val appContext: Context) {
     val apiUrl: StateFlow<String?> get() = session.apiUrl
     val error: StateFlow<String?> get() = session.error
     val events: SharedFlow<ReceiverEvent> get() = session.events
-    val commands: SharedFlow<TvCommand> get() = session.commands
+    val commands: Flow<TvCommand> get() = session.commands
 
     var isStreaming: Boolean
         get() = session.isStreaming

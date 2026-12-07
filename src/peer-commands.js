@@ -15,6 +15,7 @@ import {
   titleArt,
   updateMetaSources
 } from './meta-http.js'
+import { isStoryboardSheetToken } from './discover-storyboard.js'
 
 function requireFeature(obj, label) {
   if (!obj) throw new Error(`${label} unavailable on this peer`)
@@ -165,6 +166,8 @@ function buildHandlers(getState, { ensureHttpBridge = null, notify = null } = {}
     'discover.browse': async (params = {}) =>
       requireFeature(S().discover, 'Discover').browse(params),
     'discover.watch': async (params = {}) => {
+      // Storyboards are optional clearnet egress: refuse them while a privacy mode is on.
+      if (params?.storyboardOnly && isClearnetMetaBlocked(S())) return { storyboard: null }
       const res = await requireFeature(S().discover, 'Discover').watch(params)
       if (ensureHttpBridge && hasProxyStreamPath(res)) {
         const bridge = await ensureHttpBridge({ bindAll: false, needBlobServer: false })
@@ -385,6 +388,8 @@ export function createPeerCommands(getState, opts = {}) {
 
     if (kind === 'discover-thumb') {
       if (!st.discover?.thumb) return empty
+      // Checked per request, so a privacy mode turned on after the watch reply still holds.
+      if (isStoryboardSheetToken(id) && isClearnetMetaBlocked(st)) return empty
       const thumb = await st.discover.thumb(id)
       if (!thumb?.bytes) return empty
       return {

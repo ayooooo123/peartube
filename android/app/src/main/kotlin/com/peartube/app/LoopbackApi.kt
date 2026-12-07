@@ -1294,8 +1294,15 @@ fun resolveLoopbackThumbUrl(apiUrl: String?, rawPath: String): String? {
         return "$base$path"
     }
     if (path.startsWith("http://127.0.0.1:", ignoreCase = true) ||
-        path.startsWith("http://localhost:", ignoreCase = true)
+        path.startsWith("http://localhost:", ignoreCase = true) ||
+        path.startsWith("http://[::1]:", ignoreCase = true) ||
+        path.startsWith("http://peartube.ipc/", ignoreCase = true)
     ) {
+        val base = apiUrl?.trim()?.trimEnd('/')
+        if (!base.isNullOrEmpty() && path.startsWith("http://peartube.ipc/", ignoreCase = true)) {
+            val rest = path.substring("http://peartube.ipc".length)
+            return "$base$rest"
+        }
         return path
     }
     return null
@@ -1998,6 +2005,18 @@ class LoopbackApi(private val baseUrlProvider: () -> String?) {
             readTimeoutMs = 45_000,
         ).mapCatching { DiscoverWatchResult.from(it) }
     }
+
+    /**
+     * Chapter frames for a YouTube title, fetched after the watch reply so the player never waits for them.
+     * The relay answers `{storyboard: null}` while a privacy mode blocks clearnet metadata.
+     */
+    suspend fun discoverStoryboard(url: String): Result<VideoStoryboard?> =
+        requestJson(
+            method = "POST",
+            path = "/v1/discover/watch",
+            body = JSONObject().put("url", url.trim()).put("storyboardOnly", true),
+            readTimeoutMs = 20_000,
+        ).mapCatching { VideoStoryboard.from(it.optJSONObject("storyboard")) }
 
     suspend fun discoverChannel(
         url: String = "",

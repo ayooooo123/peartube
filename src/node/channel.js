@@ -193,17 +193,27 @@ export async function createChannel(ctx) {
     }
   }
 
+  const VIEW_READ_TIMEOUT_MS = 5_000
+  const isViewUnavailable = (err) =>
+    err?.code === 'REQUEST_TIMEOUT' || err?.code === 'BLOCK_NOT_AVAILABLE'
+
   // Reconciles secondary writer cores straight from the authoritative `writer/*` view prefix so `apply` stays pure.
   function syncWriterCores() {
     const run = async () => {
       if (ctx.life.closing || !channel) return
       const wanted = new Set()
-      for await (const n of channel.view.createReadStream({
-        gte: b4a.from('writer/'),
-        lt: b4a.from('writer/\xff')
-      })) {
-        const wHex = b4a.toString(n.key).slice(7)
-        if (HEX64.test(wHex) && wHex !== primaryKey) wanted.add(wHex)
+      try {
+        for await (const n of channel.view.createReadStream({
+          gte: b4a.from('writer/'),
+          lt: b4a.from('writer/\xff'),
+          timeout: VIEW_READ_TIMEOUT_MS
+        })) {
+          const wHex = b4a.toString(n.key).slice(7)
+          if (HEX64.test(wHex) && wHex !== primaryKey) wanted.add(wHex)
+        }
+      } catch (err) {
+        if (isViewUnavailable(err)) return
+        throw err
       }
       if (ctx.life.closing) return
       for (const [hex, c] of [...writerCores]) {
@@ -227,15 +237,22 @@ export async function createChannel(ctx) {
 
   async function ensureOwnerAndClaim() {
     if (isGuest || ctx.life.closing || !ctx.identity.idVault) return
-    if (
-      channel.writable &&
-      ctx.identity.foundedKey() === primaryKey &&
-      !(await channel.view.get(b4a.from('meta/owner')))
-    ) {
-      await channel.append(
-        b4a.from(JSON.stringify({ type: 'owner', owner: ctx.identity.idVault.ownerPublicKey }))
-      )
-      await channel.updated()
+    if (channel.writable && ctx.identity.foundedKey() === primaryKey) {
+      let existingOwner = null
+      try {
+        existingOwner = await channel.view.get(b4a.from('meta/owner'), {
+          timeout: VIEW_READ_TIMEOUT_MS
+        })
+      } catch (err) {
+        if (isViewUnavailable(err)) existingOwner = true
+        else throw err
+      }
+      if (!existingOwner) {
+        await channel.append(
+          b4a.from(JSON.stringify({ type: 'owner', owner: ctx.identity.idVault.ownerPublicKey }))
+        )
+        await channel.updated()
+      }
     }
     if (!channel.writable && ctx.identity.idVault.channelKey === primaryKey) {
       const writerHex = b4a.toString(channel.local.key, 'hex')
@@ -286,12 +303,21 @@ export async function createChannel(ctx) {
     // Replace, never merge: the primary is fully applied before every scan, so an announce that is
     // gone is really gone. Merging kept deleted titles alive for findEntry forever.
     ctx.sources.indexChannelRecords(primaryCache, entriesList, discoveredList)
+    if (entriesList.length > 0 || discoveredList.length > 0) {
+      channelHasEntries = true
+      ctx.sources.scheduleCatalogSave?.()
+    }
   }
 
   async function currentChannelEpoch() {
     await applied(channel)
-    const n = await channel.view.get(b4a.from('meta/epoch'))
-    return n ? Number(b4a.toString(n.value)) || 1 : 1
+    try {
+      const n = await channel.view.get(b4a.from('meta/epoch'), { timeout: VIEW_READ_TIMEOUT_MS })
+      return n ? Number(b4a.toString(n.value)) || 1 : 1
+    } catch (err) {
+      if (isViewUnavailable(err)) return 1
+      throw err
+    }
   }
 
   async function publishSource({ sourceKey, title }) {
@@ -338,18 +364,23 @@ export async function createChannel(ctx) {
     if (!usePrimaryChannel && !channelHasEntries) return []
     await applied(channel)
     const pfx = 'source/'
-    for await (const node of channel.view.createReadStream({
-      gte: b4a.from(pfx),
-      lt: b4a.from(`${pfx}\xff`)
-    })) {
-      const op = decodeOp(node.value)
-      if (op?.type === 'source' && !out.has(op.sourceKey)) {
-        out.set(op.sourceKey, {
-          key: op.sourceKey,
-          kind: 'channel',
-          title: cleanText(op.title, op.sourceKey.slice(0, 12))
-        })
+    try {
+      for await (const node of channel.view.createReadStream({
+        gte: b4a.from(pfx),
+        lt: b4a.from(`${pfx}\xff`),
+        timeout: VIEW_READ_TIMEOUT_MS
+      })) {
+        const op = decodeOp(node.value)
+        if (op?.type === 'source' && !out.has(op.sourceKey)) {
+          out.set(op.sourceKey, {
+            key: op.sourceKey,
+            kind: 'channel',
+            title: cleanText(op.title, op.sourceKey.slice(0, 12))
+          })
+        }
       }
+    } catch (err) {
+      if (!isViewUnavailable(err)) throw err
     }
     return [...out.values()]
   }

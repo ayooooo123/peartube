@@ -6,7 +6,13 @@ import b4a from 'b4a'
 import { page } from './ui.js'
 import { qrSvg } from './qr.js'
 import { mediaInfo, resolutionLabel } from './resolution.js'
-import { handleArtRequest, handleLegacyArtRequest, handleMetaApiRoute } from './meta-http.js'
+import {
+  handleArtRequest,
+  handleLegacyArtRequest,
+  handleMetaApiRoute,
+  isClearnetMetaBlocked
+} from './meta-http.js'
+import { isStoryboardSheetToken } from './discover-storyboard.js'
 import { RECEIVER_HTML, RECEIVER_JS } from './chromecast-receiver.js'
 import { MEDIA_FILE, ipv6Groups, mediaFormat, parseUri, safeEqual } from './protocol.js'
 
@@ -542,7 +548,10 @@ export function createApi(state) {
         return state.discover.browse(await body(req))
       }
       if (req.method === 'POST' && path === '/v1/discover/watch') {
-        return state.discover.watch(await body(req))
+        const payload = await body(req)
+        // Storyboards are optional clearnet egress: refuse them while a privacy mode is on.
+        if (payload?.storyboardOnly && isClearnetMetaBlocked(state)) return { storyboard: null }
+        return state.discover.watch(payload)
       }
       if (req.method === 'POST' && path === '/v1/discover/channel') {
         return state.discover.channel(await body(req))
@@ -1184,7 +1193,10 @@ export function createApi(state) {
       let thumb = null
       try {
         requireOwner(req)
-        thumb = await state.discover?.thumb(discoverThumbMatch[1])
+        const token = discoverThumbMatch[1]
+        // Checked per request, so a privacy mode turned on after the watch reply still holds.
+        const refused = isStoryboardSheetToken(token) && isClearnetMetaBlocked(state)
+        thumb = refused ? null : await state.discover?.thumb(token)
       } catch (err) {
         res.writeHead(err.status || 400, { ...CORP, 'content-type': 'application/json' })
         res.end(JSON.stringify({ error: err.message }))

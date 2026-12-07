@@ -29,8 +29,8 @@ use crate::api::VideoChapter;
 use crate::external_api::ExternalPlayContext;
 use crate::list::{format_bytes, label, origin};
 use crate::playback_continuity::{
-    NormalizedChapter, SkipPrompt, detect_skip_credits_or_next_prompt, detect_skip_intro_prompt,
-    normalize_chapters,
+    NormalizedChapter, SkipPrompt, chapter_gap_fractions, detect_skip_credits_or_next_prompt,
+    detect_skip_intro_prompt, normalize_chapters,
 };
 use crate::theme::{ACCENT, BG, BRAND, BRAND_HOVER, CARD, CARD_ELEVATED, DANGER, DIM, INK, LINE};
 use crate::video::VideoView;
@@ -1371,9 +1371,31 @@ impl PlayScreen {
                                     .on_click(cx.listener(|this, _, window, _| this.toggle_fullscreen_smooth(window))),
                             ),
                     )
-                    .child(div().h(px(20.)).flex().items_center().children(self.seek.as_ref().map(|(seek, _)| {
-                        Slider::new(seek).bg(rgb(BRAND)).text_color(white())
-                    }))),
+                    .child(
+                        div()
+                            .relative()
+                            .h(px(20.))
+                            .flex()
+                            .items_center()
+                            .children(self.seek.as_ref().map(|(seek, _)| Slider::new(seek).bg(rgb(BRAND)).text_color(white())))
+                            // Chapter gaps over the track; the slider keeps all pointer input.
+                            .children(
+                                chapter_gap_fractions(
+                                    &self.normalized_chapters(),
+                                    self.state.duration.map(|d| d.as_millis() as u64).unwrap_or(0),
+                                )
+                                .into_iter()
+                                .map(|frac| {
+                                    div()
+                                        .absolute()
+                                        .top(px(6.))
+                                        .left(relative(frac))
+                                        .w(px(3.))
+                                        .h(px(8.))
+                                        .bg(hsla(0., 0., 0., 0.9))
+                                }),
+                            ),
+                    ),
             )
     }
 

@@ -2012,7 +2012,7 @@ class TvFirstRunAccountActions(
                     runCatching { host.openChannelUri("peartube://channel/$key$querySuffix") }
                 }
                 for ((key, prog) in preLinkWatchSnapshot) {
-                    host.accountPut("watch:$key", prog.json().put("key", key))
+                    host.accountPut("watch:$key", prog.accountJson().put("key", key))
                 }
                 if (preLinkStandaloneItemCount > 0 || preLinkWasStandalone) {
                     host.migrateLocalLibrary()

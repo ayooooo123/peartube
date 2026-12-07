@@ -32,6 +32,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
@@ -1387,15 +1388,17 @@ fun TvFullBleedBackdrop(
     seed: Long,
     modifier: Modifier = Modifier,
     fallbackPosterUrl: String = "",
+    legacyCacheUrls: List<String> = emptyList(),
     bottomScrimAlpha: Float = 0.96f,
 ) {
+    val metaEpoch by com.peartube.app.ExternalDiscoveryApi.localMetaEpoch.collectAsState()
     Box(modifier = modifier.fillMaxSize().background(TvBg)) {
         Crossfade(
             targetState = Triple(backdropUrl, fallbackPosterUrl, seed),
             animationSpec = tween(durationMillis = 320),
             label = "tvBackdropFade",
         ) { (url, posterFallback, curSeed) ->
-            var loadedBackdrop by remember(url) {
+            var loadedBackdrop by remember(url, metaEpoch) {
                 mutableStateOf<androidx.compose.ui.graphics.ImageBitmap?>(
                     if (url.isNotBlank()) {
                         com.peartube.app.ExternalImageCache.get(url, TvImageCache.BACKDROP_MAX_W, TvImageCache.BACKDROP_MAX_H)
@@ -1404,7 +1407,7 @@ fun TvFullBleedBackdrop(
                     },
                 )
             }
-            var loadedFallback by remember(posterFallback) {
+            var loadedFallback by remember(posterFallback, metaEpoch) {
                 mutableStateOf<androidx.compose.ui.graphics.ImageBitmap?>(
                     if (posterFallback.isNotBlank()) {
                         com.peartube.app.ExternalImageCache.get(posterFallback, TvImageCache.POSTER_MAX_W, TvImageCache.POSTER_MAX_H)
@@ -1413,24 +1416,27 @@ fun TvFullBleedBackdrop(
                     },
                 )
             }
-            LaunchedEffect(url, posterFallback) {
-                loadedBackdrop = if (url.isNotBlank()) {
-                    com.peartube.app.ExternalImageCache.load(
-                        rawUrl = url,
-                        maxWidthPx = TvImageCache.BACKDROP_MAX_W,
-                        maxHeightPx = TvImageCache.BACKDROP_MAX_H,
-                        opaque = true,
-                    )
-                } else {
-                    null
-                }
-                if (loadedBackdrop == null && posterFallback.isNotBlank()) {
-                    loadedFallback = com.peartube.app.ExternalImageCache.load(
-                        rawUrl = posterFallback,
-                        maxWidthPx = TvImageCache.POSTER_MAX_W,
-                        maxHeightPx = TvImageCache.POSTER_MAX_H,
-                        opaque = true,
-                    )
+            LaunchedEffect(url, posterFallback, legacyCacheUrls, metaEpoch) {
+                TvImageCache.loadImageResolvingBridgeAttach(
+                    primaryUrl = url,
+                    fallbackUrl = posterFallback,
+                    legacyCacheUrls = legacyCacheUrls,
+                    maxWidthPx = TvImageCache.BACKDROP_MAX_W,
+                    maxHeightPx = TvImageCache.BACKDROP_MAX_H,
+                    opaque = true,
+                    loader = { u, legacy ->
+                        val isFallback = u == posterFallback && u != url
+                        com.peartube.app.ExternalImageCache.load(
+                            rawUrl = u,
+                            maxWidthPx = if (isFallback) TvImageCache.POSTER_MAX_W else TvImageCache.BACKDROP_MAX_W,
+                            maxHeightPx = if (isFallback) TvImageCache.POSTER_MAX_H else TvImageCache.BACKDROP_MAX_H,
+                            opaque = true,
+                            legacyCacheUrls = legacy,
+                        )
+                    },
+                ) { loaded ->
+                    loadedBackdrop = loaded
+                    if (loaded != null) loadedFallback = null
                 }
             }
             val bmp = loadedBackdrop ?: loadedFallback
@@ -1548,6 +1554,7 @@ data class TvStagePreview(
     val description: String = "",
     val backdropUrl: String = "",
     val fallbackPosterUrl: String = "",
+    val legacyCacheUrls: List<String> = emptyList(),
     val logoUrl: String = "",
     val seed: Long = 0L,
     val badge: String = "",

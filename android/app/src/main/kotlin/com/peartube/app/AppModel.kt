@@ -27,9 +27,12 @@ import com.peartube.shared.CatalogShelfSpec
 import com.peartube.shared.MediaOpenReq
 import com.peartube.shared.RecentWatchEntry
 import com.peartube.shared.RecentWatchStoreLogic
+import com.peartube.shared.SealedFurthest
+import com.peartube.shared.SealedFurthestStore
 import com.peartube.shared.SimilarTitlesLogic
 import com.peartube.shared.formatBytes
 import com.peartube.shared.isP2PMediaTarget
+import com.peartube.shared.isPlayableEntryTarget
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -654,7 +657,7 @@ internal object VideoQueueLogic {
     ): List<VideoQueueItem> {
         val playable = tile.items
             .map { it.entry }
-            .filter { !it.locked && it.streamUrl.isNotBlank() }
+            .filter { isPlayableEntryTarget(it.key, it.streamUrl, it.locked, it.sourceKind) }
             .distinctBy { it.key }
         val regular = playable.filter { (it.season ?: 1) > 0 }
         val pool = if ((startSeason == null || startSeason > 0) && regular.isNotEmpty()) regular else playable
@@ -686,7 +689,7 @@ internal object VideoQueueLogic {
     ): List<VideoQueueItem> {
         val localBySe = localTile?.items
             ?.map { it.entry }
-            ?.filter { !it.locked && it.streamUrl.isNotBlank() && it.season != null && it.episode != null }
+            ?.filter { isPlayableEntryTarget(it.key, it.streamUrl, it.locked, it.sourceKind) && it.season != null && it.episode != null }
             ?.associateBy { (it.season ?: -1) to (it.episode ?: -1) }
             .orEmpty()
         val regular = catalogEpisodes.filter { it.season > 0 }
@@ -746,9 +749,9 @@ internal object VideoQueueLogic {
         val nextCode = "S%02dE%02d".format(Locale.ROOT, season, nextEpNum)
         val localNext = localTile?.items
             ?.map { it.entry }
-            ?.firstOrNull { !it.locked && it.streamUrl.isNotBlank() && it.season == season && it.episode == nextEpNum }
+            ?.firstOrNull { isPlayableEntryTarget(it.key, it.streamUrl, it.locked, it.sourceKind) && it.season == season && it.episode == nextEpNum }
         if (cleanImdb.isEmpty() && localNext == null && cleanShow.isBlank()) return emptyList()
-        val curItem = if (currentEntry != null && currentEntry.local && !currentEntry.locked && currentEntry.streamUrl.isNotBlank()) {
+        val curItem = if (currentEntry != null && currentEntry.local && isPlayableEntryTarget(currentEntry.key, currentEntry.streamUrl, currentEntry.locked, currentEntry.sourceKind)) {
             VideoQueueItem.fromEntry(
                 entry = currentEntry,
                 showTitle = cleanShow,
@@ -998,6 +1001,7 @@ data class ActiveExternalPlayback(
     val qualityVariants: List<Pair<VideoQualityOption, Entry>> = emptyList(),
     val selectedQualityId: String = "",
     val discoverChapters: List<VideoChapter> = emptyList(),
+    val discoverStoryboard: VideoStoryboard? = null,
 ) {
     val isDiscoverVideo: Boolean
         get() = discoverUrl.isNotBlank()
@@ -1230,6 +1234,15 @@ class AppModel(private val app: Application) {
         loadOnboardingCompleted() || settings.value.hasSources || watchHistory.value.isNotEmpty() || vaultStatus.value.configured,
     )
     private val historyWrites = Channel<Map<String, WatchProgress>>(Channel.CONFLATED)
+
+    /**
+     * Furthest positions while a vault is set up, kept in the sealed file ([SealedFurthest]). The account carries
+     * the resume point only, so this is their one durable copy. All disk work for it runs on [furthestIo] in order.
+     */
+    private val sealedFurthestFile = AtomicFile(File(dataDir, SealedFurthest.FILE_NAME))
+    private val furthestStore = SealedFurthestStore(write = ::writeSealedFurthest)
+    private val furthestIo = Dispatchers.IO.limitedParallelism(1)
+    private val furthestWrites = Channel<Unit>(Channel.CONFLATED)
     private val accountSyncTriggers = Channel<Unit>(Channel.CONFLATED)
     private val lastWatchSyncAt = ConcurrentHashMap<String, Long>()
     private var lastMusicSyncAt = 0L
@@ -2292,16 +2305,57 @@ class AppModel(private val app: Application) {
         json.keys().asSequence().associateWith { WatchProgress.from(json.getJSONObject(it)) }
     }.getOrDefault(emptyMap())
 
+    private fun historyFurthest(history: Map<String, WatchProgress>): Map<String, Long> =
+        buildMap { for ((k, p) in history) if (p.furthestMs > 0L) put(k, p.furthestMs) }
+
+    /** The sealed furthest positions; an absent or unreadable file reads as empty. Call off the main thread. */
+    private fun readSealedFurthest(): Map<String, Long> = runCatching {
+        if (!sealedFurthestFile.baseFile.isFile) return@runCatching emptyMap()
+        SealedFurthest.open(sealedFurthestFile.readFully(), SealedFurthest.keystoreKey()) ?: emptyMap()
+    }.getOrDefault(emptyMap())
+
+    /** True once [map] is sealed on disk. Call off the main thread. */
+    private fun writeSealedFurthest(map: Map<String, Long>): Boolean {
+        var stream: java.io.FileOutputStream? = null
+        return try {
+            val bytes = SealedFurthest.seal(map, SealedFurthest.keystoreKey())
+            stream = sealedFurthestFile.startWrite()
+            stream.write(bytes)
+            sealedFurthestFile.finishWrite(stream)
+            true
+        } catch (_: Exception) {
+            stream?.let(sealedFurthestFile::failWrite)
+            false
+        }
+    }
+
+    /** After an unlock: raise the watched marks from the sealed file; the resume points stay as they are. */
+    private suspend fun loadVaultFurthest() {
+        val merged = withContext(furthestIo) {
+            if (!vaultStatus.value.configured || vaultStatus.value.locked) null else furthestStore.load(readSealedFurthest())
+        } ?: return
+        watchHistory.value = WatchProgress.withFurthest(watchHistory.value, merged)
+        furthestWrites.trySend(Unit)
+    }
+
+    /** Writes the pending watched marks now (playback close, vault lock), through the same serial writer. */
+    private suspend fun flushVaultFurthest() {
+        if (vaultStatus.value.configured) withContext(furthestIo) { furthestStore.flush() }
+    }
+
     fun recordWatchProgress(entry: Entry, positionMs: Long, durationMs: Long?, forceSync: Boolean = false) {
         if (positionMs <= 0) return
         val now = System.currentTimeMillis()
-        val progress = WatchProgress(entry.key, entry.id, positionMs, durationMs ?: 0L, now)
+        val progress = WatchProgress.next(watchHistory.value[entry.key], entry.key, entry.id, positionMs, durationMs ?: 0L, now)
         val locked = vaultStatus.value.locked
         val vaulted = vaultStatus.value.configured
         if (!locked) {
             watchHistory.value = watchHistory.value + (entry.key to progress)
             if (!vaulted) {
                 historyWrites.trySend(watchHistory.value)
+            } else {
+                furthestStore.raise(entry.key, progress.furthestMs)
+                if (forceSync) scope.launch { flushVaultFurthest() } else furthestWrites.trySend(Unit)
             }
             updateRecentWatchProgress(entry, positionMs, durationMs ?: 0L, forcePersist = forceSync)
         }
@@ -2349,10 +2403,7 @@ class AppModel(private val app: Application) {
             }
             liveMatch = findLiveCatalogEntry(entry)
         }
-        val canStreamViaIpc = liveMatch != null &&
-            ActiveEngineBridge.current()?.isBinaryRpc == true &&
-            isP2PMediaTarget(liveMatch.key, liveMatch.streamUrl, liveMatch.locked, liveMatch.sourceKind)
-        if (liveMatch != null && (liveMatch.streamUrl.isNotBlank() || canStreamViaIpc)) {
+        if (liveMatch != null && isPlayableEntryTarget(liveMatch.key, liveMatch.streamUrl, liveMatch.locked, liveMatch.sourceKind)) {
             if (!isSaved(liveMatch)) {
                 val target = liveMatch
                 scope.launch {
@@ -3666,13 +3717,21 @@ class AppModel(private val app: Application) {
 
     fun openExternalAlbum(browseId: String = "", title: String, artist: String = "", artUrl: String = "") {
         val cleanTitle = title.trim()
+        val cleanArtist = artist.trim()
         val cleanId = browseId.trim()
         if (cleanTitle.isEmpty() && cleanId.isEmpty()) return
+        // Prefer the user's downloaded local library album directly so locally saved albums
+        // always open instantaneously and never depend on clearnet/relay availability.
+        val localMatch = catalog.value.findAlbumByMeta(cleanTitle, cleanArtist)
+        if (localMatch != null && localMatch.saved > 0) {
+            pushScreen(Screen.AlbumDetail(localMatch.key))
+            return
+        }
         pushScreen(
             Screen.ExternalAlbumDetail(
                 browseId = cleanId,
                 title = cleanTitle,
-                artist = artist.trim(),
+                artist = cleanArtist,
                 artUrl = artUrl,
             ),
         )
@@ -5403,6 +5462,13 @@ class AppModel(private val app: Application) {
             }
         }
         scope.launch(Dispatchers.IO) {
+            // At most one timed sealed write per 5 s; a playback close or a vault lock flushes at once.
+            for (unit in furthestWrites) {
+                flushVaultFurthest()
+                delay(5_000L)
+            }
+        }
+        scope.launch(Dispatchers.IO) {
             for (history in historyWrites) {
                 if (vaultStatus.value.configured) continue
                 val json = JSONObject()
@@ -6733,6 +6799,8 @@ class AppModel(private val app: Application) {
         pendingVaultLock = false
         scope.launch {
             try {
+                // The pending watched marks reach the sealed file before the vault locks.
+                flushVaultFurthest()
                 updateVaultStatus(worker.vaultLock())
                 notice.value = "Vault locked"
                 refresh()
@@ -6781,6 +6849,8 @@ class AppModel(private val app: Application) {
         }
         promptedForCurrentLock = false
         if (next.configured && !next.locked) {
+            // After a lock, load again even if the queued lock has not run yet: both run on furthestIo in order.
+            if (prev.locked || !furthestStore.loaded) scope.launch { loadVaultFurthest() }
             if (hasLegacyPlaintextPersonalFiles()) {
                 scope.launch { migrateAndScrubPlaintextPersonalFiles() }
             }
@@ -6794,6 +6864,8 @@ class AppModel(private val app: Application) {
         // Clear personal browsing/history state from RAM while locked; keep active
         // MusicPlayerController, TransferService, and Cast sessions running cleanly.
         watchHistory.value = emptyMap()
+        // Every lock path, including the auto lock: write what is still pending, then forget the map.
+        scope.launch(furthestIo) { furthestStore.lock() }
         visitedShelves.value = emptyList()
         discoverCreators.value = emptyList()
         _recentWatches.value = emptyList()
@@ -6828,7 +6900,7 @@ class AppModel(private val app: Application) {
             watchHistory.value.forEach { (k, v) ->
                 val existing = mergedWatch[k]
                 if (existing == null || v.updatedAt >= existing.updatedAt) {
-                    mergedWatch[k] = v
+                    mergedWatch[k] = v.copy(furthestMs = maxOf(v.furthestMs, existing?.furthestMs ?: 0L))
                 }
             }
             val mergedShelves = LinkedHashMap<String, VisitedShelf>()
@@ -6865,9 +6937,18 @@ class AppModel(private val app: Application) {
             if (scrubbedInMemory != settings.value) {
                 settings.value = scrubbedInMemory
             }
+            // The furthest positions go into the sealed file first: the plaintext history file (their only copy, as
+            // the account carries resume points only) goes once they are sealed, else it stays for the next unlock.
+            val furthestSealed = withContext(furthestIo) {
+                if (!furthestStore.loaded) furthestStore.load(readSealedFurthest())
+                for ((k, ms) in historyFurthest(mergedWatch)) furthestStore.raise(k, ms)
+                furthestStore.flush()
+            }
             withContext(Dispatchers.IO) {
-                runCatching { historyFile.delete() }
-                runCatching { File(dataDir, "watch-history.json").delete() }
+                if (furthestSealed) {
+                    runCatching { historyFile.delete() }
+                    runCatching { File(dataDir, "watch-history.json").delete() }
+                }
                 runCatching { visitedShelvesFile.delete() }
                 runCatching { File(dataDir, "visited-shelves.json").delete() }
                 runCatching { recentWatchesFile.delete() }
@@ -7736,15 +7817,15 @@ class AppModel(private val app: Application) {
     }
 
     private suspend fun persistMetaSettings(updated: MetaSourcesState) {
-        val next = settings.value.copy(
-            metaSources = updated.sources.map { it.key }.filter { it.isNotBlank() },
-            p2pOnlyMetadata = updated.p2pOnlyMetadata,
-            seedFullMetadata = updated.seedFullMetadata,
+        val changed = applyAndConfigureMetaSourcesState(
+            settingsFlow = settings,
+            metaSourcesFlow = _metaSourcesState,
+            apiUrl = status.value?.apiUrl,
+            updated = updated,
         )
-        if (next != settings.value) {
-            settings.value = next
+        if (changed != null) {
             withContext(Dispatchers.IO) {
-                runCatching { saveSettingsToDisk(next) }
+                runCatching { saveSettingsToDisk(changed) }
             }
         }
     }
@@ -7755,13 +7836,12 @@ class AppModel(private val app: Application) {
             runCatching { loopbackApi.getMetaSources() }
                 .onSuccess { loaded ->
                     val prevP2p = _metaSourcesState.value.p2pOnlyMetadata
-                    _metaSourcesState.value = loaded
                     metaError.value = null
                     if (prevP2p != loaded.p2pOnlyMetadata) {
                         cinemaDiscoverCache.clear()
                         resetCatalogShelvesForPrivacy()
                     }
-                    syncLocalMetaConfig()
+                    persistMetaSettings(loaded)
                     if (!catalogShelvesBlockedByPrivacy()) {
                         refreshHomeCatalogShelves(force = false)
                         refreshBecauseYouWatchedShelves(force = false)
@@ -7785,13 +7865,11 @@ class AppModel(private val app: Application) {
         scope.launch {
             runCatching { loopbackApi.addMetaSource(clean, alias = alias, seedFull = seedFull) }
                 .onSuccess { updated ->
-                    _metaSourcesState.value = updated
                     persistMetaSettings(updated)
                     metaBusy.value = false
                     metaMessage.value = "Added P2P metadata source."
                     cinemaDiscoverCache.clear()
                     resetCatalogShelvesForPrivacy()
-                    syncLocalMetaConfig()
                     if (!catalogShelvesBlockedByPrivacy()) {
                         refreshHomeCatalogShelves(force = true)
                         refreshBecauseYouWatchedShelves(force = true)
@@ -7813,13 +7891,11 @@ class AppModel(private val app: Application) {
         scope.launch {
             runCatching { loopbackApi.removeMetaSource(clean) }
                 .onSuccess { updated ->
-                    _metaSourcesState.value = updated
                     persistMetaSettings(updated)
                     metaBusy.value = false
                     metaMessage.value = "Removed metadata source."
                     cinemaDiscoverCache.clear()
                     resetCatalogShelvesForPrivacy()
-                    syncLocalMetaConfig()
                     if (!catalogShelvesBlockedByPrivacy()) {
                         refreshHomeCatalogShelves(force = true)
                         refreshBecauseYouWatchedShelves(force = true)
@@ -7836,10 +7912,12 @@ class AppModel(private val app: Application) {
         metaBusy.value = true
         metaError.value = null
         metaMessage.value = null
+        if (on) {
+            ExternalImageCache.updateFailClosedPolicy(true)
+        }
         scope.launch {
             runCatching { loopbackApi.setMetaToggles(p2pOnlyMetadata = on) }
                 .onSuccess { updated ->
-                    _metaSourcesState.value = updated
                     persistMetaSettings(updated)
                     metaBusy.value = false
                     metaMessage.value = if (updated.p2pOnlyMetadata) {
@@ -7849,13 +7927,13 @@ class AppModel(private val app: Application) {
                     }
                     cinemaDiscoverCache.clear()
                     resetCatalogShelvesForPrivacy()
-                    syncLocalMetaConfig()
                     if (!catalogShelvesBlockedByPrivacy()) {
                         refreshHomeCatalogShelves(force = true)
                         refreshBecauseYouWatchedShelves(force = true)
                     }
                 }
                 .onFailure { err ->
+                    syncLocalMetaConfig()
                     metaBusy.value = false
                     metaError.value = err.message ?: "Could not update P2P-only metadata setting."
                 }
@@ -7869,7 +7947,6 @@ class AppModel(private val app: Application) {
         scope.launch {
             runCatching { loopbackApi.setMetaToggles(seedFullMetadata = on) }
                 .onSuccess { updated ->
-                    _metaSourcesState.value = updated
                     persistMetaSettings(updated)
                     metaBusy.value = false
                     metaMessage.value = if (updated.seedFullMetadata) {
@@ -7877,7 +7954,6 @@ class AppModel(private val app: Application) {
                     } else {
                         "Sparse on-demand metadata mode active."
                     }
-                    syncLocalMetaConfig()
                 }
                 .onFailure { err ->
                     metaBusy.value = false
@@ -8252,6 +8328,7 @@ class AppModel(private val app: Application) {
             qualityVariants = variants,
             selectedQualityId = activeQualityId,
             discoverChapters = watch.chapters,
+            discoverStoryboard = watch.storyboard,
         )
         return selectedEntry to session
     }
@@ -8290,6 +8367,20 @@ class AppModel(private val app: Application) {
             startPositionMs = startMs.takeIf { it > 0L },
             externalPlayback = session,
         )
+        if (watch.wantsStoryboardFollowUp) fetchStoryboardLater(watch.webpageUrl)
+    }
+
+    /** Asks the relay for chapter frames after playback has started, then adds them to the live session. */
+    private fun fetchStoryboardLater(url: String) {
+        scope.launch(Dispatchers.IO) {
+            val sb = loopbackApi.discoverStoryboard(url).getOrNull() ?: return@launch
+            withContext(Dispatchers.Main) {
+                val cur = activeExternalPlayback.value
+                if (cur != null && cur.discoverUrl == url && cur.discoverStoryboard == null) {
+                    activeExternalPlayback.value = cur.copy(discoverStoryboard = sb)
+                }
+            }
+        }
     }
 
     fun castExternalVideoStream(
@@ -9343,6 +9434,7 @@ class AppModel(private val app: Application) {
 
     private fun syncSettingsDiffToAccount(prev: Settings, next: Settings) {
         if (applyingRemoteSync) return
+        if (vaultStatus.value.configured && vaultStatus.value.locked) return
         val prevByKey = prev.sources.associateBy { it.key.lowercase(Locale.ROOT) }
         val nextByKey = next.sources.associateBy { it.key.lowercase(Locale.ROOT) }
         val now = System.currentTimeMillis()
@@ -9417,7 +9509,7 @@ class AppModel(private val app: Application) {
         }
         val watchObj = JSONObject().apply {
             for ((k, prog) in watchHistory.value) {
-                put(k, prog.json())
+                put(k, prog.accountJson())
             }
         }
         val ms = musicState.value
@@ -9551,7 +9643,15 @@ class AppModel(private val app: Application) {
         if (plan.put.isEmpty() && plan.remove.isEmpty()) return
         val current = watchHistory.value.toMutableMap()
         var changed = false
-        for (prog in plan.put) {
+        for (remoteProg in plan.put) {
+            // The account carries the resume point only; the local furthest position stays.
+            val prog = remoteProg.copy(
+                furthestMs = maxOf(
+                    remoteProg.furthestMs,
+                    current[remoteProg.entryKey]?.furthestMs ?: 0L,
+                    furthestStore.current()?.get(remoteProg.entryKey) ?: 0L,
+                ),
+            )
             if (current[prog.entryKey] != prog) {
                 current[prog.entryKey] = prog
                 changed = true
@@ -9679,8 +9779,9 @@ class AppModel(private val app: Application) {
             relayThrough = prefs.relayThrough,
             bootstrap = prefs.bootstrap,
         )
-        runCatching { saveSettingsToDisk(next) }
         settings.value = next
+        syncLocalMetaConfig()
+        runCatching { saveSettingsToDisk(next) }
         if (!vaultStatus.value.configured) {
             starts.trySend(next)
         } else if (!unlockVaultKey.isNullOrBlank()) {
@@ -10651,7 +10752,7 @@ class AppModel(private val app: Application) {
     ) {
         if (result.isPearTube) {
             val ptEntry = result.entry
-            if (ptEntry != null && ptEntry.streamUrl.isNotBlank()) {
+            if (ptEntry != null && isPlayableEntryTarget(ptEntry.key, ptEntry.streamUrl, ptEntry.locked, ptEntry.sourceKind)) {
                 activeExternalPlayback.value = null
                 playEntry(ptEntry, preserveQueue = preserveQueue)
                 return
@@ -11779,4 +11880,35 @@ class AppModel(private val app: Application) {
             }
         }
     }
+}
+
+/**
+ * Synchronously updates [metaSourcesFlow] and [settingsFlow] with [updated], then pushes the
+ * recomputed fail-closed policy to [ExternalDiscoveryApi] before any disk write suspends —
+ * ensuring disabling `p2pOnlyMetadata` never reads stale [Settings.p2pOnlyMetadata].
+ */
+internal fun applyAndConfigureMetaSourcesState(
+    settingsFlow: MutableStateFlow<Settings>,
+    metaSourcesFlow: MutableStateFlow<MetaSourcesState>,
+    apiUrl: String?,
+    updated: MetaSourcesState,
+): Settings? {
+    metaSourcesFlow.value = updated
+    val next = settingsFlow.value.copy(
+        metaSources = updated.sources.map { it.key }.filter { it.isNotBlank() },
+        p2pOnlyMetadata = updated.p2pOnlyMetadata,
+        seedFullMetadata = updated.seedFullMetadata,
+    )
+    val changed = if (next != settingsFlow.value) {
+        settingsFlow.value = next
+        next
+    } else {
+        null
+    }
+    val failClosed = next.privateRouting || next.p2pOnlyMetadata || updated.p2pOnlyMetadata
+    ExternalDiscoveryApi.configureLocalMeta(
+        apiBaseUrl = apiUrl?.takeIf { it.isNotBlank() },
+        failClosed = failClosed,
+    )
+    return changed
 }

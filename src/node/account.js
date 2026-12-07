@@ -54,6 +54,8 @@ export async function createAccountSync(ctx) {
     return next
   }
 
+  let flushScheduler = null
+
   function notifyChange() {
     lastSyncAt = Date.now()
     for (const fn of changeListeners) {
@@ -61,6 +63,9 @@ export async function createAccountSync(ctx) {
         fn()
         // ast-grep-ignore: js-no-empty-catch -- listener errors must not disrupt account sync
       } catch {}
+    }
+    if (flushScheduler && canFlush() && (ctx.identity.vaultStatus?.().pendingCount || 0) > 0) {
+      void flushScheduler()
     }
     ctx.update()
   }
@@ -203,12 +208,15 @@ export async function createAccountSync(ctx) {
     }
 
     const isExistingFounder = hasLocal && localHex === targetAccKey
+    // Connecting to a home relay or third-party content tracker does NOT mean joining another
+    // device's personal Account Autobee (which is keyed by idVault.accountKey).
+    const joiningOwnChannel = Boolean(ctx.opts.tracker && ctx.opts.tracker === idVault?.channelKey)
     const isNewFounder =
       !hasLocal &&
       !joinOpt &&
       !join &&
       !ctx.identity.isGuest() &&
-      !ctx.opts.tracker &&
+      !joiningOwnChannel &&
       (!founded || founded === idVault.channelKey)
     const useFounder = Boolean(!canBlind && idVault && (isExistingFounder || isNewFounder))
     accountBee = new Autobee(ns, useFounder ? null : b4a.from(targetAccKey, 'hex'), {
@@ -482,7 +490,8 @@ export async function createAccountSync(ctx) {
 
   const canFlush = () =>
     Boolean(
-      accountBee?.writable &&
+      accountBee &&
+      (accountBee.writable || authPeers.size > 0) &&
       !ctx.life.closing &&
       !ctx.life.suspended &&
       !ctx.identity.isVaultLocked() &&
@@ -490,6 +499,7 @@ export async function createAccountSync(ctx) {
     )
 
   const { scheduleFlush } = createAccountFlush(ctx, { canFlush, put, del })
+  flushScheduler = scheduleFlush
 
   ctx.identity.onVaultLock(() => {
     serial(() => closeUnlocked()).catch(() => {})

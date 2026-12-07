@@ -43,6 +43,38 @@ function toSnakeUpper(key) {
   return key.replace(/([a-z0-9])([A-Z])/g, '$1_$2').toUpperCase()
 }
 
+// Edge colors: a hex color, or a CSS rgba() string for the translucent edges.
+const EDGE_KEYS = ['divider', 'fieldEdge', 'artEdge', 'floatEdge', 'overVideoEdge']
+const STROKE_KEYS = ['hairline', 'focus', 'tvFocus']
+
+function parseColor(raw) {
+  const m = /^rgba\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*([\d.]+)\s*\)$/.exec(String(raw).trim())
+  if (!m) return { hex: hex6(raw), alpha: 1 }
+  const [r, g, b] = m.slice(1, 4).map(Number)
+  const alpha = Number(m[4])
+  if ([r, g, b].some((c) => c > 255) || !(alpha >= 0 && alpha <= 1)) {
+    throw new Error(`Expected rgba() with channels 0-255 and alpha 0-1, got: ${raw}`)
+  }
+  return { hex: [r, g, b].map((c) => c.toString(16).padStart(2, '0')).join('').toUpperCase(), alpha }
+}
+
+function ktArgb(raw) {
+  const { hex, alpha } = parseColor(raw)
+  const a = Math.round(alpha * 255)
+    .toString(16)
+    .padStart(2, '0')
+    .toUpperCase()
+  return alpha === 1 ? `Color(0xFF${hex})` : `Color(0x${a}${hex}) // ${raw}`
+}
+
+function upperFirst(key) {
+  return key[0].toUpperCase() + key.slice(1)
+}
+
+function rustF32(n) {
+  return Number.isInteger(n) ? `${n}.0` : `${n}`
+}
+
 function renderSwift(tokens, contract) {
   const d = tokens.color.dark
   const b = tokens.brand[tokens.brand.decision]
@@ -52,6 +84,16 @@ function renderSwift(tokens, contract) {
   const idLines = Object.entries(contract.testIds)
     .map(([k, v]) => `    static let ${k} = "${v}"`)
     .join('\n')
+  // Translucent edges emit a hex plus an opacity: Color(hex:alpha:) takes both.
+  const edgeLines = EDGE_KEYS.flatMap((k) => {
+    const { hex, alpha } = parseColor(d[k])
+    const out = [`    static let ${k}Hex: UInt32 = 0x${hex}`]
+    if (alpha !== 1) out.push(`    static let ${k}Alpha: Double = ${alpha}`)
+    return out
+  })
+  const strokeLines = STROKE_KEYS.map(
+    (k) => `    static let stroke${upperFirst(k)}: CGFloat = ${tokens.stroke[k]}`
+  )
 
   return [
     '// Generated from design/tokens.json and design/ui-contract.json.',
@@ -74,6 +116,7 @@ function renderSwift(tokens, contract) {
     `    static let okHex: UInt32 = ${swiftHex(d.ok)}`,
     `    static let warnHex: UInt32 = ${swiftHex(d.warn)}`,
     `    static let badHex: UInt32 = ${swiftHex(d.bad)}`,
+    ...edgeLines,
     '',
     `    static let sourceYoutubeHex: UInt32 = ${swiftHex(src.youtube)}`,
     `    static let sourceSoundCloudHex: UInt32 = ${swiftHex(src.soundcloud)}`,
@@ -87,6 +130,7 @@ function renderSwift(tokens, contract) {
     `    static let radiusPanel: CGFloat = ${r.panel}`,
     `    static let radiusHero: CGFloat = ${r.hero}`,
     `    static let heroBottomScrimCurve: [(CGFloat, Double)] = [${scrimStops}]`,
+    ...strokeLines,
     '}',
     '',
     'enum PTContractID {',
@@ -94,6 +138,14 @@ function renderSwift(tokens, contract) {
     '}',
     ''
   ].join('\n')
+}
+
+function ktEdgeLines(d, stroke, prefix, dividerName) {
+  return [
+    `val ${dividerName} = ${ktArgb(d.divider)}`,
+    ...EDGE_KEYS.filter((k) => k !== 'divider').map((k) => `val ${prefix}${upperFirst(k)} = ${ktArgb(d[k])}`),
+    ...STROKE_KEYS.map((k) => `val ${prefix}Stroke${upperFirst(k)} = ${stroke[k]}.dp`)
+  ]
 }
 
 function renderAndroidMobileBlock(tokens, contract) {
@@ -123,6 +175,7 @@ function renderAndroidMobileBlock(tokens, contract) {
     `val Accent = ${ktColor(d.ok)}`,
     `val Warn = ${ktColor(d.warn)}`,
     `val Danger = ${ktColor(d.bad)}`,
+    ...ktEdgeLines(d, tokens.stroke, '', 'ListDivider'),
     `val HeroPrimaryInk = ${ktColor(d.pearlInk)}`,
     `val SourceYoutube = ${ktColor(src.youtube)}`,
     `val SourceSoundCloud = ${ktColor(src.soundcloud)}`,
@@ -153,7 +206,8 @@ function renderAndroidTvBlock(tokens, contract) {
     BEGIN_MARK,
     `val TvBg = ${ktColor(d.bg)}`,
     `val TvSurface = ${ktColor(d.surface)}`,
-    `val TvCard = ${ktColor(d.surface)}`,
+    '// Cards sit on TvBg, so TvCard takes the raised tone and stays distinct from TvSurface.',
+    `val TvCard = ${ktColor(d.raised)}`,
     `val TvCardElevated = ${ktColor(d.raised)}`,
     `val TvLine = ${ktColor(d.line)}`,
     `val TvInk = ${ktColor(d.text)}`,
@@ -167,6 +221,7 @@ function renderAndroidTvBlock(tokens, contract) {
     `val TvAccent = ${ktColor(d.ok)}`,
     `val TvWarn = ${ktColor(d.warn)}`,
     `val TvDanger = ${ktColor(d.bad)}`,
+    ...ktEdgeLines(d, tokens.stroke, 'Tv', 'TvDivider'),
     `val TvSourceYoutube = ${ktColor(src.youtube)}`,
     `val TvSourceSoundCloud = ${ktColor(src.soundcloud)}`,
     `val TvSourceRumble = ${ktColor(src.rumble)}`,
@@ -190,6 +245,17 @@ function renderRust(tokens, contract) {
   const idLines = Object.entries(contract.testIds)
     .map(([k, v]) => `    pub const ${toSnakeUpper(k)}: &str = "${v}";`)
     .join('\n')
+  const edgeLines = EDGE_KEYS.flatMap((k) => {
+    const { hex, alpha } = parseColor(d[k])
+    const name = toSnakeUpper(k)
+    const out = ['#[allow(dead_code)]', `pub const ${name}: u32 = 0x${hex.toLowerCase()};`]
+    if (alpha !== 1) out.push('#[allow(dead_code)]', `pub const ${name}_ALPHA: f32 = ${alpha};`)
+    return out
+  })
+  const strokeLines = STROKE_KEYS.flatMap((k) => [
+    '#[allow(dead_code)]',
+    `pub const STROKE_${toSnakeUpper(k)}: f32 = ${rustF32(tokens.stroke[k])};`
+  ])
 
   return [
     '// Generated from design/tokens.json and design/ui-contract.json.',
@@ -211,6 +277,8 @@ function renderRust(tokens, contract) {
     `#[allow(dead_code)]`,
     `pub const WARN: u32 = ${rustHex(d.warn)};`,
     `pub const DANGER: u32 = ${rustHex(d.bad)};`,
+    ...edgeLines,
+    ...strokeLines,
     '',
     `#[allow(dead_code)]`,
     `pub const SOURCE_YOUTUBE: u32 = ${rustHex(src.youtube)};`,
@@ -279,7 +347,12 @@ function checkWebTokens(tokens, diffs) {
     '--on-brand': b.on,
     '--ok': d.ok,
     '--warn': d.warn,
-    '--bad': d.bad
+    '--bad': d.bad,
+    '--divider': d.divider,
+    '--field-edge': d.fieldEdge,
+    '--art-edge': d.artEdge,
+    '--float-edge': d.floatEdge,
+    '--over-video-edge': d.overVideoEdge
   }
   // The light blocks do not set --pearl or --pearl-ink, so light mode keeps the dark pearl and only :root checks it.
   const light = {
@@ -295,7 +368,14 @@ function checkWebTokens(tokens, diffs) {
     '--on-brand': b.light.on,
     '--ok': l.ok,
     '--warn': l.warn,
-    '--bad': l.bad
+    '--bad': l.bad,
+    '--divider': l.divider,
+    '--field-edge': l.fieldEdge,
+    '--art-edge': l.artEdge,
+    '--float-edge': l.floatEdge,
+    '--over-video-edge': l.overVideoEdge,
+    // elevation.card is a light-only token: a shadow does not show on the dark ground.
+    '--elevation-card': tokens.elevation.card
   }
   // An explicit light theme and a system light theme each have their own block; both must match the light tokens.
   const blocks = [
@@ -307,8 +387,27 @@ function checkWebTokens(tokens, diffs) {
       light
     ]
   ]
-  const fullHex = (hex) =>
-    (hex.length === 4 ? '#' + [...hex.slice(1)].map((c) => c + c).join('') : hex).toLowerCase()
+  const fullHex = (hex) => (/^#[0-9a-f]{3}$/i.test(hex) ? '#' + [...hex.slice(1)].map((c) => c + c).join('') : hex)
+  const asColor = (value) => {
+    try {
+      return parseColor(fullHex(value))
+    } catch {
+      return null
+    }
+  }
+  const squash = (value) =>
+    value
+      .trim()
+      .toLowerCase()
+      .replace(/\s*,\s*/g, ',')
+      .replace(/\s+/g, ' ')
+      .replace(/(^|[^\d])\.(\d)/g, (_, pre, digit) => `${pre}0.${digit}`)
+  // Colors compare by channel and alpha (#fff equals #ffffff, .5 equals 0.5); other values compare as text.
+  const sameValue = (got, want) => {
+    const [g, w] = [asColor(got), asColor(want)]
+    if (g && w) return g.hex === w.hex && g.alpha === w.alpha
+    return squash(got) === squash(want)
+  }
   for (const [name, blockRe, expected] of blocks) {
     // CSS uses the last declaration, so a variable declared twice, in one block or in two blocks with
     // this selector, is drift even when the first value matches.
@@ -322,7 +421,7 @@ function checkWebTokens(tokens, diffs) {
       const got = [...body.matchAll(declRe)].map((m) => m[1].trim())
       if (got.length > 1) {
         diffs.push(`${relPath} ${name} (${cssVar}: declared ${got.length} times)`)
-      } else if (got.length === 0 || fullHex(got[0]) !== want.toLowerCase()) {
+      } else if (got.length === 0 || !sameValue(got[0], want)) {
         diffs.push(`${relPath} ${name} (${cssVar}: expected ${want}, got ${got[0] ?? 'missing'})`)
       }
     }

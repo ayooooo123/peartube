@@ -1,8 +1,8 @@
 // Generated from design/tokens.json and design/ui-contract.json.
 // Do not edit by hand; run `node scripts/gen-tokens.mjs`.
 pub const BG: u32 = 0x06070a;
-pub const CARD: u32 = 0x0e1017;
-pub const CARD_ELEVATED: u32 = 0x161923;
+pub const CARD: u32 = 0x11141c;
+pub const CARD_ELEVATED: u32 = 0x1c2030;
 pub const LINE: u32 = 0x222634;
 pub const INK: u32 = 0xf4f5f7;
 pub const DIM: u32 = 0x959cb0;
@@ -17,6 +17,30 @@ pub const ACCENT: u32 = 0x45d08a;
 #[allow(dead_code)]
 pub const WARN: u32 = 0xe8b45c;
 pub const DANGER: u32 = 0xff7d7d;
+#[allow(dead_code)]
+pub const DIVIDER: u32 = 0x222634;
+#[allow(dead_code)]
+pub const DIVIDER_ALPHA: f32 = 0.5;
+#[allow(dead_code)]
+pub const FIELD_EDGE: u32 = 0x666c80;
+#[allow(dead_code)]
+pub const ART_EDGE: u32 = 0x8c91a0;
+#[allow(dead_code)]
+pub const ART_EDGE_ALPHA: f32 = 0.18;
+#[allow(dead_code)]
+pub const FLOAT_EDGE: u32 = 0xffffff;
+#[allow(dead_code)]
+pub const FLOAT_EDGE_ALPHA: f32 = 0.12;
+#[allow(dead_code)]
+pub const OVER_VIDEO_EDGE: u32 = 0xffffff;
+#[allow(dead_code)]
+pub const OVER_VIDEO_EDGE_ALPHA: f32 = 0.2;
+#[allow(dead_code)]
+pub const STROKE_HAIRLINE: f32 = 1.0;
+#[allow(dead_code)]
+pub const STROKE_FOCUS: f32 = 2.0;
+#[allow(dead_code)]
+pub const STROKE_TV_FOCUS: f32 = 4.0;
 
 #[allow(dead_code)]
 pub const SOURCE_YOUTUBE: u32 = 0xe05252;

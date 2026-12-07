@@ -1,0 +1,54 @@
+id: kt-no-line-border
+snapshots:
+  "Box(Modifier.background(CardBg).border(1.dp, Line, RoundedCornerShape(14.dp)))\n":
+    labels:
+    - source: Modifier.background(CardBg).border(1.dp, Line, RoundedCornerShape(14.dp))
+      style: primary
+      start: 4
+      end: 77
+    - source: (1.dp, Line, RoundedCornerShape(14.dp))
+      style: secondary
+      start: 38
+      end: 77
+  "Box(Modifier.border(1.dp, Color(0x24FFFFFF), CircleShape))\n":
+    labels:
+    - source: Modifier.border(1.dp, Color(0x24FFFFFF), CircleShape)
+      style: primary
+      start: 4
+      end: 57
+    - source: (1.dp, Color(0x24FFFFFF), CircleShape)
+      style: secondary
+      start: 19
+      end: 57
+  "Box(Modifier.border(1.dp, Color.White.copy(alpha = 0.12f), CircleShape))\n":
+    labels:
+    - source: Modifier.border(1.dp, Color.White.copy(alpha = 0.12f), CircleShape)
+      style: primary
+      start: 4
+      end: 71
+    - source: (1.dp, Color.White.copy(alpha = 0.12f), CircleShape)
+      style: secondary
+      start: 19
+      end: 71
+  "Box(Modifier.border(width = 1.dp, color = if (focused) TvBrandRing else TvLine, shape = shape))\n":
+    labels:
+    - source: >-
+        Modifier.border(width = 1.dp, color = if (focused) TvBrandRing else TvLine,
+        shape = shape)
+      style: primary
+      start: 4
+      end: 94
+    - source: (width = 1.dp, color = if (focused) TvBrandRing else TvLine, shape = shape)
+      style: secondary
+      start: 19
+      end: 94
+  "Surface(border = BorderStroke(1.dp, GlassBorder)) {}\n":
+    labels:
+    - source: BorderStroke(1.dp, GlassBorder)
+      style: primary
+      start: 17
+      end: 48
+    - source: (1.dp, GlassBorder)
+      style: secondary
+      start: 29
+      end: 48

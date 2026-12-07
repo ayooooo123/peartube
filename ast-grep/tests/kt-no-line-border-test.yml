@@ -1,0 +1,21 @@
+id: kt-no-line-border
+valid:
+  - |
+    Box(Modifier.background(CardElevated).border(1.dp, if (focused) BrandRing else Color.Transparent, shape))
+  - |
+    OutlinedTextField(value, onValueChange, modifier = Modifier.border(StrokeHairline, FieldEdge, shape))
+  - |
+    Box(Modifier.background(Line).border(2.dp, Brand, shape))
+  - |
+    Surface(border = BorderStroke(TvStrokeTvFocus, TvBrandRing)) {}
+invalid:
+  - |
+    Box(Modifier.background(CardBg).border(1.dp, Line, RoundedCornerShape(14.dp)))
+  - |
+    Box(Modifier.border(width = 1.dp, color = if (focused) TvBrandRing else TvLine, shape = shape))
+  - |
+    Surface(border = BorderStroke(1.dp, GlassBorder)) {}
+  - |
+    Box(Modifier.border(1.dp, Color.White.copy(alpha = 0.12f), CircleShape))
+  - |
+    Box(Modifier.border(1.dp, Color(0x24FFFFFF), CircleShape))

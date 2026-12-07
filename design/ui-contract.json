@@ -24,6 +24,11 @@
     "maxFloatingBottomPills": 2,
     "maxTopBarItems": 2
   },
+  "borders": {
+    "restingBorderAllowedFor": ["textInput", "artEdge", "selected", "error", "warn", "overVideo", "dropTarget", "floatingNoScrim", "denseListDivider"],
+    "cardsAndPanels": { "dark": "tone-only", "light": "tone-plus-elevation.card" },
+    "focusRing": { "tvWidth": "stroke.tvFocus", "noLayoutShift": true, "neverOutlineNoneWithoutReplacement": true }
+  },
   "media": {
     "artEndpoints": {
       "poster": "/v1/poster/{tt}",
@@ -32,7 +37,6 @@
       "p2pArt": "/v1/art/{hash}"
     },
     "invariants": {
-      "borderlessCards": true,
       "noCornerPlayOverlayOnPosters": true,
       "noRawFilenameInTitleHeader": true,
       "clearLogoFallbackToTypography": true,

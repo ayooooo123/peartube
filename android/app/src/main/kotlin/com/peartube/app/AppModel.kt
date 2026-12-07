@@ -2238,7 +2238,9 @@ class AppModel(private val app: Application) {
         val vid = activeVideo.value
         if (vid != null && videoMode.value != VideoDisplayMode.Closed) {
             val e = vid.entry
+            val ext = activeExternalPlayback.value
             val sub = buildList {
+                ext?.discoverCreatorName?.takeIf { it.isNotBlank() }?.let { add(it) }
                 if (e.isEpisode) add(e.episodeLabel)
                 e.year?.takeIf { it.isNotBlank() }?.let { add(it) }
             }.joinToString(" · ").ifBlank { "PearTube Video" }

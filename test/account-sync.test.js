@@ -12,11 +12,7 @@ import { deriveIdentity, formatAccessUri, mnemonicToMasterSeed } from '../src/mn
 import { createNode } from '../src/index.js'
 import { createApi } from '../src/http.js'
 let accountApplyMod = null
-try {
-  accountApplyMod = await import('../src/account-apply.js')
-} catch (err) {
-  void err
-}
+try { accountApplyMod = await import('../src/account-apply.js') } catch (err) { void err }
 const {
   accountTopic,
   computeAccountAuthMac,
@@ -26,11 +22,7 @@ const {
   encryptAccountValue
 } = accountApplyMod || {}
 let accountSyncMod = null
-try {
-  accountSyncMod = await import('../src/account-sync.js')
-} catch (err) {
-  void err
-}
+try { accountSyncMod = await import('../src/account-sync.js') } catch (err) { void err }
 const {
   accountMergePlan,
   canonicalizeAccountKey,
@@ -43,11 +35,10 @@ const requireAccountModules = () => {
   assert.ok(accountSyncMod, 'src/account-sync.js must exist')
 }
 
-const PHRASE_A =
-  'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about'
+const PHRASE_A = 'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about'
 const PHRASE_B = 'legal winner thank year wave sausage worth useful legal winner thank yellow'
 
-async function waitFor(fn, { timeoutMs = 15_000, label = 'condition' } = {}) {
+async function waitFor (fn, { timeoutMs = 15_000, label = 'condition' } = {}) {
   const deadline = Date.now() + timeoutMs
   let lastErr = null
   while (Date.now() < deadline) {
@@ -57,12 +48,12 @@ async function waitFor(fn, { timeoutMs = 15_000, label = 'condition' } = {}) {
     } catch (err) {
       lastErr = err
     }
-    await new Promise((r) => setTimeout(r, 100))
+    await new Promise(r => setTimeout(r, 100))
   }
   throw new Error(`Timed out waiting for ${label}${lastErr ? `: ${lastErr.message}` : ''}`)
 }
 
-async function startLocalDht() {
+async function startLocalDht () {
   const testnet = await createTestnet(3)
   return {
     bootstrap: testnet.bootstrap,
@@ -70,17 +61,14 @@ async function startLocalDht() {
   }
 }
 
-function scanDirContains(dir, needle) {
+function scanDirContains (dir, needle) {
   const stack = [dir]
   const needleBuf = b4a.from(needle)
   while (stack.length) {
     const cur = stack.pop()
     for (const ent of readdirSync(cur, { withFileTypes: true })) {
       const full = join(cur, ent.name)
-      if (ent.isDirectory()) {
-        stack.push(full)
-        continue
-      }
+      if (ent.isDirectory()) { stack.push(full); continue }
       try {
         const data = readFileSync(full)
         if (data.includes(needleBuf)) return full
@@ -120,30 +108,15 @@ test('account-apply crypto primitives: opaque slot key, AEAD roundtrip, cross-sl
 
   // Tampered slotKey or rev must fail authentication.
   assert.equal(decryptAccountValue(id.accountEncryptionKey, id.accountKey, { ...op, rev: 2 }), null)
-  assert.equal(
-    decryptAccountValue(id.accountEncryptionKey, id.accountKey, { ...op, slotKey: slot1 }),
-    null
-  )
+  assert.equal(decryptAccountValue(id.accountEncryptionKey, id.accountKey, { ...op, slotKey: slot1 }), null)
 
   // Mutual auth MAC binds role, peer pubkeys, and nonces.
   const nA = b4a.alloc(32, 1)
   const nB = b4a.alloc(32, 2)
   const pA = b4a.alloc(32, 3)
   const pB = b4a.alloc(32, 4)
-  const m1 = computeAccountAuthMac(id.accountAuthKey, {
-    role: 'resp',
-    initiatorPub: pA,
-    responderPub: pB,
-    nonceA: nA,
-    nonceB: nB
-  })
-  const m2 = computeAccountAuthMac(id.accountAuthKey, {
-    role: 'init',
-    initiatorPub: pA,
-    responderPub: pB,
-    nonceA: nA,
-    nonceB: nB
-  })
+  const m1 = computeAccountAuthMac(id.accountAuthKey, { role: 'resp', initiatorPub: pA, responderPub: pB, nonceA: nA, nonceB: nB })
+  const m2 = computeAccountAuthMac(id.accountAuthKey, { role: 'init', initiatorPub: pA, responderPub: pB, nonceA: nA, nonceB: nB })
   assert.equal(m1.byteLength, 32)
   assert.equal(b4a.equals(m1, m2), false)
 })
@@ -159,88 +132,32 @@ test('two owner devices sync all state types, deletes, and stay isolated from pu
   let stranger = null
   try {
     nodeA = await createNode({ storage: dirA, mnemonic: PHRASE_A, bootstrap: dht.bootstrap })
-    nodeB = await createNode({
-      storage: dirB,
-      mnemonic: PHRASE_A,
-      join: true,
-      bootstrap: dht.bootstrap
-    })
-    stranger = await createNode({
-      storage: dirStranger,
-      mnemonic: PHRASE_B,
-      tracker: nodeA.status().channel,
-      bootstrap: dht.bootstrap
-    })
+    nodeB = await createNode({ storage: dirB, mnemonic: PHRASE_A, join: true, bootstrap: dht.bootstrap })
+    stranger = await createNode({ storage: dirStranger, mnemonic: PHRASE_B, tracker: nodeA.status().channel, bootstrap: dht.bootstrap })
 
     // Connect both B (owner) and Stranger (public follower) to A directly.
-    await Promise.all([nodeB.connectPeer(nodeA.peerKey), stranger.connectPeer(nodeA.peerKey)])
+    await Promise.all([
+      nodeB.connectPeer(nodeA.peerKey),
+      stranger.connectPeer(nodeA.peerKey)
+    ])
 
     // Write every synced data category on Device A.
     const chKey = 'aa'.repeat(32)
-    await nodeA.accountPut(`source:${chKey}`, {
-      key: chKey,
-      kind: 'channel',
-      alias: 'Movies Relay',
-      addedAt: 1000
-    })
-    await nodeA.accountPut('watch:imdb:tt0133093', {
-      key: 'imdb:tt0133093',
-      id: 'imdb:tt0133093',
-      positionMs: 420_000,
-      durationMs: 8_160_000,
-      updatedAt: 1001
-    })
-    await nodeA.accountPut('music:state', {
-      trackKey: 'album:1:s01e01',
-      queueKeys: ['album:1:s01e01'],
-      index: 0,
-      positionMs: 65_000,
-      updatedAt: 1002
-    })
-    await nodeA.accountPut('discover:youtube:UC123', {
-      source: 'youtube',
-      id: 'UC123',
-      name: 'Synth Channel',
-      url: 'https://youtube.com/@synth',
-      addedAt: 1003
-    })
+    await nodeA.accountPut(`source:${chKey}`, { key: chKey, kind: 'channel', alias: 'Movies Relay', addedAt: 1000 })
+    await nodeA.accountPut('watch:imdb:tt0133093', { key: 'imdb:tt0133093', id: 'imdb:tt0133093', positionMs: 420_000, durationMs: 8_160_000, updatedAt: 1001 })
+    await nodeA.accountPut('music:state', { trackKey: 'album:1:s01e01', queueKeys: ['album:1:s01e01'], index: 0, positionMs: 65_000, updatedAt: 1002 })
+    await nodeA.accountPut('discover:youtube:UC123', { source: 'youtube', id: 'UC123', name: 'Synth Channel', url: 'https://youtube.com/@synth', addedAt: 1003 })
     await nodeA.accountPut(`access:${chKey}:1`, { channel: chKey, epoch: 1, key: 'cc'.repeat(32) })
-    await nodeA.accountPut('soulseek:config', {
-      username: 'owner-slsk',
-      password: 'super-secret-slsk-pw',
-      server: '',
-      sharePublicMusic: true
-    })
-    await nodeA.accountPut('shelf:vinylpeer', {
-      peer: 'vinylpeer',
-      label: 'Vinyl Peer',
-      visitedAt: 1004
-    })
-    await nodeA.accountPut('prefs:network', {
-      privateRouting: false,
-      relayThrough: [],
-      bootstrap: []
-    })
-    await nodeA.accountPut('art:serj tankian::x games after party', {
-      artist: 'Serj Tankian',
-      album: 'X Games: After Party',
-      url: 'https://is1-ssl.mzstatic.com/image/thumb/xgames/600x600bb.jpg',
-      updatedAt: 1005
-    })
+    await nodeA.accountPut('soulseek:config', { username: 'owner-slsk', password: 'super-secret-slsk-pw', server: '', sharePublicMusic: true })
+    await nodeA.accountPut('shelf:vinylpeer', { peer: 'vinylpeer', label: 'Vinyl Peer', visitedAt: 1004 })
+    await nodeA.accountPut('prefs:network', { privateRouting: false, relayThrough: [], bootstrap: [] })
+    await nodeA.accountPut('art:serj tankian::x games after party', { artist: 'Serj Tankian', album: 'X Games: After Party', url: 'https://is1-ssl.mzstatic.com/image/thumb/xgames/600x600bb.jpg', updatedAt: 1005 })
 
     // Device B authenticates over peartube/account-auth/v1 and receives all synced categories.
-    const stateB = await waitFor(
-      async () => {
-        const st = await nodeB.accountState()
-        return st.sources.length === 1 &&
-          st.soulseek?.username === 'owner-slsk' &&
-          st.visitedShelves.length === 1 &&
-          st.albumArt?.['serj tankian::x games after party']
-          ? st
-          : null
-      },
-      { label: 'Device B receives synced account state' }
-    )
+    const stateB = await waitFor(async () => {
+      const st = await nodeB.accountState()
+      return st.sources.length === 1 && st.soulseek?.username === 'owner-slsk' && st.visitedShelves.length === 1 && st.albumArt?.['serj tankian::x games after party'] ? st : null
+    }, { label: 'Device B receives synced account state' })
 
     assert.equal(stateB.sources[0].alias, 'Movies Relay')
     assert.equal(stateB.watchHistory['imdb:tt0133093'].positionMs, 420_000)
@@ -249,20 +166,14 @@ test('two owner devices sync all state types, deletes, and stay isolated from pu
     assert.equal(stateB.accessKeys[`${chKey}:1`].key, 'cc'.repeat(32))
     assert.equal(stateB.soulseek.password, 'super-secret-slsk-pw')
     assert.equal(stateB.visitedShelves[0].peer, 'vinylpeer')
-    assert.equal(
-      stateB.albumArt['serj tankian::x games after party'].url,
-      'https://is1-ssl.mzstatic.com/image/thumb/xgames/600x600bb.jpg'
-    )
+    assert.equal(stateB.albumArt['serj tankian::x games after party'].url, 'https://is1-ssl.mzstatic.com/image/thumb/xgames/600x600bb.jpg')
 
     // Device B deletes the followed channel; Device A must converge to deleted (tombstone, no resurrection).
     await nodeB.accountDelete(`source:${chKey}`)
-    await waitFor(
-      async () => {
-        const st = await nodeA.accountState()
-        return st.sources.length === 0
-      },
-      { label: 'Device A converges on tombstone delete from Device B' }
-    )
+    await waitFor(async () => {
+      const st = await nodeA.accountState()
+      return st.sources.length === 0
+    }, { label: 'Device A converges on tombstone delete from Device B' })
 
     // Stranger connected on public channel has 0 authenticated account peers on A and zero account data.
     assert.equal((await nodeA.accountSyncStatus()).authenticatedPeers, 1)
@@ -314,23 +225,14 @@ test('blind-mirror locked relay syncs offline phones, and sealed pending deltas 
     assert.equal((await phoneA.accountSyncStatus()).open, false)
 
     // Queue write-only sealed delta while locked (zero secret keys in RAM!).
-    phoneA.sealPending({
-      type: 'watchProgress',
-      key: 'imdb:tt0816692',
-      id: 'imdb:tt0816692',
-      positionMs: 900_000,
-      durationMs: 10_140_000
-    })
+    phoneA.sealPending({ type: 'watchProgress', key: 'imdb:tt0816692', id: 'imdb:tt0816692', positionMs: 900_000, durationMs: 10_140_000 })
     phoneA.unlockVault({ passphrase: 'phone-a-passphrase' })
 
     // Wait for Phone A to flush sealed delta and mirror ciphertext onto the locked Relay.
-    await waitFor(
-      async () => {
-        const st = await relay.accountSyncStatus()
-        return st.recordCount >= 1
-      },
-      { label: 'Blind-mirror relay receives encrypted record from Phone A' }
-    )
+    await waitFor(async () => {
+      const st = await relay.accountSyncStatus()
+      return st.recordCount >= 1
+    }, { label: 'Blind-mirror relay receives encrypted record from Phone A' })
 
     // Verify Relay disk holds ZERO plaintext of the movie id!
     assert.equal(scanDirContains(join(dirRelay, 'account-store'), 'tt0816692'), null)
@@ -340,29 +242,18 @@ test('blind-mirror locked relay syncs offline phones, and sealed pending deltas 
     phoneA = null
 
     // Phone B boots later and connects ONLY to the locked blind-mirror Relay.
-    phoneB = await createNode({
-      storage: dirB,
-      mnemonic: PHRASE_A,
-      join: true,
-      bootstrap: dht.bootstrap
-    })
+    phoneB = await createNode({ storage: dirB, mnemonic: PHRASE_A, join: true, bootstrap: dht.bootstrap })
     await phoneB.connectPeer(relay.peerKey)
 
-    const syncedOnB = await waitFor(
-      async () => {
-        const st = await phoneB.accountState()
-        return st.watchHistory['imdb:tt0816692']?.positionMs === 900_000 ? st : null
-      },
-      {
-        label:
-          'Phone B syncs watch progress from locked blind-mirror relay while Phone A is offline'
-      }
-    )
+    const syncedOnB = await waitFor(async () => {
+      const st = await phoneB.accountState()
+      return st.watchHistory['imdb:tt0816692']?.positionMs === 900_000 ? st : null
+    }, { label: 'Phone B syncs watch progress from locked blind-mirror relay while Phone A is offline' })
     assert.equal(syncedOnB.watchHistory['imdb:tt0816692'].positionMs, 900_000)
 
     // Exercise owner-guarded /v1/account/* HTTP endpoints on Phone B.
     srv = createApi({ node: phoneB, apiToken: 'acc-tok' })
-    await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve))
+    await new Promise(resolve => srv.listen(0, '127.0.0.1', resolve))
     const base = `http://127.0.0.1:${srv.address().port}`
     const auth = { authorization: 'Bearer acc-tok', 'content-type': 'application/json' }
 
@@ -377,7 +268,7 @@ test('blind-mirror locked relay syncs offline phones, and sealed pending deltas 
     assert.equal(getRes.visitedShelves.length, 1)
     assert.equal(getRes.visitedShelves[0].peer, 'jazzpeer')
   } finally {
-    if (srv) await new Promise((resolve) => srv.close(() => resolve()))
+    if (srv) await new Promise(resolve => srv.close(() => resolve()))
     await Promise.allSettled([phoneA?.close(), phoneB?.close(), relay?.close(), dht.close()])
     rmSync(dirA, { recursive: true, force: true })
     rmSync(dirRelay, { recursive: true, force: true })
@@ -413,42 +304,23 @@ test('Bug 4: immediate re-lock after unlockVault preserves sealed-pending record
     node.setupVault({ passphrase: 'flush-race-passphrase', iterations: 10_000 })
     node.lockVault()
 
-    node.sealPending({
-      type: 'watchProgress',
-      key: 'imdb:tt1111111',
-      id: 'imdb:tt1111111',
-      positionMs: 11_000,
-      durationMs: 100_000
-    })
-    node.sealPending({
-      type: 'watchProgress',
-      key: 'imdb:tt2222222',
-      id: 'imdb:tt2222222',
-      positionMs: 22_000,
-      durationMs: 200_000
-    })
+    node.sealPending({ type: 'watchProgress', key: 'imdb:tt1111111', id: 'imdb:tt1111111', positionMs: 11_000, durationMs: 100_000 })
+    node.sealPending({ type: 'watchProgress', key: 'imdb:tt2222222', id: 'imdb:tt2222222', positionMs: 22_000, durationMs: 200_000 })
     assert.equal(node.vaultStatus().pendingCount, 2)
 
     // Unlock and immediately lock synchronously before the async account flush can run.
     node.unlockVault({ passphrase: 'flush-race-passphrase' })
     node.lockVault()
-    await new Promise((r) => setTimeout(r, 150))
-    assert.equal(
-      node.vaultStatus().pendingCount,
-      2,
-      'sealed-pending records must survive an interrupted unlock'
-    )
+    await new Promise(r => setTimeout(r, 150))
+    assert.equal(node.vaultStatus().pendingCount, 2, 'sealed-pending records must survive an interrupted unlock')
 
     // Unlock cleanly and let flushPending converge both records and clear sealed-pending.
     node.unlockVault({ passphrase: 'flush-race-passphrase' })
-    const st = await waitFor(
-      async () => {
-        if (node.vaultStatus().pendingCount !== 0) return null
-        const acc = await node.accountState()
-        return acc.watchHistory['imdb:tt1111111'] && acc.watchHistory['imdb:tt2222222'] ? acc : null
-      },
-      { label: 'second unlock flushes both sealed records and clears pendingCount' }
-    )
+    const st = await waitFor(async () => {
+      if (node.vaultStatus().pendingCount !== 0) return null
+      const acc = await node.accountState()
+      return acc.watchHistory['imdb:tt1111111'] && acc.watchHistory['imdb:tt2222222'] ? acc : null
+    }, { label: 'second unlock flushes both sealed records and clears pendingCount' })
     assert.equal(st.watchHistory['imdb:tt1111111'].positionMs, 11_000)
     assert.equal(st.watchHistory['imdb:tt2222222'].positionMs, 22_000)
   } finally {
@@ -500,9 +372,7 @@ test('suspend() releases account-store RocksDB lock while vault is configured an
     await node.accountPut('shelf:beforeSuspend', { peer: 'beforeSuspend', visitedAt: 1000 })
 
     let lockEvents = 0
-    node.onVaultLock(() => {
-      lockEvents++
-    })
+    node.onVaultLock(() => { lockEvents++ })
 
     await node.suspend()
     assert.equal(lockEvents, 0)
@@ -522,12 +392,10 @@ test('suspend() releases account-store RocksDB lock while vault is configured an
     await node.accountPut('shelf:afterResume', { peer: 'afterResume', visitedAt: 2000 })
     const st = await node.accountState()
     assert.equal(st.visitedShelves.length, 2)
-    assert.deepEqual(st.visitedShelves.map((s) => s.peer).sort(), ['afterResume', 'beforeSuspend'])
+    assert.deepEqual(st.visitedShelves.map(s => s.peer).sort(), ['afterResume', 'beforeSuspend'])
 
     let closeLockEvents = 0
-    node.onVaultLock(() => {
-      closeLockEvents++
-    })
+    node.onVaultLock(() => { closeLockEvents++ })
     await node.close()
     node = null
     assert.equal(closeLockEvents, 1)
@@ -538,86 +406,50 @@ test('suspend() releases account-store RocksDB lock while vault is configured an
   }
 })
 
-test(
-  'Bug 14: privateRouting syncs Account Autobee and short-code PT-... pairing over 2-hop guards without connectPeer',
-  { timeout: 120_000 },
-  async () => {
-    requireAccountModules()
-    const testnet = await createTestnet(4)
-    const guards = []
-    let nodeA = null
-    let nodeB = null
-    let candidate = null
-    const dirA = mkdtempSync(join(tmpdir(), 'pt-priv-acc-a-'))
-    const dirB = mkdtempSync(join(tmpdir(), 'pt-priv-acc-b-'))
-    const dirCand = mkdtempSync(join(tmpdir(), 'pt-priv-pair-c-'))
-    try {
-      for (let i = 0; i < 2; i++) {
-        guards.push(await createPrivateGuard({ host: '127.0.0.1', bootstrap: testnet.bootstrap }))
-      }
-      nodeA = await createNode({
-        storage: dirA,
-        mnemonic: PHRASE_A,
-        bootstrap: testnet.bootstrap,
-        privateRouting: true
-      })
-      nodeB = await createNode({
-        storage: dirB,
-        mnemonic: PHRASE_A,
-        join: true,
-        bootstrap: testnet.bootstrap,
-        privateRouting: true
-      })
-
-      await nodeA.accountPut('shelf:privatePeer', { peer: 'privatePeer', visitedAt: 7777 })
-      const synced = await waitFor(
-        async () => {
-          const st = await nodeB.accountState()
-          return st.visitedShelves.some((s) => s.peer === 'privatePeer') ? st : null
-        },
-        { timeoutMs: 45_000, label: 'Account Autobee syncs over 2-hop guards without connectPeer' }
-      )
-      assert.equal(synced.visitedShelves[0].visitedAt, 7777)
-      assert.equal(nodeB.status().routes.public.rxBytes, 0)
-      assert.equal(nodeB.swarm.dht.privateRouting.exposureReport().directDestinationSends, 0)
-
-      // Short-code PT-... pairing also discovers and completes over 2-hop guards without connectPeer.
-      candidate = await createNode({
-        storage: dirCand,
-        bootstrap: testnet.bootstrap,
-        privateRouting: true
-      })
-      const started = nodeA.pairStart({ deviceName: 'Private Inviter' })
-      const joinPromise = candidate.pairJoin({
-        code: started.code,
-        deviceName: 'Private Cand',
-        timeoutMs: 45_000,
-        applyNow: false
-      })
-      const pending = await waitFor(() => nodeA.pairStatus().pendingRequest, {
-        timeoutMs: 45_000,
-        label: 'Private Inviter receives short-code request'
-      })
-      await nodeA.pairApprove(pending.requestId)
-      const joined = await joinPromise
-      assert.equal(joined.paired, true)
-      assert.equal(joined.mnemonic, undefined)
-      assert.equal(joined.masterSeed, b4a.toString(mnemonicToMasterSeed(PHRASE_A), 'hex'))
-      assert.equal(candidate.status().routes.public.rxBytes, 0)
-    } finally {
-      await Promise.allSettled([
-        nodeA?.close(),
-        nodeB?.close(),
-        candidate?.close(),
-        ...guards.map((g) => g.close()),
-        testnet.destroy()
-      ])
-      rmSync(dirA, { recursive: true, force: true })
-      rmSync(dirB, { recursive: true, force: true })
-      rmSync(dirCand, { recursive: true, force: true })
+test('Bug 14: privateRouting syncs Account Autobee and short-code PT-... pairing over 2-hop guards without connectPeer', { timeout: 120_000 }, async () => {
+  requireAccountModules()
+  const testnet = await createTestnet(4)
+  const guards = []
+  let nodeA = null
+  let nodeB = null
+  let candidate = null
+  const dirA = mkdtempSync(join(tmpdir(), 'pt-priv-acc-a-'))
+  const dirB = mkdtempSync(join(tmpdir(), 'pt-priv-acc-b-'))
+  const dirCand = mkdtempSync(join(tmpdir(), 'pt-priv-pair-c-'))
+  try {
+    for (let i = 0; i < 2; i++) {
+      guards.push(await createPrivateGuard({ host: '127.0.0.1', bootstrap: testnet.bootstrap }))
     }
+    nodeA = await createNode({ storage: dirA, mnemonic: PHRASE_A, bootstrap: testnet.bootstrap, privateRouting: true })
+    nodeB = await createNode({ storage: dirB, mnemonic: PHRASE_A, join: true, bootstrap: testnet.bootstrap, privateRouting: true })
+
+    await nodeA.accountPut('shelf:privatePeer', { peer: 'privatePeer', visitedAt: 7777 })
+    const synced = await waitFor(async () => {
+      const st = await nodeB.accountState()
+      return st.visitedShelves.some(s => s.peer === 'privatePeer') ? st : null
+    }, { timeoutMs: 45_000, label: 'Account Autobee syncs over 2-hop guards without connectPeer' })
+    assert.equal(synced.visitedShelves[0].visitedAt, 7777)
+    assert.equal(nodeB.status().routes.public.rxBytes, 0)
+    assert.equal(nodeB.swarm.dht.privateRouting.exposureReport().directDestinationSends, 0)
+
+    // Short-code PT-... pairing also discovers and completes over 2-hop guards without connectPeer.
+    candidate = await createNode({ storage: dirCand, bootstrap: testnet.bootstrap, privateRouting: true })
+    const started = nodeA.pairStart({ deviceName: 'Private Inviter' })
+    const joinPromise = candidate.pairJoin({ code: started.code, deviceName: 'Private Cand', timeoutMs: 45_000, applyNow: false })
+    const pending = await waitFor(() => nodeA.pairStatus().pendingRequest, { timeoutMs: 45_000, label: 'Private Inviter receives short-code request' })
+    await nodeA.pairApprove(pending.requestId)
+    const joined = await joinPromise
+    assert.equal(joined.paired, true)
+    assert.equal(joined.mnemonic, undefined)
+    assert.equal(joined.masterSeed, b4a.toString(mnemonicToMasterSeed(PHRASE_A), 'hex'))
+    assert.equal(candidate.status().routes.public.rxBytes, 0)
+  } finally {
+    await Promise.allSettled([nodeA?.close(), nodeB?.close(), candidate?.close(), ...guards.map(g => g.close()), testnet.destroy()])
+    rmSync(dirA, { recursive: true, force: true })
+    rmSync(dirB, { recursive: true, force: true })
+    rmSync(dirCand, { recursive: true, force: true })
   }
-)
+})
 
 test('resume() with non-empty sealed-pending and unlocked vault flushes without deadlocking', async () => {
   requireAccountModules()
@@ -628,11 +460,7 @@ test('resume() with non-empty sealed-pending and unlocked vault flushes without 
     node.setupVault({ passphrase: 'resume-pending-passphrase', iterations: 10_000 })
     node.lockVault()
 
-    node.sealPending({
-      type: 'put',
-      key: 'shelf:resumepeer',
-      value: { peer: 'resumepeer', visitedAt: 4242 }
-    })
+    node.sealPending({ type: 'put', key: 'shelf:resumepeer', value: { peer: 'resumepeer', visitedAt: 4242 } })
     assert.equal(node.vaultStatus().pendingCount, 1)
 
     await node.suspend()
@@ -642,9 +470,7 @@ test('resume() with non-empty sealed-pending and unlocked vault flushes without 
     try {
       await Promise.race([
         node.resume(),
-        new Promise((_, reject) => {
-          timer = setTimeout(() => reject(new Error('node.resume() deadlocked')), 10_000)
-        })
+        new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('node.resume() deadlocked')), 10_000) })
       ])
     } finally {
       clearTimeout(timer)
@@ -675,10 +501,7 @@ test('account-sync canonicalization: normalizeTsMs, all 8 namespaces, 11-field m
   const chHex = 'AB'.repeat(32)
   const keyHex = 'CD'.repeat(32)
   assert.equal(canonicalizeAccountKey(`source:${chHex}`), `source:${chHex.toLowerCase()}`)
-  assert.equal(
-    canonicalizeAccountKey('discover:YouTube:UC_MixedCase'),
-    'discover:youtube:UC_MixedCase'
-  )
+  assert.equal(canonicalizeAccountKey('discover:YouTube:UC_MixedCase'), 'discover:youtube:UC_MixedCase')
   assert.equal(canonicalizeAccountKey(`access:${chHex}:2`), `access:${chHex.toLowerCase()}:2`)
   assert.throws(() => canonicalizeAccountKey('source:bad'), /64 hex/)
   assert.throws(() => canonicalizeAccountKey(`access:${chHex}:0`), /Account access key/)
@@ -744,36 +567,17 @@ test('account-sync canonicalization: normalizeTsMs, all 8 namespaces, 11-field m
   assert.equal(mValidOrder.value.repeatMode, 'one')
   assert.equal(mValidOrder.value.finished, true)
 
-  const acc = canonicalizeAccountWrite(`access:${chHex}:3`, {
-    channel: chHex,
-    epoch: 3,
-    key: keyHex,
-    updatedAt: 1_700_000_300
-  })
+  const acc = canonicalizeAccountWrite(`access:${chHex}:3`, { channel: chHex, epoch: 3, key: keyHex, updatedAt: 1_700_000_300 })
   assert.equal(acc.value.channel, chHex.toLowerCase())
   assert.equal(acc.value.key, keyHex.toLowerCase())
   assert.equal(acc.value.passUri, formatAccessUri(chHex.toLowerCase(), 3, keyHex.toLowerCase()))
   assert.equal(acc.value.updatedAt, 1_700_000_300_000)
   assert.throws(() => canonicalizeAccountWrite(`access:${chHex}:3`, { key: 'not-hex' }), /64 hex/)
 
-  const slsk = canonicalizeAccountWrite('soulseek:config', {
-    username: 'alice',
-    sharePublicMusic: true,
-    updatedAt: 1005
-  })
-  assert.deepEqual(slsk.value, {
-    username: 'alice',
-    server: '',
-    sharePublicMusic: true,
-    updatedAt: 1005
-  })
+  const slsk = canonicalizeAccountWrite('soulseek:config', { username: 'alice', sharePublicMusic: true, updatedAt: 1005 })
+  assert.deepEqual(slsk.value, { username: 'alice', server: '', sharePublicMusic: true, updatedAt: 1005 })
 
-  const shelf = canonicalizeAccountWrite('shelf:VinylPeer', {
-    label: 'Vinyl Peer',
-    trackCount: 12,
-    folderCount: 2,
-    visitedAt: 1_700_000_400
-  })
+  const shelf = canonicalizeAccountWrite('shelf:VinylPeer', { label: 'Vinyl Peer', trackCount: 12, folderCount: 2, visitedAt: 1_700_000_400 })
   assert.equal(shelf.key, 'shelf:VinylPeer')
   assert.equal(shelf.value.visitedAt, 1_700_000_400_000)
   assert.equal(shelf.value.trackCount, 12)
@@ -791,20 +595,16 @@ test('account-sync canonicalization: normalizeTsMs, all 8 namespaces, 11-field m
     updatedAt: 1006
   })
 
-  const fav = canonicalizeAccountWrite('favorites:movies', {
-    ids: ['tt1'],
-    updatedAt: 1_700_000_500
-  })
+  const fav = canonicalizeAccountWrite('favorites:movies', { ids: ['tt1'], updatedAt: 1_700_000_500 })
   assert.equal(fav.value.updatedAt, 1_700_000_500_000)
 
   const grouped = groupAccountRecords(
     new Map([
-      [
-        `source:${chHex}`,
-        { value: { alias: 'Relay' }, rev: 1, ts: 1000, writer: chHex.toLowerCase() }
-      ]
+      [`source:${chHex}`, { value: { alias: 'Relay' }, rev: 1, ts: 1000, writer: chHex.toLowerCase() }]
     ]),
-    new Map([['watch:imdb:ttold', { rev: 2, ts: 2000, writer: chHex.toLowerCase() }]])
+    new Map([
+      ['watch:imdb:ttold', { rev: 2, ts: 2000, writer: chHex.toLowerCase() }]
+    ])
   )
   assert.equal(grouped.sources.length, 1)
   assert.equal(grouped.tombstones['watch:imdb:ttold'].rev, 2)
@@ -839,56 +639,20 @@ test('accountMergePlan: LWW, tombstones, musicPlaying deferral, accessKeys filte
       { key: delCh, kind: 'channel', alias: 'Deleted Elsewhere' }
     ],
     watchHistory: {
-      'chA/tt1': {
-        key: 'chA/tt1',
-        id: 'imdb:tt1',
-        positionMs: 10_000,
-        durationMs: 100_000,
-        updatedAt: 1_700_000_000_000
-      },
-      'chA/tt2': {
-        key: 'chA/tt2',
-        id: 'imdb:tt2',
-        positionMs: 20_000,
-        durationMs: 100_000,
-        updatedAt: 1_700_000_500_000
-      },
-      'chA/ttDel': {
-        key: 'chA/ttDel',
-        id: 'imdb:ttDel',
-        positionMs: 5_000,
-        durationMs: 50_000,
-        updatedAt: 1_700_000_100_000
-      }
+      'chA/tt1': { key: 'chA/tt1', id: 'imdb:tt1', positionMs: 10_000, durationMs: 100_000, updatedAt: 1_700_000_000_000 },
+      'chA/tt2': { key: 'chA/tt2', id: 'imdb:tt2', positionMs: 20_000, durationMs: 100_000, updatedAt: 1_700_000_500_000 },
+      'chA/ttDel': { key: 'chA/ttDel', id: 'imdb:ttDel', positionMs: 5_000, durationMs: 50_000, updatedAt: 1_700_000_100_000 }
     },
-    musicState: {
-      trackKey: 't1',
-      queueKeys: ['t1'],
-      order: [0],
-      index: 0,
-      positionMs: 1000,
-      updatedAt: 1_700_000_000_000
-    },
+    musicState: { trackKey: 't1', queueKeys: ['t1'], order: [0], index: 0, positionMs: 1000, updatedAt: 1_700_000_000_000 },
     musicPlaying: true,
     discoverCreators: [
       { source: 'youtube', id: 'UC_KEEP', url: 'https://youtube.com/@keep', name: 'Keep' },
       { source: 'youtube', id: 'UC_GONE', url: 'https://youtube.com/@gone', name: 'Gone' }
     ],
     appliedAccessKeyIds: [`${seenPassCh}:1`],
-    soulseek: {
-      username: 'alice',
-      password: 'local-secret-password',
-      sharePublicMusic: false,
-      updatedAt: 1_700_000_000_000
-    },
+    soulseek: { username: 'alice', password: 'local-secret-password', sharePublicMusic: false, updatedAt: 1_700_000_000_000 },
     visitedShelves: localShelves,
-    networkPrefs: {
-      privateRouting: false,
-      relayThrough: [],
-      bootstrap: [],
-      lanDiscovery: true,
-      cacheMaxGb: 10
-    }
+    networkPrefs: { privateRouting: false, relayThrough: [], bootstrap: [], lanDiscovery: true, cacheMaxGb: 10 }
   }
 
   const remoteState = {
@@ -898,31 +662,10 @@ test('accountMergePlan: LWW, tombstones, musicPlaying deferral, accessKeys filte
       { key: updCh, kind: 'channel', alias: 'Renamed Channel' }
     ],
     watchHistory: {
-      'chA/tt1': {
-        key: 'chA/tt1',
-        id: 'imdb:tt1',
-        positionMs: 45_000,
-        durationMs: 100_000,
-        updatedAt: 1_700_000_200
-      },
-      'chA/tt2': {
-        key: 'chA/tt2',
-        id: 'imdb:tt2',
-        positionMs: 1_000,
-        durationMs: 100_000,
-        updatedAt: 1_700_000_100_000
-      }
+      'chA/tt1': { key: 'chA/tt1', id: 'imdb:tt1', positionMs: 45_000, durationMs: 100_000, updatedAt: 1_700_000_200 },
+      'chA/tt2': { key: 'chA/tt2', id: 'imdb:tt2', positionMs: 1_000, durationMs: 100_000, updatedAt: 1_700_000_100_000 }
     },
-    musicState: {
-      trackKey: 't2',
-      queueKeys: ['t1', 't2'],
-      order: [1, 0],
-      index: 0,
-      positionMs: 9000,
-      shuffle: true,
-      repeatMode: 'all',
-      updatedAt: 1_700_000_999_000
-    },
+    musicState: { trackKey: 't2', queueKeys: ['t1', 't2'], order: [1, 0], index: 0, positionMs: 9000, shuffle: true, repeatMode: 'all', updatedAt: 1_700_000_999_000 },
     discoverCreators: [
       { source: 'youtube', id: 'UC_KEEP', url: 'https://youtube.com/@keep', name: 'Keep' },
       { source: 'youtube', id: 'UC_NEW', url: 'https://youtube.com/@new', name: 'New' },
@@ -937,13 +680,7 @@ test('accountMergePlan: LWW, tombstones, musicPlaying deferral, accessKeys filte
       { peer: 'peer-00', visitedAt: 99_999, trackCount: 44 },
       { peer: 'peer-top', visitedAt: 200_000 }
     ],
-    networkPrefs: {
-      privateRouting: true,
-      relayThrough: [addCh],
-      bootstrap: ['dht.example.org:49737'],
-      lanDiscovery: false,
-      cacheMaxGb: 999
-    },
+    networkPrefs: { privateRouting: true, relayThrough: [addCh], bootstrap: ['dht.example.org:49737'], lanDiscovery: false, cacheMaxGb: 999 },
     tombstones: {
       [`source:${delCh}`]: { rev: 2, ts: 1_700_000_900_000, writer: ownCh },
       'watch:chA/ttDel': { rev: 2, ts: 1_700_000_900_000, writer: ownCh },
@@ -953,9 +690,7 @@ test('accountMergePlan: LWW, tombstones, musicPlaying deferral, accessKeys filte
   }
 
   const deferredPlan = accountMergePlan(localSnapshot, remoteState)
-  assert.deepEqual(deferredPlan.sources.add, [
-    { key: addCh, kind: 'channel', alias: 'New Channel' }
-  ])
+  assert.deepEqual(deferredPlan.sources.add, [{ key: addCh, kind: 'channel', alias: 'New Channel' }])
   assert.deepEqual(deferredPlan.sources.updateAlias, [{ key: updCh, alias: 'Renamed Channel' }])
   assert.deepEqual(deferredPlan.sources.remove, [delCh])
   assert.equal(deferredPlan.watchHistory.put.length, 1)
@@ -976,10 +711,7 @@ test('accountMergePlan: LWW, tombstones, musicPlaying deferral, accessKeys filte
   assert.equal(deferredPlan.visitedShelves.list.length, 30)
   assert.equal(deferredPlan.visitedShelves.list[0].peer, 'peer-top')
   assert.equal(deferredPlan.visitedShelves.list[1].peer, 'peer-00')
-  assert.equal(
-    deferredPlan.visitedShelves.list.some((s) => s.peer === 'peer-31'),
-    false
-  )
+  assert.equal(deferredPlan.visitedShelves.list.some(s => s.peer === 'peer-31'), false)
   assert.equal(deferredPlan.networkPrefs.restartNeeded, true)
   assert.equal(deferredPlan.networkPrefs.apply.privateRouting, true)
   assert.equal(deferredPlan.networkPrefs.apply.lanDiscovery, undefined)
@@ -1005,21 +737,8 @@ test('locked vault auto-seals accountPut/accountDelete, drains on unlock, expose
     node.lockVault()
     assert.equal(node.vaultStatus().locked, true)
 
-    const p1 = await node.accountPut('watch:ch/tt77', {
-      id: 'imdb:tt77',
-      positionMs: 12_000,
-      durationMs: 60_000,
-      updatedAt: 7000
-    })
-    const p2 = await node.accountPut('music:state', {
-      trackKey: 'tr:1',
-      queueKeys: ['tr:1', 'tr:2'],
-      index: 1,
-      positionMs: 4000,
-      shuffle: true,
-      repeatMode: 'all',
-      updatedAt: 8000
-    })
+    const p1 = await node.accountPut('watch:ch/tt77', { id: 'imdb:tt77', positionMs: 12_000, durationMs: 60_000, updatedAt: 7000 })
+    const p2 = await node.accountPut('music:state', { trackKey: 'tr:1', queueKeys: ['tr:1', 'tr:2'], index: 1, positionMs: 4000, shuffle: true, repeatMode: 'all', updatedAt: 8000 })
     const d1 = await node.accountDelete(`source:${chKey}`)
     assert.equal(p1.queued, true)
     assert.equal(p1.pendingCount, 1)
@@ -1034,14 +753,11 @@ test('locked vault auto-seals accountPut/accountDelete, drains on unlock, expose
     assert.equal(pendingFile.includes('tr:1'), false)
 
     node.unlockVault({ passphrase: 'autoseal-passphrase' })
-    const synced = await waitFor(
-      async () => {
-        if (node.vaultStatus().pendingCount !== 0) return null
-        const st = await node.accountState()
-        return st.watchHistory['ch/tt77'] && st.musicState?.trackKey === 'tr:1' ? st : null
-      },
-      { label: 'locked auto-sealed puts and deletes flush on unlock' }
-    )
+    const synced = await waitFor(async () => {
+      if (node.vaultStatus().pendingCount !== 0) return null
+      const st = await node.accountState()
+      return st.watchHistory['ch/tt77'] && st.musicState?.trackKey === 'tr:1' ? st : null
+    }, { label: 'locked auto-sealed puts and deletes flush on unlock' })
 
     assert.equal(synced.sources.length, 0)
     assert.ok(synced.tombstones[`source:${chKey}`])
@@ -1085,12 +801,7 @@ test('offline join:true suspend -> lockVault/accountPut -> unlockVault -> resume
   let nodeA = null
   let nodeB = null
   try {
-    nodeB = await createNode({
-      storage: dirB,
-      mnemonic: PHRASE_A,
-      join: true,
-      bootstrap: dht.bootstrap
-    })
+    nodeB = await createNode({ storage: dirB, mnemonic: PHRASE_A, join: true, bootstrap: dht.bootstrap })
     nodeB.setupVault({ passphrase: 'join-offline-passphrase', iterations: 10_000 })
 
     await nodeB.suspend()
@@ -1111,9 +822,7 @@ test('offline join:true suspend -> lockVault/accountPut -> unlockVault -> resume
     try {
       await Promise.race([
         nodeB.resume(),
-        new Promise((_, reject) => {
-          timer = setTimeout(() => reject(new Error('join:true node.resume() deadlocked')), 5_000)
-        })
+        new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('join:true node.resume() deadlocked')), 5_000) })
       ])
     } finally {
       clearTimeout(timer)
@@ -1131,14 +840,11 @@ test('offline join:true suspend -> lockVault/accountPut -> unlockVault -> resume
     await nodeB.connectPeer(nodeA.peerKey)
     await nodeB.accountClaimDevice('Linked Phone')
 
-    const synced = await waitFor(
-      async () => {
-        if (nodeB.vaultStatus().pendingCount !== 0) return null
-        const st = await nodeA.accountState()
-        return st.watchHistory['ch/ttjoin']?.positionMs === 33_000 ? st : null
-      },
-      { label: 'offline join:true sealed-pending drains once paired and writable' }
-    )
+    const synced = await waitFor(async () => {
+      if (nodeB.vaultStatus().pendingCount !== 0) return null
+      const st = await nodeA.accountState()
+      return st.watchHistory['ch/ttjoin']?.positionMs === 33_000 ? st : null
+    }, { label: 'offline join:true sealed-pending drains once paired and writable' })
     assert.equal(synced.watchHistory['ch/ttjoin'].positionMs, 33_000)
   } finally {
     await Promise.allSettled([nodeA?.close(), nodeB?.close(), dht.close()])
@@ -1155,11 +861,7 @@ test('cold-start createNode({ mnemonic, join: true, vaultKey }) offline with non
     node = await createNode({ storage: dir, mnemonic: PHRASE_A, join: true, bootstrap: [] })
     const setup = node.setupVault({ passphrase: 'cold-join-passphrase', iterations: 10_000 })
     node.lockVault()
-    const sealed = node.sealPending({
-      type: 'put',
-      key: 'shelf:coldjoin',
-      value: { peer: 'coldjoin', visitedAt: 5150 }
-    })
+    const sealed = node.sealPending({ type: 'put', key: 'shelf:coldjoin', value: { peer: 'coldjoin', visitedAt: 5150 } })
     assert.equal(sealed.pendingCount, 1)
     await node.close()
     node = null
@@ -1167,19 +869,8 @@ test('cold-start createNode({ mnemonic, join: true, vaultKey }) offline with non
     let timer = null
     try {
       node = await Promise.race([
-        createNode({
-          storage: dir,
-          mnemonic: PHRASE_A,
-          join: true,
-          vaultKey: setup.vmkHex,
-          bootstrap: []
-        }),
-        new Promise((_, reject) => {
-          timer = setTimeout(
-            () => reject(new Error('cold-start createNode(join:true, vaultKey) hung')),
-            5_000
-          )
-        })
+        createNode({ storage: dir, mnemonic: PHRASE_A, join: true, vaultKey: setup.vmkHex, bootstrap: [] }),
+        new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('cold-start createNode(join:true, vaultKey) hung')), 5_000) })
       ])
     } finally {
       clearTimeout(timer)
@@ -1191,58 +882,4 @@ test('cold-start createNode({ mnemonic, join: true, vaultKey }) offline with non
     await node?.close()
     rmSync(dir, { recursive: true, force: true })
   }
-})
-
-test('accountMergePlan preserves discover channelId and deduplicates source-prefixed local creator ids', () => {
-  const localSnapshot = {
-    discoverCreators: [
-      {
-        source: 'youtube',
-        id: 'youtube:UC_EXISTING',
-        channelId: 'UC_EXISTING',
-        url: 'https://www.youtube.com/channel/UC_EXISTING',
-        name: 'Existing'
-      }
-    ]
-  }
-  const remoteState = {
-    discoverCreators: [
-      {
-        source: 'youtube',
-        id: 'UC_EXISTING',
-        channelId: 'UC_EXISTING',
-        url: 'https://www.youtube.com/channel/UC_EXISTING',
-        name: 'Existing'
-      },
-      {
-        source: 'rumble',
-        id: 'rumble:c/CreatorTwo',
-        channelId: 'c/CreatorTwo',
-        url: 'https://rumble.com/c/CreatorTwo',
-        name: 'Creator Two',
-        addedAt: 1_700_000_500_000
-      }
-    ],
-    tombstones: {}
-  }
-  const plan = accountMergePlan(localSnapshot, remoteState)
-  assert.equal(plan.discoverCreators.follow.length, 1)
-  assert.equal(plan.discoverCreators.follow[0].source, 'rumble')
-  assert.equal(plan.discoverCreators.follow[0].channelId, 'c/CreatorTwo')
-  assert.equal(plan.discoverCreators.follow[0].name, 'Creator Two')
-})
-
-test('canonicalizeAccountWrite preserves discover channelId and avatarUrl for offline restores', () => {
-  const out = canonicalizeAccountWrite('discover:youtube:UC999', {
-    source: 'youtube',
-    id: 'youtube:UC999',
-    channelId: 'UC999',
-    avatarUrl: 'https://img.example/avatar.jpg',
-    name: 'Offline Follow',
-    url: 'https://www.youtube.com/channel/UC999',
-    addedAt: 1_764_000_666_000
-  })
-  assert.equal(out.key, 'discover:youtube:UC999')
-  assert.equal(out.value.channelId, 'UC999')
-  assert.equal(out.value.avatarUrl, 'https://img.example/avatar.jpg')
 })

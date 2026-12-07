@@ -190,6 +190,7 @@ fun VideoSessionHost(
     mode: VideoDisplayMode = VideoDisplayMode.Fullscreen,
     miniBottomClearance: Dp = 92.dp,
     onMiniCutoutChanged: (MiniCutoutRect?) -> Unit = {},
+    vaultLocked: Boolean = false,
 ) {
     val context = LocalContext.current
     val activity = remember(context) { context.activity() }
@@ -304,13 +305,13 @@ fun VideoSessionHost(
     }
 
     // Sync foreground/background video surface availability with NativePlayer so locking the screen
-    // drains video packets in background audio-only mode with zero audio buffering or recovery seek.
-    DisposableEffect(handle) {
+    // (or vault lock) drains video packets in background audio-only mode with zero audio buffering.
+    DisposableEffect(handle, vaultLocked) {
         val h = handle
         if (h != 0L) {
             host.setBackgroundAudioListener { bg ->
                 if (handle == h) {
-                    runCatching { NativePlayer.setBackgroundAudio(h, bg) }
+                    runCatching { NativePlayer.setBackgroundAudio(h, bg || vaultLocked) }
                 }
             }
         } else {
@@ -320,7 +321,7 @@ fun VideoSessionHost(
     }
 
     // Background playback policy: keep playing videos decoding audio seamlessly across screen lock
-    // and app switching (MediaPlaybackService keeps AAudio, WakeLock, and P2P blob server alive).
+    // and app switching (MediaPlaybackService keeps AAudio, WakeLock, and P2P/proxy servers alive).
     // Only suspend the native player on ON_STOP when the user had already paused playback.
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     DisposableEffect(lifecycle, handle) {
@@ -331,7 +332,7 @@ fun VideoSessionHost(
             when (event) {
                 Lifecycle.Event.ON_STOP -> {
                     val inPip = activity.isInPictureInPictureMode || model.videoMode.value == VideoDisplayMode.Pip
-                    if (!inPip && !latestState.playing) {
+                    if (!inPip && !latestState.playing && !latestState.buffering) {
                         NativePlayer.suspend(h)
                         suspendedByLifecycle = true
                     }
@@ -568,10 +569,10 @@ fun VideoSessionHost(
     }
 
     val exitOrientation = if (isTv) ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED else ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
-    DisposableEffect(activity, mode, exitOrientation) {
-        val fullscreen = mode == VideoDisplayMode.Fullscreen
+    DisposableEffect(activity, mode, exitOrientation, vaultLocked) {
+        val fullscreen = !vaultLocked && mode == VideoDisplayMode.Fullscreen
         activity.setImmersive(fullscreen, view)
-        if (fullscreen || mode == VideoDisplayMode.Pip) {
+        if (!vaultLocked && (fullscreen || mode == VideoDisplayMode.Pip)) {
             activity.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         } else {
             activity.window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -585,8 +586,8 @@ fun VideoSessionHost(
             activity.window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         }
     }
-    LaunchedEffect(mode, landscapeMode, isTv) {
-        if (mode == VideoDisplayMode.Fullscreen) {
+    LaunchedEffect(mode, landscapeMode, isTv, vaultLocked) {
+        if (!vaultLocked && mode == VideoDisplayMode.Fullscreen) {
             activity.requestedOrientation = when {
                 isTv -> ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
                 landscapeMode -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
@@ -714,6 +715,10 @@ fun VideoSessionHost(
         seekedAt = SystemClock.uptimeMillis()
         NativePlayer.seek(handle, to)
     }
+
+    // While the vault is locked, keep NativePlayer and lockscreen MediaSession audio alive
+    // without rendering video chrome or transparent Surface cutouts behind VaultLockScreen.
+    if (vaultLocked) return
 
     // Mode 1: Android OS Picture-in-Picture — clean full-bleed video only (no chrome or in-app mini-player!)
     if (mode == VideoDisplayMode.Pip) {

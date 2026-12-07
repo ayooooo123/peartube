@@ -255,4 +255,36 @@ class ChapterNavTest {
         assertTrue(store.flush())
         assertEquals(mapOf("a" to 545_000L), disk.last())
     }
+
+    @Test
+    fun aRaiseDuringASuccessfulLockWriteIsKeptSealedForTheNextUnlock() {
+        val key = javax.crypto.KeyGenerator.getInstance("AES").apply { init(256) }.generateKey()
+        val disk = mutableListOf<Map<String, Long>>()
+        lateinit var store: com.peartube.shared.SealedFurthestStore
+        var raisedInFlight = false
+        store = com.peartube.shared.SealedFurthestStore(key = { key }) { map ->
+            if (!raisedInFlight) {
+                raisedInFlight = true
+                store.raise("a", 2_000L)
+                store.raise("b", 3_000L)
+            }
+            disk += map
+            true
+        }
+        store.load(mapOf("a" to 100L))
+        store.raise("a", 1_000L)
+
+        assertFalse("lock reports that concurrent raises still need a later flush", store.lock())
+        assertEquals(mapOf("a" to 1_000L), disk.last())
+        assertNull("no map in plain form while locked", store.current())
+        val held = store.heldWhileLocked
+        assertTrue("concurrent raises stay sealed while locked", held != null)
+        assertFalse("only sealed bytes stay in memory", String(held!!, Charsets.ISO_8859_1).contains("2000"))
+        assertEquals(mapOf("a" to 2_000L, "b" to 3_000L), com.peartube.shared.SealedFurthest.open(held, key))
+
+        assertEquals(mapOf("a" to 2_000L, "b" to 3_000L), store.load(disk.last()))
+        assertNull(store.heldWhileLocked)
+        assertTrue(store.flush())
+        assertEquals(mapOf("a" to 2_000L, "b" to 3_000L), disk.last())
+    }
 }

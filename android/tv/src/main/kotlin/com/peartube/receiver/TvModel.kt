@@ -2609,6 +2609,16 @@ class TvModel(
         _externalSearchState.value = externalSearchState
     }
 
+    internal fun setVaultStatusForTest(status: VaultStatus) {
+        _vaultStatus.value = status
+    }
+
+    internal fun drainChapterFurthestIoForTest() {
+        kotlinx.coroutines.runBlocking(diskIo) {}
+    }
+
+    internal fun chapterFurthestStoreForTest(): SealedFurthestStore = sealedFurthest
+
     fun setLibraryFilter(filter: TvLibraryFilter) {
         _libraryFilter.value = filter
     }
@@ -7250,14 +7260,15 @@ class TvModel(
 
     /** Raises the furthest position for [key]; called on every player tick, apart from the timed resume writes. */
     fun recordChapterFurthest(key: String, positionMs: Long) {
-        if (key.isBlank() || positionMs <= (_chapterFurthest.value[key] ?: 0L)) return
+        val vault = _vaultStatus.value
+        if (vault.locked || key.isBlank() || positionMs <= (_chapterFurthest.value[key] ?: 0L)) return
         val next = LinkedHashMap(_chapterFurthest.value).apply {
             remove(key)
             put(key, positionMs)
             while (size > CHAPTER_FURTHEST_MAX) remove(keys.first())
         }
         _chapterFurthest.value = next
-        if (_vaultStatus.value.configured) sealedFurthest.raise(key, positionMs) else chapterFurthestDirty = true
+        if (vault.configured) sealedFurthest.raise(key, positionMs) else chapterFurthestDirty = true
     }
 
     /**

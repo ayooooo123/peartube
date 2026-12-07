@@ -141,9 +141,10 @@ class SealedFurthestStore(
     }
 
     /**
-     * Before or at a vault lock: write what is pending, then forget both maps. When that write fails, the raises
-     * stay only as sealed bytes in memory until the next [load]. If the key cannot seal them either, the new raises
-     * are dropped, never kept in plain form, and the lock still goes ahead; bytes held from an earlier lock stay.
+     * Before or at a vault lock: write what is pending, then forget both maps. When that write fails or more raises
+     * arrive while it runs, the remaining raises stay only as sealed bytes in memory until the next [load]. If the key
+     * cannot seal them either, the new raises are dropped, never kept in plain form, and the lock still goes ahead;
+     * bytes held from an earlier lock stay.
      */
     fun lock(): Boolean {
         val ok = flush()
@@ -155,7 +156,7 @@ class SealedFurthestStore(
             saved = null
             pending = emptyMap()
         }
-        if (ok || left.isEmpty()) return ok
+        if (left.isEmpty()) return ok
         val k = key()
         val prior = before?.let { b -> k?.let { SealedFurthest.open(b, it) } }.orEmpty()
         val sealed = k?.let { runCatching { SealedFurthest.seal(SealedFurthest.merge(prior, left), it) }.getOrNull() }

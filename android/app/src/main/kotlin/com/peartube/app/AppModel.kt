@@ -30,6 +30,7 @@ import com.peartube.shared.RecentWatchStoreLogic
 import com.peartube.shared.SimilarTitlesLogic
 import com.peartube.shared.formatBytes
 import com.peartube.shared.isP2PMediaTarget
+import com.peartube.shared.isPlayableEntryTarget
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -654,7 +655,7 @@ internal object VideoQueueLogic {
     ): List<VideoQueueItem> {
         val playable = tile.items
             .map { it.entry }
-            .filter { !it.locked && it.streamUrl.isNotBlank() }
+            .filter { isPlayableEntryTarget(it.key, it.streamUrl, it.locked, it.sourceKind) }
             .distinctBy { it.key }
         val regular = playable.filter { (it.season ?: 1) > 0 }
         val pool = if ((startSeason == null || startSeason > 0) && regular.isNotEmpty()) regular else playable
@@ -686,7 +687,7 @@ internal object VideoQueueLogic {
     ): List<VideoQueueItem> {
         val localBySe = localTile?.items
             ?.map { it.entry }
-            ?.filter { !it.locked && it.streamUrl.isNotBlank() && it.season != null && it.episode != null }
+            ?.filter { isPlayableEntryTarget(it.key, it.streamUrl, it.locked, it.sourceKind) && it.season != null && it.episode != null }
             ?.associateBy { (it.season ?: -1) to (it.episode ?: -1) }
             .orEmpty()
         val regular = catalogEpisodes.filter { it.season > 0 }
@@ -746,9 +747,9 @@ internal object VideoQueueLogic {
         val nextCode = "S%02dE%02d".format(Locale.ROOT, season, nextEpNum)
         val localNext = localTile?.items
             ?.map { it.entry }
-            ?.firstOrNull { !it.locked && it.streamUrl.isNotBlank() && it.season == season && it.episode == nextEpNum }
+            ?.firstOrNull { isPlayableEntryTarget(it.key, it.streamUrl, it.locked, it.sourceKind) && it.season == season && it.episode == nextEpNum }
         if (cleanImdb.isEmpty() && localNext == null && cleanShow.isBlank()) return emptyList()
-        val curItem = if (currentEntry != null && currentEntry.local && !currentEntry.locked && currentEntry.streamUrl.isNotBlank()) {
+        val curItem = if (currentEntry != null && currentEntry.local && isPlayableEntryTarget(currentEntry.key, currentEntry.streamUrl, currentEntry.locked, currentEntry.sourceKind)) {
             VideoQueueItem.fromEntry(
                 entry = currentEntry,
                 showTitle = cleanShow,
@@ -2316,10 +2317,7 @@ class AppModel(private val app: Application) {
             }
             liveMatch = findLiveCatalogEntry(entry)
         }
-        val canStreamViaIpc = liveMatch != null &&
-            ActiveEngineBridge.current()?.isBinaryRpc == true &&
-            isP2PMediaTarget(liveMatch.key, liveMatch.streamUrl, liveMatch.locked, liveMatch.sourceKind)
-        if (liveMatch != null && (liveMatch.streamUrl.isNotBlank() || canStreamViaIpc)) {
+        if (liveMatch != null && isPlayableEntryTarget(liveMatch.key, liveMatch.streamUrl, liveMatch.locked, liveMatch.sourceKind)) {
             if (!isSaved(liveMatch)) {
                 val target = liveMatch
                 scope.launch {
@@ -10587,7 +10585,7 @@ class AppModel(private val app: Application) {
     ) {
         if (result.isPearTube) {
             val ptEntry = result.entry
-            if (ptEntry != null && ptEntry.streamUrl.isNotBlank()) {
+            if (ptEntry != null && isPlayableEntryTarget(ptEntry.key, ptEntry.streamUrl, ptEntry.locked, ptEntry.sourceKind)) {
                 activeExternalPlayback.value = null
                 playEntry(ptEntry, preserveQueue = preserveQueue)
                 return

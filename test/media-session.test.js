@@ -258,3 +258,60 @@ test('media session skips download prefetch when a non-writable blob is already 
   assert.ok(b4a.equals(b4a.concat(received), payload))
   assert.equal(downloadCalls, 0, 'fully local non-writable blob must skip core.download prefetch')
 })
+
+test('media session ignores MKV trailing Cues tail probe in streamProgress and tracks backward seeks', async (t) => {
+  const { blobSpecEncoding, createMediaSessionManager } = await loadMediaSession()
+  const totalBytes = 5 * 1024 * 1024
+  const { store, hex, blobSpec } = await createSeededBlob(t, blobSpecEncoding, totalBytes)
+
+  let seenSourceKey = null
+  const chHex = 'a'.repeat(64)
+  const mgr = createMediaSessionManager({
+    getStore: () => store.session(),
+    resolveBlob: async (keyBuf, info) => {
+      seenSourceKey = info?.sourceKey || null
+      return { key: keyBuf, active: false }
+    }
+  })
+  t.after(async () => {
+    await mgr.abortAll()
+  })
+
+  const opened = await mgr.open({
+    kind: 'p2p',
+    key: `channel:${chHex}/imdb:tt15239678`,
+    blobs: hex,
+    blobSpec,
+    purpose: 'play'
+  })
+  assert.equal(seenSourceKey, chHex, 'openP2p forwards channel sourceKey to resolveBlob')
+
+  // 1. Initial header read at offset 0 sets playhead progress to 64 KiB.
+  await mgr.readStream({ handle: opened.handle, offset: 0, length: 65_536 }, async () => {})
+  assert.equal(mgr.streamProgress().get(hex), 65_536)
+
+  // 2. Trailing MKV Cues seek near EOF must NOT latch playhead progress to EOF.
+  await mgr.readStream(
+    { handle: opened.handle, offset: totalBytes - 262_144, length: 262_144 },
+    async () => {}
+  )
+  assert.equal(
+    mgr.streamProgress().get(hex),
+    65_536,
+    'tail Cues probe must not latch playhead to EOF'
+  )
+
+  // 3. Forward playback at 2 MiB advances playhead normally.
+  await mgr.readStream(
+    { handle: opened.handle, offset: 2 * 1024 * 1024, length: 262_144 },
+    async () => {}
+  )
+  assert.equal(mgr.streamProgress().get(hex), 2 * 1024 * 1024 + 262_144)
+
+  // 4. Backward seek to 512 KiB moves playhead backward so evictBehind never evicts ahead of playhead.
+  await mgr.readStream(
+    { handle: opened.handle, offset: 512 * 1024, length: 131_072 },
+    async () => {}
+  )
+  assert.equal(mgr.streamProgress().get(hex), 512 * 1024 + 131_072)
+})

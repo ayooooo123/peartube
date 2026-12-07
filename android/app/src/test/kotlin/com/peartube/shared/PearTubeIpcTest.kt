@@ -405,5 +405,82 @@ class PearTubeIpcTest {
         assertNotNull(delCreator)
         assertEquals("discover.creators.delete", delCreator!!.first)
         assertEquals("youtube:UC123", delCreator.second.getString("id"))
+
+        assertTrue(isPlayableEntryTarget("channel:${"a".repeat(64)}/imdb:tt15239678", "", locked = false, sourceKind = "channel", binaryRpcActive = true))
+        assertFalse(isPlayableEntryTarget("channel:${"a".repeat(64)}/imdb:tt15239678", "", locked = false, sourceKind = "channel", binaryRpcActive = false))
+        assertFalse(isPlayableEntryTarget("channel:${"a".repeat(64)}/imdb:tt15239678", "", locked = true, sourceKind = "channel", binaryRpcActive = true))
+        assertFalse(isPlayableEntryTarget("ext:tok1", "", locked = false, sourceKind = "external", binaryRpcActive = true))
+        assertTrue(isPlayableEntryTarget("ext:tok1", "http://127.0.0.1:8174/v1/external/stream/tok1", locked = false, sourceKind = "external", binaryRpcActive = false))
+    }
+
+    @Test
+    fun bareRpcSessionAcknowledgesStreamOpenAndHandlesStreamClose() = runBlocking {
+        // Simulates bare-rpc@2.0.0 RPCOutgoingStream: refuses to emit STREAM_DATA until
+        // the client replies with TYPE_STREAM { id, STREAM_RESPONSE | STREAM_OPEN }.
+        val ackedStreams = mutableListOf<Pair<Long, Long>>()
+        lateinit var session: BareRpcSession
+        val chunk1 = "hello ".toByteArray()
+        val chunk2 = "dune".toByteArray()
+
+        fun encodeResponseOpen(id: Long): ByteArray {
+            val enc = CompactEncoder(16)
+            enc.uint(BareRpcWire.TYPE_RESPONSE)
+            enc.uint(id)
+            enc.bool(false)
+            enc.uint(BareRpcWire.STREAM_OPEN)
+            return BareRpcWire.frame(enc.toByteArray())
+        }
+
+        fun encodeStreamData(id: Long, bytes: ByteArray): ByteArray {
+            val enc = CompactEncoder(16 + bytes.size)
+            enc.uint(BareRpcWire.TYPE_STREAM)
+            enc.uint(id)
+            enc.uint(BareRpcWire.STREAM_RESPONSE or BareRpcWire.STREAM_DATA)
+            enc.buffer(bytes)
+            return BareRpcWire.frame(enc.toByteArray())
+        }
+
+        fun encodeStreamClose(id: Long): ByteArray {
+            val enc = CompactEncoder(16)
+            enc.uint(BareRpcWire.TYPE_STREAM)
+            enc.uint(id)
+            enc.uint(BareRpcWire.STREAM_RESPONSE or BareRpcWire.STREAM_CLOSE)
+            return BareRpcWire.frame(enc.toByteArray())
+        }
+
+        session = BareRpcSession(
+            sendFrame = { frame ->
+                val dec = CompactDecoder(frame, 4, frame.size)
+                val msgType = dec.uint()
+                val id = dec.uint()
+                when (msgType) {
+                    BareRpcWire.TYPE_REQUEST -> {
+                        // Reply with RESPONSE(STREAM_OPEN) and wait for client ack before emitting data.
+                        session.feed(encodeResponseOpen(id))
+                    }
+                    BareRpcWire.TYPE_STREAM -> {
+                        val flags = dec.uint()
+                        ackedStreams += id to flags
+                        if (flags == (BareRpcWire.STREAM_RESPONSE or BareRpcWire.STREAM_OPEN)) {
+                            session.feed(encodeStreamData(id, chunk1))
+                            session.feed(encodeStreamData(id, chunk2))
+                            // Close stream cleanly with STREAM_CLOSE (no STREAM_END, no STREAM_ERROR).
+                            session.feed(encodeStreamClose(id))
+                        }
+                    }
+                }
+            },
+            onEvent = { _, _ -> },
+        )
+
+        val stream = session.requestStream(PearTubeIpcCommands.MEDIA_READ, MediaReadReq(1L, 0L, 1024L).encode())
+        val first = stream.next()
+        val second = stream.next()
+        val eof = stream.next()
+
+        assertEquals(listOf(1L to (BareRpcWire.STREAM_RESPONSE or BareRpcWire.STREAM_OPEN)), ackedStreams)
+        assertArrayEquals(chunk1, first)
+        assertArrayEquals(chunk2, second)
+        assertNull("STREAM_CLOSE without STREAM_ERROR must resolve as clean EOF", eof)
     }
 }

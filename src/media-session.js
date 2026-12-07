@@ -202,9 +202,11 @@ export function createMediaSessionManager(opts = {}) {
     }
     if (!HEX64.test(hex) || !blob) throw new Error('Invalid P2P media reference')
 
+    const chMatch = /^channel:([0-9a-f]{64})\//i.exec(req.key || '')
+    const sourceKey = chMatch ? chMatch[1].toLowerCase() : null
     const keyBuf = b4a.from(hex, 'hex')
     const probe = req.purpose === 'probe'
-    const resolved = await resolveBlob(keyBuf, { head: probe, probe, blob })
+    const resolved = await resolveBlob(keyBuf, { head: probe, probe, blob, sourceKey })
     if (!resolved) throw new Error('Media blob unavailable or locked')
 
     const { blob: copyBlob, ...openOpts } = resolved
@@ -286,6 +288,16 @@ export function createMediaSessionManager(opts = {}) {
     const length = reqLen > 0 ? Math.min(reqLen, total - start) : total - start
     if (length <= 0) return
 
+    const prevPos = progress.get(hex) || 0
+    const tailZone = Math.min(16 * 1024 * 1024, Math.floor(total * 0.1))
+    const isTailProbe =
+      total >= 4 * 1024 * 1024 &&
+      start > 0 &&
+      start >= total - tailZone &&
+      length <= tailZone &&
+      prevPos < total * 0.25
+    const trackPlayhead = !probe && !isTailProbe
+
     const chunkBytes = Math.max(4096, Number(range.chunkBytes) || MEDIA_CHUNK_BYTES)
     const blobEnd = blob.blockOffset + blob.blockLength
     const localBlob =
@@ -351,7 +363,7 @@ export function createMediaSessionManager(opts = {}) {
         if (stopped || signal?.aborted) break
         chunksRead++
         served += rawChunk.byteLength
-        if (!probe) progress.set(hex, Math.max(progress.get(hex) || 0, start + served))
+        if (trackPlayhead) progress.set(hex, start + served)
         advanceWindow()
         await emitChunked(rawChunk, chunkBytes, emit, () => stopped || Boolean(signal?.aborted))
       }

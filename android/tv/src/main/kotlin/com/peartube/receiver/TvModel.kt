@@ -56,6 +56,7 @@ import com.peartube.app.normalizePlaybackChapters
 import com.peartube.shared.ActiveEngineBridge
 import com.peartube.shared.IpcByteSource
 import com.peartube.shared.isP2PMediaTarget
+import com.peartube.shared.isPlayableEntryTarget
 import com.peartube.app.browseCatalog
 import com.peartube.app.buildRelatedDiscoverQueueItems
 import com.peartube.app.fetchSegments
@@ -522,7 +523,7 @@ data class TvVideoQueueItem(
                     append(epSuffix)
                 }
             }
-            if (localEntry != null && localEntry.streamUrl.isNotBlank()) {
+            if (localEntry != null && isPlayableEntryTarget(localEntry.key, localEntry.streamUrl, localEntry.locked, localEntry.sourceKind)) {
                 return TvVideoQueueItem(
                     kind = TvVideoQueueItemKind.Local,
                     title = displayTitle,
@@ -565,7 +566,7 @@ data class TvVideoQueueItem(
             year: Int? = null,
             localEntry: Entry? = null,
         ): TvVideoQueueItem {
-            if (localEntry != null && localEntry.streamUrl.isNotBlank()) {
+            if (localEntry != null && isPlayableEntryTarget(localEntry.key, localEntry.streamUrl, localEntry.locked, localEntry.sourceKind)) {
                 return fromLibraryEntry(
                     entry = localEntry,
                     titleOverride = title,
@@ -722,7 +723,7 @@ object TvStateLogic {
     fun sortLibraryEpisodes(tile: LibraryTile, startSeason: Int? = null): List<Entry> {
         val playable = tile.items
             .map { it.entry }
-            .filter { it.streamUrl.isNotBlank() }
+            .filter { isPlayableEntryTarget(it.key, it.streamUrl, it.locked, it.sourceKind) }
             .distinctBy { it.key }
         val regular = playable.filter { (it.season ?: 1) > 0 }
         val pool = if ((startSeason == null || startSeason > 0) && regular.isNotEmpty()) regular else playable
@@ -767,7 +768,7 @@ object TvStateLogic {
     ): List<TvVideoQueueItem> {
         val localBySe = localTile?.items
             ?.map { it.entry }
-            ?.filter { it.streamUrl.isNotBlank() && it.season != null && it.episode != null }
+            ?.filter { isPlayableEntryTarget(it.key, it.streamUrl, it.locked, it.sourceKind) && it.season != null && it.episode != null }
             ?.associateBy { (it.season ?: -1) to (it.episode ?: -1) }
             .orEmpty()
         return sortCatalogEpisodes(episodes, startSeason = startSeason).map { ep ->
@@ -812,9 +813,9 @@ object TvStateLogic {
         val nextCode = "S%02dE%02d".format(Locale.ROOT, season, nextEpNum)
         val localNext = localTile?.items
             ?.map { it.entry }
-            ?.firstOrNull { it.streamUrl.isNotBlank() && it.season == season && it.episode == nextEpNum }
+            ?.firstOrNull { isPlayableEntryTarget(it.key, it.streamUrl, it.locked, it.sourceKind) && it.season == season && it.episode == nextEpNum }
         if (cleanImdb.isEmpty() && localNext == null && cleanShow.isBlank()) return emptyList()
-        val curItem = if (currentEntry != null && currentEntry.local && currentEntry.streamUrl.isNotBlank()) {
+        val curItem = if (currentEntry != null && currentEntry.local && isPlayableEntryTarget(currentEntry.key, currentEntry.streamUrl, currentEntry.locked, currentEntry.sourceKind)) {
             TvVideoQueueItem.fromLibraryEntry(
                 entry = currentEntry,
                 titleOverride = "$cleanShow · $curCode",
@@ -2050,7 +2051,7 @@ object TvStateLogic {
         val fallbackTitle = target?.title.orEmpty().ifBlank { candidateDisplayTitle }
         if (playResult.isPearTube) {
             val ptEntry = playResult.entry ?: return null
-            if (ptEntry.streamUrl.isBlank()) return null
+            if (!isPlayableEntryTarget(ptEntry.key, ptEntry.streamUrl, ptEntry.locked, ptEntry.sourceKind)) return null
             val enriched = enrichP2PEntryWithTarget(
                 entry = ptEntry,
                 target = target,
@@ -4337,7 +4338,7 @@ class TvModel(
         scope.launch {
             runCatching { worker.openUri(magnet) }.onSuccess { res ->
                 val entry = res.entry
-                if (entry != null && entry.streamUrl.isNotBlank()) {
+                if (entry != null && isPlayableEntryTarget(entry.key, entry.streamUrl, entry.locked, entry.sourceKind)) {
                     val plan = TvStateLogic.resolvePickerReplacementPlan(
                         queue = _videoQueue.value,
                         activePlayback = _activePlayback.value,
@@ -4382,7 +4383,7 @@ class TvModel(
     }
 
     fun playLibraryEntry(entry: Entry, titleOverride: String? = null) {
-        if (entry.streamUrl.isBlank()) {
+        if (!isPlayableEntryTarget(entry.key, entry.streamUrl, entry.locked, entry.sourceKind)) {
             _notice.value = "Entry has no playable stream URL."
             return
         }
@@ -4605,7 +4606,7 @@ class TvModel(
         preserveQueue: Boolean = false,
         canonicalTarget: TvCanonicalMediaIdentity? = null,
     ) {
-        if (entry.streamUrl.isBlank()) {
+        if (!isPlayableEntryTarget(entry.key, entry.streamUrl, entry.locked, entry.sourceKind)) {
             _notice.value = "Entry has no playable stream URL."
             return
         }
@@ -4902,7 +4903,7 @@ class TvModel(
         when (item.kind) {
             TvVideoQueueItemKind.Local -> {
                 val entry = item.entry
-                if (entry != null && entry.streamUrl.isNotBlank()) {
+                if (entry != null && isPlayableEntryTarget(entry.key, entry.streamUrl, entry.locked, entry.sourceKind)) {
                     playLibraryEntryInternal(entry, item.title, resumeIfPartial = resumeIfPartial)
                 } else {
                     _notice.value = "Queued item has no playable stream URL."
@@ -5283,7 +5284,7 @@ class TvModel(
         }
         if (result.isPearTube) {
             val ptEntry = result.entry
-            if (ptEntry != null && ptEntry.streamUrl.isNotBlank()) {
+            if (ptEntry != null && isPlayableEntryTarget(ptEntry.key, ptEntry.streamUrl, ptEntry.locked, ptEntry.sourceKind)) {
                 val enrichedEntry = TvStateLogic.enrichP2PEntryWithTarget(
                     entry = ptEntry,
                     canonicalTarget = canonicalTarget,

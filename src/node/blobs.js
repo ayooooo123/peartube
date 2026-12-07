@@ -1561,7 +1561,7 @@ export async function createBlobs(ctx) {
     if (!isWorklet && !info?.head) lastHttpViewAt = Date.now()
     let blobLocal = false
     if (!isOwnedBlob(hex)) {
-      const core = await blobCore(hex).catch(() => null)
+      const core = await blobCore(hex, { sourceKey: info?.sourceKey || null }).catch(() => null)
       blobLocal = await hasBlobLocally(core, info?.blob)
       if (core && core.peers.length === 0 && !blobLocal) ctx.net.refreshAllOverlayTopics()
       const copy =

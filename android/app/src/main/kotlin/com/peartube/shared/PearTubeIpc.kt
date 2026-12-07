@@ -303,6 +303,22 @@ fun isP2PMediaTarget(
     return host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "peartube.ipc"
 }
 
+/**
+ * Returns true when a PearTube catalog entry is playable locally — either via a non-blank HTTP
+ * [streamUrl] or directly over binary HRPC (`mediaOpen`/`mediaRead`) when [binaryRpcActive] is true.
+ */
+fun isPlayableEntryTarget(
+    key: String,
+    streamUrl: String,
+    locked: Boolean = false,
+    sourceKind: String = "",
+    binaryRpcActive: Boolean = ActiveEngineBridge.current()?.isBinaryRpc == true,
+): Boolean {
+    if (locked) return false
+    if (streamUrl.isNotBlank()) return true
+    return binaryRpcActive && isP2PMediaTarget(key, streamUrl, locked = false, sourceKind = sourceKind)
+}
+
 private val LEGACY_ART_PATH = Regex("^/v1/(poster|backdrop|logo)/(tt\\d{5,10})$")
 private val ART_HASH_QUERY = Regex("(?:^|&)hash=([0-9a-f]{64})(?:&|$)")
 

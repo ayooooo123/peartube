@@ -65,6 +65,14 @@ internal object BareRpcWire {
         return frame(enc.toByteArray())
     }
 
+    fun encodeStreamOpenAck(id: Long): ByteArray {
+        val enc = CompactEncoder(16)
+        enc.uint(TYPE_STREAM)
+        enc.uint(id)
+        enc.uint(STREAM_RESPONSE or STREAM_OPEN)
+        return frame(enc.toByteArray())
+    }
+
     fun encodeStreamDestroy(id: Long, message: String = "Cancelled", code: String = "CANCELLED"): ByteArray {
         val enc = CompactEncoder(32 + message.length + code.length)
         enc.uint(TYPE_STREAM)
@@ -317,9 +325,29 @@ class BareRpcSession(
                             st.pushEnd()
                         }
                     } else {
-                        // Response stream opened; chunks arrive in subsequent TYPE_STREAM frames.
-                        if ((streamFlags and BareRpcWire.STREAM_END) != 0L) {
-                            pendingStreams.remove(id)?.pushEnd()
+                        // Response stream opened; bare-rpc@2.0.0's RPCOutgoingStream waits in _open()
+                        // until the client acknowledges with TYPE_STREAM (STREAM_RESPONSE | STREAM_OPEN).
+                        val unexpectedUnary = pendingUnary.remove(id)
+                        if (unexpectedUnary != null) {
+                            runCatching {
+                                sendFrame(
+                                    BareRpcWire.encodeStreamDestroy(
+                                        id,
+                                        "Unexpected streaming response",
+                                        "UNEXPECTED_STREAM",
+                                    ),
+                                )
+                            }
+                            unexpectedUnary.completeExceptionally(
+                                BareRpcRemoteException("Unexpected streaming response", "UNEXPECTED_STREAM"),
+                            )
+                        } else if (pendingStreams.containsKey(id)) {
+                            if ((streamFlags and BareRpcWire.STREAM_OPEN) != 0L) {
+                                runCatching { sendFrame(BareRpcWire.encodeStreamOpenAck(id)) }
+                            }
+                            if ((streamFlags and (BareRpcWire.STREAM_END or BareRpcWire.STREAM_CLOSE)) != 0L) {
+                                pendingStreams.remove(id)?.pushEnd()
+                            }
                         }
                     }
                 }
@@ -337,7 +365,7 @@ class BareRpcSession(
                         if ((flags and BareRpcWire.STREAM_DATA) != 0L) {
                             stream.pushChunk(dec.buffer())
                         }
-                        if ((flags and BareRpcWire.STREAM_END) != 0L) {
+                        if ((flags and (BareRpcWire.STREAM_END or BareRpcWire.STREAM_CLOSE)) != 0L) {
                             pendingStreams.remove(id)
                             stream.pushEnd()
                         }

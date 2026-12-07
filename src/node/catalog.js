@@ -324,6 +324,8 @@ export function createCatalog(ctx) {
       if (subMatch[1] === ctx.channel.primaryKey) {
         const cached = primaryCachedEntry(subMatch[2])
         if (cached) {
+          if (cached.blobs)
+            ctx.replication.registerKey(cached.blobs, `channel:${ctx.channel.primaryKey}`)
           if (cached.wrappedKey) ctx.blobs.resolveVideoKey(cached, ctx.channel.primaryKey)
           return cached
         }
@@ -337,6 +339,7 @@ export function createCatalog(ctx) {
       if (!src) return null
       if (src.hydrated && src.bySub.has(subMatch[2])) {
         const cachedOp = src.bySub.get(subMatch[2])
+        if (cachedOp?.blobs) ctx.replication.registerKey(cachedOp.blobs, `channel:${src.key}`)
         if (cachedOp?.wrappedKey) ctx.blobs.resolveVideoKey(cachedOp, src.key)
         return cachedOp
       }

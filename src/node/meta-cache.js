@@ -22,6 +22,11 @@ import {
   encodeDetail
 } from '../meta-wire.js'
 import { sniffArtHeader } from '../meta-image.js'
+import {
+  MAX_SEGMENTS_BYTES,
+  decodeSegmentsCacheRecord,
+  encodeSegmentsCacheRecord
+} from '../meta-segments.js'
 import { asMimeCode } from './meta-helpers.js'
 
 const ART_MAGIC_0 = 0x50
@@ -247,7 +252,10 @@ function createRecordDiskCache(
     }
     try {
       const rec = decode(raw)
-      if (rec.id !== cid) return null
+      if (!rec || rec.id !== cid) {
+        dropHash(h)
+        return null
+      }
       const sz = raw.byteLength
       if (index.has(h)) {
         totalBytes = Math.max(0, totalBytes - index.get(h))
@@ -333,6 +341,21 @@ export function createDetailDiskCache(dir, maxDetails = 2000, maxBytes = 0) {
     maxBytes,
     encode: encodeDetail,
     decode: decodeDetail
+  })
+}
+
+export function createSegmentsDiskCache(dir, maxEntries = 4000, maxBytes = 4 * 1024 * 1024) {
+  return createRecordDiskCache(dir, '.seg', {
+    maxEntries,
+    maxBytes,
+    encode: (record) => {
+      const buf = encodeSegmentsCacheRecord(record)
+      if (buf.byteLength > MAX_SEGMENTS_BYTES) {
+        throw new Error(`Segments cache record exceeds ${MAX_SEGMENTS_BYTES} bytes`)
+      }
+      return buf
+    },
+    decode: (buf) => decodeSegmentsCacheRecord(buf)
   })
 }
 

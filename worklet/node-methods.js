@@ -46,6 +46,12 @@ export function createNodeMethods({
     },
     identity: async ({ revealMnemonic = false } = {}) =>
       (await current()).identity({ revealMnemonic }),
+    ensureVault: async () => {
+      const n = await current()
+      const res = n.ensureVault()
+      update()
+      return res
+    },
     vaultStatus: async () => (await current()).vaultStatus(),
     vaultSetup: async (params) => {
       const n = await current()
@@ -103,11 +109,13 @@ export function createNodeMethods({
       return res
     },
     pairStart: async (params) => (await current()).pairStart(params),
-    pairCancel: async () => (await current()).pairCancel(),
+    pairCancel: async ({ reason = 'cancelled' } = {}) => (await current()).pairCancel(reason),
     pairStatus: async () => (await current()).pairStatus(),
     pairApprove: async ({ requestId = '' } = {}) => (await current()).pairApprove(requestId),
-    pairDeny: async ({ requestId = '' } = {}) => (await current()).pairDeny(requestId),
+    pairDeny: async ({ requestId = '', reason = 'denied' } = {}) =>
+      (await current()).pairDeny(requestId, reason),
     pairJoin: async (params) => (await current()).pairJoin(params),
+    pairAccept: async (params) => (await current()).pairAccept(params),
     generateRecoveryPhrase: async ({ wordCount = 12 } = {}) => generateRecoveryPhrase(wordCount),
     claimDevice: async ({ masterSeed = '', mnemonic = '', alias = '' } = {}) => {
       const n = await current()

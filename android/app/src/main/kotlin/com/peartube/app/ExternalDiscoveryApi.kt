@@ -18,6 +18,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -28,6 +29,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
@@ -36,10 +38,15 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.IOException
 import java.net.HttpURLConnection
+import java.net.InetAddress
+import java.net.Socket
 import java.net.URI
 import java.net.URL
 import java.net.URLEncoder
+import javax.net.ssl.HttpsURLConnection
+import javax.net.ssl.SSLSocketFactory
 import java.security.MessageDigest
 import java.util.Base64
 import java.util.Locale
@@ -445,14 +452,14 @@ class MusicPreviewPlayer(
     }
 }
 
-private val IMDB_TT_RE = Regex("^tt[0-9]+$")
-private val IMDB_ENTRY_RE = Regex("^imdb:(tt[0-9]+)(?::.*)?$")
+private val IMDB_TT_RE = Regex("^(tt[0-9]+)(?::[a-zA-Z0-9_-]+)*$", RegexOption.IGNORE_CASE)
+private val IMDB_ENTRY_RE = Regex("^imdb:(tt[0-9]+)(?::[a-zA-Z0-9_-]+)*$", RegexOption.IGNORE_CASE)
 
 fun extractImdbId(raw: String?): String? {
     val trimmed = raw?.trim().orEmpty()
     if (trimmed.isEmpty()) return null
-    if (IMDB_TT_RE.matches(trimmed)) return trimmed
-    return IMDB_ENTRY_RE.matchEntire(trimmed)?.groupValues?.getOrNull(1)
+    val match = IMDB_TT_RE.matchEntire(trimmed) ?: IMDB_ENTRY_RE.matchEntire(trimmed)
+    return match?.groupValues?.getOrNull(1)?.lowercase(Locale.ROOT)
 }
 
 fun imdbPosterUrl(imdb: String?): String? {
@@ -520,6 +527,25 @@ object ExternalImageCache {
 
     /** Test hook: runs with the cache URL before each disk cache read. */
     @Volatile internal var diskReadHook: ((String) -> Unit)? = null
+
+    /** Test hook: overrides [HttpURLConnection] creation for testing mid-flight disconnects against local sockets. */
+    @Volatile internal var connectionFactoryForTesting: ((String) -> HttpURLConnection)? = null
+
+    private class ClearnetAttempt(val conn: HttpURLConnection, val abortJob: Job) {
+        @Volatile var canceled: Boolean = false
+        val sockets = LinkedHashSet<Socket>()
+    }
+
+    private val clearnetLock = Any()
+    private val activeClearnetAttempts = LinkedHashSet<ClearnetAttempt>()
+    private val activeProxiedJobs = LinkedHashSet<Job>()
+    private val clearnetAbortScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    @Volatile private var failClosedEnforced = false
+    private val legacyOriginsLock = Any()
+    private val rememberedLoopbackOrigins = LinkedHashSet<String>()
+    private val defaultLegacyLoopbackOrigins = listOf("http://127.0.0.1:8174", "http://127.0.0.1:8176")
+    private const val MAX_LEGACY_LOOPBACK_ORIGINS = 8
+
     private val failedUrls = ConcurrentHashMap<String, Long>()
     private val diskWriteCounter = AtomicInteger(0)
     private const val NEGATIVE_TTL_MS = 10 * 60_000L
@@ -564,12 +590,71 @@ object ExternalImageCache {
         val dir = File(context.cacheDir, "lumen-art")
         runCatching { dir.mkdirs() }
         diskCacheDir = dir
+        loadPersistedLoopbackOrigins(dir)
     }
 
     internal fun diskDirectory(): File? = diskCacheDir
 
     internal fun setDiskDirectoryForTesting(dir: File?) {
         diskCacheDir = dir
+        synchronized(legacyOriginsLock) {
+            rememberedLoopbackOrigins.clear()
+        }
+        if (dir != null) {
+            loadPersistedLoopbackOrigins(dir)
+        }
+    }
+
+    private fun extractLoopbackOrigin(rawUrl: String?): String? {
+        val clean = rawUrl?.trim()?.trimEnd('/').orEmpty()
+        if (clean.isEmpty() || !isLoopbackUrl(clean) || isVirtualIpcUrl(clean)) return null
+        val uri = runCatching { URI(clean) }.getOrNull() ?: return null
+        val scheme = uri.scheme?.lowercase(Locale.ROOT) ?: return null
+        val host = uri.host?.lowercase(Locale.ROOT) ?: return null
+        val port = uri.port
+        return if (port > 0) "$scheme://$host:$port" else "$scheme://$host"
+    }
+
+    private fun loadPersistedLoopbackOrigins(dir: File) {
+        val file = File(dir, "loopback-origins.txt")
+        if (!file.isFile) return
+        val lines = runCatching { file.readLines() }.getOrDefault(emptyList())
+        synchronized(legacyOriginsLock) {
+            for (line in lines) {
+                extractLoopbackOrigin(line)?.let { rememberedLoopbackOrigins.add(it) }
+            }
+        }
+    }
+
+    /**
+     * Records a non-IPC loopback origin (`http://127.0.0.1:<port>`, `http://localhost:<port>`,
+     * `http://[::1]:<port>`) so pre-upgrade raw-key disk cache entries for relative `/v1/...` watch
+     * records remain recoverable after restarts or upgrades onto `http://peartube.ipc`.
+     */
+    fun rememberLoopbackOrigin(rawUrl: String?) {
+        val origin = extractLoopbackOrigin(rawUrl) ?: return
+        val snapshot: List<String>
+        synchronized(legacyOriginsLock) {
+            if (rememberedLoopbackOrigins.contains(origin)) return
+            rememberedLoopbackOrigins.add(origin)
+            while (rememberedLoopbackOrigins.size > MAX_LEGACY_LOOPBACK_ORIGINS) {
+                val oldest = rememberedLoopbackOrigins.firstOrNull() ?: break
+                rememberedLoopbackOrigins.remove(oldest)
+            }
+            snapshot = rememberedLoopbackOrigins.toList()
+        }
+        val dir = diskCacheDir ?: return
+        val content = (snapshot.joinToString("\n") + "\n").toByteArray(Charsets.UTF_8)
+        writeDiskAtomic(File(dir, "loopback-origins.txt"), content)
+    }
+
+    fun knownLegacyLoopbackOrigins(): List<String> {
+        val out = LinkedHashSet<String>()
+        synchronized(legacyOriginsLock) {
+            out.addAll(rememberedLoopbackOrigins)
+        }
+        out.addAll(defaultLegacyLoopbackOrigins)
+        return out.toList()
     }
 
     fun isLoopbackUrl(rawUrl: String): Boolean {
@@ -579,6 +664,228 @@ object ExternalImageCache {
         }
         val host = runCatching { URI(trimmed).host?.lowercase(Locale.ROOT) }.getOrNull() ?: return false
         return host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "[::1]" || host == "peartube.ipc"
+    }
+
+    internal fun isVirtualIpcUrl(rawUrl: String): Boolean {
+        val trimmed = rawUrl.trim()
+        if (!trimmed.startsWith("http://", ignoreCase = true) && !trimmed.startsWith("https://", ignoreCase = true)) {
+            return false
+        }
+        return runCatching { URI(trimmed).host?.lowercase(Locale.ROOT) }.getOrNull() == "peartube.ipc"
+    }
+
+    /**
+     * Local artwork routes (`/v1/discover/thumb/...`, `/v1/providers/.../thumb/...`) whose engine handlers
+     * proxy uncached misses to clearnet. In fail-closed mode, already-cached local disk entries remain
+     * readable, but live uncached fetches to the engine are suppressed so neither JS nor pinned Rust leaks.
+     */
+    internal fun isClearnetProxiedLocalArt(rawUrl: String): Boolean {
+        val req = parseIpcArtUrl(rawUrl) ?: return false
+        return req.kind == "discover-thumb" || req.kind == "provider-thumb"
+    }
+
+    internal fun updateFailClosedPolicy(failClosed: Boolean) {
+        val attemptsToAbort: List<ClearnetAttempt>
+        val jobsToCancel: List<Job>
+        synchronized(clearnetLock) {
+            failClosedEnforced = failClosed
+            if (failClosed) {
+                attemptsToAbort = if (activeClearnetAttempts.isNotEmpty()) {
+                    activeClearnetAttempts.toList().also { list ->
+                        for (attempt in list) attempt.canceled = true
+                        activeClearnetAttempts.clear()
+                    }
+                } else {
+                    emptyList()
+                }
+                jobsToCancel = if (activeProxiedJobs.isNotEmpty()) {
+                    activeProxiedJobs.toList().also { activeProxiedJobs.clear() }
+                } else {
+                    emptyList()
+                }
+            } else {
+                attemptsToAbort = emptyList()
+                jobsToCancel = emptyList()
+            }
+        }
+        for (job in jobsToCancel) {
+            job.cancel(CancellationException("Clearnet-proxied artwork canceled by fail-closed policy"))
+        }
+        for (attempt in attemptsToAbort) {
+            abortClearnetAttempt(attempt)
+        }
+    }
+
+    private fun abortClearnetAttempt(attempt: ClearnetAttempt) {
+        val socketsToClose: List<Socket>
+        synchronized(clearnetLock) {
+            attempt.canceled = true
+            socketsToClose = attempt.sockets.toList()
+            attempt.sockets.clear()
+        }
+        attempt.abortJob.cancel(CancellationException("Clearnet connection aborted by fail-closed policy"))
+        for (sock in socketsToClose) {
+            runCatching { sock.close() }
+        }
+        if (socketsToClose.isNotEmpty()) {
+            runCatching { attempt.conn.disconnect() }
+        } else {
+            // Plain HttpURLConnection.disconnect() on OpenJDK acquires MeteredStream.readLock,
+            // which can block until readTimeout if another thread is inside input.read().
+            clearnetAbortScope.launch { runCatching { attempt.conn.disconnect() } }
+        }
+    }
+
+    private fun registerClearnetAttempt(conn: HttpURLConnection, parentJob: Job?): ClearnetAttempt? {
+        synchronized(clearnetLock) {
+            if (failClosedEnforced || ExternalDiscoveryApi.isFailClosed()) {
+                runCatching { conn.disconnect() }
+                return null
+            }
+            val attempt = ClearnetAttempt(conn, Job(parentJob))
+            activeClearnetAttempts.add(attempt)
+            return attempt
+        }
+    }
+
+    private fun unregisterClearnetAttempt(attempt: ClearnetAttempt?) {
+        if (attempt == null) return
+        synchronized(clearnetLock) {
+            activeClearnetAttempts.remove(attempt)
+            attempt.sockets.clear()
+        }
+    }
+
+    private suspend fun <T> runAbortableForAttempt(
+        attempt: ClearnetAttempt?,
+        block: () -> T,
+    ): T? {
+        if (attempt == null) return block()
+        val deferred = CompletableDeferred<Result<T>>()
+        clearnetAbortScope.launch {
+            val res = try {
+                Result.success(block())
+            } catch (e: Exception) {
+                Result.failure(e)
+            }
+            deferred.complete(res)
+        }
+        return try {
+            val outcome = withContext(attempt.abortJob) { deferred.await() }
+            outcome.getOrThrow()
+        } catch (e: CancellationException) {
+            if (!currentCoroutineContext().isActive) throw e
+            null
+        }
+    }
+
+    private fun failClosedSocketFactoryFor(
+        delegate: SSLSocketFactory,
+        attempt: ClearnetAttempt,
+    ): SSLSocketFactory = object : SSLSocketFactory() {
+        private fun checkAllowed() {
+            val blocked = synchronized(clearnetLock) {
+                failClosedEnforced || ExternalDiscoveryApi.isFailClosed() || attempt.canceled
+            }
+            if (blocked) {
+                throw IOException("Clearnet connection blocked by fail-closed policy")
+            }
+        }
+
+        private fun trackSocket(sock: Socket): Socket {
+            val blocked = synchronized(clearnetLock) {
+                if (failClosedEnforced || ExternalDiscoveryApi.isFailClosed() || attempt.canceled) {
+                    true
+                } else {
+                    attempt.sockets.add(sock)
+                    false
+                }
+            }
+            if (blocked) {
+                runCatching { sock.close() }
+                throw IOException("Clearnet connection aborted by fail-closed policy")
+            }
+            return sock
+        }
+
+        override fun getDefaultCipherSuites(): Array<String> = delegate.defaultCipherSuites
+
+        override fun getSupportedCipherSuites(): Array<String> = delegate.supportedCipherSuites
+
+        override fun createSocket(): Socket {
+            checkAllowed()
+            return trackSocket(delegate.createSocket())
+        }
+
+        override fun createSocket(s: Socket, host: String, port: Int, autoClose: Boolean): Socket {
+            checkAllowed()
+            return trackSocket(delegate.createSocket(s, host, port, autoClose))
+        }
+
+        override fun createSocket(host: String, port: Int): Socket {
+            checkAllowed()
+            return trackSocket(delegate.createSocket(host, port))
+        }
+
+        override fun createSocket(host: String, port: Int, localHost: InetAddress, localPort: Int): Socket {
+            checkAllowed()
+            return trackSocket(delegate.createSocket(host, port, localHost, localPort))
+        }
+
+        override fun createSocket(host: InetAddress, port: Int): Socket {
+            checkAllowed()
+            return trackSocket(delegate.createSocket(host, port))
+        }
+
+        override fun createSocket(address: InetAddress, port: Int, localAddress: InetAddress, localPort: Int): Socket {
+            checkAllowed()
+            return trackSocket(delegate.createSocket(address, port, localAddress, localPort))
+        }
+    }
+
+    private fun registerProxiedJob(job: Job): Boolean {
+        synchronized(clearnetLock) {
+            if (failClosedEnforced || ExternalDiscoveryApi.isFailClosed()) {
+                return false
+            }
+            activeProxiedJobs.add(job)
+            return true
+        }
+    }
+
+    private fun unregisterProxiedJob(job: Job) {
+        synchronized(clearnetLock) {
+            activeProxiedJobs.remove(job)
+        }
+    }
+
+    internal fun isCompatibleLegacyLoopbackUrl(url: String, legacyUrl: String): Boolean {
+        val cleanUrl = url.trim()
+        val cleanLegacy = legacyUrl.trim()
+        if (cleanLegacy.isEmpty() || !isLoopbackUrl(cleanUrl) || !isLoopbackUrl(cleanLegacy)) return false
+        if (diskCacheKey(cleanLegacy) == diskCacheKey(cleanUrl)) return true
+        val legacyReq = parseIpcArtUrl(cleanLegacy)
+        val curReq = parseIpcArtUrl(cleanUrl)
+        if (legacyReq != null && curReq != null && legacyReq.kind == "p2p" && legacyReq.id.length == 64) {
+            val curHash = curReq.id.substringAfter(':', "")
+            if (curHash.equals(legacyReq.id, ignoreCase = true)) return true
+        }
+        return false
+    }
+
+    /**
+     * Canonical disk-cache key for [url]. Local loopback URLs (`127.0.0.1:<port>`, `localhost:<port>`,
+     * `[::1]:<port>`, and `peartube.ipc`) collapse to a single host-independent origin so cached artwork
+     * survives ephemeral loopback port changes and JS-HTTP <-> Rust-IPC upgrades.
+     */
+    internal fun diskCacheKey(url: String): String {
+        val trimmed = url.trim()
+        if (!isLoopbackUrl(trimmed)) return trimmed
+        val uri = runCatching { URI(trimmed) }.getOrNull() ?: return trimmed
+        val path = uri.rawPath.orEmpty()
+        if (path.isEmpty()) return trimmed
+        val query = uri.rawQuery?.takeIf { it.isNotEmpty() }?.let { "?$it" }.orEmpty()
+        return "http://peartube.ipc$path$query"
     }
 
     fun isAllowedUrl(rawUrl: String): Boolean {
@@ -736,6 +1043,7 @@ object ExternalImageCache {
         maxWidthPx: Int = DEFAULT_MAX_WIDTH_PX,
         maxHeightPx: Int = DEFAULT_MAX_HEIGHT_PX,
         opaque: Boolean = true,
+        legacyCacheUrls: List<String> = emptyList(),
     ): ImageBitmap? {
         val url = normalizeImageUrl(rawUrl)
         if (!isAllowedUrl(url)) return null
@@ -750,7 +1058,7 @@ object ExternalImageCache {
         }
         var result: Loaded? = null
         try {
-            val fetched = fetchAndDecodeBitmap(url, maxWidthPx, maxHeightPx, opaque)
+            val fetched = fetchAndDecodeBitmap(url, maxWidthPx, maxHeightPx, opaque, legacyCacheUrls)
             // A clearnet stand-in stays out of the memory cache, so P2P art that arrives later replaces it.
             result = fetched?.let {
                 if (it.standIn) Loaded(it.bitmap.asImageBitmap(), true) else Loaded(putAndroidBitmap(key, it.bitmap), false)
@@ -767,34 +1075,138 @@ object ExternalImageCache {
         maxWidthPx: Int = DEFAULT_MAX_WIDTH_PX,
         maxHeightPx: Int = DEFAULT_MAX_HEIGHT_PX,
         opaque: Boolean = true,
+        legacyCacheUrls: List<String> = emptyList(),
     ): Bitmap? {
         val url = normalizeImageUrl(rawUrl)
         if (!isAllowedUrl(url)) return null
         if (ExternalDiscoveryApi.isFailClosed() && !isLoopbackUrl(url)) return null
         getCachedBitmap(url, maxWidthPx, maxHeightPx)?.let { return it }
-        val fetched = fetchAndDecodeBitmap(url, maxWidthPx, maxHeightPx, opaque) ?: return null
+        val fetched = fetchAndDecodeBitmap(url, maxWidthPx, maxHeightPx, opaque, legacyCacheUrls) ?: return null
         if (fetched.standIn) return fetched.bitmap.takeUnless { ExternalDiscoveryApi.isFailClosed() }
         putAndroidBitmap(cacheKey(url, maxWidthPx, maxHeightPx), fetched.bitmap)
         return fetched.bitmap
     }
 
-    private fun readDisk(url: String, maxWidthPx: Int, maxHeightPx: Int, opaque: Boolean): Bitmap? {
+    private fun buildLegacyDiskCandidates(
+        dir: File,
+        trimmed: String,
+        canonical: File,
+        legacyCacheUrls: List<String>,
+    ): LinkedHashMap<String, Pair<File, Boolean>> {
+        val candidates = LinkedHashMap<String, Pair<File, Boolean>>()
+        candidates[canonical.name] = canonical to false
+        if (diskCacheKey(trimmed) != trimmed) {
+            val legacySelf = File(dir, "${sha256Hex(trimmed)}.img")
+            candidates.putIfAbsent(legacySelf.name, legacySelf to true)
+        }
+        for (rawLegacy in legacyCacheUrls) {
+            val cleanLegacy = normalizeImageUrl(rawLegacy)
+            if (isCompatibleLegacyLoopbackUrl(trimmed, cleanLegacy)) {
+                val legacyFile = File(dir, "${sha256Hex(cleanLegacy)}.img")
+                candidates.putIfAbsent(legacyFile.name, legacyFile to true)
+            }
+        }
+        if (isLoopbackUrl(trimmed)) {
+            val uri = runCatching { URI(trimmed) }.getOrNull()
+            val path = uri?.rawPath.orEmpty()
+            if (path.isNotEmpty()) {
+                val query = uri?.rawQuery?.takeIf { it.isNotEmpty() }?.let { "?$it" }.orEmpty()
+                for (origin in knownLegacyLoopbackOrigins()) {
+                    val candidateUrl = "$origin$path$query"
+                    val legacyFile = File(dir, "${sha256Hex(candidateUrl)}.img")
+                    candidates.putIfAbsent(legacyFile.name, legacyFile to true)
+                }
+            }
+        }
+        return candidates
+    }
+
+    internal fun readDiskBytes(url: String, legacyCacheUrls: List<String> = emptyList()): ByteArray? {
         diskReadHook?.invoke(url)
-        val file = diskFileFor(url)
-        if (file == null || !file.isFile || file.length() <= 0L) return null
-        val bmp = runCatching { decodeSampledBitmap(file.path, maxWidthPx, maxHeightPx, opaque) }.getOrNull()
-        if (bmp == null) runCatching { file.delete() }
-        return bmp
+        val dir = diskCacheDir ?: return null
+        val canonical = diskFileFor(url) ?: return null
+        val trimmed = url.trim()
+        val candidates = buildLegacyDiskCandidates(dir, trimmed, canonical, legacyCacheUrls)
+        for ((file, needsMigration) in candidates.values) {
+            if (!file.isFile || file.length() <= 0L) continue
+            val bytes = runCatching { file.readBytes() }.getOrNull()
+            if (bytes != null && bytes.isNotEmpty()) {
+                if (needsMigration) {
+                    writeDiskAtomic(canonical, bytes)
+                }
+                return bytes
+            }
+        }
+        return null
+    }
+
+    private fun readDisk(
+        url: String,
+        maxWidthPx: Int,
+        maxHeightPx: Int,
+        opaque: Boolean,
+        legacyCacheUrls: List<String> = emptyList(),
+    ): Bitmap? {
+        diskReadHook?.invoke(url)
+        val dir = diskCacheDir ?: return null
+        val canonical = diskFileFor(url) ?: return null
+        val trimmed = url.trim()
+        val candidates = buildLegacyDiskCandidates(dir, trimmed, canonical, legacyCacheUrls)
+        for ((file, needsMigration) in candidates.values) {
+            if (!file.isFile || file.length() <= 0L) continue
+            val bytes = runCatching { file.readBytes() }.getOrNull() ?: continue
+            val bmp = if (bytes.isNotEmpty()) {
+                runCatching { decodeSampledBitmap(bytes, maxWidthPx, maxHeightPx, opaque) }.getOrNull()
+            } else {
+                null
+            }
+            if (bmp != null) {
+                if (needsMigration) {
+                    writeDiskAtomic(canonical, bytes)
+                }
+                return bmp
+            }
+            runCatching { file.delete() }
+        }
+        return null
     }
 
     // Privacy modes can turn on while a fetch runs, so every network hop reads them live.
-    private fun blockedNow(url: String): Boolean = ExternalDiscoveryApi.isFailClosed() && !isLoopbackUrl(url)
+    private fun blockedNow(url: String): Boolean =
+        (failClosedEnforced || ExternalDiscoveryApi.isFailClosed()) && !isLoopbackUrl(url)
+
+    private fun blockedProxiedArtNow(url: String): Boolean =
+        (failClosedEnforced || ExternalDiscoveryApi.isFailClosed()) && isClearnetProxiedLocalArt(url)
+
+    private fun failClosedActiveLocked(): Boolean = synchronized(clearnetLock) {
+        failClosedEnforced || ExternalDiscoveryApi.isFailClosed()
+    }
+
+    private fun resolveEngineArtRequest(ipcArtReq: ArtGetReq, supportsTitleArt: Boolean): ArtGetReq {
+        val baseReq = engineArtReq(ipcArtReq, supportsTitleArt)
+        if (supportsTitleArt || baseReq.kind == "p2p") return baseReq
+        if (ipcArtReq.kind != "poster" && ipcArtReq.kind != "backdrop") return baseReq
+        val tt = ipcArtReq.id.substringBefore(':')
+        val cachedUrl = when (ipcArtReq.kind) {
+            "poster" -> ExternalDiscoveryApi.cachedImdbPosterUrl(tt)
+            "backdrop" -> ExternalDiscoveryApi.cachedImdbBackdropUrl(tt)
+            else -> null
+        } ?: return baseReq
+        val parsed = parseIpcArtUrl(cachedUrl) ?: return baseReq
+        val hash = when {
+            parsed.kind == "p2p" && parsed.id.length == 64 -> parsed.id
+            parsed.id.contains(':') -> parsed.id.substringAfter(':').takeIf { it.length == 64 }
+            else -> null
+        } ?: return baseReq
+        return ArtGetReq("p2p", hash, "")
+    }
 
     private suspend fun fetchAndDecodeBitmap(
         url: String,
         maxWidthPx: Int,
         maxHeightPx: Int,
         opaque: Boolean,
+        legacyCacheUrls: List<String> = emptyList(),
     ): Fetched? = withContext(Dispatchers.IO) {
         if (blockedNow(url)) return@withContext null
 
@@ -803,27 +1215,67 @@ object ExternalImageCache {
             return@withContext null
         }
 
-        // Tier 2: Persistent disk cache
+        // Tier 2: Persistent disk cache (including pre-upgrade raw-origin loopback entries)
         val diskFile = diskFileFor(url)
-        readDisk(url, maxWidthPx, maxHeightPx, opaque)?.let { return@withContext Fetched(it, standIn = false) }
+        readDisk(url, maxWidthPx, maxHeightPx, opaque, legacyCacheUrls)?.let {
+            return@withContext Fetched(it, standIn = false)
+        }
+
+        // In fail-closed mode, never ask the engine to fetch uncached clearnet-proxied discover/provider thumbs.
+        if (blockedProxiedArtNow(url)) {
+            return@withContext null
+        }
 
         // Tier 2.5: Direct HRPC binary artwork fetch for local peer URLs (zero loopback HTTP).
         // When this device holds no P2P bytes for a title's art (`/v1/poster/<tt>` and the like), the clearnet
         // copy loads instead unless privacy modes block it.
         var networkUrl = url
         val ipcArtReq = parseIpcArtUrl(url)
+        val isVirtualIpc = isVirtualIpcUrl(url)
         val activeBridge = if (ipcArtReq != null) ActiveEngineBridge.current()?.takeIf { it.isBinaryRpc } else null
+        val waitingForIpcBridge = isVirtualIpc && (activeBridge == null || !ActiveEngineBridge.isApiReady())
         if (ipcArtReq != null && activeBridge != null) {
-            val ipcBytes = try {
-                val req = engineArtReq(ipcArtReq, activeBridge.supportsTitleArt)
-                activeBridge.artGet(req).takeIf { it.found && it.bytes.isNotEmpty() && it.bytes.size <= 5 * 1024 * 1024 }?.bytes
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Exception) {
-                null
+            val isProxiedEngineFetch = isClearnetProxiedLocalArt(url)
+            val ipcBytes = if (isProxiedEngineFetch) {
+                val proxyJob = Job(coroutineContext[Job])
+                if (!registerProxiedJob(proxyJob)) {
+                    proxyJob.cancel()
+                    return@withContext null
+                }
+                try {
+                    withContext(proxyJob) {
+                        val req = resolveEngineArtRequest(ipcArtReq, activeBridge.supportsTitleArt)
+                        activeBridge.artGet(req).takeIf { it.found && it.bytes.isNotEmpty() && it.bytes.size <= 5 * 1024 * 1024 }?.bytes
+                    }
+                } catch (e: CancellationException) {
+                    if (!coroutineContext.isActive) throw e
+                    return@withContext null
+                } catch (_: Exception) {
+                    null
+                } finally {
+                    unregisterProxiedJob(proxyJob)
+                    proxyJob.cancel()
+                }
+            } else {
+                try {
+                    val req = resolveEngineArtRequest(ipcArtReq, activeBridge.supportsTitleArt)
+                    activeBridge.artGet(req).takeIf { it.found && it.bytes.isNotEmpty() && it.bytes.size <= 5 * 1024 * 1024 }?.bytes
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    null
+                }
             }
             if (ipcBytes != null) {
+                // Re-check fail-closed after an in-flight engine proxy discover/provider fetch completes
+                // so a privacy toggle mid-flight never writes or returns proxied clearnet bytes.
+                if (blockedProxiedArtNow(url)) {
+                    return@withContext null
+                }
                 val decoded = runCatching { decodeSampledBitmap(ipcBytes, maxWidthPx, maxHeightPx, opaque) }.getOrNull()
+                if (blockedProxiedArtNow(url)) {
+                    return@withContext null
+                }
                 if (decoded != null) {
                     failedUrls.remove(url)
                     writeDiskAtomic(diskFile, ipcBytes)
@@ -834,20 +1286,33 @@ object ExternalImageCache {
             }
             val fallback = clearnetArtUrl(ipcArtReq)?.takeUnless { blockedNow(it) }
             if (fallback == null) {
-                failedUrls[url] = System.currentTimeMillis()
+                if (!waitingForIpcBridge) {
+                    failedUrls[url] = System.currentTimeMillis()
+                }
                 return@withContext null
             }
+            networkUrl = fallback
+        } else if (waitingForIpcBridge) {
+            // `peartube.ipc` is a virtual non-DNS host; never open an HTTP socket to it when the HRPC bridge
+            // is not attached (cold-start race or ABI v1 fallback). Fall back to clearnet title art if allowed,
+            // otherwise return null without poisoning the 10-minute negative cache.
+            val fallback = ipcArtReq?.let(::clearnetArtUrl)?.takeUnless { blockedNow(it) }
+                ?: return@withContext null
             networkUrl = fallback
         }
 
         // Network fetch with explicit hop-by-hop redirect enforcement
         var currentUrl = networkUrl
         var conn: HttpURLConnection? = null
+        var registeredClearnetAttempt: ClearnetAttempt? = null
         try {
             var redirects = 0
             while (true) {
                 if (!isAllowedUrl(currentUrl)) return@withContext null
                 if (blockedNow(currentUrl)) return@withContext null
+                if (blockedProxiedArtNow(url) || blockedProxiedArtNow(currentUrl)) {
+                    return@withContext null
+                }
                 // A clearnet stand-in that loaded before comes from its own disk entry. Privacy modes can turn on
                 // during that read, so check them again before the image is returned or a request starts.
                 if (isStandIn(url, currentUrl)) {
@@ -855,8 +1320,12 @@ object ExternalImageCache {
                     if (blockedNow(currentUrl)) return@withContext null
                     if (cached != null) return@withContext Fetched(cached, standIn = true)
                 }
+                unregisterClearnetAttempt(registeredClearnetAttempt)
+                registeredClearnetAttempt?.abortJob?.cancel()
+                registeredClearnetAttempt = null
                 conn?.let { runCatching { it.disconnect() } }
-                conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+                val opened = (connectionFactoryForTesting?.invoke(currentUrl)
+                    ?: (URL(currentUrl).openConnection() as HttpURLConnection)).apply {
                     requestMethod = "GET"
                     connectTimeout = 5_000
                     readTimeout = 8_000
@@ -867,28 +1336,58 @@ object ExternalImageCache {
                     )
                     setRequestProperty("Accept", "image/webp,image/png,image/jpeg,image/gif,*/*;q=0.8")
                 }
-                // Last check before the connection opens.
-                if (blockedNow(currentUrl)) return@withContext null
-                if (!isLoopbackUrl(currentUrl)) ExternalDiscoveryApi.clearnetRequestHook?.invoke(currentUrl)
-                val code = conn.responseCode
+                conn = opened
+                val isClearnetHop = !isLoopbackUrl(currentUrl)
+                val requiresFailClosedAbort = isClearnetHop ||
+                    isClearnetProxiedLocalArt(url) ||
+                    isClearnetProxiedLocalArt(currentUrl)
+                if (requiresFailClosedAbort) {
+                    val attempt = registerClearnetAttempt(opened, coroutineContext[Job]) ?: return@withContext null
+                    registeredClearnetAttempt = attempt
+                    if (opened is HttpsURLConnection) {
+                        opened.sslSocketFactory = failClosedSocketFactoryFor(opened.sslSocketFactory, attempt)
+                    }
+                    if (isClearnetHop) {
+                        ExternalDiscoveryApi.clearnetRequestHook?.invoke(currentUrl)
+                    }
+                    if (attempt.canceled || failClosedActiveLocked()) {
+                        abortClearnetAttempt(attempt)
+                        return@withContext null
+                    }
+                    // Explicitly connect and re-check policy immediately before responseCode sends HTTP headers;
+                    // for HTTPS, failClosedSocketFactoryFor also blocks/closes sockets atomically under clearnetLock.
+                    runAbortableForAttempt(attempt) { opened.connect() } ?: return@withContext null
+                    if (attempt.canceled || failClosedActiveLocked()) {
+                        abortClearnetAttempt(attempt)
+                        return@withContext null
+                    }
+                } else if (blockedNow(currentUrl) || blockedProxiedArtNow(url) || blockedProxiedArtNow(currentUrl)) {
+                    return@withContext null
+                }
+                val code = runAbortableForAttempt(registeredClearnetAttempt) { opened.responseCode }
+                    ?: return@withContext null
+                if (requiresFailClosedAbort && (registeredClearnetAttempt?.canceled == true || failClosedActiveLocked())) {
+                    registeredClearnetAttempt?.let(::abortClearnetAttempt) ?: runCatching { opened.disconnect() }
+                    return@withContext null
+                }
                 if (code in 300..399) {
-                    val location = conn.getHeaderField("Location")?.trim().orEmpty()
+                    val location = opened.getHeaderField("Location")?.trim().orEmpty()
                     if (location.isEmpty() || redirects >= 5) {
-                        failedUrls[url] = System.currentTimeMillis()
+                        if (!waitingForIpcBridge) failedUrls[url] = System.currentTimeMillis()
                         return@withContext null
                     }
                     val resolvedNext = runCatching { URL(URL(currentUrl), location).toString() }.getOrNull()
                     if (resolvedNext.isNullOrBlank()) {
-                        failedUrls[url] = System.currentTimeMillis()
+                        if (!waitingForIpcBridge) failedUrls[url] = System.currentTimeMillis()
                         return@withContext null
                     }
                     val nextUrl = normalizeImageUrl(resolvedNext)
                     if (blockedNow(nextUrl)) {
-                        failedUrls[url] = System.currentTimeMillis()
+                        if (!waitingForIpcBridge) failedUrls[url] = System.currentTimeMillis()
                         return@withContext null
                     }
                     if (!isAllowedUrl(nextUrl)) {
-                        failedUrls[url] = System.currentTimeMillis()
+                        if (!waitingForIpcBridge) failedUrls[url] = System.currentTimeMillis()
                         return@withContext null
                     }
                     currentUrl = nextUrl
@@ -896,37 +1395,64 @@ object ExternalImageCache {
                     continue
                 }
                 if (code !in 200..299) {
-                    failedUrls[url] = System.currentTimeMillis()
+                    if (!waitingForIpcBridge) failedUrls[url] = System.currentTimeMillis()
                     return@withContext null
                 }
                 break
             }
             val activeConn = conn ?: return@withContext null
-            val finalUrl = activeConn.url?.toString().orEmpty().ifEmpty { currentUrl }
-            if (!isAllowedUrl(finalUrl)) return@withContext null
-            if (blockedNow(finalUrl)) return@withContext null
-            val bytes = activeConn.inputStream.use { input ->
-                val out = ByteArrayOutputStream()
-                val buf = ByteArray(16 * 1024)
-                var total = 0
-                while (true) {
-                    val n = input.read(buf)
-                    if (n < 0) break
-                    total += n
-                    if (total > 5 * 1024 * 1024) return@withContext null
-                    out.write(buf, 0, n)
-                }
-                out.toByteArray()
+            val finalUrl = if (connectionFactoryForTesting != null) {
+                currentUrl
+            } else {
+                activeConn.url?.toString().orEmpty().ifEmpty { currentUrl }
             }
-            if (blockedNow(finalUrl)) return@withContext null
+            if (!isAllowedUrl(finalUrl)) return@withContext null
+            if (blockedNow(finalUrl) || blockedProxiedArtNow(url) || blockedProxiedArtNow(finalUrl)) {
+                return@withContext null
+            }
+            val bytes = runAbortableForAttempt(registeredClearnetAttempt) {
+                activeConn.inputStream.use { input ->
+                    val out = ByteArrayOutputStream()
+                    val buf = ByteArray(16 * 1024)
+                    var total = 0
+                    while (true) {
+                        if (registeredClearnetAttempt?.canceled == true ||
+                            blockedNow(finalUrl) ||
+                            blockedProxiedArtNow(url) ||
+                            blockedProxiedArtNow(finalUrl)
+                        ) {
+                            return@runAbortableForAttempt null
+                        }
+                        val n = input.read(buf)
+                        if (n < 0) break
+                        if (registeredClearnetAttempt?.canceled == true ||
+                            blockedNow(finalUrl) ||
+                            blockedProxiedArtNow(url) ||
+                            blockedProxiedArtNow(finalUrl)
+                        ) {
+                            return@runAbortableForAttempt null
+                        }
+                        total += n
+                        if (total > 5 * 1024 * 1024) return@runAbortableForAttempt null
+                        out.write(buf, 0, n)
+                    }
+                    out.toByteArray()
+                }
+            } ?: return@withContext null
+            if (blockedNow(finalUrl) || blockedProxiedArtNow(url) || blockedProxiedArtNow(finalUrl)) {
+                return@withContext null
+            }
             val decoded = decodeSampledBitmap(bytes, maxWidthPx, maxHeightPx, opaque)
+            if (blockedNow(finalUrl) || blockedProxiedArtNow(url) || blockedProxiedArtNow(finalUrl)) {
+                return@withContext null
+            }
             if (decoded != null) {
                 failedUrls.remove(url)
                 writeDiskAtomic(diskFileFor(diskCacheUrl(url, finalUrl)), bytes)
                 if (!blockedNow(finalUrl) && !isLoopbackUrl(finalUrl)) {
                     ExternalDiscoveryApi.writeThroughArtBytes(finalUrl, bytes, decoded)
                 }
-            } else {
+            } else if (!waitingForIpcBridge) {
                 failedUrls[url] = System.currentTimeMillis()
             }
             decoded?.let { Fetched(it, standIn = isStandIn(url, finalUrl)) }
@@ -934,28 +1460,37 @@ object ExternalImageCache {
             if (e is CancellationException) throw e
             null
         } finally {
-            runCatching { conn?.disconnect() }
+            val attemptToClean = registeredClearnetAttempt
+            unregisterClearnetAttempt(attemptToClean)
+            attemptToClean?.abortJob?.cancel()
+            if (attemptToClean?.canceled != true) {
+                runCatching { conn?.disconnect() }
+            }
         }
     }
 
-    private fun diskFileFor(url: String): File? {
+    internal fun diskFileFor(url: String): File? {
         val dir = diskCacheDir ?: return null
-        return File(dir, "${sha256Hex(url)}.img")
+        return File(dir, "${sha256Hex(diskCacheKey(url))}.img")
     }
 
-    private fun writeDiskAtomic(target: File?, bytes: ByteArray) {
+    internal fun writeDiskAtomic(target: File?, bytes: ByteArray) {
         val file = target ?: return
         val dir = file.parentFile ?: return
+        var tmp: File? = null
         runCatching {
             if (!dir.exists()) dir.mkdirs()
-            val tmp = File(dir, "${file.name}.tmp")
-            tmp.writeBytes(bytes)
-            if (!tmp.renameTo(file)) {
-                tmp.delete()
+            val created = File.createTempFile("${file.name}.", ".tmp", dir)
+            tmp = created
+            created.writeBytes(bytes)
+            if (!created.renameTo(file)) {
+                runCatching { created.delete() }
             }
             if (diskWriteCounter.incrementAndGet() % PRUNE_EVERY_N_WRITES == 0) {
                 pruneDiskCacheIfNeeded(dir)
             }
+        }.onFailure {
+            tmp?.let { runCatching { it.delete() } }
         }
     }
 
@@ -1081,6 +1616,29 @@ object ExternalDiscoveryApi {
     private const val VISITOR_DATA_TTL_MS = 15 * 60_000L
     private const val P2P_MISS_TTL_MS = 2 * 60_000L
 
+    private fun rebaseP2pArtHashCache(
+        cache: ConcurrentHashMap<String, String>,
+        kind: String,
+        newBase: String?,
+    ) {
+        val preserved = HashMap<String, String>()
+        for ((tt, existingUrl) in cache.entries) {
+            val req = parseIpcArtUrl(existingUrl) ?: continue
+            val hash = when {
+                req.kind == "p2p" && req.id.length == 64 -> req.id
+                req.id.contains(':') -> req.id.substringAfter(':').takeIf { it.length == 64 }
+                else -> null
+            } ?: continue
+            preserved[tt] = if (newBase.isNullOrEmpty()) {
+                "/v1/$kind/$tt?hash=$hash"
+            } else {
+                "$newBase/v1/$kind/$tt?hash=$hash"
+            }
+        }
+        cache.clear()
+        cache.putAll(preserved)
+    }
+
     /**
      * Thread-safe runtime configuration for P2P-first metadata & fail-closed privacy mode.
      * Updated by [AppModel] whenever the loopback API URL, Private Routing, or P2P-only toggle changes.
@@ -1090,12 +1648,19 @@ object ExternalDiscoveryApi {
         val changed = localApiBaseUrl != normalized || failClosedMeta != failClosed
         localApiBaseUrl = normalized
         failClosedMeta = failClosed
+        ExternalImageCache.updateFailClosedPolicy(failClosed)
+        ActiveEngineBridge.setApiReady(normalized != null)
+        if (normalized != null) {
+            ExternalImageCache.rememberLoopbackOrigin(normalized)
+        }
         if (changed) {
             titleMetaCache.clear()
             cinemaDiscoverCache.clear()
             titleImdbCache.clear()
-            imdbPosterUrlCache.clear()
-            imdbBackdropUrlCache.clear()
+            // Preserve verified 64-hex P2P art hashes across origin, null-restart, and privacy transitions so pinned
+            // Rust ABI v2 can still resolve locally held P2P artwork in private mode, while dropping clearnet URLs.
+            rebaseP2pArtHashCache(imdbPosterUrlCache, "poster", normalized)
+            rebaseP2pArtHashCache(imdbBackdropUrlCache, "backdrop", normalized)
             imdbP2pMissCache.clear()
             albumArtNegativeCache.clear()
             ytmSearchCache.clear()
@@ -1110,13 +1675,27 @@ object ExternalDiscoveryApi {
         }
     }
 
+    internal fun clearImdbArtUrlCachesForTesting() {
+        imdbPosterUrlCache.clear()
+        imdbBackdropUrlCache.clear()
+    }
+
     fun isFailClosed(): Boolean = failClosedMeta
 
     fun currentLocalApiBaseUrl(): String? = localApiBaseUrl
 
-    fun cachedImdbPosterUrl(tt: String): String? = imdbPosterUrlCache[tt]?.takeIf { it.isNotEmpty() }
+    private fun resolveCachedImdbArtUrl(raw: String?): String? {
+        val clean = raw?.trim().orEmpty()
+        if (clean.isEmpty()) return null
+        if (!clean.startsWith("/")) return clean
+        val base = localApiBaseUrl
+            ?: if (ActiveEngineBridge.current()?.isBinaryRpc == true) "http://peartube.ipc" else return null
+        return "$base$clean"
+    }
 
-    fun cachedImdbBackdropUrl(tt: String): String? = imdbBackdropUrlCache[tt]?.takeIf { it.isNotEmpty() }
+    fun cachedImdbPosterUrl(tt: String): String? = resolveCachedImdbArtUrl(imdbPosterUrlCache[tt])
+
+    fun cachedImdbBackdropUrl(tt: String): String? = resolveCachedImdbArtUrl(imdbBackdropUrlCache[tt])
 
     internal fun localLegacyArtUrl(tt: String, isBackdrop: Boolean): String? =
         localLegacyArtUrl(tt, kind = if (isBackdrop) "backdrop" else "poster")
@@ -1304,7 +1883,7 @@ object ExternalDiscoveryApi {
      */
     suspend fun resolveImdbPosterUrl(imdb: String?): String? = withContext(Dispatchers.IO) {
         val tt = extractImdbId(imdb) ?: return@withContext null
-        imdbPosterUrlCache[tt]?.takeIf { it.isNotEmpty() }?.let { return@withContext it }
+        cachedImdbPosterUrl(tt)?.let { return@withContext it }
         if (localApiBaseUrl != null) {
             val missedAt = imdbP2pMissCache[tt]
             if (missedAt == null || System.currentTimeMillis() - missedAt >= P2P_MISS_TTL_MS) {
@@ -1330,8 +1909,8 @@ object ExternalDiscoveryApi {
      */
     suspend fun resolveImdbArtUrls(imdb: String?): Pair<String?, String?> = withContext(Dispatchers.IO) {
         val tt = extractImdbId(imdb) ?: return@withContext (null to null)
-        val cachedBackdrop = imdbBackdropUrlCache[tt]?.takeIf { it.isNotEmpty() }
-        val cachedPoster = imdbPosterUrlCache[tt]?.takeIf { it.isNotEmpty() }
+        val cachedBackdrop = cachedImdbBackdropUrl(tt)
+        val cachedPoster = cachedImdbPosterUrl(tt)
         if (cachedBackdrop != null || cachedPoster != null) {
             return@withContext (cachedBackdrop to cachedPoster)
         }

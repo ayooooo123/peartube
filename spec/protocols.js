@@ -6,8 +6,19 @@
 // how many items the array may hold (`maxItems`) and whether a flags word comes first (`flags`): the envelope reads
 // that count before it decodes or sends the value, so a peer cannot make it allocate for a count it never fills.
 
-const request = (name, req, res, array = {}) => ({ name, kind: 'request', request: `@peartube/${req}`, response: `@peartube/${res}`, ...array })
-const event = (name, struct, array = {}) => ({ name, kind: 'event', event: `@peartube/${struct}`, ...array })
+const request = (name, req, res, array = {}) => ({
+  name,
+  kind: 'request',
+  request: `@peartube/${req}`,
+  response: `@peartube/${res}`,
+  ...array
+})
+const event = (name, struct, array = {}) => ({
+  name,
+  kind: 'event',
+  event: `@peartube/${struct}`,
+  ...array
+})
 
 const HITS = { maxItems: 20, flags: false }
 const STATE = { maxItems: 128, flags: true }
@@ -15,9 +26,7 @@ const CARDS = { maxItems: 64, flags: false }
 
 export const SEARCH = {
   protocol: 'peartube/search/v2',
-  ops: [
-    request('query', 'search-query', 'search-hits', HITS)
-  ]
+  ops: [request('query', 'search-query', 'search-hits', HITS)]
 }
 
 export const CAST = {
@@ -58,8 +67,19 @@ export const ACCOUNT_AUTH = {
 
 export const PAIR = {
   protocol: 'peartube/pair/v1',
+  ops: [request('request', 'pair-request', 'pair-decision')]
+}
+
+// QR-only candidate pairing (peartube/pair-candidate/v1).
+// Wire field caps must be enforced by both JS and Rust handlers:
+//   phoneName, deviceName <= 128 UTF-8 bytes; error, reason <= 256 UTF-8 bytes; ciphertext <= 4096 bytes.
+export const PAIR_CANDIDATE = {
+  protocol: 'peartube/pair-candidate/v1',
   ops: [
-    request('request', 'pair-request', 'pair-decision')
+    request('offer', 'pair-candidate-offer', 'pair-candidate-offer-ack'),
+    request('reveal', 'pair-candidate-reveal', 'pair-candidate-reveal-ack'),
+    request('deliver', 'pair-candidate-deliver', 'pair-candidate-result'),
+    event('result', 'pair-candidate-result')
   ]
 }
 
@@ -67,7 +87,5 @@ const MAGNET_HITS = { maxItems: 24, flags: false }
 
 export const MAGNET_INDEX = {
   protocol: 'peartube/magnet-index/v1',
-  ops: [
-    request('query', 'magnet-query', 'magnet-hits', MAGNET_HITS)
-  ]
+  ops: [request('query', 'magnet-query', 'magnet-hits', MAGNET_HITS)]
 }

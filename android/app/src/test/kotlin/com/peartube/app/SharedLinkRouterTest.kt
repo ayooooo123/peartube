@@ -91,6 +91,7 @@ class SharedLinkRouterTest {
         )
         assertNull(copyableVideoSourceLink(localEntry, null))
         val ext = ActiveExternalPlayback(
+            token = "",
             id = "id1",
             title = "Video",
             discoverUrl = "https://www.youtube.com/watch?v=dJjaNyA0foM",

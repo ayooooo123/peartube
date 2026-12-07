@@ -139,6 +139,8 @@ fun ExternalVideoWatchScreen(
     }
 
     var descriptionExpanded by remember(url) { mutableStateOf(false) }
+    val copyText = rememberCopyText()
+    val shareLink = matchingWatch?.webpageUrl?.trim()?.takeIf { it.isNotEmpty() } ?: url.trim()
 
     val effectiveSource = matchingWatch?.source?.ifBlank { source } ?: source
     val accent = sourceAccentColor(effectiveSource)
@@ -176,6 +178,12 @@ fun ExternalVideoWatchScreen(
                         fontWeight = FontWeight.Medium,
                         maxLines = 1,
                     )
+                }
+            }
+            if (shareLink.isNotBlank()) {
+                CinemaIcon(CopyIcon, "Copy link", Dim) {
+                    copyText(shareLink)
+                    model.notice.value = "Link copied"
                 }
             }
             if (!loading) {

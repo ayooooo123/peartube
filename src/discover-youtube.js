@@ -49,7 +49,7 @@ export function createDiscoverYoutube({
     const sd = playerData?.streamingData || {}
     const adaptive = Array.isArray(sd.adaptiveFormats) ? sd.adaptiveFormats : []
     const muxed = Array.isArray(sd.formats) ? sd.formats : []
-    const headers = { 'user-agent': YT_ANDROID_UA }
+    const headers = { 'user-agent': playerData?._ytUserAgent || YT_ANDROID_UA }
 
     const bestAudioWebm = WEBM_AUDIO_ITAGS.map((id) =>
       pickPreferredAudio(

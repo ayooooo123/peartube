@@ -10,7 +10,22 @@ const val BUFFERING_STALL_MAX_REBUFFERS = 3
 const val BUFFERING_STALL_SUSTAINED_MS = 12_000L
 const val BUFFERING_STALL_STARTUP_MS = 18_000L
 const val BUFFERING_STALL_SEEK_GRACE_MS = 8_000L
+const val DISCOVER_BUFFERING_STALL_SUSTAINED_MS = 45_000L
+const val DISCOVER_BUFFERING_STALL_STARTUP_MS = 45_000L
+const val DISCOVER_BUFFERING_STALL_SEEK_GRACE_MS = 25_000L
 private const val BUFFERING_STALL_JUMP_DETECT_MS = 4_000L
+
+/**
+ * Single-source Discover streams (YouTube virtual WebM / Rumble HLS-TS) have no faster alternate
+ * mirror to migrate to, so tolerate normal VPN/CDN buffering pauses and far seeks instead of
+ * tearing down an active player in a reconnect loop.
+ */
+fun discoverBufferingStallTracker(): BufferingStallTracker = BufferingStallTracker(
+    maxRebuffersInWindow = Int.MAX_VALUE,
+    sustainedStallMs = DISCOVER_BUFFERING_STALL_SUSTAINED_MS,
+    startupStallMs = DISCOVER_BUFFERING_STALL_STARTUP_MS,
+    seekGraceMs = DISCOVER_BUFFERING_STALL_SEEK_GRACE_MS,
+)
 
 enum class PlaybackFailureKind {
     Connection,
@@ -349,6 +364,7 @@ class ResumeSeekController(
     private val retryDelayMs: Long = 1_500L,
     private val verifyTimeoutMs: Long = 2_500L,
     private val landedToleranceMs: Long = 5_000L,
+    private val maxBufferingWaitMs: Long = 25_000L,
 ) {
     private var completed: Boolean = targetPositionMs <= 0L
     private var attempts: Int = 0
@@ -402,8 +418,10 @@ class ResumeSeekController(
 
         val elapsed = nowMs - lastSeekAtMs
         if (buffering) {
-            // Give the seek time to buffer, but bound indefinite waits after maxAttempts.
-            if (attempts >= maxAttempts && elapsed >= verifyTimeoutMs * 4L) {
+            // Give the seek time to buffer, but bound indefinite waits so a stalled seek cannot
+            // suppress watch-progress updates or stall recovery forever.
+            val capMs = if (attempts >= maxAttempts) verifyTimeoutMs * 4L else maxBufferingWaitMs
+            if (elapsed >= capMs) {
                 completed = true
             }
             return null

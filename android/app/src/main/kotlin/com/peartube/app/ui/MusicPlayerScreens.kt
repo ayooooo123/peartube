@@ -1133,67 +1133,32 @@ fun MusicPlayerFullScreen(
                             )
                         }
 
-                        // Quiet inline source status + Save to Library action (no stacked outlined pills)
-                        if (track.isExternalStream) {
+                        // Quiet inline source status + Save to Library + Copy link actions
+                        val copyLink = track.copyableSourceLink()
+                        if (track.isExternalStream || copyLink != null) {
+                            val copyMusicText = rememberCopyText()
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .padding(top = 4.dp),
-                                horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterHorizontally),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                if (saveState == StreamSaveState.Saved) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(5.dp),
-                                    ) {
-                                        Icon(
-                                            imageVector = CheckIcon,
-                                            contentDescription = null,
-                                            tint = Accent,
-                                            modifier = Modifier.size(14.dp),
-                                        )
-                                        Text(
-                                            text = "Saved in library",
-                                            color = Accent,
-                                            fontSize = 12.sp,
-                                            fontWeight = FontWeight.Medium,
-                                            maxLines = 1,
-                                        )
-                                    }
-                                } else {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(5.dp),
-                                    ) {
-                                        Box(
-                                            modifier = Modifier
-                                                .size(6.dp)
-                                                .clip(CircleShape)
-                                                .background(BrandHover),
-                                        )
-                                        Text(
-                                            text = track.externalStreamSource.orEmpty().ifBlank { "Streaming" },
-                                            color = Dim,
-                                            fontSize = 12.sp,
-                                            fontWeight = FontWeight.Medium,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
-                                    }
-                                    if (saveState == StreamSaveState.Saving) {
+                                if (track.isExternalStream) {
+                                    if (saveState == StreamSaveState.Saved) {
                                         Row(
                                             verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            horizontalArrangement = Arrangement.spacedBy(5.dp),
                                         ) {
-                                            CircularProgressIndicator(
-                                                modifier = Modifier.size(13.dp),
-                                                color = Pearl,
-                                                strokeWidth = 1.8.dp,
+                                            Icon(
+                                                imageVector = CheckIcon,
+                                                contentDescription = null,
+                                                tint = Accent,
+                                                modifier = Modifier.size(14.dp),
                                             )
                                             Text(
-                                                text = "Saving…",
-                                                color = Ink,
+                                                text = "Saved in library",
+                                                color = Accent,
                                                 fontSize = 12.sp,
                                                 fontWeight = FontWeight.Medium,
                                                 maxLines = 1,
@@ -1201,29 +1166,97 @@ fun MusicPlayerFullScreen(
                                         }
                                     } else {
                                         Row(
-                                            modifier = Modifier
-                                                .height(30.dp)
-                                                .clip(PillShape)
-                                                .background(CardElevated)
-                                                .clickable { model.saveStreamingTrackToLibrary(track) }
-                                                .padding(horizontal = 12.dp),
                                             verticalAlignment = Alignment.CenterVertically,
                                             horizontalArrangement = Arrangement.spacedBy(5.dp),
                                         ) {
-                                            Icon(
-                                                imageVector = AddIcon,
-                                                contentDescription = null,
-                                                tint = Pearl,
-                                                modifier = Modifier.size(14.dp),
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(6.dp)
+                                                    .clip(CircleShape)
+                                                    .background(BrandHover),
                                             )
                                             Text(
-                                                text = "Save to Library",
-                                                color = Pearl,
+                                                text = track.externalStreamSource.orEmpty().ifBlank { "Streaming" },
+                                                color = Dim,
                                                 fontSize = 12.sp,
                                                 fontWeight = FontWeight.Medium,
                                                 maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
                                             )
                                         }
+                                        if (saveState == StreamSaveState.Saving) {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            ) {
+                                                CircularProgressIndicator(
+                                                    modifier = Modifier.size(13.dp),
+                                                    color = Pearl,
+                                                    strokeWidth = 1.8.dp,
+                                                )
+                                                Text(
+                                                    text = "Saving…",
+                                                    color = Ink,
+                                                    fontSize = 12.sp,
+                                                    fontWeight = FontWeight.Medium,
+                                                    maxLines = 1,
+                                                )
+                                            }
+                                        } else {
+                                            Row(
+                                                modifier = Modifier
+                                                    .height(30.dp)
+                                                    .clip(PillShape)
+                                                    .background(CardElevated)
+                                                    .clickable { model.saveStreamingTrackToLibrary(track) }
+                                                    .padding(horizontal = 12.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                            ) {
+                                                Icon(
+                                                    imageVector = AddIcon,
+                                                    contentDescription = null,
+                                                    tint = Pearl,
+                                                    modifier = Modifier.size(14.dp),
+                                                )
+                                                Text(
+                                                    text = "Save to Library",
+                                                    color = Pearl,
+                                                    fontSize = 12.sp,
+                                                    fontWeight = FontWeight.Medium,
+                                                    maxLines = 1,
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                                if (copyLink != null) {
+                                    Row(
+                                        modifier = Modifier
+                                            .height(30.dp)
+                                            .clip(PillShape)
+                                            .background(CardElevated)
+                                            .clickable {
+                                                copyMusicText(copyLink)
+                                                model.notice.value = "Stream link copied"
+                                            }
+                                            .padding(horizontal = 10.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    ) {
+                                        Icon(
+                                            imageVector = CopyIcon,
+                                            contentDescription = "Copy stream link",
+                                            tint = Ink,
+                                            modifier = Modifier.size(13.dp),
+                                        )
+                                        Text(
+                                            text = "Copy link",
+                                            color = Ink,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            maxLines = 1,
+                                        )
                                     }
                                 }
                             }
@@ -1881,6 +1914,19 @@ private fun TrackInfoSheet(
                             onClick = onSaveToLibrary,
                         )
                     }
+                }
+                val infoCopyLink = track.copyableSourceLink()
+                if (infoCopyLink != null) {
+                    val copyTrackLink = rememberCopyText()
+                    TrackInfoActionChip(
+                        label = "Copy link",
+                        icon = CopyIcon,
+                        primary = false,
+                        onClick = {
+                            copyTrackLink(infoCopyLink)
+                            onDismiss()
+                        },
+                    )
                 }
                 if (details.canFindLossless) {
                     TrackInfoActionChip(

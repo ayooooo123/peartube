@@ -63,4 +63,28 @@ class ResumeSeekControllerTest {
         )
         assertEquals(StreamRecoveryAction.RetryCurrent(attempt = 1, maxAttempts = 2, delayMs = 1_200L), action)
     }
+
+    @Test
+    fun discoverStallTrackerToleratesNormalBufferingAndTriggersOnTrueStall() {
+        val tracker = discoverBufferingStallTracker()
+        // Establish playback first.
+        assertNull(tracker.onSample(nowMs = 1_000L, buffering = false, positionMs = 5_000L, paused = false, seeking = false, ended = false))
+        // Normal 20s VPN/YouTube buffering must NOT tear down the player.
+        assertNull(tracker.onSample(nowMs = 2_000L, buffering = true, positionMs = 5_000L, paused = false, seeking = false, ended = false))
+        assertNull(tracker.onSample(nowMs = 22_000L, buffering = true, positionMs = 5_000L, paused = false, seeking = false, ended = false))
+        // True 45s+ dead stall triggers recovery.
+        val reason = tracker.onSample(nowMs = 47_500L, buffering = true, positionMs = 5_000L, paused = false, seeking = false, ended = false)
+        assertTrue(reason != null && reason.contains("stalled"))
+    }
+
+    @Test
+    fun resumeSeekControllerBoundsIndefiniteBufferingOnFirstAttempt() {
+        val ctrl = ResumeSeekController(targetPositionMs = 300_000L, maxBufferingWaitMs = 25_000L)
+        assertEquals(300_000L, ctrl.onSample(nowMs = 1_000L, positionMs = 0L, durationMs = 900_000L, buffering = true))
+        assertTrue(ctrl.shouldPreserveResumeProgress)
+        assertNull(ctrl.onSample(nowMs = 20_000L, positionMs = 0L, durationMs = 900_000L, buffering = true))
+        assertTrue(ctrl.shouldPreserveResumeProgress)
+        assertNull(ctrl.onSample(nowMs = 26_000L, positionMs = 0L, durationMs = 900_000L, buffering = true))
+        assertFalse(ctrl.shouldPreserveResumeProgress)
+    }
 }

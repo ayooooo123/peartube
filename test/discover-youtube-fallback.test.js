@@ -1,0 +1,277 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { EventEmitter } from 'node:events'
+import b4a from 'b4a'
+import {
+  YT_ANDROID_UA,
+  YT_IOS_UA,
+  fetchYoutubeInnerTubePlayer,
+  resetYoutubeInnerTubeStateForTest
+} from '../src/discover-platforms.js'
+import { createDiscoverVideo } from '../src/discover-video.js'
+import {
+  createVirtualWebmSession,
+  encodeId,
+  encodeUint,
+  encodeVintSize
+} from '../src/virtual-webm.js'
+
+function makeElem(id, payload, fixedSizeLen = 0) {
+  return b4a.concat([encodeId(id), encodeVintSize(payload.byteLength, fixedSizeLen), payload])
+}
+
+function makeMiniWebm(codecId, clusterTimes, payloadByte) {
+  const ebml = makeElem(0x1a45dfa3, makeElem(0x4282, b4a.from('webm', 'ascii')))
+  const info = makeElem(0x1549a966, makeElem(0x2ad7b1, encodeUint(1_000_000)))
+  const trackEntry = makeElem(
+    0xae,
+    b4a.concat([
+      makeElem(0xd7, encodeUint(1)),
+      makeElem(0x73c5, encodeUint(1)),
+      makeElem(0x86, b4a.from(codecId, 'ascii'))
+    ])
+  )
+  const tracks = makeElem(0x1654ae6b, trackEntry)
+  const clusters = clusterTimes.map((time, idx) =>
+    makeElem(
+      0x1f43b675,
+      b4a.concat([
+        makeElem(0xe7, encodeUint(time)),
+        makeElem(0xa3, b4a.from([0x81, 0x00, 0x00, 0x80, payloadByte + idx]))
+      ])
+    )
+  )
+  let cuesLen = 48
+  let cues = null
+  for (let pass = 0; pass < 5; pass++) {
+    let rel = info.byteLength + tracks.byteLength + cuesLen
+    const pts = clusters.map((cl, idx) => {
+      const p = makeElem(
+        0xbb,
+        b4a.concat([
+          makeElem(0xb3, encodeUint(clusterTimes[idx])),
+          makeElem(
+            0xb7,
+            b4a.concat([makeElem(0xf7, encodeUint(1)), makeElem(0xf1, encodeUint(rel))])
+          )
+        ])
+      )
+      rel += cl.byteLength
+      return p
+    })
+    cues = makeElem(0x1c53bb6b, b4a.concat(pts))
+    if (cues.byteLength === cuesLen) break
+    cuesLen = cues.byteLength
+  }
+  const segBody = b4a.concat([info, tracks, cues, ...clusters])
+  const full = b4a.concat([
+    ebml,
+    encodeId(0x18538067),
+    encodeVintSize(segBody.byteLength, 8),
+    segBody
+  ])
+  const indexEnd =
+    ebml.byteLength + 4 + 8 + info.byteLength + tracks.byteLength + cues.byteLength - 1
+  return { full, indexEnd }
+}
+
+test('fetchYoutubeInnerTubePlayer falls back from ANDROID bot-check to IOS client and caches visitorData + player', async () => {
+  resetYoutubeInnerTubeStateForTest()
+  const seenClients = []
+  const seenVisitorHeaders = []
+  const fetchBytes = async (_url, opts) => {
+    const parsed = JSON.parse(opts.body)
+    seenClients.push(parsed.context.client.clientName)
+    seenVisitorHeaders.push(opts.headers['x-goog-visitor-id'] || '')
+    if (parsed.context.client.clientName === 'ANDROID') {
+      return {
+        status: 200,
+        headers: {},
+        body: b4a.from(
+          JSON.stringify({
+            responseContext: { visitorData: 'CgtWSVNJVE9SX1RFU1Q%3D' },
+            playabilityStatus: {
+              status: 'LOGIN_REQUIRED',
+              reason: 'Sign in to confirm you’re not a bot'
+            }
+          })
+        )
+      }
+    }
+    return {
+      status: 200,
+      headers: {},
+      body: b4a.from(
+        JSON.stringify({
+          responseContext: { visitorData: 'CgtWSVNJVE9SX1RFU1Q%3D' },
+          playabilityStatus: { status: 'OK' },
+          videoDetails: { videoId: 'abc123def45', title: 'Test Video', lengthSeconds: '120' },
+          streamingData: {
+            adaptiveFormats: [{ itag: 248, url: 'https://cdn.example/v.webm', height: 1080 }]
+          }
+        })
+      )
+    }
+  }
+
+  const player = await fetchYoutubeInnerTubePlayer('abc123def45', fetchBytes)
+  assert.deepEqual(seenClients, ['ANDROID', 'IOS'])
+  assert.equal(player._ytUserAgent, YT_IOS_UA)
+  assert.equal(player.videoDetails.title, 'Test Video')
+
+  // Second call within 60s reuses cached player response without hitting YouTube again.
+  const cached = await fetchYoutubeInnerTubePlayer('abc123def45', fetchBytes)
+  assert.equal(cached.videoDetails.title, 'Test Video')
+  assert.equal(seenClients.length, 2)
+
+  // Force refresh sends the cached visitorData header.
+  await fetchYoutubeInnerTubePlayer('abc123def45', fetchBytes, { forceRefresh: true })
+  assert.equal(seenVisitorHeaders[2], 'CgtWSVNJVE9SX1RFU1Q%3D')
+})
+
+test('discover-video prefers InnerTube before ubit and does not poison direct watch when both fail', async () => {
+  resetYoutubeInnerTubeStateForTest()
+  let ubitCalls = 0
+  let ytCalls = 0
+  let shouldFailYt = true
+
+  const fetchBytes = async (url) => {
+    if (String(url).includes('/youtubei/v1/player')) {
+      ytCalls++
+      if (shouldFailYt) {
+        return {
+          status: 200,
+          headers: {},
+          body: b4a.from(
+            JSON.stringify({
+              playabilityStatus: { status: 'LOGIN_REQUIRED', reason: 'Transient block' }
+            })
+          )
+        }
+      }
+      return {
+        status: 200,
+        headers: {},
+        body: b4a.from(
+          JSON.stringify({
+            playabilityStatus: { status: 'OK' },
+            videoDetails: {
+              videoId: 'dQw4w9WgXcQ',
+              title: 'Recovered Video',
+              author: 'Channel',
+              channelId: 'UC123',
+              lengthSeconds: '60'
+            },
+            streamingData: {
+              formats: [
+                {
+                  itag: 18,
+                  height: 360,
+                  contentLength: '1234',
+                  mimeType: 'video/mp4',
+                  url: 'https://cdn.example/v.mp4'
+                }
+              ]
+            }
+          })
+        )
+      }
+    }
+    return { status: 200, headers: {}, body: b4a.from('{}') }
+  }
+
+  const ubitInfo = async () => {
+    ubitCalls++
+    throw new Error('YouTube: Sign in to confirm you’re not a bot')
+  }
+
+  const dv = createDiscoverVideo({ fetchBytes, ubitInfo, allowPrivateUrls: false })
+
+  await assert.rejects(
+    () => dv.watch({ url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ', source: 'youtube' }),
+    /Transient block/
+  )
+  assert.equal(ytCalls, 2)
+  assert.equal(ubitCalls, 1)
+
+  shouldFailYt = false
+  const ok = await dv.watch({
+    url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+    source: 'youtube'
+  })
+  assert.equal(ok.title, 'Recovered Video')
+  assert.equal(ubitCalls, 1)
+  assert.equal(ytCalls, 3)
+})
+
+test('virtual-webm coalesces consecutive contiguous video clusters into one upstream range request', async () => {
+  const vWebm = makeMiniWebm('V_VP9', [0, 5000], 0x30)
+  const aWebm = makeMiniWebm('A_OPUS', [0], 0x40)
+  const videoRanges = []
+
+  const openStream = async (url, opts) => {
+    const u = new URL(url)
+    const isVideo = u.pathname === '/video'
+    const src = isVideo ? vWebm.full : aWebm.full
+    const qRange = u.searchParams.get('range')
+    const hRange = opts?.headers?.range
+    let start = 0
+    let end = src.byteLength - 1
+    if (qRange) {
+      const [s, e] = qRange.split('-').map(Number)
+      start = s
+      end = e
+    } else if (hRange) {
+      const m = /bytes=(\d+)-(\d+)/.exec(hRange)
+      start = Number(m[1])
+      end = Number(m[2])
+    }
+    if (isVideo && start > vWebm.indexEnd) videoRanges.push([start, end])
+    const slice = src.subarray(start, end + 1)
+    const res = new EventEmitter()
+    res.pause = () => {}
+    res.resume = () => {}
+    setImmediate(() => {
+      res.emit('data', slice)
+      res.emit('end')
+    })
+    return { status: qRange ? 200 : 206, headers: {}, res, req: { destroy() {} } }
+  }
+
+  const sess = await createVirtualWebmSession({
+    videoUrl: 'https://cdn.example/video',
+    videoSize: vWebm.full.byteLength,
+    videoIndexEnd: vWebm.indexEnd,
+    audioUrl: 'https://cdn.example/audio',
+    audioSize: aWebm.full.byteLength,
+    audioIndexEnd: aWebm.indexEnd,
+    headers: { 'user-agent': YT_ANDROID_UA },
+    allowPrivate: true,
+    openStream
+  })
+
+  const chunks = []
+  const res = new EventEmitter()
+  res.destroyed = false
+  res.writableEnded = false
+  res.writeHead = () => {}
+  res.write = (buf) => {
+    chunks.push(b4a.from(buf))
+    return true
+  }
+  res.end = () => {
+    res.writableEnded = true
+    res.emit('finish')
+  }
+  res.destroy = () => {
+    res.destroyed = true
+    res.emit('close')
+  }
+
+  await sess.serve({ method: 'GET', headers: { range: 'bytes=0-' } }, res)
+  const out = b4a.concat(chunks)
+  assert.equal(out.byteLength, sess.layout.totalBytes)
+  assert.equal(videoRanges.length, 1)
+  assert.equal(videoRanges[0][0], vWebm.indexEnd + 1)
+  assert.equal(videoRanges[0][1], vWebm.full.byteLength - 1)
+})

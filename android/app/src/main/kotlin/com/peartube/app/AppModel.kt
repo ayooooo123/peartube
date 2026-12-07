@@ -7129,6 +7129,13 @@ class AppModel(private val app: Application) {
             else -> null
         }
         if (targetUrl != null) {
+            if (addTarget == null) {
+                val direct = classifyDirectPlayableLink(targetUrl)
+                if (direct != null) {
+                    handleDirectPlayableLink(direct)
+                    return
+                }
+            }
             if (shareImportMode.value == ShareImportMode.Auto) {
                 autoAcquireSharedUrl(targetUrl)
             } else {
@@ -7136,6 +7143,84 @@ class AppModel(private val app: Application) {
             }
         } else {
             openUriOrKey(extracted)
+        }
+    }
+
+    private fun handleDirectPlayableLink(link: DirectPlayableLink) {
+        when (link) {
+            is DirectPlayableLink.DiscoverChannel -> {
+                openCreatorChannel(url = link.url, source = link.source)
+            }
+            is DirectPlayableLink.YouTubeMusic -> {
+                playSharedYouTubeMusicLink(link)
+            }
+            is DirectPlayableLink.DiscoverVideo -> {
+                playSharedDiscoverVideo(link)
+            }
+        }
+    }
+
+    private fun playSharedYouTubeMusicLink(link: DirectPlayableLink.YouTubeMusic) {
+        notice.value = "Opening YouTube Music…"
+        externalPlayJob?.cancel()
+        externalPlayJob = scope.launch {
+            if (status.value?.apiUrl.isNullOrBlank()) {
+                withTimeoutOrNull(12_000L) {
+                    status.first { !it?.apiUrl.isNullOrBlank() }
+                }
+            }
+            val watch = loopbackApi.discoverWatch(
+                url = "https://www.youtube.com/watch?v=${link.videoId}",
+                source = "youtube",
+                audioOnly = true,
+            ).getOrNull()
+            val title = watch?.title?.takeIf { it.isNotBlank() } ?: "YouTube Music"
+            val artist = watch?.creator?.displayName?.takeIf { it.isNotBlank() }.orEmpty()
+            streamFullSong(
+                id = "ytm:${link.videoId}",
+                title = title,
+                artist = artist,
+                videoId = link.videoId,
+                sourceLabel = "YouTube Music",
+            )
+            showMusicPlayer.value = true
+        }
+    }
+
+    private fun playSharedDiscoverVideo(link: DirectPlayableLink.DiscoverVideo) {
+        val label = link.source.replaceFirstChar { it.uppercaseChar() }.ifBlank { "Video" }
+        notice.value = "Opening $label…"
+        externalPlayJob?.cancel()
+        externalPlayBusy.value = true
+        externalPlayJob = scope.launch {
+            try {
+                if (status.value?.apiUrl.isNullOrBlank()) {
+                    withTimeoutOrNull(12_000L) {
+                        status.first { !it?.apiUrl.isNullOrBlank() }
+                    }
+                }
+                loopbackApi.discoverWatch(
+                    url = link.url,
+                    source = link.source,
+                ).fold(
+                    onSuccess = { watch ->
+                        _externalVideoWatch.value = watch
+                        _externalVideoQuality.value = watch.selectedQuality.ifBlank {
+                            watch.qualities.firstOrNull()?.id
+                        }
+                        syncExternalFollowState(discoverCreators.value)
+                        playExternalVideoStream(
+                            watch = watch,
+                            startMs = link.startPositionMs,
+                        )
+                    },
+                    onFailure = {
+                        openExternalVideo(url = link.url, source = link.source)
+                    },
+                )
+            } finally {
+                externalPlayBusy.value = false
+            }
         }
     }
 

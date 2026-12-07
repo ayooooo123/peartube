@@ -6,8 +6,49 @@ import { acquireIdFor, asText, sha256Hex } from './discover-feeds.js'
 import { BROWSER_UA } from './external/http-client.js'
 
 export const YT_ANDROID_UA = 'com.google.android.youtube/20.10.38 (Linux; U; Android 15) gzip'
+export const YT_IOS_UA =
+  'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)'
 const YT_WEB_UA = BROWSER_UA
-const TIMEOUT_MS = 12_000
+const TIMEOUT_MS = 20_000
+const YT_INNERTUBE_CLIENTS = [
+  {
+    nameId: '3',
+    ua: YT_ANDROID_UA,
+    client: {
+      clientName: 'ANDROID',
+      clientVersion: '20.10.38',
+      androidSdkVersion: 35,
+      hl: 'en',
+      gl: 'US'
+    }
+  },
+  {
+    nameId: '5',
+    ua: YT_IOS_UA,
+    client: {
+      clientName: 'IOS',
+      clientVersion: '20.10.4',
+      deviceMake: 'Apple',
+      deviceModel: 'iPhone16,2',
+      osName: 'iPhone',
+      osVersion: '18.3.2.22D82',
+      hl: 'en',
+      gl: 'US'
+    }
+  }
+]
+const YT_VISITOR_TTL_MS = 6 * 60 * 60 * 1000
+const YT_PLAYER_CACHE_TTL_MS = 60_000
+const YT_PLAYER_CACHE_MAX = 16
+let cachedYtVisitorData = ''
+let cachedYtVisitorAt = 0
+const ytPlayerCache = new Map()
+
+export function resetYoutubeInnerTubeStateForTest() {
+  cachedYtVisitorData = ''
+  cachedYtVisitorAt = 0
+  ytPlayerCache.clear()
+}
 
 const YT_ID_RE = /(?:[?&]v=|youtu\.be\/|youtube\.com\/(?:shorts|embed|live)\/)([A-Za-z0-9_-]{11})/i
 
@@ -62,46 +103,94 @@ export function extractChaptersFromDescription(description, durationSec = 0) {
   })
 }
 
+function hasPlayableYoutubeUrl(data) {
+  const sd = data?.streamingData
+  if (!sd) return false
+  const hasDirect = (list) => Array.isArray(list) && list.some((f) => Boolean(f?.url))
+  return hasDirect(sd.adaptiveFormats) || hasDirect(sd.formats) || Boolean(sd.hlsManifestUrl)
+}
+
 export async function fetchYoutubeInnerTubePlayer(
   videoId,
   fetchBytes,
-  { apiBase = 'https://www.youtube.com' } = {}
+  { apiBase = 'https://www.youtube.com', forceRefresh = false } = {}
 ) {
-  const payload = JSON.stringify({
-    videoId,
-    contentCheckOk: true,
-    racyCheckOk: true,
-    context: {
-      client: {
-        clientName: 'ANDROID',
-        clientVersion: '20.10.38',
-        androidSdkVersion: 35,
-        hl: 'en',
-        gl: 'US'
-      }
+  const cleanBase = apiBase.replace(/\/+$/, '')
+  const cacheKey = `${cleanBase}|${videoId}`
+  const now = Date.now()
+  if (!forceRefresh) {
+    const cached = ytPlayerCache.get(cacheKey)
+    if (cached && now - cached.at < YT_PLAYER_CACHE_TTL_MS) {
+      return cached.data
     }
-  })
-  const res = await fetchBytes(
-    `${apiBase.replace(/\/+$/, '')}/youtubei/v1/player?prettyPrint=false`,
-    {
-      method: 'POST',
-      body: payload,
-      timeoutMs: TIMEOUT_MS,
-      maxBytes: 4 * 1024 * 1024,
-      headers: { 'content-type': 'application/json', 'user-agent': YT_ANDROID_UA }
+  }
+  const endpoint = `${cleanBase}/youtubei/v1/player?prettyPrint=false`
+  const visitorData =
+    cachedYtVisitorData && now - cachedYtVisitorAt < YT_VISITOR_TTL_MS ? cachedYtVisitorData : ''
+  let lastErr = null
+  for (const profile of YT_INNERTUBE_CLIENTS) {
+    const client = visitorData ? { ...profile.client, visitorData } : profile.client
+    const payload = JSON.stringify({
+      videoId,
+      contentCheckOk: true,
+      racyCheckOk: true,
+      context: { client }
+    })
+    const headers = {
+      'content-type': 'application/json',
+      'user-agent': profile.ua,
+      'x-youtube-client-name': profile.nameId,
+      'x-youtube-client-version': profile.client.clientVersion,
+      ...(visitorData ? { 'x-goog-visitor-id': visitorData } : {})
     }
-  )
-  if (res.status < 200 || res.status >= 300) {
-    throw Object.assign(new Error(`YouTube player answered ${res.status}`), { status: 502 })
+    let res
+    try {
+      res = await fetchBytes(endpoint, {
+        method: 'POST',
+        body: payload,
+        timeoutMs: TIMEOUT_MS,
+        maxBytes: 4 * 1024 * 1024,
+        headers
+      })
+    } catch (err) {
+      lastErr = err
+      continue
+    }
+    if (res.status < 200 || res.status >= 300) {
+      lastErr = Object.assign(new Error(`YouTube player answered ${res.status}`), { status: 502 })
+      continue
+    }
+    const data = safeJson(res.body)
+    if (!data) {
+      lastErr = Object.assign(new Error('YouTube returned invalid JSON'), { status: 502 })
+      continue
+    }
+    const nextVisitor = String(data?.responseContext?.visitorData || '').trim()
+    if (nextVisitor) {
+      cachedYtVisitorData = nextVisitor
+      cachedYtVisitorAt = Date.now()
+    }
+    const pStatus = data?.playabilityStatus?.status
+    if (pStatus && pStatus !== 'OK') {
+      const reason = String(data?.playabilityStatus?.reason || pStatus).slice(0, 180)
+      lastErr = Object.assign(new Error(`YouTube video unavailable: ${reason}`), { status: 403 })
+      continue
+    }
+    if (!hasPlayableYoutubeUrl(data)) {
+      lastErr = Object.assign(
+        new Error('No playable stream formats found for this YouTube video'),
+        { status: 502 }
+      )
+      continue
+    }
+    const result = { ...data, _ytUserAgent: profile.ua }
+    ytPlayerCache.set(cacheKey, { at: Date.now(), data: result })
+    while (ytPlayerCache.size > YT_PLAYER_CACHE_MAX) {
+      ytPlayerCache.delete(ytPlayerCache.keys().next().value)
+    }
+    return result
   }
-  const data = safeJson(res.body)
-  if (!data) throw Object.assign(new Error('YouTube returned invalid JSON'), { status: 502 })
-  const pStatus = data?.playabilityStatus?.status
-  if (pStatus && pStatus !== 'OK') {
-    const reason = String(data?.playabilityStatus?.reason || pStatus).slice(0, 180)
-    throw Object.assign(new Error(`YouTube video unavailable: ${reason}`), { status: 403 })
-  }
-  return data
+  throw lastErr || Object.assign(new Error('YouTube player unavailable'), { status: 502 })
 }
 
 function textRuns(node) {

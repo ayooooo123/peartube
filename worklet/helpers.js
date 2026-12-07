@@ -197,3 +197,50 @@ export function withTimeout(promise, ms, message) {
     })
   ]).finally(() => clearTimeout(timer))
 }
+
+export function resolveStartStorageDir({
+  opts,
+  trackersDir,
+  defaultFolder,
+  explicitStorageDir = null,
+  keepCurrentStorage = false,
+  currentStorageDir = null
+}) {
+  if (keepCurrentStorage) {
+    if (!currentStorageDir) throw new Error('No active storage directory to reopen')
+    return currentStorageDir
+  }
+  if (explicitStorageDir) return explicitStorageDir
+  return resolveSingleStore(opts, trackersDir, defaultFolder)
+}
+
+export function scheduleLegacyMigrate({
+  skipAutoMigrate = false,
+  opts,
+  getNode,
+  runningNode,
+  storageDir,
+  trackersDir,
+  defaultFolder,
+  delayMs = 1500
+}) {
+  if (
+    skipAutoMigrate ||
+    !opts.tracker ||
+    runningNode.vaultStatus().locked ||
+    !trackersDir ||
+    !defaultFolder ||
+    defaultFolder === '.'
+  ) {
+    return false
+  }
+  const primaryDir = join(trackersDir, defaultFolder)
+  if (storageDir === primaryDir || !existsSync(join(primaryDir, 'corestore'))) return false
+  setTimeout(() => {
+    if (getNode() !== runningNode || runningNode.closing) return
+    runningNode
+      .migrateLocalLibrary({ legacyDirs: [primaryDir], cleanupGhosts: true })
+      .catch(() => {})
+  }, delayMs).unref?.()
+  return true
+}

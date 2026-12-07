@@ -68,8 +68,18 @@ class ReceiverApp : Application() {
         remoteServer.start(tvName)
         val castDir = File(noBackupFilesDir, "cast")
         appScope.launch {
-            val savedSettings = Settings.scrubMnemonic(castDir)
-            runCatching { worker.ensureStarted(tvName, openAuth = true, settings = savedSettings) }
+            val savedSettings = model.bootSettings(Settings.scrubMnemonic(castDir))
+            val bootGuest = model.shouldBootAsGuest()
+            runCatching {
+                worker.ensureStarted(
+                    tvName,
+                    openAuth = true,
+                    settings = savedSettings,
+                    guest = bootGuest,
+                    storageDirOverride = model.linkedStorageDirOrNull(),
+                    skipAutoMigrate = model.shouldSkipAutoMigrate(),
+                )
+            }
                 .onFailure { err ->
                     Log.e("PearTubeTV", "Receiver ensureStarted failed", err)
                     if (worker.apiUrl.value.isNullOrBlank()) {
@@ -83,8 +93,11 @@ class ReceiverApp : Application() {
                     worker.ensureStarted(
                         tvName,
                         openAuth = true,
-                        settings = savedSettings,
+                        settings = model.bootSettings(savedSettings),
                         forceRefreshStorage = true,
+                        guest = model.shouldBootAsGuest(),
+                        storageDirOverride = model.linkedStorageDirOrNull(),
+                        skipAutoMigrate = model.shouldSkipAutoMigrate(),
                     )
                 }.onFailure { err ->
                     Log.e("PearTubeTV", "Receiver refresh ensureStarted failed", err)
@@ -101,13 +114,16 @@ class ReceiverApp : Application() {
             override fun onReceive(context: Context?, intent: Intent?) {
                 appScope.launch {
                     delay(1200)
-                    val savedSettings = Settings.scrubMnemonic(castDir)
+                    val savedSettings = model.bootSettings(Settings.scrubMnemonic(castDir))
                     runCatching {
                         worker.ensureStarted(
                             tvName,
                             openAuth = true,
                             settings = savedSettings,
                             forceRefreshStorage = true,
+                            guest = model.shouldBootAsGuest(),
+                            storageDirOverride = model.linkedStorageDirOrNull(),
+                            skipAutoMigrate = model.shouldSkipAutoMigrate(),
                         )
                     }
                 }

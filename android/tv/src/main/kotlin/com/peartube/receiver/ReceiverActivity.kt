@@ -951,8 +951,11 @@ private fun TvAppRoot(
                 worker.ensureStarted(
                     name = model.defaultTvName(),
                     openAuth = true,
-                    settings = model.settings.value,
+                    settings = model.bootSettings(model.settings.value),
                     forceRefreshStorage = true,
+                    guest = model.shouldBootAsGuest(),
+                    storageDirOverride = model.linkedStorageDirOrNull(),
+                    skipAutoMigrate = model.shouldSkipAutoMigrate(),
                 )
             }.onFailure { openError = it.message }
         }
@@ -1419,7 +1422,10 @@ private fun TvAppRoot(
                     TvBanner(text = err, isError = true, onDismiss = { openError = null })
                 }
                 Box(Modifier.weight(1f).fillMaxWidth()) {
-                    TvRootScreen(model = model)
+                    TvRootScreen(
+                        model = model,
+                        onExitApp = { activity.finish() },
+                    )
                 }
             }
             if (playbackRecovery.active) {
@@ -2080,7 +2086,8 @@ private fun TvAppRoot(
                             )
                         }
                         val ext = currentExternal
-                        if (ext != null && ext.canSaveToPearTube) {
+                        val isGuestMode = model.firstRunState.collectAsState().value.accountMode.isGuestLike
+                        if (!isGuestMode && ext != null && ext.canSaveToPearTube) {
                             val isLocalTorrent = ext.provider.equals("bittorrent", ignoreCase = true)
                             if (ext.homeRelayConfigured && !isLocalTorrent) {
                                 TvHudButton(

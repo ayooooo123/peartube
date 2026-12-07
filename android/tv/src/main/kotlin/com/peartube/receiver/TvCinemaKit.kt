@@ -46,6 +46,8 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -1146,6 +1148,8 @@ fun TvTopNavBar(
     downTarget: FocusRequester? = null,
     musicState: TvMusicPlayerState = TvMusicPlayerState(),
     onOpenMusicPlayer: () -> Unit = {},
+    showLinkTv: Boolean = false,
+    onLinkTv: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val clock = LocalTvClock.current
@@ -1226,6 +1230,16 @@ fun TvTopNavBar(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
+            if (showLinkTv) {
+                TvTopNavPillItem(
+                    label = "Link TV",
+                    selected = true,
+                    onClick = onLinkTv,
+                    modifier = downMod.semantics {
+                        contentDescription = "Link this TV to your phone"
+                    },
+                )
+            }
             if (showMusicPill) {
                 TvMusicTopNavPill(
                     state = musicState,

@@ -570,6 +570,13 @@ fun SettingsScreen(model: AppModel) {
                                             },
                                         )
                                     }
+                                    PrimaryBrandButton(
+                                        text = "Link a TV",
+                                        icon = QrCodeScannerIcon,
+                                        enabled = !pairBusy,
+                                        onClick = { model.openLinkTvSheet() },
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
                                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                         HeroPrimaryButton(
                                             text = if (pairBusy) "Preparing…" else "Link Device",

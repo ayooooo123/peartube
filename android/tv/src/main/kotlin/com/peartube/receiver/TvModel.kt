@@ -7,6 +7,7 @@ import android.os.Handler
 import android.os.Looper
 import android.view.KeyEvent
 import com.peartube.app.AccountNetworkPrefs
+import com.peartube.app.AccountState
 import com.peartube.app.AccountSyncStatus
 import com.peartube.app.AcquireJob
 import com.peartube.app.CatalogBrowseItem
@@ -36,6 +37,7 @@ import com.peartube.app.LibraryKind
 import com.peartube.app.LibraryTile
 import com.peartube.app.LoopbackApi
 import com.peartube.app.MusicMeta
+import com.peartube.app.PairEvent
 import com.peartube.app.PairStatus
 import com.peartube.app.PendingLocalMigration
 import com.peartube.app.PlaybackFailureKind
@@ -85,6 +87,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -174,10 +177,8 @@ sealed interface TvOverlay {
     data object CastQr : TvOverlay
     data object SourcesPicker : TvOverlay
     data object VideoQueue : TvOverlay
-    data object PairJoin : TvOverlay
     data object PairApprove : TvOverlay
     data object VaultUnlock : TvOverlay
-    data object PendingMigration : TvOverlay
 }
 
 enum class TvPlaybackKind {
@@ -2245,8 +2246,184 @@ class TvModel(
     private val _vaultError = MutableStateFlow<String?>(null)
     val vaultError: StateFlow<String?> = _vaultError.asStateFlow()
 
-    private val _pendingMigration = MutableStateFlow<PendingLocalMigration?>(null)
-    val pendingMigration: StateFlow<PendingLocalMigration?> = _pendingMigration.asStateFlow()
+    private val _firstRunState = MutableStateFlow(
+        TvFirstRunLogic.initialState(
+            persisted = TvPersistedAccountChoice.load(castDir),
+            settings = _settings.value,
+            hasLinkedStorage = worker.hasLinkedAccountStorage(),
+            hasExistingIdentityOnDisk = worker.hasExistingIdentityOnDisk(),
+        ),
+    )
+    val firstRunState: StateFlow<TvFirstRunState> = _firstRunState.asStateFlow()
+
+    private val firstRunAccountActions by lazy {
+        TvFirstRunAccountActions(
+            scope = scope,
+            diskIo = diskIo,
+            castDir = castDir,
+            stateFlow = _firstRunState,
+            host = object : TvFirstRunAccountActionsHost {
+                override fun isVaultLocked(): Boolean = _vaultStatus.value.locked
+                override fun defaultDeviceName(): String = defaultTvName()
+                override fun currentSettings(): Settings = _settings.value
+                override fun currentStatus(): Status? = _status.value
+                override fun currentWatchHistory(): Map<String, WatchProgress> = _watchHistory.value
+                override fun localOwnPublishedEntryCount(): Int = localOwnPublishedEntries().size
+                override suspend fun ensureVault() {
+                    worker.ensureVault()
+                }
+                override suspend fun startStandaloneNodeAndReceiver(
+                    settings: Settings,
+                    deviceName: String,
+                ): Pair<Status, String?> {
+                    val (started, recInfo) = worker.startNodeAndReceiver(
+                        settings = settings,
+                        name = deviceName,
+                        openAuth = true,
+                        vaultKey = sessionVaultKey,
+                        guest = false,
+                    )
+                    return started to (recInfo.apiUrl ?: started.apiUrl)
+                }
+                override suspend fun migrateLocalLibrary() {
+                    worker.migrateLocalLibrary()
+                }
+                override suspend fun accountPut(key: String, value: JSONObject) {
+                    worker.accountPut(key, value)
+                }
+                override suspend fun openChannelUri(uri: String) {
+                    worker.openUri(uri)
+                }
+                override fun onNodeStatusAndApiUpdated(status: Status, apiUrl: String?) {
+                    _status.value = status
+                    handleApiUrlCandidate(apiUrl)
+                }
+                override fun onSettingsUpdated(next: Settings) {
+                    _settings.value = next
+                    saveSettingsToDisk(next)
+                }
+                override fun onAccountEpochBumped() {
+                    remoteAccountSyncCoordinator.bumpAccountEpoch()
+                }
+                override fun onNavigateHome() {
+                    _navState.value = TvStateLogic.selectTab(_navState.value, TvTab.Home)
+                }
+                override fun onNotice(message: String) {
+                    _notice.value = message
+                }
+                override fun onRefreshCore() {
+                    refreshCore()
+                }
+                override fun onSyncFromAccount() {
+                    syncFromAccount()
+                }
+            },
+        )
+    }
+
+    private val linkingAndSyncWiring by lazy {
+        TvLinkingAndSyncWiring(
+            scope = scope,
+            firstRunState = _firstRunState,
+            engine = worker.asLinkingEngine(),
+            callbacks = object : TvLinkingAndSyncStateCallbacks {
+                override fun currentSettings(): Settings = _settings.value
+                override fun currentStatus(): Status? = _status.value
+                override fun currentWatchHistory(): Map<String, WatchProgress> = _watchHistory.value
+                override fun isVaultLocked(): Boolean =
+                    _vaultStatus.value.configured && _vaultStatus.value.locked
+                override fun isVaultConfigured(): Boolean = _vaultStatus.value.configured
+                override fun sessionVaultKey(): String? = sessionVaultKey
+                override fun guestDataSummary(): TvGuestDataSummary = this@TvModel.guestDataSummary()
+                override fun defaultDeviceName(): String = defaultTvName()
+                override fun onBeforeStartLinkingUi() {
+                    snapshotPreLinkGuestData()
+                    _pairError.value = null
+                }
+                override fun onVaultLockedRequired() {
+                    _vaultError.value = null
+                    _navState.value = TvStateLogic.openOverlay(_navState.value, TvOverlay.VaultUnlock)
+                }
+                override fun onPairStatusUpdated(status: PairStatus) {
+                    _pairStatus.value = status
+                }
+                override fun onAccountSyncStatusUpdated(status: AccountSyncStatus) {
+                    _accountSyncStatus.value = status
+                }
+                override fun onSettingsUpdated(next: Settings) {
+                    _settings.value = next
+                    saveSettingsToDisk(next)
+                }
+                override fun onWatchHistoryUpdated(next: Map<String, WatchProgress>) {
+                    _watchHistory.value = next
+                    if (!_vaultStatus.value.configured) saveLocalWatchHistory(next)
+                }
+                override fun onNetworkPrefsAppliedLocally(next: Settings) {
+                    _settings.value = next
+                    saveSettingsToDisk(next)
+                    updateLocalMetaConfig()
+                }
+                override fun onNodeStatusAndApiUpdated(status: Status, apiUrl: String?) {
+                    _status.value = status
+                    handleApiUrlCandidate(apiUrl)
+                }
+                override fun onRefreshRequested() {
+                    refreshCore()
+                }
+                override suspend fun persistLinkedChoice(
+                    newState: TvFirstRunState,
+                    guestDataSummary: TvGuestDataSummary,
+                    commitGate: TvFinishingCommitGate,
+                ): Boolean = withContext(diskIo) {
+                    if (guestDataSummary.hasAny) {
+                        writeKeptGuestSnapshotToDisk()
+                    }
+                    if (!commitGate.tryBeginCommit()) return@withContext false
+                    withContext(NonCancellable) {
+                        try {
+                            writeAccountChoiceToDisk(newState)
+                            commitGate.markCommitted()
+                            true
+                        } catch (e: Exception) {
+                            if (e is CancellationException) throw e
+                            commitGate.markCommitFailed()
+                            throw e
+                        }
+                    }
+                }
+                override suspend fun onLinkedStateApplied(
+                    verifiedChannelKey: String,
+                    settings: Settings,
+                    status: Status,
+                    identity: IdentityInfo,
+                    syncStatus: AccountSyncStatus,
+                    entries: List<Entry>,
+                    newState: TvFirstRunState,
+                ) {
+                    _settings.value = settings
+                    saveSettingsToDisk(settings)
+                    _status.value = status
+                    _identity.value = identity
+                    _accountSyncStatus.value = syncStatus
+                    _entries.value = entries
+                    _catalog.value = withContext(Dispatchers.Default) { LibraryCatalog.build(entries) }
+                }
+                override fun onVaultStatusUpdated(status: VaultStatus) {
+                    _vaultStatus.value = status
+                    if (status.configured) scrubLocalPersonalFiles()
+                }
+                override fun onPostLinkExternalRefresh() {
+                    loadExternalConfig()
+                }
+            },
+        )
+    }
+
+    private val remoteAccountSyncCoordinator: TvRemoteAccountSyncCoordinator
+        get() = linkingAndSyncWiring.syncCoordinator
+
+    private val candidateLinkingController: TvCandidateLinkingController
+        get() = linkingAndSyncWiring.linkingController
 
     private val _navState = MutableStateFlow(TvNavState())
     val navState: StateFlow<TvNavState> = _navState.asStateFlow()
@@ -2454,7 +2631,6 @@ class TvModel(
     private val watchedDiscoverUrls = LinkedHashSet<String>()
     private var musicHandle: Long = 0L
     private var musicPollJob: Job? = null
-    @Volatile private var applyingRemoteSync = false
     @Volatile private var sessionVaultKey: String? = null
     @Volatile private var sessionVaultPassphrase: String? = null
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -2465,6 +2641,12 @@ class TvModel(
 
     init {
         TvImageCache.init(appContext)
+        loadKeptGuestSnapshotFromDisk()
+        val reconciledBootSettings = TvFirstRunLogic.resolveBootSettings(_settings.value, _firstRunState.value)
+        if (reconciledBootSettings != _settings.value) {
+            _settings.value = reconciledBootSettings
+            saveSettingsToDisk(reconciledBootSettings)
+        }
         updateLocalMetaConfig()
         scope.launch { _vaultStatus.collect(::followVaultForChapterFurthest) }
 
@@ -2513,17 +2695,25 @@ class TvModel(
                         }
                     }
                     ReceiverEvent.Account -> {
-                        if (!applyingRemoteSync) {
-                            syncFromAccount()
-                            loadExternalConfig()
+                        if (!remoteAccountSyncCoordinator.isApplyingRemoteSync) {
+                            if (TvFirstRunLogic.shouldDeferRemoteNetworkReopen(_firstRunState.value)) {
+                                remoteAccountSyncCoordinator.deferredAccountSyncAfterLink = true
+                            } else {
+                                syncFromAccount()
+                                loadExternalConfig()
+                            }
                         }
                     }
                     is ReceiverEvent.Pair -> {
                         _pairStatus.value = ev.status
-                        if (ev.status.pendingRequest != null && _navState.value.overlay != TvOverlay.PairApprove) {
+                        if (ev.status.mode != "candidate" &&
+                            ev.status.pendingRequest != null &&
+                            _navState.value.overlay != TvOverlay.PairApprove
+                        ) {
                             _navState.value = TvStateLogic.openOverlay(_navState.value, TvOverlay.PairApprove)
                         }
                     }
+                    is ReceiverEvent.PairUpdate -> handleCandidatePairEvent(ev.event)
                     is ReceiverEvent.Cast -> {
                         val url = ev.receiverInfo?.apiUrl ?: _status.value?.apiUrl
                         handleApiUrlCandidate(url)
@@ -2644,6 +2834,9 @@ class TvModel(
             closeSourcesPicker()
         } else {
             _navState.value = TvStateLogic.dismissOverlay(_navState.value)
+            if (current == TvOverlay.VaultUnlock && _firstRunState.value.resumeLinkAfterVaultUnlock) {
+                cancelLinkCandidate()
+            }
         }
     }
 
@@ -3548,6 +3741,7 @@ class TvModel(
     }
 
     fun saveExternalVideo(url: String, title: String, audioOnly: Boolean = false) {
+        if (_firstRunState.value.accountMode.isGuestLike) return
         val cleanUrl = url.trim()
         if (cleanUrl.isEmpty()) return
         if (cleanUrl in _discoverSavingUrls.value) return
@@ -5551,6 +5745,7 @@ class TvModel(
     }
 
     fun saveActiveExternalStream(target: String? = null) {
+        if (_firstRunState.value.accountMode.isGuestLike) return
         val currentPlay = _activePlayback.value ?: return
         val activeExt = currentPlay.external ?: return
         if (!activeExt.canSaveToPearTube || _externalSaveBusy.value) return
@@ -5606,6 +5801,7 @@ class TvModel(
         target: String? = null,
         usePickerTarget: Boolean = true,
     ) {
+        if (_firstRunState.value.accountMode.isGuestLike) return
         val pickerTarget = if (usePickerTarget) _externalSearchState.value.target else null
         if (_savingCandidateId.value != null) return
         _savingCandidateId.value = candidate.id
@@ -6633,12 +6829,98 @@ class TvModel(
         }
     }
 
-    // --- TV Account Pairing, Sync & Vault ---
+    // --- TV Account First-Run, Candidate QR Linking, Sync & Vault ---
 
-    fun openPairJoinOverlay() {
-        _pairError.value = null
-        _navState.value = TvStateLogic.openOverlay(_navState.value, TvOverlay.PairJoin)
+    val currentAccountMode: TvAccountMode
+        get() = _firstRunState.value.accountMode
+
+    fun shouldBootAsGuest(): Boolean =
+        TvFirstRunLogic.shouldBootAsGuest(_firstRunState.value.accountMode)
+
+    fun hasKeptGuestData(): Boolean =
+        _firstRunState.value.hasKeptGuestData
+
+    fun linkedStorageDirOrNull(): String? =
+        _firstRunState.value.linkedStorageDir.takeIf { it.isNotBlank() }
+
+    fun bootSettings(base: Settings = _settings.value): Settings =
+        TvFirstRunLogic.resolveBootSettings(base, _firstRunState.value)
+
+    fun shouldSkipAutoMigrate(): Boolean =
+        TvFirstRunLogic.shouldSkipAutoMigrate(
+            state = _firstRunState.value,
+            hasPendingGuestData = guestDataSummary().hasAny,
+        )
+
+    fun chooseJustBrowse() = firstRunAccountActions.chooseJustBrowse()
+
+    fun openStartNewChannelConfirm() = firstRunAccountActions.openStartNewChannelConfirm()
+
+    fun dismissStartNewChannelConfirm() = firstRunAccountActions.dismissStartNewChannelConfirm()
+
+    fun confirmStartNewChannel() = firstRunAccountActions.confirmStartNewChannel()
+
+    fun startLinkCandidate() {
+        candidateLinkingController.startLinkCandidate()
     }
+
+    fun cancelLinkCandidate() {
+        if (candidateLinkingController.cancelLinkCandidate()) {
+            remoteAccountSyncCoordinator.deferredAccountSyncAfterLink = false
+        }
+    }
+
+    fun reportSasMismatch() {
+        candidateLinkingController.reportSasMismatch()
+    }
+
+    fun onQrCodeExpired() {
+        candidateLinkingController.onQrCodeExpired()
+    }
+
+    fun onBackFromFinishing() {
+        candidateLinkingController.onBackFromFinishing()
+    }
+
+    fun renameThisTv(name: String) {
+        val clean = name.trim()
+        if (clean.isEmpty()) return
+        val selfWriter = _identity.value?.writers?.firstOrNull { it.selfDevice }?.key
+            ?: _status.value?.writer.orEmpty()
+        val cur = _firstRunState.value
+        val curStep = cur.activeStep
+        if (curStep is TvFirstRunStep.Linked) {
+            _firstRunState.value = cur.copy(activeStep = curStep.copy(deviceName = clean))
+        }
+        if (selfWriter.isNotBlank()) {
+            renameWriter(selfWriter, clean)
+        }
+    }
+
+    fun continueFromLinked() = firstRunAccountActions.continueFromLinked()
+
+    fun guestDataSummary(): TvGuestDataSummary = firstRunAccountActions.guestDataSummary()
+
+    fun openGuestDataImportFromAccount() = firstRunAccountActions.openGuestDataImportFromAccount()
+
+    fun importGuestData() = firstRunAccountActions.importGuestData()
+
+    fun keepGuestDataSeparate() = firstRunAccountActions.keepGuestDataSeparate()
+
+    private fun handleCandidatePairEvent(event: PairEvent) {
+        candidateLinkingController.handlePairEvent(event)
+    }
+
+    private fun snapshotPreLinkGuestData() = firstRunAccountActions.snapshotPreLinkGuestData()
+
+    private fun writeAccountChoiceToDisk(state: TvFirstRunState) =
+        firstRunAccountActions.writeAccountChoiceToDisk(state)
+
+    private fun writeKeptGuestSnapshotToDisk() =
+        firstRunAccountActions.writeKeptGuestSnapshotToDisk()
+
+    private fun loadKeptGuestSnapshotFromDisk() =
+        firstRunAccountActions.loadKeptGuestSnapshotFromDisk()
 
     fun openVaultUnlockOverlay() {
         _vaultError.value = null
@@ -6715,134 +6997,6 @@ class TvModel(
         }
     }
 
-    fun joinDeviceWithInvite(uriOrCode: String) {
-        val trimmed = uriOrCode.trim()
-        if (trimmed.isEmpty() || _pairBusy.value) return
-        _pairBusy.value = true
-        _pairError.value = null
-        scope.launch {
-            try {
-                val localOwn = localOwnPublishedEntries()
-                val res = worker.pairJoin(
-                    uriOrCode = trimmed,
-                    deviceName = defaultTvName(),
-                    applyNow = localOwn.isEmpty(),
-                )
-                if (!res.paired || !res.hasSecret) {
-                    _pairError.value = "Pairing did not complete."
-                    return@launch
-                }
-                val seed = res.masterSeed
-                val legacyPhrase = if (seed.isBlank()) res.mnemonic else ""
-                val currentChannel = _status.value?.channel.orEmpty()
-                if (localOwn.isNotEmpty() && res.channelKey.isNotBlank() && res.channelKey != currentChannel) {
-                    _pendingMigration.value = PendingLocalMigration(
-                        masterSeed = seed,
-                        mnemonic = legacyPhrase,
-                        channelKey = res.channelKey,
-                        accountKey = res.accountKey,
-                        inviterName = res.inviterName,
-                        deviceName = defaultTvName(),
-                        localChannelKey = currentChannel,
-                        localEntryCount = localOwn.size,
-                    )
-                    _navState.value = TvStateLogic.openOverlay(_navState.value, TvOverlay.PendingMigration)
-                    return@launch
-                }
-                applyLinkedAccount(
-                    masterSeed = seed,
-                    mnemonic = legacyPhrase,
-                    channelKey = res.channelKey,
-                    deviceName = defaultTvName(),
-                    importLocalChannelKey = null,
-                    migrateLocalPersonalState = true,
-                )
-            } catch (e: Exception) {
-                _pairError.value = e.message ?: "Could not link TV to account."
-            } finally {
-                _pairBusy.value = false
-            }
-        }
-    }
-
-    fun linkWithRecoveryPhrase(rawMnemonic: String) {
-        val cleaned = rawMnemonic.trim().split(WHITESPACE_RE).filter { it.isNotEmpty() }
-            .joinToString(" ").lowercase(Locale.ROOT)
-        val count = cleaned.split(' ').count { it.isNotEmpty() }
-        if (count != 12 && count != 24) {
-            _pairError.value = "Enter a valid 12- or 24-word recovery phrase."
-            return
-        }
-        if (_pairBusy.value) return
-        val localOwn = localOwnPublishedEntries()
-        if (localOwn.isNotEmpty()) {
-            _pendingMigration.value = PendingLocalMigration(
-                masterSeed = "",
-                mnemonic = cleaned,
-                channelKey = "",
-                deviceName = defaultTvName(),
-                localChannelKey = _status.value?.channel.orEmpty(),
-                localEntryCount = localOwn.size,
-            )
-            _navState.value = TvStateLogic.openOverlay(_navState.value, TvOverlay.PendingMigration)
-            return
-        }
-        _pairBusy.value = true
-        _pairError.value = null
-        scope.launch {
-            try {
-                applyLinkedAccount(
-                    masterSeed = "",
-                    mnemonic = cleaned,
-                    channelKey = "",
-                    deviceName = defaultTvName(),
-                    importLocalChannelKey = null,
-                    migrateLocalPersonalState = true,
-                )
-            } catch (e: Exception) {
-                _pairError.value = e.message ?: "Could not link with recovery phrase."
-            } finally {
-                _pairBusy.value = false
-            }
-        }
-    }
-
-    fun resolveLocalMigration(importLocalItems: Boolean) {
-        val pending = _pendingMigration.value ?: return
-        if (_pairBusy.value) return
-        _pairBusy.value = true
-        _pairError.value = null
-        scope.launch {
-            try {
-                applyLinkedAccount(
-                    masterSeed = pending.masterSeed,
-                    mnemonic = pending.mnemonic,
-                    channelKey = pending.channelKey,
-                    deviceName = pending.deviceName.ifBlank { defaultTvName() },
-                    importLocalChannelKey = if (importLocalItems) pending.localChannelKey.takeIf { it.isNotBlank() } else null,
-                    migrateLocalPersonalState = importLocalItems,
-                )
-                val done = TvStateLogic.finishLocalMigration(pending, errorMessage = null)
-                _pendingMigration.value = done.pending
-            } catch (e: Exception) {
-                if (e is CancellationException) throw e
-                val failed = TvStateLogic.finishLocalMigration(pending, errorMessage = e.message ?: "Could not finish linking TV.")
-                _pendingMigration.value = failed.pending
-                _pairError.value = failed.error
-                _notice.value = failed.error
-            } finally {
-                _pairBusy.value = false
-            }
-        }
-    }
-
-    fun dismissLocalMigration() {
-        _pendingMigration.value = null
-        if (_navState.value.overlay == TvOverlay.PendingMigration) {
-            _navState.value = TvStateLogic.dismissOverlay(_navState.value)
-        }
-    }
-
     private fun localOwnPublishedEntries(): List<Entry> {
         val ownChannel = _status.value?.channel.orEmpty()
         return _entries.value.filter { entry ->
@@ -6850,195 +7004,12 @@ class TvModel(
         }
     }
 
-    private suspend fun applyLinkedAccount(
-        masterSeed: String,
-        mnemonic: String,
-        channelKey: String,
-        deviceName: String,
-        importLocalChannelKey: String?,
-        migrateLocalPersonalState: Boolean,
-    ) {
-        val localSources = _settings.value.sources
-        val localWatch = _watchHistory.value
-        val initialClaim = runCatching {
-            worker.claimDevice(masterSeed = masterSeed, mnemonic = mnemonic, alias = deviceName)
-        }.getOrNull()
-
-        var resolvedChannel = channelKey.ifBlank { initialClaim?.channel.orEmpty() }
-        val baseSettings = _settings.value
-        var updatedSources = if (migrateLocalPersonalState) {
-            baseSettings.sources.filterNot { it.key == resolvedChannel }
-        } else {
-            emptyList()
-        }
-        if (importLocalChannelKey != null && importLocalChannelKey != resolvedChannel) {
-            val prevSpec = SourceSpec(key = importLocalChannelKey, kind = "channel", alias = "Previous TV library")
-            updatedSources = updatedSources.filterNot { it.key == importLocalChannelKey } + prevSpec
-        }
-
-        var nextSettings = baseSettings.copy(
-            tracker = resolvedChannel,
-            mnemonic = "",
-            sources = updatedSources,
-        )
-
-        val needsReopen = initialClaim == null || initialClaim.reopenNeeded ||
-            (resolvedChannel.isNotBlank() && _status.value?.channel != resolvedChannel)
-        if (needsReopen) {
-            val openResult = if (masterSeed.isNotBlank()) {
-                worker.startNodeAndReceiver(
-                    settings = nextSettings,
-                    name = deviceName,
-                    openAuth = true,
-                    masterSeed = masterSeed,
-                    vaultKey = sessionVaultKey,
-                )
-            } else {
-                worker.startNodeAndReceiver(
-                    settings = nextSettings.copy(mnemonic = mnemonic),
-                    name = deviceName,
-                    openAuth = true,
-                    vaultKey = sessionVaultKey,
-                )
-            }
-            val started = openResult.first
-            handleApiUrlCandidate(openResult.second.apiUrl ?: started.apiUrl)
-            if (TvStateLogic.needsLinkedChannelReopen(resolvedChannel, started.channel)) {
-                resolvedChannel = started.channel
-                nextSettings = nextSettings.copy(tracker = resolvedChannel)
-                val reopened = if (masterSeed.isNotBlank()) {
-                    worker.startNodeAndReceiver(
-                        settings = nextSettings,
-                        name = deviceName,
-                        openAuth = true,
-                        masterSeed = masterSeed,
-                        vaultKey = sessionVaultKey,
-                    )
-                } else {
-                    worker.startNodeAndReceiver(
-                        settings = nextSettings.copy(mnemonic = mnemonic),
-                        name = deviceName,
-                        openAuth = true,
-                        vaultKey = sessionVaultKey,
-                    )
-                }
-                handleApiUrlCandidate(reopened.second.apiUrl ?: reopened.first.apiUrl)
-            }
-            runCatching {
-                worker.claimDevice(masterSeed = masterSeed, mnemonic = mnemonic, alias = deviceName)
-            }
-        }
-
-        _settings.value = nextSettings
-        saveSettingsToDisk(nextSettings)
-
-        if (migrateLocalPersonalState && !_vaultStatus.value.locked) {
-            val now = System.currentTimeMillis()
-            val sourcesToPut = if (importLocalChannelKey != null) updatedSources else localSources.filterNot { it.key == resolvedChannel }
-            for (src in sourcesToPut) {
-                if (src.key.isBlank()) continue
-                runCatching {
-                    worker.accountPut(
-                        "source:${src.key.lowercase(Locale.ROOT)}",
-                        JSONObject()
-                            .put("key", src.key.lowercase(Locale.ROOT))
-                            .put("kind", src.kind.ifBlank { "channel" })
-                            .put("alias", src.alias)
-                            .put("addedAt", now),
-                    )
-                }
-            }
-            for ((key, prog) in localWatch) {
-                runCatching {
-                    worker.accountPut("watch:$key", prog.accountJson().put("key", key))
-                }
-            }
-        }
-
-        if (_navState.value.overlay == TvOverlay.PairJoin || _navState.value.overlay == TvOverlay.PendingMigration) {
-            _pendingMigration.value = null
-            _navState.value = TvStateLogic.dismissOverlay(_navState.value)
-        }
-        refreshCore()
-        syncFromAccount()
-        loadExternalConfig()
-        _notice.value = "TV linked to account"
-    }
-
     fun syncFromAccount(unlockVaultKey: String? = null) {
         scope.launch { syncFromAccountInternal(unlockVaultKey) }
     }
 
     private suspend fun syncFromAccountInternal(unlockVaultKey: String? = null) {
-        runCatching { worker.accountSyncStatus() }.onSuccess { _accountSyncStatus.value = it }
-        if (_vaultStatus.value.locked) return
-        val remote = runCatching { worker.accountState() }.getOrNull() ?: return
-        applyingRemoteSync = true
-        try {
-            val ownKey = _status.value?.channel?.takeIf { it.isNotBlank() } ?: _settings.value.tracker
-            val (nextSettings, addedSources, sourcesChanged) = TvStateLogic.mergeRemoteSources(
-                current = _settings.value,
-                ownChannelKey = ownKey,
-                remoteSources = remote.sources,
-            )
-            if (sourcesChanged) {
-                _settings.value = nextSettings
-                saveSettingsToDisk(nextSettings)
-                for (added in addedSources) {
-                    val querySuffix = if (added.alias.isNotBlank()) {
-                        "?name=${URLEncoder.encode(added.alias, "UTF-8")}"
-                    } else ""
-                    runCatching { worker.openUri("peartube://channel/${added.key}$querySuffix") }
-                }
-                refreshCore()
-            }
-
-            val (mergedWatch, watchChanged) = TvStateLogic.mergeWatchHistory(_watchHistory.value, remote.watchHistory)
-            if (watchChanged) {
-                _watchHistory.value = mergedWatch
-                if (!_vaultStatus.value.configured) saveLocalWatchHistory(mergedWatch)
-            }
-
-            remote.networkPrefs?.let { prefs ->
-                mergeRemoteNetworkPrefs(prefs, unlockVaultKey)
-            }
-        } finally {
-            applyingRemoteSync = false
-        }
-    }
-
-    private suspend fun mergeRemoteNetworkPrefs(prefs: AccountNetworkPrefs, unlockVaultKey: String? = null) {
-        val cur = _settings.value
-        if (cur.privateRouting == prefs.privateRouting &&
-            cur.relayThrough == prefs.relayThrough &&
-            cur.bootstrap == prefs.bootstrap
-        ) {
-            return
-        }
-        // Preserve hardware-local cacheMaxGb & lanDiscovery
-        val next = cur.copy(
-            privateRouting = prefs.privateRouting,
-            relayThrough = prefs.relayThrough,
-            bootstrap = prefs.bootstrap,
-        )
-        _settings.value = next
-        saveSettingsToDisk(next)
-        updateLocalMetaConfig()
-        val effectiveVaultKey = unlockVaultKey?.takeIf { it.isNotBlank() } ?: sessionVaultKey
-        if (!_vaultStatus.value.configured || !effectiveVaultKey.isNullOrBlank()) {
-            runCatching {
-                worker.startNodeAndReceiver(
-                    settings = next,
-                    name = defaultTvName(),
-                    openAuth = true,
-                    vaultKey = effectiveVaultKey,
-                )
-            }.onSuccess { (st, rec) ->
-                _status.value = st
-                handleApiUrlCandidate(rec.apiUrl ?: st.apiUrl)
-                refreshCore()
-            }
-        }
+        remoteAccountSyncCoordinator.syncFromAccount(unlockVaultKey)
     }
 
     fun setupPassphraseVault(passphrase: String) {
@@ -7091,6 +7062,9 @@ class TvModel(
                 refreshCore()
                 syncFromAccount()
                 loadExternalConfig()
+                if (_firstRunState.value.resumeLinkAfterVaultUnlock) {
+                    startLinkCandidate()
+                }
             } catch (e: Exception) {
                 _vaultError.value = e.message ?: "Incorrect passphrase."
             } finally {
@@ -7158,7 +7132,7 @@ class TvModel(
         val plan = TvStateLogic.planNetworkSettingsUpdate(
             prev = prev,
             next = next,
-            hasLinkedStorage = worker.hasLinkedAccountStorage(),
+            hasLinkedStorage = worker.hasLinkedAccountStorage() || linkedStorageDirOrNull() != null,
         )
         scope.launch {
             if (!plan.shouldReopenNode) {
@@ -7209,6 +7183,8 @@ class TvModel(
                     name = defaultTvName(),
                     openAuth = true,
                     vaultKey = sessionVaultKey,
+                    storageDirOverride = linkedStorageDirOrNull(),
+                    skipAutoMigrate = shouldSkipAutoMigrate(),
                 )
             }.onSuccess { (st, rec) ->
                 _status.value = st

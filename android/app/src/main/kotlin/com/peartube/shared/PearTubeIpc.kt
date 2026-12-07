@@ -433,6 +433,14 @@ fun mapLoopbackRouteToHrpc(
         "POST" to "/v1/chromecast/play" -> return "chromecast.play" to payload
         "POST" to "/v1/chromecast/control" -> return "chromecast.control" to payload
         "POST" to "/v1/chromecast/stop" -> return "chromecast.stop" to JSONObject()
+        "POST" to "/v1/identity/ensure-vault" -> return "identity.ensureVault" to JSONObject()
+        "GET" to "/v1/pair/status" -> return "pair.status" to JSONObject()
+        "POST" to "/v1/pair/start" -> return "pair.start" to payload
+        "POST" to "/v1/pair/cancel" -> return "pair.cancel" to payload
+        "POST" to "/v1/pair/accept" -> return "pair.accept" to payload
+        "POST" to "/v1/pair/approve" -> return "pair.approve" to payload
+        "POST" to "/v1/pair/deny" -> return "pair.deny" to payload
+        "POST" to "/v1/pair/join" -> return "pair.join" to payload
     }
 
     if (verb == "DELETE" && path.startsWith("/v1/jobs/")) {

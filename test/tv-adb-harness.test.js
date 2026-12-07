@@ -468,7 +468,7 @@ fi
 if [ "$1" = "exec-out" ] && [ "$2" = "uiautomator" ]; then
   step="$(cat "${stateFile}")"
   if [ "$step" = "s1" ]; then
-    echo '<?xml version="1.0"?><hierarchy><node text="Link with your phone" /></hierarchy>'
+    echo '<?xml version="1.0"?><hierarchy><node focused="true" text="Link with your phone" /></hierarchy>'
   else
     echo '<?xml version="1.0"?><hierarchy><node content-desc="QR code to link this TV with your phone" /><node text="New code" /></hierarchy>'
   fi

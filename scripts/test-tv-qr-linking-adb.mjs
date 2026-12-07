@@ -420,10 +420,11 @@ export async function runCli(argv, env = process.env) {
     const tvComponent = resolveLauncherComponent(opts.tvSerial, opts.tvPackage)
     runAdb(opts.tvSerial, ['shell', 'pm', 'clear', opts.tvPackage])
     runAdb(opts.tvSerial, ['shell', 'am', 'start', '-n', tvComponent])
-    await pollUi(opts.tvSerial, (xml) => xml.includes('Link with your phone'), {
-      timeoutMs: 20_000,
-      label: 'S1 Welcome screen'
-    })
+    await pollUi(
+      opts.tvSerial,
+      (xml) => xml.includes('Link with your phone') && xml.includes('focused="true"'),
+      { timeoutMs: 20_000, label: 'S1 Welcome screen with initial focus' }
+    )
     captureArtifacts(opts.tvSerial, opts.outDir, '01-s1-welcome')
     report.steps.push({ id: 'capture-s1-welcome', ok: true })
 
@@ -471,10 +472,11 @@ export async function runCli(argv, env = process.env) {
       report.steps.push({ id: 'pair-verify-sas-approve', ok: true, tvSas, phoneSas })
     }
 
-    await pollUi(opts.tvSerial, (xml) => xml.includes('This TV is linked'), {
-      timeoutMs: 30_000,
-      label: 'S5 Linked screen'
-    })
+    await pollUi(
+      opts.tvSerial,
+      (xml) => xml.includes('This TV is linked') && xml.includes('focused="true"'),
+      { timeoutMs: 30_000, label: 'S5 Linked screen with initial focus' }
+    )
     captureArtifacts(opts.tvSerial, opts.outDir, '04-s5-linked')
 
     runAdb(opts.tvSerial, ['shell', 'input', 'keyevent', 'KEYCODE_DPAD_CENTER'])

@@ -1245,7 +1245,7 @@ fun AlbumDetailScreen(
                                         model.music.playTrackList(trackItems, 0, albumTitle, shuffleOn = false)
                                     }
                                 },
-                                modifier = Modifier.weight(1f).height(48.dp),
+                                modifier = Modifier.weight(1f).heightIn(min = 48.dp),
                             )
                             HeroGlassButton(
                                 text = "Shuffle",
@@ -1256,7 +1256,7 @@ fun AlbumDetailScreen(
                                         model.music.playTrackList(trackItems, -1, albumTitle, shuffleOn = true)
                                     }
                                 },
-                                modifier = Modifier.weight(1f).height(48.dp),
+                                modifier = Modifier.weight(1f).heightIn(min = 48.dp),
                             )
                             Box {
                                 Box(
@@ -1614,7 +1614,7 @@ fun ArtistDetailScreen(
                                         model.music.playTrackList(allItems, 0, artist.name, shuffleOn = false)
                                     }
                                 },
-                                modifier = Modifier.weight(1f).height(46.dp),
+                                modifier = Modifier.weight(1f).heightIn(min = 46.dp),
                             )
                             HeroGlassButton(
                                 text = "Shuffle",
@@ -1625,7 +1625,7 @@ fun ArtistDetailScreen(
                                         model.music.playTrackList(allItems, -1, artist.name, shuffleOn = true)
                                     }
                                 },
-                                modifier = Modifier.weight(1f).height(46.dp),
+                                modifier = Modifier.weight(1f).heightIn(min = 46.dp),
                             )
                             Box {
                                 Box(

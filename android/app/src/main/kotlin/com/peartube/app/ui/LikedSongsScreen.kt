@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -444,7 +445,7 @@ fun LikedSongsContent(
                                             shuffleOn = false,
                                         )
                                     },
-                                    modifier = Modifier.weight(1f).height(44.dp),
+                                    modifier = Modifier.weight(1f).heightIn(min = 44.dp),
                                 )
                                 HeroGlassButton(
                                     text = "Shuffle",
@@ -459,7 +460,7 @@ fun LikedSongsContent(
                                             shuffleOn = true,
                                         )
                                     },
-                                    modifier = Modifier.weight(1f).height(44.dp),
+                                    modifier = Modifier.weight(1f).heightIn(min = 44.dp),
                                 )
                                 if (onBack == null && effectiveSongs.size > 1) {
                                     Box {

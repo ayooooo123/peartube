@@ -2341,7 +2341,7 @@ private fun CinemaSeatCard(
                     icon = PlayIcon,
                     shape = PillShape,
                     onClick = onResume,
-                    modifier = Modifier.height(40.dp),
+                    modifier = Modifier.heightIn(min = 40.dp),
                 )
             }
         }

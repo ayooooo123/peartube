@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -413,12 +414,12 @@ fun SettingsScreen(model: AppModel) {
                                         when {
                                             !vault.configured || (!vault.locked && !model.vaultKeychain.hasStoredKey()) -> {
                                                 HeroPrimaryButton(
-                                                    text = if (vaultBusy) "Protecting…" else "Protect Vault with Biometrics / PIN",
+                                                    text = if (vaultBusy) "Protecting…" else "Protect with Biometrics / PIN",
                                                     icon = LockIcon,
                                                     enabled = !vaultBusy && activity != null,
                                                     shape = PillShape,
                                                     onClick = { activity?.let(model::enableBiometricVault) },
-                                                    modifier = Modifier.fillMaxWidth().height(44.dp),
+                                                    modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp),
                                                 )
                                             }
                                             vault.locked -> {
@@ -525,7 +526,7 @@ fun SettingsScreen(model: AppModel) {
                                                         }
                                                         .padding(horizontal = 10.dp, vertical = 6.dp),
                                                 ) {
-                                                    Text("Rename", color = Dim, fontSize = 11.5.sp, fontWeight = FontWeight.Medium)
+                                                    Text("Rename", color = Dim, fontSize = 11.5.sp, fontWeight = FontWeight.Medium, maxLines = 1, softWrap = false)
                                                 }
                                                 if (canRemove) {
                                                     val isRevoking = revokingWriterKey == writer.key
@@ -543,6 +544,8 @@ fun SettingsScreen(model: AppModel) {
                                                             color = Danger,
                                                             fontSize = 11.5.sp,
                                                             fontWeight = FontWeight.SemiBold,
+                                                            maxLines = 1,
+                                                            softWrap = false,
                                                         )
                                                     }
                                                 }
@@ -594,16 +597,17 @@ fun SettingsScreen(model: AppModel) {
                                             enabled = !pairBusy,
                                             shape = PillShape,
                                             onClick = { model.startAddDevice() },
-                                            modifier = Modifier.weight(1f).height(44.dp),
+                                            modifier = Modifier.weight(1f).heightIn(min = 44.dp),
                                         )
                                         Box(
                                             modifier = Modifier
                                                 .weight(1f)
-                                                .height(44.dp)
+                                                .heightIn(min = 44.dp)
                                                 .clip(PillShape)
                                                 .background(CardBg)
                                                 .opticalFrame(PillShape)
-                                                .tactilePress(enabled = !pairBusy) { model.openLinkDeviceSheet() },
+                                                .tactilePress(enabled = !pairBusy) { model.openLinkDeviceSheet() }
+                                                .padding(horizontal = 10.dp, vertical = 4.dp),
                                             contentAlignment = Alignment.Center,
                                         ) {
                                             Row(
@@ -611,7 +615,15 @@ fun SettingsScreen(model: AppModel) {
                                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                                             ) {
                                                 Icon(QrCodeScannerIcon, null, tint = Ink, modifier = Modifier.size(16.dp))
-                                                Text("Join Device", color = Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                                                Text(
+                                                    "Join Device",
+                                                    color = Ink,
+                                                    fontSize = 13.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    maxLines = 1,
+                                                    softWrap = false,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
                                             }
                                         }
                                     }
@@ -1027,7 +1039,7 @@ fun SettingsScreen(model: AppModel) {
                 onClick = { saveSettings() },
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(48.dp)
+                    .heightIn(min = 48.dp)
                     .testTag(ContractIds.settingsSave),
             )
         }
@@ -1052,7 +1064,7 @@ fun SettingsScreen(model: AppModel) {
                         saveSettings(clearLegacyTracker = true)
                         activeTray = null
                     },
-                    modifier = Modifier.fillMaxWidth().height(46.dp),
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 46.dp),
                 )
             }
         }
@@ -1097,7 +1109,7 @@ fun SettingsScreen(model: AppModel) {
                         slskPass = ""
                         activeTray = null
                     },
-                    modifier = Modifier.fillMaxWidth().height(46.dp),
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 46.dp),
                 )
             }
         }
@@ -1158,7 +1170,7 @@ fun SettingsScreen(model: AppModel) {
                         metaInput = ""
                         model.addMetaSource(toAdd)
                     },
-                    modifier = Modifier.fillMaxWidth().height(46.dp),
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 46.dp),
                 )
             }
         }
@@ -1182,7 +1194,7 @@ fun SettingsScreen(model: AppModel) {
                         saveSettings()
                         activeTray = null
                     },
-                    modifier = Modifier.fillMaxWidth().height(46.dp),
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 46.dp),
                 )
             }
         }
@@ -1229,7 +1241,7 @@ fun SettingsScreen(model: AppModel) {
                             relayBusy = false
                         }
                     },
-                    modifier = Modifier.fillMaxWidth().height(46.dp),
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 46.dp),
                 )
             }
         }

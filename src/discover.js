@@ -2,8 +2,7 @@
 //   - Persists followed creators (YouTube, SoundCloud, Rumble) privately in `<storage>/discover.json` (0600)
 //   - Fetches public feeds via injected SSRF-guarded `fetchBytes` and proxies thumbnails through `/v1/discover/thumb/:token`
 //   - Supports on-demand browsing (`browse`) over YouTube, SoundCloud, and Rumble via the peer's mirror host
-import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { buildDirectCreatorRecord, createDiscoverStore } from './discover-store.js'
 import { RUMBLE_CHALLENGE_ERROR, fetchYoutubeCreatorItems, searchYoutubeInnerTube } from './discover-channels.js'
 import {
   fetchOdyseeChannelItems,
@@ -34,24 +33,6 @@ const THUMB_CACHE_MAX = 512
 const THUMB_TOKEN = /^[0-9a-f]{20}$/
 const IMAGE_MIME = /^image\/(jpe?g|png|webp|gif)\b/i
 
-function loadSaved (file) {
-  if (!existsSync(file)) return []
-  try {
-    const parsed = JSON.parse(readFileSync(file, 'utf8'))
-    const list = Array.isArray(parsed?.creators) ? parsed.creators : []
-    return list.filter(c => c && DISCOVER_SOURCE_SET.has(c.source) && typeof c.id === 'string' && typeof c.url === 'string')
-  } catch {
-    return []
-  }
-}
-
-function saveCreators (file, creators) {
-  mkdirSync(dirname(file), { recursive: true })
-  const tmp = `${file}.tmp.${process.pid}.${Date.now()}`
-  writeFileSync(tmp, JSON.stringify({ version: 1, creators }, null, 2) + '\n', { mode: 0o600 })
-  renameSync(tmp, file)
-}
-
 async function runPool (items, concurrency, fn) {
   const results = new Array(items.length)
   let next = 0
@@ -80,13 +61,19 @@ export function createDiscover ({
   allowPrivateUrls = false,
   now = () => Date.now(),
   isVaultConfigured = () => false,
+  isVaultLocked = () => false,
+  encryptAtRest = null,
+  decryptAtRest = null,
   onchange = null
 }) {
-  const file = join(storage, 'discover.json')
-  const removePlaintext = () => {
-    // ast-grep-ignore: js-no-empty-catch -- discover.json may not exist
-    try { unlinkSync(file) } catch {}
-  }
+  const store = createDiscoverStore({
+    storage,
+    maxCreators: MAX_CREATORS,
+    isVaultConfigured,
+    isVaultLocked,
+    encryptAtRest,
+    decryptAtRest
+  })
   const thumbUrls = new Map()
   const thumbCache = new Map()
   const feedCache = new Map()
@@ -113,19 +100,36 @@ export function createDiscover ({
     }
   }
 
-  let creators = isVaultConfigured() ? [] : loadSaved(file)
-  if (isVaultConfigured()) removePlaintext()
-  for (const c of creators) {
-    if (c.avatarUrl) registerThumb(c.avatarUrl)
+  function registerCreatorThumbs (list) {
+    for (const c of list) {
+      if (c.avatarUrl) registerThumb(c.avatarUrl)
+    }
   }
 
+  let creators = store.loadInitial()
+  registerCreatorThumbs(creators)
+
   const persist = () => {
-    if (isVaultConfigured()) {
-      removePlaintext()
-    } else {
-      saveCreators(file, creators)
-    }
+    store.save(creators)
     onchange?.()
+  }
+
+  function reloadFromVault () {
+    const merged = store.loadForVaultUnlock(creators)
+    if (!merged) return false
+    const changed = merged.length !== creators.length || merged.some((c, i) => c.id !== creators[i]?.id)
+    creators = merged
+    registerCreatorThumbs(creators)
+    if (changed) onchange?.()
+    return changed
+  }
+
+  function clearForVaultLock () {
+    store.flushBeforeLock(creators)
+    creators = []
+    feedCache.clear()
+    thumbUrls.clear()
+    thumbCache.clear()
   }
   const requireFetch = () => {
     if (typeof fetchBytes !== 'function') {
@@ -253,22 +257,9 @@ export function createDiscover ({
 
   async function followCreator (payload = {}) {
     const rawUrl = String(payload.url || payload.handle || '').trim()
-    const explicitSource = String(payload.source || '').trim().toLowerCase()
     const fallbackName = String(payload.name || '').trim().slice(0, 120)
-    let record
-    if (explicitSource && DISCOVER_SOURCE_SET.has(explicitSource) && payload.channelId && rawUrl) {
-      const cid = String(payload.channelId).trim()
-      record = {
-        id: `${explicitSource}:${cid}`,
-        source: explicitSource,
-        handle: String(payload.handle || '').trim().slice(0, 80),
-        name: (fallbackName || cid).slice(0, 120),
-        url: rawUrl,
-        channelId: cid,
-        avatarUrl: typeof payload.avatarUrl === 'string' ? payload.avatarUrl : '',
-        followedAt: now()
-      }
-    } else {
+    let record = buildDirectCreatorRecord(payload, now)
+    if (!record) {
       const detected = detectSourceFromInput(rawUrl)
       if (!detected) throw Object.assign(new Error('Paste a YouTube (@handle or link), Rumble, Odysee, PeerTube, or SoundCloud creator link'), { status: 400 })
       if (detected.source === 'youtube') record = await resolveYoutubeCreator(detected, fallbackName)
@@ -519,6 +510,7 @@ export function createDiscover ({
 
   return {
     listCreators, followCreator, unfollowCreator, feed, browse, thumb,
+    reloadFromVault, clearForVaultLock,
     watch: video.watch, channel: video.channel, serveStream: video.serveStream, serveSubtitle: video.serveSubtitle,
     describeStreamToken: video.describeStreamToken
   }

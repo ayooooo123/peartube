@@ -225,6 +225,9 @@ export async function openPeerApi({
     getEntries: () => state.node?.search(null) ?? [],
     allowPrivateUrls,
     isVaultConfigured: () => Boolean(node.vaultStatus?.().configured),
+    isVaultLocked: () => Boolean(node.vaultStatus?.().locked),
+    encryptAtRest: node.encryptAtRest,
+    decryptAtRest: node.decryptAtRest,
     onchange: emitUpdate
   })
 
@@ -241,7 +244,14 @@ export async function openPeerApi({
     onchange: emitUpdate
   })
   const unsubAcqUnlock = node.onVaultUnlock?.(() => {
+    state.discover?.reloadFromVault?.()
     acquirer.kick?.()
+  })
+  const unsubDiscoverLock = node.onVaultLock?.(() => {
+    state.discover?.clearForVaultLock?.()
+  })
+  const unsubDiscoverSetup = node.onVaultSetup?.(() => {
+    state.discover?.reloadFromVault?.()
   })
   const unsubPairChange = node.onPairChange?.(() => notify('pair'))
   const unsubPairEvent = node.onPairEvent?.(() => notify('pair'))
@@ -375,6 +385,8 @@ export async function openPeerApi({
     state.mirror = null
     mirrorHost = null
     unsubAcqUnlock?.()
+    unsubDiscoverLock?.()
+    unsubDiscoverSetup?.()
     unsubPairChange?.()
     unsubPairEvent?.()
     acquirer.close()

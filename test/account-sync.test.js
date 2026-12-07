@@ -883,3 +883,38 @@ test('cold-start createNode({ mnemonic, join: true, vaultKey }) offline with non
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('accountMergePlan preserves discover channelId and deduplicates source-prefixed local creator ids', () => {
+  const localSnapshot = {
+    discoverCreators: [
+      { source: 'youtube', id: 'youtube:UC_EXISTING', channelId: 'UC_EXISTING', url: 'https://www.youtube.com/channel/UC_EXISTING', name: 'Existing' }
+    ]
+  }
+  const remoteState = {
+    discoverCreators: [
+      { source: 'youtube', id: 'UC_EXISTING', channelId: 'UC_EXISTING', url: 'https://www.youtube.com/channel/UC_EXISTING', name: 'Existing' },
+      { source: 'rumble', id: 'rumble:c/CreatorTwo', channelId: 'c/CreatorTwo', url: 'https://rumble.com/c/CreatorTwo', name: 'Creator Two', addedAt: 1_700_000_500_000 }
+    ],
+    tombstones: {}
+  }
+  const plan = accountMergePlan(localSnapshot, remoteState)
+  assert.equal(plan.discoverCreators.follow.length, 1)
+  assert.equal(plan.discoverCreators.follow[0].source, 'rumble')
+  assert.equal(plan.discoverCreators.follow[0].channelId, 'c/CreatorTwo')
+  assert.equal(plan.discoverCreators.follow[0].name, 'Creator Two')
+})
+
+test('canonicalizeAccountWrite preserves discover channelId and avatarUrl for offline restores', () => {
+  const out = canonicalizeAccountWrite('discover:youtube:UC999', {
+    source: 'youtube',
+    id: 'youtube:UC999',
+    channelId: 'UC999',
+    avatarUrl: 'https://img.example/avatar.jpg',
+    name: 'Offline Follow',
+    url: 'https://www.youtube.com/channel/UC999',
+    addedAt: 1_764_000_666_000
+  })
+  assert.equal(out.key, 'discover:youtube:UC999')
+  assert.equal(out.value.channelId, 'UC999')
+  assert.equal(out.value.avatarUrl, 'https://img.example/avatar.jpg')
+})

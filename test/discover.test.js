@@ -1,11 +1,12 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync, statSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import b4a from 'b4a'
 import { createDiscover, parseYoutubeFeedXml } from '../src/discover.js'
 import { createApi } from '../src/http.js'
+import { createVaultManager } from '../src/vault.js'
 
 const YT_CHAN = 'UCSJ4gkVC6NrvII8umztf0Ow'
 const SAMPLE_YT_XML = `<?xml version="1.0" encoding="UTF-8"?>
@@ -251,4 +252,82 @@ test('a Rumble channel name comes from its listing when ubit reports only the ha
   const discover = createDiscover({ storage: dir, fetchBytes: blocked, ubitInfo })
   const followed = await discover.followCreator({ url: 'https://rumble.com/c/chan' })
   assert.equal(followed.creator.name, 'Chan Name')
+})
+
+test('vaulted discover persists creators in encrypted discover.enc across restarts and migrates legacy discover.json', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'discover-vault-enc-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const noFetch = async () => { throw new Error('unexpected network fetch') }
+
+  // 1. Pre-vault creator stored in plaintext discover.json
+  const plain = createDiscover({ storage: dir, fetchBytes: noFetch })
+  await plain.followCreator({
+    source: 'youtube',
+    channelId: YT_CHAN,
+    name: 'Lofi Girl',
+    url: `https://www.youtube.com/channel/${YT_CHAN}`,
+    handle: '@LofiGirl'
+  })
+  assert.equal(existsSync(join(dir, 'discover.json')), true)
+
+  // 2. User sets up vault: locked cold start does not delete discover.json before migration
+  const vault = createVaultManager(dir)
+  vault.setup({
+    payload: { masterSeed: '11'.repeat(32) },
+    metadata: {},
+    slot: { kind: 'passphrase', passphrase: 'discover-vault-pass', iterations: 10_000 }
+  })
+  vault.lock()
+
+  const lockedBoot = createDiscover({
+    storage: dir,
+    fetchBytes: noFetch,
+    isVaultConfigured: () => vault.isConfigured(),
+    isVaultLocked: () => vault.isLocked(),
+    encryptAtRest: (p) => vault.encryptPayload(p),
+    decryptAtRest: (e) => (e ? vault.decryptPayload(e.nonce, e.ct) : null)
+  })
+  assert.deepEqual(lockedBoot.listCreators().creators, [])
+  assert.equal(existsSync(join(dir, 'discover.json')), true)
+
+  // 3. Unlock migrates discover.json -> encrypted discover.enc (0600) and scrubs plaintext
+  vault.unlock({ passphrase: 'discover-vault-pass' })
+  assert.equal(lockedBoot.reloadFromVault(), true)
+  assert.equal(lockedBoot.listCreators().creators.length, 1)
+  assert.equal(lockedBoot.listCreators().creators[0].name, 'Lofi Girl')
+  assert.equal(existsSync(join(dir, 'discover.json')), false)
+  assert.equal(existsSync(join(dir, 'discover.enc')), true)
+  assert.equal(statSync(join(dir, 'discover.enc')).mode & 0o777, 0o600)
+  const encRaw = readFileSync(join(dir, 'discover.enc'), 'utf8')
+  assert.equal(encRaw.includes('Lofi Girl'), false)
+  assert.equal(encRaw.includes(YT_CHAN), false)
+
+  // 4. Follow a second creator while unlocked, then lock + cold-restart (app update)
+  await lockedBoot.followCreator({
+    source: 'rumble',
+    id: 'rumble:c/CreatorOne',
+    name: 'Creator One',
+    url: 'https://rumble.com/c/CreatorOne',
+    followedAt: 1_764_000_123_000
+  })
+  assert.equal(lockedBoot.listCreators().creators.length, 2)
+  lockedBoot.clearForVaultLock()
+  assert.deepEqual(lockedBoot.listCreators().creators, [])
+
+  const vaultAfterUpdate = createVaultManager(dir)
+  const afterUpdate = createDiscover({
+    storage: dir,
+    fetchBytes: noFetch,
+    isVaultConfigured: () => vaultAfterUpdate.isConfigured(),
+    isVaultLocked: () => vaultAfterUpdate.isLocked(),
+    encryptAtRest: (p) => vaultAfterUpdate.encryptPayload(p),
+    decryptAtRest: (e) => (e ? vaultAfterUpdate.decryptPayload(e.nonce, e.ct) : null)
+  })
+  assert.deepEqual(afterUpdate.listCreators().creators, [])
+  vaultAfterUpdate.unlock({ passphrase: 'discover-vault-pass' })
+  assert.equal(afterUpdate.reloadFromVault(), true)
+  const restored = afterUpdate.listCreators().creators
+  assert.equal(restored.length, 2)
+  assert.equal(restored.some(c => c.id === `youtube:${YT_CHAN}` && c.name === 'Lofi Girl'), true)
+  assert.equal(restored.some(c => c.id === 'rumble:c/CreatorOne' && c.followedAt === 1_764_000_123_000), true)
 })

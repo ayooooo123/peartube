@@ -24,11 +24,13 @@ import com.peartube.shared.BecauseYouWatchedLogic
 import com.peartube.shared.CatalogShelf
 import com.peartube.shared.CatalogShelfLogic
 import com.peartube.shared.CatalogShelfSpec
+import com.peartube.shared.DiscoverAccountKeyLogic
 import com.peartube.shared.MediaOpenReq
 import com.peartube.shared.RecentWatchEntry
 import com.peartube.shared.RecentWatchStoreLogic
 import com.peartube.shared.SealedFurthest
 import com.peartube.shared.SealedFurthestStore
+import com.peartube.shared.SealedPersonalBlob
 import com.peartube.shared.SimilarTitlesLogic
 import com.peartube.shared.formatBytes
 import com.peartube.shared.isP2PMediaTarget
@@ -1240,8 +1242,12 @@ class AppModel(private val app: Application) {
      * the resume point only, so this is their one durable copy. All disk work for it runs on [furthestIo] in order.
      */
     private val sealedFurthestFile = AtomicFile(File(dataDir, SealedFurthest.FILE_NAME))
+    private val sealedHistoryFile = AtomicFile(File(dataDir, SealedPersonalBlob.WATCH_HISTORY_FILE))
+    private val sealedRecentWatchesFile = AtomicFile(File(dataDir, SealedPersonalBlob.RECENT_WATCHES_FILE))
     private val furthestStore = SealedFurthestStore(write = ::writeSealedFurthest)
     private val furthestIo = Dispatchers.IO.limitedParallelism(1)
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    private val personalStateIo = Dispatchers.IO.limitedParallelism(1)
     private val furthestWrites = Channel<Unit>(Channel.CONFLATED)
     private val accountSyncTriggers = Channel<Unit>(Channel.CONFLATED)
     private val lastWatchSyncAt = ConcurrentHashMap<String, Long>()
@@ -2343,6 +2349,90 @@ class AppModel(private val app: Application) {
         if (vaultStatus.value.configured) withContext(furthestIo) { furthestStore.flush() }
     }
 
+    private fun readSealedWatchHistory(): Map<String, WatchProgress> = runCatching {
+        if (!sealedHistoryFile.baseFile.isFile) return@runCatching emptyMap()
+        val raw = SealedPersonalBlob.openString(sealedHistoryFile.readFully(), SealedPersonalBlob.keystoreKey())
+            ?: return@runCatching emptyMap()
+        SealedPersonalBlob.decodeWatchHistory(raw)
+    }.getOrDefault(emptyMap())
+
+    private fun writeSealedWatchHistory(history: Map<String, WatchProgress>): Boolean {
+        var stream: java.io.FileOutputStream? = null
+        return try {
+            val bytes = SealedPersonalBlob.sealString(
+                SealedPersonalBlob.encodeWatchHistory(history),
+                SealedPersonalBlob.keystoreKey(),
+            )
+            stream = sealedHistoryFile.startWrite()
+            stream.write(bytes)
+            sealedHistoryFile.finishWrite(stream)
+            true
+        } catch (_: Exception) {
+            stream?.let(sealedHistoryFile::failWrite)
+            false
+        }
+    }
+
+    private fun readSealedRecentWatches(): List<RecentWatchEntry> = runCatching {
+        if (!sealedRecentWatchesFile.baseFile.isFile) return@runCatching emptyList()
+        val raw = SealedPersonalBlob.openString(sealedRecentWatchesFile.readFully(), SealedPersonalBlob.keystoreKey())
+            ?: return@runCatching emptyList()
+        RecentWatchStoreLogic.fromJsonString(raw)
+    }.getOrDefault(emptyList())
+
+    private fun writeSealedRecentWatches(items: List<RecentWatchEntry>): Boolean {
+        var stream: java.io.FileOutputStream? = null
+        return try {
+            val bytes = SealedPersonalBlob.sealString(
+                RecentWatchStoreLogic.toJsonString(items),
+                SealedPersonalBlob.keystoreKey(),
+            )
+            stream = sealedRecentWatchesFile.startWrite()
+            stream.write(bytes)
+            sealedRecentWatchesFile.finishWrite(stream)
+            true
+        } catch (_: Exception) {
+            stream?.let(sealedRecentWatchesFile::failWrite)
+            false
+        }
+    }
+
+    private suspend fun loadVaultPersonalState() {
+        val loaded = withContext(personalStateIo) {
+            if (!vaultStatus.value.configured || vaultStatus.value.locked) {
+                null
+            } else {
+                readSealedWatchHistory() to readSealedRecentWatches()
+            }
+        } ?: return
+        if (!vaultStatus.value.configured || vaultStatus.value.locked) return
+        val (diskHistory, diskRecent) = loaded
+        if (diskHistory.isNotEmpty()) {
+            val mergedHistory = SealedPersonalBlob.mergeWatchHistory(watchHistory.value, diskHistory)
+            if (mergedHistory != watchHistory.value) {
+                watchHistory.value = mergedHistory
+            }
+        }
+        if (diskRecent.isNotEmpty()) {
+            val mergedRecent = SealedPersonalBlob.mergeRecentWatches(_recentWatches.value, diskRecent)
+            if (mergedRecent != _recentWatches.value) {
+                _recentWatches.value = mergedRecent
+                enrichMissingRecentWatchGenres()
+                refreshBecauseYouWatchedShelves(force = false)
+            }
+        }
+    }
+
+    private suspend fun flushVaultPersonalState() {
+        if (!vaultStatus.value.configured || vaultStatus.value.locked) return
+        val historySnapshot = watchHistory.value
+        val recentSnapshot = _recentWatches.value
+        withContext(personalStateIo) {
+            if (historySnapshot.isNotEmpty()) writeSealedWatchHistory(historySnapshot)
+            if (recentSnapshot.isNotEmpty()) writeSealedRecentWatches(recentSnapshot)
+        }
+    }
+
     fun recordWatchProgress(entry: Entry, positionMs: Long, durationMs: Long?, forceSync: Boolean = false) {
         if (positionMs <= 0) return
         val now = System.currentTimeMillis()
@@ -2351,9 +2441,8 @@ class AppModel(private val app: Application) {
         val vaulted = vaultStatus.value.configured
         if (!locked) {
             watchHistory.value = watchHistory.value + (entry.key to progress)
-            if (!vaulted) {
-                historyWrites.trySend(watchHistory.value)
-            } else {
+            historyWrites.trySend(watchHistory.value)
+            if (vaulted) {
                 furthestStore.raise(entry.key, progress.furthestMs)
                 if (forceSync) scope.launch { flushVaultFurthest() } else furthestWrites.trySend(Unit)
             }
@@ -5447,7 +5536,11 @@ class AppModel(private val app: Application) {
         }
         scope.launch(recentWatchIo) {
             if (!(vaultStatus.value.configured && vaultStatus.value.locked)) {
-                val loaded = loadRecentWatchesFromDisk()
+                val loaded = if (vaultStatus.value.configured) {
+                    withContext(personalStateIo) { readSealedRecentWatches() }
+                } else {
+                    loadRecentWatchesFromDisk()
+                }
                 if (loaded.isNotEmpty()) {
                     withContext(Dispatchers.Main.immediate) {
                         if (!(vaultStatus.value.configured && vaultStatus.value.locked) && _recentWatches.value.isEmpty()) {
@@ -5457,8 +5550,13 @@ class AppModel(private val app: Application) {
                 }
             }
             for (items in recentWatchWrites) {
-                if (vaultStatus.value.configured || vaultStatus.value.locked) continue
-                saveRecentWatchesToDisk(items)
+                if (vaultStatus.value.configured) {
+                    if (!vaultStatus.value.locked) {
+                        withContext(personalStateIo) { writeSealedRecentWatches(items) }
+                    }
+                } else {
+                    saveRecentWatchesToDisk(items)
+                }
             }
         }
         scope.launch(Dispatchers.IO) {
@@ -5468,9 +5566,14 @@ class AppModel(private val app: Application) {
                 delay(5_000L)
             }
         }
-        scope.launch(Dispatchers.IO) {
+        scope.launch(personalStateIo) {
             for (history in historyWrites) {
-                if (vaultStatus.value.configured) continue
+                if (vaultStatus.value.configured) {
+                    if (!vaultStatus.value.locked) {
+                        writeSealedWatchHistory(history)
+                    }
+                    continue
+                }
                 val json = JSONObject()
                 history.forEach { (key, progress) -> json.put(key, progress.json()) }
                 var stream: java.io.FileOutputStream? = null
@@ -5572,8 +5675,9 @@ class AppModel(private val app: Application) {
                     refreshHomeCatalogShelves(force = false)
                     refreshBecauseYouWatchedShelves(force = false)
                     enrichMissingRecentWatchGenres()
-                    if (currentRoom.value == Room.Discover) {
-                        loadDiscoverCreators(autoLoadFeed = discoverActiveTopic.value == null)
+                    loadDiscoverCreators(autoLoadFeed = currentRoom.value == Room.Watch && discoverActiveTopic.value == null)
+                    if (!vaultStatus.value.locked && !pendingVaultLock) {
+                        accountSyncTriggers.trySend(Unit)
                     }
                 }
             }
@@ -6799,7 +6903,8 @@ class AppModel(private val app: Application) {
         pendingVaultLock = false
         scope.launch {
             try {
-                // The pending watched marks reach the sealed file before the vault locks.
+                // Flush sealed personal state and watched marks before the vault locks.
+                flushVaultPersonalState()
                 flushVaultFurthest()
                 updateVaultStatus(worker.vaultLock())
                 notice.value = "Vault locked"
@@ -6851,8 +6956,14 @@ class AppModel(private val app: Application) {
         if (next.configured && !next.locked) {
             // After a lock, load again even if the queued lock has not run yet: both run on furthestIo in order.
             if (prev.locked || !furthestStore.loaded) scope.launch { loadVaultFurthest() }
+            if (prev.locked || watchHistory.value.isEmpty() || _recentWatches.value.isEmpty()) {
+                scope.launch { loadVaultPersonalState() }
+            }
             if (hasLegacyPlaintextPersonalFiles()) {
                 scope.launch { migrateAndScrubPlaintextPersonalFiles() }
+            }
+            if (!status.value?.apiUrl.isNullOrBlank()) {
+                loadDiscoverCreators(autoLoadFeed = currentRoom.value == Room.Watch && discoverActiveTopic.value == null)
             }
             if (prev.locked) {
                 accountSyncTriggers.trySend(Unit)
@@ -6863,9 +6974,21 @@ class AppModel(private val app: Application) {
     private fun clearSensitiveInMemoryState() {
         // Clear personal browsing/history state from RAM while locked; keep active
         // MusicPlayerController, TransferService, and Cast sessions running cleanly.
+        val historySnapshot = watchHistory.value
+        val recentSnapshot = _recentWatches.value
         watchHistory.value = emptyMap()
         // Every lock path, including the auto lock: write what is still pending, then forget the map.
         scope.launch(furthestIo) { furthestStore.lock() }
+        if (vaultStatus.value.configured && (historySnapshot.isNotEmpty() || recentSnapshot.isNotEmpty())) {
+            scope.launch(personalStateIo) {
+                if (historySnapshot.isNotEmpty()) {
+                    writeSealedWatchHistory(SealedPersonalBlob.mergeWatchHistory(readSealedWatchHistory(), historySnapshot))
+                }
+                if (recentSnapshot.isNotEmpty()) {
+                    writeSealedRecentWatches(SealedPersonalBlob.mergeRecentWatches(readSealedRecentWatches(), recentSnapshot))
+                }
+            }
+        }
         visitedShelves.value = emptyList()
         discoverCreators.value = emptyList()
         _recentWatches.value = emptyList()
@@ -6888,20 +7011,32 @@ class AppModel(private val app: Application) {
         try {
             val diskSettings = withContext(Dispatchers.IO) { Settings.load(dataDir) }
             val diskWatch = withContext(Dispatchers.IO) { loadWatchHistory() }
+            val diskRecentWatches = withContext(Dispatchers.IO) { loadRecentWatchesFromDisk() }
             val diskShelves = withContext(Dispatchers.IO) { loadVisitedShelves() }
+            val effectiveCreators = discoverCreators.value.ifEmpty {
+                if (!status.value?.apiUrl.isNullOrBlank()) {
+                    loopbackApi.listDiscoverCreators().getOrNull().orEmpty().also { loaded ->
+                        if (loaded.isNotEmpty() && discoverCreators.value.isEmpty()) {
+                            discoverCreators.value = loaded
+                        }
+                    }
+                } else {
+                    emptyList()
+                }
+            }
 
             val mergedSources = LinkedHashMap<String, SourceSpec>()
             (diskSettings.sources + settings.value.sources).forEach { spec ->
                 val k = spec.key.lowercase(Locale.ROOT)
                 if (k.isNotBlank()) mergedSources[k] = spec.copy(key = k)
             }
-            val mergedWatch = LinkedHashMap<String, WatchProgress>()
-            diskWatch.forEach { (k, v) -> mergedWatch[k] = v }
-            watchHistory.value.forEach { (k, v) ->
-                val existing = mergedWatch[k]
-                if (existing == null || v.updatedAt >= existing.updatedAt) {
-                    mergedWatch[k] = v.copy(furthestMs = maxOf(v.furthestMs, existing?.furthestMs ?: 0L))
-                }
+            val mergedWatch = SealedPersonalBlob.mergeWatchHistory(diskWatch, watchHistory.value)
+            val mergedRecentWatches = SealedPersonalBlob.mergeRecentWatches(diskRecentWatches, _recentWatches.value)
+            if (mergedWatch != watchHistory.value) {
+                watchHistory.value = mergedWatch
+            }
+            if (mergedRecentWatches != _recentWatches.value) {
+                _recentWatches.value = mergedRecentWatches
             }
             val mergedShelves = LinkedHashMap<String, VisitedShelf>()
             (diskShelves + visitedShelves.value).forEach { shelf ->
@@ -6919,7 +7054,7 @@ class AppModel(private val app: Application) {
             migrateLocalStateToAccount(
                 sources = mergedSources.values.toList(),
                 watch = mergedWatch,
-                creators = discoverCreators.value,
+                creators = effectiveCreators,
                 shelves = mergedShelves.values.toList(),
                 soulseek = soulseekSettings.value,
                 networkPrefs = if (effectivePrivate || effectiveRelays.isNotEmpty() || effectiveBootstrap.isNotEmpty()) {
@@ -6937,22 +7072,32 @@ class AppModel(private val app: Application) {
             if (scrubbedInMemory != settings.value) {
                 settings.value = scrubbedInMemory
             }
-            // The furthest positions go into the sealed file first: the plaintext history file (their only copy, as
-            // the account carries resume points only) goes once they are sealed, else it stays for the next unlock.
+            // Seal furthest positions, watch history, and recent watches before removing plaintext files.
             val furthestSealed = withContext(furthestIo) {
                 if (!furthestStore.loaded) furthestStore.load(readSealedFurthest())
                 for ((k, ms) in historyFurthest(mergedWatch)) furthestStore.raise(k, ms)
                 furthestStore.flush()
             }
+            val (historySealed, recentSealed) = withContext(personalStateIo) {
+                val histOk = mergedWatch.isEmpty() || writeSealedWatchHistory(
+                    SealedPersonalBlob.mergeWatchHistory(readSealedWatchHistory(), mergedWatch),
+                )
+                val recOk = mergedRecentWatches.isEmpty() || writeSealedRecentWatches(
+                    SealedPersonalBlob.mergeRecentWatches(readSealedRecentWatches(), mergedRecentWatches),
+                )
+                histOk to recOk
+            }
             withContext(Dispatchers.IO) {
-                if (furthestSealed) {
+                if (furthestSealed && historySealed) {
                     runCatching { historyFile.delete() }
                     runCatching { File(dataDir, "watch-history.json").delete() }
                 }
                 runCatching { visitedShelvesFile.delete() }
                 runCatching { File(dataDir, "visited-shelves.json").delete() }
-                runCatching { recentWatchesFile.delete() }
-                runCatching { File(dataDir, "recent-watches.json").delete() }
+                if (recentSealed) {
+                    runCatching { recentWatchesFile.delete() }
+                    runCatching { File(dataDir, "recent-watches.json").delete() }
+                }
                 runCatching { saveSettingsToDisk(scrubbedInMemory, vaultConfigured = true) }
             }
         } finally {
@@ -8035,16 +8180,19 @@ class AppModel(private val app: Application) {
                     res.creator?.let { creator ->
                         val srcName = creator.source.ifBlank { source.orEmpty().lowercase(Locale.ROOT) }.ifBlank { "web" }
                         val cId = creator.id.ifBlank { creator.url }
-                        if (cId.isNotBlank()) {
+                        val accountKey = DiscoverAccountKeyLogic.canonicalKey(srcName, cId, creator.channelId)
+                        if (accountKey.isNotBlank()) {
                             pushAccountPut(
-                                "discover:$srcName:$cId",
-                                JSONObject()
-                                    .put("source", srcName)
-                                    .put("id", cId)
-                                    .put("name", creator.name)
-                                    .put("url", creator.url)
-                                    .put("handle", creator.handle)
-                                    .put("addedAt", if (creator.followedAt > 0L) creator.followedAt else System.currentTimeMillis()),
+                                accountKey,
+                                DiscoverAccountKeyLogic.buildAccountPayload(
+                                    source = srcName,
+                                    id = cId,
+                                    name = creator.name,
+                                    url = creator.url,
+                                    handle = creator.handle,
+                                    channelId = creator.channelId,
+                                    followedAt = creator.followedAt,
+                                ),
                             )
                         }
                     }
@@ -8092,7 +8240,14 @@ class AppModel(private val app: Application) {
                     discoverCreators.value = res.creators
                     syncExternalFollowState(res.creators)
                     if (existingCreator != null && existingCreator.source.isNotBlank()) {
-                        pushAccountDelete("discover:${existingCreator.source}:${existingCreator.id}")
+                        val canonKey = DiscoverAccountKeyLogic.canonicalKey(
+                            existingCreator.source,
+                            existingCreator.id,
+                            existingCreator.channelId,
+                        )
+                        if (canonKey.isNotBlank()) pushAccountDelete(canonKey)
+                        DiscoverAccountKeyLogic.legacyDoublePrefixedKey(existingCreator.source, existingCreator.id)
+                            ?.let(::pushAccountDelete)
                     }
                     if (discoverCreatorFilter.value == clean) {
                         discoverCreatorFilter.value = ""
@@ -9358,16 +9513,21 @@ class AppModel(private val app: Application) {
         }
         for (creator in creators) {
             if (creator.id.isBlank() || creator.source.isBlank()) continue
+            val accountKey = DiscoverAccountKeyLogic.canonicalKey(creator.source, creator.id, creator.channelId)
+            if (accountKey.isBlank()) continue
             runCatching {
                 worker.accountPut(
-                    "discover:${creator.source}:${creator.id}",
-                    JSONObject()
-                        .put("source", creator.source)
-                        .put("id", creator.id)
-                        .put("name", creator.name)
-                        .put("url", creator.url)
-                        .put("handle", creator.handle)
-                        .put("addedAt", if (creator.followedAt > 0L) creator.followedAt else now),
+                    accountKey,
+                    DiscoverAccountKeyLogic.buildAccountPayload(
+                        source = creator.source,
+                        id = creator.id,
+                        name = creator.name,
+                        url = creator.url,
+                        handle = creator.handle,
+                        channelId = creator.channelId,
+                        followedAt = creator.followedAt,
+                        nowMs = now,
+                    ),
                 )
             }
         }
@@ -9414,6 +9574,21 @@ class AppModel(private val app: Application) {
                         vaultStatus.value = vaultStatus.value.copy(pendingCount = pending)
                     }
                 }
+            }.onFailure {
+                if (vaultStatus.value.configured) {
+                    runCatching {
+                        worker.vaultSealPending(
+                            JSONObject()
+                                .put("type", "put")
+                                .put("key", key)
+                                .put("value", value),
+                        )
+                    }.onSuccess { pending ->
+                        if (pending >= 0) {
+                            vaultStatus.value = vaultStatus.value.copy(pendingCount = pending)
+                        }
+                    }
+                }
             }
         }
     }
@@ -9426,6 +9601,20 @@ class AppModel(private val app: Application) {
                     val pending = res.optInt("pendingCount", -1)
                     if (pending >= 0) {
                         vaultStatus.value = vaultStatus.value.copy(pendingCount = pending)
+                    }
+                }
+            }.onFailure {
+                if (vaultStatus.value.configured) {
+                    runCatching {
+                        worker.vaultSealPending(
+                            JSONObject()
+                                .put("type", "del")
+                                .put("key", key),
+                        )
+                    }.onSuccess { pending ->
+                        if (pending >= 0) {
+                            vaultStatus.value = vaultStatus.value.copy(pendingCount = pending)
+                        }
                     }
                 }
             }
@@ -9664,7 +9853,7 @@ class AppModel(private val app: Application) {
         }
         if (changed) {
             watchHistory.value = current
-            if (!vaultStatus.value.configured) {
+            if (!(vaultStatus.value.configured && vaultStatus.value.locked)) {
                 historyWrites.trySend(current)
             }
         }
@@ -9676,11 +9865,16 @@ class AppModel(private val app: Application) {
         for (creator in plan.follow) {
             val target = creator.url.ifBlank { creator.id }
             if (target.isBlank()) continue
+            val resolvedChannelId = DiscoverAccountKeyLogic.resolveChannelId(
+                source = creator.source,
+                id = creator.id,
+                channelId = creator.channelId,
+            )
             loopbackApi.followDiscoverCreator(
                 url = target,
                 source = creator.source.ifBlank { null },
                 name = creator.name.ifBlank { null },
-                channelId = creator.channelId.ifBlank { null },
+                channelId = resolvedChannelId.ifBlank { null },
                 handle = creator.handle.ifBlank { null },
             ).onSuccess { res ->
                 discoverCreators.value = res.creators
@@ -9689,7 +9883,7 @@ class AppModel(private val app: Application) {
         }
         for (rem in plan.remove) {
             val matchedId = discoverCreators.value.firstOrNull {
-                (rem.id.isNotBlank() && it.id == rem.id) ||
+                (rem.id.isNotBlank() && (it.id == rem.id || it.channelId == rem.id)) ||
                     (rem.url.isNotBlank() && it.url.equals(rem.url, ignoreCase = true))
             }?.id ?: rem.id
             if (matchedId.isBlank()) continue
@@ -9698,7 +9892,7 @@ class AppModel(private val app: Application) {
                 anyChanged = true
             }
         }
-        if (anyChanged && currentRoom.value == Room.Discover && discoverActiveTopic.value == null) {
+        if (anyChanged && currentRoom.value == Room.Watch && discoverActiveTopic.value == null) {
             loadDiscoverFeed(refresh = false)
         }
     }
@@ -10956,7 +11150,7 @@ class AppModel(private val app: Application) {
     }
 
     private fun persistRecentWatchesAsync(items: List<RecentWatchEntry>) {
-        if (vaultStatus.value.configured || vaultStatus.value.locked) return
+        if (vaultStatus.value.configured && vaultStatus.value.locked) return
         recentWatchWrites.trySend(items)
     }
 

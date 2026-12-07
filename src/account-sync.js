@@ -1,4 +1,5 @@
 import { isBootstrapNode } from './app-settings.js'
+import { normalizeDiscoverValue, planDiscoverCreators } from './account-discover.js'
 import { formatAccessUri } from './mnemonic.js'
 import { HEX64, cleanText } from './protocol.js'
 
@@ -145,21 +146,6 @@ function normalizeSourceValue (channelHex, obj, now) {
   return { key: channelHex, kind, alias: cleanText(obj.alias || ''), addedAt: normalizeTsMs(obj.addedAt ?? obj.updatedAt, now) }
 }
 
-function normalizeDiscoverValue (key, obj, now) {
-  const rest = key.slice(9)
-  const sep = rest.indexOf(':')
-  const keySource = rest.slice(0, sep)
-  const keyId = rest.slice(sep + 1)
-  return {
-    source: String(obj.source || keySource).trim().toLowerCase() || keySource,
-    id: String(obj.id || keyId).trim() || keyId,
-    name: cleanText(obj.name || ''),
-    url: typeof obj.url === 'string' ? obj.url.trim() : '',
-    handle: cleanText(obj.handle || ''),
-    addedAt: normalizeTsMs(obj.addedAt ?? obj.updatedAt, now)
-  }
-}
-
 function normalizeAccessValue (key, obj, now) {
   const [channel, epStr] = key.slice(7).split(':')
   const epoch = Number(epStr)
@@ -211,7 +197,7 @@ export function canonicalizeAccountWrite (logicalKey, value, nowMs = Date.now())
   if (key.startsWith('watch:')) return { key, value: normalizeWatchValue(key.slice(6), obj, now) }
   if (key === 'music:state') return { key, value: normalizeMusicValue(obj, now) }
   if (key.startsWith('source:')) return { key, value: normalizeSourceValue(key.slice(7), obj, now) }
-  if (key.startsWith('discover:')) return { key, value: normalizeDiscoverValue(key, obj, now) }
+  if (key.startsWith('discover:')) return { key, value: normalizeDiscoverValue(key, obj, now, normalizeTsMs) }
   if (key.startsWith('access:')) return { key, value: normalizeAccessValue(key, obj, now) }
   if (key === 'soulseek:config') return { key, value: normalizeSoulseekValue(obj, now) }
   if (key.startsWith('shelf:')) return { key, value: normalizeShelfValue(key.slice(6), obj, now) }
@@ -342,57 +328,6 @@ function planMusicState (local, remote, tombstones) {
   return { apply: rem, deferred: false }
 }
 
-function indexLocalDiscover (creators) {
-  const byKey = new Map()
-  const byId = new Map()
-  const byUrl = new Map()
-  for (const raw of creators) {
-    const src = String(raw?.source || '').trim().toLowerCase()
-    const id = String(raw?.id || '').trim()
-    const url = typeof raw?.url === 'string' ? raw.url.trim() : ''
-    if (src && id) byKey.set(`discover:${src}:${id}`, raw)
-    if (id) byId.set(id, raw)
-    if (url) byUrl.set(url.toLowerCase(), raw)
-  }
-  return { byKey, byId, byUrl }
-}
-
-function planDiscoverCreators (local, remote, tombstones) {
-  const localIdx = indexLocalDiscover(Array.isArray(local.discoverCreators) ? local.discoverCreators : [])
-  const follow = []
-  const seenKeys = new Set()
-  const seenUrls = new Set()
-  const remoteKeys = new Set()
-  for (const raw of Array.isArray(remote.discoverCreators) ? remote.discoverCreators : []) {
-    const source = String(raw?.source || '').trim().toLowerCase()
-    const id = String(raw?.id || '').trim()
-    const url = typeof raw?.url === 'string' ? raw.url.trim() : ''
-    const dKey = source && id ? `discover:${source}:${id}` : ''
-    const urlLower = url.toLowerCase()
-    if (dKey) remoteKeys.add(dKey)
-    if (!url && !dKey) continue
-    const hasLocal = (dKey && localIdx.byKey.has(dKey)) || (id && localIdx.byId.has(id)) || (urlLower && localIdx.byUrl.has(urlLower))
-    if (hasLocal || (dKey && seenKeys.has(dKey)) || (urlLower && seenUrls.has(urlLower))) continue
-    if (dKey) seenKeys.add(dKey)
-    if (urlLower) seenUrls.add(urlLower)
-    follow.push({ source, id, name: cleanText(raw?.name || ''), url, handle: cleanText(raw?.handle || ''), addedAt: normalizeTsMs(raw?.addedAt ?? raw?.updatedAt, 0) })
-  }
-  const remove = []
-  const seenRemove = new Set()
-  for (const tKey of Object.keys(tombstones)) {
-    if (!tKey.startsWith('discover:') || remoteKeys.has(tKey) || seenRemove.has(tKey)) continue
-    const rest = tKey.slice(9)
-    const sep = rest.indexOf(':')
-    const src = sep > 0 ? rest.slice(0, sep) : ''
-    const id = sep > 0 ? rest.slice(sep + 1) : ''
-    const matched = localIdx.byKey.get(tKey) || (id ? localIdx.byId.get(id) : null)
-    if (!matched) continue
-    seenRemove.add(tKey)
-    remove.push({ key: tKey, source: String(matched.source || src).trim().toLowerCase(), id: String(matched.id || id).trim(), url: typeof matched.url === 'string' ? matched.url.trim() : '' })
-  }
-  return { follow, remove }
-}
-
 function planAccessKeys (local, remote, tombstones) {
   const applied = new Set()
   for (const id of Array.isArray(local.appliedAccessKeyIds) ? local.appliedAccessKeyIds : []) {
@@ -520,7 +455,7 @@ export function accountMergePlan (localSnapshot = {}, remoteState = {}) {
     metaSources: Array.isArray(remote.metaSources) ? remote.metaSources : [],
     watchHistory: planWatchHistory(local, remote, tombstones),
     musicState: planMusicState(local, remote, tombstones),
-    discoverCreators: planDiscoverCreators(local, remote, tombstones),
+    discoverCreators: planDiscoverCreators(local, remote, tombstones, normalizeTsMs),
     accessKeys: planAccessKeys(local, remote, tombstones),
     soulseek: planSoulseek(local, remote, tombstones),
     visitedShelves: planVisitedShelves(local, remote, tombstones),

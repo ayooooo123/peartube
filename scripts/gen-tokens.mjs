@@ -55,7 +55,13 @@ function parseColor(raw) {
   if ([r, g, b].some((c) => c > 255) || !(alpha >= 0 && alpha <= 1)) {
     throw new Error(`Expected rgba() with channels 0-255 and alpha 0-1, got: ${raw}`)
   }
-  return { hex: [r, g, b].map((c) => c.toString(16).padStart(2, '0')).join('').toUpperCase(), alpha }
+  return {
+    hex: [r, g, b]
+      .map((c) => c.toString(16).padStart(2, '0'))
+      .join('')
+      .toUpperCase(),
+    alpha
+  }
 }
 
 function ktArgb(raw) {
@@ -143,7 +149,9 @@ function renderSwift(tokens, contract) {
 function ktEdgeLines(d, stroke, prefix, dividerName) {
   return [
     `val ${dividerName} = ${ktArgb(d.divider)}`,
-    ...EDGE_KEYS.filter((k) => k !== 'divider').map((k) => `val ${prefix}${upperFirst(k)} = ${ktArgb(d[k])}`),
+    ...EDGE_KEYS.filter((k) => k !== 'divider').map(
+      (k) => `val ${prefix}${upperFirst(k)} = ${ktArgb(d[k])}`
+    ),
     ...STROKE_KEYS.map((k) => `val ${prefix}Stroke${upperFirst(k)} = ${stroke[k]}.dp`)
   ]
 }
@@ -387,7 +395,8 @@ function checkWebTokens(tokens, diffs) {
       light
     ]
   ]
-  const fullHex = (hex) => (/^#[0-9a-f]{3}$/i.test(hex) ? '#' + [...hex.slice(1)].map((c) => c + c).join('') : hex)
+  const fullHex = (hex) =>
+    /^#[0-9a-f]{3}$/i.test(hex) ? '#' + [...hex.slice(1)].map((c) => c + c).join('') : hex
   const asColor = (value) => {
     try {
       return parseColor(fullHex(value))

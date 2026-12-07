@@ -75,7 +75,7 @@ data class TrackItem(
         entry.magnetUrl.trim().takeIf { it.isNotEmpty() }?.let { return it }
         val raw = entry.streamUrl.trim()
         if (raw.startsWith("http://", ignoreCase = true) || raw.startsWith("https://", ignoreCase = true)) {
-            val host = runCatching { java.net.URI(raw).host?.lowercase(Locale.ROOT) }.getOrNull().orEmpty()
+            val host = runCatching { java.net.URI(raw).host?.lowercase(java.util.Locale.ROOT) }.getOrNull().orEmpty()
             if (host.isNotEmpty() && host !in setOf("127.0.0.1", "localhost", "::1", "[::1]")) {
                 return raw
             }

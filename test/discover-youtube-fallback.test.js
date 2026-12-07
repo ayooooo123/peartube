@@ -109,18 +109,31 @@ test('fetchYoutubeInnerTubePlayer falls back from ANDROID bot-check to IOS clien
     }
   }
 
-  const player = await platforms.fetchYoutubeInnerTubePlayer('abc123def45', fetchBytes)
+  const player = await platforms
+    .fetchYoutubeInnerTubePlayer('abc123def45', fetchBytes)
+    .catch((err) => ({ _error: err }))
+  assert.equal(
+    player._error,
+    undefined,
+    `expected IOS fallback to succeed, got: ${player._error?.message}`
+  )
   assert.deepEqual(seenClients, ['ANDROID', 'IOS'])
   assert.equal(player._ytUserAgent, platforms.YT_IOS_UA)
-  assert.equal(player.videoDetails.title, 'Test Video')
+  assert.equal(player.videoDetails?.title, 'Test Video')
 
   // Second call within 60s reuses cached player response without hitting YouTube again.
-  const cached = await platforms.fetchYoutubeInnerTubePlayer('abc123def45', fetchBytes)
-  assert.equal(cached.videoDetails.title, 'Test Video')
+  const cached = await platforms
+    .fetchYoutubeInnerTubePlayer('abc123def45', fetchBytes)
+    .catch((err) => ({ _error: err }))
+  assert.equal(cached._error, undefined)
+  assert.equal(cached.videoDetails?.title, 'Test Video')
   assert.equal(seenClients.length, 2)
 
   // Force refresh sends the cached visitorData header.
-  await platforms.fetchYoutubeInnerTubePlayer('abc123def45', fetchBytes, { forceRefresh: true })
+  const refreshed = await platforms
+    .fetchYoutubeInnerTubePlayer('abc123def45', fetchBytes, { forceRefresh: true })
+    .catch((err) => ({ _error: err }))
+  assert.equal(refreshed._error, undefined)
   assert.equal(seenVisitorHeaders[2], 'CgtWSVNJVE9SX1RFU1Q%3D')
 })
 
@@ -190,10 +203,17 @@ test('discover-video prefers InnerTube before ubit and does not poison direct wa
   assert.equal(ubitCalls, 1)
 
   shouldFailYt = false
-  const ok = await dv.watch({
-    url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
-    source: 'youtube'
-  })
+  const ok = await dv
+    .watch({
+      url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+      source: 'youtube'
+    })
+    .catch((err) => ({ _error: err }))
+  assert.equal(
+    ok._error,
+    undefined,
+    `expected watch to recover via InnerTube, got: ${ok._error?.message}`
+  )
   assert.equal(ok.title, 'Recovered Video')
   assert.equal(ubitCalls, 1)
   assert.equal(ytCalls, 3)

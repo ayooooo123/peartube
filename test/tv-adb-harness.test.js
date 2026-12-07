@@ -1,9 +1,18 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { PassThrough } from 'node:stream'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { deflateRawSync } from 'node:zlib'
 
@@ -415,4 +424,99 @@ test('6. Launcher resolver, Account bounds finder, and symlinked CLI entrypoint 
   )
   assert.notEqual(run.status, 0, 'symlinked unauthorized invocation must exit non-zero')
   assert.match(run.stderr, /no local lab allowlist provided/i)
+})
+
+test('7. Interactive two-device prompt rejects on EOF and timeout, writes failing report.json, and exits 1', async (t) => {
+  const { promptOperator } = await loadHarness()
+  const dir = mkdtempSync(join(tmpdir(), 'pt-adb-prompt-eof-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+
+  // (a) Direct timeout enforcement on an open stream that never sends a newline.
+  const idleIn = new PassThrough()
+  const sinkOut = new PassThrough()
+  await assert.rejects(
+    promptOperator('Press Enter: ', { timeoutMs: 40, input: idleIn, output: sinkOut }),
+    /timed out after 40ms/i
+  )
+  idleIn.destroy()
+  sinkOut.destroy()
+
+  // (b) Subprocess regression test: two-device --interactive with stubbed lab adb + closed stdin (EOF)
+  // MUST exit 1 and write report.json with ok:false and an EOF/aborted error.
+  const fakeBin = join(dir, 'bin')
+  const outDir = join(dir, 'out')
+  const stateFile = join(dir, 'tv-step.txt')
+  const qrPngFixture = join(dir, 'qr.png')
+  mkdirSync(fakeBin)
+  writeFileSync(qrPngFixture, Buffer.from(SAMPLE_QR_PNG_B64, 'base64'))
+  writeFileSync(stateFile, 's1')
+
+  const stubAdb = `#!/bin/sh
+if [ "$1" = "-s" ]; then
+  shift 2
+fi
+if [ "$1" = "shell" ] && [ "$2" = "cmd" ] && [ "$3" = "package" ] && [ "$4" = "resolve-activity" ]; then
+  for a in "$@"; do pkg="$a"; done
+  echo "priority=0 preferredOrder=0"
+  echo "$pkg/$pkg.LauncherAlias"
+  exit 0
+fi
+if [ "$1" = "shell" ] && [ "$2" = "input" ] && [ "$3" = "keyevent" ]; then
+  echo "s2" > "${stateFile}"
+  exit 0
+fi
+if [ "$1" = "exec-out" ] && [ "$2" = "uiautomator" ]; then
+  step="$(cat "${stateFile}")"
+  if [ "$step" = "s1" ]; then
+    echo '<?xml version="1.0"?><hierarchy><node text="Link with your phone" /></hierarchy>'
+  else
+    echo '<?xml version="1.0"?><hierarchy><node content-desc="QR code to link this TV with your phone" /><node text="New code" /></hierarchy>'
+  fi
+  exit 0
+fi
+if [ "$1" = "exec-out" ] && [ "$2" = "screencap" ]; then
+  cat "${qrPngFixture}"
+  exit 0
+fi
+exit 0
+`
+  const stubZbar = `#!/bin/sh
+echo "${SAMPLE_QR_URI}"
+`
+  writeFileSync(join(fakeBin, 'adb'), stubAdb, { mode: 0o755 })
+  writeFileSync(join(fakeBin, 'zbarimg'), stubZbar, { mode: 0o755 })
+
+  const run = spawnSync(
+    process.execPath,
+    [
+      SCRIPT_PATH,
+      '--tv-serial',
+      'lab-tv-01',
+      '--phone-serial',
+      'lab-phone-02',
+      '--mode',
+      'two-device',
+      '--interactive',
+      '--out-dir',
+      outDir
+    ],
+    {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      timeout: 15_000,
+      env: {
+        ...process.env,
+        PATH: `${fakeBin}:${process.env.PATH}`,
+        PEARTUBE_LAB_ADB_ALLOWLIST: 'lab-tv-01,lab-phone-02'
+      }
+    }
+  )
+
+  assert.equal(run.status, 1, `expected exit code 1 on EOF, got ${run.status}: ${run.stderr}`)
+  assert.match(run.stderr, /EOF|stdin closed|aborted/i)
+  const reportPath = join(outDir, 'report.json')
+  assert.equal(existsSync(reportPath), true, 'expected report.json to be written on prompt EOF')
+  const report = JSON.parse(readFileSync(reportPath, 'utf8'))
+  assert.equal(report.ok, false)
+  assert.match(report.error, /EOF|stdin closed|aborted/i)
 })

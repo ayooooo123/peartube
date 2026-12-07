@@ -19,7 +19,7 @@ import { execFileSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { createInterface } from 'node:readline/promises'
+import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
 import {
   ALLOWED_PHONE_PACKAGE,
@@ -29,38 +29,20 @@ import {
   assertDevPackage,
   buildExecutionPlan,
   decodeQrFromPng,
-  defaultQrDecoders,
   extractCandidateQrUri,
   extractSasCode,
   findNodeBoundsCenter,
   loadAllowlist,
   parseResolvedLauncherComponent,
-  readApkPackageName,
   selectDownloadedApks,
   verifyColdRestartXml
 } from './lib/tv-adb-inspect.mjs'
 
-export {
-  ALLOWED_PHONE_PACKAGE,
-  ALLOWED_TV_PACKAGE,
-  assertAllowlistedDevice,
-  assertApkMatchesDevPackage,
-  assertDevPackage,
-  buildExecutionPlan,
-  decodeQrFromPng,
-  defaultQrDecoders,
-  extractCandidateQrUri,
-  extractSasCode,
-  findNodeBoundsCenter,
-  loadAllowlist,
-  parseResolvedLauncherComponent,
-  readApkPackageName,
-  selectDownloadedApks,
-  verifyColdRestartXml
-}
+export * from './lib/tv-adb-inspect.mjs'
 
 const DEFAULT_ADB_TIMEOUT_MS = 15_000
 const INSTALL_ADB_TIMEOUT_MS = 90_000
+const DEFAULT_PROMPT_TIMEOUT_MS = 180_000
 
 export function parseArgs(argv, env = process.env) {
   const opts = {
@@ -75,6 +57,7 @@ export function parseArgs(argv, env = process.env) {
     installFromRun: '',
     repo: 'ayooooo123/peartube',
     outDir: `/tmp/peartube-tv-e2e-${Date.now()}`,
+    promptTimeoutMs: DEFAULT_PROMPT_TIMEOUT_MS,
     dryRun: false,
     interactive: false,
     help: false
@@ -119,6 +102,14 @@ export function parseArgs(argv, env = process.env) {
       case '--out-dir':
         opts.outDir = next()
         break
+      case '--prompt-timeout-ms': {
+        const ms = Number(next())
+        if (!Number.isFinite(ms) || ms <= 0) {
+          throw new Error('--prompt-timeout-ms must be a positive number of milliseconds.')
+        }
+        opts.promptTimeoutMs = ms
+        break
+      }
       case '--dry-run':
         opts.dryRun = true
         break
@@ -239,13 +230,35 @@ function resolveLauncherComponent(serial, pkg) {
   return parseResolvedLauncherComponent(out, pkg)
 }
 
-async function promptOperator(question) {
-  const rl = createInterface({ input: process.stdin, output: process.stdout })
-  try {
-    await rl.question(question)
-  } finally {
-    rl.close()
+export function promptOperator(
+  question,
+  { timeoutMs = DEFAULT_PROMPT_TIMEOUT_MS, input = process.stdin, output = process.stdout } = {}
+) {
+  if (!input || input.readableEnded || input.destroyed) {
+    return Promise.reject(new Error('Operator prompt aborted: stdin closed (EOF)'))
   }
+  return new Promise((resolvePrompt, rejectPrompt) => {
+    let settled = false
+    const rl = createInterface({ input, output })
+    const finish = (err, answer = '') => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      rl.removeListener('close', onEof)
+      input.removeListener('end', onEof)
+      rl.close()
+      if (err) rejectPrompt(err)
+      else resolvePrompt(answer)
+    }
+    const onEof = () => finish(new Error('Operator prompt aborted: stdin closed (EOF)'))
+    const timer = setTimeout(
+      () => finish(new Error(`Operator prompt timed out after ${timeoutMs}ms`)),
+      timeoutMs
+    )
+    rl.once('close', onEof)
+    input.once('end', onEof)
+    rl.question(question, (answer) => finish(null, answer))
+  })
 }
 
 async function openTvAccountScreen(tvSerial, outDir) {
@@ -435,7 +448,8 @@ export async function runCli(argv, env = process.env) {
       const phoneComponent = resolveLauncherComponent(opts.phoneSerial, opts.phonePackage)
       runAdb(opts.phoneSerial, ['shell', 'am', 'start', '-n', phoneComponent])
       await promptOperator(
-        'Open Settings -> Linked Devices -> Link a TV on the phone, scan the TV QR, and STOP on the 4-digit SAS confirmation screen (do NOT tap Link TV yet). Press Enter once both devices show the 4-digit numbers: '
+        'Open Settings -> Linked Devices -> Link a TV on the phone, scan the TV QR, and STOP on the 4-digit SAS confirmation screen (do NOT tap Link TV yet). Press Enter once both devices show the 4-digit numbers: ',
+        { timeoutMs: opts.promptTimeoutMs }
       )
       const { matched: tvSas } = await pollUi(opts.tvSerial, (xml) => extractSasCode(xml), {
         timeoutMs: 20_000,
@@ -451,7 +465,8 @@ export async function runCli(argv, env = process.env) {
         throw new Error(`Two-device SAS mismatch: tv=${tvSas}, phone=${phoneSas}`)
       }
       await promptOperator(
-        `Observed matching SAS ${tvSas} on TV and phone. Tap "Link TV" on the phone now, then press Enter: `
+        `Observed matching SAS ${tvSas} on TV and phone. Tap "Link TV" on the phone now, then press Enter: `,
+        { timeoutMs: opts.promptTimeoutMs }
       )
       report.steps.push({ id: 'pair-verify-sas-approve', ok: true, tvSas, phoneSas })
     }

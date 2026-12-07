@@ -34,9 +34,10 @@ export function createChannelWriters(
       }
     }
     const ownerRec = ctx.identity.idVault ? await viewGetBounded(b4a.from('meta/owner')) : null
-    return ctx.identity.idVault &&
-      (ctx.identity.idVault.channelKey === primaryKey ||
-        (ownerRec && b4a.toString(ownerRec.value) === ctx.identity.idVault.ownerPublicKey))
+    const idVault = ctx.identity.idVault
+    return idVault &&
+      (idVault.channelKey === primaryKey ||
+        (ownerRec && b4a.toString(ownerRec.value) === idVault.ownerPublicKey))
       ? 'owner'
       : null
   }

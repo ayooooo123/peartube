@@ -150,8 +150,9 @@ export async function createBlobs(ctx) {
     const ep = entry.epoch || 1
     const candidates = []
     try {
-      if (ctx.identity.idVault) {
-        candidates.push(ctx.identity.idVault.epochKey(sourceHex, ep))
+      const idVault = ctx.identity.idVault
+      if (idVault) {
+        candidates.push(idVault.epochKey(sourceHex, ep))
       }
       const passHex = ctx.identity.accessKeys.get(`${sourceHex}:${ep}`)
       if (passHex) candidates.push(b4a.from(passHex, 'hex'))
@@ -1064,9 +1065,11 @@ export async function createBlobs(ctx) {
       if (!ctx.identity.idVault)
         throw new Error('12-word recovery vault required to encrypt private channel media')
       ep = explicitEpoch || (await ctx.channel.currentChannelEpoch())
+      const idVault = ctx.identity.idVault
+      if (!idVault) throw new Error('Vault locked while preparing private channel media')
       // A resumed private core must keep the key it was started with, so the job carries it across restarts.
       videoKey = meta.storeKey ? b4a.from(meta.storeKey, 'hex') : hypercoreCrypto.randomBytes(32)
-      const ek = ctx.identity.idVault.epochKey(ctx.channel.primaryKey, ep)
+      const ek = idVault.epochKey(ctx.channel.primaryKey, ep)
       try {
         wrappedKey = wrapVideoKey(videoKey, ek)
       } finally {

@@ -71,11 +71,11 @@ export function createGuardedAgentPool(allowPrivate = privateUrlsAllowed(), opts
 function selectRequestAgent(protocol, agent) {
   if (!agent) return false
   if (protocol === 'https:') {
-    if (typeof agent === 'object' && 'https' in agent) return agent.https || false
+    if (agent && typeof agent === 'object' && 'https' in agent) return agent.https || false
     return agent
   }
   if (protocol === 'http:') {
-    if (typeof agent === 'object' && 'http' in agent) return agent.http || false
+    if (agent && typeof agent === 'object' && 'http' in agent) return agent.http || false
     return false
   }
   return false

@@ -363,7 +363,7 @@ export async function createSources(ctx) {
         primary: true,
         writable: Boolean(
           ctx.channel.channel.writable ||
-          (ctx.identity.idVault && ctx.identity.idVault.channelKey === ctx.channel.primaryKey)
+          ctx.identity.idVault?.channelKey === ctx.channel.primaryKey
         )
       }
     }
@@ -393,8 +393,7 @@ export async function createSources(ctx) {
     const list = []
     if (ctx.channel.usePrimary() || ctx.channel.hasEntries() || primaryAlias) {
       const writable = Boolean(
-        ctx.channel.channel.writable ||
-        (ctx.identity.idVault && ctx.identity.idVault.channelKey === ctx.channel.primaryKey)
+        ctx.channel.channel.writable || ctx.identity.idVault?.channelKey === ctx.channel.primaryKey
       )
       list.push({
         key: ctx.channel.primaryKey,

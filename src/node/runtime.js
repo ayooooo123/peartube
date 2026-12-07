@@ -67,7 +67,7 @@ export function createNodeRuntime(ctx) {
       Boolean(
         ctx.channel.channel.writable ||
         writerHex === ctx.channel.primaryKey ||
-        (ctx.identity.idVault && ctx.identity.idVault.channelKey === ctx.channel.primaryKey)
+        ctx.identity.idVault?.channelKey === ctx.channel.primaryKey
       )
     return {
       guest: isGuest,

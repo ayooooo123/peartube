@@ -28,7 +28,7 @@ const P2P_PAGE_INTERVAL_MS = 750
 const MAX_SEED_MESSAGE = 64 * 1024
 const MAX_UNSEED_MESSAGE = 32 + 9 + 32 + 64
 
-function blake2bTopic (text) {
+function blake2bTopic(text) {
   const out = b4a.alloc(32)
   sodium.crypto_generichash(out, b4a.from(text))
   return out
@@ -38,7 +38,7 @@ const RELAY_DISCOVERY_TOPIC = blake2bTopic('hiverelay-discovery-v1')
 
 // Protobuf wire helpers for a tiny, zero-dependency classic Hyperbee v2 / Hyperdrive v11+ beacon:
 // Block 0 = Header({ protocol: 'hyperbee', metadata: { contentFeed } }), Block N = 1-key YoloIndex root Node.
-function pbVarint (n) {
+function pbVarint(n) {
   const out = []
   let v = n
   while (v > 0x7f) {
@@ -49,25 +49,27 @@ function pbVarint (n) {
   return b4a.from(out)
 }
 
-function pbBytes (field, data) {
+function pbBytes(field, data) {
   const buf = typeof data === 'string' ? b4a.from(data) : data
   return b4a.concat([pbVarint((field << 3) | 2), pbVarint(buf.byteLength), buf])
 }
 
-function encodeHyperdriveHeader (contentFeedKey) {
+function encodeHyperdriveHeader(contentFeedKey) {
   return b4a.concat([pbBytes(1, 'hyperbee'), pbBytes(2, pbBytes(1, contentFeedKey))])
 }
 
-function encodeHyperdriveSingleRootNode (seq, path, blobId) {
+function encodeHyperdriveSingleRootNode(seq, path, blobId) {
   const index = pbBytes(1, pbBytes(1, pbVarint(seq)))
   const key = b4a.from(`files\0${path.startsWith('/') ? path : '/' + path}`)
-  const value = b4a.from(JSON.stringify({ executable: false, linkname: null, blob: blobId, metadata: null }))
+  const value = b4a.from(
+    JSON.stringify({ executable: false, linkname: null, blob: blobId, metadata: null })
+  )
   return b4a.concat([pbBytes(1, index), pbBytes(2, key), pbBytes(3, value)])
 }
 
 // Compact-encoding frames matching p2p-hiverelay's `core/protocol/messages.js` byte for byte.
 const seedRequestEncoding = {
-  preencode (state, msg) {
+  preencode(state, msg) {
     c.fixed32.preencode(state, msg.appKey)
     c.uint.preencode(state, msg.discoveryKeys.length)
     for (const dk of msg.discoveryKeys) c.fixed32.preencode(state, dk)
@@ -82,7 +84,7 @@ const seedRequestEncoding = {
     c.uint.preencode(state, msg.unseedFreezeMs)
     c.uint.preencode(state, msg.durability)
   },
-  encode (state, msg) {
+  encode(state, msg) {
     c.fixed32.encode(state, msg.appKey)
     c.uint.encode(state, msg.discoveryKeys.length)
     for (const dk of msg.discoveryKeys) c.fixed32.encode(state, dk)
@@ -97,7 +99,7 @@ const seedRequestEncoding = {
     c.uint.encode(state, msg.unseedFreezeMs)
     c.uint.encode(state, msg.durability)
   },
-  decode (state) {
+  decode(state) {
     const appKey = c.fixed32.decode(state)
     const count = Math.min(MAX_SEED_CORES, c.uint.decode(state))
     const discoveryKeys = []
@@ -112,26 +114,39 @@ const seedRequestEncoding = {
     const revocable = state.start < state.end ? c.uint.decode(state) : 1
     const unseedFreezeMs = state.start < state.end ? c.uint.decode(state) : 0
     const durability = state.start < state.end ? c.uint.decode(state) : 0
-    return { appKey, discoveryKeys, replicationFactor, geoPreference, maxStorageBytes, bountyRate, ttlSeconds, publisherPubkey, publisherSignature, revocable, unseedFreezeMs, durability }
+    return {
+      appKey,
+      discoveryKeys,
+      replicationFactor,
+      geoPreference,
+      maxStorageBytes,
+      bountyRate,
+      ttlSeconds,
+      publisherPubkey,
+      publisherSignature,
+      revocable,
+      unseedFreezeMs,
+      durability
+    }
   }
 }
 
 const seedAcceptEncoding = {
-  preencode (state, msg) {
+  preencode(state, msg) {
     c.fixed32.preencode(state, msg.appKey)
     c.fixed32.preencode(state, msg.relayPubkey)
     c.string.preencode(state, msg.region)
     c.uint.preencode(state, msg.availableStorageBytes)
     c.fixed64.preencode(state, msg.relaySignature)
   },
-  encode (state, msg) {
+  encode(state, msg) {
     c.fixed32.encode(state, msg.appKey)
     c.fixed32.encode(state, msg.relayPubkey)
     c.string.encode(state, msg.region)
     c.uint.encode(state, msg.availableStorageBytes)
     c.fixed64.encode(state, msg.relaySignature)
   },
-  decode (state) {
+  decode(state) {
     return {
       appKey: c.fixed32.decode(state),
       relayPubkey: c.fixed32.decode(state),
@@ -143,19 +158,19 @@ const seedAcceptEncoding = {
 }
 
 const unseedRequestEncoding = {
-  preencode (state, msg) {
+  preencode(state, msg) {
     c.fixed32.preencode(state, msg.appKey)
     c.uint.preencode(state, msg.timestamp)
     c.fixed32.preencode(state, msg.publisherPubkey)
     c.fixed64.preencode(state, msg.publisherSignature)
   },
-  encode (state, msg) {
+  encode(state, msg) {
     c.fixed32.encode(state, msg.appKey)
     c.uint.encode(state, msg.timestamp)
     c.fixed32.encode(state, msg.publisherPubkey)
     c.fixed64.encode(state, msg.publisherSignature)
   },
-  decode (state) {
+  decode(state) {
     return {
       appKey: c.fixed32.decode(state),
       timestamp: c.uint.decode(state),
@@ -166,21 +181,21 @@ const unseedRequestEncoding = {
 }
 
 const seedDenyEncoding = {
-  preencode (state, msg) {
+  preencode(state, msg) {
     c.fixed32.preencode(state, msg.appKey)
     c.fixed32.preencode(state, msg.relayPubkey)
     c.string.preencode(state, msg.reasonCode)
     c.string.preencode(state, msg.detail)
     c.fixed64.preencode(state, msg.relaySignature)
   },
-  encode (state, msg) {
+  encode(state, msg) {
     c.fixed32.encode(state, msg.appKey)
     c.fixed32.encode(state, msg.relayPubkey)
     c.string.encode(state, msg.reasonCode)
     c.string.encode(state, msg.detail)
     c.fixed64.encode(state, msg.relaySignature)
   },
-  decode (state) {
+  decode(state) {
     return {
       appKey: c.fixed32.decode(state),
       relayPubkey: c.fixed32.decode(state),
@@ -191,7 +206,7 @@ const seedDenyEncoding = {
   }
 }
 
-function signSeedRequest (msg, keyPair) {
+function signSeedRequest(msg, keyPair) {
   const dkHash = b4a.alloc(32)
   if (msg.discoveryKeys.length > 0) {
     sodium.crypto_generichash(dkHash, b4a.concat(msg.discoveryKeys))
@@ -211,13 +226,13 @@ function signSeedRequest (msg, keyPair) {
   return sig
 }
 
-function isZeroBuf (buf) {
+function isZeroBuf(buf) {
   if (!buf) return true
   for (let i = 0; i < buf.byteLength; i++) if (buf[i] !== 0) return false
   return true
 }
 
-function computeBoundBytes (byteLength) {
+function computeBoundBytes(byteLength) {
   const actual = Math.max(0, Number(byteLength) || 0)
   const headroom = Math.min(128 * 1024 * 1024, Math.max(8 * 1024 * 1024, Math.ceil(actual * 0.1)))
   const padded = Math.max(MIN_BOUND_BYTES, actual + headroom)
@@ -225,16 +240,18 @@ function computeBoundBytes (byteLength) {
 }
 
 // Parses `http://host:9100=APIKEY,https://relay.example.com,dht` into clean HTTP targets + DHT flag.
-function parseHiverelayConfig (rawRelays = [], defaultApiKey = null, defaultDiscover = false) {
+function parseHiverelayConfig(rawRelays = [], defaultApiKey = null, defaultDiscover = false) {
   const items = Array.isArray(rawRelays)
     ? rawRelays
-    : (typeof rawRelays === 'string' ? rawRelays.split(',') : [])
+    : typeof rawRelays === 'string'
+      ? rawRelays.split(',')
+      : []
   const targets = []
   const seen = new Set()
   let discover = Boolean(defaultDiscover)
   for (const item of items) {
     if (!item) continue
-    if (typeof item === 'object' && item.url) {
+    if (item && typeof item === 'object' && item.url) {
       const url = String(item.url).trim().replace(/\/+$/, '')
       if (/^https?:\/\//i.test(url) && !seen.has(url)) {
         seen.add(url)
@@ -250,7 +267,7 @@ function parseHiverelayConfig (rawRelays = [], defaultApiKey = null, defaultDisc
     }
     const eq = text.indexOf('=')
     const url = (eq > 0 ? text.slice(0, eq) : text).trim().replace(/\/+$/, '')
-    const apiKey = eq > 0 ? text.slice(eq + 1).trim() : (defaultApiKey || null)
+    const apiKey = eq > 0 ? text.slice(eq + 1).trim() : defaultApiKey || null
     if (/^https?:\/\//i.test(url) && !seen.has(url)) {
       seen.add(url)
       targets.push({ url, apiKey: apiKey || null })
@@ -259,10 +276,15 @@ function parseHiverelayConfig (rawRelays = [], defaultApiKey = null, defaultDisc
   return { targets, discover }
 }
 
-function requestJson (url, { method = 'GET', headers = {}, body = null, timeoutMs = 10_000 } = {}) {
+function requestJson(url, { method = 'GET', headers = {}, body = null, timeoutMs = 10_000 } = {}) {
   return new Promise((resolve, reject) => {
     let parsed
-    try { parsed = new URL(url) } catch (err) { reject(err); return }
+    try {
+      parsed = new URL(url)
+    } catch (err) {
+      reject(err)
+      return
+    }
     const fn = parsed.protocol === 'https:' ? httpsRequest : httpRequest
     const payload = body == null ? null : b4a.from(JSON.stringify(body))
     const reqHeaders = { accept: 'application/json', ...headers }
@@ -283,28 +305,34 @@ function requestJson (url, { method = 'GET', headers = {}, body = null, timeoutM
       done(new Error(`HiveRelay HTTP timeout (${method} ${url})`))
     }, timeoutMs)
     timer.unref?.()
-    const req = fn(parsed, { method, headers: reqHeaders }, res => {
+    const req = fn(parsed, { method, headers: reqHeaders }, (res) => {
       const chunks = []
       let total = 0
-      res.on('data', chunk => {
+      res.on('data', (chunk) => {
         const buf = typeof chunk === 'string' ? b4a.from(chunk) : chunk
         total += buf.byteLength
-        if (total > 1024 * 1024) { req.destroy(); done(new Error('HiveRelay response exceeded 1 MiB')); return }
+        if (total > 1024 * 1024) {
+          req.destroy()
+          done(new Error('HiveRelay response exceeded 1 MiB'))
+          return
+        }
         chunks.push(buf)
       })
       res.on('end', () => {
         let json = null
-        try { json = chunks.length ? JSON.parse(b4a.toString(b4a.concat(chunks))) : {} } catch {}
+        try {
+          json = chunks.length ? JSON.parse(b4a.toString(b4a.concat(chunks))) : {}
+        } catch {}
         done(null, { status: res.statusCode || 0, data: json })
       })
     })
-    req.on('error', err => done(err))
+    req.on('error', (err) => done(err))
     if (payload) req.write(payload)
     req.end()
   })
 }
 
-export function createHiverelaySeeder ({
+export function createHiverelaySeeder({
   node,
   relays = [],
   apiKey = null,
@@ -351,7 +379,7 @@ export function createHiverelaySeeder ({
   let beaconBlobs = null
   const beaconDbs = new Map() // coreKeyHex -> { key, discKey, byteLength, lastLen }
   const beaconAppToCore = new Map() // beaconAppKeyHex -> coreKeyHex
-  function syncEpochTopics () {
+  function syncEpochTopics() {
     if (closed || !dhtDiscover || node.privateRouting) return
     const bucket = Math.floor(Date.now() / DISCOVERY_EPOCH_MS)
     const wanted = new Map()
@@ -366,55 +394,75 @@ export function createHiverelaySeeder ({
       }
     }
     for (const [hex, t] of wanted) {
-      if (!epochHandles.has(hex)) epochHandles.set(hex, node.swarm.join(t, { server: false, client: true }))
+      if (!epochHandles.has(hex))
+        epochHandles.set(hex, node.swarm.join(t, { server: false, client: true }))
     }
   }
 
-  function attachConnection (conn) {
+  function attachConnection(conn) {
     if (closed || node.privateRouting || conn.destroyed) return
     const remoteBuf = conn.remotePublicKey
     if (!remoteBuf || remoteBuf.byteLength !== 32) return
     const remoteHex = b4a.toString(remoteBuf, 'hex')
-    if (acceptedP2P.has(remoteHex) || [...urlPubkeys.values()].includes(remoteHex)) traffic.markBulk(conn)
+    if (acceptedP2P.has(remoteHex) || [...urlPubkeys.values()].includes(remoteHex))
+      traffic.markBulk(conn)
     let mux
-    try { mux = Protomux.from(conn) } catch { return }
+    try {
+      mux = Protomux.from(conn)
+    } catch {
+      return
+    }
     mux.pair({ protocol: SEED_PROTOCOL_NAME }, () => openSeed(conn, mux, remoteBuf, remoteHex))
     openSeed(conn, mux, remoteBuf, remoteHex)
   }
 
-  function openSeed (conn, mux, remoteBuf, remoteHex) {
+  function openSeed(conn, mux, remoteBuf, remoteHex) {
     if (closed || conn.destroyed || mux.opened({ protocol: SEED_PROTOCOL_NAME })) return
     let sendMsg = null
     const channel = mux.createChannel({
       protocol: SEED_PROTOCOL_NAME,
       id: null,
       handshake: c.raw,
-      onopen () {
-        if (closed) { channel.close(); return }
+      onopen() {
+        if (closed) {
+          channel.close()
+          return
+        }
         const peerRec = { channel, sendMsg, lastSentAt: 0 }
         seedChannels.set(remoteHex, peerRec)
         traffic.markBulk(conn)
         if (currentSeedRequests.length && sendMsg) {
           peerRec.lastSentAt = Date.now()
           for (const req of currentSeedRequests.slice(0, P2P_PAGE_SIZE)) {
-            try { sendMsg.send(req) } catch {}
+            try {
+              sendMsg.send(req)
+            } catch {}
           }
         }
         onchange?.()
       },
-      onclose () {
+      onclose() {
         const cur = seedChannels.get(remoteHex)
         if (cur?.channel === channel) seedChannels.delete(remoteHex)
       }
     })
     if (!channel) return
-    sendMsg = channel.addMessage({ encoding: guardedFrame(seedRequestEncoding, MAX_SEED_MESSAGE), onmessage (msg) { if (msg) traffic.unmarkBulk(conn) } })
+    sendMsg = channel.addMessage({
+      encoding: guardedFrame(seedRequestEncoding, MAX_SEED_MESSAGE),
+      onmessage(msg) {
+        if (msg) traffic.unmarkBulk(conn)
+      }
+    })
     channel.addMessage({
       encoding: guardedFrame(seedAcceptEncoding, MAX_SEED_MESSAGE),
-      onmessage (msg) {
+      onmessage(msg) {
         if (!msg?.relayPubkey || !b4a.equals(msg.relayPubkey, remoteBuf)) return
         const payload = b4a.concat([msg.appKey, msg.relayPubkey, b4a.from(msg.region || '')])
-        if (!isZeroBuf(msg.relaySignature) && !sodium.crypto_sign_verify_detached(msg.relaySignature, payload, msg.relayPubkey)) return
+        if (
+          !isZeroBuf(msg.relaySignature) &&
+          !sodium.crypto_sign_verify_detached(msg.relaySignature, payload, msg.relayPubkey)
+        )
+          return
         const appHex = b4a.toString(msg.appKey, 'hex')
         const coreKey = beaconAppToCore.get(appHex) || appHex
         deniedP2P.delete(`${remoteHex}|${coreKey}`)
@@ -434,10 +482,14 @@ export function createHiverelaySeeder ({
     channel.addMessage({ encoding: guardedFrame(unseedRequestEncoding, MAX_UNSEED_MESSAGE) })
     channel.addMessage({
       encoding: guardedFrame(seedDenyEncoding, MAX_SEED_MESSAGE),
-      onmessage (msg) {
+      onmessage(msg) {
         if (!msg?.relayPubkey || !b4a.equals(msg.relayPubkey, remoteBuf)) return
         const payload = b4a.concat([msg.appKey, msg.relayPubkey, b4a.from(msg.reasonCode || '')])
-        if (!isZeroBuf(msg.relaySignature) && !sodium.crypto_sign_verify_detached(msg.relaySignature, payload, msg.relayPubkey)) return
+        if (
+          !isZeroBuf(msg.relaySignature) &&
+          !sodium.crypto_sign_verify_detached(msg.relaySignature, payload, msg.relayPubkey)
+        )
+          return
         const appHex = b4a.toString(msg.appKey, 'hex')
         const coreKey = beaconAppToCore.get(appHex) || appHex
         deniedP2P.set(`${remoteHex}|${coreKey}`, {
@@ -450,10 +502,12 @@ export function createHiverelaySeeder ({
         onchange?.()
       }
     })
-    try { channel.open(SEED_HANDSHAKE) } catch {}
+    try {
+      channel.open(SEED_HANDSHAKE)
+    } catch {}
   }
 
-  function ensureSwarmWiring () {
+  function ensureSwarmWiring() {
     if (closed || node.privateRouting) return
     if (!detachConnections) {
       detachConnections = node.onConnection(attachConnection)
@@ -467,7 +521,7 @@ export function createHiverelaySeeder ({
     }
   }
 
-  async function ensureCoreBeacon (core) {
+  async function ensureCoreBeacon(core) {
     if (!beaconBlobs) {
       beaconBlobs = node.store.get({ name: 'hiverelay-beacon-blobs' })
       await beaconBlobs.ready()
@@ -482,25 +536,38 @@ export function createHiverelaySeeder ({
         await db.append(encodeHyperdriveHeader(beaconBlobs.key))
       }
       if (!entry) {
-        entry = { key: b4a.from(db.key), discKey: b4a.from(db.discoveryKey), byteLength: db.byteLength, lastLen: -1, session: null }
+        entry = {
+          key: b4a.from(db.key),
+          discKey: b4a.from(db.discoveryKey),
+          byteLength: db.byteLength,
+          lastLen: -1,
+          session: null
+        }
         beaconDbs.set(core.key, entry)
         beaconAppToCore.set(b4a.toString(entry.key, 'hex'), core.key)
       }
-      const manifestBytes = b4a.from(JSON.stringify({
-        name: `PearTube ${core.kind === 'channel' ? 'Channel' : 'Blob'} Core`,
-        version: '1.0.0',
-        description: 'PearTube supplemental Hypercore pin',
-        entry: '/manifest.json',
-        categories: ['media'],
-        privacyTier: 'public',
-        channel: node.status().channel,
-        core: core.key,
-        kind: core.kind
-      }))
+      const manifestBytes = b4a.from(
+        JSON.stringify({
+          name: `PearTube ${core.kind === 'channel' ? 'Channel' : 'Blob'} Core`,
+          version: '1.0.0',
+          description: 'PearTube supplemental Hypercore pin',
+          entry: '/manifest.json',
+          categories: ['media'],
+          privacyTier: 'public',
+          channel: node.status().channel,
+          core: core.key,
+          kind: core.kind
+        })
+      )
       const blockOffset = beaconBlobs.length
       const byteOffset = beaconBlobs.byteLength
       await beaconBlobs.append(manifestBytes)
-      const blobId = { blockOffset, blockLength: 1, byteOffset, byteLength: manifestBytes.byteLength }
+      const blobId = {
+        blockOffset,
+        blockLength: 1,
+        byteOffset,
+        byteLength: manifestBytes.byteLength
+      }
       await db.append(encodeHyperdriveSingleRootNode(db.length, '/manifest.json', blobId))
       entry.byteLength = db.byteLength
       entry.lastLen = core.length
@@ -510,7 +577,7 @@ export function createHiverelaySeeder ({
     }
   }
 
-  async function ensureRelayConnected (url) {
+  async function ensureRelayConnected(url) {
     let pubkey = urlPubkeys.get(url) || null
     if (!pubkey) {
       for (const suffix of ['/.well-known/hiverelay.json', '/api/capabilities', '/status']) {
@@ -529,32 +596,44 @@ export function createHiverelaySeeder ({
       joinedPeers.add(pubkey)
       node.swarm.joinPeer(pkBuf)
     }
-    const hasPeer = () => [...node.peerConnections()].some(
-      conn => !conn.destroyed && conn.remotePublicKey && b4a.toString(conn.remotePublicKey, 'hex') === pubkey
-    )
+    const hasPeer = () =>
+      [...node.peerConnections()].some(
+        (conn) =>
+          !conn.destroyed &&
+          conn.remotePublicKey &&
+          b4a.toString(conn.remotePublicKey, 'hex') === pubkey
+      )
     const started = Date.now()
     let nextRejoin = started + 10_000
     while (!closed && !hasPeer() && Date.now() - started < 45_000) {
       if (Date.now() >= nextRejoin) {
-        try { node.swarm.leavePeer(pkBuf); node.swarm.joinPeer(pkBuf) } catch {}
+        try {
+          node.swarm.leavePeer(pkBuf)
+          node.swarm.joinPeer(pkBuf)
+        } catch {}
         nextRejoin = Date.now() + 10_000
       }
-      await new Promise(resolve => setTimeout(resolve, 150))
+      await new Promise((resolve) => setTimeout(resolve, 150))
     }
     for (const conn of node.peerConnections()) {
-      if (conn.remotePublicKey && b4a.toString(conn.remotePublicKey, 'hex') === pubkey) traffic.markBulk(conn)
+      if (conn.remotePublicKey && b4a.toString(conn.remotePublicKey, 'hex') === pubkey)
+        traffic.markBulk(conn)
     }
     return pubkey
   }
 
-  async function syncOnce ({ force = false, relays: extraRelays = null, discover: extraDiscover = null } = {}) {
+  async function syncOnce({
+    force = false,
+    relays: extraRelays = null,
+    discover: extraDiscover = null
+  } = {}) {
     if (closed || node.privateRouting) {
       return { skipped: true, reason: node.privateRouting ? 'private_routing_enabled' : 'closed' }
     }
     if (extraRelays) {
       const added = parseHiverelayConfig(extraRelays, apiKey, false)
       for (const t of added.targets) {
-        if (!targets.some(existing => existing.url === t.url)) targets.push(t)
+        if (!targets.some((existing) => existing.url === t.url)) targets.push(t)
       }
       if (added.discover) dhtDiscover = true
     }
@@ -589,7 +668,7 @@ export function createHiverelaySeeder ({
           headers,
           body: { coreKey: core.key, maxStorageBytes: boundBytes },
           timeoutMs: 15_000
-        }).catch(err => ({ status: 0, error: err.message }))
+        }).catch((err) => ({ status: 0, error: err.message }))
         if (res.status === 200 && res.data?.ok) {
           httpPinned.set(pinKey, { boundBytes, length: core.length, at: Date.now() })
           httpPinnedCount++
@@ -597,7 +676,11 @@ export function createHiverelaySeeder ({
           unauthorized = true
           break
         } else {
-          httpErrors.push({ url: target.url, core: core.key, error: res.data?.error || res.error || `HTTP ${res.status}` })
+          httpErrors.push({
+            url: target.url,
+            core: core.key,
+            error: res.data?.error || res.error || `HTTP ${res.status}`
+          })
         }
       }
       if (unauthorized) needP2PFallback = true
@@ -607,11 +690,11 @@ export function createHiverelaySeeder ({
     if (needP2PFallback && !closed) {
       const sinceLast = Date.now() - lastP2PPageAt
       if (lastP2PPageAt > 0 && sinceLast < P2P_PAGE_INTERVAL_MS) {
-        await new Promise(resolve => setTimeout(resolve, P2P_PAGE_INTERVAL_MS - sinceLast))
+        await new Promise((resolve) => setTimeout(resolve, P2P_PAGE_INTERVAL_MS - sinceLast))
         if (closed) return { skipped: true, reason: 'closed' }
       }
       const targetReplicas = Math.max(1, Math.min(32, Number(replicas) || 3))
-      const countAccepted = keyHex => {
+      const countAccepted = (keyHex) => {
         let n = 0
         for (const r of acceptedP2P.values()) if (r.cores.has(keyHex)) n++
         return n
@@ -620,11 +703,11 @@ export function createHiverelaySeeder ({
         if ((a.kind === 'channel') !== (b.kind === 'channel')) return a.kind === 'channel' ? -1 : 1
         return (a.byteLength || 0) - (b.byteLength || 0)
       })
-      const channelList = ordered.filter(c => c.kind === 'channel')
-      const blobPool = ordered.filter(c => c.kind !== 'channel')
-      const unseeded = blobPool.filter(c => countAccepted(c.key) < targetReplicas)
+      const channelList = ordered.filter((c) => c.kind === 'channel')
+      const blobPool = ordered.filter((c) => c.kind !== 'channel')
+      const unseeded = blobPool.filter((c) => countAccepted(c.key) < targetReplicas)
       const activePool = unseeded.length > 0 ? unseeded : blobPool
-      const head = channelList.filter(c => force || countAccepted(c.key) < targetReplicas)
+      const head = channelList.filter((c) => force || countAccepted(c.key) < targetReplicas)
       const budget = Math.max(1, P2P_PAGE_SIZE - head.length)
       const page = [...head]
       if (activePool.length > 0) {
@@ -636,7 +719,7 @@ export function createHiverelaySeeder ({
       // Only the beacons of the page on offer stay on the DHT. Every beacon ever offered used to keep its topic: one
       // announce per stored core for as long as the relay ran. A HiveRelay that accepts a core is already connected,
       // and Corestore serves it the beacon over that connection.
-      const offered = new Set(page.map(core => core.key))
+      const offered = new Set(page.map((core) => core.key))
       for (const [coreKey, entry] of beaconDbs) {
         if (offered.has(coreKey) || !entry.session) continue
         entry.session.destroy().catch(() => {})
@@ -645,13 +728,16 @@ export function createHiverelaySeeder ({
       const reqs = []
       for (const core of page) {
         const drive = await ensureCoreBeacon(core)
-        if (!drive.session) drive.session = node.swarm.join(drive.discKey, { server: true, client: true })
+        if (!drive.session)
+          drive.session = node.swarm.join(drive.discKey, { server: true, client: true })
         const req = {
           appKey: drive.key,
           discoveryKeys: [b4a.from(core.key, 'hex')],
           replicationFactor: targetReplicas,
           geoPreference: '[]',
-          maxStorageBytes: computeBoundBytes((core.byteLength || 0) + drive.byteLength + beaconBlobs.byteLength),
+          maxStorageBytes: computeBoundBytes(
+            (core.byteLength || 0) + drive.byteLength + beaconBlobs.byteLength
+          ),
           bountyRate: 0,
           ttlSeconds: Math.max(1, Number(ttlDays) || 30) * 86_400,
           publisherPubkey: publisherKeyPair.publicKey,
@@ -668,7 +754,7 @@ export function createHiverelaySeeder ({
       if (seedChannels.size === 0 && dhtDiscover) {
         const waitEnd = Date.now() + 3000
         while (!closed && seedChannels.size === 0 && Date.now() < waitEnd) {
-          await new Promise(resolve => setTimeout(resolve, 150))
+          await new Promise((resolve) => setTimeout(resolve, 150))
         }
       }
       lastP2PPageAt = Date.now()
@@ -676,7 +762,7 @@ export function createHiverelaySeeder ({
         if (peer.channel.opened && peer.sendMsg) {
           const peerDelta = Date.now() - (peer.lastSentAt || 0)
           if (peer.lastSentAt > 0 && peerDelta < P2P_PAGE_INTERVAL_MS) {
-            await new Promise(resolve => setTimeout(resolve, P2P_PAGE_INTERVAL_MS - peerDelta))
+            await new Promise((resolve) => setTimeout(resolve, P2P_PAGE_INTERVAL_MS - peerDelta))
           }
           peer.lastSentAt = Date.now()
           for (const req of reqs) {
@@ -691,7 +777,7 @@ export function createHiverelaySeeder ({
 
     return {
       cores: cores.length,
-      coreKeys: cores.map(item => item.key),
+      coreKeys: cores.map((item) => item.key),
       httpRelays: targets.length,
       httpPinned: httpPinnedCount,
       httpErrors,
@@ -702,7 +788,7 @@ export function createHiverelaySeeder ({
     }
   }
 
-  function run (payload = {}) {
+  function run(payload = {}) {
     if (activeRun) {
       syncRerun = true
       return activeRun
@@ -722,29 +808,42 @@ export function createHiverelaySeeder ({
     return activeRun
   }
 
-  function info () {
+  function info() {
     return {
       enabled: enabled(),
       discover: dhtDiscover,
       publisherPubkey: publisherPubkeyHex,
-      beaconDriveKey: beaconDbs.size ? b4a.toString(beaconDbs.values().next().value.key, 'hex') : null,
+      beaconDriveKey: beaconDbs.size
+        ? b4a.toString(beaconDbs.values().next().value.key, 'hex')
+        : null,
       httpPinnedCores: httpPinned.size,
       // Public status: scheme, host and path only, never credentials or a query string.
-      configuredRelays: targets.map(t => ({ url: (u => u.protocol + '//' + u.host + u.pathname.replace(/\/+$/, ''))(new URL(t.url)), hasApiKey: Boolean(t.apiKey), pubkey: urlPubkeys.get(t.url) || null })),
+      configuredRelays: targets.map((t) => ({
+        url: ((u) => u.protocol + '//' + u.host + u.pathname.replace(/\/+$/, ''))(new URL(t.url)),
+        hasApiKey: Boolean(t.apiKey),
+        pubkey: urlPubkeys.get(t.url) || null
+      })),
       ...traffic.info(),
-      p2pAcceptedRelays: [...acceptedP2P.entries()].map(([pubkey, { cores: _c, ...v }]) => ({ pubkey, ...v })),
-      p2pDeniedRelays: [...new Map([...deniedP2P.values()].map(({ core: _c, ...v }) => [v.pubkey, v])).values()]
+      p2pAcceptedRelays: [...acceptedP2P.entries()].map(([pubkey, { cores: _c, ...v }]) => ({
+        pubkey,
+        ...v
+      })),
+      p2pDeniedRelays: [
+        ...new Map([...deniedP2P.values()].map(({ core: _c, ...v }) => [v.pubkey, v])).values()
+      ]
     }
   }
 
-  async function stop () {
+  async function stop() {
     closed = true
     clearInterval(epochTimer)
     epochTimer = null
     detachConnections?.()
     detachConnections = null
     for (const pubkey of joinedPeers) {
-      try { node.swarm.leavePeer(b4a.from(pubkey, 'hex')) } catch {}
+      try {
+        node.swarm.leavePeer(b4a.from(pubkey, 'hex'))
+      } catch {}
     }
     joinedPeers.clear()
     // Shutdown path: start the public leave/destroy calls but don't wait on DHT unannounces;
@@ -756,7 +855,9 @@ export function createHiverelaySeeder ({
       discoveryHandle = null
     }
     for (const peer of seedChannels.values()) {
-      try { peer.channel.close() } catch {}
+      try {
+        peer.channel.close()
+      } catch {}
     }
     seedChannels.clear()
     for (const { session } of beaconDbs.values()) session?.destroy().catch(() => {})
@@ -775,7 +876,8 @@ export function createHiverelaySeeder ({
 
   return {
     name: 'hiverelay-seed',
-    description: 'Recruits existing HiveRelays (HTTP /seed-core + P2P hiverelay-seed DHT) as supplemental seeders for public channels & 512 KiB blobs',
+    description:
+      'Recruits existing HiveRelays (HTTP /seed-core + P2P hiverelay-seed DHT) as supplemental seeders for public channels & 512 KiB blobs',
     enabled,
     run,
     poll: () => (enabled() && !activeRun ? run({ once: true }) : null),
@@ -785,4 +887,15 @@ export function createHiverelaySeeder ({
 }
 
 // Wire formats: the Rust port generates its fixtures from these.
-export { SEED_HANDSHAKE, seedRequestEncoding, seedAcceptEncoding, unseedRequestEncoding, seedDenyEncoding, signSeedRequest, computeBoundBytes, blake2bTopic, encodeHyperdriveHeader, encodeHyperdriveSingleRootNode }
+export {
+  SEED_HANDSHAKE,
+  seedRequestEncoding,
+  seedAcceptEncoding,
+  unseedRequestEncoding,
+  seedDenyEncoding,
+  signSeedRequest,
+  computeBoundBytes,
+  blake2bTopic,
+  encodeHyperdriveHeader,
+  encodeHyperdriveSingleRootNode
+}

@@ -241,11 +241,9 @@ function computeBoundBytes(byteLength) {
 
 // Parses `http://host:9100=APIKEY,https://relay.example.com,dht` into clean HTTP targets + DHT flag.
 function parseHiverelayConfig(rawRelays = [], defaultApiKey = null, defaultDiscover = false) {
-  const items = Array.isArray(rawRelays)
-    ? rawRelays
-    : typeof rawRelays === 'string'
-      ? rawRelays.split(',')
-      : []
+  let items = []
+  if (Array.isArray(rawRelays)) items = rawRelays
+  else if (typeof rawRelays === 'string') items = rawRelays.split(',')
   const targets = []
   const seen = new Set()
   let discover = Boolean(defaultDiscover)
@@ -322,7 +320,9 @@ function requestJson(url, { method = 'GET', headers = {}, body = null, timeoutMs
         let json = null
         try {
           json = chunks.length ? JSON.parse(b4a.toString(b4a.concat(chunks))) : {}
-        } catch {}
+        } catch (err) {
+          void err
+        }
         done(null, { status: res.statusCode || 0, data: json })
       })
     })
@@ -436,7 +436,9 @@ export function createHiverelaySeeder({
           for (const req of currentSeedRequests.slice(0, P2P_PAGE_SIZE)) {
             try {
               sendMsg.send(req)
-            } catch {}
+            } catch (err) {
+              void err
+            }
           }
         }
         onchange?.()
@@ -504,7 +506,9 @@ export function createHiverelaySeeder({
     })
     try {
       channel.open(SEED_HANDSHAKE)
-    } catch {}
+    } catch (err) {
+      void err
+    }
   }
 
   function ensureSwarmWiring() {
@@ -610,7 +614,9 @@ export function createHiverelaySeeder({
         try {
           node.swarm.leavePeer(pkBuf)
           node.swarm.joinPeer(pkBuf)
-        } catch {}
+        } catch (err) {
+          void err
+        }
         nextRejoin = Date.now() + 10_000
       }
       await new Promise((resolve) => setTimeout(resolve, 150))
@@ -843,7 +849,9 @@ export function createHiverelaySeeder({
     for (const pubkey of joinedPeers) {
       try {
         node.swarm.leavePeer(b4a.from(pubkey, 'hex'))
-      } catch {}
+      } catch (err) {
+        void err
+      }
     }
     joinedPeers.clear()
     // Shutdown path: start the public leave/destroy calls but don't wait on DHT unannounces;
@@ -857,7 +865,9 @@ export function createHiverelaySeeder({
     for (const peer of seedChannels.values()) {
       try {
         peer.channel.close()
-      } catch {}
+      } catch (err) {
+        void err
+      }
     }
     seedChannels.clear()
     for (const { session } of beaconDbs.values()) session?.destroy().catch(() => {})

@@ -116,7 +116,9 @@ import kotlin.math.roundToInt
 
 class ReceiverActivity : ComponentActivity() {
     private lateinit var player: PlayerHost
-    internal val playerLifecycle = TvPlayerLifecycle()
+    internal val playerLifecycle by lazy {
+        TvPlayerLifecycle(sessionPause = (application as ReceiverApp).model.playbackPauseState)
+    }
     internal val activePlayerHandle: Long
         get() = playerLifecycle.activeHandle
     internal val userPaused: Boolean
@@ -664,6 +666,7 @@ private fun TvAppRoot(
     val skipPillFocus = remember { FocusRequester() }
 
     val latestHolder = remember(handle) { object { var snap: PlayerState? = null; var reportedTracksSig: String = "" } }
+    val activeControllerHolder = remember { object { var controller: TvRemoteVideoController? = null } }
 
     fun syncStateSoon() {
         val h = handle
@@ -687,30 +690,70 @@ private fun TvAppRoot(
 
     fun playActiveStream() {
         val h = handle
-        if (h == 0L) return
+        val sessionId = loadedPlayback?.sessionId ?: activePlayback?.sessionId
+        if (h == 0L) {
+            model.playbackPauseState.setPaused(sessionId, false)
+            return
+        }
         val act = activity as? ReceiverActivity
         if (act != null && act.activePlayerHandle == h) {
             act.playerLifecycle.onUserPlay()
         } else {
+            model.playbackPauseState.setPaused(sessionId, false)
             NativePlayer.play(h)
         }
+        val next = state.copy(playing = true)
+        state = next
+        loadedPlayback?.let { model.updateRemoteVideoSnapshot(it, next) }
         syncStateSoon()
     }
 
     fun pauseActiveStream() {
         val h = handle
-        if (h == 0L) return
+        val sessionId = loadedPlayback?.sessionId ?: activePlayback?.sessionId
+        if (h == 0L) {
+            model.playbackPauseState.setPaused(sessionId, true)
+            return
+        }
         val act = activity as? ReceiverActivity
         if (act != null && act.activePlayerHandle == h) {
             act.playerLifecycle.onUserPause()
         } else {
+            model.playbackPauseState.setPaused(sessionId, true)
             NativePlayer.pause(h)
         }
+        val next = state.copy(playing = false)
+        state = next
+        loadedPlayback?.let { model.updateRemoteVideoSnapshot(it, next) }
         syncStateSoon()
     }
 
     fun toggleActiveStreamPlayPause() {
-        if (state.playing) pauseActiveStream() else playActiveStream()
+        val h = handle
+        val sessionId = loadedPlayback?.sessionId ?: activePlayback?.sessionId
+        if (h == 0L) {
+            model.playbackPauseState.togglePaused(sessionId)
+            return
+        }
+        val act = activity as? ReceiverActivity
+        val wantPlaying = if (act != null && act.activePlayerHandle == h) {
+            act.playerLifecycle.onUserTogglePlayPause()
+        } else {
+            val pausedNow = sessionId?.let { model.playbackPauseState.isPaused(it) } ?: !state.playing
+            if (pausedNow) {
+                model.playbackPauseState.setPaused(sessionId, false)
+                NativePlayer.play(h)
+                true
+            } else {
+                model.playbackPauseState.setPaused(sessionId, true)
+                NativePlayer.pause(h)
+                false
+            }
+        }
+        val next = state.copy(playing = wantPlaying)
+        state = next
+        loadedPlayback?.let { model.updateRemoteVideoSnapshot(it, next) }
+        syncStateSoon()
     }
 
     fun clearQuickSeekUi() {
@@ -811,14 +854,24 @@ private fun TvAppRoot(
                 }
             }
         }
+        val preserveSessionPause = !clearModelPlayback &&
+            model.activePlayback.value?.sessionId != null &&
+            model.activePlayback.value?.sessionId == closingPlay?.sessionId
         handle = 0L
         loadedPlayback = null
-        (activity as? ReceiverActivity)?.playerLifecycle?.onStreamClosing()
+        (activity as? ReceiverActivity)?.playerLifecycle?.onStreamClosing(
+            clearSessionPause = !preserveSessionPause,
+        )
         overlaySheet = null
         upNextCountdown = null
         promptReadiness = TvPromptReadinessState()
         state = PlayerState()
-        model.clearRemoteVideoSnapshot()
+        if (clearModelPlayback ||
+            (activeControllerHolder.controller != null &&
+                model.remoteVideoController === activeControllerHolder.controller)
+        ) {
+            model.clearRemoteVideoSnapshot()
+        }
         if (h != 0L) {
             host.close()
             (activity as? ReceiverActivity)?.ensureComposeFocus()
@@ -842,26 +895,10 @@ private fun TvAppRoot(
 
     DisposableEffect(Unit) {
         activity.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        model.remoteVideoController = object : TvRemoteVideoController {
-            override fun play() {
-                playActiveStream()
-                val next = state.copy(playing = true)
-                state = next
-                loadedPlayback?.let { model.updateRemoteVideoSnapshot(it, next) }
-            }
-            override fun pause() {
-                pauseActiveStream()
-                val next = state.copy(playing = false)
-                state = next
-                loadedPlayback?.let { model.updateRemoteVideoSnapshot(it, next) }
-            }
-            override fun togglePlay() {
-                val wantPlaying = !state.playing
-                toggleActiveStreamPlayPause()
-                val next = state.copy(playing = wantPlaying)
-                state = next
-                loadedPlayback?.let { model.updateRemoteVideoSnapshot(it, next) }
-            }
+        val controller = object : TvRemoteVideoController {
+            override fun play() = playActiveStream()
+            override fun pause() = pauseActiveStream()
+            override fun togglePlay() = toggleActiveStreamPlayPause()
             override fun seekTo(positionMs: Long) {
                 val h = handle
                 if (h == 0L) return
@@ -907,6 +944,8 @@ private fun TvAppRoot(
             override fun stop() = stopPlayback()
             override fun showHud() = touchHud()
         }
+        activeControllerHolder.controller = controller
+        model.remoteVideoController = controller
         scope.launch {
             runCatching {
                 worker.ensureStarted(
@@ -918,8 +957,14 @@ private fun TvAppRoot(
             }.onFailure { openError = it.message }
         }
         onDispose {
-            model.remoteVideoController = null
-            model.clearRemoteVideoSnapshot()
+            val ownsController = model.remoteVideoController === controller
+            if (ownsController) {
+                model.remoteVideoController = null
+                model.clearRemoteVideoSnapshot()
+            }
+            if (activeControllerHolder.controller === controller) {
+                activeControllerHolder.controller = null
+            }
             closeStream(clearModelPlayback = false, reportCastIdle = false)
             activity.setImmersive(false, view)
             activity.window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -977,7 +1022,11 @@ private fun TvAppRoot(
         if (opened != 0L) {
             loadedPlayback = play
             handle = opened
-            (activity as? ReceiverActivity)?.playerLifecycle?.onStreamOpened(opened)
+            val lifecycle = (activity as? ReceiverActivity)?.playerLifecycle
+            lifecycle?.onStreamOpened(opened, play.sessionId)
+            val openedState = state.copy(playing = lifecycle?.userPaused != true)
+            state = openedState
+            model.updateRemoteVideoSnapshot(play, openedState)
             runCatching { worker.setPlayerActive(true) }
         } else {
             loadedPlayback = null
@@ -1137,47 +1186,7 @@ private fun TvAppRoot(
         }
     }
 
-    // Incoming Cast commands from connected sender devices.
-    LaunchedEffect(Unit) {
-        worker.commands.collect { cmd ->
-            if (cmd.seq <= worker.lastHandledSeq) return@collect
-            worker.lastHandledSeq = cmd.seq
-            if (cmd.action != "load" && model.handleCastMusicCommand(cmd)) {
-                return@collect
-            }
-            touchHud()
-            when (cmd.action) {
-                "load" -> model.launchCastPlayback(cmd)
-                "play" -> if (handle != 0L && loadedPlayback?.kind == TvPlaybackKind.Cast) {
-                    playActiveStream()
-                }
-                "pause" -> if (handle != 0L && loadedPlayback?.kind == TvPlaybackKind.Cast) {
-                    pauseActiveStream()
-                }
-                "togglePlay" -> if (handle != 0L && loadedPlayback?.kind == TvPlaybackKind.Cast) {
-                    toggleActiveStreamPlayPause()
-                }
-                "seek" -> if (handle != 0L && loadedPlayback?.kind == TvPlaybackKind.Cast && cmd.positionMs != null) {
-                    issueUserSeek(cmd.positionMs.coerceAtLeast(0L))
-                }
-                "skip" -> if (handle != 0L && loadedPlayback?.kind == TvPlaybackKind.Cast && cmd.deltaMs != null) {
-                    val next = (state.positionMs + cmd.deltaMs).coerceAtLeast(0L)
-                    issueUserSeek(next)
-                }
-                "selectAudio" -> if (handle != 0L && loadedPlayback?.kind == TvPlaybackKind.Cast && cmd.stream != null) {
-                    NativePlayer.selectAudio(handle, cmd.stream)
-                    syncStateSoon()
-                }
-                "selectSubtitle" -> if (handle != 0L && loadedPlayback?.kind == TvPlaybackKind.Cast) {
-                    NativePlayer.selectSubtitle(handle, cmd.stream ?: -1)
-                    syncStateSoon()
-                }
-                "stop" -> if (loadedPlayback?.kind == TvPlaybackKind.Cast || activePlayback?.kind == TvPlaybackKind.Cast) {
-                    closeStream(clearModelPlayback = true, reportCastIdle = true)
-                }
-            }
-        }
-    }
+    // Incoming Cast commands are consumed in arrival order by process-scoped TvModel.
 
     LaunchedEffect(hudVisible, overlaySheet, handle) {
         if ((hudVisible || overlaySheet != null) && handle != 0L) {

@@ -2397,6 +2397,7 @@ class TvModel(
 
     private val _activePlayback = MutableStateFlow<TvActivePlayback?>(null)
     val activePlayback: StateFlow<TvActivePlayback?> = _activePlayback.asStateFlow()
+    internal val playbackPauseState = TvPlaybackPauseState()
 
     private val _playbackRecovery = MutableStateFlow(TvPlaybackRecoveryState())
     val playbackRecovery: StateFlow<TvPlaybackRecoveryState> = _playbackRecovery.asStateFlow()
@@ -2482,6 +2483,11 @@ class TvModel(
         scope.launch {
             worker.apiUrl.collect { url ->
                 handleApiUrlCandidate(url)
+            }
+        }
+        scope.launch {
+            worker.commands.collect { cmd ->
+                handleIncomingCastCommandOnMain(cmd)
             }
         }
         scope.launch {
@@ -5103,6 +5109,7 @@ class TvModel(
         seriesQueuePopulateJob = null
         localRetryAttempt = 0
         _activePlayback.value = null
+        playbackPauseState.clearAll()
         if (_videoQueue.value.isActive) {
             prewarmJob?.cancel()
             prewarmJob = null
@@ -6230,32 +6237,74 @@ class TvModel(
         }
     }
 
+    private fun handleIncomingCastCommandOnMain(cmd: TvCommand) {
+        val videoCtrl = remoteVideoController
+        val hasAttachedCastVideo = videoCtrl != null &&
+            remoteVideoSnapshot?.kind == TvPlaybackKind.Cast.name.lowercase(Locale.ROOT)
+        val activeCastVideoSessionId = _activePlayback.value
+            ?.takeIf { it.kind == TvPlaybackKind.Cast }
+            ?.sessionId
+        TvCastCommandHandoff.handleCommand(
+            cmd = cmd,
+            lastHandledSeq = worker.lastHandledSeq,
+            onUpdateLastHandledSeq = { worker.lastHandledSeq = it },
+            onHandleCastMusic = ::handleCastMusicCommand,
+            onLoad = ::launchCastPlayback,
+            hasAttachedCastVideo = hasAttachedCastVideo,
+            activeCastVideoSessionId = activeCastVideoSessionId,
+            sessionPause = playbackPauseState,
+            onShowHud = { videoCtrl?.showHud() },
+            onAttachedPlay = { videoCtrl?.play() },
+            onAttachedPause = { videoCtrl?.pause() },
+            onAttachedTogglePlay = { videoCtrl?.togglePlay() },
+            onAttachedSeek = { pos -> videoCtrl?.seekTo(pos) },
+            onAttachedSkip = { delta -> videoCtrl?.skipBy(delta) },
+            onAttachedSelectAudio = { stream -> videoCtrl?.selectAudio(stream) },
+            onAttachedSelectSubtitle = { stream -> videoCtrl?.selectSubtitle(stream) },
+            onAttachedStop = { videoCtrl?.stop() },
+            onHandoffStop = ::clearActivePlayback,
+        )
+    }
+
     private fun applyRemoteCommandOnMain(cmd: TvRemoteCommand, action: String) {
         val videoCtrl = remoteVideoController
         val hasVideo = videoCtrl != null && remoteVideoSnapshot != null
+        val activeVideoSessionId = _activePlayback.value?.sessionId
         val hasMusic = _musicState.value.isActive
-        when (action) {
-            "play" -> {
-                if (hasVideo) {
+        if (TvRemotePlaybackHandoff.dispatchTransportAction(
+                action = action,
+                hasAttachedVideo = hasVideo,
+                activeVideoSessionId = activeVideoSessionId,
+                sessionPause = playbackPauseState,
+                onAttachedPlay = {
                     videoCtrl?.play()
                     videoCtrl?.showHud()
-                } else if (hasMusic && !_musicState.value.playing) {
+                },
+                onAttachedPause = {
+                    videoCtrl?.pause()
+                    videoCtrl?.showHud()
+                },
+                onAttachedTogglePlay = {
+                    videoCtrl?.togglePlay()
+                    videoCtrl?.showHud()
+                },
+            )
+        ) {
+            return
+        }
+        when (action) {
+            "play" -> {
+                if (hasMusic && !_musicState.value.playing) {
                     toggleMusicPlayPause()
                 }
             }
             "pause" -> {
-                if (hasVideo) {
-                    videoCtrl?.pause()
-                    videoCtrl?.showHud()
-                } else if (hasMusic && _musicState.value.playing) {
+                if (hasMusic && _musicState.value.playing) {
                     toggleMusicPlayPause()
                 }
             }
             "togglePlay" -> {
-                if (hasVideo) {
-                    videoCtrl?.togglePlay()
-                    videoCtrl?.showHud()
-                } else if (hasMusic) {
+                if (hasMusic) {
                     toggleMusicPlayPause()
                 }
             }
@@ -6294,6 +6343,8 @@ class TvModel(
             "stop" -> {
                 if (hasVideo) {
                     videoCtrl?.stop()
+                } else if (activeVideoSessionId != null) {
+                    clearActivePlayback()
                 } else if (hasMusic) {
                     stopMusic(reportCastIdle = true)
                 }

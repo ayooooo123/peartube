@@ -11,8 +11,26 @@ import HRPC from '../spec/ipc-hrpc/index.js'
 import { nodeOptions, normalizeAppSettings } from '../src/app-settings.js'
 import { createNode } from '../src/index.js'
 import { createProtocolBridge } from '../worklet/hrpc-server.js'
-import { createQueue, resolveStartStorageDir, scheduleLegacyMigrate } from '../worklet/helpers.js'
+import * as workletHelpers from '../worklet/helpers.js'
 import { createNodeMethods } from '../worklet/node-methods.js'
+
+function requireFirstRunHelpers() {
+  assert.equal(
+    typeof workletHelpers.resolveStartStorageDir,
+    'function',
+    'worklet/helpers.js must export resolveStartStorageDir'
+  )
+  assert.equal(
+    typeof workletHelpers.scheduleLegacyMigrate,
+    'function',
+    'worklet/helpers.js must export scheduleLegacyMigrate'
+  )
+  return {
+    createQueue: workletHelpers.createQueue,
+    resolveStartStorageDir: workletHelpers.resolveStartStorageDir,
+    scheduleLegacyMigrate: workletHelpers.scheduleLegacyMigrate
+  }
+}
 
 const TEST_WATCH_KEY = 'watch/imdb:tt9900002'
 
@@ -62,6 +80,7 @@ async function waitFor(fn, { timeoutMs = 15_000, intervalMs = 25, label = 'condi
  * and scheduleLegacyMigrate so tests exercise the actual worklet path end-to-end.
  */
 function createWorkletSession({ legacyMigrateDelayMs = 80 } = {}) {
+  const { createQueue, resolveStartStorageDir, scheduleLegacyMigrate } = requireFirstRunHelpers()
   const [clientStream, serverStream] = createPipePair()
   const events = []
   let node = null
@@ -281,6 +300,7 @@ test(
   '1. Fresh TV guest boot and cold restart never mint a founder channel',
   { timeout: 45_000 },
   async (t) => {
+    requireFirstRunHelpers()
     const root = mkdtempSync(join(tmpdir(), 'pt-tv-e2e-guest-'))
     const trackersDir = join(root, 'trackers')
     let session1 = null
@@ -338,6 +358,7 @@ test(
   '2. Full phone-scans-TV QR-only link with S4 skipAutoMigrate, S6 Keep separate, and cold restart',
   { timeout: 60_000 },
   async (t) => {
+    requireFirstRunHelpers()
     const testnet = await createTestnet(3)
     const bootstrap = formatBootstrap(testnet)
     const root = mkdtempSync(join(tmpdir(), 'pt-tv-e2e-keep-sep-'))
@@ -476,6 +497,7 @@ test(
   '3. Full phone-scans-TV QR-only link with S6 explicit import survives cold restart',
   { timeout: 60_000 },
   async (t) => {
+    requireFirstRunHelpers()
     const testnet = await createTestnet(3)
     const bootstrap = formatBootstrap(testnet)
     const root = mkdtempSync(join(tmpdir(), 'pt-tv-e2e-import-'))
@@ -590,6 +612,7 @@ test(
   '4. Guest starts a new standalone channel via ensureVault and persists across cold restart',
   { timeout: 45_000 },
   async (t) => {
+    requireFirstRunHelpers()
     const root = mkdtempSync(join(tmpdir(), 'pt-tv-e2e-standalone-'))
     const trackersDir = join(root, 'trackers')
     let tv1 = null
@@ -663,6 +686,7 @@ test(
   '5. Negative and recovery flows: tampered pk, 1-offer cap, cancel+restart, and peer-seed upgrade',
   { timeout: 60_000 },
   async (t) => {
+    requireFirstRunHelpers()
     const testnet = await createTestnet(3)
     const bootstrap = formatBootstrap(testnet)
     const root = mkdtempSync(join(tmpdir(), 'pt-tv-e2e-neg-'))

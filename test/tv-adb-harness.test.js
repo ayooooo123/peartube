@@ -1,22 +1,22 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { fileURLToPath } from 'node:url'
-import {
-  ALLOWED_PHONE_PACKAGE,
-  ALLOWED_TV_PACKAGE,
-  FORBIDDEN_SERIAL_SHA256,
-  assertDevPackage,
-  assertSafeDeviceTarget,
-  extractCandidateQrUri,
-  extractSasCode,
-  hashDeviceSerial,
-  parseArgs
-} from '../scripts/test-tv-qr-linking-adb.mjs'
+import { existsSync } from 'node:fs'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const SCRIPT_PATH = fileURLToPath(new URL('../scripts/test-tv-qr-linking-adb.mjs', import.meta.url))
 
-test('1. --dry-run exits 0 without invoking adb and plans only .dev packages', () => {
+async function loadHarness() {
+  assert.equal(
+    existsSync(SCRIPT_PATH),
+    true,
+    'expected scripts/test-tv-qr-linking-adb.mjs to exist'
+  )
+  return import(pathToFileURL(SCRIPT_PATH).href)
+}
+
+test('1. --dry-run exits 0 without invoking adb and plans only .dev packages', async () => {
+  const { ALLOWED_PHONE_PACKAGE, ALLOWED_TV_PACKAGE } = await loadHarness()
   const out = execFileSync(
     process.execPath,
     [SCRIPT_PATH, '--tv-serial', 'emulator-test-tv-01', '--dry-run'],
@@ -50,7 +50,9 @@ test('1. --dry-run exits 0 without invoking adb and plans only .dev packages', (
   assert.equal(twoDevPlan.phoneSerial, 'lab-phone-02')
 })
 
-test('2. Safety guards refuse missing --tv-serial, forbidden personal models/hashes, and env blocklist', () => {
+test('2. Safety guards refuse missing --tv-serial, forbidden personal models/hashes, and env blocklist', async () => {
+  const { FORBIDDEN_SERIAL_SHA256, assertSafeDeviceTarget, hashDeviceSerial, parseArgs } =
+    await loadHarness()
   assert.throws(() => parseArgs(['--dry-run'], {}), /Missing required --tv-serial/i)
   assert.throws(
     () => parseArgs(['--tv-serial', 'lab-tv-01', '--mode', 'two-device', '--dry-run'], {}),
@@ -98,7 +100,8 @@ test('2. Safety guards refuse missing --tv-serial, forbidden personal models/has
   )
 })
 
-test('3. Package guard refuses any non-.dev package for TV and phone', () => {
+test('3. Package guard refuses any non-.dev package for TV and phone', async () => {
+  const { assertDevPackage, parseArgs } = await loadHarness()
   assert.equal(assertDevPackage('tv', 'com.peartube.receiver.dev'), 'com.peartube.receiver.dev')
   assert.equal(assertDevPackage('phone', 'com.peartube.app.dev'), 'com.peartube.app.dev')
 
@@ -115,7 +118,8 @@ test('3. Package guard refuses any non-.dev package for TV and phone', () => {
   )
 })
 
-test('4. QR URI extractor accepts valid pk-pinned m=c URIs and rejects short codes / missing pk', () => {
+test('4. QR URI extractor accepts valid pk-pinned m=c URIs and rejects short codes / missing pk', async () => {
+  const { extractCandidateQrUri } = await loadHarness()
   const token = 'A'.repeat(64)
   const pk = '0123456789abcdef'.repeat(4)
   const validUri = `peartube://pair/${token}?m=c&pk=${pk}&lan=192.168.1.42%3A49737`
@@ -132,7 +136,8 @@ test('4. QR URI extractor accepts valid pk-pinned m=c URIs and rejects short cod
   assert.equal(extractCandidateQrUri(`peartube://pair/${token}?m=c&pk=shorthex`), null)
 })
 
-test('5. SAS extractor parses 4-digit codes from UI XML dumps and structured logs', () => {
+test('5. SAS extractor parses 4-digit codes from UI XML dumps and structured logs', async () => {
+  const { extractSasCode } = await loadHarness()
   assert.equal(
     extractSasCode('<node index="2" text="4 8 1 7" content-desc="4, 8, 1, 7" />'),
     '4817'

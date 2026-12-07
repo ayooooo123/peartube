@@ -563,6 +563,8 @@ export const page = `<!doctype html>
   #pSkipPrompt { z-index: 4; gap: 6px; padding: 5px 6px 5px 7px; border-radius: 999px; background: rgba(16,18,24,.88); }
   #pUpNext { z-index: 5; gap: 10px; max-width: min(520px, calc(100% - 44px)); padding: 10px 14px; border-radius: 14px; background: rgba(16,18,24,.92); font-size: 13.5px; font-weight: 500; }
   #pSkipPrompt[hidden], #pUpNext[hidden] { display: none; }
+  #pAudioUnlockBtn { position: absolute; z-index: 4; top: 72px; left: 50%; transform: translateX(-50%); border-radius: 999px; box-shadow: 0 12px 32px rgba(0,0,0,.58); pointer-events: auto; }
+  #pAudioUnlockBtn[hidden] { display: none; }
   #playerModal.chrome-hidden #pSkipPrompt { bottom: 28px; }
   .p-up-next-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   #pSkipPrompt .btn, #pUpNext .btn { min-height: 32px; padding: 0 12px; font-size: 13px; white-space: nowrap; }
@@ -705,6 +707,7 @@ export const page = `<!doctype html>
   #pMiniSeek { width: 100%; accent-color: var(--brand); cursor: pointer; }
   #playerModal.mini #pSubText { bottom: 25%; font-size: 13px; }
   #playerModal.mini #pSkipPrompt { display: none; }
+  #playerModal.mini #pAudioUnlockBtn { top: 44px; font-size: 12px; min-height: 28px; padding: 0 10px; }
   #playerModal.mini #pUpNext { left: 10px; right: 10px; bottom: 56px; padding: 6px 10px; gap: 6px; font-size: 12px; }
   @media (max-width: 650px) {
     #playerModal:not(.mini) .p-top { padding: 10px 12px 25px; }
@@ -1858,6 +1861,7 @@ export const page = `<!doctype html>
     <canvas id="pSubCanvas"></canvas>
     <div id="pSubText"></div>
     <div id="pStatus"></div>
+    <button class="btn primary p-audio-unlock" id="pAudioUnlockBtn" type="button" hidden>Click to enable audio</button>
     <div id="pSkipPrompt" class="p-skip-prompt" role="region" aria-label="Skip prompt" hidden>
       <button class="btn primary p-skip-act" id="pSkipActBtn" type="button"></button>
       <button class="btn quiet p-skip-dismiss" id="pSkipDismissBtn" type="button" aria-label="Dismiss" title="Dismiss">×</button>
@@ -8118,6 +8122,7 @@ function entrySourcesTarget (e, t) {
 }
 async function playOrCascade (e, t, btn, at, fromQueue = false) {
   if (!e) return
+  if (!fromQueue) primeAudioGesture()
   const held = Boolean(e.local || (e.size > 0 && e.cachedBytes >= e.size))
   if (held) return play(e, at, fromQueue)
   const target = entrySourcesTarget(e, t)
@@ -9878,6 +9883,7 @@ async function ensureExternalConfig () {
 }
 
 async function playExternalTitle (item, btn, fromQueue = false) {
+  if (!fromQueue) primeAudioGesture()
   const run = async () => {
     if (!fromQueue) {
       clearVideoQueue()
@@ -9989,7 +9995,7 @@ function externalCandidateRow (c, meta, homeRelayConfigured, msgId, onPlayResolv
       h('div', { class: 'name' }, c.title),
       h('div', { class: 'meta' }, metaBits.join(' · ') + (c.rejectedReason ? ' (' + c.rejectedReason + ')' : ''))),
     h('div', { class: 'acts' },
-      h('button', { class: 'btn primary', onclick: ev => act(ev.currentTarget, async () => {
+      h('button', { class: 'btn primary', onclick: ev => { primeAudioGesture(); return act(ev.currentTarget, async () => {
         const res = await api('/v1/external/resolve', { body: { candidateId: c.id } })
         const norm = normalizePlayReply(res)
         if (onPlayResolve) await onPlayResolve()
@@ -10006,7 +10012,7 @@ function externalCandidateRow (c, meta, homeRelayConfigured, msgId, onPlayResolv
           season: meta.season ?? null,
           episode: meta.episode ?? null
         }, 0)
-      }, msgId) }, 'Play'),
+      }, msgId) } }, 'Play'),
       h('button', { class: 'btn', onclick: ev => saveExternalStream({
         candidateId: c.id,
         id: itemId,
@@ -10254,6 +10260,7 @@ function startShowQueue (t, startItem, doShuffle, startAt) {
 }
 
 async function startCatalogSeriesQueue (item, doShuffle, btn) {
+  primeAudioGesture()
   const run = async () => {
     const det = await api('/v1/catalog/title/' + encodeURIComponent(item.imdbId) + '?type=series')
     const rawEps = (det && det.episodes) || []
@@ -11117,10 +11124,136 @@ function setMiniPlayer (mini) {
   }
 }
 
+// Pure Web Audio unlock and sample-rate policy helpers (unit-tested directly from src/ui.js).
+function createAudioContext (AudioCtx, rate) {
+  if (!AudioCtx) return null
+  if (rate > 0) {
+    try { return new AudioCtx({ sampleRate: rate }) } catch {}
+  }
+  try { return new AudioCtx() } catch { return null }
+}
+
+function trySwitchAudioContext (p, targetRate, makeCtx, hasUserActivation) {
+  if (!p?.audioCtx || p.audioStarted || p.audioRateChecked) return false
+  if (!(targetRate > 0) || targetRate === p.audioCtx.sampleRate) return false
+  p.audioRateChecked = true
+  const prev = p.audioCtx
+  const prevRunning = prev.state === 'running'
+  // Never replace a running AudioContext outside a live user activation: on low-MEI origins
+  // (such as a LAN IP), the replacement context starts suspended and silences playback.
+  if (prevRunning && !hasUserActivation) return false
+  const next = makeCtx(targetRate)
+  if (!next || !next.audioCtx) return false
+  if (prevRunning && next.audioCtx.state !== 'running') {
+    try { next.audioCtx.close() } catch {}
+    return false
+  }
+  try { prev.onstatechange = null } catch {}
+  try { p.gainNode?.disconnect?.() } catch {}
+  Object.assign(p, next)
+  try { prev.close() } catch {}
+  return true
+}
+
+function createDecodedAudioBuffer (ctx, f32, samples, rate) {
+  if (!ctx || !(samples > 0)) return null
+  const lSub = f32.subarray(0, samples)
+  const rSub = f32.subarray(samples, samples * 2)
+  const copyStereo = (ab, left, right) => {
+    if (ab.copyToChannel) {
+      ab.copyToChannel(left, 0)
+      ab.copyToChannel(right, 1)
+    } else {
+      ab.getChannelData(0).set(left)
+      ab.getChannelData(1).set(right)
+    }
+    return ab
+  }
+  try {
+    return copyStereo(ctx.createBuffer(2, samples, rate), lSub, rSub)
+  } catch {
+    // Fallback for sample rates rejected by the browser's createBuffer range (e.g. >96 kHz on WebKit).
+    const dstRate = ctx.sampleRate || 48000
+    const srcRate = rate > 0 ? rate : dstRate
+    const outSamples = Math.max(1, Math.round(samples * (dstRate / srcRate)))
+    const lOut = new Float32Array(outSamples)
+    const rOut = new Float32Array(outSamples)
+    const step = samples / outSamples
+    for (let i = 0; i < outSamples; i++) {
+      const pos = i * step
+      const i0 = Math.min(samples - 1, Math.floor(pos))
+      const i1 = Math.min(samples - 1, i0 + 1)
+      const frac = pos - i0
+      lOut[i] = lSub[i0] + (lSub[i1] - lSub[i0]) * frac
+      rOut[i] = rSub[i0] + (rSub[i1] - rSub[i0]) * frac
+    }
+    try {
+      return copyStereo(ctx.createBuffer(2, outSamples, dstRate), lOut, rOut)
+    } catch {
+      return null
+    }
+  }
+}
+
+function classifyAudioContextForChunk (ctx, paused, rebuffering) {
+  if (!ctx || ctx.state === 'closed') return 'drop'
+  if (!paused && !rebuffering && ctx.state !== 'running') return 'blocked'
+  return 'schedule'
+}
+
+let primedAudioCtx = null
+function primeAudioGesture () {
+  const AudioCtx = window.AudioContext || window.webkitAudioContext
+  if (!AudioCtx) return
+  if (!primedAudioCtx || primedAudioCtx.state === 'closed') {
+    primedAudioCtx = createAudioContext(AudioCtx, 48000)
+  }
+  primedAudioCtx?.resume?.().catch(() => {})
+}
+function takePrimedAudioCtx () {
+  const ctx = primedAudioCtx
+  primedAudioCtx = null
+  if (ctx && ctx.state !== 'closed') return ctx
+  return null
+}
+function releasePrimedAudioCtx () {
+  const ctx = primedAudioCtx
+  primedAudioCtx = null
+  if (ctx && ctx.state !== 'closed') { try { ctx.close() } catch {} }
+}
+function showAudioUnlockPrompt () {
+  const btn = $('pAudioUnlockBtn')
+  if (btn) btn.hidden = false
+}
+function hideAudioUnlockPrompt () {
+  const btn = $('pAudioUnlockBtn')
+  if (btn) btn.hidden = true
+}
+function ensureAudioRunning (p) {
+  if (!p || !p.audioCtx || p.paused || p.rebuffering) return
+  if (p.audioCtx.state === 'running') {
+    hideAudioUnlockPrompt()
+    return
+  }
+  if (p.audioCtx.state === 'closed') return
+  p.audioCtx.resume().then(() => {
+    if (player !== p || !p.audioCtx || p.audioCtx.state !== 'running') return
+    clearTimeout(p.audioUnlockTimer)
+    p.audioUnlockTimer = 0
+    hideAudioUnlockPrompt()
+    const now = p.currentMediaTime ? p.currentMediaTime() : (p.freeBaseMedia || 0)
+    p.audioBaseMedia = now
+    p.audioBaseCtx = p.audioCtx.currentTime
+    p.syncWorkerClock?.(now, !p.paused)
+  }).catch(() => {})
+}
+
 function closePlayer (opts = {}) {
   cancelVideoAutoAdvance()
   hideSkipPrompt()
+  hideAudioUnlockPrompt()
   if (!opts.keepQueue) clearVideoQueue()
+  if (!opts.keepAudio) releasePrimedAudioCtx()
   if (!player) return
   const drop = !opts.keepEntry && history.state && history.state.player === playerState
   const opener = playerOpener
@@ -11137,11 +11270,15 @@ function closePlayer (opts = {}) {
   cancelAnimationFrame(p.raf)
   clearInterval(p.creditTimer)
   clearInterval(p.frameTimer)
+  clearTimeout(p.audioUnlockTimer)
   if (p.prefetchInFlight) { for (const ctl of p.prefetchInFlight.values()) { try { ctl.abort() } catch {} } p.prefetchInFlight.clear() }
   try { p.worker?.postMessage({ cmd: 'close' }) } catch {}
   while (p.swFrames?.length > 0) p.releaseFrame?.(p.swFrames.shift())
   for (const s of p.audioNodes) { try { s.node.stop(); s.node.disconnect() } catch {} }
-  try { p.audioCtx?.close() } catch {}
+  if (p.audioCtx) {
+    try { p.audioCtx.onstatechange = null } catch {}
+    try { p.audioCtx.close() } catch {}
+  }
   const v = $('pVideo')
   v.pause()
   v.removeAttribute('src')
@@ -11164,7 +11301,19 @@ function closePlayer (opts = {}) {
 function openPlayer (entry, at = 0) {
   const wasOpen = Boolean(player)
   const opener = wasOpen ? playerOpener : document.activeElement instanceof HTMLElement && document.activeElement !== document.body ? document.activeElement : null
-  closePlayer({ keepEntry: true, keepQueue: true })
+  // Carry a running AudioContext across in-player transitions (such as episode auto-advance)
+  // so timer-driven transitions keep audio unlocked without a fresh click.
+  if (player && player.audioCtx && player.audioCtx.state === 'running') {
+    for (const s of player.audioNodes) { try { s.node.stop(); s.node.disconnect() } catch {} }
+    player.audioNodes.length = 0
+    try { player.gainNode?.disconnect() } catch {}
+    try { player.audioCtx.onstatechange = null } catch {}
+    if (primedAudioCtx && primedAudioCtx !== player.audioCtx) releasePrimedAudioCtx()
+    primedAudioCtx = player.audioCtx
+    player.audioCtx = null
+    player.gainNode = null
+  }
+  closePlayer({ keepEntry: true, keepQueue: true, keepAudio: true })
   playerOpener = opener
   // One sound at a time: a film or a clip pauses the album, which stays on its bar to resume after.
   if (audioEl && !audioEl.paused) {
@@ -11218,21 +11367,18 @@ function openPlayer (entry, at = 0) {
   }
   $('pCloseBtn').focus({ preventScroll: true })
 
-  // Each decoded chunk becomes its own AudioBufferSourceNode. If its sample rate differs from the context's, the browser
-  // resamples every 20–30 ms buffer on its own and the edges click; matching the rate leaves one resampler at the output.
-  // Most film audio is 48 kHz; the first chunk switches the context if this stream differs.
+  // Most film audio is 48 kHz; adopt any gesture-primed AudioContext so async play calls keep audio unlocked.
   const AudioCtx = window.AudioContext || window.webkitAudioContext
-  function makeAudio (rate) {
-    if (!AudioCtx) return { audioCtx: null, gainNode: null }
-    let ctx
-    try { ctx = new AudioCtx({ sampleRate: rate }) } catch { ctx = new AudioCtx() }
+  function makeAudio (rate, adoptPrimed = false) {
+    const ctx = (adoptPrimed ? takePrimedAudioCtx() : null) || createAudioContext(AudioCtx, rate)
+    if (!ctx) return { audioCtx: null, gainNode: null }
     const gain = ctx.createGain()
     gain.gain.value = ($('pMuteBtn').dataset.muted === '1') ? 0 : (Number($('pVol').value) / 100)
     gain.connect(ctx.destination)
     ctx.resume?.().catch(() => {})
     return { audioCtx: ctx, gainNode: gain }
   }
-  const { audioCtx, gainNode } = makeAudio(48000)
+  const { audioCtx, gainNode } = makeAudio(48000, true)
 
   const seq = ++openCounter
   const initialAt = Math.max(0, Number(at) || 0)
@@ -11243,6 +11389,9 @@ function openPlayer (entry, at = 0) {
     worker,
     audioCtx,
     gainNode,
+    audioCreatedAt: performance.now(),
+    audioRateChecked: false,
+    audioUnlockTimer: 0,
     pendingAudio: [],
     audioNodes: [],
     nextAudioCtxTime: 0,
@@ -11374,27 +11523,66 @@ function openPlayer (entry, at = 0) {
     } catch {}
   }
   p.syncWorkerClock = syncWorkerClock
+  function bindAudioContextEvents (ctx) {
+    if (!ctx) return
+    ctx.onstatechange = () => {
+      if (player !== p || p.audioCtx !== ctx) return
+      if (ctx.state === 'running') {
+        clearTimeout(p.audioUnlockTimer)
+        p.audioUnlockTimer = 0
+        hideAudioUnlockPrompt()
+        if (!p.paused && !p.rebuffering) {
+          const now = currentMediaTime()
+          p.audioBaseMedia = now
+          p.audioBaseCtx = ctx.currentTime
+          syncWorkerClock(now, true)
+        }
+      }
+    }
+  }
+  bindAudioContextEvents(p.audioCtx)
+  function recycleAudioBuf (m) {
+    if (m?.buf?.byteLength) {
+      try { worker.postMessage({ cmd: 'recycleAudio', buf: m.buf }, [m.buf]) } catch {}
+    }
+  }
   function scheduleAudioChunk (m) {
-    if (p.audioCtx && !p.audioStarted && m.rate > 0 && m.rate !== p.audioCtx.sampleRate) {
-      const prev = p.audioCtx
-      Object.assign(p, makeAudio(m.rate))
-      try { prev.close() } catch {}
+    if (m.samples > 0 && m.rate > 0) {
+      const hasActivation = Boolean(navigator.userActivation?.isActive)
+      if (trySwitchAudioContext(p, m.rate, r => makeAudio(r, false), hasActivation)) {
+        p.audioCreatedAt = performance.now()
+        bindAudioContextEvents(p.audioCtx)
+      }
     }
     if (!p.audioCtx || !p.gainNode || m.samples <= 0) {
-      if (m?.buf?.byteLength) { try { worker.postMessage({ cmd: 'recycleAudio', buf: m.buf }, [m.buf]) } catch {} }
+      recycleAudioBuf(m)
       return
     }
-    const f32 = new Float32Array(m.buf, 0, m.samples * 2)
-    const ab = p.audioCtx.createBuffer(2, m.samples, m.rate)
-    const lSub = f32.subarray(0, m.samples), rSub = f32.subarray(m.samples, m.samples * 2)
-    if (ab.copyToChannel) {
-      ab.copyToChannel(lSub, 0)
-      ab.copyToChannel(rSub, 1)
-    } else {
-      ab.getChannelData(0).set(lSub)
-      ab.getChannelData(1).set(rSub)
+    const mode = classifyAudioContextForChunk(p.audioCtx, p.paused, p.rebuffering)
+    if (mode !== 'schedule') {
+      recycleAudioBuf(m)
+      if (mode === 'blocked') {
+        p.consumedAudioSec += m.samples / (m.rate || 48000)
+        p.audioCtx.resume?.().catch(() => {})
+        const ageMs = performance.now() - (p.audioCreatedAt || 0)
+        if (ageMs >= 150) {
+          showAudioUnlockPrompt()
+        } else if (!p.audioUnlockTimer) {
+          p.audioUnlockTimer = setTimeout(() => {
+            p.audioUnlockTimer = 0
+            if (player === p && !p.paused && !p.rebuffering && p.audioCtx && p.audioCtx.state !== 'running') {
+              showAudioUnlockPrompt()
+            }
+          }, Math.max(20, 160 - ageMs))
+        }
+      }
+      return
     }
-    try { worker.postMessage({ cmd: 'recycleAudio', buf: m.buf }, [m.buf]) } catch {}
+    if (!p.paused && !p.rebuffering) hideAudioUnlockPrompt()
+    const f32 = new Float32Array(m.buf, 0, m.samples * 2)
+    const ab = createDecodedAudioBuffer(p.audioCtx, f32, m.samples, m.rate)
+    recycleAudioBuf(m)
+    if (!ab) return
     const node = p.audioCtx.createBufferSource()
     node.buffer = ab
     node.connect(p.gainNode)
@@ -12233,19 +12421,12 @@ function togglePlay () {
   $('pMiniPlay').textContent = $('pPlayBtn').textContent
   showPlayerChrome()
   if (player.paused) {
+    hideAudioUnlockPrompt()
     player.audioCtx?.suspend?.().catch(() => {})
     if (player.useMse) $('pVideo').pause()
     player.syncWorkerClock?.(now, false)
   } else {
-    if (player.audioCtx) {
-      player.audioCtx.resume().then(() => {
-        if (player) {
-          player.audioBaseMedia = now
-          player.audioBaseCtx = player.audioCtx.currentTime
-          player.syncWorkerClock?.(now, true)
-        }
-      }).catch(() => {})
-    }
+    ensureAudioRunning(player)
     if (player.useMse && player.primed) $('pVideo').play().catch(() => {})
     if (player.primed) player.syncWorkerClock?.(now, true)
   }
@@ -12253,6 +12434,7 @@ function togglePlay () {
 
 function seekTo (targetSecs) {
   if (!player) return
+  ensureAudioRunning(player)
   if (player.ended) {
     cancelVideoAutoAdvance()
     player.ended = false
@@ -12296,8 +12478,8 @@ $('pCastBtn').onclick = ev => { if (playerEntry) tvMenu(ev.currentTarget, player
 $('pMiniBtn').onclick = () => setMiniPlayer(true)
 $('pMiniRestore').onclick = () => setMiniPlayer(false)
 $('pMiniPlay').onclick = togglePlay
-$('pMiniBack').onclick = () => nudge(-10)
-$('pMiniFwd').onclick = () => nudge(10)
+$('pMiniBack').onclick = () => { ensureAudioRunning(player); nudge(-10) }
+$('pMiniFwd').onclick = () => { ensureAudioRunning(player); nudge(10) }
 $('pPlayBtn').onclick = togglePlay
 $('playerModal').onpointermove = showPlayerChrome
 $('playerModal').onfocusin = showPlayerChrome
@@ -12310,6 +12492,13 @@ $('pStage').onclick = () => {
   togglePlay()
 }
 $('pStage').ondblclick = () => $('pFsBtn').click()
+if ($('pAudioUnlockBtn')) {
+  $('pAudioUnlockBtn').onclick = ev => {
+    ev.stopPropagation()
+    ensureAudioRunning(player)
+  }
+  $('pAudioUnlockBtn').ondblclick = ev => ev.stopPropagation()
+}
 if ($('pSkipPrompt')) {
   $('pSkipPrompt').onclick = ev => ev.stopPropagation()
   $('pSkipPrompt').ondblclick = ev => ev.stopPropagation()
@@ -12364,9 +12553,10 @@ function nudge (deltaSecs) {
   clearTimeout(seekTimer)
   seekTimer = setTimeout(() => { const t = seekTarget; seekTarget = null; seekTo(t) }, 350)
 }
-$('pBackBtn').onclick = () => nudge(-10)
-$('pFwdBtn').onclick = () => nudge(10)
+$('pBackBtn').onclick = () => { ensureAudioRunning(player); nudge(-10) }
+$('pFwdBtn').onclick = () => { ensureAudioRunning(player); nudge(10) }
 $('pFsBtn').onclick = () => {
+  ensureAudioRunning(player)
   const m = $('playerModal')
   if (m.classList.contains('mini')) setMiniPlayer(false)
   if (document.fullscreenElement) document.exitFullscreen().catch(() => {})
@@ -12399,11 +12589,13 @@ $('pMuteBtn').onclick = () => {
   $('pMuteBtn').dataset.muted = muted
   $('pMuteBtn').textContent = muted === '1' ? 'Unmute' : 'Mute'
   if (player?.gainNode) player.gainNode.gain.value = muted === '1' ? 0 : (Number($('pVol').value) / 100)
+  if (muted === '0') ensureAudioRunning(player)
 }
 $('pVol').oninput = () => {
   $('pMuteBtn').dataset.muted = '0'
   $('pMuteBtn').textContent = 'Mute'
   if (player?.gainNode) player.gainNode.gain.value = Number($('pVol').value) / 100
+  ensureAudioRunning(player)
 }
 addEventListener('popstate', e => { if (player && !$('playerModal').classList.contains('mini') && !(e.state && e.state.player === playerState)) closePlayer({ keepEntry: true }) })
 // The player covers the page like a dialog: Tab walks its controls and comes round, never the page behind.

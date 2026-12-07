@@ -113,6 +113,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.peartube.app.AppModel
 import com.peartube.app.BufferingStallTracker
+import com.peartube.app.ResumeSeekController
 import com.peartube.app.Entry
 import com.peartube.app.Screen
 import com.peartube.app.SkipPrompt
@@ -231,7 +232,7 @@ fun VideoSessionHost(
     val resumePosition = remember(playbackId, entry.key) {
         startPositionMs ?: model.watchHistory.value[entry.key]?.takeIf { it.partial }?.positionMs ?: 0L
     }
-    var resumePending by remember(playbackId, entry.key) { mutableStateOf(resumePosition > 0) }
+    val resumeController = remember(playbackId, entry.key) { ResumeSeekController(resumePosition) }
     val latestState by rememberUpdatedState(state)
     val latestMode by rememberUpdatedState(mode)
     val openingScope = rememberCoroutineScope()
@@ -295,7 +296,12 @@ fun VideoSessionHost(
                 durationMs = 0L,
                 buffering = false,
             )
-            model.recordWatchProgress(liveEntry, latestState.positionMs, latestState.durationMs, forceSync = true)
+            val finalPos = if (resumeController.shouldPreserveResumeProgress) {
+                maxOf(resumePosition, lastGoodPositionMs)
+            } else {
+                maxOf(latestState.positionMs, lastGoodPositionMs)
+            }
+            model.recordWatchProgress(liveEntry, finalPos, latestState.durationMs, forceSync = true)
             onMiniCutoutChanged(null)
             val opened = handle
             handle = 0L
@@ -400,6 +406,7 @@ fun VideoSessionHost(
 
                     override fun seekTo(positionMs: Long) {
                         if (handle != h) return
+                        resumeController.notifyUserSeek()
                         val curDur = latestState.durationMs ?: 0L
                         val clamped = if (curDur > 0L) positionMs.coerceIn(0L, curDur) else positionMs.coerceAtLeast(0L)
                         target = clamped
@@ -408,7 +415,12 @@ fun VideoSessionHost(
                     }
 
                     override fun stop() {
-                        model.recordWatchProgress(liveEntry, latestState.positionMs, latestState.durationMs, forceSync = true)
+                        val finalPos = if (resumeController.shouldPreserveResumeProgress) {
+                            maxOf(resumePosition, lastGoodPositionMs)
+                        } else {
+                            latestState.positionMs
+                        }
+                        model.recordWatchProgress(liveEntry, finalPos, latestState.durationMs, forceSync = true)
                         activity.setImmersive(false, view)
                         model.closeVideo()
                     }
@@ -446,8 +458,7 @@ fun VideoSessionHost(
             liveEntry.sourceKind == "external" &&
             !isBitTorrent &&
             extSession != null &&
-            extSession.discoverUrl.isBlank() &&
-            extSession.hasSearchTarget
+            (extSession.isDiscoverVideo || extSession.hasSearchTarget)
         var stallRecoveryTriggered = false
         while (true) {
             val st = PlayerState.parse(NativePlayer.state(h))
@@ -463,7 +474,19 @@ fun VideoSessionHost(
                 buffering = st.buffering && st.error == null,
             )
             val nowMs = SystemClock.uptimeMillis()
-            if (st.positionMs > 0 && st.error == null) {
+            val resumeSeekTarget = resumeController.onSample(
+                nowMs = nowMs,
+                positionMs = st.positionMs,
+                durationMs = st.durationMs,
+                buffering = st.buffering,
+            )
+            if (resumeSeekTarget != null) {
+                target = resumeSeekTarget
+                seekedAt = nowMs
+                stallTracker.notifySeek(nowMs)
+                NativePlayer.seek(h, resumeSeekTarget)
+            }
+            if (st.positionMs > 0 && st.error == null && !resumeController.shouldPreserveResumeProgress) {
                 lastGoodPositionMs = st.positionMs
             }
             if (st.positionMs > 0 || st.durationMs != null) waitingSince = nowMs
@@ -485,11 +508,6 @@ fun VideoSessionHost(
                 healthySince = 0L
             }
             if (st.positionMs > 0) model.playStarted = true
-            if (resumePending && st.durationMs != null) {
-                resumePending = false
-                stallTracker.notifySeek(nowMs)
-                NativePlayer.seek(h, resumePosition.coerceAtMost(st.durationMs))
-            }
             if (canAutoMigrateOnStall &&
                 !stallRecoveryTriggered &&
                 st.error == null &&
@@ -502,7 +520,7 @@ fun VideoSessionHost(
                     buffering = st.buffering,
                     positionMs = st.positionMs,
                     paused = !st.playing && !st.buffering,
-                    seeking = scrubbing || target != null || resumePending,
+                    seeking = scrubbing || target != null || resumeController.shouldPreserveResumeProgress,
                     ended = st.ended,
                 )
                 if (stallReason != null) {
@@ -516,7 +534,9 @@ fun VideoSessionHost(
                     )
                 }
             }
-            if (ticks++ % 16 == 0 || st.ended) model.recordWatchProgress(entry, st.positionMs, st.durationMs, forceSync = st.ended)
+            if ((ticks++ % 16 == 0 || st.ended) && !resumeController.shouldPreserveResumeProgress) {
+                model.recordWatchProgress(entry, st.positionMs, st.durationMs, forceSync = st.ended)
+            }
             target?.let {
                 val timeoutMs = if (st.buffering) 12_000L else 2_500L
                 if (!scrubbing && ((!st.buffering && abs(st.positionMs - it) < 1_500) || SystemClock.uptimeMillis() - seekedAt > timeoutMs)) target = null
@@ -681,7 +701,12 @@ fun VideoSessionHost(
         landscapeMode = !landscapeMode
     }
     fun leave() {
-        model.recordWatchProgress(entry, state.positionMs, state.durationMs, forceSync = true)
+        val finalPos = if (resumeController.shouldPreserveResumeProgress) {
+            maxOf(resumePosition, lastGoodPositionMs)
+        } else {
+            state.positionMs
+        }
+        model.recordWatchProgress(entry, finalPos, state.durationMs, forceSync = true)
         activity.setImmersive(false, view)
         activity.requestedOrientation = exitOrientation
         model.closeVideo()
@@ -710,6 +735,7 @@ fun VideoSessionHost(
     fun seekTo(ms: Long) {
         show()
         if (handle == 0L || length <= 0) return
+        resumeController.notifyUserSeek()
         val to = ms.coerceIn(0L, length)
         target = to
         seekedAt = SystemClock.uptimeMillis()

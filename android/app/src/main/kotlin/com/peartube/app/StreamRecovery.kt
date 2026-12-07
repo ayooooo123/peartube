@@ -297,7 +297,21 @@ fun nextStreamRecoveryAction(
     stalledSizeBytes: Long = 0L,
 ): StreamRecoveryAction {
     val kind = classifyPlaybackError(error)
-    val skipCurrentRetries = kind == PlaybackFailureKind.MediaFormat || kind == PlaybackFailureKind.BufferingStall
+    val preferAvoid = if (kind == PlaybackFailureKind.BufferingStall) stalledProvider else ""
+    val preferSmaller = if (kind == PlaybackFailureKind.BufferingStall) stalledSizeBytes else 0L
+    val nextCandidate = if (isExternal && fallbackAttempt < maxFallbackStreams) {
+        nextUntriedFallbackCandidate(
+            candidates = fallbackCandidates,
+            triedCandidateIds = triedCandidateIds,
+            preferAvoidProvider = preferAvoid,
+            preferSmallerThanBytes = preferSmaller,
+        )
+    } else {
+        null
+    }
+    val hasAlternateSource = nextCandidate != null || (isExternal && fallbackAttempt < maxFallbackStreams && !searchedForFallbacks && hasSearchTarget)
+    val skipCurrentRetries = kind == PlaybackFailureKind.MediaFormat ||
+        (kind == PlaybackFailureKind.BufferingStall && hasAlternateSource)
     if (!skipCurrentRetries && retryAttempt < maxConnectionRetries) {
         return StreamRecoveryAction.RetryCurrent(
             attempt = retryAttempt + 1,
@@ -308,14 +322,6 @@ fun nextStreamRecoveryAction(
     if (!isExternal || fallbackAttempt >= maxFallbackStreams) {
         return StreamRecoveryAction.Exhausted
     }
-    val preferAvoid = if (kind == PlaybackFailureKind.BufferingStall) stalledProvider else ""
-    val preferSmaller = if (kind == PlaybackFailureKind.BufferingStall) stalledSizeBytes else 0L
-    val nextCandidate = nextUntriedFallbackCandidate(
-        candidates = fallbackCandidates,
-        triedCandidateIds = triedCandidateIds,
-        preferAvoidProvider = preferAvoid,
-        preferSmallerThanBytes = preferSmaller,
-    )
     if (nextCandidate != null) {
         return StreamRecoveryAction.FallbackCandidate(
             candidate = nextCandidate,
@@ -327,4 +333,92 @@ fun nextStreamRecoveryAction(
         return StreamRecoveryAction.FetchMoreCandidates
     }
     return StreamRecoveryAction.Exhausted
+}
+
+/**
+ * Reliable resume-seek state machine for recovered or reopened streams (including YouTube virtual
+ * WebM and Rumble HLS-TS streams whose duration may start as null/0 or drop an early seek right
+ * after `NativePlayer.open`).
+ *
+ * While [shouldPreserveResumeProgress] is true, callers must keep the saved resume position rather
+ * than overwriting `lastGoodPositionMs` or `watchHistory` with pre-seek `0:00` playback ticks.
+ */
+class ResumeSeekController(
+    val targetPositionMs: Long,
+    private val maxAttempts: Int = 3,
+    private val retryDelayMs: Long = 1_500L,
+    private val verifyTimeoutMs: Long = 2_500L,
+    private val landedToleranceMs: Long = 5_000L,
+) {
+    private var completed: Boolean = targetPositionMs <= 0L
+    private var attempts: Int = 0
+    private var lastSeekAtMs: Long = 0L
+
+    /** True while waiting for the initial resume seek to issue and settle near [targetPositionMs]. */
+    val shouldPreserveResumeProgress: Boolean
+        get() = !completed
+
+    /** Cancels automatic resume if the user explicitly seeks or scrubs. */
+    fun notifyUserSeek() {
+        completed = true
+    }
+
+    /**
+     * Evaluates the latest player sample and returns the seek target in ms when `NativePlayer.seek`
+     * should be issued, or `null` otherwise.
+     */
+    fun onSample(
+        nowMs: Long,
+        positionMs: Long,
+        durationMs: Long?,
+        buffering: Boolean,
+    ): Long? {
+        if (completed) return null
+        val validDuration = durationMs?.takeIf { it > 0L }
+        val seekTarget = if (validDuration != null) {
+            val safeCap = (validDuration - 1_000L).coerceAtLeast(0L)
+            targetPositionMs.coerceAtMost(if (safeCap > 0L) safeCap else validDuration)
+        } else {
+            targetPositionMs
+        }
+        if (seekTarget <= 0L) {
+            completed = true
+            return null
+        }
+
+        // Wait until the stream reports a positive duration OR starts advancing (unbounded HLS-TS).
+        if (attempts == 0) {
+            if (validDuration == null && positionMs <= 0L) return null
+            attempts = 1
+            lastSeekAtMs = nowMs
+            return seekTarget
+        }
+
+        val landedThreshold = (seekTarget - landedToleranceMs).coerceAtLeast(1_000L)
+        if (positionMs >= landedThreshold) {
+            completed = true
+            return null
+        }
+
+        val elapsed = nowMs - lastSeekAtMs
+        if (buffering) {
+            // Give the seek time to buffer, but bound indefinite waits after maxAttempts.
+            if (attempts >= maxAttempts && elapsed >= verifyTimeoutMs * 4L) {
+                completed = true
+            }
+            return null
+        }
+
+        val restartedNearZero = positionMs < minOf(seekTarget / 2L, 10_000L)
+        if (restartedNearZero && elapsed >= retryDelayMs && attempts < maxAttempts) {
+            attempts += 1
+            lastSeekAtMs = nowMs
+            return seekTarget
+        }
+
+        if (attempts >= maxAttempts && elapsed >= verifyTimeoutMs) {
+            completed = true
+        }
+        return null
+    }
 }

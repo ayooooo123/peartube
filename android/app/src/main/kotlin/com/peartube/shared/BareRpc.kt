@@ -87,8 +87,9 @@ internal object BareRpcWire {
 
 /**
  * Incoming response stream for `media-read` and `control-stream`.
- * Calling [cancel] emits `bare-rpc` `CANCEL` (type 4) + `STREAM_DESTROY` immediately
- * and wakes any blocked [receive] caller.
+ * Calling [cancel] emits `bare-rpc` `STREAM_DESTROY` immediately (avoiding `TYPE_CANCEL = 4`,
+ * which `hrpc@4.3.2`'s nested `bare-rpc@1.5.0` rejects with `UNKNOWN_MESSAGE`) and wakes any
+ * blocked [next] caller.
  */
 class BareRpcIncomingStream internal constructor(
     val requestId: Long,
@@ -161,7 +162,6 @@ class BareRpcIncomingStream internal constructor(
             channel.trySend(Item.Failure(BareRpcRemoteException(reason, "CANCELLED")))
             channel.close()
             runCatching {
-                sendFrame(BareRpcWire.encodeCancel(requestId, reason))
                 sendFrame(BareRpcWire.encodeStreamDestroy(requestId, reason))
             }
         }
@@ -348,6 +348,10 @@ class BareRpcSession(
                             if ((streamFlags and (BareRpcWire.STREAM_END or BareRpcWire.STREAM_CLOSE)) != 0L) {
                                 pendingStreams.remove(id)?.pushEnd()
                             }
+                        } else if ((streamFlags and BareRpcWire.STREAM_OPEN) != 0L) {
+                            // Stream was already cancelled locally before RESPONSE(STREAM_OPEN) arrived;
+                            // tear down the server's outgoing response stream cleanly.
+                            runCatching { sendFrame(BareRpcWire.encodeStreamDestroy(id)) }
                         }
                     }
                 }

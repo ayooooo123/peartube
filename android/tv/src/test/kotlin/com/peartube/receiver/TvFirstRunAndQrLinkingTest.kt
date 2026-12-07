@@ -19,6 +19,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
@@ -516,6 +517,7 @@ class TvFirstRunAndQrLinkingTest {
         val watchdogTrigger = CompletableDeferred<Unit>()
         val watchdogFinished = CompletableDeferred<Unit>()
         val pairCancelBlocked = CompletableDeferred<Unit>()
+        var reopenFixtureTimedOut = false
         var pairCancelDuringTimeoutCalls = 0
         var reopenCalls = 0
         var verifiedCalls = 0
@@ -545,6 +547,10 @@ class TvFirstRunAndQrLinkingTest {
                 if (!reopenStarted.isCompleted) reopenStarted.complete(Unit)
                 try {
                     withTimeout(5_000L) { reopenBlocked.await() }
+                } catch (e: TimeoutCancellationException) {
+                    reopenFixtureTimedOut = true
+                    reopenCancelled.completeExceptionally(e)
+                    throw e
                 } catch (e: CancellationException) {
                     if (!reopenCancelled.isCompleted) reopenCancelled.complete(true)
                     throw e
@@ -603,6 +609,7 @@ class TvFirstRunAndQrLinkingTest {
                 stateFlow.first { (it.activeStep as? TvFirstRunStep.Finishing)?.failure != null }
             }
             assertTrue(withTimeout(5_000L) { reopenCancelled.await() })
+            assertFalse(reopenFixtureTimedOut)
             val failure = (timedOut.activeStep as TvFirstRunStep.Finishing).failure
             assertEquals(0, pairCancelDuringTimeoutCalls)
             assertEquals("", timedOut.activeSessionId)

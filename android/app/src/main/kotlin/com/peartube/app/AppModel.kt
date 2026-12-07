@@ -1054,6 +1054,8 @@ class AppModel(private val app: Application) {
     val status = MutableStateFlow<Status?>(null)
     val networkHistory = MutableStateFlow(NetworkHistory())
     val identity = MutableStateFlow<IdentityInfo?>(null)
+    val revokingWriterKey = MutableStateFlow<String?>(null)
+    val linkedDeviceError = MutableStateFlow<String?>(null)
     private val initialVaultLocked = vaultEncExistsOnDisk(settings.value)
     val vaultStatus = MutableStateFlow(
         VaultStatus(configured = initialVaultLocked, locked = initialVaultLocked),
@@ -6550,17 +6552,41 @@ class AppModel(private val app: Application) {
         val clean = name.trim()
         if (clean.isEmpty()) return
         scope.launch {
+            linkedDeviceError.value = null
             runCatching { worker.renameWriter(writerKey, clean) }
-                .onSuccess { notice.value = "Device renamed"; refresh() }
-                .onFailure { error.value = it.message }
+                .onSuccess {
+                    runCatching { worker.identity(false) }.getOrNull()?.let { identity.value = it }
+                    notice.value = "Device renamed"
+                    refresh()
+                }
+                .onFailure {
+                    val msg = it.message ?: "Could not rename device"
+                    linkedDeviceError.value = msg
+                    error.value = msg
+                }
         }
     }
 
     fun revokeLinkedWriter(writerKey: String) {
+        if (revokingWriterKey.value != null) return
         scope.launch {
-            runCatching { worker.revokeWriter(writerKey) }
-                .onSuccess { refresh() }
-                .onFailure { error.value = it.message }
+            revokingWriterKey.value = writerKey
+            linkedDeviceError.value = null
+            try {
+                runCatching { worker.revokeWriter(writerKey) }
+                    .onSuccess {
+                        runCatching { worker.identity(false) }.getOrNull()?.let { identity.value = it }
+                        notice.value = "Device revoked"
+                        refresh()
+                    }
+                    .onFailure {
+                        val msg = it.message ?: "Could not revoke device"
+                        linkedDeviceError.value = msg
+                        error.value = msg
+                    }
+            } finally {
+                revokingWriterKey.value = null
+            }
         }
     }
 

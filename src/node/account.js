@@ -73,8 +73,7 @@ export async function createAccountSync(ctx) {
   function authKeyForSession() {
     if (blindMirror && ctx.opts.accountAuthKey && ctx.opts.accountAuthKey.byteLength === 32)
       return ctx.opts.accountAuthKey
-    if (ctx.identity.idVault?.accountAuthKey) return ctx.identity.idVault.accountAuthKey
-    return null
+    return ctx.identity.idVault?.accountAuthKey || null
   }
 
   const { authPeers, serveAuthOnConn, initiateAuthOnConn, onPeerConnection } = createAccountAuth(
@@ -362,13 +361,14 @@ export async function createAccountSync(ctx) {
   async function claimDevice(alias = '') {
     if (ctx.identity.isVaultLocked() || !ctx.identity.idVault) throw new Error('Vault is locked')
     await serial(() => openUnlocked())
-    if (ctx.identity.isVaultLocked() || !ctx.identity.idVault || !accountBee)
+    const idVault = ctx.identity.idVault
+    if (ctx.identity.isVaultLocked() || !idVault || !accountBee)
       throw new Error('Account sync unavailable while locked or suspended')
     const writerHex = b4a.toString(accountBee.local.key, 'hex')
     if (accountBee.writable) return { claimed: true, writer: writerHex }
     await appendOp({
       type: 'claim',
-      sig: ctx.identity.idVault.signClaim(currentAccountKey, writerHex),
+      sig: idVault.signClaim(currentAccountKey, writerHex),
       alias: cleanText(alias)
     })
     return { claimed: true, writer: writerHex }

@@ -236,10 +236,9 @@ async function openNode(
     if (!ctx.identity.idVault) throw new Error('Account vault required to rotate subscriber epochs')
     const nextEpoch = (await ctx.channel.currentChannelEpoch()) + 1
     await ctx.channel.append({ type: 'epoch', epoch: nextEpoch })
-    const epochKeyHex = b4a.toString(
-      ctx.identity.idVault.epochKey(ctx.channel.primaryKey, nextEpoch),
-      'hex'
-    )
+    const idVault = ctx.identity.idVault
+    if (!idVault) throw new Error('Vault locked while rotating subscriber epochs')
+    const epochKeyHex = b4a.toString(idVault.epochKey(ctx.channel.primaryKey, nextEpoch), 'hex')
     ctx.update()
     return {
       epoch: nextEpoch,

@@ -379,35 +379,33 @@ const methods = {
       lastDefaultFolder = defaultFolder || null
       await close()
       lastSettings = nextSettings
-      attachNode(
-        await createNode({
-          storage: storageDir,
-          tracker: opts.tracker,
-          mnemonic: opts.mnemonic,
-          masterSeed: masterSeed || opts.masterSeed || null,
-          vaultKey: vaultKey || carryVaultKey || null,
-          bestEffortVaultKey: Boolean(!vaultKey && carryVaultKey),
-          join: opts.join,
-          guest: Boolean(guest),
-          sources: opts.sources,
-          relayThrough: opts.relayThrough,
-          bootstrap: opts.bootstrap,
-          privateRouting: opts.privateRouting,
-          metaSources: opts.metaSources,
-          p2pOnlyMetadata: opts.p2pOnlyMetadata,
-          seedFullMetadata: opts.seedFullMetadata,
-          keyPair: useReceiverKey && castStorage ? receiverKeyPair(castStorage) : null,
-          worklet: true,
-          streamServer: !isHrpcClient(),
-          onchange: update
-        }),
-        'app'
-      )
+      const opened = await createNode({
+        storage: storageDir,
+        tracker: opts.tracker,
+        mnemonic: opts.mnemonic,
+        masterSeed: masterSeed || opts.masterSeed || null,
+        vaultKey: vaultKey || carryVaultKey || null,
+        bestEffortVaultKey: Boolean(!vaultKey && carryVaultKey),
+        join: opts.join,
+        guest: Boolean(guest),
+        sources: opts.sources,
+        relayThrough: opts.relayThrough,
+        bootstrap: opts.bootstrap,
+        privateRouting: opts.privateRouting,
+        metaSources: opts.metaSources,
+        p2pOnlyMetadata: opts.p2pOnlyMetadata,
+        seedFullMetadata: opts.seedFullMetadata,
+        keyPair: useReceiverKey && castStorage ? receiverKeyPair(castStorage) : null,
+        worklet: true,
+        streamServer: !isHrpcClient(),
+        onchange: update
+      })
+      attachNode(opened, 'app')
       currentStorageDir = storageDir
-      send({ event: 'vault', vault: node.vaultStatus() })
+      send({ event: 'vault', vault: opened.vaultStatus() })
       try {
         // Bound playback caching: one watched 4K remux used to fill the disk.
-        node.setCacheMaxBytes(opts.cacheMaxGb * 1e9)
+        opened.setCacheMaxBytes(opts.cacheMaxGb * 1e9)
         lanWanted = opts.lan
         await moveLan()
         await openNodePeerApi(storageDir)
@@ -415,12 +413,13 @@ const methods = {
           skipAutoMigrate,
           opts,
           getNode: () => node,
-          runningNode: node,
+          runningNode: opened,
           storageDir,
           trackersDir,
           defaultFolder
         })
-        const discovered = await node.discoveredSources()
+        if (node !== opened) return { ...report(), discoveredSources: [] }
+        const discovered = await opened.discoveredSources()
         return { ...report(), discoveredSources: discovered }
       } catch (err) {
         await close().catch(() => {})

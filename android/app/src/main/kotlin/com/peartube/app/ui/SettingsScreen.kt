@@ -104,7 +104,6 @@ fun SettingsScreen(model: AppModel) {
     }
     var activeTray by remember { mutableStateOf<SettingsTray?>(null) }
 
-    var tracker by rememberSaveable { mutableStateOf(settings.tracker) }
     var sources by rememberSaveable { mutableStateOf(settings.sources.joinToString("\n") { it.key }) }
     var relays by rememberSaveable { mutableStateOf(settings.relayThrough.joinToString(", ")) }
     var bootstrap by rememberSaveable { mutableStateOf(settings.bootstrap.joinToString(", ")) }
@@ -132,6 +131,8 @@ fun SettingsScreen(model: AppModel) {
     val bankBusy by model.soundFontBusy.collectAsState()
     val bankError by model.soundFontError.collectAsState()
     val identity by model.identity.collectAsState()
+    val revokingWriterKey by model.revokingWriterKey.collectAsState()
+    val linkedDeviceError by model.linkedDeviceError.collectAsState()
     val accountSync by model.accountSyncStatus.collectAsState()
     val pairBusy by model.pairBusy.collectAsState()
     val vault by model.vaultStatus.collectAsState()
@@ -175,14 +176,13 @@ fun SettingsScreen(model: AppModel) {
     val savedSourcesText = remember(settings.sources) { settings.sources.joinToString("\n") { it.key } }
     val savedRelaysText = remember(settings.relayThrough) { settings.relayThrough.joinToString(", ") }
     val savedBootstrapText = remember(settings.bootstrap) { settings.bootstrap.joinToString(", ") }
-    val hasPendingNodeChanges = tracker.trim() != settings.tracker.trim() ||
-        sources.trim() != savedSourcesText.trim() ||
+    val hasPendingNodeChanges = sources.trim() != savedSourcesText.trim() ||
         relays.trim() != savedRelaysText.trim() ||
         bootstrap.trim() != savedBootstrapText.trim() ||
         lan != settings.lanDiscovery ||
         privateRouting != settings.privateRouting
 
-    fun saveSettings() {
+    fun saveSettings(clearLegacyTracker: Boolean = false) {
         scope.launch {
             problem = try {
                 val currentMetaSources = if (metaState.sources.isNotEmpty()) {
@@ -193,7 +193,7 @@ fun SettingsScreen(model: AppModel) {
                 val currentP2pOnly = metaState.p2pOnlyMetadata
                 val currentSeedFull = metaState.seedFullMetadata
                 val raw = JSONObject()
-                    .put("tracker", tracker)
+                    .put("tracker", if (clearLegacyTracker) "" else settings.tracker)
                     .put("sources", sources)
                     .put("relayThrough", relays)
                     .put("bootstrap", bootstrap)
@@ -210,7 +210,6 @@ fun SettingsScreen(model: AppModel) {
                     seedFullMetadata = normalized.seedFullMetadata || currentSeedFull,
                 )
                 model.save(merged)
-                tracker = merged.tracker
                 sources = merged.sources.joinToString("\n") { it.key }
                 relays = merged.relayThrough.joinToString(", ")
                 bootstrap = merged.bootstrap.joinToString(", ")
@@ -529,18 +528,29 @@ fun SettingsScreen(model: AppModel) {
                                                     Text("Rename", color = Dim, fontSize = 11.5.sp, fontWeight = FontWeight.Medium)
                                                 }
                                                 if (canRemove) {
+                                                    val isRevoking = revokingWriterKey == writer.key
                                                     Box(
                                                         modifier = Modifier
                                                             .clip(PillShape)
-                                                            .background(Danger.copy(alpha = 0.14f))
-                                                            .tactilePress { model.revokeLinkedWriter(writer.key) }
+                                                            .background(Danger.copy(alpha = if (isRevoking) 0.08f else 0.14f))
+                                                            .tactilePress(enabled = revokingWriterKey == null) {
+                                                                model.revokeLinkedWriter(writer.key)
+                                                            }
                                                             .padding(horizontal = 10.dp, vertical = 6.dp),
                                                     ) {
-                                                        Text("Revoke", color = Danger, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
+                                                        Text(
+                                                            text = if (isRevoking) "Revoking…" else "Revoke",
+                                                            color = Danger,
+                                                            fontSize = 11.5.sp,
+                                                            fontWeight = FontWeight.SemiBold,
+                                                        )
                                                     }
                                                 }
                                             }
                                         }
+                                    }
+                                    linkedDeviceError?.let {
+                                        Text(it, color = Danger, fontSize = 12.5.sp)
                                     }
                                     renameTarget?.let { (targetKey, currentLabel) ->
                                         AlertDialog(
@@ -626,8 +636,8 @@ fun SettingsScreen(model: AppModel) {
                                     ) {
                                         GroupedTrayRow(
                                             title = "Channel Keys",
-                                            subtitle = if (settings.sources.isNotEmpty()) "${settings.sources.size} followed · Primary channel" else "Primary channel & followed links",
-                                            statusDot = if (settings.sources.isNotEmpty() || tracker.isNotBlank()) Accent else Line,
+                                            subtitle = if (settings.sources.isNotEmpty()) "${settings.sources.size} followed" else "Followed channel links",
+                                            statusDot = if (settings.sources.isNotEmpty()) Accent else Line,
                                             onClick = { activeTray = SettingsTray.ChannelKeys },
                                         )
                                         HorizontalDivider(
@@ -1031,9 +1041,6 @@ fun SettingsScreen(model: AppModel) {
                 title = "Channel Keys",
                 onDismiss = { activeTray = null },
             ) {
-                Field("Primary channel key (optional)", "64-character channel key to connect directly.") {
-                    KeyField(tracker, singleLine = true) { tracker = it }
-                }
                 Field("Follow channels", "One peartube://channel/… link per line.") {
                     KeyField(sources, singleLine = false) { sources = it }
                 }
@@ -1042,7 +1049,7 @@ fun SettingsScreen(model: AppModel) {
                     text = "Save Channels",
                     shape = PillShape,
                     onClick = {
-                        saveSettings()
+                        saveSettings(clearLegacyTracker = true)
                         activeTray = null
                     },
                     modifier = Modifier.fillMaxWidth().height(46.dp),

@@ -1,7 +1,7 @@
 import b4a from 'b4a'
 import { HEX64, cleanText } from '../protocol.js'
 
-async function readAccountDevices (ctx) {
+async function readAccountDevices(ctx) {
   if (!ctx.account || ctx.identity.isVaultLocked() || !ctx.identity.idVault) return {}
   try {
     const st = await ctx.account.state()
@@ -11,15 +11,15 @@ async function readAccountDevices (ctx) {
   }
 }
 
-export async function overlayDeviceNames (ctx, writers) {
+export async function overlayDeviceNames(ctx, writers) {
   const devices = await readAccountDevices(ctx)
-  return writers.map(w => {
+  return writers.map((w) => {
     const priv = devices[w.key]
     return priv?.name ? { ...w, alias: priv.name } : w
   })
 }
 
-export async function recordSelfDeviceLink (ctx, preferredName = '') {
+export async function recordSelfDeviceLink(ctx, preferredName = '') {
   if (!ctx.account || ctx.identity.isVaultLocked() || !ctx.identity.idVault) return
   try {
     const selfChannel = b4a.toString(ctx.channel.channel.local.key, 'hex')
@@ -41,16 +41,20 @@ export async function recordSelfDeviceLink (ctx, preferredName = '') {
   }
 }
 
-export async function renameDevice (ctx, writerKey, name) {
-  const wHex = String(writerKey || '').trim().toLowerCase()
+export async function renameDevice(ctx, writerKey, name) {
+  const wHex = String(writerKey || '')
+    .trim()
+    .toLowerCase()
   if (!HEX64.test(wHex)) throw new Error('Writer key must be 64 hex characters')
   const clean = cleanText(name)
   if (!clean) throw new Error('Device name cannot be empty')
   const writers = await ctx.channel.listWriters()
-  const target = writers.find(w => w.key === wHex)
+  const target = writers.find((w) => w.key === wHex)
   if (!target) throw new Error('Device not found')
 
-  const canUseAccount = Boolean(ctx.account && (ctx.identity.idVault || ctx.identity.isVaultConfigured()))
+  const canUseAccount = Boolean(
+    ctx.account && (ctx.identity.idVault || ctx.identity.isVaultConfigured())
+  )
   if (canUseAccount) {
     let accKey = ''
     if (!ctx.identity.isVaultLocked() && ctx.identity.idVault) {
@@ -58,7 +62,8 @@ export async function renameDevice (ctx, writerKey, name) {
       accKey = existing?.value?.accountWriterKey || ''
       const selfChannel = b4a.toString(ctx.channel.channel.local.key, 'hex')
       if (!accKey && wHex === selfChannel) accKey = ctx.account.localWriterKey?.() || ''
-      if (!accKey && wHex === ctx.channel.primaryKey) accKey = ctx.identity.idVault.accountKey || ''
+      if (!accKey && wHex === ctx.channel.primaryKey)
+        accKey = ctx.identity.idVault?.accountKey || ''
     }
     await ctx.account.put(`device:${wHex}`, {
       key: wHex,
@@ -67,21 +72,27 @@ export async function renameDevice (ctx, writerKey, name) {
       updatedAt: Date.now()
     })
   } else {
-    await ctx.channel.grantWriter(wHex, { role: target.role, alias: clean, indexer: target.indexer })
+    await ctx.channel.grantWriter(wHex, {
+      role: target.role,
+      alias: clean,
+      indexer: target.indexer
+    })
   }
   ctx.update()
   return { renamed: true, writer: wHex, alias: clean }
 }
 
-export async function revokeDevice (ctx, writerKey, opts = {}) {
-  const wHex = String(writerKey || '').trim().toLowerCase()
+export async function revokeDevice(ctx, writerKey, opts = {}) {
+  const wHex = String(writerKey || '')
+    .trim()
+    .toLowerCase()
   if (!HEX64.test(wHex)) throw new Error('Writer key must be 64 hex characters')
   let accWriterKey = ''
   if (ctx.account && !ctx.identity.isVaultLocked() && ctx.identity.idVault) {
     const existing = await ctx.account.get(`device:${wHex}`).catch(() => null)
     accWriterKey = existing?.value?.accountWriterKey || ''
     if (!accWriterKey && wHex === ctx.channel.primaryKey) {
-      accWriterKey = ctx.identity.idVault.accountKey || ''
+      accWriterKey = ctx.identity.idVault?.accountKey || ''
     }
   }
   const res = await ctx.channel.revokeWriter(wHex, opts)

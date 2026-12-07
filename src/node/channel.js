@@ -36,8 +36,8 @@ export async function createChannel(ctx) {
       .trim()
       .toLowerCase() || null
   if (targetKey && !HEX64.test(targetKey)) throw new Error('Channel key must be 64 hex characters')
-  if (!isGuest && joinOpt && ctx.identity.idVault && !targetKey)
-    targetKey = ctx.identity.idVault.channelKey
+  const initialVault = ctx.identity.idVault
+  if (!isGuest && joinOpt && initialVault && !targetKey) targetKey = initialVault.channelKey
 
   let founderKeyPair = null
   let chNs = null
@@ -64,14 +64,15 @@ export async function createChannel(ctx) {
       } else if (hasPreMnemonicLocal && !ctx.identity.foundedKey()) {
         ctx.identity.ensureVault()
       } else {
-        ctx.identity.ensureVault()
+        const ensuredVault = ctx.identity.ensureVault()
         if (
+          ensuredVault &&
           ctx.identity.foundedKey() &&
-          ctx.identity.foundedKey() !== ctx.identity.idVault.channelKey
+          ctx.identity.foundedKey() !== ensuredVault.channelKey
         ) {
-          targetKey = ctx.identity.idVault.channelKey
-        } else {
-          founderKeyPair = ctx.identity.idVault.genesisKeyPair
+          targetKey = ensuredVault.channelKey
+        } else if (ensuredVault) {
+          founderKeyPair = ensuredVault.genesisKeyPair
         }
       }
     } else if (!ctx.identity.idVault && !joinOpt && !ctx.identity.isVaultLocked()) {
@@ -236,7 +237,8 @@ export async function createChannel(ctx) {
   }
 
   async function ensureOwnerAndClaim() {
-    if (isGuest || ctx.life.closing || !ctx.identity.idVault) return
+    const idVault = ctx.identity.idVault
+    if (isGuest || ctx.life.closing || !idVault) return
     if (channel.writable && ctx.identity.foundedKey() === primaryKey) {
       let existingOwner = null
       try {
@@ -247,18 +249,20 @@ export async function createChannel(ctx) {
         if (isViewUnavailable(err)) existingOwner = true
         else throw err
       }
-      if (!existingOwner) {
+      const activeVault = ctx.identity.idVault
+      if (!existingOwner && activeVault) {
         await channel.append(
-          b4a.from(JSON.stringify({ type: 'owner', owner: ctx.identity.idVault.ownerPublicKey }))
+          b4a.from(JSON.stringify({ type: 'owner', owner: activeVault.ownerPublicKey }))
         )
         await channel.updated()
       }
     }
-    if (!channel.writable && ctx.identity.idVault.channelKey === primaryKey) {
+    const claimVault = ctx.identity.idVault
+    if (!channel.writable && claimVault && claimVault.channelKey === primaryKey) {
       const writerHex = b4a.toString(channel.local.key, 'hex')
       await append({
         type: 'claim',
-        sig: ctx.identity.idVault.signClaim(primaryKey, writerHex),
+        sig: claimVault.signClaim(primaryKey, writerHex),
         alias: ''
       }).catch(() => {})
     }
@@ -406,17 +410,18 @@ export async function createChannel(ctx) {
       !channel.writable && ctx.identity.idVault
         ? await channel.view.get(b4a.from('meta/owner'))
         : null
+    const idVault = ctx.identity.idVault
     const canClaim = Boolean(
-      ctx.identity.idVault &&
-      (ctx.identity.idVault.channelKey === primaryKey ||
-        (ownerRec && b4a.toString(ownerRec.value) === ctx.identity.idVault.ownerPublicKey))
+      idVault &&
+      (idVault.channelKey === primaryKey ||
+        (ownerRec && b4a.toString(ownerRec.value) === idVault.ownerPublicKey))
     )
     if (!channel.writable && !canClaim && op.type !== 'claim' && ctx.identity.isVaultLocked()) {
       throw new Error('Vault is locked')
     }
     const payload =
-      !channel.writable && canClaim && op.type !== 'claim'
-        ? { ...op, claim: ctx.identity.idVault.signClaim(primaryKey, writerHex) }
+      !channel.writable && canClaim && idVault && op.type !== 'claim'
+        ? { ...op, claim: idVault.signClaim(primaryKey, writerHex) }
         : op
     const before = channel.local.length
     await channel.append(b4a.from(JSON.stringify(payload)), { optimistic: !channel.writable })

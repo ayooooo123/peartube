@@ -68,6 +68,21 @@ data class TrackItem(
     val monogramText: String get() = monogram(album.ifBlank { title })
     val isExternalStream: Boolean get() = !externalStreamSource.isNullOrBlank()
 
+    /** Returns the public webpage/stream/magnet link where this track is streamed from, if any. */
+    fun copyableSourceLink(): String? {
+        externalSaveUrl?.trim()?.takeIf { it.isNotEmpty() }?.let { return it }
+        externalVideoId.trim().takeIf { it.isNotEmpty() }?.let { return "https://www.youtube.com/watch?v=$it" }
+        entry.magnetUrl.trim().takeIf { it.isNotEmpty() }?.let { return it }
+        val raw = entry.streamUrl.trim()
+        if (raw.startsWith("http://", ignoreCase = true) || raw.startsWith("https://", ignoreCase = true)) {
+            val host = runCatching { java.net.URI(raw).host?.lowercase(java.util.Locale.ROOT) }.getOrNull().orEmpty()
+            if (host.isNotEmpty() && host !in setOf("127.0.0.1", "localhost", "::1", "[::1]")) {
+                return raw
+            }
+        }
+        return null
+    }
+
     fun toJson(): JSONObject = JSONObject()
         .put("entryKey", entry.key)
         .put("entryId", entry.id)

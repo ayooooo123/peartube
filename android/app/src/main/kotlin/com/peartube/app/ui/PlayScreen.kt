@@ -26,6 +26,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -114,6 +115,8 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.peartube.app.AppModel
 import com.peartube.app.BufferingStallTracker
 import com.peartube.app.ResumeSeekController
+import com.peartube.app.copyableVideoSourceLink
+import com.peartube.app.discoverBufferingStallTracker
 import com.peartube.app.Entry
 import com.peartube.app.Screen
 import com.peartube.app.SkipPrompt
@@ -452,8 +455,12 @@ fun VideoSessionHost(
             liveEntry.sourceKind == "external" -> "Upstream stream timed out waiting to start."
             else -> "Still waiting for peers to send this video."
         }
-        val stallTracker = BufferingStallTracker()
         val extSession = model.activeExternalPlayback.value
+        val stallTracker = if (extSession?.isDiscoverVideo == true) {
+            discoverBufferingStallTracker()
+        } else {
+            BufferingStallTracker()
+        }
         val canAutoMigrateOnStall = playbackId > 0L &&
             liveEntry.sourceKind == "external" &&
             !isBitTorrent &&
@@ -1082,11 +1089,9 @@ fun VideoSessionHost(
                             .windowInsetsPadding(WindowInsets.displayCutout)
                             .padding(horizontal = 24.dp, vertical = 12.dp),
                     ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Text(clockText, color = Color.White, fontSize = 13.sp, modifier = Modifier.weight(1f).padding(start = 4.dp))
+                        val hasActionPills = normalizedChapters.size >= 2 || videoQueue.hasNext || videoQueue.items.size > 1
+                        val stackActionPills = hasActionPills && !landscape && !isTv
+                        val renderActionPills: @Composable () -> Unit = {
                             if (normalizedChapters.size >= 2) {
                                 val chIdx = shownChapterIndex(normalizedChapters, shown)
                                 Text(
@@ -1095,6 +1100,7 @@ fun VideoSessionHost(
                                     fontSize = 12.sp,
                                     fontWeight = FontWeight.SemiBold,
                                     maxLines = 1,
+                                    softWrap = false,
                                     modifier = Modifier
                                         .clip(PillShape)
                                         .background(FloatingDockBg)
@@ -1116,7 +1122,7 @@ fun VideoSessionHost(
                                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                                 ) {
                                     Icon(SkipNextIcon, null, tint = Color.White, modifier = Modifier.size(16.dp))
-                                    Text("Next", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                                    Text("Next", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
                                 }
                             }
                             if (videoQueue.items.size > 1) {
@@ -1155,8 +1161,39 @@ fun VideoSessionHost(
                                         fontSize = 12.sp,
                                         fontWeight = FontWeight.SemiBold,
                                         maxLines = 1,
+                                        softWrap = false,
                                     )
                                 }
+                            }
+                        }
+                        if (stackActionPills) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState())
+                                    .padding(bottom = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                renderActionPills()
+                            }
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(
+                                text = clockText,
+                                color = Color.White,
+                                fontSize = 13.sp,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Clip,
+                                modifier = Modifier.weight(1f).padding(start = 4.dp),
+                            )
+                            if (!stackActionPills) {
+                                renderActionPills()
                             }
                             if (!isTv) {
                                 OverlayButton(
@@ -2264,6 +2301,10 @@ private fun PlayerInfoPanel(
         }
     }
     val subtitleLabel = extLabel ?: entry.episodeLabel
+    val copyText = rememberCopyText()
+    val copyableStreamLink = remember(entry, activeExternal) {
+        copyableVideoSourceLink(entry, activeExternal)
+    }
     val sourceSpec = when {
         entry.sourceKind == "external" -> {
             val sizePart = if (entry.size > 0L) " · ${formatBytes(entry.size)}" else ""
@@ -2337,6 +2378,38 @@ private fun PlayerInfoPanel(
             SpecRow("Audio", audioSpec)
             SpecRow("Subtitles", subSpec)
             SpecRow("Source", sourceSpec)
+            copyableStreamLink?.let { link ->
+                Row(
+                    Modifier.fillMaxWidth().padding(top = 2.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = link,
+                        color = Dim,
+                        fontSize = 11.5.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f).padding(end = 10.dp),
+                    )
+                    Row(
+                        modifier = Modifier
+                            .clip(PillShape)
+                            .background(Color.White.copy(alpha = 0.08f))
+                            .border(0.75.dp, FloatingDockBorder, PillShape)
+                            .clickable {
+                                copyText(link)
+                                model.notice.value = "Stream link copied"
+                            }
+                            .padding(horizontal = 10.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        Icon(CopyIcon, null, tint = Ink, modifier = Modifier.size(13.dp))
+                        Text("Copy link", color = Ink, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                    }
+                }
+            }
         }
         PhoneChapterNav(
             chapters = chapters,

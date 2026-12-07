@@ -112,7 +112,11 @@ export function createDiscoverVideo({
     isFollowed
   })
   const youtubeStoryboard = createYoutubeStoryboardLookup({
-    fetchPlayer: (id) => fetchYoutubeInnerTubePlayer(id, fetchBytes, { apiBase: youtubeApiBase }),
+    fetchPlayer: (id) =>
+      fetchYoutubeInnerTubePlayer(id, fetchBytes, {
+        apiBase: youtubeApiBase,
+        requireStreams: false
+      }),
     videoIdOf: extractYoutubeVideoId,
     registerThumb
   })
@@ -133,18 +137,37 @@ export function createDiscoverVideo({
 
   async function refreshYoutubeVirtualUrls(entry) {
     if (!entry.videoId) return null
-    const fmts =
-      ytDirectFailedAt && typeof ubitInfo === 'function'
-        ? (
-            await ubitInfo(`https://www.youtube.com/watch?v=${entry.videoId}`, {
-              timeoutMs: 25_000
-            })
-          )?.formats || []
-        : (
-            await fetchYoutubeInnerTubePlayer(entry.videoId, fetchBytes, {
-              apiBase: youtubeApiBase
-            })
-          )?.streamingData?.adaptiveFormats || []
+    let fmts = []
+    if (
+      ytDirectFailedAt &&
+      Date.now() - ytDirectFailedAt < 300_000 &&
+      typeof ubitInfo === 'function'
+    ) {
+      fmts =
+        (
+          await ubitInfo(`https://www.youtube.com/watch?v=${entry.videoId}`, {
+            timeoutMs: 25_000
+          }).catch(() => null)
+        )?.formats || []
+    }
+    if (!fmts.length) {
+      const player = await fetchYoutubeInnerTubePlayer(entry.videoId, fetchBytes, {
+        apiBase: youtubeApiBase,
+        forceRefresh: true
+      }).catch(() => null)
+      if (player?._ytUserAgent && entry.headers) {
+        Object.assign(entry.headers, { 'user-agent': player._ytUserAgent })
+      }
+      fmts = player?.streamingData?.adaptiveFormats || []
+    }
+    if (!fmts.length && typeof ubitInfo === 'function') {
+      fmts =
+        (
+          await ubitInfo(`https://www.youtube.com/watch?v=${entry.videoId}`, {
+            timeoutMs: 25_000
+          }).catch(() => null)
+        )?.formats || []
+    }
     const vf = fmts.find((f) => Number(f?.itag ?? f?.id) === entry.videoItag && f?.url)
     const af = pickPreferredAudio(
       fmts.filter((f) => Number(f?.itag ?? f?.id) === entry.audioItag && f?.url)
@@ -310,20 +333,20 @@ export function createDiscoverVideo({
     if (source === 'youtube' || extractYoutubeVideoId(rawUrl)) {
       // Chapter frames come in a separate, later request so the watch reply never waits for them.
       if (payload.storyboardOnly) return { storyboard: await youtubeStoryboard(rawUrl) }
-      const preferUbitYt = !allowPrivateUrls && youtubeApiBase === 'https://www.youtube.com'
-      if (preferUbitYt && typeof ubitInfo === 'function') {
-        // Fall back to InnerTube if ubit fails.
+      if (typeof ubitInfo === 'function' && Date.now() - ytDirectFailedAt < 300_000) {
         const viaUbit = await watchViaUbit(rawUrl, 'youtube', opts).catch(() => null)
         if (viaUbit) return viaUbit
+        ytDirectFailedAt = 0
       }
-      if (typeof ubitInfo === 'function' && Date.now() - ytDirectFailedAt < 1_800_000)
-        return watchViaUbit(rawUrl, 'youtube', opts)
       try {
         return await watchYoutube(rawUrl, opts)
       } catch (err) {
         if (typeof ubitInfo === 'function') {
-          ytDirectFailedAt = Date.now()
-          return watchViaUbit(rawUrl, 'youtube', opts)
+          const viaUbit = await watchViaUbit(rawUrl, 'youtube', opts).catch(() => null)
+          if (viaUbit) {
+            ytDirectFailedAt = Date.now()
+            return viaUbit
+          }
         }
         throw err
       }

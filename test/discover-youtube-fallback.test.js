@@ -199,7 +199,7 @@ test('discover-video prefers InnerTube before ubit and does not poison direct wa
     () => dv.watch({ url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ', source: 'youtube' }),
     /Transient block/
   )
-  assert.equal(ytCalls, 2)
+  assert.equal(ytCalls, 3)
   assert.equal(ubitCalls, 1)
 
   shouldFailYt = false
@@ -216,7 +216,7 @@ test('discover-video prefers InnerTube before ubit and does not poison direct wa
   )
   assert.equal(ok.title, 'Recovered Video')
   assert.equal(ubitCalls, 1)
-  assert.equal(ytCalls, 3)
+  assert.equal(ytCalls, 4)
 })
 
 test('virtual-webm coalesces consecutive contiguous video clusters into one upstream range request', async () => {
@@ -289,4 +289,150 @@ test('virtual-webm coalesces consecutive contiguous video clusters into one upst
   assert.equal(videoRanges.length, 1)
   assert.equal(videoRanges[0][0], vWebm.indexEnd + 1)
   assert.equal(videoRanges[0][1], vWebm.full.byteLength - 1)
+})
+
+test('fetchYoutubeInnerTubePlayer preferSeekable seeds visitor_id, uses VISIONOS, and skips non-seekable cache', async () => {
+  platforms.resetYoutubeInnerTubeStateForTest?.()
+  const calls = []
+  const fetchBytes = async (url, opts) => {
+    const parsed = JSON.parse(opts.body)
+    if (String(url).includes('/youtubei/v1/visitor_id')) {
+      calls.push({ kind: 'visitor_id', client: parsed.context.client.clientName })
+      return {
+        status: 200,
+        headers: {},
+        body: b4a.from(JSON.stringify({ responseContext: { visitorData: 'VIS_SEEDED_1' } }))
+      }
+    }
+    calls.push({
+      kind: 'player',
+      client: parsed.context.client.clientName,
+      visitor: opts.headers['x-goog-visitor-id'] || ''
+    })
+    const clientName = parsed.context.client.clientName
+    return {
+      status: 200,
+      headers: {},
+      body: b4a.from(
+        JSON.stringify({
+          responseContext: { visitorData: 'VIS_SEEDED_1' },
+          playabilityStatus: { status: 'OK' },
+          videoDetails: {
+            videoId: 'seekVid12345',
+            title: `Via ${clientName}`,
+            lengthSeconds: '600'
+          },
+          streamingData: {
+            adaptiveFormats: [
+              { itag: 248, url: `https://cdn.example/${clientName}.webm`, height: 1080 }
+            ]
+          }
+        })
+      )
+    }
+  }
+
+  // First call with default preferSeekable=false populates cache via ANDROID.
+  const std = await platforms.fetchYoutubeInnerTubePlayer('seekVid12345', fetchBytes)
+  assert.equal(std._ytUserAgent, platforms.YT_ANDROID_UA)
+
+  // Clear visitor cache to prove cold seekable path seeds /visitor_id and skips the non-seekable entry.
+  platforms.resetYoutubeInnerTubeStateForTest?.()
+  await platforms.fetchYoutubeInnerTubePlayer('seekVid12345', fetchBytes)
+  const seekable = await platforms.fetchYoutubeInnerTubePlayer('seekVid12345', fetchBytes, {
+    preferSeekable: true
+  })
+  assert.equal(seekable._ytUserAgent, platforms.YT_VISIONOS_UA)
+  assert.equal(seekable.videoDetails?.title, 'Via VISIONOS')
+  assert.ok(
+    calls.some(
+      (c) => c.kind === 'player' && c.client === 'VISIONOS' && c.visitor === 'VIS_SEEDED_1'
+    )
+  )
+})
+
+test('fetchYoutubeInnerTubePlayer failed retry keeps cached visitor and restores first error', async () => {
+  platforms.resetYoutubeInnerTubeStateForTest?.()
+  let visitorSeedCount = 0
+  let mode = 'seed'
+  const seenVisitors = []
+  const fetchBytes = async (url, opts) => {
+    if (String(url).includes('/youtubei/v1/visitor_id')) {
+      visitorSeedCount++
+      return {
+        status: 200,
+        headers: {},
+        body: b4a.from(
+          JSON.stringify({ responseContext: { visitorData: `VIS_FRESH_${visitorSeedCount}` } })
+        )
+      }
+    }
+    const visitor = opts.headers['x-goog-visitor-id'] || ''
+    seenVisitors.push(visitor)
+    if (mode === 'seed') {
+      return {
+        status: 200,
+        headers: {},
+        body: b4a.from(
+          JSON.stringify({
+            responseContext: { visitorData: 'VIS_GOOD_CACHED' },
+            playabilityStatus: { status: 'OK' },
+            videoDetails: { videoId: 'okVid123456', title: 'OK', lengthSeconds: '60' },
+            streamingData: {
+              adaptiveFormats: [{ itag: 248, url: 'https://cdn.example/ok.webm', height: 720 }]
+            }
+          })
+        )
+      }
+    }
+    if (mode === 'fail-both') {
+      const reason =
+        visitorSeedCount === 1 ? 'First cached-visitor failure' : 'Second fresh-visitor failure'
+      return {
+        status: 200,
+        headers: {},
+        body: b4a.from(
+          JSON.stringify({
+            responseContext: { visitorData: 'VIS_SHOULD_NOT_PERSIST' },
+            playabilityStatus: { status: 'LOGIN_REQUIRED', reason }
+          })
+        )
+      }
+    }
+    return {
+      status: 200,
+      headers: {},
+      body: b4a.from(
+        JSON.stringify({
+          responseContext: { visitorData: visitor },
+          playabilityStatus: { status: 'OK' },
+          videoDetails: { videoId: 'checkVid123', title: 'Check', lengthSeconds: '60' },
+          streamingData: {
+            adaptiveFormats: [{ itag: 248, url: 'https://cdn.example/check.webm', height: 720 }]
+          }
+        })
+      )
+    }
+  }
+
+  // 1. Seed a good cached visitor.
+  await platforms.fetchYoutubeInnerTubePlayer('okVid123456', fetchBytes, { preferSeekable: true })
+
+  // 2. Next call fails both cached-visitor ladder and fresh-visitor retry.
+  mode = 'fail-both'
+  seenVisitors.length = 0
+  let caught = null
+  try {
+    await platforms.fetchYoutubeInnerTubePlayer('badVid12345', fetchBytes, { preferSeekable: true })
+  } catch (err) {
+    caught = err
+  }
+  assert.ok(caught, 'expected error when both ladders fail')
+  assert.match(caught.message, /First cached-visitor failure/)
+
+  // 3. Subsequent call must still send the original cached visitor (not the failed retry's visitor).
+  mode = 'check'
+  seenVisitors.length = 0
+  await platforms.fetchYoutubeInnerTubePlayer('checkVid123', fetchBytes, { preferSeekable: true })
+  assert.equal(seenVisitors[0], 'VIS_GOOD_CACHED')
 })

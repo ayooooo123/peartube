@@ -169,7 +169,10 @@ export function createDiscoverYoutube({
         status: 400
       })
     const [playerData, nextMeta] = await Promise.all([
-      fetchYoutubeInnerTubePlayer(videoId, fetchBytes, { apiBase: youtubeApiBase }),
+      fetchYoutubeInnerTubePlayer(videoId, fetchBytes, {
+        apiBase: youtubeApiBase,
+        preferSeekable: true
+      }),
       fetchYoutubeNextMeta(videoId, fetchBytes, registerThumb, { apiBase: youtubeApiBase })
     ])
     const vd = playerData.videoDetails || {}

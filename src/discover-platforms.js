@@ -5,11 +5,27 @@
 import { acquireIdFor, asText, sha256Hex } from './discover-feeds.js'
 import { BROWSER_UA } from './external/http-client.js'
 
+export const YT_VISIONOS_UA =
+  'Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15'
 export const YT_ANDROID_UA = 'com.google.android.youtube/20.10.38 (Linux; U; Android 15) gzip'
 export const YT_IOS_UA =
   'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)'
 const YT_WEB_UA = BROWSER_UA
 const TIMEOUT_MS = 20_000
+const YT_VISIONOS_CLIENT = {
+  nameId: '101',
+  ua: YT_VISIONOS_UA,
+  client: {
+    clientName: 'VISIONOS',
+    clientVersion: '1.02',
+    deviceMake: 'Apple',
+    deviceModel: 'RealityDevice17,1',
+    osName: 'visionOS',
+    osVersion: '26.5.23O471',
+    hl: 'en',
+    gl: 'US'
+  }
+}
 const YT_INNERTUBE_CLIENTS = [
   {
     nameId: '3',
@@ -37,6 +53,7 @@ const YT_INNERTUBE_CLIENTS = [
     }
   }
 ]
+const YT_SEEKABLE_CLIENTS = [YT_VISIONOS_CLIENT, ...YT_INNERTUBE_CLIENTS]
 const YT_VISITOR_TTL_MS = 6 * 60 * 60 * 1000
 const YT_PLAYER_CACHE_TTL_MS = 60_000
 const YT_PLAYER_CACHE_MAX = 16
@@ -110,30 +127,49 @@ function hasPlayableYoutubeUrl(data) {
   return hasDirect(sd.adaptiveFormats) || hasDirect(sd.formats) || Boolean(sd.hlsManifestUrl)
 }
 
-export async function fetchYoutubeInnerTubePlayer(
+async function fetchYoutubeVisitorId(cleanBase, fetchBytes) {
+  const endpoint = `${cleanBase}/youtubei/v1/visitor_id?prettyPrint=false`
+  const payload = JSON.stringify({
+    context: { client: YT_VISIONOS_CLIENT.client }
+  })
+  let res
+  try {
+    res = await fetchBytes(endpoint, {
+      method: 'POST',
+      body: payload,
+      timeoutMs: 10_000,
+      maxBytes: 256 * 1024,
+      headers: {
+        'content-type': 'application/json',
+        'user-agent': YT_VISIONOS_CLIENT.ua,
+        'x-youtube-client-name': YT_VISIONOS_CLIENT.nameId,
+        'x-youtube-client-version': YT_VISIONOS_CLIENT.client.clientVersion
+      }
+    })
+  } catch {
+    return ''
+  }
+  if (!res || res.status < 200 || res.status >= 300) return ''
+  const data = safeJson(res.body)
+  return String(data?.responseContext?.visitorData || '').trim()
+}
+
+async function tryYoutubePlayerLadder({
+  endpoint,
   videoId,
   fetchBytes,
-  { apiBase = 'https://www.youtube.com', forceRefresh = false, requireStreams = true } = {}
-) {
-  const cleanBase = apiBase.replace(/\/+$/, '')
-  const cacheKey = `${cleanBase}|${videoId}`
-  const now = Date.now()
-  if (!forceRefresh) {
-    const cached = ytPlayerCache.get(cacheKey)
-    if (
-      cached &&
-      now - cached.at < YT_PLAYER_CACHE_TTL_MS &&
-      (!requireStreams || hasPlayableYoutubeUrl(cached.data))
-    ) {
-      return cached.data
-    }
-  }
-  const endpoint = `${cleanBase}/youtubei/v1/player?prettyPrint=false`
-  const visitorData =
-    cachedYtVisitorData && now - cachedYtVisitorAt < YT_VISITOR_TTL_MS ? cachedYtVisitorData : ''
+  clients,
+  initialVisitor,
+  requireStreams
+}) {
+  // Keep visitor updates in memory until a client succeeds so a failed attempt
+  // or failed retry never overwrites the cached visitor.
+  let activeVisitor = initialVisitor
   let lastErr = null
-  for (const profile of YT_INNERTUBE_CLIENTS) {
-    const client = visitorData ? { ...profile.client, visitorData } : profile.client
+  for (const profile of clients) {
+    const client = activeVisitor
+      ? { ...profile.client, visitorData: activeVisitor }
+      : profile.client
     const payload = JSON.stringify({
       videoId,
       contentCheckOk: true,
@@ -145,7 +181,7 @@ export async function fetchYoutubeInnerTubePlayer(
       'user-agent': profile.ua,
       'x-youtube-client-name': profile.nameId,
       'x-youtube-client-version': profile.client.clientVersion,
-      ...(visitorData ? { 'x-goog-visitor-id': visitorData } : {})
+      ...(activeVisitor ? { 'x-goog-visitor-id': activeVisitor } : {})
     }
     let res
     try {
@@ -170,10 +206,7 @@ export async function fetchYoutubeInnerTubePlayer(
       continue
     }
     const nextVisitor = String(data?.responseContext?.visitorData || '').trim()
-    if (nextVisitor) {
-      cachedYtVisitorData = nextVisitor
-      cachedYtVisitorAt = Date.now()
-    }
+    if (nextVisitor) activeVisitor = nextVisitor
     const pStatus = data?.playabilityStatus?.status
     if (pStatus && pStatus !== 'OK') {
       const reason = String(data?.playabilityStatus?.reason || pStatus).slice(0, 180)
@@ -187,16 +220,92 @@ export async function fetchYoutubeInnerTubePlayer(
       )
       continue
     }
-    const result = { ...data, _ytUserAgent: profile.ua }
-    if (hasPlayableYoutubeUrl(data)) {
-      ytPlayerCache.set(cacheKey, { at: Date.now(), data: result })
-      while (ytPlayerCache.size > YT_PLAYER_CACHE_MAX) {
-        ytPlayerCache.delete(ytPlayerCache.keys().next().value)
-      }
+    return {
+      ok: true,
+      result: { ...data, _ytUserAgent: profile.ua },
+      visitor: activeVisitor
     }
-    return result
   }
-  throw lastErr || Object.assign(new Error('YouTube player unavailable'), { status: 502 })
+  return {
+    ok: false,
+    err: lastErr || Object.assign(new Error('YouTube player unavailable'), { status: 502 })
+  }
+}
+
+export async function fetchYoutubeInnerTubePlayer(
+  videoId,
+  fetchBytes,
+  {
+    apiBase = 'https://www.youtube.com',
+    forceRefresh = false,
+    requireStreams = true,
+    preferSeekable = false
+  } = {}
+) {
+  const cleanBase = apiBase.replace(/\/+$/, '')
+  const cacheKey = `${cleanBase}|${videoId}`
+  const now = Date.now()
+  if (!forceRefresh) {
+    const cached = ytPlayerCache.get(cacheKey)
+    if (
+      cached &&
+      now - cached.at < YT_PLAYER_CACHE_TTL_MS &&
+      (!requireStreams || hasPlayableYoutubeUrl(cached.data)) &&
+      (!preferSeekable || cached.seekable)
+    ) {
+      return cached.data
+    }
+  }
+  const endpoint = `${cleanBase}/youtubei/v1/player?prettyPrint=false`
+  const clients = preferSeekable ? YT_SEEKABLE_CLIENTS : YT_INNERTUBE_CLIENTS
+  const savedVisitor =
+    cachedYtVisitorData && now - cachedYtVisitorAt < YT_VISITOR_TTL_MS ? cachedYtVisitorData : ''
+  const initialVisitor =
+    preferSeekable && !savedVisitor
+      ? await fetchYoutubeVisitorId(cleanBase, fetchBytes)
+      : savedVisitor
+
+  let outcome = await tryYoutubePlayerLadder({
+    endpoint,
+    videoId,
+    fetchBytes,
+    clients,
+    initialVisitor,
+    requireStreams
+  })
+  if (!outcome.ok && preferSeekable && savedVisitor) {
+    // Hold the fresh visitor in memory only; persist it only if the retry succeeds,
+    // otherwise keep the cached visitor and restore the first error.
+    const freshVisitor = await fetchYoutubeVisitorId(cleanBase, fetchBytes)
+    if (freshVisitor) {
+      const retry = await tryYoutubePlayerLadder({
+        endpoint,
+        videoId,
+        fetchBytes,
+        clients,
+        initialVisitor: freshVisitor,
+        requireStreams
+      })
+      if (retry.ok) outcome = retry
+    }
+  }
+  if (!outcome.ok) throw outcome.err
+
+  if (outcome.visitor) {
+    cachedYtVisitorData = outcome.visitor
+    cachedYtVisitorAt = Date.now()
+  }
+  if (hasPlayableYoutubeUrl(outcome.result)) {
+    ytPlayerCache.set(cacheKey, {
+      at: Date.now(),
+      data: outcome.result,
+      seekable: preferSeekable
+    })
+    while (ytPlayerCache.size > YT_PLAYER_CACHE_MAX) {
+      ytPlayerCache.delete(ytPlayerCache.keys().next().value)
+    }
+  }
+  return outcome.result
 }
 
 function textRuns(node) {

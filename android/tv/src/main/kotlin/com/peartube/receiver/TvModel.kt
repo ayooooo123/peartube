@@ -48,6 +48,7 @@ import com.peartube.app.StreamRecoveryAction
 import com.peartube.app.TrackRow
 import com.peartube.app.VaultStatus
 import com.peartube.app.VideoChapter
+import com.peartube.app.VideoStoryboard
 import com.peartube.app.VideoQualityOption
 import com.peartube.app.WatchProgress
 import com.peartube.app.classifyPlaybackError
@@ -76,6 +77,8 @@ import com.peartube.app.saveExternalStream
 import com.peartube.app.searchExternalStreams
 import com.peartube.app.testExternalTarget
 import com.peartube.app.updateExternalConfig
+import com.peartube.shared.SealedFurthest
+import com.peartube.shared.SealedFurthestStore
 import com.peartube.shared.SimilarTitlesLogic
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -205,6 +208,7 @@ data class ActiveExternalPlayback(
     val discoverSource: String = "",
     val discoverCreatorName: String = "",
     val discoverChapters: List<VideoChapter> = emptyList(),
+    val discoverStoryboard: VideoStoryboard? = null,
     val imdbId: String = "",
     val mediaType: String = "movie",
     val season: Int? = null,
@@ -717,6 +721,31 @@ object TvStateLogic {
     private val queueItemCounter = AtomicLong(1L)
 
     fun nextPlaybackSessionId(): Long = playbackSessionCounter.getAndIncrement()
+
+    /** What Back does in the player, first match wins. A pending chapter-snap scrub cancels before anything else. */
+    enum class PlayerBack { CancelScrub, CancelUpNext, CloseSheet, DismissSkip, HideHud, Stop }
+
+    fun playerBackAction(
+        scrubPending: Boolean,
+        upNextCountdown: Boolean,
+        sheetOpen: Boolean,
+        skipPromptWithHudHidden: Boolean,
+        hudVisibleWhilePlaying: Boolean,
+    ): PlayerBack = when {
+        scrubPending -> PlayerBack.CancelScrub
+        upNextCountdown -> PlayerBack.CancelUpNext
+        sheetOpen -> PlayerBack.CloseSheet
+        skipPromptWithHudHidden -> PlayerBack.DismissSkip
+        hudVisibleWhilePlaying -> PlayerBack.HideHud
+        else -> PlayerBack.Stop
+    }
+
+    /**
+     * The chapter furthest-position key: `ext:<url>` for a Discover title (stable across quality switches,
+     * which change the synthetic entry key), else the library entry key.
+     */
+    fun chapterFurthestKey(entryKey: String?, discoverUrl: String?): String? =
+        discoverUrl?.takeIf { it.isNotBlank() }?.let { "ext:$it" } ?: entryKey?.takeIf { it.isNotBlank() }
 
     fun nextQueueItemId(): String = "vq-${queueItemCounter.getAndIncrement()}"
 
@@ -1323,7 +1352,7 @@ object TvStateLogic {
         for ((key, remoteProg) in remote) {
             val localProg = merged[key]
             if (localProg == null || remoteProg.updatedAt > localProg.updatedAt) {
-                merged[key] = remoteProg
+                merged[key] = remoteProg.copy(furthestMs = maxOf(remoteProg.furthestMs, localProg?.furthestMs ?: 0L))
                 changed = true
             }
         }
@@ -2136,6 +2165,7 @@ class TvModel(
     companion object {
         private val EPISODE_CODE_RE = Regex("""s(\d{1,2})e(\d{1,3})""", RegexOption.IGNORE_CASE)
         private val WHITESPACE_RE = Regex("\\s+")
+        private const val CHAPTER_FURTHEST_MAX = 500
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -2165,6 +2195,25 @@ class TvModel(
 
     private val _watchHistory = MutableStateFlow(loadLocalWatchHistory())
     val watchHistory: StateFlow<Map<String, WatchProgress>> = _watchHistory.asStateFlow()
+
+    /**
+     * The furthest position reached per title (library entry key, or `ext:<url>` for Discover), for
+     * chapter watched marks. Device-local: it never enters account sync, and it follows the watch-history
+     * file rules (no plaintext file once a vault is configured; cleared with watch history).
+     */
+    private val chapterFurthestFile = File(castDir, "chapter-furthest.json")
+    private val _chapterFurthest = MutableStateFlow(loadChapterFurthest())
+    val chapterFurthest: StateFlow<Map<String, Long>> = _chapterFurthest.asStateFlow()
+    @Volatile private var chapterFurthestDirty = false
+
+    /**
+     * With a vault the map lives sealed on this device ([SealedFurthest]). Its disk work runs on [diskIo] in order;
+     * [sealedFurthestLoaded] is true only between the post-unlock load and the next lock.
+     */
+    private val sealedFurthestFile = File(castDir, SealedFurthest.FILE_NAME)
+    private val sealedFurthest = SealedFurthestStore(CHAPTER_FURTHEST_MAX, write = ::writeSealedFurthest)
+    @Volatile private var sealedFurthestLoaded = false
+    private var sealedFurthestLoad: Job? = null
 
     private val _recentlyWatched = MutableStateFlow(loadRecentlyWatched())
     val recentlyWatched: StateFlow<List<TvRecentWatchItem>> = _recentlyWatched.asStateFlow()
@@ -2416,6 +2465,7 @@ class TvModel(
     init {
         TvImageCache.init(appContext)
         updateLocalMetaConfig()
+        scope.launch { _vaultStatus.collect(::followVaultForChapterFurthest) }
 
         scope.launch {
             worker.info.collect { recInfo ->
@@ -2559,6 +2609,16 @@ class TvModel(
         _musicState.value = musicState
         _externalSearchState.value = externalSearchState
     }
+
+    internal fun setVaultStatusForTest(status: VaultStatus) {
+        _vaultStatus.value = status
+    }
+
+    internal fun drainChapterFurthestIoForTest() {
+        kotlinx.coroutines.runBlocking(diskIo) {}
+    }
+
+    internal fun chapterFurthestStoreForTest(): SealedFurthestStore = sealedFurthest
 
     fun setLibraryFilter(filter: TvLibraryFilter) {
         _libraryFilter.value = filter
@@ -3432,6 +3492,7 @@ class TvModel(
             discoverSource = sourceTag,
             discoverCreatorName = watch.creator.displayName,
             discoverChapters = watch.chapters,
+            discoverStoryboard = watch.storyboard,
         )
         _navState.value = TvStateLogic.dismissOverlay(_navState.value)
         recordRecentWatch(
@@ -3463,6 +3524,21 @@ class TvModel(
         )
         clearActivePlaybackSegments()
         syncStreamingFlag()
+        if (watch.wantsStoryboardFollowUp) fetchStoryboardLater(watch.webpageUrl)
+    }
+
+    /** Asks the relay for chapter frames after playback has started, then adds them to the live session. */
+    private fun fetchStoryboardLater(url: String) {
+        scope.launch(Dispatchers.IO) {
+            val sb = loopbackApi.discoverStoryboard(url).getOrNull() ?: return@launch
+            withContext(Dispatchers.Main) {
+                val cur = _activePlayback.value
+                val ext = cur?.external
+                if (ext != null && ext.discoverUrl == url && ext.discoverStoryboard == null) {
+                    _activePlayback.value = cur.copy(external = ext.copy(discoverStoryboard = sb))
+                }
+            }
+        }
     }
 
     fun saveExternalVideo(url: String, title: String, audioOnly: Boolean = false) {
@@ -5653,6 +5729,12 @@ class TvModel(
     fun clearRecentWatchHistory() {
         _recentlyWatched.value = emptyList()
         saveRecentlyWatched(emptyList())
+        _chapterFurthest.value = emptyMap()
+        sealedFurthest.clear()
+        scope.launch(diskIo) {
+            runCatching { chapterFurthestFile.delete() }
+            runCatching { sealedFurthestFile.delete() }
+        }
         _notice.value = "Watch history cleared"
     }
 
@@ -5805,12 +5887,13 @@ class TvModel(
     fun recordWatchProgress(entry: Entry, positionMs: Long, durationMs: Long) {
         if (entry.key.isBlank() || entry.sourceKind == "external") return
         val now = System.currentTimeMillis()
-        val prog = WatchProgress(
+        val prog = WatchProgress.next(
+            _watchHistory.value[entry.key],
             entryKey = entry.key,
             id = entry.id,
             positionMs = positionMs.coerceAtLeast(0L),
             durationMs = durationMs.coerceAtLeast(0L),
-            updatedAt = now,
+            now = now,
         )
         val next = _watchHistory.value.toMutableMap().apply { put(entry.key, prog) }
         _watchHistory.value = next
@@ -5822,7 +5905,7 @@ class TvModel(
                 runCatching {
                     worker.accountPut(
                         "watch:${entry.key}",
-                        prog.json().put("key", entry.key),
+                        prog.accountJson().put("key", entry.key),
                     )
                 }
             }
@@ -6816,7 +6899,7 @@ class TvModel(
             }
             for ((key, prog) in localWatch) {
                 runCatching {
-                    worker.accountPut("watch:$key", prog.json().put("key", key))
+                    worker.accountPut("watch:$key", prog.accountJson().put("key", key))
                 }
             }
         }
@@ -6969,6 +7052,8 @@ class TvModel(
         sessionVaultKey = null
         sessionVaultPassphrase = null
         scope.launch {
+            // The pending watched marks reach the sealed file before the vault locks.
+            if (_vaultStatus.value.configured) withContext(diskIo) { sealedFurthest.flush() }
             runCatching { worker.vaultLock() }.onSuccess {
                 _vaultStatus.value = it
                 _notice.value = "Vault locked"
@@ -7173,4 +7258,97 @@ class TvModel(
             }
         }
     }
+
+    /** Raises the furthest position for [key]; called on every player tick, apart from the timed resume writes. */
+    fun recordChapterFurthest(key: String, positionMs: Long) {
+        val vault = _vaultStatus.value
+        if (vault.locked || key.isBlank() || positionMs <= (_chapterFurthest.value[key] ?: 0L)) return
+        val next = LinkedHashMap(_chapterFurthest.value).apply {
+            remove(key)
+            put(key, positionMs)
+            while (size > CHAPTER_FURTHEST_MAX) remove(keys.first())
+        }
+        _chapterFurthest.value = next
+        if (vault.configured) sealedFurthest.raise(key, positionMs) else chapterFurthestDirty = true
+    }
+
+    /**
+     * Writes the furthest positions to disk: a plain file without a vault (like watch history), and the sealed file
+     * while a vault is unlocked. A failed write stays pending for the next call.
+     */
+    fun persistChapterFurthest() {
+        val vault = _vaultStatus.value
+        if (vault.configured) {
+            if (!vault.locked) scope.launch(diskIo) { sealedFurthest.flush() }
+            return
+        }
+        if (!chapterFurthestDirty) return
+        chapterFurthestDirty = false
+        val snapshot = _chapterFurthest.value
+        scope.launch(diskIo) {
+            val ok = runCatching {
+                castDir.mkdirs()
+                val out = JSONObject()
+                for ((k, v) in snapshot) out.put(k, v)
+                val tmp = File(castDir, "chapter-furthest.json.tmp")
+                tmp.writeText(out.toString())
+                if (!tmp.renameTo(chapterFurthestFile)) {
+                    chapterFurthestFile.writeText(out.toString())
+                    tmp.delete()
+                }
+            }.isSuccess
+            if (!ok) chapterFurthestDirty = true
+        }
+    }
+
+    /**
+     * Lock writes what is pending, then drops the map from memory. Unlock loads the sealed file, folds in any
+     * plaintext file, and seals the result; the plaintext file goes only after that write succeeds, so a failure
+     * keeps it for the next unlock.
+     */
+    private fun followVaultForChapterFurthest(vault: VaultStatus) {
+        if (!vault.configured) return
+        if (vault.locked) {
+            sealedFurthestLoad?.cancel()
+            sealedFurthestLoad = null
+            sealedFurthestLoaded = false
+            scope.launch(diskIo) { sealedFurthest.lock() }
+            _chapterFurthest.value = emptyMap()
+            return
+        }
+        if (sealedFurthestLoaded || sealedFurthestLoad?.isActive == true) return
+        sealedFurthestLoad = scope.launch {
+            val inMemory = _chapterFurthest.value
+            val loaded = withContext(diskIo) {
+                sealedFurthest.load(readSealedFurthest())
+                for ((k, ms) in SealedFurthest.merge(loadChapterFurthest(), inMemory)) sealedFurthest.raise(k, ms)
+                if (sealedFurthest.flush()) runCatching { chapterFurthestFile.delete() }
+                sealedFurthest.current()
+            }
+            if (_vaultStatus.value.locked || loaded == null) return@launch
+            val merged = LinkedHashMap(SealedFurthest.merge(loaded, _chapterFurthest.value))
+            while (merged.size > CHAPTER_FURTHEST_MAX) merged.remove(merged.keys.first())
+            _chapterFurthest.value = merged
+            sealedFurthestLoaded = true
+        }
+    }
+
+    private fun readSealedFurthest(): Map<String, Long> = runCatching {
+        if (!sealedFurthestFile.isFile) return@runCatching emptyMap()
+        SealedFurthest.open(sealedFurthestFile.readBytes(), SealedFurthest.keystoreKey()) ?: emptyMap()
+    }.getOrDefault(emptyMap())
+
+    /** True once [map] is sealed on disk (written to a temporary file, then renamed over the old one). */
+    private fun writeSealedFurthest(map: Map<String, Long>): Boolean = runCatching {
+        castDir.mkdirs()
+        val tmp = File(castDir, SealedFurthest.FILE_NAME + ".tmp")
+        tmp.writeBytes(SealedFurthest.seal(map, SealedFurthest.keystoreKey()))
+        check(tmp.renameTo(sealedFurthestFile)) { "rename failed" }
+    }.isSuccess
+
+    private fun loadChapterFurthest(): Map<String, Long> = runCatching {
+        if (!chapterFurthestFile.isFile) return@runCatching emptyMap()
+        val obj = JSONObject(chapterFurthestFile.readText())
+        buildMap { obj.keys().forEach { k -> obj.optLong(k).takeIf { it > 0L }?.let { put(k, it) } } }
+    }.getOrDefault(emptyMap())
 }

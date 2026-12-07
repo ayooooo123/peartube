@@ -2006,6 +2006,18 @@ class LoopbackApi(private val baseUrlProvider: () -> String?) {
         ).mapCatching { DiscoverWatchResult.from(it) }
     }
 
+    /**
+     * Chapter frames for a YouTube title, fetched after the watch reply so the player never waits for them.
+     * The relay answers `{storyboard: null}` while a privacy mode blocks clearnet metadata.
+     */
+    suspend fun discoverStoryboard(url: String): Result<VideoStoryboard?> =
+        requestJson(
+            method = "POST",
+            path = "/v1/discover/watch",
+            body = JSONObject().put("url", url.trim()).put("storyboardOnly", true),
+            readTimeoutMs = 20_000,
+        ).mapCatching { VideoStoryboard.from(it.optJSONObject("storyboard")) }
+
     suspend fun discoverChannel(
         url: String = "",
         source: String = "",

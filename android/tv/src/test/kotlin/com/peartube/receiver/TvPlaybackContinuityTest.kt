@@ -266,4 +266,38 @@ class TvPlaybackContinuityTest {
         )
         assertNull(TvStateLogic.fallbackNextEpisodeItem(castPlay))
     }
+
+    @Test
+    fun backCancelsAPendingChapterScrubBeforeTheHudOrPlaybackReactsToIt() {
+        assertEquals(
+            "playing with the HUD up: Back only cancels the scrub",
+            TvStateLogic.PlayerBack.CancelScrub,
+            TvStateLogic.playerBackAction(scrubPending = true, upNextCountdown = false, sheetOpen = false, skipPromptWithHudHidden = false, hudVisibleWhilePlaying = true),
+        )
+        assertEquals(
+            "paused: Back cancels the scrub, it does not stop playback",
+            TvStateLogic.PlayerBack.CancelScrub,
+            TvStateLogic.playerBackAction(scrubPending = true, upNextCountdown = false, sheetOpen = false, skipPromptWithHudHidden = false, hudVisibleWhilePlaying = false),
+        )
+        assertEquals(
+            TvStateLogic.PlayerBack.HideHud,
+            TvStateLogic.playerBackAction(scrubPending = false, upNextCountdown = false, sheetOpen = false, skipPromptWithHudHidden = false, hudVisibleWhilePlaying = true),
+        )
+        assertEquals(
+            TvStateLogic.PlayerBack.Stop,
+            TvStateLogic.playerBackAction(scrubPending = false, upNextCountdown = false, sheetOpen = false, skipPromptWithHudHidden = false, hudVisibleWhilePlaying = false),
+        )
+    }
+
+    @Test
+    fun discoverTitlesGetAFurthestPositionKeyToo() {
+        assertEquals("lib:1", TvStateLogic.chapterFurthestKey("lib:1", ""))
+        assertEquals("ext:https://youtube.com/watch?v=a", TvStateLogic.chapterFurthestKey(null, "https://youtube.com/watch?v=a"))
+        assertEquals(
+            "a quality switch changes the synthetic entry key, not the Discover key",
+            "ext:https://youtube.com/watch?v=a",
+            TvStateLogic.chapterFurthestKey("discover-watch:a:720p", "https://youtube.com/watch?v=a"),
+        )
+        assertNull(TvStateLogic.chapterFurthestKey(null, ""))
+    }
 }

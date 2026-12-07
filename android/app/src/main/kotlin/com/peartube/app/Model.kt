@@ -1314,13 +1314,33 @@ data class WatchProgress(
     val positionMs: Long,
     val durationMs: Long,
     val updatedAt: Long,
+    /** The furthest position ever reached. Chapter watched marks read it; resume never does. */
+    val furthestMs: Long = positionMs,
 ) {
     val partial: Boolean get() = positionMs > 0 && (durationMs <= 0 || positionMs < durationMs - 10_000)
-    fun json() = JSONObject().put("entryKey", entryKey).put("id", id)
+    /** The local record. [furthestMs] stays on the device: account payloads use [accountJson]. */
+    fun json(): JSONObject = accountJson().put("furthestMs", furthestMs)
+    /** The account sync payload: the resume point only, never the furthest position. */
+    fun accountJson(): JSONObject = JSONObject().put("entryKey", entryKey).put("id", id)
         .put("positionMs", positionMs).put("durationMs", durationMs).put("updatedAt", updatedAt)
     companion object {
-        fun from(json: JSONObject) = WatchProgress(json.getString("entryKey"), json.getString("id"),
-            json.optLong("positionMs"), json.optLong("durationMs"), json.optLong("updatedAt"))
+        fun from(json: JSONObject): WatchProgress {
+            val positionMs = json.optLong("positionMs")
+            return WatchProgress(json.getString("entryKey"), json.getString("id"),
+                positionMs, json.optLong("durationMs"), json.optLong("updatedAt"),
+                maxOf(positionMs, json.optLong("furthestMs")))
+        }
+
+        /** The next record for [entryKey]: the resume point moves freely, the furthest position only rises. */
+        fun next(prev: WatchProgress?, entryKey: String, id: String, positionMs: Long, durationMs: Long, now: Long) =
+            WatchProgress(entryKey, id, positionMs, durationMs, now, maxOf(prev?.furthestMs ?: 0L, positionMs))
+
+        /** Raises each record's furthest position from [furthest] (the sealed device-local copy); resume points stay. */
+        fun withFurthest(history: Map<String, WatchProgress>, furthest: Map<String, Long>): Map<String, WatchProgress> =
+            history.mapValues { (k, p) ->
+                val f = furthest[k] ?: 0L
+                if (f > p.furthestMs) p.copy(furthestMs = f) else p
+            }
     }
 }
 
@@ -1479,6 +1499,40 @@ data class VideoChapter(
     }
 }
 
+/**
+ * Sprite sheets of small frames at a fixed interval (YouTube storyboards). [sheets] are loopback
+ * `/v1/discover/thumb/:token` paths, so the frames take the same private route as Discover thumbnails.
+ */
+data class VideoStoryboard(
+    val width: Int,
+    val height: Int,
+    val cols: Int,
+    val rows: Int,
+    val count: Int,
+    val intervalMs: Long,
+    val sheets: List<String>,
+) {
+    companion object {
+        fun from(json: JSONObject?): VideoStoryboard? {
+            if (json == null) return null
+            val sheetsArr = json.optJSONArray("sheets") ?: return null
+            val sheets = (0 until sheetsArr.length()).map { sheetsArr.optString(it).trim() }
+            val sb = VideoStoryboard(
+                width = json.optInt("width"),
+                height = json.optInt("height"),
+                cols = json.optInt("cols"),
+                rows = json.optInt("rows"),
+                count = json.optInt("count"),
+                intervalMs = json.optLong("intervalMs"),
+                sheets = sheets,
+            )
+            val valid = sb.width > 0 && sb.height > 0 && sb.cols > 0 && sb.rows > 0 && sb.count > 0 &&
+                sb.intervalMs > 0 && sheets.isNotEmpty() && sheets.none { it.isEmpty() }
+            return sb.takeIf { valid }
+        }
+    }
+}
+
 data class VideoSubtitleTrack(
     val lang: String,
     val name: String = "",
@@ -1554,7 +1608,12 @@ data class DiscoverWatchResult(
     val chapters: List<VideoChapter> = emptyList(),
     val subtitles: List<VideoSubtitleTrack> = emptyList(),
     val related: List<DiscoverItem> = emptyList(),
+    val storyboard: VideoStoryboard? = null,
 ) {
+    /** A YouTube reply without frames: the player asks for them in the background after playback starts. */
+    val wantsStoryboardFollowUp: Boolean
+        get() = storyboard == null && webpageUrl.isNotBlank() && source.trim().equals("youtube", ignoreCase = true)
+
     companion object {
         fun from(json: JSONObject): DiscoverWatchResult {
             val qualitiesArr = json.optJSONArray("qualities")
@@ -1609,6 +1668,7 @@ data class DiscoverWatchResult(
                 chapters = chapters,
                 subtitles = subtitles,
                 related = related,
+                storyboard = VideoStoryboard.from(json.optJSONObject("storyboard")),
             )
         }
     }

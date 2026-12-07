@@ -168,7 +168,7 @@ private val DISCOVER_SOURCE_FILTERS = listOf(
     "peertube" to "PeerTube",
 )
 
-private object LoopbackThumbCache {
+internal object LoopbackThumbCache {
     private val cache = object : LruCache<String, ImageBitmap>(192) {}
 
     fun get(url: String): ImageBitmap? = synchronized(cache) { cache.get(url) }
@@ -178,7 +178,7 @@ private object LoopbackThumbCache {
     }
 }
 
-private suspend fun fetchLoopbackBitmap(url: String): ImageBitmap? = withContext(Dispatchers.IO) {
+internal suspend fun fetchLoopbackBitmap(url: String): ImageBitmap? = withContext(Dispatchers.IO) {
     LoopbackThumbCache.get(url)?.let { return@withContext it }
     val ipcArtReq = parseIpcArtUrl(url)
     val bridge = if (ipcArtReq != null) ActiveEngineBridge.current()?.takeIf { it.isBinaryRpc } else null

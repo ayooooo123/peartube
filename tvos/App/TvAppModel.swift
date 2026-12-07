@@ -216,6 +216,8 @@ final class TvAppModel: ObservableObject {
 
     // Extensive Persistent Watch History (200 items)
     @Published private(set) var recentlyWatched: [TvRecentWatchItem] = []
+    /// Furthest positions by recent-watch id. Chapter watched marks read them; resume never does.
+    @Published private(set) var furthestPositions: [String: TvFurthestPosition] = [:]
 
     let catalogSessionSeed: UInt64 = UInt64.random(in: 1...UInt64.max)
 
@@ -248,6 +250,7 @@ final class TvAppModel: ObservableObject {
 
         self.relayUrl = UserDefaults.standard.string(forKey: "peartube.tv.relayUrl") ?? ""
         self.recentlyWatched = loadRecentlyWatched()
+        self.furthestPositions = loadFurthestPositions()
         self.searchHistory = loadSearchHistory()
 
         relayDiscovery.start()
@@ -1538,6 +1541,16 @@ final class TvAppModel: ObservableObject {
     }
 
     func updatePlaybackProgress(session: TvPlaybackSession, positionMs: Int64, durationMs: Int64) {
+        let furthest = TvChapterNav.recordFurthest(
+            furthestPositions,
+            key: session.recentWatchId,
+            positionMs: positionMs,
+            now: Int64(Date().timeIntervalSince1970 * 1000.0)
+        )
+        if furthest != furthestPositions {
+            furthestPositions = furthest
+            saveFurthestPositions(furthest)
+        }
         recordRecentWatch(
             TvRecentWatchItem(
                 id: session.recentWatchId,
@@ -1632,6 +1645,8 @@ final class TvAppModel: ObservableObject {
     func clearRecentWatchHistory() {
         recentlyWatched = []
         saveRecentlyWatched([])
+        furthestPositions = [:]
+        saveFurthestPositions([:])
         showToast("Watch history cleared")
     }
 
@@ -1696,6 +1711,18 @@ final class TvAppModel: ObservableObject {
     private func saveRecentlyWatched(_ items: [TvRecentWatchItem]) {
         guard let data = TvRecentWatchLogic.encodeJSON(items) else { return }
         try? data.write(to: recentWatchFile, options: .atomic)
+    }
+
+    private var furthestPositionsFile: URL { storageDir.appendingPathComponent("furthest-positions.json") }
+
+    private func loadFurthestPositions() -> [String: TvFurthestPosition] {
+        guard let data = try? Data(contentsOf: furthestPositionsFile) else { return [:] }
+        return (try? JSONDecoder().decode([String: TvFurthestPosition].self, from: data)) ?? [:]
+    }
+
+    private func saveFurthestPositions(_ store: [String: TvFurthestPosition]) {
+        guard let data = try? JSONEncoder().encode(store) else { return }
+        try? data.write(to: furthestPositionsFile, options: .atomic)
     }
 
     private func loadSearchHistory() -> [TvSearchHistoryEntry] {

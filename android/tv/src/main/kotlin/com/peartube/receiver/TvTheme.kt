@@ -83,9 +83,10 @@ import kotlinx.coroutines.launch
 
 // BEGIN GENERATED TOKENS — do not edit by hand; run `node scripts/gen-tokens.mjs`
 val TvBg = Color(0xFF06070A)
-val TvSurface = Color(0xFF0E1017)
-val TvCard = Color(0xFF0E1017)
-val TvCardElevated = Color(0xFF161923)
+val TvSurface = Color(0xFF11141C)
+// Cards sit on TvBg, so TvCard takes the raised tone and stays distinct from TvSurface.
+val TvCard = Color(0xFF1C2030)
+val TvCardElevated = Color(0xFF1C2030)
 val TvLine = Color(0xFF222634)
 val TvInk = Color(0xFFF4F5F7)
 val TvDim = Color(0xFF959CB0)
@@ -98,6 +99,14 @@ val TvBrandOn = Color(0xFF0B0C10)
 val TvAccent = Color(0xFF45D08A)
 val TvWarn = Color(0xFFE8B45C)
 val TvDanger = Color(0xFFFF7D7D)
+val TvDivider = Color(0x80222634) // rgba(34,38,52,.5)
+val TvFieldEdge = Color(0xFF666C80)
+val TvArtEdge = Color(0x2E8C91A0) // rgba(140,145,160,.18)
+val TvFloatEdge = Color(0x1FFFFFFF) // rgba(255,255,255,.12)
+val TvOverVideoEdge = Color(0x33FFFFFF) // rgba(255,255,255,.20)
+val TvStrokeHairline = 1.dp
+val TvStrokeFocus = 2.dp
+val TvStrokeTvFocus = 4.dp
 val TvSourceYoutube = Color(0xFFE05252)
 val TvSourceSoundCloud = Color(0xFFFF7A33)
 val TvSourceRumble = Color(0xFF7FD14B)

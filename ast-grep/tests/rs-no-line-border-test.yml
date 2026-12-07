@@ -1,0 +1,19 @@
+id: rs-no-line-border
+valid:
+  - |
+    fn card() -> Div { div().bg(rgb(CARD_ELEVATED)).border_1().border_color(if focused { rgb(RING) } else { transparent_black() }) }
+  - |
+    fn field() -> Div { div().border_1().border_color(rgb(FIELD_EDGE)) }
+  - |
+    fn row() -> Div { div().bg(rgb(LINE)).border_color(rgb(BRAND)) }
+invalid:
+  - |
+    fn card() -> Div { div().bg(rgb(CARD)).border_1().border_color(rgb(LINE)) }
+  - |
+    fn pill() -> Div { div().border_1().border_color(GLASS_BORDER) }
+  - |
+    fn row() -> Div { div().border_b_1().border_color(crate::theme::HAIRLINE_SUBTLE) }
+  - |
+    fn chip() -> Div { div().border_1().border_color(hsla(0., 0., 1., 0.10)) }
+  - |
+    fn tile(focused: bool) -> Div { div().border_2().border_color(if focused { rgb(RING) } else { rgb(LINE) }) }

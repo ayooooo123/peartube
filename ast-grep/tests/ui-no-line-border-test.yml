@@ -1,0 +1,17 @@
+id: ui-no-line-border
+valid:
+  - |
+    export const page = `.card { border: 0; background: var(--raised); } input { border: 1px solid var(--field-edge); }`
+  - |
+    export const page = `.row-item { border-bottom: 1px solid var(--divider); } dialog.menu { border: 1px solid var(--float-edge); }`
+  - |
+    export const page = `:root { --line:#222634; --float-edge:rgba(255,255,255,.12); --border-soft: var(--line); } .sep { background: var(--line); }`
+invalid:
+  - |
+    export const page = `.card { border: 1px solid var(--line); border-radius: var(--r-card); }`
+  - |
+    export const page = `.tile { outline: 1px solid var(--hairline); }`
+  - |
+    export const page = `.btn:hover { border-color: rgba(255,255,255,.22); }`
+  - |
+    export const page = `.p2p-panel { padding: 8px; border-top: 1px solid rgba(255, 255, 255, 0.08); }`

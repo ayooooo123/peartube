@@ -24,10 +24,11 @@ export const page = `<!doctype html>
 <style>
   /* design/tokens.json (LUMEN Cinema v2), kept inline because the relay ships without a build step
      and checked in CI by npm run tokens:check. */
-  :root { color-scheme: dark; --bg:#06070a; --surface:#0e1017; --raised:#161923; --line:#222634; --text:#f4f5f7; --dim:#959cb0;
+  :root { color-scheme: dark; --bg:#06070a; --surface:#11141c; --raised:#1c2030; --line:#222634; --text:#f4f5f7; --dim:#959cb0;
     --pearl:#eae6dd; --pearl-ink:#0b0c10;
     --brand:#9b7bff; --brand-hover:#b096ff; --brand-soft:rgba(155,123,255,.16); --ring:#c2adff; --on-brand:#0b0c10;
     --ok:#45d08a; --warn:#e8b45c; --bad:#ff7d7d; --focus:var(--ring);
+    --divider:rgba(34,38,52,.5); --field-edge:#666c80; --art-edge:rgba(140,145,160,.18); --float-edge:rgba(255,255,255,.12); --over-video-edge:rgba(255,255,255,.20);
     --on-media:#f7f8fb; --on-media-dim:rgba(247,248,251,.74); --on-media-line:rgba(255,255,255,.3);
     --hairline: color-mix(in srgb, var(--text) 8%, transparent);
     --wash: color-mix(in srgb, var(--text) 5%, transparent);
@@ -35,12 +36,16 @@ export const page = `<!doctype html>
     --s1:4px; --s2:8px; --s3:12px; --s4:16px; --s5:24px; --s6:32px; --s7:48px;
     --r-control:10px; --r-card:14px; --r-panel:18px; --r-pill:999px;
     --t-fast:120ms; --t-base:160ms; --ease:cubic-bezier(.2,.8,.2,1); }
-  html[data-theme='light'] { color-scheme: light; --bg:#f7f8fa; --surface:#fff; --raised:#eef1f6; --line:#e3e7ee; --text:#0d1016; --dim:#5b6475;
+  html[data-theme='light'] { color-scheme: light; --bg:#f1f3f6; --surface:#fff; --raised:#e7ebf1; --line:#e3e7ee; --text:#0d1016; --dim:#5b6475;
     --brand:#7c3aed; --brand-hover:#6d28d9; --brand-soft:rgba(124,58,237,.12); --ring:#7c3aed; --on-brand:#fff;
-    --ok:#127a48; --warn:#8a5200; --bad:#b3261e; }
-  @media (prefers-color-scheme: light) { html[data-theme='system'], html:not([data-theme]) { color-scheme: light; --bg:#f7f8fa; --surface:#fff; --raised:#eef1f6; --line:#e3e7ee; --text:#0d1016; --dim:#5b6475;
+    --ok:#107846; --warn:#8a5200; --bad:#b3261e;
+    --divider:rgba(227,231,238,.5); --field-edge:#7d8597; --art-edge:rgba(13,16,22,.10); --float-edge:rgba(13,16,22,.12); --over-video-edge:rgba(255,255,255,.20);
+    --elevation-card:0 1px 2px rgba(13,16,22,.06), 0 2px 8px rgba(13,16,22,.04); }
+  @media (prefers-color-scheme: light) { html[data-theme='system'], html:not([data-theme]) { color-scheme: light; --bg:#f1f3f6; --surface:#fff; --raised:#e7ebf1; --line:#e3e7ee; --text:#0d1016; --dim:#5b6475;
     --brand:#7c3aed; --brand-hover:#6d28d9; --brand-soft:rgba(124,58,237,.12); --ring:#7c3aed; --on-brand:#fff;
-    --ok:#127a48; --warn:#8a5200; --bad:#b3261e; } }
+    --ok:#107846; --warn:#8a5200; --bad:#b3261e;
+    --divider:rgba(227,231,238,.5); --field-edge:#7d8597; --art-edge:rgba(13,16,22,.10); --float-edge:rgba(13,16,22,.12); --over-video-edge:rgba(255,255,255,.20);
+    --elevation-card:0 1px 2px rgba(13,16,22,.06), 0 2px 8px rgba(13,16,22,.04); } }
   * { box-sizing: border-box; }
   [hidden] { display: none !important; }
   body { margin: 0; font: 15px/1.5 Inter, -apple-system, system-ui, 'Segoe UI', sans-serif; letter-spacing: -0.005em; -webkit-font-smoothing: antialiased; background: var(--bg); color: var(--text); }

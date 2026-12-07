@@ -1,0 +1,17 @@
+id: rs-no-line-border
+language: rust
+severity: warning
+message: Do not draw a resting border with LINE, GLASS_BORDER, HAIRLINE_SUBTLE or a raw white alpha.
+note: |
+  Cards and panels separate by tone, not by a 1px line (design/ui-contract.json "borders").
+  Use the edge token for the kept categories, from tokens_gen.rs: FIELD_EDGE (text inputs), ART_EDGE (artwork),
+  DIVIDER (dense lists), FLOAT_EDGE (floating surfaces with no scrim), OVER_VIDEO_EDGE (controls over video),
+  or a state color (BRAND, RING, ACCENT, WARN, DANGER). An inactive state branch uses transparent_black().
+  Warning until the desktop cleanup pull request switches it to error.
+files:
+  - desktop/src/**/*.rs
+rule:
+  pattern: $RECV.border_color($COLOR)
+constraints:
+  COLOR:
+    regex: '\b(LINE|GLASS_BORDER|HAIRLINE_SUBTLE)\b|hsla\(\s*0\.?0*\s*,\s*0\.?0*\s*,\s*1\.?0*\s*,|0x[fF]{6}\b'

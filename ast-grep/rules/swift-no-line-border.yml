@@ -1,0 +1,21 @@
+id: swift-no-line-border
+language: swift
+severity: warning
+message: Do not draw a resting border or stroke with PTColor.line, TvColor.line or a raw white alpha.
+note: |
+  Cards and panels separate by tone, not by a 1pt line (design/ui-contract.json "borders").
+  Use the edge token for the kept categories, built from PTGeneratedTokens: fieldEdge (text inputs), artEdge (artwork),
+  divider (dense lists), floatEdge (floating surfaces with no scrim), overVideoEdge (controls over video),
+  or a state color (brand, brandRing, ok, warn, bad). An inactive state branch uses Color.clear.
+  Warning until the iOS and tvOS cleanup pull requests switch it to error.
+files:
+  - ios/App/**/*.swift
+  - tvos/App/**/*.swift
+rule:
+  any:
+    - pattern: $RECV.strokeBorder($$$ARGS)
+    - pattern: $RECV.stroke($$$ARGS)
+    - pattern: $RECV.border($$$ARGS)
+  has:
+    kind: call_suffix
+    regex: '\b(PTColor|TvColor)\.line\b|\.white\.opacity\(|hex:\s*0[xX][fF]{6}\s*,\s*alpha'

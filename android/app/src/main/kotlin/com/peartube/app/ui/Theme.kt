@@ -46,8 +46,8 @@ import androidx.compose.ui.unit.sp
 // LUMEN Cinema v2 Obsidian & Pearl palette tokens
 // BEGIN GENERATED TOKENS — do not edit by hand; run `node scripts/gen-tokens.mjs`
 val Bg = Color(0xFF06070A)
-val CardBg = Color(0xFF0E1017)
-val CardElevated = Color(0xFF161923)
+val CardBg = Color(0xFF11141C)
+val CardElevated = Color(0xFF1C2030)
 val Pearl = Color(0xFFEAE6DD)
 val PearlInk = Color(0xFF0B0C10)
 val Line = Color(0xFF222634)
@@ -60,6 +60,14 @@ val BrandOn = Color(0xFF0B0C10)
 val Accent = Color(0xFF45D08A)
 val Warn = Color(0xFFE8B45C)
 val Danger = Color(0xFFFF7D7D)
+val ListDivider = Color(0x80222634) // rgba(34,38,52,.5)
+val FieldEdge = Color(0xFF666C80)
+val ArtEdge = Color(0x2E8C91A0) // rgba(140,145,160,.18)
+val FloatEdge = Color(0x1FFFFFFF) // rgba(255,255,255,.12)
+val OverVideoEdge = Color(0x33FFFFFF) // rgba(255,255,255,.20)
+val StrokeHairline = 1.dp
+val StrokeFocus = 2.dp
+val StrokeTvFocus = 4.dp
 val HeroPrimaryInk = Color(0xFF0B0C10)
 val SourceYoutube = Color(0xFFE05252)
 val SourceSoundCloud = Color(0xFFFF7A33)

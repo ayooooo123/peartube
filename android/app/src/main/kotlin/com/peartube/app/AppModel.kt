@@ -10793,15 +10793,32 @@ class AppModel(private val app: Application) {
                             }
                             if (activeVideo.value?.playbackId != playbackId) return@launch
                             var retryEntry = entry
+                            var refreshedExt = ext
                             if (ext != null && ext.token.isNotBlank()) {
                                 val refreshed = loopbackApi.refreshExternalStream(ext.token).getOrNull()
                                 val nextUrl = refreshed?.playbackUrl.orEmpty()
                                 if (nextUrl.isNotBlank()) {
                                     retryEntry = entry.copy(streamUrl = nextUrl)
                                 }
+                            } else if (ext != null && ext.isDiscoverVideo) {
+                                val refreshedWatch = loopbackApi.discoverWatch(
+                                    url = ext.discoverUrl,
+                                    source = ext.discoverSource,
+                                    quality = ext.selectedQualityId,
+                                ).getOrNull()
+                                val resolved = refreshedWatch?.let {
+                                    resolveExternalVideoSelection(it, ext.selectedQualityId)
+                                }
+                                if (resolved != null) {
+                                    retryEntry = resolved.first
+                                    refreshedExt = resolved.second.copy(
+                                        retryAttempt = ext.retryAttempt,
+                                        fallbackAttempt = ext.fallbackAttempt,
+                                    )
+                                }
                             }
                             if (activeVideo.value?.playbackId != playbackId) return@launch
-                            val updatedExt = ext?.copy(retryAttempt = action.attempt)
+                            val updatedExt = refreshedExt?.copy(retryAttempt = action.attempt)
                             if (ext == null) p2pRetryAttempt = action.attempt
                             videoRecovery.value = VideoRecoveryState()
                             openVideo(

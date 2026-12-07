@@ -860,6 +860,8 @@ fun HomeScreen(
             item(key = "home-recently-watched") {
                 RecentlyWatchedRail(
                     items = homeRecentWatches,
+                    apiUrl = status?.apiUrl,
+                    failClosed = settings.privateRouting || settings.p2pOnlyMetadata,
                     onOpen = { model.openRecentWatch(it) },
                     horizontalPadding = 20.dp,
                 )

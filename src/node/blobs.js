@@ -237,19 +237,24 @@ export async function createBlobs(ctx) {
     const channel = ctx.channel.channel
     const primaryKey = ctx.channel.primaryKey
     const writer = b4a.toString(channel.local.key, 'hex')
-    for await (const n of channel.view.createReadStream()) {
-      const k = b4a.toString(n.key)
-      if (k.startsWith('source/')) {
+    try {
+      for await (const n of channel.view.createReadStream({ timeout: 5_000 })) {
+        const k = b4a.toString(n.key)
+        if (k.startsWith('source/')) {
+          ctx.channel.markHasEntries()
+          continue
+        }
+        if (isSystemViewKey(k)) continue
         ctx.channel.markHasEntries()
-        continue
+        const op = decodeOp(n.value)
+        if (!op || op.type !== 'announce') continue
+        ctx.replication.registerKey(op.blobs, `channel:${primaryKey}`)
+        if (op.wrappedKey) resolveVideoKey(op, primaryKey)
+        if (k.split('/')[1] === writer && !slotSet.has(op.blobs)) candidates.add(op.blobs)
       }
-      if (isSystemViewKey(k)) continue
-      ctx.channel.markHasEntries()
-      const op = decodeOp(n.value)
-      if (!op || op.type !== 'announce') continue
-      ctx.replication.registerKey(op.blobs, `channel:${primaryKey}`)
-      if (op.wrappedKey) resolveVideoKey(op, primaryKey)
-      if (k.split('/')[1] === writer && !slotSet.has(op.blobs)) candidates.add(op.blobs)
+    } catch (err) {
+      // Sparse worklet landings can miss view blocks when relays are offline; never block boot.
+      if (err?.code !== 'REQUEST_TIMEOUT' && err?.code !== 'BLOCK_NOT_AVAILABLE') throw err
     }
     await ctx.channel.syncWriterCores()
     const keys = [...candidates].filter((hex) => !ownedBlobs.has(hex))

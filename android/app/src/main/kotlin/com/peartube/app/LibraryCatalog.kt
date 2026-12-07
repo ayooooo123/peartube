@@ -107,6 +107,21 @@ data class LibraryCatalog(
         if (folded.isEmpty()) return emptyList()
         return albums.filter { fold(it.artist) == folded && it.key != excludeKey }
     }
+    fun findAlbumByMeta(title: String, artist: String = ""): LibraryTile? {
+        val foldedTitle = fold(title)
+        if (foldedTitle.isEmpty()) return null
+        val foldedArtist = fold(artist)
+        val matches = albums.filter { tile ->
+            val tileTitle = fold(tile.album.ifBlank { tile.title })
+            val titleMatch = tileTitle == foldedTitle
+            val artistMatch = foldedArtist.isEmpty() || fold(tile.artist) == foldedArtist
+            titleMatch && artistMatch
+        }
+        if (matches.isEmpty()) return null
+        return matches.maxWithOrNull(
+            compareBy<LibraryTile>({ it.allSaved }, { it.saved }, { it.items.size }),
+        )
+    }
     fun tileForEntry(entryKey: String): LibraryTile? =
         tiles.firstOrNull { t -> t.keys.contains(entryKey) || t.items.any { it.entry.key == entryKey || it.alts.any { a -> a.key == entryKey } } }
 

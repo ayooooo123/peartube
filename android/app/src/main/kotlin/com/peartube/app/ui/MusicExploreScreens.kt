@@ -73,6 +73,7 @@ import com.peartube.app.YtmArtistSummary
 import com.peartube.app.YtmSongItem
 import com.peartube.app.canonicalSongId
 import com.peartube.app.fold
+import com.peartube.app.trackName
 import com.peartube.app.plural
 import com.peartube.app.sleeveHash
 import kotlinx.coroutines.async
@@ -701,7 +702,7 @@ fun ExternalAlbumDetailScreen(
     var failed by remember(browseId, initialTitle, initialArtist) { mutableStateOf(false) }
     var showProvenance by remember(browseId, initialTitle, initialArtist) { mutableStateOf(false) }
 
-    LaunchedEffect(browseId, initialTitle, initialArtist) {
+    LaunchedEffect(browseId, initialTitle, initialArtist, catalog.albums) {
         loading = true
         failed = false
         val loaded = ExternalDiscoveryApi.loadYtmAlbum(
@@ -709,9 +710,41 @@ fun ExternalAlbumDetailScreen(
             artist = initialArtist,
             albumTitle = initialTitle,
         )
-        page = loaded
-        loading = false
-        failed = loaded == null
+        if (loaded != null) {
+            page = loaded
+            loading = false
+            failed = false
+        } else {
+            val localFallback = catalog.findAlbumByMeta(initialTitle, initialArtist)
+            if (localFallback != null && localFallback.items.isNotEmpty()) {
+                page = YtmAlbumPage(
+                    browseId = browseId,
+                    title = localFallback.album.ifBlank { localFallback.title },
+                    artist = localFallback.artist.ifBlank { initialArtist },
+                    artistBrowseId = "",
+                    year = localFallback.year.orEmpty(),
+                    artUrl = initialArtUrl,
+                    tracks = localFallback.items.map { item ->
+                        YtmSongItem(
+                            videoId = "",
+                            title = trackName(item.entry),
+                            artist = item.entry.music?.artist?.takeIf { it.isNotBlank() } ?: localFallback.artist,
+                            album = localFallback.album.ifBlank { localFallback.title },
+                            durationText = "",
+                            artUrl = initialArtUrl,
+                            artistBrowseId = "",
+                            albumBrowseId = browseId,
+                        )
+                    },
+                )
+                loading = false
+                failed = false
+            } else {
+                page = null
+                loading = false
+                failed = true
+            }
+        }
     }
 
     val displayTitle = page?.title?.ifBlank { initialTitle } ?: initialTitle.ifBlank { "Album" }

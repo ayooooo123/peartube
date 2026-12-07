@@ -2,17 +2,30 @@
 import b4a from 'b4a'
 import { HEX64, ROLES, cleanText } from '../protocol.js'
 
+const VIEW_READ_TIMEOUT_MS = 5_000
+const isViewUnavailable = (err) =>
+  err?.code === 'REQUEST_TIMEOUT' || err?.code === 'BLOCK_NOT_AVAILABLE'
+
 export function createChannelWriters(
   ctx,
   { channel, primaryKey, isGuest, applied, append, currentChannelEpoch }
 ) {
+  async function viewGetBounded(key) {
+    try {
+      return await channel.view.get(key, { timeout: VIEW_READ_TIMEOUT_MS })
+    } catch (err) {
+      if (isViewUnavailable(err)) return null
+      throw err
+    }
+  }
+
   async function localRole() {
     if (isGuest) return null
     const writerHex = b4a.toString(channel.local.key, 'hex')
     await applied(channel)
-    if (await channel.view.get(b4a.from(`revoked/${writerHex}`))) return null
+    if (await viewGetBounded(b4a.from(`revoked/${writerHex}`))) return null
     if (writerHex === primaryKey) return 'owner'
-    const rec = await channel.view.get(b4a.from(`writer/${writerHex}`))
+    const rec = await viewGetBounded(b4a.from(`writer/${writerHex}`))
     if (rec) {
       try {
         return JSON.parse(b4a.toString(rec.value))?.role || null
@@ -20,7 +33,7 @@ export function createChannelWriters(
         return null
       }
     }
-    const ownerRec = ctx.identity.idVault ? await channel.view.get(b4a.from('meta/owner')) : null
+    const ownerRec = ctx.identity.idVault ? await viewGetBounded(b4a.from('meta/owner')) : null
     return ctx.identity.idVault &&
       (ctx.identity.idVault.channelKey === primaryKey ||
         (ownerRec && b4a.toString(ownerRec.value) === ctx.identity.idVault.ownerPublicKey))
@@ -33,7 +46,7 @@ export function createChannelWriters(
     await applied(channel)
     const selfHex = b4a.toString(channel.local.key, 'hex')
     const out = new Map()
-    const primaryRevoked = Boolean(await channel.view.get(b4a.from(`revoked/${primaryKey}`)))
+    const primaryRevoked = Boolean(await viewGetBounded(b4a.from(`revoked/${primaryKey}`)))
     if (!primaryRevoked) {
       out.set(primaryKey, {
         key: primaryKey,
@@ -43,24 +56,29 @@ export function createChannelWriters(
         indexer: true
       })
     }
-    for await (const n of channel.view.createReadStream({
-      gte: b4a.from('writer/'),
-      lt: b4a.from('writer/\xff')
-    })) {
-      const k = b4a.toString(n.key).slice(7)
-      let meta = {}
-      try {
-        meta = JSON.parse(b4a.toString(n.value)) || {}
-      } catch (err) {
-        void err
+    try {
+      for await (const n of channel.view.createReadStream({
+        gte: b4a.from('writer/'),
+        lt: b4a.from('writer/\xff'),
+        timeout: VIEW_READ_TIMEOUT_MS
+      })) {
+        const k = b4a.toString(n.key).slice(7)
+        let meta = {}
+        try {
+          meta = JSON.parse(b4a.toString(n.value)) || {}
+        } catch (err) {
+          void err
+        }
+        out.set(k, {
+          key: k,
+          role: meta.role || 'writer',
+          alias: cleanText(meta.alias || ''),
+          self: k === selfHex,
+          indexer: (k === primaryKey && !primaryRevoked) || Boolean(meta.indexer)
+        })
       }
-      out.set(k, {
-        key: k,
-        role: meta.role || 'writer',
-        alias: cleanText(meta.alias || ''),
-        self: k === selfHex,
-        indexer: (k === primaryKey && !primaryRevoked) || Boolean(meta.indexer)
-      })
+    } catch (err) {
+      if (!isViewUnavailable(err)) throw err
     }
     return [...out.values()]
   }

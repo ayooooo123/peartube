@@ -454,6 +454,11 @@ export function createIdentity({
     isVaultConfigured: () => vault.isConfigured(),
     isVaultLocked: () => vault.isLocked(),
     reopenVaultKey: () => vault.exportVmkHex(),
+    encryptAtRest: (payload) => vault.encryptPayload(payload),
+    decryptAtRest: (envelope) =>
+      envelope && typeof envelope === 'object'
+        ? vault.decryptPayload(envelope.nonce, envelope.ct)
+        : null,
     vaultMetadata: () => vault.metadata(),
     vaultStatus,
     setupVault,
@@ -462,7 +467,8 @@ export function createIdentity({
     addVaultSlot,
     removeVaultSlot,
     sealPending,
-    readSealedPending: () => (idVault ? vault.readSealedPending(idVault.sealKeyPair) : []),
+    readSealedPending: () =>
+      idVault ? vault.readSealedPending(idVault.sealKeyPair, { pruneUnreadable: true }) : [],
     clearSealedPending: (lines) => vault.clearSealedPending(lines),
     onVaultLock: (fn) => {
       lockListeners.add(fn)

@@ -1397,6 +1397,40 @@ fun resolveRecentWatchImageCandidates(
 }
 
 /**
+ * Resolves ordered thumbnail candidates for a discovery video card or detail hero:
+ * loopback proxy URL first, then direct normalized URL and durable YouTube `hqdefault`/`mqdefault`
+ * fallbacks when clearnet fallback is permitted (`!failClosed`).
+ */
+fun resolveDiscoverThumbCandidates(
+    apiUrl: String?,
+    rawThumb: String,
+    webpageUrl: String = "",
+    source: String = "",
+    failClosed: Boolean = false,
+): List<String> {
+    val effectiveBase = effectiveLoopbackApiUrl(apiUrl)
+    val candidates = LinkedHashSet<String>()
+    val clean = rawThumb.trim()
+    if (clean.isNotEmpty()) {
+        val normalized = if (clean.startsWith("//")) "https:$clean" else clean
+        val direct = resolveLoopbackThumbUrl(effectiveBase, normalized)
+        if (direct != null) {
+            candidates.add(direct)
+        } else if (!failClosed && (normalized.startsWith("https://", ignoreCase = true) || normalized.startsWith("http://", ignoreCase = true))) {
+            candidates.add(normalized)
+        }
+    }
+    if (!failClosed && (source.equals("youtube", ignoreCase = true) || webpageUrl.contains("youtu", ignoreCase = true))) {
+        val ytId = extractYouTubeThumbVideoId(webpageUrl) ?: extractYouTubeThumbVideoId(clean)
+        if (ytId != null) {
+            candidates.add("https://i.ytimg.com/vi/$ytId/hqdefault.jpg")
+            candidates.add("https://i.ytimg.com/vi/$ytId/mqdefault.jpg")
+        }
+    }
+    return candidates.toList()
+}
+
+/**
  * Resolves a proxied thumbnail path (`/v1/discover/thumb/...` or `/v1/providers/.../thumb/...`)
  * against the local loopback [apiUrl]. Refuses non-loopback external URLs so the UI never dials third parties.
  */

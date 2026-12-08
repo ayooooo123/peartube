@@ -1651,7 +1651,7 @@ export const page = `<!doctype html>
       <div id="pairCard" class="card" style="margin-bottom:12px">
         <div class="field">
           <label>Add a device (Keet-style pairing)</label>
-          <span class="hint" id="pairSummary">Start a 5-minute invite QR &amp; code to link a phone, desktop, or another relay as an owner device.</span>
+          <span class="hint" id="pairSummary">Start a 5-minute QR or code to link another device.</span>
         </div>
         <div id="pairActive" hidden style="margin-top:10px">
           <div id="pairQr" style="max-width:220px;background:#fff;padding:10px;border-radius:12px;margin-bottom:8px"></div>
@@ -1696,7 +1696,7 @@ export const page = `<!doctype html>
         <div class="field">
           <label for="recoverInput">Restore from 12-word recovery phrase</label>
           <input id="recoverInput" type="text" spellcheck="false" placeholder="abandon ability able about above absent absorb abstract absurd abuse access accident">
-          <span class="hint">Disaster recovery: links this relay from a written 12-word phrase, then discards the words and keeps only the derived vault seed. Recovery phrases are never stored or shown again.</span>
+          <span class="hint">Links this relay from a 12-word phrase; words are never stored.</span>
         </div>
         <div class="row">
           <button class="btn primary" type="submit">Restore channel</button>
@@ -8612,7 +8612,7 @@ function renderChannels () {
       const hasPasskey = (vlt.slots || []).some(s => s.kind === 'passkey')
       const hasPass = (vlt.slots || []).some(s => s.kind === 'passphrase')
       $('vaultSummary').textContent = !vlt.configured
-        ? 'Vault encryption is not set up yet. Add a Passkey or passphrase to encrypt secrets at rest.'
+        ? 'Vault encryption is off. Add a Passkey or passphrase to encrypt.'
         : vlt.locked
           ? 'Locked · secret keys are cleared from RAM.' + (vlt.pendingCount ? ' ' + vlt.pendingCount + ' sealed updates waiting.' : '')
           : 'Unlocked · ' + (vlt.slots || []).length + ' unlock method' + ((vlt.slots || []).length === 1 ? '' : 's') + ' enrolled.'
@@ -8644,7 +8644,7 @@ function renderChannels () {
         }
         $('pairCodeText').textContent = pr.code || ''
       } else {
-        $('pairSummary').textContent = 'Start a 5-minute invite QR & code to link a phone, desktop, or another relay as an owner device.'
+        $('pairSummary').textContent = 'Start a 5-minute QR or code to link another device.'
       }
       const pending = pr.pendingRequest
       $('pairPending').hidden = !pending
@@ -9829,7 +9829,7 @@ function fillMetaCard (box) {
   if (priv) mirrorNote = 'Off with private routing'
   else if (p2pOnly) mirrorNote = 'Off in P2P-only mode'
   const rows = [
-    h('div', { class: 'meta', style: 'margin:8px 0 10px' }, 'Peer metadata mesh: ' + peers + ' connected peers · ' + peerHits + ' peer hits'),
+    h('div', { class: 'meta wrap', style: 'margin:8px 0 10px' }, 'Peer metadata mesh: ' + peers + ' connected peers · ' + peerHits + ' peer hits'),
     h('div', { style: 'margin-top:8px' }, switchRow('P2P-only metadata', p2pOnly, on => saveSettings({ p2pOnlyMetadata: on }).then(() => { if (S.metaSources) S.metaSources.p2pOnlyMetadata = on; return loadMetaSources(true) }).catch(err => { renderMetaCard(); throw err }), { note: p2pNote, fk: 'p2pOnlyMetadata' })),
     h('div', { style: 'margin-top:8px' }, switchRow('Seed full metadata catalog', seedFull, on => saveSettings({ seedFullMetadata: on }).then(() => { if (S.metaSources) S.metaSources.seedFullMetadata = on; return loadMetaSources(true) }).catch(err => { renderMetaCard(); throw err }), { note: envNote('seedFullMetadata'), fk: 'seedFullMetadata' })),
     h('div', { style: 'margin-top:8px' }, switchRow('Auto-mirror library metadata', autoMirror, on => saveSettings({ autoMirrorMetadata: on }).catch(err => { renderMetaCard(); throw err }), { disabled: priv || p2pOnly, note: mirrorNote, fk: 'autoMirrorMetadata' })),
@@ -9847,7 +9847,7 @@ function fillMetaCard (box) {
             refresh()
           })
         }, 'Remove'))))
-      : h('div', { class: 'hint', style: 'margin-top:10px' }, ms ? 'No subscribed metadata channels yet. Add a peartube://meta/ link or rely on connected peers.' : 'Loading metadata sources…')
+      : h('div', { class: 'hint', style: 'margin-top:10px' }, ms ? 'No metadata channels yet. Add a link or use connected peers.' : 'Loading metadata sources…')
   ]
   redrawKeepingFocus(box, rows)
 }
@@ -10593,19 +10593,19 @@ function paintExternalSettings () {
 
   parts.push(h('div', { class: 'panel', style: 'margin-bottom:8px' },
     h('div', { class: 'row', style: 'align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap' },
-      h('div', { class: 'info' },
+      h('div', { class: 'info', style: 'min-width:0;max-width:100%' },
         h('div', { class: 'name' }, 'BitTorrent & P2P Magnet Index'),
-        h('div', { class: 'meta' }, btStats)),
+        h('div', { class: 'meta wrap' }, btStats)),
       h('button', { class: 'btn', type: 'button', onclick: ev => act(ev.currentTarget, async () => {
         const res = await api('/v1/external/test', { body: { kind: 'torrent' } })
         toast(res.detail || 'Embedded BitTorrent ready')
       }, 'extCfgMsg') }, 'Test BitTorrent'))))
 
   const btEnabled = h('input', { id: 'extTorrentEnabled', type: 'checkbox', role: 'switch', name: 'torrentEnabled', checked: tCfg.enabled !== false })
-  const btCacheMb = h('input', { id: 'extTorrentCacheMb', type: 'number', min: '64', max: '32768', name: 'cacheMaxMb', value: String(tCfg.cacheMaxMb || 2048) })
+  const btCacheMb = h('input', { id: 'extTorrentCacheMb', type: 'number', min: '64', max: '32768', name: 'cacheMaxMb', placeholder: '2048', value: String(tCfg.cacheMaxMb || 2048) })
   const btSeeding = h('input', { id: 'extTorrentSeeding', type: 'checkbox', role: 'switch', name: 'seedingEnabled', checked: Boolean(tCfg.seedingEnabled) })
-  const btUploadKbps = h('input', { id: 'extTorrentUploadKbps', type: 'number', min: '0', max: '1000000', name: 'maxUploadKbps', value: String(tCfg.maxUploadKbps || 0) })
-  const btRatio = h('input', { id: 'extTorrentRatio', type: 'number', min: '0', max: '100', step: '0.1', name: 'seedRatioLimit', value: String(tCfg.seedRatioLimit ?? 1.0) })
+  const btUploadKbps = h('input', { id: 'extTorrentUploadKbps', type: 'number', min: '0', max: '1000000', name: 'maxUploadKbps', placeholder: '0', value: String(tCfg.maxUploadKbps || 0) })
+  const btRatio = h('input', { id: 'extTorrentRatio', type: 'number', min: '0', max: '100', step: '0.1', name: 'seedRatioLimit', placeholder: '1.0', value: String(tCfg.seedRatioLimit ?? 1.0) })
   const btDht = h('input', { id: 'extTorrentDht', type: 'checkbox', role: 'switch', name: 'dhtEnabled', checked: !priv && tCfg.dhtEnabled !== false, disabled: priv })
   const shareMagnet = h('input', { id: 'extShareMagnetIndex', type: 'checkbox', role: 'switch', name: 'shareMagnetIndex', checked: !priv && extCfg.shareMagnetIndex !== false, disabled: priv })
   const allowClearnet = priv ? h('input', { id: 'extAllowClearnet', type: 'checkbox', role: 'switch', name: 'allowExternalOverClearnet', checked: Boolean(extCfg.allowExternalOverClearnet) }) : null
@@ -10685,7 +10685,7 @@ function paintExternalSettings () {
     caps.usenetReady ? 'Usenet ready' : '',
     caps.homeRelayConfigured ? 'Home relay linked' : ''
   ].filter(Boolean).join(' · ')
-  parts.push(h('div', { class: 'meta', style: 'margin-bottom:8px' }, summary || 'Not configured'))
+  parts.push(h('div', { class: 'meta wrap', style: 'margin-bottom:8px' }, summary || 'Not configured'))
   host.replaceChildren(...parts)
 }
 

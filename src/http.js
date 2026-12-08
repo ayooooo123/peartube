@@ -1029,35 +1029,42 @@ export function createApi(state) {
     }
     if (
       (req.method === 'GET' || req.method === 'HEAD') &&
-      (url.pathname === '/web/peartube_web.wasm' || url.pathname === '/web/player-worker.js')
+      (url.pathname === '/web/peartube_web.wasm' ||
+        url.pathname === '/web/peartube_web_lite.wasm' ||
+        url.pathname === '/web/player-worker.js')
     ) {
       const name = url.pathname.slice(5)
-      const acceptsGzip =
-        name.endsWith('.wasm') && String(req.headers['accept-encoding'] || '').includes('gzip')
-      const gzAsset = acceptsGzip ? readWebAsset(name + '.gz') : null
-      const asset = gzAsset || readWebAsset(name)
+      const encHeader = String(req.headers['accept-encoding'] || '')
+      const isWasm = name.endsWith('.wasm')
+      const brAsset = isWasm && encHeader.includes('br') ? readWebAsset(name + '.br') : null
+      const gzAsset = !brAsset && isWasm && encHeader.includes('gzip') ? readWebAsset(name + '.gz') : null
+      const asset = brAsset || gzAsset || readWebAsset(name)
       if (!asset) {
         res.writeHead(404, CORS)
         res.end('not found')
         return
       }
       const { buf, etag } = asset
+      const cacheControl = url.searchParams.has('v')
+        ? 'public, max-age=31536000, immutable'
+        : 'no-cache'
       if (req.headers['if-none-match'] === etag) {
-        res.writeHead(304, { ...CORS, ...ISOLATION, etag, 'cache-control': 'no-cache' })
+        res.writeHead(304, { ...CORS, ...ISOLATION, etag, 'cache-control': cacheControl })
         res.end()
         return
       }
-      const mime = name.endsWith('.wasm') ? 'application/wasm' : 'text/javascript; charset=utf-8'
+      const mime = isWasm ? 'application/wasm' : 'text/javascript; charset=utf-8'
       const headers = {
         ...CORS,
         ...ISOLATION,
         'content-type': mime,
         'content-length': String(buf.byteLength),
-        'cache-control': 'no-cache',
+        'cache-control': cacheControl,
         vary: 'accept-encoding',
         etag
       }
-      if (gzAsset) headers['content-encoding'] = 'gzip'
+      if (brAsset) headers['content-encoding'] = 'br'
+      else if (gzAsset) headers['content-encoding'] = 'gzip'
       res.writeHead(200, headers)
       res.end(req.method === 'HEAD' ? undefined : buf)
       return

@@ -6,8 +6,20 @@ const ASSET_VER = (() => {
     const wrk = readFileSync(new URL('../web/assets/player-worker.js', import.meta.url))
     let h = 0x811c9dc5
     for (let i = 0; i < wrk.length; i++) h = Math.imul(h ^ wrk[i], 0x01000193) >>> 0
+    for (const rel of ['../web/assets/peartube_web.wasm', '../web/assets/peartube_web_lite.wasm']) {
+      try {
+        const b = readFileSync(new URL(rel, import.meta.url))
+        h = Math.imul(h ^ (b.length >>> 0), 0x01000193) >>> 0
+        const step = Math.max(1, (b.length / 1024) | 0)
+        for (let i = 0; i < b.length; i += step) h = Math.imul(h ^ b[i], 0x01000193) >>> 0
+      } catch (err) {
+        void err
+      }
+    }
     return lock ? '?v=' + lock.slice(0, 12) + h.toString(16).padStart(8, '0') : ''
-  } catch {}
+  } catch (err) {
+    void err
+  }
   return ''
 })()
 
@@ -10911,9 +10923,17 @@ let yuvGl = null
 function getYuvGl () {
   if (yuvGl !== null) return yuvGl
   const c = $('pGlCanvas')
+  if (!c.__ptCtxBound) {
+    c.__ptCtxBound = true
+    c.addEventListener('webglcontextlost', ev => { ev.preventDefault(); yuvGl = null })
+    c.addEventListener('webglcontextrestored', () => { yuvGl = null })
+  }
   const gl = c.getContext('webgl2', { alpha: false, antialias: false, depth: false, stencil: false, preserveDrawingBuffer: false }) ||
     c.getContext('webgl', { alpha: false, antialias: false, depth: false, stencil: false, preserveDrawingBuffer: false })
   if (!gl) { yuvGl = false; return false }
+  const isGl2 = typeof WebGL2RenderingContext !== 'undefined' && gl instanceof WebGL2RenderingContext
+  const texInternalFmt = isGl2 ? gl.R8 : gl.LUMINANCE
+  const texFmt = isGl2 ? gl.RED : gl.LUMINANCE
   const vs = gl.createShader(gl.VERTEX_SHADER)
   gl.shaderSource(vs, 'precision highp float;attribute vec2 a_pos;varying vec2 v_uv;uniform vec4 u_crop;void main(){vec2 uv=vec2(a_pos.x*0.5+0.5,0.5-a_pos.y*0.5);v_uv=mix(u_crop.xy,u_crop.zw,uv);gl_Position=vec4(a_pos,0.0,1.0);}')
   gl.compileShader(vs)
@@ -10952,7 +10972,7 @@ function getYuvGl () {
   gl.uniform1i(matrixLoc, 0)
   gl.uniform1i(fullLoc, 0)
   gl.uniform4f(cropLoc, 0, 0, 1, 1)
-  yuvGl = { gl, canvas: c, texY, texU, texV, modeLoc, matrixLoc, fullLoc, cropLoc, mode: 0, matrix: 0, full: 0, cs: 'srgb', w: 0, h: 0 }
+  yuvGl = { gl, canvas: c, texY, texU, texV, texInternalFmt, texFmt, modeLoc, matrixLoc, fullLoc, cropLoc, mode: 0, matrix: 0, full: 0, cs: 'srgb', w: 0, h: 0 }
   return yuvGl
 }
 
@@ -12607,8 +12627,10 @@ function openPlayer (entry, at = 0) {
       const up = (unit, tex, tw, th, data) => {
         gl.activeTexture(gl.TEXTURE0 + unit)
         gl.bindTexture(gl.TEXTURE_2D, tex)
-        if (resized) gl.texImage2D(gl.TEXTURE_2D, 0, gl.LUMINANCE, tw, th, 0, gl.LUMINANCE, gl.UNSIGNED_BYTE, data)
-        else gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, tw, th, gl.LUMINANCE, gl.UNSIGNED_BYTE, data)
+        const intFmt = r.texInternalFmt ?? gl.LUMINANCE
+        const fmt = r.texFmt ?? gl.LUMINANCE
+        if (resized) gl.texImage2D(gl.TEXTURE_2D, 0, intFmt, tw, th, 0, fmt, gl.UNSIGNED_BYTE, data)
+        else gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, tw, th, fmt, gl.UNSIGNED_BYTE, data)
       }
       up(0, r.texY, f.w, f.h, ySub)
       up(1, r.texU, cw, ch, uSub)

@@ -6,10 +6,7 @@ use super::*;
 
 #[unsafe(no_mangle)]
 pub extern "C" fn pt_alloc(len: usize) -> *mut u8 {
-    let mut v = Vec::<u8>::with_capacity(len);
-    let ptr = v.as_mut_ptr();
-    std::mem::forget(v);
-    ptr
+    ffi::alloc_buf(len)
 }
 
 #[unsafe(no_mangle)]
@@ -29,6 +26,7 @@ pub extern "C" fn pt_json_len() -> usize {
     STATE.with(|c| c.borrow().json_buf.len())
 }
 
+pub const STEP_NEEDS_FULL: i32 = -2;
 pub const STEP_EOF: i32 = 0;
 pub const STEP_MSE_INIT: i32 = 1;
 pub const STEP_MSE_SEGMENT: i32 = 2;
@@ -39,6 +37,7 @@ pub const STEP_SUB_BITMAP: i32 = 6;
 pub const STEP_VIDEO_YUV420: i32 = 7;
 pub const STEP_VIDEO_PACKET: i32 = 8;
 pub const STEP_YIELD: i32 = 9;
+pub const STEP_YIELD_BLOCK: i32 = 10;
 
 pub const MODE_SOFTWARE: i32 = 0;
 pub const MODE_MSE: i32 = 1;
@@ -49,13 +48,19 @@ pub extern "C" fn pt_abi_json() -> usize {
     let pf_in_flight = controller::PREFETCH_IN_FLIGHT;
     let pf_lookahead = controller::PREFETCH_LOOKAHEAD_BLOCKS;
     let max_cache_blocks = controller::MAX_CACHE_BLOCKS;
+    let tier = ENGINE_TIER;
     STATE.with(|c| {
         let mut st = c.borrow_mut();
         st.json_buf = format!(
-            r#"{{"step":{{"eof":{STEP_EOF},"mseInit":{STEP_MSE_INIT},"mseSegment":{STEP_MSE_SEGMENT},"videoRgba":{STEP_VIDEO_RGBA},"audioPlanarF32":{STEP_AUDIO_PLANAR_F32},"subText":{STEP_SUB_TEXT},"subBitmap":{STEP_SUB_BITMAP},"videoYuv420":{STEP_VIDEO_YUV420},"videoPacket":{STEP_VIDEO_PACKET},"yield":{STEP_YIELD}}},"mode":{{"software":{MODE_SOFTWARE},"mse":{MODE_MSE},"webcodecs":{MODE_WEBCODECS}}},"limits":{{"maxHiddenGops":{MAX_HIDDEN_GOPS},"maxGopPkts":{MAX_GOP_PKTS},"prefetchInFlight":{pf_in_flight},"prefetchLookahead":{pf_lookahead},"maxCacheBlocks":{max_cache_blocks}}}}}"#
+            r#"{{"tier":"{tier}","step":{{"needsFull":{STEP_NEEDS_FULL},"eof":{STEP_EOF},"mseInit":{STEP_MSE_INIT},"mseSegment":{STEP_MSE_SEGMENT},"videoRgba":{STEP_VIDEO_RGBA},"audioPlanarF32":{STEP_AUDIO_PLANAR_F32},"subText":{STEP_SUB_TEXT},"subBitmap":{STEP_SUB_BITMAP},"videoYuv420":{STEP_VIDEO_YUV420},"videoPacket":{STEP_VIDEO_PACKET},"yield":{STEP_YIELD},"yieldBlock":{STEP_YIELD_BLOCK}}},"mode":{{"software":{MODE_SOFTWARE},"mse":{MODE_MSE},"webcodecs":{MODE_WEBCODECS}}},"limits":{{"maxHiddenGops":{MAX_HIDDEN_GOPS},"maxGopPkts":{MAX_GOP_PKTS},"prefetchInFlight":{pf_in_flight},"prefetchLookahead":{pf_lookahead},"maxCacheBlocks":{max_cache_blocks}}}}}"#
         ).into_bytes();
         st.json_buf.len()
     })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pt_step_slot_ptr() -> *const u8 {
+    STATE.with(|c| core::ptr::from_ref(&c.borrow().step_slot).cast::<u8>())
 }
 
 #[unsafe(no_mangle)]
@@ -130,13 +135,16 @@ pub unsafe extern "C" fn pt_open(ext_ptr: *const u8, ext_len: usize) -> i32 {
     STATE.with(|cell| {
         let mut st = cell.borrow_mut();
         st.session = None;
-        let ctx = &*REGISTRY;
+        let core_ctx = &*CORE_REGISTRY;
         let streaming_io = Arc::new(AtomicBool::new(false));
         let mut src = HttpRangeSource::new(Arc::clone(&streaming_io));
         if src.len == 0 {
             return set_json_error(&mut st, "Stream has zero bytes");
         }
-        let mut probe_buf = vec![0u8; (256 * 1024).min(src.len as usize)];
+        // Read 4 KiB first for O(1) magic-byte container dispatch; extend to 64 KiB only for
+        // Matroska/WebM HDR EBML enrichment or 256 KiB when fallback probing runs.
+        let init_probe_len = (4 * 1024).min(src.len as usize);
+        let mut probe_buf = vec![0u8; init_probe_len];
         let mut read_n = 0usize;
         while read_n < probe_buf.len() {
             match src.read(&mut probe_buf[read_n..]) {
@@ -150,33 +158,126 @@ pub unsafe extern "C" fn pt_open(ext_ptr: *const u8, ext_len: usize) -> i32 {
             return set_json_error(&mut st, &format!("Probe rewind error: {e}"));
         }
 
-        let probe_data = ProbeData {
-            buf: &probe_buf,
-            ext: ext_hint.as_deref(),
-        };
-        let candidates = ctx.containers.probe_candidates(&probe_data);
-        let by_ext = ext_hint
-            .as_deref()
-            .and_then(|e| ctx.containers.container_for_extension(e));
-        let Some(container) = (match (candidates.first(), by_ext) {
-            (Some(c), _) if c.score >= PROBE_SCORE_EXTENSION => Some(c.name.to_string()),
-            (_, Some(name)) => Some(name.to_string()),
-            (Some(c), _) => Some(c.name.to_string()),
-            _ => None,
-        }) else {
-            return set_json_error(&mut st, "Unsupported media container");
-        };
+        // O(1) magic-byte fast path skips scanning 256 KiB across ~40 container probers.
+        let mut opened: Option<(String, Box<dyn Demuxer>)> = None;
+        if let Some(fast_name) = fast_probe_container(&probe_buf) {
+            if matches!(fast_name, "matroska" | "webm") {
+                let mkv_probe_len = (64 * 1024).min(src.len as usize);
+                if probe_buf.len() < mkv_probe_len
+                    && src.seek(SeekFrom::Start(probe_buf.len() as u64)).is_ok()
+                {
+                    let old_len = probe_buf.len();
+                    probe_buf.resize(mkv_probe_len, 0);
+                    let mut got = old_len;
+                    while got < mkv_probe_len {
+                        match src.read(&mut probe_buf[got..]) {
+                            Ok(0) => break,
+                            Ok(n) => got += n,
+                            Err(_) => break,
+                        }
+                    }
+                    probe_buf.truncate(got);
+                    let _ = src.seek(SeekFrom::Start(0));
+                }
+            }
+            if let Ok(d) = core_ctx
+                .containers
+                .open_demuxer(fast_name, Box::new(src), &core_ctx.codecs)
+                .map(decode_order::wrap)
+            {
+                opened = Some((fast_name.to_string(), d));
+            } else {
+                #[cfg(feature = "full")]
+                {
+                    let full_ctx = &*FULL_REGISTRY;
+                    let src2 = HttpRangeSource::new(Arc::clone(&streaming_io));
+                    if let Ok(d) = full_ctx
+                        .containers
+                        .open_demuxer(fast_name, Box::new(src2), &full_ctx.codecs)
+                        .map(decode_order::wrap)
+                    {
+                        opened = Some((fast_name.to_string(), d));
+                    }
+                }
+                #[cfg(not(feature = "full"))]
+                if matches!(fast_name, "avi" | "ogg" | "flv" | "wav" | "flac") {
+                    return set_needs_full_error(&mut st, "Container requires full codec engine");
+                }
+            }
+        }
 
-        // A file that stores decode times (no `ctts`) hands the decoder
-        // backward display stamps; the browser then throws half its pictures
-        // away as late. Repair presentation times before anything reads them.
-        let mut demuxer = match ctx
-            .containers
-            .open_demuxer(&container, Box::new(src), &ctx.codecs)
-            .map(decode_order::wrap)
-        {
-            Ok(d) => d,
-            Err(e) => return set_json_error(&mut st, &format!("Demuxer error ({container}): {e}")),
+        let (container, mut demuxer) = if let Some(ok) = opened {
+            ok
+        } else {
+            let mut src = HttpRangeSource::new(Arc::clone(&streaming_io));
+            let full_probe_len = (256 * 1024).min(src.len as usize);
+            if probe_buf.len() < full_probe_len {
+                if src.seek(SeekFrom::Start(probe_buf.len() as u64)).is_ok() {
+                    let old_len = probe_buf.len();
+                    probe_buf.resize(full_probe_len, 0);
+                    let mut got = old_len;
+                    while got < full_probe_len {
+                        match src.read(&mut probe_buf[got..]) {
+                            Ok(0) => break,
+                            Ok(n) => got += n,
+                            Err(_) => break,
+                        }
+                    }
+                    probe_buf.truncate(got);
+                }
+            }
+            if let Err(e) = src.seek(SeekFrom::Start(0)) {
+                return set_json_error(&mut st, &format!("Probe rewind error: {e}"));
+            }
+            let probe_data = ProbeData {
+                buf: &probe_buf,
+                ext: ext_hint.as_deref(),
+            };
+            let pick_container = |ctx: &RuntimeContext| -> Option<String> {
+                let candidates = ctx.containers.probe_candidates(&probe_data);
+                let by_ext = ext_hint
+                    .as_deref()
+                    .and_then(|e| ctx.containers.container_for_extension(e));
+                match (candidates.first(), by_ext) {
+                    (Some(c), _) if c.score >= PROBE_SCORE_EXTENSION => Some(c.name.to_string()),
+                    (_, Some(name)) => Some(name.to_string()),
+                    (Some(c), _) => Some(c.name.to_string()),
+                    _ => None,
+                }
+            };
+            let core_open = pick_container(core_ctx).and_then(|name| {
+                core_ctx
+                    .containers
+                    .open_demuxer(&name, Box::new(src), &core_ctx.codecs)
+                    .map(decode_order::wrap)
+                    .ok()
+                    .map(|d| (name, d))
+            });
+            if let Some(ok) = core_open {
+                ok
+            } else {
+                #[cfg(feature = "full")]
+                {
+                    let full_ctx = &*FULL_REGISTRY;
+                    let src2 = HttpRangeSource::new(Arc::clone(&streaming_io));
+                    let Some(container) = pick_container(full_ctx) else {
+                        return set_json_error(&mut st, "Unsupported media container");
+                    };
+                    let d = match full_ctx
+                        .containers
+                        .open_demuxer(&container, Box::new(src2), &full_ctx.codecs)
+                        .map(decode_order::wrap)
+                    {
+                        Ok(d) => d,
+                        Err(e) => return set_json_error(&mut st, &format!("Demuxer error ({container}): {e}")),
+                    };
+                    (container, d)
+                }
+                #[cfg(not(feature = "full"))]
+                {
+                    return set_needs_full_error(&mut st, "Container requires full codec engine");
+                }
+            }
         };
 
         let mut streams: Vec<StreamInfo> = demuxer.streams().iter().take(256).cloned().collect();
@@ -318,7 +419,18 @@ pub unsafe extern "C" fn pt_open(ext_ptr: *const u8, ext_len: usize) -> i32 {
                 })
                 .collect()
         };
+        let needs_full = if cfg!(feature = "full") {
+            false
+        } else {
+            let video_needs_full = first_video.is_some() && mse_cfg.is_none() && webcodecs_hint.is_none();
+            let audio_needs_full = first_audio
+                .and_then(|ai| streams.iter().find(|s| s.index == ai))
+                .is_some_and(|s| !can_decode(&s.params));
+            video_needs_full || audio_needs_full
+        };
         let manifest = json!({
+            "tier": ENGINE_TIER,
+            "needsFull": needs_full,
             "container": container,
             "duration": duration_secs,
             "width": mse_cfg.as_ref().map_or(width, |c| c.width),
@@ -368,6 +480,7 @@ pub unsafe extern "C" fn pt_open(ext_ptr: *const u8, ext_len: usize) -> i32 {
             video_hidden: false,
             replaying_hidden_gop: false,
             hidden_gops: VecDeque::new(),
+            hidden_wc_gops: VecDeque::new(),
             hidden_gop_bytes: 0,
             mse_gop: Vec::new(),
             mse_seq: 0,
@@ -401,6 +514,7 @@ pub extern "C" fn pt_configure(video_stream: i32, audio_stream: i32, sub_stream:
         };
         sess.out_queue.clear();
         sess.hidden_gops.clear();
+        sess.hidden_wc_gops.clear();
         sess.hidden_gop_bytes = 0;
         sess.streaming_io.store(true, Ordering::Relaxed);
         let mut active = Vec::new();
@@ -415,6 +529,22 @@ pub extern "C" fn pt_configure(video_stream: i32, audio_stream: i32, sub_stream:
         }
         sess.demuxer.set_active_streams(&active);
         sess.rebuild_decoders();
+        #[cfg(not(feature = "full"))]
+        {
+            let sw_video_missing = sess.video_mode == VideoOutputMode::Software
+                && sess.video_idx.is_some()
+                && sess.video_dec.is_none();
+            let audio_missing = sess.audio_idx.is_some() && sess.audio_dec.is_none();
+            let sub_missing = sess.sub_idx.is_some()
+                && sess.sub_dec.is_none()
+                && !sess
+                    .sub_meta
+                    .as_ref()
+                    .is_some_and(|(_, cid)| matches!(cid.as_str(), "ass" | "ssa"));
+            if sw_video_missing || audio_missing || sub_missing {
+                return set_needs_full_error(&mut st, "Selected tracks require full codec engine");
+            }
+        }
         sess.controller.reset(
             0.0,
             0.0,
@@ -450,6 +580,7 @@ pub extern "C" fn pt_seek(target_secs: f64) -> i32 {
         sess.peek_packets.clear();
         sess.out_queue.clear();
         sess.hidden_gops.clear();
+        sess.hidden_wc_gops.clear();
         sess.hidden_gop_bytes = 0;
         sess.client_clock = clamped;
         sess.demux_eof = false;
@@ -735,6 +866,16 @@ pub unsafe extern "C" fn pt_cache_put_block(idx: u32, ptr: *const u8, len: usize
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn pt_cache_alloc_block(idx: u32, len: usize) -> *mut u8 {
+    controller::CACHE.with(|c| c.borrow_mut().alloc_block_slot(idx, len))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pt_cache_commit_block(idx: u32, len: usize) -> i32 {
+    controller::CACHE.with(|c| c.borrow_mut().commit_block_slot(idx, len))
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn pt_cache_take_read_req() -> u32 {
     controller::CACHE.with(|c| c.borrow_mut().take_read_req())
 }
@@ -791,118 +932,189 @@ pub extern "C" fn pt_cache_last_posted_block() -> i32 {
     controller::CACHE.with(|c| c.borrow().last_posted_block)
 }
 
+fn run_step_inner(st: &mut WasmState) -> i32 {
+    let prev_out = std::mem::take(&mut st.out_buf);
+    let Some(sess) = st.session.as_mut() else {
+        return set_json_error(st, "No open session");
+    };
+    if let Some(buf) = prev_out.into_owned_if_unique() {
+        sess.recycle_buf(buf);
+    }
+
+    let mut safety = 0usize;
+    while sess.out_queue.is_empty() && safety < 4096 {
+        safety += 1;
+        if sess.demux_eof {
+            sess.flush_eof();
+            break;
+        }
+        let next_pkt = if let Some(p) = sess.peek_packets.pop_front() {
+            Ok(p)
+        } else {
+            sess.demuxer.next_packet()
+        };
+        match next_pkt {
+            Ok(pkt) => {
+                if Some(pkt.stream_index) == sess.video_idx {
+                    sess.handle_video_packet(pkt);
+                } else if Some(pkt.stream_index) == sess.audio_idx {
+                    sess.handle_audio_packet(pkt);
+                } else if Some(pkt.stream_index) == sess.sub_idx {
+                    sess.handle_sub_packet(pkt);
+                }
+            }
+            Err(AvError::Eof) => {
+                sess.demux_eof = true;
+                sess.flush_eof();
+                break;
+            }
+            Err(e) => {
+                return set_json_error(st, &format!("Demux error: {e}"));
+            }
+        }
+    }
+    match sess.out_queue.pop_front() {
+        // A 4,096-packet slice that skipped pre-seek TrueHD or hidden video is not EOF; yield 9 so the Worker pumps again.
+        None => if sess.demux_eof { STEP_EOF } else { STEP_YIELD },
+        Some(OutItem::MseInit(data)) => {
+            st.out_buf = OutBytes::Owned(data);
+            st.out_pts = 0.0;
+            st.out_dur = 0.0;
+            STEP_MSE_INIT
+        }
+        Some(OutItem::MseSegment { data, start, end, key_ms }) => {
+            sess.controller.on_mse_segment(start, end, key_ms);
+            st.out_buf = OutBytes::Owned(data);
+            st.out_pts = start;
+            st.out_dur = end;
+            st.out_w = key_ms;
+            STEP_MSE_SEGMENT
+        }
+        Some(OutItem::VideoRgba { data, pts, w, h }) => {
+            sess.controller.on_video_frame(pts);
+            st.out_buf = OutBytes::Owned(data);
+            st.out_pts = pts;
+            st.out_w = w;
+            st.out_h = h;
+            STEP_VIDEO_RGBA
+        }
+        Some(OutItem::VideoYuv420 { data, pts, w, h, matrix_id, full_range }) => {
+            sess.controller.on_video_frame(pts);
+            st.out_buf = OutBytes::Owned(data);
+            st.out_pts = pts;
+            st.out_w = w;
+            st.out_h = h;
+            st.out_x = i32::from(matrix_id);
+            st.out_y = i32::from(full_range);
+            STEP_VIDEO_YUV420
+        }
+        Some(OutItem::VideoPacket { data, pts, dur, keyframe }) => {
+            st.out_buf = OutBytes::Shared(data);
+            st.out_pts = pts;
+            st.out_dur = dur;
+            st.out_w = u32::from(keyframe);
+            STEP_VIDEO_PACKET
+        }
+        Some(OutItem::AudioPlanarF32 { data, pts, rate, frames }) => {
+            sess.controller.on_audio_chunk(rate, frames);
+            st.out_buf = OutBytes::Owned(data);
+            st.out_pts = pts;
+            st.out_rate = rate;
+            st.out_samples = frames;
+            STEP_AUDIO_PLANAR_F32
+        }
+        Some(OutItem::SubText { text, start, end }) => {
+            st.out_buf = OutBytes::Owned(text);
+            st.out_pts = start;
+            st.out_dur = end;
+            STEP_SUB_TEXT
+        }
+        Some(OutItem::SubBitmap { rgba, start, end, x, y, w, h, cw, ch }) => {
+            st.out_buf = OutBytes::Owned(rgba);
+            st.out_pts = start;
+            st.out_dur = end;
+            st.out_x = x;
+            st.out_y = y;
+            st.out_w = w;
+            st.out_h = h;
+            st.out_cw = cw;
+            st.out_ch = ch;
+            STEP_SUB_BITMAP
+        }
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn pt_step() -> i32 {
+    STATE.with(|cell| run_step_inner(&mut cell.borrow_mut()))
+}
+
+/// Fused Worker pump step: checks block-yield, advances media clock, decodes/muxes one item,
+/// drains pending cache read request, computes buffered-ahead + MSE evict cap, and writes all
+/// outputs into `StepSlot` in one FFI call instead of ~15 separate calls.
+#[unsafe(no_mangle)]
+pub extern "C" fn pt_step_fast(
+    now_wall_ms: f64,
+    clock_playing: i32,
+    streaming_mode: i32,
+    page_hidden: i32,
+    stream_len: u64,
+    now_perf_ms: f64,
+    wc_span_sec: f64,
+    wc_in_flight: u32,
+) -> i32 {
     STATE.with(|cell| {
         let mut st = cell.borrow_mut();
-        let prev_out = std::mem::take(&mut st.out_buf);
-        let code = {
-            let Some(sess) = st.session.as_mut() else {
-                return set_json_error(&mut st, "No open session");
+        let yield_flags = controller::CACHE.with(|c| {
+            c.borrow_mut().should_yield_for_next_block(
+                streaming_mode != 0,
+                page_hidden != 0,
+                stream_len,
+                now_perf_ms,
+            )
+        });
+        st.step_slot.yield_flags = yield_flags;
+        if (yield_flags & 1) != 0 {
+            st.step_slot.read_req = 0;
+            return STEP_YIELD_BLOCK;
+        }
+        if clock_playing != 0
+            && let Some(sess) = st.session.as_mut()
+        {
+            sess.client_clock = sess.controller.media_time(now_wall_ms).max(0.0);
+        }
+        let code = run_step_inner(&mut st);
+        let read_req = controller::CACHE.with(|c| c.borrow_mut().take_read_req());
+        let (max_evict_cap, buffered_ahead) = if let Some(sess) = st.session.as_ref() {
+            let cap = if code == STEP_MSE_SEGMENT {
+                sess.controller.max_safe_evict_cap(st.out_dur, 1.5)
+            } else {
+                0.0
             };
-            sess.recycle_buf(prev_out);
-
-            let mut safety = 0usize;
-            while sess.out_queue.is_empty() && safety < 4096 {
-                safety += 1;
-                if sess.demux_eof {
-                    sess.flush_eof();
-                    break;
-                }
-                let next_pkt = if let Some(p) = sess.peek_packets.pop_front() {
-                    Ok(p)
-                } else {
-                    sess.demuxer.next_packet()
-                };
-                match next_pkt {
-                    Ok(pkt) => {
-                        if Some(pkt.stream_index) == sess.video_idx {
-                            sess.handle_video_packet(pkt);
-                        } else if Some(pkt.stream_index) == sess.audio_idx {
-                            sess.handle_audio_packet(pkt);
-                        } else if Some(pkt.stream_index) == sess.sub_idx {
-                            sess.handle_sub_packet(pkt);
-                        }
-                    }
-                    Err(AvError::Eof) => {
-                        sess.demux_eof = true;
-                        sess.flush_eof();
-                        break;
-                    }
-                    Err(e) => {
-                        return set_json_error(&mut st, &format!("Demux error: {e}"));
-                    }
-                }
-            }
-            match sess.out_queue.pop_front() {
-                // A 4,096-packet slice that skipped pre-seek TrueHD or hidden video is not EOF; yield 9 so the Worker pumps again.
-                None => return if sess.demux_eof { STEP_EOF } else { STEP_YIELD },
-                Some(OutItem::MseInit(data)) => {
-                    st.out_buf = data;
-                    st.out_pts = 0.0;
-                    st.out_dur = 0.0;
-                    STEP_MSE_INIT
-                }
-                Some(OutItem::MseSegment { data, start, end, key_ms }) => {
-                    sess.controller.on_mse_segment(start, end, key_ms);
-                    st.out_buf = data;
-                    st.out_pts = start;
-                    st.out_dur = end;
-                    st.out_w = key_ms;
-                    STEP_MSE_SEGMENT
-                }
-                Some(OutItem::VideoRgba { data, pts, w, h }) => {
-                    sess.controller.on_video_frame(pts);
-                    st.out_buf = data;
-                    st.out_pts = pts;
-                    st.out_w = w;
-                    st.out_h = h;
-                    STEP_VIDEO_RGBA
-                }
-                Some(OutItem::VideoYuv420 { data, pts, w, h, matrix_id, full_range }) => {
-                    sess.controller.on_video_frame(pts);
-                    st.out_buf = data;
-                    st.out_pts = pts;
-                    st.out_w = w;
-                    st.out_h = h;
-                    st.out_x = i32::from(matrix_id);
-                    st.out_y = i32::from(full_range);
-                    STEP_VIDEO_YUV420
-                }
-                Some(OutItem::VideoPacket { data, pts, dur, keyframe }) => {
-                    st.out_buf = data;
-                    st.out_pts = pts;
-                    st.out_dur = dur;
-                    st.out_w = u32::from(keyframe);
-                    STEP_VIDEO_PACKET
-                }
-                Some(OutItem::AudioPlanarF32 { data, pts, rate, frames }) => {
-                    sess.controller.on_audio_chunk(rate, frames);
-                    st.out_buf = data;
-                    st.out_pts = pts;
-                    st.out_rate = rate;
-                    st.out_samples = frames;
-                    STEP_AUDIO_PLANAR_F32
-                }
-                Some(OutItem::SubText { text, start, end }) => {
-                    st.out_buf = text;
-                    st.out_pts = start;
-                    st.out_dur = end;
-                    STEP_SUB_TEXT
-                }
-                Some(OutItem::SubBitmap { rgba, start, end, x, y, w, h, cw, ch }) => {
-                    st.out_buf = rgba;
-                    st.out_pts = start;
-                    st.out_dur = end;
-                    st.out_x = x;
-                    st.out_y = y;
-                    st.out_w = w;
-                    st.out_h = h;
-                    st.out_cw = cw;
-                    st.out_ch = ch;
-                    STEP_SUB_BITMAP
-                }
-            }
+            let ahead = u32::from(sess.controller.buffered_ahead(now_wall_ms, wc_span_sec, wc_in_flight));
+            (cap, ahead)
+        } else {
+            (0.0, 0)
+        };
+        st.step_slot = StepSlot {
+            pts: st.out_pts,
+            dur: st.out_dur,
+            max_evict_cap,
+            reserved_f64: 0.0,
+            ptr: st.out_buf.as_ptr() as usize as u32,
+            len: st.out_buf.len() as u32,
+            w: st.out_w,
+            h: st.out_h,
+            x: st.out_x,
+            y: st.out_y,
+            cw: st.out_cw,
+            ch: st.out_ch,
+            rate: st.out_rate,
+            samples: st.out_samples,
+            read_req,
+            yield_flags,
+            buffered_ahead,
+            reserved_u32: 0,
         };
         code
     })
@@ -913,6 +1125,7 @@ pub extern "C" fn pt_close() {
     STATE.with(|cell| {
         let mut st = cell.borrow_mut();
         st.session = None;
-        st.out_buf = Vec::new();
+        st.out_buf = OutBytes::Owned(Vec::new());
+        st.json_buf = Vec::new();
     });
 }

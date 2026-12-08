@@ -34,6 +34,20 @@ pub unsafe fn bytes<'a>(ptr: *const u8, len: usize) -> &'a [u8] {
     unsafe { std::slice::from_raw_parts(ptr, len) }
 }
 
+/// Fallible raw allocation for the Worker; returns null on OOM instead of trapping the WASM module.
+pub fn alloc_buf(len: usize) -> *mut u8 {
+    if len == 0 {
+        return core::ptr::null_mut();
+    }
+    let mut v = Vec::<u8>::new();
+    if v.try_reserve_exact(len).is_err() {
+        return core::ptr::null_mut();
+    }
+    let ptr = v.as_mut_ptr();
+    std::mem::forget(v);
+    ptr
+}
+
 /// The block behind a `pt_alloc` pointer.
 ///
 /// # Safety
@@ -255,4 +269,197 @@ pub fn downmix_s32le_simd(
         dl[i] = l.clamp(-1.0, 1.0);
         dr[i] = r.clamp(-1.0, 1.0);
     }
+}
+
+/// SIMD128 deinterleave + NaN guard + clamp for stereo interleaved f32le PCM (4 stereo frames/iter).
+#[cfg(target_arch = "wasm32")]
+pub fn deinterleave_f32le_stereo_simd(plane: &[u8], avail: usize, dl: &mut [f32], dr: &mut [f32]) {
+    let n = avail.min(dl.len()).min(dr.len()).min(plane.len() / 8);
+    let vecs = n / 4;
+    let min_v = f32x4_splat(-1.0);
+    let max_v = f32x4_splat(1.0);
+    let zero_v = f32x4_splat(0.0);
+    let sp = plane.as_ptr();
+    let lp = dl.as_mut_ptr();
+    let rp = dr.as_mut_ptr();
+    for i in 0..vecs {
+        unsafe {
+            // Each load holds [L0, R0, L1, R1] and [L2, R2, L3, R3].
+            let a = v128_load(sp.add(i * 32) as *const v128);
+            let b = v128_load(sp.add(i * 32 + 16) as *const v128);
+            let l_raw = i32x4_shuffle::<0, 2, 4, 6>(a, b);
+            let r_raw = i32x4_shuffle::<1, 3, 5, 7>(a, b);
+            let l_clean = v128_bitselect(l_raw, zero_v, f32x4_eq(l_raw, l_raw));
+            let r_clean = v128_bitselect(r_raw, zero_v, f32x4_eq(r_raw, r_raw));
+            v128_store(lp.add(i * 4) as *mut v128, f32x4_pmax(min_v, f32x4_pmin(max_v, l_clean)));
+            v128_store(rp.add(i * 4) as *mut v128, f32x4_pmax(min_v, f32x4_pmin(max_v, r_clean)));
+        }
+    }
+    for i in (vecs * 4)..n {
+        let base = i * 8;
+        let l = f32::from_le_bytes([plane[base], plane[base + 1], plane[base + 2], plane[base + 3]]);
+        let r = f32::from_le_bytes([plane[base + 4], plane[base + 5], plane[base + 6], plane[base + 7]]);
+        dl[i] = if l.is_finite() { l.clamp(-1.0, 1.0) } else { 0.0 };
+        dr[i] = if r.is_finite() { r.clamp(-1.0, 1.0) } else { 0.0 };
+    }
+}
+
+/// SIMD128 deinterleave + scale for stereo interleaved s16le PCM (4 stereo frames/iter).
+#[cfg(target_arch = "wasm32")]
+pub fn deinterleave_s16le_stereo_simd(plane: &[u8], avail: usize, dl: &mut [f32], dr: &mut [f32]) {
+    const SCALE: f32 = 1.0 / 32768.0;
+    let n = avail.min(dl.len()).min(dr.len()).min(plane.len() / 4);
+    let vecs = n / 4;
+    let scale_v = f32x4_splat(SCALE);
+    let sp = plane.as_ptr();
+    let lp = dl.as_mut_ptr();
+    let rp = dr.as_mut_ptr();
+    for i in 0..vecs {
+        unsafe {
+            // [L0, R0, L1, R1, L2, R2, L3, R3] as i16x8
+            let v = v128_load(sp.add(i * 16) as *const v128);
+            let l_i16 = i16x8_shuffle::<0, 2, 4, 6, 0, 2, 4, 6>(v, v);
+            let r_i16 = i16x8_shuffle::<1, 3, 5, 7, 1, 3, 5, 7>(v, v);
+            let l_f = f32x4_mul(f32x4_convert_i32x4(i32x4_extend_low_i16x8(l_i16)), scale_v);
+            let r_f = f32x4_mul(f32x4_convert_i32x4(i32x4_extend_low_i16x8(r_i16)), scale_v);
+            v128_store(lp.add(i * 4) as *mut v128, l_f);
+            v128_store(rp.add(i * 4) as *mut v128, r_f);
+        }
+    }
+    for i in (vecs * 4)..n {
+        let base = i * 4;
+        dl[i] = i16::from_le_bytes([plane[base], plane[base + 1]]) as f32 * SCALE;
+        dr[i] = i16::from_le_bytes([plane[base + 2], plane[base + 3]]) as f32 * SCALE;
+    }
+}
+
+/// SIMD128 planar s16le accumulate into stereo f32 buffers (8 samples/iter).
+#[cfg(target_arch = "wasm32")]
+pub fn accum_s16le_plane_simd(src_bytes: &[u8], sl: f32, sr: f32, dst_l: &mut [f32], dst_r: &mut [f32]) {
+    let n = dst_l.len().min(dst_r.len()).min(src_bytes.len() / 2);
+    let vecs = n / 8;
+    let sl_v = f32x4_splat(sl);
+    let sr_v = f32x4_splat(sr);
+    let sp = src_bytes.as_ptr();
+    let lp = dst_l.as_mut_ptr();
+    let rp = dst_r.as_mut_ptr();
+    for i in 0..vecs {
+        unsafe {
+            let raw = v128_load(sp.add(i * 16) as *const v128);
+            let f_lo = f32x4_convert_i32x4(i32x4_extend_low_i16x8(raw));
+            let f_hi = f32x4_convert_i32x4(i32x4_extend_high_i16x8(raw));
+            if sl != 0.0 {
+                let cl0 = v128_load(lp.add(i * 8) as *const v128);
+                let cl1 = v128_load(lp.add(i * 8 + 4) as *const v128);
+                v128_store(lp.add(i * 8) as *mut v128, f32x4_add(cl0, f32x4_mul(f_lo, sl_v)));
+                v128_store(lp.add(i * 8 + 4) as *mut v128, f32x4_add(cl1, f32x4_mul(f_hi, sl_v)));
+            }
+            if sr != 0.0 {
+                let cr0 = v128_load(rp.add(i * 8) as *const v128);
+                let cr1 = v128_load(rp.add(i * 8 + 4) as *const v128);
+                v128_store(rp.add(i * 8) as *mut v128, f32x4_add(cr0, f32x4_mul(f_lo, sr_v)));
+                v128_store(rp.add(i * 8 + 4) as *mut v128, f32x4_add(cr1, f32x4_mul(f_hi, sr_v)));
+            }
+        }
+    }
+    for i in (vecs * 8)..n {
+        let s = i16::from_le_bytes([src_bytes[i * 2], src_bytes[i * 2 + 1]]) as f32;
+        dst_l[i] += s * sl;
+        dst_r[i] += s * sr;
+    }
+}
+
+/// SIMD128 planar s32le accumulate into stereo f32 buffers (4 samples/iter).
+#[cfg(target_arch = "wasm32")]
+pub fn accum_s32le_plane_simd(src_bytes: &[u8], sl: f32, sr: f32, dst_l: &mut [f32], dst_r: &mut [f32]) {
+    let n = dst_l.len().min(dst_r.len()).min(src_bytes.len() / 4);
+    let vecs = n / 4;
+    let sl_v = f32x4_splat(sl);
+    let sr_v = f32x4_splat(sr);
+    let sp = src_bytes.as_ptr();
+    let lp = dst_l.as_mut_ptr();
+    let rp = dst_r.as_mut_ptr();
+    for i in 0..vecs {
+        unsafe {
+            let f = f32x4_convert_i32x4(v128_load(sp.add(i * 16) as *const v128));
+            if sl != 0.0 {
+                let cl = v128_load(lp.add(i * 4) as *const v128);
+                v128_store(lp.add(i * 4) as *mut v128, f32x4_add(cl, f32x4_mul(f, sl_v)));
+            }
+            if sr != 0.0 {
+                let cr = v128_load(rp.add(i * 4) as *const v128);
+                v128_store(rp.add(i * 4) as *mut v128, f32x4_add(cr, f32x4_mul(f, sr_v)));
+            }
+        }
+    }
+    for i in (vecs * 4)..n {
+        let b = &src_bytes[i * 4..i * 4 + 4];
+        let s = i32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f32;
+        dst_l[i] += s * sl;
+        dst_r[i] += s * sr;
+    }
+}
+
+/// SIMD128 2x2 box-filter for 4:4:4 -> 4:2:0 chroma subsampling (8 output pixels/iter).
+#[cfg(target_arch = "wasm32")]
+pub fn subsample_444_row_simd(row0: &[u8], row1: &[u8], drow: &mut [u8]) {
+    let cwu = drow.len().min(row0.len() / 2).min(row1.len() / 2);
+    let chunks8 = cwu / 8;
+    let r0p = row0.as_ptr();
+    let r1p = row1.as_ptr();
+    let dp = drow.as_mut_ptr();
+    for i in 0..chunks8 {
+        unsafe {
+            let v0 = v128_load(r0p.add(i * 16) as *const v128);
+            let v1 = v128_load(r1p.add(i * 16) as *const v128);
+            // Average vertically first, then pair horizontally via even/odd byte shuffles.
+            let vavg = u8x16_avgr(v0, v1);
+            let even = i8x16_shuffle::<0, 2, 4, 6, 8, 10, 12, 14, 0, 2, 4, 6, 8, 10, 12, 14>(vavg, vavg);
+            let odd = i8x16_shuffle::<1, 3, 5, 7, 9, 11, 13, 15, 1, 3, 5, 7, 9, 11, 13, 15>(vavg, vavg);
+            let out = u8x16_avgr(even, odd);
+            v128_store64_lane::<0>(out, dp.add(i * 8) as *mut u64);
+        }
+    }
+    for cx in (chunks8 * 8)..drow.len() {
+        let x0 = (cx * 2).min(row0.len().saturating_sub(1));
+        let x1 = (cx * 2 + 1).min(row0.len().saturating_sub(1));
+        let sum = u16::from(row0[x0]) + u16::from(row0[x1]) + u16::from(row1[x0]) + u16::from(row1[x1]) + 2;
+        drow[cx] = (sum >> 2) as u8;
+    }
+}
+
+/// Fast SIMD128 scan for first and last non-transparent pixel (`alpha != 0`) in an RGBA row.
+#[cfg(target_arch = "wasm32")]
+pub fn find_nonzero_alpha_bounds(row: &[u8]) -> Option<(usize, usize)> {
+    let px_count = row.len() / 4;
+    let chunks4 = px_count / 4;
+    let alpha_mask = u32x4_splat(0xFF00_0000);
+    let zero = i32x4_splat(0);
+    let rp = row.as_ptr();
+    let mut first: Option<usize> = None;
+    let mut last = 0usize;
+    for i in 0..chunks4 {
+        let m = unsafe {
+            let v = v128_load(rp.add(i * 16) as *const v128);
+            let a = v128_and(v, alpha_mask);
+            i32x4_bitmask(i32x4_ne(a, zero))
+        };
+        if m != 0 {
+            let lo = (m.trailing_zeros() as usize) + i * 4;
+            let hi = (3 - (m as u8).leading_zeros().saturating_sub(4) as usize) + i * 4;
+            if first.is_none() {
+                first = Some(lo);
+            }
+            last = hi;
+        }
+    }
+    for px in (chunks4 * 4)..px_count {
+        if row[px * 4 + 3] != 0 {
+            if first.is_none() {
+                first = Some(px);
+            }
+            last = px;
+        }
+    }
+    first.map(|f| (f, last))
 }

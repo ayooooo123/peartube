@@ -84,6 +84,7 @@ pub struct ComponentCurve {
 }
 
 impl ComponentCurve {
+    #[cfg(test)]
     pub fn identity_p81() -> Self {
         Self {
             pivots: vec![0, 1023],

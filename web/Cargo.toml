@@ -10,17 +10,55 @@ publish = false
 name = "peartube_web"
 crate-type = ["cdylib"]
 
+[features]
+default = ["full"]
+# Full browser engine: all 70+ peartube-media containers, software video/audio/subtitle decoders.
+full = ["lite", "dep:codecs", "dep:oxideav-pixfmt"]
+# Instant-start browser core: primary streaming containers (MKV/WebM, MP4/M4V, MPEG-TS),
+# cinema/music audio decoders (AAC, AC-3/E-AC-3, TrueHD, DTS, Opus, MP3, FLAC, LPCM),
+# text & bitmap subtitles, and fMP4/WebM remuxer. Exotic containers or software video
+# decoders upgrade seamlessly on demand to the full module.
+lite = [
+    "dep:oxideav-mkv",
+    "dep:oxideav-mp4",
+    "dep:oxideav-mpegts",
+    "dep:oxideav-aac",
+    "dep:oxideav-ac3",
+    "dep:oxideav-opus",
+    "dep:oxideav-mp3",
+    "dep:oxideav-flac",
+    "dep:codec-mlp",
+    "dep:codec-dca",
+    "dep:codec-lpcm",
+    "dep:subs-text",
+    "dep:subs-bitmap",
+]
+
 [dependencies]
 serde_json = "1"
 talc = { version = "4.4", default-features = false, features = ["lock_api"] }
-oxideav-core = "*"
-oxideav-pixfmt = "*"
+oxideav-core = { version = "*", features = ["decode-only"] }
+oxideav-pixfmt = { version = "*", features = ["decode-only"], optional = true }
 # The decode-order demux wrapper reads picture order counts straight from the
 # bitstream, so the browser muxes display times instead of decode times.
 oxideav-h264 = "*"
 oxideav-h265 = "*"
-codecs = { git = "https://github.com/ayooooo123/peartube-media", rev = "e0c77cda153f5bf9ab238c40b287e2d7099e15a9" }
+# Core containers, audio decoders, and subtitles for instant-start `lite` tier + lazy `full` fast-path.
+oxideav-mkv = { version = "*", optional = true }
+oxideav-mp4 = { version = "*", optional = true }
+oxideav-mpegts = { version = "*", optional = true }
+oxideav-aac = { version = "*", optional = true }
+oxideav-ac3 = { version = "*", optional = true }
+oxideav-opus = { version = "*", optional = true }
+oxideav-mp3 = { version = "*", optional = true }
+oxideav-flac = { version = "*", optional = true }
+codecs = { git = "https://github.com/ayooooo123/peartube-media", rev = "e0c77cda153f5bf9ab238c40b287e2d7099e15a9", optional = true }
 audio-trim = { git = "https://github.com/ayooooo123/peartube-media", rev = "e0c77cda153f5bf9ab238c40b287e2d7099e15a9" }
+codec-mlp = { git = "https://github.com/ayooooo123/peartube-media", rev = "e0c77cda153f5bf9ab238c40b287e2d7099e15a9", optional = true }
+codec-dca = { git = "https://github.com/ayooooo123/peartube-media", rev = "e0c77cda153f5bf9ab238c40b287e2d7099e15a9", optional = true }
+codec-lpcm = { git = "https://github.com/ayooooo123/peartube-media", rev = "e0c77cda153f5bf9ab238c40b287e2d7099e15a9", optional = true }
+subs-text = { git = "https://github.com/ayooooo123/peartube-media", rev = "e0c77cda153f5bf9ab238c40b287e2d7099e15a9", optional = true }
+subs-bitmap = { git = "https://github.com/ayooooo123/peartube-media", rev = "e0c77cda153f5bf9ab238c40b287e2d7099e15a9", optional = true }
 
 [lints.clippy]
 todo = "deny"
@@ -33,6 +71,36 @@ codegen-units = 1
 strip = true
 panic = "abort"
 opt-level = 3
+
+# Size-optimize every cold crate with LLVM minsize (`"z"`), keeping core runtime + hot decoders at O3.
+[profile.release.package."*"]
+opt-level = "z"
+[profile.release.package.oxideav-core]
+opt-level = 3
+[profile.release.package.talc]
+opt-level = 3
+[profile.release.package.oxideav-h264]
+opt-level = 3
+[profile.release.package.oxideav-h265]
+opt-level = 3
+[profile.release.package.oxideav-mpeg4video]
+opt-level = 3
+[profile.release.package.oxideav-mpeg12video]
+opt-level = 3
+[profile.release.package.codec-wmv]
+opt-level = 3
+[profile.release.package.codec-mlp]
+opt-level = 3
+[profile.release.package.oxideav-aac]
+opt-level = 3
+[profile.release.package.oxideav-ac3]
+opt-level = 3
+[profile.release.package.oxideav-mp3]
+opt-level = 3
+[profile.release.package.oxideav-av1]
+opt-level = "s"
+[profile.release.package.oxideav-vp9]
+opt-level = "s"
 
 # BEGIN pin-oxideav
 [patch.crates-io]

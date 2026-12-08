@@ -29,9 +29,30 @@ if not block:
     sys.exit("peartube-media/Cargo.toml has no pin-oxideav block")
 pattern = re.compile(r"# BEGIN pin-oxideav\n.*?# END pin-oxideav\n", re.S)
 
-def preserve_features(match):
-    feat = re.search(r'(,\s*features\s*=\s*\[[^\]]*\])', match.group(0))
-    return feat.group(1) if feat else ""
+MEDIA_CRATES = (
+    "player",
+    "codecs",
+    "audio-trim",
+    "codec-mlp",
+    "codec-dca",
+    "codec-lpcm",
+    "codec-mp2",
+    "subs-text",
+    "subs-bitmap",
+    "subs-cc",
+)
+
+def preserve_options(match):
+    opts = []
+    for pat in (
+        r'(,\s*default-features\s*=\s*(?:true|false))',
+        r'(,\s*features\s*=\s*\[[^\]]*\])',
+        r'(,\s*optional\s*=\s*(?:true|false))',
+    ):
+        m = re.search(pat, match.group(0))
+        if m:
+            opts.append(m.group(1))
+    return "".join(opts)
 
 if local_mode:
     def rewrite_patch_paths(patch_text, manifest_dir):
@@ -45,10 +66,10 @@ if local_mode:
     for manifest in manifests:
         text = manifest.read_text()
         rel_crates = os.path.relpath(media / "crates", manifest.parent).replace("\\", "/")
-        for crate in ("player", "codecs", "audio-trim"):
+        for crate in MEDIA_CRATES:
             text = re.sub(
                 rf'^({re.escape(crate)}\s*=\s*\{{[^\n]*\}})',
-                lambda m, c=crate: f'{c} = {{ path = "{rel_crates}/{c}"{preserve_features(m)} }}',
+                lambda m, c=crate: f'{c} = {{ path = "{rel_crates}/{c}"{preserve_options(m)} }}',
                 text,
                 flags=re.M,
             )
@@ -63,10 +84,10 @@ else:
         sys.exit(f"peartube-media {rev[:9]} is not pushed (pass --local to wire local path)")
     for manifest in manifests:
         text = manifest.read_text()
-        for crate in ("player", "codecs", "audio-trim"):
+        for crate in MEDIA_CRATES:
             text = re.sub(
                 rf'^({re.escape(crate)}\s*=\s*\{{[^\n]*\}})',
-                lambda m, c=crate: f'{c} = {{ git = "https://github.com/ayooooo123/peartube-media", rev = "{rev}"{preserve_features(m)} }}',
+                lambda m, c=crate: f'{c} = {{ git = "https://github.com/ayooooo123/peartube-media", rev = "{rev}"{preserve_options(m)} }}',
                 text,
                 flags=re.M,
             )

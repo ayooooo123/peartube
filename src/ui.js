@@ -204,10 +204,11 @@ export const page = `<!doctype html>
      --card-step is the next tone up, for hover. Inside a lifted surface, --surface and --raised move up one tone
      too, so rows, tags, tiles and hovers keep the contrast they had on the old --surface fill.
      A lifted surface nested inside another one gets the same fill; no shipped DOM nests them.
-     --hero-end is the last stop of the hero scrim: --raised in dark, so the hero bottom reads on --bg; light keeps the dark scrim. */
-  :root { --card-fill: var(--raised); --card-step: color-mix(in srgb, var(--text) 4%, var(--raised)); --hero-end: var(--raised); }
-  html[data-theme='light'] { --card-fill: var(--surface); --card-step: var(--raised); --hero-end: rgba(6,7,10,.96); }
-  @media (prefers-color-scheme: light) { html[data-theme='system'], html:not([data-theme]) { --card-fill: var(--surface); --card-step: var(--raised); --hero-end: rgba(6,7,10,.96); } }
+     --hero-end is the last stop of the hero scrim: --raised in dark, so the hero bottom reads on --bg; light keeps the dark scrim.
+     --hero-lip is the top hero scrim layer: in dark it fades to --raised over the bottom fifth, so the left scrim does not hide the bottom edge; light has none. */
+  :root { --card-fill: var(--raised); --card-step: color-mix(in srgb, var(--text) 4%, var(--raised)); --hero-end: var(--raised); --hero-lip: linear-gradient(180deg, transparent 80%, var(--raised) 100%); }
+  html[data-theme='light'] { --card-fill: var(--surface); --card-step: var(--raised); --hero-end: rgba(6,7,10,.96); --hero-lip: none; }
+  @media (prefers-color-scheme: light) { html[data-theme='system'], html:not([data-theme]) { --card-fill: var(--surface); --card-step: var(--raised); --hero-end: rgba(6,7,10,.96); --hero-lip: none; } }
   .card, .find-link, .disc-follow-wrap, .person, .disc-bcreator, .tracks-tbl, .guide, .p2p-panel, .net-scene, .liked-pin, .prov-panel, .porch-slot, .yt-pick, #ytSave, dialog.sheet, dialog.menu, #castBar { --surface: var(--card-fill); --raised: var(--card-step); }
   .card { background: var(--card-fill); border: 0; box-shadow: var(--elevation-card, none); border-radius: var(--r-panel); padding: 18px; margin-bottom: 14px; }
   .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
@@ -1108,7 +1109,7 @@ export const page = `<!doctype html>
     .cinema-card, .cinema-skel { flex: 0 0 124px; width: 124px; min-width: 124px; max-width: 124px; }
   }
   .home-hero.music::before { display: none; }
-  .home-hero::after, .watch-hero::after, .tonight-card::after { content: ''; position: absolute; z-index: -1; inset: 0; pointer-events: none; background: linear-gradient(90deg, color-mix(in srgb, var(--bg) 82%, transparent), transparent 68%), linear-gradient(180deg, rgba(6,7,10,0) 0%, rgba(6,7,10,.02) 12%, rgba(6,7,10,.12) 28%, rgba(6,7,10,.38) 54%, rgba(6,7,10,.74) 80%, var(--hero-end) 100%); }
+  .home-hero::after, .watch-hero::after, .tonight-card::after { content: ''; position: absolute; z-index: -1; inset: 0; pointer-events: none; background: var(--hero-lip), linear-gradient(90deg, color-mix(in srgb, var(--bg) 82%, transparent), transparent 68%), linear-gradient(180deg, rgba(6,7,10,0) 0%, rgba(6,7,10,.02) 12%, rgba(6,7,10,.12) 28%, rgba(6,7,10,.38) 54%, rgba(6,7,10,.74) 80%, var(--hero-end) 100%); }
   .hero-backdrop { position: absolute; z-index: -2; inset: 0; width: 100%; height: 100%; object-fit: cover; pointer-events: none; }
   .hero-logo { max-width: min(320px, 72%); max-height: 76px; width: auto; height: auto; object-fit: contain; object-position: left bottom; filter: drop-shadow(0 2px 10px rgba(0,0,0,.85)); display: block; }
   .home-hero .eyebrow, .watch-hero .eyebrow, .tonight-card .eyebrow { font-size: 11px; font-weight: 700; letter-spacing: .13em; text-transform: uppercase; color: color-mix(in srgb, var(--pearl) 84%, transparent); }

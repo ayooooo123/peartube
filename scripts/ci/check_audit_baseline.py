@@ -273,7 +273,24 @@ def collect_findings(args: argparse.Namespace, root: Path) -> list[Finding]:
         cwd = manifest_dir if manifest_dir is not None else root
         proc = run_cmd(cmd, cwd)
         if proc.returncode != 0:
-            print(f"cargo clippy failed ({proc.returncode}):\n{proc.stderr.strip()}", file=sys.stderr)
+            rendered = []
+            for raw_line in proc.stdout.splitlines():
+                raw_line = raw_line.strip()
+                if not raw_line.startswith("{"):
+                    continue
+                try:
+                    item = json.loads(raw_line)
+                except json.JSONDecodeError:
+                    continue
+                if item.get("reason") == "compiler-message":
+                    msg = item.get("message") or {}
+                    if msg.get("level") == "error" and msg.get("rendered"):
+                        rendered.append(msg["rendered"].rstrip())
+            detail = "\n".join(rendered[:10])
+            print(
+                f"cargo clippy failed ({proc.returncode}):\n{detail}\n{proc.stderr.strip()}",
+                file=sys.stderr,
+            )
             sys.exit(2)
         return parse_clippy(proc.stdout, root, allowed_rules, manifest_dir, exclude_prefixes)
 

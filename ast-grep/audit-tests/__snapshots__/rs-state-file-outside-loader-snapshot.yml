@@ -1,0 +1,29 @@
+id: rs-state-file-outside-loader
+snapshots:
+  ? |
+    fn decode(bytes: &[u8]) -> Vec<u32> {
+        let Ok(v) = serde_json::from_slice::<Vec<u32>>(bytes) else {
+            return Vec::new();
+        };
+        v
+    }
+  : labels:
+    - source: |-
+        let Ok(v) = serde_json::from_slice::<Vec<u32>>(bytes) else {
+                return Vec::new();
+            };
+      style: primary
+      start: 42
+      end: 136
+  ? |
+    fn load(path: &std::path::Path) -> Settings {
+        std::fs::read(path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Settings>(&bytes).ok())
+            .unwrap_or_default()
+    }
+  : labels:
+    - source: serde_json::from_slice::<Settings>(&bytes).ok()
+      style: primary
+      start: 110
+      end: 157

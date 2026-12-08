@@ -1,0 +1,36 @@
+id: js-state-file-outside-loader
+snapshots:
+  const data = JSON.parse(fs.readFileSync(file, 'utf8')):
+    labels:
+    - source: JSON.parse(fs.readFileSync(file, 'utf8'))
+      style: primary
+      start: 13
+      end: 54
+  const data = JSON.parse(readFileSync(file, 'utf8')):
+    labels:
+    - source: JSON.parse(readFileSync(file, 'utf8'))
+      style: primary
+      start: 13
+      end: 51
+  ? |
+    function load(path) {
+      const raw = readFileSync(path, 'utf8')
+      return JSON.parse(raw)
+    }
+  : labels:
+    - source: JSON.parse(raw)
+      style: primary
+      start: 72
+      end: 87
+    - source: const raw = readFileSync(path, 'utf8')
+      style: secondary
+      start: 24
+      end: 62
+    - source: |-
+        {
+          const raw = readFileSync(path, 'utf8')
+          return JSON.parse(raw)
+        }
+      style: secondary
+      start: 20
+      end: 89

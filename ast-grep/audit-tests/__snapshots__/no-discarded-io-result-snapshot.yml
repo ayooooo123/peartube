@@ -1,0 +1,20 @@
+id: no-discarded-io-result
+snapshots:
+  ? |
+    fn save(path: &std::path::Path, tmp: &std::path::Path) {
+        let _ = std::fs::rename(tmp, path);
+    }
+  : labels:
+    - source: let _ = std::fs::rename(tmp, path);
+      style: primary
+      start: 61
+      end: 96
+  ? |
+    fn truncate(file: &std::fs::File, size: u64) {
+        let _ = file.set_len(size);
+    }
+  : labels:
+    - source: let _ = file.set_len(size);
+      style: primary
+      start: 51
+      end: 78

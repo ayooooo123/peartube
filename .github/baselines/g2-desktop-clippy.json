@@ -6,6 +6,64 @@
     "clippy::let_underscore_future",
     "clippy::let_underscore_must_use"
   ],
-  "total": 0,
-  "files": {}
+  "total": 344,
+  "files": {
+    "desktop/src/api.rs": {
+      "clippy::let_underscore_must_use": 21
+    },
+    "desktop/src/app.rs": {
+      "clippy::let_underscore_must_use": 171
+    },
+    "desktop/src/discover_video.rs": {
+      "clippy::let_underscore_must_use": 4
+    },
+    "desktop/src/external_settings.rs": {
+      "clippy::let_underscore_must_use": 3
+    },
+    "desktop/src/external_ui.rs": {
+      "clippy::let_underscore_must_use": 20
+    },
+    "desktop/src/keychain.rs": {
+      "clippy::let_underscore_must_use": 1
+    },
+    "desktop/src/liked_songs.rs": {
+      "clippy::let_underscore_must_use": 2
+    },
+    "desktop/src/listen.rs": {
+      "clippy::let_underscore_must_use": 6
+    },
+    "desktop/src/main.rs": {
+      "clippy::let_underscore_must_use": 5
+    },
+    "desktop/src/media_source.rs": {
+      "clippy::let_underscore_must_use": 2
+    },
+    "desktop/src/music.rs": {
+      "clippy::let_underscore_must_use": 3
+    },
+    "desktop/src/pip.rs": {
+      "clippy::let_underscore_must_use": 11
+    },
+    "desktop/src/play.rs": {
+      "clippy::let_underscore_must_use": 6
+    },
+    "desktop/src/receiver_main.rs": {
+      "clippy::let_underscore_must_use": 65
+    },
+    "desktop/src/receiver_state.rs": {
+      "clippy::let_underscore_must_use": 3
+    },
+    "desktop/src/settings_screen.rs": {
+      "clippy::let_underscore_must_use": 10
+    },
+    "desktop/src/soundfont.rs": {
+      "clippy::let_underscore_must_use": 2
+    },
+    "desktop/src/soundfont/storage.rs": {
+      "clippy::let_underscore_must_use": 1
+    },
+    "desktop/src/worker.rs": {
+      "clippy::let_underscore_must_use": 8
+    }
+  }
 }

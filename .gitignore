@@ -148,3 +148,5 @@ settings.json
 *.pfx
 *.jks
 *.keystore
+__pycache__/
+*.pyc

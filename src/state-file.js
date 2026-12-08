@@ -68,12 +68,12 @@ function decodeUtf8Strict(bytes) {
       }
       const b1 = bytes[i + 1]
       const b2 = bytes[i + 2]
-      const okB1 =
-        b0 === 0xe0
-          ? b1 >= 0xa0 && b1 <= 0xbf
-          : b0 === 0xed
-            ? b1 >= 0x80 && b1 <= 0x9f
-            : b1 >= 0x80 && b1 <= 0xbf
+      let okB1 = b1 >= 0x80 && b1 <= 0xbf
+      if (b0 === 0xe0) {
+        okB1 = b1 >= 0xa0 && b1 <= 0xbf
+      } else if (b0 === 0xed) {
+        okB1 = b1 >= 0x80 && b1 <= 0x9f
+      }
       if (!okB1 || (b2 & 0xc0) !== 0x80) {
         throw new Error(`Invalid UTF-8 sequence at byte offset ${i}`)
       }
@@ -85,12 +85,12 @@ function decodeUtf8Strict(bytes) {
       const b1 = bytes[i + 1]
       const b2 = bytes[i + 2]
       const b3 = bytes[i + 3]
-      const okB1 =
-        b0 === 0xf0
-          ? b1 >= 0x90 && b1 <= 0xbf
-          : b0 === 0xf4
-            ? b1 >= 0x80 && b1 <= 0x8f
-            : b1 >= 0x80 && b1 <= 0xbf
+      let okB1 = b1 >= 0x80 && b1 <= 0xbf
+      if (b0 === 0xf0) {
+        okB1 = b1 >= 0x90 && b1 <= 0xbf
+      } else if (b0 === 0xf4) {
+        okB1 = b1 >= 0x80 && b1 <= 0x8f
+      }
       if (!okB1 || (b2 & 0xc0) !== 0x80 || (b3 & 0xc0) !== 0x80) {
         throw new Error(`Invalid UTF-8 sequence at byte offset ${i}`)
       }

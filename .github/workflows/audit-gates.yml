@@ -70,7 +70,9 @@ jobs:
       - name: Test audit ast-grep rules
         run: ast-grep test -c sgconfig.audit.yml
       - name: Run audit gate Python control tests
-        run: python3 -m unittest -v scripts/ci/test_audit_gates.py
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: python3 -B -m unittest -v scripts/ci/test_audit_gates.py
       - name: Check G2 ast-grep baseline (JS, Kotlin, Swift, Rust)
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -119,7 +121,9 @@ jobs:
       - name: Test audit ast-grep rules
         run: ast-grep test -c sgconfig.audit.yml
       - name: Run audit gate Python control tests
-        run: python3 -m unittest -v scripts/ci/test_audit_gates.py
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: python3 -B -m unittest -v scripts/ci/test_audit_gates.py
       - name: Check G3 state-file loader baseline (JS and desktop Rust)
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

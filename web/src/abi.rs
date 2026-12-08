@@ -125,21 +125,42 @@ pub extern "C" fn pt_out_samples() -> u32 {
 
 /// Opens a demuxer from `ctx`, configuring Matroska/WebM for `SeekPrecision::Index` so HTTP
 /// Range seeks jump directly to the Cue Cluster offset in O(1) without scanning 3-6 MiB forward
-/// synchronously and rewinding back to the same offset.
+/// synchronously and rewinding back to the same offset. For large MKV/WebM streams (>4 MiB),
+/// trailing EOF SeekHead targets (Cues/Tags) are deferred during initial open so frame 0 renders
+/// with zero tail HTTP roundtrips, and the exact offset is returned for background prefetch.
 fn open_demuxer_fast(
     ctx: &RuntimeContext,
     name: &str,
-    src: HttpRangeSource,
-) -> oxideav_core::Result<Box<dyn Demuxer>> {
+    mut src: HttpRangeSource,
+) -> oxideav_core::Result<(Box<dyn Demuxer>, Option<u64>)> {
     #[cfg(feature = "lite")]
     if matches!(name, "matroska" | "webm") {
+        let streaming = Arc::clone(&src.streaming);
+        if src.len > DEFER_TAIL_CUTOFF {
+            let defer = Arc::new(DeferTailState::new(DEFER_TAIL_CUTOFF));
+            src.defer_tail = Some(Arc::clone(&defer));
+            let res = oxideav_mkv::demux::open_typed(Box::new(src), &ctx.codecs);
+            defer.active.store(false, Ordering::Relaxed);
+            if let Ok(mut mkv) = res
+                && !mkv.streams().is_empty()
+            {
+                mkv.set_seek_precision(oxideav_mkv::demux::SeekPrecision::Index);
+                let deferred = defer.recorded_offset();
+                return Ok((decode_order::wrap(Box::new(mkv) as Box<dyn Demuxer>), deferred));
+            }
+            // Fallback for rare MKVs whose Tracks/Info live at EOF: retry without deferral.
+            let full_src = HttpRangeSource::new(streaming);
+            let mut mkv = oxideav_mkv::demux::open_typed(Box::new(full_src), &ctx.codecs)?;
+            mkv.set_seek_precision(oxideav_mkv::demux::SeekPrecision::Index);
+            return Ok((decode_order::wrap(Box::new(mkv) as Box<dyn Demuxer>), None));
+        }
         let mut mkv = oxideav_mkv::demux::open_typed(Box::new(src), &ctx.codecs)?;
         mkv.set_seek_precision(oxideav_mkv::demux::SeekPrecision::Index);
-        return Ok(decode_order::wrap(Box::new(mkv) as Box<dyn Demuxer>));
+        return Ok((decode_order::wrap(Box::new(mkv) as Box<dyn Demuxer>), None));
     }
     ctx.containers
         .open_demuxer(name, Box::new(src), &ctx.codecs)
-        .map(decode_order::wrap)
+        .map(|d| (decode_order::wrap(d), None))
 }
 
 #[unsafe(no_mangle)]
@@ -178,7 +199,7 @@ pub unsafe extern "C" fn pt_open(ext_ptr: *const u8, ext_len: usize) -> i32 {
         }
 
         // O(1) magic-byte fast path skips scanning 256 KiB across ~40 container probers.
-        let mut opened: Option<(String, Box<dyn Demuxer>)> = None;
+        let mut opened: Option<(String, Box<dyn Demuxer>, Option<u64>)> = None;
         if let Some(fast_name) = fast_probe_container(&probe_buf) {
             if matches!(fast_name, "matroska" | "webm") {
                 let mkv_probe_len = (64 * 1024).min(src.len as usize);
@@ -199,15 +220,15 @@ pub unsafe extern "C" fn pt_open(ext_ptr: *const u8, ext_len: usize) -> i32 {
                     let _ = src.seek(SeekFrom::Start(0));
                 }
             }
-            if let Ok(d) = open_demuxer_fast(core_ctx, fast_name, src) {
-                opened = Some((fast_name.to_string(), d));
+            if let Ok((d, deferred_tail)) = open_demuxer_fast(core_ctx, fast_name, src) {
+                opened = Some((fast_name.to_string(), d, deferred_tail));
             } else {
                 #[cfg(feature = "full")]
                 {
                     let full_ctx = &*FULL_REGISTRY;
                     let src2 = HttpRangeSource::new(Arc::clone(&streaming_io));
-                    if let Ok(d) = open_demuxer_fast(full_ctx, fast_name, src2) {
-                        opened = Some((fast_name.to_string(), d));
+                    if let Ok((d, deferred_tail)) = open_demuxer_fast(full_ctx, fast_name, src2) {
+                        opened = Some((fast_name.to_string(), d, deferred_tail));
                     }
                 }
                 #[cfg(not(feature = "full"))]
@@ -217,7 +238,7 @@ pub unsafe extern "C" fn pt_open(ext_ptr: *const u8, ext_len: usize) -> i32 {
             }
         }
 
-        let (container, mut demuxer) = if let Some(ok) = opened {
+        let (container, mut demuxer, deferred_tail_offset) = if let Some(ok) = opened {
             ok
         } else {
             let mut src = HttpRangeSource::new(Arc::clone(&streaming_io));
@@ -259,7 +280,7 @@ pub unsafe extern "C" fn pt_open(ext_ptr: *const u8, ext_len: usize) -> i32 {
             let core_open = pick_container(core_ctx).and_then(|name| {
                 open_demuxer_fast(core_ctx, &name, src)
                     .ok()
-                    .map(|d| (name, d))
+                    .map(|(d, dt)| (name, d, dt))
             });
             if let Some(ok) = core_open {
                 ok
@@ -271,11 +292,11 @@ pub unsafe extern "C" fn pt_open(ext_ptr: *const u8, ext_len: usize) -> i32 {
                     let Some(container) = pick_container(full_ctx) else {
                         return set_json_error(&mut st, "Unsupported media container");
                     };
-                    let d = match open_demuxer_fast(full_ctx, &container, src2) {
-                        Ok(d) => d,
+                    let (d, dt) = match open_demuxer_fast(full_ctx, &container, src2) {
+                        Ok(ok) => ok,
                         Err(e) => return set_json_error(&mut st, &format!("Demuxer error ({container}): {e}")),
                     };
-                    (container, d)
+                    (container, d, dt)
                 }
                 #[cfg(not(feature = "full"))]
                 {
@@ -491,6 +512,13 @@ pub unsafe extern "C" fn pt_open(ext_ptr: *const u8, ext_len: usize) -> i32 {
             push_json_opt_u32(&mut manifest, first_video);
             manifest.push_str(r#","defaultAudio":"#);
             push_json_opt_u32(&mut manifest, first_audio);
+            manifest.push_str(r#","deferredTailOffset":"#);
+            match deferred_tail_offset {
+                Some(off) => {
+                    let _ = write!(manifest, "{off}");
+                }
+                None => manifest.push_str("null"),
+            }
             manifest.push_str(r#","defaultSubtitle":null}"#);
         }
         st.json_buf = manifest.into_bytes();
@@ -498,6 +526,7 @@ pub unsafe extern "C" fn pt_open(ext_ptr: *const u8, ext_len: usize) -> i32 {
             container,
             streaming_io,
             demuxer,
+            deferred_tail_offset,
             streams,
             mse_cfg,
             peek_packets,
@@ -638,6 +667,33 @@ pub extern "C" fn pt_seek(target_secs: f64) -> i32 {
         controller::CACHE.with(|c| {
             c.borrow_mut().last_seek_offset = -1;
         });
+        // If initial open deferred EOF Cues/Tags for instant TTFF and the Worker has now cached
+        // the tail in RAM, upgrade MkvDemuxer from RAM (~15 ms, 0 HTTP requests) so `seek_to`
+        // executes an O(1) `SeekPrecision::Index` jump.
+        #[cfg(feature = "lite")]
+        if let Some(tail_off) = sess.deferred_tail_offset
+            && matches!(sess.container.as_str(), "matroska" | "webm")
+        {
+            let stream_len = ffi::stream_len();
+            let tail_ready =
+                controller::CACHE.with(|c| c.borrow().has_tail_covering(tail_off, stream_len));
+            if tail_ready {
+                let prev_streaming = sess.streaming_io.swap(false, Ordering::Relaxed);
+                let src = HttpRangeSource::new(Arc::clone(&sess.streaming_io));
+                #[cfg(feature = "full")]
+                let codecs = &FULL_REGISTRY.codecs;
+                #[cfg(not(feature = "full"))]
+                let codecs = &CORE_REGISTRY.codecs;
+                if let Ok(mut mkv) = oxideav_mkv::demux::open_typed(Box::new(src), codecs)
+                    && mkv.streams().len() == sess.streams.len()
+                {
+                    mkv.set_seek_precision(oxideav_mkv::demux::SeekPrecision::Index);
+                    sess.demuxer = decode_order::wrap(Box::new(mkv) as Box<dyn Demuxer>);
+                    sess.deferred_tail_offset = None;
+                }
+                sess.streaming_io.store(prev_streaming, Ordering::Relaxed);
+            }
+        }
         if sess.demuxer.seek_to(seek_stream, ticks).is_err() {
             let _ = sess.demuxer.seek_to(seek_stream, 0);
         }
@@ -1195,9 +1251,12 @@ pub extern "C" fn pt_step_fast(
 ) -> i32 {
     STATE.with(|cell| {
         let mut st = cell.borrow_mut();
-        // Always drain already-queued outputs (such as post-seek MseInit) before checking
-        // read-ahead yield so MSE receives init segments in <1 ms instead of stalling behind I/O.
-        let has_queued = st.session.as_ref().is_some_and(|s| !s.out_queue.is_empty());
+        // Always drain already-queued outputs (such as post-seek MseInit) or already-peeked
+        // startup packets before checking read-ahead yield so MSE receives init + frame 0 in <1 ms.
+        let has_queued = st
+            .session
+            .as_ref()
+            .is_some_and(|s| !s.out_queue.is_empty() || !s.peek_packets.is_empty());
         let yield_flags = if has_queued {
             0
         } else {

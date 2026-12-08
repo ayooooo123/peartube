@@ -18,7 +18,7 @@ mod abi;
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::io::{self, Read, Seek, SeekFrom};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 
 use oxideav_core::{
@@ -267,11 +267,38 @@ struct CachePage {
 
 // Lean 1 MiB (4 x 256 KiB) in-place page ring over the Worker's async-prefetched 2 MiB block cache:
 // zero per-page heap allocations and 19 MiB less WASM linear memory footprint.
+pub(crate) const DEFER_TAIL_MAX_SPAN: u64 = 16 * 1024 * 1024;
+pub(crate) const DEFER_TAIL_CUTOFF: u64 = 4 * 1024 * 1024;
+
+pub(crate) struct DeferTailState {
+    pub(crate) active: AtomicBool,
+    pub(crate) cutoff: AtomicU64,
+    pub(crate) min_offset: AtomicU64,
+    pub(crate) void_base: AtomicU64,
+}
+
+impl DeferTailState {
+    pub(crate) fn new(cutoff: u64) -> Self {
+        Self {
+            active: AtomicBool::new(true),
+            cutoff: AtomicU64::new(cutoff),
+            min_offset: AtomicU64::new(u64::MAX),
+            void_base: AtomicU64::new(u64::MAX),
+        }
+    }
+
+    pub(crate) fn recorded_offset(&self) -> Option<u64> {
+        let v = self.min_offset.load(Ordering::Relaxed);
+        (v < u64::MAX).then_some(v)
+    }
+}
+
 struct HttpRangeSource {
     len: u64,
     pos: u64,
     clock: u64,
     streaming: Arc<AtomicBool>,
+    defer_tail: Option<Arc<DeferTailState>>,
     pages: Vec<CachePage>,
 }
 
@@ -283,6 +310,7 @@ impl HttpRangeSource {
             pos: 0,
             clock: 0,
             streaming,
+            defer_tail: None,
             pages: Vec::with_capacity(MAX_PAGES),
         }
     }
@@ -375,6 +403,29 @@ impl Read for HttpRangeSource {
         if direct > 0 {
             self.pos += direct as u64;
             return Ok(direct);
+        }
+        // During initial MKV/WebM open, defer far-EOF SeekHead jumps (e.g. multi-megabyte Cues
+        // at the end of a 95 GB UHD remux) so frame 0 plays immediately; the Worker prefetches
+        // the exact recorded offset asynchronously after startup for 1-shot Cues seeks.
+        if let Some(dt) = self.defer_tail.as_ref()
+            && dt.active.load(Ordering::Relaxed)
+            && self.pos >= dt.cutoff.load(Ordering::Relaxed)
+        {
+            if self.len.saturating_sub(self.pos) <= DEFER_TAIL_MAX_SPAN {
+                dt.min_offset.fetch_min(self.pos, Ordering::Relaxed);
+            }
+            const VOID_HDR: [u8; 2] = [0xEC, 0x80];
+            let base = dt.void_base.load(Ordering::Relaxed);
+            let rel = if base != u64::MAX && self.pos == base + 1 {
+                1usize
+            } else {
+                dt.void_base.store(self.pos, Ordering::Relaxed);
+                0usize
+            };
+            let n = avail.min(VOID_HDR.len() - rel);
+            out[..n].copy_from_slice(&VOID_HDR[rel..rel + n]);
+            self.pos += n as u64;
+            return Ok(n);
         }
         let slot = match self.fetch_at(self.pos) {
             Ok(s) => s,
@@ -3105,6 +3156,7 @@ struct WebSession {
     container: String,
     streaming_io: Arc<AtomicBool>,
     demuxer: Box<dyn Demuxer>,
+    deferred_tail_offset: Option<u64>,
     streams: Vec<StreamInfo>,
     mse_cfg: Option<MseVideoConfig>,
     peek_packets: VecDeque<Packet>,

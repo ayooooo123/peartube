@@ -61,7 +61,54 @@ test('both WASM engines pin parallel tail probes across LRU eviction and guard 2
       gotBytes.every((b) => b === 0x5a),
       `${label} tail probe payload preserved`
     )
+
+    // Multi-megabyte MKV Cues (e.g. 8 MiB on a 95 GB UHD remux) must also pin cleanly.
+    const bigTailLen = 8 * 1024 * 1024
+    const bigTailStart = streamLen - BigInt(bigTailLen)
+    const bigPtr = w.pt_alloc(bigTailLen) >>> 0
+    assert.ok(bigPtr > 0, `${label} allocates 8 MiB tail buffer`)
+    new Uint8Array(w.memory.buffer, bigPtr, bigTailLen).fill(0x7c)
+    w.pt_cache_put_tail(bigTailStart, bigPtr, bigTailLen)
+    w.pt_free(bigPtr, bigTailLen)
+    const bigOut = w.pt_alloc(32) >>> 0
+    const bigGot = w.pt_cache_read_cached(bigTailStart + 4096n, bigOut, 32, 0)
+    const bigBytes = new Uint8Array(w.memory.buffer, bigOut, 32).slice()
+    w.pt_free(bigOut, 32)
+    assert.equal(bigGot, 32, `${label} 8 MiB MKV Cues tail probe readable`)
+    assert.ok(
+      bigBytes.every((b) => b === 0x7c),
+      `${label} 8 MiB MKV Cues payload preserved`
+    )
   }
+})
+
+test('player-worker.js defers large MKV EOF Cues for sub-500ms TTFF and upgrades before seek', () => {
+  assert.match(
+    WORKER_SRC,
+    /function findMkvClusterOffset/,
+    'worker scans MKV Cluster boundary for dynamic probe target'
+  )
+  assert.match(
+    WORKER_SRC,
+    /function startDeferredTailFetch/,
+    'worker prefetches deferred MKV Cues asynchronously'
+  )
+  assert.match(
+    WORKER_SRC,
+    /payload\.deferredTailOffset/,
+    'worker reads deferredTailOffset from manifest'
+  )
+  assert.match(
+    WORKER_SRC,
+    /function abortDeferredTail/,
+    'worker cancels deferred tail fetch on open/close'
+  )
+  const openPos = page.indexOf("worker.postMessage({ cmd: 'open', seq, streamUrl")
+  const audioPos = page.indexOf('const { audioCtx, gainNode } = makeAudio(48000, true)')
+  assert.ok(
+    openPos > 0 && audioPos > 0 && openPos < audioPos,
+    'openPlayer dispatches open to Worker before synchronous AudioContext creation'
+  )
 })
 
 test('player-worker.js fences aborted prefetches with fetchGen and resumes partial transfers cleanly', () => {

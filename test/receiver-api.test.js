@@ -422,9 +422,9 @@ test('start({ masterSeed, useReceiverKey: true }) joins paired channel in linked
   assert.match(started.apiUrl, /^http:\/\/127\.0\.0\.1:\d+$/)
   assert.equal(started.tracker, expectedChannelKey)
   assert.notEqual(started.writer, expectedChannelKey)
-  assert.equal(existsSync(join(trackersDir, 'linked', 'identity.json')), true)
-  assert.equal(existsSync(join(trackersDir, 'default')), false)
-  const linkedIdentity = JSON.parse(readFileSync(join(trackersDir, 'linked', 'identity.json'), 'utf8'))
+  assert.equal(existsSync(join(trackersDir, 'default', 'identity.json')), true)
+  assert.equal(existsSync(join(trackersDir, 'linked')), false)
+  const linkedIdentity = JSON.parse(readFileSync(join(trackersDir, 'default', 'identity.json'), 'utf8'))
   assert.equal(linkedIdentity.masterSeed, masterSeed)
   assert.ok(!linkedIdentity.founded)
 

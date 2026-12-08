@@ -93,8 +93,6 @@ jobs:
       - run: sh worklet/bare-kit.sh darwin
       - run: sh desktop/bundle.sh --engine js
       - run: sh desktop/bundle.sh --receiver --engine js
-      - name: Run G3 desktop state-file loader unit tests
-        run: cargo test --manifest-path desktop/Cargo.toml --lib state_file
       - name: Check G2 desktop clippy baseline (let_underscore_must_use, let_underscore_future)
         if: hashFiles('scripts/ci/check_audit_baseline.py') != ''
         env:

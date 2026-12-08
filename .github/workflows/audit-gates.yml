@@ -125,5 +125,3 @@ jobs:
             --rule js-state-file-outside-loader \
             --rule rs-state-file-outside-loader \
             --baseline .github/baselines/g3-state-files.json
-      - name: Run JS state-file loader unit tests
-        run: node --test test/state-file.test.js

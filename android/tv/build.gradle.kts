@@ -102,15 +102,15 @@ abstract class TvCargoTask @Inject constructor(private val exec: ExecOperations)
         val manifest = crate.get().asFile.resolve("Cargo.toml")
         exec.exec {
             commandLine(cargo, "build", "--manifest-path", manifest.path, "--target", triple, "--profile", profile.get())
-            environment("CARGO_TARGET_${tripleUpper}_LINKER", clang)
+            environment("CARGO_TARGET_${tripleUpper}_LINKER", "$clang++")
             environment("CC_$tripleEnv", clang)
             environment("CXX_$tripleEnv", "$clang++")
             environment("AR_$tripleEnv", bin.resolve("llvm-ar").path)
             val home = System.getProperty("user.home")
             val linkArg = if (isArmv7) {
-                "-Clink-arg=-Wl,-z,max-page-size=16384,--icf=all,--gc-sections,--strip-all"
+                "-Clink-arg=-Wl,-z,max-page-size=16384,--icf=all,--gc-sections,--no-undefined,--strip-all"
             } else {
-                "-Clink-arg=-Wl,-z,max-page-size=16384,--icf=all,--gc-sections,--pack-dyn-relocs=relr,--strip-all"
+                "-Clink-arg=-Wl,-z,max-page-size=16384,--icf=all,--gc-sections,--pack-dyn-relocs=relr,--no-undefined,--strip-all"
             }
             environment("CARGO_ENCODED_RUSTFLAGS", listOf("-Cllvm-args=-vectorize-loops", "-Cllvm-args=-vectorize-slp", linkArg, "--remap-path-prefix=$home/.cargo/git/checkouts/=", "--remap-path-prefix=$home/.cargo/registry/src/=", "--remap-path-prefix=$home/projects/=", "--remap-path-prefix=$home=~").joinToString("\u001f"))
         }

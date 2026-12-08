@@ -134,10 +134,11 @@ abstract class CargoTask @Inject constructor(private val exec: ExecOperations) :
             if (merged) {
                 add("--cfg")
                 add("chacha20_force_neon")
-                add("-Clink-arg=-static-libstdc++")
+                // rustc passes -nodefaultlibs (making clang/clang++ ignore -static-libstdc++), so link NDK's static C++ runtime explicitly.
+                add("-Clink-arg=-Wl,-Bstatic,-lc++_static,-lc++abi,-Bdynamic")
                 add("-Clink-arg=-Wl,--exclude-libs,libc++_static.a,--exclude-libs,libc++abi.a")
             }
-            add("-Clink-arg=-Wl,-z,max-page-size=16384,--icf=all,--gc-sections,--pack-dyn-relocs=relr,--strip-all")
+            add("-Clink-arg=-Wl,-z,max-page-size=16384,--icf=all,--gc-sections,--pack-dyn-relocs=relr,--no-undefined,--strip-all")
             add("--remap-path-prefix=$home/.cargo/git/checkouts/=")
             add("--remap-path-prefix=$home/.cargo/registry/src/=")
             add("--remap-path-prefix=$home/projects/=")
@@ -159,7 +160,7 @@ abstract class CargoTask @Inject constructor(private val exec: ExecOperations) :
                     }
                 },
             )
-            environment("CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER", clang)
+            environment("CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER", "$clang++")
             environment("CC_aarch64_linux_android", clang)
             environment("CXX_aarch64_linux_android", "$clang++")
             environment("AR_aarch64_linux_android", bin.resolve("llvm-ar").path)

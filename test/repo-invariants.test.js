@@ -228,3 +228,46 @@ test('protocol accepts yt:<20hex> and m4a while Soulseek parseRelease rejects yt
   )
   assert.equal(parseRelease('album:0123456789abcdef0123:s01e01'), 'album:0123456789abcdef0123')
 })
+
+test('Android CargoTask links with clang++, --no-undefined, static libc++, and bounds JNI local refs', () => {
+  const appGradle = read('android/app/build.gradle.kts')
+  assert.match(
+    appGradle,
+    /CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER",\s*"\$clang\+\+"/,
+    'android/app/build.gradle.kts must use clang++ as the Rust linker'
+  )
+  assert.match(
+    appGradle,
+    /--no-undefined/,
+    'android/app/build.gradle.kts must pass -Wl,--no-undefined so unresolved symbols fail at link time'
+  )
+  assert.match(
+    appGradle,
+    /-lc\+\+_static,-lc\+\+abi/,
+    'android/app/build.gradle.kts must link libc++_static and libc++abi statically for merged builds'
+  )
+
+  const tvGradle = read('android/tv/build.gradle.kts')
+  assert.match(
+    tvGradle,
+    /CARGO_TARGET_\$\{tripleUpper\}_LINKER",\s*"\$clang\+\+"/,
+    'android/tv/build.gradle.kts must use clang++ as the Rust linker'
+  )
+  assert.match(
+    tvGradle,
+    /--no-undefined/,
+    'android/tv/build.gradle.kts must pass -Wl,--no-undefined'
+  )
+
+  const engineJni = read('android/native/src/engine_jni.rs')
+  assert.match(
+    engineJni,
+    /with_local_frame/,
+    'android/native/src/engine_jni.rs must wrap daemon thread deliveries in with_local_frame'
+  )
+  assert.match(
+    engineJni,
+    /delete_local_ref/,
+    'android/native/src/engine_jni.rs must explicitly release JNI local refs'
+  )
+})

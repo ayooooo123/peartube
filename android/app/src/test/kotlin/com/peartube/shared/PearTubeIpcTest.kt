@@ -783,4 +783,110 @@ class PearTubeIpcTest {
             reader.join()
         }
     }
+
+    @Test
+    fun engineBridgeSurvivesOverOneThousandIpcDeliveriesIncludingCatalogBrowseShelves() = runBlocking {
+        val deliveries = java.util.concurrent.atomic.AtomicInteger(0)
+        val workerEvents = java.util.concurrent.atomic.AtomicInteger(0)
+        val stopSignal = CompletableDeferred<Unit>()
+        val startedSignal = CompletableDeferred<Unit>()
+        lateinit var deliverToClient: (ByteArray) -> Unit
+
+        fun encodeResponse(id: Long, data: ByteArray): ByteArray {
+            val enc = CompactEncoder(16 + data.size)
+            enc.uint(BareRpcWire.TYPE_RESPONSE)
+            enc.uint(id)
+            enc.bool(false)
+            enc.uint(0L)
+            enc.buffer(data)
+            return BareRpcWire.frame(enc.toByteArray())
+        }
+
+        val transport = object : EngineTransport {
+            override val supportsBinaryRpc: Boolean = true
+
+            override suspend fun sendBytes(data: ByteArray) {
+                val dec = CompactDecoder(data, 4, data.size)
+                if (dec.uint() != BareRpcWire.TYPE_REQUEST) return
+                val id = dec.uint()
+                val cmd = dec.uint()
+                dec.uint() // stream
+                val body = dec.buffer()
+                if (cmd != PearTubeIpcCommands.CONTROL_CALL) return
+                val req = ControlReq.decode(body)
+                if (req.method != "catalog.browse") return
+                val params = JSONObject(req.paramsJson)
+                val shelfTag = params.optString("genre", "top").ifBlank { "top" }
+                val itemsArr = org.json.JSONArray()
+                for (idx in 0 until 12) {
+                    val imdb = "tt%07d".format(java.util.Locale.ROOT, id.toInt() * 100 + idx)
+                    itemsArr.put(
+                        JSONObject()
+                            .put("id", "imdb:$imdb")
+                            .put("imdbId", imdb)
+                            .put("type", params.optString("type", "movie"))
+                            .put("title", "Film $shelfTag #$idx")
+                            .put("year", 2020 + (idx % 5))
+                            .put("poster", "/v1/poster/$imdb"),
+                    )
+                }
+                val payloadJson = JSONObject()
+                    .put("source", "p2p-catalog")
+                    .put("items", itemsArr)
+                    .toString()
+                val frame = encodeResponse(id, ControlRes(payloadJson).encode())
+                // Split each shelf response across ~35+ small chunks (mirroring NativeTransport delivery callbacks).
+                var off = 0
+                val chunkBytes = 64
+                while (off < frame.size) {
+                    val end = minOf(frame.size, off + chunkBytes)
+                    deliveries.incrementAndGet()
+                    deliverToClient(frame.copyOfRange(off, end))
+                    off = end
+                }
+            }
+
+            override suspend fun readBytes(onBytes: (ByteArray) -> Unit) {
+                deliverToClient = onBytes
+                // Deliver 600 initial worker events (> ART's 512 JNI local ref limit) before catalog shelf requests.
+                for (i in 0 until 600) {
+                    val evFrame = BareRpcWire.encodeRequest(
+                        0L,
+                        PearTubeIpcCommands.WORKER_EVENT,
+                        EventMsg("update", JSONObject().put("seq", i).toString()).encode(),
+                    )
+                    deliveries.incrementAndGet()
+                    onBytes(evFrame)
+                }
+                startedSignal.complete(Unit)
+                stopSignal.await()
+            }
+        }
+
+        val bridge = EngineBridge(
+            transport = transport,
+            onEvent = { ev, _ -> if (ev == "update") workerEvents.incrementAndGet() },
+        )
+        val reader = launch(Dispatchers.IO) { bridge.read() }
+        try {
+            startedSignal.await()
+            val shelves = CatalogShelfLogic.HOME_SHELF_SPECS
+            assertEquals(20, shelves.size)
+            for (spec in shelves) {
+                val path = "/v1/catalog/browse?type=${spec.type}&list=${spec.list}" +
+                    if (spec.genre.isNotBlank()) "&genre=${spec.genre}" else ""
+                val mapped = mapLoopbackRouteToHrpc("GET", path)
+                assertNotNull("Expected HRPC mapping for $path", mapped)
+                val raw = bridge.controlCallRaw(mapped!!.first, mapped.second)
+                val parsed = com.peartube.app.CatalogBrowseResult.from(JSONObject(raw), "http://peartube.ipc")
+                assertEquals("p2p-catalog", parsed.source)
+                assertEquals("Shelf ${spec.id} must receive all 12 items after >512 IPC deliveries", 12, parsed.items.size)
+            }
+            assertEquals(600, workerEvents.get())
+            assertTrue("Expected > 1000 total IPC deliveries, got ${deliveries.get()}", deliveries.get() > 1_000)
+        } finally {
+            stopSignal.complete(Unit)
+            reader.join()
+        }
+    }
 }

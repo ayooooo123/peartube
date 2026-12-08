@@ -39,6 +39,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -94,6 +95,7 @@ import com.peartube.app.imdbBackdropUrl
 import com.peartube.app.imdbHeroBackdropUrl
 import com.peartube.app.imdbLogoUrl
 import com.peartube.app.imdbPosterUrl
+import com.peartube.app.resolveCinemaHeroImageCandidates
 import com.peartube.app.isSaved
 import com.peartube.app.plural
 import com.peartube.app.primaryEntryForVideo
@@ -151,6 +153,7 @@ fun HomeScreen(
     topPadding: Dp = 0.dp,
     heroTopInset: Dp = 64.dp,
     bottomPadding: Dp = 24.dp,
+    onHeroBleedChanged: (Boolean) -> Unit = {},
 ) {
     val settings by model.settings.collectAsState()
     val status by model.status.collectAsState()
@@ -413,6 +416,16 @@ fun HomeScreen(
     val showWatch = scope == HomeScope.All || scope == HomeScope.Watch
     val showFullBleedStage = showWatch && stageItems.isNotEmpty()
     val listState = rememberLazyListState()
+    val heroBleedActive by remember(showFullBleedStage) {
+        derivedStateOf {
+            showFullBleedStage &&
+                listState.firstVisibleItemIndex == 0 &&
+                listState.firstVisibleItemScrollOffset < 220
+        }
+    }
+    LaunchedEffect(heroBleedActive) {
+        onHeroBleedChanged(heroBleedActive)
+    }
     LaunchedEffect(showFullBleedStage) {
         if (showFullBleedStage && listState.firstVisibleItemIndex <= 1) {
             listState.scrollToItem(0)
@@ -486,6 +499,8 @@ fun HomeScreen(
         }
 
         // Band 1.5: Instant 1-tap Music Launchpad (Search Music, Resume, Shuffle Liked, Saved on Device)
+        val curTrack = musicState.currentTrack
+        val showPausedForVideoBanner = showMusic && curTrack != null && musicState.pausedForVideo
         if (showMusic) {
             item(key = "home-fast-music-launch") {
                 MusicFastLaunchStrip(
@@ -494,6 +509,7 @@ fun HomeScreen(
                     savedTrackCount = savedTrackCount,
                     recentSongs = recentSongs,
                     showSearchBar = scope == HomeScope.Music,
+                    hideResumeChip = showPausedForVideoBanner,
                     onSearchMusic = { model.openMusicSearch() },
                     onResumeMusic = { model.music.play() },
                     onShuffleLiked = { model.shuffleLikedMusic() },
@@ -514,16 +530,16 @@ fun HomeScreen(
 
         // Band 2: Show Kopuz-inspired Resume Music banner when music was paused for a video
         // (avoids duplicating the active track already displayed in the floating MiniPlayerDock).
-        val curTrack = musicState.currentTrack
-        if (showMusic && curTrack != null && musicState.pausedForVideo) {
+        if (showPausedForVideoBanner) {
+            val pausedTrack = curTrack!!
             item(key = "home-resume-music") {
-                val trackId = canonicalSongId(curTrack.title, curTrack.artist, curTrack.key, curTrack.externalVideoId)
+                val trackId = canonicalSongId(pausedTrack.title, pausedTrack.artist, pausedTrack.key, pausedTrack.externalVideoId)
                 ResumeMusicCard(
                     state = musicState,
                     liked = trackId in likedIds,
                     onOpenPlayer = onOpenMusicPlayer,
                     onTogglePlay = { model.music.togglePlayPause() },
-                    onToggleLike = { model.toggleLikeTrack(curTrack) },
+                    onToggleLike = { model.toggleLikeTrack(pausedTrack) },
                     modifier = Modifier.padding(horizontal = 20.dp),
                 )
             }
@@ -992,7 +1008,7 @@ private fun ResumeMusicCard(
     val eyebrow = if (state.pausedForVideo) "PAUSED FOR A VIDEO" else if (state.playing) "NOW PLAYING" else "KEEP LISTENING"
     val subLine = listOfNotNull(
         track.artist.takeIf { it.isNotBlank() },
-        if (remaining > 0) "$remaining left in queue" else track.album.takeIf { it.isNotBlank() && !it.equals(track.title, ignoreCase = true) },
+        if (remaining > 0) "$remaining up next" else track.album.takeIf { it.isNotBlank() && !it.equals(track.title, ignoreCase = true) },
     ).joinToString(" · ")
 
     val shape = RoundedCornerShape(14.dp)
@@ -1118,26 +1134,25 @@ private fun HomeEditorialCinemaStage(
             }
             val explicitBackdrop = (spotlight as? CinemaSpotlight.FeaturedDiscoverCinema)?.item?.backdropUrl.orEmpty()
             val explicitPoster = (spotlight as? CinemaSpotlight.FeaturedDiscoverCinema)?.item?.posterUrl.orEmpty()
-            val backdropUrl = remember(imdb, explicitBackdrop) {
-                explicitBackdrop.ifBlank { imdbHeroBackdropUrl(imdb) ?: imdbBackdropUrl(imdb) ?: explicitPoster }
-            }
-            val posterFallbackUrl = remember(imdb, explicitPoster) {
-                explicitPoster.ifBlank { imdbPosterUrl(imdb).orEmpty() }
+            val heroCandidates = remember(imdb, explicitBackdrop, explicitPoster) {
+                resolveCinemaHeroImageCandidates(
+                    imdbId = imdb,
+                    explicitBackdrop = explicitBackdrop,
+                    explicitPoster = explicitPoster,
+                )
             }
             val logoUrl = remember(imdb) { imdbLogoUrl(imdb) }
 
             val heroArt by produceState<ImageBitmap?>(
-                initialValue = backdropUrl.takeIf { it.isNotBlank() }?.let { ExternalImageCache.get(it) }
-                    ?: posterFallbackUrl.takeIf { it.isNotBlank() }?.let { ExternalImageCache.get(it) },
-                key1 = backdropUrl,
-                key2 = posterFallbackUrl,
+                initialValue = heroCandidates.firstNotNullOfOrNull { ExternalImageCache.get(it) },
+                key1 = heroCandidates,
             ) {
-                value = when {
-                    backdropUrl.isNotBlank() -> ExternalImageCache.load(backdropUrl)
-                        ?: posterFallbackUrl.takeIf { it.isNotBlank() }?.let { ExternalImageCache.load(it) }
-                    posterFallbackUrl.isNotBlank() -> ExternalImageCache.load(posterFallbackUrl)
-                    else -> null
+                var resolved: ImageBitmap? = null
+                for (url in heroCandidates) {
+                    resolved = ExternalImageCache.load(url)
+                    if (resolved != null) break
                 }
+                value = resolved
             }
             val logoArt by produceState<ImageBitmap?>(
                 initialValue = logoUrl?.let { ExternalImageCache.get(it) },

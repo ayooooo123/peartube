@@ -138,6 +138,7 @@ import com.peartube.app.findIn
 import com.peartube.app.fold
 import com.peartube.app.imdbBackdropUrl
 import com.peartube.app.imdbPosterUrl
+import com.peartube.app.resolveCinemaHeroImageCandidates
 import com.peartube.app.isSearchLink
 import com.peartube.app.effectiveLoopbackApiUrl
 import com.peartube.app.plural
@@ -2048,20 +2049,23 @@ private fun CinemaSpotlightCard(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val backdropUrl = item.backdropUrl.ifBlank { imdbBackdropUrl(item.imdbId).orEmpty() }
-    val posterUrl = item.posterUrl.ifBlank { imdbPosterUrl(item.imdbId).orEmpty() }
+    val heroCandidates = remember(item.imdbId, item.backdropUrl, item.posterUrl) {
+        resolveCinemaHeroImageCandidates(
+            imdbId = item.imdbId,
+            explicitBackdrop = item.backdropUrl,
+            explicitPoster = item.posterUrl,
+        )
+    }
     val bitmap by produceState<ImageBitmap?>(
-        initialValue = backdropUrl.takeIf { it.isNotBlank() }?.let { ExternalImageCache.get(it) }
-            ?: posterUrl.takeIf { it.isNotBlank() }?.let { ExternalImageCache.get(it) },
-        key1 = backdropUrl,
-        key2 = posterUrl,
+        initialValue = heroCandidates.firstNotNullOfOrNull { ExternalImageCache.get(it) },
+        key1 = heroCandidates,
     ) {
-        value = when {
-            backdropUrl.isNotBlank() -> ExternalImageCache.load(backdropUrl)
-                ?: posterUrl.takeIf { it.isNotBlank() }?.let { ExternalImageCache.load(it) }
-            posterUrl.isNotBlank() -> ExternalImageCache.load(posterUrl)
-            else -> null
+        var resolved: ImageBitmap? = null
+        for (url in heroCandidates) {
+            resolved = ExternalImageCache.load(url)
+            if (resolved != null) break
         }
+        value = resolved
     }
 
     Box(
@@ -3820,12 +3824,14 @@ fun SearchScreen(
     var effectiveQuery by remember { mutableStateOf("") }
     var correctedFrom by remember { mutableStateOf<String?>(null) }
     var skipSpellCheckQuery by remember { mutableStateOf<String?>(null) }
+    var dispatchedQuery by remember { mutableStateOf("") }
 
     // Live debounced pre-flight spellcheck + Music + Movies & TV + Creators + Videos (YouTube/Rumble/Odysee/PeerTube)
     LaunchedEffect(trimmed, isLink, skipSpellCheckQuery) {
         if (isLink || trimmed.length < 2) {
             effectiveQuery = trimmed
             correctedFrom = null
+            dispatchedQuery = ""
             model.clearCreatorSuggestions()
             model.searchMusicCatalog("")
             model.searchExternalCatalog("")
@@ -3853,8 +3859,11 @@ fun SearchScreen(
             } else if (activeQ.length >= 2) {
                 model.searchExternalVideoSources(activeQ)
             }
+            dispatchedQuery = trimmed
         }
     }
+
+    val searchDispatchPending = !isLink && trimmed.length >= 2 && dispatchedQuery != trimmed
 
     val activeQuery = if (effectiveQuery.isNotBlank() && (correctedFrom == null || correctedFrom.equals(trimmed, ignoreCase = true))) {
         effectiveQuery
@@ -5161,17 +5170,38 @@ fun SearchScreen(
                                     }
                                 }
                             }
-                            if (
-                                !hasLibraryHits &&
+                            val anyTopSearchBusy = searchDispatchPending ||
+                                catalogBusy ||
+                                musicBusy ||
+                                creatorSuggestBusy ||
+                                searchExternalVideosBusy
+                            val noTopResultsYet = !hasLibraryHits &&
                                 catalogItems.isEmpty() &&
-                                !catalogBusy &&
                                 musicCount == 0 &&
-                                !musicBusy &&
                                 creatorSuggestions.isEmpty() &&
-                                !creatorSuggestBusy &&
-                                searchExternalVideos.isEmpty() &&
-                                !searchExternalVideosBusy
-                            ) {
+                                searchExternalVideos.isEmpty()
+                            if (noTopResultsYet && anyTopSearchBusy) {
+                                item(key = "top-loading-all") {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 20.dp, vertical = 12.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    ) {
+                                        CircularProgressIndicator(
+                                            color = Brand,
+                                            strokeWidth = 2.dp,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                        Text(
+                                            text = "Searching for \"$activeQuery\"…",
+                                            color = Dim,
+                                            fontSize = 13.sp,
+                                        )
+                                    }
+                                }
+                            } else if (noTopResultsYet) {
                                 item(key = "top-empty-all") {
                                     Text(
                                         text = if (activeQuery.length < 2) {
@@ -5194,7 +5224,7 @@ fun SearchScreen(
                             contentPadding = PaddingValues(top = 8.dp, bottom = bottomPadding),
                             verticalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
-                            if (catalogBusy && rankedCatalogItems.isEmpty()) {
+                            if ((catalogBusy || searchDispatchPending) && rankedCatalogItems.isEmpty()) {
                                 item(key = "movietv-loading") {
                                     Row(
                                         modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 8.dp),

@@ -633,7 +633,8 @@ fun ListenScreen(
                             ),
                         )
                         Spacer(Modifier.weight(1f))
-                        Text(plural(filteredAlbums.size, "album", "albums"), color = Dim, fontSize = 12.sp)
+                        val displayedAlbumCount = filteredAlbums.size + if (savedOnly) 0 else discoverAlbums.size
+                        Text(plural(displayedAlbumCount, "album", "albums"), color = Dim, fontSize = 12.sp)
                     }
                 }
                 LazyVerticalGrid(

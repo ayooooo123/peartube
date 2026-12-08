@@ -36,6 +36,7 @@ internal object LocalStreamProxy {
 
     private const val UPSTREAM_CHUNK_BYTES = 1024L * 1024L // 1 MiB chunks avoid upstream throttling
     private const val MAX_TARGETS = 32
+    private const val MAX_REDIRECTS = 5
     private const val CONNECT_TIMEOUT_MS = 8_000
     private const val READ_TIMEOUT_MS = 15_000
 
@@ -49,6 +50,15 @@ internal object LocalStreamProxy {
 
     @Volatile
     private var serverSocket: ServerSocket? = null
+
+    fun resolvePlayerUrl(url: String, userAgent: String = ""): String {
+        val trimmed = url.trim()
+        return if (trimmed.startsWith("https://", ignoreCase = true)) {
+            register(trimmed, userAgent)
+        } else {
+            trimmed
+        }
+    }
 
     fun register(httpsUrl: String, userAgent: String = ""): String {
         ensureStarted()
@@ -177,9 +187,10 @@ internal object LocalStreamProxy {
                 return
             }
 
-            // Avoid an extra throwaway probe round-trip on the very first GET request:
+            // Avoid an extra throwaway probe round-trip on the very first ranged GET request:
             // fetch the initial span (capped at 1 MiB) directly and learn total Content-Length from Content-Range.
-            if (target.contentLength <= 0L) {
+            // Non-ranged requests (rangeHeader == null) go straight to direct passthrough without a 1 MiB cap.
+            if (rangeHeader != null && target.contentLength <= 0L) {
                 val hint = parseRangeHint(rangeHeader)
                 if (hint != null) {
                     serveFirstSpanAndLearnTotal(target, hint.first, hint.second, output)
@@ -304,6 +315,10 @@ internal object LocalStreamProxy {
                 writeSimpleStatus(output, 502, "Bad Gateway")
                 return
             }
+            if (code == 200 && start > 0L) {
+                writeSimpleStatus(output, 502, "Bad Gateway")
+                return
+            }
             val ct = conn.contentType?.substringBefore(';')?.trim().orEmpty().ifBlank { target.contentType }
             target.contentType = ct
             val cr = conn.getHeaderField("Content-Range").orEmpty()
@@ -320,8 +335,10 @@ internal object LocalStreamProxy {
             val sb = StringBuilder()
             sb.append("HTTP/1.1 $code $statusText\r\n")
             sb.append("Content-Type: $ct\r\n")
-            sb.append("Accept-Ranges: bytes\r\n")
-            if (cr.isNotBlank()) sb.append("Content-Range: $cr\r\n")
+            if (code == 206) {
+                sb.append("Accept-Ranges: bytes\r\n")
+                if (cr.isNotBlank()) sb.append("Content-Range: $cr\r\n")
+            }
             if (cl > 0L) sb.append("Content-Length: $cl\r\n")
             sb.append("Connection: close\r\n\r\n")
             output.write(sb.toString().toByteArray(Charsets.US_ASCII))
@@ -341,7 +358,7 @@ internal object LocalStreamProxy {
     }
 
     private fun parseRangeHint(raw: String?): Pair<Long, Long?>? {
-        if (raw.isNullOrBlank()) return 0L to null
+        if (raw.isNullOrBlank()) return null
         val spec = raw.trim().removePrefix("bytes=").substringBefore(',').trim()
         val dash = spec.indexOf('-')
         if (dash <= 0) return null
@@ -395,7 +412,32 @@ internal object LocalStreamProxy {
         try {
             conn = openUpstream(target, "bytes=$start-$spanEnd")
             val code = conn.responseCode
-            if (code != 206 && code != 200) {
+            if (code == 200) {
+                if (start > 0L) {
+                    writeSimpleStatus(output, 502, "Bad Gateway")
+                    return
+                }
+                val ct = conn.contentType?.substringBefore(';')?.trim().orEmpty().ifBlank { contentType }
+                val cl = conn.contentLengthLong
+                val sb = StringBuilder()
+                sb.append("HTTP/1.1 200 OK\r\n")
+                sb.append("Content-Type: $ct\r\n")
+                if (cl > 0L) sb.append("Content-Length: $cl\r\n")
+                sb.append("Connection: close\r\n\r\n")
+                output.write(sb.toString().toByteArray(Charsets.US_ASCII))
+                output.flush()
+                val buf = ByteArray(32 * 1024)
+                conn.inputStream.use { inp ->
+                    while (true) {
+                        val n = inp.read(buf)
+                        if (n < 0) break
+                        output.write(buf, 0, n)
+                    }
+                }
+                output.flush()
+                return
+            }
+            if (code != 206) {
                 writeSimpleStatus(output, 502, "Bad Gateway")
                 return
             }
@@ -440,7 +482,11 @@ internal object LocalStreamProxy {
                 return
             }
             val ct = conn.contentType?.substringBefore(';')?.trim().orEmpty().ifBlank { target.contentType }
+            target.contentType = ct
             val cl = conn.contentLengthLong
+            if (code == 200 && cl > 0L && target.contentLength <= 0L) {
+                target.contentLength = cl
+            }
             val cr = conn.getHeaderField("Content-Range")
             val statusText = if (code == 206) "Partial Content" else "OK"
             val sb = StringBuilder()
@@ -467,17 +513,57 @@ internal object LocalStreamProxy {
     }
 
     private fun openUpstream(target: Target, range: String?): HttpURLConnection {
-        return (URL(target.url).openConnection() as HttpURLConnection).apply {
-            requestMethod = "GET"
-            connectTimeout = CONNECT_TIMEOUT_MS
-            readTimeout = READ_TIMEOUT_MS
-            instanceFollowRedirects = true
-            setRequestProperty("Accept-Encoding", "identity")
-            // A blank registered user agent must not fall back to the runtime default (Dalvik).
-            setRequestProperty("User-Agent", target.userAgent.ifBlank { ExternalDiscoveryApi.USER_AGENT })
-            if (!range.isNullOrBlank()) {
-                setRequestProperty("Range", range)
+        var currentUrl = target.url
+        var method = "GET"
+        var redirects = 0
+        while (true) {
+            val conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+                requestMethod = method
+                connectTimeout = CONNECT_TIMEOUT_MS
+                readTimeout = READ_TIMEOUT_MS
+                instanceFollowRedirects = false
+                setRequestProperty("Accept-Encoding", "identity")
+                // A blank registered user agent must not fall back to the runtime default (Dalvik).
+                setRequestProperty("User-Agent", target.userAgent.ifBlank { ExternalDiscoveryApi.USER_AGENT })
+                if (!range.isNullOrBlank()) {
+                    setRequestProperty("Range", range)
+                }
             }
+            val code = try {
+                conn.responseCode
+            } catch (e: Exception) {
+                runCatching { conn.disconnect() }
+                throw e
+            }
+            val isRedirect = code == HttpURLConnection.HTTP_MOVED_PERM ||
+                code == HttpURLConnection.HTTP_MOVED_TEMP ||
+                code == HttpURLConnection.HTTP_SEE_OTHER ||
+                code == 307 ||
+                code == 308
+            if (!isRedirect || redirects >= MAX_REDIRECTS) {
+                return conn
+            }
+            val location = conn.getHeaderField("Location")?.trim()
+            if (location.isNullOrBlank()) {
+                return conn
+            }
+            val parsedNext = try {
+                URL(URL(currentUrl), location)
+            } catch (_: Exception) {
+                return conn
+            }
+            val scheme = parsedNext.protocol.lowercase(Locale.ROOT)
+            if (scheme != "http" && scheme != "https") {
+                return conn
+            }
+            val nextUrl = parsedNext.toString()
+            runCatching { conn.inputStream.close() }
+            runCatching { conn.disconnect() }
+            currentUrl = nextUrl
+            if (code == HttpURLConnection.HTTP_SEE_OTHER) {
+                method = "GET"
+            }
+            redirects++
         }
     }
 

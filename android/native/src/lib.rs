@@ -27,7 +27,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
-#[cfg(feature = "engine-rust-static")]
+#[cfg(any(feature = "engine-rust-static", test))]
 mod engine_jni;
 
 /// The player's allocator. The software decoders allocate and free a lot each
@@ -106,6 +106,10 @@ impl VideoSink for ObservingVideoSink {
 
     fn platform_decoder(&self) -> &'static str {
         self.inner.platform_decoder()
+    }
+
+    fn prefer_software_decoder(&mut self, prefer: bool) -> bool {
+        self.inner.prefer_software_decoder(prefer)
     }
 
     fn poll_transition(&mut self, request: &VideoRequest) -> Poll<Result<VideoMode, VideoError>> {
@@ -497,21 +501,25 @@ pub extern "system" fn Java_com_peartube_app_player_NativePlayer_openWithSource(
             return 0;
         }
     };
-    let read_at_mid = match env.get_method_id(&cls, "readAt", "(JLjava/nio/ByteBuffer;I)I") {
+    let read_at_mid = env.get_method_id(&cls, "readAt", "(JLjava/nio/ByteBuffer;I)I");
+    let cancel_mid = env.get_method_id(&cls, "cancel", "()V");
+    let release_mid = env.get_method_id(&cls, "release", "()V");
+    let _ = env.delete_local_ref(cls);
+    let read_at_mid = match read_at_mid {
         Ok(mid) => mid,
         Err(err) => {
             let _ = env.throw_new("java/lang/NoSuchMethodError", err.to_string());
             return 0;
         }
     };
-    let cancel_mid = match env.get_method_id(&cls, "cancel", "()V") {
+    let cancel_mid = match cancel_mid {
         Ok(mid) => mid,
         Err(err) => {
             let _ = env.throw_new("java/lang/NoSuchMethodError", err.to_string());
             return 0;
         }
     };
-    let release_mid = match env.get_method_id(&cls, "release", "()V") {
+    let release_mid = match release_mid {
         Ok(mid) => mid,
         Err(err) => {
             let _ = env.throw_new("java/lang/NoSuchMethodError", err.to_string());

@@ -1,0 +1,157 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>PearTube WASM Player — Local MKV / TrueHD / DTS / PGS in 909 KB</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%239b7bff'/%3E%3Cpath d='M12 9l12 7-12 7z' fill='%230b0c10'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="./demo.css">
+</head>
+<body>
+  <div class="shell">
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true"></span>
+        <div>
+          <h1>PearTube WASM Player</h1>
+          <p class="subtitle">Pure-Rust media demux, surround audio &amp; subtitles in-browser</p>
+        </div>
+      </div>
+      <div class="top-actions">
+        <span id="tierPill" class="pill pill-lite" title="Active WebAssembly engine tier">lite · 909 KB br</span>
+        <button id="openFileBtn" class="btn btn-primary" type="button">Choose file</button>
+        <button id="toggleUrlBtn" class="btn btn-subtle" type="button" aria-expanded="false">URL</button>
+        <input id="fileInput" type="file" accept=".mkv,.mp4,.m4v,.webm,.ts,.m2ts,.avi,.mov,.flv,.ogg,.ogm,.flac,.mp3,.aac,.ac3,.eac3,.dts,.mlp,.thd,.wav,video/*,audio/*" hidden>
+      </div>
+    </header>
+
+    <div id="fileProtoBanner" class="banner banner-warn" hidden>
+      Browsers block Web Workers and WASM fetches on <code>file://</code>. Serve this folder locally with <code>npx serve web</code> and open <code>http://localhost:3000/demo/</code>.
+    </div>
+    <script>if(location.protocol==='file:')document.getElementById('fileProtoBanner').hidden=false</script>
+
+    <form id="urlBar" class="url-bar" hidden>
+      <input id="urlInput" class="input" type="text" inputmode="url" placeholder="https://example.com/clip.mkv or ../samples/clip.mkv (CORS &amp; Range 206)" aria-label="Media HTTP Range URL">
+      <button class="btn btn-primary" type="submit">Load</button>
+    </form>
+
+    <section id="stageWrap" class="stage-wrap">
+      <div id="stage" class="stage" tabindex="0">
+        <video id="demoVideo" muted playsinline></video>
+        <canvas id="demoGlCanvas"></canvas>
+        <canvas id="demoCanvas2d"></canvas>
+        <canvas id="demoSubCanvas" class="sub-canvas"></canvas>
+        <div id="demoSubText" class="sub-text" aria-live="polite"></div>
+
+        <div id="statusToast" class="status-toast" hidden></div>
+        <button id="audioUnlockBtn" class="unlock-btn" type="button" hidden>Click to unmute Web Audio</button>
+
+        <div id="dropzone" class="dropzone">
+          <div class="dropzone-inner">
+            <div class="privacy-badge">100% local in your browser &middot; zero bytes uploaded</div>
+            <h2>Drop any MKV, MP4, WebM, TS, or AVI</h2>
+            <p class="drop-copy">
+              Instant-start <strong>909 KB Brotli</strong> Rust/WASM engine remuxes H.264/HEVC/AV1/VP9 to browser HW MSE or WebCodecs, decodes AC-3/E-AC-3/DTS/TrueHD in Rust to Web Audio, and renders SRT/ASS/PGS/VobSub locally.
+            </p>
+            <div class="drop-actions">
+              <button id="dropPickBtn" class="btn btn-primary btn-lg" type="button">Choose local file</button>
+              <div id="sampleBar" class="sample-bar" hidden></div>
+            </div>
+            <p class="drop-hint">Multi-GB 4K remuxes stream directly off disk via byte-range slices—never loaded into RAM.</p>
+          </div>
+        </div>
+      </div>
+
+      <div id="controls" class="controls">
+        <div class="seek-row">
+          <div class="seek-wrap">
+            <input id="seekInput" class="seek" type="range" min="0" max="1000" value="0" aria-label="Seek timeline" disabled>
+            <div id="seekChapters" class="seek-chapters" aria-hidden="true"></div>
+          </div>
+          <span id="clockLabel" class="clock">0:00 / 0:00</span>
+        </div>
+
+        <div class="ctrl-row">
+          <div class="ctrl-group">
+            <button id="playBtn" class="btn btn-subtle" type="button" disabled>Play</button>
+            <button id="backBtn" class="btn btn-subtle" type="button" disabled>-10s</button>
+            <button id="fwdBtn" class="btn btn-subtle" type="button" disabled>+10s</button>
+            <button id="muteBtn" class="btn btn-subtle" type="button" disabled>Mute</button>
+            <input id="volInput" class="vol" type="range" min="0" max="100" value="100" aria-label="Volume">
+          </div>
+
+          <div class="ctrl-group ctrl-selects">
+            <select id="audioSelect" class="select" aria-label="Audio track" disabled>
+              <option value="-1">Audio</option>
+            </select>
+            <select id="subSelect" class="select" aria-label="Subtitle track" disabled>
+              <option value="-1">Subtitles off</option>
+            </select>
+            <select id="chapterSelect" class="select" aria-label="Chapters" hidden>
+              <option value="0">Chapters</option>
+            </select>
+            <button id="fsBtn" class="btn btn-subtle" type="button" disabled>Fullscreen</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="hud" aria-label="Live player telemetry">
+      <article class="hud-card">
+        <div class="hud-label">WASM Engine Tier</div>
+        <div id="hudTier" class="hud-value">lite · Build 909 KB br / 2.30 MB raw</div>
+        <div id="hudTierSub" class="hud-sub">0 SW video decoders · lazy full upgrade on demand</div>
+      </article>
+
+      <article class="hud-card">
+        <div class="hud-label">Video Pipeline</div>
+        <div id="hudVideo" class="hud-value">Idle</div>
+        <div id="hudVideoSub" class="hud-sub">MSE HW &rarr; WebCodecs &rarr; WASM SIMD WebGL2</div>
+      </article>
+
+      <article class="hud-card">
+        <div class="hud-label">Audio Pipeline</div>
+        <div id="hudAudio" class="hud-value">Rust/WASM &rarr; Web Audio</div>
+        <div id="hudAudioSub" class="hud-sub">AC-3, E-AC-3, DTS, TrueHD, AAC, Opus, FLAC, LPCM</div>
+      </article>
+
+      <article class="hud-card">
+        <div class="hud-label">Subtitles &amp; Container</div>
+        <div id="hudSub" class="hud-value">Off</div>
+        <div id="hudSubSub" class="hud-sub">MKV, WebM, MP4, TS + PGS/VobSub/SRT/ASS</div>
+      </article>
+
+      <article class="hud-card">
+        <div class="hud-label">Measured Latency</div>
+        <div id="hudLatency" class="hud-value">Open: &mdash; &middot; Seek ready: &mdash;</div>
+        <div id="hudLatencySub" class="hud-sub">First frame &amp; seek-to-ready timing</div>
+      </article>
+
+      <article class="hud-card">
+        <div class="hud-label">Source &amp; Memory</div>
+        <div id="hudSource" class="hud-value">No media loaded</div>
+        <div id="hudSourceSub" class="hud-sub">100% local · 0 bytes uploaded</div>
+      </article>
+    </section>
+
+    <footer class="footer">
+      <p>
+        <strong>Licenses:</strong>
+        <a href="https://github.com/ayooooo123/peartube" target="_blank" rel="noopener noreferrer">ayooooo123/peartube</a> is MIT.
+        <a href="https://github.com/ayooooo123/peartube-media" target="_blank" rel="noopener noreferrer">ayooooo123/peartube-media</a> is MIT at the workspace root, with <strong>5 LGPL-2.1-or-later crates</strong> compiled into <code>peartube_web_lite.wasm</code>:
+        <code>codec-mlp</code>, <code>codec-dca</code>, <code>codec-lpcm</code>, <code>subs-text</code>, and <code>subs-bitmap</code>.
+      </p>
+      <p class="footer-note">
+        Spaces / shortcuts: <kbd>Space</kbd> play/pause · <kbd>&larr;</kbd>/<kbd>&rarr;</kbd> &plusmn;10s · <kbd>M</kbd> mute · <kbd>F</kbd> fullscreen · drop another file anywhere to hot-swap.
+      </p>
+    </footer>
+  </div>
+
+  <div id="dragOverlay" class="drag-overlay" hidden>
+    <div class="drag-overlay-card">Drop media file to play locally (zero upload)</div>
+  </div>
+
+  <script type="module" src="./demo.js"></script>
+</body>
+</html>

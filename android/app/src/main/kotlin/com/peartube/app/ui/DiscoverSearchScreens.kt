@@ -5194,8 +5194,9 @@ fun SearchScreen(
                                             strokeWidth = 2.dp,
                                             modifier = Modifier.size(16.dp),
                                         )
+                                        val pendingLabel = if (searchDispatchPending) trimmed else activeQuery
                                         Text(
-                                            text = "Searching for \"$activeQuery\"…",
+                                            text = "Searching for \"$pendingLabel\"…",
                                             color = Dim,
                                             fontSize = 13.sp,
                                         )

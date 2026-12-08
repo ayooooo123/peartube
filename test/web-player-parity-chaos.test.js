@@ -203,3 +203,46 @@ test('relay UI warms player worker on boot and defers unloaded artwork during pl
     'restores deferred artwork when player modal closes'
   )
 })
+
+test('fast-seek cue preparation, hover prewarmSeek, sample-accurate nextAudioFrame, and domAbort hygiene', () => {
+  assert.match(
+    WORKER_SRC,
+    /pt_prepare_mkv_cues/,
+    'worker prepares MKV Cues in background after deferred tail load'
+  )
+  assert.match(
+    WORKER_SRC,
+    /pt_seek_hint/,
+    'worker queries pt_seek_hint for zero-sync-XHR async seek bursts and prewarmSeek'
+  )
+  assert.match(
+    WORKER_SRC,
+    /msg\.cmd === 'prewarmSeek'/,
+    'worker handles non-blocking prewarmSeek outside cmdChain'
+  )
+  assert.match(
+    page,
+    /cmd:\s*'prewarmSeek'/,
+    'UI dispatches prewarmSeek on seek-bar hover/pointerdown and chapter interactions'
+  )
+  assert.match(
+    page,
+    /p\.nextAudioFrame/,
+    'UI tracks integer sample frame counter nextAudioFrame for drift-free audio scheduling'
+  )
+  assert.match(
+    page,
+    /p\.domAbort/,
+    'UI scopes video element waiting/playing listeners to an AbortController aborted in closePlayer'
+  )
+  assert.match(
+    WORKER_SRC,
+    /pt_set_sub_stream/,
+    'worker supports live zero-stall subtitle switching via pt_set_sub_stream'
+  )
+  assert.match(
+    page,
+    /cmd:\s*'setSub'/,
+    'UI subtitle selector applies track switches via live setSub command'
+  )
+})

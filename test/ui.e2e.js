@@ -26,7 +26,16 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync
+} from 'node:fs'
 import { createServer } from 'node:http'
 import { createServer as createNetServer } from 'node:net'
 import { tmpdir } from 'node:os'
@@ -38,11 +47,21 @@ const root = new URL('..', import.meta.url).pathname
 const outDir = join(root, 'desktop/target/e2e')
 const shotDir = join(outDir, 'ui-audit/after')
 const srcShotDir = join(outDir, 'sources-ux')
-const PLUGIN_IDS = ['http-acquire', 'channel-backfill', 'blob-rechunk', 'watch-dir', 'feed-mirror', 'p2p-replicate', 'hiverelay-seed', 'soulseek', 'youtube']
+const PLUGIN_IDS = [
+  'http-acquire',
+  'channel-backfill',
+  'blob-rechunk',
+  'watch-dir',
+  'feed-mirror',
+  'p2p-replicate',
+  'hiverelay-seed',
+  'soulseek',
+  'youtube'
+]
 const TOKEN = randomBytes(16).toString('hex')
-const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
-function bytesFor (name, size = 200_000) {
+function bytesFor(name, size = 200_000) {
   const out = Buffer.alloc(size)
   let block = createHash('sha256').update(name).digest()
   for (let i = 0; i < size; i += 32) {
@@ -52,8 +71,8 @@ function bytesFor (name, size = 200_000) {
   return out
 }
 
-function freePort () {
-  return new Promise(resolve => {
+function freePort() {
+  return new Promise((resolve) => {
     const srv = createNetServer().listen(0, '127.0.0.1', () => {
       const { port } = srv.address()
       srv.close(() => resolve(port))
@@ -62,44 +81,132 @@ function freePort () {
 }
 
 // Stub web: media files, a video page, Cinemeta's catalog/meta API, a JSON feed and images.
-const PNG = Buffer.from('89504e470d0a1a0a0000000d4948445200000001000000010806000000' + '1f15c4890000000d49444154789c6360f8ffff3f0005fe02fea7d6a4a40000000049454e44ae426082', 'hex')
+const PNG = Buffer.from(
+  '89504e470d0a1a0a0000000d4948445200000001000000010806000000' +
+    '1f15c4890000000d49444154789c6360f8ffff3f0005fe02fea7d6a4a40000000049454e44ae426082',
+  'hex'
+)
 // A real 5 s clip for the player: H.264, English and Spanish audio, and a SubRip cue every second ("cue 0".."cue 4").
-function playableClip (secs = 5) {
+function playableClip(secs = 5) {
   const dir = mkdtempSync(join(tmpdir(), 'peartube-ui-clip-'))
-  const srt = Array.from({ length: 5 }, (_, i) => `${i + 1}\n00:00:0${i},000 --> 00:00:0${i},900\ncue ${i}\n`).join('\n')
+  const srt = Array.from(
+    { length: 5 },
+    (_, i) => `${i + 1}\n00:00:0${i},000 --> 00:00:0${i},900\ncue ${i}\n`
+  ).join('\n')
   writeFileSync(join(dir, 'cues.srt'), srt)
-  execFileSync('ffmpeg', ['-loglevel', 'error', '-y', '-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=24', '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000', '-f', 'lavfi', '-i', 'sine=frequency=660:sample_rate=48000',
-    '-i', join(dir, 'cues.srt'), '-t', String(secs), '-map', '0', '-map', '1', '-map', '2', '-map', '3', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-g', '24', '-c:a', 'aac', '-c:s', 'srt',
-    '-metadata:s:a:0', 'language=eng', '-metadata:s:a:1', 'language=spa', '-metadata:s:s:0', 'language=eng', join(dir, 'clip.mkv')])
+  execFileSync('ffmpeg', [
+    '-loglevel',
+    'error',
+    '-y',
+    '-f',
+    'lavfi',
+    '-i',
+    'testsrc2=size=320x180:rate=24',
+    '-f',
+    'lavfi',
+    '-i',
+    'sine=frequency=440:sample_rate=48000',
+    '-f',
+    'lavfi',
+    '-i',
+    'sine=frequency=660:sample_rate=48000',
+    '-i',
+    join(dir, 'cues.srt'),
+    '-t',
+    String(secs),
+    '-map',
+    '0',
+    '-map',
+    '1',
+    '-map',
+    '2',
+    '-map',
+    '3',
+    '-c:v',
+    'libx264',
+    '-pix_fmt',
+    'yuv420p',
+    '-g',
+    '24',
+    '-c:a',
+    'aac',
+    '-c:s',
+    'srt',
+    '-metadata:s:a:0',
+    'language=eng',
+    '-metadata:s:a:1',
+    'language=spa',
+    '-metadata:s:s:0',
+    'language=eng',
+    join(dir, 'clip.mkv')
+  ])
   const bytes = readFileSync(join(dir, 'clip.mkv'))
   rmSync(dir, { recursive: true, force: true })
   return bytes
 }
 // One 16:9 encode whose first four seconds bake in scope bars, then opens back up to full frame.
 // It proves the WebCodecs canvas follows the picture as its aspect changes, not just the file header.
-function variableAspectClip () {
+function variableAspectClip() {
   const dir = mkdtempSync(join(tmpdir(), 'peartube-ui-aspect-'))
   const file = join(dir, 'variable.mkv')
-  execFileSync('ffmpeg', ['-nostdin', '-v', 'error', '-y',
-    '-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=24',
-    '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000',
-    '-t', '8', '-vf', "drawbox=x=0:y=0:w=iw:h=24:color=black:t=fill:enable='lt(t,4)',drawbox=x=0:y=156:w=iw:h=24:color=black:t=fill:enable='lt(t,4)'",
-    '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-g', '24', '-c:a', 'aac', file])
+  execFileSync('ffmpeg', [
+    '-nostdin',
+    '-v',
+    'error',
+    '-y',
+    '-f',
+    'lavfi',
+    '-i',
+    'testsrc2=size=320x180:rate=24',
+    '-f',
+    'lavfi',
+    '-i',
+    'sine=frequency=440:sample_rate=48000',
+    '-t',
+    '8',
+    '-vf',
+    "drawbox=x=0:y=0:w=iw:h=24:color=black:t=fill:enable='lt(t,4)',drawbox=x=0:y=156:w=iw:h=24:color=black:t=fill:enable='lt(t,4)'",
+    '-c:v',
+    'libx264',
+    '-pix_fmt',
+    'yuv420p',
+    '-g',
+    '24',
+    '-c:a',
+    'aac',
+    file
+  ])
   const bytes = readFileSync(file)
   rmSync(dir, { recursive: true, force: true })
   return bytes
 }
 // An album folder for the import folder: one tagged FLAC tone per track, `[name, hertz, name in the file name]`.
 // `secs` is how long each track plays; the checks that play a whole queue need tracks that outlast them.
-function flacAlbum (dir, artist, album, tracks, secs = 8) {
+function flacAlbum(dir, artist, album, tracks, secs = 8) {
   mkdirSync(dir, { recursive: true })
   tracks.forEach(([name, hz, file = name], i) => {
-    execFileSync('ffmpeg', ['-loglevel', 'error', '-y', '-f', 'lavfi', '-i', `sine=frequency=${hz}:sample_rate=44100:duration=${secs}`, '-metadata', 'title=' + name, '-metadata', 'artist=' + artist,
-      '-metadata', 'album=' + album, '-metadata', 'track=' + (i + 1), join(dir, `0${i + 1} - ${file}.flac`)])
+    execFileSync('ffmpeg', [
+      '-loglevel',
+      'error',
+      '-y',
+      '-f',
+      'lavfi',
+      '-i',
+      `sine=frequency=${hz}:sample_rate=44100:duration=${secs}`,
+      '-metadata',
+      'title=' + name,
+      '-metadata',
+      'artist=' + artist,
+      '-metadata',
+      'album=' + album,
+      '-metadata',
+      'track=' + (i + 1),
+      join(dir, `0${i + 1} - ${file}.flac`)
+    ])
   })
 }
 
-function startStub () {
+function startStub() {
   // The large file and the ffmpeg clips are made when first asked for: a test that plays none does not wait for them.
   const files = {
     '/media/Big.Buck.Bunny.2008.1080p.BluRay.x264-GRP.mp4': bytesFor('bbb'),
@@ -111,42 +218,74 @@ function startStub () {
     '/media/clip30.mkv': () => playableClip(30),
     '/media/variable.mkv': () => variableAspectClip()
   }
-  const file = path => typeof files[path] === 'function' ? (files[path] = files[path]()) : files[path]
+  const file = (path) =>
+    typeof files[path] === 'function' ? (files[path] = files[path]()) : files[path]
   const srv = createServer((req, res) => {
     const url = new URL(req.url, 'http://x')
     const base = 'http://127.0.0.1:' + srv.address().port
-    const json = body => { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify(body)) }
+    const json = (body) => {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify(body))
+    }
     const bytes = file(url.pathname)
     if (bytes) {
       res.writeHead(200, { 'content-type': 'video/mp4', 'content-length': bytes.length })
       return res.end(req.method === 'HEAD' ? undefined : bytes)
     }
-    if (url.pathname === '/watch') { res.writeHead(200, { 'content-type': 'text/html' }); return res.end(req.method === 'HEAD' ? undefined : '<html></html>') }
-    if (url.pathname === '/poster.png' || url.pathname === '/thumb.png') { res.writeHead(200, { 'content-type': 'image/png' }); return res.end(PNG) }
-    if (url.pathname === '/feed.json') return json([{ id: 'clip:feeditem1', title: 'Feed Item One', url: base + '/media/feed-item.mp4' }])
+    if (url.pathname === '/watch') {
+      res.writeHead(200, { 'content-type': 'text/html' })
+      return res.end(req.method === 'HEAD' ? undefined : '<html></html>')
+    }
+    if (url.pathname === '/poster.png' || url.pathname === '/thumb.png') {
+      res.writeHead(200, { 'content-type': 'image/png' })
+      return res.end(PNG)
+    }
+    if (url.pathname === '/feed.json')
+      return json([
+        { id: 'clip:feeditem1', title: 'Feed Item One', url: base + '/media/feed-item.mp4' }
+      ])
     if (url.pathname.startsWith('/cinemeta/catalog/movie/top/search=')) {
       const q = decodeURIComponent(url.pathname.split('search=')[1].replace(/\.json$/, ''))
       stub.searches.push(q)
       if (q === 'Big Buck Bunny') {
-        return json({ metas: [
-          { id: 'tt0490086', name: 'Big Stan', releaseInfo: '2008', poster: base + '/poster.png' },
-          { id: 'tt1254207', name: 'Big Buck Bunny', releaseInfo: '2008', poster: base + '/poster.png' }
-        ] })
+        return json({
+          metas: [
+            {
+              id: 'tt0490086',
+              name: 'Big Stan',
+              releaseInfo: '2008',
+              poster: base + '/poster.png'
+            },
+            {
+              id: 'tt1254207',
+              name: 'Big Buck Bunny',
+              releaseInfo: '2008',
+              poster: base + '/poster.png'
+            }
+          ]
+        })
       }
       return json({ metas: [] })
     }
-    if (url.pathname === '/cinemeta/meta/movie/tt1254207.json') return json({ meta: { id: 'tt1254207', poster: base + '/poster.png' } })
-    if (url.pathname === '/cinemeta/meta/series/tt0000002.json') return json({ meta: { id: 'tt0000002', poster: base + '/poster.png' } })
+    if (url.pathname === '/cinemeta/meta/movie/tt1254207.json')
+      return json({ meta: { id: 'tt1254207', poster: base + '/poster.png' } })
+    if (url.pathname === '/cinemeta/meta/series/tt0000002.json')
+      return json({ meta: { id: 'tt0000002', poster: base + '/poster.png' } })
     res.writeHead(404)
     res.end()
   })
   const stub = { srv, searches: [] }
-  return new Promise(resolve => srv.listen(0, '127.0.0.1', () => { stub.base = 'http://127.0.0.1:' + srv.address().port; resolve(stub) }))
+  return new Promise((resolve) =>
+    srv.listen(0, '127.0.0.1', () => {
+      stub.base = 'http://127.0.0.1:' + srv.address().port
+      resolve(stub)
+    })
+  )
 }
 
 // A `ubit` stub that speaks the real `ubit info --json` and `ubit get --json` contracts for the stub page, and for
 // YouTube: `info ytsearch:<q>` answers three videos (a query with "fail" fails), `get -a` writes a short M4A.
-function fakeUbit (dir, stubBase) {
+function fakeUbit(dir, stubBase) {
   const info = {
     id: 'aqz-KE-bpKQ',
     title: 'Big Buck Bunny 60fps 4K - Official Blender Foundation Short Film',
@@ -157,85 +296,118 @@ function fakeUbit (dir, stubBase) {
     webpageURL: stubBase + '/watch?v=aqz-KE-bpKQ',
     isDRM: false,
     isLive: false,
-    formats: [{ id: '22', ext: 'mp4', proto: 'http', url: stubBase + '/page-video.mp4', vcodec: 'avc1', acodec: 'mp4a', height: 360 }]
+    formats: [
+      {
+        id: '22',
+        ext: 'mp4',
+        proto: 'http',
+        url: stubBase + '/page-video.mp4',
+        vcodec: 'avc1',
+        acodec: 'mp4a',
+        height: 360
+      }
+    ]
   }
-  const search = { entries: [
-    { id: 'tbDawn00001', title: 'Test Band - Dawn (Official Audio)', duration: 200 },
-    { id: 'tbDusk00002', title: 'Test Band - Dusk', duration: 190 },
-    { id: 'tbFirst0003', title: 'Test Band - First Light (Full Album)', duration: 2200 }
-  ] }
+  const search = {
+    entries: [
+      { id: 'tbDawn00001', title: 'Test Band - Dawn (Official Audio)', duration: 200 },
+      { id: 'tbDusk00002', title: 'Test Band - Dusk', duration: 190 },
+      { id: 'tbFirst0003', title: 'Test Band - First Light (Full Album)', duration: 2200 }
+    ]
+  }
   const bin = join(dir, 'ubit')
-  const script = [
-    '#!/usr/bin/env node',
-    'const fs = require("node:fs"), path = require("node:path"), { execFileSync } = require("node:child_process");',
-    `const info = ${JSON.stringify(info)};`,
-    `const search = ${JSON.stringify(search)};`,
-    `const mediaUrl = ${JSON.stringify(stubBase + '/page-video.mp4')};`,
-    'const args = process.argv.slice(2);',
-    'if (args[0] === "info" && String(args[1]).startsWith("ytsearch:")) {',
-    '  if (/fail/i.test(args[1])) { console.error("error: boom"); process.exit(1); }',
-    '  console.log(JSON.stringify(search)); process.exit(0);',
-    '}',
-    'if (args[0] === "info") { console.log(JSON.stringify(info)); process.exit(0); }',
-    'if (args[0] === "get" && args.includes("-a")) {',
-    '  const o = args.indexOf("-o");',
-    '  const outDir = o !== -1 ? args[o + 1] : process.cwd();',
-    '  fs.mkdirSync(outDir, { recursive: true });',
-    '  const id = new URL(args[1]).searchParams.get("v");',
-    '  const dst = path.join(outDir, id + ".m4a");',
-    // Each save is its own file (a unique comment), so two saves of one video are two copies, not one blob.
-    '  execFileSync("ffmpeg", ["-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=330:sample_rate=44100:duration=3", "-c:a", "aac", "-b:a", "128k", "-metadata", "comment=" + id + Date.now() + Math.random(), dst]);',
-    '  const size = fs.statSync(dst).size;',
-    '  console.log(JSON.stringify({ event: "start", url: args[1] }));',
-    '  console.log(JSON.stringify({ event: "progress", downloaded: size, total: size, fraction: 1, speed: size }));',
-    '  console.log(JSON.stringify({ event: "done", path: dst, seconds: 0.01, size }));',
-    '  process.exit(0);',
-    '}',
-    'if (args[0] === "get") {',
-    '  const o = args.indexOf("-o");',
-    '  const outDir = o !== -1 ? args[o + 1] : process.cwd();',
-    '  fs.mkdirSync(outDir, { recursive: true });',
-    '  fetch(mediaUrl).then(r => r.arrayBuffer()).then(ab => {',
-    '    const buf = Buffer.from(ab);',
-    '    const dst = path.join(outDir, "page-video.mp4");',
-    '    fs.writeFileSync(dst, buf);',
-    '    console.log(JSON.stringify({ event: "start", url: args[1] }));',
-    '    console.log(JSON.stringify({ event: "progress", downloaded: buf.length, total: buf.length, fraction: 1, speed: buf.length }));',
-    '    console.log(JSON.stringify({ event: "done", path: dst, seconds: 0.01, size: buf.length }));',
-    '  }).catch(err => { console.log(JSON.stringify({ event: "error", error: err.message })); process.exit(1); });',
-    '} else { process.exit(2); }'
-  ].join('\n') + '\n'
+  const script =
+    [
+      '#!/usr/bin/env node',
+      'const fs = require("node:fs"), path = require("node:path"), { execFileSync } = require("node:child_process");',
+      `const info = ${JSON.stringify(info)};`,
+      `const search = ${JSON.stringify(search)};`,
+      `const mediaUrl = ${JSON.stringify(stubBase + '/page-video.mp4')};`,
+      'const args = process.argv.slice(2);',
+      'if (args[0] === "info" && String(args[1]).startsWith("ytsearch:")) {',
+      '  if (/fail/i.test(args[1])) { console.error("error: boom"); process.exit(1); }',
+      '  console.log(JSON.stringify(search)); process.exit(0);',
+      '}',
+      'if (args[0] === "info") { console.log(JSON.stringify(info)); process.exit(0); }',
+      'if (args[0] === "get" && args.includes("-a")) {',
+      '  const o = args.indexOf("-o");',
+      '  const outDir = o !== -1 ? args[o + 1] : process.cwd();',
+      '  fs.mkdirSync(outDir, { recursive: true });',
+      '  const id = new URL(args[1]).searchParams.get("v");',
+      '  const dst = path.join(outDir, id + ".m4a");',
+      // Each save is its own file (a unique comment), so two saves of one video are two copies, not one blob.
+      '  execFileSync("ffmpeg", ["-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=330:sample_rate=44100:duration=3", "-c:a", "aac", "-b:a", "128k", "-metadata", "comment=" + id + Date.now() + Math.random(), dst]);',
+      '  const size = fs.statSync(dst).size;',
+      '  console.log(JSON.stringify({ event: "start", url: args[1] }));',
+      '  console.log(JSON.stringify({ event: "progress", downloaded: size, total: size, fraction: 1, speed: size }));',
+      '  console.log(JSON.stringify({ event: "done", path: dst, seconds: 0.01, size }));',
+      '  process.exit(0);',
+      '}',
+      'if (args[0] === "get") {',
+      '  const o = args.indexOf("-o");',
+      '  const outDir = o !== -1 ? args[o + 1] : process.cwd();',
+      '  fs.mkdirSync(outDir, { recursive: true });',
+      '  fetch(mediaUrl).then(r => r.arrayBuffer()).then(ab => {',
+      '    const buf = Buffer.from(ab);',
+      '    const dst = path.join(outDir, "page-video.mp4");',
+      '    fs.writeFileSync(dst, buf);',
+      '    console.log(JSON.stringify({ event: "start", url: args[1] }));',
+      '    console.log(JSON.stringify({ event: "progress", downloaded: buf.length, total: buf.length, fraction: 1, speed: buf.length }));',
+      '    console.log(JSON.stringify({ event: "done", path: dst, seconds: 0.01, size: buf.length }));',
+      '  }).catch(err => { console.log(JSON.stringify({ event: "error", error: err.message })); process.exit(1); });',
+      '} else { process.exit(2); }'
+    ].join('\n') + '\n'
   writeFileSync(bin, script)
   chmodSync(bin, 0o755)
   return info
 }
 
-async function startRelay (env) {
-  const proc = spawn(join(root, 'node_modules/.bin/bare'), [join(root, 'bin/relay.js')], { cwd: root, env, stdio: ['ignore', 'pipe', 'pipe'] })
+async function startRelay(env) {
+  const proc = spawn(join(root, 'node_modules/.bin/bare'), [join(root, 'bin/relay.js')], {
+    cwd: root,
+    env,
+    stdio: ['ignore', 'pipe', 'pipe']
+  })
   const errors = []
-  createInterface({ input: proc.stderr }).on('line', line => errors.push(line))
+  createInterface({ input: proc.stderr }).on('line', (line) => errors.push(line))
   await new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error('relay did not start: ' + errors.join('\n'))), 60_000)
-    createInterface({ input: proc.stdout }).on('line', line => { if (line.includes('relay ready')) { clearTimeout(timer); resolve() } })
-    proc.once('exit', code => reject(new Error('relay exited ' + code + ': ' + errors.join('\n'))))
+    const timer = setTimeout(
+      () => reject(new Error('relay did not start: ' + errors.join('\n'))),
+      60_000
+    )
+    createInterface({ input: proc.stdout }).on('line', (line) => {
+      if (line.includes('relay ready')) {
+        clearTimeout(timer)
+        resolve()
+      }
+    })
+    proc.once('exit', (code) =>
+      reject(new Error('relay exited ' + code + ': ' + errors.join('\n')))
+    )
   })
   return proc
 }
 
 // The relay, the stub server and a test's folders, ended together: by the test's `finally`, and by a test whose
 // browser did not start, which never reaches its `finally` and would leave the relay running after the run.
-async function stopRelay (relay, stub, dirs) {
+async function stopRelay(relay, stub, dirs) {
   relay.kill('SIGTERM')
-  await new Promise(resolve => { relay.once('exit', resolve); setTimeout(resolve, 5000) })
+  await new Promise((resolve) => {
+    relay.once('exit', resolve)
+    setTimeout(resolve, 5000)
+  })
   stub.srv.closeAllConnections()
   stub.srv.close()
   for (const dir of dirs) rmSync(dir, { recursive: true, force: true })
 }
 
 // Minimal CDP client for one Brave tab.
-async function launchBrowser () {
+async function launchBrowser() {
   const exe = process.env.PUPPETEER_EXECUTABLE_PATH
-  assert.ok(exe && existsSync(exe), 'PUPPETEER_EXECUTABLE_PATH must point at a Chromium-family browser')
+  assert.ok(
+    exe && existsSync(exe),
+    'PUPPETEER_EXECUTABLE_PATH must point at a Chromium-family browser'
+  )
   const dir = mkdtempSync(join(tmpdir(), 'peartube-ui-browser-'))
   // `--use-mock-keychain` + `--password-store=basic` + `--disable-sync` keep macOS from ever prompting
   // SecurityAgent for Brave's storage/sync/wallet keys on throwaway profiles during unattended runs.
@@ -244,7 +416,27 @@ async function launchBrowser () {
   // `--enable-unsafe-swiftshader` asks for software GL by name, so the player takes one path on every machine.
   // `--no-sandbox` and `--disable-dev-shm-usage`: the CI's Chromium starts under the runner's user without a
   // usable sandbox and with a small `/dev/shm`; with either missing it exits before it writes `DevToolsActivePort`.
-  const proc = spawn(exe, ['--headless=new', '--remote-debugging-port=0', '--user-data-dir=' + dir, '--no-first-run', '--no-default-browser-check', '--disable-gpu', '--enable-unsafe-swiftshader', '--disable-extensions', '--use-mock-keychain', '--password-store=basic', '--disable-sync', '--disable-features=BraveWallet,BraveRewards,BraveNews', '--no-sandbox', '--disable-dev-shm-usage', 'about:blank'], { stdio: 'ignore' })
+  const proc = spawn(
+    exe,
+    [
+      '--headless=new',
+      '--remote-debugging-port=0',
+      '--user-data-dir=' + dir,
+      '--no-first-run',
+      '--no-default-browser-check',
+      '--disable-gpu',
+      '--enable-unsafe-swiftshader',
+      '--disable-extensions',
+      '--use-mock-keychain',
+      '--password-store=basic',
+      '--disable-sync',
+      '--disable-features=BraveWallet,BraveRewards,BraveNews',
+      '--no-sandbox',
+      '--disable-dev-shm-usage',
+      'about:blank'
+    ],
+    { stdio: 'ignore' }
+  )
   const portFile = join(dir, 'DevToolsActivePort')
   const connect = async () => {
     for (let i = 0; i < 200 && !existsSync(portFile); i++) await sleep(100)
@@ -252,16 +444,21 @@ async function launchBrowser () {
     // The port file can be there before the first tab is: on a busy machine the list came back with no page in it.
     let target = null
     for (let i = 0; i < 100 && !target; i++) {
-      target = (await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()).find(t => t.type === 'page')
+      target = (await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()).find(
+        (t) => t.type === 'page'
+      )
       if (!target) await sleep(100)
     }
     assert.ok(target, 'the browser opened no tab within 10 s')
     const socket = new WebSocket(target.webSocketDebuggerUrl)
-    await new Promise((resolve, reject) => { socket.onopen = resolve; socket.onerror = reject })
+    await new Promise((resolve, reject) => {
+      socket.onopen = resolve
+      socket.onerror = reject
+    })
     return { port, target, ws: socket }
   }
   // A browser that cannot be driven is ended here: nothing else holds it, and it would outlive the run.
-  const { port, target, ws } = await connect().catch(async err => {
+  const { port, target, ws } = await connect().catch(async (err) => {
     proc.kill('SIGKILL')
     await sleep(300)
     rmSync(dir, { recursive: true, force: true })
@@ -275,7 +472,7 @@ async function launchBrowser () {
   // Each request's life, by CDP request id, so a slow page load can name the request it waited on.
   const net = new Map()
   let replies = null
-  ws.onmessage = ev => {
+  ws.onmessage = (ev) => {
     const m = JSON.parse(ev.data)
     if (m.id && pending.has(m.id)) {
       const { resolve, reject } = pending.get(m.id)
@@ -286,20 +483,50 @@ async function launchBrowser () {
     if (m.method === 'Fetch.requestPaused') {
       const id = m.params.requestId
       const body = replies?.get(m.params.request.url)
-      const done = body == null ? send('Fetch.continueRequest', { requestId: id }) : send('Fetch.fulfillRequest', {
-        requestId: id, responseCode: 200, responseHeaders: [{ name: 'Content-Type', value: 'application/json' }], body
-      })
-      done.catch(err => issues.push('test HTTP reply: ' + err.message))
+      const done =
+        body == null
+          ? send('Fetch.continueRequest', { requestId: id })
+          : send('Fetch.fulfillRequest', {
+              requestId: id,
+              responseCode: 200,
+              responseHeaders: [{ name: 'Content-Type', value: 'application/json' }],
+              body
+            })
+      done.catch((err) => issues.push('test HTTP reply: ' + err.message))
       return
     }
-    if (m.method === 'Runtime.consoleAPICalled' && (m.params.type === 'error' || m.params.type === 'warning')) issues.push(m.params.type + ': ' + m.params.args.map(a => a.value ?? a.description).join(' '))
-    if (m.method === 'Runtime.exceptionThrown') issues.push('exception: ' + (m.params.exceptionDetails.exception?.description || m.params.exceptionDetails.text))
+    if (
+      m.method === 'Runtime.consoleAPICalled' &&
+      (m.params.type === 'error' || m.params.type === 'warning')
+    )
+      issues.push(
+        m.params.type + ': ' + m.params.args.map((a) => a.value ?? a.description).join(' ')
+      )
+    if (m.method === 'Runtime.exceptionThrown')
+      issues.push(
+        'exception: ' +
+          (m.params.exceptionDetails.exception?.description || m.params.exceptionDetails.text)
+      )
     // A GPU driver's own hint is not the page: SwiftShader in the CI writes "GPU stall due to ReadPixels" there.
-    if (m.method === 'Log.entryAdded' && (m.params.entry.level === 'error' || m.params.entry.level === 'warning') && !/^\[\.WebGL-[^\]]*\]GL Driver Message/.test(m.params.entry.text)) issues.push(m.params.entry.level + ': ' + m.params.entry.text + ' ' + (m.params.entry.url || ''))
+    if (
+      m.method === 'Log.entryAdded' &&
+      (m.params.entry.level === 'error' || m.params.entry.level === 'warning') &&
+      !/^\[\.WebGL-[^\]]*\]GL Driver Message/.test(m.params.entry.text)
+    )
+      issues.push(
+        m.params.entry.level + ': ' + m.params.entry.text + ' ' + (m.params.entry.url || '')
+      )
     if (m.method === 'Network.requestWillBeSent') {
       requests.push(m.params.request.url)
       // A redirect reuses the id: the hop that follows starts its own life.
-      net.set(m.params.requestId, { url: m.params.request.url, method: m.params.request.method, start: Date.now(), ts: m.params.timestamp, end: null, status: null })
+      net.set(m.params.requestId, {
+        url: m.params.request.url,
+        method: m.params.request.method,
+        start: Date.now(),
+        ts: m.params.timestamp,
+        end: null,
+        status: null
+      })
     }
     if (m.method === 'Network.responseReceived' && net.has(m.params.requestId)) {
       const r = net.get(m.params.requestId)
@@ -307,64 +534,101 @@ async function launchBrowser () {
       r.status = m.params.response.status
       r.headersAt = Date.now()
       // How long it waited for a connection before it was sent, and how long the relay took to answer once sent.
-      if (t) Object.assign(r, { queuedMs: Math.round((t.requestTime - r.ts) * 1000 + Math.max(0, t.sendStart)), serverMs: Math.round(t.receiveHeadersEnd - t.sendEnd) })
+      if (t)
+        Object.assign(r, {
+          queuedMs: Math.round((t.requestTime - r.ts) * 1000 + Math.max(0, t.sendStart)),
+          serverMs: Math.round(t.receiveHeadersEnd - t.sendEnd)
+        })
     }
-    if ((m.method === 'Network.loadingFinished' || m.method === 'Network.loadingFailed') && net.has(m.params.requestId)) {
+    if (
+      (m.method === 'Network.loadingFinished' || m.method === 'Network.loadingFailed') &&
+      net.has(m.params.requestId)
+    ) {
       const r = net.get(m.params.requestId)
       r.end = Date.now()
-      if (m.method === 'Network.loadingFailed') r.failed = m.params.canceled ? 'cancelled' : m.params.errorText
+      if (m.method === 'Network.loadingFailed')
+        r.failed = m.params.canceled ? 'cancelled' : m.params.errorText
     }
   }
-  const send = (method, params = {}) => new Promise((resolve, reject) => {
-    const id = ++seq
-    pending.set(id, { resolve, reject })
-    ws.send(JSON.stringify({ id, method, params }))
-  })
+  const send = (method, params = {}) =>
+    new Promise((resolve, reject) => {
+      const id = ++seq
+      pending.set(id, { resolve, reject })
+      ws.send(JSON.stringify({ id, method, params }))
+    })
   await send('Runtime.enable')
   await send('Log.enable')
   await send('Page.enable')
   await send('Network.enable', { maxTotalBufferSize: 1_000_000, maxResourceBufferSize: 100_000 })
-  const evaluate = async expression => {
-    const r = await send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true })
-    if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description || r.exceptionDetails.text)
+  const evaluate = async (expression) => {
+    const r = await send('Runtime.evaluate', {
+      expression,
+      awaitPromise: true,
+      returnByValue: true
+    })
+    if (r.exceptionDetails)
+      throw new Error(r.exceptionDetails.exception?.description || r.exceptionDetails.text)
     return r.result.value
   }
   // Hides the page by bringing a blank tab to the front, as switching tabs or covering the window does.
   let blank = null
-  const devtools = (path, method = 'GET') => fetch(`http://127.0.0.1:${port}${path}`, { method }).then(r => r.text())
+  const devtools = (path, method = 'GET') =>
+    fetch(`http://127.0.0.1:${port}${path}`, { method }).then((r) => r.text())
   return {
     issues,
     requests,
     // Every request alive during [from, to]: path, method, ms, status or "pending at load end", when its headers came
     // (a body that ends long after them is the relay slow to send it), slowest first. A page left behind ends its
     // event stream without CDP saying so, so an unfinished request older than 30 s is left out.
-    during (from, to) {
-      return [...net.values()].filter(r => r.start <= to && (r.end == null ? r.start >= from - 30_000 : r.end >= from)).map(r => {
-        const u = new URL(r.url)
-        const open = r.end == null || r.end > to
-        return {
-          path: u.protocol.startsWith('http') ? u.pathname + u.search : u.protocol,
-          method: r.method,
-          ms: (open ? to : r.end) - r.start,
-          status: open ? 'pending at load end' : r.failed || r.status,
-          ...(r.start < from ? { before: 'started on the page before' } : {}),
-          ...(r.headersAt ? { headersMs: r.headersAt - r.start } : {}),
-          ...(r.queuedMs != null ? { queuedMs: r.queuedMs, serverMs: r.serverMs } : {})
-        }
-      }).sort((a, b) => b.ms - a.ms)
+    during(from, to) {
+      return [...net.values()]
+        .filter((r) => r.start <= to && (r.end == null ? r.start >= from - 30_000 : r.end >= from))
+        .map((r) => {
+          const u = new URL(r.url)
+          const open = r.end == null || r.end > to
+          return {
+            path: u.protocol.startsWith('http') ? u.pathname + u.search : u.protocol,
+            method: r.method,
+            ms: (open ? to : r.end) - r.start,
+            status: open ? 'pending at load end' : r.failed || r.status,
+            ...(r.start < from ? { before: 'started on the page before' } : {}),
+            ...(r.headersAt ? { headersMs: r.headersAt - r.start } : {}),
+            ...(r.queuedMs != null ? { queuedMs: r.queuedMs, serverMs: r.serverMs } : {})
+          }
+        })
+        .sort((a, b) => b.ms - a.ms)
     },
-    async hide () { blank = blank || JSON.parse(await devtools('/json/new?about:blank', 'PUT')).id; await devtools('/json/activate/' + blank) },
-    async show () { await devtools('/json/activate/' + target.id) },
+    async hide() {
+      blank = blank || JSON.parse(await devtools('/json/new?about:blank', 'PUT')).id
+      await devtools('/json/activate/' + blank)
+    },
+    async show() {
+      await devtools('/json/activate/' + target.id)
+    },
     // Answer only these exact test URLs. All other requests still go to the relay, and the page runs unchanged.
-    async withJson (routes, fn) {
-      replies = new Map(Object.entries(routes).map(([url, data]) => [url, Buffer.from(JSON.stringify(data)).toString('base64')]))
-      await send('Fetch.enable', { patterns: [...replies.keys()].map(urlPattern => ({ urlPattern })) })
-      try { return await fn() } finally { await send('Fetch.disable'); replies = null }
+    async withJson(routes, fn) {
+      replies = new Map(
+        Object.entries(routes).map(([url, data]) => [
+          url,
+          Buffer.from(JSON.stringify(data)).toString('base64')
+        ])
+      )
+      await send('Fetch.enable', {
+        patterns: [...replies.keys()].map((urlPattern) => ({ urlPattern }))
+      })
+      try {
+        return await fn()
+      } finally {
+        await send('Fetch.disable')
+        replies = null
+      }
     },
     send,
     evaluate,
-    async close () {
-      try { ws.close() } catch {}
+    async close() {
+      try {
+        ws.close()
+      } catch {}
       proc.kill('SIGKILL')
       await sleep(300)
       rmSync(dir, { recursive: true, force: true })
@@ -376,29 +640,43 @@ async function launchBrowser () {
 // source for Runtime.evaluate, so every check reads the page the way a reader and a screen reader do.
 const VIS = `(e => { if (!e) return false; const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0 && getComputedStyle(e).visibility !== 'hidden' })`
 const NAME = `(e => (e.getAttribute('aria-label') || e.innerText || e.textContent || '').trim().replace(/\\s+/g, ' '))`
-const seen = selector => `${VIS}(document.querySelector(${JSON.stringify(selector)}))`
+const seen = (selector) => `${VIS}(document.querySelector(${JSON.stringify(selector)}))`
 
 // One tab driven as a reader drives it: real pointer presses and typed text, and the taste gates. `clicks` counts the
 // presses, for the checks that count the way to an intent.
-function drive (browser, base, result, shots) {
+function drive(browser, base, result, shots) {
   const { evaluate, send } = browser
   const ui = { clicks: 0 }
-  async function center (selector) {
-    const at = await evaluate(`(() => { const e = document.querySelector(${JSON.stringify(selector)}); if (!e) return null; e.scrollIntoView({ block: 'center' }); const r = e.getBoundingClientRect(); return r.width ? { x: r.x + r.width / 2, y: r.y + r.height / 2 } : null })()`)
+  async function center(selector) {
+    const at = await evaluate(
+      `(() => { const e = document.querySelector(${JSON.stringify(selector)}); if (!e) return null; e.scrollIntoView({ block: 'center' }); const r = e.getBoundingClientRect(); return r.width ? { x: r.x + r.width / 2, y: r.y + r.height / 2 } : null })()`
+    )
     assert.ok(at, 'visible element ' + selector)
     return at
   }
-  async function click (selector) {
+  async function click(selector) {
     const { x, y } = await center(selector)
     await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y })
-    await send('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', clickCount: 1 })
-    await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', clickCount: 1 })
+    await send('Input.dispatchMouseEvent', {
+      type: 'mousePressed',
+      x,
+      y,
+      button: 'left',
+      clickCount: 1
+    })
+    await send('Input.dispatchMouseEvent', {
+      type: 'mouseReleased',
+      x,
+      y,
+      button: 'left',
+      clickCount: 1
+    })
     ui.clicks++
     await sleep(150)
   }
   // Marks the visible control whose text is `text` (inside `scope`) and clicks it. A card redraws after its Save, so
   // a control can appear late or be replaced between marking and clicking: look again for up to 5 s.
-  async function clickText (text, scope = 'body') {
+  async function clickText(text, scope = 'body') {
     const end = Date.now() + 5000
     for (;;) {
       const mark = 'e2e-' + Math.random().toString(36).slice(2)
@@ -417,7 +695,7 @@ function drive (browser, base, result, shots) {
   }
   // The same, by the name a control carries. An icon-only control has its name on aria-label, which is what the
   // design asks for and what a reader hears; `clickText` sees only words. `whole` false matches the name's start.
-  async function clickName (name, scope = 'body', whole = true) {
+  async function clickName(name, scope = 'body', whole = true) {
     const end = Date.now() + 5000
     for (;;) {
       const mark = 'e2e-' + Math.random().toString(36).slice(2)
@@ -436,17 +714,27 @@ function drive (browser, base, result, shots) {
       await sleep(100)
     }
   }
-  async function type (selector, text) {
-    await evaluate(`(() => { const e = document.querySelector(${JSON.stringify(selector)}); e.scrollIntoView({ block: 'center' }); e.focus(); e.select?.() })()`)
+  async function type(selector, text) {
+    await evaluate(
+      `(() => { const e = document.querySelector(${JSON.stringify(selector)}); e.scrollIntoView({ block: 'center' }); e.focus(); e.select?.() })()`
+    )
     await send('Input.insertText', { text })
   }
-  async function press (key) {
-    const k = { Enter: { code: 'Enter', windowsVirtualKeyCode: 13, text: '\r' }, Escape: { code: 'Escape', windowsVirtualKeyCode: 27 } }[key]
+  async function press(key) {
+    const k = {
+      Enter: { code: 'Enter', windowsVirtualKeyCode: 13, text: '\r' },
+      Escape: { code: 'Escape', windowsVirtualKeyCode: 27 }
+    }[key]
     await send('Input.dispatchKeyEvent', { type: 'keyDown', key, ...k })
-    await send('Input.dispatchKeyEvent', { type: 'keyUp', key, code: k.code, windowsVirtualKeyCode: k.windowsVirtualKeyCode })
+    await send('Input.dispatchKeyEvent', {
+      type: 'keyUp',
+      key,
+      code: k.code,
+      windowsVirtualKeyCode: k.windowsVirtualKeyCode
+    })
     await sleep(150)
   }
-  async function waitFor (expression, what, timeout = 30_000) {
+  async function waitFor(expression, what, timeout = 30_000) {
     const end = Date.now() + timeout
     while (Date.now() < end) {
       if (await evaluate(expression).catch(() => false)) return
@@ -454,7 +742,7 @@ function drive (browser, base, result, shots) {
     }
     throw new Error('timed out waiting for ' + what)
   }
-  async function waitApi (fn, what, timeout = 30_000) {
+  async function waitApi(fn, what, timeout = 30_000) {
     const end = Date.now() + timeout
     while (Date.now() < end) {
       const v = await fn().catch(() => null)
@@ -463,11 +751,18 @@ function drive (browser, base, result, shots) {
     }
     throw new Error('timed out waiting for ' + what)
   }
-  async function viewport (width, height, scheme) {
-    await send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: width < 600 })
-    await send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: scheme }] })
+  async function viewport(width, height, scheme) {
+    await send('Emulation.setDeviceMetricsOverride', {
+      width,
+      height,
+      deviceScaleFactor: 1,
+      mobile: width < 600
+    })
+    await send('Emulation.setEmulatedMedia', {
+      features: [{ name: 'prefers-color-scheme', value: scheme }]
+    })
   }
-  async function open (hash = '') {
+  async function open(hash = '') {
     // A new query string makes every open a full load, not a same-document hash change.
     // Park the pointer first: resting on a Play button would start the 16 MB player download on the old page.
     await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 0, y: 0 })
@@ -477,20 +772,40 @@ function drive (browser, base, result, shots) {
     await sleep(400)
   }
   // The bar's rooms; the relay's own pages are links in the bar, or in its More menu below 1400 px.
-  const goTab = async name => {
-    if (['Home', 'Listen', 'Watch', 'Discover', 'Search'].includes(name)) return void (await clickText(name, '.rooms'), await sleep(300))
+  const goTab = async (name) => {
+    if (['Home', 'Listen', 'Watch', 'Discover', 'Search'].includes(name))
+      return void (await clickText(name, '.rooms'), await sleep(300))
     if (name === 'Sharing') return void (await click('#netPill'), await sleep(300))
-    if (await evaluate(`(() => { const a = document.querySelector('.owner a[data-tab="' + ${JSON.stringify(name.toLowerCase())} + '"]'); return !!a && a.offsetParent !== null })()`)) await clickText(name, '#ownerNav')
-    else { await clickName('More', '.top'); await clickText(name, '.menu') }
+    if (
+      await evaluate(
+        `(() => { const a = document.querySelector('.owner a[data-tab="' + ${JSON.stringify(name.toLowerCase())} + '"]'); return !!a && a.offsetParent !== null })()`
+      )
+    )
+      await clickText(name, '#ownerNav')
+    else {
+      await clickName('More', '.top')
+      await clickText(name, '.menu')
+    }
     await sleep(300)
   }
-  async function shot (name, viewportOnly = false, dir = shots) {
+  async function shot(name, viewportOnly = false, dir = shots) {
     const file = join(dir, name + '.png')
-    writeFileSync(file, Buffer.from((await send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: !viewportOnly })).data, 'base64'))
+    writeFileSync(
+      file,
+      Buffer.from(
+        (
+          await send('Page.captureScreenshot', {
+            format: 'png',
+            captureBeyondViewport: !viewportOnly
+          })
+        ).data,
+        'base64'
+      )
+    )
     result.screenshots.push(file.slice(root.length))
   }
   // The taste gates, on whatever is on screen now.
-  async function tasteAudit (where) {
+  async function tasteAudit(where) {
     const audit = await evaluate(`(() => {
       const visible = e => e.offsetParent !== null || getComputedStyle(e).position === 'fixed'
       const words = s => s.trim().split(/\\s+/).filter(Boolean).length
@@ -507,7 +822,10 @@ function drive (browser, base, result, shots) {
         stray: text.match(/\\b(null|undefined|NaN)\\b/g) || []
       }
     })()`)
-    assert.ok(audit.scrollWidth <= audit.clientWidth, where + ': sideways scroll ' + audit.scrollWidth + ' > ' + audit.clientWidth)
+    assert.ok(
+      audit.scrollWidth <= audit.clientWidth,
+      where + ': sideways scroll ' + audit.scrollWidth + ' > ' + audit.clientWidth
+    )
     assert.deepEqual(audit.pluginIds, [], where + ': internal plugin ids visible')
     assert.deepEqual(audit.longHints, [], where + ': hints over 12 words')
     assert.deepEqual(audit.unlabeled, [], where + ': unlabelled fields')
@@ -516,9 +834,24 @@ function drive (browser, base, result, shots) {
     assert.deepEqual(audit.stray, [], where + ': a missing value printed as text')
     return audit
   }
-  return Object.assign(ui, { center, click, clickText, clickName, type, press, waitFor, waitApi, viewport, open, goTab, shot, tasteAudit })
+  return Object.assign(ui, {
+    center,
+    click,
+    clickText,
+    clickName,
+    type,
+    press,
+    waitFor,
+    waitApi,
+    viewport,
+    open,
+    goTab,
+    shot,
+    tasteAudit
+  })
 }
 
+// prettier-ignore
 test('relay web UI: settings, plugins as intents, identification, music sources, and taste gates', { timeout: 420_000 }, async () => {
   mkdirSync(shotDir, { recursive: true })
   mkdirSync(srcShotDir, { recursive: true })
@@ -913,6 +1246,14 @@ test('relay web UI: settings, plugins as intents, identification, music sources,
     assert.equal(await evaluate(`localStorage.getItem('peartube.sourcesOff')`), '["youtube"]')
     await click(`#srcChips [data-src="youtube"]`)
     assert.equal(await evaluate(`${chip('youtube')}.getAttribute('aria-pressed')`), 'true', 'and back on')
+    assert.deepEqual(await evaluate(`[${chip('soundcloud')}.textContent, ${chip('soundcloud')}.getAttribute('aria-pressed')]`), ['✓ SoundCloud', 'true'], 'SoundCloud is on by default')
+    assert.deepEqual(await evaluate(`[${chip('rumble')}.textContent, ${chip('rumble')}.getAttribute('aria-pressed')]`), ['✓ Rumble', 'true'], 'Rumble is on by default')
+    // Turn off the unstubbed providers so the searches below exercise the stubbed YouTube path without live network
+    // requests and prove the summary distinguishes "not set up" (Soulseek) from owner-toggled "off" (SoundCloud, Rumble).
+    await click(`#srcChips [data-src="soundcloud"]`)
+    await click(`#srcChips [data-src="rumble"]`)
+    assert.equal(await evaluate(`${chip('soundcloud')}.getAttribute('aria-pressed')`), 'false', 'SoundCloud toggled off')
+    assert.equal(await evaluate(`${chip('rumble')}.getAttribute('aria-pressed')`), 'false', 'Rumble toggled off')
     result.checks.sourceChips = true
 
     // One search; YouTube's part shows as soon as it lands, every row labelled as the lossy copy it would save. Only
@@ -933,7 +1274,7 @@ test('relay web UI: settings, plugins as intents, identification, music sources,
     assert.equal(await evaluate(`[...document.querySelectorAll('#srcGroups .yt-thumb')].every(t => t.querySelector('img') || t.querySelector('.yt-ph'))`), true, 'every thumbnail is a relay picture or the drawn placeholder')
     assert.equal(await evaluate(`$('ytNote').firstChild.textContent`), 'Peers not searched. YouTube copies are lossy AAC 128 kbps.', 'the advice says peers were not asked')
     // A source that is only not set up says so, with the way to set it up; "off" is kept for the owner's own choice.
-    assert.match(await evaluate(`$('srcSummary').textContent`), /^Soulseek not set up: set up in Settings·YouTube 3 videos$/)
+    assert.match(await evaluate(`$('srcSummary').textContent`), /^Soulseek not set up: set up in Settings·YouTube 3 videos·SoundCloud off·Rumble off$/)
     assert.equal(await evaluate(`$('srcSummary').querySelector('a[href="#settings"]')?.textContent`), 'set up in Settings', 'the summary leads to the setup')
     const reviewShotDir = join(srcShotDir, 'review-fixes')
     mkdirSync(reviewShotDir, { recursive: true })
@@ -1461,6 +1802,7 @@ test('relay web UI: settings, plugins as intents, identification, music sources,
 // The one library (design/unified-library.md). Each behaviour is one named check: `checks[name]` is true, or it is
 // what the page showed in place of what the design says. Every check runs, so one run names everything that is
 // missing, and the test fails once, at its end.
+// prettier-ignore
 test('relay web UI: one library with Home, Listen, Watch, Discover and Search', { timeout: 900_000 }, async () => {
   const shots = join(outDir, 'ui-audit/design')
   mkdirSync(shots, { recursive: true })

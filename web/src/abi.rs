@@ -148,7 +148,7 @@ fn open_demuxer_fast(
     ctx: &RuntimeContext,
     name: &str,
     mut src: HttpRangeSource,
-) -> oxideav_core::Result<(Box<dyn Demuxer>, Option<u64>, Vec<SeekCue>)> {
+) -> oxideav_core::Result<(Box<decode_order::DecodeOrderDemuxer>, Option<u64>, Vec<SeekCue>)> {
     #[cfg(feature = "lite")]
     if matches!(name, "matroska" | "webm") {
         let streaming = Arc::clone(&src.streaming);
@@ -237,7 +237,7 @@ pub unsafe extern "C" fn pt_open(ext_ptr: *const u8, ext_len: usize) -> i32 {
         }
 
         // O(1) magic-byte fast path skips scanning 256 KiB across ~40 container probers.
-        let mut opened: Option<(String, Box<dyn Demuxer>, Option<u64>, Vec<SeekCue>)> = None;
+        let mut opened: Option<(String, Box<decode_order::DecodeOrderDemuxer>, Option<u64>, Vec<SeekCue>)> = None;
         if let Some(fast_name) = fast_probe_container(&probe_buf) {
             if matches!(fast_name, "matroska" | "webm") {
                 let mkv_probe_len = (64 * 1024).min(src.len as usize);
@@ -583,6 +583,10 @@ pub unsafe extern "C" fn pt_open(ext_ptr: *const u8, ext_len: usize) -> i32 {
             video_dec: None,
             audio_dec: None,
             sub_dec: None,
+            dec_video_idx: None,
+            dec_audio_idx: None,
+            dec_sub_idx: None,
+            dec_video_mode: VideoOutputMode::Software,
             audio_mix: None,
             audio_next_pts: None,
             audio_left: Vec::with_capacity(8192 + 2048),
@@ -767,7 +771,9 @@ pub extern "C" fn pt_prepare_mkv_cues() -> i32 {
                 mkv.set_seek_precision(oxideav_mkv::demux::SeekPrecision::Index);
                 let active = sess.active_stream_indices();
                 mkv.set_active_streams(&active);
-                sess.standby_demuxer = Some(decode_order::wrap(Box::new(mkv) as Box<dyn Demuxer>));
+                let mut standby = decode_order::wrap(Box::new(mkv) as Box<dyn Demuxer>);
+                standby.copy_trust_from(&sess.demuxer);
+                sess.standby_demuxer = Some(standby);
                 sess.seek_cues = cues;
                 sess.deferred_tail_offset = None;
                 return sess.seek_cues.len() as i32;
@@ -838,7 +844,8 @@ pub extern "C" fn pt_seek_ex(target_secs: f64, snap_keyframe: i32, emit_init: i3
 
         // Swap in pre-parsed standby MKV demuxer (0 ms) or fall back to RAM tail upgrade (~15 ms),
         // and always re-apply active stream filtering so inactive audio/subtitle tracks are skipped.
-        if let Some(d) = sess.standby_demuxer.take() {
+        if let Some(mut d) = sess.standby_demuxer.take() {
+            d.copy_trust_from(&sess.demuxer);
             sess.demuxer = d;
         } else {
             #[cfg(feature = "lite")]
@@ -860,7 +867,9 @@ pub extern "C" fn pt_seek_ex(target_secs: f64, snap_keyframe: i32, emit_init: i3
                     {
                         sess.seek_cues = mkv_cues_for_stream(&mkv, Some(seek_stream));
                         mkv.set_seek_precision(oxideav_mkv::demux::SeekPrecision::Index);
-                        sess.demuxer = decode_order::wrap(Box::new(mkv) as Box<dyn Demuxer>);
+                        let mut wrapped = decode_order::wrap(Box::new(mkv) as Box<dyn Demuxer>);
+                        wrapped.copy_trust_from(&sess.demuxer);
+                        sess.demuxer = wrapped;
                         sess.deferred_tail_offset = None;
                     }
                     sess.streaming_io.store(prev_streaming, Ordering::Relaxed);
@@ -897,9 +906,9 @@ pub extern "C" fn pt_seek_ex(target_secs: f64, snap_keyframe: i32, emit_init: i3
                 cache.waiting_for_block = -1;
             }
         });
-        sess.rebuild_decoders();
+        sess.reset_decoders_for_seek();
         sess.audio_needs_fade_in = true;
-        sess.controller.reset(
+        sess.controller.reset_for_seek(
             effective,
             0.0,
             sess.video_idx.is_some(),

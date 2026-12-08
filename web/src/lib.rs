@@ -3239,8 +3239,8 @@ pub(crate) fn extract_mkv_seek_cues(
 struct WebSession {
     container: String,
     streaming_io: Arc<AtomicBool>,
-    demuxer: Box<dyn Demuxer>,
-    standby_demuxer: Option<Box<dyn Demuxer>>,
+    demuxer: Box<decode_order::DecodeOrderDemuxer>,
+    standby_demuxer: Option<Box<decode_order::DecodeOrderDemuxer>>,
     seek_cues: Vec<SeekCue>,
     deferred_tail_offset: Option<u64>,
     streams: Vec<StreamInfo>,
@@ -3261,6 +3261,10 @@ struct WebSession {
     video_dec: Option<Box<dyn Decoder>>,
     audio_dec: Option<Box<dyn Decoder>>,
     sub_dec: Option<Box<dyn Decoder>>,
+    dec_video_idx: Option<u32>,
+    dec_audio_idx: Option<u32>,
+    dec_sub_idx: Option<u32>,
+    dec_video_mode: VideoOutputMode,
     audio_mix: Option<(ChannelLayout, StereoMix)>,
     audio_next_pts: Option<f64>,
     audio_left: Vec<f32>,
@@ -3470,14 +3474,7 @@ impl WebSession {
         }
     }
 
-    fn rebuild_decoders(&mut self) {
-        self.video_dec = None;
-        self.audio_dec = None;
-        self.sub_dec = None;
-        self.video_meta = None;
-        self.audio_meta = None;
-        self.sub_meta = None;
-        self.audio_mix = None;
+    fn reset_stream_playback_state(&mut self) {
         self.audio_next_pts = None;
         self.audio_left.clear();
         self.audio_right.clear();
@@ -3495,7 +3492,15 @@ impl WebSession {
         self.hidden_gop_bytes = 0;
         self.mse_gop.clear();
         self.mse_seq = 0;
+        self.mse_min_dts = 0;
         self.mse_started = false;
+    }
+
+    fn rebuild_video_decoder(&mut self) {
+        self.video_dec = None;
+        self.video_meta = None;
+        self.dec_video_idx = self.video_idx;
+        self.dec_video_mode = self.video_mode;
         if let Some(vi) = self.video_idx
             && let Some(s) = self.stream_info(vi).cloned()
         {
@@ -3536,6 +3541,13 @@ impl WebSession {
                 self.video_dec = open_decoder(&s.params);
             }
         }
+    }
+
+    fn rebuild_audio_decoder(&mut self) {
+        self.audio_dec = None;
+        self.audio_meta = None;
+        self.audio_mix = None;
+        self.dec_audio_idx = self.audio_idx;
         if let Some(ai) = self.audio_idx
             && let Some(s) = self.stream_info(ai).cloned()
         {
@@ -3547,12 +3559,75 @@ impl WebSession {
                 is_mlp_family,
             });
         }
+    }
+
+    fn rebuild_decoders(&mut self) {
+        self.reset_stream_playback_state();
+        self.rebuild_video_decoder();
+        self.rebuild_audio_decoder();
         self.rebuild_sub_decoder();
+    }
+
+    /// Resets existing decoders in place via `Decoder::reset()` on same-stream seeks to avoid
+    /// tearing down and reallocating codec tables on every seek, falling back to full rebuild
+    /// only when stream indices/mode changed, a decoder is absent, or `reset()` fails.
+    fn reset_decoders_for_seek(&mut self) {
+        self.reset_stream_playback_state();
+
+        let video_reuse = self.dec_video_idx == self.video_idx
+            && self.dec_video_mode == self.video_mode
+            && (self.video_idx.is_none()
+                || (self.video_meta.is_some()
+                    && (self.video_mode != VideoOutputMode::Software || self.video_dec.is_some())));
+        if video_reuse {
+            if let Some(dec) = self.video_dec.as_mut()
+                && dec.reset().is_err()
+            {
+                self.rebuild_video_decoder();
+            }
+        } else {
+            self.rebuild_video_decoder();
+        }
+
+        let audio_reuse = self.dec_audio_idx == self.audio_idx
+            && (self.audio_idx.is_none() || (self.audio_meta.is_some() && self.audio_dec.is_some()));
+        if audio_reuse {
+            if let Some(dec) = self.audio_dec.as_mut()
+                && dec.reset().is_err()
+            {
+                self.rebuild_audio_decoder();
+            }
+        } else {
+            self.rebuild_audio_decoder();
+        }
+
+        let sub_is_raw_ass = self
+            .sub_meta
+            .as_ref()
+            .is_some_and(|(_, cid)| matches!(cid.as_str(), "ass" | "ssa"));
+        let sub_can_reset = !self
+            .sub_meta
+            .as_ref()
+            .is_some_and(|(_, cid)| matches!(cid.as_str(), "sami" | "vplayer"));
+        let sub_reuse = self.dec_sub_idx == self.sub_idx
+            && sub_can_reset
+            && (self.sub_idx.is_none()
+                || (self.sub_meta.is_some() && (self.sub_dec.is_some() || sub_is_raw_ass)));
+        if sub_reuse {
+            if let Some(dec) = self.sub_dec.as_mut()
+                && dec.reset().is_err()
+            {
+                self.rebuild_sub_decoder();
+            }
+        } else {
+            self.rebuild_sub_decoder();
+        }
     }
 
     fn rebuild_sub_decoder(&mut self) {
         self.sub_dec = None;
         self.sub_meta = None;
+        self.dec_sub_idx = self.sub_idx;
         if let Some(si) = self.sub_idx
             && let Some(s) = self.stream_info(si).cloned()
         {
@@ -4020,11 +4095,15 @@ impl WebSession {
                     data_4byte,
                 });
             }
-            let la_fast = if matches!(kind, VideoCodecKind::Hevc) { 3usize } else { 4usize };
+            let sps_reorder = self
+                .video_idx
+                .map_or(0, |vi| self.demuxer.reorder_depth(vi))
+                .min(8);
+            let la_fast = sps_reorder.max(4);
             let (min_emit, lookahead) = match self.mse_seq {
-                0 => (2usize, la_fast),
+                0 => (4usize, la_fast),
                 1..=3 => (5usize, la_fast),
-                _ => (16usize, 8usize),
+                _ => (16usize, 8usize.max(la_fast)),
             };
             let n = self.mse_gop.len();
             if n >= min_emit + lookahead {
@@ -4313,7 +4392,7 @@ impl WebSession {
         let Some((_, mixer)) = self.audio_mix.as_ref() else { return };
         mixer.append_frame_planar(af, format, &mut self.audio_left, &mut self.audio_right);
 
-        let flush_thresh = if self.audio_first_flushed { 2048 } else { 1024 };
+        let flush_thresh = if self.audio_first_flushed { 2048 } else { 1536 };
         if self.audio_left.len() >= flush_thresh {
             self.audio_first_flushed = true;
             self.flush_audio_accum();

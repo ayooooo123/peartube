@@ -44,7 +44,7 @@ fn packet_charge(packet: &Packet, metadata: &PacketMetadata) -> usize {
 
 /// Wraps a demuxer so H.264/HEVC video packets stamped in decode order leave it
 /// stamped with their presentation times. Every other packet passes through as read.
-pub(crate) fn wrap(inner: Box<dyn Demuxer>) -> Box<dyn Demuxer> {
+pub(crate) fn wrap(inner: Box<dyn Demuxer>) -> Box<DecodeOrderDemuxer> {
     let mut streams = HashMap::new();
     for s in inner.streams() {
         if s.params.media_type == MediaType::Video {
@@ -589,12 +589,61 @@ impl StreamState {
     }
 }
 
-struct DecodeOrderDemuxer {
+pub(crate) struct DecodeOrderDemuxer {
     inner: Box<dyn Demuxer>,
     streams: HashMap<u32, StreamState>,
     ready_queue: VecDeque<(Packet, PacketMetadata)>,
     last_metadata: PacketMetadata,
     eof: bool,
+}
+
+impl DecodeOrderDemuxer {
+    /// Carries already-decided `Mode::Trust` stream states into a replacement demuxer
+    /// (such as the deferred-Cues standby MKV demuxer) so the first seek skips redundant
+    /// NAL/POC re-detection and reorder buffering.
+    pub(crate) fn copy_trust_from(&mut self, other: &Self) {
+        for (&idx, src) in &other.streams {
+            if src.reorder.mode == Mode::Trust
+                && let Some(dst) = self.streams.get_mut(&idx)
+            {
+                let mut releases = Vec::new();
+                dst.reorder.become_trust(&mut releases);
+                dst.dispatch_releases(&releases, &mut self.ready_queue);
+            }
+        }
+    }
+
+    /// Returns the SPS-declared picture reorder depth (`max_num_reorder_pics` for HEVC,
+    /// `max_num_reorder_frames` for H.264) for `stream_index`, or `0` if unavailable.
+    pub(crate) fn reorder_depth(&self, stream_index: u32) -> usize {
+        let Some(st) = self.streams.get(&stream_index) else {
+            return 0;
+        };
+        match st.codec {
+            CodecKind::Hevc => st
+                .hevc_sps
+                .values()
+                .filter_map(|sps| {
+                    let idx = sps.max_sub_layers_minus1 as usize;
+                    sps.sub_layer_ordering_info
+                        .get(idx)
+                        .map(|info| info.max_num_reorder_pics as usize)
+                })
+                .max()
+                .unwrap_or(0),
+            CodecKind::H264 => st
+                .h264_sps
+                .values()
+                .filter_map(|sps| {
+                    sps.vui
+                        .as_ref()
+                        .and_then(|v| v.bitstream_restriction.as_ref())
+                        .map(|b| b.max_num_reorder_frames as usize)
+                })
+                .max()
+                .unwrap_or(0),
+        }
+    }
 }
 
 impl Demuxer for DecodeOrderDemuxer {

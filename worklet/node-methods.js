@@ -1,5 +1,4 @@
 import { generateRecoveryPhrase } from '../src/mnemonic.js'
-import { defaultLegacyDirs } from './helpers.js'
 
 export function createNodeMethods({
   current,
@@ -7,7 +6,6 @@ export function createNodeMethods({
   update,
   withDownload,
   getPeerApi,
-  getTrackersContext,
   ensureCast,
   castOnLan
 }) {
@@ -128,9 +126,8 @@ export function createNodeMethods({
     },
     migrateLocalLibrary: async ({ legacyDirs = [], cleanupGhosts = true, force = false } = {}) => {
       const n = await current()
-      const { trackersDir, defaultFolder } = getTrackersContext()
       const res = await n.migrateLocalLibrary({
-        legacyDirs: defaultLegacyDirs(trackersDir, defaultFolder, legacyDirs),
+        legacyDirs,
         cleanupGhosts,
         force
       })

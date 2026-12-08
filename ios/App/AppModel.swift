@@ -679,8 +679,7 @@ final class AppModel: ObservableObject {
                 startSettings["mnemonic"] = transientMnemonic
             }
             status = try await worker.start(
-                trackersDir: storage.trackers.path,
-                defaultFolder: "default",
+                storageDir: storage.node.path,
                 settings: startSettings,
                 masterSeed: masterSeed
             )

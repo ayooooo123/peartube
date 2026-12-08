@@ -1056,7 +1056,7 @@ class AppModel(private val app: Application) {
     val identity = MutableStateFlow<IdentityInfo?>(null)
     val revokingWriterKey = MutableStateFlow<String?>(null)
     val linkedDeviceError = MutableStateFlow<String?>(null)
-    private val initialVaultLocked = vaultEncExistsOnDisk(settings.value)
+    private val initialVaultLocked = vaultEncExistsOnDisk()
     val vaultStatus = MutableStateFlow(
         VaultStatus(configured = initialVaultLocked, locked = initialVaultLocked),
     )
@@ -6945,16 +6945,8 @@ class AppModel(private val app: Application) {
         }
     }
 
-    private fun vaultEncExistsOnDisk(curSettings: Settings): Boolean {
-        val trackers = File(app.noBackupFilesDir, "trackers")
-        val folders = buildList {
-            if (curSettings.tracker.isNotBlank()) add(curSettings.tracker.trim())
-            add("channels-v2")
-            add("linked")
-            add("default")
-        }
-        return folders.any { File(File(trackers, it), "vault.enc").isFile }
-    }
+    private fun vaultEncExistsOnDisk(): Boolean =
+        File(app.noBackupFilesDir, "node/vault.enc").isFile
 
     private fun updateVaultStatus(
         next: VaultStatus,

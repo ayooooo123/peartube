@@ -120,11 +120,11 @@ private fun fakeStatus(
 
 class TvFirstRunAndQrLinkingTest {
     @Test
-    fun externalOnlyLegacyIdentityWithEmptySettingsResolvesExistingAndReopensExternalStore(): Unit = runBlocking {
+    fun canonicalNodeIdentityWithEmptySettingsResolvesExistingAndIgnoresLegacyDirs(): Unit = runBlocking {
         val internalDir = Files.createTempDirectory("pt-tv-internal-").toFile()
         val externalPeerSeed = Files.createTempDirectory("pt-tv-external-seed-").toFile()
         try {
-            // Legacy TV has empty Settings and identity ONLY on external peer-seed storage.
+            // Legacy external directory is ignored under the canonical single-store layout.
             File(externalPeerSeed, "identity.json").writeText(
                 JSONObject().put("founded", "e".repeat(64)).toString(),
             )
@@ -132,7 +132,7 @@ class TvFirstRunAndQrLinkingTest {
                 when (method) {
                     "init" -> JSONObject().put("ok", true)
                     "receiverStart" -> JSONObject()
-                        .put("deviceId", "tv-legacy-ext")
+                        .put("deviceId", "tv-canonical")
                         .put("name", "PearTube TV")
                         .put("apiUrl", "http://127.0.0.1:18600")
                     else -> JSONObject()
@@ -146,7 +146,15 @@ class TvFirstRunAndQrLinkingTest {
                 autoRead = true,
             )
 
+            assertFalse(session.hasExistingIdentityOnDisk())
+
+            // Persisted identity in the canonical `node/` directory resolves Standalone.
+            val nodeDir = File(internalDir, "node").apply { mkdirs() }
+            File(nodeDir, "identity.json").writeText(
+                JSONObject().put("founded", "e".repeat(64)).toString(),
+            )
             assertTrue(session.hasExistingIdentityOnDisk())
+            assertFalse(session.hasLinkedAccountStorage())
             val resolvedMode = TvFirstRunLogic.resolveInitialAccountMode(
                 persisted = TvPersistedAccountChoice(),
                 settings = Settings(),
@@ -156,7 +164,6 @@ class TvFirstRunAndQrLinkingTest {
             assertEquals(TvAccountMode.Standalone, resolvedMode)
             assertFalse(TvFirstRunLogic.shouldBootAsGuest(resolvedMode))
 
-            // Must reopen that exact external legacy receiver store (not internal cast and not guest).
             session.ensureStarted(
                 name = "PearTube TV",
                 openAuth = true,
@@ -164,7 +171,7 @@ class TvFirstRunAndQrLinkingTest {
                 guest = TvFirstRunLogic.shouldBootAsGuest(resolvedMode),
             )
             val recCall = transport.calls.first { it.first == "receiverStart" }
-            assertEquals(externalPeerSeed.path, recCall.second.getString("peerStorage"))
+            assertEquals(File(internalDir, "cast").path, recCall.second.getString("peerStorage"))
             assertFalse(recCall.second.optBoolean("guest", false))
 
             transport.close()

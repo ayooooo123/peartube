@@ -39,30 +39,33 @@ export async function createChannel(ctx) {
   const initialVault = ctx.identity.idVault
   if (!isGuest && joinOpt && initialVault && !targetKey) targetKey = initialVault.channelKey
 
+  const explicitTracker = Boolean(targetKey)
   let founderKeyPair = null
+  let founderChannelKey = null
   let chNs = null
   let initScope = 'channel:primary'
 
   if (isGuest) {
-    // Throwaway local Autobee in channel:guest: never mints a seed or founder, never touches legacy tracker namespace.
+    // Throwaway local Autobee in channel:guest: never mints a seed or founder.
     chNs = ctx.storage.store.namespace('channel:guest')
     initScope = 'channel:guest'
   } else {
-    const legacyNs = ctx.storage.store.namespace('tracker')
-    const probeLocal = legacyNs.get({ name: 'local', active: false })
-    await probeLocal.ready()
-    const hasPreMnemonicLocal = probeLocal.length > 0
-    const legacyRef = await probeLocal.getUserData('referrer')
-    const legacyLocalHex = b4a.toString(probeLocal.key, 'hex')
-    await probeLocal.close()
-    const refHex = legacyRef ? b4a.toString(legacyRef, 'hex') : ''
-
-    if (!targetKey) {
+    if (!joinOpt && !ctx.identity.isVaultLocked() && targetKey) {
+      const idVault = ctx.identity.idVault
+      if (
+        idVault &&
+        idVault.channelKey === targetKey &&
+        (ctx.opts.found || ctx.identity.foundedKey() === targetKey)
+      ) {
+        founderKeyPair = idVault.genesisKeyPair
+        founderChannelKey = targetKey
+        targetKey = null
+      }
+    }
+    if (!targetKey && !founderKeyPair) {
       if (ctx.identity.isVaultLocked()) {
         const meta = ctx.identity.vaultMetadata()
         targetKey = ctx.identity.foundedKey() || meta?.founded || meta?.channelKey || null
-      } else if (hasPreMnemonicLocal && !ctx.identity.foundedKey()) {
-        ctx.identity.ensureVault()
       } else {
         const ensuredVault = ctx.identity.ensureVault()
         if (
@@ -73,45 +76,16 @@ export async function createChannel(ctx) {
           targetKey = ensuredVault.channelKey
         } else if (ensuredVault) {
           founderKeyPair = ensuredVault.genesisKeyPair
+          founderChannelKey = ensuredVault.channelKey
         }
       }
     } else if (!ctx.identity.idVault && !joinOpt && !ctx.identity.isVaultLocked()) {
       ctx.identity.ensureVault()
     }
 
-    chNs = legacyNs
-    if (targetKey) {
-      const founded = ctx.identity.foundedKey()
-      const legacyHasOtherFounder = Boolean(founded && founded !== targetKey)
-      let matchesLegacy =
-        (!hasPreMnemonicLocal && !refHex && !legacyHasOtherFounder) ||
-        refHex === targetKey ||
-        legacyLocalHex === targetKey
-      if (!matchesLegacy && hasPreMnemonicLocal && !refHex) {
-        const tb = legacyNs.get({ key: b4a.from(targetKey, 'hex'), active: false })
-        await tb.ready()
-        matchesLegacy = Boolean(
-          (await tb.getUserData('autobee/local')) || (await tb.getUserData('autobase/local'))
-        )
-        await tb.close()
-      }
-      if (!matchesLegacy) {
-        await legacyNs.close()
-        chNs = ctx.storage.store.namespace(`channel:${targetKey}`)
-      }
-    } else if (founderKeyPair) {
-      const founderHex = b4a.toString(founderKeyPair.publicKey, 'hex')
-      if (
-        (refHex && refHex !== founderHex) ||
-        (hasPreMnemonicLocal && !refHex && legacyLocalHex !== founderHex)
-      ) {
-        await legacyNs.close()
-        chNs = ctx.storage.store.namespace(`channel:${founderHex}`)
-      }
-    }
-
-    if (targetKey) initScope = `channel:${targetKey}`
-    else if (founderKeyPair) initScope = `channel:${b4a.toString(founderKeyPair.publicKey, 'hex')}`
+    const nsKey = targetKey || founderChannelKey
+    initScope = nsKey ? `channel:${nsKey}` : 'channel:primary'
+    chNs = ctx.storage.store.namespace(initScope)
   }
   const scopedChNs = ctx.replication.scopeStore(chNs, initScope)
   const wakeup = ctx.replication.wakeupFor(initScope)
@@ -169,7 +143,6 @@ export async function createChannel(ctx) {
   const primaryScope = `channel:${primaryKey}`
   if (initScope !== primaryScope) ctx.replication.renameScope(initScope, primaryScope)
   ctx.replication.registerTopic(channel.discoveryKey, primaryScope)
-  let usePrimaryChannel = !isGuest && (Boolean(targetKey) || initialSources.length === 0)
   let channelHasEntries = false
   if (!isGuest) {
     if (channel.bootstrap.writable && !ctx.identity.foundedKey())
@@ -193,6 +166,10 @@ export async function createChannel(ctx) {
       await channel.updated()
     }
   }
+  const hasLocalOps = !isGuest && channel.local.length > 1
+  let usePrimaryChannel =
+    !isGuest &&
+    (explicitTracker || Boolean(targetKey) || initialSources.length === 0 || hasLocalOps)
 
   const VIEW_READ_TIMEOUT_MS = 5_000
   const isViewUnavailable = (err) =>
@@ -268,7 +245,35 @@ export async function createChannel(ctx) {
     }
   }
 
+  async function hasPersistedEntries() {
+    if (isGuest || ctx.life.closing) return false
+    try {
+      for await (const n of channel.view.createReadStream({ timeout: VIEW_READ_TIMEOUT_MS })) {
+        const key = b4a.toString(n.key)
+        if (
+          key.startsWith('meta/') ||
+          key.startsWith('writer/') ||
+          key.startsWith('access/') ||
+          key.startsWith('acl/')
+        )
+          continue
+        if (decodeOp(n.value)) return true
+      }
+    } catch (err) {
+      if (isViewUnavailable(err)) return false
+      throw err
+    }
+    return false
+  }
+
   if (usePrimaryChannel) await (isWorklet ? applied(channel) : channel.update())
+  if (!isGuest && (await hasPersistedEntries())) {
+    channelHasEntries = true
+    if (!usePrimaryChannel) {
+      usePrimaryChannel = true
+      await (isWorklet ? applied(channel) : channel.update())
+    }
+  }
   await ensureOwnerAndClaim()
   const unsubUnlock = ctx.identity.onVaultUnlock?.(() => {
     ensureOwnerAndClaim().catch(() => {})

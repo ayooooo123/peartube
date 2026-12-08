@@ -94,7 +94,7 @@ class ReceiverWorkletSessionTest {
             assertEquals(listOf("init", "start", "receiverStart"), transport.calls.map { it.first })
             val startParams = transport.calls[1].second
             assertTrue(startParams.getBoolean("useReceiverKey"))
-            assertEquals("channels-v2", startParams.getString("defaultFolder"))
+            assertEquals(File(tempDir, "node").path, startParams.getString("storageDir"))
             assertEquals("e".repeat(64), startParams.getString("masterSeed"))
 
             assertEquals("http://127.0.0.1:18200", status.apiUrl)

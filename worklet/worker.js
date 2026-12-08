@@ -40,7 +40,6 @@ import {
   recoverExternalLegacyDirs,
   rememberLegacyDirs,
   resolveStartStorageDir,
-  scheduleLegacyMigrate,
   withDownload as formatDownload,
   withTimeout
 } from './helpers.js'
@@ -354,8 +353,7 @@ const methods = {
     peerStorage = null,
     legacyExternalStorageDirs = [],
     storageDir: explicitStorageDir = null,
-    keepCurrentStorage = false,
-    skipAutoMigrate = false
+    keepCurrentStorage = false
   }) =>
     serial(async () => {
       if (peerStorage) castPeerStorage = peerStorage
@@ -363,12 +361,10 @@ const methods = {
       const nextSettings = normalizeAppSettings(settings)
       const opts = nodeOptions(
         { ...nextSettings, masterSeed: masterSeed || settings?.masterSeed },
-        { trackersDir, defaultFolder }
+        { trackersDir: trackersDir || '', defaultFolder: defaultFolder || '' }
       )
       const storageDir = resolveStartStorageDir({
         opts,
-        trackersDir,
-        defaultFolder,
         explicitStorageDir,
         keepCurrentStorage,
         currentStorageDir
@@ -387,6 +383,7 @@ const methods = {
         vaultKey: vaultKey || carryVaultKey || null,
         bestEffortVaultKey: Boolean(!vaultKey && carryVaultKey),
         join: opts.join,
+        found: Boolean(settings?.found),
         guest: Boolean(guest),
         sources: opts.sources,
         relayThrough: opts.relayThrough,
@@ -409,15 +406,6 @@ const methods = {
         lanWanted = opts.lan
         await moveLan()
         await openNodePeerApi(storageDir)
-        scheduleLegacyMigrate({
-          skipAutoMigrate,
-          opts,
-          getNode: () => node,
-          runningNode: opened,
-          storageDir,
-          trackersDir,
-          defaultFolder
-        })
         if (node !== opened) return { ...report(), discoveredSources: [] }
         const discovered = await opened.discoveredSources()
         return { ...report(), discoveredSources: discovered }
@@ -462,7 +450,6 @@ const methods = {
     update,
     withDownload,
     getPeerApi: () => peerApi,
-    getTrackersContext: () => ({ trackersDir: lastTrackersDir, defaultFolder: lastDefaultFolder }),
     ensureCast,
     castOnLan
   }),

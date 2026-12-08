@@ -915,7 +915,7 @@ struct PendingLocalMigration: Identifiable, Equatable {
 
 struct AppStorage {
     let root: URL
-    let trackers: URL
+    let node: URL
     let privateFiles: URL
     init(suffix: String? = nil) throws {
         let fm = FileManager.default
@@ -924,10 +924,10 @@ struct AppStorage {
         }
         let folderName = suffix.map { "PearTube-e2e-\($0)" } ?? "PearTube"
         root = try fm.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true).appendingPathComponent(folderName, isDirectory: true)
-        trackers = root.appendingPathComponent("trackers", isDirectory: true)
+        node = root.appendingPathComponent("node", isDirectory: true)
         privateFiles = root.appendingPathComponent("private", isDirectory: true)
-        for folder in [root, trackers, privateFiles] { try fm.createDirectory(at: folder, withIntermediateDirectories: true) }
-        var folder = trackers
+        for folder in [root, node, privateFiles] { try fm.createDirectory(at: folder, withIntermediateDirectories: true) }
+        var folder = node
         var values = URLResourceValues(); values.isExcludedFromBackup = true
         try folder.setResourceValues(values)
         try fm.setAttributes([.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication], ofItemAtPath: privateFiles.path)

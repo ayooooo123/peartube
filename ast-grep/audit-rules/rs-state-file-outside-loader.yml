@@ -1,26 +1,65 @@
 id: rs-state-file-outside-loader
 language: rust
 severity: error
-message: Direct serde_json parse with .ok(), unwrap_or_default(), or silent let-else outside desktop/src/state_file.rs hides corrupt state files.
+message: Direct serde_json file decode or error-hiding fallback outside desktop/src/state_file.rs bypasses the canonical fail-loud state loader.
 note: |
-  Use peartube::state_file::load_json_state() so corrupt state files are quarantined and fail loudly
-  instead of silently falling back to defaults and overwriting user data.
+  Use peartube::state_file::load_json_state() so corrupt or unreadable state files fail loudly
+  and move bad files aside instead of falling back to defaults and overwriting user data.
+  For non-state JSON decoding (for example, external HTTP responses) that must bypass this rule,
+  annotate the line with: // ast-grep-ignore: rs-state-file-outside-loader -- <reason>
 files:
   - desktop/src/**/*.rs
 ignores:
   - desktop/src/state_file.rs
 rule:
   any:
+    # Any direct file read + serde_json decode in the same function/block must go through state_file.rs.
+    - all:
+        - any:
+            - pattern: serde_json::from_slice($$$ARGS)
+            - pattern: serde_json::from_slice::<$T>($$$ARGS)
+            - pattern: serde_json::from_str($$$ARGS)
+            - pattern: serde_json::from_str::<$T>($$$ARGS)
+            - pattern: serde_json::from_reader($$$ARGS)
+            - pattern: serde_json::from_reader::<$T>($$$ARGS)
+        - inside:
+            kind: function_item
+            stopBy: end
+            has:
+              stopBy: end
+              any:
+                - pattern: fs::read($$$P)
+                - pattern: std::fs::read($$$P)
+                - pattern: fs::read_to_string($$$P)
+                - pattern: std::fs::read_to_string($$$P)
+                - pattern: File::open($$$P)
+                - pattern: fs::File::open($$$P)
+                - pattern: std::fs::File::open($$$P)
+    # Error-hiding fallback shapes even when file bytes are passed into a helper function.
     - pattern: serde_json::from_slice($$$ARGS).ok()
     - pattern: serde_json::from_slice::<$T>($$$ARGS).ok()
     - pattern: serde_json::from_str($$$ARGS).ok()
     - pattern: serde_json::from_str::<$T>($$$ARGS).ok()
     - pattern: serde_json::from_reader($$$ARGS).ok()
     - pattern: serde_json::from_reader::<$T>($$$ARGS).ok()
+    - pattern: serde_json::from_slice($$$ARGS).unwrap_or($$$D)
+    - pattern: serde_json::from_slice::<$T>($$$ARGS).unwrap_or($$$D)
+    - pattern: serde_json::from_str($$$ARGS).unwrap_or($$$D)
+    - pattern: serde_json::from_str::<$T>($$$ARGS).unwrap_or($$$D)
+    - pattern: serde_json::from_reader($$$ARGS).unwrap_or($$$D)
+    - pattern: serde_json::from_reader::<$T>($$$ARGS).unwrap_or($$$D)
+    - pattern: serde_json::from_slice($$$ARGS).unwrap_or_else($$$D)
+    - pattern: serde_json::from_slice::<$T>($$$ARGS).unwrap_or_else($$$D)
+    - pattern: serde_json::from_str($$$ARGS).unwrap_or_else($$$D)
+    - pattern: serde_json::from_str::<$T>($$$ARGS).unwrap_or_else($$$D)
+    - pattern: serde_json::from_reader($$$ARGS).unwrap_or_else($$$D)
+    - pattern: serde_json::from_reader::<$T>($$$ARGS).unwrap_or_else($$$D)
     - pattern: serde_json::from_slice($$$ARGS).unwrap_or_default()
     - pattern: serde_json::from_slice::<$T>($$$ARGS).unwrap_or_default()
     - pattern: serde_json::from_str($$$ARGS).unwrap_or_default()
     - pattern: serde_json::from_str::<$T>($$$ARGS).unwrap_or_default()
+    - pattern: serde_json::from_reader($$$ARGS).unwrap_or_default()
+    - pattern: serde_json::from_reader::<$T>($$$ARGS).unwrap_or_default()
     - pattern: let Ok($V) = serde_json::from_slice::<$T>($$$ARGS) else { $$$B };
     - pattern: let Ok($V) = serde_json::from_slice($$$ARGS) else { $$$B };
     - pattern: let Ok($V) = serde_json::from_str::<$T>($$$ARGS) else { $$$B };

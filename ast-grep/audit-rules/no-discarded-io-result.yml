@@ -7,6 +7,8 @@ note: |
 files:
   - desktop/src/**/*.rs
   - web/src/**/*.rs
+  - android/native/src/**/*.rs
+  - ios/native/src/**/*.rs
 rule:
   any:
     - pattern: let _ = $RECV.$M($$$ARGS).await;

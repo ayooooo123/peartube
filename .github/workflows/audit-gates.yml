@@ -1,9 +1,10 @@
 name: Audit gates
 
-# Enforces audit gates G1 (cross-maker review), G2 (no swallowed errors),
+# Enforces audit gates G1 (exact-head cross-maker review attribution), G2 (no swallowed errors),
 # G3 (one state-file loader per runtime), and G12 (Model: commit trailers) on new code only.
-# Pre-gate PRs stay green across rebases via pr.created_at < cutoff; outside-author and bot
-# commits are skipped at runtime.
+# Pre-gate PRs stay green across rebases via pr.created_at < first-parent merge cutoff;
+# authenticated outside-author and [bot] commits skip new-code checks while baseline-file ratchets
+# always run unconditionally.
 on:
   pull_request:
     types: [opened, synchronize, reopened, edited, ready_for_review]
@@ -32,7 +33,8 @@ jobs:
       - name: Check Model trailers and Lead-model
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: python3 scripts/ci/check_model_trailers.py --base "${{ github.event.pull_request.base.sha }}"
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: python3 scripts/ci/check_model_trailers.py --base "$BASE"
 
   cross-maker-review:
     name: "G1: Cross-maker review"
@@ -44,10 +46,11 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
-      - name: Check cross-maker review
+      - name: Check cross-maker review attribution
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: python3 scripts/ci/check_cross_maker_review.py --base "${{ github.event.pull_request.base.sha }}"
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: python3 scripts/ci/check_cross_maker_review.py --base "$BASE"
 
   swallowed-errors:
     name: "G2: No swallowed errors"
@@ -66,6 +69,8 @@ jobs:
         run: npm install --global @ast-grep/cli@0.50.0
       - name: Test audit ast-grep rules
         run: ast-grep test -c sgconfig.audit.yml
+      - name: Run audit gate Python control tests
+        run: python3 -m unittest -v scripts/ci/test_audit_gates.py
       - name: Check G2 ast-grep baseline (JS, Kotlin, Swift, Rust)
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -113,6 +118,8 @@ jobs:
         run: npm install --global @ast-grep/cli@0.50.0
       - name: Test audit ast-grep rules
         run: ast-grep test -c sgconfig.audit.yml
+      - name: Run audit gate Python control tests
+        run: python3 -m unittest -v scripts/ci/test_audit_gates.py
       - name: Check G3 state-file loader baseline (JS and desktop Rust)
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -125,3 +132,70 @@ jobs:
             --rule js-state-file-outside-loader \
             --rule rs-state-file-outside-loader \
             --baseline .github/baselines/g3-state-files.json
+
+  web-rust-clippy:
+    name: "G2: Web Rust clippy"
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: web
+      - name: Check G2 web clippy baseline (let_underscore_must_use, let_underscore_future)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          python3 scripts/ci/check_audit_baseline.py \
+            --gate G2 --tool clippy \
+            --base "$BASE" \
+            --manifest-dir web \
+            --cmd "cargo clippy --target wasm32-unknown-unknown --lib --no-deps --message-format=json -- --cap-lints=warn -W clippy::let_underscore_must_use -W clippy::let_underscore_future" \
+            --rule clippy::let_underscore_must_use \
+            --rule clippy::let_underscore_future \
+            --exclude-prefix web/target/ \
+            --baseline .github/baselines/g2-web-clippy.json
+
+  android-rust-clippy:
+    name: "G2: Android Rust clippy"
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: android/native
+      - name: Check G2 android/native clippy baseline (let_underscore_must_use, let_underscore_future)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          NDK_BIN="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CC_aarch64_linux_android="$NDK_BIN/aarch64-linux-android29-clang"
+          export CXX_aarch64_linux_android="$NDK_BIN/aarch64-linux-android29-clang++"
+          export AR_aarch64_linux_android="$NDK_BIN/llvm-ar"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CC_aarch64_linux_android"
+          python3 scripts/ci/check_audit_baseline.py \
+            --gate G2 --tool clippy \
+            --base "$BASE" \
+            --manifest-dir android/native \
+            --cmd "cargo clippy --target aarch64-linux-android --lib --no-deps --message-format=json -- --cap-lints=warn -W clippy::let_underscore_must_use -W clippy::let_underscore_future" \
+            --rule clippy::let_underscore_must_use \
+            --rule clippy::let_underscore_future \
+            --exclude-prefix android/native/target/ \
+            --baseline .github/baselines/g2-android-clippy.json

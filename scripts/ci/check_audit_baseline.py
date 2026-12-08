@@ -1,28 +1,15 @@
 #!/usr/bin/env python3
-"""Shrink-only baseline ratchet for audit gates (G2 swallowed errors, G3 state-file reads).
+"""Shrink-only per-file-and-rule count ratchet for audit gates (G2 swallowed errors, G3 state-file reads).
 
-Supports standard linter outputs and ast-grep:
-- `clippy`: `cargo clippy ... --message-format=json -- -W clippy::let_underscore_must_use -W clippy::let_underscore_future`
-- `oxlint`: `oxlint -D no-empty --format json ...`
-- `ast-grep`: `ast-grep scan ... --json=stream`
-
-Baseline format (relative POSIX paths only, sorted keys):
-{
-  "schema_version": 1,
-  "gate": "G2",
-  "tool": "clippy",
-  "rules": ["clippy::let_underscore_must_use", "clippy::let_underscore_future"],
-  "total": 12,
-  "files": {
-    "src/example.rs": {
-      "clippy::let_underscore_must_use": 2
-    }
-  }
-}
-
-Rebase-proof and outside-author exemptions:
-- Uses scripts/ci/audit_exemption.py so PRs created before the gate merged, bot PRs, and
-  outside-author commits (such as upstream syncs) are not blocked.
+Contract and limits:
+- Counts findings per (repo-relative POSIX file path, rule ID). Moving or replacing one violation
+  with another of the same rule in the same file keeps that file's count unchanged; any net count
+  increase in any file or any hit in a new file fails.
+- The committed baseline file itself is ALWAYS checked for integrity and shrink-only monotonicity
+  BEFORE any PR, bot, or outside-author exemption runs, and fails closed if the base baseline
+  cannot be read or parsed (except at explicit first adoption when audit-gates.yml is not on base).
+- New-code grandfathering uses ONLY `pull_request.created_at < cutoff` (plus authenticated bot and
+  authenticated outside-author commits). Per-commit author dates are NEVER used to exempt G2/G3.
 """
 
 from __future__ import annotations
@@ -39,7 +26,7 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from audit_exemption import evaluate_pr_scope
+from audit_exemption import WORKFLOW_RELPATH, evaluate_pr_scope
 
 
 @dataclass(frozen=True)
@@ -67,7 +54,6 @@ def norm_rel_path(root: Path, raw_path: str, manifest_dir: Path | None = None) -
         try:
             rel = candidate.relative_to(root.resolve())
         except ValueError:
-            # Fallback: try relative to repo root directly.
             candidate2 = (root / p).resolve()
             try:
                 rel = candidate2.relative_to(root.resolve())
@@ -91,6 +77,181 @@ def run_cmd(cmd: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
     except OSError as err:
         print(f"check_audit_baseline: cannot run {cmd[0]}: {err}", file=sys.stderr)
         sys.exit(2)
+
+
+def git_blob_exists(root: Path, rev: str, rel_path: str) -> bool:
+    proc = subprocess.run(
+        ["git", "cat-file", "-e", f"{rev}:{rel_path}"],
+        cwd=root,
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    return proc.returncode == 0
+
+
+def validate_baseline_doc(doc: Any, label: str) -> tuple[dict[str, dict[str, int]], int]:
+    if not isinstance(doc, dict) or not isinstance(doc.get("files"), dict):
+        raise ValueError(f"{label} is malformed: missing 'files' object")
+    files = doc["files"]
+    computed = 0
+    normalized: dict[str, dict[str, int]] = {}
+    for path, rule_map in files.items():
+        if not isinstance(path, str) or not isinstance(rule_map, dict):
+            raise ValueError(f"{label} has malformed entry for {path!r}")
+        normalized[path] = {}
+        for rule, count in rule_map.items():
+            if not isinstance(rule, str) or not isinstance(count, int) or isinstance(count, bool) or count < 0:
+                raise ValueError(f"{label} has invalid count for {path} [{rule}]: {count!r}")
+            normalized[path][rule] = count
+            computed += count
+    declared_total = doc.get("total")
+    if not isinstance(declared_total, int) or isinstance(declared_total, bool) or declared_total != computed:
+        raise ValueError(
+            f"{label} total mismatch: declared total={declared_total!r}, sum(files)={computed}"
+        )
+    return normalized, computed
+
+
+def verify_baseline_file_ratchet(
+    root: Path,
+    policy_root: Path,
+    baseline_rel_or_abs: str,
+    base_ref: str | None,
+    gate: str,
+    tool: str,
+    head_ref: str = "HEAD",
+) -> tuple[dict[str, dict[str, int]], int]:
+    """Validate committed baseline integrity and reject any growth relative to base (unconditional).
+
+    In split policy/PR mode (`policy_root != root`), reads the trusted base baseline from
+    `policy_root`. If an unrebased old PR tree does not yet contain the baseline file, uses the
+    policy baseline (still checking growth whenever the PR tree DOES contain a baseline file).
+    """
+    raw_p = Path(baseline_rel_or_abs)
+    if raw_p.is_absolute():
+        pr_baseline_path = raw_p
+        policy_baseline_path = raw_p
+        rel_baseline = raw_p.resolve().relative_to(root.resolve()).as_posix()
+    else:
+        pr_baseline_path = root / raw_p
+        policy_baseline_path = policy_root / raw_p
+        rel_baseline = raw_p.as_posix()
+
+    split_mode = policy_root.resolve() != root.resolve()
+
+    prev_files: dict[str, dict[str, int]] | None = None
+    if split_mode:
+        if not policy_baseline_path.is_file():
+            print(
+                f"{gate} ({tool}) FAIL: trusted policy baseline not found: {policy_baseline_path}",
+                file=sys.stderr,
+            )
+            sys.exit(2)
+        try:
+            prev_doc = json.loads(policy_baseline_path.read_text(encoding="utf-8"))
+            prev_files, prev_total = validate_baseline_doc(prev_doc, str(policy_baseline_path))
+        except (OSError, json.JSONDecodeError, ValueError) as exc:
+            print(
+                f"{gate} ({tool}) FAIL: trusted policy baseline {policy_baseline_path} failed to parse: {exc}",
+                file=sys.stderr,
+            )
+            sys.exit(2)
+        if not pr_baseline_path.is_file():
+            if base_ref:
+                mb = subprocess.run(
+                    ["git", "merge-base", base_ref, head_ref],
+                    cwd=root,
+                    capture_output=True,
+                    encoding="utf-8",
+                    errors="replace",
+                )
+                mb_sha = mb.stdout.strip() if mb.returncode == 0 else ""
+                if mb_sha and git_blob_exists(root, mb_sha, rel_baseline):
+                    print(
+                        f"{gate} ({tool}) FAIL: PR deleted committed baseline file {rel_baseline} "
+                        "(baselines may only shrink, never be removed).",
+                        file=sys.stderr,
+                    )
+                    sys.exit(1)
+            return prev_files, prev_total
+    elif base_ref:
+        rev_check = subprocess.run(
+            ["git", "rev-parse", "--verify", f"{base_ref}^{{commit}}"],
+            cwd=root,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        if rev_check.returncode != 0:
+            print(
+                f"{gate} ({tool}) FAIL: cannot resolve base revision {base_ref!r}: {rev_check.stderr.strip()}",
+                file=sys.stderr,
+            )
+            sys.exit(2)
+
+        if not git_blob_exists(root, base_ref, rel_baseline):
+            if git_blob_exists(root, base_ref, WORKFLOW_RELPATH):
+                print(
+                    f"{gate} ({tool}) FAIL: base revision {base_ref[:10]} has {WORKFLOW_RELPATH} "
+                    f"but is missing {rel_baseline}; failing closed.",
+                    file=sys.stderr,
+                )
+                sys.exit(2)
+        else:
+            prev = subprocess.run(
+                ["git", "show", f"{base_ref}:{rel_baseline}"],
+                cwd=root,
+                capture_output=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+            if prev.returncode != 0 or not prev.stdout.strip():
+                print(
+                    f"{gate} ({tool}) FAIL: could not read base baseline {base_ref}:{rel_baseline}: "
+                    f"{prev.stderr.strip()}",
+                    file=sys.stderr,
+                )
+                sys.exit(2)
+            try:
+                prev_doc = json.loads(prev.stdout)
+                prev_files, _ = validate_baseline_doc(prev_doc, f"{base_ref}:{rel_baseline}")
+            except (json.JSONDecodeError, ValueError) as exc:
+                print(
+                    f"{gate} ({tool}) FAIL: base baseline {base_ref}:{rel_baseline} failed to parse: {exc}",
+                    file=sys.stderr,
+                )
+                sys.exit(2)
+
+    if not pr_baseline_path.is_file():
+        print(f"{gate} ({tool}) FAIL: baseline file not found: {pr_baseline_path}", file=sys.stderr)
+        sys.exit(2)
+
+    try:
+        baseline_doc = json.loads(pr_baseline_path.read_text(encoding="utf-8"))
+        baseline_files, baseline_total = validate_baseline_doc(baseline_doc, str(pr_baseline_path))
+    except (OSError, json.JSONDecodeError, ValueError) as exc:
+        print(f"{gate} ({tool}) FAIL: invalid baseline file {pr_baseline_path}: {exc}", file=sys.stderr)
+        sys.exit(2)
+
+    if prev_files is not None:
+        grew: list[str] = []
+        for path, rule_map in baseline_files.items():
+            for rule, new_n in rule_map.items():
+                old_n = prev_files.get(path, {}).get(rule, 0)
+                if new_n > old_n:
+                    grew.append(f"{path} [{rule}]: {old_n} -> {new_n}")
+        if grew:
+            print(
+                f"{gate} ({tool}) FAIL: baseline file {rel_baseline} grew "
+                "(baselines may only shrink, even on exempt PRs):",
+                file=sys.stderr,
+            )
+            for item in grew:
+                print(f"  - {item}", file=sys.stderr)
+            sys.exit(1)
+
+    return baseline_files, baseline_total
 
 
 def parse_ast_grep(
@@ -221,7 +382,7 @@ def make_baseline_doc(
     }
 
 
-def collect_findings(args: argparse.Namespace, root: Path) -> list[Finding]:
+def collect_findings(args: argparse.Namespace, root: Path, policy_root: Path) -> list[Finding]:
     allowed_rules = set(args.rule) if args.rule else None
     manifest_dir = (root / args.manifest_dir).resolve() if args.manifest_dir else None
     exclude_prefixes = tuple(args.exclude_prefix or [])
@@ -238,14 +399,52 @@ def collect_findings(args: argparse.Namespace, root: Path) -> list[Finding]:
         ag_bin = os.environ.get("AST_GREP", "ast-grep")
         configs = args.config or ["sgconfig.yml"]
         all_findings: list[Finding] = []
+        split_mode = policy_root.resolve() != root.resolve()
         for cfg in configs:
-            cmd = [ag_bin, "scan", "-c", cfg, "--json=stream", *(args.target or [])]
+            cfg_path = Path(cfg)
+            if not cfg_path.is_absolute():
+                cfg_path = (policy_root / cfg_path).resolve()
+            else:
+                cfg_path = cfg_path.resolve()
+            if split_mode:
+                try:
+                    cfg_path.relative_to(policy_root.resolve())
+                except ValueError:
+                    print(
+                        f"check_audit_baseline: refusing ast-grep config outside policy_dir: {cfg_path}",
+                        file=sys.stderr,
+                    )
+                    sys.exit(2)
+            targets = args.target or ["."]
+            cmd = [
+                ag_bin,
+                "scan",
+                "-c",
+                str(cfg_path),
+                "--no-ignore",
+                "hidden",
+                "--no-ignore",
+                "dot",
+                "--no-ignore",
+                "vcs",
+                "--no-ignore",
+                "parent",
+                "--no-ignore",
+                "exclude",
+                "--globs",
+                "!.git/**",
+                "--globs",
+                "!node_modules/**",
+                "--globs",
+                "!**/target/**",
+                "--json=stream",
+                *targets,
+            ]
             proc = run_cmd(cmd, root)
             if proc.returncode not in (0, 1):
                 print(f"ast-grep failed ({proc.returncode}): {proc.stderr.strip()}", file=sys.stderr)
                 sys.exit(2)
             all_findings.extend(parse_ast_grep(proc.stdout, root, allowed_rules))
-        # Deduplicate across configs.
         dedup: list[Finding] = []
         seen: set[tuple[str, int, int, str]] = set()
         for f in all_findings:
@@ -268,7 +467,7 @@ def collect_findings(args: argparse.Namespace, root: Path) -> list[Finding]:
     if args.tool == "clippy":
         cmd = shlex.split(args.cmd) if args.cmd else [
             "cargo", "clippy", "--workspace", "--all-targets", "--no-deps", "--message-format=json",
-            "--", "-W", "clippy::let_underscore_must_use", "-W", "clippy::let_underscore_future",
+            "--", "--cap-lints=warn", "-W", "clippy::let_underscore_must_use", "-W", "clippy::let_underscore_future",
         ]
         cwd = manifest_dir if manifest_dir is not None else root
         proc = run_cmd(cmd, cwd)
@@ -298,7 +497,7 @@ def collect_findings(args: argparse.Namespace, root: Path) -> list[Finding]:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Shrink-only audit baseline gate.")
+    parser = argparse.ArgumentParser(description="Shrink-only per-file-and-rule audit baseline gate.")
     parser.add_argument("--gate", required=True, help="Gate label, e.g. G2 or G3.")
     parser.add_argument("--tool", required=True, choices=["ast-grep", "oxlint", "clippy"])
     parser.add_argument("--baseline", required=True, help="Path to baseline JSON (repo-relative or absolute).")
@@ -311,7 +510,8 @@ def main() -> int:
     parser.add_argument("--input-json", help="Read pre-captured tool JSON instead of running the tool.")
     parser.add_argument("--write-baseline", action="store_true", help="Write/update baseline file and exit 0.")
     parser.add_argument("--print-baseline", action="store_true", help="Print current baseline JSON to stdout.")
-    # PR/cutoff exemption flags
+    parser.add_argument("--repo-dir", help="Target PR checkout to scan as passive data (default: script repo root).")
+    parser.add_argument("--policy-dir", help="Trusted base/main checkout holding configs and base baselines.")
     parser.add_argument("--base", help="Base revision or SHA.")
     parser.add_argument("--head", default="HEAD", help="Head revision or SHA.")
     parser.add_argument("--event-path", default=os.environ.get("GITHUB_EVENT_PATH"))
@@ -322,41 +522,18 @@ def main() -> int:
     parser.add_argument("--no-exemption", action="store_true", help="Ignore PR cutoff exemptions (always enforce).")
     args = parser.parse_args()
 
-    root = Path(__file__).resolve().parents[2]
+    default_root = Path(__file__).resolve().parents[2]
+    root = Path(args.repo_dir).resolve() if args.repo_dir else default_root
+    policy_root = Path(args.policy_dir).resolve() if args.policy_dir else default_root
     baseline_path = Path(args.baseline)
     if not baseline_path.is_absolute():
         baseline_path = root / baseline_path
 
-    in_scope_files: set[str] | None = None
-    if not args.write_baseline and not args.no_exemption:
-        scope = evaluate_pr_scope(
-            root,
-            base=args.base,
-            head=args.head,
-            event_path=args.event_path,
-            token=os.environ.get("GITHUB_TOKEN"),
-            pr_created_at_override=args.pr_created_at,
-            pr_author_override=args.pr_author,
-            commits_json_override=args.commits_json,
-            cutoff_override=args.cutoff,
-        )
-        if scope.exempt_reason:
-            print(f"{args.gate} ({args.tool}) SKIP: {scope.exempt_reason}.")
-            return 0
-        if scope.all_commits_exempt:
-            print(
-                f"{args.gate} ({args.tool}) PASS: all {len(scope.commits)} commit(s) are exempt "
-                "(outside author, bot, or pre-cutoff)."
-            )
-            return 0
-        in_scope_files = scope.in_scope_files
-
-    findings = collect_findings(args, root)
-    counts = count_findings(findings)
-    rule_list = sorted(args.rule or sorted({f.rule for f in findings}))
-    current_doc = make_baseline_doc(args.gate, args.tool, rule_list, counts)
-
     if args.write_baseline:
+        findings = collect_findings(args, root, policy_root)
+        counts = count_findings(findings)
+        rule_list = sorted(args.rule or sorted({f.rule for f in findings}))
+        current_doc = make_baseline_doc(args.gate, args.tool, rule_list, counts)
         baseline_path.parent.mkdir(parents=True, exist_ok=True)
         baseline_path.write_text(json.dumps(current_doc, indent=2) + "\n", encoding="utf-8")
         print(
@@ -365,56 +542,49 @@ def main() -> int:
         )
         return 0
 
-    if args.print_baseline:
-        print(json.dumps(current_doc, indent=2))
-
-    if not baseline_path.is_file():
-        print(
-            f"{args.gate} ({args.tool}) FAIL: baseline file not found: {baseline_path}. "
-            f"Current scan found {current_doc['total']} hit(s).",
-            file=sys.stderr,
-        )
-        return 2
-
-    baseline_doc = json.loads(baseline_path.read_text(encoding="utf-8"))
-    baseline_files: dict[str, dict[str, int]] = baseline_doc.get("files", {})
-    baseline_total = int(baseline_doc.get("total", 0))
-
-    # Enforce that the committed baseline file itself can only shrink, never grow, compared to base.
+    # Resolve base_ref and enforce the baseline-file shrink-only ratchet BEFORE ANY EXEMPTION.
     base_ref = args.base
     if not base_ref and args.event_path and Path(args.event_path).is_file():
         ev = json.loads(Path(args.event_path).read_text(encoding="utf-8"))
         base_ref = ((ev.get("pull_request") or {}).get("base") or {}).get("sha") or ev.get("before")
-    if base_ref:
-        try:
-            rel_baseline = baseline_path.resolve().relative_to(root.resolve()).as_posix()
-            prev = subprocess.run(
-                ["git", "show", f"{base_ref}:{rel_baseline}"],
-                cwd=root,
-                capture_output=True,
-                encoding="utf-8",
-                errors="replace",
+
+    baseline_files, baseline_total = verify_baseline_file_ratchet(
+        root, policy_root, args.baseline, base_ref, args.gate, args.tool, head_ref=args.head
+    )
+
+    in_scope_files: set[str] | None = None
+    if not args.no_exemption:
+        scope = evaluate_pr_scope(
+            root,
+            base=base_ref,
+            head=args.head,
+            event_path=args.event_path,
+            token=os.environ.get("GITHUB_TOKEN"),
+            pr_created_at_override=args.pr_created_at,
+            pr_author_override=args.pr_author,
+            commits_json_override=args.commits_json,
+            cutoff_override=args.cutoff,
+            # Never skip G2/G3 by commit author date (authors control --date and --amend).
+            allow_commit_date_skip=False,
+        )
+        if scope.exempt_reason:
+            print(f"{args.gate} ({args.tool}) SKIP (baseline ratchet verified): {scope.exempt_reason}.")
+            return 0
+        if scope.all_commits_exempt:
+            print(
+                f"{args.gate} ({args.tool}) PASS (baseline ratchet verified): all {len(scope.commits)} "
+                "commit(s) are exempt (authenticated outside author or bot)."
             )
-            if prev.returncode == 0 and prev.stdout.strip():
-                prev_doc = json.loads(prev.stdout)
-                prev_files: dict[str, dict[str, int]] = prev_doc.get("files", {})
-                grew: list[str] = []
-                for path, rule_map in baseline_files.items():
-                    for rule, new_n in rule_map.items():
-                        old_n = prev_files.get(path, {}).get(rule, 0)
-                        if new_n > old_n:
-                            grew.append(f"{path} [{rule}]: {old_n} -> {new_n}")
-                if grew:
-                    print(
-                        f"{args.gate} ({args.tool}) FAIL: baseline file {rel_baseline} grew "
-                        "(baselines may only shrink):",
-                        file=sys.stderr,
-                    )
-                    for item in grew:
-                        print(f"  - {item}", file=sys.stderr)
-                    return 1
-        except (ValueError, json.JSONDecodeError, OSError):
-            pass
+            return 0
+        in_scope_files = scope.in_scope_files
+
+    findings = collect_findings(args, root, policy_root)
+    counts = count_findings(findings)
+    rule_list = sorted(args.rule or sorted({f.rule for f in findings}))
+    current_doc = make_baseline_doc(args.gate, args.tool, rule_list, counts)
+
+    if args.print_baseline:
+        print(json.dumps(current_doc, indent=2))
 
     findings_by_file_rule: dict[tuple[str, str], list[Finding]] = defaultdict(list)
     for f in findings:
@@ -444,7 +614,7 @@ def main() -> int:
     if exempt_regressions:
         print(
             f"{args.gate} ({args.tool}) NOTE: ignored {len(exempt_regressions)} count increase(s) "
-            "in files touched only by outside-author/pre-cutoff commits."
+            "in files touched only by authenticated outside-author/bot commits."
         )
 
     if regressions:

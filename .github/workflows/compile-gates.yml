@@ -26,13 +26,17 @@ jobs:
     timeout-minutes: 75
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-node@v4
         with:
           node-version: 22.x
           cache: npm
       - run: npm ci
       - run: npm install --global cmake-runtime@4.3.1 ninja-runtime@1.13.2
-      - run: rustup target add aarch64-apple-ios-sim
+      - run: |
+          rustup target add aarch64-apple-ios-sim
+          rustup component add clippy
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: ios/native -> ../build/cargo
@@ -50,6 +54,23 @@ jobs:
           xcodebuild -project ios/PearTube.xcodeproj -scheme PearTube -configuration Debug
           -destination 'generic/platform=iOS Simulator' -derivedDataPath ios/build/derived
           ARCHS=arm64 CODE_SIGNING_ALLOWED=NO build
+      - name: Check G2 iOS Rust clippy baseline (let_underscore_must_use, let_underscore_future)
+        if: hashFiles('scripts/ci/check_audit_baseline.py') != ''
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          CARGO_TARGET_DIR: ${{ github.workspace }}/ios/build/cargo
+        run: |
+          python3 scripts/ci/check_audit_baseline.py \
+            --gate G2 --tool clippy \
+            --base "$BASE" \
+            --manifest-dir ios/native \
+            --cmd "cargo clippy --target aarch64-apple-ios-sim --lib --no-deps --message-format=json -- --cap-lints=warn -W clippy::let_underscore_must_use -W clippy::let_underscore_future" \
+            --rule clippy::let_underscore_must_use \
+            --rule clippy::let_underscore_future \
+            --exclude-prefix ios/build/ \
+            --exclude-prefix ios/native/target/ \
+            --baseline .github/baselines/g2-ios-clippy.json
 
   # Pure SwiftUI: no bare-kit, no Rust.
   tvos:
@@ -93,6 +114,8 @@ jobs:
       - run: sh worklet/bare-kit.sh darwin
       - run: sh desktop/bundle.sh --engine js
       - run: sh desktop/bundle.sh --receiver --engine js
+      - name: Run G3 desktop state-file loader unit tests
+        run: cargo test --manifest-path desktop/Cargo.toml --lib state_file
       - name: Check G2 desktop clippy baseline (let_underscore_must_use, let_underscore_future)
         if: hashFiles('scripts/ci/check_audit_baseline.py') != ''
         env:
@@ -103,7 +126,7 @@ jobs:
             --gate G2 --tool clippy \
             --base "$BASE" \
             --manifest-dir desktop \
-            --cmd "cargo clippy --lib --bins --no-deps --message-format=json -- --cap-lints=warn -W clippy::let_underscore_must_use -W clippy::let_underscore_future" \
+            --cmd "cargo clippy --lib --bins --tests --no-deps --message-format=json -- --cap-lints=warn -W clippy::let_underscore_must_use -W clippy::let_underscore_future" \
             --rule clippy::let_underscore_must_use \
             --rule clippy::let_underscore_future \
             --exclude-prefix desktop/vendor/ \

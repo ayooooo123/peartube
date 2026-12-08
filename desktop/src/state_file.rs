@@ -3,28 +3,37 @@
 //! Rules enforced by G3:
 //! - Missing file (`ErrorKind::NotFound`) returns `Ok(None)` so callers explicitly decide
 //!   first-run defaults.
-//! - Unreadable file (permission error, I/O error, directory) returns `Err(StateFileError::Io)`
-//!   and never modifies or overwrites the path.
-//! - Corrupt JSON moves the bad file aside to `<name>.corrupt-<unix_ms>` and returns
-//!   `Err(StateFileError::Corrupt)` so callers never save defaults over user data.
+//! - Unreadable file (permission error, I/O error, directory) returns `Err(StateFileError::Io)`,
+//!   leaves the path untouched, and blocks subsequent saves to that path.
+//! - Corrupt JSON moves the bad file aside to `<name>.corrupt-<unix_ms>`, blocks blind saves
+//!   until explicit recovery or reload, and returns `Err(StateFileError::Corrupt)`.
+//! - `save_json_state` also probes any existing file for readability before creating/renaming
+//!   a temp file so even a fresh process cannot overwrite an unreadable state file.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{LazyLock, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+static BLOCKED_PATHS: LazyLock<Mutex<HashSet<PathBuf>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
 
 #[derive(Debug)]
 pub enum StateFileError {
     Io {
         path: PathBuf,
         source: io::Error,
+    },
+    Blocked {
+        path: PathBuf,
     },
     Corrupt {
         path: PathBuf,
@@ -43,6 +52,13 @@ impl fmt::Display for StateFileError {
         match self {
             Self::Io { path, source } => {
                 write!(f, "failed to access state file {}: {source}", path.display())
+            }
+            Self::Blocked { path } => {
+                write!(
+                    f,
+                    "refusing to overwrite state file {} after a failed load; clear the block or reload first",
+                    path.display()
+                )
             }
             Self::Corrupt {
                 path,
@@ -69,10 +85,46 @@ impl std::error::Error for StateFileError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Io { source, .. } => Some(source),
+            Self::Blocked { .. } => None,
             Self::Corrupt { source, .. } => Some(source),
             Self::Serialize { source, .. } => Some(source),
         }
     }
+}
+
+fn state_key(path: &Path) -> PathBuf {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    };
+    if let (Some(parent), Some(name)) = (abs.parent(), abs.file_name())
+        && let Ok(canon_parent) = fs::canonicalize(parent)
+    {
+        return canon_parent.join(name);
+    }
+    abs
+}
+
+fn mark_blocked(path: &Path) {
+    let key = state_key(path);
+    let mut guard = BLOCKED_PATHS.lock().unwrap_or_else(|e| e.into_inner());
+    guard.insert(key);
+}
+
+fn is_blocked(path: &Path) -> bool {
+    let key = state_key(path);
+    let guard = BLOCKED_PATHS.lock().unwrap_or_else(|e| e.into_inner());
+    guard.contains(&key)
+}
+
+/// Clears a write block recorded after a failed state-file load (for explicit recovery paths).
+pub fn clear_state_file_block(path: &Path) {
+    let key = state_key(path);
+    let mut guard = BLOCKED_PATHS.lock().unwrap_or_else(|e| e.into_inner());
+    guard.remove(&key);
 }
 
 fn unix_timestamp_ms() -> u128 {
@@ -149,8 +201,8 @@ fn quarantine_corrupt_file_at(path: &Path, timestamp_ms: u128) -> io::Result<Pat
 /// Loads a persisted JSON state file.
 ///
 /// Returns `Ok(None)` only when the file does not exist (`ErrorKind::NotFound`).
-/// Returns `Err(StateFileError::Io)` on read failures without modifying the path.
-/// On JSON parse errors, moves the bad file aside and returns `Err(StateFileError::Corrupt)`.
+/// Returns `Err(StateFileError::Io)` on read failures without modifying the path, and blocks saves.
+/// On JSON parse errors, moves the bad file aside, blocks blind saves, and returns `Err(StateFileError::Corrupt)`.
 pub fn load_json_state<T: DeserializeOwned>(path: &Path) -> Result<Option<T>, StateFileError> {
     load_json_state_with_timestamp(path, unix_timestamp_ms())
 }
@@ -161,8 +213,12 @@ fn load_json_state_with_timestamp<T: DeserializeOwned>(
 ) -> Result<Option<T>, StateFileError> {
     let bytes = match fs::read(path) {
         Ok(b) => b,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            clear_state_file_block(path);
+            return Ok(None);
+        }
         Err(source) => {
+            mark_blocked(path);
             return Err(StateFileError::Io {
                 path: path.to_path_buf(),
                 source,
@@ -171,8 +227,12 @@ fn load_json_state_with_timestamp<T: DeserializeOwned>(
     };
 
     match serde_json::from_slice::<T>(&bytes) {
-        Ok(value) => Ok(Some(value)),
+        Ok(value) => {
+            clear_state_file_block(path);
+            Ok(Some(value))
+        }
         Err(source) => {
+            mark_blocked(path);
             let (quarantine_path, quarantine_error) =
                 match quarantine_corrupt_file_at(path, timestamp_ms) {
                     Ok(qpath) => (Some(qpath), None),
@@ -188,9 +248,50 @@ fn load_json_state_with_timestamp<T: DeserializeOwned>(
     }
 }
 
+fn assert_existing_target_readable(path: &Path) -> Result<(), StateFileError> {
+    match File::open(path) {
+        Ok(file) => match file.metadata() {
+            Ok(meta) if meta.is_dir() => {
+                mark_blocked(path);
+                Err(StateFileError::Io {
+                    path: path.to_path_buf(),
+                    source: io::Error::new(
+                        io::ErrorKind::IsADirectory,
+                        "refusing to overwrite directory at state file path",
+                    ),
+                })
+            }
+            Ok(_) => Ok(()),
+            Err(source) => {
+                mark_blocked(path);
+                Err(StateFileError::Io {
+                    path: path.to_path_buf(),
+                    source,
+                })
+            }
+        },
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(source) => {
+            mark_blocked(path);
+            Err(StateFileError::Io {
+                path: path.to_path_buf(),
+                source,
+            })
+        }
+    }
+}
+
 /// Durably writes a JSON state file via sibling temp file, `sync_all`, atomic rename, and
-/// parent directory sync.
+/// parent directory sync. Refuses to overwrite a path blocked by a failed load or an existing
+/// unreadable file.
 pub fn save_json_state<T: Serialize>(path: &Path, value: &T) -> Result<(), StateFileError> {
+    if is_blocked(path) {
+        return Err(StateFileError::Blocked {
+            path: path.to_path_buf(),
+        });
+    }
+    assert_existing_target_readable(path)?;
+
     let mut payload = serde_json::to_vec_pretty(value).map_err(|source| StateFileError::Serialize {
         path: path.to_path_buf(),
         source,
@@ -290,7 +391,7 @@ mod tests {
     }
 
     #[test]
-    fn corrupt_file_fails_loudly_and_quarantines_bytes() {
+    fn corrupt_file_fails_loudly_quarantines_and_blocks_blind_save() {
         let dir = temp_dir("corrupt");
         let path = dir.join("settings.json");
         let bad = b"{\"name\": \"truncated";
@@ -310,6 +411,15 @@ mod tests {
         assert_eq!(qpath, dir.join("settings.json.corrupt-1700000000000"));
         assert_eq!(fs::read(&qpath).expect("read quarantine file"), bad);
 
+        // Blind save immediately after corrupt load must be blocked.
+        let replacement = SampleState {
+            name: "default".to_string(),
+            count: 0,
+        };
+        let save_err = save_json_state(&path, &replacement).expect_err("save must be blocked");
+        assert!(matches!(save_err, StateFileError::Blocked { .. }));
+        assert!(!path.exists(), "blocked save must not recreate state file");
+
         // Second corruption with identical timestamp keeps the first quarantine copy intact.
         fs::write(&path, b"second").expect("write second corrupt file");
         let err2 = load_json_state_with_timestamp::<SampleState>(&path, 1_700_000_000_000)
@@ -325,19 +435,76 @@ mod tests {
         assert_eq!(fs::read(&qpath).expect("first quarantine untouched"), bad);
         assert_eq!(fs::read(&qpath2).expect("second quarantine"), b"second");
 
+        // Explicit recovery unblocks saving.
+        clear_state_file_block(&path);
+        save_json_state(&path, &replacement).expect("save succeeds after clear_state_file_block");
+        let reloaded: Option<SampleState> = load_json_state(&path).expect("reload saved state");
+        assert_eq!(reloaded, Some(replacement));
+
         fs::remove_dir_all(&dir).expect("cleanup temp dir");
     }
 
     #[test]
-    fn unreadable_directory_fails_loudly_without_modifying_path() {
+    fn unreadable_directory_fails_loudly_and_blocks_save() {
         let dir = temp_dir("unreadable");
         let as_dir = dir.join("settings.json");
         fs::create_dir(&as_dir).expect("create dir at state file path");
 
         let err = load_json_state::<SampleState>(&as_dir).expect_err("directory must fail");
         assert!(matches!(err, StateFileError::Io { .. }));
+        let save_err = save_json_state(
+            &as_dir,
+            &SampleState {
+                name: "x".to_string(),
+                count: 1,
+            },
+        )
+        .expect_err("save over blocked directory must fail");
+        assert!(matches!(save_err, StateFileError::Blocked { .. }));
         assert!(as_dir.is_dir(), "unreadable path must remain untouched");
 
         fs::remove_dir_all(&dir).expect("cleanup temp dir");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_mode_000_file_refuses_save_and_preserves_original_bytes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_dir("mode000");
+        let path = dir.join("locked.json");
+        let original = b"{\"name\":\"preserved\",\"count\":42}";
+        fs::write(&path, original).expect("write original state");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).expect("chmod 000");
+
+        let attempt = || {
+            let load_err = load_json_state::<SampleState>(&path).expect_err("mode 000 must fail load");
+            assert!(matches!(load_err, StateFileError::Io { .. }));
+
+            let replacement = SampleState {
+                name: "overwritten".to_string(),
+                count: 99,
+            };
+            // Save after failed load is blocked.
+            let blocked_err = save_json_state(&path, &replacement)
+                .expect_err("save after failed load must be blocked");
+            assert!(matches!(blocked_err, StateFileError::Blocked { .. }));
+
+            // Even after clearing the in-memory block (simulating a fresh process), the target
+            // readability probe refuses to replace the unreadable file.
+            clear_state_file_block(&path);
+            let probe_err = save_json_state(&path, &replacement)
+                .expect_err("save over unreadable mode 000 file must fail");
+            assert!(matches!(probe_err, StateFileError::Io { .. }));
+        };
+
+        let result = std::panic::catch_unwind(attempt);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("restore mode 0600");
+        let bytes_after = fs::read(&path).expect("read preserved bytes");
+        assert_eq!(bytes_after, original, "original bytes must remain intact");
+        fs::remove_dir_all(&dir).expect("cleanup temp dir");
+        if let Err(payload) = result {
+            std::panic::resume_unwind(payload);
+        }
     }
 }

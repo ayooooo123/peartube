@@ -4,15 +4,15 @@
 
 ## Model attribution (G12)
 
-<!-- Required: name the lead model that authored this PR (or `human`). Every commit must also carry a `Model: <name>` trailer. -->
+<!-- Required: name the lead model that authored this PR (or `human`). Every in-scope commit must also carry a `Model: <name>` trailer. -->
 Lead-model: <!-- e.g. gemini-4-neon, gpt-6.2-sol, claude-opus-5-5, human -->
 
-## Cross-maker review (G1)
+## Cross-maker review attribution (G1)
 
-<!-- Before marking this PR ready for review, a reviewer from a different maker than the author must post a PR review or comment containing:
+<!-- Before marking this PR ready for review, record an exact-head review or comment from a model maker that differs from every declared author maker:
 Reviewed-by-model: <reviewer-model>
 Review-verdict: approve
-(Optional: Review-head: <short-sha>)
+Review-head: <exact-40-char-head-sha>
 -->
 
 ## Verification

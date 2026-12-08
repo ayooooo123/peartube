@@ -1,8 +1,11 @@
 import {
+  accessSync,
   chmodSync,
   closeSync,
+  constants,
   existsSync,
   fsyncSync,
+  lstatSync,
   mkdirSync,
   openSync,
   readFileSync,
@@ -10,10 +13,11 @@ import {
   unlinkSync,
   writeSync
 } from 'node:fs'
-import { dirname } from 'node:path'
-import { pid } from 'node:process'
+import { dirname, resolve } from 'node:path'
+import process from 'node:process'
 
 let tmpCounter = 0
+const blockedPaths = new Set()
 
 export class StateFileError extends Error {
   constructor(
@@ -28,6 +32,74 @@ export class StateFileError extends Error {
     this.quarantinePath = quarantinePath
     this.quarantineError = quarantineError
   }
+}
+
+function stateKey(filePath) {
+  return resolve(filePath)
+}
+
+/**
+ * Clears a write block recorded after a failed state-file load (for explicit recovery paths).
+ */
+export function clearStateFileBlock(filePath) {
+  blockedPaths.delete(stateKey(filePath))
+}
+
+/**
+ * Strictly validates UTF-8 bytes per RFC 3629 (rejecting invalid bytes, overlong encodings,
+ * UTF-16 surrogates, >U+10FFFF, and truncated sequences) before decoding to a JS string.
+ * Pure JS so it works identically in both Node and Bare (where global TextDecoder is absent).
+ */
+function decodeUtf8Strict(bytes) {
+  let i = 0
+  const len = bytes.length
+  while (i < len) {
+    const b0 = bytes[i]
+    if (b0 <= 0x7f) {
+      i += 1
+    } else if (b0 >= 0xc2 && b0 <= 0xdf) {
+      if (i + 1 >= len || (bytes[i + 1] & 0xc0) !== 0x80) {
+        throw new Error(`Invalid UTF-8 sequence at byte offset ${i}`)
+      }
+      i += 2
+    } else if (b0 >= 0xe0 && b0 <= 0xef) {
+      if (i + 2 >= len) {
+        throw new Error(`Truncated UTF-8 sequence at byte offset ${i}`)
+      }
+      const b1 = bytes[i + 1]
+      const b2 = bytes[i + 2]
+      const okB1 =
+        b0 === 0xe0
+          ? b1 >= 0xa0 && b1 <= 0xbf
+          : b0 === 0xed
+            ? b1 >= 0x80 && b1 <= 0x9f
+            : b1 >= 0x80 && b1 <= 0xbf
+      if (!okB1 || (b2 & 0xc0) !== 0x80) {
+        throw new Error(`Invalid UTF-8 sequence at byte offset ${i}`)
+      }
+      i += 3
+    } else if (b0 >= 0xf0 && b0 <= 0xf4) {
+      if (i + 3 >= len) {
+        throw new Error(`Truncated UTF-8 sequence at byte offset ${i}`)
+      }
+      const b1 = bytes[i + 1]
+      const b2 = bytes[i + 2]
+      const b3 = bytes[i + 3]
+      const okB1 =
+        b0 === 0xf0
+          ? b1 >= 0x90 && b1 <= 0xbf
+          : b0 === 0xf4
+            ? b1 >= 0x80 && b1 <= 0x8f
+            : b1 >= 0x80 && b1 <= 0xbf
+      if (!okB1 || (b2 & 0xc0) !== 0x80 || (b3 & 0xc0) !== 0x80) {
+        throw new Error(`Invalid UTF-8 sequence at byte offset ${i}`)
+      }
+      i += 4
+    } else {
+      throw new Error(`Invalid UTF-8 leading byte 0x${b0.toString(16)} at byte offset ${i}`)
+    }
+  }
+  return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('utf8')
 }
 
 function isDirSyncUnsupported(err) {
@@ -91,23 +163,27 @@ function quarantineOrRecordError(filePath, now) {
 
 /**
  * Loads a persisted JSON state file.
- * - ENOENT (first run): returns onMissing() without creating a file.
- * - Any other read error (EACCES, EISDIR, EIO): throws StateFileError('STATE_FILE_UNREADABLE')
- *   and leaves the path untouched.
- * - Parse or validation failure: moves the bad file aside to `<file>.corrupt-<ts>` and throws
- *   StateFileError('STATE_FILE_CORRUPT') so callers never silently save defaults over user data.
+ * - ENOENT (first run): clears any write block and returns onMissing() without creating a file.
+ * - Any other read error (EACCES, EISDIR, EIO): blocks writes to this path, leaves it untouched,
+ *   and throws StateFileError('STATE_FILE_UNREADABLE').
+ * - Malformed UTF-8, invalid JSON, or validation failure: moves the bad file aside to
+ *   `<file>.corrupt-<ts>`, blocks blind writes until explicit recovery/reload, and throws
+ *   StateFileError('STATE_FILE_CORRUPT').
  */
 export function readJsonState(
   filePath,
   { onMissing = () => null, validate = null, now = Date.now } = {}
 ) {
-  let raw
+  const key = stateKey(filePath)
+  let rawBytes
   try {
-    raw = readFileSync(filePath, 'utf8')
+    rawBytes = readFileSync(filePath)
   } catch (err) {
     if (err?.code === 'ENOENT') {
+      blockedPaths.delete(key)
       return typeof onMissing === 'function' ? onMissing() : onMissing
     }
+    blockedPaths.add(key)
     throw new StateFileError(
       'STATE_FILE_UNREADABLE',
       `Failed to read state file ${filePath}: ${err?.message || String(err)}`,
@@ -117,7 +193,8 @@ export function readJsonState(
 
   let parsed
   try {
-    parsed = JSON.parse(raw)
+    const rawText = decodeUtf8Strict(rawBytes)
+    parsed = JSON.parse(rawText)
     if (validate) {
       const ok = validate(parsed)
       if (ok === false) {
@@ -125,6 +202,7 @@ export function readJsonState(
       }
     }
   } catch (err) {
+    blockedPaths.add(key)
     const { quarantinePath, quarantineError } = quarantineOrRecordError(filePath, now)
     const where = quarantinePath
       ? ` (moved aside to ${quarantinePath})`
@@ -136,7 +214,41 @@ export function readJsonState(
     )
   }
 
+  blockedPaths.delete(key)
   return parsed
+}
+
+function assertExistingTargetReadable(filePath, key) {
+  let st
+  try {
+    st = lstatSync(filePath)
+  } catch (err) {
+    if (err?.code === 'ENOENT') return
+    blockedPaths.add(key)
+    throw new StateFileError(
+      'STATE_FILE_UNREADABLE',
+      `Refusing to overwrite inaccessible state file ${filePath}: ${err?.message || String(err)}`,
+      { filePath, cause: err }
+    )
+  }
+  if (st.isDirectory()) {
+    blockedPaths.add(key)
+    throw new StateFileError(
+      'STATE_FILE_UNREADABLE',
+      `Refusing to overwrite directory at state file path ${filePath}`,
+      { filePath }
+    )
+  }
+  try {
+    accessSync(filePath, constants.R_OK)
+  } catch (err) {
+    blockedPaths.add(key)
+    throw new StateFileError(
+      'STATE_FILE_UNREADABLE',
+      `Refusing to overwrite unreadable state file ${filePath}: ${err?.message || String(err)}`,
+      { filePath, cause: err }
+    )
+  }
 }
 
 function writeAllSync(fd, data) {
@@ -164,8 +276,20 @@ function cleanupTempFile(tmpPath) {
 
 /**
  * Durably writes a JSON state file via sibling temp file, fsync, atomic rename, and parent dir fsync.
+ * Refuses to write when a prior load failed for this path (`STATE_FILE_BLOCKED`) or when an
+ * existing file at the destination path is unreadable (`STATE_FILE_UNREADABLE`).
  */
 export function writeJsonState(filePath, value, { mode = null, spaces = 2 } = {}) {
+  const key = stateKey(filePath)
+  if (blockedPaths.has(key)) {
+    throw new StateFileError(
+      'STATE_FILE_BLOCKED',
+      `Refusing to overwrite state file ${filePath} after a failed load; clear the block or reload first`,
+      { filePath }
+    )
+  }
+  assertExistingTargetReadable(filePath, key)
+
   let payload
   try {
     payload = JSON.stringify(value, null, spaces)
@@ -191,7 +315,7 @@ export function writeJsonState(filePath, value, { mode = null, spaces = 2 } = {}
   mkdirSync(dir, { recursive: true })
 
   tmpCounter += 1
-  const tmpPath = `${filePath}.tmp.${pid}.${tmpCounter}`
+  const tmpPath = `${filePath}.tmp.${process.pid}.${tmpCounter}`
   let fd = -1
   try {
     fd = openSync(tmpPath, 'wx', mode === null ? 0o666 : mode)

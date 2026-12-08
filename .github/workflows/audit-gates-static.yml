@@ -1,0 +1,129 @@
+name: Audit gates (main-loaded static)
+
+# Runs static audit gates (G12, G2 AST, G3 AST, and unconditional baseline-file ratchets)
+# using scripts, ast-grep rules, and base baselines loaded from `main` (`policy/`) against the
+# PR tree (`pr/`) strictly as passive data. Never executes PR code, build scripts, or PR tools.
+# Also ensures pre-gate unrebased PRs reach the grandfathering logic cleanly.
+on:
+  pull_request_target:
+    branches: [main]
+    types: [opened, synchronize, reopened, edited, ready_for_review]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: audit-gates-static-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  static-model-trailers:
+    name: "G12 (main-loaded): Model trailers"
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout trusted policy from base (main)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: policy
+          fetch-depth: 0
+      - name: Checkout PR tree as passive data
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: pr
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Fetch base history into PR checkout from local policy clone
+        run: git -C pr fetch --no-tags "$PWD/policy" HEAD
+      - name: Check Model trailers and Lead-model using main policy
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: python3 policy/scripts/ci/check_model_trailers.py --repo-dir pr --base "$BASE" --head "$HEAD"
+
+  static-swallowed-errors:
+    name: "G2 (main-loaded): Static swallowed errors"
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout trusted policy from base (main)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: policy
+          fetch-depth: 0
+      - name: Checkout PR tree as passive data
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: pr
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Fetch base history into PR checkout from local policy clone
+        run: git -C pr fetch --no-tags "$PWD/policy" HEAD
+      - name: Install ast-grep
+        run: npm install --global @ast-grep/cli@0.50.0
+      - name: Check G2 ast-grep baseline and ratchet using main policy
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          python3 policy/scripts/ci/check_audit_baseline.py \
+            --repo-dir pr \
+            --policy-dir policy \
+            --gate G2 --tool ast-grep \
+            --base "$BASE" \
+            --head "$HEAD" \
+            --config sgconfig.yml \
+            --config sgconfig.audit.yml \
+            --rule js-no-empty-catch \
+            --rule js-no-swallow-catch-arrow \
+            --rule js-no-void-err-catch \
+            --rule kt-discarded-runcatching \
+            --rule swift-no-discarded-try-optional \
+            --rule no-discarded-io-result \
+            --baseline .github/baselines/g2-ast-grep.json
+
+  static-state-file-loader:
+    name: "G3 (main-loaded): Static state-file loader"
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout trusted policy from base (main)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: policy
+          fetch-depth: 0
+      - name: Checkout PR tree as passive data
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: pr
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Fetch base history into PR checkout from local policy clone
+        run: git -C pr fetch --no-tags "$PWD/policy" HEAD
+      - name: Install ast-grep
+        run: npm install --global @ast-grep/cli@0.50.0
+      - name: Check G3 ast-grep baseline and ratchet using main policy
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          python3 policy/scripts/ci/check_audit_baseline.py \
+            --repo-dir pr \
+            --policy-dir policy \
+            --gate G3 --tool ast-grep \
+            --base "$BASE" \
+            --head "$HEAD" \
+            --config sgconfig.audit.yml \
+            --rule js-state-file-outside-loader \
+            --rule rs-state-file-outside-loader \
+            --baseline .github/baselines/g3-state-files.json

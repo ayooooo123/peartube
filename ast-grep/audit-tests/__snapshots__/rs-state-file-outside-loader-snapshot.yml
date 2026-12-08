@@ -16,6 +16,15 @@ snapshots:
       start: 42
       end: 136
   ? |
+    fn decode_fallback(bytes: &[u8]) -> u32 {
+        serde_json::from_slice(bytes).unwrap_or_else(|_| 7)
+    }
+  : labels:
+    - source: serde_json::from_slice(bytes).unwrap_or_else(|_| 7)
+      style: primary
+      start: 46
+      end: 97
+  ? |
     fn load(path: &std::path::Path) -> Settings {
         std::fs::read(path)
             .ok()
@@ -27,3 +36,35 @@ snapshots:
       style: primary
       start: 110
       end: 157
+  ? |
+    fn load_propagated_outside_loader(path: &std::path::Path) -> Result<Settings, Box<dyn std::error::Error>> {
+        let raw = std::fs::read_to_string(path)?;
+        Ok(serde_json::from_str(&raw)?)
+    }
+  : labels:
+    - source: serde_json::from_str(&raw)
+      style: primary
+      start: 161
+      end: 187
+    - source: std::fs::read_to_string(path)
+      style: secondary
+      start: 122
+      end: 151
+    - source: |-
+        fn load_propagated_outside_loader(path: &std::path::Path) -> Result<Settings, Box<dyn std::error::Error>> {
+            let raw = std::fs::read_to_string(path)?;
+            Ok(serde_json::from_str(&raw)?)
+        }
+      style: secondary
+      start: 0
+      end: 191
+  ? |
+    fn load_with_default(path: &std::path::Path) -> u32 {
+        let bytes = std::fs::read(path).unwrap_or_default();
+        serde_json::from_slice(&bytes).unwrap_or(7)
+    }
+  : labels:
+    - source: serde_json::from_slice(&bytes).unwrap_or(7)
+      style: primary
+      start: 115
+      end: 158

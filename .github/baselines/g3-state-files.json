@@ -6,13 +6,13 @@
     "js-state-file-outside-loader",
     "rs-state-file-outside-loader"
   ],
-  "total": 41,
+  "total": 43,
   "files": {
     "bin/relay.js": {
       "js-state-file-outside-loader": 4
     },
     "desktop/src/api.rs": {
-      "rs-state-file-outside-loader": 2
+      "rs-state-file-outside-loader": 3
     },
     "desktop/src/app.rs": {
       "rs-state-file-outside-loader": 1
@@ -27,6 +27,9 @@
       "rs-state-file-outside-loader": 1
     },
     "desktop/src/settings.rs": {
+      "rs-state-file-outside-loader": 1
+    },
+    "desktop/src/worker.rs": {
       "rs-state-file-outside-loader": 1
     },
     "src/acquire.js": {

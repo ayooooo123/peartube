@@ -1,16 +1,19 @@
-"""Shared rebase-proof cutoff, outside-author detection, and model/maker mapping for audit gates.
+"""Shared rebase-proof cutoff, authenticated outside-author/bot detection, and model/maker mapping.
 
-All four audit gates (G1, G2, G3, G12) use this module to decide whether a pull request or commit
-is exempt from new-code enforcement:
-
-1. PRs created before the gate merged into the base branch are exempt (pr.created_at < cutoff).
-   A rebase changes commit SHAs and committer dates, but never changes pr.created_at.
-2. PRs opened by dependency bots (login ending in "[bot]") are exempt.
-3. Per-commit checks skip commits from bots, commits from outside authors (whose GitHub login
-   differs from the PR author's login at runtime), and commits whose author date predates the
-   cutoff. Committer dates are never used.
-4. Mixed PRs (for example, an upstream sync plus a local commit) limit G2/G3 regression checks to
-   files touched by the in-scope commits.
+Exemption policy shared by audit gates (G1, G2, G3, G12):
+1. PR-level grandfathering uses `pull_request.created_at < cutoff`, where `cutoff` is the
+   first-parent commit timestamp that landed `.github/workflows/audit-gates.yml` on `base`
+   (survives rebases and regular merges; falls back to DEFAULT_CUTOFF_ISO before initial merge).
+2. Per-commit author-date grandfathering is opt-in (`allow_commit_date_skip=True`, used by G12
+   only). G2 and G3 never skip commits by author date because authors control `--date` and
+   `git commit --amend`.
+3. Bot exemptions trust ONLY authenticated GitHub logins ending in `[bot]` (never unauthenticated
+   git author names or emails).
+4. Outside-author exemptions compare each commit's authenticated GitHub `author.login` against the
+   PR author's login at runtime (never hardcoding any person's name, login, or email).
+5. Clean merge commits (empty `git diff-tree --cc`) do not require model trailers, whereas merge
+   commits with conflict resolutions or locally authored edits (`git diff-tree --cc` non-empty)
+   remain in scope.
 """
 
 from __future__ import annotations
@@ -27,19 +30,28 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-# Fallback cutoff used only while the gate workflow itself is not yet on the base branch.
-# Once merged, effective_cutoff() reads the commit date that added audit-gates.yml to base.
 DEFAULT_CUTOFF_ISO = "2026-12-08T14:00:00Z"
 WORKFLOW_RELPATH = ".github/workflows/audit-gates.yml"
 
 HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
 TRAILER_LINE_RE = re.compile(r"^([A-Za-z][A-Za-z0-9-]*):\s*(.+?)\s*$")
-LEAD_MODEL_RE = re.compile(r"^\s*(?:[-*]\s*)?Lead[- ]model\s*:\s*`?([^`\r\n]+?)`?\s*$", re.IGNORECASE | re.MULTILINE)
-REVIEWED_BY_RE = re.compile(r"^\s*(?:[-*]\s*)?Reviewed-by-model\s*:\s*`?([^`\r\n]+?)`?\s*$", re.IGNORECASE | re.MULTILINE)
-REVIEW_VERDICT_RE = re.compile(r"^\s*(?:[-*]\s*)?Review-verdict\s*:\s*`?([^`\r\n]+?)`?\s*$", re.IGNORECASE | re.MULTILINE)
-REVIEW_HEAD_RE = re.compile(r"^\s*(?:[-*]\s*)?Review-head\s*:\s*`?([0-9a-fA-F]{7,40})`?\s*$", re.IGNORECASE | re.MULTILINE)
+LEAD_MODEL_RE = re.compile(
+    r"^\s*(?:[-*]\s*)?Lead[- ]model\s*:\s*`?([^`\r\n]+?)`?\s*$",
+    re.IGNORECASE | re.MULTILINE,
+)
+REVIEWED_BY_RE = re.compile(
+    r"^\s*(?:[-*]\s*)?Reviewed-by-model\s*:\s*`?([^`\r\n]+?)`?\s*$",
+    re.IGNORECASE | re.MULTILINE,
+)
+REVIEW_VERDICT_RE = re.compile(
+    r"^\s*(?:[-*]\s*)?Review-verdict\s*:\s*`?([^`\r\n]+?)`?\s*$",
+    re.IGNORECASE | re.MULTILINE,
+)
+REVIEW_HEAD_RE = re.compile(
+    r"^\s*(?:[-*]\s*)?Review-head\s*:\s*`?([0-9a-fA-F]{7,40})`?\s*$",
+    re.IGNORECASE | re.MULTILINE,
+)
 
-# Maps lowercase model name prefixes/tokens to canonical maker names.
 MAKER_PREFIXES: tuple[tuple[str, str], ...] = (
     ("anthropic/", "anthropic"),
     ("claude", "anthropic"),
@@ -97,7 +109,6 @@ def strip_html_comments(text: str) -> str:
 
 def normalize_model_name(raw: str) -> str:
     value = raw.strip().strip("`\"'")
-    # Drop trailing parenthetical notes like "gemini-4-neon (high effort)".
     if " (" in value and value.endswith(")"):
         value = value.split(" (", 1)[0].strip()
     return value
@@ -112,7 +123,6 @@ def model_maker(raw: str) -> str | None:
         return "human"
     for prefix, maker in MAKER_PREFIXES:
         if name == prefix or name.startswith(prefix):
-            # Guard short prefixes like "o1"/"o3"/"o4"/"sol" against unrelated words.
             if prefix in ("o1", "o3", "o4", "sol"):
                 rest = name[len(prefix):]
                 if rest and rest[0] not in ("-", ".", "_", "/", " "):
@@ -122,8 +132,7 @@ def model_maker(raw: str) -> str | None:
 
 
 def is_flash_model(raw: str) -> bool:
-    name = normalize_model_name(raw).lower()
-    return "flash" in name
+    return "flash" in normalize_model_name(raw).lower()
 
 
 def parse_iso_utc(value: str) -> datetime:
@@ -157,21 +166,31 @@ def effective_cutoff(
 ) -> tuple[datetime, str]:
     """Return (cutoff_datetime, source_description).
 
-    After audit-gates.yml merges to base, uses the commit timestamp that added it to base.
-    Before merge (on the gate's own PR), falls back to DEFAULT_CUTOFF_ISO so the gate is active
-    on its own PR while grandfathering PRs opened earlier.
+    Uses `--first-parent -m --diff-filter=A` on `base` so regular (`--no-ff`) merges report the
+    timestamp when the workflow reached `main`, not the earlier side-branch commit date.
+    Before initial merge (on the gate's own PR), falls back to DEFAULT_CUTOFF_ISO.
     """
     if cutoff_override:
         return parse_iso_utc(cutoff_override), f"explicit override ({cutoff_override})"
     if base:
         proc = run_git(
             root,
-            ["log", "--diff-filter=A", "--format=%cI", "-1", base, "--", workflow_relpath],
+            [
+                "log",
+                "--first-parent",
+                "-m",
+                "--diff-filter=A",
+                "--format=%cI",
+                "-1",
+                base,
+                "--",
+                workflow_relpath,
+            ],
             check=False,
         )
         added_iso = proc.stdout.strip().splitlines()[0].strip() if proc.stdout.strip() else ""
         if proc.returncode == 0 and added_iso:
-            return parse_iso_utc(added_iso), f"{workflow_relpath} added on base ({added_iso})"
+            return parse_iso_utc(added_iso), f"{workflow_relpath} landed on base ({added_iso})"
     return parse_iso_utc(DEFAULT_CUTOFF_ISO), f"default cutoff ({DEFAULT_CUTOFF_ISO})"
 
 
@@ -211,7 +230,6 @@ def parse_trailers(commit_message: str) -> dict[str, list[str]]:
     if not lines:
         return trailers
 
-    # Walk backwards over the final trailer block (skipping trailing blank lines and git comments).
     block: list[str] = []
     for line in reversed(lines):
         stripped = line.strip()
@@ -224,10 +242,8 @@ def parse_trailers(commit_message: str) -> dict[str, list[str]]:
         if TRAILER_LINE_RE.match(stripped):
             block.append(stripped)
         elif block:
-            # Stop once we hit non-trailer body text above the trailer block.
             break
         else:
-            # Final line is not a trailer -> no trailer block.
             break
 
     for line in reversed(block):
@@ -251,13 +267,9 @@ def extract_lead_models_from_body(body: str) -> list[str]:
     return found
 
 
-def is_bot_identity(login: str | None, name: str | None = None, email: str | None = None) -> bool:
-    for value in (login, name):
-        if value and value.strip().lower().endswith("[bot]"):
-            return True
-    if email and "[bot]@" in email.strip().lower():
-        return True
-    return False
+def is_authenticated_bot_login(login: str | None) -> bool:
+    """Return True only when an authenticated GitHub login ends with `[bot]`."""
+    return bool(login and login.strip().lower().endswith("[bot]"))
 
 
 @dataclass
@@ -269,6 +281,8 @@ class CommitInfo:
     author_name: str
     author_email: str
     author_login: str | None
+    is_merge: bool = False
+    merge_edited_files: list[str] = field(default_factory=list)
     trailers: dict[str, list[str]] = field(default_factory=dict)
     skip_reason: str | None = None
 
@@ -290,7 +304,7 @@ class PrScope:
     commits: list[CommitInfo]
     in_scope_commits: list[CommitInfo]
     skipped_commits: list[CommitInfo]
-    in_scope_files: set[str] | None  # None means all files are in scope (non-PR or no outside skips)
+    in_scope_files: set[str] | None
     repo_full_name: str | None = None
     api_url: str | None = None
 
@@ -299,31 +313,52 @@ class PrScope:
         return bool(self.commits) and not self.in_scope_commits
 
 
+def merge_commit_local_files(root: Path, sha: str) -> list[str]:
+    """Return files modified by conflict resolutions or evil-merge edits in a merge commit."""
+    proc = run_git(root, ["diff-tree", "--cc", "--no-commit-id", "--name-only", "-r", sha], check=False)
+    files: list[str] = []
+    for line in proc.stdout.splitlines():
+        path = line.strip()
+        if path:
+            files.append(os.path.normpath(path).replace("\\", "/"))
+    return sorted(set(files))
+
+
 def load_git_commits(root: Path, base: str, head: str) -> list[CommitInfo]:
-    """Read non-merge commits in base..head using commit author dates (never committer dates)."""
-    fmt = "%H%x1f%aI%x1f%an%x1f%ae%x1f%s%x1f%B%x1e"
-    proc = run_git(root, ["rev-list", "--no-merges", "--reverse", f"--format={fmt}", f"{base}..{head}"])
+    """Read commits in base..head, keeping non-merge commits and merge commits with local edits."""
+    fmt = "%H%x1f%P%x1f%aI%x1f%an%x1f%ae%x1f%s%x1f%B%x1e"
+    proc = run_git(root, ["rev-list", "--reverse", f"--format={fmt}", f"{base}..{head}"])
     commits: list[CommitInfo] = []
     for record in proc.stdout.split("\x1e"):
         record = record.strip("\r\n")
         if not record:
             continue
-        # rev-list prepends "commit <sha>\n" before the format string.
         if record.startswith("commit "):
             _, _, record = record.partition("\n")
         parts = record.split("\x1f")
-        if len(parts) < 6:
+        if len(parts) < 7:
             continue
-        sha, author_iso, author_name, author_email, subject, body = parts[:6]
+        sha, parents_raw, author_iso, author_name, author_email, subject, body = parts[:7]
+        sha = sha.strip()
+        parents = [p for p in parents_raw.strip().split() if p]
+        is_merge = len(parents) >= 2
+        merge_files: list[str] = []
+        if is_merge:
+            merge_files = merge_commit_local_files(root, sha)
+            if not merge_files:
+                # Pure clean merge with no conflict resolution or local edits.
+                continue
         commits.append(
             CommitInfo(
-                sha=sha.strip(),
+                sha=sha,
                 subject=subject.strip(),
                 message=body,
                 author_date=parse_iso_utc(author_iso.strip()),
                 author_name=author_name.strip(),
                 author_email=author_email.strip(),
                 author_login=None,
+                is_merge=is_merge,
+                merge_edited_files=merge_files,
                 trailers=parse_trailers(body),
             )
         )
@@ -340,10 +375,13 @@ def compute_diff_additions(root: Path, base: str, head: str) -> int:
     return total
 
 
-def files_touched_by_commits(root: Path, shas: list[str]) -> set[str]:
+def files_touched_by_commits(root: Path, commits: list[CommitInfo]) -> set[str]:
     touched: set[str] = set()
-    for sha in shas:
-        proc = run_git(root, ["show", "--name-only", "--pretty=format:", sha], check=False)
+    for commit in commits:
+        if commit.is_merge:
+            touched.update(commit.merge_edited_files)
+            continue
+        proc = run_git(root, ["diff-tree", "--no-commit-id", "--name-only", "-r", "--root", commit.sha], check=False)
         for line in proc.stdout.splitlines():
             path = line.strip()
             if path:
@@ -365,6 +403,7 @@ def evaluate_pr_scope(
     commits_json_override: str | None = None,
     cutoff_override: str | None = None,
     workflow_relpath: str = WORKFLOW_RELPATH,
+    allow_commit_date_skip: bool = False,
 ) -> PrScope:
     event: dict[str, Any] = {}
     if event_path and Path(event_path).is_file():
@@ -374,12 +413,14 @@ def evaluate_pr_scope(
     repo_full_name = os.environ.get("GITHUB_REPOSITORY") or (event.get("repository") or {}).get("full_name")
     api_url = os.environ.get("GITHUB_API_URL", "https://api.github.com").rstrip("/")
 
-    # Refresh live PR object from GitHub API when possible so re-runs see updated body/draft state.
     if pr and token and repo_full_name and pr.get("number"):
         try:
             pr = github_api_get(f"{api_url}/repos/{repo_full_name}/pulls/{pr['number']}", token)
         except (urllib.error.URLError, OSError, ValueError) as exc:
-            print(f"audit_exemption: warning: could not refresh PR via API ({exc}); using event payload", file=sys.stderr)
+            print(
+                f"audit_exemption: warning: could not refresh PR via API ({exc}); using event payload",
+                file=sys.stderr,
+            )
 
     is_pr = bool(pr) or any(
         x is not None for x in (pr_created_at_override, pr_author_override, pr_draft_override, pr_body_override)
@@ -399,8 +440,8 @@ def evaluate_pr_scope(
     cutoff, cutoff_source = effective_cutoff(root, base_sha or None, workflow_relpath, cutoff_override)
 
     exempt_reason: str | None = None
-    if pr_author_login and is_bot_identity(pr_author_login):
-        exempt_reason = f"PR author '{pr_author_login}' is a bot"
+    if is_authenticated_bot_login(pr_author_login):
+        exempt_reason = f"PR author '{pr_author_login}' is an authenticated bot"
     elif pr_created_at is not None and pr_created_at < cutoff:
         exempt_reason = (
             f"PR created at {pr_created_at.isoformat()} before gate cutoff "
@@ -409,7 +450,6 @@ def evaluate_pr_scope(
 
     commits = load_git_commits(root, base_sha, head_sha) if base_sha else []
 
-    # Attach GitHub author logins from commits_json_override or GitHub API.
     api_commits: list[dict[str, Any]] = []
     if commits_json_override:
         api_commits = json.loads(Path(commits_json_override).read_text(encoding="utf-8"))
@@ -433,8 +473,8 @@ def evaluate_pr_scope(
     skipped: list[CommitInfo] = []
     for commit in commits:
         commit.author_login = login_by_sha.get(commit.sha)
-        if is_bot_identity(commit.author_login, commit.author_name, commit.author_email):
-            commit.skip_reason = f"bot commit ({commit.author_login or commit.author_name})"
+        if is_authenticated_bot_login(commit.author_login):
+            commit.skip_reason = f"authenticated bot commit ({commit.author_login})"
             skipped.append(commit)
         elif (
             pr_author_login
@@ -443,7 +483,7 @@ def evaluate_pr_scope(
         ):
             commit.skip_reason = f"outside author '{commit.author_login}' != PR author '{pr_author_login}'"
             skipped.append(commit)
-        elif commit.author_date < cutoff:
+        elif allow_commit_date_skip and commit.author_date < cutoff:
             commit.skip_reason = (
                 f"author date {commit.author_date.isoformat()} predates cutoff {cutoff.isoformat()}"
             )
@@ -453,8 +493,7 @@ def evaluate_pr_scope(
 
     in_scope_files: set[str] | None = None
     if is_pr and skipped and in_scope:
-        # Mixed PR (for example, upstream commits + local commits): only gate files touched by in-scope commits.
-        in_scope_files = files_touched_by_commits(root, [c.sha for c in in_scope])
+        in_scope_files = files_touched_by_commits(root, in_scope)
 
     pr_additions = (
         int(pr["additions"])

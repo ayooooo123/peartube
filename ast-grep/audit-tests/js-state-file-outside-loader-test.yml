@@ -6,6 +6,15 @@ invalid:
   - "const data = JSON.parse(readFileSync(file, 'utf8'))"
   - "const data = JSON.parse(fs.readFileSync(file, 'utf8'))"
   - |
+    async function loadInline(path) {
+      return JSON.parse(await readFile(path, 'utf8'))
+    }
+  - |
+    async function loadAsync(path) {
+      const raw = await fs.promises.readFile(path, 'utf8')
+      return JSON.parse(raw)
+    }
+  - |
     function load(path) {
       const raw = readFileSync(path, 'utf8')
       return JSON.parse(raw)

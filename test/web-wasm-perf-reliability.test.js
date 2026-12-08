@@ -2,7 +2,7 @@
 // Worker trap recovery / non-sticky load retry, and HTTP Brotli + immutable WASM delivery.
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { request as httpRequest } from 'node:http'
 import { performance } from 'node:perf_hooks'
 import vm from 'node:vm'
@@ -14,13 +14,13 @@ import { encodeId, encodeUint, encodeVintSize } from '../src/virtual-webm.js'
 
 const el = (id, payload) => b4a.concat([encodeId(id), encodeVintSize(payload.byteLength), payload])
 const str = (s) => b4a.from(s, 'utf8')
-function f64 (v) {
+function f64(v) {
   const b = b4a.alloc(8)
   new DataView(b.buffer, b.byteOffset, 8).setFloat64(0, v)
   return b
 }
 
-function tinyVp8Mkv () {
+function tinyVp8Mkv() {
   const ebml = el(
     0x1a45dfa3,
     b4a.concat([el(0x4286, encodeUint(1)), el(0x4282, str('matroska')), el(0x4287, encodeUint(4))])
@@ -51,7 +51,9 @@ function tinyVp8Mkv () {
   return b4a.concat([ebml, segment])
 }
 
-async function instantiateEngine (fileName, streamBytes = new Uint8Array(0)) {
+async function instantiateEngine(fileName, streamBytes = new Uint8Array(0)) {
+  const assetUrl = new URL('../web/assets/' + fileName, import.meta.url)
+  assert.ok(existsSync(assetUrl), `missing WASM asset: ${fileName}`)
   let wasm = null
   const env = {
     host_stream_len: () => BigInt(streamBytes.byteLength),
@@ -63,18 +65,21 @@ async function instantiateEngine (fileName, streamBytes = new Uint8Array(0)) {
       return n
     }
   }
-  const bin = readFileSync(new URL('../web/assets/' + fileName, import.meta.url))
+  const bin = readFileSync(assetUrl)
   wasm = (await WebAssembly.instantiate(bin, { env })).instance.exports
   const dec = new TextDecoder()
-  const readJson = () => JSON.parse(dec.decode(
-    new Uint8Array(wasm.memory.buffer, wasm.pt_json_ptr() >>> 0, wasm.pt_json_len() >>> 0)
-  ))
+  const readJson = () =>
+    JSON.parse(
+      dec.decode(
+        new Uint8Array(wasm.memory.buffer, wasm.pt_json_ptr() >>> 0, wasm.pt_json_len() >>> 0)
+      )
+    )
   wasm.pt_abi_json()
   const abi = readJson()
   return { wasm, abi, readJson, bin }
 }
 
-function openWithExt (wasm, ext) {
+function openWithExt(wasm, ext) {
   if (!ext) return wasm.pt_open(0, 0)
   const extBytes = new TextEncoder().encode(ext)
   const ptr = wasm.pt_alloc(extBytes.byteLength) >>> 0
@@ -86,15 +91,25 @@ function openWithExt (wasm, ext) {
 
 test('two-tier WASM engine: raw size budget, fast warm open, needsFull handoff, and pt_step_fast parity', async () => {
   const mkv = tinyVp8Mkv()
-  const liteRaw = readFileSync(new URL('../web/assets/peartube_web_lite.wasm', import.meta.url))
-  const fullRaw = readFileSync(new URL('../web/assets/peartube_web.wasm', import.meta.url))
-  assert.ok(liteRaw.byteLength < 2_600_000, `lite raw WASM exceeds 2.6 MB budget: ${liteRaw.byteLength}`)
-  assert.ok(fullRaw.byteLength < 11_000_000, `full raw WASM exceeds 11.0 MB budget: ${fullRaw.byteLength}`)
+  const liteUrl = new URL('../web/assets/peartube_web_lite.wasm', import.meta.url)
+  const fullUrl = new URL('../web/assets/peartube_web.wasm', import.meta.url)
+  assert.ok(existsSync(liteUrl), 'peartube_web_lite.wasm must exist')
+  assert.ok(existsSync(fullUrl), 'peartube_web.wasm must exist')
+  const liteRaw = readFileSync(liteUrl)
+  const fullRaw = readFileSync(fullUrl)
+  assert.ok(
+    liteRaw.byteLength < 2_600_000,
+    `lite raw WASM exceeds 2.6 MB budget: ${liteRaw.byteLength}`
+  )
+  assert.ok(
+    fullRaw.byteLength < 11_000_000,
+    `full raw WASM exceeds 11.0 MB budget: ${fullRaw.byteLength}`
+  )
 
   const lite = await instantiateEngine('peartube_web_lite.wasm', mkv)
   assert.equal(lite.abi.tier, 'lite')
   assert.equal(lite.abi.step.needsFull, -2)
-  assert.ok((lite.wasm.pt_step_slot_ptr() >>> 0) > 0, 'lite exports StepSlot pointer')
+  assert.ok(lite.wasm.pt_step_slot_ptr() >>> 0 > 0, 'lite exports StepSlot pointer')
 
   // Stage head bytes via zero-copy block 0 slot
   const b0Ptr = lite.wasm.pt_cache_alloc_block(0, mkv.byteLength) >>> 0
@@ -136,7 +151,10 @@ test('two-tier WASM engine: raw size budget, fast warm open, needsFull handoff, 
   lite.wasm.pt_close()
 
   // Full-only RIFF AVI header triggers immediate STEP_NEEDS_FULL (-2) in lite
-  const fakeAvi = b4a.from('RIFF\x24\x00\x00\x00AVI LIST\x10\x00\x00\x00hdrlavih\x00\x00\x00\x00', 'binary')
+  const fakeAvi = b4a.from(
+    'RIFF\x24\x00\x00\x00AVI LIST\x10\x00\x00\x00hdrlavih\x00\x00\x00\x00',
+    'binary'
+  )
   const liteAvi = await instantiateEngine('peartube_web_lite.wasm', fakeAvi)
   const aviRc = openWithExt(liteAvi.wasm, 'avi')
   assert.equal(aviRc, -2, 'lite must signal needsFull for AVI container')
@@ -154,7 +172,10 @@ test('fallible pt_alloc returns 0 on OOM without trapping and StreamCache partia
   for (const binName of ['peartube_web_lite.wasm', 'peartube_web.wasm']) {
     const { wasm } = await instantiateEngine(binName)
     // Exceeds wasm32 isize::MAX (2 GiB): Vec::try_reserve_exact must return 0 cleanly instead of trapping.
-    const oomPtr = wasm.pt_alloc(0x8000_0000) >>> 0
+    let oomPtr = -1
+    assert.doesNotThrow(() => {
+      oomPtr = wasm.pt_alloc(0x8000_0000) >>> 0
+    }, `${binName}: oversized allocation must not trap`)
     assert.equal(oomPtr, 0, `${binName}: oversized allocation must return null, not trap`)
 
     // Engine remains healthy after failed allocation
@@ -171,14 +192,18 @@ test('fallible pt_alloc returns 0 on OOM without trapping and StreamCache partia
 
     const dstPtr = wasm.pt_alloc(64) >>> 0
     const got = wasm.pt_cache_read_cached(4096n, dstPtr, 64, 0) >>> 0
-    assert.equal(got, 16, `${binName}: partial read must return all 16 available bytes when 64 requested`)
+    assert.equal(
+      got,
+      16,
+      `${binName}: partial read must return all 16 available bytes when 64 requested`
+    )
     const out = new Uint8Array(wasm.memory.buffer, dstPtr, 16)
     assert.deepEqual([...out], [...payload])
     wasm.pt_free(dstPtr, 64)
   }
 })
 
-function makeMockEngine ({ tier, onOpen, onConfigure, onStepFast } = {}) {
+function makeMockEngine({ tier, onOpen, onConfigure, onStepFast } = {}) {
   const mem = new WebAssembly.Memory({ initial: 4 })
   const abiJson = JSON.stringify({
     tier,
@@ -213,7 +238,9 @@ function makeMockEngine ({ tier, onOpen, onConfigure, onStepFast } = {}) {
       return p
     },
     pt_free: () => {},
-    pt_abi_json: () => { writeJson(abiJson) },
+    pt_abi_json: () => {
+      writeJson(abiJson)
+    },
     pt_step_slot_ptr: () => 256,
     pt_json_ptr: () => 512,
     pt_json_len: () => lastJson.length,
@@ -228,7 +255,18 @@ function makeMockEngine ({ tier, onOpen, onConfigure, onStepFast } = {}) {
     pt_ctrl_apply_clock: () => {},
     pt_ctrl_media_time: () => 0,
     pt_ctrl_buffered_ahead: () => 0,
-    pt_open: () => (onOpen ? onOpen(writeJson) : (writeJson({ tier, needsFull: false, duration: 10, tracks: [], defaultVideo: 0, defaultAudio: -1 }), 0)),
+    pt_open: () =>
+      onOpen
+        ? onOpen(writeJson)
+        : (writeJson({
+            tier,
+            needsFull: false,
+            duration: 10,
+            tracks: [],
+            defaultVideo: 0,
+            defaultAudio: -1
+          }),
+          0),
     pt_configure: (...args) => (onConfigure ? onConfigure(writeJson, ...args) : 0),
     pt_step_fast: (...args) => (onStepFast ? onStepFast(writeJson, ...args) : 0),
     pt_step: () => 0,
@@ -237,7 +275,7 @@ function makeMockEngine ({ tier, onOpen, onConfigure, onStepFast } = {}) {
   return exports
 }
 
-function createWorkerHarness ({ fetchImpl, instantiateImpl }) {
+function createWorkerHarness({ fetchImpl, instantiateImpl }) {
   const workerSrc = readFileSync(new URL('../web/assets/player-worker.js', import.meta.url), 'utf8')
   const posted = []
   const selfObj = {
@@ -274,10 +312,13 @@ function createWorkerHarness ({ fetchImpl, instantiateImpl }) {
       instantiateStreaming: null,
       instantiate: instantiateImpl
     },
-    XMLHttpRequest: function MockXhr () {
+    XMLHttpRequest: function MockXhr() {
       this.open = () => {}
       this.setRequestHeader = () => {}
-      this.send = () => { this.status = 404; this.response = new ArrayBuffer(0) }
+      this.send = () => {
+        this.status = 404
+        this.response = new ArrayBuffer(0)
+      }
     }
   })
   vm.runInContext(workerSrc, ctx)
@@ -304,7 +345,15 @@ test('player-worker: automatic lite->full upgrade without re-fetching stream hea
     return makeMockEngine({
       tier: 'full',
       onOpen: (writeJson) => {
-        writeJson({ tier: 'full', needsFull: false, container: 'avi', duration: 10, tracks: [], defaultVideo: 0, defaultAudio: -1 })
+        writeJson({
+          tier: 'full',
+          needsFull: false,
+          container: 'avi',
+          duration: 10,
+          tracks: [],
+          defaultVideo: 0,
+          defaultAudio: -1
+        })
         return 0
       },
       onStepFast: () => {
@@ -344,39 +393,87 @@ test('player-worker: automatic lite->full upgrade without re-fetching stream hea
   })
 
   // Open #1 hits HTTP 503 on both lite and full -> fails cleanly without caching rejected promises
-  selfObj.onmessage({ data: { cmd: 'open', seq: 1, streamUrl: '/stream/video.avi', ext: 'avi', wasmUrl: '/web/peartube_web.wasm?v=test' } })
+  selfObj.onmessage({
+    data: {
+      cmd: 'open',
+      seq: 1,
+      streamUrl: '/stream/video.avi',
+      ext: 'avi',
+      wasmUrl: '/web/peartube_web.wasm?v=test'
+    }
+  })
   await tick(40)
   const err1 = posted.find((m) => m.type === 'error' && m.seq === 1)
   assert.ok(err1, 'open #1 reports HTTP 503 error cleanly')
   assert.equal(streamFetches, 0, 'stream head is not fetched when WASM load fails')
 
   // Open #2 retries fresh (non-sticky failure!), loads lite -> gets needsFull (-2) -> auto-upgrades to full without re-fetching stream head
-  selfObj.onmessage({ data: { cmd: 'open', seq: 2, streamUrl: '/stream/video.avi', ext: 'avi', wasmUrl: '/web/peartube_web.wasm?v=test' } })
+  selfObj.onmessage({
+    data: {
+      cmd: 'open',
+      seq: 2,
+      streamUrl: '/stream/video.avi',
+      ext: 'avi',
+      wasmUrl: '/web/peartube_web.wasm?v=test'
+    }
+  })
   await tick(40)
   const opened2 = posted.find((m) => m.type === 'manifest' && m.seq === 2)
   assert.ok(opened2, 'open #2 recovered after 503 and auto-upgraded lite->full')
   assert.equal(opened2.manifest.tier, 'full')
-  assert.equal(streamFetches, 1, 'lite->full upgrade reused cached head bytes without extra stream fetch')
+  assert.equal(
+    streamFetches,
+    1,
+    'lite->full upgrade reused cached head bytes without extra stream fetch'
+  )
 
   // Trigger a WASM trap during start/pump -> worker reports error and resets poisoned WASM instance
-  selfObj.onmessage({ data: { cmd: 'start', seq: 2, videoStream: 0, audioStream: -1, subStream: -1, useMse: false, allowWebCodecs: false } })
+  selfObj.onmessage({
+    data: {
+      cmd: 'start',
+      seq: 2,
+      videoStream: 0,
+      audioStream: -1,
+      subStream: -1,
+      useMse: false,
+      allowWebCodecs: false
+    }
+  })
   await tick(40)
   const trapErr = posted.find((m) => m.type === 'error' && m.seq === 2)
   assert.ok(trapErr, 'WASM RuntimeError trap surfaced cleanly as worker error')
 
   // Open #3 re-instantiates fresh WASM (self-heals after trap!) and upgrades lite->full cleanly
-  selfObj.onmessage({ data: { cmd: 'open', seq: 3, streamUrl: '/stream/video2.avi', ext: 'avi', wasmUrl: '/web/peartube_web.wasm?v=test' } })
+  selfObj.onmessage({
+    data: {
+      cmd: 'open',
+      seq: 3,
+      streamUrl: '/stream/video2.avi',
+      ext: 'avi',
+      wasmUrl: '/web/peartube_web.wasm?v=test'
+    }
+  })
   await tick(40)
   const opened3 = posted.find((m) => m.type === 'manifest' && m.seq === 3)
   assert.ok(opened3, 'worker self-healed after WASM trap and opened next stream')
   assert.equal(opened3.manifest.tier, 'full')
   assert.equal(streamFetches, 2, 'second lite->full upgrade also reused cached head bytes')
-  assert.equal(fullInstantiations, 2, 'trapped full WASM instance was discarded and freshly instantiated')
+  assert.equal(
+    fullInstantiations,
+    2,
+    'trapped full WASM instance was discarded and freshly instantiated'
+  )
 })
 
 test('HTTP server serves Brotli > Gzip > Raw for lite & full WASM and immutable caching only with ?v=', async (t) => {
   const api = createApi({
-    node: { status: () => ({ peers: 0 }), findEntry: async () => null, entryHealth: () => ({}), streamUrl: () => '', heldBytes: async () => 0 },
+    node: {
+      status: () => ({ peers: 0 }),
+      findEntry: async () => null,
+      entryHealth: () => ({}),
+      streamUrl: () => '',
+      heldBytes: async () => 0
+    },
     acquirer: null,
     cast: null,
     apiToken: null,
@@ -387,15 +484,18 @@ test('HTTP server serves Brotli > Gzip > Raw for lite & full WASM and immutable 
   t.after(() => api.close())
   const { port } = api.address()
 
-  const getRaw = (path, headers = {}) => new Promise((resolve, reject) => {
-    const req = httpRequest({ host: '127.0.0.1', port, method: 'GET', path, headers }, (res) => {
-      const chunks = []
-      res.on('data', (c) => chunks.push(c))
-      res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks) }))
+  const getRaw = (path, headers = {}) =>
+    new Promise((resolve, reject) => {
+      const req = httpRequest({ host: '127.0.0.1', port, method: 'GET', path, headers }, (res) => {
+        const chunks = []
+        res.on('data', (c) => chunks.push(c))
+        res.on('end', () =>
+          resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks) })
+        )
+      })
+      req.on('error', reject)
+      req.end()
     })
-    req.on('error', reject)
-    req.end()
-  })
 
   for (const route of ['/web/peartube_web_lite.wasm', '/web/peartube_web.wasm']) {
     const brRes = await getRaw(route + '?v=abc123', { 'accept-encoding': 'gzip, deflate, br' })
@@ -405,23 +505,41 @@ test('HTTP server serves Brotli > Gzip > Raw for lite & full WASM and immutable 
     assert.equal(brRes.headers['cache-control'], 'public, max-age=31536000, immutable')
     assert.equal(brRes.headers.vary, 'accept-encoding')
     const decodedBr = zlib.brotliDecompressSync(brRes.body)
-    assert.deepEqual([...decodedBr.subarray(0, 4)], [0x00, 0x61, 0x73, 0x6d], `${route} br decompresses to valid WASM magic`)
+    assert.deepEqual(
+      [...decodedBr.subarray(0, 4)],
+      [0x00, 0x61, 0x73, 0x6d],
+      `${route} br decompresses to valid WASM magic`
+    )
 
     const gzRes = await getRaw(route + '?v=abc123', { 'accept-encoding': 'gzip' })
     assert.equal(gzRes.status, 200)
     assert.equal(gzRes.headers['content-encoding'], 'gzip')
     const decodedGz = zlib.gunzipSync(gzRes.body)
-    assert.deepEqual([...decodedGz.subarray(0, 4)], [0x00, 0x61, 0x73, 0x6d], `${route} gz decompresses to valid WASM magic`)
+    assert.deepEqual(
+      [...decodedGz.subarray(0, 4)],
+      [0x00, 0x61, 0x73, 0x6d],
+      `${route} gz decompresses to valid WASM magic`
+    )
 
     const rawRes = await getRaw(route, { 'accept-encoding': 'identity' })
     assert.equal(rawRes.status, 200)
     assert.equal(rawRes.headers['content-encoding'], undefined)
-    assert.equal(rawRes.headers['cache-control'], 'no-cache', `${route} without ?v= must not be immutable`)
+    assert.equal(
+      rawRes.headers['cache-control'],
+      'no-cache',
+      `${route} without ?v= must not be immutable`
+    )
     assert.deepEqual([...rawRes.body.subarray(0, 4)], [0x00, 0x61, 0x73, 0x6d])
   }
 
   // Page embeds content-hashed ASSET_VER query & WebGL context-loss recovery
   assert.match(page, /const ASSET_VER = "\?v=[0-9a-f]{12,}"/)
-  assert.ok(page.includes("'/web/peartube_web.wasm' + ASSET_VER"), 'page appends content-hashed ASSET_VER to WASM URL')
-  assert.ok(page.includes('webglcontextlost'), 'page handles WebGL context loss on software video canvas')
+  assert.ok(
+    page.includes("'/web/peartube_web.wasm' + ASSET_VER"),
+    'page appends content-hashed ASSET_VER to WASM URL'
+  )
+  assert.ok(
+    page.includes('webglcontextlost'),
+    'page handles WebGL context loss on software video canvas'
+  )
 })

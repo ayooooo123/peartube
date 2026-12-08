@@ -1037,7 +1037,8 @@ export function createApi(state) {
       const encHeader = String(req.headers['accept-encoding'] || '')
       const isWasm = name.endsWith('.wasm')
       const brAsset = isWasm && encHeader.includes('br') ? readWebAsset(name + '.br') : null
-      const gzAsset = !brAsset && isWasm && encHeader.includes('gzip') ? readWebAsset(name + '.gz') : null
+      const gzAsset =
+        !brAsset && isWasm && encHeader.includes('gzip') ? readWebAsset(name + '.gz') : null
       const asset = brAsset || gzAsset || readWebAsset(name)
       if (!asset) {
         res.writeHead(404, CORS)

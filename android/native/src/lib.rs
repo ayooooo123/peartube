@@ -27,6 +27,9 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
+#[cfg(feature = "engine-rust-static")]
+mod engine_jni;
+
 /// The player's allocator. The software decoders allocate and free a lot each
 /// frame: on a Pixel 5a, 720p XviD took 23 ms a frame with Android's own
 /// allocator and 11 ms with mimalloc.

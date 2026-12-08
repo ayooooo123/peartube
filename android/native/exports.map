@@ -1,0 +1,7 @@
+{
+    global:
+        Java_com_peartube_*;
+        JNI_OnLoad;
+    local:
+        *;
+};

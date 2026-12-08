@@ -213,7 +213,7 @@ test('protocol accepts yt:<20hex> and m4a while Soulseek parseRelease rejects yt
   assert.ok(ID.test('yt:0123456789abcdef0123:s01e01'), 'protocol ID must accept yt:<20hex>:sNNeMM')
   assert.ok(MEDIA_FILE.test('01 - Track.m4a'), 'MEDIA_FILE must accept .m4a audio files')
   const slsk = read('src/providers/soulseek.js')
-  const m = /function parseRelease \(raw\) \{[\s\S]*?\n\}/.exec(slsk)
+  const m = /function parseRelease\s*\(raw\) \{[\s\S]*?\n\}/.exec(slsk)
   assert.ok(m, 'src/providers/soulseek.js must define parseRelease')
   const parseRelease = new Function(`${m[0]}\nreturn parseRelease`)()
   assert.equal(

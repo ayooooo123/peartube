@@ -500,7 +500,7 @@ fun HomeScreen(
 
         // Band 1.5: Instant 1-tap Music Launchpad (Search Music, Resume, Shuffle Liked, Saved on Device)
         val curTrack = musicState.currentTrack
-        val showPausedForVideoBanner = showMusic && curTrack != null && musicState.pausedForVideo
+        val pausedForVideoTrack = if (showMusic && musicState.pausedForVideo) curTrack else null
         if (showMusic) {
             item(key = "home-fast-music-launch") {
                 MusicFastLaunchStrip(
@@ -509,7 +509,7 @@ fun HomeScreen(
                     savedTrackCount = savedTrackCount,
                     recentSongs = recentSongs,
                     showSearchBar = scope == HomeScope.Music,
-                    hideResumeChip = showPausedForVideoBanner,
+                    hideResumeChip = pausedForVideoTrack != null,
                     onSearchMusic = { model.openMusicSearch() },
                     onResumeMusic = { model.music.play() },
                     onShuffleLiked = { model.shuffleLikedMusic() },
@@ -530,16 +530,15 @@ fun HomeScreen(
 
         // Band 2: Show Kopuz-inspired Resume Music banner when music was paused for a video
         // (avoids duplicating the active track already displayed in the floating MiniPlayerDock).
-        if (showPausedForVideoBanner) {
-            val pausedTrack = curTrack!!
+        if (pausedForVideoTrack != null) {
             item(key = "home-resume-music") {
-                val trackId = canonicalSongId(pausedTrack.title, pausedTrack.artist, pausedTrack.key, pausedTrack.externalVideoId)
+                val trackId = canonicalSongId(pausedForVideoTrack.title, pausedForVideoTrack.artist, pausedForVideoTrack.key, pausedForVideoTrack.externalVideoId)
                 ResumeMusicCard(
                     state = musicState,
                     liked = trackId in likedIds,
                     onOpenPlayer = onOpenMusicPlayer,
                     onTogglePlay = { model.music.togglePlayPause() },
-                    onToggleLike = { model.toggleLikeTrack(pausedTrack) },
+                    onToggleLike = { model.toggleLikeTrack(pausedForVideoTrack) },
                     modifier = Modifier.padding(horizontal = 20.dp),
                 )
             }

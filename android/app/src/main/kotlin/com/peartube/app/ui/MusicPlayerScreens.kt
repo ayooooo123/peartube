@@ -1656,7 +1656,7 @@ fun MusicPlayerFullScreen(
                                 val sub = listOfNotNull(
                                     item.artist.takeIf { it.isNotBlank() },
                                     item.album.takeIf { it.isNotBlank() },
-                                    if (isCurrent && durationMs > 0L) clock(durationMs)
+                                    if (isCurrent) durationMs.takeIf { it > 0L }?.let { clock(it) }
                                     else item.entry.size.takeIf { it > 0L }?.let { formatBytes(it) },
                                 ).joinToString(" · ")
                                 if (sub.isNotEmpty()) {

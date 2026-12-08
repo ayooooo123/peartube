@@ -1457,6 +1457,7 @@ private fun RelatedVideoRow(
                 source = item.source,
                 audioOnly = item.audioOnly,
                 contentDescription = item.title,
+                webpageUrl = item.url,
                 modifier = Modifier.fillMaxSize(),
             )
             item.durationSec?.let { dur ->
@@ -1559,6 +1560,7 @@ private fun ChannelVideoCard(
                 source = item.source,
                 audioOnly = item.audioOnly,
                 contentDescription = item.title,
+                webpageUrl = item.url,
                 modifier = Modifier.fillMaxSize(),
             )
             formatResolutionTag(item.height)?.let { resTag ->

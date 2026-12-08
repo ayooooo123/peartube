@@ -113,6 +113,7 @@ import com.peartube.app.imdbBackdropUrl
 import com.peartube.app.imdbHeroBackdropUrl
 import com.peartube.app.imdbLogoUrl
 import com.peartube.app.imdbPosterUrl
+import com.peartube.app.resolveCinemaHeroImageCandidates
 import com.peartube.app.indexLetter
 import com.peartube.app.isSaved
 import com.peartube.app.nextEpisodeForSeries
@@ -1223,14 +1224,14 @@ internal fun WatchDiscoverCinemaRail(
                         .clickable { onSelect(item) },
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    ExternalArtwork(
+                    CatalogPosterImage(
                         url = item.posterUrl,
                         title = item.title,
+                        imdbId = item.imdbId,
                         cornerRadius = 10.dp,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .aspectRatio(2f / 3f)
-                            .opticalFrame(RoundedCornerShape(10.dp)),
+                            .aspectRatio(2f / 3f),
                     )
                     Text(
                         text = item.title,
@@ -1317,15 +1318,24 @@ private fun WatchEditorialHeroBanner(
     item: CinemaDiscoverItem,
     onOpen: () -> Unit,
 ) {
-    val backdropUrl = remember(item.imdbId, item.backdropUrl, item.posterUrl) {
-        item.backdropUrl.ifBlank { imdbHeroBackdropUrl(item.imdbId) ?: imdbBackdropUrl(item.imdbId) ?: item.posterUrl }
+    val heroCandidates = remember(item.imdbId, item.backdropUrl, item.posterUrl) {
+        resolveCinemaHeroImageCandidates(
+            imdbId = item.imdbId,
+            explicitBackdrop = item.backdropUrl,
+            explicitPoster = item.posterUrl,
+        )
     }
     val logoUrl = remember(item.imdbId) { imdbLogoUrl(item.imdbId) }
     val heroArt by produceState<ImageBitmap?>(
-        initialValue = backdropUrl.takeIf { it.isNotBlank() }?.let { ExternalImageCache.get(it) },
-        key1 = backdropUrl,
+        initialValue = heroCandidates.firstNotNullOfOrNull { ExternalImageCache.get(it) },
+        key1 = heroCandidates,
     ) {
-        value = if (backdropUrl.isNotBlank()) ExternalImageCache.load(backdropUrl) else null
+        var resolved: ImageBitmap? = null
+        for (url in heroCandidates) {
+            resolved = ExternalImageCache.load(url)
+            if (resolved != null) break
+        }
+        value = resolved
     }
     val logoArt by produceState<ImageBitmap?>(
         initialValue = logoUrl?.let { ExternalImageCache.get(it) },

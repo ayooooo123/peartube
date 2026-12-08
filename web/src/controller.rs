@@ -411,19 +411,19 @@ pub(crate) struct PlayerController {
 }
 
 impl PlayerController {
-    pub(crate) fn rules_json(duration_secs: f64) -> serde_json::Value {
+    pub(crate) fn write_rules_json(out: &mut String, duration_secs: f64) {
+        use std::fmt::Write;
         let long = duration_secs >= 120.0;
-        serde_json::json!({
-            // Unpause on the first ~0.55 s GOP + ~0.25 s audio instead of stalling on 30 MiB of 4K pre-roll; background pump still builds the full 16 s / 6 s cushion.
-            "minMsePrimeLeadSec": if long { 0.55 } else { 0.04 },
-            "minSwPrimeFrames": if long { 3 } else { 2 },
-            "minAudioPrimeSec": if long { 0.25 } else { 0.01 },
-            "rebufferVideoSec": if long { 2.2 } else { 0.5 },
-            "rebufferAudioSec": if long { 1.2 } else { 0.2 },
-            "prefetchInFlight": PREFETCH_IN_FLIGHT,
-            "prefetchLookahead": PREFETCH_LOOKAHEAD_BLOCKS,
-            "evictTrailBlocks": 4,
-        })
+        // Unpause on the first ~0.55 s GOP + ~0.25 s audio instead of stalling on 30 MiB of 4K pre-roll; background pump still builds the full 16 s / 6 s cushion.
+        let min_mse = if long { 0.55 } else { 0.04 };
+        let min_sw = if long { 3 } else { 2 };
+        let min_audio = if long { 0.25 } else { 0.01 };
+        let rebuf_v = if long { 2.2 } else { 0.5 };
+        let rebuf_a = if long { 1.2 } else { 0.2 };
+        let _ = write!(
+            out,
+            r#"{{"minMsePrimeLeadSec":{min_mse},"minSwPrimeFrames":{min_sw},"minAudioPrimeSec":{min_audio},"rebufferVideoSec":{rebuf_v},"rebufferAudioSec":{rebuf_a},"prefetchInFlight":{PREFETCH_IN_FLIGHT},"prefetchLookahead":{PREFETCH_LOOKAHEAD_BLOCKS},"evictTrailBlocks":4}}"#
+        );
     }
 
     pub(crate) fn prefetch_plan(

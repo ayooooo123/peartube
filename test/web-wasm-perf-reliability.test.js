@@ -84,10 +84,12 @@ function openWithExt (wasm, ext) {
   return rc
 }
 
-test('two-tier WASM engine: lite size budget, fast warm open, needsFull handoff, and pt_step_fast parity', async () => {
+test('two-tier WASM engine: raw size budget, fast warm open, needsFull handoff, and pt_step_fast parity', async () => {
   const mkv = tinyVp8Mkv()
-  const liteBr = readFileSync(new URL('../web/assets/peartube_web_lite.wasm.br', import.meta.url))
-  assert.ok(liteBr.byteLength < 1_300_000, `lite Brotli exceeds 1.3 MB budget: ${liteBr.byteLength}`)
+  const liteRaw = readFileSync(new URL('../web/assets/peartube_web_lite.wasm', import.meta.url))
+  const fullRaw = readFileSync(new URL('../web/assets/peartube_web.wasm', import.meta.url))
+  assert.ok(liteRaw.byteLength < 2_600_000, `lite raw WASM exceeds 2.6 MB budget: ${liteRaw.byteLength}`)
+  assert.ok(fullRaw.byteLength < 11_000_000, `full raw WASM exceeds 11.0 MB budget: ${fullRaw.byteLength}`)
 
   const lite = await instantiateEngine('peartube_web_lite.wasm', mkv)
   assert.equal(lite.abi.tier, 'lite')

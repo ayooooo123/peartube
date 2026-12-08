@@ -851,7 +851,6 @@ dependencies = [
  "oxideav-mpegts",
  "oxideav-opus",
  "oxideav-pixfmt",
- "serde_json",
  "subs-bitmap",
  "subs-text",
  "talc",

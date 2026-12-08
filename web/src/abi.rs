@@ -283,7 +283,9 @@ pub unsafe extern "C" fn pt_open(ext_ptr: *const u8, ext_len: usize) -> i32 {
         let mut streams: Vec<StreamInfo> = demuxer.streams().iter().take(256).cloned().collect();
         let mut first_video: Option<u32> = None;
         let mut first_audio: Option<u32> = None;
-        let mut tracks_json = Vec::new();
+        let mut tracks_json = String::with_capacity(256);
+        tracks_json.push('[');
+        let mut track_count = 0usize;
         for s in &mut streams {
             let kind = match s.params.media_type {
                 MediaType::Video => {
@@ -304,17 +306,26 @@ pub unsafe extern "C" fn pt_open(ext_ptr: *const u8, ext_len: usize) -> i32 {
                 MediaType::Subtitle => "subtitle",
                 _ => continue,
             };
-            tracks_json.push(json!({
-                "stream": s.index,
-                "kind": kind,
-                "codec": s.params.codec_id.as_str(),
-                "language": s.params.language,
-                "width": s.params.width,
-                "height": s.params.height,
-                "channels": s.params.channels,
-                "sampleRate": s.params.sample_rate,
-            }));
+            if track_count > 0 {
+                tracks_json.push(',');
+            }
+            track_count += 1;
+            use std::fmt::Write;
+            let _ = write!(tracks_json, r#"{{"stream":{},"kind":"{kind}","codec":"#, s.index);
+            push_json_str(&mut tracks_json, s.params.codec_id.as_str());
+            tracks_json.push_str(r#","language":"#);
+            push_json_opt_str(&mut tracks_json, s.params.language.as_deref());
+            tracks_json.push_str(r#","width":"#);
+            push_json_opt_u32(&mut tracks_json, s.params.width);
+            tracks_json.push_str(r#","height":"#);
+            push_json_opt_u32(&mut tracks_json, s.params.height);
+            tracks_json.push_str(r#","channels":"#);
+            push_json_opt_u32(&mut tracks_json, s.params.channels.map(u32::from));
+            tracks_json.push_str(r#","sampleRate":"#);
+            push_json_opt_u32(&mut tracks_json, s.params.sample_rate);
+            tracks_json.push('}');
         }
+        tracks_json.push(']');
 
         let duration_secs = demuxer
             .duration_micros()
@@ -380,45 +391,61 @@ pub unsafe extern "C" fn pt_open(ext_ptr: *const u8, ext_len: usize) -> i32 {
         // infers it from the next start or the duration, the same rule as the native players. Matroska keeps
         // its typed tree off the shared trait, so its flat `chapter:N:start_ms|end_ms|title` keys are the source.
         let typed = demuxer.chapters();
-        let chapters_json: Vec<_> = if !typed.is_empty() {
-            typed
-                .iter()
-                .take(512)
-                .map(|c| {
-                    let start = c.start.seconds();
-                    let end = c.end.seconds();
-                    json!({ "title": c.title, "start": start, "end": (end > start).then_some(end) })
-                })
-                .collect()
+        let mut chapters_json = String::with_capacity(64);
+        chapters_json.push('[');
+        let mut chap_count = 0usize;
+        let mut push_chapter = |title: Option<&str>, start: f64, end: Option<f64>| {
+            if chap_count > 0 {
+                chapters_json.push(',');
+            }
+            chap_count += 1;
+            chapters_json.push_str(r#"{"title":"#);
+            push_json_opt_str(&mut chapters_json, title);
+            chapters_json.push_str(r#","start":"#);
+            push_json_f64(&mut chapters_json, start);
+            chapters_json.push_str(r#","end":"#);
+            match end {
+                Some(e) => push_json_f64(&mut chapters_json, e),
+                None => chapters_json.push_str("null"),
+            }
+            chapters_json.push('}');
+        };
+        if !typed.is_empty() {
+            for c in typed.iter().take(512) {
+                let start = c.start.seconds();
+                let end = c.end.seconds();
+                push_chapter(c.title.as_deref(), start, (end > start).then_some(end));
+            }
         } else {
-            let mut flat: std::collections::BTreeMap<u32, (Option<f64>, Option<f64>, Option<&str>)> =
-                std::collections::BTreeMap::new();
+            let mut flat: Vec<(u32, Option<f64>, Option<f64>, Option<&str>)> = Vec::new();
             for (key, value) in demuxer.metadata() {
                 let Some(rest) = key.strip_prefix("chapter:") else { continue };
                 let Some((idx, field)) = rest.split_once(':') else { continue };
                 let Ok(idx) = idx.parse::<u32>() else { continue };
-                if flat.len() >= 512 && !flat.contains_key(&idx) {
-                    continue;
-                }
-                let slot = flat.entry(idx).or_default();
+                let slot = if let Some(pos) = flat.iter().position(|e| e.0 == idx) {
+                    &mut flat[pos]
+                } else {
+                    if flat.len() >= 512 {
+                        continue;
+                    }
+                    flat.push((idx, None, None, None));
+                    let last = flat.len() - 1;
+                    &mut flat[last]
+                };
                 match field {
-                    "start_ms" => slot.0 = value.parse::<f64>().ok().map(|ms| ms / 1000.0),
-                    "end_ms" => slot.1 = value.parse::<f64>().ok().map(|ms| ms / 1000.0),
-                    "title" => slot.2 = Some(value.as_str()),
+                    "start_ms" => slot.1 = value.parse::<f64>().ok().map(|ms| ms / 1000.0),
+                    "end_ms" => slot.2 = value.parse::<f64>().ok().map(|ms| ms / 1000.0),
+                    "title" => slot.3 = Some(value.as_str()),
                     _ => {}
                 }
             }
-            flat.into_values()
-                .filter_map(|(start, end, title)| {
-                    let start = start?;
-                    Some(json!({
-                        "title": title.unwrap_or(""),
-                        "start": start,
-                        "end": end.filter(|e| *e > start),
-                    }))
-                })
-                .collect()
-        };
+            flat.sort_unstable_by_key(|e| e.0);
+            for (_, start, end, title) in flat {
+                let Some(start) = start else { continue };
+                push_chapter(Some(title.unwrap_or("")), start, end.filter(|e| *e > start));
+            }
+        }
+        chapters_json.push(']');
         let needs_full = if cfg!(feature = "full") {
             false
         } else {
@@ -428,24 +455,41 @@ pub unsafe extern "C" fn pt_open(ext_ptr: *const u8, ext_len: usize) -> i32 {
                 .is_some_and(|s| !can_decode(&s.params));
             video_needs_full || audio_needs_full
         };
-        let manifest = json!({
-            "tier": ENGINE_TIER,
-            "needsFull": needs_full,
-            "container": container,
-            "duration": duration_secs,
-            "width": mse_cfg.as_ref().map_or(width, |c| c.width),
-            "height": mse_cfg.as_ref().map_or(height, |c| c.height),
-            "mseType": mse_cfg.as_ref().map(MseVideoConfig::mime_type),
-            "webCodecs": webcodecs_hint,
-            "videoColor": video_color.map(ResolvedVideoColor::to_manifest_json),
-            "rules": controller::PlayerController::rules_json(duration_secs),
-            "tracks": tracks_json,
-            "chapters": chapters_json,
-            "defaultVideo": first_video,
-            "defaultAudio": first_audio,
-            "defaultSubtitle": serde_json::Value::Null,
-        });
-        st.json_buf = manifest.to_string().into_bytes();
+        let mut manifest = String::with_capacity(512 + tracks_json.len() + chapters_json.len());
+        {
+            use std::fmt::Write;
+            let out_w = mse_cfg.as_ref().map_or(width, |c| c.width);
+            let out_h = mse_cfg.as_ref().map_or(height, |c| c.height);
+            let _ = write!(manifest, r#"{{"tier":"{ENGINE_TIER}","needsFull":{needs_full},"container":"#);
+            push_json_str(&mut manifest, &container);
+            manifest.push_str(r#","duration":"#);
+            push_json_f64(&mut manifest, duration_secs);
+            let _ = write!(manifest, r#","width":{out_w},"height":{out_h},"mseType":"#);
+            let mse_mime = mse_cfg.as_ref().map(MseVideoConfig::mime_type);
+            push_json_opt_str(&mut manifest, mse_mime.as_deref());
+            manifest.push_str(r#","webCodecs":"#);
+            match webcodecs_hint.as_deref() {
+                Some(h) => manifest.push_str(h),
+                None => manifest.push_str("null"),
+            }
+            manifest.push_str(r#","videoColor":"#);
+            match video_color {
+                Some(vc) => vc.write_manifest_json(&mut manifest),
+                None => manifest.push_str("null"),
+            }
+            manifest.push_str(r#","rules":"#);
+            controller::PlayerController::write_rules_json(&mut manifest, duration_secs);
+            manifest.push_str(r#","tracks":"#);
+            manifest.push_str(&tracks_json);
+            manifest.push_str(r#","chapters":"#);
+            manifest.push_str(&chapters_json);
+            manifest.push_str(r#","defaultVideo":"#);
+            push_json_opt_u32(&mut manifest, first_video);
+            manifest.push_str(r#","defaultAudio":"#);
+            push_json_opt_u32(&mut manifest, first_audio);
+            manifest.push_str(r#","defaultSubtitle":null}"#);
+        }
+        st.json_buf = manifest.into_bytes();
         st.session = Some(WebSession {
             container,
             streaming_io,

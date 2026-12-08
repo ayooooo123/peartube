@@ -35,7 +35,6 @@ lite = [
 ]
 
 [dependencies]
-serde_json = "1"
 talc = { version = "4.4", default-features = false, features = ["lock_api"] }
 oxideav-core = { version = "*", features = ["decode-only"] }
 oxideav-pixfmt = { version = "*", features = ["decode-only"], optional = true }
@@ -101,6 +100,30 @@ opt-level = 3
 opt-level = "s"
 [profile.release.package.oxideav-vp9]
 opt-level = "s"
+
+# Dedicated minsize profile for `peartube_web_lite.wasm`: every crate compiled at opt-level = "z"
+# so the instant-start GPU/audio tier pays zero raw-size overhead from full's software video O3 tuning.
+[profile.release-lite]
+inherits = "release"
+opt-level = "z"
+[profile.release-lite.package."*"]
+opt-level = "z"
+[profile.release-lite.package.oxideav-core]
+opt-level = "z"
+[profile.release-lite.package.talc]
+opt-level = "z"
+[profile.release-lite.package.oxideav-h264]
+opt-level = "z"
+[profile.release-lite.package.oxideav-h265]
+opt-level = "z"
+[profile.release-lite.package.codec-mlp]
+opt-level = "z"
+[profile.release-lite.package.oxideav-aac]
+opt-level = "z"
+[profile.release-lite.package.oxideav-ac3]
+opt-level = "z"
+[profile.release-lite.package.oxideav-mp3]
+opt-level = "z"
 
 # BEGIN pin-oxideav
 [patch.crates-io]

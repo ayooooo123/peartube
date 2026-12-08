@@ -14,6 +14,39 @@ elif [ -x "$HOME/.local/bin/wasm-opt" ]; then
   WASM_OPT="$HOME/.local/bin/wasm-opt"
 fi
 
+# When rust-src is installed, rebuild core/alloc/std with panic_immediate_abort + LTO.
+# This strips panic formatting/tables/strings out of both raw code and data sections,
+# cutting megabytes of uncompressed WASM and turning bounds checks into 1-byte `unreachable`.
+SYSROOT="$(rustc --print sysroot 2>/dev/null || true)"
+USE_BUILD_STD=0
+if [ -n "$SYSROOT" ] && [ -d "$SYSROOT/lib/rustlib/src/rust/library" ]; then
+  USE_BUILD_STD=1
+fi
+
+run_cargo_wasm() {
+  PROFILE="$1"
+  shift
+  if [ "$USE_BUILD_STD" = "1" ]; then
+    (cd "$ROOT/web" && RUSTC_BOOTSTRAP=1 cargo build \
+      --config "$ROOT/web/.cargo/config.toml" \
+      --config "$REMAP" \
+      --config "profile.${PROFILE}.panic=\"immediate-abort\"" \
+      -Z unstable-options \
+      -Z panic-immediate-abort \
+      -Z build-std=std,panic_abort \
+      --target wasm32-unknown-unknown \
+      --profile "$PROFILE" \
+      "$@")
+  else
+    (cd "$ROOT/web" && cargo build \
+      --config "$ROOT/web/.cargo/config.toml" \
+      --config "$REMAP" \
+      --target wasm32-unknown-unknown \
+      --profile "$PROFILE" \
+      "$@")
+  fi
+}
+
 compress_asset() {
   SRC="$1"
   gzip -9 -c "$SRC" > "${SRC}.gz"
@@ -28,8 +61,11 @@ optimize_wasm() {
   IN="$1"
   OUT="$2"
   LEVEL="$3"
+  EXTRA="${4:-}"
   if [ -n "$WASM_OPT" ]; then
-    "$WASM_OPT" "$LEVEL" \
+    # shellcheck disable=SC2086
+    "$WASM_OPT" "$LEVEL" $EXTRA \
+      --merge-similar-functions \
       --enable-simd \
       --enable-bulk-memory \
       --enable-nontrapping-float-to-int \
@@ -44,14 +80,13 @@ optimize_wasm() {
 }
 
 # 1. Instant-start lite tier (primary containers/audio/subtitles, no software video decoders).
-(cd "$ROOT/web" && cargo build --config "$ROOT/web/.cargo/config.toml" --config "$REMAP" --target wasm32-unknown-unknown --release --no-default-features --features lite)
-optimize_wasm "$ROOT/web/target/wasm32-unknown-unknown/release/peartube_web.wasm" "$ROOT/web/assets/peartube_web_lite.wasm" "-Oz"
+run_cargo_wasm release-lite --no-default-features --features lite
+optimize_wasm "$ROOT/web/target/wasm32-unknown-unknown/release-lite/peartube_web.wasm" "$ROOT/web/assets/peartube_web_lite.wasm" "-Oz" "--converge"
 compress_asset "$ROOT/web/assets/peartube_web_lite.wasm"
 
 # 2. Full engine (all 70+ peartube-media containers & software video/audio/subtitle decoders).
-# Use -O3 here so hot software video decoders (compiled at opt-level=3) keep full speed while
-# cold crates remain LLVM minsize (`"z"`).
-(cd "$ROOT/web" && cargo build --config "$ROOT/web/.cargo/config.toml" --config "$REMAP" --target wasm32-unknown-unknown --release)
+# Keep hot software video decoders at O3 while cold crates + std stay LLVM minsize (`"z"`).
+run_cargo_wasm release
 optimize_wasm "$ROOT/web/target/wasm32-unknown-unknown/release/peartube_web.wasm" "$ROOT/web/assets/peartube_web.wasm" "-O3"
 compress_asset "$ROOT/web/assets/peartube_web.wasm"
 

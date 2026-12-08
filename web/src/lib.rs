@@ -29,7 +29,53 @@ use oxideav_core::{
 };
 #[cfg(feature = "full")]
 use oxideav_pixfmt::{ColorSpace, ConvertOptions, FrameInfo};
-use serde_json::json;
+
+pub(crate) fn push_json_str(out: &mut String, s: &str) {
+    use std::fmt::Write;
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\x08' => out.push_str("\\b"),
+            '\x0c' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+pub(crate) fn push_json_f64(out: &mut String, v: f64) {
+    use std::fmt::Write;
+    if v.is_finite() {
+        let _ = write!(out, "{v}");
+    } else {
+        out.push_str("null");
+    }
+}
+
+pub(crate) fn push_json_opt_u32(out: &mut String, v: Option<u32>) {
+    use std::fmt::Write;
+    match v {
+        Some(n) => {
+            let _ = write!(out, "{n}");
+        }
+        None => out.push_str("null"),
+    }
+}
+
+pub(crate) fn push_json_opt_str(out: &mut String, v: Option<&str>) {
+    match v {
+        Some(s) => push_json_str(out, s),
+        None => out.push_str("null"),
+    }
+}
 
 pub const MAX_HIDDEN_GOPS: usize = 12;
 pub const MAX_GOP_PKTS: usize = 320;
@@ -889,7 +935,8 @@ pub(crate) struct ResolvedVideoColor {
 }
 
 impl ResolvedVideoColor {
-    pub(crate) fn to_manifest_json(self) -> serde_json::Value {
+    pub(crate) fn write_manifest_json(self, out: &mut String) {
+        use std::fmt::Write;
         let primaries = match self.primaries {
             ColorPrimaries::BT2020 => "bt2020",
             ColorPrimaries::SMPTE_EG432 => "smpte432",
@@ -901,15 +948,14 @@ impl ResolvedVideoColor {
             }
             _ => "other",
         };
-        json!({
-            "matrix": self.matrix_id,
-            "fullRange": self.full_range,
-            "primaries": primaries,
-            "wideGamut": self.wide_gamut,
-        })
+        let _ = write!(
+            out,
+            r#"{{"matrix":{},"fullRange":{},"primaries":"{primaries}","wideGamut":{}}}"#,
+            self.matrix_id, self.full_range, self.wide_gamut
+        );
     }
 
-    pub(crate) fn to_webcodecs_color_space(self) -> Option<serde_json::Value> {
+    pub(crate) fn to_webcodecs_color_space(self) -> Option<String> {
         let primaries = if self.primaries.is_unspecified() {
             None
         } else {
@@ -950,20 +996,36 @@ impl ResolvedVideoColor {
         if primaries.is_none() && transfer.is_none() && matrix.is_none() && !self.explicit_range {
             return None;
         }
-        let mut obj = serde_json::Map::new();
+        let mut s = String::with_capacity(96);
+        s.push('{');
+        let mut sep = false;
         if let Some(p) = primaries {
-            obj.insert("primaries".into(), json!(p));
+            s.push_str(r#""primaries":""#);
+            s.push_str(p);
+            s.push('"');
+            sep = true;
         }
         if let Some(t) = transfer {
-            obj.insert("transfer".into(), json!(t));
+            if sep { s.push(','); }
+            s.push_str(r#""transfer":""#);
+            s.push_str(t);
+            s.push('"');
+            sep = true;
         }
         if let Some(m) = matrix {
-            obj.insert("matrix".into(), json!(m));
+            if sep { s.push(','); }
+            s.push_str(r#""matrix":""#);
+            s.push_str(m);
+            s.push('"');
+            sep = true;
         }
         if self.explicit_range {
-            obj.insert("fullRange".into(), json!(self.full_range));
+            if sep { s.push(','); }
+            s.push_str(r#""fullRange":"#);
+            s.push_str(if self.full_range { "true" } else { "false" });
         }
-        Some(serde_json::Value::Object(obj))
+        s.push('}');
+        Some(s)
     }
 
     #[cfg(feature = "full")]
@@ -3134,13 +3196,21 @@ thread_local! {
 }
 
 fn set_json_error(st: &mut WasmState, msg: &str) -> i32 {
-    st.json_buf = json!({ "error": msg }).to_string().into_bytes();
+    let mut s = String::with_capacity(msg.len() + 16);
+    s.push_str(r#"{"error":"#);
+    push_json_str(&mut s, msg);
+    s.push('}');
+    st.json_buf = s.into_bytes();
     -1
 }
 
 #[cfg(not(feature = "full"))]
 fn set_needs_full_error(st: &mut WasmState, msg: &str) -> i32 {
-    st.json_buf = json!({ "error": msg, "needsFull": true }).to_string().into_bytes();
+    let mut s = String::with_capacity(msg.len() + 36);
+    s.push_str(r#"{"error":"#);
+    push_json_str(&mut s, msg);
+    s.push_str(r#","needsFull":true}"#);
+    st.json_buf = s.into_bytes();
     abi::STEP_NEEDS_FULL
 }
 
@@ -3170,7 +3240,8 @@ fn build_webcodecs_hint(
     vs: &StreamInfo,
     mse_cfg: Option<&MseVideoConfig>,
     color: ResolvedVideoColor,
-) -> Option<serde_json::Value> {
+) -> Option<String> {
+    use std::fmt::Write;
     let w = vs.params.width.unwrap_or(0);
     let h = vs.params.height.unwrap_or(0);
     if w == 0 || h == 0 {
@@ -3178,11 +3249,14 @@ fn build_webcodecs_hint(
     }
     let color_space = color.to_webcodecs_color_space();
     if vs.params.codec_id.as_str() == "vp8" {
-        let mut hint = json!({ "codec": "vp8", "width": w, "height": h, "raw": true });
+        let mut s = String::with_capacity(96);
+        let _ = write!(s, r#"{{"codec":"vp8","width":{w},"height":{h},"raw":true"#);
         if let Some(cs) = color_space {
-            hint["colorSpace"] = cs;
+            s.push_str(r#","colorSpace":"#);
+            s.push_str(&cs);
         }
-        return Some(hint);
+        s.push('}');
+        return Some(s);
     }
     let cfg = mse_cfg?;
     let desc_bytes: &[u8] = match cfg.kind {
@@ -3190,21 +3264,20 @@ fn build_webcodecs_hint(
         VideoCodecKind::Vp9 => &[],
         _ => return None,
     };
-    let mut hex = String::with_capacity(desc_bytes.len() * 2);
+    let mut s = String::with_capacity(128 + desc_bytes.len() * 2);
+    s.push_str(r#"{"codec":"#);
+    push_json_str(&mut s, &cfg.codec_string);
+    let _ = write!(s, r#","width":{},"height":{},"descriptionHex":""#, cfg.width, cfg.height);
     for &b in desc_bytes {
-        use std::fmt::Write;
-        let _ = write!(&mut hex, "{b:02x}");
+        let _ = write!(s, "{b:02x}");
     }
-    let mut hint = json!({
-        "codec": cfg.codec_string,
-        "width": cfg.width,
-        "height": cfg.height,
-        "descriptionHex": hex,
-    });
+    s.push('"');
     if let Some(cs) = color_space {
-        hint["colorSpace"] = cs;
+        s.push_str(r#","colorSpace":"#);
+        s.push_str(&cs);
     }
-    Some(hint)
+    s.push('}');
+    Some(s)
 }
 
 impl WebSession {
@@ -4153,13 +4226,8 @@ mod tests {
             None,
         );
         assert_eq!(
-            bt709.to_webcodecs_color_space(),
-            Some(json!({
-                "primaries": "bt709",
-                "transfer": "bt709",
-                "matrix": "bt709",
-                "fullRange": false,
-            }))
+            bt709.to_webcodecs_color_space().as_deref(),
+            Some(r#"{"primaries":"bt709","transfer":"bt709","matrix":"bt709","fullRange":false}"#)
         );
 
         let p3 = resolve_video_color(
@@ -4175,13 +4243,8 @@ mod tests {
         );
         assert!(p3.wide_gamut);
         assert_eq!(
-            p3.to_webcodecs_color_space(),
-            Some(json!({
-                "primaries": "smpte432",
-                "transfer": "pq",
-                "matrix": "bt2020-ncl",
-                "fullRange": false,
-            }))
+            p3.to_webcodecs_color_space().as_deref(),
+            Some(r#"{"primaries":"smpte432","transfer":"pq","matrix":"bt2020-ncl","fullRange":false}"#)
         );
 
         // Non-representable standards must return None so WebCodecs keeps in-band bitstream VUI.
@@ -4227,7 +4290,9 @@ mod tests {
             None,
         );
         assert!(!dci_p3.wide_gamut);
-        assert_eq!(dci_p3.to_manifest_json()["primaries"], "other");
+        let mut dci_manifest = String::new();
+        dci_p3.write_manifest_json(&mut dci_manifest);
+        assert!(dci_manifest.contains(r#""primaries":"other""#));
         // Untagged streams must not invent nclx tags, and partially tagged streams keep H.273 2 (Unspecified).
         let untagged = resolve_video_color(
             &make_params(

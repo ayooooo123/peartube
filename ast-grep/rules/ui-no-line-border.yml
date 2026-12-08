@@ -1,17 +1,18 @@
 id: ui-no-line-border
 language: javascript
-severity: warning
-message: "Do not draw a border or outline with var(--line), var(--hairline) or rgba(255,255,255,...)."
+severity: error
+message: "Do not draw a border, outline or 1px ring with var(--line), var(--hairline), var(--on-media-line) or translucent white."
 note: |
   Cards and panels separate by tone (dark) or tone plus var(--elevation-card) (light), not by a 1px line
   (design/ui-contract.json "borders"). Kept edges use their own variable: --field-edge (text inputs),
   --art-edge (artwork), --divider (dense lists), --float-edge (floating surfaces with no scrim),
   --over-video-edge (controls over video), or a state color (--brand, --ring, --ok, --warn, --bad).
-  The rule matches the whole CSS fragment, so it reports one hit per fragment; run
-  rg -n "(border|outline)[a-z-]*:[^;]*(var\(--(line|hairline)\)|rgba\(255,255,255,)" src/ui.js to list each site.
-  Warning until the web cleanup pull request switches it to error.
+  The rule also matches a "0 0 0 1px" box-shadow ring in those colors, and white in rgb()/rgba() with
+  comma or space syntax. It matches the whole CSS fragment, so it reports one hit per fragment; run
+  rg -n "((border|outline)[a-z-]*:[^;]*|0 0 0 1px )(var\(--(line|hairline|on-media-line)\)|rgba?\(255[ ,]+255[ ,]+255)" src/ui.js
+  to list each site.
 files:
   - src/ui.js
 rule:
   kind: string_fragment
-  regex: '(?:^|[^\w-])(?:border|outline)[\w-]*\s*:[^;}]*(?:var\(--(?:line|hairline)\)|rgba\(\s*255\s*,\s*255\s*,\s*255\s*,)'
+  regex: '(?:^|[^\w-])(?:(?:border|outline)[\w-]*\s*:[^;}]*(?:var\(--(?:line|hairline|on-media-line)\)|rgba?\(\s*255[\s,]+255[\s,]+255\s*[,/])|box-shadow\s*:[^;}]*0\s+0\s+0\s+1px\s+(?:var\(--(?:line|hairline|on-media-line)\)|rgba?\(\s*255[\s,]+255[\s,]+255\s*[,/]))'

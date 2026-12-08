@@ -6,6 +6,14 @@ valid:
     export const page = `.row-item { border-bottom: 1px solid var(--divider); } dialog.menu { border: 1px solid var(--float-edge); }`
   - |
     export const page = `:root { --line:#222634; --float-edge:rgba(255,255,255,.12); --border-soft: var(--line); } .sep { background: var(--line); }`
+  - |
+    export const page = `#playerModal .btn { border-color: var(--over-video-edge); } .p-cs-fold { border: 1px dashed var(--over-video-edge); }`
+  - |
+    export const page = `:root { --frame-optical: inset 0 0 0 1px var(--art-edge); } .keep-face { box-shadow: 0 0 0 1px var(--art-edge); }`
+  - |
+    export const page = `.keep-face:hover { box-shadow: 0 22px 44px rgba(0,0,0,.45), 0 0 0 1px color-mix(in srgb, var(--ring) 40%, transparent); }`
+  - |
+    export const page = `.p-cs-len { background: var(--on-media-line); } .hero .btn { background: rgb(255 255 255 / .22); }`
 invalid:
   - |
     export const page = `.card { border: 1px solid var(--line); border-radius: var(--r-card); }`
@@ -15,3 +23,13 @@ invalid:
     export const page = `.btn:hover { border-color: rgba(255,255,255,.22); }`
   - |
     export const page = `.p2p-panel { padding: 8px; border-top: 1px solid rgba(255, 255, 255, 0.08); }`
+  - |
+    export const page = `.hero .btn { border-color: rgb(255 255 255 / .28); }`
+  - |
+    export const page = `.p-ch-tag { border: 1px solid var(--on-media-line); }`
+  - |
+    export const page = `.keep-face { box-shadow: 0 0 0 1px var(--line); }`
+  - |
+    export const page = `.sleeve::after { box-shadow: inset 0 0 0 1px rgb(255 255 255 / .12); }`
+  - |
+    export const page = `.poster.gen { background: #222; box-shadow: inset 0 0 0 1px rgba(255,255,255,.08); }`

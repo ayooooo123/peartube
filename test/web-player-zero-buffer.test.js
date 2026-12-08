@@ -9,7 +9,7 @@ const LITE_WASM = readFileSync(new URL('../web/assets/peartube_web_lite.wasm', i
 const FULL_WASM = readFileSync(new URL('../web/assets/peartube_web.wasm', import.meta.url))
 const BLOCK = 2 * 1024 * 1024
 
-async function loadRealWasm (bytes) {
+async function loadRealWasm(bytes) {
   let len = 0
   const { instance } = await WebAssembly.instantiate(bytes, {
     env: {
@@ -19,18 +19,20 @@ async function loadRealWasm (bytes) {
   })
   return {
     wasm: instance.exports,
-    setLen (n) { len = n }
+    setLen(n) {
+      len = n
+    }
   }
 }
 
-function getMainScript () {
-  const scripts = [...page.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi)].map(m => m[1])
-  const main = scripts.find(s => s.includes('function openPlayer ('))
+function getMainScript() {
+  const scripts = [...page.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi)].map((m) => m[1])
+  const main = scripts.find((s) => s.includes('function openPlayer ('))
   assert.ok(main, 'main player script found')
   return main
 }
 
-function sliceBetween (src, startMarker, endMarker) {
+function sliceBetween(src, startMarker, endMarker) {
   const s = src.indexOf(startMarker)
   assert.ok(s >= 0, `found start marker: ${startMarker}`)
   const e = src.indexOf(endMarker, s)
@@ -39,15 +41,46 @@ function sliceBetween (src, startMarker, endMarker) {
 }
 
 test('WASM StreamCache supports progressive chunk streaming, non-stalling yield, and tail/inflight pinning in both tiers', async () => {
-  for (const [label, bytes] of [['lite', LITE_WASM], ['full', FULL_WASM]]) {
+  for (const [label, bytes] of [
+    ['lite', LITE_WASM],
+    ['full', FULL_WASM]
+  ]) {
     const { wasm } = await loadRealWasm(bytes)
-    assert.equal(typeof wasm.pt_cache_alloc_chunk, 'function', `${label} exports pt_cache_alloc_chunk`)
-    assert.equal(typeof wasm.pt_cache_commit_chunk, 'function', `${label} exports pt_cache_commit_chunk`)
-    assert.equal(typeof wasm.pt_cache_block_state, 'function', `${label} exports pt_cache_block_state`)
-    assert.equal(typeof wasm.pt_cache_set_stream_len, 'function', `${label} exports pt_cache_set_stream_len`)
-    assert.equal(typeof wasm.pt_cache_set_inflight, 'function', `${label} exports pt_cache_set_inflight`)
-    assert.equal(typeof wasm.pt_cache_append_partial, 'function', `${label} exports pt_cache_append_partial`)
-    assert.equal(typeof wasm.pt_ctrl_set_audio_queued, 'function', `${label} exports pt_ctrl_set_audio_queued`)
+    assert.equal(
+      typeof wasm.pt_cache_alloc_chunk,
+      'function',
+      `${label} exports pt_cache_alloc_chunk`
+    )
+    assert.equal(
+      typeof wasm.pt_cache_commit_chunk,
+      'function',
+      `${label} exports pt_cache_commit_chunk`
+    )
+    assert.equal(
+      typeof wasm.pt_cache_block_state,
+      'function',
+      `${label} exports pt_cache_block_state`
+    )
+    assert.equal(
+      typeof wasm.pt_cache_set_stream_len,
+      'function',
+      `${label} exports pt_cache_set_stream_len`
+    )
+    assert.equal(
+      typeof wasm.pt_cache_set_inflight,
+      'function',
+      `${label} exports pt_cache_set_inflight`
+    )
+    assert.equal(
+      typeof wasm.pt_cache_append_partial,
+      'function',
+      `${label} exports pt_cache_append_partial`
+    )
+    assert.equal(
+      typeof wasm.pt_ctrl_set_audio_queued,
+      'function',
+      `${label} exports pt_ctrl_set_audio_queued`
+    )
 
     wasm.pt_cache_clear_all()
     const streamLen = BigInt(100 * BLOCK)
@@ -56,14 +89,14 @@ test('WASM StreamCache supports progressive chunk streaming, non-stalling yield,
     // Store tail block 99 (pinned Cues/moov tail block)
     const pTail = wasm.pt_cache_alloc_block(99, 128) >>> 0
     assert.ok(pTail > 0)
-    new Uint8Array(wasm.memory.buffer, pTail, 128).fill(0xEE)
+    new Uint8Array(wasm.memory.buffer, pTail, 128).fill(0xee)
     assert.equal(wasm.pt_cache_commit_block(99, 128), -1)
 
     // Stream block 0 progressively: first 256 KiB readable immediately before complete
     const firstLen = 256 * 1024
     const p0 = wasm.pt_cache_alloc_chunk(0, 0, firstLen) >>> 0
     assert.ok(p0 > 0)
-    new Uint8Array(wasm.memory.buffer, p0, firstLen).fill(0x2A)
+    new Uint8Array(wasm.memory.buffer, p0, firstLen).fill(0x2a)
     assert.equal(wasm.pt_cache_commit_chunk(0, firstLen, 0), -1)
 
     const stPartial = wasm.pt_cache_block_state(0) >>> 0
@@ -73,7 +106,7 @@ test('WASM StreamCache supports progressive chunk streaming, non-stalling yield,
     const dst = wasm.pt_alloc(64) >>> 0
     const got = wasm.pt_cache_read_cached(0n, dst, 64, 1) >>> 0
     assert.equal(got, 64, `${label} reads immediately from partial streaming block`)
-    assert.equal(new Uint8Array(wasm.memory.buffer, dst, 1)[0], 0x2A)
+    assert.equal(new Uint8Array(wasm.memory.buffer, dst, 1)[0], 0x2a)
 
     // With >128 KiB still cached in block 0, should_yield must NOT stall
     const y0 = wasm.pt_cache_should_yield(1, 0, streamLen, 1000) >>> 0
@@ -93,7 +126,11 @@ test('WASM StreamCache supports progressive chunk streaming, non-stalling yield,
     assert.ok(p1 > 0)
     assert.equal(wasm.pt_cache_commit_chunk(0, BLOCK, 1), -1)
     wasm.pt_cache_set_inflight(0, 0)
-    assert.notEqual((wasm.pt_cache_block_state(0) >>> 0) & 0x80000000, 0, `${label} block 0 complete`)
+    assert.notEqual(
+      (wasm.pt_cache_block_state(0) >>> 0) & 0x80000000,
+      0,
+      `${label} block 0 complete`
+    )
 
     wasm.pt_cache_set_inflight(40, 1)
     const p40 = wasm.pt_cache_alloc_block(40, 64) >>> 0
@@ -107,7 +144,11 @@ test('WASM StreamCache supports progressive chunk streaming, non-stalling yield,
       assert.notEqual(ev, 40, `${label} never evicts active in-flight block`)
     }
     assert.notEqual(wasm.pt_cache_block_state(99) >>> 0, 0, `${label} tail block survives eviction`)
-    assert.notEqual(wasm.pt_cache_block_state(40) >>> 0, 0, `${label} in-flight block survives eviction`)
+    assert.notEqual(
+      wasm.pt_cache_block_state(40) >>> 0,
+      0,
+      `${label} in-flight block survives eviction`
+    )
 
     // Verify contiguous append_partial extends partial_data seamlessly
     const a1 = wasm.pt_alloc(64) >>> 0
@@ -136,16 +177,22 @@ test('Worker progressive probeStream returns at 512 KiB, caps burst concurrency 
   const mem = new WebAssembly.Memory({ initial: 128 })
   let heap = 65536
   const jsonBuf = { ptr: 0, len: 0 }
-  const writeJson = obj => {
+  const writeJson = (obj) => {
     const bytes = new TextEncoder().encode(JSON.stringify(obj))
-    const ptr = heap; heap += bytes.length
+    const ptr = heap
+    heap += bytes.length
     new Uint8Array(mem.buffer, ptr, bytes.length).set(bytes)
-    jsonBuf.ptr = ptr; jsonBuf.len = bytes.length
+    jsonBuf.ptr = ptr
+    jsonBuf.len = bytes.length
   }
 
   const fakeWasm = {
     memory: mem,
-    pt_alloc: n => { const p = heap; heap += ((n + 7) & ~7); return p },
+    pt_alloc: (n) => {
+      const p = heap
+      heap += (n + 7) & ~7
+      return p
+    },
     pt_free: () => {},
     pt_abi_json: () => {
       writeJson({
@@ -159,10 +206,22 @@ test('Worker progressive probeStream returns at 512 KiB, caps burst concurrency 
     pt_json_ptr: () => jsonBuf.ptr,
     pt_json_len: () => jsonBuf.len,
     pt_open: () => {
-      writeJson({ tier: 'lite', needsFull: false, container: 'matroska', duration: 3600, mseType: 'video/mp4', tracks: [], defaultVideo: 0, defaultAudio: 1 })
+      writeJson({
+        tier: 'lite',
+        needsFull: false,
+        container: 'matroska',
+        duration: 3600,
+        mseType: 'video/mp4',
+        tracks: [],
+        defaultVideo: 0,
+        defaultAudio: 1
+      })
       return 0
     },
-    pt_configure: () => { configureCalls++; return 0 },
+    pt_configure: () => {
+      configureCalls++
+      return 0
+    },
     pt_seek: () => {
       // Simulate demuxer reading 16 KiB at a mid-block offset (block 100 + 600 KiB)
       if (hostReadAt) hostReadAt(BigInt(100 * BLOCK + 600 * 1024), fakeWasm.pt_alloc(16384), 16384)
@@ -174,10 +233,16 @@ test('Worker progressive probeStream returns at 512 KiB, caps burst concurrency 
     pt_ctrl_buffered_ahead: () => 1,
     pt_ctrl_apply_clock: () => {},
     pt_ctrl_set_audio_queued: () => {},
-    pt_cache_clear_all: () => { blockStates.clear(); inflightSet.clear() },
+    pt_cache_clear_all: () => {
+      blockStates.clear()
+      inflightSet.clear()
+    },
     pt_cache_reset_stream: () => {},
     pt_cache_set_stream_len: () => {},
-    pt_cache_set_inflight: (idx, active) => { if (active) inflightSet.add(idx); else inflightSet.delete(idx) },
+    pt_cache_set_inflight: (idx, active) => {
+      if (active) inflightSet.add(idx)
+      else inflightSet.delete(idx)
+    },
     pt_cache_clear_inflight: () => inflightSet.clear(),
     pt_cache_alloc_chunk: (idx, off, len) => fakeWasm.pt_alloc(len),
     pt_cache_commit_chunk: (idx, validLen, complete) => {
@@ -185,10 +250,13 @@ test('Worker progressive probeStream returns at 512 KiB, caps burst concurrency 
       return -1
     },
     pt_cache_alloc_block: (_idx, len) => fakeWasm.pt_alloc(len),
-    pt_cache_commit_block: (idx, len) => { blockStates.set(idx, 0x80000000 | len); return -1 },
+    pt_cache_commit_block: (idx, len) => {
+      blockStates.set(idx, 0x80000000 | len)
+      return -1
+    },
     pt_cache_set_partial: () => {},
     pt_cache_append_partial: () => {},
-    pt_cache_block_state: idx => blockStates.get(idx) || 0,
+    pt_cache_block_state: (idx) => blockStates.get(idx) || 0,
     pt_cache_take_read_req: () => 0,
     pt_cache_last_posted_block: () => 100
   }
@@ -207,18 +275,23 @@ test('Worker progressive probeStream returns at 512 KiB, caps burst concurrency 
         status: 206,
         headers: new Map([['Content-Range', `bytes 0-${BLOCK - 1}/${totalLen}`]]),
         body: {
-          getReader () {
+          getReader() {
             return {
-              async read () {
-                if (step === 0) { step = 1; return { done: false, value: new Uint8Array(512 * 1024) } }
+              async read() {
+                if (step === 0) {
+                  step = 1
+                  return { done: false, value: new Uint8Array(512 * 1024) }
+                }
                 if (step === 1) {
                   step = 2
-                  await new Promise(resolve => { releaseBlock0Tail = resolve })
+                  await new Promise((resolve) => {
+                    releaseBlock0Tail = resolve
+                  })
                   return { done: false, value: new Uint8Array(BLOCK - 512 * 1024) }
                 }
                 return { done: true, value: undefined }
               },
-              cancel () {}
+              cancel() {}
             }
           }
         }
@@ -232,9 +305,11 @@ test('Worker progressive probeStream returns at 512 KiB, caps burst concurrency 
     }
   }
 
-  function MockXhr () {
+  function MockXhr() {
     this.open = () => {}
-    this.setRequestHeader = (k, v) => { if (k === 'Range') this._range = v }
+    this.setRequestHeader = (k, v) => {
+      if (k === 'Range') this._range = v
+    }
     this.send = () => {
       xhrRanges.push(this._range)
       const [s, e] = this._range.slice(6).split('-').map(Number)
@@ -244,7 +319,7 @@ test('Worker progressive probeStream returns at 512 KiB, caps burst concurrency 
   }
 
   const selfObj = {
-    postMessage: m => posted.push(m),
+    postMessage: (m) => posted.push(m),
     performance: { now: () => Date.now(), timeOrigin: 0 },
     onmessage: null
   }
@@ -284,55 +359,124 @@ test('Worker progressive probeStream returns at 512 KiB, caps burst concurrency 
 
   // 1. Open resolves manifest as soon as first 512 KiB of block 0 lands (tail still paused!)
   try {
-  selfObj.onmessage({ data: { cmd: 'open', seq: 1, streamUrl: 'http://127.0.0.1/blob', wasmUrl: 'http://127.0.0.1/peartube_web.wasm', ext: 'mkv' } })
-  for (let i = 0; i < 40 && !posted.some(m => m.type === 'manifest'); i++) await new Promise(r => setTimeout(r, 15))
-  const mf = posted.find(m => m.type === 'manifest')
-  assert.ok(mf, 'manifest resolved before block 0 tail finished')
-  assert.equal(mf.workerPrefetch, true, 'manifest advertises workerPrefetch: true')
-  assert.equal(typeof releaseBlock0Tail, 'function', 'block 0 tail stream is still open in background')
-  releaseBlock0Tail()
-  await new Promise(r => setTimeout(r, 20))
+    selfObj.onmessage({
+      data: {
+        cmd: 'open',
+        seq: 1,
+        streamUrl: 'http://127.0.0.1/blob',
+        wasmUrl: 'http://127.0.0.1/peartube_web.wasm',
+        ext: 'mkv'
+      }
+    })
+    for (let i = 0; i < 40 && !posted.some((m) => m.type === 'manifest'); i++)
+      await new Promise((r) => setTimeout(r, 15))
+    const mf = posted.find((m) => m.type === 'manifest')
+    assert.ok(mf, 'manifest resolved before block 0 tail finished')
+    assert.equal(mf.workerPrefetch, true, 'manifest advertises workerPrefetch: true')
+    assert.equal(
+      typeof releaseBlock0Tail,
+      'function',
+      'block 0 tail stream is still open in background'
+    )
+    releaseBlock0Tail()
+    await new Promise((r) => setTimeout(r, 20))
 
-  // 2. Verify concurrency ladder: 1 for immediate uncached anchor/next block head-start, 3 once head-start lands or primed on fast link, 4 when building buffer or slow link (never 6!)
-  const cBurst = vm.runInContext('playerPrimed = false; mseBufferedAheadSec = 0; workerDesiredConcurrency(5, 5)', ctx)
-  const cSeekMulti = vm.runInContext('playerPrimed = false; mseBufferedAheadSec = 0; workerDesiredConcurrency(7, 5)', ctx)
-  const cBuildBuf = vm.runInContext('playerPrimed = true; mseBufferedAheadSec = 2.0; ewmaBytesPerSec = 10_000_000; workerDesiredConcurrency(1, 0)', ctx)
-  const cSteadyFast = vm.runInContext('playerPrimed = true; mseBufferedAheadSec = 8.0; ewmaBytesPerSec = 10_000_000; workerDesiredConcurrency(2, 0)', ctx)
-  const cSteadySlow = vm.runInContext('playerPrimed = true; mseBufferedAheadSec = 8.0; ewmaBytesPerSec = 1_500_000; workerDesiredConcurrency(2, 0)', ctx)
-  assert.equal(cBurst, 1, 'burst concurrency strictly 1 for immediate uncached anchor block head-start')
-  assert.equal(cSeekMulti, 3, 'multi-block seek scales to 3 once anchor block has head-start')
-  assert.equal(cBuildBuf, 4, 'buffer-building concurrency ramps to 4 (leaves 2 HTTP/1.1 sockets free)')
-  assert.equal(cSteadyFast, 3, 'steady-state fast-link concurrency is 3 (leaves 3 HTTP/1.1 sockets free)')
-  assert.equal(cSteadySlow, 4, 'steady-state slow-link concurrency caps at 4 (leaves 2 HTTP/1.1 sockets free)')
+    // 2. Verify concurrency ladder: 1 for immediate uncached anchor/next block head-start, 3 once head-start lands or primed on fast link, 4 when building buffer or slow link (never 6!)
+    const cBurst = vm.runInContext(
+      'playerPrimed = false; mseBufferedAheadSec = 0; workerDesiredConcurrency(5, 5)',
+      ctx
+    )
+    const cSeekMulti = vm.runInContext(
+      'playerPrimed = false; mseBufferedAheadSec = 0; workerDesiredConcurrency(7, 5)',
+      ctx
+    )
+    const cBuildBuf = vm.runInContext(
+      'playerPrimed = true; mseBufferedAheadSec = 2.0; ewmaBytesPerSec = 10_000_000; workerDesiredConcurrency(1, 0)',
+      ctx
+    )
+    const cSteadyFast = vm.runInContext(
+      'playerPrimed = true; mseBufferedAheadSec = 8.0; ewmaBytesPerSec = 10_000_000; workerDesiredConcurrency(2, 0)',
+      ctx
+    )
+    const cSteadySlow = vm.runInContext(
+      'playerPrimed = true; mseBufferedAheadSec = 8.0; ewmaBytesPerSec = 1_500_000; workerDesiredConcurrency(2, 0)',
+      ctx
+    )
+    assert.equal(
+      cBurst,
+      1,
+      'burst concurrency strictly 1 for immediate uncached anchor block head-start'
+    )
+    assert.equal(cSeekMulti, 3, 'multi-block seek scales to 3 once anchor block has head-start')
+    assert.equal(
+      cBuildBuf,
+      4,
+      'buffer-building concurrency ramps to 4 (leaves 2 HTTP/1.1 sockets free)'
+    )
+    assert.equal(
+      cSteadyFast,
+      3,
+      'steady-state fast-link concurrency is 3 (leaves 3 HTTP/1.1 sockets free)'
+    )
+    assert.equal(
+      cSteadySlow,
+      4,
+      'steady-state slow-link concurrency caps at 4 (leaves 2 HTTP/1.1 sockets free)'
+    )
 
-  // 3. Start then Seek with unchanged tracks: skips duplicate pt_configure, probes only 256 KiB, and fetches only mid-block tail!
-  selfObj.onmessage({ data: { cmd: 'start', seq: 1, time: 0, videoStream: 0, audioStream: 1, subStream: -1, useMse: true } })
-  await new Promise(r => setTimeout(r, 25))
-  assert.equal(configureCalls, 1, 'start calls pt_configure once')
+    // 3. Start then Seek with unchanged tracks: skips duplicate pt_configure, probes only 256 KiB, and fetches only mid-block tail!
+    selfObj.onmessage({
+      data: {
+        cmd: 'start',
+        seq: 1,
+        time: 0,
+        videoStream: 0,
+        audioStream: 1,
+        subStream: -1,
+        useMse: true
+      }
+    })
+    await new Promise((r) => setTimeout(r, 25))
+    assert.equal(configureCalls, 1, 'start calls pt_configure once')
 
-  fetchCalls.length = 0
-  xhrRanges.length = 0
-  selfObj.onmessage({ data: { cmd: 'seek', seq: 2, time: 561, videoStream: 0, audioStream: 1, subStream: -1, useMse: true } })
-  for (let i = 0; i < 40 && !posted.some(m => m.type === 'flushed' && m.seq === 2); i++) await new Promise(r => setTimeout(r, 15))
-  assert.equal(configureCalls, 1, 'seek with unchanged streams skips redundant pt_configure')
-  assert.equal(xhrRanges.length, 1, 'seek ran 1 compact sync probe')
-  const [s, e] = xhrRanges[0].slice(6).split('-').map(Number)
-  assert.equal(e - s + 1, 512 * 1024, 'seek probe fetches 512 KiB instead of full 2 MiB block')
-  const tailStart = 100 * BLOCK + 600 * 1024 + 512 * 1024
-  const tailEnd = 101 * BLOCK - 1
-  assert.ok(
-    fetchCalls.some(f => f.range === `bytes=${tailStart}-${tailEnd}` && f.priority === 'high'),
-    `mid-block seek streams only remaining block tail (${tailStart}-${tailEnd}), got ${JSON.stringify(fetchCalls)}`
-  )
+    fetchCalls.length = 0
+    xhrRanges.length = 0
+    selfObj.onmessage({
+      data: {
+        cmd: 'seek',
+        seq: 2,
+        time: 561,
+        videoStream: 0,
+        audioStream: 1,
+        subStream: -1,
+        useMse: true
+      }
+    })
+    for (let i = 0; i < 40 && !posted.some((m) => m.type === 'flushed' && m.seq === 2); i++)
+      await new Promise((r) => setTimeout(r, 15))
+    assert.equal(configureCalls, 1, 'seek with unchanged streams skips redundant pt_configure')
+    assert.equal(xhrRanges.length, 1, 'seek ran 1 compact sync probe')
+    const [s, e] = xhrRanges[0].slice(6).split('-').map(Number)
+    assert.equal(e - s + 1, 512 * 1024, 'seek probe fetches 512 KiB instead of full 2 MiB block')
+    const tailStart = 100 * BLOCK + 600 * 1024 + 512 * 1024
+    const tailEnd = 101 * BLOCK - 1
+    assert.ok(
+      fetchCalls.some((f) => f.range === `bytes=${tailStart}-${tailEnd}` && f.priority === 'high'),
+      `mid-block seek streams only remaining block tail (${tailStart}-${tailEnd}), got ${JSON.stringify(fetchCalls)}`
+    )
   } finally {
     selfObj.onmessage({ data: { cmd: 'close' } })
-    await new Promise(r => setTimeout(r, 15))
+    await new Promise((r) => setTimeout(r, 15))
   }
 })
 
 test('UI instant in-buffer seek jumps video+audioRing with zero MediaSource teardown and far seek reuses open SourceBuffer', () => {
   const script = getMainScript()
-  const helperSrc = sliceBetween(script, '  function canInstantInBufferSeek (targetSecs)', '  function resetMediaOutputs (targetSecs)')
+  const helperSrc = sliceBetween(
+    script,
+    '  function canInstantInBufferSeek (targetSecs)',
+    '  function resetMediaOutputs (targetSecs)'
+  )
   const clockReports = []
   const stoppedNodes = []
   const startedNodes = []
@@ -343,8 +487,13 @@ test('UI instant in-buffer seek jumps video+audioRing with zero MediaSource tear
     currentTime: 10,
     paused: false,
     playbackRate: 1,
-    pause () { this.paused = true },
-    play () { this.paused = false; return Promise.resolve() }
+    pause() {
+      this.paused = true
+    },
+    play() {
+      this.paused = false
+      return Promise.resolve()
+    }
   }
   const p = {
     useMse: true,
@@ -369,11 +518,17 @@ test('UI instant in-buffer seek jumps video+audioRing with zero MediaSource tear
     ],
     audioCtx: {
       currentTime: 50,
-      createBufferSource () {
+      createBufferSource() {
         return {
           buffer: null,
-          connect () {},
-          start (when, off) { startedNodes.push({ when: +when.toFixed(3), off: +off.toFixed(3), dur: this.buffer.duration }) }
+          connect() {},
+          start(when, off) {
+            startedNodes.push({
+              when: +when.toFixed(3),
+              off: +off.toFixed(3),
+              dur: this.buffer.duration
+            })
+          }
         }
       }
     },
@@ -382,8 +537,12 @@ test('UI instant in-buffer seek jumps video+audioRing with zero MediaSource tear
     sb: {
       updating: false,
       buffered: { length: 1, start: () => 0, end: () => 25 },
-      abort () { sbCalls.push(['abort']) },
-      remove (s, e) { sbCalls.push(['remove', s, e]) }
+      abort() {
+        sbCalls.push(['abort'])
+      },
+      remove(s, e) {
+        sbCalls.push(['remove', s, e])
+      }
     }
   }
   const ctx = vm.createContext({
@@ -392,9 +551,13 @@ test('UI instant in-buffer seek jumps video+audioRing with zero MediaSource tear
     video,
     performance: { now: () => 1234 },
     Math,
-    hideStatus: () => { hideCalls++ },
+    hideStatus: () => {
+      hideCalls++
+    },
     syncWorkerClock: (t, playing, extra) => clockReports.push({ t, playing, extra }),
-    setupMse: () => { setupCalls++ }
+    setupMse: () => {
+      setupCalls++
+    }
   })
   vm.runInContext(helperSrc, ctx)
 
@@ -403,7 +566,11 @@ test('UI instant in-buffer seek jumps video+audioRing with zero MediaSource tear
   assert.equal(ctx.tryInstantInBufferSeek(14.5), true)
   assert.equal(video.currentTime, 14.5)
   assert.equal(stoppedNodes.length, 1, 'stopped old scheduled audio node')
-  assert.equal(startedNodes.length, 2, 'rescheduled overlapping [12..16] at off=2.5 and [16..20] at off=0')
+  assert.equal(
+    startedNodes.length,
+    2,
+    'rescheduled overlapping [12..16] at off=2.5 and [16..20] at off=0'
+  )
   assert.equal(startedNodes[0].off, 2.5)
   assert.equal(startedNodes[1].off, 0)
   assert.equal(setupCalls, 0, 'zero MediaSource teardown on in-buffer seek')
@@ -419,10 +586,17 @@ test('UI instant in-buffer seek jumps video+audioRing with zero MediaSource tear
   assert.equal(sbCalls.length, 1)
   assert.equal(sbCalls[0][0], 'remove')
   assert.equal(sbCalls[0][1], 0)
-  assert.ok(Number.isFinite(sbCalls[0][2]) && sbCalls[0][2] >= 3600, 'remove end is finite and covers duration')
+  assert.ok(
+    Number.isFinite(sbCalls[0][2]) && sbCalls[0][2] >= 3600,
+    'remove end is finite and covers duration'
+  )
 
   // 3. Track switches pass forceFull: true and nudge coalescing is <= 120 ms (0 ms in-buffer)
-  assert.ok(script.includes("seekTo(player.currentMediaTime ? player.currentMediaTime() : (player.freeBaseMedia || 0), { forceFull: true })"))
+  assert.ok(
+    script.includes(
+      'seekTo(player.currentMediaTime ? player.currentMediaTime() : (player.freeBaseMedia || 0), { forceFull: true })'
+    )
+  )
   assert.ok(script.includes('if (!seekTimer && player.canInstantInBufferSeek?.(next))'))
   assert.ok(script.includes('}, 120)'))
 })

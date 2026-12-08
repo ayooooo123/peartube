@@ -547,11 +547,16 @@ internal object LocalStreamProxy {
             if (location.isNullOrBlank()) {
                 return conn
             }
-            val nextUrl = try {
-                URL(URL(currentUrl), location).toString()
+            val parsedNext = try {
+                URL(URL(currentUrl), location)
             } catch (_: Exception) {
                 return conn
             }
+            val scheme = parsedNext.protocol.lowercase(Locale.ROOT)
+            if (scheme != "http" && scheme != "https") {
+                return conn
+            }
+            val nextUrl = parsedNext.toString()
             runCatching { conn.inputStream.close() }
             runCatching { conn.disconnect() }
             currentUrl = nextUrl

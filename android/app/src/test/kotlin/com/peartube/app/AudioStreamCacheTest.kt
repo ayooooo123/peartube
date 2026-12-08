@@ -411,10 +411,10 @@ class AudioStreamCacheTest {
                     }
                     val path = reqLine.split(' ').getOrNull(1).orEmpty()
                     val out = sock.getOutputStream()
-                    val location = if (path.startsWith("/loop")) {
-                        "http://127.0.0.1:${redirectServer.localPort}/loop"
-                    } else {
-                        "http://127.0.0.1:${targetServer.localPort}/final.m4a"
+                    val location = when {
+                        path.startsWith("/loop") -> "http://127.0.0.1:${redirectServer.localPort}/loop"
+                        path.startsWith("/badscheme") -> "file:///etc/passwd"
+                        else -> "http://127.0.0.1:${targetServer.localPort}/final.m4a"
                     }
                     val status = if (path.startsWith("/307")) "307 Temporary Redirect" else "302 Found"
                     val hdr = "HTTP/1.1 $status\r\nLocation: $location\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
@@ -445,6 +445,13 @@ class AudioStreamCacheTest {
             }
             assertEquals(502, loopConn.responseCode)
             loopConn.disconnect()
+
+            val badSchemeProxyUrl = LocalStreamProxy.register("http://127.0.0.1:${redirectServer.localPort}/badscheme")
+            val badSchemeConn = (URL(badSchemeProxyUrl).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+            }
+            assertEquals(502, badSchemeConn.responseCode)
+            badSchemeConn.disconnect()
         } finally {
             runCatching { redirectServer.close() }
             runCatching { targetServer.close() }

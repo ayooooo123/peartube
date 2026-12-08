@@ -16,6 +16,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -1644,7 +1645,7 @@ class MusicPlayerController(
             val soundfont = SoundFont.file(dataDir).takeIf { it.isFile }?.path
             var failure: String? = null
             val ipcTarget = ipcEntry
-            val opened = withContext(Dispatchers.IO) {
+            val opened = withContext(Dispatchers.IO + NonCancellable) {
                 try {
                     if (ipcTarget != null && bridge != null) {
                         NativePlayer.openWithSource(
@@ -1665,8 +1666,9 @@ class MusicPlayerController(
                     0L
                 }
             }
+            val openJobActive = isActive
             withContext(Dispatchers.Main.immediate + NonCancellable) {
-                val stillCurrent = _state.value.currentTrack?.key == track.key && _state.value.playing
+                val stillCurrent = openJobActive && _state.value.currentTrack?.key == track.key && _state.value.playing
                 if (!stillCurrent) {
                     if (opened != 0L) runCatching { NativePlayer.close(opened) }
                     return@withContext

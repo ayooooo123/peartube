@@ -6171,7 +6171,7 @@ class TvModel(
         val meta = TvMusicCastLogic.parseCastTrackMetadata(cmd, matchedEntry)
         musicOpenJob = scope.launch {
             val job = coroutineContext[Job]
-            val opened = withContext(Dispatchers.IO) {
+            val opened = withContext(Dispatchers.IO + NonCancellable) {
                 runCatching {
                     val resolvedUrl = LocalStreamProxy.resolvePlayerUrl(url)
                     NativePlayer.openWithOptions(resolvedUrl, null, "auto", "off", false)
@@ -6295,7 +6295,7 @@ class TvModel(
         val ipcBridge = if (useIpc) bridge else null
         musicOpenJob = scope.launch {
             val job = coroutineContext[Job]
-            val opened = withContext(Dispatchers.IO) {
+            val opened = withContext(Dispatchers.IO + NonCancellable) {
                 runCatching {
                     if (ipcBridge != null) {
                         NativePlayer.openWithSource(

@@ -1000,7 +1000,7 @@ private fun TvAppRoot(
         host.open()
         (activity as? ReceiverActivity)?.ensureComposeFocus()
         var openFailureMsg: String? = null
-        val opened = withContext(Dispatchers.IO) {
+        val opened = withContext(Dispatchers.IO + NonCancellable) {
             try {
                 val bridge = ActiveEngineBridge.current()?.takeIf { it.isBinaryRpc }
                 val entry = play.entry

@@ -1,5 +1,89 @@
 id: ui-no-line-border
 snapshots:
+  "export const page = `.a { border-bottom: 1px solid #ffffff80; }`\n":
+    labels:
+    - source: ".a { border-bottom: 1px solid #ffffff80; }"
+      style: primary
+      start: 21
+      end: 63
+  "export const page = `.a { border-color: #ffffff; }`\n":
+    labels:
+    - source: ".a { border-color: #ffffff; }"
+      style: primary
+      start: 21
+      end: 50
+  "export const page = `.a { border-top: 1px solid rgb(255,255,255); }`\n":
+    labels:
+    - source: ".a { border-top: 1px solid rgb(255,255,255); }"
+      style: primary
+      start: 21
+      end: 67
+  "export const page = `.a { border: 1px solid #fff; }`\n":
+    labels:
+    - source: ".a { border: 1px solid #fff; }"
+      style: primary
+      start: 21
+      end: 51
+  "export const page = `.a { border: 1px solid var( --line ); }`\n":
+    labels:
+    - source: ".a { border: 1px solid var( --line ); }"
+      style: primary
+      start: 21
+      end: 60
+  "export const page = `.a { border: 1px solid white; }`\n":
+    labels:
+    - source: ".a { border: 1px solid white; }"
+      style: primary
+      start: 21
+      end: 52
+  "export const page = `.a { box-shadow: 0 0 0 1px #ffffff1f; }`\n":
+    labels:
+    - source: ".a { box-shadow: 0 0 0 1px #ffffff1f; }"
+      style: primary
+      start: 21
+      end: 60
+  "export const page = `.a { box-shadow: 0 0 0 1px inset var(--hairline); }`\n":
+    labels:
+    - source: ".a { box-shadow: 0 0 0 1px inset var(--hairline); }"
+      style: primary
+      start: 21
+      end: 72
+  "export const page = `.a { box-shadow: 0px 0px 0px 1px var(--line); }`\n":
+    labels:
+    - source: ".a { box-shadow: 0px 0px 0px 1px var(--line); }"
+      style: primary
+      start: 21
+      end: 68
+  "export const page = `.a { box-shadow: inset 0 0 0 1px #fff; }`\n":
+    labels:
+    - source: ".a { box-shadow: inset 0 0 0 1px #fff; }"
+      style: primary
+      start: 21
+      end: 61
+  "export const page = `.a { box-shadow: inset 0 0 0 1px white; }`\n":
+    labels:
+    - source: ".a { box-shadow: inset 0 0 0 1px white; }"
+      style: primary
+      start: 21
+      end: 62
+  "export const page = `.a { outline: 1px solid #FFF8; }`\n":
+    labels:
+    - source: ".a { outline: 1px solid #FFF8; }"
+      style: primary
+      start: 21
+      end: 53
+  "export const page = `.a { outline: 1px solid #fff; }`\n":
+    labels:
+    - source: ".a { outline: 1px solid #fff; }"
+      style: primary
+      start: 21
+      end: 52
+  "export const page = `.a { outline: 2px solid white; }`\n":
+    labels:
+    - source: ".a { outline: 2px solid white; }"
+      style: primary
+      start: 21
+      end: 53
   "export const page = `.btn:hover { border-color: rgba(255,255,255,.22); }`\n":
     labels:
     - source: ".btn:hover { border-color: rgba(255,255,255,.22); }"

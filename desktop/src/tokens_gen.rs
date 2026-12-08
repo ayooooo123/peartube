@@ -18,9 +18,9 @@ pub const ACCENT: u32 = 0x45d08a;
 pub const WARN: u32 = 0xe8b45c;
 pub const DANGER: u32 = 0xff7d7d;
 #[allow(dead_code)]
-pub const DIVIDER: u32 = 0x222634;
+pub const DIVIDER: u32 = 0xf4f5f7;
 #[allow(dead_code)]
-pub const DIVIDER_ALPHA: f32 = 0.5;
+pub const DIVIDER_ALPHA: f32 = 0.1;
 #[allow(dead_code)]
 pub const FIELD_EDGE: u32 = 0x666c80;
 #[allow(dead_code)]

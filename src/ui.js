@@ -40,7 +40,7 @@ export const page = `<!doctype html>
     --pearl:#eae6dd; --pearl-ink:#0b0c10;
     --brand:#9b7bff; --brand-hover:#b096ff; --brand-soft:rgba(155,123,255,.16); --ring:#c2adff; --on-brand:#0b0c10;
     --ok:#45d08a; --warn:#e8b45c; --bad:#ff7d7d; --focus:var(--ring);
-    --divider:rgba(34,38,52,.5); --field-edge:#666c80; --art-edge:rgba(140,145,160,.18); --float-edge:rgba(255,255,255,.12); --over-video-edge:rgba(255,255,255,.20);
+    --divider:rgba(244,245,247,.10); --field-edge:#666c80; --art-edge:rgba(140,145,160,.18); --float-edge:rgba(255,255,255,.12); --over-video-edge:rgba(255,255,255,.20);
     --on-media:#f7f8fb; --on-media-dim:rgba(247,248,251,.74); --on-media-line:rgba(255,255,255,.3);
     --wash: color-mix(in srgb, var(--text) 5%, transparent);
     --wash-hover: color-mix(in srgb, var(--text) 10%, transparent);
@@ -50,12 +50,12 @@ export const page = `<!doctype html>
   html[data-theme='light'] { color-scheme: light; --bg:#f1f3f6; --surface:#fff; --raised:#e7ebf1; --line:#e3e7ee; --text:#0d1016; --dim:#5b6475;
     --brand:#7c3aed; --brand-hover:#6d28d9; --brand-soft:rgba(124,58,237,.12); --ring:#7c3aed; --on-brand:#fff;
     --ok:#107846; --warn:#8a5200; --bad:#b3261e;
-    --divider:rgba(227,231,238,.5); --field-edge:#7d8597; --art-edge:rgba(13,16,22,.10); --float-edge:rgba(13,16,22,.12); --over-video-edge:rgba(255,255,255,.20);
+    --divider:rgba(13,16,22,.12); --field-edge:#7d8597; --art-edge:rgba(13,16,22,.10); --float-edge:rgba(13,16,22,.12); --over-video-edge:rgba(255,255,255,.20);
     --elevation-card:0 1px 2px rgba(13,16,22,.06), 0 2px 8px rgba(13,16,22,.04); }
   @media (prefers-color-scheme: light) { html[data-theme='system'], html:not([data-theme]) { color-scheme: light; --bg:#f1f3f6; --surface:#fff; --raised:#e7ebf1; --line:#e3e7ee; --text:#0d1016; --dim:#5b6475;
     --brand:#7c3aed; --brand-hover:#6d28d9; --brand-soft:rgba(124,58,237,.12); --ring:#7c3aed; --on-brand:#fff;
     --ok:#107846; --warn:#8a5200; --bad:#b3261e;
-    --divider:rgba(227,231,238,.5); --field-edge:#7d8597; --art-edge:rgba(13,16,22,.10); --float-edge:rgba(13,16,22,.12); --over-video-edge:rgba(255,255,255,.20);
+    --divider:rgba(13,16,22,.12); --field-edge:#7d8597; --art-edge:rgba(13,16,22,.10); --float-edge:rgba(13,16,22,.12); --over-video-edge:rgba(255,255,255,.20);
     --elevation-card:0 1px 2px rgba(13,16,22,.06), 0 2px 8px rgba(13,16,22,.04); } }
   * { box-sizing: border-box; }
   [hidden] { display: none !important; }
@@ -90,9 +90,9 @@ export const page = `<!doctype html>
   .ti { fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
   .find-box { position: relative; flex: 1 1 260px; min-width: 160px; max-width: 380px; margin-left: auto; }
   .find-box svg { position: absolute; left: 13px; top: 50%; width: 15px; height: 15px; margin-top: -7.5px; color: var(--dim); pointer-events: none; fill: none; stroke: currentColor; stroke-width: 1.75; stroke-linecap: round; }
-  .find-box input[type=search] { min-height: 36px; padding-left: 36px; border-radius: var(--r-pill); background: var(--wash); border: 1px solid transparent; font-size: 14px; }
+  .find-box input[type=search] { min-height: 36px; padding-left: 36px; border-radius: var(--r-pill); background: var(--wash); font-size: 14px; }
   .find-box input[type=search]:hover { background: var(--wash-hover); }
-  .find-box input[type=search]:focus-visible { background: var(--surface); border-color: var(--field-edge); }
+  .find-box input[type=search]:focus-visible { background: var(--surface); }
   .net-pill { display: inline-flex; align-items: center; gap: 7px; height: 36px; padding: 0 11px; border-radius: var(--r-pill); border: 1px solid transparent; background: var(--wash); color: var(--dim); text-decoration: none; font-size: 12.5px; font-weight: 600; white-space: nowrap; font-variant-numeric: tabular-nums; transition: color var(--t-fast) var(--ease), background var(--t-fast) var(--ease); }
   .net-pill:hover { color: var(--text); background: var(--wash-hover); }
   .net-pill[aria-current='page'] { color: var(--text); background: var(--wash-hover); }
@@ -202,10 +202,12 @@ export const page = `<!doctype html>
   /* Lifted surfaces (cards, panels, sheets, menus) have no resting border (design/ui-contract.json "borders").
      In dark they sit one tone up, on --raised; in light they stay white --surface and add --elevation-card.
      --card-step is the next tone up, for hover. Inside a lifted surface, --surface and --raised move up one tone
-     too, so rows, tags, tiles and hovers keep the contrast they had on the old --surface fill. */
-  :root { --card-fill: var(--raised); --card-step: color-mix(in srgb, var(--text) 4%, var(--raised)); }
-  html[data-theme='light'] { --card-fill: var(--surface); --card-step: var(--raised); }
-  @media (prefers-color-scheme: light) { html[data-theme='system'], html:not([data-theme]) { --card-fill: var(--surface); --card-step: var(--raised); } }
+     too, so rows, tags, tiles and hovers keep the contrast they had on the old --surface fill.
+     A lifted surface nested inside another one gets the same fill; no shipped DOM nests them.
+     --hero-end is the last stop of the hero scrim: --raised in dark, so the hero bottom reads on --bg; light keeps the dark scrim. */
+  :root { --card-fill: var(--raised); --card-step: color-mix(in srgb, var(--text) 4%, var(--raised)); --hero-end: var(--raised); }
+  html[data-theme='light'] { --card-fill: var(--surface); --card-step: var(--raised); --hero-end: rgba(6,7,10,.96); }
+  @media (prefers-color-scheme: light) { html[data-theme='system'], html:not([data-theme]) { --card-fill: var(--surface); --card-step: var(--raised); --hero-end: rgba(6,7,10,.96); } }
   .card, .find-link, .disc-follow-wrap, .person, .disc-bcreator, .tracks-tbl, .guide, .p2p-panel, .net-scene, .liked-pin, .prov-panel, .porch-slot, .yt-pick, #ytSave, dialog.sheet, dialog.menu, #castBar { --surface: var(--card-fill); --raised: var(--card-step); }
   .card { background: var(--card-fill); border: 0; box-shadow: var(--elevation-card, none); border-radius: var(--r-panel); padding: 18px; margin-bottom: 14px; }
   .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
@@ -488,7 +490,7 @@ export const page = `<!doctype html>
   dialog.menu[open] { display: flex; flex-direction: column; }
   .menu .btn, .menu .mi { display: flex; align-items: center; justify-content: flex-start; gap: 12px; width: 100%; min-height: 44px; padding: 0 12px; border-radius: 9px; border: 1px solid transparent; background: transparent; color: var(--text); font: inherit; font-size: 15px; font-weight: 600; text-align: left; text-decoration: none; cursor: pointer; }
   .menu .btn:hover, .menu .mi:hover { background: var(--raised); }
-  .menu .btn:active, .menu .mi:active { background: var(--line); }
+  .menu .btn:active, .menu .mi:active { background: color-mix(in srgb, var(--text) 4%, var(--raised)); }
   .menu .mi[aria-current='page'] { color: var(--ring); }
   .menu hr { border: 0; border-top: 1px solid var(--divider); margin: 6px 0; }
   .ask { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 12px 20px; position: sticky; bottom: 0; background: var(--raised); font-weight: 650; }
@@ -1106,7 +1108,7 @@ export const page = `<!doctype html>
     .cinema-card, .cinema-skel { flex: 0 0 124px; width: 124px; min-width: 124px; max-width: 124px; }
   }
   .home-hero.music::before { display: none; }
-  .home-hero::after, .watch-hero::after, .tonight-card::after { content: ''; position: absolute; z-index: -1; inset: 0; pointer-events: none; background: linear-gradient(90deg, color-mix(in srgb, var(--bg) 82%, transparent), transparent 68%), linear-gradient(180deg, rgba(6,7,10,0) 0%, rgba(6,7,10,.02) 12%, rgba(6,7,10,.12) 28%, rgba(6,7,10,.38) 54%, rgba(6,7,10,.74) 80%, rgba(6,7,10,.96) 100%); }
+  .home-hero::after, .watch-hero::after, .tonight-card::after { content: ''; position: absolute; z-index: -1; inset: 0; pointer-events: none; background: linear-gradient(90deg, color-mix(in srgb, var(--bg) 82%, transparent), transparent 68%), linear-gradient(180deg, rgba(6,7,10,0) 0%, rgba(6,7,10,.02) 12%, rgba(6,7,10,.12) 28%, rgba(6,7,10,.38) 54%, rgba(6,7,10,.74) 80%, var(--hero-end) 100%); }
   .hero-backdrop { position: absolute; z-index: -2; inset: 0; width: 100%; height: 100%; object-fit: cover; pointer-events: none; }
   .hero-logo { max-width: min(320px, 72%); max-height: 76px; width: auto; height: auto; object-fit: contain; object-position: left bottom; filter: drop-shadow(0 2px 10px rgba(0,0,0,.85)); display: block; }
   .home-hero .eyebrow, .watch-hero .eyebrow, .tonight-card .eyebrow { font-size: 11px; font-weight: 700; letter-spacing: .13em; text-transform: uppercase; color: color-mix(in srgb, var(--pearl) 84%, transparent); }

@@ -14,6 +14,12 @@ valid:
     export const page = `.keep-face:hover { box-shadow: 0 22px 44px rgba(0,0,0,.45), 0 0 0 1px color-mix(in srgb, var(--ring) 40%, transparent); }`
   - |
     export const page = `.p-cs-len { background: var(--on-media-line); } .hero .btn { background: rgb(255 255 255 / .22); }`
+  - |
+    export const page = `.guide-block.now { box-shadow: inset 0 0 0 2px #fff; } .spine-dot.away { box-shadow: inset 0 0 0 2px rgb(255 255 255 / .65); }`
+  - |
+    export const page = `.a { color: white; background: #fff; white-space: nowrap; border: 1px solid var(--field-edge); }`
+  - |
+    export const page = `.a { border-color: #fff0e0; outline: 2px solid var(--line-strong); }`
 invalid:
   - |
     export const page = `.card { border: 1px solid var(--line); border-radius: var(--r-card); }`
@@ -33,3 +39,31 @@ invalid:
     export const page = `.sleeve::after { box-shadow: inset 0 0 0 1px rgb(255 255 255 / .12); }`
   - |
     export const page = `.poster.gen { background: #222; box-shadow: inset 0 0 0 1px rgba(255,255,255,.08); }`
+  - |
+    export const page = `.a { border: 1px solid #fff; }`
+  - |
+    export const page = `.a { border-color: #ffffff; }`
+  - |
+    export const page = `.a { border-bottom: 1px solid #ffffff80; }`
+  - |
+    export const page = `.a { border: 1px solid white; }`
+  - |
+    export const page = `.a { outline: 1px solid #fff; }`
+  - |
+    export const page = `.a { outline: 2px solid white; }`
+  - |
+    export const page = `.a { outline: 1px solid #FFF8; }`
+  - |
+    export const page = `.a { border-top: 1px solid rgb(255,255,255); }`
+  - |
+    export const page = `.a { box-shadow: inset 0 0 0 1px #fff; }`
+  - |
+    export const page = `.a { box-shadow: 0 0 0 1px #ffffff1f; }`
+  - |
+    export const page = `.a { box-shadow: inset 0 0 0 1px white; }`
+  - |
+    export const page = `.a { border: 1px solid var( --line ); }`
+  - |
+    export const page = `.a { box-shadow: 0px 0px 0px 1px var(--line); }`
+  - |
+    export const page = `.a { box-shadow: 0 0 0 1px inset var(--hairline); }`

@@ -18,8 +18,8 @@ enum PTGeneratedTokens {
     static let okHex: UInt32 = 0x45D08A
     static let warnHex: UInt32 = 0xE8B45C
     static let badHex: UInt32 = 0xFF7D7D
-    static let dividerHex: UInt32 = 0x222634
-    static let dividerAlpha: Double = 0.5
+    static let dividerHex: UInt32 = 0xF4F5F7
+    static let dividerAlpha: Double = 0.1
     static let fieldEdgeHex: UInt32 = 0x666C80
     static let artEdgeHex: UInt32 = 0x8C91A0
     static let artEdgeAlpha: Double = 0.18

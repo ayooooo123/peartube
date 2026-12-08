@@ -1,18 +1,19 @@
 id: ui-no-line-border
 language: javascript
 severity: error
-message: "Do not draw a border, outline or 1px ring with var(--line), var(--hairline), var(--on-media-line) or translucent white."
+message: "Do not draw a border, outline or 1px ring with var(--line), var(--hairline), var(--on-media-line) or white."
 note: |
   Cards and panels separate by tone (dark) or tone plus var(--elevation-card) (light), not by a 1px line
   (design/ui-contract.json "borders"). Kept edges use their own variable: --field-edge (text inputs),
   --art-edge (artwork), --divider (dense lists), --float-edge (floating surfaces with no scrim),
   --over-video-edge (controls over video), or a state color (--brand, --ring, --ok, --warn, --bad).
-  The rule also matches a "0 0 0 1px" box-shadow ring in those colors, and white in rgb()/rgba() with
-  comma or space syntax. It matches the whole CSS fragment, so it reports one hit per fragment; run
-  rg -n "((border|outline)[a-z-]*:[^;]*|0 0 0 1px )(var\(--(line|hairline|on-media-line)\)|rgba?\(255[ ,]+255[ ,]+255)" src/ui.js
-  to list each site.
+  White counts in any spelling: rgb()/rgba() with comma or space syntax, #fff, #ffff, #ffffff, #ffffffNN
+  and white. The rule matches border* and outline* declarations, and 1px box-shadow rings
+  ("0 0 0 1px", with or without px units and inset). Wider rings, such as the 2px now/away state rings,
+  are out of scope. The rule does not follow custom-property aliases. It matches the whole CSS
+  fragment, so it reports one hit per fragment; to list each site, run rg -n with the regex below on src/ui.js.
 files:
   - src/ui.js
 rule:
   kind: string_fragment
-  regex: '(?:^|[^\w-])(?:(?:border|outline)[\w-]*\s*:[^;}]*(?:var\(--(?:line|hairline|on-media-line)\)|rgba?\(\s*255[\s,]+255[\s,]+255\s*[,/])|box-shadow\s*:[^;}]*0\s+0\s+0\s+1px\s+(?:var\(--(?:line|hairline|on-media-line)\)|rgba?\(\s*255[\s,]+255[\s,]+255\s*[,/]))'
+  regex: '(?:^|[^\w-])(?:(?:border|outline)[\w-]*\s*:[^;}]*|box-shadow\s*:[^;}]*0(?:px)?\s+0(?:px)?\s+0(?:px)?\s+1px\s+(?:inset\s+)?)(?:var\(\s*--(?:line|hairline|on-media-line)\s*[,)]|rgba?\(\s*255[\s,]+255[\s,]+255\s*[,/)]|#(?i:fff[0-9a-f]?|ffffff(?:[0-9a-f]{2})?)\b|\b(?i:white)\b)'

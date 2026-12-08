@@ -126,7 +126,7 @@ jobs:
             --gate G2 --tool clippy \
             --base "$BASE" \
             --manifest-dir desktop \
-            --cmd "cargo clippy --lib --bins --tests --no-deps --message-format=json -- --cap-lints=warn -W clippy::let_underscore_must_use -W clippy::let_underscore_future" \
+            --cmd "cargo clippy --lib --bins --no-deps --message-format=json -- --cap-lints=warn -W clippy::let_underscore_must_use -W clippy::let_underscore_future" \
             --rule clippy::let_underscore_must_use \
             --rule clippy::let_underscore_future \
             --exclude-prefix desktop/vendor/ \

@@ -6,19 +6,16 @@
     "clippy::let_underscore_future",
     "clippy::let_underscore_must_use"
   ],
-  "total": 370,
+  "total": 344,
   "files": {
     "desktop/src/api.rs": {
-      "clippy::let_underscore_must_use": 45
+      "clippy::let_underscore_must_use": 21
     },
     "desktop/src/app.rs": {
       "clippy::let_underscore_must_use": 171
     },
     "desktop/src/discover_video.rs": {
       "clippy::let_underscore_must_use": 4
-    },
-    "desktop/src/external_api.rs": {
-      "clippy::let_underscore_must_use": 1
     },
     "desktop/src/external_settings.rs": {
       "clippy::let_underscore_must_use": 3
@@ -63,7 +60,7 @@
       "clippy::let_underscore_must_use": 2
     },
     "desktop/src/soundfont/storage.rs": {
-      "clippy::let_underscore_must_use": 2
+      "clippy::let_underscore_must_use": 1
     },
     "desktop/src/worker.rs": {
       "clippy::let_underscore_must_use": 8

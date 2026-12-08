@@ -96,20 +96,10 @@ class Worker(context: Context) {
         vaultKey: String? = null,
         found: Boolean = false,
     ): Status {
-        val hasSeed = !masterSeed.isNullOrBlank()
-        val legacyPreSynced = settings.tracker.isEmpty() && settings.mnemonic.isEmpty() && !hasSeed && settings.sources.size == 1 &&
-            File(storeDir, "trackers/${settings.sources[0].key}").isDirectory
-        // The source stays listed so the node's own channel keeps its name.
-        val effectiveSettings = if (legacyPreSynced) settings.copy(tracker = settings.sources[0].key) else settings
-        if (effectiveSettings.tracker.isEmpty() && effectiveSettings.mnemonic.isEmpty() && !hasSeed) {
-            runCatching { File(storeDir, "trackers/default").deleteRecursively() }
-            runCatching { File(storeDir, "trackers/channels").deleteRecursively() }
-        }
-        val settingsJson = effectiveSettings.toJson()
+        val settingsJson = settings.toJson()
         if (found) settingsJson.put("found", true)
         val params = JSONObject()
-            .put("trackersDir", File(storeDir, "trackers").path)
-            .put("defaultFolder", "channels-v2")
+            .put("storageDir", File(storeDir, "node").path)
             .put("settings", settingsJson)
         if (!masterSeed.isNullOrBlank()) params.put("masterSeed", masterSeed)
         if (!vaultKey.isNullOrBlank()) params.put("vaultKey", vaultKey)

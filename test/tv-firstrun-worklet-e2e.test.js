@@ -25,11 +25,6 @@ function requireFirstRunHelpers() {
     'function',
     'worklet/helpers.js must export resolveStartStorageDir'
   )
-  assert.equal(
-    typeof workletHelpers.scheduleLegacyMigrate,
-    'function',
-    'worklet/helpers.js must export scheduleLegacyMigrate'
-  )
   assert.equal(existsSync(fileURLToPath(WORKER_URL)), true, 'worklet/worker.js must exist')
 }
 
@@ -453,28 +448,8 @@ test(
     assert.equal(
       (await tv2.call('search', { id: 'imdb:tt9900001' })).length,
       0,
-      'cold restart with pinned storageDir and skipAutoMigrate must keep guest data separate'
+      'cold restart with pinned storageDir must keep guest data separate'
     )
-
-    // Same-fixture positive control: flipping ONLY skipAutoMigrate=false on the exact same
-    // production worklet/worker.js + disk fixture MUST let the 1500ms scheduleLegacyMigrate timer
-    // auto-migrate 'Guest Local Film' into Account B.
-    await tv2.call('start', {
-      trackersDir: tvTrackersDir,
-      defaultFolder: 'channels-v2',
-      settings: { tracker: linkedEvent.channelKey, join: false, lan: false, bootstrap: [] },
-      guest: false,
-      storageDir: linkedReport.storageDir,
-      skipAutoMigrate: false
-    })
-    const migratedRows = await waitFor(
-      async () => {
-        const rows = await tv2.call('search', { id: 'imdb:tt9900001' })
-        return rows.length === 1 ? rows : null
-      },
-      { timeoutMs: 8_000, label: 'positive auto-migrate control with skipAutoMigrate=false' }
-    )
-    assert.equal(migratedRows[0].title, 'Guest Local Film')
   }
 )
 

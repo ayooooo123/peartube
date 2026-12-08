@@ -1,5 +1,3 @@
-import { existsSync } from 'node:fs'
-import { join } from 'node:path'
 import { API_PORT } from '../src/protocol.js'
 
 export function noteFor({ node, lanWanted, suspended, lanHost, lanError, seen }) {
@@ -28,36 +26,13 @@ export function withDownload(apiUrl, entry) {
     : entry
 }
 
-export function resolveSingleStore(opts, trackersDir, defaultFolder) {
-  if (!trackersDir || !defaultFolder || defaultFolder === '.') return opts.storage
-  if (existsSync(join(opts.storage, 'corestore'))) return opts.storage
-  const primaryDir = join(trackersDir, defaultFolder)
-  if (existsSync(join(primaryDir, 'corestore'))) return primaryDir
-  return opts.storage
-}
-
-export function defaultLegacyDirs(lastTrackersDir, lastDefaultFolder, extra = []) {
-  const dirs = [...extra]
-  if (lastTrackersDir) {
-    if (lastDefaultFolder && lastDefaultFolder !== '.')
-      dirs.push(join(lastTrackersDir, lastDefaultFolder))
-    dirs.push(
-      join(lastTrackersDir, 'default'),
-      join(lastTrackersDir, 'channels-v2'),
-      join(lastTrackersDir, 'linked')
-    )
-  }
-  return dirs
-}
-
 export function externalLegacyDirs(
   externalStorage,
-  lastTrackersDir,
-  lastDefaultFolder,
+  _lastTrackersDir,
+  _lastDefaultFolder,
   extra = []
 ) {
-  const raw = defaultLegacyDirs(lastTrackersDir, lastDefaultFolder, extra)
-  return [...new Set(raw.filter((d) => d && d !== externalStorage))]
+  return [...new Set(extra.filter((d) => d && d !== externalStorage))]
 }
 
 export function createDebouncedUpdate({ hasNode, notifyApi, emit }) {
@@ -200,8 +175,6 @@ export function withTimeout(promise, ms, message) {
 
 export function resolveStartStorageDir({
   opts,
-  trackersDir,
-  defaultFolder,
   explicitStorageDir = null,
   keepCurrentStorage = false,
   currentStorageDir = null
@@ -211,36 +184,5 @@ export function resolveStartStorageDir({
     return currentStorageDir
   }
   if (explicitStorageDir) return explicitStorageDir
-  return resolveSingleStore(opts, trackersDir, defaultFolder)
-}
-
-export function scheduleLegacyMigrate({
-  skipAutoMigrate = false,
-  opts,
-  getNode,
-  runningNode,
-  storageDir,
-  trackersDir,
-  defaultFolder,
-  delayMs = 1500
-}) {
-  if (
-    skipAutoMigrate ||
-    !opts.tracker ||
-    runningNode.vaultStatus().locked ||
-    !trackersDir ||
-    !defaultFolder ||
-    defaultFolder === '.'
-  ) {
-    return false
-  }
-  const primaryDir = join(trackersDir, defaultFolder)
-  if (storageDir === primaryDir || !existsSync(join(primaryDir, 'corestore'))) return false
-  setTimeout(() => {
-    if (getNode() !== runningNode || runningNode.closing) return
-    runningNode
-      .migrateLocalLibrary({ legacyDirs: [primaryDir], cleanupGhosts: true })
-      .catch(() => {})
-  }, delayMs).unref?.()
-  return true
+  return opts.storage
 }

@@ -217,43 +217,14 @@ class ReceiverWorkletSession(
         bridge.fail(message)
     }
 
-    internal fun hasLinkedAccountStorage(): Boolean {
-        val linkedIdentity = File(storeDir, "trackers/linked/identity.json")
-        return linkedIdentity.isFile
-    }
+    internal fun hasLinkedAccountStorage(): Boolean = false
 
     internal fun findExistingIdentityDir(): File? {
-        val internalDirs = listOf(
-            File(storeDir, "trackers/linked"),
-            File(storeDir, "trackers/channels-v2"),
-            File(storeDir, "cast"),
-        )
-        val externalDirs = runCatching { listExternalPeerDirs() }.getOrDefault(emptyList())
-        val seen = LinkedHashSet<String>()
-        for (dir in internalDirs + externalDirs) {
-            val key = runCatching { dir.canonicalPath }.getOrDefault(dir.absolutePath)
-            if (seen.add(key) && hasPersistedIdentityInDir(dir)) {
-                return dir
-            }
-        }
-        return null
+        val nodeDir = File(storeDir, "node")
+        return if (hasPersistedIdentityInDir(nodeDir)) nodeDir else null
     }
 
-    internal fun findLegacyReceiverIdentityDir(): File? {
-        if (hasLinkedAccountStorage() || hasPersistedIdentityInDir(File(storeDir, "trackers/channels-v2"))) {
-            return null
-        }
-        val candidates = listOf(File(storeDir, "cast")) +
-            runCatching { listExternalPeerDirs() }.getOrDefault(emptyList())
-        val seen = LinkedHashSet<String>()
-        for (dir in candidates) {
-            val key = runCatching { dir.canonicalPath }.getOrDefault(dir.absolutePath)
-            if (seen.add(key) && hasPersistedIdentityInDir(dir)) {
-                return dir
-            }
-        }
-        return null
-    }
+    internal fun findLegacyReceiverIdentityDir(): File? = null
 
     internal fun hasExistingIdentityOnDisk(): Boolean = findExistingIdentityDir() != null
 
@@ -463,22 +434,16 @@ class ReceiverWorkletSession(
         keepCurrentStorage: Boolean = false,
         skipAutoMigrate: Boolean = false,
     ): Status {
-        val trackersDir = File(storeDir, "trackers")
-        val hasSeed = !masterSeed.isNullOrBlank()
-        val legacyPreSynced = !guest && settings.tracker.isEmpty() && settings.mnemonic.isEmpty() && !hasSeed &&
-            settings.sources.size == 1 && File(trackersDir, settings.sources[0].key).isDirectory
-        val effectiveSettings = if (legacyPreSynced) settings.copy(tracker = settings.sources[0].key) else settings
+        val storagePath = storageDirOverride?.takeIf { it.isNotBlank() } ?: File(storeDir, "node").path
         val params = JSONObject()
-            .put("trackersDir", trackersDir.path)
-            .put("defaultFolder", "channels-v2")
-            .put("settings", effectiveSettings.toJson())
+            .put("storageDir", storagePath)
+            .put("settings", settings.toJson())
             .put("useReceiverKey", useReceiverKey)
             .put("guest", guest)
         if (!peerStorage.isNullOrBlank() && peerStorage != castDir) {
             params.put("peerStorage", peerStorage)
             params.put("legacyExternalStorageDirs", JSONArray().put(peerStorage))
         }
-        if (!storageDirOverride.isNullOrBlank()) params.put("storageDir", storageDirOverride)
         if (keepCurrentStorage) params.put("keepCurrentStorage", true)
         if (skipAutoMigrate) params.put("skipAutoMigrate", true)
         if (!guest && !masterSeed.isNullOrBlank()) params.put("masterSeed", masterSeed)

@@ -1,10 +1,10 @@
 name: Audit gates
 
-# Enforces audit gates G1 (exact-head cross-maker review attribution), G2 (no swallowed errors),
-# G3 (one state-file loader per runtime), and G12 (Model: commit trailers) on new code only.
-# Pre-gate PRs stay green across rebases via pr.created_at < first-parent merge cutoff;
-# authenticated outside-author and [bot] commits skip new-code checks while baseline-file ratchets
-# always run unconditionally.
+# Runs PR-side audit self-tests plus compiler/lint G2 checks (JS oxlint, Web Rust clippy,
+# Android Rust clippy) that execute npm/Cargo and therefore stay in pull_request.
+# Main-loaded static checks (G1 attribution, G12, G2 AST, G3 AST, data-only ratchets for EVERY
+# committed baseline file, and Policy integrity) live exclusively in audit-gates-static.yml.
+# Every step below is guarded with hashFiles(...) so an unrebased pre-gate PR head skips cleanly.
 on:
   pull_request:
     types: [opened, synchronize, reopened, edited, ready_for_review]
@@ -20,40 +20,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  model-trailers:
-    name: "G12: Model trailers"
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.pull_request.head.sha }}
-          fetch-depth: 0
-      - name: Check Model trailers and Lead-model
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          BASE: ${{ github.event.pull_request.base.sha }}
-        run: python3 scripts/ci/check_model_trailers.py --base "$BASE"
-
-  cross-maker-review:
-    name: "G1: Cross-maker review"
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.pull_request.head.sha }}
-          fetch-depth: 0
-      - name: Check cross-maker review attribution
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          BASE: ${{ github.event.pull_request.base.sha }}
-        run: python3 scripts/ci/check_cross_maker_review.py --base "$BASE"
-
-  swallowed-errors:
-    name: "G2: No swallowed errors"
+  audit-self-tests:
+    name: "Audit gates: Rule & script self-tests"
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -61,24 +29,25 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22.x
-          cache: npm
       - name: Install ast-grep
+        if: hashFiles('sgconfig.audit.yml') != '' && hashFiles('scripts/ci/test_audit_gates.py') != ''
         run: npm install --global @ast-grep/cli@0.50.0
       - name: Test audit ast-grep rules
+        if: hashFiles('sgconfig.audit.yml') != ''
         run: ast-grep test -c sgconfig.audit.yml
       - name: Run audit gate Python control tests
+        if: hashFiles('scripts/ci/test_audit_gates.py') != ''
         env:
           PYTHONDONTWRITEBYTECODE: "1"
         run: python3 -B -m unittest -v scripts/ci/test_audit_gates.py
-      - name: Check G2 ast-grep baseline (JS, Kotlin, Swift, Rust)
+      - name: Check G2 ast-grep baseline on main push
+        if: github.event_name == 'push' && hashFiles('scripts/ci/check_audit_baseline.py') != '' && hashFiles('.github/baselines/g2-ast-grep.json') != ''
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          PYTHONDONTWRITEBYTECODE: "1"
+          BASE: ${{ github.event.before }}
         run: |
-          python3 scripts/ci/check_audit_baseline.py \
+          python3 -B scripts/ci/check_audit_baseline.py \
             --gate G2 --tool ast-grep \
             --base "$BASE" \
             --config sgconfig.yml \
@@ -90,22 +59,23 @@ jobs:
             --rule swift-no-discarded-try-optional \
             --rule no-discarded-io-result \
             --baseline .github/baselines/g2-ast-grep.json
-      - name: Install JS devDependencies for oxlint
-        run: npm ci --ignore-scripts --no-audit --no-fund
-      - name: Check G2 oxlint no-empty baseline (JS)
+      - name: Check G3 state-file loader baseline on main push
+        if: github.event_name == 'push' && hashFiles('scripts/ci/check_audit_baseline.py') != '' && hashFiles('.github/baselines/g3-state-files.json') != ''
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          PYTHONDONTWRITEBYTECODE: "1"
+          BASE: ${{ github.event.before }}
         run: |
-          python3 scripts/ci/check_audit_baseline.py \
-            --gate G2 --tool oxlint \
+          python3 -B scripts/ci/check_audit_baseline.py \
+            --gate G3 --tool ast-grep \
             --base "$BASE" \
-            --cmd "npx --no-install oxlint -D no-empty --format json src bin worklet" \
-            --rule "eslint(no-empty)" \
-            --baseline .github/baselines/g2-js-oxlint.json
+            --config sgconfig.audit.yml \
+            --rule js-state-file-outside-loader \
+            --rule rs-state-file-outside-loader \
+            --baseline .github/baselines/g3-state-files.json
 
-  state-file-loader:
-    name: "G3: State-file loader"
+  js-oxlint:
+    name: "G2: JS oxlint"
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -114,28 +84,26 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
       - uses: actions/setup-node@v4
+        if: hashFiles('scripts/ci/check_audit_baseline.py') != '' && hashFiles('.github/baselines/g2-js-oxlint.json') != ''
         with:
           node-version: 22.x
-      - name: Install ast-grep
-        run: npm install --global @ast-grep/cli@0.50.0
-      - name: Test audit ast-grep rules
-        run: ast-grep test -c sgconfig.audit.yml
-      - name: Run audit gate Python control tests
-        env:
-          PYTHONDONTWRITEBYTECODE: "1"
-        run: python3 -B -m unittest -v scripts/ci/test_audit_gates.py
-      - name: Check G3 state-file loader baseline (JS and desktop Rust)
+          cache: npm
+      - name: Install JS devDependencies for oxlint
+        if: hashFiles('scripts/ci/check_audit_baseline.py') != '' && hashFiles('.github/baselines/g2-js-oxlint.json') != ''
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Check G2 oxlint no-empty baseline (JS)
+        if: hashFiles('scripts/ci/check_audit_baseline.py') != '' && hashFiles('.github/baselines/g2-js-oxlint.json') != ''
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PYTHONDONTWRITEBYTECODE: "1"
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
-          python3 scripts/ci/check_audit_baseline.py \
-            --gate G3 --tool ast-grep \
+          python3 -B scripts/ci/check_audit_baseline.py \
+            --gate G2 --tool oxlint \
             --base "$BASE" \
-            --config sgconfig.audit.yml \
-            --rule js-state-file-outside-loader \
-            --rule rs-state-file-outside-loader \
-            --baseline .github/baselines/g3-state-files.json
+            --cmd "npx --no-install oxlint -D no-empty --format json src bin worklet" \
+            --rule "eslint(no-empty)" \
+            --baseline .github/baselines/g2-js-oxlint.json
 
   web-rust-clippy:
     name: "G2: Web Rust clippy"
@@ -147,18 +115,22 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
+        if: hashFiles('scripts/ci/check_audit_baseline.py') != '' && hashFiles('.github/baselines/g2-web-clippy.json') != ''
         with:
           targets: wasm32-unknown-unknown
           components: clippy
       - uses: Swatinem/rust-cache@v2
+        if: hashFiles('scripts/ci/check_audit_baseline.py') != '' && hashFiles('.github/baselines/g2-web-clippy.json') != ''
         with:
           workspaces: web
       - name: Check G2 web clippy baseline (let_underscore_must_use, let_underscore_future)
+        if: hashFiles('scripts/ci/check_audit_baseline.py') != '' && hashFiles('.github/baselines/g2-web-clippy.json') != ''
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PYTHONDONTWRITEBYTECODE: "1"
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
-          python3 scripts/ci/check_audit_baseline.py \
+          python3 -B scripts/ci/check_audit_baseline.py \
             --gate G2 --tool clippy \
             --base "$BASE" \
             --manifest-dir web \
@@ -178,15 +150,19 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
+        if: hashFiles('scripts/ci/check_audit_baseline.py') != '' && hashFiles('.github/baselines/g2-android-clippy.json') != ''
         with:
           targets: aarch64-linux-android
           components: clippy
       - uses: Swatinem/rust-cache@v2
+        if: hashFiles('scripts/ci/check_audit_baseline.py') != '' && hashFiles('.github/baselines/g2-android-clippy.json') != ''
         with:
           workspaces: android/native
       - name: Check G2 android/native clippy baseline (let_underscore_must_use, let_underscore_future)
+        if: hashFiles('scripts/ci/check_audit_baseline.py') != '' && hashFiles('.github/baselines/g2-android-clippy.json') != ''
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PYTHONDONTWRITEBYTECODE: "1"
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
           NDK_BIN="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin"
@@ -194,7 +170,7 @@ jobs:
           export CXX_aarch64_linux_android="$NDK_BIN/aarch64-linux-android29-clang++"
           export AR_aarch64_linux_android="$NDK_BIN/llvm-ar"
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CC_aarch64_linux_android"
-          python3 scripts/ci/check_audit_baseline.py \
+          python3 -B scripts/ci/check_audit_baseline.py \
             --gate G2 --tool clippy \
             --base "$BASE" \
             --manifest-dir android/native \

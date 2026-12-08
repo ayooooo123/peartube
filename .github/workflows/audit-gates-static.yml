@@ -1,111 +1,181 @@
 name: Audit gates (main-loaded static)
 
-# Runs static audit gates (G1 attribution, G12, G2 AST, G3 AST, unconditional baseline ratchets,
-# and a separate non-ruleset Policy integrity review check) using scripts, ast-grep rules, and base
-# baselines loaded from `main` (`policy/`) against the PR tree (`pr/`) strictly as passive data.
-# Never executes PR code, build scripts, or PR tools.
+# Runs static audit gates (G1 attribution, G12, G2 AST, G3 AST, data-only ratchets for EVERY
+# committed baseline file including Clippy/Oxlint, and a separate non-ruleset Policy integrity
+# review check) exclusively from `main` via `pull_request_target` against the PR tree (`pr/`)
+# fetched as passive Git objects (works for both same-repo and fork PRs; never passes a fork head
+# SHA to actions/checkout and never executes PR code, Cargo, npm, or PR scripts).
+#
+# G1 refresh path: ONLY pull_request_target produces these check contexts. After a review,
+# comment, edit, or dismissal, the maintainer reruns the pull_request_target G1 job (which keeps
+# main's workflow and fetches reviews/comments live) and inspects its result before merge.
 on:
   pull_request_target:
     branches: [main]
     types: [opened, synchronize, reopened, edited, ready_for_review]
-  pull_request_review:
-    types: [submitted, edited, dismissed]
 
 permissions:
   contents: read
   pull-requests: read
 
 concurrency:
-  group: audit-gates-static-${{ github.event.pull_request.number }}-${{ github.event_name }}
+  group: audit-gates-static-${{ github.event.pull_request.number }}
   cancel-in-progress: true
 
 jobs:
   static-cross-maker-review:
     name: "G1 (main-loaded): Cross-maker review attribution"
-    if: github.event.pull_request.base.ref == 'main'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Checkout trusted policy from base (main)
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.base.sha }}
+          ref: ${{ github.sha }}
           path: policy
           fetch-depth: 0
-      - name: Checkout PR tree as passive data
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.pull_request.head.sha }}
-          path: pr
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Fetch base history into PR checkout from local policy clone
-        run: git -C pr fetch --no-tags "$PWD/policy" HEAD
+      - name: Fetch PR head as passive Git objects (same-repo and fork safe)
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO_URL: ${{ github.server_url }}/${{ github.repository }}.git
+        run: |
+          mkdir -p pr
+          git -C pr init --quiet
+          git -C pr config core.hooksPath /dev/null
+          git -C pr config core.symlinks false
+          git -C pr config core.fsmonitor false
+          git -C pr fetch --no-tags --quiet "$PWD/policy" HEAD:refs/audit/base
+          AUTH_HEADER="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 | tr -d '\n')"
+          git -C pr -c "http.extraheader=$AUTH_HEADER" fetch --no-tags --quiet "$REPO_URL" "refs/pull/$PR_NUMBER/head:refs/audit/pr-head"
+          git -C pr cat-file -e "$BASE^{commit}" || git -C pr -c "http.extraheader=$AUTH_HEADER" fetch --no-tags --quiet "$REPO_URL" "$BASE"
+          git -C pr cat-file -e "$HEAD^{commit}"
+          git -C pr -c filter.lfs.smudge= -c filter.lfs.process= checkout --detach --quiet "$HEAD"
       - name: Check exact-head cross-maker review attribution using main policy
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PYTHONDONTWRITEBYTECODE: "1"
           BASE: ${{ github.event.pull_request.base.sha }}
           HEAD: ${{ github.event.pull_request.head.sha }}
-        run: python3 policy/scripts/ci/check_cross_maker_review.py --repo-dir pr --base "$BASE" --head "$HEAD"
+        run: python3 -B policy/scripts/ci/check_cross_maker_review.py --repo-dir pr --base "$BASE" --head "$HEAD"
 
   static-model-trailers:
     name: "G12 (main-loaded): Model trailers"
-    if: github.event_name == 'pull_request_target'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Checkout trusted policy from base (main)
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.base.sha }}
+          ref: ${{ github.sha }}
           path: policy
           fetch-depth: 0
-      - name: Checkout PR tree as passive data
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.pull_request.head.sha }}
-          path: pr
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Fetch base history into PR checkout from local policy clone
-        run: git -C pr fetch --no-tags "$PWD/policy" HEAD
+      - name: Fetch PR head as passive Git objects (same-repo and fork safe)
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO_URL: ${{ github.server_url }}/${{ github.repository }}.git
+        run: |
+          mkdir -p pr
+          git -C pr init --quiet
+          git -C pr config core.hooksPath /dev/null
+          git -C pr config core.symlinks false
+          git -C pr config core.fsmonitor false
+          git -C pr fetch --no-tags --quiet "$PWD/policy" HEAD:refs/audit/base
+          AUTH_HEADER="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 | tr -d '\n')"
+          git -C pr -c "http.extraheader=$AUTH_HEADER" fetch --no-tags --quiet "$REPO_URL" "refs/pull/$PR_NUMBER/head:refs/audit/pr-head"
+          git -C pr cat-file -e "$BASE^{commit}" || git -C pr -c "http.extraheader=$AUTH_HEADER" fetch --no-tags --quiet "$REPO_URL" "$BASE"
+          git -C pr cat-file -e "$HEAD^{commit}"
+          git -C pr -c filter.lfs.smudge= -c filter.lfs.process= checkout --detach --quiet "$HEAD"
       - name: Check Model trailers and Lead-model using main policy
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PYTHONDONTWRITEBYTECODE: "1"
           BASE: ${{ github.event.pull_request.base.sha }}
           HEAD: ${{ github.event.pull_request.head.sha }}
-        run: python3 policy/scripts/ci/check_model_trailers.py --repo-dir pr --base "$BASE" --head "$HEAD"
+        run: python3 -B policy/scripts/ci/check_model_trailers.py --repo-dir pr --base "$BASE" --head "$HEAD"
+
+  baseline-ratchets:
+    name: "Baseline ratchets (main-loaded)"
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout trusted policy from base (main)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: policy
+          fetch-depth: 0
+      - name: Fetch PR head as passive Git objects (same-repo and fork safe)
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO_URL: ${{ github.server_url }}/${{ github.repository }}.git
+        run: |
+          mkdir -p pr
+          git -C pr init --quiet
+          git -C pr config core.hooksPath /dev/null
+          git -C pr config core.symlinks false
+          git -C pr config core.fsmonitor false
+          git -C pr fetch --no-tags --quiet "$PWD/policy" HEAD:refs/audit/base
+          AUTH_HEADER="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 | tr -d '\n')"
+          git -C pr -c "http.extraheader=$AUTH_HEADER" fetch --no-tags --quiet "$REPO_URL" "refs/pull/$PR_NUMBER/head:refs/audit/pr-head"
+          git -C pr cat-file -e "$BASE^{commit}" || git -C pr -c "http.extraheader=$AUTH_HEADER" fetch --no-tags --quiet "$REPO_URL" "$BASE"
+          git -C pr cat-file -e "$HEAD^{commit}"
+          git -C pr -c filter.lfs.smudge= -c filter.lfs.process= checkout --detach --quiet "$HEAD"
+      - name: Compare every committed baseline file (Clippy, Oxlint, AST) data-only against main
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: python3 -B policy/scripts/ci/check_baseline_files_ratchet.py --policy-dir policy --repo-dir pr --base "$BASE" --head "$HEAD"
 
   static-swallowed-errors:
     name: "G2 (main-loaded): Static swallowed errors"
-    if: github.event_name == 'pull_request_target'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - name: Checkout trusted policy from base (main)
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.base.sha }}
+          ref: ${{ github.sha }}
           path: policy
           fetch-depth: 0
-      - name: Checkout PR tree as passive data
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.pull_request.head.sha }}
-          path: pr
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Fetch base history into PR checkout from local policy clone
-        run: git -C pr fetch --no-tags "$PWD/policy" HEAD
+      - name: Fetch PR head as passive Git objects (same-repo and fork safe)
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO_URL: ${{ github.server_url }}/${{ github.repository }}.git
+        run: |
+          mkdir -p pr
+          git -C pr init --quiet
+          git -C pr config core.hooksPath /dev/null
+          git -C pr config core.symlinks false
+          git -C pr config core.fsmonitor false
+          git -C pr fetch --no-tags --quiet "$PWD/policy" HEAD:refs/audit/base
+          AUTH_HEADER="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 | tr -d '\n')"
+          git -C pr -c "http.extraheader=$AUTH_HEADER" fetch --no-tags --quiet "$REPO_URL" "refs/pull/$PR_NUMBER/head:refs/audit/pr-head"
+          git -C pr cat-file -e "$BASE^{commit}" || git -C pr -c "http.extraheader=$AUTH_HEADER" fetch --no-tags --quiet "$REPO_URL" "$BASE"
+          git -C pr cat-file -e "$HEAD^{commit}"
+          git -C pr -c filter.lfs.smudge= -c filter.lfs.process= checkout --detach --quiet "$HEAD"
       - name: Install ast-grep
         run: npm install --global @ast-grep/cli@0.50.0
       - name: Check G2 ast-grep baseline and ratchet using main policy
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PYTHONDONTWRITEBYTECODE: "1"
           BASE: ${{ github.event.pull_request.base.sha }}
           HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
-          python3 policy/scripts/ci/check_audit_baseline.py \
+          python3 -B policy/scripts/ci/check_audit_baseline.py \
             --repo-dir pr \
             --policy-dir policy \
             --gate G2 --tool ast-grep \
@@ -123,34 +193,44 @@ jobs:
 
   static-state-file-loader:
     name: "G3 (main-loaded): Static state-file loader"
-    if: github.event_name == 'pull_request_target'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - name: Checkout trusted policy from base (main)
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.base.sha }}
+          ref: ${{ github.sha }}
           path: policy
           fetch-depth: 0
-      - name: Checkout PR tree as passive data
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.pull_request.head.sha }}
-          path: pr
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Fetch base history into PR checkout from local policy clone
-        run: git -C pr fetch --no-tags "$PWD/policy" HEAD
+      - name: Fetch PR head as passive Git objects (same-repo and fork safe)
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO_URL: ${{ github.server_url }}/${{ github.repository }}.git
+        run: |
+          mkdir -p pr
+          git -C pr init --quiet
+          git -C pr config core.hooksPath /dev/null
+          git -C pr config core.symlinks false
+          git -C pr config core.fsmonitor false
+          git -C pr fetch --no-tags --quiet "$PWD/policy" HEAD:refs/audit/base
+          AUTH_HEADER="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 | tr -d '\n')"
+          git -C pr -c "http.extraheader=$AUTH_HEADER" fetch --no-tags --quiet "$REPO_URL" "refs/pull/$PR_NUMBER/head:refs/audit/pr-head"
+          git -C pr cat-file -e "$BASE^{commit}" || git -C pr -c "http.extraheader=$AUTH_HEADER" fetch --no-tags --quiet "$REPO_URL" "$BASE"
+          git -C pr cat-file -e "$HEAD^{commit}"
+          git -C pr -c filter.lfs.smudge= -c filter.lfs.process= checkout --detach --quiet "$HEAD"
       - name: Install ast-grep
         run: npm install --global @ast-grep/cli@0.50.0
       - name: Check G3 ast-grep baseline and ratchet using main policy
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PYTHONDONTWRITEBYTECODE: "1"
           BASE: ${{ github.event.pull_request.base.sha }}
           HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
-          python3 policy/scripts/ci/check_audit_baseline.py \
+          python3 -B policy/scripts/ci/check_audit_baseline.py \
             --repo-dir pr \
             --policy-dir policy \
             --gate G3 --tool ast-grep \
@@ -164,27 +244,37 @@ jobs:
   policy-integrity:
     # Separate check read by the maintainer at merge; DO NOT add to rulesets so it never blocks a policy fix.
     name: "Policy integrity (review at merge)"
-    if: github.event_name == 'pull_request_target'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Checkout trusted policy from base (main)
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.base.sha }}
+          ref: ${{ github.sha }}
           path: policy
           fetch-depth: 0
-      - name: Checkout PR tree as passive data
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.pull_request.head.sha }}
-          path: pr
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Fetch base history into PR checkout from local policy clone
-        run: git -C pr fetch --no-tags "$PWD/policy" HEAD
-      - name: Flag changed workflows, scripts/ci, ast-grep configs/rules, or baselines
+      - name: Fetch PR head as passive Git objects (same-repo and fork safe)
         env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
           BASE: ${{ github.event.pull_request.base.sha }}
           HEAD: ${{ github.event.pull_request.head.sha }}
-        run: python3 policy/scripts/ci/check_policy_integrity.py --repo-dir pr --base "$BASE" --head "$HEAD"
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO_URL: ${{ github.server_url }}/${{ github.repository }}.git
+        run: |
+          mkdir -p pr
+          git -C pr init --quiet
+          git -C pr config core.hooksPath /dev/null
+          git -C pr config core.symlinks false
+          git -C pr config core.fsmonitor false
+          git -C pr fetch --no-tags --quiet "$PWD/policy" HEAD:refs/audit/base
+          AUTH_HEADER="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 | tr -d '\n')"
+          git -C pr -c "http.extraheader=$AUTH_HEADER" fetch --no-tags --quiet "$REPO_URL" "refs/pull/$PR_NUMBER/head:refs/audit/pr-head"
+          git -C pr cat-file -e "$BASE^{commit}" || git -C pr -c "http.extraheader=$AUTH_HEADER" fetch --no-tags --quiet "$REPO_URL" "$BASE"
+          git -C pr cat-file -e "$HEAD^{commit}"
+          git -C pr -c filter.lfs.smudge= -c filter.lfs.process= checkout --detach --quiet "$HEAD"
+      - name: Flag changed workflows, scripts/ci, ast-grep configs/rules, or baselines
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: python3 -B policy/scripts/ci/check_policy_integrity.py --repo-dir pr --base "$BASE" --head "$HEAD"

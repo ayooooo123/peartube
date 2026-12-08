@@ -55,13 +55,14 @@ jobs:
           -destination 'generic/platform=iOS Simulator' -derivedDataPath ios/build/derived
           ARCHS=arm64 CODE_SIGNING_ALLOWED=NO build
       - name: Check G2 iOS Rust clippy baseline (let_underscore_must_use, let_underscore_future)
-        if: hashFiles('scripts/ci/check_audit_baseline.py') != ''
+        if: hashFiles('scripts/ci/check_audit_baseline.py') != '' && hashFiles('.github/baselines/g2-ios-clippy.json') != ''
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PYTHONDONTWRITEBYTECODE: "1"
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
           CARGO_TARGET_DIR: ${{ github.workspace }}/ios/build/cargo
         run: |
-          python3 scripts/ci/check_audit_baseline.py \
+          python3 -B scripts/ci/check_audit_baseline.py \
             --gate G2 --tool clippy \
             --base "$BASE" \
             --manifest-dir ios/native \
@@ -115,14 +116,16 @@ jobs:
       - run: sh desktop/bundle.sh --engine js
       - run: sh desktop/bundle.sh --receiver --engine js
       - name: Run G3 desktop state-file loader unit tests
+        if: hashFiles('desktop/src/state_file.rs') != ''
         run: cargo test --manifest-path desktop/Cargo.toml --lib state_file
       - name: Check G2 desktop clippy baseline (let_underscore_must_use, let_underscore_future)
-        if: hashFiles('scripts/ci/check_audit_baseline.py') != ''
+        if: hashFiles('scripts/ci/check_audit_baseline.py') != '' && hashFiles('.github/baselines/g2-desktop-clippy.json') != ''
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PYTHONDONTWRITEBYTECODE: "1"
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
-          python3 scripts/ci/check_audit_baseline.py \
+          python3 -B scripts/ci/check_audit_baseline.py \
             --gate G2 --tool clippy \
             --base "$BASE" \
             --manifest-dir desktop \

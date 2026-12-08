@@ -48,7 +48,7 @@ def main() -> int:
 
     root = Path(args.repo_dir).resolve() if args.repo_dir else Path(__file__).resolve().parents[2]
     proc = subprocess.run(
-        ["git", "diff", "--no-renames", "--name-only", f"{args.base}...{args.head}"],
+        ["git", "diff", "--no-renames", "--name-only", "-z", f"{args.base}...{args.head}"],
         cwd=root,
         capture_output=True,
         encoding="utf-8",
@@ -61,7 +61,7 @@ def main() -> int:
         )
         return 2
 
-    changed = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+    changed = [p for p in proc.stdout.split("\0") if p]
     policy_files = sorted({p for p in changed if is_policy_path(p)})
 
     if not policy_files:

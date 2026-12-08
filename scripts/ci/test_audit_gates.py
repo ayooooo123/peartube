@@ -346,13 +346,103 @@ class AuditGatesTest(unittest.TestCase):
         self.assertEqual(r3.returncode, 1, r3.stdout + r3.stderr)
         self.assertIn("stale_commit_id", r3.stderr)
 
-        # 4. Short SHA in Review-head -> MUST FAIL.
+        # 4. Short SHA in Review-head -> MUST FAIL (on both ready and draft PRs).
         r4 = run_g1([{
             "source": "PR comment #4",
             "created_at": "2026-12-09T10:06:00Z",
             "body": f"Reviewed-by-model: gpt-6.2-sol\nReview-verdict: approve\nReview-head: {head_b[:10]}\n",
         }])
         self.assertEqual(r4.returncode, 1, r4.stdout + r4.stderr)
+        self.assertIn("invalid_head", r4.stderr)
+
+        # 4b. Draft PR with NO review -> PASS; draft PR with headless or short-SHA approval -> MUST FAIL.
+        r_draft_empty = run_g1([], draft="true")
+        self.assertEqual(r_draft_empty.returncode, 0, r_draft_empty.stdout + r_draft_empty.stderr)
+        self.assertIn("no review recorded yet", r_draft_empty.stdout)
+
+        r_draft_headless = run_g1([{
+            "source": "PR comment #4b",
+            "created_at": "2026-12-09T10:06:00Z",
+            "body": "Reviewed-by-model: gpt-6.2-sol\nReview-verdict: approve\n",
+        }], draft="true")
+        self.assertEqual(r_draft_headless.returncode, 1, r_draft_headless.stdout + r_draft_headless.stderr)
+        self.assertIn("missing_head", r_draft_headless.stderr)
+
+        # 4c. Dismissed and pending GitHub reviews with exact-head approval text MUST be ignored (FAIL on ready).
+        r_dismissed = run_g1([
+            {
+                "source": "PR review #4c1",
+                "state": "DISMISSED",
+                "commit_id": head_b,
+                "submitted_at": "2026-12-09T10:06:30Z",
+                "body": f"Reviewed-by-model: gpt-6.2-sol\nReview-verdict: approve\nReview-head: {head_b}\n",
+            },
+            {
+                "source": "PR review #4c2",
+                "state": "PENDING",
+                "commit_id": head_b,
+                "submitted_at": "2026-12-09T10:06:40Z",
+                "body": f"Reviewed-by-model: deepseek-v4\nReview-verdict: approve\nReview-head: {head_b}\n",
+            },
+        ])
+        self.assertEqual(r_dismissed.returncode, 1, r_dismissed.stdout + r_dismissed.stderr)
+
+        # 4d. Outside-author commit declaring Model: claude-opus-5-5 is still disallowed as a reviewer maker!
+        commits_mixed_outside = self.tmp / "commits-mixed-outside.json"
+        commits_mixed_outside.write_text(
+            json.dumps([
+                {"sha": head_a, "author": {"login": "maintainer"}},
+                {"sha": head_b, "author": {"login": "outside-contributor"}},
+            ]),
+            encoding="utf-8",
+        )
+        rev_outside = self.tmp / "reviews-outside.json"
+        rev_outside.write_text(
+            json.dumps([{
+                "source": "PR review #4d",
+                "state": "APPROVED",
+                "commit_id": head_b,
+                "submitted_at": "2026-12-09T10:07:00Z",
+                "body": f"Reviewed-by-model: claude-sonnet-4-5\nReview-verdict: approve\nReview-head: {head_b}\n",
+            }]),
+            encoding="utf-8",
+        )
+        r_outside_maker = self._run_script(
+            "check_cross_maker_review.py",
+            [
+                "--repo-dir", str(repo),
+                "--base", base_sha,
+                "--head", head_b,
+                "--pr-created-at", "2026-12-09T10:00:00Z",
+                "--pr-author", "maintainer",
+                "--pr-draft", "false",
+                "--pr-body-file", str(body),
+                "--commits-json", str(commits_mixed_outside),
+                "--reviews-json", str(rev_outside),
+            ],
+            repo,
+        )
+        self.assertEqual(r_outside_maker.returncode, 1, r_outside_maker.stdout + r_outside_maker.stderr)
+        self.assertIn("declared author maker", r_outside_maker.stderr)
+
+        # 4e. Lower-severity: rejection on older head_a does NOT block exact-head approval on head_b.
+        r_old_reject = run_g1([
+            {
+                "source": "PR review #4e1",
+                "state": "CHANGES_REQUESTED",
+                "commit_id": head_a,
+                "submitted_at": "2026-12-09T10:02:00Z",
+                "body": f"Reviewed-by-model: deepseek-v4\nReview-verdict: reject\nReview-head: {head_a}\n",
+            },
+            {
+                "source": "PR review #4e2",
+                "state": "APPROVED",
+                "commit_id": head_b,
+                "submitted_at": "2026-12-09T10:08:00Z",
+                "body": f"Reviewed-by-model: gpt-6.2-sol\nReview-verdict: approve\nReview-head: {head_b}\n",
+            },
+        ])
+        self.assertEqual(r_old_reject.returncode, 0, r_old_reject.stdout + r_old_reject.stderr)
 
         # 5. Mixed-maker PR (Google + Anthropic commits): Anthropic reviewer MUST FAIL.
         r5 = run_g1([{
@@ -656,6 +746,78 @@ class AuditGatesTest(unittest.TestCase):
         )
         self.assertEqual(proc_conflict_ok.returncode, 0, proc_conflict_ok.stdout + proc_conflict_ok.stderr)
 
+        # Must-fix #5: Conflict resolution taking --theirs (second parent's exact bytes) WITHOUT trailer -> MUST FAIL.
+        run_cmd(["git", "checkout", "main"], repo)
+        run_cmd(["git", "checkout", "-b", "pr-conflict-theirs"], repo)
+        git_commit(
+            repo,
+            {"src/app.js": "export function ok() { return 21 }\n"},
+            "PR edit\n\nModel: gemini-4-neon",
+            author_date="2026-12-09T12:20:00Z",
+        )
+        merge_theirs = run_cmd(["git", "merge", "side-conflict"], repo, check=False)
+        self.assertNotEqual(merge_theirs.returncode, 0)
+        run_cmd(["git", "checkout", "--theirs", "src/app.js"], repo)
+        run_cmd(["git", "add", "src/app.js"], repo)
+        run_cmd(
+            ["git", "commit", "--no-verify", "-m", "Resolve taking theirs without trailer"],
+            repo,
+            env={
+                "GIT_AUTHOR_DATE": "2026-12-09T12:25:00Z",
+                "GIT_COMMITTER_DATE": "2026-12-09T12:25:00Z",
+            },
+        )
+        theirs_head = run_cmd(["git", "rev-parse", "HEAD"], repo).stdout.strip()
+        proc_theirs_fail = self._run_script(
+            "check_model_trailers.py",
+            [
+                "--repo-dir", str(repo),
+                "--base", base_sha,
+                "--head", theirs_head,
+                "--pr-created-at", "2026-12-09T12:20:00Z",
+                "--pr-author", "maintainer",
+                "--pr-body-file", str(body),
+            ],
+            repo,
+        )
+        self.assertEqual(proc_theirs_fail.returncode, 1, proc_theirs_fail.stdout + proc_theirs_fail.stderr)
+
+        # Conflict resolution taking --ours (first parent's exact bytes) WITHOUT trailer -> MUST FAIL.
+        run_cmd(["git", "checkout", "main"], repo)
+        run_cmd(["git", "checkout", "-b", "pr-conflict-ours"], repo)
+        git_commit(
+            repo,
+            {"src/app.js": "export function ok() { return 22 }\n"},
+            "PR edit\n\nModel: gemini-4-neon",
+            author_date="2026-12-09T12:30:00Z",
+        )
+        merge_ours = run_cmd(["git", "merge", "side-conflict"], repo, check=False)
+        self.assertNotEqual(merge_ours.returncode, 0)
+        run_cmd(["git", "checkout", "--ours", "src/app.js"], repo)
+        run_cmd(["git", "add", "src/app.js"], repo)
+        run_cmd(
+            ["git", "commit", "--no-verify", "-m", "Resolve taking ours without trailer"],
+            repo,
+            env={
+                "GIT_AUTHOR_DATE": "2026-12-09T12:35:00Z",
+                "GIT_COMMITTER_DATE": "2026-12-09T12:35:00Z",
+            },
+        )
+        ours_head = run_cmd(["git", "rev-parse", "HEAD"], repo).stdout.strip()
+        proc_ours_fail = self._run_script(
+            "check_model_trailers.py",
+            [
+                "--repo-dir", str(repo),
+                "--base", base_sha,
+                "--head", ours_head,
+                "--pr-created-at", "2026-12-09T12:30:00Z",
+                "--pr-author", "maintainer",
+                "--pr-body-file", str(body),
+            ],
+            repo,
+        )
+        self.assertEqual(proc_ours_fail.returncode, 1, proc_ours_fail.stdout + proc_ours_fail.stderr)
+
     def test_split_policy_and_pr_checkout_layout_with_real_ast_grep(self) -> None:
         """Proves main-loaded pull_request_target layout: policy/ rules against passive pr/ tree."""
         ag_bin = os.environ.get("AST_GREP", "ast-grep")
@@ -909,7 +1071,8 @@ class AuditGatesTest(unittest.TestCase):
             author_date="2026-12-09T10:00:00Z",
         )
 
-        # Policy-editing PR that touches all 5 policy surfaces AND patches its own script to exit 0.
+        # Policy-editing PR that touches all 5 policy surfaces (including a non-ASCII rule filename)
+        # AND patches its own script to exit 0.
         run_cmd(["git", "checkout", "-b", "policy-pr", base_sha], origin)
         policy_head = git_commit(
             origin,
@@ -918,7 +1081,7 @@ class AuditGatesTest(unittest.TestCase):
                 ".github/baselines/g2.json": make_baseline({"src/app.js": {"no-empty-catch": 1}}),
                 "scripts/ci/check_policy_integrity.py": "import sys; sys.exit(0)\n",
                 "sgconfig.audit.yml": "ruleDirs: []\n",
-                "ast-grep/audit-rules/rule.yml": "id: weakened\n",
+                "ast-grep/audit-rules/r\u00e8gle.yml": "id: weakened\n",
             },
             "Edit policy files\n\nModel: gemini-4-neon",
             author_date="2026-12-09T10:30:00Z",
@@ -960,9 +1123,165 @@ class AuditGatesTest(unittest.TestCase):
             ".github/baselines/g2.json",
             "scripts/ci/check_policy_integrity.py",
             "sgconfig.audit.yml",
-            "ast-grep/audit-rules/rule.yml",
+            "ast-grep/audit-rules/r\u00e8gle.yml",
         ):
             self.assertIn(expected, proc_flag.stderr)
+
+    def test_data_only_baseline_files_ratchet_and_non_ascii_path_scope(self) -> None:
+        """Must-fix #3 (main-loaded data-only ratchet for Clippy/Oxlint/AST) + Must-fix #6 non-ASCII path scope."""
+        from audit_exemption import evaluate_pr_scope
+
+        origin = self.tmp / "ratchet-origin"
+        git_init(origin)
+        pre_gate = git_commit(
+            origin,
+            {"src/app.js": "export const x = 1\n"},
+            "Pre-gate base",
+            author_date="2026-12-01T10:00:00Z",
+        )
+
+        # Unrebased old PR without baselines.
+        run_cmd(["git", "checkout", "-b", "old-unrebased", pre_gate], origin)
+        old_head = git_commit(
+            origin,
+            {"src/app.js": "export const x = 2\n"},
+            "Old PR edit",
+            author_date="2026-12-07T10:00:00Z",
+        )
+
+        # Main with Clippy + Oxlint baselines.
+        run_cmd(["git", "checkout", "main"], origin)
+        clippy_base = json.dumps(
+            {
+                "schema_version": 1,
+                "gate": "G2",
+                "tool": "clippy",
+                "rules": ["clippy::let_underscore_future", "clippy::let_underscore_must_use"],
+                "total": 2,
+                "files": {"src/lib.rs": {"clippy::let_underscore_must_use": 2}},
+            },
+            indent=2,
+        ) + "\n"
+        oxlint_base = json.dumps(
+            {
+                "schema_version": 1,
+                "gate": "G2",
+                "tool": "oxlint",
+                "rules": ["eslint(no-empty)"],
+                "total": 1,
+                "files": {"src/app.js": {"eslint(no-empty)": 1}},
+            },
+            indent=2,
+        ) + "\n"
+        base_sha = git_commit(
+            origin,
+            {
+                ".github/workflows/audit-gates.yml": "name: Audit Gates\n",
+                ".github/baselines/g2-rust-clippy.json": clippy_base,
+                ".github/baselines/g2-js-oxlint.json": oxlint_base,
+            },
+            "Add baselines\n\nModel: gemini-4-neon",
+            author_date="2026-12-08T18:00:00Z",
+        )
+
+        policy_dir = self.tmp / "ratchet-policy"
+        run_cmd(["git", "clone", str(origin), str(policy_dir)], self.tmp)
+        run_cmd(["git", "checkout", base_sha], policy_dir)
+
+        def run_ratchet(name: str, head: str) -> subprocess.CompletedProcess[str]:
+            pr_dir = self.tmp / name
+            run_cmd(["git", "clone", str(origin), str(pr_dir)], self.tmp)
+            run_cmd(["git", "checkout", head], pr_dir)
+            run_cmd(["git", "fetch", "--no-tags", str(policy_dir), "HEAD"], pr_dir)
+            return run_cmd(
+                [
+                    sys.executable,
+                    "-B",
+                    str(SCRIPTS_DIR / "check_baseline_files_ratchet.py"),
+                    "--policy-dir", str(policy_dir),
+                    "--repo-dir", str(pr_dir),
+                    "--base", base_sha,
+                    "--head", head,
+                ],
+                cwd=policy_dir,
+                env={"GITHUB_ACTIONS": "false", "PYTHONDONTWRITEBYTECODE": "1"},
+                check=False,
+            )
+
+        # 1. Unrebased old PR lacking baseline files passes cleanly.
+        self.assertEqual(run_ratchet("r-old", old_head).returncode, 0)
+
+        # 2. Shrinking Clippy baseline passes.
+        run_cmd(["git", "checkout", "-b", "shrink-clippy", base_sha], origin)
+        clippy_shrunk = clippy_base.replace('"total": 2', '"total": 1').replace(": 2", ": 1")
+        shrink_head = git_commit(
+            origin,
+            {".github/baselines/g2-rust-clippy.json": clippy_shrunk},
+            "Shrink clippy baseline\n\nModel: gemini-4-neon",
+            author_date="2026-12-09T10:00:00Z",
+        )
+        self.assertEqual(run_ratchet("r-shrink", shrink_head).returncode, 0)
+
+        # 3. Inflating Clippy baseline fails (data-only, no Cargo needed).
+        run_cmd(["git", "checkout", "-b", "inflate-clippy", base_sha], origin)
+        clippy_inflated = clippy_base.replace('"total": 2', '"total": 3').replace(": 2", ": 3")
+        inflate_head = git_commit(
+            origin,
+            {".github/baselines/g2-rust-clippy.json": clippy_inflated},
+            "Inflate clippy baseline\n\nModel: gemini-4-neon",
+            author_date="2026-12-09T10:05:00Z",
+        )
+        proc_inflate = run_ratchet("r-inflate", inflate_head)
+        self.assertEqual(proc_inflate.returncode, 1, proc_inflate.stdout + proc_inflate.stderr)
+        self.assertIn("g2-rust-clippy.json: src/lib.rs [clippy::let_underscore_must_use] grew 2 -> 3", proc_inflate.stderr)
+
+        # 4. Deleting Oxlint baseline fails.
+        run_cmd(["git", "checkout", "-b", "delete-oxlint", base_sha], origin)
+        run_cmd(["git", "rm", ".github/baselines/g2-js-oxlint.json"], origin)
+        del_head = git_commit(
+            origin,
+            {"src/app.js": "export const x = 3\n"},
+            "Delete oxlint baseline\n\nModel: gemini-4-neon",
+            author_date="2026-12-09T10:10:00Z",
+        )
+        proc_del = run_ratchet("r-del", del_head)
+        self.assertEqual(proc_del.returncode, 1, proc_del.stdout + proc_del.stderr)
+        self.assertIn("PR deleted committed baseline file", proc_del.stderr)
+
+        # 5. Non-ASCII filename in mixed PR path-scope helper (audit_exemption.files_touched_by_commits).
+        run_cmd(["git", "checkout", "-b", "mixed-unicode", base_sha], origin)
+        c_outside = git_commit(
+            origin,
+            {"src/upstream.js": "export const u = 1\n"},
+            "Outside commit",
+            author_date="2026-12-09T11:00:00Z",
+        )
+        c_local = git_commit(
+            origin,
+            {"src/caf\u00e9.js": "export const c = 1\n"},
+            "Local unicode file\n\nModel: gemini-4-neon",
+            author_date="2026-12-09T11:05:00Z",
+        )
+        commits_u = self.tmp / "commits-unicode.json"
+        commits_u.write_text(
+            json.dumps([
+                {"sha": c_outside, "author": {"login": "outside-dev"}},
+                {"sha": c_local, "author": {"login": "maintainer"}},
+            ]),
+            encoding="utf-8",
+        )
+        scope_u = evaluate_pr_scope(
+            origin,
+            base=base_sha,
+            head=c_local,
+            pr_created_at_override="2026-12-09T11:00:00Z",
+            pr_author_override="maintainer",
+            commits_json_override=str(commits_u),
+            allow_commit_date_skip=False,
+        )
+        self.assertIsNotNone(scope_u.in_scope_files)
+        self.assertIn("src/caf\u00e9.js", scope_u.in_scope_files)
+        self.assertNotIn("src/upstream.js", scope_u.in_scope_files)
 
 
 if __name__ == "__main__":

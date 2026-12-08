@@ -4,12 +4,15 @@
 What G1 proves (and its trust boundary):
 - G1 checks that a review record names the exact 40-char head SHA (and matching GitHub review
   `commit_id` on PR reviews) and a declared reviewer maker that differs from EVERY declared author
-  maker (`Lead-model:` and commit `Model:` trailers).
+  maker (`Lead-model:` and `Model:` trailers across all commits on a non-exempt PR).
 - It cannot prove who wrote the record. The maintainer's merge is the trust boundary.
-- Approvals without an exact 40-char `Review-head` fail so approvals cannot outlive the code they
-  reviewed.
-- Reviews and comments are ordered chronologically by timestamp so the latest verdict per reviewer
-  model wins across both surfaces.
+- Dismissed and pending GitHub reviews are ignored completely.
+- Rejections are head-scoped: a rejection counts only for the exact head SHA it names, so a
+  rejection on an older head does not block a newer head.
+- Approvals without an exact 40-char `Review-head` fail (including on drafts, distinguishing
+  "no review yet" from an invalid headless/malformed review).
+- Reviews and comments are ordered chronologically by timestamp so the latest exact-head verdict
+  per reviewer model wins across both surfaces.
 """
 
 from __future__ import annotations
@@ -50,7 +53,7 @@ class ReviewEntry:
     approved: bool
     rejected: bool
     timestamp: datetime
-    head_status: str  # "exact", "missing_head", "stale_head", "stale_commit_id", "missing_commit_id"
+    head_status: str  # "exact", "missing_head", "invalid_head", "stale_head", "stale_commit_id", "missing_commit_id"
 
 
 def parse_timestamp(raw: str | None) -> datetime:
@@ -72,6 +75,10 @@ def parse_review_text(
     review_commit_id: str | None = None,
     is_github_review: bool = False,
 ) -> list[ReviewEntry]:
+    gh_state = (github_review_state or "").upper()
+    if is_github_review and gh_state in ("DISMISSED", "PENDING"):
+        return []
+
     cleaned = strip_html_comments(text)
     models = [normalize_model_name(m.group(1)) for m in REVIEWED_BY_RE.finditer(cleaned)]
     if not models:
@@ -79,7 +86,6 @@ def parse_review_text(
 
     verdict_match = REVIEW_VERDICT_RE.search(cleaned)
     verdict = verdict_match.group(1).strip().lower() if verdict_match else ""
-    gh_state = (github_review_state or "").upper()
 
     if verdict in REJECT_VERDICTS or gh_state == "CHANGES_REQUESTED":
         approved, rejected = False, True
@@ -94,7 +100,9 @@ def parse_review_text(
         head_status = "missing_head"
     else:
         cited = head_match.group(1).lower()
-        if len(cited) != 40 or cited != head_lower:
+        if len(cited) != 40:
+            head_status = "invalid_head"
+        elif cited != head_lower:
             head_status = "stale_head"
         elif is_github_review:
             if not review_commit_id:
@@ -233,8 +241,9 @@ def main() -> int:
         return 0
 
     lead_models = extract_lead_models_from_body(scope.pr_body)
+    # Build author_makers from EVERY declared author on a non-exempt PR (including exempt/outside commits).
     commit_models = [
-        m for c in scope.in_scope_commits for m in c.trailers.get("model", [])
+        m for c in scope.commits for m in c.trailers.get("model", [])
     ]
 
     lead_makers = {model_maker(m) for m in lead_models if model_maker(m)}
@@ -259,34 +268,45 @@ def main() -> int:
         )
         return 1
 
-    # Chronologically ordered across both PR reviews and comments; latest record per model wins.
-    latest_by_model: dict[str, ReviewEntry] = {}
+    # Chronologically ordered across both PR reviews and comments; latest exact-head record per model wins.
+    latest_exact_by_model: dict[str, ReviewEntry] = {}
+    latest_any_by_model: dict[str, ReviewEntry] = {}
     for entry in reviews:
-        latest_by_model[entry.model.lower()] = entry
+        key = entry.model.lower()
+        latest_any_by_model[key] = entry
+        if entry.head_status == "exact":
+            latest_exact_by_model[key] = entry
 
-    active_reviews = list(latest_by_model.values())
-    # Disallow EVERY declared author maker (including mixed-maker non-lead commit authors).
+    # Disallow EVERY declared author maker (including mixed-maker and outside-author commits).
     disallowed_makers = author_makers
 
     valid_cross_maker: list[ReviewEntry] = []
     same_maker_reviews: list[ReviewEntry] = []
-    bad_head_reviews: list[ReviewEntry] = []
     rejected_reviews: list[ReviewEntry] = []
+    invalid_head_reviews: list[ReviewEntry] = []
+    stale_head_reviews: list[ReviewEntry] = []
 
-    for entry in active_reviews:
+    for entry in latest_exact_by_model.values():
         if entry.rejected:
             rejected_reviews.append(entry)
         elif entry.approved:
-            if entry.head_status != "exact":
-                bad_head_reviews.append(entry)
-            elif entry.maker in disallowed_makers:
+            if entry.maker in disallowed_makers:
                 same_maker_reviews.append(entry)
             else:
                 valid_cross_maker.append(entry)
 
+    for key, entry in latest_any_by_model.items():
+        if key in latest_exact_by_model:
+            continue
+        if entry.approved:
+            if entry.head_status in ("missing_head", "invalid_head", "missing_commit_id"):
+                invalid_head_reviews.append(entry)
+            elif entry.head_status in ("stale_head", "stale_commit_id"):
+                stale_head_reviews.append(entry)
+
     if rejected_reviews:
         print(
-            "G1 FAIL: latest review verdict rejects or requests changes: "
+            "G1 FAIL: latest exact-head review verdict rejects or requests changes: "
             + ", ".join(f"{r.model} ({r.source})" for r in rejected_reviews),
             file=sys.stderr,
         )
@@ -306,14 +326,31 @@ def main() -> int:
         print(
             "G1 FAIL: review is from a declared author maker "
             f"(author maker(s)={sorted(author_makers)}, reviewer={[(r.model, r.maker) for r in same_maker_reviews]}). "
-            "An attestation from a maker not in author_makers is required.",
+            "A review record from a maker not in author_makers is required.",
+            file=sys.stderr,
+        )
+        return 1
+
+    if invalid_head_reviews:
+        details = ", ".join(f"{r.model} ({r.source}: {r.head_status})" for r in invalid_head_reviews)
+        print(
+            f"G1 FAIL: invalid review record without an exact 40-char Review-head ({details}). "
+            f"Every approval must name:\n"
+            f"  Reviewed-by-model: <model-from-different-maker>\n"
+            f"  Review-verdict: approve\n"
+            f"  Review-head: {scope.head_sha}",
             file=sys.stderr,
         )
         return 1
 
     if scope.pr_draft:
+        stale_note = ""
+        if stale_head_reviews:
+            details = ", ".join(f"{r.model} ({r.source}: {r.head_status})" for r in stale_head_reviews)
+            stale_note = f" (older-head review(s) superseded by current draft head: {details})"
         print(
-            f"G1 PASS (draft): declared author maker(s)={', '.join(sorted(author_makers))} validated. "
+            f"G1 PASS (draft): no review recorded yet for head {scope.head_sha}; "
+            f"declared author maker(s)={', '.join(sorted(author_makers))} validated{stale_note}. "
             f"Before marking ready for review, record an exact-head review (maker not in "
             f"{sorted(disallowed_makers)}) containing:\n"
             f"  Reviewed-by-model: <model-from-different-maker>\n"
@@ -325,12 +362,12 @@ def main() -> int:
         return 0
 
     bad_head_note = ""
-    if bad_head_reviews:
-        details = ", ".join(f"{r.model} ({r.source}: {r.head_status})" for r in bad_head_reviews)
-        bad_head_note = f" (rejected non-exact-head approval(s): {details})"
+    if stale_head_reviews:
+        details = ", ".join(f"{r.model} ({r.source}: {r.head_status})" for r in stale_head_reviews)
+        bad_head_note = f" (rejected stale-head approval(s): {details})"
 
     print(
-        f"G1 FAIL: no approving exact-head cross-maker attestation found for declared author maker(s) "
+        f"G1 FAIL: no approving exact-head cross-maker review record found for declared author maker(s) "
         f"{sorted(author_makers)} at head {scope.head_sha}{bad_head_note}. Post a review or comment with:\n"
         f"  Reviewed-by-model: <model-from-different-maker>\n"
         f"  Review-verdict: approve\n"

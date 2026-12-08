@@ -11,9 +11,9 @@ Exemption policy shared by audit gates (G1, G2, G3, G12):
    git author names or emails).
 4. Outside-author exemptions compare each commit's authenticated GitHub `author.login` against the
    PR author's login at runtime (never hardcoding any person's name, login, or email).
-5. Clean merge commits (empty `git diff-tree --cc`) do not require model trailers, whereas merge
-   commits with conflict resolutions or locally authored edits (`git diff-tree --cc` non-empty)
-   remain in scope.
+5. Merge commits stay in G12 scope unless `git merge-tree --write-tree <p1> <p2>` proves the merge
+   was conflict-free and its tree matches the automatic merge tree byte-for-byte (catching custom
+   conflict resolutions, `--ours`/`--theirs` parent selections, evil merges, and octopus merges).
 """
 
 from __future__ import annotations
@@ -313,19 +313,50 @@ class PrScope:
         return bool(self.commits) and not self.in_scope_commits
 
 
-def merge_commit_local_files(root: Path, sha: str) -> list[str]:
-    """Return files modified by conflict resolutions or evil-merge edits in a merge commit."""
-    proc = run_git(root, ["diff-tree", "--cc", "--no-commit-id", "--name-only", "-r", sha], check=False)
-    files: list[str] = []
-    for line in proc.stdout.splitlines():
-        path = line.strip()
-        if path:
-            files.append(os.path.normpath(path).replace("\\", "/"))
-    return sorted(set(files))
+def is_provably_clean_merge(root: Path, sha: str, parents: list[str]) -> bool:
+    """Return True only when a 2-parent merge is provably conflict-free and identical to the auto-merge tree."""
+    if len(parents) != 2:
+        return False
+    mt = run_git(root, ["merge-tree", "--write-tree", parents[0], parents[1]], check=False)
+    if mt.returncode != 0:
+        return False
+    lines = [ln.strip() for ln in mt.stdout.splitlines() if ln.strip()]
+    if not lines:
+        return False
+    clean_tree = lines[0]
+    actual = run_git(root, ["rev-parse", f"{sha}^{{tree}}"], check=False)
+    if actual.returncode != 0:
+        return False
+    return bool(clean_tree and clean_tree == actual.stdout.strip())
+
+
+def merge_commit_local_files(root: Path, sha: str, parents: list[str]) -> list[str]:
+    """Return files modified by conflict resolutions or local edits in an in-scope merge commit (NUL-safe)."""
+    files: set[str] = set()
+    proc = run_git(root, ["diff-tree", "--cc", "--no-commit-id", "--name-only", "-r", "-z", sha], check=False)
+    for raw in proc.stdout.split("\0"):
+        if raw:
+            files.add(os.path.normpath(raw).replace("\\", "/"))
+    if len(parents) == 2:
+        # Also include conflicted paths from merge-tree (covers --ours / --theirs parent selections).
+        mt = run_git(root, ["merge-tree", "--write-tree", "--name-only", "-z", parents[0], parents[1]], check=False)
+        if mt.returncode != 0:
+            # Output format: <tree>\0<conflicted1>\0<conflicted2>\0\0<messages>
+            parts = mt.stdout.split("\0")
+            for raw in parts[1:]:
+                if not raw:
+                    break
+                files.add(os.path.normpath(raw).replace("\\", "/"))
+        if not files:
+            diff_p1 = run_git(root, ["diff", "--no-renames", "--name-only", "-z", parents[0], sha], check=False)
+            for raw in diff_p1.stdout.split("\0"):
+                if raw:
+                    files.add(os.path.normpath(raw).replace("\\", "/"))
+    return sorted(files)
 
 
 def load_git_commits(root: Path, base: str, head: str) -> list[CommitInfo]:
-    """Read commits in base..head, keeping non-merge commits and merge commits with local edits."""
+    """Read commits in base..head, skipping only provably clean automatic merges."""
     fmt = "%H%x1f%P%x1f%aI%x1f%an%x1f%ae%x1f%s%x1f%B%x1e"
     proc = run_git(root, ["rev-list", "--reverse", f"--format={fmt}", f"{base}..{head}"])
     commits: list[CommitInfo] = []
@@ -344,10 +375,9 @@ def load_git_commits(root: Path, base: str, head: str) -> list[CommitInfo]:
         is_merge = len(parents) >= 2
         merge_files: list[str] = []
         if is_merge:
-            merge_files = merge_commit_local_files(root, sha)
-            if not merge_files:
-                # Pure clean merge with no conflict resolution or local edits.
+            if is_provably_clean_merge(root, sha, parents):
                 continue
+            merge_files = merge_commit_local_files(root, sha, parents)
         commits.append(
             CommitInfo(
                 sha=sha,
@@ -381,11 +411,15 @@ def files_touched_by_commits(root: Path, commits: list[CommitInfo]) -> set[str]:
         if commit.is_merge:
             touched.update(commit.merge_edited_files)
             continue
-        proc = run_git(root, ["diff-tree", "--no-commit-id", "--name-only", "-r", "--root", commit.sha], check=False)
-        for line in proc.stdout.splitlines():
-            path = line.strip()
-            if path:
-                touched.add(os.path.normpath(path).replace("\\", "/"))
+        proc = run_git(
+            root,
+            ["diff-tree", "--no-commit-id", "--name-only", "-r", "--root", "-z", commit.sha],
+            check=False,
+        )
+        # With -z, diff-tree outputs "<sha>\0<file1>\0<file2>\0" (or just "<file1>\0..." with --no-commit-id).
+        for raw in proc.stdout.split("\0"):
+            if raw:
+                touched.add(os.path.normpath(raw).replace("\\", "/"))
     return touched
 
 

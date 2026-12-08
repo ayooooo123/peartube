@@ -1279,6 +1279,206 @@ class AuditGatesTest(unittest.TestCase):
         self.assertIn("src/caf\u00e9.js", scope_u.in_scope_files)
         self.assertNotIn("src/upstream.js", scope_u.in_scope_files)
 
+    def test_merge_commit_checkout_g1_g12_and_baselines(self) -> None:
+        """Simulates GitHub's default refs/pull/N/merge checkout (HEAD^1=main, HEAD^2=pr_head)."""
+        repo = self.tmp / "merge-checkout"
+        git_init(repo)
+
+        def clippy_doc(n: int) -> str:
+            return json.dumps(
+                {
+                    "schema_version": 1,
+                    "gate": "G2",
+                    "tool": "clippy",
+                    "rules": ["clippy::let_underscore_must_use"],
+                    "total": n,
+                    "files": {"src/lib.rs": {"clippy::let_underscore_must_use": n}},
+                },
+                indent=2,
+            ) + "\n"
+
+        # 0. Pre-gate commit (before audit-gates or baselines existed).
+        pre_gate = git_commit(
+            repo,
+            {"src/app.js": "export const v = 0\n"},
+            "Pre-gate base",
+            author_date="2026-12-01T10:00:00Z",
+        )
+        run_cmd(["git", "checkout", "-b", "old-no-gates", pre_gate], repo)
+        old_no_gates_head = git_commit(
+            repo,
+            {"src/app.js": "export const v = 1\n"},
+            "Old PR without gate files or Model trailer",
+            author_date="2026-12-07T10:00:00Z",
+        )
+
+        # 1. Land gates on main with baseline=3.
+        run_cmd(["git", "checkout", "main"], repo)
+        mb_sha = git_commit(
+            repo,
+            {
+                ".github/workflows/audit-gates.yml": "name: Audit Gates\n",
+                ".github/baselines/g2-rust-clippy.json": clippy_doc(3),
+                "src/other.rs": "fn o() {}\n",
+            },
+            "Land audit gates\n\nModel: gemini-4-neon",
+            author_date="2026-12-08T10:00:00Z",
+        )
+
+        # 2. Old PR branched from mb_sha (baseline=3), touches only src/other.rs (baseline unchanged).
+        run_cmd(["git", "checkout", "-b", "old-unchanged-bl", mb_sha], repo)
+        old_unchanged_head = git_commit(
+            repo,
+            {"src/other.rs": "fn o() { /* edit */ }\n"},
+            "Old PR touching unrelated file\n\nModel: gemini-4-neon",
+            author_date="2026-12-08T11:00:00Z",
+        )
+
+        # 3. Main shrinks baseline 3 -> 1.
+        run_cmd(["git", "checkout", "main"], repo)
+        main_sha = git_commit(
+            repo,
+            {".github/baselines/g2-rust-clippy.json": clippy_doc(1)},
+            "Shrink baseline 3->1\n\nModel: gemini-4-neon",
+            author_date="2026-12-08T12:00:00Z",
+        )
+
+        # 4. Post-cutoff PR branched from main_sha: (a) clean PR for G1/G12, (b) PR raising baseline 1 -> 2.
+        run_cmd(["git", "checkout", "-b", "pr-clean", main_sha], repo)
+        pr_clean_head = git_commit(
+            repo,
+            {"src/other.rs": "fn o() { /* clean */ }\n"},
+            "Clean PR\n\nModel: gemini-4-neon",
+            author_date="2026-12-08T13:00:00Z",
+        )
+        run_cmd(["git", "checkout", "-b", "pr-raise-bl", main_sha], repo)
+        pr_raise_head = git_commit(
+            repo,
+            {".github/baselines/g2-rust-clippy.json": clippy_doc(2)},
+            "Raise baseline 1->2\n\nModel: gemini-4-neon",
+            author_date="2026-12-08T13:10:00Z",
+        )
+
+        empty_clippy = self.tmp / "merge-empty-clippy.jsonl"
+        empty_clippy.write_text("", encoding="utf-8")
+
+        def make_merge_checkout(pr_head: str) -> str:
+            run_cmd(["git", "checkout", "--detach", main_sha], repo)
+            # Synthetic merge commit has NO Model: trailer, just like GitHub's refs/pull/N/merge.
+            run_cmd(["git", "merge", "--no-ff", "-m", "Merge PR into main", pr_head], repo)
+            m_sha = run_cmd(["git", "rev-parse", "HEAD"], repo).stdout.strip()
+            self.assertEqual(run_cmd(["git", "rev-parse", "HEAD^1"], repo).stdout.strip(), main_sha)
+            self.assertEqual(run_cmd(["git", "rev-parse", "HEAD^2"], repo).stdout.strip(), pr_head)
+            return m_sha
+
+        # Case A: Old unrebased head without gate files -> merge tree HAS main's baselines; passes cleanly.
+        make_merge_checkout(old_no_gates_head)
+        self.assertTrue((repo / ".github/baselines/g2-rust-clippy.json").is_file())
+        ev_old = self.tmp / "ev-old.json"
+        ev_old.write_text(json.dumps({
+            "pull_request": {
+                "number": 10,
+                "created_at": "2026-12-07T10:00:00Z",
+                "draft": False,
+                "user": {"login": "maintainer"},
+                "body": "",
+                "base": {"sha": main_sha, "ref": "main"},
+                "head": {"sha": old_no_gates_head},
+            }
+        }), encoding="utf-8")
+        r_a1 = self._run_script("check_baseline_files_ratchet.py", ["--repo-dir", str(repo), "--base", "HEAD^1", "--event-path", str(ev_old)], repo)
+        self.assertEqual(r_a1.returncode, 0, r_a1.stdout + r_a1.stderr)
+        r_a2 = self._run_script("check_audit_baseline.py", ["--repo-dir", str(repo), "--gate", "G2", "--tool", "clippy", "--base", "HEAD^1", "--event-path", str(ev_old), "--input-json", str(empty_clippy), "--baseline", ".github/baselines/g2-rust-clippy.json"], repo)
+        self.assertEqual(r_a2.returncode, 0, r_a2.stdout + r_a2.stderr)
+        self.assertIn("SKIP", r_a2.stdout)
+        r_a3 = self._run_script("check_model_trailers.py", ["--repo-dir", str(repo), "--base", "HEAD^1", "--event-path", str(ev_old)], repo)
+        self.assertEqual(r_a3.returncode, 0, r_a3.stdout + r_a3.stderr)
+        self.assertIn("G12 SKIP", r_a3.stdout)
+
+        # Case B: Unchanged baseline on old head (mb=3, main=1) -> merge tree has main's copy (1); passes cleanly.
+        make_merge_checkout(old_unchanged_head)
+        self.assertEqual(json.loads((repo / ".github/baselines/g2-rust-clippy.json").read_text(encoding="utf-8"))["total"], 1)
+        ev_unch = self.tmp / "ev-unch.json"
+        ev_unch.write_text(json.dumps({
+            "pull_request": {
+                "number": 11,
+                "created_at": "2026-12-07T11:00:00Z",
+                "draft": False,
+                "user": {"login": "maintainer"},
+                "body": "Lead-model: gemini-4-neon\n",
+                "base": {"sha": main_sha, "ref": "main"},
+                "head": {"sha": old_unchanged_head},
+            }
+        }), encoding="utf-8")
+        r_b1 = self._run_script("check_baseline_files_ratchet.py", ["--repo-dir", str(repo), "--base", "HEAD^1", "--event-path", str(ev_unch)], repo)
+        self.assertEqual(r_b1.returncode, 0, r_b1.stdout + r_b1.stderr)
+        r_b2 = self._run_script("check_audit_baseline.py", ["--repo-dir", str(repo), "--gate", "G2", "--tool", "clippy", "--base", "HEAD^1", "--event-path", str(ev_unch), "--input-json", str(empty_clippy), "--baseline", ".github/baselines/g2-rust-clippy.json"], repo)
+        self.assertEqual(r_b2.returncode, 0, r_b2.stdout + r_b2.stderr)
+
+        # Case C: Edited baseline above main (1 -> 2) in merge checkout -> FAILS before exemption in BOTH scripts.
+        make_merge_checkout(pr_raise_head)
+        ev_raise = self.tmp / "ev-raise.json"
+        ev_raise.write_text(json.dumps({
+            "pull_request": {
+                "number": 12,
+                "created_at": "2026-12-07T11:00:00Z",
+                "draft": False,
+                "user": {"login": "maintainer"},
+                "body": "Lead-model: gemini-4-neon\n",
+                "base": {"sha": main_sha, "ref": "main"},
+                "head": {"sha": pr_raise_head},
+            }
+        }), encoding="utf-8")
+        r_c1 = self._run_script("check_baseline_files_ratchet.py", ["--repo-dir", str(repo), "--base", "HEAD^1", "--event-path", str(ev_raise)], repo)
+        self.assertEqual(r_c1.returncode, 1, r_c1.stdout + r_c1.stderr)
+        r_c2 = self._run_script("check_audit_baseline.py", ["--repo-dir", str(repo), "--gate", "G2", "--tool", "clippy", "--base", "HEAD^1", "--event-path", str(ev_raise), "--input-json", str(empty_clippy), "--baseline", ".github/baselines/g2-rust-clippy.json"], repo)
+        self.assertEqual(r_c2.returncode, 1, r_c2.stdout + r_c2.stderr)
+
+        # Case D: G1 & G12 in merge-commit checkout -> uses HEAD^2 (pr_clean_head), NEVER merge HEAD!
+        merge_sha = make_merge_checkout(pr_clean_head)
+        ev_clean = self.tmp / "ev-clean.json"
+        ev_clean.write_text(json.dumps({
+            "pull_request": {
+                "number": 13,
+                "created_at": "2026-12-08T13:00:00Z",
+                "draft": False,
+                "user": {"login": "maintainer"},
+                "body": "Lead-model: gemini-4-neon\n",
+                "base": {"sha": main_sha, "ref": "main"},
+                "head": {"sha": pr_clean_head},
+            }
+        }), encoding="utf-8")
+        # G12 checks HEAD^1..HEAD^2 only (does not choke on synthetic merge commit lacking Model: trailer).
+        r_d_g12 = self._run_script("check_model_trailers.py", ["--repo-dir", str(repo), "--base", "HEAD^1", "--event-path", str(ev_clean)], repo)
+        self.assertEqual(r_d_g12.returncode, 0, r_d_g12.stdout + r_d_g12.stderr)
+        self.assertIn("1 in-scope commit(s)", r_d_g12.stdout)
+
+        # G1 exact-head approval naming HEAD^2 (pr_clean_head) PASSES (both with default --head=None and explicit --head).
+        rev_ok = self.tmp / "rev-merge-ok.json"
+        rev_ok.write_text(json.dumps([{
+            "source": "PR review #1",
+            "state": "APPROVED",
+            "commit_id": pr_clean_head,
+            "submitted_at": "2026-12-08T14:00:00Z",
+            "body": f"Reviewed-by-model: gpt-6.2-sol\nReview-verdict: approve\nReview-head: {pr_clean_head}\n",
+        }]), encoding="utf-8")
+        r_d_g1_default = self._run_script("check_cross_maker_review.py", ["--repo-dir", str(repo), "--base", "HEAD^1", "--event-path", str(ev_clean), "--reviews-json", str(rev_ok)], repo)
+        self.assertEqual(r_d_g1_default.returncode, 0, r_d_g1_default.stdout + r_d_g1_default.stderr)
+        r_d_g1_explicit = self._run_script("check_cross_maker_review.py", ["--repo-dir", str(repo), "--base", "HEAD^1", "--head", pr_clean_head, "--event-path", str(ev_clean), "--reviews-json", str(rev_ok)], repo)
+        self.assertEqual(r_d_g1_explicit.returncode, 0, r_d_g1_explicit.stdout + r_d_g1_explicit.stderr)
+
+        # Approval mistakenly naming the synthetic merge commit SHA FAILS (stale_head).
+        rev_merge_sha = self.tmp / "rev-merge-bad.json"
+        rev_merge_sha.write_text(json.dumps([{
+            "source": "PR review #2",
+            "state": "APPROVED",
+            "commit_id": merge_sha,
+            "submitted_at": "2026-12-08T14:05:00Z",
+            "body": f"Reviewed-by-model: gpt-6.2-sol\nReview-verdict: approve\nReview-head: {merge_sha}\n",
+        }]), encoding="utf-8")
+        r_d_g1_bad = self._run_script("check_cross_maker_review.py", ["--repo-dir", str(repo), "--base", "HEAD^1", "--head", pr_clean_head, "--event-path", str(ev_clean), "--reviews-json", str(rev_merge_sha)], repo)
+        self.assertEqual(r_d_g1_bad.returncode, 1, r_d_g1_bad.stdout + r_d_g1_bad.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

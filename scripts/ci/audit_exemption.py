@@ -426,7 +426,7 @@ def files_touched_by_commits(root: Path, commits: list[CommitInfo]) -> set[str]:
 def evaluate_pr_scope(
     root: Path,
     base: str | None = None,
-    head: str = "HEAD",
+    head: str | None = None,
     *,
     event_path: str | None = None,
     token: str | None = None,

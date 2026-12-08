@@ -103,7 +103,7 @@ def git_read_blob_text(root: Path, rev: str, rel_path: str) -> str:
     return proc.stdout
 
 
-def pr_edited_file(root: Path, mb_sha: str, head_sha: str, rel_path: str, head_is_checked_out: bool) -> bool:
+def pr_edited_file(root: Path, mb_sha: str, head_sha: str, rel_path: str) -> bool:
     committed = subprocess.run(
         ["git", "diff", "--quiet", mb_sha, head_sha, "--", rel_path],
         cwd=root,
@@ -111,15 +111,12 @@ def pr_edited_file(root: Path, mb_sha: str, head_sha: str, rel_path: str, head_i
     )
     if committed.returncode != 0:
         return True
-    if head_is_checked_out:
-        worktree = subprocess.run(
-            ["git", "diff", "--quiet", head_sha, "--", rel_path],
-            cwd=root,
-            capture_output=True,
-        )
-        if worktree.returncode != 0:
-            return True
-    return False
+    worktree = subprocess.run(
+        ["git", "diff", "--quiet", "HEAD", "--", rel_path],
+        cwd=root,
+        capture_output=True,
+    )
+    return worktree.returncode != 0
 
 
 def validate_baseline_doc(doc: Any, label: str) -> tuple[dict[str, dict[str, int]], int]:
@@ -155,10 +152,13 @@ def verify_baseline_file_ratchet(
 ) -> tuple[dict[str, dict[str, int]], int]:
     """Validate committed baseline integrity and reject any growth relative to main (unconditional).
 
-    When the PR did not edit the baseline relative to `merge-base(base, head)` (or predates it),
-    validates and returns the copy on `base` (main) so an unrebased old PR is not rejected when
-    main shrinks its baseline. When the PR DID edit the baseline, validates and compares the PR's
-    copy directly against `base` (main) before any exemption.
+    In a GitHub merge-commit checkout (`HEAD = refs/pull/N/merge`, `base_ref = HEAD^1`,
+    `head_ref = pull_request.head.sha`), an unedited baseline on disk is already main's copy
+    (`HEAD^1`). In both merge-commit and direct-branch checkouts:
+    - When the PR did not edit the baseline relative to `merge-base(base, head)` (or predates it),
+      validates and returns `git show <base_ref>:<file>` (main's copy).
+    - When the PR DID edit the baseline (or deleted it), compares the checked-out merge/PR tree
+      file directly against `git show <base_ref>:<file>` before any exemption.
     """
     raw_p = Path(baseline_rel_or_abs)
     if raw_p.is_absolute():
@@ -197,14 +197,6 @@ def verify_baseline_file_ratchet(
             )
             sys.exit(2)
         head_sha = head_check.stdout.strip()
-        checked_out_sha = subprocess.run(
-            ["git", "rev-parse", "HEAD"],
-            cwd=root,
-            capture_output=True,
-            encoding="utf-8",
-            errors="replace",
-        ).stdout.strip()
-        head_is_checked_out = bool(checked_out_sha and checked_out_sha == head_sha)
 
         if not git_blob_exists(root, base_ref, rel_baseline):
             if git_blob_exists(root, base_ref, WORKFLOW_RELPATH):
@@ -235,13 +227,8 @@ def verify_baseline_file_ratchet(
             )
             mb_sha = mb.stdout.strip() if mb.returncode == 0 else ""
             mb_has_file = bool(mb_sha and git_blob_exists(root, mb_sha, rel_baseline))
-            pr_has_file = (
-                pr_baseline_path.is_file()
-                if head_is_checked_out
-                else git_blob_exists(root, head_sha, rel_baseline)
-            )
 
-            if not pr_has_file:
+            if not pr_baseline_path.is_file():
                 if mb_has_file:
                     print(
                         f"{gate} ({tool}) FAIL: PR deleted committed baseline file {rel_baseline} "
@@ -251,18 +238,13 @@ def verify_baseline_file_ratchet(
                     sys.exit(1)
                 return main_files, main_total
 
-            if mb_has_file and not pr_edited_file(root, mb_sha, head_sha, rel_baseline, head_is_checked_out):
+            if mb_has_file and not pr_edited_file(root, mb_sha, head_sha, rel_baseline):
                 return main_files, main_total
 
             try:
-                cur_text = (
-                    pr_baseline_path.read_text(encoding="utf-8")
-                    if head_is_checked_out
-                    else git_read_blob_text(root, head_sha, rel_baseline)
-                )
-                baseline_doc = json.loads(cur_text)
+                baseline_doc = json.loads(pr_baseline_path.read_text(encoding="utf-8"))
                 baseline_files, baseline_total = validate_baseline_doc(baseline_doc, str(pr_baseline_path))
-            except (OSError, RuntimeError, json.JSONDecodeError, ValueError) as exc:
+            except (OSError, json.JSONDecodeError, ValueError) as exc:
                 print(f"{gate} ({tool}) FAIL: invalid baseline file {pr_baseline_path}: {exc}", file=sys.stderr)
                 sys.exit(2)
 
@@ -554,8 +536,8 @@ def main() -> int:
     parser.add_argument("--write-baseline", action="store_true", help="Write/update baseline file and exit 0.")
     parser.add_argument("--print-baseline", action="store_true", help="Print current baseline JSON to stdout.")
     parser.add_argument("--repo-dir", help="Target repo checkout to scan (default: script repo root).")
-    parser.add_argument("--base", help="Base revision or SHA (e.g. origin/main).")
-    parser.add_argument("--head", default="HEAD", help="Head revision or SHA.")
+    parser.add_argument("--base", help="Base revision or SHA (e.g. HEAD^1 in a merge-commit checkout).")
+    parser.add_argument("--head", default=None, help="PR head revision or SHA (defaults to pull_request.head.sha from event).")
     parser.add_argument("--event-path", default=os.environ.get("GITHUB_EVENT_PATH"))
     parser.add_argument("--pr-created-at", help="Override PR created_at ISO timestamp.")
     parser.add_argument("--pr-author", help="Override PR author login.")
@@ -583,14 +565,19 @@ def main() -> int:
         )
         return 0
 
-    # Resolve base_ref and enforce the baseline-file shrink-only ratchet BEFORE ANY EXEMPTION.
+    # Resolve base_ref and head_ref and enforce the baseline-file shrink-only ratchet BEFORE ANY EXEMPTION.
     base_ref = args.base
-    if not base_ref and args.event_path and Path(args.event_path).is_file():
+    head_ref = args.head
+    if args.event_path and Path(args.event_path).is_file():
         ev = json.loads(Path(args.event_path).read_text(encoding="utf-8"))
-        base_ref = ((ev.get("pull_request") or {}).get("base") or {}).get("sha") or ev.get("before")
+        if not base_ref:
+            base_ref = ((ev.get("pull_request") or {}).get("base") or {}).get("sha") or ev.get("before")
+        if not head_ref:
+            head_ref = ((ev.get("pull_request") or {}).get("head") or {}).get("sha")
+    head_ref = head_ref or "HEAD"
 
     baseline_files, baseline_total = verify_baseline_file_ratchet(
-        root, args.baseline, base_ref, args.gate, args.tool, head_ref=args.head
+        root, args.baseline, base_ref, args.gate, args.tool, head_ref=head_ref
     )
 
     in_scope_files: set[str] | None = None
@@ -598,7 +585,7 @@ def main() -> int:
         scope = evaluate_pr_scope(
             root,
             base=base_ref,
-            head=args.head,
+            head=head_ref,
             event_path=args.event_path,
             token=os.environ.get("GITHUB_TOKEN"),
             pr_created_at_override=args.pr_created_at,

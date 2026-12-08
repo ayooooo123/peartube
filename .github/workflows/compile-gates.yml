@@ -55,19 +55,13 @@ jobs:
           -destination 'generic/platform=iOS Simulator' -derivedDataPath ios/build/derived
           ARCHS=arm64 CODE_SIGNING_ALLOWED=NO build
       - name: Check G2 iOS Rust clippy baseline (let_underscore_must_use, let_underscore_future)
-        if: hashFiles('scripts/ci/check_audit_baseline.py') != '' && hashFiles('.github/baselines/g2-ios-clippy.json') != ''
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PYTHONDONTWRITEBYTECODE: "1"
-          BASE_REF: ${{ github.event.pull_request.base.ref }}
-          BASE: ${{ github.event.before }}
+          BASE: ${{ github.event_name == 'push' && github.event.before || 'HEAD^1' }}
           HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
           CARGO_TARGET_DIR: ${{ github.workspace }}/ios/build/cargo
         run: |
-          if [ "${GITHUB_EVENT_NAME}" = "pull_request" ]; then
-            git fetch --no-tags origin "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"
-            BASE="origin/${BASE_REF}"
-          fi
           python3 -B scripts/ci/check_audit_baseline.py \
             --gate G2 --tool clippy \
             --base "$BASE" \
@@ -123,21 +117,14 @@ jobs:
       - run: sh desktop/bundle.sh --engine js
       - run: sh desktop/bundle.sh --receiver --engine js
       - name: Run G3 desktop state-file loader unit tests
-        if: hashFiles('desktop/src/state_file.rs') != ''
         run: cargo test --manifest-path desktop/Cargo.toml --lib state_file
       - name: Check G2 desktop clippy baseline (let_underscore_must_use, let_underscore_future)
-        if: hashFiles('scripts/ci/check_audit_baseline.py') != '' && hashFiles('.github/baselines/g2-desktop-clippy.json') != ''
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PYTHONDONTWRITEBYTECODE: "1"
-          BASE_REF: ${{ github.event.pull_request.base.ref }}
-          BASE: ${{ github.event.before }}
+          BASE: ${{ github.event_name == 'push' && github.event.before || 'HEAD^1' }}
           HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
-          if [ "${GITHUB_EVENT_NAME}" = "pull_request" ]; then
-            git fetch --no-tags origin "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"
-            BASE="origin/${BASE_REF}"
-          fi
           python3 -B scripts/ci/check_audit_baseline.py \
             --gate G2 --tool clippy \
             --base "$BASE" \

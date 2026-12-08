@@ -201,8 +201,8 @@ def collect_reviews(
 def main() -> int:
     parser = argparse.ArgumentParser(description="G1: verify exact-head cross-maker review attestation.")
     parser.add_argument("--repo-dir", help="Target git repo checkout to inspect (default: script repo root).")
-    parser.add_argument("--base", help="Base revision or SHA.")
-    parser.add_argument("--head", default="HEAD", help="Head revision or SHA.")
+    parser.add_argument("--base", help="Base revision or SHA (e.g. HEAD^1 in a merge-commit checkout).")
+    parser.add_argument("--head", default=None, help="Exact PR head SHA (defaults to pull_request.head.sha from event, never merge HEAD).")
     parser.add_argument("--event-path", default=os.environ.get("GITHUB_EVENT_PATH"))
     parser.add_argument("--pr-created-at", help="Override PR created_at ISO timestamp.")
     parser.add_argument("--pr-author", help="Override PR author login.")

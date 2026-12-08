@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 """Data-only shrink-only ratchet for EVERY committed baseline file (.github/baselines/*.json).
 
-Runs as a normal `pull_request` check (after fetching `origin/<base>`) without executing Cargo,
-npm, oxlint, or ast-grep. Protects Clippy, Oxlint, and AST baseline files unconditionally before
-any PR, bot, or outside-author exemption:
-- Every `.github/baselines/*.json` on `--base` (main) is validated as JSON with `total == sum(files)`.
-- If a PR did not edit a baseline file relative to `merge-base(base, head)` (and did not delete it),
-  the file passes after validating the main copy, so shrinking main does not break unrelated open PRs.
+Runs as a normal `pull_request` check in GitHub's default test merge-commit checkout
+(`HEAD = refs/pull/N/merge`, `HEAD^1 = main`, `HEAD^2 = PR head`) without executing Cargo,
+npm, oxlint, or ast-grep:
+- Every `.github/baselines/*.json` on `--base` (`HEAD^1`, main) is validated via `git show`.
+- A baseline file that the PR did not edit relative to `merge-base(base, head)` (already main's
+  copy in the merge tree) passes after validating `HEAD^1:<file>`.
 - Every edited baseline file (and any colliding file added on an unrebased branch) is compared
-  directly against `--base` (main), NEVER against the merge base: any count above main, metadata
-  drift (`gate`/`tool`), or dropped rule fails (exit 1).
+  directly against `git show <base>:<file>` (main), NEVER against the merge base: any count above
+  main, metadata drift (`gate`/`tool`), or dropped rule fails (exit 1).
 - Deleting a committed baseline file that existed at `merge-base(base, head)` fails (exit 1).
 - An unrebased pre-gate PR whose `merge-base` predates a baseline file passes cleanly.
 - Any brand-new `.github/baselines/*.json` added by a PR is schema/total validated.
@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -63,9 +64,16 @@ def list_git_baselines(root: Path, rev: str) -> set[str]:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Data-only ratchet for all .github/baselines/*.json against main.")
     parser.add_argument("--repo-dir", help="Git repo root to inspect (default: script repo root).")
-    parser.add_argument("--base", required=True, help="Base branch ref or SHA (e.g. origin/main).")
-    parser.add_argument("--head", default="HEAD", help="Head revision or SHA (default: HEAD).")
+    parser.add_argument("--base", required=True, help="Base revision or SHA (e.g. HEAD^1 in a merge-commit checkout).")
+    parser.add_argument("--head", default=None, help="PR head revision or SHA (defaults to pull_request.head.sha from event).")
+    parser.add_argument("--event-path", default=os.environ.get("GITHUB_EVENT_PATH"))
     args = parser.parse_args()
+
+    head_ref = args.head
+    if not head_ref and args.event_path and Path(args.event_path).is_file():
+        ev = json.loads(Path(args.event_path).read_text(encoding="utf-8"))
+        head_ref = ((ev.get("pull_request") or {}).get("head") or {}).get("sha")
+    head_ref = head_ref or "HEAD"
 
     root = Path(args.repo_dir).resolve() if args.repo_dir else Path(__file__).resolve().parents[2]
 
@@ -84,7 +92,7 @@ def main() -> int:
         return 2
 
     head_sha_proc = subprocess.run(
-        ["git", "rev-parse", "--verify", f"{args.head}^{{commit}}"],
+        ["git", "rev-parse", "--verify", f"{head_ref}^{{commit}}"],
         cwd=root,
         capture_output=True,
         encoding="utf-8",
@@ -92,24 +100,14 @@ def main() -> int:
     )
     if head_sha_proc.returncode != 0:
         print(
-            f"Baseline ratchets FAIL: cannot resolve head revision {args.head!r}: {head_sha_proc.stderr.strip()}",
+            f"Baseline ratchets FAIL: cannot resolve head revision {head_ref!r}: {head_sha_proc.stderr.strip()}",
             file=sys.stderr,
         )
         return 2
     head_sha = head_sha_proc.stdout.strip()
-    checked_out_sha = subprocess.run(
-        ["git", "rev-parse", "HEAD"],
-        cwd=root,
-        capture_output=True,
-        encoding="utf-8",
-        errors="replace",
-    ).stdout.strip()
-    head_is_checked_out = bool(checked_out_sha and checked_out_sha == head_sha)
 
     main_baselines = list_git_baselines(root, args.base)
-    pr_baselines = (
-        list_worktree_baselines(root) if head_is_checked_out else list_git_baselines(root, head_sha)
-    )
+    pr_baselines = list_worktree_baselines(root)
 
     if not main_baselines and not pr_baselines:
         print("Baseline ratchets PASS: no baseline files present.")
@@ -139,9 +137,8 @@ def main() -> int:
 
         mb_has_file = bool(mb_sha and git_blob_exists(root, mb_sha, rel))
         pr_path = root / rel
-        pr_has_file = pr_path.is_file() if head_is_checked_out else git_blob_exists(root, head_sha, rel)
 
-        if not pr_has_file:
+        if not pr_path.is_file():
             if mb_has_file:
                 errors.append(
                     f"{rel}: PR deleted committed baseline file (baselines may only shrink, never be removed)."
@@ -151,21 +148,16 @@ def main() -> int:
             continue
 
         # If the PR did not edit this baseline relative to merge-base, main's validated copy stands
-        # so shrinking a baseline on main never breaks unrelated open PRs.
-        if mb_has_file and not pr_edited_file(root, mb_sha, head_sha, rel, head_is_checked_out):
+        # (and is already on disk in a merge-commit checkout).
+        if mb_has_file and not pr_edited_file(root, mb_sha, head_sha, rel):
             checked += 1
             continue
 
         # Any edited baseline (or colliding new file) is compared directly against main, never merge-base.
         try:
-            cur_text = (
-                pr_path.read_text(encoding="utf-8")
-                if head_is_checked_out
-                else git_read_blob_text(root, head_sha, rel)
-            )
-            cur_doc = json.loads(cur_text)
+            cur_doc = json.loads(pr_path.read_text(encoding="utf-8"))
             cur_files, _ = validate_baseline_doc(cur_doc, f"pr:{rel}")
-        except (OSError, RuntimeError, json.JSONDecodeError, ValueError) as exc:
+        except (OSError, json.JSONDecodeError, ValueError) as exc:
             fatal_errors.append(f"PR baseline {rel} is invalid: {exc}")
             continue
 
@@ -189,17 +181,12 @@ def main() -> int:
 
         checked += 1
 
-    # Validate any newly introduced baseline JSON files in the PR tree.
+    # Validate any newly introduced baseline JSON files in the checked-out merge/PR tree.
     for rel in sorted(pr_baselines - main_baselines):
         try:
-            cur_text = (
-                (root / rel).read_text(encoding="utf-8")
-                if head_is_checked_out
-                else git_read_blob_text(root, head_sha, rel)
-            )
-            cur_doc = json.loads(cur_text)
+            cur_doc = json.loads((root / rel).read_text(encoding="utf-8"))
             validate_baseline_doc(cur_doc, f"pr:{rel}")
-        except (OSError, RuntimeError, json.JSONDecodeError, ValueError) as exc:
+        except (OSError, json.JSONDecodeError, ValueError) as exc:
             fatal_errors.append(f"new PR baseline {rel} is invalid: {exc}")
         checked += 1
 

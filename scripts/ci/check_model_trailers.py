@@ -35,8 +35,8 @@ FLASH_LINE_THRESHOLD = 400
 def main() -> int:
     parser = argparse.ArgumentParser(description="G12: verify Model: commit trailers and Lead-model PR field.")
     parser.add_argument("--repo-dir", help="Target git repo checkout to inspect (default: script repo root).")
-    parser.add_argument("--base", help="Base revision or SHA (defaults to PR base from GITHUB_EVENT_PATH).")
-    parser.add_argument("--head", default="HEAD", help="Head revision or SHA (default: HEAD).")
+    parser.add_argument("--base", help="Base revision or SHA (e.g. HEAD^1 in a merge-commit checkout).")
+    parser.add_argument("--head", default=None, help="PR head revision or SHA (defaults to pull_request.head.sha from event).")
     parser.add_argument("--event-path", default=os.environ.get("GITHUB_EVENT_PATH"), help="GitHub event JSON path.")
     parser.add_argument("--pr-created-at", help="Override PR created_at ISO timestamp (for tests).")
     parser.add_argument("--pr-author", help="Override PR author login (for tests).")

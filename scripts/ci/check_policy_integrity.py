@@ -15,6 +15,7 @@ PR branch, a PR can edit a gate, script, or baseline; the maintainer's merge is 
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import subprocess
 import sys
@@ -43,13 +44,20 @@ def is_policy_path(rel_path: str) -> bool:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Fail and list changed CI/audit policy files.")
     parser.add_argument("--repo-dir", help="Target git repo checkout to inspect (default: script repo root).")
-    parser.add_argument("--base", required=True, help="Base revision or SHA.")
-    parser.add_argument("--head", default="HEAD", help="Head revision or SHA (default: HEAD).")
+    parser.add_argument("--base", required=True, help="Base revision or SHA (e.g. HEAD^1 in a merge-commit checkout).")
+    parser.add_argument("--head", default=None, help="PR head revision or SHA (defaults to pull_request.head.sha from event).")
+    parser.add_argument("--event-path", default=os.environ.get("GITHUB_EVENT_PATH"))
     args = parser.parse_args()
+
+    head_ref = args.head
+    if not head_ref and args.event_path and Path(args.event_path).is_file():
+        ev = json.loads(Path(args.event_path).read_text(encoding="utf-8"))
+        head_ref = ((ev.get("pull_request") or {}).get("head") or {}).get("sha")
+    head_ref = head_ref or "HEAD"
 
     root = Path(args.repo_dir).resolve() if args.repo_dir else Path(__file__).resolve().parents[2]
     proc = subprocess.run(
-        ["git", "diff", "--no-renames", "--name-only", "-z", f"{args.base}...{args.head}"],
+        ["git", "diff", "--no-renames", "--name-only", "-z", f"{args.base}...{head_ref}"],
         cwd=root,
         capture_output=True,
         encoding="utf-8",

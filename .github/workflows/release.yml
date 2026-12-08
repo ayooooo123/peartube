@@ -185,7 +185,7 @@ jobs:
           cargo build --manifest-path stack/peartube-native/Cargo.toml --release --locked --bin peartube-relay
           mkdir -p relay-pkg/web dist-relay
           node -e "import('./peartube/src/ui.js').then(m => require('fs').writeFileSync('relay-pkg/web/index.html', m.page))"
-          cp peartube/web/assets/peartube_web.wasm peartube/web/assets/peartube_web.wasm.gz peartube/web/assets/player-worker.js relay-pkg/web/
+          cp peartube/web/assets/peartube_web*.wasm* peartube/web/assets/player-worker.js relay-pkg/web/
           cp stack/peartube-native/target/release/peartube-relay relay-pkg/
           tar -C relay-pkg -czf "dist-relay/peartube-relay-${{ steps.meta.outputs.ver }}-rust-linux-x64.tar.gz" .
       - uses: actions/upload-artifact@v4

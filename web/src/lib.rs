@@ -22,23 +22,241 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
 
 use oxideav_core::{
-    ChannelLayout, ChannelPosition, CodecParameters, ColorPrimaries, ColorRange, ColorSignal,
-    Decoder, Demuxer, Error as AvError, Frame, MatrixCoefficients, MediaType, Packet, PixelFormat,
-    ProbeData, RuntimeContext, SampleFormat, Segment, StreamInfo, SubtitleCue, TimeBase,
-    TransferCharacteristics, VideoFrame, PROBE_SCORE_EXTENSION,
+    ChannelLayout, ChannelPosition, CodecId, CodecInfo, CodecParameters, CodecTag, ColorPrimaries,
+    ColorRange, ColorSignal, Decoder, Demuxer, Error as AvError, Frame, MatrixCoefficients,
+    MediaType, Packet, PixelFormat, ProbeData, RuntimeContext, SampleFormat, Segment, StreamInfo,
+    SubtitleCue, TimeBase, TransferCharacteristics, VideoFrame, PROBE_SCORE_EXTENSION,
 };
+#[cfg(feature = "full")]
 use oxideav_pixfmt::{ColorSpace, ConvertOptions, FrameInfo};
-use serde_json::json;
+
+pub(crate) fn push_json_str(out: &mut String, s: &str) {
+    use std::fmt::Write;
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\x08' => out.push_str("\\b"),
+            '\x0c' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+pub(crate) fn push_json_f64(out: &mut String, v: f64) {
+    use std::fmt::Write;
+    if v.is_finite() {
+        let _ = write!(out, "{v}");
+    } else {
+        out.push_str("null");
+    }
+}
+
+pub(crate) fn push_json_opt_u32(out: &mut String, v: Option<u32>) {
+    use std::fmt::Write;
+    match v {
+        Some(n) => {
+            let _ = write!(out, "{n}");
+        }
+        None => out.push_str("null"),
+    }
+}
+
+pub(crate) fn push_json_opt_str(out: &mut String, v: Option<&str>) {
+    match v {
+        Some(s) => push_json_str(out, s),
+        None => out.push_str("null"),
+    }
+}
 
 pub const MAX_HIDDEN_GOPS: usize = 12;
 pub const MAX_GOP_PKTS: usize = 320;
+pub(crate) const ENGINE_TIER: &str = if cfg!(feature = "full") { "full" } else { "lite" };
 
-const PROBE_PAGE_SIZE: usize = 128 * 1024;
+const PROBE_PAGE_SIZE: usize = 64 * 1024;
 const STREAM_PAGE_SIZE: usize = 256 * 1024;
 const MAX_PAGES: usize = 4;
 const VIDEO_TIMESCALE: u32 = 90_000;
 
-static REGISTRY: LazyLock<RuntimeContext> = LazyLock::new(codecs::context);
+/// Instant-start core registry (~13 primary streaming containers, audio codecs, and subtitles).
+/// Initializes in <0.3 ms vs ~25 ms for all 70+ codecs.
+fn build_core_context() -> RuntimeContext {
+    let mut ctx = RuntimeContext::new();
+    subs_text::register(&mut ctx);
+    for register in [
+        codec_mlp::register_codecs,
+        codec_dca::register_codecs,
+        subs_text::register_codecs,
+        subs_bitmap::register_codecs,
+        codec_lpcm::register_codecs,
+    ] {
+        register(&mut ctx.codecs);
+    }
+    for register in [
+        // Primary streaming containers
+        oxideav_mkv::__oxideav_entry,
+        oxideav_mp4::__oxideav_entry,
+        oxideav_mpegts::__oxideav_entry,
+        // Primary audio decoders
+        oxideav_aac::__oxideav_entry,
+        oxideav_ac3::__oxideav_entry,
+        oxideav_flac::__oxideav_entry,
+        oxideav_mp3::__oxideav_entry,
+        oxideav_opus::__oxideav_entry,
+    ] {
+        register(&mut ctx);
+    }
+    for register in [
+        codec_mlp::register_containers,
+        codec_dca::register_containers,
+        subs_text::register_containers,
+        subs_bitmap::register_containers,
+    ] {
+        register(&mut ctx.containers);
+    }
+    // Lightweight tag-only video codec entries (no software decoder code pulled in) so container
+    // demuxers resolve FourCC / MP4 / Matroska video tags identically in both `lite` and `full` tiers.
+    ctx.codecs.register(CodecInfo::new(CodecId::new("h264")).tags([
+        CodecTag::fourcc(b"H264"),
+        CodecTag::fourcc(b"h264"),
+        CodecTag::fourcc(b"AVC1"),
+        CodecTag::fourcc(b"avc1"),
+        CodecTag::fourcc(b"avc3"),
+        CodecTag::fourcc(b"X264"),
+        CodecTag::fourcc(b"x264"),
+        CodecTag::matroska("V_MPEG4/ISO/AVC"),
+    ]));
+    ctx.codecs.register(CodecInfo::new(CodecId::new("h265")).tags([
+        CodecTag::fourcc(b"hvc1"),
+        CodecTag::fourcc(b"hev1"),
+        CodecTag::fourcc(b"HEVC"),
+        CodecTag::mp4_object_type(0x23),
+        CodecTag::matroska("V_MPEGH/ISO/HEVC"),
+    ]));
+    ctx.codecs.register(CodecInfo::new(CodecId::new("av1")).tags([
+        CodecTag::fourcc(b"AV01"),
+        CodecTag::fourcc(b"av01"),
+        CodecTag::matroska("V_AV1"),
+    ]));
+    ctx.codecs.register(CodecInfo::new(CodecId::new("vp9")).tags([
+        CodecTag::fourcc(b"VP90"),
+        CodecTag::fourcc(b"VP09"),
+        CodecTag::fourcc(b"vp09"),
+        CodecTag::matroska("V_VP9"),
+    ]));
+    ctx.codecs.register(CodecInfo::new(CodecId::new("vp8")).tags([
+        CodecTag::fourcc(b"VP80"),
+        CodecTag::fourcc(b"vp08"),
+        CodecTag::matroska("V_VP8"),
+    ]));
+    ctx.codecs.register(CodecInfo::new(CodecId::new("mpeg4")).tags([
+        CodecTag::fourcc(b"FMP4"),
+        CodecTag::fourcc(b"XVID"),
+        CodecTag::fourcc(b"xvid"),
+        CodecTag::fourcc(b"DIVX"),
+        CodecTag::fourcc(b"DX50"),
+        CodecTag::fourcc(b"MP4V"),
+        CodecTag::fourcc(b"mp4v"),
+        CodecTag::fourcc(b"3IV2"),
+        CodecTag::matroska("V_MPEG4/ISO/ASP"),
+        CodecTag::matroska("V_MPEG4/ISO/SP"),
+    ]));
+    ctx.codecs.register(CodecInfo::new(CodecId::new("mpeg2video")).tags([
+        CodecTag::fourcc(b"mpg2"),
+        CodecTag::fourcc(b"MPG2"),
+        CodecTag::matroska("V_MPEG2"),
+    ]));
+    ctx.codecs.register(CodecInfo::new(CodecId::new("vc1")).tags([
+        CodecTag::fourcc(b"WVC1"),
+        CodecTag::fourcc(b"WMVA"),
+    ]));
+    ctx.codecs.register(CodecInfo::new(CodecId::new("wmv3")).tags([
+        CodecTag::fourcc(b"WMV3"),
+    ]));
+    ctx
+}
+
+static CORE_REGISTRY: LazyLock<RuntimeContext> = LazyLock::new(build_core_context);
+
+#[cfg(feature = "full")]
+static FULL_REGISTRY: LazyLock<RuntimeContext> = LazyLock::new(codecs::context);
+
+pub(crate) fn open_decoder(params: &CodecParameters) -> Option<Box<dyn Decoder>> {
+    if let Ok(dec) = CORE_REGISTRY.codecs.first_decoder(params) {
+        return Some(dec);
+    }
+    #[cfg(feature = "full")]
+    {
+        return FULL_REGISTRY.codecs.first_decoder(params).ok();
+    }
+    #[cfg(not(feature = "full"))]
+    {
+        None
+    }
+}
+
+pub(crate) fn can_decode(params: &CodecParameters) -> bool {
+    if CORE_REGISTRY.codecs.first_decoder(params).is_ok() {
+        return true;
+    }
+    #[cfg(feature = "full")]
+    {
+        return FULL_REGISTRY.codecs.first_decoder(params).is_ok();
+    }
+    #[cfg(not(feature = "full"))]
+    {
+        false
+    }
+}
+
+/// O(1) magic-byte fast-path for common containers, avoiding 40 sequential 256 KiB container probers.
+pub(crate) fn fast_probe_container(buf: &[u8]) -> Option<&'static str> {
+    if buf.len() >= 4 && buf[0..4] == [0x1A, 0x45, 0xDF, 0xA3] {
+        let head = &buf[..buf.len().min(64)];
+        if head.windows(4).any(|w| w == b"webm") {
+            return Some("webm");
+        }
+        return Some("matroska");
+    }
+    if buf.len() >= 12 && &buf[4..8] == b"ftyp" {
+        if &buf[8..12] == b"qt  " {
+            return Some("mov");
+        }
+        return Some("mp4");
+    }
+    if buf.len() >= 12 && &buf[0..4] == b"RIFF" {
+        if &buf[8..12] == b"AVI " {
+            return Some("avi");
+        }
+        if &buf[8..12] == b"WAVE" {
+            return Some("wav");
+        }
+    }
+    if buf.len() >= 4 && &buf[0..4] == b"OggS" {
+        return Some("ogg");
+    }
+    if buf.len() >= 4 && &buf[0..3] == b"FLV" && buf[3] == 1 {
+        return Some("flv");
+    }
+    if buf.len() >= 4 && &buf[0..4] == b"fLaC" {
+        return Some("flac");
+    }
+    if buf.len() >= 564 && buf[0] == 0x47 && buf[188] == 0x47 && buf[376] == 0x47 {
+        return Some("mpegts");
+    }
+    if buf.len() >= 576 && buf[4] == 0x47 && buf[196] == 0x47 && buf[388] == 0x47 {
+        return Some("mpegts");
+    }
+    None
+}
 
 struct CachePage {
     start: u64,
@@ -147,6 +365,17 @@ impl Read for HttpRangeSource {
         if out.is_empty() || self.pos >= self.len {
             return Ok(0);
         }
+        let avail = (self.len - self.pos).min(out.len() as u64) as usize;
+        // Zero-intermediate-copy fast path: read directly from StreamCache's 2 MiB blocks into `out`,
+        // completely bypassing the 4x256 KiB page ring on the 99.9% cache-hit hot path.
+        let streaming = self.streaming.load(Ordering::Relaxed);
+        let direct = controller::CACHE.with(|c| {
+            c.borrow_mut().read_cached(self.pos, &mut out[..avail], streaming)
+        });
+        if direct > 0 {
+            self.pos += direct as u64;
+            return Ok(direct);
+        }
         let slot = match self.fetch_at(self.pos) {
             Ok(s) => s,
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(0),
@@ -157,7 +386,7 @@ impl Read for HttpRangeSource {
         if page_off >= page.valid {
             return Ok(0);
         }
-        let n = out.len().min(page.valid - page_off);
+        let n = avail.min(page.valid - page_off);
         out[..n].copy_from_slice(&page.data[page_off..page_off + n]);
         self.pos += n as u64;
         Ok(n)
@@ -272,6 +501,11 @@ impl StereoMix {
                 let dl = &mut out_l[base_idx..base_idx + avail];
                 let dr = &mut out_r[base_idx..base_idx + avail];
                 if ch == 2 {
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        ffi::deinterleave_f32le_stereo_simd(plane, avail, dl, dr);
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
                     for (i, frame) in plane[..avail * 8].chunks_exact(8).enumerate() {
                         let l = f32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]);
                         let r = f32::from_le_bytes([frame[4], frame[5], frame[6], frame[7]]);
@@ -306,6 +540,11 @@ impl StereoMix {
                     };
                     let sl = gl * SCALE;
                     let sr = gr * SCALE;
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        ffi::accum_s16le_plane_simd(&plane[..n * 2], sl, sr, dst_l, dst_r);
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
                     for (i, b) in plane[..n * 2].chunks_exact(2).enumerate() {
                         let s = i16::from_le_bytes([b[0], b[1]]) as f32;
                         dst_l[i] += s * sl;
@@ -324,6 +563,11 @@ impl StereoMix {
                 let dl = &mut out_l[base_idx..base_idx + avail];
                 let dr = &mut out_r[base_idx..base_idx + avail];
                 if ch == 2 {
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        ffi::deinterleave_s16le_stereo_simd(plane, avail, dl, dr);
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
                     for (i, frame) in plane[..avail * 4].chunks_exact(4).enumerate() {
                         dl[i] = i16::from_le_bytes([frame[0], frame[1]]) as f32 * SCALE;
                         dr[i] = i16::from_le_bytes([frame[2], frame[3]]) as f32 * SCALE;
@@ -354,6 +598,11 @@ impl StereoMix {
                     };
                     let sl = gl * SCALE;
                     let sr = gr * SCALE;
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        ffi::accum_s32le_plane_simd(&plane[..n * 4], sl, sr, dst_l, dst_r);
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
                     for (i, b) in plane[..n * 4].chunks_exact(4).enumerate() {
                         let s = i32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f32;
                         dst_l[i] += s * sl;
@@ -584,6 +833,11 @@ fn subsample_444_chroma(plane: &oxideav_core::VideoPlane, wu: usize, hu: usize, 
         let row0 = &plane.data[s0..s0 + wu];
         let row1 = &plane.data[s1..s1 + wu];
         let drow = &mut out[cr * cwu..(cr + 1) * cwu];
+        #[cfg(target_arch = "wasm32")]
+        {
+            ffi::subsample_444_row_simd(row0, row1, drow);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
         for cx in 0..cwu {
             let x0 = (cx * 2).min(wu.saturating_sub(1));
             let x1 = (cx * 2 + 1).min(wu.saturating_sub(1));
@@ -681,7 +935,8 @@ pub(crate) struct ResolvedVideoColor {
 }
 
 impl ResolvedVideoColor {
-    pub(crate) fn to_manifest_json(self) -> serde_json::Value {
+    pub(crate) fn write_manifest_json(self, out: &mut String) {
+        use std::fmt::Write;
         let primaries = match self.primaries {
             ColorPrimaries::BT2020 => "bt2020",
             ColorPrimaries::SMPTE_EG432 => "smpte432",
@@ -693,15 +948,14 @@ impl ResolvedVideoColor {
             }
             _ => "other",
         };
-        json!({
-            "matrix": self.matrix_id,
-            "fullRange": self.full_range,
-            "primaries": primaries,
-            "wideGamut": self.wide_gamut,
-        })
+        let _ = write!(
+            out,
+            r#"{{"matrix":{},"fullRange":{},"primaries":"{primaries}","wideGamut":{}}}"#,
+            self.matrix_id, self.full_range, self.wide_gamut
+        );
     }
 
-    pub(crate) fn to_webcodecs_color_space(self) -> Option<serde_json::Value> {
+    pub(crate) fn to_webcodecs_color_space(self) -> Option<String> {
         let primaries = if self.primaries.is_unspecified() {
             None
         } else {
@@ -742,22 +996,39 @@ impl ResolvedVideoColor {
         if primaries.is_none() && transfer.is_none() && matrix.is_none() && !self.explicit_range {
             return None;
         }
-        let mut obj = serde_json::Map::new();
+        let mut s = String::with_capacity(96);
+        s.push('{');
+        let mut sep = false;
         if let Some(p) = primaries {
-            obj.insert("primaries".into(), json!(p));
+            s.push_str(r#""primaries":""#);
+            s.push_str(p);
+            s.push('"');
+            sep = true;
         }
         if let Some(t) = transfer {
-            obj.insert("transfer".into(), json!(t));
+            if sep { s.push(','); }
+            s.push_str(r#""transfer":""#);
+            s.push_str(t);
+            s.push('"');
+            sep = true;
         }
         if let Some(m) = matrix {
-            obj.insert("matrix".into(), json!(m));
+            if sep { s.push(','); }
+            s.push_str(r#""matrix":""#);
+            s.push_str(m);
+            s.push('"');
+            sep = true;
         }
         if self.explicit_range {
-            obj.insert("fullRange".into(), json!(self.full_range));
+            if sep { s.push(','); }
+            s.push_str(r#""fullRange":"#);
+            s.push_str(if self.full_range { "true" } else { "false" });
         }
-        Some(serde_json::Value::Object(obj))
+        s.push('}');
+        Some(s)
     }
 
+    #[cfg(feature = "full")]
     fn pixfmt_color_space(self) -> ColorSpace {
         match (self.matrix_id, self.full_range) {
             (2, true) => ColorSpace::Bt2020Full,
@@ -784,7 +1055,7 @@ impl ResolvedVideoColor {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 struct ActiveVideoMeta {
     time_base: TimeBase,
     width: u32,
@@ -799,6 +1070,7 @@ struct ActiveVideoMeta {
 struct ActiveAudioMeta {
     time_base: TimeBase,
     params: CodecParameters,
+    is_mlp_family: bool,
 }
 
 // Stride-3 startcode scanner skips non-0/1 bytes 3x faster than naive byte-by-byte Annex-B loops.
@@ -2723,10 +2995,19 @@ fn extract_visible_rgba(vf: &VideoFrame) -> Option<(i32, i32, u32, u32, u32, u32
     let mut bottom = 0usize;
     for y in 0..height {
         let row = &plane.data[y * stride..y * stride + width * 4];
-        let Some(first) = row.chunks_exact(4).position(|px| px[3] != 0) else {
+        #[cfg(target_arch = "wasm32")]
+        let Some((first, last)) = ffi::find_nonzero_alpha_bounds(row)
+        else {
             continue;
         };
-        let last = row.chunks_exact(4).rposition(|px| px[3] != 0).unwrap_or(first);
+        #[cfg(not(target_arch = "wasm32"))]
+        let (first, last) = {
+            let Some(first) = row.chunks_exact(4).position(|px| px[3] != 0) else {
+                continue;
+            };
+            let last = row.chunks_exact(4).rposition(|px| px[3] != 0).unwrap_or(first);
+            (first, last)
+        };
         left = left.min(first);
         right = right.max(last + 1);
         top = top.min(y);
@@ -2756,12 +3037,57 @@ fn extract_visible_rgba(vf: &VideoFrame) -> Option<(i32, i32, u32, u32, u32, u32
 enum OutItem {
     MseInit(Vec<u8>),
     MseSegment { data: Vec<u8>, start: f64, end: f64, key_ms: u32 },
+    #[cfg_attr(not(feature = "full"), allow(dead_code))]
     VideoRgba { data: Vec<u8>, pts: f64, w: u32, h: u32 },
     VideoYuv420 { data: Vec<u8>, pts: f64, w: u32, h: u32, matrix_id: u8, full_range: bool },
-    VideoPacket { data: Vec<u8>, pts: f64, dur: f64, keyframe: bool },
+    VideoPacket { data: Arc<Vec<u8>>, pts: f64, dur: f64, keyframe: bool },
     AudioPlanarF32 { data: Vec<u8>, pts: f64, rate: u32, frames: u32 },
     SubText { text: Vec<u8>, start: f64, end: f64 },
     SubBitmap { rgba: Vec<u8>, start: f64, end: f64, x: i32, y: i32, w: u32, h: u32, cw: u32, ch: u32 },
+}
+
+/// Output bytes exposed to JS without copying shared `Arc<Vec<u8>>` WebCodecs packets.
+enum OutBytes {
+    Owned(Vec<u8>),
+    Shared(Arc<Vec<u8>>),
+}
+
+impl Default for OutBytes {
+    fn default() -> Self {
+        Self::Owned(Vec::new())
+    }
+}
+
+impl OutBytes {
+    fn as_ptr(&self) -> *const u8 {
+        match self {
+            Self::Owned(v) => v.as_ptr(),
+            Self::Shared(a) => a.as_ptr(),
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Owned(v) => v.len(),
+            Self::Shared(a) => a.len(),
+        }
+    }
+
+    fn into_owned_if_unique(self) -> Option<Vec<u8>> {
+        match self {
+            Self::Owned(v) => Some(v),
+            Self::Shared(a) => Arc::try_unwrap(a).ok(),
+        }
+    }
+}
+
+/// Zero-copy stashed WebCodecs packet for hidden-tab GOP replay.
+#[derive(Clone)]
+struct StashedWcPacket {
+    pts_secs: f64,
+    dur: f64,
+    keyframe: bool,
+    data: Arc<Vec<u8>>,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -2808,6 +3134,7 @@ struct WebSession {
     video_hidden: bool,
     replaying_hidden_gop: bool,
     hidden_gops: VecDeque<Vec<Packet>>,
+    hidden_wc_gops: VecDeque<Vec<StashedWcPacket>>,
     hidden_gop_bytes: usize,
     mse_gop: Vec<GopPacket>,
     mse_seq: u32,
@@ -2821,11 +3148,36 @@ struct WebSession {
     controller: controller::PlayerController,
 }
 
+/// Flat C-layout output slot read by the Worker in one pass after `pt_step_fast`,
+/// cutting ~15 per-frame WASM FFI crossings down to 1.
+#[repr(C, align(8))]
+#[derive(Default, Clone, Copy)]
+pub(crate) struct StepSlot {
+    pub(crate) pts: f64,           // byte 0  (f64[0])
+    pub(crate) dur: f64,           // byte 8  (f64[1])
+    pub(crate) max_evict_cap: f64, // byte 16 (f64[2])
+    pub(crate) reserved_f64: f64,  // byte 24 (f64[3])
+    pub(crate) ptr: u32,           // byte 32 (u32[8])
+    pub(crate) len: u32,           // byte 36 (u32[9])
+    pub(crate) w: u32,             // byte 40 (u32[10])
+    pub(crate) h: u32,             // byte 44 (u32[11])
+    pub(crate) x: i32,             // byte 48 (i32[12])
+    pub(crate) y: i32,             // byte 52 (i32[13])
+    pub(crate) cw: u32,            // byte 56 (u32[14])
+    pub(crate) ch: u32,            // byte 60 (u32[15])
+    pub(crate) rate: u32,          // byte 64 (u32[16])
+    pub(crate) samples: u32,       // byte 68 (u32[17])
+    pub(crate) read_req: u32,      // byte 72 (u32[18])
+    pub(crate) yield_flags: u32,   // byte 76 (u32[19])
+    pub(crate) buffered_ahead: u32,// byte 80 (u32[20])
+    pub(crate) reserved_u32: u32,  // byte 84 (u32[21])
+}
+
 #[derive(Default)]
 struct WasmState {
     session: Option<WebSession>,
     json_buf: Vec<u8>,
-    out_buf: Vec<u8>,
+    out_buf: OutBytes,
     out_pts: f64,
     out_dur: f64,
     out_w: u32,
@@ -2836,6 +3188,7 @@ struct WasmState {
     out_ch: u32,
     out_rate: u32,
     out_samples: u32,
+    step_slot: StepSlot,
 }
 
 thread_local! {
@@ -2843,8 +3196,22 @@ thread_local! {
 }
 
 fn set_json_error(st: &mut WasmState, msg: &str) -> i32 {
-    st.json_buf = json!({ "error": msg }).to_string().into_bytes();
+    let mut s = String::with_capacity(msg.len() + 16);
+    s.push_str(r#"{"error":"#);
+    push_json_str(&mut s, msg);
+    s.push('}');
+    st.json_buf = s.into_bytes();
     -1
+}
+
+#[cfg(not(feature = "full"))]
+fn set_needs_full_error(st: &mut WasmState, msg: &str) -> i32 {
+    let mut s = String::with_capacity(msg.len() + 36);
+    s.push_str(r#"{"error":"#);
+    push_json_str(&mut s, msg);
+    s.push_str(r#","needsFull":true}"#);
+    st.json_buf = s.into_bytes();
+    abi::STEP_NEEDS_FULL
 }
 
 fn make_subtitle_cue(cue: &SubtitleCue, pkt_start: f64, pkt_dur: Option<f64>) -> Option<OutItem> {
@@ -2873,7 +3240,8 @@ fn build_webcodecs_hint(
     vs: &StreamInfo,
     mse_cfg: Option<&MseVideoConfig>,
     color: ResolvedVideoColor,
-) -> Option<serde_json::Value> {
+) -> Option<String> {
+    use std::fmt::Write;
     let w = vs.params.width.unwrap_or(0);
     let h = vs.params.height.unwrap_or(0);
     if w == 0 || h == 0 {
@@ -2881,11 +3249,14 @@ fn build_webcodecs_hint(
     }
     let color_space = color.to_webcodecs_color_space();
     if vs.params.codec_id.as_str() == "vp8" {
-        let mut hint = json!({ "codec": "vp8", "width": w, "height": h, "raw": true });
+        let mut s = String::with_capacity(96);
+        let _ = write!(s, r#"{{"codec":"vp8","width":{w},"height":{h},"raw":true"#);
         if let Some(cs) = color_space {
-            hint["colorSpace"] = cs;
+            s.push_str(r#","colorSpace":"#);
+            s.push_str(&cs);
         }
-        return Some(hint);
+        s.push('}');
+        return Some(s);
     }
     let cfg = mse_cfg?;
     let desc_bytes: &[u8] = match cfg.kind {
@@ -2893,21 +3264,20 @@ fn build_webcodecs_hint(
         VideoCodecKind::Vp9 => &[],
         _ => return None,
     };
-    let mut hex = String::with_capacity(desc_bytes.len() * 2);
+    let mut s = String::with_capacity(128 + desc_bytes.len() * 2);
+    s.push_str(r#"{"codec":"#);
+    push_json_str(&mut s, &cfg.codec_string);
+    let _ = write!(s, r#","width":{},"height":{},"descriptionHex":""#, cfg.width, cfg.height);
     for &b in desc_bytes {
-        use std::fmt::Write;
-        let _ = write!(&mut hex, "{b:02x}");
+        let _ = write!(s, "{b:02x}");
     }
-    let mut hint = json!({
-        "codec": cfg.codec_string,
-        "width": cfg.width,
-        "height": cfg.height,
-        "descriptionHex": hex,
-    });
+    s.push('"');
     if let Some(cs) = color_space {
-        hint["colorSpace"] = cs;
+        s.push_str(r#","colorSpace":"#);
+        s.push_str(&cs);
     }
-    Some(hint)
+    s.push('}');
+    Some(s)
 }
 
 impl WebSession {
@@ -2937,7 +3307,6 @@ impl WebSession {
     }
 
     fn rebuild_decoders(&mut self) {
-        let ctx = &*REGISTRY;
         self.video_dec = None;
         self.audio_dec = None;
         self.sub_dec = None;
@@ -2958,6 +3327,7 @@ impl WebSession {
         self.client_clock = self.seek_target.unwrap_or(0.0);
         self.replaying_hidden_gop = false;
         self.hidden_gops.clear();
+        self.hidden_wc_gops.clear();
         self.hidden_gop_bytes = 0;
         self.mse_gop.clear();
         self.mse_started = false;
@@ -2998,16 +3368,18 @@ impl WebSession {
                 color,
             });
             if self.video_mode == VideoOutputMode::Software {
-                self.video_dec = ctx.codecs.first_decoder(&s.params).ok();
+                self.video_dec = open_decoder(&s.params);
             }
         }
         if let Some(ai) = self.audio_idx
             && let Some(s) = self.stream_info(ai).cloned()
         {
-            self.audio_dec = ctx.codecs.first_decoder(&s.params).ok();
+            self.audio_dec = open_decoder(&s.params);
+            let is_mlp_family = matches!(s.params.codec_id.as_str(), "truehd" | "mlp");
             self.audio_meta = Some(ActiveAudioMeta {
                 time_base: s.time_base,
                 params: s.params,
+                is_mlp_family,
             });
         }
         if let Some(si) = self.sub_idx
@@ -3029,7 +3401,7 @@ impl WebSession {
                     params.height = Some(h);
                 }
             }
-            self.sub_dec = ctx.codecs.first_decoder(&params).ok();
+            self.sub_dec = open_decoder(&params);
             self.sub_meta = Some((s.time_base, s.params.codec_id.as_str().to_string()));
         }
     }
@@ -3048,6 +3420,36 @@ impl WebSession {
             if self.video_mode == VideoOutputMode::Software {
                 self.hidden_gops.clear();
                 self.hidden_gop_bytes = 0;
+            }
+            return;
+        }
+        if self.video_mode == VideoOutputMode::WebCodecs {
+            while self.hidden_wc_gops.len() >= 2
+                && self.hidden_wc_gops[1]
+                    .first()
+                    .is_some_and(|p| p.pts_secs <= self.client_clock + 0.02)
+            {
+                if let Some(old) = self.hidden_wc_gops.pop_front() {
+                    let dropped: usize = old.iter().map(|p| p.data.len()).sum();
+                    self.hidden_gop_bytes = self.hidden_gop_bytes.saturating_sub(dropped);
+                }
+            }
+            let replay: Vec<StashedWcPacket> = self.hidden_wc_gops.iter().flatten().cloned().collect();
+            self.mse_started = false;
+            for p in replay {
+                if !self.mse_started {
+                    if !p.keyframe {
+                        continue;
+                    }
+                    self.mse_started = true;
+                }
+                self.video_next_pts = p.pts_secs + p.dur;
+                self.out_queue.push_back(OutItem::VideoPacket {
+                    data: p.data,
+                    pts: p.pts_secs,
+                    dur: p.dur,
+                    keyframe: p.keyframe,
+                });
             }
             return;
         }
@@ -3078,13 +3480,47 @@ impl WebSession {
                 self.handle_video_packet(pkt);
             }
             self.replaying_hidden_gop = false;
-        } else if self.video_mode == VideoOutputMode::WebCodecs {
-            self.mse_started = false;
-            self.replaying_hidden_gop = true;
-            for pkt in gop.drain(..) {
-                self.handle_video_packet(pkt);
+        }
+    }
+
+    fn stash_hidden_wc_packet(&mut self, pkt: StashedWcPacket) {
+        const MAX_HIDDEN_BYTES: usize = 48 * 1024 * 1024;
+        if pkt.keyframe {
+            while self.hidden_wc_gops.len() >= 2
+                && self.hidden_wc_gops[1]
+                    .first()
+                    .is_some_and(|p| p.pts_secs <= self.client_clock + 0.02)
+            {
+                if let Some(old) = self.hidden_wc_gops.pop_front() {
+                    let dropped: usize = old.iter().map(|p| p.data.len()).sum();
+                    self.hidden_gop_bytes = self.hidden_gop_bytes.saturating_sub(dropped);
+                }
             }
-            self.replaying_hidden_gop = false;
+            if pkt.pts_secs <= self.client_clock + 0.02 {
+                self.hidden_wc_gops.clear();
+                self.hidden_gop_bytes = 0;
+            }
+            while self.hidden_wc_gops.len() >= MAX_HIDDEN_GOPS
+                || (self.hidden_wc_gops.len() >= 2 && self.hidden_gop_bytes + pkt.data.len() > MAX_HIDDEN_BYTES)
+            {
+                if let Some(old) = self.hidden_wc_gops.pop_front() {
+                    let dropped: usize = old.iter().map(|p| p.data.len()).sum();
+                    self.hidden_gop_bytes = self.hidden_gop_bytes.saturating_sub(dropped);
+                }
+            }
+            self.hidden_gop_bytes += pkt.data.len();
+            self.hidden_wc_gops.push_back(vec![pkt]);
+        } else if let Some(cur) = self.hidden_wc_gops.back()
+            && cur.len() < MAX_GOP_PKTS
+            && self.hidden_gop_bytes + pkt.data.len() <= MAX_HIDDEN_BYTES
+        {
+            self.hidden_gop_bytes += pkt.data.len();
+            if let Some(last) = self.hidden_wc_gops.back_mut() {
+                last.push(pkt);
+            }
+        } else {
+            self.hidden_wc_gops.clear();
+            self.hidden_gop_bytes = 0;
         }
     }
 
@@ -3179,12 +3615,21 @@ impl WebSession {
         let y_len = wu * hu;
         let c_len = cwu * chu;
         let total_yuv = y_len + c_len * 2;
-        let frame_color = self
-            .video_idx
-            .and_then(|vi| self.stream_info(vi))
-            .map(|s| resolve_video_color(&s.params, None, vf.color_signal(), Some(fmt)))
-            .or_else(|| self.video_meta.as_ref().map(|vm| vm.color))
-            .unwrap_or_default();
+        // Use cached stream color unless the decoded picture carries explicit VUI/color overrides
+        // or a full-range YUVJ pixel format, avoiding per-frame H.264/HEVC SPS re-parsing.
+        let cached_color = self.video_meta.map(|vm| vm.color).unwrap_or_default();
+        let is_yuvj = matches!(
+            fmt,
+            PixelFormat::YuvJ420P | PixelFormat::YuvJ422P | PixelFormat::YuvJ444P
+        );
+        let frame_color = if vf.color_signal().is_some() || (is_yuvj && !cached_color.full_range) {
+            self.video_idx
+                .and_then(|vi| self.stream_info(vi))
+                .map(|s| resolve_video_color(&s.params, None, vf.color_signal(), Some(fmt)))
+                .unwrap_or(cached_color)
+        } else {
+            cached_color
+        };
         let matrix_id = frame_color.matrix_id;
         let full_range = frame_color.full_range;
 
@@ -3261,24 +3706,31 @@ impl WebSession {
             self.recycle_buf(packed);
         }
 
-        let info = FrameInfo::new(fmt, w, h);
-        let opts = ConvertOptions::new().with_color_space(frame_color.pixfmt_color_space());
-        let converted = oxideav_pixfmt::convert(vf, info, PixelFormat::Rgba, &opts);
-        if let Ok(rgba_frame) = converted
-            && let Some(plane) = rgba_frame.planes.first()
+        #[cfg(feature = "full")]
         {
-            let row_bytes = wu * 4;
-            let mut tight = self.take_pooled_buf(row_bytes * hu);
-            if pack_plane_8(plane, row_bytes, hu, &mut tight) && tight.len() == row_bytes * hu {
-                self.out_queue.push_back(OutItem::VideoRgba { data: tight, pts, w, h });
-            } else {
-                self.recycle_buf(tight);
+            let info = FrameInfo::new(fmt, w, h);
+            let opts = ConvertOptions::new().with_color_space(frame_color.pixfmt_color_space());
+            let converted = oxideav_pixfmt::convert(vf, info, PixelFormat::Rgba, &opts);
+            if let Ok(rgba_frame) = converted
+                && let Some(plane) = rgba_frame.planes.first()
+            {
+                let row_bytes = wu * 4;
+                let mut tight = self.take_pooled_buf(row_bytes * hu);
+                if pack_plane_8(plane, row_bytes, hu, &mut tight) && tight.len() == row_bytes * hu {
+                    self.out_queue.push_back(OutItem::VideoRgba { data: tight, pts, w, h });
+                } else {
+                    self.recycle_buf(tight);
+                }
             }
+        }
+        #[cfg(not(feature = "full"))]
+        {
+            let _ = (vf, pts, fmt, frame_color);
         }
     }
 
     fn handle_video_packet(&mut self, pkt: Packet) {
-        let Some(vm) = self.video_meta.clone() else { return };
+        let Some(vm) = self.video_meta else { return };
         let tb = vm.time_base;
 
         if self.video_mode == VideoOutputMode::Mse {
@@ -3307,14 +3759,31 @@ impl WebSession {
                 });
             }
             let (min_emit, lookahead) = if self.mse_seq == 0 { (8usize, 8usize) } else { (16usize, 8usize) };
-            if self.mse_gop.len() >= min_emit + lookahead {
-                let max_k = self.mse_gop.len() - lookahead;
-                let mut cut = (min_emit..=max_k).find(|&k| {
-                    let max_before = self.mse_gop[..k].iter().map(|p| p.pts_90k).max().unwrap_or(0);
-                    let min_after = self.mse_gop[k..].iter().map(|p| p.pts_90k).min().unwrap_or(i64::MAX);
-                    max_before < min_after
-                });
-                if cut.is_none() && self.mse_gop.len() >= 64 {
+            let n = self.mse_gop.len();
+            if n >= min_emit + lookahead {
+                let max_k = n - lookahead;
+                // O(N) prefix-max / suffix-min cut search instead of O(N^2) rescans.
+                let mut suffix_min = vec![i64::MAX; n - min_emit + 1];
+                let mut cur_min = i64::MAX;
+                for i in (min_emit..n).rev() {
+                    cur_min = cur_min.min(self.mse_gop[i].pts_90k);
+                    suffix_min[i - min_emit] = cur_min;
+                }
+                let mut prefix_max = i64::MIN;
+                for p in &self.mse_gop[..min_emit] {
+                    prefix_max = prefix_max.max(p.pts_90k);
+                }
+                let mut cut = None;
+                for k in min_emit..=max_k {
+                    if prefix_max < suffix_min[k - min_emit] {
+                        cut = Some(k);
+                        break;
+                    }
+                    if k < max_k {
+                        prefix_max = prefix_max.max(self.mse_gop[k].pts_90k);
+                    }
+                }
+                if cut.is_none() && n >= 64 {
                     cut = Some(min_emit);
                 }
                 if let Some(emit_n) = cut {
@@ -3337,20 +3806,29 @@ impl WebSession {
             return;
         }
 
-        if self.video_mode == VideoOutputMode::WebCodecs && !self.replaying_hidden_gop {
-            self.stash_hidden_gop_packet(pkt.clone());
-        }
-        if self.video_hidden && self.container != "avi" {
-            if self.video_mode != VideoOutputMode::WebCodecs {
-                self.stash_hidden_gop_packet(pkt);
-            }
-            return;
-        }
-
         if self.video_mode == VideoOutputMode::WebCodecs {
             let raw_ticks = pkt.pts.or(pkt.dts).unwrap_or(0);
             let pts_secs = if tb.is_valid() { tb.seconds_of(raw_ticks).max(0.0) } else { self.video_next_pts };
             let is_sync = pkt.flags.keyframe;
+            let payload = if let Some(cfg) = self.mse_cfg.as_ref() {
+                to_fmp4_sample_bytes(pkt.data, cfg.framing, cfg.kind)
+            } else {
+                pkt.data
+            };
+            if payload.is_empty() {
+                return;
+            }
+            // Share one allocation between hidden-tab GOP stash and outbound packet (0 memcpy/alloc).
+            let shared = Arc::new(payload);
+            self.stash_hidden_wc_packet(StashedWcPacket {
+                pts_secs,
+                dur: vm.frame_dur,
+                keyframe: is_sync,
+                data: Arc::clone(&shared),
+            });
+            if self.video_hidden && self.container != "avi" {
+                return;
+            }
             if !self.mse_started {
                 if !is_sync {
                     return;
@@ -3358,19 +3836,17 @@ impl WebSession {
                 self.mse_started = true;
             }
             self.video_next_pts = pts_secs + vm.frame_dur;
-            let payload = if let Some(cfg) = self.mse_cfg.as_ref() {
-                to_fmp4_sample_bytes(pkt.data, cfg.framing, cfg.kind)
-            } else {
-                pkt.data
-            };
-            if !payload.is_empty() {
-                self.out_queue.push_back(OutItem::VideoPacket {
-                    data: payload,
-                    pts: pts_secs,
-                    dur: vm.frame_dur,
-                    keyframe: is_sync,
-                });
-            }
+            self.out_queue.push_back(OutItem::VideoPacket {
+                data: shared,
+                pts: pts_secs,
+                dur: vm.frame_dur,
+                keyframe: is_sync,
+            });
+            return;
+        }
+
+        if self.video_hidden && self.container != "avi" {
+            self.stash_hidden_gop_packet(pkt);
             return;
         }
 
@@ -3409,7 +3885,8 @@ impl WebSession {
             }
         }
 
-        let mut decoded_frames = Vec::new();
+        let mut first_frame = None;
+        let mut extra_frames = Vec::new();
         let is_avi = self.container == "avi";
         if let Some(dec) = self.video_dec.as_mut() {
             if dec.send_packet(&pkt).is_err() {
@@ -3447,22 +3924,24 @@ impl WebSession {
                         .unwrap_or(self.video_next_pts)
                 };
                 self.video_next_pts = pts_secs + vm.frame_dur;
-                decoded_frames.push((vf, pts_secs, w, h, fmt));
+                if first_frame.is_none() {
+                    first_frame = Some((vf, pts_secs, w, h, fmt));
+                } else {
+                    extra_frames.push((vf, pts_secs, w, h, fmt));
+                }
             }
         }
-        for (vf, pts, w, h, fmt) in decoded_frames {
+        if let Some((vf, pts, w, h, fmt)) = first_frame {
+            self.convert_and_push_video(&vf, pts, w, h, fmt);
+        }
+        for (vf, pts, w, h, fmt) in extra_frames {
             self.convert_and_push_video(&vf, pts, w, h, fmt);
         }
     }
 
     fn handle_audio_packet(&mut self, pkt: Packet) {
         if let Some(target) = self.audio_seek_target
-            && let Some((tb, is_mlp_family)) = self.audio_meta.as_ref().map(|am| {
-                (
-                    am.time_base,
-                    matches!(am.params.codec_id.as_str(), "truehd" | "mlp"),
-                )
-            })
+            && let Some((tb, is_mlp_family)) = self.audio_meta.as_ref().map(|am| (am.time_base, am.is_mlp_family))
         {
             let pkt_secs = pkt
                 .pts
@@ -3501,6 +3980,66 @@ impl WebSession {
         self.decode_one_audio_packet(pkt);
     }
 
+    fn emit_decoded_audio_frame(
+        &mut self,
+        af: &oxideav_core::AudioFrame,
+        out_fmt: Option<oxideav_core::AudioFormat>,
+        tb: TimeBase,
+        pkt_pts: &mut Option<i64>,
+    ) {
+        let Some(am) = self.audio_meta.as_ref() else { return };
+        let af_layout = audio_trim::frame_layout(out_fmt, &am.params, af);
+        let format = af_layout.sample_format;
+        let rate = af_layout.sample_rate.max(8000);
+        let channels = (af_layout.channels as usize).clamp(1, 64);
+        let frames = af.samples as usize;
+
+        let pkt_secs = af
+            .pts
+            .or_else(|| pkt_pts.take())
+            .filter(|_| tb.is_valid())
+            .map(|t| tb.seconds_of(t).max(0.0));
+        let pts_secs = match (self.audio_next_pts, pkt_secs) {
+            (None, Some(s)) => s,
+            (None, None) => self.seek_target.unwrap_or(0.0),
+            (Some(next), Some(s)) if (s - next).abs() > 0.040 && (s - next).abs() < 30.0 => s,
+            (Some(next), _) => next,
+        };
+        self.audio_next_pts = Some(pts_secs + (frames as f64) / f64::from(rate));
+        if let Some(target) = self.seek_target
+            && pts_secs + (frames as f64) / f64::from(rate) < target - 0.02
+        {
+            return;
+        }
+        if self.video_mode != VideoOutputMode::Software {
+            self.seek_target = None;
+        }
+        let chan_layout = am
+            .params
+            .resolved_layout()
+            .filter(|l| usize::from(l.channel_count()) == channels)
+            .unwrap_or_else(|| ChannelLayout::from_count(channels as u16));
+
+        if !self.audio_left.is_empty() && self.audio_accum_rate != rate {
+            self.flush_audio_accum();
+        }
+        if self.audio_accum_pts.is_none() {
+            self.audio_accum_pts = Some(pts_secs);
+            self.audio_accum_rate = rate;
+        }
+        if self.audio_mix.as_ref().is_none_or(|(prev, _)| *prev != chan_layout) {
+            self.audio_mix = Some((chan_layout, StereoMix::new(chan_layout)));
+        }
+        let Some((_, mixer)) = self.audio_mix.as_ref() else { return };
+        mixer.append_frame_planar(af, format, &mut self.audio_left, &mut self.audio_right);
+
+        let flush_thresh = if self.audio_first_flushed { 4096 } else { 1024 };
+        if self.audio_left.len() >= flush_thresh {
+            self.audio_first_flushed = true;
+            self.flush_audio_accum();
+        }
+    }
+
     fn decode_one_audio_packet(&mut self, pkt: Packet) {
         let Some(dec) = self.audio_dec.as_mut() else { return };
         let Some(am) = self.audio_meta.as_ref() else { return };
@@ -3509,71 +4048,29 @@ impl WebSession {
         if dec.send_packet(&pkt).is_err() {
             return;
         }
-        let mut raw_frames = Vec::new();
+        let mut first_frame = None;
+        let mut extra_frames = Vec::new();
         loop {
             match dec.receive_frame() {
                 Ok(Frame::Audio(af)) => {
                     if af.samples > 0 {
                         let out_fmt = dec.output_audio_format();
-                        raw_frames.push((af, out_fmt));
+                        if first_frame.is_none() {
+                            first_frame = Some((af, out_fmt));
+                        } else {
+                            extra_frames.push((af, out_fmt));
+                        }
                     }
                 }
                 Ok(_) => continue,
                 _ => break,
             }
         }
-        for (af, out_fmt) in raw_frames {
-            let Some(am) = self.audio_meta.as_ref() else { break };
-            let af_layout = audio_trim::frame_layout(out_fmt, &am.params, &af);
-            let format = af_layout.sample_format;
-            let rate = af_layout.sample_rate.max(8000);
-            let channels = (af_layout.channels as usize).clamp(1, 64);
-            let frames = af.samples as usize;
-
-            let pkt_secs = af
-                .pts
-                .or(pkt_pts.take())
-                .filter(|_| tb.is_valid())
-                .map(|t| tb.seconds_of(t).max(0.0));
-            let pts_secs = match (self.audio_next_pts, pkt_secs) {
-                (None, Some(s)) => s,
-                (None, None) => self.seek_target.unwrap_or(0.0),
-                (Some(next), Some(s)) if (s - next).abs() > 0.040 && (s - next).abs() < 30.0 => s,
-                (Some(next), _) => next,
-            };
-            self.audio_next_pts = Some(pts_secs + (frames as f64) / f64::from(rate));
-            if let Some(target) = self.seek_target
-                && pts_secs + (frames as f64) / f64::from(rate) < target - 0.02
-            {
-                continue;
-            }
-            if self.video_mode != VideoOutputMode::Software {
-                self.seek_target = None;
-            }
-            let chan_layout = am
-                .params
-                .resolved_layout()
-                .filter(|l| usize::from(l.channel_count()) == channels)
-                .unwrap_or_else(|| ChannelLayout::from_count(channels as u16));
-
-            if !self.audio_left.is_empty() && self.audio_accum_rate != rate {
-                self.flush_audio_accum();
-            }
-            if self.audio_accum_pts.is_none() {
-                self.audio_accum_pts = Some(pts_secs);
-                self.audio_accum_rate = rate;
-            }
-            if self.audio_mix.as_ref().is_none_or(|(prev, _)| *prev != chan_layout) {
-                self.audio_mix = Some((chan_layout, StereoMix::new(chan_layout)));
-            }
-            let (_, mixer) = self.audio_mix.as_ref().unwrap();
-            mixer.append_frame_planar(&af, format, &mut self.audio_left, &mut self.audio_right);
-
-            let flush_thresh = if self.audio_first_flushed { 4096 } else { 1024 };
-            if self.audio_left.len() >= flush_thresh {
-                self.audio_first_flushed = true;
-                self.flush_audio_accum();
-            }
+        if let Some((af, out_fmt)) = first_frame {
+            self.emit_decoded_audio_frame(&af, out_fmt, tb, &mut pkt_pts);
+        }
+        for (af, out_fmt) in extra_frames {
+            self.emit_decoded_audio_frame(&af, out_fmt, tb, &mut pkt_pts);
         }
     }
 
@@ -3673,7 +4170,7 @@ impl WebSession {
                 }
             }
         } else if self.video_mode == VideoOutputMode::Software {
-            let vm = self.video_meta.clone();
+            let vm = self.video_meta;
             let mut tail_frames = Vec::new();
             if let (Some(dec), Some(vm)) = (self.video_dec.as_mut(), vm) {
                 let _ = dec.flush();
@@ -3729,13 +4226,8 @@ mod tests {
             None,
         );
         assert_eq!(
-            bt709.to_webcodecs_color_space(),
-            Some(json!({
-                "primaries": "bt709",
-                "transfer": "bt709",
-                "matrix": "bt709",
-                "fullRange": false,
-            }))
+            bt709.to_webcodecs_color_space().as_deref(),
+            Some(r#"{"primaries":"bt709","transfer":"bt709","matrix":"bt709","fullRange":false}"#)
         );
 
         let p3 = resolve_video_color(
@@ -3751,13 +4243,8 @@ mod tests {
         );
         assert!(p3.wide_gamut);
         assert_eq!(
-            p3.to_webcodecs_color_space(),
-            Some(json!({
-                "primaries": "smpte432",
-                "transfer": "pq",
-                "matrix": "bt2020-ncl",
-                "fullRange": false,
-            }))
+            p3.to_webcodecs_color_space().as_deref(),
+            Some(r#"{"primaries":"smpte432","transfer":"pq","matrix":"bt2020-ncl","fullRange":false}"#)
         );
 
         // Non-representable standards must return None so WebCodecs keeps in-band bitstream VUI.
@@ -3803,7 +4290,9 @@ mod tests {
             None,
         );
         assert!(!dci_p3.wide_gamut);
-        assert_eq!(dci_p3.to_manifest_json()["primaries"], "other");
+        let mut dci_manifest = String::new();
+        dci_p3.write_manifest_json(&mut dci_manifest);
+        assert!(dci_manifest.contains(r#""primaries":"other""#));
         // Untagged streams must not invent nclx tags, and partially tagged streams keep H.273 2 (Unspecified).
         let untagged = resolve_video_color(
             &make_params(

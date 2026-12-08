@@ -5,6 +5,7 @@ use crate::VideoOutputMode;
 use std::cell::RefCell;
 
 pub const STREAM_BLOCK_BYTES: u64 = 2 * 1024 * 1024;
+const HEAD_PROBE_KEEP_BYTES: usize = 64 * 1024;
 
 thread_local! {
     pub(crate) static CACHE: RefCell<StreamCache> = RefCell::new(StreamCache::default());
@@ -13,6 +14,7 @@ thread_local! {
 struct CachedBlock {
     idx: u32,
     stamp: u64,
+    valid_len: usize,
     data: Vec<u8>,
 }
 
@@ -22,6 +24,7 @@ pub(crate) struct StreamCache {
     blocks: Vec<CachedBlock>,
     partial_start: u64,
     partial_data: Vec<u8>,
+    staged_slot: Option<(usize, u32, i32)>,
     pub(crate) last_read_offset: i64,
     pub(crate) last_posted_block: i32,
     pub(crate) waiting_for_block: i32,
@@ -38,6 +41,7 @@ impl Default for StreamCache {
             blocks: Vec::with_capacity(MAX_CACHE_BLOCKS),
             partial_start: 0,
             partial_data: Vec::new(),
+            staged_slot: None,
             last_read_offset: -1,
             last_posted_block: -1,
             waiting_for_block: -1,
@@ -51,10 +55,11 @@ impl Default for StreamCache {
 impl StreamCache {
     pub(crate) fn clear_all(&mut self) {
         self.stamp = 0;
-        self.head_probe.clear();
-        self.blocks.clear();
+        self.head_probe = Vec::new();
+        self.blocks = Vec::new();
         self.partial_start = 0;
-        self.partial_data.clear();
+        self.partial_data = Vec::new();
+        self.staged_slot = None;
         self.reset_stream_state();
     }
 
@@ -67,9 +72,12 @@ impl StreamCache {
         self.pending_read_req = None;
     }
 
+    /// Keeps only the 64 KiB container header in `head_probe` while storing the full block 0 once in `blocks`,
+    /// avoiding a duplicate 2 MiB heap copy on every `open`.
     pub(crate) fn put_head_bytes(&mut self, bytes: &[u8]) {
+        let keep = bytes.len().min(HEAD_PROBE_KEEP_BYTES);
         self.head_probe.clear();
-        self.head_probe.extend_from_slice(bytes);
+        self.head_probe.extend_from_slice(&bytes[..keep]);
         if !bytes.is_empty() {
             let _ = self.put_block_bytes(0, bytes);
         }
@@ -78,14 +86,102 @@ impl StreamCache {
     pub(crate) fn set_partial_bytes(&mut self, start: u64, bytes: &[u8]) {
         self.partial_start = start;
         self.partial_data.clear();
-        self.partial_data.extend_from_slice(bytes);
+        if self.partial_data.try_reserve(bytes.len()).is_ok() {
+            self.partial_data.extend_from_slice(bytes);
+        }
+    }
+
+    fn select_evict_slot(&self) -> Option<usize> {
+        self.blocks
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| (b.idx as i32) < self.last_posted_block)
+            .min_by_key(|(_, b)| b.stamp)
+            .or_else(|| self.blocks.iter().enumerate().min_by_key(|(_, b)| b.stamp))
+            .map(|(i, _)| i)
+    }
+
+    /// Reserves or reuses a `CachedBlock` buffer directly in WASM memory so the Worker can copy
+    /// fetched block bytes once with zero intermediate `pt_alloc`/`pt_free` or double memcpy.
+    pub(crate) fn alloc_block_slot(&mut self, idx: u32, len: usize) -> *mut u8 {
+        if len == 0 {
+            return core::ptr::null_mut();
+        }
+        self.staged_slot = None;
+        let (slot, evicted) = if let Some(pos) = self.blocks.iter().position(|b| b.idx == idx) {
+            (pos, -1)
+        } else if self.blocks.len() >= MAX_CACHE_BLOCKS {
+            let Some(pos) = self.select_evict_slot() else {
+                return core::ptr::null_mut();
+            };
+            let ev = self.blocks[pos].idx as i32;
+            (pos, ev)
+        } else {
+            let mut data = Vec::new();
+            if data.try_reserve_exact(len).is_err() {
+                return core::ptr::null_mut();
+            }
+            data.resize(len, 0);
+            let pos = self.blocks.len();
+            self.blocks.push(CachedBlock {
+                idx: u32::MAX,
+                stamp: 0,
+                valid_len: 0,
+                data,
+            });
+            (pos, -1)
+        };
+        let b = &mut self.blocks[slot];
+        if b.data.len() < len {
+            let need = len - b.data.len();
+            if b.data.try_reserve(need).is_err() {
+                return core::ptr::null_mut();
+            }
+            b.data.resize(len, 0);
+        }
+        // Mark invalid while JS populates bytes so concurrent/fallback reads never see half-written data.
+        b.valid_len = 0;
+        let ptr = b.data.as_mut_ptr();
+        self.staged_slot = Some((slot, idx, evicted));
+        ptr
+    }
+
+    pub(crate) fn commit_block_slot(&mut self, idx: u32, len: usize) -> i32 {
+        let Some((slot, staged_idx, evicted)) = self.staged_slot.take() else {
+            return -1;
+        };
+        if staged_idx != idx || slot >= self.blocks.len() {
+            return -1;
+        }
+        self.stamp = self.stamp.wrapping_add(1);
+        let b = &mut self.blocks[slot];
+        let valid = len.min(b.data.len());
+        b.idx = idx;
+        b.stamp = self.stamp;
+        b.valid_len = valid;
+        if idx == 0 && valid > 0 {
+            let keep = valid.min(HEAD_PROBE_KEEP_BYTES);
+            self.head_probe.clear();
+            self.head_probe.extend_from_slice(&b.data[..keep]);
+        }
+        if self.waiting_for_block == idx as i32 {
+            self.waiting_for_block = -1;
+        }
+        evicted
     }
 
     pub(crate) fn put_block_bytes(&mut self, idx: u32, bytes: &[u8]) -> i32 {
         self.stamp = self.stamp.wrapping_add(1);
         if let Some(b) = self.blocks.iter_mut().find(|b| b.idx == idx) {
-            b.data.clear();
-            b.data.extend_from_slice(bytes);
+            if b.data.len() < bytes.len() {
+                let need = bytes.len() - b.data.len();
+                if b.data.try_reserve(need).is_err() {
+                    return -1;
+                }
+                b.data.resize(bytes.len(), 0);
+            }
+            b.data[..bytes.len()].copy_from_slice(bytes);
+            b.valid_len = bytes.len();
             b.stamp = self.stamp;
             if self.waiting_for_block == idx as i32 {
                 self.waiting_for_block = -1;
@@ -93,31 +189,35 @@ impl StreamCache {
             return -1;
         }
         if self.blocks.len() >= MAX_CACHE_BLOCKS {
-            let pos = self
-                .blocks
-                .iter()
-                .enumerate()
-                .filter(|(_, b)| (b.idx as i32) < self.last_posted_block)
-                .min_by_key(|(_, b)| b.stamp)
-                .or_else(|| self.blocks.iter().enumerate().min_by_key(|(_, b)| b.stamp))
-                .map(|(i, _)| i);
-            if let Some(i) = pos {
+            if let Some(i) = self.select_evict_slot() {
                 let evicted = self.blocks[i].idx as i32;
-                self.blocks[i].idx = idx;
-                self.blocks[i].stamp = self.stamp;
-                self.blocks[i].data.clear();
-                self.blocks[i].data.extend_from_slice(bytes);
+                let b = &mut self.blocks[i];
+                if b.data.len() < bytes.len() {
+                    let need = bytes.len() - b.data.len();
+                    if b.data.try_reserve(need).is_err() {
+                        return -1;
+                    }
+                    b.data.resize(bytes.len(), 0);
+                }
+                b.idx = idx;
+                b.stamp = self.stamp;
+                b.data[..bytes.len()].copy_from_slice(bytes);
+                b.valid_len = bytes.len();
                 if self.waiting_for_block == idx as i32 {
                     self.waiting_for_block = -1;
                 }
                 return evicted;
             }
         }
-        let mut data = Vec::with_capacity(bytes.len());
+        let mut data = Vec::new();
+        if data.try_reserve_exact(bytes.len()).is_err() {
+            return -1;
+        }
         data.extend_from_slice(bytes);
         self.blocks.push(CachedBlock {
             idx,
             stamp: self.stamp,
+            valid_len: bytes.len(),
             data,
         });
         if self.waiting_for_block == idx as i32 {
@@ -138,7 +238,10 @@ impl StreamCache {
             && offset.saturating_add(max_len as u64) <= self.head_probe.len() as u64;
         let mut block_pos = None;
         if !in_head
-            && let Some(pos) = self.blocks.iter().position(|b| b.idx == b_idx && b_off < b.data.len())
+            && let Some(pos) = self
+                .blocks
+                .iter()
+                .position(|b| b.idx == b_idx && b_off < b.valid_len)
         {
             self.stamp = self.stamp.wrapping_add(1);
             self.blocks[pos].stamp = self.stamp;
@@ -159,7 +262,7 @@ impl StreamCache {
         }
         if let Some(pos) = block_pos {
             let b = &self.blocks[pos];
-            let take = max_len.min(b.data.len() - b_off);
+            let take = max_len.min(b.valid_len - b_off);
             dst[..take].copy_from_slice(&b.data[b_off..b_off + take]);
             return take;
         }
@@ -168,7 +271,7 @@ impl StreamCache {
             if p_off_u64 < self.partial_data.len() as u64 {
                 let p_off = p_off_u64 as usize;
                 let p_take = max_len.min(self.partial_data.len() - p_off);
-                if p_take >= max_len {
+                if p_take > 0 {
                     dst[..p_take].copy_from_slice(&self.partial_data[p_off..p_off + p_take]);
                     return p_take;
                 }
@@ -187,7 +290,7 @@ impl StreamCache {
     }
 
     pub(crate) fn block_count(&self) -> u32 {
-        self.blocks.len() as u32
+        self.blocks.iter().filter(|b| b.valid_len > 0).count() as u32
     }
     /// Bit 0: yield pump loop. Bit 1: also post non-forced readBlock for `(ret >> 2)`.
     pub(crate) fn should_yield_for_next_block(
@@ -205,7 +308,7 @@ impl StreamCache {
         let next_blk = cur_blk + 1;
         if rem > 1_048_576
             || u64::from(next_blk) * STREAM_BLOCK_BYTES >= stream_len
-            || self.blocks.iter().any(|b| b.idx == next_blk)
+            || self.blocks.iter().any(|b| b.idx == next_blk && b.valid_len > 0)
         {
             if self.waiting_for_block == next_blk as i32 {
                 self.waiting_for_block = -1;
@@ -240,9 +343,8 @@ impl StreamCache {
             if start >= stream_len {
                 break;
             }
-            if self.blocks.iter().any(|b| b.idx == idx)
+            if self.blocks.iter().any(|b| b.idx == idx && b.valid_len > 0)
                 || self.hidden_in_flight.contains(&idx)
-                || (idx == 0 && !self.head_probe.is_empty())
             {
                 continue;
             }
@@ -309,19 +411,19 @@ pub(crate) struct PlayerController {
 }
 
 impl PlayerController {
-    pub(crate) fn rules_json(duration_secs: f64) -> serde_json::Value {
+    pub(crate) fn write_rules_json(out: &mut String, duration_secs: f64) {
+        use std::fmt::Write;
         let long = duration_secs >= 120.0;
-        serde_json::json!({
-            // Unpause on the first ~0.55 s GOP + ~0.25 s audio instead of stalling on 30 MiB of 4K pre-roll; background pump still builds the full 16 s / 6 s cushion.
-            "minMsePrimeLeadSec": if long { 0.55 } else { 0.04 },
-            "minSwPrimeFrames": if long { 3 } else { 2 },
-            "minAudioPrimeSec": if long { 0.25 } else { 0.01 },
-            "rebufferVideoSec": if long { 2.2 } else { 0.5 },
-            "rebufferAudioSec": if long { 1.2 } else { 0.2 },
-            "prefetchInFlight": PREFETCH_IN_FLIGHT,
-            "prefetchLookahead": PREFETCH_LOOKAHEAD_BLOCKS,
-            "evictTrailBlocks": 4,
-        })
+        // Unpause on the first ~0.55 s GOP + ~0.25 s audio instead of stalling on 30 MiB of 4K pre-roll; background pump still builds the full 16 s / 6 s cushion.
+        let min_mse = if long { 0.55 } else { 0.04 };
+        let min_sw = if long { 3 } else { 2 };
+        let min_audio = if long { 0.25 } else { 0.01 };
+        let rebuf_v = if long { 2.2 } else { 0.5 };
+        let rebuf_a = if long { 1.2 } else { 0.2 };
+        let _ = write!(
+            out,
+            r#"{{"minMsePrimeLeadSec":{min_mse},"minSwPrimeFrames":{min_sw},"minAudioPrimeSec":{min_audio},"rebufferVideoSec":{rebuf_v},"rebufferAudioSec":{rebuf_a},"prefetchInFlight":{PREFETCH_IN_FLIGHT},"prefetchLookahead":{PREFETCH_LOOKAHEAD_BLOCKS},"evictTrailBlocks":4}}"#
+        );
     }
 
     pub(crate) fn prefetch_plan(

@@ -835,12 +835,24 @@ name = "peartube-web"
 version = "0.1.0"
 dependencies = [
  "audio-trim",
+ "codec-dca",
+ "codec-lpcm",
+ "codec-mlp",
  "codecs",
+ "oxideav-aac",
+ "oxideav-ac3",
  "oxideav-core",
+ "oxideav-flac",
  "oxideav-h264",
  "oxideav-h265",
+ "oxideav-mkv",
+ "oxideav-mp3",
+ "oxideav-mp4",
+ "oxideav-mpegts",
+ "oxideav-opus",
  "oxideav-pixfmt",
- "serde_json",
+ "subs-bitmap",
+ "subs-text",
  "talc",
 ]
 

@@ -3,7 +3,19 @@
 //   - Zero-allocation OffscreenCanvas WebGL2/WebGL1 YUV420 + RGBA + WebCodecs GPU renderer inside the Worker
 //   - Recycled Transferable ArrayBuffer pools for zero steady-state GC churn
 let wasm = null
-let wasmReady = null
+let wasmTier = 'full'
+let wasmLite = null
+let wasmLiteReady = null
+let wasmFull = null
+let wasmFullReady = null
+let lastWasmFullUrl = ''
+let lastOpenExt = ''
+let headProbeBytes = null
+let slotPtr = 0
+let slotBuf = null
+let slotF64 = null
+let slotI32 = null
+let slotU32 = null
 let streamUrl = ''
 let streamLen = 0
 let streamingMode = false
@@ -90,12 +102,22 @@ function workerMediaTime () {
 }
 
 function storeBlockInRust (idx, u8) {
-  if (!wasm || !wasm.pt_cache_put_block || !u8 || u8.byteLength === 0) return -1
-  const ptr = wasm.pt_alloc(u8.byteLength) >>> 0
-  if (!ptr) return -1
-  new Uint8Array(wasm.memory.buffer, ptr, u8.byteLength).set(u8)
-  const evicted = wasm.pt_cache_put_block(idx >>> 0, ptr, u8.byteLength) | 0
-  wasm.pt_free(ptr, u8.byteLength)
+  if (!wasm || !u8 || u8.byteLength === 0) return -1
+  let evicted = -1
+  if (wasm.pt_cache_alloc_block && wasm.pt_cache_commit_block) {
+    const ptr = wasm.pt_cache_alloc_block(idx >>> 0, u8.byteLength) >>> 0
+    if (!ptr) return -1
+    new Uint8Array(wasm.memory.buffer, ptr, u8.byteLength).set(u8)
+    evicted = wasm.pt_cache_commit_block(idx >>> 0, u8.byteLength) | 0
+  } else if (wasm.pt_cache_put_block) {
+    const ptr = wasm.pt_alloc(u8.byteLength) >>> 0
+    if (!ptr) return -1
+    new Uint8Array(wasm.memory.buffer, ptr, u8.byteLength).set(u8)
+    evicted = wasm.pt_cache_put_block(idx >>> 0, ptr, u8.byteLength) | 0
+    wasm.pt_free(ptr, u8.byteLength)
+  } else {
+    return -1
+  }
   if (evicted >= 0 && !closed) {
     self.postMessage({ type: 'cacheEvict', seq: activeSeq, block: evicted })
   }
@@ -103,7 +125,15 @@ function storeBlockInRust (idx, u8) {
 }
 
 function storeHeadInRust (u8) {
-  if (!wasm || !wasm.pt_cache_put_head || !u8 || u8.byteLength === 0) return
+  if (!wasm || !u8 || u8.byteLength === 0) return
+  if (wasm.pt_cache_alloc_block && wasm.pt_cache_commit_block) {
+    const ptr = wasm.pt_cache_alloc_block(0, u8.byteLength) >>> 0
+    if (!ptr) return
+    new Uint8Array(wasm.memory.buffer, ptr, u8.byteLength).set(u8)
+    wasm.pt_cache_commit_block(0, u8.byteLength)
+    return
+  }
+  if (!wasm.pt_cache_put_head) return
   const ptr = wasm.pt_alloc(u8.byteLength) >>> 0
   if (!ptr) return
   new Uint8Array(wasm.memory.buffer, ptr, u8.byteLength).set(u8)
@@ -138,7 +168,8 @@ async function probeStream (url) {
     streamLen = cl > 0 ? cl : buf.byteLength
   }
   wasm?.pt_cache_clear_all?.()
-  if (buf.byteLength > 0) storeHeadInRust(buf)
+  headProbeBytes = buf.byteLength > 0 ? buf : null
+  if (headProbeBytes) storeHeadInRust(headProbeBytes)
 }
 function postReadBlock (bIdx, force) {
   if (wasm && wasm.pt_ctrl_prefetch_plan) {
@@ -239,32 +270,159 @@ function readAtSync (offset, dstPtr, len) {
   return -1
 }
 
-function ensureWasm (wasmUrl) {
-  if (wasm) return Promise.resolve(wasm)
-  if (wasmReady) return wasmReady
+function deriveLiteUrl (wasmUrl) {
+  if (!wasmUrl || typeof wasmUrl !== 'string') return null
+  const idx = wasmUrl.indexOf('/peartube_web.wasm')
+  if (idx < 0) return null
+  return wasmUrl.slice(0, idx) + '/peartube_web_lite.wasm' + wasmUrl.slice(idx + '/peartube_web.wasm'.length)
+}
+
+function refreshSlotViews () {
+  if (!wasm || !slotPtr) return false
+  const buf = wasm.memory.buffer
+  if (buf !== slotBuf) {
+    slotBuf = buf
+    slotF64 = new Float64Array(buf, slotPtr, 4)
+    slotI32 = new Int32Array(buf, slotPtr + 32, 14)
+    slotU32 = new Uint32Array(buf, slotPtr + 32, 14)
+  }
+  return true
+}
+
+function activateWasm (exportsObj) {
+  wasm = exportsObj
+  slotBuf = null
+  slotF64 = null
+  slotI32 = null
+  slotU32 = null
+  wasm.pt_abi_json()
+  ABI = readJson()
+  wasmTier = ABI?.tier || 'full'
+  slotPtr = wasm.pt_step_slot_ptr ? (wasm.pt_step_slot_ptr() >>> 0) : 0
+  if (slotPtr) refreshSlotViews()
+  return wasm
+}
+
+function resetTrappedWasm () {
+  if (wasm === wasmLite) { wasmLite = null; wasmLiteReady = null }
+  if (wasm === wasmFull) { wasmFull = null; wasmFullReady = null }
+  wasm = null
+  slotPtr = 0
+  slotBuf = null
+  slotF64 = null
+  slotI32 = null
+  slotU32 = null
+  configured = false
+  eof = true
+}
+
+function isWasmTrap (err) {
+  return Boolean(err && (err.name === 'RuntimeError' || (typeof WebAssembly !== 'undefined' && WebAssembly.RuntimeError && err instanceof WebAssembly.RuntimeError)))
+}
+
+async function instantiateWasmUrl (url) {
   const imports = {
     env: {
       host_stream_len: () => BigInt(streamLen),
-      host_read_at: (offBig, dstPtr, len) => readAtSync(Number(offBig), dstPtr >>> 0, len >>> 0)
+      host_read_at: (offBig, dstPtr, len) => {
+        try {
+          return readAtSync(Number(offBig), dstPtr >>> 0, len >>> 0)
+        } catch (err) {
+          void err
+          return -1
+        }
+      }
     }
   }
-  wasmReady = (async () => {
-    let inst
-    if (WebAssembly.instantiateStreaming) {
-      try {
-        inst = (await WebAssembly.instantiateStreaming(fetch(wasmUrl), imports)).instance
-      } catch {}
+  const resp = await fetch(url)
+  const ok = resp && (resp.ok || resp.status === 200 || resp.status === 206)
+  if (!ok) throw new Error('WASM HTTP ' + (resp?.status || 'error'))
+  let inst = null
+  if (WebAssembly.instantiateStreaming && typeof resp.clone === 'function') {
+    try {
+      inst = (await WebAssembly.instantiateStreaming(resp.clone(), imports)).instance
+    } catch (err) {
+      void err
     }
-    if (!inst) {
-      const bytes = await fetch(wasmUrl).then(r => r.arrayBuffer())
-      inst = (await WebAssembly.instantiate(bytes, imports)).instance
-    }
-    wasm = inst.exports
-    wasm.pt_abi_json()
-    ABI = readJson()
-    return wasm
-  })()
-  return wasmReady
+  }
+  if (!inst) {
+    const bytes = await resp.arrayBuffer()
+    inst = (await WebAssembly.instantiate(bytes, imports)).instance
+  }
+  return inst.exports
+}
+
+function loadFullWasm (wasmUrl) {
+  const url = wasmUrl || lastWasmFullUrl
+  if (wasmFull) return Promise.resolve(activateWasm(wasmFull))
+  if (!wasmFullReady) {
+    wasmFullReady = instantiateWasmUrl(url)
+      .then(exp => {
+        wasmFull = exp
+        return exp
+      })
+      .catch(err => {
+        wasmFullReady = null
+        throw err
+      })
+  }
+  return wasmFullReady.then(exp => activateWasm(exp))
+}
+
+function ensureWasm (wasmUrl, preferLite = true) {
+  if (wasmUrl) lastWasmFullUrl = wasmUrl
+  if (!preferLite) return loadFullWasm(wasmUrl)
+  if (wasmLite) return Promise.resolve(activateWasm(wasmLite))
+  if (wasmFull) return Promise.resolve(activateWasm(wasmFull))
+  const liteUrl = deriveLiteUrl(wasmUrl)
+  if (!liteUrl) return loadFullWasm(wasmUrl)
+  if (!wasmLiteReady) {
+    wasmLiteReady = instantiateWasmUrl(liteUrl)
+      .then(exp => {
+        wasmLite = exp
+        return exp
+      })
+      .catch(() => {
+        wasmLiteReady = null
+        return null
+      })
+  }
+  return wasmLiteReady.then(exp => (exp ? activateWasm(exp) : loadFullWasm(wasmUrl)))
+}
+
+function openInActiveWasm (ext) {
+  const extBytes = enc.encode(ext || '')
+  let ptr = 0
+  if (extBytes.length > 0) {
+    ptr = wasm.pt_alloc(extBytes.length) >>> 0
+    if (ptr) new Uint8Array(wasm.memory.buffer, ptr, extBytes.length).set(extBytes)
+  }
+  const rc = wasm.pt_open(ptr, ptr ? extBytes.length : 0)
+  if (ptr) wasm.pt_free(ptr, extBytes.length)
+  return { rc, payload: readJson() }
+}
+
+async function upgradeToFullWasm () {
+  if (wasmTier === 'full' && wasm) return true
+  const prevWasm = wasm
+  const prevStreaming = streamingMode
+  configured = false
+  streamingMode = false
+  // Load and compile full WASM *before* closing the previous instance so concurrent clock/block
+  // messages never touch a half-closed module.
+  const fullExp = await loadFullWasm(lastWasmFullUrl)
+  if (prevWasm && prevWasm !== fullExp) {
+    try { prevWasm.pt_close() } catch (err) { void err }
+    prevWasm.pt_cache_clear_all?.()
+  }
+  wasm.pt_cache_clear_all?.()
+  if (headProbeBytes && headProbeBytes.byteLength > 0) {
+    storeHeadInRust(headProbeBytes)
+  }
+  const { rc, payload } = openInActiveWasm(lastOpenExt)
+  streamingMode = prevStreaming
+  if (rc < 0) throw new Error(payload.error || 'Failed to open media in full engine')
+  return payload
 }
 
 function readJson () {
@@ -274,9 +432,7 @@ function readJson () {
   return JSON.parse(dec.decode(new Uint8Array(wasm.memory.buffer, ptr, len)))
 }
 
-function copyPooledBuf (pool) {
-  const ptr = wasm.pt_out_ptr() >>> 0
-  const len = wasm.pt_out_len() >>> 0
+function copyPooledSlice (pool, ptr, len) {
   let ab = null
   for (let i = 0; i < pool.length; i++) {
     if (pool[i].byteLength >= len) {
@@ -289,6 +445,32 @@ function copyPooledBuf (pool) {
     new Uint8Array(ab, 0, len).set(new Uint8Array(wasm.memory.buffer, ptr, len))
   }
   return { ab, len }
+}
+
+function enqueueWebCodecsPacket (ptr, len, pts, dur, isKey) {
+  const pktDur = Math.max(0.008, Math.min(0.25, dur || (1 / 24)))
+  const counted = pts + 0.025 >= wcMinPts
+  const active = wcDecoder ? (counted ? wcInFlight + wcDecoder.decodeQueueSize : wcDecoder.decodeQueueSize) : MAX_WC_ACTIVE
+  if (wcPacketQueue.length === 0 && wcDecoder && wcDecoder.state === 'configured' && active < MAX_WC_ACTIVE) {
+    // Zero-copy direct handoff: EncodedVideoChunk copies from WASM linear memory synchronously in C++.
+    try {
+      wcDecoder.decode(new self.EncodedVideoChunk({
+        type: isKey ? 'key' : 'delta',
+        timestamp: Math.round(pts * 1e6),
+        duration: Math.round(pktDur * 1e6),
+        data: new Uint8Array(wasm.memory.buffer, ptr, len)
+      }))
+      return
+    } catch (err) {
+      void err
+    }
+  }
+  const copy = new Uint8Array(len)
+  if (len > 0) copy.set(new Uint8Array(wasm.memory.buffer, ptr, len))
+  const pkt = { isKey, pts, dur: pktDur, counted, data: copy }
+  wcPacketQueue.push(pkt)
+  if (pkt.counted) wcQueuedSpanSec += pktDur
+  feedWebCodecs()
 }
 
 function recyclePool (pool, ab, maxItems) {
@@ -508,11 +690,21 @@ function schedulePump (delay = 0) {
   setTimeout(pump, delay)
 }
 
+function dispatchReadReq (req) {
+  if (req & 1) {
+    const force = (req & 2) !== 0
+    const bIdx = req >>> 2
+    if (pageHidden) pumpHiddenPrefetch()
+    else postReadBlock(bIdx, force)
+  }
+}
+
 function pump () {
   pumping = false
   if (!configured || closed || eof || !wasm) return
   if (bufferedAhead()) return
-  if (shouldYieldForNextBlock()) {
+  const useFast = Boolean(wasm.pt_step_fast && slotPtr)
+  if (!useFast && shouldYieldForNextBlock()) {
     schedulePump(12)
     armWatchdog()
     return
@@ -521,16 +713,78 @@ function pump () {
   const seq = activeSeq
   const tStart = performance.now()
   const maxSliceMs = 16
+  let aheadNow = false
   for (let i = 0; i < 96; i++) {
     if (closed || seq !== activeSeq) return
-    if (i > 0 && shouldYieldForNextBlock()) {
-      schedulePump(12)
-      armWatchdog()
-      return
+    let code = 0
+    let ptr = 0
+    let len = 0
+    let pts = 0
+    let dur = 0
+    let w = 0
+    let h = 0
+    let x = 0
+    let y = 0
+    let cw = 0
+    let ch = 0
+    let rate = 0
+    let samples = 0
+    let maxEvictCap = 0
+    try {
+      if (useFast) {
+        const nowPerf = performance.now()
+        code = wasm.pt_step_fast(
+          (self.performance.timeOrigin || 0) + nowPerf,
+          clockPlaying ? 1 : 0,
+          streamingMode ? 1 : 0,
+          pageHidden ? 1 : 0,
+          BigInt(streamLen),
+          nowPerf,
+          wcQueuedSpanSec,
+          wcInFlight >>> 0
+        )
+        refreshSlotViews()
+        const yFlags = slotU32[11]
+        if (yFlags & 2) postReadBlock(yFlags >>> 2, false)
+        if (code === ABI.step.yieldBlock) {
+          schedulePump(12)
+          armWatchdog()
+          return
+        }
+        const readReq = slotU32[10]
+        if (readReq) dispatchReadReq(readReq)
+        pts = slotF64[0]
+        dur = slotF64[1]
+        maxEvictCap = slotF64[2]
+        ptr = slotU32[0]
+        len = slotU32[1]
+        w = slotU32[2]
+        h = slotU32[3]
+        x = slotI32[4]
+        y = slotI32[5]
+        cw = slotU32[6]
+        ch = slotU32[7]
+        rate = slotU32[8]
+        samples = slotU32[9]
+        aheadNow = slotU32[12] !== 0
+      } else {
+        if (i > 0 && shouldYieldForNextBlock()) {
+          schedulePump(12)
+          armWatchdog()
+          return
+        }
+        if (clockPlaying) wasm.pt_set_clock?.(workerMediaTime())
+        code = wasm.pt_step()
+        flushCacheReadReq()
+      }
+    } catch (err) {
+      if (isWasmTrap(err)) {
+        resetTrappedWasm()
+        self.postMessage({ type: 'error', seq, error: 'Decoder trap recovered: ' + (err?.message || 'runtime error') })
+        return
+      }
+      throw err
     }
-    if (clockPlaying) wasm.pt_set_clock?.(workerMediaTime())
-    const code = wasm.pt_step()
-    flushCacheReadReq()
     if (code === ABI.step.eof) {
       eof = true
       if (useWebCodecs && wcDecoder && wcDecoder.state === 'configured') {
@@ -551,88 +805,83 @@ function pump () {
       eof = true
       return
     }
+    if (!useFast) {
+      ptr = wasm.pt_out_ptr() >>> 0
+      len = wasm.pt_out_len() >>> 0
+      pts = wasm.pt_out_pts()
+      dur = wasm.pt_out_dur()
+      w = wasm.pt_out_w() >>> 0
+      h = wasm.pt_out_h() >>> 0
+      x = wasm.pt_out_x() | 0
+      y = wasm.pt_out_y() | 0
+      cw = wasm.pt_out_cw() >>> 0
+      ch = wasm.pt_out_ch() >>> 0
+      rate = wasm.pt_out_rate() >>> 0
+      samples = wasm.pt_out_samples() >>> 0
+    }
     if (code === ABI.step.mseInit) {
-      const { ab, len } = copyPooledBuf([])
-      const exact = len === ab.byteLength ? ab : ab.slice(0, len)
+      const { ab, len: n } = copyPooledSlice([], ptr, len)
+      const exact = n === ab.byteLength ? ab : ab.slice(0, n)
       self.postMessage({ type: 'mseInit', seq, buf: exact }, [exact])
     } else if (code === ABI.step.mseSegment) {
-      const { ab, len } = copyPooledBuf([])
-      const exact = len === ab.byteLength ? ab : ab.slice(0, len)
-      const start = wasm.pt_out_pts()
-      const end = wasm.pt_out_dur()
-      const keyMs = wasm.pt_out_w() >>> 0
-      const keyPts = keyMs !== 0xffffffff ? (keyMs / 1000) : null
-      const maxEvictCap = wasm.pt_ctrl_max_evict_cap ? wasm.pt_ctrl_max_evict_cap(end, 1.5) : 0
-      self.postMessage({ type: 'mseSeg', seq, start, end, keyPts, maxEvictCap, buf: exact }, [exact])
+      const { ab, len: n } = copyPooledSlice([], ptr, len)
+      const exact = n === ab.byteLength ? ab : ab.slice(0, n)
+      const keyPts = w !== 0xffffffff ? (w / 1000) : null
+      const cap = useFast ? maxEvictCap : (wasm.pt_ctrl_max_evict_cap ? wasm.pt_ctrl_max_evict_cap(dur, 1.5) : 0)
+      self.postMessage({ type: 'mseSeg', seq, start: pts, end: dur, keyPts, maxEvictCap: cap, buf: exact }, [exact])
     } else if (code === ABI.step.videoPacket) {
       if (useWebCodecs && !pageHidden) {
-        const ptr = wasm.pt_out_ptr() >>> 0
-        const len = wasm.pt_out_len() >>> 0
-        const pts = wasm.pt_out_pts()
-        const dur = Math.max(0.008, Math.min(0.25, wasm.pt_out_dur() || (1 / 24)))
-        const isKey = (wasm.pt_out_w() >>> 0) !== 0
-        const copy = new Uint8Array(len)
-        if (len > 0) copy.set(new Uint8Array(wasm.memory.buffer, ptr, len))
-        const pkt = { isKey, pts, dur, counted: pts + 0.025 >= wcMinPts, data: copy }
-        wcPacketQueue.push(pkt)
-        if (pkt.counted) wcQueuedSpanSec += dur
-        feedWebCodecs()
+        enqueueWebCodecsPacket(ptr, len, pts, dur, w !== 0)
       }
     } else if (code === ABI.step.videoRgba || code === ABI.step.videoYuv420) {
-      const pts = wasm.pt_out_pts()
-      const w = wasm.pt_out_w() >>> 0
-      const h = wasm.pt_out_h() >>> 0
       const isYuv = code === ABI.step.videoYuv420
-      const matrix = isYuv ? (wasm.pt_out_x() | 0) : 0
-      const full = isYuv ? (wasm.pt_out_y() | 0) !== 0 : false
-      const { ab, len } = copyPooledBuf(freeVideoPool)
+      const matrix = isYuv ? x : 0
+      const full = isYuv ? y !== 0 : false
+      const { ab, len: n } = copyPooledSlice(freeVideoPool, ptr, len)
       if (isYuv && w > 0 && h > 0 && wasm?.pt_ctrl_crop_due?.(w >>> 0)) {
-        probeCropInRust(new Uint8Array(ab, 0, Math.min(len, w * h)), w, h, w, h, false)
+        probeCropInRust(new Uint8Array(ab, 0, Math.min(n, w * h)), w, h, w, h, false)
       }
-      self.postMessage({ type: 'videoFrame', seq, pts, w, h, yuv: isYuv, matrix, full, buf: ab, byteLen: len }, [ab])
+      self.postMessage({ type: 'videoFrame', seq, pts, w, h, yuv: isYuv, matrix, full, buf: ab, byteLen: n }, [ab])
     } else if (code === ABI.step.audioPlanarF32) {
-      const { ab, len } = copyPooledBuf(freeAudioPool)
-      const pts = wasm.pt_out_pts()
-      const rate = wasm.pt_out_rate() >>> 0
-      const samples = wasm.pt_out_samples() >>> 0
-      self.postMessage({ type: 'audioChunk', seq, pts, rate, samples, buf: ab, byteLen: len }, [ab])
+      const { ab, len: n } = copyPooledSlice(freeAudioPool, ptr, len)
+      self.postMessage({ type: 'audioChunk', seq, pts, rate, samples, buf: ab, byteLen: n }, [ab])
     } else if (code === ABI.step.subText) {
-      const ptr = wasm.pt_out_ptr() >>> 0
-      const len = wasm.pt_out_len() >>> 0
       const text = dec.decode(new Uint8Array(wasm.memory.buffer, ptr, len))
-      self.postMessage({ type: 'subText', seq, start: wasm.pt_out_pts(), end: wasm.pt_out_dur(), text })
+      self.postMessage({ type: 'subText', seq, start: pts, end: dur, text })
     } else if (code === ABI.step.subBitmap) {
-      const { ab, len } = copyPooledBuf([])
-      const exact = len === ab.byteLength ? ab : ab.slice(0, len)
+      const { ab, len: n } = copyPooledSlice([], ptr, len)
+      const exact = n === ab.byteLength ? ab : ab.slice(0, n)
       self.postMessage({
         type: 'subBitmap',
         seq,
-        start: wasm.pt_out_pts(),
-        end: wasm.pt_out_dur(),
-        x: wasm.pt_out_x(),
-        y: wasm.pt_out_y(),
-        w: wasm.pt_out_w() >>> 0,
-        h: wasm.pt_out_h() >>> 0,
-        cw: wasm.pt_out_cw() >>> 0,
-        ch: wasm.pt_out_ch() >>> 0,
+        start: pts,
+        end: dur,
+        x,
+        y,
+        w,
+        h,
+        cw,
+        ch,
         buf: exact
       }, [exact])
     }
-    if (bufferedAhead() || (performance.now() - tStart) >= maxSliceMs) break
+    if ((useFast ? aheadNow : bufferedAhead()) || (performance.now() - tStart) >= maxSliceMs) break
   }
-  if (!bufferedAhead()) schedulePump(0)
+  if (!(useFast ? aheadNow : bufferedAhead())) schedulePump(0)
   armWatchdog()
 }
 
 async function handleCmd (msg) {
   if (msg.cmd === 'warmup') {
-    await ensureWasm(msg.wasmUrl)
-    self.postMessage({ type: 'warm', streamBlock: STREAM_BLOCK, limits: ABI?.limits })
+    await ensureWasm(msg.wasmUrl, true)
+    self.postMessage({ type: 'warm', tier: wasmTier, streamBlock: STREAM_BLOCK, limits: ABI?.limits })
   } else if (msg.cmd === 'open') {
     closed = true
     abortHiddenPrefetch()
     closeWebCodecs()
-    if (wasm) wasm.pt_close()
+    if (wasm) {
+      try { wasm.pt_close() } catch (err) { void err }
+    }
     closed = false
     configured = false
     eof = false
@@ -643,20 +892,19 @@ async function handleCmd (msg) {
     useWebCodecs = false
     activeSeq = msg.seq || 1
     streamUrl = msg.streamUrl
+    lastOpenExt = msg.ext || ''
+    headProbeBytes = null
     if (!wasm) self.postMessage({ type: 'stage', seq: activeSeq, status: 'Loading player…' })
-    await ensureWasm(msg.wasmUrl)
+    await ensureWasm(msg.wasmUrl, true)
     self.postMessage({ type: 'stage', seq: activeSeq, status: 'Opening stream…' })
     await probeStream(streamUrl)
     self.postMessage({ type: 'stage', seq: activeSeq, status: 'Reading tracks…' })
-    const extBytes = enc.encode(msg.ext || '')
-    let ptr = 0
-    if (extBytes.length > 0) {
-      ptr = wasm.pt_alloc(extBytes.length) >>> 0
-      new Uint8Array(wasm.memory.buffer, ptr, extBytes.length).set(extBytes)
+    let { rc, payload } = openInActiveWasm(lastOpenExt)
+    if (wasmTier === 'lite' && (rc === ABI?.step?.needsFull || payload?.needsFull === true)) {
+      self.postMessage({ type: 'stage', seq: activeSeq, status: 'Loading full codec pack…' })
+      payload = await upgradeToFullWasm()
+      rc = 0
     }
-    const rc = wasm.pt_open(ptr, extBytes.length)
-    if (ptr) wasm.pt_free(ptr, extBytes.length)
-    const payload = readJson()
     if (rc < 0) {
       self.postMessage({ type: 'error', seq: msg.seq, error: payload.error || 'Failed to open media' })
       return
@@ -673,7 +921,9 @@ async function handleCmd (msg) {
     })
   } else if (msg.cmd === 'start') {
     if (msg.seq && msg.seq < latestQueuedSeq) return
-    activeSeq = msg.seq || activeSeq
+    const seq = msg.seq || activeSeq
+    activeSeq = seq
+    configured = false
     hasVideo = msg.videoStream >= 0
     useMse = Boolean(msg.useMse)
     const startAt = Math.max(0, Number(msg.time) || 0)
@@ -684,7 +934,14 @@ async function handleCmd (msg) {
     clockPlaying = false
     eof = false
     const modeInt = useMse ? ABI.mode.mse : (useWebCodecs ? ABI.mode.webcodecs : ABI.mode.software)
-    const rc = wasm.pt_configure(msg.videoStream, msg.audioStream, msg.subStream, modeInt)
+    let rc = wasm.pt_configure(msg.videoStream, msg.audioStream, msg.subStream, modeInt)
+    if (rc === ABI?.step?.needsFull && wasmTier === 'lite') {
+      self.postMessage({ type: 'stage', seq: activeSeq, status: 'Loading full codec pack…' })
+      await upgradeToFullWasm()
+      if (closed || seq < latestQueuedSeq) return
+      wasm.pt_cache_reset_stream?.()
+      rc = wasm.pt_configure(msg.videoStream, msg.audioStream, msg.subStream, modeInt)
+    }
     if (rc < 0) {
       self.postMessage({ type: 'error', seq: activeSeq, error: readJson().error || 'Configure failed' })
       return
@@ -698,7 +955,9 @@ async function handleCmd (msg) {
   } else if (msg.cmd === 'seek') {
     // Coalesce scrub storms: skip obsolete seeks queued behind an earlier blocking Range read.
     if (msg.seq && msg.seq < latestQueuedSeq) return
-    activeSeq = msg.seq
+    const seq = msg.seq
+    activeSeq = seq
+    configured = false
     hasVideo = msg.videoStream >= 0
     useMse = Boolean(msg.useMse)
     abortHiddenPrefetch()
@@ -710,7 +969,14 @@ async function handleCmd (msg) {
     clockPlaying = false
     eof = false
     const modeInt = useMse ? ABI.mode.mse : (useWebCodecs ? ABI.mode.webcodecs : ABI.mode.software)
-    const rc = wasm.pt_configure(msg.videoStream, msg.audioStream, msg.subStream, modeInt)
+    let rc = wasm.pt_configure(msg.videoStream, msg.audioStream, msg.subStream, modeInt)
+    if (rc === ABI?.step?.needsFull && wasmTier === 'lite') {
+      self.postMessage({ type: 'stage', seq: activeSeq, status: 'Loading full codec pack…' })
+      await upgradeToFullWasm()
+      if (closed || seq < latestQueuedSeq) return
+      wasm.pt_cache_reset_stream?.()
+      rc = wasm.pt_configure(msg.videoStream, msg.audioStream, msg.subStream, modeInt)
+    }
     if (rc < 0) {
       self.postMessage({ type: 'error', seq: activeSeq, error: readJson().error || 'Seek configure failed' })
       return
@@ -730,7 +996,7 @@ async function handleCmd (msg) {
     const cropReadbacks = Number((stats >> 32n) & 0xffffffffn)
     const streamCropSame = Number(stats & 0xffffffffn)
     const blocks = wasm?.pt_cache_block_count ? (wasm.pt_cache_block_count() >>> 0) : 0
-    self.postMessage({ type: 'mem', wasm: wasm && wasm.memory ? wasm.memory.buffer.byteLength : 0, blocks, videoPool: freeVideoPool.length, audioPool: freeAudioPool.length, pageHidden, cropReadbacks, streamCropSame })
+    self.postMessage({ type: 'mem', tier: wasmTier, wasm: wasm && wasm.memory ? wasm.memory.buffer.byteLength : 0, blocks, videoPool: freeVideoPool.length, audioPool: freeAudioPool.length, pageHidden, cropReadbacks, streamCropSame })
   } else if (msg.cmd === 'block') {
     if (msg.buf && msg.buf.byteLength > 0) storeBlockInRust(Number(msg.block) || 0, new Uint8Array(msg.buf))
   } else if (msg.cmd === 'close') {
@@ -741,9 +1007,12 @@ async function handleCmd (msg) {
     clockPlaying = false
     streamingMode = false
     pageHidden = false
+    headProbeBytes = null
     closeWebCodecs()
     wasm?.pt_cache_clear_all?.()
-    if (wasm) wasm.pt_close()
+    if (wasm) {
+      try { wasm.pt_close() } catch (err) { void err }
+    }
   }
 }
 
@@ -837,6 +1106,7 @@ self.onmessage = ev => {
     return
   }
   cmdChain = cmdChain.then(() => handleCmd(msg)).catch(err => {
+    if (isWasmTrap(err)) resetTrappedWasm()
     self.postMessage({ type: 'error', seq: activeSeq, error: err?.message || String(err) })
   })
 }

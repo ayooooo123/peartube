@@ -135,7 +135,6 @@ abstract class CargoTask @Inject constructor(private val exec: ExecOperations) :
                 add("--cfg")
                 add("chacha20_force_neon")
                 add("-Clink-arg=-static-libstdc++")
-                add("-Clink-arg=-Wl,--version-script=${crateDir.resolve("exports.map").path}")
                 add("-Clink-arg=-Wl,--exclude-libs,libc++_static.a,--exclude-libs,libc++abi.a")
             }
             add("-Clink-arg=-Wl,-z,max-page-size=16384,--icf=all,--gc-sections,--pack-dyn-relocs=relr,--strip-all")
@@ -147,13 +146,16 @@ abstract class CargoTask @Inject constructor(private val exec: ExecOperations) :
         exec.exec {
             commandLine(
                 buildList {
-                    add(cargo); add("build")
+                    add(cargo); add(if (merged) "rustc" else "build")
                     add("--manifest-path"); add(manifest.path)
                     add("--target-dir"); add(targetDir.path)
                     add("--target"); add("aarch64-linux-android")
                     add("--profile"); add(profile.get())
                     if (merged) {
                         add("--features"); add("engine-rust-static")
+                        add("--")
+                        // Apply version script only to libpeartube.so, not dependency cdylibs (peartube-native-ffi).
+                        add("-Clink-arg=-Wl,--version-script=${crateDir.resolve("exports.map").path}")
                     }
                 },
             )

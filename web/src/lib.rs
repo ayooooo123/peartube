@@ -404,6 +404,9 @@ impl Seek for HttpRangeSource {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "negative seek"));
         }
         self.pos = (next as u64).min(self.len);
+        controller::CACHE.with(|c| {
+            c.borrow_mut().last_seek_offset = self.pos as i64;
+        });
         Ok(self.pos)
     }
 }
@@ -3330,6 +3333,7 @@ impl WebSession {
         self.hidden_wc_gops.clear();
         self.hidden_gop_bytes = 0;
         self.mse_gop.clear();
+        self.mse_seq = 0;
         self.mse_started = false;
         if let Some(vi) = self.video_idx
             && let Some(s) = self.stream_info(vi).cloned()

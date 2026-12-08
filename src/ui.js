@@ -2623,7 +2623,7 @@ function generatedPoster (title, cls, kind) {
 function posterBox (src, title, cls, kind) {
   const box = generatedPoster(title, cls, kind)
   if (src) {
-    const img = h('img', { class: 'poster' + (cls ? ' ' + cls : ''), alt: '', loading: 'lazy', src })
+    const img = h('img', { class: 'poster' + (cls ? ' ' + cls : ''), alt: '', loading: 'lazy', decoding: 'async', fetchpriority: 'low', src })
     img.onerror = () => img.replaceWith(box)
     return img
   }
@@ -3242,7 +3242,7 @@ function resumeTiles (tiles) {
   return out.sort((a, b) => b.w.t - a.w.t).slice(0, 6)
 }
 function artImg (t, kind, cls) {
-  const img = h('img', { class: cls || '', alt: '', loading: 'lazy' })
+  const img = h('img', { class: cls || '', alt: '', loading: 'lazy', decoding: 'async', fetchpriority: 'low' })
   if (!t.imdb) { img.style.display = 'none'; return img }
   img.src = '/v1/' + kind + '/' + t.imdb
   img.onerror = () => {
@@ -3262,7 +3262,7 @@ function timeLeft (secs) {
 function wideArt (t) {
   const fallback = generatedPoster(t.title, 'wide', t.kind)
   if (!t.imdb) return h('span', { class: 'wide-art' }, fallback)
-  const img = h('img', { alt: '', loading: 'lazy', src: '/v1/backdrop/' + t.imdb })
+  const img = h('img', { alt: '', loading: 'lazy', decoding: 'async', fetchpriority: 'low', src: '/v1/backdrop/' + t.imdb })
   img.onerror = () => {
     img.onerror = () => img.replaceWith(fallback)
     img.src = '/v1/poster/' + t.imdb
@@ -3777,7 +3777,7 @@ function catalogPosterCard (item, onHover) {
   const imdb = normCatalogId(item)
   const posterSrc = item.poster || (imdb ? '/v1/poster/' + encodeURIComponent(imdb) : '')
   const art = posterSrc
-    ? h('img', { src: posterSrc, alt: item.title || '', loading: 'lazy', onerror: ev => { ev.currentTarget.replaceWith(generatedPoster(item.title || '', '', item.type === 'series' ? 'show' : 'movie')) } })
+    ? h('img', { src: posterSrc, alt: item.title || '', loading: 'lazy', decoding: 'async', fetchpriority: 'low', onerror: ev => { ev.currentTarget.replaceWith(generatedPoster(item.title || '', '', item.type === 'series' ? 'show' : 'movie')) } })
     : generatedPoster(item.title || '', '', item.type === 'series' ? 'show' : 'movie')
   const sub = [item.year ? String(item.year) : '', item.rating ? ('★ ' + item.rating) : ''].filter(Boolean).join(' · ')
   return h('button', {
@@ -11491,11 +11491,36 @@ function getWorker () {
   }
   return sharedWorker
 }
-// Warm the WASM engine as soon as a title tile or Play button is approached so it's compiled before Play is clicked.
+// Warm the WASM engine immediately on boot so worker + WASM grab the first HTTP/1.1 sockets
+// before library posters load, and compile before Play is clicked.
+if (typeof Worker === 'function') {
+  try { getWorker() } catch {}
+}
 for (const evName of ['pointerover', 'focusin', 'touchstart', 'click']) {
   addEventListener(evName, ev => {
     if (!sharedWorker && ev.target.closest && ev.target.closest('[data-play], [data-tile]')) { try { getWorker() } catch {} }
   }, { passive: true })
+}
+
+// Pause unloaded library artwork while the fullscreen player modal is open so HTTP/1.1 sockets
+// stay 100% dedicated to media streaming instead of queuing behind dozens of background posters.
+function deferLibraryImagesForPlayer () {
+  for (const img of document.querySelectorAll('img')) {
+    if (img.closest('#playerModal')) continue
+    const src = img.getAttribute('src')
+    if (src && !img.complete) {
+      img.dataset.deferSrc = src
+      img.src = ''
+      img.removeAttribute('src')
+    }
+  }
+}
+function restoreDeferredLibraryImages () {
+  for (const img of document.querySelectorAll('img[data-defer-src]')) {
+    const src = img.dataset.deferSrc
+    delete img.dataset.deferSrc
+    if (src) img.setAttribute('src', src)
+  }
 }
 
 let openCounter = 0
@@ -11705,6 +11730,7 @@ function closePlayer (opts = {}) {
   if (back && $('playerModal').contains(back)) back = document.querySelector('#detail [data-play]') || null
   if (back && back.isConnected && !opts.noFocus) back.focus({ preventScroll: true })
   if (!opts.keepEntry && drop) history.back()
+  if (!opts.keepEntry) restoreDeferredLibraryImages()
   if (refreshQueued) { refreshQueued = false; setTimeout(refresh, 50) }
 }
 
@@ -11724,6 +11750,7 @@ function openPlayer (entry, at = 0) {
     player.gainNode = null
   }
   closePlayer({ keepEntry: true, keepQueue: true, keepAudio: true })
+  deferLibraryImagesForPlayer()
   playerOpener = opener
   // One sound at a time: a film or a clip pauses the album, which stays on its bar to resume after.
   if (audioEl && !audioEl.paused) {

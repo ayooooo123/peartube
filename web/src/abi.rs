@@ -123,6 +123,25 @@ pub extern "C" fn pt_out_samples() -> u32 {
     STATE.with(|c| c.borrow().out_samples)
 }
 
+/// Opens a demuxer from `ctx`, configuring Matroska/WebM for `SeekPrecision::Index` so HTTP
+/// Range seeks jump directly to the Cue Cluster offset in O(1) without scanning 3-6 MiB forward
+/// synchronously and rewinding back to the same offset.
+fn open_demuxer_fast(
+    ctx: &RuntimeContext,
+    name: &str,
+    src: HttpRangeSource,
+) -> oxideav_core::Result<Box<dyn Demuxer>> {
+    #[cfg(feature = "lite")]
+    if matches!(name, "matroska" | "webm") {
+        let mut mkv = oxideav_mkv::demux::open_typed(Box::new(src), &ctx.codecs)?;
+        mkv.set_seek_precision(oxideav_mkv::demux::SeekPrecision::Index);
+        return Ok(decode_order::wrap(Box::new(mkv) as Box<dyn Demuxer>));
+    }
+    ctx.containers
+        .open_demuxer(name, Box::new(src), &ctx.codecs)
+        .map(decode_order::wrap)
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pt_open(ext_ptr: *const u8, ext_len: usize) -> i32 {
     let ext_hint = if !ext_ptr.is_null() && ext_len > 0 {
@@ -180,22 +199,14 @@ pub unsafe extern "C" fn pt_open(ext_ptr: *const u8, ext_len: usize) -> i32 {
                     let _ = src.seek(SeekFrom::Start(0));
                 }
             }
-            if let Ok(d) = core_ctx
-                .containers
-                .open_demuxer(fast_name, Box::new(src), &core_ctx.codecs)
-                .map(decode_order::wrap)
-            {
+            if let Ok(d) = open_demuxer_fast(core_ctx, fast_name, src) {
                 opened = Some((fast_name.to_string(), d));
             } else {
                 #[cfg(feature = "full")]
                 {
                     let full_ctx = &*FULL_REGISTRY;
                     let src2 = HttpRangeSource::new(Arc::clone(&streaming_io));
-                    if let Ok(d) = full_ctx
-                        .containers
-                        .open_demuxer(fast_name, Box::new(src2), &full_ctx.codecs)
-                        .map(decode_order::wrap)
-                    {
+                    if let Ok(d) = open_demuxer_fast(full_ctx, fast_name, src2) {
                         opened = Some((fast_name.to_string(), d));
                     }
                 }
@@ -246,10 +257,7 @@ pub unsafe extern "C" fn pt_open(ext_ptr: *const u8, ext_len: usize) -> i32 {
                 }
             };
             let core_open = pick_container(core_ctx).and_then(|name| {
-                core_ctx
-                    .containers
-                    .open_demuxer(&name, Box::new(src), &core_ctx.codecs)
-                    .map(decode_order::wrap)
+                open_demuxer_fast(core_ctx, &name, src)
                     .ok()
                     .map(|d| (name, d))
             });
@@ -263,11 +271,7 @@ pub unsafe extern "C" fn pt_open(ext_ptr: *const u8, ext_len: usize) -> i32 {
                     let Some(container) = pick_container(full_ctx) else {
                         return set_json_error(&mut st, "Unsupported media container");
                     };
-                    let d = match full_ctx
-                        .containers
-                        .open_demuxer(&container, Box::new(src2), &full_ctx.codecs)
-                        .map(decode_order::wrap)
-                    {
+                    let d = match open_demuxer_fast(full_ctx, &container, src2) {
                         Ok(d) => d,
                         Err(e) => return set_json_error(&mut st, &format!("Demuxer error ({container}): {e}")),
                     };
@@ -631,9 +635,19 @@ pub extern "C" fn pt_seek(target_secs: f64) -> i32 {
         sess.flushed_eof = false;
         sess.seek_target = Some(clamped);
         sess.audio_seek_target = Some(clamped);
+        controller::CACHE.with(|c| {
+            c.borrow_mut().last_seek_offset = -1;
+        });
         if sess.demuxer.seek_to(seek_stream, ticks).is_err() {
             let _ = sess.demuxer.seek_to(seek_stream, 0);
         }
+        controller::CACHE.with(|c| {
+            let mut cache = c.borrow_mut();
+            if cache.last_seek_offset >= 0 {
+                cache.last_read_offset = cache.last_seek_offset;
+                cache.waiting_for_block = -1;
+            }
+        });
         sess.rebuild_decoders();
         sess.controller.reset(
             clamped,
@@ -901,6 +915,20 @@ pub unsafe extern "C" fn pt_cache_put_head(ptr: *const u8, len: usize) {
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn pt_cache_put_tail(start: u64, ptr: *const u8, len: usize) {
+    if ptr.is_null() || len == 0 {
+        return;
+    }
+    let slice = unsafe { ffi::bytes(ptr, len) };
+    controller::CACHE.with(|c| c.borrow_mut().put_tail_bytes(start, slice));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pt_cache_seek_offset() -> i64 {
+    controller::CACHE.with(|c| c.borrow().last_seek_offset)
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn pt_cache_set_partial(start: u64, ptr: *const u8, len: usize) {
     if ptr.is_null() || len == 0 {
         return;
@@ -1024,7 +1052,7 @@ pub extern "C" fn pt_cache_last_posted_block() -> i32 {
     controller::CACHE.with(|c| c.borrow().last_posted_block)
 }
 
-fn run_step_inner(st: &mut WasmState) -> i32 {
+fn run_step_inner(st: &mut WasmState, yield_ctx: Option<(bool, bool, u64, f64)>) -> i32 {
     let prev_out = std::mem::take(&mut st.out_buf);
     let Some(sess) = st.session.as_mut() else {
         return set_json_error(st, "No open session");
@@ -1043,6 +1071,16 @@ fn run_step_inner(st: &mut WasmState) -> i32 {
         let next_pkt = if let Some(p) = sess.peek_packets.pop_front() {
             Ok(p)
         } else {
+            if let Some((streaming, hidden, stream_len, now_ms)) = yield_ctx {
+                let y = controller::CACHE.with(|c| {
+                    c.borrow_mut().should_yield_for_next_block(streaming, hidden, stream_len, now_ms)
+                });
+                if (y & 1) != 0 {
+                    st.step_slot.yield_flags = y;
+                    st.step_slot.read_req = controller::CACHE.with(|c| c.borrow_mut().take_read_req());
+                    return STEP_YIELD_BLOCK;
+                }
+            }
             sess.demuxer.next_packet()
         };
         match next_pkt {
@@ -1138,7 +1176,7 @@ fn run_step_inner(st: &mut WasmState) -> i32 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn pt_step() -> i32 {
-    STATE.with(|cell| run_step_inner(&mut cell.borrow_mut()))
+    STATE.with(|cell| run_step_inner(&mut cell.borrow_mut(), None))
 }
 
 /// Fused Worker pump step: checks block-yield, advances media clock, decodes/muxes one item,
@@ -1157,14 +1195,21 @@ pub extern "C" fn pt_step_fast(
 ) -> i32 {
     STATE.with(|cell| {
         let mut st = cell.borrow_mut();
-        let yield_flags = controller::CACHE.with(|c| {
-            c.borrow_mut().should_yield_for_next_block(
-                streaming_mode != 0,
-                page_hidden != 0,
-                stream_len,
-                now_perf_ms,
-            )
-        });
+        // Always drain already-queued outputs (such as post-seek MseInit) before checking
+        // read-ahead yield so MSE receives init segments in <1 ms instead of stalling behind I/O.
+        let has_queued = st.session.as_ref().is_some_and(|s| !s.out_queue.is_empty());
+        let yield_flags = if has_queued {
+            0
+        } else {
+            controller::CACHE.with(|c| {
+                c.borrow_mut().should_yield_for_next_block(
+                    streaming_mode != 0,
+                    page_hidden != 0,
+                    stream_len,
+                    now_perf_ms,
+                )
+            })
+        };
         st.step_slot.yield_flags = yield_flags;
         if (yield_flags & 1) != 0 {
             st.step_slot.read_req = 0;
@@ -1175,7 +1220,13 @@ pub extern "C" fn pt_step_fast(
         {
             sess.client_clock = sess.controller.media_time(now_wall_ms).max(0.0);
         }
-        let code = run_step_inner(&mut st);
+        let code = run_step_inner(
+            &mut st,
+            Some((streaming_mode != 0, page_hidden != 0, stream_len, now_perf_ms)),
+        );
+        if code == STEP_YIELD_BLOCK {
+            return STEP_YIELD_BLOCK;
+        }
         let read_req = controller::CACHE.with(|c| c.borrow_mut().take_read_req());
         let (max_evict_cap, buffered_ahead) = if let Some(sess) = st.session.as_ref() {
             let cap = if code == STEP_MSE_SEGMENT {

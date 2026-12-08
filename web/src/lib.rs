@@ -563,8 +563,8 @@ impl StereoMix {
                     for (i, frame) in plane[..avail * 8].chunks_exact(8).enumerate() {
                         let l = f32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]);
                         let r = f32::from_le_bytes([frame[4], frame[5], frame[6], frame[7]]);
-                        dl[i] = if l.is_finite() { l.clamp(-1.0, 1.0) } else { 0.0 };
-                        dr[i] = if r.is_finite() { r.clamp(-1.0, 1.0) } else { 0.0 };
+                        dl[i] = ffi::soft_limit_f32(l);
+                        dr[i] = ffi::soft_limit_f32(r);
                     }
                 } else {
                     for (i, frame) in plane[..avail * ch * 4].chunks_exact(ch * 4).enumerate() {
@@ -577,8 +577,8 @@ impl StereoMix {
                                 r += s * gr;
                             }
                         }
-                        dl[i] = l.clamp(-1.0, 1.0);
-                        dr[i] = r.clamp(-1.0, 1.0);
+                        dl[i] = ffi::soft_limit_f32(l);
+                        dr[i] = ffi::soft_limit_f32(r);
                     }
                 }
                 avail
@@ -635,8 +635,8 @@ impl StereoMix {
                             l += s * gl;
                             r += s * gr;
                         }
-                        dl[i] = l.clamp(-1.0, 1.0);
-                        dr[i] = r.clamp(-1.0, 1.0);
+                        dl[i] = ffi::soft_limit_f32(l);
+                        dr[i] = ffi::soft_limit_f32(r);
                     }
                 }
                 avail
@@ -688,8 +688,8 @@ impl StereoMix {
                             l += s * gl;
                             r += s * gr;
                         }
-                        dl[i] = l.clamp(-1.0, 1.0);
-                        dr[i] = r.clamp(-1.0, 1.0);
+                        dl[i] = ffi::soft_limit_f32(l);
+                        dr[i] = ffi::soft_limit_f32(r);
                     }
                 }
                 avail
@@ -708,8 +708,8 @@ impl StereoMix {
                             r += s * gr;
                         }
                     }
-                    dst_l[i] = l.clamp(-1.0, 1.0);
-                    dst_r[i] = r.clamp(-1.0, 1.0);
+                    dst_l[i] = ffi::soft_limit_f32(l);
+                    dst_r[i] = ffi::soft_limit_f32(r);
                 }
                 n
             }
@@ -727,7 +727,7 @@ fn decode_f32le_clamped(src_bytes: &[u8], dst: &mut [f32]) {
     {
         for (d, b) in dst.iter_mut().zip(src_bytes.chunks_exact(4)) {
             let s = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
-            *d = if s.is_finite() { s.clamp(-1.0, 1.0) } else { 0.0 };
+            *d = ffi::soft_limit_f32(s);
         }
     }
 }
@@ -759,11 +759,28 @@ fn clamp_stereo_inplace(dst_l: &mut [f32], dst_r: &mut [f32]) {
     #[cfg(not(target_arch = "wasm32"))]
     {
         for x in dst_l {
-            *x = x.clamp(-1.0, 1.0);
+            *x = ffi::soft_limit_f32(*x);
         }
         for x in dst_r {
-            *x = x.clamp(-1.0, 1.0);
+            *x = ffi::soft_limit_f32(*x);
         }
+    }
+}
+
+/// Applies a smooth 4 ms raised-cosine fade-in at the head of stereo planar PCM to eliminate
+/// seek, discontinuity, and layout-switch splice clicks.
+pub(crate) fn apply_audio_fade_in(left: &mut [f32], right: &mut [f32], rate: u32) {
+    let frames = left.len().min(right.len());
+    if frames == 0 {
+        return;
+    }
+    let ramp_len = ((rate as usize) * 4 / 1000).clamp(64, 384).min(frames);
+    let denom = ramp_len as f32;
+    for i in 0..ramp_len {
+        let t = (i as f32) / denom;
+        let gain = 0.5 - 0.5 * (std::f32::consts::PI * t).cos();
+        left[i] *= gain;
+        right[i] *= gain;
     }
 }
 
@@ -3152,10 +3169,68 @@ pub(crate) enum VideoOutputMode {
     WebCodecs,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct SeekCue {
+    pub(crate) time_secs: f64,
+    pub(crate) cluster_off: u64,
+    pub(crate) rel_pos: u64,
+}
+
+#[cfg(feature = "lite")]
+pub(crate) fn extract_mkv_seek_cues(
+    mkv: &oxideav_mkv::demux::MkvDemuxer,
+    target_track_num: Option<u64>,
+) -> Vec<SeekCue> {
+    let Some(seg) = mkv.segments().first() else {
+        return Vec::new();
+    };
+    let data_off = seg.data_offset();
+    let ts_scale_ns = seg.timestamp_scale_ns().max(1);
+    let collect = |filter_track: Option<u64>| -> Vec<SeekCue> {
+        let mut out = Vec::new();
+        for cp in mkv.cue_points() {
+            let time_secs = (cp.time as f64) * (ts_scale_ns as f64) / 1_000_000_000.0;
+            if !time_secs.is_finite() || time_secs < 0.0 {
+                continue;
+            }
+            let tp = match filter_track {
+                Some(tn) => cp
+                    .track_positions
+                    .iter()
+                    .find(|p| p.track == tn && p.cluster_position.is_some()),
+                None => cp.track_positions.iter().find(|p| p.cluster_position.is_some()),
+            };
+            if let Some(p) = tp
+                && let Some(cpos) = p.cluster_position
+            {
+                out.push(SeekCue {
+                    time_secs,
+                    cluster_off: data_off.saturating_add(cpos),
+                    rel_pos: p.relative_position.unwrap_or(0),
+                });
+            }
+        }
+        out
+    };
+    let mut cues = collect(target_track_num);
+    if cues.is_empty() && target_track_num.is_some() {
+        cues = collect(None);
+    }
+    cues.sort_unstable_by(|a, b| {
+        a.time_secs
+            .total_cmp(&b.time_secs)
+            .then_with(|| a.cluster_off.cmp(&b.cluster_off))
+    });
+    cues.dedup_by(|b, a| (a.time_secs - b.time_secs).abs() < 1e-6 && a.cluster_off == b.cluster_off);
+    cues
+}
+
 struct WebSession {
     container: String,
     streaming_io: Arc<AtomicBool>,
     demuxer: Box<dyn Demuxer>,
+    standby_demuxer: Option<Box<dyn Demuxer>>,
+    seek_cues: Vec<SeekCue>,
     deferred_tail_offset: Option<u64>,
     streams: Vec<StreamInfo>,
     mse_cfg: Option<MseVideoConfig>,
@@ -3182,6 +3257,7 @@ struct WebSession {
     audio_accum_pts: Option<f64>,
     audio_accum_rate: u32,
     audio_first_flushed: bool,
+    audio_needs_fade_in: bool,
     video_next_pts: f64,
     video_seeded: bool,
     drop_until_keyframe: bool,
@@ -3354,8 +3430,30 @@ impl WebSession {
         Vec::with_capacity(cap)
     }
 
+    fn active_stream_indices(&self) -> Vec<u32> {
+        let mut active = Vec::with_capacity(3);
+        if let Some(v) = self.video_idx {
+            active.push(v);
+        }
+        if let Some(a) = self.audio_idx {
+            active.push(a);
+        }
+        if let Some(s) = self.sub_idx {
+            active.push(s);
+        }
+        active
+    }
+
     fn recycle_buf(&mut self, mut buf: Vec<u8>) {
-        if buf.capacity() >= 16 * 1024 && self.frame_pool.len() < 6 {
+        let cap = buf.capacity();
+        // In MSE mode, drop multi-MiB fMP4 segment buffers instead of hoarding them in frame_pool
+        // where only small (~32 KiB) audio buffers draw from the pool.
+        let max_cap = if self.video_mode == VideoOutputMode::Mse {
+            512 * 1024
+        } else {
+            usize::MAX
+        };
+        if cap >= 16 * 1024 && cap <= max_cap && self.frame_pool.len() < 6 {
             buf.clear();
             self.frame_pool.push(buf);
         }
@@ -3517,8 +3615,10 @@ impl WebSession {
         {
             self.hidden_gops.pop_front();
         }
-        let mut gop: Vec<Packet> = self.hidden_gops.iter().flatten().cloned().collect();
-        if gop.is_empty() {
+        let hidden = std::mem::take(&mut self.hidden_gops);
+        self.hidden_gop_bytes = 0;
+        let has_packets = hidden.iter().any(|g| !g.is_empty());
+        if !has_packets {
             if self.video_mode == VideoOutputMode::Software {
                 self.drop_until_keyframe = true;
                 self.video_seeded = false;
@@ -3532,7 +3632,7 @@ impl WebSession {
             self.drop_until_keyframe = false;
             self.video_seeded = false;
             self.replaying_hidden_gop = true;
-            for pkt in gop.drain(..) {
+            for pkt in hidden.into_iter().flatten() {
                 self.handle_video_packet(pkt);
             }
             self.replaying_hidden_gop = false;
@@ -3636,12 +3736,16 @@ impl WebSession {
         if frames > 0
             && let Some(pts) = self.audio_accum_pts.take()
         {
+            let rate = self.audio_accum_rate;
+            if self.audio_needs_fade_in {
+                apply_audio_fade_in(&mut self.audio_left, &mut self.audio_right, rate);
+                self.audio_needs_fade_in = false;
+            }
             let byte_len = frames * 2 * 4;
             let mut out = self.take_pooled_buf(byte_len);
             ffi::pack_audio_f32(&mut out, &self.audio_left, &self.audio_right);
             self.audio_left.clear();
             self.audio_right.clear();
-            let rate = self.audio_accum_rate;
             self.out_queue.push_back(OutItem::AudioPlanarF32 {
                 data: out,
                 pts,
@@ -3814,7 +3918,12 @@ impl WebSession {
                     data_4byte,
                 });
             }
-            let (min_emit, lookahead) = if self.mse_seq == 0 { (8usize, 8usize) } else { (16usize, 8usize) };
+            let la_fast = if matches!(kind, VideoCodecKind::Hevc) { 3usize } else { 4usize };
+            let (min_emit, lookahead) = match self.mse_seq {
+                0 => (2usize, la_fast),
+                1..=3 => (5usize, la_fast),
+                _ => (16usize, 8usize),
+            };
             let n = self.mse_gop.len();
             if n >= min_emit + lookahead {
                 let max_k = n - lookahead;
@@ -4055,10 +4164,14 @@ impl WebSession {
             .or_else(|| pkt_pts.take())
             .filter(|_| tb.is_valid())
             .map(|t| tb.seconds_of(t).max(0.0));
+        let mut pts_discontinuity = false;
         let pts_secs = match (self.audio_next_pts, pkt_secs) {
             (None, Some(s)) => s,
             (None, None) => self.seek_target.unwrap_or(0.0),
-            (Some(next), Some(s)) if (s - next).abs() > 0.040 && (s - next).abs() < 30.0 => s,
+            (Some(next), Some(s)) if (s - next).abs() > 0.040 && (s - next).abs() < 30.0 => {
+                pts_discontinuity = true;
+                s
+            }
             (Some(next), _) => next,
         };
         self.audio_next_pts = Some(pts_secs + (frames as f64) / f64::from(rate));
@@ -4076,8 +4189,17 @@ impl WebSession {
             .filter(|l| usize::from(l.channel_count()) == channels)
             .unwrap_or_else(|| ChannelLayout::from_count(channels as u16));
 
-        if !self.audio_left.is_empty() && self.audio_accum_rate != rate {
+        let layout_changed = self
+            .audio_mix
+            .as_ref()
+            .is_some_and(|(prev, _)| *prev != chan_layout);
+        if !self.audio_left.is_empty()
+            && (self.audio_accum_rate != rate || pts_discontinuity || layout_changed)
+        {
             self.flush_audio_accum();
+        }
+        if pts_discontinuity || layout_changed {
+            self.audio_needs_fade_in = true;
         }
         if self.audio_accum_pts.is_none() {
             self.audio_accum_pts = Some(pts_secs);
@@ -4089,7 +4211,7 @@ impl WebSession {
         let Some((_, mixer)) = self.audio_mix.as_ref() else { return };
         mixer.append_frame_planar(af, format, &mut self.audio_left, &mut self.audio_right);
 
-        let flush_thresh = if self.audio_first_flushed { 4096 } else { 1024 };
+        let flush_thresh = if self.audio_first_flushed { 2048 } else { 1024 };
         if self.audio_left.len() >= flush_thresh {
             self.audio_first_flushed = true;
             self.flush_audio_accum();
@@ -4574,6 +4696,71 @@ mod tests {
         assert_eq!(emitted_rpu.profile, 8);
         assert!(emitted_rpu.header.disable_residual_flag);
         assert!(!emitted_rpu.header.el_spatial_resampling_filter_flag);
+    }
+
+    #[test]
+    fn audio_soft_knee_limiter_nonfinite_guard_and_fade_in() {
+        // Identity below and at 0.95 knee.
+        for x in [-0.95f32, -0.5, 0.0, 0.25, 0.95] {
+            assert_eq!(ffi::soft_limit_f32(x), x);
+        }
+        // C1 continuity across the knee (slope == 1.0 at 0.95+).
+        let eps = 1e-4f32;
+        let y_knee = ffi::soft_limit_f32(0.95);
+        let y_plus = ffi::soft_limit_f32(0.95 + eps);
+        let slope = (y_plus - y_knee) / eps;
+        assert!((slope - 1.0).abs() < 0.01, "expected C1 slope ~1.0 at knee, got {slope}");
+        // Smooth compression above knee, strictly bounded in [-1.0, 1.0] and odd-symmetric.
+        let y1 = ffi::soft_limit_f32(1.0);
+        assert!((y1 - 0.975).abs() < 1e-6, "expected 0.975 at 1.0, got {y1}");
+        assert_eq!(ffi::soft_limit_f32(-1.0), -y1);
+        let y_hot = ffi::soft_limit_f32(4.0);
+        assert!(y_hot > 0.99 && y_hot < 1.0, "expected (0.99, 1.0), got {y_hot}");
+        assert!(ffi::soft_limit_f32(f32::MAX) <= 1.0);
+        // NaN and ±Inf map to 0.0 (never full-scale ±1.0 click spikes).
+        assert_eq!(ffi::soft_limit_f32(f32::NAN), 0.0);
+        assert_eq!(ffi::soft_limit_f32(f32::INFINITY), 0.0);
+        assert_eq!(ffi::soft_limit_f32(f32::NEG_INFINITY), 0.0);
+
+        // StereoMix planar F32P path applies soft-knee + NaN/±Inf -> 0.0.
+        let mixer = StereoMix::new(ChannelLayout::from_count(2));
+        let l_samples = [0.5f32, 1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -2.0];
+        let r_samples = [-0.5f32, -1.0, f32::INFINITY, f32::NAN, 3.0, 0.95];
+        let mut p0 = Vec::with_capacity(l_samples.len() * 4);
+        let mut p1 = Vec::with_capacity(r_samples.len() * 4);
+        for s in l_samples {
+            p0.extend_from_slice(&s.to_le_bytes());
+        }
+        for s in r_samples {
+            p1.extend_from_slice(&s.to_le_bytes());
+        }
+        let af = oxideav_core::AudioFrame {
+            data: vec![p0, p1],
+            samples: l_samples.len() as u32,
+            pts: Some(0),
+        };
+        let mut out_l = Vec::new();
+        let mut out_r = Vec::new();
+        assert_eq!(mixer.append_frame_planar(&af, SampleFormat::F32P, &mut out_l, &mut out_r), 6);
+        assert_eq!(out_l[0], 0.5);
+        assert!((out_l[1] - 0.975).abs() < 1e-6);
+        assert_eq!(out_l[2], 0.0);
+        assert_eq!(out_l[3], 0.0);
+        assert_eq!(out_l[4], 0.0);
+        assert!(out_l[5] < -0.99 && out_l[5] > -1.0);
+        assert_eq!(out_r[2], 0.0);
+        assert_eq!(out_r[3], 0.0);
+        assert_eq!(out_r[5], 0.95);
+
+        // Post-seek 4 ms fade-in @ 48 kHz (192 samples): |y[0]| < 0.02, monotonic ramp to 1.0.
+        let mut fade_l = vec![0.8f32; 512];
+        let mut fade_r = vec![-0.8f32; 512];
+        apply_audio_fade_in(&mut fade_l, &mut fade_r, 48_000);
+        assert!(fade_l[0].abs() < 0.02, "first faded sample must start near zero: {}", fade_l[0]);
+        assert!(fade_r[0].abs() < 0.02);
+        assert!(fade_l[96] > 0.35 && fade_l[96] < 0.45, "midpoint around half gain: {}", fade_l[96]);
+        assert_eq!(fade_l[192], 0.8, "samples after 4 ms ramp are untouched");
+        assert_eq!(fade_r[192], -0.8);
     }
 }
 

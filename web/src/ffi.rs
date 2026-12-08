@@ -72,28 +72,59 @@ pub fn pack_audio_f32(out: &mut Vec<u8>, left: &[f32], right: &[f32]) {
     }
 }
 
+/// C1-continuous soft-knee limiter with NaN/Inf -> 0.0 guard: identity for |x| <= 0.95,
+/// smoothly compresses |x| > 0.95 into (0.95, 1.0) via rational soft-clip.
+#[inline]
+pub fn soft_limit_f32(x: f32) -> f32 {
+    if !x.is_finite() {
+        return 0.0;
+    }
+    let ax = x.abs();
+    if ax <= 0.95 {
+        return x;
+    }
+    let over = ax - 0.95;
+    let mag = 0.95 + 0.05 * (over / (0.05 + over));
+    mag.copysign(x)
+}
+
+#[cfg(target_arch = "wasm32")]
+#[inline]
+fn soft_limit_f32x4(v: v128) -> v128 {
+    let zero_v = f32x4_splat(0.0);
+    let inf_v = f32x4_splat(f32::INFINITY);
+    let knee_v = f32x4_splat(0.95);
+    let headroom_v = f32x4_splat(0.05);
+    let sign_mask = u32x4_splat(0x8000_0000);
+    let av = f32x4_abs(v);
+    let finite_mask = f32x4_lt(av, inf_v);
+    let clean = v128_bitselect(v, zero_v, finite_mask);
+    let ax = v128_bitselect(av, zero_v, finite_mask);
+    let over = f32x4_pmax(zero_v, f32x4_sub(ax, knee_v));
+    let compressed = f32x4_add(
+        knee_v,
+        f32x4_mul(headroom_v, f32x4_div(over, f32x4_add(headroom_v, over))),
+    );
+    let mag = v128_bitselect(compressed, ax, f32x4_gt(ax, knee_v));
+    v128_or(v128_and(clean, sign_mask), mag)
+}
+
 #[cfg(target_arch = "wasm32")]
 pub fn decode_f32le_clamped_simd(src_bytes: &[u8], dst: &mut [f32]) {
     let n = dst.len().min(src_bytes.len() / 4);
     let vecs = n / 4;
-    let min_v = f32x4_splat(-1.0);
-    let max_v = f32x4_splat(1.0);
-    let zero_v = f32x4_splat(0.0);
     let sp = src_bytes.as_ptr();
     let dp = dst.as_mut_ptr();
     for i in 0..vecs {
         unsafe {
             let v = v128_load(sp.add(i * 16) as *const v128);
-            let finite_mask = f32x4_eq(v, v);
-            let clean = v128_bitselect(v, zero_v, finite_mask);
-            let clamped = f32x4_pmax(min_v, f32x4_pmin(max_v, clean));
-            v128_store(dp.add(i * 4) as *mut v128, clamped);
+            v128_store(dp.add(i * 4) as *mut v128, soft_limit_f32x4(v));
         }
     }
     for i in (vecs * 4)..n {
         let b = &src_bytes[i * 4..i * 4 + 4];
         let s = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
-        dst[i] = if s.is_finite() { s.clamp(-1.0, 1.0) } else { 0.0 };
+        dst[i] = soft_limit_f32(s);
     }
 }
 
@@ -104,13 +135,14 @@ pub fn accum_f32le_plane_simd(src_bytes: &[u8], gl: f32, gr: f32, dst_l: &mut [f
     let gl_v = f32x4_splat(gl);
     let gr_v = f32x4_splat(gr);
     let zero_v = f32x4_splat(0.0);
+    let inf_v = f32x4_splat(f32::INFINITY);
     let sp = src_bytes.as_ptr();
     let lp = dst_l.as_mut_ptr();
     let rp = dst_r.as_mut_ptr();
     for i in 0..vecs {
         unsafe {
             let v = v128_load(sp.add(i * 16) as *const v128);
-            let finite_mask = f32x4_eq(v, v);
+            let finite_mask = f32x4_lt(f32x4_abs(v), inf_v);
             let clean = v128_bitselect(v, zero_v, finite_mask);
             if gl != 0.0 {
                 let cur_l = v128_load(lp.add(i * 4) as *const v128);
@@ -134,8 +166,6 @@ pub fn accum_f32le_plane_simd(src_bytes: &[u8], gl: f32, gr: f32, dst_l: &mut [f
 
 #[cfg(target_arch = "wasm32")]
 pub fn clamp_stereo_simd(dst_l: &mut [f32], dst_r: &mut [f32]) {
-    let min_v = f32x4_splat(-1.0);
-    let max_v = f32x4_splat(1.0);
     for slice in [dst_l, dst_r] {
         let n = slice.len();
         let vecs = n / 4;
@@ -143,11 +173,11 @@ pub fn clamp_stereo_simd(dst_l: &mut [f32], dst_r: &mut [f32]) {
         for i in 0..vecs {
             unsafe {
                 let v = v128_load(p.add(i * 4) as *const v128);
-                v128_store(p.add(i * 4) as *mut v128, f32x4_pmax(min_v, f32x4_pmin(max_v, v)));
+                v128_store(p.add(i * 4) as *mut v128, soft_limit_f32x4(v));
             }
         }
         for x in &mut slice[vecs * 4..] {
-            *x = x.clamp(-1.0, 1.0);
+            *x = soft_limit_f32(*x);
         }
     }
 }
@@ -226,8 +256,8 @@ pub fn downmix_s32le_simd(
                 let rp = f32x4_add(r4, i32x4_shuffle::<2, 3, 0, 1>(r4, r4));
                 let l = f32x4_extract_lane::<0>(lp) + f32x4_extract_lane::<1>(lp);
                 let r = f32x4_extract_lane::<0>(rp) + f32x4_extract_lane::<1>(rp);
-                dl[i] = l.clamp(-1.0, 1.0);
-                dr[i] = r.clamp(-1.0, 1.0);
+                dl[i] = soft_limit_f32(l);
+                dr[i] = soft_limit_f32(r);
             }
         }
         return;
@@ -252,8 +282,8 @@ pub fn downmix_s32le_simd(
                 let rp = f32x4_add(r4, i32x4_shuffle::<2, 3, 0, 1>(r4, r4));
                 let l = f32x4_extract_lane::<0>(lp) + f32x4_extract_lane::<1>(lp) + s4 * g4l + s5 * g5l;
                 let r = f32x4_extract_lane::<0>(rp) + f32x4_extract_lane::<1>(rp) + s4 * g4r + s5 * g5r;
-                dl[i] = l.clamp(-1.0, 1.0);
-                dr[i] = r.clamp(-1.0, 1.0);
+                dl[i] = soft_limit_f32(l);
+                dr[i] = soft_limit_f32(r);
             }
         }
         return;
@@ -266,19 +296,16 @@ pub fn downmix_s32le_simd(
             l += s * gl;
             r += s * gr;
         }
-        dl[i] = l.clamp(-1.0, 1.0);
-        dr[i] = r.clamp(-1.0, 1.0);
+        dl[i] = soft_limit_f32(l);
+        dr[i] = soft_limit_f32(r);
     }
 }
 
-/// SIMD128 deinterleave + NaN guard + clamp for stereo interleaved f32le PCM (4 stereo frames/iter).
+/// SIMD128 deinterleave + NaN/Inf guard + soft-knee limiter for stereo interleaved f32le PCM (4 stereo frames/iter).
 #[cfg(target_arch = "wasm32")]
 pub fn deinterleave_f32le_stereo_simd(plane: &[u8], avail: usize, dl: &mut [f32], dr: &mut [f32]) {
     let n = avail.min(dl.len()).min(dr.len()).min(plane.len() / 8);
     let vecs = n / 4;
-    let min_v = f32x4_splat(-1.0);
-    let max_v = f32x4_splat(1.0);
-    let zero_v = f32x4_splat(0.0);
     let sp = plane.as_ptr();
     let lp = dl.as_mut_ptr();
     let rp = dr.as_mut_ptr();
@@ -289,18 +316,16 @@ pub fn deinterleave_f32le_stereo_simd(plane: &[u8], avail: usize, dl: &mut [f32]
             let b = v128_load(sp.add(i * 32 + 16) as *const v128);
             let l_raw = i32x4_shuffle::<0, 2, 4, 6>(a, b);
             let r_raw = i32x4_shuffle::<1, 3, 5, 7>(a, b);
-            let l_clean = v128_bitselect(l_raw, zero_v, f32x4_eq(l_raw, l_raw));
-            let r_clean = v128_bitselect(r_raw, zero_v, f32x4_eq(r_raw, r_raw));
-            v128_store(lp.add(i * 4) as *mut v128, f32x4_pmax(min_v, f32x4_pmin(max_v, l_clean)));
-            v128_store(rp.add(i * 4) as *mut v128, f32x4_pmax(min_v, f32x4_pmin(max_v, r_clean)));
+            v128_store(lp.add(i * 4) as *mut v128, soft_limit_f32x4(l_raw));
+            v128_store(rp.add(i * 4) as *mut v128, soft_limit_f32x4(r_raw));
         }
     }
     for i in (vecs * 4)..n {
         let base = i * 8;
         let l = f32::from_le_bytes([plane[base], plane[base + 1], plane[base + 2], plane[base + 3]]);
         let r = f32::from_le_bytes([plane[base + 4], plane[base + 5], plane[base + 6], plane[base + 7]]);
-        dl[i] = if l.is_finite() { l.clamp(-1.0, 1.0) } else { 0.0 };
-        dr[i] = if r.is_finite() { r.clamp(-1.0, 1.0) } else { 0.0 };
+        dl[i] = soft_limit_f32(l);
+        dr[i] = soft_limit_f32(r);
     }
 }
 

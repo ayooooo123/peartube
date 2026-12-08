@@ -7,7 +7,8 @@ use std::cell::RefCell;
 pub const STREAM_BLOCK_BYTES: u64 = 2 * 1024 * 1024;
 const HEAD_PROBE_KEEP_BYTES: usize = 2 * 1024 * 1024;
 const TAIL_PROBE_MAX_BYTES: usize = 16 * 1024 * 1024;
-const MAX_PARTIAL_BYTES: usize = (STREAM_BLOCK_BYTES as usize) * 2;
+const MAX_PARTIAL_BYTES: usize = 6 * 1024 * 1024;
+const MAX_PREWARM_BYTES: usize = 4 * 1024 * 1024;
 
 thread_local! {
     pub(crate) static CACHE: RefCell<StreamCache> = RefCell::new(StreamCache::default());
@@ -29,6 +30,8 @@ pub(crate) struct StreamCache {
     blocks: Vec<CachedBlock>,
     partial_start: u64,
     partial_data: Vec<u8>,
+    seek_prewarm_start: u64,
+    seek_prewarm_data: Vec<u8>,
     staged_slot: Option<(usize, u32, i32)>,
     tail_pin_start: u32,
     worker_in_flight: Vec<u32>,
@@ -51,6 +54,8 @@ impl Default for StreamCache {
             blocks: Vec::with_capacity(MAX_CACHE_BLOCKS),
             partial_start: 0,
             partial_data: Vec::new(),
+            seek_prewarm_start: 0,
+            seek_prewarm_data: Vec::new(),
             staged_slot: None,
             tail_pin_start: 0,
             worker_in_flight: Vec::with_capacity(6),
@@ -74,6 +79,8 @@ impl StreamCache {
         self.blocks = Vec::new();
         self.partial_start = 0;
         self.partial_data = Vec::new();
+        self.seek_prewarm_start = 0;
+        self.seek_prewarm_data = Vec::new();
         self.staged_slot = None;
         self.tail_pin_start = 0;
         self.worker_in_flight.clear();
@@ -175,6 +182,44 @@ impl StreamCache {
         let blk = (start / STREAM_BLOCK_BYTES) as i32;
         if self.waiting_for_block == blk {
             self.waiting_for_block = -1;
+        }
+    }
+
+    pub(crate) fn set_prewarm_bytes(&mut self, start: u64, bytes: &[u8]) {
+        let take = bytes.len().min(MAX_PREWARM_BYTES);
+        self.seek_prewarm_start = if take > 0 { start } else { 0 };
+        self.seek_prewarm_data.clear();
+        if take > 0 && self.seek_prewarm_data.try_reserve(take).is_ok() {
+            self.seek_prewarm_data.extend_from_slice(&bytes[..take]);
+        }
+    }
+
+    pub(crate) fn clear_prewarm(&mut self) {
+        self.seek_prewarm_start = 0;
+        self.seek_prewarm_data.clear();
+    }
+
+    /// Moves `seek_prewarm_data` into `partial_data` with zero memcpy; returns true if non-empty.
+    pub(crate) fn promote_prewarm(&mut self) -> bool {
+        if self.seek_prewarm_data.is_empty() {
+            return false;
+        }
+        self.partial_start = self.seek_prewarm_start;
+        self.partial_data = std::mem::take(&mut self.seek_prewarm_data);
+        self.seek_prewarm_start = 0;
+        let blk = (self.partial_start / STREAM_BLOCK_BYTES) as i32;
+        if self.waiting_for_block == blk {
+            self.waiting_for_block = -1;
+        }
+        true
+    }
+
+    pub(crate) fn prewarm_end(&self) -> u64 {
+        if self.seek_prewarm_data.is_empty() {
+            0
+        } else {
+            self.seek_prewarm_start
+                .saturating_add(self.seek_prewarm_data.len() as u64)
         }
     }
 
@@ -485,6 +530,17 @@ impl StreamCache {
                 }
             }
         }
+        if !self.seek_prewarm_data.is_empty() && offset >= self.seek_prewarm_start {
+            let pw_off_u64 = offset - self.seek_prewarm_start;
+            if pw_off_u64 < self.seek_prewarm_data.len() as u64 {
+                let pw_off = pw_off_u64 as usize;
+                let pw_take = max_len.min(self.seek_prewarm_data.len() - pw_off);
+                if pw_take > 0 {
+                    dst[..pw_take].copy_from_slice(&self.seek_prewarm_data[pw_off..pw_off + pw_take]);
+                    return pw_take;
+                }
+            }
+        }
         0
     }
 
@@ -555,20 +611,28 @@ impl StreamCache {
         let cur_reaches_end = cur_complete
             || (partial_covers_off && partial_end >= blk_end)
             || (tail_covers_off && tail_end >= stream_len);
-        let mut avail_ahead = cur_valid.saturating_sub(cur_off);
-        if avail_ahead == 0 && partial_covers_off {
-            avail_ahead = (partial_end.min(blk_end) - off) as usize;
+        let mut cur_ahead = cur_valid.saturating_sub(cur_off);
+        if cur_ahead == 0 && partial_covers_off {
+            cur_ahead = (partial_end - off) as usize;
         }
-        if avail_ahead == 0 && tail_covers_off {
-            avail_ahead = (tail_end - off) as usize;
+        if cur_ahead == 0 && tail_covers_off {
+            cur_ahead = (tail_end - off) as usize;
         }
+        let mut avail_ahead = cur_ahead;
         if cur_reaches_end {
-            avail_ahead = avail_ahead.saturating_add(next_valid);
+            let next_end = blk_end.saturating_add(next_valid as u64);
+            let cur_reach_end = off.saturating_add(cur_ahead as u64);
+            if next_end > cur_reach_end {
+                avail_ahead = avail_ahead.saturating_add((next_end - cur_reach_end) as usize);
+            }
+        }
+        if partial_covers_off {
+            avail_ahead = avail_ahead.max((partial_end - off) as usize);
         }
 
         // `run_step_inner` checks this guard before every `demuxer.next_packet()` call, so we only
-        // need a single-packet cushion (384 KiB) while a block/tail is actively streaming to prevent
-        // duplicate sync XHRs without delaying playback behind full-block downloads.
+        // need a single-packet cushion (256 KiB on seek partial bursts) while a block/tail is
+        // actively streaming to prevent duplicate sync XHRs without delaying playback.
         let need_blk = if !cur_reaches_end { cur_blk } else { next_blk };
         let need_eof = u64::from(need_blk) * STREAM_BLOCK_BYTES >= stream_len;
         let need_complete = if need_blk == cur_blk { cur_reaches_end } else { next_complete };
@@ -592,7 +656,7 @@ impl StreamCache {
             if cur_blk == 0 {
                 131_072
             } else if partial_covers_off {
-                393_216
+                262_144
             } else if !cur_reaches_end {
                 1_572_864
             } else {
@@ -707,9 +771,9 @@ impl PlayerController {
         // background pump builds the full 20 s / 6 s cushion immediately.
         let min_mse = 0.04;
         let min_sw = 2;
-        let min_audio = if long { 0.03 } else { 0.01 };
-        let rebuf_v = if long { 0.50 } else { 0.25 };
-        let rebuf_a = if long { 0.25 } else { 0.12 };
+        let min_audio = if long { 0.06 } else { 0.03 };
+        let rebuf_v = if long { 0.65 } else { 0.30 };
+        let rebuf_a = if long { 0.45 } else { 0.20 };
         let _ = write!(
             out,
             r#"{{"minMsePrimeLeadSec":{min_mse},"minSwPrimeFrames":{min_sw},"minAudioPrimeSec":{min_audio},"rebufferVideoSec":{rebuf_v},"rebufferAudioSec":{rebuf_a},"prefetchInFlight":{PREFETCH_IN_FLIGHT},"prefetchLookahead":{PREFETCH_LOOKAHEAD_BLOCKS},"evictTrailBlocks":4}}"#
@@ -923,8 +987,8 @@ impl PlayerController {
             0.0
         };
         let long = duration_secs >= 120.0;
-        let v_need = if long { 0.50 } else { 0.25 };
-        let a_need = if long { 0.25 } else { 0.12 };
+        let v_need = if long { 0.65 } else { 0.30 };
+        let a_need = if long { 0.45 } else { 0.20 };
         let exit_rebuffer = rebuffering
             && (eof || mse_buffered_ahead_sec >= v_need)
             && (eof || !self.has_audio || audio_queued_ahead_sec >= a_need);
@@ -1410,5 +1474,54 @@ mod tests {
         assert_eq!(cache2.commit_chunk_slot(11, 524_288, false), -1);
         let y_clear = cache2.should_yield_for_next_block(true, false, stream_len, 1020.0);
         assert_eq!(y_clear & 1, 0, "must resume as soon as >=768 KiB total ahead lands");
+    }
+
+    #[test]
+    fn prewarm_slot_promote_and_cross_block_partial_avail_ahead() {
+        let mut cache = StreamCache::default();
+        let stream_len = 100 * STREAM_BLOCK_BYTES;
+        cache.set_stream_len(stream_len);
+
+        // Prewarm starts 256 KiB before block 11 boundary and spans 2.5 MiB into block 11.
+        let prewarm_start = 11 * STREAM_BLOCK_BYTES - 256 * 1024;
+        let prewarm_len = 2 * 1024 * 1024 + 512 * 1024;
+        let mut payload = vec![0x5Au8; prewarm_len];
+        payload[0] = 0x12;
+        payload[prewarm_len - 1] = 0x34;
+        cache.set_prewarm_bytes(prewarm_start, &payload);
+        assert_eq!(cache.prewarm_end(), prewarm_start + prewarm_len as u64);
+
+        // Readable directly via read_cached before promotion (and no 4 GiB aliasing).
+        let mut probe = [0u8; 4];
+        assert_eq!(cache.read_cached(prewarm_start, &mut probe, false), 4);
+        assert_eq!(probe, [0x12, 0x5A, 0x5A, 0x5A]);
+        assert_eq!(cache.read_cached(prewarm_start + prewarm_len as u64 - 1, &mut probe[..1], false), 1);
+        assert_eq!(probe[0], 0x34);
+
+        // Promote moves seek_prewarm_data into partial_data with zero copy (same backing ptr).
+        let orig_ptr = cache.seek_prewarm_data.as_ptr();
+        assert!(cache.promote_prewarm());
+        assert_eq!(cache.partial_data.as_ptr(), orig_ptr, "promote_prewarm must move buffer with 0 memcpy");
+        assert_eq!(cache.partial_start, prewarm_start);
+        assert_eq!(cache.prewarm_end(), 0);
+        assert!(!cache.promote_prewarm(), "second promote on empty prewarm returns false");
+
+        // Cross-block partial_data spanning blk 10 tail + blk 11 must NOT yield at blk 10 boundary
+        // even when blk 11 is in-flight with 0 bytes committed in `blocks`.
+        cache.set_worker_inflight(11, true);
+        cache.last_read_offset = prewarm_start as i64;
+        let y_cross = cache.should_yield_for_next_block(true, false, stream_len, 1000.0);
+        assert_eq!(y_cross & 1, 0, "cross-block partial_data (2.5 MiB ahead) must not stall at blk_end");
+
+        // Appending another 3 MiB into partial_data stays within 6 MiB MAX_PARTIAL_BYTES.
+        let append_start = prewarm_start + prewarm_len as u64;
+        cache.append_partial_bytes(append_start, &vec![0x77u8; 3 * 1024 * 1024]);
+        assert_eq!(cache.partial_data.len(), prewarm_len + 3 * 1024 * 1024);
+
+        // clear_prewarm and clear_all reset prewarm state.
+        cache.set_prewarm_bytes(1024, &[0xAA; 64]);
+        assert_eq!(cache.prewarm_end(), 1088);
+        cache.clear_prewarm();
+        assert_eq!(cache.prewarm_end(), 0);
     }
 }

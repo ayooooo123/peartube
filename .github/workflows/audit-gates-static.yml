@@ -1,25 +1,56 @@
 name: Audit gates (main-loaded static)
 
-# Runs static audit gates (G12, G2 AST, G3 AST, and unconditional baseline-file ratchets)
-# using scripts, ast-grep rules, and base baselines loaded from `main` (`policy/`) against the
-# PR tree (`pr/`) strictly as passive data. Never executes PR code, build scripts, or PR tools.
-# Also ensures pre-gate unrebased PRs reach the grandfathering logic cleanly.
+# Runs static audit gates (G1 attribution, G12, G2 AST, G3 AST, unconditional baseline ratchets,
+# and a separate non-ruleset Policy integrity review check) using scripts, ast-grep rules, and base
+# baselines loaded from `main` (`policy/`) against the PR tree (`pr/`) strictly as passive data.
+# Never executes PR code, build scripts, or PR tools.
 on:
   pull_request_target:
     branches: [main]
     types: [opened, synchronize, reopened, edited, ready_for_review]
+  pull_request_review:
+    types: [submitted, edited, dismissed]
 
 permissions:
   contents: read
   pull-requests: read
 
 concurrency:
-  group: audit-gates-static-${{ github.event.pull_request.number }}
+  group: audit-gates-static-${{ github.event.pull_request.number }}-${{ github.event_name }}
   cancel-in-progress: true
 
 jobs:
+  static-cross-maker-review:
+    name: "G1 (main-loaded): Cross-maker review attribution"
+    if: github.event.pull_request.base.ref == 'main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout trusted policy from base (main)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: policy
+          fetch-depth: 0
+      - name: Checkout PR tree as passive data
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: pr
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Fetch base history into PR checkout from local policy clone
+        run: git -C pr fetch --no-tags "$PWD/policy" HEAD
+      - name: Check exact-head cross-maker review attribution using main policy
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: python3 policy/scripts/ci/check_cross_maker_review.py --repo-dir pr --base "$BASE" --head "$HEAD"
+
   static-model-trailers:
     name: "G12 (main-loaded): Model trailers"
+    if: github.event_name == 'pull_request_target'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -47,6 +78,7 @@ jobs:
 
   static-swallowed-errors:
     name: "G2 (main-loaded): Static swallowed errors"
+    if: github.event_name == 'pull_request_target'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -91,6 +123,7 @@ jobs:
 
   static-state-file-loader:
     name: "G3 (main-loaded): Static state-file loader"
+    if: github.event_name == 'pull_request_target'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -127,3 +160,31 @@ jobs:
             --rule js-state-file-outside-loader \
             --rule rs-state-file-outside-loader \
             --baseline .github/baselines/g3-state-files.json
+
+  policy-integrity:
+    # Separate check read by the maintainer at merge; DO NOT add to rulesets so it never blocks a policy fix.
+    name: "Policy integrity (review at merge)"
+    if: github.event_name == 'pull_request_target'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout trusted policy from base (main)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: policy
+          fetch-depth: 0
+      - name: Checkout PR tree as passive data
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: pr
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Fetch base history into PR checkout from local policy clone
+        run: git -C pr fetch --no-tags "$PWD/policy" HEAD
+      - name: Flag changed workflows, scripts/ci, ast-grep configs/rules, or baselines
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: python3 policy/scripts/ci/check_policy_integrity.py --repo-dir pr --base "$BASE" --head "$HEAD"

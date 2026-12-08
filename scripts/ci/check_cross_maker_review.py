@@ -1,16 +1,13 @@
 #!/usr/bin/env python3
-"""G1 CI gate: verify an exact-head cross-maker review attestation on pull requests.
+"""G1 CI gate: verify an exact-head cross-maker review record on pull requests.
 
-What this check proves (and its current boundary):
-- Verifies that declared author maker(s) are present (`Lead-model:` and `Model:` trailers) and that
-  a ready-for-review PR has an approving review record bound to the exact 40-char PR head SHA
-  whose declared reviewer maker differs from EVERY declared author maker.
-- Under a single shared GitHub account, this script checks attribution format and exact-head
-  binding; cryptographic or separate-account authentication of reviewer independence requires the
-  trusted attestation mechanism designed separately.
-- Every attestation must include `Review-head: <exact 40-char head SHA>`. For GitHub PR reviews,
-  the review's `commit_id` must also equal the exact PR head SHA. Approvals without an exact head
-  fail so approvals cannot outlive the code they reviewed.
+What G1 proves (and its trust boundary):
+- G1 checks that a review record names the exact 40-char head SHA (and matching GitHub review
+  `commit_id` on PR reviews) and a declared reviewer maker that differs from EVERY declared author
+  maker (`Lead-model:` and commit `Model:` trailers).
+- It cannot prove who wrote the record. The maintainer's merge is the trust boundary.
+- Approvals without an exact 40-char `Review-head` fail so approvals cannot outlive the code they
+  reviewed.
 - Reviews and comments are ordered chronologically by timestamp so the latest verdict per reviewer
   model wins across both surfaces.
 """
@@ -298,9 +295,10 @@ def main() -> int:
     if valid_cross_maker:
         chosen = valid_cross_maker[-1]
         print(
-            f"G1 PASS: exact-head cross-maker attestation recorded by {chosen.model} "
-            f"(maker={chosen.maker}, head={scope.head_sha}, {chosen.source}) for declared "
-            f"author maker(s) {', '.join(sorted(author_makers))}."
+            f"G1 PASS: review record names exact head {scope.head_sha} and different maker "
+            f"({chosen.model}, maker={chosen.maker}, {chosen.source}) for declared author maker(s) "
+            f"{', '.join(sorted(author_makers))}. "
+            "Note: G1 cannot prove who wrote the record; the maintainer's merge is the trust boundary."
         )
         return 0
 
@@ -316,11 +314,13 @@ def main() -> int:
     if scope.pr_draft:
         print(
             f"G1 PASS (draft): declared author maker(s)={', '.join(sorted(author_makers))} validated. "
-            f"Before marking ready for review, record an exact-head attestation (maker not in "
+            f"Before marking ready for review, record an exact-head review (maker not in "
             f"{sorted(disallowed_makers)}) containing:\n"
             f"  Reviewed-by-model: <model-from-different-maker>\n"
             f"  Review-verdict: approve\n"
-            f"  Review-head: {scope.head_sha}"
+            f"  Review-head: {scope.head_sha}\n"
+            "Note: G1 checks that a review record names the exact head and a different maker. "
+            "It cannot prove who wrote the record. The maintainer's merge is the trust boundary."
         )
         return 0
 

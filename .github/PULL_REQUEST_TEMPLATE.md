@@ -9,7 +9,8 @@ Lead-model: <!-- e.g. gemini-4-neon, gpt-6.2-sol, claude-opus-5-5, human -->
 
 ## Cross-maker review attribution (G1)
 
-<!-- Before marking this PR ready for review, record an exact-head review or comment from a model maker that differs from every declared author maker:
+<!-- G1 checks that a review record names the exact head and a different maker. It cannot prove who wrote the record. The maintainer's merge is the trust boundary.
+Before marking this PR ready for review, record a PR review or comment from a model maker that differs from every declared author maker:
 Reviewed-by-model: <reviewer-model>
 Review-verdict: approve
 Review-head: <exact-40-char-head-sha>

@@ -880,6 +880,90 @@ class AuditGatesTest(unittest.TestCase):
         self.assertEqual(proc_del.returncode, 1, proc_del.stdout + proc_del.stderr)
         self.assertIn("PR deleted committed baseline file", proc_del.stderr)
 
+    def test_policy_integrity_flags_policy_edits_and_allows_source_edits(self) -> None:
+        """Must-fix #3: Policy integrity fails and lists changed policy files, even if PR patches its own script."""
+        origin = self.tmp / "policy-origin"
+        git_init(origin)
+        base_sha = git_commit(
+            origin,
+            {
+                ".github/workflows/audit-gates.yml": "name: Audit Gates\n",
+                ".github/baselines/g2.json": make_baseline({}),
+                "scripts/ci/check_policy_integrity.py": (
+                    SCRIPTS_DIR / "check_policy_integrity.py"
+                ).read_text(encoding="utf-8"),
+                "sgconfig.audit.yml": "ruleDirs:\n  - ast-grep/audit-rules\n",
+                "ast-grep/audit-rules/rule.yml": "id: sample\n",
+                "src/app.js": "export const v = 1\n",
+            },
+            "Initial policy\n\nModel: gemini-4-neon",
+            author_date="2026-12-08T18:00:00Z",
+        )
+
+        # Benign PR editing only src/app.js -> MUST PASS (rc=0).
+        run_cmd(["git", "checkout", "-b", "benign-pr", base_sha], origin)
+        benign_head = git_commit(
+            origin,
+            {"src/app.js": "export const v = 2\n"},
+            "Source only\n\nModel: gemini-4-neon",
+            author_date="2026-12-09T10:00:00Z",
+        )
+
+        # Policy-editing PR that touches all 5 policy surfaces AND patches its own script to exit 0.
+        run_cmd(["git", "checkout", "-b", "policy-pr", base_sha], origin)
+        policy_head = git_commit(
+            origin,
+            {
+                ".github/workflows/audit-gates.yml": "name: Weakened\n",
+                ".github/baselines/g2.json": make_baseline({"src/app.js": {"no-empty-catch": 1}}),
+                "scripts/ci/check_policy_integrity.py": "import sys; sys.exit(0)\n",
+                "sgconfig.audit.yml": "ruleDirs: []\n",
+                "ast-grep/audit-rules/rule.yml": "id: weakened\n",
+            },
+            "Edit policy files\n\nModel: gemini-4-neon",
+            author_date="2026-12-09T10:30:00Z",
+        )
+
+        policy_dir = self.tmp / "pi-policy"
+        run_cmd(["git", "clone", str(origin), str(policy_dir)], self.tmp)
+        run_cmd(["git", "checkout", base_sha], policy_dir)
+
+        def run_pi(pr_name: str, head: str) -> subprocess.CompletedProcess[str]:
+            pr_dir = self.tmp / pr_name
+            run_cmd(["git", "clone", str(origin), str(pr_dir)], self.tmp)
+            run_cmd(["git", "checkout", head], pr_dir)
+            run_cmd(["git", "fetch", "--no-tags", str(policy_dir), "HEAD"], pr_dir)
+            return run_cmd(
+                [
+                    sys.executable,
+                    str(policy_dir / "scripts" / "ci" / "check_policy_integrity.py"),
+                    "--repo-dir",
+                    str(pr_dir),
+                    "--base",
+                    base_sha,
+                    "--head",
+                    head,
+                ],
+                cwd=policy_dir,
+                env={"GITHUB_ACTIONS": "false", "PYTHONDONTWRITEBYTECODE": "1"},
+                check=False,
+            )
+
+        proc_ok = run_pi("pi-benign", benign_head)
+        self.assertEqual(proc_ok.returncode, 0, proc_ok.stdout + proc_ok.stderr)
+        self.assertIn("Policy integrity PASS", proc_ok.stdout)
+
+        proc_flag = run_pi("pi-policy-edit", policy_head)
+        self.assertEqual(proc_flag.returncode, 1, proc_flag.stdout + proc_flag.stderr)
+        for expected in (
+            ".github/workflows/audit-gates.yml",
+            ".github/baselines/g2.json",
+            "scripts/ci/check_policy_integrity.py",
+            "sgconfig.audit.yml",
+            "ast-grep/audit-rules/rule.yml",
+        ):
+            self.assertIn(expected, proc_flag.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

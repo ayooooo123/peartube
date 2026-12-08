@@ -1554,7 +1554,7 @@ object ExternalDiscoveryApi {
     private const val VISITOR_DATA_READ_TIMEOUT_MS = 3_500
     private const val AUDIO_PLAYER_CONNECT_TIMEOUT_MS = 4_000
     private const val AUDIO_PLAYER_READ_TIMEOUT_MS = 4_500
-    private const val MAX_HTTP_THREADS = 64
+    internal const val MAX_HTTP_THREADS = 12
     private val httpExecutor = ThreadPoolExecutor(
         MAX_HTTP_THREADS,
         MAX_HTTP_THREADS,
@@ -5600,6 +5600,12 @@ object ExternalDiscoveryApi {
         val activeConn = AtomicReference<HttpURLConnection?>(null)
         val future = try {
             httpExecutor.submit {
+                if (cancelled.get()) {
+                    if (resumed.compareAndSet(false, true) && cont.isActive) {
+                        cont.resume(null)
+                    }
+                    return@submit
+                }
                 var result: String? = null
                 try {
                     result = block(activeConn) { cancelled.get() || Thread.currentThread().isInterrupted }

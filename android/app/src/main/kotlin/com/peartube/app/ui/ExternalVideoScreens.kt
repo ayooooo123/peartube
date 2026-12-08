@@ -261,6 +261,7 @@ fun ExternalVideoWatchScreen(
                                 source = data.source,
                                 audioOnly = false,
                                 contentDescription = data.title,
+                                webpageUrl = data.webpageUrl,
                                 modifier = Modifier.fillMaxSize(),
                             )
                             Box(

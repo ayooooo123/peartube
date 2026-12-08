@@ -672,6 +672,15 @@ pub extern "C" fn pt_set_hidden(hidden: i32) {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn pt_ctrl_set_audio_queued(sec: f64) {
+    STATE.with(|cell| {
+        if let Some(sess) = cell.borrow_mut().session.as_mut() {
+            sess.controller.set_audio_queued_sec(sec);
+        }
+    });
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn pt_ctrl_apply_clock(
     time_secs: f64,
     wall_ms: f64,
@@ -901,6 +910,15 @@ pub unsafe extern "C" fn pt_cache_set_partial(start: u64, ptr: *const u8, len: u
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn pt_cache_append_partial(start: u64, ptr: *const u8, len: usize) {
+    if ptr.is_null() || len == 0 {
+        return;
+    }
+    let slice = unsafe { ffi::bytes(ptr, len) };
+    controller::CACHE.with(|c| c.borrow_mut().append_partial_bytes(start, slice));
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn pt_cache_put_block(idx: u32, ptr: *const u8, len: usize) -> i32 {
     if ptr.is_null() || len == 0 {
         return -1;
@@ -917,6 +935,36 @@ pub extern "C" fn pt_cache_alloc_block(idx: u32, len: usize) -> *mut u8 {
 #[unsafe(no_mangle)]
 pub extern "C" fn pt_cache_commit_block(idx: u32, len: usize) -> i32 {
     controller::CACHE.with(|c| c.borrow_mut().commit_block_slot(idx, len))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pt_cache_alloc_chunk(idx: u32, write_off: usize, len: usize) -> *mut u8 {
+    controller::CACHE.with(|c| c.borrow_mut().alloc_chunk_slot(idx, write_off, len))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pt_cache_commit_chunk(idx: u32, new_valid_len: usize, complete: i32) -> i32 {
+    controller::CACHE.with(|c| c.borrow_mut().commit_chunk_slot(idx, new_valid_len, complete != 0))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pt_cache_block_state(idx: u32) -> u32 {
+    controller::CACHE.with(|c| c.borrow().block_state(idx))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pt_cache_set_stream_len(stream_len: u64) {
+    controller::CACHE.with(|c| c.borrow_mut().set_stream_len(stream_len));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pt_cache_set_inflight(idx: u32, active: i32) {
+    controller::CACHE.with(|c| c.borrow_mut().set_worker_inflight(idx, active != 0));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pt_cache_clear_inflight() {
+    controller::CACHE.with(|c| c.borrow_mut().clear_worker_inflight());
 }
 
 #[unsafe(no_mangle)]

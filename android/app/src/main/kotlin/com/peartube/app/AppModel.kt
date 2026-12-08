@@ -169,7 +169,7 @@ private val RECENT_SEARCH_HEX_KEY_RE = Regex("^[a-fA-F0-9]{64}$")
 private val ACQUIRE_SEASON_EP_RE = Regex(":s\\d{2}e\\d{2,3}$", RegexOption.IGNORE_CASE)
 private val ACQUIRE_PROTOCOL_ID_RE = Regex("^[a-z0-9]+:[a-z0-9]+(?::s\\d{2}e\\d{2,3})?$")
 private val ACQUIRE_PROTOCOL_BASE_RE = Regex("^[a-z0-9]+:[a-z0-9]+$")
-private val ACQUIRE_YT_VID_RE = Regex("(?:[?&]v=|youtu\\.be/|youtube\\.com/shorts/)([A-Za-z0-9_-]{11})")
+private val ACQUIRE_YT_VID_RE = Regex("(?:[?&]v=|youtu\\.be/|youtube\\.com/(?:shorts|live|embed)/)([A-Za-z0-9_-]{11})")
 private val ACQUIRE_YEAR_RE = Regex("^(1[89]\\d{2}|20\\d{2})$")
 
 internal fun extractYouTubeVideoId(url: String): String? =
@@ -7771,13 +7771,15 @@ class AppModel(private val app: Application) {
                 )
                 if (searchExternalVideosQuery != browseQuery) return@launch
                 res.onSuccess { parsed ->
-                    val base = status.value?.apiUrl?.trimEnd('/').orEmpty()
+                    val base = effectiveLoopbackApiUrl(status.value?.apiUrl).orEmpty()
                     _searchExternalVideos.value = parsed.items
                     _searchExternalCreators.value = parsed.creators.map { c ->
+                        val cleanAvatar = c.avatar.trim()
                         val avatar = when {
-                            c.avatar.startsWith("http://", ignoreCase = true) ||
-                                c.avatar.startsWith("https://", ignoreCase = true) -> c.avatar
-                            c.avatar.startsWith("/") && base.isNotEmpty() -> "$base${c.avatar}"
+                            cleanAvatar.startsWith("//") -> "https:$cleanAvatar"
+                            cleanAvatar.startsWith("http://", ignoreCase = true) ||
+                                cleanAvatar.startsWith("https://", ignoreCase = true) -> cleanAvatar
+                            cleanAvatar.startsWith("/") && base.isNotEmpty() -> "$base$cleanAvatar"
                             else -> ""
                         }
                         CreatorSuggestion(
@@ -11442,6 +11444,15 @@ class AppModel(private val app: Application) {
             "extvid:${watch.id.ifBlank { watch.title.lowercase(Locale.ROOT) }}"
         }
         val durationMs = (watch.duration ?: 0L).coerceAtLeast(0L) * 1_000L
+        val rawThumb = watch.thumbnail.trim()
+        val durableThumb = if (
+            watch.source.equals("youtube", ignoreCase = true) &&
+            (rawThumb.isEmpty() || rawThumb.startsWith("/v1/discover/thumb/"))
+        ) {
+            youtubeVideoThumbnailUrl(cleanUrl, watch.id) ?: rawThumb
+        } else {
+            rawThumb
+        }
         upsertRecentWatchEntry(
             RecentWatchEntry(
                 id = watchId,
@@ -11451,7 +11462,7 @@ class AppModel(private val app: Application) {
                 mediaType = "video",
                 externalUrl = cleanUrl,
                 source = watch.source.trim(),
-                thumbnailUrl = watch.thumbnail.trim(),
+                thumbnailUrl = durableThumb,
                 positionMs = positionMs.coerceAtLeast(0L),
                 durationMs = durationMs,
                 watchedAtMs = System.currentTimeMillis(),

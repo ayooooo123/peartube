@@ -84,9 +84,12 @@ export function createDiscover({
   const feedCache = new Map()
 
   function registerThumb(rawUrl) {
-    if (typeof rawUrl !== 'string' || !/^https?:\/\//i.test(rawUrl)) return ''
-    const token = sha256Hex(rawUrl).slice(0, 20)
-    thumbUrls.set(token, rawUrl)
+    if (typeof rawUrl !== 'string') return ''
+    let clean = rawUrl.trim()
+    if (clean.startsWith('//')) clean = `https:${clean}`
+    if (!/^https?:\/\//i.test(clean)) return ''
+    const token = sha256Hex(clean).slice(0, 20)
+    thumbUrls.set(token, clean)
     while (thumbUrls.size > THUMB_URLS_MAX) thumbUrls.delete(thumbUrls.keys().next().value)
     return `/v1/discover/thumb/${token}`
   }
@@ -269,6 +272,7 @@ export function createDiscover({
     const idx = creators.findIndex((c) => c.id === record.id)
     if (idx >= 0) {
       record.followedAt = creators[idx].followedAt || record.followedAt
+      if (!record.avatarUrl && creators[idx].avatarUrl) record.avatarUrl = creators[idx].avatarUrl
       creators[idx] = record
     } else {
       if (creators.length >= MAX_CREATORS)

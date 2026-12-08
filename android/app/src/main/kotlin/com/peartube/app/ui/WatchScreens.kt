@@ -118,7 +118,9 @@ import com.peartube.app.isSaved
 import com.peartube.app.nextEpisodeForSeries
 import com.peartube.app.pickSurpriseVideo
 import com.peartube.app.plural
+import com.peartube.app.effectiveLoopbackApiUrl
 import com.peartube.app.primaryEntryForVideo
+import com.peartube.app.resolveRecentWatchImageCandidates
 import com.peartube.app.sortTitleKey
 import com.peartube.app.tileFactsLine
 import com.peartube.app.tileStateLabel
@@ -470,6 +472,8 @@ fun WatchScreen(
                         item(key = "watch-empty-recent-watches") {
                             RecentlyWatchedRail(
                                 items = recentlyWatchedForTab,
+                                apiUrl = status?.apiUrl,
+                                failClosed = settings.privateRouting || settings.p2pOnlyMetadata,
                                 onOpen = { model.openRecentWatch(it) },
                                 horizontalPadding = 16.dp,
                             )
@@ -756,6 +760,8 @@ fun WatchScreen(
                     item(key = "watch-recent-watches-tail") {
                         RecentlyWatchedRail(
                             items = recentlyWatchedForTab,
+                            apiUrl = status?.apiUrl,
+                            failClosed = settings.privateRouting || settings.p2pOnlyMetadata,
                             onOpen = { model.openRecentWatch(it) },
                             horizontalPadding = 16.dp,
                         )
@@ -828,11 +834,16 @@ private fun WatchCreatorsBrowser(
     bottomPadding: Dp,
     onOpenFollowDialog: () -> Unit,
 ) {
-    val apiBase = model.loopbackApi.baseUrl()
+    val status by model.status.collectAsState()
+    val apiBase = effectiveLoopbackApiUrl(status?.apiUrl ?: model.loopbackApi.baseUrl())
     fun absUrl(raw: String): String {
         val clean = raw.trim()
         if (clean.isEmpty()) return ""
-        return if (clean.startsWith("/") && !apiBase.isNullOrBlank()) "$apiBase$clean" else clean
+        return when {
+            clean.startsWith("//") -> "https:$clean"
+            clean.startsWith("/") && !apiBase.isNullOrBlank() -> "$apiBase$clean"
+            else -> clean
+        }
     }
     val filteredItems = remember(feedItems, sourceFilter) {
         if (sourceFilter.isBlank()) feedItems
@@ -893,10 +904,11 @@ private fun WatchCreatorsBrowser(
                                 horizontalAlignment = Alignment.CenterHorizontally,
                                 verticalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
-                                ExternalArtwork(
-                                    url = absUrl(creator.avatar),
-                                    title = creator.displayName,
-                                    cornerRadius = 28.dp,
+                                LoopbackAvatar(
+                                    apiUrl = apiBase,
+                                    path = creator.avatar,
+                                    name = creator.displayName,
+                                    source = creator.source,
                                     modifier = Modifier.size(56.dp),
                                 )
                                 Text(
@@ -1007,10 +1019,10 @@ private fun WatchCreatorsBrowser(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    ExternalArtwork(
-                        url = suggestion.avatarUrl,
-                        title = suggestion.name,
-                        cornerRadius = 22.dp,
+                    ExternalAvatar(
+                        url = absUrl(suggestion.avatarUrl),
+                        name = suggestion.name,
+                        accent = sourceAccentColor(suggestion.source),
                         modifier = Modifier.size(44.dp),
                     )
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -1629,6 +1641,8 @@ internal fun CatalogDiscoveryShelfRow(
 internal fun RecentlyWatchedRail(
     items: List<RecentWatchEntry>,
     onOpen: (RecentWatchEntry) -> Unit,
+    apiUrl: String? = null,
+    failClosed: Boolean = ExternalDiscoveryApi.isFailClosed(),
     title: String = "Recently Watched",
     horizontalPadding: Dp = 20.dp,
 ) {
@@ -1642,6 +1656,8 @@ internal fun RecentlyWatchedRail(
             items(items, key = { "rw:${it.id}" }) { entry ->
                 RecentWatchCard(
                     entry = entry,
+                    apiUrl = apiUrl,
+                    failClosed = failClosed,
                     onClick = { onOpen(entry) },
                 )
             }
@@ -1652,18 +1668,40 @@ internal fun RecentlyWatchedRail(
 @Composable
 private fun RecentWatchCard(
     entry: RecentWatchEntry,
+    apiUrl: String?,
+    failClosed: Boolean,
     onClick: () -> Unit,
 ) {
-    val imageUrl = remember(entry.backdropUrl, entry.thumbnailUrl, entry.imdbId) {
-        entry.backdropUrl.trim()
-            .ifBlank { entry.thumbnailUrl.trim() }
-            .ifBlank { entry.imdbId.trim().takeIf { it.isNotEmpty() }?.let { imdbBackdropUrl(it) }.orEmpty() }
+    val candidates = remember(
+        entry.backdropUrl,
+        entry.thumbnailUrl,
+        entry.imdbId,
+        entry.externalUrl,
+        entry.kind,
+        entry.source,
+        apiUrl,
+        failClosed,
+    ) {
+        resolveRecentWatchImageCandidates(entry, apiUrl, failClosed)
     }
     val bitmap by produceState<ImageBitmap?>(
-        initialValue = imageUrl.takeIf { it.isNotBlank() }?.let { ExternalImageCache.get(it, 480, 270) },
-        key1 = imageUrl,
+        initialValue = candidates.firstNotNullOfOrNull { ExternalImageCache.get(it, 480, 270) },
+        key1 = candidates,
     ) {
-        value = if (imageUrl.isNotBlank()) ExternalImageCache.load(imageUrl, 480, 270) else null
+        var found: ImageBitmap? = null
+        for (cand in candidates) {
+            found = ExternalImageCache.load(cand, 480, 270)
+            if (found != null) break
+        }
+        if (found == null && candidates.isNotEmpty() && !failClosed) {
+            delay(350)
+            for (cand in candidates) {
+                ExternalImageCache.clearNegativeEntry(cand)
+                found = ExternalImageCache.load(cand, 480, 270)
+                if (found != null) break
+            }
+        }
+        value = found
     }
     val shape = RoundedCornerShape(10.dp)
     val badge = when {

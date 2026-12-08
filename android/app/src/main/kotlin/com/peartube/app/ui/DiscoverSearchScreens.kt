@@ -139,6 +139,7 @@ import com.peartube.app.fold
 import com.peartube.app.imdbBackdropUrl
 import com.peartube.app.imdbPosterUrl
 import com.peartube.app.isSearchLink
+import com.peartube.app.effectiveLoopbackApiUrl
 import com.peartube.app.plural
 import com.peartube.app.resolveLoopbackThumbUrl
 import com.peartube.app.sleeveHash
@@ -180,47 +181,20 @@ internal object LoopbackThumbCache {
 
 internal suspend fun fetchLoopbackBitmap(url: String): ImageBitmap? = withContext(Dispatchers.IO) {
     LoopbackThumbCache.get(url)?.let { return@withContext it }
-    val ipcArtReq = parseIpcArtUrl(url)
-    val bridge = if (ipcArtReq != null) ActiveEngineBridge.current()?.takeIf { it.isBinaryRpc } else null
-    if (ipcArtReq != null && bridge != null) {
-        return@withContext try {
-            val art = bridge.artGet(ipcArtReq)
-            if (!art.found || art.bytes.isEmpty()) return@withContext null
-            val decoded = BitmapFactory.decodeByteArray(art.bytes, 0, art.bytes.size)?.asImageBitmap()
-            if (decoded != null) LoopbackThumbCache.put(url, decoded)
-            decoded
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (_: Exception) {
-            null
-        }
+    ExternalImageCache.get(url, 640, 640)?.let {
+        LoopbackThumbCache.put(url, it)
+        return@withContext it
     }
-    var conn: HttpURLConnection? = null
-    try {
-        conn = (URL(url).openConnection() as HttpURLConnection).apply {
-            requestMethod = "GET"
-            connectTimeout = 5_000
-            readTimeout = 8_000
-        }
-        if (conn.responseCode !in 200..299) return@withContext null
-        val decoded = conn.inputStream.use { input ->
-            BitmapFactory.decodeStream(input)?.asImageBitmap()
-        }
-        if (decoded != null) {
-            LoopbackThumbCache.put(url, decoded)
-        }
-        decoded
-    } catch (ce: CancellationException) {
-        throw ce
-    } catch (_: Exception) {
-        null
-    } finally {
-        try {
-            conn?.disconnect()
-        } catch (_: Exception) {
-            // Ignore socket cleanup errors.
-        }
+    var decoded = ExternalImageCache.load(url, maxWidthPx = 640, maxHeightPx = 640, opaque = false)
+    if (decoded == null && !ExternalDiscoveryApi.isFailClosed()) {
+        delay(350)
+        ExternalImageCache.clearNegativeEntry(url)
+        decoded = ExternalImageCache.load(url, maxWidthPx = 640, maxHeightPx = 640, opaque = false)
     }
+    if (decoded != null) {
+        LoopbackThumbCache.put(url, decoded)
+    }
+    decoded
 }
 
 internal fun sourceAccentColor(source: String): Color = when (source.lowercase(Locale.ROOT)) {
@@ -284,9 +258,11 @@ internal fun LoopbackThumbnail(
     contentDescription: String?,
     modifier: Modifier = Modifier,
 ) {
-    val resolvedUrl = remember(apiUrl, path) { resolveLoopbackThumbUrl(apiUrl, path) }
+    val resolvedUrl = remember(apiUrl, path) {
+        resolveLoopbackThumbUrl(effectiveLoopbackApiUrl(apiUrl), path)
+    }
     val bitmap by produceState<ImageBitmap?>(
-        initialValue = resolvedUrl?.let { LoopbackThumbCache.get(it) },
+        initialValue = resolvedUrl?.let { LoopbackThumbCache.get(it) ?: ExternalImageCache.get(it, 640, 640) },
         key1 = resolvedUrl,
     ) {
         value = if (resolvedUrl != null) fetchLoopbackBitmap(resolvedUrl) else null
@@ -330,9 +306,11 @@ internal fun LoopbackAvatar(
     source: String,
     modifier: Modifier = Modifier,
 ) {
-    val resolvedUrl = remember(apiUrl, path) { resolveLoopbackThumbUrl(apiUrl, path) }
+    val resolvedUrl = remember(apiUrl, path) {
+        resolveLoopbackThumbUrl(effectiveLoopbackApiUrl(apiUrl), path)
+    }
     val bitmap by produceState<ImageBitmap?>(
-        initialValue = resolvedUrl?.let { LoopbackThumbCache.get(it) },
+        initialValue = resolvedUrl?.let { LoopbackThumbCache.get(it) ?: ExternalImageCache.get(it, 640, 640) },
         key1 = resolvedUrl,
     ) {
         value = if (resolvedUrl != null) fetchLoopbackBitmap(resolvedUrl) else null
@@ -364,17 +342,35 @@ internal fun LoopbackAvatar(
 }
 
 @Composable
-private fun ExternalAvatar(
+internal fun ExternalAvatar(
     url: String,
     name: String,
     accent: Color = Brand,
     modifier: Modifier = Modifier,
 ) {
+    val cleanUrl = remember(url) {
+        val trimmed = url.trim()
+        when {
+            trimmed.startsWith("//") -> "https:$trimmed"
+            trimmed.startsWith("/") -> resolveLoopbackThumbUrl(effectiveLoopbackApiUrl(null), trimmed).orEmpty()
+            else -> trimmed
+        }
+    }
     val bitmap by produceState<ImageBitmap?>(
-        initialValue = url.takeIf { it.isNotBlank() }?.let { ExternalImageCache.get(it) },
-        key1 = url,
+        initialValue = cleanUrl.takeIf { it.isNotBlank() }?.let { ExternalImageCache.get(it) },
+        key1 = cleanUrl,
     ) {
-        value = if (url.isNotBlank()) ExternalImageCache.load(url) else null
+        if (cleanUrl.isBlank()) {
+            value = null
+        } else {
+            var loaded = ExternalImageCache.load(cleanUrl, opaque = false)
+            if (loaded == null && !ExternalDiscoveryApi.isFailClosed()) {
+                delay(350)
+                ExternalImageCache.clearNegativeEntry(cleanUrl)
+                loaded = ExternalImageCache.load(cleanUrl, opaque = false)
+            }
+            value = loaded
+        }
     }
     Box(
         modifier = modifier

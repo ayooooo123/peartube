@@ -1,7 +1,8 @@
 package com.peartube.app
 
-import com.peartube.shared.formatBytes
 import com.peartube.shared.ActiveEngineBridge
+import com.peartube.shared.RecentWatchEntry
+import com.peartube.shared.formatBytes
 import com.peartube.shared.mapLoopbackRouteToHrpc
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -1279,6 +1280,120 @@ data class MetaSourcesState(
             )
         }
     }
+}
+
+private val YOUTUBE_VIDEO_ID_RE = Regex("^[A-Za-z0-9_-]{11}$")
+
+/**
+ * Extracts an 11-character YouTube video ID from standard watch, short, live, embed, or youtu.be URLs,
+ * or from an explicit `youtube:<id>` / raw 11-char ID string.
+ */
+fun extractYouTubeThumbVideoId(rawUrl: String?, rawId: String = ""): String? {
+    val cleanUrl = rawUrl?.trim().orEmpty()
+    if (cleanUrl.isNotEmpty()) {
+        val uri = runCatching { URI(cleanUrl) }.getOrNull()
+        val host = uri?.host?.lowercase(Locale.ROOT).orEmpty().removePrefix("www.")
+        val path = uri?.path.orEmpty().trim('/')
+        val fromUrl = when {
+            host == "youtu.be" -> path.substringBefore('/')
+            host == "youtube.com" || host == "m.youtube.com" || host == "music.youtube.com" -> when {
+                path == "watch" -> uri?.rawQuery.orEmpty()
+                    .split('&')
+                    .firstOrNull { it.startsWith("v=") }
+                    ?.removePrefix("v=")
+                    ?.substringBefore('&')
+                    .orEmpty()
+                path.startsWith("shorts/") -> path.removePrefix("shorts/").substringBefore('/')
+                path.startsWith("live/") -> path.removePrefix("live/").substringBefore('/')
+                path.startsWith("embed/") -> path.removePrefix("embed/").substringBefore('/')
+                else -> ""
+            }
+            else -> ""
+        }
+        if (YOUTUBE_VIDEO_ID_RE.matches(fromUrl)) return fromUrl
+    }
+    val cleanId = rawId.trim().removePrefix("youtube:")
+    return cleanId.takeIf { YOUTUBE_VIDEO_ID_RE.matches(it) }
+}
+
+/**
+ * Permanent allowlisted YouTube thumbnail URL (`i.ytimg.com`) for a video URL or ID.
+ */
+fun youtubeVideoThumbnailUrl(externalUrl: String?, id: String = "", quality: String = "hqdefault"): String? {
+    val videoId = extractYouTubeThumbVideoId(externalUrl, id) ?: return null
+    return "https://i.ytimg.com/vi/$videoId/$quality.jpg"
+}
+
+/**
+ * Resolves an effective loopback base URL, falling back to `http://peartube.ipc` when the
+ * binary HRPC engine bridge is active and [apiUrl] is temporarily empty during startup.
+ */
+fun effectiveLoopbackApiUrl(apiUrl: String?): String? {
+    val clean = apiUrl?.trim()?.trimEnd('/')
+    if (!clean.isNullOrEmpty()) return clean
+    return if (ActiveEngineBridge.current()?.isBinaryRpc == true) "http://peartube.ipc" else null
+}
+
+/**
+ * Resolves an ordered, deduplicated list of thumbnail URLs to try for a [RecentWatchEntry].
+ *
+ * - Resolves relative `/v1/...` loopback paths against [apiUrl] so `ExternalImageCache` accepts them.
+ * - For YouTube `external_video` entries, includes permanent `i.ytimg.com` URLs ahead of ephemeral
+ *   `/v1/discover/thumb/<token>` paths (when not in [failClosed] mode) so cards survive engine restarts
+ *   and cross-device sync, healing already-persisted entries automatically.
+ * - In [failClosed] mode, clearnet URLs are never returned.
+ */
+fun resolveRecentWatchImageCandidates(
+    entry: RecentWatchEntry,
+    apiUrl: String?,
+    failClosed: Boolean = false,
+): List<String> {
+    val effectiveBase = effectiveLoopbackApiUrl(apiUrl)
+    val candidates = LinkedHashSet<String>()
+
+    fun addRaw(raw: String) {
+        val clean = raw.trim()
+        if (clean.isEmpty()) return
+        val normalized = if (clean.startsWith("//")) "https:$clean" else clean
+        val resolved = when {
+            normalized.startsWith("/") -> resolveLoopbackThumbUrl(effectiveBase, normalized)
+            ExternalImageCache.isLoopbackUrl(normalized) ->
+                resolveLoopbackThumbUrl(effectiveBase, normalized) ?: normalized
+            else -> normalized
+        } ?: return
+        if (failClosed && !ExternalImageCache.isLoopbackUrl(resolved)) return
+        candidates.add(resolved)
+    }
+
+    val ytVideoId = if (entry.kind == "external_video" || entry.source.equals("youtube", ignoreCase = true)) {
+        extractYouTubeThumbVideoId(entry.externalUrl)
+    } else {
+        null
+    }
+
+    if (entry.kind == "external_video") {
+        val rawThumb = entry.thumbnailUrl.trim()
+        val isEphemeralDiscoverThumb = rawThumb.startsWith("/v1/discover/thumb/") ||
+            rawThumb.contains("/v1/discover/thumb/")
+        if (ytVideoId != null && !failClosed) {
+            if (!isEphemeralDiscoverThumb && rawThumb.isNotEmpty()) {
+                addRaw(rawThumb)
+            }
+            candidates.add("https://i.ytimg.com/vi/$ytVideoId/hqdefault.jpg")
+            candidates.add("https://i.ytimg.com/vi/$ytVideoId/mqdefault.jpg")
+        }
+        addRaw(entry.backdropUrl)
+        addRaw(rawThumb)
+    } else {
+        addRaw(entry.backdropUrl)
+        addRaw(entry.thumbnailUrl)
+        val imdb = entry.imdbId.trim()
+        if (imdb.isNotEmpty() && !failClosed) {
+            imdbBackdropUrl(imdb)?.takeIf { it.isNotBlank() }?.let { candidates.add(it) }
+        }
+    }
+
+    return candidates.toList()
 }
 
 /**

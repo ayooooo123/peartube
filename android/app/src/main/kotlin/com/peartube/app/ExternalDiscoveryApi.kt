@@ -549,6 +549,7 @@ object ExternalImageCache {
     private val failedUrls = ConcurrentHashMap<String, Long>()
     private val diskWriteCounter = AtomicInteger(0)
     private const val NEGATIVE_TTL_MS = 10 * 60_000L
+    private const val SHORT_NEGATIVE_TTL_MS = 15_000L
     private const val MAX_DISK_FILES = 260
     private const val PRUNE_EVERY_N_WRITES = 32
     private const val DEFAULT_MAX_WIDTH_PX = 640
@@ -1020,6 +1021,25 @@ object ExternalImageCache {
         failedUrls.clear()
     }
 
+    internal fun clearNegativeEntry(rawUrl: String) {
+        val norm = normalizeImageUrl(rawUrl)
+        if (norm.isNotEmpty()) {
+            failedUrls.remove(norm)
+        }
+    }
+
+    internal fun negativeTtlMsFor(url: String): Long {
+        if (isClearnetProxiedLocalArt(url)) return SHORT_NEGATIVE_TTL_MS
+        val host = runCatching { URI(url).host?.lowercase(Locale.ROOT) }.getOrNull().orEmpty()
+        if (host == "ytimg.com" || host.endsWith(".ytimg.com") ||
+            host == "ggpht.com" || host.endsWith(".ggpht.com") ||
+            host == "googleusercontent.com" || host.endsWith(".googleusercontent.com")
+        ) {
+            return SHORT_NEGATIVE_TTL_MS
+        }
+        return NEGATIVE_TTL_MS
+    }
+
     fun put(
         url: String,
         bitmap: ImageBitmap,
@@ -1211,7 +1231,7 @@ object ExternalImageCache {
         if (blockedNow(url)) return@withContext null
 
         val failedAt = failedUrls[url]
-        if (failedAt != null && System.currentTimeMillis() - failedAt < NEGATIVE_TTL_MS) {
+        if (failedAt != null && System.currentTimeMillis() - failedAt < negativeTtlMsFor(url)) {
             return@withContext null
         }
 

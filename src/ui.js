@@ -490,7 +490,7 @@ export const page = `<!doctype html>
   dialog.menu[open] { display: flex; flex-direction: column; }
   .menu .btn, .menu .mi { display: flex; align-items: center; justify-content: flex-start; gap: 12px; width: 100%; min-height: 44px; padding: 0 12px; border-radius: 9px; border: 1px solid transparent; background: transparent; color: var(--text); font: inherit; font-size: 15px; font-weight: 600; text-align: left; text-decoration: none; cursor: pointer; }
   .menu .btn:hover, .menu .mi:hover { background: var(--raised); }
-  .menu .btn:active, .menu .mi:active { background: color-mix(in srgb, var(--text) 4%, var(--raised)); }
+  .menu .btn:active, .menu .mi:active { background: color-mix(in srgb, var(--text) 2%, var(--raised)); }
   .menu .mi[aria-current='page'] { color: var(--ring); }
   .menu hr { border: 0; border-top: 1px solid var(--divider); margin: 6px 0; }
   .ask { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 12px 20px; position: sticky; bottom: 0; background: var(--raised); font-weight: 650; }

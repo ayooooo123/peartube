@@ -8,12 +8,14 @@ note: |
   --art-edge (artwork), --divider (dense lists), --float-edge (floating surfaces with no scrim),
   --over-video-edge (controls over video), or a state color (--brand, --ring, --ok, --warn, --bad).
   White counts in any spelling: rgb()/rgba() with comma or space syntax, #fff, #ffff, #ffffff, #ffffffNN
-  and white. The rule matches border* and outline* declarations, and 1px box-shadow rings
-  ("0 0 0 1px", with or without px units and inset). Wider rings, such as the 2px now/away state rings,
-  are out of scope. The rule does not follow custom-property aliases. It matches the whole CSS
-  fragment, so it reports one hit per fragment; to list each site, run rg -n with the regex below on src/ui.js.
+  and the white keyword, but not a name or URL that contains "white". The rule matches border* and outline*
+  declarations, and 1px box-shadow rings ("0 0 0 1px" at the start of a shadow entry, with or without px
+  units and inset). Wider rings, such as the 2px now/away state rings, are out of scope.
+  Color-first ring spellings (white 0 0 0 1px) and custom-property aliases are outside the regex scope.
+  The rule matches the whole CSS fragment, so it reports one hit per fragment; to list each site, run rg -n
+  with the regex below on src/ui.js.
 files:
   - src/ui.js
 rule:
   kind: string_fragment
-  regex: '(?:^|[^\w-])(?:(?:border|outline)[\w-]*\s*:[^;}]*|box-shadow\s*:[^;}]*0(?:px)?\s+0(?:px)?\s+0(?:px)?\s+1px\s+(?:inset\s+)?)(?:var\(\s*--(?:line|hairline|on-media-line)\s*[,)]|rgba?\(\s*255[\s,]+255[\s,]+255\s*[,/)]|#(?i:fff[0-9a-f]?|ffffff(?:[0-9a-f]{2})?)\b|\b(?i:white)\b)'
+  regex: '(?:^|[^\w-])(?:(?:border|outline)[\w-]*\s*:(?:[^;}]*[\s,(])?|box-shadow\s*:(?:[^;}]*,)?\s*(?:inset\s+)?0(?:px)?\s+0(?:px)?\s+0(?:px)?\s+1px\s+(?:inset\s+)?)(?:var\(\s*--(?:line|hairline|on-media-line)\s*[,)]|rgba?\(\s*255[\s,]+255[\s,]+255\s*[,/)]|#(?i:fff[0-9a-f]?|ffffff(?:[0-9a-f]{2})?)\b|(?i:white)(?:[\s;,)}!"\x27]|$))'

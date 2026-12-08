@@ -20,6 +20,12 @@ valid:
     export const page = `.a { color: white; background: #fff; white-space: nowrap; border: 1px solid var(--field-edge); }`
   - |
     export const page = `.a { border-color: #fff0e0; outline: 2px solid var(--line-strong); }`
+  - |
+    export const page = `.a { box-shadow: 10px 0px 0px 1px white; }`
+  - |
+    export const page = `:root { --white-label-edge: var(--field-edge); } .a { outline-color: var(--white-label-edge); }`
+  - |
+    export const page = `.a { border-image-source: url("white.svg"); }`
 invalid:
   - |
     export const page = `.card { border: 1px solid var(--line); border-radius: var(--r-card); }`

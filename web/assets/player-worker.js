@@ -57,7 +57,9 @@ const PROBE_FAST_BYTES = 256 * 1024
 const TAIL_PROBE_BYTES = 256 * 1024
 const SEEK_PROBE_SPAN = 512 * 1024
 const STREAM_CHUNK_FLUSH = 64 * 1024
-const WORKER_LOOKAHEAD_BLOCKS = 24
+const STARTUP_CHUNK_FLUSH = 16 * 1024
+const WORKER_LOOKAHEAD_BLOCKS = 36
+let prewarmCache = null
 const hiddenPrefetchInFlight = new Map()
 const workerInFlight = new Map()
 const blockRetryCount = new Map()
@@ -66,13 +68,13 @@ let playerPrimed = false
 let mseBufferedAheadSec = 0
 let ewmaBytesPerSec = 0
 let inSeekProbe = false
-let seekProbeReads = 0
 let lastSeekReadEnd = -1
 let seekPartialBlock = -1
 let seekPartialComplete = false
 let lastConfiguredKey = ''
 let pendingAbortFlush = false
 let fetchGen = 0
+let openGen = 0
 let wcSetupPromise = null
 let wcSetupHint = null
 let tailProbeBytes = null
@@ -83,6 +85,40 @@ let deferredTailLoaded = false
 let deferredTailPromise = null
 let deferredTailTimer = null
 let deferredTailCtl = null
+
+function abortPrewarm () {
+  if (!prewarmCache) return
+  try { prewarmCache.ctl.abort() } catch {}
+  prewarmCache = null
+}
+
+function startPrewarm (url) {
+  if (!url || (!closed && configured)) return
+  if (prewarmCache && prewarmCache.url === url && (performance.now() - prewarmCache.startedAt) < 25000) return
+  abortPrewarm()
+  const ctl = new AbortController()
+  const timer = setTimeout(() => {
+    if (prewarmCache && prewarmCache.ctl === ctl) abortPrewarm()
+  }, 25000)
+  const responsePromise = fetch(url, {
+    headers: { Range: 'bytes=0-' + (STREAM_BLOCK - 1) },
+    priority: 'low',
+    signal: ctl.signal
+  }).catch(() => null)
+  prewarmCache = { url, ctl, timer, responsePromise, startedAt: performance.now() }
+}
+
+function takePrewarm (url) {
+  if (!prewarmCache) return null
+  if (prewarmCache.url !== url || (performance.now() - prewarmCache.startedAt) > 25000) {
+    abortPrewarm()
+    return null
+  }
+  const hit = prewarmCache
+  prewarmCache = null
+  clearTimeout(hit.timer)
+  return hit
+}
 
 function abortDeferredTail () {
   if (deferredTailTimer !== null) {
@@ -98,51 +134,95 @@ function abortDeferredTail () {
   deferredTailOffset = 0
 }
 
-function startDeferredTailFetch (seq, highPriority) {
-  if (deferredTailLoaded || deferredTailOffset <= 0 || closed || seq !== activeSeq || !streamUrl || streamLen <= deferredTailOffset) {
+async function readResponseWithWatchdog (r, wd, entry, myOpenGen) {
+  if (!r.body || typeof r.body.getReader !== 'function') {
+    const ab = await r.arrayBuffer()
+    wd.touch()
+    return (ab && ab.byteLength > 0) ? new Uint8Array(ab) : null
+  }
+  const reader = r.body.getReader()
+  entry.reader = reader
+  const parts = []
+  let total = 0
+  while (true) {
+    const { done, value } = await reader.read()
+    if (closed || myOpenGen !== openGen) {
+      try { reader.cancel() } catch {}
+      return null
+    }
+    if (value && value.byteLength > 0) {
+      wd.touch()
+      parts.push(value)
+      total += value.byteLength
+    }
+    if (done) break
+  }
+  return total > 0 ? (parts.length === 1 ? parts[0] : concatChunks(parts, total)) : null
+}
+
+function startDeferredTailFetch (highPriority) {
+  const myOpenGen = openGen
+  if (deferredTailLoaded || deferredTailOffset <= 0 || closed || !streamUrl || streamLen <= deferredTailOffset) {
     return Promise.resolve(deferredTailLoaded)
   }
   if (deferredTailPromise) return deferredTailPromise
   const offset = deferredTailOffset
   const end = streamLen - 1
-  if (end - offset + 1 > DEFER_TAIL_MAX_SPAN) return Promise.resolve(false)
+  const expectedLen = end - offset + 1
+  if (expectedLen > DEFER_TAIL_MAX_SPAN) return Promise.resolve(false)
   const ctl = new AbortController()
   deferredTailCtl = ctl
-  const timer = setTimeout(() => { try { ctl.abort() } catch {} }, highPriority ? 6000 : 25000)
   const p = (async () => {
     try {
-      const r = await fetch(streamUrl, {
-        headers: { Range: 'bytes=' + offset + '-' + end },
-        priority: highPriority ? 'high' : 'low',
-        signal: ctl.signal
-      })
-      if (!r || (!r.ok && r.status !== 206)) return false
-      const ab = await r.arrayBuffer()
-      if (closed || seq !== activeSeq || !ab || ab.byteLength === 0) return false
-      tailProbeStart = offset
-      tailProbeBytes = new Uint8Array(ab)
-      storeTailInRust(tailProbeStart, tailProbeBytes)
-      deferredTailLoaded = true
-      return true
-    } catch {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        if (closed || myOpenGen !== openGen || ctl.signal.aborted) return false
+        const attemptCtl = new AbortController()
+        const onParentAbort = () => { try { attemptCtl.abort() } catch {} }
+        ctl.signal.addEventListener('abort', onParentAbort, { once: true })
+        const entry = { reader: null, lastProgressAt: performance.now() }
+        const wd = armStallWatchdog(attemptCtl, entry, 3500, highPriority ? 12000 : 25000)
+        try {
+          const r = await fetch(streamUrl, {
+            headers: { Range: 'bytes=' + offset + '-' + end },
+            priority: highPriority ? 'high' : 'low',
+            signal: attemptCtl.signal
+          })
+          if (!r || (!r.ok && r.status !== 206)) continue
+          wd.touch()
+          const u8 = await readResponseWithWatchdog(r, wd, entry, myOpenGen)
+          if (closed || myOpenGen !== openGen) return false
+          if (wd.wasTimedOut() || attemptCtl.signal.aborted || !u8 || u8.byteLength < expectedLen) continue
+          tailProbeStart = offset
+          tailProbeBytes = u8
+          storeTailInRust(tailProbeStart, tailProbeBytes)
+          deferredTailLoaded = true
+          return true
+        } catch {
+          if (!wd.wasTimedOut() && ctl.signal.aborted) return false
+        } finally {
+          wd.stop()
+          ctl.signal.removeEventListener('abort', onParentAbort)
+        }
+      }
       return false
     } finally {
-      clearTimeout(timer)
       if (deferredTailCtl === ctl) {
         deferredTailCtl = null
         deferredTailPromise = null
       }
+      if (!closed && configured && myOpenGen === openGen && streamingMode) pumpWorkerPrefetch(prefetchAnchorBlock)
     }
   })()
   deferredTailPromise = p
   return p
 }
 
-function scheduleDeferredTailFetch (seq, delayMs) {
+function scheduleDeferredTailFetch (delayMs) {
+  const myOpenGen = openGen
   if (deferredTailLoaded || deferredTailOffset <= 0 || deferredTailPromise || deferredTailTimer !== null) return
   deferredTailTimer = setTimeout(() => {
     deferredTailTimer = null
-    if (!closed && seq === activeSeq) startDeferredTailFetch(seq, false)
+    if (!closed && myOpenGen === openGen) startDeferredTailFetch(false)
   }, delayMs)
 }
 
@@ -174,6 +254,54 @@ function findMkvClusterOffset (parts) {
         state = b === 0x1f ? 1 : 0
       }
     }
+  }
+  return -1
+}
+
+// Inspect the first SimpleBlock/BlockGroup size right after Cluster header so fastTarget
+// adapts cleanly: ~64-96 KiB for normal MKVs (sub-100ms TTFF), larger when frame 0 is a huge 4K I-frame.
+function estimateMkvFirstBlockEnd (parts, clusterOff, totalLen) {
+  const scanEnd = Math.min(totalLen, clusterOff + 64)
+  if (scanEnd <= clusterOff + 16) return -1
+  const win = new Uint8Array(scanEnd - clusterOff)
+  let pos = 0
+  let written = 0
+  for (let i = 0; i < parts.length && written < win.length; i++) {
+    const p = parts[i]
+    const pEnd = pos + p.byteLength
+    if (pEnd > clusterOff) {
+      const s = Math.max(0, clusterOff - pos)
+      const take = Math.min(p.byteLength - s, win.length - written)
+      win.set(p.subarray(s, s + take), written)
+      written += take
+    }
+    pos = pEnd
+  }
+  const readVint = (idx) => {
+    if (idx >= written) return null
+    const b0 = win[idx]
+    for (let w = 1; w <= 8; w++) {
+      if (b0 & (1 << (8 - w))) {
+        if (idx + w > written) return null
+        let v = b0 & ((1 << (8 - w)) - 1)
+        for (let k = 1; k < w; k++) v = v * 256 + win[idx + k]
+        return { val: v, next: idx + w }
+      }
+    }
+    return null
+  }
+  // Skip Cluster ID (4 bytes) + Cluster size VINT
+  const cSz = readVint(4)
+  if (!cSz) return -1
+  let cur = cSz.next
+  for (let iter = 0; iter < 6 && cur + 2 < written; iter++) {
+    const id = win[cur]
+    const eSz = readVint(cur + 1)
+    if (!eSz) return -1
+    if (id === 0xa3 || id === 0xa0) {
+      return clusterOff + eSz.next + eSz.val
+    }
+    cur = eSz.next + eSz.val
   }
   return -1
 }
@@ -276,14 +404,17 @@ function workerDesiredConcurrency (firstIncomplete, anchor) {
   // Give the immediate uncached playback/seek block a fast 256 KiB head start at conc=1 so its
   // first GOP never starves behind lookahead blocks, then ramp to 3-4 while leaving 2 HTTP/1.1 sockets free.
   if (workerInFlight.has('tail:' + anchor)) {
-    return playerPrimed && mseBufferedAheadSec < 5.0 ? 4 : 3
+    return playerPrimed && mseBufferedAheadSec < 6.0 ? 4 : 3
   }
   const firstValid = blockValidLenInRust(firstIncomplete)
   if (!playerPrimed && firstIncomplete <= anchor + 1 && firstValid < 256 * 1024) {
     return 1
   }
   if (!playerPrimed) return 3
-  if (mseBufferedAheadSec < 5.0 || (ewmaBytesPerSec > 0 && ewmaBytesPerSec < 4_500_000)) return 4
+  // Briefly yield bandwidth to the background MKV Cues fetch once playback has >= 2 s buffered
+  // so even 7.3 MiB UHD Cues finishes in <1 s instead of timing out before the first seek.
+  if (deferredTailPromise && mseBufferedAheadSec >= 2.0) return 2
+  if (mseBufferedAheadSec < 6.0 || (ewmaBytesPerSec > 0 && ewmaBytesPerSec < 8_000_000)) return 4
   return 3
 }
 
@@ -293,8 +424,8 @@ function armStallWatchdog (ctl, entry, stallMs, maxTotalMs = 0) {
   let timedOut = false
   const trigger = () => {
     timedOut = true
-    try { entry.reader?.cancel?.().catch?.(() => {}) } catch {}
     try { ctl.abort() } catch {}
+    try { entry.reader?.cancel?.().catch?.(() => {}) } catch {}
   }
   const touch = () => {
     entry.lastProgressAt = performance.now()
@@ -316,7 +447,7 @@ function startWorkerTailFetch (idx, tailStart, blockEnd) {
   const entry = { idx, ctl, reader: null, startedAt: performance.now(), lastProgressAt: performance.now(), isPriority: true }
   workerInFlight.set(key, entry)
   wasm?.pt_cache_set_inflight?.(idx >>> 0, 1)
-  const wd = armStallWatchdog(ctl, entry, 3500, 9000)
+  const wd = armStallWatchdog(ctl, entry, 3500, 25000)
   const finish = () => {
     wd.stop()
     if (workerInFlight.get(key) === entry) workerInFlight.delete(key)
@@ -351,11 +482,12 @@ function startWorkerTailFetch (idx, tailStart, blockEnd) {
       while (true) {
         const { done, value } = await reader.read()
         if (closed || seq !== activeSeq || gen !== fetchGen) { try { reader.cancel() } catch {} break }
+        if (wd.wasTimedOut() || ctl.signal.aborted) { flush(); throw new Error('Tail stalled') }
         if (value && value.byteLength > 0) {
           wd.touch()
           pending.push(value)
           pendingLen += value.byteLength
-          if (pendingLen >= STREAM_CHUNK_FLUSH) flush()
+          if (pendingLen >= 32 * 1024) flush()
         }
         if (done) { flush(); break }
       }
@@ -370,6 +502,7 @@ function startWorkerTailFetch (idx, tailStart, blockEnd) {
       }
     }
     if (closed || seq !== activeSeq || gen !== fetchGen) { finish(); return }
+    if (wd.wasTimedOut() || ctl.signal.aborted || cursor < blockEnd) throw new Error('Tail incomplete')
     blockRetryCount.delete(key)
     recordThroughput(total, performance.now() - t0)
     if (cursor >= blockEnd) {
@@ -421,7 +554,7 @@ function startWorkerBlockFetch (idx, isPriority) {
   const entry = { idx, ctl, reader: null, startedAt: performance.now(), lastProgressAt: performance.now(), isPriority }
   workerInFlight.set(idx, entry)
   wasm?.pt_cache_set_inflight?.(idx >>> 0, 1)
-  const wd = armStallWatchdog(ctl, entry, isPriority ? 3500 : 7000, isPriority ? 9000 : 16000)
+  const wd = armStallWatchdog(ctl, entry, isPriority ? 3500 : 7000, isPriority ? 25000 : 35000)
   const finish = () => {
     wd.stop()
     if (workerInFlight.get(idx) === entry) workerInFlight.delete(idx)
@@ -453,7 +586,7 @@ function startWorkerBlockFetch (idx, isPriority) {
             written += take
             fetched += take
           }
-          if (idx <= prefetchAnchorBlock + 1 && configured && !eof && !bufferedAhead()) schedulePump(0)
+          if (idx <= prefetchAnchorBlock + 2 && configured && !eof && !bufferedAhead()) schedulePump(0)
           if (idx <= prefetchAnchorBlock + 1 && written >= 256 * 1024 && workerInFlight.size < 2) {
             pumpWorkerPrefetch(prefetchAnchorBlock)
           }
@@ -466,14 +599,15 @@ function startWorkerBlockFetch (idx, isPriority) {
       while (true) {
         const { done, value } = await reader.read()
         if (closed || seq !== activeSeq || gen !== fetchGen) { try { reader.cancel() } catch {} break }
+        if (wd.wasTimedOut() || ctl.signal.aborted) { flush(false); throw new Error('Block stalled') }
         if (value && value.byteLength > 0) {
           wd.touch()
           pending.push(value)
           pendingLen += value.byteLength
-          const threshold = isPriority ? STREAM_CHUNK_FLUSH : 256 * 1024
+          const threshold = STREAM_CHUNK_FLUSH
           if (pendingLen >= threshold) flush(false)
         }
-        if (done) { flush(true); break }
+        if (done) { flush(written + pendingLen >= expectedLen); break }
       }
     } else {
       const ab = await r.arrayBuffer()
@@ -485,6 +619,7 @@ function startWorkerBlockFetch (idx, isPriority) {
       }
     }
     if (closed || seq !== activeSeq || gen !== fetchGen) { finish(); return }
+    if (wd.wasTimedOut() || ctl.signal.aborted || written < expectedLen) throw new Error('Block incomplete')
     blockRetryCount.delete(idx)
     recordThroughput(fetched, performance.now() - t0)
     finish()
@@ -674,13 +809,18 @@ async function probeStream (url, wasmPromise) {
   tailProbeBytes = null
   tailProbeStart = 0
   const seq = activeSeq
-  const ctl = new AbortController()
+  const prewarmed = takePrewarm(url)
+  let ctl = prewarmed ? prewarmed.ctl : new AbortController()
   const killTimer = setTimeout(() => { try { ctl.abort() } catch {} }, 30000)
-  const response = await fetch(url, {
-    headers: { Range: 'bytes=0-' + (STREAM_BLOCK - 1) },
-    priority: 'high',
-    signal: ctl.signal
-  })
+  let response = prewarmed ? await prewarmed.responsePromise : null
+  if (!response || (response.status !== 200 && response.status !== 206)) {
+    ctl = new AbortController()
+    response = await fetch(url, {
+      headers: { Range: 'bytes=0-' + (STREAM_BLOCK - 1) },
+      priority: 'high',
+      signal: ctl.signal
+    })
+  }
   if (response.status !== 200 && response.status !== 206) {
     clearTimeout(killTimer)
     throw new Error('Stream HTTP ' + response.status)
@@ -777,12 +917,17 @@ async function probeStream (url, wasmPromise) {
     if (isMkv) {
       if (clusterOff < 0) clusterOff = findMkvClusterOffset(headParts)
       if (clusterOff >= 0) {
-        // Normal MKVs (clusterOff <= 128 KiB) start decoding as soon as 256 KiB of cluster 0 lands;
-        // huge UHD remuxes with >256 KiB front attachments/headers (e.g. 95 GB Interstellar) drain
-        // the rest of the already-open block 0 socket to avoid mid-block sync XHRs on 368 KiB TrueHD frames.
-        fastTarget = clusterOff > 256 * 1024
-          ? expectedLen
-          : Math.min(expectedLen, Math.max(PROBE_FAST_BYTES, clusterOff + 256 * 1024))
+        // Keep enough of Cluster 0 in RAM before pt_open() so decode_order::wrap peek_packets
+        // never triggers a blocking 1 MiB sync XHR; prewarmed opens already have block 0 in RAM (<60ms TTFF).
+        if (clusterOff > 256 * 1024) {
+          fastTarget = expectedLen
+        } else {
+          const firstEnd = estimateMkvFirstBlockEnd(headParts, clusterOff, headPartsLen)
+          const minNeeded = firstEnd > 0
+            ? Math.max(PROBE_FAST_BYTES, firstEnd + 192 * 1024)
+            : Math.max(PROBE_FAST_BYTES, clusterOff + 256 * 1024)
+          fastTarget = Math.min(expectedLen, minNeeded)
+        }
       } else {
         fastTarget = Math.min(expectedLen, 1024 * 1024)
       }
@@ -878,7 +1023,8 @@ async function probeStream (url, wasmPromise) {
           entry.lastProgressAt = performance.now()
           pending.push(value)
           pendingLen += value.byteLength
-          if (pendingLen >= STREAM_CHUNK_FLUSH) flush(false)
+          const flushThresh = playerPrimed ? STREAM_CHUNK_FLUSH : STARTUP_CHUNK_FLUSH
+          if (pendingLen >= flushThresh) flush(false)
         }
         if (done) { flush(true); break }
       }
@@ -949,13 +1095,12 @@ function readAtSync (offset, dstPtr, len) {
   // Swallow up to 4 MiB in one range read near the tail so multi-megabyte MKV Cues and trailing MP4 moovs don't stall behind 6-8 serial 512 KiB sync XHRs.
   const nearTail = offset >= Math.max(0, streamLen - 8 * 1024 * 1024)
   const probeSpan = nearTail ? 4 * 1024 * 1024 : 1024 * 1024
-  const seekSpan = seekProbeReads > 0 ? 1024 * 1024 : SEEK_PROBE_SPAN
+  const seekSpan = SEEK_PROBE_SPAN
   const span = inSeekProbe
     ? Math.min(Math.max(seekSpan, maxLen), blockEnd - fetchStart)
     : (streamingMode
       ? (blockEnd - fetchStart)
       : Math.min(Math.max(probeSpan, maxLen), streamLen - offset))
-  if (inSeekProbe) seekProbeReads++
   const fetchEnd = Math.min(streamLen - 1, fetchStart + span - 1)
   const deadline = performance.now() + 25000
   let storedFullBlock = false
@@ -965,7 +1110,7 @@ function readAtSync (offset, dstPtr, len) {
       const xhr = new XMLHttpRequest()
       xhr.open('GET', streamUrl, false)
       try {
-        xhr.timeout = inSeekProbe ? 3500 : (streamingMode ? 10000 : 15000)
+        xhr.timeout = inSeekProbe ? 8000 : (streamingMode ? 10000 : 15000)
       } catch (err) {
         void err
       }
@@ -1656,6 +1801,7 @@ async function handleCmd (msg) {
     wcSetupHint = null
     useWebCodecs = false
     activeSeq = msg.seq || 1
+    openGen++
     streamUrl = msg.streamUrl
     lastOpenExt = msg.ext || ''
     abortDeferredTail()
@@ -1747,13 +1893,12 @@ async function handleCmd (msg) {
       if (closed || seq < latestQueuedSeq) return
       if (deferredTailOffset > 0 && !deferredTailLoaded) {
         if (deferredTailTimer !== null) { clearTimeout(deferredTailTimer); deferredTailTimer = null }
-        await Promise.race([startDeferredTailFetch(seq, true), new Promise(r => setTimeout(() => r(false), 5000))])
+        await Promise.race([startDeferredTailFetch(true), new Promise(r => setTimeout(() => r(false), 10000))])
         if (closed || seq < latestQueuedSeq) return
       }
       lastSeekReadEnd = -1
       seekPartialBlock = -1
       seekPartialComplete = false
-      seekProbeReads = 0
       inSeekProbe = true
       try { wasm.pt_seek(startAt) } finally { inSeekProbe = false }
       const seekOff = wasm.pt_cache_seek_offset ? Number(wasm.pt_cache_seek_offset()) : -1
@@ -1763,7 +1908,7 @@ async function handleCmd (msg) {
       landedBlock = kickPrefetchAfterSeek(seekOff)
     } else if (wasm?.pt_cache_block_state) {
       pumpWorkerPrefetch(0)
-      if (deferredTailOffset > 0 && !deferredTailLoaded) scheduleDeferredTailFetch(seq, 2500)
+      if (deferredTailOffset > 0 && !deferredTailLoaded) scheduleDeferredTailFetch(2500)
     }
     prefetchAnchorBlock = landedBlock
     configured = true
@@ -1818,13 +1963,12 @@ async function handleCmd (msg) {
     if (closed || seq < latestQueuedSeq) return
     if (deferredTailOffset > 0 && !deferredTailLoaded) {
       if (deferredTailTimer !== null) { clearTimeout(deferredTailTimer); deferredTailTimer = null }
-      await Promise.race([startDeferredTailFetch(seq, true), new Promise(r => setTimeout(() => r(false), 5000))])
+      await Promise.race([startDeferredTailFetch(true), new Promise(r => setTimeout(() => r(false), 10000))])
       if (closed || seq < latestQueuedSeq) return
     }
     lastSeekReadEnd = -1
     seekPartialBlock = -1
     seekPartialComplete = false
-    seekProbeReads = 0
     inSeekProbe = true
     try { wasm.pt_seek(target) } finally { inSeekProbe = false }
     const seekOff = wasm.pt_cache_seek_offset ? Number(wasm.pt_cache_seek_offset()) : -1
@@ -1850,6 +1994,8 @@ async function handleCmd (msg) {
     if (msg.buf && msg.buf.byteLength > 0) storeBlockInRust(Number(msg.block) || 0, new Uint8Array(msg.buf))
   } else if (msg.cmd === 'close') {
     if (watchdog !== null) { clearTimeout(watchdog); watchdog = null }
+    openGen++
+    abortPrewarm()
     abortDeferredTail()
     abortHiddenPrefetch()
     abortWorkerPrefetch()
@@ -1979,12 +2125,16 @@ function applyClock (msg) {
     self.postMessage({ type: 'returnCtrl', seq: activeSeq, mode, target })
   }
   if (typeof msg.hidden === 'boolean') setPageHidden(msg.hidden)
-  if (wasm?.pt_cache_block_state && streamingMode && (!prevPrimed && playerPrimed || mseBufferedAheadSec >= 1.5)) {
-    pumpWorkerPrefetch(prefetchAnchorBlock)
+  if (wasm?.pt_cache_block_state && streamingMode) {
+    const lastBlk = wasm.pt_cache_last_posted_block ? (wasm.pt_cache_last_posted_block() | 0) : -1
+    if (lastBlk > prefetchAnchorBlock) prefetchAnchorBlock = lastBlk
+    if (!prevPrimed && playerPrimed || mseBufferedAheadSec >= 1.5 || lastBlk >= 0) {
+      pumpWorkerPrefetch(prefetchAnchorBlock)
+    }
   }
   if (!prevPrimed && playerPrimed && deferredTailOffset > 0 && !deferredTailLoaded) {
     if (deferredTailTimer !== null) { clearTimeout(deferredTailTimer); deferredTailTimer = null }
-    scheduleDeferredTailFetch(activeSeq, 500)
+    scheduleDeferredTailFetch(250)
   }
   if (!eof && !bufferedAhead()) schedulePump(0)
   if (clockPlaying) armWatchdog()
@@ -1998,8 +2148,17 @@ self.onmessage = ev => {
   }
   // Abort stale fetches synchronously on arrival (before cmdChain) so Chromium tears down old
   // HTTP/1.1 Range streams immediately during rapid scrub storms instead of burning bandwidth.
+  if (msg.cmd === 'prewarm') {
+    if (msg.wasmUrl && !wasm && !wasmLiteReady && !wasmFullReady) ensureWasm(msg.wasmUrl, true).catch(() => {})
+    if (msg.streamUrl) startPrewarm(msg.streamUrl)
+    return
+  }
   if (msg.cmd === 'seek' || msg.cmd === 'close' || msg.cmd === 'open') {
-    if (msg.cmd === 'close' || msg.cmd === 'open') abortDeferredTail()
+    if (msg.cmd === 'close') abortPrewarm()
+    if (msg.cmd === 'close' || msg.cmd === 'open') {
+      openGen++
+      abortDeferredTail()
+    }
     abortHiddenPrefetch()
     abortWorkerPrefetch()
   }

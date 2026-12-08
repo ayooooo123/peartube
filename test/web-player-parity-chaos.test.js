@@ -95,6 +95,16 @@ test('player-worker.js defers large MKV EOF Cues for sub-500ms TTFF and upgrades
   )
   assert.match(
     WORKER_SRC,
+    /let openGen = 0/,
+    'worker fences deferred tail fetch on openGen rather than seek activeSeq'
+  )
+  assert.match(
+    WORKER_SRC,
+    /function startPrewarm/,
+    'worker supports zero-RTT prewarm for Detail View / Play hover'
+  )
+  assert.match(
+    WORKER_SRC,
     /payload\.deferredTailOffset/,
     'worker reads deferredTailOffset from manifest'
   )
@@ -108,6 +118,21 @@ test('player-worker.js defers large MKV EOF Cues for sub-500ms TTFF and upgrades
   assert.ok(
     openPos > 0 && audioPos > 0 && openPos < audioPos,
     'openPlayer dispatches open to Worker before synchronous AudioContext creation'
+  )
+  assert.match(
+    page,
+    /function prewarmEntry/,
+    'UI prewarms playable entries on Detail View and Play pointer hover'
+  )
+  assert.match(
+    page,
+    /p\.preOpenedMs = true/,
+    'openPlayer pre-opens MediaSource in parallel with Worker open'
+  )
+  assert.match(
+    page,
+    /const isLongSeek = p\.mseStartAt > 0\.5/,
+    'far seeks on long streams prime >= 0.65s ahead to prevent post-seek rebuffer flashes'
   )
 })
 
@@ -140,8 +165,23 @@ test('player-worker.js fences aborted prefetches with fetchGen and resumes parti
   )
   assert.match(
     WORKER_SRC,
-    /xhr\.timeout = inSeekProbe \? 3500/,
-    'sync seek probe timeout bounded at 3.5s for blackhole recovery'
+    /xhr\.timeout = inSeekProbe \? 8000/,
+    'sync seek probe timeout bounded at 8s for slow-link seek + blackhole recovery'
+  )
+  assert.match(
+    WORKER_SRC,
+    /u8\.byteLength < expectedLen/,
+    'deferred tail fetch never commits a truncated Cues buffer on stall timeout'
+  )
+  assert.match(
+    WORKER_SRC,
+    /if \(!closed && configured && myOpenGen === openGen && streamingMode\) pumpWorkerPrefetch/,
+    'deferred tail fetch finally gates prefetch resume on configured'
+  )
+  assert.match(
+    WORKER_SRC,
+    /if \(wd\.wasTimedOut\(\) \|\| ctl\.signal\.aborted \|\| written < expectedLen\) throw/,
+    'block fetch never marks a stalled/truncated block complete'
   )
 })
 

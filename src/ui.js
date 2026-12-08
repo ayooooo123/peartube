@@ -6913,7 +6913,7 @@ function fileRow (label, e, withHealth, labelText, onPlayOverride) {
   return h('div', null, h('div', { class: 'row-item' },
     h('div', { class: 'grow' }, h('div', { class: 'label' }, label, withHealth ? healthTag(e) : null), h('div', { class: 'meta' }, [size(e.size), where(e), accessNote, from && 'from ' + from].filter(Boolean).join(' · '))),
     h('div', { class: 'acts' },
-      !playable(e) ? null : h('button', { class: 'btn primary', 'data-play': true, onclick: ev => (onPlayOverride ? onPlayOverride() : playOrCascade(e, null, ev.currentTarget)) }, 'Play'),
+      !playable(e) ? null : h('button', { class: 'btn primary', 'data-play': true, onpointerenter: () => prewarmEntry(e), onpointerdown: () => prewarmEntry(e), onclick: ev => (onPlayOverride ? onPlayOverride() : playOrCascade(e, null, ev.currentTarget)) }, 'Play'),
       !playable(e) ? null : h('button', { class: 'btn quiet', onclick: () => enqueueVideo({ kind: 'entry', entry: e, title: text ? (e.title || text) : (e.title || e.id), sub: text || '', id: e.id }) }, 'Queue'),
       entrySourcesTarget(e) ? h('button', { class: 'btn quiet', onclick: ev => openExternalSources(entrySourcesTarget(e), ev.currentTarget) }, 'Sources') : null,
       e.locked ? null : castButton(e),
@@ -8225,6 +8225,7 @@ function renderTitlePage (box, t) {
   const kindWord = t.kind === 'movie' ? 'Movie' : t.kind === 'show' ? 'Series' : 'Clip'
   const up = nextUp(t)
   const e = up.i.e
+  prewarmEntry(e)
   const from = sourceName(t.items[0].e.source)
   const accessNote = e.locked ? 'Subscriber pass needed' : (e.private ? 'Subscribers only' : '')
   const srcTarget = entrySourcesTarget(e, t)
@@ -8240,7 +8241,7 @@ function renderTitlePage (box, t) {
     h('div', { class: 'page-acts' },
       !playable(e)
         ? h('span', { class: 'tag warn' }, e.locked ? 'Subscriber pass needed' : 'No playable file')
-        : h('button', { class: 'btn primary', 'data-play': true, onclick: ev => (t.kind === 'show' ? startShowQueue(t, up.i, false) : playOrCascade(e, t, ev.currentTarget)) }, playIcon(),
+        : h('button', { class: 'btn primary', 'data-play': true, onpointerenter: () => prewarmEntry(e), onpointerdown: () => prewarmEntry(e), onclick: ev => (t.kind === 'show' ? startShowQueue(t, up.i, false) : playOrCascade(e, t, ev.currentTarget)) }, playIcon(),
           h('span', null, up.verb + (t.kind === 'show' ? ' ' + epWords(up.i) : ''))),
       t.kind === 'show' && t.items.filter(i => playable(i.e)).length > 1
         ? h('button', { class: 'btn', 'data-shuffle': true, onclick: () => startShowQueue(t, null, true) }, heroIcon('shuffle'), 'Shuffle')
@@ -11734,6 +11735,15 @@ function closePlayer (opts = {}) {
   if (refreshQueued) { refreshQueued = false; setTimeout(refresh, 50) }
 }
 
+function prewarmEntry (e) {
+  if (player || !e || !playable(e) || !e.streamUrl || e.externalToken) return
+  if (typeof Worker !== 'function') return
+  try {
+    const w = getWorker()
+    w.postMessage({ cmd: 'prewarm', streamUrl: resolveStreamUrl(e.streamUrl), wasmUrl: location.origin + '/web/peartube_web.wasm' + ASSET_VER })
+  } catch {}
+}
+
 function openPlayer (entry, at = 0) {
   const wasOpen = Boolean(player)
   const opener = wasOpen ? playerOpener : document.activeElement instanceof HTMLElement && document.activeElement !== document.body ? document.activeElement : null
@@ -11898,6 +11908,23 @@ function openPlayer (entry, at = 0) {
   const subCanvas = $('pSubCanvas')
   const subCtx = subCanvas.getContext('2d')
   const video = $('pVideo')
+  // Pre-open MediaSource in parallel with Worker open() so sourceopen has already fired by the
+  // time manifest arrives (saves ~25-40 ms of sequential MSE setup on every cold/warm start).
+  const PreMS = window.MediaSource || window.ManagedMediaSource
+  if (PreMS) {
+    try {
+      const preMs = new PreMS()
+      p.ms = preMs
+      p.msUrl = URL.createObjectURL(preMs)
+      p.preOpenedMs = true
+      video.pause()
+      video.playbackRate = 1
+      video.style.display = 'block'
+      canvas.style.display = 'none'
+      glCanvas.style.display = 'none'
+      video.src = p.msUrl
+    } catch {}
+  }
 
   function currentMediaTime () {
     if (!p.primed || p.paused || p.rebuffering) return p.freeBaseMedia
@@ -12284,8 +12311,12 @@ function openPlayer (entry, at = 0) {
     if (!p.useMse || p.mseReady || !p.sb || p.ms?.readyState !== 'open' || p.sb.buffered.length === 0) return
     const bStart = p.sb.buffered.start(0)
     const bEnd = p.sb.buffered.end(p.sb.buffered.length - 1)
-    // Wait until buffered segments actually reach the target timestamp inside a long GOP (or EOF)
-    const minMseLead = p.manifest?.rules?.minMsePrimeLeadSec ?? 0.04
+    // Wait until buffered segments actually reach the target timestamp inside a long GOP (or EOF).
+    // Initial open (t=0) starts at 0.04s for sub-100ms TTFF; far seeks on long streams prime 0.65s
+    // ahead so the next 4K UHD GOP arrives before playhead reaches bEnd (zero post-seek rebuffer flash).
+    const baseMseLead = p.manifest?.rules?.minMsePrimeLeadSec ?? 0.04
+    const isLongSeek = p.mseStartAt > 0.5 && (p.manifest?.duration || 0) >= 120
+    const minMseLead = isLongSeek ? Math.max(baseMseLead, 0.65) : baseMseLead
     if (bEnd >= p.mseStartAt + minMseLead || (p.eof && !p.sb.updating && p.mseQueue.length === 0)) {
       p.mseReady = true
       const snap = Math.max(bStart, Math.min(p.mseStartAt, bEnd > bStart + 0.02 ? bEnd - 0.02 : bStart))
@@ -12299,7 +12330,6 @@ function openPlayer (entry, at = 0) {
   function setupMse (startAt) {
     video.pause()
     video.playbackRate = 1
-    if (p.msUrl) { try { URL.revokeObjectURL(p.msUrl) } catch {} p.msUrl = '' }
     p.mseQueue.length = 0
     p.mseKeyframes = []
     p.sb = null
@@ -12307,17 +12337,20 @@ function openPlayer (entry, at = 0) {
     p.pendingClearAll = false
     p.mseStartAt = startAt
     const MS = window.MediaSource || window.ManagedMediaSource
-    if (!MS || !p.manifest?.mseType) { fallbackSw(startAt); return }
+    if (!MS || !p.manifest?.mseType) {
+      p.preOpenedMs = false
+      if (p.msUrl) { try { URL.revokeObjectURL(p.msUrl) } catch {} p.msUrl = ''; p.ms = null }
+      fallbackSw(startAt)
+      return
+    }
     const mime = p.manifest.mseType
-    if (!MS.isTypeSupported(mime)) { fallbackSw(startAt); return }
-    const ms = new MS()
-    p.ms = ms
-    p.msUrl = URL.createObjectURL(ms)
-    video.style.display = 'block'
-    canvas.style.display = 'none'
-    glCanvas.style.display = 'none'
-    video.src = p.msUrl
-    ms.addEventListener('sourceopen', () => {
+    if (!MS.isTypeSupported(mime)) {
+      p.preOpenedMs = false
+      if (p.msUrl) { try { URL.revokeObjectURL(p.msUrl) } catch {} p.msUrl = ''; p.ms = null }
+      fallbackSw(startAt)
+      return
+    }
+    const attachSb = (ms) => {
       if (player !== p || p.ms !== ms) return
       try {
         const sb = ms.addSourceBuffer(mime)
@@ -12338,7 +12371,24 @@ function openPlayer (entry, at = 0) {
       } catch {
         fallbackSw(currentMediaTime())
       }
-    }, { once: true })
+    }
+    if (p.preOpenedMs && p.ms && p.msUrl && (p.ms.readyState === 'open' || p.ms.readyState === 'closed')) {
+      p.preOpenedMs = false
+      const ms = p.ms
+      if (ms.readyState === 'open') attachSb(ms)
+      else ms.addEventListener('sourceopen', () => attachSb(ms), { once: true })
+      return
+    }
+    p.preOpenedMs = false
+    if (p.msUrl) { try { URL.revokeObjectURL(p.msUrl) } catch {} p.msUrl = '' }
+    const ms = new MS()
+    p.ms = ms
+    p.msUrl = URL.createObjectURL(ms)
+    video.style.display = 'block'
+    canvas.style.display = 'none'
+    glCanvas.style.display = 'none'
+    video.src = p.msUrl
+    ms.addEventListener('sourceopen', () => attachSb(ms), { once: true })
   }
 
   function safeMseEvictCut (now, keepBehind) {

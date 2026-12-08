@@ -22,6 +22,8 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.random.Random
 
 enum class RepeatMode {
@@ -828,6 +830,40 @@ internal object ExternalStreamRetryPolicy {
 }
 
 /**
+ * Serializes rapid state persistence onto a single in-flight writer coroutine while coalescing
+ * intermediate snapshots so concurrent AtomicFile writes never race on the same `.new` file.
+ */
+internal class CoalescingStateWriter<T : Any>(
+    private val scope: CoroutineScope,
+    private val write: (T) -> Unit,
+) {
+    private val pending = AtomicReference<T?>(null)
+    private val draining = AtomicBoolean(false)
+
+    fun submit(snapshot: T) {
+        pending.set(snapshot)
+        scheduleDrain()
+    }
+
+    private fun scheduleDrain() {
+        if (!draining.compareAndSet(false, true)) return
+        scope.launch(Dispatchers.IO) {
+            try {
+                while (true) {
+                    val next = pending.getAndSet(null) ?: break
+                    write(next)
+                }
+            } finally {
+                draining.set(false)
+                if (pending.get() != null) {
+                    scheduleDrain()
+                }
+            }
+        }
+    }
+}
+
+/**
  * Manages AAudio-only playback via NativePlayer.openWithOptions (no video Surface needed),
  * 250 ms polling, auto-advance, lookahead prefetching of the next 3 tracks, and AtomicFile
  * persistence in dataDir/music-state.json.
@@ -862,6 +898,8 @@ class MusicPlayerController(
     private var pendingRemoteState: AccountMusicState? = null
     private var persistCounter = 0
 
+    private val stateWriter = CoalescingStateWriter<MusicState>(scope, ::writeAtomicState)
+
     private fun loadPersisted(): MusicState = runCatching {
         val text = stateFile.openRead().bufferedReader().use { it.readText() }
         MusicQueue.fromJson(JSONObject(text))
@@ -869,16 +907,18 @@ class MusicPlayerController(
 
     private fun persist(snapshot: MusicState, notifyRemote: Boolean = true) {
         if (notifyRemote) onStatePersisted(snapshot)
-        scope.launch(Dispatchers.IO) {
-            var stream: FileOutputStream? = null
-            try {
-                dataDir.mkdirs()
-                stream = stateFile.startWrite()
-                stream.write(MusicQueue.toJson(snapshot).toString().toByteArray(Charsets.UTF_8))
-                stateFile.finishWrite(stream)
-            } catch (_: Exception) {
-                stream?.let(stateFile::failWrite)
-            }
+        stateWriter.submit(snapshot)
+    }
+
+    private fun writeAtomicState(snapshot: MusicState) {
+        var stream: FileOutputStream? = null
+        try {
+            dataDir.mkdirs()
+            stream = stateFile.startWrite()
+            stream.write(MusicQueue.toJson(snapshot).toString().toByteArray(Charsets.UTF_8))
+            stateFile.finishWrite(stream)
+        } catch (_: Exception) {
+            stream?.let(stateFile::failWrite)
         }
     }
 

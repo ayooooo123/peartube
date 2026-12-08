@@ -141,6 +141,7 @@ import com.peartube.app.imdbPosterUrl
 import com.peartube.app.isSearchLink
 import com.peartube.app.effectiveLoopbackApiUrl
 import com.peartube.app.plural
+import com.peartube.app.resolveDiscoverThumbCandidates
 import com.peartube.app.resolveLoopbackThumbUrl
 import com.peartube.app.sleeveHash
 import com.peartube.app.smartParseYouTubeCandidate
@@ -257,15 +258,29 @@ internal fun LoopbackThumbnail(
     audioOnly: Boolean,
     contentDescription: String?,
     modifier: Modifier = Modifier,
+    webpageUrl: String = "",
 ) {
-    val resolvedUrl = remember(apiUrl, path) {
-        resolveLoopbackThumbUrl(effectiveLoopbackApiUrl(apiUrl), path)
+    val candidates = remember(apiUrl, path, webpageUrl, source) {
+        resolveDiscoverThumbCandidates(
+            apiUrl = apiUrl,
+            rawThumb = path,
+            webpageUrl = webpageUrl,
+            source = source,
+            failClosed = ExternalDiscoveryApi.isFailClosed(),
+        )
     }
     val bitmap by produceState<ImageBitmap?>(
-        initialValue = resolvedUrl?.let { LoopbackThumbCache.get(it) ?: ExternalImageCache.get(it, 640, 640) },
-        key1 = resolvedUrl,
+        initialValue = candidates.firstNotNullOfOrNull {
+            LoopbackThumbCache.get(it) ?: ExternalImageCache.get(it, 640, 640)
+        },
+        key1 = candidates,
     ) {
-        value = if (resolvedUrl != null) fetchLoopbackBitmap(resolvedUrl) else null
+        var loaded: ImageBitmap? = null
+        for (candidate in candidates) {
+            loaded = fetchLoopbackBitmap(candidate)
+            if (loaded != null) break
+        }
+        value = loaded
     }
     val tint = sourceAccentColor(source)
     Box(

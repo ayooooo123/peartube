@@ -2604,6 +2604,36 @@ function applyClock (msg) {
   if (clockPlaying) armWatchdog()
 }
 
+function drainBackfilledSubtitles (count) {
+  if (!wasm || !ABI || closed) return
+  const seq = activeSeq
+  const useFast = Boolean(wasm.pt_step_fast && slotPtr)
+  const limit = Math.min(count, 64)
+  for (let i = 0; i < limit; i++) {
+    const code = useFast ? wasm.pt_step_fast(BigInt(streamLen), nowWall()) : wasm.pt_step()
+    if (code !== ABI.step.subText && code !== ABI.step.subBitmap) break
+    if (useFast) refreshSlotViews()
+    const ptr = useFast ? slotU32[0] : (wasm.pt_out_ptr() >>> 0)
+    const len = useFast ? slotU32[1] : (wasm.pt_out_len() >>> 0)
+    const pts = useFast ? slotF64[0] : wasm.pt_out_pts()
+    const dur = useFast ? slotF64[1] : wasm.pt_out_dur()
+    if (code === ABI.step.subText) {
+      const text = dec.decode(new Uint8Array(wasm.memory.buffer, ptr, len))
+      self.postMessage({ type: 'subText', seq, start: pts, end: dur, text })
+    } else {
+      const w = useFast ? slotU32[2] : (wasm.pt_out_w() >>> 0)
+      const h = useFast ? slotU32[3] : (wasm.pt_out_h() >>> 0)
+      const x = useFast ? slotI32[4] : (wasm.pt_out_x() | 0)
+      const y = useFast ? slotI32[5] : (wasm.pt_out_y() | 0)
+      const cw = useFast ? slotU32[6] : (wasm.pt_out_cw() >>> 0)
+      const ch = useFast ? slotU32[7] : (wasm.pt_out_ch() >>> 0)
+      const { ab, len: n } = copyPooledSlice([], ptr, len)
+      const exact = n === ab.byteLength ? ab : ab.slice(0, n)
+      self.postMessage({ type: 'subBitmap', seq, start: pts, end: dur, x, y, w, h, cw, ch, buf: exact }, [exact])
+    }
+  }
+}
+
 let cmdChain = Promise.resolve()
 self.onmessage = ev => {
   const msg = ev.data || {}
@@ -2655,6 +2685,26 @@ self.onmessage = ev => {
   if (msg.cmd === 'block') {
     if (!closed && msg.buf && msg.buf.byteLength > 0) storeBlockInRust(Number(msg.block) || 0, new Uint8Array(msg.buf))
     if (configured && !closed && !eof && !bufferedAhead()) schedulePump(0)
+    return
+  }
+  if (msg.cmd === 'setSub' && configured && !closed && wasm?.pt_set_sub_stream) {
+    if (msg.seq && msg.seq !== activeSeq) return
+    const subStream = typeof msg.subStream === 'number' ? (msg.subStream | 0) : -1
+    const curTime = Number.isFinite(msg.time) ? Math.max(0, Number(msg.time)) : workerMediaTime()
+    const rc = wasm.pt_set_sub_stream(subStream, curTime) | 0
+    if (rc === ABI?.step?.needsFull && wasmTier === 'lite') {
+      self.postMessage({ type: 'subNeedsFull', seq: activeSeq, subStream })
+      return
+    }
+    if (lastConfiguredKey) {
+      const parts = lastConfiguredKey.split(':')
+      if (parts.length === 4) {
+        parts[2] = String(subStream)
+        lastConfiguredKey = parts.join(':')
+      }
+    }
+    if (rc > 0) drainBackfilledSubtitles(rc)
+    self.postMessage({ type: 'subReady', seq: activeSeq, subStream, backfilled: Math.max(0, rc) })
     return
   }
   if ((msg.cmd === 'consumed' || msg.cmd === 'clock') && configured && !closed) {

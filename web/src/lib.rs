@@ -298,6 +298,7 @@ struct HttpRangeSource {
     pos: u64,
     clock: u64,
     streaming: Arc<AtomicBool>,
+    cache_only: bool,
     defer_tail: Option<Arc<DeferTailState>>,
     pages: Vec<CachePage>,
 }
@@ -310,9 +311,16 @@ impl HttpRangeSource {
             pos: 0,
             clock: 0,
             streaming,
+            cache_only: false,
             defer_tail: None,
             pages: Vec::with_capacity(MAX_PAGES),
         }
+    }
+
+    fn new_cache_only(streaming: Arc<AtomicBool>) -> Self {
+        let mut s = Self::new(streaming);
+        s.cache_only = true;
+        s
     }
 
     fn fetch_at(&mut self, pos: u64) -> io::Result<usize> {
@@ -366,6 +374,9 @@ impl HttpRangeSource {
             if cached_got > 0 {
                 filled += cached_got;
                 continue;
+            }
+            if self.cache_only {
+                break;
             }
             let got = ffi::read_at(cur_off, &mut page.data[filled..want]);
             if got < 0 {
@@ -3536,6 +3547,12 @@ impl WebSession {
                 is_mlp_family,
             });
         }
+        self.rebuild_sub_decoder();
+    }
+
+    fn rebuild_sub_decoder(&mut self) {
+        self.sub_dec = None;
+        self.sub_meta = None;
         if let Some(si) = self.sub_idx
             && let Some(s) = self.stream_info(si).cloned()
         {
@@ -3557,6 +3574,91 @@ impl WebSession {
             }
             self.sub_dec = open_decoder(&params);
             self.sub_meta = Some((s.time_base, s.params.codec_id.as_str().to_string()));
+        }
+    }
+
+    /// Scans cached RAM blocks (zero HTTP I/O) for subtitle packets in `[from_secs..to_secs]`
+    /// so enabling/switching subtitles mid-playback shows the current dialogue immediately
+    /// without interrupting video/audio decoding or MSE buffering.
+    fn backfill_subtitles_from_cache(&mut self, from_secs: f64, to_secs: f64) -> usize {
+        let Some(si) = self.sub_idx else { return 0 };
+        #[cfg(not(feature = "lite"))]
+        {
+            let _ = (si, from_secs, to_secs);
+            return 0;
+        }
+        #[cfg(feature = "lite")]
+        {
+            if !matches!(self.container.as_str(), "matroska" | "webm") {
+                return 0;
+            }
+            let (prev_read_off, prev_seek_off, prev_posted) =
+                controller::CACHE.with(|c| {
+                    let cache = c.borrow();
+                    (
+                        cache.last_read_offset,
+                        cache.last_seek_offset,
+                        cache.last_posted_block,
+                    )
+                });
+            let prev_streaming = self.streaming_io.swap(false, Ordering::Relaxed);
+            let src = HttpRangeSource::new_cache_only(Arc::clone(&self.streaming_io));
+            #[cfg(feature = "full")]
+            let codecs = &FULL_REGISTRY.codecs;
+            #[cfg(not(feature = "full"))]
+            let codecs = &CORE_REGISTRY.codecs;
+            let mut added = 0usize;
+            if let Ok(mut mkv) = oxideav_mkv::demux::open_typed(Box::new(src), codecs) {
+                mkv.set_seek_precision(oxideav_mkv::demux::SeekPrecision::Index);
+                let seek_stream = self.seek_idx.unwrap_or(si);
+                let seek_tb = self
+                    .stream_info(seek_stream)
+                    .map(|s| s.time_base)
+                    .filter(|tb| tb.is_valid())
+                    .unwrap_or_else(|| TimeBase::new(1, 1000));
+                let sub_tb = self
+                    .stream_info(si)
+                    .map(|s| s.time_base)
+                    .filter(|tb| tb.is_valid())
+                    .unwrap_or_else(|| TimeBase::new(1, 1000));
+                mkv.set_active_streams(&[si]);
+                let _ = mkv.seek_to(seek_stream, seek_tb.ticks_of(from_secs.max(0.0)));
+                let before_len = self.out_queue.len();
+                let mut seen = 0usize;
+                while seen < 256 {
+                    let Ok(pkt) = mkv.next_packet() else { break };
+                    seen += 1;
+                    if pkt.stream_index != si {
+                        continue;
+                    }
+                    let pts_secs = pkt
+                        .pts
+                        .or(pkt.dts)
+                        .map(|t| sub_tb.seconds_of(t))
+                        .unwrap_or(from_secs);
+                    if pts_secs > to_secs {
+                        break;
+                    }
+                    self.handle_sub_packet(pkt);
+                }
+                added = self.out_queue.len().saturating_sub(before_len);
+                // Move newly backfilled subtitles to the front so the worker can pop them immediately
+                // without waiting for video/audio items ahead of them.
+                if added > 0 && before_len > 0 {
+                    let mut backfilled = self.out_queue.split_off(before_len);
+                    while let Some(item) = backfilled.pop_back() {
+                        self.out_queue.push_front(item);
+                    }
+                }
+            }
+            self.streaming_io.store(prev_streaming, Ordering::Relaxed);
+            controller::CACHE.with(|c| {
+                let mut cache = c.borrow_mut();
+                cache.last_read_offset = prev_read_off;
+                cache.last_seek_offset = prev_seek_off;
+                cache.last_posted_block = prev_posted;
+            });
+            added
         }
     }
 

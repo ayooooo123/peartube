@@ -235,4 +235,14 @@ test('fast-seek cue preparation, hover prewarmSeek, sample-accurate nextAudioFra
     /p\.domAbort/,
     'UI scopes video element waiting/playing listeners to an AbortController aborted in closePlayer'
   )
+  assert.match(
+    WORKER_SRC,
+    /pt_set_sub_stream/,
+    'worker supports live zero-stall subtitle switching via pt_set_sub_stream'
+  )
+  assert.match(
+    page,
+    /cmd:\s*'setSub'/,
+    'UI subtitle selector applies track switches via live setSub command'
+  )
 })

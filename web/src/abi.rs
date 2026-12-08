@@ -676,6 +676,50 @@ pub extern "C" fn pt_configure(video_stream: i32, audio_stream: i32, sub_stream:
     })
 }
 
+/// Switches or disables the active subtitle track in-place without interrupting video/audio
+/// decoding or MSE playback. Returns the number of cache-backfilled subtitle items queued at the
+/// front of `out_queue` (`>= 0`), or `STEP_NEEDS_FULL` if `lite` WASM lacks the subtitle decoder.
+#[unsafe(no_mangle)]
+pub extern "C" fn pt_set_sub_stream(sub_stream: i32, cur_secs: f64) -> i32 {
+    STATE.with(|cell| {
+        let mut st = cell.borrow_mut();
+        let Some(sess) = st.session.as_mut() else {
+            return set_json_error(&mut st, "No open session");
+        };
+        let prev_sub = sess.sub_idx;
+        sess.sub_idx = (sub_stream >= 0).then_some(sub_stream as u32);
+        sess.rebuild_sub_decoder();
+        #[cfg(not(feature = "full"))]
+        {
+            let sub_missing = sess.sub_idx.is_some()
+                && sess.sub_dec.is_none()
+                && !sess
+                    .sub_meta
+                    .as_ref()
+                    .is_some_and(|(_, cid)| matches!(cid.as_str(), "ass" | "ssa"));
+            if sub_missing {
+                sess.sub_idx = prev_sub;
+                sess.rebuild_sub_decoder();
+                return set_needs_full_error(&mut st, "Selected subtitle track requires full codec engine");
+            }
+        }
+        let _ = prev_sub;
+        let active = sess.active_stream_indices();
+        sess.demuxer.set_active_streams(&active);
+        if let Some(standby) = sess.standby_demuxer.as_mut() {
+            standby.set_active_streams(&active);
+        }
+        // Drop any stale queued subtitle items from the previously active track.
+        sess.out_queue
+            .retain(|item| !matches!(item, OutItem::SubText { .. } | OutItem::SubBitmap { .. }));
+        if sess.sub_idx.is_some() && cur_secs.is_finite() && cur_secs >= 0.0 {
+            let added = sess.backfill_subtitles_from_cache((cur_secs - 2.0).max(0.0), cur_secs + 18.0);
+            return added.min(i32::MAX as usize) as i32;
+        }
+        0
+    })
+}
+
 /// Pre-parses deferred EOF MKV/WebM Cues from RAM once the Worker's async tail fetch lands,
 /// extracting `seek_cues` and parking an index-ready standby demuxer for sub-100ms seeks.
 #[unsafe(no_mangle)]

@@ -560,7 +560,8 @@ export const page = `<!doctype html>
   #playerModal .btn:hover:not(:disabled) { border-color: rgba(255,255,255,.22); background: rgba(255,255,255,.15); }
   #playerModal .btn.primary { background: var(--pearl); border-color: transparent; color: var(--pearl-ink); }
   #playerModal .btn.primary:hover:not(:disabled) { background: #fff; border-color: transparent; }
-  #playerModal select { background: rgba(23,26,34,.85); color: var(--p-text); border-color: rgba(255,255,255,.12); min-height: 36px; width: auto; backdrop-filter: blur(12px); }
+  #playerModal select { appearance: none; -webkit-appearance: none; background: rgba(23,26,34,.88) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12'%3E%3Cpath d='M3 4.5 6 7.5 9 4.5' fill='none' stroke='%23e5e7eb' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") no-repeat right 10px center; color: var(--p-text); border-color: rgba(255,255,255,.14); min-height: 34px; width: auto; max-width: 220px; padding: 0 28px 0 12px; font-size: 13.5px; font-weight: 600; text-overflow: ellipsis; cursor: pointer; }
+  #playerModal select:hover:not(:disabled) { background-color: rgba(34,39,52,.94); border-color: rgba(255,255,255,.24); }
   .p-top { position: absolute; z-index: 2; top: 0; left: 0; right: 0; display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 16px 22px 32px; background: linear-gradient(180deg,rgba(0,0,0,.82),transparent); transition: opacity .2s; }
   .p-head { min-width: 0; flex: 1; }
   .p-title { font-size: 18px; font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -593,8 +594,8 @@ export const page = `<!doctype html>
   #pSeek { width: 100%; accent-color: var(--brand); padding: 0; cursor: pointer; }
   /* Chapters: gaps cut the seek bar at chapter starts; Now card, filmstrip, and See all sheet sit above it. */
   .p-seek-wrap { position: relative; }
-  .p-seek-segs { position: absolute; inset: 0; pointer-events: none; }
-  .p-seek-segs span { position: absolute; top: 50%; width: 3px; height: 10px; margin: -5px 0 0 -1.5px; background: rgba(0,0,0,.88); border-radius: 1px; }
+  .p-seek-segs { position: absolute; inset: 0; pointer-events: none; overflow: hidden; }
+  .p-seek-segs span { position: absolute; top: 50%; width: 2px; height: 5px; margin: -2.5px 0 0 -1px; background: rgba(0,0,0,.62); border-radius: 1px; }
   .p-chapters { display: grid; grid-template-columns: minmax(220px, 300px) minmax(0, 1fr); gap: var(--s3); margin-bottom: var(--s3); color: var(--on-media); }
   .p-ch-now { display: grid; grid-template-columns: 112px minmax(0,1fr) auto; gap: var(--s2) var(--s3); align-items: center; padding: var(--s2); border-radius: var(--r-card); background: rgba(14,16,23,.78); border: 1px solid var(--on-media-line); }
   .p-ch-pill { display: inline-block; font-size: 11px; font-weight: 700; letter-spacing: .04em; padding: 2px 8px; border-radius: var(--r-pill); background: var(--pearl); color: var(--pearl-ink); }
@@ -744,12 +745,12 @@ export const page = `<!doctype html>
   @keyframes npPulse { 50% { opacity: .25; } }
   @media (prefers-reduced-motion: reduce) { .pill.busy::before { animation: none; } }
 .p-mini-controls, #pMiniRestore { display: none; }
-  #playerModal.mini { inset: auto 18px 18px auto; width: min(380px, calc(100vw - 24px)); height: 280px; border-radius: 16px;
-    border: 1px solid rgba(255,255,255,.18); box-shadow: 0 18px 65px rgba(0,0,0,.7); }
+  #playerModal.mini { inset: auto 18px 18px auto; width: min(380px, calc(100vw - 24px)); height: 248px; border-radius: 16px; background: #000; overflow: hidden;
+    border: 1px solid rgba(255,255,255,.12); box-shadow: 0 20px 64px rgba(0,0,0,.78); }
   #playerModal.mini .p-stage { flex: 1; }
-  #playerModal.mini .p-top { padding: 10px 12px 26px; }
-  #playerModal.mini .p-title { font-size: 14px; }
-  #playerModal.mini .p-file-info, #playerModal.mini #pRawLink, #playerModal.mini #pFsBtn, #playerModal.mini #pMiniBtn, #playerModal.mini .p-bar > .p-seek-wrap, #playerModal.mini .p-bar > .row, #playerModal.mini .p-chapters, #playerModal.mini .p-chapter-sheet { display: none; }
+  #playerModal.mini .p-top { padding: 10px 12px 24px; background: linear-gradient(180deg,rgba(0,0,0,.72),transparent); }
+  #playerModal.mini .p-title { font-size: 13.5px; }
+  #playerModal.mini .p-file-info, #playerModal.mini #pRawLink, #playerModal.mini #pFsBtn, #playerModal.mini #pMiniBtn, #playerModal.mini .p-bar > .p-seek-wrap, #playerModal.mini .p-bar > .row, #playerModal.mini .p-chapters, #playerModal.mini .p-chapter-sheet, #playerModal.mini .p-seek-segs { display: none; }
   #playerModal.mini #pMiniRestore, #playerModal.mini .p-mini-controls { display: flex; }
   #playerModal.mini .p-bar { padding: 24px 12px 10px; }
   #playerModal.mini .p-mini-controls { flex-direction: column; gap: 3px; }
@@ -1103,6 +1104,7 @@ export const page = `<!doctype html>
   .home-hero::after, .watch-hero::after, .tonight-card::after { content: ''; position: absolute; z-index: -1; inset: 0; pointer-events: none; background: linear-gradient(90deg, color-mix(in srgb, var(--bg) 82%, transparent), transparent 68%), linear-gradient(180deg, rgba(6,7,10,0) 0%, rgba(6,7,10,.02) 12%, rgba(6,7,10,.12) 28%, rgba(6,7,10,.38) 54%, rgba(6,7,10,.74) 80%, rgba(6,7,10,.96) 100%); }
   .hero-backdrop { position: absolute; z-index: -2; inset: 0; width: 100%; height: 100%; object-fit: cover; pointer-events: none; }
   .hero-logo { max-width: min(320px, 72%); max-height: 76px; width: auto; height: auto; object-fit: contain; object-position: left bottom; filter: drop-shadow(0 2px 10px rgba(0,0,0,.85)); display: block; }
+  .hero-logo.dark-ink { filter: brightness(0) invert(1) drop-shadow(0 2px 14px rgba(0,0,0,.72)); }
   .home-hero .eyebrow, .watch-hero .eyebrow, .tonight-card .eyebrow { font-size: 11px; font-weight: 700; letter-spacing: .13em; text-transform: uppercase; color: color-mix(in srgb, var(--pearl) 84%, transparent); }
   .home-hero .hero-title, .watch-hero .hero-title { margin: 0; font-size: clamp(30px, 4.2vw, 56px); font-weight: 800; line-height: .95; letter-spacing: -.03em; text-transform: uppercase; max-width: 15ch; text-wrap: balance; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
   .home-hero .hero-title.long, .watch-hero .hero-title.long { font-size: clamp(22px, 2.8vw, 36px); max-width: 24ch; }
@@ -3399,12 +3401,29 @@ function heroBackdropEl (imdb) {
   img.onerror = () => img.remove()
   return img
 }
+function checkDarkInkLogo (img) {
+  try {
+    const c = document.createElement('canvas')
+    c.width = 48; c.height = 24
+    const ctx = c.getContext('2d', { willReadFrequently: true })
+    if (!ctx) return
+    ctx.drawImage(img, 0, 0, 48, 24)
+    const d = ctx.getImageData(0, 0, 48, 24).data
+    let lumSum = 0; let count = 0
+    for (let i = 0; i < d.length; i += 4) {
+      if (d[i + 3] < 48) continue
+      lumSum += (0.2126 * d[i] + 0.7152 * d[i + 1] + 0.0722 * d[i + 2]) / 255
+      count++
+    }
+    if (count > 8 && (lumSum / count) < 0.24) img.classList.add('dark-ink')
+  } catch {}
+}
 function heroTitleEl (imdb, title, isLong) {
   const heading = h('h2', { class: 'hero-title' + (isLong ? ' long' : '') }, title)
   if (!imdb) return heading
   const wrap = h('div', { class: 'hero-title-wrap' }, heading)
   const logo = h('img', { class: 'hero-logo', alt: title, loading: 'eager', hidden: true, src: '/v1/logo/' + imdb + '?optional=1' })
-  logo.onload = () => { heading.hidden = true; logo.hidden = false }
+  logo.onload = () => { checkDarkInkLogo(logo); heading.hidden = true; logo.hidden = false }
   logo.onerror = () => logo.remove()
   wrap.appendChild(logo)
   return wrap
@@ -13075,6 +13094,12 @@ function openPlayer (entry, at = 0) {
       p.subCues.push({ kind: 'text', start: m.start, end: m.end, text: m.text })
     } else if (m.type === 'subBitmap') {
       p.subCues.push({ kind: 'bitmap', start: m.start, end: m.end, x: m.x, y: m.y, w: m.w, h: m.h, cw: m.cw, ch: m.ch, buf: m.buf })
+    } else if (m.type === 'subNeedsFull') {
+      if (player === p) {
+        seekTo(currentMediaTime(), { forceFull: true })
+      }
+    } else if (m.type === 'subReady') {
+      p.lastSubReadyAt = performance.now()
     } else if (m.type === 'readBlock') {
       p.lastReadBlock = m.block
       if (typeof m.endBlock === 'number') p.prefetchEndBlock = m.endBlock
@@ -13644,7 +13669,16 @@ $('pAudioSel').onchange = () => {
 $('pSubSel').onchange = () => {
   if (!player) return
   player.subStream = Number($('pSubSel').value)
-  seekTo(player.currentMediaTime ? player.currentMediaTime() : (player.freeBaseMedia || 0), { forceFull: true })
+  player.subCues.length = 0
+  $('pSubText').textContent = ''
+  const sc = $('pSubCanvas')
+  if (sc && sc.width > 0 && sc.height > 0) sc.getContext('2d')?.clearRect(0, 0, sc.width, sc.height)
+  const now = player.currentMediaTime ? player.currentMediaTime() : (player.freeBaseMedia || 0)
+  if (player.manifest && player.primed && player.worker) {
+    player.worker.postMessage({ cmd: 'setSub', seq: player.seq, subStream: player.subStream, time: now })
+    return
+  }
+  seekTo(now, { forceFull: true })
 }
 $('pMuteBtn').onclick = () => {
   const muted = $('pMuteBtn').dataset.muted === '1' ? '0' : '1'

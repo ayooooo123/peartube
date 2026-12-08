@@ -366,9 +366,23 @@ function createRealAudioPlayer({
       unlockShown = false
     }
   })
+  assert.ok(
+    helpersSrc.includes('function createAudioResampler'),
+    'src/ui.js must define stateful continuous createAudioResampler'
+  )
   vm.runInContext(
     `${helpersSrc}\np.audioResampler = createAudioResampler()\n${schedSrc}\n${seekSrc}`,
     ctx
+  )
+  assert.equal(
+    typeof ctx.rampAndSuspendAudio,
+    'function',
+    'src/ui.js must define rampAndSuspendAudio'
+  )
+  assert.equal(
+    typeof ctx.resumeAndRampAudio,
+    'function',
+    'src/ui.js must define resumeAndRampAudio'
   )
   return { harness, p, ctx, recycled, isUnlockShown: () => unlockShown }
 }

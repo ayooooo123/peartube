@@ -108,6 +108,10 @@ impl VideoSink for ObservingVideoSink {
         self.inner.platform_decoder()
     }
 
+    fn prefer_software_decoder(&mut self, prefer: bool) -> bool {
+        self.inner.prefer_software_decoder(prefer)
+    }
+
     fn poll_transition(&mut self, request: &VideoRequest) -> Poll<Result<VideoMode, VideoError>> {
         let seek_gen = request.seek_generation;
         self.telemetry.note_observed_seek_gen(seek_gen);

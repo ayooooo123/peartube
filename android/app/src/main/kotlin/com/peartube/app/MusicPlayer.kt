@@ -1634,14 +1634,10 @@ class MusicPlayerController(
                         onPlaybackActiveChanged(false)
                         return@launch
                     }
-                    // Only bridge HTTPS audio streams that need a custom User-Agent (e.g. YouTube audio/mp4).
-                    // Plain HTTPS audio opens directly in NativePlayer via oxideav-http/tls.
-                    if (rawUrl.startsWith("https://", ignoreCase = true) && activeTrack.streamUserAgent.isNotBlank()) {
-                        withContext(Dispatchers.IO) {
-                            LocalStreamProxy.register(rawUrl, activeTrack.streamUserAgent)
-                        }
-                    } else {
-                        rawUrl
+                    // Route all HTTPS audio streams through LocalStreamProxy so Android's system TLS
+                    // stack handles TLS (with optional custom User-Agent) instead of Rust TLS.
+                    withContext(Dispatchers.IO) {
+                        LocalStreamProxy.resolvePlayerUrl(rawUrl, activeTrack.streamUserAgent)
                     }
                 }
             }

@@ -17,6 +17,7 @@ export function createMseBridge({ video, onPrimed, onFallback, onEvictCut, onReb
   let startAt = 0
   let pendingClearAll = false
   let pendingEvictTo = 0
+  let pendingEvictRemove = false
   let rustMaxEvictCap = 0
   let minPrimeLead = 0.04
   let quotaRetries = 0
@@ -67,6 +68,7 @@ export function createMseBridge({ video, onPrimed, onFallback, onEvictCut, onReb
     }
     try {
       sb.remove(0, cut)
+      pendingEvictRemove = true
       return true
     } catch (err) {
       void err
@@ -105,7 +107,9 @@ export function createMseBridge({ video, onPrimed, onFallback, onEvictCut, onReb
   }
 
   function drain() {
-    if (!sb || ms?.readyState !== 'open' || sb.updating || pendingClearAll) return
+    if (!sb || ms?.readyState !== 'open' || sb.updating || pendingClearAll || pendingEvictRemove || retryTimer) {
+      return
+    }
     if (pendingEvictTo > 0) {
       const cut = pendingEvictTo
       pendingEvictTo = 0
@@ -156,6 +160,7 @@ export function createMseBridge({ video, onPrimed, onFallback, onEvictCut, onReb
     ready = false
     pendingClearAll = false
     pendingEvictTo = 0
+    pendingEvictRemove = false
     const MS = window.MediaSource || window.ManagedMediaSource
     if (!MS || !opts.mime || !MS.isTypeSupported(opts.mime)) {
       onFallback?.(startAt)
@@ -177,6 +182,10 @@ export function createMseBridge({ video, onPrimed, onFallback, onEvictCut, onReb
           nextSb.addEventListener('updateend', () => {
             if (gen !== myGen || sb !== nextSb || ms?.readyState !== 'open') return
             if (pendingClearAll) pendingClearAll = false
+            if (pendingEvictRemove) {
+              pendingEvictRemove = false
+              clearRetryTimer()
+            }
             finalizePrime(false)
             onRebufferCheck?.()
             drain()
@@ -205,6 +214,7 @@ export function createMseBridge({ video, onPrimed, onFallback, onEvictCut, onReb
           ready = false
           startAt = opts.startAt || 0
           pendingEvictTo = 0
+          pendingEvictRemove = false
           if (sb.updating) sb.abort()
           if (sb.buffered.length > 0) {
             const end = Math.max(opts.duration || 0, sb.buffered.end(sb.buffered.length - 1) + 10)
@@ -300,6 +310,7 @@ export function createMseBridge({ video, onPrimed, onFallback, onEvictCut, onReb
       ready = false
       pendingClearAll = false
       pendingEvictTo = 0
+      pendingEvictRemove = false
       video.pause()
       video.removeAttribute('src')
       video.load()

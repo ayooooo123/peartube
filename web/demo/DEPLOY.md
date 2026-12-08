@@ -88,8 +88,11 @@ Create `dist-wasm-demo/functions/assets/[[path]].js`:
 
 function parseAcceptEncoding(header) {
   const explicit = new Map()
+  // Absent header (null/undefined) means no client preference (RFC 9110 §12.5.3: any encoding allowed).
+  // Explicitly empty header ("") means no content-coding is acceptable except identity.
+  if (header === null || header === undefined) return { explicit, wildcardQ: 1 }
   let wildcardQ = null
-  if (!header) return { explicit, wildcardQ: 1 }
+  if (String(header).trim() === '') return { explicit, wildcardQ: null }
 
   for (const rawItem of String(header).split(',')) {
     const item = rawItem.trim()
@@ -109,14 +112,18 @@ function parseAcceptEncoding(header) {
     }
     if (badQ) continue
     if (token === '*') {
-      wildcardQ = wildcardQ === null ? q : Math.max(wildcardQ, q)
+      if (wildcardQ === 0 || q === 0) wildcardQ = 0
+      else wildcardQ = wildcardQ === null ? q : Math.max(wildcardQ, q)
       continue
     }
     const canonical = token === 'x-gzip' ? 'gzip' : token
     const prev = explicit.get(canonical)
-    if (prev === undefined || (token !== 'x-gzip' && prev !== q)) {
+    // Order-independent duplicate/alias resolution: any explicit q=0 excludes the encoding; else max q.
+    if (prev === undefined) {
       explicit.set(canonical, q)
-    } else if (token === 'x-gzip') {
+    } else if (prev === 0 || q === 0) {
+      explicit.set(canonical, 0)
+    } else {
       explicit.set(canonical, Math.max(prev, q))
     }
   }
@@ -154,9 +161,11 @@ export async function onRequest(context) {
     return env.ASSETS.fetch(request)
   }
 
-  // Prefer Cloudflare's original clientAcceptEncoding over the edge-normalized header.
+  // Prefer Cloudflare's original clientAcceptEncoding over the edge-normalized header; preserve null vs "".
   const acceptHeader =
-    request.cf?.clientAcceptEncoding ?? request.headers.get('Accept-Encoding') ?? ''
+    request.cf?.clientAcceptEncoding !== undefined
+      ? request.cf.clientAcceptEncoding
+      : request.headers.get('Accept-Encoding')
   const ranked = rankEncodings(acceptHeader)
   if (ranked.length === 0) {
     return new Response('Not Acceptable', {
@@ -197,16 +206,17 @@ export async function onRequest(context) {
       headers.set('Content-Encoding', enc)
     }
 
+    // Build GET and HEAD from the same known-length representation headers.
+    if (rawLen > 0) headers.set('Content-Length', String(rawLen))
+
     if (isHead) {
       assetRes.body?.cancel?.()
-      if (rawLen > 0) headers.set('Content-Length', String(rawLen))
       return new Response(null, { status: 200, headers, encodeBody: 'manual' })
     }
 
     if (enc !== 'identity' && rawLen > 0 && typeof FixedLengthStream === 'function' && assetRes.body) {
       const fixed = new FixedLengthStream(rawLen)
       assetRes.body.pipeTo(fixed.writable).catch(() => {})
-      headers.set('Content-Length', String(rawLen))
       return new Response(fixed.readable, { status: 200, headers, encodeBody: 'manual' })
     }
 
@@ -224,6 +234,8 @@ export async function onRequest(context) {
 }
 ```
 
+> **Note on Cloudflare `workerd` #6830 (`HEAD` + `encodeBody: 'manual'`):** Cloudflare's `workerd` runtime has a known edge-case (`cloudflare/workerd#6830`) around `Content-Length` preservation on bodyless `HEAD` responses with `encodeBody: 'manual'`. Always verify **both** `GET` (`curl -sSD -`) and `HEAD` (`curl -sSI`) headers in Step 5.1 below after deploying.
+
 ---
 
 ## Step 4: Deploy to Cloudflare Pages (Manual Owner Step)
@@ -236,7 +248,14 @@ export async function onRequest(context) {
    npx wrangler pages deploy . --project-name peartube-wasm-demo
    ```
 2. **Cloudflare Pages Git Integration:** Connect a dedicated deploy branch containing the assembled output + `functions/` at the configured Pages build output / Functions root.
-3. **Direct Upload alternative:** If you must use Dashboard Direct Upload without Wrangler/Git, bundle the handler above as a standalone `_worker.js` (Advanced Mode) at the root of `dist-wasm-demo/` instead of `functions/assets/[[path]].js`.
+3. **Direct Upload alternative (`_worker.js` Advanced Mode):** If you must use Dashboard Direct Upload without Wrangler/Git, place the handler above in `dist-wasm-demo/_worker.js` instead of `functions/assets/[[path]].js` and export a standard Module Worker entry point wrapping `onRequest`:
+   ```js
+   export default {
+     fetch(request, env, ctx) {
+       return onRequest({ request, env, waitUntil: ctx.waitUntil.bind(ctx) })
+     }
+   }
+   ```
 
 ---
 
@@ -244,37 +263,40 @@ export async function onRequest(context) {
 
 Replace `https://peartube-wasm-demo.pages.dev` with your live Pages URL and run every check below before sharing on X / Show HN:
 
-### 5.1 Verify Exact Precompressed Brotli-11 Bytes, SHA-256 & Negotiation Rules
+### 5.1 Verify Exact Precompressed Brotli-11 Bytes, SHA-256, `GET`/`HEAD` Parity & Negotiation Rules
 
 ```sh
 BASE="https://peartube-wasm-demo.pages.dev"
 
-# 1. HEAD + GET headers for lite WASM over Brotli
-#    Expected: HTTP/2 200, content-encoding: br, content-type: application/wasm, content-length: 908829
+# 1. GET headers + exact compressed-wire SHA-256 AND decompressed WASM SHA-256 (lite)
+#    Expected headers: HTTP/2 200, content-encoding: br, content-type: application/wasm, content-length: 908829
+curl -sSD - -o /tmp/lite.wasm.br -H 'Accept-Encoding: br' "$BASE/assets/peartube_web_lite.wasm" \
+  | grep -iE '^(http/|content-type|content-encoding|content-length|cache-control|vary)'
+sha256sum /tmp/lite.wasm.br web/assets/peartube_web_lite.wasm.br
+brotli -dc /tmp/lite.wasm.br | sha256sum && sha256sum web/assets/peartube_web_lite.wasm
+
+# 2. HEAD parity check (verify status, matching representation headers, and 0-byte body)
 curl -sSI -H 'Accept-Encoding: br' "$BASE/assets/peartube_web_lite.wasm" \
   | grep -iE '^(http/|content-type|content-encoding|content-length|cache-control|vary)'
+curl -sS --head -H 'Accept-Encoding: br' "$BASE/assets/peartube_web_lite.wasm" -o /dev/null -w 'head_body_bytes=%{size_download}\n'
 
-# 2. Exact compressed-wire SHA-256 AND decompressed WASM SHA-256 (lite)
-curl -sS -H 'Accept-Encoding: br' "$BASE/assets/peartube_web_lite.wasm" | sha256sum
-sha256sum web/assets/peartube_web_lite.wasm.br
-
-curl -sS -H 'Accept-Encoding: br' "$BASE/assets/peartube_web_lite.wasm" | brotli -d | sha256sum
-sha256sum web/assets/peartube_web_lite.wasm
-
-# 3. Exact compressed-wire SHA-256 AND decompressed WASM SHA-256 (full)
-curl -sS -H 'Accept-Encoding: br' "$BASE/assets/peartube_web.wasm" | sha256sum
-sha256sum web/assets/peartube_web.wasm.br
-
-curl -sS -H 'Accept-Encoding: br' "$BASE/assets/peartube_web.wasm" | brotli -d | sha256sum
-sha256sum web/assets/peartube_web.wasm
+# 3. GET exact compressed-wire SHA-256 AND decompressed WASM SHA-256 (full)
+curl -sS -H 'Accept-Encoding: br' "$BASE/assets/peartube_web.wasm" -o /tmp/full.wasm.br
+sha256sum /tmp/full.wasm.br web/assets/peartube_web.wasm.br
+brotli -dc /tmp/full.wasm.br | sha256sum && sha256sum web/assets/peartube_web.wasm
 
 # 4. RFC 9110 q=0 rejection check: br;q=0, gzip -> MUST return content-encoding: gzip (1105580 B), NOT br
-curl -sSI -H 'Accept-Encoding: br;q=0, gzip;q=1' "$BASE/assets/peartube_web_lite.wasm" \
+curl -sSD - -o /dev/null -H 'Accept-Encoding: br;q=0, gzip;q=1' "$BASE/assets/peartube_web_lite.wasm" \
   | grep -iE '^(http/|content-type|content-encoding|content-length|vary)'
 
-# 5. Versioned ?v= URL -> MUST include immutable; unversioned -> MUST NOT include immutable
-curl -sSI -H 'Accept-Encoding: br' "$BASE/assets/peartube_web_lite.wasm?v=test" \
+# 5. Explicitly empty Accept-Encoding -> MUST return uncompressed identity (no content-encoding: br/gzip)
+curl -sSD - -o /dev/null -H 'Accept-Encoding;' -H 'Accept-Encoding: ' "$BASE/assets/peartube_web_lite.wasm" \
+  | grep -iE '^(http/|content-type|content-encoding|content-length|vary)'
+
+# 6. Versioned ?v= URL -> MUST include immutable; unversioned -> MUST NOT include immutable
+curl -sSD - -o /dev/null -H 'Accept-Encoding: br' "$BASE/assets/peartube_web_lite.wasm?v=test" \
   | grep -iE '^cache-control'
+rm -f /tmp/lite.wasm.br /tmp/full.wasm.br
 ```
 
 ### 5.2 Browser DevTools & Functional Checks

@@ -70,6 +70,12 @@ export function resolveVideoPath(s, renderer) {
   return 'WASM SIMD SW + 2D'
 }
 
+export function parseVideoCrop(m) {
+  return m.full
+    ? null
+    : { x: m.left, y: m.top, w: m.right - m.left, h: m.bottom - m.top, cw: m.w, ch: m.h }
+}
+
 export function buildMseSetupOpts({ s, startAt, getNow }) {
   return {
     startAt,

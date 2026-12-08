@@ -13,6 +13,7 @@ import {
   buildTrackCommand,
   createVideoQueue,
   newSessionState,
+  parseVideoCrop,
   releaseStaleTransferables,
   resolveVideoPath
 } from './video-queue.js'
@@ -202,41 +203,45 @@ export function createDemoPlayer(opts) {
   }
 
   function tick() {
-    if (!s) return
-    s.raf = requestAnimationFrame(tick)
-    if (!s.primed) tryPrime()
+    const cur = s
+    if (!cur) return
+    cur.raf = requestAnimationFrame(tick)
+    if (!cur.primed) tryPrime()
+    if (s !== cur) return
     let now = currentMediaTime()
     const pf = performance.now()
-    if (s.eof && s.primed && !s.paused) {
+    if (cur.eof && cur.primed && !cur.paused) {
       const drained = !audio.hasActiveNodes() && videoQueue.size() === 0
-      if (s.duration > 0 ? now >= s.duration - 0.25 : drained) {
-        now = s.duration > 0 ? s.duration : now
-        s.paused = true
-        s.ended = true
-        s.freeBaseMedia = now
+      if (cur.duration > 0 ? now >= cur.duration - 0.25 : drained) {
+        now = cur.duration > 0 ? cur.duration : now
+        cur.paused = true
+        cur.ended = true
+        cur.freeBaseMedia = now
         audio.suspend()
-        if (s.useMse) video.pause()
+        if (cur.useMse) video.pause()
         syncWorkerClock(now, false)
         emitState()
       }
     }
-    if (s.rebuffering && pf - s.lastRebufCheck >= 100) {
-      s.lastRebufCheck = pf
-      syncWorkerClock(s.freeBaseMedia, !s.paused)
+    if (cur.rebuffering && pf - cur.lastRebufCheck >= 100) {
+      cur.lastRebufCheck = pf
+      syncWorkerClock(cur.freeBaseMedia, !cur.paused)
     }
-    if (s.primed && s.useMse && mse.isReady() && !s.paused && !s.rebuffering) {
+    if (cur.primed && cur.useMse && mse.isReady() && !cur.paused && !cur.rebuffering) {
       const vt = video.currentTime
-      if (vt > s.lastMseTime) {
-        s.consumedVideoSec += Math.min(1.0, vt - s.lastMseTime)
-        s.lastMseTime = vt
-        s.lastMseAdvanceWall = pf
+      if (vt > cur.lastMseTime) {
+        cur.consumedVideoSec += Math.min(1.0, vt - cur.lastMseTime)
+        cur.lastMseTime = vt
+        cur.lastMseAdvanceWall = pf
       }
-    } else if (s.primed && !s.useMse && videoQueue.size() > 0 && !s.paused) {
-      s.consumedVideoSec += videoQueue.step(now, s.videoCrop, s.manifest?.videoColor)
+    } else if (cur.primed && !cur.useMse && videoQueue.size() > 0 && !cur.paused) {
+      const stepSec = videoQueue.step(now, cur.videoCrop, cur.manifest?.videoColor)
+      if (s !== cur) return
+      cur.consumedVideoSec += stepSec
     }
     subs.render(now)
-    if (pf - s.lastUiEmit >= 200) {
-      s.lastUiEmit = pf
+    if (pf - cur.lastUiEmit >= 200) {
+      cur.lastUiEmit = pf
       emitState()
     }
   }
@@ -290,12 +295,13 @@ export function createDemoPlayer(opts) {
       telemetry.setVideoPath(videoPath())
       seek(currentMediaTime(), { forceFull: true })
     } else if (m.type === 'videoFrame') {
-      if (m.hwFrame && !s.usingWebCodecs) {
-        s.usingWebCodecs = true
+      const cur = s
+      if (m.hwFrame && !cur.usingWebCodecs) {
+        cur.usingWebCodecs = true
         telemetry.setVideoPath(videoPath())
       }
-      videoQueue.push(m, s.videoCrop, s.manifest?.videoColor)
-      tryPrime()
+      videoQueue.push(m, cur.videoCrop, cur.manifest?.videoColor)
+      if (s === cur) tryPrime()
     } else if (m.type === 'audioChunk' && m.samples > 0) {
       if (!s.primed) {
         audio.queuePending(m)
@@ -307,11 +313,8 @@ export function createDemoPlayer(opts) {
       }
     } else if (m.type === 'subText') subs.pushText(m.start, m.end, m.text)
     else if (m.type === 'subBitmap') subs.pushBitmap(m)
-    else if (m.type === 'videoCrop') {
-      s.videoCrop = m.full
-        ? null
-        : { x: m.left, y: m.top, w: m.right - m.left, h: m.bottom - m.top, cw: m.w, ch: m.h }
-    } else if (m.type === 'flushed' && s.primed) {
+    else if (m.type === 'videoCrop') s.videoCrop = parseVideoCrop(m)
+    else if (m.type === 'flushed' && s.primed) {
       s.status = ''
       emitState()
     } else if (m.type === 'eof') {
@@ -348,9 +351,8 @@ export function createDemoPlayer(opts) {
       return
     }
     if (m.type === 'error') {
-      s.status = ''
+      close()
       callbacks?.onError?.(m.error || 'Playback error')
-      emitState()
       return
     }
     handleMediaEvent(m)
@@ -381,6 +383,7 @@ export function createDemoPlayer(opts) {
     videoQueue.clear()
     audio.reset(0)
     post({ cmd: 'close' })
+    post({ cmd: 'clearLocalFile' })
     mse.teardown()
     renderer.hide()
     subs.clear()
@@ -389,8 +392,9 @@ export function createDemoPlayer(opts) {
     emitState()
   }
 
-  function startSession(sourceKind, sourceName, openMsg) {
+  function startSession(sourceKind, sourceName, openMsg, beforeOpen) {
     close()
+    beforeOpen?.()
     audio.init(48000)
     const seq = ++seqCounter
     telemetry.startOpen(sourceKind, sourceName)
@@ -451,15 +455,23 @@ export function createDemoPlayer(opts) {
     postTrackCmd('seek', clamped)
   }
 
+  function switchTrack(field, idx) {
+    if (!s) return
+    s[field] = Number(idx)
+    telemetry.updateTracks(s, videoPath())
+    seek(currentMediaTime(), { forceFull: true })
+  }
+
   return {
     openFile(file) {
       if (!file) return
       const virtualUrl = `https://local.peartube.demo/${seqCounter + 1}/${encodeURIComponent(file.name || 'media')}`
-      post({ cmd: 'setLocalFile', url: virtualUrl, file })
-      startSession('local', file.name || 'Local file', {
-        streamUrl: virtualUrl,
-        ext: fileExt(file.name)
-      })
+      startSession(
+        'local',
+        file.name || 'Local file',
+        { streamUrl: virtualUrl, ext: fileExt(file.name) },
+        () => post({ cmd: 'setLocalFile', url: virtualUrl, file })
+      )
     },
     openUrl(rawUrl, label) {
       const baseHref = typeof document !== 'undefined' ? document.baseURI : undefined
@@ -468,11 +480,12 @@ export function createDemoPlayer(opts) {
         callbacks?.onError?.(checked.error)
         return false
       }
-      post({ cmd: 'clearLocalFile' })
-      startSession('http', label || checked.href, {
-        streamUrl: checked.href,
-        ext: fileExt(checked.href)
-      })
+      startSession(
+        'http',
+        label || checked.href,
+        { streamUrl: checked.href, ext: fileExt(checked.href) },
+        () => post({ cmd: 'clearLocalFile' })
+      )
       return true
     },
     togglePlay() {
@@ -500,18 +513,8 @@ export function createDemoPlayer(opts) {
     },
     seek,
     nudge: (d) => s && seek(currentMediaTime() + d),
-    setAudioTrack(idx) {
-      if (!s) return
-      s.audioStream = Number(idx)
-      telemetry.updateTracks(s, videoPath())
-      seek(currentMediaTime(), { forceFull: true })
-    },
-    setSubTrack(idx) {
-      if (!s) return
-      s.subStream = Number(idx)
-      telemetry.updateTracks(s, videoPath())
-      seek(currentMediaTime(), { forceFull: true })
-    },
+    setAudioTrack: (idx) => switchTrack('audioStream', idx),
+    setSubTrack: (idx) => switchTrack('subStream', idx),
     setVolume: (v) => audio.setVolume(v),
     setMuted: (m) => audio.setMuted(m),
     unlockAudio: () => audio.unlock(),

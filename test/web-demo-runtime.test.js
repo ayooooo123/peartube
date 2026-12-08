@@ -292,6 +292,54 @@ test('createMseBridge keeps single head buffer, bounds QuotaExceededError retrie
     assert.equal(appendCount, 7, 'initial attempt + 6 bounded retries before fallback')
     assert.equal(timers.size, 0, 'no leaked retry timers after fallback')
     mse.teardown()
+
+    // Burst during transient QuotaExceededError must NOT bypass armed retry timer or burn budget
+    let transientFail = true
+    let burstAppends = 0
+    let burstFallbacks = 0
+    const appendedBytes = []
+    let burstUpdateEnd = null
+    mockSb.addEventListener = (ev, fn) => {
+      if (ev === 'updateend') burstUpdateEnd = fn
+    }
+    mockSb.appendBuffer = (buf) => {
+      burstAppends++
+      if (transientFail) {
+        const err = new Error('Transient quota')
+        err.name = 'QuotaExceededError'
+        throw err
+      }
+      appendedBytes.push(buf.byteLength)
+    }
+    const mseBurst = createMseBridge({
+      video,
+      onFallback: () => {
+        burstFallbacks++
+      }
+    })
+    mseBurst.setup({
+      startAt: 0,
+      mime: 'video/mp4; codecs="avc1.4d401f"',
+      duration: 60,
+      isPrimed: () => true,
+      getNow: () => 10
+    })
+    sourceOpenCb()
+    // Enqueue 5 segments in a burst while retry timer is armed
+    for (const sz of [10, 20, 30, 40, 50]) mseBurst.enqueue(new ArrayBuffer(sz), 0)
+    assert.equal(burstAppends, 1, 'burst enqueues did not bypass armed retry timer')
+    assert.equal(burstFallbacks, 0, 'retry budget preserved during burst')
+    assert.equal(timers.size, 1, 'single retry timer armed')
+
+    // Transient quota clears -> retry timer fires and drains all 5 queued segments cleanly
+    transientFail = false
+    const [tid, tfn] = timers.entries().next().value
+    timers.delete(tid)
+    tfn()
+    while (appendedBytes.length < 5) burstUpdateEnd()
+    assert.deepEqual(appendedBytes, [10, 20, 30, 40, 50])
+    assert.equal(burstFallbacks, 0)
+    mseBurst.teardown()
   } finally {
     globalThis.window = prevWindow
     globalThis.URL = prevUrl
@@ -528,6 +576,20 @@ test('createDemoPlayer closes stale VideoFrames, enforces one-way MSE->WebCodecs
     assert.equal(swSeek.useMse, false, 'one-way fallback never re-enters failed MSE')
     assert.equal(swSeek.allowWebCodecs, false, 'advances cleanly to SW decode')
 
+    // 5) Fatal worker error routes through close() + clearLocalFile before surfacing error
+    const beforeErrLen = workerSent.length
+    workerInst.onmessage({ data: { type: 'error', seq: swSeek.seq, error: 'Corrupt stream' } })
+    const afterErrCmds = workerSent.slice(beforeErrLen).map((m) => m.cmd)
+    assert.deepEqual(afterErrCmds.slice(0, 2), ['close', 'clearLocalFile'])
+    assert.equal(states.at(-1).open, false, 'fatal worker error closed session cleanly')
+
+    // 6) openFile hot-swap sends close + clearLocalFile BEFORE setLocalFile + open
+    player.openFile({ name: 'a.mkv', size: 10, slice: () => ({}) })
+    const mark = workerSent.length
+    player.openFile({ name: 'b.mkv', size: 10, slice: () => ({}) })
+    const swapCmds = workerSent.slice(mark).map((m) => m.cmd)
+    assert.deepEqual(swapCmds, ['close', 'clearLocalFile', 'setLocalFile', 'open'])
+
     player.dispose()
   } finally {
     globalThis.window = prevWindow
@@ -536,5 +598,147 @@ test('createDemoPlayer closes stale VideoFrames, enforces one-way MSE->WebCodecs
     globalThis.requestAnimationFrame = prevRaf
     globalThis.cancelAnimationFrame = prevCaf
     globalThis.URL = prevUrl
+  }
+})
+
+test('createDemoPlayer handles fatal draw fault inside tick() without null-session crash', () => {
+  const prevWindow = globalThis.window
+  const prevDoc = globalThis.document
+  const prevWorker = globalThis.Worker
+  const prevRaf = globalThis.requestAnimationFrame
+  const prevCaf = globalThis.cancelAnimationFrame
+  try {
+    let workerInst = null
+    const workerSent = []
+    let rafCb = null
+    class MockWorker {
+      constructor() {
+        workerInst = this
+      }
+      postMessage(msg) {
+        workerSent.push(msg)
+      }
+      terminate() {}
+    }
+    globalThis.window = {}
+    globalThis.document = {
+      baseURI: 'https://demo.peartube.app/demo/index.html',
+      visibilityState: 'visible'
+    }
+    globalThis.Worker = MockWorker
+    globalThis.requestAnimationFrame = (cb) => {
+      rafCb = cb
+      return 1
+    }
+    globalThis.cancelAnimationFrame = () => {}
+
+    let drawCalls = 0
+    const errors = []
+    const states = []
+    const video = {
+      style: { display: '' },
+      buffered: { length: 0 },
+      readyState: 0,
+      paused: true,
+      currentTime: 0,
+      playbackRate: 1,
+      pause: () => {},
+      play: () => Promise.resolve(),
+      removeAttribute: () => {},
+      load: () => {},
+      addEventListener: () => {}
+    }
+    const canvas2d = {
+      style: { display: '' },
+      width: 0,
+      height: 0,
+      getContext: () => ({
+        drawImage() {
+          drawCalls++
+          if (drawCalls >= 2) throw new Error('Simulated canvas draw fault in tick')
+        },
+        clearRect: () => {}
+      })
+    }
+    const blankCanvas = {
+      style: { display: '' },
+      width: 0,
+      height: 0,
+      addEventListener: () => {},
+      getContext: () => ({ clearRect: () => {} })
+    }
+
+    const player = createDemoPlayer({
+      video,
+      glCanvas: { ...blankCanvas, getContext: () => null },
+      canvas2d,
+      subCanvas: blankCanvas,
+      subText: { textContent: '' },
+      workerUrl: './local-worker.js',
+      wasmUrl: 'https://demo.peartube.app/assets/peartube_web.wasm',
+      callbacks: {
+        onState: (st) => states.push(st),
+        onError: (e) => errors.push(e)
+      }
+    })
+
+    player.openFile({ name: 'clip.mkv', size: 100, slice: () => ({}) })
+    workerInst.onmessage({
+      data: {
+        type: 'manifest',
+        seq: 1,
+        byteLength: 100,
+        webCodecsSupported: true,
+        manifest: {
+          tier: 'lite',
+          container: 'matroska',
+          duration: 10,
+          mseType: null,
+          webCodecs: { codec: 'avc1.4d401f', width: 16, height: 16 },
+          tracks: [{ stream: 0, kind: 'video', codec: 'h264', width: 16, height: 16 }],
+          defaultVideo: 0,
+          defaultAudio: -1
+        }
+      }
+    })
+
+    let closed = 0
+    // Initial push draws frame 0 (succeeds) and primes the session
+    workerInst.onmessage({
+      data: {
+        type: 'videoFrame',
+        seq: 1,
+        pts: 0.0,
+        w: 16,
+        h: 16,
+        hwFrame: {
+          displayWidth: 16,
+          displayHeight: 16,
+          close() {
+            closed++
+          }
+        }
+      }
+    })
+    assert.equal(states.at(-1).primed, true)
+
+    // Now invoke tick() -> videoQueue.step() draws frame 0 a second time -> throws -> closes s synchronously!
+    assert.doesNotThrow(() => rafCb(), 'tick() must return cleanly after fatal render close()')
+    assert.equal(closed, 1, 'VideoFrame was closed on draw fault inside tick()')
+    assert.equal(states.at(-1).open, false, 'session closed cleanly after tick draw fault')
+    assert.equal(errors.length, 1)
+    assert.match(errors[0], /Video render error/)
+    assert.ok(
+      workerSent.some((m) => m.cmd === 'releaseHwFrame' && m.seq === 1),
+      'worker decoder credit released after tick draw fault'
+    )
+
+    player.dispose()
+  } finally {
+    globalThis.window = prevWindow
+    globalThis.document = prevDoc
+    globalThis.Worker = prevWorker
+    globalThis.requestAnimationFrame = prevRaf
+    globalThis.cancelAnimationFrame = prevCaf
   }
 })

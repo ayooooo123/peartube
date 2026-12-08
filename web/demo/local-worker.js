@@ -8,6 +8,8 @@ let localUrl = ''
 let localFile = null
 let fileGen = 0
 let readerSync = null
+let trackedFullWasmUrl = ''
+let trackedLiteWasmUrl = ''
 const activeStreams = new Set()
 
 function makeAbortError() {
@@ -205,17 +207,34 @@ function getFileReaderSync() {
   return readerSync
 }
 
+function recordWasmUrls(rawUrl) {
+  if (!rawUrl || typeof rawUrl !== 'string') return
+  try {
+    const base = self.location?.href || undefined
+    const full = base ? new URL(rawUrl, base).href : new URL(rawUrl).href
+    trackedFullWasmUrl = full
+    const idx = full.indexOf('/peartube_web.wasm')
+    trackedLiteWasmUrl =
+      idx >= 0
+        ? full.slice(0, idx) + '/peartube_web_lite.wasm' + full.slice(idx + '/peartube_web.wasm'.length)
+        : ''
+  } catch (err) {
+    void err
+  }
+}
+
 function readWorkerWasmEncodedBytes() {
   let lite = 0
   let full = 0
+  if (!trackedLiteWasmUrl && !trackedFullWasmUrl) return { lite, full }
   const entries = self.performance?.getEntriesByType?.('resource') || []
   for (let i = entries.length - 1; i >= 0; i--) {
     const e = entries[i]
     const name = typeof e?.name === 'string' ? e.name : ''
     const size = Number(e?.encodedBodySize) || 0
     if (size <= 0) continue
-    if (!lite && name.includes('/peartube_web_lite.wasm')) lite = size
-    else if (!full && name.includes('/peartube_web.wasm')) full = size
+    if (!lite && trackedLiteWasmUrl && name === trackedLiteWasmUrl) lite = size
+    else if (!full && trackedFullWasmUrl && name === trackedFullWasmUrl) full = size
   }
   return { lite, full }
 }
@@ -229,7 +248,7 @@ self.fetch = async function localFileFetch(input, init) {
   if (!localFile || !localUrl || url !== localUrl) {
     return new Response(null, { status: 404 })
   }
-  const signal = init && 'signal' in init ? init.signal : input?.signal
+  const signal = init?.signal !== undefined ? init.signal : input?.signal
   if (signal?.aborted) {
     throw makeAbortError()
   }
@@ -424,6 +443,9 @@ self.onmessage = function localWorkerOnMessage(ev) {
     const sizes = readWorkerWasmEncodedBytes()
     self.postMessage({ type: 'wasmTiming', liteEncodedBytes: sizes.lite, fullEncodedBytes: sizes.full })
     return
+  }
+  if (msg && (msg.cmd === 'warmup' || msg.cmd === 'open') && msg.wasmUrl) {
+    recordWasmUrls(msg.wasmUrl)
   }
   if (typeof innerOnMessage === 'function') {
     return innerOnMessage.call(self, ev)

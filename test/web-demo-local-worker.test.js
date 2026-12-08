@@ -148,20 +148,28 @@ function bootShim({ innerWorker = false, nativeFetch, nativeXhr, resourceEntries
   return { selfObj: ctx, forwarded, posted, nativeFetchCalls, nativeXhrCalls }
 }
 
-test('local-worker handles URL/Request/Headers/Blob inputs, Range edge cases, and init.headers override', async () => {
+test('local-worker handles URL/Request/Headers/Blob inputs, Range edge cases, init.headers override, and exact WASM timing', async () => {
   const { selfObj, forwarded, posted, nativeFetchCalls } = bootShim({
     resourceEntries: [
-      { name: 'https://demo.test/assets/peartube_web_lite.wasm', encodedBodySize: 908829 }
+      { name: 'https://demo.test/assets/peartube_web_lite.wasm', encodedBodySize: 908829 },
+      { name: 'https://unrelated.example/cache/peartube_web_lite.wasm', encodedBodySize: 12345 },
+      { name: 'https://unrelated.example/cache/peartube_web.wasm', encodedBodySize: 54321 }
     ]
   })
   const payload = new Uint8Array([0, 1, 2, 3, 4, 5, 6, 7, 8, 9])
   const url = 'https://local.peartube.demo/1/clip.mkv'
   const blob = makeSlowBlob(payload)
 
+  selfObj.onmessage({
+    data: { cmd: 'warmup', wasmUrl: 'https://demo.test/assets/peartube_web.wasm' }
+  })
   selfObj.onmessage({ data: { cmd: 'setLocalFile', url, file: blob } })
   selfObj.onmessage({ data: { cmd: 'wasmTiming' } })
   selfObj.onmessage({ data: { cmd: 'open', streamUrl: url, seq: 1 } })
-  assert.deepEqual(forwarded, [{ cmd: 'open', streamUrl: url, seq: 1 }])
+  assert.deepEqual(forwarded, [
+    { cmd: 'warmup', wasmUrl: 'https://demo.test/assets/peartube_web.wasm' },
+    { cmd: 'open', streamUrl: url, seq: 1 }
+  ])
   assert.deepEqual(posted, [{ type: 'wasmTiming', liteEncodedBytes: 908829, fullEncodedBytes: 0 }])
 
   // URL object input matches active local virtual URL (never escapes to native fetch)
@@ -177,12 +185,16 @@ test('local-worker handles URL/Request/Headers/Blob inputs, Range edge cases, an
   assert.equal(rOverride.headers.get('Content-Length'), '10')
   assert.equal((await rOverride.arrayBuffer()).byteLength, 10)
 
-  // Request.signal is honored when init.signal is omitted
+  // Request.signal is honored when init.signal is omitted OR explicitly undefined
   const reqAbort = new AbortController()
   reqAbort.abort()
   const abortedReq = new Request(url, { signal: reqAbort.signal })
   await assert.rejects(
     () => selfObj.fetch(abortedReq),
+    (err) => err?.name === 'AbortError'
+  )
+  await assert.rejects(
+    () => selfObj.fetch(abortedReq, { signal: undefined }),
     (err) => err?.name === 'AbortError'
   )
 

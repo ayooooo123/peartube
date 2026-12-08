@@ -5381,7 +5381,7 @@ final class AppModel: ObservableObject {
         } else if !mnemonic.isEmpty {
             // Disaster recovery from 12/24-word phrase: open transiently with join semantics
             // (never persisting `mnemonic` to `settings.json`) to resolve the deterministic channel key,
-            // then reopen cleanly in `<trackersDir>/<channelKey>` with `masterSeed` only.
+            // then reopen cleanly in the canonical `node/` store with `masterSeed` only.
             await start(masterSeed: resolvedSeed, transientMnemonic: mnemonic)
             resolvedChannelKey = status.string("channel")
             if !resolvedChannelKey.isEmpty {
@@ -5389,10 +5389,6 @@ final class AppModel: ObservableObject {
                 settings.mnemonic = ""
                 try saveSettingsToDisk(settings)
                 await start(masterSeed: resolvedSeed)
-                if let linkedDir = storage?.trackers.appendingPathComponent("linked", isDirectory: true),
-                   FileManager.default.fileExists(atPath: linkedDir.path) {
-                    try? FileManager.default.removeItem(at: linkedDir)
-                }
             }
         } else {
             await start(masterSeed: resolvedSeed)

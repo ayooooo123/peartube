@@ -1,0 +1,23 @@
+id: js-no-void-err-catch
+language: javascript
+severity: error
+message: Catch block discards the error via `void <err>` with no handling.
+note: |
+  Log or handle the error explicitly instead of writing `catch (err) { void err }`.
+files:
+  - src/**/*.js
+  - bin/**/*.js
+  - worklet/**/*.js
+rule:
+  kind: catch_clause
+  all:
+    - has:
+        field: parameter
+        pattern: $E
+    - has:
+        field: body
+        kind: statement_block
+        has:
+          kind: expression_statement
+          has:
+            pattern: void $E

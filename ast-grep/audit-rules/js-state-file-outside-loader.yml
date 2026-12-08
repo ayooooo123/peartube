@@ -1,0 +1,32 @@
+id: js-state-file-outside-loader
+language: javascript
+severity: error
+message: Direct JSON.parse on a file read outside src/state-file.js bypasses fail-loud state loading and corrupt-file quarantine.
+note: |
+  Use readJsonState() from src/state-file.js so corrupt or unreadable state files fail loudly
+  and move bad files aside instead of loading defaults and overwriting user data.
+files:
+  - src/**/*.js
+  - bin/**/*.js
+  - worklet/**/*.js
+ignores:
+  - src/state-file.js
+  - src/ui.js
+rule:
+  any:
+    - pattern: JSON.parse(readFileSync($$$ARGS))
+    - pattern: JSON.parse($FS.readFileSync($$$ARGS))
+    - all:
+        - pattern: JSON.parse($RAW)
+        - inside:
+            kind: statement_block
+            stopBy: end
+            has:
+              stopBy: end
+              any:
+                - pattern: const $RAW = readFileSync($$$ARGS)
+                - pattern: let $RAW = readFileSync($$$ARGS)
+                - pattern: $RAW = readFileSync($$$ARGS)
+                - pattern: const $RAW = $FS.readFileSync($$$ARGS)
+                - pattern: let $RAW = $FS.readFileSync($$$ARGS)
+                - pattern: $RAW = $FS.readFileSync($$$ARGS)

@@ -1,0 +1,90 @@
+{
+  "schema_version": 1,
+  "gate": "G3",
+  "tool": "ast-grep",
+  "rules": [
+    "js-state-file-outside-loader",
+    "rs-state-file-outside-loader"
+  ],
+  "total": 41,
+  "files": {
+    "bin/relay.js": {
+      "js-state-file-outside-loader": 4
+    },
+    "desktop/src/api.rs": {
+      "rs-state-file-outside-loader": 2
+    },
+    "desktop/src/app.rs": {
+      "rs-state-file-outside-loader": 1
+    },
+    "desktop/src/liked_songs.rs": {
+      "rs-state-file-outside-loader": 1
+    },
+    "desktop/src/music.rs": {
+      "rs-state-file-outside-loader": 1
+    },
+    "desktop/src/receiver_state.rs": {
+      "rs-state-file-outside-loader": 1
+    },
+    "desktop/src/settings.rs": {
+      "rs-state-file-outside-loader": 1
+    },
+    "src/acquire.js": {
+      "js-state-file-outside-loader": 1
+    },
+    "src/cast.js": {
+      "js-state-file-outside-loader": 2
+    },
+    "src/discover-store.js": {
+      "js-state-file-outside-loader": 2
+    },
+    "src/external/store-sync.js": {
+      "js-state-file-outside-loader": 1
+    },
+    "src/magnet-index.js": {
+      "js-state-file-outside-loader": 1
+    },
+    "src/mirror.js": {
+      "js-state-file-outside-loader": 6
+    },
+    "src/node/blobs.js": {
+      "js-state-file-outside-loader": 2
+    },
+    "src/node/catalog-cache.js": {
+      "js-state-file-outside-loader": 2
+    },
+    "src/node/identity.js": {
+      "js-state-file-outside-loader": 1
+    },
+    "src/node/meta-tombstones.js": {
+      "js-state-file-outside-loader": 1
+    },
+    "src/node/migrate.js": {
+      "js-state-file-outside-loader": 1
+    },
+    "src/providers/rumble.js": {
+      "js-state-file-outside-loader": 1
+    },
+    "src/providers/soulseek.js": {
+      "js-state-file-outside-loader": 1
+    },
+    "src/providers/soundcloud.js": {
+      "js-state-file-outside-loader": 1
+    },
+    "src/providers/staging.js": {
+      "js-state-file-outside-loader": 1
+    },
+    "src/providers/youtube.js": {
+      "js-state-file-outside-loader": 1
+    },
+    "src/rebuild-view.js": {
+      "js-state-file-outside-loader": 2
+    },
+    "src/settings.js": {
+      "js-state-file-outside-loader": 2
+    },
+    "src/vault.js": {
+      "js-state-file-outside-loader": 1
+    }
+  }
+}

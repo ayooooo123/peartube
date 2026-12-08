@@ -1,0 +1,12 @@
+id: js-state-file-outside-loader
+valid:
+  - "const data = readJsonState(file, { onMissing: () => ({}) })"
+  - "const payload = JSON.parse(bodyText)"
+invalid:
+  - "const data = JSON.parse(readFileSync(file, 'utf8'))"
+  - "const data = JSON.parse(fs.readFileSync(file, 'utf8'))"
+  - |
+    function load(path) {
+      const raw = readFileSync(path, 'utf8')
+      return JSON.parse(raw)
+    }

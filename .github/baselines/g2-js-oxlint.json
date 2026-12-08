@@ -1,0 +1,92 @@
+{
+  "schema_version": 1,
+  "gate": "G2",
+  "tool": "oxlint",
+  "rules": [
+    "eslint(no-empty)"
+  ],
+  "total": 87,
+  "files": {
+    "bin/relay.js": {
+      "eslint(no-empty)": 3
+    },
+    "src/acquire.js": {
+      "eslint(no-empty)": 2
+    },
+    "src/art.js": {
+      "eslint(no-empty)": 2
+    },
+    "src/cast.js": {
+      "eslint(no-empty)": 6
+    },
+    "src/hiverelay.js": {
+      "eslint(no-empty)": 1
+    },
+    "src/identify.js": {
+      "eslint(no-empty)": 7
+    },
+    "src/mirror.js": {
+      "eslint(no-empty)": 7
+    },
+    "src/node/account-auth.js": {
+      "eslint(no-empty)": 2
+    },
+    "src/node/account.js": {
+      "eslint(no-empty)": 3
+    },
+    "src/node/blobs.js": {
+      "eslint(no-empty)": 3
+    },
+    "src/node/catalog-cache.js": {
+      "eslint(no-empty)": 3
+    },
+    "src/node/channel.js": {
+      "eslint(no-empty)": 4
+    },
+    "src/node/identity.js": {
+      "eslint(no-empty)": 7
+    },
+    "src/node/migrate.js": {
+      "eslint(no-empty)": 3
+    },
+    "src/node/pair-candidate-dialer.js": {
+      "eslint(no-empty)": 2
+    },
+    "src/node/pair-candidate-host.js": {
+      "eslint(no-empty)": 3
+    },
+    "src/node/pair-transport.js": {
+      "eslint(no-empty)": 1
+    },
+    "src/node/pairing.js": {
+      "eslint(no-empty)": 3
+    },
+    "src/node/storage.js": {
+      "eslint(no-empty)": 1
+    },
+    "src/private-overlay.js": {
+      "eslint(no-empty)": 7
+    },
+    "src/providers/rumble.js": {
+      "eslint(no-empty)": 2
+    },
+    "src/providers/soulseek.js": {
+      "eslint(no-empty)": 4
+    },
+    "src/providers/soundcloud.js": {
+      "eslint(no-empty)": 2
+    },
+    "src/providers/staging.js": {
+      "eslint(no-empty)": 1
+    },
+    "src/providers/youtube.js": {
+      "eslint(no-empty)": 4
+    },
+    "src/settings.js": {
+      "eslint(no-empty)": 1
+    },
+    "src/traffic.js": {
+      "eslint(no-empty)": 3
+    }
+  }
+}

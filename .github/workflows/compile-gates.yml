@@ -12,6 +12,7 @@ on:
 
 permissions:
   contents: read
+  pull-requests: read
 
 concurrency:
   group: compile-gates-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
@@ -71,11 +72,15 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-node@v4
         with:
           node-version: 22.x
           cache: npm
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: desktop
@@ -88,6 +93,23 @@ jobs:
       - run: sh worklet/bare-kit.sh darwin
       - run: sh desktop/bundle.sh --engine js
       - run: sh desktop/bundle.sh --receiver --engine js
+      - name: Run G3 desktop state-file loader unit tests
+        run: cargo test --manifest-path desktop/Cargo.toml --lib state_file
+      - name: Check G2 desktop clippy baseline (let_underscore_must_use, let_underscore_future)
+        if: hashFiles('scripts/ci/check_audit_baseline.py') != ''
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          python3 scripts/ci/check_audit_baseline.py \
+            --gate G2 --tool clippy \
+            --base "$BASE" \
+            --manifest-dir desktop \
+            --cmd "cargo clippy --lib --bins --no-deps --message-format=json -- -W clippy::let_underscore_must_use -W clippy::let_underscore_future" \
+            --rule clippy::let_underscore_must_use \
+            --rule clippy::let_underscore_future \
+            --exclude-prefix desktop/vendor/ \
+            --baseline .github/baselines/g2-desktop-clippy.json
 
   # Every Kotlin unit test of the phone app. Gradle's task graph for :app:testDebugUnitTest has no cargo, NDK or
   # worklet task, so this job needs neither Rust nor bare-kit.

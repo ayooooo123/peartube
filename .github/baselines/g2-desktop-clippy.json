@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "gate": "G2",
+  "tool": "clippy",
+  "rules": [
+    "clippy::let_underscore_future",
+    "clippy::let_underscore_must_use"
+  ],
+  "total": 0,
+  "files": {}
+}

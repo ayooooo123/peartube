@@ -1,0 +1,17 @@
+id: no-discarded-io-result
+language: rust
+severity: error
+message: Discarded I/O Result (`let _ = ...`) hides storage and filesystem failures.
+note: |
+  Propagate the error with `?` or log/handle the Err branch explicitly.
+files:
+  - desktop/src/**/*.rs
+  - web/src/**/*.rs
+rule:
+  any:
+    - pattern: let _ = $RECV.$M($$$ARGS).await;
+    - pattern: let _ = $RECV.$M($$$ARGS);
+    - pattern: let _ = $P::$M($$$ARGS);
+constraints:
+  M:
+    regex: ^(set_len|write_all|write|sync_all|sync_data|flush|rename|remove_file|remove_dir_all|create_dir_all|save_friend|remove_friend|destroy_with_force|send_to|try_send_to)$

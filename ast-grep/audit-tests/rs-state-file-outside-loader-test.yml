@@ -1,0 +1,25 @@
+id: rs-state-file-outside-loader
+valid:
+  - |
+    fn load(path: &std::path::Path) -> Result<Option<Settings>, StateFileError> {
+        load_json_state(path)
+    }
+  - |
+    fn parse(bytes: &[u8]) -> Result<Settings, serde_json::Error> {
+        serde_json::from_slice::<Settings>(bytes)
+    }
+invalid:
+  - |
+    fn load(path: &std::path::Path) -> Settings {
+        std::fs::read(path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Settings>(&bytes).ok())
+            .unwrap_or_default()
+    }
+  - |
+    fn decode(bytes: &[u8]) -> Vec<u32> {
+        let Ok(v) = serde_json::from_slice::<Vec<u32>>(bytes) else {
+            return Vec::new();
+        };
+        v
+    }

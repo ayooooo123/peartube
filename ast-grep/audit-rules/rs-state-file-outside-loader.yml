@@ -1,0 +1,27 @@
+id: rs-state-file-outside-loader
+language: rust
+severity: error
+message: Direct serde_json parse with .ok(), unwrap_or_default(), or silent let-else outside desktop/src/state_file.rs hides corrupt state files.
+note: |
+  Use peartube::state_file::load_json_state() so corrupt state files are quarantined and fail loudly
+  instead of silently falling back to defaults and overwriting user data.
+files:
+  - desktop/src/**/*.rs
+ignores:
+  - desktop/src/state_file.rs
+rule:
+  any:
+    - pattern: serde_json::from_slice($$$ARGS).ok()
+    - pattern: serde_json::from_slice::<$T>($$$ARGS).ok()
+    - pattern: serde_json::from_str($$$ARGS).ok()
+    - pattern: serde_json::from_str::<$T>($$$ARGS).ok()
+    - pattern: serde_json::from_reader($$$ARGS).ok()
+    - pattern: serde_json::from_reader::<$T>($$$ARGS).ok()
+    - pattern: serde_json::from_slice($$$ARGS).unwrap_or_default()
+    - pattern: serde_json::from_slice::<$T>($$$ARGS).unwrap_or_default()
+    - pattern: serde_json::from_str($$$ARGS).unwrap_or_default()
+    - pattern: serde_json::from_str::<$T>($$$ARGS).unwrap_or_default()
+    - pattern: let Ok($V) = serde_json::from_slice::<$T>($$$ARGS) else { $$$B };
+    - pattern: let Ok($V) = serde_json::from_slice($$$ARGS) else { $$$B };
+    - pattern: let Ok($V) = serde_json::from_str::<$T>($$$ARGS) else { $$$B };
+    - pattern: let Ok($V) = serde_json::from_str($$$ARGS) else { $$$B };

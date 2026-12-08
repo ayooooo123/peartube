@@ -334,7 +334,7 @@ export function createDemoPlayer(opts) {
     }
     if (m.type === 'mem') return telemetry.setMem(m)
     if (m.type === 'wasmTiming') return telemetry.setWasmTiming(m)
-    if (!s || (m.seq && m.seq !== s.seq)) {
+    if (!s || (m.seq !== undefined && m.seq !== s.seq)) {
       releaseStaleTransferables(m, videoQueue, post)
       return
     }
@@ -351,6 +351,7 @@ export function createDemoPlayer(opts) {
       return
     }
     if (m.type === 'error') {
+      if (m.seq !== s.seq) return
       close()
       callbacks?.onError?.(m.error || 'Playback error')
       return

@@ -336,7 +336,8 @@ test('createMseBridge keeps single head buffer, bounds QuotaExceededError retrie
     const [tid, tfn] = timers.entries().next().value
     timers.delete(tid)
     tfn()
-    while (appendedBytes.length < 5) burstUpdateEnd()
+    let drainSteps = 0
+    while (appendedBytes.length < 5 && drainSteps++ < 4) burstUpdateEnd()
     assert.deepEqual(appendedBytes, [10, 20, 30, 40, 50])
     assert.equal(burstFallbacks, 0)
     mseBurst.teardown()
@@ -524,6 +525,18 @@ test('createDemoPlayer closes stale VideoFrames, enforces one-way MSE->WebCodecs
     assert.equal(errors.length, 1)
     assert.match(errors[0], /Unsupported URL scheme/)
     assert.equal(states.at(-1).open, true, 'invalid URL did not close active session')
+
+    // 1b) Failed warmup (seq: 0) or unscoped error must NOT close/clear an active session (seq >= 1)
+    const beforeWarmupErrLen = workerSent.length
+    workerInst.onmessage({ data: { type: 'error', seq: 0, error: 'Warmup fetch failed' } })
+    workerInst.onmessage({ data: { type: 'error', error: 'Unscoped worker error' } })
+    assert.equal(states.at(-1).open, true, 'seq: 0 warmup error did not close active session')
+    assert.equal(
+      workerSent.length,
+      beforeWarmupErrLen,
+      'warmup error sent neither close nor clearLocalFile'
+    )
+    assert.equal(errors.length, 1, 'warmup error did not surface fatal error over active session')
 
     // 2) Manifest arrives with MSE + WebCodecs; FailingMse triggers fallbackSw -> WebCodecs
     workerInst.onmessage({

@@ -234,7 +234,7 @@ export async function onRequest(context) {
 }
 ```
 
-> **Note on Cloudflare `workerd` #6830 (`HEAD` + `encodeBody: 'manual'`):** Cloudflare's `workerd` runtime has a known edge-case (`cloudflare/workerd#6830`) around `Content-Length` preservation on bodyless `HEAD` responses with `encodeBody: 'manual'`. Always verify **both** `GET` (`curl -sSD -`) and `HEAD` (`curl -sSI`) headers in Step 5.1 below after deploying.
+> **Note on Cloudflare `workerd` #6830 (HTTP/3 `HEAD` `Content-Length`):** Cloudflare's `workerd` runtime has a known HTTP/3-specific issue (`cloudflare/workerd#6830`) where `Content-Length` can be lost on `HEAD` responses over HTTP/3 (not specific to `encodeBody: 'manual'`). Always verify **both** `GET` (`curl -sSD -`) and `HEAD` (`curl -sSI`) headers in Step 5.1 below after deploying, comparing `curl --http2 -sSI` vs `curl --http3 -sSI` if `HEAD` `Content-Length` is missing.
 
 ---
 
@@ -275,7 +275,8 @@ curl -sSD - -o /tmp/lite.wasm.br -H 'Accept-Encoding: br' "$BASE/assets/peartube
 sha256sum /tmp/lite.wasm.br web/assets/peartube_web_lite.wasm.br
 brotli -dc /tmp/lite.wasm.br | sha256sum && sha256sum web/assets/peartube_web_lite.wasm
 
-# 2. HEAD parity check (verify status, matching representation headers, and 0-byte body)
+# 2. HEAD parity check (verify status, matching representation headers, and 0-byte body;
+#    if Content-Length is missing on HEAD, compare `curl --http2 -sSI` vs `curl --http3 -sSI` per workerd#6830)
 curl -sSI -H 'Accept-Encoding: br' "$BASE/assets/peartube_web_lite.wasm" \
   | grep -iE '^(http/|content-type|content-encoding|content-length|cache-control|vary)'
 curl -sS --head -H 'Accept-Encoding: br' "$BASE/assets/peartube_web_lite.wasm" -o /dev/null -w 'head_body_bytes=%{size_download}\n'

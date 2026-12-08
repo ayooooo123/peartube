@@ -8,6 +8,11 @@ publish = false
 name = "peartube"
 crate-type = ["cdylib"]
 
+[features]
+default = []
+# Linked with peartube-native-ffi via android/native/static-manifest.py into one libpeartube.so.
+engine-rust-static = []
+
 [dependencies]
 jni = "0.21"
 # The global allocator (see src/lib.rs). Local-dynamic TLS: the app loads

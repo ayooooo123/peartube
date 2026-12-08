@@ -10,7 +10,20 @@
 //   - Jobs report `queued` (waiting on the peer) / `transferring` / `failed` with a plain reason; a peer that never
 //     answers or never connects back fails the job instead of leaving it at 0 bytes
 import { createHash, randomUUID } from 'node:crypto'
-import { closeSync, copyFileSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import {
+  closeSync,
+  copyFileSync,
+  existsSync,
+  fstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  readSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync
+} from 'node:fs'
 import process from 'node:process'
 import { basename, extname, join } from 'node:path'
 import b4a from 'b4a'
@@ -40,22 +53,30 @@ const JOBS_FILENAME = 'soulseek-jobs.json'
 // BareKit worklets on macOS/iOS (JSC/QuickJS) do not support dynamic `import()`, so
 // `worklet/worker.js` statically imports `peartube-soulseek-bare` and registers it here at boot.
 let registeredSoulseekAddon = null
-export function registerSoulseekAddon (mod) {
+export function registerSoulseekAddon(mod) {
   const resolved = mod?.Soulseek ? mod : mod?.default
   if (typeof resolved?.Soulseek === 'function') registeredSoulseekAddon = resolved
 }
 
-function isTransientError (err) {
+function isTransientError(err) {
   const msg = String(err?.message || err || '')
-  if (msg === 'Cancelled' || err?.reason === 'unplaced' || err?.status === 400 || err?.status === 422) return false
+  if (
+    msg === 'Cancelled' ||
+    err?.reason === 'unplaced' ||
+    err?.status === 400 ||
+    err?.status === 422
+  )
+    return false
   if (msg.includes('refused the file:') || /upload denied/i.test(msg)) return false
   return true
 }
 
-function existingTrackSize (tmpDest, item, completedFiles, destName) {
+function existingTrackSize(tmpDest, item, completedFiles, destName) {
   if (!existsSync(tmpDest)) return 0
   let existingSize = 0
-  try { existingSize = statSync(tmpDest).size || 0 } catch {
+  try {
+    existingSize = statSync(tmpDest).size || 0
+  } catch {
     // ast-grep-ignore: js-no-empty-catch -- unreadable partial treated as missing
     return 0
   }
@@ -66,7 +87,7 @@ function existingTrackSize (tmpDest, item, completedFiles, destName) {
   return 0
 }
 
-function partLen (dest) {
+function partLen(dest) {
   try {
     return statSync(`${dest}.part`).size || 0
   } catch {
@@ -76,22 +97,45 @@ function partLen (dest) {
 }
 
 // Plain-English reason for a failed browse or download; `reason` tags the cause so `info()` can flag the listen port.
-function peerError (err, username, port, secrets) {
+function peerError(err, username, port, secrets) {
   const msg = String(err?.message || err || '')
   const at = port ? `port ${port}` : 'its Soulseek port'
   if (/indirect connection/i.test(msg)) {
-    return Object.assign(new Error(`Could not connect to ${username}: it is offline, or behind a firewall while peers cannot reach this relay on ${at}.`), { status: 502, reason: 'no-inbound' })
+    return Object.assign(
+      new Error(
+        `Could not connect to ${username}: it is offline, or behind a firewall while peers cannot reach this relay on ${at}.`
+      ),
+      { status: 502, reason: 'no-inbound' }
+    )
   }
   if (/timed out/i.test(msg)) {
-    return Object.assign(new Error(`${username} did not answer: it may be offline, or unable to reach this relay on ${at}.`), { status: 504, reason: 'no-answer' })
+    return Object.assign(
+      new Error(
+        `${username} did not answer: it may be offline, or unable to reach this relay on ${at}.`
+      ),
+      { status: 504, reason: 'no-answer' }
+    )
   }
   const denied = /upload denied by peer: (.*)$/i.exec(msg)
-  if (denied) return Object.assign(new Error(`${username} refused the file: ${scrub(denied[1] || 'no reason given', secrets).replace(/\.+$/, '')}.`), { status: 502, reason: 'refused' })
-  if (/upload failed/i.test(msg)) return Object.assign(new Error(`${username} could not send the file (upload failed on their side).`), { status: 502, reason: 'refused' })
-  return Object.assign(new Error(scrub(msg || 'Soulseek request failed', secrets)), { status: Number(err?.status) || 502, reason: 'error' })
+  if (denied)
+    return Object.assign(
+      new Error(
+        `${username} refused the file: ${scrub(denied[1] || 'no reason given', secrets).replace(/\.+$/, '')}.`
+      ),
+      { status: 502, reason: 'refused' }
+    )
+  if (/upload failed/i.test(msg))
+    return Object.assign(
+      new Error(`${username} could not send the file (upload failed on their side).`),
+      { status: 502, reason: 'refused' }
+    )
+  return Object.assign(new Error(scrub(msg || 'Soulseek request failed', secrets)), {
+    status: Number(err?.status) || 502,
+    reason: 'error'
+  })
 }
 
-function parseServer (raw) {
+function parseServer(raw) {
   const clean = String(raw || '').trim() || DEFAULT_SERVER
   const m = /^([a-z0-9.:[\]-]{1,253}):(\d{1,5})$/i.exec(clean)
   const port = m ? Number(m[2]) : 2271
@@ -100,7 +144,7 @@ function parseServer (raw) {
     : { host: 'vps.slsknet.org', port: 2271 }
 }
 
-function scrub (text, secrets) {
+function scrub(text, secrets) {
   let out = String(text || '')
   for (const s of secrets) {
     if (typeof s === 'string' && s.length >= 2) out = out.split(s).join('[redacted]')
@@ -110,10 +154,12 @@ function scrub (text, secrets) {
 
 // The album release a caller names: `mb:<32hex>`, `discogs:r<n>` or `album:<20hex>`, bare or as a track id
 // (`mb:<32hex>:s01e02`), or a bare/hyphenated MusicBrainz release id.
-function parseRelease (raw) {
+function parseRelease(raw) {
   if (typeof raw !== 'string') return null
   const clean = raw.trim().toLowerCase()
-  const m = /^(mb:[0-9a-f]{32}|discogs:r\d{1,12}|album:[0-9a-f]{20})(?::s\d{2}e\d{2,3})?$/.exec(clean)
+  const m = /^(mb:[0-9a-f]{32}|discogs:r\d{1,12}|album:[0-9a-f]{20})(?::s\d{2}e\d{2,3})?$/.exec(
+    clean
+  )
   if (m) return m[1]
   const mb = clean.replace(/^mb:/, '').replace(/-/g, '')
   return /^[0-9a-f]{32}$/.test(mb) ? `mb:${mb}` : null
@@ -121,16 +167,24 @@ function parseRelease (raw) {
 
 // The album a peer's folder names: `Artist - Album (Year)`, or `Album` under an `Artist` folder, or `Year - Album`
 // under one. A `CD1`/`Disc 2` folder is a disc of the album above it.
-function peerFolderHint (files) {
+function peerFolderHint(files) {
   const first = String(files[0]?.filename || files[0] || '').replace(/\\/g, '/')
-  const parts = first.split('/').map(s => s.trim()).filter(s => s && !s.startsWith('@@'))
+  const parts = first
+    .split('/')
+    .map((s) => s.trim())
+    .filter((s) => s && !s.startsWith('@@'))
   if (parts.length < 2) return null
-  const at = parts.length >= 3 && /^(cd|disc|disk)\s*\d{1,2}$/i.test(parts[parts.length - 2]) ? parts.length - 3 : parts.length - 2
+  const at =
+    parts.length >= 3 && /^(cd|disc|disk)\s*\d{1,2}$/i.test(parts[parts.length - 2])
+      ? parts.length - 3
+      : parts.length - 2
   const albumDir = parts[at]
   const parentDir = at >= 1 ? parts[at - 1] : ''
   const yearMatch = /\b(1[89]\d{2}|20\d{2})\b/.exec(albumDir)
   const year = yearMatch ? yearMatch[1] : null
-  const stripped = albumDir.replace(/\(\s*(1[89]\d{2}|20\d{2})\s*\)|\[\s*(1[89]\d{2}|20\d{2})\s*\]/g, '').trim()
+  const stripped = albumDir
+    .replace(/\(\s*(1[89]\d{2}|20\d{2})\s*\)|\[\s*(1[89]\d{2}|20\d{2})\s*\]/g, '')
+    .trim()
   const split = stripped.split(/\s+[-–—]\s+/)
   if (split.length >= 2 && /^(1[89]\d{2}|20\d{2})$/.test(split[0].trim())) {
     return { artist: parentDir, album: split.slice(1).join(' - ').trim(), year }
@@ -147,31 +201,65 @@ function peerFolderHint (files) {
 // its folder on the peer (`position`; vinyl rips are named by side, "A1".."B6"). Its folder is pinned to that
 // release (the one the importer would hash from the same names, so it joins the rest of the album) and the file is
 // named `NN - Title.ext`. Without an album or a number it is an error, never a clip.
-export function placeSingleTrack ({ tags, filename, release = null, track: givenTrack = null, position = null, fallbackTitle = '' }) {
+export function placeSingleTrack({
+  tags,
+  filename,
+  release = null,
+  track: givenTrack = null,
+  position = null,
+  fallbackTitle = ''
+}) {
   const path = String(filename || '').replace(/\\/g, '/')
   const leaf = path.split('/').pop() || ''
   const ext = extname(leaf) || '.flac'
   const stem = basename(leaf, extname(leaf))
   const hint = peerFolderHint([path])
   const taggedAlbum = Boolean(tags?.album)
-  const artist = (taggedAlbum ? tags.albumArtist || tags.artist : hint?.artist || tags?.albumArtist || tags?.artist) || ''
+  const artist =
+    (taggedAlbum
+      ? tags.albumArtist || tags.artist
+      : hint?.artist || tags?.albumArtist || tags?.artist) || ''
   const album = (taggedAlbum ? tags.album : hint?.album) || ''
   const year = (taggedAlbum ? tags.year : hint?.year || tags?.year) || ''
   if (!album && !release && !tags?.mbid && !tags?.discogs) {
-    return { error: `Could not place “${leaf}”: it has no album tag and its folder on the peer does not name an album. Mirror its whole folder instead.` }
+    return {
+      error: `Could not place “${leaf}”: it has no album tag and its folder on the peer does not name an album. Mirror its whole folder instead.`
+    }
   }
   const fromName = /^(\d{1,3})(?!\d)/.exec(stem)
   const track = tags?.track || givenTrack || (fromName ? Number(fromName[1]) : 0) || position || 0
   if (!(track >= 1 && track <= 999)) {
-    return { error: `Could not place “${leaf}”: neither its tags, its file name nor its folder on the peer give a track number.` }
+    return {
+      error: `Could not place “${leaf}”: neither its tags, its file name nor its folder on the peer give a track number.`
+    }
   }
-  const title = tags?.title || stem.replace(fromName ? /^\d{1,3}\s*[-._ ]*\s*/ : /^[a-h]\d{1,2}(?!\d)\s*[-._ ]*\s*/i, '').trim() || stem
-  const pin = release ||
-    (tags?.mbid ? `mb:${tags.mbid}` : tags?.discogs ? `discogs:r${tags.discogs}` : `album:${createHash('sha256').update(albumKey({ albumArtist: artist, album, year })).digest('hex').slice(0, 20)}`)
+  const title =
+    tags?.title ||
+    stem
+      .replace(fromName ? /^\d{1,3}\s*[-._ ]*\s*/ : /^[a-h]\d{1,2}(?!\d)\s*[-._ ]*\s*/i, '')
+      .trim() ||
+    stem
+  const pin =
+    release ||
+    (tags?.mbid
+      ? `mb:${tags.mbid}`
+      : tags?.discogs
+        ? `discogs:r${tags.discogs}`
+        : `album:${createHash('sha256')
+            .update(albumKey({ albumArtist: artist, album, year }))
+            .digest('hex')
+            .slice(0, 20)}`)
   return {
     // A release known only by its id still gets a folder of its own, never one shared with other unnamed albums.
-    folder: formatAlbumDir({ artist, album, year, fallbackTitle: album ? '' : fallbackTitle || `Release ${pin.replace(/:/g, ' ')}` }),
-    file: safeSegment(`${String(track).padStart(2, '0')} - ${title}`, String(track).padStart(2, '0')) + ext,
+    folder: formatAlbumDir({
+      artist,
+      album,
+      year,
+      fallbackTitle: album ? '' : fallbackTitle || `Release ${pin.replace(/:/g, ' ')}`
+    }),
+    file:
+      safeSegment(`${String(track).padStart(2, '0')} - ${title}`, String(track).padStart(2, '0')) +
+      ext,
     release: pin,
     albumTitle: [artist, album].filter(Boolean).join(' · ').slice(0, MAX_TITLE),
     trackTitle: title,
@@ -179,7 +267,7 @@ export function placeSingleTrack ({ tags, filename, release = null, track: given
   }
 }
 
-function readHeadTags (filePath) {
+function readHeadTags(filePath) {
   let fd = -1
   try {
     fd = openSync(filePath, 'r')
@@ -194,19 +282,24 @@ function readHeadTags (filePath) {
   } catch {
     return null
   } finally {
-    if (fd >= 0) try { closeSync(fd) } catch {}
+    if (fd >= 0)
+      try {
+        closeSync(fd)
+      } catch {}
   }
 }
 
 // One raw addon record (search hit or browse entry) in the shape the API returns, or null when it is not media.
-function normalizeRecord (h) {
+function normalizeRecord(h) {
   if (!h || typeof h.username !== 'string' || typeof h.filename !== 'string') return null
   const filename = h.filename.trim()
   const username = h.username.trim()
   if (!username || !filename || !MEDIA_FILE.test(filename.replace(/\\/g, '/'))) return null
-  const queue = Number.isFinite(Number(h.queue)) && Number(h.queue) >= 0 ? Math.trunc(Number(h.queue)) : 0
-  const size = Number.isFinite(Number(h.size)) && Number(h.size) >= 0 ? Math.trunc(Number(h.size)) : 0
-  const opt = v => Number.isFinite(Number(v)) && Number(v) > 0 ? Math.trunc(Number(v)) : null
+  const queue =
+    Number.isFinite(Number(h.queue)) && Number(h.queue) >= 0 ? Math.trunc(Number(h.queue)) : 0
+  const size =
+    Number.isFinite(Number(h.size)) && Number(h.size) >= 0 ? Math.trunc(Number(h.size)) : 0
+  const opt = (v) => (Number.isFinite(Number(v)) && Number(v) > 0 ? Math.trunc(Number(v)) : null)
   return {
     username,
     slots: Boolean(h.slots),
@@ -224,7 +317,7 @@ function normalizeRecord (h) {
 //   1. Open upload slots AND empty queue (`slots && queue === 0`) first
 //   2. Smaller queue depth (`queue` ascending)
 //   3. Higher bit depth, sample rate, and bitrate
-export function normalizeSoulseekCandidates (hits, cap = SOULSEEK_SEARCH_CAP) {
+export function normalizeSoulseekCandidates(hits, cap = SOULSEEK_SEARCH_CAP) {
   const out = []
   for (const h of Array.isArray(hits) ? hits : []) {
     const rec = normalizeRecord(h)
@@ -245,14 +338,17 @@ export function normalizeSoulseekCandidates (hits, cap = SOULSEEK_SEARCH_CAP) {
     const aBr = a.bitrate || 0
     const bBr = b.bitrate || 0
     if (aBr !== bBr) return bBr - aBr
-    return a.filename.localeCompare(b.filename)
+    const al = a.filename.toLowerCase()
+    const bl = b.filename.toLowerCase()
+    if (al !== bl) return al < bl ? -1 : 1
+    return a.filename < b.filename ? -1 : a.filename > b.filename ? 1 : 0
   })
   return out.slice(0, Math.max(1, Math.min(cap, SOULSEEK_SEARCH_CAP)))
 }
 
 // A peer's browse reply as `{ username, files, tracks, size }`: media files only (same row shape as search),
 // ordered by path so a client can group them into folders in one pass.
-export function normalizeSoulseekBrowse (records, username) {
+export function normalizeSoulseekBrowse(records, username) {
   const files = []
   let size = 0
   for (const h of Array.isArray(records) ? records : []) {
@@ -261,11 +357,11 @@ export function normalizeSoulseekBrowse (records, username) {
     files.push(rec)
     size += rec.size
   }
-  files.sort((a, b) => a.filename < b.filename ? -1 : a.filename > b.filename ? 1 : 0)
+  files.sort((a, b) => (a.filename < b.filename ? -1 : a.filename > b.filename ? 1 : 0))
   return { username, files, tracks: files.length, size }
 }
 
-export function createSoulseekPlugin ({
+export function createSoulseekPlugin({
   storage,
   // The folder mirrors land in: the relay passes the root `watch-dir` sweeps; a bare plugin uses `<storage>/staging`.
   stagingRoot = join(storage, 'staging'),
@@ -289,7 +385,12 @@ export function createSoulseekPlugin ({
   onchange = null,
   loadAddon = null
 }) {
-  const listenPort = Number.isInteger(Number(slskListenPort)) && Number(slskListenPort) >= 0 && Number(slskListenPort) <= 65535 ? Number(slskListenPort) : DEFAULT_LISTEN_PORT
+  const listenPort =
+    Number.isInteger(Number(slskListenPort)) &&
+    Number(slskListenPort) >= 0 &&
+    Number(slskListenPort) <= 65535
+      ? Number(slskListenPort)
+      : DEFAULT_LISTEN_PORT
   let creds = {
     user: String(slskUser || '').trim(),
     pass: String(slskPass || ''),
@@ -317,7 +418,7 @@ export function createSoulseekPlugin ({
   const secrets = () => [creds.pass, creds.user].filter(Boolean)
   const configured = () => Boolean(creds.user && creds.pass)
 
-  async function ensureAddon () {
+  async function ensureAddon() {
     if (addonState === 'loaded') return addonMod
     if (addonState === 'unavailable') return null
     if (!addonPromise) {
@@ -325,15 +426,20 @@ export function createSoulseekPlugin ({
         try {
           const mod = loadAddon
             ? await loadAddon()
-            : (registeredSoulseekAddon || await import('peartube-soulseek-bare'))
+            : registeredSoulseekAddon || (await import('peartube-soulseek-bare'))
           const resolved = mod?.Soulseek ? mod : mod?.default
-          if (typeof resolved?.Soulseek !== 'function') throw new Error('Invalid Soulseek addon export')
+          if (typeof resolved?.Soulseek !== 'function')
+            throw new Error('Invalid Soulseek addon export')
           addonMod = resolved
           addonState = 'loaded'
           return addonMod
         } catch (err) {
           addonError = String(err?.message || err || 'unknown error').slice(0, 240)
-          if (globalThis.Bare) console.error('[peartube-soulseek-bare] load failed:', err?.stack || err?.message || String(err))
+          if (globalThis.Bare)
+            console.error(
+              '[peartube-soulseek-bare] load failed:',
+              err?.stack || err?.message || String(err)
+            )
           addonState = 'unavailable'
           return null
         } finally {
@@ -344,21 +450,26 @@ export function createSoulseekPlugin ({
     return addonPromise
   }
 
-  function closeClient () {
+  function closeClient() {
     loginPromise = null
     clientKey = ''
     if (!client) return
-    try { client.close() } catch {}
+    try {
+      client.close()
+    } catch {}
     client = null
   }
 
-  async function ensureLoggedIn () {
+  async function ensureLoggedIn() {
     if (closed) throw Object.assign(new Error('Soulseek plugin is closed'), { status: 503 })
-    if (!configured()) throw Object.assign(new Error('Soulseek credentials are not configured'), { status: 400 })
+    if (!configured())
+      throw Object.assign(new Error('Soulseek credentials are not configured'), { status: 400 })
     const mod = await ensureAddon()
     if (!mod) {
       const detail = addonError ? ` (${addonError})` : ''
-      throw Object.assign(new Error(`Soulseek addon is unavailable on this platform${detail}`), { status: 503 })
+      throw Object.assign(new Error(`Soulseek addon is unavailable on this platform${detail}`), {
+        status: 503
+      })
     }
     const { host, port } = parseServer(creds.server)
     const wantKey = `${host}:${port}\n${creds.user}\n${creds.pass}`
@@ -374,21 +485,27 @@ export function createSoulseekPlugin ({
     const st = client.state()
     if (st?.connected && st?.logged_in) return client
     if (!loginPromise) {
-      loginPromise = client.login(host, port, creds.user, creds.pass)
-        .then(res => {
+      loginPromise = client
+        .login(host, port, creds.user, creds.pass)
+        .then((res) => {
           if (!res?.logged_in) throw new Error('Soulseek login rejected')
           return client
         })
-        .catch(err => {
+        .catch((err) => {
           closeClient()
-          throw Object.assign(new Error(scrub(err?.message || 'Soulseek login failed', secrets())), { status: 502 })
+          throw Object.assign(
+            new Error(scrub(err?.message || 'Soulseek login failed', secrets())),
+            { status: 502 }
+          )
         })
-        .finally(() => { loginPromise = null })
+        .finally(() => {
+          loginPromise = null
+        })
     }
     return loginPromise
   }
 
-  async function search ({ query, limit = SOULSEEK_SEARCH_CAP, timeoutMs = searchTimeoutMs } = {}) {
+  async function search({ query, limit = SOULSEEK_SEARCH_CAP, timeoutMs = searchTimeoutMs } = {}) {
     if (!configured()) {
       await ensureAddon()
       throw Object.assign(new Error('Soulseek is not configured'), { status: 400 })
@@ -396,17 +513,29 @@ export function createSoulseekPlugin ({
     const q = String(query || '').trim()
     if (!q) throw Object.assign(new Error('query is required'), { status: 400 })
     const c = await ensureLoggedIn()
-    const cap = Number.isFinite(Number(limit)) && Number(limit) > 0 ? Math.min(Math.trunc(Number(limit)), SOULSEEK_SEARCH_CAP) : SOULSEEK_SEARCH_CAP
-    const waitMs = Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) >= 50 ? Math.min(Math.trunc(Number(timeoutMs)), 30_000) : searchTimeoutMs
+    const cap =
+      Number.isFinite(Number(limit)) && Number(limit) > 0
+        ? Math.min(Math.trunc(Number(limit)), SOULSEEK_SEARCH_CAP)
+        : SOULSEEK_SEARCH_CAP
+    const waitMs =
+      Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) >= 50
+        ? Math.min(Math.trunc(Number(timeoutMs)), 30_000)
+        : searchTimeoutMs
     let hits
     try {
       hits = await c.search(q, waitMs)
     } catch (err) {
-      throw Object.assign(new Error(scrub(err?.message || 'Soulseek search failed', secrets())), { status: 502 })
+      throw Object.assign(new Error(scrub(err?.message || 'Soulseek search failed', secrets())), {
+        status: 502
+      })
     }
     const candidates = normalizeSoulseekCandidates(hits, cap)
     remember(candidates)
-    return { candidates, cap: SOULSEEK_SEARCH_CAP, truncated: Array.isArray(hits) && hits.length > candidates.length }
+    return {
+      candidates,
+      cap: SOULSEEK_SEARCH_CAP,
+      truncated: Array.isArray(hits) && hits.length > candidates.length
+    }
   }
 
   // The port peers are told to connect back to: the bound port once a client exists, else the configured one.
@@ -415,25 +544,30 @@ export function createSoulseekPlugin ({
   // Files this relay has seen a peer share (search hits, browse replies), so a mirror request that names a file by its
   // bare name, or without a size, still asks for the peer's real path and can show a percentage from the start.
   const seenFiles = new Map()
-  function remember (rows) {
+  function remember(rows) {
     if (seenFiles.size > 50_000) seenFiles.clear()
     for (const r of rows) {
       const file = { filename: r.filename, size: r.size }
       seenFiles.set(r.username + '\n' + r.filename, file)
-      seenFiles.set(r.username + '\n' + basename(r.filename.replace(/\\/g, '/')).toLowerCase(), file)
+      seenFiles.set(
+        r.username + '\n' + basename(r.filename.replace(/\\/g, '/')).toLowerCase(),
+        file
+      )
     }
   }
-  const knownFile = (user, filename) => seenFiles.get(user + '\n' + filename) ||
-    (/[\\/]/.test(filename) ? null : seenFiles.get(user + '\n' + filename.toLowerCase())) || null
+  const knownFile = (user, filename) =>
+    seenFiles.get(user + '\n' + filename) ||
+    (/[\\/]/.test(filename) ? null : seenFiles.get(user + '\n' + filename.toLowerCase())) ||
+    null
 
-  function notePeerFailure (err) {
+  function notePeerFailure(err) {
     if (err?.reason !== 'no-inbound' && err?.reason !== 'no-answer') return
     inboundFailures++
     lastInboundFailure = Date.now()
   }
 
   // A peer's shared media, cached per username for BROWSE_TTL_MS (a concurrent second call shares the same request).
-  async function browse ({ username, refresh = false } = {}) {
+  async function browse({ username, refresh = false } = {}) {
     if (!configured()) {
       await ensureAddon()
       throw Object.assign(new Error('Soulseek is not configured'), { status: 400 })
@@ -448,8 +582,12 @@ export function createSoulseekPlugin ({
     const c = await ensureLoggedIn()
     const at = Date.now()
     const promise = c.browse(user, browseTimeoutMs).then(
-      records => { const res = { ...normalizeSoulseekBrowse(records, user), at }; remember(res.files); return res },
-      err => {
+      (records) => {
+        const res = { ...normalizeSoulseekBrowse(records, user), at }
+        remember(res.files)
+        return res
+      },
+      (err) => {
         browseCache.delete(user)
         const e = peerError(err, user, advertisedPort(), secrets())
         notePeerFailure(e)
@@ -463,11 +601,11 @@ export function createSoulseekPlugin ({
     return { ...(await promise), cached: false }
   }
 
-  function notifyWake () {
+  function notifyWake() {
     for (const fn of [...wakeListeners]) fn()
   }
 
-  function waitBackoff (job, waitMs) {
+  function waitBackoff(job, waitMs) {
     return new Promise((resolve, reject) => {
       if (closed || job.cancelled) return reject(new Error('Cancelled'))
       let done = false
@@ -491,7 +629,7 @@ export function createSoulseekPlugin ({
     })
   }
 
-  function saveJobs () {
+  function saveJobs() {
     if (!persistJobs || !storage) return
     const now = Date.now()
     const snapshot = []
@@ -529,7 +667,7 @@ export function createSoulseekPlugin ({
     }
   }
 
-  function loadPersistedJobs () {
+  function loadPersistedJobs() {
     if (!persistJobs || !storage) return
     const path = join(storage, JOBS_FILENAME)
     if (!existsSync(path)) return
@@ -542,7 +680,13 @@ export function createSoulseekPlugin ({
     }
     const now = Date.now()
     for (const entry of Array.isArray(parsed?.jobs) ? parsed.jobs : []) {
-      if (!entry?.id || !Array.isArray(entry.items) || !entry.items.length || !entry.request?.username) continue
+      if (
+        !entry?.id ||
+        !Array.isArray(entry.items) ||
+        !entry.items.length ||
+        !entry.request?.username
+      )
+        continue
       const workDir = join(storage, `.slsk-job-${entry.id}`)
       const age = now - Math.max(Number(entry.updated) || 0, Number(entry.created) || 0)
       if (age > STALE_JOB_TTL_MS && (entry.status === 'done' || entry.status === 'failed')) {
@@ -552,7 +696,12 @@ export function createSoulseekPlugin ({
       let status = 'queued'
       if (entry.status === 'done') status = 'done'
       else if (entry.status === 'failed') status = 'failed'
-      else if (entry.status !== 'queued' && entry.status !== 'transferring' && entry.status !== 'announcing') continue
+      else if (
+        entry.status !== 'queued' &&
+        entry.status !== 'transferring' &&
+        entry.status !== 'announcing'
+      )
+        continue
 
       let diskBytes = 0
       if (status !== 'done' && existsSync(workDir)) {
@@ -574,9 +723,12 @@ export function createSoulseekPlugin ({
           }
         }
       }
-      const bytes = status === 'done' ? Number(entry.bytes) || 0 : Math.max(diskBytes, Number(entry.bytes) || 0)
+      const bytes =
+        status === 'done' ? Number(entry.bytes) || 0 : Math.max(diskBytes, Number(entry.bytes) || 0)
       const items = entry.items
-      const albumTotal = items.every(f => f.size > 0) ? items.reduce((sum, f) => sum + f.size, 0) : null
+      const albumTotal = items.every((f) => f.size > 0)
+        ? items.reduce((sum, f) => sum + f.size, 0)
+        : null
       const callerId = entry.request.callerId || ''
       const callerRelease = entry.request.callerRelease || null
       const rawTitle = entry.request.rawTitle || ''
@@ -585,7 +737,7 @@ export function createSoulseekPlugin ({
       else if (status === 'done') phase = 'completed'
       const job = {
         jobId: entry.id,
-        id: (callerId && ID.test(callerId)) ? callerId : callerRelease,
+        id: callerId && ID.test(callerId) ? callerId : callerRelease,
         title: rawTitle || peerFolderHint(items)?.album || 'Album download',
         plugin: 'soulseek',
         channel: true,
@@ -622,7 +774,7 @@ export function createSoulseekPlugin ({
     if (jobs.size > 0) saveJobs()
   }
 
-  async function loginWithBackoff (job) {
+  async function loginWithBackoff(job) {
     const maxAttempts = persistJobs ? DURABLE_RETRY_BACKOFF_MS.length : 0
     for (let attempt = 0; attempt <= maxAttempts; attempt++) {
       if (closed || job.cancelled) throw new Error('Cancelled')
@@ -647,53 +799,78 @@ export function createSoulseekPlugin ({
     throw Object.assign(new Error('Soulseek login failed'), { status: 502 })
   }
 
-  async function executeJob (jobId, initialClient, ctx) {
+  async function executeJob(jobId, initialClient, ctx) {
     const job = jobs.get(jobId)
     const meta = jobMeta.get(jobId)
     if (!job || !meta) throw new Error('Job not found')
     const { request, items, workDir } = meta
     const { username, callerId, callerRelease, rawTitle, callerTrack } = request
-    const albumTotal = () => items.every(f => f.size > 0) ? items.reduce((sum, f) => sum + f.size, 0) : null
+    const albumTotal = () =>
+      items.every((f) => f.size > 0) ? items.reduce((sum, f) => sum + f.size, 0) : null
     mkdirSync(workDir, { recursive: true, mode: 0o700 })
 
-    const downloadAttempt = (activeClient, item, tmpDest, onProgress) => new Promise((resolve, reject) => {
-      let phase = 'queued'
-      let since = Date.now()
-      let answered = false
-      let bytes = 0
-      let settled = false
-      const finish = fn => value => {
-        if (settled) return
-        settled = true
-        clearInterval(watchdog)
-        fn(value)
-      }
-      const ok = finish(resolve)
-      const fail = finish(reject)
-      const port = advertisedPort()
-      const watchdog = setInterval(() => {
-        if (closed || job.cancelled) return fail(new Error('Cancelled'))
-        const idle = Date.now() - since
-        if (phase === 'connecting' && idle > noConnectMs) {
-          fail(Object.assign(new Error(`${username} was ready to send but could not connect to this relay on port ${port || '(none)'}.`), { reason: 'no-inbound' }))
-        } else if (phase === 'queued' && !answered && idle > noAnswerMs) {
-          fail(Object.assign(new Error(`${username} never answered in ${Math.round(noAnswerMs / 60_000) || 1} min: it may be offline, or unable to reach this relay on port ${port || '(none)'}.`), { reason: 'no-answer' }))
-        } else if (phase === 'transferring' && idle > noAnswerMs) {
-          fail(Object.assign(new Error(`${username} stopped sending: no data for ${Math.round(noAnswerMs / 60_000) || 1} min.`), { reason: 'stalled' }))
+    const downloadAttempt = (activeClient, item, tmpDest, onProgress) =>
+      new Promise((resolve, reject) => {
+        let phase = 'queued'
+        let since = Date.now()
+        let answered = false
+        let bytes = 0
+        let settled = false
+        const finish = (fn) => (value) => {
+          if (settled) return
+          settled = true
+          clearInterval(watchdog)
+          fn(value)
         }
-      }, 1000)
-      watchdog.unref?.()
-      activeClient.download(username, item.filename, tmpDest, prog => {
-        if (settled) return
-        const next = String(prog?.phase || phase)
-        const got = Number(prog?.bytes) || 0
-        if (next !== phase || got > bytes) since = Date.now()
-        phase = next
-        bytes = Math.max(bytes, got)
-        if (Number.isInteger(prog?.queue) && prog.queue >= 0) answered = true
-        onProgress(prog, phase)
-      }).then(ok, err => fail(peerError(err, username, port, secrets())))
-    })
+        const ok = finish(resolve)
+        const fail = finish(reject)
+        const port = advertisedPort()
+        const watchdog = setInterval(() => {
+          if (closed || job.cancelled) return fail(new Error('Cancelled'))
+          const idle = Date.now() - since
+          if (phase === 'connecting' && idle > noConnectMs) {
+            fail(
+              Object.assign(
+                new Error(
+                  `${username} was ready to send but could not connect to this relay on port ${port || '(none)'}.`
+                ),
+                { reason: 'no-inbound' }
+              )
+            )
+          } else if (phase === 'queued' && !answered && idle > noAnswerMs) {
+            fail(
+              Object.assign(
+                new Error(
+                  `${username} never answered in ${Math.round(noAnswerMs / 60_000) || 1} min: it may be offline, or unable to reach this relay on port ${port || '(none)'}.`
+                ),
+                { reason: 'no-answer' }
+              )
+            )
+          } else if (phase === 'transferring' && idle > noAnswerMs) {
+            fail(
+              Object.assign(
+                new Error(
+                  `${username} stopped sending: no data for ${Math.round(noAnswerMs / 60_000) || 1} min.`
+                ),
+                { reason: 'stalled' }
+              )
+            )
+          }
+        }, 1000)
+        watchdog.unref?.()
+        activeClient
+          .download(username, item.filename, tmpDest, (prog) => {
+            if (settled) return
+            const next = String(prog?.phase || phase)
+            const got = Number(prog?.bytes) || 0
+            if (next !== phase || got > bytes) since = Date.now()
+            phase = next
+            bytes = Math.max(bytes, got)
+            if (Number.isInteger(prog?.queue) && prog.queue >= 0) answered = true
+            onProgress(prog, phase)
+          })
+          .then(ok, (err) => fail(peerError(err, username, port, secrets())))
+      })
 
     const downloadOne = async (activeClientRef, item, tmpDest, onProgress) => {
       const maxRetries = persistJobs ? DURABLE_RETRY_BACKOFF_MS.length : 3
@@ -714,14 +891,20 @@ export function createSoulseekPlugin ({
             phase: persistJobs ? 'retrying' : 'queued',
             queuePlace: null,
             speed: 0,
-            ...(persistJobs ? { note: `Connection paused — retrying in ${Math.round(waitMs / 1000)}s (${attempt + 1}/${maxRetries})…` } : {}),
+            ...(persistJobs
+              ? {
+                  note: `Connection paused — retrying in ${Math.round(waitMs / 1000)}s (${attempt + 1}/${maxRetries})…`
+                }
+              : {}),
             progressAt: Date.now()
           })
           saveJobs()
           onchange?.()
           await waitBackoff(job, waitMs)
           // ast-grep-ignore: js-no-empty-catch -- keep the existing client when reconnect has not finished yet; the next download attempt will surface any persistent login error
-          try { activeClient = await ensureLoggedIn() } catch {}
+          try {
+            activeClient = await ensureLoggedIn()
+          } catch {}
         }
       }
     }
@@ -731,11 +914,11 @@ export function createSoulseekPlugin ({
     const downloaded = []
     meta.activeRunner = true
     try {
-      const activeClientRef = { client: initialClient || await loginWithBackoff(job) }
+      const activeClientRef = { client: initialClient || (await loginWithBackoff(job)) }
       for (let i = 0; i < items.length; i++) {
         if (closed || job.cancelled) throw new Error('Cancelled')
         const item = items[i]
-        const usedNames = new Set(downloaded.map(d => d.name.toLowerCase()))
+        const usedNames = new Set(downloaded.map((d) => d.name.toLowerCase()))
         let destName = item.base
         if (usedNames.has(destName.toLowerCase())) {
           const ext = extname(destName)
@@ -743,7 +926,9 @@ export function createSoulseekPlugin ({
         }
         const tmpDest = join(workDir, destName)
 
-        const existingSize = persistJobs ? existingTrackSize(tmpDest, item, meta.completedFiles, destName) : 0
+        const existingSize = persistJobs
+          ? existingTrackSize(tmpDest, item, meta.completedFiles, destName)
+          : 0
         if (existingSize > 0) {
           completedBytes += existingSize
           job.bytes = completedBytes
@@ -782,7 +967,8 @@ export function createSoulseekPlugin ({
           if (statusChanged || completedBytes + cur > job.bytes) job.progressAt = now
           job.phase = phase
           job.status = phase === 'transferring' || phase === 'completed' ? 'transferring' : 'queued'
-          job.queuePlace = Number.isInteger(prog?.queue) && prog.queue >= 0 ? prog.queue : job.queuePlace
+          job.queuePlace =
+            Number.isInteger(prog?.queue) && prog.queue >= 0 ? prog.queue : job.queuePlace
           job.bytes = completedBytes + cur
           if (phase !== 'transferring') {
             rateAt = 0
@@ -791,7 +977,7 @@ export function createSoulseekPlugin ({
             rateAt = now
             rateBytes = job.bytes
           } else if (now - rateAt >= 1000) {
-            const inst = (job.bytes - rateBytes) * 1000 / (now - rateAt)
+            const inst = ((job.bytes - rateBytes) * 1000) / (now - rateAt)
             job.speed = Math.round(job.speed ? job.speed * 0.5 + inst * 0.5 : inst)
             rateAt = now
             rateBytes = job.bytes
@@ -820,31 +1006,52 @@ export function createSoulseekPlugin ({
       job.phase = 'waiting'
       onchange?.()
 
-      const tagList = downloaded.map(d => readHeadTags(d.tmpPath))
+      const tagList = downloaded.map((d) => readHeadTags(d.tmpPath))
       const lone = downloaded.length === 1 && !(callerId && ID.test(callerId) && !callerRelease)
-      const needsPlace = lone && !tagList[0]?.track && !callerTrack && !/^\d{1,3}(?!\d)/.test(basename(items[0].base, extname(items[0].base)))
+      const needsPlace =
+        lone &&
+        !tagList[0]?.track &&
+        !callerTrack &&
+        !/^\d{1,3}(?!\d)/.test(basename(items[0].base, extname(items[0].base)))
       const single = lone
-        ? placeSingleTrack({ tags: tagList[0], filename: items[0].filename, release: callerRelease, track: callerTrack, position: needsPlace ? await folderPosition(username, items[0].filename) : null, fallbackTitle: rawTitle })
+        ? placeSingleTrack({
+            tags: tagList[0],
+            filename: items[0].filename,
+            release: callerRelease,
+            track: callerTrack,
+            position: needsPlace ? await folderPosition(username, items[0].filename) : null,
+            fallbackTitle: rawTitle
+          })
         : null
-      if (single?.error) throw Object.assign(new Error(single.error), { status: 422, reason: 'unplaced' })
-      const firstNamed = tagList.find(t => t && (t.album || t.albumArtist || t.artist))
+      if (single?.error)
+        throw Object.assign(new Error(single.error), { status: 422, reason: 'unplaced' })
+      const firstNamed = tagList.find((t) => t && (t.album || t.albumArtist || t.artist))
       const hint = peerFolderHint(items)
       const folderName = single
         ? single.folder
         : formatAlbumDir({
-          artist: firstNamed?.albumArtist || firstNamed?.artist || hint?.artist || '',
-          album: firstNamed?.album || hint?.album || '',
-          year: firstNamed?.year || hint?.year || '',
-          fallbackTitle: rawTitle
-        })
+            artist: firstNamed?.albumArtist || firstNamed?.artist || hint?.artist || '',
+            album: firstNamed?.album || hint?.album || '',
+            year: firstNamed?.year || hint?.year || '',
+            fallbackTitle: rawTitle
+          })
       if (single) {
-        if (!rawTitle) job.title = [single.trackTitle, single.albumTitle].filter(Boolean).join(' · ').slice(0, MAX_TITLE)
-        if (single.from === 'peer folder') job.note = `No album tag: placed in “${folderName}” from the peer's folder name.`
+        if (!rawTitle)
+          job.title = [single.trackTitle, single.albumTitle]
+            .filter(Boolean)
+            .join(' · ')
+            .slice(0, MAX_TITLE)
+        if (single.from === 'peer folder')
+          job.note = `No album tag: placed in “${folderName}” from the peer's folder name.`
       } else if (!rawTitle && (firstNamed?.album || hint?.album)) {
-        job.title = [firstNamed?.albumArtist || firstNamed?.artist || hint?.artist, firstNamed?.album || hint?.album]
-          .filter(Boolean)
-          .join(' · ')
-          .slice(0, MAX_TITLE) || folderName
+        job.title =
+          [
+            firstNamed?.albumArtist || firstNamed?.artist || hint?.artist,
+            firstNamed?.album || hint?.album
+          ]
+            .filter(Boolean)
+            .join(' · ')
+            .slice(0, MAX_TITLE) || folderName
       }
 
       if (closed || job.cancelled) throw new Error('Cancelled')
@@ -853,8 +1060,19 @@ export function createSoulseekPlugin ({
       const place = () => {
         mkdirSync(finalAlbumDir, { recursive: true })
         const pinPath = join(finalAlbumDir, ALBUM_PIN)
-        if (callerRelease) writeFileSync(pinPath, JSON.stringify({ release: callerRelease, ...(single ? { title: single.albumTitle } : {}) }) + '\n')
-        else if (single && !existsSync(pinPath)) writeFileSync(pinPath, JSON.stringify({ release: single.release, title: single.albumTitle }) + '\n')
+        if (callerRelease)
+          writeFileSync(
+            pinPath,
+            JSON.stringify({
+              release: callerRelease,
+              ...(single ? { title: single.albumTitle } : {})
+            }) + '\n'
+          )
+        else if (single && !existsSync(pinPath))
+          writeFileSync(
+            pinPath,
+            JSON.stringify({ release: single.release, title: single.albumTitle }) + '\n'
+          )
         for (const d of downloaded) {
           const dst = freePath(finalAlbumDir, single ? single.file : d.name)
           placed.add(basename(dst))
@@ -864,7 +1082,13 @@ export function createSoulseekPlugin ({
             copyFileSync(d.tmpPath, dst)
             rmSync(d.tmpPath, { force: true })
           }
-          if (downloaded.length === 1 && !single && !callerRelease && callerId && ID.test(callerId)) {
+          if (
+            downloaded.length === 1 &&
+            !single &&
+            !callerRelease &&
+            callerId &&
+            ID.test(callerId)
+          ) {
             writeFileSync(`${dst}.json`, JSON.stringify({ id: callerId, title: job.title }))
           }
         }
@@ -874,7 +1098,8 @@ export function createSoulseekPlugin ({
         onchange?.()
       }
       let finalScan = { scanned: 0, ingested: 0, items: [] }
-      if (placeAndScan) finalScan = await placeAndScan(place, ctx, { cancelled: () => closed || job.cancelled })
+      if (placeAndScan)
+        finalScan = await placeAndScan(place, ctx, { cancelled: () => closed || job.cancelled })
       else place()
 
       Object.assign(job, {
@@ -882,7 +1107,9 @@ export function createSoulseekPlugin ({
         size: completedBytes,
         bytes: completedBytes,
         total: completedBytes,
-        sha256s: (finalScan?.items || []).filter(it => placed.has(it.file) && it.rel === `${folderName}/${it.file}`).map(it => it.sha256)
+        sha256s: (finalScan?.items || [])
+          .filter((it) => placed.has(it.file) && it.rel === `${folderName}/${it.file}`)
+          .map((it) => it.sha256)
       })
       saveJobs()
       onchange?.()
@@ -893,7 +1120,16 @@ export function createSoulseekPlugin ({
         bytes: completedBytes,
         ingested: finalScan?.ingested || 0,
         items: finalScan?.items || [],
-        ...(single ? { placed: { file: [...placed][0], from: single.from, release: single.release, note: job.note || null } } : {})
+        ...(single
+          ? {
+              placed: {
+                file: [...placed][0],
+                from: single.from,
+                release: single.release,
+                note: job.note || null
+              }
+            }
+          : {})
       }
     } catch (err) {
       if (persistJobs && closed && !job.cancelled) {
@@ -919,7 +1155,7 @@ export function createSoulseekPlugin ({
     }
   }
 
-  function trimJobs () {
+  function trimJobs() {
     if (jobs.size <= 48) return
     for (const [id, j] of jobs) {
       if (j.status === 'done' || j.status === 'failed' || j.status === 'cancelled') {
@@ -932,7 +1168,7 @@ export function createSoulseekPlugin ({
     }
   }
 
-  async function mirror (payload = {}, ctx) {
+  async function mirror(payload = {}, ctx) {
     if (!configured()) {
       await ensureAddon()
       throw Object.assign(new Error('Soulseek is not configured'), { status: 400 })
@@ -949,27 +1185,34 @@ export function createSoulseekPlugin ({
       const normPath = filename.replace(/\\/g, '/')
       const base = basename(normPath)
       if (!base || !MEDIA_FILE.test(base)) continue
-      const size = typeof entry === 'object' && entry !== null && Number.isFinite(Number(entry.size)) && Number(entry.size) > 0
-        ? Math.trunc(Number(entry.size))
-        : known?.size || 0
+      const size =
+        typeof entry === 'object' &&
+        entry !== null &&
+        Number.isFinite(Number(entry.size)) &&
+        Number(entry.size) > 0
+          ? Math.trunc(Number(entry.size))
+          : known?.size || 0
       items.push({ filename, base: safeSegment(base, 'track.flac'), size })
     }
-    if (!items.length) throw Object.assign(new Error('files must list at least one audio file'), { status: 400 })
+    if (!items.length)
+      throw Object.assign(new Error('files must list at least one audio file'), { status: 400 })
 
     const c = await ensureLoggedIn()
     const callerId = typeof payload.id === 'string' ? payload.id.trim().toLowerCase() : ''
     const callerRelease = parseRelease(callerId) || parseRelease(payload.releaseId)
-    const rawTitle = typeof payload.title === 'string' ? payload.title.trim().slice(0, MAX_TITLE) : ''
+    const rawTitle =
+      typeof payload.title === 'string' ? payload.title.trim().slice(0, MAX_TITLE) : ''
     // A caller that names the track (`mb:<release>:s01e05`) gives its number to a lone file with none of its own.
     const callerTrack = Number(/:s\d{2}e(\d{2,3})$/.exec(callerId)?.[1]) || null
 
     const jobId = randomUUID()
     // The album's size once every file's size is known (from the caller, an earlier search or browse, or the peer as
     // each transfer starts); null until then, so a percentage is never computed against a partial sum.
-    const albumTotal = () => items.every(f => f.size > 0) ? items.reduce((sum, f) => sum + f.size, 0) : null
+    const albumTotal = () =>
+      items.every((f) => f.size > 0) ? items.reduce((sum, f) => sum + f.size, 0) : null
     const job = {
       jobId,
-      id: (callerId && ID.test(callerId)) ? callerId : callerRelease,
+      id: callerId && ID.test(callerId) ? callerId : callerRelease,
       title: rawTitle || peerFolderHint(items)?.album || 'Album download',
       plugin: 'soulseek',
       channel: true,
@@ -1019,27 +1262,37 @@ export function createSoulseekPlugin ({
     return { queued: true, job: publicSlskJob(job) }
   }
 
-  function cleanupDir (dir) {
-    try { rmSync(dir, { recursive: true, force: true }) } catch {}
+  function cleanupDir(dir) {
+    try {
+      rmSync(dir, { recursive: true, force: true })
+    } catch {}
   }
 
   // The place `filename` sorts at among the media files of its folder on the peer (1-based), from the peer's share
   // list (cached after a browse, else asked for now), or null. Names sort the way a person reads them, so "A2"
   // comes before "A10" and side A before side B.
-  async function folderPosition (username, filename) {
-    const norm = s => String(s).replace(/\\/g, '/')
+  async function folderPosition(username, filename) {
+    const norm = (s) => String(s).replace(/\\/g, '/')
     const want = norm(filename)
     const dir = want.slice(0, want.lastIndexOf('/') + 1)
-    const parts = s => s.toLowerCase().split(/(\d+)/).map((p, i) => (i % 2 ? Number(p) : p))
+    const parts = (s) =>
+      s
+        .toLowerCase()
+        .split(/(\d+)/)
+        .map((p, i) => (i % 2 ? Number(p) : p))
     const natural = (a, b) => {
       const x = parts(a)
       const y = parts(b)
-      for (let i = 0; i < Math.min(x.length, y.length); i++) if (x[i] !== y[i]) return x[i] < y[i] ? -1 : 1
+      for (let i = 0; i < Math.min(x.length, y.length); i++)
+        if (x[i] !== y[i]) return x[i] < y[i] ? -1 : 1
       return x.length - y.length
     }
     try {
       const { files } = await browse({ username })
-      const names = files.map(f => norm(f.filename)).filter(f => f.startsWith(dir) && !f.slice(dir.length).includes('/')).sort(natural)
+      const names = files
+        .map((f) => norm(f.filename))
+        .filter((f) => f.startsWith(dir) && !f.slice(dir.length).includes('/'))
+        .sort(natural)
       const at = names.indexOf(want)
       return at >= 0 ? at + 1 : null
     } catch {
@@ -1049,7 +1302,7 @@ export function createSoulseekPlugin ({
 
   // `idleMs`: how long a waiting or transferring job has gone without a phase change or a new byte, so a client can
   // tell a slow peer from a stuck one without comparing clocks.
-  function publicSlskJob ({ cancelled: _c, progressAt, ...rest }) {
+  function publicSlskJob({ cancelled: _c, progressAt, ...rest }) {
     const waiting = rest.status === 'queued' || rest.status === 'transferring'
     return {
       ...rest,
@@ -1058,21 +1311,25 @@ export function createSoulseekPlugin ({
     }
   }
 
-  function listJobs () {
+  function listJobs() {
     return [...jobs.values()].map(publicSlskJob)
   }
 
-  function getJob (jobId) {
+  function getJob(jobId) {
     const j = jobs.get(jobId)
     return j ? publicSlskJob(j) : null
   }
 
-  function cancelJob (jobId) {
+  function cancelJob(jobId) {
     const j = jobs.get(jobId)
     if (!j) return null
     const meta = jobMeta.get(jobId)
     // Cancel works until this album's own import starts: while it waits for another import, nothing is placed yet.
-    if (j.status === 'queued' || j.status === 'transferring' || (j.status === 'announcing' && j.phase === 'waiting')) {
+    if (
+      j.status === 'queued' ||
+      j.status === 'transferring' ||
+      (j.status === 'announcing' && j.phase === 'waiting')
+    ) {
       j.cancelled = true
       j.status = 'cancelled'
       notifyWake()
@@ -1092,7 +1349,7 @@ export function createSoulseekPlugin ({
     return publicSlskJob(j)
   }
 
-  function retryJob (jobId, ctx) {
+  function retryJob(jobId, ctx) {
     if (!persistJobs || closed) return null
     if (ctx) hostCtx = ctx
     const j = jobs.get(jobId)
@@ -1117,7 +1374,7 @@ export function createSoulseekPlugin ({
     return publicSlskJob(j)
   }
 
-  function resumePersisted (ctx) {
+  function resumePersisted(ctx) {
     if (ctx) hostCtx = ctx
     if (!persistJobs || closed || !configured()) return
     let started = false
@@ -1131,7 +1388,7 @@ export function createSoulseekPlugin ({
     if (started) onchange?.()
   }
 
-  function wakeJobs (ctx) {
+  function wakeJobs(ctx) {
     if (ctx) hostCtx = ctx
     notifyWake()
     if (!persistJobs || closed || !configured()) return 0
@@ -1145,7 +1402,8 @@ export function createSoulseekPlugin ({
         continue
       }
       const resumeQueued = j.status === 'queued'
-      const resumeTransient = j.status === 'failed' && meta.transientFailure && meta.autoResumes < MAX_AUTO_WAKE_RESUMES
+      const resumeTransient =
+        j.status === 'failed' && meta.transientFailure && meta.autoResumes < MAX_AUTO_WAKE_RESUMES
       if (resumeQueued || resumeTransient) {
         if (resumeTransient) meta.autoResumes++
         Object.assign(j, {
@@ -1169,7 +1427,7 @@ export function createSoulseekPlugin ({
     return active
   }
 
-  function configure ({ slskUser: nextUser, slskPass: nextPass, slskServer: nextServer } = {}) {
+  function configure({ slskUser: nextUser, slskPass: nextPass, slskServer: nextServer } = {}) {
     let changed = false
     if (nextUser !== undefined && String(nextUser).trim() !== creds.user) {
       creds.user = String(nextUser).trim()
@@ -1189,17 +1447,24 @@ export function createSoulseekPlugin ({
     if (changed) {
       closeClient()
       if (configured() && addonState === 'unloaded') {
-        ensureAddon().then(() => { onchange?.() }, () => {})
+        ensureAddon().then(
+          () => {
+            onchange?.()
+          },
+          () => {}
+        )
       }
       onchange?.()
       if (persistJobs) wakeJobs(hostCtx)
     }
   }
 
-  function info () {
+  function info() {
     // Probe addon availability lazily when configured, or report current known state without crashing.
     const isCfg = configured()
-    const activeJobs = [...jobs.values()].filter(j => j.status === 'queued' || j.status === 'transferring' || j.status === 'announcing').length
+    const activeJobs = [...jobs.values()].filter(
+      (j) => j.status === 'queued' || j.status === 'transferring' || j.status === 'announcing'
+    ).length
     if (addonState === 'unavailable') {
       return {
         status: 'unavailable',
@@ -1212,7 +1477,7 @@ export function createSoulseekPlugin ({
     }
     const st = client ? client.state() : null
     return {
-      status: !isCfg ? 'not configured' : (st?.logged_in ? 'connected' : 'configured'),
+      status: !isCfg ? 'not configured' : st?.logged_in ? 'connected' : 'configured',
       available: addonState === 'loaded' ? true : null,
       configured: isCfg,
       connected: Boolean(st?.logged_in),
@@ -1231,11 +1496,15 @@ export function createSoulseekPlugin ({
     }
   }
 
-  async function stop () {
+  async function stop() {
     closed = true
     for (const j of jobs.values()) {
       if (persistJobs) {
-        if (j.status === 'queued' || j.status === 'transferring' || (j.status === 'announcing' && j.phase === 'waiting')) {
+        if (
+          j.status === 'queued' ||
+          j.status === 'transferring' ||
+          (j.status === 'announcing' && j.phase === 'waiting')
+        ) {
           j.status = 'queued'
           j.phase = 'queued'
           j.speed = 0
@@ -1259,18 +1528,31 @@ export function createSoulseekPlugin ({
   if (persistJobs) loadPersistedJobs()
   // Probe addon availability lazily when configured so /v1/plugins stays unconfigured-inert when credentials are empty,
   // and reports `unavailable` when configured on a platform without a prebuild.
-  if (configured()) ensureAddon().then(() => { onchange?.() }, () => {})
+  if (configured())
+    ensureAddon().then(
+      () => {
+        onchange?.()
+      },
+      () => {}
+    )
 
   return {
     name: 'soulseek',
-    description: 'Finds and mirrors lossless albums from Soulseek peers into the one-level album staging folder',
-    async run (payload = {}, ctx) {
+    description:
+      'Finds and mirrors lossless albums from Soulseek peers into the one-level album staging folder',
+    async run(payload = {}, ctx) {
       if (!configured()) {
         await ensureAddon()
-        return { skipped: true, status: addonState === 'unavailable' ? 'unavailable' : 'not configured' }
+        return {
+          skipped: true,
+          status: addonState === 'unavailable' ? 'unavailable' : 'not configured'
+        }
       }
       if (payload?.action === 'browse') return browse(payload)
-      if (payload?.action === 'search' || (typeof payload?.query === 'string' && !Array.isArray(payload?.files))) {
+      if (
+        payload?.action === 'search' ||
+        (typeof payload?.query === 'string' && !Array.isArray(payload?.files))
+      ) {
         return search(payload)
       }
       if (Array.isArray(payload?.files)) {

@@ -1,5 +1,7 @@
-// MediaSource / ManagedMediaSource bridge with keyframe-safe QuotaExceededError eviction
+// MediaSource / ManagedMediaSource bridge with bounded QuotaExceededError eviction
 // and instant in-buffer seek range lookup for large 4K MKV remuxes.
+
+const MAX_QUOTA_RETRIES = 6
 
 export function isMseSupported(mime) {
   const MS = window.MediaSource || window.ManagedMediaSource
@@ -17,9 +19,17 @@ export function createMseBridge({ video, onPrimed, onFallback, onEvictCut, onReb
   let pendingEvictTo = 0
   let rustMaxEvictCap = 0
   let minPrimeLead = 0.04
+  let quotaRetries = 0
+  let retryTimer = 0
   let gen = 0
   let getNow = () => startAt
   let isPrimed = () => false
+
+  function clearRetryTimer() {
+    if (!retryTimer) return
+    clearTimeout(retryTimer)
+    retryTimer = 0
+  }
 
   function revokeUrl() {
     if (!msUrl) return
@@ -64,28 +74,34 @@ export function createMseBridge({ video, onPrimed, onFallback, onEvictCut, onReb
     }
   }
 
-  function handleAppendError(buf, err) {
-    if (err?.name === 'QuotaExceededError') {
-      buf.__retries = (buf.__retries || 0) + 1
-      if (sb && sb.buffered.length > 0 && buf.__retries <= 4) {
-        const now = isPrimed() ? getNow() : startAt
-        const keepBehind = Math.max(1.5, 5 - buf.__retries)
-        const b0 = sb.buffered.start(0)
-        const bEnd = sb.buffered.end(sb.buffered.length - 1)
-        onEvictCut?.(now, keepBehind, b0, bEnd)
-        const cut = safeEvictCut(now, keepBehind)
-        if (cut > 0) {
-          queue.unshift(buf)
-          if (applyEvict(cut)) return
-        }
-      }
-      if (isPrimed()) {
-        if (queue.length < 24) queue.unshift(buf)
-        setTimeout(() => drain(), 250)
-        return
-      }
+  function handleAppendError(err) {
+    if (err?.name !== 'QuotaExceededError') {
+      clearRetryTimer()
+      onFallback?.(getNow())
+      return
     }
-    onFallback?.(getNow())
+    quotaRetries++
+    if (quotaRetries > MAX_QUOTA_RETRIES) {
+      clearRetryTimer()
+      onFallback?.(getNow())
+      return
+    }
+    if (sb && sb.buffered.length > 0) {
+      const now = isPrimed() ? getNow() : startAt
+      const keepBehind = Math.max(1.5, 5 - quotaRetries)
+      const b0 = sb.buffered.start(0)
+      const bEnd = sb.buffered.end(sb.buffered.length - 1)
+      onEvictCut?.(now, keepBehind, b0, bEnd)
+      const cut = safeEvictCut(now, keepBehind)
+      if (cut > 0 && applyEvict(cut)) return
+    }
+    if (!retryTimer) {
+      const myGen = gen
+      retryTimer = setTimeout(() => {
+        retryTimer = 0
+        if (gen === myGen) drain()
+      }, 250)
+    }
   }
 
   function drain() {
@@ -96,11 +112,14 @@ export function createMseBridge({ video, onPrimed, onFallback, onEvictCut, onReb
       if (applyEvict(cut)) return
     }
     if (queue.length === 0) return
-    const buf = queue.shift()
+    const head = queue[0]
     try {
-      sb.appendBuffer(buf)
+      sb.appendBuffer(head)
+      queue.shift()
+      quotaRetries = 0
+      clearRetryTimer()
     } catch (err) {
-      handleAppendError(buf, err)
+      handleAppendError(err)
     }
   }
 
@@ -118,11 +137,14 @@ export function createMseBridge({ video, onPrimed, onFallback, onEvictCut, onReb
 
   function setup(opts) {
     gen++
+    clearRetryTimer()
     const myGen = gen
     startAt = opts.startAt || 0
     minPrimeLead = opts.minPrimeLead ?? 0.04
     getNow = opts.getNow || (() => startAt)
     isPrimed = opts.isPrimed || (() => false)
+    quotaRetries = 0
+    rustMaxEvictCap = 0
     video.pause()
     video.playbackRate = 1
     video.muted = true
@@ -172,6 +194,9 @@ export function createMseBridge({ video, onPrimed, onFallback, onEvictCut, onReb
   return {
     setup,
     reuseOrSetup(opts) {
+      clearRetryTimer()
+      quotaRetries = 0
+      rustMaxEvictCap = 0
       if (ms?.readyState === 'open' && sb) {
         try {
           video.pause()
@@ -201,13 +226,9 @@ export function createMseBridge({ video, onPrimed, onFallback, onEvictCut, onReb
       queue.push(buf)
       drain()
     },
-    requestEvict(evictTo, maxEvictCap) {
-      if (typeof maxEvictCap === 'number' && maxEvictCap > 0) rustMaxEvictCap = maxEvictCap
-      if (evictTo > 0 && !applyEvict(evictTo)) pendingEvictTo = evictTo
-    },
     applySyncCtrl(m, s) {
-      if (m.evictTo > 0 && !applyEvict(m.evictTo)) pendingEvictTo = m.evictTo
       if (typeof m.maxEvictCap === 'number' && m.maxEvictCap > 0) rustMaxEvictCap = m.maxEvictCap
+      if (m.evictTo > 0 && !applyEvict(m.evictTo)) pendingEvictTo = m.evictTo
       if (!s.primed || s.paused || s.rebuffering || video.seeking) return
       if (m.snapTo >= 0) {
         drain()
@@ -230,11 +251,13 @@ export function createMseBridge({ video, onPrimed, onFallback, onEvictCut, onReb
     },
     drain,
     finalizePrime,
-    isReady() {
-      return ready
-    },
-    hasQueued() {
-      return queue.length > 0
+    isReady: () => ready,
+    hasQueued: () => queue.length > 0,
+    hasBufferedAt(atTime) {
+      for (let i = 0; i < video.buffered.length; i++) {
+        if (atTime >= video.buffered.start(i) && atTime + 0.25 <= video.buffered.end(i)) return true
+      }
+      return false
     },
     bufferedAhead(atTime) {
       if (!sb) return 0
@@ -268,6 +291,9 @@ export function createMseBridge({ video, onPrimed, onFallback, onEvictCut, onReb
     },
     teardown() {
       gen++
+      clearRetryTimer()
+      quotaRetries = 0
+      rustMaxEvictCap = 0
       sb = null
       ms = null
       queue = []

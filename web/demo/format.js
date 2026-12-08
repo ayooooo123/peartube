@@ -80,10 +80,42 @@ export function languageName(code) {
 
 export function formatTrackOption(track, idx, kind) {
   const fallback = kind === 'audio' ? `Audio ${idx + 1}` : `Subtitle ${idx + 1}`
-  const lang = languageName(track.language) || fallback
+  const title = String(track.title || track.name || '').trim()
+  const lang = languageName(track.language) || (!title ? fallback : '')
   const layout = kind === 'audio' ? formatChannels(track.channels) : ''
   const codec = formatCodec(track.codec)
-  return [lang, layout, codec].filter(Boolean).join(' · ')
+  return [title, lang, layout, codec].filter(Boolean).join(' · ')
+}
+
+export function validateMediaUrl(raw, baseHref) {
+  const trimmed = String(raw || '').trim()
+  if (!trimmed) return { ok: false, error: 'Enter a media URL.' }
+  let parsed
+  try {
+    parsed = new URL(trimmed, baseHref)
+  } catch (err) {
+    void err
+    return { ok: false, error: 'Invalid media URL.' }
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return {
+      ok: false,
+      error: `Unsupported URL scheme (${parsed.protocol}). Only http:// and https:// URLs are allowed.`
+    }
+  }
+  const hasExplicitScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)
+  if (!hasExplicitScheme && baseHref) {
+    try {
+      const base = new URL(baseHref)
+      if (parsed.origin !== base.origin) {
+        return { ok: false, error: 'Relative media paths must resolve to the same origin.' }
+      }
+    } catch (err) {
+      void err
+      return { ok: false, error: 'Invalid base origin for relative URL.' }
+    }
+  }
+  return { ok: true, href: parsed.href }
 }
 
 export function formatColorSignal(vc) {

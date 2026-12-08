@@ -1,7 +1,13 @@
 // Standalone PearTube WASM browser demo UI wiring: drag-and-drop / file picker,
 // ?url= HTTP Range loader, track & chapter selectors, and live telemetry HUD.
 import { createDemoPlayer } from './player-session.js'
-import { chapterGaps, formatBytes, formatClock, formatTrackOption } from './format.js'
+import {
+  chapterGaps,
+  formatBytes,
+  formatClock,
+  formatTrackOption,
+  validateMediaUrl
+} from './format.js'
 
 // Optional externally hosted open-license sample clips (kept empty in git; see DEPLOY.md).
 const SAMPLES = []
@@ -62,19 +68,6 @@ let dragDepth = 0
 
 if (location.protocol === 'file:') {
   els.fileProtoBanner.hidden = false
-}
-
-function measuredWasmTransferBytes(tier) {
-  if (typeof performance.getEntriesByType !== 'function') return 0
-  const needle = tier === 'full' ? '/peartube_web.wasm' : '/peartube_web_lite.wasm'
-  const entries = performance.getEntriesByType('resource')
-  for (let i = entries.length - 1; i >= 0; i--) {
-    const e = entries[i]
-    if (typeof e.name === 'string' && e.name.includes(needle) && e.transferSize > 0) {
-      return e.transferSize
-    }
-  }
-  return 0
 }
 
 function showToast(text, isErr = false) {
@@ -151,17 +144,18 @@ function populateChapters(chapters, duration) {
 
 function renderTelemetry(t) {
   const isFull = t.tier === 'full'
-  const wireBytes = measuredWasmTransferBytes(t.tier)
-  const wireText = wireBytes > 0 ? ` · wire ${formatBytes(wireBytes)}` : ''
+  const encodedBytes = isFull ? t.fullEncodedBytes : t.liteEncodedBytes
   els.tierPill.className = isFull ? 'pill pill-full' : 'pill pill-lite'
   els.tierPill.textContent = isFull ? 'full · 3.36 MB br' : 'lite · 909 KB br'
 
   els.hudTier.textContent = isFull
-    ? `full · 3.36 MB br / 10.44 MB raw${t.upgraded ? ' (lazy)' : ''}`
-    : 'lite · 909 KB br / 2.30 MB raw'
-  const heapText = t.wasmHeapBytes > 0 ? `Heap ${formatBytes(t.wasmHeapBytes)}` : 'Ready'
-  const blockText = t.cachedBlocks > 0 ? ` · ${t.cachedBlocks}×2 MiB cached` : ''
-  els.hudTierSub.textContent = `${heapText}${blockText}${wireText}`
+    ? `full · Build 3.36 MB br / 10.44 MB raw${t.upgraded ? ' (lazy)' : ''}`
+    : 'lite · Build 909 KB br / 2.30 MB raw'
+  const tierParts = [isFull ? 'SW video decoders loaded' : '0 SW video decoders']
+  if (t.wasmHeapBytes > 0) tierParts.push(`Heap ${formatBytes(t.wasmHeapBytes)}`)
+  if (t.cachedBlocks > 0) tierParts.push(`${t.cachedBlocks}×2 MiB cached`)
+  if (encodedBytes > 0) tierParts.push(`Encoded payload ${formatBytes(encodedBytes)}`)
+  els.hudTierSub.textContent = tierParts.join(' · ')
 
   els.hudVideo.textContent = t.videoPath || 'Idle'
   const vMeta = [t.videoCodec, t.resolution, t.colorSignal].filter(Boolean).join(' · ')
@@ -183,8 +177,8 @@ function renderTelemetry(t) {
 
   const openStr = t.openLatencyMs !== null ? `${t.openLatencyMs} ms` : '—'
   const seekStr = t.lastSeekLatencyMs !== null ? `${t.lastSeekLatencyMs} ms` : '—'
-  els.hudLatency.textContent = `Open: ${openStr} · Seek: ${seekStr}`
-  els.hudLatencySub.textContent = 'First frame & O(1) byte-range seek timing'
+  els.hudLatency.textContent = `Open: ${openStr} · Seek ready: ${seekStr}`
+  els.hudLatencySub.textContent = 'First frame & seek-to-ready timing'
 
   els.hudSource.textContent = t.sourceName || 'No media loaded'
   if (t.sourceKind === 'local') {
@@ -252,6 +246,16 @@ function openPickedFile(file) {
   player.openFile(file)
 }
 
+function openValidatedUrl(raw, label) {
+  const checked = validateMediaUrl(raw, document.baseURI)
+  if (!checked.ok) {
+    showToast(checked.error, true)
+    return false
+  }
+  showToast(label ? `Opening ${label}…` : 'Opening HTTP Range URL…', false)
+  return player.openUrl(checked.href, label)
+}
+
 els.openFileBtn.addEventListener('click', () => els.fileInput.click())
 els.dropPickBtn.addEventListener('click', () => els.fileInput.click())
 els.fileInput.addEventListener('change', () => {
@@ -269,10 +273,7 @@ els.toggleUrlBtn.addEventListener('click', () => {
 
 els.urlBar.addEventListener('submit', (ev) => {
   ev.preventDefault()
-  const raw = els.urlInput.value.trim()
-  if (!raw) return
-  showToast('Opening HTTP Range URL…', false)
-  player.openUrl(raw)
+  openValidatedUrl(els.urlInput.value)
 })
 
 els.playBtn.addEventListener('click', () => player.togglePlay())
@@ -371,6 +372,10 @@ window.addEventListener('keydown', (ev) => {
   }
 })
 
+window.addEventListener('pagehide', (ev) => {
+  if (!ev.persisted) player.dispose()
+})
+
 if (SAMPLES.length > 0) {
   els.sampleBar.hidden = false
   for (const sample of SAMPLES) {
@@ -378,10 +383,7 @@ if (SAMPLES.length > 0) {
     btn.type = 'button'
     btn.className = 'btn btn-subtle'
     btn.textContent = sample.label
-    btn.addEventListener('click', () => {
-      showToast(`Opening ${sample.label}…`, false)
-      player.openUrl(sample.url, sample.label)
-    })
+    btn.addEventListener('click', () => openValidatedUrl(sample.url, sample.label))
     els.sampleBar.append(btn)
   }
 }
@@ -389,5 +391,5 @@ if (SAMPLES.length > 0) {
 const queryUrl = new URLSearchParams(location.search).get('url')
 if (queryUrl) {
   els.urlInput.value = queryUrl
-  player.openUrl(queryUrl)
+  openValidatedUrl(queryUrl)
 }

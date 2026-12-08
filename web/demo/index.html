@@ -32,7 +32,7 @@
     <script>if(location.protocol==='file:')document.getElementById('fileProtoBanner').hidden=false</script>
 
     <form id="urlBar" class="url-bar" hidden>
-      <input id="urlInput" class="input" type="url" placeholder="https://example.com/clip.mkv (requires HTTPS, CORS &amp; Range 206)" aria-label="Media HTTP Range URL">
+      <input id="urlInput" class="input" type="text" inputmode="url" placeholder="https://example.com/clip.mkv or ../samples/clip.mkv (CORS &amp; Range 206)" aria-label="Media HTTP Range URL">
       <button class="btn btn-primary" type="submit">Load</button>
     </form>
 
@@ -100,7 +100,7 @@
     <section class="hud" aria-label="Live player telemetry">
       <article class="hud-card">
         <div class="hud-label">WASM Engine Tier</div>
-        <div id="hudTier" class="hud-value">lite · 909 KB br / 2.30 MB raw</div>
+        <div id="hudTier" class="hud-value">lite · Build 909 KB br / 2.30 MB raw</div>
         <div id="hudTierSub" class="hud-sub">0 SW video decoders · lazy full upgrade on demand</div>
       </article>
 
@@ -124,8 +124,8 @@
 
       <article class="hud-card">
         <div class="hud-label">Measured Latency</div>
-        <div id="hudLatency" class="hud-value">Open: &mdash; &middot; Seek: &mdash;</div>
-        <div id="hudLatencySub" class="hud-sub">First frame &amp; O(1) byte-range seek timing</div>
+        <div id="hudLatency" class="hud-value">Open: &mdash; &middot; Seek ready: &mdash;</div>
+        <div id="hudLatencySub" class="hud-sub">First frame &amp; seek-to-ready timing</div>
       </article>
 
       <article class="hud-card">

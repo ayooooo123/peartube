@@ -1,4 +1,4 @@
-// PTS-sorted software/WebCodecs video frame queue and clock-message builder.
+// PTS-sorted software/WebCodecs video frame queue, session state, and clock-message builder.
 
 export function newSessionState(seq) {
   return {
@@ -12,6 +12,7 @@ export function newSessionState(seq) {
     subStream: -1,
     useMse: false,
     mseSupported: false,
+    mseFailed: false,
     webCodecsSupported: false,
     allowWebCodecs: false,
     usingWebCodecs: false,
@@ -69,6 +70,39 @@ export function resolveVideoPath(s, renderer) {
   return 'WASM SIMD SW + 2D'
 }
 
+export function buildMseSetupOpts({ s, startAt, getNow }) {
+  return {
+    startAt,
+    mime: s.manifest?.mseType,
+    duration: s.duration,
+    minPrimeLead: s.manifest?.rules?.minMsePrimeLeadSec ?? 0.04,
+    getNow,
+    isPrimed: () => Boolean(s?.primed)
+  }
+}
+
+export function buildTrackCommand(cmd, s, time) {
+  return {
+    cmd,
+    seq: s.seq,
+    time,
+    videoStream: s.videoStream,
+    audioStream: s.audioStream,
+    subStream: s.subStream,
+    useMse: s.useMse,
+    allowWebCodecs: s.allowWebCodecs
+  }
+}
+
+export function releaseStaleTransferables(m, videoQueue, post) {
+  if (m.hwFrame) videoQueue.release(m)
+  else if (m.type === 'videoFrame' && m.buf?.byteLength) {
+    post({ cmd: 'recycleVideo', buf: m.buf }, [m.buf])
+  } else if (m.type === 'audioChunk' && m.buf?.byteLength) {
+    post({ cmd: 'recycleAudio', buf: m.buf }, [m.buf])
+  }
+}
+
 export function buildClockPayload({ s, video, mse, audio, timeSecs, playing, extra }) {
   const pf = performance.now()
   const hasBuf = s.useMse && video.buffered.length > 0
@@ -100,7 +134,7 @@ export function buildClockPayload({ s, video, mse, audio, timeSecs, playing, ext
   }
 }
 
-export function createVideoQueue({ renderer, post }) {
+export function createVideoQueue({ renderer, post, onRenderError }) {
   const frames = []
   let lastPts = null
   let drawn = 0
@@ -122,14 +156,26 @@ export function createVideoQueue({ renderer, post }) {
     }
   }
 
+  function clear() {
+    while (frames.length > 0) release(frames.shift())
+    lastPts = null
+    drawn = 0
+  }
+
   return {
+    release,
     push(frame, crop, videoColor) {
       let ins = frames.length
       while (ins > 0 && frames[ins - 1].pts > frame.pts) ins--
       frames.splice(ins, 0, frame)
       if (drawn === 0) {
-        renderer.draw(frames[0], crop, videoColor)
-        drawn++
+        try {
+          renderer.draw(frames[0], crop, videoColor)
+          drawn++
+        } catch (err) {
+          clear()
+          onRenderError?.(err)
+        }
       }
     },
     step(now, crop, videoColor) {
@@ -142,18 +188,19 @@ export function createVideoQueue({ renderer, post }) {
         lastPts = f.pts
         pick = f
       }
-      if (pick) {
+      if (!pick) return consumedSec
+      try {
         renderer.draw(pick, crop, videoColor)
         drawn++
+      } catch (err) {
+        clear()
+        onRenderError?.(err)
+      } finally {
         release(pick)
       }
       return consumedSec
     },
-    clear() {
-      while (frames.length > 0) release(frames.shift())
-      lastPts = null
-      drawn = 0
-    },
+    clear,
     size: () => frames.length,
     drawnCount: () => drawn
   }

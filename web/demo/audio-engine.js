@@ -84,6 +84,7 @@ export function createAudioEngine({ onConsumed, onUnlocked }) {
   let baseCtx = 0
   let lastAudioPts = 0
   const nodes = []
+  const activeNodes = new Set()
   const ring = []
   const pending = []
 
@@ -147,9 +148,11 @@ export function createAudioEngine({ onConsumed, onUnlocked }) {
 
   function stopNodes() {
     for (const rec of nodes) {
+      activeNodes.delete(rec)
       try {
-        rec.node.stop()
+        rec.node.onended = null
         rec.node.disconnect()
+        rec.node.stop()
       } catch (err) {
         void err
       }
@@ -164,10 +167,19 @@ export function createAudioEngine({ onConsumed, onUnlocked }) {
     node.buffer = buf
     node.connect(gainNode)
     const rec = { node, startCtx, endCtx: startCtx + dur, pts: pts + offsetInBuf, dur }
+    activeNodes.add(rec)
     nodes.push(rec)
     node.onended = () => {
+      if (!activeNodes.has(rec)) return
+      activeNodes.delete(rec)
       const idx = nodes.indexOf(rec)
       if (idx !== -1) nodes.splice(idx, 1)
+      try {
+        node.onended = null
+        node.disconnect()
+      } catch (err) {
+        void err
+      }
       onConsumed?.(rec.dur)
     }
     node.start(startCtx, offsetInBuf)

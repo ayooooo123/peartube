@@ -19,6 +19,8 @@ export function createTelemetryTracker(onTelemetry) {
     subKind: '',
     wasmHeapBytes: 0,
     cachedBlocks: 0,
+    liteEncodedBytes: 0,
+    fullEncodedBytes: 0,
     openLatencyMs: null,
     lastSeekLatencyMs: null
   }
@@ -50,6 +52,11 @@ export function createTelemetryTracker(onTelemetry) {
       if (mem.tier) setTier(mem.tier)
       data.wasmHeapBytes = mem.wasm || 0
       data.cachedBlocks = mem.blocks || 0
+      emit()
+    },
+    setWasmTiming(timing) {
+      if (timing.liteEncodedBytes > 0) data.liteEncodedBytes = timing.liteEncodedBytes
+      if (timing.fullEncodedBytes > 0) data.fullEncodedBytes = timing.fullEncodedBytes
       emit()
     },
     startOpen(sourceKind, sourceName) {

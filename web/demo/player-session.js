@@ -8,12 +8,15 @@ import { createSubtitleOverlay } from './subtitles.js'
 import { createTelemetryTracker } from './telemetry.js'
 import {
   buildClockPayload,
+  buildMseSetupOpts,
   buildStateSnapshot,
+  buildTrackCommand,
   createVideoQueue,
   newSessionState,
+  releaseStaleTransferables,
   resolveVideoPath
 } from './video-queue.js'
-import { chapterList, fileExt } from './format.js'
+import { chapterList, fileExt, validateMediaUrl } from './format.js'
 
 export function createDemoPlayer(opts) {
   const { video, glCanvas, canvas2d, subCanvas, subText, workerUrl, wasmUrl, callbacks } = opts
@@ -33,7 +36,15 @@ export function createDemoPlayer(opts) {
     }
   }
 
-  const videoQueue = createVideoQueue({ renderer, post })
+  const videoQueue = createVideoQueue({
+    renderer,
+    post,
+    onRenderError: (err) => {
+      close()
+      callbacks?.onError?.('Video render error: ' + (err?.message || 'failed'))
+    }
+  })
+
   const audio = createAudioEngine({
     onConsumed: (dur) => {
       if (s) s.consumedAudioSec += dur
@@ -119,19 +130,11 @@ export function createDemoPlayer(opts) {
     syncWorkerClock(currentMediaTime(), !s.paused)
     telemetry.recordFrameLatency()
     post({ cmd: 'mem' })
+    post({ cmd: 'wasmTiming' })
     emitState()
   }
 
-  function mseSetupOpts(startAt) {
-    return {
-      startAt,
-      mime: s.manifest?.mseType,
-      duration: s.duration,
-      minPrimeLead: s.manifest?.rules?.minMsePrimeLeadSec ?? 0.04,
-      getNow: currentMediaTime,
-      isPrimed: () => Boolean(s?.primed)
-    }
-  }
+  const mseSetupOpts = (startAt) => buildMseSetupOpts({ s, startAt, getNow: currentMediaTime })
 
   function resetMediaOutputs(targetSecs) {
     if (!s) return
@@ -151,21 +154,12 @@ export function createDemoPlayer(opts) {
     if (s.useMse) mse.reuseOrSetup(mseSetupOpts(targetSecs))
   }
 
-  function postTrackCmd(cmd, time) {
-    post({
-      cmd,
-      seq: s.seq,
-      time,
-      videoStream: s.videoStream,
-      audioStream: s.audioStream,
-      subStream: s.subStream,
-      useMse: s.useMse,
-      allowWebCodecs: s.allowWebCodecs
-    })
-  }
+  const postTrackCmd = (cmd, time) => post(buildTrackCommand(cmd, s, time))
 
   function fallbackSw(atSecs) {
     if (!s?.useMse) return
+    s.mseFailed = true
+    s.mseSupported = false
     s.useMse = false
     mse.teardown()
     s.allowWebCodecs = Boolean(s.manifest?.webCodecs && s.webCodecsSupported)
@@ -176,37 +170,33 @@ export function createDemoPlayer(opts) {
     postTrackCmd('seek', atSecs)
   }
 
-  function enterRebuffer() {
-    if (!s || s.rebuffering || !s.primed || s.paused || s.seeking || s.eof || !s.useMse) return
-    s.rebuffering = true
-    s.freeBaseMedia = video.currentTime > 0 ? video.currentTime : s.freeBaseMedia
+  function setRebufferState(active, snapTo) {
+    if (!s || s.rebuffering === active) return
+    if (active && (!s.primed || s.paused || s.seeking || s.eof || !s.useMse)) return
+    s.rebuffering = active
+    s.status = active ? 'Buffering…' : ''
     s.freeBasePerf = performance.now()
-    video.pause()
-    audio.suspend()
-    s.status = 'Buffering…'
-    syncWorkerClock(s.freeBaseMedia, !s.paused)
-    emitState()
-  }
-
-  function applyRebufferExit(snapTo) {
-    if (!s?.rebuffering) return
-    s.rebuffering = false
-    s.status = ''
-    s.freeBasePerf = performance.now()
-    s.lastMseAdvanceWall = s.freeBasePerf
-    if (typeof snapTo === 'number' && snapTo >= 0) {
-      try {
-        video.currentTime = snapTo
-        s.freeBaseMedia = snapTo
-        s.lastMseTime = snapTo
-      } catch (err) {
-        void err
+    if (active) {
+      s.freeBaseMedia = video.currentTime > 0 ? video.currentTime : s.freeBaseMedia
+      video.pause()
+      audio.suspend()
+      syncWorkerClock(s.freeBaseMedia, !s.paused)
+    } else {
+      s.lastMseAdvanceWall = s.freeBasePerf
+      if (typeof snapTo === 'number' && snapTo >= 0) {
+        try {
+          video.currentTime = snapTo
+          s.freeBaseMedia = snapTo
+          s.lastMseTime = snapTo
+        } catch (err) {
+          void err
+        }
       }
-    }
-    if (!s.paused) {
-      audio.resumeAt(s.freeBaseMedia)
-      video.play().catch(() => {})
-      syncWorkerClock(s.freeBaseMedia, true)
+      if (!s.paused) {
+        audio.resumeAt(s.freeBaseMedia)
+        video.play().catch(() => {})
+        syncWorkerClock(s.freeBaseMedia, true)
+      }
     }
     emitState()
   }
@@ -264,7 +254,7 @@ export function createDemoPlayer(opts) {
       webCodecsSupported: Boolean(m.webCodecsSupported)
     })
     s.mseSupported = Boolean(
-      isMseSupported(mf.mseType) && (s.videoStream >= 0 || mf.defaultAudio >= 0)
+      !s.mseFailed && isMseSupported(mf.mseType) && (s.videoStream >= 0 || mf.defaultAudio >= 0)
     )
     s.useMse = s.mseSupported
     s.allowWebCodecs = Boolean(!s.useMse && s.videoStream >= 0 && s.webCodecsSupported)
@@ -278,25 +268,24 @@ export function createDemoPlayer(opts) {
     s.status = 'Starting playback…'
     telemetry.updateTracks(s, videoPath())
     post({ cmd: 'mem' })
+    post({ cmd: 'wasmTiming' })
     emitState()
     postTrackCmd('start', 0)
-  }
-
-  function handleMseCtrl(m) {
-    if (m.exitRebuffer && s.rebuffering) applyRebufferExit(m.snapTo)
-    if (s.useMse) mse.applySyncCtrl(m, s)
   }
 
   function handleMediaEvent(m) {
     if (m.type === 'manifest') handleManifest(m)
     else if (m.type === 'mseInit' || m.type === 'mseSeg') mse.enqueue(m.buf, m.maxEvictCap)
-    else if (m.type === 'mseCtrl') handleMseCtrl(m)
-    else if (m.type === 'webCodecsError') {
+    else if (m.type === 'mseCtrl') {
+      if (m.exitRebuffer && s.rebuffering) setRebufferState(false, m.snapTo)
+      if (s.useMse) mse.applySyncCtrl(m, s)
+    } else if (m.type === 'webCodecsError') {
+      // One-way fallback: if MSE already failed, advance directly to SW decode instead of re-entering MSE.
       Object.assign(s, {
         webCodecsSupported: false,
         allowWebCodecs: false,
         usingWebCodecs: false,
-        useMse: s.mseSupported
+        useMse: Boolean(s.mseSupported && !s.mseFailed)
       })
       telemetry.setVideoPath(videoPath())
       seek(currentMediaTime(), { forceFull: true })
@@ -324,7 +313,6 @@ export function createDemoPlayer(opts) {
         : { x: m.left, y: m.top, w: m.right - m.left, h: m.bottom - m.top, cw: m.w, ch: m.h }
     } else if (m.type === 'flushed' && s.primed) {
       s.status = ''
-      telemetry.recordFrameLatency()
       emitState()
     } else if (m.type === 'eof') {
       s.eof = true
@@ -336,9 +324,17 @@ export function createDemoPlayer(opts) {
 
   worker.onmessage = (ev) => {
     const m = ev.data || {}
-    if (m.type === 'warm') return telemetry.setTier(m.tier)
+    if (m.type === 'warm') {
+      telemetry.setTier(m.tier)
+      post({ cmd: 'wasmTiming' })
+      return
+    }
     if (m.type === 'mem') return telemetry.setMem(m)
-    if (!s || (m.seq && m.seq !== s.seq)) return
+    if (m.type === 'wasmTiming') return telemetry.setWasmTiming(m)
+    if (!s || (m.seq && m.seq !== s.seq)) {
+      releaseStaleTransferables(m, videoQueue, post)
+      return
+    }
     if (m.type === 'stage') {
       if (!s.primed && m.status) {
         s.status = m.status
@@ -347,6 +343,7 @@ export function createDemoPlayer(opts) {
       if (/full codec/i.test(m.status || '')) {
         telemetry.markUpgraded()
         post({ cmd: 'mem' })
+        post({ cmd: 'wasmTiming' })
       }
       return
     }
@@ -359,7 +356,10 @@ export function createDemoPlayer(opts) {
     handleMediaEvent(m)
   }
 
-  worker.onerror = (err) => callbacks?.onError?.('Worker error: ' + (err?.message || 'failed'))
+  worker.onerror = (err) => {
+    close()
+    callbacks?.onError?.('Worker error: ' + (err?.message || 'failed'))
+  }
   post({ cmd: 'warmup', wasmUrl })
 
   video.addEventListener('loadeddata', () => tryPrime())
@@ -370,10 +370,7 @@ export function createDemoPlayer(opts) {
   video.addEventListener('waiting', () => {
     if (!s?.useMse || video.seeking || mse.hasQueued()) return
     const checkAt = video.currentTime > 0 ? video.currentTime : currentMediaTime()
-    for (let i = 0; i < video.buffered.length; i++) {
-      if (checkAt >= video.buffered.start(i) && checkAt + 0.25 <= video.buffered.end(i)) return
-    }
-    enterRebuffer()
+    if (!mse.hasBufferedAt(checkAt)) setRebufferState(true)
   })
 
   function close() {
@@ -401,19 +398,12 @@ export function createDemoPlayer(opts) {
     s.raf = requestAnimationFrame(tick)
     s.creditTimer = setInterval(() => {
       if (!s?.primed) return
-      const vSec = s.consumedVideoSec
-      const aSec = s.consumedAudioSec
+      const extra = { cmd: 'consumed', videoSec: s.consumedVideoSec, audioSec: s.consumedAudioSec }
       s.consumedVideoSec = 0
       s.consumedAudioSec = 0
-      syncWorkerClock(currentMediaTime(), !s.paused, {
-        cmd: 'consumed',
-        videoSec: vSec,
-        audioSec: aSec
-      })
+      syncWorkerClock(currentMediaTime(), !s.paused, extra)
     }, 250)
-    s.memTimer = setInterval(() => {
-      if (s?.primed) post({ cmd: 'mem' })
-    }, 2000)
+    s.memTimer = setInterval(() => s?.primed && post({ cmd: 'mem' }), 2000)
     emitState()
     post({ ...openMsg, cmd: 'open', seq, wasmUrl })
   }
@@ -471,10 +461,19 @@ export function createDemoPlayer(opts) {
         ext: fileExt(file.name)
       })
     },
-    openUrl(url, label) {
-      if (!url) return
+    openUrl(rawUrl, label) {
+      const baseHref = typeof document !== 'undefined' ? document.baseURI : undefined
+      const checked = validateMediaUrl(rawUrl, baseHref)
+      if (!checked.ok) {
+        callbacks?.onError?.(checked.error)
+        return false
+      }
       post({ cmd: 'clearLocalFile' })
-      startSession('http', label || url, { streamUrl: url, ext: fileExt(url) })
+      startSession('http', label || checked.href, {
+        streamUrl: checked.href,
+        ext: fileExt(checked.href)
+      })
+      return true
     },
     togglePlay() {
       if (!s) return
@@ -520,7 +519,7 @@ export function createDemoPlayer(opts) {
       if (s) s.seeking = Boolean(f)
     },
     close,
-    dispose() {
+    dispose: () => {
       close()
       audio.dispose()
       worker.terminate()

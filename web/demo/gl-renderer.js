@@ -1,5 +1,5 @@
 // WebGL2 (R8) / WebGL1 (LUMINANCE) planar YUV420P & WebCodecs VideoFrame RGBA renderer,
-// with 2D canvas fallback and WebGL context-loss recovery.
+// with accurate YUV420P->RGBA 2D canvas fallback and WebGL context-loss recovery.
 
 const VERT_SRC =
   'precision highp float;' +
@@ -31,6 +31,48 @@ const FRAG_BODY =
   'else{rgb=vec3(y+1.5748*v,y-0.18732427*u-0.46812427*v,y+1.8556*u);}' +
   'gl_FragColor=vec4(clamp(rgb,0.0,1.0),1.0);}'
 
+function clampByte(v) {
+  if (v <= 0) return 0
+  if (v >= 255) return 255
+  return Math.round(v)
+}
+
+function matrixCoeffs(matrix) {
+  if (matrix === 1) return { rv: 1.402, gu: 0.34413629, gv: 0.71413629, bu: 1.772 }
+  if (matrix === 2) return { rv: 1.4746, gu: 0.16455313, gv: 0.57135313, bu: 1.8814 }
+  return { rv: 1.5748, gu: 0.18732427, gv: 0.46812427, bu: 1.8556 }
+}
+
+export function yuv420pToRgba({ src, width, height, matrix = 0, fullRange = false, dst }) {
+  const cw = (width + 1) >> 1
+  const ch = (height + 1) >> 1
+  const yLen = width * height
+  const cLen = cw * ch
+  if (src.byteLength < yLen + cLen * 2 || dst.byteLength < yLen * 4) return false
+  const c = matrixCoeffs(matrix)
+  const yScale = fullRange ? 1 : 255 / 219
+  const cScale = fullRange ? 1 : 255 / 224
+  const yOff = fullRange ? 0 : 16
+  const uBase = yLen
+  const vBase = yLen + cLen
+  for (let row = 0; row < height; row++) {
+    const yRow = row * width
+    const cRow = (row >> 1) * cw
+    for (let col = 0; col < width; col++) {
+      const y = (src[yRow + col] - yOff) * yScale
+      const ci = cRow + (col >> 1)
+      const u = (src[uBase + ci] - 128) * cScale
+      const v = (src[vBase + ci] - 128) * cScale
+      const out = (yRow + col) * 4
+      dst[out] = clampByte(y + c.rv * v)
+      dst[out + 1] = clampByte(y - c.gu * u - c.gv * v)
+      dst[out + 2] = clampByte(y + c.bu * u)
+      dst[out + 3] = 255
+    }
+  }
+  return true
+}
+
 function createTexture(gl, unit) {
   gl.activeTexture(gl.TEXTURE0 + unit)
   const tex = gl.createTexture()
@@ -42,6 +84,18 @@ function createTexture(gl, unit) {
   return tex
 }
 
+function compileShader(gl, type, src) {
+  const sh = gl.createShader(type)
+  if (!sh) return null
+  gl.shaderSource(sh, src)
+  gl.compileShader(sh)
+  if (gl.getShaderParameter && !gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+    gl.deleteShader(sh)
+    return null
+  }
+  return sh
+}
+
 function initGlContext(glCanvas) {
   const opts = {
     alpha: false,
@@ -51,20 +105,25 @@ function initGlContext(glCanvas) {
     preserveDrawingBuffer: false
   }
   const gl = glCanvas.getContext('webgl2', opts) || glCanvas.getContext('webgl', opts)
-  if (!gl) return false
+  if (!gl) return { status: 'unavailable' }
+  if (gl.isContextLost?.()) return { status: 'lost' }
   const isGl2 =
     typeof WebGL2RenderingContext !== 'undefined' && gl instanceof WebGL2RenderingContext
-  const vs = gl.createShader(gl.VERTEX_SHADER)
-  gl.shaderSource(vs, VERT_SRC)
-  gl.compileShader(vs)
-  const fs = gl.createShader(gl.FRAGMENT_SHADER)
+  const vs = compileShader(gl, gl.VERTEX_SHADER, VERT_SRC)
   const highPrec = gl.getShaderPrecisionFormat?.(gl.FRAGMENT_SHADER, gl.HIGH_FLOAT)?.precision
-  gl.shaderSource(fs, (highPrec ? 'precision highp float;' : 'precision mediump float;') + FRAG_BODY)
-  gl.compileShader(fs)
-  const prog = gl.createProgram()
+  const fs = compileShader(
+    gl,
+    gl.FRAGMENT_SHADER,
+    (highPrec ? 'precision highp float;' : 'precision mediump float;') + FRAG_BODY
+  )
+  const prog = vs && fs ? gl.createProgram() : null
+  if (!vs || !fs || !prog) return { status: gl.isContextLost?.() ? 'lost' : 'unavailable' }
   gl.attachShader(prog, vs)
   gl.attachShader(prog, fs)
   gl.linkProgram(prog)
+  if (gl.getProgramParameter && !gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+    return { status: gl.isContextLost?.() ? 'lost' : 'unavailable' }
+  }
   gl.useProgram(prog)
   const quad = gl.createBuffer()
   gl.bindBuffer(gl.ARRAY_BUFFER, quad)
@@ -88,23 +147,26 @@ function initGlContext(glCanvas) {
   gl.uniform1i(fullLoc, 0)
   gl.uniform4f(cropLoc, 0, 0, 1, 1)
   return {
-    gl,
-    isGl2,
-    texY,
-    texU,
-    texV,
-    texInternalFmt: isGl2 ? gl.R8 : gl.LUMINANCE,
-    texFmt: isGl2 ? gl.RED : gl.LUMINANCE,
-    modeLoc,
-    matrixLoc,
-    fullLoc,
-    cropLoc,
-    mode: 0,
-    matrix: 0,
-    full: 0,
-    cs: 'srgb',
-    w: 0,
-    h: 0
+    status: 'ready',
+    state: {
+      gl,
+      isGl2,
+      texY,
+      texU,
+      texV,
+      texInternalFmt: isGl2 ? gl.R8 : gl.LUMINANCE,
+      texFmt: isGl2 ? gl.RED : gl.LUMINANCE,
+      modeLoc,
+      matrixLoc,
+      fullLoc,
+      cropLoc,
+      mode: 0,
+      matrix: 0,
+      full: 0,
+      cs: 'srgb',
+      w: 0,
+      h: 0
+    }
   }
 }
 
@@ -158,19 +220,39 @@ export function createVideoRenderer(glCanvas, canvas2d) {
   const ctx2d =
     canvas2d.getContext('2d', { alpha: false, desynchronized: true }) || canvas2d.getContext('2d')
   let glState = null
+  let glUnavailable = false
+  let contextLost = false
   let imgData = null
 
   glCanvas.addEventListener('webglcontextlost', (ev) => {
     ev.preventDefault()
+    contextLost = true
     glState = null
   })
   glCanvas.addEventListener('webglcontextrestored', () => {
+    contextLost = false
+    glUnavailable = false
     glState = null
   })
 
   function ensureGl() {
-    if (glState === null) glState = initGlContext(glCanvas)
-    return glState
+    if (contextLost || glUnavailable) return null
+    if (glState) {
+      if (glState.gl.isContextLost?.()) {
+        contextLost = true
+        glState = null
+        return null
+      }
+      return glState
+    }
+    const res = initGlContext(glCanvas)
+    if (res.status === 'ready') {
+      glState = res.state
+      return glState
+    }
+    if (res.status === 'lost') contextLost = true
+    else glUnavailable = true
+    return null
   }
 
   function showCanvas(useGl) {
@@ -222,7 +304,7 @@ export function createVideoRenderer(glCanvas, canvas2d) {
     r.gl.drawArrays(r.gl.TRIANGLE_STRIP, 0, 4)
   }
 
-  function drawYuvFrame(frame, videoCrop, videoColor, r) {
+  function drawYuvFrameGl(frame, videoCrop, videoColor, r) {
     const crop = matchCrop(videoCrop, frame.w, frame.h)
     const ow = crop ? crop.w : frame.w
     const oh = crop ? crop.h : frame.h
@@ -294,6 +376,37 @@ export function createVideoRenderer(glCanvas, canvas2d) {
     r.gl.drawArrays(r.gl.TRIANGLE_STRIP, 0, 4)
   }
 
+  function drawSoftware2d(frame, videoColor) {
+    if (!ctx2d || !frame.buf || frame.w <= 0 || frame.h <= 0) return
+    showCanvas(false)
+    if (canvas2d.width !== frame.w || canvas2d.height !== frame.h || !imgData) {
+      canvas2d.width = frame.w
+      canvas2d.height = frame.h
+      imgData = ctx2d.createImageData(frame.w, frame.h)
+    }
+    const byteLen = frame.byteLen || frame.buf.byteLength
+    if (frame.yuv) {
+      const src = new Uint8Array(frame.buf, 0, byteLen)
+      const matrix = typeof frame.matrix === 'number' ? frame.matrix : videoColor?.matrix || 0
+      const fullRange =
+        typeof frame.full === 'boolean' ? frame.full : Boolean(videoColor?.fullRange)
+      const ok = yuv420pToRgba({
+        src,
+        width: frame.w,
+        height: frame.h,
+        matrix,
+        fullRange,
+        dst: imgData.data
+      })
+      if (!ok) return
+    } else {
+      const rgbaLen = frame.w * frame.h * 4
+      if (byteLen < rgbaLen) return
+      imgData.data.set(new Uint8ClampedArray(frame.buf, 0, rgbaLen))
+    }
+    ctx2d.putImageData(imgData, 0, 0)
+  }
+
   return {
     hasWebGl() {
       return Boolean(ensureGl())
@@ -310,19 +423,12 @@ export function createVideoRenderer(glCanvas, canvas2d) {
         drawHwFrame(frame, videoCrop, videoColor)
         return
       }
-      const r = frame.yuv ? ensureGl() : false
+      const r = frame.yuv ? ensureGl() : null
       if (r) {
-        drawYuvFrame(frame, videoCrop, videoColor, r)
+        drawYuvFrameGl(frame, videoCrop, videoColor, r)
         return
       }
-      showCanvas(false)
-      if (canvas2d.width !== frame.w || canvas2d.height !== frame.h || !imgData) {
-        canvas2d.width = frame.w
-        canvas2d.height = frame.h
-        imgData = ctx2d.createImageData(frame.w, frame.h)
-      }
-      imgData.data.set(new Uint8ClampedArray(frame.buf, 0, frame.w * frame.h * 4))
-      ctx2d.putImageData(imgData, 0, 0)
+      drawSoftware2d(frame, videoColor)
     }
   }
 }

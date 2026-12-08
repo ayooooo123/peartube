@@ -16,13 +16,13 @@ Committed build sizes in `web/assets/` (built by `sh web/build.sh` with `brotli 
 
 Plain static hosting (GitHub Pages / default Cloudflare Pages without a Function) serves raw `.wasm` and compresses dynamically on the edge (~1.0–1.15 MB gzip or medium-quality Brotli), **ignoring** the committed `brotli -q 11` `.wasm.br` files.
 
-To serve the exact **908,829 B** `peartube_web_lite.wasm.br` and **3,356,962 B** `peartube_web.wasm.br` over the wire with `Content-Encoding: br` and `Content-Type: application/wasm`, pair Cloudflare Pages static assets with the small Pages Function below.
+To serve the exact **908,829 B** `peartube_web_lite.wasm.br` and **3,356,962 B** `peartube_web.wasm.br` over the wire with RFC 9110 `Accept-Encoding` negotiation, `Content-Encoding: br`, and `Content-Type: application/wasm`, pair Cloudflare Pages static assets with the Pages Function below.
 
 ---
 
 ## Step 1: Assemble the Publish Directory
 
-From the repository root, assemble a self-contained static directory (e.g., `dist-wasm-demo/`) without duplicating binaries in git:
+From the repository root, assemble a self-contained static directory (`dist-wasm-demo/`) without duplicating binaries in git:
 
 ```sh
 rm -rf dist-wasm-demo
@@ -55,14 +55,14 @@ Optional root redirect (`dist-wasm-demo/_redirects`) so `https://<your-domain>/`
 
 ---
 
-## Step 2: Add `_headers` for Immutable Caching & Safe MIME
+## Step 2: Add `_headers` for Safe Caching & MIME
 
-Create `dist-wasm-demo/_headers`:
+Create `dist-wasm-demo/_headers`. Note: do **not** attach `immutable` to unversioned `/assets/*.wasm` paths (use `immutable` only on `?v=<hash>` URLs handled in the Pages Function below):
 
 ```text
 /assets/*.wasm
   Content-Type: application/wasm
-  Cache-Control: public, max-age=31536000, immutable
+  Cache-Control: public, max-age=3600, no-transform
   X-Content-Type-Options: nosniff
 
 /assets/player-worker.js
@@ -83,66 +83,160 @@ Create `dist-wasm-demo/_headers`:
 Create `dist-wasm-demo/functions/assets/[[path]].js`:
 
 ```js
-// Serves precompressed brotli-11 (.wasm.br) or gzip-9 (.wasm.gz) for /assets/*.wasm requests
-// so browsers receive the exact 908,829 B lite and 3,356,962 B full payloads.
+// RFC 9110 Accept-Encoding negotiation for /assets/*.wasm -> precompressed .wasm.br / .wasm.gz / raw .wasm.
+// Serves exact brotli-11 bytes (908,829 B lite / 3,356,962 B full) via FixedLengthStream + encodeBody: 'manual'.
+
+function parseAcceptEncoding(header) {
+  const explicit = new Map()
+  let wildcardQ = null
+  if (!header) return { explicit, wildcardQ: 1 }
+
+  for (const rawItem of String(header).split(',')) {
+    const item = rawItem.trim()
+    if (!item) continue
+    const parts = item.split(';').map((s) => s.trim())
+    const token = parts[0].toLowerCase()
+    if (!token) continue
+    let q = 1
+    let badQ = false
+    for (let i = 1; i < parts.length; i++) {
+      const m = /^q=(0(?:\.\d{0,3})?|1(?:\.0{0,3})?)$/i.exec(parts[i])
+      if (m) {
+        q = Number(m[1])
+      } else if (/^q=/i.test(parts[i])) {
+        badQ = true
+      }
+    }
+    if (badQ) continue
+    if (token === '*') {
+      wildcardQ = wildcardQ === null ? q : Math.max(wildcardQ, q)
+      continue
+    }
+    const canonical = token === 'x-gzip' ? 'gzip' : token
+    const prev = explicit.get(canonical)
+    if (prev === undefined || (token !== 'x-gzip' && prev !== q)) {
+      explicit.set(canonical, q)
+    } else if (token === 'x-gzip') {
+      explicit.set(canonical, Math.max(prev, q))
+    }
+  }
+  return { explicit, wildcardQ }
+}
+
+function qualityFor(parsed, encoding) {
+  if (parsed.explicit.has(encoding)) return parsed.explicit.get(encoding)
+  if (parsed.wildcardQ !== null) return parsed.wildcardQ
+  return encoding === 'identity' ? 1 : 0
+}
+
+function rankEncodings(acceptHeader) {
+  const parsed = parseAcceptEncoding(acceptHeader)
+  // Tie-break order: br > gzip > identity
+  const order = ['br', 'gzip', 'identity']
+  return order
+    .map((enc, idx) => ({ enc, q: qualityFor(parsed, enc), idx }))
+    .filter((entry) => entry.q > 0)
+    .sort((a, b) => (b.q !== a.q ? b.q - a.q : a.idx - b.idx))
+    .map((entry) => entry.enc)
+}
+
+function cacheControlFor(url) {
+  return url.searchParams.has('v')
+    ? 'public, max-age=31536000, immutable, no-transform'
+    : 'public, max-age=3600, no-transform'
+}
+
 export async function onRequest(context) {
   const { request, env } = context
   const url = new URL(request.url)
 
-  if (!url.pathname.endsWith('.wasm')) {
+  if (!url.pathname.endsWith('.wasm') || (request.method !== 'GET' && request.method !== 'HEAD')) {
     return env.ASSETS.fetch(request)
   }
 
-  const accept = (request.headers.get('accept-encoding') || '').toLowerCase()
-  const candidates = []
-  if (accept.includes('br')) candidates.push({ ext: '.br', encoding: 'br' })
-  if (accept.includes('gzip')) candidates.push({ ext: '.gz', encoding: 'gzip' })
-
-  for (const { ext, encoding } of candidates) {
-    const precompressedUrl = new URL(url.href)
-    precompressedUrl.pathname = url.pathname + ext
-    const assetRes = await env.ASSETS.fetch(new Request(precompressedUrl, { method: request.method }))
-    if (assetRes.ok) {
-      const headers = new Headers(assetRes.headers)
-      headers.set('Content-Type', 'application/wasm')
-      headers.set('Content-Encoding', encoding)
-      headers.set('Vary', 'Accept-Encoding')
-      headers.set('Cache-Control', 'public, max-age=31536000, immutable')
-      headers.set('X-Content-Type-Options', 'nosniff')
-      headers.delete('Content-Disposition')
-      // `encodeBody: 'manual'` tells Cloudflare Workers runtime not to re-compress or strip Content-Encoding.
-      return new Response(request.method === 'HEAD' ? null : assetRes.body, {
-        status: assetRes.status,
-        headers,
-        encodeBody: 'manual'
-      })
-    }
+  // Prefer Cloudflare's original clientAcceptEncoding over the edge-normalized header.
+  const acceptHeader =
+    request.cf?.clientAcceptEncoding ?? request.headers.get('Accept-Encoding') ?? ''
+  const ranked = rankEncodings(acceptHeader)
+  if (ranked.length === 0) {
+    return new Response('Not Acceptable', {
+      status: 406,
+      headers: { Vary: 'Accept-Encoding', 'Cache-Control': 'no-store' }
+    })
   }
 
-  const rawRes = await env.ASSETS.fetch(request)
-  const headers = new Headers(rawRes.headers)
-  headers.set('Content-Type', 'application/wasm')
-  headers.set('Vary', 'Accept-Encoding')
-  headers.set('Cache-Control', 'public, max-age=31536000, immutable')
-  return new Response(request.method === 'HEAD' ? null : rawRes.body, {
-    status: rawRes.status,
-    headers
+  const isHead = request.method === 'HEAD'
+  for (const enc of ranked) {
+    const ext = enc === 'br' ? '.br' : enc === 'gzip' ? '.gz' : ''
+    const assetUrl = new URL(url.href)
+    assetUrl.pathname = url.pathname + ext
+    // Subfetch with Accept-Encoding: identity so env.ASSETS never auto-recompresses the sibling file.
+    const subReq = new Request(assetUrl, {
+      method: 'GET',
+      headers: { 'Accept-Encoding': 'identity' }
+    })
+    const assetRes = await env.ASSETS.fetch(subReq)
+    if (!assetRes.ok) continue
+
+    const upstreamEnc = (assetRes.headers.get('content-encoding') || '').toLowerCase()
+    if (upstreamEnc && upstreamEnc !== 'identity') {
+      assetRes.body?.cancel?.()
+      continue
+    }
+
+    const rawLen = Number(assetRes.headers.get('content-length') || 0)
+    const headers = new Headers(assetRes.headers)
+    headers.set('Content-Type', 'application/wasm')
+    headers.set('Vary', 'Accept-Encoding')
+    headers.set('Cache-Control', cacheControlFor(url))
+    headers.set('X-Content-Type-Options', 'nosniff')
+    headers.delete('Content-Disposition')
+    if (enc === 'identity') {
+      headers.delete('Content-Encoding')
+    } else {
+      headers.set('Content-Encoding', enc)
+    }
+
+    if (isHead) {
+      assetRes.body?.cancel?.()
+      if (rawLen > 0) headers.set('Content-Length', String(rawLen))
+      return new Response(null, { status: 200, headers, encodeBody: 'manual' })
+    }
+
+    if (enc !== 'identity' && rawLen > 0 && typeof FixedLengthStream === 'function' && assetRes.body) {
+      const fixed = new FixedLengthStream(rawLen)
+      assetRes.body.pipeTo(fixed.writable).catch(() => {})
+      headers.set('Content-Length', String(rawLen))
+      return new Response(fixed.readable, { status: 200, headers, encodeBody: 'manual' })
+    }
+
+    return new Response(assetRes.body, {
+      status: 200,
+      headers,
+      encodeBody: enc === 'identity' ? 'automatic' : 'manual'
+    })
+  }
+
+  return new Response('Not Found', {
+    status: 404,
+    headers: { Vary: 'Accept-Encoding', 'Cache-Control': 'no-store' }
   })
 }
 ```
-
-> **Important Cloudflare Workers note:** Keep `encodeBody: 'manual'` on the `Response` init so Cloudflare's edge runtime streams the already-compressed `brotli -q 11` bytes verbatim instead of re-encoding them at dynamic Brotli level 4. Also ensure the `functions/` directory is deployed from the project root (`wrangler pages deploy dist-wasm-demo` picks up `functions/` from the current working directory, so either `cd dist-wasm-demo && npx wrangler pages deploy . --project-name peartube-wasm-demo` or point Cloudflare Pages' Functions directory accordingly).
 
 ---
 
 ## Step 4: Deploy to Cloudflare Pages (Manual Owner Step)
 
-```sh
-cd dist-wasm-demo
-npx wrangler pages deploy . --project-name peartube-wasm-demo
-```
+> **Important:** Do **NOT** use Cloudflare Dashboard Direct Upload (drag-and-drop) for a `functions/` directory — Cloudflare Pages Direct Upload does not compile `functions/`. Use one of the supported deployment methods below:
 
-Or connect a dedicated deploy branch / manual Wrangler upload in the Cloudflare Dashboard (Pages → `peartube-wasm-demo`).
+1. **Wrangler CLI (recommended):** Run from inside `dist-wasm-demo/` (the directory containing `functions/`):
+   ```sh
+   cd dist-wasm-demo
+   npx wrangler pages deploy . --project-name peartube-wasm-demo
+   ```
+2. **Cloudflare Pages Git Integration:** Connect a dedicated deploy branch containing the assembled output + `functions/` at the configured Pages build output / Functions root.
+3. **Direct Upload alternative:** If you must use Dashboard Direct Upload without Wrangler/Git, bundle the handler above as a standalone `_worker.js` (Advanced Mode) at the root of `dist-wasm-demo/` instead of `functions/assets/[[path]].js`.
 
 ---
 
@@ -150,31 +244,44 @@ Or connect a dedicated deploy branch / manual Wrangler upload in the Cloudflare 
 
 Replace `https://peartube-wasm-demo.pages.dev` with your live Pages URL and run every check below before sharing on X / Show HN:
 
-### 5.1 Verify Exact Precompressed Brotli-11 Sizes & Headers
+### 5.1 Verify Exact Precompressed Brotli-11 Bytes, SHA-256 & Negotiation Rules
 
 ```sh
-# 1. Lite WASM over Brotli — MUST show content-encoding: br, content-type: application/wasm, content-length: 908829
-curl -sSI -H 'Accept-Encoding: br' https://peartube-wasm-demo.pages.dev/assets/peartube_web_lite.wasm \
+BASE="https://peartube-wasm-demo.pages.dev"
+
+# 1. HEAD + GET headers for lite WASM over Brotli
+#    Expected: HTTP/2 200, content-encoding: br, content-type: application/wasm, content-length: 908829
+curl -sSI -H 'Accept-Encoding: br' "$BASE/assets/peartube_web_lite.wasm" \
   | grep -iE '^(http/|content-type|content-encoding|content-length|cache-control|vary)'
 
-# 2. Full WASM over Brotli — MUST show content-encoding: br, content-type: application/wasm, content-length: 3356962
-curl -sSI -H 'Accept-Encoding: br' https://peartube-wasm-demo.pages.dev/assets/peartube_web.wasm \
-  | grep -iE '^(http/|content-type|content-encoding|content-length|cache-control|vary)'
+# 2. Exact compressed-wire SHA-256 AND decompressed WASM SHA-256 (lite)
+curl -sS -H 'Accept-Encoding: br' "$BASE/assets/peartube_web_lite.wasm" | sha256sum
+sha256sum web/assets/peartube_web_lite.wasm.br
 
-# 3. Gzip fallback check — MUST show content-encoding: gzip, content-length: 1105580
-curl -sSI -H 'Accept-Encoding: gzip' https://peartube-wasm-demo.pages.dev/assets/peartube_web_lite.wasm \
+curl -sS -H 'Accept-Encoding: br' "$BASE/assets/peartube_web_lite.wasm" | brotli -d | sha256sum
+sha256sum web/assets/peartube_web_lite.wasm
+
+# 3. Exact compressed-wire SHA-256 AND decompressed WASM SHA-256 (full)
+curl -sS -H 'Accept-Encoding: br' "$BASE/assets/peartube_web.wasm" | sha256sum
+sha256sum web/assets/peartube_web.wasm.br
+
+curl -sS -H 'Accept-Encoding: br' "$BASE/assets/peartube_web.wasm" | brotli -d | sha256sum
+sha256sum web/assets/peartube_web.wasm
+
+# 4. RFC 9110 q=0 rejection check: br;q=0, gzip -> MUST return content-encoding: gzip (1105580 B), NOT br
+curl -sSI -H 'Accept-Encoding: br;q=0, gzip;q=1' "$BASE/assets/peartube_web_lite.wasm" \
   | grep -iE '^(http/|content-type|content-encoding|content-length|vary)'
 
-# 4. End-to-end wire byte count check (downloads compressed stream and counts exact bytes)
-curl -sS -H 'Accept-Encoding: br' https://peartube-wasm-demo.pages.dev/assets/peartube_web_lite.wasm | wc -c
-# Expected: 908829
+# 5. Versioned ?v= URL -> MUST include immutable; unversioned -> MUST NOT include immutable
+curl -sSI -H 'Accept-Encoding: br' "$BASE/assets/peartube_web_lite.wasm?v=test" \
+  | grep -iE '^cache-control'
 ```
 
 ### 5.2 Browser DevTools & Functional Checks
 - [ ] Open `https://<your-domain>/demo/` in Chrome, Safari, and Firefox with DevTools Network tab open (Disable cache checked).
-- [ ] Confirm `peartube_web_lite.wasm` shows `Transferred: ~909 kB` (`Content-Encoding: br`, `200`), and `peartube_web.wasm` is **NOT** fetched on page load.
-- [ ] Drop a local `.mkv` (H.264/HEVC + AC-3/DTS/TrueHD + SRT/PGS + chapters): verify instant playback, `lite · 909 KB br` pill stays green, HUD shows MSE HW + Rust/WASM audio + open/seek ms, and zero network requests leave the browser for the local file.
-- [ ] Drop a local `.avi` or Vorbis clip: verify live `lite -> full` lazy upgrade (`peartube_web.wasm` fetched on demand, ~3.36 MB transferred, HUD updates to `full · 3.36 MB br / 10.44 MB raw (lazy)`).
+- [ ] Confirm `peartube_web_lite.wasm` shows `Content-Encoding: br`, `200`, encoded payload `908.8 KB`, and `peartube_web.wasm` is **NOT** fetched on page load.
+- [ ] Drop a local `.mkv` (H.264/HEVC + AC-3/DTS/TrueHD + SRT/PGS + chapters): verify instant playback, `lite · 909 KB br` pill stays green, HUD preserves `0 SW video decoders`, shows MSE HW + Rust/WASM audio + open/seek timing, and zero network requests leave the browser for the local file.
+- [ ] Drop a local `.avi` or Vorbis clip: verify live `lite -> full` lazy upgrade (`peartube_web.wasm` fetched on demand, HUD updates to `full · Build 3.36 MB br / 10.44 MB raw (lazy)`).
 - [ ] Verify mobile Safari / iOS Safari inline playback (`playsinline`, `muted` video + Web Audio unlock button).
 
 ---
@@ -195,4 +302,4 @@ Do **not** commit binary video fixtures into git. If you want a 1-click "Try sam
    ```sh
    curl -sSI -H 'Range: bytes=0-1023' https://<sample-url> | grep -iE '^(http/|content-range|content-length|accept-ranges|access-control)'
    ```
-4. Test directly via `?url=https://<sample-url>` or add `{ label: 'Sample MKV (AC-3 + subs)', url: '../samples/sintel-ac3-sample.mkv' }` to `SAMPLES` in `dist-wasm-demo/demo/demo.js`.
+4. Test directly via `?url=https://<sample-url>` (or `?url=../samples/sintel-ac3-sample.mkv` for same-origin) or add `{ label: 'Sample MKV (AC-3 + subs)', url: '../samples/sintel-ac3-sample.mkv' }` to `SAMPLES` in `dist-wasm-demo/demo/demo.js`.

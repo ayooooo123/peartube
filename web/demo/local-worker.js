@@ -1,12 +1,14 @@
 // Classic Web Worker shim that lets web/assets/player-worker.js read local File/Blob
-// byte ranges via Response(206) and FileReaderSync without modifying player-worker.js.
+// byte ranges via abort-aware Response(206) streams and FileReaderSync without modifying player-worker.js.
 const LOCAL_URL_PREFIX = 'https://local.peartube.demo/'
 const origFetch = self.fetch
 const OrigXHR = self.XMLHttpRequest
 
 let localUrl = ''
 let localFile = null
+let fileGen = 0
 let readerSync = null
+const activeStreams = new Set()
 
 function makeAbortError() {
   if (typeof DOMException === 'function') {
@@ -15,6 +17,13 @@ function makeAbortError() {
   const err = new Error('The operation was aborted.')
   err.name = 'AbortError'
   return err
+}
+
+function extractUrl(input) {
+  if (typeof input === 'string') return input
+  if (input && typeof input.href === 'string') return input.href
+  if (input && typeof input.url === 'string') return input.url
+  return ''
 }
 
 function readHeaderValue(headers, targetLower) {
@@ -39,8 +48,7 @@ function parseByteRange(rangeHeader, totalSize) {
     return { full: true, start: 0, end: totalSize > 0 ? totalSize - 1 : -1 }
   }
   const m = /^bytes=(\d*)-(\d*)$/i.exec(String(rangeHeader).trim())
-  if (!m || (m[1] === '' && m[2] === '')) return null
-  if (totalSize <= 0) return null
+  if (!m || (m[1] === '' && m[2] === '') || totalSize <= 0) return null
   let start = 0
   let end = totalSize - 1
   if (m[1] === '') {
@@ -61,10 +69,7 @@ function parseByteRange(rangeHeader, totalSize) {
 
 function buildRangeHeaders(range, totalSize) {
   if (range.full) {
-    return {
-      'Accept-Ranges': 'bytes',
-      'Content-Length': String(totalSize)
-    }
+    return { 'Accept-Ranges': 'bytes', 'Content-Length': String(totalSize) }
   }
   return {
     'Accept-Ranges': 'bytes',
@@ -73,30 +78,165 @@ function buildRangeHeaders(range, totalSize) {
   }
 }
 
-function isStaleLocalUrl(url) {
-  return typeof url === 'string' && url.startsWith(LOCAL_URL_PREFIX) && url !== localUrl
+function cancelActiveLocalStreams() {
+  const list = [...activeStreams]
+  activeStreams.clear()
+  for (const cancel of list) {
+    try {
+      cancel(makeAbortError())
+    } catch (err) {
+      void err
+    }
+  }
+}
+
+function createAbortableBlobStream(blob, signal, expectedGen) {
+  if (typeof ReadableStream !== 'function') return blob
+  let innerReader = null
+  let settled = false
+  let onAbort = null
+  let cancelToken = null
+
+  function cleanup() {
+    if (onAbort && signal && typeof signal.removeEventListener === 'function') {
+      signal.removeEventListener('abort', onAbort)
+    }
+    onAbort = null
+    if (cancelToken) {
+      activeStreams.delete(cancelToken)
+      cancelToken = null
+    }
+  }
+
+  return new ReadableStream({
+    start(controller) {
+      const failWithAbort = (err) => {
+        if (settled) return
+        settled = true
+        cleanup()
+        if (innerReader) {
+          try {
+            innerReader.cancel(err).catch(() => {})
+          } catch (cancelErr) {
+            void cancelErr
+          }
+        }
+        try {
+          controller.error(err || makeAbortError())
+        } catch (ctrlErr) {
+          void ctrlErr
+        }
+      }
+      cancelToken = failWithAbort
+      activeStreams.add(cancelToken)
+      if (signal) {
+        onAbort = () => failWithAbort(makeAbortError())
+        signal.addEventListener('abort', onAbort, { once: true })
+        if (signal.aborted) {
+          failWithAbort(makeAbortError())
+          return
+        }
+      }
+      if (expectedGen !== fileGen) {
+        failWithAbort(makeAbortError())
+        return
+      }
+      if (typeof blob.stream === 'function') {
+        innerReader = blob.stream().getReader()
+      }
+    },
+    async pull(controller) {
+      if (settled) return
+      if (signal?.aborted || expectedGen !== fileGen) {
+        cancelToken?.(makeAbortError())
+        return
+      }
+      try {
+        if (innerReader) {
+          const { done, value } = await innerReader.read()
+          if (settled) return
+          if (signal?.aborted || expectedGen !== fileGen) {
+            cancelToken?.(makeAbortError())
+            return
+          }
+          if (done) {
+            settled = true
+            cleanup()
+            controller.close()
+          } else if (value && value.byteLength > 0) {
+            controller.enqueue(value)
+          }
+          return
+        }
+        const ab = await blob.arrayBuffer()
+        if (settled) return
+        if (signal?.aborted || expectedGen !== fileGen) {
+          cancelToken?.(makeAbortError())
+          return
+        }
+        if (ab.byteLength > 0) controller.enqueue(new Uint8Array(ab))
+        settled = true
+        cleanup()
+        controller.close()
+      } catch (err) {
+        if (!settled) {
+          settled = true
+          cleanup()
+          controller.error(err)
+        }
+      }
+    },
+    cancel(reason) {
+      settled = true
+      cleanup()
+      if (innerReader) {
+        try {
+          return innerReader.cancel(reason)
+        } catch (err) {
+          void err
+        }
+      }
+    }
+  })
 }
 
 function getFileReaderSync() {
-  if (!readerSync) {
-    readerSync = new self.FileReaderSync()
-  }
+  if (!readerSync) readerSync = new self.FileReaderSync()
   return readerSync
 }
 
+function readWorkerWasmEncodedBytes() {
+  let lite = 0
+  let full = 0
+  const entries = self.performance?.getEntriesByType?.('resource') || []
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const e = entries[i]
+    const name = typeof e?.name === 'string' ? e.name : ''
+    const size = Number(e?.encodedBodySize) || 0
+    if (size <= 0) continue
+    if (!lite && name.includes('/peartube_web_lite.wasm')) lite = size
+    else if (!full && name.includes('/peartube_web.wasm')) full = size
+  }
+  return { lite, full }
+}
+
 self.fetch = async function localFileFetch(input, init) {
-  const url = typeof input === 'string' ? input : input?.url || ''
-  if (isStaleLocalUrl(url)) {
-    return new Response(null, { status: 404 })
+  const url = extractUrl(input)
+  const isLocalVirtual = url.startsWith(LOCAL_URL_PREFIX)
+  if (!isLocalVirtual && (!localUrl || url !== localUrl)) {
+    return arguments.length <= 1 ? origFetch.call(self, input) : origFetch.call(self, input, init)
   }
   if (!localFile || !localUrl || url !== localUrl) {
-    return origFetch.call(self, input, init)
+    return new Response(null, { status: 404 })
   }
-  if (init?.signal?.aborted) {
+  const signal = init && 'signal' in init ? init.signal : input?.signal
+  if (signal?.aborted) {
     throw makeAbortError()
   }
-  const rangeHeader =
-    readHeaderValue(init?.headers, 'range') || readHeaderValue(input?.headers, 'range')
+  const hasInitHeaders = Boolean(init && init.headers !== undefined)
+  const rangeHeader = hasInitHeaders
+    ? readHeaderValue(init.headers, 'range')
+    : readHeaderValue(input?.headers, 'range')
   const totalSize = Number(localFile.size) || 0
   if (totalSize === 0) {
     const status = rangeHeader ? 416 : 200
@@ -112,7 +252,9 @@ self.fetch = async function localFileFetch(input, init) {
       headers: { 'Content-Range': `bytes */${totalSize}` }
     })
   }
-  const body = range.full ? localFile : localFile.slice(range.start, range.end + 1)
+  const myGen = fileGen
+  const slice = range.full ? localFile : localFile.slice(range.start, range.end + 1)
+  const body = createAbortableBlobStream(slice, signal, myGen)
   return new Response(body, {
     status: range.full ? 200 : 206,
     headers: buildRangeHeaders(range, totalSize)
@@ -122,8 +264,9 @@ self.fetch = async function localFileFetch(input, init) {
 class LocalAwareXHR {
   constructor() {
     this._delegate = null
-    this._isLocal = false
-    this._isStale = false
+    this._isLocalVirtual = false
+    this._openedUrl = ''
+    this._openedGen = -1
     this._reqHeaders = {}
     this._resHeaders = {}
     this._responseType = ''
@@ -154,23 +297,22 @@ class LocalAwareXHR {
   open(method, url, async = true) {
     this._reqHeaders = {}
     this._resHeaders = {}
+    const normUrl = extractUrl(url)
     const isSyncGet = String(method || '').toUpperCase() === 'GET' && async === false
-    if (isSyncGet && isStaleLocalUrl(url)) {
-      this._isLocal = false
-      this._isStale = true
+    const matchesVirtual = normUrl.startsWith(LOCAL_URL_PREFIX) || (localUrl && normUrl === localUrl)
+    if (isSyncGet && matchesVirtual) {
+      this._isLocalVirtual = true
+      this._openedUrl = normUrl
+      this._openedGen = fileGen
       this._delegate = null
+      this.status = 0
+      this.response = null
       this.readyState = 1
       return
     }
-    if (isSyncGet && localFile && localUrl && url === localUrl) {
-      this._isLocal = true
-      this._isStale = false
-      this._delegate = null
-      this.readyState = 1
-      return
-    }
-    this._isLocal = false
-    this._isStale = false
+    this._isLocalVirtual = false
+    this._openedUrl = ''
+    this._openedGen = -1
     this._delegate = new OrigXHR()
     if (this._responseType) this._delegate.responseType = this._responseType
     if (this._timeout) this._delegate.timeout = this._timeout
@@ -194,7 +336,17 @@ class LocalAwareXHR {
   }
 
   abort() {
-    if (this._delegate) this._delegate.abort()
+    if (this._delegate) {
+      this._delegate.abort()
+    }
+    this._isLocalVirtual = false
+    this._openedUrl = ''
+    this._openedGen = -1
+    this._reqHeaders = {}
+    this._resHeaders = {}
+    this.status = 0
+    this.readyState = 0
+    this.response = null
   }
 
   send(body) {
@@ -205,14 +357,26 @@ class LocalAwareXHR {
       this.response = this._delegate.response
       return
     }
-    if (this._isStale || !this._isLocal || !localFile) {
+    const stale =
+      !this._isLocalVirtual || !localFile || this._openedGen !== fileGen || this._openedUrl !== localUrl
+    if (stale) {
       this.status = 404
       this.readyState = 4
       this.response = new ArrayBuffer(0)
+      this._resHeaders = {}
       return
     }
     const totalSize = Number(localFile.size) || 0
     const rangeHeader = this._reqHeaders.range || ''
+    if (totalSize === 0) {
+      this.status = rangeHeader ? 416 : 200
+      this.readyState = 4
+      this.response = new ArrayBuffer(0)
+      this._resHeaders = rangeHeader
+        ? { 'content-range': 'bytes */0' }
+        : { 'accept-ranges': 'bytes', 'content-length': '0' }
+      return
+    }
     const range = parseByteRange(rangeHeader, totalSize)
     if (!range) {
       this.status = 416
@@ -243,13 +407,22 @@ const innerOnMessage = self.onmessage
 self.onmessage = function localWorkerOnMessage(ev) {
   const msg = ev?.data
   if (msg && msg.cmd === 'setLocalFile') {
+    fileGen++
+    cancelActiveLocalStreams()
     localFile = msg.file && typeof msg.file.slice === 'function' ? msg.file : null
     localUrl = typeof msg.url === 'string' ? msg.url : ''
     return
   }
   if (msg && msg.cmd === 'clearLocalFile') {
+    fileGen++
+    cancelActiveLocalStreams()
     localFile = null
     localUrl = ''
+    return
+  }
+  if (msg && msg.cmd === 'wasmTiming') {
+    const sizes = readWorkerWasmEncodedBytes()
+    self.postMessage({ type: 'wasmTiming', liteEncodedBytes: sizes.lite, fullEncodedBytes: sizes.full })
     return
   }
   if (typeof innerOnMessage === 'function') {

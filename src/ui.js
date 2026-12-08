@@ -11958,6 +11958,9 @@ function closePlayer (opts = {}) {
   p.pendingAudio.length = 0
   p.mseQueue.length = 0
   p.mseSeekAppended = false
+  p.msePaintedSeek = false
+  p.msePaintedAt = 0
+  if (p.msePrimeWaitTimer) { clearTimeout(p.msePrimeWaitTimer); p.msePrimeWaitTimer = 0 }
   p.mseNewStart = null
   p.mseNewEnd = null
   p.mseInFlightItem = null
@@ -12177,6 +12180,9 @@ function openPlayer (entry, at = 0) {
     mseQueue: [],
     mseReady: false,
     mseSeekAppended: false,
+    msePaintedSeek: false,
+    msePaintedAt: 0,
+    msePrimeWaitTimer: 0,
     mseNewStart: null,
     mseNewEnd: null,
     mseInFlightItem: null,
@@ -12644,6 +12650,9 @@ function openPlayer (entry, at = 0) {
   function reuseOrSetupMse (startAt) {
     p.mseReusedSb = false
     p.mseSeekAppended = false
+    p.msePaintedSeek = false
+    p.msePaintedAt = 0
+    if (p.msePrimeWaitTimer) { clearTimeout(p.msePrimeWaitTimer); p.msePrimeWaitTimer = 0 }
     p.mseNewStart = null
     p.mseNewEnd = null
     p.mseInFlightItem = null
@@ -12714,6 +12723,9 @@ function openPlayer (entry, at = 0) {
     p.lastMseAdvanceWall = 0
     p.lastHardSync = 0
     p.mseSeekAppended = false
+    p.msePaintedSeek = false
+    p.msePaintedAt = 0
+    if (p.msePrimeWaitTimer) { clearTimeout(p.msePrimeWaitTimer); p.msePrimeWaitTimer = 0 }
     p.mseNewStart = null
     p.mseNewEnd = null
     p.mseInFlightItem = null
@@ -12762,18 +12774,36 @@ function openPlayer (entry, at = 0) {
       }
     }
     if (bStart < 0) return
-    // Progressive MSE segment ramp + zero-contention seek burst let modern workerPrefetch prime at
-    // baseMseLead (0.04s); legacy main-thread prefetch retains the 0.65s far-seek cushion.
     const baseMseLead = p.manifest?.rules?.minMsePrimeLeadSec ?? 0.04
     const isLongSeek = p.mseStartAt > 0.5 && (p.manifest?.duration || 0) >= 120
-    const minMseLead = (isLongSeek && !p.workerPrefetch) ? Math.max(baseMseLead, 0.65) : baseMseLead
-    if (bEnd >= p.mseStartAt + minMseLead || (p.eof && !p.sb.updating && p.mseQueue.length === 0)) {
-      p.mseReady = true
-      const snap = Math.max(bStart, Math.min(p.mseStartAt, bEnd > bStart + 0.02 ? bEnd - 0.02 : bStart))
+    const isHeavy4kSeek = p.mseStartAt > 0.5 && (p.entry?.size || 0) >= 10_000_000_000 && (p.manifest?.duration || 0) >= 600
+    const eofDone = p.eof && !p.sb.updating && p.mseQueue.length === 0
+    if (bEnd < p.mseStartAt + baseMseLead && !eofDone) return
+    // Paint the seek target frame immediately when Seg 0 covers p.mseStartAt (single video.currentTime
+    // write), then require a short anti-hiccup runway (0.45s, capped at 320ms) before unpausing heavy
+    // 4K seeks so playback does not play 6 frames, stall waiting for Seg 1, and resume.
+    const snap = Math.max(bStart, Math.min(p.mseStartAt, bEnd > bStart + 0.02 ? bEnd - 0.02 : bStart))
+    if (!p.msePaintedSeek) {
+      p.msePaintedSeek = true
+      p.msePaintedAt = performance.now()
       video.currentTime = snap
       p.lastMseTime = snap
+    }
+    const waitElapsed = p.msePaintedAt ? (performance.now() - p.msePaintedAt) : 0
+    const minMseLead = (isLongSeek && !p.workerPrefetch)
+      ? Math.max(baseMseLead, 0.65)
+      : (isHeavy4kSeek && waitElapsed < 320 ? Math.max(baseMseLead, 0.45) : baseMseLead)
+    if (bEnd >= p.mseStartAt + minMseLead || eofDone) {
+      if (p.msePrimeWaitTimer) { clearTimeout(p.msePrimeWaitTimer); p.msePrimeWaitTimer = 0 }
+      p.mseReady = true
       p.lastHardSync = 0
       tryPrime()
+    } else if (isHeavy4kSeek && !p.msePrimeWaitTimer) {
+      const rem = Math.max(16, Math.round(325 - waitElapsed))
+      p.msePrimeWaitTimer = setTimeout(() => {
+        p.msePrimeWaitTimer = 0
+        if (player === p) finalizeMsePrimeIfReady()
+      }, rem)
     }
   }
 
@@ -12785,6 +12815,9 @@ function openPlayer (entry, at = 0) {
     p.sb = null
     p.mseReady = false
     p.mseSeekAppended = false
+    p.msePaintedSeek = false
+    p.msePaintedAt = 0
+    if (p.msePrimeWaitTimer) { clearTimeout(p.msePrimeWaitTimer); p.msePrimeWaitTimer = 0 }
     p.mseNewStart = null
     p.mseNewEnd = null
     p.mseInFlightItem = null
@@ -12962,6 +12995,9 @@ function openPlayer (entry, at = 0) {
     p.mseQueue.length = 0
     p.mseReady = false
     p.mseSeekAppended = false
+    p.msePaintedSeek = false
+    p.msePaintedAt = 0
+    if (p.msePrimeWaitTimer) { clearTimeout(p.msePrimeWaitTimer); p.msePrimeWaitTimer = 0 }
     p.mseNewStart = null
     p.mseNewEnd = null
     p.mseInFlightItem = null

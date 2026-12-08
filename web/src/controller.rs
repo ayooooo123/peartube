@@ -7,8 +7,8 @@ use std::cell::RefCell;
 pub const STREAM_BLOCK_BYTES: u64 = 2 * 1024 * 1024;
 const HEAD_PROBE_KEEP_BYTES: usize = 2 * 1024 * 1024;
 const TAIL_PROBE_MAX_BYTES: usize = 16 * 1024 * 1024;
-const MAX_PARTIAL_BYTES: usize = 6 * 1024 * 1024;
-const MAX_PREWARM_BYTES: usize = 4 * 1024 * 1024;
+const MAX_PARTIAL_BYTES: usize = 8 * 1024 * 1024;
+const MAX_PREWARM_BYTES: usize = 6 * 1024 * 1024;
 
 thread_local! {
     pub(crate) static CACHE: RefCell<StreamCache> = RefCell::new(StreamCache::default());
@@ -637,6 +637,12 @@ impl StreamCache {
         let need_eof = u64::from(need_blk) * STREAM_BLOCK_BYTES >= stream_len;
         let need_complete = if need_blk == cur_blk { cur_reaches_end } else { next_complete };
         let is_inflight = self.worker_in_flight.contains(&need_blk);
+        let partial_tail_blk = (partial_end / STREAM_BLOCK_BYTES) as u32;
+        let partial_tail_inflight = partial_covers_off
+            && !is_inflight
+            && partial_end < stream_len
+            && self.worker_in_flight.contains(&partial_tail_blk)
+            && !self.blocks.iter().any(|b| b.idx == partial_tail_blk && b.complete);
         let next_inflight = !need_eof && !next_complete && self.worker_in_flight.contains(&next_blk);
         let boundary_guard: usize = if cur_blk == 0 && cur_complete {
             65_536
@@ -655,6 +661,8 @@ impl StreamCache {
         // subsequent P/B frames are ~100-250 KiB. Requiring 640 KiB only for the first 64 KiB of
         // an active seek burst (where the IDR lives) and 256 KiB for subsequent P/B frames avoids
         // both blocking readAtSync() overruns AND artificial 400ms+ stalls when 2 MiB is already in RAM.
+        // Also guard the tail edge of a promoted prewarm buffer while the follow-on tail block is
+        // actively streaming so demuxer reads never overrun partial_end into a blocking sync_xhr.
         let rem_to_eof = stream_len.saturating_sub(off).min(usize::MAX as u64) as usize;
         let min_safe_ahead = if is_inflight {
             if partial_covers_off {
@@ -676,21 +684,30 @@ impl StreamCache {
             } else {
                 786_432
             }
+        } else if partial_tail_inflight {
+            393_216usize.min(rem_to_eof)
         } else if partial_covers_off {
             0
         } else {
             131_072
         };
-        if !boundary_starved && (avail_ahead >= min_safe_ahead || need_eof || need_complete) {
-            if self.waiting_for_block == need_blk as i32 {
+        let wait_blk = if partial_tail_inflight { partial_tail_blk } else { need_blk };
+        if !boundary_starved
+            && (avail_ahead >= min_safe_ahead || need_eof || (need_complete && !partial_tail_inflight))
+        {
+            if self.waiting_for_block == wait_blk as i32 {
                 self.waiting_for_block = -1;
             }
             return post_flag;
         }
 
-        let max_wait_ms = if is_inflight || boundary_starved { 4_500.0 } else { 600.0 };
-        if self.waiting_for_block != need_blk as i32 {
-            self.waiting_for_block = need_blk as i32;
+        let max_wait_ms = if is_inflight || partial_tail_inflight || boundary_starved {
+            4_500.0
+        } else {
+            600.0
+        };
+        if self.waiting_for_block != wait_blk as i32 {
+            self.waiting_for_block = wait_blk as i32;
             self.waiting_block_since_ms = now_ms;
             return 1 | post_flag;
         }
@@ -1620,6 +1637,29 @@ mod tests {
             big.should_yield_for_next_block(true, false, big_len, 1020.0) & 1,
             0,
             "partial reaching EOF must clamp min_safe_ahead and not stall"
+        );
+
+        // Promoted prewarm buffer approaching partial_end while follow-on tail block is in flight:
+        // yield before crossing partial_end so demuxer reads never trigger a blocking sync_xhr.
+        let mut pw = StreamCache::default();
+        pw.set_stream_len(big_len);
+        let pw_start = 40 * STREAM_BLOCK_BYTES + 128 * 1024;
+        pw.set_prewarm_bytes(pw_start, &vec![0x55; 4 * 1024 * 1024]);
+        assert!(pw.promote_prewarm());
+        let pw_end = pw_start + 4 * 1024 * 1024;
+        let tail_blk = (pw_end / STREAM_BLOCK_BYTES) as u32;
+        pw.set_worker_inflight(tail_blk, true);
+        pw.last_read_offset = (pw_end - 64 * 1024) as i64;
+        assert_eq!(
+            pw.should_yield_for_next_block(true, false, big_len, 1000.0) & 1,
+            1,
+            "promoted prewarm with only 64 KiB left while tail_blk is inflight must yield instead of sync_xhr"
+        );
+        pw.append_partial_bytes(pw_end, &vec![0x66; 512 * 1024]);
+        assert_eq!(
+            pw.should_yield_for_next_block(true, false, big_len, 1010.0) & 1,
+            0,
+            "resumes immediately once follow-on tail bytes extend partial_data"
         );
 
         // Smaller stream (< 500 MB): active seek burst requires 384 KiB; completed partial drains immediately.

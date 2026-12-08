@@ -758,4 +758,28 @@ test('player-worker.js protects active seek burst partial_data in readAtSync, pr
     /if \(code === ABI\.step\.yieldBlock\)\s*\{\s*schedulePump\(8\)/,
     'yieldBlock uses 8 ms fallback schedulePump(8)'
   )
+
+  // 5. Heavy >=10 GB 4K streams prewarm up to 6.0 MiB across 3 blocks and use 4-way seek concurrency.
+  sb.evalInWorker(
+    'abortSeekPrewarm(true); workerInFlight.clear(); streamLen = 76_000_000_000; clockPlaying = false; mseBufferedAheadSec = 0;'
+  )
+  sb.setHintOffset(100 * 1024, 0)
+  fetchCalls.length = 0
+  sb.evalInWorker('startSeekPrewarm(3600)')
+  assert.equal(fetchCalls.length, 1, 'heavy 4K stream triggers startSeekPrewarm')
+  assert.equal(
+    fetchCalls[0].range,
+    `bytes=${100 * 1024}-${100 * 1024 + 6 * 1024 * 1024 - 1}`,
+    'heavy >=10 GB 4K stream prewarms up to 6.0 MiB'
+  )
+  assert.match(
+    page,
+    /const isHeavy4kSeek = p\.mseStartAt > 0\.5 && \(p\.entry\?\.size \|\| 0\) >= 10_000_000_000/,
+    'UI detects heavy >=10 GB 4K far seeks for instant Seg 0 paint + 0.45s anti-hiccup unpause runway'
+  )
+  assert.match(
+    page,
+    /if \(!p\.msePaintedSeek\)\s*\{\s*p\.msePaintedSeek = true/,
+    'UI paints video.currentTime immediately when Seg 0 lands before anti-hiccup unpause wait'
+  )
 })

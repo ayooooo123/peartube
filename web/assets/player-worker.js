@@ -150,8 +150,11 @@ function startSeekPrewarm (targetSecs) {
       }
     }
   }
-  const alignedEnd = Math.ceil((clusterOff + 2 * STREAM_BLOCK) / STREAM_BLOCK) * STREAM_BLOCK
-  const cappedEnd = Math.min(alignedEnd, clusterOff + Math.round(4.0 * 1024 * 1024))
+  const isHeavy4k = streamLen >= 10_000_000_000
+  const blocksAhead = isHeavy4k ? 3 : 2
+  const prewarmCap = isHeavy4k ? Math.round(6.0 * 1024 * 1024) : Math.round(4.0 * 1024 * 1024)
+  const alignedEnd = Math.ceil((clusterOff + blocksAhead * STREAM_BLOCK) / STREAM_BLOCK) * STREAM_BLOCK
+  const cappedEnd = Math.min(alignedEnd, clusterOff + prewarmCap)
   const end = Math.min(streamLen - 1, cappedEnd - 1)
   const ctl = new AbortController()
   const myOpenGen = openGen
@@ -573,13 +576,13 @@ function workerDesiredConcurrency (firstIncomplete, anchor) {
   // Give the immediate uncached playback/seek block a fast 256 KiB head start at conc=1 so its
   // first GOP never starves behind lookahead blocks, then ramp to 3-4 while leaving 2 HTTP/1.1 sockets free.
   if (workerInFlight.has('tail:' + anchor) || isBlockCoveredByActiveTail(anchor) || hasActiveTailInFlight()) {
-    return playerPrimed && mseBufferedAheadSec < 6.0 ? 4 : 3
+    return (streamLen >= 10_000_000_000 || (playerPrimed && mseBufferedAheadSec < 6.0)) ? 4 : 3
   }
   const firstValid = blockValidLenInRust(firstIncomplete)
   if (!playerPrimed && firstIncomplete <= anchor + 1 && firstValid < 256 * 1024) {
     return 1
   }
-  if (!playerPrimed) return 3
+  if (!playerPrimed) return streamLen >= 10_000_000_000 ? 4 : 3
   // Briefly yield bandwidth to background MKV Cues or active hover seek prewarm once >= 3 s is buffered.
   if ((deferredTailPromise || (seekPrewarm && !seekPrewarm.ready)) && mseBufferedAheadSec >= 3.0) return 1
   if (deferredTailPromise && mseBufferedAheadSec >= 2.0) return 2
@@ -750,7 +753,8 @@ function startSeekBurst (clusterOff, needEnd, seq) {
     total += chunk.byteLength
     if (cursor >= needEnd) settleReady(true)
     if (configured && !eof && !bufferedAhead()) schedulePump(0)
-    if (!lookaheadStarted && total >= 256 * 1024 && !closed && seq === activeSeq && gen === fetchGen) {
+    const lookaheadThreshold = streamLen >= 10_000_000_000 ? 64 * 1024 : 256 * 1024
+    if (!lookaheadStarted && total >= lookaheadThreshold && !closed && seq === activeSeq && gen === fetchGen) {
       lookaheadStarted = true
       pumpWorkerPrefetch(endBlk + 1)
     }
@@ -859,7 +863,8 @@ function adoptSeekPrewarm (sp, needEnd, seq) {
     total += chunk.byteLength
     if (cursor >= needEnd) settleReady(true)
     if (configured && !eof && !bufferedAhead()) schedulePump(0)
-    if (!lookaheadStarted && total >= 256 * 1024 && !closed && seq === activeSeq && gen === fetchGen) {
+    const lookaheadThreshold = streamLen >= 10_000_000_000 ? 64 * 1024 : 256 * 1024
+    if (!lookaheadStarted && total >= lookaheadThreshold && !closed && seq === activeSeq && gen === fetchGen) {
       lookaheadStarted = true
       pumpWorkerPrefetch(endBlk + 1)
     }

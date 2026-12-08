@@ -11763,6 +11763,11 @@ function openPlayer (entry, at = 0) {
   playerEntry = entry
   const streamUrl = resolveStreamUrl(entry.streamUrl)
   const worker = getWorker()
+  // Dispatch open immediately before synchronous AudioContext / DOM setup so the Worker
+  // initial Range fetch overlaps with cold CoreAudio initialization.
+  const seq = ++openCounter
+  const extMatch = (entry.streamUrl || '').split('?')[0].split('.').pop() || ''
+  worker.postMessage({ cmd: 'open', seq, streamUrl, wasmUrl: location.origin + '/web/peartube_web.wasm' + ASSET_VER, ext: extMatch.length <= 5 ? extMatch : '' })
   $('pTitle').textContent = entry.title || entry.id
   $('pDownloadBtn').href = downloadHref(entry)
   $('pFileInfo').open = false
@@ -11821,7 +11826,6 @@ function openPlayer (entry, at = 0) {
   }
   const { audioCtx, gainNode } = makeAudio(48000, true)
 
-  const seq = ++openCounter
   const initialAt = Math.max(0, Number(at) || 0)
   const p = {
     entry,
@@ -12966,8 +12970,6 @@ function openPlayer (entry, at = 0) {
       if (player === p && !p.rebuffering && $('pStatus').textContent === 'Buffering…') hideStatus()
     })
   }
-  const extMatch = (entry.streamUrl || '').split('?')[0].split('.').pop() || ''
-  worker.postMessage({ cmd: 'open', seq: p.seq, streamUrl, wasmUrl: location.origin + '/web/peartube_web.wasm' + ASSET_VER, ext: extMatch.length <= 5 ? extMatch : '' })
   return p
 }
 

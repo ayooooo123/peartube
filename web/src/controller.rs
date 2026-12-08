@@ -5,8 +5,8 @@ use crate::VideoOutputMode;
 use std::cell::RefCell;
 
 pub const STREAM_BLOCK_BYTES: u64 = 2 * 1024 * 1024;
-const HEAD_PROBE_KEEP_BYTES: usize = 64 * 1024;
-const TAIL_PROBE_MAX_BYTES: usize = 512 * 1024;
+const HEAD_PROBE_KEEP_BYTES: usize = 2 * 1024 * 1024;
+const TAIL_PROBE_MAX_BYTES: usize = 16 * 1024 * 1024;
 const MAX_PARTIAL_BYTES: usize = (STREAM_BLOCK_BYTES as usize) * 2;
 
 thread_local! {
@@ -99,6 +99,12 @@ impl StreamCache {
         if self.tail_probe.try_reserve_exact(bytes.len()).is_ok() {
             self.tail_probe.extend_from_slice(bytes);
         }
+    }
+
+    pub(crate) fn has_tail_covering(&self, start: u64, stream_len: u64) -> bool {
+        !self.tail_probe.is_empty()
+            && start >= self.tail_probe_start
+            && self.tail_probe_start.saturating_add(self.tail_probe.len() as u64) >= stream_len
     }
 
     pub(crate) fn set_stream_len(&mut self, stream_len: u64) {
@@ -570,11 +576,20 @@ impl StreamCache {
         let need_complete = if need_blk == cur_blk { cur_reaches_end } else { next_complete };
         let is_inflight = self.worker_in_flight.contains(&need_blk);
         let next_inflight = !need_eof && !next_complete && self.worker_in_flight.contains(&next_blk);
+        let boundary_guard: usize = if cur_blk == 0 && cur_complete {
+            65_536
+        } else {
+            393_216
+        };
         let boundary_starved = cur_reaches_end
             && next_inflight
-            && rem_in_blk <= 393_216
-            && avail_ahead < 393_216;
-        let min_safe_ahead = if is_inflight { 393_216 } else { 131_072 };
+            && rem_in_blk <= boundary_guard as u64
+            && avail_ahead < boundary_guard;
+        let min_safe_ahead = if is_inflight {
+            if cur_blk == 0 { 131_072 } else { 393_216 }
+        } else {
+            131_072
+        };
         if !boundary_starved && (avail_ahead >= min_safe_ahead || need_eof || need_complete) {
             if self.waiting_for_block == need_blk as i32 {
                 self.waiting_for_block = -1;
@@ -1352,15 +1367,21 @@ mod tests {
         let mut cache = StreamCache::default();
         let stream_len = 100 * STREAM_BLOCK_BYTES;
         cache.set_stream_len(stream_len);
-        // Dedicated pinned tail_probe serves MKV Cues / trailing moov across arbitrary LRU churn.
-        let tail_start = stream_len - 262_144;
-        cache.put_tail_bytes(tail_start, &[0xAB; 262_144]);
-        for idx in 0..80u32 {
+        // Dedicated pinned tail_probe serves multi-megabyte MKV Cues / trailing moov across arbitrary LRU churn.
+        let tail_start = stream_len - (8 * 1024 * 1024);
+        cache.put_tail_bytes(tail_start, &vec![0xAB; 8 * 1024 * 1024]);
+        assert!(cache.has_tail_covering(tail_start, stream_len));
+        // Pinned head_probe keeps up to 2 MiB (e.g. 550 KiB UHD MKV header/attachments) across LRU churn.
+        let big_head = vec![0xCD; 768 * 1024];
+        cache.put_head_bytes(&big_head);
+        for idx in 1..80u32 {
             let _ = cache.put_block_bytes(idx, &[idx as u8; 64]);
         }
         let mut buf = [0u8; 32];
         assert_eq!(cache.read_cached(tail_start + 1024, &mut buf, false), 32);
         assert_eq!(buf, [0xAB; 32]);
+        assert_eq!(cache.read_cached(600 * 1024, &mut buf, false), 32);
+        assert_eq!(buf, [0xCD; 32]);
 
         // Boundary guard: within 384 KiB of end of complete block 10 while block 11 is in-flight
         // with 0 bytes arrived -> yield instead of crossing into block 11 and firing a duplicate sync XHR.

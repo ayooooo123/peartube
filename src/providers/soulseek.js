@@ -239,16 +239,19 @@ export function placeSingleTrack({
       .replace(fromName ? /^\d{1,3}\s*[-._ ]*\s*/ : /^[a-h]\d{1,2}(?!\d)\s*[-._ ]*\s*/i, '')
       .trim() ||
     stem
-  const pin =
-    release ||
-    (tags?.mbid
-      ? `mb:${tags.mbid}`
-      : tags?.discogs
-        ? `discogs:r${tags.discogs}`
-        : `album:${createHash('sha256')
-            .update(albumKey({ albumArtist: artist, album, year }))
-            .digest('hex')
-            .slice(0, 20)}`)
+  let pin = release
+  if (!pin) {
+    if (tags?.mbid) {
+      pin = `mb:${tags.mbid}`
+    } else if (tags?.discogs) {
+      pin = `discogs:r${tags.discogs}`
+    } else {
+      pin = `album:${createHash('sha256')
+        .update(albumKey({ albumArtist: artist, album, year }))
+        .digest('hex')
+        .slice(0, 20)}`
+    }
+  }
   return {
     // A release known only by its id still gets a folder of its own, never one shared with other unnamed albums.
     folder: formatAlbumDir({
@@ -282,10 +285,12 @@ function readHeadTags(filePath) {
   } catch {
     return null
   } finally {
-    if (fd >= 0)
+    if (fd >= 0) {
       try {
         closeSync(fd)
+        // ast-grep-ignore: js-no-empty-catch -- best-effort fd cleanup after reading tags
       } catch {}
+    }
   }
 }
 
@@ -311,6 +316,12 @@ function normalizeRecord(h) {
     bit_depth: opt(h.bit_depth),
     length: opt(h.length ?? h.length_secs)
   }
+}
+
+function cmpCodeUnits(a, b) {
+  if (a < b) return -1
+  if (a > b) return 1
+  return 0
 }
 
 // Normalises and ranks raw Soulseek search hits:
@@ -340,8 +351,8 @@ export function normalizeSoulseekCandidates(hits, cap = SOULSEEK_SEARCH_CAP) {
     if (aBr !== bBr) return bBr - aBr
     const al = a.filename.toLowerCase()
     const bl = b.filename.toLowerCase()
-    if (al !== bl) return al < bl ? -1 : 1
-    return a.filename < b.filename ? -1 : a.filename > b.filename ? 1 : 0
+    if (al !== bl) return cmpCodeUnits(al, bl)
+    return cmpCodeUnits(a.filename, b.filename)
   })
   return out.slice(0, Math.max(1, Math.min(cap, SOULSEEK_SEARCH_CAP)))
 }
@@ -357,7 +368,7 @@ export function normalizeSoulseekBrowse(records, username) {
     files.push(rec)
     size += rec.size
   }
-  files.sort((a, b) => (a.filename < b.filename ? -1 : a.filename > b.filename ? 1 : 0))
+  files.sort((a, b) => cmpCodeUnits(a.filename, b.filename))
   return { username, files, tracks: files.length, size }
 }
 
@@ -456,6 +467,7 @@ export function createSoulseekPlugin({
     if (!client) return
     try {
       client.close()
+      // ast-grep-ignore: js-no-empty-catch -- best-effort close of stale Soulseek client handle
     } catch {}
     client = null
   }
@@ -901,9 +913,9 @@ export function createSoulseekPlugin({
           saveJobs()
           onchange?.()
           await waitBackoff(job, waitMs)
-          // ast-grep-ignore: js-no-empty-catch -- keep the existing client when reconnect has not finished yet; the next download attempt will surface any persistent login error
           try {
             activeClient = await ensureLoggedIn()
+            // ast-grep-ignore: js-no-empty-catch -- keep the existing client when reconnect has not finished yet; the next download attempt will surface any persistent login error
           } catch {}
         }
       }
@@ -1265,6 +1277,7 @@ export function createSoulseekPlugin({
   function cleanupDir(dir) {
     try {
       rmSync(dir, { recursive: true, force: true })
+      // ast-grep-ignore: js-no-empty-catch -- best-effort removal of temp staging directory
     } catch {}
   }
 
@@ -1476,8 +1489,11 @@ export function createSoulseekPlugin({
       }
     }
     const st = client ? client.state() : null
+    let status = 'configured'
+    if (!isCfg) status = 'not configured'
+    else if (st?.logged_in) status = 'connected'
     return {
-      status: !isCfg ? 'not configured' : st?.logged_in ? 'connected' : 'configured',
+      status,
       available: addonState === 'loaded' ? true : null,
       configured: isCfg,
       connected: Boolean(st?.logged_in),

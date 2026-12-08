@@ -317,7 +317,9 @@ export function rankCandidates(candidates, ranking = {}) {
     const al = aTitle.toLowerCase()
     const bl = bTitle.toLowerCase()
     if (al !== bl) return al < bl ? -1 : 1
-    return aTitle < bTitle ? -1 : aTitle > bTitle ? 1 : 0
+    if (aTitle < bTitle) return -1
+    if (aTitle > bTitle) return 1
+    return 0
   })
   return scored
 }

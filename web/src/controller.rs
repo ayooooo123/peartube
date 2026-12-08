@@ -539,9 +539,7 @@ impl StreamCache {
             .any(|b| b.idx == next_blk && b.complete);
 
         let mut post_flag = 0u32;
-        if rem_in_blk <= 1_572_864
-            && u64::from(next_blk) * STREAM_BLOCK_BYTES < stream_len
-            && !next_complete
+        if u64::from(next_blk) * STREAM_BLOCK_BYTES < stream_len
             && self.last_posted_block < cur_blk as i32
         {
             self.last_posted_block = cur_blk as i32;
@@ -578,6 +576,8 @@ impl StreamCache {
         let next_inflight = !need_eof && !next_complete && self.worker_in_flight.contains(&next_blk);
         let boundary_guard: usize = if cur_blk == 0 && cur_complete {
             65_536
+        } else if cur_blk > 0 {
+            786_432
         } else {
             393_216
         };
@@ -585,8 +585,19 @@ impl StreamCache {
             && next_inflight
             && rem_in_blk <= boundary_guard as u64
             && avail_ahead < boundary_guard;
+        // 4K UHD HEVC keyframes and TrueHD blocks regularly span 400 KiB - 1.2 MiB; keeping a
+        // 1.5 MiB cushion on incomplete steady-state blocks (and 768 KiB across complete block
+        // boundaries) prevents demuxer reads from overrunning valid_len into blocking readAtSync().
         let min_safe_ahead = if is_inflight {
-            if cur_blk == 0 { 131_072 } else { 393_216 }
+            if cur_blk == 0 {
+                131_072
+            } else if partial_covers_off {
+                393_216
+            } else if !cur_reaches_end {
+                1_572_864
+            } else {
+                786_432
+            }
         } else {
             131_072
         };
@@ -692,13 +703,13 @@ impl PlayerController {
     pub(crate) fn write_rules_json(out: &mut String, duration_secs: f64) {
         use std::fmt::Write;
         let long = duration_secs >= 120.0;
-        // Unpause on the first ~0.08 s fMP4 segment + ~0.06 s audio for instant <video>-class start/seek;
+        // Unpause on the first ~0.04 s fMP4 segment + ~0.03 s audio for sub-100ms <video>-class start/seek;
         // background pump builds the full 20 s / 6 s cushion immediately.
-        let min_mse = if long { 0.08 } else { 0.04 };
+        let min_mse = 0.04;
         let min_sw = 2;
-        let min_audio = if long { 0.06 } else { 0.01 };
-        let rebuf_v = if long { 1.4 } else { 0.5 };
-        let rebuf_a = if long { 0.75 } else { 0.2 };
+        let min_audio = if long { 0.03 } else { 0.01 };
+        let rebuf_v = if long { 0.50 } else { 0.25 };
+        let rebuf_a = if long { 0.25 } else { 0.12 };
         let _ = write!(
             out,
             r#"{{"minMsePrimeLeadSec":{min_mse},"minSwPrimeFrames":{min_sw},"minAudioPrimeSec":{min_audio},"rebufferVideoSec":{rebuf_v},"rebufferAudioSec":{rebuf_a},"prefetchInFlight":{PREFETCH_IN_FLIGHT},"prefetchLookahead":{PREFETCH_LOOKAHEAD_BLOCKS},"evictTrailBlocks":4}}"#
@@ -912,8 +923,8 @@ impl PlayerController {
             0.0
         };
         let long = duration_secs >= 120.0;
-        let v_need = if long { 1.4 } else { 0.5 };
-        let a_need = if long { 0.75 } else { 0.2 };
+        let v_need = if long { 0.50 } else { 0.25 };
+        let a_need = if long { 0.25 } else { 0.12 };
         let exit_rebuffer = rebuffering
             && (eof || mse_buffered_ahead_sec >= v_need)
             && (eof || !self.has_audio || audio_queued_ahead_sec >= a_need);
@@ -1393,11 +1404,11 @@ mod tests {
         let y_guard = cache2.should_yield_for_next_block(true, false, stream_len, 1000.0);
         assert_eq!(y_guard & 1, 1, "must yield near 2 MiB boundary when next_blk is in-flight with 0 bytes");
 
-        // Once >= 256 KiB of block 11 arrives (256 KiB rem + 256 KiB next = 512 KiB >= 384 KiB), boundary guard clears immediately.
-        let p = cache2.alloc_chunk_slot(11, 0, 262_144);
+        // Once >= 512 KiB of block 11 arrives (256 KiB rem + 512 KiB next = 768 KiB), boundary guard clears immediately.
+        let p = cache2.alloc_chunk_slot(11, 0, 524_288);
         assert!(!p.is_null());
-        assert_eq!(cache2.commit_chunk_slot(11, 262_144, false), -1);
+        assert_eq!(cache2.commit_chunk_slot(11, 524_288, false), -1);
         let y_clear = cache2.should_yield_for_next_block(true, false, stream_len, 1020.0);
-        assert_eq!(y_clear & 1, 0, "must resume as soon as >=384 KiB total ahead lands");
+        assert_eq!(y_clear & 1, 0, "must resume as soon as >=768 KiB total ahead lands");
     }
 }

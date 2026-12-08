@@ -1,9 +1,9 @@
 name: Audit gates
 
-# Runs PR-side audit self-tests plus compiler/lint G2 checks (JS oxlint, Web Rust clippy,
-# Android Rust clippy) that execute npm/Cargo and therefore stay in pull_request.
-# Main-loaded static checks (G1 attribution, G12, G2 AST, G3 AST, data-only ratchets for EVERY
-# committed baseline file, and Policy integrity) live exclusively in audit-gates-static.yml.
+# All audit gates run as normal pull_request checks from the PR's own workflow files (and push on main).
+# A PR can edit a gate, a script, or a baseline; Policy integrity lists such edits for the maintainer
+# at merge (and stays out of every ruleset), and the maintainer's merge is the trust boundary.
+# G1 runs in audit-gate-g1.yml (pull_request + pull_request_review).
 # Every step below is guarded with hashFiles(...) so an unrebased pre-gate PR head skips cleanly.
 on:
   pull_request:
@@ -30,7 +30,7 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
       - name: Install ast-grep
-        if: hashFiles('sgconfig.audit.yml') != '' && hashFiles('scripts/ci/test_audit_gates.py') != ''
+        if: hashFiles('sgconfig.audit.yml') != '' || hashFiles('scripts/ci/test_audit_gates.py') != ''
         run: npm install --global @ast-grep/cli@0.50.0
       - name: Test audit ast-grep rules
         if: hashFiles('sgconfig.audit.yml') != ''
@@ -40,16 +40,98 @@ jobs:
         env:
           PYTHONDONTWRITEBYTECODE: "1"
         run: python3 -B -m unittest -v scripts/ci/test_audit_gates.py
-      - name: Check G2 ast-grep baseline on main push
-        if: github.event_name == 'push' && hashFiles('scripts/ci/check_audit_baseline.py') != '' && hashFiles('.github/baselines/g2-ast-grep.json') != ''
+
+  model-trailers:
+    name: "G12: Model trailers"
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+      - name: Check Model trailers and Lead-model
+        if: hashFiles('scripts/ci/check_model_trailers.py') != ''
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PYTHONDONTWRITEBYTECODE: "1"
-          BASE: ${{ github.event.before }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
+          git fetch --no-tags origin "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"
+          python3 -B scripts/ci/check_model_trailers.py --base "origin/${BASE_REF}" --head "$HEAD"
+
+  baseline-ratchets:
+    name: "Baseline ratchets"
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+      - name: Compare every committed baseline file (Clippy, Oxlint, AST) data-only against main
+        if: hashFiles('scripts/ci/check_baseline_files_ratchet.py') != ''
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          git fetch --no-tags origin "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"
+          python3 -B scripts/ci/check_baseline_files_ratchet.py --base "origin/${BASE_REF}" --head "$HEAD"
+
+  policy-integrity:
+    # Separate check read by the maintainer at merge; DO NOT add to rulesets so it never blocks a policy fix.
+    name: "Policy integrity (review at merge)"
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+      - name: Flag changed workflows, scripts/ci, ast-grep configs/rules, or baselines
+        if: hashFiles('scripts/ci/check_policy_integrity.py') != ''
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          git fetch --no-tags origin "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"
+          python3 -B scripts/ci/check_policy_integrity.py --base "origin/${BASE_REF}" --head "$HEAD"
+
+  g2-ast:
+    name: "G2: Static swallowed errors"
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+      - name: Install ast-grep
+        if: hashFiles('scripts/ci/check_audit_baseline.py') != '' && hashFiles('sgconfig.yml') != '' && hashFiles('sgconfig.audit.yml') != '' && hashFiles('.github/baselines/g2-ast-grep.json') != ''
+        run: npm install --global @ast-grep/cli@0.50.0
+      - name: Check G2 ast-grep baseline and ratchet
+        if: hashFiles('scripts/ci/check_audit_baseline.py') != '' && hashFiles('sgconfig.yml') != '' && hashFiles('sgconfig.audit.yml') != '' && hashFiles('.github/baselines/g2-ast-grep.json') != ''
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PYTHONDONTWRITEBYTECODE: "1"
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          BASE: ${{ github.event.before }}
+          HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          if [ "${GITHUB_EVENT_NAME}" = "pull_request" ]; then
+            git fetch --no-tags origin "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"
+            BASE="origin/${BASE_REF}"
+          fi
           python3 -B scripts/ci/check_audit_baseline.py \
             --gate G2 --tool ast-grep \
             --base "$BASE" \
+            --head "$HEAD" \
             --config sgconfig.yml \
             --config sgconfig.audit.yml \
             --rule js-no-empty-catch \
@@ -59,16 +141,36 @@ jobs:
             --rule swift-no-discarded-try-optional \
             --rule no-discarded-io-result \
             --baseline .github/baselines/g2-ast-grep.json
-      - name: Check G3 state-file loader baseline on main push
-        if: github.event_name == 'push' && hashFiles('scripts/ci/check_audit_baseline.py') != '' && hashFiles('.github/baselines/g3-state-files.json') != ''
+
+  g3-ast:
+    name: "G3: State-file loader"
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+      - name: Install ast-grep
+        if: hashFiles('scripts/ci/check_audit_baseline.py') != '' && hashFiles('sgconfig.audit.yml') != '' && hashFiles('.github/baselines/g3-state-files.json') != ''
+        run: npm install --global @ast-grep/cli@0.50.0
+      - name: Check G3 state-file loader baseline and ratchet
+        if: hashFiles('scripts/ci/check_audit_baseline.py') != '' && hashFiles('sgconfig.audit.yml') != '' && hashFiles('.github/baselines/g3-state-files.json') != ''
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PYTHONDONTWRITEBYTECODE: "1"
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
           BASE: ${{ github.event.before }}
+          HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
+          if [ "${GITHUB_EVENT_NAME}" = "pull_request" ]; then
+            git fetch --no-tags origin "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"
+            BASE="origin/${BASE_REF}"
+          fi
           python3 -B scripts/ci/check_audit_baseline.py \
             --gate G3 --tool ast-grep \
             --base "$BASE" \
+            --head "$HEAD" \
             --config sgconfig.audit.yml \
             --rule js-state-file-outside-loader \
             --rule rs-state-file-outside-loader \
@@ -96,11 +198,18 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PYTHONDONTWRITEBYTECODE: "1"
-          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          BASE: ${{ github.event.before }}
+          HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
+          if [ "${GITHUB_EVENT_NAME}" = "pull_request" ]; then
+            git fetch --no-tags origin "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"
+            BASE="origin/${BASE_REF}"
+          fi
           python3 -B scripts/ci/check_audit_baseline.py \
             --gate G2 --tool oxlint \
             --base "$BASE" \
+            --head "$HEAD" \
             --cmd "npx --no-install oxlint -D no-empty --format json src bin worklet" \
             --rule "eslint(no-empty)" \
             --baseline .github/baselines/g2-js-oxlint.json
@@ -128,11 +237,18 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PYTHONDONTWRITEBYTECODE: "1"
-          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          BASE: ${{ github.event.before }}
+          HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
+          if [ "${GITHUB_EVENT_NAME}" = "pull_request" ]; then
+            git fetch --no-tags origin "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"
+            BASE="origin/${BASE_REF}"
+          fi
           python3 -B scripts/ci/check_audit_baseline.py \
             --gate G2 --tool clippy \
             --base "$BASE" \
+            --head "$HEAD" \
             --manifest-dir web \
             --cmd "cargo clippy --target wasm32-unknown-unknown --lib --no-deps --message-format=json -- --cap-lints=warn -W clippy::let_underscore_must_use -W clippy::let_underscore_future" \
             --rule clippy::let_underscore_must_use \
@@ -163,8 +279,14 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PYTHONDONTWRITEBYTECODE: "1"
-          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          BASE: ${{ github.event.before }}
+          HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
+          if [ "${GITHUB_EVENT_NAME}" = "pull_request" ]; then
+            git fetch --no-tags origin "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"
+            BASE="origin/${BASE_REF}"
+          fi
           NDK_BIN="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin"
           export CC_aarch64_linux_android="$NDK_BIN/aarch64-linux-android29-clang"
           export CXX_aarch64_linux_android="$NDK_BIN/aarch64-linux-android29-clang++"
@@ -173,6 +295,7 @@ jobs:
           python3 -B scripts/ci/check_audit_baseline.py \
             --gate G2 --tool clippy \
             --base "$BASE" \
+            --head "$HEAD" \
             --manifest-dir android/native \
             --cmd "cargo clippy --target aarch64-linux-android --lib --no-deps --message-format=json -- --cap-lints=warn -W clippy::let_underscore_must_use -W clippy::let_underscore_future" \
             --rule clippy::let_underscore_must_use \

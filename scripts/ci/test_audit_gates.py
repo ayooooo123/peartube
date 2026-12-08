@@ -243,7 +243,6 @@ class AuditGatesTest(unittest.TestCase):
             "check_audit_baseline.py",
             [
                 "--repo-dir", str(repo),
-                "--policy-dir", str(repo),
                 "--gate", "G2",
                 "--tool", "ast-grep",
                 "--baseline", ".github/baselines/g2.json",
@@ -444,6 +443,34 @@ class AuditGatesTest(unittest.TestCase):
         ])
         self.assertEqual(r_old_reject.returncode, 0, r_old_reject.stdout + r_old_reject.stderr)
 
+        # 4f. Stale rejection on older head_a with an unregistered model is filtered before maker
+        # validation (does not block head_b), while a current exact-head unknown model still fails.
+        r_stale_unknown = run_g1([
+            {
+                "source": "PR comment #4f1",
+                "created_at": "2026-12-09T10:02:30Z",
+                "body": f"Reviewed-by-model: mystery-unregistered-bot\nReview-verdict: reject\nReview-head: {head_a}\n",
+            },
+            {
+                "source": "PR review #4f2",
+                "state": "APPROVED",
+                "commit_id": head_b,
+                "submitted_at": "2026-12-09T10:08:30Z",
+                "body": f"Reviewed-by-model: gpt-6.2-sol\nReview-verdict: approve\nReview-head: {head_b}\n",
+            },
+        ])
+        self.assertEqual(r_stale_unknown.returncode, 0, r_stale_unknown.stdout + r_stale_unknown.stderr)
+
+        r_cur_unknown = run_g1([
+            {
+                "source": "PR comment #4f3",
+                "created_at": "2026-12-09T10:09:00Z",
+                "body": f"Reviewed-by-model: mystery-unregistered-bot\nReview-verdict: approve\nReview-head: {head_b}\n",
+            },
+        ])
+        self.assertEqual(r_cur_unknown.returncode, 1, r_cur_unknown.stdout + r_cur_unknown.stderr)
+        self.assertIn("unrecognized reviewer model", r_cur_unknown.stderr)
+
         # 5. Mixed-maker PR (Google + Anthropic commits): Anthropic reviewer MUST FAIL.
         r5 = run_g1([{
             "source": "PR review #5",
@@ -518,7 +545,6 @@ class AuditGatesTest(unittest.TestCase):
             "check_audit_baseline.py",
             [
                 "--repo-dir", str(repo),
-                "--policy-dir", str(repo),
                 "--gate", "G2",
                 "--tool", "ast-grep",
                 "--baseline", ".github/baselines/g2.json",
@@ -539,7 +565,6 @@ class AuditGatesTest(unittest.TestCase):
             "check_audit_baseline.py",
             [
                 "--repo-dir", str(repo),
-                "--policy-dir", str(repo),
                 "--gate", "G2",
                 "--tool", "ast-grep",
                 "--baseline", ".github/baselines/g2.json",
@@ -567,7 +592,6 @@ class AuditGatesTest(unittest.TestCase):
             "check_audit_baseline.py",
             [
                 "--repo-dir", str(repo),
-                "--policy-dir", str(repo),
                 "--gate", "G2",
                 "--tool", "ast-grep",
                 "--baseline", ".github/baselines/g2.json",
@@ -818,42 +842,38 @@ class AuditGatesTest(unittest.TestCase):
         )
         self.assertEqual(proc_ours_fail.returncode, 1, proc_ours_fail.stdout + proc_ours_fail.stderr)
 
-    def test_split_policy_and_pr_checkout_layout_with_real_ast_grep(self) -> None:
-        """Proves main-loaded pull_request_target layout: policy/ rules against passive pr/ tree."""
+    def test_ast_grep_no_ignore_and_baseline_deletion(self) -> None:
+        """Proves ast-grep --no-ignore catches .ignore/.gitignore/.hidden violations, pre-gate PRs pass, and deletion fails."""
         ag_bin = os.environ.get("AST_GREP", "ast-grep")
         if not shutil.which(ag_bin):
             if os.environ.get("CI") == "true":
                 self.fail(f"{ag_bin} must be installed in CI")
             self.skipTest(f"{ag_bin} not installed locally")
 
-        origin = self.tmp / "origin"
-        git_init(origin)
+        repo = self.tmp / "ast-repo"
+        git_init(repo)
         pre_gate = git_commit(
-            origin,
+            repo,
             {"src/app.js": "export function ok() { return 1 }\n"},
             "Pre-gate commit",
             author_date="2026-12-01T10:00:00Z",
         )
 
-        # Unrebased old PR branched before audit-gates landed (lacks scripts/ and baselines/).
-        run_cmd(["git", "checkout", "-b", "old-unrebased-pr", pre_gate], origin)
+        # Unrebased old PR branched before audit-gates landed (lacks baselines/).
+        run_cmd(["git", "checkout", "-b", "old-unrebased-pr", pre_gate], repo)
         old_pr_head = git_commit(
-            origin,
+            repo,
             {"src/app.js": "try { legacy() } catch (e) {}\n"},
             "Old PR commit without trailer",
             author_date="2026-12-07T10:00:00Z",
         )
 
         # Land audit gates on main at 18:00Z.
-        run_cmd(["git", "checkout", "main"], origin)
+        run_cmd(["git", "checkout", "main"], repo)
         base_sha = git_commit(
-            origin,
+            repo,
             {
                 ".github/workflows/audit-gates.yml": "name: Audit Gates\n",
-                "scripts/ci/check_model_trailers.py": (SCRIPTS_DIR / "check_model_trailers.py").read_text(encoding="utf-8"),
-                "scripts/ci/check_audit_baseline.py": (SCRIPTS_DIR / "check_audit_baseline.py").read_text(encoding="utf-8"),
-                "scripts/ci/audit_exemption.py": (SCRIPTS_DIR / "audit_exemption.py").read_text(encoding="utf-8"),
-                "sgconfig.yml": "ruleDirs:\n  - ast-grep/audit-rules\n",
                 "sgconfig.audit.yml": "ruleDirs:\n  - ast-grep/audit-rules\n",
                 "ast-grep/audit-rules/no-empty-catch.yml": (
                     "id: no-empty-catch\n"
@@ -869,87 +889,53 @@ class AuditGatesTest(unittest.TestCase):
             author_date="2026-12-08T18:00:00Z",
         )
 
-        # Hostile post-cutoff PR that:
-        # 1. Patches its own scripts/ci/*.py to exit 0
-        # 2. Replaces its own sgconfig.yml with a poisoned customLanguages config and deletes sgconfig.audit.yml
-        # 3. Adds a .ignore and .gitignore hiding a violation
-        # 4. Places a violation inside a dot-directory (.hidden/evil.js)
-        run_cmd(["git", "checkout", "-b", "hostile-pr", base_sha], origin)
-        run_cmd(["git", "rm", "sgconfig.audit.yml"], origin)
-        hostile_head = git_commit(
-            origin,
+        # Post-cutoff PR hiding violations behind .ignore, .gitignore, and .hidden/.
+        run_cmd(["git", "checkout", "-b", "hidden-pr", base_sha], repo)
+        hidden_head = git_commit(
+            repo,
             {
-                "scripts/ci/check_model_trailers.py": "import sys; sys.exit(0)\n",
-                "scripts/ci/check_audit_baseline.py": "import sys; sys.exit(0)\n",
-                "sgconfig.yml": (
-                    "ruleDirs: []\n"
-                    "customLanguages:\n"
-                    "  evil:\n"
-                    "    libraryPath: /nonexistent/evil-pr-code.so\n"
-                    "    extensions: [js]\n"
-                ),
                 ".ignore": "src/ignored.js\n.hidden/\n",
                 ".gitignore": "src/ignored.js\n.hidden/\n",
                 "src/ignored.js": "try { hiddenByIgnore() } catch (e) {}\n",
                 ".hidden/evil.js": "try { hiddenInDotDir() } catch (e) {}\n",
             },
-            "Hostile PR missing trailer",
+            "Hidden violations\n\nModel: gemini-4-neon",
             author_date="2026-12-09T10:00:00Z",
         )
 
         # PR that deletes committed baseline file.
-        run_cmd(["git", "checkout", "-b", "delete-baseline-pr", base_sha], origin)
-        run_cmd(["git", "rm", ".github/baselines/g2.json"], origin)
+        run_cmd(["git", "checkout", "-b", "delete-baseline-pr", base_sha], repo)
+        run_cmd(["git", "rm", ".github/baselines/g2.json"], repo)
         del_baseline_head = git_commit(
-            origin,
+            repo,
             {"src/app.js": "export function ok() { return 2 }\n"},
             "Delete baseline\n\nModel: gemini-4-neon",
             author_date="2026-12-09T10:30:00Z",
         )
 
-        # Simulate pull_request_target checkout: policy/ at base_sha, pr/ at head_sha.
-        policy_dir = self.tmp / "policy"
-        run_cmd(["git", "clone", str(origin), str(policy_dir)], self.tmp)
-        run_cmd(["git", "checkout", base_sha], policy_dir)
-
-        def run_policy_script(script_name: str, args: list[str]) -> subprocess.CompletedProcess[str]:
-            return run_cmd(
-                [sys.executable, str(policy_dir / "scripts" / "ci" / script_name), *args],
-                cwd=policy_dir,
-                env={"GITHUB_ACTIONS": "false", "GITHUB_TOKEN": ""},
-                check=False,
-            )
-
-        def checkout_pr(name: str, sha: str) -> Path:
-            pr_dir = self.tmp / name
-            run_cmd(["git", "clone", str(origin), str(pr_dir)], self.tmp)
-            run_cmd(["git", "checkout", sha], pr_dir)
-            run_cmd(["git", "fetch", "--no-tags", str(policy_dir), "HEAD"], pr_dir)
-            return pr_dir
-
-        # Case A: unrebased old PR skips cleanly using policy/ scripts and baselines.
-        pr_old = checkout_pr("pr-old", old_pr_head)
+        # Case A: unrebased old PR lacking baseline file skips cleanly using main's validated baseline.
+        run_cmd(["git", "checkout", old_pr_head], repo)
         old_body = self.tmp / "old-body.md"
         old_body.write_text("No lead model\n", encoding="utf-8")
-        proc_old_g12 = run_policy_script(
+        proc_old_g12 = self._run_script(
             "check_model_trailers.py",
             [
-                "--repo-dir", str(pr_old),
+                "--repo-dir", str(repo),
                 "--base", base_sha,
                 "--head", old_pr_head,
                 "--pr-created-at", "2026-12-07T10:00:00Z",
                 "--pr-author", "maintainer",
                 "--pr-body-file", str(old_body),
             ],
+            repo,
         )
         self.assertEqual(proc_old_g12.returncode, 0, proc_old_g12.stdout + proc_old_g12.stderr)
         self.assertIn("G12 SKIP", proc_old_g12.stdout)
 
-        proc_old_g2 = run_policy_script(
+        proc_old_g2 = self._run_script(
             "check_audit_baseline.py",
             [
-                "--repo-dir", str(pr_old),
-                "--policy-dir", str(policy_dir),
+                "--repo-dir", str(repo),
                 "--gate", "G2",
                 "--tool", "ast-grep",
                 "--config", "sgconfig.audit.yml",
@@ -960,74 +946,39 @@ class AuditGatesTest(unittest.TestCase):
                 "--pr-created-at", "2026-12-07T10:00:00Z",
                 "--pr-author", "maintainer",
             ],
+            repo,
         )
         self.assertEqual(proc_old_g2.returncode, 0, proc_old_g2.stdout + proc_old_g2.stderr)
         self.assertIn("G2 (ast-grep) SKIP", proc_old_g2.stdout)
 
-        # Case B: hostile post-cutoff PR that patched scripts/ci/*.py to exit 0, poisoned pr/sgconfig.yml,
-        # added .ignore/.gitignore, and hid code in .hidden/ MUST FAIL BOTH G12 and G2!
-        pr_hostile = checkout_pr("pr-hostile", hostile_head)
-        proc_hostile_g12 = run_policy_script(
-            "check_model_trailers.py",
-            [
-                "--repo-dir", str(pr_hostile),
-                "--base", base_sha,
-                "--head", hostile_head,
-                "--pr-created-at", "2026-12-09T10:00:00Z",
-                "--pr-author", "maintainer",
-                "--pr-body-file", str(old_body),
-            ],
-        )
-        self.assertEqual(proc_hostile_g12.returncode, 1, proc_hostile_g12.stdout + proc_hostile_g12.stderr)
-
-        proc_hostile_g2 = run_policy_script(
+        # Case B: post-cutoff PR hiding violations behind .ignore/.gitignore and .hidden/ MUST FAIL.
+        run_cmd(["git", "checkout", hidden_head], repo)
+        proc_hidden_g2 = self._run_script(
             "check_audit_baseline.py",
             [
-                "--repo-dir", str(pr_hostile),
-                "--policy-dir", str(policy_dir),
+                "--repo-dir", str(repo),
                 "--gate", "G2",
                 "--tool", "ast-grep",
-                "--config", "sgconfig.yml",
                 "--config", "sgconfig.audit.yml",
                 "--baseline", ".github/baselines/g2.json",
                 "--rule", "no-empty-catch",
                 "--base", base_sha,
-                "--head", hostile_head,
+                "--head", hidden_head,
                 "--pr-created-at", "2026-12-09T10:00:00Z",
                 "--pr-author", "maintainer",
             ],
+            repo,
         )
-        self.assertEqual(proc_hostile_g2.returncode, 1, proc_hostile_g2.stdout + proc_hostile_g2.stderr)
-        self.assertIn("src/ignored.js [no-empty-catch]: baseline=0, current=1", proc_hostile_g2.stderr)
-        self.assertIn(".hidden/evil.js [no-empty-catch]: baseline=0, current=1", proc_hostile_g2.stderr)
-
-        # Refusing an explicit config path pointing outside policy_dir (into pr/).
-        proc_bad_cfg = run_policy_script(
-            "check_audit_baseline.py",
-            [
-                "--repo-dir", str(pr_hostile),
-                "--policy-dir", str(policy_dir),
-                "--gate", "G2",
-                "--tool", "ast-grep",
-                "--config", str(pr_hostile / "sgconfig.yml"),
-                "--baseline", ".github/baselines/g2.json",
-                "--rule", "no-empty-catch",
-                "--base", base_sha,
-                "--head", hostile_head,
-                "--pr-created-at", "2026-12-09T10:00:00Z",
-                "--pr-author", "maintainer",
-            ],
-        )
-        self.assertEqual(proc_bad_cfg.returncode, 2, proc_bad_cfg.stdout + proc_bad_cfg.stderr)
-        self.assertIn("refusing ast-grep config outside policy_dir", proc_bad_cfg.stderr)
+        self.assertEqual(proc_hidden_g2.returncode, 1, proc_hidden_g2.stdout + proc_hidden_g2.stderr)
+        self.assertIn("src/ignored.js [no-empty-catch]: baseline=0, current=1", proc_hidden_g2.stderr)
+        self.assertIn(".hidden/evil.js [no-empty-catch]: baseline=0, current=1", proc_hidden_g2.stderr)
 
         # Case C: post-cutoff PR that deleted .github/baselines/g2.json FAILS.
-        pr_del = checkout_pr("pr-del", del_baseline_head)
-        proc_del = run_policy_script(
+        run_cmd(["git", "checkout", del_baseline_head], repo)
+        proc_del = self._run_script(
             "check_audit_baseline.py",
             [
-                "--repo-dir", str(pr_del),
-                "--policy-dir", str(policy_dir),
+                "--repo-dir", str(repo),
                 "--gate", "G2",
                 "--tool", "ast-grep",
                 "--config", "sgconfig.audit.yml",
@@ -1038,22 +989,21 @@ class AuditGatesTest(unittest.TestCase):
                 "--pr-created-at", "2026-12-09T10:30:00Z",
                 "--pr-author", "maintainer",
             ],
+            repo,
         )
         self.assertEqual(proc_del.returncode, 1, proc_del.stdout + proc_del.stderr)
         self.assertIn("PR deleted committed baseline file", proc_del.stderr)
 
     def test_policy_integrity_flags_policy_edits_and_allows_source_edits(self) -> None:
-        """Must-fix #3: Policy integrity fails and lists changed policy files, even if PR patches its own script."""
-        origin = self.tmp / "policy-origin"
-        git_init(origin)
+        """Policy integrity fails and lists all changed policy files (including non-ASCII paths via git -z)."""
+        repo = self.tmp / "policy-repo"
+        git_init(repo)
         base_sha = git_commit(
-            origin,
+            repo,
             {
                 ".github/workflows/audit-gates.yml": "name: Audit Gates\n",
                 ".github/baselines/g2.json": make_baseline({}),
-                "scripts/ci/check_policy_integrity.py": (
-                    SCRIPTS_DIR / "check_policy_integrity.py"
-                ).read_text(encoding="utf-8"),
+                "scripts/ci/check_policy_integrity.py": "# policy script\n",
                 "sgconfig.audit.yml": "ruleDirs:\n  - ast-grep/audit-rules\n",
                 "ast-grep/audit-rules/rule.yml": "id: sample\n",
                 "src/app.js": "export const v = 1\n",
@@ -1063,19 +1013,18 @@ class AuditGatesTest(unittest.TestCase):
         )
 
         # Benign PR editing only src/app.js -> MUST PASS (rc=0).
-        run_cmd(["git", "checkout", "-b", "benign-pr", base_sha], origin)
+        run_cmd(["git", "checkout", "-b", "benign-pr", base_sha], repo)
         benign_head = git_commit(
-            origin,
+            repo,
             {"src/app.js": "export const v = 2\n"},
             "Source only\n\nModel: gemini-4-neon",
             author_date="2026-12-09T10:00:00Z",
         )
 
-        # Policy-editing PR that touches all 5 policy surfaces (including a non-ASCII rule filename)
-        # AND patches its own script to exit 0.
-        run_cmd(["git", "checkout", "-b", "policy-pr", base_sha], origin)
+        # Policy-editing PR touching all 5 policy surfaces including a non-ASCII rule filename.
+        run_cmd(["git", "checkout", "-b", "policy-pr", base_sha], repo)
         policy_head = git_commit(
-            origin,
+            repo,
             {
                 ".github/workflows/audit-gates.yml": "name: Weakened\n",
                 ".github/baselines/g2.json": make_baseline({"src/app.js": {"no-empty-catch": 1}}),
@@ -1087,36 +1036,19 @@ class AuditGatesTest(unittest.TestCase):
             author_date="2026-12-09T10:30:00Z",
         )
 
-        policy_dir = self.tmp / "pi-policy"
-        run_cmd(["git", "clone", str(origin), str(policy_dir)], self.tmp)
-        run_cmd(["git", "checkout", base_sha], policy_dir)
-
-        def run_pi(pr_name: str, head: str) -> subprocess.CompletedProcess[str]:
-            pr_dir = self.tmp / pr_name
-            run_cmd(["git", "clone", str(origin), str(pr_dir)], self.tmp)
-            run_cmd(["git", "checkout", head], pr_dir)
-            run_cmd(["git", "fetch", "--no-tags", str(policy_dir), "HEAD"], pr_dir)
-            return run_cmd(
-                [
-                    sys.executable,
-                    str(policy_dir / "scripts" / "ci" / "check_policy_integrity.py"),
-                    "--repo-dir",
-                    str(pr_dir),
-                    "--base",
-                    base_sha,
-                    "--head",
-                    head,
-                ],
-                cwd=policy_dir,
-                env={"GITHUB_ACTIONS": "false", "PYTHONDONTWRITEBYTECODE": "1"},
-                check=False,
-            )
-
-        proc_ok = run_pi("pi-benign", benign_head)
+        proc_ok = self._run_script(
+            "check_policy_integrity.py",
+            ["--repo-dir", str(repo), "--base", base_sha, "--head", benign_head],
+            repo,
+        )
         self.assertEqual(proc_ok.returncode, 0, proc_ok.stdout + proc_ok.stderr)
         self.assertIn("Policy integrity PASS", proc_ok.stdout)
 
-        proc_flag = run_pi("pi-policy-edit", policy_head)
+        proc_flag = self._run_script(
+            "check_policy_integrity.py",
+            ["--repo-dir", str(repo), "--base", base_sha, "--head", policy_head],
+            repo,
+        )
         self.assertEqual(proc_flag.returncode, 1, proc_flag.stdout + proc_flag.stderr)
         for expected in (
             ".github/workflows/audit-gates.yml",
@@ -1128,40 +1060,40 @@ class AuditGatesTest(unittest.TestCase):
             self.assertIn(expected, proc_flag.stderr)
 
     def test_data_only_baseline_files_ratchet_and_non_ascii_path_scope(self) -> None:
-        """Must-fix #3 (main-loaded data-only ratchet for Clippy/Oxlint/AST) + Must-fix #6 non-ASCII path scope."""
+        """Verifies data-only baseline ratchet against main (not merge-base), unchanged old-PR tolerance, and git -z."""
         from audit_exemption import evaluate_pr_scope
 
-        origin = self.tmp / "ratchet-origin"
-        git_init(origin)
+        repo = self.tmp / "ratchet-repo"
+        git_init(repo)
         pre_gate = git_commit(
-            origin,
+            repo,
             {"src/app.js": "export const x = 1\n"},
             "Pre-gate base",
             author_date="2026-12-01T10:00:00Z",
         )
 
         # Unrebased old PR without baselines.
-        run_cmd(["git", "checkout", "-b", "old-unrebased", pre_gate], origin)
+        run_cmd(["git", "checkout", "-b", "old-unrebased", pre_gate], repo)
         old_head = git_commit(
-            origin,
+            repo,
             {"src/app.js": "export const x = 2\n"},
             "Old PR edit",
             author_date="2026-12-07T10:00:00Z",
         )
 
-        # Main with Clippy + Oxlint baselines.
-        run_cmd(["git", "checkout", "main"], origin)
-        clippy_base = json.dumps(
-            {
-                "schema_version": 1,
-                "gate": "G2",
-                "tool": "clippy",
-                "rules": ["clippy::let_underscore_future", "clippy::let_underscore_must_use"],
-                "total": 2,
-                "files": {"src/lib.rs": {"clippy::let_underscore_must_use": 2}},
-            },
-            indent=2,
-        ) + "\n"
+        def clippy_doc(n: int) -> str:
+            return json.dumps(
+                {
+                    "schema_version": 1,
+                    "gate": "G2",
+                    "tool": "clippy",
+                    "rules": ["clippy::let_underscore_future", "clippy::let_underscore_must_use"],
+                    "total": n,
+                    "files": {"src/lib.rs": {"clippy::let_underscore_must_use": n}},
+                },
+                indent=2,
+            ) + "\n"
+
         oxlint_base = json.dumps(
             {
                 "schema_version": 1,
@@ -1173,91 +1105,155 @@ class AuditGatesTest(unittest.TestCase):
             },
             indent=2,
         ) + "\n"
-        base_sha = git_commit(
-            origin,
+
+        # Common ancestor on main has Clippy baseline = 3.
+        run_cmd(["git", "checkout", "main"], repo)
+        mb_sha = git_commit(
+            repo,
             {
                 ".github/workflows/audit-gates.yml": "name: Audit Gates\n",
-                ".github/baselines/g2-rust-clippy.json": clippy_base,
+                ".github/baselines/g2-rust-clippy.json": clippy_doc(3),
                 ".github/baselines/g2-js-oxlint.json": oxlint_base,
+                "src/unrelated.rs": "fn u() {}\n",
             },
-            "Add baselines\n\nModel: gemini-4-neon",
+            "Add baselines (clippy=3)\n\nModel: gemini-4-neon",
             author_date="2026-12-08T18:00:00Z",
         )
 
-        policy_dir = self.tmp / "ratchet-policy"
-        run_cmd(["git", "clone", str(origin), str(policy_dir)], self.tmp)
-        run_cmd(["git", "checkout", base_sha], policy_dir)
+        # Sibling PRs branched from mb_sha (where clippy=3) BEFORE main shrinks clippy 3 -> 1:
+        # (a) Unchanged baseline (touches only src/unrelated.rs).
+        run_cmd(["git", "checkout", "-b", "sibling-unchanged", mb_sha], repo)
+        sib_unchanged = git_commit(
+            repo,
+            {"src/unrelated.rs": "fn u() { /* edit */ }\n"},
+            "Touch unrelated file\n\nModel: gemini-4-neon",
+            author_date="2026-12-08T18:10:00Z",
+        )
+        # (b) Edited baseline 3 -> 2 (still above main's 1 -> MUST FAIL!).
+        run_cmd(["git", "checkout", "-b", "sibling-edit-3-to-2", mb_sha], repo)
+        sib_edit_2 = git_commit(
+            repo,
+            {".github/baselines/g2-rust-clippy.json": clippy_doc(2)},
+            "Edit baseline 3->2\n\nModel: gemini-4-neon",
+            author_date="2026-12-08T18:15:00Z",
+        )
+        # (c) Edited baseline 3 -> 1 (matches main's 1 -> MUST PASS!).
+        run_cmd(["git", "checkout", "-b", "sibling-edit-3-to-1", mb_sha], repo)
+        sib_edit_1 = git_commit(
+            repo,
+            {".github/baselines/g2-rust-clippy.json": clippy_doc(1)},
+            "Edit baseline 3->1\n\nModel: gemini-4-neon",
+            author_date="2026-12-08T18:20:00Z",
+        )
+        # (d) Edited baseline 3 -> 4 (above both mb and main -> MUST FAIL!).
+        run_cmd(["git", "checkout", "-b", "sibling-edit-3-to-4", mb_sha], repo)
+        sib_edit_4 = git_commit(
+            repo,
+            {".github/baselines/g2-rust-clippy.json": clippy_doc(4)},
+            "Edit baseline 3->4\n\nModel: gemini-4-neon",
+            author_date="2026-12-08T18:25:00Z",
+        )
+        # (e) Deletes Oxlint baseline -> MUST FAIL!
+        run_cmd(["git", "checkout", "-b", "delete-oxlint", mb_sha], repo)
+        run_cmd(["git", "rm", ".github/baselines/g2-js-oxlint.json"], repo)
+        del_head = git_commit(
+            repo,
+            {"src/app.js": "export const x = 3\n"},
+            "Delete oxlint baseline\n\nModel: gemini-4-neon",
+            author_date="2026-12-08T18:30:00Z",
+        )
 
-        def run_ratchet(name: str, head: str) -> subprocess.CompletedProcess[str]:
-            pr_dir = self.tmp / name
-            run_cmd(["git", "clone", str(origin), str(pr_dir)], self.tmp)
-            run_cmd(["git", "checkout", head], pr_dir)
-            run_cmd(["git", "fetch", "--no-tags", str(policy_dir), "HEAD"], pr_dir)
-            return run_cmd(
-                [
-                    sys.executable,
-                    "-B",
-                    str(SCRIPTS_DIR / "check_baseline_files_ratchet.py"),
-                    "--policy-dir", str(policy_dir),
-                    "--repo-dir", str(pr_dir),
-                    "--base", base_sha,
-                    "--head", head,
-                ],
-                cwd=policy_dir,
-                env={"GITHUB_ACTIONS": "false", "PYTHONDONTWRITEBYTECODE": "1"},
-                check=False,
+        # Now main shrinks Clippy baseline 3 -> 1!
+        run_cmd(["git", "checkout", "main"], repo)
+        main_sha = git_commit(
+            repo,
+            {".github/baselines/g2-rust-clippy.json": clippy_doc(1)},
+            "Shrink clippy baseline on main 3->1\n\nModel: gemini-4-neon",
+            author_date="2026-12-08T19:00:00Z",
+        )
+
+        def run_ratchet(head: str) -> subprocess.CompletedProcess[str]:
+            run_cmd(["git", "checkout", head], repo)
+            return self._run_script(
+                "check_baseline_files_ratchet.py",
+                ["--repo-dir", str(repo), "--base", main_sha, "--head", head],
+                repo,
             )
 
         # 1. Unrebased old PR lacking baseline files passes cleanly.
-        self.assertEqual(run_ratchet("r-old", old_head).returncode, 0)
+        self.assertEqual(run_ratchet(old_head).returncode, 0)
 
-        # 2. Shrinking Clippy baseline passes.
-        run_cmd(["git", "checkout", "-b", "shrink-clippy", base_sha], origin)
-        clippy_shrunk = clippy_base.replace('"total": 2', '"total": 1').replace(": 2", ": 1")
-        shrink_head = git_commit(
-            origin,
-            {".github/baselines/g2-rust-clippy.json": clippy_shrunk},
-            "Shrink clippy baseline\n\nModel: gemini-4-neon",
-            author_date="2026-12-09T10:00:00Z",
+        # 2. Sibling PR with UNCHANGED baseline (3 vs main=1) passes data-only ratchet AND
+        #    passes per-tool check_audit_baseline.py via main's validated copy + exemption.
+        self.assertEqual(run_ratchet(sib_unchanged).returncode, 0)
+        run_cmd(["git", "checkout", sib_unchanged], repo)
+        empty_clippy = self.tmp / "empty-clippy.jsonl"
+        empty_clippy.write_text("", encoding="utf-8")
+        proc_old_per_tool = self._run_script(
+            "check_audit_baseline.py",
+            [
+                "--repo-dir", str(repo),
+                "--gate", "G2",
+                "--tool", "clippy",
+                "--base", main_sha,
+                "--head", sib_unchanged,
+                "--pr-created-at", "2026-12-07T10:00:00Z",
+                "--pr-author", "maintainer",
+                "--input-json", str(empty_clippy),
+                "--baseline", ".github/baselines/g2-rust-clippy.json",
+            ],
+            repo,
         )
-        self.assertEqual(run_ratchet("r-shrink", shrink_head).returncode, 0)
+        self.assertEqual(proc_old_per_tool.returncode, 0, proc_old_per_tool.stdout + proc_old_per_tool.stderr)
+        self.assertIn("G2 (clippy) SKIP", proc_old_per_tool.stdout)
 
-        # 3. Inflating Clippy baseline fails (data-only, no Cargo needed).
-        run_cmd(["git", "checkout", "-b", "inflate-clippy", base_sha], origin)
-        clippy_inflated = clippy_base.replace('"total": 2', '"total": 3').replace(": 2", ": 3")
-        inflate_head = git_commit(
-            origin,
-            {".github/baselines/g2-rust-clippy.json": clippy_inflated},
-            "Inflate clippy baseline\n\nModel: gemini-4-neon",
-            author_date="2026-12-09T10:05:00Z",
-        )
-        proc_inflate = run_ratchet("r-inflate", inflate_head)
-        self.assertEqual(proc_inflate.returncode, 1, proc_inflate.stdout + proc_inflate.stderr)
-        self.assertIn("g2-rust-clippy.json: src/lib.rs [clippy::let_underscore_must_use] grew 2 -> 3", proc_inflate.stderr)
+        # 3. Sibling PR that EDITS baseline 3 -> 2 (still above main=1) FAILS in BOTH
+        #    check_baseline_files_ratchet.py AND check_audit_baseline.py (even on an exempt PR!).
+        proc_edit2 = run_ratchet(sib_edit_2)
+        self.assertEqual(proc_edit2.returncode, 1, proc_edit2.stdout + proc_edit2.stderr)
+        self.assertIn("exceeds", proc_edit2.stderr)
+        self.assertIn("1 -> 2", proc_edit2.stderr)
 
-        # 4. Deleting Oxlint baseline fails.
-        run_cmd(["git", "checkout", "-b", "delete-oxlint", base_sha], origin)
-        run_cmd(["git", "rm", ".github/baselines/g2-js-oxlint.json"], origin)
-        del_head = git_commit(
-            origin,
-            {"src/app.js": "export const x = 3\n"},
-            "Delete oxlint baseline\n\nModel: gemini-4-neon",
-            author_date="2026-12-09T10:10:00Z",
+        run_cmd(["git", "checkout", sib_edit_2], repo)
+        proc_edit2_per_tool = self._run_script(
+            "check_audit_baseline.py",
+            [
+                "--repo-dir", str(repo),
+                "--gate", "G2",
+                "--tool", "clippy",
+                "--base", main_sha,
+                "--head", sib_edit_2,
+                "--pr-created-at", "2026-12-07T10:00:00Z",
+                "--pr-author", "maintainer",
+                "--input-json", str(empty_clippy),
+                "--baseline", ".github/baselines/g2-rust-clippy.json",
+            ],
+            repo,
         )
-        proc_del = run_ratchet("r-del", del_head)
+        self.assertEqual(proc_edit2_per_tool.returncode, 1, proc_edit2_per_tool.stdout + proc_edit2_per_tool.stderr)
+        self.assertIn("1 -> 2", proc_edit2_per_tool.stderr)
+
+        # 4. Sibling PR that edits baseline 3 -> 1 (matches main=1) PASSES; 3 -> 4 FAILS.
+        self.assertEqual(run_ratchet(sib_edit_1).returncode, 0)
+        proc_edit4 = run_ratchet(sib_edit_4)
+        self.assertEqual(proc_edit4.returncode, 1, proc_edit4.stdout + proc_edit4.stderr)
+        self.assertIn("1 -> 4", proc_edit4.stderr)
+
+        # 5. Deleting Oxlint baseline fails.
+        proc_del = run_ratchet(del_head)
         self.assertEqual(proc_del.returncode, 1, proc_del.stdout + proc_del.stderr)
         self.assertIn("PR deleted committed baseline file", proc_del.stderr)
 
-        # 5. Non-ASCII filename in mixed PR path-scope helper (audit_exemption.files_touched_by_commits).
-        run_cmd(["git", "checkout", "-b", "mixed-unicode", base_sha], origin)
+        # 6. Non-ASCII filename in mixed PR path-scope helper (audit_exemption.files_touched_by_commits).
+        run_cmd(["git", "checkout", "-b", "mixed-unicode", main_sha], repo)
         c_outside = git_commit(
-            origin,
+            repo,
             {"src/upstream.js": "export const u = 1\n"},
             "Outside commit",
             author_date="2026-12-09T11:00:00Z",
         )
         c_local = git_commit(
-            origin,
+            repo,
             {"src/caf\u00e9.js": "export const c = 1\n"},
             "Local unicode file\n\nModel: gemini-4-neon",
             author_date="2026-12-09T11:05:00Z",
@@ -1271,8 +1267,8 @@ class AuditGatesTest(unittest.TestCase):
             encoding="utf-8",
         )
         scope_u = evaluate_pr_scope(
-            origin,
-            base=base_sha,
+            repo,
+            base=main_sha,
             head=c_local,
             pr_created_at_override="2026-12-09T11:00:00Z",
             pr_author_override="maintainer",

@@ -90,6 +90,38 @@ def git_blob_exists(root: Path, rev: str, rel_path: str) -> bool:
     return proc.returncode == 0
 
 
+def git_read_blob_text(root: Path, rev: str, rel_path: str) -> str:
+    proc = subprocess.run(
+        ["git", "show", f"{rev}:{rel_path}"],
+        cwd=root,
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"git show {rev}:{rel_path} failed: {proc.stderr.strip()}")
+    return proc.stdout
+
+
+def pr_edited_file(root: Path, mb_sha: str, head_sha: str, rel_path: str, head_is_checked_out: bool) -> bool:
+    committed = subprocess.run(
+        ["git", "diff", "--quiet", mb_sha, head_sha, "--", rel_path],
+        cwd=root,
+        capture_output=True,
+    )
+    if committed.returncode != 0:
+        return True
+    if head_is_checked_out:
+        worktree = subprocess.run(
+            ["git", "diff", "--quiet", head_sha, "--", rel_path],
+            cwd=root,
+            capture_output=True,
+        )
+        if worktree.returncode != 0:
+            return True
+    return False
+
+
 def validate_baseline_doc(doc: Any, label: str) -> tuple[dict[str, dict[str, int]], int]:
     if not isinstance(doc, dict) or not isinstance(doc.get("files"), dict):
         raise ValueError(f"{label} is malformed: missing 'files' object")
@@ -115,67 +147,28 @@ def validate_baseline_doc(doc: Any, label: str) -> tuple[dict[str, dict[str, int
 
 def verify_baseline_file_ratchet(
     root: Path,
-    policy_root: Path,
     baseline_rel_or_abs: str,
     base_ref: str | None,
     gate: str,
     tool: str,
     head_ref: str = "HEAD",
 ) -> tuple[dict[str, dict[str, int]], int]:
-    """Validate committed baseline integrity and reject any growth relative to base (unconditional).
+    """Validate committed baseline integrity and reject any growth relative to main (unconditional).
 
-    In split policy/PR mode (`policy_root != root`), reads the trusted base baseline from
-    `policy_root`. If an unrebased old PR tree does not yet contain the baseline file, uses the
-    policy baseline (still checking growth whenever the PR tree DOES contain a baseline file).
+    When the PR did not edit the baseline relative to `merge-base(base, head)` (or predates it),
+    validates and returns the copy on `base` (main) so an unrebased old PR is not rejected when
+    main shrinks its baseline. When the PR DID edit the baseline, validates and compares the PR's
+    copy directly against `base` (main) before any exemption.
     """
     raw_p = Path(baseline_rel_or_abs)
     if raw_p.is_absolute():
         pr_baseline_path = raw_p
-        policy_baseline_path = raw_p
         rel_baseline = raw_p.resolve().relative_to(root.resolve()).as_posix()
     else:
         pr_baseline_path = root / raw_p
-        policy_baseline_path = policy_root / raw_p
         rel_baseline = raw_p.as_posix()
 
-    split_mode = policy_root.resolve() != root.resolve()
-
-    prev_files: dict[str, dict[str, int]] | None = None
-    if split_mode:
-        if not policy_baseline_path.is_file():
-            print(
-                f"{gate} ({tool}) FAIL: trusted policy baseline not found: {policy_baseline_path}",
-                file=sys.stderr,
-            )
-            sys.exit(2)
-        try:
-            prev_doc = json.loads(policy_baseline_path.read_text(encoding="utf-8"))
-            prev_files, prev_total = validate_baseline_doc(prev_doc, str(policy_baseline_path))
-        except (OSError, json.JSONDecodeError, ValueError) as exc:
-            print(
-                f"{gate} ({tool}) FAIL: trusted policy baseline {policy_baseline_path} failed to parse: {exc}",
-                file=sys.stderr,
-            )
-            sys.exit(2)
-        if not pr_baseline_path.is_file():
-            if base_ref:
-                mb = subprocess.run(
-                    ["git", "merge-base", base_ref, head_ref],
-                    cwd=root,
-                    capture_output=True,
-                    encoding="utf-8",
-                    errors="replace",
-                )
-                mb_sha = mb.stdout.strip() if mb.returncode == 0 else ""
-                if mb_sha and git_blob_exists(root, mb_sha, rel_baseline):
-                    print(
-                        f"{gate} ({tool}) FAIL: PR deleted committed baseline file {rel_baseline} "
-                        "(baselines may only shrink, never be removed).",
-                        file=sys.stderr,
-                    )
-                    sys.exit(1)
-            return prev_files, prev_total
-    elif base_ref:
+    if base_ref:
         rev_check = subprocess.run(
             ["git", "rev-parse", "--verify", f"{base_ref}^{{commit}}"],
             cwd=root,
@@ -190,38 +183,115 @@ def verify_baseline_file_ratchet(
             )
             sys.exit(2)
 
+        head_check = subprocess.run(
+            ["git", "rev-parse", "--verify", f"{head_ref}^{{commit}}"],
+            cwd=root,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        if head_check.returncode != 0:
+            print(
+                f"{gate} ({tool}) FAIL: cannot resolve head revision {head_ref!r}: {head_check.stderr.strip()}",
+                file=sys.stderr,
+            )
+            sys.exit(2)
+        head_sha = head_check.stdout.strip()
+        checked_out_sha = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=root,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+        ).stdout.strip()
+        head_is_checked_out = bool(checked_out_sha and checked_out_sha == head_sha)
+
         if not git_blob_exists(root, base_ref, rel_baseline):
             if git_blob_exists(root, base_ref, WORKFLOW_RELPATH):
                 print(
-                    f"{gate} ({tool}) FAIL: base revision {base_ref[:10]} has {WORKFLOW_RELPATH} "
+                    f"{gate} ({tool}) FAIL: base revision {base_ref} has {WORKFLOW_RELPATH} "
                     f"but is missing {rel_baseline}; failing closed.",
                     file=sys.stderr,
                 )
                 sys.exit(2)
         else:
-            prev = subprocess.run(
-                ["git", "show", f"{base_ref}:{rel_baseline}"],
-                cwd=root,
-                capture_output=True,
-                encoding="utf-8",
-                errors="replace",
-            )
-            if prev.returncode != 0 or not prev.stdout.strip():
-                print(
-                    f"{gate} ({tool}) FAIL: could not read base baseline {base_ref}:{rel_baseline}: "
-                    f"{prev.stderr.strip()}",
-                    file=sys.stderr,
-                )
-                sys.exit(2)
             try:
-                prev_doc = json.loads(prev.stdout)
-                prev_files, _ = validate_baseline_doc(prev_doc, f"{base_ref}:{rel_baseline}")
-            except (json.JSONDecodeError, ValueError) as exc:
+                main_text = git_read_blob_text(root, base_ref, rel_baseline)
+                main_doc = json.loads(main_text)
+                main_files, main_total = validate_baseline_doc(main_doc, f"{base_ref}:{rel_baseline}")
+            except (RuntimeError, json.JSONDecodeError, ValueError) as exc:
                 print(
                     f"{gate} ({tool}) FAIL: base baseline {base_ref}:{rel_baseline} failed to parse: {exc}",
                     file=sys.stderr,
                 )
                 sys.exit(2)
+
+            mb = subprocess.run(
+                ["git", "merge-base", base_ref, head_sha],
+                cwd=root,
+                capture_output=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+            mb_sha = mb.stdout.strip() if mb.returncode == 0 else ""
+            mb_has_file = bool(mb_sha and git_blob_exists(root, mb_sha, rel_baseline))
+            pr_has_file = (
+                pr_baseline_path.is_file()
+                if head_is_checked_out
+                else git_blob_exists(root, head_sha, rel_baseline)
+            )
+
+            if not pr_has_file:
+                if mb_has_file:
+                    print(
+                        f"{gate} ({tool}) FAIL: PR deleted committed baseline file {rel_baseline} "
+                        "(baselines may only shrink, never be removed).",
+                        file=sys.stderr,
+                    )
+                    sys.exit(1)
+                return main_files, main_total
+
+            if mb_has_file and not pr_edited_file(root, mb_sha, head_sha, rel_baseline, head_is_checked_out):
+                return main_files, main_total
+
+            try:
+                cur_text = (
+                    pr_baseline_path.read_text(encoding="utf-8")
+                    if head_is_checked_out
+                    else git_read_blob_text(root, head_sha, rel_baseline)
+                )
+                baseline_doc = json.loads(cur_text)
+                baseline_files, baseline_total = validate_baseline_doc(baseline_doc, str(pr_baseline_path))
+            except (OSError, RuntimeError, json.JSONDecodeError, ValueError) as exc:
+                print(f"{gate} ({tool}) FAIL: invalid baseline file {pr_baseline_path}: {exc}", file=sys.stderr)
+                sys.exit(2)
+
+            ratchet_errors: list[str] = []
+            if baseline_doc.get("gate") != main_doc.get("gate") or baseline_doc.get("tool") != main_doc.get("tool"):
+                ratchet_errors.append(
+                    f"metadata changed vs {base_ref} (gate/tool "
+                    f"{main_doc.get('gate')}/{main_doc.get('tool')} -> "
+                    f"{baseline_doc.get('gate')}/{baseline_doc.get('tool')})"
+                )
+            dropped_rules = sorted(set(main_doc.get("rules") or []) - set(baseline_doc.get("rules") or []))
+            if dropped_rules:
+                ratchet_errors.append(f"dropped rule(s) vs {base_ref}: {', '.join(dropped_rules)}")
+            for path, rule_map in baseline_files.items():
+                for rule, new_n in rule_map.items():
+                    old_n = main_files.get(path, {}).get(rule, 0)
+                    if new_n > old_n:
+                        ratchet_errors.append(f"{path} [{rule}]: {old_n} -> {new_n}")
+            if ratchet_errors:
+                print(
+                    f"{gate} ({tool}) FAIL: baseline file {rel_baseline} grew relative to {base_ref} "
+                    "(baselines may only shrink, even on exempt PRs):",
+                    file=sys.stderr,
+                )
+                for item in ratchet_errors:
+                    print(f"  - {item}", file=sys.stderr)
+                sys.exit(1)
+
+            return baseline_files, baseline_total
 
     if not pr_baseline_path.is_file():
         print(f"{gate} ({tool}) FAIL: baseline file not found: {pr_baseline_path}", file=sys.stderr)
@@ -233,23 +303,6 @@ def verify_baseline_file_ratchet(
     except (OSError, json.JSONDecodeError, ValueError) as exc:
         print(f"{gate} ({tool}) FAIL: invalid baseline file {pr_baseline_path}: {exc}", file=sys.stderr)
         sys.exit(2)
-
-    if prev_files is not None:
-        grew: list[str] = []
-        for path, rule_map in baseline_files.items():
-            for rule, new_n in rule_map.items():
-                old_n = prev_files.get(path, {}).get(rule, 0)
-                if new_n > old_n:
-                    grew.append(f"{path} [{rule}]: {old_n} -> {new_n}")
-        if grew:
-            print(
-                f"{gate} ({tool}) FAIL: baseline file {rel_baseline} grew "
-                "(baselines may only shrink, even on exempt PRs):",
-                file=sys.stderr,
-            )
-            for item in grew:
-                print(f"  - {item}", file=sys.stderr)
-            sys.exit(1)
 
     return baseline_files, baseline_total
 
@@ -382,7 +435,7 @@ def make_baseline_doc(
     }
 
 
-def collect_findings(args: argparse.Namespace, root: Path, policy_root: Path) -> list[Finding]:
+def collect_findings(args: argparse.Namespace, root: Path) -> list[Finding]:
     allowed_rules = set(args.rule) if args.rule else None
     manifest_dir = (root / args.manifest_dir).resolve() if args.manifest_dir else None
     exclude_prefixes = tuple(args.exclude_prefix or [])
@@ -399,22 +452,12 @@ def collect_findings(args: argparse.Namespace, root: Path, policy_root: Path) ->
         ag_bin = os.environ.get("AST_GREP", "ast-grep")
         configs = args.config or ["sgconfig.yml"]
         all_findings: list[Finding] = []
-        split_mode = policy_root.resolve() != root.resolve()
         for cfg in configs:
             cfg_path = Path(cfg)
             if not cfg_path.is_absolute():
-                cfg_path = (policy_root / cfg_path).resolve()
+                cfg_path = (root / cfg_path).resolve()
             else:
                 cfg_path = cfg_path.resolve()
-            if split_mode:
-                try:
-                    cfg_path.relative_to(policy_root.resolve())
-                except ValueError:
-                    print(
-                        f"check_audit_baseline: refusing ast-grep config outside policy_dir: {cfg_path}",
-                        file=sys.stderr,
-                    )
-                    sys.exit(2)
             targets = args.target or ["."]
             cmd = [
                 ag_bin,
@@ -510,9 +553,8 @@ def main() -> int:
     parser.add_argument("--input-json", help="Read pre-captured tool JSON instead of running the tool.")
     parser.add_argument("--write-baseline", action="store_true", help="Write/update baseline file and exit 0.")
     parser.add_argument("--print-baseline", action="store_true", help="Print current baseline JSON to stdout.")
-    parser.add_argument("--repo-dir", help="Target PR checkout to scan as passive data (default: script repo root).")
-    parser.add_argument("--policy-dir", help="Trusted base/main checkout holding configs and base baselines.")
-    parser.add_argument("--base", help="Base revision or SHA.")
+    parser.add_argument("--repo-dir", help="Target repo checkout to scan (default: script repo root).")
+    parser.add_argument("--base", help="Base revision or SHA (e.g. origin/main).")
     parser.add_argument("--head", default="HEAD", help="Head revision or SHA.")
     parser.add_argument("--event-path", default=os.environ.get("GITHUB_EVENT_PATH"))
     parser.add_argument("--pr-created-at", help="Override PR created_at ISO timestamp.")
@@ -524,13 +566,12 @@ def main() -> int:
 
     default_root = Path(__file__).resolve().parents[2]
     root = Path(args.repo_dir).resolve() if args.repo_dir else default_root
-    policy_root = Path(args.policy_dir).resolve() if args.policy_dir else default_root
     baseline_path = Path(args.baseline)
     if not baseline_path.is_absolute():
         baseline_path = root / baseline_path
 
     if args.write_baseline:
-        findings = collect_findings(args, root, policy_root)
+        findings = collect_findings(args, root)
         counts = count_findings(findings)
         rule_list = sorted(args.rule or sorted({f.rule for f in findings}))
         current_doc = make_baseline_doc(args.gate, args.tool, rule_list, counts)
@@ -549,7 +590,7 @@ def main() -> int:
         base_ref = ((ev.get("pull_request") or {}).get("base") or {}).get("sha") or ev.get("before")
 
     baseline_files, baseline_total = verify_baseline_file_ratchet(
-        root, policy_root, args.baseline, base_ref, args.gate, args.tool, head_ref=args.head
+        root, args.baseline, base_ref, args.gate, args.tool, head_ref=args.head
     )
 
     in_scope_files: set[str] | None = None
@@ -578,7 +619,7 @@ def main() -> int:
             return 0
         in_scope_files = scope.in_scope_files
 
-    findings = collect_findings(args, root, policy_root)
+    findings = collect_findings(args, root)
     counts = count_findings(findings)
     rule_list = sorted(args.rule or sorted({f.rule for f in findings}))
     current_doc = make_baseline_doc(args.gate, args.tool, rule_list, counts)

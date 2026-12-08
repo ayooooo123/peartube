@@ -259,7 +259,12 @@ def main() -> int:
         return 1
 
     reviews = collect_reviews(scope, token, reviews_json_override=args.reviews_json)
-    unknown_reviews = [r for r in reviews if not r.maker]
+    # Filter stale-head records before validating reviewer makers so a stale rejection on an older
+    # head with an unrecognized model cannot block a newer head; keep validation for current and
+    # malformed (missing/invalid head) records.
+    unknown_reviews = [
+        r for r in reviews if r.head_status not in ("stale_head", "stale_commit_id") and not r.maker
+    ]
     if unknown_reviews:
         print(
             "G1 FAIL: unrecognized reviewer model(s): "

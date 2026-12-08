@@ -7,8 +7,9 @@ Fails (exit 1) and lists every changed policy file whenever a PR modifies:
 - `ast-grep/` or `sgconfig*.yml` / `sgconfig*.yaml`
 - `.github/baselines/`
 
-Intended to run from `main` via `pull_request_target` as a separate, non-ruleset check so the
-maintainer always sees policy changes at merge time without deadlocking legitimate policy fixes.
+Runs as a normal `pull_request` check (kept out of every ruleset so it never blocks a legitimate
+policy fix) to list policy edits for the maintainer at merge time. Because workflows run from the
+PR branch, a PR can edit a gate, script, or baseline; the maintainer's merge is the trust boundary.
 """
 
 from __future__ import annotations

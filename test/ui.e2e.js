@@ -773,7 +773,7 @@ function drive(browser, base, result, shots) {
   }
   // The bar's rooms; the relay's own pages are links in the bar, or in its More menu below 1400 px.
   const goTab = async (name) => {
-    if (['Home', 'Listen', 'Watch', 'Discover', 'Search'].includes(name))
+    if (['Home', 'Listen', 'Watch', 'Discover', 'Sources'].includes(name))
       return void (await clickText(name, '.rooms'), await sleep(300))
     if (name === 'Sharing') return void (await click('#netPill'), await sleep(300))
     if (
@@ -1955,7 +1955,7 @@ test('relay web UI: one library with Home, Listen, Watch, Discover and Search', 
     // The bar: the rooms, live Network pill (replacing Sharing), one way to add, and the relay's own pages.
     await check('topBarWords', async () => {
       await open('#home')
-      return same(await texts('.top a, .top button'), ['PearTube', 'Home', 'Listen', 'Watch', 'Discover', '0 peers', 'Add to library', 'Channels', 'Settings'])
+      return same(await texts('.top a, .top button'), ['PearTube', 'Home', 'Listen', 'Watch', 'Discover', 'Sources', '0 peers', 'Add to library', 'Channels', 'Settings'])
     })
     // The More menu holds the relay's own pages and the theme. A click outside it, Escape or Back closes it, and the
     // control that opened it takes the focus back. The theme item is the one that stays open after a press.
@@ -2962,7 +2962,7 @@ test('relay web UI: one library with Home, Listen, Watch, Discover and Search', 
           name: name.width > 1 && name.top < 60 ? $('placeName').textContent : '',
           sideways: Math.max(0, document.documentElement.scrollWidth - document.documentElement.clientWidth)
         }
-      })()`), { row: 'fixed 0', rooms: ['Home', 'Listen', 'Watch', 'Discover', 'Search'], tall: true, name: 'Home', sideways: 0 })
+      })()`), { row: 'fixed 0', rooms: ['Home', 'Listen', 'Watch', 'Discover', 'Sources'], tall: true, name: 'Home', sideways: 0 })
     })
     await shot('home-390-dark', true)
     await check('narrowMore', async () => {
@@ -2989,11 +2989,11 @@ test('relay web UI: one library with Home, Listen, Watch, Discover and Search', 
     await check('narrowFind', async () => {
       await open('#home')
       const onHome = await evaluate(`$('srcInput').offsetParent !== null`)
-      await goTab('Search')
+      await goTab('Sources')
       const at = await place()
       const field = await evaluate(`(() => { const r = $('srcInput').getBoundingClientRect(); return { inSight: $('srcInput').offsetParent !== null, wide: r.width >= 240, atTop: r.top < 60 } })()`)
       const library = await typeFind('ferry')
-      return same({ onHome, at: at.panel + ' ' + at.room, field, library }, { onHome: false, at: 'search Search', field: { inSight: true, wide: true, atTop: true }, library: ['Movies and series: Night Ferry'] })
+      return same({ onHome, at: at.panel + ' ' + at.room, field, library }, { onHome: false, at: 'search Sources', field: { inSight: true, wide: true, atTop: true }, library: ['Movies and series: Night Ferry'] })
     })
     await shot('search-390-dark', true)
     // The dock on a narrow screen is one row above the rooms: cover, two lines, Play or Pause and Next. The rest

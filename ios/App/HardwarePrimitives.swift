@@ -95,10 +95,6 @@ struct PTPearTubeLogoMark: View {
                 .offset(x: size * 0.04)
         }
         .frame(width: size, height: size)
-        .overlay(
-            RoundedRectangle(cornerRadius: size * 0.27, style: .continuous)
-                .strokeBorder(Color.white.opacity(0.22), lineWidth: 0.75)
-        )
     }
 }
 
@@ -166,10 +162,10 @@ struct PTHardwareSwitch: View {
         } label: {
             ZStack(alignment: isOn ? .trailing : .leading) {
                 Capsule()
-                    .fill(disabled ? PTColor.raised.opacity(0.45) : (isOn ? activeColor : PTColor.raised))
+                    .fill(disabled ? PTColor.surface.opacity(0.45) : (isOn ? activeColor : PTColor.surface))
                     .overlay(
                         Capsule()
-                            .strokeBorder(isOn && !disabled ? activeColor : PTColor.line, lineWidth: 0.75)
+                            .strokeBorder(isOn && !disabled ? activeColor : PTColor.fieldEdge, lineWidth: PTStroke.hairline)
                     )
                 // The checked knob is content on the active track: pearl is 2.53:1 on brand, brandOn 6.21:1.
                 Circle()
@@ -192,6 +188,7 @@ struct PTDiscreteLedBar: View {
     var segments: Int = 20
     var activeColor: Color = PTColor.brandHover
     var warnColor: Color = PTColor.warn
+    var trackColor: Color = PTColor.raised
     var barHeight: CGFloat = 7
 
     var body: some View {
@@ -204,7 +201,7 @@ struct PTDiscreteLedBar: View {
                     .fill(
                         idx < filled
                             ? (idx >= warnAt ? warnColor : activeColor)
-                            : PTColor.raised
+                            : trackColor
                     )
                     .frame(height: barHeight)
             }
@@ -308,11 +305,7 @@ struct PTGlidingSegmentedRail: View {
         }
         .padding(3)
         .frame(height: height)
-        .background(PTColor.surface, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 13, style: .continuous)
-                .strokeBorder(PTColor.line.opacity(subtle ? 0.70 : 0.40), lineWidth: 0.75)
-        )
+        .ptCard(fill: subtle ? PTColor.surface : PTColor.raised, cornerRadius: 13)
     }
 }
 
@@ -346,8 +339,8 @@ struct PTUnpatchedCartridgeSlot: View {
             .background(PTColor.surface.opacity(0.65), in: RoundedRectangle(cornerRadius: PTRadius.card, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: PTRadius.card, style: .continuous)
-                    .strokeBorder(style: StrokeStyle(lineWidth: 1, dash: [6, 5]))
-                    .foregroundStyle(PTColor.line)
+                    .strokeBorder(style: StrokeStyle(lineWidth: PTStroke.hairline, dash: [6, 5]))
+                    .foregroundStyle(PTColor.fieldEdge)
             )
         }
         .buttonStyle(PTTactileButtonStyle())
@@ -406,7 +399,7 @@ struct PTActiveRackModule: View {
 
             Button(action: onTest) {
                 ZStack {
-                    Circle().fill(PTColor.raised)
+                    Circle().fill(PTColor.surface)
                     if testing {
                         ProgressView().controlSize(.mini).tint(PTColor.pearl)
                     } else {
@@ -424,17 +417,13 @@ struct PTActiveRackModule: View {
         .padding(.leading, 14)
         .padding(.trailing, 10)
         .padding(.vertical, 11)
-        .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.card, style: .continuous))
+        .background(PTColor.raised, in: RoundedRectangle(cornerRadius: PTRadius.card, style: .continuous))
         .overlay(alignment: .leading) {
             Rectangle()
                 .fill(railColor)
                 .frame(width: 3)
         }
         .clipShape(RoundedRectangle(cornerRadius: PTRadius.card, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: PTRadius.card, style: .continuous)
-                .strokeBorder(PTColor.line.opacity(0.6), lineWidth: 0.75)
-        )
         .contentShape(Rectangle())
         .onTapGesture(perform: onConfigure)
     }
@@ -486,11 +475,7 @@ struct PTChannelKeySigil: View {
             }
         }
         .frame(width: size, height: size)
-        .background(PTColor.bg, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(PTColor.line, lineWidth: 0.75)
-        )
+        .ptCard(fill: PTColor.bg, cornerRadius: 10)
     }
 }
 

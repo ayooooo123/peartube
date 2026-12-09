@@ -141,8 +141,7 @@ struct ListenScreen: View {
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(PTColor.ink)
                                 .frame(width: 34, height: 34)
-                                .background(PTColor.surface, in: Circle())
-                                .overlay(Circle().strokeBorder(PTColor.line, lineWidth: 1))
+                                .background(PTColor.raised, in: Circle())
                         }
                         .buttonStyle(.plain)
                         .disabled(activePlayList.isEmpty)
@@ -156,8 +155,8 @@ struct ListenScreen: View {
                                 .font(.body)
                                 .foregroundStyle(savedOnly ? PTColor.brandRing : PTColor.dim)
                                 .frame(width: 34, height: 34)
-                                .background(PTColor.surface, in: Circle())
-                                .overlay(Circle().strokeBorder(PTColor.line, lineWidth: 1))
+                                .background(savedOnly ? PTColor.brand.opacity(0.18) : PTColor.raised, in: Circle())
+                                .overlay(Circle().strokeBorder(savedOnly ? PTColor.brand.opacity(0.7) : Color.clear, lineWidth: PTStroke.hairline))
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel("Saved on this device")
@@ -213,8 +212,7 @@ struct ListenScreen: View {
                         }
                         .padding(.horizontal, 11)
                         .frame(height: 32)
-                        .background(active ? PTColor.pearl : Color.clear, in: Capsule())
-                        .overlay(Capsule().strokeBorder(active ? PTColor.pearl : PTColor.line, lineWidth: 1))
+                        .background(active ? PTColor.pearl : PTColor.raised, in: Capsule())
                     }
                     .buttonStyle(.plain)
                     .accessibilityAddTraits(active ? .isSelected : [])
@@ -571,8 +569,7 @@ struct ListenScreen: View {
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 9)
-            .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.control))
-            .overlay(RoundedRectangle(cornerRadius: PTRadius.control).strokeBorder(PTColor.line, lineWidth: 1))
+            .ptFieldChrome()
 
             Menu {
                 ForEach(TrackSortField.allCases) { field in
@@ -601,8 +598,7 @@ struct ListenScreen: View {
                 .foregroundStyle(PTColor.ink)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 9)
-                .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.control))
-                .overlay(RoundedRectangle(cornerRadius: PTRadius.control).strokeBorder(PTColor.line, lineWidth: 1))
+                .ptCard(fill: PTColor.raised, cornerRadius: PTRadius.control)
             }
             .accessibilityLabel("Sort tracks: \(sortField.rawValue)")
             .accessibilityIdentifier("listen.tracks.sort")
@@ -614,8 +610,7 @@ struct ListenScreen: View {
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(PTColor.ink)
                     .frame(width: 38, height: 38)
-                    .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.control))
-                    .overlay(RoundedRectangle(cornerRadius: PTRadius.control).strokeBorder(PTColor.line, lineWidth: 1))
+                    .ptCard(fill: PTColor.raised, cornerRadius: PTRadius.control)
             }
             .buttonStyle(.plain)
             .accessibilityLabel(sortAscending ? "Ascending order" : "Descending order")
@@ -869,8 +864,7 @@ struct AlbumScreen: View {
                                 Image(systemName: "ellipsis")
                                     .foregroundStyle(PTColor.ink)
                                     .frame(width: 42, height: 42)
-                                    .background(PTColor.raised, in: RoundedRectangle(cornerRadius: PTRadius.control))
-                                    .overlay(RoundedRectangle(cornerRadius: PTRadius.control).strokeBorder(PTColor.line, lineWidth: 1))
+                                    .ptCard(fill: PTColor.raised, cornerRadius: PTRadius.control)
                             }
                             .accessibilityLabel("More")
                             .accessibilityIdentifier("album.more")
@@ -1125,8 +1119,7 @@ struct ArtistScreen: View {
                                 Image(systemName: "ellipsis")
                                     .foregroundStyle(PTColor.ink)
                                     .frame(width: 42, height: 42)
-                                    .background(PTColor.raised, in: RoundedRectangle(cornerRadius: PTRadius.control))
-                                    .overlay(RoundedRectangle(cornerRadius: PTRadius.control).strokeBorder(PTColor.line, lineWidth: 1))
+                                    .ptCard(fill: PTColor.raised, cornerRadius: PTRadius.control)
                             }
                             .accessibilityLabel("More")
                         }

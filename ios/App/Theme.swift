@@ -17,6 +17,11 @@ enum PTColor {
     static let ok = Color(hex: PTGeneratedTokens.okHex)
     static let warn = Color(hex: PTGeneratedTokens.warnHex)
     static let bad = Color(hex: PTGeneratedTokens.badHex)
+    static let divider = Color(hex: PTGeneratedTokens.dividerHex, alpha: PTGeneratedTokens.dividerAlpha)
+    static let fieldEdge = Color(hex: PTGeneratedTokens.fieldEdgeHex)
+    static let artEdge = Color(hex: PTGeneratedTokens.artEdgeHex, alpha: PTGeneratedTokens.artEdgeAlpha)
+    static let floatEdge = Color(hex: PTGeneratedTokens.floatEdgeHex, alpha: PTGeneratedTokens.floatEdgeAlpha)
+    static let overVideoEdge = Color(hex: PTGeneratedTokens.overVideoEdgeHex, alpha: PTGeneratedTokens.overVideoEdgeAlpha)
 
     static let sourceYoutube = Color(hex: PTGeneratedTokens.sourceYoutubeHex)
     static let sourceSoundCloud = Color(hex: PTGeneratedTokens.sourceSoundCloudHex)
@@ -41,6 +46,39 @@ enum PTRadius {
     static let card: CGFloat = PTGeneratedTokens.radiusCard
     static let panel: CGFloat = PTGeneratedTokens.radiusPanel
     static let hero: CGFloat = PTGeneratedTokens.radiusHero
+}
+
+enum PTStroke {
+    static let hairline: CGFloat = PTGeneratedTokens.strokeHairline
+    static let focus: CGFloat = PTGeneratedTokens.strokeFocus
+    static let tvFocus: CGFloat = PTGeneratedTokens.strokeTvFocus
+}
+
+extension View {
+    /// Borderless tonal card or panel surface (`PTColor.raised` default on `bg`/`surface`).
+    func ptCard(
+        fill: Color = PTColor.raised,
+        cornerRadius: CGFloat = PTRadius.card
+    ) -> some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        return self
+            .background(fill, in: shape)
+            .clipShape(shape)
+    }
+
+    /// Text input container chrome using `PTColor.fieldEdge` (WCAG 1.4.11 3:1) at rest and `PTColor.brand` when focused.
+    func ptFieldChrome(
+        fill: Color = PTColor.surface,
+        cornerRadius: CGFloat = PTRadius.control,
+        focused: Bool = false
+    ) -> some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        return self
+            .background(fill, in: shape)
+            .overlay(
+                shape.strokeBorder(focused ? PTColor.brand : PTColor.fieldEdge, lineWidth: PTStroke.hairline)
+            )
+    }
 }
 
 extension Color {
@@ -107,7 +145,7 @@ struct PTHeroSecondaryButtonStyle: ButtonStyle {
             }
             .overlay(
                 RoundedRectangle(cornerRadius: radius)
-                    .strokeBorder(Color.white.opacity(0.28), lineWidth: 1)
+                    .strokeBorder(PTColor.overVideoEdge, lineWidth: PTStroke.hairline)
             )
     }
 }
@@ -170,10 +208,11 @@ struct PTPrimaryButtonStyle: ButtonStyle {
     }
 }
 
-/// Quiet secondary action button: raised dark surface with a 1pt border.
+/// Quiet secondary action button: tonal surface separated without a resting border.
 struct PTQuietButtonStyle: ButtonStyle {
     var compact = false
     var active = false
+    var fill: Color = PTColor.raised
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .font(compact ? .subheadline.weight(.medium) : .callout.weight(.medium))
@@ -181,13 +220,13 @@ struct PTQuietButtonStyle: ButtonStyle {
             .padding(.horizontal, compact ? 12 : 16)
             .padding(.vertical, compact ? 8 : 10)
             .background(
-                (active ? PTColor.brand.opacity(0.18) : PTColor.raised)
+                (active ? PTColor.brand.opacity(0.18) : fill)
                     .opacity(configuration.isPressed ? 0.75 : 1.0),
-                in: RoundedRectangle(cornerRadius: PTRadius.control)
+                in: RoundedRectangle(cornerRadius: PTRadius.control, style: .continuous)
             )
             .overlay(
-                RoundedRectangle(cornerRadius: PTRadius.control)
-                    .strokeBorder(active ? PTColor.brand.opacity(0.7) : PTColor.line, lineWidth: 1)
+                RoundedRectangle(cornerRadius: PTRadius.control, style: .continuous)
+                    .strokeBorder(active ? PTColor.brand.opacity(0.7) : Color.clear, lineWidth: PTStroke.hairline)
             )
     }
 }
@@ -197,6 +236,7 @@ struct PTChipButton: View {
     let title: String
     var count: Int? = nil
     var selected: Bool = false
+    var fill: Color = PTColor.raised
     var identifier: String? = nil
     let action: () -> Void
 
@@ -214,8 +254,8 @@ struct PTChipButton: View {
             .foregroundStyle(selected ? PTColor.ink : PTColor.dim)
             .padding(.horizontal, 13)
             .padding(.vertical, 8)
-            .background(selected ? PTColor.brand.opacity(0.22) : PTColor.surface, in: Capsule())
-            .overlay(Capsule().strokeBorder(selected ? PTColor.brand : PTColor.line, lineWidth: 1))
+            .background(selected ? PTColor.brand.opacity(0.22) : fill, in: Capsule())
+            .overlay(Capsule().strokeBorder(selected ? PTColor.brand : Color.clear, lineWidth: PTStroke.hairline))
         }
         .buttonStyle(.plain)
         .accessibilityAddTraits(selected ? .isSelected : [])
@@ -254,8 +294,13 @@ struct PTSectionHeader: View {
 }
 
 struct PTDivider: View {
+    var inset: CGFloat = 0
+
     var body: some View {
-        Rectangle().fill(PTColor.line).frame(height: 1)
+        Rectangle()
+            .fill(PTColor.divider)
+            .frame(height: 1)
+            .padding(.horizontal, inset)
     }
 }
 

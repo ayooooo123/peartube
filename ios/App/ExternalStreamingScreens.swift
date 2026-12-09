@@ -566,8 +566,7 @@ struct CatalogTitleDetailScreen: View {
                     }
                     .padding(.horizontal, 14)
                     .padding(.vertical, 8)
-                    .background(PTColor.surface, in: Capsule())
-                    .overlay(Capsule().strokeBorder(PTColor.line, lineWidth: 0.75))
+                    .background(PTColor.raised, in: Capsule())
                 }
                 .buttonStyle(PTTactileButtonStyle())
                 .accessibilityIdentifier("catalog.season.\(activeSeason)")
@@ -589,18 +588,18 @@ struct CatalogTitleDetailScreen: View {
                     }
                     .padding(.horizontal, 12)
                     .padding(.vertical, 7)
-                    .background(hideSpoilers ? PTColor.pearl : PTColor.surface, in: Capsule())
+                    .background(hideSpoilers ? PTColor.pearl : PTColor.raised, in: Capsule())
                 }
                 .buttonStyle(PTTactileButtonStyle())
             }
             .padding(.horizontal, 20)
 
-            Divider().overlay(PTColor.line.opacity(0.45)).padding(.horizontal, 20)
+            PTDivider(inset: 20)
 
             LazyVStack(spacing: 0) {
                 ForEach(Array(seasonEpisodes.enumerated()), id: \.element.id) { idx, ep in
                     if idx > 0 {
-                        Divider().overlay(PTColor.line.opacity(0.35)).padding(.horizontal, 20)
+                        PTDivider(inset: 20)
                     }
                     screeningRoomEpisodeRow(detail: detail, ep: ep)
                         .padding(.horizontal, 20)
@@ -662,11 +661,7 @@ struct CatalogTitleDetailScreen: View {
                         }
                     }
                     .frame(width: 144, height: 81)
-                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .strokeBorder(PTColor.line.opacity(0.55), lineWidth: 0.75)
-                    )
+                    .opticalFrame(cornerRadius: 10)
                 }
                 .buttonStyle(PTTactileButtonStyle())
                 .disabled(model.externalPlayBusy)
@@ -709,7 +704,7 @@ struct CatalogTitleDetailScreen: View {
                                 .foregroundStyle(PTColor.ink)
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 5)
-                                .background(PTColor.surface, in: Capsule())
+                                .background(PTColor.raised, in: Capsule())
                         }
                         .buttonStyle(PTTactileButtonStyle())
                         .accessibilityIdentifier("catalog.episode.sources.\(ep.code)")
@@ -721,7 +716,7 @@ struct CatalogTitleDetailScreen: View {
                                 .font(.system(size: 12, weight: .semibold))
                                 .foregroundStyle(PTColor.dim)
                                 .frame(width: 28, height: 26)
-                                .background(PTColor.surface, in: Capsule())
+                                .background(PTColor.raised, in: Capsule())
                         }
                         .buttonStyle(PTTactileButtonStyle())
                         .accessibilityLabel("Add \(ep.code) to Queue")
@@ -1047,8 +1042,7 @@ struct ExternalSourcesSheet: View {
                     .accessibilityIdentifier("external.global.play.\(hit.id)")
                 }
                 .padding(12)
-                .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.card))
-                .overlay(RoundedRectangle(cornerRadius: PTRadius.card).strokeBorder(PTColor.line, lineWidth: 1))
+                .ptCard()
             }
         }
     }
@@ -1204,10 +1198,10 @@ struct ExternalCandidateCardView: View {
                     }
                 }
                 .frame(width: 54, height: 54)
-                .background(PTColor.bg, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .ptCard(fill: PTColor.bg, cornerRadius: 12)
                 .overlay(
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .strokeBorder(resShort == "4K" ? PTColor.pearl.opacity(0.3) : PTColor.line, lineWidth: 0.75)
+                        .strokeBorder(resShort == "4K" ? PTColor.pearl.opacity(0.3) : Color.clear, lineWidth: PTStroke.hairline)
                 )
 
                 VStack(alignment: .leading, spacing: 3) {
@@ -1247,7 +1241,7 @@ struct ExternalCandidateCardView: View {
                     Task { await model.playExternalCandidate(candidate, meta: meta) }
                 } label: {
                     ZStack {
-                        Circle().fill(recommended ? PTColor.pearl : PTColor.raised)
+                        Circle().fill(recommended ? PTColor.pearl : PTColor.surface)
                         if model.externalPlayBusy {
                             ProgressView().controlSize(.mini).tint(recommended ? PTColor.pearlInk : PTColor.pearl)
                         } else {
@@ -1278,7 +1272,7 @@ struct ExternalCandidateCardView: View {
                             .foregroundStyle(PTColor.ink)
                             .padding(.horizontal, 11)
                             .padding(.vertical, 6)
-                            .background(PTColor.raised, in: Capsule())
+                            .background(PTColor.surface, in: Capsule())
                     }
                     .disabled(saveState == .saving)
                     .accessibilityIdentifier("\(identifierPrefix).save.\(candidate.id)")
@@ -1291,7 +1285,7 @@ struct ExternalCandidateCardView: View {
                             .foregroundStyle(PTColor.ink)
                             .padding(.horizontal, 11)
                             .padding(.vertical, 6)
-                            .background(PTColor.raised, in: Capsule())
+                            .background(PTColor.surface, in: Capsule())
                     }
                     .buttonStyle(PTTactileButtonStyle())
                     .disabled(saveState == .saving)
@@ -1312,7 +1306,7 @@ struct ExternalCandidateCardView: View {
             }
         }
         .padding(13)
-        .background(recommended ? PTColor.raised : PTColor.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .background(PTColor.raised, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         .overlay(alignment: .leading) {
             if recommended {
                 Rectangle().fill(PTColor.ok).frame(width: 3)
@@ -1321,7 +1315,7 @@ struct ExternalCandidateCardView: View {
         .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(recommended ? PTColor.pearl.opacity(0.32) : PTColor.line.opacity(0.6), lineWidth: 0.75)
+                .strokeBorder(recommended ? PTColor.pearl.opacity(0.32) : Color.clear, lineWidth: PTStroke.hairline)
         )
         .opacity(candidate.rejected ? 0.68 : 1.0)
     }
@@ -1500,8 +1494,7 @@ struct ExternalProvidersSettingsSection: View {
                         .accessibilityIdentifier("settings.external.addDebrid")
                     }
                     .padding(16)
-                    .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.card, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: PTRadius.card, style: .continuous).strokeBorder(PTColor.line.opacity(0.6), lineWidth: 0.75))
+                    .ptCard()
                 } else {
                     VStack(spacing: 10) {
                         ForEach(Array(cfg.debrid.enumerated()), id: \.element.id) { idx, provider in
@@ -1580,8 +1573,7 @@ struct ExternalProvidersSettingsSection: View {
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 14)
-                .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.card, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: PTRadius.card, style: .continuous).strokeBorder(PTColor.line.opacity(0.6), lineWidth: 0.75))
+                .ptCard()
 
                 if cfg.indexers.isEmpty {
                     Button {
@@ -1592,8 +1584,7 @@ struct ExternalProvidersSettingsSection: View {
                             .foregroundStyle(PTColor.ink)
                             .frame(maxWidth: .infinity)
                             .frame(height: 44)
-                            .background(PTColor.surface, in: Capsule())
-                            .overlay(Capsule().strokeBorder(PTColor.line.opacity(0.6), lineWidth: 0.75))
+                            .background(PTColor.raised, in: Capsule())
                     }
                     .buttonStyle(PTTactileButtonStyle())
                     .disabled(model.externalConfigBusy)
@@ -1674,8 +1665,7 @@ struct ExternalProvidersSettingsSection: View {
                     }
                     .padding(14)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.card, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: PTRadius.card, style: .continuous).strokeBorder(PTColor.line.opacity(0.6), lineWidth: 0.75))
+                    .ptCard()
 
                     // Usenet Hardware Tile
                     VStack(alignment: .leading, spacing: 10) {
@@ -1689,7 +1679,7 @@ struct ExternalProvidersSettingsSection: View {
                             .foregroundStyle(PTColor.ink)
                             .padding(.horizontal, 9)
                             .padding(.vertical, 4)
-                            .background(PTColor.raised, in: Capsule())
+                            .background(PTColor.surface, in: Capsule())
                             .disabled(model.externalConfigBusy)
                             .accessibilityIdentifier("settings.external.addUsenet")
                         }
@@ -1710,8 +1700,7 @@ struct ExternalProvidersSettingsSection: View {
                     }
                     .padding(14)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.card, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: PTRadius.card, style: .continuous).strokeBorder(PTColor.line.opacity(0.6), lineWidth: 0.75))
+                    .ptCard()
                 }
 
                 if showUsenetPanel {
@@ -1739,7 +1728,7 @@ struct ExternalProvidersSettingsSection: View {
                             }
                         }
 
-                        Divider().overlay(PTColor.line.opacity(0.5))
+                        PTDivider()
 
                         PTHardwareToggleLine(
                             title: "Usenet HTTP Bridge",
@@ -1762,14 +1751,14 @@ struct ExternalProvidersSettingsSection: View {
                                 .textInputAutocapitalization(.never)
                                 .autocorrectionDisabled()
                                 .padding(10)
-                                .background(PTColor.bg, in: RoundedRectangle(cornerRadius: 10))
+                                .ptFieldChrome(fill: PTColor.bg)
                                 .accessibilityIdentifier("settings.external.usenet.bridge.url")
 
                             SecureField(cfg.usenet.bridge.hasApiKey ? "API key (saved)" : "API key (optional)", text: $bridgeApiKey)
                                 .textInputAutocapitalization(.never)
                                 .autocorrectionDisabled()
                                 .padding(10)
-                                .background(PTColor.bg, in: RoundedRectangle(cornerRadius: 10))
+                                .ptFieldChrome(fill: PTColor.bg)
                                 .accessibilityIdentifier("settings.external.usenet.bridge.apiKey")
 
                             Button {
@@ -1788,8 +1777,7 @@ struct ExternalProvidersSettingsSection: View {
                         }
                     }
                     .padding(16)
-                    .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.card, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: PTRadius.card, style: .continuous).strokeBorder(PTColor.line.opacity(0.6), lineWidth: 0.75))
+                    .ptCard()
                 }
 
                 if showTorrentAdvanced {
@@ -1802,7 +1790,7 @@ struct ExternalProvidersSettingsSection: View {
                                 .multilineTextAlignment(.trailing)
                                 .frame(width: 84)
                                 .padding(6)
-                                .background(PTColor.bg, in: RoundedRectangle(cornerRadius: 8))
+                                .ptFieldChrome(fill: PTColor.bg, cornerRadius: 8)
                                 .accessibilityIdentifier("settings.external.torrent.cacheMaxMb")
                         }
                         PTHardwareToggleLine(title: "Seed while streaming", isOn: $torrentSeedingEnabled, disabled: model.externalConfigBusy)
@@ -1828,7 +1816,7 @@ struct ExternalProvidersSettingsSection: View {
                         .accessibilityIdentifier("settings.external.torrent.save")
                     }
                     .padding(16)
-                    .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.card, style: .continuous))
+                    .ptCard()
                 }
 
                 // Home Relay Handoff Strip
@@ -1846,13 +1834,13 @@ struct ExternalProvidersSettingsSection: View {
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                             .padding(10)
-                            .background(PTColor.bg, in: RoundedRectangle(cornerRadius: 10))
+                            .ptFieldChrome(fill: PTColor.bg)
                             .accessibilityIdentifier("settings.external.homeRelay.url")
                         SecureField(cfg.homeRelay.hasApiToken ? "Bearer token (saved)" : "Owner bearer token (optional)", text: $homeRelayToken)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                             .padding(10)
-                            .background(PTColor.bg, in: RoundedRectangle(cornerRadius: 10))
+                            .ptFieldChrome(fill: PTColor.bg)
                             .accessibilityIdentifier("settings.external.homeRelay.token")
                         HStack(spacing: 10) {
                             Button("Save Home Relay") {
@@ -1868,8 +1856,7 @@ struct ExternalProvidersSettingsSection: View {
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 6)
-                .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.card, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: PTRadius.card, style: .continuous).strokeBorder(PTColor.line.opacity(0.6), lineWidth: 0.75))
+                .ptCard()
             }
 
             // 04 · PLAYBACK RANKING
@@ -1903,7 +1890,7 @@ struct ExternalProvidersSettingsSection: View {
                         ),
                         disabled: model.externalConfigBusy
                     )
-                    Divider().overlay(PTColor.line.opacity(0.5))
+                    PTDivider()
                     PTHardwareToggleLine(
                         title: "Prefer HDR / Dolby Vision",
                         isOn: Binding(
@@ -1912,7 +1899,7 @@ struct ExternalProvidersSettingsSection: View {
                         ),
                         disabled: model.externalConfigBusy
                     )
-                    Divider().overlay(PTColor.line.opacity(0.5))
+                    PTDivider()
                     PTHardwareToggleLine(
                         title: "Exclude CAM / TS releases",
                         isOn: Binding(
@@ -1922,7 +1909,7 @@ struct ExternalProvidersSettingsSection: View {
                         disabled: model.externalConfigBusy
                     )
                     if isPrivateRouting || allowExternalOverClearnet {
-                        Divider().overlay(PTColor.line.opacity(0.5))
+                        PTDivider()
                         PTHardwareToggleLine(
                             title: "Allow external calls on Private Routing",
                             isOn: Binding(
@@ -1938,8 +1925,7 @@ struct ExternalProvidersSettingsSection: View {
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 4)
-                .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.card, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: PTRadius.card, style: .continuous).strokeBorder(PTColor.line.opacity(0.6), lineWidth: 0.75))
+                .ptCard()
             }
         }
         .onAppear { syncFromModel() }
@@ -2240,12 +2226,21 @@ private struct AddDebridProviderSheet: View {
                         }
                     }
                     TextField("Display name (optional)", text: $name)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 8)
+                        .ptFieldChrome(fill: PTColor.bg)
                     SecureField("API key / token", text: $apiKey)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 8)
+                        .ptFieldChrome(fill: PTColor.bg)
                     TextField("Custom base URL (optional)", text: $baseUrl)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 8)
+                        .ptFieldChrome(fill: PTColor.bg)
                 }
 
                 Section {
@@ -2334,18 +2329,30 @@ private struct AddIndexerSheet: View {
                         }
                     }
                     TextField("Display name (optional)", text: $name)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 8)
+                        .ptFieldChrome(fill: PTColor.bg)
                     TextField(kind.urlPlaceholder, text: $url)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 8)
+                        .ptFieldChrome(fill: PTColor.bg)
                     if kind.needsApiKey || !apiKey.isEmpty {
                         SecureField("API key", text: $apiKey)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 8)
+                            .ptFieldChrome(fill: PTColor.bg)
                     }
                     if kind == .torznab || kind == .newznab {
                         TextField("Categories (optional, e.g. 2000,5000)", text: $categories)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 8)
+                            .ptFieldChrome(fill: PTColor.bg)
                     }
                 }
 
@@ -2434,11 +2441,20 @@ private struct AddUsenetServerSheet: View {
             Form {
                 Section("NNTP Server") {
                     TextField("Name (optional)", text: $name)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 8)
+                        .ptFieldChrome(fill: PTColor.bg)
                     TextField("Host (e.g. news.provider.com)", text: $host)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 8)
+                        .ptFieldChrome(fill: PTColor.bg)
                     TextField("Port", text: $port)
                         .keyboardType(.numberPad)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 8)
+                        .ptFieldChrome(fill: PTColor.bg)
                     Toggle("Use TLS", isOn: $tls)
                         .onChange(of: tls) { _, next in
                             if port == "563" && !next { port = "119" }
@@ -2447,9 +2463,15 @@ private struct AddUsenetServerSheet: View {
                     TextField("Username", text: $username)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 8)
+                        .ptFieldChrome(fill: PTColor.bg)
                     SecureField("Password", text: $password)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 8)
+                        .ptFieldChrome(fill: PTColor.bg)
                     Stepper("Connections: \(connections)", value: $connections, in: 1...16)
                 }
 
@@ -2563,8 +2585,7 @@ struct CatalogShelfRowView: View {
                                 .tint(PTColor.brand)
                         }
                         .frame(width: 72, height: posterWidth * 1.5)
-                        .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.card))
-                        .overlay(RoundedRectangle(cornerRadius: PTRadius.card).strokeBorder(PTColor.line, lineWidth: 1))
+                        .ptCard()
                     }
 
                     Button {
@@ -2582,8 +2603,7 @@ struct CatalogShelfRowView: View {
                                 .foregroundStyle(PTColor.dim)
                         }
                         .frame(width: posterWidth, height: posterWidth * 1.5)
-                        .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.card))
-                        .overlay(RoundedRectangle(cornerRadius: PTRadius.card).strokeBorder(PTColor.line, lineWidth: 1))
+                        .ptCard()
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("See all \(shelf.title)")

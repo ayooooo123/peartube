@@ -122,13 +122,13 @@ struct NetworkView: View {
             RadialGradient(
                 stops: [
                     .init(color: PTColor.brand.opacity(0.18), location: 0.0),
-                    .init(color: PTColor.surface, location: 0.65)
+                    .init(color: PTColor.raised, location: 0.65)
                 ],
                 center: UnitPoint(x: 0.5, y: 0.42),
                 startRadius: 6,
                 endRadius: isWideLayout ? 280 : 210
             )
-            .background(PTColor.surface)
+            .background(PTColor.raised)
 
             TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: reduceMotion)) { timeline in
                 Canvas { ctx, size in
@@ -181,8 +181,7 @@ struct NetworkView: View {
         }
         .frame(height: isWideLayout ? 310 : 232)
         .frame(maxWidth: .infinity)
-        .clipShape(RoundedRectangle(cornerRadius: 20))
-        .overlay(RoundedRectangle(cornerRadius: 20).strokeBorder(PTColor.line, lineWidth: 1))
+        .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
     }
 
     private var ratePairCard: some View {
@@ -194,7 +193,7 @@ struct NetworkView: View {
                 color: PTColor.ok
             )
             Rectangle()
-                .fill(PTColor.line)
+                .fill(PTColor.divider)
                 .frame(width: 1)
             rateColumn(
                 title: "Sharing",
@@ -204,8 +203,7 @@ struct NetworkView: View {
             )
         }
         .padding(12)
-        .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.card))
-        .overlay(RoundedRectangle(cornerRadius: PTRadius.card).strokeBorder(PTColor.line, lineWidth: 1))
+        .ptCard()
     }
 
     private func rateColumn(title: String, rate: String, samples: [Double], color: Color) -> some View {
@@ -249,7 +247,7 @@ struct NetworkView: View {
                             .frame(width: max(4, geo.size.width * recvFrac - 1))
                     }
                     if total <= 0 {
-                        Capsule().fill(PTColor.line)
+                        Capsule().fill(PTColor.surface)
                     }
                 }
             }
@@ -266,8 +264,7 @@ struct NetworkView: View {
             }
         }
         .padding(12)
-        .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.card))
-        .overlay(RoundedRectangle(cornerRadius: PTRadius.card).strokeBorder(PTColor.line, lineWidth: 1))
+        .ptCard()
     }
 
     private var routesCard: some View {
@@ -316,8 +313,7 @@ struct NetworkView: View {
             }
         }
         .padding(12)
-        .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.card))
-        .overlay(RoundedRectangle(cornerRadius: PTRadius.card).strokeBorder(PTColor.line, lineWidth: 1))
+        .ptCard()
     }
 
     // MARK: - Canvas Renderers
@@ -553,8 +549,8 @@ struct NetworkView: View {
 
         let tankRect = CGRect(x: boxX, y: boxY, width: boxW, height: boxH)
         let tankPath = Path(roundedRect: tankRect, cornerRadius: 12)
-        ctx.fill(tankPath, with: .color(PTColor.raised))
-        ctx.stroke(tankPath, with: .color(PTColor.line), lineWidth: 1)
+        ctx.fill(tankPath, with: .color(PTColor.surface))
+        ctx.stroke(tankPath, with: .color(PTColor.divider), lineWidth: 1)
 
         let full = snapshot.cacheMaxBytes > 0 ? min(1.0, max(0, snapshot.cachedBytes / snapshot.cacheMaxBytes)) : 0
         if full > 0 {

@@ -130,8 +130,7 @@ struct SettingsScreen: View {
                             }
                             .padding(.horizontal, 14)
                             .padding(.vertical, 11)
-                            .background(PTColor.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(PTColor.line.opacity(0.55), lineWidth: 0.75))
+                            .ptCard(fill: PTColor.raised, cornerRadius: 12)
                         }
                         .buttonStyle(PTTactileButtonStyle())
                         .accessibilityIdentifier("settings.tracker")
@@ -145,7 +144,7 @@ struct SettingsScreen: View {
             .background(PTColor.bg)
             .safeAreaInset(edge: .bottom) {
                 VStack(spacing: 0) {
-                    Divider().overlay(PTColor.line.opacity(0.45))
+                    PTDivider()
                     Button {
                         Task { await saveNodeSettings() }
                     } label: {
@@ -308,7 +307,7 @@ struct SettingsScreen: View {
                             .foregroundStyle(PTColor.ink)
                             .frame(maxWidth: .infinity)
                             .frame(height: 42)
-                            .background(PTColor.raised, in: Capsule())
+                            .background(PTColor.surface, in: Capsule())
                     }
                     .buttonStyle(PTTactileButtonStyle())
                     .disabled(model.vaultBusy || model.busy)
@@ -316,12 +315,11 @@ struct SettingsScreen: View {
                 }
             }
             .padding(16)
-            .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.card, style: .continuous))
+            .background(PTColor.raised, in: RoundedRectangle(cornerRadius: PTRadius.card, style: .continuous))
             .overlay(alignment: .top) {
                 Rectangle().fill(vaultAccent).frame(height: 2.5)
             }
             .clipShape(RoundedRectangle(cornerRadius: PTRadius.card, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: PTRadius.card, style: .continuous).strokeBorder(PTColor.line.opacity(0.6), lineWidth: 0.75))
 
             // 02 · LINKED DEVICES (Tailscale-style Hairline Mesh Roster)
             VStack(alignment: .leading, spacing: 12) {
@@ -348,7 +346,7 @@ struct SettingsScreen: View {
                 if !linkedWriters.isEmpty {
                     VStack(spacing: 0) {
                         ForEach(Array(linkedWriters.enumerated()), id: \.element.selfKey) { idx, w in
-                            if idx > 0 { Divider().overlay(PTColor.line.opacity(0.45)) }
+                            if idx > 0 { PTDivider() }
                             let key = w.string("key")
                             let rawAlias = w.string("alias")
                             let customAlias = rawAlias.lowercased() == "primary" ? "" : rawAlias
@@ -376,7 +374,7 @@ struct SettingsScreen: View {
                                 .foregroundStyle(PTColor.dim)
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 6)
-                                .background(PTColor.surface, in: Capsule())
+                                .background(PTColor.raised, in: Capsule())
                                 .accessibilityIdentifier("settings.device.rename.\(key)")
                                 if canRevoke {
                                     Button("Revoke") {
@@ -421,8 +419,7 @@ struct SettingsScreen: View {
                             .foregroundStyle(PTColor.ink)
                             .frame(maxWidth: .infinity)
                             .frame(height: 44)
-                            .background(PTColor.surface, in: Capsule())
-                            .overlay(Capsule().strokeBorder(PTColor.line.opacity(0.6), lineWidth: 0.75))
+                            .background(PTColor.raised, in: Capsule())
                     }
                     .buttonStyle(PTTactileButtonStyle())
                     .disabled(model.busy)
@@ -449,7 +446,7 @@ struct SettingsScreen: View {
                         dot: (!model.sources.isEmpty || nearbyCount > 0 || !tracker.isEmpty) ? PTColor.ok : PTColor.line
                     ) { showChannelKeys = true }
 
-                    Divider().overlay(PTColor.line.opacity(0.5)).padding(.horizontal, 16)
+                    PTDivider(inset: 16)
 
                     let slskOn = !model.soulseekSettings.user.isEmpty
                     groupedTrayRow(
@@ -458,8 +455,7 @@ struct SettingsScreen: View {
                         dot: slskOn ? PTColor.ok : PTColor.line
                     ) { showSoulseek = true }
                 }
-                .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.card, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: PTRadius.card, style: .continuous).strokeBorder(PTColor.line.opacity(0.6), lineWidth: 0.75))
+                .ptCard()
 
                 if let err = model.soulseekSettingsError {
                     Text(err).font(.caption).foregroundStyle(PTColor.bad)
@@ -508,10 +504,10 @@ struct SettingsScreen: View {
                         }
                         .padding(14)
                         .frame(maxWidth: .infinity, minHeight: 112, alignment: .leading)
-                        .background(lan ? PTColor.raised : PTColor.surface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                        .ptCard(fill: PTColor.raised, cornerRadius: 18)
                         .overlay(
                             RoundedRectangle(cornerRadius: 18, style: .continuous)
-                                .strokeBorder(lan ? PTColor.ok.opacity(0.45) : PTColor.line.opacity(0.6), lineWidth: 0.75)
+                                .strokeBorder(lan ? PTColor.ok.opacity(0.45) : Color.clear, lineWidth: PTStroke.hairline)
                         )
                     }
                     .buttonStyle(PTTactileButtonStyle())
@@ -539,10 +535,10 @@ struct SettingsScreen: View {
                         }
                         .padding(14)
                         .frame(maxWidth: .infinity, minHeight: 112, alignment: .leading)
-                        .background(privateRouting ? PTColor.raised : PTColor.surface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                        .ptCard(fill: PTColor.raised, cornerRadius: 18)
                         .overlay(
                             RoundedRectangle(cornerRadius: 18, style: .continuous)
-                                .strokeBorder(privateRouting ? PTColor.warn.opacity(0.55) : PTColor.line.opacity(0.6), lineWidth: 0.75)
+                                .strokeBorder(privateRouting ? PTColor.warn.opacity(0.55) : Color.clear, lineWidth: PTStroke.hairline)
                         )
                     }
                     .buttonStyle(PTTactileButtonStyle())
@@ -571,7 +567,7 @@ struct SettingsScreen: View {
                         dot: (!relay.isEmpty || !bootstrap.isEmpty) ? PTColor.brandHover : PTColor.line
                     ) { showAdvancedNetwork = true }
 
-                    Divider().overlay(PTColor.line.opacity(0.5)).padding(.horizontal, 16)
+                    PTDivider(inset: 16)
 
                     NavigationLink {
                         RelaySettingsScreen(model: model)
@@ -597,8 +593,7 @@ struct SettingsScreen: View {
                     }
                     .accessibilityIdentifier("settings.relayMode")
                 }
-                .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.card, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: PTRadius.card, style: .continuous).strokeBorder(PTColor.line.opacity(0.6), lineWidth: 0.75))
+                .ptCard()
             }
         }
     }
@@ -698,7 +693,7 @@ struct SettingsScreen: View {
                             .foregroundStyle(PTColor.ink)
                             .frame(maxWidth: .infinity)
                             .frame(height: 40)
-                            .background(PTColor.surface, in: Capsule())
+                            .background(PTColor.raised, in: Capsule())
                     }
                     .buttonStyle(PTTactileButtonStyle())
                     .accessibilityIdentifier("settings.history.clear")
@@ -740,13 +735,12 @@ struct SettingsScreen: View {
                             .foregroundStyle(PTColor.bad)
                             .padding(.horizontal, 10)
                             .padding(.vertical, 7)
-                            .background(PTColor.raised, in: Capsule())
+                            .background(PTColor.surface, in: Capsule())
                             .accessibilityIdentifier("settings.soundfont.remove")
                     }
                 }
                 .padding(14)
-                .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.card, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: PTRadius.card, style: .continuous).strokeBorder(PTColor.line.opacity(0.6), lineWidth: 0.75))
+                .ptCard()
             }
         }
     }
@@ -762,7 +756,7 @@ struct SettingsScreen: View {
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .padding(12)
-                        .background(PTColor.surface, in: RoundedRectangle(cornerRadius: 12))
+                        .ptFieldChrome(fill: PTColor.surface, cornerRadius: 12)
                         .accessibilityIdentifier("settings.uri")
                     HStack(spacing: 10) {
                         Button("Open Link") {
@@ -791,14 +785,14 @@ struct SettingsScreen: View {
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .padding(12)
-                        .background(PTColor.surface, in: RoundedRectangle(cornerRadius: 12))
+                        .ptFieldChrome(fill: PTColor.surface, cornerRadius: 12)
                         .accessibilityIdentifier("settings.tracker.field")
                     TextField("Channels, one per line", text: $sources, axis: .vertical)
                         .lineLimit(3...6)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .padding(12)
-                        .background(PTColor.surface, in: RoundedRectangle(cornerRadius: 12))
+                        .ptFieldChrome(fill: PTColor.surface, cornerRadius: 12)
                         .accessibilityIdentifier("settings.sources")
                     Text("Recovery phrases are shown once when creating a channel and are never stored on this device.")
                         .font(.caption)
@@ -815,7 +809,7 @@ struct SettingsScreen: View {
                                 remove: { Task { await model.removeSource(source.string("key")); syncFields() } }
                             )
                             .padding(12)
-                            .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.card))
+                            .ptCard()
                         }
                     }
                 }
@@ -871,7 +865,7 @@ struct SettingsScreen: View {
                 .accessibilityIdentifier("sources.follow.\(key)")
             }
             .padding(12)
-            .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.card))
+            .ptCard()
         }
     }
 
@@ -883,13 +877,13 @@ struct SettingsScreen: View {
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .padding(12)
-                        .background(PTColor.surface, in: RoundedRectangle(cornerRadius: 12))
+                        .ptFieldChrome(fill: PTColor.surface, cornerRadius: 12)
                         .accessibilityIdentifier("settings.soulseek.user")
                     SecureField(model.soulseekSettings.passwordSet ? "Password (saved)" : "Password", text: $slskPassword)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .padding(12)
-                        .background(PTColor.surface, in: RoundedRectangle(cornerRadius: 12))
+                        .ptFieldChrome(fill: PTColor.surface, cornerRadius: 12)
                         .accessibilityIdentifier("settings.soulseek.password")
                     PTHardwareToggleLine(title: "Share public music", isOn: $slskShare)
                         .accessibilityIdentifier("settings.soulseek.share")
@@ -946,7 +940,7 @@ struct SettingsScreen: View {
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .padding(12)
-                        .background(PTColor.surface, in: RoundedRectangle(cornerRadius: 12))
+                        .ptFieldChrome(fill: PTColor.surface, cornerRadius: 12)
                         .accessibilityIdentifier("settings.relay")
 
                     Text("Bootstrap host:port").font(.subheadline.weight(.semibold)).foregroundStyle(PTColor.ink)
@@ -955,7 +949,7 @@ struct SettingsScreen: View {
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .padding(12)
-                        .background(PTColor.surface, in: RoundedRectangle(cornerRadius: 12))
+                        .ptFieldChrome(fill: PTColor.surface, cornerRadius: 12)
                         .accessibilityIdentifier("settings.bootstrap")
 
                     Button {
@@ -1141,7 +1135,7 @@ struct DiagnosticsScreen: View {
                             }
                         }
 
-                        Divider().overlay(PTColor.line.opacity(0.5))
+                        PTDivider()
 
                         HStack(spacing: 12) {
                             VStack(alignment: .leading, spacing: 5) {
@@ -1149,7 +1143,7 @@ struct DiagnosticsScreen: View {
                                     .font(.system(size: 11, design: .monospaced))
                                     .foregroundStyle(PTColor.dim)
                                     .monospacedDigit()
-                                PTDiscreteLedBar(fraction: cacheFrac, segments: 16, activeColor: PTColor.brandHover, warnColor: PTColor.warn, barHeight: 6)
+                                PTDiscreteLedBar(fraction: cacheFrac, segments: 16, activeColor: PTColor.brandHover, warnColor: PTColor.warn, trackColor: PTColor.surface, barHeight: 6)
                             }
                             .frame(maxWidth: .infinity)
 
@@ -1165,8 +1159,7 @@ struct DiagnosticsScreen: View {
                         }
                     }
                     .padding(16)
-                    .background(PTColor.surface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(PTColor.line.opacity(0.65), lineWidth: 0.75))
+                    .ptCard(fill: PTColor.raised, cornerRadius: 18)
 
                     // 3. Flip-in-Place Collectible Cryptographic Channel Pass
                     if !channelKey.isEmpty {
@@ -1239,7 +1232,7 @@ struct DiagnosticsScreen: View {
                             }
 
                             if !model.identity.string("accessUri").isEmpty {
-                                Divider().overlay(PTColor.line.opacity(0.45))
+                                PTDivider()
                                 HStack(spacing: 8) {
                                     Button("Copy Pass (E\(Int(model.identity.number("epoch"))))") {
                                         UIPasteboard.general.string = model.identity.string("accessUri")
@@ -1249,7 +1242,7 @@ struct DiagnosticsScreen: View {
                                     .foregroundStyle(PTColor.ink)
                                     .padding(.horizontal, 10)
                                     .padding(.vertical, 6)
-                                    .background(PTColor.raised, in: Capsule())
+                                    .background(PTColor.surface, in: Capsule())
                                     .accessibilityIdentifier("hood.copyPass")
 
                                     Button("Rotate Pass") {
@@ -1259,7 +1252,7 @@ struct DiagnosticsScreen: View {
                                     .foregroundStyle(PTColor.warn)
                                     .padding(.horizontal, 10)
                                     .padding(.vertical, 6)
-                                    .background(PTColor.raised, in: Capsule())
+                                    .background(PTColor.surface, in: Capsule())
                                     .accessibilityIdentifier("hood.rotatePass")
 
                                     Spacer()
@@ -1267,8 +1260,7 @@ struct DiagnosticsScreen: View {
                             }
                         }
                         .padding(16)
-                        .background(PTColor.surface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-                        .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(PTColor.line.opacity(0.65), lineWidth: 0.75))
+                        .ptCard(fill: PTColor.raised, cornerRadius: 18)
                     }
 
                     // 4. 4-Column Control Center Keycap Deck
@@ -1334,7 +1326,7 @@ struct DiagnosticsScreen: View {
                             .accessibilityIdentifier("hood.rawState")
                     }
                     .padding(14)
-                    .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.card))
+                    .ptCard()
                 }
                 .padding(18)
             }
@@ -1380,8 +1372,7 @@ struct DiagnosticsScreen: View {
             }
             .frame(maxWidth: .infinity)
             .frame(height: 54)
-            .background(PTColor.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(PTColor.line.opacity(0.6), lineWidth: 0.75))
+            .ptCard(fill: PTColor.raised, cornerRadius: 14)
         }
         .buttonStyle(PTTactileButtonStyle())
         .modifier(HudOptionalId(id: id))

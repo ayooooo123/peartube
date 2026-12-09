@@ -84,6 +84,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.peartube.app.BufferingStallTracker
 import com.peartube.app.ERROR_BANNER_AUTO_DISMISS_MS
+import com.peartube.app.LocalStreamProxy
 import com.peartube.app.MediaSegments
 import com.peartube.app.NOTICE_BANNER_AUTO_DISMISS_MS
 import com.peartube.app.SkipPrompt
@@ -106,9 +107,14 @@ import com.peartube.shared.clock
 import com.peartube.shared.formatBytes
 import com.peartube.shared.prettyCodec
 import com.peartube.shared.setImmersive
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Locale
@@ -994,34 +1000,45 @@ private fun TvAppRoot(
         host.open()
         (activity as? ReceiverActivity)?.ensureComposeFocus()
         var openFailureMsg: String? = null
-        val opened = runCatching {
-            val bridge = ActiveEngineBridge.current()?.takeIf { it.isBinaryRpc }
-            val entry = play.entry
-            if (bridge != null && entry != null && isP2PMediaTarget(entry.key, play.streamUrl, entry.locked, entry.sourceKind)) {
-                NativePlayer.openWithSource(
-                    knownSize = entry.size.takeIf { it > 0L } ?: -1L,
-                    extensionHint = null,
-                    soundfont = null,
-                    audioMode = "auto",
-                    frameRateMode = "exact",
-                    preferFel12Bit = false,
-                    source = IpcByteSource(bridge, entry.key),
-                )
-            } else {
-                NativePlayer.openWithOptions(
-                    url = play.streamUrl,
-                    soundfont = null,
-                    audioMode = "auto",
-                    frameRateMode = "exact",
-                    preferFel12Bit = false,
-                )
+        val opened = withContext(Dispatchers.IO + NonCancellable) {
+            try {
+                val bridge = ActiveEngineBridge.current()?.takeIf { it.isBinaryRpc }
+                val entry = play.entry
+                if (bridge != null && entry != null && isP2PMediaTarget(entry.key, play.streamUrl, entry.locked, entry.sourceKind)) {
+                    NativePlayer.openWithSource(
+                        knownSize = entry.size.takeIf { it > 0L } ?: -1L,
+                        extensionHint = null,
+                        soundfont = null,
+                        audioMode = "auto",
+                        frameRateMode = "exact",
+                        preferFel12Bit = false,
+                        source = IpcByteSource(bridge, entry.key),
+                    )
+                } else {
+                    val resolvedUrl = LocalStreamProxy.resolvePlayerUrl(play.streamUrl)
+                    NativePlayer.openWithOptions(
+                        url = resolvedUrl,
+                        soundfont = null,
+                        audioMode = "auto",
+                        frameRateMode = "exact",
+                        preferFel12Bit = false,
+                    )
+                }
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                openFailureMsg = "Player could not start: ${e.message}"
+                0L
             }
         }
-            .onFailure {
-                host.close()
-                openFailureMsg = "Player could not start: ${it.message}"
+        if (!isActive) {
+            if (opened != 0L) {
+                withContext(Dispatchers.IO + NonCancellable) {
+                    runCatching { NativePlayer.close(opened) }
+                }
             }
-            .getOrDefault(0L)
+            host.close()
+            return@LaunchedEffect
+        }
         if (opened != 0L) {
             loadedPlayback = play
             handle = opened

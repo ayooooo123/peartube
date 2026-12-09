@@ -31,8 +31,10 @@ const SOURCE_RANK = {
 const HDR_RANK = { DV: 4, 'HDR10+': 3, HDR10: 2, HLG: 1 }
 const AUDIO_RANK = { Atmos: 6, TrueHD: 5, 'DTS-HD': 4, DTS: 3, EAC3: 3, FLAC: 3, AC3: 2, AAC: 1 }
 
-export function base32ToHex (raw) {
-  const s = String(raw || '').toUpperCase().replace(/=+$/, '')
+export function base32ToHex(raw) {
+  const s = String(raw || '')
+    .toUpperCase()
+    .replace(/=+$/, '')
   if (!BASE32_32.test(s)) return ''
   let bits = 0
   let value = 0
@@ -50,7 +52,7 @@ export function base32ToHex (raw) {
   return out.length === 40 ? out : ''
 }
 
-export function extractInfoHash (input) {
+export function extractInfoHash(input) {
   const s = String(input || '').trim()
   if (!s) return ''
   if (HEX40.test(s)) return s.toLowerCase()
@@ -61,7 +63,7 @@ export function extractInfoHash (input) {
   return raw.length === 40 ? raw.toLowerCase() : base32ToHex(raw)
 }
 
-export function buildMagnet (infoHash, title = '', trackers = []) {
+export function buildMagnet(infoHash, title = '', trackers = []) {
   const hash = extractInfoHash(infoHash)
   if (!hash) return ''
   let uri = `magnet:?xt=urn:btih:${hash}`
@@ -69,7 +71,9 @@ export function buildMagnet (infoHash, title = '', trackers = []) {
   if (cleanTitle) uri += `&dn=${encodeURIComponent(cleanTitle)}`
   const seen = new Set()
   for (const tr of trackers || []) {
-    const cleaned = String(tr || '').replace(/^tracker:/i, '').trim()
+    const cleaned = String(tr || '')
+      .replace(/^tracker:/i, '')
+      .trim()
     if (!cleaned || seen.has(cleaned)) continue
     seen.add(cleaned)
     uri += `&tr=${encodeURIComponent(cleaned)}`
@@ -77,7 +81,7 @@ export function buildMagnet (infoHash, title = '', trackers = []) {
   return uri
 }
 
-export function parseSizeBytes (text) {
+export function parseSizeBytes(text) {
   const m = /(\d+(?:\.\d+)?)\s*(TB|TiB|GB|GiB|MB|MiB|KB|KiB)\b/i.exec(String(text || ''))
   if (!m) return 0
   const val = Number(m[1])
@@ -89,7 +93,7 @@ export function parseSizeBytes (text) {
   return Math.round(val * 1024)
 }
 
-function detectResolution (raw) {
+function detectResolution(raw) {
   if (/\b(?:2160p|4k|uhd)\b/i.test(raw)) return '2160p'
   if (/\b(?:1080p|1080i|fhd)\b/i.test(raw)) return '1080p'
   if (/\b720p\b/i.test(raw)) return '720p'
@@ -97,7 +101,7 @@ function detectResolution (raw) {
   return ''
 }
 
-function detectCodec (raw) {
+function detectCodec(raw) {
   if (/\bav1\b/i.test(raw)) return 'AV1'
   if (/\b(?:hevc|x265|h\.?265)\b/i.test(raw)) return 'HEVC'
   if (/\b(?:avc|x264|h\.?264)\b/i.test(raw)) return 'H264'
@@ -106,7 +110,7 @@ function detectCodec (raw) {
   return ''
 }
 
-function detectHdr (raw) {
+function detectHdr(raw) {
   if (/\b(?:dolby\.?vision|dovi|dv)\b/i.test(raw)) return 'DV'
   if (/\bhdr10\+/i.test(raw)) return 'HDR10+'
   if (/\bhdr(?:10)?\b/i.test(raw)) return 'HDR10'
@@ -114,7 +118,7 @@ function detectHdr (raw) {
   return ''
 }
 
-function detectSource (raw) {
+function detectSource(raw) {
   if (/\b(?:cam|hdcam|ts|telesync|hdts|tc|telecine|scr|screener|r5)\b/i.test(raw)) return 'CAM'
   if (/\bremux\b/i.test(raw)) return 'Remux'
   if (/\b(?:blu-?ray|bdrip|brrip|bdremux)\b/i.test(raw)) return 'BluRay'
@@ -125,7 +129,7 @@ function detectSource (raw) {
   return ''
 }
 
-function detectAudio (raw) {
+function detectAudio(raw) {
   if (/\batmos\b/i.test(raw)) return 'Atmos'
   if (/\btruehd\b/i.test(raw)) return 'TrueHD'
   if (/\bdts-?hd(?:\.?ma)?\b/i.test(raw)) return 'DTS-HD'
@@ -137,27 +141,29 @@ function detectAudio (raw) {
   return ''
 }
 
-function detectChannels (raw) {
+function detectChannels(raw) {
   if (/\b7\.1\b/.test(raw)) return '7.1'
   if (/\b5\.1\b/.test(raw)) return '5.1'
   if (/\b2\.0\b/.test(raw)) return '2.0'
   return ''
 }
 
-function detectSeasonEpisode (raw) {
+function detectSeasonEpisode(raw) {
   const se = /\bS(\d{1,2})E(\d{1,3})\b/i.exec(raw) || /\b(\d{1,2})x(\d{1,3})\b/i.exec(raw)
   if (se) return { season: Number(se[1]), episode: Number(se[2]) }
   const sOnly = /\b(?:Season\s*|S)(\d{1,2})\b/i.exec(raw)
   return { season: sOnly ? Number(sOnly[1]) : null, episode: null }
 }
 
-function detectReleaseGroup (raw) {
-  const clean = String(raw || '').replace(/\.(?:mkv|mp4|avi|mov|m4v|webm|ts)$/i, '').trim()
+function detectReleaseGroup(raw) {
+  const clean = String(raw || '')
+    .replace(/\.(?:mkv|mp4|avi|mov|m4v|webm|ts)$/i, '')
+    .trim()
   const m = /-([A-Za-z0-9]{2,20})(?:\[[^\]]*\])?$/.exec(clean)
   return m ? m[1] : ''
 }
 
-export function parseRelease (title, extra = '') {
+export function parseRelease(title, extra = '') {
   const text = `${title || ''} ${extra || ''}`.trim()
   const resolution = detectResolution(text)
   const codec = detectCodec(text)
@@ -191,16 +197,18 @@ export function parseRelease (title, extra = '') {
   }
 }
 
-function containsAnyTerm (haystack, terms) {
+function containsAnyTerm(haystack, terms) {
   if (!Array.isArray(terms) || !terms.length) return false
   const low = haystack.toLowerCase()
-  return terms.some(t => {
-    const needle = String(t || '').trim().toLowerCase()
+  return terms.some((t) => {
+    const needle = String(t || '')
+      .trim()
+      .toLowerCase()
     return Boolean(needle) && low.includes(needle)
   })
 }
 
-export function scoreCandidate (candidate, rankingInput = {}) {
+export function scoreCandidate(candidate, rankingInput = {}) {
   const cfg = { ...DEFAULT_RANKING, ...rankingInput }
   const parsed = candidate.parsed || parseRelease(candidate.title, candidate.filename || '')
   const haystack = `${candidate.title || ''} ${candidate.filename || ''}`
@@ -215,13 +223,19 @@ export function scoreCandidate (candidate, rankingInput = {}) {
 
   const maxResRank = RES_RANK[cfg.maxResolution] || 4
   const resRank = RES_RANK[parsed.resolution] || 0
-  if (!rejectedReason && resRank > maxResRank) rejectedReason = `Above max resolution (${cfg.maxResolution})`
+  if (!rejectedReason && resRank > maxResRank)
+    rejectedReason = `Above max resolution (${cfg.maxResolution})`
 
   const sizeBytes = Number(candidate.sizeBytes) || 0
   if (!rejectedReason && cfg.maxSizeGb > 0 && sizeBytes > cfg.maxSizeGb * 1024 * 1024 * 1024) {
     rejectedReason = `Larger than ${cfg.maxSizeGb} GB`
   }
-  if (!rejectedReason && cfg.minSizeMb > 0 && sizeBytes > 0 && sizeBytes < cfg.minSizeMb * 1024 * 1024) {
+  if (
+    !rejectedReason &&
+    cfg.minSizeMb > 0 &&
+    sizeBytes > 0 &&
+    sizeBytes < cfg.minSizeMb * 1024 * 1024
+  ) {
     rejectedReason = `Smaller than ${cfg.minSizeMb} MB`
   }
 
@@ -280,8 +294,8 @@ export function scoreCandidate (candidate, rankingInput = {}) {
   return { score, rejected: Boolean(rejectedReason), rejectedReason, breakdown, parsed }
 }
 
-export function rankCandidates (candidates, ranking = {}) {
-  const scored = candidates.map(c => {
+export function rankCandidates(candidates, ranking = {}) {
+  const scored = candidates.map((c) => {
     const s = scoreCandidate(c, ranking)
     return {
       ...c,
@@ -298,7 +312,14 @@ export function rankCandidates (candidates, ranking = {}) {
     if (b.score !== a.score) return b.score - a.score
     const sDiff = (Number(b.seeders) || 0) - (Number(a.seeders) || 0)
     if (sDiff !== 0) return sDiff
-    return String(a.title || '').localeCompare(String(b.title || ''))
+    const aTitle = String(a.title || '')
+    const bTitle = String(b.title || '')
+    const al = aTitle.toLowerCase()
+    const bl = bTitle.toLowerCase()
+    if (al !== bl) return al < bl ? -1 : 1
+    if (aTitle < bTitle) return -1
+    if (aTitle > bTitle) return 1
+    return 0
   })
   return scored
 }

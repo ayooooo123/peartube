@@ -498,6 +498,27 @@ fun imdbLogoUrl(imdb: String?): String? {
 }
 
 /**
+ * Ordered, deduplicated artwork URLs for cinema hero banners so titles whose
+ * high-res IMDb backdrop 404s automatically fall back to the standard backdrop
+ * or poster instead of rendering an empty black box.
+ */
+fun resolveCinemaHeroImageCandidates(
+    imdbId: String?,
+    explicitBackdrop: String = "",
+    explicitPoster: String = "",
+): List<String> = buildList {
+    fun addCandidate(url: String?) {
+        val clean = url?.trim().orEmpty()
+        if (clean.isNotEmpty() && clean !in this) add(clean)
+    }
+    addCandidate(explicitBackdrop)
+    addCandidate(imdbHeroBackdropUrl(imdbId))
+    addCandidate(imdbBackdropUrl(imdbId))
+    addCandidate(explicitPoster)
+    addCandidate(imdbPosterUrl(imdbId))
+}
+
+/**
  * 2-tier (in-memory LRU + persistent disk) cache and allowlisted HTTPS bitmap fetcher for
  * movie/series posters, backdrops, creator avatars, and album covers.
  */

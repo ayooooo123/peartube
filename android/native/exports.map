@@ -1,0 +1,6 @@
+{
+    global:
+        Java_com_peartube_*;
+    local:
+        *;
+};

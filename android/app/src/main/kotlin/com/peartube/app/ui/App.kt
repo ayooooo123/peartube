@@ -343,6 +343,7 @@ fun App(model: AppModel, player: PlayerHost) {
                                         val effectiveTop = if (!hasTopBanner) floatingTopInset else 58.dp
                                         val homeTopPadding = effectiveTop
                                         val homeHeroTopInset = if (!hasTopBanner) statusBarTop + 52.dp else 52.dp
+                                        var homeHeroBleedActive by remember { mutableStateOf(true) }
                                         when (room) {
                                             Room.Home -> HomeScreen(
                                                 model = model,
@@ -355,6 +356,7 @@ fun App(model: AppModel, player: PlayerHost) {
                                                 topPadding = homeTopPadding,
                                                 heroTopInset = homeHeroTopInset,
                                                 bottomPadding = floatingBottomInset,
+                                                onHeroBleedChanged = { homeHeroBleedActive = it },
                                             )
                                             Room.Watch, Room.Library, Room.Discover -> WatchScreen(
                                                 model = model,
@@ -383,8 +385,8 @@ fun App(model: AppModel, player: PlayerHost) {
                                             )
                                         }
 
-                                        // Single-row contextual top header: full-bleed overlay on Home cinema stage
-                                        val homeHeroBleed = room == Room.Home
+                                        // Single-row contextual top header: full-bleed overlay only while Home hero is visible
+                                        val homeHeroBleed = room == Room.Home && homeHeroBleedActive
                                         RoomTopBar(
                                             room = room,
                                             homeHasHero = homeHeroBleed,

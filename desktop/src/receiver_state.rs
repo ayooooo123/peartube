@@ -1048,23 +1048,11 @@ mod tests {
     }
 
     #[test]
-    fn phrase_link_restart_resolves_linked_default_folder() {
+    fn phrase_link_restart_keeps_canonical_account_state() {
         let phrase_settings = prepare_post_pair_settings(&Settings::default(), "");
         assert!(has_tv_account(&phrase_settings, true));
-        assert_eq!(
-            peartube::worker::resolve_default_folder(&phrase_settings, None, true),
-            "linked"
-        );
-        assert_eq!(
-            peartube::worker::resolve_default_folder(&phrase_settings, None, false),
-            "default"
-        );
-
-        let invite_settings = prepare_post_pair_settings(&Settings::default(), "0123abcd");
-        assert_eq!(
-            peartube::worker::resolve_default_folder(&invite_settings, None, true),
-            "default"
-        );
+        assert!(!has_tv_account(&phrase_settings, false));
+        assert!(peartube::worker::node_storage_dir().ends_with("node"));
     }
 
     #[test]

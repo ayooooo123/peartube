@@ -8,6 +8,11 @@ publish = false
 name = "peartube"
 crate-type = ["cdylib"]
 
+[features]
+default = []
+# Linked with peartube-native-ffi via android/native/static-manifest.py into one libpeartube.so.
+engine-rust-static = []
+
 [dependencies]
 jni = "0.21"
 # The global allocator (see src/lib.rs). Local-dynamic TLS: the app loads
@@ -17,8 +22,8 @@ serde_json = "1"
 # The video player: peartube-media's engine, OxideAV codecs and the platform
 # video decoders. sync-player.py keeps this rev and the pins below in step
 # with desktop/Cargo.toml.
-player = { git = "https://github.com/ayooooo123/peartube-media", rev = "e0c77cda153f5bf9ab238c40b287e2d7099e15a9", features = ["https"] }
-codecs = { git = "https://github.com/ayooooo123/peartube-media", rev = "e0c77cda153f5bf9ab238c40b287e2d7099e15a9" }
+player = { git = "https://github.com/ayooooo123/peartube-media", rev = "b193b20dd2a3c7e13c04d1a3387d80a5811e6055" }
+codecs = { git = "https://github.com/ayooooo123/peartube-media", rev = "b193b20dd2a3c7e13c04d1a3387d80a5811e6055", default-features = false, features = ["android"] }
 oxideav-core = "*"
 
 # Stripped, fat LTO, one codegen unit. LTO drops code nothing references;
@@ -51,10 +56,6 @@ opt-level = 3
 opt-level = 3
 [profile.release.package.oxideav-av1]
 opt-level = 3
-[profile.release.package.oxideav-vp8]
-opt-level = 3
-[profile.release.package.oxideav-vp9]
-opt-level = 3
 [profile.release.package.oxideav-mpeg12video]
 opt-level = 3
 [profile.release.package.oxideav-mpeg4video]
@@ -73,10 +74,6 @@ opt-level = 3
 [profile.release.package.oxideav-flac]
 opt-level = 3
 [profile.release.package.subs-cc]
-opt-level = 3
-# DV at "s" decodes DVCPRO HD 1080 at the 2x HD floor; at 3 it has margin.
-# The Opus and AC-3 ports stay "s": 50x real time or more there.
-[profile.release.package.codec-dv]
 opt-level = 3
 # The Ogg demuxer runs per packet; at "s" it slows Opus in Ogg.
 [profile.release.package.oxideav-ogg]

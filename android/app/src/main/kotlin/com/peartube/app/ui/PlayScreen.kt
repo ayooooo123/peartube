@@ -118,6 +118,7 @@ import com.peartube.app.ResumeSeekController
 import com.peartube.app.copyableVideoSourceLink
 import com.peartube.app.discoverBufferingStallTracker
 import com.peartube.app.Entry
+import com.peartube.app.LocalStreamProxy
 import com.peartube.app.Screen
 import com.peartube.app.SkipPrompt
 import com.peartube.app.VideoControlBridge
@@ -269,7 +270,13 @@ fun VideoSessionHost(
                         IpcByteSource(bridge, liveEntry.key),
                     )
                 } else {
-                    NativePlayer.openWithOptions(liveEntry.streamUrl, soundfont, "auto", frameRateMode, false)
+                    NativePlayer.openWithOptions(
+                        LocalStreamProxy.resolvePlayerUrl(liveEntry.streamUrl),
+                        soundfont,
+                        "auto",
+                        frameRateMode,
+                        false,
+                    )
                 }
             } catch (e: Exception) {
                 if (e is CancellationException) throw e

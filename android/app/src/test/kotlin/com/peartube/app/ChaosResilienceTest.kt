@@ -102,4 +102,30 @@ class ChaosResilienceTest {
             failClosedCandidates,
         )
     }
+
+    @Test
+    fun cinemaHeroImageCandidatesFallBackFromBackdropToPoster() {
+        val candidates = resolveCinemaHeroImageCandidates(
+            imdbId = "tt2709692",
+            explicitBackdrop = "",
+            explicitPoster = "https://images.metahub.space/poster/medium/tt2709692/img",
+        )
+        assertEquals(
+            listOf(
+                "https://images.metahub.space/background/large/tt2709692/img",
+                "https://images.metahub.space/background/medium/tt2709692/img",
+                "https://images.metahub.space/poster/medium/tt2709692/img",
+            ),
+            candidates,
+        )
+
+        val explicitFirst = resolveCinemaHeroImageCandidates(
+            imdbId = "tt2709692",
+            explicitBackdrop = "https://example.com/backdrop.jpg",
+            explicitPoster = "https://example.com/poster.jpg",
+        )
+        assertEquals("https://example.com/backdrop.jpg", explicitFirst.first())
+        assertTrue(explicitFirst.contains("https://example.com/poster.jpg"))
+        assertEquals(explicitFirst.size, explicitFirst.distinct().size)
+    }
 }

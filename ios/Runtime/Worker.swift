@@ -150,15 +150,13 @@ final class Worker {
     }
 
     func start(
-        trackersDir: String,
-        defaultFolder: String = "default",
+        storageDir: String,
         settings: [String: Any],
         vaultKey: String? = nil,
         masterSeed: String? = nil
     ) async throws -> [String: Any] {
         var params: [String: Any] = [
-            "trackersDir": trackersDir,
-            "defaultFolder": defaultFolder,
+            "storageDir": storageDir,
             "settings": settings
         ]
         if let vaultKey, !vaultKey.isEmpty { params["vaultKey"] = vaultKey }

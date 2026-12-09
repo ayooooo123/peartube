@@ -812,6 +812,7 @@ internal fun MusicFastLaunchStrip(
     savedTrackCount: Int,
     recentSongs: List<SavedSongRecord>,
     showSearchBar: Boolean,
+    hideResumeChip: Boolean = false,
     onSearchMusic: () -> Unit,
     onResumeMusic: () -> Unit,
     onShuffleLiked: () -> Unit,
@@ -820,7 +821,7 @@ internal fun MusicFastLaunchStrip(
     modifier: Modifier = Modifier,
 ) {
     val curTrack = musicState.currentTrack
-    val showResumeChip = curTrack != null && !musicState.playing
+    val showResumeChip = curTrack != null && !musicState.playing && !hideResumeChip
     val showReplayChip = curTrack == null && recentSongs.isNotEmpty()
     val hasAnyAction = showSearchBar || showResumeChip || likedCount > 0 || savedTrackCount > 0 || showReplayChip
     if (!hasAnyAction) return
@@ -862,10 +863,11 @@ internal fun MusicFastLaunchStrip(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                if (curTrack != null && !musicState.playing) {
+                if (showResumeChip) {
+                    val resumeTitle = curTrack?.title.orEmpty()
                     item(key = "fast-resume") {
                         FastMusicActionPill(
-                            label = "Resume · ${curTrack.title.take(20)}",
+                            label = "Resume · ${resumeTitle.take(20)}",
                             icon = PlayIcon,
                             primary = true,
                             onClick = onResumeMusic,

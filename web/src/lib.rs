@@ -18,7 +18,7 @@ mod abi;
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::io::{self, Read, Seek, SeekFrom};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 
 use oxideav_core::{
@@ -267,11 +267,39 @@ struct CachePage {
 
 // Lean 1 MiB (4 x 256 KiB) in-place page ring over the Worker's async-prefetched 2 MiB block cache:
 // zero per-page heap allocations and 19 MiB less WASM linear memory footprint.
+pub(crate) const DEFER_TAIL_MAX_SPAN: u64 = 16 * 1024 * 1024;
+pub(crate) const DEFER_TAIL_CUTOFF: u64 = 4 * 1024 * 1024;
+
+pub(crate) struct DeferTailState {
+    pub(crate) active: AtomicBool,
+    pub(crate) cutoff: AtomicU64,
+    pub(crate) min_offset: AtomicU64,
+    pub(crate) void_base: AtomicU64,
+}
+
+impl DeferTailState {
+    pub(crate) fn new(cutoff: u64) -> Self {
+        Self {
+            active: AtomicBool::new(true),
+            cutoff: AtomicU64::new(cutoff),
+            min_offset: AtomicU64::new(u64::MAX),
+            void_base: AtomicU64::new(u64::MAX),
+        }
+    }
+
+    pub(crate) fn recorded_offset(&self) -> Option<u64> {
+        let v = self.min_offset.load(Ordering::Relaxed);
+        (v < u64::MAX).then_some(v)
+    }
+}
+
 struct HttpRangeSource {
     len: u64,
     pos: u64,
     clock: u64,
     streaming: Arc<AtomicBool>,
+    cache_only: bool,
+    defer_tail: Option<Arc<DeferTailState>>,
     pages: Vec<CachePage>,
 }
 
@@ -283,8 +311,16 @@ impl HttpRangeSource {
             pos: 0,
             clock: 0,
             streaming,
+            cache_only: false,
+            defer_tail: None,
             pages: Vec::with_capacity(MAX_PAGES),
         }
+    }
+
+    fn new_cache_only(streaming: Arc<AtomicBool>) -> Self {
+        let mut s = Self::new(streaming);
+        s.cache_only = true;
+        s
     }
 
     fn fetch_at(&mut self, pos: u64) -> io::Result<usize> {
@@ -339,6 +375,9 @@ impl HttpRangeSource {
                 filled += cached_got;
                 continue;
             }
+            if self.cache_only {
+                break;
+            }
             let got = ffi::read_at(cur_off, &mut page.data[filled..want]);
             if got < 0 {
                 page.valid = 0;
@@ -376,6 +415,29 @@ impl Read for HttpRangeSource {
             self.pos += direct as u64;
             return Ok(direct);
         }
+        // During initial MKV/WebM open, defer far-EOF SeekHead jumps (e.g. multi-megabyte Cues
+        // at the end of a 95 GB UHD remux) so frame 0 plays immediately; the Worker prefetches
+        // the exact recorded offset asynchronously after startup for 1-shot Cues seeks.
+        if let Some(dt) = self.defer_tail.as_ref()
+            && dt.active.load(Ordering::Relaxed)
+            && self.pos >= dt.cutoff.load(Ordering::Relaxed)
+        {
+            if self.len.saturating_sub(self.pos) <= DEFER_TAIL_MAX_SPAN {
+                dt.min_offset.fetch_min(self.pos, Ordering::Relaxed);
+            }
+            const VOID_HDR: [u8; 2] = [0xEC, 0x80];
+            let base = dt.void_base.load(Ordering::Relaxed);
+            let rel = if base != u64::MAX && self.pos == base + 1 {
+                1usize
+            } else {
+                dt.void_base.store(self.pos, Ordering::Relaxed);
+                0usize
+            };
+            let n = avail.min(VOID_HDR.len() - rel);
+            out[..n].copy_from_slice(&VOID_HDR[rel..rel + n]);
+            self.pos += n as u64;
+            return Ok(n);
+        }
         let slot = match self.fetch_at(self.pos) {
             Ok(s) => s,
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(0),
@@ -404,6 +466,9 @@ impl Seek for HttpRangeSource {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "negative seek"));
         }
         self.pos = (next as u64).min(self.len);
+        controller::CACHE.with(|c| {
+            c.borrow_mut().last_seek_offset = self.pos as i64;
+        });
         Ok(self.pos)
     }
 }
@@ -509,8 +574,8 @@ impl StereoMix {
                     for (i, frame) in plane[..avail * 8].chunks_exact(8).enumerate() {
                         let l = f32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]);
                         let r = f32::from_le_bytes([frame[4], frame[5], frame[6], frame[7]]);
-                        dl[i] = if l.is_finite() { l.clamp(-1.0, 1.0) } else { 0.0 };
-                        dr[i] = if r.is_finite() { r.clamp(-1.0, 1.0) } else { 0.0 };
+                        dl[i] = ffi::soft_limit_f32(l);
+                        dr[i] = ffi::soft_limit_f32(r);
                     }
                 } else {
                     for (i, frame) in plane[..avail * ch * 4].chunks_exact(ch * 4).enumerate() {
@@ -523,8 +588,8 @@ impl StereoMix {
                                 r += s * gr;
                             }
                         }
-                        dl[i] = l.clamp(-1.0, 1.0);
-                        dr[i] = r.clamp(-1.0, 1.0);
+                        dl[i] = ffi::soft_limit_f32(l);
+                        dr[i] = ffi::soft_limit_f32(r);
                     }
                 }
                 avail
@@ -581,8 +646,8 @@ impl StereoMix {
                             l += s * gl;
                             r += s * gr;
                         }
-                        dl[i] = l.clamp(-1.0, 1.0);
-                        dr[i] = r.clamp(-1.0, 1.0);
+                        dl[i] = ffi::soft_limit_f32(l);
+                        dr[i] = ffi::soft_limit_f32(r);
                     }
                 }
                 avail
@@ -634,8 +699,8 @@ impl StereoMix {
                             l += s * gl;
                             r += s * gr;
                         }
-                        dl[i] = l.clamp(-1.0, 1.0);
-                        dr[i] = r.clamp(-1.0, 1.0);
+                        dl[i] = ffi::soft_limit_f32(l);
+                        dr[i] = ffi::soft_limit_f32(r);
                     }
                 }
                 avail
@@ -654,8 +719,8 @@ impl StereoMix {
                             r += s * gr;
                         }
                     }
-                    dst_l[i] = l.clamp(-1.0, 1.0);
-                    dst_r[i] = r.clamp(-1.0, 1.0);
+                    dst_l[i] = ffi::soft_limit_f32(l);
+                    dst_r[i] = ffi::soft_limit_f32(r);
                 }
                 n
             }
@@ -673,7 +738,7 @@ fn decode_f32le_clamped(src_bytes: &[u8], dst: &mut [f32]) {
     {
         for (d, b) in dst.iter_mut().zip(src_bytes.chunks_exact(4)) {
             let s = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
-            *d = if s.is_finite() { s.clamp(-1.0, 1.0) } else { 0.0 };
+            *d = ffi::soft_limit_f32(s);
         }
     }
 }
@@ -705,11 +770,28 @@ fn clamp_stereo_inplace(dst_l: &mut [f32], dst_r: &mut [f32]) {
     #[cfg(not(target_arch = "wasm32"))]
     {
         for x in dst_l {
-            *x = x.clamp(-1.0, 1.0);
+            *x = ffi::soft_limit_f32(*x);
         }
         for x in dst_r {
-            *x = x.clamp(-1.0, 1.0);
+            *x = ffi::soft_limit_f32(*x);
         }
+    }
+}
+
+/// Applies a smooth 4 ms raised-cosine fade-in at the head of stereo planar PCM to eliminate
+/// seek, discontinuity, and layout-switch splice clicks.
+pub(crate) fn apply_audio_fade_in(left: &mut [f32], right: &mut [f32], rate: u32) {
+    let frames = left.len().min(right.len());
+    if frames == 0 {
+        return;
+    }
+    let ramp_len = ((rate as usize) * 4 / 1000).clamp(64, 384).min(frames);
+    let denom = ramp_len as f32;
+    for i in 0..ramp_len {
+        let t = (i as f32) / denom;
+        let gain = 0.5 - 0.5 * (std::f32::consts::PI * t).cos();
+        left[i] *= gain;
+        right[i] *= gain;
     }
 }
 
@@ -3098,10 +3180,69 @@ pub(crate) enum VideoOutputMode {
     WebCodecs,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct SeekCue {
+    pub(crate) time_secs: f64,
+    pub(crate) cluster_off: u64,
+    pub(crate) rel_pos: u64,
+}
+
+#[cfg(feature = "lite")]
+pub(crate) fn extract_mkv_seek_cues(
+    mkv: &oxideav_mkv::demux::MkvDemuxer,
+    target_track_num: Option<u64>,
+) -> Vec<SeekCue> {
+    let Some(seg) = mkv.segments().first() else {
+        return Vec::new();
+    };
+    let data_off = seg.data_offset();
+    let ts_scale_ns = seg.timestamp_scale_ns().max(1);
+    let collect = |filter_track: Option<u64>| -> Vec<SeekCue> {
+        let mut out = Vec::new();
+        for cp in mkv.cue_points() {
+            let time_secs = (cp.time as f64) * (ts_scale_ns as f64) / 1_000_000_000.0;
+            if !time_secs.is_finite() || time_secs < 0.0 {
+                continue;
+            }
+            let tp = match filter_track {
+                Some(tn) => cp
+                    .track_positions
+                    .iter()
+                    .find(|p| p.track == tn && p.cluster_position.is_some()),
+                None => cp.track_positions.iter().find(|p| p.cluster_position.is_some()),
+            };
+            if let Some(p) = tp
+                && let Some(cpos) = p.cluster_position
+            {
+                out.push(SeekCue {
+                    time_secs,
+                    cluster_off: data_off.saturating_add(cpos),
+                    rel_pos: p.relative_position.unwrap_or(0),
+                });
+            }
+        }
+        out
+    };
+    let mut cues = collect(target_track_num);
+    if cues.is_empty() && target_track_num.is_some() {
+        cues = collect(None);
+    }
+    cues.sort_unstable_by(|a, b| {
+        a.time_secs
+            .total_cmp(&b.time_secs)
+            .then_with(|| a.cluster_off.cmp(&b.cluster_off))
+    });
+    cues.dedup_by(|b, a| (a.time_secs - b.time_secs).abs() < 1e-6 && a.cluster_off == b.cluster_off);
+    cues
+}
+
 struct WebSession {
     container: String,
     streaming_io: Arc<AtomicBool>,
-    demuxer: Box<dyn Demuxer>,
+    demuxer: Box<decode_order::DecodeOrderDemuxer>,
+    standby_demuxer: Option<Box<decode_order::DecodeOrderDemuxer>>,
+    seek_cues: Vec<SeekCue>,
+    deferred_tail_offset: Option<u64>,
     streams: Vec<StreamInfo>,
     mse_cfg: Option<MseVideoConfig>,
     peek_packets: VecDeque<Packet>,
@@ -3120,6 +3261,10 @@ struct WebSession {
     video_dec: Option<Box<dyn Decoder>>,
     audio_dec: Option<Box<dyn Decoder>>,
     sub_dec: Option<Box<dyn Decoder>>,
+    dec_video_idx: Option<u32>,
+    dec_audio_idx: Option<u32>,
+    dec_sub_idx: Option<u32>,
+    dec_video_mode: VideoOutputMode,
     audio_mix: Option<(ChannelLayout, StereoMix)>,
     audio_next_pts: Option<f64>,
     audio_left: Vec<f32>,
@@ -3127,6 +3272,7 @@ struct WebSession {
     audio_accum_pts: Option<f64>,
     audio_accum_rate: u32,
     audio_first_flushed: bool,
+    audio_needs_fade_in: bool,
     video_next_pts: f64,
     video_seeded: bool,
     drop_until_keyframe: bool,
@@ -3299,21 +3445,36 @@ impl WebSession {
         Vec::with_capacity(cap)
     }
 
+    fn active_stream_indices(&self) -> Vec<u32> {
+        let mut active = Vec::with_capacity(3);
+        if let Some(v) = self.video_idx {
+            active.push(v);
+        }
+        if let Some(a) = self.audio_idx {
+            active.push(a);
+        }
+        if let Some(s) = self.sub_idx {
+            active.push(s);
+        }
+        active
+    }
+
     fn recycle_buf(&mut self, mut buf: Vec<u8>) {
-        if buf.capacity() >= 16 * 1024 && self.frame_pool.len() < 6 {
+        let cap = buf.capacity();
+        // In MSE mode, drop multi-MiB fMP4 segment buffers instead of hoarding them in frame_pool
+        // where only small (~32 KiB) audio buffers draw from the pool.
+        let max_cap = if self.video_mode == VideoOutputMode::Mse {
+            512 * 1024
+        } else {
+            usize::MAX
+        };
+        if cap >= 16 * 1024 && cap <= max_cap && self.frame_pool.len() < 6 {
             buf.clear();
             self.frame_pool.push(buf);
         }
     }
 
-    fn rebuild_decoders(&mut self) {
-        self.video_dec = None;
-        self.audio_dec = None;
-        self.sub_dec = None;
-        self.video_meta = None;
-        self.audio_meta = None;
-        self.sub_meta = None;
-        self.audio_mix = None;
+    fn reset_stream_playback_state(&mut self) {
         self.audio_next_pts = None;
         self.audio_left.clear();
         self.audio_right.clear();
@@ -3330,7 +3491,16 @@ impl WebSession {
         self.hidden_wc_gops.clear();
         self.hidden_gop_bytes = 0;
         self.mse_gop.clear();
+        self.mse_seq = 0;
+        self.mse_min_dts = 0;
         self.mse_started = false;
+    }
+
+    fn rebuild_video_decoder(&mut self) {
+        self.video_dec = None;
+        self.video_meta = None;
+        self.dec_video_idx = self.video_idx;
+        self.dec_video_mode = self.video_mode;
         if let Some(vi) = self.video_idx
             && let Some(s) = self.stream_info(vi).cloned()
         {
@@ -3371,6 +3541,13 @@ impl WebSession {
                 self.video_dec = open_decoder(&s.params);
             }
         }
+    }
+
+    fn rebuild_audio_decoder(&mut self) {
+        self.audio_dec = None;
+        self.audio_meta = None;
+        self.audio_mix = None;
+        self.dec_audio_idx = self.audio_idx;
         if let Some(ai) = self.audio_idx
             && let Some(s) = self.stream_info(ai).cloned()
         {
@@ -3382,6 +3559,75 @@ impl WebSession {
                 is_mlp_family,
             });
         }
+    }
+
+    fn rebuild_decoders(&mut self) {
+        self.reset_stream_playback_state();
+        self.rebuild_video_decoder();
+        self.rebuild_audio_decoder();
+        self.rebuild_sub_decoder();
+    }
+
+    /// Resets existing decoders in place via `Decoder::reset()` on same-stream seeks to avoid
+    /// tearing down and reallocating codec tables on every seek, falling back to full rebuild
+    /// only when stream indices/mode changed, a decoder is absent, or `reset()` fails.
+    fn reset_decoders_for_seek(&mut self) {
+        self.reset_stream_playback_state();
+
+        let video_reuse = self.dec_video_idx == self.video_idx
+            && self.dec_video_mode == self.video_mode
+            && (self.video_idx.is_none()
+                || (self.video_meta.is_some()
+                    && (self.video_mode != VideoOutputMode::Software || self.video_dec.is_some())));
+        if video_reuse {
+            if let Some(dec) = self.video_dec.as_mut()
+                && dec.reset().is_err()
+            {
+                self.rebuild_video_decoder();
+            }
+        } else {
+            self.rebuild_video_decoder();
+        }
+
+        let audio_reuse = self.dec_audio_idx == self.audio_idx
+            && (self.audio_idx.is_none() || (self.audio_meta.is_some() && self.audio_dec.is_some()));
+        if audio_reuse {
+            if let Some(dec) = self.audio_dec.as_mut()
+                && dec.reset().is_err()
+            {
+                self.rebuild_audio_decoder();
+            }
+        } else {
+            self.rebuild_audio_decoder();
+        }
+
+        let sub_is_raw_ass = self
+            .sub_meta
+            .as_ref()
+            .is_some_and(|(_, cid)| matches!(cid.as_str(), "ass" | "ssa"));
+        let sub_can_reset = !self
+            .sub_meta
+            .as_ref()
+            .is_some_and(|(_, cid)| matches!(cid.as_str(), "sami" | "vplayer"));
+        let sub_reuse = self.dec_sub_idx == self.sub_idx
+            && sub_can_reset
+            && (self.sub_idx.is_none()
+                || (self.sub_meta.is_some() && (self.sub_dec.is_some() || sub_is_raw_ass)));
+        if sub_reuse {
+            if let Some(dec) = self.sub_dec.as_mut()
+                && dec.reset().is_err()
+            {
+                self.rebuild_sub_decoder();
+            }
+        } else {
+            self.rebuild_sub_decoder();
+        }
+    }
+
+    fn rebuild_sub_decoder(&mut self) {
+        self.sub_dec = None;
+        self.sub_meta = None;
+        self.dec_sub_idx = self.sub_idx;
         if let Some(si) = self.sub_idx
             && let Some(s) = self.stream_info(si).cloned()
         {
@@ -3403,6 +3649,91 @@ impl WebSession {
             }
             self.sub_dec = open_decoder(&params);
             self.sub_meta = Some((s.time_base, s.params.codec_id.as_str().to_string()));
+        }
+    }
+
+    /// Scans cached RAM blocks (zero HTTP I/O) for subtitle packets in `[from_secs..to_secs]`
+    /// so enabling/switching subtitles mid-playback shows the current dialogue immediately
+    /// without interrupting video/audio decoding or MSE buffering.
+    fn backfill_subtitles_from_cache(&mut self, from_secs: f64, to_secs: f64) -> usize {
+        let Some(si) = self.sub_idx else { return 0 };
+        #[cfg(not(feature = "lite"))]
+        {
+            let _ = (si, from_secs, to_secs);
+            return 0;
+        }
+        #[cfg(feature = "lite")]
+        {
+            if !matches!(self.container.as_str(), "matroska" | "webm") {
+                return 0;
+            }
+            let (prev_read_off, prev_seek_off, prev_posted) =
+                controller::CACHE.with(|c| {
+                    let cache = c.borrow();
+                    (
+                        cache.last_read_offset,
+                        cache.last_seek_offset,
+                        cache.last_posted_block,
+                    )
+                });
+            let prev_streaming = self.streaming_io.swap(false, Ordering::Relaxed);
+            let src = HttpRangeSource::new_cache_only(Arc::clone(&self.streaming_io));
+            #[cfg(feature = "full")]
+            let codecs = &FULL_REGISTRY.codecs;
+            #[cfg(not(feature = "full"))]
+            let codecs = &CORE_REGISTRY.codecs;
+            let mut added = 0usize;
+            if let Ok(mut mkv) = oxideav_mkv::demux::open_typed(Box::new(src), codecs) {
+                mkv.set_seek_precision(oxideav_mkv::demux::SeekPrecision::Index);
+                let seek_stream = self.seek_idx.unwrap_or(si);
+                let seek_tb = self
+                    .stream_info(seek_stream)
+                    .map(|s| s.time_base)
+                    .filter(|tb| tb.is_valid())
+                    .unwrap_or_else(|| TimeBase::new(1, 1000));
+                let sub_tb = self
+                    .stream_info(si)
+                    .map(|s| s.time_base)
+                    .filter(|tb| tb.is_valid())
+                    .unwrap_or_else(|| TimeBase::new(1, 1000));
+                mkv.set_active_streams(&[si]);
+                let _ = mkv.seek_to(seek_stream, seek_tb.ticks_of(from_secs.max(0.0)));
+                let before_len = self.out_queue.len();
+                let mut seen = 0usize;
+                while seen < 256 {
+                    let Ok(pkt) = mkv.next_packet() else { break };
+                    seen += 1;
+                    if pkt.stream_index != si {
+                        continue;
+                    }
+                    let pts_secs = pkt
+                        .pts
+                        .or(pkt.dts)
+                        .map(|t| sub_tb.seconds_of(t))
+                        .unwrap_or(from_secs);
+                    if pts_secs > to_secs {
+                        break;
+                    }
+                    self.handle_sub_packet(pkt);
+                }
+                added = self.out_queue.len().saturating_sub(before_len);
+                // Move newly backfilled subtitles to the front so the worker can pop them immediately
+                // without waiting for video/audio items ahead of them.
+                if added > 0 && before_len > 0 {
+                    let mut backfilled = self.out_queue.split_off(before_len);
+                    while let Some(item) = backfilled.pop_back() {
+                        self.out_queue.push_front(item);
+                    }
+                }
+            }
+            self.streaming_io.store(prev_streaming, Ordering::Relaxed);
+            controller::CACHE.with(|c| {
+                let mut cache = c.borrow_mut();
+                cache.last_read_offset = prev_read_off;
+                cache.last_seek_offset = prev_seek_off;
+                cache.last_posted_block = prev_posted;
+            });
+            added
         }
     }
 
@@ -3461,8 +3792,10 @@ impl WebSession {
         {
             self.hidden_gops.pop_front();
         }
-        let mut gop: Vec<Packet> = self.hidden_gops.iter().flatten().cloned().collect();
-        if gop.is_empty() {
+        let hidden = std::mem::take(&mut self.hidden_gops);
+        self.hidden_gop_bytes = 0;
+        let has_packets = hidden.iter().any(|g| !g.is_empty());
+        if !has_packets {
             if self.video_mode == VideoOutputMode::Software {
                 self.drop_until_keyframe = true;
                 self.video_seeded = false;
@@ -3476,7 +3809,7 @@ impl WebSession {
             self.drop_until_keyframe = false;
             self.video_seeded = false;
             self.replaying_hidden_gop = true;
-            for pkt in gop.drain(..) {
+            for pkt in hidden.into_iter().flatten() {
                 self.handle_video_packet(pkt);
             }
             self.replaying_hidden_gop = false;
@@ -3580,12 +3913,16 @@ impl WebSession {
         if frames > 0
             && let Some(pts) = self.audio_accum_pts.take()
         {
+            let rate = self.audio_accum_rate;
+            if self.audio_needs_fade_in {
+                apply_audio_fade_in(&mut self.audio_left, &mut self.audio_right, rate);
+                self.audio_needs_fade_in = false;
+            }
             let byte_len = frames * 2 * 4;
             let mut out = self.take_pooled_buf(byte_len);
             ffi::pack_audio_f32(&mut out, &self.audio_left, &self.audio_right);
             self.audio_left.clear();
             self.audio_right.clear();
-            let rate = self.audio_accum_rate;
             self.out_queue.push_back(OutItem::AudioPlanarF32 {
                 data: out,
                 pts,
@@ -3758,7 +4095,16 @@ impl WebSession {
                     data_4byte,
                 });
             }
-            let (min_emit, lookahead) = if self.mse_seq == 0 { (8usize, 8usize) } else { (16usize, 8usize) };
+            let sps_reorder = self
+                .video_idx
+                .map_or(0, |vi| self.demuxer.reorder_depth(vi))
+                .min(8);
+            let la_fast = sps_reorder.max(4);
+            let (min_emit, lookahead) = match self.mse_seq {
+                0 => (4usize, la_fast),
+                1..=3 => (5usize, la_fast),
+                _ => (16usize, 8usize.max(la_fast)),
+            };
             let n = self.mse_gop.len();
             if n >= min_emit + lookahead {
                 let max_k = n - lookahead;
@@ -3999,10 +4345,14 @@ impl WebSession {
             .or_else(|| pkt_pts.take())
             .filter(|_| tb.is_valid())
             .map(|t| tb.seconds_of(t).max(0.0));
+        let mut pts_discontinuity = false;
         let pts_secs = match (self.audio_next_pts, pkt_secs) {
             (None, Some(s)) => s,
             (None, None) => self.seek_target.unwrap_or(0.0),
-            (Some(next), Some(s)) if (s - next).abs() > 0.040 && (s - next).abs() < 30.0 => s,
+            (Some(next), Some(s)) if (s - next).abs() > 0.040 && (s - next).abs() < 30.0 => {
+                pts_discontinuity = true;
+                s
+            }
             (Some(next), _) => next,
         };
         self.audio_next_pts = Some(pts_secs + (frames as f64) / f64::from(rate));
@@ -4020,8 +4370,17 @@ impl WebSession {
             .filter(|l| usize::from(l.channel_count()) == channels)
             .unwrap_or_else(|| ChannelLayout::from_count(channels as u16));
 
-        if !self.audio_left.is_empty() && self.audio_accum_rate != rate {
+        let layout_changed = self
+            .audio_mix
+            .as_ref()
+            .is_some_and(|(prev, _)| *prev != chan_layout);
+        if !self.audio_left.is_empty()
+            && (self.audio_accum_rate != rate || pts_discontinuity || layout_changed)
+        {
             self.flush_audio_accum();
+        }
+        if pts_discontinuity || layout_changed {
+            self.audio_needs_fade_in = true;
         }
         if self.audio_accum_pts.is_none() {
             self.audio_accum_pts = Some(pts_secs);
@@ -4033,7 +4392,7 @@ impl WebSession {
         let Some((_, mixer)) = self.audio_mix.as_ref() else { return };
         mixer.append_frame_planar(af, format, &mut self.audio_left, &mut self.audio_right);
 
-        let flush_thresh = if self.audio_first_flushed { 4096 } else { 1024 };
+        let flush_thresh = if self.audio_first_flushed { 2048 } else { 1536 };
         if self.audio_left.len() >= flush_thresh {
             self.audio_first_flushed = true;
             self.flush_audio_accum();
@@ -4518,6 +4877,71 @@ mod tests {
         assert_eq!(emitted_rpu.profile, 8);
         assert!(emitted_rpu.header.disable_residual_flag);
         assert!(!emitted_rpu.header.el_spatial_resampling_filter_flag);
+    }
+
+    #[test]
+    fn audio_soft_knee_limiter_nonfinite_guard_and_fade_in() {
+        // Identity below and at 0.95 knee.
+        for x in [-0.95f32, -0.5, 0.0, 0.25, 0.95] {
+            assert_eq!(ffi::soft_limit_f32(x), x);
+        }
+        // C1 continuity across the knee (slope == 1.0 at 0.95+).
+        let eps = 1e-4f32;
+        let y_knee = ffi::soft_limit_f32(0.95);
+        let y_plus = ffi::soft_limit_f32(0.95 + eps);
+        let slope = (y_plus - y_knee) / eps;
+        assert!((slope - 1.0).abs() < 0.01, "expected C1 slope ~1.0 at knee, got {slope}");
+        // Smooth compression above knee, strictly bounded in [-1.0, 1.0] and odd-symmetric.
+        let y1 = ffi::soft_limit_f32(1.0);
+        assert!((y1 - 0.975).abs() < 1e-6, "expected 0.975 at 1.0, got {y1}");
+        assert_eq!(ffi::soft_limit_f32(-1.0), -y1);
+        let y_hot = ffi::soft_limit_f32(4.0);
+        assert!(y_hot > 0.99 && y_hot < 1.0, "expected (0.99, 1.0), got {y_hot}");
+        assert!(ffi::soft_limit_f32(f32::MAX) <= 1.0);
+        // NaN and ±Inf map to 0.0 (never full-scale ±1.0 click spikes).
+        assert_eq!(ffi::soft_limit_f32(f32::NAN), 0.0);
+        assert_eq!(ffi::soft_limit_f32(f32::INFINITY), 0.0);
+        assert_eq!(ffi::soft_limit_f32(f32::NEG_INFINITY), 0.0);
+
+        // StereoMix planar F32P path applies soft-knee + NaN/±Inf -> 0.0.
+        let mixer = StereoMix::new(ChannelLayout::from_count(2));
+        let l_samples = [0.5f32, 1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -2.0];
+        let r_samples = [-0.5f32, -1.0, f32::INFINITY, f32::NAN, 3.0, 0.95];
+        let mut p0 = Vec::with_capacity(l_samples.len() * 4);
+        let mut p1 = Vec::with_capacity(r_samples.len() * 4);
+        for s in l_samples {
+            p0.extend_from_slice(&s.to_le_bytes());
+        }
+        for s in r_samples {
+            p1.extend_from_slice(&s.to_le_bytes());
+        }
+        let af = oxideav_core::AudioFrame {
+            data: vec![p0, p1],
+            samples: l_samples.len() as u32,
+            pts: Some(0),
+        };
+        let mut out_l = Vec::new();
+        let mut out_r = Vec::new();
+        assert_eq!(mixer.append_frame_planar(&af, SampleFormat::F32P, &mut out_l, &mut out_r), 6);
+        assert_eq!(out_l[0], 0.5);
+        assert!((out_l[1] - 0.975).abs() < 1e-6);
+        assert_eq!(out_l[2], 0.0);
+        assert_eq!(out_l[3], 0.0);
+        assert_eq!(out_l[4], 0.0);
+        assert!(out_l[5] < -0.99 && out_l[5] > -1.0);
+        assert_eq!(out_r[2], 0.0);
+        assert_eq!(out_r[3], 0.0);
+        assert_eq!(out_r[5], 0.95);
+
+        // Post-seek 4 ms fade-in @ 48 kHz (192 samples): |y[0]| < 0.02, monotonic ramp to 1.0.
+        let mut fade_l = vec![0.8f32; 512];
+        let mut fade_r = vec![-0.8f32; 512];
+        apply_audio_fade_in(&mut fade_l, &mut fade_r, 48_000);
+        assert!(fade_l[0].abs() < 0.02, "first faded sample must start near zero: {}", fade_l[0]);
+        assert!(fade_r[0].abs() < 0.02);
+        assert!(fade_l[96] > 0.35 && fade_l[96] < 0.45, "midpoint around half gain: {}", fade_l[96]);
+        assert_eq!(fade_l[192], 0.8, "samples after 4 ms ramp are untouched");
+        assert_eq!(fade_r[192], -0.8);
     }
 }
 

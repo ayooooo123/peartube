@@ -35,6 +35,7 @@ import com.peartube.app.IdentityInfo
 import com.peartube.app.LibraryCatalog
 import com.peartube.app.LibraryKind
 import com.peartube.app.LibraryTile
+import com.peartube.app.LocalStreamProxy
 import com.peartube.app.LoopbackApi
 import com.peartube.app.MusicMeta
 import com.peartube.app.PairEvent
@@ -2631,6 +2632,7 @@ class TvModel(
     private var lastPrewarmedKey: String? = null
     private val watchedDiscoverUrls = LinkedHashSet<String>()
     private var musicHandle: Long = 0L
+    private var musicOpenJob: Job? = null
     private var musicPollJob: Job? = null
     @Volatile private var sessionVaultKey: String? = null
     @Volatile private var sessionVaultPassphrase: String? = null
@@ -6167,13 +6169,28 @@ class TvModel(
         _navState.value = TvStateLogic.dismissOverlay(_navState.value)
         stopMusicInternal(reportCastIdle = false)
         val meta = TvMusicCastLogic.parseCastTrackMetadata(cmd, matchedEntry)
-        val opened = runCatching { NativePlayer.openWithOptions(url, null, "auto", "off", false) }.getOrDefault(0L)
-        if (opened == 0L) {
-            syncStreamingFlag()
-            val errMsg = "Could not play ${meta.title}"
-            _errorBanner.value = errMsg
-            _musicState.value = TvMusicPlayerState(error = errMsg)
-            scope.launch {
+        musicOpenJob = scope.launch {
+            val job = coroutineContext[Job]
+            val opened = withContext(Dispatchers.IO + NonCancellable) {
+                runCatching {
+                    val resolvedUrl = LocalStreamProxy.resolvePlayerUrl(url)
+                    NativePlayer.openWithOptions(resolvedUrl, null, "auto", "off", false)
+                }.getOrDefault(0L)
+            }
+            if (musicOpenJob !== job) {
+                if (opened != 0L) {
+                    withContext(Dispatchers.IO + NonCancellable) {
+                        runCatching { NativePlayer.close(opened) }
+                    }
+                }
+                return@launch
+            }
+            musicOpenJob = null
+            if (opened == 0L) {
+                syncStreamingFlag()
+                val errMsg = "Could not play ${meta.title}"
+                _errorBanner.value = errMsg
+                _musicState.value = TvMusicPlayerState(error = errMsg)
                 runCatching {
                     worker.reportState(
                         JSONObject()
@@ -6183,80 +6200,78 @@ class TvModel(
                             .put("error", errMsg),
                     )
                 }
+                return@launch
             }
-            return
-        }
-        val startPos = cmd.startPositionMs.coerceAtLeast(0L)
-        musicHandle = opened
-        syncStreamingFlag()
-        val initialState = TvMusicPlayerState(
-            albumTitle = meta.album,
-            artist = meta.artist,
-            trackTitle = meta.title,
-            queue = emptyList(),
-            index = 0,
-            playing = true,
-            buffering = true,
-            positionMs = startPos,
-            durationMs = initialDurationMs.coerceAtLeast(0L),
-            error = null,
-            isCast = true,
-            castMode = cmd.mode ?: "http",
-            castCommandSeq = cmd.seq,
-            artUrl = meta.artUrl,
-            seed = meta.seed,
-            monogram = meta.monogram,
-            expanded = false,
-        )
-        _musicState.value = initialState
-        _notice.value = "Playing on TV · ${meta.title}"
-        scope.launch {
+            val startPos = cmd.startPositionMs.coerceAtLeast(0L)
+            musicHandle = opened
+            syncStreamingFlag()
+            val initialState = TvMusicPlayerState(
+                albumTitle = meta.album,
+                artist = meta.artist,
+                trackTitle = meta.title,
+                queue = emptyList(),
+                index = 0,
+                playing = true,
+                buffering = true,
+                positionMs = startPos,
+                durationMs = initialDurationMs.coerceAtLeast(0L),
+                error = null,
+                isCast = true,
+                castMode = cmd.mode ?: "http",
+                castCommandSeq = cmd.seq,
+                artUrl = meta.artUrl,
+                seed = meta.seed,
+                monogram = meta.monogram,
+                expanded = false,
+            )
+            _musicState.value = initialState
+            _notice.value = "Playing on TV · ${meta.title}"
             runCatching { worker.setPlayerActive(true) }
             runCatching { worker.reportState(TvMusicCastLogic.buildCastMusicReportJson(initialState)) }
-        }
-        var pendingSeek: Long? = startPos.takeIf { it > 0L }
-        var ticks = 0
-        musicPollJob = scope.launch {
-            while (musicHandle == opened) {
-                val snap = runCatching { PlayerState.parse(NativePlayer.state(opened)) }.getOrNull()
-                if (snap != null) {
-                    val seekTarget = pendingSeek
-                    if (seekTarget != null && snap.durationMs != null && snap.durationMs > 0L) {
-                        pendingSeek = null
-                        runCatching { NativePlayer.seek(opened, seekTarget.coerceAtMost(snap.durationMs)) }
-                    }
-                    val audioCodec = snap.tracks.firstOrNull { it.kind.equals("audio", ignoreCase = true) }?.codec
-                    val updated = _musicState.value.copy(
-                        playing = snap.playing,
-                        buffering = snap.buffering,
-                        positionMs = snap.positionMs,
-                        durationMs = snap.durationMs ?: _musicState.value.durationMs,
-                        error = snap.error,
-                        audioCodec = audioCodec ?: _musicState.value.audioCodec,
-                        audioOutput = snap.audioOutput ?: _musicState.value.audioOutput,
-                    )
-                    if (snap.ended) {
-                        _musicState.value = updated.copy(playing = false, buffering = false)
-                        runCatching {
-                            worker.reportState(TvMusicCastLogic.buildCastMusicReportJson(updated, ended = true))
+            var pendingSeek: Long? = startPos.takeIf { it > 0L }
+            var ticks = 0
+            musicPollJob = scope.launch {
+                while (musicHandle == opened) {
+                    val snap = runCatching { PlayerState.parse(NativePlayer.state(opened)) }.getOrNull()
+                    if (snap != null) {
+                        val seekTarget = pendingSeek
+                        if (seekTarget != null && snap.durationMs != null && snap.durationMs > 0L) {
+                            pendingSeek = null
+                            runCatching { NativePlayer.seek(opened, seekTarget.coerceAtMost(snap.durationMs)) }
                         }
-                        stopMusic(reportCastIdle = false)
-                        break
-                    }
-                    val prev = _musicState.value
-                    _musicState.value = updated
-                    val stateChanged = prev.playing != updated.playing ||
-                        prev.buffering != updated.buffering ||
-                        prev.durationMs != updated.durationMs ||
-                        prev.error != updated.error
-                    if (stateChanged || ticks % 3 == 0) {
-                        runCatching {
-                            worker.reportState(TvMusicCastLogic.buildCastMusicReportJson(updated))
+                        val audioCodec = snap.tracks.firstOrNull { it.kind.equals("audio", ignoreCase = true) }?.codec
+                        val updated = _musicState.value.copy(
+                            playing = snap.playing,
+                            buffering = snap.buffering,
+                            positionMs = snap.positionMs,
+                            durationMs = snap.durationMs ?: _musicState.value.durationMs,
+                            error = snap.error,
+                            audioCodec = audioCodec ?: _musicState.value.audioCodec,
+                            audioOutput = snap.audioOutput ?: _musicState.value.audioOutput,
+                        )
+                        if (snap.ended) {
+                            _musicState.value = updated.copy(playing = false, buffering = false)
+                            runCatching {
+                                worker.reportState(TvMusicCastLogic.buildCastMusicReportJson(updated, ended = true))
+                            }
+                            stopMusic(reportCastIdle = false)
+                            break
+                        }
+                        val prev = _musicState.value
+                        _musicState.value = updated
+                        val stateChanged = prev.playing != updated.playing ||
+                            prev.buffering != updated.buffering ||
+                            prev.durationMs != updated.durationMs ||
+                            prev.error != updated.error
+                        if (stateChanged || ticks % 3 == 0) {
+                            runCatching {
+                                worker.reportState(TvMusicCastLogic.buildCastMusicReportJson(updated))
+                            }
                         }
                     }
+                    ticks++
+                    delay(400L)
                 }
-                ticks++
-                delay(400L)
             }
         }
     }
@@ -6278,74 +6293,89 @@ class TvModel(
         val wasCast = _musicState.value.isCastActive
         stopMusicInternal(reportCastIdle = wasCast)
         val ipcBridge = if (useIpc) bridge else null
-        val opened = runCatching {
-            if (ipcBridge != null) {
-                NativePlayer.openWithSource(
-                    row.entry.size.takeIf { it > 0L } ?: -1L,
-                    null,
-                    null,
-                    "auto",
-                    "off",
-                    false,
-                    IpcByteSource(ipcBridge, row.entry.key),
-                )
-            } else {
-                NativePlayer.openWithOptions(url, null, "auto", "off", false)
-            }
-        }.getOrDefault(0L)
-        if (opened == 0L) {
-            syncStreamingFlag()
-            _musicState.value = TvMusicPlayerState(error = "Could not play ${row.name}")
-            return
-        }
-        musicHandle = opened
-        syncStreamingFlag()
-        _musicState.value = TvMusicPlayerState(
-            albumTitle = albumTitle,
-            artist = row.artist.ifBlank { artist },
-            trackTitle = row.name,
-            queue = queue,
-            index = index,
-            playing = true,
-            buffering = true,
-            seed = seed,
-            monogram = monogram,
-            expanded = expanded,
-        )
-        scope.launch { runCatching { worker.setPlayerActive(true) } }
-        musicPollJob = scope.launch {
-            while (musicHandle == opened) {
-                val snap = runCatching { PlayerState.parse(NativePlayer.state(opened)) }.getOrNull()
-                if (snap != null) {
-                    if (snap.ended) {
-                        val nextIdx = index + 1
-                        if (nextIdx < queue.size) {
-                            openMusicTrackAt(
-                                albumTitle = albumTitle,
-                                artist = artist,
-                                queue = queue,
-                                index = nextIdx,
-                                seed = seed,
-                                monogram = monogram,
-                                expanded = _musicState.value.expanded,
-                            )
-                        } else {
-                            stopMusic()
-                        }
-                        break
+        musicOpenJob = scope.launch {
+            val job = coroutineContext[Job]
+            val opened = withContext(Dispatchers.IO + NonCancellable) {
+                runCatching {
+                    if (ipcBridge != null) {
+                        NativePlayer.openWithSource(
+                            row.entry.size.takeIf { it > 0L } ?: -1L,
+                            null,
+                            null,
+                            "auto",
+                            "off",
+                            false,
+                            IpcByteSource(ipcBridge, row.entry.key),
+                        )
+                    } else {
+                        val resolvedUrl = LocalStreamProxy.resolvePlayerUrl(url)
+                        NativePlayer.openWithOptions(resolvedUrl, null, "auto", "off", false)
                     }
-                    val audioCodec = snap.tracks.firstOrNull { it.kind.equals("audio", ignoreCase = true) }?.codec
-                    _musicState.value = _musicState.value.copy(
-                        playing = snap.playing,
-                        buffering = snap.buffering,
-                        positionMs = snap.positionMs,
-                        durationMs = snap.durationMs ?: _musicState.value.durationMs,
-                        error = snap.error,
-                        audioCodec = audioCodec ?: _musicState.value.audioCodec,
-                        audioOutput = snap.audioOutput ?: _musicState.value.audioOutput,
-                    )
+                }.getOrDefault(0L)
+            }
+            if (musicOpenJob !== job) {
+                if (opened != 0L) {
+                    withContext(Dispatchers.IO + NonCancellable) {
+                        runCatching { NativePlayer.close(opened) }
+                    }
                 }
-                delay(400L)
+                return@launch
+            }
+            musicOpenJob = null
+            if (opened == 0L) {
+                syncStreamingFlag()
+                _musicState.value = TvMusicPlayerState(error = "Could not play ${row.name}")
+                return@launch
+            }
+            musicHandle = opened
+            syncStreamingFlag()
+            _musicState.value = TvMusicPlayerState(
+                albumTitle = albumTitle,
+                artist = row.artist.ifBlank { artist },
+                trackTitle = row.name,
+                queue = queue,
+                index = index,
+                playing = true,
+                buffering = true,
+                seed = seed,
+                monogram = monogram,
+                expanded = expanded,
+            )
+            runCatching { worker.setPlayerActive(true) }
+            musicPollJob = scope.launch {
+                while (musicHandle == opened) {
+                    val snap = runCatching { PlayerState.parse(NativePlayer.state(opened)) }.getOrNull()
+                    if (snap != null) {
+                        if (snap.ended) {
+                            val nextIdx = index + 1
+                            if (nextIdx < queue.size) {
+                                openMusicTrackAt(
+                                    albumTitle = albumTitle,
+                                    artist = artist,
+                                    queue = queue,
+                                    index = nextIdx,
+                                    seed = seed,
+                                    monogram = monogram,
+                                    expanded = _musicState.value.expanded,
+                                )
+                            } else {
+                                stopMusic()
+                            }
+                            break
+                        }
+                        val audioCodec = snap.tracks.firstOrNull { it.kind.equals("audio", ignoreCase = true) }?.codec
+                        _musicState.value = _musicState.value.copy(
+                            playing = snap.playing,
+                            buffering = snap.buffering,
+                            positionMs = snap.positionMs,
+                            durationMs = snap.durationMs ?: _musicState.value.durationMs,
+                            error = snap.error,
+                            audioCodec = audioCodec ?: _musicState.value.audioCodec,
+                            audioOutput = snap.audioOutput ?: _musicState.value.audioOutput,
+                        )
+                    }
+                    delay(400L)
+                }
             }
         }
     }
@@ -6768,6 +6798,8 @@ class TvModel(
     }
 
     private fun stopMusicInternal(reportCastIdle: Boolean = false) {
+        musicOpenJob?.cancel()
+        musicOpenJob = null
         musicPollJob?.cancel()
         musicPollJob = null
         val h = musicHandle

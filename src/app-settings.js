@@ -129,16 +129,15 @@ export function normalizeAppSettings(raw = {}, { requireChannel = false, previou
   }
 }
 
-// The node folder under `trackers/` decides which identity.json a node opens: a fixed channel, a device linked by
-// recovery phrase/seed, or the platform's default folder (its name differs per app for historical reasons).
+// Every app install uses one fixed node directory (`join(trackersDir, defaultFolder)`),
+// regardless of `tracker`, `mnemonic`, or `masterSeed`.
 export function nodeOptions(settings, { trackersDir, defaultFolder }) {
   const masterSeed =
     typeof settings.masterSeed === 'string' && HEX64.test(settings.masterSeed.trim().toLowerCase())
       ? settings.masterSeed.trim().toLowerCase()
       : null
-  const folder = settings.tracker || (settings.mnemonic || masterSeed ? 'linked' : defaultFolder)
   return {
-    storage: join(trackersDir, folder),
+    storage: join(trackersDir, defaultFolder),
     tracker: settings.tracker || null,
     mnemonic: settings.mnemonic || null,
     masterSeed,

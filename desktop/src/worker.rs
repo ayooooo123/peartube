@@ -1154,14 +1154,12 @@ impl Worker {
     }
 
     pub async fn start_founding(&self, settings: &Settings) -> Result<Status, String> {
-        let default_folder = resolve_default_folder(settings, None, has_linked_account_storage());
         let mut settings_json = serde_json::to_value(settings).map_err(|e| e.to_string())?;
         if let Some(obj) = settings_json.as_object_mut() {
             obj.insert("found".to_string(), json!(true));
         }
         let params = json!({
-            "trackersDir": STORE_DIR.join("trackers").to_string_lossy(),
-            "defaultFolder": default_folder,
+            "storageDir": node_storage_dir().to_string_lossy(),
             "settings": settings_json,
             "useReceiverKey": false,
         });
@@ -1179,10 +1177,8 @@ impl Worker {
         vault_key: Option<&str>,
         use_receiver_key: bool,
     ) -> Result<Status, String> {
-        let default_folder = resolve_default_folder(settings, master_seed, has_linked_account_storage());
         let mut params = json!({
-            "trackersDir": STORE_DIR.join("trackers").to_string_lossy(),
-            "defaultFolder": default_folder,
+            "storageDir": node_storage_dir().to_string_lossy(),
             "settings": settings,
             "useReceiverKey": use_receiver_key,
         });
@@ -1660,29 +1656,15 @@ fn app_dir_name() -> &'static str {
     APP_DIR_NAME.get().copied().unwrap_or("PearTube")
 }
 
-/// Chooses the `defaultFolder` passed to `worklet/worker.js` `start`.
-/// When a device linked via recovery phrase (leaving `settings.tracker` empty on disk)
-/// restarts with `trackers/linked/` present, return `"linked"` so `nodeOptions`
-/// reopens the linked identity instead of falling back to `"default"`.
-pub fn resolve_default_folder(
-    settings: &Settings,
-    master_seed: Option<&str>,
-    has_linked_storage: bool,
-) -> &'static str {
-    let has_tracker = !settings.tracker.trim().is_empty();
-    let has_mnemonic = !settings.mnemonic.trim().is_empty();
-    let has_seed = master_seed.is_some_and(|s| !s.trim().is_empty());
-    if !has_tracker && !has_mnemonic && !has_seed && has_linked_storage {
-        "linked"
-    } else {
-        "default"
-    }
+/// Returns the single canonical node storage directory (`<STORE_DIR>/node`).
+pub fn node_storage_dir() -> PathBuf {
+    STORE_DIR.join("node")
 }
 
-/// Returns `true` when linked multi-device account storage (`trackers/linked/identity.json` or `vault.enc`) exists.
+/// Returns `true` when persisted account storage (`node/identity.json` or `node/vault.enc`) exists.
 pub fn has_linked_account_storage() -> bool {
-    STORE_DIR.join("trackers/linked/identity.json").is_file()
-        || STORE_DIR.join("trackers/linked/vault.enc").is_file()
+    let dir = node_storage_dir();
+    dir.join("identity.json").is_file() || dir.join("vault.enc").is_file()
 }
 
 /// Where the app keeps its settings and the engine's unpacked assets: the same

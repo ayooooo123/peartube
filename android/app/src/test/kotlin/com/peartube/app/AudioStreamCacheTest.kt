@@ -215,6 +215,249 @@ class AudioStreamCacheTest {
         }
     }
 
+    @Test
+    fun localStreamProxyResolvePlayerUrlHandlesHttpsAndPassthrough() {
+        val proxied = LocalStreamProxy.resolvePlayerUrl("  https://cdn.example.com/movie.mkv  ")
+        assertTrue("https:// URL must route through LocalStreamProxy: $proxied", proxied.startsWith("http://127.0.0.1:"))
+        assertTrue("Proxied URL must have /s/ token path: $proxied", proxied.contains("/s/"))
+
+        assertEquals(
+            "http://127.0.0.1:41234/local.mp4",
+            LocalStreamProxy.resolvePlayerUrl("  http://127.0.0.1:41234/local.mp4  "),
+        )
+        assertEquals(
+            "/storage/emulated/0/video.mp4",
+            LocalStreamProxy.resolvePlayerUrl("  /storage/emulated/0/video.mp4 "),
+        )
+    }
+
+    @Test
+    fun localStreamProxyNeverEmits206WhenUpstreamReturns200() {
+        val payload = ByteArray(16 * 1024) { idx -> (idx % 199).toByte() }
+        val server = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
+        val serverThread = Thread {
+            while (!server.isClosed) {
+                val sock = runCatching { server.accept() }.getOrNull() ?: break
+                try {
+                    val inp = BufferedInputStream(sock.getInputStream())
+                    val reqLine = readHttpLine(inp) ?: continue
+                    while (true) {
+                        val line = readHttpLine(inp) ?: break
+                        if (line.isEmpty()) break
+                    }
+                    if (reqLine.startsWith("GET ")) {
+                        val out = sock.getOutputStream()
+                        val hdr = "HTTP/1.1 200 OK\r\n" +
+                            "Content-Type: video/mp4\r\n" +
+                            "Content-Length: ${payload.size}\r\n" +
+                            "Connection: close\r\n\r\n"
+                        out.write(hdr.toByteArray(Charsets.US_ASCII))
+                        out.write(payload)
+                        out.flush()
+                    }
+                } finally {
+                    runCatching { sock.close() }
+                }
+            }
+        }
+        serverThread.isDaemon = true
+        serverThread.start()
+
+        try {
+            val proxyUrl = LocalStreamProxy.register("http://127.0.0.1:${server.localPort}/nonrange.mp4")
+
+            // First GET with Range: bytes=0-4095 learns total from 200 Content-Length and must return 200 OK (not 206).
+            val conn1 = (URL(proxyUrl).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                setRequestProperty("Range", "bytes=0-4095")
+            }
+            assertEquals(200, conn1.responseCode)
+            assertNull("200 OK response must not emit Content-Range", conn1.getHeaderField("Content-Range"))
+            val body1 = conn1.inputStream.use { it.readBytes() }
+            conn1.disconnect()
+            assertArrayEquals(payload, body1)
+
+            // Second GET with Range: bytes=0-4095 goes through serveSingleSpan (total already known); must still emit 200 OK, not 206.
+            val conn2 = (URL(proxyUrl).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                setRequestProperty("Range", "bytes=0-4095")
+            }
+            assertEquals(200, conn2.responseCode)
+            assertNull("serveSingleSpan must not emit Content-Range on upstream 200", conn2.getHeaderField("Content-Range"))
+            val body2 = conn2.inputStream.use { it.readBytes() }
+            conn2.disconnect()
+            assertArrayEquals(payload, body2)
+
+            // Ranged GET at start > 0 when upstream ignores Range (200 OK from byte 0) must fail with 502, never 206.
+            val conn3 = (URL(proxyUrl).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                setRequestProperty("Range", "bytes=4096-8191")
+            }
+            assertEquals(502, conn3.responseCode)
+            conn3.disconnect()
+        } finally {
+            runCatching { server.close() }
+        }
+    }
+
+    @Test
+    fun localStreamProxyStreamsOverOneMiBNonRangedPassthroughWithoutTruncation() {
+        val totalSize = 1_536 * 1024 // 1.5 MiB (> 1 MiB UPSTREAM_CHUNK_BYTES)
+        val payload = ByteArray(totalSize) { idx -> ((idx * 7) % 251).toByte() }
+        val upstreamHits = AtomicInteger(0)
+        val sawRangeHeader = java.util.concurrent.atomic.AtomicBoolean(false)
+        val server = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
+        val serverThread = Thread {
+            while (!server.isClosed) {
+                val sock = runCatching { server.accept() }.getOrNull() ?: break
+                try {
+                    upstreamHits.incrementAndGet()
+                    val inp = BufferedInputStream(sock.getInputStream())
+                    val reqLine = readHttpLine(inp) ?: continue
+                    while (true) {
+                        val line = readHttpLine(inp) ?: break
+                        if (line.isEmpty()) break
+                        if (line.startsWith("Range:", ignoreCase = true)) {
+                            sawRangeHeader.set(true)
+                        }
+                    }
+                    if (reqLine.startsWith("GET ")) {
+                        val out = sock.getOutputStream()
+                        val hdr = "HTTP/1.1 200 OK\r\n" +
+                            "Content-Type: video/x-matroska\r\n" +
+                            "Accept-Ranges: bytes\r\n" +
+                            "Content-Length: ${payload.size}\r\n" +
+                            "Connection: close\r\n\r\n"
+                        out.write(hdr.toByteArray(Charsets.US_ASCII))
+                        out.write(payload)
+                        out.flush()
+                    }
+                } finally {
+                    runCatching { sock.close() }
+                }
+            }
+        }
+        serverThread.isDaemon = true
+        serverThread.start()
+
+        try {
+            val proxyUrl = LocalStreamProxy.register("http://127.0.0.1:${server.localPort}/large.mkv")
+            val conn = (URL(proxyUrl).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+            }
+            assertEquals(200, conn.responseCode)
+            val received = conn.inputStream.use { it.readBytes() }
+            conn.disconnect()
+            assertEquals(totalSize, received.size)
+            assertArrayEquals(payload, received)
+            assertEquals("Non-ranged passthrough must make 1 upstream request", 1, upstreamHits.get())
+            assertFalse("Non-ranged passthrough must not inject Range header", sawRangeHeader.get())
+        } finally {
+            runCatching { server.close() }
+        }
+    }
+
+    @Test
+    fun localStreamProxyFollowsExplicitRedirectsWithinHopLimit() {
+        val payload = ByteArray(8192) { idx -> (idx % 173).toByte() }
+        val targetServer = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
+        val redirectServer = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
+
+        val targetThread = Thread {
+            while (!targetServer.isClosed) {
+                val sock = runCatching { targetServer.accept() }.getOrNull() ?: break
+                try {
+                    val inp = BufferedInputStream(sock.getInputStream())
+                    val reqLine = readHttpLine(inp) ?: continue
+                    var rangeHdr: String? = null
+                    while (true) {
+                        val line = readHttpLine(inp) ?: break
+                        if (line.isEmpty()) break
+                        if (line.startsWith("Range:", ignoreCase = true)) {
+                            rangeHdr = line.substringAfter(':').trim()
+                        }
+                    }
+                    val parsed = LocalStreamProxy.parseRangeHeader(rangeHdr, payload.size.toLong())
+                    val out = sock.getOutputStream()
+                    if (reqLine.startsWith("GET ") && parsed != null) {
+                        val (s, e) = parsed
+                        val len = (e - s + 1L).toInt()
+                        val hdr = "HTTP/1.1 206 Partial Content\r\n" +
+                            "Content-Type: audio/mp4\r\n" +
+                            "Content-Range: bytes $s-$e/${payload.size}\r\n" +
+                            "Content-Length: $len\r\n" +
+                            "Connection: close\r\n\r\n"
+                        out.write(hdr.toByteArray(Charsets.US_ASCII))
+                        out.write(payload, s.toInt(), len)
+                        out.flush()
+                    }
+                } finally {
+                    runCatching { sock.close() }
+                }
+            }
+        }
+        targetThread.isDaemon = true
+        targetThread.start()
+
+        val redirectThread = Thread {
+            while (!redirectServer.isClosed) {
+                val sock = runCatching { redirectServer.accept() }.getOrNull() ?: break
+                try {
+                    val inp = BufferedInputStream(sock.getInputStream())
+                    val reqLine = readHttpLine(inp) ?: continue
+                    while (true) {
+                        val line = readHttpLine(inp) ?: break
+                        if (line.isEmpty()) break
+                    }
+                    val path = reqLine.split(' ').getOrNull(1).orEmpty()
+                    val out = sock.getOutputStream()
+                    val location = when {
+                        path.startsWith("/loop") -> "http://127.0.0.1:${redirectServer.localPort}/loop"
+                        path.startsWith("/badscheme") -> "file:///etc/passwd"
+                        else -> "http://127.0.0.1:${targetServer.localPort}/final.m4a"
+                    }
+                    val status = if (path.startsWith("/307")) "307 Temporary Redirect" else "302 Found"
+                    val hdr = "HTTP/1.1 $status\r\nLocation: $location\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    out.write(hdr.toByteArray(Charsets.US_ASCII))
+                    out.flush()
+                } finally {
+                    runCatching { sock.close() }
+                }
+            }
+        }
+        redirectThread.isDaemon = true
+        redirectThread.start()
+
+        try {
+            val proxyUrl = LocalStreamProxy.register("http://127.0.0.1:${redirectServer.localPort}/307")
+            val conn = (URL(proxyUrl).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                setRequestProperty("Range", "bytes=0-1023")
+            }
+            assertEquals(206, conn.responseCode)
+            val slice = conn.inputStream.use { it.readBytes() }
+            conn.disconnect()
+            assertArrayEquals(payload.copyOfRange(0, 1024), slice)
+
+            val loopProxyUrl = LocalStreamProxy.register("http://127.0.0.1:${redirectServer.localPort}/loop")
+            val loopConn = (URL(loopProxyUrl).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+            }
+            assertEquals(502, loopConn.responseCode)
+            loopConn.disconnect()
+
+            val badSchemeProxyUrl = LocalStreamProxy.register("http://127.0.0.1:${redirectServer.localPort}/badscheme")
+            val badSchemeConn = (URL(badSchemeProxyUrl).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+            }
+            assertEquals(502, badSchemeConn.responseCode)
+            badSchemeConn.disconnect()
+        } finally {
+            runCatching { redirectServer.close() }
+            runCatching { targetServer.close() }
+        }
+    }
+
     private fun readHttpLine(inp: BufferedInputStream): String? {
         val sb = StringBuilder()
         var prev = -1

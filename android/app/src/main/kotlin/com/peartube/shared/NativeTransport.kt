@@ -5,13 +5,21 @@ import org.json.JSONObject
 import java.util.function.Consumer
 
 /**
- * libpeartube_native_ffi's C ABI. android/jni/peartube_jni.c implements it.
- * Loading starts on first use, so a JS build never loads either library.
+ * peartube-native's FFI surface. Merged single-.so builds export these directly from
+ * libpeartube.so (android/native/src/engine_jni.rs); dynamic prebuilt builds load
+ * libpeartube_native_ffi.so + libpeartube_jni.so (android/jni/peartube_jni.c).
+ * Loading starts on first use, so a JS build never loads the Rust engine.
  */
 object PearTubeNative {
     init {
-        System.loadLibrary("peartube_native_ffi")
-        System.loadLibrary("peartube_jni")
+        val merged = runCatching {
+            System.loadLibrary("peartube")
+            ptAbiVersion() > 0
+        }.getOrDefault(false)
+        if (!merged) {
+            System.loadLibrary("peartube_native_ffi")
+            System.loadLibrary("peartube_jni")
+        }
     }
 
     external fun ptAbiVersion(): Int

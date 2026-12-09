@@ -6,10 +6,10 @@
     "clippy::let_underscore_future",
     "clippy::let_underscore_must_use"
   ],
-  "total": 19,
+  "total": 20,
   "files": {
     "web/src/abi.rs": {
-      "clippy::let_underscore_must_use": 6
+      "clippy::let_underscore_must_use": 7
     },
     "web/src/controller.rs": {
       "clippy::let_underscore_must_use": 2

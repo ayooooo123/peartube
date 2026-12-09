@@ -1479,6 +1479,48 @@ class AuditGatesTest(unittest.TestCase):
         r_d_g1_bad = self._run_script("check_cross_maker_review.py", ["--repo-dir", str(repo), "--base", "HEAD^1", "--head", pr_clean_head, "--event-path", str(ev_clean), "--reviews-json", str(rev_merge_sha)], repo)
         self.assertEqual(r_d_g1_bad.returncode, 1, r_d_g1_bad.stdout + r_d_g1_bad.stderr)
 
+    def test_gate_workflows_forbid_missing_file_skip_guards(self) -> None:
+        """Gate workflows must never skip a step when a gate script, rule file, or baseline is missing."""
+        import re
+
+        if_hashfiles_re = re.compile(r"^\s*if\s*:.*hashFiles\s*\(", re.IGNORECASE)
+        shell_file_test_re = re.compile(
+            r"(?:\[\s*!?\s*-[efdrs]\b|\[\[\s*!?\s*-[efdrs]\b|\btest\s+(?:!\s+)?-[efdrs]\b)"
+        )
+
+        def find_skip_guards(text: str) -> list[str]:
+            hits: list[str] = []
+            for lineno, line in enumerate(text.splitlines(), 1):
+                stripped = line.lstrip()
+                if stripped.startswith("#"):
+                    continue
+                if if_hashfiles_re.search(line):
+                    hits.append(f"line {lineno}: hashFiles() in if condition: {stripped}")
+                if shell_file_test_re.search(line):
+                    hits.append(f"line {lineno}: shell file-exists check: {stripped}")
+            return hits
+
+        # Positive controls: synthetic bad workflows MUST be flagged.
+        self.assertTrue(find_skip_guards("      - name: Run\n        if: hashFiles('scripts/ci/foo.py') != ''\n"))
+        self.assertTrue(find_skip_guards("        run: |\n          if [ ! -f scripts/ci/foo.py ]; then exit 0; fi\n"))
+        self.assertTrue(find_skip_guards("        run: '[[ -e .github/baselines/g2.json ]] && run'\n"))
+        self.assertTrue(find_skip_guards("        run: test -f sgconfig.audit.yml || exit 0\n"))
+
+        # Real repository gate workflows MUST exist and have zero skip guards and zero pull_request_target.
+        repo_root = SCRIPTS_DIR.parent.parent
+        wf_dir = repo_root / ".github" / "workflows"
+        self.assertFalse(
+            (wf_dir / "audit-gates-static.yml").exists(),
+            "audit-gates-static.yml must not exist after pull_request cutover",
+        )
+        for wf_name in ("audit-gates.yml", "audit-gate-g1.yml"):
+            wf_path = wf_dir / wf_name
+            self.assertTrue(wf_path.is_file(), f"Missing gate workflow: {wf_path}")
+            content = wf_path.read_text(encoding="utf-8")
+            self.assertNotIn("pull_request_target", content, f"{wf_name} must not use pull_request_target")
+            hits = find_skip_guards(content)
+            self.assertEqual(hits, [], f"{wf_name} contains forbidden missing-file skip guard(s): {hits}")
+
 
 if __name__ == "__main__":
     unittest.main()

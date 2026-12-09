@@ -7,8 +7,8 @@ use std::cell::RefCell;
 pub const STREAM_BLOCK_BYTES: u64 = 2 * 1024 * 1024;
 const HEAD_PROBE_KEEP_BYTES: usize = 2 * 1024 * 1024;
 const TAIL_PROBE_MAX_BYTES: usize = 16 * 1024 * 1024;
-const MAX_PARTIAL_BYTES: usize = 6 * 1024 * 1024;
-const MAX_PREWARM_BYTES: usize = 4 * 1024 * 1024;
+const MAX_PARTIAL_BYTES: usize = 8 * 1024 * 1024;
+const MAX_PREWARM_BYTES: usize = 6 * 1024 * 1024;
 
 thread_local! {
     pub(crate) static CACHE: RefCell<StreamCache> = RefCell::new(StreamCache::default());
@@ -637,9 +637,17 @@ impl StreamCache {
         let need_eof = u64::from(need_blk) * STREAM_BLOCK_BYTES >= stream_len;
         let need_complete = if need_blk == cur_blk { cur_reaches_end } else { next_complete };
         let is_inflight = self.worker_in_flight.contains(&need_blk);
+        let partial_tail_blk = (partial_end / STREAM_BLOCK_BYTES) as u32;
+        let partial_tail_inflight = partial_covers_off
+            && !is_inflight
+            && partial_end < stream_len
+            && self.worker_in_flight.contains(&partial_tail_blk)
+            && !self.blocks.iter().any(|b| b.idx == partial_tail_blk && b.complete);
         let next_inflight = !need_eof && !next_complete && self.worker_in_flight.contains(&next_blk);
         let boundary_guard: usize = if cur_blk == 0 && cur_complete {
             65_536
+        } else if partial_covers_off && partial_end > blk_end {
+            262_144
         } else if cur_blk > 0 {
             786_432
         } else {
@@ -649,32 +657,57 @@ impl StreamCache {
             && next_inflight
             && rem_in_blk <= boundary_guard as u64
             && avail_ahead < boundary_guard;
-        // 4K UHD HEVC keyframes and TrueHD blocks regularly span 400 KiB - 1.2 MiB; keeping a
-        // 1.5 MiB cushion on incomplete steady-state blocks (and 768 KiB across complete block
-        // boundaries) prevents demuxer reads from overrunning valid_len into blocking readAtSync().
+        // 4K UHD HEVC keyframes at the start of a seek cluster regularly span 400-640 KiB, while
+        // subsequent P/B frames are ~100-250 KiB. Requiring 640 KiB only for the first 64 KiB of
+        // an active seek burst (where the IDR lives) and 256 KiB for subsequent P/B frames avoids
+        // both blocking readAtSync() overruns AND artificial 400ms+ stalls when 2 MiB is already in RAM.
+        // Also guard the tail edge of a promoted prewarm buffer while the follow-on tail block is
+        // actively streaming so demuxer reads never overrun partial_end into a blocking sync_xhr.
+        let rem_to_eof = stream_len.saturating_sub(off).min(usize::MAX as u64) as usize;
         let min_safe_ahead = if is_inflight {
-            if cur_blk == 0 {
+            if partial_covers_off {
+                let at_cluster_start = off < self.partial_start.saturating_add(65_536);
+                let target = if at_cluster_start {
+                    if stream_len >= 500_000_000 {
+                        655_360
+                    } else {
+                        393_216
+                    }
+                } else {
+                    262_144
+                };
+                target.min(rem_to_eof)
+            } else if cur_blk == 0 {
                 131_072
-            } else if partial_covers_off {
-                262_144
             } else if !cur_reaches_end {
                 1_572_864
             } else {
                 786_432
             }
+        } else if partial_tail_inflight {
+            393_216usize.min(rem_to_eof)
+        } else if partial_covers_off {
+            0
         } else {
             131_072
         };
-        if !boundary_starved && (avail_ahead >= min_safe_ahead || need_eof || need_complete) {
-            if self.waiting_for_block == need_blk as i32 {
+        let wait_blk = if partial_tail_inflight { partial_tail_blk } else { need_blk };
+        if !boundary_starved
+            && (avail_ahead >= min_safe_ahead || need_eof || (need_complete && !partial_tail_inflight))
+        {
+            if self.waiting_for_block == wait_blk as i32 {
                 self.waiting_for_block = -1;
             }
             return post_flag;
         }
 
-        let max_wait_ms = if is_inflight || boundary_starved { 4_500.0 } else { 600.0 };
-        if self.waiting_for_block != need_blk as i32 {
-            self.waiting_for_block = need_blk as i32;
+        let max_wait_ms = if is_inflight || partial_tail_inflight || boundary_starved {
+            4_500.0
+        } else {
+            600.0
+        };
+        if self.waiting_for_block != wait_blk as i32 {
+            self.waiting_for_block = wait_blk as i32;
             self.waiting_block_since_ms = now_ms;
             return 1 | post_flag;
         }
@@ -718,6 +751,7 @@ impl StreamCache {
 
 
 const MAX_TRACKED_KEYFRAMES: usize = 128;
+const POST_SEEK_GRACE_MS: f64 = 600.0;
 
 pub const PREFETCH_IN_FLIGHT: usize = 6;
 pub const PREFETCH_LOOKAHEAD_BLOCKS: usize = 24;
@@ -761,6 +795,8 @@ pub(crate) struct PlayerController {
     pub(crate) stream_crop_frames: u32,
     pub(crate) last_sampled_w: u32,
     pub(crate) crop_readbacks: u32,
+    pub(crate) post_seek_grace_pending: bool,
+    pub(crate) post_seek_grace_until_ms: f64,
 }
 
 impl PlayerController {
@@ -771,7 +807,7 @@ impl PlayerController {
         // background pump builds the full 20 s / 6 s cushion immediately.
         let min_mse = 0.04;
         let min_sw = 2;
-        let min_audio = if long { 0.06 } else { 0.03 };
+        let min_audio = 0.03;
         let rebuf_v = if long { 0.65 } else { 0.30 };
         let rebuf_a = if long { 0.45 } else { 0.20 };
         let _ = write!(
@@ -818,6 +854,39 @@ impl PlayerController {
         self.stream_crop_same = 0;
         self.stream_crop_frames = 0;
         self.crop_readbacks = 0;
+        self.post_seek_grace_pending = false;
+        self.post_seek_grace_until_ms = 0.0;
+    }
+
+    pub(crate) fn reset_for_seek(
+        &mut self,
+        start_at: f64,
+        wall_ms: f64,
+        has_video: bool,
+        has_audio: bool,
+        video_mode: VideoOutputMode,
+    ) {
+        self.reset(start_at, wall_ms, has_video, has_audio, video_mode);
+        if wall_ms > 0.0 {
+            self.post_seek_grace_pending = false;
+            self.post_seek_grace_until_ms = wall_ms + POST_SEEK_GRACE_MS;
+        } else {
+            self.post_seek_grace_pending = true;
+            self.post_seek_grace_until_ms = 0.0;
+        }
+    }
+
+    fn in_post_seek_grace(&mut self) -> bool {
+        if self.post_seek_grace_pending {
+            return true;
+        }
+        if self.post_seek_grace_until_ms > 0.0 {
+            if self.clock_wall_ms < self.post_seek_grace_until_ms {
+                return true;
+            }
+            self.post_seek_grace_until_ms = 0.0;
+        }
+        false
     }
 
     pub(crate) fn media_time(&self, now_wall_ms: f64) -> f64 {
@@ -897,6 +966,10 @@ impl PlayerController {
         }
         self.clock_wall_ms = wall_ms;
         self.last_credit_wall_ms = wall_ms;
+        if self.post_seek_grace_pending && playing && wall_ms > 0.0 {
+            self.post_seek_grace_pending = false;
+            self.post_seek_grace_until_ms = wall_ms + POST_SEEK_GRACE_MS;
+        }
     }
 
     pub(crate) fn buffered_ahead(
@@ -995,17 +1068,18 @@ impl PlayerController {
         let drift = vt - now;
         let mut snap_to = -1.0;
         let mut playback_rate = 1.0;
+        let in_grace = self.in_post_seek_grace();
         if exit_rebuffer {
             if b0.is_finite() && b_end.is_finite() && now + 0.35 >= b0 && now + 0.15 <= b_end {
                 if vt < b0 || drift.abs() > 0.25 {
                     snap_to = now.max(b0 + 0.02);
                 }
             }
-        } else if (drift.abs() > 1.2 || (mse_stalled && drift.abs() > 0.35)) && can_hard_sync {
+        } else if !in_grace && (drift.abs() > 1.2 || (mse_stalled && drift.abs() > 0.35)) && can_hard_sync {
             if b0.is_finite() && b_end.is_finite() && now + 0.35 >= b0 && now + 0.20 <= b_end {
                 snap_to = now.max(b0 + 0.02);
             }
-        } else if ready_state >= 2 {
+        } else if !in_grace && ready_state >= 2 {
             playback_rate = if drift > 0.22 {
                 0.95
             } else if drift > 0.070 {
@@ -1523,5 +1597,137 @@ mod tests {
         assert_eq!(cache.prewarm_end(), 1088);
         cache.clear_prewarm();
         assert_eq!(cache.prewarm_end(), 0);
+    }
+
+    #[test]
+    fn seek_burst_partial_yield_guards_large_and_small_streams_and_drains_when_complete() {
+        // Large 4K stream (>= 500 MB): cluster-start IDR requires >= 640 KiB; post-IDR P/B frames need 256 KiB.
+        let mut big = StreamCache::default();
+        let big_len = 600 * 1024 * 1024u64;
+        big.set_stream_len(big_len);
+        let seek_off = 50 * STREAM_BLOCK_BYTES + 128 * 1024;
+        big.set_partial_bytes(seek_off, &vec![0xAB; 512 * 1024]);
+        big.set_worker_inflight(50, true);
+        big.last_read_offset = seek_off as i64;
+        assert_eq!(
+            big.should_yield_for_next_block(true, false, big_len, 1000.0) & 1,
+            1,
+            "512 KiB ahead at cluster start on >=500 MB active seek burst must yield until 640 KiB lands"
+        );
+        big.append_partial_bytes(seek_off + 512 * 1024, &vec![0xCD; 128 * 1024]);
+        assert_eq!(
+            big.should_yield_for_next_block(true, false, big_len, 1010.0) & 1,
+            0,
+            "640 KiB ahead at cluster start on >=500 MB active seek burst resumes immediately"
+        );
+        // Past the first 64 KiB (P/B frames): 256 KiB ahead suffices so prewarmed/streaming Seg 0 does not stall.
+        big.last_read_offset = (seek_off + 384 * 1024) as i64;
+        assert_eq!(
+            big.should_yield_for_next_block(true, false, big_len, 1015.0) & 1,
+            0,
+            "256 KiB ahead past IDR on active seek burst resumes without stalling"
+        );
+        // Near EOF on large stream: min_safe_ahead clamps to stream_len - off.
+        let eof_off = big_len - 200 * 1024;
+        let eof_blk = (eof_off / STREAM_BLOCK_BYTES) as u32;
+        big.set_partial_bytes(eof_off, &vec![0xEF; 200 * 1024]);
+        big.set_worker_inflight(eof_blk, true);
+        big.last_read_offset = eof_off as i64;
+        assert_eq!(
+            big.should_yield_for_next_block(true, false, big_len, 1020.0) & 1,
+            0,
+            "partial reaching EOF must clamp min_safe_ahead and not stall"
+        );
+
+        // Promoted prewarm buffer approaching partial_end while follow-on tail block is in flight:
+        // yield before crossing partial_end so demuxer reads never trigger a blocking sync_xhr.
+        let mut pw = StreamCache::default();
+        pw.set_stream_len(big_len);
+        let pw_start = 40 * STREAM_BLOCK_BYTES + 128 * 1024;
+        pw.set_prewarm_bytes(pw_start, &vec![0x55; 4 * 1024 * 1024]);
+        assert!(pw.promote_prewarm());
+        let pw_end = pw_start + 4 * 1024 * 1024;
+        let tail_blk = (pw_end / STREAM_BLOCK_BYTES) as u32;
+        pw.set_worker_inflight(tail_blk, true);
+        pw.last_read_offset = (pw_end - 64 * 1024) as i64;
+        assert_eq!(
+            pw.should_yield_for_next_block(true, false, big_len, 1000.0) & 1,
+            1,
+            "promoted prewarm with only 64 KiB left while tail_blk is inflight must yield instead of sync_xhr"
+        );
+        pw.append_partial_bytes(pw_end, &vec![0x66; 512 * 1024]);
+        assert_eq!(
+            pw.should_yield_for_next_block(true, false, big_len, 1010.0) & 1,
+            0,
+            "resumes immediately once follow-on tail bytes extend partial_data"
+        );
+
+        // Smaller stream (< 500 MB): active seek burst requires 384 KiB; completed partial drains immediately.
+        let mut small = StreamCache::default();
+        let small_len = 200 * 1024 * 1024u64;
+        small.set_stream_len(small_len);
+        let s_off = 10 * STREAM_BLOCK_BYTES + 64 * 1024;
+        small.set_partial_bytes(s_off, &vec![0x11; 256 * 1024]);
+        small.set_worker_inflight(10, true);
+        small.last_read_offset = s_off as i64;
+        assert_eq!(
+            small.should_yield_for_next_block(true, false, small_len, 1000.0) & 1,
+            1,
+            "256 KiB ahead on <500 MB active seek burst must yield until 384 KiB lands"
+        );
+        small.append_partial_bytes(s_off + 256 * 1024, &vec![0x22; 128 * 1024]);
+        assert_eq!(
+            small.should_yield_for_next_block(true, false, small_len, 1010.0) & 1,
+            0,
+            "384 KiB ahead on <500 MB active seek burst resumes"
+        );
+        // Once !is_inflight, even tiny remaining partial_data drains immediately with no yield.
+        small.set_worker_inflight(10, false);
+        small.last_read_offset = (s_off + 350 * 1024) as i64;
+        assert_eq!(
+            small.should_yield_for_next_block(true, false, small_len, 1020.0) & 1,
+            0,
+            "completed partial_data (!is_inflight) must drain immediately without yielding"
+        );
+    }
+
+    #[test]
+    fn post_seek_grace_window_suppresses_rate_bend_and_soft_snap_for_600ms() {
+        let mut ctrl = PlayerController::default();
+        // Simulate pt_seek_ex calling reset_for_seek with wall_ms == 0.0 (latches on first playing clock).
+        ctrl.reset_for_seek(100.0, 0.0, true, true, VideoOutputMode::Mse);
+        for kf in [84.0, 92.0, 100.0, 108.0] {
+            ctrl.on_mse_segment(kf, kf + 8.0, (kf * 1000.0) as u32);
+        }
+        // Before playing starts, grace is already pending -> rate stays 1.0, soft snap suppressed.
+        ctrl.apply_clock(100.0, 5000.0, false, 0.0, 0.0);
+        let pre_play = ctrl.evaluate_mse_tick(100.0, 100.5, 84.0, 116.0, 4, true, true, 300.0, false, 16.0, 4.0, false);
+        assert_eq!(pre_play.playback_rate, 1.0);
+        assert_eq!(pre_play.snap_to, -1.0);
+        // Eviction still works during grace.
+        assert!(pre_play.evict_to > 0.0);
+
+        // Playing begins at wall_ms = 5100.0 -> 600 ms grace until 5700.0.
+        ctrl.apply_clock(100.0, 5100.0, true, 0.0, 0.0);
+        ctrl.apply_clock(100.3, 5400.0, true, 0.0, 0.0);
+        let in_grace = ctrl.evaluate_mse_tick(100.3, 100.8, 84.0, 116.0, 4, true, true, 300.0, false, 15.0, 4.0, false);
+        assert_eq!(in_grace.playback_rate, 1.0);
+        assert_eq!(in_grace.snap_to, -1.0);
+        // Rebuffer exit still functions during grace.
+        let rebuf_exit = ctrl.evaluate_mse_tick(100.3, 100.8, 100.0, 116.0, 2, false, true, 300.0, true, 2.0, 1.0, false);
+        assert!(rebuf_exit.exit_rebuffer);
+
+        // After 600 ms (wall_ms = 5700.0), normal rate-bending and soft hard-sync snaps resume.
+        ctrl.apply_clock(100.6, 5700.0, true, 0.0, 0.0);
+        let after_rate = ctrl.evaluate_mse_tick(100.6, 100.75, 100.0, 116.0, 4, false, true, 300.0, false, 15.0, 4.0, false);
+        assert!((after_rate.playback_rate - 0.98).abs() < 1e-6);
+        let after_snap = ctrl.evaluate_mse_tick(100.6, 101.2, 100.0, 116.0, 2, true, true, 300.0, false, 15.0, 4.0, false);
+        assert!((after_snap.snap_to - 100.6).abs() < 1e-6);
+
+        // Rules JSON emits single-flush minAudioPrimeSec = 0.03 while preserving rebufferAudioSec = 0.45.
+        let mut rules = String::new();
+        PlayerController::write_rules_json(&mut rules, 600.0);
+        assert!(rules.contains(r#""minAudioPrimeSec":0.03"#), "rules={rules}");
+        assert!(rules.contains(r#""rebufferAudioSec":0.45"#), "rules={rules}");
     }
 }

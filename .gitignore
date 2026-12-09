@@ -89,6 +89,7 @@ logfile
 .tmp-device-crashes/
 .evidence/
 .trash-peartube-cleanup/
+.ghost/.events
 
 # Artifacts
 **/.artifacts/

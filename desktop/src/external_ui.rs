@@ -34,7 +34,8 @@ use crate::external_api::{
 use crate::list::{detail_column, floating_back_pill, format_bytes};
 use crate::sleeves::video_art_with_poster;
 use crate::theme::{
-    ACCENT, BG, BRAND, BRAND_HOVER, CARD, CARD_ELEVATED, DANGER, DIM, GLASS_BORDER, INK, LINE,
+    ACCENT, BG, BRAND, BRAND_HOVER, CARD, CARD_ELEVATED, DANGER, DIM, INK,
+    art_edge, divider,
     PEARL, PEARL_INK, WARN, cubic_scrim,
 };
 use crate::video_queue::{VideoQueueItem, build_catalog_series_queue, random_seed};
@@ -641,14 +642,12 @@ fn shelf_step_button(btn_id: String, icon: Lucide) -> Stateful<Div> {
         .id(SharedString::from(btn_id))
         .size(px(28.))
         .rounded(px(99.))
-        .bg(hsla(0., 0., 1., 0.06))
-        .border_1()
-        .border_color(GLASS_BORDER)
+        .bg(rgb(CARD_ELEVATED))
         .flex()
         .items_center()
         .justify_center()
         .cursor_pointer()
-        .hover(|s| s.bg(hsla(0., 0., 1., 0.14)))
+        .hover(|s| s.bg(hsla(228. / 360., 0.26, 0.20, 1.0)))
         .child(Icon::new(icon).with_size(px(14.)).text_color(rgb(PEARL)))
 }
 
@@ -2984,9 +2983,7 @@ impl PearTube {
             .child(
                 div()
                     .rounded(px(12.))
-                    .border_1()
-                    .border_color(crate::theme::HAIRLINE_SUBTLE)
-                    .hover(|s| s.border_color(crate::theme::HAIRLINE_BRIGHT))
+                    .hover(|s| s.opacity(0.92))
                     .overflow_hidden()
                     .child(video_art_with_poster(&item.title, badge, poster, 156., 234.)),
             )
@@ -3234,9 +3231,7 @@ impl PearTube {
                                 .w(px(156.))
                                 .h(px(234.))
                                 .rounded(px(12.))
-                                .bg(hsla(0., 0., 1., 0.04))
-                                .border_1()
-                                .border_color(GLASS_BORDER)
+                                .bg(rgb(CARD_ELEVATED))
                                 .items_center()
                                 .justify_center()
                                 .gap_2()
@@ -3252,17 +3247,12 @@ impl PearTube {
                                 .w(px(156.))
                                 .h(px(234.))
                                 .rounded(px(12.))
-                                .bg(hsla(0., 0., 1., 0.04))
-                                .border_1()
-                                .border_color(GLASS_BORDER)
+                                .bg(rgb(CARD_ELEVATED))
                                 .items_center()
                                 .justify_center()
                                 .gap_2()
                                 .cursor_pointer()
-                                .hover(|s| {
-                                    s.bg(hsla(0., 0., 1., 0.09))
-                                        .border_color(hsla(256. / 360., 0.85, 0.74, 0.40))
-                                })
+                                .hover(|s| s.bg(hsla(228. / 360., 0.26, 0.20, 1.0)))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.load_more_shelf(surface, shelf_id_tile.clone(), cx);
                                 }))
@@ -3301,9 +3291,7 @@ impl PearTube {
                             .w(px(156.))
                             .h(px(234.))
                             .rounded(px(12.))
-                            .bg(hsla(0., 0., 1., 0.04))
-                            .border_1()
-                            .border_color(GLASS_BORDER),
+                            .bg(rgb(CARD_ELEVATED)),
                     )
                     .child(
                         div()
@@ -3453,13 +3441,13 @@ impl PearTube {
                     .bg(if is_on {
                         Hsla::from(rgb(PEARL))
                     } else {
-                        hsla(0., 0., 1., 0.05)
+                        Hsla::from(rgb(CARD_ELEVATED))
                     })
                     .border_1()
                     .border_color(if is_on {
                         Hsla::from(rgb(PEARL))
                     } else {
-                        GLASS_BORDER
+                        transparent_black()
                     })
                     .text_xs()
                     .font_weight(if is_on { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
@@ -3621,9 +3609,7 @@ impl PearTube {
                             .gap_1()
                             .p_1()
                             .rounded(px(99.))
-                            .bg(hsla(0., 0., 1., 0.05))
-                            .border_1()
-                            .border_color(GLASS_BORDER)
+                            .bg(rgb(CARD_ELEVATED))
                             .child({
                                 let b = Button::new("shelf-mode-top").small().label("Top");
                                 let b = if !is_top_rated { b.primary() } else { b.ghost() };
@@ -3752,9 +3738,7 @@ impl PearTube {
                     .p_6()
                     .gap_2()
                     .rounded(px(16.))
-                    .bg(rgb(CARD))
-                    .border_1()
-                    .border_color(rgb(LINE))
+                    .bg(rgb(CARD_ELEVATED))
                     .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("No titles found"))
                     .child(
                         div()
@@ -3816,9 +3800,7 @@ impl PearTube {
             .p_4()
             .gap_3()
             .rounded(px(16.))
-            .bg(rgb(CARD))
-            .border_1()
-            .border_color(GLASS_BORDER)
+            .bg(rgb(CARD_ELEVATED))
             .child(
                 h_flex()
                     .justify_between()
@@ -3916,13 +3898,13 @@ impl PearTube {
                             .bg(if is_on {
                                 Hsla::from(rgb(PEARL))
                             } else {
-                                hsla(0., 0., 1., 0.05)
+                                Hsla::from(rgb(CARD))
                             })
                             .border_1()
                             .border_color(if is_on {
                                 Hsla::from(rgb(PEARL))
                             } else {
-                                GLASS_BORDER
+                                transparent_black()
                             })
                             .text_xs()
                             .font_weight(if is_on { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
@@ -4077,7 +4059,7 @@ impl PearTube {
             .gap_3()
             .pt_4()
             .border_t_1()
-            .border_color(rgb(LINE))
+            .border_color(divider())
             .child(
                 h_flex()
                     .justify_between()
@@ -4245,7 +4227,7 @@ impl PearTube {
                                                     .overflow_hidden()
                                                     .bg(hsla(228. / 360., 0.24, 0.14, 1.0))
                                                     .border_1()
-                                                    .border_color(hsla(0., 0., 1., 0.12))
+                                                    .border_color(art_edge())
                                                     .flex()
                                                     .items_center()
                                                     .justify_center()
@@ -4627,13 +4609,13 @@ impl PearTube {
                                         .bg(if blur_on {
                                             hsla(256. / 360., 0.85, 0.72, 0.20)
                                         } else {
-                                            hsla(0., 0., 1., 0.05)
+                                            Hsla::from(rgb(CARD_ELEVATED))
                                         })
                                         .border_1()
                                         .border_color(if blur_on {
                                             hsla(256. / 360., 0.85, 0.72, 0.46)
                                         } else {
-                                            crate::sleeves::optical_hairline_color()
+                                            transparent_black()
                                         })
                                         .text_xs()
                                         .font_weight(FontWeight::SEMIBOLD)
@@ -4679,7 +4661,7 @@ impl PearTube {
             .child(
                 v_flex()
                     .border_t_1()
-                    .border_color(rgb(LINE))
+                    .border_color(divider())
                     .children(episodes.iter().enumerate().map(|(idx, ep)| {
                         self.render_catalog_episode_row(idx, detail, ep, cx)
                     })),
@@ -4723,7 +4705,7 @@ impl PearTube {
             .px_3()
             .py_2p5()
             .border_b_1()
-            .border_color(hsla(0., 0., 1., 0.05))
+            .border_color(divider())
             .hover(|st| st.bg(hsla(0., 0., 1., 0.03)))
             .child(if hide_spoiler {
                 v_flex()
@@ -4746,9 +4728,7 @@ impl PearTube {
                                     .px_2p5()
                                     .py_0p5()
                                     .rounded(px(6.))
-                                    .bg(hsla(0., 0., 1., 0.06))
-                                    .border_1()
-                                    .border_color(hsla(0., 0., 1., 0.08))
+                                    .bg(rgb(CARD_ELEVATED))
                                     .text_xs()
                                     .text_color(Hsla::from(rgb(DIM)).opacity(0.75))
                                     .child("Episode title & synopsis hidden · Click to reveal"),
@@ -4871,8 +4851,6 @@ impl PearTube {
                     .max_h(px(680.))
                     .rounded(px(20.))
                     .bg(crate::theme::GLASS_PANEL_BG)
-                    .border_1()
-                    .border_color(crate::theme::HAIRLINE_SUBTLE)
                     .shadow_2xl()
                     .overflow_hidden()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -4885,7 +4863,7 @@ impl PearTube {
                             .px_5()
                             .py_4()
                             .border_b_1()
-                            .border_color(crate::theme::HAIRLINE_SUBTLE)
+                            .border_color(divider())
                             .child(
                                 v_flex()
                                     .flex_1()
@@ -4980,8 +4958,6 @@ impl PearTube {
                             .gap_2()
                             .rounded(px(12.))
                             .bg(rgb(BG))
-                            .border_1()
-                            .border_color(rgb(LINE))
                             .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("No streams or magnets found yet"))
                             .child(
                                 div()
@@ -5030,8 +5006,6 @@ impl PearTube {
                         .p_3()
                         .rounded(px(12.))
                         .bg(rgb(BG))
-                        .border_1()
-                        .border_color(rgb(LINE))
                         .child(
                             v_flex()
                                 .flex_1()
@@ -5069,8 +5043,6 @@ impl PearTube {
                         .p_3()
                         .rounded(px(12.))
                         .bg(rgb(BG))
-                        .border_1()
-                        .border_color(rgb(LINE))
                         .child(
                             v_flex()
                                 .flex_1()
@@ -5140,7 +5112,7 @@ impl PearTube {
         } else if is_p2p_magnet_candidate(cand) && !unplayable {
             hsla(256. / 360., 0.8, 0.65, 0.30)
         } else {
-            rgb(LINE).into()
+            transparent_black()
         };
 
         v_flex()

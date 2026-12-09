@@ -3141,7 +3141,7 @@ impl TvReceiverApp {
             .rounded(px(14.))
             .bg(hsla(224. / 360., 0.34, 0.08, 0.92))
             .border_1()
-            .border_color(hsla(0., 0., 1., 0.22))
+            .border_color(crate::theme::over_video_edge())
             .shadow_xl()
             .text_color(white())
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())

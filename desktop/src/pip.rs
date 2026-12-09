@@ -19,7 +19,7 @@ use crate::app::PearTube;
 use crate::external_api::ExternalPlayContext;
 use crate::list::label;
 use crate::play::{PlayEvent, PlayScreen};
-use crate::theme::{BRAND, BRAND_HOVER, GLASS_BORDER, PEARL, PEARL_INK};
+use crate::theme::{BRAND, BRAND_HOVER, PEARL, PEARL_INK, float_edge, over_video_edge};
 use crate::video_queue::VideoQueueSnapshot;
 
 pub struct FloatingPipHandle {
@@ -249,7 +249,7 @@ impl Render for FloatingPipPlayer {
                 .rounded(px(99.))
                 .bg(bg)
                 .border_1()
-                .border_color(hsla(0., 0., 1., 0.18))
+                .border_color(over_video_edge())
                 .flex()
                 .items_center()
                 .justify_center()
@@ -266,7 +266,7 @@ impl Render for FloatingPipPlayer {
             .overflow_hidden()
             .bg(transparent_black())
             .border_1()
-            .border_color(GLASS_BORDER)
+            .border_color(float_edge())
             .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                 if this.hovered != *hovered {
                     this.hovered = *hovered;
@@ -380,7 +380,7 @@ impl Render for FloatingPipPlayer {
                                                 .rounded(px(99.))
                                                 .bg(hsla(0., 0., 0., 0.45))
                                                 .border_1()
-                                                .border_color(hsla(0., 0., 1., 0.18))
+                                                .border_color(over_video_edge())
                                                 .items_center()
                                                 .justify_center()
                                                 .cursor_pointer()

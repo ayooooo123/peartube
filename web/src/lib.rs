@@ -3996,13 +3996,105 @@ impl WebSession {
                     )
                 });
             let prev_streaming = self.streaming_io.swap(false, Ordering::Relaxed);
-            let src = HttpRangeSource::new_cache_only(Arc::clone(&self.streaming_io));
+            let mut src = HttpRangeSource::new_cache_only(Arc::clone(&self.streaming_io));
+            let defer = (src.len > DEFER_TAIL_CUTOFF)
+                .then(|| Arc::new(DeferTailState::new(DEFER_TAIL_CUTOFF)));
+            if let Some(d) = defer.as_ref() {
+                src.defer_tail = Some(Arc::clone(d));
+            }
+            // For huge-Cues MKVs (where EOF Cues exceed the deferred tail cutoff and aren't in
+            // RAM cache), inject the matching synthetic SeekCue from `self.seek_cues` (or Cluster 0
+            // near t=0) so `mkv.seek_to` jumps straight into cached RAM blocks with zero network I/O.
+            let mut target_seek_secs = from_secs.max(0.0);
+            let mut synth_overlay: Option<Arc<SyntheticOverlay>> = None;
+            if !self.has_full_mkv_cues
+                && let Some(layout) = self.mkv_layout
+            {
+                let mut matched_cue = if target_seek_secs <= 1.0
+                    && let Some(first_off) = layout.first_cluster_off
+                {
+                    Some(SeekCue {
+                        time_secs: 0.0,
+                        cluster_off: first_off,
+                        rel_pos: 0,
+                    })
+                } else if !self.seek_cues.is_empty() {
+                    let limit = target_seek_secs + 0.05;
+                    let idx = self.seek_cues.partition_point(|c| c.time_secs <= limit);
+                    idx.checked_sub(1)
+                        .map(|i| self.seek_cues[i])
+                        .filter(|c| (target_seek_secs - c.time_secs) <= 30.0)
+                } else {
+                    None
+                };
+                if let Some(cue) = matched_cue
+                    && !controller::CACHE.with(|c| c.borrow().has_cached_offset(cue.cluster_off))
+                {
+                    matched_cue = None;
+                }
+                if matched_cue.is_none()
+                    && let Some(cluster_off) = controller::CACHE
+                        .with(|c| c.borrow().find_earliest_cached_mkv_cluster(layout.segment_data_off))
+                {
+                    matched_cue = Some(SeekCue {
+                        time_secs: target_seek_secs,
+                        cluster_off,
+                        rel_pos: 0,
+                    });
+                }
+                if let Some(cue) = matched_cue
+                    && cue.cluster_off >= layout.segment_data_off
+                {
+                    let track_num = if layout.video_track_num > 0 {
+                        layout.video_track_num
+                    } else {
+                        layout.seek_track_num.max(1)
+                    };
+                    let cues_elem = build_synthetic_mkv_cues(
+                        layout.segment_data_off,
+                        layout.timecode_scale_ns,
+                        track_num,
+                        &[cue],
+                    );
+                    let spec = if let Some(cues_off) = layout.cues_seek_off
+                        && cues_off.saturating_add(cues_elem.len() as u64) <= src.len
+                    {
+                        Some((cues_off, cues_elem))
+                    } else if let Some(sh2_off) = layout.secondary_seek_head_off {
+                        let sh2 = build_synthetic_seekhead_with_cues(
+                            layout.segment_data_off,
+                            sh2_off,
+                            &cues_elem,
+                        );
+                        (sh2_off.saturating_add(sh2.len() as u64) <= src.len)
+                            .then_some((sh2_off, sh2))
+                    } else if let Some((void_start, void_len)) = layout.void_slot {
+                        build_synthetic_void_overlay(void_len, &cues_elem)
+                            .map(|buf| (void_start, buf))
+                    } else {
+                        None
+                    };
+                    if let Some((start, data)) = spec {
+                        let ov = Arc::new(SyntheticOverlay::new(start, data));
+                        src.overlay = Some(Arc::clone(&ov));
+                        synth_overlay = Some(ov);
+                        target_seek_secs = cue.time_secs;
+                    }
+                }
+            }
             #[cfg(feature = "full")]
             let codecs = &FULL_REGISTRY.codecs;
             #[cfg(not(feature = "full"))]
             let codecs = &CORE_REGISTRY.codecs;
             let mut added = 0usize;
-            if let Ok(mut mkv) = oxideav_mkv::demux::open_typed(Box::new(src), codecs) {
+            let open_res = oxideav_mkv::demux::open_typed(Box::new(src), codecs);
+            if let Some(ov) = synth_overlay.as_ref() {
+                ov.active.store(false, Ordering::Relaxed);
+            }
+            if let Some(d) = defer.as_ref() {
+                d.active.store(false, Ordering::Relaxed);
+            }
+            if let Ok(mut mkv) = open_res {
                 mkv.set_seek_precision(oxideav_mkv::demux::SeekPrecision::Index);
                 let seek_stream = self.seek_idx.unwrap_or(si);
                 let seek_tb = self
@@ -4016,10 +4108,10 @@ impl WebSession {
                     .filter(|tb| tb.is_valid())
                     .unwrap_or_else(|| TimeBase::new(1, 1000));
                 mkv.set_active_streams(&[si]);
-                let _ = mkv.seek_to(seek_stream, seek_tb.ticks_of(from_secs.max(0.0)));
+                let _ = mkv.seek_to(seek_stream, seek_tb.ticks_of(target_seek_secs));
                 let before_len = self.out_queue.len();
                 let mut seen = 0usize;
-                while seen < 256 {
+                while seen < 512 {
                     let Ok(pkt) = mkv.next_packet() else { break };
                     seen += 1;
                     if pkt.stream_index != si {
@@ -4032,6 +4124,9 @@ impl WebSession {
                         .unwrap_or(from_secs);
                     if pts_secs > to_secs {
                         break;
+                    }
+                    if pts_secs < from_secs - 5.0 {
+                        continue;
                     }
                     self.handle_sub_packet(pkt);
                 }

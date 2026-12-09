@@ -12656,8 +12656,10 @@ function closePlayer (opts = {}) {
   p.mseNewStart = null
   p.mseNewEnd = null
   p.mseInFlightItem = null
+  for (const c of p.subCues) { c.closed = true; try { c.bitmap?.close?.() } catch {} }
   p.subCues.length = 0
   p.lastSubBmp = null
+  p.lastSubRect = null
   p.imgData = null
   p.nextAudioFrame = 0
   p.nextAudioCtxTime = 0
@@ -12682,6 +12684,7 @@ function closePlayer (opts = {}) {
   $('pBackdrop').classList.remove('vis')
   const sc = $('pSubCanvas')
   sc.getContext('2d')?.clearRect(0, 0, sc.width, sc.height)
+  if (sc.style) sc.style.visibility = 'hidden'
   sc.width = 0
   sc.height = 0
   const c2d = $('pCanvas')
@@ -13377,14 +13380,24 @@ function openPlayer (entry, at = 0) {
       enterRebuffer()
       return
     }
-    if (Math.abs(drift) > 0.35 && bEnd > 0 && aClock >= b0 && aClock <= bEnd - 0.5 && (pf - (p.lastHardSync || 0)) > 1200) {
+    const hsCooldown = p.hardSyncStreak >= 2 ? 4000 : p.hardSyncStreak === 1 ? 2500 : 1200
+    if (Math.abs(drift) > 0.35 && bEnd > 0 && aClock >= b0 && aClock <= bEnd - 0.5 && (pf - (p.lastHardSync || 0)) > hsCooldown) {
+      if (typeof p.lastHardSyncVt === 'number' && Math.abs(vt - p.lastHardSyncVt) < 0.15) {
+        p.hardSyncStreak = Math.min(3, (p.hardSyncStreak || 0) + 1)
+      } else {
+        p.hardSyncStreak = 0
+      }
       p.lastHardSync = pf
+      p.lastHardSyncVt = aClock
       p.lastMseTime = aClock
       p.lastMseAdvanceWall = pf
       try { video.currentTime = aClock } catch {}
       if (Math.abs(video.playbackRate - 1) > 0.005) video.playbackRate = 1
       if (video.paused) video.play().catch(() => {})
       return
+    }
+    if (p.hardSyncStreak > 0 && typeof p.lastHardSyncVt === 'number' && Math.abs(vt - p.lastHardSyncVt) >= 0.25) {
+      p.hardSyncStreak = 0
     }
     if (drift < -0.35 && (pf - (p.lastAudioResyncWall || 0)) > 1200) {
       if (resyncAudioToVideo(vt)) {
@@ -13711,11 +13724,14 @@ function openPlayer (entry, at = 0) {
     p.mseInFlightItem = null
     p.consumedVideoSec = 0
     p.consumedAudioSec = 0
+    for (const c of p.subCues) { c.closed = true; try { c.bitmap?.close?.() } catch {} }
     p.subCues.length = 0
     p.lastSubBmp = null
+    p.lastSubRect = null
     p.subBackfillRetryKey = ''
     $('pSubText').textContent = ''
     subCtx.clearRect(0, 0, subCanvas.width, subCanvas.height)
+    if (subCanvas.style) subCanvas.style.visibility = 'hidden'
     if (p.useMse) reuseOrSetupMse(targetSecs)
   }
   p.resetMediaOutputs = resetMediaOutputs
@@ -14261,7 +14277,17 @@ function openPlayer (entry, at = 0) {
       p.subCues.push({ kind: 'text', start: m.start, end: m.end, text: m.text })
     } else if (m.type === 'subBitmap') {
       normalizeBitmapSubRgba(m.buf, (m.end || 0) - (m.start || 0))
-      p.subCues.push({ kind: 'bitmap', start: m.start, end: m.end, x: m.x, y: m.y, w: m.w, h: m.h, cw: m.cw, ch: m.ch, buf: m.buf })
+      const cue = { kind: 'bitmap', start: m.start, end: m.end, x: m.x, y: m.y, w: m.w, h: m.h, cw: m.cw, ch: m.ch, buf: m.buf, bitmap: null, closed: false }
+      if (m.w > 0 && m.h > 0 && m.buf && typeof createImageBitmap === 'function' && typeof ImageData === 'function') {
+        try {
+          createImageBitmap(new ImageData(new Uint8ClampedArray(m.buf), m.w, m.h)).then(bmp => {
+            if (cue.closed || player !== p) { try { bmp.close() } catch {} return }
+            cue.bitmap = bmp
+            cue.buf = null
+          }).catch(() => {})
+        } catch {}
+      }
+      p.subCues.push(cue)
     } else if (m.type === 'subNeedsFull') {
       if (player === p) {
         seekTo(currentMediaTime(), { forceFull: true })
@@ -14499,32 +14525,63 @@ function openPlayer (entry, at = 0) {
     }
     let activeBmp = null
     if (p.subCues.length > 0) {
-      p.subCues = p.subCues.filter(c => c.end >= now - 2)
-      const activeTexts = []
-      for (const c of p.subCues) {
+      let writeIdx = 0
+      const expireAt = now - 2
+      for (let i = 0; i < p.subCues.length; i++) {
+        const c = p.subCues[i]
+        if (c.end < expireAt) {
+          c.closed = true
+          if (c.bitmap) { try { c.bitmap.close() } catch {} c.bitmap = null }
+          continue
+        }
+        if (writeIdx !== i) p.subCues[writeIdx] = c
+        writeIdx++
+      }
+      if (writeIdx !== p.subCues.length) p.subCues.length = writeIdx
+      let activeTexts = null
+      for (let i = 0; i < p.subCues.length; i++) {
+        const c = p.subCues[i]
         if (now >= c.start && now <= c.end) {
-          if (c.kind === 'text') activeTexts.push(c.text)
-          else activeBmp = c
+          if (c.kind === 'text') {
+            if (!activeTexts) activeTexts = [c.text]
+            else activeTexts.push(c.text)
+          } else {
+            activeBmp = c
+          }
         }
       }
-      const joined = activeTexts.join('\\n')
+      const joined = activeTexts ? activeTexts.join('\\n') : ''
       if ($('pSubText').textContent !== joined) $('pSubText').textContent = joined
     } else if ($('pSubText').textContent) {
       $('pSubText').textContent = ''
     }
     if (activeBmp !== p.lastSubBmp) {
       p.lastSubBmp = activeBmp
-      if (activeBmp) {
+      const hasPixels = Boolean(activeBmp && activeBmp.w > 0 && activeBmp.h > 0)
+      if (hasPixels) {
+        let resized = false
         if (subCanvas.width !== activeBmp.cw || subCanvas.height !== activeBmp.ch) {
           subCanvas.width = activeBmp.cw
           subCanvas.height = activeBmp.ch
+          p.lastSubRect = null
+          resized = true
         }
-        subCtx.clearRect(0, 0, subCanvas.width, subCanvas.height)
-        if (activeBmp.w > 0 && activeBmp.h > 0) {
+        if (!resized && p.lastSubRect) {
+          subCtx.clearRect(p.lastSubRect.x, p.lastSubRect.y, p.lastSubRect.w, p.lastSubRect.h)
+        }
+        if (activeBmp.bitmap) {
+          subCtx.drawImage(activeBmp.bitmap, activeBmp.x, activeBmp.y)
+        } else if (activeBmp.buf) {
           subCtx.putImageData(new ImageData(new Uint8ClampedArray(activeBmp.buf), activeBmp.w, activeBmp.h), activeBmp.x, activeBmp.y)
         }
-      } else if (subCanvas.width > 0 && subCanvas.height > 0) {
-        subCtx.clearRect(0, 0, subCanvas.width, subCanvas.height)
+        p.lastSubRect = { x: activeBmp.x, y: activeBmp.y, w: activeBmp.w, h: activeBmp.h }
+        if (subCanvas.style && subCanvas.style.visibility !== 'visible') subCanvas.style.visibility = 'visible'
+      } else {
+        if (p.lastSubRect && subCanvas.width > 0 && subCanvas.height > 0) {
+          subCtx.clearRect(p.lastSubRect.x, p.lastSubRect.y, p.lastSubRect.w, p.lastSubRect.h)
+        }
+        p.lastSubRect = null
+        if (subCanvas.style && subCanvas.style.visibility !== 'hidden') subCanvas.style.visibility = 'hidden'
       }
     }
 
@@ -14890,10 +14947,14 @@ $('pSubSel').onchange = () => {
   if (!player) return
   player.subBackfillRetryKey = ''
   player.subStream = Number($('pSubSel').value)
+  for (const c of player.subCues) { c.closed = true; try { c.bitmap?.close?.() } catch {} }
   player.subCues.length = 0
+  player.lastSubBmp = null
+  player.lastSubRect = null
   $('pSubText').textContent = ''
   const sc = $('pSubCanvas')
   if (sc && sc.width > 0 && sc.height > 0) sc.getContext('2d')?.clearRect(0, 0, sc.width, sc.height)
+  if (sc?.style) sc.style.visibility = 'hidden'
   const now = player.currentMediaTime ? player.currentMediaTime() : (player.freeBaseMedia || 0)
   if (player.manifest && player.primed && player.worker) {
     player.worker.postMessage({ cmd: 'setSub', seq: player.seq, subStream: player.subStream, time: now })

@@ -193,6 +193,7 @@ fun AddDeviceSheet(
                                 QuietActionButton(
                                     text = "Copy code",
                                     icon = CopyIcon,
+                                    containerColor = CardBg,
                                     onClick = {
                                         copyText(pair.code)
                                         model.notice.value = "Copied invite code"
@@ -203,6 +204,7 @@ fun AddDeviceSheet(
                                     QuietActionButton(
                                         text = "Copy link",
                                         icon = LinkIcon,
+                                        containerColor = CardBg,
                                         onClick = {
                                             copyText(pair.uri)
                                             model.notice.value = "Copied pairing link"
@@ -308,6 +310,7 @@ private fun IncomingRequestCard(
             QuietActionButton(
                 text = "Deny",
                 enabled = !busy,
+                containerColor = CardBg,
                 onClick = onDeny,
                 modifier = Modifier.weight(1f),
             )
@@ -413,6 +416,7 @@ fun LinkDeviceSheet(
                         }
                         QuietActionButton(
                             text = "Cancel & go back",
+                            containerColor = CardBg,
                             onClick = {
                                 model.pairBusy.value = false
                                 model.pairStatus.value = model.pairStatus.value.copy(joining = null)

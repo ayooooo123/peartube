@@ -780,6 +780,7 @@ fun TvsDialog(model: AppModel) {
                             QuietActionButton(
                                 text = "Scan TV QR code",
                                 icon = QrCodeScannerIcon,
+                                containerColor = CardBg,
                                 onClick = { scanner = true },
                                 modifier = Modifier.fillMaxWidth(),
                             )
@@ -1695,6 +1696,7 @@ private fun TvRemoteConsoleCard(
                 ),
                 modifier = Modifier.weight(1f),
                 shape = RoundedCornerShape(12.dp),
+                colors = fieldColors(),
             )
             Box(
                 modifier = Modifier

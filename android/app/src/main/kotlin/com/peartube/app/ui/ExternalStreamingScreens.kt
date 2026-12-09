@@ -741,7 +741,7 @@ internal fun ExternalCandidateRow(
                     modifier = Modifier
                         .size(34.dp)
                         .clip(CircleShape)
-                        .background(if (recommended) Pearl else CardElevated),
+                        .background(if (recommended) Pearl else CardBg),
                     contentAlignment = Alignment.Center,
                 ) {
                     if (resolving) {
@@ -1760,7 +1760,7 @@ fun ExternalStreamingSettingsSection(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clip(ControlShape)
-                                .background(CardElevated)
+                                .background(CardBg)
                                 .padding(horizontal = 12.dp, vertical = 9.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {

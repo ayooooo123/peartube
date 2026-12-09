@@ -1185,6 +1185,7 @@ private fun WatchFollowChannelDialog(
                     onValueChange = { input = it },
                     placeholder = { Text("@veritasium or https://rumble.com/c/...") },
                     singleLine = true,
+                    colors = fieldColors(),
                     modifier = Modifier.fillMaxWidth(),
                 )
             }

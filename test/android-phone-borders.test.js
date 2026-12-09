@@ -89,11 +89,12 @@ test('Android phone UI uses ListDivider instead of Line in HorizontalDivider and
   const dividerViolations = []
   for (const file of uiFiles()) {
     const src = readUi(file)
-    const calls = [...src.matchAll(/HorizontalDivider\s*\([^)]*\)/g)]
-    for (const match of calls) {
-      if (/\bLine\b/.test(match[0])) {
+    for (const match of src.matchAll(/HorizontalDivider\s*\(/g)) {
+      const end = findClosingParen(src, match.index + match[0].length - 1)
+      const callText = src.slice(match.index, end)
+      if (/\bLine\b/.test(callText)) {
         const line = src.slice(0, match.index).split('\n').length
-        dividerViolations.push(`${file}:${line}: ${match[0].replace(/\s+/g, ' ')}`)
+        dividerViolations.push(`${file}:${line}: ${callText.replace(/\s+/g, ' ')}`)
       }
     }
   }
@@ -119,4 +120,24 @@ test('Android phone UI uses ListDivider instead of Line in HorizontalDivider and
       `${file} must use cardSurface() on cards/panels instead of opticalFrame()`
     )
   }
+})
+
+test('Android phone UI passes fieldColors() to every OutlinedTextField', () => {
+  const missingFieldColors = []
+  for (const file of uiFiles()) {
+    const src = readUi(file)
+    for (const match of src.matchAll(/\bOutlinedTextField\s*\(/g)) {
+      const end = findClosingParen(src, match.index + match[0].length - 1)
+      const callText = src.slice(match.index, end)
+      if (!/\bfieldColors\s*\(\)/.test(callText)) {
+        const line = src.slice(0, match.index).split('\n').length
+        missingFieldColors.push(`${file}:${line}`)
+      }
+    }
+  }
+  assert.deepEqual(
+    missingFieldColors,
+    [],
+    `Found OutlinedTextField missing colors = fieldColors():\n${missingFieldColors.join('\n')}`
+  )
 })

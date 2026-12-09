@@ -1081,6 +1081,7 @@ fun CreatorChannelScreen(
                                     .fillMaxWidth()
                                     .clip(PillShape)
                                     .background(CardBg)
+                                    .border(StrokeHairline, FieldEdge, PillShape)
                                     .padding(horizontal = 14.dp, vertical = 10.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -1331,6 +1332,7 @@ private fun ExternalVideoErrorBody(
                 QuietActionButton(
                     text = "Add to library",
                     icon = AddIcon,
+                    containerColor = CardBg,
                     onClick = onAddToLibrary,
                 )
             }

@@ -434,6 +434,7 @@ fun SettingsScreen(model: AppModel) {
                                                     text = if (vaultBusy) "Locking…" else "Lock Vault Now",
                                                     icon = LockIcon,
                                                     enabled = !vaultBusy,
+                                                    containerColor = CardBg,
                                                     onClick = model::lockVaultNow,
                                                     modifier = Modifier.fillMaxWidth(),
                                                 )
@@ -564,6 +565,7 @@ fun SettingsScreen(model: AppModel) {
                                                     onValueChange = { renameDraft = it },
                                                     singleLine = true,
                                                     placeholder = { Text(currentLabel, color = Dim) },
+                                                    colors = fieldColors(),
                                                     modifier = Modifier.fillMaxWidth(),
                                                 )
                                             },

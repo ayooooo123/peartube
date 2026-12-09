@@ -952,7 +952,7 @@ private fun UpNextSpotlightCard(
         Box(
             modifier = Modifier
                 .clip(PillShape)
-                .background(CardElevated)
+                .background(CardBg)
                 .tactilePress(onClick = onSources)
                 .padding(horizontal = 10.dp, vertical = 6.dp),
         ) {

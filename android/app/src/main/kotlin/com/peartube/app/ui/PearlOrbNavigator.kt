@@ -840,7 +840,7 @@ private fun HiFiMonolithNavigator(
                                     .fillMaxWidth()
                                     .height(barH)
                                     .clip(PillShape)
-                                    .background(CardElevated),
+                                    .background(ListDivider),
                             ) {
                                 Box(
                                     modifier = Modifier

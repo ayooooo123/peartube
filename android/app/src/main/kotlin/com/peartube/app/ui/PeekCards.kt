@@ -1485,12 +1485,14 @@ private fun TonightsPickCardBody(
                     text = "Roll Again",
                     icon = DiceIcon,
                     enabled = canRollAgain,
+                    containerColor = CardBg,
                     onClick = onRollAgain,
                     modifier = Modifier.weight(1f),
                 )
                 PeekGlassPillButton(
                     text = "Details",
                     icon = InfoIcon,
+                    containerColor = CardBg,
                     onClick = {
                         onDismiss()
                         when (pick) {
@@ -1675,13 +1677,14 @@ private fun PeekGlassPillButton(
     modifier: Modifier = Modifier,
     tint: Color = Ink,
     enabled: Boolean = true,
+    containerColor: Color = CardElevated,
 ) {
     val effectiveTint = if (enabled) tint else tint.copy(alpha = 0.45f)
     Row(
         modifier = modifier
             .heightIn(min = 38.dp)
             .clip(PillShape)
-            .background(if (enabled) CardElevated else CardElevated.copy(alpha = 0.50f))
+            .background(if (enabled) containerColor else containerColor.copy(alpha = 0.50f))
             .then(if (enabled) Modifier.clickable(onClick = onClick) else Modifier)
             .padding(horizontal = 10.dp, vertical = 4.dp),
         horizontalArrangement = Arrangement.Center,

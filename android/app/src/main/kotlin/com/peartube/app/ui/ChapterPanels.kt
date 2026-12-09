@@ -133,7 +133,7 @@ private fun ChapterNowCard(
                 fontWeight = FontWeight.Bold,
                 modifier = Modifier.clip(RoundedCornerShape(50)).background(Pearl).padding(horizontal = 8.dp, vertical = 2.dp),
             )
-            ChapterTitle(cur, idx)
+            ChapterTitle(cur, idx, tagBg = CardBg)
             ChapterProgressLine(chapterProgress(cur, positionMs, durationMs))
             Text(
                 when (mode) {
@@ -294,7 +294,7 @@ private fun lengthWords(ms: Long): String {
 }
 
 @Composable
-private fun ChapterTitle(chapter: Chapter, idx: Int, dim: Boolean = false) {
+private fun ChapterTitle(chapter: Chapter, idx: Int, dim: Boolean = false, tagBg: Color = CardElevated) {
     Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
         Text(
             "${idx + 1} ${chapter.title}",
@@ -311,7 +311,7 @@ private fun ChapterTitle(chapter: Chapter, idx: Int, dim: Boolean = false) {
                 color = Ink,
                 fontSize = 9.sp,
                 fontWeight = FontWeight.Bold,
-                modifier = Modifier.clip(RoundedCornerShape(50)).background(CardElevated).padding(horizontal = 6.dp, vertical = 1.dp),
+                modifier = Modifier.clip(RoundedCornerShape(50)).background(tagBg).padding(horizontal = 6.dp, vertical = 1.dp),
             )
         }
     }

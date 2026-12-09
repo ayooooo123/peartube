@@ -380,7 +380,7 @@ private fun QuietFilterPill(
         modifier = Modifier
             .height(30.dp)
             .clip(PillShape)
-            .background(if (selected) CardElevated else CardBg)
+            .background(CardElevated)
             .then(
                 if (selected) Modifier.border(0.75.dp, Pearl.copy(alpha = 0.45f), PillShape)
                 else Modifier,

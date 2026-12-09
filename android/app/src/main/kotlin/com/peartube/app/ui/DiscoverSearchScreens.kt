@@ -2669,7 +2669,7 @@ private fun CreatorSuggestionRow(
             Box(
                 modifier = Modifier
                     .clip(PillShape)
-                    .background(if (primary) Pearl else CardElevated)
+                    .background(if (primary) Pearl else CardBg)
                     .clickable(enabled = !busy, onClick = onFollow)
                     .padding(horizontal = 12.dp, vertical = 6.dp),
                 contentAlignment = Alignment.Center,
@@ -5133,10 +5133,12 @@ fun SearchScreen(
                                         SearchCompactActionPill(
                                             label = "Sources",
                                             onClick = { openScope(SearchScope.Sources) },
+                                            containerColor = CardBg,
                                         )
                                         SearchCompactActionPill(
                                             label = "Relays",
                                             onClick = { openScope(SearchScope.Relays) },
+                                            containerColor = CardBg,
                                         )
                                     }
                                 }
@@ -6355,10 +6357,11 @@ private fun SearchScopePill(
 private fun SearchCompactActionPill(
     label: String,
     onClick: () -> Unit,
+    containerColor: Color = CardElevated,
 ) {
     Box(
         modifier = Modifier
-            .cardSurface(PillShape)
+            .cardSurface(PillShape, containerColor)
             .clickable(onClick = onClick)
             .padding(horizontal = 12.dp, vertical = 6.dp),
         contentAlignment = Alignment.Center,
@@ -6689,7 +6692,7 @@ private fun SoulseekResultCard(
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             PrimaryLightButton(text = "Save album", onClick = onSave)
             if (item.peer.isNotBlank()) {
-                QuietActionButton(text = "Browse shelf", onClick = onBrowseShelf)
+                QuietActionButton(text = "Browse shelf", onClick = onBrowseShelf, containerColor = CardBg)
             }
         }
     }
@@ -6806,8 +6809,8 @@ private fun YouTubeResultCard(
                 }
             }
             PrimaryLightButton(text = "Watch", icon = WatchIcon, onClick = onWatch)
-            QuietActionButton(text = "Save", onClick = onSave)
-            QuietActionButton(text = "Edit", onClick = onEdit)
+            QuietActionButton(text = "Save", onClick = onSave, containerColor = CardBg)
+            QuietActionButton(text = "Edit", onClick = onEdit, containerColor = CardBg)
         }
     }
 }
@@ -6927,8 +6930,8 @@ private fun RumbleResultCard(
         }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             PrimaryLightButton(text = "Watch", icon = PlayIcon, onClick = onWatch)
-            QuietActionButton(text = "Save", onClick = onSaveVideo)
-            QuietActionButton(text = "Audio", onClick = onSaveAudio)
+            QuietActionButton(text = "Save", onClick = onSaveVideo, containerColor = CardBg)
+            QuietActionButton(text = "Audio", onClick = onSaveAudio, containerColor = CardBg)
         }
     }
 }

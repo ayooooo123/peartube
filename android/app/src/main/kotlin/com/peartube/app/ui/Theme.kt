@@ -407,6 +407,7 @@ fun QuietActionButton(
     icon: ImageVector? = null,
     active: Boolean = false,
     enabled: Boolean = true,
+    containerColor: Color = CardElevated,
 ) {
     OutlinedButton(
         onClick = onClick,
@@ -414,7 +415,7 @@ fun QuietActionButton(
         shape = ControlShape,
         border = if (active) BorderStroke(1.dp, Brand.copy(alpha = 0.55f)) else null,
         colors = ButtonDefaults.outlinedButtonColors(
-            containerColor = if (active) Brand.copy(alpha = 0.16f) else CardElevated,
+            containerColor = if (active) Brand.copy(alpha = 0.16f) else containerColor,
             contentColor = Ink,
             disabledContainerColor = CardBg,
             disabledContentColor = Dim,

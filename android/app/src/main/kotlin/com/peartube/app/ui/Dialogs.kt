@@ -353,6 +353,7 @@ fun UnderTheHoodSheet(
                             segments = 16,
                             activeColor = BrandHover,
                             warnColor = Warn,
+                            trackColor = CardBg,
                             barHeight = 5.dp,
                         )
                     }
@@ -924,7 +925,7 @@ fun AddToLibrarySheet(
                             val (kindBg, kindFg) = when (detected) {
                                 DetectedMediaKind.Music -> Accent.copy(alpha = 0.16f) to Accent
                                 DetectedMediaKind.Podcast -> Warn.copy(alpha = 0.16f) to Warn
-                                DetectedMediaKind.Video -> CardElevated to Ink
+                                DetectedMediaKind.Video -> CardBg to Ink
                             }
                             Box(
                                 Modifier

@@ -484,12 +484,14 @@ fun SettingsScreen(model: AppModel) {
                                     val ownerCount = remember(linkedWriters) {
                                         linkedWriters.count { it.role.equals("owner", ignoreCase = true) }
                                     }
+                                    val hasAccountAdmin = identity?.role.equals("owner", ignoreCase = true) ||
+                                        (vault.configured && !vault.locked)
                                     Column(verticalArrangement = Arrangement.spacedBy(0.dp)) {
                                         linkedWriters.forEachIndexed { idx, writer ->
                                             if (idx > 0) HorizontalDivider(thickness = 0.5.dp, color = Line.copy(alpha = 0.45f))
                                             val customAlias = writer.alias.takeIf { it.isNotBlank() && !it.equals("primary", ignoreCase = true) }
                                             val label = customAlias ?: if (writer.selfDevice) "This device" else "Device ${writer.key.take(6)}"
-                                            val canRemove = !writer.selfDevice && (!writer.role.equals("owner", ignoreCase = true) || ownerCount > 1)
+                                            val canRemove = !writer.selfDevice && (!writer.role.equals("owner", ignoreCase = true) || ownerCount > 1 || hasAccountAdmin)
                                             Row(
                                                 modifier = Modifier
                                                     .fillMaxWidth()

@@ -42,6 +42,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
@@ -50,6 +51,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -90,6 +92,8 @@ import com.peartube.app.CinemaDiscoverItem
 import com.peartube.app.CinemaEpisodeMeta
 import com.peartube.app.CinemaTitleMeta
 import com.peartube.app.CreatorSuggestion
+import com.peartube.app.CreatorsShelfLogic
+import com.peartube.app.CreatorsVideoShelf
 import com.peartube.app.DiscoverCreator
 import com.peartube.app.DiscoverItem
 import com.peartube.app.DownloadProgress
@@ -117,6 +121,7 @@ import com.peartube.app.resolveCinemaHeroImageCandidates
 import com.peartube.app.indexLetter
 import com.peartube.app.isSaved
 import com.peartube.app.nextEpisodeForSeries
+import com.peartube.app.normalizeDiscoverUrlKey
 import com.peartube.app.pickSurpriseVideo
 import com.peartube.app.plural
 import com.peartube.app.effectiveLoopbackApiUrl
@@ -144,15 +149,6 @@ private enum class WatchFilter(val label: String) {
     Creators("Creators"),
     Clips("Clips"),
 }
-
-private val WATCH_CREATOR_SOURCES = listOf(
-    "" to "All",
-    "youtube" to "YouTube",
-    "rumble" to "Rumble",
-    "odysee" to "Odysee",
-    "peertube" to "PeerTube",
-    "soundcloud" to "SoundCloud",
-)
 
 @Composable
 fun WatchScreen(
@@ -205,6 +201,7 @@ fun WatchScreen(
         when (filter) {
             WatchFilter.Creators -> {
                 model.loadDiscoverCreators(autoLoadFeed = true)
+                model.loadCreatorsShelves(force = false)
                 if (!settings.privateRouting) {
                     model.loadFeaturedCreatorsIfNeeded()
                 }
@@ -823,6 +820,7 @@ fun WatchScreen(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun WatchCreatorsBrowser(
     model: AppModel,
@@ -836,236 +834,903 @@ private fun WatchCreatorsBrowser(
     onOpenFollowDialog: () -> Unit,
 ) {
     val status by model.status.collectAsState()
+    val settings by model.settings.collectAsState()
+    val plugins by model.plugins.collectAsState()
+    val entries by model.entries.collectAsState()
+    val acquireJobs by model.acquireJobs.collectAsState()
+    val submittingIds by model.discoverSubmittingIds.collectAsState()
+    val shelfResults by model.creatorsShelfResults.collectAsState()
+    val shelvesLoading by model.creatorsShelvesLoading.collectAsState()
+    val shelvesError by model.creatorsShelvesError.collectAsState()
+    val topicFilter by model.creatorsTopicFilter.collectAsState()
+
     val apiBase = effectiveLoopbackApiUrl(status?.apiUrl ?: model.loopbackApi.baseUrl())
-    fun absUrl(raw: String): String {
-        val clean = raw.trim()
-        if (clean.isEmpty()) return ""
-        return when {
-            clean.startsWith("//") -> "https:$clean"
-            clean.startsWith("/") && !apiBase.isNullOrBlank() -> "$apiBase$clean"
-            else -> clean
-        }
-    }
-    val filteredItems = remember(feedItems, sourceFilter) {
-        if (sourceFilter.isBlank()) feedItems
-        else feedItems.filter { it.source.equals(sourceFilter, ignoreCase = true) }
-    }
-    val followedUrls = remember(creators) { creators.map { it.url.lowercase(Locale.ROOT) }.toSet() }
-    val followedIds = remember(creators) { creators.map { it.id }.toSet() }
+    val privateRouting = settings.privateRouting
 
-    LazyColumn(
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(top = 8.dp, bottom = bottomPadding),
-        verticalArrangement = Arrangement.spacedBy(18.dp),
+    LaunchedEffect(sourceFilter, topicFilter, privateRouting, status?.apiUrl) {
+        model.loadCreatorsShelves(force = false)
+    }
+
+    val configuredPlatforms = remember(plugins, creators) {
+        CreatorsShelfLogic.resolveConfiguredPlatforms(
+            plugins = plugins,
+            followedCreators = creators,
+        )
+    }
+    val platformChips = remember(configuredPlatforms, creators, feedItems) {
+        CreatorsShelfLogic.buildPlatformChips(
+            configuredPlatforms = configuredPlatforms,
+            followedCreators = creators,
+            feedItems = feedItems,
+        )
+    }
+    val shelfSpecs = remember(configuredPlatforms, sourceFilter, topicFilter) {
+        CreatorsShelfLogic.buildShelfSpecs(
+            configuredPlatforms = configuredPlatforms,
+            sourceFilter = sourceFilter,
+            topicFilter = topicFilter,
+        )
+    }
+    val bundle = remember(
+        feedItems,
+        creators,
+        shelfSpecs,
+        shelfResults,
+        sourceFilter,
+        topicFilter,
+        privateRouting,
     ) {
-        // Followed channels avatar rail + Follow CTA
-        item(key = "watch-creators-rail") {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Text(
-                        text = if (creators.isEmpty()) "Channels" else "Following",
-                        color = Ink,
-                        fontSize = 18.sp,
-                        fontWeight = FontWeight.Bold,
-                    )
-                    Row(
-                        modifier = Modifier
-                            .clip(PillShape)
-                            .background(Pearl)
-                            .clickable(enabled = !followBusy, onClick = onOpenFollowDialog)
-                            .padding(horizontal = 12.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        Icon(AddIcon, null, tint = PearlInk, modifier = Modifier.size(14.dp))
-                        Text("Follow channel", color = PearlInk, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                    }
-                }
-                if (creators.isNotEmpty()) {
-                    LazyRow(
-                        contentPadding = PaddingValues(horizontal = 20.dp),
-                        horizontalArrangement = Arrangement.spacedBy(14.dp),
-                    ) {
-                        items(creators, key = { it.id.ifBlank { it.url } }) { creator ->
-                            Column(
-                                modifier = Modifier
-                                    .width(72.dp)
-                                    .clickable {
-                                        model.openCreatorChannel(
-                                            url = creator.url,
-                                            source = creator.source,
-                                            name = creator.displayName,
-                                            creatorId = creator.id,
-                                        )
-                                    },
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                LoopbackAvatar(
-                                    apiUrl = apiBase,
-                                    path = creator.avatar,
-                                    name = creator.displayName,
-                                    source = creator.source,
-                                    modifier = Modifier.size(56.dp),
-                                )
-                                Text(
-                                    text = creator.displayName,
-                                    color = Ink,
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        CreatorsShelfLogic.buildFeedBundle(
+            followedFeedItems = feedItems,
+            followedCreators = creators,
+            shelfSpecs = shelfSpecs,
+            shelfResults = shelfResults,
+            sourceFilter = sourceFilter,
+            topicFilter = topicFilter,
+            privateRouting = privateRouting,
+            recommendedLimit = 6,
+            shelfItemLimit = 12,
+        )
+    }
 
-        // Source filter chips when there are followed creators or feed items
-        if (creators.isNotEmpty() || feedItems.isNotEmpty()) {
-            item(key = "watch-creators-sources") {
-                LazyRow(
-                    contentPadding = PaddingValues(horizontal = 20.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    items(WATCH_CREATOR_SOURCES, key = { it.first }) { (src, label) ->
-                        val active = sourceFilter.equals(src, ignoreCase = true)
-                        Box(
-                            modifier = Modifier
-                                .clip(PillShape)
-                                .background(if (active) Pearl else CardBg)
-                                .clickable { model.setDiscoverSourceFilter(src) }
-                                .padding(horizontal = 13.dp, vertical = 6.dp),
-                        ) {
-                            Text(
-                                text = label,
-                                color = if (active) PearlInk else Dim,
-                                fontSize = 12.sp,
-                                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
-                            )
-                        }
-                    }
-                }
-            }
+    val libraryIds = remember(entries) {
+        entries.map { it.id.lowercase(Locale.ROOT) }.toSet()
+    }
+    val activeAcquireIds = remember(acquireJobs) {
+        acquireJobs.filter { it.isActive }.map { it.id.lowercase(Locale.ROOT) }.filter { it.isNotBlank() }.toSet()
+    }
+    val followedAvatarById = remember(creators) {
+        creators.filter { it.id.isNotBlank() && it.avatar.isNotBlank() }.associate { it.id to it.avatar }
+    }
+    val followedAvatarByName = remember(creators) {
+        creators.filter { it.displayName.isNotBlank() && it.avatar.isNotBlank() }
+            .associate { "${it.source.lowercase(Locale.ROOT)}:${it.displayName.lowercase(Locale.ROOT)}" to it.avatar }
+    }
+    fun resolveCreatorAvatar(item: DiscoverItem): String {
+        if (item.creatorId.isNotBlank()) {
+            followedAvatarById[item.creatorId]?.let { return it }
         }
+        if (item.creatorName.isNotBlank()) {
+            followedAvatarByName["${item.source.lowercase(Locale.ROOT)}:${item.creatorName.lowercase(Locale.ROOT)}"]
+                ?.let { return it }
+        }
+        return ""
+    }
 
-        // Latest feed rows from followed YouTube / Rumble / Odysee / PeerTube creators
-        if (loading && filteredItems.isEmpty()) {
-            item(key = "watch-creators-loading") {
-                Row(
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 18.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    CircularProgressIndicator(color = BrandHover, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
-                    Text("Loading channel feed…", color = Dim, fontSize = 14.sp)
-                }
-            }
-        } else if (filteredItems.isNotEmpty()) {
-            item(key = "watch-creators-feed-head") {
-                SectionHeader("Latest videos")
-            }
-            items(filteredItems.take(30), key = { "wcf-${it.id}" }) { item ->
-                WatchCreatorFeedRow(
-                    item = item,
-                    thumbUrl = absUrl(item.thumbnail),
-                    onPlay = {
-                        model.openExternalVideo(
-                            url = item.url,
-                            source = item.source,
-                            title = item.title,
-                        )
-                    },
-                    onOpenChannel = {
-                        model.openCreatorChannel(
-                            url = item.creatorUrl,
-                            source = item.source,
-                            name = item.creatorName,
-                            creatorId = item.creatorId,
-                        )
-                    },
-                    onSave = { model.addDiscoverItemToLibrary(item) },
+    val followedUrls = remember(creators) { creators.map { normalizeDiscoverUrlKey(it.url) }.filter { it.isNotBlank() }.toSet() }
+    val followedIds = remember(creators) { creators.map { it.id }.filter { it.isNotBlank() }.toSet() }
+    val followedNames = remember(creators) {
+        creators.map { "${it.source.lowercase(Locale.ROOT)}:${it.displayName.lowercase(Locale.ROOT)}" }.toSet()
+    }
+
+    val discoverChannels = remember(bundle.discoveredCreators, featured, sourceFilter, followedIds, followedUrls, followedNames, privateRouting) {
+        if (privateRouting) return@remember emptyList<WatchCreatorChannelCandidate>()
+        val seen = LinkedHashSet<String>()
+        val out = ArrayList<WatchCreatorChannelCandidate>()
+        bundle.discoveredCreators.forEach { c ->
+            val src = c.source.trim().lowercase(Locale.ROOT)
+            if (sourceFilter.isNotBlank() && !src.equals(sourceFilter, ignoreCase = true)) return@forEach
+            val urlKey = normalizeDiscoverUrlKey(c.url)
+            val nameKey = "$src:${c.displayName.lowercase(Locale.ROOT)}"
+            val key = if (urlKey.isNotEmpty()) "$src:$urlKey" else nameKey
+            if (seen.add(key)) {
+                out.add(
+                    WatchCreatorChannelCandidate(
+                        id = c.id,
+                        name = c.displayName,
+                        handle = c.handle,
+                        url = c.url,
+                        source = src,
+                        avatar = c.avatar,
+                        subscribers = c.subscriberText,
+                        followed = c.followed || (c.id.isNotBlank() && c.id in followedIds) ||
+                            (urlKey.isNotEmpty() && urlKey in followedUrls) || nameKey in followedNames,
+                    ),
                 )
             }
         }
-
-        // Suggested YouTube & Rumble channels to browse right away
-        if (featured.isNotEmpty()) {
-            item(key = "watch-creators-featured-head") {
-                SectionHeader(if (creators.isEmpty()) "Browse YouTube & Rumble Channels" else "Discover more channels")
+        featured.forEach { s ->
+            val src = s.source.trim().lowercase(Locale.ROOT)
+            if (sourceFilter.isNotBlank() && !src.equals(sourceFilter, ignoreCase = true)) return@forEach
+            val urlKey = normalizeDiscoverUrlKey(s.url)
+            val nameKey = "$src:${s.name.lowercase(Locale.ROOT)}"
+            val key = if (urlKey.isNotEmpty()) "$src:$urlKey" else nameKey
+            if (seen.add(key)) {
+                out.add(
+                    WatchCreatorChannelCandidate(
+                        id = s.id,
+                        name = s.name,
+                        handle = s.handle,
+                        url = s.url,
+                        source = src,
+                        avatar = s.avatarUrl,
+                        subscribers = s.subscribers,
+                        followed = (s.id.isNotBlank() && s.id in followedIds) ||
+                            (urlKey.isNotEmpty() && urlKey in followedUrls) || nameKey in followedNames,
+                    ),
+                )
             }
-            items(featured.take(12), key = { "wfeat-${it.id.ifBlank { it.url }}" }) { suggestion ->
-                val isFollowed = suggestion.id in followedIds || suggestion.url.lowercase(Locale.ROOT) in followedUrls
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 20.dp)
-                        .clip(CardShape)
-                        .background(CardBg)
-                        .clickable {
-                            model.openCreatorChannel(
-                                url = suggestion.url,
-                                source = suggestion.source,
-                                name = suggestion.name,
-                                creatorId = suggestion.id,
+        }
+        out.take(16)
+    }
+
+    fun isItemInLibrary(item: DiscoverItem): Boolean =
+        item.inLibrary || (item.acquireId.isNotBlank() && item.acquireId.lowercase(Locale.ROOT) in libraryIds)
+
+    fun isItemSaving(item: DiscoverItem): Boolean =
+        item.id in submittingIds ||
+            (item.acquireId.isNotBlank() && item.acquireId.lowercase(Locale.ROOT) in activeAcquireIds)
+
+    fun openVideo(item: DiscoverItem) {
+        model.openExternalVideo(
+            url = item.url,
+            source = item.source,
+            title = item.title,
+        )
+    }
+
+    fun openChannel(item: DiscoverItem) {
+        if (item.creatorUrl.isBlank() && item.creatorId.isBlank() && item.url.isBlank()) return
+        model.openCreatorChannel(
+            url = item.creatorUrl.ifBlank { item.url },
+            source = item.source,
+            name = item.creatorName,
+            creatorId = item.creatorId,
+        )
+    }
+
+    val isRefreshing = (loading || shelvesLoading) && (bundle.recommended.isNotEmpty() || bundle.shelves.isNotEmpty())
+    val showSkeleton = (loading || shelvesLoading) && bundle.recommended.isEmpty() && bundle.shelves.isEmpty()
+
+    PullToRefreshBox(
+        isRefreshing = isRefreshing,
+        onRefresh = { model.refreshWatchCreators() },
+        modifier = Modifier.fillMaxSize(),
+    ) {
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(top = 6.dp, bottom = bottomPadding),
+            verticalArrangement = Arrangement.spacedBy(18.dp),
+        ) {
+            // 1. Followed channels compact avatar rail + Follow CTA
+            item(key = "watch-creators-rail") {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(
+                                text = if (creators.isEmpty()) "Channels" else "Following",
+                                color = Ink,
+                                fontSize = 18.sp,
+                                fontWeight = FontWeight.Bold,
+                                letterSpacing = (-0.2).sp,
                             )
+                            if (creators.isNotEmpty()) {
+                                Box(
+                                    modifier = Modifier
+                                        .clip(PillShape)
+                                        .background(CardElevated)
+                                        .padding(horizontal = 8.dp, vertical = 2.dp),
+                                ) {
+                                    Text(
+                                        text = creators.size.toString(),
+                                        color = Dim,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                }
+                            }
                         }
-                        .padding(horizontal = 12.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    ExternalAvatar(
-                        url = absUrl(suggestion.avatarUrl),
-                        name = suggestion.name,
-                        accent = sourceAccentColor(suggestion.source),
-                        modifier = Modifier.size(44.dp),
-                    )
-                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text(
-                            text = suggestion.name,
-                            color = Ink,
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        Text(
-                            text = listOf(
-                                suggestion.source.replaceFirstChar { it.uppercase() },
-                                suggestion.subscribers,
-                            ).filter { it.isNotBlank() }.joinToString(" · "),
-                            color = Dim,
-                            fontSize = 12.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    Box(
-                        modifier = Modifier
-                            .clip(PillShape)
-                            .background(if (isFollowed) Color.Transparent else CardElevated)
-                            .clickable(enabled = !followBusy && !isFollowed) {
-                                model.followDiscoverCreator(
-                                    input = suggestion.url,
-                                    name = suggestion.name,
-                                    source = suggestion.source,
-                                    channelId = suggestion.id,
-                                    handle = suggestion.handle,
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(32.dp)
+                                    .clip(CircleShape)
+                                    .background(CardBg)
+                                    .border(0.75.dp, Line, CircleShape)
+                                    .clickable(enabled = !shelvesLoading && !loading) {
+                                        model.refreshWatchCreators()
+                                    },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    imageVector = ReplayIcon,
+                                    contentDescription = "Refresh creators feed",
+                                    tint = Dim,
+                                    modifier = Modifier.size(16.dp),
                                 )
                             }
-                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                            Row(
+                                modifier = Modifier
+                                    .clip(PillShape)
+                                    .background(Pearl)
+                                    .clickable(enabled = !followBusy, onClick = onOpenFollowDialog)
+                                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Icon(AddIcon, null, tint = PearlInk, modifier = Modifier.size(14.dp))
+                                Text("Follow", color = PearlInk, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                    }
+                    if (creators.isNotEmpty()) {
+                        LazyRow(
+                            contentPadding = PaddingValues(horizontal = 16.dp),
+                            horizontalArrangement = Arrangement.spacedBy(14.dp),
+                        ) {
+                            items(creators, key = { "fc-${it.id.ifBlank { it.url }}" }) { creator ->
+                                val ringTint = sourceAccentColor(creator.source).copy(alpha = 0.55f)
+                                Column(
+                                    modifier = Modifier
+                                        .width(68.dp)
+                                        .clickable {
+                                            model.openCreatorChannel(
+                                                url = creator.url,
+                                                source = creator.source,
+                                                name = creator.displayName,
+                                                creatorId = creator.id,
+                                            )
+                                        },
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(5.dp),
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(56.dp)
+                                            .clip(CircleShape)
+                                            .border(1.5.dp, ringTint, CircleShape)
+                                            .padding(2.5.dp),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        LoopbackAvatar(
+                                            apiUrl = apiBase,
+                                            path = creator.avatar,
+                                            name = creator.displayName,
+                                            source = creator.source,
+                                            modifier = Modifier.fillMaxSize(),
+                                        )
+                                    }
+                                    Text(
+                                        text = creator.displayName,
+                                        color = Ink,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        textAlign = TextAlign.Center,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 2. Platform & Topic filter chips
+            item(key = "watch-creators-filters") {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    LazyRow(
+                        contentPadding = PaddingValues(horizontal = 16.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        items(platformChips, key = { "plat-${it.first}" }) { (src, label) ->
+                            val active = sourceFilter.equals(src, ignoreCase = true)
+                            Row(
+                                modifier = Modifier
+                                    .clip(PillShape)
+                                    .background(if (active) Pearl else CardBg)
+                                    .border(
+                                        width = 0.75.dp,
+                                        color = if (active) Color.Transparent else Line,
+                                        shape = PillShape,
+                                    )
+                                    .clickable { model.setDiscoverSourceFilter(src) }
+                                    .padding(horizontal = 13.dp, vertical = 7.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                if (src.isNotBlank()) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(7.dp)
+                                            .clip(CircleShape)
+                                            .background(sourceAccentColor(src)),
+                                    )
+                                }
+                                Text(
+                                    text = label,
+                                    color = if (active) PearlInk else Ink.copy(alpha = 0.86f),
+                                    fontSize = 12.5.sp,
+                                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                    }
+                    if (!privateRouting && !sourceFilter.equals("soundcloud", ignoreCase = true)) {
+                        LazyRow(
+                            contentPadding = PaddingValues(horizontal = 16.dp),
+                            horizontalArrangement = Arrangement.spacedBy(7.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            items(CreatorsShelfLogic.TOPIC_CHIPS, key = { "topic-${it.first}" }) { (topicKey, label) ->
+                                val active = topicFilter.equals(topicKey, ignoreCase = true)
+                                Box(
+                                    modifier = Modifier
+                                        .clip(PillShape)
+                                        .background(if (active) CardElevated else CardBg.copy(alpha = 0.72f))
+                                        .border(
+                                            width = 0.75.dp,
+                                            color = if (active) BrandHover.copy(alpha = 0.65f) else Line.copy(alpha = 0.6f),
+                                            shape = PillShape,
+                                        )
+                                        .clickable { model.setCreatorsTopicFilter(topicKey) }
+                                        .padding(horizontal = 11.dp, vertical = 5.dp),
+                                ) {
+                                    Text(
+                                        text = label,
+                                        color = if (active) BrandHover else Dim,
+                                        fontSize = 11.5.sp,
+                                        fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                                        maxLines = 1,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Private routing banner (never fires clearnet discover.browse)
+            if (privateRouting) {
+                item(key = "watch-creators-private-banner") {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp)
+                            .clip(CardShape)
+                            .background(CardBg)
+                            .border(0.75.dp, Warn.copy(alpha = 0.40f), CardShape)
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(8.dp)
+                                .clip(CircleShape)
+                                .background(Warn),
+                        )
+                        Text(
+                            text = "Private routing is on · Clearnet discovery paused; showing followed channels only.",
+                            color = Dim,
+                            fontSize = 12.sp,
+                            lineHeight = 17.sp,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
+            }
+
+            // Loading skeletons while Wave 1 HRPC browse resolves
+            if (showSkeleton) {
+                item(key = "watch-creators-loading-head") {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        CircularProgressIndicator(color = BrandHover, strokeWidth = 2.dp, modifier = Modifier.size(16.dp))
+                        Text(
+                            text = "Loading recommended videos…",
+                            color = Dim,
+                            fontSize = 13.sp,
+                        )
+                    }
+                }
+                items(2, key = { "watch-creators-skel-$it" }) {
+                    WatchCreatorVideoCardSkeleton(modifier = Modifier.padding(horizontal = 16.dp))
+                }
+            }
+
+            // Error + Retry card if initial HRPC browse failed with nothing cached
+            if (!showSkeleton && shelvesError != null && bundle.recommended.isEmpty() && bundle.shelves.isEmpty()) {
+                item(key = "watch-creators-error") {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp)
+                            .clip(CardShape)
+                            .background(CardBg)
+                            .border(0.75.dp, Line, CardShape)
+                            .padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         Text(
-                            text = if (isFollowed) "Following" else "Follow",
-                            color = if (isFollowed) Dim else Ink,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium,
+                            text = "Couldn't load videos right now",
+                            color = Ink,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(
+                            text = shelvesError.orEmpty(),
+                            color = Dim,
+                            fontSize = 12.5.sp,
+                            lineHeight = 18.sp,
+                        )
+                        Row(
+                            modifier = Modifier
+                                .clip(PillShape)
+                                .background(Pearl)
+                                .clickable { model.refreshWatchCreators() }
+                                .padding(horizontal = 14.dp, vertical = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Icon(ReplayIcon, null, tint = PearlInk, modifier = Modifier.size(14.dp))
+                            Text("Retry", color = PearlInk, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                }
+            }
+
+            // Empty state when private routing is on and user follows 0 creators (or filtered empty)
+            if (!showSkeleton && shelvesError == null && bundle.recommended.isEmpty() && bundle.shelves.isEmpty()) {
+                item(key = "watch-creators-empty") {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp)
+                            .clip(CardShape)
+                            .background(CardBg)
+                            .border(0.75.dp, Line, CardShape)
+                            .padding(20.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Text(
+                            text = if (privateRouting) "No followed videos yet" else "No videos match this filter yet",
+                            color = Ink,
+                            fontSize = 15.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(
+                            text = if (privateRouting) {
+                                "Follow a YouTube, Rumble, Odysee, or PeerTube channel to build your feed."
+                            } else {
+                                "Try switching platform or topic, or pull down to refresh."
+                            },
+                            color = Dim,
+                            fontSize = 12.5.sp,
+                            textAlign = TextAlign.Center,
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            if (sourceFilter.isNotBlank() || topicFilter.isNotBlank()) {
+                                Box(
+                                    modifier = Modifier
+                                        .clip(PillShape)
+                                        .background(CardElevated)
+                                        .clickable {
+                                            model.setDiscoverSourceFilter("")
+                                            model.setCreatorsTopicFilter("")
+                                        }
+                                        .padding(horizontal = 14.dp, vertical = 8.dp),
+                                ) {
+                                    Text("Show all", color = Ink, fontSize = 12.5.sp, fontWeight = FontWeight.Medium)
+                                }
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .clip(PillShape)
+                                    .background(Pearl)
+                                    .clickable(enabled = !followBusy, onClick = onOpenFollowDialog)
+                                    .padding(horizontal = 14.dp, vertical = 8.dp),
+                            ) {
+                                Text("Follow channel", color = PearlInk, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 3. Recommended Videos Feed (YouTube / Rumble style full-width 16:9 cards)
+            if (bundle.recommended.isNotEmpty()) {
+                val recTitle = when {
+                    topicFilter.isNotEmpty() -> {
+                        val tLabel = CreatorsShelfLogic.TOPIC_CHIPS
+                            .firstOrNull { it.first.equals(topicFilter, ignoreCase = true) }
+                            ?.second
+                            ?: topicFilter.replaceFirstChar { it.uppercase(Locale.ROOT) }
+                        if (sourceFilter.isNotEmpty()) "$tLabel on ${CreatorsShelfLogic.platformLabel(sourceFilter)}" else tLabel
+                    }
+                    sourceFilter.isNotEmpty() -> "Recommended on ${CreatorsShelfLogic.platformLabel(sourceFilter)}"
+                    else -> "Recommended for You"
+                }
+                item(key = "watch-creators-rec-head") {
+                    SectionHeader(title = recTitle, horizontalPadding = 16.dp)
+                }
+                items(
+                    items = bundle.recommended,
+                    key = { "wrec-${CreatorsShelfLogic.canonicalVideoKey(it).ifBlank { it.id }}" },
+                ) { item ->
+                    WatchCreatorRecommendedCard(
+                        item = item,
+                        apiUrl = apiBase,
+                        creatorAvatarPath = resolveCreatorAvatar(item),
+                        inLibrary = isItemInLibrary(item),
+                        isSaving = isItemSaving(item),
+                        onPlay = { openVideo(item) },
+                        onOpenChannel = { openChannel(item) },
+                        onSaveVideo = { model.addDiscoverItemToLibrary(item, audioOverride = false) },
+                        onSaveAudio = { model.addDiscoverItemToLibrary(item, audioOverride = true) },
+                        modifier = Modifier.padding(horizontal = 16.dp),
+                    )
+                }
+            }
+
+            // 4. Horizontal Video Shelves by Platform & Topic
+            if (bundle.shelves.isNotEmpty()) {
+                items(
+                    items = bundle.shelves,
+                    key = { "wshelf-${it.id}" },
+                ) { shelf ->
+                    WatchCreatorVideoShelfRow(
+                        shelf = shelf,
+                        apiUrl = apiBase,
+                        showPlatformAction = shelf.source.isNotBlank() && sourceFilter.isBlank() && shelf.id.startsWith("platform:"),
+                        isItemInLibrary = ::isItemInLibrary,
+                        isItemSaving = ::isItemSaving,
+                        onSeePlatform = { model.setDiscoverSourceFilter(shelf.source) },
+                        onPlay = ::openVideo,
+                        onOpenChannel = ::openChannel,
+                        onSave = { model.addDiscoverItemToLibrary(it, audioOverride = false) },
+                    )
+                }
+            }
+
+            // 5. Discover Channels shelf (secondary, compact horizontal cards at bottom)
+            if (discoverChannels.isNotEmpty()) {
+                item(key = "watch-creators-discover-channels") {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        SectionHeader(
+                            title = if (creators.isEmpty()) "Discover channels" else "More channels to follow",
+                            horizontalPadding = 16.dp,
+                        )
+                        LazyRow(
+                            contentPadding = PaddingValues(horizontal = 16.dp),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            items(
+                                items = discoverChannels,
+                                key = { "wch-${it.source}-${it.id.ifBlank { it.url }}" },
+                            ) { candidate ->
+                                WatchCreatorChannelCard(
+                                    candidate = candidate,
+                                    apiUrl = apiBase,
+                                    followBusy = followBusy,
+                                    onOpen = {
+                                        model.openCreatorChannel(
+                                            url = candidate.url,
+                                            source = candidate.source,
+                                            name = candidate.name,
+                                            creatorId = candidate.id,
+                                        )
+                                    },
+                                    onFollow = {
+                                        model.followDiscoverCreator(
+                                            input = candidate.url,
+                                            name = candidate.name,
+                                            source = candidate.source,
+                                            channelId = candidate.id.takeIf { it.isNotBlank() },
+                                            handle = candidate.handle.takeIf { it.isNotBlank() },
+                                        )
+                                    },
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private data class WatchCreatorChannelCandidate(
+    val id: String,
+    val name: String,
+    val handle: String,
+    val url: String,
+    val source: String,
+    val avatar: String,
+    val subscribers: String,
+    val followed: Boolean,
+)
+
+private fun formatDiscoverVideoMeta(item: DiscoverItem, includeCreator: Boolean): String {
+    val parts = buildList {
+        if (includeCreator && item.creatorName.isNotBlank()) {
+            add(item.creatorName)
+        }
+        if (item.isLive) {
+            val watching = item.watchingNow?.takeIf { it > 0L }
+            add(if (watching != null) "${formatCompactCount(watching)} watching" else "Live now")
+        } else if (item.viewsText.isNotBlank()) {
+            add(item.viewsText)
+        } else {
+            formatViewCount(item.viewCount)?.let { add(it) }
+        }
+        val dateText = item.publishedText.ifBlank { formatRelativePublished(item.publishedAt) }
+        if (dateText.isNotBlank()) add(dateText)
+    }
+    return parts.joinToString(" · ")
+}
+
+@Composable
+private fun WatchCreatorRecommendedCard(
+    item: DiscoverItem,
+    apiUrl: String?,
+    creatorAvatarPath: String,
+    inLibrary: Boolean,
+    isSaving: Boolean,
+    onPlay: () -> Unit,
+    onOpenChannel: () -> Unit,
+    onSaveVideo: () -> Unit,
+    onSaveAudio: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    var menuOpen by remember { mutableStateOf(false) }
+    val accent = sourceAccentColor(item.source)
+    val canOpenChannel = item.creatorName.isNotBlank() &&
+        (item.creatorUrl.isNotBlank() || item.creatorId.isNotBlank() || item.url.isNotBlank())
+    val subtitle = remember(
+        item.creatorName,
+        item.isLive,
+        item.watchingNow,
+        item.viewsText,
+        item.viewCount,
+        item.publishedText,
+        item.publishedAt,
+    ) {
+        formatDiscoverVideoMeta(item, includeCreator = true)
+    }
+
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(CardShape)
+            .clickable(onClick = onPlay),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        // 16:9 Thumbnail with platform pill, resolution tag, and duration / LIVE pill
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .aspectRatio(16f / 9f)
+                .clip(CardShape)
+                .opticalFrame(CardShape),
+        ) {
+            LoopbackThumbnail(
+                apiUrl = apiUrl,
+                path = item.thumbnail,
+                source = item.source,
+                audioOnly = item.audioOnly,
+                contentDescription = item.title,
+                webpageUrl = item.url,
+                modifier = Modifier.fillMaxSize(),
+            )
+            // Subtle bottom edge scrim for duration legibility
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+                    .align(Alignment.BottomCenter)
+                    .background(
+                        Brush.verticalGradient(
+                            0.0f to Color.Transparent,
+                            1.0f to Bg.copy(alpha = 0.64f),
+                        ),
+                    ),
+            )
+            // Platform badge top-left
+            Row(
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(10.dp)
+                    .clip(PillShape)
+                    .background(Bg.copy(alpha = 0.78f))
+                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(6.dp)
+                        .clip(CircleShape)
+                        .background(accent),
+                )
+                Text(
+                    text = sourceDisplayLabel(item.source),
+                    color = Ink,
+                    fontSize = 10.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                )
+            }
+            // Resolution badge top-right
+            formatResolutionTag(item.height)?.let { resTag ->
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(10.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(Bg.copy(alpha = 0.80f))
+                        .padding(horizontal = 6.dp, vertical = 3.dp),
+                ) {
+                    Text(
+                        text = resTag,
+                        color = Pearl,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+            }
+            // Duration / LIVE badge bottom-right
+            val durLabel = when {
+                item.isLive -> "LIVE"
+                item.durationSec != null && item.durationSec > 0L -> clock(item.durationSec * 1000L)
+                else -> null
+            }
+            durLabel?.let { label ->
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(10.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(if (item.isLive) Danger else Bg.copy(alpha = 0.88f))
+                        .padding(horizontal = 7.dp, vertical = 3.dp),
+                ) {
+                    Text(
+                        text = label,
+                        color = if (item.isLive) PearlInk else Ink,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
+            }
+        }
+
+        // YouTube / Rumble-style creator avatar + 2-line bold title + metadata + save/overflow
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 2.dp),
+            verticalAlignment = Alignment.Top,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            LoopbackAvatar(
+                apiUrl = apiUrl,
+                path = creatorAvatarPath,
+                name = item.creatorName.ifBlank { sourceDisplayLabel(item.source) },
+                source = item.source,
+                modifier = Modifier
+                    .size(38.dp)
+                    .then(if (canOpenChannel) Modifier.clickable(onClick = onOpenChannel) else Modifier),
+            )
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(3.dp),
+            ) {
+                Text(
+                    text = item.title,
+                    color = Ink,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    lineHeight = 20.sp,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (subtitle.isNotBlank()) {
+                    Text(
+                        text = subtitle,
+                        color = Dim,
+                        fontSize = 12.5.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = if (canOpenChannel) Modifier.clickable(onClick = onOpenChannel) else Modifier,
+                    )
+                }
+            }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                when {
+                    inLibrary -> {
+                        Box(Modifier.size(32.dp), contentAlignment = Alignment.Center) {
+                            Icon(CheckIcon, contentDescription = "Saved in library", tint = Accent, modifier = Modifier.size(18.dp))
+                        }
+                    }
+                    isSaving -> {
+                        Box(Modifier.size(32.dp), contentAlignment = Alignment.Center) {
+                            CircularProgressIndicator(color = BrandHover, strokeWidth = 2.dp, modifier = Modifier.size(16.dp))
+                        }
+                    }
+                    else -> {
+                        Box(
+                            modifier = Modifier
+                                .size(32.dp)
+                                .clip(CircleShape)
+                                .clickable(onClick = onSaveVideo),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(DownloadIcon, contentDescription = "Save to library", tint = Dim, modifier = Modifier.size(18.dp))
+                        }
+                    }
+                }
+                Box {
+                    Box(
+                        modifier = Modifier
+                            .size(32.dp)
+                            .clip(CircleShape)
+                            .clickable { menuOpen = true },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(MoreVertIcon, contentDescription = "More actions", tint = Dim, modifier = Modifier.size(18.dp))
+                    }
+                    DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                        if (canOpenChannel) {
+                            DropdownMenuItem(
+                                text = { Text("Open channel") },
+                                onClick = {
+                                    menuOpen = false
+                                    onOpenChannel()
+                                },
+                            )
+                        }
+                        DropdownMenuItem(
+                            text = { Text("Save video to library") },
+                            onClick = {
+                                menuOpen = false
+                                onSaveVideo()
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Save audio only") },
+                            onClick = {
+                                menuOpen = false
+                                onSaveAudio()
+                            },
                         )
                     }
                 }
@@ -1075,87 +1740,366 @@ private fun WatchCreatorsBrowser(
 }
 
 @Composable
-private fun WatchCreatorFeedRow(
+private fun WatchCreatorVideoShelfRow(
+    shelf: CreatorsVideoShelf,
+    apiUrl: String?,
+    showPlatformAction: Boolean,
+    isItemInLibrary: (DiscoverItem) -> Boolean,
+    isItemSaving: (DiscoverItem) -> Boolean,
+    onSeePlatform: () -> Unit,
+    onPlay: (DiscoverItem) -> Unit,
+    onOpenChannel: (DiscoverItem) -> Unit,
+    onSave: (DiscoverItem) -> Unit,
+) {
+    val showPlatformPill = shelf.source.isBlank()
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            if (shelf.source.isNotBlank()) {
+                Box(
+                    modifier = Modifier
+                        .size(8.dp)
+                        .clip(CircleShape)
+                        .background(sourceAccentColor(shelf.source)),
+                )
+            }
+            Text(
+                text = shelf.title,
+                color = Ink,
+                fontSize = 17.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                letterSpacing = (-0.2).sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            if (showPlatformAction) {
+                Text(
+                    text = "See all",
+                    color = Dim,
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier
+                        .clip(PillShape)
+                        .clickable(onClick = onSeePlatform)
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                )
+            }
+        }
+        LazyRow(
+            contentPadding = PaddingValues(horizontal = 16.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            items(
+                items = shelf.items,
+                key = { "wsi-${shelf.id}-${CreatorsShelfLogic.canonicalVideoKey(it).ifBlank { it.id }}" },
+            ) { item ->
+                WatchCreatorShelfCard(
+                    item = item,
+                    apiUrl = apiUrl,
+                    showPlatformBadge = showPlatformPill,
+                    inLibrary = isItemInLibrary(item),
+                    isSaving = isItemSaving(item),
+                    onPlay = { onPlay(item) },
+                    onOpenChannel = { onOpenChannel(item) },
+                    onSave = { onSave(item) },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun WatchCreatorShelfCard(
     item: DiscoverItem,
-    thumbUrl: String = item.thumbnail,
+    apiUrl: String?,
+    showPlatformBadge: Boolean,
+    inLibrary: Boolean,
+    isSaving: Boolean,
     onPlay: () -> Unit,
     onOpenChannel: () -> Unit,
     onSave: () -> Unit,
 ) {
-    var menuOpen by remember { mutableStateOf(false) }
-    val metaLine = remember(item) {
-        listOf(
-            item.creatorName,
-            item.source.replaceFirstChar { it.uppercase() },
-            item.durationSec?.takeIf { it > 0L }?.let { clock(it * 1000L) }.orEmpty(),
-            item.publishedText,
-        ).filter { it.isNotBlank() }.joinToString(" · ")
-    }
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 20.dp)
-            .clip(CardShape)
-            .background(CardBg)
-            .clickable(onClick = onPlay)
-            .padding(10.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    val thumbShape = RoundedCornerShape(12.dp)
+    val canOpenChannel = item.creatorName.isNotBlank() &&
+        (item.creatorUrl.isNotBlank() || item.creatorId.isNotBlank() || item.url.isNotBlank())
+    val metaLine = remember(
+        item.isLive,
+        item.watchingNow,
+        item.viewsText,
+        item.viewCount,
+        item.publishedText,
+        item.publishedAt,
     ) {
-        ExternalArtwork(
-            url = thumbUrl,
-            title = item.title,
-            cornerRadius = 8.dp,
+        formatDiscoverVideoMeta(item, includeCreator = false)
+    }
+
+    Column(
+        modifier = Modifier
+            .width(236.dp)
+            .clickable(onClick = onPlay),
+        verticalArrangement = Arrangement.spacedBy(7.dp),
+    ) {
+        Box(
             modifier = Modifier
-                .width(112.dp)
+                .fillMaxWidth()
                 .aspectRatio(16f / 9f)
-                .opticalFrame(RoundedCornerShape(8.dp)),
-        )
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Text(
-                text = item.title,
-                color = Ink,
-                fontSize = 14.sp,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
+                .clip(thumbShape)
+                .opticalFrame(thumbShape),
+        ) {
+            LoopbackThumbnail(
+                apiUrl = apiUrl,
+                path = item.thumbnail,
+                source = item.source,
+                audioOnly = item.audioOnly,
+                contentDescription = item.title,
+                webpageUrl = item.url,
+                modifier = Modifier.fillMaxSize(),
             )
-            if (metaLine.isNotBlank()) {
-                Text(
-                    text = metaLine,
-                    color = Dim,
-                    fontSize = 12.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-        }
-        Box {
-            Box(
-                modifier = Modifier
-                    .size(34.dp)
-                    .clip(CircleShape)
-                    .clickable { menuOpen = true },
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(MoreVertIcon, contentDescription = "More actions", tint = Dim, modifier = Modifier.size(18.dp))
-            }
-            DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
-                if (item.creatorUrl.isNotBlank() || item.creatorId.isNotBlank()) {
-                    DropdownMenuItem(
-                        text = { Text("Open channel") },
-                        onClick = {
-                            menuOpen = false
-                            onOpenChannel()
-                        },
+            if (showPlatformBadge) {
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(7.dp)
+                        .clip(PillShape)
+                        .background(Bg.copy(alpha = 0.78f))
+                        .padding(horizontal = 6.dp, vertical = 3.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(5.dp)
+                            .clip(CircleShape)
+                            .background(sourceAccentColor(item.source)),
+                    )
+                    Text(
+                        text = sourceDisplayLabel(item.source),
+                        color = Ink,
+                        fontSize = 9.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
                     )
                 }
-                DropdownMenuItem(
-                    text = { Text("Save to library") },
-                    onClick = {
-                        menuOpen = false
-                        onSave()
-                    },
+            }
+            val durLabel = when {
+                item.isLive -> "LIVE"
+                item.durationSec != null && item.durationSec > 0L -> clock(item.durationSec * 1000L)
+                else -> null
+            }
+            durLabel?.let { label ->
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(7.dp)
+                        .clip(RoundedCornerShape(5.dp))
+                        .background(if (item.isLive) Danger else Bg.copy(alpha = 0.88f))
+                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                ) {
+                    Text(
+                        text = label,
+                        color = if (item.isLive) PearlInk else Ink,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
+            }
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.Top,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Text(
+                    text = item.title,
+                    color = Ink,
+                    fontSize = 13.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    lineHeight = 18.sp,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (item.creatorName.isNotBlank()) {
+                    Text(
+                        text = item.creatorName,
+                        color = Dim,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = if (canOpenChannel) Modifier.clickable(onClick = onOpenChannel) else Modifier,
+                    )
+                }
+                if (metaLine.isNotBlank()) {
+                    Text(
+                        text = metaLine,
+                        color = Dim.copy(alpha = 0.80f),
+                        fontSize = 11.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+            when {
+                inLibrary -> {
+                    Box(Modifier.size(28.dp), contentAlignment = Alignment.Center) {
+                        Icon(CheckIcon, contentDescription = "Saved", tint = Accent, modifier = Modifier.size(16.dp))
+                    }
+                }
+                isSaving -> {
+                    Box(Modifier.size(28.dp), contentAlignment = Alignment.Center) {
+                        CircularProgressIndicator(color = BrandHover, strokeWidth = 1.75.dp, modifier = Modifier.size(14.dp))
+                    }
+                }
+                else -> {
+                    Box(
+                        modifier = Modifier
+                            .size(28.dp)
+                            .clip(CircleShape)
+                            .clickable(onClick = onSave),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(DownloadIcon, contentDescription = "Save to library", tint = Dim, modifier = Modifier.size(16.dp))
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun WatchCreatorChannelCard(
+    candidate: WatchCreatorChannelCandidate,
+    apiUrl: String?,
+    followBusy: Boolean,
+    onOpen: () -> Unit,
+    onFollow: () -> Unit,
+) {
+    val accent = sourceAccentColor(candidate.source)
+    val isLoopbackAvatar = candidate.avatar.startsWith("/") ||
+        candidate.avatar.startsWith("http://peartube.ipc/", ignoreCase = true)
+    Column(
+        modifier = Modifier
+            .width(152.dp)
+            .clip(CardShape)
+            .background(CardBg)
+            .border(0.75.dp, Line.copy(alpha = 0.7f), CardShape)
+            .clickable(onClick = onOpen)
+            .padding(horizontal = 12.dp, vertical = 14.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        if (isLoopbackAvatar) {
+            LoopbackAvatar(
+                apiUrl = apiUrl,
+                path = candidate.avatar,
+                name = candidate.name,
+                source = candidate.source,
+                modifier = Modifier.size(48.dp),
+            )
+        } else {
+            ExternalAvatar(
+                url = candidate.avatar,
+                name = candidate.name,
+                accent = accent,
+                modifier = Modifier.size(48.dp),
+            )
+        }
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Text(
+                text = candidate.name,
+                color = Ink,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                textAlign = TextAlign.Center,
+            )
+            val sub = listOf(
+                sourceDisplayLabel(candidate.source),
+                candidate.subscribers,
+            ).filter { it.isNotBlank() }.joinToString(" · ")
+            Text(
+                text = sub,
+                color = Dim,
+                fontSize = 11.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                textAlign = TextAlign.Center,
+            )
+        }
+        Box(
+            modifier = Modifier
+                .clip(PillShape)
+                .background(if (candidate.followed) CardElevated else Pearl)
+                .clickable(enabled = !followBusy && !candidate.followed && candidate.url.isNotBlank(), onClick = onFollow)
+                .padding(horizontal = 14.dp, vertical = 6.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                text = if (candidate.followed) "Following" else "Follow",
+                color = if (candidate.followed) Dim else PearlInk,
+                fontSize = 11.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+            )
+        }
+    }
+}
+
+@Composable
+private fun WatchCreatorVideoCardSkeleton(modifier: Modifier = Modifier) {
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .aspectRatio(16f / 9f)
+                .clip(CardShape)
+                .background(CardBg),
+        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(38.dp)
+                    .clip(CircleShape)
+                    .background(CardElevated),
+            )
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth(0.85f)
+                        .height(14.dp)
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(CardElevated),
+                )
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth(0.52f)
+                        .height(11.dp)
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(CardBg),
                 )
             }
         }

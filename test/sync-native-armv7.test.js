@@ -247,31 +247,23 @@ test('sync-native.py stays backward-compatible with releases lacking android-arm
   }
 })
 
-test('sync-native.py check passes on checked-in native.lock and NativeEngine.kt wires armeabi-v7a to android-armv7', () => {
+test('sync-native.py check passes on checked-in native.lock', () => {
   const check = spawnSync('python3', [SYNC_SCRIPT, 'check'], { cwd: ROOT, encoding: 'utf8' })
   assert.equal(
     check.status,
     0,
     `sync-native.py check must pass on current native.lock: ${check.stderr}`
   )
+})
 
-  const nativeEngine = readFileSync(
-    join(ROOT, 'android/buildSrc/src/main/kotlin/peartube/buildlogic/NativeEngine.kt'),
-    'utf8'
-  )
-  assert.match(
-    nativeEngine,
-    /"armeabi-v7a"\s*->\s*"android-armv7"/,
-    'NativeEngine.kt must map armeabi-v7a to android-armv7'
-  )
-  assert.match(
-    nativeEngine,
-    /"arm64-v8a"\s*->\s*if\s*\(buildType == "debug"\)\s*"android-arm64-dev"\s*else\s*"android-arm64"/,
-    'NativeEngine.kt must map arm64-v8a to android-arm64-dev (debug) or android-arm64 (release)'
-  )
-  assert.match(
-    nativeEngine,
-    /--native-prebuilt/,
-    'NativeEngine.kt must mention --native-prebuilt in missing-asset guidance'
-  )
+test('android/release-tv.sh rejects non-rust engines when targeting armeabi-v7a', () => {
+  const script = join(ROOT, 'android/release-tv.sh')
+  for (const engine of ['js', 'both']) {
+    const res = spawnSync('sh', [script, '--engine', engine, '--abi', 'armeabi-v7a'], {
+      cwd: ROOT,
+      encoding: 'utf8'
+    })
+    assert.equal(res.status, 2, `--engine ${engine} --abi armeabi-v7a must fail with exit 2`)
+    assert.match(res.stderr, /--abi armeabi-v7a is supported only with --engine rust/)
+  }
 })

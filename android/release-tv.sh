@@ -1,8 +1,9 @@
 #!/bin/sh
 # Builds the signed Dumb TV Receiver APK(s) (`com.peartube.receiver`) into android/build/release-apk/.
-#   sh android/release-tv.sh --engine js|rust|both [--abi arm64-v8a|armeabi-v7a]
-# `--engine rust --abi armeabi-v7a` consumes the pinned `android-armv7` FFI asset from native.lock
-# (override with --native-prebuilt <path> or --native-local <checkout> when needed).
+#   sh android/release-tv.sh --engine js|rust|both
+#   sh android/release-tv.sh --engine rust --abi armeabi-v7a
+# `--abi armeabi-v7a` is Rust-only (the JS worklet builds arm64-v8a only) and consumes the pinned
+# `android-armv7` FFI asset from native.lock (override with --native-prebuilt <path> or --native-local <checkout>).
 # Gradle signs only when the script passes -Ppeartube.signRelease; every other Gradle run
 # (help, debug, -Ppeartube.dev) reads no password.
 # Signing and the signer check work as in release.sh.
@@ -25,13 +26,17 @@ while [ $# -gt 0 ]; do
   shift
 done
 [ -n "$engine" ] || engine=$(node -p 'JSON.parse(fs.readFileSync("../native.lock", "utf8")).engine["android-tv"]')
+case "$abi" in arm64-v8a|armeabi-v7a) ;; *) echo "--abi must be arm64-v8a or armeabi-v7a, not $abi" >&2; exit 2 ;; esac
+if [ "$abi" = "armeabi-v7a" ] && [ "$engine" != "rust" ]; then
+  echo "--abi armeabi-v7a is supported only with --engine rust (the JS worklet builds arm64-v8a only)" >&2
+  exit 2
+fi
 if [ "$engine" = "both" ]; then
   sh "$self" --engine js --abi "$abi" ${native_local:+--native-local "$native_local"} ${native_prebuilt:+--native-prebuilt "$native_prebuilt"}
   sh "$self" --engine rust --abi "$abi" ${native_local:+--native-local "$native_local"} ${native_prebuilt:+--native-prebuilt "$native_prebuilt"}
   exit 0
 fi
 case "$engine" in js|rust) ;; *) echo "--engine must be js, rust or both, not $engine" >&2; exit 2 ;; esac
-case "$abi" in arm64-v8a|armeabi-v7a) ;; *) echo "--abi must be arm64-v8a or armeabi-v7a, not $abi" >&2; exit 2 ;; esac
 props="${GRADLE_USER_HOME:-$HOME/.gradle}/gradle.properties"
 for key in keystore keyAlias; do
   grep -q "^peartube\.$key=" "$props" 2>/dev/null || { echo "peartube.$key is not set in $props" >&2; exit 1; }

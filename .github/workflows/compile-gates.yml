@@ -106,6 +106,9 @@ jobs:
             ~/.gradle/caches
             ~/.gradle/wrapper
           key: gradle-unit-${{ runner.os }}-${{ hashFiles('android/**/*.gradle.kts', 'android/gradle/wrapper/gradle-wrapper.properties') }}
+      - name: buildSrc Kotlin unit tests
+        working-directory: android
+        run: ./gradlew --console=plain -p buildSrc test
       - name: Kotlin unit tests
         working-directory: android
         run: ./gradlew --console=plain :app:testDebugUnitTest
@@ -117,5 +120,6 @@ jobs:
         with:
           name: android-unit-test-report
           path: |
+            android/buildSrc/build/reports/tests/test
             android/app/build/reports/tests/testDebugUnitTest
             android/tv/build/reports/tests/testDebugUnitTest

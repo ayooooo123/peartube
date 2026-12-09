@@ -19,3 +19,11 @@ kotlin {
         jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)
     }
 }
+
+tasks.withType<Test>().configureEach {
+    // Gradle 8's ProjectBuilder reflects into java.lang.ClassLoader on JDK 17+.
+    jvmArgs("--add-opens=java.base/java.lang=ALL-UNNAMED")
+    testLogging {
+        events("passed", "skipped", "failed")
+    }
+}

@@ -76,10 +76,16 @@ const netEst = {
   srttMs: 0,
   rttvarMs: 0,
   socketBps: 0,
+  aggWindowStartMs: 0,
+  aggWindowBytes: 0,
+  aggBps: 0,
   reset () {
     this.srttMs = 0
     this.rttvarMs = 0
     this.socketBps = 0
+    this.aggWindowStartMs = 0
+    this.aggWindowBytes = 0
+    this.aggBps = 0
   },
   recordTtfb (ms) {
     if (!Number.isFinite(ms) || ms <= 0) return
@@ -90,6 +96,22 @@ const netEst = {
     } else {
       this.rttvarMs = 0.75 * this.rttvarMs + 0.25 * Math.abs(this.srttMs - sample)
       this.srttMs = 0.875 * this.srttMs + 0.125 * sample
+    }
+  },
+  recordBytes (bytes, nowMs = performance.now()) {
+    if (!Number.isFinite(bytes) || bytes <= 0) return
+    if (this.aggWindowStartMs <= 0 || (nowMs - this.aggWindowStartMs) > 2500) {
+      this.aggWindowStartMs = nowMs
+      this.aggWindowBytes = bytes
+      return
+    }
+    this.aggWindowBytes += bytes
+    const dt = nowMs - this.aggWindowStartMs
+    if (dt >= 400) {
+      const sampleBps = (this.aggWindowBytes * 1000) / dt
+      this.aggBps = this.aggBps > 0 ? (this.aggBps * 0.6 + sampleBps * 0.4) : sampleBps
+      this.aggWindowStartMs = nowMs
+      this.aggWindowBytes = 0
     }
   },
   recordTransfer (bytes, elapsedMs) {
@@ -106,10 +128,9 @@ const netEst = {
     return streamLen / 7200
   },
   effectiveLinkBps () {
+    if (this.aggBps > 0) return this.aggBps
     const sock = this.socketBps > 0 ? this.socketBps : ewmaBytesPerSec
-    if (sock <= 0) return 0
-    const conc = Math.max(1, Math.min(6, countActiveWorkerSockets() || 3))
-    return sock * Math.min(conc, 4)
+    return sock > 0 ? sock : 0
   },
   stallTimeoutMs (retries = 0, isPriority = true) {
     // RFC 6298 RTO = SRTT + 4 * RTTVAR with bounded exponential widening per consecutive retry.
@@ -1306,6 +1327,7 @@ async function drainContinuousReader (st, reader, initialPendingRead) {
       const { done, value } = res
       if (value && value.byteLength > 0) {
         st.wd?.touch()
+        netEst.recordBytes(value.byteLength)
         pending.push(value)
         pendingLen += value.byteLength
         const flushThresh = playerPrimed ? (32 * 1024) : STARTUP_CHUNK_FLUSH
@@ -1341,14 +1363,12 @@ async function drainContinuousReader (st, reader, initialPendingRead) {
     const nextRetries = st.retryCount + 1
     finishContinuousStream(st)
     if (closed || st.seq !== activeSeq || st.gen !== fetchGen || wasIntentionalAbort || resumeFrom >= streamLen) return
-    if (nextRetries <= 6) {
-      const delay = Math.min(800, 80 * (1 << (nextRetries - 1)))
-      setTimeout(() => {
-        if (!closed && st.seq === activeSeq && st.gen === fetchGen && !continuousStream) {
-          startContinuousStream(resumeFrom, { seq: st.seq, retryCount: nextRetries })
-        }
-      }, delay)
-    }
+    const delay = netEst.retryDelayMs(nextRetries)
+    setTimeout(() => {
+      if (!closed && st.seq === activeSeq && st.gen === fetchGen && !continuousStream) {
+        startContinuousStream(resumeFrom, { seq: st.seq, retryCount: nextRetries })
+      }
+    }, delay)
   }
 }
 
@@ -1725,6 +1745,7 @@ function startStripedWorkerBlockFetch (idx) {
           if (wd.wasTimedOut() || ctls[0].signal.aborted) { flush0(); throw new Error('Stripe0 stalled') }
           if (value && value.byteLength > 0) {
             wd.touch()
+            netEst.recordBytes(value.byteLength)
             pending.push(value)
             pendingLen += value.byteLength
             if (pendingLen >= STARTUP_CHUNK_FLUSH) flush0()
@@ -1763,6 +1784,7 @@ function startStripedWorkerBlockFetch (idx) {
         if (!ab || closed || seq !== activeSeq || gen !== fetchGen || finished) return
         if (ab.byteLength < ri.len) throw new Error('Stripe incomplete')
         wd.touch()
+        netEst.recordBytes(ab.byteLength)
         entry.activeSockets = Math.max(0, (entry.activeSockets || 1) - 1)
         bufs[i] = ab.byteLength === ri.len ? new Uint8Array(ab) : new Uint8Array(ab, 0, ri.len)
         commitReady()
@@ -1782,8 +1804,9 @@ function pumpParallelAheadBlocks (anchorBlock) {
   const st = continuousStream
   const streamActiveBlk = (st && !st.done && !st.ctl.signal.aborted) ? st.activeBlock : -1
   const streamMidBlk = (st && !st.done && !st.ctl.signal.aborted) ? st.midBlockIdx : -1
+  const streamActive = Boolean(st && !st.done && !st.ctl.signal.aborted)
   const maxConc = anchor > 0
-    ? ((st && !st.done && !st.ctl.signal.aborted) ? (PARALLEL_AHEAD_CONCURRENCY - 1) : (PARALLEL_AHEAD_CONCURRENCY + 1))
+    ? (streamActive ? ((!playerPrimed || mseBufferedAheadSec < 6.0) ? PARALLEL_AHEAD_CONCURRENCY : (PARALLEL_AHEAD_CONCURRENCY - 1)) : (PARALLEL_AHEAD_CONCURRENCY + 1))
     : PARALLEL_AHEAD_CONCURRENCY
   let launchedFirst = false
   for (let idx = anchor; idx < endBlock; idx++) {
@@ -2016,6 +2039,7 @@ function startWorkerTailFetch (idx, tailStart, blockEnd) {
         if (wd.wasTimedOut() || ctl.signal.aborted) { flush(); throw new Error('Tail stalled') }
         if (value && value.byteLength > 0) {
           wd.touch()
+          netEst.recordBytes(value.byteLength)
           pending.push(value)
           pendingLen += value.byteLength
           if (pendingLen >= 32 * 1024) flush()
@@ -2417,6 +2441,7 @@ function startWorkerBlockFetch (idx, isPriority) {
         if (wd.wasTimedOut() || ctl.signal.aborted) { flush(false); throw new Error('Block stalled') }
         if (value && value.byteLength > 0) {
           wd.touch()
+          netEst.recordBytes(value.byteLength)
           pending.push(value)
           pendingLen += value.byteLength
           const threshold = STREAM_CHUNK_FLUSH
@@ -2428,6 +2453,7 @@ function startWorkerBlockFetch (idx, isPriority) {
       const ab = await r.arrayBuffer()
       wd.touch()
       if (!closed && seq === activeSeq && gen === fetchGen && ab.byteLength > 0) {
+        netEst.recordBytes(ab.byteLength)
         storeBlockInRust(idx, new Uint8Array(ab))
         written = ab.byteLength
         fetched = ab.byteLength

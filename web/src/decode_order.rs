@@ -98,6 +98,7 @@ pub(crate) fn wrap(inner: Box<dyn Demuxer>) -> Box<DecodeOrderDemuxer> {
         inner,
         streams,
         ready_queue: VecDeque::new(),
+        raw_replay: VecDeque::new(),
         last_metadata: PacketMetadata::default(),
         eof: false,
     })
@@ -593,11 +594,29 @@ pub(crate) struct DecodeOrderDemuxer {
     inner: Box<dyn Demuxer>,
     streams: HashMap<u32, StreamState>,
     ready_queue: VecDeque<(Packet, PacketMetadata)>,
+    raw_replay: VecDeque<(Packet, PacketMetadata)>,
     last_metadata: PacketMetadata,
     eof: bool,
 }
 
 impl DecodeOrderDemuxer {
+    /// Peeks raw packets directly from `inner` until the first keyframe for `video_idx` arrives,
+    /// storing them in `raw_replay` so subsequent `next_packet()` calls feed them through normal
+    /// decode-order tracking without stalling `pt_open` for `reorder_n` B-frames.
+    pub(crate) fn peek_raw_first_keyframe(&mut self, video_idx: u32, max_packets: usize) -> Option<&[u8]> {
+        for _ in 0..max_packets {
+            let Ok(pkt) = self.inner.next_packet() else {
+                break;
+            };
+            let meta = self.inner.packet_metadata();
+            let is_vkf = pkt.stream_index == video_idx && pkt.flags.keyframe;
+            self.raw_replay.push_back((pkt, meta));
+            if is_vkf {
+                return self.raw_replay.back().map(|(p, _)| p.data.as_slice());
+            }
+        }
+        None
+    }
     /// Carries already-decided `Mode::Trust` stream states into a replacement demuxer
     /// (such as the deferred-Cues standby MKV demuxer) so the first seek skips redundant
     /// NAL/POC re-detection and reorder buffering.
@@ -666,9 +685,13 @@ impl Demuxer for DecodeOrderDemuxer {
                 return Err(Error::Eof);
             }
 
-            match self.inner.next_packet() {
-                Ok(packet) => {
-                    let metadata = self.inner.packet_metadata();
+            let next = if let Some((packet, metadata)) = self.raw_replay.pop_front() {
+                Ok((packet, metadata))
+            } else {
+                self.inner.next_packet().map(|p| (p, self.inner.packet_metadata()))
+            };
+            match next {
+                Ok((packet, metadata)) => {
                     if let Some(stream_state) = self.streams.get_mut(&packet.stream_index) {
                         stream_state.process_packet(packet, metadata, &mut self.ready_queue);
                     } else {
@@ -702,6 +725,7 @@ impl Demuxer for DecodeOrderDemuxer {
 
     fn seek_to(&mut self, stream_index: u32, pts: i64) -> Result<i64> {
         self.ready_queue.clear();
+        self.raw_replay.clear();
         self.last_metadata = PacketMetadata::default();
         self.eof = false;
         for stream in self.streams.values_mut() {

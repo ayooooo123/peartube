@@ -326,9 +326,9 @@ impl StreamCache {
         }
         if idx == 0 && b.valid_len > 0 {
             let keep = b.valid_len.min(HEAD_PROBE_KEEP_BYTES);
-            if self.head_probe.len() < keep {
-                self.head_probe.clear();
-                self.head_probe.extend_from_slice(&b.data[..keep]);
+            let cur = self.head_probe.len();
+            if cur < keep {
+                self.head_probe.extend_from_slice(&b.data[cur..keep]);
             }
         }
         if self.waiting_for_block == idx as i32 && b.valid_len > 0 {
@@ -649,7 +649,7 @@ impl StreamCache {
         } else if partial_covers_off && partial_end > blk_end {
             262_144
         } else if cur_blk > 0 {
-            786_432
+            if stream_len >= 500_000_000 { 655_360 } else { 393_216 }
         } else {
             393_216
         };
@@ -685,7 +685,8 @@ impl StreamCache {
                 };
                 target.min(rem_to_eof)
             } else {
-                786_432usize.min(rem_to_eof)
+                let target = if stream_len >= 500_000_000 { 655_360 } else { 393_216 };
+                target.min(rem_to_eof)
             }
         } else if partial_tail_inflight {
             393_216usize.min(rem_to_eof)
@@ -1078,18 +1079,18 @@ impl PlayerController {
                     snap_to = now.max(b0 + 0.02);
                 }
             }
-        } else if !in_grace && (drift.abs() > 1.2 || (mse_stalled && drift.abs() > 0.35)) && can_hard_sync {
-            if b0.is_finite() && b_end.is_finite() && now + 0.35 >= b0 && now + 0.20 <= b_end {
+        } else if !in_grace
+            && (drift.abs() > 1.2 || (mse_stalled && drift.abs() > 0.35))
+            && can_hard_sync
+            && mse_buffered_ahead_sec >= 0.50
+        {
+            if b0.is_finite() && b_end.is_finite() && now + 0.35 >= b0 && now + 0.50 <= b_end {
                 snap_to = now.max(b0 + 0.02);
             }
         } else if !in_grace && ready_state >= 2 {
-            playback_rate = if drift > 0.22 {
-                0.95
-            } else if drift > 0.070 {
+            playback_rate = if drift > 0.11 {
                 0.98
-            } else if drift < -0.22 {
-                1.05
-            } else if drift < -0.070 {
+            } else if drift < -0.11 && mse_buffered_ahead_sec >= 0.80 {
                 1.02
             } else {
                 1.0

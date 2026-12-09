@@ -145,16 +145,8 @@ function isRangeCachedInRust (start, end) {
   return true
 }
 
-function startSeekPrewarm (targetSecs) {
+function launchSeekPrewarmAt (clusterOff) {
   if (!configured || closed || !streamingMode || !streamUrl || streamLen <= 0) return
-  if ((clockPlaying && mseBufferedAheadSec < 0.35) || !wasm?.pt_cache_set_prewarm) return
-  let clusterOff = -1
-  if (wasm?.pt_seek_hint && wasm.pt_seek_hint(targetSecs) === 1) {
-    clusterOff = wasm.pt_out_dur ? wasm.pt_out_dur() : -1
-  } else {
-    const cachedCue = lookupCachedCue(targetSecs)
-    if (cachedCue) clusterOff = cachedCue.clusterOff
-  }
   if (!Number.isFinite(clusterOff) || clusterOff < 0 || clusterOff >= streamLen) return
   if (seekPrewarm && clusterOff >= seekPrewarm.start && clusterOff < seekPrewarm.end - 64 * 1024) return
   if (isRangeCachedInRust(clusterOff, Math.min(streamLen, clusterOff + 256 * 1024))) return
@@ -163,8 +155,7 @@ function startSeekPrewarm (targetSecs) {
   if (mseBufferedAheadSec >= 4.0) {
     for (const [k, ent] of workerInFlight.entries()) {
       if (ent.idx > prefetchAnchorBlock + 1 && !ent.isTail) {
-        try { ent.reader?.cancel?.().catch?.(() => {}) } catch {}
-        try { ent.ctl.abort() } catch {}
+        cancelInFlightEntry(ent)
         workerInFlight.delete(k)
         wasm?.pt_cache_set_inflight?.(ent.idx >>> 0, 0)
       }
@@ -195,6 +186,30 @@ function startSeekPrewarm (targetSecs) {
   }
   seekPrewarm = sp
   sp.promise = drainSeekPrewarm(sp, clusterOff, end, myOpenGen)
+}
+
+function startSeekPrewarm (targetSecs) {
+  if (!configured || closed || !streamingMode || !streamUrl || streamLen <= 0) return
+  if ((clockPlaying && mseBufferedAheadSec < 0.35) || !wasm?.pt_cache_set_prewarm) return
+  let clusterOff = -1
+  if (wasm?.pt_seek_hint && wasm.pt_seek_hint(targetSecs) === 1) {
+    clusterOff = wasm.pt_out_dur ? wasm.pt_out_dur() : -1
+  } else {
+    const cachedCue = lookupCachedCue(targetSecs)
+    if (cachedCue) clusterOff = cachedCue.clusterOff
+  }
+  if (clusterOff >= 0 && clusterOff < streamLen) {
+    launchSeekPrewarmAt(clusterOff)
+    return
+  }
+  if (canUseBinaryCueSeek() && (!clockPlaying || mseBufferedAheadSec >= 1.5)) {
+    const seq = activeSeq
+    const myOpenGen = openGen
+    resolveHugeCuesSeek(targetSecs, seq).then(cue => {
+      if (!cue || closed || myOpenGen !== openGen || seq !== activeSeq || !configured) return
+      launchSeekPrewarmAt(cue.clusterOff)
+    }).catch(() => {})
+  }
 }
 
 function pushPrewarmChunk (sp, u8) {
@@ -1429,11 +1444,12 @@ function cancelInFlightEntry (entry) {
   try { entry.ctl?.abort?.() } catch {}
 }
 
-function hasActiveStripedFetch () {
+function countActiveWorkerSockets () {
+  let n = 0
   for (const entry of workerInFlight.values()) {
-    if (entry.striped) return true
+    n += typeof entry.activeSockets === 'number' ? Math.max(0, entry.activeSockets) : 1
   }
-  return false
+  return n
 }
 
 function startStripedMidTail (midBlockIdx, splitOff, blkEnd, seq, gen, st) {
@@ -1445,7 +1461,7 @@ function startStripedMidTail (midBlockIdx, splitOff, blkEnd, seq, gen, st) {
   }
   if (ranges.length === 0) return
   const ctls = ranges.map(() => new AbortController())
-  const entry = { idx: midBlockIdx, endBlk: midBlockIdx, isTail: true, striped: true, startOff: splitOff, endOff: blkEnd, ctl: ctls[0], ctls, readers: [], startedAt: performance.now(), lastProgressAt: performance.now(), isPriority: true }
+  const entry = { idx: midBlockIdx, endBlk: midBlockIdx, isTail: true, striped: true, activeSockets: ranges.length, startOff: splitOff, endOff: blkEnd, ctl: ctls[0], ctls, readers: [], startedAt: performance.now(), lastProgressAt: performance.now(), isPriority: true }
   workerInFlight.set(key, entry)
   wasm?.pt_cache_set_inflight?.(midBlockIdx >>> 0, 1)
   const bufs = new Array(ranges.length).fill(null)
@@ -1503,8 +1519,10 @@ function startStripedMidTail (midBlockIdx, splitOff, blkEnd, seq, gen, st) {
       })
       .then(ab => {
         if (!ab || closed || seq !== activeSeq || gen !== fetchGen || finished) return
+        entry.activeSockets = Math.max(0, (entry.activeSockets || 1) - 1)
         bufs[i] = new Uint8Array(ab)
         commitReady()
+        if (!finished && configured && !eof) pumpParallelAheadBlocks(prefetchAnchorBlock)
       })
       .catch(() => {
         fail({ __aborted: ctl.signal.aborted })
@@ -1530,10 +1548,10 @@ function startStripedWorkerBlockFetch (idx) {
   const seq = activeSeq
   const gen = fetchGen
   const ctls = ranges.map(() => new AbortController())
-  const entry = { idx, ctl: ctls[0], ctls, readers: [], reader: null, striped: true, startedAt: performance.now(), lastProgressAt: performance.now(), isPriority: true }
+  const entry = { idx, ctl: ctls[0], ctls, readers: [], reader: null, striped: true, activeSockets: ranges.length, startedAt: performance.now(), lastProgressAt: performance.now(), isPriority: true }
   workerInFlight.set(idx, entry)
   wasm?.pt_cache_set_inflight?.(idx >>> 0, 1)
-  const wd = armStallWatchdog(ctls[0], entry, 4000, 20000)
+  const wd = armStallWatchdog(ctls[0], entry, 1800, 12000)
   entry.wd = wd
   const t0 = performance.now()
   const bufs = new Array(ranges.length).fill(null)
@@ -1631,8 +1649,10 @@ function startStripedWorkerBlockFetch (idx) {
         }
       }
       if (written < r0.len) throw new Error('Stripe0 incomplete')
+      entry.activeSockets = Math.max(0, (entry.activeSockets || 1) - 1)
       stripe0Done = true
       commitReady()
+      if (!finished && configured && !eof) pumpParallelAheadBlocks(prefetchAnchorBlock)
     })
     .catch(() => failStripe(ctls[0].signal.aborted))
 
@@ -1650,8 +1670,10 @@ function startStripedWorkerBlockFetch (idx) {
         if (!ab || closed || seq !== activeSeq || gen !== fetchGen || finished) return
         if (ab.byteLength < ri.len) throw new Error('Stripe incomplete')
         wd.touch()
+        entry.activeSockets = Math.max(0, (entry.activeSockets || 1) - 1)
         bufs[i] = ab.byteLength === ri.len ? new Uint8Array(ab) : new Uint8Array(ab, 0, ri.len)
         commitReady()
+        if (!finished && configured && !eof) pumpParallelAheadBlocks(prefetchAnchorBlock)
       })
       .catch(() => failStripe(ctl.signal.aborted))
   }
@@ -1662,22 +1684,21 @@ function pumpParallelAheadBlocks (anchorBlock) {
   if (closed || eof || !configured || !streamUrl || streamLen <= 2 * STREAM_BLOCK || !wasm) return
   const anchor = Math.max(0, anchorBlock)
   abortStaleWorkerPrefetch(anchor)
-  if (!playerPrimed && hasActiveStripedFetch()) return
   const totalBlocks = Math.ceil(streamLen / STREAM_BLOCK)
   const endBlock = Math.min(totalBlocks, anchor + PARALLEL_LOOKAHEAD_BLOCKS + 1)
   const st = continuousStream
   const streamActiveBlk = (st && !st.done && !st.ctl.signal.aborted) ? st.activeBlock : -1
   const streamMidBlk = (st && !st.done && !st.ctl.signal.aborted) ? st.midBlockIdx : -1
-  const maxConc = (anchor > 0 && st && !st.done && !st.ctl.signal.aborted)
-    ? (PARALLEL_AHEAD_CONCURRENCY - 1)
+  const maxConc = anchor > 0
+    ? ((st && !st.done && !st.ctl.signal.aborted) ? (PARALLEL_AHEAD_CONCURRENCY - 1) : (PARALLEL_AHEAD_CONCURRENCY + 1))
     : PARALLEL_AHEAD_CONCURRENCY
   let launchedFirst = false
   for (let idx = anchor; idx < endBlock; idx++) {
-    if (workerInFlight.size >= maxConc) break
+    if (countActiveWorkerSockets() >= maxConc) break
     if (idx === streamActiveBlk || idx === streamMidBlk) continue
     if (seekPartialComplete && idx >= seekPartialBlock && idx <= seekPartialEndBlock) continue
     if (isBlockCompleteInRust(idx) || workerInFlight.has(idx) || workerInFlight.has('tail:' + idx) || isBlockCoveredByActiveTail(idx)) continue
-    if (!playerPrimed && anchor > 0 && idx <= anchor + 2 && workerInFlight.size === 0 && startStripedWorkerBlockFetch(idx)) {
+    if (!playerPrimed && anchor > 0 && idx <= anchor + 1 && workerInFlight.size === 0 && startStripedWorkerBlockFetch(idx)) {
       return
     }
     startWorkerBlockFetch(idx, !launchedFirst)
@@ -2172,10 +2193,22 @@ async function prepareSeekHintData (clusterOff, relPos, seq) {
   if (clusterOff >= 0 && clusterOff < streamLen && !isRangeCachedInRust(clusterOff, needEnd)) {
     if (useContinuousStreamMode()) {
       lastReadOff = clusterOff
-      const activeStream = startContinuousStream(clusterOff, { needEnd, exact: true, seq })
+      const fastNeedEnd = Math.min(streamLen, clusterOff + (relPos > 0 ? 16 * 1024 : 8 * 1024))
+      const activeStream = startContinuousStream(clusterOff, { needEnd: fastNeedEnd, exact: true, seq })
+      const startBlk = Math.floor(clusterOff / STREAM_BLOCK)
+      const nextBlk = startBlk + 1
+      if (
+        startBlk > 0 &&
+        nextBlk < Math.ceil(streamLen / STREAM_BLOCK) &&
+        !workerInFlight.has('tail:' + startBlk) &&
+        !workerInFlight.has(nextBlk) &&
+        !isBlockCompleteInRust(nextBlk)
+      ) {
+        startStripedWorkerBlockFetch(nextBlk)
+      }
       await activeStream.readyPromise
       if (closed || seq < latestQueuedSeq) return { aborted: true, activeBurst: null }
-      return { aborted: false, activeBurst: { ...activeStream, isContinuous: true, burstEnd: streamLen, startBlk: Math.floor(clusterOff / STREAM_BLOCK), endBlk: Math.floor(clusterOff / STREAM_BLOCK) } }
+      return { aborted: false, activeBurst: { ...activeStream, isContinuous: true, burstEnd: streamLen, startBlk, endBlk: startBlk } }
     }
     const activeBurst = startSeekBurst(clusterOff, needEnd, seq)
     await activeBurst.readyPromise
@@ -2210,7 +2243,7 @@ function startWorkerBlockFetch (idx, isPriority) {
   const entry = { idx, ctl, reader: null, startedAt: performance.now(), lastProgressAt: performance.now(), isPriority }
   workerInFlight.set(idx, entry)
   wasm?.pt_cache_set_inflight?.(idx >>> 0, 1)
-  const wd = armStallWatchdog(ctl, entry, isPriority ? 3500 : 7000, isPriority ? 25000 : 35000)
+  const wd = armStallWatchdog(ctl, entry, isPriority ? 1200 : 5000, isPriority ? 12000 : 30000)
   entry.wd = wd
   const finish = () => {
     wd.stop()
@@ -3289,19 +3322,6 @@ function pump () {
   pumpDelayMs = 0
   if (!configured || closed || eof || !wasm) return
   if (bufferedAhead()) return
-  if (
-    continuousStream &&
-    !continuousStream.done &&
-    !continuousStream.ctl.signal.aborted &&
-    continuousStream.activeBlock === 0 &&
-    !isBlockCompleteInRust(0) &&
-    streamLen >= 500_000_000 &&
-    continuousStream.cursor < Math.min(streamLen, 1024 * 1024)
-  ) {
-    schedulePump(8)
-    armWatchdog()
-    return
-  }
   const useFast = Boolean(wasm.pt_step_fast && slotPtr)
   if (!useFast && shouldYieldForNextBlock()) {
     schedulePump(8)

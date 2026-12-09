@@ -1,31 +1,50 @@
 id: rs-no-line-border
 snapshots:
-  "fn card() -> Div { div().bg(rgb(CARD)).border_1().border_color(rgb(LINE)) }\n":
-    labels:
+  ? |
+    fn card() -> Div { div().bg(rgb(CARD)).border_1().border_color(rgb(LINE)) }
+  : labels:
     - source: div().bg(rgb(CARD)).border_1().border_color(rgb(LINE))
       style: primary
       start: 19
       end: 73
-  "fn chip() -> Div { div().border_1().border_color(hsla(0., 0., 1., 0.10)) }\n":
-    labels:
+  ? |
+    fn chip() -> Div { div().border_1().border_color(hsla(0., 0., 1., 0.10)) }
+  : labels:
     - source: div().border_1().border_color(hsla(0., 0., 1., 0.10))
       style: primary
       start: 19
       end: 72
-  "fn pill() -> Div { div().border_1().border_color(GLASS_BORDER) }\n":
-    labels:
+  ? |
+    fn hover_card() -> Div { div().hover(|s| s.border_color(crate::theme::HAIRLINE_BRIGHT)) }
+  : labels:
+    - source: s.border_color(crate::theme::HAIRLINE_BRIGHT)
+      style: primary
+      start: 41
+      end: 86
+  ? |
+    fn pill() -> Div { div().border_1().border_color(GLASS_BORDER) }
+  : labels:
     - source: div().border_1().border_color(GLASS_BORDER)
       style: primary
       start: 19
       end: 62
-  "fn row() -> Div { div().border_b_1().border_color(crate::theme::HAIRLINE_SUBTLE) }\n":
-    labels:
+  ? |
+    fn raw_white() -> Div { div().border_1().border_color(Hsla::from(rgb(0xffffff)).opacity(0.12)) }
+  : labels:
+    - source: div().border_1().border_color(Hsla::from(rgb(0xffffff)).opacity(0.12))
+      style: primary
+      start: 24
+      end: 94
+  ? |
+    fn row() -> Div { div().border_b_1().border_color(crate::theme::HAIRLINE_SUBTLE) }
+  : labels:
     - source: div().border_b_1().border_color(crate::theme::HAIRLINE_SUBTLE)
       style: primary
       start: 18
       end: 80
-  "fn tile(focused: bool) -> Div { div().border_2().border_color(if focused { rgb(RING) } else { rgb(LINE) }) }\n":
-    labels:
+  ? |
+    fn tile(focused: bool) -> Div { div().border_2().border_color(if focused { rgb(RING) } else { rgb(LINE) }) }
+  : labels:
     - source: div().border_2().border_color(if focused { rgb(RING) } else { rgb(LINE) })
       style: primary
       start: 32

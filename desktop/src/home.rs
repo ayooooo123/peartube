@@ -23,21 +23,19 @@ use crate::liked_songs::SavedSongRecord;
 use crate::list::{column, label};
 use crate::sleeves::{
     album_sleeve_with_cover, hero_primary_btn, hero_progress_bar, hero_secondary_btn,
-    optical_hairline_color, pearl_progress_wire, video_art_with_poster,
+    pearl_progress_wire, video_art_with_poster,
 };
 use crate::theme::{
-    ACCENT, BG, BRAND, BRAND_HOVER, CARD_ELEVATED, DIM, GLASS_BORDER, INK, PEARL, PEARL_INK,
+    ACCENT, BG, BRAND, BRAND_HOVER, CARD_ELEVATED, DIM, INK, PEARL, PEARL_INK,
     cubic_scrim,
 };
 
-fn hero_spec_pill(text: String, text_col: u32, bg: Hsla, border: Hsla) -> Div {
+fn hero_spec_pill(text: String, text_col: u32, bg: Hsla) -> Div {
     div()
         .px_2()
         .py_0p5()
         .rounded(px(6.))
         .bg(bg)
-        .border_1()
-        .border_color(border)
         .text_size(px(11.))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(rgb(text_col))
@@ -215,13 +213,13 @@ impl PearTube {
                     .bg(if is_on {
                         rgb(PEARL).into()
                     } else {
-                        hsla(0., 0., 1., 0.05)
+                        Hsla::from(rgb(CARD_ELEVATED))
                     })
                     .border_1()
                     .border_color(if is_on {
                         Hsla::from(rgb(PEARL))
                     } else {
-                        GLASS_BORDER
+                        transparent_black()
                     })
                     .text_xs()
                     .font_weight(if is_on { FontWeight::BOLD } else { FontWeight::MEDIUM })
@@ -305,8 +303,6 @@ impl PearTube {
             .rounded(px(20.))
             .overflow_hidden()
             .bg(rgb(BG))
-            .border_1()
-            .border_color(optical_hairline_color())
             .when_some(backdrop, |stage, image| {
                 stage.child(
                     div()
@@ -409,9 +405,7 @@ impl PearTube {
                 .p_5()
                 .justify_between()
                 .rounded(px(20.))
-                .bg(hsla(228. / 360., 0.24, 0.08, 0.92))
-                .border_1()
-                .border_color(optical_hairline_color())
+                .bg(rgb(CARD_ELEVATED))
                 .child(
                     v_flex()
                         .gap_3()
@@ -530,9 +524,7 @@ impl PearTube {
                 .p_5()
                 .justify_between()
                 .rounded(px(20.))
-                .bg(hsla(228. / 360., 0.24, 0.08, 0.92))
-                .border_1()
-                .border_color(optical_hairline_color())
+                .bg(rgb(CARD_ELEVATED))
                 .child(
                     v_flex()
                         .gap_3()
@@ -619,8 +611,6 @@ impl PearTube {
         v_flex()
             .gap_1p5()
             .pt_2()
-            .border_t_1()
-            .border_color(hsla(0., 0., 1., 0.08))
             .children(albums.iter().enumerate().map(|(i, alb)| {
                 let ak = alb.key.clone();
                 let cover = self.album_cover(&alb.artist, &alb.album);
@@ -686,10 +676,8 @@ impl PearTube {
                     linear_color_stop(hsla(256. / 360., 0.56, 0.24, 0.55), 0.0),
                     linear_color_stop(hsla(228. / 360., 0.24, 0.11, 0.90), 1.0),
                 ))
-                .border_1()
-                .border_color(optical_hairline_color())
                 .cursor_pointer()
-                .hover(|s| s.border_color(hsla(256. / 360., 0.85, 0.74, 0.45)))
+                .hover(|s| s.opacity(0.92))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.home_scope = HomeScope::Liked;
                     cx.notify();
@@ -758,11 +746,9 @@ impl PearTube {
                     .gap_3()
                     .rounded(px(12.))
                     .overflow_hidden()
-                    .bg(hsla(0., 0., 1., 0.04))
-                    .border_1()
-                    .border_color(optical_hairline_color())
+                    .bg(rgb(CARD_ELEVATED))
                     .cursor_pointer()
-                    .hover(|s| s.bg(hsla(0., 0., 1., 0.08)))
+                    .hover(|s| s.bg(hsla(228. / 360., 0.26, 0.20, 1.0)))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.play_saved_songs_at(
                             &list_play,
@@ -827,11 +813,9 @@ impl PearTube {
                     .gap_3()
                     .rounded(px(12.))
                     .overflow_hidden()
-                    .bg(hsla(0., 0., 1., 0.04))
-                    .border_1()
-                    .border_color(optical_hairline_color())
+                    .bg(rgb(CARD_ELEVATED))
                     .cursor_pointer()
-                    .hover(|s| s.bg(hsla(0., 0., 1., 0.08)))
+                    .hover(|s| s.bg(hsla(228. / 360., 0.26, 0.20, 1.0)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.open_detail(DetailView::Album(ak.clone()), cx);
                     }))
@@ -1239,15 +1223,13 @@ impl PearTube {
                             "⚡ Ready".into(),
                             ACCENT,
                             hsla(156. / 360., 0.72, 0.44, 0.18),
-                            hsla(156. / 360., 0.72, 0.54, 0.34),
                         ));
                     }
                     if !meta.is_empty() {
                         spec_pills.push(hero_spec_pill(
                             meta,
                             PEARL,
-                            hsla(0., 0., 1., 0.10),
-                            hsla(0., 0., 1., 0.14),
+                            hsla(0., 0., 1., 0.12),
                         ));
                     }
                     (
@@ -1276,7 +1258,6 @@ impl PearTube {
                             "⚡ Ready".into(),
                             ACCENT,
                             hsla(156. / 360., 0.72, 0.44, 0.18),
-                            hsla(156. / 360., 0.72, 0.54, 0.34),
                         ));
                     }
                     spec_pills.push(hero_spec_pill(
@@ -1287,8 +1268,7 @@ impl PearTube {
                         }
                         .to_string(),
                         PEARL,
-                        hsla(0., 0., 1., 0.10),
-                        hsla(0., 0., 1., 0.14),
+                        hsla(0., 0., 1., 0.12),
                     ));
                     if let Some(y) = &tile.year
                         && !y.is_empty()
@@ -1296,8 +1276,7 @@ impl PearTube {
                         spec_pills.push(hero_spec_pill(
                             y.clone(),
                             PEARL,
-                            hsla(0., 0., 1., 0.10),
-                            hsla(0., 0., 1., 0.14),
+                            hsla(0., 0., 1., 0.12),
                         ));
                     }
                     let first_entry = tile.items.first().map(|i| i.entry.clone());
@@ -1333,8 +1312,7 @@ impl PearTube {
                         spec_pills.push(hero_spec_pill(
                             format!("★ {}", item.rating.trim()),
                             0xfbbf24,
-                            hsla(45. / 360., 0.90, 0.50, 0.16),
-                            hsla(45. / 360., 0.90, 0.60, 0.30),
+                            hsla(45. / 360., 0.90, 0.50, 0.18),
                         ));
                     }
                     let mut meta_parts: Vec<String> = Vec::new();
@@ -1391,8 +1369,7 @@ impl PearTube {
                         spec_pills.push(hero_spec_pill(
                             album.artist.clone(),
                             PEARL,
-                            hsla(0., 0., 1., 0.10),
-                            hsla(0., 0., 1., 0.14),
+                            hsla(0., 0., 1., 0.12),
                         ));
                     }
                     let ak_play = album.key.clone();
@@ -1732,14 +1709,9 @@ impl PearTube {
                                 .w(px(232.))
                                 .rounded(px(16.))
                                 .overflow_hidden()
-                                .bg(hsla(0., 0., 1., 0.03))
-                                .border_1()
-                                .border_color(optical_hairline_color())
+                                .bg(rgb(CARD_ELEVATED))
                                 .cursor_pointer()
-                                .hover(|s| {
-                                    s.bg(hsla(0., 0., 1., 0.07))
-                                        .border_color(hsla(256. / 360., 0.85, 0.74, 0.40))
-                                })
+                                .hover(|s| s.bg(hsla(228. / 360., 0.26, 0.20, 1.0)))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.open_channel_library(sk.clone(), cx);
                                 }))
@@ -1755,8 +1727,6 @@ impl PearTube {
                                                 .size(px(34.))
                                                 .rounded(px(99.))
                                                 .bg(hsla(hue, 0.56, 0.34, 1.0))
-                                                .border_1()
-                                                .border_color(optical_hairline_color())
                                                 .flex()
                                                 .items_center()
                                                 .justify_center()
@@ -1899,10 +1869,8 @@ impl PearTube {
                             .rounded(px(14.))
                             .overflow_hidden()
                             .bg(rgb(CARD_ELEVATED))
-                            .border_1()
-                            .border_color(hsla(0., 0., 1., 0.09))
                             .cursor_pointer()
-                            .hover(|s| s.border_color(hsla(0., 0., 1., 0.24)))
+                            .hover(|s| s.opacity(0.92))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.activate_entry(entry.clone(), Some(pos), window, cx);
                             }))

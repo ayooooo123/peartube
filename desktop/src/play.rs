@@ -32,7 +32,7 @@ use crate::playback_continuity::{
     NormalizedChapter, SkipPrompt, chapter_gap_fractions, detect_skip_credits_or_next_prompt,
     detect_skip_intro_prompt, normalize_chapters,
 };
-use crate::theme::{ACCENT, BG, BRAND, BRAND_HOVER, CARD, CARD_ELEVATED, DANGER, DIM, INK, LINE};
+use crate::theme::{ACCENT, BG, BRAND, BRAND_HOVER, CARD, CARD_ELEVATED, DANGER, DIM, INK, float_edge, over_video_edge};
 use crate::video::VideoView;
 use crate::video_queue::{VideoQueueRow, VideoQueueSnapshot};
 
@@ -939,7 +939,7 @@ impl PlayScreen {
             .rounded(px(20.))
             .bg(hsla(224. / 360., 0.34, 0.08, 0.95))
             .border_1()
-            .border_color(hsla(0., 0., 1., 0.14))
+            .border_color(float_edge())
             .shadow_xl()
             .p_5()
             .gap_4()
@@ -984,8 +984,6 @@ impl PlayScreen {
                                 .py_1()
                                 .rounded(px(8.))
                                 .bg(hsla(0., 0., 1., 0.07))
-                                .border_1()
-                                .border_color(hsla(0., 0., 1., 0.10))
                                 .text_xs()
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(rgb(col))
@@ -999,8 +997,6 @@ impl PlayScreen {
                     .gap_2()
                     .rounded(px(14.))
                     .bg(hsla(0., 0., 0., 0.36))
-                    .border_1()
-                    .border_color(rgb(LINE))
                     .child(spec_row("Video", picture_spec))
                     .child(spec_row("Dynamic Range", dynamic_spec))
                     .child(spec_row("Decoder", decoder_spec))
@@ -1569,7 +1565,7 @@ impl PlayScreen {
             .rounded(px(20.))
             .bg(hsla(224. / 360., 0.34, 0.08, 0.95))
             .border_1()
-            .border_color(hsla(0., 0., 1., 0.14))
+            .border_color(float_edge())
             .shadow_xl()
             .p_5()
             .gap_3()
@@ -1748,7 +1744,7 @@ impl PlayScreen {
             .rounded(px(14.))
             .bg(hsla(224. / 360., 0.34, 0.08, 0.92))
             .border_1()
-            .border_color(hsla(0., 0., 1., 0.2))
+            .border_color(over_video_edge())
             .shadow_xl()
             .text_color(white())
             .when_some(next_caption, |pill, caption| {

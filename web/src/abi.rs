@@ -523,34 +523,22 @@ pub unsafe extern "C" fn pt_open(ext_ptr: *const u8, ext_len: usize) -> i32 {
             })
             .unwrap_or(0.0);
 
-        // Peek up to 64 packets until the first video keyframe so `probe_mse_video` can inspect
-        // in-band SPS/PPS, AV1 OBUs, VP9 profile bits, HDR10 SEI 137/144 (`mdcv`/`clli`), and DoVi RPUs (`dvcC`/`dvvC`).
-        let mut peek_packets = VecDeque::new();
-        if let Some(vi) = first_video
+        // Peek directly from the raw demuxer until the first video keyframe so `probe_mse_video`
+        // can inspect in-band SPS/PPS, HDR10 SEI, and DoVi RPUs without waiting for `Mode::Undecided`
+        // B-frame reorder depth (avoiding a 1 MiB blocking sync XHR during cold open).
+        let peek_packets = VecDeque::new();
+        let first_kf_owned = if let Some(vi) = first_video
             && let Some(vs) = streams.iter().find(|s| s.index == vi)
             && matches!(vs.params.codec_id.as_str(), "h264" | "h265" | "hevc" | "av1" | "vp9")
         {
-            for _ in 0..64 {
-                let Ok(pkt) = demuxer.next_packet() else {
-                    break;
-                };
-                let is_vkf = pkt.stream_index == vi && pkt.flags.keyframe;
-                peek_packets.push_back(pkt);
-                if is_vkf {
-                    break;
-                }
-            }
-        }
-        let first_kf_bytes = first_video.and_then(|vi| {
-            peek_packets
-                .iter()
-                .find(|p| p.stream_index == vi && p.flags.keyframe)
-                .map(|p| p.data.as_slice())
-        });
+            demuxer.peek_raw_first_keyframe(vi, 64).map(<[u8]>::to_vec)
+        } else {
+            None
+        };
+        let first_kf_bytes = first_kf_owned.as_deref();
         let mse_cfg = first_video
             .and_then(|vi| streams.iter().find(|s| s.index == vi))
             .and_then(|vs| probe_mse_video(vs, first_kf_bytes));
-        let first_kf_bytes = peek_packets.back().map(|p| p.data.as_slice());
         let video_color = first_video
             .and_then(|vi| streams.iter().find(|s| s.index == vi))
             .map(|vs| resolve_video_color(&vs.params, first_kf_bytes, None, None));

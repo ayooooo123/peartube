@@ -2916,15 +2916,39 @@ struct GopPacket {
 /// Segment emit `(min_emit, lookahead)` frame counts per MSE sequence number.
 /// `mse_seq == 0` emits after just 2 frames + `sps_reorder.max(2)` lookahead (~66-83 ms at
 /// 24-30 fps, clearing `minMsePrimeLeadSec = 0.04` and `HAVE_FUTURE_DATA` on the first append
-/// while halving startup/post-seek byte latency).
+/// while halving startup/post-seek byte latency). Subsequent segments ramp geometrically up to
+/// 12 frames (~0.50 s) so heavy 60-90 Mbps 4K streams never hit a 24-frame (~10 MiB) cliff at
+/// `mse_seq == 4`.
 fn mse_segment_window(mse_seq: u32, sps_reorder: usize) -> (usize, usize) {
     let la_init = sps_reorder.max(2);
     let la_fast = sps_reorder.max(4);
+    let la_steady = sps_reorder.max(6);
     match mse_seq {
         0 => (2usize, la_init),
-        1..=3 => (5usize, la_fast),
-        _ => (16usize, 8usize.max(la_fast)),
+        1..=2 => (4usize, la_fast),
+        3..=5 => (6usize, la_fast),
+        6..=8 => (8usize, la_steady),
+        _ => (12usize, la_steady),
     }
+}
+
+/// Returns `true` when `gop[..k]` forms a gap-free contiguous PTS sequence starting at
+/// `min_dts_90k` (no missing earlier B-frame slots remain), allowing early startup/post-seek
+/// cuts without waiting for extra trailing lookahead frames.
+fn is_contiguous_pts_prefix(gop: &[GopPacket], min_dts_90k: i64, frame_ticks_90k: i64) -> bool {
+    if gop.len() < 2 || frame_ticks_90k <= 0 {
+        return false;
+    }
+    let mut pts: Vec<i64> = gop.iter().map(|p| p.pts_90k.max(0)).collect();
+    pts.sort_unstable();
+    let max_step = (frame_ticks_90k * 5) / 4 + 2;
+    if (pts[0] - min_dts_90k.max(0)).abs() > max_step {
+        return false;
+    }
+    pts.windows(2).all(|w| {
+        let gap = w[1] - w[0];
+        gap > 0 && gap <= max_step
+    })
 }
 
 /// Finds the earliest strict monotonic PTS cut `k` in `[min_emit..=n - lookahead]` where
@@ -4395,7 +4419,12 @@ impl WebSession {
                 .map_or(0, |vi| self.demuxer.reorder_depth(vi))
                 .min(8);
             let (min_emit, lookahead) = mse_segment_window(self.mse_seq, sps_reorder);
-            if let Some(emit_n) = find_mse_cut(&self.mse_gop, min_emit, lookahead) {
+            let frame_ticks_90k = self.mse_cfg.as_ref().map_or(0, |c| c.frame_ticks_90k);
+            let early_contig_cut = (self.mse_seq <= 3
+                && self.mse_gop.len() >= min_emit.max(2)
+                && is_contiguous_pts_prefix(&self.mse_gop, self.mse_min_dts, frame_ticks_90k))
+            .then_some(self.mse_gop.len());
+            if let Some(emit_n) = find_mse_cut(&self.mse_gop, min_emit, lookahead).or(early_contig_cut) {
                 let chunk: Vec<GopPacket> = self.mse_gop.drain(..emit_n).collect();
                 let key_ms = chunk
                     .iter()
@@ -4639,6 +4668,17 @@ impl WebSession {
         if !self.audio_left.is_empty()
             && (self.audio_accum_rate != rate || pts_discontinuity || layout_changed)
         {
+            if pts_discontinuity || layout_changed {
+                let n = self.audio_left.len();
+                let fade = ((self.audio_accum_rate.max(8000) as usize * 3) / 1000).clamp(16, 192).min(n);
+                let start = n - fade;
+                for i in 0..fade {
+                    let t = (i as f32 + 0.5) / (fade as f32);
+                    let w = 0.5 * (1.0 + (core::f32::consts::PI * t).cos());
+                    self.audio_left[start + i] *= w;
+                    self.audio_right[start + i] *= w;
+                }
+            }
             self.flush_audio_accum();
         }
         if pts_discontinuity || layout_changed {
@@ -4654,7 +4694,10 @@ impl WebSession {
         let Some((_, mixer)) = self.audio_mix.as_ref() else { return };
         mixer.append_frame_planar(af, format, &mut self.audio_left, &mut self.audio_right);
 
-        let flush_thresh = if self.audio_first_flushed { 2048 } else { 1536 };
+        // Keep first chunk fast (32 ms at 48 kHz) for instant TTFF/seek audio, then coalesce
+        // steady-state chunks to 100 ms (4800 samples) to cut WebAudio AudioBufferSourceNode
+        // allocations and GainNode automations by >2x and keep chunks well above CoreAudio latency.
+        let flush_thresh = if self.audio_first_flushed { 4800 } else { 1536 };
         if self.audio_left.len() >= flush_thresh {
             self.audio_first_flushed = true;
             self.flush_audio_accum();
@@ -5297,6 +5340,31 @@ mod tests {
         let (_s, _st, end3) = build_fmp4_segment(1, &gop3[..5], &gop3[5..], 3750, &mut min_dts3).unwrap();
         assert_eq!(min_dts3, 5 * 3750, "exact next mini-GOP PTS 5");
         assert!((end3 - (5.0 * 3750.0 / 90_000.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn mse_segment_window_ramps_smoothly_and_contiguous_prefix_cuts_at_mini_gop() {
+        // Verify smooth geometric ramp with no 24-frame cliff at mse_seq == 4.
+        let mut prev_emit = 0usize;
+        for seq in 0..=10 {
+            let (min_emit, la) = mse_segment_window(seq, 3);
+            assert!(min_emit >= prev_emit, "min_emit should be monotonic at seq={seq}");
+            assert!(min_emit <= 12, "steady-state min_emit capped at 12 frames (got {min_emit} at seq={seq})");
+            assert!(min_emit + la <= 18, "window size capped at 18 frames (got {} at seq={seq})", min_emit + la);
+            prev_emit = min_emit;
+        }
+        assert_eq!(mse_segment_window(4, 3), (6, 4), "seq 4 bridges smoothly at (6, 4) instead of (16, 8)");
+
+        // 4-frame Blu-ray HEVC B-pyramid [0, 4, 2, 1, 3] is gap-free at frame 5 (saves 3 trailing frames / ~1.4 MiB).
+        let mk = |pts_frame: i64| GopPacket {
+            pts_90k: pts_frame * 3750,
+            sync: pts_frame == 0,
+            data_4byte: vec![0, 0, 0, 2, 0x26, 0x01],
+        };
+        let b3_partial: Vec<GopPacket> = [0, 4, 2, 1].into_iter().map(mk).collect();
+        assert!(!is_contiguous_pts_prefix(&b3_partial, 0, 3750), "missing frame 3 must NOT cut early");
+        let b3_complete: Vec<GopPacket> = [0, 4, 2, 1, 3].into_iter().map(mk).collect();
+        assert!(is_contiguous_pts_prefix(&b3_complete, 0, 3750), "gap-free 5-frame mini-GOP cuts at frame 5");
     }
 }
 

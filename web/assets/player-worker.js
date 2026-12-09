@@ -87,6 +87,8 @@ let tailProbeStart = 0
 const DEFER_TAIL_MAX_SPAN = 16 * 1024 * 1024
 const CONTINUOUS_BACKPRESSURE_BYTES = 20 * 1024 * 1024
 const CONTINUOUS_PRECONFIG_CAP_BYTES = 4 * 1024 * 1024
+const PARALLEL_AHEAD_CONCURRENCY = 5
+const PARALLEL_LOOKAHEAD_BLOCKS = 14
 const CUE_SEARCH_SLICE = 64 * 1024
 const CUE_SEARCH_MAX_HOPS = 5
 const HUGE_CUES_BINARY_SEARCH_MIN = 512 * 1024
@@ -1039,6 +1041,10 @@ function nextUncachedOffset (fromOff) {
     const blk = Math.floor(off / STREAM_BLOCK)
     const blkStart = blk * STREAM_BLOCK
     const blkEnd = Math.min(streamLen, blkStart + STREAM_BLOCK)
+    if (seekPartialComplete && blk >= seekPartialBlock && blk <= seekPartialEndBlock) {
+      off = blkEnd
+      continue
+    }
     if (isBlockCompleteInRust(blk)) {
       off = blkEnd
       continue
@@ -1146,6 +1152,12 @@ async function waitContinuousBackpressure (st) {
   return true
 }
 
+function shouldHandOffContinuousStream (st) {
+  if (!configured || st.cursor <= st.startOff || (st.cursor % STREAM_BLOCK) !== 0) return false
+  const nextBlk = Math.floor(st.cursor / STREAM_BLOCK)
+  return nextBlk < Math.ceil(streamLen / STREAM_BLOCK) && (isBlockCompleteInRust(nextBlk) || workerInFlight.has(nextBlk))
+}
+
 async function drainContinuousReader (st, reader, initialPendingRead) {
   st.reader = reader
   const t0 = performance.now()
@@ -1185,6 +1197,13 @@ async function drainContinuousReader (st, reader, initialPendingRead) {
         const flushThresh = playerPrimed ? (32 * 1024) : STARTUP_CHUNK_FLUSH
         const hitNeedEnd = st.needEnd > 0 && (st.cursor + pendingLen) >= st.needEnd
         if (pendingLen >= flushThresh || hitNeedEnd) flush(false)
+        // If parallel ahead workers already own the next block boundary, hand off with zero duplicate bytes.
+        if (pendingLen === 0 && shouldHandOffContinuousStream(st)) {
+          cancelReaderSafe(reader)
+          finishContinuousStream(st)
+          pumpParallelAheadBlocks(prefetchAnchorBlock)
+          return
+        }
       }
       if (done) {
         flush(st.cursor + pendingLen >= streamLen)
@@ -1336,6 +1355,7 @@ function startContinuousStream (rawStartOff, opts = {}) {
 function ensureContinuousStreamAt (anchorBlock) {
   const anchorOff = Math.max(0, anchorBlock * STREAM_BLOCK)
   if (anchorOff > lastReadOff) lastReadOff = anchorOff
+  abortStaleWorkerPrefetch(anchorBlock)
   resumeContinuousStream()
   const st = continuousStream
   if (st && !st.done && !st.ctl.signal.aborted) {
@@ -1346,7 +1366,30 @@ function ensureContinuousStreamAt (anchorBlock) {
   }
   const targetOff = nextUncachedOffset(anchorOff)
   if (targetOff < streamLen) {
+    const targetBlk = Math.floor(targetOff / STREAM_BLOCK)
+    if (workerInFlight.has(targetBlk)) return
     startContinuousStream(targetOff, { seq: activeSeq })
+  }
+}
+
+function pumpParallelAheadBlocks (anchorBlock) {
+  if (closed || eof || !configured || !streamUrl || streamLen <= 2 * STREAM_BLOCK || !wasm) return
+  const anchor = Math.max(0, anchorBlock)
+  abortStaleWorkerPrefetch(anchor)
+  const totalBlocks = Math.ceil(streamLen / STREAM_BLOCK)
+  const endBlock = Math.min(totalBlocks, anchor + PARALLEL_LOOKAHEAD_BLOCKS + 1)
+  const st = continuousStream
+  const streamActiveBlk = (st && !st.done && !st.ctl.signal.aborted) ? st.activeBlock : -1
+  const streamMidBlk = (st && !st.done && !st.ctl.signal.aborted) ? st.midBlockIdx : -1
+  const maxConc = PARALLEL_AHEAD_CONCURRENCY
+  let launchedFirst = false
+  for (let idx = anchor; idx < endBlock; idx++) {
+    if (workerInFlight.size >= maxConc) break
+    if (idx === streamActiveBlk || idx === streamMidBlk) continue
+    if (seekPartialComplete && idx >= seekPartialBlock && idx <= seekPartialEndBlock) continue
+    if (isBlockCompleteInRust(idx) || workerInFlight.has(idx) || workerInFlight.has('tail:' + idx) || isBlockCoveredByActiveTail(idx)) continue
+    startWorkerBlockFetch(idx, !launchedFirst)
+    launchedFirst = true
   }
 }
 
@@ -1967,6 +2010,7 @@ function pumpWorkerPrefetch (anchorBlock) {
   const anchor = Math.max(0, prefetchAnchorBlock)
   if (useContinuousStreamMode()) {
     ensureContinuousStreamAt(anchor)
+    pumpParallelAheadBlocks(anchor)
     return
   }
   const totalBlocks = Math.ceil(streamLen / STREAM_BLOCK)
@@ -2132,16 +2176,16 @@ async function drainFallbackHead (reader, headChunk, headDone, expectedLen, seq,
 }
 
 function computeMkvFastTarget (headParts, clusterOff, headPartsLen, expectedLen) {
-  if (clusterOff < 0) return Math.min(expectedLen, 1024 * 1024)
+  if (clusterOff < 0) return Math.min(expectedLen, 512 * 1024)
   const heavy4k = streamLen >= 500_000_000
   const firstEnd = estimateMkvFirstBlockEnd(headParts, clusterOff, headPartsLen)
   if (firstEnd > 0) {
-    const pad = heavy4k ? 512 * 1024 : 192 * 1024
-    const floor = heavy4k ? 1280 * 1024 : PROBE_FAST_BYTES
+    const pad = heavy4k ? 256 * 1024 : 128 * 1024
+    const floor = heavy4k ? 512 * 1024 : PROBE_FAST_BYTES
     return Math.min(expectedLen, Math.max(floor, firstEnd + pad))
   }
   if (clusterOff > 256 * 1024) {
-    const pad = heavy4k ? 768 * 1024 : 384 * 1024
+    const pad = heavy4k ? 384 * 1024 : 256 * 1024
     return Math.min(expectedLen, clusterOff + pad)
   }
   return Math.min(expectedLen, Math.max(PROBE_FAST_BYTES, clusterOff + 256 * 1024))
@@ -3299,6 +3343,7 @@ async function runStart (msg, isAutoStart = false) {
   prefetchAnchorBlock = landedBlock
   configured = true
   resumeContinuousStream()
+  if (wasm?.pt_cache_block_state) pumpWorkerPrefetch(prefetchAnchorBlock)
   wasm.pt_set_clock?.(landedSecs)
   wasm.pt_set_hidden?.((pageHidden && !useMse) ? 1 : 0)
   if (isAutoStart) {
@@ -3522,6 +3567,7 @@ async function handleCmd (msg) {
     }
     configured = true
     resumeContinuousStream()
+    if (wasm?.pt_cache_block_state) pumpWorkerPrefetch(prefetchAnchorBlock)
     wasm.pt_set_clock?.(landedSecs)
     wasm.pt_set_hidden?.((pageHidden && !useMse) ? 1 : 0)
     self.postMessage({ type: 'flushed', seq: activeSeq, time: landedSecs })

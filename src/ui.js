@@ -13302,6 +13302,8 @@ function openPlayer (entry, at = 0) {
   }
   function enforceMseAvSync () {
     if (!p.useMse || !p.primed || p.paused || p.rebuffering || p.eof || video.seeking) return
+    if (document.hidden || effectiveHidden() || video.paused) return
+    if (typeof document.hasFocus === 'function' && !document.hasFocus()) return
     if (p.audioStream < 0 || !p.audioStarted || !p.audioCtx || p.audioCtx.state !== 'running') return
     const vt = video.currentTime
     const aClock = currentMediaTime()
@@ -13310,7 +13312,7 @@ function openPlayer (entry, at = 0) {
     const { b0, bEnd } = mseActiveRange(vt)
     const vAhead = (bEnd > vt) ? (bEnd - vt) : 0
     const pf = performance.now()
-    if ((video.readyState <= 2 && vAhead < 0.35 && drift > 0.15) || (drift > 0.35 && bEnd > 0 && aClock > bEnd - 0.08)) {
+    if ((pf - (p.primedAt || 0)) > 1500 && video.readyState <= 2 && vAhead < 0.12 && drift > 0.45) {
       enterRebuffer()
       return
     }
@@ -13322,14 +13324,14 @@ function openPlayer (entry, at = 0) {
       if (video.paused) video.play().catch(() => {})
       return
     }
-    if ((drift > 0.45 || drift < -0.25) && (pf - (p.lastAudioResyncWall || 0)) > 1200) {
+    if (drift < -0.35 && (pf - (p.lastAudioResyncWall || 0)) > 1200) {
       if (resyncAudioToVideo(vt)) {
         p.lastAudioResyncWall = pf
         if (Math.abs(video.playbackRate - 1) > 0.005) video.playbackRate = 1
         return
       }
     }
-    const desiredRate = drift > 0.08 ? 1.04 : drift > 0.035 ? 1.02 : drift < -0.08 ? 0.96 : drift < -0.035 ? 0.98 : Math.abs(drift) < 0.025 ? 1 : video.playbackRate
+    const desiredRate = drift > 0.08 ? 1.04 : drift > 0.05 ? 1.02 : drift < -0.08 ? 0.96 : drift < -0.05 ? 0.98 : Math.abs(drift) < 0.03 ? 1 : video.playbackRate
     if (Math.abs(video.playbackRate - desiredRate) > 0.005) {
       video.playbackRate = desiredRate
     }
@@ -13360,20 +13362,27 @@ function openPlayer (entry, at = 0) {
         resumeAndRampAudio(p, targetAudioVolume(), () => {
           if (player === p && !p.paused && !p.rebuffering) {
             const curA = p.audioStarted ? (p.audioBaseMedia + (p.audioCtx.currentTime - p.audioBaseCtx)) : resumeAt
-            const drifted = Math.abs(curA - resumeAt) > 0.12 || p.audioNodes.length === 0
-            if (drifted && resyncAudioToVideo(resumeAt)) {
+            if (p.audioNodes.length === 0 && resyncAudioToVideo(Math.max(resumeAt, curA))) {
               const tail = p.pendingAudio.splice(0, p.pendingAudio.length)
               for (const chunk of tail) {
                 if ((chunk.pts || 0) >= p.lastAudioPts - 0.02) scheduleAudioChunk(chunk)
                 else recycleAudioBuf(chunk)
               }
             } else {
-              p.audioBaseMedia = resumeAt
-              p.audioBaseCtx = p.audioCtx.currentTime
+              if (p.useMse && p.audioNodes.length > 0 && Math.abs(curA - resumeAt) > 0.18) {
+                const { b0, bEnd } = mseActiveRange(resumeAt)
+                if (bEnd > 0 && curA >= b0 && curA <= bEnd - 0.15) {
+                  try { video.currentTime = curA; p.lastMseTime = curA } catch {}
+                }
+              }
+              if (p.audioNodes.length === 0) {
+                p.audioBaseMedia = resumeAt
+                p.audioBaseCtx = p.audioCtx.currentTime
+              }
               const batch = p.pendingAudio.splice(0, p.pendingAudio.length)
               for (const chunk of batch) scheduleAudioChunk(chunk)
             }
-            syncWorkerClock(resumeAt, true)
+            syncWorkerClock(currentMediaTime(), true)
           }
         })
       }
@@ -14082,7 +14091,17 @@ function openPlayer (entry, at = 0) {
         p.lastHardSync = performance.now()
       } else if (m.mode === 3) {
         p.pendingReturnSnap = false
-        seekTo(m.target, { forceFull: true })
+        if (p.useMse) {
+          const pf = performance.now()
+          if (p.mseQueue.length > 0 || p.sb?.updating || mseBufferedAhead(m.target) > 0.05) {
+            p.pendingReturnSnap = true
+          } else if ((pf - (p.lastReturnSeekWall || 0)) > 8000) {
+            p.lastReturnSeekWall = pf
+            seekTo(m.target, { forceFull: true })
+          }
+        } else {
+          seekTo(m.target, { forceFull: true })
+        }
       } else {
         p.pendingReturnSnap = false
         if (p.useMse) {
@@ -14425,7 +14444,7 @@ function openPlayer (entry, at = 0) {
     }
     p.lastTickWall = pf
     // macOS throttles covered windows to ~0.5 Hz rAF (~1.8 s gap); only clear occlusion on real 60 Hz cadence or focus.
-    if (p.windowOccluded && (document.hasFocus() || (prevTickGap > 0 && prevTickGap < 250))) {
+    if (p.windowOccluded && (document.hasFocus() || (prevTickGap > 0 && prevTickGap < (p.useMse ? 60 : 250)))) {
       resyncOnReturn(true)
     }
     if (p.primed && !p.paused && !p.seeking && !p.useMse && !p.eof && p.swFrames.length === 0 &&

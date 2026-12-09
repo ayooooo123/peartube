@@ -12985,6 +12985,8 @@ function openPlayer (entry, at = 0) {
     pendingAudioClearAll: false,
     measuredNetBps: 0,
     measuredSrttMs: 0,
+    rebufStreak: 0,
+    rebufLastExitWall: 0,
     mseReady: false,
     mseSeekAppended: false,
     msePaintedSeek: false,
@@ -13358,9 +13360,28 @@ function openPlayer (entry, at = 0) {
     }
     return { b0: -1, bEnd: -1 }
   }
+  function computeRebufferExitSec (st) {
+    const dur = st.duration || st.manifest?.duration || 0
+    const base = dur >= 120 ? 0.65 : 0.3
+    const totalBytes = st.entry?.size || 0
+    const mediaBps = (totalBytes > 0 && dur > 0) ? (totalBytes / dur) : 0
+    const netBps = st.measuredNetBps > 0 ? st.measuredNetBps : 0
+    const rttSec = st.measuredSrttMs > 0 ? (st.measuredSrttMs / 1000) : 0
+    const streak = Math.max(1, st.rebufStreak || 1)
+    const pressure = (mediaBps > 0 && netBps > 0) ? (mediaBps / netBps) : (mediaBps >= 3_000_000 ? 1.0 : 0)
+    let target = base
+    if (pressure > 0.35 || rttSec >= 0.15 || streak > 1) {
+      const cushion = Math.min(5.0, Math.max(base, base + Math.max(0, pressure - 0.35) * 2.5 + rttSec * 2))
+      target = Math.min(8.0, cushion * Math.pow(1.4, Math.min(streak - 1, 3)))
+    }
+    const now = st.freeBaseMedia || 0
+    const rem = dur > 0 ? Math.max(0.25, dur - now - 0.5) : 8.0
+    return Math.min(target, rem, 10.0)
+  }
   function enterRebuffer () {
     if (p.rebuffering || !p.primed || p.paused || p.seeking || p.eof || !p.useMse) return
     p.rebuffering = true
+    p.rebufStreak = (p.rebufStreak || 0) + 1
     p.lastRebufCheckWall = performance.now()
     const hold = video.currentTime > 0 ? video.currentTime : p.freeBaseMedia
     p.freeBaseMedia = hold
@@ -13481,6 +13502,7 @@ function openPlayer (entry, at = 0) {
   function applyRebufferExit (snapTo) {
     if (!p.rebuffering || player !== p) return
     p.rebuffering = false
+    p.rebufLastExitWall = performance.now()
     hideStatus()
     p.freeBasePerf = performance.now()
     p.lastMseAdvanceWall = p.freeBasePerf
@@ -13833,6 +13855,8 @@ function openPlayer (entry, at = 0) {
     if (p.mseDecodeReadyTimer) { clearTimeout(p.mseDecodeReadyTimer); p.mseDecodeReadyTimer = 0 }
     p.mseReadyAt = 0
     p.rebuffering = false
+    p.rebufStreak = 0
+    p.rebufLastExitWall = 0
     p.returnSyncPending = false
     p.audioBaseMedia = targetSecs
     p.freeBaseMedia = targetSecs
@@ -14474,7 +14498,11 @@ function openPlayer (entry, at = 0) {
       drainMseAudioQueue()
     } else if (m.type === 'mseCtrl') {
       if (typeof m.maxEvictCap === 'number' && m.maxEvictCap > 0) p.rustMaxEvictCap = m.maxEvictCap
-      if (m.exitRebuffer && p.rebuffering) applyRebufferExit(m.snapTo)
+      if (m.exitRebuffer && p.rebuffering) {
+        const needSec = computeRebufferExitSec(p)
+        const ahead = mseBufferedAhead(p.freeBaseMedia)
+        if (p.eof || ahead >= needSec) applyRebufferExit(m.snapTo)
+      }
       if (m.evictTo > 0 && p.useMse) {
         if (!applyMseEvict(m.evictTo)) p.pendingEvictTo = m.evictTo
       }
@@ -14803,6 +14831,9 @@ function openPlayer (entry, at = 0) {
         if (p.useMseAudio) p.consumedAudioSec += dt
         p.lastMseTime = vt
         p.lastMseAdvanceWall = pf
+        if (p.rebufStreak > 0 && p.rebufLastExitWall > 0 && (pf - p.rebufLastExitWall) >= 30000) {
+          p.rebufStreak = 0
+        }
         if (!video.seeking && video.readyState >= 2 && $('pStatus').textContent === 'Buffering…') {
           $('pStatus').style.display = 'none'
         }

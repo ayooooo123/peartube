@@ -12401,14 +12401,14 @@ function rampAndSuspendAudio (p) {
         g.cancelScheduledValues?.(now)
         g.setValueAtTime(g.value, now)
       }
-      g.linearRampToValueAtTime(0, now + 0.01)
+      g.linearRampToValueAtTime(0, now + 0.006)
     } catch {}
     if (typeof setTimeout === 'function') {
       setTimeout(() => {
         if (p.audioFadeGen === gen && p.audioCtx === ctx && ctx.state === 'running') {
           ctx.suspend?.().catch(() => {})
         }
-      }, 16)
+      }, 9)
       return
     }
   }

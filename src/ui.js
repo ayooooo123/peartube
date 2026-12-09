@@ -1434,6 +1434,7 @@ export const page = `<!doctype html>
     .btn, .seg-btn, .bar .btn, .bar .add-link, .bar .icon-btn, .bar .more-btn, .bar .theme-toggle, .disc-bcreator .btn, .disc-acts .btn, .src-note .btn, .cinema-stage-acts .btn, .similar-all-btn, .top-acts .btn, #playerModal .btn, #playerModal #pSkipPrompt .btn, #playerModal #pUpNext .btn, #playerModal.mini .p-mini-controls .btn, #playerModal.mini #pAudioUnlockBtn { min-height: 44px; }
     #playerModal #pSkipPrompt .p-skip-dismiss { width: 44px; min-width: 44px; }
     #playerModal.mini .p-mini-controls .btn, #playerModal.mini #pMiniRestore, #playerModal.mini #pCloseBtn, #playerModal.mini #pCastBtn { min-width: 44px; }
+    #playerModal.mini #pAudioUnlockBtn { top: 50%; transform: translate(-50%, -50%); }
     #playerModal.mini #pUpNext { bottom: 80px; }
     #playerModal:not(.mini):not(.chrome-hidden) #pSkipPrompt, #playerModal:not(.mini):not(.chrome-hidden) #pUpNext { bottom: max(120px, calc(var(--p-bar-h, 108px) + 12px)); }
   }
@@ -12092,10 +12093,26 @@ function restoreDeferredLibraryImages () {
 
 let openCounter = 0
 let chromeTimer = 0
+function syncPlayerBarHeight () {
+  const modal = $('playerModal')
+  if (!modal || !modal.classList.contains('open') || modal.classList.contains('mini') || typeof modal.querySelector !== 'function') return
+  const bar = modal.querySelector('.p-bar')
+  if (!bar) return
+  const h = Math.ceil(bar.getBoundingClientRect().height)
+  if (h > 0) modal.style.setProperty('--p-bar-h', h + 'px')
+}
+if (typeof ResizeObserver === 'function') {
+  const modalEl = $('playerModal')
+  const pBarEl = modalEl && typeof modalEl.querySelector === 'function' && modalEl.querySelector('.p-bar')
+  if (pBarEl) new ResizeObserver(syncPlayerBarHeight).observe(pBarEl)
+}
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+  window.addEventListener('resize', syncPlayerBarHeight)
+}
 function showPlayerChrome () {
   const modal = $('playerModal')
   modal.classList.remove('chrome-hidden')
-  syncPlayerBarHeight()
+  if (typeof syncPlayerBarHeight === 'function') syncPlayerBarHeight()
   clearTimeout(chromeTimer)
   if (player && !player.paused && !modal.classList.contains('mini')) {
     chromeTimer = setTimeout(() => {
@@ -12121,20 +12138,8 @@ function setMiniPlayer (mini) {
     }
     showPlayerChrome()
   }
-  syncPlayerBarHeight()
+  if (typeof syncPlayerBarHeight === 'function') syncPlayerBarHeight()
 }
-function syncPlayerBarHeight () {
-  const modal = $('playerModal')
-  const bar = modal && modal.querySelector('.p-bar')
-  if (!modal || !bar || !modal.classList.contains('open') || modal.classList.contains('mini')) return
-  const h = Math.ceil(bar.getBoundingClientRect().height)
-  if (h > 0) modal.style.setProperty('--p-bar-h', h + 'px')
-}
-if (typeof ResizeObserver === 'function') {
-  const pBarEl = $('playerModal') && $('playerModal').querySelector('.p-bar')
-  if (pBarEl) new ResizeObserver(syncPlayerBarHeight).observe(pBarEl)
-}
-window.addEventListener('resize', syncPlayerBarHeight)
 
 // Pure Web Audio unlock and sample-rate policy helpers (unit-tested directly from src/ui.js).
 function createAudioContext (AudioCtx, rate) {

@@ -39,8 +39,11 @@ test('web touch targets reach 44px on phones and coarse pointers without alterin
   assert.ok(
     block.includes('#playerModal.mini .p-mini-controls .btn') &&
       block.includes('#playerModal.mini #pMiniRestore') &&
+      block.includes(
+        '#playerModal.mini #pAudioUnlockBtn { top: 50%; transform: translate(-50%, -50%); }'
+      ) &&
       block.includes('#playerModal.mini #pUpNext { bottom: 80px; }'),
-    'mini-player touch controls reach 44px width/height and lift Up Next clear of mini controls'
+    'mini-player touch controls reach 44px width/height, center the audio unlock pill, and lift Up Next clear of mini controls'
   )
   assert.ok(
     block.includes('#playerModal:not(.mini):not(.chrome-hidden) #pSkipPrompt') &&

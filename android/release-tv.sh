@@ -1,6 +1,8 @@
 #!/bin/sh
-# Builds the signed arm64 Dumb TV Receiver APK(s) (`com.peartube.receiver`) into android/build/release-apk/.
-#   sh android/release-tv.sh --engine js|rust|both
+# Builds the signed Dumb TV Receiver APK(s) (`com.peartube.receiver`) into android/build/release-apk/.
+#   sh android/release-tv.sh --engine js|rust|both [--abi arm64-v8a|armeabi-v7a]
+# `--engine rust --abi armeabi-v7a` consumes the pinned `android-armv7` FFI asset from native.lock
+# (override with --native-prebuilt <path> or --native-local <checkout> when needed).
 # Gradle signs only when the script passes -Ppeartube.signRelease; every other Gradle run
 # (help, debug, -Ppeartube.dev) reads no password.
 # Signing and the signer check work as in release.sh.

@@ -6,6 +6,7 @@ plugins {
 // Build logic only: the tasks both app modules wire into their Rust engine variants.
 dependencies {
     implementation(gradleApi())
+    testImplementation("junit:junit:4.13.2")
 }
 
 java {

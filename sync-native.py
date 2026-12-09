@@ -11,7 +11,7 @@ the JS engine; `-Ppeartube.engine=rust` builds against these prebuilt libraries.
     python3 sync-native.py engine [js|rust] [surface...]
     python3 sync-native.py check [--strict]
 
-Asset keys: android-arm64, android-arm64-dev, darwin-arm64, header. The `-dev`
+Asset keys: android-arm64, android-arm64-dev, android-armv7, darwin-arm64, header. The `-dev`
 asset is the dev cargo profile: the apps' debug builds link it so they never
 carry a release-speed engine. `fetch` refuses an unpinned
 lock, verifies every sha256 and caches downloads in `$XDG_CACHE_HOME` /
@@ -35,9 +35,17 @@ import urllib.request
 ROOT = pathlib.Path(__file__).resolve().parent
 LOCK = ROOT / "native.lock"
 REPO = "https://github.com/ayooooo123/peartube-native"
-ASSET_KEYS = ("android-arm64", "android-arm64-dev", "darwin-arm64", "header")
+ASSET_KEYS = ("android-arm64", "android-arm64-dev", "android-armv7", "darwin-arm64", "header")
+OPTIONAL_ASSET_KEYS = frozenset(("android-armv7",))
 HEADER = "peartube_native.h"
 ENGINES = {"android-tv": "js", "android-app": "js", "desktop": "js", "ios": "js", "relay": "js"}
+
+
+def default_asset_file(key):
+    if key == "header":
+        return HEADER
+    ext = "dylib" if key.startswith("darwin-") else "so"
+    return f"peartube_native_ffi-{key}.{ext}"
 
 
 def fail(message):
@@ -88,7 +96,11 @@ def fetch_asset(lock, key, out_dir):
              "`python3 sync-native.py pin <release-tag>` after peartube-native publishes a release")
     asset = lock["assets"].get(key)
     if not asset or not asset.get("file"):
-        fail(f"native.lock has no asset {key!r}")
+        release = lock.get("release")
+        fail(
+            f"native.lock has no asset {key!r} (release {release}); "
+            f"pin a peartube-native release that publishes {key!r} with `python3 sync-native.py pin <tag>`"
+        )
     want = asset.get("sha256") or ""
     if len(want) != 64:
         fail(f"native.lock has no sha256 for {key!r}")
@@ -126,7 +138,7 @@ def fetch_local(lock, checkout, key, out_dir):
     if not build.is_file():
         fail(f"{build} is missing")
     asset = lock["assets"].get(key) or {}
-    name = asset.get("file") or f"libpeartube_native_ffi.so"
+    name = asset.get("file") or default_asset_file(key)
     work = pathlib.Path(tempfile.mkdtemp(prefix=f"peartube-native-{key}-"))
     try:
         print(f"unpinned local build: sh {build} {key} {work}")
@@ -134,6 +146,8 @@ def fetch_local(lock, checkout, key, out_dir):
         if result.returncode != 0:
             fail(f"ffi/build.sh {key} exited {result.returncode}")
         found = next(work.rglob(name), None)
+        if found is None:
+            found = next(work.rglob(f"peartube_native_ffi-{key}.*"), None)
         if found is None:
             found = next(work.rglob("libpeartube_native_ffi.*"), None)
         if found is None:
@@ -190,9 +204,11 @@ def cmd_pin(args):
             # Suffix, not substring: `android-arm64` must not claim the `-dev` asset.
             name = next((name for name in assets if name.endswith(f"-{key}.so") or name.endswith(f"-{key}.dylib")), None)
         if name is None:
+            if key in OPTIONAL_ASSET_KEYS:
+                continue
             fail(f"ffi-manifest.json has no asset for {key!r}: {', '.join(assets)}")
         digest = assets[name]
-        if len(digest) != 64:
+        if not isinstance(digest, str) or len(digest) != 64:
             fail(f"ffi-manifest.json has no sha256 for {name}")
         resolved[key] = {"file": name, "sha256": digest}
     previous = load_lock() if LOCK.is_file() else {}

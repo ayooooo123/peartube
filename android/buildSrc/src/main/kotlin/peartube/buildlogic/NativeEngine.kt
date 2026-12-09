@@ -59,6 +59,10 @@ abstract class NativeEngineTask @Inject constructor(private val exec: ExecOperat
     @get:Input
     abstract val library: Property<String>
 
+    /** Release tag recorded in native.lock (for diagnostics when a pinned asset is missing). */
+    @get:Input
+    abstract val lockRelease: Property<String>
+
     @get:Input
     abstract val header: Property<String>
 
@@ -77,9 +81,24 @@ abstract class NativeEngineTask @Inject constructor(private val exec: ExecOperat
     @TaskAction
     fun run() {
         val targetAbi = abi.get()
+        val localPath = local.get()
         val prebuiltPath = prebuilt.get()
+        val libraryFile = library.get()
+        if (localPath.isEmpty() && prebuiltPath.isEmpty() && libraryFile.isEmpty()) {
+            throw GradleException(
+                missingPinnedAssetMessage(
+                    NativeAssetSpec(
+                        abi = targetAbi,
+                        assetKey = asset.get(),
+                        libraryFile = null,
+                        headerFile = header.get(),
+                        release = lockRelease.get(),
+                    ),
+                ),
+            )
+        }
         // A pinned engine must match this checkout's engine contract; a local checkout is the developer's call.
-        if (local.get().isEmpty() && prebuiltPath.isEmpty()) {
+        if (localPath.isEmpty() && prebuiltPath.isEmpty()) {
             exec.exec {
                 it.workingDir = repo.get().asFile
                 it.commandLine("python3", script.get().asFile.path, "check", "--strict")
@@ -92,7 +111,7 @@ abstract class NativeEngineTask @Inject constructor(private val exec: ExecOperat
             it.commandLine(
                 buildList {
                     add("python3"); add(script.get().asFile.path); add("fetch")
-                    if (local.get().isNotEmpty()) { add("--local"); add(local.get()) }
+                    if (localPath.isNotEmpty()) { add("--local"); add(localPath) }
                     if (prebuiltPath.isEmpty()) { add(asset.get()) }
                     add("header"); add(fetched.path)
                 },
@@ -104,22 +123,19 @@ abstract class NativeEngineTask @Inject constructor(private val exec: ExecOperat
             "NDK prebuilt toolchain directory not found"
         }.single()
         val bin = prefix.resolve("bin")
-        val (clangName, sysrootArch) = when (targetAbi) {
-            "armeabi-v7a" -> "armv7a-linux-androideabi29-clang" to "arm-linux-androideabi"
-            else -> "aarch64-linux-android29-clang" to "aarch64-linux-android"
-        }
-        val clang = bin.resolve(clangName).path
+        val toolchain = nativeToolchainForAbi(targetAbi)
+        val clang = bin.resolve(toolchain.clangName).path
         if (!fetched.resolve(header.get()).isFile) {
             throw GradleException("sync-native.py did not fetch ${header.get()}")
         }
         // The release's names become the ones the linker and System.loadLibrary() use.
         val link = fetched.resolve("link").apply { mkdirs() }
-        val sourceLib = if (prebuiltPath.isNotEmpty()) File(prebuiltPath) else fetched.resolve(library.get())
+        val sourceLib = if (prebuiltPath.isNotEmpty()) File(prebuiltPath) else fetched.resolve(libraryFile)
         if (!sourceLib.isFile) {
             throw GradleException("Native engine library not found: ${sourceLib.path}")
         }
         sourceLib.copyTo(link.resolve("libpeartube_native_ffi.so"), overwrite = true)
-        prefix.resolve("sysroot/usr/lib/$sysrootArch/libc++_shared.so")
+        prefix.resolve("sysroot/usr/lib/${toolchain.sysrootArch}/libc++_shared.so")
             .copyTo(out.resolve("libc++_shared.so"), overwrite = true)
         exec.exec {
             it.commandLine(
@@ -133,9 +149,74 @@ abstract class NativeEngineTask @Inject constructor(private val exec: ExecOperat
     }
 }
 
+internal data class NativeAssetSpec(
+    val abi: String,
+    val assetKey: String,
+    val libraryFile: String?,
+    val headerFile: String,
+    val release: String,
+)
+
+internal data class NativeToolchain(
+    val clangName: String,
+    val sysrootArch: String,
+)
+
+internal fun nativeAssetKey(abi: String, buildType: String?): String = when (abi) {
+    "arm64-v8a" -> if (buildType == "debug") "android-arm64-dev" else "android-arm64"
+    "armeabi-v7a" -> "android-armv7"
+    else -> throw GradleException(
+        "Unsupported Android ABI for Rust native engine: '$abi' (expected arm64-v8a or armeabi-v7a)",
+    )
+}
+
+internal fun nativeToolchainForAbi(abi: String): NativeToolchain = when (abi) {
+    "armeabi-v7a" -> NativeToolchain("armv7a-linux-androideabi29-clang", "arm-linux-androideabi")
+    "arm64-v8a" -> NativeToolchain("aarch64-linux-android29-clang", "aarch64-linux-android")
+    else -> throw GradleException(
+        "Unsupported Android ABI for Rust native engine: '$abi' (expected arm64-v8a or armeabi-v7a)",
+    )
+}
+
+internal fun defaultAssetFile(assetKey: String): String = "peartube_native_ffi-$assetKey.so"
+
+internal fun resolveNativeAssetSpec(
+    lock: Map<*, *>,
+    abi: String,
+    buildType: String?,
+    local: String?,
+    prebuilt: String?,
+): NativeAssetSpec {
+    val assets = lock["assets"] as? Map<*, *>
+        ?: throw GradleException("native.lock has no 'assets' map")
+    val release = (lock["release"] as? String).orEmpty().ifEmpty { "unpinned" }
+    val assetKey = nativeAssetKey(abi, buildType)
+    val headerFile = (assets["header"] as? Map<*, *>)?.get("file") as? String
+        ?: throw GradleException("native.lock has no asset 'header'")
+    val lockedFile = (assets[assetKey] as? Map<*, *>)?.get("file") as? String
+    val libraryFile = when {
+        !prebuilt.isNullOrBlank() -> lockedFile ?: ""
+        !local.isNullOrBlank() -> lockedFile ?: defaultAssetFile(assetKey)
+        else -> lockedFile
+    }
+    return NativeAssetSpec(
+        abi = abi,
+        assetKey = assetKey,
+        libraryFile = libraryFile,
+        headerFile = headerFile,
+        release = release,
+    )
+}
+
+internal fun missingPinnedAssetMessage(spec: NativeAssetSpec): String =
+    "native.lock (release ${spec.release}) has no asset '${spec.assetKey}' for ABI '${spec.abi}'. " +
+        "Pin a peartube-native release that publishes '${spec.assetKey}' (`python3 sync-native.py pin <tag>`), " +
+        "or pass -Ppeartube.nativePrebuilt=<path> (--native-prebuilt) or -Ppeartube.nativeLocal=<checkout> (--native-local)."
+
 /**
- * Registers the Rust engine's task for one variant: a debug build links native.lock's
- * `android-arm64-dev` asset (dev cargo profile), every other build type `android-arm64`.
+ * Registers the Rust engine's task for one variant:
+ * - `arm64-v8a`: debug builds link `android-arm64-dev` (dev cargo profile), release builds `android-arm64`.
+ * - `armeabi-v7a`: links `android-armv7` from `native.lock` (or `--native-prebuilt` / `--native-local`).
  * The module wires the returned task's [NativeEngineTask.libsDir] into its jniLibs sources.
  */
 fun Project.registerNativeEngine(
@@ -148,20 +229,19 @@ fun Project.registerNativeEngine(
 ): TaskProvider<NativeEngineTask> {
     val checkout = rootDir.parentFile
     val lockFile = File(checkout, "native.lock")
-    val assets = (JsonSlurper().parseText(lockFile.readText()) as Map<*, *>)["assets"] as Map<*, *>
-    fun assetFile(key: String): String =
-        (assets[key] as Map<*, *>?)?.get("file") as String? ?: throw GradleException("native.lock has no asset '$key'")
-    val asset = if (buildType == "debug") "android-arm64-dev" else "android-arm64"
+    val lock = JsonSlurper().parseText(lockFile.readText()) as Map<*, *>
+    val spec = resolveNativeAssetSpec(lock, abi, buildType, local, prebuilt)
     return tasks.register("native${variant.replaceFirstChar { it.uppercase() }}", NativeEngineTask::class.java) {
         it.script.set(File(checkout, "sync-native.py"))
         it.lock.set(lockFile)
         it.jni.set(File(checkout, "android/jni/peartube_jni.c"))
         it.local.set(local ?: "")
         it.prebuilt.set(prebuilt ?: "")
-        it.abi.set(abi)
-        it.asset.set(asset)
-        it.library.set(assetFile(asset))
-        it.header.set(assetFile("header"))
+        it.abi.set(spec.abi)
+        it.asset.set(spec.assetKey)
+        it.library.set(spec.libraryFile ?: "")
+        it.lockRelease.set(spec.release)
+        it.header.set(spec.headerFile)
         it.repo.set(checkout)
         it.ndk.set(ndk)
         it.libsDir.set(layout.buildDirectory.dir("native/$variant"))

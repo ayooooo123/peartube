@@ -32,20 +32,97 @@ fn flac_crc8(data: &[u8]) -> u8 {
     crc
 }
 
-/// CRC-16 with generator polynomial `0x8005` (x^16 + x^15 + x^2 + 1) per RFC 9639 §9.3.
-fn flac_crc16(data: &[u8]) -> u16 {
-    let mut crc = 0u16;
-    for &b in data {
-        crc ^= u16::from(b) << 8;
-        for _ in 0..8 {
+/// Precomputed 256-entry CRC-16 lookup table for polynomial `0x8005` (RFC 9639 §9.3).
+const FLAC_CRC16_TABLE: [u16; 256] = {
+    let mut table = [0u16; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut crc = (i as u16) << 8;
+        let mut b = 0;
+        while b < 8 {
             if (crc & 0x8000) != 0 {
                 crc = (crc << 1) ^ 0x8005;
             } else {
                 crc <<= 1;
             }
+            b += 1;
         }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+};
+
+/// CRC-16 with generator polynomial `0x8005` (x^16 + x^15 + x^2 + 1) per RFC 9639 §9.3.
+fn flac_crc16(data: &[u8]) -> u16 {
+    let mut crc = 0u16;
+    for &b in data {
+        let idx = ((crc >> 8) as u8) ^ b;
+        crc = (crc << 8) ^ FLAC_CRC16_TABLE[usize::from(idx)];
     }
     crc
+}
+
+#[inline]
+fn flac_utf8_len(val: u64) -> usize {
+    let v = val & 0x0F_FFFF_FFFF;
+    if v <= 0x7F {
+        1
+    } else if v <= 0x7FF {
+        2
+    } else if v <= 0xFFFF {
+        3
+    } else if v <= 0x1F_FFFF {
+        4
+    } else if v <= 0x3FF_FFFF {
+        5
+    } else if v <= 0x7FFF_FFFF {
+        6
+    } else {
+        7
+    }
+}
+
+#[inline]
+fn flac_frame_byte_len(samples: usize, sample_number: u64, sr_extra: Option<u16>) -> usize {
+    // Sync/header(4) + utf8 sample_number + block_size-1(2) + optional sr_extra(2) + crc8(1)
+    // + subframe0_hdr(1) + L PCM(samples*2) + subframe1_hdr(1) + R PCM(samples*2) + crc16(2)
+    11 + flac_utf8_len(sample_number) + if sr_extra.is_some() { 2 } else { 0 } + samples * 4
+}
+
+#[inline]
+fn next_flac_frame_samples(rem: usize) -> usize {
+    if rem > FLAC_MAX_FRAME_SAMPLES && rem - FLAC_MAX_FRAME_SAMPLES < FLAC_MIN_BLOCK_SAMPLES {
+        // Avoid leaving a <16-sample tail frame that violates FLAC's minimum block size.
+        rem / 2
+    } else {
+        rem.min(FLAC_MAX_FRAME_SAMPLES)
+    }
+}
+
+#[cfg(any(not(target_arch = "wasm32"), test))]
+#[inline]
+pub(crate) fn f32_to_i16be_scalar(src: &[f32], dst: &mut [u8]) {
+    let n = src.len().min(dst.len() / 2);
+    for (s, chunk) in src[..n].iter().zip(dst[..n * 2].chunks_exact_mut(2)) {
+        // IEEE round-to-nearest-even matching wasm32 `f32x4.nearest`; saturating `as i16` maps NaN -> 0.
+        let q = (*s * 32767.0).clamp(-32767.0, 32767.0).round_ties_even() as i16;
+        let b = q.to_be_bytes();
+        chunk[0] = b[0];
+        chunk[1] = b[1];
+    }
+}
+
+#[inline]
+fn f32_to_i16be(src: &[f32], dst: &mut [u8]) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        crate::ffi::f32_to_i16be_simd(src, dst);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        f32_to_i16be_scalar(src, dst);
+    }
 }
 
 fn push_flac_utf8_number(out: &mut Vec<u8>, val: u64) {
@@ -232,96 +309,93 @@ pub(crate) fn build_flac_fmp4_init(sample_rate: u32, channels: u16, bits_per_sam
     init
 }
 
-fn encode_single_flac_frame_16bit_stereo(
+fn encode_single_flac_frame_16bit_stereo_into(
+    out: &mut Vec<u8>,
     left: &[f32],
     right: &[f32],
-    sample_rate: u32,
+    sr_code: u8,
+    sr_extra: Option<u16>,
     sample_number: u64,
-) -> Vec<u8> {
+) {
     let n = left.len().min(right.len());
     debug_assert!(n >= FLAC_MIN_BLOCK_SAMPLES && n <= 65_535);
-    let (sr_code, sr_extra) = sample_rate_code(sample_rate);
-    let mut frame = Vec::with_capacity(24 + n * 4);
+    let frame_start = out.len();
     // Sync code 0x3FFE (14 bits) + reserved 0 + blocking_strategy 1 (variable blocksize).
-    frame.push(0xFF);
-    frame.push(0xF9);
+    out.push(0xFF);
+    out.push(0xF9);
     // Block size = 0b0111 (16-bit block_size - 1 at end of header), sample rate = sr_code.
-    frame.push(0x70 | (sr_code & 0x0F));
+    out.push(0x70 | (sr_code & 0x0F));
     // Channel assignment = 0b0001 (2 independent L/R), sample size = 0b100 (16-bit), reserved = 0.
-    frame.push(0x18);
-    push_flac_utf8_number(&mut frame, sample_number);
-    frame.extend_from_slice(&((n - 1) as u16).to_be_bytes());
+    out.push(0x18);
+    push_flac_utf8_number(out, sample_number);
+    out.extend_from_slice(&((n - 1) as u16).to_be_bytes());
     if let Some(extra) = sr_extra {
-        frame.extend_from_slice(&extra.to_be_bytes());
+        out.extend_from_slice(&extra.to_be_bytes());
     }
-    let crc8 = flac_crc8(&frame);
-    frame.push(crc8);
+    let crc8 = flac_crc8(&out[frame_start..]);
+    out.push(crc8);
 
     // Subframe 0 (Left): VERBATIM (0 + 000001 + 0 = 0x02), big-endian signed 16-bit PCM.
-    frame.push(0x02);
-    for &s in &left[..n] {
-        let clamped = if s.is_finite() { s.clamp(-1.0, 1.0) } else { 0.0 };
-        let q = (clamped * 32767.0).round() as i16;
-        frame.extend_from_slice(&q.to_be_bytes());
-    }
-    // Subframe 1 (Right): VERBATIM, big-endian signed 16-bit PCM.
-    frame.push(0x02);
-    for &s in &right[..n] {
-        let clamped = if s.is_finite() { s.clamp(-1.0, 1.0) } else { 0.0 };
-        let q = (clamped * 32767.0).round() as i16;
-        frame.extend_from_slice(&q.to_be_bytes());
-    }
+    out.push(0x02);
+    let l_start = out.len();
+    out.resize(l_start + n * 2, 0);
+    f32_to_i16be(&left[..n], &mut out[l_start..l_start + n * 2]);
 
-    let crc16 = flac_crc16(&frame);
-    frame.extend_from_slice(&crc16.to_be_bytes());
-    frame
+    // Subframe 1 (Right): VERBATIM, big-endian signed 16-bit PCM.
+    out.push(0x02);
+    let r_start = out.len();
+    out.resize(r_start + n * 2, 0);
+    f32_to_i16be(&right[..n], &mut out[r_start..r_start + n * 2]);
+
+    let crc16 = flac_crc16(&out[frame_start..]);
+    out.extend_from_slice(&crc16.to_be_bytes());
+    debug_assert_eq!(
+        out.len() - frame_start,
+        flac_frame_byte_len(n, sample_number, sr_extra)
+    );
 }
 
-/// Encodes stereo planar `f32` samples into one or more lossless FLAC frames and wraps them
-/// into a single fMP4 `moof` + `mdat` media segment starting at `base_decode_sample`.
+/// Encodes stereo planar `f32` samples into one or more lossless FLAC frames and writes a single
+/// fMP4 `moof` + `mdat` media segment directly into `out` (1 buffer, zero intermediate allocs).
 ///
 /// Requires at least `FLAC_MIN_BLOCK_SAMPLES` (16) samples.
-pub(crate) fn build_flac_fmp4_segment(
+pub(crate) fn build_flac_fmp4_segment_into(
     seq: u32,
     base_decode_sample: u64,
     left: &[f32],
     right: &[f32],
     sample_rate: u32,
-) -> Option<(Vec<u8>, f64, f64, u32)> {
+    out: &mut Vec<u8>,
+) -> Option<(f64, f64, u32)> {
     let total = left.len().min(right.len());
     if total < FLAC_MIN_BLOCK_SAMPLES || sample_rate == 0 {
         return None;
     }
-    let mut frames: Vec<(Vec<u8>, u32)> = Vec::new();
+    let (sr_code, sr_extra) = sample_rate_code(sample_rate);
+
+    // Pass 1 (integer-only, 0 allocs): exact frame count and mdat payload length.
+    let mut sample_count = 0usize;
+    let mut payload_bytes = 0usize;
     let mut off = 0usize;
     while off < total {
-        let rem = total - off;
-        let take = if rem > FLAC_MAX_FRAME_SAMPLES && rem - FLAC_MAX_FRAME_SAMPLES < FLAC_MIN_BLOCK_SAMPLES {
-            // Avoid leaving a <16-sample tail frame that violates FLAC's minimum block size.
-            rem / 2
-        } else {
-            rem.min(FLAC_MAX_FRAME_SAMPLES)
-        };
-        let frame_bytes = encode_single_flac_frame_16bit_stereo(
-            &left[off..off + take],
-            &right[off..off + take],
-            sample_rate,
-            base_decode_sample + off as u64,
-        );
-        frames.push((frame_bytes, take as u32));
+        let take = next_flac_frame_samples(total - off);
+        payload_bytes += flac_frame_byte_len(take, base_decode_sample + off as u64, sr_extra);
+        sample_count += 1;
         off += take;
     }
 
-    let sample_count = frames.len();
-    let payload_bytes: usize = frames.iter().map(|(f, _)| f.len()).sum();
     // mfhd(16) + traf(8 + tfhd(16) + tfdt(20) + trun(20 + N*8))
     let trun_size = (20 + sample_count * 8) as u32;
     let traf_size = (8 + 16 + 20) + trun_size;
     let moof_size = (8 + 16) + traf_size;
     let mdat_size = (8 + payload_bytes) as u32;
     let data_offset = (moof_size + 8) as i32;
+    let total_bytes = (moof_size + mdat_size) as usize;
 
-    let mut out = Vec::with_capacity((moof_size + mdat_size) as usize);
+    out.clear();
+    if out.capacity() < total_bytes {
+        out.reserve(total_bytes - out.len());
+    }
     out.extend_from_slice(&moof_size.to_be_bytes());
     out.extend_from_slice(b"moof");
     out.extend_from_slice(&16u32.to_be_bytes());
@@ -347,20 +421,55 @@ pub(crate) fn build_flac_fmp4_segment(
     out.extend_from_slice(&(sample_count as u32).to_be_bytes());
     out.extend_from_slice(&data_offset.to_be_bytes());
 
-    for (frame_bytes, dur) in &frames {
-        out.extend_from_slice(&dur.to_be_bytes());
-        out.extend_from_slice(&(frame_bytes.len() as u32).to_be_bytes());
+    // Pass 2: write exact (duration, frame_size) entries into `trun`.
+    off = 0;
+    while off < total {
+        let take = next_flac_frame_samples(total - off);
+        let flen = flac_frame_byte_len(take, base_decode_sample + off as u64, sr_extra) as u32;
+        out.extend_from_slice(&(take as u32).to_be_bytes());
+        out.extend_from_slice(&flen.to_be_bytes());
+        off += take;
     }
 
+    // Pass 3: write `mdat` header and encode FLAC frames directly into `out`.
     out.extend_from_slice(&mdat_size.to_be_bytes());
     out.extend_from_slice(b"mdat");
-    for (frame_bytes, _) in &frames {
-        out.extend_from_slice(frame_bytes);
+    off = 0;
+    while off < total {
+        let take = next_flac_frame_samples(total - off);
+        encode_single_flac_frame_16bit_stereo_into(
+            out,
+            &left[off..off + take],
+            &right[off..off + take],
+            sr_code,
+            sr_extra,
+            base_decode_sample + off as u64,
+        );
+        off += take;
     }
+    debug_assert_eq!(out.len(), total_bytes);
 
     let start_secs = (base_decode_sample as f64) / f64::from(sample_rate);
     let end_secs = ((base_decode_sample + total as u64) as f64) / f64::from(sample_rate);
-    Some((out, start_secs, end_secs, total as u32))
+    Some((start_secs, end_secs, total as u32))
+}
+
+/// Encodes stereo planar `f32` samples into one or more lossless FLAC frames and wraps them
+/// into a single fMP4 `moof` + `mdat` media segment starting at `base_decode_sample`.
+///
+/// Requires at least `FLAC_MIN_BLOCK_SAMPLES` (16) samples.
+#[cfg(test)]
+pub(crate) fn build_flac_fmp4_segment(
+    seq: u32,
+    base_decode_sample: u64,
+    left: &[f32],
+    right: &[f32],
+    sample_rate: u32,
+) -> Option<(Vec<u8>, f64, f64, u32)> {
+    let mut out = Vec::new();
+    let (start_secs, end_secs, count) =
+        build_flac_fmp4_segment_into(seq, base_decode_sample, left, right, sample_rate, &mut out)?;
+    Some((out, start_secs, end_secs, count))
 }
 
 #[cfg(test)]
@@ -419,5 +528,66 @@ mod tests {
         assert_eq!(moof_len + mdat_len, seg.len());
         // First FLAC frame inside mdat starts with 0xFF 0xF9 sync.
         assert_eq!(&seg[moof_len + 8..moof_len + 10], &[0xFF, 0xF9]);
+    }
+
+    #[test]
+    fn flac_crc16_lut_and_f32_to_i16be_match_reference_and_reuse_pool_buf() {
+        fn ref_crc16(data: &[u8]) -> u16 {
+            let mut crc = 0u16;
+            for &b in data {
+                crc ^= u16::from(b) << 8;
+                for _ in 0..8 {
+                    if (crc & 0x8000) != 0 {
+                        crc = (crc << 1) ^ 0x8005;
+                    } else {
+                        crc <<= 1;
+                    }
+                }
+            }
+            crc
+        }
+
+        let payload: Vec<u8> = (0..4099).map(|i| ((i * 73 + 19) & 0xFF) as u8).collect();
+        for slice in [b"".as_slice(), b"123456789", &payload[..17], &payload[..]] {
+            assert_eq!(flac_crc16(slice), ref_crc16(slice));
+        }
+
+        // Verify f32 -> i16be edge cases: extremes, clamping, NaN -> 0, ties-to-even.
+        let samples = [-2.0f32, -1.0, -0.5, 0.0, 0.5, 1.0, 2.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY];
+        let mut out_be = vec![0u8; samples.len() * 2];
+        f32_to_i16be_scalar(&samples, &mut out_be);
+        let decoded: Vec<i16> = out_be
+            .chunks_exact(2)
+            .map(|c| i16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        assert_eq!(decoded, vec![-32767, -32767, -16384, 0, 16384, 32767, 32767, 0, 32767, -32767]);
+
+        // Single pooled buffer reuse across 500 ms (24,000 samples @ 48 kHz = 6 FLAC frames).
+        let left: Vec<f32> = (0..24_000).map(|i| (i as f32 * 0.01).sin() * 0.8).collect();
+        let right: Vec<f32> = (0..24_000).map(|i| (i as f32 * 0.01).cos() * 0.8).collect();
+        let mut pool = Vec::with_capacity(128 * 1024);
+        let orig_ptr = pool.as_ptr();
+        let (s0, e0, n0) = build_flac_fmp4_segment_into(1, 0, &left, &right, 48_000, &mut pool).unwrap();
+        assert_eq!(n0, 24_000);
+        assert!((s0 - 0.0).abs() < 1e-9);
+        assert!((e0 - 0.5).abs() < 1e-9);
+        assert_eq!(pool.as_ptr(), orig_ptr, "must encode into pooled Vec without reallocating");
+
+        // Verify every frame inside `mdat` matches `trun` size and has a valid CRC-16.
+        let moof_len = u32::from_be_bytes(pool[0..4].try_into().unwrap()) as usize;
+        let trun_pos = pool[..moof_len].windows(4).position(|w| w == b"trun").unwrap();
+        let frame_count = u32::from_be_bytes(pool[trun_pos + 8..trun_pos + 12].try_into().unwrap()) as usize;
+        assert_eq!(frame_count, 6);
+        let mut cur = moof_len + 8;
+        for i in 0..frame_count {
+            let entry = trun_pos + 16 + i * 8;
+            let flen = u32::from_be_bytes(pool[entry + 4..entry + 8].try_into().unwrap()) as usize;
+            let frame = &pool[cur..cur + flen];
+            assert_eq!(&frame[0..2], &[0xFF, 0xF9]);
+            let stored_crc = u16::from_be_bytes([frame[flen - 2], frame[flen - 1]]);
+            assert_eq!(flac_crc16(&frame[..flen - 2]), stored_crc);
+            cur += flen;
+        }
+        assert_eq!(cur, pool.len());
     }
 }

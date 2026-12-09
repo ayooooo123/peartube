@@ -397,7 +397,13 @@ impl HttpRangeSource {
             if self.cache_only {
                 break;
             }
+            let req_len = want - filled;
             let got = ffi::read_at(cur_off, &mut page.data[filled..want]);
+            if got == ffi::HOST_WOULD_BLOCK {
+                page.valid = 0;
+                controller::CACHE.with(|c| c.borrow_mut().record_miss(cur_off, req_len));
+                return Err(io::Error::new(io::ErrorKind::WouldBlock, "would block"));
+            }
             if got < 0 {
                 page.valid = 0;
                 return Err(io::Error::other("HTTP Range read failed"));
@@ -1023,15 +1029,18 @@ impl MseVideoConfig {
         }
     }
 
-    fn media_segment(
+    fn media_segment_into(
         &self,
         seq: u32,
         gop: &[GopPacket],
         lookahead: &[GopPacket],
         min_dts_90k: &mut i64,
+        out: Vec<u8>,
     ) -> Option<(Vec<u8>, f64, f64)> {
         match self.container {
-            MseContainer::Fmp4 => build_fmp4_segment(seq, gop, lookahead, self.frame_ticks_90k, min_dts_90k),
+            MseContainer::Fmp4 => {
+                build_fmp4_segment_into(seq, gop, lookahead, self.frame_ticks_90k, min_dts_90k, out)
+            }
             MseContainer::WebM(_) => build_webm_clusters(gop, lookahead, self.frame_ticks_90k),
         }
     }
@@ -1263,7 +1272,7 @@ fn push_hevc_fmp4_nal(out: &mut Vec<u8>, nal: &[u8]) {
 }
 
 // Moves 4-byte H.264, HEVC, AV1, and VP9 packet buffers straight through with zero allocations.
-fn to_fmp4_sample_bytes(data: Vec<u8>, framing: NalFraming, kind: VideoCodecKind) -> Vec<u8> {
+fn to_fmp4_sample_bytes(mut data: Vec<u8>, framing: NalFraming, kind: VideoCodecKind) -> Vec<u8> {
     match framing {
         NalFraming::RawPassthrough => data,
         NalFraming::LengthPrefixed(4) if kind == VideoCodecKind::H264 => data,
@@ -1278,7 +1287,7 @@ fn to_fmp4_sample_bytes(data: Vec<u8>, framing: NalFraming, kind: VideoCodecKind
                     break;
                 }
                 let nal = &data[pos + 4..pos + 4 + len];
-                if !keep_hevc_nal(nal) || dovi_rpu::is_p7_rpu_nal(nal) {
+                if !keep_hevc_nal(nal) || dovi_rpu::is_p7_rpu_nal_header_fast(nal) {
                     all_valid = false;
                     break;
                 }
@@ -1287,17 +1296,73 @@ fn to_fmp4_sample_bytes(data: Vec<u8>, framing: NalFraming, kind: VideoCodecKind
             if all_valid && pos == data.len() {
                 return data;
             }
-            let mut out = Vec::with_capacity(data.len());
-            let mut rpos = 0usize;
-            while rpos + 4 <= data.len() {
-                let len = u32::from_be_bytes([data[rpos], data[rpos + 1], data[rpos + 2], data[rpos + 3]]) as usize;
-                if len == 0 || rpos + 4 + len > data.len() {
+            // In-place compaction from `pos` onward: BL slices in `data[..pos]` (~300 KiB on 4K DoVi P7
+            // STDL frames) are never reallocated or copied, and P7 RPUs are parsed/rewritten only once.
+            let mut write_pos = pos;
+            let mut read_pos = pos;
+            while read_pos + 4 <= data.len() {
+                let len = u32::from_be_bytes([
+                    data[read_pos],
+                    data[read_pos + 1],
+                    data[read_pos + 2],
+                    data[read_pos + 3],
+                ]) as usize;
+                if len == 0 || read_pos + 4 + len > data.len() {
                     break;
                 }
-                push_hevc_fmp4_nal(&mut out, &data[rpos + 4..rpos + 4 + len]);
-                rpos += 4 + len;
+                let next_read = read_pos + 4 + len;
+                let nal = &data[read_pos + 4..next_read];
+                if !keep_hevc_nal(nal) {
+                    read_pos = next_read;
+                    continue;
+                }
+                if ((nal[0] >> 1) & 0x3F) == 62
+                    && let Some(rewritten) = dovi_rpu::rewrite_p7_rpu_nal_to_p81(nal)
+                {
+                    let new_total = 4 + rewritten.len();
+                    if write_pos + new_total <= next_read {
+                        data[write_pos..write_pos + 4]
+                            .copy_from_slice(&(rewritten.len() as u32).to_be_bytes());
+                        data[write_pos + 4..write_pos + new_total].copy_from_slice(&rewritten);
+                        write_pos += new_total;
+                        read_pos = next_read;
+                        continue;
+                    }
+                    if next_read == data.len() {
+                        data.truncate(write_pos);
+                        data.extend_from_slice(&(rewritten.len() as u32).to_be_bytes());
+                        data.extend_from_slice(&rewritten);
+                        return data;
+                    }
+                    // Rare fallback: rewritten RPU grew larger than freed space and more NALs follow.
+                    let mut out = Vec::with_capacity(data.len() + rewritten.len());
+                    out.extend_from_slice(&data[..write_pos]);
+                    out.extend_from_slice(&(rewritten.len() as u32).to_be_bytes());
+                    out.extend_from_slice(&rewritten);
+                    let mut rpos = next_read;
+                    while rpos + 4 <= data.len() {
+                        let rlen = u32::from_be_bytes([
+                            data[rpos],
+                            data[rpos + 1],
+                            data[rpos + 2],
+                            data[rpos + 3],
+                        ]) as usize;
+                        if rlen == 0 || rpos + 4 + rlen > data.len() {
+                            break;
+                        }
+                        push_hevc_fmp4_nal(&mut out, &data[rpos + 4..rpos + 4 + rlen]);
+                        rpos += 4 + rlen;
+                    }
+                    return out;
+                }
+                if write_pos != read_pos {
+                    data.copy_within(read_pos..next_read, write_pos);
+                }
+                write_pos += 4 + len;
+                read_pos = next_read;
             }
-            out
+            data.truncate(write_pos);
+            data
         }
         NalFraming::LengthPrefixed(w) => {
             let width = w as usize;
@@ -2982,12 +3047,24 @@ fn find_mse_cut(gop: &[GopPacket], min_emit: usize, lookahead: usize) -> Option<
     (n >= 64).then_some(min_emit)
 }
 
+#[cfg(test)]
 fn build_fmp4_segment(
     seq: u32,
     gop: &[GopPacket],
     lookahead: &[GopPacket],
     frame_90k: i64,
     min_dts_90k: &mut i64,
+) -> Option<(Vec<u8>, f64, f64)> {
+    build_fmp4_segment_into(seq, gop, lookahead, frame_90k, min_dts_90k, Vec::new())
+}
+
+fn build_fmp4_segment_into(
+    seq: u32,
+    gop: &[GopPacket],
+    lookahead: &[GopPacket],
+    frame_90k: i64,
+    min_dts_90k: &mut i64,
+    mut out: Vec<u8>,
 ) -> Option<(Vec<u8>, f64, f64)> {
     if gop.is_empty() {
         return None;
@@ -3022,7 +3099,11 @@ fn build_fmp4_segment(
     let mdat_size = 8 + payload_bytes;
     let data_offset = (moof_size + 8) as i32;
 
-    let mut out = Vec::with_capacity(moof_size + mdat_size);
+    let total_bytes = moof_size + mdat_size;
+    out.clear();
+    if out.capacity() < total_bytes {
+        out.reserve(total_bytes - out.len());
+    }
     out.extend_from_slice(&(moof_size as u32).to_be_bytes());
     out.extend_from_slice(b"moof");
     out.extend_from_slice(&16u32.to_be_bytes());
@@ -3570,6 +3651,7 @@ struct WebSession {
     peek_packets: VecDeque<Packet>,
     out_queue: VecDeque<OutItem>,
     frame_pool: Vec<Vec<u8>>,
+    mse_seg_buf: Option<Vec<u8>>,
     video_idx: Option<u32>,
     /// The stream seeks use: the file's first video stream, whether or not video is being decoded. Matroska Cues
     /// usually index only the video track, so a seek on the audio stream finds nothing and does not move.
@@ -3787,14 +3869,25 @@ impl WebSession {
 
     fn recycle_buf(&mut self, mut buf: Vec<u8>) {
         let cap = buf.capacity();
-        // In MSE mode, drop multi-MiB fMP4 segment buffers instead of hoarding them in frame_pool
-        // where only small (~32 KiB) audio buffers draw from the pool.
-        let max_cap = if self.video_mode == VideoOutputMode::Mse {
-            512 * 1024
-        } else {
-            usize::MAX
-        };
-        if cap >= 16 * 1024 && cap <= max_cap && self.frame_pool.len() < 6 {
+        if self.video_mode == VideoOutputMode::Mse {
+            // Keep at most 1 pooled video fMP4 segment buffer up to 6 MiB so 4K remux segments
+            // reuse linear memory without talc churn, separate from the <= 512 KiB audio pool.
+            if cap > 512 * 1024 {
+                if cap <= 6 * 1024 * 1024
+                    && self.mse_seg_buf.as_ref().is_none_or(|cur| cur.capacity() < cap)
+                {
+                    buf.clear();
+                    self.mse_seg_buf = Some(buf);
+                }
+                return;
+            }
+            if cap >= 16 * 1024 && self.frame_pool.len() < 6 {
+                buf.clear();
+                self.frame_pool.push(buf);
+            }
+            return;
+        }
+        if cap >= 16 * 1024 && self.frame_pool.len() < 6 {
             buf.clear();
             self.frame_pool.push(buf);
         }
@@ -3964,17 +4057,38 @@ impl WebSession {
             // (DVD/VobSub, PGS) is authored in the video's frame. Without the video size the
             // decoder paints onto a 720x576 default, and a rect that lives lower or further right
             // — Kung Fu Panda's at 758,709 on a 1920x816 frame — falls outside the canvas, so
-            // every cue comes out empty. Hand the subtitle decoder the picture it belongs to.
+            // every cue comes out empty. Cap the propagated canvas at 1920x1080 (preserving aspect
+            // ratio) so 4K UHD streams keep PGS at native 1080p instead of allocating a 33 MiB canvas.
             let mut params = s.params.clone();
             if let Some(vi) = self.video_idx
                 && let Some(v) = self.stream_info(vi)
             {
-                if let Some(w) = v.params.width.filter(|&w| w > 0) {
-                    params.width = Some(w);
+                let vw = v.params.width.filter(|&w| w > 0);
+                let vh = v.params.height.filter(|&h| h > 0);
+                if let (Some(w), Some(h)) = (vw, vh) {
+                    let (sw, sh) = if w > 1920 || h > 1080 {
+                        let scale = (1920.0 / f64::from(w)).min(1080.0 / f64::from(h));
+                        (
+                            ((f64::from(w) * scale).round() as u32).max(1),
+                            ((f64::from(h) * scale).round() as u32).max(1),
+                        )
+                    } else {
+                        (w, h)
+                    };
+                    params.width = Some(sw);
+                    params.height = Some(sh);
+                } else {
+                    if let Some(w) = vw {
+                        params.width = Some(w.min(1920));
+                    }
+                    if let Some(h) = vh {
+                        params.height = Some(h.min(1080));
+                    }
                 }
-                if let Some(h) = v.params.height.filter(|&h| h > 0) {
-                    params.height = Some(h);
-                }
+            }
+            if matches!(params.codec_id.as_str(), "hdmv_pgs_subtitle" | "pgs") {
+                params.width = params.width.map(|w| w.min(1920));
+                params.height = params.height.map(|h| h.min(1080));
             }
             self.sub_dec = open_decoder(&params);
             self.sub_meta = Some((s.time_base, s.params.codec_id.as_str().to_string()));
@@ -4017,7 +4131,8 @@ impl WebSession {
             // near t=0) so `mkv.seek_to` jumps straight into cached RAM blocks with zero network I/O.
             let mut target_seek_secs = from_secs.max(0.0);
             let mut synth_overlay: Option<Arc<SyntheticOverlay>> = None;
-            if !self.has_full_mkv_cues
+            let tail_in_ram = controller::CACHE.with(|c| c.borrow().has_tail_probe());
+            if (!self.has_full_mkv_cues || !tail_in_ram)
                 && let Some(layout) = self.mkv_layout
             {
                 let mut matched_cue = if target_seek_secs <= 1.0
@@ -4121,7 +4236,7 @@ impl WebSession {
                 let _ = mkv.seek_to(seek_stream, seek_tb.ticks_of(target_seek_secs));
                 let before_len = self.out_queue.len();
                 let mut seen = 0usize;
-                while seen < 512 {
+                while seen < 512 && self.out_queue.len().saturating_sub(before_len) < 16 {
                     let Ok(pkt) = mkv.next_packet() else { break };
                     seen += 1;
                     if pkt.stream_index != si {
@@ -4139,6 +4254,9 @@ impl WebSession {
                         continue;
                     }
                     self.handle_sub_packet(pkt);
+                }
+                if self.out_queue.len() > before_len + 16 {
+                    self.out_queue.truncate(before_len + 16);
                 }
                 added = self.out_queue.len().saturating_sub(before_len);
                 // Move newly backfilled subtitles to the front so the worker can pop them immediately
@@ -4190,6 +4308,16 @@ impl WebSession {
                 }
             }
             let replay: Vec<StashedWcPacket> = self.hidden_wc_gops.iter().flatten().cloned().collect();
+            while self.hidden_wc_gops.len() > 1 {
+                if let Some(old) = self.hidden_wc_gops.pop_front() {
+                    let dropped: usize = old.iter().map(|p| p.data.len()).sum();
+                    self.hidden_gop_bytes = self.hidden_gop_bytes.saturating_sub(dropped);
+                }
+            }
+            if self.hidden_gop_bytes > 12 * 1024 * 1024 {
+                self.hidden_wc_gops.clear();
+                self.hidden_gop_bytes = 0;
+            }
             self.mse_started = false;
             for p in replay {
                 if !self.mse_started {
@@ -4241,7 +4369,11 @@ impl WebSession {
     }
 
     fn stash_hidden_wc_packet(&mut self, pkt: StashedWcPacket) {
-        const MAX_HIDDEN_BYTES: usize = 48 * 1024 * 1024;
+        let (max_gops, max_bytes) = if self.video_hidden {
+            (MAX_HIDDEN_GOPS, 48 * 1024 * 1024usize)
+        } else {
+            (1usize, 12 * 1024 * 1024usize)
+        };
         if pkt.keyframe {
             while self.hidden_wc_gops.len() >= 2
                 && self.hidden_wc_gops[1]
@@ -4257,19 +4389,21 @@ impl WebSession {
                 self.hidden_wc_gops.clear();
                 self.hidden_gop_bytes = 0;
             }
-            while self.hidden_wc_gops.len() >= MAX_HIDDEN_GOPS
-                || (self.hidden_wc_gops.len() >= 2 && self.hidden_gop_bytes + pkt.data.len() > MAX_HIDDEN_BYTES)
+            while self.hidden_wc_gops.len() >= max_gops
+                || (self.hidden_wc_gops.len() >= 2 && self.hidden_gop_bytes + pkt.data.len() > max_bytes)
             {
                 if let Some(old) = self.hidden_wc_gops.pop_front() {
                     let dropped: usize = old.iter().map(|p| p.data.len()).sum();
                     self.hidden_gop_bytes = self.hidden_gop_bytes.saturating_sub(dropped);
                 }
             }
-            self.hidden_gop_bytes += pkt.data.len();
-            self.hidden_wc_gops.push_back(vec![pkt]);
+            if pkt.data.len() <= max_bytes {
+                self.hidden_gop_bytes += pkt.data.len();
+                self.hidden_wc_gops.push_back(vec![pkt]);
+            }
         } else if let Some(cur) = self.hidden_wc_gops.back()
             && cur.len() < MAX_GOP_PKTS
-            && self.hidden_gop_bytes + pkt.data.len() <= MAX_HIDDEN_BYTES
+            && self.hidden_gop_bytes + pkt.data.len() <= max_bytes
         {
             self.hidden_gop_bytes += pkt.data.len();
             if let Some(last) = self.hidden_wc_gops.back_mut() {
@@ -4366,22 +4500,26 @@ impl WebSession {
                     _ => pts_sample,
                 };
                 let next_seq = self.audio_mse_seq.saturating_add(1);
-                if let Some((data, start, end, count)) = flac_fmp4::build_flac_fmp4_segment(
+                let mut seg_buf = self.take_pooled_buf(self.audio_left.len() * 4 + 256);
+                if let Some((start, end, count)) = flac_fmp4::build_flac_fmp4_segment_into(
                     next_seq,
                     base_sample,
                     &self.audio_left,
                     &self.audio_right,
                     rate,
+                    &mut seg_buf,
                 ) {
                     self.audio_mse_seq = next_seq;
                     self.audio_mse_next_sample = Some(base_sample.saturating_add(u64::from(count)));
                     self.out_queue.push_back(OutItem::MseAudioSegment {
-                        data,
+                        data: seg_buf,
                         start,
                         end,
                         rate,
                         frames: count,
                     });
+                } else {
+                    self.recycle_buf(seg_buf);
                 }
                 self.audio_left.clear();
                 self.audio_right.clear();
@@ -4587,9 +4725,15 @@ impl WebSession {
                     .min()
                     .unwrap_or(u32::MAX);
                 self.mse_seq = self.mse_seq.wrapping_add(1);
+                let seg_buf = self.mse_seg_buf.take().unwrap_or_default();
                 if let Some(cfg) = self.mse_cfg.as_ref()
-                    && let Some((seg, start, end)) =
-                        cfg.media_segment(self.mse_seq, &chunk, &self.mse_gop, &mut self.mse_min_dts)
+                    && let Some((seg, start, end)) = cfg.media_segment_into(
+                        self.mse_seq,
+                        &chunk,
+                        &self.mse_gop,
+                        &mut self.mse_min_dts,
+                        seg_buf,
+                    )
                 {
                     self.out_queue.push_back(OutItem::MseSegment { data: seg, start, end, key_ms });
                 }
@@ -4848,15 +4992,22 @@ impl WebSession {
         let Some((_, mixer)) = self.audio_mix.as_ref() else { return };
         mixer.append_frame_planar(af, format, &mut self.audio_left, &mut self.audio_right);
 
-        // Keep first chunk fast (~32 ms at 48 kHz) for instant TTFF/seek audio; in native MSE
-        // FLAC mode coalesce steady-state segments to ~200 ms (9600 samples) for minimal fMP4
-        // append overhead, and in WebAudio fallback mode coalesce to 100 ms (4800 samples).
-        let steady_thresh = if self.audio_mse_enabled && self.video_mode == VideoOutputMode::Mse {
-            9600
-        } else {
+        // Ramp native MSE FLAC segments (32 ms -> 100 ms -> 250 ms -> 500 ms) so TTFF/seek
+        // audio stays sub-50 ms while steady-state cuts appendBuffer/postMessage churn 2.5x.
+        // WebAudio fallback keeps 32 ms first chunk and 100 ms steady state.
+        let flush_thresh = if self.audio_mse_enabled && self.video_mode == VideoOutputMode::Mse {
+            let ms = match self.audio_mse_seq {
+                0 => 32usize,
+                1 => 100usize,
+                2 => 250usize,
+                _ => 500usize,
+            };
+            ((rate as usize * ms) / 1000).max(flac_fmp4::FLAC_MIN_BLOCK_SAMPLES)
+        } else if self.audio_first_flushed {
             4800
+        } else {
+            1536
         };
-        let flush_thresh = if self.audio_first_flushed { steady_thresh } else { 1536 };
         if self.audio_left.len() >= flush_thresh {
             self.audio_first_flushed = true;
             self.flush_audio_accum();
@@ -4988,7 +5139,10 @@ impl WebSession {
                     .map(|p| ((p.pts_90k.max(0) as f64) / 90.0).round() as u32)
                     .min()
                     .unwrap_or(u32::MAX);
-                if let Some((seg, start, end)) = cfg.media_segment(self.mse_seq, &gop, &[], &mut self.mse_min_dts) {
+                let seg_buf = self.mse_seg_buf.take().unwrap_or_default();
+                if let Some((seg, start, end)) =
+                    cfg.media_segment_into(self.mse_seq, &gop, &[], &mut self.mse_min_dts, seg_buf)
+                {
                     self.out_queue.push_back(OutItem::MseSegment { data: seg, start, end, key_ms });
                 }
             }

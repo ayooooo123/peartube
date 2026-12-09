@@ -11,6 +11,8 @@ use core::arch::wasm32::*;
 #[global_allocator]
 static ALLOCATOR: talc::TalckWasm = unsafe { talc::TalckWasm::new_global() };
 
+pub const HOST_WOULD_BLOCK: isize = -2;
+
 #[cfg(not(test))]
 #[link(wasm_import_module = "env")]
 unsafe extern "C" {
@@ -538,4 +540,39 @@ pub fn find_nonzero_alpha_bounds(row: &[u8]) -> Option<(usize, usize)> {
         }
     }
     first.map(|f| (f, last))
+}
+
+/// SIMD128 `f32 -> i16be` PCM conversion for lossless verbatim FLAC subframes (8 samples/iter).
+/// Uses IEEE round-to-nearest-even (`f32x4.nearest`), saturating int conversion (`NaN -> 0`),
+/// and a single byte-swap shuffle from little-endian `i16x8` to big-endian bytes.
+#[cfg(target_arch = "wasm32")]
+pub fn f32_to_i16be_simd(src: &[f32], dst: &mut [u8]) {
+    let n = src.len().min(dst.len() / 2);
+    let chunks8 = n / 8;
+    let scale = f32x4_splat(32767.0);
+    let lo_v = f32x4_splat(-32767.0);
+    let hi_v = f32x4_splat(32767.0);
+    let sp = src.as_ptr();
+    let dp = dst.as_mut_ptr();
+    for i in 0..chunks8 {
+        unsafe {
+            let f0 = f32x4_mul(v128_load(sp.add(i * 8) as *const v128), scale);
+            let f1 = f32x4_mul(v128_load(sp.add(i * 8 + 4) as *const v128), scale);
+            let c0 = f32x4_pmax(f32x4_pmin(f0, hi_v), lo_v);
+            let c1 = f32x4_pmax(f32x4_pmin(f1, hi_v), lo_v);
+            let i0 = i32x4_trunc_sat_f32x4(f32x4_nearest(c0));
+            let i1 = i32x4_trunc_sat_f32x4(f32x4_nearest(c1));
+            let packed_le = i16x8_narrow_i32x4(i0, i1);
+            let packed_be = i8x16_shuffle::<1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14>(
+                packed_le, packed_le,
+            );
+            v128_store(dp.add(i * 16) as *mut v128, packed_be);
+        }
+    }
+    for i in (chunks8 * 8)..n {
+        let q = (src[i] * 32767.0).clamp(-32767.0, 32767.0).round_ties_even() as i16;
+        let b = q.to_be_bytes();
+        dst[i * 2] = b[0];
+        dst[i * 2 + 1] = b[1];
+    }
 }

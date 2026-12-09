@@ -205,17 +205,31 @@ pub struct ParsedRpu {
     pub crc32: u32,
 }
 
-pub fn dovi_crc32(data: &[u8]) -> u32 {
-    let mut crc: u32 = 0xFFFF_FFFF;
-    for &b in data {
-        crc ^= u32::from(b) << 24;
-        for _ in 0..8 {
+const DOVI_CRC32_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut crc = (i as u32) << 24;
+        let mut b = 0;
+        while b < 8 {
             if (crc & 0x8000_0000) != 0 {
                 crc = (crc << 1) ^ 0x04C1_1DB7;
             } else {
                 crc <<= 1;
             }
+            b += 1;
         }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+};
+
+pub fn dovi_crc32(data: &[u8]) -> u32 {
+    let mut crc: u32 = 0xFFFF_FFFF;
+    for &b in data {
+        let idx = ((crc >> 24) as u8) ^ b;
+        crc = (crc << 8) ^ DOVI_CRC32_TABLE[usize::from(idx)];
     }
     crc
 }
@@ -974,19 +988,153 @@ fn encode_dm_payload(w: &mut BitsOut, dm: &VdrDmPayload) {
     }
 }
 
-/// Returns `true` if `nal` is an HEVC `NAL_UNSPEC62` (`nal_type == 62`) carrying a Profile 7 RPU.
-pub fn is_p7_rpu_nal(nal: &[u8]) -> bool {
-    if nal.len() < 8 || ((nal[0] >> 1) & 0x3F) != 62 {
+/// Trims trailing zero padding (including escaped `00 00 03 00` zero runs) from a raw RPU NAL
+/// payload slice (`&nal[2..]`) without allocating.
+#[inline]
+fn trim_rpu_raw_trailing_zeros(raw: &[u8]) -> &[u8] {
+    let mut end = raw.len();
+    while end > 0 {
+        if raw[end - 1] == 0 {
+            end -= 1;
+        } else if raw[end - 1] == 0x03 && end >= 3 && raw[end - 2] == 0 && raw[end - 3] == 0 {
+            end -= 1;
+        } else {
+            break;
+        }
+    }
+    &raw[..end]
+}
+
+/// Zero-allocation fast header probe: inspects only the first <= 48 unescaped RBSP bytes on the
+/// stack to reject non-UNSPEC62, Profile 5, Profile 8, and malformed headers in ~15 ns with zero
+/// heap allocations and zero CRC-32 work.
+pub fn is_p7_rpu_nal_header_fast(nal: &[u8]) -> bool {
+    if nal.len() < 9 || ((nal[0] >> 1) & 0x3F) != 62 {
         return false;
     }
-    let rbsp = unescape_rbsp(&nal[2..]);
-    parse_rpu_rbsp(&rbsp).is_some_and(|p| p.profile == 7)
+    let raw = trim_rpu_raw_trailing_zeros(&nal[2..]);
+    if raw.len() < 7 || raw[0] != RPU_PREFIX || raw[raw.len() - 1] != FINAL_BYTE {
+        return false;
+    }
+    let mut head = [0u8; 48];
+    let mut head_len = 0usize;
+    let mut zeros = 0usize;
+    for &b in &raw[1..] {
+        if zeros >= 2 && b == 0x03 {
+            zeros = 0;
+            continue;
+        }
+        zeros = if b == 0 { zeros + 1 } else { 0 };
+        head[head_len] = b;
+        head_len += 1;
+        if head_len == head.len() {
+            break;
+        }
+    }
+    if head_len < 6 {
+        return false;
+    }
+    let mut r = BitsIn::new(&head[..head_len]);
+    let Some(rpu_type) = r.read_u(6) else { return false };
+    if rpu_type != 2 {
+        return false;
+    }
+    let Some(rpu_format) = r.read_u(11) else { return false };
+    let Some(vdr_rpu_profile) = r.read_u(4) else { return false };
+    // Profile 5 has vdr_rpu_profile == 0; Profile 7 requires vdr_rpu_profile == 1.
+    if vdr_rpu_profile != 1 {
+        return false;
+    }
+    if r.read_u(4).is_none() {
+        return false;
+    }
+    let Some(vdr_seq_info_present_flag) = r.bit() else { return false };
+    if !vdr_seq_info_present_flag || (rpu_format & 0x700) != 0 {
+        return false;
+    }
+    let Some(chroma_explicit) = r.bit() else { return false };
+    if chroma_explicit && r.read_ue().is_none() {
+        return false;
+    }
+    let Some(coef_type) = r.read_u(2) else { return false };
+    match coef_type {
+        0 => {
+            let Some(denom) = r.read_ue() else { return false };
+            if denom > 32 {
+                return false;
+            }
+        }
+        1 => {}
+        _ => return false,
+    }
+    if r.read_u(2).is_none() || r.bit().is_none() {
+        return false;
+    }
+    let Some(bl_bd) = r.read_ue() else { return false };
+    let Some(el_raw) = r.read_ue() else { return false };
+    let Some(vdr_bd) = r.read_ue() else { return false };
+    if bl_bd > 8 || (el_raw & 0xFF) > 8 || vdr_bd > 8 {
+        return false;
+    }
+    if r.bit().is_none() || r.read_u(3).is_none() {
+        return false;
+    }
+    let Some(el_spatial) = r.bit() else { return false };
+    let Some(disable_residual) = r.bit() else { return false };
+    el_spatial && !disable_residual && vdr_bd == 4
+}
+
+/// Streaming zero-allocation CRC-32 check over an RBSP-escaped `NAL_UNSPEC62` payload.
+#[allow(dead_code)]
+fn verify_rpu_nal_crc32_noalloc(nal: &[u8]) -> bool {
+    if nal.len() < 9 {
+        return false;
+    }
+    let raw = trim_rpu_raw_trailing_zeros(&nal[2..]);
+    if raw.len() < 7 || raw[0] != RPU_PREFIX || raw[raw.len() - 1] != FINAL_BYTE {
+        return false;
+    }
+    let mut crc: u32 = 0xFFFF_FFFF;
+    let mut tail = [0u8; 5];
+    let mut tail_len = 0usize;
+    let mut zeros = 0usize;
+    for &b in &raw[1..] {
+        if zeros >= 2 && b == 0x03 {
+            zeros = 0;
+            continue;
+        }
+        zeros = if b == 0 { zeros + 1 } else { 0 };
+        if tail_len < 5 {
+            tail[tail_len] = b;
+            tail_len += 1;
+        } else {
+            let out = tail[0];
+            let idx = ((crc >> 24) as u8) ^ out;
+            crc = (crc << 8) ^ DOVI_CRC32_TABLE[usize::from(idx)];
+            tail[0] = tail[1];
+            tail[1] = tail[2];
+            tail[2] = tail[3];
+            tail[3] = tail[4];
+            tail[4] = b;
+        }
+    }
+    if tail_len < 5 || tail[4] != FINAL_BYTE {
+        return false;
+    }
+    let expected = u32::from_be_bytes([tail[0], tail[1], tail[2], tail[3]]);
+    crc == expected
+}
+
+/// Returns `true` if `nal` is an HEVC `NAL_UNSPEC62` (`nal_type == 62`) carrying a Profile 7 RPU.
+#[allow(dead_code)]
+pub fn is_p7_rpu_nal(nal: &[u8]) -> bool {
+    is_p7_rpu_nal_header_fast(nal) && verify_rpu_nal_crc32_noalloc(nal)
 }
 
 /// If `nal` is an HEVC `NAL_UNSPEC62` carrying a Profile 7 RPU, converts it in-place to Profile 8.1
 /// and returns the rewritten `NAL_UNSPEC62` bytes.
 pub fn rewrite_p7_rpu_nal_to_p81(nal: &[u8]) -> Option<Vec<u8>> {
-    if nal.len() < 8 || ((nal[0] >> 1) & 0x3F) != 62 {
+    if !is_p7_rpu_nal_header_fast(nal) {
         return None;
     }
     let rbsp = unescape_rbsp(&nal[2..]);
@@ -996,4 +1144,131 @@ pub fn rewrite_p7_rpu_nal_to_p81(nal: &[u8]) -> Option<Vec<u8>> {
     }
     parsed.convert_p7_to_p81();
     Some(parsed.encode_hevc_unspec62_nal())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_rpu(profile: u8, fel: bool) -> ParsedRpu {
+        let is_p5 = profile == 5;
+        let is_p7 = profile == 7;
+        ParsedRpu {
+            profile,
+            el_type: is_p7.then_some(if fel { DoviElType::Fel } else { DoviElType::Mel }),
+            header: RpuHeader {
+                rpu_type: 2,
+                rpu_format: 18,
+                vdr_rpu_profile: if is_p5 { 0 } else { 1 },
+                vdr_rpu_level: 0,
+                vdr_seq_info_present_flag: true,
+                chroma_resampling_explicit_filter_flag: false,
+                chroma_filter_idc: 0,
+                coefficient_data_type: 0,
+                coefficient_log2_denom: 23,
+                coef_len: 23,
+                vdr_rpu_normalized_idc: 1,
+                bl_video_full_range_flag: is_p5,
+                bl_bit_depth_minus8: 2,
+                el_bit_depth_minus8: 2,
+                ext_mapping_idc: 0,
+                vdr_bit_depth_minus8: 4,
+                spatial_resampling_filter_flag: false,
+                reserved_zero_3bits: 0,
+                el_spatial_resampling_filter_flag: is_p7,
+                disable_residual_flag: !is_p7,
+                vdr_dm_metadata_present_flag: false,
+                use_prev_vdr_rpu_flag: false,
+                prev_vdr_rpu_id: 0,
+            },
+            mapping: Some(RpuMapping {
+                vdr_rpu_id: 0,
+                mapping_color_space: 0,
+                mapping_chroma_format_idc: 0,
+                num_x_partitions_minus1: 0,
+                num_y_partitions_minus1: 0,
+                curves: [
+                    ComponentCurve::identity_p81(),
+                    ComponentCurve::identity_p81(),
+                    ComponentCurve::identity_p81(),
+                ],
+                nlq_pred_pivots: is_p7.then_some([0, 1023]),
+                nlq: is_p7.then_some(RpuNlq {
+                    nlq_offset: if fel { [512, 512, 512] } else { [0, 0, 0] },
+                    vdr_in_max_int: [1, 1, 1],
+                    vdr_in_max_frac: [0, 0, 0],
+                    dz_slope_int: [0, 0, 0],
+                    dz_slope_frac: if fel { [1 << 21; 3] } else { [0; 3] },
+                    dz_threshold_int: [0, 0, 0],
+                    dz_threshold_frac: [0, 0, 0],
+                }),
+            }),
+            dm_data: None,
+            crc32: 0,
+        }
+    }
+
+    #[test]
+    fn dovi_crc32_lut_matches_bit_by_bit_reference() {
+        fn ref_crc32(data: &[u8]) -> u32 {
+            let mut crc: u32 = 0xFFFF_FFFF;
+            for &b in data {
+                crc ^= u32::from(b) << 24;
+                for _ in 0..8 {
+                    if (crc & 0x8000_0000) != 0 {
+                        crc = (crc << 1) ^ 0x04C1_1DB7;
+                    } else {
+                        crc <<= 1;
+                    }
+                }
+            }
+            crc
+        }
+
+        let buf: Vec<u8> = (0..1027).map(|i| ((i * 131 + 7) & 0xFF) as u8).collect();
+        for slice in [b"".as_slice(), b"123456789", &buf[..33], &buf[..]] {
+            assert_eq!(dovi_crc32(slice), ref_crc32(slice));
+        }
+    }
+
+    #[test]
+    fn fast_p7_probe_matches_full_parser_across_profiles_and_corrupt_crc() {
+        let p5_nal = sample_rpu(5, false).encode_hevc_unspec62_nal();
+        let p8_nal = sample_rpu(8, false).encode_hevc_unspec62_nal();
+        let p7_mel_nal = sample_rpu(7, false).encode_hevc_unspec62_nal();
+        let p7_fel_nal = sample_rpu(7, true).encode_hevc_unspec62_nal();
+
+        assert!(!is_p7_rpu_nal_header_fast(&p5_nal));
+        assert!(!is_p7_rpu_nal(&p5_nal));
+        assert!(rewrite_p7_rpu_nal_to_p81(&p5_nal).is_none());
+
+        assert!(!is_p7_rpu_nal_header_fast(&p8_nal));
+        assert!(!is_p7_rpu_nal(&p8_nal));
+        assert!(rewrite_p7_rpu_nal_to_p81(&p8_nal).is_none());
+
+        assert!(is_p7_rpu_nal_header_fast(&p7_mel_nal));
+        assert!(is_p7_rpu_nal(&p7_mel_nal));
+        assert!(rewrite_p7_rpu_nal_to_p81(&p7_mel_nal).is_some());
+
+        assert!(is_p7_rpu_nal_header_fast(&p7_fel_nal));
+        assert!(is_p7_rpu_nal(&p7_fel_nal));
+        assert!(rewrite_p7_rpu_nal_to_p81(&p7_fel_nal).is_some());
+
+        // Trailing zero padding (including escaped 00 00 03 00) still validates cleanly.
+        let mut padded = p7_fel_nal.clone();
+        padded.extend_from_slice(&[0x00, 0x00, 0x03, 0x00]);
+        assert!(is_p7_rpu_nal_header_fast(&padded));
+        assert!(is_p7_rpu_nal(&padded));
+
+        // Corrupt CRC must be rejected by `is_p7_rpu_nal` and `rewrite_p7_rpu_nal_to_p81`.
+        let mut bad_crc = p7_fel_nal.clone();
+        let len = bad_crc.len();
+        bad_crc[len - 2] ^= 0x01;
+        assert!(is_p7_rpu_nal_header_fast(&bad_crc));
+        assert!(!is_p7_rpu_nal(&bad_crc));
+        assert!(rewrite_p7_rpu_nal_to_p81(&bad_crc).is_none());
+
+        // Non-62 NAL rejected immediately.
+        assert!(!is_p7_rpu_nal(&[0x26, 0x01, 0x19, 0, 0, 0, 0, 0, 0x80]));
+    }
 }

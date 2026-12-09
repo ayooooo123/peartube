@@ -5,7 +5,7 @@ set -eu
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 mkdir -p "$ROOT/web/assets"
 # Panic locations embed source paths; map the build machine's cargo home and checkout to fixed names.
-REMAP="target.wasm32-unknown-unknown.rustflags=[\"--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo\", \"--remap-path-prefix=$ROOT=/peartube\"]"
+REMAP_COMMON="\"--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo\", \"--remap-path-prefix=$ROOT=/peartube\""
 
 WASM_OPT=""
 if command -v wasm-opt >/dev/null 2>&1; then
@@ -27,6 +27,12 @@ run_cargo_wasm() {
   PROFILE="$1"
   shift
   if [ "$USE_BUILD_STD" = "1" ]; then
+    EXTRA_FLAGS="\"-Z\", \"location-detail=none\", \"-Z\", \"fmt-debug=none\", \"-Z\", \"merge-functions=trampolines\""
+    if [ "$PROFILE" = "release-lite" ]; then
+      # Keep explicit SIMD128 intrinsics active while avoiding auto-vectorization bloat in cold `z` crates.
+      EXTRA_FLAGS="${EXTRA_FLAGS}, \"-C\", \"llvm-args=-vectorize-loops=0\", \"-C\", \"llvm-args=-vectorize-slp=0\""
+    fi
+    REMAP="target.wasm32-unknown-unknown.rustflags=[${REMAP_COMMON}, ${EXTRA_FLAGS}]"
     (cd "$ROOT/web" && RUSTC_BOOTSTRAP=1 cargo build \
       --config "$ROOT/web/.cargo/config.toml" \
       --config "$REMAP" \
@@ -34,10 +40,12 @@ run_cargo_wasm() {
       -Z unstable-options \
       -Z panic-immediate-abort \
       -Z build-std=std,panic_abort \
+      -Z build-std-features=optimize_for_size \
       --target wasm32-unknown-unknown \
       --profile "$PROFILE" \
       "$@")
   else
+    REMAP="target.wasm32-unknown-unknown.rustflags=[${REMAP_COMMON}]"
     (cd "$ROOT/web" && cargo build \
       --config "$ROOT/web/.cargo/config.toml" \
       --config "$REMAP" \

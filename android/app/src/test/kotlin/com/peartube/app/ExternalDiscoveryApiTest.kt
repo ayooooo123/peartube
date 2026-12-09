@@ -426,6 +426,13 @@ class ExternalDiscoveryApiTest {
         assertEquals("http://10.0.40.100:8174/v1/discover/stream/audio-tok", fromWatch?.streamUrl)
         assertEquals(321_000L, fromWatch?.durationMs)
         assertEquals("", fromWatch?.userAgent)
+
+        assertTrue(ExternalDiscoveryApi.isYtmArtistBrowseId("UCRr1xG_2WIDs18a6cIiCxeA"))
+        assertEquals(false, ExternalDiscoveryApi.isYtmArtistBrowseId("mb:056e4f3e-d505-4dad-8ec1-d04f521cbb56"))
+        assertEquals(false, ExternalDiscoveryApi.isYtmArtistBrowseId("itunes:artist:Daft Punk"))
+        assertTrue(ExternalDiscoveryApi.isYtmAlbumBrowseId("MPREb_abc123"))
+        assertEquals(false, ExternalDiscoveryApi.isYtmAlbumBrowseId("mb:album123"))
+        assertEquals(null, ExternalDiscoveryApi.parseYtmArtistPage("{}", "UCbad", fallbackName = "Daft Punk"))
     }
 
     @Test

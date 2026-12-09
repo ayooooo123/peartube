@@ -115,17 +115,19 @@ class CreatorsShelvesTest {
     }
 
     @Test
-    fun resolveConfiguredPlatformsRespectsDisabledPluginsAndPrioritizesFollowed() {
+    fun resolveConfiguredPlatformsKeepsYoutubeAndRumbleWhenMirrorPluginsOffAndPrioritizesFollowed() {
         val defaults = CreatorsShelfLogic.resolveConfiguredPlatforms()
         assertEquals(listOf("youtube", "rumble", "odysee", "peertube"), defaults)
 
         val plugins = listOf(
+            PluginInfo(name = "youtube", enabled = false),
             PluginInfo(name = "rumble", enabled = false),
             PluginInfo(name = "odysee", enabled = true, configured = true),
         )
         val withoutFollows = CreatorsShelfLogic.resolveConfiguredPlatforms(plugins = plugins)
-        assertFalse("Disabled plugin without followed creators should be excluded", "rumble" in withoutFollows)
-        assertEquals("odysee", withoutFollows.first())
+        assertTrue("YouTube must remain available even when its mirror plugin is off", "youtube" in withoutFollows)
+        assertTrue("Rumble must remain available even when its mirror plugin is off", "rumble" in withoutFollows)
+        assertEquals(listOf("odysee", "youtube", "rumble", "peertube"), withoutFollows)
 
         val withRumbleFollow = CreatorsShelfLogic.resolveConfiguredPlatforms(
             plugins = plugins,
@@ -134,7 +136,6 @@ class CreatorsShelvesTest {
         assertTrue("Followed creator platform must remain active even if mirror plugin is off", "rumble" in withRumbleFollow)
         assertEquals(listOf("rumble", "odysee", "youtube", "peertube"), withRumbleFollow)
 
-        // Fallback to all supported platforms if every single plugin is marked disabled.
         val allDisabled = CreatorsShelfLogic.VIDEO_PLATFORMS.map { PluginInfo(name = it, enabled = false) }
         assertEquals(
             CreatorsShelfLogic.VIDEO_PLATFORMS,

@@ -3742,18 +3742,29 @@ object ExternalDiscoveryApi {
         )
     }
 
+    internal fun isYtmArtistBrowseId(rawId: String): Boolean {
+        val clean = rawId.trim()
+        if (clean.isEmpty() || clean.contains(':')) return false
+        return clean.startsWith("UC") || clean.startsWith("MPAD") || clean.startsWith("FE")
+    }
+
+    internal fun isYtmAlbumBrowseId(rawId: String): Boolean {
+        val clean = rawId.trim()
+        if (clean.isEmpty() || clean.contains(':')) return false
+        return clean.startsWith("MPREb_") || clean.startsWith("OLAK5uy_") || clean.startsWith("FE")
+    }
+
     suspend fun loadYtmArtist(browseId: String?, artistName: String = ""): YtmArtistPage? = withContext(Dispatchers.IO) {
         if (failClosedMeta) return@withContext null
         val rawId = browseId?.trim().orEmpty()
-        val isItunesId = rawId.startsWith("itunes:")
         val resolvedName = artistName.trim().ifBlank { rawId.removePrefix("itunes:artist:").trim() }
-        val resolvedId = rawId.takeIf { it.isNotEmpty() && !isItunesId } ?: run {
+        val resolvedId = rawId.takeIf { isYtmArtistBrowseId(it) } ?: run {
             if (resolvedName.length < 2) return@withContext null
             val res = searchYouTubeMusic(resolvedName, skipLocalMeta = true)
             val targetFold = fold(resolvedName)
-            res.artists.firstOrNull { !it.browseId.startsWith("itunes:") && fold(it.name) == targetFold }?.browseId
-                ?: res.artists.firstOrNull { !it.browseId.startsWith("itunes:") }?.browseId
-                ?: res.songs.firstOrNull { it.artistBrowseId.isNotBlank() && !it.artistBrowseId.startsWith("itunes:") }?.artistBrowseId
+            res.artists.firstOrNull { isYtmArtistBrowseId(it.browseId) && fold(it.name) == targetFold }?.browseId
+                ?: res.artists.firstOrNull { isYtmArtistBrowseId(it.browseId) }?.browseId
+                ?: res.songs.firstOrNull { isYtmArtistBrowseId(it.artistBrowseId) }?.artistBrowseId
                 .orEmpty()
         }
         val cacheKey = resolvedId.ifEmpty { "itunes:artist:$resolvedName" }
@@ -3783,15 +3794,14 @@ object ExternalDiscoveryApi {
     ): YtmAlbumPage? = withContext(Dispatchers.IO) {
         if (failClosedMeta) return@withContext null
         val rawId = browseId?.trim().orEmpty()
-        val isItunesId = rawId.startsWith("itunes:")
-        val resolvedId = rawId.takeIf { it.isNotEmpty() && !isItunesId } ?: run {
+        val resolvedId = rawId.takeIf { isYtmAlbumBrowseId(it) } ?: run {
             val query = listOf(artist.trim(), albumTitle.trim()).filter { it.isNotEmpty() }.joinToString(" ")
             if (query.length < 2) return@withContext null
-            val res = searchYouTubeMusic(query)
+            val res = searchYouTubeMusic(query, skipLocalMeta = true)
             val targetAlbum = fold(albumTitle)
-            res.albums.firstOrNull { !it.browseId.startsWith("itunes:") && targetAlbum.isNotEmpty() && fold(it.title).contains(targetAlbum) }?.browseId
-                ?: res.albums.firstOrNull { !it.browseId.startsWith("itunes:") }?.browseId
-                ?: res.songs.firstOrNull { it.albumBrowseId.isNotBlank() && !it.albumBrowseId.startsWith("itunes:") }?.albumBrowseId
+            res.albums.firstOrNull { isYtmAlbumBrowseId(it.browseId) && targetAlbum.isNotEmpty() && fold(it.title).contains(targetAlbum) }?.browseId
+                ?: res.albums.firstOrNull { isYtmAlbumBrowseId(it.browseId) }?.browseId
+                ?: res.songs.firstOrNull { isYtmAlbumBrowseId(it.albumBrowseId) }?.albumBrowseId
                 .orEmpty()
         }
         val cacheKey = resolvedId.ifEmpty { rawId.ifBlank { "itunes:album:${artist.trim()}|${albumTitle.trim()}" } }
@@ -4345,6 +4355,9 @@ object ExternalDiscoveryApi {
                 }
             }
             walk(root)
+            if (hdr == null && topSongs.isEmpty() && albums.isEmpty() && singles.isEmpty() && related.isEmpty()) {
+                return null
+            }
             YtmArtistPage(
                 browseId = browseId,
                 name = name,

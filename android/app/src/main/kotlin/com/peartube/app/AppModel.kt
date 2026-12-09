@@ -12470,10 +12470,9 @@ object CreatorsShelfLogic {
     }
 
     /**
-     * Resolves the ordered list of active video platforms for the current user:
-     * - Excludes a platform only if a matching engine plugin is explicitly disabled AND
-     *   the user follows no creators on that platform (falling back to [supportedPlatforms]
-     *   if every platform would be excluded).
+     * Resolves the ordered list of active video platforms for Watch -> Creators:
+     * - Built-in Discover platforms (`youtube`, `rumble`, `odysee`, `peertube`) always stay
+     *   available even when their relay mirror/archiving plugins are turned off on mobile.
      * - Prioritizes platforms where the user follows creators or has an enabled plugin,
      *   preserving canonical order within each tier.
      */
@@ -12494,17 +12493,11 @@ object CreatorsShelfLogic {
             .toSet()
 
         val pluginByName = plugins.associateBy { it.name.trim().lowercase(Locale.ROOT) }
-        val explicitlyDisabled = canonical.filter { platform ->
-            val plugin = pluginByName[platform]
-            plugin != null && !plugin.enabled && platform !in followedSources
-        }.toSet()
-
-        val active = canonical.filterNot { it in explicitlyDisabled }.ifEmpty { canonical }
-        val prioritized = active.filter { platform ->
+        val prioritized = canonical.filter { platform ->
             val plugin = pluginByName[platform]
             platform in followedSources || (plugin != null && (plugin.enabled || plugin.configured))
         }
-        val remaining = active.filterNot { it in prioritized }
+        val remaining = canonical.filterNot { it in prioritized }
         return prioritized + remaining
     }
 

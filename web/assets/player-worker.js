@@ -2650,28 +2650,26 @@ function applyClock (msg) {
 }
 
 function drainBackfilledSubtitles (count) {
-  if (!wasm || !ABI || closed) return
+  if (!wasm || !ABI || closed || !wasm.pt_step) return
   const seq = activeSeq
-  const useFast = Boolean(wasm.pt_step_fast && slotPtr)
   const limit = Math.min(count, 64)
   for (let i = 0; i < limit; i++) {
-    const code = useFast ? wasm.pt_step_fast(BigInt(streamLen), nowWall()) : wasm.pt_step()
+    const code = wasm.pt_step()
     if (code !== ABI.step.subText && code !== ABI.step.subBitmap) break
-    if (useFast) refreshSlotViews()
-    const ptr = useFast ? slotU32[0] : (wasm.pt_out_ptr() >>> 0)
-    const len = useFast ? slotU32[1] : (wasm.pt_out_len() >>> 0)
-    const pts = useFast ? slotF64[0] : wasm.pt_out_pts()
-    const dur = useFast ? slotF64[1] : wasm.pt_out_dur()
+    const ptr = wasm.pt_out_ptr() >>> 0
+    const len = wasm.pt_out_len() >>> 0
+    const pts = wasm.pt_out_pts()
+    const dur = wasm.pt_out_dur()
     if (code === ABI.step.subText) {
       const text = dec.decode(new Uint8Array(wasm.memory.buffer, ptr, len))
       self.postMessage({ type: 'subText', seq, start: pts, end: dur, text })
     } else {
-      const w = useFast ? slotU32[2] : (wasm.pt_out_w() >>> 0)
-      const h = useFast ? slotU32[3] : (wasm.pt_out_h() >>> 0)
-      const x = useFast ? slotI32[4] : (wasm.pt_out_x() | 0)
-      const y = useFast ? slotI32[5] : (wasm.pt_out_y() | 0)
-      const cw = useFast ? slotU32[6] : (wasm.pt_out_cw() >>> 0)
-      const ch = useFast ? slotU32[7] : (wasm.pt_out_ch() >>> 0)
+      const w = wasm.pt_out_w() >>> 0
+      const h = wasm.pt_out_h() >>> 0
+      const x = wasm.pt_out_x() | 0
+      const y = wasm.pt_out_y() | 0
+      const cw = wasm.pt_out_cw() >>> 0
+      const ch = wasm.pt_out_ch() >>> 0
       const { ab, len: n } = copyPooledSlice([], ptr, len)
       const exact = n === ab.byteLength ? ab : ab.slice(0, n)
       self.postMessage({ type: 'subBitmap', seq, start: pts, end: dur, x, y, w, h, cw, ch, buf: exact }, [exact])
@@ -2734,22 +2732,31 @@ self.onmessage = ev => {
   }
   if (msg.cmd === 'setSub' && configured && !closed && wasm?.pt_set_sub_stream) {
     if (msg.seq && msg.seq !== activeSeq) return
-    const subStream = typeof msg.subStream === 'number' ? (msg.subStream | 0) : -1
-    const curTime = Number.isFinite(msg.time) ? Math.max(0, Number(msg.time)) : workerMediaTime()
-    const rc = wasm.pt_set_sub_stream(subStream, curTime) | 0
-    if (rc === ABI?.step?.needsFull && wasmTier === 'lite') {
-      self.postMessage({ type: 'subNeedsFull', seq: activeSeq, subStream })
-      return
-    }
-    if (lastConfiguredKey) {
-      const parts = lastConfiguredKey.split(':')
-      if (parts.length === 4) {
-        parts[2] = String(subStream)
-        lastConfiguredKey = parts.join(':')
+    try {
+      const subStream = typeof msg.subStream === 'number' ? (msg.subStream | 0) : -1
+      const curTime = Number.isFinite(msg.time) ? Math.max(0, Number(msg.time)) : workerMediaTime()
+      const rc = wasm.pt_set_sub_stream(subStream, curTime) | 0
+      if (rc === ABI?.step?.needsFull && wasmTier === 'lite') {
+        self.postMessage({ type: 'subNeedsFull', seq: activeSeq, subStream })
+        return
+      }
+      if (lastConfiguredKey) {
+        const parts = lastConfiguredKey.split(':')
+        if (parts.length === 4) {
+          parts[2] = String(subStream)
+          lastConfiguredKey = parts.join(':')
+        }
+      }
+      if (rc > 0) drainBackfilledSubtitles(rc)
+      self.postMessage({ type: 'subReady', seq: activeSeq, subStream, backfilled: Math.max(0, rc), mseAhead: mseBufferedAheadSec })
+    } catch (err) {
+      if (isWasmTrap(err)) {
+        resetTrappedWasm()
+        self.postMessage({ type: 'error', seq: activeSeq, error: 'Decoder trap recovered: ' + (err?.message || 'runtime error') })
+      } else {
+        self.postMessage({ type: 'error', seq: activeSeq, error: err?.message || String(err) })
       }
     }
-    if (rc > 0) drainBackfilledSubtitles(rc)
-    self.postMessage({ type: 'subReady', seq: activeSeq, subStream, backfilled: Math.max(0, rc) })
     return
   }
   if ((msg.cmd === 'consumed' || msg.cmd === 'clock') && configured && !closed) {

@@ -183,8 +183,14 @@ data class ExternalVideoPick(
 const val YT_VISIONOS_USER_AGENT =
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15"
 
+const val YT_ANDROID_USER_AGENT =
+    "com.google.android.youtube/20.10.38 (Linux; U; Android 15) gzip"
+
 const val YT_IOS_USER_AGENT =
     "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
+
+const val YT_ANDROID_VR_USER_AGENT =
+    "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
 
 data class ResolvedAudioStream(
     val videoId: String,
@@ -1576,7 +1582,7 @@ object ExternalImageCache {
 object ExternalDiscoveryApi {
     private const val CONNECT_TIMEOUT_MS = 5_000
     private const val READ_TIMEOUT_MS = 7_000
-    internal const val RESOLVE_AUDIO_TIMEOUT_MS = 8_000L
+    internal const val RESOLVE_AUDIO_TIMEOUT_MS = 15_000L
     private const val VISITOR_DATA_CONNECT_TIMEOUT_MS = 3_000
     private const val VISITOR_DATA_READ_TIMEOUT_MS = 3_500
     private const val AUDIO_PLAYER_CONNECT_TIMEOUT_MS = 4_000
@@ -2358,6 +2364,163 @@ object ExternalDiscoveryApi {
         parsed
     }
 
+    private data class YtAudioClientProfile(
+        val nameId: String,
+        val clientName: String,
+        val clientVersion: String,
+        val userAgent: String,
+        val extraFields: Map<String, Any> = emptyMap(),
+    )
+
+    private val ytAudioClientLadder = listOf(
+        YtAudioClientProfile(
+            nameId = "101",
+            clientName = "VISIONOS",
+            clientVersion = "1.02",
+            userAgent = YT_VISIONOS_USER_AGENT,
+            extraFields = mapOf(
+                "deviceMake" to "Apple",
+                "deviceModel" to "RealityDevice17,1",
+                "osName" to "visionOS",
+                "osVersion" to "26.5.23O471",
+            ),
+        ),
+        YtAudioClientProfile(
+            nameId = "3",
+            clientName = "ANDROID",
+            clientVersion = "20.10.38",
+            userAgent = YT_ANDROID_USER_AGENT,
+            extraFields = mapOf(
+                "androidSdkVersion" to 35,
+            ),
+        ),
+        YtAudioClientProfile(
+            nameId = "5",
+            clientName = "IOS",
+            clientVersion = "20.10.4",
+            userAgent = YT_IOS_USER_AGENT,
+            extraFields = mapOf(
+                "deviceMake" to "Apple",
+                "deviceModel" to "iPhone16,2",
+                "osName" to "iPhone",
+                "osVersion" to "18.3.2.22D82",
+            ),
+        ),
+        YtAudioClientProfile(
+            nameId = "28",
+            clientName = "ANDROID_VR",
+            clientVersion = "1.65.10",
+            userAgent = YT_ANDROID_VR_USER_AGENT,
+            extraFields = mapOf(
+                "deviceMake" to "Oculus",
+                "deviceModel" to "Quest 3",
+                "osName" to "Android",
+                "osVersion" to "12L",
+                "androidSdkVersion" to 32,
+            ),
+        ),
+    )
+
+    private suspend fun tryYouTubeAudioPlayerLadder(
+        cleanId: String,
+        initialVisitor: String,
+    ): Pair<AudioStreamResolveOutcome, String> {
+        var activeVisitor = initialVisitor
+        var lastFailure: AudioStreamResolveOutcome? = null
+        for (profile in ytAudioClientLadder) {
+            currentCoroutineContext().ensureActive()
+            val clientObj = JSONObject()
+                .put("clientName", profile.clientName)
+                .put("clientVersion", profile.clientVersion)
+                .put("hl", "en")
+                .put("gl", "US")
+                .apply {
+                    for ((k, v) in profile.extraFields) {
+                        put(k, v)
+                    }
+                    if (activeVisitor.isNotEmpty()) put("visitorData", activeVisitor)
+                }
+            val payload = JSONObject()
+                .put("videoId", cleanId)
+                .put("contentCheckOk", true)
+                .put("racyCheckOk", true)
+                .put("context", JSONObject().put("client", clientObj))
+            val headers = LinkedHashMap<String, String>().apply {
+                put("Content-Type", "application/json")
+                put("User-Agent", profile.userAgent)
+                put("X-YouTube-Client-Name", profile.nameId)
+                put("X-YouTube-Client-Version", profile.clientVersion)
+                if (activeVisitor.isNotEmpty()) put("X-Goog-Visitor-Id", activeVisitor)
+            }
+            val body = httpPostText(
+                url = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
+                body = payload.toString(),
+                headers = headers,
+                connectTimeoutMs = AUDIO_PLAYER_CONNECT_TIMEOUT_MS,
+                readTimeoutMs = AUDIO_PLAYER_READ_TIMEOUT_MS,
+            ) ?: continue
+            val nextVisitor = runCatching {
+                JSONObject(body)
+                    .optJSONObject("responseContext")
+                    ?.optString("visitorData")
+                    .orEmpty()
+                    .trim()
+            }.getOrDefault("")
+            if (nextVisitor.isNotEmpty()) {
+                activeVisitor = nextVisitor
+            }
+            val outcome = parseYouTubeAudioStreamOutcome(body, cleanId, profile.userAgent)
+            if (outcome.stream != null) {
+                return outcome to activeVisitor
+            }
+            if (!outcome.errorMessage.isNullOrBlank()) {
+                lastFailure = outcome
+            }
+        }
+        return (lastFailure ?: AudioStreamResolveOutcome()) to activeVisitor
+    }
+
+    internal fun extractAudioStreamFromDiscoverWatch(
+        watch: DiscoverWatchResult,
+        videoId: String,
+    ): ResolvedAudioStream? {
+        val audioQuality = watch.qualities.firstOrNull {
+            it.id.equals("audio", ignoreCase = true) && it.streamUrl.isNotBlank()
+        }
+        val rawUrl = (audioQuality?.streamUrl?.takeIf { it.isNotBlank() } ?: watch.streamUrl).trim()
+        if (rawUrl.isEmpty()) return null
+        val absoluteUrl = if (rawUrl.startsWith("/")) {
+            val base = localApiBaseUrl?.trimEnd('/') ?: return null
+            "$base$rawUrl"
+        } else {
+            rawUrl
+        }
+        if (!absoluteUrl.startsWith("http://", ignoreCase = true) &&
+            !absoluteUrl.startsWith("https://", ignoreCase = true)
+        ) {
+            return null
+        }
+        val durMs = (watch.duration ?: 0L).coerceAtLeast(0L) * 1000L
+        return ResolvedAudioStream(
+            videoId = videoId,
+            streamUrl = absoluteUrl,
+            durationMs = durMs,
+            userAgent = "",
+            watchUrl = "https://www.youtube.com/watch?v=$videoId",
+        )
+    }
+
+    private suspend fun resolveYouTubeAudioViaEngineWatch(cleanId: String): ResolvedAudioStream? {
+        if (localApiBaseUrl == null && ActiveEngineBridge.current()?.isBinaryRpc != true) return null
+        val watch = localMetaClient.discoverWatch(
+            url = "https://www.youtube.com/watch?v=$cleanId",
+            source = "youtube",
+            quality = "audio",
+            audioOnly = true,
+        ).getOrNull() ?: return null
+        return extractAudioStreamFromDiscoverWatch(watch, cleanId)
+    }
+
     suspend fun resolveYouTubeAudioStream(
         videoId: String,
         totalTimeoutMs: Long = RESOLVE_AUDIO_TIMEOUT_MS,
@@ -2375,95 +2538,50 @@ object ExternalDiscoveryApi {
             if (now - ts < RESOLVED_AUDIO_TTL_MS) return@withContext AudioStreamResolveOutcome(stream = cached)
         }
         withTimeoutOrNull(totalTimeoutMs.coerceAtLeast(1L)) {
-            // Match ubit's primary client: VISIONOS 1.02 + VISITOR_DATA requires no GVS PO token
-            // so full-track Range requests succeed from start to tail without 403s past 1 MiB.
+            val hadCachedVisitor = cachedVisitorData?.let { (ts, vd) ->
+                now - ts < VISITOR_DATA_TTL_MS && vd.isNotEmpty()
+            } == true
             val visitorData = fetchYouTubeVisitorData(cleanId)
             currentCoroutineContext().ensureActive()
-            val visionClient = JSONObject()
-                .put("clientName", "VISIONOS")
-                .put("clientVersion", "1.02")
-                .put("hl", "en")
-                .put("gl", "US")
-                .put("userAgent", YT_VISIONOS_USER_AGENT)
-                .put("deviceMake", "Apple")
-                .put("deviceModel", "RealityDevice17,1")
-                .put("osName", "visionOS")
-                .put("osVersion", "26.5.23O471")
-                .apply {
-                    if (visitorData.isNotEmpty()) put("visitorData", visitorData)
+
+            var (outcome, nextVisitor) = tryYouTubeAudioPlayerLadder(cleanId, visitorData)
+            if (outcome.stream == null && hadCachedVisitor) {
+                // Mirror ubit #16 / discover_platforms.rs: retry once with a fresh visitor_id
+                // when a cached visitor token fails.
+                val freshVisitor = fetchYouTubeVisitorData(cleanId, forceFresh = true)
+                if (freshVisitor.isNotEmpty() && freshVisitor != visitorData) {
+                    val (retryOutcome, retryVisitor) = tryYouTubeAudioPlayerLadder(cleanId, freshVisitor)
+                    if (retryOutcome.stream != null) {
+                        outcome = retryOutcome
+                        nextVisitor = retryVisitor
+                    }
                 }
-            val visionPayload = JSONObject()
-                .put("videoId", cleanId)
-                .put("contentCheckOk", true)
-                .put("racyCheckOk", true)
-                .put("context", JSONObject().put("client", visionClient))
-            val visionHeaders = LinkedHashMap<String, String>().apply {
-                put("Content-Type", "application/json")
-                put("User-Agent", YT_VISIONOS_USER_AGENT)
-                put("X-YouTube-Client-Name", "101")
-                put("X-YouTube-Client-Version", "1.02")
-                put("Origin", "https://www.youtube.com")
-                if (visitorData.isNotEmpty()) put("X-Goog-Visitor-Id", visitorData)
             }
-            val visionBody = httpPostText(
-                url = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
-                body = visionPayload.toString(),
-                headers = visionHeaders,
-                connectTimeoutMs = AUDIO_PLAYER_CONNECT_TIMEOUT_MS,
-                readTimeoutMs = AUDIO_PLAYER_READ_TIMEOUT_MS,
-            )
-            val visionOutcome = visionBody?.let { parseYouTubeAudioStreamOutcome(it, cleanId, YT_VISIONOS_USER_AGENT) }
-            if (visionOutcome?.stream != null) {
-                resolvedAudioCache[cleanId] = System.currentTimeMillis() to visionOutcome.stream
-                return@withTimeoutOrNull visionOutcome
+            if (outcome.stream != null) {
+                if (nextVisitor.isNotEmpty()) {
+                    cachedVisitorData = System.currentTimeMillis() to nextVisitor
+                }
+                resolvedAudioCache[cleanId] = System.currentTimeMillis() to outcome.stream
+                return@withTimeoutOrNull outcome
             }
 
+            // Fallback through the local Rust engine's discover.watch HRPC (which can also
+            // transparently proxy via a configured Home Relay when this phone's IP is bot-gated).
             currentCoroutineContext().ensureActive()
-            // Fallback to IOS if VISIONOS is unavailable for a specific video.
-            val iosPayload = JSONObject()
-                .put("videoId", cleanId)
-                .put("contentCheckOk", true)
-                .put("racyCheckOk", true)
-                .put(
-                    "context",
-                    JSONObject().put(
-                        "client",
-                        JSONObject()
-                            .put("clientName", "IOS")
-                            .put("clientVersion", "20.10.4")
-                            .put("hl", "en")
-                            .put("gl", "US")
-                            .apply {
-                                if (visitorData.isNotEmpty()) put("visitorData", visitorData)
-                            },
-                    ),
-                )
-            val iosBody = httpPostText(
-                url = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
-                body = iosPayload.toString(),
-                headers = mapOf(
-                    "Content-Type" to "application/json",
-                    "User-Agent" to YT_IOS_USER_AGENT,
-                ),
-                connectTimeoutMs = AUDIO_PLAYER_CONNECT_TIMEOUT_MS,
-                readTimeoutMs = AUDIO_PLAYER_READ_TIMEOUT_MS,
-            )
-            val iosOutcome = iosBody?.let { parseYouTubeAudioStreamOutcome(it, cleanId, YT_IOS_USER_AGENT) }
-            if (iosOutcome?.stream != null) {
-                resolvedAudioCache[cleanId] = System.currentTimeMillis() to iosOutcome.stream
-                return@withTimeoutOrNull iosOutcome
+            val engineStream = resolveYouTubeAudioViaEngineWatch(cleanId)
+            if (engineStream != null) {
+                resolvedAudioCache[cleanId] = System.currentTimeMillis() to engineStream
+                return@withTimeoutOrNull AudioStreamResolveOutcome(stream = engineStream)
             }
-            val failure = iosOutcome?.takeIf { !it.errorMessage.isNullOrBlank() }
-                ?: visionOutcome?.takeIf { !it.errorMessage.isNullOrBlank() }
-            if (failure != null) {
-                logDiscoverWarn("YouTube audio resolve refused for $cleanId: ${failure.errorMessage}")
-                return@withTimeoutOrNull failure
+
+            if (!outcome.errorMessage.isNullOrBlank()) {
+                logDiscoverWarn("YouTube audio resolve refused for $cleanId: ${outcome.errorMessage}")
             }
-            AudioStreamResolveOutcome()
+            outcome
         } ?: AudioStreamResolveOutcome()
     }
 
-    /** Pre-warms YouTube VISITOR_DATA via lightweight sw.js_data so Track 0 stream resolution skips a round-trip. */
+    /** Pre-warms YouTube VISITOR_DATA so Track 0 stream resolution skips a round-trip. */
     suspend fun warmYouTubeVisitorData(): String = withContext(Dispatchers.IO) {
         if (failClosedMeta) return@withContext ""
         fetchYouTubeVisitorData(videoId = "")
@@ -2474,13 +2592,52 @@ object ExternalDiscoveryApi {
         swVisitorDataInFlight.getAndSet(null)?.cancel()
     }
 
-    private suspend fun fetchYouTubeVisitorData(videoId: String): String {
+    private suspend fun fetchYouTubeVisitorIdFromEndpoint(): String {
+        val visionClient = JSONObject()
+            .put("clientName", "VISIONOS")
+            .put("clientVersion", "1.02")
+            .put("deviceMake", "Apple")
+            .put("deviceModel", "RealityDevice17,1")
+            .put("osName", "visionOS")
+            .put("osVersion", "26.5.23O471")
+            .put("hl", "en")
+            .put("gl", "US")
+        val body = httpPostText(
+            url = "https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false",
+            body = JSONObject().put("context", JSONObject().put("client", visionClient)).toString(),
+            headers = mapOf(
+                "Content-Type" to "application/json",
+                "User-Agent" to YT_VISIONOS_USER_AGENT,
+                "X-YouTube-Client-Name" to "101",
+                "X-YouTube-Client-Version" to "1.02",
+            ),
+            connectTimeoutMs = VISITOR_DATA_CONNECT_TIMEOUT_MS,
+            readTimeoutMs = VISITOR_DATA_READ_TIMEOUT_MS,
+        ) ?: return ""
+        return runCatching {
+            JSONObject(body)
+                .optJSONObject("responseContext")
+                ?.optString("visitorData")
+                .orEmpty()
+                .trim()
+        }.getOrDefault("")
+    }
+
+    private suspend fun fetchYouTubeVisitorData(videoId: String, forceFresh: Boolean = false): String {
         val now = System.currentTimeMillis()
-        cachedVisitorData?.let { (ts, vd) ->
-            if (now - ts < VISITOR_DATA_TTL_MS && vd.isNotEmpty()) return vd
+        if (!forceFresh) {
+            cachedVisitorData?.let { (ts, vd) ->
+                if (now - ts < VISITOR_DATA_TTL_MS && vd.isNotEmpty()) return vd
+            }
         }
-        // Prefer lightweight sw.js_data (~few KB) over downloading the full watch-page HTML (~1 MB),
-        // deduplicating concurrent warm-up + Track 0 fetches.
+        val fromVisitorId = fetchYouTubeVisitorIdFromEndpoint()
+        if (fromVisitorId.isNotEmpty()) {
+            if (!forceFresh) {
+                cachedVisitorData = System.currentTimeMillis() to fromVisitorId
+            }
+            return fromVisitorId
+        }
+        // Fallback to lightweight sw.js_data (~few KB) over downloading full watch-page HTML.
         val fromSw = fetchSwVisitorDataDeduplicated()
         if (fromSw.isNotEmpty()) {
             return fromSw
@@ -2498,7 +2655,7 @@ object ExternalDiscoveryApi {
             readTimeoutMs = VISITOR_DATA_READ_TIMEOUT_MS,
         )
         val fromWatch = watchHtml?.let { extractVisitorData(it) }.orEmpty()
-        if (fromWatch.isNotEmpty()) {
+        if (fromWatch.isNotEmpty() && !forceFresh) {
             cachedVisitorData = System.currentTimeMillis() to fromWatch
         }
         return fromWatch
@@ -4567,26 +4724,52 @@ object ExternalDiscoveryApi {
                     networkBlocked = isBotCheck,
                 )
             }
-            val formats = root.optJSONObject("streamingData")?.optJSONArray("adaptiveFormats")
+            val streamingData = root.optJSONObject("streamingData")
                 ?: return AudioStreamResolveOutcome()
+            val formats = streamingData.optJSONArray("adaptiveFormats")
             data class AudioCand(val url: String, val isMp4: Boolean, val bitrate: Long, val durationMs: Long)
             val allAudio = ArrayList<AudioCand>()
-            for (i in 0 until formats.length()) {
-                val f = formats.optJSONObject(i) ?: continue
-                val mime = f.optString("mimeType").trim()
-                val url = f.optString("url").trim()
-                if (url.isEmpty() || !mime.startsWith("audio/", ignoreCase = true)) continue
-                val bitrate = f.optLong("bitrate", 0L).coerceAtLeast(0L)
-                val approxDur = f.optString("approxDurationMs").toLongOrNull()
-                    ?: f.optLong("approxDurationMs", 0L)
-                allAudio.add(
-                    AudioCand(
-                        url = url,
-                        isMp4 = mime.startsWith("audio/mp4", ignoreCase = true),
-                        bitrate = bitrate,
-                        durationMs = approxDur.coerceAtLeast(0L),
-                    ),
-                )
+            if (formats != null) {
+                for (i in 0 until formats.length()) {
+                    val f = formats.optJSONObject(i) ?: continue
+                    val mime = f.optString("mimeType").trim()
+                    val url = f.optString("url").trim()
+                    if (url.isEmpty() || !mime.startsWith("audio/", ignoreCase = true)) continue
+                    val bitrate = f.optLong("bitrate", 0L).coerceAtLeast(0L)
+                    val approxDur = f.optString("approxDurationMs").toLongOrNull()
+                        ?: f.optLong("approxDurationMs", 0L)
+                    allAudio.add(
+                        AudioCand(
+                            url = url,
+                            isMp4 = mime.startsWith("audio/mp4", ignoreCase = true),
+                            bitrate = bitrate,
+                            durationMs = approxDur.coerceAtLeast(0L),
+                        ),
+                    )
+                }
+            }
+            if (allAudio.isEmpty()) {
+                val progressive = streamingData.optJSONArray("formats")
+                if (progressive != null) {
+                    for (i in 0 until progressive.length()) {
+                        val f = progressive.optJSONObject(i) ?: continue
+                        val url = f.optString("url").trim()
+                        if (url.isEmpty()) continue
+                        val mime = f.optString("mimeType").trim()
+                        val bitrate = f.optLong("bitrate", 0L).coerceAtLeast(0L)
+                        val approxDur = f.optString("approxDurationMs").toLongOrNull()
+                            ?: f.optLong("approxDurationMs", 0L)
+                        allAudio.add(
+                            AudioCand(
+                                url = url,
+                                isMp4 = mime.startsWith("video/mp4", ignoreCase = true) ||
+                                    mime.startsWith("audio/mp4", ignoreCase = true),
+                                bitrate = bitrate,
+                                durationMs = approxDur.coerceAtLeast(0L),
+                            ),
+                        )
+                    }
+                }
             }
             if (allAudio.isEmpty()) return AudioStreamResolveOutcome()
             val mp4Pool = allAudio.filter { it.isMp4 }

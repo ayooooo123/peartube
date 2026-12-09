@@ -381,6 +381,51 @@ class ExternalDiscoveryApiTest {
         assertEquals(null, ageOutcome.stream)
         assertEquals(false, ageOutcome.networkBlocked)
         assertTrue(ageOutcome.errorMessage.orEmpty().contains("age", ignoreCase = true))
+
+        val progressiveOnly = JSONObject()
+            .put("playabilityStatus", JSONObject().put("status", "OK"))
+            .put(
+                "streamingData",
+                JSONObject().put(
+                    "formats",
+                    JSONArray().put(
+                        JSONObject()
+                            .put("mimeType", "video/mp4; codecs=\"avc1.42001E, mp4a.40.2\"")
+                            .put("bitrate", 480_000)
+                            .put("approxDurationMs", "195000")
+                            .put("url", "https://rr2.googlevideo.com/prog18"),
+                    ),
+                ),
+            )
+            .toString()
+        val progResolved = ExternalDiscoveryApi.parseYouTubeAudioStream(progressiveOnly, "abc123XYZ89")
+        assertNotNull(progResolved)
+        assertEquals("https://rr2.googlevideo.com/prog18", progResolved?.streamUrl)
+        assertEquals(195_000L, progResolved?.durationMs)
+
+        val relayWatch = DiscoverWatchResult(
+            id = "youtube:FGBhQbmPwH8",
+            source = "youtube",
+            duration = 321L,
+            streamUrl = "http://10.0.40.100:8174/v1/discover/stream/video-tok",
+            qualities = listOf(
+                VideoQualityOption(
+                    id = "480p",
+                    label = "480p",
+                    streamUrl = "http://10.0.40.100:8174/v1/discover/stream/video-tok",
+                ),
+                VideoQualityOption(
+                    id = "audio",
+                    label = "Audio only",
+                    streamUrl = "http://10.0.40.100:8174/v1/discover/stream/audio-tok",
+                ),
+            ),
+        )
+        val fromWatch = ExternalDiscoveryApi.extractAudioStreamFromDiscoverWatch(relayWatch, "FGBhQbmPwH8")
+        assertNotNull(fromWatch)
+        assertEquals("http://10.0.40.100:8174/v1/discover/stream/audio-tok", fromWatch?.streamUrl)
+        assertEquals(321_000L, fromWatch?.durationMs)
+        assertEquals("", fromWatch?.userAgent)
     }
 
     @Test

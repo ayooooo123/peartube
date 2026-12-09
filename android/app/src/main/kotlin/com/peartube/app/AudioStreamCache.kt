@@ -68,6 +68,11 @@ class AudioStreamCache(
         userAgent: String = "",
     ): File? = withContext(Dispatchers.IO) {
         if (cacheKey.isBlank() || url.isBlank()) return@withContext null
+        // Android's network_security_config blocks cleartext HttpURLConnection to non-loopback LAN hosts
+        // (NativePlayer streams LAN Home Relay proxy URLs directly via Rust HTTP).
+        if (url.startsWith("http://", ignoreCase = true) && !ExternalImageCache.isLoopbackUrl(url)) {
+            return@withContext null
+        }
         getCachedFile(cacheKey)?.let { return@withContext it }
 
         val mine = CompletableDeferred<File?>()

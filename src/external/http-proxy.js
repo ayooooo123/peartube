@@ -1,6 +1,23 @@
 // Thin Range-capable HTTP stream passthrough for browser WASM and discover streams.
 // Strips upstream ETag / Last-Modified / Vary validators and avoids piping error pages as media.
-import { openUpstreamStream, sanitizeProxyHeaders } from './http-client.js'
+import { createGuardedHttpsAgent, openUpstreamStream, sanitizeProxyHeaders } from './http-client.js'
+
+// Shared SSRF-guarded keep-alive HTTPS agents keyed by allowPrivate so consecutive external
+// Range streams reuse TCP+TLS sessions instead of paying a fresh handshake on every request.
+const proxyHttpsAgents = new Map()
+function getProxyHttpsAgent(allowPrivate) {
+  const key = Boolean(allowPrivate)
+  let agent = proxyHttpsAgents.get(key)
+  if (!agent) {
+    agent = createGuardedHttpsAgent(key, {
+      maxSockets: 16,
+      maxFreeSockets: 8,
+      keepAliveMsecs: 15_000
+    })
+    if (agent) proxyHttpsAgents.set(key, agent)
+  }
+  return agent || false
+}
 
 export async function serveHttpProxiedStream({
   resolved,
@@ -13,6 +30,7 @@ export async function serveHttpProxiedStream({
   const contentType = opts.contentType || 'video/x-matroska'
   const upHeaders = sanitizeProxyHeaders(resolved?.headers)
   if (req.headers.range) upHeaders.range = req.headers.range
+  const reqAgent = opts.agent !== undefined ? opts.agent : getProxyHttpsAgent(allowPrivateUrls)
   const onAbort = (fn) => {
     if (res.destroyed) {
       fn()
@@ -27,7 +45,7 @@ export async function serveHttpProxiedStream({
       method: req.method,
       headers: upHeaders,
       allowPrivate: allowPrivateUrls,
-      agent: opts.agent || false,
+      agent: reqAgent,
       onAbort
     })
   } catch (err) {
@@ -57,7 +75,7 @@ export async function serveHttpProxiedStream({
         method: 'GET',
         headers: probeHeaders,
         allowPrivate: allowPrivateUrls,
-        agent: opts.agent || false,
+        agent: reqAgent,
         onAbort
       })
       syntheticHead = !req.headers.range

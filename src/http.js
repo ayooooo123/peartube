@@ -1030,12 +1030,15 @@ export function createApi(state) {
     if (
       (req.method === 'GET' || req.method === 'HEAD') &&
       (url.pathname === '/web/peartube_web.wasm' ||
+        url.pathname === '/web/peartube_web.wasm.gz' ||
         url.pathname === '/web/peartube_web_lite.wasm' ||
+        url.pathname === '/web/peartube_web_lite.wasm.gz' ||
         url.pathname === '/web/player-worker.js')
     ) {
       const name = url.pathname.slice(5)
       const encHeader = String(req.headers['accept-encoding'] || '')
       const isWasm = name.endsWith('.wasm')
+      const isGzAsset = name.endsWith('.gz')
       const brAsset = isWasm && encHeader.includes('br') ? readWebAsset(name + '.br') : null
       const gzAsset =
         !brAsset && isWasm && encHeader.includes('gzip') ? readWebAsset(name + '.gz') : null
@@ -1046,7 +1049,7 @@ export function createApi(state) {
         return
       }
       const { buf, etag } = asset
-      const cacheControl = url.searchParams.has('v')
+      const cacheControl = url.searchParams.get('v')
         ? 'public, max-age=31536000, immutable'
         : 'no-cache'
       if (req.headers['if-none-match'] === etag) {
@@ -1054,7 +1057,9 @@ export function createApi(state) {
         res.end()
         return
       }
-      const mime = isWasm ? 'application/wasm' : 'text/javascript; charset=utf-8'
+      let mime = 'text/javascript; charset=utf-8'
+      if (isGzAsset) mime = 'application/gzip'
+      else if (isWasm) mime = 'application/wasm'
       const headers = {
         ...CORS,
         ...ISOLATION,

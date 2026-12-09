@@ -293,6 +293,22 @@ impl DeferTailState {
     }
 }
 
+pub(crate) struct SyntheticOverlay {
+    pub(crate) active: AtomicBool,
+    pub(crate) start: u64,
+    pub(crate) data: Vec<u8>,
+}
+
+impl SyntheticOverlay {
+    pub(crate) fn new(start: u64, data: Vec<u8>) -> Self {
+        Self {
+            active: AtomicBool::new(true),
+            start,
+            data,
+        }
+    }
+}
+
 struct HttpRangeSource {
     len: u64,
     pos: u64,
@@ -300,6 +316,7 @@ struct HttpRangeSource {
     streaming: Arc<AtomicBool>,
     cache_only: bool,
     defer_tail: Option<Arc<DeferTailState>>,
+    overlay: Option<Arc<SyntheticOverlay>>,
     pages: Vec<CachePage>,
 }
 
@@ -313,6 +330,7 @@ impl HttpRangeSource {
             streaming,
             cache_only: false,
             defer_tail: None,
+            overlay: None,
             pages: Vec::with_capacity(MAX_PAGES),
         }
     }
@@ -405,6 +423,19 @@ impl Read for HttpRangeSource {
             return Ok(0);
         }
         let avail = (self.len - self.pos).min(out.len() as u64) as usize;
+        // Synthetic EBML overlay used only during sub-ms RAM MKV re-open to inject a target
+        // CuePoint without downloading multi-megabyte EOF Cues. Deactivated immediately on open.
+        if let Some(ov) = self.overlay.as_ref()
+            && ov.active.load(Ordering::Relaxed)
+            && self.pos >= ov.start
+            && self.pos < ov.start.saturating_add(ov.data.len() as u64)
+        {
+            let rel = (self.pos - ov.start) as usize;
+            let n = avail.min(ov.data.len() - rel);
+            out[..n].copy_from_slice(&ov.data[rel..rel + n]);
+            self.pos += n as u64;
+            return Ok(n);
+        }
         // Zero-intermediate-copy fast path: read directly from StreamCache's 2 MiB blocks into `out`,
         // completely bypassing the 4x256 KiB page ring on the 99.9% cache-hit hot path.
         let streaming = self.streaming.load(Ordering::Relaxed);
@@ -1870,6 +1901,89 @@ fn read_ebml_size(buf: &[u8]) -> Option<(usize, usize)> {
     Some((sz as usize, len))
 }
 
+fn read_ebml_size_known(buf: &[u8]) -> Option<(usize, usize)> {
+    let b0 = *buf.first()?;
+    let len = b0.leading_zeros() as usize + 1;
+    if len > 8 || buf.len() < len {
+        return None;
+    }
+    let mask = if len == 8 { 0u8 } else { (1u8 << (8 - len)) - 1 };
+    let mut sz = u64::from(b0 & mask);
+    let mut all_ones = (b0 & mask) == mask;
+    for &b in &buf[1..len] {
+        sz = (sz << 8) | u64::from(b);
+        all_ones &= b == 0xFF;
+    }
+    if all_ones {
+        return None;
+    }
+    usize::try_from(sz).ok().map(|s| (s, len))
+}
+
+/// Parses the byte offset where the EBML `Segment` (`0x18538067`) body begins from the start of
+/// a Matroska/WebM stream (typically within the first 64-256 bytes). MKV `CueClusterPosition`
+/// and `SeekPosition` values are relative to this exact offset.
+pub(crate) fn parse_mkv_segment_data_offset(buf: &[u8]) -> Option<u64> {
+    let (ebml_id, id_len) = read_ebml_id(buf)?;
+    if ebml_id != 0x1A45_DFA3 {
+        return None;
+    }
+    let (ebml_sz, sz_len) = read_ebml_size_known(&buf[id_len..])?;
+    let mut pos = id_len.checked_add(sz_len)?.checked_add(ebml_sz)?;
+    while pos < buf.len() {
+        let (id, el_id_len) = read_ebml_id(&buf[pos..])?;
+        let sz_slice = buf.get(pos + el_id_len..)?;
+        let b0 = *sz_slice.first()?;
+        let el_sz_len = b0.leading_zeros() as usize + 1;
+        if el_sz_len > 8 || sz_slice.len() < el_sz_len {
+            return None;
+        }
+        let body_start = pos.checked_add(el_id_len)?.checked_add(el_sz_len)?;
+        if id == 0x1853_8067 {
+            return Some(body_start as u64);
+        }
+        let (el_sz, _) = read_ebml_size_known(sz_slice)?;
+        pos = body_start.checked_add(el_sz)?;
+    }
+    None
+}
+
+/// Scans top-level Segment elements before the first `Cluster` (`0x1F43B675`) inside `buf`,
+/// returning `(first_cluster_offset, reusable_void_slot)`.
+pub(crate) fn scan_mkv_pre_cluster_layout(
+    buf: &[u8],
+    segment_data_off: u64,
+) -> (Option<u64>, Option<(u64, u64)>) {
+    let Ok(mut pos) = usize::try_from(segment_data_off) else {
+        return (None, None);
+    };
+    let mut first_cluster = None;
+    let mut void_slot: Option<(u64, u64)> = None;
+    while pos < buf.len() {
+        let Some((id, id_len)) = read_ebml_id(&buf[pos..]) else {
+            break;
+        };
+        if id == 0x1F43_B675 {
+            first_cluster = Some(pos as u64);
+            break;
+        }
+        let Some((sz, sz_len)) = read_ebml_size_known(&buf[pos + id_len..]) else {
+            break;
+        };
+        let Some(total) = id_len.checked_add(sz_len).and_then(|h| h.checked_add(sz)) else {
+            break;
+        };
+        if id == 0xEC && total >= 64 && void_slot.is_none() {
+            void_slot = Some((pos as u64, total as u64));
+        }
+        let Some(next) = pos.checked_add(total) else {
+            break;
+        };
+        pos = next;
+    }
+    (first_cluster, void_slot)
+}
+
 fn read_ebml_uint(buf: &[u8]) -> u64 {
     let mut v = 0u64;
     for &b in buf.iter().take(8) {
@@ -2799,6 +2913,50 @@ struct GopPacket {
     data_4byte: Vec<u8>,
 }
 
+/// Segment emit `(min_emit, lookahead)` frame counts per MSE sequence number.
+/// `mse_seq == 0` emits after just 2 frames + `sps_reorder.max(2)` lookahead (~66-83 ms at
+/// 24-30 fps, clearing `minMsePrimeLeadSec = 0.04` and `HAVE_FUTURE_DATA` on the first append
+/// while halving startup/post-seek byte latency).
+fn mse_segment_window(mse_seq: u32, sps_reorder: usize) -> (usize, usize) {
+    let la_init = sps_reorder.max(2);
+    let la_fast = sps_reorder.max(4);
+    match mse_seq {
+        0 => (2usize, la_init),
+        1..=3 => (5usize, la_fast),
+        _ => (16usize, 8usize.max(la_fast)),
+    }
+}
+
+/// Finds the earliest strict monotonic PTS cut `k` in `[min_emit..=n - lookahead]` where
+/// `max(gop[..k].pts) < min(gop[k..].pts)` in O(N), guaranteeing zero B-frame DTS/PTS inversion
+/// across fMP4 segment boundaries.
+fn find_mse_cut(gop: &[GopPacket], min_emit: usize, lookahead: usize) -> Option<usize> {
+    let n = gop.len();
+    if n < min_emit + lookahead {
+        return None;
+    }
+    let max_k = n - lookahead;
+    let mut suffix_min = vec![i64::MAX; n - min_emit + 1];
+    let mut cur_min = i64::MAX;
+    for i in (min_emit..n).rev() {
+        cur_min = cur_min.min(gop[i].pts_90k);
+        suffix_min[i - min_emit] = cur_min;
+    }
+    let mut prefix_max = i64::MIN;
+    for p in &gop[..min_emit] {
+        prefix_max = prefix_max.max(p.pts_90k);
+    }
+    for k in min_emit..=max_k {
+        if prefix_max < suffix_min[k - min_emit] {
+            return Some(k);
+        }
+        if k < max_k {
+            prefix_max = prefix_max.max(gop[k].pts_90k);
+        }
+    }
+    (n >= 64).then_some(min_emit)
+}
+
 fn build_fmp4_segment(
     seq: u32,
     gop: &[GopPacket],
@@ -3180,11 +3338,144 @@ pub(crate) enum VideoOutputMode {
     WebCodecs,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MkvLayout {
+    pub(crate) segment_data_off: u64,
+    pub(crate) timecode_scale_ns: u64,
+    pub(crate) video_track_num: u64,
+    pub(crate) seek_track_num: u64,
+    pub(crate) cues_seek_off: Option<u64>,
+    pub(crate) secondary_seek_head_off: Option<u64>,
+    pub(crate) first_cluster_off: Option<u64>,
+    pub(crate) void_slot: Option<(u64, u64)>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct SeekCue {
     pub(crate) time_secs: f64,
     pub(crate) cluster_off: u64,
     pub(crate) rel_pos: u64,
+}
+
+pub(crate) fn insert_seek_cue(cues: &mut Vec<SeekCue>, cue: SeekCue) {
+    if !cue.time_secs.is_finite() || cue.time_secs < 0.0 {
+        return;
+    }
+    let idx = cues.partition_point(|c| {
+        c.time_secs
+            .total_cmp(&cue.time_secs)
+            .then_with(|| c.cluster_off.cmp(&cue.cluster_off))
+            .is_lt()
+    });
+    if let Some(prev) = idx.checked_sub(1).and_then(|i| cues.get_mut(i))
+        && (prev.time_secs - cue.time_secs).abs() < 1e-6
+    {
+        *prev = cue;
+        return;
+    }
+    if let Some(cur) = cues.get_mut(idx)
+        && (cur.time_secs - cue.time_secs).abs() < 1e-6
+    {
+        *cur = cue;
+        return;
+    }
+    cues.insert(idx, cue);
+}
+
+/// Encodes a compact valid Matroska `Cues` (`0x1C53BB6B`) EBML element for one or more cues so
+/// `oxideav_mkv::demux::open_typed` can jump directly to `cluster_off` in O(1) without downloading
+/// a multi-megabyte EOF Cues block.
+pub(crate) fn build_synthetic_mkv_cues(
+    segment_data_off: u64,
+    timecode_scale_ns: u64,
+    track_num: u64,
+    cues: &[SeekCue],
+) -> Vec<u8> {
+    let scale_ns = timecode_scale_ns.max(1) as f64;
+    let tn = track_num.max(1);
+    let mut body = Vec::with_capacity(cues.len() * 32);
+    for cue in cues {
+        if !cue.time_secs.is_finite() || cue.time_secs < 0.0 || cue.cluster_off < segment_data_off {
+            continue;
+        }
+        let ticks = (cue.time_secs * 1_000_000_000.0 / scale_ns).round().max(0.0) as u64;
+        let rel_cluster_off = cue.cluster_off - segment_data_off;
+        let mut tp_body = Vec::with_capacity(20);
+        ebml_uint(&mut tp_body, 0xF7, tn);
+        ebml_uint(&mut tp_body, 0xF1, rel_cluster_off);
+        if cue.rel_pos > 0 {
+            ebml_uint(&mut tp_body, 0xF0, cue.rel_pos);
+        }
+        let mut cp_body = Vec::with_capacity(12 + tp_body.len());
+        ebml_uint(&mut cp_body, 0xB3, ticks);
+        ebml_bytes(&mut cp_body, 0xB7, &tp_body);
+        ebml_bytes(&mut body, 0xBB, &cp_body);
+    }
+    let mut out = Vec::with_capacity(8 + body.len());
+    ebml_bytes(&mut out, 0x1C53_BB6B, &body);
+    out
+}
+
+/// Encodes a secondary `SeekHead` (`0x114D9B74`) pointing immediately to an adjacent `Cues`
+/// element, for MKVs whose front SeekHead delegates `Cues` to a deferred EOF SeekHead.
+pub(crate) fn build_synthetic_seekhead_with_cues(
+    segment_data_off: u64,
+    sh2_abs_off: u64,
+    cues_elem: &[u8],
+) -> Vec<u8> {
+    let sh2_rel = sh2_abs_off.saturating_sub(segment_data_off);
+    let mut sh_bytes = Vec::new();
+    let mut est_sh_len = 24u64;
+    for _ in 0..4 {
+        let mut seek_body = Vec::with_capacity(18);
+        ebml_bytes(&mut seek_body, 0x53AB, &0x1C53_BB6Bu32.to_be_bytes());
+        ebml_uint(&mut seek_body, 0x53AC, sh2_rel.saturating_add(est_sh_len));
+        let mut sh_body = Vec::with_capacity(4 + seek_body.len());
+        ebml_bytes(&mut sh_body, 0x4DBB, &seek_body);
+        sh_bytes.clear();
+        ebml_bytes(&mut sh_bytes, 0x114D_9B74, &sh_body);
+        if sh_bytes.len() as u64 == est_sh_len {
+            break;
+        }
+        est_sh_len = sh_bytes.len() as u64;
+    }
+    let mut out = Vec::with_capacity(sh_bytes.len() + cues_elem.len());
+    out.extend_from_slice(&sh_bytes);
+    out.extend_from_slice(cues_elem);
+    out
+}
+
+/// Packs `cues_elem` + trailing `Void` padding to match an existing pre-cluster `Void` slot's
+/// exact byte length without shifting any downstream Segment/Cluster offsets.
+pub(crate) fn build_synthetic_void_overlay(void_len: u64, cues_elem: &[u8]) -> Option<Vec<u8>> {
+    let target = usize::try_from(void_len).ok()?;
+    if cues_elem.len() > target {
+        return None;
+    }
+    let rem = target - cues_elem.len();
+    if rem == 1 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(target);
+    out.extend_from_slice(cues_elem);
+    if rem >= 2 {
+        // Choose exact Void header length so 1 + vint_len + payload == rem.
+        let mut vint_len = 1usize;
+        while vint_len < 8 {
+            let payload = rem - 1 - vint_len;
+            let max_for_width = (1usize << (7 * vint_len)).saturating_sub(2);
+            if payload <= max_for_width {
+                break;
+            }
+            vint_len += 1;
+        }
+        let payload = rem.checked_sub(1 + vint_len)?;
+        out.push(0xEC);
+        let marked = (payload as u64) | (1u64 << (7 * vint_len));
+        out.extend_from_slice(&marked.to_be_bytes()[8 - vint_len..]);
+        out.resize(target, 0);
+    }
+    (out.len() == target).then_some(out)
 }
 
 #[cfg(feature = "lite")]
@@ -3243,6 +3534,10 @@ struct WebSession {
     standby_demuxer: Option<Box<decode_order::DecodeOrderDemuxer>>,
     seek_cues: Vec<SeekCue>,
     deferred_tail_offset: Option<u64>,
+    mkv_layout: Option<MkvLayout>,
+    has_full_mkv_cues: bool,
+    using_synthetic_cues: bool,
+    synthetic_cues_dirty: bool,
     streams: Vec<StreamInfo>,
     mse_cfg: Option<MseVideoConfig>,
     peek_packets: VecDeque<Packet>,
@@ -4099,54 +4394,21 @@ impl WebSession {
                 .video_idx
                 .map_or(0, |vi| self.demuxer.reorder_depth(vi))
                 .min(8);
-            let la_fast = sps_reorder.max(4);
-            let (min_emit, lookahead) = match self.mse_seq {
-                0 => (4usize, la_fast),
-                1..=3 => (5usize, la_fast),
-                _ => (16usize, 8usize.max(la_fast)),
-            };
-            let n = self.mse_gop.len();
-            if n >= min_emit + lookahead {
-                let max_k = n - lookahead;
-                // O(N) prefix-max / suffix-min cut search instead of O(N^2) rescans.
-                let mut suffix_min = vec![i64::MAX; n - min_emit + 1];
-                let mut cur_min = i64::MAX;
-                for i in (min_emit..n).rev() {
-                    cur_min = cur_min.min(self.mse_gop[i].pts_90k);
-                    suffix_min[i - min_emit] = cur_min;
-                }
-                let mut prefix_max = i64::MIN;
-                for p in &self.mse_gop[..min_emit] {
-                    prefix_max = prefix_max.max(p.pts_90k);
-                }
-                let mut cut = None;
-                for k in min_emit..=max_k {
-                    if prefix_max < suffix_min[k - min_emit] {
-                        cut = Some(k);
-                        break;
-                    }
-                    if k < max_k {
-                        prefix_max = prefix_max.max(self.mse_gop[k].pts_90k);
-                    }
-                }
-                if cut.is_none() && n >= 64 {
-                    cut = Some(min_emit);
-                }
-                if let Some(emit_n) = cut {
-                    let chunk: Vec<GopPacket> = self.mse_gop.drain(..emit_n).collect();
-                    let key_ms = chunk
-                        .iter()
-                        .filter(|p| p.sync)
-                        .map(|p| ((p.pts_90k.max(0) as f64) / 90.0).round() as u32)
-                        .min()
-                        .unwrap_or(u32::MAX);
-                    self.mse_seq = self.mse_seq.wrapping_add(1);
-                    if let Some(cfg) = self.mse_cfg.as_ref()
-                        && let Some((seg, start, end)) =
-                            cfg.media_segment(self.mse_seq, &chunk, &self.mse_gop, &mut self.mse_min_dts)
-                    {
-                        self.out_queue.push_back(OutItem::MseSegment { data: seg, start, end, key_ms });
-                    }
+            let (min_emit, lookahead) = mse_segment_window(self.mse_seq, sps_reorder);
+            if let Some(emit_n) = find_mse_cut(&self.mse_gop, min_emit, lookahead) {
+                let chunk: Vec<GopPacket> = self.mse_gop.drain(..emit_n).collect();
+                let key_ms = chunk
+                    .iter()
+                    .filter(|p| p.sync)
+                    .map(|p| ((p.pts_90k.max(0) as f64) / 90.0).round() as u32)
+                    .min()
+                    .unwrap_or(u32::MAX);
+                self.mse_seq = self.mse_seq.wrapping_add(1);
+                if let Some(cfg) = self.mse_cfg.as_ref()
+                    && let Some((seg, start, end)) =
+                        cfg.media_segment(self.mse_seq, &chunk, &self.mse_gop, &mut self.mse_min_dts)
+                {
+                    self.out_queue.push_back(OutItem::MseSegment { data: seg, start, end, key_ms });
                 }
             }
             return;
@@ -4942,6 +5204,99 @@ mod tests {
         assert!(fade_l[96] > 0.35 && fade_l[96] < 0.45, "midpoint around half gain: {}", fade_l[96]);
         assert_eq!(fade_l[192], 0.8, "samples after 4 ms ramp are untouched");
         assert_eq!(fade_r[192], -0.8);
+    }
+
+    #[test]
+    fn parse_mkv_segment_data_offset_handles_known_unknown_and_intervening_void() {
+        // 1. Standard EBML header + known-size 8-byte Segment size VINT.
+        let mut ebml_body = Vec::new();
+        ebml_bytes(&mut ebml_body, 0x4282, b"matroska");
+        let mut hdr = Vec::new();
+        ebml_bytes(&mut hdr, 0x1A45_DFA3, &ebml_body);
+        let seg_start = hdr.len();
+        hdr.extend_from_slice(&0x1853_8067u32.to_be_bytes());
+        hdr.extend_from_slice(&[0x01, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00]); // 8-byte known size
+        let expected = hdr.len() as u64;
+        assert_eq!(parse_mkv_segment_data_offset(&hdr), Some(expected));
+
+        // 2. Unknown-size Segment (`0x01 FF FF FF FF FF FF FF`, standard FFmpeg streaming layout).
+        let mut unknown = hdr[..seg_start].to_vec();
+        unknown.extend_from_slice(&0x1853_8067u32.to_be_bytes());
+        unknown.extend_from_slice(&[0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+        assert_eq!(parse_mkv_segment_data_offset(&unknown), Some(expected));
+
+        // 3. Intervening Void element between EBML Header and Segment.
+        let mut with_void = hdr[..seg_start].to_vec();
+        ebml_bytes(&mut with_void, 0xEC, &[0u8; 10]);
+        with_void.extend_from_slice(&0x1853_8067u32.to_be_bytes());
+        with_void.push(0xFF); // 1-byte unknown size
+        assert_eq!(parse_mkv_segment_data_offset(&with_void), Some(with_void.len() as u64));
+
+        // 4. Non-EBML / truncated inputs return None.
+        assert_eq!(parse_mkv_segment_data_offset(b"ftypisom"), None);
+        assert_eq!(parse_mkv_segment_data_offset(&hdr[..seg_start + 4]), None);
+    }
+
+    #[test]
+    fn mse_seq_zero_emits_two_frames_with_monotonic_dts_and_pts_across_b_pyramids() {
+        let mk = |pts_frame: i64, sync: bool| GopPacket {
+            pts_90k: pts_frame * 3750,
+            sync,
+            data_4byte: vec![0, 0, 0, 2, 0x26, 0x01],
+        };
+
+        // 1. I-P-P-P (`sps_reorder = 0`): mse_seq == 0 needs only 2 + 2 = 4 frames and emits 2 frames (83 ms >= 40 ms).
+        let (min0, la0) = mse_segment_window(0, 0);
+        assert_eq!((min0, la0), (2, 2));
+        let ippp: Vec<GopPacket> = (0..4).map(|i| mk(i, i == 0)).collect();
+        let cut0 = find_mse_cut(&ippp, min0, la0).expect("4 I-P frames must emit 2-frame Seg 0");
+        assert_eq!(cut0, 2);
+        let mut min_dts = 0i64;
+        let (_seg0, s0, e0) = build_fmp4_segment(1, &ippp[..cut0], &ippp[cut0..], 3750, &mut min_dts).unwrap();
+        assert!((s0 - 0.0).abs() < 1e-6);
+        assert!((e0 - (2.0 * 3750.0 / 90_000.0)).abs() < 1e-6, "exact 2-frame duration");
+        assert_eq!(min_dts, 2 * 3750);
+
+        // 2. Blu-ray HEVC B-pyramid (`sps_reorder = 2`: 0, 3, 1, 2, 6, 4, 5):
+        //    must NOT cut inside the first mini-GOP; cuts cleanly at k=4 with exact end_dts = 4*3750.
+        let (min_b2, la_b2) = mse_segment_window(0, 2);
+        assert_eq!((min_b2, la_b2), (2, 2));
+        let b2_order = [0, 3, 1, 2, 6, 4, 5, 9, 7, 8];
+        let mut gop = Vec::new();
+        let mut cut_at = None;
+        for (idx, &p) in b2_order.iter().enumerate() {
+            gop.push(mk(p, idx == 0));
+            if let Some(k) = find_mse_cut(&gop, min_b2, la_b2) {
+                cut_at = Some((idx + 1, k));
+                break;
+            }
+        }
+        assert_eq!(cut_at, Some((6, 4)), "I-B-B-P cuts at k=4 after 6 frames (vs 8 previously)");
+        let mut min_dts2 = 0i64;
+        let (_seg0, s0, e0) = build_fmp4_segment(1, &gop[..4], &gop[4..], 3750, &mut min_dts2).unwrap();
+        assert_eq!(s0, 0.0);
+        assert_eq!(min_dts2, 4 * 3750, "exact next mini-GOP PTS 4");
+        assert!((e0 - (4.0 * 3750.0 / 90_000.0)).abs() < 1e-6);
+
+        // 3. 4-frame B-pyramid (`sps_reorder = 3`: 0, 4, 2, 1, 3, 8, 6, 5, 7):
+        //    lookahead automatically expands to 3 so end_dts = 5*3750 is exact with zero overlap.
+        let (min_b3, la_b3) = mse_segment_window(0, 3);
+        assert_eq!((min_b3, la_b3), (2, 3));
+        let b3_order = [0, 4, 2, 1, 3, 8, 6, 5, 7];
+        let mut gop3 = Vec::new();
+        let mut cut3 = None;
+        for (idx, &p) in b3_order.iter().enumerate() {
+            gop3.push(mk(p, idx == 0));
+            if let Some(k) = find_mse_cut(&gop3, min_b3, la_b3) {
+                cut3 = Some((idx + 1, k));
+                break;
+            }
+        }
+        assert_eq!(cut3, Some((8, 5)));
+        let mut min_dts3 = 0i64;
+        let (_s, _st, end3) = build_fmp4_segment(1, &gop3[..5], &gop3[5..], 3750, &mut min_dts3).unwrap();
+        assert_eq!(min_dts3, 5 * 3750, "exact next mini-GOP PTS 5");
+        assert!((end3 - (5.0 * 3750.0 / 90_000.0)).abs() < 1e-6);
     }
 }
 

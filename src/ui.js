@@ -1097,14 +1097,27 @@ export const page = `<!doctype html>
   .cat-desc { font-size: 14px; line-height: 1.55; color: var(--dim); margin: 0 0 14px; }
   .cat-cast { font-size: 12.5px; color: var(--dim); margin: 0 0 16px; }
   .cat-cast strong { color: var(--text); font-weight: 600; }
-  .cat-similar { margin-top: 22px; padding-top: 16px; border-top: 1px solid var(--line); }
-  .cat-similar h4 { margin: 0 0 10px; font-size: 14px; font-weight: 700; letter-spacing: -.01em; color: var(--text); }
+  .page-similar { grid-column: 1 / -1; width: 100%; min-width: 0; margin-top: 28px; }
+  .cat-similar { margin-top: 22px; padding-top: 16px; border-top: 1px solid var(--line); width: 100%; min-width: 0; }
+  .page-similar .cat-similar { margin-top: 0; padding-top: 22px; }
+  .cat-similar-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin: 0 0 12px; }
+  .cat-similar-head h3, .cat-similar-head h4 { margin: 0; font-size: 16px; font-weight: 700; letter-spacing: -.015em; color: var(--text); }
+  dialog.sheet .cat-similar-head h4 { font-size: 14px; }
+  .similar-all-btn { min-height: 34px; padding: 0 14px; font-size: 13px; font-weight: 600; border-radius: var(--r-pill); flex: none; }
   .cat-similar .cinema-card, .cat-similar .cinema-skel { flex: 0 0 132px; width: 132px; min-width: 132px; max-width: 132px; }
+  .page-similar .cat-similar .cinema-card, .page-similar .cat-similar .cinema-skel { flex: 0 0 156px; width: 156px; min-width: 156px; max-width: 156px; }
   .shelf-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 18px 14px; margin-top: 12px; }
   .shelf-grid .cinema-card { flex: none; width: 100%; min-width: 0; max-width: none; }
+  .similar-page-head { display: flex; align-items: flex-end; justify-content: space-between; gap: 16px; flex-wrap: wrap; margin: 4px 0 18px; }
+  .similar-grid { grid-template-columns: repeat(auto-fill, minmax(156px, 1fr)); gap: 22px 16px; margin-top: 8px; }
+  .similar-grid .cinema-skel { flex: none; width: 100%; min-width: 0; max-width: none; }
+  .similar-footer { display: flex; flex-direction: column; align-items: center; gap: 12px; padding: 24px 0 12px; }
+  .similar-status { color: var(--dim); font-size: 13.5px; font-variant-numeric: tabular-nums; display: flex; align-items: center; gap: 10px; }
+  .similar-sentinel { width: 100%; height: 2px; pointer-events: none; }
   @media (max-width: 700px) {
     .cinema-stage { min-height: 290px; padding: 22px 20px 20px; border-radius: 16px; }
-    .cinema-card, .cinema-skel { flex: 0 0 124px; width: 124px; min-width: 124px; max-width: 124px; }
+    .cinema-card, .cinema-skel, .page-similar .cat-similar .cinema-card, .page-similar .cat-similar .cinema-skel { flex: 0 0 124px; width: 124px; min-width: 124px; max-width: 124px; }
+    .similar-grid { grid-template-columns: repeat(auto-fill, minmax(120px, 1fr)); gap: 16px 12px; }
   }
   .home-hero.music::before { display: none; }
   .home-hero::after, .watch-hero::after, .tonight-card::after { content: ''; position: absolute; z-index: -1; inset: 0; pointer-events: none; background: linear-gradient(90deg, color-mix(in srgb, var(--bg) 82%, transparent), transparent 68%), linear-gradient(180deg, rgba(6,7,10,0) 0%, rgba(6,7,10,.02) 12%, rgba(6,7,10,.12) 28%, rgba(6,7,10,.38) 54%, rgba(6,7,10,.74) 80%, rgba(6,7,10,.96) 100%); }
@@ -1609,6 +1622,23 @@ export const page = `<!doctype html>
   <section id="tab-shelf" data-panel="shelf" hidden>
     <div class="page-bar"><button class="btn quiet" id="shelfBack" type="button">Back</button></div>
     <div class="card slsk-browse" id="slskBrowse"></div>
+  </section>
+
+  <!-- ==== Similar titles: full-width infinite-scroll grid ==== -->
+  <section id="tab-similar" data-panel="similar" aria-labelledby="similarHeading" hidden>
+    <div class="page-bar"><button class="btn quiet" id="similarBack" type="button">Back</button></div>
+    <div class="similar-page-head">
+      <div>
+        <div class="eyebrow" id="similarEyebrow">Similar</div>
+        <h2 class="page-title big" id="similarHeading">Similar titles</h2>
+        <div class="facts" id="similarMeta"></div>
+      </div>
+    </div>
+    <div class="shelf-grid similar-grid" id="similarGrid"></div>
+    <div class="similar-footer" id="similarFooter">
+      <div class="similar-status" id="similarStatus" role="status"></div>
+      <div class="similar-sentinel" id="similarSentinel" aria-hidden="true"></div>
+    </div>
   </section>
 
   <!-- ==== Add to library: links, pages, folders, catalogs and channels ==== -->
@@ -2169,12 +2199,12 @@ const sval = key => setting(key) ? setting(key).value : undefined
 // or title, a person's shelf, Search, Add to library and the relay's own pages. An old link keeps working: #library is
 // Home, #music is Listen, #find is Search, and #tv opens the TVs dialog over the room this browser was in last. With
 // no place in the address the page opens the room this browser was in last, and Home on a first visit.
-const PLACES = { home: 'Home', listen: 'Listen', watch: 'Watch', discover: 'Discover', album: 'Album', artist: 'Artist', title: 'Title', shelf: 'Shelf', search: 'Search', add: 'Add to library', playing: 'Music player', channels: 'Channels', sharing: 'Sharing', settings: 'Settings' }
+const PLACES = { home: 'Home', listen: 'Listen', watch: 'Watch', discover: 'Discover', album: 'Album', artist: 'Artist', title: 'Title', similar: 'Similar', shelf: 'Shelf', search: 'Search', add: 'Add to library', playing: 'Music player', channels: 'Channels', sharing: 'Sharing', settings: 'Settings' }
 const OLD_PLACES = { library: 'home', music: 'listen', find: 'search', network: 'sharing' }
 const ROOMS = ['home', 'listen', 'watch', 'discover']
 // A page of its own belongs to a room: the room stays lit in the bar, and leaving the page returns to it.
 const DETAIL_ROOM = { album: 'listen', artist: 'listen', title: 'watch' }
-const PAGE_ROOM = { shelf: 'discover', playing: 'listen' }
+const PAGE_ROOM = { shelf: 'discover', playing: 'listen', similar: 'watch' }
 const ROOM_KEY = 'peartube-room'
 let tab = 'home'
 let placeArg = ''
@@ -2242,9 +2272,11 @@ function showTab () {
   // A page says how well the files it lists stream here, and asks again every 3 s while it is open. Leaving it
   // stops the asking: nothing polls a page nobody is looking at.
   if (DETAIL_ROOM[tab]) { if (!infoTimer) infoTimer = setInterval(pollInfo, 3000) }
-  else { clearInterval(infoTimer); infoTimer = 0; infoShown.clear(); infoWatched.clear() }
+  else { clearInterval(infoTimer); infoTimer = 0; infoShown.clear(); infoWatched.clear(); detailRenderSig = ''; detailPlaceKey = '' }
   if (tab === 'settings') renderSettings()
   if (tab === 'shelf') showShelf(place.arg)
+  if (tab === 'similar') showSimilarPage(place.arg)
+  else stopSimilarPage()
   if (tab !== 'sharing' && typeof stopNetScene === 'function') stopNetScene()
   render()
   paintBar()
@@ -3646,13 +3678,274 @@ async function loadSimilarTitles (target) {
   }
   return ranked
 }
-function renderSimilarSection (items, mediaType, headingTag) {
+function similarCacheKey (target) {
+  const mt = target && target.type === 'series' ? 'series' : 'movie'
+  const imdb = normCatalogId(target)
+  return mt + ':' + (imdb || String((target && target.title) || '').trim().toLowerCase())
+}
+function renderSimilarSection (items, mediaType, headingTag, target) {
   if (!Array.isArray(items) || !items.length) return null
-  const label = mediaType === 'series' ? 'Similar Shows' : 'Similar Movies'
+  const mt = mediaType === 'series' ? 'series' : 'movie'
+  const label = mt === 'series' ? 'Similar Shows' : 'Similar Movies'
+  const simTarget = target ? { ...target, type: mt } : null
+  const viewAllBtn = simTarget && (normCatalogId(simTarget) || simTarget.title)
+    ? h('button', {
+      class: 'btn quiet similar-all-btn',
+      type: 'button',
+      'data-view-all-similar': '1',
+      onclick: () => openSimilarPage(simTarget, items)
+    }, 'View all similar')
+    : null
   return h('section', { class: 'cat-similar' },
-    h(headingTag || 'h4', null, label),
+    h('div', { class: 'cat-similar-head' },
+      h(headingTag || 'h4', null, label),
+      viewAllBtn),
     h('div', { class: 'cinema-rail' }, ...items.map(it => catalogPosterCard(it, null))))
 }
+const similarPageSeeds = new Map()
+let similarSeq = 0
+let similarState = null
+let similarObserver = null
+function openSimilarPage (target, initialItems) {
+  if (!target) return
+  if (overlay) closeOverlay('ui')
+  const mt = target.type === 'series' ? 'series' : 'movie'
+  const imdb = normCatalogId(target)
+  const slug = imdb || ('title:' + String(target.title || '').trim())
+  const key = mt + '/' + slug
+  if (similarPageSeeds.size > 32) similarPageSeeds.clear()
+  similarPageSeeds.set(key, {
+    target: { imdbId: imdb, title: target.title || '', type: mt, year: target.year || null, genres: Array.isArray(target.genres) ? target.genres.slice() : [] },
+    initialItems: Array.isArray(initialItems) ? initialItems.slice() : []
+  })
+  location.hash = '#similar/' + encodeURIComponent(mt) + '/' + encodeURIComponent(slug)
+}
+function parseSimilarArg (arg) {
+  const raw = String(arg || '').trim()
+  const slash = raw.indexOf('/')
+  const mt = slash > 0 && raw.slice(0, slash) === 'series' ? 'series' : 'movie'
+  let rest = slash > 0 ? raw.slice(slash + 1) : raw
+  try { rest = decodeURIComponent(rest) } catch {}
+  const isTitle = rest.startsWith('title:')
+  const seedTitle = isTitle ? rest.slice(6).trim() : ''
+  const seedImdb = isTitle ? '' : rest.toLowerCase().replace(/^imdb:/, '').split(':')[0]
+  const slug = isTitle ? ('title:' + seedTitle) : seedImdb
+  return { mt, seedImdb, seedTitle, key: mt + '/' + slug }
+}
+function stopSimilarPage () {
+  if (similarObserver) { similarObserver.disconnect(); similarObserver = null }
+  similarSeq++
+}
+function updateSimilarHeader (st) {
+  const kindWord = st.mediaType === 'series' ? 'Similar Shows' : 'Similar Movies'
+  const heading = st.seedTitle ? ('Similar to ' + st.seedTitle) : kindWord
+  $('similarEyebrow').textContent = kindWord
+  $('similarHeading').textContent = heading
+  $('placeName').textContent = heading
+  const countWord = st.items.length ? plural(st.items.length, 'title', 'titles') : (st.loading ? 'Loading…' : 'No titles found')
+  $('similarMeta').textContent = [st.mediaType === 'series' ? 'Series' : 'Movies', countWord].filter(Boolean).join(' · ')
+}
+function paintSimilarStatus (st) {
+  const statusEl = $('similarStatus')
+  if (!statusEl || !st || st.seq !== similarSeq) return
+  if (st.loading) {
+    statusEl.replaceChildren(document.createTextNode(st.items.length ? 'Loading more similar titles…' : 'Loading similar titles…'))
+  } else if (st.error) {
+    statusEl.replaceChildren(
+      document.createTextNode(st.error + ' '),
+      h('button', { class: 'btn quiet', type: 'button', onclick: () => { st.error = ''; loadMoreSimilarPage(st) } }, 'Try again'))
+  } else if (st.done) {
+    statusEl.replaceChildren(document.createTextNode(st.items.length ? 'Showing all ' + plural(st.items.length, 'similar title', 'similar titles') + '.' : 'No similar titles found yet.'))
+  } else {
+    statusEl.replaceChildren()
+  }
+}
+function appendSimilarCards (st, newItems) {
+  const grid = $('similarGrid')
+  if (!grid || !newItems.length) return
+  const frag = document.createDocumentFragment()
+  for (const it of newItems) frag.appendChild(catalogPosterCard(it, null))
+  grid.appendChild(frag)
+}
+function clearSimilarSkeletons () {
+  const grid = $('similarGrid')
+  if (!grid) return
+  for (const sk of [...grid.querySelectorAll('.similar-skel')]) sk.remove()
+}
+function addSimilarSkeletons (count) {
+  const grid = $('similarGrid')
+  if (!grid) return
+  clearSimilarSkeletons()
+  const frag = document.createDocumentFragment()
+  for (let i = 0; i < count; i++) frag.appendChild(h('div', { class: 'cinema-skel similar-skel', 'aria-hidden': 'true' }))
+  grid.appendChild(frag)
+}
+function collectUniqueSimilar (st, rawItems) {
+  const added = []
+  for (const it of rawItems || []) {
+    const id = normCatalogId(it)
+    const fallbackKey = id || String((it && it.title) || '').trim().toLowerCase()
+    if (!fallbackKey || st.seen.has(fallbackKey)) continue
+    st.seen.add(fallbackKey)
+    st.items.push(it)
+    added.push(it)
+    if (id && !st.expandedSeeds.has(id) && st.seedQueue.length < 240) st.seedQueue.push(id)
+  }
+  return added
+}
+async function loadMoreSimilarPage (st) {
+  if (!st || st.loading || st.done || tab !== 'similar' || st.seq !== similarSeq) return
+  if (S.status && S.status.privateRouting) {
+    st.done = true
+    updateSimilarHeader(st)
+    paintSimilarStatus(st)
+    return
+  }
+  st.loading = true
+  st.error = ''
+  updateSimilarHeader(st)
+  paintSimilarStatus(st)
+  if (!st.items.length) addSimilarSkeletons(12)
+  let added = []
+  try {
+    if (st.seedImdb && !st.primaryDone) {
+      const r = await api('/v1/catalog/similar/' + encodeURIComponent(st.seedImdb) + '?type=' + encodeURIComponent(st.mediaType) + '&limit=40&skip=' + st.primarySkip)
+      if (st.seq !== similarSeq || tab !== 'similar') return
+      const got = (r && Array.isArray(r.items)) ? r.items : []
+      st.primarySkip += got.length
+      if (!got.length || !r || r.hasMore === false) st.primaryDone = true
+      added = collectUniqueSimilar(st, got)
+    }
+    let hops = 0
+    while (!added.length && st.primaryDone && st.seedQueue.length > 0 && hops < 3) {
+      const nextSeed = st.seedQueue.shift()
+      if (!nextSeed || st.expandedSeeds.has(nextSeed)) continue
+      st.expandedSeeds.add(nextSeed)
+      hops++
+      const r = await api('/v1/catalog/similar/' + encodeURIComponent(nextSeed) + '?type=' + encodeURIComponent(st.mediaType) + '&limit=40&skip=0').catch(() => null)
+      if (st.seq !== similarSeq || tab !== 'similar') return
+      const got = (r && Array.isArray(r.items)) ? r.items : []
+      added = collectUniqueSimilar(st, got)
+    }
+    while (!added.length && st.primaryDone && !st.seedQueue.length && st.browseIdx < st.browseSpecs.length) {
+      const spec = st.browseSpecs[st.browseIdx]
+      const url = '/v1/catalog/browse?type=' + encodeURIComponent(spec.type) + '&list=' + encodeURIComponent(spec.list) + (spec.genre ? '&genre=' + encodeURIComponent(spec.genre) : '') + '&skip=' + st.browseSkip
+      const r = await api(url).catch(() => null)
+      if (st.seq !== similarSeq || tab !== 'similar') return
+      const got = (r && Array.isArray(r.items)) ? r.items : []
+      if (!got.length) {
+        st.browseIdx++
+        st.browseSkip = 0
+      } else {
+        st.browseSkip += got.length
+        added = collectUniqueSimilar(st, got)
+        if (!added.length && st.browseSkip > 200) {
+          st.browseIdx++
+          st.browseSkip = 0
+        }
+      }
+    }
+    if (!added.length && st.primaryDone && !st.seedQueue.length && st.browseIdx >= st.browseSpecs.length) {
+      st.done = true
+    }
+  } catch (err) {
+    if (st.seq !== similarSeq || tab !== 'similar') return
+    st.error = (err && err.message) ? err.message : 'Could not load more similar titles.'
+  } finally {
+    if (st.seq === similarSeq) {
+      clearSimilarSkeletons()
+      st.loading = false
+      if (added.length) appendSimilarCards(st, added)
+      updateSimilarHeader(st)
+      paintSimilarStatus(st)
+      const sent = $('similarSentinel')
+      if (!st.done && !st.error && tab === 'similar' && sent && st.items.length < 240) {
+        const rect = sent.getBoundingClientRect()
+        if (rect.top <= window.innerHeight + 480) {
+          requestAnimationFrame(() => loadMoreSimilarPage(st))
+        }
+      }
+    }
+  }
+}
+function showSimilarPage (arg) {
+  stopSimilarPage()
+  const seq = ++similarSeq
+  const parsed = parseSimilarArg(arg)
+  const seeded = similarPageSeeds.get(parsed.key) || null
+  const libTile = parsed.seedImdb ? findLibraryTileByImdb(parsed.seedImdb) : null
+  const target = (seeded && seeded.target) || {
+    imdbId: parsed.seedImdb,
+    title: parsed.seedTitle || (libTile && libTile.title) || '',
+    type: parsed.mt,
+    year: (libTile && libTile.year) || null,
+    genres: []
+  }
+  const st = {
+    seq,
+    key: parsed.key,
+    mediaType: parsed.mt,
+    seedImdb: parsed.seedImdb || normCatalogId(target),
+    seedTitle: target.title || '',
+    genres: Array.isArray(target.genres) ? target.genres.slice() : [],
+    seen: new Set(),
+    items: [],
+    primarySkip: 0,
+    primaryDone: !(parsed.seedImdb || normCatalogId(target)),
+    seedQueue: [],
+    expandedSeeds: new Set(),
+    browseSpecs: similarQuerySpecs(parsed.mt, target.genres),
+    browseIdx: 0,
+    browseSkip: 0,
+    loading: false,
+    done: false,
+    error: ''
+  }
+  if (st.seedImdb) {
+    st.seen.add(st.seedImdb)
+    st.expandedSeeds.add(st.seedImdb)
+  }
+  similarState = st
+  const grid = $('similarGrid')
+  if (grid) grid.replaceChildren()
+  const initial = (seeded && Array.isArray(seeded.initialItems)) ? seeded.initialItems : []
+  if (initial.length) {
+    const added = collectUniqueSimilar(st, initial)
+    st.primarySkip = initial.length
+    appendSimilarCards(st, added)
+  }
+  updateSimilarHeader(st)
+  paintSimilarStatus(st)
+  const sent = $('similarSentinel')
+  if (sent && typeof IntersectionObserver !== 'undefined') {
+    similarObserver = new IntersectionObserver(entries => {
+      if (entries.some(e => e.isIntersecting)) loadMoreSimilarPage(st)
+    }, { rootMargin: '480px 0px' })
+    similarObserver.observe(sent)
+  }
+  if (st.seedImdb && (!st.seedTitle || !st.genres.length)) {
+    api('/v1/catalog/title/' + encodeURIComponent(st.seedImdb) + '?optional=1&type=' + encodeURIComponent(st.mediaType)).then(det => {
+      if (!det || st.seq !== similarSeq || tab !== 'similar') return
+      if (!st.seedTitle && det.title) st.seedTitle = det.title
+      if (Array.isArray(det.genres) && det.genres.length) {
+        st.genres = det.genres.slice()
+        st.browseSpecs = similarQuerySpecs(st.mediaType, st.genres)
+      }
+      updateSimilarHeader(st)
+    }).catch(() => {})
+  }
+  loadMoreSimilarPage(st)
+}
+$('similarBack').onclick = () => {
+  if (cameFrom) history.back()
+  else location.hash = '#watch'
+}
+addEventListener('scroll', () => {
+  if (tab !== 'similar' || !similarState || similarState.loading || similarState.done || similarState.error) return
+  const sent = $('similarSentinel')
+  if (!sent) return
+  if (sent.getBoundingClientRect().top <= window.innerHeight + 480) loadMoreSimilarPage(similarState)
+}, { passive: true })
 
 function normCatalogId (item) {
   const raw = String((item && (item.imdbId || item.id)) || '').trim().toLowerCase()
@@ -3769,7 +4062,7 @@ async function openCatalogTitleSheet (item, opener) {
       acts.push(h('button', { class: 'btn quiet', onclick: () => enqueueVideo({ kind: 'external', item: d, title, sub: d.year ? String(d.year) : 'Movie', id: d.id }) }, 'Queue'))
     }
     const castLine = Array.isArray(d.cast) && d.cast.length ? d.cast.slice(0, 6).join(', ') : ''
-    const similarEl = renderSimilarSection(currentSimilar, d.type || item.type, 'h4')
+    const similarEl = renderSimilarSection(currentSimilar, d.type || item.type, 'h4', { ...d, imdbId: imdb || normCatalogId(d), title })
     body.replaceChildren(
       h('div', { class: 'cat-hero' }, bg, h('h3', { id: 'catTitleHead', tabindex: '-1' }, title), facts ? h('div', { class: 'cat-meta' }, facts) : null),
       d.description ? h('p', { class: 'cat-desc' }, d.description) : null,
@@ -7081,7 +7374,7 @@ function fileRow (label, e, withHealth, labelText, onPlayOverride) {
       e.locked ? null : castButton(e),
       e.locked ? null : downloadBtn(e, true, dlName),
       h('button', { class: 'btn quiet', onclick: () => copyText(e.magnetUrl) }, 'Copy link'),
-      h('button', { class: 'btn quiet', 'aria-expanded': String(shown), onclick: () => { shown ? infoShown.delete(e.key) : infoShown.add(e.key); renderDetail() } }, 'File info'),
+      h('button', { class: 'btn quiet', 'aria-expanded': String(shown), onclick: () => { shown ? infoShown.delete(e.key) : infoShown.add(e.key); renderDetail(true) } }, 'File info'),
       deleteBtn(e, true))),
   shown ? infoPanel(e) : null)
 }
@@ -8087,10 +8380,54 @@ function shuffled (list) {
   }
   return pool
 }
-function renderDetail () {
+let detailRenderSig = ''
+let detailPlaceKey = ''
+function computeDetailSignature () {
+  const base = [
+    tab,
+    placeArg,
+    S.loaded ? 1 : 0,
+    needsToken ? 1 : 0,
+    S.status && S.status.privateRouting ? 1 : 0,
+    (S.cast || S.chromecast) ? 1 : 0,
+    [...infoShown].sort().join(',')
+  ]
+  if (tab === 'artist') {
+    const albums = libraryTiles().filter(t => t.kind === 'album' && fold(t.artist || 'Unknown artist') === fold(placeArg || ''))
+      .sort((a, b) => a.album.localeCompare(b.album))
+    base.push(artistAll ? 1 : 0, albums.map(a => [a.key, a.album, a.items.map(i => [i.e.key, i.e.size || 0, i.e.cachedBytes || 0, i.e.local ? 1 : 0, i.e.locked ? 1 : 0])]))
+    return JSON.stringify(base)
+  }
+  const t = libraryTiles().find(x => x.key === placeArg)
+  if (!t) {
+    base.push('gone')
+    return JSON.stringify(base)
+  }
+  const itemsSig = t.items.map(i => {
+    const e = i.e
+    const w = watchStore[watchId(e)]
+    return [e.key, e.id || '', e.title || '', e.size || 0, e.cachedBytes || 0, e.local ? 1 : 0, e.locked ? 1 : 0, e.private ? 1 : 0, e.source || '', i.season || 0, i.episode || 0, w ? Math.round(w.at || 0) : 0, w ? Math.round(w.dur || 0) : 0]
+  })
+  const moreAlbums = t.kind === 'album' && t.artist
+    ? libraryTiles().filter(x => x.kind === 'album' && x.key !== t.key && fold(x.artist || '') === fold(t.artist)).map(x => x.key).sort()
+    : []
+  base.push(t.key, t.kind, t.title || '', t.album || '', t.artist || '', t.imdb || '', t.year || '', t.saved || 0, t.partial ? 1 : 0, t.releases || 0, detailSeason == null ? '' : detailSeason, blurSpoilers ? 1 : 0, itemsSig, moreAlbums)
+  return JSON.stringify(base)
+}
+function renderDetail (force = false) {
   const box = $('detailBody')
-  infoWatched.clear()
   if (detailArg !== placeArg) { detailArg = placeArg; detailSeason = null; artistAll = false }
+  const curPlace = tab + ':' + placeArg
+  const sig = computeDetailSignature()
+  if (!force && sig === detailRenderSig && detailPlaceKey === curPlace && box.childElementCount > 0) {
+    paintRows()
+    return
+  }
+  const samePlace = detailPlaceKey === curPlace && box.childElementCount > 0
+  const keepScrollY = samePlace ? window.scrollY : -1
+  detailRenderSig = sig
+  detailPlaceKey = curPlace
+  infoWatched.clear()
   if (tab === 'artist') renderArtistPage(box, placeArg)
   else {
     const t = libraryTiles().find(x => x.key === placeArg)
@@ -8099,6 +8436,9 @@ function renderDetail () {
     else renderTitlePage(box, t)
   }
   paintRows()
+  if (keepScrollY > 0 && Math.abs(window.scrollY - keepScrollY) > 2) {
+    window.scrollTo(0, keepScrollY)
+  }
 }
 
 // ---- Calm Provenance Truth Line (Wave 1 #1): zero background probes; reads local metadata and already-cached infoData only.
@@ -8273,7 +8613,7 @@ function renderArtistPage (box, name) {
       h('h3', { class: 'sec-head' }, 'Tracks'),
       h('div', { class: 'rows tracks flat' }, shown.map(p => songRow(p.t, p.i))),
       !artistAll && pairs.length > ARTIST_TRACKS
-        ? h('div', { class: 'more' }, h('button', { class: 'btn', onclick: () => { artistAll = true; renderDetail() } }, 'Show all ' + pairs.length))
+        ? h('div', { class: 'more' }, h('button', { class: 'btn', onclick: () => { artistAll = true; renderDetail(true) } }, 'Show all ' + pairs.length))
         : null)))
 }
 // One track away from its album: its name, who plays it and which album it is on. No length and no file header,
@@ -8420,24 +8760,36 @@ function renderTitlePage (box, t) {
       moreMenu('More actions', [copyBtn('Copy link', e.magnetUrl), deleteBtn(e, false)])),
     provenanceBlock(t),
     h('div', { class: 'page-body' }, titleBody(t)))
+  let simHost = null
   if ((t.kind === 'movie' || t.kind === 'show') && !(S.status && S.status.privateRouting)) {
-    const simHost = h('div', { class: 'page-similar' })
-    pageEl.append(simHost)
     const mediaType = t.kind === 'show' ? 'series' : 'movie'
     const baseTarget = { imdbId: t.imdb || '', title: t.title, type: mediaType, year: t.year || null, genres: [] }
-    ;(async () => {
-      let target = baseTarget
-      if (t.imdb) {
-        const det = await api('/v1/catalog/title/' + encodeURIComponent(t.imdb) + '?optional=1&type=' + encodeURIComponent(mediaType)).catch(() => null)
-        if (det) target = { ...baseTarget, ...det, type: mediaType }
+    const simKey = similarCacheKey(baseTarget)
+    const existingSim = box.querySelector('.page-similar')
+    if (existingSim && existingSim.dataset.simKey === simKey && existingSim.childElementCount > 0) {
+      simHost = existingSim
+    } else {
+      simHost = h('div', { class: 'page-similar', 'data-sim-key': simKey })
+      const cachedSim = similarTitlesCache.get(simKey)
+      if (cachedSim && cachedSim.length) {
+        const sec = renderSimilarSection(cachedSim, mediaType, 'h3', baseTarget)
+        if (sec) simHost.replaceChildren(sec)
+      } else {
+        ;(async () => {
+          let target = baseTarget
+          if (t.imdb) {
+            const det = await api('/v1/catalog/title/' + encodeURIComponent(t.imdb) + '?optional=1&type=' + encodeURIComponent(mediaType)).catch(() => null)
+            if (det) target = { ...baseTarget, ...det, type: mediaType }
+          }
+          const sim = await loadSimilarTitles(target).catch(() => [])
+          if (!simHost.isConnected || !sim.length) return
+          const sec = renderSimilarSection(sim, mediaType, 'h3', target)
+          if (sec) simHost.replaceChildren(sec)
+        })()
       }
-      const sim = await loadSimilarTitles(target).catch(() => [])
-      if (!simHost.isConnected || !sim.length) return
-      const sec = renderSimilarSection(sim, mediaType, 'h3')
-      if (sec) simHost.replaceChildren(sec)
-    })()
+    }
   }
-  box.replaceChildren(pageEl)
+  box.replaceChildren(...(simHost ? [pageEl, simHost] : [pageEl]))
 }
 function titleBody (t) {
   if (t.kind === 'show') {
@@ -8454,7 +8806,7 @@ function titleBody (t) {
         onclick: () => {
           blurSpoilers = !blurSpoilers
           try { localStorage.setItem(SPOILER_KEY, blurSpoilers ? '1' : '0') } catch (err) { /* ignore storage errors */ }
-          renderDetail()
+          renderDetail(true)
         }
       }, 'Blur unwatched spoilers')
       : null
@@ -8475,7 +8827,7 @@ function titleBody (t) {
         ? h('div', { class: 'seasons', role: 'group', 'aria-label': 'Season' }, seasons.map(s => h('button', {
           class: 'chip',
           'aria-pressed': String(s === detailSeason),
-          onclick: () => { detailSeason = s; renderDetail() }
+          onclick: () => { detailSeason = s; renderDetail(true) }
         }, 'Season ' + s)))
         : null,
       h('div', { class: 'sec-bar' },
@@ -8505,9 +8857,13 @@ function leaveDetail () {
 $('detailClose').onclick = leaveDetail
 // Escape leaves a page, the way Back does. Anything else that is open takes the key first.
 addEventListener('keydown', ev => {
-  if (ev.key !== 'Escape' || ev.defaultPrevented || !DETAIL_ROOM[tab] || overlay) return
+  if (ev.key !== 'Escape' || ev.defaultPrevented || overlay) return
   if ($('playerModal').classList.contains('open')) return
-  leaveDetail()
+  if (DETAIL_ROOM[tab]) leaveDetail()
+  else if (tab === 'similar') {
+    if (cameFrom) history.back()
+    else location.hash = '#watch'
+  }
 })
 
 // ---- Channels
@@ -12089,6 +12445,85 @@ function pointerSeekTime (el, ev) {
   return (Math.round(frac * 1000) / 1000) * player.duration
 }
 
+// Normalize UHD/HDR Blu-ray PGS bitmaps that master "white" at low luminance (Y ~ 140-195)
+// onto SDR reference white (#F8F8F8) while keeping black outlines at 0 and preserving hue/fades.
+function normalizeBitmapSubRgba (buf, durSec = 0) {
+  if (!buf) return
+  const data = buf instanceof Uint8Array ? buf : new Uint8Array(buf)
+  const len = data.byteLength
+  if (len < 4) return
+  const cHist = new Uint32Array(256)
+  const aHist = new Uint32Array(256)
+  let cCount = 0
+  let aCount = 0
+  for (let i = 0; i < len; i += 4) {
+    const a = data[i + 3]
+    if (a < 128) continue
+    const r = data[i]
+    const g = data[i + 1]
+    const b = data[i + 2]
+    const cmax = r > g ? (r > b ? r : b) : (g > b ? g : b)
+    if (cmax < 64) continue
+    aHist[a]++
+    aCount++
+    if (a >= 192) {
+      cHist[cmax]++
+      cCount++
+    }
+  }
+  if (cCount < 16 && aCount >= 16) {
+    cHist.fill(0)
+    cCount = 0
+    for (let i = 0; i < len; i += 4) {
+      const a = data[i + 3]
+      if (a < 128) continue
+      const r = data[i]
+      const g = data[i + 1]
+      const b = data[i + 2]
+      const cmax = r > g ? (r > b ? r : b) : (g > b ? g : b)
+      if (cmax >= 64) {
+        cHist[cmax]++
+        cCount++
+      }
+    }
+  }
+  if (cCount < 16) return
+  const pct98 = (hist, total) => {
+    const target = Math.max(1, Math.ceil(total * 0.98))
+    let acc = 0
+    for (let v = 0; v < 256; v++) {
+      acc += hist[v]
+      if (acc >= target) return v
+    }
+    return 255
+  }
+  const peak = pct98(cHist, cCount)
+  const peakAlpha = aCount >= 16 ? pct98(aHist, aCount) : 255
+  let rgbLut = null
+  if (peak >= 80 && peak < 235) {
+    const scale = Math.min(248 / peak, 1.85)
+    rgbLut = new Uint8Array(256)
+    for (let v = 0; v < 256; v++) rgbLut[v] = Math.min(255, Math.round(v * scale))
+  }
+  let alphaLut = null
+  if (!(durSec > 0 && durSec < 0.8) && peakAlpha >= 165 && peakAlpha <= 235) {
+    const aScale = Math.min(255 / peakAlpha, 1.35)
+    alphaLut = new Uint8Array(256)
+    for (let v = 0; v < 256; v++) alphaLut[v] = Math.min(255, Math.round(v * aScale))
+  }
+  if (!rgbLut && !alphaLut) return
+  for (let i = 0; i < len; i += 4) {
+    const a = data[i + 3]
+    if (a === 0) continue
+    if (rgbLut) {
+      data[i] = rgbLut[data[i]]
+      data[i + 1] = rgbLut[data[i + 1]]
+      data[i + 2] = rgbLut[data[i + 2]]
+    }
+    if (alphaLut) data[i + 3] = alphaLut[a]
+  }
+}
+
 function closePlayer (opts = {}) {
   cancelVideoAutoAdvance()
   hideSkipPrompt()
@@ -12135,6 +12570,7 @@ function closePlayer (opts = {}) {
   p.mseNewEnd = null
   p.mseInFlightItem = null
   p.subCues.length = 0
+  p.lastSubBmp = null
   p.imgData = null
   p.nextAudioFrame = 0
   p.nextAudioCtxTime = 0
@@ -12945,6 +13381,7 @@ function openPlayer (entry, at = 0) {
     p.consumedVideoSec = 0
     p.consumedAudioSec = 0
     p.subCues.length = 0
+    p.lastSubBmp = null
     p.subBackfillRetryKey = ''
     $('pSubText').textContent = ''
     subCtx.clearRect(0, 0, subCanvas.width, subCanvas.height)
@@ -13444,6 +13881,7 @@ function openPlayer (entry, at = 0) {
     } else if (m.type === 'subText') {
       p.subCues.push({ kind: 'text', start: m.start, end: m.end, text: m.text })
     } else if (m.type === 'subBitmap') {
+      normalizeBitmapSubRgba(m.buf, (m.end || 0) - (m.start || 0))
       p.subCues.push({ kind: 'bitmap', start: m.start, end: m.end, x: m.x, y: m.y, w: m.w, h: m.h, cw: m.cw, ch: m.ch, buf: m.buf })
     } else if (m.type === 'subNeedsFull') {
       if (player === p) {
@@ -13680,10 +14118,10 @@ function openPlayer (entry, at = 0) {
     } else if (p.primed && !p.useMse && p.swFrames.length > 0 && !p.paused) {
       stepCanvasFrames(now, true)
     }
+    let activeBmp = null
     if (p.subCues.length > 0) {
       p.subCues = p.subCues.filter(c => c.end >= now - 2)
       const activeTexts = []
-      let activeBmp = null
       for (const c of p.subCues) {
         if (now >= c.start && now <= c.end) {
           if (c.kind === 'text') activeTexts.push(c.text)
@@ -13692,6 +14130,11 @@ function openPlayer (entry, at = 0) {
       }
       const joined = activeTexts.join('\\n')
       if ($('pSubText').textContent !== joined) $('pSubText').textContent = joined
+    } else if ($('pSubText').textContent) {
+      $('pSubText').textContent = ''
+    }
+    if (activeBmp !== p.lastSubBmp) {
+      p.lastSubBmp = activeBmp
       if (activeBmp) {
         if (subCanvas.width !== activeBmp.cw || subCanvas.height !== activeBmp.ch) {
           subCanvas.width = activeBmp.cw
@@ -13701,7 +14144,7 @@ function openPlayer (entry, at = 0) {
         if (activeBmp.w > 0 && activeBmp.h > 0) {
           subCtx.putImageData(new ImageData(new Uint8ClampedArray(activeBmp.buf), activeBmp.w, activeBmp.h), activeBmp.x, activeBmp.y)
         }
-      } else {
+      } else if (subCanvas.width > 0 && subCanvas.height > 0) {
         subCtx.clearRect(0, 0, subCanvas.width, subCanvas.height)
       }
     }

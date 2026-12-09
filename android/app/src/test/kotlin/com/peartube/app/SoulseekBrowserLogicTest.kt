@@ -141,4 +141,62 @@ class SoulseekBrowserLogicTest {
         assertTrue(SearchScope.Lossless in SearchScope.primaryTabs)
         assertEquals("Lossless", SearchScope.Lossless.label)
     }
+
+    @Test
+    fun classifiesTransientVsPermanentSoulseekSearchErrors() {
+        assertFalse(SoulseekBrowserLogic.isRetryableSearchError("Soulseek is not configured"))
+        assertFalse(SoulseekBrowserLogic.isRetryableSearchError("Soulseek credentials are not configured"))
+        assertFalse(SoulseekBrowserLogic.isRetryableSearchError("login rejected by server (INVALIDPASS)"))
+        assertFalse(SoulseekBrowserLogic.isRetryableSearchError("Soulseek addon is unavailable on this platform"))
+
+        assertTrue(SoulseekBrowserLogic.isRetryableSearchError("client is not logged in"))
+        assertTrue(SoulseekBrowserLogic.isRetryableSearchError("disconnected: server closed connection during login"))
+        assertTrue(SoulseekBrowserLogic.isRetryableSearchError("Broken pipe"))
+        assertTrue(SoulseekBrowserLogic.isRetryableSearchError("The local peer engine is still starting."))
+        assertTrue(SoulseekBrowserLogic.isRetryableSearchError(null))
+    }
+
+    @Test
+    fun acquireJobListFromMergesJobsAndProviderJobsWithoutDuplicates() {
+        val raw = JSONObject()
+            .put(
+                "jobs",
+                JSONArray().put(
+                    JSONObject()
+                        .put("jobId", "acq-1")
+                        .put("title", "Video Job")
+                        .put("plugin", "acquire")
+                        .put("status", "downloading"),
+                ),
+            )
+            .put(
+                "providerJobs",
+                JSONArray()
+                    .put(
+                        JSONObject()
+                            .put("jobId", "slsk-1")
+                            .put("title", "System of a Down - Toxicity")
+                            .put("plugin", "soulseek")
+                            .put("peer", "metalpeer")
+                            .put("status", "queued")
+                            .put("phase", "queued")
+                            .put("fileCount", 14),
+                    )
+                    .put(
+                        JSONObject()
+                            .put("jobId", "acq-1")
+                            .put("title", "Video Job Duplicate")
+                            .put("plugin", "acquire")
+                            .put("status", "downloading"),
+                    ),
+            )
+
+        val jobs = AcquireJob.listFrom(raw)
+        assertEquals(2, jobs.size)
+        assertEquals("acq-1", jobs[0].jobId)
+        assertEquals("slsk-1", jobs[1].jobId)
+        assertEquals("soulseek", jobs[1].plugin)
+        assertEquals("metalpeer", jobs[1].peer)
+        assertEquals(14, jobs[1].tracksTotal)
+    }
 }

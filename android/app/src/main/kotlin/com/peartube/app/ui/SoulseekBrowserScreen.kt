@@ -80,10 +80,14 @@ fun SoulseekBrowserScreen(
     var inputQuery by rememberSaveable(initialQuery) {
         mutableStateOf(initialQuery.ifBlank { searchState.query })
     }
-    var qualityFilter by rememberSaveable { mutableStateOf(SoulseekQualityFilter.All) }
-    var openSlotsOnly by rememberSaveable { mutableStateOf(false) }
-    var sortOrder by rememberSaveable { mutableStateOf(SoulseekSortOrder.BestMatch) }
+    val qualityFilter by model.soulseekQualityFilter.collectAsState()
+    val openSlotsOnly by model.soulseekOpenSlotsOnly.collectAsState()
+    val sortOrder by model.soulseekSortOrder.collectAsState()
     var expandedKeys by remember { mutableStateOf(setOf<String>()) }
+
+    LaunchedEffect(Unit) {
+        model.refreshAcquireJobs()
+    }
 
     LaunchedEffect(initialQuery) {
         val clean = initialQuery.trim()
@@ -103,8 +107,13 @@ fun SoulseekBrowserScreen(
         (slskPlugin?.connected == true || soulseekSettings.isConfigured) && connectedUser.isNotBlank()
     }
 
-    val activeSoulseekJobs = remember(acquireJobs) {
-        acquireJobs.filter { it.plugin.equals("soulseek", ignoreCase = true) && it.isActive }
+    val soulseekJobs = remember(acquireJobs) {
+        acquireJobs.filter { it.plugin.equals("soulseek", ignoreCase = true) }
+    }
+    val visibleSoulseekJobs = remember(soulseekJobs) {
+        soulseekJobs.filter { it.isActive || it.isFailed }.ifEmpty {
+            soulseekJobs.filter { it.isDone }.take(2)
+        }
     }
 
     val filteredResults = remember(searchState.candidates, qualityFilter, openSlotsOnly, sortOrder) {
@@ -265,14 +274,14 @@ fun SoulseekBrowserScreen(
                     SoulseekFilterChip(
                         label = filter.label,
                         selected = qualityFilter == filter,
-                        onClick = { qualityFilter = filter },
+                        onClick = { model.soulseekQualityFilter.value = filter },
                     )
                 }
                 item(key = "slsk-open-slots") {
                     SoulseekFilterChip(
                         label = "Open slots",
                         selected = openSlotsOnly,
-                        onClick = { openSlotsOnly = !openSlotsOnly },
+                        onClick = { model.soulseekOpenSlotsOnly.value = !openSlotsOnly },
                     )
                 }
                 item(key = "slsk-sort") {
@@ -285,7 +294,7 @@ fun SoulseekBrowserScreen(
                             .clip(PillShape)
                             .background(GlassBg)
                             .border(0.75.dp, GlassBorder, PillShape)
-                            .clickable { sortOrder = nextSort }
+                            .clickable { model.soulseekSortOrder.value = nextSort }
                             .padding(horizontal = 11.dp, vertical = 7.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(5.dp),
@@ -347,9 +356,13 @@ fun SoulseekBrowserScreen(
             }
 
             // Live Soulseek transfers strip
-            if (activeSoulseekJobs.isNotEmpty()) {
+            if (visibleSoulseekJobs.isNotEmpty()) {
                 item(key = "slsk-active-jobs") {
-                    SoulseekActiveDownloadsCard(jobs = activeSoulseekJobs)
+                    SoulseekActiveDownloadsCard(
+                        jobs = visibleSoulseekJobs,
+                        onRetry = { model.retryJob(it.jobId) },
+                        onCancel = { model.cancelOrDismissJob(it.jobId) },
+                    )
                 }
             }
 
@@ -517,8 +530,8 @@ fun SoulseekBrowserScreen(
                                 QuietActionButton(
                                     text = "Reset filters",
                                     onClick = {
-                                        qualityFilter = SoulseekQualityFilter.All
-                                        openSlotsOnly = false
+                                        model.soulseekQualityFilter.value = SoulseekQualityFilter.All
+                                        model.soulseekOpenSlotsOnly.value = false
                                     },
                                 )
                             } else {
@@ -568,11 +581,14 @@ fun SoulseekBrowserScreen(
                     ) { idx, item ->
                         val cardKey = "${item.peer}|${item.folder}|$idx"
                         val isExpanded = cardKey in expandedKeys
-                        val matchingJob = remember(acquireJobs, item.peer, item.displayTitle) {
-                            acquireJobs.firstOrNull { job ->
-                                job.plugin.equals("soulseek", ignoreCase = true) &&
-                                    job.peer.equals(item.peer, ignoreCase = true) &&
-                                    job.title.contains(item.displayTitle, ignoreCase = true)
+                        val matchingJob = remember(soulseekJobs, item.peer, item.displayTitle, item.folder) {
+                            val folderTail = item.folder.replace('\\', '/').trimEnd('/').substringAfterLast('/')
+                            soulseekJobs.firstOrNull { job ->
+                                job.peer.equals(item.peer, ignoreCase = true) &&
+                                    (
+                                        job.title.contains(item.displayTitle, ignoreCase = true) ||
+                                            (folderTail.isNotBlank() && job.title.contains(folderTail, ignoreCase = true))
+                                        )
                             }
                         }
                         SoulseekBrowserAlbumCard(
@@ -623,7 +639,12 @@ private fun SoulseekFilterChip(
 }
 
 @Composable
-private fun SoulseekActiveDownloadsCard(jobs: List<AcquireJob>) {
+private fun SoulseekActiveDownloadsCard(
+    jobs: List<AcquireJob>,
+    onRetry: (AcquireJob) -> Unit,
+    onCancel: (AcquireJob) -> Unit,
+) {
+    val activeCount = jobs.count { it.isActive }
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -634,52 +655,89 @@ private fun SoulseekActiveDownloadsCard(jobs: List<AcquireJob>) {
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Text(
-            text = "Active Soulseek downloads (${jobs.size})",
+            text = if (activeCount > 0) {
+                "Soulseek downloads ($activeCount active)"
+            } else {
+                "Recent Soulseek transfers (${jobs.size})"
+            },
             color = Accent,
             fontSize = 12.sp,
             fontWeight = FontWeight.SemiBold,
         )
-        jobs.take(3).forEach { job ->
+        jobs.take(4).forEach { job ->
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Text(
-                        text = job.title.ifBlank { "Soulseek transfer" },
-                        color = Ink,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.Medium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
-                    )
-                    val stateText = buildList {
-                        job.phase?.takeIf { it.isNotBlank() }?.let { add(it) } ?: add(job.status)
-                        job.queuePlace?.takeIf { it > 0 }?.let { add("Q#$it") }
-                        if (job.tracksTotal != null && job.tracksTotal > 0) {
-                            add("${job.tracksDone ?: 0}/${job.tracksTotal}")
-                        }
-                    }.joinToString(" · ")
-                    Text(
-                        text = stateText,
-                        color = Dim,
-                        fontSize = 11.sp,
-                        maxLines = 1,
-                    )
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                        Text(
+                            text = job.title.ifBlank { "Soulseek transfer" },
+                            color = Ink,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        val detail = listOfNotNull(
+                            job.peer?.takeIf { it.isNotBlank() }?.let { "@$it" },
+                            job.statusLabel(),
+                        ).joinToString(" · ")
+                        Text(
+                            text = detail,
+                            color = if (job.isFailed) Danger else Dim,
+                            fontSize = 11.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    if (job.isFailed) {
+                        Text(
+                            text = "Retry",
+                            color = Brand,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier
+                                .clip(PillShape)
+                                .clickable { onRetry(job) }
+                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                        )
+                    } else if (job.isActive) {
+                        Text(
+                            text = "Cancel",
+                            color = Dim,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier
+                                .clip(PillShape)
+                                .clickable { onCancel(job) }
+                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                        )
+                    }
                 }
-                val frac = job.progressFraction
-                if (frac != null) {
-                    LinearProgressIndicator(
-                        progress = { frac.coerceIn(0f, 1f) },
-                        color = Accent,
-                        trackColor = Line,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(3.dp)
-                            .clip(PillShape),
-                    )
+                if (job.isActive) {
+                    val frac = job.progressFraction
+                    if (frac != null) {
+                        LinearProgressIndicator(
+                            progress = { frac.coerceIn(0f, 1f) },
+                            color = Accent,
+                            trackColor = Line,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(3.dp)
+                                .clip(PillShape),
+                        )
+                    } else {
+                        LinearProgressIndicator(
+                            color = Accent,
+                            trackColor = Line,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(3.dp)
+                                .clip(PillShape),
+                        )
+                    }
                 }
             }
         }

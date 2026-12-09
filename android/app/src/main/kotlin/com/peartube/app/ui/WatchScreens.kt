@@ -108,6 +108,7 @@ import com.peartube.app.PeekTarget
 import com.peartube.app.Screen
 import com.peartube.app.VideoQueueItem
 import com.peartube.app.VideoResumeInfo
+import com.peartube.app.WatchFilter
 import com.peartube.app.WatchProgress
 import com.peartube.app.findStartedVideos
 import com.peartube.app.formatDurationWords
@@ -141,14 +142,6 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import java.util.Calendar
 import java.util.Locale
-
-private enum class WatchFilter(val label: String) {
-    All("All"),
-    Movies("Movies"),
-    Series("TV Shows"),
-    Creators("Creators"),
-    Clips("Clips"),
-}
 
 @Composable
 fun WatchScreen(
@@ -188,14 +181,10 @@ fun WatchScreen(
         }
     }
 
-    var filter by rememberSaveable { mutableStateOf(WatchFilter.All) }
-    var savedOnly by rememberSaveable { mutableStateOf(false) }
-    var sourceKey by rememberSaveable { mutableStateOf<String?>(null) }
+    val filter by model.watchFilter.collectAsState()
+    val savedOnly by model.watchSavedOnly.collectAsState()
+    val sourceKey by model.watchSourceKey.collectAsState()
     var showFollowDialog by remember { mutableStateOf(false) }
-
-    LaunchedEffect(filter) {
-        model.clearWatchCatalogGenre()
-    }
 
     LaunchedEffect(filter, status?.apiUrl, settings.privateRouting, settings.p2pOnlyMetadata) {
         when (filter) {
@@ -321,7 +310,7 @@ fun WatchScreen(
                 val selected = filter == kind
                 Column(
                     modifier = Modifier
-                        .clickable { filter = kind }
+                        .clickable { model.setWatchFilter(kind) }
                         .padding(vertical = 4.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(5.dp),
@@ -346,7 +335,7 @@ fun WatchScreen(
                 item(key = "saved-pill") {
                     Column(
                         modifier = Modifier
-                            .clickable { savedOnly = !savedOnly }
+                            .clickable { model.watchSavedOnly.value = !savedOnly }
                             .padding(vertical = 4.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(5.dp),

@@ -97,6 +97,22 @@ enum class LibrarySubTab(val label: String) {
     Videos("Videos"),
 }
 
+enum class WatchFilter(val label: String) {
+    All("All"),
+    Movies("Movies"),
+    Series("TV Shows"),
+    Creators("Creators"),
+    Clips("Clips"),
+}
+
+enum class ListenTab(val label: String) {
+    ForYou("For You"),
+    Liked("Liked"),
+    Albums("Albums"),
+    Artists("Artists"),
+    Tracks("Tracks"),
+}
+
 enum class SearchScope(val label: String) {
     Top("All"),
     MoviesTv("Movies & TV"),
@@ -1141,6 +1157,25 @@ class AppModel(private val app: Application) {
     val pendulumOnRight = MutableStateFlow(loadPendulumOnRight())
     val autoAcquireBanner = MutableStateFlow<AutoAcquireBanner?>(null)
     val libraryTab = MutableStateFlow(LibrarySubTab.Movies)
+    val watchFilter = MutableStateFlow(WatchFilter.All)
+    val watchSavedOnly = MutableStateFlow(false)
+    val watchSourceKey = MutableStateFlow<String?>(null)
+    val listenTab = MutableStateFlow(ListenTab.ForYou)
+    val listenSavedOnly = MutableStateFlow(false)
+    val listenTrackFilter = MutableStateFlow("")
+    val listenTrackSort = MutableStateFlow(TrackSort.LibraryOrder)
+    val listenSortAsc = MutableStateFlow(true)
+    val settingsWorkspaceName = MutableStateFlow("Streaming")
+    val soulseekQualityFilter = MutableStateFlow(SoulseekQualityFilter.All)
+    val soulseekOpenSlotsOnly = MutableStateFlow(false)
+    val soulseekSortOrder = MutableStateFlow(SoulseekSortOrder.BestMatch)
+
+    fun setWatchFilter(next: WatchFilter) {
+        if (watchFilter.value != next) {
+            watchFilter.value = next
+            clearWatchCatalogGenre()
+        }
+    }
     private var lastNonSearchRoom: Room = currentRoom.value.takeUnless { it == Room.Search } ?: Room.Home
     private val navStack = MutableStateFlow<List<Screen>>(listOf(Screen.Main))
     val screen: StateFlow<Screen> = navStack
@@ -1434,6 +1469,7 @@ class AppModel(private val app: Application) {
     private var autoAcquireBannerJob: Job? = null
     private var sourceSearchJob: Job? = null
     private var soulseekSearchJob: Job? = null
+    @Volatile private var soulseekSessionWarm = false
     private var shelfJob: Job? = null
     private var discoverFeedJob: Job? = null
     private var discoverBrowseJob: Job? = null
@@ -2081,10 +2117,26 @@ class AppModel(private val app: Application) {
             error = null,
         )
         soulseekSearchJob = scope.launch {
-            val res = loopbackApi.searchSoulseek(q, limit = 60)
+            var res = loopbackApi.searchSoulseek(q, limit = 200, timeoutMs = 8_000)
+            if (!soulseekSearch.value.query.equals(q, ignoreCase = true)) return@launch
+
+            val firstErr = res.exceptionOrNull()
+            if (firstErr != null && SoulseekBrowserLogic.isRetryableSearchError(firstErr.message)) {
+                delay(700L)
+                if (!soulseekSearch.value.query.equals(q, ignoreCase = true)) return@launch
+                res = loopbackApi.searchSoulseek(q, limit = 200, timeoutMs = 8_000)
+            } else if (res.isSuccess && res.getOrNull()?.candidates.isNullOrEmpty() && !soulseekSessionWarm) {
+                // First search right after cold Soulseek login can return 0 hits while SetWaitPort /
+                // HaveNoParent finishes settling on the Soulseek server; retry once transparently.
+                delay(900L)
+                if (!soulseekSearch.value.query.equals(q, ignoreCase = true)) return@launch
+                res = loopbackApi.searchSoulseek(q, limit = 200, timeoutMs = 8_000)
+            }
+
             if (!soulseekSearch.value.query.equals(q, ignoreCase = true)) return@launch
             soulseekSearch.value = res.fold(
                 onSuccess = { parsed ->
+                    soulseekSessionWarm = true
                     SoulseekSearchState(
                         query = q,
                         candidates = parsed.candidates,
@@ -8045,10 +8097,18 @@ class AppModel(private val app: Application) {
         val existing = shelfState.value.takeIf { it.peer == clean }?.shelf
         shelfState.value = ShelfBrowserState(peer = clean, shelf = existing, busy = true, error = null)
         shelfJob = scope.launch {
-            val res = loopbackApi.browseSoulseek(clean)
+            var res = loopbackApi.browseSoulseek(clean)
+            if (shelfState.value.peer != clean) return@launch
+            val firstErr = res.exceptionOrNull()
+            if (firstErr != null && SoulseekBrowserLogic.isRetryableSearchError(firstErr.message)) {
+                delay(700L)
+                if (shelfState.value.peer != clean) return@launch
+                res = loopbackApi.browseSoulseek(clean)
+            }
             if (shelfState.value.peer != clean) return@launch
             res.fold(
                 onSuccess = { shelf ->
+                    soulseekSessionWarm = true
                     shelfState.value = ShelfBrowserState(peer = clean, shelf = shelf, busy = false, error = null)
                     recordVisitedShelf(clean, folderCount = shelf.folders.size)
                 },
@@ -13080,4 +13140,27 @@ object SoulseekBrowserLogic {
 
     fun cleanFileLabel(rawPath: String): String =
         rawPath.replace('\\', '/').trimEnd('/').substringAfterLast('/').ifBlank { rawPath }
+
+    /**
+     * Returns true when a Soulseek search/browse failure looks like a cold-login, stale-socket,
+     * or startup race that should transparently retry once before surfacing an error.
+     * Permanent configuration or credential rejections never retry.
+     */
+    fun isRetryableSearchError(message: String?): Boolean {
+        val m = message?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        if (m.isEmpty()) return true
+        val permanentMarkers = listOf(
+            "not configured",
+            "credentials are not configured",
+            "invalid credentials",
+            "login rejected",
+            "invalid password",
+            "invalidpass",
+            "unavailable",
+            "query is required",
+            "username is required",
+        )
+        if (permanentMarkers.any { it in m }) return false
+        return true
+    }
 }

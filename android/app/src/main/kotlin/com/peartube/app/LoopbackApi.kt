@@ -275,6 +275,23 @@ data class AcquireJob(
                 tracksTotal = optNonNegativeInt(json, "tracksTotal") ?: optNonNegativeInt(json, "fileCount"),
             )
         }
+
+        fun listFrom(json: JSONObject): List<AcquireJob> {
+            val out = ArrayList<AcquireJob>()
+            val seen = HashSet<String>()
+            fun collect(arr: JSONArray?) {
+                if (arr == null) return
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val job = from(obj)
+                    val key = job.jobId.ifBlank { "${job.plugin}:${job.peer.orEmpty()}:${job.title}:$i" }
+                    if (seen.add(key)) out.add(job)
+                }
+            }
+            collect(json.optJSONArray("jobs"))
+            collect(json.optJSONArray("providerJobs"))
+            return out
+        }
     }
 }
 
@@ -1861,10 +1878,7 @@ class LoopbackApi(private val baseUrlProvider: () -> String?) {
         method = "GET",
         path = "/v1/jobs",
         readTimeoutMs = 10_000,
-    ).mapCatching { json ->
-        val arr = json.optJSONArray("jobs") ?: return@mapCatching emptyList()
-        (0 until arr.length()).mapNotNull { arr.optJSONObject(it)?.let(AcquireJob::from) }
-    }
+    ).mapCatching { json -> AcquireJob.listFrom(json) }
 
     suspend fun cancelJob(jobId: String): Result<Unit> {
         val encoded = URLEncoder.encode(jobId, "UTF-8")
@@ -1916,7 +1930,7 @@ class LoopbackApi(private val baseUrlProvider: () -> String?) {
 
     suspend fun searchSoulseek(
         query: String,
-        limit: Int = 60,
+        limit: Int = 200,
         timeoutMs: Int? = null,
     ): Result<SoulseekSearchResponse> {
         val payload = JSONObject()
@@ -1941,12 +1955,15 @@ class LoopbackApi(private val baseUrlProvider: () -> String?) {
         year: String? = null,
         files: List<String> = emptyList(),
     ): Result<AcquireJob> {
+        val title = listOf(artist.trim(), album.trim()).filter { it.isNotBlank() }.joinToString(" - ")
+            .ifBlank { album.trim() }
         val payload = JSONObject()
             .put("username", peer)
             .put("peer", peer)
             .put("folder", folder)
             .put("artist", artist)
             .put("album", album)
+            .put("title", title)
             .apply {
                 if (!year.isNullOrBlank()) put("year", year)
                 if (files.isNotEmpty()) put("files", JSONArray(files))

@@ -5630,7 +5630,7 @@ fun SearchScreen(
                                 }
                                 else -> {
                                     itemsIndexed(
-                                        soulseekSearch.candidates.take(25),
+                                        soulseekSearch.candidates,
                                         key = { idx, item -> "lossless-slsk-${item.peer}-${item.folder}-$idx" },
                                     ) { idx, item ->
                                         val key = "${item.peer}|${item.folder}|$idx"

@@ -12102,8 +12102,9 @@ function setMiniPlayer (mini) {
 function createAudioContext (AudioCtx, rate) {
   if (!AudioCtx) return null
   if (rate > 0) {
-    try { return new AudioCtx({ sampleRate: rate }) } catch {}
+    try { return new AudioCtx({ sampleRate: rate, latencyHint: 'playback' }) } catch {}
   }
+  try { return new AudioCtx({ latencyHint: 'playback' }) } catch {}
   try { return new AudioCtx() } catch { return null }
 }
 

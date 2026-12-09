@@ -138,3 +138,21 @@ test('PGS bitmap pipeline pre-decodes ImageBitmap, uses dirty-rect drawImage, au
     'backfill_subtitles_from_cache uses cached MKV cluster fallback + SyntheticOverlay for huge-Cues MKVs so enabling PGS never forces a mid-playback seek'
   )
 })
+
+test('createAudioContext requests latencyHint playback to avoid 2.67ms interactive CoreAudio hardware underruns', () => {
+  const fnSrc = extractFn(UI_SRC, 'createAudioContext')
+  const createAudioContext = vm.runInNewContext(`(${fnSrc})`, {})
+  const seenOpts = []
+  class MockAudioContext {
+    constructor(opts) {
+      seenOpts.push(opts)
+      this.sampleRate = opts?.sampleRate || 48000
+      this.state = 'running'
+    }
+  }
+  const ctx = createAudioContext(MockAudioContext, 48000)
+  assert.ok(ctx)
+  assert.equal(seenOpts.length, 1)
+  assert.equal(seenOpts[0]?.sampleRate, 48000)
+  assert.equal(seenOpts[0]?.latencyHint, 'playback')
+})

@@ -411,6 +411,7 @@ fun mapLoopbackRouteToHrpc(
         "GET" to "/v1/discover/feed" -> return "discover.feed" to parseQueryParams(queryStr)
         "POST" to "/v1/discover/browse" -> return "discover.browse" to payload
         "POST" to "/v1/discover/watch" -> return "discover.watch" to payload
+        "POST" to "/v1/discover/audio" -> return "discover.audio" to payload
         "POST" to "/v1/discover/channel" -> return "discover.channel" to payload
         "GET" to "/v1/external/config" -> return "external.config.get" to JSONObject()
         "PUT" to "/v1/external/config" -> return "external.config.put" to payload

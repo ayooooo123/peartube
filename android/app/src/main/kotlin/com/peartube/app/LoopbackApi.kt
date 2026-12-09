@@ -207,6 +207,7 @@ data class AcquireJob(
     val queuePlace: Int? = null,
     val tracksDone: Int? = null,
     val tracksTotal: Int? = null,
+    val idleMs: Long = 0L,
 ) {
     val isActive: Boolean get() = status.lowercase(Locale.ROOT) !in TERMINAL_JOB_STATUSES
     val isDone: Boolean get() = status.lowercase(Locale.ROOT) in DONE_JOB_STATUSES
@@ -273,7 +274,25 @@ data class AcquireJob(
                 queuePlace = optNonNegativeInt(json, "queuePlace"),
                 tracksDone = optNonNegativeInt(json, "tracksDone") ?: optNonNegativeInt(json, "fileIndex"),
                 tracksTotal = optNonNegativeInt(json, "tracksTotal") ?: optNonNegativeInt(json, "fileCount"),
+                idleMs = json.optLong("idleMs", 0L).coerceAtLeast(0L),
             )
+        }
+
+        fun listFrom(json: JSONObject): List<AcquireJob> {
+            val out = ArrayList<AcquireJob>()
+            val seen = HashSet<String>()
+            fun collect(arr: JSONArray?) {
+                if (arr == null) return
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val job = from(obj)
+                    val key = job.jobId.ifBlank { "${job.plugin}:${job.peer.orEmpty()}:${job.title}:$i" }
+                    if (seen.add(key)) out.add(job)
+                }
+            }
+            collect(json.optJSONArray("jobs"))
+            collect(json.optJSONArray("providerJobs"))
+            return out
         }
     }
 }
@@ -406,6 +425,25 @@ data class SoulseekAlbumCandidate(
                     queue = optNonNegativeInt(first, "queue"),
                 )
             }
+        }
+    }
+}
+
+data class SoulseekSearchResponse(
+    val candidates: List<SoulseekAlbumCandidate> = emptyList(),
+    val cap: Int = 60,
+    val truncated: Boolean = false,
+) {
+    companion object {
+        fun from(json: JSONObject): SoulseekSearchResponse {
+            val arr = json.optJSONArray("candidates")
+                ?: json.optJSONArray("items")
+                ?: json.optJSONArray("folders")
+            return SoulseekSearchResponse(
+                candidates = SoulseekAlbumCandidate.listFrom(arr),
+                cap = json.optInt("cap", 60),
+                truncated = json.optBoolean("truncated", false),
+            )
         }
     }
 }
@@ -1842,10 +1880,7 @@ class LoopbackApi(private val baseUrlProvider: () -> String?) {
         method = "GET",
         path = "/v1/jobs",
         readTimeoutMs = 10_000,
-    ).mapCatching { json ->
-        val arr = json.optJSONArray("jobs") ?: return@mapCatching emptyList()
-        (0 until arr.length()).mapNotNull { arr.optJSONObject(it)?.let(AcquireJob::from) }
-    }
+    ).mapCatching { json -> AcquireJob.listFrom(json) }
 
     suspend fun cancelJob(jobId: String): Result<Unit> {
         val encoded = URLEncoder.encode(jobId, "UTF-8")
@@ -1895,6 +1930,25 @@ class LoopbackApi(private val baseUrlProvider: () -> String?) {
         ).mapCatching { SourceSearchResult.from(it) }
     }
 
+    suspend fun searchSoulseek(
+        query: String,
+        limit: Int = 200,
+        timeoutMs: Int? = null,
+    ): Result<SoulseekSearchResponse> {
+        val payload = JSONObject()
+            .put("query", query.trim())
+            .put("limit", limit)
+        if (timeoutMs != null && timeoutMs > 0) {
+            payload.put("timeoutMs", timeoutMs)
+        }
+        return requestJson(
+            method = "POST",
+            path = "/v1/providers/soulseek/search",
+            body = payload,
+            readTimeoutMs = 45_000,
+        ).mapCatching { SoulseekSearchResponse.from(it) }
+    }
+
     suspend fun mirrorSoulseek(
         peer: String,
         folder: String,
@@ -1903,12 +1957,15 @@ class LoopbackApi(private val baseUrlProvider: () -> String?) {
         year: String? = null,
         files: List<String> = emptyList(),
     ): Result<AcquireJob> {
+        val title = listOf(artist.trim(), album.trim()).filter { it.isNotBlank() }.joinToString(" - ")
+            .ifBlank { album.trim() }
         val payload = JSONObject()
             .put("username", peer)
             .put("peer", peer)
             .put("folder", folder)
             .put("artist", artist)
             .put("album", album)
+            .put("title", title)
             .apply {
                 if (!year.isNullOrBlank()) put("year", year)
                 if (files.isNotEmpty()) put("files", JSONArray(files))
@@ -2141,18 +2198,47 @@ class LoopbackApi(private val baseUrlProvider: () -> String?) {
         source: String = "",
         quality: String = "",
         audioOnly: Boolean = false,
+        preferHomeRelay: Boolean = false,
     ): Result<DiscoverWatchResult> {
         val payload = JSONObject()
             .put("url", url.trim())
             .put("source", source.trim().lowercase(Locale.ROOT))
             .put("quality", quality.trim())
             .put("audioOnly", audioOnly)
+            .apply {
+                if (preferHomeRelay) put("preferHomeRelay", true)
+            }
         return requestJson(
             method = "POST",
             path = "/v1/discover/watch",
             body = payload,
             readTimeoutMs = 45_000,
         ).mapCatching { DiscoverWatchResult.from(it) }
+    }
+
+    suspend fun discoverAudio(
+        videoId: String = "",
+        artist: String = "",
+        title: String = "",
+        durationSec: Int = 0,
+        excludeSources: Set<String> = emptySet(),
+    ): Result<JSONObject> {
+        val payload = JSONObject()
+            .put("videoId", videoId.trim())
+            .put("artist", artist.trim())
+            .put("title", title.trim())
+            .apply {
+                if (durationSec > 0) put("durationSec", durationSec)
+                if (excludeSources.isNotEmpty()) {
+                    put("excludeSources", JSONArray(excludeSources.toList()))
+                }
+            }
+        return requestJson(
+            method = "POST",
+            path = "/v1/discover/audio",
+            body = payload,
+            readTimeoutMs = 20_000,
+        )
     }
 
     /**

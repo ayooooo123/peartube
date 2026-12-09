@@ -342,6 +342,8 @@ struct SettingsScreen: View {
                     let r = $0.string("role")
                     return r.isEmpty || r == "owner"
                 }.count
+                let hasAccountAdmin = model.identity.string("role").lowercased() == "owner"
+                    || (model.vault.configured && !model.vault.locked)
 
                 if !linkedWriters.isEmpty {
                     VStack(spacing: 0) {
@@ -352,7 +354,7 @@ struct SettingsScreen: View {
                             let customAlias = rawAlias.lowercased() == "primary" ? "" : rawAlias
                             let role = w.string("role").isEmpty ? "owner" : w.string("role")
                             let isSelf = w.flag("self") || (!localWriter.isEmpty && key == localWriter)
-                            let canRevoke = !isSelf && (role != "owner" || ownerCount > 1)
+                            let canRevoke = !isSelf && (role != "owner" || ownerCount > 1 || hasAccountAdmin)
                             HStack(spacing: 10) {
                                 Circle()
                                     .fill(isSelf ? PTColor.ok : PTColor.brandHover)

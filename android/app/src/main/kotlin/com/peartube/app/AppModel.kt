@@ -97,11 +97,28 @@ enum class LibrarySubTab(val label: String) {
     Videos("Videos"),
 }
 
+enum class WatchFilter(val label: String) {
+    All("All"),
+    Movies("Movies"),
+    Series("TV Shows"),
+    Creators("Creators"),
+    Clips("Clips"),
+}
+
+enum class ListenTab(val label: String) {
+    ForYou("For You"),
+    Liked("Liked"),
+    Albums("Albums"),
+    Artists("Artists"),
+    Tracks("Tracks"),
+}
+
 enum class SearchScope(val label: String) {
     Top("All"),
     MoviesTv("Movies & TV"),
     Videos("Videos"),
     Music("Music"),
+    Lossless("Lossless"),
     Creators("Creators"),
     Library("Library"),
     Sources("Sources"),
@@ -110,7 +127,7 @@ enum class SearchScope(val label: String) {
 
     companion object {
         /** Clean human tabs shown in the primary search strip (raw Sources & Relays live under "Explore more"). */
-        val primaryTabs: List<SearchScope> = listOf(Top, MoviesTv, Videos, Music, Creators, Library)
+        val primaryTabs: List<SearchScope> = listOf(Top, MoviesTv, Videos, Music, Lossless, Creators, Library)
     }
 }
 
@@ -854,6 +871,7 @@ sealed interface Screen {
     ) : Screen
     data class TitleDetail(val titleKey: String) : Screen
     data class ShelfDetail(val peer: String) : Screen
+    data class SoulseekBrowser(val initialQuery: String = "") : Screen
     data class ExternalVideo(
         val url: String,
         val source: String = "",
@@ -933,6 +951,14 @@ data class SourceSearchState(
 data class ShelfBrowserState(
     val peer: String = "",
     val shelf: SoulseekShelf? = null,
+    val busy: Boolean = false,
+    val error: String? = null,
+)
+
+data class SoulseekSearchState(
+    val query: String = "",
+    val candidates: List<SoulseekAlbumCandidate> = emptyList(),
+    val truncated: Boolean = false,
     val busy: Boolean = false,
     val error: String? = null,
 )
@@ -1131,6 +1157,25 @@ class AppModel(private val app: Application) {
     val pendulumOnRight = MutableStateFlow(loadPendulumOnRight())
     val autoAcquireBanner = MutableStateFlow<AutoAcquireBanner?>(null)
     val libraryTab = MutableStateFlow(LibrarySubTab.Movies)
+    val watchFilter = MutableStateFlow(WatchFilter.All)
+    val watchSavedOnly = MutableStateFlow(false)
+    val watchSourceKey = MutableStateFlow<String?>(null)
+    val listenTab = MutableStateFlow(ListenTab.ForYou)
+    val listenSavedOnly = MutableStateFlow(false)
+    val listenTrackFilter = MutableStateFlow("")
+    val listenTrackSort = MutableStateFlow(TrackSort.LibraryOrder)
+    val listenSortAsc = MutableStateFlow(true)
+    val settingsWorkspaceName = MutableStateFlow("Streaming")
+    val soulseekQualityFilter = MutableStateFlow(SoulseekQualityFilter.All)
+    val soulseekOpenSlotsOnly = MutableStateFlow(false)
+    val soulseekSortOrder = MutableStateFlow(SoulseekSortOrder.BestMatch)
+
+    fun setWatchFilter(next: WatchFilter) {
+        if (watchFilter.value != next) {
+            watchFilter.value = next
+            clearWatchCatalogGenre()
+        }
+    }
     private var lastNonSearchRoom: Room = currentRoom.value.takeUnless { it == Room.Search } ?: Room.Home
     private val navStack = MutableStateFlow<List<Screen>>(listOf(Screen.Main))
     val screen: StateFlow<Screen> = navStack
@@ -1263,6 +1308,8 @@ class AppModel(private val app: Application) {
     val plugins = MutableStateFlow<List<PluginInfo>>(emptyList())
     val selectedSources = MutableStateFlow(SearchSource.entries.toSet())
     val sourceSearch = MutableStateFlow(SourceSearchState())
+    val soulseekSearch = MutableStateFlow(SoulseekSearchState())
+    val recentSoulseekSearches = MutableStateFlow<List<String>>(emptyList())
     private val visitedShelvesFile = AtomicFile(File(dataDir, "visited-shelves.json"))
     val visitedShelves = MutableStateFlow(loadVisitedShelves())
     private val syncedAlbumArtUrls = java.util.concurrent.ConcurrentHashMap<String, String>()
@@ -1286,6 +1333,10 @@ class AppModel(private val app: Application) {
     val discoverCreatorFilter = MutableStateFlow("")
     val discoverActiveTopic = MutableStateFlow<String?>(null)
     val discoverSubmittingIds = MutableStateFlow<Set<String>>(emptySet())
+    val creatorsShelfResults = MutableStateFlow<Map<String, DiscoverBrowseResult>>(emptyMap())
+    val creatorsShelvesLoading = MutableStateFlow(false)
+    val creatorsShelvesError = MutableStateFlow<String?>(null)
+    val creatorsTopicFilter = MutableStateFlow("")
 
     // LUMEN v4.4 Discover tabs, typeahead creator finder, music discovery, cinema discovery, and full-length streaming
     val discoverTab = MutableStateFlow(DiscoverTab.All)
@@ -1417,9 +1468,13 @@ class AppModel(private val app: Application) {
     private var identifyJob: Job? = null
     private var autoAcquireBannerJob: Job? = null
     private var sourceSearchJob: Job? = null
+    private var soulseekSearchJob: Job? = null
+    @Volatile private var soulseekSessionWarm = false
     private var shelfJob: Job? = null
     private var discoverFeedJob: Job? = null
     private var discoverBrowseJob: Job? = null
+    private var creatorsShelvesJob: Job? = null
+    private var creatorsShelvesLoadedAtMs: Long = 0L
     private var creatorSuggestJob: Job? = null
     private var ytmSearchJob: Job? = null
     private var ytmSearchSeq: Long = 0L
@@ -1450,6 +1505,8 @@ class AppModel(private val app: Application) {
     private val cinemaDiscoverCache = ConcurrentHashMap<String, CinemaDiscoverData>()
     private var featuredCreatorsLoaded = false
     private var previousActiveJobIds: Set<String> = emptySet()
+    private var seenDoneJobIds: Set<String> = emptySet()
+    private var seenDoneJobIdsSeeded = false
     private var lastLoadedApiUrl: String? = null
 
     val previewPlayer: MusicPreviewPlayer = MusicPreviewPlayer(
@@ -2011,6 +2068,92 @@ class AppModel(private val app: Application) {
         navStack.value = listOf(Screen.Main)
         if (askRelays && term.trim().length >= 2) {
             searchAll(term)
+        }
+    }
+
+    /** Opens the dedicated Soulseek lossless search & peer-shelf browser screen. */
+    fun openSoulseekSearch(term: String = "") {
+        val clean = term.trim()
+        previewPlayer.stop()
+        showMusicPlayer.value = false
+        cinemaDetailItem.value = null
+        refreshSoulseekSettings()
+        refreshPlugins()
+        val stack = navStack.value
+        val nextScreen = Screen.SoulseekBrowser(initialQuery = clean)
+        navStack.value = if (stack.lastOrNull() is Screen.SoulseekBrowser) {
+            stack.dropLast(1) + nextScreen
+        } else {
+            stack + nextScreen
+        }
+        if (clean.startsWith("@") && clean.length >= 2) {
+            openShelf(clean.removePrefix("@"))
+        } else if (clean.length >= 2) {
+            searchSoulseek(clean)
+        }
+    }
+
+    /** Queries the local Rust/JS Soulseek provider directly over HRPC (`providers.search`). */
+    fun searchSoulseek(rawQuery: String, force: Boolean = false) {
+        val q = rawQuery.trim()
+        if (q.startsWith("@") && q.length >= 2) {
+            openShelf(q.removePrefix("@"))
+            return
+        }
+        if (q.length < 2) {
+            soulseekSearchJob?.cancel()
+            soulseekSearch.value = SoulseekSearchState(query = q)
+            return
+        }
+        val prev = soulseekSearch.value
+        if (!force && prev.query.equals(q, ignoreCase = true) && (prev.busy || (prev.candidates.isNotEmpty() && prev.error == null))) {
+            return
+        }
+        recentSoulseekSearches.value = (listOf(q) + recentSoulseekSearches.value.filterNot { it.equals(q, ignoreCase = true) }).take(10)
+        soulseekSearchJob?.cancel()
+        soulseekSearch.value = SoulseekSearchState(
+            query = q,
+            candidates = if (prev.query.equals(q, ignoreCase = true)) prev.candidates else emptyList(),
+            truncated = if (prev.query.equals(q, ignoreCase = true)) prev.truncated else false,
+            busy = true,
+            error = null,
+        )
+        soulseekSearchJob = scope.launch {
+            var res = loopbackApi.searchSoulseek(q, limit = 200, timeoutMs = 8_000)
+            if (!soulseekSearch.value.query.equals(q, ignoreCase = true)) return@launch
+
+            val firstErr = res.exceptionOrNull()
+            if (firstErr != null && SoulseekBrowserLogic.isRetryableSearchError(firstErr.message)) {
+                delay(700L)
+                if (!soulseekSearch.value.query.equals(q, ignoreCase = true)) return@launch
+                res = loopbackApi.searchSoulseek(q, limit = 200, timeoutMs = 8_000)
+            } else if (res.isSuccess && res.getOrNull()?.candidates.isNullOrEmpty() && !soulseekSessionWarm) {
+                // First search right after cold Soulseek login can return 0 hits while SetWaitPort /
+                // HaveNoParent finishes settling on the Soulseek server; retry once transparently.
+                delay(900L)
+                if (!soulseekSearch.value.query.equals(q, ignoreCase = true)) return@launch
+                res = loopbackApi.searchSoulseek(q, limit = 200, timeoutMs = 8_000)
+            }
+
+            if (!soulseekSearch.value.query.equals(q, ignoreCase = true)) return@launch
+            soulseekSearch.value = res.fold(
+                onSuccess = { parsed ->
+                    soulseekSessionWarm = true
+                    SoulseekSearchState(
+                        query = q,
+                        candidates = parsed.candidates,
+                        truncated = parsed.truncated,
+                        busy = false,
+                        error = null,
+                    )
+                },
+                onFailure = { err ->
+                    soulseekSearch.value.copy(
+                        busy = false,
+                        error = err.message?.takeIf { it.isNotBlank() } ?: "Soulseek search failed.",
+                    )
+                },
+            )
         }
     }
 
@@ -7572,7 +7715,17 @@ class AppModel(private val app: Application) {
         if (status.value?.apiUrl.isNullOrBlank()) return
         scope.launch {
             loopbackApi.listJobs().onSuccess { jobs ->
-                val newlyCompleted = jobs.filter { it.isDone && it.jobId in previousActiveJobIds }
+                val doneIds = jobs.filter { it.isDone }.map { it.jobId }.toSet()
+                val newlySeenDone = if (seenDoneJobIdsSeeded) {
+                    jobs.filter { it.isDone && it.jobId !in seenDoneJobIds }
+                } else {
+                    emptyList()
+                }
+                seenDoneJobIds = seenDoneJobIds + doneIds
+                seenDoneJobIdsSeeded = true
+                val newlyCompleted = jobs.filter {
+                    it.isDone && (it.jobId in previousActiveJobIds || newlySeenDone.any { done -> done.jobId == it.jobId })
+                }
                 val vanishedDone = previousActiveJobIds.filter { oldId -> jobs.none { it.jobId == oldId } }
                 val jobsById = jobs.associateBy { it.jobId }
                 val trackedSaves = streamingSaveJobs.value
@@ -7821,6 +7974,28 @@ class AppModel(private val app: Application) {
         }
     }
 
+    fun saveSoulseekTrack(candidate: SoulseekAlbumCandidate, filePath: String) {
+        val cleanFile = filePath.trim()
+        if (cleanFile.isEmpty()) return
+        val fileName = cleanFile.replace('\\', '/').substringAfterLast('/')
+        scope.launch {
+            loopbackApi.mirrorSoulseek(
+                peer = candidate.peer,
+                folder = candidate.folder,
+                artist = candidate.artist,
+                album = candidate.displayTitle,
+                year = candidate.year.takeIf { it.isNotBlank() },
+                files = listOf(cleanFile),
+            ).fold(
+                onSuccess = { job ->
+                    recordSubmittedJob(job)
+                    notice.value = "Saving $fileName…"
+                },
+                onFailure = { err -> error.value = err.message },
+            )
+        }
+    }
+
     fun saveSoulseekFolder(peer: String, folder: SoulseekShelfFolder) {
         scope.launch {
             loopbackApi.mirrorSoulseek(
@@ -7934,10 +8109,18 @@ class AppModel(private val app: Application) {
         val existing = shelfState.value.takeIf { it.peer == clean }?.shelf
         shelfState.value = ShelfBrowserState(peer = clean, shelf = existing, busy = true, error = null)
         shelfJob = scope.launch {
-            val res = loopbackApi.browseSoulseek(clean)
+            var res = loopbackApi.browseSoulseek(clean)
+            if (shelfState.value.peer != clean) return@launch
+            val firstErr = res.exceptionOrNull()
+            if (firstErr != null && SoulseekBrowserLogic.isRetryableSearchError(firstErr.message)) {
+                delay(700L)
+                if (shelfState.value.peer != clean) return@launch
+                res = loopbackApi.browseSoulseek(clean)
+            }
             if (shelfState.value.peer != clean) return@launch
             res.fold(
                 onSuccess = { shelf ->
+                    soulseekSessionWarm = true
                     shelfState.value = ShelfBrowserState(peer = clean, shelf = shelf, busy = false, error = null)
                     recordVisitedShelf(clean, folderCount = shelf.folders.size)
                 },
@@ -8215,7 +8398,7 @@ class AppModel(private val app: Application) {
     }
 
     fun loadDiscoverCreators(autoLoadFeed: Boolean = false) {
-        if (status.value?.apiUrl.isNullOrBlank()) return
+        if (effectiveLoopbackApiUrl(status.value?.apiUrl) == null) return
         scope.launch {
             loopbackApi.listDiscoverCreators().fold(
                 onSuccess = { list ->
@@ -8235,7 +8418,7 @@ class AppModel(private val app: Application) {
     }
 
     fun loadDiscoverFeed(refresh: Boolean = false) {
-        if (status.value?.apiUrl.isNullOrBlank()) return
+        if (effectiveLoopbackApiUrl(status.value?.apiUrl) == null) return
         discoverFeedJob?.cancel()
         discoverLoading.value = true
         discoverError.value = null
@@ -8258,6 +8441,138 @@ class AppModel(private val app: Application) {
                     discoverError.value = err.message ?: "Could not load Discover feed."
                 },
             )
+        }
+    }
+
+    /**
+     * Loads horizontal video shelves and live recommendations for Watch -> Creators strictly
+     * over binary HRPC (`loopbackApi.browseDiscover` -> `discover.browse`).
+     * Never fires clearnet requests while `settings.privateRouting` is enabled.
+     */
+    fun loadCreatorsShelves(force: Boolean = false) {
+        if (settings.value.privateRouting) {
+            creatorsShelvesJob?.cancel()
+            creatorsShelfResults.value = emptyMap()
+            creatorsShelvesLoading.value = false
+            creatorsShelvesError.value = null
+            creatorsShelvesLoadedAtMs = 0L
+            return
+        }
+        if (effectiveLoopbackApiUrl(status.value?.apiUrl) == null) return
+        val configuredPlatforms = CreatorsShelfLogic.resolveConfiguredPlatforms(
+            plugins = plugins.value,
+            followedCreators = discoverCreators.value,
+        )
+        val specs = CreatorsShelfLogic.buildShelfSpecs(
+            configuredPlatforms = configuredPlatforms,
+            sourceFilter = discoverSourceFilter.value,
+            topicFilter = creatorsTopicFilter.value,
+        )
+        if (specs.isEmpty()) return
+        val isFresh = System.currentTimeMillis() - creatorsShelvesLoadedAtMs < 10 * 60 * 1000L
+        val missingSpecs = if (!force && isFresh) {
+            specs.filter { it.id !in creatorsShelfResults.value }
+        } else {
+            specs
+        }
+        if (missingSpecs.isEmpty()) {
+            creatorsShelvesLoading.value = false
+            return
+        }
+        creatorsShelvesJob?.cancel()
+        if (force) {
+            creatorsShelvesLoadedAtMs = 0L
+        }
+        creatorsShelvesLoading.value = true
+        creatorsShelvesError.value = null
+        val wave1 = missingSpecs.filter { it.wave <= 1 }
+        val wave2 = missingSpecs.filter { it.wave > 1 }
+        creatorsShelvesJob = scope.launch {
+            var firstError: String? = null
+            var wave1HadItems = false
+            if (wave1.isNotEmpty()) {
+                coroutineScope {
+                    val deferred = wave1.map { spec ->
+                        async {
+                            if (settings.value.privateRouting) return@async null
+                            val result = loopbackApi.browseDiscover(
+                                query = spec.query,
+                                sources = spec.sources,
+                                limit = spec.limit,
+                            )
+                            result.fold(
+                                onSuccess = { parsed ->
+                                    if (!settings.value.privateRouting) {
+                                        creatorsShelfResults.value = creatorsShelfResults.value + (spec.id to parsed)
+                                        if (parsed.items.isNotEmpty()) wave1HadItems = true
+                                    }
+                                    null
+                                },
+                                onFailure = { err ->
+                                    err.message?.takeIf { it.isNotBlank() } ?: "Could not load ${spec.title}."
+                                },
+                            )
+                        }
+                    }
+                    for (d in deferred) {
+                        val err = d.await()
+                        if (err != null && firstError == null) firstError = err
+                    }
+                }
+            }
+            creatorsShelvesLoading.value = false
+            if (settings.value.privateRouting) return@launch
+            val hasAnyItems = wave1HadItems ||
+                creatorsShelfResults.value.values.any { it.items.isNotEmpty() }
+            if (!hasAnyItems && firstError != null) {
+                creatorsShelvesError.value = firstError
+            } else {
+                creatorsShelvesError.value = null
+                creatorsShelvesLoadedAtMs = System.currentTimeMillis()
+            }
+            if (wave2.isNotEmpty()) {
+                delay(160L)
+                if (settings.value.privateRouting) return@launch
+                coroutineScope {
+                    wave2.map { spec ->
+                        async {
+                            if (settings.value.privateRouting) return@async
+                            loopbackApi.browseDiscover(
+                                query = spec.query,
+                                sources = spec.sources,
+                                limit = spec.limit,
+                            ).onSuccess { parsed ->
+                                if (!settings.value.privateRouting) {
+                                    creatorsShelfResults.value = creatorsShelfResults.value + (spec.id to parsed)
+                                }
+                            }
+                        }
+                    }.forEach { it.await() }
+                }
+                if (!settings.value.privateRouting) {
+                    creatorsShelvesLoadedAtMs = System.currentTimeMillis()
+                }
+            }
+        }
+    }
+
+    fun setCreatorsTopicFilter(topic: String) {
+        val norm = topic.trim().lowercase(Locale.ROOT)
+        if (creatorsTopicFilter.value == norm) return
+        creatorsTopicFilter.value = norm
+        if (!settings.value.privateRouting) {
+            loadCreatorsShelves(force = false)
+        }
+    }
+
+    fun refreshWatchCreators() {
+        loadDiscoverCreators(autoLoadFeed = true)
+        if (discoverCreators.value.isNotEmpty()) {
+            loadDiscoverFeed(refresh = true)
+        }
+        if (!settings.value.privateRouting) {
+            loadCreatorsShelves(force = true)
+            loadFeaturedCreatorsIfNeeded()
         }
     }
 
@@ -11254,6 +11569,11 @@ class AppModel(private val app: Application) {
         _watchCatalogGridItems.value = emptyList()
         _watchCatalogGridBusy.value = false
         _watchCatalogGridLoadingMore.value = false
+        creatorsShelvesJob?.cancel()
+        creatorsShelfResults.value = emptyMap()
+        creatorsShelvesLoading.value = false
+        creatorsShelvesError.value = null
+        creatorsShelvesLoadedAtMs = 0L
     }
 
     private fun loadRecentWatchesFromDisk(): List<RecentWatchEntry> = runCatching {
@@ -12238,4 +12558,621 @@ internal fun applyAndConfigureMetaSourcesState(
         failClosed = failClosed,
     )
     return changed
+}
+
+data class CreatorsVideoShelf(
+    val id: String,
+    val title: String,
+    val subtitle: String = "",
+    val source: String = "",
+    val topic: String = "",
+    val items: List<DiscoverItem> = emptyList(),
+)
+
+data class CreatorsShelfQuerySpec(
+    val id: String,
+    val title: String,
+    val subtitle: String = "",
+    val query: String,
+    val sources: List<String>,
+    val sourceTag: String = "",
+    val topic: String = "",
+    val limit: Int = 10,
+    val wave: Int = 1,
+)
+
+data class CreatorsFeedBundle(
+    val recommended: List<DiscoverItem> = emptyList(),
+    val shelves: List<CreatorsVideoShelf> = emptyList(),
+    val discoveredCreators: List<DiscoverCreator> = emptyList(),
+)
+
+/**
+ * Pure shelf planning, platform scoping, recommended-feed blending, and cross-shelf
+ * deduplication for Watch -> Creators. All video content originates from HRPC
+ * `discover.feed` and `discover.browse` responses.
+ */
+object CreatorsShelfLogic {
+    val VIDEO_PLATFORMS: List<String> = listOf("youtube", "rumble", "odysee", "peertube")
+
+    val TOPIC_CHIPS: List<Pair<String, String>> = listOf(
+        "" to "For You",
+        "tech" to "Tech & Science",
+        "music" to "Music & Live",
+        "gaming" to "Gaming",
+        "news" to "News & Commentary",
+    )
+
+    private data class TopicMeta(
+        val id: String,
+        val title: String,
+        val query: String,
+    )
+
+    private val TOPICS = listOf(
+        TopicMeta("tech", "Tech & Science", "technology science engineering"),
+        TopicMeta("music", "Music & Live", "live performance concert session"),
+        TopicMeta("gaming", "Gaming", "gaming review gameplay"),
+        TopicMeta("news", "News & Commentary", "news analysis podcast"),
+    )
+
+    private val GENERIC_CREATOR_NAMES = setOf("youtube", "rumble", "odysee", "peertube", "soundcloud")
+    private val TRACKING_QUERY_PARAMS = setOf("si", "feature", "pp", "t", "list", "index", "ref", "fbclid", "gclid")
+
+    fun platformLabel(source: String): String = when (source.trim().lowercase(Locale.ROOT)) {
+        "youtube" -> "YouTube"
+        "rumble" -> "Rumble"
+        "odysee" -> "Odysee"
+        "peertube" -> "PeerTube"
+        "soundcloud" -> "SoundCloud"
+        else -> source.trim().replaceFirstChar { it.uppercase(Locale.ROOT) }.ifBlank { "Creators" }
+    }
+
+    private fun platformShelfTitle(source: String): String = when (source.trim().lowercase(Locale.ROOT)) {
+        "youtube" -> "Trending on YouTube"
+        "rumble" -> "Trending on Rumble"
+        "odysee" -> "Popular on Odysee"
+        "peertube" -> "Explore PeerTube"
+        "soundcloud" -> "Trending on SoundCloud"
+        else -> "Trending on ${platformLabel(source)}"
+    }
+
+    private fun platformDefaultQuery(source: String): String = when (source.trim().lowercase(Locale.ROOT)) {
+        "youtube" -> "documentary science technology"
+        "rumble" -> "news podcast commentary"
+        "odysee" -> "tech open source linux"
+        "peertube" -> "science documentary"
+        "soundcloud" -> "live set music"
+        else -> "featured video"
+    }
+
+    /**
+     * Resolves the ordered list of active video platforms for Watch -> Creators:
+     * - Built-in Discover platforms (`youtube`, `rumble`, `odysee`, `peertube`) always stay
+     *   available even when their relay mirror/archiving plugins are turned off on mobile.
+     * - Prioritizes platforms where the user follows creators or has an enabled plugin,
+     *   preserving canonical order within each tier.
+     */
+    fun resolveConfiguredPlatforms(
+        plugins: List<PluginInfo> = emptyList(),
+        followedCreators: List<DiscoverCreator> = emptyList(),
+        supportedPlatforms: List<String> = VIDEO_PLATFORMS,
+    ): List<String> {
+        val canonical = supportedPlatforms
+            .map { it.trim().lowercase(Locale.ROOT) }
+            .filter { it.isNotEmpty() }
+            .distinct()
+        if (canonical.isEmpty()) return emptyList()
+
+        val followedSources = followedCreators
+            .map { it.source.trim().lowercase(Locale.ROOT) }
+            .filter { it.isNotEmpty() }
+            .toSet()
+
+        val pluginByName = plugins.associateBy { it.name.trim().lowercase(Locale.ROOT) }
+        val prioritized = canonical.filter { platform ->
+            val plugin = pluginByName[platform]
+            platform in followedSources || (plugin != null && (plugin.enabled || plugin.configured))
+        }
+        val remaining = canonical.filterNot { it in prioritized }
+        return prioritized + remaining
+    }
+
+    fun buildPlatformChips(
+        configuredPlatforms: List<String>,
+        followedCreators: List<DiscoverCreator> = emptyList(),
+        feedItems: List<DiscoverItem> = emptyList(),
+    ): List<Pair<String, String>> {
+        val seen = LinkedHashSet<String>()
+        val out = ArrayList<Pair<String, String>>()
+        out.add("" to "All")
+        configuredPlatforms.forEach { raw ->
+            val key = raw.trim().lowercase(Locale.ROOT)
+            if (key.isNotEmpty() && seen.add(key)) {
+                out.add(key to platformLabel(key))
+            }
+        }
+        val extraSources = (followedCreators.map { it.source } + feedItems.map { it.source })
+            .map { it.trim().lowercase(Locale.ROOT) }
+            .filter { it.isNotEmpty() }
+        extraSources.forEach { key ->
+            if (seen.add(key)) {
+                out.add(key to platformLabel(key))
+            }
+        }
+        return out
+    }
+
+    /**
+     * Computes canonical deduplication key so identical videos (including URL variants such as
+     * `youtu.be/ID`, `youtube.com/watch?v=ID&t=42`, or tracking-parameter links) never repeat.
+     */
+    fun canonicalVideoKey(item: DiscoverItem): String {
+        val cleanUrl = item.url.trim()
+        val ytFromUrl = extractYouTubeVideoId(cleanUrl)
+        if (!ytFromUrl.isNullOrBlank()) return "yt:$ytFromUrl"
+        val cleanSource = item.source.trim().lowercase(Locale.ROOT)
+        val cleanItemId = item.itemId.trim()
+        if (cleanSource == "youtube" && cleanItemId.length == 11 && cleanItemId.all { it.isLetterOrDigit() || it == '_' || it == '-' }) {
+            return "yt:$cleanItemId"
+        }
+        if (cleanUrl.isNotEmpty()) {
+            return "url:${normalizeCanonicalUrl(cleanUrl)}"
+        }
+        if (cleanSource.isNotEmpty() && cleanItemId.isNotEmpty()) {
+            return "$cleanSource:${cleanItemId.lowercase(Locale.ROOT)}"
+        }
+        val cleanId = item.id.trim()
+        if (cleanId.isNotEmpty()) {
+            return "id:${cleanId.lowercase(Locale.ROOT)}"
+        }
+        return ""
+    }
+
+    private fun normalizeCanonicalUrl(rawUrl: String): String {
+        val noFragment = rawUrl.trim().substringBefore('#')
+        val qIdx = noFragment.indexOf('?')
+        val basePart = (if (qIdx >= 0) noFragment.substring(0, qIdx) else noFragment)
+            .lowercase(Locale.ROOT)
+            .trimEnd('/')
+        if (qIdx < 0) return basePart
+        val query = noFragment.substring(qIdx + 1)
+        val keptParams = query.split('&')
+            .filter { it.isNotBlank() }
+            .mapNotNull { pair ->
+                val key = pair.substringBefore('=').trim().lowercase(Locale.ROOT)
+                if (key.isEmpty() || key.startsWith("utm_") || key in TRACKING_QUERY_PARAMS) {
+                    null
+                } else {
+                    pair.trim()
+                }
+            }
+            .sorted()
+        return if (keptParams.isEmpty()) basePart else "$basePart?${keptParams.joinToString("&")}"
+    }
+
+    fun isPlayableCard(item: DiscoverItem, allowAudioOnly: Boolean = false): Boolean =
+        item.url.isNotBlank() && item.title.isNotBlank() && (allowAudioOnly || !item.audioOnly)
+
+    fun buildShelfSpecs(
+        configuredPlatforms: List<String>,
+        sourceFilter: String = "",
+        topicFilter: String = "",
+    ): List<CreatorsShelfQuerySpec> {
+        val cleanSource = sourceFilter.trim().lowercase(Locale.ROOT)
+        val cleanTopic = topicFilter.trim().lowercase(Locale.ROOT)
+        val effectiveConfigured = configuredPlatforms
+            .map { it.trim().lowercase(Locale.ROOT) }
+            .filter { it.isNotEmpty() }
+            .distinct()
+            .ifEmpty { VIDEO_PLATFORMS }
+        val activePlatforms = if (cleanSource.isNotEmpty()) listOf(cleanSource) else effectiveConfigured
+
+        if (cleanSource == "soundcloud") {
+            return listOf(
+                CreatorsShelfQuerySpec(
+                    id = "platform:soundcloud",
+                    title = platformShelfTitle("soundcloud"),
+                    subtitle = "Live sets & tracks",
+                    query = platformDefaultQuery("soundcloud"),
+                    sources = listOf("soundcloud"),
+                    sourceTag = "soundcloud",
+                    limit = 12,
+                    wave = 1,
+                ),
+            )
+        }
+
+        if (cleanTopic.isNotEmpty()) {
+            val meta = TOPICS.firstOrNull { it.id == cleanTopic }
+                ?: TopicMeta(cleanTopic, cleanTopic.replaceFirstChar { it.uppercase(Locale.ROOT) }, cleanTopic)
+            return if (cleanSource.isNotEmpty()) {
+                listOf(
+                    CreatorsShelfQuerySpec(
+                        id = "topic:${meta.id}:$cleanSource",
+                        title = "${meta.title} on ${platformLabel(cleanSource)}",
+                        query = meta.query,
+                        sources = listOf(cleanSource),
+                        sourceTag = cleanSource,
+                        topic = meta.id,
+                        limit = 16,
+                        wave = 1,
+                    ),
+                )
+            } else {
+                activePlatforms.map { platform ->
+                    CreatorsShelfQuerySpec(
+                        id = "topic:${meta.id}:$platform",
+                        title = "${meta.title} on ${platformLabel(platform)}",
+                        query = meta.query,
+                        sources = listOf(platform),
+                        sourceTag = platform,
+                        topic = meta.id,
+                        limit = 10,
+                        wave = 1,
+                    )
+                }
+            }
+        }
+
+        if (cleanSource.isNotEmpty()) {
+            val out = ArrayList<CreatorsShelfQuerySpec>()
+            out.add(
+                CreatorsShelfQuerySpec(
+                    id = "platform:$cleanSource",
+                    title = platformShelfTitle(cleanSource),
+                    query = platformDefaultQuery(cleanSource),
+                    sources = listOf(cleanSource),
+                    sourceTag = cleanSource,
+                    limit = 14,
+                    wave = 1,
+                ),
+            )
+            TOPICS.forEachIndexed { idx, topic ->
+                out.add(
+                    CreatorsShelfQuerySpec(
+                        id = "topic:${topic.id}:$cleanSource",
+                        title = topic.title,
+                        query = topic.query,
+                        sources = listOf(cleanSource),
+                        sourceTag = cleanSource,
+                        topic = topic.id,
+                        limit = 10,
+                        wave = if (idx == 0) 1 else 2,
+                    ),
+                )
+            }
+            return out
+        }
+
+        val out = ArrayList<CreatorsShelfQuerySpec>()
+        activePlatforms.forEach { platform ->
+            out.add(
+                CreatorsShelfQuerySpec(
+                    id = "platform:$platform",
+                    title = platformShelfTitle(platform),
+                    query = platformDefaultQuery(platform),
+                    sources = listOf(platform),
+                    sourceTag = platform,
+                    limit = 12,
+                    wave = 1,
+                ),
+            )
+        }
+        TOPICS.forEach { topic ->
+            out.add(
+                CreatorsShelfQuerySpec(
+                    id = "topic:${topic.id}",
+                    title = topic.title,
+                    query = topic.query,
+                    sources = activePlatforms,
+                    topic = topic.id,
+                    limit = 8,
+                    wave = 2,
+                ),
+            )
+        }
+        return out
+    }
+
+    /**
+     * Blends followed-creator uploads with live HRPC `discover.browse` shelves, applying
+     * platform/topic scoping, privacy mode enforcement, and strict cross-shelf deduplication.
+     */
+    fun buildFeedBundle(
+        followedFeedItems: List<DiscoverItem>,
+        followedCreators: List<DiscoverCreator>,
+        shelfSpecs: List<CreatorsShelfQuerySpec>,
+        shelfResults: Map<String, DiscoverBrowseResult>,
+        sourceFilter: String = "",
+        topicFilter: String = "",
+        privateRouting: Boolean = false,
+        recommendedLimit: Int = 6,
+        shelfItemLimit: Int = 12,
+    ): CreatorsFeedBundle {
+        val cleanSource = sourceFilter.trim().lowercase(Locale.ROOT)
+        val cleanTopic = topicFilter.trim().lowercase(Locale.ROOT)
+        val allowAudioOnly = cleanSource == "soundcloud"
+
+        fun matchesFilter(item: DiscoverItem): Boolean {
+            if (!isPlayableCard(item, allowAudioOnly = allowAudioOnly)) return false
+            if (cleanSource.isNotEmpty() && !item.source.equals(cleanSource, ignoreCase = true)) return false
+            return true
+        }
+
+        val followedDedup = LinkedHashMap<String, DiscoverItem>()
+        followedFeedItems
+            .filter(::matchesFilter)
+            .sortedByDescending { it.publishedAt }
+            .forEach { item ->
+                val key = canonicalVideoKey(item)
+                if (key.isNotEmpty() && key !in followedDedup) {
+                    followedDedup[key] = item
+                }
+            }
+        val followedOrdered = followedDedup.values.toList()
+
+        if (privateRouting) {
+            val rec = followedOrdered.take(recommendedLimit.coerceAtLeast(0))
+            val rest = followedOrdered.drop(rec.size).take(shelfItemLimit.coerceAtLeast(0))
+            val localShelves = if (rest.isNotEmpty()) {
+                listOf(
+                    CreatorsVideoShelf(
+                        id = "followed:latest",
+                        title = "Latest from Your Channels",
+                        source = cleanSource,
+                        items = rest,
+                    ),
+                )
+            } else {
+                emptyList()
+            }
+            return CreatorsFeedBundle(
+                recommended = rec,
+                shelves = localShelves,
+                discoveredCreators = emptyList(),
+            )
+        }
+
+        val seenKeys = LinkedHashSet<String>()
+        val recommended = ArrayList<DiscoverItem>(recommendedLimit.coerceAtLeast(0))
+
+        // Seed Recommended with freshest followed-creator videos (only on unfiltered topic view).
+        val followedForShelf = if (cleanTopic.isEmpty() && followedOrdered.isNotEmpty()) {
+            val seedCount = when {
+                followedOrdered.size >= 5 -> minOf(2, recommendedLimit)
+                else -> minOf(followedOrdered.size, recommendedLimit)
+            }
+            followedOrdered.take(seedCount).forEach { item ->
+                val key = canonicalVideoKey(item)
+                if (key.isNotEmpty() && seenKeys.add(key)) {
+                    recommended.add(item)
+                }
+            }
+            followedOrdered.drop(seedCount)
+        } else {
+            emptyList()
+        }
+
+        // Fill remaining Recommended slots round-robin across Wave 1 shelf sources for platform diversity.
+        val primarySpecs = shelfSpecs.filter { it.wave <= 1 }.ifEmpty { shelfSpecs }
+        val queues = primarySpecs.map { spec ->
+            ArrayDeque(
+                shelfResults[spec.id]?.items.orEmpty().filter(::matchesFilter),
+            )
+        }.toMutableList()
+        while (recommended.size < recommendedLimit) {
+            var progressed = false
+            for (q in queues) {
+                if (recommended.size >= recommendedLimit) break
+                while (q.isNotEmpty()) {
+                    val candidate = q.removeFirst()
+                    val key = canonicalVideoKey(candidate)
+                    if (key.isNotEmpty() && seenKeys.add(key)) {
+                        recommended.add(candidate)
+                        progressed = true
+                        break
+                    }
+                }
+            }
+            if (!progressed) break
+        }
+
+        val shelves = ArrayList<CreatorsVideoShelf>()
+        if (followedForShelf.isNotEmpty()) {
+            val latestItems = ArrayList<DiscoverItem>()
+            for (item in followedForShelf) {
+                val key = canonicalVideoKey(item)
+                if (key.isNotEmpty() && seenKeys.add(key)) {
+                    latestItems.add(item)
+                    if (latestItems.size >= shelfItemLimit) break
+                }
+            }
+            if (latestItems.isNotEmpty()) {
+                shelves.add(
+                    CreatorsVideoShelf(
+                        id = "followed:latest",
+                        title = "Latest from Your Channels",
+                        source = cleanSource,
+                        items = latestItems,
+                    ),
+                )
+            }
+        }
+
+        for (spec in shelfSpecs) {
+            val rawItems = shelfResults[spec.id]?.items.orEmpty()
+            if (rawItems.isEmpty()) continue
+            val unique = ArrayList<DiscoverItem>()
+            for (item in rawItems) {
+                if (!matchesFilter(item)) continue
+                val key = canonicalVideoKey(item)
+                if (key.isNotEmpty() && seenKeys.add(key)) {
+                    unique.add(item)
+                    if (unique.size >= shelfItemLimit) break
+                }
+            }
+            if (unique.isNotEmpty()) {
+                shelves.add(
+                    CreatorsVideoShelf(
+                        id = spec.id,
+                        title = spec.title,
+                        subtitle = spec.subtitle,
+                        source = spec.sourceTag,
+                        topic = spec.topic,
+                        items = unique,
+                    ),
+                )
+            }
+        }
+
+        val followedIds = followedCreators.map { it.id }.filter { it.isNotBlank() }.toSet()
+        val followedUrls = followedCreators.map { normalizeDiscoverUrlKey(it.url) }.filter { it.isNotBlank() }.toSet()
+        val followedNames = followedCreators
+            .map { "${it.source.trim().lowercase(Locale.ROOT)}:${it.displayName.trim().lowercase(Locale.ROOT)}" }
+            .toSet()
+
+        val creatorSeen = LinkedHashSet<String>()
+        val discoveredCreators = ArrayList<DiscoverCreator>()
+        for (spec in shelfSpecs) {
+            val res = shelfResults[spec.id] ?: continue
+            for (creator in res.creators) {
+                val src = creator.source.trim().lowercase(Locale.ROOT)
+                if (cleanSource.isNotEmpty() && src != cleanSource) continue
+                val disp = creator.displayName.trim()
+                if (disp.isEmpty() || disp.lowercase(Locale.ROOT) in GENERIC_CREATOR_NAMES) continue
+                if (creator.url.isBlank() && creator.id.isBlank()) continue
+                val urlKey = normalizeDiscoverUrlKey(creator.url)
+                val nameKey = "$src:${disp.lowercase(Locale.ROOT)}"
+                val dedupKey = if (urlKey.isNotEmpty()) "$src:$urlKey" else nameKey
+                if (!creatorSeen.add(dedupKey)) continue
+                val isFollowed = (creator.id.isNotBlank() && creator.id in followedIds) ||
+                    (urlKey.isNotEmpty() && urlKey in followedUrls) ||
+                    nameKey in followedNames
+                discoveredCreators.add(creator.copy(source = src, followed = isFollowed))
+            }
+        }
+        val orderedCreators = (discoveredCreators.filterNot { it.followed } + discoveredCreators.filter { it.followed })
+            .take(16)
+
+        return CreatorsFeedBundle(
+            recommended = recommended,
+            shelves = shelves,
+            discoveredCreators = orderedCreators,
+        )
+    }
+}
+
+enum class SoulseekQualityFilter(val label: String) {
+    All("All"),
+    Lossless("Lossless"),
+    HiRes("Hi-Res 24-bit"),
+    Mp3("MP3"),
+}
+
+enum class SoulseekSortOrder(val label: String) {
+    BestMatch("Best match"),
+    HighestQuality("Quality"),
+    MostTracks("Most files"),
+    ShortestQueue("Shortest queue"),
+}
+
+object SoulseekBrowserLogic {
+    private val LOSSLESS_EXTS = setOf("flac", "alac", "wav", "aif", "aiff", "ape", "wv", "dsf", "dff")
+
+    fun isLossless(candidate: SoulseekAlbumCandidate): Boolean {
+        val q = candidate.quality.lowercase(Locale.ROOT)
+        if (q.contains("flac") || q.contains("alac") || q.contains("wav") || q.contains("aiff") || q.contains("ape") || q.contains("wv") || q.contains("dsd") || q.contains("lossless")) {
+            return true
+        }
+        return candidate.files.any { path ->
+            path.substringAfterLast('.', "").lowercase(Locale.ROOT) in LOSSLESS_EXTS
+        }
+    }
+
+    fun isHiRes(candidate: SoulseekAlbumCandidate): Boolean {
+        val q = candidate.quality.lowercase(Locale.ROOT)
+        return q.contains("24-bit") || q.contains("24bit") || q.contains("24/") ||
+            q.contains("96khz") || q.contains("192khz") || q.contains("88.2khz") || q.contains("dsd")
+    }
+
+    fun isMp3(candidate: SoulseekAlbumCandidate): Boolean {
+        if (isLossless(candidate)) return false
+        val q = candidate.quality.lowercase(Locale.ROOT)
+        if (q.contains("mp3") || q.contains("320")) return true
+        return candidate.files.any { it.substringAfterLast('.', "").equals("mp3", ignoreCase = true) }
+    }
+
+    fun qualityScore(candidate: SoulseekAlbumCandidate): Int {
+        var score = when {
+            isHiRes(candidate) -> 400
+            isLossless(candidate) -> 300
+            candidate.quality.contains("320", ignoreCase = true) -> 200
+            isMp3(candidate) -> 150
+            else -> 100
+        }
+        if (candidate.slotsOpen == true) score += 20
+        if ((candidate.queue ?: Int.MAX_VALUE) == 0) score += 10
+        return score
+    }
+
+    fun filterAndSort(
+        items: List<SoulseekAlbumCandidate>,
+        qualityFilter: SoulseekQualityFilter = SoulseekQualityFilter.All,
+        openSlotsOnly: Boolean = false,
+        sortOrder: SoulseekSortOrder = SoulseekSortOrder.BestMatch,
+    ): List<SoulseekAlbumCandidate> {
+        val filtered = items.filter { item ->
+            if (openSlotsOnly && item.slotsOpen != true) return@filter false
+            when (qualityFilter) {
+                SoulseekQualityFilter.All -> true
+                SoulseekQualityFilter.Lossless -> isLossless(item)
+                SoulseekQualityFilter.HiRes -> isHiRes(item)
+                SoulseekQualityFilter.Mp3 -> isMp3(item)
+            }
+        }
+        return when (sortOrder) {
+            SoulseekSortOrder.BestMatch -> filtered
+            SoulseekSortOrder.HighestQuality -> filtered.sortedWith(
+                compareByDescending<SoulseekAlbumCandidate> { qualityScore(it) }
+                    .thenBy { it.queue ?: Int.MAX_VALUE }
+                    .thenByDescending { it.fileCount },
+            )
+            SoulseekSortOrder.MostTracks -> filtered.sortedWith(
+                compareByDescending<SoulseekAlbumCandidate> { it.fileCount }
+                    .thenByDescending { qualityScore(it) },
+            )
+            SoulseekSortOrder.ShortestQueue -> filtered.sortedWith(
+                compareByDescending<SoulseekAlbumCandidate> { it.slotsOpen == true }
+                    .thenBy { it.queue ?: Int.MAX_VALUE }
+                    .thenByDescending { qualityScore(it) },
+            )
+        }
+    }
+
+    fun cleanFileLabel(rawPath: String): String =
+        rawPath.replace('\\', '/').trimEnd('/').substringAfterLast('/').ifBlank { rawPath }
+
+    /**
+     * Returns true when a Soulseek search/browse failure looks like a cold-login, stale-socket,
+     * or startup race that should transparently retry once before surfacing an error.
+     * Permanent configuration or credential rejections never retry.
+     */
+    fun isRetryableSearchError(message: String?): Boolean {
+        val m = message?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        if (m.isEmpty()) return true
+        val permanentMarkers = listOf(
+            "not configured",
+            "credentials are not configured",
+            "invalid credentials",
+            "login rejected",
+            "invalid password",
+            "invalidpass",
+            "unavailable",
+            "query is required",
+            "username is required",
+        )
+        if (permanentMarkers.any { it in m }) return false
+        return true
+    }
 }

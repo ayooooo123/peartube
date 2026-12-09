@@ -106,7 +106,8 @@ export function createChannelWriters(
     const selfHex = b4a.toString(channel.local.key, 'hex')
     if (wHex === selfHex) throw new Error('Cannot remove this device from itself')
     const writers = await listWriters()
-    if (!writers.some((w) => w.role === 'owner' && w.key !== wHex)) {
+    const selfHasAuthority = (await localRole()) === 'owner'
+    if (!selfHasAuthority && !writers.some((w) => w.role === 'owner' && w.key !== wHex)) {
       throw new Error('Cannot remove the last remaining owner device')
     }
     const purge = Boolean(purgeEntries)

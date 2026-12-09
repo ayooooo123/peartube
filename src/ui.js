@@ -9099,11 +9099,12 @@ function renderChannels () {
   if (canEdit) {
     const writers = (ident && ident.writers) || []
     const ownerCount = writers.filter(w => !w.role || w.role === 'owner').length
+    const hasAccountAdmin = Boolean(ident && ident.role === 'owner') || Boolean(S.vault && S.vault.configured && !S.vault.locked)
     $('devices').replaceChildren(...(writers.length ? writers.map(w => {
       const customAlias = w.alias && w.alias.toLowerCase() !== 'primary' ? w.alias : ''
       const label = (customAlias || short(w.key)) + (w.self ? ' (this relay)' : '')
       const isOwner = !w.role || w.role === 'owner'
-      const canRemove = !w.self && (!isOwner || ownerCount > 1)
+      const canRemove = !w.self && (!isOwner || ownerCount > 1 || hasAccountAdmin)
       return h('div', { class: 'item' },
         h('div', { class: 'info' },
           h('div', { class: 'name' }, label),

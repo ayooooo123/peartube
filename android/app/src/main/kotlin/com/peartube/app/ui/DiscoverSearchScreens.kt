@@ -136,6 +136,7 @@ import com.peartube.app.YouTubeCandidate
 import com.peartube.app.canonicalSongId
 import com.peartube.app.findIn
 import com.peartube.app.fold
+import com.peartube.app.isMatchingExternalTrack
 import com.peartube.app.imdbBackdropUrl
 import com.peartube.app.imdbPosterUrl
 import com.peartube.app.resolveCinemaHeroImageCandidates
@@ -725,7 +726,7 @@ fun DiscoverScreen(
                                     text = "Find Lossless",
                                     icon = SearchIcon,
                                     shape = PillShape,
-                                    onClick = { model.openSearchFor(artist.name, askRelays = true) },
+                                    onClick = { model.openSoulseekSearch(artist.name) },
                                 )
                                 TextButton(
                                     onClick = { model.clearSuggestedArtist() },
@@ -3764,6 +3765,7 @@ fun SearchScreen(
     val recentSearches by model.recentSearches.collectAsState()
     val global by model.global.collectAsState()
     val sourceSearch by model.sourceSearch.collectAsState()
+    val soulseekSearch by model.soulseekSearch.collectAsState()
     val selectedSources by model.selectedSources.collectAsState()
     val soulseekSettings by model.soulseekSettings.collectAsState()
     val plugins by model.plugins.collectAsState()
@@ -3869,6 +3871,13 @@ fun SearchScreen(
         effectiveQuery
     } else {
         trimmed
+    }
+
+    LaunchedEffect(activeQuery, searchScope) {
+        if (searchScope == SearchScope.Lossless && !isLink && activeQuery.length >= 2 && !soulseekSearch.query.equals(activeQuery, ignoreCase = true)) {
+            delay(350)
+            model.searchSoulseek(activeQuery)
+        }
     }
 
     val followedCreatorIds = remember(creators) { creators.map { it.id }.toSet() }
@@ -4061,6 +4070,9 @@ fun SearchScreen(
 
     val soulseekPlugin = remember(plugins) { plugins.firstOrNull { it.name.equals("soulseek", ignoreCase = true) } }
     val soulseekConfigured = soulseekSettings.isConfigured || (soulseekPlugin?.configured == true)
+    val askedSoulseek = activeQuery.length >= 2 && soulseekSearch.query.equals(activeQuery, ignoreCase = true)
+    val soulseekCount = if (askedSoulseek) soulseekSearch.candidates.size else 0
+    val soulseekSearchBusy = askedSoulseek && soulseekSearch.busy
 
     val submit = {
         if (isLink) {
@@ -4068,7 +4080,11 @@ fun SearchScreen(
             model.query.value = ""
             model.searchScope.value = SearchScope.Top
         } else if (activeQuery.length >= 2) {
-            model.searchAll(activeQuery)
+            if (searchScope == SearchScope.Lossless) {
+                model.searchSoulseek(activeQuery, force = true)
+            } else {
+                model.searchAll(activeQuery)
+            }
         }
         focusManager.clearFocus()
     }
@@ -4101,7 +4117,9 @@ fun SearchScreen(
     val openScope: (SearchScope) -> Unit = { target ->
         model.searchScope.value = target
         focusManager.clearFocus()
-        if (target == SearchScope.Sources && activeQuery.length >= 2 && sourceSearch.query != activeQuery) {
+        if (target == SearchScope.Lossless && activeQuery.length >= 2 && !soulseekSearch.query.equals(activeQuery, ignoreCase = true)) {
+            model.searchSoulseek(activeQuery)
+        } else if (target == SearchScope.Sources && activeQuery.length >= 2 && sourceSearch.query != activeQuery) {
             model.searchSources(activeQuery)
         } else if (target == SearchScope.Relays && activeQuery.length >= 2) {
             if (global.query != activeQuery) model.searchGlobal(activeQuery)
@@ -4429,6 +4447,14 @@ fun SearchScreen(
                                 },
                             )
                             SearchQuickJumpChip(
+                                label = "Soulseek · Lossless",
+                                icon = SearchIcon,
+                                onClick = {
+                                    focusManager.clearFocus()
+                                    model.openSoulseekSearch("")
+                                },
+                            )
+                            SearchQuickJumpChip(
                                 label = "Paste link or scan QR",
                                 icon = QrCodeScannerIcon,
                                 onClick = {
@@ -4485,6 +4511,7 @@ fun SearchScreen(
                             SearchScope.MoviesTv -> if (rankedCatalogItems.isNotEmpty()) "${scope.label} · ${rankedCatalogItems.size}" else scope.label
                             SearchScope.Videos -> if (searchExternalVideos.isNotEmpty()) "${scope.label} · ${searchExternalVideos.size}" else scope.label
                             SearchScope.Music -> if (musicCount > 0) "${scope.label} · $musicCount" else scope.label
+                            SearchScope.Lossless -> if (soulseekCount > 0) "${scope.label} · $soulseekCount" else scope.label
                             SearchScope.Library -> if (libraryCount > 0) "${scope.label} · $libraryCount" else scope.label
                             SearchScope.Creators -> if (creatorCount > 0) "${scope.label} · $creatorCount" else scope.label
                             SearchScope.Sources -> if (sourcesCount > 0) "${scope.label} · $sourcesCount" else scope.label
@@ -4494,6 +4521,7 @@ fun SearchScreen(
                             SearchScope.MoviesTv -> catalogBusy && rankedCatalogItems.isEmpty()
                             SearchScope.Videos -> searchExternalVideosBusy && searchExternalVideos.isEmpty()
                             SearchScope.Music -> musicBusy && musicCount == 0
+                            SearchScope.Lossless -> soulseekSearchBusy && soulseekCount == 0
                             SearchScope.Creators -> (creatorSuggestBusy || searchExternalVideosBusy) && creatorCount == 0
                             SearchScope.Sources -> sourcesBusy
                             SearchScope.Relays -> relaysBusy
@@ -4787,10 +4815,7 @@ fun SearchScreen(
                                                         previewSongs.forEachIndexed { idx, song ->
                                                             val inLib = "${fold(song.artist)}|${fold(song.title)}" in ownedTrackSignatures
                                                             val songId = canonicalSongId(song.title, song.artist, externalVideoId = song.videoId)
-                                                            val isActive = musicState.currentTrack?.let {
-                                                                it.externalVideoId == song.videoId ||
-                                                                    (fold(it.title) == fold(song.title) && fold(it.artist) == fold(song.artist))
-                                                            } == true
+                                                            val isActive = isMatchingExternalTrack(musicState.currentTrack, song)
                                                             YtmSongListRow(
                                                                 song = song,
                                                                 indexLabel = null,
@@ -5160,6 +5185,10 @@ fun SearchScreen(
                                             )
                                         }
                                         SearchCompactActionPill(
+                                            label = "Soulseek",
+                                            onClick = { model.openSoulseekSearch(activeQuery) },
+                                        )
+                                        SearchCompactActionPill(
                                             label = "Sources",
                                             onClick = { openScope(SearchScope.Sources) },
                                         )
@@ -5410,10 +5439,7 @@ fun SearchScreen(
                                     itemsIndexed(musicResult.songs, key = { idx, s -> "ms-song-$idx-${s.videoId}" }) { idx, song ->
                                         val inLib = "${fold(song.artist)}|${fold(song.title)}" in ownedTrackSignatures
                                         val songId = canonicalSongId(song.title, song.artist, externalVideoId = song.videoId)
-                                        val isActive = musicState.currentTrack?.let {
-                                            it.externalVideoId == song.videoId ||
-                                                (fold(it.title) == fold(song.title) && fold(it.artist) == fold(song.artist))
-                                        } == true
+                                        val isActive = isMatchingExternalTrack(musicState.currentTrack, song)
                                         YtmSongListRow(
                                             song = song,
                                             indexLabel = null,
@@ -5461,6 +5487,165 @@ fun SearchScreen(
                                                 model.openExternalAlbum(alb.browseId, alb.title, alb.artist, alb.artUrl)
                                             },
                                         )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    SearchScope.Lossless -> {
+                        var expandedLosslessKeys by remember(activeQuery) { mutableStateOf(setOf<String>()) }
+                        LazyColumn(
+                            modifier = Modifier.weight(1f).fillMaxWidth(),
+                            contentPadding = PaddingValues(top = 6.dp, bottom = bottomPadding),
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            item(key = "lossless-browser-cta") {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 20.dp)
+                                        .clip(CardShape)
+                                        .background(CardElevated)
+                                        .border(0.75.dp, Brand.copy(alpha = 0.45f), CardShape)
+                                        .clickable { model.openSoulseekSearch(activeQuery) }
+                                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                        Text(
+                                            text = "Soulseek · Lossless Browser",
+                                            color = Ink,
+                                            fontSize = 14.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                        )
+                                        Text(
+                                            text = "Filter FLAC / 24-bit, inspect track files, and browse peer shelves",
+                                            color = Dim,
+                                            fontSize = 12.sp,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                    SearchCompactActionPill(
+                                        label = "Open",
+                                        onClick = { model.openSoulseekSearch(activeQuery) },
+                                    )
+                                }
+                            }
+
+                            if (!soulseekConfigured) {
+                                item(key = "lossless-signin-hint") {
+                                    Row(
+                                        Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 20.dp)
+                                            .clip(CardShape)
+                                            .background(CardBg)
+                                            .border(0.75.dp, GlassBorder, CardShape)
+                                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Text(
+                                            "Sign in to Soulseek in Settings to search peer shelves.",
+                                            color = Dim,
+                                            fontSize = 12.sp,
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                        TextButton(onClick = { model.pushScreen(Screen.Settings) }) {
+                                            Text("Settings", color = Brand, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                        }
+                                    }
+                                }
+                            }
+
+                            when {
+                                activeQuery.length < 2 -> item(key = "lossless-short") {
+                                    Text(
+                                        text = "Type at least two characters to search Soulseek for lossless albums.",
+                                        color = Dim,
+                                        fontSize = 13.sp,
+                                        modifier = Modifier.padding(horizontal = 20.dp),
+                                    )
+                                }
+                                !askedSoulseek -> item(key = "lossless-prompt") {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 20.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    ) {
+                                        Text(
+                                            text = "Search Soulseek peers for \"$activeQuery\"",
+                                            color = Dim,
+                                            fontSize = 13.sp,
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                        SearchCompactActionPill(
+                                            label = "Search",
+                                            onClick = { model.searchSoulseek(activeQuery, force = true) },
+                                        )
+                                    }
+                                }
+                                soulseekSearch.busy && soulseekSearch.candidates.isEmpty() -> item(key = "lossless-loading") {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 12.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    ) {
+                                        CircularProgressIndicator(
+                                            color = Brand,
+                                            strokeWidth = 2.dp,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                        Text("Searching Soulseek peers…", color = Dim, fontSize = 13.sp)
+                                    }
+                                }
+                                soulseekSearch.error != null && soulseekSearch.candidates.isEmpty() -> item(key = "lossless-err") {
+                                    Column(
+                                        modifier = Modifier.padding(horizontal = 20.dp),
+                                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        Text(soulseekSearch.error ?: "Soulseek search failed.", color = Danger, fontSize = 13.sp)
+                                        SearchCompactActionPill(
+                                            label = "Retry",
+                                            onClick = { model.searchSoulseek(activeQuery, force = true) },
+                                        )
+                                    }
+                                }
+                                soulseekSearch.candidates.isEmpty() -> item(key = "lossless-empty") {
+                                    Text(
+                                        text = "No Soulseek folders found for \"$activeQuery\".",
+                                        color = Dim,
+                                        fontSize = 13.sp,
+                                        modifier = Modifier.padding(horizontal = 20.dp),
+                                    )
+                                }
+                                else -> {
+                                    itemsIndexed(
+                                        soulseekSearch.candidates,
+                                        key = { idx, item -> "lossless-slsk-${item.peer}-${item.folder}-$idx" },
+                                    ) { idx, item ->
+                                        val key = "${item.peer}|${item.folder}|$idx"
+                                        val expanded = key in expandedLosslessKeys
+                                        Box(Modifier.padding(horizontal = 20.dp)) {
+                                            SoulseekBrowserAlbumCard(
+                                                item = item,
+                                                expanded = expanded,
+                                                onToggleExpand = {
+                                                    expandedLosslessKeys = if (expanded) {
+                                                        expandedLosslessKeys - key
+                                                    } else {
+                                                        expandedLosslessKeys + key
+                                                    }
+                                                },
+                                                onSaveAlbum = { model.saveSoulseekAlbum(item) },
+                                                onSaveTrack = { filePath -> model.saveSoulseekTrack(item, filePath) },
+                                                onBrowseShelf = { model.openShelf(item.peer) },
+                                            )
+                                        }
                                     }
                                 }
                             }

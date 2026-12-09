@@ -825,6 +825,11 @@ impl PearTube {
                     .iter()
                     .filter(|w| w.role.is_empty() || w.role.eq_ignore_ascii_case("owner"))
                     .count();
+                let has_account_admin = ident
+                    .and_then(|i| i.role.as_deref())
+                    .map(|r| r.eq_ignore_ascii_case("owner"))
+                    .unwrap_or(false)
+                    || (self.vault.configured && !self.vault.locked);
                 let rename_target = self.rename_writer_target.clone();
                 let rows: Vec<_> = deduped
                     .into_iter()
@@ -843,7 +848,7 @@ impl PearTube {
                         } else {
                             format!("Paired device · {role_label}")
                         };
-                        let can_revoke = !w.self_device && (!is_owner || owner_count > 1);
+                        let can_revoke = !w.self_device && (!is_owner || owner_count > 1 || has_account_admin);
                         let is_renaming = rename_target.as_deref() == Some(w.key.as_str());
                         let wk_rename = w.key.clone();
                         let wk_revoke = w.key.clone();

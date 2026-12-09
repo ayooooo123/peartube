@@ -99,7 +99,7 @@ fun SettingsScreen(model: AppModel) {
     val shareImportMode by model.shareImportMode.collectAsState()
     val podcastImportFormat by model.podcastImportFormat.collectAsState()
 
-    var workspaceName by rememberSaveable { mutableStateOf(SettingsWorkspace.Streaming.name) }
+    val workspaceName by model.settingsWorkspaceName.collectAsState()
     val workspace = remember(workspaceName) {
         SettingsWorkspace.entries.firstOrNull { it.name == workspaceName } ?: SettingsWorkspace.Streaming
     }
@@ -265,7 +265,7 @@ fun SettingsScreen(model: AppModel) {
                         .clip(PillShape)
                         .background(CardBg)
                         .tactilePress {
-                            workspaceName = if (peers > 0L) SettingsWorkspace.Network.name else SettingsWorkspace.Media.name
+                            model.settingsWorkspaceName.value = if (peers > 0L) SettingsWorkspace.Network.name else SettingsWorkspace.Media.name
                         }
                         .padding(horizontal = 11.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -299,7 +299,7 @@ fun SettingsScreen(model: AppModel) {
                 GlidingSegmentedRail(
                     labels = workspaces.map { it.label },
                     selectedIndex = workspaces.indexOf(workspace).coerceAtLeast(0),
-                    onSelect = { workspaceName = workspaces[it].name },
+                    onSelect = { model.settingsWorkspaceName.value = workspaces[it].name },
                     height = 42.dp,
                 )
             }
@@ -484,12 +484,14 @@ fun SettingsScreen(model: AppModel) {
                                     val ownerCount = remember(linkedWriters) {
                                         linkedWriters.count { it.role.equals("owner", ignoreCase = true) }
                                     }
+                                    val hasAccountAdmin = identity?.role.equals("owner", ignoreCase = true) ||
+                                        (vault.configured && !vault.locked)
                                     Column(verticalArrangement = Arrangement.spacedBy(0.dp)) {
                                         linkedWriters.forEachIndexed { idx, writer ->
                                             if (idx > 0) HorizontalDivider(thickness = 0.5.dp, color = Line.copy(alpha = 0.45f))
                                             val customAlias = writer.alias.takeIf { it.isNotBlank() && !it.equals("primary", ignoreCase = true) }
                                             val label = customAlias ?: if (writer.selfDevice) "This device" else "Device ${writer.key.take(6)}"
-                                            val canRemove = !writer.selfDevice && (!writer.role.equals("owner", ignoreCase = true) || ownerCount > 1)
+                                            val canRemove = !writer.selfDevice && (!writer.role.equals("owner", ignoreCase = true) || ownerCount > 1 || hasAccountAdmin)
                                             Row(
                                                 modifier = Modifier
                                                     .fillMaxWidth()

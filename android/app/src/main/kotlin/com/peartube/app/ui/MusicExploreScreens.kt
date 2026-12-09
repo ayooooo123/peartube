@@ -73,6 +73,7 @@ import com.peartube.app.YtmArtistSummary
 import com.peartube.app.YtmSongItem
 import com.peartube.app.canonicalSongId
 import com.peartube.app.fold
+import com.peartube.app.isMatchingExternalTrack
 import com.peartube.app.trackName
 import com.peartube.app.plural
 import com.peartube.app.sleeveHash
@@ -126,7 +127,7 @@ fun ExternalArtistDetailScreen(
             for (s in raw) {
                 val artist = s.artist.ifBlank { resolvedName }
                 val cid = canonicalSongId(s.title, artist, externalVideoId = s.videoId)
-                if (seenVids.add(s.videoId) && (cid.isEmpty() || seenIds.add(cid))) {
+                if ((s.videoId.isBlank() || seenVids.add(s.videoId)) && (cid.isEmpty() || seenIds.add(cid))) {
                     out.add(s)
                 }
             }
@@ -282,7 +283,7 @@ fun ExternalArtistDetailScreen(
                             icon = SearchIcon,
                             description = "Find lossless",
                             tint = Dim,
-                            onClick = { model.openSearchFor(displayName, askRelays = true) },
+                            onClick = { model.openSoulseekSearch(displayName) },
                         )
                     }
                     Spacer(Modifier.height(6.dp))
@@ -357,6 +358,12 @@ fun ExternalArtistDetailScreen(
                                     fallbackSongs = allSongs,
                                 )
                             },
+                        )
+                        ExploreSecondaryPill(
+                            label = "Find Lossless",
+                            icon = SearchIcon,
+                            enabled = displayName.isNotBlank(),
+                            onClick = { model.openSoulseekSearch(displayName) },
                         )
                         Row(
                             modifier = Modifier
@@ -562,7 +569,7 @@ fun ExternalArtistDetailScreen(
                     val artistName = song.artist.ifBlank { displayName }
                     val inLibrary = "${fold(artistName)}|${fold(song.title)}" in ownedTrackSignatures
                     val songId = canonicalSongId(song.title, artistName, externalVideoId = song.videoId)
-                    val activeKey = musicState.currentTrack?.let { it.externalVideoId == song.videoId || (fold(it.title) == fold(song.title) && fold(it.artist) == fold(artistName)) } == true
+                    val activeKey = isMatchingExternalTrack(musicState.currentTrack, song, fallbackArtist = displayName)
                     YtmSongListRow(
                         song = song,
                         indexLabel = null,
@@ -814,7 +821,7 @@ fun ExternalAlbumDetailScreen(
                             tint = Dim,
                             onClick = {
                                 val q = listOf(displayArtist, displayTitle).filter { it.isNotBlank() }.joinToString(" ")
-                                model.openSearchFor(q, askRelays = true)
+                                model.openSoulseekSearch(q)
                             },
                         )
                     }
@@ -942,7 +949,7 @@ fun ExternalAlbumDetailScreen(
                             enabled = true,
                             onClick = {
                                 val q = listOf(displayArtist, displayTitle).filter { it.isNotBlank() }.joinToString(" ")
-                                model.openSearchFor(q, askRelays = true)
+                                model.openSoulseekSearch(q)
                             },
                         )
                     }
@@ -954,10 +961,7 @@ fun ExternalAlbumDetailScreen(
                 val artistName = song.artist.ifBlank { displayArtist }
                 val inLibrary = "${fold(artistName)}|${fold(song.title)}" in ownedTrackSignatures
                 val songId = canonicalSongId(song.title, artistName, externalVideoId = song.videoId)
-                val isActive = musicState.currentTrack?.let {
-                    it.externalVideoId == song.videoId ||
-                        (fold(it.title) == fold(song.title) && fold(it.artist) == fold(artistName))
-                } == true
+                val isActive = isMatchingExternalTrack(musicState.currentTrack, song, fallbackArtist = displayArtist)
                 YtmSongListRow(
                     song = song,
                     indexLabel = (idx + 1).toString().padStart(2, '0'),
@@ -1763,7 +1767,7 @@ fun TrackDetailActionSheet(
                     onClick = {
                         onDismiss()
                         val q = listOf(effectiveArtist, target.title).filter { it.isNotBlank() }.joinToString(" ")
-                        model.openSearchFor(q, askRelays = true)
+                        model.openSoulseekSearch(q)
                     },
                 )
             }

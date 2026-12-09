@@ -355,6 +355,84 @@ class ExternalDiscoveryApiTest {
             .put("playabilityStatus", JSONObject().put("status", "LOGIN_REQUIRED"))
             .toString()
         assertEquals(null, ExternalDiscoveryApi.parseYouTubeAudioStream(unplayable, "abc123XYZ89"))
+
+        val botBlocked = JSONObject()
+            .put(
+                "playabilityStatus",
+                JSONObject()
+                    .put("status", "LOGIN_REQUIRED")
+                    .put("reason", "Sign in to confirm you’re not a bot"),
+            )
+            .toString()
+        val botOutcome = ExternalDiscoveryApi.parseYouTubeAudioStreamOutcome(botBlocked, "abc123XYZ89")
+        assertEquals(null, botOutcome.stream)
+        assertTrue(botOutcome.networkBlocked)
+        assertTrue(botOutcome.errorMessage.orEmpty().contains("bot check", ignoreCase = true))
+
+        val ageGated = JSONObject()
+            .put(
+                "playabilityStatus",
+                JSONObject()
+                    .put("status", "LOGIN_REQUIRED")
+                    .put("reason", "Sign in to confirm your age"),
+            )
+            .toString()
+        val ageOutcome = ExternalDiscoveryApi.parseYouTubeAudioStreamOutcome(ageGated, "abc123XYZ89")
+        assertEquals(null, ageOutcome.stream)
+        assertEquals(false, ageOutcome.networkBlocked)
+        assertTrue(ageOutcome.errorMessage.orEmpty().contains("age", ignoreCase = true))
+
+        val progressiveOnly = JSONObject()
+            .put("playabilityStatus", JSONObject().put("status", "OK"))
+            .put(
+                "streamingData",
+                JSONObject().put(
+                    "formats",
+                    JSONArray().put(
+                        JSONObject()
+                            .put("mimeType", "video/mp4; codecs=\"avc1.42001E, mp4a.40.2\"")
+                            .put("bitrate", 480_000)
+                            .put("approxDurationMs", "195000")
+                            .put("url", "https://rr2.googlevideo.com/prog18"),
+                    ),
+                ),
+            )
+            .toString()
+        val progResolved = ExternalDiscoveryApi.parseYouTubeAudioStream(progressiveOnly, "abc123XYZ89")
+        assertNotNull(progResolved)
+        assertEquals("https://rr2.googlevideo.com/prog18", progResolved?.streamUrl)
+        assertEquals(195_000L, progResolved?.durationMs)
+
+        val relayWatch = DiscoverWatchResult(
+            id = "youtube:FGBhQbmPwH8",
+            source = "youtube",
+            duration = 321L,
+            streamUrl = "http://10.0.40.100:8174/v1/discover/stream/video-tok",
+            qualities = listOf(
+                VideoQualityOption(
+                    id = "480p",
+                    label = "480p",
+                    streamUrl = "http://10.0.40.100:8174/v1/discover/stream/video-tok",
+                ),
+                VideoQualityOption(
+                    id = "audio",
+                    label = "Audio only",
+                    streamUrl = "http://10.0.40.100:8174/v1/discover/stream/audio-tok",
+                ),
+            ),
+        )
+        val fromWatch = ExternalDiscoveryApi.extractAudioStreamFromDiscoverWatch(relayWatch, "FGBhQbmPwH8")
+        assertNotNull(fromWatch)
+        assertEquals("http://10.0.40.100:8174/v1/discover/stream/audio-tok", fromWatch?.streamUrl)
+        assertEquals(321_000L, fromWatch?.durationMs)
+        assertEquals("", fromWatch?.userAgent)
+
+        assertTrue(ExternalDiscoveryApi.isYtmArtistBrowseId("UCRr1xG_2WIDs18a6cIiCxeA"))
+        assertEquals(false, ExternalDiscoveryApi.isYtmArtistBrowseId("mb:056e4f3e-d505-4dad-8ec1-d04f521cbb56"))
+        assertEquals(false, ExternalDiscoveryApi.isYtmArtistBrowseId("itunes:artist:Daft Punk"))
+        assertTrue(ExternalDiscoveryApi.isYtmAlbumBrowseId("MPREb_abc123"))
+        assertEquals(false, ExternalDiscoveryApi.isYtmAlbumBrowseId("mb:album123"))
+        assertEquals(null, ExternalDiscoveryApi.parseYtmArtistPage("{}", "UCbad", fallbackName = "Daft Punk"))
     }
 
     @Test

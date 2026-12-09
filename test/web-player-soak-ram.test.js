@@ -8,7 +8,8 @@ const CONTROLLER_RS = readFileSync(new URL('../web/src/controller.rs', import.me
 const LIB_RS = readFileSync(new URL('../web/src/lib.rs', import.meta.url), 'utf8')
 
 function tryExtractFn(src, name) {
-  const start = src.indexOf(`function ${name} (`)
+  let start = src.indexOf(`function ${name} (`)
+  if (start < 0) start = src.indexOf(`function ${name}(`)
   if (start < 0) return null
   const paramsClose = src.indexOf(')', start)
   if (paramsClose <= start) return null
@@ -27,6 +28,11 @@ function tryExtractFn(src, name) {
       } else if (ch === inStr) {
         inStr = null
       }
+      continue
+    }
+    if (ch === '/' && src[i + 1] === '/') {
+      const nl = src.indexOf('\n', i)
+      i = nl >= 0 ? nl : src.length
       continue
     }
     if (ch === "'" || ch === '"' || ch === '`') {
@@ -383,5 +389,58 @@ test('Rust MSE steady-state budget and fMP4 segment buffer reuse prevent soak RA
     LIB_RS,
     /if cap <= 8 \* 1024 \* 1024/,
     'recycle_buf raises mse_seg_buf pool cap to 8 MiB for 4K segment reuse'
+  )
+})
+
+test('MP4 seek with unknown offset defers prefetch instead of saturating 6 HTTP/1.1 sockets at block 0 and deadlocking readAtSync', () => {
+  const WORKER_SRC = readFileSync(
+    new URL('../web/assets/player-worker.js', import.meta.url),
+    'utf8'
+  )
+  const kickFn = extractFn(WORKER_SRC, 'kickPrefetchAfterSeek')
+  const fetched = []
+  const ctx = vm.createContext({
+    STREAM_BLOCK: 2 * 1024 * 1024,
+    streamLen: 2_124_380_990,
+    lastSeekReadStart: -1,
+    lastSeekReadEnd: -1,
+    prefetchAnchorBlock: 0,
+    lastReadOff: 12345,
+    wasm: {
+      pt_cache_last_posted_block: () => 0,
+      pt_cache_block_state: () => 0
+    },
+    useContinuousStreamMode: () => true,
+    startContinuousStream: (off) => fetched.push(off),
+    pumpWorkerPrefetch: (blk) => fetched.push(blk),
+    Math
+  })
+  vm.runInContext(kickFn, ctx)
+
+  const anchor = ctx.kickPrefetchAfterSeek(-1)
+  assert.equal(
+    anchor,
+    -1,
+    'kickPrefetchAfterSeek(-1) returns -1 when seek offset is unknown (MP4 moov seek)'
+  )
+  assert.equal(
+    ctx.prefetchAnchorBlock,
+    -1,
+    'prefetchAnchorBlock stays deferred until first post-seek demux read'
+  )
+  assert.deepEqual(
+    fetched,
+    [],
+    'must not launch stale block-0 fetches that saturate HTTP/1.1 sockets'
+  )
+  assert.match(
+    WORKER_SRC,
+    /if \(countActiveWorkerSockets\(\) \+ streamSockets >= 5\)\s*\{\s*abortWorkerPrefetch\(\)\s*\}/,
+    'readAtSync aborts saturated >=5 async sockets before synchronous XHR'
+  )
+  assert.match(
+    WORKER_SRC,
+    /function adoptDeferredPrefetchAnchor\s*\(/,
+    'pump() adopts deferred prefetch anchor once first post-seek block offset is observed'
   )
 })

@@ -3072,6 +3072,12 @@ function readAtSync (offset, dstPtr, len) {
   // yields. Fetch the full 2 MiB block when streaming starts near the block head (cached once in
   // blockCache), or a forward 512 KiB window cached in partialSync so sequential 64 KiB demux
   // reads never re-download [0..bOff] quadratically.
+  if (streamingMode) {
+    const streamSockets = (continuousStream && !continuousStream.done && !continuousStream.ctl.signal.aborted) ? 1 : 0
+    if (countActiveWorkerSockets() + streamSockets >= 5) {
+      abortWorkerPrefetch()
+    }
+  }
   const blockStart = bIdx * STREAM_BLOCK
   const blockEnd = Math.min(streamLen, blockStart + STREAM_BLOCK)
   const wantFullBlock = !inSeekProbe && streamingMode && bOff <= 262144
@@ -3141,6 +3147,10 @@ function readAtSync (offset, dstPtr, len) {
       }
       const take = Math.min(maxLen, src.byteLength - offInSrc)
       new Uint8Array(wasm.memory.buffer, dstPtr, take).set(src.subarray(offInSrc, offInSrc + take))
+      if (streamingMode && prefetchAnchorBlock < 0) {
+        prefetchAnchorBlock = bIdx
+        lastReadOff = offset
+      }
       if (streamingMode && !closed && !storedFullBlock && !workerPrefetch) {
         self.postMessage({ type: 'cacheEvict', seq: activeSeq, block: bIdx })
       }
@@ -3947,10 +3957,22 @@ function pump () {
     if (lb >= 0) {
       const lbOff = lb * STREAM_BLOCK
       if (lbOff > lastReadOff) lastReadOff = lbOff
+      if (prefetchAnchorBlock < 0) adoptDeferredPrefetchAnchor(lb)
     }
   }
   resumeContinuousStream()
   armWatchdog()
+}
+
+function adoptDeferredPrefetchAnchor (lb) {
+  prefetchAnchorBlock = lb
+  if (closed || eof || !configured) return
+  const noActiveStream = !continuousStream || continuousStream.done || continuousStream.ctl.signal.aborted
+  if (useContinuousStreamMode() && noActiveStream) {
+    const contStart = Math.max(lastReadOff, lb * STREAM_BLOCK)
+    if (contStart < streamLen) startContinuousStream(contStart, { exact: true, seq: activeSeq })
+  }
+  if (wasm?.pt_cache_block_state) pumpWorkerPrefetch(lb)
 }
 
 function mergeMkvMetaFromPayload (payload) {
@@ -4373,12 +4395,17 @@ async function handleCmd (msg) {
       prefetchAnchorBlock = kickPrefetchAfterSeek(seekOff)
     }
     configured = true
-    resumeContinuousStream()
-    if (wasm?.pt_cache_block_state) pumpWorkerPrefetch(prefetchAnchorBlock)
+    if (prefetchAnchorBlock >= 0) {
+      resumeContinuousStream()
+      if (wasm?.pt_cache_block_state) pumpWorkerPrefetch(prefetchAnchorBlock)
+    }
     wasm.pt_set_clock?.(landedSecs)
     wasm.pt_set_hidden?.((pageHidden && !useMse) ? 1 : 0)
     self.postMessage({ type: 'flushed', seq: activeSeq, time: landedSecs })
-    if (!activeBurst) {
+    // Prewarmed seeks (known cached anchor) pump synchronously for sub-50ms latency;
+    // uncached seeks (e.g. MP4 unknown target offset) yield one micro-turn via MessageChannel
+    // so rapid back-to-back seeks coalesce cleanly instead of blocking behind the 1st seek.
+    if (!activeBurst && prefetchAnchorBlock >= 0) {
       clearScheduledPump()
       pump()
     } else {
@@ -4454,6 +4481,14 @@ function kickPrefetchAfterSeek (seekOff = -1) {
     startOff = coversSeek ? lastSeekReadEnd : seekOff
   } else if (lastSeekReadEnd > 0 && lastSeekReadEnd < streamLen) {
     startOff = lastSeekReadEnd
+  }
+  // When neither seekOff nor lastSeekReadEnd is known (e.g. MP4 in-memory moov seek),
+  // do NOT launch prefetch at stale pre-seek block 0 — wait for the first post-seek demux read
+  // to reveal the true target byte offset so HTTP/1.1 sockets stay free and never deadlock.
+  if (startOff < 0) {
+    prefetchAnchorBlock = -1
+    lastReadOff = 0
+    return -1
   }
   if (useContinuousStreamMode()) {
     const resolvedOff = (startOff >= 0 && startOff < streamLen)

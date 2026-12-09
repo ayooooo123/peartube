@@ -149,8 +149,8 @@ struct RootView: View {
                         }
                         .padding(.horizontal, 16)
                         .padding(.vertical, 12)
-                        .background(PTColor.raised, in: RoundedRectangle(cornerRadius: PTRadius.card))
-                        .overlay(RoundedRectangle(cornerRadius: PTRadius.card).strokeBorder(PTColor.line, lineWidth: 1))
+                        .background(PTColor.raised, in: RoundedRectangle(cornerRadius: PTRadius.card, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: PTRadius.card, style: .continuous).strokeBorder(PTColor.floatEdge, lineWidth: PTStroke.hairline))
                         .onTapGesture { model.notice = nil }
                         .accessibilityIdentifier("banner.notice")
                         .task(id: notice) {

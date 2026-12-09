@@ -143,8 +143,7 @@ struct WelcomeGateView: View {
                 )
             }
             .padding(18)
-            .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.panel))
-            .overlay(RoundedRectangle(cornerRadius: PTRadius.panel).strokeBorder(PTColor.line, lineWidth: 1))
+            .ptCard(fill: PTColor.raised, cornerRadius: PTRadius.panel)
 
             Spacer(minLength: 28)
 
@@ -236,8 +235,7 @@ struct WelcomeGateView: View {
                         }
                         .padding(.horizontal, 12)
                         .padding(.vertical, 10)
-                        .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.control))
-                        .overlay(RoundedRectangle(cornerRadius: PTRadius.control).strokeBorder(PTColor.line, lineWidth: 1))
+                        .ptCard(fill: PTColor.raised, cornerRadius: PTRadius.control)
                         .accessibilityIdentifier("welcome.phrase.word.\(idx + 1)")
                     }
                 }
@@ -261,8 +259,7 @@ struct WelcomeGateView: View {
                 }
                 .tint(PTColor.brand)
                 .padding(14)
-                .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.card))
-                .overlay(RoundedRectangle(cornerRadius: PTRadius.card).strokeBorder(PTColor.line, lineWidth: 1))
+                .ptCard()
                 .accessibilityIdentifier("welcome.phrase.confirm")
 
                 VStack(spacing: 10) {
@@ -390,8 +387,7 @@ struct VaultLockGateView: View {
                     }
                     .padding(.horizontal, 14)
                     .padding(.vertical, 10)
-                    .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.card))
-                    .overlay(RoundedRectangle(cornerRadius: PTRadius.card).strokeBorder(PTColor.line, lineWidth: 1))
+                    .ptCard()
                     .accessibilityIdentifier("vault.gate.pending")
                 }
 
@@ -405,8 +401,7 @@ struct VaultLockGateView: View {
                     }
                     .padding(.horizontal, 14)
                     .padding(.vertical, 10)
-                    .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.card))
-                    .overlay(RoundedRectangle(cornerRadius: PTRadius.card).strokeBorder(PTColor.line, lineWidth: 1))
+                    .ptCard()
                     .accessibilityIdentifier("vault.gate.playbackNote")
                 }
 
@@ -567,8 +562,8 @@ struct AddDeviceSheet: View {
             }
             .padding(16)
             .frame(maxWidth: .infinity)
-            .background(PTColor.raised, in: RoundedRectangle(cornerRadius: PTRadius.card))
-            .overlay(RoundedRectangle(cornerRadius: PTRadius.card).strokeBorder(PTColor.brand.opacity(0.6), lineWidth: 1))
+            .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.card, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: PTRadius.card, style: .continuous).strokeBorder(PTColor.brand.opacity(0.6), lineWidth: PTStroke.hairline))
 
             HStack(spacing: 12) {
                 Button(role: .destructive) {
@@ -576,7 +571,7 @@ struct AddDeviceSheet: View {
                 } label: {
                     Text("Deny").frame(maxWidth: .infinity)
                 }
-                .buttonStyle(PTQuietButtonStyle())
+                .buttonStyle(PTQuietButtonStyle(fill: PTColor.surface))
                 .disabled(model.pairBusy)
                 .accessibilityIdentifier("pair.deny")
 
@@ -598,8 +593,7 @@ struct AddDeviceSheet: View {
             }
         }
         .padding(20)
-        .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.panel))
-        .overlay(RoundedRectangle(cornerRadius: PTRadius.panel).strokeBorder(PTColor.line, lineWidth: 1))
+        .ptCard(fill: PTColor.raised, cornerRadius: PTRadius.panel)
     }
 
     private var inviteCard: some View {
@@ -646,8 +640,7 @@ struct AddDeviceSheet: View {
                         .accessibilityIdentifier("pair.add.code")
                 }
                 .padding(14)
-                .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.card))
-                .overlay(RoundedRectangle(cornerRadius: PTRadius.card).strokeBorder(PTColor.line, lineWidth: 1))
+                .ptCard()
             }
 
             HStack(spacing: 10) {
@@ -806,12 +799,11 @@ struct LinkDeviceSheet: View {
             }
             .padding(18)
             .frame(maxWidth: .infinity)
-            .background(PTColor.raised, in: RoundedRectangle(cornerRadius: PTRadius.card))
-            .overlay(RoundedRectangle(cornerRadius: PTRadius.card).strokeBorder(PTColor.brand.opacity(0.6), lineWidth: 1))
+            .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.card, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: PTRadius.card, style: .continuous).strokeBorder(PTColor.brand.opacity(0.6), lineWidth: PTStroke.hairline))
         }
         .padding(20)
-        .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.panel))
-        .overlay(RoundedRectangle(cornerRadius: PTRadius.panel).strokeBorder(PTColor.line, lineWidth: 1))
+        .ptCard(fill: PTColor.raised, cornerRadius: PTRadius.panel)
     }
 
     private var connectingCard: some View {
@@ -829,8 +821,7 @@ struct LinkDeviceSheet: View {
         }
         .padding(24)
         .frame(maxWidth: .infinity)
-        .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.panel))
-        .overlay(RoundedRectangle(cornerRadius: PTRadius.panel).strokeBorder(PTColor.line, lineWidth: 1))
+        .ptCard(fill: PTColor.raised, cornerRadius: PTRadius.panel)
     }
 
     private var pairInputContent: some View {
@@ -864,8 +855,7 @@ struct LinkDeviceSheet: View {
                     .autocorrectionDisabled()
                     .font(.footnote.monospaced())
                     .padding(12)
-                    .background(PTColor.raised, in: RoundedRectangle(cornerRadius: PTRadius.control))
-                    .overlay(RoundedRectangle(cornerRadius: PTRadius.control).strokeBorder(PTColor.line, lineWidth: 1))
+                    .ptFieldChrome(fill: PTColor.surface)
                     .accessibilityIdentifier("pair.join.input")
 
                 HStack(spacing: 10) {
@@ -876,7 +866,7 @@ struct LinkDeviceSheet: View {
                     } label: {
                         Label("Paste", systemImage: "doc.on.clipboard")
                     }
-                    .buttonStyle(PTQuietButtonStyle(compact: true))
+                    .buttonStyle(PTQuietButtonStyle(compact: true, fill: PTColor.surface))
                     .accessibilityIdentifier("pair.join.paste")
 
                     Spacer()
@@ -895,8 +885,7 @@ struct LinkDeviceSheet: View {
                 }
             }
             .padding(16)
-            .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.card))
-            .overlay(RoundedRectangle(cornerRadius: PTRadius.card).strokeBorder(PTColor.line, lineWidth: 1))
+            .ptCard()
 
             PTDivider()
 
@@ -924,8 +913,7 @@ struct LinkDeviceSheet: View {
                         .autocorrectionDisabled()
                         .font(.footnote.monospaced())
                         .padding(12)
-                        .background(PTColor.raised, in: RoundedRectangle(cornerRadius: PTRadius.control))
-                        .overlay(RoundedRectangle(cornerRadius: PTRadius.control).strokeBorder(PTColor.line, lineWidth: 1))
+                        .ptFieldChrome(fill: PTColor.surface)
                         .accessibilityIdentifier("pair.join.phraseInput")
 
                     Button {
@@ -937,14 +925,13 @@ struct LinkDeviceSheet: View {
                         Text("Restore with Recovery Phrase")
                             .frame(maxWidth: .infinity)
                     }
-                    .buttonStyle(PTQuietButtonStyle(compact: true))
+                    .buttonStyle(PTQuietButtonStyle(compact: true, fill: PTColor.surface))
                     .disabled(mnemonicInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     .accessibilityIdentifier("pair.join.phraseSubmit")
                 }
             }
             .padding(16)
-            .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.card))
-            .overlay(RoundedRectangle(cornerRadius: PTRadius.card).strokeBorder(PTColor.line, lineWidth: 1))
+            .ptCard()
         }
     }
 }

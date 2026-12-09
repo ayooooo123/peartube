@@ -34,13 +34,13 @@ extension View {
             self
                 .background(shape.fill(.ultraThinMaterial))
                 .background(shape.fill(PTColor.surface.opacity(0.62)))
-                .overlay(shape.strokeBorder(Color.white.opacity(0.14), lineWidth: 0.5))
+                .overlay(shape.strokeBorder(PTColor.overVideoEdge, lineWidth: 0.5))
         }
         #else
         self
             .background(shape.fill(.ultraThinMaterial))
             .background(shape.fill(PTColor.surface.opacity(0.62)))
-            .overlay(shape.strokeBorder(Color.white.opacity(0.14), lineWidth: 0.5))
+            .overlay(shape.strokeBorder(PTColor.overVideoEdge, lineWidth: 0.5))
         #endif
     }
 }
@@ -443,8 +443,7 @@ struct PTStatusDotButton: View {
                 }
             }
             .frame(width: 34, height: 34)
-            .background(PTColor.surface, in: Circle())
-            .overlay(Circle().strokeBorder(PTColor.line, lineWidth: 1))
+            .background(PTColor.raised, in: Circle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel("Network status, \(plural(snap.totalPeers, "peer", "peers"))")

@@ -156,6 +156,110 @@ class AudioStreamBalancerTest {
                 candDurationSec = 332,
             ),
         )
+        // Must reject short titles with extra words, 1-word substitutions, and part/Roman numeral mismatches.
+        assertFalse(
+            TrackMatchVerifier.isStrongMatch(
+                targetArtist = "Edward Sharpe",
+                targetTitle = "Home",
+                candArtist = "Edward Sharpe",
+                candTitle = "Take Me Home Tonight",
+                candDurationSec = 220,
+                strictArtistField = true,
+            ),
+        )
+        assertFalse(
+            TrackMatchVerifier.isStrongMatch(
+                targetArtist = "Daft Punk",
+                targetTitle = "One More Time",
+                candArtist = "Daft Punk",
+                candTitle = "One More Night",
+                candDurationSec = 220,
+                strictArtistField = true,
+            ),
+        )
+        assertFalse(
+            TrackMatchVerifier.isStrongMatch(
+                targetArtist = "Mike Linden",
+                targetTitle = "Paper Planes",
+                candArtist = "Mike Linden",
+                candTitle = "Paper Planes II: 1903",
+                candDurationSec = 349,
+                strictArtistField = true,
+            ),
+        )
+        assertFalse(
+            TrackMatchVerifier.isStrongMatch(
+                targetArtist = "Mike Linden",
+                targetTitle = "Paper Planes I: Kites",
+                candArtist = "Mike Linden",
+                candTitle = "Paper Planes II: 1903",
+                candDurationSec = 349,
+                strictArtistField = true,
+            ),
+        )
+        // Contraction "I'm" must not be mistaken for Roman numeral Part I.
+        assertTrue(
+            TrackMatchVerifier.isStrongMatch(
+                targetArtist = "Jason Mraz",
+                targetTitle = "I'm Yours",
+                candArtist = "Jason Mraz",
+                candTitle = "Im Yours",
+                candDurationSec = 242,
+                strictArtistField = true,
+            ),
+        )
+        // Artist tokens cannot satisfy missing title tokens; strict artist field rejects tribute/different bands.
+        assertFalse(
+            TrackMatchVerifier.isStrongMatch(
+                targetArtist = "System of a Down",
+                targetTitle = "System",
+                candArtist = "System of a Down",
+                candTitle = "Toxicity",
+                candDurationSec = 219,
+                strictArtistField = true,
+            ),
+        )
+        assertFalse(
+            TrackMatchVerifier.isStrongMatch(
+                targetArtist = "Tool",
+                targetTitle = "Schism",
+                candArtist = "Tool Shed",
+                candTitle = "Schism",
+                candDurationSec = 406,
+                strictArtistField = true,
+            ),
+        )
+        for (variant in listOf(
+            "Chop Suey (Acoustic)",
+            "Chop Suey (Live at Reading)",
+            "Chop Suey (Cover)",
+            "Chop Suey (Demo)",
+            "Chop Suey (8-Bit Lullaby)",
+        )) {
+            assertFalse(
+                "Expected rejection for $variant",
+                TrackMatchVerifier.isStrongMatch(
+                    targetArtist = "System of a Down",
+                    targetTitle = "Chop Suey!",
+                    candArtist = "System of a Down",
+                    candTitle = variant,
+                    candDurationSec = 210,
+                    strictArtistField = true,
+                ),
+            )
+        }
+        // Duration mismatch guard rejects wildly different track runtimes when expected duration is known.
+        assertFalse(
+            TrackMatchVerifier.isStrongMatch(
+                targetArtist = "Mike Linden",
+                targetTitle = "Paper Planes II: 1903",
+                candArtist = "Mike Linden",
+                candTitle = "Paper Planes II: 1903",
+                candDurationSec = 110,
+                expectedDurationSec = 349,
+                strictArtistField = true,
+            ),
+        )
     }
 
     @Test
@@ -315,6 +419,20 @@ class AudioStreamBalancerTest {
             targetTitle = "Completely Different Song",
         )
         assertEquals(null, missing)
+
+        // Must return null when artist metadata is blank (never substitute targetArtist).
+        val noArtistHtml = """<html><head><script data-tralbum="${
+            """{"artist":"","trackinfo":[{"title":"Paper Planes II: 1903","duration":349.135,"file":{"mp3-128":"https://t4.bcbits.com/stream/1903"}}]}"""
+                .replace("\"", "&quot;")
+        }"></script></head></html>"""
+        assertEquals(
+            null,
+            ExternalDiscoveryApi.parseBandcampTralbumStream(
+                pageHtml = noArtistHtml,
+                targetArtist = "Mike Linden",
+                targetTitle = "Paper Planes II: 1903",
+            ),
+        )
     }
 
     @Test

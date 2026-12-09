@@ -4031,6 +4031,7 @@ class AppModel(private val app: Application) {
                     externalSaveUrl = song.videoId.takeIf { it.isNotBlank() }?.let { "https://www.youtube.com/watch?v=$it" },
                     externalSaveKind = if (song.videoId.isNotBlank()) "youtube" else null,
                     externalVideoId = song.videoId,
+                    expectedDurationSec = song.durationSecs,
                 )
             }
         }

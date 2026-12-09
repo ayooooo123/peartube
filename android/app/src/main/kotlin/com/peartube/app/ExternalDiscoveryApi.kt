@@ -3063,7 +3063,6 @@ object ExternalDiscoveryApi {
         val trackInfo = root.optJSONArray("trackinfo") ?: return null
         if (trackInfo.length() == 0) return null
 
-        val isSingleTrackPage = trackInfo.length() == 1
         var best: JSONObject? = null
         for (i in 0 until trackInfo.length()) {
             val item = trackInfo.optJSONObject(i) ?: continue
@@ -3079,24 +3078,11 @@ object ExternalDiscoveryApi {
                     candTitle = candTitle,
                     candDurationSec = durSec,
                     expectedDurationSec = expectedDurationSec,
+                    strictArtistField = true,
                 )
             ) {
                 best = item
                 break
-            }
-            if (isSingleTrackPage && best == null) {
-                // Single track page already matched in autocomplete; double-check artist/title.
-                if (TrackMatchVerifier.isStrongMatch(
-                        targetArtist = targetArtist,
-                        targetTitle = targetTitle,
-                        candArtist = artistName.ifBlank { targetArtist },
-                        candTitle = candTitle,
-                        candDurationSec = durSec,
-                        expectedDurationSec = expectedDurationSec,
-                    )
-                ) {
-                    best = item
-                }
             }
         }
         val picked = best ?: return null
@@ -3194,6 +3180,7 @@ object ExternalDiscoveryApi {
                         candArtist = bandName,
                         candTitle = candName,
                         expectedDurationSec = expectedDurationSec,
+                        strictArtistField = true,
                     )
                 ) {
                     continue
@@ -3205,7 +3192,9 @@ object ExternalDiscoveryApi {
                     extractPrimaryArtist(artist).ifBlank { artist },
                 )
                 val bandTokens = TrackMatchVerifier.meaningfulTokens(bandName).toSet()
-                if (artistTokens.isNotEmpty() && artistTokens.all { it in bandTokens }) {
+                val extraBand = bandTokens.count { it !in artistTokens }
+                val maxExtra = if (artistTokens.size <= 1) 0 else 1
+                if (artistTokens.isNotEmpty() && artistTokens.all { it in bandTokens } && extraBand <= maxExtra) {
                     candidateUrls.add(urlPath)
                 }
             }
@@ -3328,6 +3317,7 @@ object ExternalDiscoveryApi {
                     candTitle = candTitle,
                     candDurationSec = durSec,
                     expectedDurationSec = expectedDurationSec,
+                    strictArtistField = true,
                 )
             ) {
                 continue
@@ -3429,6 +3419,7 @@ object ExternalDiscoveryApi {
                     candTitle = candTitle,
                     candDurationSec = durSec,
                     expectedDurationSec = expectedDurationSec,
+                    strictArtistField = true,
                 )
             ) {
                 continue

@@ -1,0 +1,73 @@
+{
+  "name": "bare-wasm-player",
+  "version": "0.1.0",
+  "description": "Standalone Holepunch Bare, Node, and Browser wrapper for PearTube's Rust WASM media engine",
+  "type": "module",
+  "license": "MIT",
+  "main": "./index.js",
+  "imports": {
+    "#runtime": {
+      "bare": "./lib/runtime-bare.js",
+      "browser": "./lib/runtime-browser.js",
+      "default": "./lib/runtime-node.js"
+    },
+    "#source-file": {
+      "bare": "./lib/sources/file-bare.js",
+      "default": "./lib/sources/file-node.js"
+    },
+    "#source-http": {
+      "bare": "./lib/sources/http-bare.js",
+      "default": "./lib/sources/http-fetch.js"
+    }
+  },
+  "exports": {
+    ".": "./index.js",
+    "./player": "./lib/player.js",
+    "./abi": "./lib/abi.js",
+    "./sources/memory": "./lib/sources/memory.js",
+    "./sources/file": {
+      "bare": "./lib/sources/file-bare.js",
+      "default": "./lib/sources/file-node.js"
+    },
+    "./sources/hyperblob": "./lib/sources/hyperblob.js",
+    "./sources/http": {
+      "bare": "./lib/sources/http-bare.js",
+      "default": "./lib/sources/http-fetch.js"
+    }
+  },
+  "dependencies": {
+    "b4a": "^1.9.0"
+  },
+  "peerDependencies": {
+    "bare-fs": "^4.0.0",
+    "bare-hrtime": "^1.0.0",
+    "bare-http1": "^4.0.0",
+    "bare-https": "^4.0.0",
+    "bare-url": "^2.0.0",
+    "bare-wasm": "^0.1.1",
+    "hypercore-byte-stream": "^2.0.0"
+  },
+  "peerDependenciesMeta": {
+    "bare-fs": {
+      "optional": true
+    },
+    "bare-hrtime": {
+      "optional": true
+    },
+    "bare-http1": {
+      "optional": true
+    },
+    "bare-https": {
+      "optional": true
+    },
+    "bare-url": {
+      "optional": true
+    },
+    "bare-wasm": {
+      "optional": true
+    },
+    "hypercore-byte-stream": {
+      "optional": true
+    }
+  }
+}

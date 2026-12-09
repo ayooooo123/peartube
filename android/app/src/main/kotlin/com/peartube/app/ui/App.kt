@@ -528,6 +528,18 @@ fun App(model: AppModel, player: PlayerHost) {
                                     FloatingStatusStack(model, musicState.hasQueue, onOpenFull = { model.pushScreen(Screen.MusicPlayerFull) })
                                 }
                             }
+                            is Screen.SoulseekBrowser -> {
+                                Column(Modifier.fillMaxSize().navigationBarsPadding()) {
+                                    Box(Modifier.weight(1f).fillMaxWidth()) {
+                                        SoulseekBrowserScreen(
+                                            model = model,
+                                            initialQuery = current.initialQuery,
+                                            onBack = { model.popScreen() },
+                                        )
+                                    }
+                                    FloatingStatusStack(model, musicState.hasQueue, onOpenFull = { model.pushScreen(Screen.MusicPlayerFull) })
+                                }
+                            }
                             is Screen.ExternalVideo -> {
                                 Column(Modifier.fillMaxSize().navigationBarsPadding()) {
                                     Box(Modifier.weight(1f).fillMaxWidth()) {

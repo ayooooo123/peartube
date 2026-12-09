@@ -410,6 +410,25 @@ data class SoulseekAlbumCandidate(
     }
 }
 
+data class SoulseekSearchResponse(
+    val candidates: List<SoulseekAlbumCandidate> = emptyList(),
+    val cap: Int = 60,
+    val truncated: Boolean = false,
+) {
+    companion object {
+        fun from(json: JSONObject): SoulseekSearchResponse {
+            val arr = json.optJSONArray("candidates")
+                ?: json.optJSONArray("items")
+                ?: json.optJSONArray("folders")
+            return SoulseekSearchResponse(
+                candidates = SoulseekAlbumCandidate.listFrom(arr),
+                cap = json.optInt("cap", 60),
+                truncated = json.optBoolean("truncated", false),
+            )
+        }
+    }
+}
+
 data class YouTubeCandidate(
     val videoId: String,
     val title: String,
@@ -1893,6 +1912,25 @@ class LoopbackApi(private val baseUrlProvider: () -> String?) {
             body = payload,
             readTimeoutMs = 45_000,
         ).mapCatching { SourceSearchResult.from(it) }
+    }
+
+    suspend fun searchSoulseek(
+        query: String,
+        limit: Int = 60,
+        timeoutMs: Int? = null,
+    ): Result<SoulseekSearchResponse> {
+        val payload = JSONObject()
+            .put("query", query.trim())
+            .put("limit", limit)
+        if (timeoutMs != null && timeoutMs > 0) {
+            payload.put("timeoutMs", timeoutMs)
+        }
+        return requestJson(
+            method = "POST",
+            path = "/v1/providers/soulseek/search",
+            body = payload,
+            readTimeoutMs = 45_000,
+        ).mapCatching { SoulseekSearchResponse.from(it) }
     }
 
     suspend fun mirrorSoulseek(

@@ -102,6 +102,7 @@ enum class SearchScope(val label: String) {
     MoviesTv("Movies & TV"),
     Videos("Videos"),
     Music("Music"),
+    Lossless("Lossless"),
     Creators("Creators"),
     Library("Library"),
     Sources("Sources"),
@@ -110,7 +111,7 @@ enum class SearchScope(val label: String) {
 
     companion object {
         /** Clean human tabs shown in the primary search strip (raw Sources & Relays live under "Explore more"). */
-        val primaryTabs: List<SearchScope> = listOf(Top, MoviesTv, Videos, Music, Creators, Library)
+        val primaryTabs: List<SearchScope> = listOf(Top, MoviesTv, Videos, Music, Lossless, Creators, Library)
     }
 }
 
@@ -854,6 +855,7 @@ sealed interface Screen {
     ) : Screen
     data class TitleDetail(val titleKey: String) : Screen
     data class ShelfDetail(val peer: String) : Screen
+    data class SoulseekBrowser(val initialQuery: String = "") : Screen
     data class ExternalVideo(
         val url: String,
         val source: String = "",
@@ -933,6 +935,14 @@ data class SourceSearchState(
 data class ShelfBrowserState(
     val peer: String = "",
     val shelf: SoulseekShelf? = null,
+    val busy: Boolean = false,
+    val error: String? = null,
+)
+
+data class SoulseekSearchState(
+    val query: String = "",
+    val candidates: List<SoulseekAlbumCandidate> = emptyList(),
+    val truncated: Boolean = false,
     val busy: Boolean = false,
     val error: String? = null,
 )
@@ -1263,6 +1273,8 @@ class AppModel(private val app: Application) {
     val plugins = MutableStateFlow<List<PluginInfo>>(emptyList())
     val selectedSources = MutableStateFlow(SearchSource.entries.toSet())
     val sourceSearch = MutableStateFlow(SourceSearchState())
+    val soulseekSearch = MutableStateFlow(SoulseekSearchState())
+    val recentSoulseekSearches = MutableStateFlow<List<String>>(emptyList())
     private val visitedShelvesFile = AtomicFile(File(dataDir, "visited-shelves.json"))
     val visitedShelves = MutableStateFlow(loadVisitedShelves())
     private val syncedAlbumArtUrls = java.util.concurrent.ConcurrentHashMap<String, String>()
@@ -1421,6 +1433,7 @@ class AppModel(private val app: Application) {
     private var identifyJob: Job? = null
     private var autoAcquireBannerJob: Job? = null
     private var sourceSearchJob: Job? = null
+    private var soulseekSearchJob: Job? = null
     private var shelfJob: Job? = null
     private var discoverFeedJob: Job? = null
     private var discoverBrowseJob: Job? = null
@@ -2017,6 +2030,76 @@ class AppModel(private val app: Application) {
         navStack.value = listOf(Screen.Main)
         if (askRelays && term.trim().length >= 2) {
             searchAll(term)
+        }
+    }
+
+    /** Opens the dedicated Soulseek lossless search & peer-shelf browser screen. */
+    fun openSoulseekSearch(term: String = "") {
+        val clean = term.trim()
+        previewPlayer.stop()
+        showMusicPlayer.value = false
+        cinemaDetailItem.value = null
+        refreshSoulseekSettings()
+        refreshPlugins()
+        val stack = navStack.value
+        val nextScreen = Screen.SoulseekBrowser(initialQuery = clean)
+        navStack.value = if (stack.lastOrNull() is Screen.SoulseekBrowser) {
+            stack.dropLast(1) + nextScreen
+        } else {
+            stack + nextScreen
+        }
+        if (clean.startsWith("@") && clean.length >= 2) {
+            openShelf(clean.removePrefix("@"))
+        } else if (clean.length >= 2) {
+            searchSoulseek(clean)
+        }
+    }
+
+    /** Queries the local Rust/JS Soulseek provider directly over HRPC (`providers.search`). */
+    fun searchSoulseek(rawQuery: String, force: Boolean = false) {
+        val q = rawQuery.trim()
+        if (q.startsWith("@") && q.length >= 2) {
+            openShelf(q.removePrefix("@"))
+            return
+        }
+        if (q.length < 2) {
+            soulseekSearchJob?.cancel()
+            soulseekSearch.value = SoulseekSearchState(query = q)
+            return
+        }
+        val prev = soulseekSearch.value
+        if (!force && prev.query.equals(q, ignoreCase = true) && (prev.busy || (prev.candidates.isNotEmpty() && prev.error == null))) {
+            return
+        }
+        recentSoulseekSearches.value = (listOf(q) + recentSoulseekSearches.value.filterNot { it.equals(q, ignoreCase = true) }).take(10)
+        soulseekSearchJob?.cancel()
+        soulseekSearch.value = SoulseekSearchState(
+            query = q,
+            candidates = if (prev.query.equals(q, ignoreCase = true)) prev.candidates else emptyList(),
+            truncated = if (prev.query.equals(q, ignoreCase = true)) prev.truncated else false,
+            busy = true,
+            error = null,
+        )
+        soulseekSearchJob = scope.launch {
+            val res = loopbackApi.searchSoulseek(q, limit = 60)
+            if (!soulseekSearch.value.query.equals(q, ignoreCase = true)) return@launch
+            soulseekSearch.value = res.fold(
+                onSuccess = { parsed ->
+                    SoulseekSearchState(
+                        query = q,
+                        candidates = parsed.candidates,
+                        truncated = parsed.truncated,
+                        busy = false,
+                        error = null,
+                    )
+                },
+                onFailure = { err ->
+                    soulseekSearch.value.copy(
+                        busy = false,
+                        error = err.message?.takeIf { it.isNotBlank() } ?: "Soulseek search failed.",
+                    )
+                },
+            )
         }
     }
 
@@ -7827,6 +7910,28 @@ class AppModel(private val app: Application) {
         }
     }
 
+    fun saveSoulseekTrack(candidate: SoulseekAlbumCandidate, filePath: String) {
+        val cleanFile = filePath.trim()
+        if (cleanFile.isEmpty()) return
+        val fileName = cleanFile.replace('\\', '/').substringAfterLast('/')
+        scope.launch {
+            loopbackApi.mirrorSoulseek(
+                peer = candidate.peer,
+                folder = candidate.folder,
+                artist = candidate.artist,
+                album = candidate.displayTitle,
+                year = candidate.year.takeIf { it.isNotBlank() },
+                files = listOf(cleanFile),
+            ).fold(
+                onSuccess = { job ->
+                    recordSubmittedJob(job)
+                    notice.value = "Saving $fileName…"
+                },
+                onFailure = { err -> error.value = err.message },
+            )
+        }
+    }
+
     fun saveSoulseekFolder(peer: String, folder: SoulseekShelfFolder) {
         scope.launch {
             loopbackApi.mirrorSoulseek(
@@ -12884,4 +12989,95 @@ object CreatorsShelfLogic {
             discoveredCreators = orderedCreators,
         )
     }
+}
+
+enum class SoulseekQualityFilter(val label: String) {
+    All("All"),
+    Lossless("Lossless"),
+    HiRes("Hi-Res 24-bit"),
+    Mp3("MP3"),
+}
+
+enum class SoulseekSortOrder(val label: String) {
+    BestMatch("Best match"),
+    HighestQuality("Quality"),
+    MostTracks("Most files"),
+    ShortestQueue("Shortest queue"),
+}
+
+object SoulseekBrowserLogic {
+    private val LOSSLESS_EXTS = setOf("flac", "alac", "wav", "aif", "aiff", "ape", "wv", "dsf", "dff")
+
+    fun isLossless(candidate: SoulseekAlbumCandidate): Boolean {
+        val q = candidate.quality.lowercase(Locale.ROOT)
+        if (q.contains("flac") || q.contains("alac") || q.contains("wav") || q.contains("aiff") || q.contains("ape") || q.contains("wv") || q.contains("dsd") || q.contains("lossless")) {
+            return true
+        }
+        return candidate.files.any { path ->
+            path.substringAfterLast('.', "").lowercase(Locale.ROOT) in LOSSLESS_EXTS
+        }
+    }
+
+    fun isHiRes(candidate: SoulseekAlbumCandidate): Boolean {
+        val q = candidate.quality.lowercase(Locale.ROOT)
+        return q.contains("24-bit") || q.contains("24bit") || q.contains("24/") ||
+            q.contains("96khz") || q.contains("192khz") || q.contains("88.2khz") || q.contains("dsd")
+    }
+
+    fun isMp3(candidate: SoulseekAlbumCandidate): Boolean {
+        if (isLossless(candidate)) return false
+        val q = candidate.quality.lowercase(Locale.ROOT)
+        if (q.contains("mp3") || q.contains("320")) return true
+        return candidate.files.any { it.substringAfterLast('.', "").equals("mp3", ignoreCase = true) }
+    }
+
+    fun qualityScore(candidate: SoulseekAlbumCandidate): Int {
+        var score = when {
+            isHiRes(candidate) -> 400
+            isLossless(candidate) -> 300
+            candidate.quality.contains("320", ignoreCase = true) -> 200
+            isMp3(candidate) -> 150
+            else -> 100
+        }
+        if (candidate.slotsOpen == true) score += 20
+        if ((candidate.queue ?: Int.MAX_VALUE) == 0) score += 10
+        return score
+    }
+
+    fun filterAndSort(
+        items: List<SoulseekAlbumCandidate>,
+        qualityFilter: SoulseekQualityFilter = SoulseekQualityFilter.All,
+        openSlotsOnly: Boolean = false,
+        sortOrder: SoulseekSortOrder = SoulseekSortOrder.BestMatch,
+    ): List<SoulseekAlbumCandidate> {
+        val filtered = items.filter { item ->
+            if (openSlotsOnly && item.slotsOpen != true) return@filter false
+            when (qualityFilter) {
+                SoulseekQualityFilter.All -> true
+                SoulseekQualityFilter.Lossless -> isLossless(item)
+                SoulseekQualityFilter.HiRes -> isHiRes(item)
+                SoulseekQualityFilter.Mp3 -> isMp3(item)
+            }
+        }
+        return when (sortOrder) {
+            SoulseekSortOrder.BestMatch -> filtered
+            SoulseekSortOrder.HighestQuality -> filtered.sortedWith(
+                compareByDescending<SoulseekAlbumCandidate> { qualityScore(it) }
+                    .thenBy { it.queue ?: Int.MAX_VALUE }
+                    .thenByDescending { it.fileCount },
+            )
+            SoulseekSortOrder.MostTracks -> filtered.sortedWith(
+                compareByDescending<SoulseekAlbumCandidate> { it.fileCount }
+                    .thenByDescending { qualityScore(it) },
+            )
+            SoulseekSortOrder.ShortestQueue -> filtered.sortedWith(
+                compareByDescending<SoulseekAlbumCandidate> { it.slotsOpen == true }
+                    .thenBy { it.queue ?: Int.MAX_VALUE }
+                    .thenByDescending { qualityScore(it) },
+            )
+        }
+    }
+
+    fun cleanFileLabel(rawPath: String): String =
+        rawPath.replace('\\', '/').trimEnd('/').substringAfterLast('/').ifBlank { rawPath }
 }

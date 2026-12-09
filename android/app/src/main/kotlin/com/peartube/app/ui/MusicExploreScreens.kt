@@ -282,7 +282,7 @@ fun ExternalArtistDetailScreen(
                             icon = SearchIcon,
                             description = "Find lossless",
                             tint = Dim,
-                            onClick = { model.openSearchFor(displayName, askRelays = true) },
+                            onClick = { model.openSoulseekSearch(displayName) },
                         )
                     }
                     Spacer(Modifier.height(6.dp))
@@ -357,6 +357,12 @@ fun ExternalArtistDetailScreen(
                                     fallbackSongs = allSongs,
                                 )
                             },
+                        )
+                        ExploreSecondaryPill(
+                            label = "Find Lossless",
+                            icon = SearchIcon,
+                            enabled = displayName.isNotBlank(),
+                            onClick = { model.openSoulseekSearch(displayName) },
                         )
                         Row(
                             modifier = Modifier
@@ -814,7 +820,7 @@ fun ExternalAlbumDetailScreen(
                             tint = Dim,
                             onClick = {
                                 val q = listOf(displayArtist, displayTitle).filter { it.isNotBlank() }.joinToString(" ")
-                                model.openSearchFor(q, askRelays = true)
+                                model.openSoulseekSearch(q)
                             },
                         )
                     }
@@ -942,7 +948,7 @@ fun ExternalAlbumDetailScreen(
                             enabled = true,
                             onClick = {
                                 val q = listOf(displayArtist, displayTitle).filter { it.isNotBlank() }.joinToString(" ")
-                                model.openSearchFor(q, askRelays = true)
+                                model.openSoulseekSearch(q)
                             },
                         )
                     }
@@ -1763,7 +1769,7 @@ fun TrackDetailActionSheet(
                     onClick = {
                         onDismiss()
                         val q = listOf(effectiveArtist, target.title).filter { it.isNotBlank() }.joinToString(" ")
-                        model.openSearchFor(q, askRelays = true)
+                        model.openSoulseekSearch(q)
                     },
                 )
             }

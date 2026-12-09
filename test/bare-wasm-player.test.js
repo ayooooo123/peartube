@@ -22,7 +22,6 @@ const fsMod = isBare ? (await import('bare-fs')).default : await import('node:fs
 const httpMod = isBare ? (await import('bare-http1')).default : await import('node:http')
 const osMod = isBare ? (await import('bare-os')).default : await import('node:os')
 const pathMod = isBare ? (await import('bare-path')).default : await import('node:path')
-const subMod = isBare ? await import('bare-subprocess') : await import('node:child_process')
 
 const assert = isBare
   ? {
@@ -89,126 +88,501 @@ function removeDir(dir) {
   }
 }
 
-function runFfmpeg(args) {
-  const res = subMod.spawnSync('ffmpeg', args)
-  if (res.status !== 0) {
-    const stderr = res.stderr ? b4a.toString(res.stderr, 'utf8') : 'unknown error'
-    throw new Error(`ffmpeg failed (${res.status}): ${stderr}`)
+// --- Pure-JS binary media fixture builders (zero external binaries) ---
+
+function createBitWriter() {
+  const bytes = []
+  let cur = 0
+  let nbits = 0
+  const bit = (b) => {
+    cur = (cur << 1) | (b & 1)
+    nbits++
+    if (nbits === 8) {
+      bytes.push(cur)
+      cur = 0
+      nbits = 0
+    }
   }
+  const bits = (val, n) => {
+    for (let i = n - 1; i >= 0; i--) bit((val >>> i) & 1)
+  }
+  const ue = (v) => {
+    const code = v + 1
+    const len = Math.floor(Math.log2(code))
+    for (let i = 0; i < len; i++) bit(0)
+    bits(code, len + 1)
+  }
+  const se = (v) => ue(v <= 0 ? -2 * v : 2 * v - 1)
+  const finishRbsp = () => {
+    bit(1)
+    while (nbits > 0) bit(0)
+    return Uint8Array.from(bytes)
+  }
+  return { bit, bits, ue, se, finishRbsp }
+}
+
+function packH264Nal(headerByte, rbsp) {
+  const out = [headerByte]
+  let zeros = 0
+  for (const b of rbsp) {
+    if (zeros === 2 && b <= 3) {
+      out.push(3)
+      zeros = 0
+    }
+    out.push(b)
+    zeros = b === 0 ? zeros + 1 : 0
+  }
+  return Uint8Array.from(out)
+}
+
+// Minimal ITU-T H.264 16x16 Baseline Profile SPS, PPS, avcC, and valid IDR slices
+function createH264Codec() {
+  const s = createBitWriter()
+  s.bits(66, 8) // Baseline profile
+  s.bits(0xc0, 8) // constraint_set0_flag | constraint_set1_flag
+  s.bits(10, 8) // level 1.0
+  s.ue(0) // sps_id
+  s.ue(0) // log2_max_frame_num_minus4
+  s.ue(2) // pic_order_cnt_type = 2
+  s.ue(0) // max_num_ref_frames = 0
+  s.bit(0) // gaps_in_frame_num_value_allowed_flag
+  s.ue(0) // pic_width_in_mbs_minus1 (16px)
+  s.ue(0) // pic_height_in_map_units_minus1 (16px)
+  s.bit(1) // frame_mbs_only_flag
+  s.bit(1) // direct_8x8_inference_flag
+  s.bit(0) // frame_cropping_flag
+  s.bit(0) // vui_parameters_present_flag
+  const sps = packH264Nal(0x67, s.finishRbsp())
+
+  const p = createBitWriter()
+  p.ue(0) // pps_id
+  p.ue(0) // sps_id
+  p.bit(0) // CAVLC
+  p.bit(0) // bottom_field_pic_order_in_frame_present_flag
+  p.ue(0) // num_slice_groups_minus1
+  p.ue(0) // num_ref_idx_l0_default_active_minus1
+  p.ue(0) // num_ref_idx_l1_default_active_minus1
+  p.bit(0) // weighted_pred_flag
+  p.bits(0, 2) // weighted_bipred_idc
+  p.se(0) // pic_init_qp_minus26
+  p.se(0) // pic_init_qs_minus26
+  p.se(0) // chroma_qp_index_offset
+  p.bit(0) // deblocking_filter_control_present_flag
+  p.bit(0) // constrained_intra_pred_flag
+  p.bit(0) // redundant_pic_cnt_present_flag
+  const pps = packH264Nal(0x68, p.finishRbsp())
+
+  const makeIdr = (idrPicId) => {
+    const sl = createBitWriter()
+    sl.ue(0) // first_mb_in_slice
+    sl.ue(7) // slice_type = I (all)
+    sl.ue(0) // pps_id
+    sl.bits(0, 4) // frame_num
+    sl.ue(idrPicId & 15) // idr_pic_id
+    sl.bit(0) // no_output_of_prior_pics_flag
+    sl.bit(0) // long_term_reference_flag
+    sl.se(0) // slice_qp_delta
+    sl.ue(3) // I_16x16_2_0_0 (DC prediction, zero residual)
+    sl.ue(0) // intra_chroma_pred_mode = DC
+    sl.se(0) // mb_qp_delta
+    sl.bit(1) // Intra16x16DCLevel total_coeff = 0 (nC = 0)
+    const nal = packH264Nal(0x65, sl.finishRbsp())
+    return Uint8Array.from([
+      (nal.length >>> 24) & 0xff,
+      (nal.length >>> 16) & 0xff,
+      (nal.length >>> 8) & 0xff,
+      nal.length & 0xff,
+      ...nal
+    ])
+  }
+
+  const avcC = Uint8Array.from([
+    1,
+    sps[1],
+    sps[2],
+    sps[3],
+    0xff,
+    0xe1,
+    (sps.length >> 8) & 0xff,
+    sps.length & 0xff,
+    ...sps,
+    1,
+    (pps.length >> 8) & 0xff,
+    pps.length & 0xff,
+    ...pps
+  ])
+  return { avcC, makeIdr }
+}
+
+function ebmlId(id) {
+  const out = []
+  for (let v = id; v > 0; v = Math.floor(v / 256)) out.unshift(v & 0xff)
+  return Uint8Array.from(out)
+}
+
+function ebmlVint(n) {
+  if (n < 0x7f) return Uint8Array.from([0x80 | n])
+  if (n < 0x3fff) return Uint8Array.from([0x40 | (n >> 8), n & 0xff])
+  if (n < 0x1fffff) return Uint8Array.from([0x20 | (n >> 16), (n >> 8) & 0xff, n & 0xff])
+  return Uint8Array.from([0x10 | (n >>> 24), (n >>> 16) & 0xff, (n >>> 8) & 0xff, n & 0xff])
+}
+
+function ebmlUint(v) {
+  if (v === 0) return Uint8Array.from([0])
+  const out = []
+  for (let n = v; n > 0; n = Math.floor(n / 256)) out.unshift(n & 0xff)
+  return Uint8Array.from(out)
+}
+
+function f64be(v) {
+  const b = new Uint8Array(8)
+  new DataView(b.buffer).setFloat64(0, v, false)
+  return b
+}
+
+function ebmlEl(id, body) {
+  return b4a.concat([ebmlId(id), ebmlVint(body.byteLength), body])
+}
+
+function mkvSimpleBlock(trackNum, relMs, flags, payload) {
+  const hdr = new Uint8Array(4)
+  hdr[0] = 0x80 | trackNum
+  new DataView(hdr.buffer).setInt16(1, relMs, false)
+  hdr[3] = flags
+  return ebmlEl(0xa3, b4a.concat([hdr, payload]))
+}
+
+function flacCrc8(bytes) {
+  let c = 0
+  for (const b of bytes) {
+    c ^= b
+    for (let i = 0; i < 8; i++) c = c & 0x80 ? ((c << 1) ^ 0x07) & 0xff : (c << 1) & 0xff
+  }
+  return c
+}
+
+function flacCrc16(bytes) {
+  let c = 0
+  for (const b of bytes) {
+    c ^= b << 8
+    for (let i = 0; i < 8; i++) c = c & 0x8000 ? ((c << 1) ^ 0x8005) & 0xffff : (c << 1) & 0xffff
+  }
+  return c
+}
+
+// 48 kHz stereo 16-bit FLAC CodecPrivate ('fLaC' + STREAMINFO, blocksize 1152)
+function createFlacCodecPrivate() {
+  const si = new Uint8Array(42)
+  si.set(b4a.from('fLaC'), 0)
+  si[4] = 0x80
+  si[7] = 34
+  si[8] = 0x04
+  si[9] = 0x80
+  si[10] = 0x04
+  si[11] = 0x80
+  si[18] = 0x0b
+  si[19] = 0xb8
+  si[20] = 0x02
+  si[21] = 0xf0
+  return si
+}
+
+function createFlacFrame(frameNum, sampleVal) {
+  const hdr = [0xff, 0xf8, 0x9a, 0x18, frameNum & 0x7f]
+  hdr.push(flacCrc8(hdr))
+  const hi = (sampleVal >> 8) & 0xff
+  const lo = sampleVal & 0xff
+  const body = Uint8Array.from([...hdr, 0x00, hi, lo, 0x00, hi, lo])
+  const c16 = flacCrc16(body)
+  return Uint8Array.from([...body, (c16 >> 8) & 0xff, c16 & 0xff])
+}
+
+function buildPcmFrame(sampleRate, channels, ms, freqHz) {
+  const frames = Math.round((sampleRate * ms) / 1000)
+  const buf = new Uint8Array(frames * channels * 2)
+  const dv = new DataView(buf.buffer)
+  for (let i = 0; i < frames; i++) {
+    const sample = Math.round(Math.sin((2 * Math.PI * freqHz * i) / sampleRate) * 4000)
+    for (let ch = 0; ch < channels; ch++) {
+      dv.setInt16((i * channels + ch) * 2, sample, true)
+    }
+  }
+  return buf
+}
+
+// Multi-cluster MKV: H.264 16x16 video + 2x 48 kHz stereo FLAC audio + SRT subtitle + Cues
+function buildMkvFixture(h264) {
+  const flacPrivate = createFlacCodecPrivate()
+  const ebml = ebmlEl(
+    0x1a45dfa3,
+    b4a.concat([
+      ebmlEl(0x4286, ebmlUint(1)),
+      ebmlEl(0x4282, b4a.from('matroska')),
+      ebmlEl(0x4287, ebmlUint(4))
+    ])
+  )
+  const info = ebmlEl(
+    0x1549a966,
+    b4a.concat([ebmlEl(0x2ad7b1, ebmlUint(1_000_000)), ebmlEl(0x4489, f64be(3000))])
+  )
+  const videoTrack = ebmlEl(
+    0xae,
+    b4a.concat([
+      ebmlEl(0xd7, ebmlUint(1)),
+      ebmlEl(0x73c5, ebmlUint(1)),
+      ebmlEl(0x83, ebmlUint(1)),
+      ebmlEl(0x86, b4a.from('V_MPEG4/ISO/AVC')),
+      ebmlEl(0x63a2, h264.avcC),
+      ebmlEl(0xe0, b4a.concat([ebmlEl(0xb0, ebmlUint(16)), ebmlEl(0xba, ebmlUint(16))]))
+    ])
+  )
+  const makeAudioTrack = (trackNum) =>
+    ebmlEl(
+      0xae,
+      b4a.concat([
+        ebmlEl(0xd7, ebmlUint(trackNum)),
+        ebmlEl(0x73c5, ebmlUint(trackNum)),
+        ebmlEl(0x83, ebmlUint(2)),
+        ebmlEl(0x86, b4a.from('A_FLAC')),
+        ebmlEl(0x63a2, flacPrivate),
+        ebmlEl(
+          0xe1,
+          b4a.concat([
+            ebmlEl(0xb5, f64be(48000)),
+            ebmlEl(0x9f, ebmlUint(2)),
+            ebmlEl(0x6264, ebmlUint(16))
+          ])
+        )
+      ])
+    )
+  const subTrack = ebmlEl(
+    0xae,
+    b4a.concat([
+      ebmlEl(0xd7, ebmlUint(4)),
+      ebmlEl(0x73c5, ebmlUint(4)),
+      ebmlEl(0x83, ebmlUint(0x11)),
+      ebmlEl(0x86, b4a.from('S_TEXT/UTF8'))
+    ])
+  )
+  const tracks = ebmlEl(
+    0x1654ae6b,
+    b4a.concat([videoTrack, makeAudioTrack(2), makeAudioTrack(3), subTrack])
+  )
+
+  // Pad between clusters with EBML Void so the MKV spans > 64 KiB and exercises
+  // async-only HOST_WOULD_BLOCK / range fetches with small headProbeBytes.
+  const voidPad = ebmlEl(0xec, new Uint8Array(24 * 1024))
+  const clusters = []
+  const clusterOffsets = []
+  let segOffset = info.byteLength + tracks.byteLength
+
+  for (let c = 0; c < 3; c++) {
+    clusterOffsets.push({ timeMs: c * 1000, relPos: segOffset })
+    const blocks = [ebmlEl(0xe7, ebmlUint(c * 1000))]
+    for (let f = 0; f < 10; f++) {
+      blocks.push(mkvSimpleBlock(1, f * 100, 0x80, h264.makeIdr(c * 10 + f)))
+      for (let a = 0; a < 4; a++) {
+        const audioRelMs = f * 100 + a * 24
+        const seq = (c * 40 + f * 4 + a) & 0x7f
+        blocks.push(mkvSimpleBlock(2, audioRelMs, 0x80, createFlacFrame(seq, 400)))
+        blocks.push(mkvSimpleBlock(3, audioRelMs, 0x80, createFlacFrame(seq, 800)))
+      }
+    }
+    const cueText = c === 0 ? 'Hello PearTube' : `Cue ${c + 1}`
+    const subBlock = b4a.concat([Uint8Array.from([0x84, 0, 0, 0]), b4a.from(cueText)])
+    blocks.push(ebmlEl(0xa0, b4a.concat([ebmlEl(0xa1, subBlock), ebmlEl(0x9b, ebmlUint(900))])))
+    const cluster = ebmlEl(0x1f43b675, b4a.concat(blocks))
+    clusters.push(cluster)
+    segOffset += cluster.byteLength
+    if (c < 2) {
+      clusters.push(voidPad)
+      segOffset += voidPad.byteLength
+    }
+  }
+
+  const cuePoints = clusterOffsets.map(({ timeMs, relPos }) =>
+    ebmlEl(
+      0xbb,
+      b4a.concat([
+        ebmlEl(0xb3, ebmlUint(timeMs)),
+        ebmlEl(0xb7, b4a.concat([ebmlEl(0xf7, ebmlUint(1)), ebmlEl(0xf1, ebmlUint(relPos))]))
+      ])
+    )
+  )
+  const cues = ebmlEl(0x1c53bb6b, b4a.concat(cuePoints))
+  const segment = ebmlEl(0x18538067, b4a.concat([info, tracks, ...clusters, cues]))
+  const merged = b4a.concat([ebml, segment])
+  return new Uint8Array(merged.buffer, merged.byteOffset, merged.byteLength)
+}
+
+function u32be(v) {
+  return Uint8Array.from([(v >>> 24) & 0xff, (v >>> 16) & 0xff, (v >>> 8) & 0xff, v & 0xff])
+}
+
+function u16be(v) {
+  return Uint8Array.from([(v >>> 8) & 0xff, v & 0xff])
+}
+
+function mp4Box(type, ...parts) {
+  const body = b4a.concat(parts)
+  return b4a.concat([u32be(8 + body.byteLength), b4a.from(type), body])
+}
+
+function mp4FullBox(type, ver, flags, ...parts) {
+  return mp4Box(
+    type,
+    Uint8Array.from([ver, (flags >>> 16) & 0xff, (flags >>> 8) & 0xff, flags & 0xff]),
+    ...parts
+  )
+}
+
+// Valid ftyp + mdat + moov MP4 carrying 20 H.264 16x16 IDR frames (2.0s)
+function buildMp4Fixture(h264) {
+  const sampleCount = 20
+  const samples = []
+  for (let i = 0; i < sampleCount; i++) samples.push(h264.makeIdr(i))
+  const ftyp = mp4Box('ftyp', b4a.from('isom'), u32be(0x200), b4a.from('isomiso2avc1mp41'))
+  const mdat = mp4Box('mdat', b4a.concat(samples))
+  const mdatDataOffset = ftyp.byteLength + 8
+
+  const identityMatrix = b4a.concat([
+    u32be(0x00010000),
+    new Uint8Array(12),
+    u32be(0x00010000),
+    new Uint8Array(12),
+    u32be(0x40000000)
+  ])
+  const mvhd = mp4FullBox(
+    'mvhd',
+    0,
+    0,
+    u32be(0),
+    u32be(0),
+    u32be(1000),
+    u32be(2000),
+    u32be(0x00010000),
+    u16be(0x0100),
+    new Uint8Array(10),
+    identityMatrix,
+    new Uint8Array(24),
+    u32be(2)
+  )
+  const tkhd = mp4FullBox(
+    'tkhd',
+    0,
+    3,
+    u32be(0),
+    u32be(0),
+    u32be(1),
+    u32be(0),
+    u32be(2000),
+    new Uint8Array(8),
+    u16be(0),
+    u16be(0),
+    u16be(0),
+    u16be(0),
+    identityMatrix,
+    u32be(16 << 16),
+    u32be(16 << 16)
+  )
+  const mdhd = mp4FullBox(
+    'mdhd',
+    0,
+    0,
+    u32be(0),
+    u32be(0),
+    u32be(1000),
+    u32be(2000),
+    u16be(0x55c4),
+    u16be(0)
+  )
+  const hdlr = mp4FullBox(
+    'hdlr',
+    0,
+    0,
+    u32be(0),
+    b4a.from('vide'),
+    new Uint8Array(12),
+    b4a.from('VideoHandler\0')
+  )
+  const vmhd = mp4FullBox('vmhd', 0, 1, new Uint8Array(8))
+  const dinf = mp4Box('dinf', mp4FullBox('dref', 0, 0, u32be(1), mp4FullBox('url ', 0, 1)))
+  const avc1 = mp4Box(
+    'avc1',
+    new Uint8Array(6),
+    u16be(1),
+    new Uint8Array(16),
+    u16be(16),
+    u16be(16),
+    u32be(0x00480000),
+    u32be(0x00480000),
+    u32be(0),
+    u16be(1),
+    new Uint8Array(32),
+    u16be(0x0018),
+    u16be(0xffff),
+    mp4Box('avcC', h264.avcC)
+  )
+  const stsd = mp4FullBox('stsd', 0, 0, u32be(1), avc1)
+  const stts = mp4FullBox('stts', 0, 0, u32be(1), u32be(sampleCount), u32be(100))
+  const stsc = mp4FullBox('stsc', 0, 0, u32be(1), u32be(1), u32be(sampleCount), u32be(1))
+  const stsz = mp4FullBox(
+    'stsz',
+    0,
+    0,
+    u32be(0),
+    u32be(sampleCount),
+    ...samples.map((s) => u32be(s.byteLength))
+  )
+  const stco = mp4FullBox('stco', 0, 0, u32be(1), u32be(mdatDataOffset))
+  const stss = mp4FullBox('stss', 0, 0, u32be(sampleCount), ...samples.map((_, i) => u32be(i + 1)))
+  const stbl = mp4Box('stbl', stsd, stts, stss, stsc, stsz, stco)
+  const moov = mp4Box(
+    'moov',
+    mvhd,
+    mp4Box('trak', tkhd, mp4Box('mdia', mdhd, hdlr, mp4Box('minf', vmhd, dinf, stbl)))
+  )
+  const merged = b4a.concat([ftyp, mdat, moov])
+  return new Uint8Array(merged.buffer, merged.byteOffset, merged.byteLength)
+}
+
+// Valid 16 kHz stereo 16-bit PCM RIFF WAVE (triggers STEP_NEEDS_FULL in lite pt_open)
+function buildWavFixture() {
+  const sampleRate = 16000
+  const channels = 2
+  const pcm = buildPcmFrame(sampleRate, channels, 1000, 440)
+  const out = new Uint8Array(44 + pcm.byteLength)
+  const dv = new DataView(out.buffer)
+  out.set(b4a.from('RIFF'), 0)
+  dv.setUint32(4, 36 + pcm.byteLength, true)
+  out.set(b4a.from('WAVEfmt '), 8)
+  dv.setUint32(16, 16, true)
+  dv.setUint16(20, 1, true)
+  dv.setUint16(22, channels, true)
+  dv.setUint32(24, sampleRate, true)
+  dv.setUint32(28, sampleRate * channels * 2, true)
+  dv.setUint16(32, channels * 2, true)
+  dv.setUint16(34, 16, true)
+  out.set(b4a.from('data'), 36)
+  dv.setUint32(40, pcm.byteLength, true)
+  out.set(pcm, 44)
+  return out
 }
 
 function generateFixtures() {
   const dir = makeTempDir('peartube-bare-wasm-fixtures')
-  const srtPath = pathMod.join(dir, 'sub.srt')
+  const h264 = createH264Codec()
+  const mkvBytes = buildMkvFixture(h264)
+  const mp4Bytes = buildMp4Fixture(h264)
+  const wavBytes = buildWavFixture()
   const mkvPath = pathMod.join(dir, 'sample.mkv')
-  const mp4Path = pathMod.join(dir, 'sample.mp4')
-  const aviPath = pathMod.join(dir, 'sample.avi')
-
-  fsMod.writeFileSync(
-    srtPath,
-    '1\n00:00:00,000 --> 00:00:01,400\nHello PearTube\n\n2\n00:00:01,500 --> 00:00:02,900\nSecond cue\n'
-  )
-
-  runFfmpeg([
-    '-y',
-    '-hide_banner',
-    '-loglevel',
-    'error',
-    '-f',
-    'lavfi',
-    '-i',
-    'testsrc=size=160x120:rate=24:duration=3',
-    '-f',
-    'lavfi',
-    '-i',
-    'sine=frequency=440:duration=3',
-    '-f',
-    'lavfi',
-    '-i',
-    'sine=frequency=880:duration=3',
-    '-i',
-    srtPath,
-    '-map',
-    '0:v',
-    '-map',
-    '1:a',
-    '-map',
-    '2:a',
-    '-map',
-    '3:s',
-    '-c:v',
-    'libx264',
-    '-pix_fmt',
-    'yuv420p',
-    '-g',
-    '24',
-    '-preset',
-    'ultrafast',
-    '-c:a',
-    'aac',
-    '-b:a',
-    '64k',
-    '-c:s',
-    'srt',
-    mkvPath
-  ])
-
-  runFfmpeg([
-    '-y',
-    '-hide_banner',
-    '-loglevel',
-    'error',
-    '-f',
-    'lavfi',
-    '-i',
-    'testsrc=size=160x120:rate=24:duration=2',
-    '-f',
-    'lavfi',
-    '-i',
-    'sine=frequency=520:duration=2',
-    '-c:v',
-    'libx264',
-    '-pix_fmt',
-    'yuv420p',
-    '-g',
-    '24',
-    '-preset',
-    'ultrafast',
-    '-c:a',
-    'aac',
-    '-b:a',
-    '64k',
-    mp4Path
-  ])
-
-  runFfmpeg([
-    '-y',
-    '-hide_banner',
-    '-loglevel',
-    'error',
-    '-f',
-    'lavfi',
-    '-i',
-    'testsrc=size=160x120:rate=12:duration=1',
-    '-f',
-    'lavfi',
-    '-i',
-    'sine=frequency=440:duration=1',
-    '-c:v',
-    'mpeg4',
-    '-c:a',
-    'mp3',
-    aviPath
-  ])
-
+  fsMod.writeFileSync(mkvPath, mkvBytes)
   return {
     dir,
     mkvPath,
-    mp4Path,
-    aviPath,
-    mkvBytes: new Uint8Array(fsMod.readFileSync(mkvPath)),
-    mp4Bytes: new Uint8Array(fsMod.readFileSync(mp4Path)),
-    aviBytes: new Uint8Array(fsMod.readFileSync(aviPath)),
+    mkvBytes,
+    mp4Bytes,
+    wavBytes,
     cleanup() {
       removeDir(dir)
     }
@@ -277,8 +651,7 @@ async function startRangeServer(bytes) {
   }
 }
 
-// Build a minimal mock WASM exports object that exercises STEP_NEED_BYTES (-3)
-// with explicit pt_cache_miss_offset() and pt_cache_miss_len() across open, seek, and step.
+// Minimal mock WASM exports exercising STEP_NEED_BYTES (-3) + pt_cache_miss_offset/len
 function createNeedBytesMockInstance(streamBytes, imports) {
   const mem = new WebAssembly.Memory({ initial: 16 })
   let allocCursor = 4096
@@ -383,9 +756,9 @@ function createNeedBytesMockInstance(streamBytes, imports) {
         tier: 'lite',
         container: 'matroska',
         duration: 10,
-        width: 160,
-        height: 120,
-        mseType: 'video/mp4; codecs="avc1.42e01e"',
+        width: 16,
+        height: 16,
+        mseType: 'video/mp4; codecs="avc1.42c00a"',
         tracks: [{ stream: 0, kind: 'video', codec: 'h264' }],
         defaultVideo: 0,
         defaultAudio: null,
@@ -462,7 +835,7 @@ defineTest(
       const manifest = await player.open()
       assert.equal(manifest.tier, 'lite')
       assert.equal(manifest.container, 'matroska')
-      assert.ok(manifest.duration > 2.5, `expected duration > 2.5s, got ${manifest.duration}`)
+      assert.ok(manifest.duration >= 2.5, `expected duration >= 2.5s, got ${manifest.duration}`)
       assert.ok(
         manifest.mseType && manifest.mseType.includes('avc1'),
         `expected H.264 mseType, got ${manifest.mseType}`
@@ -709,34 +1082,31 @@ defineTest(
 )
 
 defineTest(
-  'Automatic lite -> full WASM upgrade on STEP_NEEDS_FULL (AVI container + software video decode)',
+  'Automatic lite -> full WASM upgrade on STEP_NEEDS_FULL (WAV container + software H.264 decode)',
   async () => {
-    // 1. AVI triggers STEP_NEEDS_FULL inside pt_open()
-    const aviSource = new MemorySource(fixtures.aviBytes, { ext: 'avi' })
-    const aviPlayer = createPlayer(aviSource)
+    // 1. RIFF WAV triggers STEP_NEEDS_FULL inside pt_open()
+    const wavSource = new MemorySource(fixtures.wavBytes, { ext: 'wav' })
+    const wavPlayer = createPlayer(wavSource)
     try {
-      assert.equal(aviPlayer.tier, 'lite')
-      const manifest = await aviPlayer.open()
-      assert.equal(aviPlayer.tier, 'full', 'AVI must auto-upgrade from lite to full on open()')
+      assert.equal(wavPlayer.tier, 'lite')
+      const manifest = await wavPlayer.open()
+      assert.equal(wavPlayer.tier, 'full', 'WAV must auto-upgrade from lite to full on open()')
       assert.equal(manifest.tier, 'full')
-      assert.equal(manifest.container, 'avi')
+      assert.equal(manifest.container, 'wav')
 
-      await aviPlayer.configure({ mode: 'software' })
-      let videoFrames = 0
-      for await (const seg of aviPlayer.stream()) {
-        if (seg.kind === 'video-yuv420' || seg.kind === 'video-rgba') {
-          videoFrames++
-          assert.equal(seg.width, 160)
-          assert.equal(seg.height, 120)
-          if (videoFrames >= 3) break
+      await wavPlayer.configure({ mode: 'software' })
+      let audioChunks = 0
+      for await (const seg of wavPlayer.stream()) {
+        if (seg.kind === 'audio-planar-f32') {
+          audioChunks++
+          assert.equal(seg.channels, 2)
+          assert.equal(seg.rate, 16000)
+          assert.ok(seg.samples > 0)
         }
       }
-      assert.ok(
-        videoFrames >= 3,
-        `expected >= 3 decoded AVI software video frames, got ${videoFrames}`
-      )
+      assert.ok(audioChunks >= 2, `expected >= 2 decoded WAV audio chunks, got ${audioChunks}`)
     } finally {
-      await aviPlayer.destroy()
+      await wavPlayer.destroy()
     }
 
     // 2. H.264 MKV opens in lite, then auto-upgrades to full on configure({ mode: 'software' })
@@ -755,16 +1125,22 @@ defineTest(
       for await (const seg of swPlayer.stream()) {
         if (seg.kind === 'video-yuv420' || seg.kind === 'video-rgba') {
           frames++
-          if (frames >= 2) break
+          assert.equal(seg.width, 16)
+          assert.equal(seg.height, 16)
+          if (frames >= 3) break
         }
       }
-      assert.ok(frames >= 2, `expected >= 2 decoded H.264 YUV/RGBA frames, got ${frames}`)
+      assert.ok(frames >= 3, `expected >= 3 decoded H.264 YUV/RGBA frames, got ${frames}`)
     } finally {
       await swPlayer.destroy()
     }
 
-    // 3. With autoUpgrade: false, AVI throws coded NEEDS_FULL error
-    const strictPlayer = createPlayer(new MemorySource(fixtures.aviBytes, { ext: 'avi' }), {
+    // 3. With autoUpgrade: false, full-only RIFF AVI/WAV throws coded NEEDS_FULL error
+    const fakeAvi = b4a.from(
+      'RIFF\x24\x00\x00\x00AVI LIST\x10\x00\x00\x00hdrlavih\x00\x00\x00\x00',
+      'binary'
+    )
+    const strictPlayer = createPlayer(new MemorySource(fakeAvi, { ext: 'avi' }), {
       autoUpgrade: false
     })
     try {

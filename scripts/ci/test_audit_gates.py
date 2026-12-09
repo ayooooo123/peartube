@@ -1483,43 +1483,70 @@ class AuditGatesTest(unittest.TestCase):
         """Gate workflows must never skip a step when a gate script, rule file, or baseline is missing."""
         import re
 
-        if_hashfiles_re = re.compile(r"^\s*if\s*:.*hashFiles\s*\(", re.IGNORECASE)
+        # `if:` as a step/job key or as the first key of a list item (`- if:`).
+        if_key_re = re.compile(r"^(\s*(?:-\s+)?)if\s*:(.*)$")
+        hashfiles_re = re.compile(r"hashFiles\s*\(", re.IGNORECASE)
         shell_file_test_re = re.compile(
             r"(?:\[\s*!?\s*-[efdrs]\b|\[\[\s*!?\s*-[efdrs]\b|\btest\s+(?:!\s+)?-[efdrs]\b)"
         )
 
         def find_skip_guards(text: str) -> list[str]:
             hits: list[str] = []
-            for lineno, line in enumerate(text.splitlines(), 1):
+            lines = text.splitlines()
+            for idx, line in enumerate(lines):
                 stripped = line.lstrip()
                 if stripped.startswith("#"):
                     continue
-                if if_hashfiles_re.search(line):
-                    hits.append(f"line {lineno}: hashFiles() in if condition: {stripped}")
+                key = if_key_re.match(line)
+                if key:
+                    # The condition is the rest of the line plus every more-indented continuation line
+                    # (folded `>-` or literal `|` block scalars and multi-line plain scalars).
+                    key_col = len(key.group(1))
+                    condition = [key.group(2)]
+                    for cont in lines[idx + 1:]:
+                        if cont.strip() and len(cont) - len(cont.lstrip()) <= key_col:
+                            break
+                        condition.append(cont)
+                    if hashfiles_re.search("\n".join(condition)):
+                        hits.append(f"line {idx + 1}: hashFiles() in if condition: {stripped}")
                 if shell_file_test_re.search(line):
-                    hits.append(f"line {lineno}: shell file-exists check: {stripped}")
+                    hits.append(f"line {idx + 1}: shell file-exists check: {stripped}")
             return hits
 
         # Positive controls: synthetic bad workflows MUST be flagged.
         self.assertTrue(find_skip_guards("      - name: Run\n        if: hashFiles('scripts/ci/foo.py') != ''\n"))
+        self.assertTrue(find_skip_guards("      - name: Run\n        if: >-\n          hashFiles('scripts/ci/foo.py') != ''\n        run: x\n"))
+        self.assertTrue(find_skip_guards("      - if: hashFiles('sgconfig.audit.yml') != ''\n        run: x\n"))
         self.assertTrue(find_skip_guards("        run: |\n          if [ ! -f scripts/ci/foo.py ]; then exit 0; fi\n"))
         self.assertTrue(find_skip_guards("        run: '[[ -e .github/baselines/g2.json ]] && run'\n"))
         self.assertTrue(find_skip_guards("        run: test -f sgconfig.audit.yml || exit 0\n"))
+        # Negative controls: ordinary conditions and a hashFiles() cache key outside any `if:` MUST NOT be flagged.
+        self.assertEqual(find_skip_guards("      - if: github.event_name == 'pull_request'\n        run: echo ok\n"), [])
+        self.assertEqual(
+            find_skip_guards("      - uses: actions/cache@v4\n        if: always()\n        with:\n          key: x-${{ hashFiles('Cargo.lock') }}\n"),
+            [],
+        )
 
-        # Real repository gate workflows MUST exist and have zero skip guards and zero pull_request_target.
+        # Real gate workflows MUST exist and have zero skip guards and zero pull_request_target. A gate workflow is
+        # audit-gates.yml, audit-gate-g1.yml, or any other workflow that runs a gate script (for example the G2 Clippy
+        # steps in compile-gates.yml or ci.yml).
         repo_root = SCRIPTS_DIR.parent.parent
         wf_dir = repo_root / ".github" / "workflows"
         self.assertFalse(
             (wf_dir / "audit-gates-static.yml").exists(),
             "audit-gates-static.yml must not exist after pull_request cutover",
         )
-        for wf_name in ("audit-gates.yml", "audit-gate-g1.yml"):
-            wf_path = wf_dir / wf_name
-            self.assertTrue(wf_path.is_file(), f"Missing gate workflow: {wf_path}")
+        required = ("audit-gates.yml", "audit-gate-g1.yml")
+        for wf_name in required:
+            self.assertTrue((wf_dir / wf_name).is_file(), f"Missing gate workflow: {wf_dir / wf_name}")
+        gate_script_re = re.compile(r"scripts/ci/(?:check_[a-z_]+|test_audit_gates)\.py")
+        for wf_path in sorted([*wf_dir.glob("*.yml"), *wf_dir.glob("*.yaml")]):
             content = wf_path.read_text(encoding="utf-8")
-            self.assertNotIn("pull_request_target", content, f"{wf_name} must not use pull_request_target")
+            if wf_path.name not in required and not gate_script_re.search(content):
+                continue
+            self.assertNotIn("pull_request_target", content, f"{wf_path.name} must not use pull_request_target")
             hits = find_skip_guards(content)
-            self.assertEqual(hits, [], f"{wf_name} contains forbidden missing-file skip guard(s): {hits}")
+            self.assertEqual(hits, [], f"{wf_path.name} contains forbidden missing-file skip guard(s): {hits}")
 
 
 if __name__ == "__main__":

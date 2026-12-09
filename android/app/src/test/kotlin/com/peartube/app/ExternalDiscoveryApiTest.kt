@@ -355,6 +355,32 @@ class ExternalDiscoveryApiTest {
             .put("playabilityStatus", JSONObject().put("status", "LOGIN_REQUIRED"))
             .toString()
         assertEquals(null, ExternalDiscoveryApi.parseYouTubeAudioStream(unplayable, "abc123XYZ89"))
+
+        val botBlocked = JSONObject()
+            .put(
+                "playabilityStatus",
+                JSONObject()
+                    .put("status", "LOGIN_REQUIRED")
+                    .put("reason", "Sign in to confirm you’re not a bot"),
+            )
+            .toString()
+        val botOutcome = ExternalDiscoveryApi.parseYouTubeAudioStreamOutcome(botBlocked, "abc123XYZ89")
+        assertEquals(null, botOutcome.stream)
+        assertTrue(botOutcome.networkBlocked)
+        assertTrue(botOutcome.errorMessage.orEmpty().contains("bot check", ignoreCase = true))
+
+        val ageGated = JSONObject()
+            .put(
+                "playabilityStatus",
+                JSONObject()
+                    .put("status", "LOGIN_REQUIRED")
+                    .put("reason", "Sign in to confirm your age"),
+            )
+            .toString()
+        val ageOutcome = ExternalDiscoveryApi.parseYouTubeAudioStreamOutcome(ageGated, "abc123XYZ89")
+        assertEquals(null, ageOutcome.stream)
+        assertEquals(false, ageOutcome.networkBlocked)
+        assertTrue(ageOutcome.errorMessage.orEmpty().contains("age", ignoreCase = true))
     }
 
     @Test

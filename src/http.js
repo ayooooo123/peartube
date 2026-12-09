@@ -204,6 +204,123 @@ function contentDispositionFor(rawTitle, ext) {
 }
 
 // Single HTTP surface for relays AND local client daemons: /v1 API, SSE events, Stremio v3 addon, and M3U playlist.
+const HEX64 = /^[0-9a-f]{64}$/i
+
+async function syncSourceAddToAccount(n, source) {
+  if (!n?.accountSyncStatus || !n?.accountPut || !source || source.primary) return
+  const key = String(source.key || '')
+    .trim()
+    .toLowerCase()
+  if (!HEX64.test(key)) return
+  const st = await n.accountSyncStatus().catch(() => null)
+  if (!st?.open || !st?.writable || st?.blindMirror) return
+  const kind = String(source.kind || '').trim() || 'channel'
+  const alias = String(source.alias || '').trim()
+  await n
+    .accountPut(`source:${key}`, {
+      key,
+      kind,
+      alias,
+      addedAt: Date.now()
+    })
+    .catch(() => {})
+}
+
+async function syncSourceRemoveFromAccount(n, keyRaw) {
+  if (!n?.accountSyncStatus || !n?.accountDelete) return
+  const key = String(keyRaw || '')
+    .trim()
+    .toLowerCase()
+  if (!HEX64.test(key)) return
+  const st = await n.accountSyncStatus().catch(() => null)
+  if (!st?.open || !st?.writable || st?.blindMirror) return
+  await n.accountDelete(`source:${key}`).catch(() => {})
+}
+
+export async function reconcileRelaySourcesWithAccount(
+  node,
+  { backfilledAccounts = null, onLocalChanged = null } = {}
+) {
+  if (!node?.accountSyncStatus || !node?.accountState || !node?.listSources) return false
+  const st = await node.accountSyncStatus().catch(() => null)
+  if (!st?.open || st?.blindMirror) return false
+  const acc = await node.accountState().catch(() => null)
+  if (!acc) return false
+
+  const remoteByKey = new Map()
+  for (const item of Array.isArray(acc.sources) ? acc.sources : []) {
+    const key = String(item?.key || '')
+      .trim()
+      .toLowerCase()
+    if (!HEX64.test(key)) continue
+    remoteByKey.set(key, {
+      kind: String(item?.kind || '').trim() || 'channel',
+      alias: String(item?.alias || '').trim()
+    })
+  }
+  const tombstones = acc.tombstones && typeof acc.tombstones === 'object' ? acc.tombstones : {}
+
+  const localList = node.listSources() || []
+  let primaryKey = ''
+  const localByKey = new Map()
+  for (const src of localList) {
+    const key = String(src?.key || '')
+      .trim()
+      .toLowerCase()
+    if (src?.primary) primaryKey = key
+    else if (HEX64.test(key)) localByKey.set(key, src)
+  }
+
+  let localChanged = false
+  for (const [key, remote] of remoteByKey.entries()) {
+    if (key === primaryKey) continue
+    const existing = localByKey.get(key)
+    const needsAdd = !existing || (remote.alias && existing.alias !== remote.alias)
+    if (needsAdd && node.addSource) {
+      const ok = await node
+        .addSource({
+          key,
+          kind: remote.kind,
+          ...(remote.alias ? { alias: remote.alias } : {})
+        })
+        .then(() => true)
+        .catch(() => false)
+      if (ok) localChanged = true
+    }
+  }
+
+  for (const key of localByKey.keys()) {
+    if (!remoteByKey.has(key) && Object.hasOwn(tombstones, `source:${key}`) && node.removeSource) {
+      const res = await node.removeSource(key).catch(() => null)
+      if (res?.removed) localChanged = true
+    }
+  }
+
+  if (st.writable && st.accountKey && node.accountPut) {
+    const shouldBackfill = !backfilledAccounts || !backfilledAccounts.has(st.accountKey)
+    if (shouldBackfill) {
+      backfilledAccounts?.add(st.accountKey)
+      const now = Date.now()
+      for (const [key, src] of localByKey.entries()) {
+        if (remoteByKey.has(key) || Object.hasOwn(tombstones, `source:${key}`)) continue
+        await node
+          .accountPut(`source:${key}`, {
+            key,
+            kind: String(src?.kind || '').trim() || 'channel',
+            alias: String(src?.alias || '').trim(),
+            addedAt: now
+          })
+          .catch(() => {})
+      }
+    }
+  }
+
+  if (localChanged) {
+    await onLocalChanged?.(node.listSources())
+  }
+  return localChanged
+}
+
 export function createApi(state) {
   const sse = new Set()
   // What each stream holds (container, duration, tracks), read once from its header. A header that could not be
@@ -761,6 +878,7 @@ export function createApi(state) {
       const n = requireNode(node)
       const payload = await body(req)
       const source = await n.addSource(payload)
+      await syncSourceAddToAccount(n, source)
       await state.onSourcesChanged?.(n.listSources())
       return { source, sources: n.listSources() }
     }
@@ -768,6 +886,7 @@ export function createApi(state) {
     if (srcMatch && req.method === 'DELETE') {
       const n = requireNode(node)
       const res = await n.removeSource(srcMatch[1])
+      if (res?.removed) await syncSourceRemoveFromAccount(n, srcMatch[1])
       await state.onSourcesChanged?.(n.listSources())
       return { ...res, sources: n.listSources() }
     }
@@ -792,9 +911,10 @@ export function createApi(state) {
       }
       const n = requireNode(node)
       const res = await n.openUri(uri)
-      if (res.action === 'source' || res.action === 'access')
+      if (res.action === 'source' || res.action === 'access') {
+        await syncSourceAddToAccount(n, res.source)
         await state.onSourcesChanged?.(n.listSources())
-      else if (res.action === 'meta') {
+      } else if (res.action === 'meta') {
         await state.onMetaSourcesChanged?.(n.meta?.listSources?.() || [])
         srv.notify('update')
       }
@@ -1348,7 +1468,59 @@ export function createApi(state) {
       }
     }
   }
+  const backfilledSourcesAccounts = new Set()
+  const hookedAccountNodes = new WeakSet()
+  let unsubAccountChange = null
+  const clearAccountChangeSub = () => {
+    if (typeof unsubAccountChange !== 'function') return
+    const unsub = unsubAccountChange
+    unsubAccountChange = null
+    try {
+      unsub()
+    } catch (err) {
+      void err
+    }
+  }
+  const attachRelayNode = (n) => {
+    if (!n || typeof state?.onSourcesChanged !== 'function' || hookedAccountNodes.has(n)) return
+    hookedAccountNodes.add(n)
+    const runSync = () =>
+      reconcileRelaySourcesWithAccount(n, {
+        backfilledAccounts: backfilledSourcesAccounts,
+        onLocalChanged: async (list) => {
+          await state.onSourcesChanged?.(list)
+          srv.notify('update')
+        }
+      }).catch(() => {})
+    clearAccountChangeSub()
+    const unsub = n.onAccountChange?.(() => {
+      runSync()
+    })
+    if (typeof unsub === 'function') unsubAccountChange = unsub
+    runSync()
+  }
+  if (state && typeof state.onSourcesChanged === 'function') {
+    const desc = Object.getOwnPropertyDescriptor(state, 'node')
+    if (desc && desc.configurable && !desc.get && !desc.set) {
+      let currentNode = desc.value
+      Object.defineProperty(state, 'node', {
+        configurable: true,
+        enumerable: desc.enumerable,
+        get() {
+          return currentNode
+        },
+        set(next) {
+          currentNode = next
+          if (next) attachRelayNode(next)
+        }
+      })
+      if (currentNode) attachRelayNode(currentNode)
+    } else if (state.node) {
+      attachRelayNode(state.node)
+    }
+  }
   srv.once('close', () => {
+    clearAccountChangeSub()
     for (const res of sse) res.end()
     sse.clear()
   })

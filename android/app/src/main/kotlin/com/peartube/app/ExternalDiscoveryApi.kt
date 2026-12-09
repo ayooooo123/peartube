@@ -194,6 +194,12 @@ data class ResolvedAudioStream(
     val watchUrl: String,
 )
 
+data class AudioStreamResolveOutcome(
+    val stream: ResolvedAudioStream? = null,
+    val errorMessage: String? = null,
+    val networkBlocked: Boolean = false,
+)
+
 data class RadioTrackSuggestion(
     val videoId: String,
     val title: String,
@@ -2355,13 +2361,18 @@ object ExternalDiscoveryApi {
     suspend fun resolveYouTubeAudioStream(
         videoId: String,
         totalTimeoutMs: Long = RESOLVE_AUDIO_TIMEOUT_MS,
-    ): ResolvedAudioStream? = withContext(Dispatchers.IO) {
-        if (failClosedMeta) return@withContext null
+    ): ResolvedAudioStream? = resolveYouTubeAudioStreamOutcome(videoId, totalTimeoutMs).stream
+
+    suspend fun resolveYouTubeAudioStreamOutcome(
+        videoId: String,
+        totalTimeoutMs: Long = RESOLVE_AUDIO_TIMEOUT_MS,
+    ): AudioStreamResolveOutcome = withContext(Dispatchers.IO) {
+        if (failClosedMeta) return@withContext AudioStreamResolveOutcome()
         val cleanId = videoId.trim()
-        if (cleanId.isEmpty()) return@withContext null
+        if (cleanId.isEmpty()) return@withContext AudioStreamResolveOutcome()
         val now = System.currentTimeMillis()
         resolvedAudioCache[cleanId]?.let { (ts, cached) ->
-            if (now - ts < RESOLVED_AUDIO_TTL_MS) return@withContext cached
+            if (now - ts < RESOLVED_AUDIO_TTL_MS) return@withContext AudioStreamResolveOutcome(stream = cached)
         }
         withTimeoutOrNull(totalTimeoutMs.coerceAtLeast(1L)) {
             // Match ubit's primary client: VISIONOS 1.02 + VISITOR_DATA requires no GVS PO token
@@ -2401,10 +2412,10 @@ object ExternalDiscoveryApi {
                 connectTimeoutMs = AUDIO_PLAYER_CONNECT_TIMEOUT_MS,
                 readTimeoutMs = AUDIO_PLAYER_READ_TIMEOUT_MS,
             )
-            val visionResolved = visionBody?.let { parseYouTubeAudioStream(it, cleanId, YT_VISIONOS_USER_AGENT) }
-            if (visionResolved != null) {
-                resolvedAudioCache[cleanId] = System.currentTimeMillis() to visionResolved
-                return@withTimeoutOrNull visionResolved
+            val visionOutcome = visionBody?.let { parseYouTubeAudioStreamOutcome(it, cleanId, YT_VISIONOS_USER_AGENT) }
+            if (visionOutcome?.stream != null) {
+                resolvedAudioCache[cleanId] = System.currentTimeMillis() to visionOutcome.stream
+                return@withTimeoutOrNull visionOutcome
             }
 
             currentCoroutineContext().ensureActive()
@@ -2436,11 +2447,20 @@ object ExternalDiscoveryApi {
                 ),
                 connectTimeoutMs = AUDIO_PLAYER_CONNECT_TIMEOUT_MS,
                 readTimeoutMs = AUDIO_PLAYER_READ_TIMEOUT_MS,
-            ) ?: return@withTimeoutOrNull null
-            val iosResolved = parseYouTubeAudioStream(iosBody, cleanId, YT_IOS_USER_AGENT) ?: return@withTimeoutOrNull null
-            resolvedAudioCache[cleanId] = System.currentTimeMillis() to iosResolved
-            iosResolved
-        }
+            )
+            val iosOutcome = iosBody?.let { parseYouTubeAudioStreamOutcome(it, cleanId, YT_IOS_USER_AGENT) }
+            if (iosOutcome?.stream != null) {
+                resolvedAudioCache[cleanId] = System.currentTimeMillis() to iosOutcome.stream
+                return@withTimeoutOrNull iosOutcome
+            }
+            val failure = iosOutcome?.takeIf { !it.errorMessage.isNullOrBlank() }
+                ?: visionOutcome?.takeIf { !it.errorMessage.isNullOrBlank() }
+            if (failure != null) {
+                logDiscoverWarn("YouTube audio resolve refused for $cleanId: ${failure.errorMessage}")
+                return@withTimeoutOrNull failure
+            }
+            AudioStreamResolveOutcome()
+        } ?: AudioStreamResolveOutcome()
     }
 
     /** Pre-warms YouTube VISITOR_DATA via lightweight sw.js_data so Track 0 stream resolution skips a round-trip. */
@@ -2530,15 +2550,18 @@ object ExternalDiscoveryApi {
         return VISITOR_DATA_RE.find(html)?.groupValues?.getOrNull(1)?.trim().orEmpty()
     }
 
-    suspend fun resolveFullSongStream(artist: String, title: String): ResolvedAudioStream? = withContext(Dispatchers.IO) {
-        if (failClosedMeta) return@withContext null
+    suspend fun resolveFullSongStream(artist: String, title: String): ResolvedAudioStream? =
+        resolveFullSongStreamOutcome(artist, title).stream
+
+    suspend fun resolveFullSongStreamOutcome(artist: String, title: String): AudioStreamResolveOutcome = withContext(Dispatchers.IO) {
+        if (failClosedMeta) return@withContext AudioStreamResolveOutcome()
         val cleanArtist = artist.trim()
         val cleanTitle = title.trim()
-        if (cleanArtist.isEmpty() && cleanTitle.isEmpty()) return@withContext null
+        if (cleanArtist.isEmpty() && cleanTitle.isEmpty()) return@withContext AudioStreamResolveOutcome()
         val cacheKey = "${cleanArtist.lowercase(Locale.ROOT)}|${cleanTitle.lowercase(Locale.ROOT)}"
         val now = System.currentTimeMillis()
         resolvedAudioCache[cacheKey]?.let { (ts, cached) ->
-            if (now - ts < RESOLVED_AUDIO_TTL_MS) return@withContext cached
+            if (now - ts < RESOLVED_AUDIO_TTL_MS) return@withContext AudioStreamResolveOutcome(stream = cached)
         }
         val baseQuery = listOf(cleanArtist, cleanTitle).filter { it.isNotEmpty() }.joinToString(" ")
         // Prefer YouTube Music's JSON InnerTube search for official album audio tracks;
@@ -2560,13 +2583,15 @@ object ExternalDiscoveryApi {
             }
             val pick = candidates.firstOrNull { (parseDurationTextSeconds(it.durationText) ?: 0) >= 60 }
                 ?: candidates.firstOrNull()
-                ?: return@withContext null
+                ?: return@withContext AudioStreamResolveOutcome()
             pick.videoId
         }
         currentCoroutineContext().ensureActive()
-        val resolved = resolveYouTubeAudioStream(videoId) ?: return@withContext null
-        resolvedAudioCache[cacheKey] = System.currentTimeMillis() to resolved
-        resolved
+        val outcome = resolveYouTubeAudioStreamOutcome(videoId)
+        if (outcome.stream != null) {
+            resolvedAudioCache[cacheKey] = System.currentTimeMillis() to outcome.stream
+        }
+        outcome
     }
 
     /**
@@ -4511,12 +4536,39 @@ object ExternalDiscoveryApi {
         body: String,
         videoId: String,
         userAgent: String = YT_VISIONOS_USER_AGENT,
-    ): ResolvedAudioStream? {
+    ): ResolvedAudioStream? = parseYouTubeAudioStreamOutcome(body, videoId, userAgent).stream
+
+    internal fun parseYouTubeAudioStreamOutcome(
+        body: String,
+        videoId: String,
+        userAgent: String = YT_VISIONOS_USER_AGENT,
+    ): AudioStreamResolveOutcome {
         return try {
             val root = JSONObject(body)
-            val status = root.optJSONObject("playabilityStatus")?.optString("status").orEmpty()
-            if (status != "OK") return null
-            val formats = root.optJSONObject("streamingData")?.optJSONArray("adaptiveFormats") ?: return null
+            val playability = root.optJSONObject("playabilityStatus")
+            val status = playability?.optString("status").orEmpty().trim()
+            if (status != "OK") {
+                val reason = playability?.optString("reason").orEmpty().trim()
+                val isBotCheck = reason.contains("not a bot", ignoreCase = true)
+                val message = when {
+                    isBotCheck ->
+                        "YouTube is blocking streaming from this network (bot check). Switch VPN or network, or play from your library."
+                    status == "LOGIN_REQUIRED" && reason.isNotBlank() ->
+                        "YouTube refused this track ($reason)."
+                    status == "LOGIN_REQUIRED" ->
+                        "YouTube requires sign-in for this track."
+                    reason.isNotBlank() ->
+                        "YouTube could not play this track: $reason"
+                    else -> null
+                }
+                return AudioStreamResolveOutcome(
+                    stream = null,
+                    errorMessage = message,
+                    networkBlocked = isBotCheck,
+                )
+            }
+            val formats = root.optJSONObject("streamingData")?.optJSONArray("adaptiveFormats")
+                ?: return AudioStreamResolveOutcome()
             data class AudioCand(val url: String, val isMp4: Boolean, val bitrate: Long, val durationMs: Long)
             val allAudio = ArrayList<AudioCand>()
             for (i in 0 until formats.length()) {
@@ -4536,9 +4588,10 @@ object ExternalDiscoveryApi {
                     ),
                 )
             }
-            if (allAudio.isEmpty()) return null
+            if (allAudio.isEmpty()) return AudioStreamResolveOutcome()
             val mp4Pool = allAudio.filter { it.isMp4 }
-            val best = (if (mp4Pool.isNotEmpty()) mp4Pool else allAudio).maxByOrNull { it.bitrate } ?: return null
+            val best = (if (mp4Pool.isNotEmpty()) mp4Pool else allAudio).maxByOrNull { it.bitrate }
+                ?: return AudioStreamResolveOutcome()
             val fallbackDurMs = root.optJSONObject("videoDetails")
                 ?.optString("lengthSeconds")
                 ?.toLongOrNull()
@@ -4546,16 +4599,18 @@ object ExternalDiscoveryApi {
                 ?.times(1000L)
                 ?: 0L
             val durMs = if (best.durationMs > 0L) best.durationMs else fallbackDurMs
-            ResolvedAudioStream(
-                videoId = videoId,
-                streamUrl = best.url,
-                durationMs = durMs,
-                userAgent = userAgent,
-                watchUrl = "https://www.youtube.com/watch?v=$videoId",
+            AudioStreamResolveOutcome(
+                stream = ResolvedAudioStream(
+                    videoId = videoId,
+                    streamUrl = best.url,
+                    durationMs = durMs,
+                    userAgent = userAgent,
+                    watchUrl = "https://www.youtube.com/watch?v=$videoId",
+                ),
             )
         } catch (e: Exception) {
             if (e is CancellationException) throw e
-            null
+            AudioStreamResolveOutcome()
         }
     }
 

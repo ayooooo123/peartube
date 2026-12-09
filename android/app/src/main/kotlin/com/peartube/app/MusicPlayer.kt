@@ -1555,6 +1555,8 @@ class MusicPlayerController(
             }
             var ipcEntry: Entry? = null
             var resolveElapsedMs = 0L
+            var resolveErrorMessage: String? = null
+            var resolveNetworkBlocked = false
             val bridge = ActiveEngineBridge.current()?.takeIf { it.isBinaryRpc }
             val url = if (cachedLocalFile != null) {
                 withContext(Dispatchers.IO) {
@@ -1568,11 +1570,14 @@ class MusicPlayerController(
                     } else {
                         // Lazy resolution for infinite radio tracks: resolve fresh playable audio right on open.
                         val resolveStartMs = System.currentTimeMillis()
-                        val fresh = if (track.externalVideoId.isNotBlank()) {
-                            ExternalDiscoveryApi.resolveYouTubeAudioStream(track.externalVideoId)
+                        val outcome = if (track.externalVideoId.isNotBlank()) {
+                            ExternalDiscoveryApi.resolveYouTubeAudioStreamOutcome(track.externalVideoId)
                         } else {
-                            ExternalDiscoveryApi.resolveFullSongStream(track.artist, track.title)
+                            ExternalDiscoveryApi.resolveFullSongStreamOutcome(track.artist, track.title)
                         }
+                        val fresh = outcome.stream
+                        resolveErrorMessage = outcome.errorMessage
+                        resolveNetworkBlocked = outcome.networkBlocked
                         resolveElapsedMs = (System.currentTimeMillis() - resolveStartMs).coerceAtLeast(0L)
                         if (fresh != null) {
                             val updatedEntry = track.entry.copy(streamUrl = fresh.streamUrl)
@@ -1606,7 +1611,7 @@ class MusicPlayerController(
                     ""
                 } else {
                     if (rawUrl.isBlank()) {
-                        if (ExternalStreamRetryPolicy.shouldAutoSkip(
+                        if (!resolveNetworkBlocked && ExternalStreamRetryPolicy.shouldAutoSkip(
                                 isExternalStream = activeTrack.isExternalStream,
                                 autoSkipDepth = autoSkipDepth,
                                 upNextCount = _state.value.upNextCount,
@@ -1630,7 +1635,7 @@ class MusicPlayerController(
                         _state.value = _state.value.copy(
                             playing = false,
                             buffering = false,
-                            error = "Track stream is not available yet.",
+                            error = resolveErrorMessage ?: "Track stream is not available yet.",
                         )
                         onPlaybackActiveChanged(false)
                         return@launch

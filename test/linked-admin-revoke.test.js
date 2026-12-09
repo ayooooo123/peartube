@@ -93,7 +93,10 @@ test('revokeWriter allows a linked device with vault authority to revoke the sol
   )
 
   // Linked device with vault authority revokes the founding primary writer cleanly.
-  const res = await writersApi.revokeWriter(primaryKey)
+  let res
+  await assert.doesNotReject(async () => {
+    res = await writersApi.revokeWriter(primaryKey)
+  })
   assert.equal(res.revoked, true)
   assert.equal(res.writer, primaryKey)
   assert.equal(updatedCount, 1)

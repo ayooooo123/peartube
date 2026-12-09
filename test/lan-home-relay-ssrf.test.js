@@ -260,31 +260,40 @@ test('runExternalConnectionTest allows LAN homeRelay and indexers while still bl
   const baseUrl = `http://${lanIp}:${srv.address().port}`
 
   // Positive control: homeRelay test succeeds over LAN IP with allowPrivateUrls=false.
-  const hrRes = await runExternalConnectionTest({
-    saved,
-    torrent: dummyTorrent,
-    allowPrivateUrls: false,
-    kind: 'homeRelay',
-    config: { url: baseUrl }
+  let hrRes
+  await assert.doesNotReject(async () => {
+    hrRes = await runExternalConnectionTest({
+      saved,
+      torrent: dummyTorrent,
+      allowPrivateUrls: false,
+      kind: 'homeRelay',
+      config: { url: baseUrl }
+    })
   })
   assert.equal(hrRes.ok, true)
 
   // Positive control: Stremio and Torznab indexer tests succeed over LAN IP with allowPrivateUrls=false.
-  const stRes = await runExternalConnectionTest({
-    saved,
-    torrent: dummyTorrent,
-    allowPrivateUrls: false,
-    kind: 'indexer',
-    config: { type: 'stremio', url: `${baseUrl}/stremio` }
+  let stRes
+  await assert.doesNotReject(async () => {
+    stRes = await runExternalConnectionTest({
+      saved,
+      torrent: dummyTorrent,
+      allowPrivateUrls: false,
+      kind: 'indexer',
+      config: { type: 'stremio', url: `${baseUrl}/stremio` }
+    })
   })
   assert.equal(stRes.ok, true)
 
-  const tzRes = await runExternalConnectionTest({
-    saved,
-    torrent: dummyTorrent,
-    allowPrivateUrls: false,
-    kind: 'indexer',
-    config: { type: 'torznab', url: `${baseUrl}/torznab` }
+  let tzRes
+  await assert.doesNotReject(async () => {
+    tzRes = await runExternalConnectionTest({
+      saved,
+      torrent: dummyTorrent,
+      allowPrivateUrls: false,
+      kind: 'indexer',
+      config: { type: 'torznab', url: `${baseUrl}/torznab` }
+    })
   })
   assert.equal(tzRes.ok, true)
 
@@ -385,11 +394,14 @@ test('runExternalConnectionTest allows LAN homeRelay and indexers while still bl
     title: 'Matrix'
   })
   assert.equal(searchOut.candidates.length, 1)
-  const savedRelay = await ext.saveToPearTube({
-    candidateId: searchOut.candidates[0].id,
-    id: 'imdb:tt0133093',
-    title: 'Matrix',
-    target: 'relay'
+  let savedRelay
+  await assert.doesNotReject(async () => {
+    savedRelay = await ext.saveToPearTube({
+      candidateId: searchOut.candidates[0].id,
+      id: 'imdb:tt0133093',
+      title: 'Matrix',
+      target: 'relay'
+    })
   })
   assert.equal(savedRelay.target, 'relay')
   assert.equal(savedRelay.job.jobId, 'lan-job-1')

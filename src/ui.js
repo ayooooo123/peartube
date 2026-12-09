@@ -1429,6 +1429,18 @@ export const page = `<!doctype html>
     .page.title-page.has-backdrop { padding-top: 84px; }
     .cinema-hero { height: 210px; }
   }
+  /* Touch targets reach 44 px on phones and coarse pointers without altering fine-pointer desktop sizing. */
+  @media (max-width: 700px), (pointer: coarse) {
+    .btn, .seg-btn, .bar .btn, .bar .add-link, .bar .icon-btn, .bar .more-btn, .bar .theme-toggle, .disc-bcreator .btn, .disc-acts .btn, .src-note .btn, .cinema-stage-acts .btn, .similar-all-btn, .top-acts .btn, #playerModal:not(.mini) .btn, #playerModal:not(.mini) #pSkipPrompt .btn, #playerModal:not(.mini) #pUpNext .btn { min-height: 44px; }
+    #playerModal:not(.mini) #pSkipPrompt .p-skip-dismiss { width: 44px; min-width: 44px; }
+    #playerModal:not(.mini):not(.chrome-hidden) #pSkipPrompt, #playerModal:not(.mini) #pUpNext { bottom: 120px; }
+  }
+  @media (max-width: 650px) {
+    #playerModal:not(.mini):not(.chrome-hidden) #pSkipPrompt, #playerModal:not(.mini) #pUpNext { bottom: 156px; }
+  }
+  @media (pointer: coarse) and (min-width: 760px) {
+    .bar .add-link, .bar .icon-btn, .bar .theme-toggle, .btn.dots { min-width: 44px; }
+  }
   /* ==== end Socratic Craft ==== */
 </style>
 </head>

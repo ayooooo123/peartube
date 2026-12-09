@@ -1608,9 +1608,7 @@ internal fun CatalogDiscoveryShelfRow(
                     modifier = Modifier
                         .width(114.dp)
                         .aspectRatio(2f / 3f)
-                        .clip(shape)
-                        .background(CardBg)
-                        .border(0.75.dp, GlassBorder, shape)
+                        .cardSurface(shape)
                         .clickable { onSeeAll(shelf) },
                     contentAlignment = Alignment.Center,
                 ) {
@@ -1779,7 +1777,7 @@ private fun RecentWatchCard(
                         .padding(7.dp)
                         .clip(RoundedCornerShape(6.dp))
                         .background(GlassBg)
-                        .border(0.5.dp, GlassBorder, RoundedCornerShape(6.dp))
+                        .border(StrokeHairline, OverVideoEdge, RoundedCornerShape(6.dp))
                         .padding(horizontal = 6.dp, vertical = 2.dp),
                 ) {
                     Text(
@@ -2018,7 +2016,7 @@ fun CatalogShelfBrowseScreen(
             }
         }
 
-        HorizontalDivider(color = Line.copy(alpha = 0.55f))
+        HorizontalDivider(thickness = 0.5.dp, color = ListDivider)
 
         BoxWithConstraints(modifier = Modifier.weight(1f).fillMaxWidth()) {
             val columns = if (maxWidth >= 540.dp) 3 else 2
@@ -2256,9 +2254,7 @@ private fun WatchVideoCard(
         Column(
             modifier
                 .fillMaxWidth()
-                .clip(CardShape)
-                .background(CardBg)
-                .border(1.dp, Line, CardShape)
+                .cardSurface(CardShape)
                 .clickable(onClick = onOpen)
                 .padding(12.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -2347,9 +2343,7 @@ private fun WatchVideoCard(
         Column(
             modifier
                 .fillMaxWidth()
-                .clip(CardShape)
-                .background(CardBg)
-                .border(1.dp, Line, CardShape)
+                .cardSurface(CardShape)
                 .clickable(onClick = onOpen),
         ) {
             Row(
@@ -2406,9 +2400,7 @@ private fun ClipCard(
     Row(
         modifier
             .fillMaxWidth()
-            .clip(CardShape)
-            .background(CardBg)
-            .border(1.dp, Line, CardShape)
+            .cardSurface(CardShape)
             .clickable(onClick = onOpen)
             .padding(10.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -2912,9 +2904,7 @@ fun TitleDetailScreen(
                                 Box(
                                     modifier = Modifier
                                         .size(46.dp)
-                                        .clip(CircleShape)
-                                        .background(GlassBg)
-                                        .border(0.75.dp, GlassBorder, CircleShape)
+                                        .cardSurface(CircleShape)
                                         .semantics { contentDescription = "Cast to TV" }
                                         .clickable {
                                             model.openTvsPickerForEntry(
@@ -2931,9 +2921,7 @@ fun TitleDetailScreen(
                                 Box(
                                     modifier = Modifier
                                         .size(46.dp)
-                                        .clip(CircleShape)
-                                        .background(GlassBg)
-                                        .border(0.75.dp, GlassBorder, CircleShape)
+                                        .cardSurface(CircleShape)
                                         .semantics { contentDescription = "More options" }
                                         .clickable { primaryMenuOpen = true },
                                     contentAlignment = Alignment.Center,
@@ -3154,10 +3142,7 @@ fun TitleDetailScreen(
                                 Box(
                                     modifier = Modifier
                                         .clip(PillShape)
-                                        .background(if (selected) Pearl else GlassBg)
-                                        .then(
-                                            if (selected) Modifier else Modifier.border(0.75.dp, GlassBorder, PillShape),
-                                        )
+                                        .background(if (selected) Pearl else CardElevated)
                                         .clickable {
                                             selectedSeason = s
                                             selectedCatalogSeason = s
@@ -3378,7 +3363,7 @@ fun TitleDetailScreen(
                 .size(38.dp)
                 .clip(CircleShape)
                 .background(Bg.copy(alpha = 0.56f))
-                .border(0.75.dp, GlassBorder, CircleShape)
+                .border(StrokeHairline, OverVideoEdge, CircleShape)
                 .semantics { contentDescription = "Back" }
                 .clickable(onClick = onBack),
             contentAlignment = Alignment.Center,
@@ -3461,9 +3446,7 @@ private fun CleanEpisodeRow(
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = 20.dp)
-            .clip(CardShape)
-            .background(CardBg)
-            .border(0.75.dp, Line.copy(alpha = 0.7f), CardShape)
+            .cardSurface(CardShape)
             .clickable { onPlay() },
     ) {
         Row(
@@ -3688,9 +3671,7 @@ private fun FileVersionRow(
         Modifier
             .fillMaxWidth()
             .padding(horizontal = 20.dp)
-            .clip(CardShape)
-            .background(CardBg)
-            .border(0.75.dp, Line.copy(alpha = 0.7f), CardShape)
+            .cardSurface(CardShape)
             .clickable { model.playEntry(entry) },
     ) {
         Row(
@@ -3815,6 +3796,6 @@ private fun CatalogEpisodeRow(
             onQueue = onQueue,
             onSources = onSources,
         )
-        HorizontalDivider(color = Line.copy(alpha = 0.35f))
+        HorizontalDivider(thickness = 0.5.dp, color = ListDivider)
     }
 }

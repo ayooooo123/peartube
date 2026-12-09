@@ -1041,7 +1041,7 @@ private fun RoutesCard(
                 }
             }
         }
-        HorizontalDivider(color = Line)
+        HorizontalDivider(color = ListDivider, thickness = 0.5.dp)
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             Text("Storage kept", color = Dim, fontSize = 13.sp)
             Text(

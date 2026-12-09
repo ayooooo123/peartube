@@ -119,9 +119,7 @@ private fun ChapterNowCard(
     Row(
         Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(14.dp))
-            .background(Color.Black.copy(alpha = 0.36f))
-            .border(1.dp, Line, RoundedCornerShape(14.dp))
+            .cardSurface(RoundedCornerShape(14.dp))
             .padding(10.dp),
         horizontalArrangement = Arrangement.spacedBy(10.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -313,7 +311,7 @@ private fun ChapterTitle(chapter: Chapter, idx: Int, dim: Boolean = false) {
                 color = Ink,
                 fontSize = 9.sp,
                 fontWeight = FontWeight.Bold,
-                modifier = Modifier.clip(RoundedCornerShape(50)).border(1.dp, GlassBorder, RoundedCornerShape(50)).padding(horizontal = 6.dp, vertical = 1.dp),
+                modifier = Modifier.clip(RoundedCornerShape(50)).background(CardElevated).padding(horizontal = 6.dp, vertical = 1.dp),
             )
         }
     }

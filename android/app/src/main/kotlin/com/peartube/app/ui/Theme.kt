@@ -3,6 +3,7 @@ package com.peartube.app.ui
 import android.content.ClipData
 import android.content.ClipboardManager
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -28,6 +29,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -122,11 +124,10 @@ val PearlRim = Color(0xFF474B59)
 val MiniScrim = Color(0x9906070A)
 val MiniButtonBg = Color(0x9912151F)
 val OverlayPanelBg = Color(0xF20B0D14)
-val OpticalFrameDarkHairline = Color(0x2E8C91A0) // rgba(140, 145, 160, 0.18)
 val OpticalFrameDarkHighlightTop = Color(0x36FFFFFF) // #FFFFFF subtle top light roll-off on OLED
 val OpticalFrameDarkHighlightMid = Color(0x24EBEBEB) // #EBEBEB mid roll-off into neutral hairline
 val OpticalFrameLightHairline = Color(0x1A0D1016) // rgba(13, 16, 22, 0.10)
-val ScrubberTrack = Color(0xFF222634)
+val ScrubberTrack = Line
 val ScrubberBufferGlow = Color(0x47EAE6DD) // 28% Pearl buffered/cached-ahead glow
 val ScrubberBufferEdge = Color(0x70EAE6DD) // subtle luminous weave crest for >=3:1 visibility
 
@@ -138,9 +139,19 @@ val HeroShape = RoundedCornerShape(22.dp)
 val PillShape = RoundedCornerShape(999.dp)
 
 /**
+ * Borderless tonal card surface (`design/ui-contract.json` "borders").
+ * Cards and panels sitting directly on [Bg] or [CardBg] default to [CardElevated] (1.25:1 on [Bg])
+ * with no resting border.
+ */
+fun Modifier.cardSurface(
+    shape: Shape = CardShape,
+    level: Color = CardElevated,
+): Modifier = this.clip(shape).background(level)
+
+/**
  * Law 1 — Optical Frame: crisp physical 1px bidirectional hairline strictly bound to the artwork rect.
- * Dark OLED uses rgba(140,145,160,0.18) with a subtle #FFFFFF -> #EBEBEB top highlight roll-off;
- * Light mode uses rgba(13,16,22,0.10) with zero roll-off.
+ * Dark OLED uses [ArtEdge] (rgba(140,145,160,0.18)) with a subtle #FFFFFF -> #EBEBEB top highlight roll-off;
+ * Light mode uses rgba(13,16,22,0.10) with zero roll-off. Do not use on cards or panels; use [cardSurface].
  */
 @Composable
 fun Modifier.opticalFrame(
@@ -154,8 +165,8 @@ fun Modifier.opticalFrame(
             brush = Brush.verticalGradient(
                 0.0f to OpticalFrameDarkHighlightTop,
                 0.18f to OpticalFrameDarkHighlightMid,
-                0.36f to OpticalFrameDarkHairline,
-                1.0f to OpticalFrameDarkHairline,
+                0.36f to ArtEdge,
+                1.0f to ArtEdge,
             ),
             shape = shape,
         )
@@ -260,7 +271,7 @@ fun fieldColors() = OutlinedTextFieldDefaults.colors(
     focusedContainerColor = CardBg,
     unfocusedContainerColor = CardBg,
     focusedBorderColor = Brand,
-    unfocusedBorderColor = Line,
+    unfocusedBorderColor = FieldEdge,
     focusedPlaceholderColor = Dim,
     unfocusedPlaceholderColor = Dim,
     cursorColor = Brand,

@@ -760,7 +760,8 @@ fun HomeScreen(
         if (showMusic && hasVideoSections) {
             item(key = "home-modality-divider") {
                 HorizontalDivider(
-                    color = Line.copy(alpha = 0.5f),
+                    thickness = 0.5.dp,
+                    color = ListDivider,
                     modifier = Modifier.padding(horizontal = 20.dp),
                 )
             }
@@ -2505,7 +2506,8 @@ private fun ThePorchSection(
                 }
                 if (idx < shownRows.lastIndex) {
                     HorizontalDivider(
-                        color = Line.copy(alpha = 0.42f),
+                        thickness = 0.5.dp,
+                        color = ListDivider,
                         modifier = Modifier.padding(horizontal = 20.dp),
                     )
                 }

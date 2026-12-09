@@ -358,9 +358,7 @@ fun SettingsScreen(model: AppModel) {
                                     Column(
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .clip(CardShape)
-                                            .background(CardBg)
-                                            .opticalFrame(CardShape)
+                                            .cardSurface(CardShape)
                                             .drawBehind {
                                                 drawRect(vaultAccent, Offset.Zero, Size(size.width, 2.5.dp.toPx()))
                                             }
@@ -486,7 +484,7 @@ fun SettingsScreen(model: AppModel) {
                                     }
                                     Column(verticalArrangement = Arrangement.spacedBy(0.dp)) {
                                         linkedWriters.forEachIndexed { idx, writer ->
-                                            if (idx > 0) HorizontalDivider(thickness = 0.5.dp, color = Line.copy(alpha = 0.45f))
+                                            if (idx > 0) HorizontalDivider(thickness = 0.5.dp, color = ListDivider)
                                             val customAlias = writer.alias.takeIf { it.isNotBlank() && !it.equals("primary", ignoreCase = true) }
                                             val label = customAlias ?: if (writer.selfDevice) "This device" else "Device ${writer.key.take(6)}"
                                             val canRemove = !writer.selfDevice && (!writer.role.equals("owner", ignoreCase = true) || ownerCount > 1)
@@ -603,9 +601,7 @@ fun SettingsScreen(model: AppModel) {
                                             modifier = Modifier
                                                 .weight(1f)
                                                 .heightIn(min = 44.dp)
-                                                .clip(PillShape)
-                                                .background(CardBg)
-                                                .opticalFrame(PillShape)
+                                                .cardSurface(PillShape)
                                                 .tactilePress(enabled = !pairBusy) { model.openLinkDeviceSheet() }
                                                 .padding(horizontal = 10.dp, vertical = 4.dp),
                                             contentAlignment = Alignment.Center,
@@ -642,9 +638,7 @@ fun SettingsScreen(model: AppModel) {
                                     Column(
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .clip(CardShape)
-                                            .background(CardBg)
-                                            .opticalFrame(CardShape),
+                                            .cardSurface(CardShape),
                                     ) {
                                         GroupedTrayRow(
                                             title = "Channel Keys",
@@ -655,7 +649,7 @@ fun SettingsScreen(model: AppModel) {
                                         HorizontalDivider(
                                             modifier = Modifier.padding(horizontal = 16.dp),
                                             thickness = 0.5.dp,
-                                            color = Line.copy(alpha = 0.55f),
+                                            color = ListDivider,
                                         )
                                         GroupedTrayRow(
                                             title = "Soulseek Network",
@@ -688,11 +682,10 @@ fun SettingsScreen(model: AppModel) {
                                             modifier = Modifier
                                                 .weight(1f)
                                                 .height(114.dp)
-                                                .clip(lanShape)
-                                                .background(if (lan) CardElevated else CardBg)
+                                                .cardSurface(lanShape)
                                                 .then(
                                                     if (lan) Modifier.border(0.75.dp, Accent.copy(alpha = 0.45f), lanShape)
-                                                    else Modifier.opticalFrame(lanShape),
+                                                    else Modifier,
                                                 )
                                                 .tactilePress { lan = !lan }
                                                 .padding(14.dp),
@@ -718,11 +711,10 @@ fun SettingsScreen(model: AppModel) {
                                             modifier = Modifier
                                                 .weight(1f)
                                                 .height(114.dp)
-                                                .clip(privShape)
-                                                .background(if (privateRouting) CardElevated else CardBg)
+                                                .cardSurface(privShape)
                                                 .then(
                                                     if (privateRouting) Modifier.border(0.75.dp, Warn.copy(alpha = 0.55f), privShape)
-                                                    else Modifier.opticalFrame(privShape),
+                                                    else Modifier,
                                                 )
                                                 .tactilePress { privateRouting = !privateRouting }
                                                 .padding(14.dp),
@@ -777,9 +769,7 @@ fun SettingsScreen(model: AppModel) {
                                     Column(
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .clip(CardShape)
-                                            .background(CardBg)
-                                            .opticalFrame(CardShape),
+                                            .cardSurface(CardShape),
                                     ) {
                                         GroupedTrayRow(
                                             title = "P2P Metadata Sources",
@@ -790,7 +780,7 @@ fun SettingsScreen(model: AppModel) {
                                         HorizontalDivider(
                                             modifier = Modifier.padding(horizontal = 16.dp),
                                             thickness = 0.5.dp,
-                                            color = Line.copy(alpha = 0.55f),
+                                            color = ListDivider,
                                         )
                                         Box(modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp)) {
                                             HardwareToggleLine(
@@ -804,7 +794,7 @@ fun SettingsScreen(model: AppModel) {
                                         HorizontalDivider(
                                             modifier = Modifier.padding(horizontal = 16.dp),
                                             thickness = 0.5.dp,
-                                            color = Line.copy(alpha = 0.55f),
+                                            color = ListDivider,
                                         )
                                         Box(modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp)) {
                                             HardwareToggleLine(
@@ -826,9 +816,7 @@ fun SettingsScreen(model: AppModel) {
                                     Column(
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .clip(CardShape)
-                                            .background(CardBg)
-                                            .opticalFrame(CardShape),
+                                            .cardSurface(CardShape),
                                     ) {
                                         GroupedTrayRow(
                                             title = "Blind Relays & Bootstrap",
@@ -839,7 +827,7 @@ fun SettingsScreen(model: AppModel) {
                                         HorizontalDivider(
                                             modifier = Modifier.padding(horizontal = 16.dp),
                                             thickness = 0.5.dp,
-                                            color = Line.copy(alpha = 0.55f),
+                                            color = ListDivider,
                                         )
                                         GroupedTrayRow(
                                             title = "Full Relay Mode",
@@ -982,9 +970,7 @@ fun SettingsScreen(model: AppModel) {
                                     Row(
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .clip(CardShape)
-                                            .background(CardBg)
-                                            .opticalFrame(CardShape)
+                                            .cardSurface(CardShape)
                                             .padding(14.dp),
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -1007,7 +993,7 @@ fun SettingsScreen(model: AppModel) {
                                             Box(
                                                 modifier = Modifier
                                                     .clip(PillShape)
-                                                    .background(CardElevated)
+                                                    .background(Danger.copy(alpha = 0.14f))
                                                     .tactilePress(enabled = !bankBusy) { model.clearSoundFont() }
                                                     .padding(horizontal = 11.dp, vertical = 7.dp),
                                             ) {

@@ -653,10 +653,9 @@ internal fun GlobalRadioHeroCard(
             .fillMaxWidth()
             .clip(CardShape)
             .background(surfaceBrush)
-            .border(
-                width = 1.dp,
-                color = if (isRadioActive) BrandHover.copy(alpha = 0.55f) else GlassBorder,
-                shape = CardShape,
+            .then(
+                if (isRadioActive) Modifier.border(StrokeHairline, BrandHover.copy(alpha = 0.55f), CardShape)
+                else Modifier,
             )
             .clickable(enabled = !loading) {
                 if (isRadioActive) onTogglePlayPause() else onPlayRadio()
@@ -743,9 +742,7 @@ internal fun GlobalRadioHeroCard(
                 Box(
                     modifier = Modifier
                         .size(38.dp)
-                        .clip(CircleShape)
-                        .background(CardBg)
-                        .border(0.75.dp, GlassBorder, CircleShape)
+                        .cardSurface(CircleShape)
                         .clickable(enabled = !loading, onClick = onShuffleFreshMix),
                     contentAlignment = Alignment.Center,
                 ) {
@@ -836,9 +833,7 @@ internal fun MusicFastLaunchStrip(
                     .fillMaxWidth()
                     .padding(horizontal = 20.dp)
                     .height(42.dp)
-                    .clip(PillShape)
-                    .background(CardBg)
-                    .border(0.75.dp, GlassBorder, PillShape)
+                    .cardSurface(PillShape)
                     .clickable(onClick = onSearchMusic)
                     .padding(horizontal = 14.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -930,8 +925,7 @@ private fun FastMusicActionPill(
         modifier = Modifier
             .height(36.dp)
             .clip(PillShape)
-            .background(if (primary) Pearl else CardBg)
-            .then(if (primary) Modifier else Modifier.border(0.75.dp, GlassBorder, PillShape))
+            .background(if (primary) Pearl else CardElevated)
             .clickable(onClick = onClick)
             .padding(horizontal = 13.dp),
         verticalAlignment = Alignment.CenterVertically,

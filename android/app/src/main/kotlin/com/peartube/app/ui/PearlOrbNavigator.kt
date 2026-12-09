@@ -303,9 +303,7 @@ private fun OpticalLoupeNavigator(
                     modifier = Modifier
                         .fillMaxWidth()
                         .shadow(22.dp, RoundedCornerShape(22.dp))
-                        .clip(RoundedCornerShape(22.dp))
-                        .background(CardElevated)
-                        .opticalFrame(RoundedCornerShape(22.dp))
+                        .cardSurface(RoundedCornerShape(22.dp))
                         .padding(horizontal = 10.dp, vertical = 10.dp),
                 ) {
                     UtilityFourUpRow(
@@ -337,7 +335,7 @@ private fun OpticalLoupeNavigator(
                 val rimAccent = when {
                     hasCast -> Accent.copy(alpha = 0.36f)
                     hasMusic -> BrandHover.copy(alpha = 0.34f)
-                    else -> GlassBorder.copy(alpha = 0.28f)
+                    else -> FloatEdge
                 }
 
                 Box(
@@ -346,9 +344,8 @@ private fun OpticalLoupeNavigator(
                         .height(capsuleHeight)
                         .onSizeChanged { if (it.width > 0) barWidthPx = it.width }
                         .shadow(18.dp, capsuleShape)
-                        .clip(capsuleShape)
-                        .background(CardBg)
-                        .border(0.75.dp, rimAccent, capsuleShape)
+                        .cardSurface(capsuleShape)
+                        .border(StrokeHairline, rimAccent, capsuleShape)
                         .pointerInput(dragThresholdPx, lensHitZonePx) {
                             var dragging = false
                             var currentX = 0f
@@ -491,7 +488,7 @@ private fun OpticalLoupeNavigator(
                                     )
                                 }
                                 Spacer(Modifier.width(6.dp))
-                                Box(Modifier.width(0.5.dp).height(26.dp).background(Line))
+                                Box(Modifier.width(0.5.dp).height(26.dp).background(ListDivider))
                                 if (hasCast) {
                                     FusedIslandCastStrip(
                                         model = model,
@@ -669,9 +666,8 @@ private fun HiFiMonolithNavigator(
                 .padding(horizontal = 10.dp, vertical = 10.dp)
                 .onSizeChanged { if (it.height > 0 && !expanded) onHeightChanged(it.height) }
                 .shadow(24.dp, monolithShape)
-                .clip(monolithShape)
-                .background(CardBg)
-                .opticalFrame(monolithShape)
+                .cardSurface(monolithShape)
+                .border(StrokeHairline, FloatEdge, monolithShape)
                 .animateContentSize(spring(dampingRatio = 0.80f, stiffness = 480f)),
         ) {
             // Precision Top Status Filament / Pull Handle (pull up or tap to morph Utilities in place!)
@@ -740,7 +736,7 @@ private fun HiFiMonolithNavigator(
                         onOpenHood = { onExpandedChange(false); onOpenHood() },
                         onOpenSettings = { onExpandedChange(false); onOpenSettings() },
                     )
-                    HorizontalDivider(thickness = 0.5.dp, color = Line)
+                    HorizontalDivider(thickness = 0.5.dp, color = ListDivider)
                 }
             }
 
@@ -1079,9 +1075,7 @@ private fun KineticPendulumNavigator(
                     modifier = Modifier
                         .widthIn(max = 310.dp)
                         .shadow(24.dp, RoundedCornerShape(24.dp))
-                        .clip(RoundedCornerShape(24.dp))
-                        .background(CardElevated)
-                        .opticalFrame(RoundedCornerShape(24.dp))
+                        .cardSurface(RoundedCornerShape(24.dp))
                         .padding(12.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
@@ -1113,7 +1107,7 @@ private fun KineticPendulumNavigator(
                             )
                         }
                     }
-                    HorizontalDivider(thickness = 0.5.dp, color = Line)
+                    HorizontalDivider(thickness = 0.5.dp, color = ListDivider)
                     // Slim 3-action footer (Node HUD is already on the top-right bar; handedness lives in Settings -> Media)
                     Row(
                         modifier = Modifier.fillMaxWidth(),

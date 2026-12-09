@@ -1121,9 +1121,7 @@ fun TonightsPickDialog(
                     .fillMaxWidth()
                     .padding(horizontal = 20.dp)
                     .shadow(28.dp, PeekCardShape)
-                    .clip(PeekCardShape)
-                    .background(CardBg)
-                    .border(1.dp, FloatingDockBorder, PeekCardShape)
+                    .cardSurface(PeekCardShape)
                     .clickable(
                         interactionSource = remember { MutableInteractionSource() },
                         indication = null,
@@ -1295,8 +1293,7 @@ private fun TonightsPickCardBody(
             Box(
                 modifier = Modifier
                     .clip(PillShape)
-                    .background(GlassBg)
-                    .border(0.75.dp, GlassBorder, PillShape)
+                    .background(CardBg)
                     .padding(horizontal = 8.dp, vertical = 2.dp),
             ) {
                 Text(
@@ -1322,8 +1319,8 @@ private fun TonightsPickCardBody(
                         .background(
                             Brush.verticalGradient(
                                 0.0f to topGlow,
-                                0.80f to CardBg.copy(alpha = 0.85f),
-                                1.0f to CardBg,
+                                0.80f to CardElevated.copy(alpha = 0.85f),
+                                1.0f to CardElevated,
                             ),
                         )
                         .padding(vertical = 12.dp),
@@ -1370,7 +1367,7 @@ private fun TonightsPickCardBody(
                             drawRect(
                                 Brush.verticalGradient(
                                     0.0f to Color.hsl(hue.toFloat(), 0.48f, 0.24f),
-                                    1.0f to CardBg,
+                                    1.0f to CardElevated,
                                 ),
                             )
                         }
@@ -1379,8 +1376,8 @@ private fun TonightsPickCardBody(
                         drawRect(
                             Brush.verticalGradient(
                                 0.0f to Color.Transparent,
-                                0.62f to CardBg.copy(alpha = 0.55f),
-                                1.0f to CardBg,
+                                0.62f to CardElevated.copy(alpha = 0.55f),
+                                1.0f to CardElevated,
                             ),
                         )
                     }
@@ -1573,10 +1570,9 @@ private fun PeekBackdropHeader(
                     .padding(14.dp)
                     .clip(PillShape)
                     .background(Bg.copy(alpha = 0.72f))
-                    .border(
-                        width = 0.75.dp,
-                        color = if (badgeAccent) Accent.copy(alpha = 0.45f) else GlassBorder,
-                        shape = PillShape,
+                    .then(
+                        if (badgeAccent) Modifier.border(0.75.dp, Accent.copy(alpha = 0.45f), PillShape)
+                        else Modifier.border(StrokeHairline, OverVideoEdge, PillShape),
                     )
                     .padding(horizontal = 10.dp, vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -1618,7 +1614,6 @@ private fun PeekCloseCircle(
             .size(32.dp)
             .clip(CircleShape)
             .background(Bg.copy(alpha = 0.64f))
-            .border(0.75.dp, GlassBorder, CircleShape)
             .semantics { contentDescription = "Close" }
             .clickable(onClick = onDismiss),
         contentAlignment = Alignment.Center,

@@ -419,9 +419,7 @@ fun ExternalVideoWatchScreen(
                                     isSaving -> {
                                         Row(
                                             modifier = Modifier
-                                                .clip(PillShape)
-                                                .background(CardElevated)
-                                                .border(0.75.dp, Line, PillShape)
+                                                .cardSurface(PillShape)
                                                 .padding(horizontal = 14.dp, vertical = 10.dp),
                                             verticalAlignment = Alignment.CenterVertically,
                                             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -628,13 +626,11 @@ fun ExternalVideoWatchScreen(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .padding(horizontal = 16.dp)
-                                    .clip(CardShape)
-                                    .background(CardBg)
-                                    .border(0.75.dp, Line, CardShape),
+                                    .cardSurface(CardShape),
                             ) {
                                 data.chapters.forEachIndexed { idx, ch ->
                                     if (idx > 0) {
-                                        HorizontalDivider(color = Line.copy(alpha = 0.5f))
+                                        HorizontalDivider(thickness = 0.5.dp, color = ListDivider)
                                     }
                                     ChapterListRow(
                                         chapter = ch,
@@ -816,9 +812,7 @@ fun CreatorChannelScreen(
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(PanelShape)
-                            .background(CardBg)
-                            .border(0.75.dp, Line, PanelShape)
+                            .cardSurface(PanelShape)
                             .padding(20.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -900,7 +894,7 @@ fun CreatorChannelScreen(
                                         .fillMaxWidth()
                                         .height(112.dp)
                                         .clip(CardShape)
-                                        .border(0.75.dp, GlassBorder, CardShape),
+                                        .opticalFrame(CardShape),
                                 )
                             }
                             Row(
@@ -1258,9 +1252,7 @@ private fun ExternalVideoLoadingBody(
             modifier = Modifier
                 .fillMaxWidth()
                 .aspectRatio(16f / 9f)
-                .clip(HeroShape)
-                .background(CardBg)
-                .border(0.75.dp, GlassBorder, HeroShape),
+                .cardSurface(HeroShape),
             contentAlignment = Alignment.Center,
         ) {
             Column(
@@ -1305,9 +1297,7 @@ private fun ExternalVideoErrorBody(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .clip(PanelShape)
-                .background(CardBg)
-                .border(0.75.dp, Line, PanelShape)
+                .cardSurface(PanelShape)
                 .padding(20.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {

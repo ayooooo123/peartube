@@ -472,7 +472,7 @@ fun LinkDeviceSheet(
                         Text(err, color = Danger, fontSize = 13.sp)
                     }
 
-                    HorizontalDivider(color = Line)
+                    HorizontalDivider(thickness = 0.5.dp, color = ListDivider)
 
                     TextButton(
                         onClick = { showPhraseFallback = !showPhraseFallback },
@@ -890,9 +890,7 @@ private fun SasCodeBanner(code: String) {
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(ControlShape)
-            .background(Bg)
-            .border(1.dp, Line, ControlShape)
+            .cardSurface(ControlShape)
             .padding(vertical = 14.dp, horizontal = 16.dp),
         contentAlignment = Alignment.Center,
     ) {

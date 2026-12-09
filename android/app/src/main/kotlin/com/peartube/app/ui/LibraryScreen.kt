@@ -116,9 +116,7 @@ fun LibraryScreen(
                 Box(
                     modifier = Modifier
                         .size(72.dp)
-                        .clip(RoundedCornerShape(22.dp))
-                        .background(CardElevated)
-                        .border(1.dp, GlassBorder, RoundedCornerShape(22.dp)),
+                        .cardSurface(RoundedCornerShape(22.dp)),
                     contentAlignment = Alignment.Center,
                 ) {
                     Icon(LibraryIcon, null, tint = Pearl, modifier = Modifier.size(34.dp))
@@ -180,10 +178,7 @@ fun LibraryScreen(
                 Box(
                     modifier = Modifier
                         .clip(PillShape)
-                        .background(if (selected) Pearl else GlassBg)
-                        .then(
-                            if (selected) Modifier else Modifier.border(0.75.dp, GlassBorder, PillShape),
-                        )
+                        .background(if (selected) Pearl else CardElevated)
                         .clickable { model.selectLibraryTab(tab) }
                         .padding(horizontal = 15.dp, vertical = 7.dp),
                     contentAlignment = Alignment.Center,
@@ -385,11 +380,10 @@ private fun QuietFilterPill(
         modifier = Modifier
             .height(30.dp)
             .clip(PillShape)
-            .background(if (selected) CardElevated else GlassBg)
-            .border(
-                width = 0.75.dp,
-                color = if (selected) FloatingDockBorder else GlassBorder,
-                shape = PillShape,
+            .background(if (selected) CardElevated else CardBg)
+            .then(
+                if (selected) Modifier.border(0.75.dp, Pearl.copy(alpha = 0.45f), PillShape)
+                else Modifier,
             )
             .clickable(onClick = onClick)
             .padding(horizontal = 11.dp),

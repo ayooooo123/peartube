@@ -184,9 +184,7 @@ private fun SaveRecoveryPhraseView(
             Box(
                 modifier = Modifier
                     .size(38.dp)
-                    .clip(CircleShape)
-                    .background(GlassBg)
-                    .border(0.75.dp, GlassBorder, CircleShape)
+                    .cardSurface(CircleShape)
                     .semantics { contentDescription = "Back" }
                     .clickable(onClick = onBack),
                 contentAlignment = Alignment.Center,
@@ -232,9 +230,7 @@ private fun SaveRecoveryPhraseView(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .clip(CardShape)
-                .background(CardBg)
-                .border(0.75.dp, GlassBorder, CardShape)
+                .cardSurface(CardShape, CardBg)
                 .padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
@@ -278,9 +274,11 @@ private fun SaveRecoveryPhraseView(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .clip(ControlShape)
-                .background(CardElevated)
-                .border(0.75.dp, if (confirmed) BrandRing.copy(alpha = 0.6f) else Line, ControlShape)
+                .cardSurface(ControlShape)
+                .then(
+                    if (confirmed) Modifier.border(0.75.dp, BrandRing.copy(alpha = 0.6f), ControlShape)
+                    else Modifier,
+                )
                 .toggleable(
                     value = confirmed,
                     enabled = !busy,
@@ -343,9 +341,7 @@ private fun PhraseWordCell(
 ) {
     Row(
         modifier = modifier
-            .clip(ControlShape)
-            .background(CardElevated)
-            .border(0.5.dp, Line, ControlShape)
+            .cardSurface(ControlShape)
             .padding(horizontal = 10.dp, vertical = 9.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),

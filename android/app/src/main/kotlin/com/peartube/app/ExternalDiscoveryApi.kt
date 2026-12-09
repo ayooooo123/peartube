@@ -2783,12 +2783,80 @@ object ExternalDiscoveryApi {
         excludeSources = excludeSources,
     )
 
+    internal fun parseDiscoverAudioOutcome(json: JSONObject, fallbackVideoId: String = ""): AudioStreamResolveOutcome {
+        val streamUrl = json.optString("streamUrl").trim()
+        val networkBlocked = json.optBoolean("networkBlocked", false)
+        val errMsg = json.optString("error").trim().takeIf { it.isNotEmpty() }
+        if (networkBlocked) {
+            AudioStreamBalancer.recordBotBlocked(AudioStreamSource.YOUTUBE, reason = errMsg)
+        }
+        if (streamUrl.startsWith("http://", ignoreCase = true) ||
+            streamUrl.startsWith("https://", ignoreCase = true)
+        ) {
+            val sourceId = json.optString("source").trim().ifEmpty { AudioStreamSource.YOUTUBE.id }
+            AudioStreamSource.fromId(sourceId)?.let { AudioStreamBalancer.recordSuccess(it) }
+            val resolved = ResolvedAudioStream(
+                videoId = json.optString("videoId").trim().ifEmpty { fallbackVideoId },
+                streamUrl = streamUrl,
+                durationMs = json.optLong("durationMs", 0L).coerceAtLeast(0L),
+                userAgent = json.optString("userAgent").trim(),
+                watchUrl = json.optString("watchUrl").trim(),
+                source = sourceId,
+                isHls = json.optBoolean("isHls", false),
+                contentType = json.optString("contentType").trim().ifEmpty { "audio/mp4" },
+            )
+            return AudioStreamResolveOutcome(stream = resolved)
+        }
+        return AudioStreamResolveOutcome(
+            stream = null,
+            errorMessage = errMsg,
+            networkBlocked = networkBlocked,
+        )
+    }
+
+    internal suspend fun raceFirstAudioStream(
+        tasks: List<suspend () -> ResolvedAudioStream?>,
+    ): ResolvedAudioStream? {
+        if (tasks.isEmpty()) return null
+        if (tasks.size == 1) return runCatching { tasks[0]() }.getOrNull()
+        return coroutineScope {
+            val channel = Channel<ResolvedAudioStream?>(tasks.size)
+            val jobs = tasks.map { task ->
+                launch(Dispatchers.IO) {
+                    val result = try {
+                        task()
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (_: Exception) {
+                        null
+                    }
+                    channel.trySend(result)
+                }
+            }
+            var winner: ResolvedAudioStream? = null
+            try {
+                for (i in 0 until tasks.size) {
+                    val item = channel.receive()
+                    if (item != null) {
+                        winner = item
+                        break
+                    }
+                }
+            } finally {
+                jobs.forEach { it.cancel() }
+                channel.close()
+            }
+            winner
+        }
+    }
+
     /**
-     * Multi-source audio resolver with automatic bot-check circuit breaking and failover:
-     * 1. YouTube Direct (when healthy on this egress, with strict artist/title validation)
-     * 2. Home Relay (via engine discover.watch when configured)
-     * 3. Health-ordered fallback providers: SoundCloud (progressive MP3 + HLS AAC/MP3),
-     *    Audius (direct MP3), Odysee (verified direct MP4).
+     * Unified multi-source audio resolver with automatic bot-check circuit breaking and parallel
+     * source racing:
+     * 1. Primary path: Rust `peartube-native` + `ubit` (`discover.audio` HRPC) racing
+     *    YouTube / Home Relay / Bandcamp / SoundCloud / Audius / Odysee concurrently.
+     * 2. Fallback path (when engine bridge is not active): parallel Kotlin racing across the
+     *    same providers so startup stays ~400–600 ms.
      */
     suspend fun resolveBestAudioStreamOutcome(
         videoId: String = "",
@@ -2818,77 +2886,105 @@ object ExternalDiscoveryApi {
             }
         }
 
-        var lastOutcome = AudioStreamResolveOutcome()
-        var resolvedVid = cleanVid
-
-        // Step 1: Try YouTube / Home Relay if either is eligible.
-        val ytEligible = (AudioStreamSource.YOUTUBE !in excludeSources &&
-            AudioStreamBalancer.isAvailable(AudioStreamSource.YOUTUBE)) ||
-            (AudioStreamSource.HOME_RELAY !in excludeSources &&
-                AudioStreamBalancer.isAvailable(AudioStreamSource.HOME_RELAY))
-
-        if (ytEligible) {
-            if (resolvedVid.isEmpty() && (cleanArtist.isNotEmpty() || cleanTitle.isNotEmpty())) {
-                resolvedVid = findMatchingYouTubeVideoId(cleanArtist, cleanTitle, expectedDurationSec)
+        // Primary unified path: delegate to `peartube-native` (`discover.audio` over HRPC, powered
+        // by in-process `ubit` extractors + parallel source racing).
+        if (localApiBaseUrl != null || ActiveEngineBridge.current()?.isBinaryRpc == true) {
+            val engineJson = localMetaClient.discoverAudio(
+                videoId = cleanVid,
+                artist = cleanArtist,
+                title = cleanTitle,
+                durationSec = expectedDurationSec,
+                excludeSources = excludeSources.map { it.id }.toSet(),
+            ).getOrNull()
+            if (engineJson != null) {
+                val engineOutcome = parseDiscoverAudioOutcome(engineJson, fallbackVideoId = cleanVid)
+                val engineStream = engineOutcome.stream
+                if (engineStream != null) {
+                    resolvedAudioCache[cacheKey] = System.currentTimeMillis() to engineStream
+                    return@withContext engineOutcome
+                }
+                if (!engineOutcome.errorMessage.isNullOrBlank()) {
+                    return@withContext engineOutcome
+                }
             }
-            if (resolvedVid.isNotEmpty()) {
+        }
+
+        var lastOutcome = AudioStreamResolveOutcome()
+        val resolvedVid = cleanVid
+        val hasMeta = cleanArtist.isNotEmpty() || cleanTitle.isNotEmpty()
+        val ytOk = AudioStreamSource.YOUTUBE !in excludeSources &&
+            AudioStreamBalancer.isAvailable(AudioStreamSource.YOUTUBE)
+        val bcOk = hasMeta && AudioStreamSource.BANDCAMP !in excludeSources &&
+            AudioStreamBalancer.isAvailable(AudioStreamSource.BANDCAMP)
+        val scOk = hasMeta && AudioStreamSource.SOUNDCLOUD !in excludeSources &&
+            AudioStreamBalancer.isAvailable(AudioStreamSource.SOUNDCLOUD)
+        val audiusOk = hasMeta && AudioStreamSource.AUDIUS !in excludeSources &&
+            AudioStreamBalancer.isAvailable(AudioStreamSource.AUDIUS)
+        val odyseeOk = hasMeta && AudioStreamSource.ODYSEE !in excludeSources &&
+            AudioStreamBalancer.isAvailable(AudioStreamSource.ODYSEE)
+
+        var winner: ResolvedAudioStream? = null
+
+        if (resolvedVid.isNotEmpty()) {
+            val ytOrRelayEligible = ytOk || (AudioStreamSource.HOME_RELAY !in excludeSources &&
+                AudioStreamBalancer.isAvailable(AudioStreamSource.HOME_RELAY))
+            if (ytOrRelayEligible) {
                 currentCoroutineContext().ensureActive()
                 val ytOutcome = resolveYouTubeAudioStreamOutcome(
                     videoId = resolvedVid,
                     excludeSources = excludeSources,
                 )
                 if (ytOutcome.stream != null) {
-                    resolvedAudioCache[cacheKey] = System.currentTimeMillis() to ytOutcome.stream
-                    return@withContext ytOutcome
+                    winner = ytOutcome.stream
+                } else {
+                    lastOutcome = ytOutcome
                 }
-                lastOutcome = ytOutcome
+            } else if (AudioStreamBalancer.isYouTubeBotBlocked()) {
+                lastOutcome = AudioStreamResolveOutcome(
+                    stream = null,
+                    errorMessage = "YouTube is blocking streaming from this network (bot check).",
+                    networkBlocked = true,
+                )
             }
-        } else if (AudioStreamBalancer.isYouTubeBotBlocked()) {
-            lastOutcome = AudioStreamResolveOutcome(
-                stream = null,
-                errorMessage = "YouTube is blocking streaming from this network (bot check).",
-                networkBlocked = true,
-            )
+            if (winner == null) {
+                val primaryFallbacks = buildList<suspend () -> ResolvedAudioStream?> {
+                    if (bcOk) add { resolveBandcampAudioStream(cleanArtist, cleanTitle, expectedDurationSec, resolvedVid) }
+                    if (scOk) add { resolveSoundCloudAudioStream(cleanArtist, cleanTitle, expectedDurationSec, resolvedVid) }
+                }
+                winner = raceFirstAudioStream(primaryFallbacks)
+            }
+        } else {
+            // No videoId (e.g. iTunes album track): race Bandcamp + YouTube + SoundCloud concurrently
+            // so the fastest matching provider wins in ~400–600 ms instead of waiting on sequential misses.
+            val primaryRace = buildList<suspend () -> ResolvedAudioStream?> {
+                if (bcOk) add { resolveBandcampAudioStream(cleanArtist, cleanTitle, expectedDurationSec, "") }
+                if (ytOk && hasMeta) {
+                    add {
+                        val vid = findMatchingYouTubeVideoId(cleanArtist, cleanTitle, expectedDurationSec)
+                        if (vid.isNotEmpty()) {
+                            resolveYouTubeAudioStreamOutcome(vid, excludeSources = excludeSources).stream
+                        } else {
+                            null
+                        }
+                    }
+                }
+                if (scOk) add { resolveSoundCloudAudioStream(cleanArtist, cleanTitle, expectedDurationSec, "") }
+            }
+            winner = raceFirstAudioStream(primaryRace)
         }
 
-        // Step 2: Load-balanced non-YouTube audio fallback chain (Bandcamp -> SoundCloud -> Audius -> Odysee).
-        if (cleanArtist.isNotEmpty() || cleanTitle.isNotEmpty()) {
-            val fallbacks = AudioStreamBalancer.orderedFallbackSources(excludeSources = excludeSources)
-            for (source in fallbacks) {
-                currentCoroutineContext().ensureActive()
-                val stream = when (source) {
-                    AudioStreamSource.BANDCAMP -> resolveBandcampAudioStream(
-                        artist = cleanArtist,
-                        title = cleanTitle,
-                        expectedDurationSec = expectedDurationSec,
-                        fallbackVideoId = resolvedVid,
-                    )
-                    AudioStreamSource.SOUNDCLOUD -> resolveSoundCloudAudioStream(
-                        artist = cleanArtist,
-                        title = cleanTitle,
-                        expectedDurationSec = expectedDurationSec,
-                        fallbackVideoId = resolvedVid,
-                    )
-                    AudioStreamSource.AUDIUS -> resolveAudiusAudioStream(
-                        artist = cleanArtist,
-                        title = cleanTitle,
-                        expectedDurationSec = expectedDurationSec,
-                        fallbackVideoId = resolvedVid,
-                    )
-                    AudioStreamSource.ODYSEE -> resolveOdyseeAudioStream(
-                        artist = cleanArtist,
-                        title = cleanTitle,
-                        expectedDurationSec = expectedDurationSec,
-                        fallbackVideoId = resolvedVid,
-                    )
-                    else -> null
-                }
-                if (stream != null) {
-                    AudioStreamBalancer.recordSuccess(source)
-                    resolvedAudioCache[cacheKey] = System.currentTimeMillis() to stream
-                    return@withContext AudioStreamResolveOutcome(stream = stream)
-                }
+        if (winner == null) {
+            val secondaryRace = buildList<suspend () -> ResolvedAudioStream?> {
+                if (audiusOk) add { resolveAudiusAudioStream(cleanArtist, cleanTitle, expectedDurationSec, resolvedVid) }
+                if (odyseeOk) add { resolveOdyseeAudioStream(cleanArtist, cleanTitle, expectedDurationSec, resolvedVid) }
             }
+            winner = raceFirstAudioStream(secondaryRace)
+        }
+
+        if (winner != null) {
+            AudioStreamSource.fromId(winner.source)?.let { AudioStreamBalancer.recordSuccess(it) }
+            resolvedAudioCache[cacheKey] = System.currentTimeMillis() to winner
+            return@withContext AudioStreamResolveOutcome(stream = winner)
         }
 
         val finalMessage = when {

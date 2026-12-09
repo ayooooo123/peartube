@@ -316,4 +316,58 @@ class AudioStreamBalancerTest {
         )
         assertEquals(null, missing)
     }
+
+    @Test
+    fun raceFirstAudioStreamReturnsFastestWinnerAndCancelsSlowerSources() = runBlocking {
+        val fastStream = ResolvedAudioStream(
+            videoId = "",
+            streamUrl = "https://t4.bcbits.com/stream/fast",
+            durationMs = 349_135L,
+            userAgent = "",
+            watchUrl = "https://mikelinden.bandcamp.com/track/paper-planes-ii-1903",
+            source = AudioStreamSource.BANDCAMP.id,
+            contentType = "audio/mpeg",
+        )
+        val t0 = System.currentTimeMillis()
+        val winner = ExternalDiscoveryApi.raceFirstAudioStream(
+            listOf(
+                {
+                    kotlinx.coroutines.delay(5_000L)
+                    null
+                },
+                {
+                    kotlinx.coroutines.delay(40L)
+                    fastStream
+                },
+                {
+                    kotlinx.coroutines.delay(5_000L)
+                    null
+                },
+            ),
+        )
+        val elapsed = System.currentTimeMillis() - t0
+        assertEquals(fastStream, winner)
+        assertTrue("Expected fast parallel race (< 1500ms), took ${elapsed}ms", elapsed < 1_500L)
+    }
+
+    @Test
+    fun parseDiscoverAudioOutcomeMapsUnifiedEnginePayload() {
+        val payload = org.json.JSONObject()
+            .put("source", "bandcamp")
+            .put("streamUrl", "https://t4.bcbits.com/stream/1903")
+            .put("watchUrl", "https://mikelinden.bandcamp.com/track/paper-planes-ii-1903")
+            .put("videoId", "")
+            .put("durationMs", 349135L)
+            .put("userAgent", "Mozilla/5.0")
+            .put("contentType", "audio/mpeg")
+            .put("isHls", false)
+            .put("networkBlocked", false)
+
+        val outcome = ExternalDiscoveryApi.parseDiscoverAudioOutcome(payload)
+        assertNotNull(outcome.stream)
+        assertEquals("bandcamp", outcome.stream?.source)
+        assertEquals("https://t4.bcbits.com/stream/1903", outcome.stream?.streamUrl)
+        assertEquals("audio/mpeg", outcome.stream?.contentType)
+        assertEquals(349135L, outcome.stream?.durationMs)
+    }
 }

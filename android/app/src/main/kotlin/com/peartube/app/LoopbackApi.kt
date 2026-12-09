@@ -2216,6 +2216,31 @@ class LoopbackApi(private val baseUrlProvider: () -> String?) {
         ).mapCatching { DiscoverWatchResult.from(it) }
     }
 
+    suspend fun discoverAudio(
+        videoId: String = "",
+        artist: String = "",
+        title: String = "",
+        durationSec: Int = 0,
+        excludeSources: Set<String> = emptySet(),
+    ): Result<JSONObject> {
+        val payload = JSONObject()
+            .put("videoId", videoId.trim())
+            .put("artist", artist.trim())
+            .put("title", title.trim())
+            .apply {
+                if (durationSec > 0) put("durationSec", durationSec)
+                if (excludeSources.isNotEmpty()) {
+                    put("excludeSources", JSONArray(excludeSources.toList()))
+                }
+            }
+        return requestJson(
+            method = "POST",
+            path = "/v1/discover/audio",
+            body = payload,
+            readTimeoutMs = 20_000,
+        )
+    }
+
     /**
      * Chapter frames for a YouTube title, fetched after the watch reply so the player never waits for them.
      * The relay answers `{storyboard: null}` while a privacy mode blocks clearnet metadata.

@@ -139,7 +139,6 @@
     "bare-system-logger": "^1.0.9",
     "bare-tls": "^4.1.2",
     "bare-ubit": "github:ayooooo123/bare-ubit#49fd916171cbd8cf823b8fe365dc854c14d000c7",
-    "bare-wasm-player": "file:packages/bare-wasm-player",
     "bonjour-service": "^1.4.4",
     "compact-encoding": "^3.7.1",
     "corestore": "github:ayooooo123/corestore#2edcbbefe23bd55bc711488b94a9f41e48632b5f",

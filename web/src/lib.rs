@@ -3102,7 +3102,7 @@ fn build_fmp4_segment_into(
     let total_bytes = moof_size + mdat_size;
     out.clear();
     if out.capacity() < total_bytes {
-        out.reserve(total_bytes - out.len());
+        out.reserve_exact(total_bytes - out.len());
     }
     out.extend_from_slice(&(moof_size as u32).to_be_bytes());
     out.extend_from_slice(b"moof");
@@ -3870,10 +3870,10 @@ impl WebSession {
     fn recycle_buf(&mut self, mut buf: Vec<u8>) {
         let cap = buf.capacity();
         if self.video_mode == VideoOutputMode::Mse {
-            // Keep at most 1 pooled video fMP4 segment buffer up to 6 MiB so 4K remux segments
+            // Keep at most 1 pooled video fMP4 segment buffer up to 8 MiB so 4K remux segments
             // reuse linear memory without talc churn, separate from the <= 512 KiB audio pool.
             if cap > 512 * 1024 {
-                if cap <= 6 * 1024 * 1024
+                if cap <= 8 * 1024 * 1024
                     && self.mse_seg_buf.as_ref().is_none_or(|cur| cur.capacity() < cap)
                 {
                     buf.clear();
@@ -5678,6 +5678,24 @@ mod tests {
         assert!(!is_contiguous_pts_prefix(&b3_partial, 0, 3750), "missing frame 3 must NOT cut early");
         let b3_complete: Vec<GopPacket> = [0, 4, 2, 1, 3].into_iter().map(mk).collect();
         assert!(is_contiguous_pts_prefix(&b3_complete, 0, 3750), "gap-free 5-frame mini-GOP cuts at frame 5");
+    }
+
+    #[test]
+    fn build_fmp4_segment_into_reserves_exact_without_2x_overshoot() {
+        // Start with a 3.1 MiB buffer and grow to a 4.5 MiB 4K segment: Vec::reserve would double
+        // to 6.2 MiB (> 6 MiB old recycle cap), causing per-segment talc churn. reserve_exact keeps
+        // capacity exact at total_bytes (well under the 8 MiB recycle cap).
+        let seed = Vec::with_capacity(3_100_000);
+        let pkt = GopPacket {
+            pts_90k: 0,
+            sync: true,
+            data_4byte: vec![0xAB; 4_500_000],
+        };
+        let mut min_dts = 0i64;
+        let (seg, _s, _e) =
+            build_fmp4_segment_into(1, &[pkt], &[], 3750, &mut min_dts, seed).unwrap();
+        assert_eq!(seg.capacity(), seg.len(), "reserve_exact must avoid 2x capacity overshoot");
+        assert!(seg.capacity() < 5_000_000, "capacity must stay tight around 4.5 MiB, got {}", seg.capacity());
     }
 }
 

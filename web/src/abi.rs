@@ -1426,6 +1426,15 @@ pub extern "C" fn pt_ctrl_set_media_bps(bps: f64) {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn pt_ctrl_set_net_bps(bps: f64) {
+    STATE.with(|cell| {
+        if let Some(sess) = cell.borrow_mut().session.as_mut() {
+            sess.controller.set_net_bps(bps);
+        }
+    });
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn pt_ctrl_apply_clock(
     time_secs: f64,
     wall_ms: f64,
@@ -2336,7 +2345,7 @@ mod tests {
 
     #[test]
     fn host_would_block_surfaces_step_need_bytes_cleanly_across_open_seek_and_step() {
-        // Verify ABI JSON exposes needBytes: -3 and maxCacheBlocks: 24.
+        // Verify ABI JSON exposes needBytes: -3 and maxCacheBlocks: 10.
         let abi_len = pt_abi_json();
         let abi_json = unsafe {
             std::str::from_utf8(std::slice::from_raw_parts(pt_json_ptr(), abi_len))
@@ -2344,7 +2353,7 @@ mod tests {
                 .to_string()
         };
         assert!(abi_json.contains(r#""needBytes":-3"#), "abi={abi_json}");
-        assert!(abi_json.contains(r#""maxCacheBlocks":24"#), "abi={abi_json}");
+        assert!(abi_json.contains(r#""maxCacheBlocks":10"#), "abi={abi_json}");
 
         let total_len: u64 = 10 * 1024 * 1024 * 1024;
         let tail_cues_off: u64 = total_len - (4 * 1024 * 1024);

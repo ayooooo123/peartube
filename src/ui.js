@@ -131,28 +131,28 @@ export const page = `<!doctype html>
     .add-link span, .brand-name { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
   }
   @media (max-width: 1099px) and (min-width: 701px) {
-    .bar { padding: 0 16px; gap: 8px; flex-wrap: nowrap; }
+    .bar { padding: 0 14px; gap: 7px; flex-wrap: nowrap; }
     .bar:has(.pills:not(:empty)) { flex-wrap: wrap; padding-top: 12px; padding-bottom: 10px; row-gap: 8px; }
     .rooms { margin-left: 4px; gap: 2px; }
-    .rooms a { padding: 0 10px; font-size: 14px; }
+    .rooms a { padding: 0 8px; font-size: 13.5px; }
     .find-box { flex: 1 1 0; min-width: 120px; }
     .bar-right { display: contents; }
     .bar .pills { order: 10; flex: 0 0 100%; justify-content: center; flex-wrap: wrap; }
     .bar .pills:empty { display: none; }
-    .net-pill, .bar .add-link, #tvBtn, .bar .more-wrap { flex: none; }
+    .net-pill, .bar .add-link, #tvBtn, #settingsBtn, .bar .more-wrap { flex: none; }
     .net-pill { padding: 0 10px; gap: 6px; font-size: 12.5px; }
     .bar .more-btn { padding: 0 9px; }
   }
   @media (max-width: 860px) and (min-width: 701px) {
-    .bar { padding: 0 10px; gap: 5px; }
-    .rooms { margin-left: 2px; gap: 1px; }
-    .rooms a { padding: 0 6px; font-size: 13px; }
+    .bar { padding: 0 8px; gap: 4px; }
+    .rooms { margin-left: 2px; gap: 0; }
+    .rooms a { padding: 0 5px; font-size: 12.5px; }
     .find-box { flex: 1 1 0; min-width: 120px; }
-    .find-box svg { left: 11px; }
-    .find-box input[type=search] { padding-left: 34px; font-size: 13.5px; }
-    .net-pill { padding: 0 7px; gap: 4px; font-size: 12px; }
-    .bar .add-link, #tvBtn { width: 36px; }
-    .bar .more-btn { padding: 0 7px; font-size: 13px; }
+    .find-box svg { left: 10px; }
+    .find-box input[type=search] { padding-left: 31px; font-size: 13px; }
+    .net-pill { padding: 0 6px; gap: 4px; font-size: 11.5px; }
+    .bar .add-link, #tvBtn, #settingsBtn { width: 32px; }
+    .bar .more-btn { padding: 0 6px; font-size: 12.5px; }
   }
   .pill { font-size: 12px; font-weight: 500; padding: 4px 10px; border-radius: var(--r-pill); background: var(--raised); color: var(--dim); white-space: nowrap; }
   .pill b { color: var(--text); font-weight: 600; font-variant-numeric: tabular-nums; }
@@ -424,17 +424,19 @@ export const page = `<!doctype html>
   .disc-errs { margin: 10px 0; padding: 10px 12px; border-radius: var(--r-control); background: var(--raised); border-left: 3px solid var(--warn); color: var(--dim); font-size: 13px; overflow-wrap: anywhere; }
   .disc-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(272px, 100%), 1fr)); gap: 22px 16px; margin-top: 14px; }
   .disc-card { display: flex; flex-direction: column; background: transparent; border: 0; min-width: 0; }
-  .disc-thumb { position: relative; width: 100%; aspect-ratio: 16 / 9; border-radius: var(--r-card); background: linear-gradient(160deg, var(--raised), var(--line)); box-shadow: var(--frame-optical); overflow: hidden; display: flex; align-items: center; justify-content: center; transition: transform var(--t-base) var(--ease), box-shadow var(--t-base) var(--ease); }
+  .disc-thumb { position: relative; width: 100%; aspect-ratio: 16 / 9; border-radius: var(--r-card); background: linear-gradient(160deg, var(--raised), var(--line)); box-shadow: var(--frame-optical); overflow: hidden; display: flex; align-items: center; justify-content: center; cursor: pointer; transition: transform var(--t-base) var(--ease), box-shadow var(--t-base) var(--ease); }
   .disc-card:hover .disc-thumb { transform: translateY(-2px); box-shadow: var(--frame-optical), 0 0 0 1px color-mix(in srgb, var(--ring) 42%, transparent); }
   .disc-thumb img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; z-index: 1; }
   .disc-badge-src { position: absolute; z-index: 2; top: 8px; left: 8px; padding: 2px 8px; border-radius: var(--r-pill); background: rgba(8,9,12,.76); color: var(--on-media); font-size: 11px; font-weight: 600; letter-spacing: .01em; }
   .disc-badge-dur { position: absolute; z-index: 2; right: 8px; bottom: 8px; padding: 2px 6px; border-radius: 5px; background: rgba(8,9,12,.78); color: var(--on-media); font-size: 11.5px; font-weight: 600; font-variant-numeric: tabular-nums; }
   .disc-body { display: flex; flex-direction: column; gap: 3px; padding: 10px 2px 0; flex: 1; min-width: 0; }
-  .disc-title { font-weight: 600; font-size: 14.5px; line-height: 1.35; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow-wrap: anywhere; }
+  .disc-title { font-weight: 600; font-size: 14.5px; line-height: 1.35; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow-wrap: anywhere; cursor: pointer; }
+  .disc-title:hover { text-decoration: underline; }
   .disc-meta { color: var(--dim); font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .disc-acts { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 8px 2px 0; }
   .disc-acts .btn { min-height: 34px; padding: 0 12px; font-size: 13px; }
-  .disc-acts .btn.in-lib { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 35%, transparent); background: transparent; opacity: .88; }
+  .disc-acts .btn.in-lib { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 35%, transparent); background: transparent; cursor: pointer; }
+  .disc-acts .btn.in-lib:hover { background: color-mix(in srgb, var(--ok) 12%, transparent); }
   .disc-empty { color: var(--dim); font-size: 13.5px; padding: 12px 0 0; margin: 0; }
   .rows { display: flex; flex-direction: column; }
   .row-item { display: flex; gap: 12px; align-items: center; padding: 12px 0; border-top: 1px solid var(--divider); }
@@ -570,10 +572,14 @@ export const page = `<!doctype html>
   #playerModal .btn.primary { background: var(--pearl); border-color: transparent; color: var(--pearl-ink); }
   #playerModal .btn.primary:hover:not(:disabled) { background: #fff; border-color: transparent; }
   #playerModal select { appearance: none; -webkit-appearance: none; background: rgba(23,26,34,.88) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12'%3E%3Cpath d='M3 4.5 6 7.5 9 4.5' fill='none' stroke='%23e5e7eb' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") no-repeat right 10px center; color: var(--p-text); border-color: var(--over-video-edge); min-height: 34px; width: auto; max-width: 220px; padding: 0 28px 0 12px; font-size: 13.5px; font-weight: 600; text-overflow: ellipsis; cursor: pointer; }
+  #playerModal select[hidden] { display: none; }
   #playerModal select:hover:not(:disabled) { background-color: rgba(34,39,52,.94); }
   .p-top { position: absolute; z-index: 2; top: 0; left: 0; right: 0; display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 16px 22px 32px; background: linear-gradient(180deg,rgba(0,0,0,.82),transparent); transition: opacity .2s; }
   .p-head { min-width: 0; flex: 1; }
   .p-title { font-size: 18px; font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .p-subline { display: flex; align-items: center; gap: 7px; margin-top: 2px; font-size: 12.5px; color: var(--p-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .p-subline[hidden] { display: none; }
+  .p-subline .p-src-badge { padding: 1px 7px; border-radius: var(--r-pill); background: rgba(255,255,255,.11); color: var(--p-text); font-size: 11px; font-weight: 600; flex: none; }
   .p-file-info { width: fit-content; font-size: 12px; color: var(--p-dim); font-variant-numeric: tabular-nums; }
   .p-file-info summary { cursor: pointer; }
   .p-stage { position: relative; flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; background: #000; overflow: hidden; cursor: pointer; }
@@ -1420,7 +1426,7 @@ export const page = `<!doctype html>
       <a href="#listen" data-tab="listen"><svg class="ti" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 18V6l10-2v12"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="16.5" cy="16" r="2.5"/></svg>Listen</a>
       <a href="#watch" data-tab="watch"><svg class="ti" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2.5"/><path d="M10.5 9.5v5l4-2.5z"/></svg>Watch</a>
       <a href="#discover" data-tab="discover"><svg class="ti" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M15.5 8.5l-2 5-5 2 2-5z"/></svg>Discover</a>
-      <a href="#search" data-tab="search" class="narrow-only"><svg class="ti" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></svg>Search</a>
+      <a href="#search" data-tab="search"><svg class="ti" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></svg>Sources</a>
     </nav>
     <div class="find-box">
       <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></svg>
@@ -1890,6 +1896,7 @@ export const page = `<!doctype html>
   <div class="p-top">
     <div class="p-head">
       <div class="p-title" id="pTitle"></div>
+      <div class="p-subline" id="pSubline" hidden></div>
       <details class="p-file-info" id="pFileInfo"><summary>File info</summary><div id="pBadge">Loading player…</div></details>
     </div>
     <div class="row">
@@ -1936,6 +1943,7 @@ export const page = `<!doctype html>
         <span class="clock" id="pClock">0:00 / 0:00</span>
       </div>
       <div class="row">
+        <select id="pQualSel" aria-label="Quality" hidden></select>
         <select id="pAudioSel" aria-label="Audio"></select>
         <select id="pSubSel" aria-label="Subtitles"></select>
         <a class="btn" id="pDownloadBtn" href="#" download>Download</a>
@@ -2527,7 +2535,7 @@ function renderPills () {
     btn.onclick = () => goPlace('#search', () => $('srcJobs').scrollIntoView({ block: 'center' }))
     pills.push(btn)
   }
-  const restart = S.settings ? S.settings.restartNeeded.length : 0
+  const restart = S.settings ? (S.settings.restartNeeded || []).filter(k => k !== 'channel').length : 0
   if (restart) {
     const btn = h('button', { class: 'pill warn', type: 'button' }, 'Restart to apply ' + plural(restart, 'change', 'changes'))
     btn.onclick = () => act(btn, restartRelay)
@@ -4624,7 +4632,7 @@ function renderFind (force) {
   if (!words) {
     if (!force && findSignature === 'idle') return
     findSignature = 'idle'
-    box.replaceChildren(h('p', { class: 'find-idle' }, 'Type a title or artist, or paste a link.'))
+    box.replaceChildren(h('p', { class: 'find-idle' }, 'Type a title or artist to search your library and sources (Soulseek, YouTube, SoundCloud, Rumble), or paste a link.'))
     return
   }
   const tiles = libraryTiles()
@@ -4821,7 +4829,12 @@ const SRC_UNAVAILABLE = {
 // on | off | setup | unavailable, from /v1/plugins and the remembered off-set; null when the relay has no such source.
 function sourceState (name) {
   const p = plugin(name)
-  if (!p.name) return null
+  if (!p.name) {
+    if (name === 'soulseek' && S.settings && setting('slskUser')) {
+      return { state: sval('slskUser') ? (sourcesOff().includes('soulseek') ? 'off' : 'on') : 'setup', note: '' }
+    }
+    return null
+  }
   if (p.status === 'unavailable') return { state: 'unavailable', note: p.message || SRC_UNAVAILABLE[name] }
   if (p.configured === false) return { state: 'setup', note: '' }
   const degraded = p.status === 'degraded'
@@ -4836,7 +4849,7 @@ function openSourceSetup () {
   goPlace('#settings', () => {
     const until = Date.now() + 3000
     const find = () => {
-      const card = document.querySelector('.card[data-group="Sources"]')
+      const card = document.querySelector('.card[data-group="Soulseek"]') || document.querySelector('.card[data-group="Sources"]')
       if (card) { card.scrollIntoView({ block: 'start' }); const f = card.querySelector('input'); if (f) f.focus({ preventScroll: true }) } else if (Date.now() < until) setTimeout(find, 100)
     }
     find()
@@ -4858,7 +4871,10 @@ function toggleSource (name) {
   const off = sourceState(name).state === 'on'
   setSourceOff(name, off)
   renderSourcesStatus()
-  if (!srcRun) return
+  if (!srcRun) {
+    if (!off && !findWords() && shownEl($('srcInput'))) $('srcInput').focus()
+    return
+  }
   if (off) { srcRun.groups.delete(name); renderSrcGroups() } else searchSources(srcRun.query, [name])
 }
 function renderSourceChips () {
@@ -4870,15 +4886,16 @@ function renderSourceChips () {
   if (focused) { const again = box.querySelector('[data-src="' + focused + '"]'); if (again) again.focus({ preventScroll: true }) }
   const on = sourcesOn()
   const usable = here.filter(n => ['on', 'off'].includes(sourceState(n).state))
+  const slskNeedsSetup = sourceState('soulseek')?.state === 'setup'
   $('srcHint').textContent = on.length > 1
-    ? (on.length === 2 && on[0] === 'soulseek' && on[1] === 'youtube' ? 'Finds albums on peers and tracks on YouTube.' : 'Searches ' + on.map(sourceLabel).join(', ') + '.')
-    : on[0] === 'soulseek' ? 'Finds albums on peers and mirrors them here.'
-      : on[0] === 'youtube' ? 'Finds YouTube videos and saves their audio here.'
-        : on[0] === 'soundcloud' ? 'Finds tracks on SoundCloud and saves their audio here.'
-          : on[0] === 'rumble' ? 'Finds videos on Rumble and saves them here.'
+    ? (on.length === 2 && on[0] === 'soulseek' && on[1] === 'youtube' ? 'Finds lossless albums on Soulseek and videos on YouTube.' : 'Searches ' + on.map(sourceLabel).join(', ') + (slskNeedsSetup ? '. Click Soulseek · Set up for lossless albums.' : '.'))
+    : on[0] === 'soulseek' ? 'Finds lossless albums on Soulseek peers and mirrors them here.'
+      : on[0] === 'youtube' ? 'Finds YouTube videos to watch or save here.' + (slskNeedsSetup ? ' Click Soulseek · Set up for lossless albums.' : '')
+        : on[0] === 'soundcloud' ? 'Finds tracks on SoundCloud to play or save here.'
+          : on[0] === 'rumble' ? 'Finds videos on Rumble to watch or save here.'
             : relaysOn() ? 'Finds titles that other relays hold.'
               : usable.length ? 'Pick a source to search.'
-                : here.some(n => sourceState(n).state === 'setup') ? 'Set up a source in Settings to search.' : 'No search source works on this device.'
+                : here.some(n => sourceState(n).state === 'setup') ? 'Click Soulseek · Set up to connect your Soulseek account in Settings.' : 'No search source works on this device.'
   const notes = here.map(n => sourceState(n).note).filter(Boolean)
   $('srcNote').hidden = !notes.length
   $('srcNote').replaceChildren(...notes.map(t => h('div', null, t)))
@@ -5207,6 +5224,8 @@ const ytFull = r => r.length >= 1200 || ytAlbumVideo(r)
 function ytRow (r) {
   const n = [...ytPicked.keys()].indexOf(r.videoId) + 1
   const full = ytFull(r)
+  const watchUrl = r.url || (r.videoId ? 'https://www.youtube.com/watch?v=' + encodeURIComponent(r.videoId) : '')
+  const watch = watchUrl ? h('button', { class: 'btn primary', 'aria-label': 'Watch “' + r.title + '”', onclick: () => openDiscoverWatch(watchUrl, { title: r.title, duration: r.length || 0, creatorName: r.channel || '', source: 'youtube' }) }, 'Watch') : null
   const save = h('button', { class: 'btn', 'data-src-key': 'y:' + r.videoId, 'data-label': full ? 'Save as one track' : 'Save track', 'aria-label': 'Save “' + r.title + '” as a track', onclick: ev => openYtSave([r], ev.currentTarget) }, full ? 'Save as one track' : 'Save track')
   srcSyncButton(save)
   return h('div', { class: 'item src-row yt-item', 'data-vid': r.videoId },
@@ -5219,7 +5238,7 @@ function ytRow (r) {
           h('span', { class: 'tag src-tag' }, 'YouTube'), ' ' + YT_CODEC + ' · lossy'),
         // The duration is on the picture already; this line is only for the channel, when the relay knows it.
         r.channel ? h('span', { class: 'meta wrap' }, r.channel) : null)),
-    h('div', { class: 'acts' }, save))
+    h('div', { class: 'acts' }, watch, save))
 }
 function ytPick (r, on) {
   if (on) ytPicked.set(r.videoId, { row: r, query: srcRun ? srcRun.query : '' })
@@ -5272,7 +5291,8 @@ async function scSaveTrack (r, btn) {
 }
 function scRow (r) {
   const n = [...scPicked.keys()].indexOf(r.trackId) + 1
-  const saveTrack = h('button', { class: 'btn primary', 'data-src-key': 'c:' + r.trackId, 'data-label': 'Save track', 'aria-label': 'Save track “' + r.title + '” from SoundCloud', onclick: ev => scSaveTrack(r, ev.currentTarget) }, 'Save track')
+  const playBtn = r.url ? h('button', { class: 'btn primary', 'aria-label': 'Play “' + r.title + '”', onclick: () => openDiscoverWatch(r.url, { title: r.title, duration: r.length || 0, creatorName: r.artist || r.channel || '', source: 'soundcloud', audioOnly: true }) }, 'Play') : null
+  const saveTrack = h('button', { class: 'btn', 'data-src-key': 'c:' + r.trackId, 'data-label': 'Save track', 'aria-label': 'Save track “' + r.title + '” from SoundCloud', onclick: ev => scSaveTrack(r, ev.currentTarget) }, 'Save track')
   const saveAlbum = h('button', { class: 'btn', 'aria-label': 'Save “' + r.title + '” as album', onclick: ev => openYtSave([r], ev.currentTarget, 'soundcloud') }, 'Save album')
   srcSyncButton(saveTrack)
   return h('div', { class: 'item src-row yt-item', 'data-scid': r.trackId },
@@ -5284,7 +5304,7 @@ function scRow (r) {
         h('span', { class: 'meta wrap' }, n ? [h('span', { class: 'tag' }, 'Track ' + n), ' '] : null,
           h('span', { class: 'tag src-tag' }, 'SoundCloud'), ' 128 kbps · lossy'),
         r.artist || r.channel ? h('span', { class: 'meta wrap' }, r.artist || r.channel) : null)),
-    h('div', { class: 'acts' }, saveAlbum, saveTrack))
+    h('div', { class: 'acts' }, playBtn, saveAlbum, saveTrack))
 }
 function scPick (r, on) {
   if (on) scPicked.set(r.trackId, { row: r, query: srcRun ? srcRun.query : '' })
@@ -5326,7 +5346,8 @@ async function rmbSave (r, audio, btn) {
   toast('Saving “' + r.title + '” from Rumble')
 }
 function rmbRow (r) {
-  const saveVideo = h('button', { class: 'btn primary', 'data-src-key': 'r:v:' + r.rumbleId, 'data-label': 'Save video', 'aria-label': 'Save video “' + r.title + '” from Rumble', onclick: ev => rmbSave(r, false, ev.currentTarget) }, 'Save video')
+  const watch = r.url ? h('button', { class: 'btn primary', 'aria-label': 'Watch “' + r.title + '”', onclick: () => openDiscoverWatch(r.url, { title: r.title, duration: r.length || 0, creatorName: r.channel || '', source: 'rumble' }) }, 'Watch') : null
+  const saveVideo = h('button', { class: 'btn', 'data-src-key': 'r:v:' + r.rumbleId, 'data-label': 'Save video', 'aria-label': 'Save video “' + r.title + '” from Rumble', onclick: ev => rmbSave(r, false, ev.currentTarget) }, 'Save video')
   const saveTrack = h('button', { class: 'btn', 'data-src-key': 'r:a:' + r.rumbleId, 'data-label': 'Save track', 'aria-label': 'Save audio of “' + r.title + '” from Rumble', onclick: ev => rmbSave(r, true, ev.currentTarget) }, 'Save track')
   srcSyncButton(saveVideo)
   srcSyncButton(saveTrack)
@@ -5337,7 +5358,7 @@ function rmbRow (r) {
         h('span', { class: 'name' }, r.title),
         h('span', { class: 'meta wrap' }, h('span', { class: 'tag src-tag' }, 'Rumble'), ' Video'),
         r.channel ? h('span', { class: 'meta wrap' }, r.channel) : null)),
-    h('div', { class: 'acts' }, saveTrack, saveVideo))
+    h('div', { class: 'acts' }, watch, saveTrack, saveVideo))
 }
 
 // ---- Thumbnails: fetched from the relay with the token (never from the source's image host), lazily, four at a time,
@@ -5992,11 +6013,23 @@ function discSourceName (src) {
   if (src === 'rumble') return 'Rumble'
   return sourceLabel(src)
 }
+function discLibraryEntry (item) {
+  if (!item) return null
+  if (item.acquireId) {
+    const want = item.acquireId.toLowerCase()
+    const hit = S.entries.find(e => typeof e.id === 'string' && e.id.toLowerCase() === want)
+    if (hit) return hit
+  }
+  if (item.id) {
+    const wantId = String(item.id).toLowerCase()
+    const hit = S.entries.find(e => typeof e.id === 'string' && e.id.toLowerCase() === wantId)
+    if (hit) return hit
+  }
+  return null
+}
 function discEntryInLibrary (item) {
   if (item.inLibrary) return true
-  if (!item.acquireId) return false
-  const want = item.acquireId.toLowerCase()
-  return S.entries.some(e => typeof e.id === 'string' && e.id.toLowerCase() === want)
+  return Boolean(discLibraryEntry(item))
 }
 function discActiveJob (item) {
   if (!item.acquireId) return null
@@ -6178,11 +6211,93 @@ async function acquireDiscoverItem (item, audioOnly, btn) {
   }
 }
 
+let discoverWatchSeq = 0
+async function openDiscoverWatch (url, meta = {}, startAt = 0, qualityId = '', opts = {}) {
+  const targetUrl = String(url || '').trim()
+  if (!targetUrl) return
+  if (!opts.fromQueue) primeAudioGesture()
+  const reqSeq = ++discoverWatchSeq
+  if (player) showStatus('Loading video…')
+  else toast('Loading video…')
+  let w
+  try {
+    w = await api('/v1/discover/watch', { body: { url: targetUrl, ...(qualityId ? { quality: qualityId } : {}) } })
+  } catch (err) {
+    if (reqSeq !== discoverWatchSeq) return
+    const msg = (err && err.message) || 'Could not load video.'
+    if (player) showStatus(msg, true)
+    toast(msg)
+    return
+  }
+  if (reqSeq !== discoverWatchSeq) return
+  if (!w || !w.streamUrl) {
+    const msg = 'No playable stream found.'
+    if (player) showStatus(msg, true)
+    toast(msg)
+    return
+  }
+  const watchUrl = w.webpageUrl || targetUrl
+  const title = w.title || meta.title || 'Video'
+  const dur = Number(w.duration) || Number(meta.duration) || 0
+  const chapters = Array.isArray(w.chapters) ? w.chapters : []
+  const synthEntry = {
+    id: w.id || watchUrl,
+    title,
+    streamUrl: w.streamUrl,
+    duration: dur,
+    size: 0,
+    chapters,
+    ...(w.storyboard ? { storyboard: w.storyboard } : {}),
+    _discoverWatch: { ...w, webpageUrl: watchUrl, _meta: meta },
+    _externalStream: true
+  }
+  if (!opts.keepQueue && !opts.fromQueue) {
+    const related = Array.isArray(w.related) ? w.related.filter(r => r && r.url) : []
+    if (related.length) {
+      const curItem = {
+        kind: 'discover',
+        url: watchUrl,
+        meta: { title, duration: dur, creatorName: w.creator?.name || meta.creatorName || '', source: w.source || meta.source || '' },
+        title,
+        sub: [w.creator?.name || meta.creatorName || '', discSourceName(w.source || meta.source)].filter(Boolean).join(' · ') || 'Now playing',
+        id: synthEntry.id
+      }
+      const nextItems = related.map(rel => ({
+        kind: 'discover',
+        url: rel.url,
+        meta: { title: rel.title || rel.url, duration: Number(rel.duration) || 0, creatorName: rel.creator || '', thumbnail: rel.thumb || '', source: w.source || meta.source || '' },
+        title: rel.title || rel.url,
+        sub: [rel.creator || '', rel.duration > 0 ? duration(rel.duration) : ''].filter(Boolean).join(' · ') || discSourceName(w.source || meta.source),
+        id: rel.url
+      }))
+      videoQueue = [curItem, ...nextItems]
+      videoQueueIdx = 0
+      videoQueueShuffle = false
+      videoQueueLabel = w.creator?.name || discSourceName(w.source || meta.source) || 'Up next'
+    } else {
+      clearVideoQueue()
+    }
+  }
+  openPlayer(synthEntry, startAt)
+}
+
 function discCardEl (item) {
-  const inLib = discEntryInLibrary(item)
+  const libEntry = discLibraryEntry(item)
+  const inLib = Boolean(libEntry) || Boolean(item.inLibrary)
   const activeJob = discActiveJob(item)
   const isAdding = Boolean(activeJob) || discState.pendingAcquire.has(item.acquireId)
-  const thumb = h('div', { class: 'disc-thumb', 'aria-hidden': 'true' },
+  const onWatch = () => {
+    if (libEntry && playable(libEntry)) { play(libEntry); return }
+    openDiscoverWatch(item.url, item)
+  }
+  const thumb = h('div', {
+    class: 'disc-thumb',
+    role: 'button',
+    tabindex: '0',
+    'aria-label': (item.audioOnly ? 'Play ' : 'Watch ') + item.title,
+    onclick: onWatch,
+    onkeydown: ev => { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); onWatch() } }
+  },
     h('span', { class: 'yt-ph' }),
     h('span', { class: 'disc-badge-src' }, discSourceName(item.source)),
     item.duration > 0 ? h('span', { class: 'disc-badge-dur' }, duration(item.duration)) : null)
@@ -6191,18 +6306,33 @@ function discCardEl (item) {
   const metaParts = [item.creatorName]
   if (item.publishedAt > 0) metaParts.push(sinceWords(item.publishedAt))
 
+  let watchBtn = null
   let mainBtn
   if (inLib) {
-    mainBtn = h('button', { class: 'btn in-lib', type: 'button', disabled: true, 'data-fk': 'disc-act-' + item.id }, 'In library')
-  } else if (isAdding) {
-    mainBtn = h('button', { class: 'btn', type: 'button', disabled: true, 'data-fk': 'disc-act-' + item.id }, 'Adding…')
-  } else {
     mainBtn = h('button', {
-      class: 'btn primary',
+      class: 'btn in-lib',
       type: 'button',
       'data-fk': 'disc-act-' + item.id,
-      onclick: e => acquireDiscoverItem(item, false, e.currentTarget)
-    }, 'Add to PearTube')
+      title: 'Play from your library',
+      onclick: onWatch
+    }, 'In library')
+  } else {
+    watchBtn = h('button', {
+      class: 'btn primary',
+      type: 'button',
+      'data-fk': 'disc-watch-' + item.id,
+      onclick: onWatch
+    }, item.audioOnly ? 'Play' : 'Watch')
+    if (isAdding) {
+      mainBtn = h('button', { class: 'btn', type: 'button', disabled: true, 'data-fk': 'disc-act-' + item.id }, 'Adding…')
+    } else {
+      mainBtn = h('button', {
+        class: 'btn',
+        type: 'button',
+        'data-fk': 'disc-act-' + item.id,
+        onclick: e => acquireDiscoverItem(item, false, e.currentTarget)
+      }, 'Add to PearTube')
+    }
   }
 
   let audioBtn = null
@@ -6219,9 +6349,9 @@ function discCardEl (item) {
   return h('article', { class: 'disc-card' },
     thumb,
     h('div', { class: 'disc-body' },
-      h('div', { class: 'disc-title', title: item.title }, item.title),
+      h('div', { class: 'disc-title', title: item.title, onclick: onWatch }, item.title),
       h('div', { class: 'disc-meta' }, metaParts.filter(Boolean).join(' · '))),
-    h('div', { class: 'disc-acts' }, mainBtn, audioBtn))
+    h('div', { class: 'disc-acts' }, watchBtn, mainBtn, audioBtn))
 }
 
 function discItemState (it) {
@@ -6329,10 +6459,11 @@ function renderDiscoverV2 (force) {
   redrawKeepingFocus(creatorRow, creatorEls)
 
   const srcRow = $('discSources')
-  const showSources = !discState.unavailable && (discState.creators.length > 0 || isBrowse)
+  const showFilterSources = !discState.unavailable && (discState.creators.length > 0 || isBrowse)
+  const showSources = !discState.unavailable
   srcRow.hidden = !showSources
   if (showSources) {
-    redrawKeepingFocus(srcRow, DISC_SOURCES.map(([val, label]) => h('button', {
+    const srcButtons = showFilterSources ? DISC_SOURCES.map(([val, label]) => h('button', {
       class: 'chip',
       type: 'button',
       'data-fk': 'disc-src-' + (val || 'all'),
@@ -6342,7 +6473,17 @@ function renderDiscoverV2 (force) {
         if (discState.mode === 'feed') loadDiscoverFeed(false)
         else renderDiscoverV2(true)
       }
-    }, label)))
+    }, label)) : []
+    srcButtons.push(h('button', {
+      class: 'chip',
+      type: 'button',
+      'data-fk': 'disc-src-soulseek',
+      onclick: () => {
+        if (sourceState('soulseek')?.state === 'off') setSourceOff('soulseek', false)
+        goPlace('#search', () => { renderSourcesStatus(); $('srcInput').focus() })
+      }
+    }, 'Search Soulseek'))
+    redrawKeepingFocus(srcRow, srcButtons)
   }
 
   const browseBar = $('discBrowseBar')
@@ -6404,7 +6545,10 @@ function setDiscFollowOpen (open) {
   if (!wrap || !toggle) return
   wrap.hidden = !open
   toggle.setAttribute('aria-expanded', String(open))
-  if (open) $('discFollowInput').focus()
+  if (open) {
+    if (tab !== 'discover') goPlace('#discover', () => $('discFollowInput').focus())
+    else $('discFollowInput').focus()
+  }
 }
 if ($('discFollowToggle')) {
   $('discFollowToggle').onclick = () => setDiscFollowOpen($('discFollowWrap').hidden)
@@ -6457,9 +6601,8 @@ function renderDiscover () {
     : [h('p', { class: 'meta' }, S.loaded ? 'Artists show here once the library has music.' : 'Loading your artists…')])
 }
 $('discAsk').onclick = () => {
-  // The top bar's field is the one place to search; on a narrow screen it is at the top of Search.
   if (shownEl($('srcInput'))) $('srcInput').focus()
-  else goPlace('#search', () => $('srcInput').focus())
+  goPlace('#search', () => $('srcInput').focus())
 }
 
 // ---- Progress: one card per album being added from a source, redrawn every second from /v1/jobs while any is
@@ -8667,7 +8810,7 @@ function renderChannels () {
       }
     }
   }
-  const following = (src.sources || []).filter(s => !s.writable)
+  const following = (src.sources || []).filter(s => !s.writable && !s.primary)
   $('followCount').textContent = following.length ? String(following.length) : ''
   redrawKeepingFocus($('following'), following.length ? following.map(s => {
     const listed = published.has(s.key)
@@ -9615,7 +9758,6 @@ const GROUPS = [
     { key: 'allowedPeers', label: 'Only connect to these peers', hint: 'Allowlist of peer keys; empty means anyone.', ph: '3a8f0c1e5b7d92f4a6c0e8b1d3f5a7c9e2b4d6f8a0c2e4b6d8f0a2c4e6b8d0f2' }
   ] },
   { title: 'Library', hint: 'What it collects and publishes.', items: [
-    { key: 'channel', label: 'Primary channel key', hint: '64-hex channel key this relay serves.', ph: 'bc7d85ea0eec017d3f6875b4c06c3c16091a50337b4d1709425e3bd35122fbeb' },
     { key: 'publishChannel', label: 'Publish new videos to my channel', hint: 'Off keeps this relay’s library private to itself.' },
     { key: 'directory', label: 'List followed channels in my directory', hint: 'Lets others discover the channels you follow.' },
     { key: 'acquireConcurrency', label: 'Concurrent downloads', hint: 'Each page download runs a ubit process; higher costs CPU.', ph: '4' },
@@ -9635,9 +9777,9 @@ const GROUPS = [
     { key: 'hiverelayReplicas', label: 'Copies per video on HiveRelays', hint: 'How many HiveRelays hold each video.', ph: '3' },
     { key: 'hiverelayUploadMbps', label: 'HiveRelay upload limit (Mbps)', hint: 'Caps seeding speed to helpers.', ph: '50' }
   ] },
-  { title: 'Sources', hint: 'Music network account for album search.', items: [
-    { key: 'slskUser', label: 'Account username', hint: 'Username used to sign in and search.', ph: 'coltrane_fan' },
-    { key: 'slskPass', label: 'Account password', hint: 'Saved privately on this relay; never logged.', ph: 'correct-horse-battery' },
+  { title: 'Soulseek', hint: 'Soulseek account for lossless album and track search.', items: [
+    { key: 'slskUser', label: 'Soulseek username', hint: 'Username used to sign in and search.', ph: 'coltrane_fan' },
+    { key: 'slskPass', label: 'Soulseek password', hint: 'Saved privately on this relay; never logged.', ph: 'correct-horse-battery' },
     { key: 'slskServer', label: 'Server address', hint: 'Host and port of the central server.', ph: 'vps.slsknet.org:2271' },
     { key: 'slskListenPort', label: 'Listen port', hint: 'Peers send files here; publish and forward this port.', ph: '50300' },
     { key: 'slskShare', label: 'Share my albums', hint: 'Lets other users browse and download your album folders.' },
@@ -9940,7 +10082,6 @@ async function loadExternalConfig () {
     return extCfg
   }).catch(err => {
     void err
-    extCfgLoaded = true
     return extCfg
   }).finally(() => {
     extCfgPromise = null
@@ -10273,6 +10414,11 @@ async function playVideoQueueAt (idx, at = null) {
   }
   if (q.kind === 'external' && q.item) {
     await playExternalTitle(q.item, null, true)
+    updateVideoQueueControls()
+    return
+  }
+  if (q.kind === 'discover' && q.url) {
+    await openDiscoverWatch(q.url, q.meta || {}, at || 0, '', { fromQueue: true })
     updateVideoQueueControls()
   }
 }
@@ -10780,7 +10926,30 @@ if ($('extBrowseMovies')) $('extBrowseMovies').onclick = ev => loadExtBrowse('mo
 if ($('extBrowseSeries')) $('extBrowseSeries').onclick = ev => loadExtBrowse('series', ev.currentTarget)
 if ($('pSavePtBtn')) {
   $('pSavePtBtn').onclick = ev => {
-    if (!playerEntry || !playerEntry.externalToken) return
+    if (!playerEntry) return
+    const dw = playerEntry._discoverWatch
+    if (dw) {
+      const btn = ev.currentTarget
+      const useAudio = dw.source === 'soundcloud'
+      const payload = {
+        id: dw.acquireId || dw.id,
+        title: dw.title || playerEntry.title || 'Video',
+        source: { url: dw.webpageUrl || playerEntry.id, page: true, audio: useAudio }
+      }
+      if (useAudio) payload.music = { title: payload.title, artist: dw.creator?.name || 'SoundCloud' }
+      act(btn, async () => {
+        const job = await api('/v1/acquire', { body: payload })
+        if (!useAudio && dw.source === 'youtube' && payload.id && dw.webpageUrl) rememberEntrySource(payload.id, dw.webpageUrl)
+        if (job && job.jobId && !S.jobs.some(j => j.jobId === job.jobId)) S.jobs.unshift(job)
+        dw.inLibrary = true
+        btn.disabled = true
+        btn.textContent = 'Saving to PearTube…'
+        toast('Saving “' + payload.title + '” to PearTube')
+        refresh()
+      })
+      return
+    }
+    if (!playerEntry.externalToken) return
     saveExternalStream({
       token: playerEntry.externalToken,
       id: playerEntry.id,
@@ -10804,7 +10973,7 @@ function renderSettings (force) {
   dirtyCards.clear()
   settingsShown = JSON.stringify([S.settings, S.status.privateGuard ? S.status.privateGuard.port : 0])
   const blocks = []
-  const pending = S.settings.restartNeeded
+  const pending = (S.settings.restartNeeded || []).filter(k => k !== 'channel')
   if (pending.length) {
     const names = pending.map(k => (GROUPS.flatMap(g => g.items).find(i => i.key === k) || { label: k }).label)
     const again = h('button', { class: 'btn primary' }, 'Restart now')
@@ -11359,8 +11528,9 @@ function chapterFrameEl (p, ch, done) {
   return el
 }
 function playerChapters (p) {
-  const src = (p.manifest && Array.isArray(p.manifest.chapters) && p.manifest.chapters) ||
-    (p.entry && Array.isArray(p.entry.chapters) && p.entry.chapters) || []
+  const src = (p.manifest && Array.isArray(p.manifest.chapters) && p.manifest.chapters.length && p.manifest.chapters) ||
+    (p.entry && Array.isArray(p.entry.chapters) && p.entry.chapters.length && p.entry.chapters) ||
+    (p.entry && p.entry._discoverWatch && Array.isArray(p.entry._discoverWatch.chapters) && p.entry._discoverWatch.chapters) || []
   if (p.chapterSrc !== src || p.chapterDur !== p.duration) {
     p.chapterSrc = src
     p.chapterDur = p.duration
@@ -12013,7 +12183,7 @@ function closePlayer (opts = {}) {
 }
 
 function prewarmEntry (e) {
-  if (player || !e || !playable(e) || !e.streamUrl || e.externalToken) return
+  if (player || !e || !playable(e) || !e.streamUrl || e.externalToken || e._externalStream) return
   if (typeof Worker !== 'function') return
   clearTimeout(workerIdleTimer)
   workerIdleTimer = 0
@@ -12062,6 +12232,41 @@ function openPlayer (entry, at = 0) {
   const extMatch = (entry.streamUrl || '').split('?')[0].split('.').pop() || ''
   worker.postMessage({ cmd: 'open', seq, streamUrl, wasmUrl: location.origin + '/web/peartube_web.wasm' + ASSET_VER, ext: extMatch.length <= 5 ? extMatch : '' })
   $('pTitle').textContent = entry.title || entry.id
+  const subline = $('pSubline')
+  if (subline) {
+    const dw = entry._discoverWatch
+    if (dw) {
+      const parts = []
+      if (dw.source) parts.push(h('span', { class: 'p-src-badge' }, discSourceName(dw.source)))
+      const creatorName = dw.creator?.name || dw._meta?.creatorName || ''
+      const who = [creatorName, dw.creator?.subscriberText || ''].filter(Boolean).join(' · ')
+      if (who) parts.push(h('span', null, who))
+      subline.replaceChildren(...parts)
+      subline.hidden = parts.length === 0
+    } else {
+      subline.replaceChildren()
+      subline.hidden = true
+    }
+  }
+  const qSel = $('pQualSel')
+  if (qSel) {
+    const dw = entry._discoverWatch
+    const quals = dw && Array.isArray(dw.qualities) ? dw.qualities : []
+    if (quals.length > 1) {
+      qSel.replaceChildren(...quals.map(q => {
+        const o = el('option', null, q.label || (q.height ? q.height + 'p' : q.id))
+        o.value = String(q.id)
+        if (q.id === dw.selectedQuality || q.streamUrl === entry.streamUrl) o.selected = true
+        return o
+      }))
+      qSel.hidden = false
+      qSel.disabled = false
+      qSel.title = 'Pick video quality.'
+    } else {
+      qSel.replaceChildren()
+      qSel.hidden = true
+    }
+  }
   $('pDownloadBtn').href = downloadHref(entry)
   $('pFileInfo').open = false
   $('pBadge').textContent = workerWarm ? 'Opening…' : 'Loading player…'
@@ -12069,17 +12274,24 @@ function openPlayer (entry, at = 0) {
   $('pCastBtn').hidden = (!S.cast && !S.chromecast) || entry.locked
   const saveBtn = $('pSavePtBtn')
   if (saveBtn) {
-    saveBtn.hidden = !(entry.externalToken && entry.canSaveToPearTube)
+    const dw = entry._discoverWatch
+    const canSaveExt = Boolean(entry.externalToken && entry.canSaveToPearTube)
+    const canSaveDisc = Boolean(dw && !dw.inLibrary && !discEntryInLibrary({ acquireId: dw.acquireId, id: dw.id, inLibrary: dw.inLibrary }))
+    saveBtn.hidden = !(canSaveExt || canSaveDisc)
     saveBtn.disabled = false
-    saveBtn.textContent = entry.homeRelayConfigured ? 'Save to Home Relay' : 'Save to PearTube'
+    saveBtn.textContent = canSaveExt && entry.homeRelayConfigured ? 'Save to Home Relay' : 'Save to PearTube'
   }
   cancelVideoAutoAdvance()
   updateVideoQueueControls()
   showStatus(workerWarm ? 'Opening stream…' : 'Loading player…')
   const imdbId = (entry.id && (entry.id.match(/^imdb:(tt[0-9]+)/) || [])[1]) || null
   const cachedArt = imdbId ? [...document.querySelectorAll('#detail img.poster, #entries img.poster')].find(i => i.complete && i.naturalWidth > 0 && i.src.includes(imdbId)) : null
+  const discThumbUrl = entry._discoverWatch?.thumbnail ? discThumbs.get(entry._discoverWatch.thumbnail) : null
   if (cachedArt?.currentSrc) {
     $('pBackdrop').style.backgroundImage = 'url(' + JSON.stringify(cachedArt.currentSrc) + ')'
+    $('pBackdrop').classList.add('vis')
+  } else if (discThumbUrl) {
+    $('pBackdrop').style.backgroundImage = 'url(' + JSON.stringify(discThumbUrl) + ')'
     $('pBackdrop').classList.add('vis')
   }
   $('pSubText').textContent = ''
@@ -12194,6 +12406,7 @@ function openPlayer (entry, at = 0) {
     consumedVideoSec: 0,
     consumedAudioSec: 0,
     subCues: [],
+    subBackfillRetryKey: '',
     eof: false,
     isEpisode: isSeriesEpisodeEntry(entry),
     dismissedSkipKeys: new Set(),
@@ -12725,6 +12938,7 @@ function openPlayer (entry, at = 0) {
     p.consumedVideoSec = 0
     p.consumedAudioSec = 0
     p.subCues.length = 0
+    p.subBackfillRetryKey = ''
     $('pSubText').textContent = ''
     subCtx.clearRect(0, 0, subCanvas.width, subCanvas.height)
     if (p.useMse) reuseOrSetupMse(targetSecs)
@@ -13062,7 +13276,7 @@ function openPlayer (entry, at = 0) {
       p.fileBlocks = Math.ceil(m.byteLength / streamBlockBytes)
       const mf = m.manifest
       p.manifest = mf
-      p.duration = mf.duration || 0
+      p.duration = mf.duration || p.entry?.duration || 0
       // Playback has started: a chaptered entry added from Discover YouTube asks for its storyboard now.
       if (playerChapters(p).length >= 2) loadEntryStoryboard(p, () => refreshChapterFrames(p))
       if (p.duration > 0) {
@@ -13230,6 +13444,12 @@ function openPlayer (entry, at = 0) {
       }
     } else if (m.type === 'subReady') {
       p.lastSubReadyAt = performance.now()
+      const retryKey = p.seq + ':' + m.subStream
+      if (m.subStream >= 0 && m.backfilled === 0 && (m.mseAhead || 0) > 2.5 && p.subBackfillRetryKey !== retryKey) {
+        p.subBackfillRetryKey = retryKey
+        p.subStream = m.subStream
+        seekTo(currentMediaTime(), { skipInBuffer: true })
+      }
     } else if (m.type === 'readBlock') {
       p.lastReadBlock = m.block
       if (typeof m.endBlock === 'number') p.prefetchEndBlock = m.endBlock
@@ -13636,7 +13856,7 @@ function seekTo (targetSecs, opts = {}) {
     showStatus('Seeking…')
     return
   }
-  if (!opts.forceFull && player.tryInstantInBufferSeek?.(clamped)) return
+  if (!opts.forceFull && !opts.skipInBuffer && player.tryInstantInBufferSeek?.(clamped)) return
   const curTime = player.currentMediaTime ? player.currentMediaTime() : (player.freeBaseMedia || 0)
   const snapKeyframe = opts.snapKeyframe ?? (!opts.forceFull && (player.duration || 0) >= 600 && Math.abs(clamped - curTime) >= 10)
   player.seq = ++openCounter
@@ -13800,6 +14020,25 @@ $('pMiniSeek').onchange = () => {
   player.seeking = false
   if (player.duration > 0) seekTo((Number($('pMiniSeek').value) / 1000) * player.duration)
 }
+if ($('pQualSel')) {
+  $('pQualSel').onchange = () => {
+    if (!player || !playerEntry || !playerEntry._discoverWatch) return
+    const dw = playerEntry._discoverWatch
+    const qualId = $('pQualSel').value
+    const at = player.currentMediaTime ? player.currentMediaTime() : (player.freeBaseMedia || 0)
+    const picked = (dw.qualities || []).find(q => String(q.id) === String(qualId))
+    if (picked && picked.streamUrl) {
+      const nextEntry = {
+        ...playerEntry,
+        streamUrl: picked.streamUrl,
+        _discoverWatch: { ...dw, selectedQuality: picked.id, streamUrl: picked.streamUrl }
+      }
+      openPlayer(nextEntry, at)
+      return
+    }
+    openDiscoverWatch(dw.webpageUrl || playerEntry.id, dw._meta || {}, at, qualId, { keepQueue: true })
+  }
+}
 $('pAudioSel').onchange = () => {
   if (!player) return
   player.audioStream = Number($('pAudioSel').value)
@@ -13807,6 +14046,7 @@ $('pAudioSel').onchange = () => {
 }
 $('pSubSel').onchange = () => {
   if (!player) return
+  player.subBackfillRetryKey = ''
   player.subStream = Number($('pSubSel').value)
   player.subCues.length = 0
   $('pSubText').textContent = ''

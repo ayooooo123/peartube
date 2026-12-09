@@ -9375,7 +9375,7 @@ impl PearTube {
             .w(px(368.))
             .rounded(px(16.))
             .overflow_hidden()
-            .bg(rgb(CARD_ELEVATED))
+            .bg(rgb(crate::theme::CARD_ELEVATED))
             .border_1()
             .border_color(crate::theme::float_edge())
             .shadow_2xl()

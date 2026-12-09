@@ -2993,7 +2993,7 @@ test('relay web UI: one library with Home, Listen, Watch, Discover and Search', 
       const at = await place()
       const field = await evaluate(`(() => { const r = $('srcInput').getBoundingClientRect(); return { inSight: $('srcInput').offsetParent !== null, wide: r.width >= 240, atTop: r.top < 60 } })()`)
       const library = await typeFind('ferry')
-      return same({ onHome, at: at.panel + ' ' + at.room, field, library }, { onHome: false, at: 'search Search', field: { inSight: true, wide: true, atTop: true }, library: ['Movies and series: Night Ferry'] })
+      return same({ onHome, at: at.panel + ' ' + at.room, field, library }, { onHome: false, at: 'search Sources', field: { inSight: true, wide: true, atTop: true }, library: ['Movies and series: Night Ferry'] })
     })
     await shot('search-390-dark', true)
     // The dock on a narrow screen is one row above the rooms: cover, two lines, Play or Pause and Next. The rest

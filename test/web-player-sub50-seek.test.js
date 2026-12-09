@@ -774,8 +774,8 @@ test('player-worker.js protects active seek burst partial_data in readAtSync, pr
   )
   assert.match(
     page,
-    /const isHeavy4kSeek = p\.mseStartAt > 0\.5 && \(p\.entry\?\.size \|\| 0\) >= 10_000_000_000/,
-    'UI detects heavy >=10 GB 4K far seeks for instant Seg 0 paint + 0.45s anti-hiccup unpause runway'
+    /const mediaBps = \(totalBytes > 0 && dur > 0\) \? \(totalBytes \/ dur\) : 0/,
+    'UI derives pre-unpause runway from physical media bitrate vs measured link throughput'
   )
   assert.match(
     page,

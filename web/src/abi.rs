@@ -38,6 +38,8 @@ pub const STEP_VIDEO_YUV420: i32 = 7;
 pub const STEP_VIDEO_PACKET: i32 = 8;
 pub const STEP_YIELD: i32 = 9;
 pub const STEP_YIELD_BLOCK: i32 = 10;
+pub const STEP_MSE_AUDIO_INIT: i32 = 11;
+pub const STEP_MSE_AUDIO_SEGMENT: i32 = 12;
 
 pub const MODE_SOFTWARE: i32 = 0;
 pub const MODE_MSE: i32 = 1;
@@ -52,7 +54,7 @@ pub extern "C" fn pt_abi_json() -> usize {
     STATE.with(|c| {
         let mut st = c.borrow_mut();
         st.json_buf = format!(
-            r#"{{"tier":"{tier}","step":{{"needsFull":{STEP_NEEDS_FULL},"eof":{STEP_EOF},"mseInit":{STEP_MSE_INIT},"mseSegment":{STEP_MSE_SEGMENT},"videoRgba":{STEP_VIDEO_RGBA},"audioPlanarF32":{STEP_AUDIO_PLANAR_F32},"subText":{STEP_SUB_TEXT},"subBitmap":{STEP_SUB_BITMAP},"videoYuv420":{STEP_VIDEO_YUV420},"videoPacket":{STEP_VIDEO_PACKET},"yield":{STEP_YIELD},"yieldBlock":{STEP_YIELD_BLOCK}}},"mode":{{"software":{MODE_SOFTWARE},"mse":{MODE_MSE},"webcodecs":{MODE_WEBCODECS}}},"limits":{{"maxHiddenGops":{MAX_HIDDEN_GOPS},"maxGopPkts":{MAX_GOP_PKTS},"prefetchInFlight":{pf_in_flight},"prefetchLookahead":{pf_lookahead},"maxCacheBlocks":{max_cache_blocks}}}}}"#
+            r#"{{"tier":"{tier}","step":{{"needsFull":{STEP_NEEDS_FULL},"eof":{STEP_EOF},"mseInit":{STEP_MSE_INIT},"mseSegment":{STEP_MSE_SEGMENT},"mseAudioInit":{STEP_MSE_AUDIO_INIT},"mseAudioSegment":{STEP_MSE_AUDIO_SEGMENT},"videoRgba":{STEP_VIDEO_RGBA},"audioPlanarF32":{STEP_AUDIO_PLANAR_F32},"subText":{STEP_SUB_TEXT},"subBitmap":{STEP_SUB_BITMAP},"videoYuv420":{STEP_VIDEO_YUV420},"videoPacket":{STEP_VIDEO_PACKET},"yield":{STEP_YIELD},"yieldBlock":{STEP_YIELD_BLOCK}}},"mode":{{"software":{MODE_SOFTWARE},"mse":{MODE_MSE},"webcodecs":{MODE_WEBCODECS}}},"limits":{{"maxHiddenGops":{MAX_HIDDEN_GOPS},"maxGopPkts":{MAX_GOP_PKTS},"prefetchInFlight":{pf_in_flight},"prefetchLookahead":{pf_lookahead},"maxCacheBlocks":{max_cache_blocks}}}}}"#
         ).into_bytes();
         st.json_buf.len()
     })
@@ -729,6 +731,10 @@ pub unsafe extern "C" fn pt_open(ext_ptr: *const u8, ext_len: usize) -> i32 {
             audio_accum_rate: 0,
             audio_first_flushed: false,
             audio_needs_fade_in: false,
+            audio_mse_enabled: false,
+            audio_mse_init_rate: 0,
+            audio_mse_seq: 0,
+            audio_mse_next_sample: None,
             video_next_pts: 0.0,
             video_seeded: false,
             drop_until_keyframe: false,
@@ -812,6 +818,22 @@ pub extern "C" fn pt_configure(video_stream: i32, audio_stream: i32, sub_stream:
         }
         0
     })
+}
+
+/// Enables or disables native lossless FLAC fMP4 audio output for MSE dual-SourceBuffer playback.
+#[unsafe(no_mangle)]
+pub extern "C" fn pt_set_audio_mse(enabled: i32) {
+    STATE.with(|cell| {
+        if let Some(sess) = cell.borrow_mut().session.as_mut() {
+            let next = enabled != 0;
+            if sess.audio_mse_enabled != next {
+                sess.audio_mse_enabled = next;
+                sess.audio_mse_init_rate = 0;
+                sess.audio_mse_seq = 0;
+                sess.audio_mse_next_sample = None;
+            }
+        }
+    });
 }
 
 /// Switches or disables the active subtitle track in-place without interrupting video/audio
@@ -1793,6 +1815,22 @@ fn run_step_inner(st: &mut WasmState, yield_ctx: Option<(bool, bool, u64, f64)>)
             st.out_dur = end;
             st.out_w = key_ms;
             STEP_MSE_SEGMENT
+        }
+        Some(OutItem::MseAudioInit { data, rate }) => {
+            st.out_buf = OutBytes::Owned(data);
+            st.out_pts = 0.0;
+            st.out_dur = 0.0;
+            st.out_rate = rate;
+            STEP_MSE_AUDIO_INIT
+        }
+        Some(OutItem::MseAudioSegment { data, start, end, rate, frames }) => {
+            sess.controller.on_audio_chunk(rate, frames);
+            st.out_buf = OutBytes::Owned(data);
+            st.out_pts = start;
+            st.out_dur = end;
+            st.out_rate = rate;
+            st.out_samples = frames;
+            STEP_MSE_AUDIO_SEGMENT
         }
         Some(OutItem::VideoRgba { data, pts, w, h }) => {
             sess.controller.on_video_frame(pts);

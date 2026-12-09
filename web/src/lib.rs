@@ -493,7 +493,9 @@ impl Read for HttpRangeSource {
         }
         if self.cache_only {
             if let Some(m) = self.miss_offset.as_ref() {
-                let _ = m.compare_exchange(u64::MAX, self.pos, Ordering::Relaxed, Ordering::Relaxed);
+                if m.load(Ordering::Relaxed) == u64::MAX {
+                    m.store(self.pos, Ordering::Relaxed);
+                }
             }
             return Ok(0);
         }

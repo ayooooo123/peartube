@@ -1431,15 +1431,20 @@ export const page = `<!doctype html>
   }
   /* Touch targets reach 44 px on phones and coarse pointers without altering fine-pointer desktop sizing. */
   @media (max-width: 700px), (pointer: coarse) {
-    .btn, .seg-btn, .bar .btn, .bar .add-link, .bar .icon-btn, .bar .more-btn, .bar .theme-toggle, .disc-bcreator .btn, .disc-acts .btn, .src-note .btn, .cinema-stage-acts .btn, .similar-all-btn, .top-acts .btn, #playerModal:not(.mini) .btn, #playerModal:not(.mini) #pSkipPrompt .btn, #playerModal:not(.mini) #pUpNext .btn { min-height: 44px; }
-    #playerModal:not(.mini) #pSkipPrompt .p-skip-dismiss { width: 44px; min-width: 44px; }
-    #playerModal:not(.mini):not(.chrome-hidden) #pSkipPrompt, #playerModal:not(.mini) #pUpNext { bottom: 120px; }
+    .btn, .seg-btn, .bar .btn, .bar .add-link, .bar .icon-btn, .bar .more-btn, .bar .theme-toggle, .disc-bcreator .btn, .disc-acts .btn, .src-note .btn, .cinema-stage-acts .btn, .similar-all-btn, .top-acts .btn, #playerModal .btn, #playerModal #pSkipPrompt .btn, #playerModal #pUpNext .btn, #playerModal.mini .p-mini-controls .btn, #playerModal.mini #pAudioUnlockBtn { min-height: 44px; }
+    #playerModal #pSkipPrompt .p-skip-dismiss { width: 44px; min-width: 44px; }
+    #playerModal.mini .p-mini-controls .btn, #playerModal.mini #pMiniRestore, #playerModal.mini #pCloseBtn, #playerModal.mini #pCastBtn { min-width: 44px; }
+    #playerModal.mini #pUpNext { bottom: 80px; }
+    #playerModal:not(.mini):not(.chrome-hidden) #pSkipPrompt, #playerModal:not(.mini):not(.chrome-hidden) #pUpNext { bottom: max(120px, calc(var(--p-bar-h, 108px) + 12px)); }
   }
-  @media (max-width: 650px) {
-    #playerModal:not(.mini):not(.chrome-hidden) #pSkipPrompt, #playerModal:not(.mini) #pUpNext { bottom: 156px; }
+  @media (max-width: 700px), (pointer: coarse) and (max-width: 911px) {
+    #playerModal:not(.mini):not(.chrome-hidden) #pSkipPrompt, #playerModal:not(.mini):not(.chrome-hidden) #pUpNext { bottom: max(156px, calc(var(--p-bar-h, 144px) + 12px)); }
   }
-  @media (pointer: coarse) and (min-width: 760px) {
+  @media (pointer: coarse) and (min-width: 701px) {
     .bar .add-link, .bar .icon-btn, .bar .theme-toggle, .btn.dots { min-width: 44px; }
+  }
+  @media (pointer: coarse) and (min-width: 701px) and (max-width: 860px) {
+    .find-box { flex: 1 1 0; min-width: 96px; }
   }
   /* ==== end Socratic Craft ==== */
 </style>
@@ -12090,6 +12095,7 @@ let chromeTimer = 0
 function showPlayerChrome () {
   const modal = $('playerModal')
   modal.classList.remove('chrome-hidden')
+  syncPlayerBarHeight()
   clearTimeout(chromeTimer)
   if (player && !player.paused && !modal.classList.contains('mini')) {
     chromeTimer = setTimeout(() => {
@@ -12115,7 +12121,20 @@ function setMiniPlayer (mini) {
     }
     showPlayerChrome()
   }
+  syncPlayerBarHeight()
 }
+function syncPlayerBarHeight () {
+  const modal = $('playerModal')
+  const bar = modal && modal.querySelector('.p-bar')
+  if (!modal || !bar || !modal.classList.contains('open') || modal.classList.contains('mini')) return
+  const h = Math.ceil(bar.getBoundingClientRect().height)
+  if (h > 0) modal.style.setProperty('--p-bar-h', h + 'px')
+}
+if (typeof ResizeObserver === 'function') {
+  const pBarEl = $('playerModal') && $('playerModal').querySelector('.p-bar')
+  if (pBarEl) new ResizeObserver(syncPlayerBarHeight).observe(pBarEl)
+}
+window.addEventListener('resize', syncPlayerBarHeight)
 
 // Pure Web Audio unlock and sample-rate policy helpers (unit-tested directly from src/ui.js).
 function createAudioContext (AudioCtx, rate) {

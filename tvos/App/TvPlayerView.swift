@@ -169,7 +169,6 @@ struct TvPlayerView: View {
                                 .padding(.horizontal, 18)
                                 .padding(.vertical, 8)
                                 .background(TvColor.surface.opacity(0.76), in: Capsule())
-                                .overlay(Capsule().strokeBorder(Color.white.opacity(0.18), lineWidth: 1))
                         }
                     }
                     .padding(.horizontal, 80)
@@ -282,7 +281,7 @@ struct TvPlayerView: View {
                         .padding(.horizontal, 18)
                         .padding(.vertical, 12)
                         .background(TvColor.surface.opacity(0.88), in: Capsule())
-                        .overlay(Capsule().strokeBorder(Color.white.opacity(0.22), lineWidth: 1.5))
+                        .overlay(Capsule().strokeBorder(TvColor.overVideoEdge, lineWidth: TvStroke.hairline))
                         .focusSection()
                     }
                     .padding(.horizontal, 80)
@@ -754,8 +753,7 @@ private struct TvPlayerInfoOverlay: View {
             }
             .padding(40)
             .frame(maxWidth: 880)
-            .background(TvColor.surface.opacity(0.96), in: RoundedRectangle(cornerRadius: 28, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 28, style: .continuous).strokeBorder(Color.white.opacity(0.16), lineWidth: 1.5))
+            .tvPanel(cornerRadius: 28)
         }
         .onExitCommand(perform: onDismiss)
     }

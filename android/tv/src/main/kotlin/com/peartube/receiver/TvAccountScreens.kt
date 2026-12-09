@@ -148,9 +148,7 @@ fun TvAccountScreen(model: TvModel) {
                     Column(
                         Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(18.dp))
-                            .background(TvCard)
-                            .border(1.dp, TvLine, RoundedCornerShape(18.dp))
+                            .tvPanel(RoundedCornerShape(18.dp))
                             .padding(20.dp),
                         verticalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
@@ -187,9 +185,7 @@ fun TvAccountScreen(model: TvModel) {
                     Column(
                         Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(18.dp))
-                            .background(TvCard)
-                            .border(1.dp, TvLine, RoundedCornerShape(18.dp))
+                            .tvPanel(RoundedCornerShape(18.dp))
                             .padding(20.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
@@ -202,9 +198,7 @@ fun TvAccountScreen(model: TvModel) {
                             Column(
                                 Modifier
                                     .fillMaxWidth()
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .background(TvSurface)
-                                    .border(1.dp, TvLine, RoundedCornerShape(12.dp))
+                                    .tvPanel(RoundedCornerShape(12.dp), TvSurface)
                                     .padding(14.dp),
                                 verticalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
@@ -272,9 +266,7 @@ fun TvAccountScreen(model: TvModel) {
                 Column(
                     Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(18.dp))
-                        .background(TvCard)
-                        .border(1.dp, TvLine, RoundedCornerShape(18.dp))
+                        .tvPanel(RoundedCornerShape(18.dp))
                         .padding(20.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
@@ -300,9 +292,7 @@ fun TvAccountScreen(model: TvModel) {
                     Row(
                         Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(TvSurface)
-                            .border(1.dp, TvLine, RoundedCornerShape(14.dp))
+                            .tvPanel(RoundedCornerShape(14.dp), TvSurface)
                             .padding(14.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -335,9 +325,7 @@ fun TvAccountScreen(model: TvModel) {
                 Column(
                     Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(18.dp))
-                        .background(TvCard)
-                        .border(1.dp, TvLine, RoundedCornerShape(18.dp))
+                        .tvPanel(RoundedCornerShape(18.dp))
                         .padding(20.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
@@ -574,9 +562,7 @@ internal fun TvAccountStatusCard(
     Column(
         Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(18.dp))
-            .background(TvCard)
-            .border(1.dp, TvLine, RoundedCornerShape(18.dp))
+            .tvPanel(RoundedCornerShape(18.dp))
             .padding(20.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
@@ -670,9 +656,7 @@ internal fun TvAccountStatusCard(
                     Row(
                         Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(TvSurface)
-                            .border(1.dp, TvLine, RoundedCornerShape(14.dp))
+                            .tvPanel(RoundedCornerShape(14.dp), TvSurface)
                             .padding(horizontal = 16.dp, vertical = 14.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween,

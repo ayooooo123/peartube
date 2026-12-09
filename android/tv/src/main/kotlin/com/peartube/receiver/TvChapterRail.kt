@@ -185,7 +185,7 @@ internal fun TvChapterRail(
                                     modifier = Modifier.weight(1f, fill = false),
                                 )
                                 chapterTag(chapter.title)?.let { tag ->
-                                    Text(tag, color = TvInk, fontSize = 11.sp, fontWeight = FontWeight.Bold, modifier = Modifier.clip(RoundedCornerShape(50)).border(1.dp, TvWhite.copy(alpha = 0.3f), RoundedCornerShape(50)).padding(horizontal = 7.dp, vertical = 1.dp))
+                                    Text(tag, color = TvInk, fontSize = 11.sp, fontWeight = FontWeight.Bold, modifier = Modifier.clip(RoundedCornerShape(50)).border(TvStrokeHairline, TvOverVideoEdge, RoundedCornerShape(50)).padding(horizontal = 7.dp, vertical = 1.dp))
                                 }
                             }
                             if (i == current) {
@@ -224,7 +224,7 @@ internal fun TvChapterFrameTile(
             .aspectRatio(16f / 9f)
             .clip(RoundedCornerShape(12.dp))
             .background(TvCardElevated)
-            .border(if (focused) 3.dp else 1.dp, if (focused) TvPearl else TvWhite.copy(alpha = 0.12f), RoundedCornerShape(12.dp)),
+            .border(if (focused) 3.dp else TvStrokeHairline, if (focused) TvPearl else TvArtEdge, RoundedCornerShape(12.dp)),
         contentAlignment = Alignment.Center,
     ) {
         Text("${idx + 1}", color = TvDim, fontSize = 28.sp, fontWeight = FontWeight.Bold)

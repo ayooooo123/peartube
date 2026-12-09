@@ -363,8 +363,7 @@ fun TvRootScreen(
                     Row(
                         modifier = Modifier
                             .clip(CircleShape)
-                            .background(TvSurface.copy(alpha = 0.94f))
-                            .border(1.dp, TvBrand.copy(alpha = 0.65f), CircleShape)
+                            .background(TvBrandSoft.copy(alpha = 0.94f))
                             .padding(horizontal = 20.dp, vertical = 11.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -603,17 +602,7 @@ private fun TvRecentWatchCard(
             modifier = Modifier
                 .fillMaxWidth()
                 .aspectRatio(16f / 9f)
-                .clip(RoundedCornerShape(10.dp))
-                .then(
-                    if (focused) {
-                        Modifier
-                            .border(1.75.dp, TvWhite, RoundedCornerShape(10.dp))
-                            .padding(3.dp)
-                            .clip(RoundedCornerShape(7.dp))
-                    } else {
-                        Modifier
-                    },
-                ),
+                .clip(RoundedCornerShape(10.dp)),
         ) {
             TvPosterImage(
                 url = imageUrl,
@@ -659,6 +648,15 @@ private fun TvRecentWatchCard(
                     )
                 }
             }
+            Box(
+                modifier = Modifier
+                    .matchParentSize()
+                    .border(
+                        width = if (focused) TvStrokeFocus else TvStrokeHairline,
+                        color = if (focused) TvWhite else TvArtEdge,
+                        shape = RoundedCornerShape(10.dp),
+                    ),
+            )
         }
         Text(
             text = item.title,
@@ -706,10 +704,10 @@ private fun TvWatchHistorySeeAllCard(
                 .fillMaxWidth()
                 .aspectRatio(16f / 9f)
                 .clip(RoundedCornerShape(10.dp))
-                .background(if (focused) TvPearl else TvSurface.copy(alpha = 0.72f))
+                .background(if (focused) TvPearl else TvCardElevated.copy(alpha = 0.86f))
                 .border(
-                    width = if (focused) 2.dp else 1.dp,
-                    color = if (focused) TvWhite else TvWhite.copy(alpha = 0.14f),
+                    width = if (focused) TvStrokeFocus else 0.dp,
+                    color = if (focused) TvWhite else Color.Transparent,
                     shape = RoundedCornerShape(10.dp),
                 ),
             contentAlignment = Alignment.Center,
@@ -1429,13 +1427,11 @@ private fun TvLibraryScreen(
                     Modifier
                         .fillMaxWidth()
                         .weight(1f)
-                        .clip(RoundedCornerShape(18.dp))
-                        .background(TvCard.copy(alpha = 0.78f))
-                        .border(1.dp, TvLine, RoundedCornerShape(18.dp)),
+                        .tvPanel(RoundedCornerShape(18.dp)),
                     contentAlignment = Alignment.Center,
                 ) {
                     if (firstRunState.accountMode.isGuestLike) {
-                        TvGuestChannelGate(onLinkTv = model::startLinkCandidate)
+                        TvGuestChannelGate(onLinkTv = model::startLinkCandidate, containerColor = TvSurface)
                     } else {
                         Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
                             Text("No ${filter.label.lowercase()} in your library yet", color = TvInk, fontSize = 18.sp, fontWeight = FontWeight.Bold)
@@ -2387,9 +2383,7 @@ private fun TvWatchHistoryGridBody(
                 Modifier
                     .fillMaxWidth()
                     .weight(1f)
-                    .clip(RoundedCornerShape(18.dp))
-                    .background(TvCard.copy(alpha = 0.78f))
-                    .border(1.dp, TvLine, RoundedCornerShape(18.dp)),
+                    .tvPanel(RoundedCornerShape(18.dp)),
                 contentAlignment = Alignment.Center,
             ) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -3894,9 +3888,7 @@ private fun TvLibraryVideoDetailScreen(model: TvModel, tileKey: String) {
                     Row(
                         Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(TvCard.copy(alpha = 0.86f))
-                            .border(1.dp, TvLine, RoundedCornerShape(14.dp))
+                            .tvPanel(RoundedCornerShape(14.dp), TvCardElevated.copy(alpha = 0.86f))
                             .padding(14.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -3975,7 +3967,7 @@ private fun TvAlbumDetailScreen(model: TvModel, tileKey: String) {
                         modifier = Modifier
                             .size(184.dp)
                             .clip(RoundedCornerShape(16.dp))
-                            .border(1.dp, TvWhite.copy(alpha = 0.14f), RoundedCornerShape(16.dp)),
+                            .border(TvStrokeHairline, TvArtEdge, RoundedCornerShape(16.dp)),
                     )
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text("ALBUM", color = TvBrandHover, fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.2.sp)
@@ -4075,17 +4067,7 @@ private fun TvCinemaPosterCard(
             modifier = Modifier
                 .fillMaxWidth()
                 .aspectRatio(if (square) 1f else 2f / 3f)
-                .clip(RoundedCornerShape(8.dp))
-                .then(
-                    if (focused) {
-                        Modifier
-                            .border(1.75.dp, TvWhite, RoundedCornerShape(8.dp))
-                            .padding(3.dp)
-                            .clip(RoundedCornerShape(5.dp))
-                    } else {
-                        Modifier
-                    },
-                ),
+                .clip(RoundedCornerShape(8.dp)),
         ) {
             TvPosterImage(
                 url = posterUrl,
@@ -4112,6 +4094,15 @@ private fun TvCinemaPosterCard(
                     )
                 }
             }
+            Box(
+                modifier = Modifier
+                    .matchParentSize()
+                    .border(
+                        width = if (focused) TvStrokeFocus else TvStrokeHairline,
+                        color = if (focused) TvWhite else TvArtEdge,
+                        shape = RoundedCornerShape(8.dp),
+                    ),
+            )
         }
         if (showLabels) {
             Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
@@ -4184,17 +4175,7 @@ private fun TvWideResumeCard(
             modifier = Modifier
                 .fillMaxWidth()
                 .aspectRatio(16f / 9f)
-                .clip(RoundedCornerShape(12.dp))
-                .then(
-                    if (focused) {
-                        Modifier
-                            .border(2.dp, TvBrandRing, RoundedCornerShape(12.dp))
-                            .padding(2.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                    } else {
-                        Modifier
-                    },
-                ),
+                .clip(RoundedCornerShape(12.dp)),
         ) {
             TvPosterImage(
                 url = backdropUrl,
@@ -4221,6 +4202,15 @@ private fun TvWideResumeCard(
                         .background(TvBrand),
                 )
             }
+            Box(
+                modifier = Modifier
+                    .matchParentSize()
+                    .border(
+                        width = if (focused) TvStrokeFocus else TvStrokeHairline,
+                        color = if (focused) TvBrandRing else TvArtEdge,
+                        shape = RoundedCornerShape(12.dp),
+                    ),
+            )
         }
         Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
             Text(
@@ -4278,17 +4268,7 @@ private fun TvEpisodeBackdropCard(
             modifier = Modifier
                 .fillMaxWidth()
                 .aspectRatio(16f / 9f)
-                .clip(RoundedCornerShape(12.dp))
-                .then(
-                    if (focused) {
-                        Modifier
-                            .border(2.dp, TvBrandRing, RoundedCornerShape(12.dp))
-                            .padding(2.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                    } else {
-                        Modifier
-                    },
-                ),
+                .clip(RoundedCornerShape(12.dp)),
         ) {
             TvPosterImage(
                 url = imageUrl,
@@ -4330,6 +4310,15 @@ private fun TvEpisodeBackdropCard(
                     )
                 }
             }
+            Box(
+                modifier = Modifier
+                    .matchParentSize()
+                    .border(
+                        width = if (focused) TvStrokeFocus else TvStrokeHairline,
+                        color = if (focused) TvBrandRing else TvArtEdge,
+                        shape = RoundedCornerShape(12.dp),
+                    ),
+            )
         }
         Text(
             text = title,
@@ -4385,8 +4374,7 @@ private fun TvCastStrip(cast: List<String>) {
                         modifier = Modifier
                             .size(64.dp)
                             .clip(CircleShape)
-                            .background(tvSleeveColor(person.hashCode().toLong()))
-                            .border(1.dp, TvLine, CircleShape),
+                            .background(tvSleeveColor(person.hashCode().toLong())),
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
@@ -4549,9 +4537,7 @@ fun TvCastQrOverlay(model: TvModel, onDismiss: () -> Unit) {
                                 Box(
                                     modifier = Modifier
                                         .size(width = 40.dp, height = 48.dp)
-                                        .clip(RoundedCornerShape(10.dp))
-                                        .background(TvCardElevated)
-                                        .tvOpticalFrame(RoundedCornerShape(10.dp)),
+                                        .tvPanel(RoundedCornerShape(10.dp), TvSurface),
                                     contentAlignment = Alignment.Center,
                                 ) {
                                     Text(
@@ -4647,9 +4633,12 @@ fun TvVideoQueueOverlay(model: TvModel, onDismiss: () -> Unit) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(if (isNow) TvBrandSoft else TvSurface)
-                            .border(1.dp, if (isNow) TvBrand else TvLine, RoundedCornerShape(14.dp))
+                            .tvPanel(RoundedCornerShape(14.dp), if (isNow) TvBrandSoft else TvSurface)
+                            .border(
+                                width = if (isNow) TvStrokeHairline else 0.dp,
+                                color = if (isNow) TvBrand else Color.Transparent,
+                                shape = RoundedCornerShape(14.dp),
+                            )
                             .padding(horizontal = 14.dp, vertical = 12.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(12.dp),

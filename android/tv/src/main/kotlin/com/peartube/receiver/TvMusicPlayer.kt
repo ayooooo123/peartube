@@ -361,8 +361,8 @@ fun TvMusicTopNavPill(
             .clip(CircleShape)
             .background(bg)
             .border(
-                width = if (focused) 1.5.dp else 1.dp,
-                color = if (focused) TvWhite else TvBrand.copy(alpha = 0.55f),
+                width = if (focused) 1.5.dp else 0.dp,
+                color = if (focused) TvWhite else Color.Transparent,
                 shape = CircleShape,
             )
             .tvClickable(
@@ -442,11 +442,10 @@ fun TvMusicMiniBar(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(18.dp))
-            .background(TvSurface.copy(alpha = 0.95f))
+            .tvPanel(RoundedCornerShape(18.dp), TvCardElevated.copy(alpha = 0.96f))
             .border(
-                width = if (infoFocused) 1.5.dp else 1.dp,
-                color = if (infoFocused) TvPearl else TvWhite.copy(alpha = 0.14f),
+                width = if (infoFocused) 1.5.dp else TvStrokeHairline,
+                color = if (infoFocused) TvPearl else TvFloatEdge,
                 shape = RoundedCornerShape(18.dp),
             ),
     ) {
@@ -488,7 +487,7 @@ fun TvMusicMiniBar(
                     modifier = Modifier
                         .size(46.dp)
                         .clip(RoundedCornerShape(10.dp))
-                        .border(1.dp, TvWhite.copy(alpha = 0.14f), RoundedCornerShape(10.dp)),
+                        .border(TvStrokeHairline, TvArtEdge, RoundedCornerShape(10.dp)),
                     contentAlignment = Alignment.Center,
                 ) {
                     TvPosterImage(
@@ -808,12 +807,12 @@ fun TvFullMusicPlayerScreen(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(44.dp),
             ) {
-                // Crisp square album artwork sleeve with optical border
+                // Crisp square album artwork sleeve with subtle artwork edge
                 Box(
                     modifier = Modifier
                         .size(292.dp)
                         .clip(RoundedCornerShape(24.dp))
-                        .border(1.5.dp, TvWhite.copy(alpha = 0.18f), RoundedCornerShape(24.dp)),
+                        .border(TvStrokeHairline, TvArtEdge, RoundedCornerShape(24.dp)),
                     contentAlignment = Alignment.Center,
                 ) {
                     TvPosterImage(
@@ -925,9 +924,7 @@ fun TvFullMusicPlayerScreen(
                         modifier = Modifier
                             .width(300.dp)
                             .fillMaxHeight()
-                            .clip(RoundedCornerShape(20.dp))
-                            .background(TvSurface.copy(alpha = 0.80f))
-                            .border(1.dp, TvWhite.copy(alpha = 0.12f), RoundedCornerShape(20.dp))
+                            .tvPanel(RoundedCornerShape(20.dp), TvCardElevated.copy(alpha = 0.86f))
                             .padding(16.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
@@ -945,7 +942,7 @@ fun TvFullMusicPlayerScreen(
                         ) {
                             itemsIndexed(state.queue, key = { idx, row -> "${idx}_${row.entry.key}" }) { idx, row ->
                                 val isCur = idx == state.index
-                                TvFocusableCard(onClick = { model.playMusicQueueIndex(idx) }) {
+                                TvFocusableCard(onClick = { model.playMusicQueueIndex(idx) }, containerColor = TvSurface) {
                                     Row(
                                         modifier = Modifier.fillMaxWidth(),
                                         verticalAlignment = Alignment.CenterVertically,

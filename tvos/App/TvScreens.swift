@@ -131,10 +131,10 @@ private struct TvRootViewBody: View {
                     }
                     .padding(.horizontal, 28)
                     .padding(.vertical, 16)
-                    .background(TvColor.surface.opacity(0.94), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    .tvPanel(fill: TvColor.raised.opacity(0.96), cornerRadius: 18)
                     .overlay(
                         RoundedRectangle(cornerRadius: 18, style: .continuous)
-                            .strokeBorder(model.noticeIsError ? TvColor.bad.opacity(0.65) : Color.white.opacity(0.18), lineWidth: 1.5)
+                            .strokeBorder(model.noticeIsError ? TvColor.bad.opacity(0.65) : .clear, lineWidth: model.noticeIsError ? 1.5 : 0)
                     )
                     .padding(.horizontal, 80)
                     .padding(.top, model.currentRoute == nil ? 110 : 28)
@@ -453,7 +453,7 @@ struct TvDiscoverView: View {
                     Button("TV Shows") { model.setDiscoverFilter(type: "series") }
                         .buttonStyle(TvChipButtonStyle(selected: model.discoverType == "series"))
 
-                    Divider().frame(height: 28).overlay(Color.white.opacity(0.2))
+                    Spacer().frame(width: 24)
 
                     Button("Shelves") { model.setDiscoverFilter(list: "top", genre: "") }
                         .buttonStyle(TvChipButtonStyle(selected: model.showDiscoverShelves))
@@ -1032,6 +1032,9 @@ struct TvSearchView: View {
             HStack(spacing: 18) {
                 TextField("Search movies, shows, or genres…", text: $model.searchQuery)
                     .font(.system(size: 24, weight: .medium))
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 12)
+                    .tvFieldChrome()
                     .onSubmit {
                         model.submitSearch()
                     }
@@ -1464,8 +1467,7 @@ struct TvTitleDetailView: View {
                                                 .foregroundStyle(TvColor.ink)
                                                 .padding(.horizontal, 20)
                                                 .padding(.vertical, 10)
-                                                .background(TvColor.surface.opacity(0.76), in: Capsule())
-                                                .overlay(Capsule().strokeBorder(Color.white.opacity(0.14), lineWidth: 1))
+                                                .background(TvColor.raised.opacity(0.84), in: Capsule())
                                         }
                                     }
                                     .padding(.horizontal, 80)
@@ -1562,7 +1564,7 @@ private struct TvEpisodeCard: View {
                     .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                     .overlay(
                         RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .strokeBorder(isFocused ? Color.white : Color.white.opacity(0.12), lineWidth: isFocused ? 4 : 1)
+                            .strokeBorder(isFocused ? Color.white : TvColor.artEdge, lineWidth: isFocused ? TvStroke.tvFocus : TvStroke.hairline)
                     )
 
                     Text("E\(episode.episode)")
@@ -1664,8 +1666,7 @@ private struct TvSourcesOverlay: View {
             }
             .padding(42)
             .frame(maxWidth: 1120)
-            .background(TvColor.surface.opacity(0.96), in: RoundedRectangle(cornerRadius: 28, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 28, style: .continuous).strokeBorder(Color.white.opacity(0.16), lineWidth: 1.5))
+            .tvPanel(cornerRadius: 28)
         }
         .onExitCommand(perform: onDismiss)
     }
@@ -1738,8 +1739,7 @@ struct TvProvidersView: View {
                 .padding(.top, 8)
             }
             .padding(32)
-            .background(TvColor.surface.opacity(0.84), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).strokeBorder(Color.white.opacity(0.12), lineWidth: 1))
+            .tvPanel(cornerRadius: 22)
 
             Spacer()
         }
@@ -1757,8 +1757,7 @@ struct TvProvidersView: View {
         }
         .padding(26)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(TvColor.surface.opacity(0.84), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(Color.white.opacity(0.12), lineWidth: 1))
+        .tvPanel(cornerRadius: 18)
     }
 }
 
@@ -1791,6 +1790,9 @@ struct TvAccountView: View {
                     HStack(spacing: 16) {
                         TextField("http://192.168.1.50:8174", text: $relayDraft)
                             .font(.system(size: 24))
+                            .padding(.horizontal, 18)
+                            .padding(.vertical, 12)
+                            .tvFieldChrome()
                         Button("Save & Connect") {
                             model.saveRelayUrl(relayDraft)
                         }
@@ -1816,8 +1818,7 @@ struct TvAccountView: View {
                     }
                 }
                 .padding(32)
-                .background(TvColor.surface.opacity(0.84), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).strokeBorder(Color.white.opacity(0.12), lineWidth: 1))
+                .tvPanel(cornerRadius: 22)
 
                 if !discovery.discoveredRelays.isEmpty {
                     VStack(alignment: .leading, spacing: 14) {
@@ -1862,8 +1863,7 @@ struct TvAccountView: View {
                     }
                 }
                 .padding(32)
-                .background(TvColor.surface.opacity(0.84), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).strokeBorder(Color.white.opacity(0.12), lineWidth: 1))
+                .tvPanel(cornerRadius: 22)
             }
             .padding(.horizontal, 80)
             .padding(.bottom, 60)

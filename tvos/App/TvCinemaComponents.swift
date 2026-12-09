@@ -75,7 +75,6 @@ struct TvTopNavBar: View {
             }
             .padding(6)
             .background(.ultraThinMaterial, in: Capsule())
-            .overlay(Capsule().strokeBorder(Color.white.opacity(0.16), lineWidth: 1))
 
             Spacer(minLength: 8)
 
@@ -99,8 +98,7 @@ struct TvTopNavBar: View {
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 8)
-                .background(TvColor.surface.opacity(0.65), in: Capsule())
-                .overlay(Capsule().strokeBorder(Color.white.opacity(0.12), lineWidth: 1))
+                .background(TvColor.raised.opacity(0.76), in: Capsule())
 
                 Text(clock.wallClockText)
                     .font(.system(size: 22, weight: .semibold))
@@ -347,7 +345,7 @@ struct TvPosterCard: View {
                     .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                     .overlay(
                         RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .strokeBorder(isFocused ? Color.white : Color.white.opacity(0.10), lineWidth: isFocused ? 4 : 1)
+                            .strokeBorder(isFocused ? Color.white : TvColor.artEdge, lineWidth: isFocused ? TvStroke.tvFocus : TvStroke.hairline)
                     )
 
                     if item.libraryCopies > 0 {
@@ -467,7 +465,7 @@ struct TvRecentWatchCard: View {
                 .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                 .overlay(
                     RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .strokeBorder(isFocused ? Color.white : Color.white.opacity(0.12), lineWidth: isFocused ? 4 : 1)
+                        .strokeBorder(isFocused ? Color.white : TvColor.artEdge, lineWidth: isFocused ? TvStroke.tvFocus : TvStroke.hairline)
                 )
                 .shadow(color: Color.black.opacity(isFocused ? 0.65 : 0.25), radius: isFocused ? 22 : 8, y: isFocused ? 10 : 4)
 
@@ -524,10 +522,10 @@ struct TvSeeAllPosterCard: View {
                     .padding(.horizontal, 14)
             }
             .frame(width: width, height: width * 1.5)
-            .background(isFocused ? TvColor.pearl : TvColor.surface.opacity(0.74), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .background(isFocused ? TvColor.pearl : TvColor.raised, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .strokeBorder(isFocused ? Color.white : Color.white.opacity(0.16), lineWidth: isFocused ? 4 : 1)
+                    .strokeBorder(isFocused ? Color.white : .clear, lineWidth: isFocused ? TvStroke.tvFocus : 0)
             )
         }
         .buttonStyle(TvPlainCardButtonStyle())
@@ -555,10 +553,10 @@ struct TvWatchHistorySeeAllCard: View {
                         .foregroundStyle(isFocused ? TvColor.pearlInk.opacity(0.75) : TvColor.dim)
                 }
                 .frame(width: width, height: width * 9.0 / 16.0)
-                .background(isFocused ? TvColor.pearl : TvColor.surface.opacity(0.74), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .background(isFocused ? TvColor.pearl : TvColor.raised, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                 .overlay(
                     RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .strokeBorder(isFocused ? Color.white : Color.white.opacity(0.16), lineWidth: isFocused ? 4 : 1)
+                        .strokeBorder(isFocused ? Color.white : .clear, lineWidth: isFocused ? TvStroke.tvFocus : 0)
                 )
 
                 Text("See Full History")
@@ -585,8 +583,7 @@ struct TvPositionCounter: View {
             .foregroundStyle(TvColor.ink)
             .padding(.horizontal, 18)
             .padding(.vertical, 8)
-            .background(TvColor.surface.opacity(0.84), in: Capsule())
-            .overlay(Capsule().strokeBorder(Color.white.opacity(0.16), lineWidth: 1))
+            .background(TvColor.raised.opacity(0.88), in: Capsule())
     }
 }
 
@@ -633,8 +630,7 @@ struct TvQuickActionOverlay: View {
             }
             .padding(40)
             .frame(maxWidth: 740)
-            .background(TvColor.surface.opacity(0.96), in: RoundedRectangle(cornerRadius: 28, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 28, style: .continuous).strokeBorder(Color.white.opacity(0.16), lineWidth: 1.5))
+            .tvPanel(cornerRadius: 28)
         }
         .onExitCommand(perform: onDismiss)
     }

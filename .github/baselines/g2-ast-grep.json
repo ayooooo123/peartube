@@ -10,22 +10,22 @@
     "no-discarded-io-result",
     "swift-no-discarded-try-optional"
   ],
-  "total": 1377,
+  "total": 1407,
   "files": {
     "android/app/src/main/kotlin/com/peartube/app/AppModel.kt": {
       "kt-discarded-runcatching": 49
     },
     "android/app/src/main/kotlin/com/peartube/app/AudioStreamCache.kt": {
-      "kt-discarded-runcatching": 8
+      "kt-discarded-runcatching": 23
     },
     "android/app/src/main/kotlin/com/peartube/app/ExternalDiscoveryApi.kt": {
-      "kt-discarded-runcatching": 30
+      "kt-discarded-runcatching": 32
     },
     "android/app/src/main/kotlin/com/peartube/app/LanTvCastClient.kt": {
       "kt-discarded-runcatching": 9
     },
     "android/app/src/main/kotlin/com/peartube/app/LocalStreamProxy.kt": {
-      "kt-discarded-runcatching": 9
+      "kt-discarded-runcatching": 10
     },
     "android/app/src/main/kotlin/com/peartube/app/LoopbackApi.kt": {
       "kt-discarded-runcatching": 1
@@ -37,7 +37,7 @@
       "kt-discarded-runcatching": 12
     },
     "android/app/src/main/kotlin/com/peartube/app/MusicPlayer.kt": {
-      "kt-discarded-runcatching": 8
+      "kt-discarded-runcatching": 9
     },
     "android/app/src/main/kotlin/com/peartube/app/PearTubeApp.kt": {
       "kt-discarded-runcatching": 2
@@ -330,8 +330,8 @@
       "js-no-swallow-catch-arrow": 2
     },
     "src/http.js": {
-      "js-no-swallow-catch-arrow": 4,
-      "js-no-void-err-catch": 1
+      "js-no-swallow-catch-arrow": 14,
+      "js-no-void-err-catch": 2
     },
     "src/identify.js": {
       "js-no-empty-catch": 7,

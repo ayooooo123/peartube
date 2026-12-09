@@ -370,4 +370,70 @@ class AudioStreamBalancerTest {
         assertEquals("audio/mpeg", outcome.stream?.contentType)
         assertEquals(349135L, outcome.stream?.durationMs)
     }
+
+    @Test
+    fun prefetchParallelReassemblesMultiRangeMp3ByteForByte() = runBlocking {
+        val totalSize = 1_500_000
+        val payload = ByteArray(totalSize) { idx -> ((idx * 31 + 17) and 0xFF).toByte() }
+        val server = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
+        val t = Thread {
+            while (!server.isClosed) {
+                val sock = runCatching { server.accept() }.getOrNull() ?: break
+                Thread {
+                    try {
+                        val inp = BufferedInputStream(sock.getInputStream())
+                        var rangeHdr: String? = null
+                        while (true) {
+                            val sb = StringBuilder()
+                            var prev = -1
+                            while (true) {
+                                val b = inp.read()
+                                if (b == -1) break
+                                if (b == '\n'.code) {
+                                    if (prev == '\r'.code && sb.isNotEmpty()) sb.setLength(sb.length - 1)
+                                    break
+                                }
+                                sb.append(b.toChar())
+                                prev = b
+                            }
+                            val line = sb.toString()
+                            if (line.isEmpty()) break
+                            if (line.startsWith("Range:", ignoreCase = true)) {
+                                rangeHdr = line.substringAfter(':').trim()
+                            }
+                        }
+                        val parsed = LocalStreamProxy.parseRangeHeader(rangeHdr, payload.size.toLong())
+                        val out = sock.getOutputStream()
+                        if (parsed != null) {
+                            val (start, end) = parsed
+                            val len = (end - start + 1L).toInt()
+                            val hdr = "HTTP/1.1 206 Partial Content\r\n" +
+                                "Content-Type: audio/mpeg\r\n" +
+                                "Content-Range: bytes $start-$end/${payload.size}\r\n" +
+                                "Content-Length: $len\r\n" +
+                                "Connection: close\r\n\r\n"
+                            out.write(hdr.toByteArray(Charsets.US_ASCII))
+                            out.write(payload, start.toInt(), len)
+                            out.flush()
+                        }
+                    } finally {
+                        runCatching { sock.close() }
+                    }
+                }.start()
+            }
+        }
+        t.isDaemon = true
+        t.start()
+
+        val tempDir: File = Files.createTempDirectory("parallel-mp3-test").toFile()
+        try {
+            val cache = AudioStreamCache(tempDir)
+            val file = cache.prefetchParallel("bc_mp3_test", "http://127.0.0.1:${server.localPort}/track.mp3")
+            assertNotNull(file)
+            assertArrayEquals(payload, file!!.readBytes())
+        } finally {
+            runCatching { server.close() }
+            tempDir.deleteRecursively()
+        }
+    }
 }

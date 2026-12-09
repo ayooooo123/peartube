@@ -1543,6 +1543,7 @@ class MusicPlayerController(
                 var resolvedUrl = existingUrl
                 var userAgent = nextTrack.streamUserAgent
                 var isHls = false
+                var contentType = "audio/mp4"
                 if (resolvedUrl.isBlank()) {
                     val fresh = runCatching {
                         ExternalDiscoveryApi.resolveBestAudioStreamOutcome(
@@ -1554,6 +1555,7 @@ class MusicPlayerController(
                     resolvedUrl = fresh.streamUrl
                     userAgent = fresh.userAgent
                     isHls = fresh.isHls
+                    contentType = fresh.contentType
                     val updatedTrack = nextTrack.copy(
                         entry = nextTrack.entry.copy(streamUrl = if (fresh.isHls) "" else fresh.streamUrl),
                         streamUserAgent = fresh.userAgent,
@@ -1574,10 +1576,11 @@ class MusicPlayerController(
                     }
                 }
                 if (resolvedUrl.isNotBlank()) {
-                    if (isHls) {
-                        audioCache.prefetchHlsAudio(cacheKey, resolvedUrl, userAgent)
-                    } else {
-                        audioCache.prefetch(cacheKey, resolvedUrl, userAgent)
+                    when {
+                        isHls -> audioCache.prefetchHlsAudio(cacheKey, resolvedUrl, userAgent)
+                        contentType.equals("audio/mpeg", ignoreCase = true) ->
+                            audioCache.prefetchParallel(cacheKey, resolvedUrl, userAgent)
+                        else -> audioCache.prefetch(cacheKey, resolvedUrl, userAgent)
                     }
                 }
             }
@@ -1753,6 +1756,25 @@ class MusicPlayerController(
                             }
                             playerUrl = withContext(Dispatchers.IO) {
                                 LocalStreamProxy.registerFile(hlsFile, fresh.contentType)
+                            }
+                        } else if (fresh.contentType.equals("audio/mpeg", ignoreCase = true)) {
+                            // `oxideav-mp3` walks every frame header to EOF during open().
+                            // Download in 4 parallel byte-range slices into AudioStreamCache first
+                            // (~1s cold, 0ms cached) so Mp3Demuxer::open() scans local flash in ~5ms
+                            // instead of stalling ~7s across serial 1 MiB HTTP chunks.
+                            val cachedMp3 = withContext(Dispatchers.IO) {
+                                audioCache.prefetchParallel(
+                                    cacheKey = AudioStreamCache.cacheKeyFor(activeTrack),
+                                    url = fresh.streamUrl,
+                                    userAgent = fresh.userAgent,
+                                )
+                            }
+                            playerUrl = withContext(Dispatchers.IO) {
+                                if (cachedMp3 != null) {
+                                    LocalStreamProxy.registerFile(cachedMp3, fresh.contentType)
+                                } else {
+                                    LocalStreamProxy.resolvePlayerUrl(fresh.streamUrl, fresh.userAgent)
+                                }
                             }
                         } else {
                             playerUrl = withContext(Dispatchers.IO) {

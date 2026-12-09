@@ -29,6 +29,7 @@ internal object LocalStreamProxy {
         val url: String = "",
         val userAgent: String = "",
         val localFile: File? = null,
+        @Volatile var resolvedUrl: String = "",
         @Volatile var contentLength: Long = -1L,
         @Volatile var contentType: String = "audio/mp4",
         @Volatile var touchedAt: Long = 0L,
@@ -555,7 +556,7 @@ internal object LocalStreamProxy {
     }
 
     private fun openUpstream(target: Target, range: String?, initialMethod: String = "GET"): HttpURLConnection {
-        var currentUrl = target.url
+        var currentUrl = target.resolvedUrl.ifBlank { target.url }
         var method = initialMethod
         var redirects = 0
         while (true) {
@@ -583,6 +584,9 @@ internal object LocalStreamProxy {
                 code == 307 ||
                 code == 308
             if (!isRedirect || redirects >= MAX_REDIRECTS) {
+                if (code in 200..299 && currentUrl != target.url) {
+                    target.resolvedUrl = currentUrl
+                }
                 return conn
             }
             val location = conn.getHeaderField("Location")?.trim()

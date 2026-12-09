@@ -72,6 +72,7 @@ jobs:
             --rule clippy::let_underscore_future \
             --exclude-prefix ios/build/ \
             --exclude-prefix ios/native/target/ \
+            --print-baseline \
             --baseline .github/baselines/g2-ios-clippy.json
 
   # Pure SwiftUI: no bare-kit, no Rust.
@@ -135,6 +136,7 @@ jobs:
             --rule clippy::let_underscore_future \
             --exclude-prefix desktop/vendor/ \
             --exclude-prefix desktop/target/ \
+            --print-baseline \
             --baseline .github/baselines/g2-desktop-clippy.json
 
   # Every Kotlin unit test of the phone app. Gradle's task graph for :app:testDebugUnitTest has no cargo, NDK or

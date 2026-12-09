@@ -113,6 +113,7 @@ jobs:
             --rule kt-discarded-runcatching \
             --rule swift-no-discarded-try-optional \
             --rule no-discarded-io-result \
+            --print-baseline \
             --baseline .github/baselines/g2-ast-grep.json
 
   g3-ast:
@@ -139,6 +140,7 @@ jobs:
             --config sgconfig.audit.yml \
             --rule js-state-file-outside-loader \
             --rule rs-state-file-outside-loader \
+            --print-baseline \
             --baseline .github/baselines/g3-state-files.json
 
   js-oxlint:
@@ -168,6 +170,7 @@ jobs:
             --head "$HEAD" \
             --cmd "npx --no-install oxlint -D no-empty --format json src bin worklet" \
             --rule "eslint(no-empty)" \
+            --print-baseline \
             --baseline .github/baselines/g2-js-oxlint.json
 
   web-rust-clippy:
@@ -201,6 +204,7 @@ jobs:
             --rule clippy::let_underscore_must_use \
             --rule clippy::let_underscore_future \
             --exclude-prefix web/target/ \
+            --print-baseline \
             --baseline .github/baselines/g2-web-clippy.json
 
   android-rust-clippy:
@@ -239,4 +243,5 @@ jobs:
             --rule clippy::let_underscore_must_use \
             --rule clippy::let_underscore_future \
             --exclude-prefix android/native/target/ \
+            --print-baseline \
             --baseline .github/baselines/g2-android-clippy.json

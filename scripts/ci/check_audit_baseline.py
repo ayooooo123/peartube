@@ -611,8 +611,15 @@ def main() -> int:
     rule_list = sorted(args.rule or sorted({f.rule for f in findings}))
     current_doc = make_baseline_doc(args.gate, args.tool, rule_list, counts)
 
+    annotate = os.environ.get("GITHUB_ACTIONS") == "true"
     if args.print_baseline:
+        # Exact counts for the scanned tree, ready to copy into the baseline file; Actions folds them into a group.
+        if annotate:
+            print(f"::group::{args.gate} ({args.tool}) current counts for {args.baseline}")
         print(json.dumps(current_doc, indent=2))
+        if annotate:
+            print("::endgroup::")
+        sys.stdout.flush()
 
     findings_by_file_rule: dict[tuple[str, str], list[Finding]] = defaultdict(list)
     for f in findings:
@@ -636,8 +643,6 @@ def main() -> int:
                     regressions.append((path, rule, base_n, cur_n))
             elif cur_n < base_n:
                 shrunk += base_n - cur_n
-
-    annotate = os.environ.get("GITHUB_ACTIONS") == "true"
 
     if exempt_regressions:
         print(

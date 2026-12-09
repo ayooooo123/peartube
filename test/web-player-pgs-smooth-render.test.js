@@ -230,6 +230,11 @@ test('RFC-6298 netEst adapts timeouts to measured RTT, sizes prewarm from bitrat
   })
 
   // 1. RFC-6298 RTT estimation widens timeout automatically for high-RTT links and consecutive retries.
+  assert.equal(
+    env.evalInWorker('typeof netEst === "object" && netEst !== null'),
+    true,
+    'worker defines RFC-6298 netEst adaptive transport estimator'
+  )
   const lowRto = env.evalInWorker(
     'netEst.reset(); netEst.recordTtfb(30); netEst.recordTtfb(35); netEst.stallTimeoutMs(0, true)'
   )

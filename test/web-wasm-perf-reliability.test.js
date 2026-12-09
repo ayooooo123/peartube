@@ -405,7 +405,7 @@ test('player-worker: automatic lite->full upgrade without re-fetching stream hea
   await tick(40)
   const err1 = posted.find((m) => m.type === 'error' && m.seq === 1)
   assert.ok(err1, 'open #1 reports HTTP 503 error cleanly')
-  assert.equal(streamFetches, 0, 'stream head is not fetched when WASM load fails')
+  assert.equal(streamFetches, 1, 'open #1 started parallel stream probe while WASM loaded')
 
   // Open #2 retries fresh (non-sticky failure!), loads lite -> gets needsFull (-2) -> auto-upgrades to full without re-fetching stream head
   selfObj.onmessage({
@@ -423,7 +423,7 @@ test('player-worker: automatic lite->full upgrade without re-fetching stream hea
   assert.equal(opened2.manifest.tier, 'full')
   assert.equal(
     streamFetches,
-    1,
+    2,
     'lite->full upgrade reused cached head bytes without extra stream fetch'
   )
 
@@ -457,7 +457,7 @@ test('player-worker: automatic lite->full upgrade without re-fetching stream hea
   const opened3 = posted.find((m) => m.type === 'manifest' && m.seq === 3)
   assert.ok(opened3, 'worker self-healed after WASM trap and opened next stream')
   assert.equal(opened3.manifest.tier, 'full')
-  assert.equal(streamFetches, 2, 'second lite->full upgrade also reused cached head bytes')
+  assert.equal(streamFetches, 3, 'second lite->full upgrade also reused cached head bytes')
   assert.equal(
     fullInstantiations,
     2,

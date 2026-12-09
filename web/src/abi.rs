@@ -123,6 +123,9 @@ pub extern "C" fn pt_out_samples() -> u32 {
     STATE.with(|c| c.borrow().out_samples)
 }
 
+const MKV_ID_SEEK_HEAD: u32 = 0x114D_9B74;
+const MKV_ID_CUES: u32 = 0x1C53_BB6B;
+
 #[cfg(feature = "lite")]
 fn mkv_cues_for_stream(
     mkv: &oxideav_mkv::demux::MkvDemuxer,
@@ -139,6 +142,71 @@ fn mkv_cues_for_stream(
     extract_mkv_seek_cues(mkv, target_tn)
 }
 
+#[cfg(feature = "lite")]
+fn extract_mkv_layout(
+    mkv: &oxideav_mkv::demux::MkvDemuxer,
+    probe_buf: &[u8],
+) -> Option<MkvLayout> {
+    let seg = mkv.segments().first()?;
+    let segment_data_off = seg.data_offset();
+    let timecode_scale_ns = seg.timestamp_scale_ns().max(1);
+    let first_v = mkv
+        .streams()
+        .iter()
+        .find(|s| s.params.media_type == MediaType::Video)
+        .map(|s| s.index);
+    let first_a = mkv
+        .streams()
+        .iter()
+        .find(|s| s.params.media_type == MediaType::Audio)
+        .map(|s| s.index);
+    let track_num_for = |si: u32| -> Option<u64> {
+        seg.track_map()
+            .iter()
+            .find(|&&(_, sidx)| sidx == Some(si))
+            .map(|&(tn, _)| tn)
+    };
+    let video_track_num = first_v.and_then(track_num_for).unwrap_or(0);
+    let seek_track_num = first_v
+        .or(first_a)
+        .and_then(track_num_for)
+        .unwrap_or_else(|| video_track_num.max(1));
+    let (first_cluster_probe, void_slot) = scan_mkv_pre_cluster_layout(probe_buf, segment_data_off);
+    let first_cluster_off = first_cluster_probe;
+    let min_post_cluster = first_cluster_off.unwrap_or(segment_data_off);
+    let mut cues_seek_off = None;
+    let mut secondary_seek_head_off = None;
+    for se in mkv.seek_entries() {
+        if !se.has_position() {
+            continue;
+        }
+        let abs = segment_data_off.saturating_add(se.seek_position());
+        match se.seek_id() {
+            Some(MKV_ID_CUES) if cues_seek_off.is_none() && abs >= min_post_cluster => {
+                cues_seek_off = Some(abs);
+            }
+            Some(MKV_ID_SEEK_HEAD)
+                if secondary_seek_head_off.is_none()
+                    && abs >= min_post_cluster
+                    && abs > segment_data_off + 64 =>
+            {
+                secondary_seek_head_off = Some(abs);
+            }
+            _ => {}
+        }
+    }
+    Some(MkvLayout {
+        segment_data_off,
+        timecode_scale_ns,
+        video_track_num,
+        seek_track_num,
+        cues_seek_off,
+        secondary_seek_head_off,
+        first_cluster_off,
+        void_slot,
+    })
+}
+
 /// Opens a demuxer from `ctx`, configuring Matroska/WebM for `SeekPrecision::Index` so HTTP
 /// Range seeks jump directly to the Cue Cluster offset in O(1) without scanning 3-6 MiB forward
 /// synchronously and rewinding back to the same offset. For large MKV/WebM streams (>4 MiB),
@@ -148,7 +216,13 @@ fn open_demuxer_fast(
     ctx: &RuntimeContext,
     name: &str,
     mut src: HttpRangeSource,
-) -> oxideav_core::Result<(Box<decode_order::DecodeOrderDemuxer>, Option<u64>, Vec<SeekCue>)> {
+    probe_buf: &[u8],
+) -> oxideav_core::Result<(
+    Box<decode_order::DecodeOrderDemuxer>,
+    Option<u64>,
+    Vec<SeekCue>,
+    Option<MkvLayout>,
+)> {
     #[cfg(feature = "lite")]
     if matches!(name, "matroska" | "webm") {
         let streaming = Arc::clone(&src.streaming);
@@ -166,12 +240,22 @@ fn open_demuxer_fast(
                     .find(|s| s.params.media_type == MediaType::Video)
                     .map(|s| s.index);
                 let cues = mkv_cues_for_stream(&mkv, first_v);
+                let layout = extract_mkv_layout(&mkv, probe_buf);
                 mkv.set_seek_precision(oxideav_mkv::demux::SeekPrecision::Index);
-                let deferred = defer.recorded_offset();
+                let deferred = defer.recorded_offset().or_else(|| {
+                    cues.is_empty()
+                        .then(|| {
+                            layout
+                                .and_then(|l| l.cues_seek_off)
+                                .filter(|&off| off >= DEFER_TAIL_CUTOFF)
+                        })
+                        .flatten()
+                });
                 return Ok((
                     decode_order::wrap(Box::new(mkv) as Box<dyn Demuxer>),
                     deferred,
                     cues,
+                    layout,
                 ));
             }
             // Fallback for rare MKVs whose Tracks/Info live at EOF: retry without deferral.
@@ -183,8 +267,14 @@ fn open_demuxer_fast(
                 .find(|s| s.params.media_type == MediaType::Video)
                 .map(|s| s.index);
             let cues = mkv_cues_for_stream(&mkv, first_v);
+            let layout = extract_mkv_layout(&mkv, probe_buf);
             mkv.set_seek_precision(oxideav_mkv::demux::SeekPrecision::Index);
-            return Ok((decode_order::wrap(Box::new(mkv) as Box<dyn Demuxer>), None, cues));
+            return Ok((
+                decode_order::wrap(Box::new(mkv) as Box<dyn Demuxer>),
+                None,
+                cues,
+                layout,
+            ));
         }
         let mut mkv = oxideav_mkv::demux::open_typed(Box::new(src), &ctx.codecs)?;
         let first_v = mkv
@@ -193,12 +283,19 @@ fn open_demuxer_fast(
             .find(|s| s.params.media_type == MediaType::Video)
             .map(|s| s.index);
         let cues = mkv_cues_for_stream(&mkv, first_v);
+        let layout = extract_mkv_layout(&mkv, probe_buf);
         mkv.set_seek_precision(oxideav_mkv::demux::SeekPrecision::Index);
-        return Ok((decode_order::wrap(Box::new(mkv) as Box<dyn Demuxer>), None, cues));
+        return Ok((
+            decode_order::wrap(Box::new(mkv) as Box<dyn Demuxer>),
+            None,
+            cues,
+            layout,
+        ));
     }
+    let _ = probe_buf;
     ctx.containers
         .open_demuxer(name, Box::new(src), &ctx.codecs)
-        .map(|d| (decode_order::wrap(d), None, Vec::new()))
+        .map(|d| (decode_order::wrap(d), None, Vec::new(), None))
 }
 
 #[unsafe(no_mangle)]
@@ -237,7 +334,13 @@ pub unsafe extern "C" fn pt_open(ext_ptr: *const u8, ext_len: usize) -> i32 {
         }
 
         // O(1) magic-byte fast path skips scanning 256 KiB across ~40 container probers.
-        let mut opened: Option<(String, Box<decode_order::DecodeOrderDemuxer>, Option<u64>, Vec<SeekCue>)> = None;
+        let mut opened: Option<(
+            String,
+            Box<decode_order::DecodeOrderDemuxer>,
+            Option<u64>,
+            Vec<SeekCue>,
+            Option<MkvLayout>,
+        )> = None;
         if let Some(fast_name) = fast_probe_container(&probe_buf) {
             if matches!(fast_name, "matroska" | "webm") {
                 let mkv_probe_len = (64 * 1024).min(src.len as usize);
@@ -258,15 +361,19 @@ pub unsafe extern "C" fn pt_open(ext_ptr: *const u8, ext_len: usize) -> i32 {
                     let _ = src.seek(SeekFrom::Start(0));
                 }
             }
-            if let Ok((d, deferred_tail, cues)) = open_demuxer_fast(core_ctx, fast_name, src) {
-                opened = Some((fast_name.to_string(), d, deferred_tail, cues));
+            if let Ok((d, deferred_tail, cues, layout)) =
+                open_demuxer_fast(core_ctx, fast_name, src, &probe_buf)
+            {
+                opened = Some((fast_name.to_string(), d, deferred_tail, cues, layout));
             } else {
                 #[cfg(feature = "full")]
                 {
                     let full_ctx = &*FULL_REGISTRY;
                     let src2 = HttpRangeSource::new(Arc::clone(&streaming_io));
-                    if let Ok((d, deferred_tail, cues)) = open_demuxer_fast(full_ctx, fast_name, src2) {
-                        opened = Some((fast_name.to_string(), d, deferred_tail, cues));
+                    if let Ok((d, deferred_tail, cues, layout)) =
+                        open_demuxer_fast(full_ctx, fast_name, src2, &probe_buf)
+                    {
+                        opened = Some((fast_name.to_string(), d, deferred_tail, cues, layout));
                     }
                 }
                 #[cfg(not(feature = "full"))]
@@ -276,72 +383,79 @@ pub unsafe extern "C" fn pt_open(ext_ptr: *const u8, ext_len: usize) -> i32 {
             }
         }
 
-        let (container, mut demuxer, deferred_tail_offset, seek_cues) = if let Some(ok) = opened {
-            ok
-        } else {
-            let mut src = HttpRangeSource::new(Arc::clone(&streaming_io));
-            let full_probe_len = (256 * 1024).min(src.len as usize);
-            if probe_buf.len() < full_probe_len {
-                if src.seek(SeekFrom::Start(probe_buf.len() as u64)).is_ok() {
-                    let old_len = probe_buf.len();
-                    probe_buf.resize(full_probe_len, 0);
-                    let mut got = old_len;
-                    while got < full_probe_len {
-                        match src.read(&mut probe_buf[got..]) {
-                            Ok(0) => break,
-                            Ok(n) => got += n,
-                            Err(_) => break,
-                        }
-                    }
-                    probe_buf.truncate(got);
-                }
-            }
-            if let Err(e) = src.seek(SeekFrom::Start(0)) {
-                return set_json_error(&mut st, &format!("Probe rewind error: {e}"));
-            }
-            let probe_data = ProbeData {
-                buf: &probe_buf,
-                ext: ext_hint.as_deref(),
-            };
-            let pick_container = |ctx: &RuntimeContext| -> Option<String> {
-                let candidates = ctx.containers.probe_candidates(&probe_data);
-                let by_ext = ext_hint
-                    .as_deref()
-                    .and_then(|e| ctx.containers.container_for_extension(e));
-                match (candidates.first(), by_ext) {
-                    (Some(c), _) if c.score >= PROBE_SCORE_EXTENSION => Some(c.name.to_string()),
-                    (_, Some(name)) => Some(name.to_string()),
-                    (Some(c), _) => Some(c.name.to_string()),
-                    _ => None,
-                }
-            };
-            let core_open = pick_container(core_ctx).and_then(|name| {
-                open_demuxer_fast(core_ctx, &name, src)
-                    .ok()
-                    .map(|(d, dt, cues)| (name, d, dt, cues))
-            });
-            if let Some(ok) = core_open {
+        let (container, mut demuxer, deferred_tail_offset, seek_cues, mut mkv_layout) =
+            if let Some(ok) = opened {
                 ok
             } else {
-                #[cfg(feature = "full")]
-                {
-                    let full_ctx = &*FULL_REGISTRY;
-                    let src2 = HttpRangeSource::new(Arc::clone(&streaming_io));
-                    let Some(container) = pick_container(full_ctx) else {
-                        return set_json_error(&mut st, "Unsupported media container");
-                    };
-                    let (d, dt, cues) = match open_demuxer_fast(full_ctx, &container, src2) {
-                        Ok(ok) => ok,
-                        Err(e) => return set_json_error(&mut st, &format!("Demuxer error ({container}): {e}")),
-                    };
-                    (container, d, dt, cues)
+                let mut src = HttpRangeSource::new(Arc::clone(&streaming_io));
+                let full_probe_len = (256 * 1024).min(src.len as usize);
+                if probe_buf.len() < full_probe_len {
+                    if src.seek(SeekFrom::Start(probe_buf.len() as u64)).is_ok() {
+                        let old_len = probe_buf.len();
+                        probe_buf.resize(full_probe_len, 0);
+                        let mut got = old_len;
+                        while got < full_probe_len {
+                            match src.read(&mut probe_buf[got..]) {
+                                Ok(0) => break,
+                                Ok(n) => got += n,
+                                Err(_) => break,
+                            }
+                        }
+                        probe_buf.truncate(got);
+                    }
                 }
-                #[cfg(not(feature = "full"))]
-                {
-                    return set_needs_full_error(&mut st, "Container requires full codec engine");
+                if let Err(e) = src.seek(SeekFrom::Start(0)) {
+                    return set_json_error(&mut st, &format!("Probe rewind error: {e}"));
                 }
-            }
-        };
+                let probe_data = ProbeData {
+                    buf: &probe_buf,
+                    ext: ext_hint.as_deref(),
+                };
+                let pick_container = |ctx: &RuntimeContext| -> Option<String> {
+                    let candidates = ctx.containers.probe_candidates(&probe_data);
+                    let by_ext = ext_hint
+                        .as_deref()
+                        .and_then(|e| ctx.containers.container_for_extension(e));
+                    match (candidates.first(), by_ext) {
+                        (Some(c), _) if c.score >= PROBE_SCORE_EXTENSION => Some(c.name.to_string()),
+                        (_, Some(name)) => Some(name.to_string()),
+                        (Some(c), _) => Some(c.name.to_string()),
+                        _ => None,
+                    }
+                };
+                let core_open = pick_container(core_ctx).and_then(|name| {
+                    open_demuxer_fast(core_ctx, &name, src, &probe_buf)
+                        .ok()
+                        .map(|(d, dt, cues, layout)| (name, d, dt, cues, layout))
+                });
+                if let Some(ok) = core_open {
+                    ok
+                } else {
+                    #[cfg(feature = "full")]
+                    {
+                        let full_ctx = &*FULL_REGISTRY;
+                        let src2 = HttpRangeSource::new(Arc::clone(&streaming_io));
+                        let Some(container) = pick_container(full_ctx) else {
+                            return set_json_error(&mut st, "Unsupported media container");
+                        };
+                        let (d, dt, cues, layout) =
+                            match open_demuxer_fast(full_ctx, &container, src2, &probe_buf) {
+                                Ok(ok) => ok,
+                                Err(e) => {
+                                    return set_json_error(
+                                        &mut st,
+                                        &format!("Demuxer error ({container}): {e}"),
+                                    );
+                                }
+                            };
+                        (container, d, dt, cues, layout)
+                    }
+                    #[cfg(not(feature = "full"))]
+                    {
+                        return set_needs_full_error(&mut st, "Container requires full codec engine");
+                    }
+                }
+            };
 
         let mut streams: Vec<StreamInfo> = demuxer.streams().iter().take(256).cloned().collect();
         let mut first_video: Option<u32> = None;
@@ -557,8 +671,36 @@ pub unsafe extern "C" fn pt_open(ext_ptr: *const u8, ext_len: usize) -> i32 {
                 }
                 None => manifest.push_str("null"),
             }
+            if matches!(container.as_str(), "matroska" | "webm") {
+                if mkv_layout.is_none()
+                    && let Some(seg_off) = parse_mkv_segment_data_offset(&probe_buf)
+                {
+                    let (first_cluster_off, void_slot) =
+                        scan_mkv_pre_cluster_layout(&probe_buf, seg_off);
+                    mkv_layout = Some(MkvLayout {
+                        segment_data_off: seg_off,
+                        timecode_scale_ns: 1_000_000,
+                        video_track_num: u64::from(first_video.is_some()),
+                        seek_track_num: 1,
+                        cues_seek_off: None,
+                        secondary_seek_head_off: None,
+                        first_cluster_off,
+                        void_slot,
+                    });
+                }
+                if let Some(mkv) = mkv_layout {
+                    let _ = write!(
+                        manifest,
+                        r#","mkvSegmentDataOff":{},"mkvTimecodeScaleNs":{},"mkvVideoTrackNum":{}"#,
+                        mkv.segment_data_off, mkv.timecode_scale_ns, mkv.video_track_num,
+                    );
+                }
+            }
             manifest.push_str(r#","defaultSubtitle":null}"#);
         }
+        let has_full_mkv_cues = matches!(container.as_str(), "matroska" | "webm")
+            && deferred_tail_offset.is_none()
+            && !seek_cues.is_empty();
         st.json_buf = manifest.into_bytes();
         st.session = Some(WebSession {
             container,
@@ -567,6 +709,10 @@ pub unsafe extern "C" fn pt_open(ext_ptr: *const u8, ext_len: usize) -> i32 {
             standby_demuxer: None,
             seek_cues,
             deferred_tail_offset,
+            mkv_layout,
+            has_full_mkv_cues,
+            using_synthetic_cues: false,
+            synthetic_cues_dirty: false,
             streams,
             mse_cfg,
             peek_packets,
@@ -733,7 +879,7 @@ pub extern "C" fn pt_prepare_mkv_cues() -> i32 {
         let Some(sess) = st.session.as_mut() else {
             return 0;
         };
-        if !sess.seek_cues.is_empty() && sess.deferred_tail_offset.is_none() {
+        if sess.has_full_mkv_cues && sess.deferred_tail_offset.is_none() {
             return sess.seek_cues.len() as i32;
         }
         #[cfg(feature = "lite")]
@@ -776,11 +922,154 @@ pub extern "C" fn pt_prepare_mkv_cues() -> i32 {
                 sess.standby_demuxer = Some(standby);
                 sess.seek_cues = cues;
                 sess.deferred_tail_offset = None;
+                sess.has_full_mkv_cues = true;
+                sess.synthetic_cues_dirty = false;
                 return sess.seek_cues.len() as i32;
             }
         }
         0
     })
+}
+
+/// Injects an externally discovered Matroska/WebM cue `(time_secs, cluster_off)` (e.g. from
+/// JS HTTP-Range binary search over a multi-megabyte EOF Cues block) into `sess.seek_cues`
+/// (kept sorted & deduplicated). Subsequent `pt_seek_hint` and `pt_seek_ex` calls jump directly
+/// to `cluster_off` in O(1) without downloading the full EOF Cues block.
+/// Returns the updated `seek_cues` count (`>= 1`) on success, or `0` if ignored/no session.
+#[unsafe(no_mangle)]
+pub extern "C" fn pt_inject_mkv_cue(time_secs: f64, cluster_off: u64) -> i32 {
+    if !time_secs.is_finite() || time_secs < 0.0 {
+        return 0;
+    }
+    STATE.with(|cell| {
+        let mut st = cell.borrow_mut();
+        let Some(sess) = st.session.as_mut() else {
+            return 0;
+        };
+        if !matches!(sess.container.as_str(), "matroska" | "webm") {
+            return 0;
+        }
+        let Some(layout) = sess.mkv_layout else {
+            return 0;
+        };
+        if cluster_off < layout.segment_data_off {
+            return 0;
+        }
+        insert_seek_cue(
+            &mut sess.seek_cues,
+            SeekCue {
+                time_secs,
+                cluster_off,
+                rel_pos: 0,
+            },
+        );
+        if !sess.has_full_mkv_cues {
+            sess.synthetic_cues_dirty = true;
+        }
+        sess.seek_cues.len().min(i32::MAX as usize) as i32
+    })
+}
+
+/// Re-opens `MkvDemuxer` purely from RAM (`head_probe`) with an optional 1-entry synthetic EBML
+/// `Cues` overlay (32-70 bytes) at the MKV's SeekHead/Void slot so `MkvDemuxer::seek_to` jumps
+/// directly to `cue.cluster_off` in O(1) with zero EOF Cues downloads and zero bisection reads.
+#[cfg(feature = "lite")]
+fn reopen_mkv_with_synthetic_cue(sess: &mut WebSession, cue: Option<SeekCue>) -> bool {
+    if !matches!(sess.container.as_str(), "matroska" | "webm") {
+        return false;
+    }
+    let Some(layout) = sess.mkv_layout else {
+        return false;
+    };
+    let stream_len = ffi::stream_len();
+    let overlay_spec = if let Some(c) = cue {
+        if c.cluster_off < layout.segment_data_off {
+            return false;
+        }
+        let track_num = if layout.video_track_num > 0 {
+            layout.video_track_num
+        } else {
+            layout.seek_track_num.max(1)
+        };
+        let cues_elem = build_synthetic_mkv_cues(
+            layout.segment_data_off,
+            layout.timecode_scale_ns,
+            track_num,
+            &[c],
+        );
+        if let Some(cues_off) = layout.cues_seek_off
+            && cues_off.saturating_add(cues_elem.len() as u64) <= stream_len
+        {
+            Some((cues_off, cues_elem))
+        } else if let Some(sh2_off) = layout.secondary_seek_head_off {
+            let sh2_cues =
+                build_synthetic_seekhead_with_cues(layout.segment_data_off, sh2_off, &cues_elem);
+            if sh2_off.saturating_add(sh2_cues.len() as u64) <= stream_len {
+                Some((sh2_off, sh2_cues))
+            } else {
+                None
+            }
+        } else if let Some((void_start, void_len)) = layout.void_slot {
+            build_synthetic_void_overlay(void_len, &cues_elem).map(|buf| (void_start, buf))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if cue.is_some() && overlay_spec.is_none() {
+        return false;
+    }
+
+    let (prev_read_off, prev_seek_off) = controller::CACHE.with(|c| {
+        let cache = c.borrow();
+        (cache.last_read_offset, cache.last_seek_offset)
+    });
+    let prev_streaming = sess.streaming_io.swap(false, Ordering::Relaxed);
+    let mut src = HttpRangeSource::new(Arc::clone(&sess.streaming_io));
+    let defer = (src.len > DEFER_TAIL_CUTOFF).then(|| Arc::new(DeferTailState::new(DEFER_TAIL_CUTOFF)));
+    if let Some(d) = defer.as_ref() {
+        src.defer_tail = Some(Arc::clone(d));
+    }
+    let overlay = overlay_spec.map(|(start, data)| Arc::new(SyntheticOverlay::new(start, data)));
+    if let Some(ov) = overlay.as_ref() {
+        src.overlay = Some(Arc::clone(ov));
+    }
+    #[cfg(feature = "full")]
+    let codecs = &FULL_REGISTRY.codecs;
+    #[cfg(not(feature = "full"))]
+    let codecs = &CORE_REGISTRY.codecs;
+    let open_res = oxideav_mkv::demux::open_typed(Box::new(src), codecs);
+    if let Some(ov) = overlay.as_ref() {
+        ov.active.store(false, Ordering::Relaxed);
+    }
+    if let Some(d) = defer.as_ref() {
+        d.active.store(false, Ordering::Relaxed);
+    }
+    sess.streaming_io.store(prev_streaming, Ordering::Relaxed);
+    controller::CACHE.with(|c| {
+        let mut cache = c.borrow_mut();
+        cache.last_read_offset = prev_read_off;
+        cache.last_seek_offset = prev_seek_off;
+    });
+
+    if let Ok(mut mkv) = open_res
+        && mkv.streams().len() == sess.streams.len()
+    {
+        if cue.is_some() && mkv.cue_points().is_empty() {
+            return false;
+        }
+        mkv.set_seek_precision(oxideav_mkv::demux::SeekPrecision::Index);
+        let active = sess.active_stream_indices();
+        mkv.set_active_streams(&active);
+        let mut wrapped = decode_order::wrap(Box::new(mkv) as Box<dyn Demuxer>);
+        wrapped.copy_trust_from(&sess.demuxer);
+        sess.demuxer = wrapped;
+        sess.using_synthetic_cues = cue.is_some();
+        sess.synthetic_cues_dirty = false;
+        return true;
+    }
+    false
 }
 
 /// Looks up the nearest preceding MKV Cue for `target_secs` in O(log N) so the Worker can
@@ -811,119 +1100,225 @@ pub extern "C" fn pt_seek_hint(target_secs: f64) -> i32 {
     })
 }
 
+fn seek_session_inner(
+    st: &mut WasmState,
+    target_secs: f64,
+    direct_cue: Option<SeekCue>,
+    snap_keyframe: i32,
+    emit_init: i32,
+) -> i32 {
+    let Some(sess) = st.session.as_mut() else {
+        return set_json_error(st, "No open session");
+    };
+    let clamped = if target_secs.is_finite() {
+        target_secs.max(0.0)
+    } else {
+        0.0
+    };
+    let seek_stream = sess.seek_idx.or(sess.video_idx).or(sess.audio_idx).unwrap_or(0);
+    let tb = sess
+        .stream_info(seek_stream)
+        .map(|s| s.time_base)
+        .filter(|tb| tb.is_valid())
+        .unwrap_or_else(|| TimeBase::new(1, 1000));
+
+    sess.peek_packets.clear();
+    sess.out_queue.clear();
+    sess.hidden_gops.clear();
+    sess.hidden_wc_gops.clear();
+    sess.hidden_gop_bytes = 0;
+    sess.demux_eof = false;
+    sess.flushed_eof = false;
+    controller::CACHE.with(|c| {
+        c.borrow_mut().last_seek_offset = -1;
+    });
+
+    // Swap in pre-parsed standby MKV demuxer (0 ms) or fall back to RAM tail upgrade (~15 ms),
+    // and always re-apply active stream filtering so inactive audio/subtitle tracks are skipped.
+    if let Some(mut d) = sess.standby_demuxer.take() {
+        d.copy_trust_from(&sess.demuxer);
+        sess.demuxer = d;
+        sess.has_full_mkv_cues = true;
+        sess.using_synthetic_cues = false;
+        sess.synthetic_cues_dirty = false;
+    } else {
+        #[cfg(feature = "lite")]
+        if let Some(tail_off) = sess.deferred_tail_offset
+            && matches!(sess.container.as_str(), "matroska" | "webm")
+        {
+            let stream_len = ffi::stream_len();
+            let tail_ready =
+                controller::CACHE.with(|c| c.borrow().has_tail_covering(tail_off, stream_len));
+            if tail_ready {
+                let prev_streaming = sess.streaming_io.swap(false, Ordering::Relaxed);
+                let src = HttpRangeSource::new(Arc::clone(&sess.streaming_io));
+                #[cfg(feature = "full")]
+                let codecs = &FULL_REGISTRY.codecs;
+                #[cfg(not(feature = "full"))]
+                let codecs = &CORE_REGISTRY.codecs;
+                if let Ok(mut mkv) = oxideav_mkv::demux::open_typed(Box::new(src), codecs)
+                    && mkv.streams().len() == sess.streams.len()
+                {
+                    sess.seek_cues = mkv_cues_for_stream(&mkv, Some(seek_stream));
+                    mkv.set_seek_precision(oxideav_mkv::demux::SeekPrecision::Index);
+                    let mut wrapped = decode_order::wrap(Box::new(mkv) as Box<dyn Demuxer>);
+                    wrapped.copy_trust_from(&sess.demuxer);
+                    sess.demuxer = wrapped;
+                    sess.deferred_tail_offset = None;
+                    sess.has_full_mkv_cues = true;
+                    sess.using_synthetic_cues = false;
+                    sess.synthetic_cues_dirty = false;
+                }
+                sess.streaming_io.store(prev_streaming, Ordering::Relaxed);
+            }
+        }
+    }
+
+    // Direct cluster-offset seek path for MKV/WebM when full EOF Cues are not loaded (or when
+    // an explicit cluster hint is supplied via `pt_seek_cluster_off` / `pt_inject_mkv_cue`).
+    let mut seek_secs = clamped;
+    let mut known_cluster_off: Option<u64> = None;
+    #[cfg(feature = "lite")]
+    if matches!(sess.container.as_str(), "matroska" | "webm") {
+        if let Some(cue) = direct_cue {
+            insert_seek_cue(&mut sess.seek_cues, cue);
+            known_cluster_off = Some(cue.cluster_off);
+            if !sess.has_full_mkv_cues && reopen_mkv_with_synthetic_cue(sess, Some(cue)) {
+                seek_secs = cue.time_secs;
+            }
+        } else if !sess.has_full_mkv_cues {
+            let matched = if clamped <= 0.1
+                && let Some(first_off) = sess.mkv_layout.and_then(|l| l.first_cluster_off)
+            {
+                Some(SeekCue {
+                    time_secs: 0.0,
+                    cluster_off: first_off,
+                    rel_pos: 0,
+                })
+            } else if !sess.seek_cues.is_empty() {
+                let limit = clamped + 0.05;
+                let idx = sess.seek_cues.partition_point(|c| c.time_secs <= limit);
+                idx.checked_sub(1)
+                    .map(|i| sess.seek_cues[i])
+                    .filter(|c| (clamped - c.time_secs) <= 30.0)
+            } else {
+                None
+            };
+            if let Some(cue) = matched {
+                if reopen_mkv_with_synthetic_cue(sess, Some(cue)) {
+                    seek_secs = cue.time_secs;
+                    known_cluster_off = Some(cue.cluster_off);
+                }
+            } else if sess.using_synthetic_cues {
+                // Drop stale single-cue synthetic index so cueless bisection handles unindexed targets.
+                let _ = reopen_mkv_with_synthetic_cue(sess, None);
+            }
+        } else if !sess.seek_cues.is_empty() {
+            let limit = clamped + 0.05;
+            let idx = sess.seek_cues.partition_point(|c| c.time_secs <= limit);
+            known_cluster_off = Some(sess.seek_cues[idx.saturating_sub(1)].cluster_off);
+        }
+    }
+    #[cfg(not(feature = "lite"))]
+    let _ = direct_cue;
+
+    let active = sess.active_stream_indices();
+    sess.demuxer.set_active_streams(&active);
+
+    let ticks = tb.ticks_of(seek_secs);
+    let landed_secs = match sess.demuxer.seek_to(seek_stream, ticks) {
+        Ok(landed_ticks) => Some(tb.seconds_of(landed_ticks)),
+        Err(_) => {
+            known_cluster_off = None;
+            let _ = sess.demuxer.seek_to(seek_stream, 0);
+            None
+        }
+    };
+    let effective = if snap_keyframe != 0
+        && let Some(ls) = landed_secs
+        && ls.is_finite()
+        && ls >= 0.0
+    {
+        ls
+    } else {
+        clamped
+    };
+    sess.client_clock = effective;
+    sess.seek_target = Some(effective);
+    sess.audio_seek_target = Some(effective);
+
+    controller::CACHE.with(|c| {
+        let mut cache = c.borrow_mut();
+        // `oxideav_mkv::bufio::BufInput::seek(Start)` defers calling `inner.seek()` until the
+        // first read; propagate the exact Cue Cluster offset immediately so `pt_cache_seek_offset`
+        // and `should_yield_for_next_block` anchor at `cluster_off` before the first `pt_step`.
+        if cache.last_seek_offset < 0
+            && let Some(off) = known_cluster_off
+        {
+            cache.last_seek_offset = off as i64;
+        }
+        if cache.last_seek_offset >= 0 {
+            cache.last_read_offset = cache.last_seek_offset;
+            cache.waiting_for_block = -1;
+        }
+    });
+    sess.reset_decoders_for_seek();
+    sess.audio_needs_fade_in = true;
+    sess.controller.reset_for_seek(
+        effective,
+        0.0,
+        sess.video_idx.is_some(),
+        sess.audio_idx.is_some(),
+        sess.video_mode,
+    );
+    if emit_init != 0
+        && sess.video_mode == VideoOutputMode::Mse
+        && let Some(cfg) = sess.mse_cfg.as_ref()
+    {
+        sess.out_queue.push_back(OutItem::MseInit(cfg.init_segment()));
+    }
+    st.out_pts = effective;
+    0
+}
+
+/// Seeks directly to a known MKV/WebM Cluster byte offset `cluster_off` (with timestamp
+/// `cue_time_secs`) without downloading the EOF `Cues` block. Injects `(cue_time_secs, cluster_off)`
+/// into `seek_cues`, jumps the demuxer directly to `cluster_off` in O(1), and sets `pt_out_pts()`
+/// to the effective landed time. Falls back to normal `pt_seek_ex` for non-MKV containers or
+/// invalid offsets. Returns `0` on success, `-1` on error.
 #[unsafe(no_mangle)]
-pub extern "C" fn pt_seek_ex(target_secs: f64, snap_keyframe: i32, emit_init: i32) -> i32 {
+pub extern "C" fn pt_seek_cluster_off(
+    target_secs: f64,
+    cluster_off: u64,
+    cue_time_secs: f64,
+    snap_keyframe: i32,
+    emit_init: i32,
+) -> i32 {
     STATE.with(|cell| {
         let mut st = cell.borrow_mut();
-        let Some(sess) = st.session.as_mut() else {
-            return set_json_error(&mut st, "No open session");
-        };
-        let clamped = if target_secs.is_finite() {
-            target_secs.max(0.0)
-        } else {
-            0.0
-        };
-        let seek_stream = sess.seek_idx.or(sess.video_idx).or(sess.audio_idx).unwrap_or(0);
-        let tb = sess
-            .stream_info(seek_stream)
-            .map(|s| s.time_base)
-            .filter(|tb| tb.is_valid())
-            .unwrap_or_else(|| TimeBase::new(1, 1000));
-        let ticks = tb.ticks_of(clamped);
-
-        sess.peek_packets.clear();
-        sess.out_queue.clear();
-        sess.hidden_gops.clear();
-        sess.hidden_wc_gops.clear();
-        sess.hidden_gop_bytes = 0;
-        sess.demux_eof = false;
-        sess.flushed_eof = false;
-        controller::CACHE.with(|c| {
-            c.borrow_mut().last_seek_offset = -1;
-        });
-
-        // Swap in pre-parsed standby MKV demuxer (0 ms) or fall back to RAM tail upgrade (~15 ms),
-        // and always re-apply active stream filtering so inactive audio/subtitle tracks are skipped.
-        if let Some(mut d) = sess.standby_demuxer.take() {
-            d.copy_trust_from(&sess.demuxer);
-            sess.demuxer = d;
-        } else {
-            #[cfg(feature = "lite")]
-            if let Some(tail_off) = sess.deferred_tail_offset
-                && matches!(sess.container.as_str(), "matroska" | "webm")
+        let direct = st.session.as_ref().and_then(|sess| {
+            let layout = sess.mkv_layout?;
+            if matches!(sess.container.as_str(), "matroska" | "webm")
+                && cue_time_secs.is_finite()
+                && cue_time_secs >= 0.0
+                && cluster_off >= layout.segment_data_off
             {
-                let stream_len = ffi::stream_len();
-                let tail_ready =
-                    controller::CACHE.with(|c| c.borrow().has_tail_covering(tail_off, stream_len));
-                if tail_ready {
-                    let prev_streaming = sess.streaming_io.swap(false, Ordering::Relaxed);
-                    let src = HttpRangeSource::new(Arc::clone(&sess.streaming_io));
-                    #[cfg(feature = "full")]
-                    let codecs = &FULL_REGISTRY.codecs;
-                    #[cfg(not(feature = "full"))]
-                    let codecs = &CORE_REGISTRY.codecs;
-                    if let Ok(mut mkv) = oxideav_mkv::demux::open_typed(Box::new(src), codecs)
-                        && mkv.streams().len() == sess.streams.len()
-                    {
-                        sess.seek_cues = mkv_cues_for_stream(&mkv, Some(seek_stream));
-                        mkv.set_seek_precision(oxideav_mkv::demux::SeekPrecision::Index);
-                        let mut wrapped = decode_order::wrap(Box::new(mkv) as Box<dyn Demuxer>);
-                        wrapped.copy_trust_from(&sess.demuxer);
-                        sess.demuxer = wrapped;
-                        sess.deferred_tail_offset = None;
-                    }
-                    sess.streaming_io.store(prev_streaming, Ordering::Relaxed);
-                }
-            }
-        }
-        let active = sess.active_stream_indices();
-        sess.demuxer.set_active_streams(&active);
-
-        let landed_secs = match sess.demuxer.seek_to(seek_stream, ticks) {
-            Ok(landed_ticks) => Some(tb.seconds_of(landed_ticks)),
-            Err(_) => {
-                let _ = sess.demuxer.seek_to(seek_stream, 0);
+                Some(SeekCue {
+                    time_secs: cue_time_secs,
+                    cluster_off,
+                    rel_pos: 0,
+                })
+            } else {
                 None
             }
-        };
-        let effective = if snap_keyframe != 0
-            && let Some(ls) = landed_secs
-            && ls.is_finite()
-            && ls >= 0.0
-        {
-            ls
-        } else {
-            clamped
-        };
-        sess.client_clock = effective;
-        sess.seek_target = Some(effective);
-        sess.audio_seek_target = Some(effective);
-
-        controller::CACHE.with(|c| {
-            let mut cache = c.borrow_mut();
-            if cache.last_seek_offset >= 0 {
-                cache.last_read_offset = cache.last_seek_offset;
-                cache.waiting_for_block = -1;
-            }
         });
-        sess.reset_decoders_for_seek();
-        sess.audio_needs_fade_in = true;
-        sess.controller.reset_for_seek(
-            effective,
-            0.0,
-            sess.video_idx.is_some(),
-            sess.audio_idx.is_some(),
-            sess.video_mode,
-        );
-        if emit_init != 0
-            && sess.video_mode == VideoOutputMode::Mse
-            && let Some(cfg) = sess.mse_cfg.as_ref()
-        {
-            sess.out_queue.push_back(OutItem::MseInit(cfg.init_segment()));
-        }
-        st.out_pts = effective;
-        0
+        seek_session_inner(&mut st, target_secs, direct, snap_keyframe, emit_init)
     })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pt_seek_ex(target_secs: f64, snap_keyframe: i32, emit_init: i32) -> i32 {
+    STATE.with(|cell| seek_session_inner(&mut cell.borrow_mut(), target_secs, None, snap_keyframe, emit_init))
 }
 
 #[unsafe(no_mangle)]
@@ -1565,4 +1960,238 @@ pub extern "C" fn pt_close() {
         st.out_buf = OutBytes::Owned(Vec::new());
         st.json_buf = Vec::new();
     });
+}
+
+#[cfg(all(test, feature = "lite"))]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    fn build_cluster(timecode_ms: u64, track_num: u64, payload: &[u8]) -> Vec<u8> {
+        let mut c_body = Vec::new();
+        ebml_uint(&mut c_body, 0xE7, timecode_ms); // Cluster Timestamp
+        let mut sb = Vec::with_capacity(4 + payload.len());
+        sb.push(0x80 | (track_num as u8)); // 1-byte VINT track number
+        sb.extend_from_slice(&0i16.to_be_bytes()); // relative timestamp 0
+        sb.push(0x80); // keyframe flag
+        sb.extend_from_slice(payload);
+        ebml_bytes(&mut c_body, 0xA3, &sb); // SimpleBlock
+        let mut out = Vec::new();
+        ebml_bytes(&mut out, 0x1F43_B675, &c_body); // Cluster
+        out
+    }
+
+    /// Builds the front header + Cluster 0 of a virtual 10 GiB MKV whose `SeekHead` points to a
+    /// deferred EOF `Cues` (or secondary `SeekHead`) at `tail_abs_off` without writing the tail.
+    fn build_virtual_large_mkv_head(
+        total_len: u64,
+        tail_target_id: u32,
+        tail_abs_off: u64,
+        video_track_num: u64,
+        timecode_scale_ns: u64,
+    ) -> (Vec<u8>, u64) {
+        let mut ebml_body = Vec::new();
+        ebml_uint(&mut ebml_body, 0x4286, 1); // EBMLVersion
+        ebml_uint(&mut ebml_body, 0x42F7, 1); // EBMLReadVersion
+        ebml_uint(&mut ebml_body, 0x42F2, 4); // EBMLMaxIDLength
+        ebml_uint(&mut ebml_body, 0x42F3, 8); // EBMLMaxSizeLength
+        ebml_bytes(&mut ebml_body, 0x4282, b"matroska");
+        ebml_uint(&mut ebml_body, 0x4287, 4); // DocTypeVersion
+        ebml_uint(&mut ebml_body, 0x4285, 2); // DocTypeReadVersion
+
+        let mut head = Vec::new();
+        ebml_bytes(&mut head, 0x1A45_DFA3, &ebml_body);
+        // Segment header with fixed 8-byte VINT size covering `total_len`.
+        head.extend_from_slice(&0x1853_8067u32.to_be_bytes());
+        let seg_data_off = (head.len() + 8) as u64;
+        let seg_size = total_len - seg_data_off;
+        let seg_size_vint = seg_size | (1u64 << 56);
+        head.extend_from_slice(&seg_size_vint.to_be_bytes());
+        assert_eq!(head.len() as u64, seg_data_off);
+
+        // SeekHead referencing `tail_target_id` at `tail_abs_off - seg_data_off`.
+        let mut seek_body = Vec::new();
+        ebml_bytes(&mut seek_body, 0x53AB, &tail_target_id.to_be_bytes());
+        ebml_uint(&mut seek_body, 0x53AC, tail_abs_off - seg_data_off);
+        let mut sh_body = Vec::new();
+        ebml_bytes(&mut sh_body, 0x4DBB, &seek_body);
+        ebml_bytes(&mut head, 0x114D_9B74, &sh_body);
+
+        // Info with explicit TimestampScale and Duration (600_000 ticks = 600s when 1ms scale).
+        let mut info_body = Vec::new();
+        ebml_uint(&mut info_body, 0x2AD7B1, timecode_scale_ns);
+        ebml_bytes(&mut info_body, 0x4489, &600_000.0f64.to_be_bytes());
+        ebml_bytes(&mut head, 0x1549_A966, &info_body);
+
+        // Tracks: primary video track using `video_track_num` (e.g. TrackNumber = 2).
+        let mut vid_body = Vec::new();
+        ebml_uint(&mut vid_body, 0xB0, 3840); // PixelWidth
+        ebml_uint(&mut vid_body, 0xBA, 2160); // PixelHeight
+        let mut te_body = Vec::new();
+        ebml_uint(&mut te_body, 0xD7, video_track_num); // TrackNumber
+        ebml_uint(&mut te_body, 0x73C5, 1234); // TrackUID
+        ebml_uint(&mut te_body, 0x83, 1); // TrackType = video
+        ebml_bytes(&mut te_body, 0x86, b"V_VP9"); // CodecID
+        ebml_bytes(&mut te_body, 0xE0, &vid_body);
+        let mut tracks_body = Vec::new();
+        ebml_bytes(&mut tracks_body, 0xAE, &te_body);
+        ebml_bytes(&mut head, 0x1654_AE6B, &tracks_body);
+
+        // Cluster 0 at t = 0 ms, padded to 64 KiB like a real initial block-0 head fetch.
+        head.extend_from_slice(&build_cluster(0, video_track_num, &[0x82, 0x49, 0x83, 0x42, 0x00, 0x11]));
+        if head.len() < 64 * 1024 {
+            let pad = (64 * 1024) - head.len();
+            let mut void_body = vec![0u8; pad.saturating_sub(4)];
+            ebml_bytes(&mut head, 0xEC, &void_body);
+            void_body.clear();
+            head.resize(64 * 1024, 0);
+        }
+        (head, seg_data_off)
+    }
+
+    #[test]
+    fn fast_open_emits_mkv_layout_and_direct_cluster_seek_skips_eof_cues() {
+        let total_len: u64 = 10 * 1024 * 1024 * 1024; // 10 GiB virtual MKV
+        let tail_cues_off: u64 = total_len - (7 * 1024 * 1024); // 7 MiB EOF Cues
+        let target_cluster_off: u64 = 5 * 1024 * 1024 * 1024; // 5 GiB cluster
+        let video_track_num = 2u64;
+        let ts_scale_ns = 1_000_000u64;
+
+        let (head, expected_seg_off) = build_virtual_large_mkv_head(
+            total_len,
+            MKV_ID_CUES,
+            tail_cues_off,
+            video_track_num,
+            ts_scale_ns,
+        );
+        let target_payload = [0x82, 0x49, 0x83, 0x42, 0xDE, 0xAD, 0xBE, 0xEF];
+        let target_cluster = build_cluster(300_000, video_track_num, &target_payload);
+
+        let host_reads = Arc::new(AtomicUsize::new(0));
+        let host_reads_c = Arc::clone(&host_reads);
+        ffi::test_host::install(total_len, move |_offset, _dst| {
+            host_reads_c.fetch_add(1, Ordering::Relaxed);
+            -1
+        });
+
+        pt_cache_clear_all();
+        pt_cache_set_stream_len(total_len);
+        unsafe { pt_cache_put_head(head.as_ptr(), head.len()) };
+
+        let ext = b"mkv";
+        let rc = unsafe { pt_open(ext.as_ptr(), ext.len()) };
+        assert_eq!(rc, 0, "pt_open must succeed from head bytes with 0 tail reads");
+
+        let manifest = unsafe {
+            let slice = std::slice::from_raw_parts(pt_json_ptr(), pt_json_len());
+            std::str::from_utf8(slice).unwrap().to_string()
+        };
+        assert!(
+            manifest.contains(&format!(r#""mkvSegmentDataOff":{expected_seg_off}"#)),
+            "manifest missing exact mkvSegmentDataOff: {manifest}"
+        );
+        assert!(
+            manifest.contains(&format!(r#""mkvTimecodeScaleNs":{ts_scale_ns}"#)),
+            "manifest missing mkvTimecodeScaleNs: {manifest}"
+        );
+        assert!(
+            manifest.contains(&format!(r#""mkvVideoTrackNum":{video_track_num}"#)),
+            "manifest missing mkvVideoTrackNum: {manifest}"
+        );
+        assert!(
+            manifest.contains(&format!(r#""deferredTailOffset":{tail_cues_off}"#)),
+            "manifest missing deferredTailOffset: {manifest}"
+        );
+        assert_eq!(parse_mkv_segment_data_offset(&head), Some(expected_seg_off));
+        assert_eq!(host_reads.load(Ordering::Relaxed), 0);
+
+        // Prewarm the target Cluster at 5 GiB into StreamCache (as Worker's prewarm/stream does).
+        unsafe {
+            pt_cache_set_partial(target_cluster_off, target_cluster.as_ptr(), target_cluster.len());
+        }
+
+        // 1. Direct cluster-offset seek via `pt_seek_cluster_off` without downloading 7 MiB Cues.
+        let seek_rc = pt_seek_cluster_off(300.5, target_cluster_off, 300.0, 1, 0);
+        assert_eq!(seek_rc, 0);
+        assert!((pt_out_pts() - 300.0).abs() < 1e-3, "snapped pts={}", pt_out_pts());
+        assert_eq!(pt_cache_seek_offset(), target_cluster_off as i64);
+        assert_eq!(host_reads.load(Ordering::Relaxed), 0);
+
+        // Verify the demuxer actually reads the exact packet at 5 GiB (`t = 300.0s`).
+        STATE.with(|cell| {
+            let mut st = cell.borrow_mut();
+            let sess = st.session.as_mut().unwrap();
+            let pkt = sess.demuxer.next_packet().expect("demux packet at 5 GiB");
+            assert_eq!(pkt.data, target_payload);
+            assert_eq!(pkt.pts, Some(300_000));
+        });
+
+        // 2. Also verify `pt_inject_mkv_cue` + `pt_seek_hint` + `pt_seek_ex` on a second cluster at 7 GiB.
+        let cluster2_off: u64 = 7 * 1024 * 1024 * 1024;
+        let payload2 = [0x82, 0x49, 0x83, 0x42, 0xCA, 0xFE, 0xBA, 0xBE];
+        let cluster2 = build_cluster(420_000, video_track_num, &payload2);
+        unsafe {
+            pt_cache_set_partial(cluster2_off, cluster2.as_ptr(), cluster2.len());
+        }
+        assert_eq!(pt_inject_mkv_cue(420.0, cluster2_off), 2);
+        // Duplicate injection deduplicates cleanly.
+        assert_eq!(pt_inject_mkv_cue(420.0, cluster2_off), 2);
+        assert_eq!(pt_seek_hint(421.0), 1);
+        assert!((pt_out_pts() - 420.0).abs() < 1e-6);
+        assert_eq!(pt_out_dur() as u64, cluster2_off);
+
+        assert_eq!(pt_seek_ex(421.0, 1, 0), 0);
+        assert!((pt_out_pts() - 420.0).abs() < 1e-3);
+        assert_eq!(pt_cache_seek_offset(), cluster2_off as i64);
+        STATE.with(|cell| {
+            let mut st = cell.borrow_mut();
+            let sess = st.session.as_mut().unwrap();
+            let pkt = sess.demuxer.next_packet().expect("demux packet at 7 GiB");
+            assert_eq!(pkt.data, payload2);
+            assert_eq!(pkt.pts, Some(420_000));
+        });
+        assert_eq!(host_reads.load(Ordering::Relaxed), 0, "zero network reads during entire test");
+
+        pt_close();
+        pt_cache_clear_all();
+        ffi::test_host::clear();
+    }
+
+    #[test]
+    fn direct_cluster_seek_works_with_deferred_secondary_seekhead() {
+        let total_len: u64 = 8 * 1024 * 1024 * 1024; // 8 GiB virtual MKV
+        let sh2_off: u64 = total_len - (4 * 1024 * 1024); // Deferred secondary SeekHead at EOF
+        let target_cluster_off: u64 = 3 * 1024 * 1024 * 1024;
+        let (head, _) = build_virtual_large_mkv_head(total_len, MKV_ID_SEEK_HEAD, sh2_off, 1, 1_000_000);
+        let payload = [0x82, 0x49, 0x83, 0x42, 0x12, 0x34, 0x56, 0x78];
+        let cluster = build_cluster(180_000, 1, &payload);
+
+        let host_reads = Arc::new(AtomicUsize::new(0));
+        let host_reads_c = Arc::clone(&host_reads);
+        ffi::test_host::install(total_len, move |_offset, _| {
+            host_reads_c.fetch_add(1, Ordering::Relaxed);
+            -1
+        });
+        pt_cache_clear_all();
+        pt_cache_set_stream_len(total_len);
+        unsafe { pt_cache_put_head(head.as_ptr(), head.len()) };
+
+        let ext = b"mkv";
+        assert_eq!(unsafe { pt_open(ext.as_ptr(), ext.len()) }, 0);
+        unsafe { pt_cache_set_partial(target_cluster_off, cluster.as_ptr(), cluster.len()) };
+        assert_eq!(pt_seek_cluster_off(180.0, target_cluster_off, 180.0, 1, 0), 0);
+        assert_eq!(pt_cache_seek_offset(), target_cluster_off as i64);
+        assert_eq!(host_reads.load(Ordering::Relaxed), 0);
+        STATE.with(|cell| {
+            let mut st = cell.borrow_mut();
+            let sess = st.session.as_mut().unwrap();
+            let pkt = sess.demuxer.next_packet().expect("demux packet at 3 GiB via secondary SeekHead");
+            assert_eq!(pkt.data, payload);
+            assert_eq!(pkt.pts, Some(180_000));
+        });
+
+        pt_close();
+        pt_cache_clear_all();
+        ffi::test_host::clear();
+    }
 }

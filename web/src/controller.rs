@@ -678,18 +678,21 @@ impl StreamCache {
                 };
                 target.min(rem_to_eof)
             } else if cur_blk == 0 {
-                131_072
-            } else if !cur_reaches_end {
-                1_572_864
+                let target = if !cur_complete && stream_len >= 500_000_000 {
+                    393_216
+                } else {
+                    131_072
+                };
+                target.min(rem_to_eof)
             } else {
-                786_432
+                786_432usize.min(rem_to_eof)
             }
         } else if partial_tail_inflight {
             393_216usize.min(rem_to_eof)
         } else if partial_covers_off {
             0
         } else {
-            131_072
+            131_072usize.min(rem_to_eof)
         };
         let wait_blk = if partial_tail_inflight { partial_tail_blk } else { need_blk };
         if !boundary_starved
@@ -1729,5 +1732,47 @@ mod tests {
         PlayerController::write_rules_json(&mut rules, 600.0);
         assert!(rules.contains(r#""minAudioPrimeSec":0.03"#), "rules={rules}");
         assert!(rules.contains(r#""rebufferAudioSec":0.45"#), "rules={rules}");
+    }
+
+    #[test]
+    fn continuous_progressive_chunks_across_consecutive_blocks_never_stall_mid_block() {
+        let mut cache = StreamCache::default();
+        let stream_len = 50 * STREAM_BLOCK_BYTES;
+        cache.set_stream_len(stream_len);
+
+        // Block 0 completes via progressive 512 KiB chunks; block 1 starts streaming concurrently.
+        for step in 0..4usize {
+            let off = step * 524_288;
+            let p = cache.alloc_chunk_slot(0, off, 524_288);
+            assert!(!p.is_null());
+            let b = cache.blocks.iter_mut().find(|b| b.idx == 0).unwrap();
+            b.data[off..off + 524_288].fill(0xA0 + step as u8);
+            assert_eq!(cache.commit_chunk_slot(0, off + 524_288, step == 3), -1);
+        }
+        assert_ne!(cache.block_state(0) & 0x8000_0000, 0);
+
+        // Stream first 1 MiB of block 1 progressively while block 1 is still in-flight (not complete).
+        cache.set_worker_inflight(1, true);
+        for step in 0..2usize {
+            let off = step * 524_288;
+            let p = cache.alloc_chunk_slot(1, off, 524_288);
+            assert!(!p.is_null());
+            let b = cache.blocks.iter_mut().find(|b| b.idx == 1).unwrap();
+            b.data[off..off + 524_288].fill(0xB0 + step as u8);
+            assert_eq!(cache.commit_chunk_slot(1, off + 524_288, false), -1);
+        }
+
+        // Demuxer crosses into block 1 at +128 KiB (896 KiB cached ahead >= 768 KiB):
+        // must keep decoding without stalling for 1.5 MiB / full block completion.
+        cache.last_read_offset = (STREAM_BLOCK_BYTES + 131_072) as i64;
+        let y_mid = cache.should_yield_for_next_block(true, false, stream_len, 1000.0);
+        assert_eq!(y_mid & 1, 0, "block 1 with 896 KiB progressive chunks ahead must not stall");
+
+        // Verify bytes at the block 0 -> block 1 seam read cleanly with zero corruption.
+        let mut seam = [0u8; 16];
+        assert_eq!(cache.read_cached(STREAM_BLOCK_BYTES - 8, &mut seam[..8], true), 8);
+        assert_eq!(cache.read_cached(STREAM_BLOCK_BYTES, &mut seam[8..], true), 8);
+        assert_eq!(&seam[..8], &[0xA3; 8]);
+        assert_eq!(&seam[8..], &[0xB0; 8]);
     }
 }

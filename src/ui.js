@@ -12261,13 +12261,45 @@ function ensureAudioGenGain (p) {
   gg.gain.value = 1
   gg.connect(p.gainNode)
   p.audioGenGain = gg
+  p.audioGuardStart = 0
   return gg
+}
+
+// Schedule a proactive 10 ms fade-out ending 2 ms before the tail of the audio queue so
+// any sudden network stall ducks cleanly on the OS audio thread instead of clicking at a
+// non-zero sample. Normal back-to-back chunks cancel and extend the guard transparently.
+function armAudioUnderrunGuard (p, nowCtx, endCtx) {
+  const gg = ensureAudioGenGain(p)
+  if (!gg || gg === p.gainNode || !gg.gain || typeof gg.gain.linearRampToValueAtTime !== 'function') return
+  const g = gg.gain
+  const guardDur = 0.01
+  const guardEnd = Math.max(nowCtx + 0.004, endCtx - 0.002)
+  const guardStart = Math.max(nowCtx + 0.002, guardEnd - guardDur)
+  try {
+    const wasDucking = Boolean(p.audioGuardStart > 0 && nowCtx >= p.audioGuardStart - 0.002)
+    g.cancelScheduledValues?.(nowCtx)
+    if (wasDucking) {
+      const cur = Number.isFinite(g.value) ? Math.max(0.0001, Math.min(1, g.value)) : 0.0001
+      g.setValueAtTime(cur, nowCtx)
+      g.linearRampToValueAtTime(1, nowCtx + 0.008)
+    } else {
+      g.setValueAtTime(1, nowCtx)
+    }
+    if (guardStart > nowCtx + 0.012 && guardEnd > guardStart + 0.002) {
+      g.setValueAtTime(1, guardStart)
+      g.linearRampToValueAtTime(0.0001, guardEnd)
+      p.audioGuardStart = guardStart
+    } else {
+      p.audioGuardStart = 0
+    }
+  } catch {}
 }
 
 function rotateAudioGenGain (p, fadeInNew = true) {
   const oldNodes = p.audioNodes ? p.audioNodes.splice(0, p.audioNodes.length) : []
   const oldGen = p.audioGenGain
   p.audioGenGain = null
+  p.audioGuardStart = 0
   const ctx = p.audioCtx
   if (!ctx || !p.gainNode || typeof ctx.createGain !== 'function') {
     for (const s of oldNodes) { try { s.node.stop(); s.node.disconnect() } catch {} }
@@ -12673,7 +12705,27 @@ function openPlayer (entry, at = 0) {
   // initial Range fetch overlaps with cold CoreAudio initialization.
   const seq = ++openCounter
   const extMatch = (entry.streamUrl || '').split('?')[0].split('.').pop() || ''
-  worker.postMessage({ cmd: 'open', seq, streamUrl, wasmUrl: location.origin + '/web/peartube_web.wasm' + ASSET_VER, ext: extMatch.length <= 5 ? extMatch : '' })
+  const MS = window.MediaSource || window.ManagedMediaSource
+  const supportedMseCodecs = []
+  if (MS && typeof MS.isTypeSupported === 'function') {
+    for (const [pref, probe] of [
+      ['avc1', 'video/mp4; codecs="avc1.640028"'],
+      ['hvc1', 'video/mp4; codecs="hvc1.1.6.L153.B0"'],
+      ['hev1', 'video/mp4; codecs="hev1.1.6.L153.B0"'],
+      ['av01', 'video/mp4; codecs="av01.0.08M.08"'],
+      ['vp09', 'video/mp4; codecs="vp09.00.41.08"']
+    ]) {
+      try { if (MS.isTypeSupported(probe)) supportedMseCodecs.push(pref) } catch {}
+    }
+  }
+  const autoStart = {
+    time: Math.max(0, Number(at) || 0),
+    preferMse: Boolean(MS),
+    mseCodecs: supportedMseCodecs,
+    allowWebCodecs: true,
+    subStream: -1
+  }
+  worker.postMessage({ cmd: 'open', seq, streamUrl, wasmUrl: location.origin + '/web/peartube_web.wasm' + ASSET_VER, ext: extMatch.length <= 5 ? extMatch : '', autoStart })
   $('pTitle').textContent = entry.title || entry.id
   const subline = $('pSubline')
   if (subline) {
@@ -13055,7 +13107,10 @@ function openPlayer (entry, at = 0) {
     const outSamples = ab.length
     const nowCtx = p.audioCtx.currentTime
     let startCtx = 0
-    if (p.nextAudioFrame > 0 && p.nextAudioCtxTime > nowCtx + 0.002) {
+    if (p.nextAudioFrame > 0 && p.nextAudioCtxTime > nowCtx - 0.004) {
+      if (p.nextAudioCtxTime < nowCtx + 0.002) {
+        p.nextAudioFrame = Math.round((nowCtx + 0.004) * ctxRate)
+      }
       startCtx = p.nextAudioFrame / ctxRate
     } else {
       const isUnderrun = Boolean(p.audioNodes.length > 0 || p.hasPlayedAudioOnce)
@@ -13074,6 +13129,7 @@ function openPlayer (entry, at = 0) {
     const node = p.audioCtx.createBufferSource()
     node.buffer = ab
     node.connect(ensureAudioGenGain(p) || p.gainNode)
+    armAudioUnderrunGuard(p, nowCtx, p.nextAudioCtxTime)
     if (!p.audioStarted || (p.audioNodes.length === 0 && !p.rebuffering)) {
       p.audioStarted = true
       p.audioBaseMedia = m.pts
@@ -13786,7 +13842,17 @@ function openPlayer (entry, at = 0) {
         p.lastReadBlock = 1
         if (!p.workerPrefetch) pumpPrefetch(p)
       }
-      worker.postMessage({ cmd: 'start', seq: p.seq, time: p.startAt, videoStream: p.videoStream, audioStream: p.audioStream, subStream: p.subStream, useMse: p.useMse, allowWebCodecs: p.allowWebCodecs })
+      const autoMatched = Boolean(
+        m.autoStarted &&
+        Math.abs((m.autoStarted.time || 0) - (p.startAt || 0)) < 0.01 &&
+        m.autoStarted.videoStream === p.videoStream &&
+        m.autoStarted.audioStream === p.audioStream &&
+        m.autoStarted.subStream === p.subStream &&
+        Boolean(m.autoStarted.useMse) === Boolean(p.useMse)
+      )
+      if (!autoMatched) {
+        worker.postMessage({ cmd: 'start', seq: p.seq, time: p.startAt, videoStream: p.videoStream, audioStream: p.audioStream, subStream: p.subStream, useMse: p.useMse, allowWebCodecs: p.allowWebCodecs })
+      }
     } else if (m.type === 'webCodecsError') {
       p.webCodecsSupported = false
       p.allowWebCodecs = false

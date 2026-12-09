@@ -11,19 +11,70 @@ use core::arch::wasm32::*;
 #[global_allocator]
 static ALLOCATOR: talc::TalckWasm = unsafe { talc::TalckWasm::new_global() };
 
+#[cfg(not(test))]
 #[link(wasm_import_module = "env")]
 unsafe extern "C" {
     fn host_stream_len() -> u64;
     fn host_read_at(offset: u64, dst: *mut u8, len: usize) -> isize;
 }
 
+#[cfg(test)]
+pub(crate) mod test_host {
+    use std::cell::RefCell;
+
+    type ReadFn = Box<dyn FnMut(u64, &mut [u8]) -> isize>;
+
+    thread_local! {
+        static LEN: RefCell<u64> = const { RefCell::new(0) };
+        static READER: RefCell<Option<ReadFn>> = RefCell::new(None);
+    }
+
+    pub(crate) fn install<F>(len: u64, f: F)
+    where
+        F: FnMut(u64, &mut [u8]) -> isize + 'static,
+    {
+        LEN.with(|l| *l.borrow_mut() = len);
+        READER.with(|r| *r.borrow_mut() = Some(Box::new(f)));
+    }
+
+    pub(crate) fn clear() {
+        LEN.with(|l| *l.borrow_mut() = 0);
+        READER.with(|r| *r.borrow_mut() = None);
+    }
+
+    pub(crate) fn len() -> u64 {
+        LEN.with(|l| *l.borrow())
+    }
+
+    pub(crate) fn read_at(offset: u64, dst: &mut [u8]) -> isize {
+        READER.with(|r| match r.borrow_mut().as_mut() {
+            Some(f) => f(offset, dst),
+            None => -1,
+        })
+    }
+}
+
 pub fn stream_len() -> u64 {
-    unsafe { host_stream_len() }
+    #[cfg(test)]
+    {
+        test_host::len()
+    }
+    #[cfg(not(test))]
+    unsafe {
+        host_stream_len()
+    }
 }
 
 /// Fill `dst` from the Worker's stream at `offset`; the Worker returns the byte count, negative on error.
 pub fn read_at(offset: u64, dst: &mut [u8]) -> isize {
-    unsafe { host_read_at(offset, dst.as_mut_ptr(), dst.len()) }
+    #[cfg(test)]
+    {
+        test_host::read_at(offset, dst)
+    }
+    #[cfg(not(test))]
+    unsafe {
+        host_read_at(offset, dst.as_mut_ptr(), dst.len())
+    }
 }
 
 /// The `pt_open` extension buffer the Worker allocated for the length of the call.

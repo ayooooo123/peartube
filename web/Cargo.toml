@@ -69,7 +69,7 @@ lto = "fat"
 codegen-units = 1
 strip = true
 panic = "abort"
-opt-level = 3
+opt-level = "z"
 
 # Size-optimize every cold crate with LLVM minsize (`"z"`), keeping core runtime + hot decoders at O3.
 [profile.release.package."*"]
@@ -117,6 +117,8 @@ opt-level = "z"
 [profile.release-lite.package.oxideav-h265]
 opt-level = "z"
 [profile.release-lite.package.codec-mlp]
+opt-level = "z"
+[profile.release-lite.package.codec-dca]
 opt-level = "z"
 [profile.release-lite.package.oxideav-aac]
 opt-level = "z"

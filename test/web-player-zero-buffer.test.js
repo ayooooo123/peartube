@@ -268,7 +268,7 @@ test('Worker progressive probeStream returns at 512 KiB, caps burst concurrency 
     if (url.endsWith('.wasm')) {
       return { ok: true, status: 200, arrayBuffer: async () => new ArrayBuffer(8) }
     }
-    if (range === `bytes=0-${BLOCK - 1}`) {
+    if (range === `bytes=0-${BLOCK - 1}` || range === 'bytes=0-') {
       let step = 0
       return {
         ok: true,
@@ -461,8 +461,12 @@ test('Worker progressive probeStream returns at 512 KiB, caps burst concurrency 
     const tailStart = 100 * BLOCK + 600 * 1024 + 512 * 1024
     const tailEnd = 101 * BLOCK - 1
     assert.ok(
-      fetchCalls.some((f) => f.range === `bytes=${tailStart}-${tailEnd}` && f.priority === 'high'),
-      `mid-block seek streams only remaining block tail (${tailStart}-${tailEnd}), got ${JSON.stringify(fetchCalls)}`
+      fetchCalls.some(
+        (f) =>
+          (f.range === `bytes=${tailStart}-${tailEnd}` || f.range === `bytes=${tailStart}-`) &&
+          f.priority === 'high'
+      ),
+      `mid-block seek streams from remaining block tail (${tailStart}-), got ${JSON.stringify(fetchCalls)}`
     )
   } finally {
     selfObj.onmessage({ data: { cmd: 'close' } })

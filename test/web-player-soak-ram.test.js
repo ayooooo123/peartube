@@ -1,0 +1,387 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import vm from 'node:vm'
+
+const UI_SRC = readFileSync(new URL('../src/ui.js', import.meta.url), 'utf8')
+const CONTROLLER_RS = readFileSync(new URL('../web/src/controller.rs', import.meta.url), 'utf8')
+const LIB_RS = readFileSync(new URL('../web/src/lib.rs', import.meta.url), 'utf8')
+
+function tryExtractFn(src, name) {
+  const start = src.indexOf(`function ${name} (`)
+  if (start < 0) return null
+  const paramsClose = src.indexOf(')', start)
+  if (paramsClose <= start) return null
+  const braceStart = src.indexOf('{', paramsClose)
+  if (braceStart <= paramsClose) return null
+  let depth = 0
+  let inStr = null
+  let esc = false
+  for (let i = braceStart; i < src.length; i++) {
+    const ch = src[i]
+    if (inStr) {
+      if (esc) {
+        esc = false
+      } else if (ch === '\\') {
+        esc = true
+      } else if (ch === inStr) {
+        inStr = null
+      }
+      continue
+    }
+    if (ch === "'" || ch === '"' || ch === '`') {
+      inStr = ch
+      continue
+    }
+    if (ch === '{') depth++
+    else if (ch === '}') {
+      depth--
+      if (depth === 0) return src.slice(start, i + 1)
+    }
+  }
+  return null
+}
+
+function extractFn(src, name) {
+  const fn = tryExtractFn(src, name)
+  assert.ok(fn !== null, `expected function ${name} to be defined`)
+  return fn
+}
+
+function sliceBetween(src, startMarker, endMarker) {
+  const s = src.indexOf(startMarker)
+  assert.ok(s >= 0, `missing start marker: ${startMarker}`)
+  const e = src.indexOf(endMarker, s)
+  assert.ok(e > s, `missing end marker: ${endMarker}`)
+  return src.slice(s, e)
+}
+
+function makeRanges(arr) {
+  return {
+    length: arr.length,
+    start: (i) => arr[i][0],
+    end: (i) => arr[i][1]
+  }
+}
+
+test('syncWorkerClock reports true video p.sb.buffered b0 while keeping conservative playable intersection bEnd', () => {
+  const clockSrc = extractFn(UI_SRC, 'syncWorkerClock')
+  const rangeHelpersSrc = sliceBetween(
+    UI_SRC,
+    '  function mseBufferedAhead (atTime)',
+    '  function computeRebufferExitSec (st)'
+  )
+
+  const posted = []
+  // Simulate 15-minute 4K soak: audioSb was evicted to [14..19], so W3C intersection
+  // video.buffered is [14..19], while video p.sb.buffered still holds [0..20] un-evicted!
+  const video = {
+    currentTime: 18,
+    readyState: 4,
+    seeking: false,
+    buffered: makeRanges([[14, 19]])
+  }
+  const p = {
+    useMse: true,
+    useMseAudio: true,
+    audioStream: 1,
+    primed: true,
+    rebuffering: false,
+    duration: 7200,
+    freeBaseMedia: 18,
+    lastMseAdvanceWall: 1000,
+    lastHardSync: 0,
+    audioStarted: true,
+    staleMseRange: null,
+    mseNewStart: null,
+    mseNewEnd: null,
+    sb: {
+      buffered: makeRanges([[0, 20]])
+    },
+    audioSb: {
+      buffered: makeRanges([[14, 19]])
+    }
+  }
+
+  const ctx = vm.createContext({
+    p,
+    video,
+    worker: { postMessage: (m) => posted.push(m) },
+    performance: { now: () => 1100 },
+    nowWallMs: () => 1100,
+    effectiveHidden: () => false,
+    queuedAudioAheadSec: () => 1.0,
+    mseAudioBufferedAhead: () => 1.0,
+    Math,
+    Number,
+    Boolean
+  })
+  vm.runInContext(`${rangeHelpersSrc}\n${clockSrc}`, ctx)
+
+  ctx.syncWorkerClock(18, true)
+  assert.equal(posted.length, 1, 'syncWorkerClock posted one clock message')
+  assert.equal(
+    posted[0].b0,
+    0,
+    'syncWorkerClock must send un-evicted video p.sb.buffered start (0), not audio-clipped video.buffered start (14)'
+  )
+  assert.equal(
+    posted[0].bEnd,
+    19,
+    'syncWorkerClock must keep conservative playable intersection bEnd (19) across video + audio tracks'
+  )
+
+  // Backward-seek disjoint stale range in p.sb.buffered is still ignored cleanly.
+  posted.length = 0
+  p.staleMseRange = { start: 1800, end: 1830 }
+  p.mseNewStart = 15
+  p.mseNewEnd = 17
+  p.sb.buffered = makeRanges([
+    [15, 17],
+    [1800, 1830]
+  ])
+  video.buffered = makeRanges([
+    [15.2, 16.8],
+    [1800, 1830]
+  ])
+  ctx.syncWorkerClock(15.5, true)
+  assert.equal(posted[0].b0, 15, 'reports active video range start 15, ignoring stale 1800..1830')
+  assert.equal(posted[0].bEnd, 16.8, 'keeps active playable intersection bEnd 16.8')
+})
+
+test('drainMseQueue proactively evicts video SourceBuffer backbuffer based on bitrate threshold before QuotaExceededError', () => {
+  const batchSrc = extractFn(UI_SRC, 'takeMseBatch')
+  const safeCutSrc = extractFn(UI_SRC, 'safeMseEvictCut')
+  const applyEvictSrc = extractFn(UI_SRC, 'applyMseEvict')
+  const drainSrc = extractFn(UI_SRC, 'drainMseQueue')
+  const evictVideoSrc = tryExtractFn(UI_SRC, 'evictMseVideoRange') || ''
+
+  const removes = []
+  const appends = []
+  let curTime = 12.0
+  const video = { currentTime: 12.0 }
+  const p = {
+    seq: 1,
+    primed: true,
+    paused: false,
+    duration: 3600,
+    entry: { size: 36_000_000_000 }, // 10 MB/s (80 Mbps 4K >= 5 MB/s -> 6.5 s trigger)
+    manifest: { duration: 3600 },
+    rustMaxEvictCap: 9.95,
+    mseStartAt: 0,
+    pendingClearAll: false,
+    pendingEvictTo: 0,
+    mseQuotaBackpressure: false,
+    staleMseRange: null,
+    mseQueue: [{ type: 'mseSeg', seq: 1, start: 20, end: 21, buf: new Uint8Array(64).buffer }],
+    ms: { readyState: 'open' },
+    sb: {
+      updating: false,
+      buffered: makeRanges([[0, 20]]),
+      appendBuffer: (buf) => appends.push(buf.byteLength),
+      remove: (s, e) => removes.push([s, e])
+    }
+  }
+
+  const ctx = vm.createContext({
+    p,
+    player: p,
+    video,
+    Uint8Array,
+    Math,
+    Number,
+    setTimeout: () => 0,
+    currentMediaTime: () => curTime,
+    clearStaleMseRangeIfSafe: () => false,
+    syncWorkerClock: () => {},
+    fallbackSw: () => {
+      throw new Error('unexpected fallbackSw')
+    }
+  })
+  vm.runInContext(
+    `${batchSrc}\n${safeCutSrc}\n${applyEvictSrc}\n${evictVideoSrc}\n${drainSrc}`,
+    ctx
+  )
+
+  // High-bitrate (>= 5 MB/s): now=12, b0=0 (> 6.5 s) -> proactively removes [0, 8.0] before appending.
+  ctx.drainMseQueue()
+  assert.deepEqual(
+    removes,
+    [[0, 8]],
+    'drainMseQueue proactively trims video p.sb backbuffer to now - 4.0 when > 6.5 s behind on >= 5 MB/s stream'
+  )
+  assert.equal(appends.length, 0, 'waits for updateend after proactive remove before appending')
+
+  // Mid-bitrate (< 5 MB/s): trigger is 8.5 s, so 7.5 s behind does NOT evict yet, while 9.5 s behind DOES evict.
+  removes.length = 0
+  appends.length = 0
+  p.entry.size = 10_800_000_000 // 3 MB/s (24 Mbps < 5 MB/s -> 8.5 s trigger)
+  p.rustMaxEvictCap = 7.95
+  curTime = 7.5
+  video.currentTime = 7.5
+  p.mseQueue = [{ type: 'mseSeg', seq: 1, start: 20, end: 21, buf: new Uint8Array(64).buffer }]
+  ctx.drainMseQueue()
+  assert.equal(removes.length, 0, '7.5 s behind <= 8.5 s threshold on < 5 MB/s does not evict yet')
+  assert.equal(
+    appends.length,
+    1,
+    'proceeds directly to appendBuffer when within backbuffer threshold'
+  )
+
+  removes.length = 0
+  appends.length = 0
+  curTime = 9.5
+  video.currentTime = 9.5
+  p.mseQueue = [{ type: 'mseSeg', seq: 1, start: 21, end: 22, buf: new Uint8Array(64).buffer }]
+  ctx.drainMseQueue()
+  assert.deepEqual(
+    removes,
+    [[0, 5.5]],
+    '9.5 s behind > 8.5 s threshold on < 5 MB/s proactively trims video p.sb to now - 4.0 (5.5)'
+  )
+})
+
+test('PGS #pSubCanvas clamps 4K backing store to max 1920x1080 proportionally and scales drawImage coordinates', () => {
+  const clampSrc = extractFn(UI_SRC, 'clampSubCanvasDims')
+  const ctx = vm.createContext({ Math })
+  vm.runInContext(`const MAX_SUB_CANVAS_W = 1920; const MAX_SUB_CANVAS_H = 1080; ${clampSrc}`, ctx)
+
+  const uhd = ctx.clampSubCanvasDims(3840, 2160)
+  assert.deepEqual(
+    { ...uhd },
+    { w: 1920, h: 1080, scale: 0.5 },
+    '3840x2160 clamps to 1920x1080 (0.5x)'
+  )
+
+  const dci4k = ctx.clampSubCanvasDims(4096, 2160)
+  assert.equal(dci4k.w, 1920, '4096x2160 clamps width to 1920')
+  assert.equal(dci4k.h, 1013, '4096x2160 preserves aspect ratio height=1013')
+
+  const fhd = ctx.clampSubCanvasDims(1920, 1080)
+  assert.deepEqual({ ...fhd }, { w: 1920, h: 1080, scale: 1 }, '1920x1080 stays unscaled')
+
+  // Verify tick() uses clampSubCanvasDims and scales drawImage args for 4K PGS cues.
+  const renderBlock = sliceBetween(
+    UI_SRC,
+    '    if (activeBmp !== p.lastSubBmp) {',
+    '    if (!p.seeking && p.duration > 0) {'
+  )
+  const draws = []
+  const clears = []
+  const subCanvas = { width: 0, height: 0, style: { visibility: 'hidden' } }
+  const subCtx = {
+    drawImage: (...args) => draws.push(args),
+    clearRect: (...args) => clears.push(args),
+    putImageData: () => {}
+  }
+  const fakeBmp = { width: 1200, height: 160 }
+  const activeBmp = {
+    kind: 'bitmap',
+    start: 10,
+    end: 14,
+    x: 400,
+    y: 1800,
+    w: 1200,
+    h: 160,
+    cw: 3840,
+    ch: 2160,
+    bitmap: fakeBmp
+  }
+  const p = { lastSubBmp: null, lastSubRect: null }
+  const renderCtx = vm.createContext({
+    p,
+    activeBmp,
+    subCanvas,
+    subCtx,
+    clampSubCanvasDims: ctx.clampSubCanvasDims,
+    Math,
+    Boolean
+  })
+  vm.runInContext(renderBlock, renderCtx)
+
+  assert.equal(subCanvas.width, 1920, '#pSubCanvas width clamped to 1920 on 4K PGS')
+  assert.equal(subCanvas.height, 1080, '#pSubCanvas height clamped to 1080 on 4K PGS')
+  assert.deepEqual(
+    draws,
+    [[fakeBmp, 200, 900, 600, 80]],
+    '4K PGS drawImage coordinates and size scaled proportionally by 0.5x'
+  )
+  assert.deepEqual(
+    { ...p.lastSubRect },
+    { x: 200, y: 900, w: 600, h: 80 },
+    'dirty rect tracked in scaled canvas pixels'
+  )
+  assert.equal(subCanvas.style.visibility, 'visible')
+})
+
+test('PGS clear cue immediately clamps prior active bitmap cue end so pruneExpiredSubCues closes stale ImageBitmaps without 7s hold', () => {
+  const closeSrc = extractFn(UI_SRC, 'closeSubCue')
+  const pruneSrc = extractFn(UI_SRC, 'pruneExpiredSubCues')
+  const clearSrc = extractFn(UI_SRC, 'applyPgsClearCue')
+
+  const ctx = vm.createContext({ Number, Math })
+  vm.runInContext(`const MAX_SUB_CUES = 16; ${closeSrc}\n${pruneSrc}\n${clearSrc}`, ctx)
+
+  const closed = []
+  const cueA = {
+    kind: 'bitmap',
+    start: 10.0,
+    end: 15.0,
+    w: 600,
+    h: 80,
+    closed: false,
+    buf: null,
+    bitmap: { close: () => closed.push('A') }
+  }
+  const cueFuture = {
+    kind: 'bitmap',
+    start: 20.0,
+    end: 25.0,
+    w: 600,
+    h: 80,
+    closed: false,
+    buf: null,
+    bitmap: { close: () => closed.push('F') }
+  }
+  const p = { subCues: [cueA, cueFuture] }
+
+  // PGS clear packet arrives at t=11.2 while playback is at t=11.2: cueA.end clamps from 15.0 -> 11.2 immediately.
+  ctx.applyPgsClearCue(p, 11.2, 11.2)
+  assert.equal(cueA.end, 11.2, 'prior active PGS cue end immediately clamped to clearPts (11.2)')
+  assert.equal(cueFuture.end, 25.0, 'future PGS cue after clearPts is left untouched')
+
+  // By now=13.3 (just past 11.2 + 2s grace), cueA is closed immediately instead of lingering until 17.0 (7s)!
+  ctx.pruneExpiredSubCues(p, 13.3)
+  assert.deepEqual(closed, ['A'], 'cleared PGS bitmap closed promptly instead of waiting 7s')
+  assert.equal(p.subCues.length, 1, 'only future cue remains')
+
+  // Verify subBitmap handler routes clear packets (w === 0 || h === 0 or empty buf) through applyPgsClearCue.
+  assert.match(
+    UI_SRC,
+    /m\.type === 'subBitmap'[\s\S]*?applyPgsClearCue\(p,\s*clearPts,\s*now\)/,
+    'subBitmap handler invokes applyPgsClearCue on empty/clear PGS packets'
+  )
+})
+
+test('Rust MSE steady-state budget and fMP4 segment buffer reuse prevent soak RAM bloat and talc churn', () => {
+  assert.match(
+    CONTROLLER_RS,
+    /\(48_000_000\.0 \/ self\.media_bps\)\.clamp\(5\.0,\s*14\.0\)/,
+    'controller.rs tightens MSE forward video cap to 48 MB / media_bps clamped to [5.0, 14.0]'
+  )
+  assert.match(
+    CONTROLLER_RS,
+    /if self\.media_bps >= 5_000_000\.0 \{\s*\(6\.0,\s*3\.5\)\s*\} else \{\s*\(8\.0,\s*4\.0\)\s*\}/,
+    'controller.rs lowers < 5 MB/s eviction window from (14.0, 10.0) to (8.0, 4.0)'
+  )
+  assert.match(
+    LIB_RS,
+    /out\.reserve_exact\(total_bytes - out\.len\(\)\)/,
+    'build_fmp4_segment_into uses reserve_exact to prevent Vec::reserve 2x overshoot'
+  )
+  assert.match(
+    LIB_RS,
+    /if cap <= 8 \* 1024 \* 1024/,
+    'recycle_buf raises mse_seg_buf pool cap to 8 MiB for 4K segment reuse'
+  )
+})

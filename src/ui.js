@@ -12559,6 +12559,19 @@ function pointerSeekTime (el, ev) {
 }
 
 const MAX_SUB_CUES = 16
+const MAX_SUB_CANVAS_W = 1920
+const MAX_SUB_CANVAS_H = 1080
+
+function clampSubCanvasDims (cw, ch) {
+  if (!(cw > 0) || !(ch > 0)) return { w: cw, h: ch, scale: 1 }
+  if (cw <= MAX_SUB_CANVAS_W && ch <= MAX_SUB_CANVAS_H) return { w: cw, h: ch, scale: 1 }
+  const scale = Math.min(MAX_SUB_CANVAS_W / cw, MAX_SUB_CANVAS_H / ch)
+  return {
+    w: Math.max(1, Math.round(cw * scale)),
+    h: Math.max(1, Math.round(ch * scale)),
+    scale
+  }
+}
 
 function closeSubCue (c) {
   if (!c) return
@@ -12587,6 +12600,19 @@ function pruneExpiredSubCues (p, nowSec) {
   while (p.subCues.length > MAX_SUB_CUES) {
     closeSubCue(p.subCues.shift())
   }
+}
+
+function applyPgsClearCue (p, clearPts, nowSec) {
+  if (!p || !Array.isArray(p.subCues) || p.subCues.length === 0) return
+  if (Number.isFinite(clearPts)) {
+    for (let i = 0; i < p.subCues.length; i++) {
+      const c = p.subCues[i]
+      if (c.kind === 'bitmap' && c.start <= clearPts && c.end > clearPts) {
+        c.end = clearPts
+      }
+    }
+  }
+  pruneExpiredSubCues(p, nowSec)
 }
 
 // Normalize UHD/HDR Blu-ray PGS bitmaps that master "white" at low luminance (Y ~ 140-195)
@@ -13196,7 +13222,10 @@ function openPlayer (entry, at = 0) {
   function syncWorkerClock (timeSecs, playing, extra = null) {
     const pf = performance.now()
     const nowForBuf = (typeof timeSecs === 'number' && Number.isFinite(timeSecs)) ? timeSecs : p.freeBaseMedia
-    const { b0, bEnd } = mseActiveRange(nowForBuf)
+    const active = mseActiveRange(nowForBuf)
+    const vRange = mseVideoActiveRange(nowForBuf)
+    const b0 = vRange.b0 >= 0 ? vRange.b0 : active.b0
+    const bEnd = active.bEnd
     const mseStalled = Boolean(p.useMse && p.lastMseAdvanceWall && (pf - p.lastMseAdvanceWall) > 650)
     const canHardSync = Boolean(!p.useMseAudio && p.audioStarted && !video.seeking && (p.lastHardSync === 0 || (pf - p.lastHardSync) > 1200))
     const audioAhead = queuedAudioAheadSec()
@@ -13432,6 +13461,31 @@ function openPlayer (entry, at = 0) {
   function mseActiveRange (atTime) {
     if (!p.useMse) return { b0: -1, bEnd: -1 }
     const buf = video.buffered
+    if (buf && buf.length > 0) {
+      for (let i = 0; i < buf.length; i++) {
+        const bs = buf.start(i), be = buf.end(i)
+        if (atTime + 0.35 >= bs && atTime <= be + 0.35) return { b0: bs, bEnd: be }
+      }
+      if (typeof p.mseNewStart === 'number' && typeof p.mseNewEnd === 'number') {
+        for (let i = 0; i < buf.length; i++) {
+          const bs = buf.start(i), be = buf.end(i)
+          if (be >= p.mseNewStart - 0.15 && bs <= p.mseNewEnd + 0.15) return { b0: bs, bEnd: be }
+        }
+        return { b0: p.mseNewStart, bEnd: p.mseNewEnd }
+      }
+      if (!p.staleMseRange) {
+        return { b0: buf.start(0), bEnd: buf.end(buf.length - 1) }
+      }
+      return { b0: -1, bEnd: -1 }
+    }
+    if (typeof p.mseNewStart === 'number' && typeof p.mseNewEnd === 'number') {
+      return { b0: p.mseNewStart, bEnd: p.mseNewEnd }
+    }
+    return { b0: -1, bEnd: -1 }
+  }
+  function mseVideoActiveRange (atTime) {
+    if (!p.useMse) return { b0: -1, bEnd: -1 }
+    const buf = p.sb?.buffered
     if (buf && buf.length > 0) {
       for (let i = 0; i < buf.length; i++) {
         const bs = buf.start(i), be = buf.end(i)
@@ -14333,6 +14387,9 @@ function openPlayer (entry, at = 0) {
       p.pendingEvictTo = 0
       if (applyMseEvict(cut)) return
     }
+    if (p.primed && p.sb.buffered.length > 0 && typeof evictMseVideoRange === 'function') {
+      if (evictMseVideoRange(currentMediaTime())) return
+    }
     while (p.mseQueue.length > 0) {
       const taken = takeMseBatch(p.mseQueue, 'mseSeg', p.seq, 4 * 1024 * 1024, !p.mseQuotaBackpressure)
       if (!taken) break
@@ -14388,6 +14445,25 @@ function openPlayer (entry, at = 0) {
     if (p.primed && (p.staleMseRange || p.sb.buffered.length > 1)) clearStaleMseRangeIfSafe()
   }
   p.drainMseQueue = drainMseQueue
+
+  function evictMseVideoRange (now) {
+    if (!p.sb || p.ms?.readyState !== 'open' || p.sb.updating || p.sb.buffered.length === 0) return false
+    if (!Number.isFinite(now)) return false
+    const dur = p.duration || p.manifest?.duration || 0
+    const totalBytes = p.entry?.size || 0
+    const mediaBps = (totalBytes > 0 && dur > 0) ? (totalBytes / dur) : 0
+    const triggerSec = mediaBps >= 5_000_000 ? 6.5 : 8.5
+    const b0 = p.sb.buffered.start(0)
+    if (now - b0 <= triggerSec) return false
+    const cut = safeMseEvictCut(now, 4.0)
+    const safeCut = (typeof video !== 'undefined' && video && Number.isFinite(video.currentTime) && video.currentTime > 0)
+      ? Math.min(cut, video.currentTime - 0.5)
+      : cut
+    if (safeCut > b0 + 0.5) {
+      try { p.sb.remove(0, safeCut); return true } catch (err) { void err }
+    }
+    return false
+  }
 
   function evictMseAudioRange (now, force = false) {
     if (!p.audioSb || p.ms?.readyState !== 'open' || p.audioSb.updating || p.audioSb.buffered.length === 0) return false
@@ -14788,6 +14864,13 @@ function openPlayer (entry, at = 0) {
     } else if (m.type === 'subBitmap') {
       const now = currentMediaTime()
       pruneExpiredSubCues(p, now)
+      const clearPts = typeof m.start === 'number' ? m.start : m.pts
+      const isClear = !(m.w > 0 && m.h > 0) || (!m.bitmap && (!m.buf || m.buf.byteLength === 0))
+      if (isClear) {
+        try { m.bitmap?.close?.() } catch (err) { void err }
+        applyPgsClearCue(p, clearPts, now)
+        return
+      }
       if (effectiveHidden() || (typeof m.end === 'number' && m.end < now - 2)) {
         try { m.bitmap?.close?.() } catch (err) { void err }
         return
@@ -15075,22 +15158,41 @@ function openPlayer (entry, at = 0) {
       p.lastSubBmp = activeBmp
       const hasPixels = Boolean(activeBmp && activeBmp.w > 0 && activeBmp.h > 0)
       if (hasPixels) {
+        const dims = clampSubCanvasDims(activeBmp.cw, activeBmp.ch)
         let resized = false
-        if (subCanvas.width !== activeBmp.cw || subCanvas.height !== activeBmp.ch) {
-          subCanvas.width = activeBmp.cw
-          subCanvas.height = activeBmp.ch
+        if (subCanvas.width !== dims.w || subCanvas.height !== dims.h) {
+          subCanvas.width = dims.w
+          subCanvas.height = dims.h
           p.lastSubRect = null
           resized = true
         }
         if (!resized && p.lastSubRect) {
           subCtx.clearRect(p.lastSubRect.x, p.lastSubRect.y, p.lastSubRect.w, p.lastSubRect.h)
         }
-        if (activeBmp.bitmap) {
+        const scaled = dims.scale < 1
+        const dx = scaled ? Math.round(activeBmp.x * dims.scale) : activeBmp.x
+        const dy = scaled ? Math.round(activeBmp.y * dims.scale) : activeBmp.y
+        const dw = scaled ? Math.max(1, Math.round(activeBmp.w * dims.scale)) : activeBmp.w
+        const dh = scaled ? Math.max(1, Math.round(activeBmp.h * dims.scale)) : activeBmp.h
+        if (scaled && activeBmp.bitmap) {
+          subCtx.drawImage(activeBmp.bitmap, dx, dy, dw, dh)
+        } else if (activeBmp.bitmap) {
           subCtx.drawImage(activeBmp.bitmap, activeBmp.x, activeBmp.y)
         } else if (activeBmp.buf) {
-          subCtx.putImageData(new ImageData(new Uint8ClampedArray(activeBmp.buf), activeBmp.w, activeBmp.h), activeBmp.x, activeBmp.y)
+          const imgData = new ImageData(new Uint8ClampedArray(activeBmp.buf), activeBmp.w, activeBmp.h)
+          if (scaled && typeof document !== 'undefined' && typeof document.createElement === 'function') {
+            const tmp = document.createElement('canvas')
+            tmp.width = activeBmp.w
+            tmp.height = activeBmp.h
+            tmp.getContext('2d')?.putImageData(imgData, 0, 0)
+            subCtx.drawImage(tmp, dx, dy, dw, dh)
+            tmp.width = 0
+            tmp.height = 0
+          } else {
+            subCtx.putImageData(imgData, activeBmp.x, activeBmp.y)
+          }
         }
-        p.lastSubRect = { x: activeBmp.x, y: activeBmp.y, w: activeBmp.w, h: activeBmp.h }
+        p.lastSubRect = { x: dx, y: dy, w: dw, h: dh }
         if (subCanvas.style && subCanvas.style.visibility !== 'visible') subCanvas.style.visibility = 'visible'
       } else {
         if (p.lastSubRect && subCanvas.width > 0 && subCanvas.height > 0) {

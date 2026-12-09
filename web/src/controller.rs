@@ -1294,9 +1294,9 @@ impl PlayerController {
         let max_video = match self.video_mode {
             VideoOutputMode::Mse => {
                 if self.media_bps > 0.0 {
-                    (72_000_000.0 / self.media_bps).clamp(6.0, 16.0)
+                    (48_000_000.0 / self.media_bps).clamp(5.0, 14.0)
                 } else {
-                    16.0
+                    14.0
                 }
             }
             VideoOutputMode::WebCodecs => 5.0,
@@ -1373,7 +1373,7 @@ impl PlayerController {
         let (evict_trigger, keep_behind) = if self.media_bps >= 5_000_000.0 {
             (6.0, 3.5)
         } else {
-            (14.0, 10.0)
+            (8.0, 4.0)
         };
         let evict_to = if b0.is_finite() && now - b0 > evict_trigger {
             self.safe_mse_evict_cut(now, keep_behind, b0, b_end)
@@ -1686,9 +1686,9 @@ mod tests {
         assert!((act1.playback_rate - 0.98).abs() < 1e-6);
         assert!(!act1.exit_rebuffer);
 
-        // Stalled MSE with 0.5s drift at now = 18.0s (b0 = 0.0s, active_kf = 16.0s) -> evicts to 8.0s and snaps to 18.0s.
+        // Stalled MSE with 0.5s drift at now = 18.0s (b0 = 0.0s, active_kf = 16.0s) -> evicts to 14.0s and snaps to 18.0s.
         let act2 = ctrl.evaluate_mse_tick(18.0, 17.4, 0.0, 28.0, 2, true, true, 180.0, false, 10.0, 4.0, false);
-        assert!((act2.evict_to - 8.0).abs() < 1e-6);
+        assert!((act2.evict_to - 14.0).abs() < 1e-6);
         assert!((act2.snap_to - 18.0).abs() < 1e-6);
         assert!((act2.max_evict_cap - 15.95).abs() < 1e-6);
 
@@ -2155,32 +2155,51 @@ mod tests {
         ctrl.apply_clock(0.0, 1000.0, true, 0.0, 0.0);
         ctrl.on_audio_chunk(48_000, 48_000 * 8);
 
-        // 36 Mbps (4.5 MB/s) -> 72 MB / 4.5 MB/s = 16.0 s cap.
-        ctrl.set_media_bps(4_500_000.0);
+        // 24 Mbps (3.0 MB/s) -> 48 MB / 3.0 MB/s = 16.0 -> clamped to 14.0 s cap.
+        ctrl.set_media_bps(3_000_000.0);
         ctrl.on_mse_segment(0.0, 10.0, 0);
-        assert!(!ctrl.buffered_ahead(1000.0, 0.0, 0), "10s < 16s at 36 Mbps");
-        ctrl.on_mse_segment(10.0, 16.5, 10_000);
-        assert!(ctrl.buffered_ahead(1000.0, 0.0, 0), "16.5s >= 16s at 36 Mbps");
+        assert!(!ctrl.buffered_ahead(1000.0, 0.0, 0), "10s < 14s at 24 Mbps");
+        ctrl.on_mse_segment(10.0, 14.5, 10_000);
+        assert!(ctrl.buffered_ahead(1000.0, 0.0, 0), "14.5s >= 14s at 24 Mbps");
 
-        // 80 Mbps 4K (10 MB/s) -> 72 MB / 10 MB/s = 7.2 s cap.
+        // 36 Mbps (4.5 MB/s) -> 48 MB / 4.5 MB/s = 10.67 s cap.
+        ctrl.reset(0.0, 1000.0, true, true, VideoOutputMode::Mse);
+        ctrl.apply_clock(0.0, 1000.0, true, 0.0, 0.0);
+        ctrl.set_media_bps(4_500_000.0);
+        ctrl.on_audio_chunk(48_000, 48_000 * 8);
+        ctrl.on_mse_segment(0.0, 10.0, 0);
+        assert!(!ctrl.buffered_ahead(1000.0, 0.0, 0), "10s < 10.67s at 36 Mbps");
+        ctrl.on_mse_segment(10.0, 11.0, 10_000);
+        assert!(ctrl.buffered_ahead(1000.0, 0.0, 0), "11.0s >= 10.67s at 36 Mbps");
+
+        // 80 Mbps 4K (10 MB/s) -> 48 MB / 10 MB/s = 4.8 -> clamped to 5.0 s floor.
         ctrl.reset(0.0, 1000.0, true, true, VideoOutputMode::Mse);
         ctrl.apply_clock(0.0, 1000.0, true, 0.0, 0.0);
         ctrl.set_media_bps(10_000_000.0);
         ctrl.on_audio_chunk(48_000, 48_000 * 8);
-        ctrl.on_mse_segment(0.0, 7.0, 0);
-        assert!(!ctrl.buffered_ahead(1000.0, 0.0, 0), "7.0s < 7.2s at 80 Mbps");
-        ctrl.on_mse_segment(7.0, 7.5, 4_000);
-        assert!(ctrl.buffered_ahead(1000.0, 0.0, 0), "7.5s >= 7.2s at 80 Mbps");
+        ctrl.on_mse_segment(0.0, 4.8, 0);
+        assert!(!ctrl.buffered_ahead(1000.0, 0.0, 0), "4.8s < 5.0s floor at 80 Mbps");
+        ctrl.on_mse_segment(4.8, 5.2, 4_000);
+        assert!(ctrl.buffered_ahead(1000.0, 0.0, 0), "5.2s >= 5.0s floor at 80 Mbps");
 
-        // 160 Mbps (20 MB/s) -> clamped to minimum 6.0 s.
+        // 160 Mbps (20 MB/s) -> clamped to minimum 5.0 s.
         ctrl.reset(0.0, 1000.0, true, true, VideoOutputMode::Mse);
         ctrl.apply_clock(0.0, 1000.0, true, 0.0, 0.0);
         ctrl.set_media_bps(20_000_000.0);
         ctrl.on_audio_chunk(48_000, 48_000 * 8);
-        ctrl.on_mse_segment(0.0, 5.8, 0);
-        assert!(!ctrl.buffered_ahead(1000.0, 0.0, 0), "5.8s < 6.0s floor");
-        ctrl.on_mse_segment(5.8, 6.2, 4_000);
-        assert!(ctrl.buffered_ahead(1000.0, 0.0, 0), "6.2s >= 6.0s floor");
+        ctrl.on_mse_segment(0.0, 4.8, 0);
+        assert!(!ctrl.buffered_ahead(1000.0, 0.0, 0), "4.8s < 5.0s floor");
+        ctrl.on_mse_segment(4.8, 5.2, 4_000);
+        assert!(ctrl.buffered_ahead(1000.0, 0.0, 0), "5.2s >= 5.0s floor");
+
+        // Mid-bitrate (< 5 MB/s) tightens backbuffer eviction to trigger > 8.0s and trim to now - 4.0s.
+        ctrl.reset(0.0, 1000.0, true, true, VideoOutputMode::Mse);
+        ctrl.set_media_bps(3_500_000.0);
+        for kf in [0.0, 2.0, 4.0, 6.0, 8.0, 10.0] {
+            ctrl.on_mse_segment(kf, kf + 2.0, (kf * 1000.0) as u32);
+        }
+        let act_mid = ctrl.evaluate_mse_tick(9.5, 9.5, 0.0, 14.0, 4, false, true, 180.0, false, 4.5, 4.0, false);
+        assert!((act_mid.evict_to - 5.5).abs() < 1e-6, "expected evict_to=5.5 (9.5 - 4.0), got {}", act_mid.evict_to);
 
         // High-bitrate (>= 5 MB/s) tightens backbuffer eviction to trigger > 6.0s and trim to now - 3.5s.
         ctrl.reset(0.0, 1000.0, true, true, VideoOutputMode::Mse);

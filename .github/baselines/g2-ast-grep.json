@@ -10,7 +10,7 @@
     "no-discarded-io-result",
     "swift-no-discarded-try-optional"
   ],
-  "total": 1378,
+  "total": 1377,
   "files": {
     "android/app/src/main/kotlin/com/peartube/app/AppModel.kt": {
       "kt-discarded-runcatching": 49
@@ -25,7 +25,7 @@
       "kt-discarded-runcatching": 9
     },
     "android/app/src/main/kotlin/com/peartube/app/LocalStreamProxy.kt": {
-      "kt-discarded-runcatching": 6
+      "kt-discarded-runcatching": 9
     },
     "android/app/src/main/kotlin/com/peartube/app/LoopbackApi.kt": {
       "kt-discarded-runcatching": 1
@@ -55,7 +55,7 @@
       "kt-discarded-runcatching": 5
     },
     "android/app/src/main/kotlin/com/peartube/app/Worker.kt": {
-      "kt-discarded-runcatching": 3
+      "kt-discarded-runcatching": 1
     },
     "android/app/src/main/kotlin/com/peartube/app/player/PlayerViews.kt": {
       "kt-discarded-runcatching": 4
@@ -76,7 +76,7 @@
       "kt-discarded-runcatching": 7
     },
     "android/tv/src/main/kotlin/com/peartube/receiver/ReceiverActivity.kt": {
-      "kt-discarded-runcatching": 24
+      "kt-discarded-runcatching": 25
     },
     "android/tv/src/main/kotlin/com/peartube/receiver/ReceiverApp.kt": {
       "kt-discarded-runcatching": 2
@@ -106,7 +106,7 @@
       "kt-discarded-runcatching": 12
     },
     "android/tv/src/main/kotlin/com/peartube/receiver/TvModel.kt": {
-      "kt-discarded-runcatching": 34
+      "kt-discarded-runcatching": 36
     },
     "android/tv/src/main/kotlin/com/peartube/receiver/TvMusicPlayer.kt": {
       "kt-discarded-runcatching": 1
@@ -168,7 +168,7 @@
       "no-discarded-io-result": 1
     },
     "ios/App/AppModel.swift": {
-      "swift-no-discarded-try-optional": 68
+      "swift-no-discarded-try-optional": 67
     },
     "ios/App/CatalogShelves.swift": {
       "swift-no-discarded-try-optional": 20
@@ -475,7 +475,6 @@
       "js-no-swallow-catch-arrow": 2
     },
     "src/providers/soulseek.js": {
-      "js-no-empty-catch": 3,
       "js-no-swallow-catch-arrow": 4
     },
     "src/providers/soundcloud.js": {
@@ -533,7 +532,7 @@
       "no-discarded-io-result": 3
     },
     "worklet/helpers.js": {
-      "js-no-swallow-catch-arrow": 2
+      "js-no-swallow-catch-arrow": 1
     },
     "worklet/hrpc-server.js": {
       "js-no-void-err-catch": 3

@@ -87,8 +87,8 @@ let tailProbeStart = 0
 const DEFER_TAIL_MAX_SPAN = 16 * 1024 * 1024
 const CONTINUOUS_BACKPRESSURE_BYTES = 20 * 1024 * 1024
 const CONTINUOUS_PRECONFIG_CAP_BYTES = 4 * 1024 * 1024
-const PARALLEL_AHEAD_CONCURRENCY = 4
-const PARALLEL_LOOKAHEAD_BLOCKS = 12
+const PARALLEL_AHEAD_CONCURRENCY = 5
+const PARALLEL_LOOKAHEAD_BLOCKS = 14
 const CUE_SEARCH_SLICE = 64 * 1024
 const CUE_SEARCH_MAX_HOPS = 5
 const HUGE_CUES_BINARY_SEARCH_MIN = 512 * 1024
@@ -1041,6 +1041,10 @@ function nextUncachedOffset (fromOff) {
     const blk = Math.floor(off / STREAM_BLOCK)
     const blkStart = blk * STREAM_BLOCK
     const blkEnd = Math.min(streamLen, blkStart + STREAM_BLOCK)
+    if (seekPartialComplete && blk >= seekPartialBlock && blk <= seekPartialEndBlock) {
+      off = blkEnd
+      continue
+    }
     if (isBlockCompleteInRust(blk)) {
       off = blkEnd
       continue

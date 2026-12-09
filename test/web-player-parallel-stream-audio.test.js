@@ -179,8 +179,8 @@ test('pumpWorkerPrefetch launches 4 parallel 2 MiB ahead fetches alongside conti
   assert.equal(openEnded.length, 1, 'starts 1 continuous head stream for block 0')
   assert.equal(
     aheadRanges.length,
-    4,
-    `launches 4 parallel 2 MiB ahead fetches alongside head stream (got ${aheadRanges.length}: ${JSON.stringify(aheadRanges.map((r) => r.range))})`
+    5,
+    `launches 5 parallel 2 MiB ahead fetches alongside head stream (got ${aheadRanges.length}: ${JSON.stringify(aheadRanges.map((r) => r.range))})`
   )
   assert.deepEqual(
     aheadRanges.map((r) => r.range),
@@ -188,9 +188,10 @@ test('pumpWorkerPrefetch launches 4 parallel 2 MiB ahead fetches alongside conti
       `bytes=${1 * STREAM_BLOCK}-${2 * STREAM_BLOCK - 1}`,
       `bytes=${2 * STREAM_BLOCK}-${3 * STREAM_BLOCK - 1}`,
       `bytes=${3 * STREAM_BLOCK}-${4 * STREAM_BLOCK - 1}`,
-      `bytes=${4 * STREAM_BLOCK}-${5 * STREAM_BLOCK - 1}`
+      `bytes=${4 * STREAM_BLOCK}-${5 * STREAM_BLOCK - 1}`,
+      `bytes=${5 * STREAM_BLOCK}-${6 * STREAM_BLOCK - 1}`
     ],
-    'ahead workers fetch blocks 1..4 without duplicating active continuousStream block 0'
+    'ahead workers fetch blocks 1..5 without duplicating active continuousStream block 0'
   )
   // Because block 1 is already in-flight via ahead worker, once continuousStream finishes block 0 it must cancel cleanly without downloading block 1 again!
   assert.equal(
@@ -204,12 +205,21 @@ test('pumpWorkerPrefetch launches 4 parallel 2 MiB ahead fetches alongside conti
     'continuousStream handed off cleanly to parallel workers with zero duplicate bytes'
   )
 
-  // Completing block 1 slides the parallel window forward to block 5.
+  // Completing block 1 slides the parallel window forward to block 6.
   aheadRanges[0].complete()
   await tick(25)
   assert.ok(
-    fetchLogs.some((f) => f.range === `bytes=${5 * STREAM_BLOCK}-${6 * STREAM_BLOCK - 1}`),
-    'completing block 1 immediately slides parallel ahead window to block 5'
+    fetchLogs.some((f) => f.range === `bytes=${6 * STREAM_BLOCK}-${7 * STREAM_BLOCK - 1}`),
+    'completing block 1 immediately slides parallel ahead window to block 6'
+  )
+
+  // Mid-block seekPartialComplete blocks must be skipped by nextUncachedOffset so seek block is never re-downloaded.
+  env.evalInWorker('seekPartialBlock = 20; seekPartialEndBlock = 20; seekPartialComplete = true;')
+  const nextOff = env.evalInWorker(`nextUncachedOffset(${20 * STREAM_BLOCK})`)
+  assert.equal(
+    nextOff,
+    21 * STREAM_BLOCK,
+    'nextUncachedOffset skips seekPartialComplete mid-block so seek block is never re-fetched'
   )
 
   env.selfObj.onmessage({ data: { cmd: 'close' } })
@@ -301,5 +311,28 @@ test('armAudioUnderrunGuard uses cancelAndHoldAtTime, aligns recovery ramp to st
     UI_SRC,
     /isMicroGap\s*=\s*true[\s\S]{0,200}applyEdgeFade/,
     'scheduleAudioChunk applies cosine edge fade-in on near-miss micro-gaps'
+  )
+})
+
+test('A/V sync supervisor prevents runaway audio drift, disjoint MSE range eviction cleans all stale seek buffers, and rebuffer exit resets audioGenGain', () => {
+  assert.match(
+    UI_SRC,
+    /function enforceMseAvSync\s*\(/,
+    'src/ui.js defines enforceMseAvSync A/V drift supervisor'
+  )
+  assert.match(
+    UI_SRC,
+    /function resyncAudioToVideo\s*\(/,
+    'src/ui.js defines resyncAudioToVideo for zero-drift audio recovery from audioRing'
+  )
+  assert.match(
+    UI_SRC,
+    /function removeDisjointMseRange\s*\(/,
+    'src/ui.js defines removeDisjointMseRange to clear all accumulated stale seek ranges'
+  )
+  assert.match(
+    UI_SRC,
+    /function applyRebufferExit[\s\S]{0,1200}gg\.gain\.setValueAtTime\(1,\s*nowC\)/,
+    'applyRebufferExit resets audioGenGain to 1.0 so audio never stays muted after rebuffer'
   )
 })

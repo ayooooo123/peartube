@@ -432,7 +432,8 @@ export function createExternalStreaming({
         headers,
         body: { id: mediaId, title, source: { url: upstreamUrl }, private: Boolean(req.private) },
         timeoutMs: 15_000,
-        allowPrivate: allowPrivateUrls
+        allowPrivate: allowPrivateUrls,
+        allowLan: true
       })
       if (res.status < 200 || res.status >= 300) {
         throw Object.assign(

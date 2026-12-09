@@ -92,18 +92,11 @@ import com.peartube.app.plural
 import com.peartube.app.tileStateLabel
 import com.peartube.app.toTrackItem
 import com.peartube.app.toTrackItems
+import com.peartube.app.ListenTab
 import com.peartube.app.trackName
 import com.peartube.app.trackNo
 import com.peartube.shared.formatBytes
 import kotlinx.coroutines.launch
-
-private enum class ListenTab(val label: String) {
-    ForYou("For You"),
-    Liked("Liked"),
-    Albums("Albums"),
-    Artists("Artists"),
-    Tracks("Tracks"),
-}
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -256,11 +249,11 @@ fun ListenScreen(
     topPadding: Dp = 0.dp,
     bottomPadding: Dp = 24.dp,
 ) {
-    var tab by rememberSaveable { mutableStateOf(ListenTab.ForYou) }
-    var savedOnly by rememberSaveable { mutableStateOf(false) }
-    var trackFilter by rememberSaveable { mutableStateOf("") }
-    var trackSort by rememberSaveable { mutableStateOf(TrackSort.LibraryOrder) }
-    var sortAsc by rememberSaveable { mutableStateOf(true) }
+    val tab by model.listenTab.collectAsState()
+    val savedOnly by model.listenSavedOnly.collectAsState()
+    val trackFilter by model.listenTrackFilter.collectAsState()
+    val trackSort by model.listenTrackSort.collectAsState()
+    val sortAsc by model.listenSortAsc.collectAsState()
     var sortMenu by remember { mutableStateOf(false) }
 
     val musicState by model.musicState.collectAsState()
@@ -345,7 +338,7 @@ fun ListenScreen(
         ListenScopeStrip(
             selected = tab,
             likedCount = likedSongs.size,
-            onSelect = { tab = it },
+            onSelect = { model.listenTab.value = it },
             modifier = Modifier.padding(bottom = 10.dp),
         )
 
@@ -424,7 +417,7 @@ fun ListenScreen(
                                 SectionHeader(
                                     title = "Followed Artists",
                                     actionLabel = "All artists →",
-                                    onAction = { tab = ListenTab.Artists },
+                                    onAction = { model.listenTab.value = ListenTab.Artists },
                                 )
                                 LazyRow(
                                     contentPadding = PaddingValues(horizontal = edgePad),
@@ -539,7 +532,7 @@ fun ListenScreen(
                                 title = "Artists",
                                 artists = unifiedArtists,
                                 actionLabel = "See all",
-                                onAction = { tab = ListenTab.Artists },
+                                onAction = { model.listenTab.value = ListenTab.Artists },
                             )
                         }
                     }
@@ -550,7 +543,7 @@ fun ListenScreen(
                                 SectionHeader(
                                     title = if (catalog.albums.isNotEmpty()) "Albums" else "Albums to Explore",
                                     actionLabel = "See all",
-                                    onAction = { tab = ListenTab.Albums },
+                                    onAction = { model.listenTab.value = ListenTab.Albums },
                                 )
                                 LazyRow(
                                     contentPadding = PaddingValues(horizontal = edgePad),
@@ -608,7 +601,7 @@ fun ListenScreen(
                     topPadding = 2.dp,
                     bottomPadding = bottomPadding,
                     showHeader = true,
-                    onExploreMusic = { tab = ListenTab.ForYou },
+                    onExploreMusic = { model.listenTab.value = ListenTab.ForYou },
                 )
             }
 
@@ -623,7 +616,7 @@ fun ListenScreen(
                     ) {
                         FilterChip(
                             selected = savedOnly,
-                            onClick = { savedOnly = !savedOnly },
+                            onClick = { model.listenSavedOnly.value = !savedOnly },
                             label = { Text("Saved on device", fontSize = 12.sp) },
                             colors = FilterChipDefaults.filterChipColors(
                                 selectedContainerColor = Brand.copy(alpha = 0.22f),
@@ -804,7 +797,7 @@ fun ListenScreen(
                             Icon(SearchIcon, null, tint = Dim, modifier = Modifier.size(16.dp))
                             BasicTextField(
                                 value = trackFilter,
-                                onValueChange = { trackFilter = it },
+                                onValueChange = { model.listenTrackFilter.value = it },
                                 singleLine = true,
                                 textStyle = TextStyle(color = Ink, fontSize = 13.5.sp),
                                 cursorBrush = SolidColor(Pearl),
@@ -825,7 +818,7 @@ fun ListenScreen(
                                         .clip(CircleShape)
                                         .background(GlassHighlight)
                                         .semantics { contentDescription = "Clear filter" }
-                                        .clickable { trackFilter = "" },
+                                        .clickable { model.listenTrackFilter.value = "" },
                                     contentAlignment = Alignment.Center,
                                 ) {
                                     Icon(CloseIcon, null, tint = Dim, modifier = Modifier.size(13.dp))
@@ -868,10 +861,10 @@ fun ListenScreen(
                                         onClick = {
                                             sortMenu = false
                                             if (trackSort == option) {
-                                                sortAsc = !sortAsc
+                                                model.listenSortAsc.value = !sortAsc
                                             } else {
-                                                trackSort = option
-                                                sortAsc = option != TrackSort.Size && option != TrackSort.Quality
+                                                model.listenTrackSort.value = option
+                                                model.listenSortAsc.value = option != TrackSort.Size && option != TrackSort.Quality
                                             }
                                         },
                                     )

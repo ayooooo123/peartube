@@ -41,7 +41,7 @@ export const page = `<!doctype html>
     --brand:#9b7bff; --brand-hover:#b096ff; --brand-soft:rgba(155,123,255,.16); --ring:#c2adff; --on-brand:#0b0c10;
     --ok:#45d08a; --warn:#e8b45c; --bad:#ff7d7d; --focus:var(--ring);
     --divider:rgba(244,245,247,.10); --field-edge:#666c80; --art-edge:rgba(140,145,160,.18); --float-edge:rgba(255,255,255,.12); --over-video-edge:rgba(255,255,255,.20);
-    --on-media:#f7f8fb; --on-media-dim:rgba(247,248,251,.74); --on-media-line:rgba(255,255,255,.3);
+    --on-media:#f7f8fb; --on-media-dim:rgba(247,248,251,.74); --on-media-line:rgba(255,255,255,.3); --on-media-accent:#c2adff;
     --wash: color-mix(in srgb, var(--text) 5%, transparent);
     --wash-hover: color-mix(in srgb, var(--text) 10%, transparent);
     --s1:4px; --s2:8px; --s3:12px; --s4:16px; --s5:24px; --s6:32px; --s7:48px;
@@ -1129,7 +1129,7 @@ export const page = `<!doctype html>
     .similar-grid { grid-template-columns: repeat(auto-fill, minmax(120px, 1fr)); gap: 16px 12px; }
   }
   .home-hero.music::before { display: none; }
-  .home-hero::after, .watch-hero::after, .tonight-card::after { content: ''; position: absolute; z-index: -1; inset: 0; pointer-events: none; background: var(--hero-lip), linear-gradient(90deg, color-mix(in srgb, var(--bg) 82%, transparent), transparent 68%), linear-gradient(180deg, rgba(6,7,10,0) 0%, rgba(6,7,10,.02) 12%, rgba(6,7,10,.12) 28%, rgba(6,7,10,.38) 54%, rgba(6,7,10,.74) 80%, var(--hero-end) 100%); }
+  .home-hero::after, .watch-hero::after, .tonight-card::after { content: ''; position: absolute; z-index: -1; inset: 0; pointer-events: none; background: var(--hero-lip), linear-gradient(90deg, rgba(6,7,10,.92) 0%, rgba(6,7,10,.84) 36%, rgba(6,7,10,.46) 62%, transparent 86%), linear-gradient(180deg, rgba(6,7,10,0) 0%, rgba(6,7,10,.02) 12%, rgba(6,7,10,.12) 28%, rgba(6,7,10,.58) 58%, rgba(6,7,10,.86) 82%, var(--hero-end) 100%); }
   .hero-backdrop { position: absolute; z-index: -2; inset: 0; width: 100%; height: 100%; object-fit: cover; pointer-events: none; }
   .hero-logo { max-width: min(320px, 72%); max-height: 76px; width: auto; height: auto; object-fit: contain; object-position: left bottom; filter: drop-shadow(0 2px 10px rgba(0,0,0,.85)); display: block; }
   .hero-logo.dark-ink { filter: brightness(0) invert(1) drop-shadow(0 2px 14px rgba(0,0,0,.72)); }
@@ -1138,10 +1138,12 @@ export const page = `<!doctype html>
   .home-hero .hero-title.long, .watch-hero .hero-title.long { font-size: clamp(22px, 2.8vw, 36px); max-width: 24ch; }
   .tonight-card h3 { margin: 0; font-size: clamp(22px, 2.4vw, 30px); font-weight: 800; line-height: 1.02; letter-spacing: -.025em; text-transform: uppercase; max-width: 18ch; }
   .home-hero .hero-facts, .watch-hero .hero-facts, .tonight-card .hero-facts { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; color: rgb(255 255 255 / .9); font-size: 14.5px; font-weight: 600; }
+  .home-hero .meta, .watch-hero .meta, .tonight-card .meta { color: var(--on-media-dim); }
   .hero-saved-dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; background: var(--ok); flex: none; }
   .hero-saved-dot.away { background: transparent; box-shadow: inset 0 0 0 2px rgb(255 255 255 / .65); }
   .home-hero .hero-prog, .watch-hero .hero-prog, .tonight-card .hero-prog { display: block; width: min(380px, 80%); height: 4px; border-radius: 99px; background: rgb(255 255 255 / .28); overflow: hidden; }
-  .home-hero .hero-prog > i, .watch-hero .hero-prog > i, .tonight-card .hero-prog > i { display: block; height: 100%; background: var(--brand-hover); }
+  .home-hero .hero-prog > i, .watch-hero .hero-prog > i, .tonight-card .hero-prog > i { display: block; height: 100%; background: var(--on-media-accent); }
+  .home-hero :focus-visible, .watch-hero :focus-visible, .tonight-card :focus-visible { outline-color: var(--on-media-accent); }
   .home-hero .hero-acts, .watch-hero .hero-acts, .tonight-card .hero-acts { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 6px; }
   .home-hero .btn, .watch-hero .btn, .tonight-card .btn { min-height: 44px; padding: 0 20px; border-radius: 12px; background: rgb(255 255 255 / .16); border-color: var(--over-video-edge); color: #fff; backdrop-filter: blur(6px); font-weight: 650; }
   .home-hero .btn:hover:not(:disabled), .watch-hero .btn:hover:not(:disabled), .tonight-card .btn:hover:not(:disabled) { background: rgb(255 255 255 / .26); }
@@ -1286,6 +1288,7 @@ export const page = `<!doctype html>
   @media (max-width: 900px) { .home-pair, .tonight-grid, .onnow-grid { grid-template-columns: 1fr; } .az-list { columns: 1; } }
   @media (max-width: 700px) {
     .home-hero, .watch-hero { padding: 20px; min-height: 200px; border-radius: 18px; }
+    .home-hero::after, .watch-hero::after, .tonight-card::after { background: var(--hero-lip), linear-gradient(90deg, rgba(6,7,10,.82) 0%, rgba(6,7,10,.64) 60%, rgba(6,7,10,.44) 100%), linear-gradient(180deg, rgba(6,7,10,.56) 0%, rgba(6,7,10,.64) 38%, rgba(6,7,10,.78) 68%, rgba(6,7,10,.90) 86%, var(--hero-end) 100%); }
     .home-collage { grid-template-columns: repeat(2, 58px); gap: 6px; right: 12px; top: 12px; }
     .home-collage .sleeve, .home-collage img { width: 58px; height: 58px; }
     .tracks-thead { display: none; }
@@ -4925,7 +4928,7 @@ function renderFind (force) {
   if (!words) {
     if (!force && findSignature === 'idle') return
     findSignature = 'idle'
-    box.replaceChildren(h('p', { class: 'find-idle' }, 'Type a title or artist to search your library and sources (Soulseek, YouTube, SoundCloud, Rumble), or paste a link.'))
+    box.replaceChildren(h('p', { class: 'find-idle' }, 'Type a title, artist, or link to search library and sources.'))
     return
   }
   const tiles = libraryTiles()
@@ -5181,14 +5184,14 @@ function renderSourceChips () {
   const usable = here.filter(n => ['on', 'off'].includes(sourceState(n).state))
   const slskNeedsSetup = sourceState('soulseek')?.state === 'setup'
   $('srcHint').textContent = on.length > 1
-    ? (on.length === 2 && on[0] === 'soulseek' && on[1] === 'youtube' ? 'Finds lossless albums on Soulseek and videos on YouTube.' : 'Searches ' + on.map(sourceLabel).join(', ') + (slskNeedsSetup ? '. Click Soulseek · Set up for lossless albums.' : '.'))
+    ? (on.length === 2 && on[0] === 'soulseek' && on[1] === 'youtube' ? 'Finds lossless albums on Soulseek and videos on YouTube.' : 'Searches ' + on.map(sourceLabel).join(', ') + (slskNeedsSetup ? '. Set up Soulseek for lossless albums.' : '.'))
     : on[0] === 'soulseek' ? 'Finds lossless albums on Soulseek peers and mirrors them here.'
-      : on[0] === 'youtube' ? 'Finds YouTube videos to watch or save here.' + (slskNeedsSetup ? ' Click Soulseek · Set up for lossless albums.' : '')
+      : on[0] === 'youtube' ? (slskNeedsSetup ? 'Watch or save YouTube videos. Set up Soulseek for lossless albums.' : 'Finds YouTube videos to watch or save here.')
         : on[0] === 'soundcloud' ? 'Finds tracks on SoundCloud to play or save here.'
           : on[0] === 'rumble' ? 'Finds videos on Rumble to watch or save here.'
             : relaysOn() ? 'Finds titles that other relays hold.'
               : usable.length ? 'Pick a source to search.'
-                : here.some(n => sourceState(n).state === 'setup') ? 'Click Soulseek · Set up to connect your Soulseek account in Settings.' : 'No search source works on this device.'
+                : here.some(n => sourceState(n).state === 'setup') ? 'Set up Soulseek in Settings to search lossless albums.' : 'No search source works on this device.'
   const notes = here.map(n => sourceState(n).note).filter(Boolean)
   $('srcNote').hidden = !notes.length
   $('srcNote').replaceChildren(...notes.map(t => h('div', null, t)))
@@ -8399,12 +8402,13 @@ function computeDetailSignature () {
   const itemsSig = t.items.map(i => {
     const e = i.e
     const w = watchStore[watchId(e)]
-    return [e.key, e.id || '', e.title || '', e.size || 0, e.cachedBytes || 0, e.local ? 1 : 0, e.locked ? 1 : 0, e.private ? 1 : 0, e.source || '', i.season || 0, i.episode || 0, w ? Math.round(w.at || 0) : 0, w ? Math.round(w.dur || 0) : 0]
+    const altsSig = (i.alts || []).map(a => [a.key, a.id || '', a.local ? 1 : 0, a.cachedBytes || 0])
+    return [e.key, e.id || '', e.title || '', e.size || 0, e.cachedBytes || 0, e.local ? 1 : 0, e.locked ? 1 : 0, e.private ? 1 : 0, e.source || '', i.season || 0, i.episode || 0, i.copies || 1, altsSig, w ? Math.round(w.at || 0) : 0, w ? Math.round(w.dur || 0) : 0]
   })
   const moreAlbums = t.kind === 'album' && t.artist
     ? libraryTiles().filter(x => x.kind === 'album' && x.key !== t.key && fold(x.artist || '') === fold(t.artist)).map(x => x.key).sort()
     : []
-  base.push(t.key, t.kind, t.title || '', t.album || '', t.artist || '', t.imdb || '', t.year || '', t.saved || 0, t.partial ? 1 : 0, t.releases || 0, detailSeason == null ? '' : detailSeason, blurSpoilers ? 1 : 0, itemsSig, moreAlbums)
+  base.push(t.key, t.kind, t.title || '', t.album || '', t.artist || '', t.imdb || '', t.year || '', t.saved || 0, t.partial ? 1 : 0, t.releases || 0, (t.keys || []).slice().sort(), detailSeason == null ? '' : detailSeason, blurSpoilers ? 1 : 0, itemsSig, moreAlbums)
   return JSON.stringify(base)
 }
 function renderDetail (force = false) {
@@ -9099,11 +9103,12 @@ function renderChannels () {
   if (canEdit) {
     const writers = (ident && ident.writers) || []
     const ownerCount = writers.filter(w => !w.role || w.role === 'owner').length
+    const hasAccountAdmin = Boolean(ident && ident.role === 'owner') || Boolean(S.vault && S.vault.configured && !S.vault.locked)
     $('devices').replaceChildren(...(writers.length ? writers.map(w => {
       const customAlias = w.alias && w.alias.toLowerCase() !== 'primary' ? w.alias : ''
       const label = (customAlias || short(w.key)) + (w.self ? ' (this relay)' : '')
       const isOwner = !w.role || w.role === 'owner'
-      const canRemove = !w.self && (!isOwner || ownerCount > 1)
+      const canRemove = !w.self && (!isOwner || ownerCount > 1 || hasAccountAdmin)
       return h('div', { class: 'item' },
         h('div', { class: 'info' },
           h('div', { class: 'name' }, label),
@@ -12102,8 +12107,9 @@ function setMiniPlayer (mini) {
 function createAudioContext (AudioCtx, rate) {
   if (!AudioCtx) return null
   if (rate > 0) {
-    try { return new AudioCtx({ sampleRate: rate }) } catch {}
+    try { return new AudioCtx({ sampleRate: rate, latencyHint: 'playback' }) } catch {}
   }
+  try { return new AudioCtx({ latencyHint: 'playback' }) } catch {}
   try { return new AudioCtx() } catch { return null }
 }
 
@@ -12233,6 +12239,14 @@ function createDecodedAudioBuffer (ctx, f32, samples, rate, resampler) {
 }
 
 function setGainSmooth (p, target) {
+  if (p?.useMseAudio) {
+    const v = $('pVideo')
+    if (v) {
+      v.muted = target <= 0
+      if (target > 0) v.volume = Math.max(0, Math.min(1, target))
+    }
+    return
+  }
   const g = p?.gainNode?.gain
   if (!g) return
   const now = p.audioCtx?.currentTime || 0
@@ -12255,35 +12269,78 @@ function ensureAudioGenGain (p) {
   gg.connect(p.gainNode)
   p.audioGenGain = gg
   p.audioGuardStart = 0
+  p.audioGuardEnd = 0
+  p.audioRecoverEnd = 0
   return gg
 }
 
 // Schedule a proactive 10 ms fade-out ending 2 ms before the tail of the audio queue so
 // any sudden network stall ducks cleanly on the OS audio thread instead of clicking at a
-// non-zero sample. Normal back-to-back chunks cancel and extend the guard transparently.
-function armAudioUnderrunGuard (p, nowCtx, endCtx) {
+// non-zero sample. Normal back-to-back chunks cancel and extend the guard transparently
+// while preserving any in-progress recovery/fade-in ramp.
+function armAudioUnderrunGuard (p, nowCtx, endCtx, startCtx) {
   const gg = ensureAudioGenGain(p)
   if (!gg || gg === p.gainNode || !gg.gain || typeof gg.gain.linearRampToValueAtTime !== 'function') return
   const g = gg.gain
   const guardDur = 0.01
-  const guardEnd = Math.max(nowCtx + 0.004, endCtx - 0.002)
-  const guardStart = Math.max(nowCtx + 0.002, guardEnd - guardDur)
+  const recoverAt = Math.max(nowCtx, (typeof startCtx === 'number' && Number.isFinite(startCtx)) ? startCtx : nowCtx)
+  const guardEnd = Math.max(recoverAt + 0.004, endCtx - 0.002)
+  const guardStart = Math.max(recoverAt + 0.002, guardEnd - guardDur)
   try {
-    const wasDucking = Boolean(p.audioGuardStart > 0 && nowCtx >= p.audioGuardStart - 0.002)
-    g.cancelScheduledValues?.(nowCtx)
-    if (wasDucking) {
-      const cur = Number.isFinite(g.value) ? Math.max(0.0001, Math.min(1, g.value)) : 0.0001
-      g.setValueAtTime(cur, nowCtx)
-      g.linearRampToValueAtTime(1, nowCtx + 0.008)
+    const prevStart = p.audioGuardStart || 0
+    const prevEnd = p.audioGuardEnd || (prevStart > 0 ? prevStart + guardDur : 0)
+    const finishedDuck = Boolean(prevStart > 0 && nowCtx >= prevEnd)
+    const midDuck = Boolean(!finishedDuck && prevStart > 0 && nowCtx >= prevStart - 0.01)
+    const activeRecover = Boolean(!finishedDuck && !midDuck && (p.audioRecoverEnd || 0) > nowCtx + 0.0005)
+    const hasHold = typeof g.cancelAndHoldAtTime === 'function'
+    let minGuardStart = nowCtx + 0.012
+    if (activeRecover) {
+      const cancelAt = p.audioRecoverEnd
+      if (hasHold) g.cancelAndHoldAtTime(cancelAt)
+      else g.cancelScheduledValues?.(cancelAt)
+      minGuardStart = Math.max(cancelAt + 0.002, nowCtx + 0.012)
+    } else if (hasHold && !finishedDuck && !midDuck && prevStart > nowCtx + 0.012) {
+      // Steady-state playback: move the future underrun-duck anchor without touching the
+      // active CoreAudio render quantum at nowCtx (eliminates per-chunk AudioParam jitter).
+      p.audioRecoverEnd = 0
+      const cancelAt = Math.max(nowCtx + 0.006, prevStart - 0.004)
+      if (typeof g.cancelScheduledValues === 'function') g.cancelScheduledValues(cancelAt)
+      else if (hasHold) g.cancelAndHoldAtTime(cancelAt)
     } else {
-      g.setValueAtTime(1, nowCtx)
+      if (hasHold) g.cancelAndHoldAtTime(nowCtx)
+      else g.cancelScheduledValues?.(nowCtx)
+      if (finishedDuck) {
+        g.setValueAtTime(0.0001, nowCtx)
+        if (recoverAt > nowCtx + 0.0005) g.setValueAtTime(0.0001, recoverAt)
+        g.linearRampToValueAtTime(1, recoverAt + 0.008)
+        p.audioRecoverEnd = recoverAt + 0.008
+        minGuardStart = recoverAt + 0.01
+      } else if (midDuck) {
+        if (!hasHold) {
+          const liveVal = Number.isFinite(g.value) ? g.value : 1
+          const cur = nowCtx <= prevStart
+            ? 1
+            : (liveVal > 0.001 && liveVal < 0.999)
+              ? liveVal
+              : Math.max(0.0001, Math.min(1, 1 - 0.9999 * ((nowCtx - prevStart) / Math.max(0.001, prevEnd - prevStart))))
+          g.setValueAtTime(cur, nowCtx)
+        }
+        g.linearRampToValueAtTime(1, nowCtx + 0.008)
+        p.audioRecoverEnd = nowCtx + 0.008
+        minGuardStart = nowCtx + 0.01
+      } else {
+        p.audioRecoverEnd = 0
+        g.setValueAtTime(1, nowCtx)
+      }
     }
-    if (guardStart > nowCtx + 0.012 && guardEnd > guardStart + 0.002) {
+    if (guardStart > minGuardStart && guardEnd > guardStart + 0.002) {
       g.setValueAtTime(1, guardStart)
       g.linearRampToValueAtTime(0.0001, guardEnd)
       p.audioGuardStart = guardStart
+      p.audioGuardEnd = guardEnd
     } else {
       p.audioGuardStart = 0
+      p.audioGuardEnd = 0
     }
   } catch {}
 }
@@ -12293,6 +12350,8 @@ function rotateAudioGenGain (p, fadeInNew = true) {
   const oldGen = p.audioGenGain
   p.audioGenGain = null
   p.audioGuardStart = 0
+  p.audioGuardEnd = 0
+  p.audioRecoverEnd = 0
   const ctx = p.audioCtx
   if (!ctx || !p.gainNode || typeof ctx.createGain !== 'function') {
     for (const s of oldNodes) { try { s.node.stop(); s.node.disconnect() } catch {} }
@@ -12301,18 +12360,21 @@ function rotateAudioGenGain (p, fadeInNew = true) {
   const now = ctx.currentTime
   if (oldGen && oldNodes.length > 0 && ctx.state === 'running') {
     try {
-      oldGen.gain.cancelScheduledValues?.(now)
-      oldGen.gain.setValueAtTime(oldGen.gain.value, now)
-      oldGen.gain.linearRampToValueAtTime(0, now + 0.005)
+      if (typeof oldGen.gain.cancelAndHoldAtTime === 'function') oldGen.gain.cancelAndHoldAtTime(now)
+      else {
+        oldGen.gain.cancelScheduledValues?.(now)
+        oldGen.gain.setValueAtTime(oldGen.gain.value, now)
+      }
+      oldGen.gain.linearRampToValueAtTime(0, now + 0.008)
     } catch {}
     for (const s of oldNodes) {
-      try { s.node.stop(now + 0.006) } catch { try { s.node.stop() } catch {} }
+      try { s.node.stop(now + 0.01) } catch { try { s.node.stop() } catch {} }
     }
     if (typeof setTimeout === 'function') {
       setTimeout(() => {
         for (const s of oldNodes) { try { s.node.disconnect() } catch {} }
         try { oldGen.disconnect() } catch {}
-      }, 15)
+      }, 25)
     } else {
       for (const s of oldNodes) { try { s.node.disconnect() } catch {} }
       try { oldGen.disconnect() } catch {}
@@ -12326,7 +12388,8 @@ function rotateAudioGenGain (p, fadeInNew = true) {
   if (typeof nextGen.gain.linearRampToValueAtTime === 'function') {
     try {
       nextGen.gain.setValueAtTime(0, now)
-      nextGen.gain.linearRampToValueAtTime(1, now + 0.005)
+      nextGen.gain.linearRampToValueAtTime(1, now + 0.008)
+      p.audioRecoverEnd = now + 0.008
     } catch {
       nextGen.gain.value = 1
     }
@@ -12340,14 +12403,18 @@ function rotateAudioGenGain (p, fadeInNew = true) {
 
 function rampAndSuspendAudio (p) {
   if (!p?.audioCtx) return
+  p.audioResuming = false
   const gen = (p.audioFadeGen = (p.audioFadeGen || 0) + 1)
   const ctx = p.audioCtx
   const g = p.gainNode?.gain
   if (g && typeof g.linearRampToValueAtTime === 'function' && ctx.state === 'running') {
     const now = ctx.currentTime
     try {
-      g.cancelScheduledValues?.(now)
-      g.setValueAtTime(g.value, now)
+      if (typeof g.cancelAndHoldAtTime === 'function') g.cancelAndHoldAtTime(now)
+      else {
+        g.cancelScheduledValues?.(now)
+        g.setValueAtTime(g.value, now)
+      }
       g.linearRampToValueAtTime(0, now + 0.006)
     } catch {}
     if (typeof setTimeout === 'function') {
@@ -12355,7 +12422,7 @@ function rampAndSuspendAudio (p) {
         if (p.audioFadeGen === gen && p.audioCtx === ctx && ctx.state === 'running') {
           ctx.suspend?.().catch(() => {})
         }
-      }, 8)
+      }, 9)
       return
     }
   }
@@ -12367,19 +12434,28 @@ function resumeAndRampAudio (p, targetVol, onResumed) {
   const gen = (p.audioFadeGen = (p.audioFadeGen || 0) + 1)
   const ctx = p.audioCtx
   const g = p.gainNode?.gain
+  p.audioResuming = true
   const applyRamp = () => {
     if (p.audioFadeGen !== gen || p.audioCtx !== ctx) return
+    p.audioResuming = false
     if (g && typeof g.linearRampToValueAtTime === 'function') {
       const now = ctx.currentTime
       try {
-        g.cancelScheduledValues?.(now)
-        g.setValueAtTime(0, now)
-        g.linearRampToValueAtTime(targetVol, now + 0.006)
+        if (typeof g.cancelAndHoldAtTime === 'function') g.cancelAndHoldAtTime(now)
+        else {
+          g.cancelScheduledValues?.(now)
+          g.setValueAtTime(0, now)
+        }
+        g.linearRampToValueAtTime(targetVol, now + 0.01)
       } catch {}
     } else if (g) {
       g.value = targetVol
     }
     if (onResumed) onResumed()
+  }
+  if (ctx.state === 'running') {
+    applyRamp()
+    return
   }
   if (g && typeof g.setValueAtTime === 'function') {
     const now = ctx.currentTime
@@ -12388,11 +12464,9 @@ function resumeAndRampAudio (p, targetVol, onResumed) {
       g.setValueAtTime(0, now)
     } catch {}
   }
-  if (ctx.state === 'running') {
-    applyRamp()
-    return
-  }
-  ctx.resume?.().then(applyRamp).catch(() => {})
+  ctx.resume?.().then(applyRamp).catch(() => {
+    if (p.audioFadeGen === gen) p.audioResuming = false
+  })
 }
 
 function classifyAudioContextForChunk (ctx, paused, rebuffering) {
@@ -12430,7 +12504,19 @@ function hideAudioUnlockPrompt () {
   if (btn) btn.hidden = true
 }
 function ensureAudioRunning (p) {
-  if (!p || !p.audioCtx || p.paused || p.rebuffering) return
+  if (!p || p.paused || p.rebuffering) return
+  if (p.useMseAudio) {
+    hideAudioUnlockPrompt()
+    const v = $('pVideo')
+    if (v) {
+      const vol = Number($('pVol').value) / 100
+      v.muted = $('pMuteBtn').dataset.muted === '1'
+      v.volume = Math.max(0, Math.min(1, Number.isFinite(vol) ? vol : 1))
+      if (p.primed && v.paused) v.play().catch(() => {})
+    }
+    return
+  }
+  if (!p.audioCtx) return
   if (p.audioCtx.state === 'running') {
     hideAudioUnlockPrompt()
     return
@@ -12587,15 +12673,28 @@ function closePlayer (opts = {}) {
   p.audioRing.length = 0
   p.pendingAudio.length = 0
   p.mseQueue.length = 0
+  if (p.mseAudioQueue) p.mseAudioQueue.length = 0
+  p.audioSb = null
+  p.useMseAudio = false
+  p.mseAudioSeekAppended = false
+  p.mseAudioNewStart = null
+  p.mseAudioNewEnd = null
+  p.mseAudioInFlightItem = null
+  p.staleMseAudioRange = null
+  p.pendingAudioClearAll = false
   p.mseSeekAppended = false
   p.msePaintedSeek = false
   p.msePaintedAt = 0
   if (p.msePrimeWaitTimer) { clearTimeout(p.msePrimeWaitTimer); p.msePrimeWaitTimer = 0 }
+  if (p.rebufferDebounceTimer) { clearTimeout(p.rebufferDebounceTimer); p.rebufferDebounceTimer = 0 }
+  if (p.mseDecodeReadyTimer) { clearTimeout(p.mseDecodeReadyTimer); p.mseDecodeReadyTimer = 0 }
   p.mseNewStart = null
   p.mseNewEnd = null
   p.mseInFlightItem = null
+  for (const c of p.subCues) { c.closed = true; try { c.bitmap?.close?.() } catch {} }
   p.subCues.length = 0
   p.lastSubBmp = null
+  p.lastSubRect = null
   p.imgData = null
   p.nextAudioFrame = 0
   p.nextAudioCtxTime = 0
@@ -12612,6 +12711,7 @@ function closePlayer (opts = {}) {
   }
   const v = $('pVideo')
   v.pause()
+  v.muted = true
   v.removeAttribute('src')
   v.load()
   if (p.msUrl) { try { URL.revokeObjectURL(p.msUrl) } catch {} }
@@ -12620,6 +12720,7 @@ function closePlayer (opts = {}) {
   $('pBackdrop').classList.remove('vis')
   const sc = $('pSubCanvas')
   sc.getContext('2d')?.clearRect(0, 0, sc.width, sc.height)
+  if (sc.style) sc.style.visibility = 'hidden'
   sc.width = 0
   sc.height = 0
   const c2d = $('pCanvas')
@@ -12700,6 +12801,7 @@ function openPlayer (entry, at = 0) {
   const extMatch = (entry.streamUrl || '').split('?')[0].split('.').pop() || ''
   const MS = window.MediaSource || window.ManagedMediaSource
   const supportedMseCodecs = []
+  let mseAudioSupported = false
   if (MS && typeof MS.isTypeSupported === 'function') {
     for (const [pref, probe] of [
       ['avc1', 'video/mp4; codecs="avc1.640028"'],
@@ -12710,10 +12812,12 @@ function openPlayer (entry, at = 0) {
     ]) {
       try { if (MS.isTypeSupported(probe)) supportedMseCodecs.push(pref) } catch {}
     }
+    try { mseAudioSupported = Boolean(MS.isTypeSupported('audio/mp4; codecs="flac"')) } catch {}
   }
   const autoStart = {
     time: Math.max(0, Number(at) || 0),
     preferMse: Boolean(MS),
+    preferMseAudio: mseAudioSupported,
     mseCodecs: supportedMseCodecs,
     allowWebCodecs: true,
     subStream: -1
@@ -12808,7 +12912,8 @@ function openPlayer (entry, at = 0) {
 
   // Most film audio is 48 kHz; adopt any gesture-primed AudioContext so async play calls keep audio unlocked.
   const AudioCtx = window.AudioContext || window.webkitAudioContext
-  function makeAudio (rate, adoptPrimed = false) {
+  function makeAudio (rate, adoptPrimed = false, force = false) {
+    if (!force && mseAudioSupported) return { audioCtx: null, gainNode: null }
     const ctx = (adoptPrimed ? takePrimedAudioCtx() : null) || createAudioContext(AudioCtx, rate)
     if (!ctx) return { audioCtx: null, gainNode: null }
     const gain = ctx.createGain()
@@ -12864,13 +12969,27 @@ function openPlayer (entry, at = 0) {
     prefetchInFlight: new Map(),
     prefetchDone: new Set(),
     useMse: false,
+    mseAudioSupported,
+    useMseAudio: false,
     allowWebCodecs: false,
     usingWebCodecs: false,
     workerGlPrimed: false,
     ms: null,
     msUrl: '',
     sb: null,
+    audioSb: null,
     mseQueue: [],
+    mseAudioQueue: [],
+    mseAudioSeekAppended: false,
+    mseAudioNewStart: null,
+    mseAudioNewEnd: null,
+    mseAudioInFlightItem: null,
+    staleMseAudioRange: null,
+    pendingAudioClearAll: false,
+    measuredNetBps: 0,
+    measuredSrttMs: 0,
+    rebufStreak: 0,
+    rebufLastExitWall: 0,
     mseReady: false,
     mseSeekAppended: false,
     msePaintedSeek: false,
@@ -12932,7 +13051,7 @@ function openPlayer (entry, at = 0) {
 
   function currentMediaTime () {
     if (!p.primed || p.paused || p.rebuffering) return p.freeBaseMedia
-    if (p.audioStream >= 0 && p.audioCtx && p.audioStarted && p.audioCtx.state === 'running' && p.audioNodes.length > 0) {
+    if (!p.useMseAudio && p.audioStream >= 0 && p.audioCtx && p.audioStarted && p.audioCtx.state === 'running' && p.audioNodes.length > 0) {
       const outT = audioOutTime(p.audioCtx)
       for (const a of p.audioNodes) {
         if (outT >= a.startCtx && outT <= a.endCtx) {
@@ -12976,12 +13095,20 @@ function openPlayer (entry, at = 0) {
   function effectiveHidden () {
     return document.visibilityState !== 'visible' || Boolean(p.windowOccluded)
   }
+  function ensureFallbackAudio () {
+    if (p.audioCtx) return
+    const res = makeAudio(48000, true, true)
+    p.audioCtx = res.audioCtx
+    p.gainNode = res.gainNode
+    bindAudioContextEvents(p.audioCtx)
+  }
   function syncWorkerClock (timeSecs, playing, extra = null) {
     const pf = performance.now()
     const nowForBuf = (typeof timeSecs === 'number' && Number.isFinite(timeSecs)) ? timeSecs : p.freeBaseMedia
     const { b0, bEnd } = mseActiveRange(nowForBuf)
     const mseStalled = Boolean(p.useMse && p.lastMseAdvanceWall && (pf - p.lastMseAdvanceWall) > 650)
-    const canHardSync = Boolean(p.audioStarted && !video.seeking && (p.lastHardSync === 0 || (pf - p.lastHardSync) > 1200))
+    const canHardSync = Boolean(!p.useMseAudio && p.audioStarted && !video.seeking && (p.lastHardSync === 0 || (pf - p.lastHardSync) > 1200))
+    const audioAhead = queuedAudioAheadSec()
     try {
       worker.postMessage({
         cmd: 'clock',
@@ -12999,7 +13126,8 @@ function openPlayer (entry, at = 0) {
         primed: Boolean(p.primed),
         rebuffering: Boolean(p.rebuffering),
         mseBufferedAhead: p.useMse ? mseBufferedAhead(nowForBuf) : 0,
-        audioQueuedAhead: queuedAudioAheadSec(),
+        audioQueuedAhead: audioAhead,
+        ...(p.useMseAudio ? { setAudioQueued: audioAhead } : {}),
         ...extra
       })
     } catch {}
@@ -13013,7 +13141,7 @@ function openPlayer (entry, at = 0) {
         clearTimeout(p.audioUnlockTimer)
         p.audioUnlockTimer = 0
         hideAudioUnlockPrompt()
-        if (!p.paused && !p.rebuffering) {
+        if (!p.paused && !p.rebuffering && !p.audioResuming && !p.primingAudioFlush) {
           if (p.primed && p.pendingAudio.length > 0) {
             const batch = p.pendingAudio.splice(0, p.pendingAudio.length)
             for (const chunk of batch) scheduleAudioChunk(chunk)
@@ -13046,6 +13174,17 @@ function openPlayer (entry, at = 0) {
     }
     if (!p.audioCtx || !p.gainNode || m.samples <= 0) {
       recycleAudioBuf(m)
+      return
+    }
+    if (p.rebuffering || p.audioResuming) {
+      if (p.pendingAudio.length >= 64) {
+        const dropped = p.pendingAudio.shift()
+        if (dropped) {
+          p.consumedAudioSec += (dropped.samples || 0) / (dropped.rate || 48000)
+          recycleAudioBuf(dropped)
+        }
+      }
+      p.pendingAudio.push(m)
       return
     }
     const mode = classifyAudioContextForChunk(p.audioCtx, p.paused, p.rebuffering)
@@ -13099,12 +13238,25 @@ function openPlayer (entry, at = 0) {
     const ctxRate = p.audioCtx.sampleRate || ab.sampleRate || 48000
     const outSamples = ab.length
     const nowCtx = p.audioCtx.currentTime
+    const copyBuf = () => {
+      if (!p.useMse || typeof p.audioCtx.createBuffer !== 'function') return ab
+      const c = p.audioCtx.createBuffer(ab.numberOfChannels || 2, ab.length, ab.sampleRate || ctxRate)
+      for (let k = 0; k < c.numberOfChannels; k++) c.getChannelData(k).set(ab.getChannelData(k))
+      return c
+    }
+    let playBuf = ab
     let startCtx = 0
     if (p.nextAudioFrame > 0 && p.nextAudioCtxTime > nowCtx - 0.004) {
-      if (p.nextAudioCtxTime < nowCtx + 0.002) {
-        p.nextAudioFrame = Math.round((nowCtx + 0.004) * ctxRate)
+      let isMicroGap = false
+      if (p.nextAudioCtxTime < nowCtx + 0.012) {
+        p.nextAudioFrame = Math.round((nowCtx + 0.02) * ctxRate)
+        isMicroGap = true
       }
       startCtx = p.nextAudioFrame / ctxRate
+      if (isMicroGap && ab.getChannelData) {
+        playBuf = copyBuf()
+        applyEdgeFade(playBuf.getChannelData(0), playBuf.getChannelData(1), playBuf.sampleRate || ctxRate, true)
+      }
     } else {
       const isUnderrun = Boolean(p.audioNodes.length > 0 || p.hasPlayedAudioOnce)
       const leadIn = (!isUnderrun && p.seekAudioPrime) ? 0.015 : 0.035
@@ -13113,16 +13265,17 @@ function openPlayer (entry, at = 0) {
       p.nextAudioFrame = Math.round(startCtx * ctxRate)
       startCtx = p.nextAudioFrame / ctxRate
       if (isUnderrun && ab.getChannelData) {
-        applyEdgeFade(ab.getChannelData(0), ab.getChannelData(1), ab.sampleRate || ctxRate, true)
+        playBuf = copyBuf()
+        applyEdgeFade(playBuf.getChannelData(0), playBuf.getChannelData(1), playBuf.sampleRate || ctxRate, true)
       }
     }
     p.nextAudioFrame += outSamples
     p.nextAudioCtxTime = p.nextAudioFrame / ctxRate
     p.hasPlayedAudioOnce = true
     const node = p.audioCtx.createBufferSource()
-    node.buffer = ab
+    node.buffer = playBuf
     node.connect(ensureAudioGenGain(p) || p.gainNode)
-    armAudioUnderrunGuard(p, nowCtx, p.nextAudioCtxTime)
+    armAudioUnderrunGuard(p, nowCtx, p.nextAudioCtxTime, startCtx)
     if (!p.audioStarted || (p.audioNodes.length === 0 && !p.rebuffering)) {
       p.audioStarted = true
       p.audioBaseMedia = m.pts
@@ -13143,10 +13296,32 @@ function openPlayer (entry, at = 0) {
     for (const m of p.pendingAudio) s += m.samples / (m.rate || 48000)
     return s
   }
+  p.scheduleAudioChunk = scheduleAudioChunk
+  function mseAudioBufferedAhead (atTime) {
+    if (!p.audioSb) return 0
+    let best = 0
+    for (let i = 0; i < p.audioSb.buffered.length; i++) {
+      const bs = p.audioSb.buffered.start(i), be = p.audioSb.buffered.end(i)
+      if (atTime + 0.35 >= bs && atTime <= be + 0.05) {
+        best = Math.max(best, be - Math.max(atTime, bs))
+      }
+    }
+    return best
+  }
   function queuedAudioAheadSec () {
-    if (!p.audioCtx || p.audioNodes.length === 0) return 0
-    const last = p.audioNodes[p.audioNodes.length - 1]
-    return Math.max(0, last.endCtx - p.audioCtx.currentTime)
+    if (p.useMseAudio && p.audioStream >= 0) {
+      return mseAudioBufferedAhead(video.currentTime > 0 ? video.currentTime : p.freeBaseMedia)
+    }
+    const queued = (p.audioCtx && p.audioNodes.length > 0)
+      ? Math.max(0, p.audioNodes[p.audioNodes.length - 1].endCtx - p.audioCtx.currentTime)
+      : 0
+    const pend = pendingAudioSec()
+    if (p.rebuffering && p.useMse && p.audioRing.length > 0) {
+      const vt = video.currentTime > 0 ? video.currentTime : p.freeBaseMedia
+      const ringAhead = Math.max(0, p.audioRing[p.audioRing.length - 1].endPts - vt)
+      return Math.max(queued + pend, ringAhead)
+    }
+    return queued + pend
   }
   function mseBufferedAhead (atTime) {
     if (!p.sb) return 0
@@ -13156,6 +13331,9 @@ function openPlayer (entry, at = 0) {
       if (atTime + 0.35 >= bs && atTime <= be + 0.05) {
         best = Math.max(best, be - Math.max(atTime, bs))
       }
+    }
+    if (p.useMseAudio && p.audioStream >= 0 && p.audioSb) {
+      return Math.min(best, mseAudioBufferedAhead(atTime))
     }
     return best
   }
@@ -13185,15 +13363,34 @@ function openPlayer (entry, at = 0) {
     }
     return { b0: -1, bEnd: -1 }
   }
+  function computeRebufferExitSec (st) {
+    const dur = st.duration || st.manifest?.duration || 0
+    const base = dur >= 120 ? 0.65 : 0.3
+    const totalBytes = st.entry?.size || 0
+    const mediaBps = (totalBytes > 0 && dur > 0) ? (totalBytes / dur) : 0
+    const netBps = st.measuredNetBps > 0 ? st.measuredNetBps : 0
+    const rttSec = st.measuredSrttMs > 0 ? (st.measuredSrttMs / 1000) : 0
+    const streak = Math.max(1, st.rebufStreak || 1)
+    const pressure = (mediaBps > 0 && netBps > 0) ? (mediaBps / netBps) : (mediaBps >= 3_000_000 ? 1.0 : 0)
+    let target = base
+    if (pressure > 0.35 || rttSec >= 0.15 || streak > 1) {
+      const cushion = Math.min(5.0, Math.max(base, base + Math.max(0, pressure - 0.35) * 2.5 + rttSec * 2))
+      target = Math.min(8.0, cushion * Math.pow(1.4, Math.min(streak - 1, 3)))
+    }
+    const now = st.freeBaseMedia || 0
+    const rem = dur > 0 ? Math.max(0.25, dur - now - 0.5) : 8.0
+    return Math.min(target, rem, 10.0)
+  }
   function enterRebuffer () {
     if (p.rebuffering || !p.primed || p.paused || p.seeking || p.eof || !p.useMse) return
     p.rebuffering = true
+    p.rebufStreak = (p.rebufStreak || 0) + 1
     p.lastRebufCheckWall = performance.now()
     const hold = video.currentTime > 0 ? video.currentTime : p.freeBaseMedia
     p.freeBaseMedia = hold
     p.freeBasePerf = performance.now()
     video.pause()
-    rampAndSuspendAudio(p)
+    if (!p.useMseAudio) rampAndSuspendAudio(p)
     syncWorkerClock(hold, !p.paused)
     showStatus('Buffering…')
     if (!p.workerPrefetch) pumpPrefetch(p)
@@ -13202,27 +13399,180 @@ function openPlayer (entry, at = 0) {
     if (!p.rebuffering || player !== p) return
     syncWorkerClock(p.freeBaseMedia, !p.paused)
   }
+  function resyncAudioToVideo (targetSecs) {
+    if (!p.useMse || p.audioStream < 0 || !p.audioCtx || !p.gainNode || p.audioRing.length === 0) return false
+    const first = p.audioRing[0]
+    const last = p.audioRing[p.audioRing.length - 1]
+    if (targetSecs < first.pts - 0.1 || targetSecs > last.endPts - 0.05) return false
+    const dstGain = typeof rotateAudioGenGain === 'function' ? rotateAudioGenGain(p, true) : null
+    if (!dstGain) {
+      for (const s of p.audioNodes) { try { s.node.stop(); s.node.disconnect() } catch {} }
+      p.audioNodes.length = 0
+    }
+    p.nextAudioFrame = 0
+    p.nextAudioCtxTime = 0
+    const ctxRate = p.audioCtx.sampleRate || 48000
+    const nowCtx = p.audioCtx.currentTime
+    let cursorFrame = Math.round((nowCtx + 0.02) * ctxRate)
+    let firstStartCtx = cursorFrame / ctxRate
+    let scheduledAny = false
+    for (const seg of p.audioRing) {
+      if (seg.endPts <= targetSecs + 0.005) continue
+      const bufRate = seg.buf.sampleRate || ctxRate
+      const offSamples = Math.round(Math.max(0, targetSecs - seg.pts) * bufRate)
+      const off = offSamples / bufRate
+      const rem = seg.buf.duration - off
+      if (rem <= 0.004) continue
+      const startCtx = cursorFrame / ctxRate
+      const remFrames = Math.max(1, Math.round(rem * ctxRate))
+      const node = p.audioCtx.createBufferSource()
+      node.buffer = seg.buf
+      node.connect(dstGain || ensureAudioGenGain(p) || p.gainNode)
+      cursorFrame += remFrames
+      const endCtx = cursorFrame / ctxRate
+      const rec = { node, startCtx, endCtx, pts: seg.pts + off, dur: rem }
+      p.audioNodes.push(rec)
+      node.onended = () => {
+        const idx = p.audioNodes.indexOf(rec)
+        if (idx !== -1) p.audioNodes.splice(idx, 1)
+        if (player === p) p.consumedAudioSec += rec.dur
+      }
+      node.start(startCtx, off)
+      if (!scheduledAny) {
+        firstStartCtx = startCtx
+        p.audioStarted = true
+        p.audioBaseMedia = seg.pts + off
+        p.audioBaseCtx = startCtx
+        scheduledAny = true
+      }
+    }
+    if (!scheduledAny) return false
+    if (dstGain && dstGain !== p.gainNode && typeof dstGain.gain?.linearRampToValueAtTime === 'function') {
+      try {
+        dstGain.gain.cancelScheduledValues?.(nowCtx)
+        dstGain.gain.setValueAtTime(0, nowCtx)
+        dstGain.gain.setValueAtTime(0, firstStartCtx)
+        dstGain.gain.linearRampToValueAtTime(1, firstStartCtx + 0.008)
+        p.audioRecoverEnd = firstStartCtx + 0.008
+      } catch {}
+    }
+    p.nextAudioFrame = cursorFrame
+    p.nextAudioCtxTime = cursorFrame / ctxRate
+    armAudioUnderrunGuard(p, nowCtx, p.nextAudioCtxTime, firstStartCtx)
+    p.freeBaseMedia = targetSecs
+    p.freeBasePerf = performance.now()
+    return true
+  }
+  function enforceMseAvSync () {
+    if (!p.useMse || p.useMseAudio || !p.primed || p.paused || p.rebuffering || p.eof || video.seeking) return
+    if (document.hidden || effectiveHidden() || video.paused) return
+    if (typeof document.hasFocus === 'function' && !document.hasFocus()) return
+    if (p.audioStream < 0 || !p.audioStarted || !p.audioCtx || p.audioCtx.state !== 'running') return
+    const vt = video.currentTime
+    const aClock = currentMediaTime()
+    if (!Number.isFinite(vt) || !Number.isFinite(aClock)) return
+    const drift = aClock - vt
+    const { b0, bEnd } = mseActiveRange(vt)
+    const vAhead = (bEnd > vt) ? (bEnd - vt) : 0
+    const pf = performance.now()
+    if ((pf - (p.primedAt || 0)) > 1500 && video.readyState <= 2 && vAhead < 0.12 && drift > 0.45) {
+      enterRebuffer()
+      return
+    }
+    if (Math.abs(drift) > 0.35 && bEnd > 0 && aClock >= b0 && aClock <= bEnd - 0.5 && (pf - (p.lastHardSync || 0)) > 1200) {
+      p.lastHardSync = pf
+      p.lastMseTime = aClock
+      p.lastMseAdvanceWall = pf
+      try { video.currentTime = aClock } catch {}
+      if (Math.abs(video.playbackRate - 1) > 0.005) video.playbackRate = 1
+      if (video.paused) video.play().catch(() => {})
+      return
+    }
+    if (drift < -0.35 && (pf - (p.lastAudioResyncWall || 0)) > 1200) {
+      if (resyncAudioToVideo(vt)) {
+        p.lastAudioResyncWall = pf
+        if (Math.abs(video.playbackRate - 1) > 0.005) video.playbackRate = 1
+        return
+      }
+    }
+    // Preserve native 1.000x 24p cadence within ±120 ms; only apply a gentle 1.02/0.98 nudge
+    // outside ±120 ms, and never speed up a video element with <0.80 s buffered ahead.
+    const desiredRate = (drift > 0.12 && vAhead >= 0.8) ? 1.02 : drift < -0.12 ? 0.98 : Math.abs(drift) < 0.06 ? 1 : (video.playbackRate > 1 && vAhead < 0.5 ? 1 : video.playbackRate)
+    if (Math.abs(video.playbackRate - desiredRate) > 0.005) {
+      video.playbackRate = desiredRate
+    }
+  }
   function applyRebufferExit (snapTo) {
     if (!p.rebuffering || player !== p) return
     p.rebuffering = false
+    p.rebufLastExitWall = performance.now()
     hideStatus()
     p.freeBasePerf = performance.now()
     p.lastMseAdvanceWall = p.freeBasePerf
     if (typeof snapTo === 'number' && snapTo >= 0) {
       try { video.currentTime = snapTo; p.freeBaseMedia = snapTo; p.lastMseTime = snapTo } catch {}
     }
+    const resumeAt = (p.useMse && video.currentTime > 0) ? video.currentTime : p.freeBaseMedia
     if (!p.paused) {
-      if (p.audioCtx) {
+      if (!p.useMseAudio && p.audioCtx) {
+        const gg = p.audioGenGain
+        if (gg && gg !== p.gainNode && gg.gain && typeof gg.gain.setValueAtTime === 'function') {
+          try {
+            const nowC = p.audioCtx.currentTime
+            if (typeof gg.gain.cancelAndHoldAtTime === 'function') gg.gain.cancelAndHoldAtTime(nowC)
+            else {
+              gg.gain.cancelScheduledValues?.(nowC)
+              gg.gain.setValueAtTime(1, nowC)
+            }
+            if (typeof gg.gain.linearRampToValueAtTime === 'function') {
+              gg.gain.linearRampToValueAtTime(1, nowC + 0.008)
+              p.audioRecoverEnd = nowC + 0.008
+            } else {
+              gg.gain.setValueAtTime(1, nowC)
+            }
+          } catch {}
+        }
+        p.audioGuardStart = 0
+        p.audioGuardEnd = 0
+        let videoStarted = false
+        const startVid = () => {
+          if (videoStarted || player !== p || p.paused || p.rebuffering) return
+          videoStarted = true
+          video.play().catch(() => {})
+        }
+        const vidFallback = typeof setTimeout === 'function' ? setTimeout(startVid, 40) : 0
         resumeAndRampAudio(p, targetAudioVolume(), () => {
+          clearTimeout(vidFallback)
+          startVid()
           if (player === p && !p.paused && !p.rebuffering) {
-            p.audioBaseMedia = p.freeBaseMedia
-            p.audioBaseCtx = p.audioCtx.currentTime
-            syncWorkerClock(p.freeBaseMedia, true)
+            const curA = p.audioStarted ? (p.audioBaseMedia + (p.audioCtx.currentTime - p.audioBaseCtx)) : resumeAt
+            if (p.audioNodes.length === 0 && resyncAudioToVideo(Math.max(resumeAt, curA))) {
+              const tail = p.pendingAudio.splice(0, p.pendingAudio.length)
+              for (const chunk of tail) {
+                if ((chunk.pts || 0) >= p.lastAudioPts - 0.02) scheduleAudioChunk(chunk)
+                else recycleAudioBuf(chunk)
+              }
+            } else {
+              if (p.useMse && p.audioNodes.length > 0 && Math.abs(curA - resumeAt) > 0.18) {
+                const { b0, bEnd } = mseActiveRange(resumeAt)
+                if (bEnd > 0 && curA >= b0 && curA <= bEnd - 0.15) {
+                  try { video.currentTime = curA; p.lastMseTime = curA } catch {}
+                }
+              }
+              if (p.audioNodes.length === 0) {
+                p.audioBaseMedia = resumeAt
+                p.audioBaseCtx = p.audioCtx.currentTime
+              }
+              const batch = p.pendingAudio.splice(0, p.pendingAudio.length)
+              for (const chunk of batch) scheduleAudioChunk(chunk)
+            }
+            syncWorkerClock(currentMediaTime(), true)
           }
         })
+      } else {
+        video.play().catch(() => {})
       }
-      video.play().catch(() => {})
-      syncWorkerClock(p.freeBaseMedia, true)
+      syncWorkerClock(resumeAt, true)
     }
   }
 
@@ -13230,23 +13580,66 @@ function openPlayer (entry, at = 0) {
     if (p.primed || !p.manifest) return
     const rules = p.manifest.rules
     const minSwFrames = rules?.minSwPrimeFrames ?? 2
-    const minAudioSec = rules?.minAudioPrimeSec ?? 0.01
-    const vReady = p.videoStream < 0 || (p.useMse ? (p.mseReady && video.readyState >= 2) : (p.workerGlPrimed || p.drawnFrames >= 1 || p.swFrames.length >= minSwFrames)) || p.eof
-    const aReady = p.audioStream < 0 || pendingAudioSec() >= minAudioSec || p.eof
+    const totalBytes = p.entry?.size || 0
+    const dur = p.duration || p.manifest?.duration || 0
+    const mediaBps = (totalBytes > 0 && dur > 0) ? (totalBytes / dur) : 0
+    const netBps = p.measuredNetBps > 0 ? p.measuredNetBps : 8_000_000
+    const pressure = mediaBps > 0 ? (mediaBps / netBps) : 0
+    const baseAudioSec = rules?.minAudioPrimeSec ?? 0.01
+    const minAudioSec = pressure > 0.2
+      ? Math.min(0.35, Math.max(baseAudioSec, pressure * 0.3))
+      : baseAudioSec
+    const mseReadyWaitMs = p.mseReadyAt ? (performance.now() - p.mseReadyAt) : 0
+    const mseDecReady = p.mseReady && (video.readyState >= 3 || (video.readyState >= 2 && mseReadyWaitMs >= 120))
+    if (p.useMse && p.mseReady && video.readyState === 2 && !p.mseDecodeReadyTimer && !p.eof) {
+      p.mseDecodeReadyTimer = setTimeout(() => {
+        p.mseDecodeReadyTimer = 0
+        if (player === p && !p.primed) tryPrime()
+      }, 125)
+    }
+    const vReady = p.videoStream < 0 || (p.useMse ? mseDecReady : (p.workerGlPrimed || p.drawnFrames >= 1 || p.swFrames.length >= minSwFrames)) || p.eof
+    const aReady = p.audioStream < 0 || (p.useMseAudio ? p.mseReady : pendingAudioSec() >= minAudioSec) || p.eof
     if (!vReady || !aReady) return
+    if (p.mseDecodeReadyTimer) { clearTimeout(p.mseDecodeReadyTimer); p.mseDecodeReadyTimer = 0 }
     p.primed = true
     p.primedAt = performance.now()
     hideStatus()
     p.freeBasePerf = p.primedAt
     p.lastMseAdvanceWall = p.primedAt
-    const batch = p.pendingAudio.splice(0, p.pendingAudio.length)
-    for (const chunk of batch) scheduleAudioChunk(chunk)
+    const flushPrimedAudio = () => {
+      p.primingAudioFlush = false
+      if (player !== p || p.paused || p.rebuffering || p.useMseAudio) return
+      const batch = p.pendingAudio.splice(0, p.pendingAudio.length)
+      for (const chunk of batch) scheduleAudioChunk(chunk)
+    }
     if (p.useMse && !p.paused) {
       p.lastMseTime = video.currentTime
-      video.play().catch(() => {})
+      if (p.useMseAudio) {
+        const playP = video.play()
+        if (playP && typeof playP.catch === 'function') {
+          playP.catch(err => {
+            if (player === p && !p.paused && err?.name === 'NotAllowedError') showAudioUnlockPrompt(p)
+          })
+        }
+      } else {
+        p.primingAudioFlush = true
+        let playP = null
+        try { playP = video.play() } catch {}
+        if (playP && typeof playP.then === 'function') {
+          let flushed = false
+          const once = () => { if (!flushed) { flushed = true; flushPrimedAudio() } }
+          playP.then(once, once)
+          if (typeof setTimeout === 'function') setTimeout(once, 80)
+        } else {
+          flushPrimedAudio()
+        }
+      }
+    } else {
+      flushPrimedAudio()
     }
     syncWorkerClock(currentMediaTime(), !p.paused)
-    if (p.useMse && p.staleMseRange) drainMseQueue()
+    if (p.useMse && (p.staleMseRange || (p.sb && p.sb.buffered.length > 1))) drainMseQueue()
+    if (p.useMseAudio && (p.staleMseAudioRange || (p.audioSb && p.audioSb.buffered.length > 1))) drainMseAudioQueue()
   }
 
   video.onloadeddata = () => { if (player === p) { $('pBackdrop')?.classList.remove('vis'); tryPrime() } }
@@ -13262,6 +13655,15 @@ function openPlayer (entry, at = 0) {
     }
     if (rangeEnd < 0) return false
     if (p.audioStream >= 0) {
+      if (p.useMseAudio) {
+        if (!p.audioSb || p.audioSb.updating || p.pendingAudioClearAll) return false
+        let aOk = false
+        for (let i = 0; i < p.audioSb.buffered.length; i++) {
+          const bs = p.audioSb.buffered.start(i), be = p.audioSb.buffered.end(i)
+          if (targetSecs >= bs && be >= Math.min(targetSecs + 0.35, rangeEnd - 0.15)) { aOk = true; break }
+        }
+        return aOk
+      }
       if (!p.audioCtx || p.audioRing.length === 0) return false
       const first = p.audioRing[0]
       const last = p.audioRing[p.audioRing.length - 1]
@@ -13275,6 +13677,17 @@ function openPlayer (entry, at = 0) {
 
   function tryInstantInBufferSeek (targetSecs) {
     if (!canInstantInBufferSeek(targetSecs)) return false
+    if (p.useMseAudio) {
+      p.freeBaseMedia = targetSecs
+      p.freeBasePerf = performance.now()
+      p.lastMseTime = targetSecs
+      p.lastMseAdvanceWall = p.freeBasePerf
+      try { video.currentTime = targetSecs } catch {}
+      if (!p.paused && video.paused) video.play().catch(() => {})
+      hideStatus()
+      syncWorkerClock(targetSecs, !p.paused, { setAudioQueued: mseAudioBufferedAhead(targetSecs) })
+      return true
+    }
     const dstGain = typeof rotateAudioGenGain === 'function' ? rotateAudioGenGain(p, true) : null
     if (!dstGain) {
       for (const s of p.audioNodes) { try { s.node.stop(); s.node.disconnect() } catch {} }
@@ -13354,7 +13767,14 @@ function openPlayer (entry, at = 0) {
     p.mseNewStart = null
     p.mseNewEnd = null
     p.mseInFlightItem = null
-    if (p.ms?.readyState === 'open' && p.sb) {
+    if (p.mseAudioQueue) p.mseAudioQueue.length = 0
+    p.mseAudioSeekAppended = false
+    p.mseAudioNewStart = null
+    p.mseAudioNewEnd = null
+    p.mseAudioInFlightItem = null
+    const wantAudioSb = Boolean(p.useMseAudio && p.audioStream >= 0)
+    const audioSbMatches = wantAudioSb === Boolean(p.audioSb)
+    if (p.ms?.readyState === 'open' && p.sb && audioSbMatches) {
       try {
         video.pause()
         video.playbackRate = 1
@@ -13368,8 +13788,12 @@ function openPlayer (entry, at = 0) {
           p.sb.abort()
           abortedUpdating = true
         }
+        if (p.audioSb && p.audioSb.updating) {
+          p.audioSb.abort()
+        }
         if (p.mseLazyClear) {
           p.pendingClearAll = false
+          p.pendingAudioClearAll = false
           if (p.sb.buffered.length > 0) {
             p.staleMseRange = {
               start: p.sb.buffered.start(0),
@@ -13378,18 +13802,37 @@ function openPlayer (entry, at = 0) {
           } else {
             p.staleMseRange = null
           }
+          if (p.audioSb && p.audioSb.buffered.length > 0) {
+            p.staleMseAudioRange = {
+              start: p.audioSb.buffered.start(0),
+              end: p.audioSb.buffered.end(p.audioSb.buffered.length - 1)
+            }
+          } else {
+            p.staleMseAudioRange = null
+          }
           p.mseReusedSb = !abortedUpdating && p.mseInitSentStream === p.videoStream
-        } else if (p.sb.buffered.length > 0) {
-          const removeEnd = Math.max(p.duration || 0, p.sb.buffered.end(p.sb.buffered.length - 1) + 10)
-          p.pendingClearAll = true
-          p.sb.remove(0, removeEnd)
         } else {
-          p.pendingClearAll = false
+          if (p.sb.buffered.length > 0) {
+            const removeEnd = Math.max(p.duration || 0, p.sb.buffered.end(p.sb.buffered.length - 1) + 10)
+            p.pendingClearAll = true
+            p.sb.remove(0, removeEnd)
+          } else {
+            p.pendingClearAll = false
+          }
+          if (p.audioSb && p.audioSb.buffered.length > 0) {
+            const removeEnd = Math.max(p.duration || 0, p.audioSb.buffered.end(p.audioSb.buffered.length - 1) + 10)
+            p.pendingAudioClearAll = true
+            p.audioSb.remove(0, removeEnd)
+          } else {
+            p.pendingAudioClearAll = false
+          }
         }
         return
       } catch {
         p.pendingClearAll = false
+        p.pendingAudioClearAll = false
         p.staleMseRange = null
+        p.staleMseAudioRange = null
       }
     }
     setupMse(startAt)
@@ -13408,7 +13851,15 @@ function openPlayer (entry, at = 0) {
     p.seekAudioPrime = true
     p.primed = false
     p.primedAt = 0
+    p.primingAudioFlush = false
+    p.audioResuming = false
+    p.audioRecoverEnd = 0
+    if (p.rebufferDebounceTimer) { clearTimeout(p.rebufferDebounceTimer); p.rebufferDebounceTimer = 0 }
+    if (p.mseDecodeReadyTimer) { clearTimeout(p.mseDecodeReadyTimer); p.mseDecodeReadyTimer = 0 }
+    p.mseReadyAt = 0
     p.rebuffering = false
+    p.rebufStreak = 0
+    p.rebufLastExitWall = 0
     p.returnSyncPending = false
     p.audioBaseMedia = targetSecs
     p.freeBaseMedia = targetSecs
@@ -13429,11 +13880,14 @@ function openPlayer (entry, at = 0) {
     p.mseInFlightItem = null
     p.consumedVideoSec = 0
     p.consumedAudioSec = 0
+    for (const c of p.subCues) { c.closed = true; try { c.bitmap?.close?.() } catch {} }
     p.subCues.length = 0
     p.lastSubBmp = null
+    p.lastSubRect = null
     p.subBackfillRetryKey = ''
     $('pSubText').textContent = ''
     subCtx.clearRect(0, 0, subCanvas.width, subCanvas.height)
+    if (subCanvas.style) subCanvas.style.visibility = 'hidden'
     if (p.useMse) reuseOrSetupMse(targetSecs)
   }
   p.resetMediaOutputs = resetMediaOutputs
@@ -13441,65 +13895,97 @@ function openPlayer (entry, at = 0) {
   function finalizeMsePrimeIfReady () {
     if (!p.useMse || p.mseReady || !p.sb || p.ms?.readyState !== 'open' || p.sb.buffered.length === 0) return
     if (!p.mseSeekAppended) return
-    const hasNewBounds = typeof p.mseNewStart === 'number' && typeof p.mseNewEnd === 'number'
-    let bStart = -1
-    let bEnd = -1
-    for (let i = 0; i < p.sb.buffered.length; i++) {
-      const rs = p.sb.buffered.start(i)
-      const re = p.sb.buffered.end(i)
-      if (hasNewBounds) {
-        if (re < p.mseNewStart - 0.15 || rs > p.mseNewEnd + 0.15) continue
-        const isPureStale = Boolean(
-          p.staleMseRange &&
-          rs >= p.staleMseRange.start - 0.05 &&
-          re <= p.staleMseRange.end + 0.05 &&
-          (p.mseNewEnd > p.staleMseRange.end + 0.15 || p.mseNewStart < p.staleMseRange.start - 0.15)
-        )
-        if (isPureStale) continue
-        bStart = rs
-        bEnd = re
-        break
+    const pickActiveRange = (sb, newStart, newEnd, staleRange) => {
+      const hasNew = typeof newStart === 'number' && typeof newEnd === 'number'
+      for (let i = 0; i < sb.buffered.length; i++) {
+        const rs = sb.buffered.start(i)
+        const re = sb.buffered.end(i)
+        if (hasNew) {
+          if (re < newStart - 0.15 || rs > newEnd + 0.15) continue
+          const isPureStale = Boolean(
+            staleRange &&
+            rs >= staleRange.start - 0.05 &&
+            re <= staleRange.end + 0.05 &&
+            (newEnd > staleRange.end + 0.15 || newStart < staleRange.start - 0.15)
+          )
+          if (isPureStale) continue
+          return { start: rs, end: re }
+        }
+        if (p.mseStartAt >= rs - 1.5 && p.mseStartAt <= re + 1.5) {
+          const isPureStale = Boolean(
+            staleRange &&
+            rs >= staleRange.start - 0.05 &&
+            re <= staleRange.end + 0.05 &&
+            (p.mseStartAt < staleRange.start - 0.15 || p.mseStartAt > staleRange.end + 0.15)
+          )
+          if (isPureStale) continue
+          return { start: rs, end: re }
+        }
       }
-      if (p.mseStartAt >= rs - 1.5 && p.mseStartAt <= re + 1.5) {
-        const isPureStale = Boolean(
-          p.staleMseRange &&
-          rs >= p.staleMseRange.start - 0.05 &&
-          re <= p.staleMseRange.end + 0.05 &&
-          (p.mseStartAt < p.staleMseRange.start - 0.15 || p.mseStartAt > p.staleMseRange.end + 0.15)
-        )
-        if (isPureStale) continue
-        bStart = rs
-        bEnd = re
-        break
-      }
+      return null
     }
-    if (bStart < 0) return
+    const vRange = pickActiveRange(p.sb, p.mseNewStart, p.mseNewEnd, p.staleMseRange)
+    if (!vRange) return
+    const bStart = vRange.start
+    const bEnd = vRange.end
     const baseMseLead = p.manifest?.rules?.minMsePrimeLeadSec ?? 0.04
-    const isLongSeek = p.mseStartAt > 0.5 && (p.manifest?.duration || 0) >= 120
-    const isHeavy4kSeek = p.mseStartAt > 0.5 && (p.entry?.size || 0) >= 10_000_000_000 && (p.manifest?.duration || 0) >= 600
-    const eofDone = p.eof && !p.sb.updating && p.mseQueue.length === 0
+    const eofDone = p.eof && !p.sb.updating && p.mseQueue.length === 0 && (!p.useMseAudio || (!p.audioSb?.updating && (!p.mseAudioQueue || p.mseAudioQueue.length === 0)))
     if (bEnd < p.mseStartAt + baseMseLead && !eofDone) return
-    // Paint the seek target frame immediately when Seg 0 covers p.mseStartAt (single video.currentTime
-    // write), then require a short anti-hiccup runway (0.45s, capped at 320ms) before unpausing heavy
-    // 4K seeks so playback does not play 6 frames, stall waiting for Seg 1, and resume.
-    const snap = Math.max(bStart, Math.min(p.mseStartAt, bEnd > bStart + 0.02 ? bEnd - 0.02 : bStart))
+    // Paint the seek/open target frame immediately when Seg 0 covers p.mseStartAt so visuals respond
+    // on the first segment while the physical bitrate-vs-throughput runway builds before unpausing.
+    const vSnap = Math.max(bStart, Math.min(p.mseStartAt, bEnd > bStart + 0.02 ? bEnd - 0.02 : bStart))
     if (!p.msePaintedSeek) {
       p.msePaintedSeek = true
       p.msePaintedAt = performance.now()
-      video.currentTime = snap
-      p.lastMseTime = snap
+      video.currentTime = vSnap
+      p.lastMseTime = vSnap
+    }
+    let jointStart = Math.max(bStart, p.mseStartAt)
+    let jointEnd = bEnd
+    if (p.useMseAudio && p.audioStream >= 0) {
+      if (!p.audioSb || p.audioSb.buffered.length === 0 || !p.mseAudioSeekAppended) {
+        if (!eofDone) return
+      } else {
+        const aRange = pickActiveRange(p.audioSb, p.mseAudioNewStart, p.mseAudioNewEnd, p.staleMseAudioRange)
+        if (!aRange) {
+          if (!eofDone) return
+        } else {
+          jointStart = Math.max(bStart, aRange.start, p.mseStartAt)
+          jointEnd = Math.min(bEnd, aRange.end)
+          // Align currentTime to the playable intersection of video + audio so Chromium MSE never
+          // waits on a tiny leading audio offset (e.g. 20-50 ms MKV interleave skew after a seek).
+          if (jointStart > video.currentTime + 0.005 && jointStart < jointEnd - 0.02) {
+            video.currentTime = jointStart
+            p.lastMseTime = jointStart
+          }
+        }
+      }
     }
     const waitElapsed = p.msePaintedAt ? (performance.now() - p.msePaintedAt) : 0
-    const minMseLead = (isLongSeek && !p.workerPrefetch)
-      ? Math.max(baseMseLead, 0.65)
-      : (isHeavy4kSeek && waitElapsed < 320 ? Math.max(baseMseLead, 0.45) : baseMseLead)
-    if (bEnd >= p.mseStartAt + minMseLead || eofDone) {
+    // Physical start gate: derive required pre-unpause runway from media bitrate vs measured link
+    // throughput and RTT, eliminating file-size and duration magic thresholds.
+    const totalBytes = p.entry?.size || 0
+    const dur = p.duration || p.manifest?.duration || 0
+    const mediaBps = (totalBytes > 0 && dur > 0) ? (totalBytes / dur) : 0
+    const netBps = p.measuredNetBps > 0 ? p.measuredNetBps : 8_000_000
+    const rttSec = p.measuredSrttMs > 0 ? (p.measuredSrttMs / 1000) : 0
+    const pressure = mediaBps > 0 ? (mediaBps / netBps) : 0
+    let targetLead = baseMseLead
+    let capMs = 0
+    if (pressure > 0.2 || rttSec >= 0.15) {
+      const idealLead = Math.min(1.25, Math.max(baseMseLead, baseMseLead + pressure * 0.85 + rttSec * 2))
+      capMs = Math.round(Math.max(400, idealLead * 1650))
+      targetLead = waitElapsed >= capMs ? Math.max(baseMseLead, idealLead * 0.55) : idealLead
+    }
+    const anchorT = Math.min(jointStart, jointEnd)
+    if (jointEnd >= anchorT + targetLead || eofDone) {
       if (p.msePrimeWaitTimer) { clearTimeout(p.msePrimeWaitTimer); p.msePrimeWaitTimer = 0 }
       p.mseReady = true
+      p.mseReadyAt = performance.now()
       p.lastHardSync = 0
       tryPrime()
-    } else if (isHeavy4kSeek && !p.msePrimeWaitTimer) {
-      const rem = Math.max(16, Math.round(325 - waitElapsed))
+    } else if (capMs > 0 && !p.msePrimeWaitTimer) {
+      const rem = Math.max(16, Math.round(capMs - waitElapsed + 5))
       p.msePrimeWaitTimer = setTimeout(() => {
         p.msePrimeWaitTimer = 0
         if (player === p) finalizeMsePrimeIfReady()
@@ -13510,21 +13996,32 @@ function openPlayer (entry, at = 0) {
   function setupMse (startAt) {
     video.pause()
     video.playbackRate = 1
+    const vol = Number($('pVol').value) / 100
+    video.volume = Math.max(0, Math.min(1, Number.isFinite(vol) ? vol : 1))
+    video.muted = p.useMseAudio ? ($('pMuteBtn').dataset.muted === '1') : true
     p.mseQueue.length = 0
+    if (p.mseAudioQueue) p.mseAudioQueue.length = 0
     p.mseKeyframes = []
     p.sb = null
+    p.audioSb = null
     p.mseReady = false
     p.mseSeekAppended = false
+    p.mseAudioSeekAppended = false
     p.msePaintedSeek = false
     p.msePaintedAt = 0
     if (p.msePrimeWaitTimer) { clearTimeout(p.msePrimeWaitTimer); p.msePrimeWaitTimer = 0 }
     p.mseNewStart = null
     p.mseNewEnd = null
+    p.mseAudioNewStart = null
+    p.mseAudioNewEnd = null
     p.mseInFlightItem = null
+    p.mseAudioInFlightItem = null
     p.mseReusedSb = false
     p.mseInitSentStream = -1
     p.staleMseRange = null
+    p.staleMseAudioRange = null
     p.pendingClearAll = false
+    p.pendingAudioClearAll = false
     p.mseStartAt = startAt
     const MS = window.MediaSource || window.ManagedMediaSource
     if (!MS || !p.manifest?.mseType) {
@@ -13560,6 +14057,10 @@ function openPlayer (entry, at = 0) {
               p.mseNewEnd = p.mseNewEnd === null ? doneItem.end : Math.max(p.mseNewEnd, doneItem.end)
             }
           }
+          if (p.rebufferDebounceTimer && mseBufferedAhead(video.currentTime > 0 ? video.currentTime : currentMediaTime()) >= 0.12) {
+            clearTimeout(p.rebufferDebounceTimer)
+            p.rebufferDebounceTimer = 0
+          }
           finalizeMsePrimeIfReady()
           maybeExitRebuffer()
           drainMseQueue()
@@ -13569,6 +14070,42 @@ function openPlayer (entry, at = 0) {
           }
         })
         drainMseQueue()
+        if (p.useMseAudio && p.audioStream >= 0) {
+          try {
+            const asb = ms.addSourceBuffer('audio/mp4; codecs="flac"')
+            asb.mode = 'segments'
+            p.audioSb = asb
+            asb.addEventListener('updateend', () => {
+              if (player !== p || p.audioSb !== asb || p.ms?.readyState !== 'open') return
+              if (p.pendingAudioClearAll) p.pendingAudioClearAll = false
+              const doneItem = p.mseAudioInFlightItem
+              p.mseAudioInFlightItem = null
+              if (doneItem && doneItem.type === 'mseAudioSeg' && doneItem.seq === p.seq) {
+                p.mseAudioSeekAppended = true
+                if (typeof doneItem.start === 'number' && Number.isFinite(doneItem.start)) {
+                  p.mseAudioNewStart = p.mseAudioNewStart === null ? doneItem.start : Math.min(p.mseAudioNewStart, doneItem.start)
+                }
+                if (typeof doneItem.end === 'number' && Number.isFinite(doneItem.end)) {
+                  p.mseAudioNewEnd = p.mseAudioNewEnd === null ? doneItem.end : Math.max(p.mseAudioNewEnd, doneItem.end)
+                }
+              }
+              if (p.rebufferDebounceTimer && mseBufferedAhead(video.currentTime > 0 ? video.currentTime : currentMediaTime()) >= 0.12) {
+                clearTimeout(p.rebufferDebounceTimer)
+                p.rebufferDebounceTimer = 0
+              }
+              finalizeMsePrimeIfReady()
+              maybeExitRebuffer()
+              drainMseAudioQueue()
+            })
+            drainMseAudioQueue()
+          } catch {
+            p.useMseAudio = false
+            p.audioSb = null
+            video.muted = true
+            ensureFallbackAudio()
+            seekTo(currentMediaTime(), { forceFull: true })
+          }
+        }
       } catch {
         fallbackSw(currentMediaTime())
       }
@@ -13614,19 +14151,34 @@ function openPlayer (entry, at = 0) {
     try { p.sb.remove(0, cut); return true } catch { return false }
   }
 
+  function removeDisjointMseRange (now) {
+    if (!p.sb || p.ms?.readyState !== 'open' || p.sb.updating || p.sb.buffered.length <= 1) return false
+    let best = null
+    for (let i = 0; i < p.sb.buffered.length; i++) {
+      const bs = p.sb.buffered.start(i), be = p.sb.buffered.end(i)
+      if (be < now - 2 || bs > now + 6) {
+        const span = be - bs
+        if (!best || span > best.span) best = { bs, be, span }
+      }
+    }
+    if (!best) return false
+    try { p.sb.remove(best.bs, best.be); return true } catch { return false }
+  }
+
   function clearStaleMseRangeIfSafe (force = false) {
-    if (!p.staleMseRange || !p.sb || p.ms?.readyState !== 'open' || p.sb.updating) return false
+    if (!p.sb || p.ms?.readyState !== 'open' || p.sb.updating) return false
     const now = p.primed ? currentMediaTime() : p.mseStartAt
     if (!force && (!p.primed || p.mseQueue.length > 0 || (mseBufferedAhead(now) < 2.0 && !p.eof))) return false
-    const { start, end } = p.staleMseRange
-    p.staleMseRange = null
-    if (end <= now - 2 || start >= now + 6) {
-      try { p.sb.remove(start, end); return true } catch { return false }
+    if (p.staleMseRange) {
+      const { start, end } = p.staleMseRange
+      p.staleMseRange = null
+      if (end <= now - 2 || start >= now + 6) {
+        try { p.sb.remove(start, end); return true } catch {}
+      } else if (start < now - 2) {
+        try { p.sb.remove(start, now - 2); return true } catch {}
+      }
     }
-    if (start < now - 2) {
-      try { p.sb.remove(start, now - 2); return true } catch { return false }
-    }
-    return false
+    return removeDisjointMseRange(now)
   }
 
   function drainMseQueue () {
@@ -13656,12 +14208,12 @@ function openPlayer (entry, at = 0) {
             buf.__retries = (buf.__retries || 0) + 1
             retries = buf.__retries
           }
-          if (p.staleMseRange) {
+          if (p.staleMseRange || p.sb.buffered.length > 1) {
             p.mseQueue.unshift(item)
             if (clearStaleMseRangeIfSafe(true)) return
             p.mseQueue.shift()
           }
-          if (p.sb.buffered.length > 0 && retries <= 4) {
+          if (p.sb.buffered.length > 0 && retries <= 6) {
             const now = p.primed ? currentMediaTime() : p.mseStartAt
             const keepBehind = Math.max(1.5, 5 - retries)
             const b0 = p.sb.buffered.start(0)
@@ -13683,38 +14235,103 @@ function openPlayer (entry, at = 0) {
       }
       return
     }
-    if (p.primed && p.staleMseRange) clearStaleMseRangeIfSafe()
+    if (p.primed && (p.staleMseRange || p.sb.buffered.length > 1)) clearStaleMseRangeIfSafe()
   }
   p.drainMseQueue = drainMseQueue
+
+  function drainMseAudioQueue () {
+    if (!p.audioSb || p.ms?.readyState !== 'open' || p.audioSb.updating || p.pendingAudioClearAll) return
+    const now = p.primed ? currentMediaTime() : p.mseStartAt
+    if (p.primed && p.audioSb.buffered.length > 0 && p.mseAudioQueue.length === 0) {
+      if (p.staleMseAudioRange) {
+        const { start, end } = p.staleMseAudioRange
+        p.staleMseAudioRange = null
+        if (end <= now - 2 || start >= now + 6) {
+          try { p.audioSb.remove(start, end); return } catch {}
+        } else if (start < now - 2) {
+          try { p.audioSb.remove(start, now - 2); return } catch {}
+        }
+      }
+      if (p.audioSb.buffered.length > 1) {
+        for (let i = 0; i < p.audioSb.buffered.length; i++) {
+          const bs = p.audioSb.buffered.start(i), be = p.audioSb.buffered.end(i)
+          if (be < now - 2 || bs > now + 6) {
+            try { p.audioSb.remove(bs, be); return } catch {}
+          }
+        }
+      }
+      const b0 = p.audioSb.buffered.start(0)
+      if (now > 30 && b0 < now - 25) {
+        try { p.audioSb.remove(0, now - 20); return } catch {}
+      }
+    }
+    while (p.mseAudioQueue.length > 0) {
+      const item = p.mseAudioQueue.shift()
+      if (!item || (item.seq && item.seq !== p.seq)) continue
+      try {
+        p.mseAudioInFlightItem = item
+        p.audioSb.appendBuffer(item.buf)
+      } catch (err) {
+        p.mseAudioInFlightItem = null
+        if (err?.name === 'QuotaExceededError' && p.audioSb.buffered.length > 0) {
+          p.mseAudioQueue.unshift(item)
+          const b0 = p.audioSb.buffered.start(0)
+          const cut = Math.max(b0 + 0.5, now - 5)
+          if (cut > b0 + 0.2 && cut < now - 0.5) {
+            try { p.audioSb.remove(0, cut); return } catch {}
+          }
+          setTimeout(() => { if (player === p) drainMseAudioQueue() }, 200)
+          return
+        }
+        p.useMseAudio = false
+        p.audioSb = null
+        video.muted = true
+        ensureFallbackAudio()
+        seekTo(currentMediaTime(), { forceFull: true })
+      }
+      return
+    }
+  }
+  p.drainMseAudioQueue = drainMseAudioQueue
 
   function fallbackSw (atSecs) {
     if (!p.useMse && (canvas.style.display === 'block' || glCanvas.style.display === 'block')) return
     p.useMse = false
+    p.useMseAudio = false
     p.sb = null
+    p.audioSb = null
     p.ms = null
     p.mseQueue.length = 0
+    if (p.mseAudioQueue) p.mseAudioQueue.length = 0
     p.mseReady = false
     p.mseSeekAppended = false
+    p.mseAudioSeekAppended = false
     p.msePaintedSeek = false
     p.msePaintedAt = 0
     if (p.msePrimeWaitTimer) { clearTimeout(p.msePrimeWaitTimer); p.msePrimeWaitTimer = 0 }
     p.mseNewStart = null
     p.mseNewEnd = null
+    p.mseAudioNewStart = null
+    p.mseAudioNewEnd = null
     p.mseInFlightItem = null
+    p.mseAudioInFlightItem = null
     p.mseReusedSb = false
     p.mseInitSentStream = -1
     p.staleMseRange = null
+    p.staleMseAudioRange = null
     video.pause()
+    video.muted = true
     video.removeAttribute('src')
     video.load()
     if (p.msUrl) { try { URL.revokeObjectURL(p.msUrl) } catch {} p.msUrl = '' }
     video.style.display = 'none'
+    ensureFallbackAudio()
     p.allowWebCodecs = Boolean(p.manifest?.webCodecs && p.webCodecsSupported)
     p.usingWebCodecs = p.allowWebCodecs
     updateBadge()
     p.seq = ++openCounter
     resetMediaOutputs(atSecs)
-    p.worker.postMessage({ cmd: 'seek', seq: p.seq, time: atSecs, videoStream: p.videoStream, audioStream: p.audioStream, subStream: p.subStream, useMse: false, allowWebCodecs: p.allowWebCodecs })
+    p.worker.postMessage({ cmd: 'seek', seq: p.seq, time: atSecs, videoStream: p.videoStream, audioStream: p.audioStream, subStream: p.subStream, useMse: false, useMseAudio: false, allowWebCodecs: p.allowWebCodecs })
   }
   video.onerror = () => { if (player === p && p.useMse) fallbackSw(currentMediaTime()) }
 
@@ -13814,8 +14431,10 @@ function openPlayer (entry, at = 0) {
       // Prefer MSE (<video>) first whenever supported so macOS/iOS promote directly to AVSampleBufferDisplayLayer
       // (native BT.709/BT.1886 colors, 10-bit P010/HDR, zero per-frame JS copy). Fall back to WebCodecs -> WASM+GPU.
       p.useMse = Boolean(p.mseSupported)
+      p.useMseAudio = Boolean(p.useMse && p.mseAudioSupported && p.audioStream >= 0)
       p.allowWebCodecs = Boolean(!p.useMse && p.videoStream >= 0 && p.webCodecsSupported)
       p.usingWebCodecs = p.allowWebCodecs
+      if (!p.useMseAudio) ensureFallbackAudio()
       if (p.useMse) {
         setupMse(p.startAt)
       } else {
@@ -13841,22 +14460,26 @@ function openPlayer (entry, at = 0) {
         m.autoStarted.videoStream === p.videoStream &&
         m.autoStarted.audioStream === p.audioStream &&
         m.autoStarted.subStream === p.subStream &&
-        Boolean(m.autoStarted.useMse) === Boolean(p.useMse)
+        Boolean(m.autoStarted.useMse) === Boolean(p.useMse) &&
+        Boolean(m.autoStarted.useMseAudio) === Boolean(p.useMseAudio)
       )
       if (!autoMatched) {
-        worker.postMessage({ cmd: 'start', seq: p.seq, time: p.startAt, videoStream: p.videoStream, audioStream: p.audioStream, subStream: p.subStream, useMse: p.useMse, allowWebCodecs: p.allowWebCodecs })
+        worker.postMessage({ cmd: 'start', seq: p.seq, time: p.startAt, videoStream: p.videoStream, audioStream: p.audioStream, subStream: p.subStream, useMse: p.useMse, useMseAudio: p.useMseAudio, allowWebCodecs: p.allowWebCodecs })
       }
     } else if (m.type === 'webCodecsError') {
       p.webCodecsSupported = false
       p.allowWebCodecs = false
       p.usingWebCodecs = false
       p.useMse = Boolean(p.mseSupported)
+      p.useMseAudio = Boolean(p.useMse && p.mseAudioSupported && p.audioStream >= 0)
       updateBadge()
       seekTo(currentMediaTime(), { forceFull: true })
     } else if (m.type === 'mseInit' || m.type === 'mseSeg') {
       if (m.type === 'mseInit') p.mseInitSentStream = p.videoStream
-      if (m.type === 'mseSeg' && typeof m.maxEvictCap === 'number' && m.maxEvictCap > 0) {
-        p.rustMaxEvictCap = m.maxEvictCap
+      if (m.type === 'mseSeg') {
+        if (typeof m.maxEvictCap === 'number' && m.maxEvictCap > 0) p.rustMaxEvictCap = m.maxEvictCap
+        if (typeof m.netBps === 'number' && m.netBps > 0) p.measuredNetBps = m.netBps
+        if (typeof m.srttMs === 'number' && m.srttMs > 0) p.measuredSrttMs = m.srttMs
       }
       p.mseQueue.push({
         type: m.type,
@@ -13867,22 +14490,36 @@ function openPlayer (entry, at = 0) {
         retries: 0
       })
       drainMseQueue()
+    } else if (m.type === 'mseAudioInit' || m.type === 'mseAudioSeg') {
+      p.mseAudioQueue.push({
+        type: m.type,
+        seq: m.seq || p.seq,
+        start: typeof m.start === 'number' ? m.start : null,
+        end: typeof m.end === 'number' ? m.end : null,
+        buf: m.buf
+      })
+      drainMseAudioQueue()
     } else if (m.type === 'mseCtrl') {
       if (typeof m.maxEvictCap === 'number' && m.maxEvictCap > 0) p.rustMaxEvictCap = m.maxEvictCap
-      if (m.exitRebuffer && p.rebuffering) applyRebufferExit(m.snapTo)
+      if (m.exitRebuffer && p.rebuffering) {
+        const needSec = computeRebufferExitSec(p)
+        const ahead = mseBufferedAhead(p.freeBaseMedia)
+        if (p.eof || ahead >= needSec) applyRebufferExit(m.snapTo)
+      }
       if (m.evictTo > 0 && p.useMse) {
         if (!applyMseEvict(m.evictTo)) p.pendingEvictTo = m.evictTo
       }
-      if (p.useMse && p.primed && !p.paused && !p.rebuffering && !video.seeking) {
-        if (m.snapTo >= 0) {
+      if (p.useMse && !p.useMseAudio && p.primed && !p.paused && !p.rebuffering && !video.seeking) {
+        // enforceMseAvSync is the sole owner of playbackRate nudging (preventing dual-controller
+        // 1.05 <-> 1.00 ping-ponging); mseCtrl only performs catastrophic hard-sync snaps when
+        // the target has >=0.50 s buffered ahead so it never seeks into HAVE_METADATA (rs=1).
+        if (m.snapTo >= 0 && Math.abs(video.currentTime - m.snapTo) > 1.2 && mseBufferedAhead(m.snapTo) >= 0.5) {
           p.drainMseQueue?.()
           p.lastHardSync = performance.now()
           p.lastMseTime = m.snapTo
           p.lastMseAdvanceWall = p.lastHardSync
           try { video.currentTime = m.snapTo } catch {}
           if (video.paused) video.play().catch(() => {})
-        } else if (typeof m.rate === 'number' && m.rate > 0 && Math.abs(video.playbackRate - m.rate) > 0.005) {
-          video.playbackRate = m.rate
         }
       }
     } else if (m.type === 'returnCtrl') {
@@ -13897,7 +14534,17 @@ function openPlayer (entry, at = 0) {
         p.lastHardSync = performance.now()
       } else if (m.mode === 3) {
         p.pendingReturnSnap = false
-        seekTo(m.target, { forceFull: true })
+        if (p.useMse) {
+          const pf = performance.now()
+          if (p.mseQueue.length > 0 || p.sb?.updating || mseBufferedAhead(m.target) > 0.05) {
+            p.pendingReturnSnap = true
+          } else if ((pf - (p.lastReturnSeekWall || 0)) > 8000) {
+            p.lastReturnSeekWall = pf
+            seekTo(m.target, { forceFull: true })
+          }
+        } else {
+          seekTo(m.target, { forceFull: true })
+        }
       } else {
         p.pendingReturnSnap = false
         if (p.useMse) {
@@ -13930,18 +14577,33 @@ function openPlayer (entry, at = 0) {
       if (p.drawnFrames === 0) drawSwFrame(p.swFrames[0])
       tryPrime()
     } else if (m.type === 'audioChunk' && m.samples > 0) {
-      if (!p.primed) {
-        p.pendingAudio.push(m)
-        tryPrime()
+      if (p.useMseAudio) {
+        recycleAudioBuf(m)
       } else {
-        scheduleAudioChunk(m)
-        if (p.rebuffering) maybeExitRebuffer()
+        ensureFallbackAudio()
+        if (!p.primed || p.primingAudioFlush || p.audioResuming || p.pendingAudio.length > 0) {
+          p.pendingAudio.push(m)
+          if (!p.primed) tryPrime()
+        } else {
+          scheduleAudioChunk(m)
+          if (p.rebuffering) maybeExitRebuffer()
+        }
       }
     } else if (m.type === 'subText') {
       p.subCues.push({ kind: 'text', start: m.start, end: m.end, text: m.text })
     } else if (m.type === 'subBitmap') {
       normalizeBitmapSubRgba(m.buf, (m.end || 0) - (m.start || 0))
-      p.subCues.push({ kind: 'bitmap', start: m.start, end: m.end, x: m.x, y: m.y, w: m.w, h: m.h, cw: m.cw, ch: m.ch, buf: m.buf })
+      const cue = { kind: 'bitmap', start: m.start, end: m.end, x: m.x, y: m.y, w: m.w, h: m.h, cw: m.cw, ch: m.ch, buf: m.buf, bitmap: null, closed: false }
+      if (m.w > 0 && m.h > 0 && m.buf && typeof createImageBitmap === 'function' && typeof ImageData === 'function') {
+        try {
+          createImageBitmap(new ImageData(new Uint8ClampedArray(m.buf), m.w, m.h)).then(bmp => {
+            if (cue.closed || player !== p) { try { bmp.close() } catch {} return }
+            cue.bitmap = bmp
+            cue.buf = null
+          }).catch(() => {})
+        } catch {}
+      }
+      p.subCues.push(cue)
     } else if (m.type === 'subNeedsFull') {
       if (player === p) {
         seekTo(currentMediaTime(), { forceFull: true })
@@ -14167,9 +14829,14 @@ function openPlayer (entry, at = 0) {
     if (p.primed && p.useMse && p.mseReady && !p.paused && !p.rebuffering) {
       const vt = video.currentTime
       if (vt > p.lastMseTime) {
-        p.consumedVideoSec += Math.min(1.0, vt - p.lastMseTime)
+        const dt = Math.min(1.0, vt - p.lastMseTime)
+        p.consumedVideoSec += dt
+        if (p.useMseAudio) p.consumedAudioSec += dt
         p.lastMseTime = vt
         p.lastMseAdvanceWall = pf
+        if (p.rebufStreak > 0 && p.rebufLastExitWall > 0 && (pf - p.rebufLastExitWall) >= 30000) {
+          p.rebufStreak = 0
+        }
         if (!video.seeking && video.readyState >= 2 && $('pStatus').textContent === 'Buffering…') {
           $('pStatus').style.display = 'none'
         }
@@ -14179,32 +14846,63 @@ function openPlayer (entry, at = 0) {
     }
     let activeBmp = null
     if (p.subCues.length > 0) {
-      p.subCues = p.subCues.filter(c => c.end >= now - 2)
-      const activeTexts = []
-      for (const c of p.subCues) {
+      let writeIdx = 0
+      const expireAt = now - 2
+      for (let i = 0; i < p.subCues.length; i++) {
+        const c = p.subCues[i]
+        if (c.end < expireAt) {
+          c.closed = true
+          if (c.bitmap) { try { c.bitmap.close() } catch {} c.bitmap = null }
+          continue
+        }
+        if (writeIdx !== i) p.subCues[writeIdx] = c
+        writeIdx++
+      }
+      if (writeIdx !== p.subCues.length) p.subCues.length = writeIdx
+      let activeTexts = null
+      for (let i = 0; i < p.subCues.length; i++) {
+        const c = p.subCues[i]
         if (now >= c.start && now <= c.end) {
-          if (c.kind === 'text') activeTexts.push(c.text)
-          else activeBmp = c
+          if (c.kind === 'text') {
+            if (!activeTexts) activeTexts = [c.text]
+            else activeTexts.push(c.text)
+          } else {
+            activeBmp = c
+          }
         }
       }
-      const joined = activeTexts.join('\\n')
+      const joined = activeTexts ? activeTexts.join('\\n') : ''
       if ($('pSubText').textContent !== joined) $('pSubText').textContent = joined
     } else if ($('pSubText').textContent) {
       $('pSubText').textContent = ''
     }
     if (activeBmp !== p.lastSubBmp) {
       p.lastSubBmp = activeBmp
-      if (activeBmp) {
+      const hasPixels = Boolean(activeBmp && activeBmp.w > 0 && activeBmp.h > 0)
+      if (hasPixels) {
+        let resized = false
         if (subCanvas.width !== activeBmp.cw || subCanvas.height !== activeBmp.ch) {
           subCanvas.width = activeBmp.cw
           subCanvas.height = activeBmp.ch
+          p.lastSubRect = null
+          resized = true
         }
-        subCtx.clearRect(0, 0, subCanvas.width, subCanvas.height)
-        if (activeBmp.w > 0 && activeBmp.h > 0) {
+        if (!resized && p.lastSubRect) {
+          subCtx.clearRect(p.lastSubRect.x, p.lastSubRect.y, p.lastSubRect.w, p.lastSubRect.h)
+        }
+        if (activeBmp.bitmap) {
+          subCtx.drawImage(activeBmp.bitmap, activeBmp.x, activeBmp.y)
+        } else if (activeBmp.buf) {
           subCtx.putImageData(new ImageData(new Uint8ClampedArray(activeBmp.buf), activeBmp.w, activeBmp.h), activeBmp.x, activeBmp.y)
         }
-      } else if (subCanvas.width > 0 && subCanvas.height > 0) {
-        subCtx.clearRect(0, 0, subCanvas.width, subCanvas.height)
+        p.lastSubRect = { x: activeBmp.x, y: activeBmp.y, w: activeBmp.w, h: activeBmp.h }
+        if (subCanvas.style && subCanvas.style.visibility !== 'visible') subCanvas.style.visibility = 'visible'
+      } else {
+        if (p.lastSubRect && subCanvas.width > 0 && subCanvas.height > 0) {
+          subCtx.clearRect(p.lastSubRect.x, p.lastSubRect.y, p.lastSubRect.w, p.lastSubRect.h)
+        }
+        p.lastSubRect = null
+        if (subCanvas.style && subCanvas.style.visibility !== 'hidden') subCanvas.style.visibility = 'hidden'
       }
     }
 
@@ -14240,7 +14938,7 @@ function openPlayer (entry, at = 0) {
     }
     p.lastTickWall = pf
     // macOS throttles covered windows to ~0.5 Hz rAF (~1.8 s gap); only clear occlusion on real 60 Hz cadence or focus.
-    if (p.windowOccluded && (document.hasFocus() || (prevTickGap > 0 && prevTickGap < 250))) {
+    if (p.windowOccluded && (document.hasFocus() || (prevTickGap > 0 && prevTickGap < (p.useMse ? 60 : 250)))) {
       resyncOnReturn(true)
     }
     if (p.primed && !p.paused && !p.seeking && !p.useMse && !p.eof && p.swFrames.length === 0 &&
@@ -14294,21 +14992,31 @@ function openPlayer (entry, at = 0) {
     p.consumedVideoSec = 0
     p.consumedAudioSec = 0
     syncWorkerClock(currentMediaTime(), !p.paused, { cmd: 'consumed', videoSec: vSec, audioSec: aSec })
+    enforceMseAvSync()
   }, 250)
 
   const vid = $('pVideo')
   if (vid) {
     vid.addEventListener('waiting', () => {
-      if (player !== p || !p.useMse || document.hidden || effectiveHidden() || vid.seeking || p.mseQueue.length > 0) return
+      if (player !== p || !p.useMse || document.hidden || effectiveHidden() || vid.seeking || p.mseQueue.length > 0 || p.sb?.updating || p.mseInFlightItem) return
+      if (p.useMseAudio && (p.mseAudioQueue.length > 0 || p.audioSb?.updating || p.mseAudioInFlightItem)) return
       if (p.primedAt && (performance.now() - p.primedAt) < 350) return
       if (p.lastTickWall && performance.now() - p.lastTickWall > 200) return
       const checkAt = video.currentTime > 0 ? video.currentTime : currentMediaTime()
-      for (let i = 0; i < vid.buffered.length; i++) {
-        if (checkAt >= vid.buffered.start(i) && checkAt + 0.06 <= vid.buffered.end(i)) return
-      }
-      enterRebuffer()
+      if (mseBufferedAhead(checkAt) >= 0.06) return
+      if (p.rebufferDebounceTimer) return
+      p.rebufferDebounceTimer = setTimeout(() => {
+        p.rebufferDebounceTimer = 0
+        if (player !== p || !p.useMse || p.paused || p.rebuffering || p.seeking || p.eof || document.hidden || effectiveHidden() || vid.seeking) return
+        if (p.mseQueue.length > 0 || p.sb?.updating || p.mseInFlightItem) return
+        if (p.useMseAudio && (p.mseAudioQueue.length > 0 || p.audioSb?.updating || p.mseAudioInFlightItem)) return
+        const nowAt = video.currentTime > 0 ? video.currentTime : currentMediaTime()
+        if (mseBufferedAhead(nowAt) >= 0.08 || video.readyState >= 3) return
+        enterRebuffer()
+      }, 180)
     }, { signal: p.domAbort.signal })
     vid.addEventListener('playing', () => {
+      if (p.rebufferDebounceTimer) { clearTimeout(p.rebufferDebounceTimer); p.rebufferDebounceTimer = 0 }
       if (player === p && !p.rebuffering && $('pStatus').textContent === 'Buffering…') hideStatus()
     }, { signal: p.domAbort.signal })
   }
@@ -14336,11 +15044,18 @@ function togglePlay () {
   showPlayerChrome()
   if (player.paused) {
     hideAudioUnlockPrompt()
-    rampAndSuspendAudio(player)
+    if (!player.useMseAudio) rampAndSuspendAudio(player)
     if (player.useMse) $('pVideo').pause()
     player.syncWorkerClock?.(now, false)
   } else {
-    resumeAndRampAudio(player, targetAudioVolume())
+    if (!player.useMseAudio) {
+      resumeAndRampAudio(player, targetAudioVolume(), () => {
+        if (player && !player.paused && !player.rebuffering && player.primed && player.pendingAudio.length > 0) {
+          const batch = player.pendingAudio.splice(0, player.pendingAudio.length)
+          for (const chunk of batch) player.scheduleAudioChunk?.(chunk)
+        }
+      })
+    }
     ensureAudioRunning(player)
     if (player.useMse && player.primed) $('pVideo').play().catch(() => {})
     if (player.primed) player.syncWorkerClock?.(now, true)
@@ -14390,6 +15105,7 @@ function seekTo (targetSecs, opts = {}) {
     audioStream: player.audioStream,
     subStream: player.subStream,
     useMse: player.useMse,
+    useMseAudio: player.useMseAudio,
     allowWebCodecs: player.allowWebCodecs
   })
 }
@@ -14551,16 +15267,21 @@ if ($('pQualSel')) {
 $('pAudioSel').onchange = () => {
   if (!player) return
   player.audioStream = Number($('pAudioSel').value)
+  player.useMseAudio = Boolean(player.useMse && player.mseAudioSupported && player.audioStream >= 0)
   seekTo(player.currentMediaTime ? player.currentMediaTime() : (player.freeBaseMedia || 0), { forceFull: true })
 }
 $('pSubSel').onchange = () => {
   if (!player) return
   player.subBackfillRetryKey = ''
   player.subStream = Number($('pSubSel').value)
+  for (const c of player.subCues) { c.closed = true; try { c.bitmap?.close?.() } catch {} }
   player.subCues.length = 0
+  player.lastSubBmp = null
+  player.lastSubRect = null
   $('pSubText').textContent = ''
   const sc = $('pSubCanvas')
   if (sc && sc.width > 0 && sc.height > 0) sc.getContext('2d')?.clearRect(0, 0, sc.width, sc.height)
+  if (sc?.style) sc.style.visibility = 'hidden'
   const now = player.currentMediaTime ? player.currentMediaTime() : (player.freeBaseMedia || 0)
   if (player.manifest && player.primed && player.worker) {
     player.worker.postMessage({ cmd: 'setSub', seq: player.seq, subStream: player.subStream, time: now })
@@ -14628,6 +15349,7 @@ function resyncOnReturn (fromHidden = false) {
     const v = $('pVideo')
     v.playbackRate = 1
     p.drainMseQueue?.()
+    if (p.useMseAudio) p.drainMseAudioQueue?.()
     if (v.paused) v.play().catch(() => {})
   }
   p.returnSyncPending = true

@@ -29,6 +29,7 @@ internal object LocalStreamProxy {
         val url: String = "",
         val userAgent: String = "",
         val localFile: File? = null,
+        @Volatile var resolvedUrl: String = "",
         @Volatile var contentLength: Long = -1L,
         @Volatile var contentType: String = "audio/mp4",
         @Volatile var touchedAt: Long = 0L,
@@ -171,16 +172,30 @@ internal object LocalStreamProxy {
             }
 
             if (method == "HEAD") {
+                var probeStatus = 200
                 if (target.contentLength <= 0L) {
-                    probeTarget(target)
+                    probeStatus = probeTarget(target)
                 }
                 val total = target.contentLength
+                if (probeStatus !in 200..299 || total <= 0L) {
+                    val status = if (probeStatus in 400..599) probeStatus else 502
+                    val text = when (status) {
+                        403 -> "Forbidden"
+                        404 -> "Not Found"
+                        410 -> "Gone"
+                        429 -> "Too Many Requests"
+                        503 -> "Service Unavailable"
+                        else -> "Bad Gateway"
+                    }
+                    writeSimpleStatus(output, status, text)
+                    return
+                }
                 val contentType = target.contentType
                 val sb = StringBuilder()
                 sb.append("HTTP/1.1 200 OK\r\n")
                 sb.append("Content-Type: $contentType\r\n")
                 sb.append("Accept-Ranges: bytes\r\n")
-                if (total > 0L) sb.append("Content-Length: $total\r\n")
+                sb.append("Content-Length: $total\r\n")
                 sb.append("Connection: close\r\n\r\n")
                 output.write(sb.toString().toByteArray(Charsets.US_ASCII))
                 output.flush()
@@ -368,11 +383,13 @@ internal object LocalStreamProxy {
         return start to end
     }
 
-    private fun probeTarget(target: Target) {
+    private fun probeTarget(target: Target): Int {
         var conn: HttpURLConnection? = null
+        var lastStatus = 502
         try {
             conn = openUpstream(target, "bytes=0-1023")
             val code = conn.responseCode
+            lastStatus = code
             val ct = conn.contentType?.substringBefore(';')?.trim()
             if (!ct.isNullOrBlank()) {
                 target.contentType = ct
@@ -394,10 +411,36 @@ internal object LocalStreamProxy {
             }
             runCatching { conn.inputStream.close() }
         } catch (_: Exception) {
-            // Ignore probe error; fallback to direct passthrough.
+            return 502
         } finally {
             runCatching { conn?.disconnect() }
         }
+        if (target.contentLength > 0L && lastStatus in 200..299) {
+            return 200
+        }
+        // Fallback: if Range GET returned 200 without Content-Length or 416, probe with upstream HEAD.
+        if (lastStatus == 200 || lastStatus == 416) {
+            var headConn: HttpURLConnection? = null
+            try {
+                headConn = openUpstream(target, range = null, initialMethod = "HEAD")
+                val headCode = headConn.responseCode
+                lastStatus = headCode
+                if (headCode in 200..299) {
+                    val ct = headConn.contentType?.substringBefore(';')?.trim()
+                    if (!ct.isNullOrBlank()) target.contentType = ct
+                    val cl = headConn.contentLengthLong
+                    if (cl > 0L) {
+                        target.contentLength = cl
+                        return 200
+                    }
+                }
+            } catch (_: Exception) {
+                return 502
+            } finally {
+                runCatching { headConn?.disconnect() }
+            }
+        }
+        return lastStatus
     }
 
     private fun serveSingleSpan(
@@ -512,9 +555,9 @@ internal object LocalStreamProxy {
         }
     }
 
-    private fun openUpstream(target: Target, range: String?): HttpURLConnection {
-        var currentUrl = target.url
-        var method = "GET"
+    private fun openUpstream(target: Target, range: String?, initialMethod: String = "GET"): HttpURLConnection {
+        var currentUrl = target.resolvedUrl.ifBlank { target.url }
+        var method = initialMethod
         var redirects = 0
         while (true) {
             val conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
@@ -541,6 +584,9 @@ internal object LocalStreamProxy {
                 code == 307 ||
                 code == 308
             if (!isRedirect || redirects >= MAX_REDIRECTS) {
+                if (code in 200..299 && currentUrl != target.url) {
+                    target.resolvedUrl = currentUrl
+                }
                 return conn
             }
             val location = conn.getHeaderField("Location")?.trim()

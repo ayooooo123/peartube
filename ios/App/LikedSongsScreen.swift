@@ -212,8 +212,7 @@ struct LikedSongsContent: View {
                             .font(.headline.weight(.semibold))
                             .foregroundStyle(PTColor.ink)
                             .frame(width: 40, height: 40)
-                            .background(PTColor.surface, in: Circle())
-                            .overlay(Circle().strokeBorder(PTColor.line, lineWidth: 1))
+                            .background(PTColor.raised, in: Circle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("Back")
@@ -275,7 +274,6 @@ struct LikedSongsContent: View {
                             .frame(maxWidth: .infinity)
                             .frame(height: 44)
                             .background(PTColor.raised, in: Capsule())
-                            .overlay(Capsule().strokeBorder(PTColor.line, lineWidth: 1))
                     }
                     .buttonStyle(.plain)
                     .disabled(visibleSongs.isEmpty)
@@ -322,8 +320,7 @@ struct LikedSongsContent: View {
             }
             .padding(.horizontal, 12)
             .frame(height: 34)
-            .background(PTColor.surface, in: Capsule())
-            .overlay(Capsule().strokeBorder(PTColor.line, lineWidth: 1))
+            .background(PTColor.raised, in: Capsule())
         }
         .accessibilityLabel("Sort liked songs")
         .accessibilityIdentifier("liked.sort")
@@ -348,7 +345,6 @@ struct LikedSongsContent: View {
                 .foregroundStyle(PTColor.ink)
                 .frame(width: 44, height: 44)
                 .background(PTColor.raised, in: Circle())
-                .overlay(Circle().strokeBorder(PTColor.line, lineWidth: 1))
         }
         .accessibilityLabel("Sort liked songs")
         .accessibilityIdentifier("liked.sort")
@@ -375,8 +371,7 @@ struct LikedSongsContent: View {
             }
             .padding(.horizontal, 12)
             .frame(height: 40)
-            .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.control, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: PTRadius.control, style: .continuous).strokeBorder(PTColor.line, lineWidth: 1))
+            .ptFieldChrome()
             .padding(.horizontal, 16)
 
             let showSourceFacets = inLibraryCount > 0 && inLibraryCount < model.likedSongs.count
@@ -412,8 +407,7 @@ struct LikedSongsContent: View {
                 .foregroundStyle(selected ? PTColor.pearlInk : PTColor.dim)
                 .padding(.horizontal, 12)
                 .frame(height: 30)
-                .background(selected ? PTColor.pearl : Color.clear, in: Capsule())
-                .overlay(Capsule().strokeBorder(selected ? PTColor.pearl : PTColor.line, lineWidth: 1))
+                .background(selected ? PTColor.pearl : PTColor.raised, in: Capsule())
         }
         .buttonStyle(.plain)
         .accessibilityAddTraits(selected ? .isSelected : [])
@@ -568,7 +562,7 @@ struct LikedSongsContent: View {
         .background(PTColor.raised, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(PTColor.line, lineWidth: 1)
+                .strokeBorder(PTColor.floatEdge, lineWidth: PTStroke.hairline)
         )
         .shadow(color: .black.opacity(0.36), radius: 12, y: 6)
     }

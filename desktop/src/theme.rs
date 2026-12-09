@@ -2,16 +2,50 @@
 //! grounds, warm pearl highlights, luminous violet accent, and refined 12px radii.
 
 use gpui_kit::component::{Theme, ThemeMode};
-use gpui_kit::{App, ColorSpace, Hsla, IntoElement, ParentElement, Styled, div, hsla, linear_color_stop, linear_gradient, px, relative, rgb};
+use gpui_kit::{App, ColorSpace, Div, Hsla, IntoElement, ParentElement, Styled, div, hsla, linear_color_stop, linear_gradient, px, relative, rgb};
 
 include!("tokens_gen.rs");
 
-/// Subtle translucent glass surface fill and hairline border for floating LUMEN pills & popovers.
+/// Subtle translucent glass surface fills for floating LUMEN pills & popovers.
 pub const GLASS_BG: Hsla = Hsla { h: 228.0 / 360.0, s: 0.24, l: 0.14, a: 0.72 };
 pub const GLASS_PANEL_BG: Hsla = Hsla { h: 228.0 / 360.0, s: 0.26, l: 0.08, a: 0.94 };
-pub const GLASS_BORDER: Hsla = Hsla { h: 0.0, s: 0.0, l: 1.0, a: 0.10 };
-pub const HAIRLINE_SUBTLE: Hsla = Hsla { h: 0.0, s: 0.0, l: 1.0, a: 0.08 };
-pub const HAIRLINE_BRIGHT: Hsla = Hsla { h: 0.0, s: 0.0, l: 1.0, a: 0.22 };
+
+/// Dense list and header separator hairline (`DIVIDER` at `DIVIDER_ALPHA`).
+#[allow(dead_code)]
+pub fn divider() -> Hsla {
+    Hsla::from(rgb(DIVIDER)).opacity(DIVIDER_ALPHA)
+}
+
+/// WCAG 1.4.11 resting boundary for text inputs (`FIELD_EDGE`, >= 3:1 on dark surfaces).
+#[allow(dead_code)]
+pub fn field_edge() -> Hsla {
+    rgb(FIELD_EDGE).into()
+}
+
+/// Faint optical hairline framing bare artwork against dark grounds (`ART_EDGE` at `ART_EDGE_ALPHA`).
+#[allow(dead_code)]
+pub fn art_edge() -> Hsla {
+    Hsla::from(rgb(ART_EDGE)).opacity(ART_EDGE_ALPHA)
+}
+
+/// 1px boundary for unscrimmed floating surfaces (`FLOAT_EDGE` at `FLOAT_EDGE_ALPHA`).
+#[allow(dead_code)]
+pub fn float_edge() -> Hsla {
+    Hsla::from(rgb(FLOAT_EDGE)).opacity(FLOAT_EDGE_ALPHA)
+}
+
+/// High-contrast hairline for controls drawn over video or hero art (`OVER_VIDEO_EDGE` at `OVER_VIDEO_EDGE_ALPHA`).
+#[allow(dead_code)]
+pub fn over_video_edge() -> Hsla {
+    Hsla::from(rgb(OVER_VIDEO_EDGE)).opacity(OVER_VIDEO_EDGE_ALPHA)
+}
+
+/// Borderless resting card surface (`CARD_ELEVATED`, 1.25:1 against `BG`).
+/// Nested child blocks inside a `card_surface()` must step down to `CARD` or `BG`.
+#[allow(dead_code)]
+pub fn card_surface() -> Div {
+    div().bg(rgb(CARD_ELEVATED))
+}
 
 #[allow(dead_code)]
 pub fn glass_pill_bg() -> Hsla {
@@ -69,8 +103,8 @@ pub fn apply(cx: &mut App) {
         theme.background = color(BG);
         theme.foreground = color(INK);
         theme.muted_foreground = color(DIM);
-        theme.border = color(LINE);
-        theme.input = color(LINE);
+        theme.border = divider();
+        theme.input = field_edge();
         theme.popover = color(CARD_ELEVATED);
         let brand = color(BRAND);
         theme.primary = brand;

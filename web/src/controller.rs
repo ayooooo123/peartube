@@ -326,9 +326,9 @@ impl StreamCache {
         }
         if idx == 0 && b.valid_len > 0 {
             let keep = b.valid_len.min(HEAD_PROBE_KEEP_BYTES);
-            if self.head_probe.len() < keep {
-                self.head_probe.clear();
-                self.head_probe.extend_from_slice(&b.data[..keep]);
+            let cur = self.head_probe.len();
+            if cur < keep {
+                self.head_probe.extend_from_slice(&b.data[cur..keep]);
             }
         }
         if self.waiting_for_block == idx as i32 && b.valid_len > 0 {
@@ -649,7 +649,7 @@ impl StreamCache {
         } else if partial_covers_off && partial_end > blk_end {
             262_144
         } else if cur_blk > 0 {
-            786_432
+            if stream_len >= 500_000_000 { 655_360 } else { 393_216 }
         } else {
             393_216
         };
@@ -685,7 +685,8 @@ impl StreamCache {
                 };
                 target.min(rem_to_eof)
             } else {
-                786_432usize.min(rem_to_eof)
+                let target = if stream_len >= 500_000_000 { 655_360 } else { 393_216 };
+                target.min(rem_to_eof)
             }
         } else if partial_tail_inflight {
             393_216usize.min(rem_to_eof)
@@ -749,6 +750,89 @@ impl StreamCache {
 
     pub(crate) fn hidden_clear(&mut self) {
         self.hidden_in_flight.clear();
+    }
+
+    pub(crate) fn has_cached_offset(&self, off: u64) -> bool {
+        if off < self.head_probe.len() as u64 {
+            return true;
+        }
+        let partial_end = self.partial_start.saturating_add(self.partial_data.len() as u64);
+        if !self.partial_data.is_empty() && off >= self.partial_start && off < partial_end {
+            return true;
+        }
+        let blk = (off / STREAM_BLOCK_BYTES) as u32;
+        let boff = (off - u64::from(blk) * STREAM_BLOCK_BYTES) as usize;
+        self.blocks
+            .iter()
+            .any(|b| b.idx == blk && boff < b.valid_len)
+    }
+
+    /// Scans cached RAM blocks (ascending from the earliest cached playback block >= `min_off`)
+    /// for a valid Matroska Cluster EBML header (`1F 43 B6 75` + VINT size + `E7` Timecode).
+    /// Used by `backfill_subtitles_from_cache` when the original seek cue block has been evicted.
+    pub(crate) fn find_earliest_cached_mkv_cluster(&self, min_off: u64) -> Option<u64> {
+        let mut blks: Vec<(u32, usize)> = self
+            .blocks
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| {
+                b.idx > 0
+                    && b.valid_len >= 16
+                    && u64::from(b.idx) * STREAM_BLOCK_BYTES + (b.valid_len as u64) > min_off
+            })
+            .map(|(slot, b)| (b.idx, slot))
+            .collect();
+        blks.sort_unstable_by_key(|&(idx, _)| idx);
+        // Pick the earliest block in the contiguous run containing `last_read_offset` so the
+        // cache-only demuxer can walk forward across cached blocks without hitting an eviction gap.
+        let read_blk = if self.last_read_offset >= 0 {
+            Some((self.last_read_offset as u64 / STREAM_BLOCK_BYTES) as u32)
+        } else {
+            None
+        };
+        let start_pos = if let Some(rb) = read_blk {
+            if let Some(mut p) = blks.iter().position(|&(idx, _)| idx == rb) {
+                while p > 0 && blks[p - 1].0 + 1 == blks[p].0 {
+                    p -= 1;
+                }
+                p
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        for &(idx, slot) in &blks[start_pos..] {
+            let b = &self.blocks[slot];
+            let block_start = u64::from(idx) * STREAM_BLOCK_BYTES;
+            let data = &b.data[..b.valid_len];
+            let scan_from = min_off.saturating_sub(block_start) as usize;
+            if scan_from + 12 > data.len() {
+                continue;
+            }
+            let mut i = scan_from;
+            while i + 12 <= data.len() {
+                if data[i] == 0x1F
+                    && data[i + 1] == 0x43
+                    && data[i + 2] == 0xB6
+                    && data[i + 3] == 0x75
+                {
+                    let vint = data[i + 4];
+                    if vint != 0 {
+                        let vint_len = (vint.leading_zeros() as usize) + 1;
+                        let body = i + 4 + vint_len;
+                        if vint_len <= 8 && body + 2 <= data.len() {
+                            let end = (body + 16).min(data.len());
+                            if data[body..end].contains(&0xE7) {
+                                return Some(block_start + i as u64);
+                            }
+                        }
+                    }
+                }
+                i += 1;
+            }
+        }
+        None
     }
 }
 
@@ -1078,18 +1162,18 @@ impl PlayerController {
                     snap_to = now.max(b0 + 0.02);
                 }
             }
-        } else if !in_grace && (drift.abs() > 1.2 || (mse_stalled && drift.abs() > 0.35)) && can_hard_sync {
-            if b0.is_finite() && b_end.is_finite() && now + 0.35 >= b0 && now + 0.20 <= b_end {
+        } else if !in_grace
+            && (drift.abs() > 1.2 || (mse_stalled && drift.abs() > 0.35))
+            && can_hard_sync
+            && mse_buffered_ahead_sec >= 0.50
+        {
+            if b0.is_finite() && b_end.is_finite() && now + 0.35 >= b0 && now + 0.50 <= b_end {
                 snap_to = now.max(b0 + 0.02);
             }
         } else if !in_grace && ready_state >= 2 {
-            playback_rate = if drift > 0.22 {
-                0.95
-            } else if drift > 0.070 {
+            playback_rate = if drift > 0.11 {
                 0.98
-            } else if drift < -0.22 {
-                1.05
-            } else if drift < -0.070 {
+            } else if drift < -0.11 && mse_buffered_ahead_sec >= 0.80 {
                 1.02
             } else {
                 1.0

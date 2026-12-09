@@ -306,7 +306,11 @@ export async function runExternalConnectionTest({
   if (kind === 'indexer') {
     const existing = id ? saved.indexers.find((i) => i.id === id) : null
     const merged = { ...existing, ...item, apiKey: item.apiKey || existing?.apiKey || '' }
-    return testIndexer(merged, { timeoutMs: 10_000, allowPrivate: allowPrivateUrls })
+    return testIndexer(merged, {
+      timeoutMs: 10_000,
+      allowPrivate: allowPrivateUrls,
+      allowLan: true
+    })
   }
   if (kind === 'usenet') {
     const existing = id ? saved.usenet.servers.find((s) => s.id === id) : null
@@ -325,7 +329,8 @@ export async function runExternalConnectionTest({
     const res = await httpJson(`${url}/v1/status`, {
       headers,
       timeoutMs: 8_000,
-      allowPrivate: allowPrivateUrls
+      allowPrivate: allowPrivateUrls,
+      allowLan: true
     })
     if (res.status !== 200 || !res.data?.tracker)
       throw new Error(`Home relay answered HTTP ${res.status}`)

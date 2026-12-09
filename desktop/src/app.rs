@@ -9375,9 +9375,9 @@ impl PearTube {
             .w(px(368.))
             .rounded(px(16.))
             .overflow_hidden()
-            .bg(hsla(228. / 360., 0.24, 0.08, 0.96))
+            .bg(rgb(crate::theme::CARD_ELEVATED))
             .border_1()
-            .border_color(hsla(0., 0., 1., 0.16))
+            .border_color(crate::theme::float_edge())
             .shadow_2xl()
             .on_mouse_down(
                 MouseButton::Left,
@@ -9403,7 +9403,7 @@ impl PearTube {
                     .justify_between()
                     .gap_2()
                     .border_b_1()
-                    .border_color(hsla(0., 0., 1., 0.08))
+                    .border_color(crate::theme::divider())
                     .cursor_grab()
                     .child(
                         h_flex()

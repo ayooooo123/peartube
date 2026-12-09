@@ -28,8 +28,8 @@ use crate::receiver_state::{
     first_episode_for_season, format_bytes, matches_query_words, seasons_for_episodes,
 };
 use crate::theme::{
-    ACCENT, BRAND, BRAND_HOVER, CARD, CARD_ELEVATED, DANGER, DIM, GLASS_BG, GLASS_BORDER, INK,
-    LINE, PEARL, RING, WARN,
+    ACCENT, BRAND, BRAND_HOVER, CARD, CARD_ELEVATED, DANGER, DIM, GLASS_BG, INK,
+    PEARL, RING, WARN, art_edge, divider,
 };
 
 pub const DISCOVER_LISTS: &[(&str, &str)] = &[
@@ -45,7 +45,7 @@ pub fn focus_ring(focused: bool) -> Hsla {
     if focused {
         rgb(RING).into()
     } else {
-        rgb(LINE).into()
+        transparent_black()
     }
 }
 
@@ -72,7 +72,7 @@ pub fn tv_poster_art(title: &str, badge: Option<&str>, poster: Option<Arc<Render
             .overflow_hidden()
             .bg(rgb(CARD_ELEVATED))
             .border_1()
-            .border_color(hsla(0., 0., 1., 0.10))
+            .border_color(art_edge())
             .child(img(image).size_full().object_fit(ObjectFit::Cover));
     }
     let hue = (sleeve_hash(title) % 360) as f32 / 360.0;
@@ -90,7 +90,7 @@ pub fn tv_poster_art(title: &str, badge: Option<&str>, poster: Option<Arc<Render
         .overflow_hidden()
         .bg(bg)
         .border_1()
-        .border_color(hsla(0., 0., 1., 0.10))
+        .border_color(art_edge())
         .justify_between()
         .p_3()
         .child(
@@ -123,7 +123,7 @@ pub fn tv_album_sleeve(album: &AlbumTile, size_px: f32) -> Div {
         .rounded(px(12.))
         .bg(bg)
         .border_1()
-        .border_color(hsla(0., 0., 1., 0.14))
+        .border_color(art_edge())
         .flex()
         .items_center()
         .justify_center()
@@ -166,7 +166,7 @@ impl TvReceiverApp {
             .py_3p5()
             .bg(rgb(CARD))
             .border_b_1()
-            .border_color(rgb(LINE))
+            .border_color(divider())
             .child(
                 h_flex()
                     .items_center()
@@ -214,7 +214,7 @@ impl TvReceiverApp {
                     } else if cast_active {
                         rgb(ACCENT).into()
                     } else {
-                        GLASS_BORDER
+                        transparent_black()
                     })
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.open_overlay(TvOverlay::CastQr, cx);
@@ -277,7 +277,7 @@ impl TvReceiverApp {
             .py_2p5()
             .bg(GLASS_BG)
             .border_t_1()
-            .border_color(rgb(LINE))
+            .border_color(divider())
             .child(
                 h_flex()
                     .items_center()
@@ -349,9 +349,7 @@ impl TvReceiverApp {
                         .p_6()
                         .gap_3()
                         .rounded(px(16.))
-                        .bg(rgb(CARD))
-                        .border_1()
-                        .border_color(rgb(LINE))
+                        .bg(rgb(CARD_ELEVATED))
                         .child(div().text_lg().font_weight(FontWeight::BOLD).child("Your TV is ready"))
                         .child(div().text_sm().text_color(rgb(DIM)).child("Cast from any phone or Mac, browse Discover, or link your PearTube account under Account."))
                         .child(
@@ -388,9 +386,7 @@ impl TvReceiverApp {
             .items_center()
             .justify_between()
             .rounded(px(20.))
-            .bg(rgb(CARD))
-            .border_1()
-            .border_color(GLASS_BORDER)
+            .bg(rgb(CARD_ELEVATED))
             .child(
                 v_flex()
                     .flex_1()
@@ -530,9 +526,7 @@ impl TvReceiverApp {
                                 .items_center()
                                 .p_2p5()
                                 .rounded(px(10.))
-                                .bg(rgb(CARD))
-                                .border_1()
-                                .border_color(rgb(LINE))
+                                .bg(rgb(CARD_ELEVATED))
                                 .child(
                                     v_flex()
                                         .flex_1()
@@ -552,9 +546,7 @@ impl TvReceiverApp {
                         .p_6()
                         .gap_2()
                         .rounded(px(16.))
-                        .bg(rgb(CARD))
-                        .border_1()
-                        .border_color(rgb(LINE))
+                        .bg(rgb(CARD_ELEVATED))
                         .child(div().text_base().font_weight(FontWeight::SEMIBOLD).child("No items in this filter"))
                         .child(div().text_sm().text_color(rgb(DIM)).child("Follow channels, link your PearTube account, or save streams from Discover.")),
                 )
@@ -579,7 +571,7 @@ impl TvReceiverApp {
             .p_2p5()
             .gap_2()
             .rounded(px(16.))
-            .bg(rgb(CARD))
+            .bg(rgb(CARD_ELEVATED))
             .border_2()
             .border_color(focus_ring(focused))
             .on_click(cx.listener(move |this, _, window, cx| {
@@ -600,7 +592,7 @@ impl TvReceiverApp {
             .p_2p5()
             .gap_2()
             .rounded(px(16.))
-            .bg(rgb(CARD))
+            .bg(rgb(CARD_ELEVATED))
             .border_2()
             .border_color(focus_ring(focused))
             .on_click(cx.listener(move |this, _, _, cx| {
@@ -696,7 +688,7 @@ impl TvReceiverApp {
             .p_2p5()
             .gap_2()
             .rounded(px(16.))
-            .bg(rgb(CARD))
+            .bg(rgb(CARD_ELEVATED))
             .border_2()
             .border_color(focus_ring(focused))
             .on_click(cx.listener(move |this, _, _, cx| {
@@ -732,9 +724,7 @@ impl TvReceiverApp {
                     .gap_6()
                     .p_6()
                     .rounded(px(20.))
-                    .bg(rgb(CARD))
-                    .border_1()
-                    .border_color(rgb(LINE))
+                    .bg(rgb(CARD_ELEVATED))
                     .child(tv_poster_art(&title, Some(if is_series { "SERIES" } else { "MOVIE" }), poster, 200., 290.))
                     .child(self.render_title_detail_info(state, sub_focused, cx)),
             )
@@ -923,7 +913,7 @@ impl TvReceiverApp {
             .gap_3()
             .p_3()
             .rounded(px(12.))
-            .bg(rgb(CARD))
+            .bg(rgb(CARD_ELEVATED))
             .border_2()
             .border_color(focus_ring(focused))
             .child(
@@ -997,9 +987,7 @@ impl TvReceiverApp {
                     .gap_3()
                     .p_4()
                     .rounded(px(16.))
-                    .bg(rgb(CARD))
-                    .border_1()
-                    .border_color(rgb(LINE))
+                    .bg(rgb(CARD_ELEVATED))
                     .child(
                         div()
                             .flex_1()
@@ -1053,7 +1041,7 @@ impl TvReceiverApp {
                     .items_center()
                     .p_3()
                     .rounded(px(12.))
-                    .bg(rgb(CARD))
+                    .bg(rgb(CARD_ELEVATED))
                     .border_2()
                     .border_color(focus_ring(focused))
                     .child(
@@ -1105,7 +1093,7 @@ impl TvReceiverApp {
                     .items_center()
                     .p_3()
                     .rounded(px(12.))
-                    .bg(rgb(CARD))
+                    .bg(rgb(CARD_ELEVATED))
                     .border_2()
                     .border_color(focus_ring(focused))
                     .child(
@@ -1138,7 +1126,7 @@ impl TvReceiverApp {
                     .items_center()
                     .p_3()
                     .rounded(px(12.))
-                    .bg(rgb(CARD))
+                    .bg(rgb(CARD_ELEVATED))
                     .border_2()
                     .border_color(focus_ring(focused))
                     .child(
@@ -1230,9 +1218,7 @@ impl TvReceiverApp {
                             .items_center()
                             .justify_between()
                             .rounded(px(14.))
-                            .bg(rgb(CARD))
-                            .border_1()
-                            .border_color(rgb(LINE))
+                            .bg(rgb(CARD_ELEVATED))
                             .child(
                                 v_flex()
                                     .flex_1()

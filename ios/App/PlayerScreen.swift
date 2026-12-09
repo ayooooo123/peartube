@@ -251,7 +251,7 @@ struct PlayerScreen: View {
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 7)
                                 .background(Color.white.opacity(0.18), in: Capsule())
-                                .overlay(Capsule().strokeBorder(Color.white.opacity(0.25), lineWidth: 1))
+                                .overlay(Capsule().strokeBorder(PTColor.overVideoEdge, lineWidth: PTStroke.hairline))
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel("Chapters")
@@ -273,7 +273,7 @@ struct PlayerScreen: View {
                             .padding(.horizontal, 10)
                             .padding(.vertical, 7)
                             .background(Color.white.opacity(0.18), in: Capsule())
-                            .overlay(Capsule().strokeBorder(Color.white.opacity(0.25), lineWidth: 1))
+                            .overlay(Capsule().strokeBorder(PTColor.overVideoEdge, lineWidth: PTStroke.hairline))
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel("Up Next")
@@ -329,7 +329,7 @@ struct PlayerScreen: View {
         }
         .background(Color.black.opacity(0.76), in: Capsule())
         .background(.ultraThinMaterial, in: Capsule())
-        .overlay(Capsule().strokeBorder(Color.white.opacity(0.28), lineWidth: 1))
+        .overlay(Capsule().strokeBorder(PTColor.overVideoEdge, lineWidth: PTStroke.hairline))
         .shadow(color: .black.opacity(0.4), radius: 10, y: 4)
     }
 

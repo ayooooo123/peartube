@@ -1763,7 +1763,7 @@ fun MusicPlayerFullScreen(
                 showTrackInfo = false
                 onClose()
                 val query = listOf(track.artist, track.title).filter { it.isNotBlank() }.joinToString(" ")
-                model.openSearchFor(query, askRelays = true)
+                model.openSoulseekSearch(query)
             },
         )
     }

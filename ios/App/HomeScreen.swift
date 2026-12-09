@@ -460,8 +460,7 @@ struct HomeScreen: View {
                         }
                         .padding(.horizontal, 14)
                         .frame(height: 32)
-                        .background(active ? PTColor.pearl : Color.clear, in: Capsule())
-                        .overlay(Capsule().strokeBorder(active ? PTColor.pearl : PTColor.line, lineWidth: 1))
+                        .background(active ? PTColor.pearl : PTColor.raised, in: Capsule())
                     }
                     .buttonStyle(.plain)
                     .accessibilityAddTraits(active ? .isSelected : [])
@@ -536,7 +535,7 @@ struct HomeScreen: View {
             if music.progressFraction > 0 {
                 GeometryReader { geo in
                     ZStack(alignment: .leading) {
-                        Rectangle().fill(PTColor.line.opacity(0.6))
+                        Rectangle().fill(PTColor.divider)
                         Rectangle()
                             .fill(PTColor.pearl)
                             .frame(width: geo.size.width * music.progressFraction)
@@ -545,9 +544,7 @@ struct HomeScreen: View {
                 .frame(height: 2)
             }
         }
-        .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.card, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: PTRadius.card, style: .continuous).strokeBorder(PTColor.line, lineWidth: 1))
-        .clipShape(RoundedRectangle(cornerRadius: PTRadius.card, style: .continuous))
+        .ptCard()
         .accessibilityIdentifier("home.continue.music")
     }
 
@@ -584,12 +581,11 @@ struct HomeScreen: View {
             }
             .padding(.trailing, 8)
             .frame(maxWidth: .infinity, minHeight: 54, alignment: .leading)
-            .background(PTColor.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .ptCard(fill: PTColor.raised, cornerRadius: 10)
             .overlay(
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .strokeBorder(tile.isPlaying ? PTColor.brand.opacity(0.45) : PTColor.line.opacity(0.8), lineWidth: 0.75)
+                    .strokeBorder(tile.isPlaying ? PTColor.brand.opacity(0.45) : Color.clear, lineWidth: PTStroke.hairline)
             )
-            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         }
         .buttonStyle(.plain)
         .accessibilityIdentifier(tile.id)

@@ -72,8 +72,7 @@ struct DiscoverScreen: View {
                                                 .font(.title3)
                                                 .foregroundStyle(PTColor.brandRing)
                                                 .frame(width: 38, height: 38)
-                                                .background(PTColor.surface, in: RoundedRectangle(cornerRadius: 8))
-                                                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(PTColor.line, lineWidth: 1))
+                                                .ptCard(fill: PTColor.raised, cornerRadius: 8)
                                             VStack(alignment: .leading, spacing: 2) {
                                                 Text(shelf.peer)
                                                     .font(.subheadline.weight(.semibold))
@@ -164,8 +163,7 @@ struct DiscoverScreen: View {
                                         .padding(.horizontal, 12)
                                         .padding(.vertical, 8)
                                         .frame(maxWidth: .infinity, alignment: .leading)
-                                        .background(PTColor.surface, in: Capsule())
-                                        .overlay(Capsule().strokeBorder(PTColor.line, lineWidth: 1))
+                                        .background(PTColor.raised, in: Capsule())
                                 }
                                 .buttonStyle(.plain)
                                 .accessibilityIdentifier("discover.artist.\(artist.id)")
@@ -288,8 +286,7 @@ struct DiscoverScreen: View {
                     .submitLabel(.go)
                     .padding(.horizontal, 12)
                     .padding(.vertical, 10)
-                    .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.control))
-                    .overlay(RoundedRectangle(cornerRadius: PTRadius.control).strokeBorder(PTColor.line, lineWidth: 1))
+                    .ptFieldChrome()
                     .accessibilityIdentifier("discover.followInput")
                     .onSubmit { submitFollow() }
 
@@ -420,8 +417,8 @@ struct DiscoverScreen: View {
                         .padding(.leading, 11)
                         .padding(.trailing, 7)
                         .padding(.vertical, 6)
-                        .background(selected ? PTColor.brand.opacity(0.22) : PTColor.surface, in: Capsule())
-                        .overlay(Capsule().strokeBorder(selected ? PTColor.brand : PTColor.line, lineWidth: 1))
+                        .background(selected ? PTColor.brand.opacity(0.22) : PTColor.raised, in: Capsule())
+                        .overlay(Capsule().strokeBorder(selected ? PTColor.brand : Color.clear, lineWidth: PTStroke.hairline))
                         .accessibilityIdentifier("discover.creator.\(creator.id)")
                         .contextMenu {
                             Button("Unfollow \(creator.displayName)", systemImage: "person.badge.minus", role: .destructive) {
@@ -627,8 +624,7 @@ struct DiscoverScreen: View {
                         .foregroundStyle(PTColor.ok)
                         .padding(.horizontal, 12)
                         .padding(.vertical, 7)
-                        .background(PTColor.raised, in: RoundedRectangle(cornerRadius: PTRadius.control))
-                        .overlay(RoundedRectangle(cornerRadius: PTRadius.control).strokeBorder(PTColor.line, lineWidth: 1))
+                        .ptCard(fill: PTColor.surface, cornerRadius: PTRadius.control)
                         .accessibilityIdentifier("discover.item.inLibrary.\(item.id)")
                 } else {
                     Button {
@@ -656,7 +652,7 @@ struct DiscoverScreen: View {
                                 Label("Audio", systemImage: "waveform")
                             }
                         }
-                        .buttonStyle(PTQuietButtonStyle(compact: true))
+                        .buttonStyle(PTQuietButtonStyle(compact: true, fill: PTColor.surface))
                         .disabled(audioAdding)
                         .accessibilityIdentifier("discover.item.audio.\(item.id)")
                     }
@@ -676,8 +672,7 @@ struct DiscoverScreen: View {
             }
         }
         .padding(12)
-        .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.card))
-        .overlay(RoundedRectangle(cornerRadius: PTRadius.card).strokeBorder(PTColor.line, lineWidth: 1))
+        .ptCard()
         .accessibilityIdentifier("discover.item.\(item.id)")
     }
 
@@ -708,13 +703,12 @@ struct DiscoverScreen: View {
             }
         }
         .frame(width: 112, height: 64)
-        .clipShape(RoundedRectangle(cornerRadius: 8))
-        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(PTColor.line, lineWidth: 1))
+        .opticalFrame(cornerRadius: 8)
     }
 
     private func discoverPlaceholderIcon(for item: DiscoverItem) -> some View {
         ZStack {
-            PTColor.raised
+            PTColor.surface
             Image(systemName: item.audioOnly ? "waveform" : "play.rectangle")
                 .font(.title3)
                 .foregroundStyle(PTColor.dim)
@@ -1039,8 +1033,7 @@ struct SearchScreen: View {
             }
             .padding(.leading, 12)
             .padding(.trailing, 2)
-            .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.control))
-            .overlay(RoundedRectangle(cornerRadius: PTRadius.control).strokeBorder(fieldFocused ? PTColor.brand : PTColor.line, lineWidth: 1))
+            .ptFieldChrome(focused: fieldFocused)
 
             PTStatusDotButton(model: model)
         }
@@ -1380,14 +1373,14 @@ struct SearchScreen: View {
                                 .buttonStyle(PTPrimaryButtonStyle(compact: true))
                             }
                             Button("Details") { onNavigate(.title(tile.key)) }
-                                .buttonStyle(PTQuietButtonStyle(compact: true))
+                                .buttonStyle(PTQuietButtonStyle(compact: true, fill: PTColor.surface))
                         }
                         .padding(.top, 2)
                     }
                     Spacer(minLength: 0)
                 }
                 .padding(14)
-                .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.card))
+                .ptCard()
 
             case .libraryAlbum(let album):
                 HStack(spacing: 14) {
@@ -1412,7 +1405,7 @@ struct SearchScreen: View {
                     Spacer(minLength: 0)
                 }
                 .padding(14)
-                .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.card))
+                .ptCard()
 
             case .libraryTrack(let row, let list, let idx):
                 HStack(spacing: 14) {
@@ -1439,7 +1432,7 @@ struct SearchScreen: View {
                     Spacer(minLength: 0)
                 }
                 .padding(14)
-                .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.card))
+                .ptCard()
 
             case .catalog(let item):
                 HStack(spacing: 14) {
@@ -1497,7 +1490,7 @@ struct SearchScreen: View {
                                         year: item.year
                                     )
                                 }
-                                .buttonStyle(PTQuietButtonStyle(compact: true))
+                                .buttonStyle(PTQuietButtonStyle(compact: true, fill: PTColor.surface))
                             }
                         }
                         .padding(.top, 2)
@@ -1505,7 +1498,7 @@ struct SearchScreen: View {
                     Spacer(minLength: 0)
                 }
                 .padding(14)
-                .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.card))
+                .ptCard()
                 .onTapGesture {
                     onNavigate(.catalogTitle(item.imdbId, item.type))
                 }
@@ -1556,14 +1549,14 @@ struct SearchScreen: View {
                                     }
                                 }
                             }
-                            .buttonStyle(PTQuietButtonStyle(compact: true))
+                            .buttonStyle(PTQuietButtonStyle(compact: true, fill: PTColor.surface))
                         }
                         .padding(.top, 2)
                     }
                     Spacer(minLength: 0)
                 }
                 .padding(14)
-                .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.card))
+                .ptCard()
                 .onTapGesture {
                     onNavigate(.creatorChannel(
                         url: creator.url,
@@ -1610,7 +1603,7 @@ struct SearchScreen: View {
                             } label: {
                                 saveButtonLabel("Save", state: saveState)
                             }
-                            .buttonStyle(PTQuietButtonStyle(compact: true))
+                            .buttonStyle(PTQuietButtonStyle(compact: true, fill: PTColor.surface))
                             .disabled(saveState == .saving)
                         }
                         .padding(.top, 2)
@@ -1618,7 +1611,7 @@ struct SearchScreen: View {
                     Spacer(minLength: 0)
                 }
                 .padding(14)
-                .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.card))
+                .ptCard()
             }
         }
         .accessibilityIdentifier("search.topResult")
@@ -1675,11 +1668,11 @@ struct SearchScreen: View {
                                     }
                                 }
                             }
-                            .buttonStyle(PTQuietButtonStyle(compact: true))
+                            .buttonStyle(PTQuietButtonStyle(compact: true, fill: PTColor.surface))
                         }
                         .padding(12)
                         .frame(width: 210, alignment: .leading)
-                        .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.card))
+                        .ptCard()
                     }
                 }
             }
@@ -1707,7 +1700,7 @@ struct SearchScreen: View {
 
     private func creatorAvatarFallback(_ creator: DiscoverCreator) -> some View {
         ZStack {
-            PTColor.raised
+            PTColor.surface
             Text(String(creator.displayName.prefix(1)).uppercased())
                 .font(.headline.weight(.bold))
                 .foregroundStyle(PTColor.brandRing)
@@ -2223,7 +2216,7 @@ struct SearchScreen: View {
                                         .accessibilityIdentifier("search.unified.peartube.play.\(entry.key)")
                                 }
                                 .padding(12)
-                                .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.card))
+                                .ptCard()
                             } else if let gHit = hit.globalHit {
                                 HStack(spacing: 12) {
                                     VStack(alignment: .leading, spacing: 3) {
@@ -2243,7 +2236,7 @@ struct SearchScreen: View {
                                         .accessibilityIdentifier("search.unified.global.play.\(gHit.id)")
                                 }
                                 .padding(12)
-                                .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.card))
+                                .ptCard()
                             }
                         }
 
@@ -2295,7 +2288,7 @@ struct SearchScreen: View {
                     .foregroundStyle(group.slots && group.queue == 0 ? PTColor.ok : PTColor.dim)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 3)
-                    .background(PTColor.raised, in: Capsule())
+                    .background(PTColor.surface, in: Capsule())
             }
 
             HStack(spacing: 8) {
@@ -2324,7 +2317,7 @@ struct SearchScreen: View {
                 Button("Browse shelf") {
                     onNavigate(.shelf(group.peer))
                 }
-                .buttonStyle(PTQuietButtonStyle(compact: true))
+                .buttonStyle(PTQuietButtonStyle(compact: true, fill: PTColor.surface))
                 .accessibilityIdentifier("source.soulseek.browse.\(group.peer)")
 
                 Spacer()
@@ -2333,7 +2326,7 @@ struct SearchScreen: View {
             inlineErrorView(state)
         }
         .padding(12)
-        .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.card))
+        .ptCard()
     }
 
     private func soulseekMetaLine(_ group: SoulseekAlbumGroup) -> String {
@@ -2683,8 +2676,7 @@ struct ShelfScreen: View {
                     }
                     .padding(.horizontal, 12)
                     .padding(.vertical, 10)
-                    .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.control))
-                    .overlay(RoundedRectangle(cornerRadius: PTRadius.control).strokeBorder(PTColor.line, lineWidth: 1))
+                    .ptFieldChrome()
                 }
 
                 if loading {
@@ -2823,8 +2815,7 @@ struct ShelfScreen: View {
             }
         }
         .padding(12)
-        .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.card))
-        .overlay(RoundedRectangle(cornerRadius: PTRadius.card).strokeBorder(PTColor.line, lineWidth: 1))
+        .ptCard()
     }
 
     private func folderMetaLine(_ folder: SoulseekFolder) -> String {
@@ -2876,6 +2867,9 @@ struct AddToLibrarySheet: View {
                         .lineLimit(1...4)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 8)
+                        .ptFieldChrome(fill: PTColor.bg)
                         .accessibilityIdentifier("add.linkField")
 
                     HStack(spacing: 12) {
@@ -2971,8 +2965,14 @@ struct AddToLibrarySheet: View {
                             }
 
                             TextField("Title", text: $editTitle)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 8)
+                                .ptFieldChrome(fill: PTColor.bg)
                                 .accessibilityIdentifier("add.preview.title")
                             TextField("Artist (optional)", text: $editArtist)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 8)
+                                .ptFieldChrome(fill: PTColor.bg)
                                 .accessibilityIdentifier("add.preview.artist")
                             Toggle("Audio only", isOn: $audioOnly)
                                 .accessibilityIdentifier("add.preview.audioOnly")

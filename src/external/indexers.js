@@ -90,7 +90,11 @@ async function queryStremio(indexer, req, opts) {
   const mediaType = req.type === 'series' ? 'series' : 'movie'
   const base = indexer.url.replace(/\/manifest\.json$/i, '').replace(/\/+$/, '')
   const url = `${base}/stream/${mediaType}/${encodeURIComponent(streamId)}.json`
-  const res = await httpJson(url, { timeoutMs: opts.timeoutMs, allowPrivate: opts.allowPrivate })
+  const res = await httpJson(url, {
+    timeoutMs: opts.timeoutMs,
+    allowPrivate: opts.allowPrivate,
+    allowLan: opts.allowLan
+  })
   if (res.status < 200 || res.status >= 300 || !Array.isArray(res.data?.streams)) {
     throw new Error(`${indexer.name}: HTTP ${res.status}`)
   }
@@ -160,7 +164,11 @@ function buildNabUrl(indexer, req) {
 
 async function queryTorznab(indexer, req, opts) {
   const url = buildNabUrl(indexer, req)
-  const res = await httpFetch(url, { timeoutMs: opts.timeoutMs, allowPrivate: opts.allowPrivate })
+  const res = await httpFetch(url, {
+    timeoutMs: opts.timeoutMs,
+    allowPrivate: opts.allowPrivate,
+    allowLan: opts.allowLan
+  })
   if (res.status < 200 || res.status >= 300) throw new Error(`${indexer.name}: HTTP ${res.status}`)
   const items = res.body.match(/<item\b[\s\S]*?<\/item>/gi) || []
   const out = []
@@ -207,7 +215,11 @@ async function queryTorznab(indexer, req, opts) {
 
 async function queryNewznab(indexer, req, opts) {
   const url = buildNabUrl(indexer, req)
-  const res = await httpFetch(url, { timeoutMs: opts.timeoutMs, allowPrivate: opts.allowPrivate })
+  const res = await httpFetch(url, {
+    timeoutMs: opts.timeoutMs,
+    allowPrivate: opts.allowPrivate,
+    allowLan: opts.allowLan
+  })
   if (res.status < 200 || res.status >= 300) throw new Error(`${indexer.name}: HTTP ${res.status}`)
   const items = res.body.match(/<item\b[\s\S]*?<\/item>/gi) || []
   const out = []
@@ -255,7 +267,11 @@ async function queryZilean(indexer, req, opts) {
   if (req.title || req.query) u.searchParams.set('Query', req.query || req.title)
   if (Number.isInteger(req.season)) u.searchParams.set('Season', String(req.season))
   if (Number.isInteger(req.episode)) u.searchParams.set('Episode', String(req.episode))
-  const res = await httpJson(u.href, { timeoutMs: opts.timeoutMs, allowPrivate: opts.allowPrivate })
+  const res = await httpJson(u.href, {
+    timeoutMs: opts.timeoutMs,
+    allowPrivate: opts.allowPrivate,
+    allowLan: opts.allowLan
+  })
   if (res.status < 200 || res.status >= 300 || !Array.isArray(res.data)) {
     throw new Error(`${indexer.name}: HTTP ${res.status}`)
   }
@@ -293,7 +309,11 @@ async function queryNyaa(indexer, req, opts) {
   if (!q) return []
   const base = (indexer.url || 'https://nyaa.si').replace(/\/+$/, '')
   const url = `${base}/?page=rss&c=1_2&f=0&q=${encodeURIComponent(q)}`
-  const res = await httpFetch(url, { timeoutMs: opts.timeoutMs, allowPrivate: opts.allowPrivate })
+  const res = await httpFetch(url, {
+    timeoutMs: opts.timeoutMs,
+    allowPrivate: opts.allowPrivate,
+    allowLan: opts.allowLan
+  })
   if (res.status < 200 || res.status >= 300) throw new Error(`${indexer.name}: HTTP ${res.status}`)
   const items = res.body.match(/<item\b[\s\S]*?<\/item>/gi) || []
   const out = []
@@ -371,6 +391,7 @@ function dedupeCandidates(list) {
 export async function searchIndexers(indexers, req, opts = {}) {
   const timeoutMs = Number(opts.timeoutMs) || DEFAULT_TIMEOUT_MS
   const allowPrivate = Boolean(opts.allowPrivate)
+  const allowLan = Boolean(opts.allowLan)
   const active = (indexers || []).filter(
     (ix) => ix && ix.enabled !== false && QUERY_HANDLERS[ix.type]
   )
@@ -378,7 +399,7 @@ export async function searchIndexers(indexers, req, opts = {}) {
   const settled = await Promise.allSettled(
     active.map(async (ix) => {
       const handler = QUERY_HANDLERS[ix.type]
-      const rows = await handler(ix, req, { timeoutMs, allowPrivate })
+      const rows = await handler(ix, req, { timeoutMs, allowPrivate, allowLan })
       return { indexer: ix, rows }
     })
   )
@@ -396,12 +417,15 @@ export async function searchIndexers(indexers, req, opts = {}) {
   return { candidates: dedupeCandidates(raw), errors }
 }
 
-export async function testIndexer(indexer, { timeoutMs = 8_000, allowPrivate = false } = {}) {
+export async function testIndexer(
+  indexer,
+  { timeoutMs = 8_000, allowPrivate = false, allowLan = false } = {}
+) {
   if (!indexer || !QUERY_HANDLERS[indexer.type]) throw new Error('Unsupported indexer type')
   const base = String(indexer.url || '').replace(/\/+$/, '')
   if (indexer.type === 'stremio') {
     const manifestUrl = base.endsWith('/manifest.json') ? base : `${base}/manifest.json`
-    const res = await httpJson(manifestUrl, { timeoutMs, allowPrivate })
+    const res = await httpJson(manifestUrl, { timeoutMs, allowPrivate, allowLan })
     if (res.status !== 200 || !res.data?.name)
       throw new Error(`Manifest check failed (HTTP ${res.status})`)
     return { ok: true, detail: `${res.data.name} v${res.data.version || '?'}` }
@@ -410,18 +434,18 @@ export async function testIndexer(indexer, { timeoutMs = 8_000, allowPrivate = f
     const u = new URL(base)
     u.searchParams.set('t', 'caps')
     if (indexer.apiKey) u.searchParams.set('apikey', indexer.apiKey)
-    const res = await httpFetch(u.href, { timeoutMs, allowPrivate })
+    const res = await httpFetch(u.href, { timeoutMs, allowPrivate, allowLan })
     if (res.status !== 200 || !res.body.includes('<caps'))
       throw new Error(`Caps check failed (HTTP ${res.status})`)
     return { ok: true, detail: 'Caps verified' }
   }
   if (indexer.type === 'zilean') {
-    const res = await httpFetch(`${base}/healthchecks/ping`, { timeoutMs, allowPrivate })
+    const res = await httpFetch(`${base}/healthchecks/ping`, { timeoutMs, allowPrivate, allowLan })
     if (res.status < 200 || res.status >= 300)
       throw new Error(`Zilean ping failed (HTTP ${res.status})`)
     return { ok: true, detail: 'Zilean reachable' }
   }
-  const res = await httpFetch(`${base}/?page=rss&q=test`, { timeoutMs, allowPrivate })
+  const res = await httpFetch(`${base}/?page=rss&q=test`, { timeoutMs, allowPrivate, allowLan })
   if (res.status < 200 || res.status >= 300) throw new Error(`Nyaa RSS failed (HTTP ${res.status})`)
   return { ok: true, detail: 'Nyaa RSS reachable' }
 }

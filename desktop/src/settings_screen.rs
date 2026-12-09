@@ -20,7 +20,7 @@ use crate::api::{MetaSourceInfo, run_blocking};
 use crate::app::{PearTube, Screen};
 use crate::external_settings::ExternalSettingsState;
 use crate::list::{column, format_bytes};
-use crate::theme::{ACCENT, CARD, DANGER, DIM, INK, LINE, WARN};
+use crate::theme::{ACCENT, CARD, CARD_ELEVATED, DANGER, DIM, INK, WARN, card_surface, divider};
 
 pub struct SettingsForm {
     tracker: Entity<InputState>,
@@ -148,14 +148,13 @@ impl SettingsForm {
 }
 
 pub(crate) fn card_section(title: &'static str, subtitle: &'static str, body: impl IntoElement) -> Div {
-    v_flex()
+    card_surface()
+        .flex()
+        .flex_col()
         .relative()
         .p_5()
         .gap_3p5()
         .rounded(px(16.))
-        .bg(rgb(CARD))
-        .border_1()
-        .border_color(crate::theme::HAIRLINE_SUBTLE)
         .shadow_md()
         .overflow_hidden()
         .child(crate::theme::specular_top_edge())
@@ -181,7 +180,7 @@ impl PearTube {
         v_flex()
             .size_full()
             .child(
-                div().pt(px(36.)).border_b_1().border_color(rgb(LINE)).child(
+                div().pt(px(36.)).border_b_1().border_color(divider()).child(
                     column().py_3p5().child(
                         h_flex()
                             .justify_between()
@@ -369,7 +368,7 @@ impl PearTube {
                                                     })),
                                             ),
                                     )
-                                    .child(div().w_full().h(px(1.)).bg(rgb(LINE)))
+                                    .child(div().w_full().h(px(1.)).bg(divider()))
                                     .child(
                                         v_flex()
                                             .gap_2()
@@ -516,9 +515,7 @@ impl PearTube {
                                             .p_5()
                                             .gap_4()
                                             .rounded(px(16.))
-                                            .bg(rgb(CARD))
-                                            .border_1()
-                                            .border_color(rgb(LINE))
+                                            .bg(rgb(CARD_ELEVATED))
                                             .child(
                                                 Checkbox::new("lan")
                                                     .checked(form.lan)
@@ -560,7 +557,7 @@ impl PearTube {
                 ),
             )
             .child(
-                div().border_t_1().border_color(rgb(LINE)).child(
+                div().border_t_1().border_color(divider()).child(
                     column().py_3().child(
                         h_flex()
                             .justify_end()
@@ -799,8 +796,7 @@ impl PearTube {
                                 .px_3()
                                 .py_2()
                                 .rounded(px(10.))
-                                .border_1()
-                                .border_color(rgb(LINE))
+                                .bg(rgb(CARD))
                                 .child(
                                     v_flex()
                                         .min_w_0()
@@ -1127,9 +1123,7 @@ impl PearTube {
                         .p_5()
                         .gap_3()
                         .rounded(px(16.))
-                        .bg(rgb(CARD))
-                        .border_1()
-                        .border_color(rgb(LINE))
+                        .bg(rgb(CARD_ELEVATED))
                         .child(
                             div()
                                 .text_xs()

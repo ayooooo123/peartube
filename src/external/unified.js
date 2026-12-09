@@ -404,7 +404,7 @@ export async function executeUnifiedSearch({
             season: parsed.season,
             episode: parsed.episode
           },
-          { timeoutMs: 12_000, allowPrivate: allowPrivateUrls }
+          { timeoutMs: 12_000, allowPrivate: allowPrivateUrls, allowLan: true }
         )
       : Promise.resolve({ candidates: [], errors: [] })
   ])

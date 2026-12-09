@@ -14,7 +14,7 @@ use peartube::worker::{RouteTraffic, Status};
 use crate::app::{NetworkTab, PearTube, Room};
 use crate::catalog::{monogram, plural, sleeve_hash};
 use crate::list::{column, format_bytes, format_rate, total_peers};
-use crate::theme::{ACCENT, BRAND, BRAND_HOVER, CARD, CARD_ELEVATED, DIM, INK, LINE, PEARL, WARN};
+use crate::theme::{ACCENT, BRAND, BRAND_HOVER, CARD, CARD_ELEVATED, DIM, INK, LINE, PEARL, WARN, divider};
 
 const ROUTE_COLORS: [u32; 3] = [ACCENT, BRAND_HOVER, WARN];
 const ROUTE_NAMES: [&str; 3] = ["Home network", "Internet", "Private route"];
@@ -61,7 +61,7 @@ impl PearTube {
                 .px_3()
                 .py_1()
                 .rounded(px(8.))
-                .bg(if active { Hsla::from(rgb(CARD_ELEVATED)) } else { transparent_black() })
+                .bg(if active { hsla(0., 0., 1., 0.12) } else { transparent_black() })
                 .text_sm()
                 .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
                 .text_color(if active { rgb(INK) } else { rgb(DIM) })
@@ -84,9 +84,7 @@ impl PearTube {
                     .p_1()
                     .gap_1()
                     .rounded(px(10.))
-                    .bg(rgb(CARD))
-                    .border_1()
-                    .border_color(rgb(LINE))
+                    .bg(rgb(CARD_ELEVATED))
                     .child(seg("net-tab-globe", "Globe", NetworkTab::Globe, cx))
                     .child(seg("net-tab-swarm", "Swarm", NetworkTab::Swarm, cx))
                     .child(seg("net-tab-flow", "Flow", NetworkTab::Flow, cx)),
@@ -141,11 +139,9 @@ impl PearTube {
                                         .gap_3()
                                         .p_3p5()
                                         .rounded(px(16.))
-                                        .bg(rgb(CARD))
-                                        .border_1()
-                                        .border_color(rgb(LINE))
+                                        .bg(rgb(CARD_ELEVATED))
                                         .cursor_pointer()
-                                        .hover(|s| s.bg(rgb(CARD_ELEVATED)).border_color(rgb(BRAND_HOVER)))
+                                        .hover(|s| s.bg(hsla(228. / 360., 0.26, 0.20, 1.0)))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.open_channel_library(sk.clone(), cx);
                                         }))
@@ -188,11 +184,11 @@ impl PearTube {
                                         .gap_3()
                                         .p_3p5()
                                         .rounded(px(16.))
-                                        .bg(rgb(CARD))
+                                        .bg(rgb(CARD_ELEVATED))
                                         .border_1()
                                         .border_color(hsla(156. / 360., 0.65, 0.45, 0.40))
                                         .cursor_pointer()
-                                        .hover(|s| s.bg(rgb(CARD_ELEVATED)))
+                                        .hover(|s| s.bg(hsla(228. / 360., 0.26, 0.20, 1.0)))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.open_uri_or_key(dk.clone(), cx);
                                             this.open_channel_library(dk.clone(), cx);
@@ -259,9 +255,7 @@ fn render_scene_card(tab: NetworkTab, st: &Status, phase: f32) -> Div {
         .min_w(px(440.))
         .h(px(420.))
         .rounded(px(22.))
-        .bg(rgb(CARD))
-        .border_1()
-        .border_color(crate::theme::HAIRLINE_SUBTLE)
+        .bg(rgb(CARD_ELEVATED))
         .shadow_lg()
         .overflow_hidden()
         .child(scene_canvas)
@@ -277,8 +271,6 @@ fn render_scene_card(tab: NetworkTab, st: &Status, phase: f32) -> Div {
                 .py_1()
                 .rounded(px(99.))
                 .bg(crate::theme::GLASS_PANEL_BG)
-                .border_1()
-                .border_color(crate::theme::HAIRLINE_SUBTLE)
                 .child(crate::theme::status_led(if peers > 0 { ACCENT } else { WARN }))
                 .child(
                     div()
@@ -307,8 +299,6 @@ fn render_scene_card(tab: NetworkTab, st: &Status, phase: f32) -> Div {
                         .py_1()
                         .rounded(px(99.))
                         .bg(crate::theme::GLASS_PANEL_BG)
-                        .border_1()
-                        .border_color(crate::theme::HAIRLINE_SUBTLE)
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(DIM))
@@ -332,9 +322,7 @@ fn render_rates_card(st: &Status, down_hist: Vec<u64>, up_hist: Vec<u64>) -> Div
         .p_4()
         .gap_4()
         .rounded(px(18.))
-        .bg(rgb(CARD))
-        .border_1()
-        .border_color(rgb(LINE))
+        .bg(rgb(CARD_ELEVATED))
         .child(
             v_flex()
                 .flex_1()
@@ -372,16 +360,14 @@ fn render_reciprocity_card(st: &Status) -> Div {
         .p_4()
         .gap_3()
         .rounded(px(18.))
-        .bg(rgb(CARD))
-        .border_1()
-        .border_color(rgb(LINE))
+        .bg(rgb(CARD_ELEVATED))
         .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(sentence))
         .child(
             h_flex()
                 .w_full()
                 .h(px(10.))
                 .rounded(px(99.))
-                .bg(rgb(CARD_ELEVATED))
+                .bg(rgb(CARD))
                 .overflow_hidden()
                 .when(share_frac > 0.0, |bar| bar.child(div().h_full().w(relative(share_frac)).bg(rgb(ACCENT))))
                 .when(recv_frac > 0.0, |bar| bar.child(div().h_full().w(relative(recv_frac)).bg(rgb(BRAND_HOVER)))),
@@ -408,9 +394,7 @@ fn render_routes_card(st: &Status) -> Div {
         .p_4()
         .gap_3()
         .rounded(px(18.))
-        .bg(rgb(CARD))
-        .border_1()
-        .border_color(rgb(LINE))
+        .bg(rgb(CARD_ELEVATED))
         .child(div().text_sm().font_weight(FontWeight::BOLD).child("Routes"))
         .child(
             v_flex().gap_2().children((0..3).map(|k| {
@@ -442,7 +426,7 @@ fn render_routes_card(st: &Status) -> Div {
             h_flex()
                 .pt_2()
                 .border_t_1()
-                .border_color(rgb(LINE))
+                .border_color(divider())
                 .justify_between()
                 .text_xs()
                 .text_color(rgb(DIM))

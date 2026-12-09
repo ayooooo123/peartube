@@ -988,8 +988,7 @@ fun TvNavRail(
                 modifier = Modifier
                     .size(28.dp)
                     .clip(CircleShape)
-                    .background(TvBrandSoft)
-                    .border(1.5.dp, TvBrand, CircleShape),
+                    .background(TvBrandSoft),
                 contentAlignment = Alignment.Center,
             ) {
                 Box(Modifier.size(10.dp).clip(CircleShape).background(TvBrand))
@@ -1179,8 +1178,7 @@ fun TvTopNavBar(
                             0f to TvBrandHover,
                             1f to TvBrand,
                         ),
-                    )
-                    .tvOpticalFrame(RoundedCornerShape(8.dp)),
+                    ),
                 contentAlignment = Alignment.Center,
             ) {
                 TvGlyphIcon(TvGlyph.Play, tint = TvWhite, size = 14.dp)
@@ -1202,12 +1200,11 @@ fun TvTopNavBar(
             }
         }
 
-        // Floating translucent glass pill capsule with optical top-highlight hairline
+        // Floating translucent glass pill capsule
         Row(
             modifier = Modifier
                 .clip(CircleShape)
                 .background(TvSurface.copy(alpha = 0.82f))
-                .tvOpticalFrame(CircleShape)
                 .padding(horizontal = 6.dp, vertical = 5.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -1344,7 +1341,7 @@ private fun TvTopNavIconPill(
             }
             .clip(CircleShape)
             .background(bg)
-            .border(1.dp, if (focused) TvBrandRing else TvWhite.copy(alpha = 0.14f), CircleShape)
+            .border(if (focused) TvStrokeFocus else 0.dp, if (focused) TvBrandRing else Color.Transparent, CircleShape)
             .tvClickable(
                 onFocusChange = { focused = it },
                 onClick = onClick,
@@ -1732,7 +1729,7 @@ fun <T> TvInlineTabStrip(
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(1.dp)
-                    .background(TvWhite.copy(alpha = 0.10f)),
+                    .background(TvDivider),
             )
         }
     }
@@ -1748,17 +1745,18 @@ fun TvMediaChip(
     highlight: Boolean = false,
     onLongClick: (() -> Unit)? = null,
     onClick: (() -> Unit)? = null,
+    restColor: Color = TvCardElevated.copy(alpha = 0.85f),
 ) {
     var focused by remember { mutableStateOf(false) }
     val bg = when {
         focused -> TvPearl
         highlight -> TvBrandSoft.copy(alpha = 0.85f)
-        else -> TvSurface.copy(alpha = 0.82f)
+        else -> restColor
     }
     val borderColor = when {
         focused -> TvBrandRing
         highlight -> TvBrand.copy(alpha = 0.65f)
-        else -> TvLine
+        else -> Color.Transparent
     }
     val textColor = when {
         focused -> TvPearlInk
@@ -1768,7 +1766,7 @@ fun TvMediaChip(
     val base = modifier
         .clip(RoundedCornerShape(8.dp))
         .background(bg)
-        .border(if (focused) 2.dp else 1.dp, borderColor, RoundedCornerShape(8.dp))
+        .border(if (focused) TvStrokeFocus else if (highlight) TvStrokeHairline else 0.dp, borderColor, RoundedCornerShape(8.dp))
     Box(
         modifier = if (onClick != null) {
             base.tvClickable(onFocusChange = { focused = it }, onLongClick = onLongClick, onClick = onClick)
@@ -1810,12 +1808,12 @@ fun TvCircleActionButton(
             }
             .clip(CircleShape)
             .background(if (focused) TvPearl else TvSurface.copy(alpha = 0.86f))
-            .border(if (focused) 2.5.dp else 1.dp, if (focused) TvBrandRing else TvLine, CircleShape)
+            .border(if (focused) 2.5.dp else 0.dp, if (focused) TvBrandRing else Color.Transparent, CircleShape)
             .tvClickable(
                 onFocusChange = { focused = it },
                 onClick = onClick,
             )
-            .padding(horizontal = if (focused) 16.dp else 13.dp, vertical = 12.dp),
+            .padding(horizontal = 14.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
@@ -1890,10 +1888,10 @@ fun TvSeeAllPosterCard(
             }
             .aspectRatio(2f / 3f)
             .clip(RoundedCornerShape(8.dp))
-            .background(if (focused) TvPearl else TvSurface.copy(alpha = 0.74f))
+            .background(if (focused) TvPearl else TvCardElevated.copy(alpha = 0.86f))
             .border(
-                width = if (focused) 2.dp else 1.dp,
-                color = if (focused) TvWhite else TvWhite.copy(alpha = 0.14f),
+                width = if (focused) TvStrokeFocus else 0.dp,
+                color = if (focused) TvWhite else Color.Transparent,
                 shape = RoundedCornerShape(8.dp),
             )
             .tvClickable(
@@ -2042,9 +2040,7 @@ fun TvPositionCounter(
     val displayIdx = (currentIndex + 1).coerceIn(1, totalCount)
     Box(
         modifier = modifier
-            .clip(CircleShape)
-            .background(TvBg.copy(alpha = 0.82f))
-            .border(1.dp, TvLine, CircleShape)
+            .tvPanel(CircleShape, TvCardElevated.copy(alpha = 0.86f))
             .padding(horizontal = 12.dp, vertical = 4.dp),
     ) {
         Text(

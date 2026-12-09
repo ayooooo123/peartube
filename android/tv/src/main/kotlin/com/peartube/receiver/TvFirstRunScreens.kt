@@ -248,12 +248,12 @@ private fun TvWelcomeOptionCard(
         focused -> TvPearl
         emphasis == TvCardEmphasis.Primary -> TvBrandSoft
         emphasis == TvCardEmphasis.Standard -> TvCardElevated
-        else -> TvSurface
+        else -> TvCardElevated.copy(alpha = 0.68f)
     }
     val borderColor = when {
         focused -> TvWhite
         emphasis == TvCardEmphasis.Primary -> TvBrand
-        else -> TvLine
+        else -> Color.Transparent
     }
     val titleColor = when {
         focused -> TvPearlInk
@@ -274,7 +274,7 @@ private fun TvWelcomeOptionCard(
             }
             .clip(shape)
             .background(bg)
-            .border(if (focused) 2.5.dp else 1.5.dp, borderColor, shape)
+            .border(if (focused) 2.5.dp else if (emphasis == TvCardEmphasis.Primary) 1.5.dp else 0.dp, borderColor, shape)
             .tvClickable(
                 onFocusChange = { focused = it },
                 onClick = onClick,
@@ -595,9 +595,7 @@ private fun TvLinkSasScreen(
                 if (spaced.isNotEmpty()) {
                     Box(
                         modifier = Modifier
-                            .clip(RoundedCornerShape(18.dp))
-                            .background(TvSurface)
-                            .border(1.5.dp, TvLine, RoundedCornerShape(18.dp))
+                            .tvPanel(RoundedCornerShape(18.dp))
                             .padding(horizontal = 36.dp, vertical = 20.dp),
                     ) {
                         Text(
@@ -1119,12 +1117,11 @@ private fun TvStartNewChannelScreen(
 fun TvGuestChannelGate(
     onLinkTv: () -> Unit,
     modifier: Modifier = Modifier,
+    containerColor: Color = TvCardElevated,
 ) {
     Row(
         modifier = modifier
-            .clip(RoundedCornerShape(14.dp))
-            .background(TvSurface)
-            .border(1.dp, TvLine, RoundedCornerShape(14.dp))
+            .tvPanel(RoundedCornerShape(14.dp), containerColor)
             .padding(horizontal = 18.dp, vertical = 14.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(16.dp),

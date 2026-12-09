@@ -28,7 +28,7 @@ use crate::sleeves::{
     hero_secondary_btn, optical_hairline_color,
 };
 use crate::theme::{
-    ACCENT, BG, BRAND, BRAND_HOVER, DIM, GLASS_BORDER, INK, LINE, PEARL, PEARL_INK,
+    ACCENT, BG, BRAND, BRAND_HOVER, CARD_ELEVATED, DIM, INK, PEARL, PEARL_INK, divider, float_edge,
 };
 
 fn track_quality_info(row: &TrackRow) -> Option<(u32, &'static str)> {
@@ -169,13 +169,13 @@ impl PearTube {
                     .bg(if is_active {
                         rgb(PEARL).into()
                     } else {
-                        hsla(0., 0., 1., 0.05)
+                        Hsla::from(rgb(CARD_ELEVATED))
                     })
                     .border_1()
                     .border_color(if is_active {
                         Hsla::from(rgb(PEARL))
                     } else {
-                        GLASS_BORDER
+                        transparent_black()
                     })
                     .text_xs()
                     .font_weight(if is_active { FontWeight::BOLD } else { FontWeight::MEDIUM })
@@ -612,10 +612,8 @@ impl PearTube {
                     .justify_between()
                     .rounded(px(18.))
                     .bg(liked_hero_bg)
-                    .border_1()
-                    .border_color(optical_hairline_color())
                     .cursor_pointer()
-                    .hover(|s| s.border_color(hsla(256. / 360., 0.85, 0.74, 0.44)))
+                    .hover(|s| s.opacity(0.92))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.open_room(Room::Listen(ListenTab::Liked), cx);
                     }))
@@ -1088,16 +1086,16 @@ impl PearTube {
                             .bg(if is_playing {
                                 hsla(256. / 360., 0.85, 0.72, 0.14)
                             } else {
-                                hsla(0., 0., 1., 0.03)
+                                Hsla::from(rgb(CARD_ELEVATED))
                             })
                             .border_1()
                             .border_color(if is_playing {
                                 hsla(256. / 360., 0.85, 0.72, 0.36)
                             } else {
-                                hsla(0., 0., 1., 0.06)
+                                transparent_black()
                             })
                             .cursor_pointer()
-                            .hover(|s| s.bg(hsla(0., 0., 1., 0.07)))
+                            .hover(|s| s.bg(hsla(228. / 360., 0.26, 0.20, 1.0)))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.play_saved_songs_at(
                                     &list_for_click,
@@ -1299,9 +1297,9 @@ impl PearTube {
                 .px_3()
                 .py_1()
                 .rounded(px(99.))
-                .bg(if active { rgb(PEARL).into() } else { hsla(0., 0., 1., 0.05) })
+                .bg(if active { rgb(PEARL).into() } else { Hsla::from(rgb(CARD_ELEVATED)) })
                 .border_1()
-                .border_color(if active { Hsla::from(rgb(PEARL)) } else { GLASS_BORDER })
+                .border_color(if active { Hsla::from(rgb(PEARL)) } else { transparent_black() })
                 .text_xs()
                 .font_weight(if active { FontWeight::BOLD } else { FontWeight::MEDIUM })
                 .text_color(if active { rgb(PEARL_INK) } else { rgb(DIM) })
@@ -1412,9 +1410,7 @@ impl PearTube {
                         .justify_between()
                         .gap_3()
                         .rounded(px(12.))
-                        .bg(hsla(228. / 360., 0.24, 0.12, 0.92))
-                        .border_1()
-                        .border_color(optical_hairline_color())
+                        .bg(rgb(CARD_ELEVATED))
                         .child(
                             div()
                                 .text_xs()
@@ -1503,7 +1499,7 @@ impl PearTube {
             } else {
                 v_flex()
                     .border_t_1()
-                    .border_color(rgb(LINE))
+                    .border_color(divider())
                     .children(visible.into_iter().enumerate().map(|(idx, rec)| {
                         let is_cur = cur_id.as_deref() == Some(rec.id.as_str());
                         let local_row = rec.resolve_in_catalog(&self.catalog);
@@ -1525,7 +1521,7 @@ impl PearTube {
                             .px_3()
                             .py_2()
                             .border_b_1()
-                            .border_color(hsla(0., 0., 1., 0.05))
+                            .border_color(divider())
                             .cursor_pointer()
                             .hover(|s| s.bg(hsla(0., 0., 1., 0.04)))
                             .on_click(cx.listener(move |this, _, window, cx| {
@@ -1617,9 +1613,7 @@ impl PearTube {
             .p_1()
             .gap_1()
             .rounded(px(99.))
-            .bg(hsla(0., 0., 1., 0.05))
-            .border_1()
-            .border_color(GLASS_BORDER)
+            .bg(rgb(CARD_ELEVATED))
             .child(
                 div()
                     .id("listen-mode-browse")
@@ -2022,7 +2016,7 @@ impl PearTube {
                         .py_2()
                         .gap_3()
                         .border_b_1()
-                        .border_color(rgb(LINE))
+                        .border_color(divider())
                         .child(div().w(px(36.)).child(sort_header("sort-order", "#", TrackSortCol::Order, true, cx)))
                         .child(div().flex_1().min_w_0().child(sort_header("sort-title", "Title", TrackSortCol::Title, false, cx)))
                         .child(div().w(px(150.)).child(sort_header("sort-artist", "Artist", TrackSortCol::Artist, false, cx)))
@@ -2099,7 +2093,7 @@ impl PearTube {
                 .py_2()
                 .gap_3()
                 .border_b_1()
-                .border_color(hsla(0., 0., 1., 0.04))
+                .border_color(divider())
                 .cursor_pointer()
                 .hover(|s| s.bg(hsla(0., 0., 1., 0.03)))
                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -2381,7 +2375,7 @@ impl PearTube {
                 detail_column().gap_6().child(
                     v_flex()
                         .border_t_1()
-                    .border_color(rgb(LINE))
+                    .border_color(divider())
                     .children(tracks.iter().enumerate().map(|(idx, item)| {
                         let is_cur = current_key.as_deref() == Some(item.entry.key.as_str());
                         let is_liked = self.is_track_liked(item);
@@ -2406,7 +2400,7 @@ impl PearTube {
                             .px_3()
                             .py_2p5()
                             .border_b_1()
-                            .border_color(hsla(0., 0., 1., 0.05))
+                            .border_color(divider())
                             .cursor_pointer()
                             .hover(|s| s.bg(hsla(0., 0., 1., 0.03)))
                             .on_click(cx.listener(move |this, _, window, cx| {
@@ -2617,9 +2611,9 @@ impl PearTube {
                         .p_3()
                         .gap_2()
                         .rounded(px(12.))
-                        .bg(hsla(228. / 360., 0.24, 0.09, 0.94))
+                        .bg(rgb(CARD_ELEVATED))
                         .border_1()
-                        .border_color(optical_hairline_color())
+                        .border_color(float_edge())
                         .shadow_lg()
                         .child(row("Origin", origin_name))
                         .child(row(
@@ -2776,7 +2770,7 @@ impl PearTube {
                     .child(
                         v_flex()
                             .border_t_1()
-                            .border_color(rgb(LINE))
+                            .border_color(divider())
                             .children(all_tracks.iter().enumerate().take(shown_count).map(|(idx, item)| {
                                 let is_cur = current_key.as_deref() == Some(item.entry.key.as_str());
                                 let is_liked = self.is_track_liked(item);
@@ -2789,7 +2783,7 @@ impl PearTube {
                                     .px_3()
                                     .py_2()
                                     .border_b_1()
-                                    .border_color(hsla(0., 0., 1., 0.05))
+                                    .border_color(divider())
                                     .cursor_pointer()
                                     .hover(|s| s.bg(hsla(0., 0., 1., 0.03)))
                                     .on_click(cx.listener(move |this, _, window, cx| {

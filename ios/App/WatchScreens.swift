@@ -158,8 +158,8 @@ struct WatchScreen: View {
                                 .font(.body)
                                 .foregroundStyle((savedOnly || !model.sourceFilter.isEmpty) ? PTColor.brandRing : PTColor.dim)
                                 .frame(width: 34, height: 34)
-                                .background(PTColor.surface, in: Circle())
-                                .overlay(Circle().strokeBorder(PTColor.line, lineWidth: 1))
+                                .background((savedOnly || !model.sourceFilter.isEmpty) ? PTColor.brand.opacity(0.18) : PTColor.raised, in: Circle())
+                                .overlay(Circle().strokeBorder((savedOnly || !model.sourceFilter.isEmpty) ? PTColor.brand.opacity(0.7) : Color.clear, lineWidth: PTStroke.hairline))
                         }
                         .accessibilityLabel("Filter Watch library")
                         .accessibilityIdentifier("filters.device")
@@ -587,8 +587,7 @@ struct WatchScreen: View {
                                             }
                                         }
                                         .frame(width: 56, height: 56)
-                                        .clipShape(Circle())
-                                        .overlay(Circle().strokeBorder(PTColor.line, lineWidth: 1))
+                                        .opticalCircleFrame()
 
                                         Text(creator.displayName)
                                             .font(.caption2.weight(.semibold))
@@ -646,12 +645,12 @@ struct WatchScreen: View {
                             model.room = .search
                             model.focusSearchTrigger += 1
                         }
-                        .buttonStyle(PTQuietButtonStyle(compact: true))
+                        .buttonStyle(PTQuietButtonStyle(compact: true, fill: PTColor.surface))
                     }
                 }
                 .padding(16)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.card))
+                .ptCard()
             } else {
                 LazyVStack(spacing: 0) {
                     ForEach(filteredCreatorFeed.prefix(30)) { item in
@@ -757,8 +756,7 @@ struct WatchScreen: View {
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                     .padding(12)
-                    .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.control))
-                    .overlay(RoundedRectangle(cornerRadius: PTRadius.control).strokeBorder(PTColor.line, lineWidth: 1))
+                    .ptFieldChrome()
                 Button {
                     let target = followInput.trimmingCharacters(in: .whitespacesAndNewlines)
                     guard !target.isEmpty else { return }
@@ -1511,8 +1509,7 @@ struct TitleScreen: View {
                 .foregroundStyle(blurUnwatchedSpoilers ? PTColor.pearlInk : PTColor.dim)
                 .padding(.horizontal, 11)
                 .frame(height: 30)
-                .background(blurUnwatchedSpoilers ? PTColor.pearl : PTColor.surface, in: Capsule())
-                .overlay(Capsule().strokeBorder(blurUnwatchedSpoilers ? PTColor.pearl : PTColor.line, lineWidth: 1))
+                .background(blurUnwatchedSpoilers ? PTColor.pearl : PTColor.raised, in: Capsule())
             }
             .buttonStyle(.plain)
             .accessibilityAddTraits(blurUnwatchedSpoilers ? .isSelected : [])
@@ -1876,8 +1873,7 @@ struct CreatorChannelScreen: View {
                     }
                 }
                 .frame(width: 60, height: 60)
-                .clipShape(Circle())
-                .overlay(Circle().strokeBorder(PTColor.line, lineWidth: 1))
+                .opticalCircleFrame()
 
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 5) {

@@ -199,7 +199,6 @@ struct LikedSongsQuickHeroCard: View {
                         .foregroundStyle(PTColor.ink)
                         .frame(width: 36, height: 36)
                         .background(PTColor.raised, in: Circle())
-                        .overlay(Circle().strokeBorder(PTColor.line, lineWidth: 1))
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Shuffle Liked Songs")
@@ -332,8 +331,7 @@ struct QuickPicksSection: View {
                         }
                         .padding(.horizontal, 11)
                         .frame(height: 28)
-                        .background(PTColor.surface, in: Capsule())
-                        .overlay(Capsule().strokeBorder(PTColor.line, lineWidth: 1))
+                        .background(PTColor.raised, in: Capsule())
                     }
                     .buttonStyle(.plain)
                     .accessibilityIdentifier("quickPicks.playAll")
@@ -354,8 +352,7 @@ struct QuickPicksSection: View {
                                     .foregroundStyle(active ? PTColor.pearlInk : PTColor.dim)
                                     .padding(.horizontal, 12)
                                     .frame(height: 30)
-                                    .background(active ? PTColor.pearl : Color.clear, in: Capsule())
-                                    .overlay(Capsule().strokeBorder(active ? PTColor.pearl : PTColor.line, lineWidth: 1))
+                                    .background(active ? PTColor.pearl : PTColor.raised, in: Capsule())
                             }
                             .buttonStyle(.plain)
                             .accessibilityAddTraits(active ? .isSelected : [])

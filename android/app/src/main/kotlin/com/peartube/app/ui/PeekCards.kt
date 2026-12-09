@@ -989,7 +989,7 @@ private fun DiscoverAlbumPeekContent(
                 onClick = {
                     haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                     onDismiss()
-                    model.openSearchFor("${album.artist} ${album.title}".trim(), askRelays = true)
+                    model.openSoulseekSearch("${album.artist} ${album.title}".trim())
                 },
                 modifier = Modifier
                     .fillMaxWidth()

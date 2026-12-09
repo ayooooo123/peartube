@@ -22,6 +22,7 @@ let streamingMode = false
 let watchdog = null
 let hasVideo = false
 let useMse = false
+let useMseAudio = false
 let useWebCodecs = false
 let wcConfig = null
 let wcDecoder = null
@@ -70,6 +71,100 @@ let prefetchAnchorBlock = 0
 let playerPrimed = false
 let mseBufferedAheadSec = 0
 let ewmaBytesPerSec = 0
+let mediaDurationSec = 0
+const netEst = {
+  srttMs: 0,
+  rttvarMs: 0,
+  socketBps: 0,
+  aggWindowStartMs: 0,
+  aggWindowBytes: 0,
+  aggBps: 0,
+  reset () {
+    this.srttMs = 0
+    this.rttvarMs = 0
+    this.socketBps = 0
+    this.aggWindowStartMs = 0
+    this.aggWindowBytes = 0
+    this.aggBps = 0
+  },
+  recordTtfb (ms) {
+    if (!Number.isFinite(ms) || ms <= 0) return
+    const sample = Math.min(ms, 15000)
+    if (this.srttMs <= 0) {
+      this.srttMs = sample
+      this.rttvarMs = sample * 0.5
+    } else {
+      this.rttvarMs = 0.75 * this.rttvarMs + 0.25 * Math.abs(this.srttMs - sample)
+      this.srttMs = 0.875 * this.srttMs + 0.125 * sample
+    }
+  },
+  recordBytes (bytes, nowMs = performance.now()) {
+    if (!Number.isFinite(bytes) || bytes <= 0) return
+    if (this.aggWindowStartMs <= 0 || (nowMs - this.aggWindowStartMs) > 2500) {
+      this.aggWindowStartMs = nowMs
+      this.aggWindowBytes = bytes
+      return
+    }
+    this.aggWindowBytes += bytes
+    const dt = nowMs - this.aggWindowStartMs
+    if (dt >= 400) {
+      const sampleBps = (this.aggWindowBytes * 1000) / dt
+      this.aggBps = this.aggBps > 0 ? (this.aggBps * 0.6 + sampleBps * 0.4) : sampleBps
+      this.aggWindowStartMs = nowMs
+      this.aggWindowBytes = 0
+    }
+  },
+  recordTransfer (bytes, elapsedMs) {
+    if (bytes <= 0 || elapsedMs <= 0) return
+    const bps = (bytes * 1000) / elapsedMs
+    this.socketBps = this.socketBps > 0 ? (this.socketBps * 0.65 + bps * 0.35) : bps
+    ewmaBytesPerSec = ewmaBytesPerSec > 0 ? (ewmaBytesPerSec * 0.65 + bps * 0.35) : bps
+  },
+  mediaBytesPerSec () {
+    if (streamLen <= 0) return 0
+    const dur = mediaDurationSec > 0 ? mediaDurationSec : (mkvMeta?.duration > 0 ? mkvMeta.duration : 0)
+    if (dur > 0) return streamLen / dur
+    // Conservative 2-hour movie baseline before container duration is parsed.
+    return streamLen / 7200
+  },
+  effectiveLinkBps () {
+    if (this.aggBps > 0) return this.aggBps
+    const sock = this.socketBps > 0 ? this.socketBps : ewmaBytesPerSec
+    return sock > 0 ? sock : 0
+  },
+  stallTimeoutMs (retries = 0, isPriority = true) {
+    // RFC 6298 RTO = SRTT + 4 * RTTVAR with bounded exponential widening per consecutive retry.
+    const baseRto = this.srttMs > 0
+      ? (this.srttMs + 4 * Math.max(this.rttvarMs, this.srttMs * 0.25))
+      : (isPriority ? 2500 : 4000)
+    const floor = isPriority ? 1500 : 3000
+    const ceil = isPriority ? 15000 : 20000
+    return Math.round(Math.min(ceil, Math.max(floor, baseRto) * Math.pow(1.6, Math.min(retries, 4))))
+  },
+  maxBlockTimeoutMs (expectedBytes, retries = 0, isPriority = true) {
+    const stall = this.stallTimeoutMs(retries, isPriority)
+    const floorBps = Math.max((this.socketBps || ewmaBytesPerSec || 2_000_000) * 0.2, 256 * 1024)
+    const xferMs = expectedBytes > 0 ? (expectedBytes / floorBps) * 1000 : 4000
+    return Math.round(Math.min(60000, Math.max(15000, stall + xferMs)))
+  },
+  retryDelayMs (retries) {
+    const exp = Math.min(4000, 100 * (1 << Math.min(5, Math.max(0, retries - 1))))
+    return Math.round(exp * (0.85 + Math.random() * 0.3))
+  },
+  prewarmBlocks () {
+    const bps = this.mediaBytesPerSec()
+    // Prewarm ~0.6 s of media ahead of hover target, bounded to 2..3 blocks (4..6 MiB).
+    const blocks = Math.ceil((bps * 0.6) / STREAM_BLOCK)
+    return Math.max(2, Math.min(3, blocks || 2))
+  }
+}
+if (typeof self.addEventListener === 'function') {
+  self.addEventListener('online', () => {
+    if (closed || eof || !configured || !streamingMode) return
+    blockRetryCount.clear()
+    pumpWorkerPrefetch(prefetchAnchorBlock)
+  })
+}
 let inSeekProbe = false
 let lastSeekReadStart = -1
 let lastSeekReadEnd = -1
@@ -87,6 +182,10 @@ let tailProbeStart = 0
 const DEFER_TAIL_MAX_SPAN = 16 * 1024 * 1024
 const CONTINUOUS_BACKPRESSURE_BYTES = 20 * 1024 * 1024
 const CONTINUOUS_PRECONFIG_CAP_BYTES = 4 * 1024 * 1024
+const PARALLEL_AHEAD_CONCURRENCY = 5
+const PARALLEL_LOOKAHEAD_BLOCKS = 28
+const SEEK_STRIPE_BYTES = 512 * 1024
+const SEEK_STRIPE_CONCURRENCY = 4
 const CUE_SEARCH_SLICE = 64 * 1024
 const CUE_SEARCH_MAX_HOPS = 5
 const HUGE_CUES_BINARY_SEARCH_MIN = 512 * 1024
@@ -141,16 +240,8 @@ function isRangeCachedInRust (start, end) {
   return true
 }
 
-function startSeekPrewarm (targetSecs) {
+function launchSeekPrewarmAt (clusterOff) {
   if (!configured || closed || !streamingMode || !streamUrl || streamLen <= 0) return
-  if ((clockPlaying && mseBufferedAheadSec < 0.35) || !wasm?.pt_cache_set_prewarm) return
-  let clusterOff = -1
-  if (wasm?.pt_seek_hint && wasm.pt_seek_hint(targetSecs) === 1) {
-    clusterOff = wasm.pt_out_dur ? wasm.pt_out_dur() : -1
-  } else {
-    const cachedCue = lookupCachedCue(targetSecs)
-    if (cachedCue) clusterOff = cachedCue.clusterOff
-  }
   if (!Number.isFinite(clusterOff) || clusterOff < 0 || clusterOff >= streamLen) return
   if (seekPrewarm && clusterOff >= seekPrewarm.start && clusterOff < seekPrewarm.end - 64 * 1024) return
   if (isRangeCachedInRust(clusterOff, Math.min(streamLen, clusterOff + 256 * 1024))) return
@@ -159,16 +250,14 @@ function startSeekPrewarm (targetSecs) {
   if (mseBufferedAheadSec >= 4.0) {
     for (const [k, ent] of workerInFlight.entries()) {
       if (ent.idx > prefetchAnchorBlock + 1 && !ent.isTail) {
-        try { ent.reader?.cancel?.().catch?.(() => {}) } catch {}
-        try { ent.ctl.abort() } catch {}
+        cancelInFlightEntry(ent)
         workerInFlight.delete(k)
         wasm?.pt_cache_set_inflight?.(ent.idx >>> 0, 0)
       }
     }
   }
-  const isHeavy4k = streamLen >= 10_000_000_000
-  const blocksAhead = isHeavy4k ? 3 : 2
-  const prewarmCap = isHeavy4k ? Math.round(6.0 * 1024 * 1024) : Math.round(4.0 * 1024 * 1024)
+  const blocksAhead = netEst.prewarmBlocks()
+  const prewarmCap = blocksAhead * STREAM_BLOCK
   const alignedEnd = Math.ceil((clusterOff + blocksAhead * STREAM_BLOCK) / STREAM_BLOCK) * STREAM_BLOCK
   const cappedEnd = Math.min(alignedEnd, clusterOff + prewarmCap)
   const end = Math.min(streamLen - 1, cappedEnd - 1)
@@ -191,6 +280,30 @@ function startSeekPrewarm (targetSecs) {
   }
   seekPrewarm = sp
   sp.promise = drainSeekPrewarm(sp, clusterOff, end, myOpenGen)
+}
+
+function startSeekPrewarm (targetSecs) {
+  if (!configured || closed || !streamingMode || !streamUrl || streamLen <= 0) return
+  if ((clockPlaying && mseBufferedAheadSec < 0.35) || !wasm?.pt_cache_set_prewarm) return
+  let clusterOff = -1
+  if (wasm?.pt_seek_hint && wasm.pt_seek_hint(targetSecs) === 1) {
+    clusterOff = wasm.pt_out_dur ? wasm.pt_out_dur() : -1
+  } else {
+    const cachedCue = lookupCachedCue(targetSecs)
+    if (cachedCue) clusterOff = cachedCue.clusterOff
+  }
+  if (clusterOff >= 0 && clusterOff < streamLen) {
+    launchSeekPrewarmAt(clusterOff)
+    return
+  }
+  if (canUseBinaryCueSeek() && (!clockPlaying || mseBufferedAheadSec >= 1.5)) {
+    const seq = activeSeq
+    const myOpenGen = openGen
+    resolveHugeCuesSeek(targetSecs, seq).then(cue => {
+      if (!cue || closed || myOpenGen !== openGen || seq !== activeSeq || !configured) return
+      launchSeekPrewarmAt(cue.clusterOff)
+    }).catch(() => {})
+  }
 }
 
 function pushPrewarmChunk (sp, u8) {
@@ -338,7 +451,13 @@ function startDeferredTailFetch (highPriority) {
         const onParentAbort = () => { try { attemptCtl.abort() } catch {} }
         ctl.signal.addEventListener('abort', onParentAbort, { once: true })
         const entry = { reader: null, lastProgressAt: performance.now() }
-        const wd = armStallWatchdog(attemptCtl, entry, 3500, highPriority ? 12000 : 25000)
+        const wd = armStallWatchdog(
+          attemptCtl,
+          entry,
+          netEst.stallTimeoutMs(attempt, highPriority),
+          netEst.maxBlockTimeoutMs(expectedLen, attempt, highPriority)
+        )
+        const reqT0 = performance.now()
         try {
           const r = await fetch(streamUrl, {
             headers: { Range: 'bytes=' + offset + '-' + end },
@@ -346,6 +465,7 @@ function startDeferredTailFetch (highPriority) {
             signal: attemptCtl.signal
           })
           if (!r || (!r.ok && r.status !== 206)) continue
+          netEst.recordTtfb(performance.now() - reqT0)
           wd.touch()
           const u8 = await readResponseWithWatchdog(r, wd, entry, myOpenGen)
           if (closed || myOpenGen !== openGen) return false
@@ -1039,6 +1159,10 @@ function nextUncachedOffset (fromOff) {
     const blk = Math.floor(off / STREAM_BLOCK)
     const blkStart = blk * STREAM_BLOCK
     const blkEnd = Math.min(streamLen, blkStart + STREAM_BLOCK)
+    if (seekPartialComplete && blk >= seekPartialBlock && blk <= seekPartialEndBlock) {
+      off = blkEnd
+      continue
+    }
     if (isBlockCompleteInRust(blk)) {
       off = blkEnd
       continue
@@ -1056,12 +1180,22 @@ function nextUncachedOffset (fromOff) {
 function commitStreamSlice (startOff, u8, isEof, st) {
   let pos = 0
   let cur = startOff
+  const startBlk = Math.floor(st.startOff / STREAM_BLOCK)
   while (pos < u8.byteLength && cur < streamLen) {
+    if (st.stopAt > 0 && cur >= st.stopAt) {
+      st.handOff = true
+      break
+    }
     const blk = Math.floor(cur / STREAM_BLOCK)
+    if (configured && blk > startBlk && (isBlockCompleteInRust(blk) || workerInFlight.has(blk))) {
+      st.handOff = true
+      break
+    }
     const blkStart = blk * STREAM_BLOCK
     const blkEnd = Math.min(streamLen, blkStart + STREAM_BLOCK)
     const blkOff = cur - blkStart
-    const take = Math.min(u8.byteLength - pos, blkEnd - cur)
+    const maxEnd = st.stopAt > 0 ? Math.min(blkEnd, st.stopAt) : blkEnd
+    const take = Math.min(u8.byteLength - pos, maxEnd - cur)
     const slice = (pos === 0 && take === u8.byteLength) ? u8 : u8.subarray(pos, pos + take)
     const nextCur = cur + take
     const blkComplete = nextCur >= blkEnd || (isEof && nextCur >= streamLen)
@@ -1092,6 +1226,10 @@ function commitStreamSlice (startOff, u8, isEof, st) {
     }
     pos += take
     cur = nextCur
+    if (st.stopAt > 0 && cur >= st.stopAt) {
+      st.handOff = true
+      break
+    }
   }
   st.cursor = cur
   st.bytesRead += u8.byteLength
@@ -1146,6 +1284,15 @@ async function waitContinuousBackpressure (st) {
   return true
 }
 
+function shouldHandOffContinuousStream (st) {
+  if (st.handOff) return true
+  if (!configured || st.cursor <= st.startOff) return false
+  const curBlk = Math.floor(st.cursor / STREAM_BLOCK)
+  const startBlk = Math.floor(st.startOff / STREAM_BLOCK)
+  if (curBlk <= startBlk) return false
+  return curBlk < Math.ceil(streamLen / STREAM_BLOCK) && (isBlockCompleteInRust(curBlk) || workerInFlight.has(curBlk))
+}
+
 async function drainContinuousReader (st, reader, initialPendingRead) {
   st.reader = reader
   const t0 = performance.now()
@@ -1180,11 +1327,20 @@ async function drainContinuousReader (st, reader, initialPendingRead) {
       const { done, value } = res
       if (value && value.byteLength > 0) {
         st.wd?.touch()
+        netEst.recordBytes(value.byteLength)
         pending.push(value)
         pendingLen += value.byteLength
         const flushThresh = playerPrimed ? (32 * 1024) : STARTUP_CHUNK_FLUSH
         const hitNeedEnd = st.needEnd > 0 && (st.cursor + pendingLen) >= st.needEnd
         if (pendingLen >= flushThresh || hitNeedEnd) flush(false)
+        // If parallel ahead workers already own the next block boundary (or mid-tail split reached), hand off with zero duplicate bytes.
+        if (pendingLen === 0 && shouldHandOffContinuousStream(st)) {
+          const onSplitReached = st.onSplitReached
+          cancelReaderSafe(reader)
+          finishContinuousStream(st)
+          onSplitReached ? onSplitReached() : pumpParallelAheadBlocks(prefetchAnchorBlock)
+          return
+        }
       }
       if (done) {
         flush(st.cursor + pendingLen >= streamLen)
@@ -1194,22 +1350,25 @@ async function drainContinuousReader (st, reader, initialPendingRead) {
     recordThroughput(st.bytesRead, performance.now() - t0)
     const nextCursor = st.cursor
     const readBytes = st.bytesRead
+    const onSplitReached = st.onSplitReached
     finishContinuousStream(st)
-    scheduleContinuousReconnect(st, nextCursor, readBytes)
+    if (onSplitReached) {
+      onSplitReached()
+    } else {
+      scheduleContinuousReconnect(st, nextCursor, readBytes)
+    }
   } catch {
     const resumeFrom = st.cursor
     const wasIntentionalAbort = st.ctl.signal.aborted && !st.wd?.wasTimedOut()
     const nextRetries = st.retryCount + 1
     finishContinuousStream(st)
     if (closed || st.seq !== activeSeq || st.gen !== fetchGen || wasIntentionalAbort || resumeFrom >= streamLen) return
-    if (nextRetries <= 6) {
-      const delay = Math.min(800, 80 * (1 << (nextRetries - 1)))
-      setTimeout(() => {
-        if (!closed && st.seq === activeSeq && st.gen === fetchGen && !continuousStream) {
-          startContinuousStream(resumeFrom, { seq: st.seq, retryCount: nextRetries })
-        }
-      }, delay)
-    }
+    const delay = netEst.retryDelayMs(nextRetries)
+    setTimeout(() => {
+      if (!closed && st.seq === activeSeq && st.gen === fetchGen && !continuousStream) {
+        startContinuousStream(resumeFrom, { seq: st.seq, retryCount: nextRetries })
+      }
+    }, delay)
   }
 }
 
@@ -1243,7 +1402,7 @@ function attachContinuousStream (reader, ctl, startCursor, initialPendingRead, s
   continuousStream = st
   if (st.activeBlock >= 0) wasm?.pt_cache_set_inflight?.(st.activeBlock >>> 0, 1)
   if (st.midBlockIdx >= 0) wasm?.pt_cache_set_inflight?.(st.midBlockIdx >>> 0, 1)
-  st.wd = armStallWatchdog(ctl, st, 4000, 0)
+  st.wd = armStallWatchdog(ctl, st, netEst.stallTimeoutMs(st.retryCount, true), 0)
   drainContinuousReader(st, reader, initialPendingRead)
   return { readyPromise, startOff: startCursor, isReady: () => st.settled, isDone: () => st.done, state: st }
 }
@@ -1263,6 +1422,9 @@ function startContinuousStream (rawStartOff, opts = {}) {
   let resolveReady = null
   const readyPromise = new Promise(resolve => { resolveReady = resolve })
   const needEnd = opts.needEnd ? Math.min(streamLen, opts.needEnd) : 0
+  const blkEnd = Math.min(streamLen, (startBlk + 1) * STREAM_BLOCK)
+  const stripeMidTail = Boolean(opts.exact && needEnd > 0 && midBlockIdx >= 0 && (blkEnd - startOff) > (768 * 1024))
+  const splitOff = stripeMidTail ? Math.min(blkEnd, startOff + SEEK_STRIPE_BYTES) : 0
   const st = {
     startOff,
     cursor: startOff,
@@ -1279,6 +1441,8 @@ function startContinuousStream (rawStartOff, opts = {}) {
     resumeWaiter: null,
     settled: needEnd === 0,
     done: false,
+    stopAt: splitOff,
+    onSplitReached: null,
     settleReady: (ok) => {
       if (!st.settled || resolveReady) {
         st.settled = true
@@ -1295,14 +1459,20 @@ function startContinuousStream (rawStartOff, opts = {}) {
   continuousStream = st
   if (st.activeBlock >= 0) wasm?.pt_cache_set_inflight?.(st.activeBlock >>> 0, 1)
   if (st.midBlockIdx >= 0) wasm?.pt_cache_set_inflight?.(st.midBlockIdx >>> 0, 1)
-  st.wd = armStallWatchdog(ctl, st, 4000, 0)
-  fetch(streamUrl, {
+  st.wd = armStallWatchdog(ctl, st, netEst.stallTimeoutMs(st.retryCount, true), 0)
+  const reqT0 = performance.now()
+  const reqPromise = fetch(streamUrl, {
     headers: { Range: 'bytes=' + startOff + '-' },
     priority: 'high',
     signal: ctl.signal
-  }).then(async r => {
+  })
+  if (stripeMidTail && splitOff < blkEnd) {
+    startStripedMidTail(midBlockIdx, splitOff, blkEnd, seq, gen, st)
+  }
+  reqPromise.then(async r => {
     if (closed || seq !== activeSeq || gen !== fetchGen) { finishContinuousStream(st); return }
     if (!r || (!r.ok && r.status !== 206)) throw new Error('Stream HTTP ' + (r?.status || 0))
+    netEst.recordTtfb(performance.now() - reqT0)
     st.wd?.touch()
     if (r.body && typeof r.body.getReader === 'function') {
       await drainContinuousReader(st, r.body.getReader(), null)
@@ -1313,22 +1483,30 @@ function startContinuousStream (rawStartOff, opts = {}) {
         const u8 = new Uint8Array(ab)
         commitStreamSlice(st.cursor, u8, st.cursor + u8.byteLength >= streamLen, st)
       }
+      const onSplitReached = st.onSplitReached
       finishContinuousStream(st)
+      onSplitReached?.()
     }
   }).catch(() => {
     const resumeFrom = st.cursor
     const wasIntentionalAbort = ctl.signal.aborted && !st.wd?.wasTimedOut()
     const nextRetries = st.retryCount + 1
+    if (st.onSplitReached && st.midBlockIdx >= 0) {
+      const tailKey = 'tail:' + st.midBlockIdx
+      const tailEntry = workerInFlight.get(tailKey)
+      if (tailEntry) {
+        cancelInFlightEntry(tailEntry)
+        workerInFlight.delete(tailKey)
+      }
+    }
     finishContinuousStream(st)
     if (closed || seq !== activeSeq || gen !== fetchGen || wasIntentionalAbort || resumeFrom >= streamLen) return
-    if (nextRetries <= 6) {
-      const delay = Math.min(800, 80 * (1 << (nextRetries - 1)))
-      setTimeout(() => {
-        if (!closed && seq === activeSeq && gen === fetchGen && !continuousStream) {
-          startContinuousStream(resumeFrom, { seq, retryCount: nextRetries })
-        }
-      }, delay)
-    }
+    const delay = netEst.retryDelayMs(nextRetries)
+    setTimeout(() => {
+      if (!closed && seq === activeSeq && gen === fetchGen && !continuousStream) {
+        startContinuousStream(resumeFrom, { seq, retryCount: nextRetries })
+      }
+    }, delay)
   })
   return { readyPromise, startOff, isReady: () => st.settled, isDone: () => st.done, state: st }
 }
@@ -1336,6 +1514,7 @@ function startContinuousStream (rawStartOff, opts = {}) {
 function ensureContinuousStreamAt (anchorBlock) {
   const anchorOff = Math.max(0, anchorBlock * STREAM_BLOCK)
   if (anchorOff > lastReadOff) lastReadOff = anchorOff
+  abortStaleWorkerPrefetch(anchorBlock)
   resumeContinuousStream()
   const st = continuousStream
   if (st && !st.done && !st.ctl.signal.aborted) {
@@ -1346,7 +1525,300 @@ function ensureContinuousStreamAt (anchorBlock) {
   }
   const targetOff = nextUncachedOffset(anchorOff)
   if (targetOff < streamLen) {
+    const targetBlk = Math.floor(targetOff / STREAM_BLOCK)
+    if (workerInFlight.has(targetBlk) || workerInFlight.has('tail:' + targetBlk) || isBlockCoveredByActiveTail(targetBlk)) return
     startContinuousStream(targetOff, { seq: activeSeq })
+  }
+}
+
+function cancelInFlightEntry (entry) {
+  if (!entry) return
+  entry.wd?.stop?.()
+  if (entry.readers) {
+    for (const r of entry.readers) { try { r?.cancel?.().catch?.(() => {}) } catch {} }
+  }
+  try { entry.reader?.cancel?.().catch?.(() => {}) } catch {}
+  if (entry.ctls) {
+    for (const c of entry.ctls) { try { c.abort() } catch {} }
+  }
+  try { entry.ctl?.abort?.() } catch {}
+}
+
+function countActiveWorkerSockets () {
+  let n = 0
+  for (const entry of workerInFlight.values()) {
+    n += typeof entry.activeSockets === 'number' ? Math.max(0, entry.activeSockets) : 1
+  }
+  return n
+}
+
+function startStripedMidTail (midBlockIdx, splitOff, blkEnd, seq, gen, st) {
+  const key = 'tail:' + midBlockIdx
+  if (closed || !streamUrl || splitOff >= blkEnd || workerInFlight.has(key)) return
+  const ranges = []
+  for (let s = splitOff; s < blkEnd; s += SEEK_STRIPE_BYTES) {
+    ranges.push({ start: s, end: Math.min(blkEnd - 1, s + SEEK_STRIPE_BYTES - 1) })
+  }
+  if (ranges.length === 0) return
+  const ctls = ranges.map(() => new AbortController())
+  const entry = { idx: midBlockIdx, endBlk: midBlockIdx, isTail: true, striped: true, activeSockets: ranges.length, startOff: splitOff, endOff: blkEnd, ctl: ctls[0], ctls, readers: [], startedAt: performance.now(), lastProgressAt: performance.now(), isPriority: true }
+  workerInFlight.set(key, entry)
+  wasm?.pt_cache_set_inflight?.(midBlockIdx >>> 0, 1)
+  const bufs = new Array(ranges.length).fill(null)
+  let nextCommit = 0
+  let headReady = false
+  let finished = false
+  const cleanup = () => {
+    if (finished) return
+    finished = true
+    if (workerInFlight.get(key) === entry) workerInFlight.delete(key)
+    if (gen === fetchGen && !workerInFlight.has(midBlockIdx)) wasm?.pt_cache_set_inflight?.(midBlockIdx >>> 0, 0)
+  }
+  const commitReady = () => {
+    if (finished || !headReady || closed || seq !== activeSeq || gen !== fetchGen) return
+    let committedAny = false
+    while (nextCommit < ranges.length && bufs[nextCommit]) {
+      const seg = bufs[nextCommit]
+      const rStart = ranges[nextCommit].start
+      bufs[nextCommit] = null
+      if (lastSeekReadStart < 0 || rStart < lastSeekReadStart) lastSeekReadStart = rStart
+      appendPartialInRust(rStart, seg)
+      const rEnd = rStart + seg.byteLength
+      if (rEnd > lastSeekReadEnd) lastSeekReadEnd = rEnd
+      nextCommit++
+      committedAny = true
+    }
+    if (nextCommit >= ranges.length) {
+      seekPartialBlock = midBlockIdx
+      seekPartialEndBlock = Math.max(seekPartialEndBlock, midBlockIdx)
+      seekPartialComplete = true
+      cleanup()
+      if (configured && !eof && !bufferedAhead()) schedulePump(0)
+      pumpParallelAheadBlocks(prefetchAnchorBlock)
+    } else if (committedAny && configured && !eof && !bufferedAhead()) {
+      schedulePump(0)
+    }
+  }
+  st.onSplitReached = () => { headReady = true; commitReady() }
+  const fail = (err) => {
+    if (finished) return
+    cancelInFlightEntry(entry)
+    cleanup()
+    if (!closed && seq === activeSeq && gen === fetchGen && !err?.__aborted) {
+      pumpWorkerPrefetch(prefetchAnchorBlock)
+    }
+  }
+  for (let i = 0; i < ranges.length; i++) {
+    const r = ranges[i]
+    const ctl = ctls[i]
+    fetch(streamUrl, { headers: { Range: 'bytes=' + r.start + '-' + r.end }, priority: 'high', signal: ctl.signal })
+      .then(res => {
+        if (closed || seq !== activeSeq || gen !== fetchGen || finished) return null
+        if (!res || (!res.ok && res.status !== 206)) throw new Error('Mid-tail HTTP ' + (res?.status || 0))
+        return res.arrayBuffer()
+      })
+      .then(ab => {
+        if (!ab || closed || seq !== activeSeq || gen !== fetchGen || finished) return
+        entry.activeSockets = Math.max(0, (entry.activeSockets || 1) - 1)
+        bufs[i] = new Uint8Array(ab)
+        commitReady()
+        if (!finished && configured && !eof) pumpParallelAheadBlocks(prefetchAnchorBlock)
+      })
+      .catch(() => {
+        fail({ __aborted: ctl.signal.aborted })
+      })
+  }
+}
+
+function startStripedWorkerBlockFetch (idx) {
+  if (closed || !streamUrl || streamLen <= 0 || workerInFlight.has(idx)) return false
+  const start = idx * STREAM_BLOCK
+  if (start >= streamLen) return false
+  const expectedLen = Math.min(STREAM_BLOCK, streamLen - start)
+  if (expectedLen < 1024 * 1024 || blockValidLenInRust(idx) > 0 || !wasm?.pt_cache_alloc_chunk || !wasm?.pt_cache_commit_chunk) {
+    return false
+  }
+  const stripeLen = Math.ceil(expectedLen / SEEK_STRIPE_CONCURRENCY)
+  const ranges = []
+  for (let off = 0; off < expectedLen; off += stripeLen) {
+    const len = Math.min(stripeLen, expectedLen - off)
+    ranges.push({ off, start: start + off, end: start + off + len - 1, len })
+  }
+  if (ranges.length < 2) return false
+  const seq = activeSeq
+  const gen = fetchGen
+  const ctls = ranges.map(() => new AbortController())
+  const entry = { idx, ctl: ctls[0], ctls, readers: [], reader: null, striped: true, activeSockets: ranges.length, startedAt: performance.now(), lastProgressAt: performance.now(), isPriority: true }
+  workerInFlight.set(idx, entry)
+  wasm?.pt_cache_set_inflight?.(idx >>> 0, 1)
+  const prevRetries = blockRetryCount.get(idx) || 0
+  const wd = armStallWatchdog(
+    ctls[0],
+    entry,
+    netEst.stallTimeoutMs(prevRetries, true),
+    netEst.maxBlockTimeoutMs(expectedLen, prevRetries, true)
+  )
+  entry.wd = wd
+  const t0 = performance.now()
+  const bufs = new Array(ranges.length).fill(null)
+  let nextCommit = 1
+  let stripe0Done = false
+  let finished = false
+  const finish = () => {
+    if (finished) return
+    finished = true
+    wd.stop()
+    if (workerInFlight.get(idx) === entry) workerInFlight.delete(idx)
+    if (gen === fetchGen && !workerInFlight.has('tail:' + idx)) wasm?.pt_cache_set_inflight?.(idx >>> 0, 0)
+  }
+  const commitReady = () => {
+    if (finished || !stripe0Done || closed || seq !== activeSeq || gen !== fetchGen) return
+    let committedAny = false
+    while (nextCommit < ranges.length && bufs[nextCommit]) {
+      const seg = bufs[nextCommit]
+      const off = ranges[nextCommit].off
+      const isLast = nextCommit === ranges.length - 1
+      bufs[nextCommit] = null
+      storeChunkInRust(idx, off, seg, isLast)
+      nextCommit++
+      committedAny = true
+    }
+    if (nextCommit >= ranges.length) {
+      blockRetryCount.delete(idx)
+      recordThroughput(expectedLen, performance.now() - t0)
+      onFetchHealthy()
+      finish()
+      if (configured && !eof && !bufferedAhead()) schedulePump(0)
+      pumpWorkerPrefetch(prefetchAnchorBlock)
+    } else if (committedAny && configured && !eof && !bufferedAhead()) {
+      schedulePump(0)
+    }
+  }
+  const failStripe = (aborted) => {
+    if (finished) return
+    cancelInFlightEntry(entry)
+    finish()
+    if (closed || seq !== activeSeq || gen !== fetchGen) return
+    if (aborted && !wd.wasTimedOut()) return
+    const retries = (blockRetryCount.get(idx) || 0) + 1
+    blockRetryCount.set(idx, retries)
+    // Never permanently abandon a block inside the active playback window; after 2 striped retries
+    // fall back to a single resumable Range fetch so brownouts are not amplified across 4 sockets.
+    const delay = netEst.retryDelayMs(retries)
+    setTimeout(() => {
+      if (closed || seq !== activeSeq || gen !== fetchGen) return
+      if (idx < prefetchAnchorBlock || idx > prefetchAnchorBlock + WORKER_LOOKAHEAD_BLOCKS) return
+      if (retries >= 2) startWorkerBlockFetch(idx, true)
+      else pumpWorkerPrefetch(prefetchAnchorBlock)
+    }, delay)
+  }
+  // Stripe 0 streams progressively into Rust cache so WASM can decode immediately while stripes 1..N finish.
+  const r0 = ranges[0]
+  fetch(streamUrl, { headers: { Range: 'bytes=' + r0.start + '-' + r0.end }, priority: 'high', signal: ctls[0].signal })
+    .then(async res => {
+      if (closed || seq !== activeSeq || gen !== fetchGen || finished) return
+      if (!res || (!res.ok && res.status !== 206)) throw new Error('Stripe0 HTTP ' + (res?.status || 0))
+      netEst.recordTtfb(performance.now() - t0)
+      wd.touch()
+      let written = 0
+      if (res.body && typeof res.body.getReader === 'function') {
+        const reader = res.body.getReader()
+        entry.reader = reader
+        entry.readers.push(reader)
+        let pending = []
+        let pendingLen = 0
+        const flush0 = () => {
+          if (pendingLen === 0 || closed || seq !== activeSeq || gen !== fetchGen || finished) return
+          const chunk = pending.length === 1 ? pending[0] : concatChunks(pending, pendingLen)
+          pending = []
+          pendingLen = 0
+          const take = Math.min(chunk.byteLength, r0.len - written)
+          if (take > 0) {
+            storeChunkInRust(idx, written, take === chunk.byteLength ? chunk : chunk.subarray(0, take), false)
+            written += take
+          }
+          if (configured && !eof && !bufferedAhead()) schedulePump(0)
+        }
+        while (true) {
+          const { done, value } = await reader.read()
+          if (closed || seq !== activeSeq || gen !== fetchGen || finished) { try { reader.cancel() } catch {} return }
+          if (wd.wasTimedOut() || ctls[0].signal.aborted) { flush0(); throw new Error('Stripe0 stalled') }
+          if (value && value.byteLength > 0) {
+            wd.touch()
+            netEst.recordBytes(value.byteLength)
+            pending.push(value)
+            pendingLen += value.byteLength
+            if (pendingLen >= STARTUP_CHUNK_FLUSH) flush0()
+          }
+          if (done) { flush0(); break }
+        }
+      } else {
+        const ab = await res.arrayBuffer()
+        wd.touch()
+        if (!closed && seq === activeSeq && gen === fetchGen && !finished && ab.byteLength > 0) {
+          const u8 = new Uint8Array(ab)
+          const take = Math.min(u8.byteLength, r0.len)
+          storeChunkInRust(idx, 0, take === u8.byteLength ? u8 : u8.subarray(0, take), false)
+          written = take
+        }
+      }
+      if (written < r0.len) throw new Error('Stripe0 incomplete')
+      entry.activeSockets = Math.max(0, (entry.activeSockets || 1) - 1)
+      stripe0Done = true
+      commitReady()
+      if (!finished && configured && !eof) pumpParallelAheadBlocks(prefetchAnchorBlock)
+    })
+    .catch(() => failStripe(ctls[0].signal.aborted))
+
+  for (let i = 1; i < ranges.length; i++) {
+    const ri = ranges[i]
+    const ctl = ctls[i]
+    fetch(streamUrl, { headers: { Range: 'bytes=' + ri.start + '-' + ri.end }, priority: 'high', signal: ctl.signal })
+      .then(res => {
+        if (closed || seq !== activeSeq || gen !== fetchGen || finished) return null
+        if (!res || (!res.ok && res.status !== 206)) throw new Error('Stripe HTTP ' + (res?.status || 0))
+        wd.touch()
+        return res.arrayBuffer()
+      })
+      .then(ab => {
+        if (!ab || closed || seq !== activeSeq || gen !== fetchGen || finished) return
+        if (ab.byteLength < ri.len) throw new Error('Stripe incomplete')
+        wd.touch()
+        netEst.recordBytes(ab.byteLength)
+        entry.activeSockets = Math.max(0, (entry.activeSockets || 1) - 1)
+        bufs[i] = ab.byteLength === ri.len ? new Uint8Array(ab) : new Uint8Array(ab, 0, ri.len)
+        commitReady()
+        if (!finished && configured && !eof) pumpParallelAheadBlocks(prefetchAnchorBlock)
+      })
+      .catch(() => failStripe(ctl.signal.aborted))
+  }
+  return true
+}
+
+function pumpParallelAheadBlocks (anchorBlock) {
+  if (closed || eof || !configured || !streamUrl || streamLen <= 2 * STREAM_BLOCK || !wasm) return
+  const anchor = Math.max(0, anchorBlock)
+  abortStaleWorkerPrefetch(anchor)
+  const totalBlocks = Math.ceil(streamLen / STREAM_BLOCK)
+  const endBlock = Math.min(totalBlocks, anchor + PARALLEL_LOOKAHEAD_BLOCKS + 1)
+  const st = continuousStream
+  const streamActiveBlk = (st && !st.done && !st.ctl.signal.aborted) ? st.activeBlock : -1
+  const streamMidBlk = (st && !st.done && !st.ctl.signal.aborted) ? st.midBlockIdx : -1
+  const streamActive = Boolean(st && !st.done && !st.ctl.signal.aborted)
+  const maxConc = anchor > 0
+    ? (streamActive ? ((!playerPrimed || mseBufferedAheadSec < 6.0) ? PARALLEL_AHEAD_CONCURRENCY : (PARALLEL_AHEAD_CONCURRENCY - 1)) : (PARALLEL_AHEAD_CONCURRENCY + 1))
+    : PARALLEL_AHEAD_CONCURRENCY
+  let launchedFirst = false
+  for (let idx = anchor; idx < endBlock; idx++) {
+    if (countActiveWorkerSockets() >= maxConc) break
+    if (idx === streamActiveBlk || idx === streamMidBlk) continue
+    if (seekPartialComplete && idx >= seekPartialBlock && idx <= seekPartialEndBlock) continue
+    if (isBlockCompleteInRust(idx) || workerInFlight.has(idx) || workerInFlight.has('tail:' + idx) || isBlockCoveredByActiveTail(idx)) continue
+    if (!playerPrimed && anchor > 0 && idx <= anchor + 1 && workerInFlight.size === 0 && startStripedWorkerBlockFetch(idx)) {
+      return
+    }
+    startWorkerBlockFetch(idx, !launchedFirst)
+    launchedFirst = true
   }
 }
 
@@ -1356,8 +1828,7 @@ function abortWorkerPrefetch () {
   const hadAny = hadStream || workerInFlight.size > 0
   if (hadAny) pendingAbortFlush = true
   for (const entry of workerInFlight.values()) {
-    try { entry.reader?.cancel?.().catch?.(() => {}) } catch {}
-    try { entry.ctl.abort() } catch {}
+    cancelInFlightEntry(entry)
   }
   workerInFlight.clear()
   blockRetryCount.clear()
@@ -1370,8 +1841,7 @@ function abortStaleWorkerPrefetch (anchor) {
   for (const [key, entry] of workerInFlight.entries()) {
     const idx = entry.idx
     if (idx < anchor || idx > maxKeep) {
-      try { entry.reader?.cancel?.().catch?.(() => {}) } catch {}
-      try { entry.ctl.abort() } catch {}
+      cancelInFlightEntry(entry)
       workerInFlight.delete(key)
       wasm?.pt_cache_set_inflight?.(idx >>> 0, 0)
     }
@@ -1421,9 +1891,11 @@ function appendPartialInRust (start, u8) {
 }
 
 function recordThroughput (bytes, elapsedMs) {
-  if (bytes <= 0 || elapsedMs <= 0) return
-  const bps = (bytes * 1000) / elapsedMs
-  ewmaBytesPerSec = ewmaBytesPerSec > 0 ? (ewmaBytesPerSec * 0.65 + bps * 0.35) : bps
+  netEst.recordTransfer(bytes, elapsedMs)
+}
+
+function onFetchHealthy () {
+  if (blockRetryCount.size > 0) blockRetryCount.clear()
 }
 
 function storeTailInRust (start, u8) {
@@ -1467,20 +1939,28 @@ function isOffsetCoveredByActiveTail (off) {
 }
 
 function workerDesiredConcurrency (firstIncomplete, anchor) {
-  // Give the immediate uncached playback/seek block a fast 256 KiB head start at conc=1 so its
-  // first GOP never starves behind lookahead blocks, then ramp to 3-4 while leaving 2 HTTP/1.1 sockets free.
+  const mediaBps = netEst.mediaBytesPerSec()
+  const sockBps = ewmaBytesPerSec > 0 ? ewmaBytesPerSec : netEst.socketBps
+  // Scale concurrency from physical demand (media bitrate) vs measured per-socket throughput.
+  const highDemand = mediaBps >= 3_000_000
   if (workerInFlight.has('tail:' + anchor) || isBlockCoveredByActiveTail(anchor) || hasActiveTailInFlight()) {
-    return (streamLen >= 10_000_000_000 || (playerPrimed && mseBufferedAheadSec < 6.0)) ? 4 : 3
+    return (highDemand || (playerPrimed && mseBufferedAheadSec < 6.0)) ? 4 : 3
   }
   const firstValid = blockValidLenInRust(firstIncomplete)
   if (!playerPrimed && firstIncomplete <= anchor + 1 && firstValid < 256 * 1024) {
     return 1
   }
-  if (!playerPrimed) return streamLen >= 10_000_000_000 ? 4 : 3
+  if (!playerPrimed) {
+    if (sockBps > 0 && mediaBps > 0) {
+      return Math.max(3, Math.min(4, Math.ceil((mediaBps * 2.5) / sockBps)))
+    }
+    return highDemand ? 4 : 3
+  }
   // Briefly yield bandwidth to background MKV Cues or active hover seek prewarm once >= 3 s is buffered.
   if ((deferredTailPromise || (seekPrewarm && !seekPrewarm.ready)) && mseBufferedAheadSec >= 3.0) return 1
   if (deferredTailPromise && mseBufferedAheadSec >= 2.0) return 2
-  if (mseBufferedAheadSec < 6.0 || (ewmaBytesPerSec > 0 && ewmaBytesPerSec < 8_000_000)) return 4
+  const tightLink = sockBps > 0 && (sockBps * 2 < Math.max(mediaBps * 2.5, 4_000_000))
+  if (mseBufferedAheadSec < 6.0 || tightLink) return 4
   return 3
 }
 
@@ -1513,7 +1993,14 @@ function startWorkerTailFetch (idx, tailStart, blockEnd) {
   const entry = { idx, endBlk: idx, startOff: tailStart, endOff: blockEnd, isTail: true, ctl, reader: null, startedAt: performance.now(), lastProgressAt: performance.now(), isPriority: true }
   workerInFlight.set(key, entry)
   wasm?.pt_cache_set_inflight?.(idx >>> 0, 1)
-  const wd = armStallWatchdog(ctl, entry, 3500, 25000)
+  const prevRetries = blockRetryCount.get(key) || 0
+  const wd = armStallWatchdog(
+    ctl,
+    entry,
+    netEst.stallTimeoutMs(prevRetries, true),
+    netEst.maxBlockTimeoutMs(blockEnd - tailStart, prevRetries, true)
+  )
+  const reqT0 = performance.now()
   const finish = () => {
     wd.stop()
     if (workerInFlight.get(key) === entry) workerInFlight.delete(key)
@@ -1527,6 +2014,7 @@ function startWorkerTailFetch (idx, tailStart, blockEnd) {
   }).then(async r => {
     if (closed || seq !== activeSeq || gen !== fetchGen) { finish(); return }
     if (!r || (!r.ok && r.status !== 206)) throw new Error('Tail HTTP ' + (r?.status || 0))
+    netEst.recordTtfb(performance.now() - reqT0)
     wd.touch()
     const t0 = performance.now()
     let total = 0
@@ -1551,6 +2039,7 @@ function startWorkerTailFetch (idx, tailStart, blockEnd) {
         if (wd.wasTimedOut() || ctl.signal.aborted) { flush(); throw new Error('Tail stalled') }
         if (value && value.byteLength > 0) {
           wd.touch()
+          netEst.recordBytes(value.byteLength)
           pending.push(value)
           pendingLen += value.byteLength
           if (pendingLen >= 32 * 1024) flush()
@@ -1571,6 +2060,7 @@ function startWorkerTailFetch (idx, tailStart, blockEnd) {
     if (wd.wasTimedOut() || ctl.signal.aborted || cursor < blockEnd) throw new Error('Tail incomplete')
     blockRetryCount.delete(key)
     recordThroughput(total, performance.now() - t0)
+    onFetchHealthy()
     if (cursor >= blockEnd) {
       seekPartialBlock = idx
       seekPartialEndBlock = idx
@@ -1585,14 +2075,12 @@ function startWorkerTailFetch (idx, tailStart, blockEnd) {
     if (ctl.signal.aborted && !wd.wasTimedOut()) return
     const retries = (blockRetryCount.get(key) || 0) + 1
     blockRetryCount.set(key, retries)
-    if (retries <= 6) {
-      const delay = Math.min(800, 80 * (1 << (retries - 1)))
-      setTimeout(() => {
-        if (!closed && seq === activeSeq && gen === fetchGen && cursor < blockEnd) {
-          startWorkerTailFetch(idx, cursor, blockEnd)
-        }
-      }, delay)
-    }
+    const delay = netEst.retryDelayMs(retries)
+    setTimeout(() => {
+      if (!closed && seq === activeSeq && gen === fetchGen && cursor < blockEnd && idx >= prefetchAnchorBlock) {
+        startWorkerTailFetch(idx, cursor, blockEnd)
+      }
+    }, delay)
   })
 }
 
@@ -1606,7 +2094,12 @@ function startSeekBurst (clusterOff, needEnd, seq) {
   const entry = { idx: startBlk, endBlk, startOff: clusterOff, endOff: burstEnd, isTail: true, ctl, reader: null, startedAt: performance.now(), lastProgressAt: performance.now(), isPriority: true }
   workerInFlight.set(key, entry)
   for (let b = startBlk; b <= endBlk; b++) wasm?.pt_cache_set_inflight?.(b >>> 0, 1)
-  const wd = armStallWatchdog(ctl, entry, 3500, 25000)
+  const wd = armStallWatchdog(
+    ctl,
+    entry,
+    netEst.stallTimeoutMs(0, true),
+    netEst.maxBlockTimeoutMs(burstEnd - clusterOff, 0, true)
+  )
 
   let resolveReady = null
   let resolved = false
@@ -1647,7 +2140,7 @@ function startSeekBurst (clusterOff, needEnd, seq) {
     total += chunk.byteLength
     if (cursor >= needEnd) settleReady(true)
     if (configured && !eof && !bufferedAhead()) schedulePump(0)
-    const lookaheadThreshold = streamLen >= 10_000_000_000 ? 64 * 1024 : 256 * 1024
+    const lookaheadThreshold = netEst.mediaBytesPerSec() >= 3_000_000 ? 64 * 1024 : 256 * 1024
     if (!lookaheadStarted && total >= lookaheadThreshold && !closed && seq === activeSeq && gen === fetchGen) {
       lookaheadStarted = true
       pumpWorkerPrefetch(endBlk + 1)
@@ -1731,7 +2224,12 @@ function adoptSeekPrewarm (sp, needEnd, seq) {
   const entry = { idx: startBlk, endBlk, startOff: sp.start, endOff: sp.end, isTail: true, ctl: sp.ctl, reader: sp.reader, startedAt: performance.now(), lastProgressAt: performance.now(), isPriority: true }
   workerInFlight.set(key, entry)
   for (let b = startBlk; b <= endBlk; b++) wasm?.pt_cache_set_inflight?.(b >>> 0, 1)
-  const wd = armStallWatchdog(sp.ctl, entry, 3500, 25000)
+  const wd = armStallWatchdog(
+    sp.ctl,
+    entry,
+    netEst.stallTimeoutMs(0, true),
+    netEst.maxBlockTimeoutMs(sp.end - sp.start, 0, true)
+  )
 
   let resolveReady = null
   let resolved = false
@@ -1757,7 +2255,7 @@ function adoptSeekPrewarm (sp, needEnd, seq) {
     total += chunk.byteLength
     if (cursor >= needEnd) settleReady(true)
     if (configured && !eof && !bufferedAhead()) schedulePump(0)
-    const lookaheadThreshold = streamLen >= 10_000_000_000 ? 64 * 1024 : 256 * 1024
+    const lookaheadThreshold = netEst.mediaBytesPerSec() >= 3_000_000 ? 64 * 1024 : 256 * 1024
     if (!lookaheadStarted && total >= lookaheadThreshold && !closed && seq === activeSeq && gen === fetchGen) {
       lookaheadStarted = true
       pumpWorkerPrefetch(endBlk + 1)
@@ -1839,10 +2337,22 @@ async function prepareSeekHintData (clusterOff, relPos, seq) {
   if (clusterOff >= 0 && clusterOff < streamLen && !isRangeCachedInRust(clusterOff, needEnd)) {
     if (useContinuousStreamMode()) {
       lastReadOff = clusterOff
-      const activeStream = startContinuousStream(clusterOff, { needEnd, exact: true, seq })
+      const fastNeedEnd = Math.min(streamLen, clusterOff + (relPos > 0 ? 16 * 1024 : 8 * 1024))
+      const activeStream = startContinuousStream(clusterOff, { needEnd: fastNeedEnd, exact: true, seq })
+      const startBlk = Math.floor(clusterOff / STREAM_BLOCK)
+      const nextBlk = startBlk + 1
+      if (
+        startBlk > 0 &&
+        nextBlk < Math.ceil(streamLen / STREAM_BLOCK) &&
+        !workerInFlight.has('tail:' + startBlk) &&
+        !workerInFlight.has(nextBlk) &&
+        !isBlockCompleteInRust(nextBlk)
+      ) {
+        startStripedWorkerBlockFetch(nextBlk)
+      }
       await activeStream.readyPromise
       if (closed || seq < latestQueuedSeq) return { aborted: true, activeBurst: null }
-      return { aborted: false, activeBurst: { ...activeStream, isContinuous: true, burstEnd: streamLen, startBlk: Math.floor(clusterOff / STREAM_BLOCK), endBlk: Math.floor(clusterOff / STREAM_BLOCK) } }
+      return { aborted: false, activeBurst: { ...activeStream, isContinuous: true, burstEnd: streamLen, startBlk, endBlk: startBlk } }
     }
     const activeBurst = startSeekBurst(clusterOff, needEnd, seq)
     await activeBurst.readyPromise
@@ -1877,7 +2387,12 @@ function startWorkerBlockFetch (idx, isPriority) {
   const entry = { idx, ctl, reader: null, startedAt: performance.now(), lastProgressAt: performance.now(), isPriority }
   workerInFlight.set(idx, entry)
   wasm?.pt_cache_set_inflight?.(idx >>> 0, 1)
-  const wd = armStallWatchdog(ctl, entry, isPriority ? 3500 : 7000, isPriority ? 25000 : 35000)
+  const prevRetries = blockRetryCount.get(idx) || 0
+  const stallMs = netEst.stallTimeoutMs(prevRetries, isPriority)
+  const maxTotalMs = netEst.maxBlockTimeoutMs(expectedLen - resumeOff, prevRetries, isPriority)
+  const wd = armStallWatchdog(ctl, entry, stallMs, maxTotalMs)
+  entry.wd = wd
+  const reqT0 = performance.now()
   const finish = () => {
     wd.stop()
     if (workerInFlight.get(idx) === entry) workerInFlight.delete(idx)
@@ -1888,6 +2403,7 @@ function startWorkerBlockFetch (idx, isPriority) {
   fetch(streamUrl, init).then(async r => {
     if (closed || seq !== activeSeq || gen !== fetchGen) { finish(); return }
     if (!r || (!r.ok && r.status !== 206)) throw new Error('Block HTTP ' + (r?.status || 0))
+    netEst.recordTtfb(performance.now() - reqT0)
     wd.touch()
     const t0 = performance.now()
     let written = resumeOff
@@ -1925,6 +2441,7 @@ function startWorkerBlockFetch (idx, isPriority) {
         if (wd.wasTimedOut() || ctl.signal.aborted) { flush(false); throw new Error('Block stalled') }
         if (value && value.byteLength > 0) {
           wd.touch()
+          netEst.recordBytes(value.byteLength)
           pending.push(value)
           pendingLen += value.byteLength
           const threshold = STREAM_CHUNK_FLUSH
@@ -1936,6 +2453,7 @@ function startWorkerBlockFetch (idx, isPriority) {
       const ab = await r.arrayBuffer()
       wd.touch()
       if (!closed && seq === activeSeq && gen === fetchGen && ab.byteLength > 0) {
+        netEst.recordBytes(ab.byteLength)
         storeBlockInRust(idx, new Uint8Array(ab))
         written = ab.byteLength
         fetched = ab.byteLength
@@ -1945,6 +2463,7 @@ function startWorkerBlockFetch (idx, isPriority) {
     if (wd.wasTimedOut() || ctl.signal.aborted || written < expectedLen) throw new Error('Block incomplete')
     blockRetryCount.delete(idx)
     recordThroughput(fetched, performance.now() - t0)
+    onFetchHealthy()
     finish()
     if (configured && !eof && !bufferedAhead()) schedulePump(0)
     pumpWorkerPrefetch(prefetchAnchorBlock)
@@ -1954,10 +2473,13 @@ function startWorkerBlockFetch (idx, isPriority) {
     if (ctl.signal.aborted && !wd.wasTimedOut()) return
     const retries = (blockRetryCount.get(idx) || 0) + 1
     blockRetryCount.set(idx, retries)
-    if (retries <= 6) {
-      const delay = Math.min(800, 80 * (1 << (retries - 1)))
-      setTimeout(() => { if (!closed && seq === activeSeq && gen === fetchGen) pumpWorkerPrefetch(prefetchAnchorBlock) }, delay)
-    }
+    // Never permanently abandon blocks inside the active playback window.
+    const delay = netEst.retryDelayMs(retries)
+    setTimeout(() => {
+      if (closed || seq !== activeSeq || gen !== fetchGen) return
+      if (idx < prefetchAnchorBlock || idx > prefetchAnchorBlock + WORKER_LOOKAHEAD_BLOCKS) return
+      pumpWorkerPrefetch(prefetchAnchorBlock)
+    }, delay)
   })
 }
 
@@ -1966,7 +2488,14 @@ function pumpWorkerPrefetch (anchorBlock) {
   if (typeof anchorBlock === 'number' && anchorBlock >= 0) prefetchAnchorBlock = anchorBlock
   const anchor = Math.max(0, prefetchAnchorBlock)
   if (useContinuousStreamMode()) {
-    ensureContinuousStreamAt(anchor)
+    if (anchor === 0 || streamLen <= 2 * STREAM_BLOCK) {
+      ensureContinuousStreamAt(anchor)
+    } else if (continuousStream && !continuousStream.done && !continuousStream.ctl.signal.aborted) {
+      const anchorOff = Math.max(0, anchor * STREAM_BLOCK)
+      if (anchorOff > lastReadOff) lastReadOff = anchorOff
+      resumeContinuousStream()
+    }
+    pumpParallelAheadBlocks(anchor)
     return
   }
   const totalBlocks = Math.ceil(streamLen / STREAM_BLOCK)
@@ -2132,16 +2661,16 @@ async function drainFallbackHead (reader, headChunk, headDone, expectedLen, seq,
 }
 
 function computeMkvFastTarget (headParts, clusterOff, headPartsLen, expectedLen) {
-  if (clusterOff < 0) return Math.min(expectedLen, 1024 * 1024)
+  if (clusterOff < 0) return Math.min(expectedLen, 512 * 1024)
   const heavy4k = streamLen >= 500_000_000
   const firstEnd = estimateMkvFirstBlockEnd(headParts, clusterOff, headPartsLen)
   if (firstEnd > 0) {
-    const pad = heavy4k ? 512 * 1024 : 192 * 1024
-    const floor = heavy4k ? 1280 * 1024 : PROBE_FAST_BYTES
+    const pad = heavy4k ? 256 * 1024 : 128 * 1024
+    const floor = heavy4k ? 512 * 1024 : PROBE_FAST_BYTES
     return Math.min(expectedLen, Math.max(floor, firstEnd + pad))
   }
   if (clusterOff > 256 * 1024) {
-    const pad = heavy4k ? 768 * 1024 : 384 * 1024
+    const pad = heavy4k ? 384 * 1024 : 256 * 1024
     return Math.min(expectedLen, clusterOff + pad)
   }
   return Math.min(expectedLen, Math.max(PROBE_FAST_BYTES, clusterOff + 256 * 1024))
@@ -2389,7 +2918,7 @@ function flushCacheReadReq () {
   if (req & 1) {
     const force = (req & 2) !== 0
     const bIdx = req >>> 2
-    if (pageHidden) pumpHiddenPrefetch()
+    if (pageHidden && !useMse) pumpHiddenPrefetch()
     else postReadBlock(bIdx, force)
   }
 }
@@ -2877,7 +3406,7 @@ function setPageHidden (nextHidden) {
   pageHidden = h
   if (h) {
     if (useWebCodecs) closeWebCodecs()
-    wasm?.pt_set_hidden?.(1)
+    wasm?.pt_set_hidden?.((h && !useMse) ? 1 : 0)
     pumpHiddenPrefetch()
   } else {
     const lastBlk = wasm?.pt_cache_last_posted_block ? (wasm.pt_cache_last_posted_block() | 0) : -1
@@ -2900,7 +3429,7 @@ function bufferedAhead () {
 // async fetch() blocks already in flight land via postMessage instead of triggering duplicate sync XHRs.
 function shouldYieldForNextBlock () {
   if (!wasm || !wasm.pt_cache_should_yield) return false
-  const flags = wasm.pt_cache_should_yield(streamingMode ? 1 : 0, pageHidden ? 1 : 0, BigInt(streamLen), performance.now()) >>> 0
+  const flags = wasm.pt_cache_should_yield(streamingMode ? 1 : 0, (pageHidden && !useMse) ? 1 : 0, BigInt(streamLen), performance.now()) >>> 0
   if (flags & 2) postReadBlock(flags >>> 2, false)
   return (flags & 1) !== 0
 }
@@ -2937,7 +3466,7 @@ function dispatchReadReq (req) {
   if (req & 1) {
     const force = (req & 2) !== 0
     const bIdx = req >>> 2
-    if (pageHidden) pumpHiddenPrefetch()
+    if (pageHidden && !useMse) pumpHiddenPrefetch()
     else postReadBlock(bIdx, force)
   }
 }
@@ -2948,19 +3477,6 @@ function pump () {
   pumpDelayMs = 0
   if (!configured || closed || eof || !wasm) return
   if (bufferedAhead()) return
-  if (
-    continuousStream &&
-    !continuousStream.done &&
-    !continuousStream.ctl.signal.aborted &&
-    continuousStream.activeBlock === 0 &&
-    !isBlockCompleteInRust(0) &&
-    streamLen >= 500_000_000 &&
-    continuousStream.cursor < Math.min(streamLen, 1024 * 1024)
-  ) {
-    schedulePump(8)
-    armWatchdog()
-    return
-  }
   const useFast = Boolean(wasm.pt_step_fast && slotPtr)
   if (!useFast && shouldYieldForNextBlock()) {
     schedulePump(8)
@@ -2995,7 +3511,7 @@ function pump () {
           (self.performance.timeOrigin || 0) + nowPerf,
           clockPlaying ? 1 : 0,
           streamingMode ? 1 : 0,
-          pageHidden ? 1 : 0,
+          (pageHidden && !useMse) ? 1 : 0,
           BigInt(streamLen),
           nowPerf,
           wcQueuedSpanSec,
@@ -3086,7 +3602,25 @@ function pump () {
       const exact = n === ab.byteLength ? ab : ab.slice(0, n)
       const keyPts = w !== 0xffffffff ? (w / 1000) : null
       const cap = useFast ? maxEvictCap : (wasm.pt_ctrl_max_evict_cap ? wasm.pt_ctrl_max_evict_cap(dur, 1.5) : 0)
-      self.postMessage({ type: 'mseSeg', seq, start: pts, end: dur, keyPts, maxEvictCap: cap, buf: exact }, [exact])
+      self.postMessage({
+        type: 'mseSeg',
+        seq,
+        start: pts,
+        end: dur,
+        keyPts,
+        maxEvictCap: cap,
+        netBps: netEst.effectiveLinkBps(),
+        srttMs: netEst.srttMs,
+        buf: exact
+      }, [exact])
+    } else if (code === ABI.step.mseAudioInit) {
+      const { ab, len: n } = copyPooledSlice([], ptr, len)
+      const exact = n === ab.byteLength ? ab : ab.slice(0, n)
+      self.postMessage({ type: 'mseAudioInit', seq, rate, buf: exact }, [exact])
+    } else if (code === ABI.step.mseAudioSegment) {
+      const { ab, len: n } = copyPooledSlice([], ptr, len)
+      const exact = n === ab.byteLength ? ab : ab.slice(0, n)
+      self.postMessage({ type: 'mseAudioSeg', seq, start: pts, end: dur, rate, samples, buf: exact }, [exact])
     } else if (code === ABI.step.videoPacket) {
       if (useWebCodecs && !pageHidden) {
         enqueueWebCodecsPacket(ptr, len, pts, dur, w !== 0)
@@ -3180,6 +3714,12 @@ function selectDefaultTracks (payload, autoStart, wcSupported) {
     isMseTypeAllowed(payload.mseType, cfg) &&
     (videoStream >= 0 || audioStream >= 0)
   )
+  const canUseMseAudio = Boolean(
+    canUseMse &&
+    cfg.preferMseAudio &&
+    audioStream >= 0 &&
+    wasm?.pt_set_audio_mse
+  )
   const allowWebCodecs = Boolean(
     !canUseMse &&
     videoStream >= 0 &&
@@ -3187,7 +3727,15 @@ function selectDefaultTracks (payload, autoStart, wcSupported) {
     wcSupported
   )
   const time = Math.max(0, Number(cfg.time) || 0)
-  return { time, videoStream, audioStream, subStream, useMse: canUseMse, allowWebCodecs }
+  return {
+    time,
+    videoStream,
+    audioStream,
+    subStream,
+    useMse: canUseMse,
+    ...(canUseMseAudio ? { useMseAudio: true } : {}),
+    allowWebCodecs
+  }
 }
 
 async function runStart (msg, isAutoStart = false) {
@@ -3197,6 +3745,7 @@ async function runStart (msg, isAutoStart = false) {
   configured = false
   hasVideo = msg.videoStream >= 0
   useMse = Boolean(msg.useMse)
+  useMseAudio = Boolean(useMse && msg.useMseAudio && msg.audioStream >= 0 && wasm?.pt_set_audio_mse)
   const startAt = Math.max(0, Number(msg.time) || 0)
   closeWebCodecs()
   if (!useMse && hasVideo && Boolean(msg.allowWebCodecs) && !wcConfig && (wcSetupPromise || wcSetupHint)) {
@@ -3233,11 +3782,13 @@ async function runStart (msg, isAutoStart = false) {
     self.postMessage({ type: 'error', seq: activeSeq, error: readJson().error || 'Configure failed' })
     return
   }
+  useMseAudio = Boolean(useMse && msg.useMseAudio && msg.audioStream >= 0 && wasm?.pt_set_audio_mse)
+  wasm.pt_set_audio_mse?.(useMseAudio ? 1 : 0)
   if (wasmTier === 'full') {
     headProbeBytes = null
     tailProbeBytes = null
   }
-  lastConfiguredKey = `${msg.videoStream}:${msg.audioStream}:${msg.subStream}:${modeInt}`
+  lastConfiguredKey = `${msg.videoStream}:${msg.audioStream}:${msg.subStream}:${modeInt}:${useMseAudio ? 1 : 0}`
   let landedBlock = 0
   let landedSecs = startAt
   if (startAt > 0) {
@@ -3299,6 +3850,7 @@ async function runStart (msg, isAutoStart = false) {
   prefetchAnchorBlock = landedBlock
   configured = true
   resumeContinuousStream()
+  if (wasm?.pt_cache_block_state) pumpWorkerPrefetch(prefetchAnchorBlock)
   wasm.pt_set_clock?.(landedSecs)
   wasm.pt_set_hidden?.((pageHidden && !useMse) ? 1 : 0)
   if (isAutoStart) {
@@ -3337,6 +3889,8 @@ async function handleCmd (msg) {
     pageHidden = false
     playerPrimed = false
     mseBufferedAheadSec = 0
+    useMseAudio = false
+    mediaDurationSec = 0
     prefetchAnchorBlock = 0
     lastReadOff = 0
     lastSeekReadStart = -1
@@ -3353,6 +3907,9 @@ async function handleCmd (msg) {
     openGen++
     resetBinaryCueCache()
     mkvMeta = null
+    mediaDurationSec = 0
+    useMseAudio = false
+    if (msg.streamUrl !== streamUrl) netEst.reset()
     streamUrl = msg.streamUrl
     lastOpenExt = msg.ext || ''
     abortDeferredTail()
@@ -3379,6 +3936,9 @@ async function handleCmd (msg) {
     if (typeof payload.deferredTailOffset === 'number' && payload.deferredTailOffset > 0 && streamLen > payload.deferredTailOffset) {
       deferredTailOffset = payload.deferredTailOffset
       deferredTailLoaded = false
+    }
+    if (typeof payload.duration === 'number' && payload.duration > 0) {
+      mediaDurationSec = payload.duration
     }
     mergeMkvMetaFromPayload(payload)
     wcSetupHint = payload.webCodecs || null
@@ -3418,6 +3978,7 @@ async function handleCmd (msg) {
     configured = false
     hasVideo = msg.videoStream >= 0
     useMse = Boolean(msg.useMse)
+    useMseAudio = Boolean(useMse && msg.useMseAudio && msg.audioStream >= 0 && wasm?.pt_set_audio_mse)
     abortCueSearch()
     abortHiddenPrefetch()
     closeWebCodecs()
@@ -3438,7 +3999,7 @@ async function handleCmd (msg) {
     clockPlaying = false
     eof = false
     const modeInt = useMse ? ABI.mode.mse : (useWebCodecs ? ABI.mode.webcodecs : ABI.mode.software)
-    const cfgKey = `${msg.videoStream}:${msg.audioStream}:${msg.subStream}:${modeInt}`
+    const cfgKey = `${msg.videoStream}:${msg.audioStream}:${msg.subStream}:${modeInt}:${useMseAudio ? 1 : 0}`
     const sameCfg = cfgKey === lastConfiguredKey
     if (!sameCfg) {
       let rc = wasm.pt_configure(msg.videoStream, msg.audioStream, msg.subStream, modeInt)
@@ -3455,6 +4016,8 @@ async function handleCmd (msg) {
       }
       lastConfiguredKey = cfgKey
     }
+    useMseAudio = Boolean(useMse && msg.useMseAudio && msg.audioStream >= 0 && wasm?.pt_set_audio_mse)
+    wasm.pt_set_audio_mse?.(useMseAudio ? 1 : 0)
     const hadActive = abortWorkerPrefetch() || pendingAbortFlush
     pendingAbortFlush = false
     let binaryCue = null
@@ -3522,6 +4085,7 @@ async function handleCmd (msg) {
     }
     configured = true
     resumeContinuousStream()
+    if (wasm?.pt_cache_block_state) pumpWorkerPrefetch(prefetchAnchorBlock)
     wasm.pt_set_clock?.(landedSecs)
     wasm.pt_set_hidden?.((pageHidden && !useMse) ? 1 : 0)
     self.postMessage({ type: 'flushed', seq: activeSeq, time: landedSecs })
@@ -3563,6 +4127,8 @@ async function handleCmd (msg) {
     pageHidden = false
     playerPrimed = false
     mseBufferedAheadSec = 0
+    useMseAudio = false
+    mediaDurationSec = 0
     lastReadOff = 0
     lastSeekReadStart = -1
     lastSeekReadEnd = -1

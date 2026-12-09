@@ -30,7 +30,7 @@ use crate::list::column;
 use crate::playback_continuity::filter_unseen_related;
 use crate::sleeves::video_art;
 use crate::theme::{
-    ACCENT, BG, BRAND, BRAND_ON, CARD, CARD_ELEVATED, DANGER, DIM, GLASS_BORDER, INK, LINE, PEARL,
+    ACCENT, BG, BRAND, BRAND_ON, CARD, CARD_ELEVATED, DANGER, DIM, INK, PEARL, art_edge,
     PEARL_INK,
 };
 use crate::video_queue::VideoQueueItem;
@@ -887,8 +887,6 @@ impl PearTube {
                             .py_0p5()
                             .rounded(px(99.))
                             .bg(rgb(CARD_ELEVATED))
-                            .border_1()
-                            .border_color(rgb(LINE))
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(PEARL))
@@ -929,9 +927,7 @@ impl PearTube {
             .gap_3()
             .p_5()
             .rounded(px(14.))
-            .bg(rgb(CARD))
-            .border_1()
-            .border_color(rgb(LINE))
+            .bg(rgb(CARD_ELEVATED))
             .child(Spinner::new())
             .child(div().text_sm().text_color(rgb(DIM)).child(message))
     }
@@ -948,9 +944,7 @@ impl PearTube {
             .gap_3()
             .p_5()
             .rounded(px(14.))
-            .bg(rgb(CARD))
-            .border_1()
-            .border_color(rgb(LINE))
+            .bg(rgb(CARD_ELEVATED))
             .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(rgb(DANGER)).child("Could not load video"))
             .child(div().text_sm().text_color(rgb(DIM)).child(err))
             .child(
@@ -1013,8 +1007,6 @@ impl PearTube {
             .rounded(px(16.))
             .overflow_hidden()
             .bg(rgb(CARD_ELEVATED))
-            .border_1()
-            .border_color(GLASS_BORDER)
             .cursor_pointer()
             .on_click(cx.listener(|this, _, window, cx| {
                 this.play_external_video_at(0, None, window, cx);
@@ -1147,14 +1139,14 @@ impl PearTube {
                             .px_3()
                             .py_1p5()
                             .rounded(px(99.))
-                            .bg(if is_selected { rgb(BRAND) } else { rgb(CARD) })
+                            .bg(if is_selected { rgb(BRAND) } else { rgb(CARD_ELEVATED) })
                             .border_1()
-                            .border_color(if is_selected { rgb(BRAND) } else { rgb(LINE) })
+                            .border_color(if is_selected { rgb(BRAND) } else { transparent_black().into() })
                             .text_xs()
                             .font_weight(if is_selected { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
                             .text_color(if is_selected { rgb(BRAND_ON) } else { rgb(INK) })
                             .cursor_pointer()
-                            .hover(|s| if is_selected { s } else { s.bg(rgb(CARD_ELEVATED)) })
+                            .hover(|s| if is_selected { s } else { s.bg(hsla(228. / 360., 0.26, 0.20, 1.0)) })
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 let already = this
                                     .ext_video_quality
@@ -1276,9 +1268,7 @@ impl PearTube {
             .gap_3()
             .p_4()
             .rounded(px(14.))
-            .bg(rgb(CARD))
-            .border_1()
-            .border_color(rgb(LINE))
+            .bg(rgb(CARD_ELEVATED))
             .child(
                 h_flex()
                     .id("ext-vid-creator-open")
@@ -1352,9 +1342,7 @@ impl PearTube {
             .gap_2()
             .p_4()
             .rounded(px(14.))
-            .bg(rgb(CARD))
-            .border_1()
-            .border_color(rgb(LINE))
+            .bg(rgb(CARD_ELEVATED))
             .child(
                 div()
                     .text_xs()
@@ -1384,9 +1372,7 @@ impl PearTube {
             .gap_2()
             .p_4()
             .rounded(px(14.))
-            .bg(rgb(CARD))
-            .border_1()
-            .border_color(rgb(LINE))
+            .bg(rgb(CARD_ELEVATED))
             .child(
                 div()
                     .text_xs()
@@ -1409,9 +1395,9 @@ impl PearTube {
                     .px_3()
                     .py_2()
                     .rounded(px(10.))
-                    .bg(hsla(0., 0., 1., 0.03))
+                    .bg(rgb(CARD))
                     .cursor_pointer()
-                    .hover(|s| s.bg(rgb(CARD_ELEVATED)))
+                    .hover(|s| s.bg(hsla(0., 0., 1., 0.06)))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.play_external_video_at(start_ms, None, window, cx);
                     }))
@@ -1509,8 +1495,6 @@ impl PearTube {
                                     .py_0p5()
                                     .rounded(px(99.))
                                     .bg(rgb(CARD_ELEVATED))
-                                    .border_1()
-                                    .border_color(rgb(LINE))
                                     .text_xs()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(PEARL))
@@ -1544,9 +1528,7 @@ impl PearTube {
                         .gap_2()
                         .p_5()
                         .rounded(px(14.))
-                        .bg(rgb(CARD))
-                        .border_1()
-                        .border_color(rgb(LINE))
+                        .bg(rgb(CARD_ELEVATED))
                         .child(
                             div()
                                 .text_sm()
@@ -1605,9 +1587,7 @@ impl PearTube {
 
         v_flex()
             .rounded(px(16.))
-            .bg(rgb(CARD))
-            .border_1()
-            .border_color(rgb(LINE))
+            .bg(rgb(CARD_ELEVATED))
             .overflow_hidden()
             .when_some(banner_img, |card, banner| {
                 card.child(
@@ -1719,9 +1699,7 @@ impl PearTube {
             .gap_1()
             .p_3()
             .rounded(px(12.))
-            .bg(rgb(CARD))
-            .border_1()
-            .border_color(rgb(LINE))
+            .bg(rgb(CARD_ELEVATED))
             .children(channel.errors.iter().take(4).enumerate().map(|(idx, err)| {
                 div()
                     .id(SharedString::from(format!("ext-ch-err-{idx}")))
@@ -1799,14 +1777,14 @@ impl PearTube {
                                         .px_3()
                                         .py_1p5()
                                         .rounded(px(99.))
-                                        .bg(if active { rgb(BRAND) } else { rgb(CARD) })
+                                        .bg(if active { rgb(BRAND) } else { rgb(CARD_ELEVATED) })
                                         .border_1()
-                                        .border_color(if active { rgb(BRAND) } else { rgb(LINE) })
+                                        .border_color(if active { rgb(BRAND) } else { transparent_black().into() })
                                         .text_xs()
                                         .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
                                         .text_color(if active { rgb(BRAND_ON) } else { rgb(INK) })
                                         .cursor_pointer()
-                                        .hover(|s| if active { s } else { s.bg(rgb(CARD_ELEVATED)) })
+                                        .hover(|s| if active { s } else { s.bg(hsla(228. / 360., 0.26, 0.20, 1.0)) })
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.switch_creator_channel_tab(target.clone(), cx);
                                         }))
@@ -1846,9 +1824,9 @@ impl PearTube {
                                         .px_2p5()
                                         .py_1()
                                         .rounded(px(8.))
-                                        .bg(if active { rgb(CARD_ELEVATED) } else { rgb(CARD) })
+                                        .bg(rgb(CARD_ELEVATED))
                                         .border_1()
-                                        .border_color(if active { rgb(BRAND) } else { rgb(LINE) })
+                                        .border_color(if active { rgb(BRAND) } else { transparent_black().into() })
                                         .text_xs()
                                         .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
                                         .text_color(if active { rgb(INK) } else { rgb(DIM) })
@@ -1868,9 +1846,7 @@ impl PearTube {
                     div()
                         .p_4()
                         .rounded(px(12.))
-                        .bg(rgb(CARD))
-                        .border_1()
-                        .border_color(rgb(LINE))
+                        .bg(rgb(CARD_ELEVATED))
                         .text_sm()
                         .text_color(rgb(DIM))
                         .child(if !filter_q.is_empty() {
@@ -1939,7 +1915,7 @@ impl PearTube {
             .rounded(px(999.))
             .overflow_hidden()
             .border_1()
-            .border_color(rgb(LINE))
+            .border_color(art_edge())
             .flex_shrink_0()
             .child(inner)
     }
@@ -2022,9 +1998,9 @@ impl PearTube {
             .id(SharedString::from(key_tag.clone()))
             .w(px(card_w))
             .rounded(px(14.))
-            .bg(rgb(CARD))
+            .bg(rgb(CARD_ELEVATED))
             .border_1()
-            .border_color(rgb(LINE))
+            .border_color(transparent_black())
             .overflow_hidden()
             .cursor_pointer()
             .hover(|s| s.border_color(rgb(BRAND)))
@@ -2036,7 +2012,7 @@ impl PearTube {
                     .relative()
                     .w_full()
                     .h(px(thumb_h))
-                    .bg(rgb(CARD_ELEVATED))
+                    .bg(rgb(CARD))
                     .overflow_hidden()
                     .child(thumb_el)
                     .child(

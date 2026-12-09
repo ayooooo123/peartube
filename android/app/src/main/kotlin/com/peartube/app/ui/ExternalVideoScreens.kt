@@ -57,19 +57,19 @@ import com.peartube.app.VideoChapter
 import com.peartube.shared.clock
 import java.util.Locale
 
-private fun formatCompactCount(count: Long): String = when {
+internal fun formatCompactCount(count: Long): String = when {
     count >= 1_000_000_000L -> String.format(Locale.ROOT, "%.1fB", count / 1_000_000_000.0)
     count >= 1_000_000L -> String.format(Locale.ROOT, "%.1fM", count / 1_000_000.0)
     count >= 1_000L -> String.format(Locale.ROOT, "%.1fK", count / 1_000.0)
     else -> count.toString()
 }
 
-private fun formatViewCount(views: Long?): String? {
+internal fun formatViewCount(views: Long?): String? {
     if (views == null || views < 0L) return null
     return if (views == 1L) "1 view" else "${formatCompactCount(views)} views"
 }
 
-private fun formatResolutionTag(height: Int?): String? {
+internal fun formatResolutionTag(height: Int?): String? {
     val h = height?.takeIf { it >= 360 } ?: return null
     return when {
         h >= 2160 -> "4K"

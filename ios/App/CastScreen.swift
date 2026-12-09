@@ -59,8 +59,7 @@ struct CastScreen: View {
                             Spacer(minLength: 0)
                         }
                         .padding(14)
-                        .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.card, style: .continuous))
-                        .overlay(RoundedRectangle(cornerRadius: PTRadius.card, style: .continuous).strokeBorder(PTColor.line.opacity(0.6), lineWidth: 0.75))
+                        .ptCard()
                     }
 
                     if let error = model.error {
@@ -111,8 +110,7 @@ struct CastScreen: View {
                                 .foregroundStyle(PTColor.dim)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .padding(14)
-                                .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.card, style: .continuous))
-                                .overlay(RoundedRectangle(cornerRadius: PTRadius.card, style: .continuous).strokeBorder(PTColor.line.opacity(0.6), lineWidth: 0.75))
+                                .ptCard()
                         } else {
                             VStack(spacing: 10) {
                                 ForEach(standaloneLanTvs) { tv in
@@ -141,7 +139,7 @@ struct CastScreen: View {
                                                     .font(.title3)
                                                     .foregroundStyle((isConnected || hasPlaying) ? PTColor.ok : PTColor.ink)
                                                     .frame(width: 38, height: 38)
-                                                    .background(PTColor.raised, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                                    .background(PTColor.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                                                 VStack(alignment: .leading, spacing: 2) {
                                                     Text(tv.name)
                                                         .font(.system(size: 15, weight: .semibold))
@@ -166,15 +164,15 @@ struct CastScreen: View {
                                         .foregroundStyle(isConnected ? PTColor.ok : PTColor.ink)
                                         .padding(.horizontal, 11)
                                         .padding(.vertical, 6)
-                                        .background(isConnected ? PTColor.ok.opacity(0.16) : PTColor.raised, in: Capsule())
-                                        .overlay(Capsule().strokeBorder(isConnected ? PTColor.ok.opacity(0.45) : PTColor.line.opacity(0.6), lineWidth: 0.75))
+                                        .background(isConnected ? PTColor.ok.opacity(0.16) : PTColor.surface, in: Capsule())
+                                        .overlay(Capsule().strokeBorder(isConnected ? PTColor.ok.opacity(0.45) : Color.clear, lineWidth: PTStroke.hairline))
                                         .accessibilityIdentifier("cast.remote.\(tv.id)")
                                     }
                                     .padding(12)
-                                    .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.card, style: .continuous))
+                                    .ptCard()
                                     .overlay(
                                         RoundedRectangle(cornerRadius: PTRadius.card, style: .continuous)
-                                            .strokeBorder((isConnected || hasPlaying) ? PTColor.ok.opacity(0.55) : PTColor.line.opacity(0.6), lineWidth: 0.75)
+                                            .strokeBorder((isConnected || hasPlaying) ? PTColor.ok.opacity(0.55) : Color.clear, lineWidth: PTStroke.hairline)
                                     )
                                 }
                                 ForEach(model.receivers) { receiver in
@@ -232,8 +230,7 @@ struct CastScreen: View {
                                         .onSubmit { codeFocused = false }
                                         .padding(.horizontal, 12)
                                         .frame(height: 44)
-                                        .background(PTColor.bg, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                                        .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(PTColor.line.opacity(0.65), lineWidth: 0.75))
+                                        .ptFieldChrome(fill: PTColor.bg, cornerRadius: 11, focused: codeFocused)
                                         .accessibilityLabel("Code on the TV")
                                         .accessibilityIdentifier("cast.pairCode")
 
@@ -266,8 +263,7 @@ struct CastScreen: View {
                                     .foregroundStyle(PTColor.ink)
                                     .frame(maxWidth: .infinity)
                                     .frame(height: 42)
-                                    .background(PTColor.raised, in: Capsule())
-                                    .overlay(Capsule().strokeBorder(PTColor.line.opacity(0.65), lineWidth: 0.75))
+                                    .background(PTColor.surface, in: Capsule())
                             }
                             .buttonStyle(PTTactileButtonStyle())
                             .accessibilityIdentifier("cast.scan")
@@ -279,7 +275,7 @@ struct CastScreen: View {
                                         .textInputAutocapitalization(.never)
                                         .autocorrectionDisabled()
                                         .padding(10)
-                                        .background(PTColor.bg, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                        .ptFieldChrome(fill: PTColor.bg)
                                         .accessibilityIdentifier("cast.pairInput")
                                     Button {
                                         pairing = true
@@ -306,8 +302,7 @@ struct CastScreen: View {
                             .foregroundStyle(PTColor.dim)
                         }
                         .padding(14)
-                        .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.card, style: .continuous))
-                        .overlay(RoundedRectangle(cornerRadius: PTRadius.card, style: .continuous).strokeBorder(PTColor.line.opacity(0.6), lineWidth: 0.75))
+                        .ptCard()
                     }
                 }
                 .padding(.horizontal, 18)
@@ -413,7 +408,6 @@ struct CastScreen: View {
                     .padding(.horizontal, 10)
                     .padding(.vertical, 5)
                     .background(PTColor.bg, in: Capsule())
-                    .overlay(Capsule().strokeBorder(PTColor.line.opacity(0.6), lineWidth: 0.75))
             }
 
             // Now Playing Media Card
@@ -584,8 +578,7 @@ struct CastScreen: View {
                     }
                 }
                 .padding(12)
-                .background(PTColor.bg, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(PTColor.line.opacity(0.5), lineWidth: 0.75))
+                .ptCard(fill: PTColor.bg, cornerRadius: 12)
             }
 
             // Circular Tactile D-Pad
@@ -595,7 +588,6 @@ struct CastScreen: View {
                     Circle()
                         .fill(PTColor.bg)
                         .frame(width: 180, height: 180)
-                        .overlay(Circle().strokeBorder(PTColor.line.opacity(0.7), lineWidth: 1))
 
                     VStack {
                         Button { sendTvRemote("up") } label: {
@@ -669,7 +661,7 @@ struct CastScreen: View {
                                 .padding(.horizontal, 12)
                                 .padding(.vertical, 7)
                                 .background(isActive ? PTColor.ok.opacity(0.16) : PTColor.bg, in: Capsule())
-                                .overlay(Capsule().strokeBorder(isActive ? PTColor.ok.opacity(0.55) : PTColor.line.opacity(0.6), lineWidth: 0.75))
+                                .overlay(Capsule().strokeBorder(isActive ? PTColor.ok.opacity(0.55) : Color.clear, lineWidth: PTStroke.hairline))
                         }
                         .buttonStyle(.plain)
                     }
@@ -687,8 +679,7 @@ struct CastScreen: View {
                     }
                     .padding(.horizontal, 12)
                     .frame(height: 40)
-                    .background(PTColor.bg, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(PTColor.line.opacity(0.6), lineWidth: 0.75))
+                    .ptFieldChrome(fill: PTColor.bg)
 
                 Button {
                     let q = tvSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -705,8 +696,8 @@ struct CastScreen: View {
             }
         }
         .padding(14)
-        .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.card, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: PTRadius.card, style: .continuous).strokeBorder(PTColor.ok.opacity(0.45), lineWidth: 1))
+        .ptCard()
+        .overlay(RoundedRectangle(cornerRadius: PTRadius.card, style: .continuous).strokeBorder(PTColor.ok.opacity(0.45), lineWidth: PTStroke.hairline))
     }
 
     private func tvRemoteUtilityButton(icon: String, label: String, active: Bool = false, action: @escaping () -> Void) -> some View {
@@ -723,7 +714,7 @@ struct CastScreen: View {
             .frame(maxWidth: .infinity)
             .padding(.vertical, 8)
             .background(active ? PTColor.ok.opacity(0.16) : PTColor.bg, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(active ? PTColor.ok.opacity(0.45) : PTColor.line.opacity(0.6), lineWidth: 0.75))
+            .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(active ? PTColor.ok.opacity(0.45) : Color.clear, lineWidth: PTStroke.hairline))
         }
         .buttonStyle(.plain)
     }
@@ -781,7 +772,7 @@ struct CastScreen: View {
             VStack(spacing: 5) {
                 GeometryReader { geo in
                     ZStack(alignment: .leading) {
-                        Capsule().fill(PTColor.line).frame(height: 4)
+                        Capsule().fill(PTColor.surface).frame(height: 4)
                         Capsule()
                             .fill(PTColor.brandHover)
                             .frame(width: max(4, geo.size.width * frac), height: 4)
@@ -813,7 +804,6 @@ struct CastScreen: View {
                         .padding(.horizontal, 16)
                         .frame(height: 44)
                         .background(PTColor.bg, in: Capsule())
-                        .overlay(Capsule().strokeBorder(PTColor.line.opacity(0.7), lineWidth: 0.75))
                 }
                 .buttonStyle(PTTactileButtonStyle())
                 .accessibilityLabel("Back 10 seconds")
@@ -843,7 +833,6 @@ struct CastScreen: View {
                         .padding(.horizontal, 16)
                         .frame(height: 44)
                         .background(PTColor.bg, in: Capsule())
-                        .overlay(Capsule().strokeBorder(PTColor.line.opacity(0.7), lineWidth: 0.75))
                 }
                 .buttonStyle(PTTactileButtonStyle())
                 .accessibilityLabel("Forward 10 seconds")
@@ -889,7 +878,7 @@ struct CastScreen: View {
                 HStack(spacing: 12) {
                     ZStack {
                         RoundedRectangle(cornerRadius: 11, style: .continuous)
-                            .fill(isPlayingHere ? PTColor.ok.opacity(0.16) : PTColor.raised)
+                            .fill(isPlayingHere ? PTColor.ok.opacity(0.16) : PTColor.surface)
                         Image(systemName: "tv")
                             .font(.system(size: 18, weight: .semibold))
                             .foregroundStyle(isPlayingHere ? PTColor.ok : PTColor.ink)
@@ -960,8 +949,8 @@ struct CastScreen: View {
                         .foregroundStyle(isConnected ? PTColor.ok : PTColor.ink)
                         .padding(.horizontal, 11)
                         .padding(.vertical, 6)
-                        .background(isConnected ? PTColor.ok.opacity(0.16) : PTColor.raised, in: Capsule())
-                        .overlay(Capsule().strokeBorder(isConnected ? PTColor.ok.opacity(0.45) : PTColor.line.opacity(0.6), lineWidth: 0.75))
+                        .background(isConnected ? PTColor.ok.opacity(0.16) : PTColor.surface, in: Capsule())
+                        .overlay(Capsule().strokeBorder(isConnected ? PTColor.ok.opacity(0.45) : Color.clear, lineWidth: PTStroke.hairline))
                     }
                     Spacer()
                     if receiver.paired {
@@ -972,17 +961,17 @@ struct CastScreen: View {
                         .foregroundStyle(PTColor.dim)
                         .padding(.horizontal, 11)
                         .padding(.vertical, 5)
-                        .background(PTColor.raised, in: Capsule())
+                        .background(PTColor.surface, in: Capsule())
                         .accessibilityIdentifier("cast.forget.\(receiver.id)")
                     }
                 }
             }
         }
         .padding(14)
-        .background(isPlayingHere ? PTColor.raised : PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.card, style: .continuous))
+        .ptCard()
         .overlay(
             RoundedRectangle(cornerRadius: PTRadius.card, style: .continuous)
-                .strokeBorder(isPlayingHere ? PTColor.ok.opacity(0.5) : PTColor.line.opacity(0.6), lineWidth: 0.75)
+                .strokeBorder(isPlayingHere ? PTColor.ok.opacity(0.5) : Color.clear, lineWidth: PTStroke.hairline)
         )
     }
 }
@@ -1068,7 +1057,7 @@ struct RemoteScreen: View {
                         }
                         .frame(maxWidth: .infinity)
                         .padding(28)
-                        .background(PTColor.surface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                        .ptCard(fill: PTColor.raised, cornerRadius: 18)
                     } else {
                         remoteTransportConsole
                         audioSubtitlesSection
@@ -1161,7 +1150,6 @@ struct RemoteScreen: View {
                         .padding(.horizontal, 18)
                         .frame(height: 46)
                         .background(PTColor.bg, in: Capsule())
-                        .overlay(Capsule().strokeBorder(PTColor.line.opacity(0.7), lineWidth: 0.75))
                 }
                 .buttonStyle(PTTactileButtonStyle())
                 .accessibilityLabel("Back 10 seconds")
@@ -1191,7 +1179,6 @@ struct RemoteScreen: View {
                         .padding(.horizontal, 18)
                         .frame(height: 46)
                         .background(PTColor.bg, in: Capsule())
-                        .overlay(Capsule().strokeBorder(PTColor.line.opacity(0.7), lineWidth: 0.75))
                 }
                 .buttonStyle(PTTactileButtonStyle())
                 .accessibilityLabel("Forward 10 seconds")
@@ -1222,7 +1209,7 @@ struct RemoteScreen: View {
                         TextField("Audio stream index", text: $audioIndex)
                             .keyboardType(.numberPad)
                             .padding(10)
-                            .background(PTColor.bg, in: RoundedRectangle(cornerRadius: 10))
+                            .ptFieldChrome(fill: PTColor.bg)
                             .accessibilityIdentifier("remote.audioIndex")
                         Button("Select Audio") {
                             if let stream = Int(audioIndex), stream >= 0 {
@@ -1238,7 +1225,7 @@ struct RemoteScreen: View {
                     Task { await model.control("selectAudio", ["stream": -1]) }
                 }
 
-                Divider().overlay(PTColor.line.opacity(0.5))
+                PTDivider()
 
                 if !subtitleTracks.isEmpty {
                     ForEach(subtitleTracks) { track in
@@ -1251,7 +1238,7 @@ struct RemoteScreen: View {
                         TextField("Subtitle stream index", text: $subtitleIndex)
                             .keyboardType(.numberPad)
                             .padding(10)
-                            .background(PTColor.bg, in: RoundedRectangle(cornerRadius: 10))
+                            .ptFieldChrome(fill: PTColor.bg)
                             .accessibilityIdentifier("remote.subtitleIndex")
                         Button("Select Subtitle") {
                             if let stream = Int(subtitleIndex), stream >= 0 {
@@ -1271,8 +1258,7 @@ struct RemoteScreen: View {
                 }
             }
             .padding(14)
-            .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.card, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: PTRadius.card, style: .continuous).strokeBorder(PTColor.line.opacity(0.6), lineWidth: 0.75))
+            .ptCard()
         }
     }
 
@@ -1287,7 +1273,7 @@ struct RemoteScreen: View {
                         .font(.system(size: 16, weight: .semibold))
                         .foregroundStyle(state.json.flag("muted") ? PTColor.warn : PTColor.ink)
                         .frame(width: 40, height: 40)
-                        .background(PTColor.raised, in: Circle())
+                        .background(PTColor.surface, in: Circle())
                 }
                 .buttonStyle(PTTactileButtonStyle())
                 .accessibilityLabel(state.json.flag("muted") ? "Unmute" : "Mute")
@@ -1300,8 +1286,7 @@ struct RemoteScreen: View {
                 .accessibilityIdentifier("remote.volume")
             }
             .padding(14)
-            .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.card, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: PTRadius.card, style: .continuous).strokeBorder(PTColor.line.opacity(0.6), lineWidth: 0.75))
+            .ptCard()
         }
     }
 
@@ -1331,8 +1316,7 @@ struct RemoteScreen: View {
                             .foregroundStyle(PTColor.ink)
                             .frame(maxWidth: .infinity)
                             .frame(height: 40)
-                            .background(PTColor.surface, in: Capsule())
-                            .overlay(Capsule().strokeBorder(PTColor.line.opacity(0.65), lineWidth: 0.75))
+                            .background(PTColor.raised, in: Capsule())
                     }
                     .buttonStyle(PTTactileButtonStyle())
                     .accessibilityIdentifier("remote.detach")
@@ -1376,8 +1360,7 @@ struct RemoteScreen: View {
                 .foregroundStyle(PTColor.dim)
             }
             .padding(14)
-            .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.card, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: PTRadius.card, style: .continuous).strokeBorder(PTColor.line.opacity(0.6), lineWidth: 0.75))
+            .ptCard()
         }
     }
 

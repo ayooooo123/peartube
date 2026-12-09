@@ -162,6 +162,12 @@ function encodeRequestBody(body, headers) {
   return { payload: buf, headers: out }
 }
 
+function ssrfPolicyFor(allowPrivate, allowLan) {
+  if (allowPrivate) return true
+  if (allowLan) return 'lan'
+  return false
+}
+
 export function httpFetch(url, opts = {}) {
   const {
     method = 'GET',
@@ -171,6 +177,7 @@ export function httpFetch(url, opts = {}) {
     maxBytes = 8 * 1024 * 1024,
     redirects = 0,
     allowPrivate = privateUrlsAllowed(),
+    allowLan = false,
     binary = false,
     agent = false,
     // Optional policy check before every follow-up dispatch: each redirect hop and the stale
@@ -180,12 +187,13 @@ export function httpFetch(url, opts = {}) {
     // One deadline for the whole redirect chain; each hop gets only the time left.
     deadlineAt = Date.now() + timeoutMs
   } = opts
+  const ssrfPolicy = ssrfPolicyFor(allowPrivate, allowLan)
 
   return new Promise((resolve, reject) => {
     let u
     try {
       u = parseHttpUrl(url)
-      checkUrlHost(u, allowPrivate)
+      checkUrlHost(u, ssrfPolicy)
     } catch (err) {
       reject(err)
       return
@@ -206,7 +214,7 @@ export function httpFetch(url, opts = {}) {
     const reqAgent = selectRequestAgent(u.protocol, agent)
     const req = fn(
       u,
-      { method, headers: reqHeaders, agent: reqAgent, lookup: guardedLookup(allowPrivate) },
+      { method, headers: reqHeaders, agent: reqAgent, lookup: guardedLookup(ssrfPolicy) },
       (res) => {
         gotResponse = true
         const code = res.statusCode || 0
@@ -322,15 +330,17 @@ export function openUpstreamStream(url, opts = {}) {
     timeoutMs = 20_000,
     redirects = 0,
     allowPrivate = privateUrlsAllowed(),
+    allowLan = false,
     agent = false,
     onAbort = null
   } = opts
+  const ssrfPolicy = ssrfPolicyFor(allowPrivate, allowLan)
 
   return new Promise((resolve, reject) => {
     let u
     try {
       u = parseHttpUrl(url)
-      checkUrlHost(u, allowPrivate)
+      checkUrlHost(u, ssrfPolicy)
     } catch (err) {
       reject(err)
       return
@@ -356,7 +366,7 @@ export function openUpstreamStream(url, opts = {}) {
     }
     const req = fn(
       u,
-      { method, headers: reqHeaders, agent: useAgent, lookup: guardedLookup(allowPrivate) },
+      { method, headers: reqHeaders, agent: useAgent, lookup: guardedLookup(ssrfPolicy) },
       (res) => {
         const code = res.statusCode || 0
         if (REDIRECT_CODES.has(code) && res.headers.location && redirects < MAX_REDIRECTS) {

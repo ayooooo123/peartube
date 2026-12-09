@@ -670,8 +670,8 @@ struct TvMusicTopNavPill: View {
                 )
                 .overlay(
                     Capsule().strokeBorder(
-                        isFocused ? Color.white : TvColor.brand.opacity(0.65),
-                        lineWidth: isFocused ? 2.5 : 1.2
+                        isFocused ? Color.white : .clear,
+                        lineWidth: isFocused ? 2.5 : 0
                     )
                 )
             }
@@ -717,7 +717,7 @@ struct TvMusicMiniDock: View {
                         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                         .overlay(
                             RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                .strokeBorder(Color.white.opacity(0.18), lineWidth: 1)
+                                .strokeBorder(TvColor.artEdge, lineWidth: TvStroke.hairline)
                         )
 
                         TvMusicEqualizerBars(
@@ -800,11 +800,10 @@ struct TvMusicMiniDock: View {
                 .padding(.horizontal, 24)
                 .padding(.vertical, 14)
             }
-            .background(TvColor.surface.opacity(0.95), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-            .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+            .tvPanel(fill: TvColor.raised.opacity(0.96), cornerRadius: 22)
             .overlay(
                 RoundedRectangle(cornerRadius: 22, style: .continuous)
-                    .strokeBorder(Color.white.opacity(0.16), lineWidth: 1.2)
+                    .strokeBorder(TvColor.floatEdge, lineWidth: TvStroke.hairline)
             )
             .shadow(color: Color.black.opacity(0.55), radius: 24, y: 12)
             .padding(.horizontal, 80)
@@ -889,7 +888,7 @@ struct TvFullMusicPlayerView: View {
                         .clipShape(RoundedRectangle(cornerRadius: 28, style: .continuous))
                         .overlay(
                             RoundedRectangle(cornerRadius: 28, style: .continuous)
-                                .strokeBorder(Color.white.opacity(0.20), lineWidth: 1.5)
+                                .strokeBorder(TvColor.artEdge, lineWidth: TvStroke.hairline)
                         )
                         .shadow(color: Color.black.opacity(0.65), radius: 36, y: 18)
 
@@ -1031,7 +1030,7 @@ struct TvFullMusicPlayerView: View {
                                                 .padding(.horizontal, 16)
                                                 .padding(.vertical, 12)
                                                 .background(
-                                                    isCurrent ? accent.opacity(0.14) : Color.white.opacity(0.05),
+                                                    isCurrent ? accent.opacity(0.14) : TvColor.surface.opacity(0.82),
                                                     in: RoundedRectangle(cornerRadius: 14, style: .continuous)
                                                 )
                                             }
@@ -1042,11 +1041,7 @@ struct TvFullMusicPlayerView: View {
                             }
                             .padding(24)
                             .frame(width: 400, height: 460)
-                            .background(TvColor.surface.opacity(0.82), in: RoundedRectangle(cornerRadius: 24, style: .continuous))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 24, style: .continuous)
-                                    .strokeBorder(Color.white.opacity(0.14), lineWidth: 1)
-                            )
+                            .tvPanel(fill: TvColor.raised.opacity(0.86), cornerRadius: 24)
                         }
                     }
 

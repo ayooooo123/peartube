@@ -14,6 +14,7 @@ mod controller;
 mod decode_order;
 mod dovi_rpu;
 mod ffi;
+mod flac_fmp4;
 mod abi;
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -2916,15 +2917,39 @@ struct GopPacket {
 /// Segment emit `(min_emit, lookahead)` frame counts per MSE sequence number.
 /// `mse_seq == 0` emits after just 2 frames + `sps_reorder.max(2)` lookahead (~66-83 ms at
 /// 24-30 fps, clearing `minMsePrimeLeadSec = 0.04` and `HAVE_FUTURE_DATA` on the first append
-/// while halving startup/post-seek byte latency).
+/// while halving startup/post-seek byte latency). Subsequent segments ramp geometrically up to
+/// 12 frames (~0.50 s) so heavy 60-90 Mbps 4K streams never hit a 24-frame (~10 MiB) cliff at
+/// `mse_seq == 4`.
 fn mse_segment_window(mse_seq: u32, sps_reorder: usize) -> (usize, usize) {
     let la_init = sps_reorder.max(2);
     let la_fast = sps_reorder.max(4);
+    let la_steady = sps_reorder.max(6);
     match mse_seq {
         0 => (2usize, la_init),
-        1..=3 => (5usize, la_fast),
-        _ => (16usize, 8usize.max(la_fast)),
+        1..=2 => (4usize, la_fast),
+        3..=5 => (6usize, la_fast),
+        6..=8 => (8usize, la_steady),
+        _ => (12usize, la_steady),
     }
+}
+
+/// Returns `true` when `gop[..k]` forms a gap-free contiguous PTS sequence starting at
+/// `min_dts_90k` (no missing earlier B-frame slots remain), allowing early startup/post-seek
+/// cuts without waiting for extra trailing lookahead frames.
+fn is_contiguous_pts_prefix(gop: &[GopPacket], min_dts_90k: i64, frame_ticks_90k: i64) -> bool {
+    if gop.len() < 2 || frame_ticks_90k <= 0 {
+        return false;
+    }
+    let mut pts: Vec<i64> = gop.iter().map(|p| p.pts_90k.max(0)).collect();
+    pts.sort_unstable();
+    let max_step = (frame_ticks_90k * 5) / 4 + 2;
+    if (pts[0] - min_dts_90k.max(0)).abs() > max_step {
+        return false;
+    }
+    pts.windows(2).all(|w| {
+        let gap = w[1] - w[0];
+        gap > 0 && gap <= max_step
+    })
 }
 
 /// Finds the earliest strict monotonic PTS cut `k` in `[min_emit..=n - lookahead]` where
@@ -3277,6 +3302,8 @@ fn extract_visible_rgba(vf: &VideoFrame) -> Option<(i32, i32, u32, u32, u32, u32
 enum OutItem {
     MseInit(Vec<u8>),
     MseSegment { data: Vec<u8>, start: f64, end: f64, key_ms: u32 },
+    MseAudioInit { data: Vec<u8>, rate: u32 },
+    MseAudioSegment { data: Vec<u8>, start: f64, end: f64, rate: u32, frames: u32 },
     #[cfg_attr(not(feature = "full"), allow(dead_code))]
     VideoRgba { data: Vec<u8>, pts: f64, w: u32, h: u32 },
     VideoYuv420 { data: Vec<u8>, pts: f64, w: u32, h: u32, matrix_id: u8, full_range: bool },
@@ -3568,6 +3595,10 @@ struct WebSession {
     audio_accum_rate: u32,
     audio_first_flushed: bool,
     audio_needs_fade_in: bool,
+    audio_mse_enabled: bool,
+    audio_mse_init_rate: u32,
+    audio_mse_seq: u32,
+    audio_mse_next_sample: Option<u64>,
     video_next_pts: f64,
     video_seeded: bool,
     drop_until_keyframe: bool,
@@ -3776,6 +3807,9 @@ impl WebSession {
         self.audio_accum_pts = None;
         self.audio_accum_rate = 0;
         self.audio_first_flushed = false;
+        self.audio_mse_init_rate = 0;
+        self.audio_mse_seq = 0;
+        self.audio_mse_next_sample = None;
         self.preseek_mlp_gop.clear();
         self.video_next_pts = self.seek_target.unwrap_or(0.0);
         self.video_seeded = false;
@@ -3972,13 +4006,105 @@ impl WebSession {
                     )
                 });
             let prev_streaming = self.streaming_io.swap(false, Ordering::Relaxed);
-            let src = HttpRangeSource::new_cache_only(Arc::clone(&self.streaming_io));
+            let mut src = HttpRangeSource::new_cache_only(Arc::clone(&self.streaming_io));
+            let defer = (src.len > DEFER_TAIL_CUTOFF)
+                .then(|| Arc::new(DeferTailState::new(DEFER_TAIL_CUTOFF)));
+            if let Some(d) = defer.as_ref() {
+                src.defer_tail = Some(Arc::clone(d));
+            }
+            // For huge-Cues MKVs (where EOF Cues exceed the deferred tail cutoff and aren't in
+            // RAM cache), inject the matching synthetic SeekCue from `self.seek_cues` (or Cluster 0
+            // near t=0) so `mkv.seek_to` jumps straight into cached RAM blocks with zero network I/O.
+            let mut target_seek_secs = from_secs.max(0.0);
+            let mut synth_overlay: Option<Arc<SyntheticOverlay>> = None;
+            if !self.has_full_mkv_cues
+                && let Some(layout) = self.mkv_layout
+            {
+                let mut matched_cue = if target_seek_secs <= 1.0
+                    && let Some(first_off) = layout.first_cluster_off
+                {
+                    Some(SeekCue {
+                        time_secs: 0.0,
+                        cluster_off: first_off,
+                        rel_pos: 0,
+                    })
+                } else if !self.seek_cues.is_empty() {
+                    let limit = target_seek_secs + 0.05;
+                    let idx = self.seek_cues.partition_point(|c| c.time_secs <= limit);
+                    idx.checked_sub(1)
+                        .map(|i| self.seek_cues[i])
+                        .filter(|c| (target_seek_secs - c.time_secs) <= 30.0)
+                } else {
+                    None
+                };
+                if let Some(cue) = matched_cue
+                    && !controller::CACHE.with(|c| c.borrow().has_cached_offset(cue.cluster_off))
+                {
+                    matched_cue = None;
+                }
+                if matched_cue.is_none()
+                    && let Some(cluster_off) = controller::CACHE
+                        .with(|c| c.borrow().find_earliest_cached_mkv_cluster(layout.segment_data_off))
+                {
+                    matched_cue = Some(SeekCue {
+                        time_secs: target_seek_secs,
+                        cluster_off,
+                        rel_pos: 0,
+                    });
+                }
+                if let Some(cue) = matched_cue
+                    && cue.cluster_off >= layout.segment_data_off
+                {
+                    let track_num = if layout.video_track_num > 0 {
+                        layout.video_track_num
+                    } else {
+                        layout.seek_track_num.max(1)
+                    };
+                    let cues_elem = build_synthetic_mkv_cues(
+                        layout.segment_data_off,
+                        layout.timecode_scale_ns,
+                        track_num,
+                        &[cue],
+                    );
+                    let spec = if let Some(cues_off) = layout.cues_seek_off
+                        && cues_off.saturating_add(cues_elem.len() as u64) <= src.len
+                    {
+                        Some((cues_off, cues_elem))
+                    } else if let Some(sh2_off) = layout.secondary_seek_head_off {
+                        let sh2 = build_synthetic_seekhead_with_cues(
+                            layout.segment_data_off,
+                            sh2_off,
+                            &cues_elem,
+                        );
+                        (sh2_off.saturating_add(sh2.len() as u64) <= src.len)
+                            .then_some((sh2_off, sh2))
+                    } else if let Some((void_start, void_len)) = layout.void_slot {
+                        build_synthetic_void_overlay(void_len, &cues_elem)
+                            .map(|buf| (void_start, buf))
+                    } else {
+                        None
+                    };
+                    if let Some((start, data)) = spec {
+                        let ov = Arc::new(SyntheticOverlay::new(start, data));
+                        src.overlay = Some(Arc::clone(&ov));
+                        synth_overlay = Some(ov);
+                        target_seek_secs = cue.time_secs;
+                    }
+                }
+            }
             #[cfg(feature = "full")]
             let codecs = &FULL_REGISTRY.codecs;
             #[cfg(not(feature = "full"))]
             let codecs = &CORE_REGISTRY.codecs;
             let mut added = 0usize;
-            if let Ok(mut mkv) = oxideav_mkv::demux::open_typed(Box::new(src), codecs) {
+            let open_res = oxideav_mkv::demux::open_typed(Box::new(src), codecs);
+            if let Some(ov) = synth_overlay.as_ref() {
+                ov.active.store(false, Ordering::Relaxed);
+            }
+            if let Some(d) = defer.as_ref() {
+                d.active.store(false, Ordering::Relaxed);
+            }
+            if let Ok(mut mkv) = open_res {
                 mkv.set_seek_precision(oxideav_mkv::demux::SeekPrecision::Index);
                 let seek_stream = self.seek_idx.unwrap_or(si);
                 let seek_tb = self
@@ -3992,10 +4118,10 @@ impl WebSession {
                     .filter(|tb| tb.is_valid())
                     .unwrap_or_else(|| TimeBase::new(1, 1000));
                 mkv.set_active_streams(&[si]);
-                let _ = mkv.seek_to(seek_stream, seek_tb.ticks_of(from_secs.max(0.0)));
+                let _ = mkv.seek_to(seek_stream, seek_tb.ticks_of(target_seek_secs));
                 let before_len = self.out_queue.len();
                 let mut seen = 0usize;
-                while seen < 256 {
+                while seen < 512 {
                     let Ok(pkt) = mkv.next_packet() else { break };
                     seen += 1;
                     if pkt.stream_index != si {
@@ -4008,6 +4134,9 @@ impl WebSession {
                         .unwrap_or(from_secs);
                     if pts_secs > to_secs {
                         break;
+                    }
+                    if pts_secs < from_secs - 5.0 {
+                        continue;
                     }
                     self.handle_sub_packet(pkt);
                 }
@@ -4209,6 +4338,55 @@ impl WebSession {
             && let Some(pts) = self.audio_accum_pts.take()
         {
             let rate = self.audio_accum_rate;
+            if self.audio_mse_enabled && self.video_mode == VideoOutputMode::Mse && rate > 0 {
+                if frames < flac_fmp4::FLAC_MIN_BLOCK_SAMPLES {
+                    if !self.demux_eof {
+                        // Hold sub-16-sample fragments until more PCM arrives.
+                        self.audio_accum_pts = Some(pts);
+                        return;
+                    }
+                    self.audio_left.resize(flac_fmp4::FLAC_MIN_BLOCK_SAMPLES, 0.0);
+                    self.audio_right.resize(flac_fmp4::FLAC_MIN_BLOCK_SAMPLES, 0.0);
+                }
+                if self.audio_needs_fade_in {
+                    apply_audio_fade_in(&mut self.audio_left, &mut self.audio_right, rate);
+                    self.audio_needs_fade_in = false;
+                }
+                if self.audio_mse_init_rate != rate {
+                    let init = flac_fmp4::build_flac_fmp4_init(rate, 2, 16);
+                    self.audio_mse_init_rate = rate;
+                    self.audio_mse_seq = 0;
+                    self.audio_mse_next_sample = None;
+                    self.out_queue.push_back(OutItem::MseAudioInit { data: init, rate });
+                }
+                let pts_sample = (pts.max(0.0) * f64::from(rate)).round() as u64;
+                let jitter_tol = u64::from((rate / 20).max(1));
+                let base_sample = match self.audio_mse_next_sample {
+                    Some(expected) if expected.abs_diff(pts_sample) <= jitter_tol => expected,
+                    _ => pts_sample,
+                };
+                let next_seq = self.audio_mse_seq.saturating_add(1);
+                if let Some((data, start, end, count)) = flac_fmp4::build_flac_fmp4_segment(
+                    next_seq,
+                    base_sample,
+                    &self.audio_left,
+                    &self.audio_right,
+                    rate,
+                ) {
+                    self.audio_mse_seq = next_seq;
+                    self.audio_mse_next_sample = Some(base_sample.saturating_add(u64::from(count)));
+                    self.out_queue.push_back(OutItem::MseAudioSegment {
+                        data,
+                        start,
+                        end,
+                        rate,
+                        frames: count,
+                    });
+                }
+                self.audio_left.clear();
+                self.audio_right.clear();
+                return;
+            }
             if self.audio_needs_fade_in {
                 apply_audio_fade_in(&mut self.audio_left, &mut self.audio_right, rate);
                 self.audio_needs_fade_in = false;
@@ -4395,7 +4573,12 @@ impl WebSession {
                 .map_or(0, |vi| self.demuxer.reorder_depth(vi))
                 .min(8);
             let (min_emit, lookahead) = mse_segment_window(self.mse_seq, sps_reorder);
-            if let Some(emit_n) = find_mse_cut(&self.mse_gop, min_emit, lookahead) {
+            let frame_ticks_90k = self.mse_cfg.as_ref().map_or(0, |c| c.frame_ticks_90k);
+            let early_contig_cut = (self.mse_seq <= 3
+                && self.mse_gop.len() >= min_emit.max(2)
+                && is_contiguous_pts_prefix(&self.mse_gop, self.mse_min_dts, frame_ticks_90k))
+            .then_some(self.mse_gop.len());
+            if let Some(emit_n) = find_mse_cut(&self.mse_gop, min_emit, lookahead).or(early_contig_cut) {
                 let chunk: Vec<GopPacket> = self.mse_gop.drain(..emit_n).collect();
                 let key_ms = chunk
                     .iter()
@@ -4639,6 +4822,17 @@ impl WebSession {
         if !self.audio_left.is_empty()
             && (self.audio_accum_rate != rate || pts_discontinuity || layout_changed)
         {
+            if pts_discontinuity || layout_changed {
+                let n = self.audio_left.len();
+                let fade = ((self.audio_accum_rate.max(8000) as usize * 3) / 1000).clamp(16, 192).min(n);
+                let start = n - fade;
+                for i in 0..fade {
+                    let t = (i as f32 + 0.5) / (fade as f32);
+                    let w = 0.5 * (1.0 + (core::f32::consts::PI * t).cos());
+                    self.audio_left[start + i] *= w;
+                    self.audio_right[start + i] *= w;
+                }
+            }
             self.flush_audio_accum();
         }
         if pts_discontinuity || layout_changed {
@@ -4654,7 +4848,15 @@ impl WebSession {
         let Some((_, mixer)) = self.audio_mix.as_ref() else { return };
         mixer.append_frame_planar(af, format, &mut self.audio_left, &mut self.audio_right);
 
-        let flush_thresh = if self.audio_first_flushed { 2048 } else { 1536 };
+        // Keep first chunk fast (~32 ms at 48 kHz) for instant TTFF/seek audio; in native MSE
+        // FLAC mode coalesce steady-state segments to ~200 ms (9600 samples) for minimal fMP4
+        // append overhead, and in WebAudio fallback mode coalesce to 100 ms (4800 samples).
+        let steady_thresh = if self.audio_mse_enabled && self.video_mode == VideoOutputMode::Mse {
+            9600
+        } else {
+            4800
+        };
+        let flush_thresh = if self.audio_first_flushed { steady_thresh } else { 1536 };
         if self.audio_left.len() >= flush_thresh {
             self.audio_first_flushed = true;
             self.flush_audio_accum();
@@ -5297,6 +5499,31 @@ mod tests {
         let (_s, _st, end3) = build_fmp4_segment(1, &gop3[..5], &gop3[5..], 3750, &mut min_dts3).unwrap();
         assert_eq!(min_dts3, 5 * 3750, "exact next mini-GOP PTS 5");
         assert!((end3 - (5.0 * 3750.0 / 90_000.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn mse_segment_window_ramps_smoothly_and_contiguous_prefix_cuts_at_mini_gop() {
+        // Verify smooth geometric ramp with no 24-frame cliff at mse_seq == 4.
+        let mut prev_emit = 0usize;
+        for seq in 0..=10 {
+            let (min_emit, la) = mse_segment_window(seq, 3);
+            assert!(min_emit >= prev_emit, "min_emit should be monotonic at seq={seq}");
+            assert!(min_emit <= 12, "steady-state min_emit capped at 12 frames (got {min_emit} at seq={seq})");
+            assert!(min_emit + la <= 18, "window size capped at 18 frames (got {} at seq={seq})", min_emit + la);
+            prev_emit = min_emit;
+        }
+        assert_eq!(mse_segment_window(4, 3), (6, 4), "seq 4 bridges smoothly at (6, 4) instead of (16, 8)");
+
+        // 4-frame Blu-ray HEVC B-pyramid [0, 4, 2, 1, 3] is gap-free at frame 5 (saves 3 trailing frames / ~1.4 MiB).
+        let mk = |pts_frame: i64| GopPacket {
+            pts_90k: pts_frame * 3750,
+            sync: pts_frame == 0,
+            data_4byte: vec![0, 0, 0, 2, 0x26, 0x01],
+        };
+        let b3_partial: Vec<GopPacket> = [0, 4, 2, 1].into_iter().map(mk).collect();
+        assert!(!is_contiguous_pts_prefix(&b3_partial, 0, 3750), "missing frame 3 must NOT cut early");
+        let b3_complete: Vec<GopPacket> = [0, 4, 2, 1, 3].into_iter().map(mk).collect();
+        assert!(is_contiguous_pts_prefix(&b3_complete, 0, 3750), "gap-free 5-frame mini-GOP cuts at frame 5");
     }
 }
 

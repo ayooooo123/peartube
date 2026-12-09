@@ -17,7 +17,7 @@ use peartube::worker::{PairPendingRequest, PairStatus};
 
 use crate::app::{PearTube, PendingLocalMigration, WelcomeMode};
 use crate::qr::qr_card;
-use crate::theme::{ACCENT, BG, BRAND, CARD, CARD_ELEVATED, DANGER, DIM, INK, LINE, WARN};
+use crate::theme::{ACCENT, BG, BRAND, CARD, CARD_ELEVATED, DANGER, DIM, INK, WARN};
 
 fn format_sas(code: &str) -> String {
     let trimmed = code.trim();
@@ -218,8 +218,6 @@ impl PearTube {
                     .gap_5()
                     .rounded(px(22.))
                     .bg(crate::theme::GLASS_PANEL_BG)
-                    .border_1()
-                    .border_color(crate::theme::HAIRLINE_SUBTLE)
                     .shadow_2xl()
                     .overflow_hidden()
                     .child(crate::theme::specular_top_edge())
@@ -269,8 +267,6 @@ impl PearTube {
                     .gap_2p5()
                     .rounded(px(14.))
                     .bg(rgb(CARD_ELEVATED))
-                    .border_1()
-                    .border_color(rgb(LINE))
                     .child(
                         v_flex()
                             .gap_0p5()
@@ -310,8 +306,6 @@ impl PearTube {
                     .gap_2p5()
                     .rounded(px(14.))
                     .bg(rgb(CARD_ELEVATED))
-                    .border_1()
-                    .border_color(rgb(LINE))
                     .child(
                         v_flex()
                             .gap_0p5()
@@ -422,8 +416,6 @@ impl PearTube {
                     .p_3p5()
                     .rounded(px(14.))
                     .bg(rgb(BG))
-                    .border_1()
-                    .border_color(rgb(LINE))
                     .children(words.chunks(3).enumerate().map(|(row_idx, chunk)| {
                         h_flex().gap_2().children(chunk.iter().enumerate().map(|(col_idx, word)| {
                             let n = row_idx * 3 + col_idx + 1;
@@ -433,9 +425,7 @@ impl PearTube {
                                 .px_2p5()
                                 .py_1p5()
                                 .rounded(px(8.))
-                                .bg(rgb(CARD))
-                                .border_1()
-                                .border_color(rgb(LINE))
+                                .bg(rgb(CARD_ELEVATED))
                                 .child(div().text_xs().text_color(rgb(DIM)).child(format!("{n}.")))
                                 .child(
                                     div()
@@ -516,17 +506,13 @@ impl PearTube {
                     .gap_5()
                     .items_center()
                     .rounded(px(22.))
-                    .bg(rgb(CARD))
-                    .border_1()
-                    .border_color(rgb(LINE))
+                    .bg(rgb(CARD_ELEVATED))
                     .child(
                         div()
                             .w(px(56.))
                             .h(px(56.))
                             .rounded(px(16.))
-                            .bg(rgb(CARD_ELEVATED))
-                            .border_1()
-                            .border_color(rgb(LINE))
+                            .bg(rgb(CARD))
                             .flex()
                             .items_center()
                             .justify_center()
@@ -558,8 +544,6 @@ impl PearTube {
                                 .py_1p5()
                                 .rounded(px(10.))
                                 .bg(rgb(BG))
-                                .border_1()
-                                .border_color(rgb(LINE))
                                 .text_xs()
                                 .text_color(rgb(ACCENT))
                                 .child(format!(
@@ -781,9 +765,7 @@ impl PearTube {
             .p_5()
             .gap_4()
             .rounded(px(16.))
-            .bg(rgb(CARD))
-            .border_1()
-            .border_color(rgb(LINE))
+            .bg(rgb(CARD_ELEVATED))
             .child(
                 h_flex()
                     .justify_between()
@@ -843,6 +825,11 @@ impl PearTube {
                     .iter()
                     .filter(|w| w.role.is_empty() || w.role.eq_ignore_ascii_case("owner"))
                     .count();
+                let has_account_admin = ident
+                    .and_then(|i| i.role.as_deref())
+                    .map(|r| r.eq_ignore_ascii_case("owner"))
+                    .unwrap_or(false)
+                    || (self.vault.configured && !self.vault.locked);
                 let rename_target = self.rename_writer_target.clone();
                 let rows: Vec<_> = deduped
                     .into_iter()
@@ -861,7 +848,7 @@ impl PearTube {
                         } else {
                             format!("Paired device · {role_label}")
                         };
-                        let can_revoke = !w.self_device && (!is_owner || owner_count > 1);
+                        let can_revoke = !w.self_device && (!is_owner || owner_count > 1 || has_account_admin);
                         let is_renaming = rename_target.as_deref() == Some(w.key.as_str());
                         let wk_rename = w.key.clone();
                         let wk_revoke = w.key.clone();
@@ -872,8 +859,6 @@ impl PearTube {
                             .py_2()
                             .rounded(px(10.))
                             .bg(rgb(BG))
-                            .border_1()
-                            .border_color(rgb(LINE))
                             .child(
                                 h_flex()
                                     .justify_between()
@@ -1054,9 +1039,7 @@ impl PearTube {
                                         .px_3()
                                         .py_2()
                                         .rounded(px(10.))
-                                        .bg(rgb(CARD))
-                                        .border_1()
-                                        .border_color(rgb(LINE))
+                                        .bg(rgb(CARD_ELEVATED))
                                         .text_xs()
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(rgb(INK))
@@ -1112,8 +1095,6 @@ impl PearTube {
             .p_4()
             .rounded(px(14.))
             .bg(rgb(BG))
-            .border_1()
-            .border_color(rgb(LINE))
             .child(
                 div()
                     .text_sm()
@@ -1220,9 +1201,7 @@ impl PearTube {
                     .p_6()
                     .gap_4()
                     .rounded(px(20.))
-                    .bg(rgb(CARD))
-                    .border_1()
-                    .border_color(rgb(LINE))
+                    .bg(rgb(CARD_ELEVATED))
                     .child(
                         h_flex()
                             .justify_between()

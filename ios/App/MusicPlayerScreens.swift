@@ -274,7 +274,6 @@ struct MusicPlayerScreen: View {
                         .padding(.horizontal, 10)
                         .padding(.vertical, 4)
                         .background(PTColor.raised, in: Capsule())
-                        .overlay(Capsule().strokeBorder(PTColor.line, lineWidth: 1))
                         .padding(.top, 2)
                         .accessibilityIdentifier("music.pausedForVideo")
                 }

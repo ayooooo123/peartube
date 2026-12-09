@@ -19,7 +19,7 @@ use serde_json::json;
 use crate::app::PearTube;
 use crate::list::column;
 use crate::play::clock;
-use crate::theme::{ACCENT, BG, BRAND, CARD, CARD_ELEVATED, DANGER, DIM, INK, LINE};
+use crate::theme::{ACCENT, BG, BRAND, CARD, CARD_ELEVATED, DANGER, DIM, INK, divider};
 
 pub struct CastSheetForm {
     pub pending_entry: Option<CastPlayTarget>,
@@ -106,9 +106,9 @@ impl PearTube {
                     .rounded(px(12.))
                     .bg(rgb(BG))
                     .border_1()
-                    .border_color(if active { rgb(BRAND) } else { rgb(LINE) })
+                    .border_color(if active { rgb(BRAND) } else { transparent_black().into() })
                     .cursor_pointer()
-                    .hover(|s| s.bg(rgb(CARD_ELEVATED)))
+                    .hover(|s| s.bg(rgb(CARD)))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.cast_to_chromecast(dev_click.clone(), window, cx);
                     }))
@@ -168,7 +168,7 @@ impl PearTube {
                     .rounded(px(12.))
                     .bg(rgb(BG))
                     .border_1()
-                    .border_color(if active { rgb(BRAND) } else { rgb(LINE) })
+                    .border_color(if active { rgb(BRAND) } else { transparent_black().into() })
                     .child(
                         h_flex()
                             .id(SharedString::from(format!("cast-row-hit-{}", r.id)))
@@ -177,7 +177,7 @@ impl PearTube {
                             .p_3p5()
                             .when(!outdated, |d| {
                                 d.cursor_pointer()
-                                    .hover(|s| s.bg(rgb(CARD_ELEVATED)))
+                                    .hover(|s| s.bg(rgb(CARD)))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         if needs_code {
                                             if let Some(f) = &mut this.cast_modal {
@@ -257,8 +257,6 @@ impl PearTube {
                                 .items_center()
                                 .px_3p5()
                                 .py_2p5()
-                                .border_t_1()
-                                .border_color(rgb(LINE))
                                 .bg(rgb(CARD_ELEVATED))
                                 .child(
                                     div()
@@ -320,9 +318,7 @@ impl PearTube {
                     .max_w_full()
                     .max_h(px(620.))
                     .rounded(px(18.))
-                    .bg(rgb(CARD))
-                    .border_1()
-                    .border_color(rgb(LINE))
+                    .bg(rgb(CARD_ELEVATED))
                     .overflow_hidden()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(|_, _, cx| cx.stop_propagation())
@@ -333,7 +329,7 @@ impl PearTube {
                             .px_5()
                             .py_4()
                             .border_b_1()
-                            .border_color(rgb(LINE))
+                            .border_color(divider())
                             .child(
                                 div()
                                     .flex_1()
@@ -605,8 +601,6 @@ impl PearTube {
                                                 .text_center()
                                                 .rounded(px(12.))
                                                 .bg(rgb(BG))
-                                                .border_1()
-                                                .border_color(rgb(LINE))
                                                 .child(Icon::new(Lucide::Tv).text_color(rgb(DIM)))
                                                 .child(
                                                     div()
@@ -643,7 +637,7 @@ impl PearTube {
                                             .pt_3()
                                             .gap_2()
                                             .border_t_1()
-                                            .border_color(rgb(LINE))
+                                            .border_color(divider())
                                             .child(
                                                 div()
                                                     .text_sm()
@@ -724,7 +718,7 @@ impl PearTube {
                 v_flex()
                     .occlude()
                     .border_t_1()
-                    .border_color(rgb(LINE))
+                    .border_color(divider())
                     .bg(rgb(CARD))
                     .child(
                         div()
@@ -878,7 +872,7 @@ impl PearTube {
         Some(
             div()
                 .border_t_1()
-                .border_color(rgb(LINE))
+                .border_color(divider())
                 .bg(rgb(CARD))
                 .child(
                     column().py_2p5().child(

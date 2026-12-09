@@ -20,7 +20,7 @@ use crate::external_api::{
 };
 use crate::list::format_bytes;
 use crate::settings_screen::{SettingsForm, card_section, inline_error};
-use crate::theme::{ACCENT, BG, BRAND_HOVER, DIM, LINE, WARN};
+use crate::theme::{ACCENT, BG, BRAND_HOVER, DIM, WARN, divider};
 
 const KEEP_SECRET: &str = "__KEEP__";
 
@@ -792,8 +792,8 @@ impl PearTube {
                         .rounded(px(99.))
                         .bg(if active { hsla(0., 0., 1., 0.06) } else { rgb(BG).into() })
                         .border_1()
-                        .border_color(if active { crate::theme::HAIRLINE_BRIGHT } else { crate::theme::HAIRLINE_SUBTLE })
-                        .child(crate::theme::status_led(if active { led } else { LINE }))
+                        .border_color(if active { Hsla::from(rgb(led)).opacity(0.45) } else { transparent_black() })
+                        .child(crate::theme::status_led(if active { led } else { DIM }))
                         .child(div().text_size(px(10.)).font_weight(FontWeight::BOLD).text_color(rgb(DIM)).child(idx))
                         .child(div().text_xs().font_weight(FontWeight::MEDIUM).text_color(if active { rgb(crate::theme::INK) } else { rgb(DIM) }).child(label))
                 };
@@ -843,7 +843,7 @@ impl PearTube {
             .gap_2()
             .pt_2()
             .border_t_1()
-            .border_color(rgb(LINE))
+            .border_color(divider())
             .child(subheading("DEBRID PROVIDERS"))
             .children(list.into_iter().enumerate().map(|(i, d)| {
                 let id_test = d.id.clone();
@@ -861,8 +861,6 @@ impl PearTube {
                     .py_2()
                     .rounded(px(10.))
                     .bg(rgb(BG))
-                    .border_1()
-                    .border_color(rgb(LINE))
                     .child(
                         v_flex()
                             .flex_1()
@@ -935,7 +933,7 @@ impl PearTube {
             .gap_2()
             .pt_2()
             .border_t_1()
-            .border_color(rgb(LINE))
+            .border_color(divider())
             .child(subheading("INDEXERS"))
             .children(list.into_iter().enumerate().map(|(i, ix)| {
                 let id_test = ix.id.clone();
@@ -953,8 +951,6 @@ impl PearTube {
                     .py_2()
                     .rounded(px(10.))
                     .bg(rgb(BG))
-                    .border_1()
-                    .border_color(rgb(LINE))
                     .child(
                         v_flex()
                             .flex_1()
@@ -1026,7 +1022,7 @@ impl PearTube {
             .gap_2()
             .pt_2()
             .border_t_1()
-            .border_color(rgb(LINE))
+            .border_color(divider())
             .child(subheading("USENET (NNTP & HTTP BRIDGE)"))
             .children(servers.into_iter().enumerate().map(|(i, s)| {
                 let id_test = s.id.clone();
@@ -1046,8 +1042,6 @@ impl PearTube {
                     .py_2()
                     .rounded(px(10.))
                     .bg(rgb(BG))
-                    .border_1()
-                    .border_color(rgb(LINE))
                     .child(
                         v_flex()
                             .flex_1()
@@ -1179,7 +1173,7 @@ impl PearTube {
             .gap_2()
             .pt_2()
             .border_t_1()
-            .border_color(rgb(LINE))
+            .border_color(divider())
             .child(subheading("EMBEDDED BITTORRENT ENGINE"))
             .child(div().text_xs().text_color(rgb(DIM)).child(status_line))
             .child(
@@ -1327,7 +1321,7 @@ impl PearTube {
             .gap_2()
             .pt_2()
             .border_t_1()
-            .border_color(rgb(LINE))
+            .border_color(divider())
             .child(subheading("P2P MAGNET INDEX"))
             .child(
                 div()
@@ -1370,7 +1364,7 @@ impl PearTube {
             .gap_2()
             .pt_2()
             .border_t_1()
-            .border_color(rgb(LINE))
+            .border_color(divider())
             .child(subheading("HOME RELAY HANDOFF"))
             .child(
                 Checkbox::new("ext-home-relay-enabled")
@@ -1438,7 +1432,7 @@ impl PearTube {
             .gap_2()
             .pt_2()
             .border_t_1()
-            .border_color(rgb(LINE))
+            .border_color(divider())
             .child(subheading("MAX RESOLUTION & RANKING"))
             .child(
                 h_flex()

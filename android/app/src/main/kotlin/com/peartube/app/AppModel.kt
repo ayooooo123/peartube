@@ -1505,6 +1505,8 @@ class AppModel(private val app: Application) {
     private val cinemaDiscoverCache = ConcurrentHashMap<String, CinemaDiscoverData>()
     private var featuredCreatorsLoaded = false
     private var previousActiveJobIds: Set<String> = emptySet()
+    private var seenDoneJobIds: Set<String> = emptySet()
+    private var seenDoneJobIdsSeeded = false
     private var lastLoadedApiUrl: String? = null
 
     val previewPlayer: MusicPreviewPlayer = MusicPreviewPlayer(
@@ -7713,7 +7715,17 @@ class AppModel(private val app: Application) {
         if (status.value?.apiUrl.isNullOrBlank()) return
         scope.launch {
             loopbackApi.listJobs().onSuccess { jobs ->
-                val newlyCompleted = jobs.filter { it.isDone && it.jobId in previousActiveJobIds }
+                val doneIds = jobs.filter { it.isDone }.map { it.jobId }.toSet()
+                val newlySeenDone = if (seenDoneJobIdsSeeded) {
+                    jobs.filter { it.isDone && it.jobId !in seenDoneJobIds }
+                } else {
+                    emptyList()
+                }
+                seenDoneJobIds = seenDoneJobIds + doneIds
+                seenDoneJobIdsSeeded = true
+                val newlyCompleted = jobs.filter {
+                    it.isDone && (it.jobId in previousActiveJobIds || newlySeenDone.any { done -> done.jobId == it.jobId })
+                }
                 val vanishedDone = previousActiveJobIds.filter { oldId -> jobs.none { it.jobId == oldId } }
                 val jobsById = jobs.associateBy { it.jobId }
                 val trackedSaves = streamingSaveJobs.value

@@ -1,0 +1,247 @@
+name: Audit gates
+
+# All audit gates run as normal pull_request checks from the PR's own workflow files (and push on main),
+# using GitHub's default test merge-commit checkout (HEAD^1 = main, HEAD^2 = PR head).
+# A PR can edit a gate, a script, or a baseline; Policy integrity lists such edits for the maintainer
+# at merge (and stays out of every ruleset), and the maintainer's merge is the trust boundary.
+# G1 runs in audit-gate-g1.yml (pull_request + pull_request_review).
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited, ready_for_review]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: audit-gates-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  audit-self-tests:
+    name: "Audit gates: Rule & script self-tests"
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Install ast-grep
+        run: npm install --global @ast-grep/cli@0.50.0
+      - name: Test audit ast-grep rules
+        run: ast-grep test -c sgconfig.audit.yml
+      - name: Run audit gate Python control tests
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: python3 -B -m unittest -v scripts/ci/test_audit_gates.py
+
+  model-trailers:
+    name: "G12: Model trailers"
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Check Model trailers and Lead-model
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PYTHONDONTWRITEBYTECODE: "1"
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: python3 -B scripts/ci/check_model_trailers.py --base HEAD^1 --head "$HEAD"
+
+  baseline-ratchets:
+    name: "Baseline ratchets"
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Compare every committed baseline file (Clippy, Oxlint, AST) data-only against main
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: python3 -B scripts/ci/check_baseline_files_ratchet.py --base HEAD^1 --head "$HEAD"
+
+  policy-integrity:
+    # Separate check read by the maintainer at merge; DO NOT add to rulesets so it never blocks a policy fix.
+    name: "Policy integrity (review at merge)"
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Flag changed workflows, scripts/ci, ast-grep configs/rules, or baselines
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: python3 -B scripts/ci/check_policy_integrity.py --base HEAD^1 --head "$HEAD"
+
+  g2-ast:
+    name: "G2: Static swallowed errors"
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Install ast-grep
+        run: npm install --global @ast-grep/cli@0.50.0
+      - name: Check G2 ast-grep baseline and ratchet
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PYTHONDONTWRITEBYTECODE: "1"
+          BASE: ${{ github.event_name == 'push' && github.event.before || 'HEAD^1' }}
+          HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          python3 -B scripts/ci/check_audit_baseline.py \
+            --gate G2 --tool ast-grep \
+            --base "$BASE" \
+            --head "$HEAD" \
+            --config sgconfig.yml \
+            --config sgconfig.audit.yml \
+            --rule js-no-empty-catch \
+            --rule js-no-swallow-catch-arrow \
+            --rule js-no-void-err-catch \
+            --rule kt-discarded-runcatching \
+            --rule swift-no-discarded-try-optional \
+            --rule no-discarded-io-result \
+            --print-baseline \
+            --baseline .github/baselines/g2-ast-grep.json
+
+  g3-ast:
+    name: "G3: State-file loader"
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Install ast-grep
+        run: npm install --global @ast-grep/cli@0.50.0
+      - name: Check G3 state-file loader baseline and ratchet
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PYTHONDONTWRITEBYTECODE: "1"
+          BASE: ${{ github.event_name == 'push' && github.event.before || 'HEAD^1' }}
+          HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          python3 -B scripts/ci/check_audit_baseline.py \
+            --gate G3 --tool ast-grep \
+            --base "$BASE" \
+            --head "$HEAD" \
+            --config sgconfig.audit.yml \
+            --rule js-state-file-outside-loader \
+            --rule rs-state-file-outside-loader \
+            --print-baseline \
+            --baseline .github/baselines/g3-state-files.json
+
+  js-oxlint:
+    name: "G2: JS oxlint"
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.x
+          cache: npm
+      - name: Install JS devDependencies for oxlint
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Check G2 oxlint no-empty baseline (JS)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PYTHONDONTWRITEBYTECODE: "1"
+          BASE: ${{ github.event_name == 'push' && github.event.before || 'HEAD^1' }}
+          HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          python3 -B scripts/ci/check_audit_baseline.py \
+            --gate G2 --tool oxlint \
+            --base "$BASE" \
+            --head "$HEAD" \
+            --cmd "npx --no-install oxlint -D no-empty --format json src bin worklet" \
+            --rule "eslint(no-empty)" \
+            --print-baseline \
+            --baseline .github/baselines/g2-js-oxlint.json
+
+  web-rust-clippy:
+    name: "G2: Web Rust clippy"
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: web
+      - name: Check G2 web clippy baseline (let_underscore_must_use, let_underscore_future)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PYTHONDONTWRITEBYTECODE: "1"
+          BASE: ${{ github.event_name == 'push' && github.event.before || 'HEAD^1' }}
+          HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          python3 -B scripts/ci/check_audit_baseline.py \
+            --gate G2 --tool clippy \
+            --base "$BASE" \
+            --head "$HEAD" \
+            --manifest-dir web \
+            --cmd "cargo clippy --target wasm32-unknown-unknown --lib --no-deps --message-format=json -- --cap-lints=warn -W clippy::let_underscore_must_use -W clippy::let_underscore_future" \
+            --rule clippy::let_underscore_must_use \
+            --rule clippy::let_underscore_future \
+            --exclude-prefix web/target/ \
+            --print-baseline \
+            --baseline .github/baselines/g2-web-clippy.json
+
+  android-rust-clippy:
+    name: "G2: Android Rust clippy"
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: android/native
+      - name: Check G2 android/native clippy baseline (let_underscore_must_use, let_underscore_future)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PYTHONDONTWRITEBYTECODE: "1"
+          BASE: ${{ github.event_name == 'push' && github.event.before || 'HEAD^1' }}
+          HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          NDK_BIN="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CC_aarch64_linux_android="$NDK_BIN/aarch64-linux-android29-clang"
+          export CXX_aarch64_linux_android="$NDK_BIN/aarch64-linux-android29-clang++"
+          export AR_aarch64_linux_android="$NDK_BIN/llvm-ar"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CC_aarch64_linux_android"
+          python3 -B scripts/ci/check_audit_baseline.py \
+            --gate G2 --tool clippy \
+            --base "$BASE" \
+            --head "$HEAD" \
+            --manifest-dir android/native \
+            --cmd "cargo clippy --target aarch64-linux-android --lib --no-deps --message-format=json -- --cap-lints=warn -W clippy::let_underscore_must_use -W clippy::let_underscore_future" \
+            --rule clippy::let_underscore_must_use \
+            --rule clippy::let_underscore_future \
+            --exclude-prefix android/native/target/ \
+            --print-baseline \
+            --baseline .github/baselines/g2-android-clippy.json

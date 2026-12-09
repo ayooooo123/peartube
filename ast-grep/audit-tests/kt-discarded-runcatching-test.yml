@@ -1,0 +1,16 @@
+id: kt-discarded-runcatching
+valid:
+  - |
+    fun save() {
+      runCatching { writeDisk() }.onFailure { log(it) }
+    }
+  - |
+    fun load(): Int {
+      val result = runCatching { parse() }
+      return result.getOrDefault(0)
+    }
+invalid:
+  - |
+    fun save() {
+      runCatching { writeDisk() }
+    }

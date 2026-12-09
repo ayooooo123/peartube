@@ -1,0 +1,18 @@
+id: kt-discarded-runcatching
+language: kotlin
+severity: error
+message: runCatching result is discarded without handling failure.
+note: |
+  Handle the Result (for example, .onFailure { ... }, .getOrElse { ... }, or assign/return it).
+files:
+  - android/**/src/main/**/*.kt
+rule:
+  pattern: runCatching { $$$B }
+  not:
+    any:
+      - inside: { kind: navigation_expression }
+      - inside: { kind: property_declaration }
+      - inside: { kind: assignment }
+      - inside: { kind: jump_expression }
+      - inside: { kind: value_argument }
+      - inside: { kind: infix_expression }

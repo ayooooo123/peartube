@@ -1,0 +1,23 @@
+id: swift-no-discarded-try-optional
+valid:
+  - |
+    func wait() async {
+      try? await Task.sleep(nanoseconds: 100_000_000)
+    }
+  - |
+    func claim() async {
+      do {
+        try await worker.claimDevice()
+      } catch {
+        log(error)
+      }
+    }
+invalid:
+  - |
+    func claim() async {
+      _ = try? await worker.claimDevice()
+    }
+  - |
+    func load() -> [String] {
+      return (try? decodeItems()) ?? []
+    }

@@ -1,0 +1,7 @@
+# Audit-gate structural rules (G2 swallowed errors, G3 state-file reads).
+# Checked on the whole tree against shrink-only baselines in .github/baselines/
+# by .github/workflows/audit-gates.yml (with rebase-proof cutoff and outside-author exemptions).
+ruleDirs:
+  - ast-grep/audit-rules
+testConfigs:
+  - testDir: ast-grep/audit-tests

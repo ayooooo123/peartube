@@ -24,6 +24,8 @@ pub mod settings;
 #[forbid(unsafe_code)]
 pub mod soundfont;
 #[forbid(unsafe_code)]
+pub mod state_file;
+#[forbid(unsafe_code)]
 pub mod thumbhash;
 pub mod video_queue;
 pub mod worker;

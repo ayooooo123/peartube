@@ -1,0 +1,6 @@
+id: js-no-void-err-catch
+valid:
+  - "try { parse() } catch (err) { log.warn(err) }"
+invalid:
+  - "try { parse() } catch (err) { void err }"
+  - "try { parse() } catch (e) { void e; return }"

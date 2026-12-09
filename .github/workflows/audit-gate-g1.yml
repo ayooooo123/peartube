@@ -1,0 +1,36 @@
+name: G1 cross-maker review
+
+# Runs as a normal pull_request / pull_request_review check from the PR's own workflow files,
+# using GitHub's default test merge-commit checkout (HEAD^1 = main, HEAD^2 = PR head).
+# A PR can edit a gate, a script, or a baseline; Policy integrity lists such edits for the
+# maintainer at merge, and the maintainer's merge is the trust boundary.
+# A review record posted in a plain PR comment (not a GitHub review) needs a maintainer rerun of G1.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, edited]
+  pull_request_review:
+    types: [submitted, edited, dismissed]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: g1-cross-maker-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  cross-maker-review:
+    name: "G1: Cross-maker review"
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Check exact-head cross-maker review attribution
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PYTHONDONTWRITEBYTECODE: "1"
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: python3 -B scripts/ci/check_cross_maker_review.py --base HEAD^1 --head "$HEAD"

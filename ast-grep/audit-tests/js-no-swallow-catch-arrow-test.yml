@@ -1,0 +1,12 @@
+id: js-no-swallow-catch-arrow
+valid:
+  - "flush().catch((err) => log.warn('account flush failed', err))"
+  - "load().catch((err) => { throw new Error('failed', { cause: err }) })"
+invalid:
+  - "flush().catch(() => {})"
+  - "flush().catch((err) => {})"
+  - "flush().catch(err => {})"
+  - "body(req).catch(() => ({}))"
+  - "readAnnounces().catch(() => [])"
+  - "fetchMeta().catch(() => null)"
+  - "fetchMeta().catch(function () {})"

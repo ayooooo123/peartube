@@ -3,7 +3,7 @@ language: swift
 severity: error
 message: Avoid try! and as! in production iOS code; both crash the app on unexpected input.
 note: |
-  Use do/try/catch, try?, or conditional cast (as?) with explicit fallback handling.
+  Use do/try/catch with explicit error handling, or conditional cast (as?) with explicit fallback handling.
 files:
   - ios/App/**/*.swift
   - ios/Runtime/**/*.swift

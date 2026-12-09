@@ -1,0 +1,46 @@
+id: js-no-void-err-catch
+snapshots:
+  try { parse() } catch (e) { void e; return }:
+    labels:
+    - source: catch (e) { void e; return }
+      style: primary
+      start: 16
+      end: 44
+    - source: e
+      style: secondary
+      start: 23
+      end: 24
+    - source: void e
+      style: secondary
+      start: 28
+      end: 34
+    - source: void e;
+      style: secondary
+      start: 28
+      end: 35
+    - source: '{ void e; return }'
+      style: secondary
+      start: 26
+      end: 44
+  try { parse() } catch (err) { void err }:
+    labels:
+    - source: catch (err) { void err }
+      style: primary
+      start: 16
+      end: 40
+    - source: err
+      style: secondary
+      start: 23
+      end: 26
+    - source: void err
+      style: secondary
+      start: 30
+      end: 38
+    - source: void err
+      style: secondary
+      start: 30
+      end: 38
+    - source: '{ void err }'
+      style: secondary
+      start: 28
+      end: 40

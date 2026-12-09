@@ -361,7 +361,7 @@ test('relay UI exposes Sources/Soulseek, wires /v1/discover/watch playback, retr
   )
   assert.match(
     page,
-    /p\.subBackfillRetryKey/,
-    'subReady triggers a one-shot resync seek when 4K evicted-cache PGS backfill returns 0 cues'
+    /p\.subBackfillPending/,
+    'subReady tracks non-disruptive out-of-band subtitle backfill without seeking or pausing audio'
   )
 })

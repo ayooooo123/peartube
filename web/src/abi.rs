@@ -874,11 +874,15 @@ pub extern "C" fn pt_set_audio_mse(enabled: i32) {
 
 /// Switches or disables the active subtitle track in-place without interrupting video/audio
 /// decoding or MSE playback. Returns the number of cache-backfilled subtitle items queued at the
-/// front of `out_queue` (`>= 0`), or `STEP_NEEDS_FULL` if `lite` WASM lacks the subtitle decoder.
+/// front of `out_queue` (`>= 0`), `STEP_NEED_BYTES` (`-3`) when the target cluster was evicted
+/// from RAM (with range available via `pt_sub_backfill_offset`/`pt_sub_backfill_len`), or
+/// `STEP_NEEDS_FULL` if `lite` WASM lacks the subtitle decoder.
 #[unsafe(no_mangle)]
 pub extern "C" fn pt_set_sub_stream(sub_stream: i32, cur_secs: f64) -> i32 {
     STATE.with(|cell| {
         let mut st = cell.borrow_mut();
+        st.sub_backfill_offset = 0;
+        st.sub_backfill_len = 0;
         let Some(sess) = st.session.as_mut() else {
             return set_json_error(&mut st, "No open session");
         };
@@ -909,10 +913,63 @@ pub extern "C" fn pt_set_sub_stream(sub_stream: i32, cur_secs: f64) -> i32 {
         sess.out_queue
             .retain(|item| !matches!(item, OutItem::SubText { .. } | OutItem::SubBitmap { .. }));
         if sess.sub_idx.is_some() && cur_secs.is_finite() && cur_secs >= 0.0 {
-            let added = sess.backfill_subtitles_from_cache((cur_secs - 2.0).max(0.0), cur_secs + 18.0);
-            return added.min(i32::MAX as usize) as i32;
+            match sess.backfill_subtitles_window((cur_secs - 2.0).max(0.0), cur_secs + 18.0, None) {
+                SubBackfillResult::Done(added) => return added.min(i32::MAX as usize) as i32,
+                SubBackfillResult::NeedRange { offset, len } => {
+                    st.sub_backfill_offset = offset;
+                    st.sub_backfill_len = len;
+                    return STEP_NEED_BYTES;
+                }
+            }
         }
         0
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pt_sub_backfill_offset() -> f64 {
+    STATE.with(|cell| cell.borrow().sub_backfill_offset as f64)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pt_sub_backfill_len() -> u32 {
+    STATE.with(|cell| cell.borrow().sub_backfill_len)
+}
+
+/// Completes an out-of-band subtitle backfill using a byte range fetched asynchronously by the
+/// Worker, without mutating `StreamCache`, pausing `<video>`, or disrupting audio playback.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pt_backfill_sub_range(
+    sub_stream: i32,
+    cur_secs: f64,
+    base_offset: f64,
+    ptr: *const u8,
+    len: usize,
+) -> i32 {
+    if ptr.is_null() || len == 0 || !cur_secs.is_finite() || cur_secs < 0.0 || !base_offset.is_finite() || base_offset < 0.0 {
+        return 0;
+    }
+    let slice = unsafe { core::slice::from_raw_parts(ptr, len) };
+    let data: Arc<[u8]> = Arc::from(slice);
+    let base = base_offset as u64;
+    STATE.with(|cell| {
+        let mut st = cell.borrow_mut();
+        st.sub_backfill_offset = 0;
+        st.sub_backfill_len = 0;
+        let Some(sess) = st.session.as_mut() else {
+            return 0;
+        };
+        if sub_stream < 0 || sess.sub_idx != Some(sub_stream as u32) {
+            return 0;
+        }
+        match sess.backfill_subtitles_window(
+            (cur_secs - 2.0).max(0.0),
+            cur_secs + 18.0,
+            Some((base, data)),
+        ) {
+            SubBackfillResult::Done(added) => added.min(i32::MAX as usize) as i32,
+            SubBackfillResult::NeedRange { .. } => 0,
+        }
     })
 }
 

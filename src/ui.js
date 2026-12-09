@@ -13147,7 +13147,7 @@ function openPlayer (entry, at = 0) {
     consumedVideoSec: 0,
     consumedAudioSec: 0,
     subCues: [],
-    subBackfillRetryKey: '',
+    subBackfillPending: false,
     eof: false,
     isEpisode: isSeriesEpisodeEntry(entry),
     dismissedSkipKeys: new Set(),
@@ -14069,7 +14069,7 @@ function openPlayer (entry, at = 0) {
     p.subCues.length = 0
     p.lastSubBmp = null
     p.lastSubRect = null
-    p.subBackfillRetryKey = ''
+    p.subBackfillPending = false
     $('pSubText').textContent = ''
     subCtx.clearRect(0, 0, subCanvas.width, subCanvas.height)
     if (subCanvas.style) subCanvas.style.visibility = 'hidden'
@@ -15021,12 +15021,7 @@ function openPlayer (entry, at = 0) {
       }
     } else if (m.type === 'subReady') {
       p.lastSubReadyAt = performance.now()
-      const retryKey = p.seq + ':' + m.subStream
-      if (m.subStream >= 0 && m.backfilled === 0 && (m.mseAhead || 0) > 2.5 && p.subBackfillRetryKey !== retryKey) {
-        p.subBackfillRetryKey = retryKey
-        p.subStream = m.subStream
-        seekTo(currentMediaTime(), { skipInBuffer: true })
-      }
+      p.subBackfillPending = Boolean(m.backfillPending)
     } else if (m.type === 'readBlock') {
       p.lastReadBlock = m.block
       if (typeof m.endBlock === 'number') p.prefetchEndBlock = m.endBlock
@@ -15728,7 +15723,7 @@ $('pAudioSel').onchange = () => {
 }
 $('pSubSel').onchange = () => {
   if (!player) return
-  player.subBackfillRetryKey = ''
+  player.subBackfillPending = false
   player.subStream = Number($('pSubSel').value)
   for (const c of player.subCues) { c.closed = true; try { c.bitmap?.close?.() } catch {} }
   player.subCues.length = 0

@@ -589,14 +589,21 @@ test('MP4 seek with unknown offset defers prefetch instead of saturating 6 HTTP/
     lastSeekReadEnd: -1,
     prefetchAnchorBlock: 0,
     lastReadOff: 12345,
+    continuousStream: null,
+    activeSeq: 1,
+    workerPrefetch: true,
     wasm: {
       pt_cache_last_posted_block: () => 0,
       pt_cache_block_state: () => 0
     },
     useContinuousStreamMode: () => true,
     startContinuousStream: (off) => fetched.push(off),
+    resumeContinuousStream: () => {},
+    abortStaleWorkerPrefetch: () => {},
     pumpWorkerPrefetch: (blk) => fetched.push(blk),
-    Math
+    self: { postMessage: () => {} },
+    Math,
+    Boolean
   })
   vm.runInContext(kickFn, ctx)
 

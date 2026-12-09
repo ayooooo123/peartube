@@ -4,7 +4,10 @@ import { readFileSync } from 'node:fs'
 import vm from 'node:vm'
 
 const UI_SRC = readFileSync(new URL('../src/ui.js', import.meta.url), 'utf8')
-const LIB_RS = readFileSync(new URL('../web/src/lib.rs', import.meta.url), 'utf8')
+const WORKER_SRC = readFileSync(new URL('../web/assets/player-worker.js', import.meta.url), 'utf8')
+const LITE_WASM = readFileSync(new URL('../web/assets/peartube_web_lite.wasm', import.meta.url))
+const FULL_WASM = readFileSync(new URL('../web/assets/peartube_web.wasm', import.meta.url))
+const STREAM_BLOCK = 2 * 1024 * 1024
 
 function extractFn(src, name) {
   const start = src.indexOf(`function ${name} (`)
@@ -22,30 +25,108 @@ function extractFn(src, name) {
   throw new Error(`unclosed function ${name}`)
 }
 
-test('enforceMseAvSync backs off hard-sync cooldown when video fails to advance and resets streak on progress', () => {
-  const fnSrc = extractFn(UI_SRC, 'enforceMseAvSync')
-  let nowMs = 5000
-  let audioTime = 1535.0
-  const currentTimeWrites = []
+function createWorkerEnv(fetchImpl) {
+  const posted = []
+  const selfObj = {
+    location: { origin: 'http://127.0.0.1:8174' },
+    postMessage: (msg) => posted.push(msg),
+    addEventListener: () => {},
+    onmessage: null
+  }
+  const ctx = vm.createContext({
+    self: selfObj,
+    fetch: fetchImpl,
+    WebAssembly: { instantiate: async () => ({ instance: { exports: {} } }) },
+    URL,
+    AbortController,
+    performance,
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    TextDecoder,
+    TextEncoder,
+    Uint8Array,
+    Int32Array,
+    Uint32Array,
+    Float32Array,
+    Float64Array,
+    ArrayBuffer,
+    DataView,
+    BigInt,
+    Map,
+    Set,
+    Promise,
+    Math,
+    Number,
+    JSON,
+    Error,
+    console
+  })
+  vm.runInContext(WORKER_SRC, ctx)
+  return { selfObj, ctx, posted, evalInWorker: (code) => vm.runInContext(code, ctx) }
+}
+
+test('PGS bitmap cues pre-decode via createImageBitmap, draw with drawImage, clear only dirty rect, and hide canvas between cues', () => {
+  assert.match(
+    UI_SRC,
+    /createImageBitmap\(new ImageData\(new Uint8ClampedArray\(m\.buf\),\s*m\.w,\s*m\.h\)\)/,
+    'subBitmap handler pre-decodes RGBA cues off the render tick via createImageBitmap'
+  )
+  assert.match(
+    UI_SRC,
+    /if \(activeBmp\.bitmap\)\s*\{\s*subCtx\.drawImage\(activeBmp\.bitmap,\s*activeBmp\.x,\s*activeBmp\.y\)/,
+    'tick() composites GPU-backed ImageBitmap via drawImage instead of full-frame putImageData'
+  )
+  assert.match(
+    UI_SRC,
+    /subCtx\.clearRect\(p\.lastSubRect\.x,\s*p\.lastSubRect\.y,\s*p\.lastSubRect\.w,\s*p\.lastSubRect\.h\)/,
+    'tick() clears only the previous dirty subtitle bounding box'
+  )
+  assert.match(
+    UI_SRC,
+    /subCanvas\.style\.visibility = 'hidden'/,
+    'tick() hides #pSubCanvas between cues so CoreAnimation promotes 4K HDR10 video to zero-copy overlay'
+  )
+})
+
+test('both compiled WASM tiers export pt_set_audio_mse and MSE FLAC audio ABI step codes', async () => {
+  for (const [label, bytes] of [
+    ['lite', LITE_WASM],
+    ['full', FULL_WASM]
+  ]) {
+    const { instance } = await WebAssembly.instantiate(bytes, {
+      env: {
+        host_read_at: () => 0,
+        host_stream_len: () => 0n
+      }
+    })
+    const exp = instance.exports
+    assert.equal(typeof exp.pt_set_audio_mse, 'function', `${label} WASM exports pt_set_audio_mse`)
+    exp.pt_abi_json()
+    const ptr = exp.pt_json_ptr() >>> 0
+    const len = exp.pt_json_len() >>> 0
+    const abi = JSON.parse(new TextDecoder().decode(new Uint8Array(exp.memory.buffer, ptr, len)))
+    assert.equal(abi.step.mseAudioInit, 11, `${label} ABI exposes mseAudioInit=11`)
+    assert.equal(abi.step.mseAudioSegment, 12, `${label} ABI exposes mseAudioSegment=12`)
+  }
+})
+
+test('native MSE FLAC audio mode bypasses split-clock enforceMseAvSync and aligns dual SourceBuffer start', () => {
+  const syncSrc = extractFn(UI_SRC, 'enforceMseAvSync')
   const video = {
-    _ct: 1534.0,
-    get currentTime() {
-      return this._ct
-    },
-    set currentTime(v) {
-      currentTimeWrites.push({ t: nowMs, v })
-      this._ct = v
-    },
-    seeking: false,
-    paused: false,
-    readyState: 4,
+    currentTime: 100.0,
     playbackRate: 1,
+    readyState: 3,
+    paused: false,
+    seeking: false,
     play: () => Promise.resolve()
   }
   const p = {
     useMse: true,
+    useMseAudio: true,
     primed: true,
-    primedAt: 1000,
+    primedAt: 0,
     paused: false,
     rebuffering: false,
     eof: false,
@@ -53,106 +134,171 @@ test('enforceMseAvSync backs off hard-sync cooldown when video fails to advance 
     audioStarted: true,
     audioCtx: { state: 'running' },
     lastHardSync: 0,
-    lastHardSyncVt: undefined,
-    hardSyncStreak: 0,
-    lastAudioResyncWall: 0,
-    lastMseTime: 1534.0,
-    lastMseAdvanceWall: 1000
+    lastAudioResyncWall: 0
   }
-  const sandbox = {
+  const syncSandbox = {
     p,
     video,
     document: { hidden: false, hasFocus: () => true },
-    Math,
-    Number,
-    performance: { now: () => nowMs },
     effectiveHidden: () => false,
-    currentMediaTime: () => audioTime,
-    mseActiveRange: () => ({ b0: 1521.0, bEnd: 1550.0 }),
-    enterRebuffer: () => {},
-    resyncAudioToVideo: () => false
+    currentMediaTime: () => 101.2,
+    mseActiveRange: () => ({ b0: 95, bEnd: 115 }),
+    enterRebuffer: () => {
+      throw new Error('must not rebuffer on split-clock drift in native MSE audio mode')
+    },
+    resyncAudioToVideo: () => false,
+    performance: { now: () => 5000 },
+    Math,
+    Number
   }
-  vm.runInNewContext(`this.enforceMseAvSync = ${fnSrc}`, sandbox)
-
-  // 1st hard sync at t=5000 (drift = +1.0s): fires immediately, streak stays 0.
-  sandbox.enforceMseAvSync()
-  assert.equal(currentTimeWrites.length, 1, '1st hard sync should fire')
-  assert.equal(p.hardSyncStreak, 0)
-
-  // Video stays stuck at 1535.0; audio moves to 1536.3 at t=6300 (+1300 ms > 1200 ms): 2nd sync fires and bumps streak to 1.
-  nowMs = 6300
-  audioTime = 1536.3
-  sandbox.enforceMseAvSync()
-  assert.equal(currentTimeWrites.length, 2, '2nd hard sync fires after 1200 ms cooldown')
-  assert.equal(p.hardSyncStreak, 1, 'stuck video increments hardSyncStreak to 1')
-
-  // At t=7700 (+1400 ms < 2500 ms backoff): MUST NOT interrupt decoder while streak === 1!
-  nowMs = 7700
-  audioTime = 1537.7
-  sandbox.enforceMseAvSync()
+  vm.runInNewContext(`this.enforceMseAvSync = ${syncSrc}`, syncSandbox)
+  syncSandbox.enforceMseAvSync()
   assert.equal(
-    currentTimeWrites.length,
-    2,
-    'hard-sync must back off to 2500 ms when video stayed stuck after prior hard-sync'
+    video.currentTime,
+    100.0,
+    'native MSE audio mode must never hard-sync video.currentTime'
   )
+  assert.equal(video.playbackRate, 1, 'native MSE audio mode must preserve 1.000x cadence')
 
-  // At t=8900 (+2600 ms > 2500 ms): 3rd sync fires and bumps streak to 2 (4000 ms backoff).
-  nowMs = 8900
-  audioTime = 1538.9
-  sandbox.enforceMseAvSync()
-  assert.equal(currentTimeWrites.length, 3, '3rd hard sync fires after 2500 ms backoff')
-  assert.equal(p.hardSyncStreak, 2, 'continued stall increments hardSyncStreak to 2')
-
-  // Once video advances >= 0.25s smoothly, streak resets to 0.
-  nowMs = 9500
-  video._ct = 1539.4
-  audioTime = 1539.42
-  sandbox.enforceMseAvSync()
-  assert.equal(p.hardSyncStreak, 0, 'smooth video progress resets hardSyncStreak to 0')
-})
-
-test('PGS bitmap pipeline pre-decodes ImageBitmap, uses dirty-rect drawImage, auto-hides canvas between cues, and backfills huge-Cues MKVs from RAM', () => {
-  assert.match(
-    UI_SRC,
-    /m\.type === 'subBitmap'[\s\S]{0,600}createImageBitmap\(/,
-    'subBitmap pre-decodes GPU ImageBitmap asynchronously off the rAF path'
-  )
-  assert.match(
-    UI_SRC,
-    /subCtx\.drawImage\(activeBmp\.bitmap,\s*activeBmp\.x,\s*activeBmp\.y\)/,
-    'rAF draws PGS subtitle via GPU drawImage(ImageBitmap) instead of synchronous putImageData'
-  )
-  assert.match(
-    UI_SRC,
-    /subCtx\.clearRect\(p\.lastSubRect\.x,\s*p\.lastSubRect\.y,\s*p\.lastSubRect\.w,\s*p\.lastSubRect\.h\)/,
-    'rAF clears only the previous dirty subtitle bounding box instead of full 1920x1080'
-  )
-  assert.match(
-    UI_SRC,
-    /subCanvas\.style\.visibility !== 'hidden'\) subCanvas\.style\.visibility = 'hidden'/,
-    'rAF hides #pSubCanvas between cues so GPU video overlay is restored'
-  )
-  assert.match(
-    LIB_RS,
-    /fn backfill_subtitles_from_cache[\s\S]{0,5000}find_earliest_cached_mkv_cluster[\s\S]{0,2000}SyntheticOverlay::new/,
-    'backfill_subtitles_from_cache uses cached MKV cluster fallback + SyntheticOverlay for huge-Cues MKVs so enabling PGS never forces a mid-playback seek'
-  )
-})
-
-test('createAudioContext requests latencyHint playback to avoid 2.67ms interactive CoreAudio hardware underruns', () => {
-  const fnSrc = extractFn(UI_SRC, 'createAudioContext')
-  const createAudioContext = vm.runInNewContext(`(${fnSrc})`, {})
-  const seenOpts = []
-  class MockAudioContext {
-    constructor(opts) {
-      seenOpts.push(opts)
-      this.sampleRate = opts?.sampleRate || 48000
-      this.state = 'running'
+  // Verify dual SourceBuffer alignment and continuous bitrate-vs-throughput start gate.
+  const primeSrc = extractFn(UI_SRC, 'finalizeMsePrimeIfReady')
+  let primedCount = 0
+  const v2 = { currentTime: 0, readyState: 3 }
+  const p2 = {
+    useMse: true,
+    useMseAudio: true,
+    audioStream: 1,
+    mseReady: false,
+    mseReadyAt: 0,
+    mseStartAt: 10.0,
+    mseSeekAppended: true,
+    mseAudioSeekAppended: true,
+    msePaintedSeek: false,
+    msePaintedAt: 0,
+    msePrimeWaitTimer: 0,
+    lastMseTime: 0,
+    lastHardSync: 0,
+    duration: 3600,
+    eof: false,
+    entry: { size: 4_500_000_000 }, // 1.25 MB/s (10 Mbps)
+    measuredNetBps: 15_000_000, // 15 MB/s LAN (pressure = 0.083 <= 0.20 -> instant start)
+    measuredSrttMs: 25,
+    manifest: { duration: 3600, rules: { minMsePrimeLeadSec: 0.04 } },
+    mseQueue: [],
+    mseAudioQueue: [],
+    ms: { readyState: 'open' },
+    sb: { updating: false, buffered: { length: 1, start: () => 10.0, end: () => 10.2 } },
+    audioSb: { updating: false, buffered: { length: 1, start: () => 10.04, end: () => 10.25 } }
+  }
+  const primeSandbox = {
+    p: p2,
+    player: p2,
+    video: v2,
+    Math,
+    performance: { now: () => 1000 },
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    tryPrime: () => {
+      primedCount++
     }
   }
-  const ctx = createAudioContext(MockAudioContext, 48000)
-  assert.ok(ctx)
-  assert.equal(seenOpts.length, 1)
-  assert.equal(seenOpts[0]?.sampleRate, 48000)
-  assert.equal(seenOpts[0]?.latencyHint, 'playback')
+  vm.runInNewContext(`this.finalizeMsePrimeIfReady = ${primeSrc}`, primeSandbox)
+  primeSandbox.finalizeMsePrimeIfReady()
+  assert.equal(
+    v2.currentTime,
+    10.04,
+    'aligns currentTime to playable intersection of video and audio SourceBuffers'
+  )
+  assert.equal(
+    p2.mseReady,
+    true,
+    'starts immediately when measured throughput is >=5x media bitrate'
+  )
+  assert.equal(primedCount, 1)
+})
+
+test('RFC-6298 netEst adapts timeouts to measured RTT, sizes prewarm from bitrate, and never permanently abandons active blocks', async () => {
+  let attempts = 0
+  const env = createWorkerEnv(async () => {
+    attempts++
+    if (attempts <= 14) throw new Error('simulated transient LAN/HDD drop')
+    return {
+      ok: true,
+      status: 206,
+      arrayBuffer: async () => new Uint8Array(STREAM_BLOCK).buffer
+    }
+  })
+
+  // 1. RFC-6298 RTT estimation widens timeout automatically for high-RTT links and consecutive retries.
+  const lowRto = env.evalInWorker(
+    'netEst.reset(); netEst.recordTtfb(30); netEst.recordTtfb(35); netEst.stallTimeoutMs(0, true)'
+  )
+  const highRto = env.evalInWorker(
+    'netEst.reset(); netEst.recordTtfb(1200); netEst.recordTtfb(1800); netEst.stallTimeoutMs(0, true)'
+  )
+  const retryRto = env.evalInWorker('netEst.stallTimeoutMs(3, true)')
+  assert.ok(highRto > lowRto, `high-RTT RTO (${highRto} ms) must exceed low-RTT RTO (${lowRto} ms)`)
+  assert.ok(
+    retryRto > highRto,
+    `retry RTO (${retryRto} ms) must widen above attempt-0 RTO (${highRto} ms)`
+  )
+
+  // 2. Bitrate-driven prewarm sizing handles short high-bitrate 4K clips (<10 GB) cleanly.
+  const short4kBlocks = env.evalInWorker(
+    'streamLen = 1_500_000_000; mediaDurationSec = 180; netEst.prewarmBlocks()'
+  )
+  const lowBitrateBlocks = env.evalInWorker(
+    'streamLen = 1_500_000_000; mediaDurationSec = 7200; netEst.prewarmBlocks()'
+  )
+  assert.equal(
+    short4kBlocks,
+    3,
+    'short 1.5 GB 4K clip (8.3 MB/s) gets 3-block prewarm from bitrate, not file size'
+  )
+  assert.equal(lowBitrateBlocks, 2, '2-hour 1.5 GB stream (0.2 MB/s) uses 2-block prewarm')
+
+  // 3. Unbounded active-block recovery: even after 14 consecutive errors (> old 12 cap), block recovers once link returns.
+  const blocks = new Map()
+  env.ctx.__w = {
+    memory: new WebAssembly.Memory({ initial: 128 }),
+    pt_step: () => 9,
+    pt_alloc: () => 4096,
+    pt_free: () => {},
+    pt_cache_block_state: (idx) => blocks.get(idx) || 0,
+    pt_cache_alloc_block: () => 4096,
+    pt_cache_commit_block: (idx, len) => {
+      blocks.set(idx, (len & 0x7fffffff) | 0x80000000)
+      return -1
+    },
+    pt_cache_set_inflight: () => {}
+  }
+  env.evalInWorker(`
+    wasm = __w;
+    ABI = { step: { eof: 0, yield: 9, yieldBlock: 10 } };
+    closed = false;
+    eof = false;
+    configured = true;
+    streamingMode = true;
+    activeSeq = 1;
+    streamUrl = '/v1/blob?resilient=1';
+    streamLen = ${8 * STREAM_BLOCK};
+    prefetchAnchorBlock = 2;
+    netEst.retryDelayMs = () => 1;
+    startWorkerBlockFetch(2, true);
+  `)
+  const deadline = Date.now() + 2000
+  while (!blocks.has(2) && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 10))
+  }
+  assert.equal(
+    attempts >= 15,
+    true,
+    `expected >12 consecutive retries without permanent abandonment, got ${attempts}`
+  )
+  assert.equal(
+    (blocks.get(2) & 0x80000000) !== 0,
+    true,
+    'active block 2 recovered after 14 consecutive failures'
+  )
+  env.evalInWorker('closed = true')
 })

@@ -14,6 +14,7 @@ mod controller;
 mod decode_order;
 mod dovi_rpu;
 mod ffi;
+mod flac_fmp4;
 mod abi;
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -3301,6 +3302,8 @@ fn extract_visible_rgba(vf: &VideoFrame) -> Option<(i32, i32, u32, u32, u32, u32
 enum OutItem {
     MseInit(Vec<u8>),
     MseSegment { data: Vec<u8>, start: f64, end: f64, key_ms: u32 },
+    MseAudioInit { data: Vec<u8>, rate: u32 },
+    MseAudioSegment { data: Vec<u8>, start: f64, end: f64, rate: u32, frames: u32 },
     #[cfg_attr(not(feature = "full"), allow(dead_code))]
     VideoRgba { data: Vec<u8>, pts: f64, w: u32, h: u32 },
     VideoYuv420 { data: Vec<u8>, pts: f64, w: u32, h: u32, matrix_id: u8, full_range: bool },
@@ -3592,6 +3595,10 @@ struct WebSession {
     audio_accum_rate: u32,
     audio_first_flushed: bool,
     audio_needs_fade_in: bool,
+    audio_mse_enabled: bool,
+    audio_mse_init_rate: u32,
+    audio_mse_seq: u32,
+    audio_mse_next_sample: Option<u64>,
     video_next_pts: f64,
     video_seeded: bool,
     drop_until_keyframe: bool,
@@ -3800,6 +3807,9 @@ impl WebSession {
         self.audio_accum_pts = None;
         self.audio_accum_rate = 0;
         self.audio_first_flushed = false;
+        self.audio_mse_init_rate = 0;
+        self.audio_mse_seq = 0;
+        self.audio_mse_next_sample = None;
         self.preseek_mlp_gop.clear();
         self.video_next_pts = self.seek_target.unwrap_or(0.0);
         self.video_seeded = false;
@@ -4328,6 +4338,55 @@ impl WebSession {
             && let Some(pts) = self.audio_accum_pts.take()
         {
             let rate = self.audio_accum_rate;
+            if self.audio_mse_enabled && self.video_mode == VideoOutputMode::Mse && rate > 0 {
+                if frames < flac_fmp4::FLAC_MIN_BLOCK_SAMPLES {
+                    if !self.demux_eof {
+                        // Hold sub-16-sample fragments until more PCM arrives.
+                        self.audio_accum_pts = Some(pts);
+                        return;
+                    }
+                    self.audio_left.resize(flac_fmp4::FLAC_MIN_BLOCK_SAMPLES, 0.0);
+                    self.audio_right.resize(flac_fmp4::FLAC_MIN_BLOCK_SAMPLES, 0.0);
+                }
+                if self.audio_needs_fade_in {
+                    apply_audio_fade_in(&mut self.audio_left, &mut self.audio_right, rate);
+                    self.audio_needs_fade_in = false;
+                }
+                if self.audio_mse_init_rate != rate {
+                    let init = flac_fmp4::build_flac_fmp4_init(rate, 2, 16);
+                    self.audio_mse_init_rate = rate;
+                    self.audio_mse_seq = 0;
+                    self.audio_mse_next_sample = None;
+                    self.out_queue.push_back(OutItem::MseAudioInit { data: init, rate });
+                }
+                let pts_sample = (pts.max(0.0) * f64::from(rate)).round() as u64;
+                let jitter_tol = u64::from((rate / 20).max(1));
+                let base_sample = match self.audio_mse_next_sample {
+                    Some(expected) if expected.abs_diff(pts_sample) <= jitter_tol => expected,
+                    _ => pts_sample,
+                };
+                let next_seq = self.audio_mse_seq.saturating_add(1);
+                if let Some((data, start, end, count)) = flac_fmp4::build_flac_fmp4_segment(
+                    next_seq,
+                    base_sample,
+                    &self.audio_left,
+                    &self.audio_right,
+                    rate,
+                ) {
+                    self.audio_mse_seq = next_seq;
+                    self.audio_mse_next_sample = Some(base_sample.saturating_add(u64::from(count)));
+                    self.out_queue.push_back(OutItem::MseAudioSegment {
+                        data,
+                        start,
+                        end,
+                        rate,
+                        frames: count,
+                    });
+                }
+                self.audio_left.clear();
+                self.audio_right.clear();
+                return;
+            }
             if self.audio_needs_fade_in {
                 apply_audio_fade_in(&mut self.audio_left, &mut self.audio_right, rate);
                 self.audio_needs_fade_in = false;
@@ -4789,10 +4848,15 @@ impl WebSession {
         let Some((_, mixer)) = self.audio_mix.as_ref() else { return };
         mixer.append_frame_planar(af, format, &mut self.audio_left, &mut self.audio_right);
 
-        // Keep first chunk fast (32 ms at 48 kHz) for instant TTFF/seek audio, then coalesce
-        // steady-state chunks to 100 ms (4800 samples) to cut WebAudio AudioBufferSourceNode
-        // allocations and GainNode automations by >2x and keep chunks well above CoreAudio latency.
-        let flush_thresh = if self.audio_first_flushed { 4800 } else { 1536 };
+        // Keep first chunk fast (~32 ms at 48 kHz) for instant TTFF/seek audio; in native MSE
+        // FLAC mode coalesce steady-state segments to ~200 ms (9600 samples) for minimal fMP4
+        // append overhead, and in WebAudio fallback mode coalesce to 100 ms (4800 samples).
+        let steady_thresh = if self.audio_mse_enabled && self.video_mode == VideoOutputMode::Mse {
+            9600
+        } else {
+            4800
+        };
+        let flush_thresh = if self.audio_first_flushed { steady_thresh } else { 1536 };
         if self.audio_left.len() >= flush_thresh {
             self.audio_first_flushed = true;
             self.flush_audio_accum();

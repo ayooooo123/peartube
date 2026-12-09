@@ -131,8 +131,8 @@ test('player-worker.js defers large MKV EOF Cues for sub-500ms TTFF and upgrades
   )
   assert.match(
     page,
-    /const isLongSeek = p\.mseStartAt > 0\.5/,
-    'far seeks on long streams prime >= 0.65s ahead to prevent post-seek rebuffer flashes'
+    /const pressure = mediaBps > 0 \? \(mediaBps \/ netBps\) : 0/,
+    'far seeks derive pre-unpause runway from physical bitrate-to-throughput pressure'
   )
 })
 

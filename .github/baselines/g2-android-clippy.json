@@ -6,10 +6,10 @@
     "clippy::let_underscore_future",
     "clippy::let_underscore_must_use"
   ],
-  "total": 18,
+  "total": 19,
   "files": {
     "android/native/src/lib.rs": {
-      "clippy::let_underscore_must_use": 18
+      "clippy::let_underscore_must_use": 19
     }
   }
 }

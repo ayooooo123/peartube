@@ -286,4 +286,123 @@ test('hero scrim meets WCAG contrast over pure-white backdrop in dark and light 
       )
     }
   }
+
+  // Desktop top-right artwork must not be dimmed by the vertical 180deg scrim (0 at 0%, .02 at 12%).
+  for (const [theme, vars] of Object.entries(THEME_VARS)) {
+    const topRightRgb = compositeHeroBackground(defaultBg, 0.95, 0.05, whiteArt, vars)
+    const visibility = (topRightRgb[0] + topRightRgb[1] + topRightRgb[2]) / (3 * 255)
+    assert.ok(
+      visibility >= 0.95,
+      `${theme} desktop top-right artwork visibility is ${(visibility * 100).toFixed(1)}%, below 95%`
+    )
+  }
+})
+
+function extractCssVars(blockText) {
+  const vars = {}
+  for (const m of blockText.matchAll(/(--[\w-]+)\s*:\s*([^;]+)/g)) {
+    vars[m[1]] = m[2].trim()
+  }
+  return vars
+}
+
+function extractThemeTokenMaps(css) {
+  const rootBody = [...css.matchAll(/:root\s*\{([^}]*)\}/g)].map((m) => m[1]).join(';')
+  const lightExplicitBody = [...css.matchAll(/html\[data-theme='light'\]\s*\{([^}]*)\}/g)]
+    .map((m) => m[1])
+    .join(';')
+  const lightMediaBody = [
+    ...css.matchAll(
+      /@media\s*\(prefers-color-scheme:\s*light\)\s*\{\s*html\[data-theme='system'\],\s*html:not\(\[data-theme\]\)\s*\{([^}]*)\}/g
+    )
+  ]
+    .map((m) => m[1])
+    .join(';')
+
+  const darkVars = extractCssVars(rootBody)
+  return {
+    dark: darkVars,
+    'light-explicit': { ...darkVars, ...extractCssVars(lightExplicitBody) },
+    'light-media': { ...darkVars, ...extractCssVars(lightMediaBody) }
+  }
+}
+
+test('hero progress fill and focus ring meet WCAG 1.4.11 >= 3:1 in dark and light themes', () => {
+  const { css, defaultBg, narrowBg } = extractHeroScrimBlocks()
+  const themeVars = extractThemeTokenMaps(css)
+
+  const trackRule =
+    /\.home-hero\s+\.hero-prog,\s*\.watch-hero\s+\.hero-prog,\s*\.tonight-card\s+\.hero-prog\s*\{([^}]*)\}/.exec(
+      css
+    )
+  assert.ok(trackRule, 'expected shared hero .hero-prog track rule')
+  const trackBgMatch = /background\s*:\s*([^;]+)/.exec(trackRule[1])
+  assert.ok(trackBgMatch, 'hero .hero-prog track rule must declare background')
+
+  const fillRule =
+    /\.home-hero\s+\.hero-prog\s*>\s*i,\s*\.watch-hero\s+\.hero-prog\s*>\s*i,\s*\.tonight-card\s+\.hero-prog\s*>\s*i\s*\{([^}]*)\}/.exec(
+      css
+    )
+  assert.ok(fillRule, 'expected shared hero .hero-prog > i fill rule')
+  const fillBgMatch = /background\s*:\s*([^;]+)/.exec(fillRule[1])
+  assert.ok(fillBgMatch, 'hero .hero-prog > i rule must declare background')
+
+  const focusRule =
+    /\.home-hero\s+:focus-visible,\s*\.watch-hero\s+:focus-visible,\s*\.tonight-card\s+:focus-visible\s*\{([^}]*)\}/.exec(
+      css
+    )
+  assert.ok(focusRule, 'expected shared hero :focus-visible rule')
+  const focusColorMatch = /outline-color\s*:\s*([^;]+)/.exec(focusRule[1])
+  assert.ok(focusColorMatch, 'hero :focus-visible rule must declare outline-color')
+
+  const backdrops = [
+    ['no-art', [15, 17, 22]],
+    ['white-art', [255, 255, 255]]
+  ]
+  const progSamples = [
+    // .watch-hero .hero-prog has width: min(380px, 80%) above .hero-acts (y ≈ 0.72).
+    { label: 'desktop-1440-left', bg: defaultBg, x: 0.02, y: 0.72 },
+    { label: 'desktop-1440-right', bg: defaultBg, x: 0.3, y: 0.72 },
+    { label: 'tablet-768-right', bg: defaultBg, x: 0.57, y: 0.72 },
+    { label: 'mobile-390-left', bg: narrowBg, x: 0.06, y: 0.72 },
+    { label: 'mobile-390-right', bg: narrowBg, x: 0.78, y: 0.72 }
+  ]
+
+  for (const [theme, vars] of Object.entries(themeVars)) {
+    const scrimTheme = theme === 'dark' ? THEME_VARS.dark : THEME_VARS.light
+    const trackColor = parseColor(trackBgMatch[1], vars)
+    const fillColor = parseColor(fillBgMatch[1], vars)
+    const focusColor = parseColor(focusColorMatch[1], vars)
+
+    for (const [backdropName, backdropRgb] of backdrops) {
+      for (const s of progSamples) {
+        const scrimRgb = compositeHeroBackground(s.bg, s.x, s.y, backdropRgb, scrimTheme)
+        const trackRgb = blendOver(trackColor, scrimRgb)
+        const fillRgb = blendOver(fillColor, trackRgb)
+        const vsTrack = contrast(fillRgb, trackRgb)
+        const vsScrim = contrast(fillRgb, scrimRgb)
+        assert.ok(
+          vsTrack >= 3.0,
+          `${theme} ${backdropName} ${s.label} .hero-prog > i fill-vs-track is ${vsTrack.toFixed(2)}:1, below 3.0:1`
+        )
+        assert.ok(
+          vsScrim >= 3.0,
+          `${theme} ${backdropName} ${s.label} .hero-prog > i fill-vs-scrim is ${vsScrim.toFixed(2)}:1, below 3.0:1`
+        )
+      }
+
+      for (const [label, bg, x, y] of [
+        ['desktop-btn', defaultBg, 0.2, 0.82],
+        ['mobile-btn', narrowBg, 0.7, 0.79]
+      ]) {
+        const scrimRgb = compositeHeroBackground(bg, x, y, backdropRgb, scrimTheme)
+        const ringRgb = blendOver(focusColor, scrimRgb)
+        const ringRatio = contrast(ringRgb, scrimRgb)
+        assert.ok(
+          ringRatio >= 3.0,
+          `${theme} ${backdropName} ${label} :focus-visible outline-vs-scrim is ${ringRatio.toFixed(2)}:1, below 3.0:1`
+        )
+      }
+    }
+  }
 })

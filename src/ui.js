@@ -41,7 +41,7 @@ export const page = `<!doctype html>
     --brand:#9b7bff; --brand-hover:#b096ff; --brand-soft:rgba(155,123,255,.16); --ring:#c2adff; --on-brand:#0b0c10;
     --ok:#45d08a; --warn:#e8b45c; --bad:#ff7d7d; --focus:var(--ring);
     --divider:rgba(244,245,247,.10); --field-edge:#666c80; --art-edge:rgba(140,145,160,.18); --float-edge:rgba(255,255,255,.12); --over-video-edge:rgba(255,255,255,.20);
-    --on-media:#f7f8fb; --on-media-dim:rgba(247,248,251,.74); --on-media-line:rgba(255,255,255,.3);
+    --on-media:#f7f8fb; --on-media-dim:rgba(247,248,251,.74); --on-media-line:rgba(255,255,255,.3); --on-media-accent:#c2adff;
     --wash: color-mix(in srgb, var(--text) 5%, transparent);
     --wash-hover: color-mix(in srgb, var(--text) 10%, transparent);
     --s1:4px; --s2:8px; --s3:12px; --s4:16px; --s5:24px; --s6:32px; --s7:48px;
@@ -1129,7 +1129,7 @@ export const page = `<!doctype html>
     .similar-grid { grid-template-columns: repeat(auto-fill, minmax(120px, 1fr)); gap: 16px 12px; }
   }
   .home-hero.music::before { display: none; }
-  .home-hero::after, .watch-hero::after, .tonight-card::after { content: ''; position: absolute; z-index: -1; inset: 0; pointer-events: none; background: var(--hero-lip), linear-gradient(90deg, color-mix(in srgb, var(--bg) 82%, transparent), transparent 68%), linear-gradient(180deg, rgba(6,7,10,0) 0%, rgba(6,7,10,.02) 12%, rgba(6,7,10,.12) 28%, rgba(6,7,10,.38) 54%, rgba(6,7,10,.74) 80%, var(--hero-end) 100%); }
+  .home-hero::after, .watch-hero::after, .tonight-card::after { content: ''; position: absolute; z-index: -1; inset: 0; pointer-events: none; background: var(--hero-lip), linear-gradient(90deg, rgba(6,7,10,.92) 0%, rgba(6,7,10,.84) 36%, rgba(6,7,10,.46) 62%, transparent 86%), linear-gradient(180deg, rgba(6,7,10,0) 0%, rgba(6,7,10,.02) 12%, rgba(6,7,10,.12) 28%, rgba(6,7,10,.58) 58%, rgba(6,7,10,.86) 82%, var(--hero-end) 100%); }
   .hero-backdrop { position: absolute; z-index: -2; inset: 0; width: 100%; height: 100%; object-fit: cover; pointer-events: none; }
   .hero-logo { max-width: min(320px, 72%); max-height: 76px; width: auto; height: auto; object-fit: contain; object-position: left bottom; filter: drop-shadow(0 2px 10px rgba(0,0,0,.85)); display: block; }
   .hero-logo.dark-ink { filter: brightness(0) invert(1) drop-shadow(0 2px 14px rgba(0,0,0,.72)); }
@@ -1138,10 +1138,12 @@ export const page = `<!doctype html>
   .home-hero .hero-title.long, .watch-hero .hero-title.long { font-size: clamp(22px, 2.8vw, 36px); max-width: 24ch; }
   .tonight-card h3 { margin: 0; font-size: clamp(22px, 2.4vw, 30px); font-weight: 800; line-height: 1.02; letter-spacing: -.025em; text-transform: uppercase; max-width: 18ch; }
   .home-hero .hero-facts, .watch-hero .hero-facts, .tonight-card .hero-facts { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; color: rgb(255 255 255 / .9); font-size: 14.5px; font-weight: 600; }
+  .home-hero .meta, .watch-hero .meta, .tonight-card .meta { color: var(--on-media-dim); }
   .hero-saved-dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; background: var(--ok); flex: none; }
   .hero-saved-dot.away { background: transparent; box-shadow: inset 0 0 0 2px rgb(255 255 255 / .65); }
   .home-hero .hero-prog, .watch-hero .hero-prog, .tonight-card .hero-prog { display: block; width: min(380px, 80%); height: 4px; border-radius: 99px; background: rgb(255 255 255 / .28); overflow: hidden; }
-  .home-hero .hero-prog > i, .watch-hero .hero-prog > i, .tonight-card .hero-prog > i { display: block; height: 100%; background: var(--brand-hover); }
+  .home-hero .hero-prog > i, .watch-hero .hero-prog > i, .tonight-card .hero-prog > i { display: block; height: 100%; background: var(--on-media-accent); }
+  .home-hero :focus-visible, .watch-hero :focus-visible, .tonight-card :focus-visible { outline-color: var(--on-media-accent); }
   .home-hero .hero-acts, .watch-hero .hero-acts, .tonight-card .hero-acts { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 6px; }
   .home-hero .btn, .watch-hero .btn, .tonight-card .btn { min-height: 44px; padding: 0 20px; border-radius: 12px; background: rgb(255 255 255 / .16); border-color: var(--over-video-edge); color: #fff; backdrop-filter: blur(6px); font-weight: 650; }
   .home-hero .btn:hover:not(:disabled), .watch-hero .btn:hover:not(:disabled), .tonight-card .btn:hover:not(:disabled) { background: rgb(255 255 255 / .26); }
@@ -1286,6 +1288,7 @@ export const page = `<!doctype html>
   @media (max-width: 900px) { .home-pair, .tonight-grid, .onnow-grid { grid-template-columns: 1fr; } .az-list { columns: 1; } }
   @media (max-width: 700px) {
     .home-hero, .watch-hero { padding: 20px; min-height: 200px; border-radius: 18px; }
+    .home-hero::after, .watch-hero::after, .tonight-card::after { background: var(--hero-lip), linear-gradient(90deg, rgba(6,7,10,.82) 0%, rgba(6,7,10,.64) 60%, rgba(6,7,10,.44) 100%), linear-gradient(180deg, rgba(6,7,10,.56) 0%, rgba(6,7,10,.64) 38%, rgba(6,7,10,.78) 68%, rgba(6,7,10,.90) 86%, var(--hero-end) 100%); }
     .home-collage { grid-template-columns: repeat(2, 58px); gap: 6px; right: 12px; top: 12px; }
     .home-collage .sleeve, .home-collage img { width: 58px; height: 58px; }
     .tracks-thead { display: none; }

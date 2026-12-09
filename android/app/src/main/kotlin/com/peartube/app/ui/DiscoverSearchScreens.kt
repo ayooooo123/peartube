@@ -136,6 +136,7 @@ import com.peartube.app.YouTubeCandidate
 import com.peartube.app.canonicalSongId
 import com.peartube.app.findIn
 import com.peartube.app.fold
+import com.peartube.app.isMatchingExternalTrack
 import com.peartube.app.imdbBackdropUrl
 import com.peartube.app.imdbPosterUrl
 import com.peartube.app.resolveCinemaHeroImageCandidates
@@ -4814,10 +4815,7 @@ fun SearchScreen(
                                                         previewSongs.forEachIndexed { idx, song ->
                                                             val inLib = "${fold(song.artist)}|${fold(song.title)}" in ownedTrackSignatures
                                                             val songId = canonicalSongId(song.title, song.artist, externalVideoId = song.videoId)
-                                                            val isActive = musicState.currentTrack?.let {
-                                                                it.externalVideoId == song.videoId ||
-                                                                    (fold(it.title) == fold(song.title) && fold(it.artist) == fold(song.artist))
-                                                            } == true
+                                                            val isActive = isMatchingExternalTrack(musicState.currentTrack, song)
                                                             YtmSongListRow(
                                                                 song = song,
                                                                 indexLabel = null,
@@ -5441,10 +5439,7 @@ fun SearchScreen(
                                     itemsIndexed(musicResult.songs, key = { idx, s -> "ms-song-$idx-${s.videoId}" }) { idx, song ->
                                         val inLib = "${fold(song.artist)}|${fold(song.title)}" in ownedTrackSignatures
                                         val songId = canonicalSongId(song.title, song.artist, externalVideoId = song.videoId)
-                                        val isActive = musicState.currentTrack?.let {
-                                            it.externalVideoId == song.videoId ||
-                                                (fold(it.title) == fold(song.title) && fold(it.artist) == fold(song.artist))
-                                        } == true
+                                        val isActive = isMatchingExternalTrack(musicState.currentTrack, song)
                                         YtmSongListRow(
                                             song = song,
                                             indexLabel = null,

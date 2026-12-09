@@ -12,7 +12,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -803,6 +805,24 @@ internal fun isLoopbackStreamUrl(url: String): Boolean {
     return clean.startsWith("http://127.0.0.1:") || clean.startsWith("http://localhost:")
 }
 
+internal fun isMatchingExternalTrack(
+    current: TrackItem?,
+    song: YtmSongItem,
+    fallbackArtist: String = "",
+): Boolean {
+    if (current == null) return false
+    val songVid = song.videoId.trim()
+    val curVid = current.externalVideoId.trim()
+    if (songVid.isNotEmpty() && curVid.isNotEmpty() && curVid == songVid) {
+        return true
+    }
+    val targetTitle = fold(song.title)
+    if (targetTitle.isEmpty() || fold(current.title) != targetTitle) return false
+    val targetArtist = fold(song.artist.ifBlank { fallbackArtist })
+    val curArtist = fold(current.artist)
+    return targetArtist.isEmpty() || curArtist.isEmpty() || curArtist == targetArtist
+}
+
 internal object ExternalStreamRetryPolicy {
     const val TIMEOUT_FAIL_FAST_MS = 6_000L
     const val MAX_INITIAL_START_AUTO_SKIPS = 1
@@ -815,10 +835,13 @@ internal object ExternalStreamRetryPolicy {
         upNextCount: Int,
         resolveElapsedMs: Long,
         isInitialStart: Boolean,
+        isUserSelectedTrack: Boolean = false,
     ): Boolean {
         if (!isExternalStream || upNextCount <= 0) return false
         val isTimeout = resolveElapsedMs >= TIMEOUT_FAIL_FAST_MS
         if (isInitialStart) {
+            // Never silently jump to a different song when the user explicitly tapped a specific track.
+            if (isUserSelectedTrack) return false
             // Fail fast on startup timeouts so outages surface immediately; allow 1 retry on fast rejection.
             if (isTimeout) return false
             return autoSkipDepth < MAX_INITIAL_START_AUTO_SKIPS
@@ -978,7 +1001,13 @@ class MusicPlayerController(
         _state.value = step.state.copy(autoplayLoading = false)
         persist(step.state)
         if (step.openTrack != null) {
-            openAndPlay(step.openTrack, seekMs = 0L, isInitialStart = true)
+            val isExplicitTrackPick = sourceLabel != GLOBAL_RADIO_SOURCE_LABEL && startIndex >= 0
+            openAndPlay(
+                track = step.openTrack,
+                seekMs = 0L,
+                isInitialStart = true,
+                isUserSelectedTrack = isExplicitTrackPick,
+            )
         } else {
             schedulePrefetchUpcoming()
         }
@@ -1252,14 +1281,25 @@ class MusicPlayerController(
         if (rawUrl.isBlank()) {
             val fresh = withContext(Dispatchers.IO) {
                 runCatching {
-                    if (track.externalVideoId.isNotBlank()) {
-                        ExternalDiscoveryApi.resolveYouTubeAudioStream(track.externalVideoId)
-                    } else {
-                        ExternalDiscoveryApi.resolveFullSongStream(track.artist, track.title)
-                    }
+                    ExternalDiscoveryApi.resolveBestAudioStreamOutcome(
+                        videoId = track.externalVideoId,
+                        artist = track.artist,
+                        title = track.title,
+                    ).stream
                 }.getOrNull()
             }
             if (fresh != null) {
+                if (fresh.isHls) {
+                    val hlsFile = withContext(Dispatchers.IO) {
+                        audioCache.prefetchHlsAudio(AudioStreamCache.cacheKeyFor(track), fresh.streamUrl, fresh.userAgent)
+                    }
+                    if (hlsFile != null) {
+                        return withContext(Dispatchers.IO) {
+                            LocalStreamProxy.registerFile(hlsFile, fresh.contentType)
+                        }
+                    }
+                    return ""
+                }
                 rawUrl = fresh.streamUrl.trim()
                 userAgent = fresh.userAgent
             }
@@ -1487,8 +1527,9 @@ class MusicPlayerController(
         lastPrefetchSignature = sig
         prefetchJob?.cancel()
         prefetchJob = scope.launch(Dispatchers.IO) {
-            // Brief yield so the currently opening track claims the network first.
-            delay(350L)
+            // Wait until the active track is settled so browsing or rapid skips never fire
+            // background YouTube /player bursts.
+            delay(PREFETCH_DELAY_MS)
             for (nextTrack in upcoming) {
                 if (!nextTrack.isExternalStream) {
                     if (!isSaved(nextTrack.entry)) {
@@ -1501,22 +1542,28 @@ class MusicPlayerController(
                 val existingUrl = nextTrack.entry.streamUrl.trim()
                 var resolvedUrl = existingUrl
                 var userAgent = nextTrack.streamUserAgent
+                var isHls = false
                 if (resolvedUrl.isBlank()) {
                     val fresh = runCatching {
-                        if (nextTrack.externalVideoId.isNotBlank()) {
-                            ExternalDiscoveryApi.resolveYouTubeAudioStream(nextTrack.externalVideoId)
-                        } else {
-                            ExternalDiscoveryApi.resolveFullSongStream(nextTrack.artist, nextTrack.title)
-                        }
+                        ExternalDiscoveryApi.resolveBestAudioStreamOutcome(
+                            videoId = nextTrack.externalVideoId,
+                            artist = nextTrack.artist,
+                            title = nextTrack.title,
+                        ).stream
                     }.getOrNull() ?: continue
                     resolvedUrl = fresh.streamUrl
                     userAgent = fresh.userAgent
+                    isHls = fresh.isHls
                     val updatedTrack = nextTrack.copy(
-                        entry = nextTrack.entry.copy(streamUrl = fresh.streamUrl),
+                        entry = nextTrack.entry.copy(streamUrl = if (fresh.isHls) "" else fresh.streamUrl),
                         streamUserAgent = fresh.userAgent,
-                        externalVideoId = fresh.videoId,
-                        externalSaveUrl = fresh.watchUrl,
-                        externalSaveKind = "youtube",
+                        externalVideoId = fresh.videoId.ifBlank { nextTrack.externalVideoId },
+                        externalSaveUrl = fresh.watchUrl.ifBlank { nextTrack.externalSaveUrl.orEmpty() }.takeIf { it.isNotBlank() },
+                        externalSaveKind = if (fresh.source == AudioStreamSource.YOUTUBE.id || fresh.source == AudioStreamSource.HOME_RELAY.id) {
+                            "youtube"
+                        } else {
+                            fresh.source
+                        },
                     )
                     withContext(Dispatchers.Main.immediate) {
                         val latest = _state.value
@@ -1527,7 +1574,11 @@ class MusicPlayerController(
                     }
                 }
                 if (resolvedUrl.isNotBlank()) {
-                    audioCache.prefetch(cacheKey, resolvedUrl, userAgent)
+                    if (isHls) {
+                        audioCache.prefetchHlsAudio(cacheKey, resolvedUrl, userAgent)
+                    } else {
+                        audioCache.prefetch(cacheKey, resolvedUrl, userAgent)
+                    }
                 }
             }
         }
@@ -1538,6 +1589,7 @@ class MusicPlayerController(
         seekMs: Long,
         autoSkipDepth: Int = 0,
         isInitialStart: Boolean = false,
+        isUserSelectedTrack: Boolean = false,
     ) {
         openJob?.cancel()
         pollJob?.cancel()
@@ -1546,150 +1598,255 @@ class MusicPlayerController(
         onPlaybackActiveChanged(true)
         openJob = scope.launch {
             var activeTrack = track
-            val cachedLocalFile = if (track.isExternalStream) {
-                withContext(Dispatchers.IO) {
-                    audioCache.getCachedFile(AudioStreamCache.cacheKeyFor(track))
+            val soundfont = SoundFont.file(dataDir).takeIf { it.isFile }?.path
+            val bridge = ActiveEngineBridge.current()?.takeIf { it.isBinaryRpc }
+
+            if (!track.isExternalStream) {
+                val resolved = runCatching { resolveStreamUrl(track.entry) }.getOrDefault(track.entry)
+                val rawUrl = resolved.streamUrl.trim()
+                val useIpcSource = bridge != null &&
+                    isP2PMediaTarget(resolved.key, rawUrl, resolved.locked, resolved.sourceKind)
+                if (!useIpcSource && rawUrl.isBlank()) {
+                    _state.value = _state.value.copy(
+                        playing = false,
+                        buffering = false,
+                        error = "Track stream is not available yet.",
+                    )
+                    onPlaybackActiveChanged(false)
+                    return@launch
                 }
-            } else {
-                null
+                val playerUrl = if (useIpcSource) {
+                    ""
+                } else {
+                    withContext(Dispatchers.IO) {
+                        LocalStreamProxy.resolvePlayerUrl(rawUrl, activeTrack.streamUserAgent)
+                    }
+                }
+                val ipcBridge = if (useIpcSource) bridge else null
+                var failure: String? = null
+                val opened = withContext(Dispatchers.IO + NonCancellable) {
+                    try {
+                        if (ipcBridge != null) {
+                            NativePlayer.openWithSource(
+                                resolved.size.takeIf { it > 0L } ?: -1L,
+                                null,
+                                soundfont,
+                                "auto",
+                                "off",
+                                false,
+                                IpcByteSource(ipcBridge, resolved.key),
+                            )
+                        } else {
+                            NativePlayer.openWithOptions(playerUrl, soundfont, "auto", "off", false)
+                        }
+                    } catch (e: Exception) {
+                        if (e is CancellationException) throw e
+                        failure = "The player did not start: ${e.message ?: e}"
+                        0L
+                    }
+                }
+                val openJobActive = isActive
+                withContext(Dispatchers.Main.immediate + NonCancellable) {
+                    val stillCurrent = openJobActive && _state.value.currentTrack?.key == track.key && _state.value.playing
+                    if (!stillCurrent) {
+                        if (opened != 0L) runCatching { NativePlayer.close(opened) }
+                        return@withContext
+                    }
+                    if (opened == 0L) {
+                        _state.value = _state.value.copy(
+                            playing = false,
+                            buffering = false,
+                            error = failure ?: "The player did not start.",
+                        )
+                        onPlaybackActiveChanged(false)
+                        return@withContext
+                    }
+                    handle = opened
+                    openedKey = track.key
+                    ensurePolling(opened)
+                    schedulePrefetchUpcoming()
+                }
+                return@launch
             }
-            var ipcEntry: Entry? = null
+
+            // External stream path with multi-source load balancing & automatic playback failover.
             var resolveElapsedMs = 0L
             var resolveErrorMessage: String? = null
             var resolveNetworkBlocked = false
-            val bridge = ActiveEngineBridge.current()?.takeIf { it.isBinaryRpc }
-            val url = if (cachedLocalFile != null) {
-                withContext(Dispatchers.IO) {
-                    LocalStreamProxy.registerFile(cachedLocalFile)
+            var openedHandle = 0L
+            var openFailure: String? = null
+            val failedSources = LinkedHashSet<AudioStreamSource>()
+
+            for (attempt in 0 until MAX_SOURCE_FAILOVERS) {
+                currentCoroutineContext().ensureActive()
+                var resolvedSource: AudioStreamSource? = null
+                var playerUrl = ""
+
+                val cachedLocalFile = if (attempt == 0) {
+                    withContext(Dispatchers.IO) {
+                        audioCache.getCachedFile(AudioStreamCache.cacheKeyFor(activeTrack))
+                    }
+                } else {
+                    null
                 }
-            } else {
-                val resolved = if (track.isExternalStream) {
-                    val existingUrl = track.entry.streamUrl.trim()
+
+                if (cachedLocalFile != null) {
+                    playerUrl = withContext(Dispatchers.IO) {
+                        LocalStreamProxy.registerFile(cachedLocalFile)
+                    }
+                } else {
+                    val existingUrl = if (attempt == 0) activeTrack.entry.streamUrl.trim() else ""
                     if (existingUrl.isNotBlank()) {
-                        track.entry
-                    } else {
-                        // Lazy resolution for infinite radio tracks: resolve fresh playable audio right on open.
-                        val resolveStartMs = System.currentTimeMillis()
-                        val outcome = if (track.externalVideoId.isNotBlank()) {
-                            ExternalDiscoveryApi.resolveYouTubeAudioStreamOutcome(track.externalVideoId)
-                        } else {
-                            ExternalDiscoveryApi.resolveFullSongStreamOutcome(track.artist, track.title)
+                        resolvedSource = AudioStreamSource.fromId(activeTrack.externalSaveKind.orEmpty())
+                            ?: AudioStreamSource.YOUTUBE
+                        playerUrl = withContext(Dispatchers.IO) {
+                            LocalStreamProxy.resolvePlayerUrl(existingUrl, activeTrack.streamUserAgent)
                         }
-                        val fresh = outcome.stream
-                        resolveErrorMessage = outcome.errorMessage
-                        resolveNetworkBlocked = outcome.networkBlocked
+                    } else {
+                        val resolveStartMs = System.currentTimeMillis()
+                        val outcome = ExternalDiscoveryApi.resolveBestAudioStreamOutcome(
+                            videoId = activeTrack.externalVideoId,
+                            artist = activeTrack.artist,
+                            title = activeTrack.title,
+                            excludeSources = failedSources,
+                        )
                         resolveElapsedMs = (System.currentTimeMillis() - resolveStartMs).coerceAtLeast(0L)
-                        if (fresh != null) {
-                            val updatedEntry = track.entry.copy(streamUrl = fresh.streamUrl)
-                            activeTrack = track.copy(
-                                entry = updatedEntry,
-                                streamUserAgent = fresh.userAgent,
-                                externalVideoId = fresh.videoId,
-                                externalSaveUrl = fresh.watchUrl,
-                                externalSaveKind = "youtube",
-                            )
+                        val fresh = outcome.stream
+                        if (fresh == null) {
+                            resolveErrorMessage = outcome.errorMessage
+                            resolveNetworkBlocked = outcome.networkBlocked
+                            break
+                        }
+                        resolvedSource = AudioStreamSource.fromId(fresh.source)
+                        val sourceLabel = AudioStreamSource.fromId(fresh.source)?.label ?: "Streaming"
+                        val updatedEntry = activeTrack.entry.copy(streamUrl = if (fresh.isHls) "" else fresh.streamUrl)
+                        activeTrack = activeTrack.copy(
+                            entry = updatedEntry,
+                            streamUserAgent = fresh.userAgent,
+                            externalVideoId = fresh.videoId.ifBlank { activeTrack.externalVideoId },
+                            externalSaveUrl = fresh.watchUrl.ifBlank { activeTrack.externalSaveUrl.orEmpty() }.takeIf { it.isNotBlank() },
+                            externalSaveKind = fresh.source,
+                            externalStreamSource = sourceLabel,
+                        )
+                        withContext(Dispatchers.Main.immediate) {
                             val cur = _state.value
                             val updatedQueue = cur.queue.map { if (it.key == track.key) activeTrack else it }
                             _state.value = cur.copy(
                                 queue = updatedQueue,
                                 durationMs = fresh.durationMs.takeIf { it > 0L } ?: cur.durationMs,
                             )
-                            updatedEntry
-                        } else {
-                            track.entry
                         }
-                    }
-                } else {
-                    runCatching { resolveStreamUrl(track.entry) }.getOrDefault(track.entry)
-                }
-                val rawUrl = resolved.streamUrl.trim()
-                val useIpcSource = !activeTrack.isExternalStream &&
-                    bridge != null &&
-                    isP2PMediaTarget(resolved.key, rawUrl, resolved.locked, resolved.sourceKind)
-                if (useIpcSource) {
-                    ipcEntry = resolved
-                    ""
-                } else {
-                    if (rawUrl.isBlank()) {
-                        if (!resolveNetworkBlocked && ExternalStreamRetryPolicy.shouldAutoSkip(
-                                isExternalStream = activeTrack.isExternalStream,
-                                autoSkipDepth = autoSkipDepth,
-                                upNextCount = _state.value.upNextCount,
-                                resolveElapsedMs = resolveElapsedMs,
-                                isInitialStart = isInitialStart,
-                            )
-                        ) {
-                            val step = MusicQueue.next(_state.value, userTriggered = false)
-                            _state.value = step.state
-                            persist(step.state)
-                            if (step.openTrack != null) {
-                                openAndPlay(
-                                    track = step.openTrack,
-                                    seekMs = 0L,
-                                    autoSkipDepth = autoSkipDepth + 1,
-                                    isInitialStart = isInitialStart,
+                        if (fresh.isHls) {
+                            val hlsFile = withContext(Dispatchers.IO) {
+                                audioCache.prefetchHlsAudio(
+                                    cacheKey = AudioStreamCache.cacheKeyFor(activeTrack),
+                                    playlistUrl = fresh.streamUrl,
+                                    userAgent = fresh.userAgent,
                                 )
-                                return@launch
+                            }
+                            if (hlsFile == null) {
+                                if (resolvedSource != null) {
+                                    failedSources.add(resolvedSource)
+                                    AudioStreamBalancer.recordFailure(resolvedSource, reason = "HLS audio assembly failed")
+                                }
+                                continue
+                            }
+                            playerUrl = withContext(Dispatchers.IO) {
+                                LocalStreamProxy.registerFile(hlsFile, fresh.contentType)
+                            }
+                        } else {
+                            playerUrl = withContext(Dispatchers.IO) {
+                                LocalStreamProxy.resolvePlayerUrl(fresh.streamUrl, fresh.userAgent)
                             }
                         }
-                        _state.value = _state.value.copy(
-                            playing = false,
-                            buffering = false,
-                            error = resolveErrorMessage ?: "Track stream is not available yet.",
-                        )
-                        onPlaybackActiveChanged(false)
-                        return@launch
-                    }
-                    // Route all HTTPS audio streams through LocalStreamProxy so Android's system TLS
-                    // stack handles TLS (with optional custom User-Agent) instead of Rust TLS.
-                    withContext(Dispatchers.IO) {
-                        LocalStreamProxy.resolvePlayerUrl(rawUrl, activeTrack.streamUserAgent)
                     }
                 }
-            }
-            val soundfont = SoundFont.file(dataDir).takeIf { it.isFile }?.path
-            var failure: String? = null
-            val ipcTarget = ipcEntry
-            val opened = withContext(Dispatchers.IO + NonCancellable) {
-                try {
-                    if (ipcTarget != null && bridge != null) {
-                        NativePlayer.openWithSource(
-                            ipcTarget.size.takeIf { it > 0L } ?: -1L,
-                            null,
-                            soundfont,
-                            "auto",
-                            "off",
-                            false,
-                            IpcByteSource(bridge, ipcTarget.key),
-                        )
-                    } else {
-                        NativePlayer.openWithOptions(url, soundfont, "auto", "off", false)
+
+                if (playerUrl.isBlank()) {
+                    if (resolvedSource != null) failedSources.add(resolvedSource)
+                    continue
+                }
+
+                var attemptFailure: String? = null
+                val candidateHandle = withContext(Dispatchers.IO + NonCancellable) {
+                    try {
+                        NativePlayer.openWithOptions(playerUrl, soundfont, "auto", "off", false)
+                    } catch (e: Exception) {
+                        if (e is CancellationException) throw e
+                        attemptFailure = e.message ?: e.toString()
+                        0L
                     }
-                } catch (e: Exception) {
-                    if (e is CancellationException) throw e
-                    failure = "The player did not start: ${e.message ?: e}"
-                    0L
+                }
+                if (candidateHandle != 0L) {
+                    openedHandle = candidateHandle
+                    if (resolvedSource != null) {
+                        AudioStreamBalancer.recordSuccess(resolvedSource)
+                    }
+                    break
+                }
+
+                // Playback open failed (e.g. CDN returned 403/502 on HTTP HEAD): mark this source
+                // degraded and seamlessly fail over to the next healthy audio provider.
+                openFailure = attemptFailure
+                if (resolvedSource != null) {
+                    failedSources.add(resolvedSource)
+                    AudioStreamBalancer.recordFailure(resolvedSource, reason = attemptFailure ?: "open failed")
+                } else {
+                    break
                 }
             }
+
             val openJobActive = isActive
             withContext(Dispatchers.Main.immediate + NonCancellable) {
                 val stillCurrent = openJobActive && _state.value.currentTrack?.key == track.key && _state.value.playing
                 if (!stillCurrent) {
-                    if (opened != 0L) runCatching { NativePlayer.close(opened) }
+                    if (openedHandle != 0L) runCatching { NativePlayer.close(openedHandle) }
                     return@withContext
                 }
-                if (opened == 0L) {
+                if (openedHandle == 0L) {
+                    if (!resolveNetworkBlocked && ExternalStreamRetryPolicy.shouldAutoSkip(
+                            isExternalStream = activeTrack.isExternalStream,
+                            autoSkipDepth = autoSkipDepth,
+                            upNextCount = _state.value.upNextCount,
+                            resolveElapsedMs = resolveElapsedMs,
+                            isInitialStart = isInitialStart,
+                            isUserSelectedTrack = isUserSelectedTrack,
+                        )
+                    ) {
+                        val step = MusicQueue.next(_state.value, userTriggered = false)
+                        _state.value = step.state
+                        persist(step.state)
+                        if (step.openTrack != null) {
+                            openAndPlay(
+                                track = step.openTrack,
+                                seekMs = 0L,
+                                autoSkipDepth = autoSkipDepth + 1,
+                                isInitialStart = isInitialStart,
+                                isUserSelectedTrack = isUserSelectedTrack,
+                            )
+                            return@withContext
+                        }
+                    }
+                    val friendlyError = when {
+                        !resolveErrorMessage.isNullOrBlank() -> resolveErrorMessage
+                        openFailure != null && openFailure.contains("HTTP HEAD", ignoreCase = true) ->
+                            "Stream source rejected playback right now — try Find Lossless on Soulseek."
+                        !openFailure.isNullOrBlank() ->
+                            "Could not play this track right now — try Find Lossless on Soulseek."
+                        else ->
+                            "Track stream is not available right now — try Find Lossless on Soulseek."
+                    }
                     _state.value = _state.value.copy(
                         playing = false,
                         buffering = false,
-                        error = failure ?: "The player did not start.",
+                        error = friendlyError,
                     )
                     onPlaybackActiveChanged(false)
                     return@withContext
                 }
-                handle = opened
+                handle = openedHandle
                 openedKey = track.key
-                ensurePolling(opened)
+                ensurePolling(openedHandle)
                 schedulePrefetchUpcoming()
             }
         }
@@ -1772,6 +1929,8 @@ class MusicPlayerController(
     }
 
     companion object {
-        private const val PREFETCH_LOOKAHEAD = 3
+        private const val PREFETCH_LOOKAHEAD = 1
+        private const val PREFETCH_DELAY_MS = 4_000L
+        private const val MAX_SOURCE_FAILOVERS = 3
     }
 }

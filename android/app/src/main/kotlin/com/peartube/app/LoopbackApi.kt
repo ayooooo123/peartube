@@ -2198,12 +2198,16 @@ class LoopbackApi(private val baseUrlProvider: () -> String?) {
         source: String = "",
         quality: String = "",
         audioOnly: Boolean = false,
+        preferHomeRelay: Boolean = false,
     ): Result<DiscoverWatchResult> {
         val payload = JSONObject()
             .put("url", url.trim())
             .put("source", source.trim().lowercase(Locale.ROOT))
             .put("quality", quality.trim())
             .put("audioOnly", audioOnly)
+            .apply {
+                if (preferHomeRelay) put("preferHomeRelay", true)
+            }
         return requestJson(
             method = "POST",
             path = "/v1/discover/watch",

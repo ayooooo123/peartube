@@ -3,7 +3,13 @@ package com.peartube.app
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
@@ -94,6 +100,135 @@ class AudioStreamCache(
             null
         } finally {
             inFlight.remove(cacheKey, mine)
+        }
+    }
+
+    /**
+     * Downloads and assembles a VOD HLS audio playlist (e.g. SoundCloud `aac_160k` fMP4 or MP3
+     * HLS segments) atomically into the on-disk audio cache so [LocalStreamProxy.registerFile]
+     * can serve it with exact `Content-Length` and full byte-range seeking.
+     */
+    suspend fun prefetchHlsAudio(
+        cacheKey: String,
+        playlistUrl: String,
+        userAgent: String = "",
+    ): File? = withContext(Dispatchers.IO) {
+        if (cacheKey.isBlank() || playlistUrl.isBlank()) return@withContext null
+        if (playlistUrl.startsWith("http://", ignoreCase = true) && !ExternalImageCache.isLoopbackUrl(playlistUrl)) {
+            return@withContext null
+        }
+        getCachedFile(cacheKey)?.let { return@withContext it }
+
+        val mine = CompletableDeferred<File?>()
+        val existing = inFlight.putIfAbsent(cacheKey, mine)
+        if (existing != null) {
+            return@withContext runCatching { existing.await() }.getOrNull()
+        }
+
+        var result: File? = null
+        try {
+            result = downloadHlsToCache(cacheKey, playlistUrl, userAgent)
+            mine.complete(result)
+            result
+        } catch (ce: CancellationException) {
+            mine.complete(null)
+            throw ce
+        } catch (_: Exception) {
+            mine.complete(null)
+            null
+        } finally {
+            inFlight.remove(cacheKey, mine)
+        }
+    }
+
+    private suspend fun downloadHlsToCache(
+        cacheKey: String,
+        playlistUrl: String,
+        userAgent: String,
+    ): File? {
+        val ua = userAgent.ifBlank { ExternalDiscoveryApi.USER_AGENT }
+        val m3u8Text = fetchSmallBytes(playlistUrl, ua, maxBytes = 512 * 1024)
+            ?.toString(Charsets.UTF_8)
+            ?: return null
+        val segmentUrls = parseHlsVodAudioPlaylist(m3u8Text, playlistUrl)
+        if (segmentUrls.isEmpty() || segmentUrls.size > MAX_HLS_SEGMENTS) return null
+
+        val sem = Semaphore(HLS_CONCURRENCY)
+        val parts = coroutineScope {
+            segmentUrls.map { segUrl ->
+                async(Dispatchers.IO) {
+                    sem.withPermit {
+                        fetchSmallBytes(segUrl, ua, maxBytes = MAX_HLS_SEGMENT_BYTES)
+                    }
+                }
+            }.awaitAll()
+        }
+        if (parts.any { it == null || it.isEmpty() }) return null
+
+        cacheDir.mkdirs()
+        val tmp = tempFileFor(cacheKey)
+        val target = fileFor(cacheKey)
+        var written = 0L
+        try {
+            FileOutputStream(tmp).use { out ->
+                for (seg in parts) {
+                    val bytes = seg ?: return null
+                    written += bytes.size.toLong()
+                    if (written > maxTrackBytes) {
+                        return null
+                    }
+                    out.write(bytes)
+                }
+                out.flush()
+            }
+            if (written <= 0L) {
+                runCatching { tmp.delete() }
+                return null
+            }
+            if (target.exists()) target.delete()
+            if (!tmp.renameTo(target)) {
+                runCatching { tmp.delete() }
+                return null
+            }
+            pruneIfNeeded(keepKey = cacheKey)
+            return target
+        } catch (ce: CancellationException) {
+            runCatching { tmp.delete() }
+            throw ce
+        } catch (_: Exception) {
+            runCatching { tmp.delete() }
+            return null
+        }
+    }
+
+    private fun fetchSmallBytes(url: String, userAgent: String, maxBytes: Int): ByteArray? {
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = CONNECT_TIMEOUT_MS
+                readTimeout = READ_TIMEOUT_MS
+                instanceFollowRedirects = true
+                setRequestProperty("Accept-Encoding", "identity")
+                setRequestProperty("User-Agent", userAgent)
+            }
+            val code = conn.responseCode
+            if (code !in 200..299) return null
+            val out = ByteArrayOutputStream(16 * 1024)
+            val buf = ByteArray(16 * 1024)
+            conn.inputStream.use { inp ->
+                while (true) {
+                    val n = inp.read(buf)
+                    if (n < 0) break
+                    if (out.size() + n > maxBytes) return null
+                    out.write(buf, 0, n)
+                }
+            }
+            out.toByteArray()
+        } catch (_: Exception) {
+            null
+        } finally {
+            runCatching { conn?.disconnect() }
         }
     }
 
@@ -249,8 +384,37 @@ class AudioStreamCache(
         private const val CHUNK_BYTES: Long = 1024L * 1024L
         private const val CONNECT_TIMEOUT_MS = 8_000
         private const val READ_TIMEOUT_MS = 15_000
+        private const val HLS_CONCURRENCY = 4
+        private const val MAX_HLS_SEGMENTS = 120
+        private const val MAX_HLS_SEGMENT_BYTES = 2 * 1024 * 1024
         private const val AUDIO_EXT = ".audio"
         private const val TMP_EXT = ".tmp"
+        private val HLS_MAP_URI_RE = Regex("""URI="([^"]+)"""")
+
+        internal fun parseHlsVodAudioPlaylist(playlistText: String, baseUrl: String): List<String> {
+            val base = runCatching { URL(baseUrl) }.getOrNull() ?: return emptyList()
+            val out = ArrayList<String>(32)
+            for (rawLine in playlistText.lineSequence()) {
+                val line = rawLine.trim()
+                if (line.isEmpty()) continue
+                if (line.startsWith("#EXT-X-KEY", ignoreCase = true) &&
+                    !line.contains("METHOD=NONE", ignoreCase = true)
+                ) {
+                    // Encrypted HLS streams cannot be concatenated directly.
+                    return emptyList()
+                }
+                if (line.startsWith("#EXT-X-MAP", ignoreCase = true)) {
+                    val uri = HLS_MAP_URI_RE.find(line)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+                    if (uri.isNotEmpty()) {
+                        runCatching { URL(base, uri).toString() }.getOrNull()?.let { out.add(it) }
+                    }
+                    continue
+                }
+                if (line.startsWith("#")) continue
+                runCatching { URL(base, line).toString() }.getOrNull()?.let { out.add(it) }
+            }
+            return out
+        }
 
         fun cacheKeyFor(track: TrackItem): String {
             val vid = track.externalVideoId.trim()

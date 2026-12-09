@@ -5158,6 +5158,7 @@ fun SearchScreen(
                                         SearchCompactActionPill(
                                             label = "Soulseek",
                                             onClick = { model.openSoulseekSearch(activeQuery) },
+                                            containerColor = CardBg,
                                         )
                                         SearchCompactActionPill(
                                             label = "Sources",
@@ -5504,6 +5505,7 @@ fun SearchScreen(
                                     SearchCompactActionPill(
                                         label = "Open",
                                         onClick = { model.openSoulseekSearch(activeQuery) },
+                                        containerColor = CardBg,
                                     )
                                 }
                             }
@@ -5514,9 +5516,7 @@ fun SearchScreen(
                                         Modifier
                                             .fillMaxWidth()
                                             .padding(horizontal = 20.dp)
-                                            .clip(CardShape)
-                                            .background(CardBg)
-                                            .border(0.75.dp, GlassBorder, CardShape)
+                                            .cardSurface(CardShape)
                                             .padding(horizontal = 12.dp, vertical = 8.dp),
                                         verticalAlignment = Alignment.CenterVertically,
                                     ) {

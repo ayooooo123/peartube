@@ -212,7 +212,7 @@ test('Android TV and tvOS have zero forbidden resting line or raw-white-alpha bo
   }
 })
 
-test('lint severities: swift-no-line-border is error while kt-no-line-border stays warning', () => {
+test('lint severities: swift-no-line-border and kt-no-line-border enforce error', () => {
   const swiftRule = readFileSync(
     join(process.cwd(), 'ast-grep/rules/swift-no-line-border.yml'),
     'utf8'
@@ -224,11 +224,7 @@ test('lint severities: swift-no-line-border is error while kt-no-line-border sta
   )
 
   const ktRule = readFileSync(join(process.cwd(), 'ast-grep/rules/kt-no-line-border.yml'), 'utf8')
-  assert.match(
-    ktRule,
-    /^severity:\s*warning$/m,
-    'kt-no-line-border.yml must stay at severity: warning'
-  )
+  assert.match(ktRule, /^severity:\s*error$/m, 'kt-no-line-border.yml must enforce severity: error')
 })
 
 test('D-pad focus layout-shift bugs are fixed on Android TV without dropping focus rings', () => {

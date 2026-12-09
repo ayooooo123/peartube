@@ -42,6 +42,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.TextStyle
@@ -199,8 +200,8 @@ fun SoulseekBrowserScreen(
                 modifier = Modifier
                     .weight(1f)
                     .clip(ControlShape)
-                    .background(CardElevated)
-                    .border(0.75.dp, GlassBorder, ControlShape)
+                    .background(CardBg)
+                    .border(StrokeHairline, FieldEdge, ControlShape)
                     .padding(horizontal = 12.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -232,7 +233,7 @@ fun SoulseekBrowserScreen(
                         modifier = Modifier
                             .size(22.dp)
                             .clip(PillShape)
-                            .background(GlassBg)
+                            .background(CardElevated)
                             .clickable {
                                 inputQuery = ""
                                 model.searchSoulseek("")
@@ -246,7 +247,7 @@ fun SoulseekBrowserScreen(
             Box(
                 modifier = Modifier
                     .clip(ControlShape)
-                    .background(if (inputQuery.trim().length >= 2) Brand else CardBg)
+                    .background(if (inputQuery.trim().length >= 2) Brand else CardElevated)
                     .clickable(enabled = inputQuery.trim().length >= 2) { submitSearch() }
                     .padding(horizontal = 14.dp, vertical = 11.dp),
                 contentAlignment = Alignment.Center,
@@ -291,9 +292,7 @@ fun SoulseekBrowserScreen(
                     }
                     Row(
                         modifier = Modifier
-                            .clip(PillShape)
-                            .background(GlassBg)
-                            .border(0.75.dp, GlassBorder, PillShape)
+                            .cardSurface(PillShape)
                             .clickable { model.soulseekSortOrder.value = nextSort }
                             .padding(horizontal = 11.dp, vertical = 7.dp),
                         verticalAlignment = Alignment.CenterVertically,
@@ -311,7 +310,7 @@ fun SoulseekBrowserScreen(
             }
         }
 
-        HorizontalDivider(color = Line.copy(alpha = 0.6f))
+        HorizontalDivider(color = ListDivider)
 
         LazyColumn(
             modifier = Modifier
@@ -400,8 +399,7 @@ fun SoulseekBrowserScreen(
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(CardShape)
-                                .background(CardBg)
+                                .cardSurface(CardShape)
                                 .border(0.75.dp, Danger.copy(alpha = 0.45f), CardShape)
                                 .padding(16.dp),
                             verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -415,6 +413,7 @@ fun SoulseekBrowserScreen(
                                 if (searchState.query.length >= 2) {
                                     QuietActionButton(
                                         text = "Retry",
+                                        containerColor = CardBg,
                                         onClick = { model.searchSoulseek(searchState.query, force = true) },
                                     )
                                 }
@@ -449,9 +448,7 @@ fun SoulseekBrowserScreen(
                                 recentSearches.forEach { term ->
                                     Box(
                                         modifier = Modifier
-                                            .clip(PillShape)
-                                            .background(CardBg)
-                                            .border(0.75.dp, GlassBorder, PillShape)
+                                            .cardSurface(PillShape)
                                             .clickable {
                                                 inputQuery = term
                                                 model.searchSoulseek(term)
@@ -486,9 +483,7 @@ fun SoulseekBrowserScreen(
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(CardShape)
-                                .background(CardBg)
-                                .border(0.75.dp, GlassBorder, CardShape)
+                                .cardSurface(CardShape)
                                 .padding(16.dp),
                             verticalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
@@ -622,8 +617,10 @@ private fun SoulseekFilterChip(
     Box(
         modifier = Modifier
             .clip(PillShape)
-            .background(if (selected) CardElevated else GlassBg)
-            .border(0.75.dp, if (selected) Brand.copy(alpha = 0.7f) else GlassBorder, PillShape)
+            .background(if (selected) Brand.copy(alpha = 0.16f) else CardElevated)
+            .then(
+                if (selected) Modifier.border(StrokeHairline, Brand.copy(alpha = 0.7f), PillShape) else Modifier
+            )
             .clickable(onClick = onClick)
             .padding(horizontal = 12.dp, vertical = 7.dp),
         contentAlignment = Alignment.Center,
@@ -753,9 +750,7 @@ private fun VisitedPeerShelfRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(CardShape)
-            .background(CardBg)
-            .border(0.75.dp, GlassBorder, CardShape)
+            .cardSurface(CardShape)
             .clickable(onClick = onOpen)
             .padding(horizontal = 14.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -798,9 +793,8 @@ internal fun SoulseekBrowserAlbumCard(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(CardShape)
-            .background(CardBg)
-            .border(0.75.dp, if (isLossless) Accent.copy(alpha = 0.28f) else Line, CardShape)
+            .cardSurface(CardShape)
+            .then(if (isLossless) Modifier.border(0.75.dp, Accent.copy(alpha = 0.28f), CardShape) else Modifier)
             .padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
@@ -890,15 +884,13 @@ internal fun SoulseekBrowserAlbumCard(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(ControlShape)
-                        .background(CardElevated)
-                        .border(0.5.dp, GlassBorder, ControlShape)
+                        .cardSurface(ControlShape, level = CardBg)
                         .padding(horizontal = 10.dp, vertical = 6.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     item.files.take(30).forEachIndexed { fileIdx, rawPath ->
                         if (fileIdx > 0) {
-                            HorizontalDivider(color = Line.copy(alpha = 0.35f))
+                            HorizontalDivider(color = ListDivider)
                         }
                         Row(
                             modifier = Modifier
@@ -961,6 +953,7 @@ internal fun SoulseekBrowserAlbumCard(
             if (item.peer.isNotBlank()) {
                 QuietActionButton(
                     text = "Browse shelf",
+                    containerColor = CardBg,
                     onClick = onBrowseShelf,
                 )
             }
@@ -974,10 +967,15 @@ private fun SoulseekQualityBadge(
     lossless: Boolean,
     hiRes: Boolean,
 ) {
-    val borderColor = when {
-        hiRes -> Brand
-        lossless -> Accent
-        else -> GlassBorder
+    val badgeBg = when {
+        hiRes -> Brand.copy(alpha = 0.14f)
+        lossless -> Accent.copy(alpha = 0.14f)
+        else -> CardBg
+    }
+    val badgeBorder = when {
+        hiRes -> Brand.copy(alpha = 0.6f)
+        lossless -> Accent.copy(alpha = 0.6f)
+        else -> Color.Transparent
     }
     val textColor = when {
         hiRes -> Brand
@@ -987,8 +985,8 @@ private fun SoulseekQualityBadge(
     Box(
         modifier = Modifier
             .clip(PillShape)
-            .background(borderColor.copy(alpha = 0.14f))
-            .border(0.75.dp, borderColor.copy(alpha = 0.6f), PillShape)
+            .background(badgeBg)
+            .then(if (badgeBorder != Color.Transparent) Modifier.border(0.75.dp, badgeBorder, PillShape) else Modifier)
             .padding(horizontal = 9.dp, vertical = 4.dp),
     ) {
         Text(

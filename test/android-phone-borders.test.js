@@ -1,5 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
 import { readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 
@@ -110,7 +111,8 @@ test('Android phone UI uses ListDivider instead of Line in HorizontalDivider and
     'ExternalStreamingScreens.kt',
     'HardwarePrimitives.kt',
     'PearlOrbNavigator.kt',
-    'ProvenanceComponents.kt'
+    'ProvenanceComponents.kt',
+    'SoulseekBrowserScreen.kt'
   ]
   for (const file of nonArtworkFiles) {
     const src = readUi(file)
@@ -140,4 +142,23 @@ test('Android phone UI passes fieldColors() to every OutlinedTextField', () => {
     [],
     `Found OutlinedTextField missing colors = fieldColors():\n${missingFieldColors.join('\n')}`
   )
+})
+
+test('kt-no-line-border enforces severity: error with zero hits across android/app and android/tv', () => {
+  const ktRule = readFileSync(join(process.cwd(), 'ast-grep/rules/kt-no-line-border.yml'), 'utf8')
+  assert.match(ktRule, /^severity:\s*error$/m, 'kt-no-line-border.yml must enforce severity: error')
+
+  if (spawnSync('ast-grep', ['--version'], { stdio: 'ignore' }).status === 0) {
+    const scan = spawnSync(
+      'ast-grep',
+      ['scan', '--filter', 'kt-no-line-border', '--json', 'android/app/', 'android/tv/'],
+      { encoding: 'utf8' }
+    )
+    assert.equal(scan.status, 0, `ast-grep kt-no-line-border failed: ${scan.stderr}`)
+    assert.deepEqual(
+      JSON.parse(scan.stdout || '[]'),
+      [],
+      'ast-grep kt-no-line-border must have 0 hits in android/app/ and android/tv/'
+    )
+  }
 })

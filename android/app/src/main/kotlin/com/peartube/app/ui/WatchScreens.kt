@@ -1043,9 +1043,7 @@ private fun WatchCreatorsBrowser(
                             Box(
                                 modifier = Modifier
                                     .size(32.dp)
-                                    .clip(CircleShape)
-                                    .background(CardBg)
-                                    .border(0.75.dp, Line, CircleShape)
+                                    .cardSurface(CircleShape)
                                     .clickable(enabled = !shelvesLoading && !loading) {
                                         model.refreshWatchCreators()
                                     },
@@ -1138,12 +1136,7 @@ private fun WatchCreatorsBrowser(
                             Row(
                                 modifier = Modifier
                                     .clip(PillShape)
-                                    .background(if (active) Pearl else CardBg)
-                                    .border(
-                                        width = 0.75.dp,
-                                        color = if (active) Color.Transparent else Line,
-                                        shape = PillShape,
-                                    )
+                                    .background(if (active) Pearl else CardElevated)
                                     .clickable { model.setDiscoverSourceFilter(src) }
                                     .padding(horizontal = 13.dp, vertical = 7.dp),
                                 verticalAlignment = Alignment.CenterVertically,
@@ -1178,11 +1171,17 @@ private fun WatchCreatorsBrowser(
                                 Box(
                                     modifier = Modifier
                                         .clip(PillShape)
-                                        .background(if (active) CardElevated else CardBg.copy(alpha = 0.72f))
-                                        .border(
-                                            width = 0.75.dp,
-                                            color = if (active) BrandHover.copy(alpha = 0.65f) else Line.copy(alpha = 0.6f),
-                                            shape = PillShape,
+                                        .background(if (active) Brand.copy(alpha = 0.16f) else CardElevated)
+                                        .then(
+                                            if (active) {
+                                                Modifier.border(
+                                                    width = StrokeHairline,
+                                                    color = BrandHover.copy(alpha = 0.65f),
+                                                    shape = PillShape,
+                                                )
+                                            } else {
+                                                Modifier
+                                            }
                                         )
                                         .clickable { model.setCreatorsTopicFilter(topicKey) }
                                         .padding(horizontal = 11.dp, vertical = 5.dp),
@@ -1208,8 +1207,7 @@ private fun WatchCreatorsBrowser(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(horizontal = 16.dp)
-                            .clip(CardShape)
-                            .background(CardBg)
+                            .cardSurface(CardShape)
                             .border(0.75.dp, Warn.copy(alpha = 0.40f), CardShape)
                             .padding(horizontal = 14.dp, vertical = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
@@ -1260,9 +1258,7 @@ private fun WatchCreatorsBrowser(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(horizontal = 16.dp)
-                            .clip(CardShape)
-                            .background(CardBg)
-                            .border(0.75.dp, Line, CardShape)
+                            .cardSurface(CardShape)
                             .padding(16.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
@@ -1301,9 +1297,7 @@ private fun WatchCreatorsBrowser(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(horizontal = 16.dp)
-                            .clip(CardShape)
-                            .background(CardBg)
-                            .border(0.75.dp, Line, CardShape)
+                            .cardSurface(CardShape)
                             .padding(20.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -1329,7 +1323,7 @@ private fun WatchCreatorsBrowser(
                                 Box(
                                     modifier = Modifier
                                         .clip(PillShape)
-                                        .background(CardElevated)
+                                        .background(CardBg)
                                         .clickable {
                                             model.setDiscoverSourceFilter("")
                                             model.setCreatorsTopicFilter("")
@@ -1979,9 +1973,7 @@ private fun WatchCreatorChannelCard(
     Column(
         modifier = Modifier
             .width(152.dp)
-            .clip(CardShape)
-            .background(CardBg)
-            .border(0.75.dp, Line.copy(alpha = 0.7f), CardShape)
+            .cardSurface(CardShape)
             .clickable(onClick = onOpen)
             .padding(horizontal = 12.dp, vertical = 14.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -2032,7 +2024,7 @@ private fun WatchCreatorChannelCard(
         Box(
             modifier = Modifier
                 .clip(PillShape)
-                .background(if (candidate.followed) CardElevated else Pearl)
+                .background(if (candidate.followed) CardBg else Pearl)
                 .clickable(enabled = !followBusy && !candidate.followed && candidate.url.isNotBlank(), onClick = onFollow)
                 .padding(horizontal = 14.dp, vertical = 6.dp),
             contentAlignment = Alignment.Center,

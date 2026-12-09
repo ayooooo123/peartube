@@ -207,6 +207,7 @@ data class AcquireJob(
     val queuePlace: Int? = null,
     val tracksDone: Int? = null,
     val tracksTotal: Int? = null,
+    val idleMs: Long = 0L,
 ) {
     val isActive: Boolean get() = status.lowercase(Locale.ROOT) !in TERMINAL_JOB_STATUSES
     val isDone: Boolean get() = status.lowercase(Locale.ROOT) in DONE_JOB_STATUSES
@@ -273,6 +274,7 @@ data class AcquireJob(
                 queuePlace = optNonNegativeInt(json, "queuePlace"),
                 tracksDone = optNonNegativeInt(json, "tracksDone") ?: optNonNegativeInt(json, "fileIndex"),
                 tracksTotal = optNonNegativeInt(json, "tracksTotal") ?: optNonNegativeInt(json, "fileCount"),
+                idleMs = json.optLong("idleMs", 0L).coerceAtLeast(0L),
             )
         }
 

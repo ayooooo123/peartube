@@ -692,7 +692,7 @@ private fun SoulseekActiveDownloadsCard(
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
-                    if (job.isFailed) {
+                    if (job.isFailed || (job.isActive && (job.isRetrying || job.idleMs >= 15_000L))) {
                         Text(
                             text = "Retry",
                             color = Brand,
@@ -703,7 +703,8 @@ private fun SoulseekActiveDownloadsCard(
                                 .clickable { onRetry(job) }
                                 .padding(horizontal = 8.dp, vertical = 4.dp),
                         )
-                    } else if (job.isActive) {
+                    }
+                    if (job.isActive) {
                         Text(
                             text = "Cancel",
                             color = Dim,

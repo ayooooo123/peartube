@@ -393,7 +393,7 @@ internal fun ExternalAvatar(
         modifier = modifier
             .clip(CircleShape)
             .background(accent.copy(alpha = 0.20f))
-            .border(1.dp, GlassBorder, CircleShape),
+            .opticalFrame(CircleShape),
         contentAlignment = Alignment.Center,
     ) {
         val loaded = bitmap
@@ -629,10 +629,7 @@ fun DiscoverScreen(
                     Box(
                         modifier = Modifier
                             .clip(PillShape)
-                            .background(if (selected) Pearl else GlassBg)
-                            .then(
-                                if (selected) Modifier else Modifier.border(0.75.dp, GlassBorder, PillShape),
-                            )
+                            .background(if (selected) Pearl else CardElevated)
                             .clickable { model.setDiscoverTab(tab) }
                             .padding(horizontal = 13.dp, vertical = 7.dp),
                         contentAlignment = Alignment.Center,
@@ -821,7 +818,7 @@ fun DiscoverScreen(
                             }
                             data.songs.forEachIndexed { idx, song ->
                                 if (idx > 0) {
-                                    HorizontalDivider(color = Line.copy(alpha = 0.32f))
+                                    HorizontalDivider(thickness = 0.5.dp, color = ListDivider)
                                 }
                                 SuggestedSongRow(
                                     song = song,
@@ -1485,11 +1482,11 @@ fun DiscoverScreen(
                         modifier = Modifier.padding(horizontal = 20.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        HorizontalDivider(color = Line.copy(alpha = 0.35f))
+                        HorizontalDivider(thickness = 0.5.dp, color = ListDivider)
                         Spacer(Modifier.height(6.dp))
                         Text("Shelves you visited", color = Ink, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
                         visitedShelves.forEachIndexed { idx, shelf ->
-                            if (idx > 0) HorizontalDivider(color = Line.copy(alpha = 0.3f))
+                            if (idx > 0) HorizontalDivider(thickness = 0.5.dp, color = ListDivider)
                             Row(
                                 Modifier
                                     .fillMaxWidth()
@@ -2075,7 +2072,7 @@ private fun CinemaSpotlightCard(
             .height(196.dp)
             .clip(HeroShape)
             .background(CardElevated)
-            .border(0.75.dp, GlassBorder, HeroShape)
+            .opticalFrame(HeroShape)
             .clickable(onClick = onClick),
     ) {
         val art = bitmap
@@ -2186,7 +2183,7 @@ private fun DiscoverCinemaPosterCard(
                         .padding(6.dp)
                         .clip(PillShape)
                         .background(Bg.copy(alpha = 0.78f))
-                        .border(0.5.dp, GlassBorder, PillShape)
+                        .border(StrokeHairline, OverVideoEdge, PillShape)
                         .padding(horizontal = 6.dp, vertical = 2.dp),
                 ) {
                     Text(
@@ -2250,9 +2247,7 @@ private fun FeaturedCreatorCard(
     Column(
         modifier = Modifier
             .width(136.dp)
-            .clip(CardShape)
-            .background(CardBg)
-            .border(0.75.dp, GlassBorder, CardShape)
+            .cardSurface(CardShape)
             .then(if (onOpen != null) Modifier.clickable(onClick = onOpen) else Modifier)
             .padding(horizontal = 10.dp, vertical = 12.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -2556,11 +2551,11 @@ private fun NetworkChannelsSection(
         return
     }
     Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        HorizontalDivider(color = Line.copy(alpha = 0.35f))
+        HorizontalDivider(thickness = 0.5.dp, color = ListDivider)
         Spacer(Modifier.height(4.dp))
         Text("Channels on your network", color = Ink, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
         discovered.forEachIndexed { idx, found ->
-            if (idx > 0) HorizontalDivider(color = Line.copy(alpha = 0.3f))
+            if (idx > 0) HorizontalDivider(thickness = 0.5.dp, color = ListDivider)
             Row(
                 Modifier
                     .fillMaxWidth()
@@ -2575,9 +2570,7 @@ private fun NetworkChannelsSection(
                 }
                 Box(
                     modifier = Modifier
-                        .clip(PillShape)
-                        .background(GlassBg)
-                        .border(0.75.dp, GlassBorder, PillShape)
+                        .cardSurface(PillShape)
                         .clickable { onFollow(found) }
                         .padding(horizontal = 13.dp, vertical = 6.dp),
                     contentAlignment = Alignment.Center,
@@ -2677,10 +2670,7 @@ private fun CreatorSuggestionRow(
             Box(
                 modifier = Modifier
                     .clip(PillShape)
-                    .background(if (primary) Pearl else GlassBg)
-                    .then(
-                        if (primary) Modifier else Modifier.border(0.75.dp, GlassBorder, PillShape),
-                    )
+                    .background(if (primary) Pearl else CardBg)
                     .clickable(enabled = !busy, onClick = onFollow)
                     .padding(horizontal = 12.dp, vertical = 6.dp),
                 contentAlignment = Alignment.Center,
@@ -2705,8 +2695,11 @@ private fun MoodPill(
     Box(
         modifier = Modifier
             .clip(PillShape)
-            .background(if (selected) Brand.copy(alpha = 0.22f) else GlassBg)
-            .border(0.75.dp, if (selected) Brand.copy(alpha = 0.65f) else GlassBorder, PillShape)
+            .background(if (selected) Brand.copy(alpha = 0.22f) else CardElevated)
+            .then(
+                if (selected) Modifier.border(0.75.dp, Brand.copy(alpha = 0.65f), PillShape)
+                else Modifier,
+            )
             .clickable(onClick = onClick)
             .padding(horizontal = 13.dp, vertical = 7.dp),
         contentAlignment = Alignment.Center,
@@ -2942,8 +2935,11 @@ private fun DiscoverCreatorChip(
         Row(
             modifier = Modifier
                 .clip(PillShape)
-                .background(if (selected) Brand.copy(alpha = 0.24f) else CardBg)
-                .border(1.dp, if (selected) Brand else Line, PillShape)
+                .background(if (selected) Brand.copy(alpha = 0.24f) else CardElevated)
+                .then(
+                    if (selected) Modifier.border(StrokeHairline, Brand, PillShape)
+                    else Modifier,
+                )
                 .combinedClickable(
                     onClick = onSelect,
                     onLongClick = {
@@ -3060,7 +3056,7 @@ private fun ManageFollowingSheet(
                     Text("Done", color = BrandHover, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
                 }
             }
-            HorizontalDivider(color = Line.copy(alpha = 0.45f))
+            HorizontalDivider(thickness = 0.5.dp, color = ListDivider)
             LazyColumn(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -3071,9 +3067,7 @@ private fun ManageFollowingSheet(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(CardShape)
-                            .background(CardElevated)
-                            .border(0.75.dp, GlassBorder, CardShape)
+                            .cardSurface(CardShape)
                             .clickable { onOpenCreator(creator) }
                             .padding(horizontal = 12.dp, vertical = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
@@ -3150,9 +3144,7 @@ private fun DiscoverBrowseCreatorCard(
     ).take(2).joinToString(" · ")
     Row(
         modifier = Modifier
-            .clip(CardShape)
-            .background(CardBg)
-            .border(1.dp, Line, CardShape)
+            .cardSurface(CardShape)
             .padding(horizontal = 10.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -3310,7 +3302,7 @@ private fun ExternalVideoCard(
                 .aspectRatio(16f / 9f)
                 .clip(CardShape)
                 .background(CardElevated)
-                .border(0.5.dp, GlassBorder, CardShape)
+                .opticalFrame(CardShape)
                 .then(if (onWatch != null) Modifier.clickable(onClick = onWatch) else Modifier),
             contentAlignment = Alignment.Center,
         ) {
@@ -3470,9 +3462,7 @@ private fun ExternalVideoCard(
                     isAdding -> {
                         Row(
                             modifier = Modifier
-                                .clip(PillShape)
-                                .background(GlassBg)
-                                .border(0.75.dp, GlassBorder, PillShape)
+                                .cardSurface(PillShape)
                                 .padding(horizontal = 12.dp, vertical = 7.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -3485,10 +3475,7 @@ private fun ExternalVideoCard(
                         Row(
                             modifier = Modifier
                                 .clip(PillShape)
-                                .background(if (onWatch != null) GlassBg else Pearl)
-                                .then(
-                                    if (onWatch != null) Modifier.border(0.75.dp, GlassBorder, PillShape) else Modifier,
-                                )
+                                .background(if (onWatch != null) CardElevated else Pearl)
                                 .clickable(onClick = onAdd)
                                 .padding(horizontal = 13.dp, vertical = 7.dp),
                             verticalAlignment = Alignment.CenterVertically,
@@ -3508,9 +3495,7 @@ private fun ExternalVideoCard(
                 if (!isAdding) {
                     Row(
                         modifier = Modifier
-                            .clip(PillShape)
-                            .background(GlassBg)
-                            .border(0.75.dp, GlassBorder, PillShape)
+                            .cardSurface(PillShape)
                             .clickable(onClick = onAddAudio)
                             .padding(horizontal = 12.dp, vertical = 7.dp),
                         verticalAlignment = Alignment.CenterVertically,
@@ -3695,9 +3680,7 @@ private fun DiscoverItemCard(
                     isAdding -> {
                         Row(
                             modifier = Modifier
-                                .clip(PillShape)
-                                .background(GlassBg)
-                                .border(0.75.dp, GlassBorder, PillShape)
+                                .cardSurface(PillShape)
                                 .padding(horizontal = 12.dp, vertical = 7.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -3710,10 +3693,7 @@ private fun DiscoverItemCard(
                         Row(
                             modifier = Modifier
                                 .clip(PillShape)
-                                .background(if (canWatch) GlassBg else Pearl)
-                                .then(
-                                    if (canWatch) Modifier.border(0.75.dp, GlassBorder, PillShape) else Modifier,
-                                )
+                                .background(if (canWatch) CardElevated else Pearl)
                                 .clickable(onClick = onAdd)
                                 .padding(horizontal = 13.dp, vertical = 7.dp),
                             verticalAlignment = Alignment.CenterVertically,
@@ -3733,9 +3713,7 @@ private fun DiscoverItemCard(
                 if (!item.audioOnly && !isAdding) {
                     Row(
                         modifier = Modifier
-                            .clip(PillShape)
-                            .background(GlassBg)
-                            .border(0.75.dp, GlassBorder, PillShape)
+                            .cardSurface(PillShape)
                             .clickable(onClick = onAddAudio)
                             .padding(horizontal = 12.dp, vertical = 7.dp),
                         verticalAlignment = Alignment.CenterVertically,
@@ -4128,7 +4106,7 @@ fun SearchScreen(
     }
 
     Column(Modifier.fillMaxSize().padding(top = topPadding)) {
-        // Sleek LUMEN PillShape obsidian search bar (48dp, CardElevated, GlassBorder)
+        // Sleek LUMEN PillShape obsidian search bar (48dp, CardBg, FieldEdge 3:1 WCAG 1.4.11)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -4136,6 +4114,7 @@ fun SearchScreen(
                 .height(48.dp)
                 .clip(PillShape)
                 .background(CardBg)
+                .border(StrokeHairline, FieldEdge, PillShape)
                 .padding(start = 16.dp, end = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -4224,12 +4203,10 @@ fun SearchScreen(
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(CardShape)
-                            .background(CardElevated)
-                            .border(
-                                width = 0.75.dp,
-                                color = if (directVideo != null) linkAccent.copy(alpha = 0.50f) else GlassBorder,
-                                shape = CardShape,
+                            .cardSurface(CardShape)
+                            .then(
+                                if (directVideo != null) Modifier.border(0.75.dp, linkAccent.copy(alpha = 0.50f), CardShape)
+                                else Modifier,
                             )
                             .then(
                                 if (directVideo != null) {
@@ -4567,9 +4544,7 @@ fun SearchScreen(
                                         modifier = Modifier
                                             .fillMaxWidth()
                                             .padding(horizontal = 20.dp)
-                                            .clip(CardShape)
-                                            .background(CardElevated)
-                                            .border(0.75.dp, GlassBorder, CardShape)
+                                            .cardSurface(CardShape)
                                             .padding(horizontal = 14.dp, vertical = 10.dp),
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -4888,9 +4863,7 @@ fun SearchScreen(
                                                         modifier = Modifier
                                                             .fillMaxWidth()
                                                             .padding(horizontal = 20.dp)
-                                                            .clip(CardShape)
-                                                            .background(CardElevated)
-                                                            .border(0.75.dp, GlassBorder, CardShape)
+                                                            .cardSurface(CardShape)
                                                             .padding(vertical = 4.dp),
                                                     ) {
                                                         if (creatorSuggestBusy && creatorSuggestions.isEmpty()) {
@@ -4918,7 +4891,7 @@ fun SearchScreen(
                                                         } else {
                                                             creatorSuggestions.take(3).forEachIndexed { idx, suggestion ->
                                                                 if (idx > 0) {
-                                                                    HorizontalDivider(color = Line.copy(alpha = 0.45f))
+                                                                    HorizontalDivider(thickness = 0.5.dp, color = ListDivider)
                                                                 }
                                                                 val matchedFollowed = findFollowedCreator(
                                                                     creators = creators,
@@ -5158,9 +5131,7 @@ fun SearchScreen(
                                         modifier = Modifier
                                             .fillMaxWidth()
                                             .padding(horizontal = 20.dp)
-                                            .clip(CardShape)
-                                            .background(CardElevated)
-                                            .border(0.75.dp, GlassBorder, CardShape)
+                                            .cardSurface(CardShape)
                                             .clickable { openScope(SearchScope.Relays) }
                                             .padding(horizontal = 14.dp, vertical = 12.dp),
                                         verticalAlignment = Alignment.CenterVertically,
@@ -5187,14 +5158,17 @@ fun SearchScreen(
                                         SearchCompactActionPill(
                                             label = "Soulseek",
                                             onClick = { model.openSoulseekSearch(activeQuery) },
+                                            containerColor = CardBg,
                                         )
                                         SearchCompactActionPill(
                                             label = "Sources",
                                             onClick = { openScope(SearchScope.Sources) },
+                                            containerColor = CardBg,
                                         )
                                         SearchCompactActionPill(
                                             label = "Relays",
                                             onClick = { openScope(SearchScope.Relays) },
+                                            containerColor = CardBg,
                                         )
                                     }
                                 }
@@ -5531,6 +5505,7 @@ fun SearchScreen(
                                     SearchCompactActionPill(
                                         label = "Open",
                                         onClick = { model.openSoulseekSearch(activeQuery) },
+                                        containerColor = CardBg,
                                     )
                                 }
                             }
@@ -5541,9 +5516,7 @@ fun SearchScreen(
                                         Modifier
                                             .fillMaxWidth()
                                             .padding(horizontal = 20.dp)
-                                            .clip(CardShape)
-                                            .background(CardBg)
-                                            .border(0.75.dp, GlassBorder, CardShape)
+                                            .cardSurface(CardShape)
                                             .padding(horizontal = 12.dp, vertical = 8.dp),
                                         verticalAlignment = Alignment.CenterVertically,
                                     ) {
@@ -5848,14 +5821,12 @@ fun SearchScreen(
                                             modifier = Modifier
                                                 .fillMaxWidth()
                                                 .padding(horizontal = 20.dp)
-                                                .clip(CardShape)
-                                                .background(CardElevated)
-                                                .border(0.75.dp, GlassBorder, CardShape)
+                                                .cardSurface(CardShape)
                                                 .padding(vertical = 4.dp),
                                         ) {
                                             creatorSuggestions.take(8).forEachIndexed { idx, suggestion ->
                                                 if (idx > 0) {
-                                                    HorizontalDivider(color = Line.copy(alpha = 0.45f))
+                                                    HorizontalDivider(thickness = 0.5.dp, color = ListDivider)
                                                 }
                                                 val matchedFollowed = findFollowedCreator(
                                                     creators = creators,
@@ -5934,9 +5905,7 @@ fun SearchScreen(
                                         Modifier
                                             .fillMaxWidth()
                                             .padding(horizontal = 20.dp)
-                                            .clip(CardShape)
-                                            .background(CardBg)
-                                            .border(0.75.dp, GlassBorder, CardShape)
+                                            .cardSurface(CardShape)
                                             .padding(horizontal = 12.dp, vertical = 8.dp),
                                         verticalAlignment = Alignment.CenterVertically,
                                     ) {
@@ -6358,9 +6327,7 @@ private fun SearchCatalogTitleRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(CardShape)
-            .background(CardElevated)
-            .border(0.75.dp, GlassBorder, CardShape)
+            .cardSurface(CardShape)
             .clickable(onClick = onOpen)
             .padding(10.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -6411,8 +6378,7 @@ private fun SearchCatalogTitleRow(
         Box(
             modifier = Modifier
                 .clip(PillShape)
-                .background(GlassBg)
-                .border(0.75.dp, GlassBorder, PillShape)
+                .background(CardBg)
                 .clickable(onClick = onSources)
                 .padding(horizontal = 10.dp, vertical = 6.dp),
             contentAlignment = Alignment.Center,
@@ -6549,10 +6515,7 @@ private fun SearchScopePill(
     Row(
         modifier = Modifier
             .clip(PillShape)
-            .background(if (selected) Pearl else GlassBg)
-            .then(
-                if (selected) Modifier else Modifier.border(0.75.dp, GlassBorder, PillShape),
-            )
+            .background(if (selected) Pearl else CardElevated)
             .clickable(onClick = onClick)
             .padding(horizontal = 13.dp, vertical = 7.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -6579,12 +6542,11 @@ private fun SearchScopePill(
 private fun SearchCompactActionPill(
     label: String,
     onClick: () -> Unit,
+    containerColor: Color = CardElevated,
 ) {
     Box(
         modifier = Modifier
-            .clip(PillShape)
-            .background(GlassBg)
-            .border(0.75.dp, GlassBorder, PillShape)
+            .cardSurface(PillShape, containerColor)
             .clickable(onClick = onClick)
             .padding(horizontal = 12.dp, vertical = 6.dp),
         contentAlignment = Alignment.Center,
@@ -6676,7 +6638,8 @@ private fun SearchTrackRow(
         }
         if (showDivider) {
             HorizontalDivider(
-                color = Line.copy(alpha = 0.4f),
+                thickness = 0.5.dp,
+                color = ListDivider,
                 modifier = Modifier.padding(horizontal = 20.dp),
             )
         }
@@ -6694,9 +6657,7 @@ private fun SearchClipRow(
     Row(
         modifier
             .fillMaxWidth()
-            .clip(CardShape)
-            .background(CardBg)
-            .border(0.75.dp, GlassBorder, CardShape)
+            .cardSurface(CardShape)
             .combinedClickable(onClick = onOpen, onLongClick = onLongClick)
             .padding(horizontal = 14.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -6724,9 +6685,7 @@ private fun RelayHitCard(
     Row(
         Modifier
             .fillMaxWidth()
-            .clip(CardShape)
-            .background(CardBg)
-            .border(0.75.dp, GlassBorder, CardShape)
+            .cardSurface(CardShape)
             .padding(start = 14.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -6759,9 +6718,11 @@ private fun SearchSourcePill(
 ) {
     Box(
         modifier = Modifier
-            .clip(PillShape)
-            .background(if (selected) CardElevated else GlassBg)
-            .border(0.75.dp, if (selected) Brand.copy(alpha = 0.65f) else GlassBorder, PillShape)
+            .cardSurface(PillShape)
+            .then(
+                if (selected) Modifier.border(0.75.dp, Brand.copy(alpha = 0.65f), PillShape)
+                else Modifier,
+            )
             .clickable(onClick = onClick)
             .padding(horizontal = 13.dp, vertical = 7.dp),
         contentAlignment = Alignment.Center,
@@ -6815,7 +6776,7 @@ fun ShelfDetailScreen(
             }
             CinemaIcon(ReplayIcon, "Refresh shelf", Dim) { model.loadShelf(peer) }
         }
-        HorizontalDivider(color = Line)
+        HorizontalDivider(thickness = 0.5.dp, color = ListDivider)
 
         OutlinedTextField(
             value = filter,
@@ -6884,9 +6845,7 @@ private fun SoulseekResultCard(
     Column(
         Modifier
             .fillMaxWidth()
-            .clip(CardShape)
-            .background(CardBg)
-            .border(1.dp, Line, CardShape)
+            .cardSurface(CardShape)
             .padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
@@ -6918,7 +6877,7 @@ private fun SoulseekResultCard(
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             PrimaryLightButton(text = "Save album", onClick = onSave)
             if (item.peer.isNotBlank()) {
-                QuietActionButton(text = "Browse shelf", onClick = onBrowseShelf)
+                QuietActionButton(text = "Browse shelf", onClick = onBrowseShelf, containerColor = CardBg)
             }
         }
     }
@@ -6932,9 +6891,7 @@ private fun ShelfFolderCard(
     Column(
         Modifier
             .fillMaxWidth()
-            .clip(CardShape)
-            .background(CardBg)
-            .border(1.dp, Line, CardShape)
+            .cardSurface(CardShape)
             .padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
@@ -6978,8 +6935,11 @@ private fun YouTubeResultCard(
         Modifier
             .fillMaxWidth()
             .clip(CardShape)
-            .background(if (isThis) Brand.copy(alpha = 0.12f) else CardBg)
-            .border(1.dp, if (isThis) Brand.copy(alpha = 0.45f) else Line, CardShape)
+            .background(if (isThis) Brand.copy(alpha = 0.12f) else CardElevated)
+            .then(
+                if (isThis) Modifier.border(StrokeHairline, Brand.copy(alpha = 0.45f), CardShape)
+                else Modifier,
+            )
             .combinedClickable(
                 onClick = onStream,
                 onLongClick = {
@@ -7034,8 +6994,8 @@ private fun YouTubeResultCard(
                 }
             }
             PrimaryLightButton(text = "Watch", icon = WatchIcon, onClick = onWatch)
-            QuietActionButton(text = "Save", onClick = onSave)
-            QuietActionButton(text = "Edit", onClick = onEdit)
+            QuietActionButton(text = "Save", onClick = onSave, containerColor = CardBg)
+            QuietActionButton(text = "Edit", onClick = onEdit, containerColor = CardBg)
         }
     }
 }
@@ -7048,9 +7008,7 @@ private fun SoundCloudResultCard(
     Column(
         Modifier
             .fillMaxWidth()
-            .clip(CardShape)
-            .background(CardBg)
-            .border(1.dp, Line, CardShape)
+            .cardSurface(CardShape)
             .padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
@@ -7082,9 +7040,7 @@ private fun RumbleResultCard(
     Column(
         Modifier
             .fillMaxWidth()
-            .clip(CardShape)
-            .background(CardBg)
-            .border(1.dp, Line, CardShape)
+            .cardSurface(CardShape)
             .clickable(onClick = onWatch)
             .padding(12.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -7159,8 +7115,8 @@ private fun RumbleResultCard(
         }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             PrimaryLightButton(text = "Watch", icon = PlayIcon, onClick = onWatch)
-            QuietActionButton(text = "Save", onClick = onSaveVideo)
-            QuietActionButton(text = "Audio", onClick = onSaveAudio)
+            QuietActionButton(text = "Save", onClick = onSaveVideo, containerColor = CardBg)
+            QuietActionButton(text = "Audio", onClick = onSaveAudio, containerColor = CardBg)
         }
     }
 }
@@ -7179,9 +7135,7 @@ private fun SearchExternalVideoCard(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(CardShape)
-            .background(CardBg)
-            .border(1.dp, Line, CardShape)
+            .cardSurface(CardShape)
             .clickable(onClick = onWatch)
             .padding(10.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -7295,8 +7249,7 @@ private fun SearchExternalVideoCard(
                         Row(
                             modifier = Modifier
                                 .clip(PillShape)
-                                .background(GlassBg)
-                                .border(0.75.dp, GlassBorder, PillShape)
+                                .background(CardBg)
                                 .clickable(onClick = onSave)
                                 .padding(horizontal = 10.dp, vertical = 5.dp),
                             verticalAlignment = Alignment.CenterVertically,
@@ -7317,8 +7270,11 @@ private fun SourceBadge(text: String, highlight: Boolean) {
     Box(
         Modifier
             .clip(PillShape)
-            .background(if (highlight) Accent.copy(alpha = 0.16f) else CardElevated)
-            .border(1.dp, if (highlight) Accent.copy(alpha = 0.45f) else Line, PillShape)
+            .background(if (highlight) Accent.copy(alpha = 0.16f) else CardBg)
+            .then(
+                if (highlight) Modifier.border(StrokeHairline, Accent.copy(alpha = 0.45f), PillShape)
+                else Modifier,
+            )
             .padding(horizontal = 9.dp, vertical = 3.dp),
     ) {
         Text(

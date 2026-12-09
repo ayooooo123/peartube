@@ -611,9 +611,7 @@ internal fun ShowDetailScreen(
                         val seasonLabel = if (selectedSeason == 0) "Specials" else "Season $selectedSeason"
                         Row(
                             modifier = Modifier
-                                .clip(PillShape)
-                                .background(CardBg)
-                                .opticalFrame(PillShape)
+                                .cardSurface(PillShape)
                                 .then(
                                     if (seasons.size > 1) Modifier.tactilePress { showSeasonSheet = true }
                                     else Modifier,
@@ -666,7 +664,7 @@ internal fun ShowDetailScreen(
                             )
                         }
                         }
-                        HorizontalDivider(thickness = 0.5.dp, color = Line.copy(alpha = 0.45f))
+                        HorizontalDivider(thickness = 0.5.dp, color = ListDivider)
                     }
                 }
 
@@ -693,7 +691,7 @@ internal fun ShowDetailScreen(
                     }
                     Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp)) {
                         if (idx > 0) {
-                            HorizontalDivider(thickness = 0.5.dp, color = Line.copy(alpha = 0.35f))
+                            HorizontalDivider(thickness = 0.5.dp, color = ListDivider)
                         }
                         ScreeningRoomEpisodeCard(
                             ep = ep,
@@ -896,9 +894,7 @@ private fun UpNextSpotlightCard(
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .clip(shape)
-            .background(CardBg)
-            .opticalFrame(shape)
+            .cardSurface(shape)
             .tactilePress(onClick = onPlay)
             .padding(12.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -909,7 +905,8 @@ private fun UpNextSpotlightCard(
                 .width(108.dp)
                 .height(62.dp)
                 .clip(RoundedCornerShape(9.dp))
-                .background(CardElevated),
+                .background(CardBg)
+                .opticalFrame(RoundedCornerShape(9.dp)),
             contentAlignment = Alignment.Center,
         ) {
             val art = thumbBitmap ?: fallbackBackdrop
@@ -955,7 +952,7 @@ private fun UpNextSpotlightCard(
         Box(
             modifier = Modifier
                 .clip(PillShape)
-                .background(CardElevated)
+                .background(CardBg)
                 .tactilePress(onClick = onSources)
                 .padding(horizontal = 10.dp, vertical = 6.dp),
         ) {

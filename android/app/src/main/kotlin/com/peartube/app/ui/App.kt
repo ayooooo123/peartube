@@ -662,9 +662,8 @@ fun App(model: AppModel, player: PlayerHost) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(CardElevated)
-                            .border(0.5.dp, GlassBorder.copy(alpha = 0.28f), RoundedCornerShape(14.dp))
+                            .cardSurface(RoundedCornerShape(14.dp))
+                            .border(StrokeHairline, FloatEdge, RoundedCornerShape(14.dp))
                             .semantics { liveRegion = LiveRegionMode.Polite }
                             .clickable { model.dismissNotice() }
                             .padding(start = 16.dp, end = 8.dp, top = 10.dp, bottom = 10.dp),
@@ -759,8 +758,8 @@ fun App(model: AppModel, player: PlayerHost) {
                         .clip(PillShape)
                         .background(if (isErr) OverlayPanelBg else FloatingDockBg)
                         .border(
-                            width = 1.dp,
-                            color = if (isErr) Danger.copy(alpha = 0.6f) else FloatingDockBorder,
+                            width = StrokeHairline,
+                            color = if (isErr) Danger.copy(alpha = 0.6f) else OverVideoEdge,
                             shape = PillShape,
                         )
                         .padding(start = 16.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
@@ -1278,9 +1277,8 @@ private fun AutoAcquireToastBar(model: AppModel) {
                 .fillMaxWidth()
                 .padding(horizontal = 16.dp, vertical = 6.dp)
                 .shadow(14.dp, CardShape)
-                .clip(CardShape)
-                .background(FloatingDockBg)
-                .border(1.dp, FloatingDockBorder, CardShape)
+                .cardSurface(CardShape)
+                .border(StrokeHairline, FloatEdge, CardShape)
                 .padding(horizontal = 14.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
@@ -1340,8 +1338,7 @@ private fun AutoAcquireToastBar(model: AppModel) {
                 Box(
                     modifier = Modifier
                         .clip(PillShape)
-                        .background(GlassBg)
-                        .border(0.75.dp, GlassBorder, PillShape)
+                        .background(CardBg)
                         .clickable { model.flipAutoAcquireFormat() }
                         .padding(horizontal = 11.dp, vertical = 5.dp),
                     contentAlignment = Alignment.Center,
@@ -1357,8 +1354,7 @@ private fun AutoAcquireToastBar(model: AppModel) {
                 Box(
                     modifier = Modifier
                         .clip(PillShape)
-                        .background(GlassBg)
-                        .border(0.75.dp, GlassBorder, PillShape)
+                        .background(CardBg)
                         .clickable { model.editAutoAcquire() }
                         .padding(horizontal = 11.dp, vertical = 5.dp),
                     contentAlignment = Alignment.Center,

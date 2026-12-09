@@ -230,7 +230,15 @@ fun HardwareSwitch(
             .height(24.dp)
             .clip(PillShape)
             .background(trackColor)
-            .border(0.75.dp, if (checked && enabled) activeTrackColor else Line, PillShape)
+            .border(
+                0.75.dp,
+                when {
+                    checked && enabled -> activeTrackColor
+                    enabled -> FieldEdge
+                    else -> FieldEdge.copy(alpha = 0.45f)
+                },
+                PillShape,
+            )
             .semantics {
                 stateDescription = if (checked) "On" else "Off"
             }
@@ -366,7 +374,6 @@ fun GlidingSegmentedRail(
             .height(height)
             .clip(RoundedCornerShape(13.dp))
             .background(CardBg)
-            .border(0.5.dp, Line.copy(alpha = if (subtle) 0.7f else 0.35f), RoundedCornerShape(13.dp))
             .padding(3.dp),
     ) {
         val segW = maxWidth / labels.size
@@ -381,11 +388,7 @@ fun GlidingSegmentedRail(
                 .width(segW)
                 .fillMaxHeight()
                 .clip(RoundedCornerShape(10.dp))
-                .background(if (subtle) CardElevated else Pearl)
-                .then(
-                    if (subtle) Modifier.border(0.75.dp, Pearl.copy(alpha = 0.16f), RoundedCornerShape(10.dp))
-                    else Modifier,
-                ),
+                .background(if (subtle) CardElevated else Pearl),
         )
         Row(modifier = Modifier.fillMaxSize(), verticalAlignment = Alignment.CenterVertically) {
             labels.forEachIndexed { idx, label ->
@@ -447,9 +450,7 @@ fun DynamicInstrumentTray(
                 .navigationBarsPadding()
                 .imePadding()
                 .padding(bottom = 12.dp)
-                .clip(HeroShape)
-                .background(CardBg)
-                .opticalFrame(HeroShape)
+                .cardSurface(HeroShape)
                 .animateContentSize(spring(dampingRatio = 0.82f, stiffness = 480f))
                 .verticalScroll(rememberScrollState())
                 .padding(20.dp),
@@ -484,14 +485,14 @@ fun DynamicInstrumentTray(
                     modifier = Modifier
                         .size(32.dp)
                         .clip(CircleShape)
-                        .background(CardElevated)
+                        .background(CardBg)
                         .tactilePress(onClick = onDismiss),
                     contentAlignment = Alignment.Center,
                 ) {
                     Icon(CloseIcon, "Close", tint = Ink, modifier = Modifier.size(16.dp))
                 }
             }
-            HorizontalDivider(thickness = 0.5.dp, color = Line)
+            HorizontalDivider(thickness = 0.5.dp, color = ListDivider)
             content()
         }
     }
@@ -576,9 +577,7 @@ fun ActiveRackModule(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(CardShape)
-            .background(CardBg)
-            .opticalFrame(CardShape)
+            .cardSurface(CardShape)
             .drawBehind {
                 drawRect(
                     color = railColor,
@@ -633,7 +632,7 @@ fun ActiveRackModule(
             modifier = Modifier
                 .size(34.dp)
                 .clip(CircleShape)
-                .background(CardElevated)
+                .background(CardBg)
                 .tactilePress(enabled = !testing, onClick = onTest),
             contentAlignment = Alignment.Center,
         ) {

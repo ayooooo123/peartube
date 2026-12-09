@@ -178,9 +178,7 @@ fun TvsDialog(model: AppModel) {
                         Box(
                             modifier = Modifier
                                 .size(36.dp)
-                                .clip(CircleShape)
-                                .background(CardElevated)
-                                .border(0.75.dp, GlassBorder, CircleShape)
+                                .cardSurface(CircleShape)
                                 .clickable { requestClose() },
                             contentAlignment = Alignment.Center,
                         ) {
@@ -195,9 +193,7 @@ fun TvsDialog(model: AppModel) {
                         Row(
                             Modifier
                                 .fillMaxWidth()
-                                .clip(CardShape)
-                                .background(CardElevated)
-                                .border(0.75.dp, GlassBorder, CardShape)
+                                .cardSurface(CardShape)
                                 .clickable { model.playPendingOnThisPhone() }
                                 .padding(horizontal = 14.dp, vertical = 12.dp),
                             verticalAlignment = Alignment.CenterVertically,
@@ -270,7 +266,7 @@ fun TvsDialog(model: AppModel) {
                                         label = "Leave playing",
                                         tint = Dim,
                                         background = CardBg,
-                                        border = GlassBorder,
+                                        border = null,
                                         modifier = Modifier.weight(1f),
                                         onClick = { model.detachCasting() },
                                     )
@@ -380,9 +376,7 @@ fun TvsDialog(model: AppModel) {
                             trailing = {
                                 Box(
                                     modifier = Modifier
-                                        .clip(PillShape)
-                                        .background(CardElevated)
-                                        .border(0.75.dp, GlassBorder, PillShape)
+                                        .cardSurface(PillShape)
                                         .clickable(enabled = !ccScanning) { model.discoverChromecasts(force = true) }
                                         .padding(horizontal = 12.dp, vertical = 5.dp),
                                 ) {
@@ -443,9 +437,7 @@ fun TvsDialog(model: AppModel) {
                                 fontSize = 13.sp,
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .clip(CardShape)
-                                    .background(CardBg)
-                                    .border(0.75.dp, GlassBorder, CardShape)
+                                    .cardSurface(CardShape)
                                     .padding(horizontal = 14.dp, vertical = 14.dp),
                             )
                         }
@@ -467,12 +459,10 @@ fun TvsDialog(model: AppModel) {
                         Row(
                             Modifier
                                 .fillMaxWidth()
-                                .clip(CardShape)
-                                .background(if (isPlayingHere) CardElevated else CardBg)
-                                .border(
-                                    width = 0.75.dp,
-                                    color = if (isPlayingHere) Accent.copy(alpha = 0.55f) else GlassBorder,
-                                    shape = CardShape,
+                                .cardSurface(CardShape)
+                                .then(
+                                    if (isPlayingHere) Modifier.border(0.75.dp, Accent.copy(alpha = 0.55f), CardShape)
+                                    else Modifier,
                                 )
                                 .clickable(enabled = !ccBusy) { model.castToChromecast(dev) }
                                 .padding(horizontal = 14.dp, vertical = 12.dp),
@@ -483,7 +473,7 @@ fun TvsDialog(model: AppModel) {
                                 modifier = Modifier
                                     .size(40.dp)
                                     .clip(RoundedCornerShape(11.dp))
-                                    .background(if (isPlayingHere) Accent.copy(alpha = 0.16f) else CardElevated),
+                                    .background(if (isPlayingHere) Accent.copy(alpha = 0.16f) else CardBg),
                                 contentAlignment = Alignment.Center,
                             ) {
                                 Icon(
@@ -539,9 +529,7 @@ fun TvsDialog(model: AppModel) {
                             fontSize = 13.sp,
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(CardShape)
-                                .background(CardBg)
-                                .border(0.75.dp, GlassBorder, CardShape)
+                                .cardSurface(CardShape)
                                 .padding(horizontal = 14.dp, vertical = 14.dp),
                         )
                     }
@@ -560,12 +548,10 @@ fun TvsDialog(model: AppModel) {
                             Row(
                                 Modifier
                                     .fillMaxWidth()
-                                    .clip(CardShape)
-                                    .background(if (isConnected || hasPlaying) CardElevated else CardBg)
-                                    .border(
-                                        width = 0.75.dp,
-                                        color = if (isConnected || hasPlaying) Accent.copy(alpha = 0.55f) else GlassBorder,
-                                        shape = CardShape,
+                                    .cardSurface(CardShape)
+                                    .then(
+                                        if (isConnected || hasPlaying) Modifier.border(0.75.dp, Accent.copy(alpha = 0.55f), CardShape)
+                                        else Modifier,
                                     )
                                     .clickable(enabled = !ccBusy) {
                                         if (pending != null) {
@@ -582,7 +568,7 @@ fun TvsDialog(model: AppModel) {
                                     modifier = Modifier
                                         .size(40.dp)
                                         .clip(RoundedCornerShape(11.dp))
-                                        .background(if (isConnected || hasPlaying) Accent.copy(alpha = 0.16f) else CardElevated),
+                                        .background(if (isConnected || hasPlaying) Accent.copy(alpha = 0.16f) else CardBg),
                                     contentAlignment = Alignment.Center,
                                 ) {
                                     Icon(
@@ -612,11 +598,10 @@ fun TvsDialog(model: AppModel) {
                                 Box(
                                     modifier = Modifier
                                         .clip(PillShape)
-                                        .background(if (isConnected) Accent.copy(alpha = 0.16f) else CardElevated)
-                                        .border(
-                                            0.75.dp,
-                                            if (isConnected) Accent.copy(alpha = 0.45f) else GlassBorder,
-                                            PillShape,
+                                        .background(if (isConnected) Accent.copy(alpha = 0.16f) else CardBg)
+                                        .then(
+                                            if (isConnected) Modifier.border(0.75.dp, Accent.copy(alpha = 0.45f), PillShape)
+                                            else Modifier,
                                         )
                                         .clickable { model.connectToLanTv(tv) }
                                         .padding(horizontal = 11.dp, vertical = 6.dp),
@@ -659,12 +644,10 @@ fun TvsDialog(model: AppModel) {
                         Row(
                             Modifier
                                 .fillMaxWidth()
-                                .clip(CardShape)
-                                .background(if (isPlayingHere || isRemoteConnected) CardElevated else CardBg)
-                                .border(
-                                    width = 0.75.dp,
-                                    color = if (isPlayingHere || isRemoteConnected) Accent.copy(alpha = 0.55f) else GlassBorder,
-                                    shape = CardShape,
+                                .cardSurface(CardShape)
+                                .then(
+                                    if (isPlayingHere || isRemoteConnected) Modifier.border(0.75.dp, Accent.copy(alpha = 0.55f), CardShape)
+                                    else Modifier,
                                 )
                                 .clickable(enabled = canSelect) { model.selectCastReceiver(receiver) }
                                 .padding(horizontal = 14.dp, vertical = 12.dp),
@@ -675,7 +658,7 @@ fun TvsDialog(model: AppModel) {
                                 modifier = Modifier
                                     .size(40.dp)
                                     .clip(RoundedCornerShape(11.dp))
-                                    .background(if (isPlayingHere || isRemoteConnected) Accent.copy(alpha = 0.16f) else CardElevated),
+                                    .background(if (isPlayingHere || isRemoteConnected) Accent.copy(alpha = 0.16f) else CardBg),
                                 contentAlignment = Alignment.Center,
                             ) {
                                 Icon(
@@ -706,11 +689,10 @@ fun TvsDialog(model: AppModel) {
                                 Box(
                                     modifier = Modifier
                                         .clip(PillShape)
-                                        .background(if (isRemoteConnected) Accent.copy(alpha = 0.16f) else CardElevated)
-                                        .border(
-                                            0.75.dp,
-                                            if (isRemoteConnected) Accent.copy(alpha = 0.45f) else GlassBorder,
-                                            PillShape,
+                                        .background(if (isRemoteConnected) Accent.copy(alpha = 0.16f) else CardBg)
+                                        .then(
+                                            if (isRemoteConnected) Modifier.border(0.75.dp, Accent.copy(alpha = 0.45f), PillShape)
+                                            else Modifier,
                                         )
                                         .clickable { model.connectToLanTv(lanMatch) }
                                         .padding(horizontal = 11.dp, vertical = 6.dp),
@@ -729,8 +711,7 @@ fun TvsDialog(model: AppModel) {
                                 Box(
                                     modifier = Modifier
                                         .clip(PillShape)
-                                        .background(CardElevated)
-                                        .border(0.75.dp, GlassBorder, PillShape)
+                                        .background(CardBg)
                                         .clickable { forgetTarget = receiver }
                                         .padding(horizontal = 11.dp, vertical = 6.dp),
                                 ) {
@@ -757,9 +738,7 @@ fun TvsDialog(model: AppModel) {
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(CardShape)
-                                .background(CardBg)
-                                .border(0.75.dp, GlassBorder, CardShape)
+                                .cardSurface(CardShape)
                                 .padding(14.dp),
                             verticalArrangement = Arrangement.spacedBy(12.dp),
                         ) {
@@ -801,6 +780,7 @@ fun TvsDialog(model: AppModel) {
                             QuietActionButton(
                                 text = "Scan TV QR code",
                                 icon = QrCodeScannerIcon,
+                                containerColor = CardBg,
                                 onClick = { scanner = true },
                                 modifier = Modifier.fillMaxWidth(),
                             )
@@ -1025,7 +1005,6 @@ private fun CastRemoteConsoleCard(
                     .height(44.dp)
                     .clip(PillShape)
                     .background(CardBg)
-                    .border(0.75.dp, GlassBorder, PillShape)
                     .clickable {
                         haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         onSkipBack()
@@ -1072,7 +1051,6 @@ private fun CastRemoteConsoleCard(
                     .height(44.dp)
                     .clip(PillShape)
                     .background(CardBg)
-                    .border(0.75.dp, GlassBorder, PillShape)
                     .clickable {
                         haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         onSkipForward()
@@ -1201,7 +1179,7 @@ private fun CastSecondaryPill(
     label: String,
     tint: Color,
     background: Color,
-    border: Color,
+    border: Color? = null,
     modifier: Modifier = Modifier,
     onClick: () -> Unit,
 ) {
@@ -1210,7 +1188,10 @@ private fun CastSecondaryPill(
             .heightIn(min = 38.dp)
             .clip(PillShape)
             .background(background)
-            .border(0.75.dp, border, PillShape)
+            .then(
+                if (border != null) Modifier.border(0.75.dp, border, PillShape)
+                else Modifier,
+            )
             .clickable(onClick = onClick)
             .padding(horizontal = 12.dp, vertical = 4.dp),
         contentAlignment = Alignment.Center,
@@ -1304,7 +1285,6 @@ private fun TvRemoteConsoleCard(
                 modifier = Modifier
                     .clip(PillShape)
                     .background(CardBg)
-                    .border(0.75.dp, GlassBorder, PillShape)
                     .clickable(onClick = onDisconnect)
                     .padding(horizontal = 10.dp, vertical = 5.dp),
             ) {
@@ -1330,7 +1310,6 @@ private fun TvRemoteConsoleCard(
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(12.dp))
                     .background(CardBg)
-                    .border(0.75.dp, GlassBorder, RoundedCornerShape(12.dp))
                     .padding(12.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
@@ -1556,7 +1535,7 @@ private fun TvRemoteConsoleCard(
                             label = "Leave playing",
                             tint = Dim,
                             background = CardElevated,
-                            border = GlassBorder,
+                            border = null,
                             modifier = Modifier.weight(1f),
                             onClick = onLeavePlaying,
                         )
@@ -1576,8 +1555,7 @@ private fun TvRemoteConsoleCard(
                 modifier = Modifier
                     .size(184.dp)
                     .clip(CircleShape)
-                    .background(CardBg)
-                    .border(1.dp, GlassBorder, CircleShape),
+                    .background(CardBg),
                 contentAlignment = Alignment.Center,
             ) {
                 TvRemoteDpadButton(
@@ -1674,10 +1652,9 @@ private fun TvRemoteConsoleCard(
                     modifier = Modifier
                         .clip(PillShape)
                         .background(if (active) Accent.copy(alpha = 0.18f) else CardBg)
-                        .border(
-                            0.75.dp,
-                            if (active) Accent.copy(alpha = 0.55f) else GlassBorder,
-                            PillShape,
+                        .then(
+                            if (active) Modifier.border(0.75.dp, Accent.copy(alpha = 0.55f), PillShape)
+                            else Modifier,
                         )
                         .clickable {
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
@@ -1719,12 +1696,12 @@ private fun TvRemoteConsoleCard(
                 ),
                 modifier = Modifier.weight(1f),
                 shape = RoundedCornerShape(12.dp),
+                colors = fieldColors(),
             )
             Box(
                 modifier = Modifier
                     .clip(RoundedCornerShape(12.dp))
                     .background(if (tvSearchQuery.isNotBlank()) Pearl else CardBg)
-                    .border(0.75.dp, GlassBorder, RoundedCornerShape(12.dp))
                     .clickable(enabled = tvSearchQuery.isNotBlank()) {
                         val q = tvSearchQuery.trim()
                         if (q.isNotEmpty()) {
@@ -1780,9 +1757,7 @@ private fun TvRemoteRoundButton(
     Box(
         modifier = Modifier
             .size(sizeDp.dp)
-            .clip(CircleShape)
-            .background(CardElevated)
-            .border(0.75.dp, GlassBorder, CircleShape)
+            .cardSurface(CircleShape)
             .clickable(onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
@@ -1802,9 +1777,7 @@ private fun TvRemoteTextPillButton(
 ) {
     Box(
         modifier = Modifier
-            .clip(PillShape)
-            .background(CardElevated)
-            .border(0.75.dp, GlassBorder, PillShape)
+            .cardSurface(PillShape)
             .clickable(onClick = onClick)
             .padding(horizontal = 12.dp, vertical = 9.dp),
         contentAlignment = Alignment.Center,
@@ -1831,7 +1804,10 @@ private fun TvRemoteChipButton(
         modifier = Modifier
             .clip(PillShape)
             .background(if (active) Accent.copy(alpha = 0.14f) else CardElevated)
-            .border(0.75.dp, if (active) Accent.copy(alpha = 0.45f) else GlassBorder, PillShape)
+            .then(
+                if (active) Modifier.border(0.75.dp, Accent.copy(alpha = 0.45f), PillShape)
+                else Modifier,
+            )
             .clickable(onClick = onClick)
             .padding(horizontal = 10.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -1860,7 +1836,10 @@ private fun TvRemoteActionButton(
         modifier = Modifier
             .clip(RoundedCornerShape(12.dp))
             .background(if (active) Accent.copy(alpha = 0.16f) else CardBg)
-            .border(0.75.dp, if (active) Accent.copy(alpha = 0.45f) else GlassBorder, RoundedCornerShape(12.dp))
+            .then(
+                if (active) Modifier.border(0.75.dp, Accent.copy(alpha = 0.45f), RoundedCornerShape(12.dp))
+                else Modifier,
+            )
             .clickable(onClick = onClick)
             .padding(horizontal = 12.dp, vertical = 8.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -1921,7 +1900,7 @@ fun CastRemoteBar(model: AppModel) {
                     trackColor = Line,
                 )
             } else {
-                HorizontalDivider(thickness = 0.5.dp, color = Line)
+                HorizontalDivider(thickness = 0.5.dp, color = ListDivider)
             }
             Row(
                 Modifier
@@ -1997,7 +1976,7 @@ fun CastRemoteBar(model: AppModel) {
                     trackColor = Line,
                 )
             } else {
-                HorizontalDivider(thickness = 0.5.dp, color = Line)
+                HorizontalDivider(thickness = 0.5.dp, color = ListDivider)
             }
             Row(
                 Modifier
@@ -2105,7 +2084,7 @@ fun CastRemoteBar(model: AppModel) {
             }
             .clickable { model.openCastSheet() },
     ) {
-        HorizontalDivider(thickness = 0.5.dp, color = Line)
+        HorizontalDivider(thickness = 0.5.dp, color = ListDivider)
         Row(
             Modifier
                 .fillMaxWidth()

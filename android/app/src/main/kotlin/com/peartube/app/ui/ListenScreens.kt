@@ -788,8 +788,8 @@ fun ListenScreen(
                                 .weight(1f)
                                 .height(40.dp)
                                 .clip(PillShape)
-                                .background(CardElevated)
-                                .border(0.75.dp, GlassBorder, PillShape)
+                                .background(CardBg)
+                                .border(StrokeHairline, FieldEdge, PillShape)
                                 .padding(start = 14.dp, end = 6.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -830,9 +830,7 @@ fun ListenScreen(
                             Row(
                                 modifier = Modifier
                                     .height(40.dp)
-                                    .clip(PillShape)
-                                    .background(GlassBg)
-                                    .border(0.75.dp, GlassBorder, PillShape)
+                                    .cardSurface(PillShape)
                                     .clickable { sortMenu = true }
                                     .padding(horizontal = 12.dp),
                                 verticalAlignment = Alignment.CenterVertically,
@@ -919,7 +917,7 @@ fun ListenScreen(
                                         )
                                     },
                                 )
-                                HorizontalDivider(color = Line.copy(alpha = 0.45f))
+                                HorizontalDivider(thickness = 0.5.dp, color = ListDivider)
                             }
                         }
                     }
@@ -1256,9 +1254,7 @@ fun AlbumDetailScreen(
                                 Box(
                                     modifier = Modifier
                                         .size(48.dp)
-                                        .clip(CircleShape)
-                                        .background(GlassBg)
-                                        .border(0.75.dp, GlassBorder, CircleShape)
+                                        .cardSurface(CircleShape)
                                         .semantics { contentDescription = "More options" }
                                         .clickable { moreMenu = true },
                                     contentAlignment = Alignment.Center,
@@ -1302,7 +1298,7 @@ fun AlbumDetailScreen(
                         )
                     }
                 }
-                HorizontalDivider(color = Line.copy(alpha = 0.35f), modifier = Modifier.padding(horizontal = 20.dp))
+                HorizontalDivider(thickness = 0.5.dp, color = ListDivider, modifier = Modifier.padding(horizontal = 20.dp))
             }
 
             itemsIndexed(album.items, key = { idx, item -> "${item.entry.key}-$idx" }) { idx, item ->
@@ -1429,7 +1425,7 @@ fun AlbumDetailScreen(
                         }
                     }
                 }
-                HorizontalDivider(color = Line.copy(alpha = 0.30f), modifier = Modifier.padding(horizontal = 20.dp))
+                HorizontalDivider(thickness = 0.5.dp, color = ListDivider, modifier = Modifier.padding(horizontal = 20.dp))
             }
 
             if (moreByArtist.isNotEmpty()) {
@@ -1625,9 +1621,7 @@ fun ArtistDetailScreen(
                                 Box(
                                     modifier = Modifier
                                         .size(46.dp)
-                                        .clip(CircleShape)
-                                        .background(GlassBg)
-                                        .border(0.75.dp, GlassBorder, CircleShape)
+                                        .cardSurface(CircleShape)
                                         .semantics { contentDescription = "More options" }
                                         .clickable { moreMenu = true },
                                     contentAlignment = Alignment.Center,
@@ -1720,7 +1714,7 @@ fun ArtistDetailScreen(
                         )
                     },
                 )
-                HorizontalDivider(color = Line.copy(alpha = 0.30f), modifier = Modifier.padding(horizontal = 20.dp))
+                HorizontalDivider(thickness = 0.5.dp, color = ListDivider, modifier = Modifier.padding(horizontal = 20.dp))
             }
 
             if (!showAllTracks && artist.tracks.size > 8) {
@@ -1754,7 +1748,7 @@ private fun FloatingDetailBackButton(
             .size(38.dp)
             .clip(CircleShape)
             .background(Bg.copy(alpha = 0.56f))
-            .border(0.75.dp, GlassBorder, CircleShape)
+            .border(StrokeHairline, OverVideoEdge, CircleShape)
             .semantics { contentDescription = "Back" }
             .clickable(onClick = onBack),
         contentAlignment = Alignment.Center,

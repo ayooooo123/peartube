@@ -223,7 +223,7 @@ fun UnderTheHoodSheet(
                         Icon(CloseIcon, "Close PearTube Node", tint = Ink, modifier = Modifier.size(16.dp))
                     }
                 }
-                HorizontalDivider(thickness = 0.5.dp, color = Line)
+                HorizontalDivider(thickness = 0.5.dp, color = ListDivider)
             }
 
             // 2. ASYMMETRIC TELEMETRY FACEPLATE (tap anywhere to open 3D Network & Swarm Globe)
@@ -231,9 +231,7 @@ fun UnderTheHoodSheet(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(panelShape)
-                    .background(CardBg)
-                    .opticalFrame(panelShape)
+                    .cardSurface(panelShape)
                     .tactilePress(onClick = onOpenNetwork),
             ) {
                 // Top Split 54% / 46%: Hero Peer Numeral + 3-Channel Route LEDs | Real 18-Bar Oscilloscope
@@ -279,7 +277,7 @@ fun UnderTheHoodSheet(
                         }
                     }
 
-                    Box(Modifier.width(0.5.dp).height(70.dp).background(Line))
+                    Box(Modifier.width(0.5.dp).height(70.dp).background(ListDivider))
 
                     Column(
                         modifier = Modifier.weight(0.95f),
@@ -316,7 +314,7 @@ fun UnderTheHoodSheet(
                     }
                 }
 
-                HorizontalDivider(thickness = 0.5.dp, color = Line)
+                HorizontalDivider(thickness = 0.5.dp, color = ListDivider)
 
                 // Bottom Meter Rail: 16-Segment Cache Fuel Gauge | Ratio or Active Transfers + 3D Globe cue
                 Row(
@@ -355,11 +353,12 @@ fun UnderTheHoodSheet(
                             segments = 16,
                             activeColor = BrandHover,
                             warnColor = Warn,
+                            trackColor = CardBg,
                             barHeight = 5.dp,
                         )
                     }
 
-                    Box(Modifier.width(0.5.dp).height(26.dp).background(Line))
+                    Box(Modifier.width(0.5.dp).height(26.dp).background(ListDivider))
 
                     Column(
                         modifier = Modifier.weight(0.75f),
@@ -407,9 +406,7 @@ fun UnderTheHoodSheet(
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(panelShape)
-                            .background(CardElevated)
-                            .opticalFrame(panelShape),
+                            .cardSurface(panelShape),
                     ) {
                         Row(
                             modifier = Modifier
@@ -472,7 +469,7 @@ fun UnderTheHoodSheet(
                         }
 
                         if (channel.isNotBlank() || passUri.isNotBlank()) {
-                            HorizontalDivider(thickness = 0.5.dp, color = Line)
+                            HorizontalDivider(thickness = 0.5.dp, color = ListDivider)
                             Row(
                                 modifier = Modifier.fillMaxWidth().height(44.dp),
                                 verticalAlignment = Alignment.CenterVertically,
@@ -491,7 +488,7 @@ fun UnderTheHoodSheet(
                                     }
                                 }
                                 if (channel.isNotBlank() && passUri.isNotBlank()) {
-                                    Box(Modifier.width(0.5.dp).height(24.dp).background(Line))
+                                    Box(Modifier.width(0.5.dp).height(24.dp).background(ListDivider))
                                 }
                                 if (passUri.isNotBlank()) {
                                     Row(
@@ -517,9 +514,7 @@ fun UnderTheHoodSheet(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(panelShape)
-                            .background(CardElevated)
-                            .opticalFrame(panelShape)
+                            .cardSurface(panelShape)
                             .padding(14.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(14.dp),
@@ -714,11 +709,10 @@ private fun NodeKeycapTile(
     val shape = RoundedCornerShape(16.dp)
     Column(
         modifier = modifier
-            .clip(shape)
-            .background(CardBg)
+            .cardSurface(shape)
             .then(
                 if (ringColor != null) Modifier.border(0.75.dp, ringColor, shape)
-                else Modifier.opticalFrame(shape),
+                else Modifier,
             )
             .tactilePress(onClick = onClick)
             .padding(horizontal = 6.dp, vertical = 12.dp),
@@ -931,13 +925,12 @@ fun AddToLibrarySheet(
                             val (kindBg, kindFg) = when (detected) {
                                 DetectedMediaKind.Music -> Accent.copy(alpha = 0.16f) to Accent
                                 DetectedMediaKind.Podcast -> Warn.copy(alpha = 0.16f) to Warn
-                                DetectedMediaKind.Video -> GlassBg to Ink
+                                DetectedMediaKind.Video -> CardBg to Ink
                             }
                             Box(
                                 Modifier
                                     .clip(PillShape)
                                     .background(kindBg)
-                                    .border(0.75.dp, GlassBorder, PillShape)
                                     .padding(horizontal = 9.dp, vertical = 3.dp),
                             ) {
                                 Text(detected.label, color = kindFg, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
@@ -1060,7 +1053,7 @@ fun AddToLibrarySheet(
                 }
 
                 if (jobs.isNotEmpty()) {
-                    HorizontalDivider(color = Line)
+                    HorizontalDivider(thickness = 0.5.dp, color = ListDivider)
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text("Adding", color = Ink, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
                         val active = jobs.count { it.isActive }
@@ -1081,7 +1074,7 @@ fun AddToLibrarySheet(
                     }
                 }
 
-                HorizontalDivider(color = Line)
+                HorizontalDivider(thickness = 0.5.dp, color = ListDivider)
                 Row(
                     Modifier
                         .fillMaxWidth()
@@ -1137,9 +1130,7 @@ private fun AcquireJobCard(
     Column(
         Modifier
             .fillMaxWidth()
-            .clip(CardShape)
-            .background(CardElevated)
-            .border(1.dp, Line, CardShape)
+            .cardSurface(CardShape)
             .padding(horizontal = 14.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {

@@ -923,7 +923,7 @@ fun VideoSessionHost(
                     modifier = Modifier
                         .clip(PillShape)
                         .background(FloatingDockBg)
-                        .border(1.dp, FloatingDockBorder, PillShape)
+                        .border(StrokeHairline, OverVideoEdge, PillShape)
                         .padding(horizontal = 16.dp, vertical = 10.dp),
                 ) {
                     Text("« 10s", color = Ink, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
@@ -941,7 +941,7 @@ fun VideoSessionHost(
                     modifier = Modifier
                         .clip(PillShape)
                         .background(FloatingDockBg)
-                        .border(1.dp, FloatingDockBorder, PillShape)
+                        .border(StrokeHairline, OverVideoEdge, PillShape)
                         .padding(horizontal = 16.dp, vertical = 10.dp),
                 ) {
                     Text("10s »", color = Ink, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
@@ -996,7 +996,7 @@ fun VideoSessionHost(
                                         .padding(horizontal = 4.dp)
                                         .clip(PillShape)
                                         .background(FloatingDockBg)
-                                        .border(0.75.dp, FloatingDockBorder, PillShape)
+                                        .border(StrokeHairline, OverVideoEdge, PillShape)
                                         .clickable { show(); open() }
                                         .padding(horizontal = 10.dp, vertical = 6.dp),
                                 ) {
@@ -1028,8 +1028,8 @@ fun VideoSessionHost(
                                     .clip(PillShape)
                                     .background(if (externalSession.saved) Accent.copy(alpha = 0.24f) else FloatingDockBg)
                                     .border(
-                                        width = 0.75.dp,
-                                        color = if (externalSession.saved) Accent.copy(alpha = 0.65f) else FloatingDockBorder,
+                                        width = StrokeHairline,
+                                        color = if (externalSession.saved) Accent.copy(alpha = 0.65f) else OverVideoEdge,
                                         shape = PillShape,
                                     )
                                     .clickable(enabled = !externalSaveBusy && !externalSession.saved) {
@@ -1121,7 +1121,7 @@ fun VideoSessionHost(
                                     modifier = Modifier
                                         .clip(PillShape)
                                         .background(FloatingDockBg)
-                                        .border(0.75.dp, FloatingDockBorder, PillShape)
+                                        .border(StrokeHairline, OverVideoEdge, PillShape)
                                         .clickable { infoOpen = true }
                                         .padding(horizontal = 10.dp, vertical = 6.dp),
                                 )
@@ -1131,7 +1131,7 @@ fun VideoSessionHost(
                                     modifier = Modifier
                                         .clip(PillShape)
                                         .background(FloatingDockBg)
-                                        .border(0.75.dp, FloatingDockBorder, PillShape)
+                                        .border(StrokeHairline, OverVideoEdge, PillShape)
                                         .semantics { contentDescription = "Next" }
                                         .clickable(enabled = !externalPlayBusy) { advanceToNext() }
                                         .padding(horizontal = 11.dp, vertical = 6.dp),
@@ -1153,8 +1153,8 @@ fun VideoSessionHost(
                                         .clip(PillShape)
                                         .background(if (videoQueue.shuffleMode) Brand.copy(alpha = 0.24f) else FloatingDockBg)
                                         .border(
-                                            width = 0.75.dp,
-                                            color = if (videoQueue.shuffleMode) Brand.copy(alpha = 0.65f) else FloatingDockBorder,
+                                            width = StrokeHairline,
+                                            color = if (videoQueue.shuffleMode) Brand.copy(alpha = 0.65f) else OverVideoEdge,
                                             shape = PillShape,
                                         )
                                         .semantics { contentDescription = "Up Next" }
@@ -1270,7 +1270,7 @@ fun VideoSessionHost(
                         modifier = Modifier
                             .clip(PillShape)
                             .background(OverlayPanelBg)
-                            .border(1.dp, FloatingDockBorder, PillShape)
+                            .border(StrokeHairline, OverVideoEdge, PillShape)
                             .padding(horizontal = 14.dp, vertical = 6.dp),
                     ) {
                         Text(
@@ -1299,7 +1299,7 @@ fun VideoSessionHost(
                     .align(Alignment.Center)
                     .clip(PillShape)
                     .background(OverlayPanelBg)
-                    .border(1.dp, FloatingDockBorder, PillShape)
+                    .border(StrokeHairline, OverVideoEdge, PillShape)
                     .padding(horizontal = 16.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -1364,7 +1364,7 @@ fun VideoSessionHost(
                     .align(Alignment.Center)
                     .clip(PillShape)
                     .background(OverlayPanelBg)
-                    .border(1.dp, FloatingDockBorder, PillShape)
+                    .border(StrokeHairline, OverVideoEdge, PillShape)
                     .padding(horizontal = 16.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -1384,9 +1384,8 @@ fun VideoSessionHost(
                     .align(Alignment.Center)
                     .widthIn(max = 380.dp)
                     .padding(24.dp)
-                    .clip(RoundedCornerShape(16.dp))
-                    .background(CardBg)
-                    .border(1.dp, Line, RoundedCornerShape(16.dp))
+                    .cardSurface(RoundedCornerShape(16.dp))
+                    .border(StrokeHairline, Danger.copy(alpha = 0.45f), RoundedCornerShape(16.dp))
                     .padding(18.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
@@ -1593,7 +1592,7 @@ private fun UpNextBanner(
             .shadow(20.dp, PanelShape)
             .clip(PanelShape)
             .background(OverlayPanelBg)
-            .border(1.dp, FloatingDockBorder, PanelShape)
+            .border(StrokeHairline, OverVideoEdge, PanelShape)
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
@@ -1768,7 +1767,7 @@ private fun VideoQueueSheet(
                 }
             }
 
-            HorizontalDivider(color = Line.copy(alpha = 0.55f))
+            HorizontalDivider(thickness = 0.5.dp, color = ListDivider)
 
             Text(
                 text = "UPCOMING",
@@ -1801,9 +1800,7 @@ private fun VideoQueueSheet(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(ControlShape)
-                                .background(CardElevated)
-                                .border(0.5.dp, GlassBorder, ControlShape)
+                                .cardSurface(ControlShape)
                                 .clickable { onJump(actualIdx) }
                                 .padding(start = 12.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
                             verticalAlignment = Alignment.CenterVertically,
@@ -1939,7 +1936,7 @@ private fun FloatingVideoMiniPlayer(
                 .size(miniW, miniH)
                 .shadow(24.dp, shape)
                 .clip(shape)
-                .border(1.dp, GlassBorder, shape)
+                .border(StrokeHairline, FloatEdge, shape)
                 .onGloballyPositioned { coords ->
                     val rootPos = coords.positionInRoot()
                     onCutoutChanged(
@@ -2153,7 +2150,7 @@ private fun MiniGlassIconButton(
             .size(32.dp)
             .clip(CircleShape)
             .background(MiniButtonBg)
-            .border(1.dp, GlassBorder, CircleShape)
+            .border(StrokeHairline, OverVideoEdge, CircleShape)
             .clickable(onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
@@ -2172,7 +2169,7 @@ private fun MiniSeekGlassButton(
             .size(34.dp)
             .clip(CircleShape)
             .background(MiniButtonBg)
-            .border(1.dp, GlassBorder, CircleShape)
+            .border(StrokeHairline, OverVideoEdge, CircleShape)
             .clickable(onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
@@ -2350,7 +2347,7 @@ private fun PlayerInfoPanel(
             .heightIn(max = if (landscape) 440.dp else 540.dp)
             .clip(RoundedCornerShape(22.dp))
             .background(OverlayPanelBg)
-            .border(1.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(22.dp))
+            .border(StrokeHairline, OverVideoEdge, RoundedCornerShape(22.dp))
             .verticalScroll(rememberScrollState())
             .padding(18.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
@@ -2372,8 +2369,7 @@ private fun PlayerInfoPanel(
                         fontWeight = FontWeight.Bold,
                         modifier = Modifier
                             .clip(RoundedCornerShape(8.dp))
-                            .background(Color.White.copy(alpha = 0.07f))
-                            .border(1.dp, Color.White.copy(alpha = 0.10f), RoundedCornerShape(8.dp))
+                            .background(CardElevated)
                             .padding(horizontal = 9.dp, vertical = 4.dp),
                     )
                 }
@@ -2382,9 +2378,7 @@ private fun PlayerInfoPanel(
         Column(
             Modifier
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(14.dp))
-                .background(Color.Black.copy(alpha = 0.36f))
-                .border(1.dp, Line, RoundedCornerShape(14.dp))
+                .cardSurface(RoundedCornerShape(14.dp))
                 .padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
@@ -2412,8 +2406,7 @@ private fun PlayerInfoPanel(
                     Row(
                         modifier = Modifier
                             .clip(PillShape)
-                            .background(Color.White.copy(alpha = 0.08f))
-                            .border(0.75.dp, FloatingDockBorder, PillShape)
+                            .background(CardBg)
                             .clickable {
                                 copyText(link)
                                 model.notice.value = "Stream link copied"

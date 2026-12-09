@@ -362,9 +362,7 @@ internal fun ProvenanceBottomSheet(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(cardShape)
-                    .background(CardElevated)
-                    .opticalFrame(cardShape)
+                    .cardSurface(cardShape)
                     .padding(horizontal = 16.dp, vertical = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(11.dp),
             ) {
@@ -373,12 +371,12 @@ internal fun ProvenanceBottomSheet(
                     value = summary.originValue,
                     valueColor = if (summary.onDeviceDot) Accent else Ink,
                 )
-                HorizontalDivider(color = Line, thickness = 0.5.dp)
+                HorizontalDivider(color = ListDivider, thickness = 0.5.dp)
                 ProvenanceSheetRow(
                     label = "Storage",
                     value = summary.storageValue,
                 )
-                HorizontalDivider(color = Line, thickness = 0.5.dp)
+                HorizontalDivider(color = ListDivider, thickness = 0.5.dp)
                 ProvenanceSheetRow(
                     label = "Fit & Source",
                     value = summary.fitValue,

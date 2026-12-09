@@ -1300,9 +1300,8 @@ fun MusicPlayerFullScreen(
                         ) {
                             Row(
                                 modifier = Modifier
-                                    .clip(PillShape)
-                                    .background(FloatingDockBg)
-                                    .border(1.dp, FloatingDockBorder, PillShape)
+                                    .cardSurface(PillShape)
+                                    .border(StrokeHairline, FloatEdge, PillShape)
                                     .semantics { contentDescription = "Jump back to $undoClock" }
                                     .clickable {
                                         haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
@@ -1546,12 +1545,7 @@ fun MusicPlayerFullScreen(
                         modifier = Modifier
                             .height(32.dp)
                             .clip(PillShape)
-                            .background(if (state.autoplay) Pearl else GlassBg)
-                            .border(
-                                width = if (state.autoplay) 0.dp else 1.dp,
-                                color = if (state.autoplay) Color.Transparent else GlassBorder,
-                                shape = PillShape,
-                            )
+                            .background(if (state.autoplay) Pearl else CardElevated)
                             .clickable { model.music.toggleAutoplay() }
                             .padding(horizontal = 11.dp),
                         verticalAlignment = Alignment.CenterVertically,
@@ -1585,7 +1579,7 @@ fun MusicPlayerFullScreen(
                         }
                     }
                 }
-                HorizontalDivider(color = Line.copy(alpha = 0.7f))
+                HorizontalDivider(thickness = 0.5.dp, color = ListDivider)
 
                 LazyColumn(
                     modifier = Modifier
@@ -1687,7 +1681,7 @@ fun MusicPlayerFullScreen(
                 }
 
                 // Thumb-zone footer on Up Next so switching back to Now Playing or minimizing never requires top reach
-                HorizontalDivider(color = Line.copy(alpha = 0.6f))
+                HorizontalDivider(thickness = 0.5.dp, color = ListDivider)
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1861,9 +1855,7 @@ private fun TrackInfoSheet(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(16.dp))
-                    .background(GlassBg)
-                    .border(0.5.dp, GlassBorder, RoundedCornerShape(16.dp))
+                    .cardSurface(RoundedCornerShape(16.dp))
                     .padding(horizontal = 16.dp, vertical = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
@@ -1873,17 +1865,17 @@ private fun TrackInfoSheet(
                     valueColor = if (details.isLossless) Accent else Ink,
                 )
                 details.outputLabel?.let { out ->
-                    HorizontalDivider(color = Line, thickness = 0.5.dp)
+                    HorizontalDivider(color = ListDivider, thickness = 0.5.dp)
                     TrackInfoRow(label = "Output", value = out)
                 }
-                HorizontalDivider(color = Line, thickness = 0.5.dp)
+                HorizontalDivider(color = ListDivider, thickness = 0.5.dp)
                 TrackInfoRow(label = "Source", value = details.sourceLabel)
                 details.durationLabel?.let { dur ->
-                    HorizontalDivider(color = Line, thickness = 0.5.dp)
+                    HorizontalDivider(color = ListDivider, thickness = 0.5.dp)
                     TrackInfoRow(label = "Duration", value = dur)
                 }
                 details.sizeLabel?.let { size ->
-                    HorizontalDivider(color = Line, thickness = 0.5.dp)
+                    HorizontalDivider(color = ListDivider, thickness = 0.5.dp)
                     TrackInfoRow(label = "File size", value = size)
                 }
             }
@@ -2005,12 +1997,7 @@ private fun TrackInfoActionChip(
         modifier = Modifier
             .height(36.dp)
             .clip(PillShape)
-            .background(if (primary) Pearl else GlassBg)
-            .border(
-                width = if (primary) 0.dp else 0.5.dp,
-                color = if (primary) Color.Transparent else GlassBorder,
-                shape = PillShape,
-            )
+            .background(if (primary) Pearl else CardElevated)
             .clickable(onClick = onClick)
             .padding(horizontal = 14.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -2269,9 +2256,8 @@ private fun SignalWeaveScrubber(
                     modifier = Modifier
                         .offset { IntOffset(pillX, -loupeLiftPx) }
                         .onSizeChanged { loupeWidthPx = it.width }
-                        .clip(PillShape)
-                        .background(FloatingDockBg)
-                        .opticalFrame(PillShape)
+                        .cardSurface(PillShape)
+                        .border(StrokeHairline, FloatEdge, PillShape)
                         .testTag("player.time_loupe")
                         .padding(horizontal = 12.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,

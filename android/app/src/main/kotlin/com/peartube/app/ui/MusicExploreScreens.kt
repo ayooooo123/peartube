@@ -532,7 +532,7 @@ fun ExternalArtistDetailScreen(
                                     .height(38.dp)
                                     .clip(RoundedCornerShape(10.dp))
                                     .background(CardBg)
-                                    .border(1.dp, Line, RoundedCornerShape(10.dp))
+                                    .border(StrokeHairline, FieldEdge, RoundedCornerShape(10.dp))
                                     .padding(horizontal = 12.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -614,9 +614,7 @@ fun ExternalArtistDetailScreen(
                         ) {
                             Row(
                                 modifier = Modifier
-                                    .clip(PillShape)
-                                    .background(GlassBg)
-                                    .border(1.dp, GlassBorder, PillShape)
+                                    .cardSurface(PillShape)
                                     .clickable { showAllSongs = true }
                                     .padding(horizontal = 18.dp, vertical = 9.dp),
                                 verticalAlignment = Alignment.CenterVertically,
@@ -1312,7 +1310,7 @@ internal fun ArtistPortraitCircle(
         modifier = Modifier
             .size(size)
             .clip(CircleShape)
-            .border(0.5.dp, GlassBorder, CircleShape),
+            .opticalFrame(CircleShape),
         contentAlignment = Alignment.Center,
     ) {
         AlbumSleeve(
@@ -1605,7 +1603,7 @@ fun TrackDetailActionSheet(
                     )
                 }
                 if (effectiveAlbum.isNotBlank()) {
-                    HorizontalDivider(color = Line, thickness = 0.5.dp)
+                    HorizontalDivider(color = ListDivider, thickness = 0.5.dp)
                     TrackDetailInfoRow(
                         label = "Album",
                         value = if (effectiveYear.isNotBlank()) "$effectiveAlbum ($effectiveYear)" else effectiveAlbum,
@@ -1614,7 +1612,7 @@ fun TrackDetailActionSheet(
                     )
                 }
                 if (target.durationText.isNotBlank() || target.playsText.isNotBlank()) {
-                    HorizontalDivider(color = Line, thickness = 0.5.dp)
+                    HorizontalDivider(color = ListDivider, thickness = 0.5.dp)
                     TrackDetailInfoRow(
                         label = "Details",
                         value = listOfNotNull(
@@ -1623,7 +1621,7 @@ fun TrackDetailActionSheet(
                         ).joinToString(" · "),
                     )
                 }
-                HorizontalDivider(color = Line, thickness = 0.5.dp)
+                HorizontalDivider(color = ListDivider, thickness = 0.5.dp)
                 TrackDetailInfoRow(
                     label = "Source",
                     value = if (target.inLibrary) "In Your Library" else "YouTube Music · Streaming",
@@ -1650,7 +1648,7 @@ fun TrackDetailActionSheet(
                     },
                 )
                 if (canOpenArtist) {
-                    HorizontalDivider(color = Line.copy(alpha = 0.5f))
+                    HorizontalDivider(thickness = 0.5.dp, color = ListDivider)
                     TrackSheetActionRow(
                         icon = RadioIcon,
                         label = "Start Artist Radio",
@@ -1665,7 +1663,7 @@ fun TrackDetailActionSheet(
                         },
                     )
                 }
-                HorizontalDivider(color = Line.copy(alpha = 0.5f))
+                HorizontalDivider(thickness = 0.5.dp, color = ListDivider)
                 TrackSheetActionRow(
                     icon = if (isLiked) HeartFilledIcon else HeartOutlineIcon,
                     iconTint = if (isLiked) BrandHover else Ink,
@@ -1691,7 +1689,7 @@ fun TrackDetailActionSheet(
                     },
                 )
                 if (canOpenArtist) {
-                    HorizontalDivider(color = Line.copy(alpha = 0.5f))
+                    HorizontalDivider(thickness = 0.5.dp, color = ListDivider)
                     TrackSheetActionRow(
                         icon = if (isArtistFollowed) HeartFilledIcon else HeartOutlineIcon,
                         iconTint = if (isArtistFollowed) BrandHover else Ink,
@@ -1708,7 +1706,7 @@ fun TrackDetailActionSheet(
                     )
                 }
                 if (canOpenAlbum) {
-                    HorizontalDivider(color = Line.copy(alpha = 0.5f))
+                    HorizontalDivider(thickness = 0.5.dp, color = ListDivider)
                     TrackSheetActionRow(
                         icon = MusicNoteIcon,
                         label = "Go to Album",
@@ -1717,7 +1715,7 @@ fun TrackDetailActionSheet(
                     )
                 }
                 if (canOpenArtist) {
-                    HorizontalDivider(color = Line.copy(alpha = 0.5f))
+                    HorizontalDivider(thickness = 0.5.dp, color = ListDivider)
                     TrackSheetActionRow(
                         icon = SparklesIcon,
                         label = "Go to Artist",
@@ -1725,7 +1723,7 @@ fun TrackDetailActionSheet(
                         onClick = ::openArtist,
                     )
                 }
-                HorizontalDivider(color = Line.copy(alpha = 0.5f))
+                HorizontalDivider(thickness = 0.5.dp, color = ListDivider)
                 TrackSheetActionRow(
                     icon = PlayIcon,
                     label = "Play Next",
@@ -1734,7 +1732,7 @@ fun TrackDetailActionSheet(
                         onDismiss()
                     },
                 )
-                HorizontalDivider(color = Line.copy(alpha = 0.5f))
+                HorizontalDivider(thickness = 0.5.dp, color = ListDivider)
                 TrackSheetActionRow(
                     icon = AddIcon,
                     label = "Add to Queue",
@@ -1744,7 +1742,7 @@ fun TrackDetailActionSheet(
                     },
                 )
                 if (target.isExternal && !target.inLibrary && (target.ytmSong != null || target.videoId.isNotBlank())) {
-                    HorizontalDivider(color = Line.copy(alpha = 0.5f))
+                    HorizontalDivider(thickness = 0.5.dp, color = ListDivider)
                     TrackSheetActionRow(
                         icon = AddIcon,
                         iconTint = Accent,
@@ -1760,7 +1758,7 @@ fun TrackDetailActionSheet(
                         },
                     )
                 }
-                HorizontalDivider(color = Line.copy(alpha = 0.5f))
+                HorizontalDivider(thickness = 0.5.dp, color = ListDivider)
                 TrackSheetActionRow(
                     icon = SearchIcon,
                     label = "Find Lossless",

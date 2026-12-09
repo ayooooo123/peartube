@@ -467,9 +467,7 @@ fun LikedSongsContent(
                                         Box(
                                             modifier = Modifier
                                                 .size(44.dp)
-                                                .clip(CircleShape)
-                                                .background(CardElevated)
-                                                .border(1.dp, Line, CircleShape)
+                                                .cardSurface(CircleShape)
                                                 .clickable { sortMenu = true },
                                             contentAlignment = Alignment.Center,
                                         ) {
@@ -568,7 +566,7 @@ fun LikedSongsContent(
                                     .height(40.dp)
                                     .clip(RoundedCornerShape(10.dp))
                                     .background(CardBg)
-                                    .border(1.dp, Line, RoundedCornerShape(10.dp))
+                                    .border(StrokeHairline, FieldEdge, RoundedCornerShape(10.dp))
                                     .padding(horizontal = 12.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -797,7 +795,8 @@ fun LikedSongsContent(
                         },
                     )
                     HorizontalDivider(
-                        color = Line.copy(alpha = 0.35f),
+                        thickness = 0.5.dp,
+                        color = ListDivider,
                         modifier = Modifier.padding(horizontal = 20.dp),
                     )
                 }
@@ -818,9 +817,8 @@ fun LikedSongsContent(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(CardElevated)
-                        .border(1.dp, GlassBorder, RoundedCornerShape(12.dp))
+                        .cardSurface(RoundedCornerShape(12.dp))
+                        .border(StrokeHairline, FloatEdge, RoundedCornerShape(12.dp))
                         .padding(start = 14.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
@@ -856,8 +854,7 @@ private fun LikedFacetPill(
         modifier = Modifier
             .heightIn(min = 32.dp)
             .clip(PillShape)
-            .background(if (selected) Pearl else Color.Transparent)
-            .border(1.dp, if (selected) Pearl else Line, PillShape)
+            .background(if (selected) Pearl else CardElevated)
             .clickable(onClick = onClick)
             .padding(horizontal = 12.dp, vertical = 4.dp),
         contentAlignment = Alignment.Center,
@@ -910,7 +907,7 @@ private fun LikedSongRow(
             modifier = Modifier
                 .size(46.dp)
                 .clip(RoundedCornerShape(8.dp))
-                .border(0.75.dp, GlassHighlight, RoundedCornerShape(8.dp)),
+                .opticalFrame(RoundedCornerShape(8.dp)),
         ) {
             AlbumSleeve(
                 hue = song.hue,

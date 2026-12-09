@@ -5,7 +5,7 @@ use crate::VideoOutputMode;
 use std::cell::RefCell;
 
 pub const STREAM_BLOCK_BYTES: u64 = 2 * 1024 * 1024;
-const HEAD_PROBE_KEEP_BYTES: usize = 2 * 1024 * 1024;
+const HEAD_PROBE_KEEP_BYTES: usize = 512 * 1024;
 const TAIL_PROBE_MAX_BYTES: usize = 16 * 1024 * 1024;
 const MAX_PARTIAL_BYTES: usize = 8 * 1024 * 1024;
 const MAX_PREWARM_BYTES: usize = 6 * 1024 * 1024;
@@ -28,11 +28,15 @@ pub(crate) struct StreamCache {
     tail_probe_start: u64,
     tail_probe: Vec<u8>,
     blocks: Vec<CachedBlock>,
+    last_block_hint: Option<(u32, usize)>,
     partial_start: u64,
     partial_data: Vec<u8>,
     seek_prewarm_start: u64,
     seek_prewarm_data: Vec<u8>,
     staged_slot: Option<(usize, u32, i32)>,
+    staged_tail: Option<(u64, Vec<u8>)>,
+    staged_prewarm: Option<(u64, Vec<u8>)>,
+    staged_partial: Option<(u64, Vec<u8>)>,
     tail_pin_start: u32,
     worker_in_flight: Vec<u32>,
     pub(crate) last_read_offset: i64,
@@ -42,6 +46,9 @@ pub(crate) struct StreamCache {
     pub(crate) waiting_block_since_ms: f64,
     hidden_in_flight: Vec<u32>,
     pending_read_req: Option<(u32, bool)>,
+    miss_offset: u64,
+    miss_len: u32,
+    has_miss: bool,
 }
 
 impl Default for StreamCache {
@@ -52,11 +59,15 @@ impl Default for StreamCache {
             tail_probe_start: 0,
             tail_probe: Vec::new(),
             blocks: Vec::with_capacity(MAX_CACHE_BLOCKS),
+            last_block_hint: None,
             partial_start: 0,
             partial_data: Vec::new(),
             seek_prewarm_start: 0,
             seek_prewarm_data: Vec::new(),
             staged_slot: None,
+            staged_tail: None,
+            staged_prewarm: None,
+            staged_partial: None,
             tail_pin_start: 0,
             worker_in_flight: Vec::with_capacity(6),
             last_read_offset: -1,
@@ -66,22 +77,41 @@ impl Default for StreamCache {
             waiting_block_since_ms: 0.0,
             hidden_in_flight: Vec::with_capacity(4),
             pending_read_req: None,
+            miss_offset: 0,
+            miss_len: 0,
+            has_miss: false,
         }
     }
 }
 
 impl StreamCache {
+    #[inline]
+    fn find_block_slot(&self, idx: u32) -> Option<usize> {
+        if let Some((h_idx, h_slot)) = self.last_block_hint
+            && h_idx == idx
+            && h_slot < self.blocks.len()
+            && self.blocks[h_slot].idx == idx
+        {
+            return Some(h_slot);
+        }
+        self.blocks.iter().position(|b| b.idx == idx)
+    }
+
     pub(crate) fn clear_all(&mut self) {
         self.stamp = 0;
         self.head_probe = Vec::new();
         self.tail_probe_start = 0;
         self.tail_probe = Vec::new();
         self.blocks = Vec::new();
+        self.last_block_hint = None;
         self.partial_start = 0;
         self.partial_data = Vec::new();
         self.seek_prewarm_start = 0;
         self.seek_prewarm_data = Vec::new();
         self.staged_slot = None;
+        self.staged_tail = None;
+        self.staged_prewarm = None;
+        self.staged_partial = None;
         self.tail_pin_start = 0;
         self.worker_in_flight.clear();
         self.reset_stream_state();
@@ -95,17 +125,91 @@ impl StreamCache {
         self.waiting_block_since_ms = 0.0;
         self.hidden_in_flight.clear();
         self.pending_read_req = None;
+        self.partial_start = 0;
+        self.partial_data = Vec::new();
+        self.staged_partial = None;
+        self.clear_miss();
+    }
+
+    pub(crate) fn record_miss(&mut self, offset: u64, len: usize) {
+        self.miss_offset = offset;
+        self.miss_len = len.min(u32::MAX as usize) as u32;
+        self.has_miss = true;
+    }
+
+    pub(crate) fn clear_miss(&mut self) {
+        self.has_miss = false;
+        self.miss_offset = 0;
+        self.miss_len = 0;
+    }
+
+    pub(crate) fn had_miss(&self) -> bool {
+        self.has_miss
+    }
+
+    pub(crate) fn miss_offset(&self) -> u64 {
+        self.miss_offset
+    }
+
+    pub(crate) fn miss_len(&self) -> u32 {
+        self.miss_len
+    }
+
+    pub(crate) fn clear_tail_probe(&mut self) {
+        self.tail_probe_start = 0;
+        self.tail_probe = Vec::new();
+        self.staged_tail = None;
+    }
+
+    pub(crate) fn has_tail_probe(&self) -> bool {
+        !self.tail_probe.is_empty()
     }
 
     pub(crate) fn put_tail_bytes(&mut self, start: u64, bytes: &[u8]) {
         if bytes.is_empty() || bytes.len() > TAIL_PROBE_MAX_BYTES {
             return;
         }
+        self.staged_tail = None;
         self.tail_probe_start = start;
-        self.tail_probe.clear();
+        self.tail_probe = Vec::new();
         if self.tail_probe.try_reserve_exact(bytes.len()).is_ok() {
             self.tail_probe.extend_from_slice(bytes);
         }
+    }
+
+    /// Zero-copy direct-write allocation for `tail_probe`.
+    pub(crate) fn alloc_tail_slot(&mut self, start: u64, len: usize) -> *mut u8 {
+        if len == 0 || len > TAIL_PROBE_MAX_BYTES {
+            return core::ptr::null_mut();
+        }
+        self.clear_tail_probe();
+        let mut buf = Vec::new();
+        if buf.try_reserve_exact(len).is_err() {
+            return core::ptr::null_mut();
+        }
+        buf.resize(len, 0);
+        let ptr = buf.as_mut_ptr();
+        self.staged_tail = Some((start, buf));
+        ptr
+    }
+
+    pub(crate) fn commit_tail_slot(&mut self, start: u64, len: usize) -> i32 {
+        let Some((staged_start, mut buf)) = self.staged_tail.take() else {
+            return -1;
+        };
+        if staged_start != start {
+            return -1;
+        }
+        let valid = len.min(buf.len());
+        if valid == 0 {
+            self.tail_probe_start = 0;
+            self.tail_probe = Vec::new();
+            return 0;
+        }
+        buf.truncate(valid);
+        self.tail_probe_start = start;
+        self.tail_probe = buf;
+        valid.min(i32::MAX as usize) as i32
     }
 
     pub(crate) fn has_tail_covering(&self, start: u64, stream_len: u64) -> bool {
@@ -138,7 +242,8 @@ impl StreamCache {
 
     /// Bit 31: block is complete. Bits 0..30: valid byte count currently cached in this block.
     pub(crate) fn block_state(&self, idx: u32) -> u32 {
-        if let Some(b) = self.blocks.iter().find(|b| b.idx == idx) {
+        if let Some(slot) = self.find_block_slot(idx) {
+            let b = &self.blocks[slot];
             let len = (b.valid_len as u32) & 0x7fff_ffff;
             if b.complete { len | 0x8000_0000 } else { len }
         } else {
@@ -146,29 +251,75 @@ impl StreamCache {
         }
     }
 
-    /// Keeps only the 64 KiB container header in `head_probe` while storing the full block 0 once in `blocks`,
-    /// avoiding a duplicate 2 MiB heap copy on every `open`.
+    /// Keeps up to `HEAD_PROBE_KEEP_BYTES` (512 KiB) of container header in `head_probe` while
+    /// storing the full block 0 once in `blocks`, avoiding a duplicate 2 MiB heap copy on `open`.
     pub(crate) fn put_head_bytes(&mut self, bytes: &[u8]) {
         let keep = bytes.len().min(HEAD_PROBE_KEEP_BYTES);
-        self.head_probe.clear();
-        self.head_probe.extend_from_slice(&bytes[..keep]);
+        self.head_probe = Vec::new();
+        if keep > 0 && self.head_probe.try_reserve_exact(keep).is_ok() {
+            self.head_probe.extend_from_slice(&bytes[..keep]);
+        }
         if !bytes.is_empty() {
             let _ = self.put_block_bytes(0, bytes);
         }
     }
 
     pub(crate) fn set_partial_bytes(&mut self, start: u64, bytes: &[u8]) {
-        self.partial_start = start;
-        self.partial_data.clear();
-        if self.partial_data.try_reserve(bytes.len()).is_ok() {
-            self.partial_data.extend_from_slice(bytes);
+        self.staged_partial = None;
+        let take = bytes.len().min(MAX_PARTIAL_BYTES);
+        self.partial_start = if take > 0 { start } else { 0 };
+        self.partial_data = Vec::new();
+        if take > 0 && self.partial_data.try_reserve_exact(take).is_ok() {
+            self.partial_data.extend_from_slice(&bytes[..take]);
         }
+    }
+
+    /// Zero-copy direct-write allocation for `partial_data`.
+    pub(crate) fn alloc_partial_slot(&mut self, start: u64, len: usize) -> *mut u8 {
+        if len == 0 || len > MAX_PARTIAL_BYTES {
+            return core::ptr::null_mut();
+        }
+        self.partial_start = 0;
+        self.partial_data = Vec::new();
+        self.staged_partial = None;
+        let mut buf = Vec::new();
+        if buf.try_reserve_exact(len).is_err() {
+            return core::ptr::null_mut();
+        }
+        buf.resize(len, 0);
+        let ptr = buf.as_mut_ptr();
+        self.staged_partial = Some((start, buf));
+        ptr
+    }
+
+    pub(crate) fn commit_partial_slot(&mut self, start: u64, len: usize) -> i32 {
+        let Some((staged_start, mut buf)) = self.staged_partial.take() else {
+            return -1;
+        };
+        if staged_start != start {
+            return -1;
+        }
+        let valid = len.min(buf.len());
+        if valid == 0 {
+            self.partial_start = 0;
+            self.partial_data = Vec::new();
+            return 0;
+        }
+        buf.truncate(valid);
+        self.partial_start = start;
+        self.partial_data = buf;
+        let blk = (start / STREAM_BLOCK_BYTES) as i32;
+        if self.waiting_for_block == blk {
+            self.waiting_for_block = -1;
+        }
+        valid.min(i32::MAX as usize) as i32
     }
 
     pub(crate) fn append_partial_bytes(&mut self, start: u64, bytes: &[u8]) {
         if bytes.is_empty() {
             return;
         }
+        self.staged_partial = None;
         let contiguous = !self.partial_data.is_empty()
             && self.partial_start.saturating_add(self.partial_data.len() as u64) == start
             && self.partial_data.len().saturating_add(bytes.len()) <= MAX_PARTIAL_BYTES;
@@ -186,17 +337,75 @@ impl StreamCache {
     }
 
     pub(crate) fn set_prewarm_bytes(&mut self, start: u64, bytes: &[u8]) {
+        self.staged_prewarm = None;
         let take = bytes.len().min(MAX_PREWARM_BYTES);
         self.seek_prewarm_start = if take > 0 { start } else { 0 };
-        self.seek_prewarm_data.clear();
-        if take > 0 && self.seek_prewarm_data.try_reserve(take).is_ok() {
+        self.seek_prewarm_data = Vec::new();
+        if take > 0 && self.seek_prewarm_data.try_reserve_exact(take).is_ok() {
             self.seek_prewarm_data.extend_from_slice(&bytes[..take]);
         }
     }
 
+    /// Zero-copy direct-write allocation for `seek_prewarm_data`.
+    pub(crate) fn alloc_prewarm_slot(&mut self, start: u64, len: usize) -> *mut u8 {
+        if len == 0 || len > MAX_PREWARM_BYTES {
+            return core::ptr::null_mut();
+        }
+        self.clear_prewarm();
+        let mut buf = Vec::new();
+        if buf.try_reserve_exact(len).is_err() {
+            return core::ptr::null_mut();
+        }
+        buf.resize(len, 0);
+        let ptr = buf.as_mut_ptr();
+        self.staged_prewarm = Some((start, buf));
+        ptr
+    }
+
+    pub(crate) fn commit_prewarm_slot(&mut self, start: u64, len: usize) -> i32 {
+        let Some((staged_start, mut buf)) = self.staged_prewarm.take() else {
+            return -1;
+        };
+        if staged_start != start {
+            return -1;
+        }
+        let valid = len.min(buf.len());
+        if valid == 0 {
+            self.clear_prewarm();
+            return 0;
+        }
+        buf.truncate(valid);
+        self.seek_prewarm_start = start;
+        self.seek_prewarm_data = buf;
+        valid.min(i32::MAX as usize) as i32
+    }
+
     pub(crate) fn clear_prewarm(&mut self) {
         self.seek_prewarm_start = 0;
-        self.seek_prewarm_data.clear();
+        self.seek_prewarm_data = Vec::new();
+        self.staged_prewarm = None;
+    }
+
+    /// Total heap bytes held across blocks, head/tail probes, partial/prewarm, and staged buffers.
+    pub(crate) fn total_bytes(&self) -> u32 {
+        let mut total: usize = 0;
+        for b in &self.blocks {
+            total = total.saturating_add(b.data.capacity());
+        }
+        total = total.saturating_add(self.head_probe.capacity());
+        total = total.saturating_add(self.tail_probe.capacity());
+        total = total.saturating_add(self.partial_data.capacity());
+        total = total.saturating_add(self.seek_prewarm_data.capacity());
+        if let Some((_, ref b)) = self.staged_tail {
+            total = total.saturating_add(b.capacity());
+        }
+        if let Some((_, ref b)) = self.staged_prewarm {
+            total = total.saturating_add(b.capacity());
+        }
+        if let Some((_, ref b)) = self.staged_partial {
+            total = total.saturating_add(b.capacity());
+        }
+        total.min(u32::MAX as usize) as u32
     }
 
     /// Moves `seek_prewarm_data` into `partial_data` with zero memcpy; returns true if non-empty.
@@ -334,6 +543,7 @@ impl StreamCache {
         if self.waiting_for_block == idx as i32 && b.valid_len > 0 {
             self.waiting_for_block = -1;
         }
+        self.last_block_hint = Some((idx, slot));
         evicted
     }
 
@@ -406,6 +616,7 @@ impl StreamCache {
         if self.waiting_for_block == idx as i32 {
             self.waiting_for_block = -1;
         }
+        self.last_block_hint = Some((idx, slot));
         evicted
     }
 
@@ -485,14 +696,20 @@ impl StreamCache {
         let mut block_pos = None;
         if !in_head
             && !in_tail
-            && let Some(pos) = self
-                .blocks
-                .iter()
-                .position(|b| b.idx == b_idx && b_off < b.valid_len)
+            && let Some(pos) = self.find_block_slot(b_idx)
+            && b_off < self.blocks[pos].valid_len
         {
             self.stamp = self.stamp.wrapping_add(1);
             self.blocks[pos].stamp = self.stamp;
+            self.last_block_hint = Some((b_idx, pos));
             block_pos = Some(pos);
+        }
+        if !in_tail && !self.partial_data.is_empty() {
+            let partial_end = self.partial_start.saturating_add(self.partial_data.len() as u64);
+            if offset >= partial_end {
+                self.partial_start = 0;
+                self.partial_data = Vec::new();
+            }
         }
         let in_cache = in_head || in_tail || block_pos.is_some();
         if in_cache && self.waiting_for_block == b_idx as i32 {
@@ -580,19 +797,17 @@ impl StreamCache {
         let next_blk = cur_blk + 1;
 
         let (cur_valid, cur_complete) = self
-            .blocks
-            .iter()
-            .find(|b| b.idx == cur_blk)
-            .map_or((0usize, false), |b| (b.valid_len, b.complete));
-        let next_valid = self
-            .blocks
-            .iter()
-            .find(|b| b.idx == next_blk)
-            .map_or(0usize, |b| b.valid_len);
-        let next_complete = self
-            .blocks
-            .iter()
-            .any(|b| b.idx == next_blk && b.complete);
+            .find_block_slot(cur_blk)
+            .map_or((0usize, false), |slot| {
+                let b = &self.blocks[slot];
+                (b.valid_len, b.complete)
+            });
+        let (next_valid, next_complete) = self
+            .find_block_slot(next_blk)
+            .map_or((0usize, false), |slot| {
+                let b = &self.blocks[slot];
+                (b.valid_len, b.complete)
+            });
 
         let mut post_flag = 0u32;
         if u64::from(next_blk) * STREAM_BLOCK_BYTES < stream_len
@@ -642,7 +857,9 @@ impl StreamCache {
             && !is_inflight
             && partial_end < stream_len
             && self.worker_in_flight.contains(&partial_tail_blk)
-            && !self.blocks.iter().any(|b| b.idx == partial_tail_blk && b.complete);
+            && !self
+                .find_block_slot(partial_tail_blk)
+                .is_some_and(|slot| self.blocks[slot].complete);
         let next_inflight = !need_eof && !next_complete && self.worker_in_flight.contains(&next_blk);
         let boundary_guard: usize = if cur_blk == 0 && cur_complete {
             65_536
@@ -762,9 +979,8 @@ impl StreamCache {
         }
         let blk = (off / STREAM_BLOCK_BYTES) as u32;
         let boff = (off - u64::from(blk) * STREAM_BLOCK_BYTES) as usize;
-        self.blocks
-            .iter()
-            .any(|b| b.idx == blk && boff < b.valid_len)
+        self.find_block_slot(blk)
+            .is_some_and(|slot| boff < self.blocks[slot].valid_len)
     }
 
     /// Scans cached RAM blocks (ascending from the earliest cached playback block >= `min_off`)
@@ -842,7 +1058,7 @@ const POST_SEEK_GRACE_MS: f64 = 600.0;
 
 pub const PREFETCH_IN_FLIGHT: usize = 6;
 pub const PREFETCH_LOOKAHEAD_BLOCKS: usize = 24;
-pub const MAX_CACHE_BLOCKS: usize = 48;
+pub const MAX_CACHE_BLOCKS: usize = 24;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct MseTickAction {
@@ -884,6 +1100,9 @@ pub(crate) struct PlayerController {
     pub(crate) crop_readbacks: u32,
     pub(crate) post_seek_grace_pending: bool,
     pub(crate) post_seek_grace_until_ms: f64,
+    /// Estimated stream byte rate in bytes/sec (e.g. `file_size / duration_secs`), used to cap
+    /// MSE forward buffer and tighten backbuffer eviction on high-bitrate 4K streams.
+    pub(crate) media_bps: f64,
 }
 
 impl PlayerController {
@@ -1033,6 +1252,10 @@ impl PlayerController {
         }
     }
 
+    pub(crate) fn set_media_bps(&mut self, bps: f64) {
+        self.media_bps = if bps.is_finite() && bps > 0.0 { bps } else { 0.0 };
+    }
+
     pub(crate) fn apply_clock(
         &mut self,
         media_time: f64,
@@ -1069,7 +1292,13 @@ impl PlayerController {
             return false;
         }
         let max_video = match self.video_mode {
-            VideoOutputMode::Mse => 16.0,
+            VideoOutputMode::Mse => {
+                if self.media_bps > 0.0 {
+                    (72_000_000.0 / self.media_bps).clamp(6.0, 16.0)
+                } else {
+                    16.0
+                }
+            }
             VideoOutputMode::WebCodecs => 5.0,
             VideoOutputMode::Software => 2.5,
         };
@@ -1141,8 +1370,13 @@ impl PlayerController {
         eof: bool,
     ) -> MseTickAction {
         let max_evict_cap = self.max_safe_evict_cap(now, 1.5);
-        let evict_to = if b0.is_finite() && now - b0 > 14.0 {
-            self.safe_mse_evict_cut(now, 10.0, b0, b_end)
+        let (evict_trigger, keep_behind) = if self.media_bps >= 5_000_000.0 {
+            (6.0, 3.5)
+        } else {
+            (14.0, 10.0)
+        };
+        let evict_to = if b0.is_finite() && now - b0 > evict_trigger {
+            self.safe_mse_evict_cut(now, keep_behind, b0, b_end)
         } else {
             0.0
         };
@@ -1517,8 +1751,9 @@ mod tests {
             assert_eq!(dst[0], idx as u8);
         }
         cache.last_posted_block = 5;
-        // Inserting block 48 must evict block 0 (the oldest block < last_posted_block = 5), never >= 5.
-        let evicted = cache.put_block_bytes(48, &[48u8; 64]);
+        // Inserting block MAX_CACHE_BLOCKS (24) must evict block 0 (the oldest block < last_posted_block = 5), never >= 5.
+        let next_idx = MAX_CACHE_BLOCKS as u32;
+        let evicted = cache.put_block_bytes(next_idx, &[next_idx as u8; 64]);
         assert_eq!(evicted, 0);
 
         // 4 GiB (1 << 32, block 2048) must never wrap u64 -> 32-bit usize and alias head_probe or partial_data at offset 0.
@@ -1607,8 +1842,8 @@ mod tests {
         let tail_start = stream_len - (8 * 1024 * 1024);
         cache.put_tail_bytes(tail_start, &vec![0xAB; 8 * 1024 * 1024]);
         assert!(cache.has_tail_covering(tail_start, stream_len));
-        // Pinned head_probe keeps up to 2 MiB (e.g. 550 KiB UHD MKV header/attachments) across LRU churn.
-        let big_head = vec![0xCD; 768 * 1024];
+        // Pinned head_probe keeps up to 512 KiB (container header/Tracks) across LRU churn.
+        let big_head = vec![0xCD; 512 * 1024];
         cache.put_head_bytes(&big_head);
         for idx in 1..80u32 {
             let _ = cache.put_block_bytes(idx, &[idx as u8; 64]);
@@ -1616,7 +1851,7 @@ mod tests {
         let mut buf = [0u8; 32];
         assert_eq!(cache.read_cached(tail_start + 1024, &mut buf, false), 32);
         assert_eq!(buf, [0xAB; 32]);
-        assert_eq!(cache.read_cached(600 * 1024, &mut buf, false), 32);
+        assert_eq!(cache.read_cached(400 * 1024, &mut buf, false), 32);
         assert_eq!(buf, [0xCD; 32]);
 
         // Boundary guard: within 384 KiB of end of complete block 10 while block 11 is in-flight
@@ -1858,5 +2093,102 @@ mod tests {
         assert_eq!(cache.read_cached(STREAM_BLOCK_BYTES, &mut seam[8..], true), 8);
         assert_eq!(&seam[..8], &[0xA3; 8]);
         assert_eq!(&seam[8..], &[0xB0; 8]);
+    }
+
+    #[test]
+    fn stream_cache_24_blocks_total_bytes_capacity_release_and_would_block_miss() {
+        assert_eq!(MAX_CACHE_BLOCKS, 24);
+        let mut cache = StreamCache::default();
+        assert_eq!(cache.total_bytes(), 0);
+
+        // Fill all 24 block slots with 1024-byte blocks and verify total_bytes tracks them.
+        for idx in 0..24u32 {
+            assert_eq!(cache.put_block_bytes(idx, &vec![idx as u8; 1024]), -1);
+        }
+        assert_eq!(cache.block_count(), 24);
+        assert_eq!(cache.total_bytes(), 24 * 1024);
+
+        // Zero-copy direct-write slots for tail, prewarm, and partial.
+        let tptr = cache.alloc_tail_slot(90_000, 4096);
+        assert!(!tptr.is_null());
+        assert_eq!(cache.commit_tail_slot(90_000, 4096), 4096);
+        assert!(cache.has_tail_probe());
+        assert!(cache.total_bytes() >= 24 * 1024 + 4096);
+        cache.clear_tail_probe();
+        assert!(!cache.has_tail_probe());
+        assert_eq!(cache.total_bytes(), 24 * 1024);
+
+        let pw_ptr = cache.alloc_prewarm_slot(50_000, 8192);
+        assert!(!pw_ptr.is_null());
+        assert_eq!(cache.commit_prewarm_slot(50_000, 8192), 8192);
+        assert_eq!(cache.total_bytes(), 24 * 1024 + 8192);
+        cache.clear_prewarm();
+        assert_eq!(cache.seek_prewarm_data.capacity(), 0);
+        assert_eq!(cache.total_bytes(), 24 * 1024);
+
+        let p_ptr = cache.alloc_partial_slot(500 * STREAM_BLOCK_BYTES, 2048);
+        assert!(!p_ptr.is_null());
+        assert_eq!(cache.commit_partial_slot(500 * STREAM_BLOCK_BYTES, 2048), 2048);
+        assert_eq!(cache.total_bytes(), 24 * 1024 + 2048);
+        // Reading past partial_end drops partial_data and frees its capacity immediately.
+        let mut tmp = [0u8; 16];
+        assert_eq!(cache.read_cached(500 * STREAM_BLOCK_BYTES + 2048, &mut tmp, true), 0);
+        assert_eq!(cache.partial_data.capacity(), 0);
+        assert_eq!(cache.total_bytes(), 24 * 1024);
+
+        // WouldBlock miss recording and reset.
+        assert!(!cache.had_miss());
+        cache.record_miss(123_456, 65_536);
+        assert!(cache.had_miss());
+        assert_eq!(cache.miss_offset(), 123_456);
+        assert_eq!(cache.miss_len(), 65_536);
+        cache.clear_miss();
+        assert!(!cache.had_miss());
+        assert_eq!(cache.miss_offset(), 0);
+        assert_eq!(cache.miss_len(), 0);
+    }
+
+    #[test]
+    fn bitrate_aware_mse_caps_and_high_bitrate_eviction() {
+        let mut ctrl = PlayerController::default();
+        ctrl.reset(0.0, 1000.0, true, true, VideoOutputMode::Mse);
+        ctrl.apply_clock(0.0, 1000.0, true, 0.0, 0.0);
+        ctrl.on_audio_chunk(48_000, 48_000 * 8);
+
+        // 36 Mbps (4.5 MB/s) -> 72 MB / 4.5 MB/s = 16.0 s cap.
+        ctrl.set_media_bps(4_500_000.0);
+        ctrl.on_mse_segment(0.0, 10.0, 0);
+        assert!(!ctrl.buffered_ahead(1000.0, 0.0, 0), "10s < 16s at 36 Mbps");
+        ctrl.on_mse_segment(10.0, 16.5, 10_000);
+        assert!(ctrl.buffered_ahead(1000.0, 0.0, 0), "16.5s >= 16s at 36 Mbps");
+
+        // 80 Mbps 4K (10 MB/s) -> 72 MB / 10 MB/s = 7.2 s cap.
+        ctrl.reset(0.0, 1000.0, true, true, VideoOutputMode::Mse);
+        ctrl.apply_clock(0.0, 1000.0, true, 0.0, 0.0);
+        ctrl.set_media_bps(10_000_000.0);
+        ctrl.on_audio_chunk(48_000, 48_000 * 8);
+        ctrl.on_mse_segment(0.0, 7.0, 0);
+        assert!(!ctrl.buffered_ahead(1000.0, 0.0, 0), "7.0s < 7.2s at 80 Mbps");
+        ctrl.on_mse_segment(7.0, 7.5, 4_000);
+        assert!(ctrl.buffered_ahead(1000.0, 0.0, 0), "7.5s >= 7.2s at 80 Mbps");
+
+        // 160 Mbps (20 MB/s) -> clamped to minimum 6.0 s.
+        ctrl.reset(0.0, 1000.0, true, true, VideoOutputMode::Mse);
+        ctrl.apply_clock(0.0, 1000.0, true, 0.0, 0.0);
+        ctrl.set_media_bps(20_000_000.0);
+        ctrl.on_audio_chunk(48_000, 48_000 * 8);
+        ctrl.on_mse_segment(0.0, 5.8, 0);
+        assert!(!ctrl.buffered_ahead(1000.0, 0.0, 0), "5.8s < 6.0s floor");
+        ctrl.on_mse_segment(5.8, 6.2, 4_000);
+        assert!(ctrl.buffered_ahead(1000.0, 0.0, 0), "6.2s >= 6.0s floor");
+
+        // High-bitrate (>= 5 MB/s) tightens backbuffer eviction to trigger > 6.0s and trim to now - 3.5s.
+        ctrl.reset(0.0, 1000.0, true, true, VideoOutputMode::Mse);
+        ctrl.set_media_bps(10_000_000.0);
+        for kf in [0.0, 2.0, 4.0, 6.0, 8.0, 10.0] {
+            ctrl.on_mse_segment(kf, kf + 2.0, (kf * 1000.0) as u32);
+        }
+        let act = ctrl.evaluate_mse_tick(8.5, 8.5, 0.0, 14.0, 4, false, true, 180.0, false, 5.5, 4.0, false);
+        assert!((act.evict_to - 5.0).abs() < 1e-6, "expected evict_to=5.0 (8.5 - 3.5), got {}", act.evict_to);
     }
 }

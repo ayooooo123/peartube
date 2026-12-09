@@ -26,6 +26,7 @@ pub extern "C" fn pt_json_len() -> usize {
     STATE.with(|c| c.borrow().json_buf.len())
 }
 
+pub const STEP_NEED_BYTES: i32 = -3;
 pub const STEP_NEEDS_FULL: i32 = -2;
 pub const STEP_EOF: i32 = 0;
 pub const STEP_MSE_INIT: i32 = 1;
@@ -54,7 +55,7 @@ pub extern "C" fn pt_abi_json() -> usize {
     STATE.with(|c| {
         let mut st = c.borrow_mut();
         st.json_buf = format!(
-            r#"{{"tier":"{tier}","step":{{"needsFull":{STEP_NEEDS_FULL},"eof":{STEP_EOF},"mseInit":{STEP_MSE_INIT},"mseSegment":{STEP_MSE_SEGMENT},"mseAudioInit":{STEP_MSE_AUDIO_INIT},"mseAudioSegment":{STEP_MSE_AUDIO_SEGMENT},"videoRgba":{STEP_VIDEO_RGBA},"audioPlanarF32":{STEP_AUDIO_PLANAR_F32},"subText":{STEP_SUB_TEXT},"subBitmap":{STEP_SUB_BITMAP},"videoYuv420":{STEP_VIDEO_YUV420},"videoPacket":{STEP_VIDEO_PACKET},"yield":{STEP_YIELD},"yieldBlock":{STEP_YIELD_BLOCK}}},"mode":{{"software":{MODE_SOFTWARE},"mse":{MODE_MSE},"webcodecs":{MODE_WEBCODECS}}},"limits":{{"maxHiddenGops":{MAX_HIDDEN_GOPS},"maxGopPkts":{MAX_GOP_PKTS},"prefetchInFlight":{pf_in_flight},"prefetchLookahead":{pf_lookahead},"maxCacheBlocks":{max_cache_blocks}}}}}"#
+            r#"{{"tier":"{tier}","step":{{"needBytes":{STEP_NEED_BYTES},"needsFull":{STEP_NEEDS_FULL},"eof":{STEP_EOF},"mseInit":{STEP_MSE_INIT},"mseSegment":{STEP_MSE_SEGMENT},"mseAudioInit":{STEP_MSE_AUDIO_INIT},"mseAudioSegment":{STEP_MSE_AUDIO_SEGMENT},"videoRgba":{STEP_VIDEO_RGBA},"audioPlanarF32":{STEP_AUDIO_PLANAR_F32},"subText":{STEP_SUB_TEXT},"subBitmap":{STEP_SUB_BITMAP},"videoYuv420":{STEP_VIDEO_YUV420},"videoPacket":{STEP_VIDEO_PACKET},"yield":{STEP_YIELD},"yieldBlock":{STEP_YIELD_BLOCK}}},"mode":{{"software":{MODE_SOFTWARE},"mse":{MODE_MSE},"webcodecs":{MODE_WEBCODECS}}},"limits":{{"maxHiddenGops":{MAX_HIDDEN_GOPS},"maxGopPkts":{MAX_GOP_PKTS},"prefetchInFlight":{pf_in_flight},"prefetchLookahead":{pf_lookahead},"maxCacheBlocks":{max_cache_blocks}}}}}"#
         ).into_bytes();
         st.json_buf.len()
     })
@@ -123,6 +124,12 @@ pub extern "C" fn pt_out_rate() -> u32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn pt_out_samples() -> u32 {
     STATE.with(|c| c.borrow().out_samples)
+}
+
+#[inline]
+fn is_would_block_err(err: &AvError) -> bool {
+    matches!(err, AvError::Io(ioe) if ioe.kind() == io::ErrorKind::WouldBlock)
+        || controller::CACHE.with(|c| c.borrow().had_miss())
 }
 
 const MKV_ID_SEEK_HEAD: u32 = 0x114D_9B74;
@@ -233,6 +240,11 @@ fn open_demuxer_fast(
             src.defer_tail = Some(Arc::clone(&defer));
             let res = oxideav_mkv::demux::open_typed(Box::new(src), &ctx.codecs);
             defer.active.store(false, Ordering::Relaxed);
+            if let Err(e) = &res
+                && is_would_block_err(e)
+            {
+                return Err(res.err().unwrap());
+            }
             if let Ok(mut mkv) = res
                 && !mkv.streams().is_empty()
             {
@@ -312,6 +324,7 @@ pub unsafe extern "C" fn pt_open(ext_ptr: *const u8, ext_len: usize) -> i32 {
     STATE.with(|cell| {
         let mut st = cell.borrow_mut();
         st.session = None;
+        controller::CACHE.with(|c| c.borrow_mut().clear_miss());
         let core_ctx = &*CORE_REGISTRY;
         let streaming_io = Arc::new(AtomicBool::new(false));
         let mut src = HttpRangeSource::new(Arc::clone(&streaming_io));
@@ -327,6 +340,7 @@ pub unsafe extern "C" fn pt_open(ext_ptr: *const u8, ext_len: usize) -> i32 {
             match src.read(&mut probe_buf[read_n..]) {
                 Ok(0) => break,
                 Ok(n) => read_n += n,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return STEP_NEED_BYTES,
                 Err(e) => return set_json_error(&mut st, &format!("Probe read error: {e}")),
             }
         }
@@ -356,6 +370,9 @@ pub unsafe extern "C" fn pt_open(ext_ptr: *const u8, ext_len: usize) -> i32 {
                         match src.read(&mut probe_buf[got..]) {
                             Ok(0) => break,
                             Ok(n) => got += n,
+                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                                return STEP_NEED_BYTES;
+                            }
                             Err(_) => break,
                         }
                     }
@@ -363,24 +380,28 @@ pub unsafe extern "C" fn pt_open(ext_ptr: *const u8, ext_len: usize) -> i32 {
                     let _ = src.seek(SeekFrom::Start(0));
                 }
             }
-            if let Ok((d, deferred_tail, cues, layout)) =
-                open_demuxer_fast(core_ctx, fast_name, src, &probe_buf)
-            {
-                opened = Some((fast_name.to_string(), d, deferred_tail, cues, layout));
-            } else {
-                #[cfg(feature = "full")]
-                {
-                    let full_ctx = &*FULL_REGISTRY;
-                    let src2 = HttpRangeSource::new(Arc::clone(&streaming_io));
-                    if let Ok((d, deferred_tail, cues, layout)) =
-                        open_demuxer_fast(full_ctx, fast_name, src2, &probe_buf)
-                    {
-                        opened = Some((fast_name.to_string(), d, deferred_tail, cues, layout));
-                    }
+            match open_demuxer_fast(core_ctx, fast_name, src, &probe_buf) {
+                Ok((d, deferred_tail, cues, layout)) => {
+                    opened = Some((fast_name.to_string(), d, deferred_tail, cues, layout));
                 }
-                #[cfg(not(feature = "full"))]
-                if matches!(fast_name, "avi" | "ogg" | "flv" | "wav" | "flac") {
-                    return set_needs_full_error(&mut st, "Container requires full codec engine");
+                Err(e) if is_would_block_err(&e) => return STEP_NEED_BYTES,
+                Err(_) => {
+                    #[cfg(feature = "full")]
+                    {
+                        let full_ctx = &*FULL_REGISTRY;
+                        let src2 = HttpRangeSource::new(Arc::clone(&streaming_io));
+                        match open_demuxer_fast(full_ctx, fast_name, src2, &probe_buf) {
+                            Ok((d, deferred_tail, cues, layout)) => {
+                                opened = Some((fast_name.to_string(), d, deferred_tail, cues, layout));
+                            }
+                            Err(e) if is_would_block_err(&e) => return STEP_NEED_BYTES,
+                            Err(_) => {}
+                        }
+                    }
+                    #[cfg(not(feature = "full"))]
+                    if matches!(fast_name, "avi" | "ogg" | "flv" | "wav" | "flac") {
+                        return set_needs_full_error(&mut st, "Container requires full codec engine");
+                    }
                 }
             }
         }
@@ -400,6 +421,9 @@ pub unsafe extern "C" fn pt_open(ext_ptr: *const u8, ext_len: usize) -> i32 {
                             match src.read(&mut probe_buf[got..]) {
                                 Ok(0) => break,
                                 Ok(n) => got += n,
+                                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                                    return STEP_NEED_BYTES;
+                                }
                                 Err(_) => break,
                             }
                         }
@@ -425,11 +449,15 @@ pub unsafe extern "C" fn pt_open(ext_ptr: *const u8, ext_len: usize) -> i32 {
                         _ => None,
                     }
                 };
-                let core_open = pick_container(core_ctx).and_then(|name| {
-                    open_demuxer_fast(core_ctx, &name, src, &probe_buf)
-                        .ok()
-                        .map(|(d, dt, cues, layout)| (name, d, dt, cues, layout))
-                });
+                let core_open = if let Some(name) = pick_container(core_ctx) {
+                    match open_demuxer_fast(core_ctx, &name, src, &probe_buf) {
+                        Ok((d, dt, cues, layout)) => Some((name, d, dt, cues, layout)),
+                        Err(e) if is_would_block_err(&e) => return STEP_NEED_BYTES,
+                        Err(_) => None,
+                    }
+                } else {
+                    None
+                };
                 if let Some(ok) = core_open {
                     ok
                 } else {
@@ -443,6 +471,7 @@ pub unsafe extern "C" fn pt_open(ext_ptr: *const u8, ext_len: usize) -> i32 {
                         let (d, dt, cues, layout) =
                             match open_demuxer_fast(full_ctx, &container, src2, &probe_buf) {
                                 Ok(ok) => ok,
+                                Err(e) if is_would_block_err(&e) => return STEP_NEED_BYTES,
                                 Err(e) => {
                                     return set_json_error(
                                         &mut st,
@@ -533,7 +562,11 @@ pub unsafe extern "C" fn pt_open(ext_ptr: *const u8, ext_len: usize) -> i32 {
             && let Some(vs) = streams.iter().find(|s| s.index == vi)
             && matches!(vs.params.codec_id.as_str(), "h264" | "h265" | "hevc" | "av1" | "vp9")
         {
-            demuxer.peek_raw_first_keyframe(vi, 64).map(<[u8]>::to_vec)
+            let kf = demuxer.peek_raw_first_keyframe(vi, 64).map(<[u8]>::to_vec);
+            if controller::CACHE.with(|c| c.borrow().had_miss()) {
+                return STEP_NEED_BYTES;
+            }
+            kf
         } else {
             None
         };
@@ -708,6 +741,7 @@ pub unsafe extern "C" fn pt_open(ext_ptr: *const u8, ext_len: usize) -> i32 {
             peek_packets,
             out_queue: VecDeque::new(),
             frame_pool: Vec::with_capacity(6),
+            mse_seg_buf: None,
             video_idx: first_video,
             seek_idx: first_video,
             audio_idx: first_audio,
@@ -780,6 +814,8 @@ pub extern "C" fn pt_configure(video_stream: i32, audio_stream: i32, sub_stream:
         sess.hidden_gop_bytes = 0;
         if sess.video_mode == VideoOutputMode::Mse {
             sess.frame_pool.retain(|b| b.capacity() <= 512 * 1024);
+        } else {
+            sess.mse_seg_buf = None;
         }
         sess.streaming_io.store(true, Ordering::Relaxed);
         let active = sess.active_stream_indices();
@@ -934,6 +970,7 @@ pub extern "C" fn pt_prepare_mkv_cues() -> i32 {
                 sess.deferred_tail_offset = None;
                 sess.has_full_mkv_cues = true;
                 sess.synthetic_cues_dirty = false;
+                controller::CACHE.with(|c| c.borrow_mut().clear_tail_probe());
                 return sess.seek_cues.len() as i32;
             }
         }
@@ -1120,6 +1157,7 @@ fn seek_session_inner(
     let Some(sess) = st.session.as_mut() else {
         return set_json_error(st, "No open session");
     };
+    controller::CACHE.with(|c| c.borrow_mut().clear_miss());
     let clamped = if target_secs.is_finite() {
         target_secs.max(0.0)
     } else {
@@ -1178,8 +1216,12 @@ fn seek_session_inner(
                     sess.has_full_mkv_cues = true;
                     sess.using_synthetic_cues = false;
                     sess.synthetic_cues_dirty = false;
+                    controller::CACHE.with(|c| c.borrow_mut().clear_tail_probe());
                 }
                 sess.streaming_io.store(prev_streaming, Ordering::Relaxed);
+                if controller::CACHE.with(|c| c.borrow().had_miss()) {
+                    return STEP_NEED_BYTES;
+                }
             }
         }
     }
@@ -1238,12 +1280,21 @@ fn seek_session_inner(
     let ticks = tb.ticks_of(seek_secs);
     let landed_secs = match sess.demuxer.seek_to(seek_stream, ticks) {
         Ok(landed_ticks) => Some(tb.seconds_of(landed_ticks)),
+        Err(e) if is_would_block_err(&e) => {
+            return STEP_NEED_BYTES;
+        }
         Err(_) => {
             known_cluster_off = None;
-            let _ = sess.demuxer.seek_to(seek_stream, 0);
-            None
+            match sess.demuxer.seek_to(seek_stream, 0) {
+                Ok(_) => None,
+                Err(e) if is_would_block_err(&e) => return STEP_NEED_BYTES,
+                Err(_) => None,
+            }
         }
     };
+    if controller::CACHE.with(|c| c.borrow().had_miss()) {
+        return STEP_NEED_BYTES;
+    }
     let effective = if snap_keyframe != 0
         && let Some(ls) = landed_secs
         && ls.is_finite()
@@ -1361,6 +1412,15 @@ pub extern "C" fn pt_ctrl_set_audio_queued(sec: f64) {
     STATE.with(|cell| {
         if let Some(sess) = cell.borrow_mut().session.as_mut() {
             sess.controller.set_audio_queued_sec(sec);
+        }
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pt_ctrl_set_media_bps(bps: f64) {
+    STATE.with(|cell| {
+        if let Some(sess) = cell.borrow_mut().session.as_mut() {
+            sess.controller.set_media_bps(bps);
         }
     });
 }
@@ -1595,6 +1655,51 @@ pub unsafe extern "C" fn pt_cache_put_tail(start: u64, ptr: *const u8, len: usiz
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn pt_cache_alloc_tail(start: u64, len: usize) -> *mut u8 {
+    controller::CACHE.with(|c| c.borrow_mut().alloc_tail_slot(start, len))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pt_cache_commit_tail(start: u64, len: usize) -> i32 {
+    controller::CACHE.with(|c| c.borrow_mut().commit_tail_slot(start, len))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pt_cache_alloc_prewarm(start: u64, len: usize) -> *mut u8 {
+    controller::CACHE.with(|c| c.borrow_mut().alloc_prewarm_slot(start, len))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pt_cache_commit_prewarm(start: u64, len: usize) -> i32 {
+    controller::CACHE.with(|c| c.borrow_mut().commit_prewarm_slot(start, len))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pt_cache_alloc_partial(start: u64, len: usize) -> *mut u8 {
+    controller::CACHE.with(|c| c.borrow_mut().alloc_partial_slot(start, len))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pt_cache_commit_partial(start: u64, len: usize) -> i32 {
+    controller::CACHE.with(|c| c.borrow_mut().commit_partial_slot(start, len))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pt_cache_bytes() -> u32 {
+    controller::CACHE.with(|c| c.borrow().total_bytes())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pt_cache_miss_offset() -> u64 {
+    controller::CACHE.with(|c| c.borrow().miss_offset())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pt_cache_miss_len() -> u32 {
+    controller::CACHE.with(|c| c.borrow().miss_len())
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn pt_cache_seek_offset() -> i64 {
     controller::CACHE.with(|c| c.borrow().last_seek_offset)
 }
@@ -1753,6 +1858,7 @@ fn run_step_inner(st: &mut WasmState, yield_ctx: Option<(bool, bool, u64, f64)>)
     let Some(sess) = st.session.as_mut() else {
         return set_json_error(st, "No open session");
     };
+    controller::CACHE.with(|c| c.borrow_mut().clear_miss());
     if let Some(buf) = prev_out.into_owned_if_unique() {
         sess.recycle_buf(buf);
     }
@@ -1790,11 +1896,17 @@ fn run_step_inner(st: &mut WasmState, yield_ctx: Option<(bool, bool, u64, f64)>)
                 }
             }
             Err(AvError::Eof) => {
+                if controller::CACHE.with(|c| c.borrow().had_miss()) {
+                    return STEP_NEED_BYTES;
+                }
                 sess.demux_eof = true;
                 sess.flush_eof();
                 break;
             }
             Err(e) => {
+                if is_would_block_err(&e) {
+                    return STEP_NEED_BYTES;
+                }
                 return set_json_error(st, &format!("Demux error: {e}"));
             }
         }
@@ -1939,13 +2051,14 @@ pub extern "C" fn pt_step_fast(
             &mut st,
             Some((streaming_mode != 0, page_hidden != 0, stream_len, now_perf_ms)),
         );
-        if code == STEP_YIELD_BLOCK {
-            return STEP_YIELD_BLOCK;
+        if code == STEP_YIELD_BLOCK || code == STEP_NEED_BYTES {
+            return code;
         }
         let read_req = controller::CACHE.with(|c| c.borrow_mut().take_read_req());
         let (max_evict_cap, buffered_ahead) = if let Some(sess) = st.session.as_ref() {
             let cap = if code == STEP_MSE_SEGMENT {
-                sess.controller.max_safe_evict_cap(st.out_dur, 1.5)
+                sess.controller
+                    .max_safe_evict_cap(sess.controller.media_time(now_wall_ms), 1.5)
             } else {
                 0.0
             };
@@ -2215,6 +2328,77 @@ mod tests {
             assert_eq!(pkt.data, payload);
             assert_eq!(pkt.pts, Some(180_000));
         });
+
+        pt_close();
+        pt_cache_clear_all();
+        ffi::test_host::clear();
+    }
+
+    #[test]
+    fn host_would_block_surfaces_step_need_bytes_cleanly_across_open_seek_and_step() {
+        // Verify ABI JSON exposes needBytes: -3 and maxCacheBlocks: 24.
+        let abi_len = pt_abi_json();
+        let abi_json = unsafe {
+            std::str::from_utf8(std::slice::from_raw_parts(pt_json_ptr(), abi_len))
+                .unwrap()
+                .to_string()
+        };
+        assert!(abi_json.contains(r#""needBytes":-3"#), "abi={abi_json}");
+        assert!(abi_json.contains(r#""maxCacheBlocks":24"#), "abi={abi_json}");
+
+        let total_len: u64 = 10 * 1024 * 1024 * 1024;
+        let tail_cues_off: u64 = total_len - (4 * 1024 * 1024);
+        let (head, _) = build_virtual_large_mkv_head(total_len, MKV_ID_CUES, tail_cues_off, 1, 1_000_000);
+
+        // Install an async host reader that always returns HOST_WOULD_BLOCK (-2) on cache miss.
+        ffi::test_host::install(total_len, |_offset, _dst| ffi::HOST_WOULD_BLOCK);
+        pt_cache_clear_all();
+        pt_cache_set_stream_len(total_len);
+
+        // 1. pt_open with empty cache -> STEP_NEED_BYTES (-3) with miss at offset 0.
+        let ext = b"mkv";
+        let rc_open_miss = unsafe { pt_open(ext.as_ptr(), ext.len()) };
+        assert_eq!(rc_open_miss, STEP_NEED_BYTES);
+        assert_eq!(pt_cache_miss_offset(), 0);
+        assert!(pt_cache_miss_len() > 0);
+
+        // Populate head bytes and retry pt_open -> succeeds!
+        unsafe { pt_cache_put_head(head.as_ptr(), head.len()) };
+        assert!(pt_cache_bytes() >= head.len() as u32);
+        assert_eq!(unsafe { pt_open(ext.as_ptr(), ext.len()) }, 0);
+        assert_eq!(pt_configure(0, -1, -1, MODE_WEBCODECS), 0);
+
+        // 2. First pt_step consumes Cluster 0's cached packet, then hitting uncached bytes past 64 KiB
+        //    returns STEP_NEED_BYTES without marking EOF or corrupting the session!
+        let step1 = pt_step();
+        assert_eq!(step1, STEP_VIDEO_PACKET);
+        let step2 = pt_step();
+        assert_eq!(step2, STEP_NEED_BYTES);
+        assert!(pt_cache_miss_offset() >= head.len() as u64);
+        assert!(pt_cache_miss_len() > 0);
+        // Session is still intact (not EOF): pt_step_fast also surfaces STEP_NEED_BYTES cleanly.
+        let step_fast = pt_step_fast(1000.0, 1, 0, 0, total_len, 1000.0, 0.0, 0);
+        assert_eq!(step_fast, STEP_NEED_BYTES);
+
+        // 3. pt_seek_ex without target bytes in cache (cueless bisection triggers miss) -> STEP_NEED_BYTES.
+        let seek_miss = pt_seek_ex(300.0, 1, 0);
+        assert_eq!(seek_miss, STEP_NEED_BYTES);
+        assert!(pt_cache_miss_len() > 0);
+
+        // Once the target cluster is populated via zero-copy alloc/commit partial + direct seek,
+        // the session resumes cleanly with zero corruption!
+        let target_off: u64 = 4 * 1024 * 1024 * 1024;
+        let payload = [0x82, 0x49, 0x83, 0x42, 0xAA, 0xBB, 0xCC, 0xDD];
+        let cluster = build_cluster(300_000, 1, &payload);
+        let p_ptr = pt_cache_alloc_partial(target_off, cluster.len());
+        assert!(!p_ptr.is_null());
+        unsafe { std::ptr::copy_nonoverlapping(cluster.as_ptr(), p_ptr, cluster.len()) };
+        assert_eq!(pt_cache_commit_partial(target_off, cluster.len()), cluster.len() as i32);
+        assert_eq!(pt_seek_cluster_off(300.0, target_off, 300.0, 1, 0), 0);
+        let step_after = pt_step();
+        assert_eq!(step_after, STEP_VIDEO_PACKET);
+        let out_bytes = unsafe { std::slice::from_raw_parts(pt_out_ptr(), pt_out_len()) };
+        assert_eq!(out_bytes, &payload);
 
         pt_close();
         pt_cache_clear_all();

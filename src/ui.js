@@ -4925,7 +4925,7 @@ function renderFind (force) {
   if (!words) {
     if (!force && findSignature === 'idle') return
     findSignature = 'idle'
-    box.replaceChildren(h('p', { class: 'find-idle' }, 'Type a title or artist to search your library and sources (Soulseek, YouTube, SoundCloud, Rumble), or paste a link.'))
+    box.replaceChildren(h('p', { class: 'find-idle' }, 'Type a title, artist, or link to search library and sources.'))
     return
   }
   const tiles = libraryTiles()
@@ -5181,14 +5181,14 @@ function renderSourceChips () {
   const usable = here.filter(n => ['on', 'off'].includes(sourceState(n).state))
   const slskNeedsSetup = sourceState('soulseek')?.state === 'setup'
   $('srcHint').textContent = on.length > 1
-    ? (on.length === 2 && on[0] === 'soulseek' && on[1] === 'youtube' ? 'Finds lossless albums on Soulseek and videos on YouTube.' : 'Searches ' + on.map(sourceLabel).join(', ') + (slskNeedsSetup ? '. Click Soulseek · Set up for lossless albums.' : '.'))
+    ? (on.length === 2 && on[0] === 'soulseek' && on[1] === 'youtube' ? 'Finds lossless albums on Soulseek and videos on YouTube.' : 'Searches ' + on.map(sourceLabel).join(', ') + (slskNeedsSetup ? '. Set up Soulseek for lossless albums.' : '.'))
     : on[0] === 'soulseek' ? 'Finds lossless albums on Soulseek peers and mirrors them here.'
-      : on[0] === 'youtube' ? 'Finds YouTube videos to watch or save here.' + (slskNeedsSetup ? ' Click Soulseek · Set up for lossless albums.' : '')
+      : on[0] === 'youtube' ? (slskNeedsSetup ? 'Watch or save YouTube videos. Set up Soulseek for lossless albums.' : 'Finds YouTube videos to watch or save here.')
         : on[0] === 'soundcloud' ? 'Finds tracks on SoundCloud to play or save here.'
           : on[0] === 'rumble' ? 'Finds videos on Rumble to watch or save here.'
             : relaysOn() ? 'Finds titles that other relays hold.'
               : usable.length ? 'Pick a source to search.'
-                : here.some(n => sourceState(n).state === 'setup') ? 'Click Soulseek · Set up to connect your Soulseek account in Settings.' : 'No search source works on this device.'
+                : here.some(n => sourceState(n).state === 'setup') ? 'Set up Soulseek in Settings to search lossless albums.' : 'No search source works on this device.'
   const notes = here.map(n => sourceState(n).note).filter(Boolean)
   $('srcNote').hidden = !notes.length
   $('srcNote').replaceChildren(...notes.map(t => h('div', null, t)))
@@ -8399,12 +8399,13 @@ function computeDetailSignature () {
   const itemsSig = t.items.map(i => {
     const e = i.e
     const w = watchStore[watchId(e)]
-    return [e.key, e.id || '', e.title || '', e.size || 0, e.cachedBytes || 0, e.local ? 1 : 0, e.locked ? 1 : 0, e.private ? 1 : 0, e.source || '', i.season || 0, i.episode || 0, w ? Math.round(w.at || 0) : 0, w ? Math.round(w.dur || 0) : 0]
+    const altsSig = (i.alts || []).map(a => [a.key, a.id || '', a.local ? 1 : 0, a.cachedBytes || 0])
+    return [e.key, e.id || '', e.title || '', e.size || 0, e.cachedBytes || 0, e.local ? 1 : 0, e.locked ? 1 : 0, e.private ? 1 : 0, e.source || '', i.season || 0, i.episode || 0, i.copies || 1, altsSig, w ? Math.round(w.at || 0) : 0, w ? Math.round(w.dur || 0) : 0]
   })
   const moreAlbums = t.kind === 'album' && t.artist
     ? libraryTiles().filter(x => x.kind === 'album' && x.key !== t.key && fold(x.artist || '') === fold(t.artist)).map(x => x.key).sort()
     : []
-  base.push(t.key, t.kind, t.title || '', t.album || '', t.artist || '', t.imdb || '', t.year || '', t.saved || 0, t.partial ? 1 : 0, t.releases || 0, detailSeason == null ? '' : detailSeason, blurSpoilers ? 1 : 0, itemsSig, moreAlbums)
+  base.push(t.key, t.kind, t.title || '', t.album || '', t.artist || '', t.imdb || '', t.year || '', t.saved || 0, t.partial ? 1 : 0, t.releases || 0, (t.keys || []).slice().sort(), detailSeason == null ? '' : detailSeason, blurSpoilers ? 1 : 0, itemsSig, moreAlbums)
   return JSON.stringify(base)
 }
 function renderDetail (force = false) {

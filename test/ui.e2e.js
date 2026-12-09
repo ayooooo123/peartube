@@ -1553,7 +1553,7 @@ test('relay web UI: settings, plugins as intents, identification, music sources,
     // track's number and folds into that album as a second copy of its track.
     await ytSearch('test band')
     await waitFor(`document.querySelectorAll('#ytResults .yt-pick-row').length === 3`, 'YouTube rows for one track', 5000)
-    await click('#ytResults .item:nth-child(1) .acts button')
+    await click('#ytResults .item:nth-child(1) .acts button[data-src-key]')
     await waitFor(`$('ytSave').open`, 'single-track dialog')
     assert.deepEqual(await evaluate(`[$('ytArtist').value, $('ytAlbum').value, $('ytTrack-0').value, $('ytSaveBtn').textContent, document.querySelector('#ytTracks .tn').textContent, document.querySelectorAll('#ytTracks .ic-btn').length, $('ytTracksHint').hidden]`),
       ['Test Band', 'First Light', 'Dawn', 'Save track', '1', 0, true], 'one song already in an album is filed under it, with its number, and nothing to reorder')
@@ -1564,7 +1564,7 @@ test('relay web UI: settings, plugins as intents, identification, music sources,
     await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 })
     await waitFor(`!$('ytSave').open`, 'Escape closes the dialog')
     assert.equal(await evaluate(`document.activeElement.dataset.srcKey`), 'y:tbDawn00001', 'focus returns to the button that opened it')
-    await click('#ytResults .item:nth-child(1) .acts button')
+    await click('#ytResults .item:nth-child(1) .acts button[data-src-key]')
     await waitFor(`$('ytSave').open`, 'single-track dialog again')
     // A new song typed into that album goes after its last track.
     await evaluate(`$('ytTrack-0').value = ''; true`)
@@ -1582,7 +1582,7 @@ test('relay web UI: settings, plugins as intents, identification, music sources,
     // nothing, until the owner ticks "Save again".
     await ytSearch('test band')
     await waitFor(`document.querySelectorAll('#ytResults .yt-pick-row').length === 3`, 'YouTube rows for the duplicate check', 5000)
-    await click('#ytResults .item:nth-child(1) .acts button')
+    await click('#ytResults .item:nth-child(1) .acts button[data-src-key]')
     await waitFor(`$('ytSave').open && $('ytAlbum').value === 'First Light' && !document.querySelector('#ytTracks .yt-dup').hidden`, 'the duplicate is named on its row')
     const jobsBefore = await evaluate(`S.jobs.length`)
     assert.doesNotMatch(await evaluate(`$('ytSaveNote').innerText`), /adds a second copy/, 'a duplicate left out is not said to add a copy')

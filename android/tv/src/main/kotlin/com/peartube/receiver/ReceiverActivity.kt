@@ -370,14 +370,14 @@ private fun TvHudButton(
     }
     val borderCol = when {
         focused -> TvWhite
-        primary -> TvPearl.copy(alpha = 0.88f)
-        else -> TvWhite.copy(alpha = 0.18f)
+        primary -> Color.Transparent
+        else -> TvOverVideoEdge
     }
     Box(
         modifier
             .clip(CircleShape)
             .background(bg)
-            .border(if (focused) 2.dp else 1.dp, borderCol, CircleShape)
+            .border(if (focused) TvStrokeFocus else TvStrokeHairline, borderCol, CircleShape)
             .tvClickable(
                 enabled = !busy,
                 onFocused = onInteraction,
@@ -1449,9 +1449,7 @@ private fun TvAppRoot(
                 Row(
                     Modifier
                         .align(Alignment.Center)
-                        .clip(RoundedCornerShape(18.dp))
-                        .background(TvCard.copy(alpha = 0.94f))
-                        .border(1.5.dp, TvAccent, RoundedCornerShape(18.dp))
+                        .tvPanel(RoundedCornerShape(18.dp), TvCardElevated.copy(alpha = 0.94f))
                         .padding(horizontal = 24.dp, vertical = 16.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(14.dp),
@@ -1786,9 +1784,7 @@ private fun TvAppRoot(
             Row(
                 Modifier
                     .align(Alignment.Center)
-                    .clip(RoundedCornerShape(18.dp))
-                    .background(TvCard.copy(alpha = 0.94f))
-                    .border(1.5.dp, TvAccent, RoundedCornerShape(18.dp))
+                    .tvPanel(RoundedCornerShape(18.dp), TvCardElevated.copy(alpha = 0.94f))
                     .padding(horizontal = 24.dp, vertical = 16.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(14.dp),
@@ -2002,8 +1998,7 @@ private fun TvAppRoot(
                             fontWeight = FontWeight.SemiBold,
                             modifier = Modifier
                                 .clip(RoundedCornerShape(99.dp))
-                                .background(TvSurface.copy(alpha = 0.68f))
-                                .border(1.dp, TvWhite.copy(alpha = 0.18f), RoundedCornerShape(99.dp))
+                                .background(TvSurface.copy(alpha = 0.72f))
                                 .padding(horizontal = 12.dp, vertical = 5.dp),
                         )
                     }
@@ -2309,8 +2304,8 @@ private fun TvAppRoot(
                                 .clip(CircleShape)
                                 .background(if (skipPillDismissFocused) TvPearl else TvCard.copy(alpha = 0.86f))
                                 .border(
-                                    width = if (skipPillDismissFocused) 2.dp else 1.dp,
-                                    color = if (skipPillDismissFocused) TvWhite else TvWhite.copy(alpha = 0.24f),
+                                    width = if (skipPillDismissFocused) TvStrokeFocus else TvStrokeHairline,
+                                    color = if (skipPillDismissFocused) TvWhite else TvOverVideoEdge,
                                     shape = CircleShape,
                                 )
                                 .tvClickable(
@@ -2386,8 +2381,8 @@ private fun TvAppRoot(
                             .clip(CircleShape)
                             .background(if (skipPillDismissFocused) TvPearl else TvCard.copy(alpha = 0.86f))
                             .border(
-                                width = if (skipPillDismissFocused) 2.dp else 1.dp,
-                                color = if (skipPillDismissFocused) TvWhite else TvWhite.copy(alpha = 0.24f),
+                                width = if (skipPillDismissFocused) TvStrokeFocus else TvStrokeHairline,
+                                color = if (skipPillDismissFocused) TvWhite else TvOverVideoEdge,
                                 shape = CircleShape,
                             )
                             .tvClickable(
@@ -2560,9 +2555,7 @@ private fun TvAppRoot(
                             .widthIn(max = if (sheet == TvOverlaySheet.UpNext) 760.dp else 560.dp)
                             .fillMaxWidth(0.90f)
                             .heightIn(max = if (sheet == TvOverlaySheet.UpNext) 540.dp else 460.dp)
-                            .clip(RoundedCornerShape(22.dp))
-                            .background(TvCard)
-                            .border(1.dp, TvLine, RoundedCornerShape(22.dp))
+                            .tvPanel(RoundedCornerShape(22.dp), TvCardElevated)
                             .pointerInput(Unit) { detectTapGestures { } }
                             .padding(24.dp),
                         verticalArrangement = Arrangement.spacedBy(14.dp),
@@ -2711,9 +2704,12 @@ private fun TvAppRoot(
                                             Row(
                                                 modifier = Modifier
                                                     .fillMaxWidth()
-                                                    .clip(RoundedCornerShape(14.dp))
-                                                    .background(if (isNow) TvBrandSoft else TvSurface)
-                                                    .border(1.dp, if (isNow) TvBrand else TvLine, RoundedCornerShape(14.dp))
+                                                    .tvPanel(RoundedCornerShape(14.dp), if (isNow) TvBrandSoft else TvSurface)
+                                                    .border(
+                                                        width = if (isNow) TvStrokeHairline else 0.dp,
+                                                        color = if (isNow) TvBrand else Color.Transparent,
+                                                        shape = RoundedCornerShape(14.dp),
+                                                    )
                                                     .padding(horizontal = 14.dp, vertical = 10.dp),
                                                 verticalAlignment = Alignment.CenterVertically,
                                                 horizontalArrangement = Arrangement.spacedBy(10.dp),

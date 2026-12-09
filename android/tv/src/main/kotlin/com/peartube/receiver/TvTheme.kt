@@ -47,6 +47,7 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.nativeCanvas
@@ -188,14 +189,17 @@ val TvTopScrim = Brush.verticalGradient(
     0.16f to Color.Transparent,
 )
 
-fun Modifier.tvOpticalFrame(shape: androidx.compose.ui.graphics.Shape = RoundedCornerShape(12.dp)): Modifier =
+fun Modifier.tvPanel(
+    shape: Shape = RoundedCornerShape(18.dp),
+    level: Color = TvCardElevated,
+): Modifier = this
+    .clip(shape)
+    .background(level)
+
+fun Modifier.tvOpticalFrame(shape: Shape = RoundedCornerShape(12.dp)): Modifier =
     this.border(
-        width = 1.dp,
-        brush = Brush.verticalGradient(
-            0f to TvWhite.copy(alpha = 0.16f),
-            0.35f to TvWhite.copy(alpha = 0.06f),
-            1f to TvWhite.copy(alpha = 0.03f),
-        ),
+        width = TvStrokeHairline,
+        color = TvArtEdge,
         shape = shape,
     )
 
@@ -357,8 +361,7 @@ fun TvFocusButton(
     val border by animateColorAsState(
         when {
             focused -> TvWhite
-            primary -> TvPearl.copy(alpha = 0.90f)
-            else -> TvWhite.copy(alpha = 0.14f)
+            else -> Color.Transparent
         },
         label = "tvBtnBorder",
     )
@@ -371,7 +374,7 @@ fun TvFocusButton(
             }
             .clip(CircleShape)
             .background(bg)
-            .border(if (focused) 2.dp else 1.dp, border, CircleShape)
+            .border(TvStrokeFocus, border, CircleShape)
             .tvClickable(
                 enabled = enabled && !busy,
                 onFocused = onFocused,
@@ -411,13 +414,14 @@ fun TvFilterChip(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     badgeDot: Boolean = false,
+    restColor: Color = TvSurface.copy(alpha = 0.82f),
 ) {
     var focused by remember { mutableStateOf(false) }
     val bg by animateColorAsState(
         when {
             focused -> TvPearl
             selected -> TvWhite.copy(alpha = 0.14f)
-            else -> TvSurface.copy(alpha = 0.65f)
+            else -> restColor
         },
         label = "tvChipBg",
     )
@@ -425,7 +429,7 @@ fun TvFilterChip(
         when {
             focused -> TvWhite
             selected -> TvBrandRing.copy(alpha = 0.65f)
-            else -> TvWhite.copy(alpha = 0.12f)
+            else -> Color.Transparent
         },
         label = "tvChipBorder",
     )
@@ -438,7 +442,7 @@ fun TvFilterChip(
             }
             .clip(CircleShape)
             .background(bg)
-            .border(if (focused) 2.dp else 1.dp, border, CircleShape)
+            .border(if (focused) TvStrokeFocus else TvStrokeHairline, border, CircleShape)
             .tvClickable(
                 onFocusChange = { focused = it },
                 onClick = onClick,
@@ -471,6 +475,7 @@ fun TvFocusableCard(
     modifier: Modifier = Modifier,
     padding: Dp = 14.dp,
     shapeRadius: Dp = 14.dp,
+    containerColor: Color = TvCardElevated,
     content: @Composable BoxScope.() -> Unit,
 ) {
     var focused by remember { mutableStateOf(false) }
@@ -482,11 +487,10 @@ fun TvFocusableCard(
                 scaleX = s
                 scaleY = s
             }
-            .clip(shape)
-            .background(if (focused) TvCardElevated else TvSurface.copy(alpha = 0.80f))
+            .tvPanel(shape, if (focused) TvCardElevated else containerColor)
             .border(
-                width = if (focused) 2.dp else 1.dp,
-                color = if (focused) TvPearl.copy(alpha = 0.90f) else TvWhite.copy(alpha = 0.08f),
+                width = if (focused) TvStrokeFocus else 0.dp,
+                color = if (focused) TvPearl.copy(alpha = 0.90f) else Color.Transparent,
                 shape = shape,
             )
             .tvClickable(
@@ -516,7 +520,6 @@ fun TvBadge(
         modifier = modifier
             .clip(RoundedCornerShape(6.dp))
             .background(background)
-            .border(1.dp, color.copy(alpha = 0.28f), RoundedCornerShape(6.dp))
             .padding(horizontal = 8.dp, vertical = 3.dp),
     )
 }
@@ -572,10 +575,10 @@ fun TvTextField(
     Box(
         modifier = modifier
             .clip(RoundedCornerShape(14.dp))
-            .background(if (focused) TvCardElevated else TvSurface.copy(alpha = 0.82f))
+            .background(if (focused) TvCardElevated else TvSurface)
             .border(
-                width = if (focused) 2.dp else 1.dp,
-                color = if (focused) TvPearl else TvWhite.copy(alpha = 0.14f),
+                width = if (focused) TvStrokeFocus else TvStrokeHairline,
+                color = if (focused) TvPearl else TvFieldEdge,
                 shape = RoundedCornerShape(14.dp),
             )
             .pointerInput(Unit) {
@@ -682,16 +685,16 @@ fun TvSwitchRow(
     checked: Boolean,
     onToggle: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
+    containerColor: Color = TvSurface,
 ) {
     var focused by remember { mutableStateOf(false) }
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(14.dp))
-            .background(if (focused) TvCardElevated else TvSurface.copy(alpha = 0.72f))
+            .tvPanel(RoundedCornerShape(14.dp), if (focused) TvCardElevated else containerColor)
             .border(
-                width = if (focused) 2.dp else 1.dp,
-                color = if (focused) TvPearl else TvWhite.copy(alpha = 0.08f),
+                width = if (focused) TvStrokeFocus else 0.dp,
+                color = if (focused) TvPearl else Color.Transparent,
                 shape = RoundedCornerShape(14.dp),
             )
             .tvClickable(
@@ -790,9 +793,7 @@ fun TvModalOverlay(
                     .widthIn(max = maxWidth)
                     .fillMaxWidth(0.92f)
                     .heightIn(max = 620.dp)
-                    .clip(RoundedCornerShape(22.dp))
-                    .background(TvSurface.copy(alpha = 0.97f))
-                    .border(1.dp, TvWhite.copy(alpha = 0.12f), RoundedCornerShape(22.dp))
+                    .tvPanel(RoundedCornerShape(22.dp), TvCardElevated)
                     .pointerInput(Unit) { detectTapGestures { } }
                     .padding(28.dp),
                 verticalArrangement = Arrangement.spacedBy(16.dp),
@@ -832,9 +833,15 @@ fun TvBanner(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(14.dp))
-            .background(if (isError) TvDangerSoft.copy(alpha = 0.94f) else TvSurface.copy(alpha = 0.94f))
-            .border(1.dp, if (isError) TvDanger.copy(alpha = 0.45f) else TvWhite.copy(alpha = 0.14f), RoundedCornerShape(14.dp))
+            .tvPanel(
+                RoundedCornerShape(14.dp),
+                if (isError) TvDangerSoft.copy(alpha = 0.94f) else TvCardElevated.copy(alpha = 0.96f),
+            )
+            .border(
+                width = if (isError) TvStrokeHairline else 0.dp,
+                color = if (isError) TvDanger.copy(alpha = 0.45f) else Color.Transparent,
+                shape = RoundedCornerShape(14.dp),
+            )
             .padding(horizontal = 16.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween,

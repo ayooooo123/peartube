@@ -567,6 +567,7 @@ export const page = `<!doctype html>
   #playerModal { --p-bg:#08090c; --p-surface:#101218; --p-raised:#171a22; --p-line:#232733; --p-text:#f2f4f8; --p-dim:#98a0b3;
     position: fixed; inset: 0; background: var(--p-bg); color: var(--p-text); z-index: 100; display: none; flex-direction: column; overflow: hidden; }
   #playerModal.open { display: flex; }
+  body.player-fs-active > header.top, body.player-fs-active > main, body.player-fs-active > #np, body.player-fs-active > #castBar, body.player-fs-active > #offlineBar { display: none !important; }
   #playerModal .btn { background: rgba(255,255,255,.08); border-color: var(--over-video-edge); color: var(--p-text); min-height: 34px; padding: 0 12px; backdrop-filter: blur(12px); }
   #playerModal .btn:hover:not(:disabled) { background: rgba(255,255,255,.15); }
   #playerModal .btn.primary { background: var(--pearl); border-color: transparent; color: var(--pearl-ink); }
@@ -12052,23 +12053,51 @@ for (const evName of ['pointerover', 'focusin', 'touchstart', 'click']) {
   }, { passive: true })
 }
 
-// Pause unloaded library artwork while the fullscreen player modal is open so HTTP/1.1 sockets
-// stay 100% dedicated to media streaming instead of queuing behind dozens of background posters.
+// Unload background library posters/backdrops and collapse compositor layers behind the
+// fullscreen player modal so Blink frees decoded image/GPU surfaces while watching video.
+let playerSavedScrollY = 0
+function setPlayerFsActive (active) {
+  const body = document.body
+  if (!body) return
+  const wasActive = body.classList.contains('player-fs-active')
+  if (active) {
+    if (!wasActive) {
+      playerSavedScrollY = window.scrollY || document.documentElement?.scrollTop || 0
+      body.classList.add('player-fs-active')
+    }
+  } else if (wasActive) {
+    body.classList.remove('player-fs-active')
+    if (playerSavedScrollY > 0 && typeof window.scrollTo === 'function') {
+      window.scrollTo(0, playerSavedScrollY)
+    }
+    playerSavedScrollY = 0
+  }
+}
 function deferLibraryImagesForPlayer () {
+  const modal = $('playerModal')
+  if (modal && modal.classList.contains('mini')) return
   for (const img of document.querySelectorAll('img')) {
     if (img.closest('#playerModal')) continue
     const src = img.getAttribute('src')
-    if (src && !img.complete) {
+    const srcset = img.getAttribute('srcset')
+    if (src) {
       img.dataset.deferSrc = src
       img.src = ''
       img.removeAttribute('src')
     }
+    if (srcset) {
+      img.dataset.deferSrcset = srcset
+      img.removeAttribute('srcset')
+    }
   }
 }
 function restoreDeferredLibraryImages () {
-  for (const img of document.querySelectorAll('img[data-defer-src]')) {
+  for (const img of document.querySelectorAll('img[data-defer-src], img[data-defer-srcset]')) {
     const src = img.dataset.deferSrc
+    const srcset = img.dataset.deferSrcset
     delete img.dataset.deferSrc
+    delete img.dataset.deferSrcset
+    if (srcset) img.setAttribute('srcset', srcset)
     if (src) img.setAttribute('src', src)
   }
 }
@@ -12095,8 +12124,12 @@ function setMiniPlayer (mini) {
   modal.setAttribute('aria-modal', String(!mini))
   modal.classList.remove('chrome-hidden')
   if (mini) {
+    if (typeof setPlayerFsActive === 'function') setPlayerFsActive(false)
+    if (typeof restoreDeferredLibraryImages === 'function') restoreDeferredLibraryImages()
     if (refreshQueued && !pressing) { refreshQueued = false; setTimeout(refresh, 0) }
   } else {
+    if (typeof deferLibraryImagesForPlayer === 'function') deferLibraryImagesForPlayer()
+    if (typeof setPlayerFsActive === 'function') setPlayerFsActive(true)
     if (!(history.state && history.state.player === playerState)) {
       playerState = ++playerSeq
       history.pushState({ ...history.state, player: playerState }, '')
@@ -12757,6 +12790,7 @@ function closePlayer (opts = {}) {
   p.subCues.length = 0
   p.lastSubBmp = null
   p.lastSubRect = null
+  p.subIdleSinceMs = 0
   p.imgData = null
   p.nextAudioFrame = 0
   p.nextAudioCtxTime = 0
@@ -12815,6 +12849,10 @@ function closePlayer (opts = {}) {
     yuvGl.w = 0
     yuvGl.h = 0
   }
+  if (!opts.transitioning) {
+    setPlayerFsActive(false)
+    restoreDeferredLibraryImages()
+  }
   playerOpener = null
   // Focus goes back to what opened the player, whichever way it closed (its own control, Escape, or Back).
   let back = opener
@@ -12822,7 +12860,6 @@ function closePlayer (opts = {}) {
   if (back && back.isConnected && !opts.noFocus) back.focus({ preventScroll: true })
   if (!opts.keepEntry && drop) history.back()
   if (!opts.keepEntry) {
-    restoreDeferredLibraryImages()
     clearTimeout(workerIdleTimer)
     const idleMs = lastWorkerWasmBytes > WORKER_BLOAT_BYTES ? 3000 : 15000
     workerIdleTimer = setTimeout(() => {
@@ -12876,8 +12913,7 @@ function openPlayer (entry, at = 0) {
     player.audioCtx = null
     player.gainNode = null
   }
-  closePlayer({ keepEntry: true, keepQueue: true, keepAudio: true })
-  deferLibraryImagesForPlayer()
+  closePlayer({ keepEntry: true, keepQueue: true, keepAudio: true, transitioning: true })
   playerOpener = opener
   // One sound at a time: a film or a clip pauses the album, which stays on its bar to resume after.
   if (audioEl && !audioEl.paused) {
@@ -12994,6 +13030,8 @@ function openPlayer (entry, at = 0) {
   $('playerModal').classList.remove('mini', 'chrome-hidden')
   $('playerModal').setAttribute('aria-modal', 'true')
   $('playerModal').classList.add('open')
+  deferLibraryImagesForPlayer()
+  setPlayerFsActive(true)
   showPlayerChrome()
   // Back closes the player and leaves the view under it; a second film in the same player reuses its entry.
   if (wasOpen && history.state && history.state.player) {
@@ -14205,6 +14243,22 @@ function openPlayer (entry, at = 0) {
               p.mseNewEnd = p.mseNewEnd === null ? doneItem.end : Math.max(p.mseNewEnd, doneItem.end)
             }
           }
+          if (
+            doneItem &&
+            doneItem.type === 'mseSeg' &&
+            !doneItem.merged &&
+            doneItem.buf instanceof ArrayBuffer &&
+            doneItem.buf.byteLength > 0 &&
+            doneItem.buf.byteLength <= 6 * 1024 * 1024
+          ) {
+            const recycleBuf = doneItem.buf
+            doneItem.buf = null
+            try {
+              worker.postMessage({ cmd: 'recycleMse', buf: recycleBuf }, [recycleBuf])
+            } catch (err) {
+              console.debug('recycleMse failed:', err)
+            }
+          }
           if (p.rebufferDebounceTimer && mseBufferedAhead(video.currentTime > 0 ? video.currentTime : currentMediaTime()) >= 0.12) {
             clearTimeout(p.rebufferDebounceTimer)
             p.rebufferDebounceTimer = 0
@@ -14289,14 +14343,19 @@ function openPlayer (entry, at = 0) {
     if (!allowBatch || !first.buf || first.type !== segType || queue.length === 0) {
       return { item: first, batch: [first] }
     }
+    const getByteLen = (it) => {
+      if (typeof it.byteLen === 'number') return it.byteLen
+      if (it.buf) return it.buf.byteLength || 0
+      return 0
+    }
     const batch = [first]
-    let totalBytes = first.buf.byteLength || 0
+    let totalBytes = getByteLen(first)
     let curEnd = typeof first.end === 'number' && Number.isFinite(first.end) ? first.end : null
     while (queue.length > 0) {
       const nxt = queue[0]
       if (!nxt || !nxt.buf || nxt.type !== segType) break
       if (nxt.seq && nxt.seq !== first.seq) break
-      const nxtBytes = nxt.buf.byteLength || 0
+      const nxtBytes = getByteLen(nxt)
       if (nxtBytes <= 0 || totalBytes + nxtBytes > maxBytes) break
       if (curEnd !== null && typeof nxt.start === 'number' && Number.isFinite(nxt.start) && Math.abs(nxt.start - curEnd) > 0.15) {
         break
@@ -14310,7 +14369,10 @@ function openPlayer (entry, at = 0) {
     const merged = new Uint8Array(totalBytes)
     let off = 0
     for (let i = 0; i < batch.length; i++) {
-      const view = batch[i].buf instanceof Uint8Array ? batch[i].buf : new Uint8Array(batch[i].buf)
+      const len = getByteLen(batch[i])
+      const view = batch[i].buf instanceof Uint8Array
+        ? batch[i].buf.subarray(0, len)
+        : new Uint8Array(batch[i].buf, 0, len)
       merged.set(view, off)
       off += view.byteLength
     }
@@ -14322,6 +14384,8 @@ function openPlayer (entry, at = 0) {
         start: first.start,
         end: last.end,
         buf: merged.buffer,
+        byteLen: totalBytes,
+        merged: true,
         retries: first.retries || 0
       },
       batch
@@ -14394,10 +14458,20 @@ function openPlayer (entry, at = 0) {
       const taken = takeMseBatch(p.mseQueue, 'mseSeg', p.seq, 4 * 1024 * 1024, !p.mseQuotaBackpressure)
       if (!taken) break
       const { item, batch } = taken
-      const buf = (item && item.buf) ? item.buf : item
+      const rawBuf = (item && item.buf) ? item.buf : item
+      let appendBuf = rawBuf
+      if (
+        rawBuf instanceof ArrayBuffer &&
+        item &&
+        typeof item.byteLen === 'number' &&
+        item.byteLen >= 0 &&
+        item.byteLen < rawBuf.byteLength
+      ) {
+        appendBuf = new Uint8Array(rawBuf, 0, item.byteLen)
+      }
       try {
         p.mseInFlightItem = (item && item.buf) ? item : null
-        p.sb.appendBuffer(buf)
+        p.sb.appendBuffer(appendBuf)
       } catch (err) {
         p.mseInFlightItem = null
         // High-bitrate 4K remuxes can brush SourceBuffer QuotaExceededError on bitrate spikes; ask Rust
@@ -14409,8 +14483,8 @@ function openPlayer (entry, at = 0) {
             lead.retries = (lead.retries || 0) + 1
             retries = lead.retries
           } else {
-            buf.__retries = (buf.__retries || 0) + 1
-            retries = buf.__retries
+            rawBuf.__retries = (rawBuf.__retries || 0) + 1
+            retries = rawBuf.__retries
           }
           p.mseQuotaBackpressure = true
           if (p.staleMseRange || p.sb.buffered.length > 1) {
@@ -14452,15 +14526,22 @@ function openPlayer (entry, at = 0) {
     const dur = p.duration || p.manifest?.duration || 0
     const totalBytes = p.entry?.size || 0
     const mediaBps = (totalBytes > 0 && dur > 0) ? (totalBytes / dur) : 0
-    const triggerSec = mediaBps >= 5_000_000 ? 6.5 : 8.5
+    const highBitrate = mediaBps >= 5_000_000
+    const triggerSec = highBitrate ? 3.0 : 6.0
+    const keepBehind = highBitrate ? 1.5 : 3.0
     const b0 = p.sb.buffered.start(0)
     if (now - b0 <= triggerSec) return false
-    const cut = safeMseEvictCut(now, 4.0)
+    const cut = safeMseEvictCut(now, keepBehind)
     const safeCut = (typeof video !== 'undefined' && video && Number.isFinite(video.currentTime) && video.currentTime > 0)
       ? Math.min(cut, video.currentTime - 0.5)
       : cut
     if (safeCut > b0 + 0.5) {
-      try { p.sb.remove(0, safeCut); return true } catch (err) { void err }
+      try {
+        p.sb.remove(0, safeCut)
+        return true
+      } catch (err) {
+        console.debug('evictMseVideoRange remove failed:', err)
+      }
     }
     return false
   }
@@ -14471,30 +14552,66 @@ function openPlayer (entry, at = 0) {
       const { start, end } = p.staleMseAudioRange
       p.staleMseAudioRange = null
       if (end <= now - 2 || start >= now + 6) {
-        try { p.audioSb.remove(start, end); return true } catch (err) { void err }
+        try {
+          p.audioSb.remove(start, end)
+          return true
+        } catch (err) {
+          console.debug('evictMseAudioRange stale remove failed:', err)
+        }
       } else if (start < now - 2) {
-        try { p.audioSb.remove(start, now - 2); return true } catch (err) { void err }
+        try {
+          p.audioSb.remove(start, now - 2)
+          return true
+        } catch (err) {
+          console.debug('evictMseAudioRange stale trim failed:', err)
+        }
       }
     }
     if (p.audioSb.buffered.length > 1) {
       for (let i = 0; i < p.audioSb.buffered.length; i++) {
         const bs = p.audioSb.buffered.start(i), be = p.audioSb.buffered.end(i)
         if (be < now - 2 || bs > now + 6 || (force && bs > now + 2)) {
-          try { p.audioSb.remove(bs, be); return true } catch (err) { void err }
+          try {
+            p.audioSb.remove(bs, be)
+            return true
+          } catch (err) {
+            console.debug('evictMseAudioRange disjoint remove failed:', err)
+          }
         }
       }
     }
     const b0 = p.audioSb.buffered.start(0)
-    if (now - b0 > (force ? 4.0 : 6.0)) {
-      const cut = Math.max(b0 + 0.5, now - 4.0)
+    const dur = p.duration || p.manifest?.duration || 0
+    const totalBytes = p.entry?.size || 0
+    const highBitrate = totalBytes > 0 && dur > 0 && (totalBytes / dur) >= 5_000_000
+    let audioTrigger = 6.0
+    let audioKeep = 4.0
+    if (highBitrate) {
+      audioTrigger = force ? 2.5 : 3.5
+      audioKeep = 1.5
+    } else if (force) {
+      audioTrigger = 4.0
+    }
+    if (now - b0 > audioTrigger) {
+      const cut = Math.max(b0 + 0.5, now - audioKeep)
       if (cut > b0 + 0.2 && cut < now - 0.5) {
-        try { p.audioSb.remove(0, cut); return true } catch (err) { void err }
+        try {
+          p.audioSb.remove(0, cut)
+          return true
+        } catch (err) {
+          console.debug('evictMseAudioRange trim failed:', err)
+        }
       }
     }
     if (force && now - b0 > 1.5) {
       const cut = now - 1.0
       if (cut > b0 + 0.2) {
-        try { p.audioSb.remove(0, cut); return true } catch (err) { void err }
+        try {
+          p.audioSb.remove(0, cut)
+          return true
+        } catch (err) {
+          console.debug('evictMseAudioRange force trim failed:', err)
+        }
       }
     }
     return false
@@ -14749,12 +14866,16 @@ function openPlayer (entry, at = 0) {
         if (typeof m.netBps === 'number' && m.netBps > 0) p.measuredNetBps = m.netBps
         if (typeof m.srttMs === 'number' && m.srttMs > 0) p.measuredSrttMs = m.srttMs
       }
+      let segByteLen = 0
+      if (typeof m.byteLen === 'number') segByteLen = m.byteLen
+      else if (m.buf) segByteLen = m.buf.byteLength
       p.mseQueue.push({
         type: m.type,
         seq: m.seq || p.seq,
         start: typeof m.start === 'number' ? m.start : null,
         end: typeof m.end === 'number' ? m.end : null,
         buf: m.buf,
+        byteLen: segByteLen,
         retries: 0
       })
       drainMseQueue()
@@ -15158,6 +15279,7 @@ function openPlayer (entry, at = 0) {
       p.lastSubBmp = activeBmp
       const hasPixels = Boolean(activeBmp && activeBmp.w > 0 && activeBmp.h > 0)
       if (hasPixels) {
+        p.subIdleSinceMs = 0
         const dims = clampSubCanvasDims(activeBmp.cw, activeBmp.ch)
         let resized = false
         if (subCanvas.width !== dims.w || subCanvas.height !== dims.h) {
@@ -15200,6 +15322,16 @@ function openPlayer (entry, at = 0) {
         }
         p.lastSubRect = null
         if (subCanvas.style && subCanvas.style.visibility !== 'hidden') subCanvas.style.visibility = 'hidden'
+        if (typeof performance !== 'undefined' && subCanvas.width > 0 && subCanvas.height > 0) {
+          p.subIdleSinceMs = performance.now()
+        }
+      }
+    } else if (!activeBmp && p.subIdleSinceMs > 0 && subCanvas.width > 0 && subCanvas.height > 0) {
+      if (typeof performance !== 'undefined' && (performance.now() - p.subIdleSinceMs) > 2000) {
+        subCanvas.width = 0
+        subCanvas.height = 0
+        p.lastSubRect = null
+        p.subIdleSinceMs = 0
       }
     }
 

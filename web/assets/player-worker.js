@@ -68,6 +68,7 @@ let ABI = null
 let cropProbe = null
 const freeVideoPool = []
 const freeAudioPool = []
+const freeMsePool = []
 
 // 2 MiB block cache bytes, head probe, partial sync window, LRU eviction, and read-ahead yield
 // are owned inside WASM linear memory by Rust's `StreamCache` (`pt_cache_*` in `web/src/controller.rs`).
@@ -77,7 +78,7 @@ const TAIL_PROBE_BYTES = 256 * 1024
 const SEEK_PROBE_SPAN = 512 * 1024
 const STREAM_CHUNK_FLUSH = 64 * 1024
 const STARTUP_CHUNK_FLUSH = 16 * 1024
-const WORKER_LOOKAHEAD_BLOCKS = 18
+const WORKER_LOOKAHEAD_BLOCKS = 7
 let prewarmCache = null
 let seekPrewarm = null
 const hiddenPrefetchInFlight = new Map()
@@ -209,7 +210,7 @@ const DEFER_TAIL_MAX_SPAN = 16 * 1024 * 1024
 const CONTINUOUS_BACKPRESSURE_BYTES = 20 * 1024 * 1024
 const CONTINUOUS_PRECONFIG_CAP_BYTES = 4 * 1024 * 1024
 const PARALLEL_AHEAD_CONCURRENCY = 5
-const PARALLEL_LOOKAHEAD_BLOCKS = 14
+const PARALLEL_LOOKAHEAD_BLOCKS = 6
 const SEEK_STRIPE_BYTES = 640 * 1024
 const SEEK_STRIPE_CONCURRENCY = 4
 const CUE_SEARCH_SLICE = 64 * 1024
@@ -1973,6 +1974,7 @@ function appendPartialInRust (start, u8) {
 
 function recordThroughput (bytes, elapsedMs) {
   netEst.recordTransfer(bytes, elapsedMs)
+  syncNetBpsToRust()
 }
 
 function onFetchHealthy () {
@@ -3074,8 +3076,19 @@ function readAtSync (offset, dstPtr, len) {
   // reads never re-download [0..bOff] quadratically.
   if (streamingMode) {
     const streamSockets = (continuousStream && !continuousStream.done && !continuousStream.ctl.signal.aborted) ? 1 : 0
-    if (countActiveWorkerSockets() + streamSockets >= 5) {
-      abortWorkerPrefetch()
+    while (countActiveWorkerSockets() + streamSockets >= 5 && workerInFlight.size > 0) {
+      let farKey = null
+      let farIdx = -1
+      for (const [k, ent] of workerInFlight.entries()) {
+        if ((ent.idx | 0) >= farIdx) {
+          farIdx = ent.idx | 0
+          farKey = k
+        }
+      }
+      if (farKey === null) break
+      const ent = workerInFlight.get(farKey)
+      workerInFlight.delete(farKey)
+      cancelInFlightEntry(ent)
     }
   }
   const blockStart = bIdx * STREAM_BLOCK
@@ -3316,11 +3329,19 @@ function readHeadFromWasm (prev) {
   }
 }
 
+function syncNetBpsToRust () {
+  const linkBps = netEst.effectiveLinkBps()
+  if (linkBps > 0 && wasm?.pt_ctrl_set_net_bps) {
+    wasm.pt_ctrl_set_net_bps(linkBps)
+  }
+}
+
 function syncMediaBpsToRust () {
   const mediaBps = netEst.mediaBytesPerSec()
   if (mediaBps > 0 && wasm?.pt_ctrl_set_media_bps) {
     wasm.pt_ctrl_set_media_bps(mediaBps)
   }
+  syncNetBpsToRust()
 }
 
 async function upgradeToFullWasm () {
@@ -3900,8 +3921,7 @@ function pump () {
       const exact = n === ab.byteLength ? ab : ab.slice(0, n)
       self.postMessage({ type: 'mseInit', seq, buf: exact }, [exact])
     } else if (code === ABI.step.mseSegment) {
-      const { ab, len: n } = copyPooledSlice([], ptr, len)
-      const exact = n === ab.byteLength ? ab : ab.slice(0, n)
+      const { ab, len: n } = copyPooledSlice(freeMsePool, ptr, len)
       const keyPts = w !== 0xffffffff ? (w / 1000) : null
       const cap = useFast ? maxEvictCap : (wasm.pt_ctrl_max_evict_cap ? wasm.pt_ctrl_max_evict_cap(dur, 1.5) : 0)
       const wasmBytes = wasm && wasm.memory ? wasm.memory.buffer.byteLength : 0
@@ -3915,8 +3935,9 @@ function pump () {
         netBps: netEst.effectiveLinkBps(),
         srttMs: netEst.srttMs,
         wasmBytes,
-        buf: exact
-      }, [exact])
+        buf: ab,
+        byteLen: n
+      }, [ab])
     } else if (code === ABI.step.mseAudioInit) {
       const { ab, len: n } = copyPooledSlice([], ptr, len)
       const exact = n === ab.byteLength ? ab : ab.slice(0, n)
@@ -4182,6 +4203,7 @@ async function handleCmd (msg) {
     closeWebCodecs()
     freeVideoPool.length = 0
     freeAudioPool.length = 0
+    freeMsePool.length = 0
     if (wasm) {
       try { wasm.pt_close() } catch (err) { void err }
     }
@@ -4419,7 +4441,7 @@ async function handleCmd (msg) {
     const cropReadbacks = Number((stats >> 32n) & 0xffffffffn)
     const streamCropSame = Number(stats & 0xffffffffn)
     const blocks = wasm?.pt_cache_block_count ? (wasm.pt_cache_block_count() >>> 0) : 0
-    self.postMessage({ type: 'mem', tier: wasmTier, wasm: wasm && wasm.memory ? wasm.memory.buffer.byteLength : 0, blocks, videoPool: freeVideoPool.length, audioPool: freeAudioPool.length, pageHidden, cropReadbacks, streamCropSame })
+    self.postMessage({ type: 'mem', tier: wasmTier, wasm: wasm && wasm.memory ? wasm.memory.buffer.byteLength : 0, blocks, videoPool: freeVideoPool.length, audioPool: freeAudioPool.length, msePool: freeMsePool.length, pageHidden, cropReadbacks, streamCropSame })
   } else if (msg.cmd === 'block') {
     if (msg.buf && msg.buf.byteLength > 0) storeBlockInRust(Number(msg.block) || 0, new Uint8Array(msg.buf))
   } else if (msg.cmd === 'close') {
@@ -4460,6 +4482,7 @@ async function handleCmd (msg) {
     wcSetupHint = null
     freeVideoPool.length = 0
     freeAudioPool.length = 0
+    freeMsePool.length = 0
     closeWebCodecs()
     wasm?.pt_cache_clear_all?.()
     if (wasm) {
@@ -4559,6 +4582,7 @@ function applyClock (msg) {
   if (wasm && wasm.pt_ctrl_apply_clock) {
     wasm.pt_ctrl_apply_clock(t, nowWall(), clockPlaying ? 1 : 0, vSec, aSec)
   }
+  syncNetBpsToRust()
   if (useMse && typeof msg.vt === 'number' && wasm && wasm.pt_ctrl_mse_tick) {
     const rc = wasm.pt_ctrl_mse_tick(
       t >= 0 ? t : workerMediaTime(),
@@ -4718,6 +4742,19 @@ self.onmessage = ev => {
   }
   if (msg.cmd === 'recycleAudio') {
     recyclePool(freeAudioPool, msg.buf, 32)
+    return
+  }
+  if (msg.cmd === 'recycleMse') {
+    const ab = msg.buf
+    if (ab && ab.byteLength > 0 && ab.byteLength <= 6 * 1024 * 1024) {
+      if (freeMsePool.length < 2) {
+        freeMsePool.push(ab)
+      } else {
+        let minIdx = 0
+        if (freeMsePool[1].byteLength < freeMsePool[0].byteLength) minIdx = 1
+        if (ab.byteLength > freeMsePool[minIdx].byteLength) freeMsePool[minIdx] = ab
+      }
+    }
     return
   }
   if (msg.cmd === 'block') {

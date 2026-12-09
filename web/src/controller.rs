@@ -5,7 +5,7 @@ use crate::VideoOutputMode;
 use std::cell::RefCell;
 
 pub const STREAM_BLOCK_BYTES: u64 = 2 * 1024 * 1024;
-const HEAD_PROBE_KEEP_BYTES: usize = 512 * 1024;
+const HEAD_PROBE_KEEP_BYTES: usize = 768 * 1024;
 const TAIL_PROBE_MAX_BYTES: usize = 16 * 1024 * 1024;
 const MAX_PARTIAL_BYTES: usize = 8 * 1024 * 1024;
 const MAX_PREWARM_BYTES: usize = 6 * 1024 * 1024;
@@ -251,7 +251,7 @@ impl StreamCache {
         }
     }
 
-    /// Keeps up to `HEAD_PROBE_KEEP_BYTES` (512 KiB) of container header in `head_probe` while
+    /// Keeps up to `HEAD_PROBE_KEEP_BYTES` (256 KiB) of container header in `head_probe` while
     /// storing the full block 0 once in `blocks`, avoiding a duplicate 2 MiB heap copy on `open`.
     pub(crate) fn put_head_bytes(&mut self, bytes: &[u8]) {
         let keep = bytes.len().min(HEAD_PROBE_KEEP_BYTES);
@@ -438,11 +438,37 @@ impl StreamCache {
     }
 
     fn select_evict_slot(&self) -> Option<usize> {
-        self.blocks
-            .iter()
-            .enumerate()
-            .filter(|(_, b)| !self.is_protected_block(b.idx) && (b.idx as i32) < self.last_posted_block)
-            .min_by_key(|(_, b)| b.stamp)
+        let cur_block = (self.last_read_offset >= 0)
+            .then(|| (self.last_read_offset as u64 / STREAM_BLOCK_BYTES) as u32);
+        // Prioritize already-consumed blocks (strictly behind cur_block - 1) so the 10-block cache
+        // operates as a true zero-waste streaming ring without evicting ahead blocks prematurely.
+        cur_block
+            .and_then(|cb| {
+                self.blocks
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, b)| !self.is_protected_block(b.idx) && b.idx.saturating_add(1) < cb)
+                    .min_by_key(|(_, b)| b.stamp)
+            })
+            .or_else(|| {
+                self.blocks
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, b)| {
+                        !self.is_protected_block(b.idx) && (b.idx as i32) < self.last_posted_block
+                    })
+                    .min_by_key(|(_, b)| b.stamp)
+            })
+            .or_else(|| {
+                self.blocks
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, b)| {
+                        !self.is_protected_block(b.idx)
+                            && cur_block.is_none_or(|cb| b.idx != cb)
+                    })
+                    .min_by_key(|(_, b)| b.stamp)
+            })
             .or_else(|| {
                 self.blocks
                     .iter()
@@ -1058,7 +1084,7 @@ const POST_SEEK_GRACE_MS: f64 = 600.0;
 
 pub const PREFETCH_IN_FLIGHT: usize = 6;
 pub const PREFETCH_LOOKAHEAD_BLOCKS: usize = 24;
-pub const MAX_CACHE_BLOCKS: usize = 24;
+pub const MAX_CACHE_BLOCKS: usize = 10;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct MseTickAction {
@@ -1103,6 +1129,8 @@ pub(crate) struct PlayerController {
     /// Estimated stream byte rate in bytes/sec (e.g. `file_size / duration_secs`), used to cap
     /// MSE forward buffer and tighten backbuffer eviction on high-bitrate 4K streams.
     pub(crate) media_bps: f64,
+    /// Measured effective network link byte rate in bytes/sec from `netEst.effectiveLinkBps()`.
+    pub(crate) net_bps: f64,
 }
 
 impl PlayerController {
@@ -1256,6 +1284,21 @@ impl PlayerController {
         self.media_bps = if bps.is_finite() && bps > 0.0 { bps } else { 0.0 };
     }
 
+    pub(crate) fn set_net_bps(&mut self, bps: f64) {
+        self.net_bps = if bps.is_finite() && bps > 0.0 { bps } else { 0.0 };
+    }
+
+    pub(crate) fn mse_max_video_secs(&self) -> f64 {
+        if self.media_bps <= 0.0 {
+            return 14.0;
+        }
+        if self.media_bps >= 5_000_000.0 && self.net_bps > self.media_bps * 1.35 {
+            (30_000_000.0 / self.media_bps).clamp(3.0, 12.0)
+        } else {
+            (48_000_000.0 / self.media_bps).clamp(5.0, 14.0)
+        }
+    }
+
     pub(crate) fn apply_clock(
         &mut self,
         media_time: f64,
@@ -1292,17 +1335,20 @@ impl PlayerController {
             return false;
         }
         let max_video = match self.video_mode {
-            VideoOutputMode::Mse => {
-                if self.media_bps > 0.0 {
-                    (48_000_000.0 / self.media_bps).clamp(5.0, 14.0)
-                } else {
-                    14.0
-                }
-            }
+            VideoOutputMode::Mse => self.mse_max_video_secs(),
             VideoOutputMode::WebCodecs => 5.0,
             VideoOutputMode::Software => 2.5,
         };
-        let max_audio = if self.page_hidden { 6.5 } else { 6.0 };
+        let max_audio = if self.page_hidden {
+            6.5
+        } else if self.video_mode == VideoOutputMode::Mse
+            && self.media_bps >= 5_000_000.0
+            && self.net_bps > self.media_bps * 1.35
+        {
+            (max_video + 0.5).min(6.0)
+        } else {
+            6.0
+        };
         let since_credit = if self.clock_playing {
             ((now_wall_ms - self.last_credit_wall_ms) / 1000.0).clamp(0.0, 30.0)
         } else {
@@ -1371,9 +1417,9 @@ impl PlayerController {
     ) -> MseTickAction {
         let max_evict_cap = self.max_safe_evict_cap(now, 1.5);
         let (evict_trigger, keep_behind) = if self.media_bps >= 5_000_000.0 {
-            (6.0, 3.5)
+            (3.0, 1.5)
         } else {
-            (8.0, 4.0)
+            (6.0, 3.0)
         };
         let evict_to = if b0.is_finite() && now - b0 > evict_trigger {
             self.safe_mse_evict_cut(now, keep_behind, b0, b_end)
@@ -1686,9 +1732,9 @@ mod tests {
         assert!((act1.playback_rate - 0.98).abs() < 1e-6);
         assert!(!act1.exit_rebuffer);
 
-        // Stalled MSE with 0.5s drift at now = 18.0s (b0 = 0.0s, active_kf = 16.0s) -> evicts to 14.0s and snaps to 18.0s.
+        // Stalled MSE with 0.5s drift at now = 18.0s (b0 = 0.0s, active_kf = 16.0s) -> evicts to 15.0s and snaps to 18.0s.
         let act2 = ctrl.evaluate_mse_tick(18.0, 17.4, 0.0, 28.0, 2, true, true, 180.0, false, 10.0, 4.0, false);
-        assert!((act2.evict_to - 14.0).abs() < 1e-6);
+        assert!((act2.evict_to - 15.0).abs() < 1e-6);
         assert!((act2.snap_to - 18.0).abs() < 1e-6);
         assert!((act2.max_evict_cap - 15.95).abs() < 1e-6);
 
@@ -1842,8 +1888,8 @@ mod tests {
         let tail_start = stream_len - (8 * 1024 * 1024);
         cache.put_tail_bytes(tail_start, &vec![0xAB; 8 * 1024 * 1024]);
         assert!(cache.has_tail_covering(tail_start, stream_len));
-        // Pinned head_probe keeps up to 512 KiB (container header/Tracks) across LRU churn.
-        let big_head = vec![0xCD; 512 * 1024];
+        // Pinned head_probe keeps up to 768 KiB (e.g. 550 KiB UHD MKV header/attachments) across LRU churn.
+        let big_head = vec![0xCD; 1024 * 1024];
         cache.put_head_bytes(&big_head);
         for idx in 1..80u32 {
             let _ = cache.put_block_bytes(idx, &[idx as u8; 64]);
@@ -1851,8 +1897,9 @@ mod tests {
         let mut buf = [0u8; 32];
         assert_eq!(cache.read_cached(tail_start + 1024, &mut buf, false), 32);
         assert_eq!(buf, [0xAB; 32]);
-        assert_eq!(cache.read_cached(400 * 1024, &mut buf, false), 32);
+        assert_eq!(cache.read_cached(600 * 1024, &mut buf, false), 32);
         assert_eq!(buf, [0xCD; 32]);
+        assert_eq!(cache.read_cached(800 * 1024, &mut buf, false), 0);
 
         // Boundary guard: within 384 KiB of end of complete block 10 while block 11 is in-flight
         // with 0 bytes arrived -> yield instead of crossing into block 11 and firing a duplicate sync XHR.
@@ -2096,45 +2143,54 @@ mod tests {
     }
 
     #[test]
-    fn stream_cache_24_blocks_total_bytes_capacity_release_and_would_block_miss() {
-        assert_eq!(MAX_CACHE_BLOCKS, 24);
+    fn stream_cache_10_blocks_total_bytes_capacity_release_and_would_block_miss() {
+        assert_eq!(MAX_CACHE_BLOCKS, 10);
         let mut cache = StreamCache::default();
         assert_eq!(cache.total_bytes(), 0);
 
-        // Fill all 24 block slots with 1024-byte blocks and verify total_bytes tracks them.
-        for idx in 0..24u32 {
+        // Fill all 10 block slots with 1024-byte blocks and verify total_bytes tracks them.
+        for idx in 0..MAX_CACHE_BLOCKS as u32 {
             assert_eq!(cache.put_block_bytes(idx, &vec![idx as u8; 1024]), -1);
         }
-        assert_eq!(cache.block_count(), 24);
-        assert_eq!(cache.total_bytes(), 24 * 1024);
+        assert_eq!(cache.block_count(), MAX_CACHE_BLOCKS as u32);
+        let base_bytes = (MAX_CACHE_BLOCKS * 1024) as u32;
+        assert_eq!(cache.total_bytes(), base_bytes);
 
         // Zero-copy direct-write slots for tail, prewarm, and partial.
         let tptr = cache.alloc_tail_slot(90_000, 4096);
         assert!(!tptr.is_null());
         assert_eq!(cache.commit_tail_slot(90_000, 4096), 4096);
         assert!(cache.has_tail_probe());
-        assert!(cache.total_bytes() >= 24 * 1024 + 4096);
+        assert!(cache.total_bytes() >= base_bytes + 4096);
         cache.clear_tail_probe();
         assert!(!cache.has_tail_probe());
-        assert_eq!(cache.total_bytes(), 24 * 1024);
+        assert_eq!(cache.total_bytes(), base_bytes);
 
         let pw_ptr = cache.alloc_prewarm_slot(50_000, 8192);
         assert!(!pw_ptr.is_null());
         assert_eq!(cache.commit_prewarm_slot(50_000, 8192), 8192);
-        assert_eq!(cache.total_bytes(), 24 * 1024 + 8192);
+        assert_eq!(cache.total_bytes(), base_bytes + 8192);
         cache.clear_prewarm();
         assert_eq!(cache.seek_prewarm_data.capacity(), 0);
-        assert_eq!(cache.total_bytes(), 24 * 1024);
+        assert_eq!(cache.total_bytes(), base_bytes);
 
         let p_ptr = cache.alloc_partial_slot(500 * STREAM_BLOCK_BYTES, 2048);
         assert!(!p_ptr.is_null());
         assert_eq!(cache.commit_partial_slot(500 * STREAM_BLOCK_BYTES, 2048), 2048);
-        assert_eq!(cache.total_bytes(), 24 * 1024 + 2048);
+        assert_eq!(cache.total_bytes(), base_bytes + 2048);
         // Reading past partial_end drops partial_data and frees its capacity immediately.
         let mut tmp = [0u8; 16];
         assert_eq!(cache.read_cached(500 * STREAM_BLOCK_BYTES + 2048, &mut tmp, true), 0);
         assert_eq!(cache.partial_data.capacity(), 0);
-        assert_eq!(cache.total_bytes(), 24 * 1024);
+        assert_eq!(cache.total_bytes(), base_bytes);
+
+        // Consumed-block-first streaming ring eviction: when cur_block = 5 (last_read_offset in block 5)
+        // and block 6..9 were fetched ahead, evict_lru prioritizes blocks with idx + 1 < cur_block
+        // (0..3) even if block 3 was read more recently than an untouched ahead block.
+        cache.last_posted_block = 0;
+        cache.last_read_offset = (5 * STREAM_BLOCK_BYTES + 64) as i64;
+        let evicted = cache.put_block_bytes(10, &[10u8; 1024]);
+        assert!(evicted >= 0 && evicted <= 3, "must evict already-consumed block (< cur_block - 1), got {evicted}");
 
         // WouldBlock miss recording and reset.
         assert!(!cache.had_miss());
@@ -2192,22 +2248,44 @@ mod tests {
         ctrl.on_mse_segment(4.8, 5.2, 4_000);
         assert!(ctrl.buffered_ahead(1000.0, 0.0, 0), "5.2s >= 5.0s floor");
 
-        // Mid-bitrate (< 5 MB/s) tightens backbuffer eviction to trigger > 8.0s and trim to now - 4.0s.
+        // Healthy LAN on 80 Mbps 4K (net_bps > media_bps * 1.35) tightens forward cap to 30 MB / 10 MB/s = 3.0 s
+        // and pairs audio horizon at (max_video + 0.5) = 3.5 s so interleaved containers stop pumping promptly.
+        ctrl.reset(0.0, 1000.0, true, true, VideoOutputMode::Mse);
+        ctrl.apply_clock(0.0, 1000.0, true, 0.0, 0.0);
+        ctrl.set_media_bps(10_000_000.0);
+        ctrl.set_net_bps(40_000_000.0);
+        assert!((ctrl.mse_max_video_secs() - 3.0).abs() < 1e-6);
+        ctrl.on_audio_chunk(48_000, 48_000 * 4);
+        ctrl.on_mse_segment(0.0, 2.8, 0);
+        assert!(!ctrl.buffered_ahead(1000.0, 0.0, 0), "2.8s < 3.0s on healthy LAN 4K");
+        ctrl.on_mse_segment(2.8, 3.1, 2_800);
+        assert!(ctrl.buffered_ahead(1000.0, 0.0, 0), "3.1s video + 4s audio >= 3.0s/3.5s cap on healthy LAN 4K");
+
+        // Tight link (net_bps <= media_bps * 1.35) keeps the safer 5.0 s floor.
+        ctrl.set_net_bps(12_000_000.0);
+        assert!((ctrl.mse_max_video_secs() - 5.0).abs() < 1e-6);
+        ctrl.set_net_bps(0.0);
+
+        // Mid-bitrate (< 5 MB/s) tightens backbuffer eviction to trigger > 6.0s and trim to now - 3.0s.
         ctrl.reset(0.0, 1000.0, true, true, VideoOutputMode::Mse);
         ctrl.set_media_bps(3_500_000.0);
         for kf in [0.0, 2.0, 4.0, 6.0, 8.0, 10.0] {
             ctrl.on_mse_segment(kf, kf + 2.0, (kf * 1000.0) as u32);
         }
+        let act_mid_early = ctrl.evaluate_mse_tick(5.5, 5.5, 0.0, 14.0, 4, false, true, 180.0, false, 8.5, 4.0, false);
+        assert_eq!(act_mid_early.evict_to, 0.0, "5.5s <= 6.0s trigger on < 5 MB/s must not evict yet");
         let act_mid = ctrl.evaluate_mse_tick(9.5, 9.5, 0.0, 14.0, 4, false, true, 180.0, false, 4.5, 4.0, false);
-        assert!((act_mid.evict_to - 5.5).abs() < 1e-6, "expected evict_to=5.5 (9.5 - 4.0), got {}", act_mid.evict_to);
+        assert!((act_mid.evict_to - 6.5).abs() < 1e-6, "expected evict_to=6.5 (9.5 - 3.0), got {}", act_mid.evict_to);
 
-        // High-bitrate (>= 5 MB/s) tightens backbuffer eviction to trigger > 6.0s and trim to now - 3.5s.
+        // High-bitrate (>= 5 MB/s) tightens backbuffer eviction to trigger > 3.0s and trim to now - 1.5s.
         ctrl.reset(0.0, 1000.0, true, true, VideoOutputMode::Mse);
         ctrl.set_media_bps(10_000_000.0);
         for kf in [0.0, 2.0, 4.0, 6.0, 8.0, 10.0] {
             ctrl.on_mse_segment(kf, kf + 2.0, (kf * 1000.0) as u32);
         }
+        let act_hi_early = ctrl.evaluate_mse_tick(2.8, 2.8, 0.0, 14.0, 4, false, true, 180.0, false, 11.2, 4.0, false);
+        assert_eq!(act_hi_early.evict_to, 0.0, "2.8s <= 3.0s trigger on >= 5 MB/s must not evict yet");
         let act = ctrl.evaluate_mse_tick(8.5, 8.5, 0.0, 14.0, 4, false, true, 180.0, false, 5.5, 4.0, false);
-        assert!((act.evict_to - 5.0).abs() < 1e-6, "expected evict_to=5.0 (8.5 - 3.5), got {}", act.evict_to);
+        assert!((act.evict_to - 7.0).abs() < 1e-6, "expected evict_to=7.0 (8.5 - 1.5), got {}", act.evict_to);
     }
 }

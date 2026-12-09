@@ -107,8 +107,15 @@ abstract class TvCargoTask @Inject constructor(private val exec: ExecOperations)
             environment("CXX_$tripleEnv", "$clang++")
             environment("AR_$tripleEnv", bin.resolve("llvm-ar").path)
             val home = System.getProperty("user.home")
+            if (isArmv7) {
+                // Pin ARMv7-A + Thumb + NEON at API 29 so compiler-cache shims cannot let cc-rs
+                // fall back to --target=arm-none-linux-android (ARMv4T, 0-byte lock-free atomics).
+                val cFlags = "--target=armv7a-linux-androideabi29 -march=armv7-a -mthumb -mfpu=neon -ffile-prefix-map=$home=~"
+                environment("CFLAGS_$tripleEnv", cFlags)
+                environment("CXXFLAGS_$tripleEnv", cFlags)
+            }
             val linkArg = if (isArmv7) {
-                "-Clink-arg=-Wl,-z,max-page-size=16384,--icf=all,--gc-sections,--no-undefined,--strip-all"
+                "-Clink-arg=-Wl,-soname,libpeartube.so,-z,max-page-size=16384,--icf=all,--gc-sections,--no-undefined,--strip-all"
             } else {
                 "-Clink-arg=-Wl,-z,max-page-size=16384,--icf=all,--gc-sections,--pack-dyn-relocs=relr,--no-undefined,--strip-all"
             }

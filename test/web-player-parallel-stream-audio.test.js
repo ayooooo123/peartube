@@ -266,22 +266,35 @@ test('armAudioUnderrunGuard uses cancelAndHoldAtTime, aligns recovery ramp to st
     audioGuardStart: 0
   }
 
-  // First chunk arms guard at 1.288 -> 1.298; second chunk arrives during active ducking
-  // with 35ms lead-in (now=1.292, startCtx=1.327, endCtx=1.370).
+  // First chunk arms guard at 1.288 -> 1.298; second chunk arrives mid-duck (now=1.292)
+  // while third chunk arrives AFTER full duck completion (now=1.390, startCtx=1.425, endCtx=1.468).
   armAudioUnderrunGuard(p, 1.0, 1.3, 1.0)
   ops.length = 0
-  gainParam.value = 0.25
   armAudioUnderrunGuard(p, 1.292, 1.37, 1.327)
   assert.deepEqual(
     ops,
     [
       ['hold', 1.292],
-      ['set', 0.25, 1.327],
-      ['ramp', 1, 1.335],
+      ['ramp', 1, 1.3],
       ['set', 1, 1.358],
       ['ramp', 0.0001, 1.368]
     ],
-    'recovery ramp starts at startCtx (1.327) instead of nowCtx (1.292) and uses cancelAndHoldAtTime'
+    'mid-duck recovery holds exact audio-thread gain via cancelAndHoldAtTime and ramps cleanly to 1.0 without jumping'
+  )
+
+  ops.length = 0
+  armAudioUnderrunGuard(p, 1.39, 1.468, 1.425)
+  assert.deepEqual(
+    ops,
+    [
+      ['hold', 1.39],
+      ['set', 0.0001, 1.39],
+      ['set', 0.0001, 1.425],
+      ['ramp', 1, 1.433],
+      ['set', 1, 1.456],
+      ['ramp', 0.0001, 1.466]
+    ],
+    'post-underrun recovery holds 0.0001 until startCtx (1.425) and fades in over 8 ms as recovery chunk starts'
   )
 
   assert.match(

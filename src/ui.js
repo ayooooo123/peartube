@@ -12262,6 +12262,7 @@ function ensureAudioGenGain (p) {
   gg.connect(p.gainNode)
   p.audioGenGain = gg
   p.audioGuardStart = 0
+  p.audioGuardEnd = 0
   return gg
 }
 
@@ -12277,23 +12278,42 @@ function armAudioUnderrunGuard (p, nowCtx, endCtx, startCtx) {
   const guardEnd = Math.max(recoverAt + 0.004, endCtx - 0.002)
   const guardStart = Math.max(recoverAt + 0.002, guardEnd - guardDur)
   try {
-    const wasDucking = Boolean(p.audioGuardStart > 0 && nowCtx >= p.audioGuardStart - 0.002)
-    if (typeof g.cancelAndHoldAtTime === 'function') g.cancelAndHoldAtTime(nowCtx)
+    const prevStart = p.audioGuardStart || 0
+    const prevEnd = p.audioGuardEnd || (prevStart > 0 ? prevStart + guardDur : 0)
+    const finishedDuck = Boolean(prevStart > 0 && nowCtx >= prevEnd)
+    const midDuck = Boolean(!finishedDuck && prevStart > 0 && nowCtx >= prevStart - 0.002)
+    const hasHold = typeof g.cancelAndHoldAtTime === 'function'
+    if (hasHold) g.cancelAndHoldAtTime(nowCtx)
     else g.cancelScheduledValues?.(nowCtx)
-    if (wasDucking) {
-      const cur = Number.isFinite(g.value) ? Math.max(0.0001, Math.min(1, g.value)) : 0.0001
-      g.setValueAtTime(cur, recoverAt)
+    let minGuardStart = nowCtx + 0.012
+    if (finishedDuck) {
+      g.setValueAtTime(0.0001, nowCtx)
+      if (recoverAt > nowCtx + 0.0005) g.setValueAtTime(0.0001, recoverAt)
       g.linearRampToValueAtTime(1, recoverAt + 0.008)
+      minGuardStart = recoverAt + 0.01
+    } else if (midDuck) {
+      if (!hasHold) {
+        const liveVal = Number.isFinite(g.value) ? g.value : 1
+        const cur = nowCtx <= prevStart
+          ? 1
+          : (liveVal > 0.001 && liveVal < 0.999)
+            ? liveVal
+            : Math.max(0.0001, Math.min(1, 1 - 0.9999 * ((nowCtx - prevStart) / Math.max(0.001, prevEnd - prevStart))))
+        g.setValueAtTime(cur, nowCtx)
+      }
+      g.linearRampToValueAtTime(1, nowCtx + 0.008)
+      minGuardStart = nowCtx + 0.01
     } else {
       g.setValueAtTime(1, nowCtx)
     }
-    const minGuardStart = wasDucking ? (recoverAt + 0.01) : (nowCtx + 0.012)
     if (guardStart > minGuardStart && guardEnd > guardStart + 0.002) {
       g.setValueAtTime(1, guardStart)
       g.linearRampToValueAtTime(0.0001, guardEnd)
       p.audioGuardStart = guardStart
+      p.audioGuardEnd = guardEnd
     } else {
       p.audioGuardStart = 0
+      p.audioGuardEnd = 0
     }
   } catch {}
 }
@@ -12303,6 +12323,7 @@ function rotateAudioGenGain (p, fadeInNew = true) {
   const oldGen = p.audioGenGain
   p.audioGenGain = null
   p.audioGuardStart = 0
+  p.audioGuardEnd = 0
   const ctx = p.audioCtx
   if (!ctx || !p.gainNode || typeof ctx.createGain !== 'function') {
     for (const s of oldNodes) { try { s.node.stop(); s.node.disconnect() } catch {} }

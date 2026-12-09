@@ -12268,24 +12268,27 @@ function ensureAudioGenGain (p) {
 // Schedule a proactive 10 ms fade-out ending 2 ms before the tail of the audio queue so
 // any sudden network stall ducks cleanly on the OS audio thread instead of clicking at a
 // non-zero sample. Normal back-to-back chunks cancel and extend the guard transparently.
-function armAudioUnderrunGuard (p, nowCtx, endCtx) {
+function armAudioUnderrunGuard (p, nowCtx, endCtx, startCtx) {
   const gg = ensureAudioGenGain(p)
   if (!gg || gg === p.gainNode || !gg.gain || typeof gg.gain.linearRampToValueAtTime !== 'function') return
   const g = gg.gain
   const guardDur = 0.01
-  const guardEnd = Math.max(nowCtx + 0.004, endCtx - 0.002)
-  const guardStart = Math.max(nowCtx + 0.002, guardEnd - guardDur)
+  const recoverAt = Math.max(nowCtx, (typeof startCtx === 'number' && Number.isFinite(startCtx)) ? startCtx : nowCtx)
+  const guardEnd = Math.max(recoverAt + 0.004, endCtx - 0.002)
+  const guardStart = Math.max(recoverAt + 0.002, guardEnd - guardDur)
   try {
     const wasDucking = Boolean(p.audioGuardStart > 0 && nowCtx >= p.audioGuardStart - 0.002)
-    g.cancelScheduledValues?.(nowCtx)
+    if (typeof g.cancelAndHoldAtTime === 'function') g.cancelAndHoldAtTime(nowCtx)
+    else g.cancelScheduledValues?.(nowCtx)
     if (wasDucking) {
       const cur = Number.isFinite(g.value) ? Math.max(0.0001, Math.min(1, g.value)) : 0.0001
-      g.setValueAtTime(cur, nowCtx)
-      g.linearRampToValueAtTime(1, nowCtx + 0.008)
+      g.setValueAtTime(cur, recoverAt)
+      g.linearRampToValueAtTime(1, recoverAt + 0.008)
     } else {
       g.setValueAtTime(1, nowCtx)
     }
-    if (guardStart > nowCtx + 0.012 && guardEnd > guardStart + 0.002) {
+    const minGuardStart = wasDucking ? (recoverAt + 0.01) : (nowCtx + 0.012)
+    if (guardStart > minGuardStart && guardEnd > guardStart + 0.002) {
       g.setValueAtTime(1, guardStart)
       g.linearRampToValueAtTime(0.0001, guardEnd)
       p.audioGuardStart = guardStart
@@ -13108,10 +13111,15 @@ function openPlayer (entry, at = 0) {
     const nowCtx = p.audioCtx.currentTime
     let startCtx = 0
     if (p.nextAudioFrame > 0 && p.nextAudioCtxTime > nowCtx - 0.004) {
+      let isMicroGap = false
       if (p.nextAudioCtxTime < nowCtx + 0.002) {
         p.nextAudioFrame = Math.round((nowCtx + 0.004) * ctxRate)
+        isMicroGap = true
       }
       startCtx = p.nextAudioFrame / ctxRate
+      if (isMicroGap && ab.getChannelData) {
+        applyEdgeFade(ab.getChannelData(0), ab.getChannelData(1), ab.sampleRate || ctxRate, true)
+      }
     } else {
       const isUnderrun = Boolean(p.audioNodes.length > 0 || p.hasPlayedAudioOnce)
       const leadIn = (!isUnderrun && p.seekAudioPrime) ? 0.015 : 0.035
@@ -13129,7 +13137,7 @@ function openPlayer (entry, at = 0) {
     const node = p.audioCtx.createBufferSource()
     node.buffer = ab
     node.connect(ensureAudioGenGain(p) || p.gainNode)
-    armAudioUnderrunGuard(p, nowCtx, p.nextAudioCtxTime)
+    armAudioUnderrunGuard(p, nowCtx, p.nextAudioCtxTime, startCtx)
     if (!p.audioStarted || (p.audioNodes.length === 0 && !p.rebuffering)) {
       p.audioStarted = true
       p.audioBaseMedia = m.pts

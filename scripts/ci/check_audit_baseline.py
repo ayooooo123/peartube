@@ -612,6 +612,9 @@ def main() -> int:
     current_doc = make_baseline_doc(args.gate, args.tool, rule_list, counts)
 
     annotate = os.environ.get("GITHUB_ACTIONS") == "true"
+    # The Actions runner reads stdout and stderr separately and can interleave them in the log, so in Actions every
+    # report line below goes to stdout, after the printed document and in order.
+    report = sys.stdout if annotate else sys.stderr
     if args.print_baseline:
         # Exact counts for the scanned tree, ready to copy into the baseline file; Actions folds them into a group.
         if annotate:
@@ -619,7 +622,6 @@ def main() -> int:
         print(json.dumps(current_doc, indent=2))
         if annotate:
             print("::endgroup::")
-        sys.stdout.flush()
 
     findings_by_file_rule: dict[tuple[str, str], list[Finding]] = defaultdict(list)
     for f in findings:
@@ -654,15 +656,15 @@ def main() -> int:
         print(
             f"{args.gate} ({args.tool}) FAIL: {len(regressions)} baseline regression(s) "
             f"(baseline total={baseline_total}, current total={current_doc['total']}):",
-            file=sys.stderr,
+            file=report,
         )
         for path, rule, base_n, cur_n in regressions:
-            print(f"  - {path} [{rule}]: baseline={base_n}, current={cur_n} (+{cur_n - base_n})", file=sys.stderr)
+            print(f"  - {path} [{rule}]: baseline={base_n}, current={cur_n} (+{cur_n - base_n})", file=report)
             for item in findings_by_file_rule[(path, rule)]:
                 if annotate:
                     print(f"::error file={item.file},line={item.line}::[{item.rule}] {item.message}")
                 else:
-                    print(f"      {item.file}:{item.line}: [{item.rule}] {item.message}", file=sys.stderr)
+                    print(f"      {item.file}:{item.line}: [{item.rule}] {item.message}", file=report)
         return 1
 
     shrink_note = f" ({shrunk} baseline hit(s) resolved; you may tighten {args.baseline})" if shrunk else ""

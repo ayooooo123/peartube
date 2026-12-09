@@ -10,6 +10,7 @@ import java.util.concurrent.atomic.AtomicLong
 enum class AudioStreamSource(val id: String, val label: String) {
     YOUTUBE("youtube", "YouTube"),
     HOME_RELAY("home_relay", "Home Relay"),
+    BANDCAMP("bandcamp", "Bandcamp"),
     SOUNDCLOUD("soundcloud", "SoundCloud"),
     AUDIUS("audius", "Audius"),
     ODYSEE("odysee", "Odysee"),
@@ -115,13 +116,14 @@ internal object AudioStreamBalancer {
 
     /**
      * Returns fallback non-YouTube audio sources ordered by live health (healthy & proven
-     * sources first, natural quality order SoundCloud -> Audius -> Odysee on ties).
+     * sources first, natural quality order Bandcamp -> SoundCloud -> Audius -> Odysee on ties).
      */
     fun orderedFallbackSources(
         excludeSources: Set<AudioStreamSource> = emptySet(),
         nowMs: Long = System.currentTimeMillis(),
     ): List<AudioStreamSource> {
         val base = listOf(
+            AudioStreamSource.BANDCAMP,
             AudioStreamSource.SOUNDCLOUD,
             AudioStreamSource.AUDIUS,
             AudioStreamSource.ODYSEE,

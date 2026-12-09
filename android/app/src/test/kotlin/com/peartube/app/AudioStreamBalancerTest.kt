@@ -85,18 +85,23 @@ class AudioStreamBalancerTest {
             ),
         )
 
-        // Default healthy fallback order: SoundCloud -> Audius -> Odysee.
+        // Default healthy fallback order: Bandcamp -> SoundCloud -> Audius -> Odysee.
         assertEquals(
-            listOf(AudioStreamSource.SOUNDCLOUD, AudioStreamSource.AUDIUS, AudioStreamSource.ODYSEE),
+            listOf(
+                AudioStreamSource.BANDCAMP,
+                AudioStreamSource.SOUNDCLOUD,
+                AudioStreamSource.AUDIUS,
+                AudioStreamSource.ODYSEE,
+            ),
             AudioStreamBalancer.orderedFallbackSources(nowMs = t0),
         )
 
-        // Record a SoundCloud success + Audius consecutive failures -> Audius cools down, SoundCloud stays first.
+        // Record a SoundCloud success + Audius consecutive failures -> SoundCloud promoted first, Audius cooled down.
         AudioStreamBalancer.recordSuccess(AudioStreamSource.SOUNDCLOUD)
         AudioStreamBalancer.recordFailure(AudioStreamSource.AUDIUS, nowMs = t0)
         AudioStreamBalancer.recordFailure(AudioStreamSource.AUDIUS, nowMs = t0)
         assertEquals(
-            listOf(AudioStreamSource.SOUNDCLOUD, AudioStreamSource.ODYSEE),
+            listOf(AudioStreamSource.SOUNDCLOUD, AudioStreamSource.BANDCAMP, AudioStreamSource.ODYSEE),
             AudioStreamBalancer.orderedFallbackSources(nowMs = t0 + 1_000L),
         )
     }
@@ -277,5 +282,38 @@ class AudioStreamBalancerTest {
             runCatching { server.close() }
             tempDir.deleteRecursively()
         }
+    }
+
+    @Test
+    fun parseBandcampTralbumExtractsDirectMp3StreamForMatchingTrack() {
+        val rawJson = """{"artist":"Mike Linden","trackinfo":[""" +
+            """{"title":"Paper Planes I: Kites","duration":240.5,"file":{"mp3-128":"https://t4.bcbits.com/stream/kites?token=1"}},""" +
+            """{"title":"Paper Planes II: 1903","duration":349.135,"file":{"mp3-128":"https://t4.bcbits.com/stream/1903?token=2&amp=ok"}}""" +
+            """]}"""
+        val escaped = rawJson
+            .replace("&", "&amp;")
+            .replace("\"", "&quot;")
+        val html = """<html><head><script data-tralbum="$escaped"></script></head></html>"""
+
+        val resolved = ExternalDiscoveryApi.parseBandcampTralbumStream(
+            pageHtml = html,
+            targetArtist = "Mike Linden",
+            targetTitle = "Paper Planes II: 1903",
+            pageUrl = "https://mikelinden.bandcamp.com/album/bubble-squeak",
+        )
+        assertNotNull(resolved)
+        assertEquals(AudioStreamSource.BANDCAMP.id, resolved?.source)
+        assertEquals("audio/mpeg", resolved?.contentType)
+        assertFalse(resolved?.isHls == true)
+        assertEquals("https://t4.bcbits.com/stream/1903?token=2&amp=ok", resolved?.streamUrl)
+        assertEquals(349_135L, resolved?.durationMs)
+
+        // Must return null when target track is absent from the tralbum payload.
+        val missing = ExternalDiscoveryApi.parseBandcampTralbumStream(
+            pageHtml = html,
+            targetArtist = "Mike Linden",
+            targetTitle = "Completely Different Song",
+        )
+        assertEquals(null, missing)
     }
 }

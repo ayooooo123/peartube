@@ -2851,12 +2851,18 @@ object ExternalDiscoveryApi {
             )
         }
 
-        // Step 2: Load-balanced non-YouTube audio fallback chain (SoundCloud -> Audius -> Odysee).
+        // Step 2: Load-balanced non-YouTube audio fallback chain (Bandcamp -> SoundCloud -> Audius -> Odysee).
         if (cleanArtist.isNotEmpty() || cleanTitle.isNotEmpty()) {
             val fallbacks = AudioStreamBalancer.orderedFallbackSources(excludeSources = excludeSources)
             for (source in fallbacks) {
                 currentCoroutineContext().ensureActive()
                 val stream = when (source) {
+                    AudioStreamSource.BANDCAMP -> resolveBandcampAudioStream(
+                        artist = cleanArtist,
+                        title = cleanTitle,
+                        expectedDurationSec = expectedDurationSec,
+                        fallbackVideoId = resolvedVid,
+                    )
                     AudioStreamSource.SOUNDCLOUD -> resolveSoundCloudAudioStream(
                         artist = cleanArtist,
                         title = cleanTitle,
@@ -2941,6 +2947,193 @@ object ExternalDiscoveryApi {
                 )
         }
         return ytPick?.videoId.orEmpty()
+    }
+
+    private val BANDCAMP_TRALBUM_RE = Regex("""data-tralbum="([^"]+)"""")
+
+    internal fun parseBandcampTralbumStream(
+        pageHtml: String,
+        targetArtist: String,
+        targetTitle: String,
+        expectedDurationSec: Int = 0,
+        pageUrl: String = "",
+        fallbackVideoId: String = "",
+    ): ResolvedAudioStream? {
+        val encodedJson = BANDCAMP_TRALBUM_RE.find(pageHtml)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+        if (encodedJson.isEmpty()) return null
+        val jsonText = unescapeHtmlEntities(encodedJson)
+        val root = runCatching { JSONObject(jsonText) }.getOrNull() ?: return null
+        val artistName = root.optString("artist").trim()
+        val trackInfo = root.optJSONArray("trackinfo") ?: return null
+        if (trackInfo.length() == 0) return null
+
+        val isSingleTrackPage = trackInfo.length() == 1
+        var best: JSONObject? = null
+        for (i in 0 until trackInfo.length()) {
+            val item = trackInfo.optJSONObject(i) ?: continue
+            val candTitle = item.optString("title").trim()
+            val durSec = item.optDouble("duration", 0.0).toInt().coerceAtLeast(0)
+            val fileObj = item.optJSONObject("file") ?: continue
+            val hasStream = fileObj.optString("mp3-128").trim().isNotEmpty() || fileObj.keys().hasNext()
+            if (!hasStream) continue
+            if (TrackMatchVerifier.isStrongMatch(
+                    targetArtist = targetArtist,
+                    targetTitle = targetTitle,
+                    candArtist = artistName,
+                    candTitle = candTitle,
+                    candDurationSec = durSec,
+                    expectedDurationSec = expectedDurationSec,
+                )
+            ) {
+                best = item
+                break
+            }
+            if (isSingleTrackPage && best == null) {
+                // Single track page already matched in autocomplete; double-check artist/title.
+                if (TrackMatchVerifier.isStrongMatch(
+                        targetArtist = targetArtist,
+                        targetTitle = targetTitle,
+                        candArtist = artistName.ifBlank { targetArtist },
+                        candTitle = candTitle,
+                        candDurationSec = durSec,
+                        expectedDurationSec = expectedDurationSec,
+                    )
+                ) {
+                    best = item
+                }
+            }
+        }
+        val picked = best ?: return null
+        val fileObj = picked.optJSONObject("file") ?: return null
+        var rawUrl = fileObj.optString("mp3-128").trim()
+        if (rawUrl.isEmpty()) {
+            val keys = fileObj.keys()
+            while (keys.hasNext()) {
+                val candUrl = fileObj.optString(keys.next()).trim()
+                if (candUrl.isNotEmpty()) {
+                    rawUrl = candUrl
+                    break
+                }
+            }
+        }
+        val streamUrl = when {
+            rawUrl.startsWith("//") -> "https:$rawUrl"
+            rawUrl.startsWith("https://", ignoreCase = true) -> rawUrl
+            else -> return null
+        }
+        val durMs = (picked.optDouble("duration", 0.0) * 1000.0).toLong().coerceAtLeast(0L)
+        return ResolvedAudioStream(
+            videoId = fallbackVideoId,
+            streamUrl = streamUrl,
+            durationMs = durMs,
+            userAgent = USER_AGENT,
+            watchUrl = pageUrl.ifBlank {
+                if (fallbackVideoId.isNotBlank()) "https://www.youtube.com/watch?v=$fallbackVideoId" else ""
+            },
+            source = AudioStreamSource.BANDCAMP.id,
+            isHls = false,
+            contentType = "audio/mpeg",
+        )
+    }
+
+    private fun unescapeHtmlEntities(raw: String): String {
+        if (!raw.contains('&')) return raw
+        return raw
+            .replace("&quot;", "\"")
+            .replace("&#34;", "\"")
+            .replace("&apos;", "'")
+            .replace("&#39;", "'")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&amp;", "&")
+    }
+
+    internal suspend fun resolveBandcampAudioStream(
+        artist: String,
+        title: String,
+        expectedDurationSec: Int = 0,
+        fallbackVideoId: String = "",
+    ): ResolvedAudioStream? {
+        val cleanedTitle = TrackMatchVerifier.cleanTitleForQuery(title).ifBlank { title }
+        val query = listOf(artist, cleanedTitle).filter { it.isNotBlank() }.joinToString(" ").trim()
+        if (query.length < 2) return null
+
+        val payload = JSONObject()
+            .put("search_text", query)
+            .put("search_filter", "")
+            .put("full_page", false)
+            .put("fan_id", JSONObject.NULL)
+        val searchBody = httpPostText(
+            url = "https://bandcamp.com/api/bcsearch_public_api/1/autocomplete_elastic",
+            body = payload.toString(),
+            headers = mapOf(
+                "Content-Type" to "application/json",
+                "User-Agent" to USER_AGENT,
+                "Accept" to "application/json",
+            ),
+            connectTimeoutMs = 5_000,
+            readTimeoutMs = 8_000,
+        )
+        if (searchBody == null) {
+            AudioStreamBalancer.recordFailure(AudioStreamSource.BANDCAMP, reason = "autocomplete failed")
+            return null
+        }
+        val results = runCatching {
+            JSONObject(searchBody).optJSONObject("auto")?.optJSONArray("results")
+        }.getOrNull() ?: return null
+
+        val candidateUrls = ArrayList<String>(4)
+        for (i in 0 until results.length()) {
+            val item = results.optJSONObject(i) ?: continue
+            val type = item.optString("type").trim().lowercase(Locale.ROOT)
+            if (type != "t" && type != "a") continue
+            val candName = item.optString("name").trim()
+            val bandName = item.optString("band_name").trim()
+            val urlPath = item.optString("item_url_path").trim().ifBlank { item.optString("item_url_root").trim() }
+            if (!urlPath.startsWith("https://", ignoreCase = true)) continue
+            if (type == "t") {
+                if (!TrackMatchVerifier.isStrongMatch(
+                        targetArtist = artist,
+                        targetTitle = title,
+                        candArtist = bandName,
+                        candTitle = candName,
+                        expectedDurationSec = expectedDurationSec,
+                    )
+                ) {
+                    continue
+                }
+                candidateUrls.add(0, urlPath)
+            } else if (type == "a" && artist.isNotBlank()) {
+                // Keep matching artist albums as secondary candidates if the track wasn't indexed standalone.
+                val artistTokens = TrackMatchVerifier.meaningfulTokens(
+                    extractPrimaryArtist(artist).ifBlank { artist },
+                )
+                val bandTokens = TrackMatchVerifier.meaningfulTokens(bandName).toSet()
+                if (artistTokens.isNotEmpty() && artistTokens.all { it in bandTokens }) {
+                    candidateUrls.add(urlPath)
+                }
+            }
+        }
+
+        for (pageUrl in candidateUrls.distinct().take(3)) {
+            currentCoroutineContext().ensureActive()
+            val html = httpGetText(
+                url = pageUrl,
+                headers = mapOf("User-Agent" to USER_AGENT),
+                connectTimeoutMs = 5_000,
+                readTimeoutMs = 8_000,
+            ) ?: continue
+            val resolved = parseBandcampTralbumStream(
+                pageHtml = html,
+                targetArtist = artist,
+                targetTitle = title,
+                expectedDurationSec = expectedDurationSec,
+                pageUrl = pageUrl,
+                fallbackVideoId = fallbackVideoId,
+            )
+            if (resolved != null) return resolved
+        }
+        return null
     }
 
     @Volatile

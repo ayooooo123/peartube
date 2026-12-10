@@ -945,20 +945,22 @@ fun SettingsScreen(model: AppModel) {
                                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                                         verticalAlignment = Alignment.CenterVertically,
                                     ) {
-                                        Box(
-                                            modifier = Modifier
-                                                .cardSurface(PillShape)
-                                                .tactilePress(enabled = !storageBreakdownBusy) {
-                                                    model.inspectStorageBreakdown()
-                                                }
-                                                .padding(horizontal = 13.dp, vertical = 7.dp),
-                                        ) {
-                                            Text(
-                                                text = if (storageBreakdownBusy) "Inspecting…" else "Inspect Storage",
-                                                color = Ink,
-                                                fontSize = 12.sp,
-                                                fontWeight = FontWeight.Medium,
-                                            )
+                                        if (model.supportsStorageBreakdown) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .cardSurface(PillShape)
+                                                    .tactilePress(enabled = !storageBreakdownBusy) {
+                                                        model.inspectStorageBreakdown()
+                                                    }
+                                                    .padding(horizontal = 13.dp, vertical = 7.dp),
+                                            ) {
+                                                Text(
+                                                    text = if (storageBreakdownBusy) "Inspecting…" else "Inspect Storage",
+                                                    color = Ink,
+                                                    fontSize = 12.sp,
+                                                    fontWeight = FontWeight.Medium,
+                                                )
+                                            }
                                         }
                                         Box(
                                             modifier = Modifier

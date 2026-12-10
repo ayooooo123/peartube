@@ -1,7 +1,15 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { randomBytes } from 'node:crypto'
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
@@ -11,6 +19,7 @@ import Hypercore from 'hypercore'
 import hypercoreCrypto from 'hypercore-crypto'
 import { createRequire } from 'node:module'
 import { createNode } from '../src/index.js'
+import { createDirScanner } from '../src/node/safe-dir-scan.js'
 
 const MiB = 1024 * 1024
 const VIDEO_BYTES = 1536 * 1024
@@ -24,12 +33,15 @@ test(
     const trackersDir = join(temp, 'trackers')
     const viewerDir = join(temp, 'node')
     const staleDir = join(trackersDir, 'legacy-stale')
+    const hexTrackerKey = 'a'.repeat(64)
+    const hexTrackerDir = join(trackersDir, hexTrackerKey)
     const castDir = join(temp, 'cast')
     mkdirSync(staleDir, { recursive: true })
+    mkdirSync(hexTrackerDir, { recursive: true })
     mkdirSync(castDir, { recursive: true })
     writeFileSync(join(staleDir, 'orphan.blob'), randomBytes(128 * 1024))
+    writeFileSync(join(hexTrackerDir, 'tracker.bin'), randomBytes(64 * 1024))
     writeFileSync(join(castDir, 'pairings.json'), '{}')
-
     const testnet = await createTestnet(3)
     let pub = null
     let viewer = null
@@ -91,9 +103,13 @@ test(
     await viewer.close()
     viewer = null
 
+    const missingStaleHex = 'f'.repeat(64)
     writeFileSync(
       join(viewerDir, 'cache-lru.json'),
-      JSON.stringify({ [lruAnnounced.blobs]: Date.now() - 60_000 })
+      JSON.stringify({
+        [lruAnnounced.blobs]: Date.now() - 60_000,
+        [missingStaleHex]: Date.now() - 120_000
+      })
     )
 
     // Reopen viewer without following publisher: lruAnnounced is in cache-lru.json and Corestore, NOT in catalog.
@@ -107,6 +123,16 @@ test(
     const report = await viewer.storageBreakdown({ trackersDir, castDir })
 
     assert.equal(report.activeStorageFolder, 'node')
+    assert.equal(
+      /[0-9a-f]{32,}/i.test(JSON.stringify(report)),
+      false,
+      'storageBreakdown redacts all 32+ hex keys from copied diagnostics'
+    )
+    assert.ok(
+      report.trackersDirs.some((d) => d.name === hexTrackerKey.slice(0, 12)),
+      '64-hex tracker folder name redacted to 12-char prefix'
+    )
+    const coresBeforeClear = report.cores.total
     assert.ok(report.db.blobFileBytes > 0, 'flushed viewer db reports .blob file bytes')
     assert.ok(
       report.rocksdb && report.rocksdb.liveDataBytes > 0,
@@ -148,6 +174,11 @@ test(
       `clearCache() cleared hydrated LRU core (${cleared.clearedBytes})`
     )
     assert.equal(viewer.status().cachedBytes, 0)
+    const afterClearReport = await viewer.storageBreakdown({ trackersDir, castDir })
+    assert.ok(
+      afterClearReport.cores.total <= coresBeforeClear,
+      `stale LRU key did not create ghost core (${afterClearReport.cores.total} <= ${coresBeforeClear})`
+    )
 
     // Zero-cache clearCache() still runs cleanly when cachedBytes is already 0.
     const zeroCleared = await viewer.clearCache()
@@ -155,6 +186,14 @@ test(
     assert.ok(
       zeroCleared.reclaimedBytes >= 0,
       'zero-cache clearCache reports non-negative reclaimedBytes'
+    )
+    await viewer.close()
+    viewer = null
+    const persistedLru = JSON.parse(readFileSync(join(viewerDir, 'cache-lru.json'), 'utf8'))
+    assert.equal(
+      Object.hasOwn(persistedLru, missingStaleHex),
+      false,
+      'missing stale LRU key pruned from cache-lru.json'
     )
     assert.equal(ownedAnnounced.blobs.length, 64)
   }
@@ -250,10 +289,14 @@ test(
       assert.equal(
         compactCalls[0]?.blobGarbageCollectionPolicy,
         2,
-        'kept copy prevents forced ageCutoff=1.0 compaction'
+        'gcStorage keeps active blob relocation disabled (policy=2)'
+      )
+      assert.equal(
+        compactCalls[0]?.bottommostLevelCompaction,
+        2,
+        'full clear forces bottommost compaction to unlink dead .blob files'
       )
       assert.equal(compactCalls[0]?.exclusive, false)
-
       const keptCore = await viewer.blobCore(keptAnnounced.blobs)
       await keptCore.ready()
       assert.equal(
@@ -285,8 +328,8 @@ test(
         'newly kept copy survived concurrent clearCache() eviction'
       )
 
-      // Pending-clear race guard: keepCopy(hex, true) and blobCore(hex) must wait for an
-      // in-flight clearBlobHex(hex) core.clear() instead of racing with it.
+      // Pending-clear race guard: while core.clear() is in-flight, keepCopy(hex, true) must NOT
+      // claim isKept() early, and both keepCopy() and blobCore() must wait for core.clear().
       viewer.keepCopy(keptAnnounced.blobs, false)
       const origProtoClear = Hypercore.prototype.clear
       let releaseClear = null
@@ -305,36 +348,167 @@ test(
       }
       let keepResolved = false
       let blobResolved = false
+      let clearP = null
+      let keepP = null
+      let blobP = null
       try {
-        const clearP = viewer.clearCache()
+        clearP = viewer.clearCache()
         await clearInFlight
-        const keepP = viewer.keepCopy(keptAnnounced.blobs, true).then(() => {
+        keepP = viewer.keepCopy(keptAnnounced.blobs, true).then(() => {
           keepResolved = true
         })
-        const blobP = viewer.blobCore(keptAnnounced.blobs).then((core) => {
+        blobP = viewer.blobCore(keptAnnounced.blobs).then((core) => {
           blobResolved = true
           return core
         })
         await new Promise((r) => setTimeout(r, 50))
+        assert.equal(
+          JSON.parse(readFileSync(join(viewerDir, 'kept-copies.json'), 'utf8')).includes(
+            keptAnnounced.blobs
+          ),
+          false,
+          'kept-copies.json stays false while core.clear() is actively clearing blocks'
+        )
         assert.equal(keepResolved, false, 'keepCopy(hex, true) waits for active core.clear()')
         assert.equal(blobResolved, false, 'blobCore(hex) waits for active core.clear()')
         releaseClear()
+        releaseClear = null
         await Promise.all([clearP, keepP, blobP])
         assert.equal(keepResolved, true, 'keepCopy(hex, true) resolved after clear completed')
+        assert.equal(
+          JSON.parse(readFileSync(join(viewerDir, 'kept-copies.json'), 'utf8')).includes(
+            keptAnnounced.blobs
+          ),
+          true,
+          'kept-copies.json flips true only after clear completes'
+        )
         assert.equal(blobResolved, true, 'blobCore(hex) resolved after clear completed')
       } finally {
+        releaseClear?.()
         Hypercore.prototype.clear = origProtoClear
+        await Promise.allSettled([clearP, keepP, blobP].filter(Boolean))
       }
 
-      // Un-keep and clear while paused resumable `video:unclassified-secret` still holds blocks:
-      // gcStorage must keep policy=2 so paused resumable imports are never rewritten.
+      // Rejected core.clear() guard: a failed eviction must NEVER emit an unhandledRejection
+      // and must cleanly unblock subsequent blobCore(hex) calls.
       viewer.keepCopy(keptAnnounced.blobs, false)
-      await viewer.clearCache()
-      assert.equal(
-        compactCalls.at(-1)?.blobGarbageCollectionPolicy,
-        2,
-        'paused resumable video core prevents forced ageCutoff=1.0 compaction'
+      const refillCore = await viewer.blobCore(keptAnnounced.blobs)
+      const pubRefill = pub.openStoreSession()
+      const vwRefill = viewer.openStoreSession()
+      const rs1 = pubRefill.replicate(true)
+      const rs2 = vwRefill.replicate(false)
+      rs1.pipe(rs2).pipe(rs1)
+      await refillCore.download({ start: 0, end: refillCore.length }).done()
+      rs1.destroy()
+      rs2.destroy()
+      await pubRefill.close()
+      await vwRefill.close()
+
+      const unhandled = []
+      const onUnhandled = (err) => unhandled.push(err)
+      process.on('unhandledRejection', onUnhandled)
+      let injectedFail = false
+      Hypercore.prototype.clear = function failingClear(...args) {
+        if (!injectedFail && this.key?.toString('hex') === keptAnnounced.blobs) {
+          injectedFail = true
+          return Promise.reject(new Error('injected-clear-failure'))
+        }
+        return origProtoClear.apply(this, args)
+      }
+      try {
+        await viewer.clearCache()
+        assert.equal(injectedFail, true, 'injected clear failure ran')
+        const reopened = await viewer.blobCore(keptAnnounced.blobs)
+        assert.ok(reopened.opened, 'blobCore succeeded cleanly after rejected clear')
+        await new Promise((r) => setTimeout(r, 30))
+        assert.equal(unhandled.length, 0, 'rejected clear emitted zero unhandled rejections')
+      } finally {
+        Hypercore.prototype.clear = origProtoClear
+        process.off('unhandledRejection', onUnhandled)
+      }
+
+      // Cache-ceiling vs concurrent warm() guard: warming victim 2 while ceiling is evicting
+      // victim 1 must serialize per-hex and spare victim 2 when ceiling reaches it.
+      const v1Announced = await pub.put(
+        { id: 'imdb:tt9900012', title: 'Ceiling Victim 1' },
+        Readable.from([randomBytes(VIDEO_BYTES)])
       )
+      const v2Announced = await pub.put(
+        { id: 'imdb:tt9900013', title: 'Ceiling Victim 2 Warmed' },
+        Readable.from([randomBytes(VIDEO_BYTES)])
+      )
+      const pStore2 = pub.openStoreSession()
+      const vStore2 = viewer.openStoreSession()
+      const cs1 = pStore2.replicate(true)
+      const cs2 = vStore2.replicate(false)
+      cs1.pipe(cs2).pipe(cs1)
+      for (const hex of [v1Announced.blobs, v2Announced.blobs]) {
+        const c = await viewer.blobCore(hex)
+        await c.update({ wait: true })
+        await c.download({ start: 0, end: c.length }).done()
+      }
+      cs1.destroy()
+      cs2.destroy()
+      await pStore2.close()
+      await vStore2.close()
+      // Close open handles on v1/v2 so neither is treated as the recent open playing core.
+      const v1Handle = viewer.blobCore(v1Announced.blobs)
+      const v2Handle = viewer.blobCore(v2Announced.blobs)
+      const [c1, c2] = await Promise.all([v1Handle, v2Handle])
+      const v2BlocksBefore = await c2.count(0, c2.length)
+      assert.ok(v2BlocksBefore > 0)
+      // Keep a tiny unrelated playing core so v1 & v2 are both ceiling victims.
+      const keepPlaying = keptAnnounced.blobs
+      let releaseV1Clear = null
+      let v1Entered = null
+      const v1ClearEntered = new Promise((resolve) => {
+        v1Entered = resolve
+      })
+      Hypercore.prototype.clear = function pauseV1Clear(...args) {
+        if (!releaseV1Clear && this.key?.toString('hex') === v1Announced.blobs) {
+          v1Entered()
+          return new Promise((resolve, reject) => {
+            releaseV1Clear = () => origProtoClear.apply(this, args).then(resolve, reject)
+          })
+        }
+        return origProtoClear.apply(this, args)
+      }
+      let ceilP = null
+      try {
+        viewer.setCacheMaxBytes(512 * 1024)
+        ceilP = viewer.enforceCacheCeiling({ keepHex: keepPlaying })
+        await v1ClearEntered
+        // While ceiling is mid-eviction of v1, start warming v2 (with partial block range so warmRanges stays active).
+        const v2Entry = {
+          blobs: v2Announced.blobs,
+          blob: { blockOffset: 0, blockLength: c2.length + 4, byteLength: VIDEO_BYTES }
+        }
+        // Clear one tail block so wholeHere(c2) is false and warm() registers active warmRanges.
+        await origProtoClear.call(c2, c2.length - 1, c2.length)
+        await viewer.warm(v2Entry)
+        releaseV1Clear()
+        releaseV1Clear = null
+        await ceilP
+        const v1After = await (await viewer.blobCore(v1Announced.blobs)).count(0, c1.length)
+        assert.equal(v1After, 0, 'victim 1 was evicted by ceiling')
+        const v2After = await (await viewer.blobCore(v2Announced.blobs)).count(0, c2.length)
+        assert.equal(
+          v2After,
+          v2BlocksBefore - 1,
+          'victim 2 was spared by ceiling because warm() activated it before its turn'
+        )
+      } finally {
+        releaseV1Clear?.()
+        Hypercore.prototype.clear = origProtoClear
+        await ceilP?.catch(() => {})
+        viewer.setCacheMaxBytes(0)
+      }
+
+      // Full clear always keeps policy=2 + bottommostLevelCompaction=2 so live cores are never rewritten.
+      await viewer.clearCache()
+      assert.equal(compactCalls.at(-1)?.blobGarbageCollectionPolicy, 2)
+      assert.equal(compactCalls.at(-1)?.bottommostLevelCompaction, 2)
+      assert.equal(compactCalls.at(-1)?.exclusive, false)
       // Connect a passive unscoped direct peer + watch Corestore wakes deterministically:
       // storageBreakdown() must NOT trigger store.watch or replicate secretCore.
       observer = new Hyperswarm({ bootstrap: testnet.bootstrap })
@@ -399,212 +573,89 @@ test(
         await controlOpened
         assert.ok(watchEvents >= 1, 'positive control fired Corestore watch')
 
-        // Once the paused resumable core is purged too, an empty pure viewer uses forced BlobGC
-        // (still non-exclusive so other Corestore compactions are never stalled).
+        // Even after purging the unclassified core, full clear keeps policy=2 + bottommost=2
+        // (never active blob relocation policy=1) AND reclaims dead .blob files on disk while
+        // preserving live > 4 KiB metadata/blob data untouched.
         await directCore.purge()
+        const metaCore = spySession.get({ name: 'meta:live-16k-snapshot' })
+        await metaCore.ready()
+        const livePayload = randomBytes(16 * 1024)
+        await metaCore.append(livePayload)
+        await metaCore.close()
+
         await viewer.clearCache()
-        assert.equal(
-          compactCalls.at(-1)?.exclusive,
-          false,
-          'forced blob GC stays non-exclusive so Corestore compactions are never blocked'
+        assert.equal(compactCalls.at(-1)?.exclusive, false)
+        assert.equal(compactCalls.at(-1)?.blobGarbageCollectionPolicy, 2)
+        assert.equal(compactCalls.at(-1)?.bottommostLevelCompaction, 2)
+
+        const verifyMeta = spySession.get({ name: 'meta:live-16k-snapshot' })
+        await verifyMeta.ready()
+        assert.deepEqual(
+          await verifyMeta.get(0),
+          livePayload,
+          'live > 4 KiB core data stayed completely intact after full bottommost compaction'
         )
-        assert.equal(
-          compactCalls.at(-1)?.blobGarbageCollectionPolicy,
-          1,
-          'empty pure viewer with zero live blob cores runs forced blob GC'
-        )
-        assert.equal(compactCalls.at(-1)?.blobGarbageCollectionAgeCutoff, 1.0)
+        await verifyMeta.close()
 
-        // Overlap guard 1: if put() starts while hasLiveBlobCores() is awaiting,
-        // gcStorage({ full: true }) must NOT run forced ageCutoff=1.0 compaction.
-        const origCoreStream = spySession.storage.createCoreStream.bind(spySession.storage)
-        let concurrentPut = null
-        let raceInjected = false
-        spySession.storage.createCoreStream = (...args) => {
-          if (!raceInjected) {
-            raceInjected = true
-            const abortStream = new Readable({
-              read() {
-                this.destroy(new Error('abort-concurrent-put'))
-              }
-            })
-            concurrentPut = viewer
-              .put({ id: 'imdb:tt9900077', title: 'Concurrent Import' }, abortStream)
-              .catch((err) => err)
-          }
-          return origCoreStream(...args)
-        }
-        try {
-          await viewer.gcStorage({ full: true })
-          assert.equal(raceInjected, true, 'concurrent import race hook executed')
-          assert.equal(
-            compactCalls.at(-1)?.blobGarbageCollectionPolicy,
-            2,
-            'concurrent import during hasLiveBlobCores prevents forced blob GC'
-          )
-        } finally {
-          spySession.storage.createCoreStream = origCoreStream
-          await concurrentPut
-        }
-
-        // Overlap guard 1b: an external openStoreSession() append during hasLiveBlobCores()
-        // also bumps the storage write epoch and prevents forced BlobGC.
-        const extRaceSession = viewer.openStoreSession()
-        const extRaceCore = extRaceSession.get({ name: 'video:ext-race-guard' })
-        await extRaceCore.ready()
-        let extRaceAppend = null
-        let extRaceInjected = false
-        spySession.storage.createCoreStream = (...args) => {
-          if (!extRaceInjected) {
-            extRaceInjected = true
-            extRaceAppend = extRaceCore.append(Buffer.from('concurrent-ext-append'))
-          }
-          return origCoreStream(...args)
-        }
-        try {
-          await viewer.gcStorage({ full: true })
-          assert.equal(extRaceInjected, true, 'external session race hook executed')
-          assert.equal(
-            compactCalls.at(-1)?.blobGarbageCollectionPolicy,
-            2,
-            'external openStoreSession() append during hasLiveBlobCores prevents forced blob GC'
-          )
-        } finally {
-          spySession.storage.createCoreStream = origCoreStream
-          await extRaceAppend
-          await extRaceCore.purge()
-          await extRaceSession.close()
-        }
-
-        // Overlap guard 2: while forced compaction is in-flight, external openStoreSession()
-        // writes, warm()/blobCore(), and put() must NOT flush writes or open new cores.
-        const extBarrierSession = viewer.openStoreSession()
-        const extBarrierCore = extBarrierSession.get({ name: 'ext-barrier-core' })
-        await extBarrierCore.ready()
-        let releaseCompact = null
-        let compactEntered = null
-        const compactInFlight = new Promise((resolve) => {
-          compactEntered = resolve
-        })
-        let extAppendFinished = false
-        let overlapPutFinished = false
-        let overlapWarmFinished = false
-        let watchOpensDuringCompact = 0
-        const onCompactWatch = () => {
-          watchOpensDuringCompact++
-        }
-        const prevSpyCompact = spySession.storage.compact
-        spySession.storage.compact = (opts) => {
-          compactCalls.push(opts)
-          if (opts?.blobGarbageCollectionPolicy === 1 && !releaseCompact) {
-            compactEntered()
-            return new Promise((resolve) => {
-              releaseCompact = () => origCompact(opts).then(resolve)
-            })
-          }
-          return origCompact(opts)
-        }
-        try {
-          const gcPromise = viewer.gcStorage({ full: true })
-          await compactInFlight
-          spySession.watch(onCompactWatch)
-          const extAppend = extBarrierCore
-            .append(Buffer.from('blocked-during-forced-compact'))
-            .then(() => {
-              extAppendFinished = true
-            })
-          const overlapWarm = viewer.warm(idleAnnounced).then(() => {
-            overlapWarmFinished = true
-          })
-          const overlapPut = viewer
-            .put(
-              { id: 'imdb:tt9900076', title: 'Waits For Forced Compact' },
-              Readable.from([randomBytes(512 * 1024)])
-            )
-            .then((res) => {
-              overlapPutFinished = true
-              return res
-            })
-          await new Promise((r) => setTimeout(r, 80))
-          assert.equal(
-            extAppendFinished,
-            false,
-            'external openStoreSession() append did not flush during forced compaction'
-          )
-          assert.equal(
-            extBarrierCore.length,
-            0,
-            'external core length stayed 0 while forced compaction held write barrier'
-          )
-          assert.equal(
-            watchOpensDuringCompact,
-            0,
-            'warm()/put() did not open any Corestore core while forced compaction was in-flight'
-          )
-          assert.equal(
-            overlapWarmFinished,
-            false,
-            'warm()/blobCore() did not finish while forced compaction was in-flight'
-          )
-          assert.equal(
-            overlapPutFinished,
-            false,
-            'put() did not finish while forced compaction was in-flight'
-          )
-          spySession.unwatch(onCompactWatch)
-          releaseCompact()
-          await gcPromise
-          await extAppend
-          await overlapWarm
-          const overlapRes = await overlapPut
-          assert.equal(extAppendFinished, true, 'external append completed after forced compact')
-          assert.equal(extBarrierCore.length, 1, 'external append committed after barrier cleared')
-          assert.equal(overlapWarmFinished, true, 'warm() completed cleanly after forced compact')
-          assert.equal(overlapPutFinished, true, 'put() completed cleanly after forced compact')
-          assert.equal(overlapRes.blobs.length, 64)
-        } finally {
-          spySession.unwatch(onCompactWatch)
-          spySession.storage.compact = prevSpyCompact
-          await extBarrierCore.close().catch(() => {})
-          await extBarrierSession.close().catch(() => {})
-        }
-
-        // Overlap guard 3: if node.close() starts while hasLiveBlobCores() is awaiting,
-        // gcStorage({ full: true }) must skip compaction completely instead of falling back.
+        // Close draining guard: node.close() waits for active per-hex clear gates and queued
+        // blobCore() calls reject cleanly once closing begins.
         const closeViewer = await createNode({
-          storage: join(temp, 'close-during-gc-viewer'),
+          storage: join(temp, 'close-during-evict-viewer'),
           bootstrap: testnet.bootstrap
         })
-        const closeSession = closeViewer.openStoreSession()
-        const origCloseCompact = closeSession.storage.compact.bind(closeSession.storage)
-        const origCloseCoreStream = closeSession.storage.createCoreStream.bind(closeSession.storage)
-        const closeCompacts = []
-        let closeTriggered = false
-        let closePromise = null
-        closeSession.storage.compact = (opts) => {
-          closeCompacts.push(opts)
-          return origCloseCompact(opts)
-        }
-        closeSession.storage.createCoreStream = (...args) => {
-          if (!closeTriggered) {
-            closeTriggered = true
-            closePromise = closeViewer.close()
+        const pCloseStore = pub.openStoreSession()
+        const vCloseStore = closeViewer.openStoreSession()
+        const ps1 = pCloseStore.replicate(true)
+        const ps2 = vCloseStore.replicate(false)
+        ps1.pipe(ps2).pipe(ps1)
+        const cvCore = await closeViewer.blobCore(idleAnnounced.blobs)
+        await cvCore.update({ wait: true })
+        await cvCore.download({ start: 0, end: cvCore.length }).done()
+        ps1.destroy()
+        ps2.destroy()
+        await pCloseStore.close()
+        await vCloseStore.close()
+
+        let releaseCloseClear = null
+        let closeClearEntered = null
+        const closeClearStarted = new Promise((resolve) => {
+          closeClearEntered = resolve
+        })
+        Hypercore.prototype.clear = function pauseCloseClear(...args) {
+          if (!releaseCloseClear && this.key?.toString('hex') === idleAnnounced.blobs) {
+            closeClearEntered()
+            return new Promise((resolve, reject) => {
+              releaseCloseClear = () => origProtoClear.apply(this, args).then(resolve, reject)
+            })
           }
-          return origCloseCoreStream(...args)
+          return origProtoClear.apply(this, args)
         }
+        let clearDuringCloseP = null
+        let queuedOpenP = null
+        let closeP = null
+        let closeResolved = false
         try {
-          await closeViewer.gcStorage({ full: true })
-          assert.equal(closeTriggered, true, 'close-during-gc hook executed')
-          assert.equal(
-            closeCompacts.length,
-            0,
-            'gcStorage skipped compaction completely when node began closing'
+          clearDuringCloseP = closeViewer.clearCache()
+          await closeClearStarted
+          queuedOpenP = closeViewer.blobCore(idleAnnounced.blobs).then(
+            () => ({ ok: true }),
+            (err) => ({ ok: false, message: err?.message || String(err) })
           )
+          closeP = closeViewer.close().then(() => {
+            closeResolved = true
+          })
+          await new Promise((r) => setTimeout(r, 50))
+          assert.equal(closeResolved, false, 'node.close() waits for active per-hex eviction gate')
+          releaseCloseClear()
+          releaseCloseClear = null
+          const openOutcome = await queuedOpenP
+          await Promise.all([clearDuringCloseP, closeP])
+          assert.equal(closeResolved, true, 'node.close() completed after active gate finished')
+          assert.equal(openOutcome.ok, false, 'queued blobCore rejected cleanly while node closing')
         } finally {
-          closeSession.storage.compact = origCloseCompact
-          closeSession.storage.createCoreStream = origCloseCoreStream
-          await closePromise?.catch(() => {})
-          await closeSession.close().catch(() => {})
+          releaseCloseClear?.()
+          Hypercore.prototype.clear = origProtoClear
+          await Promise.allSettled([clearDuringCloseP, queuedOpenP, closeP].filter(Boolean))
         }
       } finally {
         spySession.unwatch(onWatch)
@@ -729,6 +780,34 @@ test(
       { bytes: 0, files: 0 },
       'symlinked castDir ancestor skipped'
     )
+
+    // Deterministic mid-scan directory replacement guard: swapping a scanned directory to a
+    // symlink pointing outside during readdirSync must fail closed to { bytes: 0, files: 0 }.
+    const swapTarget = join(temp, 'swap-target')
+    const swapMoved = join(temp, 'swap-moved')
+    mkdirSync(swapTarget, { recursive: true })
+    writeFileSync(join(swapTarget, 'local.bin'), randomBytes(2048))
+    let swappedOnce = false
+    const fsMod = req('node:fs')
+    const swapScanner = createDirScanner({
+      platform: 'darwin',
+      readdirSync: (p, opts) => {
+        const entries = fsMod.readdirSync(p, opts)
+        if (!swappedOnce && p === swapTarget) {
+          swappedOnce = true
+          renameSync(swapTarget, swapMoved)
+          symlinkSync(outsideDir, swapTarget)
+        }
+        return entries
+      }
+    })
+    assert.deepEqual(
+      swapScanner.safeDirStats(swapTarget),
+      { bytes: 0, files: 0 },
+      'mid-scan directory swap to external symlink fails closed'
+    )
+    assert.equal(swappedOnce, true, 'mid-scan swap hook executed')
+
     const sparseTop = report.cores.unclassified.top.find(
       (c) => c.alias === 'video:sparse-multipage'
     )
@@ -836,5 +915,25 @@ test(
       0,
       'legacy v1 remote LRU core cachedBytes dropped to 0'
     )
+    // Verify the cleared legacy v1 core actually has 0 blocks on disk after restart.
+    await viewer.close()
+    viewer = null
+    const verifyV1Store = new Corestore(join(viewerDir, 'corestore'))
+    await verifyV1Store.ready()
+    try {
+      const verifyV1Core = verifyV1Store.get({
+        key: Buffer.from(pubV1.blobs, 'hex'),
+        active: false
+      })
+      await verifyV1Core.ready()
+      assert.equal(
+        await verifyV1Core.count(0, verifyV1Core.length),
+        0,
+        'legacy v1 remote LRU core has 0 blocks persisted on disk after restart'
+      )
+      await verifyV1Core.close()
+    } finally {
+      await verifyV1Store.close()
+    }
   }
 )

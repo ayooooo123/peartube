@@ -44,6 +44,7 @@ class Worker(context: Context) {
     private val ready = CompletableDeferred<StowIpc?>()
     private var worklet: Worklet? = null
     private val native = BuildConfig.ENGINE == "rust"
+    val supportsStorageBreakdown: Boolean get() = !native
 
     private val bridge = EngineBridge(
         transport = if (native) NativeTransport() else IpcTransport(ready) { worklet },
@@ -286,8 +287,10 @@ class Worker(context: Context) {
         return (res?.optLong("clearedBytes", 0L) ?: 0L) to (res?.optLong("reclaimedBytes", 0L) ?: 0L)
     }
 
-    suspend fun storageBreakdown(): JSONObject =
-        (call("storageBreakdown", JSONObject()) as? JSONObject) ?: JSONObject()
+    suspend fun storageBreakdown(): JSONObject {
+        check(supportsStorageBreakdown) { "Storage inspection is only available on the JS engine" }
+        return (call("storageBreakdown", JSONObject()) as? JSONObject) ?: JSONObject()
+    }
 
     suspend fun castStatus(): CastStatus =
         CastStatus.from(call("castStatus") as? JSONObject)

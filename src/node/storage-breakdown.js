@@ -65,17 +65,23 @@ function isSystemScopeList(scopes) {
   return scopes.some((s) => s === 'search' || s === 'magnet-index' || s.startsWith('meta:'))
 }
 
-function isSystemAlias(alias) {
-  if (!alias) return false
-  return (
-    alias === 'local' ||
-    alias === 'bee' ||
-    alias === 'default' ||
-    alias.startsWith('autobee/') ||
-    alias.startsWith('hiverelay-beacon-') ||
-    alias.startsWith('search-snap-') ||
-    alias.startsWith('shard-')
-  )
+const LONG_HEX_RE = /[0-9a-f]{32,}/gi
+
+function redactHexTokens(value) {
+  if (typeof value !== 'string') return value
+  return value.replace(LONG_HEX_RE, (m) => m.slice(0, 12))
+}
+
+function sanitizeScopeTypes(scopes) {
+  const out = []
+  const seen = new Set()
+  for (const s of scopes || []) {
+    const kind = String(s || '').split(':')[0]
+    if (!kind || seen.has(kind)) continue
+    seen.add(kind)
+    out.push(kind)
+  }
+  return out
 }
 
 function emptyBucket(withTop = false) {
@@ -201,33 +207,6 @@ async function probeCoreLocalBytes(ctx, rec) {
   }
 }
 
-export async function hasLiveBlobCores(ctx) {
-  if (ctx.life.closing || ctx.storage.coreStorage.closed || ctx.storage.coreStorage.version === 0) {
-    return true
-  }
-  const knownSystemDiscs = collectKnownSystemDiscs(ctx)
-  for await (const { discoveryKey, core } of ctx.storage.coreStorage.createCoreStream()) {
-    if (ctx.life.closing) return true
-    const discHex = b4a.toString(discoveryKey, 'hex')
-    if (knownSystemDiscs.has(discHex)) continue
-    const scopes = ctx.replication?.scopesForDiscovery?.(discHex) || []
-    if (isSystemScopeList(scopes)) continue
-    if (isSystemAlias(core?.alias?.name || null)) continue
-    const stats = await ctx.storage
-      .readCoreStats(discoveryKey, { coreVersion: Number(core?.version ?? 0) })
-      .catch((err) => {
-        logger.debug(
-          'storage-breakdown live blob probe failed:',
-          discHex.slice(0, 12),
-          err?.message || err
-        )
-        return null
-      })
-    if (stats === null || stats.blocks > 0) return true
-  }
-  return false
-}
-
 async function inspectCoreBuckets(ctx, knownSystemDiscs, activeCatalogBlobs, buckets) {
   const rawCores = []
   for await (const { discoveryKey, core } of ctx.storage.coreStorage.createCoreStream()) {
@@ -307,12 +286,12 @@ async function inspectCoreBuckets(ctx, knownSystemDiscs, activeCatalogBlobs, buc
     if (!bucket.top) continue
     pushTop(bucket.top, {
       key: (rec.keyHex || rec.discHex).slice(0, 12),
-      alias: rec.alias,
+      alias: redactHexTokens(rec.alias),
       length: rec.length,
       localBytes,
       signedBytes: rec.signedBytes,
       ...(rec.unavailable ? { unavailable: true } : {}),
-      scopes: rec.scopes
+      scopes: sanitizeScopeTypes(rec.scopes)
     })
   }
   return { totalCores: rawCores.length, unavailableCount }
@@ -357,7 +336,7 @@ export async function inspectStorageBreakdown(ctx, { trackersDir = null, castDir
     rocksdbLiveBytes !== null ? Math.max(0, db.totalBytes - rocksdbLiveBytes) : null
 
   return {
-    activeStorageFolder: basename(storage),
+    activeStorageFolder: redactHexTokens(basename(storage)),
     db,
     rocksdb,
     summary: {
@@ -378,8 +357,16 @@ export async function inspectStorageBreakdown(ctx, { trackersDir = null, castDir
       unavailableCount,
       ...buckets
     },
-    storageSubdirs: listDirectSubdirs(storage),
-    trackersDirs: trackersDir ? listDirectSubdirs(trackersDir, storage) : [],
+    storageSubdirs: listDirectSubdirs(storage).map((d) => ({
+      ...d,
+      name: redactHexTokens(d.name)
+    })),
+    trackersDirs: trackersDir
+      ? listDirectSubdirs(trackersDir, storage).map((d) => ({
+          ...d,
+          name: redactHexTokens(d.name)
+        }))
+      : [],
     castDir: castDir ? safeDirStats(castDir) : null
   }
 }

@@ -32,7 +32,10 @@ test('Software mode retains active visible GOP into hide and avoids wiping stash
   assert.ok(setHiddenStart > 0 && setHiddenEnd > setHiddenStart, 'found set_hidden')
   const setHiddenBody = LIB_RS.slice(setHiddenStart, setHiddenEnd)
   assert.doesNotMatch(
-    setHiddenBody.slice(0, setHiddenBody.indexOf('if self.video_mode == VideoOutputMode::WebCodecs')),
+    setHiddenBody.slice(
+      0,
+      setHiddenBody.indexOf('if self.video_mode == VideoOutputMode::WebCodecs')
+    ),
     /self\.hidden_gops\.clear\(\)/,
     'set_hidden(true) must NOT wipe the active visible GOP already stored in hidden_gops'
   )

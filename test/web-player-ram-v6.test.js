@@ -8,7 +8,7 @@ const CONTROLLER_RS = readFileSync(new URL('../web/src/controller.rs', import.me
 const ABI_RS = readFileSync(new URL('../web/src/abi.rs', import.meta.url), 'utf8')
 const LIB_RS = readFileSync(new URL('../web/src/lib.rs', import.meta.url), 'utf8')
 
-function createWorkerSandbox () {
+function createWorkerSandbox() {
   const selfObj = {
     performance: { timeOrigin: 0, now: () => 0 },
     postMessage: () => {},
@@ -41,7 +41,7 @@ function createWorkerSandbox () {
     Error,
     fetch: async () => ({ ok: false, status: 404 }),
     WebAssembly,
-    XMLHttpRequest: function MockXhr () {}
+    XMLHttpRequest: function MockXhr() {}
   })
   vm.runInContext(WORKER_SRC, ctx)
   return (code) => vm.runInContext(code, ctx)
@@ -67,7 +67,10 @@ test('netEst.recordBytes excludes backpressure pauses so healthy LAN stays above
     }
     return netEst.effectiveLinkBps()
   })()`)
-  assert.ok(lanBps > 50_000_000, `expected LAN effectiveLinkBps > 50 MB/s despite 1.2s backpressure pauses, got ${lanBps}`)
+  assert.ok(
+    lanBps > 50_000_000,
+    `expected LAN effectiveLinkBps > 50 MB/s despite 1.2s backpressure pauses, got ${lanBps}`
+  )
 
   // Real slow link: 64 KB every 400 ms (160 KB/s) with no backpressure pause must still measure ~160 KB/s.
   const slowBps = run(`(() => {
@@ -91,7 +94,11 @@ test('copyPooledSlice selects best-fit buffer and recycleMse caps pooled ArrayBu
     const picked = copyPooledSlice(pool, 0, 1500 * 1024)
     return { pickedSize: picked.ab.byteLength, remaining: pool.map(b => b.byteLength) }
   })()`)
-  assert.equal(res.pickedSize, 2 * 1024 * 1024, 'best-fit must pick 2 MiB buffer over 3 MiB buffer for 1.5 MiB slice')
+  assert.equal(
+    res.pickedSize,
+    2 * 1024 * 1024,
+    'best-fit must pick 2 MiB buffer over 3 MiB buffer for 1.5 MiB slice'
+  )
   assert.deepEqual(Array.from(res.remaining), [3 * 1024 * 1024, 1 * 1024 * 1024])
 
   // recycleMse drops oversized (> 3 MiB) spike buffers and retains <= 3 MiB buffers.
@@ -107,17 +114,43 @@ test('copyPooledSlice selects best-fit buffer and recycleMse caps pooled ArrayBu
 
 test('worker prefetch limits align with 7-block StreamCache and Rust releases tail_probe and drops old mse_seg_buf before realloc', () => {
   const run = createWorkerSandbox()
-  assert.ok(run('CONTINUOUS_BACKPRESSURE_BYTES') <= 8 * 1024 * 1024, 'continuous backpressure <= 8 MiB')
+  assert.ok(
+    run('CONTINUOUS_BACKPRESSURE_BYTES') <= 8 * 1024 * 1024,
+    'continuous backpressure <= 8 MiB'
+  )
   assert.ok(run('WORKER_LOOKAHEAD_BLOCKS') <= 4, 'worker lookahead <= 4 blocks')
   assert.ok(run('PARALLEL_LOOKAHEAD_BLOCKS') <= 4, 'parallel lookahead <= 4 blocks')
-  assert.ok(run('WORKER_LOOKAHEAD_BLOCKS >= PARALLEL_LOOKAHEAD_BLOCKS'), 'abortStaleWorkerPrefetch keep window must cover PARALLEL_LOOKAHEAD_BLOCKS')
+  assert.ok(
+    run('WORKER_LOOKAHEAD_BLOCKS >= PARALLEL_LOOKAHEAD_BLOCKS'),
+    'abortStaleWorkerPrefetch keep window must cover PARALLEL_LOOKAHEAD_BLOCKS'
+  )
   assert.ok(run('PARALLEL_AHEAD_CONCURRENCY') <= 3, 'parallel ahead concurrency <= 3 sockets')
 
-  assert.match(CONTROLLER_RS, /pub const PREFETCH_LOOKAHEAD_BLOCKS: usize = 4;/, 'Rust prefetch lookahead aligned to 4 blocks')
-  assert.match(CONTROLLER_RS, /const MAX_PARTIAL_BYTES: usize = 6 \* 1024 \* 1024;/, 'partial_data capped at 6 MiB')
-  assert.match(ABI_RS, /clear_tail_probe\(\)\);\s*\n\s*st\.json_buf = manifest\.into_bytes\(\);/, 'pt_open clears open-time tail_probe once headers are parsed')
-  assert.match(LIB_RS, /out = Vec::new\(\);\s*\n\s*out\.reserve_exact\(total_bytes - out\.len\(\)\);/, 'build_fmp4_segment_into drops old Vec before reserve_exact to prevent overlapping wasm memory.grow')
-  assert.match(LIB_RS, /fn effective_mse_min_emit\(/, 'steady-state MSE segment window enforces 1.5 MiB byte budget')
+  assert.match(
+    CONTROLLER_RS,
+    /pub const PREFETCH_LOOKAHEAD_BLOCKS: usize = 4;/,
+    'Rust prefetch lookahead aligned to 4 blocks'
+  )
+  assert.match(
+    CONTROLLER_RS,
+    /const MAX_PARTIAL_BYTES: usize = 6 \* 1024 \* 1024;/,
+    'partial_data capped at 6 MiB'
+  )
+  assert.match(
+    ABI_RS,
+    /clear_tail_probe\(\)\);\s*\n\s*st\.json_buf = manifest\.into_bytes\(\);/,
+    'pt_open clears open-time tail_probe once headers are parsed'
+  )
+  assert.match(
+    LIB_RS,
+    /out = Vec::new\(\);\s*\n\s*out\.reserve_exact\(total_bytes - out\.len\(\)\);/,
+    'build_fmp4_segment_into drops old Vec before reserve_exact to prevent overlapping wasm memory.grow'
+  )
+  assert.match(
+    LIB_RS,
+    /fn effective_mse_min_emit\(/,
+    'steady-state MSE segment window enforces 1.5 MiB byte budget'
+  )
 })
 
 test('large OOB subtitle backfill (>512 KiB) uses host-backed slice with ptr=0 so WASM memory never ratchets', async () => {
@@ -153,7 +186,10 @@ test('large OOB subtitle backfill (>512 KiB) uses host-backed slice with ptr=0 s
     }),
     wasm: {
       memory: new WebAssembly.Memory({ initial: 1 }),
-      pt_alloc: () => { allocCalls++; return 128 },
+      pt_alloc: () => {
+        allocCalls++
+        return 128
+      },
       pt_free: () => {},
       pt_backfill_sub_range: (subStream, curTime, off, ptr, len) => {
         sliceDuringCall = ctx.activeSubBackfillSlice
@@ -169,8 +205,24 @@ test('large OOB subtitle backfill (>512 KiB) uses host-backed slice with ptr=0 s
   assert.deepEqual(backfillCalls, [
     { subStream: 16, curTime: 12.5, off: 100_000_000, ptr: 0, len: 2 * 1024 * 1024 }
   ])
-  assert.ok(sliceDuringCall && sliceDuringCall.base === 100_000_000 && sliceDuringCall.bytes.byteLength === 2 * 1024 * 1024)
-  assert.equal(ctx.activeSubBackfillSlice, null, 'activeSubBackfillSlice cleared immediately in finally for GC')
-  assert.match(ABI_RS, /ExtraSlice::HostRange \{ base, len \}/, 'abi.rs supports zero-WASM-growth host-backed backfill when ptr is null')
-  assert.match(WORKER_SRC, /activeSubBackfillSlice && off >= activeSubBackfillSlice\.base/, 'host_read_at serves activeSubBackfillSlice directly from JS memory')
+  assert.ok(
+    sliceDuringCall &&
+      sliceDuringCall.base === 100_000_000 &&
+      sliceDuringCall.bytes.byteLength === 2 * 1024 * 1024
+  )
+  assert.equal(
+    ctx.activeSubBackfillSlice,
+    null,
+    'activeSubBackfillSlice cleared immediately in finally for GC'
+  )
+  assert.match(
+    ABI_RS,
+    /ExtraSlice::HostRange \{ base, len \}/,
+    'abi.rs supports zero-WASM-growth host-backed backfill when ptr is null'
+  )
+  assert.match(
+    WORKER_SRC,
+    /activeSubBackfillSlice && off >= activeSubBackfillSlice\.base/,
+    'host_read_at serves activeSubBackfillSlice directly from JS memory'
+  )
 })

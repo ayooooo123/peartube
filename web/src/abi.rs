@@ -152,6 +152,53 @@ fn mkv_cues_for_stream(
 }
 
 #[cfg(feature = "lite")]
+fn extract_mp4_seek_cues(mp4: &oxideav_mp4::demux::Mp4Demuxer) -> Vec<SeekCue> {
+    let streams = mp4.streams();
+    let target = streams
+        .iter()
+        .find(|s| s.params.media_type == MediaType::Video)
+        .or_else(|| streams.iter().find(|s| s.params.media_type == MediaType::Audio));
+    let Some(stream) = target else {
+        return Vec::new();
+    };
+    let tb = stream.time_base;
+    if !tb.is_valid() {
+        return Vec::new();
+    }
+    let is_video = stream.params.media_type == MediaType::Video;
+    let samples = mp4.samples(stream.index);
+    let mut cues = Vec::new();
+    let mut last_kept_secs = f64::NEG_INFINITY;
+    for s in samples {
+        if !s.sync || s.size == 0 {
+            continue;
+        }
+        let time_secs = tb.seconds_of(s.composition_time).max(0.0);
+        if !time_secs.is_finite() {
+            continue;
+        }
+        // Keep every video keyframe on normal streams; thin dense audio-only or all-intra
+        // tracks to 0.5 s spacing so cue memory stays tiny.
+        if (!is_video || cues.len() >= 8192) && (time_secs - last_kept_secs) < 0.5 {
+            continue;
+        }
+        cues.push(SeekCue {
+            time_secs,
+            cluster_off: s.offset,
+            rel_pos: 0,
+        });
+        last_kept_secs = time_secs;
+    }
+    cues.sort_unstable_by(|a, b| {
+        a.time_secs
+            .total_cmp(&b.time_secs)
+            .then_with(|| a.cluster_off.cmp(&b.cluster_off))
+    });
+    cues.dedup_by(|b, a| (a.time_secs - b.time_secs).abs() < 1e-6);
+    cues
+}
+
+#[cfg(feature = "lite")]
 fn extract_mkv_layout(
     mkv: &oxideav_mkv::demux::MkvDemuxer,
     probe_buf: &[u8],
@@ -304,6 +351,17 @@ fn open_demuxer_fast(
             None,
             cues,
             layout,
+        ));
+    }
+    #[cfg(feature = "lite")]
+    if name == "mp4" {
+        let mp4 = oxideav_mp4::demux::open_typed(Box::new(src), &ctx.codecs)?;
+        let cues = extract_mp4_seek_cues(&mp4);
+        return Ok((
+            decode_order::wrap(Box::new(mp4) as Box<dyn Demuxer>),
+            None,
+            cues,
+            None,
         ));
     }
     let _ = probe_buf;
@@ -554,13 +612,27 @@ pub unsafe extern "C" fn pt_open(ext_ptr: *const u8, ext_len: usize) -> i32 {
             })
             .unwrap_or(0.0);
 
-        // Peek directly from the raw demuxer until the first video keyframe so `probe_mse_video`
-        // can inspect in-band SPS/PPS, HDR10 SEI, and DoVi RPUs without waiting for `Mode::Undecided`
-        // B-frame reorder depth (avoiding a 1 MiB blocking sync XHR during cold open).
+        // Peek directly from the raw demuxer until the first video keyframe when either MSE
+        // config requires in-band SPS/PPS (e.g. Annex-B MPEG-TS) or keyframe 0 / Cluster 0 is
+        // already resident in RAM (avoiding a blocking 1 MiB sync XHR on mid-stream cold starts
+        // and large front-moov MP4s where extradata already defines the full codec config).
         let peek_packets = VecDeque::new();
+        let stream_len = ffi::stream_len();
+        let mse_no_kf = first_video
+            .and_then(|vi| streams.iter().find(|s| s.index == vi))
+            .and_then(|vs| probe_mse_video(vs, None));
+        let first_kf_off = seek_cues
+            .first()
+            .map(|c| c.cluster_off)
+            .or_else(|| mkv_layout.as_ref().and_then(|l| l.first_cluster_off));
+        let kf_cached = first_kf_off.is_some_and(|off| {
+            let probe_end = off.saturating_add(256 * 1024).min(stream_len);
+            controller::CACHE.with(|c| c.borrow().has_cached_range(off, probe_end))
+        });
         let first_kf_owned = if let Some(vi) = first_video
             && let Some(vs) = streams.iter().find(|s| s.index == vi)
             && matches!(vs.params.codec_id.as_str(), "h264" | "h265" | "hevc" | "av1" | "vp9")
+            && (mse_no_kf.is_none() || kf_cached)
         {
             let kf = demuxer.peek_raw_first_keyframe(vi, 64).map(<[u8]>::to_vec);
             if controller::CACHE.with(|c| c.borrow().had_miss()) {
@@ -571,9 +643,13 @@ pub unsafe extern "C" fn pt_open(ext_ptr: *const u8, ext_len: usize) -> i32 {
             None
         };
         let first_kf_bytes = first_kf_owned.as_deref();
-        let mse_cfg = first_video
-            .and_then(|vi| streams.iter().find(|s| s.index == vi))
-            .and_then(|vs| probe_mse_video(vs, first_kf_bytes));
+        let mse_cfg = if first_kf_bytes.is_some() {
+            first_video
+                .and_then(|vi| streams.iter().find(|s| s.index == vi))
+                .and_then(|vs| probe_mse_video(vs, first_kf_bytes))
+        } else {
+            mse_no_kf
+        };
         let video_color = first_video
             .and_then(|vi| streams.iter().find(|s| s.index == vi))
             .map(|vs| resolve_video_color(&vs.params, first_kf_bytes, None, None));
@@ -1340,9 +1416,20 @@ fn seek_session_inner(
             let idx = sess.seek_cues.partition_point(|c| c.time_secs <= limit);
             known_cluster_off = Some(sess.seek_cues[idx.saturating_sub(1)].cluster_off);
         }
+    } else if !sess.seek_cues.is_empty() {
+        let limit = clamped + 0.05;
+        let idx = sess.seek_cues.partition_point(|c| c.time_secs <= limit);
+        known_cluster_off = Some(sess.seek_cues[idx.saturating_sub(1)].cluster_off);
     }
     #[cfg(not(feature = "lite"))]
-    let _ = direct_cue;
+    {
+        let _ = direct_cue;
+        if !sess.seek_cues.is_empty() {
+            let limit = clamped + 0.05;
+            let idx = sess.seek_cues.partition_point(|c| c.time_secs <= limit);
+            known_cluster_off = Some(sess.seek_cues[idx.saturating_sub(1)].cluster_off);
+        }
+    }
 
     let active = sess.active_stream_indices();
     sess.demuxer.set_active_streams(&active);

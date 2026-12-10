@@ -78,8 +78,8 @@ pub(crate) fn push_json_opt_str(out: &mut String, v: Option<&str>) {
     }
 }
 
-pub const MAX_HIDDEN_GOPS: usize = 12;
-pub const MAX_GOP_PKTS: usize = 320;
+pub const MAX_HIDDEN_GOPS: usize = 512;
+pub const MAX_GOP_PKTS: usize = 1024;
 pub(crate) const ENGINE_TIER: &str = if cfg!(feature = "full") { "full" } else { "lite" };
 
 const PROBE_PAGE_SIZE: usize = 64 * 1024;
@@ -3775,6 +3775,8 @@ struct WebSession {
     client_clock: f64,
     video_hidden: bool,
     replaying_hidden_gop: bool,
+    hidden_skipped_video: bool,
+    last_emitted_video_pts: Option<f64>,
     hidden_gops: VecDeque<Vec<Packet>>,
     hidden_replay_pkts: VecDeque<Packet>,
     hidden_wc_gops: VecDeque<Vec<StashedWcPacket>>,
@@ -4028,6 +4030,8 @@ impl WebSession {
         self.drop_until_keyframe = false;
         self.client_clock = self.seek_target.unwrap_or(0.0);
         self.replaying_hidden_gop = false;
+        self.hidden_skipped_video = false;
+        self.last_emitted_video_pts = None;
         self.hidden_gops.clear();
         self.hidden_wc_gops.clear();
         self.hidden_replay_pkts.clear();
@@ -4494,21 +4498,16 @@ impl WebSession {
         }
         if hidden {
             if self.video_mode == VideoOutputMode::Software {
-                self.hidden_gops.clear();
-                self.hidden_gop_bytes = 0;
                 self.replaying_hidden_gop = false;
+                self.hidden_skipped_video = false;
                 let pending = std::mem::take(&mut self.hidden_replay_pkts);
                 self.controller.hidden_replay_pending = false;
-                // Preserve complete future GOPs still queued for incremental replay so rapid
-                // hide -> show -> hide transitions never lose already-demuxed keyframes.
-                let mut seen_key = false;
+                // Preserve the active visible GOP (already in hidden_gops) plus all queued
+                // incremental-replay packets so mid-GOP hides and rapid hide -> show -> hide
+                // transitions never drop the active GOP tail or already-demuxed keyframes.
                 for pkt in pending {
-                    if pkt.flags.keyframe {
-                        seen_key = true;
-                    }
-                    if seen_key {
-                        self.stash_hidden_gop_packet(pkt);
-                    }
+                    self.hidden_skipped_video = true;
+                    self.stash_hidden_gop_packet(pkt);
                 }
             }
             return;
@@ -4553,13 +4552,37 @@ impl WebSession {
             }
             return;
         }
+        if self.video_mode == VideoOutputMode::Software && !self.hidden_skipped_video {
+            // No video packets arrived while hidden, so the software decoder is still contiguous.
+            while self.hidden_gops.len() > 1 {
+                if let Some(old) = self.hidden_gops.pop_front() {
+                    let dropped: usize = old.iter().map(|p| p.data.len()).sum();
+                    self.hidden_gop_bytes = self.hidden_gop_bytes.saturating_sub(dropped);
+                }
+            }
+            if self.hidden_gop_bytes > 12 * 1024 * 1024 {
+                self.hidden_gops.clear();
+                self.hidden_gop_bytes = 0;
+            }
+            if let Some(last_pts) = self.controller.last_video_pts {
+                let remaining = (last_pts - self.client_clock).max(0.0);
+                if self.controller.queued_video_sec > remaining {
+                    self.controller.queued_video_sec = remaining;
+                }
+            }
+            return;
+        }
+        self.hidden_skipped_video = false;
         while self.hidden_gops.len() >= 2
             && self.hidden_gops[1]
                 .first()
                 .and_then(|p| self.pkt_secs(p))
                 .is_some_and(|s| s <= self.client_clock + 0.02)
         {
-            self.hidden_gops.pop_front();
+            if let Some(old) = self.hidden_gops.pop_front() {
+                let dropped: usize = old.iter().map(|p| p.data.len()).sum();
+                self.hidden_gop_bytes = self.hidden_gop_bytes.saturating_sub(dropped);
+            }
         }
         let hidden = std::mem::take(&mut self.hidden_gops);
         self.hidden_gop_bytes = 0;
@@ -4608,6 +4631,8 @@ impl WebSession {
         let drop_n = Self::stale_hidden_replay_prefix(&self.hidden_replay_pkts, tb, self.client_clock);
         if drop_n > 0 {
             self.hidden_replay_pkts.drain(..drop_n);
+            self.hidden_gops.clear();
+            self.hidden_gop_bytes = 0;
             if let Some(dec) = self.video_dec.as_mut() {
                 drop(dec.flush());
             }
@@ -4617,7 +4642,7 @@ impl WebSession {
 
     fn stash_hidden_wc_packet(&mut self, pkt: StashedWcPacket) {
         let (max_gops, max_bytes) = if self.video_hidden {
-            (MAX_HIDDEN_GOPS, 48 * 1024 * 1024usize)
+            (MAX_HIDDEN_GOPS, 64 * 1024 * 1024usize)
         } else {
             (1usize, 12 * 1024 * 1024usize)
         };
@@ -4648,17 +4673,31 @@ impl WebSession {
                 self.hidden_gop_bytes += pkt.data.len();
                 self.hidden_wc_gops.push_back(vec![pkt]);
             }
-        } else if let Some(cur) = self.hidden_wc_gops.back()
-            && cur.len() < MAX_GOP_PKTS
-            && self.hidden_gop_bytes + pkt.data.len() <= max_bytes
-        {
-            self.hidden_gop_bytes += pkt.data.len();
-            if let Some(last) = self.hidden_wc_gops.back_mut() {
-                last.push(pkt);
-            }
         } else {
-            self.hidden_wc_gops.clear();
-            self.hidden_gop_bytes = 0;
+            if self.video_hidden && self.hidden_gop_bytes + pkt.data.len() > max_bytes {
+                while self.hidden_wc_gops.len() >= 2
+                    && self.hidden_wc_gops[1]
+                        .first()
+                        .is_some_and(|p| p.pts_secs <= self.client_clock + 0.02)
+                {
+                    if let Some(old) = self.hidden_wc_gops.pop_front() {
+                        let dropped: usize = old.iter().map(|p| p.data.len()).sum();
+                        self.hidden_gop_bytes = self.hidden_gop_bytes.saturating_sub(dropped);
+                    }
+                }
+            }
+            if let Some(cur) = self.hidden_wc_gops.back()
+                && cur.len() < MAX_GOP_PKTS
+                && self.hidden_gop_bytes + pkt.data.len() <= max_bytes
+            {
+                self.hidden_gop_bytes += pkt.data.len();
+                if let Some(last) = self.hidden_wc_gops.back_mut() {
+                    last.push(pkt);
+                }
+            } else if !self.video_hidden {
+                self.hidden_wc_gops.clear();
+                self.hidden_gop_bytes = 0;
+            }
         }
     }
 
@@ -4691,50 +4730,107 @@ impl WebSession {
         latest_key
     }
 
-    fn stash_hidden_gop_packet(&mut self, pkt: Packet) {
-        const MAX_HIDDEN_BYTES: usize = 48 * 1024 * 1024;
-        if pkt.flags.keyframe {
-            // Audio buffers up to 5 s ahead while hidden; on 1 s Blu-ray GOPs that spans several keyframes,
-            // so keep every GOP from the active keyframe at client_clock forward and drop only spent ones.
-            while self.hidden_gops.len() >= 2
-                && self.hidden_gops[1]
+    fn stash_sw_gop_packet_inner(
+        gops: &mut VecDeque<Vec<Packet>>,
+        total_bytes: &mut usize,
+        pkt: Packet,
+        tb: Option<TimeBase>,
+        client_clock: f64,
+        hidden: bool,
+    ) {
+        let (max_gops, max_bytes) = if hidden {
+            (MAX_HIDDEN_GOPS, 64 * 1024 * 1024usize)
+        } else {
+            (1usize, 12 * 1024 * 1024usize)
+        };
+        let pkt_secs = |p: &Packet| {
+            tb.filter(|t| t.is_valid())
+                .and_then(|t| p.pts.or(p.dts).map(|ts| t.seconds_of(ts).max(0.0)))
+        };
+        let prune_expired = |gops: &mut VecDeque<Vec<Packet>>, total_bytes: &mut usize| {
+            while gops.len() >= 2
+                && gops[1]
                     .first()
-                    .and_then(|p| self.pkt_secs(p))
-                    .is_some_and(|s| s <= self.client_clock + 0.02)
+                    .and_then(pkt_secs)
+                    .is_some_and(|s| s <= client_clock + 0.02)
             {
-                if let Some(old) = self.hidden_gops.pop_front() {
+                if let Some(old) = gops.pop_front() {
                     let dropped: usize = old.iter().map(|p| p.data.len()).sum();
-                    self.hidden_gop_bytes = self.hidden_gop_bytes.saturating_sub(dropped);
+                    *total_bytes = total_bytes.saturating_sub(dropped);
                 }
             }
-            if self.pkt_secs(&pkt).is_some_and(|s| s <= self.client_clock + 0.02) {
-                self.hidden_gops.clear();
-                self.hidden_gop_bytes = 0;
+        };
+        if pkt.flags.keyframe {
+            if !hidden {
+                gops.clear();
+                *total_bytes = 0;
+                if pkt.data.len() <= max_bytes {
+                    *total_bytes = pkt.data.len();
+                    gops.push_back(vec![pkt]);
+                }
+                return;
             }
-            while self.hidden_gops.len() >= MAX_HIDDEN_GOPS
-                || (self.hidden_gops.len() >= 2 && self.hidden_gop_bytes + pkt.data.len() > MAX_HIDDEN_BYTES)
+            // Audio buffers up to 6.5 s ahead while hidden; short-GOP Blu-ray/VC-1 scenes can
+            // emit 15-40+ keyframes in that window, so keep every GOP from the active keyframe
+            // at client_clock forward and prune only expired ones.
+            prune_expired(gops, total_bytes);
+            if pkt_secs(&pkt).is_some_and(|s| s <= client_clock + 0.02) {
+                gops.clear();
+                *total_bytes = 0;
+            }
+            while gops.len() >= max_gops
+                || (gops.len() >= 2 && *total_bytes + pkt.data.len() > max_bytes)
             {
-                if let Some(old) = self.hidden_gops.pop_front() {
+                if let Some(old) = gops.pop_front() {
                     let dropped: usize = old.iter().map(|p| p.data.len()).sum();
-                    self.hidden_gop_bytes = self.hidden_gop_bytes.saturating_sub(dropped);
+                    *total_bytes = total_bytes.saturating_sub(dropped);
                 }
             }
-            self.hidden_gop_bytes += pkt.data.len();
-            self.hidden_gops.push_back(vec![pkt]);
-        } else if let Some(cur) = self.hidden_gops.back()
-            && cur.len() < MAX_GOP_PKTS
-            && self.hidden_gop_bytes + pkt.data.len() <= MAX_HIDDEN_BYTES
-        {
-            self.hidden_gop_bytes += pkt.data.len();
-            if let Some(last) = self.hidden_gops.back_mut() {
-                last.push(pkt);
+            if pkt.data.len() <= max_bytes {
+                *total_bytes += pkt.data.len();
+                gops.push_back(vec![pkt]);
             }
         } else {
-            self.hidden_gops.clear();
-            self.hidden_gop_bytes = 0;
-            self.drop_until_keyframe = true;
-            self.video_seeded = false;
+            if hidden && *total_bytes + pkt.data.len() > max_bytes {
+                prune_expired(gops, total_bytes);
+            }
+            if let Some(cur) = gops.back()
+                && cur.len() < MAX_GOP_PKTS
+                && *total_bytes + pkt.data.len() <= max_bytes
+            {
+                *total_bytes += pkt.data.len();
+                if let Some(last) = gops.back_mut() {
+                    last.push(pkt);
+                }
+            } else if !hidden {
+                gops.clear();
+                *total_bytes = 0;
+            }
         }
+    }
+
+    fn stash_hidden_gop_packet(&mut self, pkt: Packet) {
+        let tb = self.video_meta.as_ref().map(|vm| vm.time_base);
+        Self::stash_sw_gop_packet_inner(
+            &mut self.hidden_gops,
+            &mut self.hidden_gop_bytes,
+            pkt,
+            tb,
+            self.client_clock,
+            true,
+        );
+    }
+
+    fn stash_visible_sw_gop_packet(&mut self, pkt: Packet) {
+        let tb = self.video_meta.as_ref().map(|vm| vm.time_base);
+        Self::stash_sw_gop_packet_inner(
+            &mut self.hidden_gops,
+            &mut self.hidden_gop_bytes,
+            pkt,
+            tb,
+            self.client_clock,
+            false,
+        );
     }
 
     fn flush_audio_accum(&mut self) {
@@ -4817,6 +4913,11 @@ impl WebSession {
         }
     }
 
+    fn push_video_item(&mut self, item: OutItem, pts: f64) {
+        self.last_emitted_video_pts = Some(self.last_emitted_video_pts.map_or(pts, |prev| prev.max(pts)));
+        self.out_queue.push_back(item);
+    }
+
     fn convert_and_push_video(&mut self, vf: &VideoFrame, pts: f64, w: u32, h: u32, fmt: PixelFormat) {
         if let Some(target) = self.seek_target {
             if pts + 0.025 < target {
@@ -4825,6 +4926,11 @@ impl WebSession {
             self.seek_target = None;
         }
         if self.video_hidden || (self.client_clock > 0.25 && pts + 0.085 < self.client_clock) {
+            return;
+        }
+        if self.replaying_hidden_gop
+            && self.last_emitted_video_pts.is_some_and(|lp| pts <= lp + 0.005)
+        {
             return;
         }
         let wu = w as usize;
@@ -4859,14 +4965,17 @@ impl WebSession {
                 && pack_plane_8(&vf.planes[2], cwu, chu, &mut packed)
                 && packed.len() == total_yuv
             {
-                self.out_queue.push_back(OutItem::VideoYuv420 {
-                    data: packed,
+                self.push_video_item(
+                    OutItem::VideoYuv420 {
+                        data: packed,
+                        pts,
+                        w,
+                        h,
+                        matrix_id,
+                        full_range,
+                    },
                     pts,
-                    w,
-                    h,
-                    matrix_id,
-                    full_range,
-                });
+                );
                 return;
             }
             self.recycle_buf(packed);
@@ -4876,14 +4985,17 @@ impl WebSession {
             pack_plane_10_to_8(&vf.planes[1], cwu, chu, &mut packed);
             pack_plane_10_to_8(&vf.planes[2], cwu, chu, &mut packed);
             if packed.len() == total_yuv {
-                self.out_queue.push_back(OutItem::VideoYuv420 {
-                    data: packed,
+                self.push_video_item(
+                    OutItem::VideoYuv420 {
+                        data: packed,
+                        pts,
+                        w,
+                        h,
+                        matrix_id,
+                        full_range,
+                    },
                     pts,
-                    w,
-                    h,
-                    matrix_id,
-                    full_range,
-                });
+                );
                 return;
             }
             self.recycle_buf(packed);
@@ -4894,14 +5006,17 @@ impl WebSession {
                 && subsample_422_chroma(&vf.planes[2], cwu, hu, chu, &mut packed)
                 && packed.len() == total_yuv
             {
-                self.out_queue.push_back(OutItem::VideoYuv420 {
-                    data: packed,
+                self.push_video_item(
+                    OutItem::VideoYuv420 {
+                        data: packed,
+                        pts,
+                        w,
+                        h,
+                        matrix_id,
+                        full_range,
+                    },
                     pts,
-                    w,
-                    h,
-                    matrix_id,
-                    full_range,
-                });
+                );
                 return;
             }
             self.recycle_buf(packed);
@@ -4912,14 +5027,17 @@ impl WebSession {
                 && subsample_444_chroma(&vf.planes[2], wu, hu, cwu, chu, &mut packed)
                 && packed.len() == total_yuv
             {
-                self.out_queue.push_back(OutItem::VideoYuv420 {
-                    data: packed,
+                self.push_video_item(
+                    OutItem::VideoYuv420 {
+                        data: packed,
+                        pts,
+                        w,
+                        h,
+                        matrix_id,
+                        full_range,
+                    },
                     pts,
-                    w,
-                    h,
-                    matrix_id,
-                    full_range,
-                });
+                );
                 return;
             }
             self.recycle_buf(packed);
@@ -4936,7 +5054,7 @@ impl WebSession {
                 let row_bytes = wu * 4;
                 let mut tight = self.take_pooled_buf(row_bytes * hu);
                 if pack_plane_8(plane, row_bytes, hu, &mut tight) && tight.len() == row_bytes * hu {
-                    self.out_queue.push_back(OutItem::VideoRgba { data: tight, pts, w, h });
+                    self.push_video_item(OutItem::VideoRgba { data: tight, pts, w, h }, pts);
                 } else {
                     self.recycle_buf(tight);
                 }
@@ -5053,6 +5171,7 @@ impl WebSession {
         }
 
         if self.video_hidden && self.container != "avi" {
+            self.hidden_skipped_video = true;
             self.stash_hidden_gop_packet(pkt);
             return;
         }
@@ -5137,6 +5256,9 @@ impl WebSession {
                     extra_frames.push((vf, pts_secs, w, h, fmt));
                 }
             }
+        }
+        if self.video_mode == VideoOutputMode::Software && !is_avi {
+            self.stash_visible_sw_gop_packet(pkt);
         }
         if let Some((vf, pts, w, h, fmt)) = first_frame {
             self.convert_and_push_video(&vf, pts, w, h, fmt);
@@ -6036,6 +6158,65 @@ mod tests {
         assert_eq!(WebSession::stale_hidden_replay_prefix(&pkts, tb, 602.05), 4);
         // Once front has caught up to visible clock (600.05s), never skip ahead.
         assert_eq!(WebSession::stale_hidden_replay_prefix(&pkts, tb, 600.05), 0);
+    }
+
+    #[test]
+    fn stash_sw_gop_retains_more_than_12_short_gops_without_evicting_active() {
+        let tb = TimeBase::new(1, 1000);
+        let mk = |ms: i64, key: bool, len: usize| {
+            let mut p = Packet::new(0, tb, vec![0x11; len]);
+            p.pts = Some(ms);
+            p.flags.keyframe = key;
+            p
+        };
+        let mut gops = VecDeque::new();
+        let mut bytes = 0usize;
+        // Simulate 22 short 0.30s Blu-ray VC-1 GOPs across 39.9s..46.5s (audio lookahead = 6.5s)
+        // while client_clock sits inside GOP 0 at 40.05s. None of the active/future GOPs may evict.
+        for g in 0..22 {
+            let base = 39_900 + g * 300;
+            WebSession::stash_sw_gop_packet_inner(&mut gops, &mut bytes, mk(base, true, 120_000), Some(tb), 40.05, true);
+            for f in 1..7 {
+                WebSession::stash_sw_gop_packet_inner(&mut gops, &mut bytes, mk(base + f * 42, false, 60_000), Some(tb), 40.05, true);
+            }
+        }
+        assert_eq!(gops.len(), 22, "all 22 short GOPs across 6.5s lookahead stay retained");
+        assert_eq!(gops.front().and_then(|g| g.first()).and_then(|p| p.pts), Some(39_900));
+    }
+
+    #[test]
+    fn stash_sw_gop_visible_to_hidden_keeps_active_gop_tail_and_never_clears_on_cap() {
+        let tb = TimeBase::new(1, 1000);
+        let mk = |ms: i64, key: bool, len: usize| {
+            let mut p = Packet::new(0, tb, vec![0x22; len]);
+            p.pts = Some(ms);
+            p.flags.keyframe = key;
+            p
+        };
+        let mut gops = VecDeque::new();
+        let mut bytes = 0usize;
+        // Visible playback decodes frames 0..3 of GOP at 19.18s.
+        WebSession::stash_sw_gop_packet_inner(&mut gops, &mut bytes, mk(19_180, true, 100_000), Some(tb), 19.0, false);
+        for f in 1..4 {
+            WebSession::stash_sw_gop_packet_inner(&mut gops, &mut bytes, mk(19_180 + f * 42, false, 50_000), Some(tb), 19.0, false);
+        }
+        assert_eq!(gops.len(), 1);
+        assert_eq!(gops[0].len(), 4);
+
+        // Tab hides mid-GOP: remaining tail frames 4..7 append cleanly instead of dropping.
+        for f in 4..8 {
+            WebSession::stash_sw_gop_packet_inner(&mut gops, &mut bytes, mk(19_180 + f * 42, false, 50_000), Some(tb), 19.0, true);
+        }
+        // Next GOP at 19.77s arrives behind it.
+        WebSession::stash_sw_gop_packet_inner(&mut gops, &mut bytes, mk(19_770, true, 100_000), Some(tb), 19.0, true);
+        assert_eq!(gops.len(), 2);
+        assert_eq!(gops[0].len(), 8, "mid-GOP hide retains full pre-hide GOP plus hidden tail");
+        assert_eq!(gops[1][0].pts, Some(19_770));
+
+        // Non-keyframe overflow while hidden must NOT wipe the already-stashed active GOP prefix.
+        WebSession::stash_sw_gop_packet_inner(&mut gops, &mut bytes, mk(19_812, false, 70 * 1024 * 1024), Some(tb), 19.0, true);
+        assert_eq!(gops.len(), 2, "oversized hidden non-keyframe must not clear valid active GOPs");
+        assert_eq!(gops[0][0].pts, Some(19_180));
     }
 }
 

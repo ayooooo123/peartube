@@ -75,6 +75,8 @@ class AudioStreamCache(
                 .put("videoId", cleanVid)
                 .toString()
             sourceFileFor(cacheKey).writeText(json, Charsets.UTF_8)
+        }.onFailure { err ->
+            android.util.Log.w("PearTube", "AudioStreamCache: source meta write failed for $cacheKey: ${err.message}")
         }
     }
 
@@ -544,7 +546,8 @@ class AudioStreamCache(
                 if (total <= maxBytes) break
                 val len = file.length()
                 if (file.delete()) {
-                    runCatching { File(cacheDir, file.name.removeSuffix(AUDIO_EXT) + SRC_EXT).delete() }
+                    // The sidecar may not exist; File.delete() reports that as false and never throws here.
+                    File(cacheDir, file.name.removeSuffix(AUDIO_EXT) + SRC_EXT).delete()
                     total -= len
                 }
             }

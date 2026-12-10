@@ -61,7 +61,58 @@ export async function createStorage(ctx) {
         treeCache: { maxSize: 512 }
       }
     : undefined
+  let writeEpoch = 0
+  let activeWrites = 0
+  let writeBarrier = null
+  const WRAPPED_DB = Symbol('peartube.wrappedDb')
+  const WRAPPED_BATCH = Symbol('peartube.wrappedWriteBatch')
+  function wrapDb(db) {
+    if (!db || db[WRAPPED_DB]) return db
+    db[WRAPPED_DB] = true
+    if (typeof db.write === 'function') {
+      const origWrite = db.write.bind(db)
+      db.write = (...args) => {
+        writeEpoch++
+        const batch = origWrite(...args)
+        if (batch && !batch[WRAPPED_BATCH]) {
+          batch[WRAPPED_BATCH] = true
+          const origFlush = batch.flush
+          if (typeof origFlush === 'function') {
+            batch.flush = async function flushGuarded() {
+              writeEpoch++
+              activeWrites++
+              try {
+                while (writeBarrier) {
+                  await writeBarrier.catch((err) => {
+                    logger.debug('storage write waited on barrier:', err?.message || err)
+                  })
+                }
+                return await origFlush.call(this)
+              } finally {
+                activeWrites--
+                writeEpoch++
+              }
+            }
+          }
+          const origTryFlush = batch.tryFlush
+          if (typeof origTryFlush === 'function') {
+            batch.tryFlush = function tryFlushGuarded() {
+              writeEpoch++
+              return origTryFlush.call(this)
+            }
+          }
+        }
+        return batch
+      }
+    }
+    if (typeof db.session === 'function') {
+      const origSession = db.session.bind(db)
+      db.session = (...args) => wrapDb(origSession(...args))
+    }
+    return db
+  }
   let coreStorage = new CoreStorage(csDir, storageOpts)
+  wrapDb(coreStorage.db)
   let store = new Corestore(coreStorage)
   try {
     await store.ready()
@@ -76,11 +127,11 @@ export async function createStorage(ctx) {
       }
     }
     coreStorage = new CoreStorage(csDir, storageOpts)
+    wrapDb(coreStorage.db)
     store = new Corestore(coreStorage)
     await store.ready()
   }
   ctx.undo.push(() => store.close())
-
   async function usage() {
     if (ctx.life.closing || coreStorage.closed || !coreStorage.db) return null
     try {
@@ -172,6 +223,14 @@ export async function createStorage(ctx) {
     isMobileWorklet,
     usage,
     readCoreStats,
+    writeEpoch: () => writeEpoch,
+    activeWrites: () => activeWrites,
+    setWriteBarrier: (p) => {
+      writeBarrier = p
+    },
+    clearWriteBarrier: (p) => {
+      if (writeBarrier === p) writeBarrier = null
+    },
     breakdown: (opts = {}) => inspectStorageBreakdown(ctx, opts)
   }
 }

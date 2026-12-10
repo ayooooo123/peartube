@@ -285,6 +285,47 @@ test(
         'newly kept copy survived concurrent clearCache() eviction'
       )
 
+      // Pending-clear race guard: keepCopy(hex, true) and blobCore(hex) must wait for an
+      // in-flight clearBlobHex(hex) core.clear() instead of racing with it.
+      viewer.keepCopy(keptAnnounced.blobs, false)
+      const origProtoClear = Hypercore.prototype.clear
+      let releaseClear = null
+      let clearEntered = null
+      const clearInFlight = new Promise((resolve) => {
+        clearEntered = resolve
+      })
+      Hypercore.prototype.clear = function guardedClear(...args) {
+        if (!releaseClear && this.key?.toString('hex') === keptAnnounced.blobs) {
+          clearEntered()
+          return new Promise((resolve, reject) => {
+            releaseClear = () => origProtoClear.apply(this, args).then(resolve, reject)
+          })
+        }
+        return origProtoClear.apply(this, args)
+      }
+      let keepResolved = false
+      let blobResolved = false
+      try {
+        const clearP = viewer.clearCache()
+        await clearInFlight
+        const keepP = viewer.keepCopy(keptAnnounced.blobs, true).then(() => {
+          keepResolved = true
+        })
+        const blobP = viewer.blobCore(keptAnnounced.blobs).then((core) => {
+          blobResolved = true
+          return core
+        })
+        await new Promise((r) => setTimeout(r, 50))
+        assert.equal(keepResolved, false, 'keepCopy(hex, true) waits for active core.clear()')
+        assert.equal(blobResolved, false, 'blobCore(hex) waits for active core.clear()')
+        releaseClear()
+        await Promise.all([clearP, keepP, blobP])
+        assert.equal(keepResolved, true, 'keepCopy(hex, true) resolved after clear completed')
+        assert.equal(blobResolved, true, 'blobCore(hex) resolved after clear completed')
+      } finally {
+        Hypercore.prototype.clear = origProtoClear
+      }
+
       // Un-keep and clear while paused resumable `video:unclassified-secret` still holds blocks:
       // gcStorage must keep policy=2 so paused resumable imports are never rewritten.
       viewer.keepCopy(keptAnnounced.blobs, false)
@@ -406,15 +447,52 @@ test(
           await concurrentPut
         }
 
-        // Overlap guard 2: if put() or warm()/blobCore() starts while forced compaction is
-        // already in-flight, both wait for compaction to finish before touching corestore.
+        // Overlap guard 1b: an external openStoreSession() append during hasLiveBlobCores()
+        // also bumps the storage write epoch and prevents forced BlobGC.
+        const extRaceSession = viewer.openStoreSession()
+        const extRaceCore = extRaceSession.get({ name: 'video:ext-race-guard' })
+        await extRaceCore.ready()
+        let extRaceAppend = null
+        let extRaceInjected = false
+        spySession.storage.createCoreStream = (...args) => {
+          if (!extRaceInjected) {
+            extRaceInjected = true
+            extRaceAppend = extRaceCore.append(Buffer.from('concurrent-ext-append'))
+          }
+          return origCoreStream(...args)
+        }
+        try {
+          await viewer.gcStorage({ full: true })
+          assert.equal(extRaceInjected, true, 'external session race hook executed')
+          assert.equal(
+            compactCalls.at(-1)?.blobGarbageCollectionPolicy,
+            2,
+            'external openStoreSession() append during hasLiveBlobCores prevents forced blob GC'
+          )
+        } finally {
+          spySession.storage.createCoreStream = origCoreStream
+          await extRaceAppend
+          await extRaceCore.purge()
+          await extRaceSession.close()
+        }
+
+        // Overlap guard 2: while forced compaction is in-flight, external openStoreSession()
+        // writes, warm()/blobCore(), and put() must NOT flush writes or open new cores.
+        const extBarrierSession = viewer.openStoreSession()
+        const extBarrierCore = extBarrierSession.get({ name: 'ext-barrier-core' })
+        await extBarrierCore.ready()
         let releaseCompact = null
         let compactEntered = null
         const compactInFlight = new Promise((resolve) => {
           compactEntered = resolve
         })
+        let extAppendFinished = false
         let overlapPutFinished = false
         let overlapWarmFinished = false
+        let watchOpensDuringCompact = 0
+        const onCompactWatch = () => {
+          watchOpensDuringCompact++
+        }
         const prevSpyCompact = spySession.storage.compact
         spySession.storage.compact = (opts) => {
           compactCalls.push(opts)
@@ -429,6 +507,12 @@ test(
         try {
           const gcPromise = viewer.gcStorage({ full: true })
           await compactInFlight
+          spySession.watch(onCompactWatch)
+          const extAppend = extBarrierCore
+            .append(Buffer.from('blocked-during-forced-compact'))
+            .then(() => {
+              extAppendFinished = true
+            })
           const overlapWarm = viewer.warm(idleAnnounced).then(() => {
             overlapWarmFinished = true
           })
@@ -443,6 +527,21 @@ test(
             })
           await new Promise((r) => setTimeout(r, 80))
           assert.equal(
+            extAppendFinished,
+            false,
+            'external openStoreSession() append did not flush during forced compaction'
+          )
+          assert.equal(
+            extBarrierCore.length,
+            0,
+            'external core length stayed 0 while forced compaction held write barrier'
+          )
+          assert.equal(
+            watchOpensDuringCompact,
+            0,
+            'warm()/put() did not open any Corestore core while forced compaction was in-flight'
+          )
+          assert.equal(
             overlapWarmFinished,
             false,
             'warm()/blobCore() did not finish while forced compaction was in-flight'
@@ -452,15 +551,60 @@ test(
             false,
             'put() did not finish while forced compaction was in-flight'
           )
+          spySession.unwatch(onCompactWatch)
           releaseCompact()
           await gcPromise
+          await extAppend
           await overlapWarm
           const overlapRes = await overlapPut
+          assert.equal(extAppendFinished, true, 'external append completed after forced compact')
+          assert.equal(extBarrierCore.length, 1, 'external append committed after barrier cleared')
           assert.equal(overlapWarmFinished, true, 'warm() completed cleanly after forced compact')
           assert.equal(overlapPutFinished, true, 'put() completed cleanly after forced compact')
           assert.equal(overlapRes.blobs.length, 64)
         } finally {
+          spySession.unwatch(onCompactWatch)
           spySession.storage.compact = prevSpyCompact
+          await extBarrierCore.close().catch(() => {})
+          await extBarrierSession.close().catch(() => {})
+        }
+
+        // Overlap guard 3: if node.close() starts while hasLiveBlobCores() is awaiting,
+        // gcStorage({ full: true }) must skip compaction completely instead of falling back.
+        const closeViewer = await createNode({
+          storage: join(temp, 'close-during-gc-viewer'),
+          bootstrap: testnet.bootstrap
+        })
+        const closeSession = closeViewer.openStoreSession()
+        const origCloseCompact = closeSession.storage.compact.bind(closeSession.storage)
+        const origCloseCoreStream = closeSession.storage.createCoreStream.bind(closeSession.storage)
+        const closeCompacts = []
+        let closeTriggered = false
+        let closePromise = null
+        closeSession.storage.compact = (opts) => {
+          closeCompacts.push(opts)
+          return origCloseCompact(opts)
+        }
+        closeSession.storage.createCoreStream = (...args) => {
+          if (!closeTriggered) {
+            closeTriggered = true
+            closePromise = closeViewer.close()
+          }
+          return origCloseCoreStream(...args)
+        }
+        try {
+          await closeViewer.gcStorage({ full: true })
+          assert.equal(closeTriggered, true, 'close-during-gc hook executed')
+          assert.equal(
+            closeCompacts.length,
+            0,
+            'gcStorage skipped compaction completely when node began closing'
+          )
+        } finally {
+          closeSession.storage.compact = origCloseCompact
+          closeSession.storage.createCoreStream = origCloseCoreStream
+          await closePromise?.catch(() => {})
+          await closeSession.close().catch(() => {})
         }
       } finally {
         spySession.unwatch(onWatch)
@@ -556,12 +700,25 @@ test(
     await StorageView.flush(v1View.changes, session.storage.db)
     await session.close()
 
+    // Real castDir containing both real data and symlinked child file/dir pointing outside.
+    const realCastDir = join(temp, 'real-cast')
+    mkdirSync(realCastDir, { recursive: true })
+    writeFileSync(join(realCastDir, 'kept.bin'), randomBytes(4096))
+    symlinkSync(outsideDir, join(realCastDir, 'escape-dir'))
+    symlinkSync(join(outsideDir, 'secret.bin'), join(realCastDir, 'escape-file.bin'))
+
     assert.equal(typeof viewer.storageBreakdown, 'function', 'node exposes storageBreakdown()')
     const report = await viewer.storageBreakdown({ trackersDir: trackersLink, castDir: castLink })
 
-    // Symlinked scan roots and symlinked ancestors must not traverse outside directories.
+    // Symlinked scan roots, symlinked ancestors, and symlinked children must not escape.
     assert.deepEqual(report.trackersDirs, [], 'symlinked trackersDir root skipped')
     assert.deepEqual(report.castDir, { bytes: 0, files: 0 }, 'symlinked castDir root skipped')
+    const childSymlinkReport = await viewer.storageBreakdown({ castDir: realCastDir })
+    assert.deepEqual(
+      childSymlinkReport.castDir,
+      { bytes: 4096, files: 1 },
+      'symlinked child file and directory inside real castDir are skipped'
+    )
     const ancestorReport = await viewer.storageBreakdown({
       trackersDir: join(ancestorLink, 'nested-trackers'),
       castDir: join(ancestorLink, 'nested-cast')
@@ -572,7 +729,6 @@ test(
       { bytes: 0, files: 0 },
       'symlinked castDir ancestor skipped'
     )
-    // Multi-page bitfield count must match exact non-hole block byte count across pages 0 and 1.
     const sparseTop = report.cores.unclassified.top.find(
       (c) => c.alias === 'video:sparse-multipage'
     )
@@ -630,5 +786,55 @@ test(
       errSession.storage.getInfos = origGetInfos
       await errSession.close()
     }
+
+    // Legacy v1 remote cached LRU core: hydrateCachedLru() must still account for and clear it
+    // without leaving it unindexed or bypassing clearCache().
+    const pubV1 = await pub.put(
+      { id: 'imdb:tt9900098', title: 'Legacy V1 Remote Cached Video' },
+      Readable.from([randomBytes(512 * 1024)])
+    )
+    const viewerRes = await fetch(viewer.streamUrl({ blobs: pubV1.blobs, blob: pubV1.blob }))
+    assert.equal(viewerRes.status, 200)
+    assert.equal((await viewerRes.arrayBuffer()).byteLength, 512 * 1024)
+    await viewer.close()
+    viewer = null
+
+    // Downgrade that remote cached blob core record to version=1 and ensure cache-lru.json tracks it.
+    const Corestore = req('corestore')
+    const rawStore = new Corestore(join(viewerDir, 'corestore'))
+    await rawStore.ready()
+    try {
+      const v1RemoteDisc = hypercoreCrypto.discoveryKey(Buffer.from(pubV1.blobs, 'hex'))
+      const rv = new StorageView()
+      const rrx = new CorestoreRX(rawStore.storage.db, rv)
+      const recP = rrx.getCore(v1RemoteDisc)
+      rrx.tryFlush()
+      const rec = await recP
+      assert.ok(rec, 'remote cached blob core exists in corestore')
+      rec.version = 1
+      const rtx = new CorestoreTX(rv)
+      rtx.putCore(v1RemoteDisc, rec)
+      rtx.apply()
+      await StorageView.flush(rv.changes, rawStore.storage.db)
+    } finally {
+      await rawStore.close()
+    }
+    writeFileSync(join(viewerDir, 'cache-lru.json'), JSON.stringify({ [pubV1.blobs]: Date.now() }))
+    viewer = await createNode({ storage: viewerDir, bootstrap: testnet.bootstrap })
+    const deadline = Date.now() + 10_000
+    while (viewer.status().cachedBytes < 512 * 1024 && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 100))
+    }
+    assert.ok(
+      viewer.status().cachedBytes >= 512 * 1024,
+      `hydrateCachedLru accounted legacy v1 remote core (cachedBytes=${viewer.status().cachedBytes})`
+    )
+    const cleared = await viewer.clearCache()
+    assert.ok(cleared.clearedBytes >= 512 * 1024, 'clearCache cleared legacy v1 remote LRU core')
+    assert.equal(
+      viewer.status().cachedBytes,
+      0,
+      'legacy v1 remote LRU core cachedBytes dropped to 0'
+    )
   }
 )

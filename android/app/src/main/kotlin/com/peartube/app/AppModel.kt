@@ -65,6 +65,9 @@ import java.io.File
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.Path
+import java.nio.file.Paths
+import java.nio.file.SecureDirectoryStream
+import java.nio.file.attribute.BasicFileAttributeView
 import java.nio.file.attribute.BasicFileAttributes
 import java.net.HttpURLConnection
 import java.net.Inet4Address
@@ -6787,36 +6790,62 @@ class AppModel(private val app: Application) {
         return false
     }
 
-    private fun measureDirectory(dir: File?): Pair<Long, Int> {
-        if (dir == null || hasUnsafeSymlinkPath(dir)) return 0L to 0
-        val rootPath = dir.toPath()
-        val rootAttrs = runCatching {
+    private fun openSecureDir(dir: File?): SecureDirectoryStream<Path>? {
+        if (dir == null || hasUnsafeSymlinkPath(dir)) return null
+        val rootPath = dir.toPath().toAbsolutePath().normalize()
+        val preAttrs = runCatching {
             Files.readAttributes(rootPath, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
-        }.getOrNull() ?: return 0L to 0
-        if (rootAttrs.isSymbolicLink) return 0L to 0
-        if (!rootAttrs.isDirectory) {
-            return if (rootAttrs.isRegularFile) rootAttrs.size() to 1 else 0L to 0
+        }.getOrNull() ?: return null
+        if (preAttrs.isSymbolicLink || !preAttrs.isDirectory) return null
+        val ds = runCatching { Files.newDirectoryStream(rootPath) }.getOrNull() ?: return null
+        val sds = ds as? SecureDirectoryStream<Path>
+        if (sds == null) {
+            try { ds.close() } catch (e: Exception) {
+                android.util.Log.d("PearTube", "openSecureDir close failed: ${e.message}")
+            }
+            return null
         }
+        val openedAttrs = runCatching {
+            sds.getFileAttributeView(Paths.get("."), BasicFileAttributeView::class.java, LinkOption.NOFOLLOW_LINKS)
+                ?.readAttributes()
+        }.getOrNull()
+        val preKey = preAttrs.fileKey()
+        val openedKey = openedAttrs?.fileKey()
+        if (openedAttrs == null || !openedAttrs.isDirectory || preKey == null || openedKey != preKey) {
+            try { sds.close() } catch (e: Exception) {
+                android.util.Log.d("PearTube", "openSecureDir close failed: ${e.message}")
+            }
+            return null
+        }
+        return sds
+    }
+
+    private fun walkSecureDir(sds: SecureDirectoryStream<Path>, depth: Int): Pair<Long, Int> {
+        if (depth > 8) return 0L to 0
         var bytes = 0L
         var files = 0
-        fun walk(cur: Path, depth: Int) {
-            if (depth > 8) return
-            val stream = runCatching { Files.newDirectoryStream(cur) }.getOrNull() ?: return
-            stream.use { ds ->
-                for (p in ds) {
-                    val attrs = runCatching {
-                        Files.readAttributes(p, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
-                    }.getOrNull() ?: continue
-                    if (attrs.isSymbolicLink) continue
-                    if (attrs.isDirectory) walk(p, depth + 1)
-                    else if (attrs.isRegularFile) {
-                        bytes += attrs.size()
-                        files++
-                    }
+        for (entry in sds) {
+            val name = entry.fileName ?: continue
+            val attrs = runCatching {
+                sds.getFileAttributeView(name, BasicFileAttributeView::class.java, LinkOption.NOFOLLOW_LINKS)
+                    ?.readAttributes()
+            }.getOrNull() ?: continue
+            if (attrs.isSymbolicLink) continue
+            if (attrs.isDirectory) {
+                val child = runCatching {
+                    sds.newDirectoryStream(name, LinkOption.NOFOLLOW_LINKS)
+                }.getOrNull() ?: continue
+                child.use { childDs ->
+                    val childSds = childDs as? SecureDirectoryStream<Path> ?: return@use
+                    val (b, f) = walkSecureDir(childSds, depth + 1)
+                    bytes += b
+                    files += f
                 }
+            } else if (attrs.isRegularFile) {
+                bytes += attrs.size()
+                files++
             }
         }
-        walk(rootPath, 0)
         return bytes to files
     }
 
@@ -6828,25 +6857,56 @@ class AppModel(private val app: Application) {
             try {
                 val raw = worker.storageBreakdown()
                 val androidDirs = buildList {
-                    fun measure(label: String, dir: File?) {
-                        if (dir == null || hasUnsafeSymlinkPath(dir)) return
-                        val (bytes, files) = measureDirectory(dir)
-                        add(StorageDirUsage(name = label, bytes = bytes, files = files))
-                    }
-                    measure("noBackupFilesDir", app.noBackupFilesDir)
-                    if (!hasUnsafeSymlinkPath(app.noBackupFilesDir)) {
-                        runCatching { Files.newDirectoryStream(app.noBackupFilesDir.toPath()) }.getOrNull()?.use { ds ->
-                            for (child in ds) {
-                                val name = child.fileName?.toString() ?: continue
-                                measure("noBackup/$name", child.toFile())
+                    fun measureAnchoredTree(
+                        rootLabel: String,
+                        dir: File?,
+                        childPrefix: String? = null,
+                        namedChildren: Set<String>? = null
+                    ) {
+                        openSecureDir(dir)?.use { sds ->
+                            var totalBytes = 0L
+                            var totalFiles = 0
+                            for (entry in sds) {
+                                val namePath = entry.fileName ?: continue
+                                val name = namePath.toString()
+                                val attrs = runCatching {
+                                    sds.getFileAttributeView(
+                                        namePath,
+                                        BasicFileAttributeView::class.java,
+                                        LinkOption.NOFOLLOW_LINKS
+                                    )?.readAttributes()
+                                }.getOrNull() ?: continue
+                                if (attrs.isSymbolicLink) continue
+                                val (b, f) = if (attrs.isDirectory) {
+                                    val child = runCatching {
+                                        sds.newDirectoryStream(namePath, LinkOption.NOFOLLOW_LINKS)
+                                    }.getOrNull() ?: continue
+                                    child.use { childDs ->
+                                        val childSds = childDs as? SecureDirectoryStream<Path> ?: return@use 0L to 0
+                                        walkSecureDir(childSds, 1)
+                                    }
+                                } else if (attrs.isRegularFile) {
+                                    attrs.size() to 1
+                                } else {
+                                    continue
+                                }
+                                totalBytes += b
+                                totalFiles += f
+                                if (childPrefix != null && (namedChildren == null || name in namedChildren)) {
+                                    add(StorageDirUsage(name = "$childPrefix/$name", bytes = b, files = f))
+                                }
                             }
+                            add(StorageDirUsage(name = rootLabel, bytes = totalBytes, files = totalFiles))
                         }
                     }
-                    measure("filesDir", app.filesDir)
-                    measure("cacheDir", app.cacheDir)
-                    measure("cache/music-queue-cache", File(app.cacheDir, "music-queue-cache"))
-                    measure("cache/lumen-art", File(app.cacheDir, "lumen-art"))
-                    measure("cache/tmp", File(app.cacheDir, "tmp"))
+                    measureAnchoredTree("noBackupFilesDir", app.noBackupFilesDir, childPrefix = "noBackup")
+                    measureAnchoredTree("filesDir", app.filesDir)
+                    measureAnchoredTree(
+                        "cacheDir",
+                        app.cacheDir,
+                        childPrefix = "cache",
+                        namedChildren = setOf("music-queue-cache", "lumen-art", "tmp")
+                    )
                 }.sortedByDescending { it.bytes }
                 val parsed = StorageBreakdown.from(raw, androidDirs)
                 storageBreakdown.value = parsed

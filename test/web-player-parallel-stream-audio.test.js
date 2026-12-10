@@ -179,19 +179,17 @@ test('pumpWorkerPrefetch launches 4 parallel 2 MiB ahead fetches alongside conti
   assert.equal(openEnded.length, 1, 'starts 1 continuous head stream for block 0')
   assert.equal(
     aheadRanges.length,
-    5,
-    `launches 5 parallel 2 MiB ahead fetches alongside head stream (got ${aheadRanges.length}: ${JSON.stringify(aheadRanges.map((r) => r.range))})`
+    3,
+    `launches 3 parallel 2 MiB ahead fetches alongside head stream (got ${aheadRanges.length}: ${JSON.stringify(aheadRanges.map((r) => r.range))})`
   )
   assert.deepEqual(
     aheadRanges.map((r) => r.range),
     [
       `bytes=${1 * STREAM_BLOCK}-${2 * STREAM_BLOCK - 1}`,
       `bytes=${2 * STREAM_BLOCK}-${3 * STREAM_BLOCK - 1}`,
-      `bytes=${3 * STREAM_BLOCK}-${4 * STREAM_BLOCK - 1}`,
-      `bytes=${4 * STREAM_BLOCK}-${5 * STREAM_BLOCK - 1}`,
-      `bytes=${5 * STREAM_BLOCK}-${6 * STREAM_BLOCK - 1}`
+      `bytes=${3 * STREAM_BLOCK}-${4 * STREAM_BLOCK - 1}`
     ],
-    'ahead workers fetch blocks 1..5 without duplicating active continuousStream block 0'
+    'ahead workers fetch blocks 1..3 without duplicating active continuousStream block 0'
   )
   // Because block 1 is already in-flight via ahead worker, once continuousStream finishes block 0 it must cancel cleanly without downloading block 1 again!
   assert.equal(
@@ -205,12 +203,12 @@ test('pumpWorkerPrefetch launches 4 parallel 2 MiB ahead fetches alongside conti
     'continuousStream handed off cleanly to parallel workers with zero duplicate bytes'
   )
 
-  // Completing block 1 slides the parallel window forward to block 6.
+  // Completing block 1 slides the parallel window forward to block 4.
   aheadRanges[0].complete()
   await tick(25)
   assert.ok(
-    fetchLogs.some((f) => f.range === `bytes=${6 * STREAM_BLOCK}-${7 * STREAM_BLOCK - 1}`),
-    'completing block 1 immediately slides parallel ahead window to block 6'
+    fetchLogs.some((f) => f.range === `bytes=${4 * STREAM_BLOCK}-${5 * STREAM_BLOCK - 1}`),
+    'completing block 1 immediately slides parallel ahead window to block 4'
   )
 
   // Mid-block seekPartialComplete blocks must be skipped by nextUncachedOffset so seek block is never re-downloaded.

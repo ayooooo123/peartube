@@ -158,7 +158,7 @@ export function createDirScanner(overrides = {}) {
         curPath = `${curPath}/${seg}`
         continue
       }
-      if (code === 'ELOOP' && hopped < 1) {
+      if ((code === 'ELOOP' || code === 'ENOTDIR') && hopped < 1) {
         const redirectSegments = resolveAllowedSystemSymlink(curFd, curPath, seg)
         if (redirectSegments) {
           safeClose(curFd)

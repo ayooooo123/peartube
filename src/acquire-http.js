@@ -1,9 +1,20 @@
+import { createHash } from 'node:crypto'
 import { request as httpRequest } from 'node:http'
 import { request as httpsRequest } from 'node:https'
 import { Readable } from 'streamx'
+import ByteStream from 'hypercore-byte-stream'
 import { checkUrlHost, guardedLookup } from './ssrf.js'
 
 export const TERMINAL_STATUS = new Set([400, 401, 403, 404, 410, 451])
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308])
+
+// The file's bytes from local blocks only (its own session: the stream closes the core it reads).
+export async function localSha256(core, blob) {
+  const hash = createHash('sha256')
+  for await (const chunk of new ByteStream(core.session(), blob, { prefetch: false }))
+    hash.update(chunk)
+  return hash.digest('hex')
+}
 
 const DEFAULT_HEADERS = {
   'user-agent': 'VLC/3.0.18 LibVLC/3.0.18',
@@ -74,12 +85,7 @@ export function createResumableHttp({
         parsed,
         { headers, agent: false, lookup: guardedLookup(allowPrivateUrls) },
         (res) => {
-          if (
-            res.statusCode >= 300 &&
-            res.statusCode < 400 &&
-            res.headers.location &&
-            redirects < 10
-          ) {
+          if (REDIRECT_STATUSES.has(res.statusCode) && res.headers.location && redirects < 10) {
             res.resume?.()
             const nextUrl = new URL(res.headers.location, parsed)
             // Strip bearer/cookie secrets when a redirect jumps across origins onto presigned CDN/S3/R2 edges.

@@ -8,16 +8,16 @@ import {
   rmSync,
   statSync
 } from 'node:fs'
-import { createHash, randomUUID, randomBytes } from 'node:crypto'
+import { randomUUID, randomBytes } from 'node:crypto'
 import { dirname, join } from 'node:path'
 import b4a from 'b4a'
-import ByteStream from 'hypercore-byte-stream'
 import { downloadPage } from './identify.js'
 import { cleanMusic } from './protocol.js'
 import { privateUrlsAllowed } from './ssrf.js'
 import {
   TERMINAL_STATUS,
   createResumableHttp,
+  localSha256,
   mergeHeaders,
   waitAbortable
 } from './acquire-http.js'
@@ -65,11 +65,15 @@ export function createAcquirer(
       if (entry.startsWith('ubit-dl-'))
         rmSync(join(workRoot, entry), { recursive: true, force: true })
     }
-  } catch {}
+  } catch (err) {
+    if (err?.code !== 'ENOENT') logger.debug('acquire workRoot sweep failed:', err?.message || err)
+  }
   let jobs = []
   try {
     jobs = JSON.parse(readFileSync(file, 'utf8'))
-  } catch {}
+  } catch (err) {
+    if (err?.code !== 'ENOENT') logger.debug('acquire jobs load failed:', err?.message || err)
+  }
   for (const job of jobs) {
     if (
       job.status === 'running' ||
@@ -160,13 +164,6 @@ export function createAcquirer(
     await releaseKeptCopy(src.blobs)
     if (src.key) await node.clearCache(src.key).catch(() => {})
     return null
-  }
-  // The file's bytes from local blocks only (its own session: the stream closes the core it reads).
-  async function localSha256(core, blob) {
-    const hash = createHash('sha256')
-    for await (const chunk of new ByteStream(core.session(), blob, { prefetch: false }))
-      hash.update(chunk)
-    return hash.digest('hex')
   }
 
   // A job is spent only once its announce is durable; save the stored blob's announce immediately after put()

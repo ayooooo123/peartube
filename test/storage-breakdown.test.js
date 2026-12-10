@@ -909,7 +909,7 @@ test(
       }
       let nextFd = 100
       const openFds = new Map()
-      let swappedChild = false
+      let swappedCount = 0
       const resolveProcPath = (p) => {
         if (p === '/') return '/'
         const m = /^\/proc\/self\/fd\/(\d+)(?:\/(.*))?$/.exec(p)
@@ -928,65 +928,81 @@ test(
         isFile: () => node.type === 'file',
         isSymbolicLink: () => node.type === 'symlink'
       })
-      const simScanner = createDirScanner({
-        platform: 'linux',
-        constants: { O_RDONLY: 0, O_NOFOLLOW: 0x20000, O_DIRECTORY: 0x10000 },
-        openSync: (p, flags) => {
-          assert.ok((flags & 0x20000) !== 0 && (flags & 0x10000) !== 0, 'strict flags passed')
-          const target = resolveProcPath(p)
-          const node = tree[target]
-          if (!node) throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' })
-          if (node.type === 'symlink') throw Object.assign(new Error('ELOOP'), { code: 'ELOOP' })
-          if (node.type !== 'dir') throw Object.assign(new Error('ENOTDIR'), { code: 'ENOTDIR' })
-          const fd = nextFd++
-          openFds.set(fd, target)
-          return fd
-        },
-        closeSync: (fd) => {
-          openFds.delete(fd)
-        },
-        fstatSync: (fd) => mkStat(tree[openFds.get(fd)]),
-        lstatSync: (p) => {
-          const target = resolveProcPath(p)
-          const node = tree[target]
-          if (!node) throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' })
-          return mkStat(node)
-        },
-        readlinkSync: (p) => {
-          const target = resolveProcPath(p)
-          const node = tree[target]
-          if (!node || node.type !== 'symlink') {
-            throw Object.assign(new Error('EINVAL'), { code: 'EINVAL' })
-          }
-          return node.target
-        },
-        readdirSync: (p) => {
-          const target = resolveProcPath(p)
-          const node = tree[target]
-          const names = [...node.children]
-          const out = names.map((name) => {
-            const child = tree[target === '/' ? `/${name}` : `${target}/${name}`]
-            return {
-              name,
-              isDirectory: () => child.type === 'dir',
-              isFile: () => child.type === 'file',
-              isSymbolicLink: () => child.type === 'symlink'
+      const makeSimScanner = (symlinkErrCode) => {
+        let swapped = false
+        return createDirScanner({
+          platform: 'linux',
+          constants: { O_RDONLY: 0, O_NOFOLLOW: 0x20000, O_DIRECTORY: 0x10000 },
+          openSync: (p, flags) => {
+            assert.ok((flags & 0x20000) !== 0 && (flags & 0x10000) !== 0, 'strict flags passed')
+            const target = resolveProcPath(p)
+            const node = tree[target]
+            if (!node) throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' })
+            if (node.type === 'symlink') {
+              throw Object.assign(new Error(symlinkErrCode), { code: symlinkErrCode })
             }
-          })
-          // Simulate transient swap right after readdir returns swapdir as a directory.
-          if (!swappedChild && target === '/data/data/app') {
-            swappedChild = true
-            tree['/data/data/app/swapdir'] = { type: 'symlink', ino: 99, target: '/outside' }
+            if (node.type !== 'dir') throw Object.assign(new Error('ENOTDIR'), { code: 'ENOTDIR' })
+            const fd = nextFd++
+            openFds.set(fd, target)
+            return fd
+          },
+          closeSync: (fd) => {
+            openFds.delete(fd)
+          },
+          fstatSync: (fd) => mkStat(tree[openFds.get(fd)]),
+          lstatSync: (p) => {
+            const target = resolveProcPath(p)
+            const node = tree[target]
+            if (!node) throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' })
+            return mkStat(node)
+          },
+          readlinkSync: (p) => {
+            const target = resolveProcPath(p)
+            const node = tree[target]
+            if (!node || node.type !== 'symlink') {
+              throw Object.assign(new Error('EINVAL'), { code: 'EINVAL' })
+            }
+            return node.target
+          },
+          readdirSync: (p) => {
+            const target = resolveProcPath(p)
+            const node = tree[target]
+            const names = [...node.children]
+            const out = names.map((name) => {
+              const child = tree[target === '/' ? `/${name}` : `${target}/${name}`]
+              return {
+                name,
+                isDirectory: () => child.type === 'dir',
+                isFile: () => child.type === 'file',
+                isSymbolicLink: () => child.type === 'symlink'
+              }
+            })
+            // Simulate transient swap right after readdir returns swapdir as a directory.
+            if (!swapped && target === '/data/data/app') {
+              swapped = true
+              swappedCount++
+              tree['/data/data/app/swapdir'] = { type: 'symlink', ino: 99, target: '/outside' }
+            }
+            return out
           }
-          return out
-        }
-      })
-      assert.deepEqual(
-        simScanner.safeDirStats('/data/user/0/app'),
-        { available: true, bytes: 777, files: 1 },
-        'AOSP /data/user/0 hop succeeds while transient symlink swap contributes 0 bytes'
-      )
-      assert.equal(swappedChild, true)
+        })
+      }
+      // Linux returns ENOTDIR (or ELOOP depending on kernel/libc) for O_DIRECTORY|O_NOFOLLOW on symlinks.
+      for (const symlinkErrCode of ['ENOTDIR', 'ELOOP']) {
+        tree['/data/data/app/swapdir'] = { type: 'dir', ino: 10, children: ['inner.bin'] }
+        const simScanner = makeSimScanner(symlinkErrCode)
+        assert.deepEqual(
+          simScanner.safeDirStats('/data/user/0/app'),
+          { available: true, bytes: 777, files: 1 },
+          `AOSP /data/user/0 hop succeeds under ${symlinkErrCode} while transient symlink swap contributes 0 bytes`
+        )
+        assert.deepEqual(
+          simScanner.safeDirStats('/data/data/app/ok.bin'),
+          { available: true, bytes: 0, files: 0 },
+          `non-symlink regular file still returns 0 under ${symlinkErrCode}`
+        )
+      }
+      assert.equal(swappedCount, 2, 'transient swap exercised under both ENOTDIR and ELOOP')
       assert.equal(openFds.size, 0, 'all opened directory fds were closed cleanly')
     }
 

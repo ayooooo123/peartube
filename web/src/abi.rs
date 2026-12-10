@@ -855,6 +855,7 @@ pub unsafe extern "C" fn pt_open(ext_ptr: *const u8, ext_len: usize) -> i32 {
             video_hidden: false,
             replaying_hidden_gop: false,
             hidden_gops: VecDeque::new(),
+            hidden_replay_pkts: VecDeque::new(),
             hidden_wc_gops: VecDeque::new(),
             hidden_gop_bytes: 0,
             mse_gop: Vec::new(),
@@ -889,6 +890,9 @@ pub extern "C" fn pt_configure(video_stream: i32, audio_stream: i32, sub_stream:
         };
         sess.out_queue.clear();
         sess.hidden_gops.clear();
+        sess.hidden_replay_pkts.clear();
+        sess.replaying_hidden_gop = false;
+        sess.controller.hidden_replay_pending = false;
         sess.hidden_wc_gops.clear();
         sess.hidden_gop_bytes = 0;
         if sess.video_mode == VideoOutputMode::Mse {
@@ -1317,6 +1321,9 @@ fn seek_session_inner(
     sess.peek_packets.clear();
     sess.out_queue.clear();
     sess.hidden_gops.clear();
+    sess.hidden_replay_pkts.clear();
+    sess.replaying_hidden_gop = false;
+    sess.controller.hidden_replay_pending = false;
     sess.hidden_wc_gops.clear();
     sess.hidden_gop_bytes = 0;
     sess.demux_eof = false;
@@ -2029,9 +2036,31 @@ fn run_step_inner(st: &mut WasmState, yield_ctx: Option<(bool, bool, u64, f64)>)
         sess.recycle_buf(buf);
     }
 
+    // Cap pre-clock hidden GOP reference frames decoded per step so returning to a software-decoded
+    // stream (e.g. 1080p VC-1/HEVC) yields every ~25-40 ms instead of freezing the worker for seconds.
+    const MAX_HIDDEN_REPLAY_PER_STEP: usize = 2;
     let mut safety = 0usize;
+    let mut hidden_replayed = 0usize;
     while sess.out_queue.is_empty() && safety < 4096 {
         safety += 1;
+        if !sess.hidden_replay_pkts.is_empty() {
+            sess.skip_stale_hidden_replay_gops();
+            if let Some(pkt) = sess.hidden_replay_pkts.pop_front() {
+                sess.replaying_hidden_gop = true;
+                sess.handle_video_packet(pkt);
+                if sess.hidden_replay_pkts.is_empty() {
+                    sess.replaying_hidden_gop = false;
+                    sess.controller.hidden_replay_pending = false;
+                }
+                hidden_replayed += 1;
+                if sess.out_queue.is_empty() && hidden_replayed >= MAX_HIDDEN_REPLAY_PER_STEP {
+                    break;
+                }
+                continue;
+            }
+            sess.replaying_hidden_gop = false;
+            sess.controller.hidden_replay_pending = false;
+        }
         if sess.demux_eof {
             sess.flush_eof();
             break;
@@ -2078,8 +2107,8 @@ fn run_step_inner(st: &mut WasmState, yield_ctx: Option<(bool, bool, u64, f64)>)
         }
     }
     match sess.out_queue.pop_front() {
-        // A 4,096-packet slice that skipped pre-seek TrueHD or hidden video is not EOF; yield 9 so the Worker pumps again.
-        None => if sess.demux_eof { STEP_EOF } else { STEP_YIELD },
+        // A 4,096-packet slice (or a bounded hidden-GOP catchup slice) is not EOF; yield 9 so the Worker pumps again.
+        None => if sess.demux_eof && sess.hidden_replay_pkts.is_empty() { STEP_EOF } else { STEP_YIELD },
         Some(OutItem::MseInit(data)) => {
             st.out_buf = OutBytes::Owned(data);
             st.out_pts = 0.0;
@@ -2187,10 +2216,11 @@ pub extern "C" fn pt_step_fast(
         let mut st = cell.borrow_mut();
         // Always drain already-queued outputs (such as post-seek MseInit) or already-peeked
         // startup packets before checking read-ahead yield so MSE receives init + frame 0 in <1 ms.
-        let has_queued = st
-            .session
-            .as_ref()
-            .is_some_and(|s| !s.out_queue.is_empty() || !s.peek_packets.is_empty());
+        let has_queued = st.session.as_ref().is_some_and(|s| {
+            !s.out_queue.is_empty()
+                || !s.peek_packets.is_empty()
+                || !s.hidden_replay_pkts.is_empty()
+        });
         let yield_flags = if has_queued {
             0
         } else {

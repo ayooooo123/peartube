@@ -15832,6 +15832,7 @@ function resyncOnReturn (fromHidden = false) {
   const wasHidden = fromHidden || p.windowOccluded
   p.windowOccluded = false
   p.lastTickWall = performance.now()
+  if (wasHidden) p.lastDrawWall = p.lastTickWall
   if (p.paused || !p.primed || p.seeking || p.returnSyncPending) return
   const audio = p.currentMediaTime ? p.currentMediaTime() : (p.freeBaseMedia || 0)
   p.suppressStageClickUntil = performance.now() + 900

@@ -191,7 +191,19 @@ fun isYt(e: Entry): Boolean = e.id.startsWith("yt:")
 
 fun isSc(e: Entry): Boolean = e.id.startsWith("sc:")
 
-fun isSaved(e: Entry): Boolean = e.local || (e.size > 0L && e.cachedBytes >= e.size)
+/** Saved on device (Tier 1): owned, or downloaded whole by the user. A fully cached stream is volunteer cache, not saved. */
+fun isSaved(e: Entry): Boolean = e.local
+
+/** The user asked to keep this on device and it is still downloading. */
+fun isDownloading(e: Entry): Boolean = e.pinned && !e.local
+
+/** "Downloading… 42%" for entries being downloaded to this device; the percent is held bytes over the whole file. */
+fun downloadingLabel(entries: List<Entry>): String {
+    val size = entries.sumOf { it.size.coerceAtLeast(0L) }
+    if (size <= 0L) return "Downloading…"
+    val held = entries.sumOf { it.cachedBytes.coerceIn(0L, it.size.coerceAtLeast(0L)) }
+    return "Downloading… ${(held * 100L / size).coerceIn(0L, 100L)}%"
+}
 
 fun trackName(e: Entry): String {
     val musicTitle = e.music?.title?.takeIf { it.isNotBlank() }

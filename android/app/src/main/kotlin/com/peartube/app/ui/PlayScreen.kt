@@ -129,6 +129,7 @@ import com.peartube.app.detectSkipCreditsOrNextPrompt
 import com.peartube.app.detectSkipIntroPrompt
 import com.peartube.app.normalizePlaybackChapters
 import com.peartube.app.plural
+import com.peartube.app.isSaved
 import com.peartube.shared.formatBytes
 import com.peartube.app.p2pSummary
 import com.peartube.app.ChapterSegment
@@ -2325,7 +2326,7 @@ private fun PlayerInfoPanel(
             val qualPart = activeExternal?.selectedQualityId?.takeIf { it.isNotBlank() }?.let { " · $it" } ?: ""
             "${extLabel ?: "External stream"}$qualPart$sizePart"
         }
-        entry.local || (entry.size > 0 && entry.cachedBytes >= entry.size) -> "Saved on device · ${formatBytes(entry.size)}"
+        isSaved(entry) -> "Saved on device · ${formatBytes(entry.size)}"
         entry.cachedBytes > 0 && entry.size > 0 -> "${formatBytes(entry.cachedBytes)} buffered (${((entry.cachedBytes * 100) / entry.size)}%)"
         else -> "Live P2P stream"
     }

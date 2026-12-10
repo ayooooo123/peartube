@@ -1417,6 +1417,7 @@ private fun parseSafeEntry(json: JSONObject, baseUrl: String?): Entry? {
         sha256 = extCleanString(json, "sha256"),
         local = json.optBoolean("local", false),
         cachedBytes = json.optLong("cachedBytes", 0L).coerceAtLeast(0L),
+        pinned = json.optBoolean("pinned", false),
         isPrivate = json.optBoolean("private", false),
         epoch = json.optLong("epoch", 0L),
         locked = json.optBoolean("locked", false),

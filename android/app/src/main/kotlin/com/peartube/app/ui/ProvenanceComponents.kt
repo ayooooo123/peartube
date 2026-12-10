@@ -43,6 +43,8 @@ import com.peartube.app.Entry
 import com.peartube.app.EntryMediaInfo
 import com.peartube.app.LibraryTile
 import com.peartube.app.Status
+import com.peartube.app.downloadingLabel
+import com.peartube.app.isDownloading
 import com.peartube.app.isSaved
 import com.peartube.app.isSc
 import com.peartube.app.isYt
@@ -102,6 +104,7 @@ internal fun buildAlbumProvenance(
     val nonYtSaved = entries.count { isSaved(it) && !isYt(it) }
     val allSaved = totalCount > 0 && savedCount == totalCount
     val cachedTotal = entries.sumOf { it.cachedBytes }
+    val downloading = entries.filter { isDownloading(it) }
     val totalSize = album.totalSize
     val sizeText = totalSize.takeIf { it > 0L }?.let { formatBytes(it) }
     val origin = resolveEntryOriginLabel(primary, status)
@@ -113,6 +116,7 @@ internal fun buildAlbumProvenance(
         album.isYoutubeOnly -> "Stream · YouTube ▾"
         allSaved && verifiedLossless -> listOfNotNull("Lossless", "On device", sizeText).joinToString(" · ") + " ▾"
         allSaved -> listOfNotNull("On device", sizeText).joinToString(" · ") + " ▾"
+        downloading.isNotEmpty() -> downloadingLabel(downloading) + " ▾"
         savedCount > 0 -> "$savedCount of $totalCount on device ▾"
         origin == "At Home" -> listOfNotNull("At Home", sizeText).joinToString(" · ") + " ▾"
         origin.endsWith("'s library") -> listOfNotNull(origin, sizeText).joinToString(" · ") + " ▾"
@@ -131,6 +135,7 @@ internal fun buildAlbumProvenance(
     val storageRow = when {
         allSaved && sizeText != null -> "$sizeText · Saved on device"
         allSaved -> "Saved on device (${plural(totalCount, "track", "tracks")})"
+        downloading.isNotEmpty() -> downloadingLabel(downloading)
         cachedTotal > 0L && sizeText != null -> "${formatBytes(cachedTotal)} of $sizeText cached"
         sizeText != null -> "$sizeText · Streams on demand"
         else -> "${plural(totalCount, "track", "tracks")} · Streams on demand"
@@ -170,6 +175,7 @@ internal fun buildVideoProvenance(
     val bytes = primaryEntry?.size?.takeIf { it > 0L } ?: tile.totalSize
     val sizeText = bytes.takeIf { it > 0L }?.let { formatBytes(it) }
     val cachedBytes = primaryEntry?.cachedBytes ?: 0L
+    val downloading = primaryEntry != null && !savedHere && isDownloading(primaryEntry)
     val tier = mediaInfo?.primaryVideo?.resolutionTier
     val hdr = mediaInfo?.primaryVideo?.hdr?.takeIf { it.isNotBlank() }
     val tierLabel = listOfNotNull(tier, hdr).joinToString(" ").takeIf { it.isNotBlank() }
@@ -177,6 +183,7 @@ internal fun buildVideoProvenance(
     val truthLine = when {
         primaryEntry?.locked == true -> "Subscriber pass needed ▾"
         savedHere -> listOfNotNull(tierLabel, "On device", sizeText).joinToString(" · ") + " ▾"
+        downloading && primaryEntry != null -> downloadingLabel(listOf(primaryEntry)) + " ▾"
         origin == "At Home" -> listOfNotNull(tierLabel, "At Home", sizeText).joinToString(" · ") + " ▾"
         origin.endsWith("'s library") -> listOfNotNull(tierLabel, origin, sizeText).joinToString(" · ") + " ▾"
         else -> listOfNotNull(tierLabel, "Stream · $origin", sizeText).joinToString(" · ") + " ▾"
@@ -191,6 +198,7 @@ internal fun buildVideoProvenance(
     val storageRow = when {
         savedHere && sizeText != null -> "$sizeText · Saved on device"
         savedHere -> "Saved on device"
+        downloading && primaryEntry != null -> downloadingLabel(listOf(primaryEntry))
         cachedBytes > 0L && sizeText != null -> "${formatBytes(cachedBytes)} of $sizeText cached"
         sizeText != null -> "$sizeText · Streams on demand"
         else -> "Streams on demand"

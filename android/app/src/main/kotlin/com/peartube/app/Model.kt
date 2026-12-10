@@ -26,6 +26,11 @@ data class SourceSpec(
     }
 }
 
+/** Smallest volunteer cache cap in GB. 0 means unlimited. */
+const val MIN_CACHE_MAX_GB = 5
+
+fun clampCacheMaxGb(gb: Int): Int = if (gb in 1 until MIN_CACHE_MAX_GB) MIN_CACHE_MAX_GB else gb
+
 data class Settings(
     val tracker: String = "",
     val mnemonic: String = "",
@@ -110,7 +115,7 @@ data class Settings(
                 bootstrap = json.optJSONArray("bootstrap").strings(),
                 lanDiscovery = json.optBoolean("lanDiscovery", true),
                 privateRouting = json.optBoolean("privateRouting"),
-                cacheMaxGb = json.optInt("cacheMaxGb", 10),
+                cacheMaxGb = clampCacheMaxGb(json.optInt("cacheMaxGb", 10)),
                 metaSources = parsedMetaSources,
                 p2pOnlyMetadata = json.optBoolean("p2pOnlyMetadata", false),
                 seedFullMetadata = json.optBoolean("seedFullMetadata", false),
@@ -243,6 +248,7 @@ data class Status(
     val blobs: String,
     val blobBytes: Long,
     val cachedBytes: Long = 0,
+    val pinnedBytes: Long = 0,
     val cacheMaxBytes: Long = 0,
     val peers: Long,
     val lanPeers: Long,
@@ -274,6 +280,7 @@ data class Status(
                 blobs = json.optString("blobs"),
                 blobBytes = json.optLong("blobBytes"),
                 cachedBytes = json.optLong("cachedBytes"),
+                pinnedBytes = json.optLong("pinnedBytes"),
                 cacheMaxBytes = json.optLong("cacheMaxBytes"),
                 peers = json.optLong("peers"),
                 lanPeers = json.optLong("lanPeers"),
@@ -337,6 +344,8 @@ data class StorageBreakdown(
     val unavailableCount: Int = 0,
     val owned: StorageCoreBucket = StorageCoreBucket(),
     val kept: StorageCoreBucket = StorageCoreBucket(),
+    val pinned: StorageCoreBucket = StorageCoreBucket(),
+    val pinnedBytes: Long = 0L,
     val cachedCatalog: StorageCoreBucket = StorageCoreBucket(),
     val cachedLruUnindexed: StorageCoreBucket = StorageCoreBucket(),
     val channelOrSystem: StorageCoreBucket = StorageCoreBucket(),
@@ -410,6 +419,8 @@ data class StorageBreakdown(
                 unavailableCount = cores?.optInt("unavailableCount", 0) ?: 0,
                 owned = StorageCoreBucket.from(cores?.optJSONObject("owned")),
                 kept = StorageCoreBucket.from(cores?.optJSONObject("kept")),
+                pinned = StorageCoreBucket.from(cores?.optJSONObject("pinned")),
+                pinnedBytes = summary?.optLong("pinnedBytes", 0L) ?: 0L,
                 cachedCatalog = StorageCoreBucket.from(cores?.optJSONObject("cachedCatalog")),
                 cachedLruUnindexed = StorageCoreBucket.from(cores?.optJSONObject("cachedLruUnindexed")),
                 channelOrSystem = StorageCoreBucket.from(cores?.optJSONObject("channelOrSystem")),
@@ -453,6 +464,7 @@ data class Entry(
     val sha256: String,
     val local: Boolean,
     val cachedBytes: Long = 0,
+    val pinned: Boolean = false,
     val isPrivate: Boolean = false,
     val epoch: Long = 0,
     val locked: Boolean = false,
@@ -481,6 +493,7 @@ data class Entry(
             sha256 = json.optString("sha256"),
             local = json.optBoolean("local"),
             cachedBytes = json.optLong("cachedBytes"),
+            pinned = json.optBoolean("pinned"),
             isPrivate = json.optBoolean("private"),
             epoch = json.optLong("epoch"),
             locked = json.optBoolean("locked"),
@@ -495,6 +508,27 @@ data class Entry(
             baseTitle = json.optString("baseTitle", json.getString("title")),
             year = if (json.isNull("year")) null else json.optString("year").takeIf { it.isNotEmpty() },
             music = MusicMeta.from(json.optJSONObject("music")),
+        )
+    }
+}
+
+/** A library entry the user asked to keep on this device. `localBytes` is what is held now, `size` the whole file. */
+data class PinnedItem(
+    val key: String,
+    val id: String,
+    val title: String,
+    val size: Long,
+    val localBytes: Long,
+    val at: Long,
+) {
+    companion object {
+        fun from(json: JSONObject) = PinnedItem(
+            key = json.optString("key"),
+            id = json.optString("id"),
+            title = json.optString("title"),
+            size = json.optLong("size", 0L),
+            localBytes = json.optLong("localBytes", 0L),
+            at = json.optLong("at", 0L),
         )
     }
 }

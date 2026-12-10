@@ -18,6 +18,9 @@ export const APP_SETTINGS_DEFAULTS = Object.freeze({
   seedFullMetadata: false
 })
 
+// Smallest volunteer cache a device may offer when it sets a limit.
+export const MIN_CACHE_GB = 5
+
 const list = (v, split) =>
   (Array.isArray(v) ? v : String(v ?? '').split(split))
     .map((s) => (typeof s === 'object' && s ? s : String(s).trim()))
@@ -107,10 +110,14 @@ export function normalizeAppSettings(raw = {}, { requireChannel = false, previou
   if (requireChannel && !tracker && !mnemonic && !sources.length) {
     throw new Error('Add a channel key, a 12-word recovery phrase, or a peartube://channel/ link.')
   }
+  // The volunteer cache is what this device lends the network: 0 means no limit, any other cap is at least 5 GB.
+  const rawCacheGb = Math.max(0, Math.floor(Number(raw.cacheMaxGb) || 0))
   const cacheMaxGb =
     raw.cacheMaxGb === undefined || raw.cacheMaxGb === null || raw.cacheMaxGb === ''
       ? APP_SETTINGS_DEFAULTS.cacheMaxGb
-      : Math.max(0, Math.floor(Number(raw.cacheMaxGb) || 0))
+      : rawCacheGb > 0
+        ? Math.max(MIN_CACHE_GB, rawCacheGb)
+        : 0
   return {
     tracker,
     mnemonic,

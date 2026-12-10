@@ -70,6 +70,7 @@ import java.text.Normalizer
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.resume
 import kotlin.random.Random
@@ -1068,6 +1069,12 @@ data class CatalogShelfBrowseState(
     val nextSkip: Int = 0,
     val error: String? = null,
 )
+
+/** Store folders older builds created directly under no-backup storage. */
+private val LEGACY_STORE_DIR_NAMES = listOf("peartube", "default", "linked", "channels-v2")
+
+/** Legacy store cleanup runs at most once per app process. */
+private val legacyStorageReclaimStarted = AtomicBoolean(false)
 
 /** The app's state. Lives with the process, so it outlasts the activity. */
 class AppModel(private val app: Application) {
@@ -5781,6 +5788,7 @@ class AppModel(private val app: Application) {
             for (next in starts) {
                 try {
                     worker.start(next)
+                    reclaimLegacyStorageOnce()
                     refresh()
                     accountSyncTriggers.trySend(Unit)
                     refreshPairStatus()
@@ -5944,10 +5952,11 @@ class AppModel(private val app: Application) {
 
     /** Storage contribution: persisted, then applied to the live worklet. */
     fun setCacheLimit(gb: Int) {
-        val next = settings.value.copy(cacheMaxGb = gb)
+        val capGb = clampCacheMaxGb(gb)
+        val next = settings.value.copy(cacheMaxGb = capGb)
         runCatching { saveSettingsToDisk(next) }
         settings.value = next
-        scope.launch { runCatching { worker.setCacheMax(gb.toLong() * 1_000_000_000L) } }
+        scope.launch { runCatching { worker.setCacheMax(capGb.toLong() * 1_000_000_000L) } }
     }
 
     fun save(next: Settings) {
@@ -6784,7 +6793,113 @@ class AppModel(private val app: Application) {
         }
     }
 
-    fun downloadEntry(entry: Entry, nameOverride: String? = null) {
+    /** Everything the user asked to keep on this device, with how much of each is held now. */
+    val pinnedItems = MutableStateFlow<List<PinnedItem>>(emptyList())
+
+    fun refreshPins() {
+        scope.launch {
+            try {
+                pinnedItems.value = worker.pins()
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                android.util.Log.w("PearTube", "pins failed: ${e.message}")
+            }
+        }
+    }
+
+    /** Download [entry] whole and keep it on this device (Saved on device), or release it back to the cache. */
+    fun pinEntry(entry: Entry, on: Boolean = true) {
+        val title = entry.music?.title?.takeIf { it.isNotBlank() } ?: entry.title.ifBlank { entry.id }
+        pinKey(entry.key, title, on)
+    }
+
+    /** Removes a download by key, for pins whose entry is no longer in the catalog. */
+    fun unpinKey(key: String) {
+        pinKey(key, "", on = false)
+    }
+
+    private fun pinKey(key: String, title: String, on: Boolean) {
+        scope.launch {
+            try {
+                worker.pin(key, on)
+                notice.value = if (on) "Downloading ${title.ifBlank { "file" }} to this device…" else "Removed download"
+                refresh()
+                refreshPins()
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                error.value = e.message
+            }
+        }
+    }
+
+    /** Album or season download: one notice for the batch; keeps going past single failures and reports the first. */
+    fun pinEntries(entries: List<Entry>, on: Boolean) {
+        val targets = entries
+            .filter { if (on) !it.local && !it.pinned else it.pinned }
+            .distinctBy { it.key }
+        if (targets.isEmpty()) return
+        scope.launch {
+            var done = 0
+            var firstError: String? = null
+            for (e in targets) {
+                try {
+                    worker.pin(e.key, on)
+                    done++
+                } catch (ex: Exception) {
+                    if (ex is CancellationException) throw ex
+                    if (firstError == null) firstError = ex.message ?: "Could not update download"
+                }
+            }
+            if (done > 0) {
+                notice.value = when {
+                    on && done == 1 -> "Downloading 1 file to this device…"
+                    on -> "Downloading $done files to this device…"
+                    done == 1 -> "Removed download"
+                    else -> "Removed $done downloads"
+                }
+            }
+            firstError?.let { error.value = it }
+            refresh()
+            refreshPins()
+        }
+    }
+
+    /**
+     * Older builds kept separate stores under no-backup storage. Once per process, after the worker starts,
+     * the node moves owned media out of them and deletes the ones it finished. Runs in the background and only logs.
+     */
+    private fun reclaimLegacyStorageOnce() {
+        if (!legacyStorageReclaimStarted.compareAndSet(false, true)) return
+        scope.launch(Dispatchers.IO) {
+            try {
+                val root = app.noBackupFilesDir
+                val trackers = File(root, "trackers")
+                val candidates = trackers.listFiles()?.toList().orEmpty() +
+                    LEGACY_STORE_DIR_NAMES.map { File(root, it) }
+                val dirs = candidates
+                    .filter { dir ->
+                        dir.name != "node" && dir.name != "cast" &&
+                            !java.nio.file.Files.isSymbolicLink(dir.toPath()) &&
+                            dir.isDirectory && File(dir, "corestore").isDirectory
+                    }
+                    .map { it.absolutePath }
+                if (dirs.isEmpty()) return@launch
+                val res = worker.reclaimLegacyStorage(dirs)
+                android.util.Log.i(
+                    "PearTube",
+                    "reclaimLegacyStorage: migrated=${res.optInt("migrated")} removed=${res.optInt("removed")} " +
+                        "kept=${res.optInt("kept")} freed=${res.optLong("freedBytes")}",
+                )
+                if (trackers.isDirectory && trackers.list()?.isEmpty() == true) trackers.delete()
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                android.util.Log.w("PearTube", "reclaimLegacyStorage failed: ${e.message}", e)
+            }
+        }
+    }
+
+    /** Exports a copy of [entry] to the public Downloads folder ("Save file to Downloads"). */
+    fun exportEntryToDownloads(entry: Entry, nameOverride: String? = null) {
         if (downloadJobs.containsKey(entry.key)) return
         val url = entry.downloadUrl ?: entry.streamUrl
         val bridge = ActiveEngineBridge.current()?.takeIf { it.isBinaryRpc }
@@ -6795,7 +6910,7 @@ class AppModel(private val app: Application) {
         }
         val rawTitle = (nameOverride ?: entry.title).ifBlank { entry.id }
         downloads.value = downloads.value + (entry.key to DownloadProgress(0L, entry.size))
-        notice.value = "Downloading $rawTitle to Downloads…"
+        notice.value = "Saving $rawTitle to Downloads…"
         val job = scope.launch(Dispatchers.IO) {
             var itemUri: Uri? = null
             var conn: HttpURLConnection? = null

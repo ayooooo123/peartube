@@ -304,13 +304,13 @@ test('receiverStart applies settings when !node and dispatches receiverCommand +
     peerStorage,
     name: 'Configured TV',
     openAuth: false,
-    settings: { bootstrap, lanDiscovery: false, privateRouting: false, cacheMaxGb: 3, p2pOnlyMetadata: true }
+    settings: { bootstrap, lanDiscovery: false, privateRouting: false, cacheMaxGb: 6, p2pOnlyMetadata: true }
   })
 
   assert.match(rec.apiUrl, /^http:\/\/127\.0\.0\.1:\d+$/)
   const st = await worker.call('status')
   assert.equal(st.apiUrl, rec.apiUrl)
-  assert.equal(st.cacheMaxBytes, 3 * 1e9)
+  assert.equal(st.cacheMaxBytes, 6 * 1e9)
 
   const media = Buffer.alloc(64 * 1024, 0x2a)
   const published = await sender.publish({ id: 'imdb:tt0133093', title: 'TV Cast Test' }, Readable.from([media]))

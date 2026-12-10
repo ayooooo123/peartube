@@ -101,7 +101,7 @@ function addAutobeeDiscs(discs, bee) {
   }
 }
 
-function collectKnownSystemDiscs(ctx) {
+export function collectKnownSystemDiscs(ctx) {
   const discs = new Set()
   addAutobeeDiscs(discs, ctx.channel?.channel)
   for (const wc of ctx.channel?.writerCores?.values?.() || []) addCoreDisc(discs, wc)
@@ -216,6 +216,7 @@ function summarizeRocksdbUsage(raw) {
 
 function classifyCoreKind(ctx, sets, entry, keyHex, scopes) {
   if (keyHex && ctx.blobs.isOwnedBlob(keyHex)) return 'owned'
+  if (keyHex && ctx.blobs.isPinnedBlob(keyHex)) return 'pinned'
   if (keyHex && ctx.blobs.isKept(keyHex)) return 'kept'
   if (keyHex && sets.activeCatalogBlobs.has(keyHex)) return 'cachedCatalog'
   if (
@@ -412,6 +413,7 @@ export async function inspectStorageBreakdown(ctx, { trackersDir = null, castDir
   const activeCatalogBlobs = collectActiveCatalogBlobs(ctx)
   const buckets = {
     owned: emptyBucket(false),
+    pinned: emptyBucket(false),
     kept: emptyBucket(false),
     cachedCatalog: emptyBucket(false),
     cachedLruUnindexed: emptyBucket(true),
@@ -435,6 +437,7 @@ export async function inspectStorageBreakdown(ctx, { trackersDir = null, castDir
 
   const accountedLogicalBytes =
     buckets.owned.localBytes +
+    buckets.pinned.localBytes +
     buckets.kept.localBytes +
     buckets.cachedCatalog.localBytes +
     buckets.cachedLruUnindexed.localBytes
@@ -460,6 +463,7 @@ export async function inspectStorageBreakdown(ctx, { trackersDir = null, castDir
       rocksdbDeadEstimateBytes,
       accountedLogicalBytes,
       ownedBytes: buckets.owned.localBytes,
+      pinnedBytes: buckets.pinned.localBytes,
       keptBytes: buckets.kept.localBytes,
       cachedCatalogBytes: buckets.cachedCatalog.localBytes,
       cachedLruUnindexedBytes: buckets.cachedLruUnindexed.localBytes,

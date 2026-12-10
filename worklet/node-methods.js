@@ -135,6 +135,17 @@ export function createNodeMethods({
       if (res.migrated > 0 || res.cleanedSources.length > 0) update()
       return res
     },
+    // Copies owned media out of pre-unification store folders, then deletes each folder whose copy finished.
+    reclaimLegacyStorage: async ({ legacyDirs = [] } = {}) => {
+      const res = await (
+        await current()
+      ).reclaimLegacyStorage({
+        legacyDirs,
+        protectDirs: [getStorageContext?.()?.castDir]
+      })
+      if (res.migrated > 0 || res.removed > 0) update()
+      return res
+    },
     renameWriter: async ({ writer, name = '', alias = '' }) => {
       const res = await (await current()).renameWriter(writer, name || alias)
       update()
@@ -155,6 +166,12 @@ export function createNodeMethods({
       update()
       return res
     },
+    pin: async ({ key, on = true } = {}) => {
+      const res = await (await current()).pin(key, on)
+      update()
+      return res
+    },
+    pins: async () => (await current()).pins(),
     storageBreakdown: async () => (await current()).storageBreakdown(getStorageContext?.() || {}),
     setCacheMax: async ({ maxBytes = 0 } = {}) => {
       const cacheMaxBytes = (await current()).setCacheMaxBytes(maxBytes)

@@ -6,8 +6,9 @@ import Autobee from 'autobee'
 import Corestore from 'corestore'
 import CoreStorage from 'hypercore-storage'
 import b4a from 'b4a'
-import { existsSync, readFileSync, writeFileSync } from 'node:fs'
-import { join, resolve } from 'node:path'
+import hypercoreCrypto from 'hypercore-crypto'
+import { existsSync, lstatSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { join, resolve, sep } from 'node:path'
 import { Readable } from 'streamx'
 import { makeApply, makeIsTrusted } from '../apply.js'
 import { HEX64, decodeOp, isSystemViewKey } from '../protocol.js'
@@ -230,11 +231,18 @@ async function copyEntryFromLegacyStore(ctx, oldStore, op) {
 async function copyChannelOps(ctx, oldStore, ops, existing) {
   let copied = 0
   let skipped = 0
+  let locked = 0
   let hadFailure = false
   for (const op of ops) {
     if (ctx.life.closing) break
     const fp = entryFingerprint(op)
-    if (existing.has(fp) || op.wrappedKey) {
+    if (existing.has(fp)) {
+      skipped++
+      continue
+    }
+    // Private entries are not copied (their key belongs to the old store's vault): the folder must stay.
+    if (op.wrappedKey) {
+      locked++
       skipped++
       continue
     }
@@ -249,17 +257,57 @@ async function copyChannelOps(ctx, oldStore, ops, existing) {
       skipped++
     }
   }
-  return { copied, skipped, hadFailure }
+  return { copied, skipped, locked, hadFailure }
 }
 
+function readMarker(marker) {
+  try {
+    return JSON.parse(readFileSync(marker, 'utf8'))
+  } catch {
+    return null
+  }
+}
+
+// Bytes of regular files under `dir`, never following links (the same files `rmSync` removes).
+function dirBytes(dir) {
+  let total = 0
+  let entries = []
+  try {
+    entries = readdirSync(dir, { withFileTypes: true })
+  } catch {
+    return 0
+  }
+  for (const ent of entries) {
+    const path = join(dir, ent.name)
+    if (ent.isDirectory()) total += dirBytes(path)
+    else if (ent.isFile()) total += lstatSync(path, { throwIfNoEntry: false })?.size || 0
+  }
+  return total
+}
+
+// `complete`: every owned entry of the folder now lives in the current store, so the folder holds nothing the
+// user would lose. `locked` counts private entries that were not copied. `holdsActive`: the folder still holds the
+// current channel itself (it was never copied, it is the same channel), so it must stay.
 async function migrateLegacyDir(ctx, legacyDir, existing, migratedChannels, force) {
   let copied = 0
   let skipped = 0
+  let locked = 0
+  let holdsActive = false
   const marker = join(legacyDir, `.migrated-to-${ctx.channel.primaryKey.slice(0, 16)}`)
-  if (!force && existsSync(marker)) return { copied, skipped }
+  // A marker from before `holdsActive` was recorded cannot prove the folder is safe to delete: run again (copies
+  // are skipped by fingerprint, so a re-run only re-checks).
+  const prev = !force && existsSync(marker) ? readMarker(marker) : null
+  if (prev && typeof prev.holdsActive === 'boolean') {
+    return {
+      copied,
+      skipped,
+      locked: Number(prev.locked) || 0,
+      complete: prev.holdsActive === false
+    }
+  }
 
   const csDir = join(legacyDir, 'corestore')
-  if (!existsSync(csDir)) return { copied, skipped }
+  if (!existsSync(csDir)) return { copied, skipped, locked, complete: false }
 
   const founded = readFoundedFromDir(legacyDir)
   const coreStorage = new CoreStorage(
@@ -270,31 +318,42 @@ async function migrateLegacyDir(ctx, legacyDir, existing, migratedChannels, forc
   let hadFailure = false
   try {
     await oldStore.ready()
+    const activeInfo = await coreStorage.getInfo(
+      hypercoreCrypto.discoveryKey(b4a.from(ctx.channel.primaryKey, 'hex')),
+      { auth: false, head: true, hints: false }
+    )
+    holdsActive = Number(activeInfo?.head?.length) > 0
     const candidates = await discoverCandidateChannels(oldStore, founded, ctx.channel.primaryKey)
     for (const { nsName, keyHex } of candidates) {
       if (ctx.life.closing) break
       migratedChannels.add(keyHex)
-      const ops = await readChannelAnnounces(oldStore, nsName, keyHex).catch(() => [])
+      const ops = await readChannelAnnounces(oldStore, nsName, keyHex).catch(() => {
+        hadFailure = true
+        return []
+      })
       const res = await copyChannelOps(ctx, oldStore, ops, existing)
       copied += res.copied
       skipped += res.skipped
+      locked += res.locked
       if (res.hadFailure) hadFailure = true
     }
   } finally {
     await oldStore.close().catch(() => {})
   }
 
+  let complete = false
   if (!ctx.life.closing && !hadFailure) {
     try {
       writeFileSync(
         marker,
-        JSON.stringify({ to: ctx.channel.primaryKey, at: Date.now(), copied }),
+        JSON.stringify({ to: ctx.channel.primaryKey, at: Date.now(), copied, locked, holdsActive }),
         { mode: 0o600 }
       )
+      complete = !holdsActive
       // ast-grep-ignore: js-no-empty-catch -- migration marker write is best-effort
     } catch {}
   }
-  return { copied, skipped }
+  return { copied, skipped, locked, complete }
 }
 
 async function cleanupGhostSources(ctx, migratedChannels) {
@@ -342,6 +401,7 @@ export function createMigrator(ctx) {
       const same = await migrateSameStore(ctx, existing, migratedChannels)
       let copied = 0
       let skipped = same.skipped
+      const dirs = []
 
       const selfDir = resolve(ctx.opts.storage)
       const seenDirs = new Set([selfDir])
@@ -351,21 +411,52 @@ export function createMigrator(ctx) {
         if (seenDirs.has(absDir)) continue
         seenDirs.add(absDir)
         const res = await migrateLegacyDir(ctx, absDir, existing, migratedChannels, force).catch(
-          () => ({ copied: 0, skipped: 0 })
+          () => ({ copied: 0, skipped: 0, locked: 0, complete: false })
         )
         copied += res.copied
         skipped += res.skipped
+        dirs.push({ dir: absDir, complete: res.complete, locked: res.locked })
       }
 
       const cleanedSources = cleanupGhosts ? await cleanupGhostSources(ctx, migratedChannels) : []
       const migrated = same.zeroCopy + copied
       if (migrated > 0 || cleanedSources.length > 0) ctx.update()
-      return { migrated, zeroCopy: same.zeroCopy, copied, skipped, cleanedSources }
+      return { migrated, zeroCopy: same.zeroCopy, copied, skipped, cleanedSources, dirs }
     })().finally(() => {
       inflight = null
     })
     return inflight
   }
 
-  return { migrateLocalLibrary }
+  // Pre-unification installs left whole store folders behind. Copy what the user owns out of each, then delete
+  // the folders whose copy finished with nothing private left behind. The active store, anything inside it or
+  // above it, and the protected folders (the cast store) are never deleted.
+  async function reclaimLegacyStorage({ legacyDirs = [], protectDirs = [] } = {}) {
+    const res = await migrateLocalLibrary({ legacyDirs, cleanupGhosts: true })
+    const guarded = [ctx.opts.storage, ...protectDirs]
+      .filter(Boolean)
+      .map((d) => resolve(String(d)))
+    const overlaps = (dir) =>
+      guarded.some((g) => g === dir || g.startsWith(dir + sep) || dir.startsWith(g + sep))
+    let removed = 0
+    let kept = 0
+    let freedBytes = 0
+    for (const { dir, complete, locked } of res.dirs || []) {
+      if (!complete || locked > 0 || overlaps(dir) || resolve(dir, '..') === dir) {
+        kept++
+        continue
+      }
+      const bytes = dirBytes(dir)
+      try {
+        rmSync(dir, { recursive: true, force: true })
+        removed++
+        freedBytes += bytes
+      } catch {
+        kept++
+      }
+    }
+    return { migrated: res.migrated, removed, freedBytes, kept }
+  }
+
+  return { migrateLocalLibrary, reclaimLegacyStorage }
 }

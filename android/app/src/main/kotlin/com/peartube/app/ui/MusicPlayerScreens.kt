@@ -112,7 +112,9 @@ import com.peartube.app.StreamSaveState
 import com.peartube.app.ThumbHash
 import com.peartube.app.TrackItem
 import com.peartube.app.canonicalSongId
+import com.peartube.app.downloadingLabel
 import com.peartube.app.fold
+import com.peartube.app.isDownloading
 import com.peartube.app.isSaved
 import com.peartube.app.isSc
 import com.peartube.app.isYt
@@ -260,10 +262,11 @@ internal fun describeTrackAudio(
             }
             if (provider != null) "Streaming ($provider)" else "Streaming"
         }
-        isYt(entry) -> if (entry.local) "Saved from YouTube" else "YouTube copy (Swarm)"
-        isSc(entry) -> if (entry.local) "Saved from SoundCloud" else "SoundCloud copy (Swarm)"
-        entry.local -> "Saved on device"
-        entry.cachedBytes > 0L && entry.size > 0L && entry.cachedBytes >= entry.size -> "Cached on device"
+        isYt(entry) -> if (isSaved(entry)) "Saved from YouTube" else "YouTube copy (Swarm)"
+        isSc(entry) -> if (isSaved(entry)) "Saved from SoundCloud" else "SoundCloud copy (Swarm)"
+        isSaved(entry) -> "Saved on device"
+        isDownloading(entry) -> downloadingLabel(listOf(entry))
+        entry.cachedBytes > 0L && entry.size > 0L && entry.cachedBytes >= entry.size -> "Cached for streaming"
         else -> "Streaming over swarm"
     }
 

@@ -120,6 +120,8 @@ import com.peartube.app.imdbLogoUrl
 import com.peartube.app.imdbPosterUrl
 import com.peartube.app.resolveCinemaHeroImageCandidates
 import com.peartube.app.indexLetter
+import com.peartube.app.downloadingLabel
+import com.peartube.app.isDownloading
 import com.peartube.app.isSaved
 import com.peartube.app.nextEpisodeForSeries
 import com.peartube.app.normalizeDiscoverUrlKey
@@ -3494,6 +3496,9 @@ fun TitleDetailScreen(
     }
     val primaryResume = primaryEntry?.let { history[it.key]?.takeIf { p -> p.partial } }
     val primaryDownload = primaryEntry?.let { downloads[it.key] }
+    val isSeriesTile = tile.kind == LibraryKind.Series
+    val titlePinEntries = if (isSeriesTile) episodes.filter { !it.locked } else listOfNotNull(primaryEntry?.takeIf { !it.locked })
+    val titleDownloading = titlePinEntries.filter { isDownloading(it) }
     val primaryCanDelete = primaryEntry != null &&
         status?.let { it.writable && it.channel.isNotEmpty() && it.channel == primaryEntry.source } == true
 
@@ -3875,9 +3880,34 @@ fun TitleDetailScreen(
                                                 },
                                             )
                                         }
+                                        if (titlePinEntries.any { !it.local && !it.pinned }) {
+                                            DropdownMenuItem(
+                                                text = { Text(if (isSeriesTile) "Download all episodes" else "Download") },
+                                                onClick = {
+                                                    primaryMenuOpen = false
+                                                    if (isSeriesTile) model.pinEntries(titlePinEntries, on = true) else model.pinEntry(primaryEntry)
+                                                },
+                                            )
+                                        }
+                                        if (titleDownloading.isNotEmpty()) {
+                                            DropdownMenuItem(
+                                                text = { Text(downloadingLabel(titleDownloading)) },
+                                                onClick = {},
+                                                enabled = false,
+                                            )
+                                        }
+                                        if (titlePinEntries.any { it.pinned }) {
+                                            DropdownMenuItem(
+                                                text = { Text("Remove download") },
+                                                onClick = {
+                                                    primaryMenuOpen = false
+                                                    if (isSeriesTile) model.pinEntries(titlePinEntries, on = false) else model.pinEntry(primaryEntry, on = false)
+                                                },
+                                            )
+                                        }
                                         if (primaryDownload != null) {
                                             DropdownMenuItem(
-                                                text = { Text("Cancel download") },
+                                                text = { Text("Stop saving to Downloads") },
                                                 onClick = {
                                                     primaryMenuOpen = false
                                                     model.cancelDownload(primaryEntry.key)
@@ -3885,10 +3915,10 @@ fun TitleDetailScreen(
                                             )
                                         } else {
                                             DropdownMenuItem(
-                                                text = { Text("Download") },
+                                                text = { Text("Save file to Downloads") },
                                                 onClick = {
                                                     primaryMenuOpen = false
-                                                    model.downloadEntry(primaryEntry, primaryEntry.title)
+                                                    model.exportEntryToDownloads(primaryEntry, primaryEntry.title)
                                                 },
                                             )
                                         }
@@ -4246,8 +4276,9 @@ fun TitleDetailScreen(
                         primaryEntry.size.takeIf { it > 0L }?.let { add(formatBytes(it)) }
                         when {
                             primaryEntry.locked -> add("Subscriber pass needed")
-                            dl != null && dl.total > 0L -> add("Downloading ${(dl.bytes * 100L / dl.total).coerceIn(0L, 100L)}%")
-                            dl != null -> add("Downloading ${formatBytes(dl.bytes)}")
+                            dl != null && dl.total > 0L -> add("Saving to Downloads ${(dl.bytes * 100L / dl.total).coerceIn(0L, 100L)}%")
+                            dl != null -> add("Saving to Downloads ${formatBytes(dl.bytes)}")
+                            isDownloading(primaryEntry) -> add(downloadingLabel(listOf(primaryEntry)))
                             savedHere -> add("Saved on device")
                             primaryEntry.cachedBytes > 0L -> add("Partly cached")
                             else -> add("Streams over swarm")
@@ -4259,7 +4290,7 @@ fun TitleDetailScreen(
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             Text(note, color = if (savedHere) Accent else Dim, fontSize = 12.sp)
-                            if (dl != null) {
+                            if (dl != null || isDownloading(primaryEntry)) {
                                 EntryProgressBar(primaryEntry, primaryResume, dl)
                             }
                         }
@@ -4453,6 +4484,7 @@ private fun CleanEpisodeRow(
                     val statusSub = when {
                         entry.locked -> "Pass needed"
                         download != null && download.total > 0L -> "${(download.bytes * 100L / download.total).coerceIn(0L, 100L)}%"
+                        isDownloading(entry) -> downloadingLabel(listOf(entry))
                         download != null -> formatBytes(download.bytes)
                         progress?.partial == true && progress.durationMs > 0L -> formatTimeLeft(progress.durationMs - progress.positionMs)
                         else -> ""
@@ -4529,15 +4561,27 @@ private fun CleanEpisodeRow(
                                 model.openTvsPickerForEntry(entry, progress?.takeIf { it.partial }?.positionMs ?: 0L)
                             },
                         )
+                        if (!entry.local && !entry.pinned) {
+                            DropdownMenuItem(
+                                text = { Text("Download") },
+                                onClick = { menu = false; model.pinEntry(entry) },
+                            )
+                        }
+                        if (entry.pinned) {
+                            DropdownMenuItem(
+                                text = { Text("Remove download") },
+                                onClick = { menu = false; model.pinEntry(entry, on = false) },
+                            )
+                        }
                         if (download != null) {
                             DropdownMenuItem(
-                                text = { Text("Cancel download") },
+                                text = { Text("Stop saving to Downloads") },
                                 onClick = { menu = false; model.cancelDownload(entry.key) },
                             )
                         } else {
                             DropdownMenuItem(
-                                text = { Text("Download") },
-                                onClick = { menu = false; model.downloadEntry(entry, downloadName) },
+                                text = { Text("Save file to Downloads") },
+                                onClick = { menu = false; model.exportEntryToDownloads(entry, downloadName) },
                             )
                         }
                     }
@@ -4562,7 +4606,7 @@ private fun CleanEpisodeRow(
                 }
             }
         }
-        if (download != null) {
+        if (download != null || isDownloading(entry)) {
             EntryProgressBar(entry, progress, download)
         }
     }
@@ -4586,8 +4630,9 @@ private fun FileVersionRow(
     val savedHere = isSaved(entry)
     val stateText = when {
         entry.locked -> "Subscriber pass needed"
-        download != null && download.total > 0L -> "Downloading ${(download.bytes * 100L / download.total).coerceIn(0L, 100L)}%"
-        download != null -> "Downloading ${formatBytes(download.bytes)}"
+        download != null && download.total > 0L -> "Saving to Downloads ${(download.bytes * 100L / download.total).coerceIn(0L, 100L)}%"
+        download != null -> "Saving to Downloads ${formatBytes(download.bytes)}"
+        isDownloading(entry) -> downloadingLabel(listOf(entry))
         savedHere -> "Saved on device"
         entry.cachedBytes > 0L -> "Partly cached"
         else -> "Streams over swarm"
@@ -4653,15 +4698,27 @@ private fun FileVersionRow(
                                 model.openTvsPickerForEntry(entry, progress?.takeIf { it.partial }?.positionMs ?: 0L)
                             },
                         )
+                        if (!entry.local && !entry.pinned) {
+                            DropdownMenuItem(
+                                text = { Text("Download") },
+                                onClick = { menu = false; model.pinEntry(entry) },
+                            )
+                        }
+                        if (entry.pinned) {
+                            DropdownMenuItem(
+                                text = { Text("Remove download") },
+                                onClick = { menu = false; model.pinEntry(entry, on = false) },
+                            )
+                        }
                         if (download != null) {
                             DropdownMenuItem(
-                                text = { Text("Cancel download") },
+                                text = { Text("Stop saving to Downloads") },
                                 onClick = { menu = false; model.cancelDownload(entry.key) },
                             )
                         } else {
                             DropdownMenuItem(
-                                text = { Text("Download") },
-                                onClick = { menu = false; model.downloadEntry(entry, downloadName) },
+                                text = { Text("Save file to Downloads") },
+                                onClick = { menu = false; model.exportEntryToDownloads(entry, downloadName) },
                             )
                         }
                     }

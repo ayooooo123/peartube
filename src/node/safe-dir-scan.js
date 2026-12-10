@@ -4,24 +4,14 @@ import {
   fstatSync,
   lstatSync,
   openSync,
-  readdirSync,
-  readlinkSync
+  readdirSync
 } from 'node:fs'
 import { resolve } from 'node:path'
 import { logger } from '#logger'
 
-const ALLOWED_SYSTEM_SYMLINKS = {
-  linux: {
-    '/home': 'var/home',
-    '/data/data': 'data/user/0',
-    '/data/user/0': 'data/data'
-  },
-  darwin: {
-    '/var': 'private/var',
-    '/tmp': 'private/tmp',
-    '/etc': 'private/etc'
-  }
-}
+// Scans start at the directory the app names (its own private storage), opened with O_NOFOLLOW, and walk down
+// through kernel fds (/proc/self/fd) so a child swapped for a symlink mid-scan is never followed. They never start
+// at `/`: Android apps cannot read `/data`, and app data paths reach their dir through the `/data/user/0` link.
 
 const DEFAULT_FS = {
   constants: fsConstants,
@@ -29,16 +19,13 @@ const DEFAULT_FS = {
   fstatSync,
   lstatSync,
   openSync,
-  readdirSync,
-  readlinkSync,
-  platform: process.platform
+  readdirSync
 }
 
 const IGNORABLE_FS_CODES = new Set(['ENOENT', 'ENOTDIR', 'ELOOP', 'EACCES', 'EPERM'])
 
 export function createDirScanner(overrides = {}) {
   const fsOps = { ...DEFAULT_FS, ...overrides }
-  const platform = fsOps.platform || process.platform
   const fsConsts = fsOps.constants || {}
   const hasStrictFlags =
     typeof fsConsts.O_NOFOLLOW === 'number' &&
@@ -64,40 +51,26 @@ export function createDirScanner(overrides = {}) {
     return a.dev === b.dev && a.ino === b.ino
   }
 
-  function openRootFd() {
-    if (openDirFlags === null) return null
-    try {
-      return fsOps.openSync('/', openDirFlags)
-    } catch (err) {
-      if (!IGNORABLE_FS_CODES.has(err?.code)) {
-        logger.debug('safe-dir-scan root open failed:', err?.message || err)
-      }
-      return null
-    }
-  }
-
+  // /proc/self/fd must resolve an open fd back to the same directory, or nothing here is safe to run.
   function checkProcFdSupport() {
     if (openDirFlags === null) return false
     if (procFdSupported !== null) return procFdSupported
-    const rootFd = openRootFd()
-    if (rootFd === null) {
-      procFdSupported = false
-      return false
-    }
+    let probeFd = null
     try {
-      const fdStat = fsOps.fstatSync(rootFd)
-      const dotStat = fsOps.lstatSync(`/proc/self/fd/${rootFd}/.`)
+      probeFd = fsOps.openSync('/proc/self/fd', openDirFlags)
+      const fdStat = fsOps.fstatSync(probeFd)
+      const dotStat = fsOps.lstatSync(`/proc/self/fd/${probeFd}/.`)
       if (!fdStat.isDirectory() || !dotStat.isDirectory() || !sameDirIdentity(fdStat, dotStat)) {
         procFdSupported = false
         return false
       }
-      fsOps.readdirSync(`/proc/self/fd/${rootFd}`, { withFileTypes: true })
+      fsOps.readdirSync(`/proc/self/fd/${probeFd}`, { withFileTypes: true })
       procFdSupported = true
     } catch (err) {
       logger.debug('safe-dir-scan /proc/self/fd unavailable:', err?.message || err)
       procFdSupported = false
     } finally {
-      safeClose(rootFd)
+      safeClose(probeFd)
     }
     return procFdSupported
   }
@@ -116,74 +89,24 @@ export function createDirScanner(overrides = {}) {
     }
   }
 
-  function resolveAllowedSystemSymlink(parentFd, curPath, seg) {
-    const allowedMap = ALLOWED_SYSTEM_SYMLINKS[platform]
-    const fullPath = `${curPath}/${seg}`
-    const expectedTarget = allowedMap?.[fullPath]
-    if (!expectedTarget) return null
-    try {
-      const rawTarget = String(fsOps.readlinkSync(`/proc/self/fd/${parentFd}/${seg}`) || '')
-      const normalized = rawTarget.replace(/^\/+/, '').replace(/\/+$/, '')
-      return normalized === expectedTarget ? expectedTarget.split('/') : null
-    } catch (err) {
-      if (!IGNORABLE_FS_CODES.has(err?.code)) {
-        logger.debug('safe-dir-scan readlink failed:', err?.message || err)
-      }
-      return null
-    }
-  }
-
   function openAnchoredDir(dirPath) {
     if (!checkProcFdSupport()) return { available: false, fd: null, stat: null }
     if (!dirPath || typeof dirPath !== 'string') return { available: true, fd: null, stat: null }
     const abs = resolve(dirPath)
-    if (!abs.startsWith('/')) return { available: true, fd: null, stat: null }
-
-    let curFd = openRootFd()
-    if (curFd === null) return { available: false, fd: null, stat: null }
-    let curPath = ''
-    let hopped = 0
-    const queue = abs.split('/').filter(Boolean)
-
-    while (queue.length > 0) {
-      const seg = queue.shift()
-      if (!seg || seg === '.' || seg === '..') {
-        safeClose(curFd)
-        return { available: true, fd: null, stat: null }
-      }
-      const { fd: nextFd, code } = openChildDirFd(curFd, seg)
-      if (nextFd !== null) {
-        safeClose(curFd)
-        curFd = nextFd
-        curPath = `${curPath}/${seg}`
-        continue
-      }
-      if ((code === 'ELOOP' || code === 'ENOTDIR') && hopped < 1) {
-        const redirectSegments = resolveAllowedSystemSymlink(curFd, curPath, seg)
-        if (redirectSegments) {
-          safeClose(curFd)
-          curFd = openRootFd()
-          if (curFd === null) return { available: false, fd: null, stat: null }
-          curPath = ''
-          hopped++
-          queue.unshift(...redirectSegments)
-          continue
-        }
-      }
-      safeClose(curFd)
-      return { available: true, fd: null, stat: null }
-    }
-
+    let fd = null
     try {
-      const st = fsOps.fstatSync(curFd)
+      fd = fsOps.openSync(abs, openDirFlags)
+      const st = fsOps.fstatSync(fd)
       if (!st.isDirectory()) {
-        safeClose(curFd)
+        safeClose(fd)
         return { available: true, fd: null, stat: null }
       }
-      return { available: true, fd: curFd, stat: st }
+      return { available: true, fd, stat: st }
     } catch (err) {
-      logger.debug('safe-dir-scan fstat failed:', err?.message || err)
-      safeClose(curFd)
+      if (!IGNORABLE_FS_CODES.has(err?.code)) {
+        logger.debug('safe-dir-scan open failed:', err?.code || err?.message || err)
+      }
+      safeClose(fd)
       return { available: true, fd: null, stat: null }
     }
   }

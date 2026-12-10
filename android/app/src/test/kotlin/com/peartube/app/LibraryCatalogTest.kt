@@ -68,6 +68,19 @@ class LibraryCatalogTest {
     }
 
     @Test
+    fun wholeCachedUnpinnedStreamIsNotSaved() {
+        val cached = entry("c1", "album:1:s01e01", "Track", size = 1_000L, cachedBytes = 1_000L)
+        assertFalse(isSaved(cached))
+        assertFalse(isDownloading(cached))
+        val pinning = cached.copy(pinned = true, cachedBytes = 400L)
+        assertFalse(isSaved(pinning))
+        assertTrue(isDownloading(pinning))
+        val pinnedWhole = pinning.copy(local = true, cachedBytes = 1_000L)
+        assertTrue(isSaved(pinnedWhole))
+        assertFalse(isDownloading(pinnedWhole))
+    }
+
+    @Test
     fun classifiesMovieSeriesAlbumAndClip() {
         val entries = listOf(
             entry("m1", "imdb:tt0133093", "The Matrix", size = 4_000_000_000L, year = "1999"),

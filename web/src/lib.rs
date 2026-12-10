@@ -318,6 +318,8 @@ struct HttpRangeSource {
     cache_only: bool,
     defer_tail: Option<Arc<DeferTailState>>,
     overlay: Option<Arc<SyntheticOverlay>>,
+    extra_slice: Option<(u64, Arc<[u8]>)>,
+    miss_offset: Option<Arc<AtomicU64>>,
     pages: Vec<CachePage>,
 }
 
@@ -332,6 +334,8 @@ impl HttpRangeSource {
             cache_only: false,
             defer_tail: None,
             overlay: None,
+            extra_slice: None,
+            miss_offset: None,
             pages: Vec::with_capacity(MAX_PAGES),
         }
     }
@@ -443,6 +447,17 @@ impl Read for HttpRangeSource {
             self.pos += n as u64;
             return Ok(n);
         }
+        // Out-of-band fetched range slice for non-disruptive subtitle backfill (never mutates StreamCache).
+        if let Some((base, ref data)) = self.extra_slice
+            && self.pos >= base
+            && self.pos < base.saturating_add(data.len() as u64)
+        {
+            let rel = (self.pos - base) as usize;
+            let n = avail.min(data.len() - rel);
+            out[..n].copy_from_slice(&data[rel..rel + n]);
+            self.pos += n as u64;
+            return Ok(n);
+        }
         // Zero-intermediate-copy fast path: read directly from StreamCache's 2 MiB blocks into `out`,
         // completely bypassing the 4x256 KiB page ring on the 99.9% cache-hit hot path.
         let streaming = self.streaming.load(Ordering::Relaxed);
@@ -475,6 +490,14 @@ impl Read for HttpRangeSource {
             out[..n].copy_from_slice(&VOID_HDR[rel..rel + n]);
             self.pos += n as u64;
             return Ok(n);
+        }
+        if self.cache_only {
+            if let Some(m) = self.miss_offset.as_ref() {
+                if m.load(Ordering::Relaxed) == u64::MAX {
+                    m.store(self.pos, Ordering::Relaxed);
+                }
+            }
+            return Ok(0);
         }
         let slot = match self.fetch_at(self.pos) {
             Ok(s) => s,
@@ -3742,7 +3765,37 @@ struct WasmState {
     out_ch: u32,
     out_rate: u32,
     out_samples: u32,
+    sub_backfill_offset: u64,
+    sub_backfill_len: u32,
     step_slot: StepSlot,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SubBackfillResult {
+    Done(usize),
+    NeedRange { offset: u64, len: u32 },
+}
+
+pub(crate) fn compute_sub_backfill_range_len(
+    start_off: u64,
+    prev_read_off: i64,
+    stream_len: u64,
+    media_bps: f64,
+) -> u32 {
+    const MIN_SPAN: u64 = 2 * 1024 * 1024;
+    const MAX_SPAN: u64 = 16 * 1024 * 1024;
+    let rem = stream_len.saturating_sub(start_off);
+    if rem == 0 {
+        return 0;
+    }
+    let desired = if prev_read_off > 0 && (prev_read_off as u64) > start_off {
+        (prev_read_off as u64 - start_off).clamp(MIN_SPAN, MAX_SPAN)
+    } else if media_bps.is_finite() && media_bps > 0.0 {
+        ((media_bps * 6.0) as u64).clamp(MIN_SPAN, MAX_SPAN)
+    } else {
+        4 * 1024 * 1024
+    };
+    desired.min(rem).min(u32::MAX as u64) as u32
 }
 
 thread_local! {
@@ -4095,20 +4148,29 @@ impl WebSession {
         }
     }
 
-    /// Scans cached RAM blocks (zero HTTP I/O) for subtitle packets in `[from_secs..to_secs]`
-    /// so enabling/switching subtitles mid-playback shows the current dialogue immediately
-    /// without interrupting video/audio decoding or MSE buffering.
-    fn backfill_subtitles_from_cache(&mut self, from_secs: f64, to_secs: f64) -> usize {
-        let Some(si) = self.sub_idx else { return 0 };
+    /// Scans cached RAM blocks (and an optional out-of-band fetched byte slice) for subtitle
+    /// packets in `[from_secs..to_secs]` so enabling/switching subtitles mid-playback shows the
+    /// current dialogue immediately without interrupting video/audio decoding or MSE playback.
+    /// Returns `NeedRange` when the target cluster was evicted from RAM so the Worker can fetch
+    /// that small range asynchronously instead of pausing/seeking `<video>`.
+    fn backfill_subtitles_window(
+        &mut self,
+        from_secs: f64,
+        to_secs: f64,
+        extra_slice: Option<(u64, Arc<[u8]>)>,
+    ) -> SubBackfillResult {
+        let Some(si) = self.sub_idx else {
+            return SubBackfillResult::Done(0);
+        };
         #[cfg(not(feature = "lite"))]
         {
-            let _ = (si, from_secs, to_secs);
-            return 0;
+            let _ = (si, from_secs, to_secs, extra_slice);
+            return SubBackfillResult::Done(0);
         }
         #[cfg(feature = "lite")]
         {
             if !matches!(self.container.as_str(), "matroska" | "webm") {
-                return 0;
+                return SubBackfillResult::Done(0);
             }
             let (prev_read_off, prev_seek_off, prev_posted) =
                 controller::CACHE.with(|c| {
@@ -4120,19 +4182,33 @@ impl WebSession {
                     )
                 });
             let prev_streaming = self.streaming_io.swap(false, Ordering::Relaxed);
+            let miss_tracker = Arc::new(AtomicU64::new(u64::MAX));
             let mut src = HttpRangeSource::new_cache_only(Arc::clone(&self.streaming_io));
-            let defer = (src.len > DEFER_TAIL_CUTOFF)
+            let stream_len = src.len;
+            src.miss_offset = Some(Arc::clone(&miss_tracker));
+            src.extra_slice = extra_slice.clone();
+            let defer = (stream_len > DEFER_TAIL_CUTOFF)
                 .then(|| Arc::new(DeferTailState::new(DEFER_TAIL_CUTOFF)));
             if let Some(d) = defer.as_ref() {
                 src.defer_tail = Some(Arc::clone(d));
             }
+            let offset_available = |off: u64| -> bool {
+                if let Some((base, ref data)) = extra_slice
+                    && off >= base
+                    && off < base.saturating_add(data.len() as u64)
+                {
+                    return true;
+                }
+                controller::CACHE.with(|c| c.borrow().has_cached_offset(off))
+            };
             // For huge-Cues MKVs (where EOF Cues exceed the deferred tail cutoff and aren't in
             // RAM cache), inject the matching synthetic SeekCue from `self.seek_cues` (or Cluster 0
-            // near t=0) so `mkv.seek_to` jumps straight into cached RAM blocks with zero network I/O.
+            // near t=0) so `mkv.seek_to` jumps straight into cached RAM or out-of-band slice bytes.
             let mut target_seek_secs = from_secs.max(0.0);
             let mut synth_overlay: Option<Arc<SyntheticOverlay>> = None;
             let tail_in_ram = controller::CACHE.with(|c| c.borrow().has_tail_probe());
-            if (!self.has_full_mkv_cues || !tail_in_ram)
+            let mut evicted_cue_off: Option<u64> = None;
+            if (!self.has_full_mkv_cues || !tail_in_ram || extra_slice.is_some())
                 && let Some(layout) = self.mkv_layout
             {
                 let mut matched_cue = if target_seek_secs <= 1.0
@@ -4153,11 +4229,30 @@ impl WebSession {
                     None
                 };
                 if let Some(cue) = matched_cue
-                    && !controller::CACHE.with(|c| c.borrow().has_cached_offset(cue.cluster_off))
+                    && !offset_available(cue.cluster_off)
                 {
+                    if extra_slice.is_none()
+                        && cue.cluster_off >= layout.segment_data_off
+                        && cue.cluster_off < stream_len
+                    {
+                        evicted_cue_off = Some(cue.cluster_off);
+                    }
                     matched_cue = None;
                 }
-                if matched_cue.is_none()
+                if evicted_cue_off.is_none()
+                    && matched_cue.is_none()
+                    && let Some((base, _)) = extra_slice.as_ref()
+                    && *base >= layout.segment_data_off
+                {
+                    matched_cue = Some(SeekCue {
+                        time_secs: target_seek_secs,
+                        cluster_off: *base,
+                        rel_pos: 0,
+                    });
+                }
+                if evicted_cue_off.is_none()
+                    && matched_cue.is_none()
+                    && (!self.has_full_mkv_cues || !tail_in_ram)
                     && let Some(cluster_off) = controller::CACHE
                         .with(|c| c.borrow().find_earliest_cached_mkv_cluster(layout.segment_data_off))
                 {
@@ -4167,7 +4262,9 @@ impl WebSession {
                         rel_pos: 0,
                     });
                 }
-                if let Some(cue) = matched_cue
+                if evicted_cue_off.is_none()
+                    && (!self.has_full_mkv_cues || !tail_in_ram)
+                    && let Some(cue) = matched_cue
                     && cue.cluster_off >= layout.segment_data_off
                 {
                     let track_num = if layout.video_track_num > 0 {
@@ -4182,7 +4279,7 @@ impl WebSession {
                         &[cue],
                     );
                     let spec = if let Some(cues_off) = layout.cues_seek_off
-                        && cues_off.saturating_add(cues_elem.len() as u64) <= src.len
+                        && cues_off.saturating_add(cues_elem.len() as u64) <= stream_len
                     {
                         Some((cues_off, cues_elem))
                     } else if let Some(sh2_off) = layout.secondary_seek_head_off {
@@ -4191,7 +4288,7 @@ impl WebSession {
                             sh2_off,
                             &cues_elem,
                         );
-                        (sh2_off.saturating_add(sh2.len() as u64) <= src.len)
+                        (sh2_off.saturating_add(sh2.len() as u64) <= stream_len)
                             .then_some((sh2_off, sh2))
                     } else if let Some((void_start, void_len)) = layout.void_slot {
                         build_synthetic_void_overlay(void_len, &cues_elem)
@@ -4206,6 +4303,29 @@ impl WebSession {
                         target_seek_secs = cue.time_secs;
                     }
                 }
+            }
+            if let Some(miss_off) = evicted_cue_off {
+                self.streaming_io.store(prev_streaming, Ordering::Relaxed);
+                controller::CACHE.with(|c| {
+                    let mut cache = c.borrow_mut();
+                    cache.last_read_offset = prev_read_off;
+                    cache.last_seek_offset = prev_seek_off;
+                    cache.last_posted_block = prev_posted;
+                });
+                let len = compute_sub_backfill_range_len(
+                    miss_off,
+                    prev_read_off,
+                    stream_len,
+                    self.controller.media_bps,
+                );
+                return if len > 0 {
+                    SubBackfillResult::NeedRange {
+                        offset: miss_off,
+                        len,
+                    }
+                } else {
+                    SubBackfillResult::Done(0)
+                };
             }
             #[cfg(feature = "full")]
             let codecs = &FULL_REGISTRY.codecs;
@@ -4275,7 +4395,22 @@ impl WebSession {
                 cache.last_seek_offset = prev_seek_off;
                 cache.last_posted_block = prev_posted;
             });
-            added
+            if added == 0 && extra_slice.is_none() {
+                let miss = miss_tracker.load(Ordering::Relaxed);
+                let min_data_off = self.mkv_layout.map_or(0, |l| l.segment_data_off);
+                if miss != u64::MAX && miss >= min_data_off && miss < stream_len {
+                    let len = compute_sub_backfill_range_len(
+                        miss,
+                        prev_read_off,
+                        stream_len,
+                        self.controller.media_bps,
+                    );
+                    if len > 0 {
+                        return SubBackfillResult::NeedRange { offset: miss, len };
+                    }
+                }
+            }
+            SubBackfillResult::Done(added)
         }
     }
 
@@ -5696,6 +5831,29 @@ mod tests {
             build_fmp4_segment_into(1, &[pkt], &[], 3750, &mut min_dts, seed).unwrap();
         assert_eq!(seg.capacity(), seg.len(), "reserve_exact must avoid 2x capacity overshoot");
         assert!(seg.capacity() < 5_000_000, "capacity must stay tight around 4.5 MiB, got {}", seg.capacity());
+    }
+
+    #[test]
+    fn compute_sub_backfill_range_len_bounds_evicted_cluster_span() {
+        // 4K stream: demuxer 10 MiB ahead of evicted cluster -> fetch exact 10 MiB gap.
+        assert_eq!(
+            compute_sub_backfill_range_len(100_000_000, 110_485_760, 50_000_000_000, 8_000_000.0),
+            10_485_760
+        );
+        // Very wide gap (e.g. 40 MiB burst) clamps to 16 MiB cap so OOB fetch stays fast and lean.
+        assert_eq!(
+            compute_sub_backfill_range_len(100_000_000, 140_000_000, 50_000_000_000, 10_000_000.0),
+            16 * 1024 * 1024
+        );
+        // Tiny gap clamps up to 2 MiB floor (or remaining stream length near EOF).
+        assert_eq!(
+            compute_sub_backfill_range_len(100_000_000, 100_500_000, 50_000_000_000, 2_000_000.0),
+            2 * 1024 * 1024
+        );
+        assert_eq!(
+            compute_sub_backfill_range_len(49_999_000_000, -1, 50_000_000_000, 8_000_000.0),
+            1_000_000
+        );
     }
 }
 

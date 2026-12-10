@@ -227,6 +227,7 @@ let lastReadOff = 0
 let mkvMeta = null
 let binaryCueCache = { gen: -1, cues: [], ranges: [] }
 let cueSearchCtl = null
+let subBackfillCtl = null
 
 function abortPrewarm () {
   if (!prewarmCache) return
@@ -549,8 +550,8 @@ function startDeferredTailFetch (highPriority) {
           if (closed || myOpenGen !== openGen) return false
           if (wd.wasTimedOut() || attemptCtl.signal.aborted || !u8 || u8.byteLength < expectedLen) continue
           tailProbeStart = offset
-          tailProbeBytes = u8
-          storeTailInRust(tailProbeStart, tailProbeBytes)
+          if (!configured) tailProbeBytes = u8
+          storeTailInRust(tailProbeStart, u8)
           deferredTailLoaded = true
           setTimeout(() => {
             if (!closed && myOpenGen === openGen && configured) wasm?.pt_prepare_mkv_cues?.()
@@ -863,6 +864,59 @@ function abortCueSearch () {
   if (!cueSearchCtl) return
   try { cueSearchCtl.abort() } catch {}
   cueSearchCtl = null
+}
+
+function abortSubBackfill () {
+  if (!subBackfillCtl) return
+  try { subBackfillCtl.abort() } catch (err) { void err }
+  subBackfillCtl = null
+}
+
+async function runAsyncSubBackfill (seq, subStream, curTime, offset, len) {
+  abortSubBackfill()
+  if (!streamUrl || !Number.isFinite(offset) || offset < 0 || !Number.isFinite(len) || len <= 0) {
+    self.postMessage({ type: 'subReady', seq, subStream, backfilled: 0, backfillPending: false, mseAhead: mseBufferedAheadSec })
+    return
+  }
+  const ctl = new AbortController()
+  subBackfillCtl = ctl
+  const endByte = Math.floor(offset) + Math.floor(len) - 1
+  try {
+    const res = await fetch(streamUrl, {
+      headers: { Range: 'bytes=' + Math.floor(offset) + '-' + endByte },
+      signal: ctl.signal
+    })
+    if (!res || (!res.ok && res.status !== 206)) {
+      if (!closed && seq === activeSeq && subBackfillCtl === ctl) {
+        self.postMessage({ type: 'subReady', seq, subStream, backfilled: 0, backfillPending: false, mseAhead: mseBufferedAheadSec })
+      }
+      return
+    }
+    const ab = await res.arrayBuffer()
+    if (closed || seq !== activeSeq || subBackfillCtl !== ctl || !wasm?.pt_backfill_sub_range || !wasm?.pt_alloc || !wasm?.pt_free) return
+    const bytes = new Uint8Array(ab)
+    let added = 0
+    if (bytes.byteLength > 0) {
+      const ptr = wasm.pt_alloc(bytes.byteLength)
+      if (ptr) {
+        try {
+          new Uint8Array(wasm.memory.buffer, ptr, bytes.byteLength).set(bytes)
+          added = wasm.pt_backfill_sub_range(subStream, curTime, Math.floor(offset), ptr, bytes.byteLength) | 0
+        } finally {
+          wasm.pt_free(ptr, bytes.byteLength)
+        }
+      }
+    }
+    if (added > 0) drainBackfilledSubtitles(added)
+    self.postMessage({ type: 'subReady', seq, subStream, backfilled: Math.max(0, added), backfillPending: false, mseAhead: mseBufferedAheadSec })
+  } catch (err) {
+    if (err?.name === 'AbortError') return
+    if (!closed && seq === activeSeq && subBackfillCtl === ctl) {
+      self.postMessage({ type: 'subReady', seq, subStream, backfilled: 0, backfillPending: false, mseAhead: mseBufferedAheadSec })
+    }
+  } finally {
+    if (subBackfillCtl === ctl) subBackfillCtl = null
+  }
 }
 
 function ensureBinaryCueCache () {
@@ -4197,6 +4251,7 @@ async function handleCmd (msg) {
     lastPostedNetBps = 0
     lastPostedSrttMs = 0
     abortCueSearch()
+    abortSubBackfill()
     abortSeekPrewarm(true)
     abortHiddenPrefetch()
     abortWorkerPrefetch()
@@ -4313,6 +4368,7 @@ async function handleCmd (msg) {
     useMse = Boolean(msg.useMse)
     useMseAudio = Boolean(useMse && msg.useMseAudio && msg.audioStream >= 0 && wasm?.pt_set_audio_mse)
     abortCueSearch()
+    abortSubBackfill()
     abortHiddenPrefetch()
     closeWebCodecs()
     const target = Math.max(0, Number(msg.time) || 0)
@@ -4455,6 +4511,7 @@ async function handleCmd (msg) {
     mkvMeta = null
     abortPrewarm()
     abortCueSearch()
+    abortSubBackfill()
     abortSeekPrewarm(true)
     abortDeferredTail()
     abortHiddenPrefetch()
@@ -4720,6 +4777,7 @@ self.onmessage = ev => {
       abortSeekPrewarm(true)
     }
     abortCueSearch()
+    abortSubBackfill()
     abortHiddenPrefetch()
     abortWorkerPrefetch()
   }
@@ -4764,6 +4822,7 @@ self.onmessage = ev => {
   }
   if (msg.cmd === 'setSub' && configured && !closed && wasm?.pt_set_sub_stream) {
     if (msg.seq && msg.seq !== activeSeq) return
+    abortSubBackfill()
     try {
       const subStream = typeof msg.subStream === 'number' ? (msg.subStream | 0) : -1
       const curTime = Number.isFinite(msg.time) ? Math.max(0, Number(msg.time)) : workerMediaTime()
@@ -4778,6 +4837,13 @@ self.onmessage = ev => {
           parts[2] = String(subStream)
           lastConfiguredKey = parts.join(':')
         }
+      }
+      if (rc === ABI?.step?.needBytes && subStream >= 0 && wasm.pt_sub_backfill_offset && wasm.pt_sub_backfill_len) {
+        const off = Number(wasm.pt_sub_backfill_offset()) || 0
+        const len = wasm.pt_sub_backfill_len() >>> 0
+        self.postMessage({ type: 'subReady', seq: activeSeq, subStream, backfilled: 0, backfillPending: true, mseAhead: mseBufferedAheadSec })
+        void runAsyncSubBackfill(activeSeq, subStream, curTime, off, len)
+        return
       }
       if (rc > 0) drainBackfilledSubtitles(rc)
       self.postMessage({ type: 'subReady', seq: activeSeq, subStream, backfilled: Math.max(0, rc), mseAhead: mseBufferedAheadSec })

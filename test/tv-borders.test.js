@@ -334,3 +334,34 @@ test('explicit D-pad focus rings remain intact across Android TV and tvOS intera
     'TvPlayerView skip pill must use TvColor.overVideoEdge'
   )
 })
+
+test('Android TV buttons, chips, and modal subtitles avoid focus font-weight shifts and meet the 15.sp caption floor', () => {
+  const ktTheme = readKt('TvTheme.kt')
+  const focusBtn = extractBlock(ktTheme, 'fun TvFocusButton(', 'fun TvFilterChip(')
+  assert.doesNotMatch(
+    focusBtn,
+    /fontWeight\s*=\s*if\s*\([^)]*\bfocused\b/,
+    'TvFocusButton must keep fontWeight constant across focused and unfocused states'
+  )
+
+  const filterChip = extractBlock(ktTheme, 'fun TvFilterChip(', 'fun TvFocusableCard(')
+  assert.doesNotMatch(
+    filterChip,
+    /fontWeight\s*=\s*if\s*\([^)]*\bfocused\b/,
+    'TvFilterChip must keep fontWeight constant across focused and unfocused states'
+  )
+  const chipSize = filterChip.match(/fontSize\s*=\s*(\d+(?:\.\d+)?)\.sp/)
+  assert.ok(
+    chipSize && Number(chipSize[1]) >= 15,
+    'TvFilterChip label must meet the 15.sp TV caption floor'
+  )
+
+  const modal = extractBlock(ktTheme, 'fun TvModalOverlay(', 'fun TvBanner(')
+  const subtitleSize = modal.match(
+    /Text\(\s*subtitle[\s\S]{0,120}?fontSize\s*=\s*(\d+(?:\.\d+)?)\.sp/
+  )
+  assert.ok(
+    subtitleSize && Number(subtitleSize[1]) >= 15,
+    'TvModalOverlay subtitle must meet the 15.sp TV caption floor'
+  )
+})

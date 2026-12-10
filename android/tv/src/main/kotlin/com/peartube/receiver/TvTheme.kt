@@ -400,7 +400,7 @@ fun TvFocusButton(
                 else -> accent
             },
             fontSize = 15.sp,
-            fontWeight = if (focused || primary) FontWeight.Bold else FontWeight.SemiBold,
+            fontWeight = if (primary) FontWeight.Bold else FontWeight.SemiBold,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
@@ -461,8 +461,8 @@ fun TvFilterChip(
                 selected -> TvWhite
                 else -> TvDim
             },
-            fontSize = 13.sp,
-            fontWeight = if (focused || selected) FontWeight.Bold else FontWeight.Medium,
+            fontSize = 15.sp,
+            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
@@ -806,7 +806,7 @@ fun TvModalOverlay(
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                         Text(title, color = TvInk, fontSize = 22.sp, fontWeight = FontWeight.Bold)
                         if (!subtitle.isNullOrBlank()) {
-                            Text(subtitle, color = TvDim, fontSize = 13.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            Text(subtitle, color = TvDim, fontSize = 15.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
                         }
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {

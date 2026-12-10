@@ -7,7 +7,8 @@ export function createNodeMethods({
   withDownload,
   getPeerApi,
   ensureCast,
-  castOnLan
+  castOnLan,
+  getStorageContext
 }) {
   return {
     // `downloadUrl` saves a film through the loopback API, which names it by sniffing its container
@@ -154,6 +155,7 @@ export function createNodeMethods({
       update()
       return res
     },
+    storageBreakdown: async () => (await current()).storageBreakdown(getStorageContext?.() || {}),
     setCacheMax: async ({ maxBytes = 0 } = {}) => {
       const cacheMaxBytes = (await current()).setCacheMaxBytes(maxBytes)
       getPeerApi()

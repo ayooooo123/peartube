@@ -4,6 +4,7 @@ import { makeApply, makeIsTrusted } from '../apply.js'
 import { HEX64, cleanText, decodeOp } from '../protocol.js'
 import { createLandingTracker } from './channel-landings.js'
 import { createChannelWriters } from './channel-writers.js'
+import { logger } from '#logger'
 
 // Reads take a tracker's view as far as Autobee has applied it, waiting at most a second for more. A fresh
 // joiner of a large tracker takes minutes to catch up (V8 on a Mac: about two; a phone's QuickJS: far longer),
@@ -400,13 +401,31 @@ export async function createChannel(ctx) {
     const cleanKey = hasPrefix ? key.slice(primaryKey.length + 9) : key
     const prev = await ctx.catalog.findEntry(cleanKey).catch(() => null)
     await append({ type: 'remove', key: cleanKey })
-    await ctx.blobs.gcUnreferencedSlotBlob(prev).catch(() => {})
+    await ctx.blobs.gcUnreferencedSlotBlob(prev).catch((err) => {
+      logger.warn('channel remove blob gc failed:', err?.message || err)
+    })
     // A copy kept for this entry (src/acquire.js copying another channel's core) is cache again once it is gone.
-    if (prev?.blobs) ctx.blobs.keepCopy(prev.blobs, false)
+    if (prev?.blobs) {
+      await Promise.resolve(ctx.blobs.keepCopy(prev.blobs, false)).catch((err) => {
+        logger.warn('channel remove unpin failed:', err?.message || err)
+      })
+    }
     ctx.update()
   }
 
   async function append(op) {
+    if (op?.type === 'announce' && op.blobs && ctx.blobs?.withBlobGate) {
+      return ctx.blobs.withBlobGate(op.blobs, () => {
+        if (ctx.blobs.isRetiredOwned?.(op.blobs)) {
+          throw new Error('Blob core was retired before announcement')
+        }
+        return appendUnlocked(op)
+      })
+    }
+    return appendUnlocked(op)
+  }
+
+  async function appendUnlocked(op) {
     usePrimaryChannel = true
     if (op.type === 'announce' || op.type === 'source') channelHasEntries = true
     ctx.net.joinOverlayTopic(`channel:${primaryKey}`, channel.key, channel.discoveryKey)

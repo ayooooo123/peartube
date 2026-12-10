@@ -5656,6 +5656,9 @@ class AppModel(private val app: Application) {
     val soundFontSelected = MutableStateFlow(SoundFont.file(dataDir).isFile)
     val soundFontBusy = MutableStateFlow(false)
     val soundFontError = MutableStateFlow<String?>(null)
+    val storageBreakdown = MutableStateFlow<StorageBreakdown?>(null)
+    val storageBreakdownBusy = MutableStateFlow(false)
+    val storageBreakdownError = MutableStateFlow<String?>(null)
 
     private val starts = Channel<Settings>(Channel.UNLIMITED)
     private val refreshes = Channel<Unit>(Channel.CONFLATED)
@@ -6739,6 +6742,7 @@ class AppModel(private val app: Application) {
                 notice.value = "Clearing cache & compacting storage…"
                 val (cleared, reclaimed) = worker.clearCache(key)
                 refresh()
+                if (storageBreakdown.value != null) inspectStorageBreakdown()
                 notice.value = when {
                     reclaimed > 0L -> "Freed ${formatBytes(reclaimed)} on device"
                     cleared > 0L -> "Cleared ${formatBytes(cleared)} from cache"
@@ -6746,6 +6750,36 @@ class AppModel(private val app: Application) {
                 }
             } catch (e: Exception) {
                 error.value = e.message
+            }
+        }
+    }
+
+    val supportsStorageBreakdown: Boolean get() = worker.supportsStorageBreakdown
+
+    fun inspectStorageBreakdown() {
+        if (!supportsStorageBreakdown) {
+            storageBreakdownError.value = "Storage inspection is only available on the JS engine"
+            return
+        }
+        if (storageBreakdownBusy.value) return
+        storageBreakdownBusy.value = true
+        storageBreakdownError.value = null
+        scope.launch(Dispatchers.IO) {
+            try {
+                val raw = worker.storageBreakdown()
+                val dataDir = app.applicationInfo?.dataDir?.let(::File)
+                val androidDirs = SafeDirScanner.scanAppStorageDirs(
+                    dataDir = dataDir,
+                    noBackupDir = app.noBackupFilesDir,
+                    filesDir = app.filesDir,
+                    cacheDir = app.cacheDir,
+                )
+                val parsed = StorageBreakdown.from(raw, androidDirs)
+                storageBreakdown.value = parsed
+            } catch (e: Exception) {
+                storageBreakdownError.value = e.message ?: "Failed to inspect storage"
+            } finally {
+                storageBreakdownBusy.value = false
             }
         }
     }

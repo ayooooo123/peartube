@@ -131,6 +131,9 @@ fun SettingsScreen(model: AppModel) {
     val bankSelected by model.soundFontSelected.collectAsState()
     val bankBusy by model.soundFontBusy.collectAsState()
     val bankError by model.soundFontError.collectAsState()
+    val storageBreakdown by model.storageBreakdown.collectAsState()
+    val storageBreakdownBusy by model.storageBreakdownBusy.collectAsState()
+    val storageBreakdownError by model.storageBreakdownError.collectAsState()
     val identity by model.identity.collectAsState()
     val revokingWriterKey by model.revokingWriterKey.collectAsState()
     val linkedDeviceError by model.linkedDeviceError.collectAsState()
@@ -937,6 +940,119 @@ fun SettingsScreen(model: AppModel) {
                                         subtle = true,
                                         modifier = Modifier.testTag(ContractIds.settingsCacheMaxGb),
                                     )
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        if (model.supportsStorageBreakdown) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .cardSurface(PillShape)
+                                                    .tactilePress(enabled = !storageBreakdownBusy) {
+                                                        model.inspectStorageBreakdown()
+                                                    }
+                                                    .padding(horizontal = 13.dp, vertical = 7.dp),
+                                            ) {
+                                                Text(
+                                                    text = if (storageBreakdownBusy) "Inspecting…" else "Inspect Storage",
+                                                    color = Ink,
+                                                    fontSize = 12.sp,
+                                                    fontWeight = FontWeight.Medium,
+                                                )
+                                            }
+                                        }
+                                        Box(
+                                            modifier = Modifier
+                                                .cardSurface(PillShape)
+                                                .tactilePress(enabled = !storageBreakdownBusy) {
+                                                    model.clearCache(null)
+                                                }
+                                                .padding(horizontal = 13.dp, vertical = 7.dp),
+                                        ) {
+                                            Text(
+                                                text = "Clear Cache",
+                                                color = Warn,
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.Medium,
+                                            )
+                                        }
+                                        storageBreakdown?.let { report ->
+                                            Box(
+                                                modifier = Modifier
+                                                    .cardSurface(PillShape)
+                                                    .tactilePress {
+                                                        val cm = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+                                                        cm?.setPrimaryClip(android.content.ClipData.newPlainText("PearTube Storage Breakdown", report.rawJson))
+                                                        model.notice.value = "Copied storage breakdown JSON"
+                                                    }
+                                                    .padding(horizontal = 13.dp, vertical = 7.dp),
+                                            ) {
+                                                Text(
+                                                    text = "Copy JSON",
+                                                    color = Dim,
+                                                    fontSize = 12.sp,
+                                                    fontWeight = FontWeight.Medium,
+                                                )
+                                            }
+                                        }
+                                    }
+                                    storageBreakdownError?.let {
+                                        Text(it, color = Danger, fontSize = 12.sp)
+                                    }
+                                    storageBreakdown?.let { report ->
+                                        Column(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .cardSurface(CardShape)
+                                                .padding(12.dp),
+                                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                                        ) {
+                                            Text(
+                                                text = "CORESTORE DISK (${report.activeStorageFolder.ifBlank { "active" }})",
+                                                color = Dim,
+                                                fontSize = 10.5.sp,
+                                                fontFamily = FontFamily.Monospace,
+                                            )
+                                            Text(
+                                                text = "DB ${formatBytes(report.corestoreDiskBytes)} · .blob ${formatBytes(report.blobFileBytes)} (${report.blobFileCount}) · .sst ${formatBytes(report.sstBytes)} · WAL ${formatBytes(report.walBytes)}",
+                                                color = Ink,
+                                                fontSize = 11.5.sp,
+                                                fontFamily = FontFamily.Monospace,
+                                            )
+                                            if (report.rocksdbLiveBytes != null && report.rocksdbDeadEstimateBytes != null) {
+                                                Text(
+                                                    text = "RocksDB live ${formatBytes(report.rocksdbLiveBytes)} · dead est ${formatBytes(report.rocksdbDeadEstimateBytes)}",
+                                                    color = Dim,
+                                                    fontSize = 11.5.sp,
+                                                    fontFamily = FontFamily.Monospace,
+                                                )
+                                            }
+                                            Text(
+                                                text = "CORES (${report.totalCores}): owned ${formatBytes(report.owned.localBytes)} (${report.owned.nonEmptyCount}) · catalog ${formatBytes(report.cachedCatalog.localBytes)} (${report.cachedCatalog.nonEmptyCount}) · kept ${formatBytes(report.kept.localBytes)}",
+                                                color = Ink,
+                                                fontSize = 11.5.sp,
+                                                fontFamily = FontFamily.Monospace,
+                                            )
+                                            val unavailSuffix = if (report.unavailableCount > 0) " · ${report.unavailableCount} unreadable" else ""
+                                            Text(
+                                                text = "LRU unindexed ${formatBytes(report.cachedLruUnindexed.localBytes)} (${report.cachedLruUnindexed.nonEmptyCount}) · system ${formatBytes(report.channelOrSystem.localBytes)} (${report.channelOrSystem.count}) · unclassified ${formatBytes(report.unclassified.localBytes)} (${report.unclassified.nonEmptyCount})$unavailSuffix",
+                                                color = if (report.unclassified.localBytes > 0L || report.cachedLruUnindexed.localBytes > 0L || report.unavailableCount > 0) Warn else Dim,
+                                                fontSize = 11.5.sp,
+                                                fontFamily = FontFamily.Monospace,
+                                            )
+                                            if (report.androidDirs.isNotEmpty()) {
+                                                Text(
+                                                    text = "APP DIRS: " + report.androidDirs.filter { it.bytes > 0L }.joinToString(" · ") {
+                                                        "${it.name} ${formatBytes(it.bytes)}"
+                                                    },
+                                                    color = Dim,
+                                                    fontSize = 11.sp,
+                                                    fontFamily = FontFamily.Monospace,
+                                                )
+                                            }
+                                        }
+                                    }
                                 }
 
                                 // 03 · SMART SHARING & IMPORTS

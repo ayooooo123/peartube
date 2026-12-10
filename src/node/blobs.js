@@ -79,7 +79,9 @@ export async function createBlobs(ctx) {
   let lruHydrationPass = null
   const hexGates = new Map()
   const clearingHex = new Set()
+  const pendingKeep = new Set()
   const keepSeq = new Map()
+  const retiredOwned = new Set()
   function withHexGate(hex, fn) {
     const prev = hexGates.get(hex) || Promise.resolve()
     let release
@@ -124,13 +126,23 @@ export async function createBlobs(ctx) {
       if (coreVersion < ctx.storage.coreStorage.version) {
         return await withHexGate(h, async () => {
           if (ctx.life.closing || cachedBlobs.has(h) || blobCores.has(h)) return 0
-          const core = ctx.storage.store.get({ key: b4a.from(h, 'hex'), active: false })
+          const core = ctx.storage.store.get({
+            key: b4a.from(h, 'hex'),
+            active: false,
+            createIfMissing: false
+          })
           try {
             await core.ready()
             if (core.writable) return 0
             const blocks = core.length > 0 ? await core.count(0, core.length) : 0
             recordCached(h, core.length, core.byteLength, blocks)
             return blocks > 0 ? 1 : 0
+          } catch (err) {
+            if (err?.code === 'STORAGE_EMPTY') {
+              pruneStaleCacheEntry(h)
+              return 0
+            }
+            throw err
           } finally {
             await core.close().catch((err) => {
               logger.debug(
@@ -222,29 +234,44 @@ export async function createBlobs(ctx) {
   } catch (err) {
     if (err?.code !== 'ENOENT') logger.debug('blobs kept-copies load failed:', err?.message || err)
   }
-  function persistKept() {
-    writeFileSync(keptPath, JSON.stringify([...kept]), { mode: 0o600 })
+  function writeKeptSet(nextSet) {
+    writeFileSync(keptPath, JSON.stringify([...nextSet]), { mode: 0o600 })
+  }
+  function commitKeptChange(hex, on) {
+    const currentlyKept = kept.has(hex)
+    if (on === currentlyKept) return true
+    const next = new Set(kept)
+    if (on) next.add(hex)
+    else next.delete(hex)
+    try {
+      writeKeptSet(next)
+    } catch (err) {
+      logger.warn('blobs kept-copies persist failed:', err?.message || err)
+      return false
+    }
+    if (on) kept.add(hex)
+    else kept.delete(hex)
+    return true
   }
   function keepCopy(hex, on = true) {
-    if (!HEX64.test(hex)) return Promise.resolve()
+    if (!HEX64.test(hex)) return Promise.resolve(false)
     const seq = (keepSeq.get(hex) || 0) + 1
     keepSeq.set(hex, seq)
     if (!on) {
-      if (kept.delete(hex)) persistKept()
-      return Promise.resolve()
+      pendingKeep.delete(hex)
+      return Promise.resolve(commitKeptChange(hex, false))
     }
     if (!clearingHex.has(hex)) {
-      if (!kept.has(hex)) {
-        kept.add(hex)
-        persistKept()
-      }
-      return withHexGate(hex, () => {})
+      const ok = commitKeptChange(hex, true)
+      return withHexGate(hex, () => ok)
     }
+    pendingKeep.add(hex)
     return withHexGate(hex, () => {
-      if (keepSeq.get(hex) !== seq) return
-      if (!kept.has(hex)) {
-        kept.add(hex)
-        persistKept()
+      try {
+        if (keepSeq.get(hex) !== seq) return false
+        return commitKeptChange(hex, true)
+      } finally {
+        if (keepSeq.get(hex) === seq) pendingKeep.delete(hex)
       }
     })
   }
@@ -639,7 +666,9 @@ export async function createBlobs(ctx) {
     if (blobCores.size <= slotSet.size + maxOpenBlobCores) return
     for (const [k, v] of blobCores) {
       if (blobCores.size <= slotSet.size + maxOpenBlobCores) break
-      if (k === keepHex || slotSet.has(k)) continue
+      if (k === keepHex || slotSet.has(k) || hexGates.has(k) || clearingHex.has(k) || !v.opened) {
+        continue
+      }
       let warming = false
       for (const tag of warmRanges.keys()) {
         if (tag.startsWith(`${k}:`)) {
@@ -648,8 +677,7 @@ export async function createBlobs(ctx) {
         }
       }
       if (warming || v.peers?.some((p) => p.inflight > 0)) continue
-      if (v.opened)
-        recordCached(k, v.length, v.byteLength, localBlocks(v), blockCounts.get(v)?.slices)
+      recordCached(k, v.length, v.byteLength, localBlocks(v), blockCounts.get(v)?.slices)
       blobCores.delete(k)
       v.close().catch(() => {})
     }
@@ -662,7 +690,7 @@ export async function createBlobs(ctx) {
     const scope = str(sourceKey, HEX64) ? `channel:${sourceKey.toLowerCase()}` : null
     if (scope) ctx.replication.registerKey(hex, scope)
     let core = blobCores.get(hex)
-    if (core) {
+    if (core && !core.closed && !core.closing) {
       blobCores.delete(hex)
       blobCores.set(hex, core)
       if (scope) ctx.replication.registerCore(core, scope)
@@ -678,7 +706,13 @@ export async function createBlobs(ctx) {
       ctx.replication.registerBlobCore(core, hex)
     }
     if (!core.opened) await core.ready()
+    if (ctx.life.closing || ctx.storage.coreStorage.closed || core.closed || core.closing) {
+      throw new Error('Node is closing')
+    }
     await ensureBlockCounter(core, hex).ready
+    if (ctx.life.closing || ctx.storage.coreStorage.closed || core.closed || core.closing) {
+      throw new Error('Node is closing')
+    }
     recordCached(
       hex,
       core.length,
@@ -708,7 +742,7 @@ export async function createBlobs(ctx) {
       if (ctx.life.closing || isOwnedBlob(entry.blobs)) return
       ctx.net.wantContent(entry.blobs)
       const core = await openBlobCoreUnlocked(entry.blobs)
-      if (wholeHere(core)) return
+      if (ctx.life.closing || core.closed || core.closing || wholeHere(core)) return
       if (core.peers.length === 0) {
         const ch = typeof entry.channel === 'string' ? entry.channel.trim().toLowerCase() : ''
         if (!ch || !ctx.net.refreshOverlayTopic(`channel:${ch}`)) ctx.net.refreshAllOverlayTopics()
@@ -821,8 +855,10 @@ export async function createBlobs(ctx) {
     }
   }
 
-  async function clearDownloadedSpans(core) {
+  async function clearDownloadedSpans(core, shouldStop = null) {
+    if (shouldStop?.()) return false
     if (core.length > 0) await core.clear(0, core.length)
+    return true
   }
 
   let gcQueue = Promise.resolve()
@@ -867,12 +903,25 @@ export async function createBlobs(ctx) {
     return false
   }
 
+  async function hasRemoteChannelWriters() {
+    const writers = await ctx.channel.listWriters?.().catch((err) => {
+      logger.debug('blobs listWriters failed:', err?.message || err)
+      return null
+    })
+    if (!Array.isArray(writers)) return true
+    return writers.some((w) => !w.self)
+  }
+
   async function gcUnreferencedSlotBlob(entry) {
     if (!entry?.blobs || !entry?.blob) return
     let didClear = false
     await withHexGate(entry.blobs, async () => {
+      if (ctx.life.closing) return
       if (ownedBlobs.has(entry.blobs) && !slotSet.has(entry.blobs)) {
         if (await hasLiveBlobReference(entry.blobs, null)) return
+        // Multi-writer channels can receive replicated announcements from remote writers independently;
+        // defer physical purge unless this node is the sole writer serialized by the local gate.
+        if (await hasRemoteChannelWriters()) return
         for (const [tag, ranges] of warmRanges) {
           if (tag.startsWith(`${entry.blobs}:`)) {
             for (const r of ranges) r.destroy()
@@ -880,14 +929,26 @@ export async function createBlobs(ctx) {
             warmFull.delete(tag)
           }
         }
-        ctx.net.leaveContent(entry.blobs)
-        await dropOwned(entry.blobs)
         const openSession = blobCores.get(entry.blobs)
         blobCores.delete(entry.blobs)
         if (openSession) await openSession.close().catch(() => {})
-        const victim = ctx.storage.store.get({ key: b4a.from(entry.blobs, 'hex') })
-        await victim.ready()
-        await victim.purge()
+        if (ctx.life.closing || (await hasLiveBlobReference(entry.blobs, null))) return
+        ctx.net.leaveContent(entry.blobs)
+        retiredOwned.add(entry.blobs)
+        await dropOwned(entry.blobs)
+        const victim = ctx.storage.store.get({
+          key: b4a.from(entry.blobs, 'hex'),
+          active: false,
+          createIfMissing: false
+        })
+        try {
+          await victim.ready()
+          await victim.purge()
+        } catch (err) {
+          if (err?.code !== 'STORAGE_EMPTY') throw err
+        } finally {
+          await victim.close().catch(() => {})
+        }
         const beaconDisc = await ctx.storage.coreStorage
           .getAlias({
             name: `hiverelay-beacon-${entry.blobs.slice(0, 16)}`,
@@ -904,6 +965,7 @@ export async function createBlobs(ctx) {
       const slot = blobSlots.find((s) => s.key === entry.blobs)
       if (!slot || !(entry.blob.blockLength > 0)) return
       if (await hasLiveBlobReference(entry.blobs, entry.blob.blockOffset)) return
+      if (await hasRemoteChannelWriters()) return
       const end = Math.min(slot.core.length, entry.blob.blockOffset + entry.blob.blockLength)
       if (end > entry.blob.blockOffset) {
         await slot.core.clear(entry.blob.blockOffset, end)
@@ -925,38 +987,76 @@ export async function createBlobs(ctx) {
     blob,
     { playheadByte = 0, keepBehindBytes = 64 * 1024 * 1024, maxBytes = Infinity } = {}
   ) {
-    const core = blobCores.get(blobsHex)
     if (
-      !core?.opened ||
+      !blobsHex ||
       !blob ||
       blob.blockLength <= 16 ||
+      ctx.life.closing ||
       isOwnedBlob(blobsHex) ||
       kept.has(blobsHex) ||
-      core.writable
-    )
+      pendingKeep.has(blobsHex)
+    ) {
       return 0
+    }
     const bs = Math.max(65536, Math.round((blob.byteLength || BLOB_BLOCK_SIZE) / blob.blockLength))
     const playhead = blob.blockOffset + Math.floor(Math.max(0, playheadByte) / bs)
     const keepBlocks = Math.max(16, Math.ceil(keepBehindBytes / bs))
     const headGuard = blob.blockOffset + Math.max(8, Math.ceil((4 * 1024 * 1024) / bs))
     const tailGuard =
       blob.blockOffset + blob.blockLength - Math.max(4, Math.ceil((2 * 1024 * 1024) / bs))
-    const clearTo = Math.min(tailGuard, core.length, playhead - keepBlocks)
-    if (clearTo <= headGuard) return 0
     const maxBlocks = Math.max(1, Math.floor((32 * 1024 * 1024) / bs))
     const cleared = await withHexGate(blobsHex, async () => {
-      if (ctx.life.closing || isOwnedBlob(blobsHex) || kept.has(blobsHex)) return 0
+      const core = blobCores.get(blobsHex)
+      if (
+        ctx.life.closing ||
+        !core?.opened ||
+        core.closed ||
+        core.closing ||
+        core.writable ||
+        isOwnedBlob(blobsHex) ||
+        kept.has(blobsHex) ||
+        pendingKeep.has(blobsHex)
+      ) {
+        return 0
+      }
+      const clearTo = Math.min(tailGuard, core.length, playhead - keepBlocks)
+      if (clearTo <= headGuard) return 0
       const hint = Math.min(clearTo, Math.max(headGuard, evictedTo.get(core) || headGuard))
       let start = hint > headGuard && (await core.count(headGuard, hint)) > 0 ? headGuard : hint
       let nCleared = 0
-      for (; start < clearTo && !ctx.life.closing && nCleared * bs < maxBytes; start += maxBlocks) {
-        if (isOwnedBlob(blobsHex) || kept.has(blobsHex)) break
-        const end = Math.min(clearTo, start + maxBlocks)
-        const n = await core.count(start, end)
-        if (n === 0) continue
-        if (isOwnedBlob(blobsHex) || kept.has(blobsHex)) break
-        await core.clear(start, end)
-        nCleared += n
+      clearingHex.add(blobsHex)
+      try {
+        for (
+          ;
+          start < clearTo && !ctx.life.closing && nCleared * bs < maxBytes;
+          start += maxBlocks
+        ) {
+          if (
+            core.closed ||
+            core.closing ||
+            isOwnedBlob(blobsHex) ||
+            kept.has(blobsHex) ||
+            pendingKeep.has(blobsHex)
+          ) {
+            break
+          }
+          const end = Math.min(clearTo, start + maxBlocks)
+          const n = await core.count(start, end)
+          if (n === 0) continue
+          if (
+            core.closed ||
+            core.closing ||
+            isOwnedBlob(blobsHex) ||
+            kept.has(blobsHex) ||
+            pendingKeep.has(blobsHex)
+          ) {
+            break
+          }
+          await core.clear(start, end)
+          nCleared += n
+        }
+      } finally {
+        clearingHex.delete(blobsHex)
       }
       evictedTo.set(core, Math.min(start, clearTo))
       if (nCleared === 0) return 0
@@ -991,7 +1091,14 @@ export async function createBlobs(ctx) {
     hex,
     { checkActive = false, keepBlobsHex = null, maxTouchSeq = 0 } = {}
   ) {
-    if (!hex || ctx.life.closing || isOwnedBlob(hex) || kept.has(hex) || hex === keepBlobsHex) {
+    if (
+      !hex ||
+      ctx.life.closing ||
+      isOwnedBlob(hex) ||
+      kept.has(hex) ||
+      pendingKeep.has(hex) ||
+      hex === keepBlobsHex
+    ) {
       return 0
     }
     return withHexGate(hex, async () => {
@@ -1000,6 +1107,7 @@ export async function createBlobs(ctx) {
         ctx.storage.coreStorage.closed ||
         isOwnedBlob(hex) ||
         kept.has(hex) ||
+        pendingKeep.has(hex) ||
         hex === keepBlobsHex
       ) {
         return 0
@@ -1015,6 +1123,7 @@ export async function createBlobs(ctx) {
         ctx.life.closing ||
         isOwnedBlob(hex) ||
         kept.has(hex) ||
+        pendingKeep.has(hex) ||
         (maxTouchSeq && (lastTouchedSeq.get(hex) || 0) > maxTouchSeq) ||
         (checkActive && isBlobActive(hex))
       ) {
@@ -1023,12 +1132,12 @@ export async function createBlobs(ctx) {
       const isSlot = slotSet.has(hex)
       if (!isSlot) {
         const info = await lookupCoreInfo(hex)
+        if (info === undefined) return 0
         if (info === null) {
           pruneStaleCacheEntry(hex)
           return 0
         }
         if (
-          info &&
           Number(info.core?.version ?? 0) >= ctx.storage.coreStorage.version &&
           (!info.head || Number(info.head.length || 0) === 0)
         ) {
@@ -1038,11 +1147,15 @@ export async function createBlobs(ctx) {
       }
       const core = isSlot
         ? blobCores.get(hex)
-        : ctx.storage.store.get({ key: b4a.from(hex, 'hex'), active: false })
+        : ctx.storage.store.get({
+            key: b4a.from(hex, 'hex'),
+            active: false,
+            createIfMissing: false
+          })
       let clearedBytes = 0
       try {
         if (!core.opened) await core.ready()
-        if (core.writable || isOwnedBlob(hex) || kept.has(hex)) return 0
+        if (core.writable || isOwnedBlob(hex) || kept.has(hex) || pendingKeep.has(hex)) return 0
         if (core.length === 0) {
           pruneStaleCacheEntry(hex)
           return 0
@@ -1050,7 +1163,7 @@ export async function createBlobs(ctx) {
         const blocks = isSlot
           ? (await ensureBlockCounter(core, hex).ready, localBlocks(core))
           : await core.count(0, core.length)
-        if (ctx.life.closing || isOwnedBlob(hex) || kept.has(hex)) return 0
+        if (ctx.life.closing || isOwnedBlob(hex) || kept.has(hex) || pendingKeep.has(hex)) return 0
         if (blocks > 0) {
           clearedBytes = Math.min(
             core.byteLength,
@@ -1058,15 +1171,25 @@ export async function createBlobs(ctx) {
           )
           clearingHex.add(hex)
           try {
-            await clearDownloadedSpans(core)
+            const didClear = await clearDownloadedSpans(
+              core,
+              () => ctx.life.closing || isOwnedBlob(hex) || kept.has(hex) || pendingKeep.has(hex)
+            )
+            if (!didClear) return 0
           } finally {
             clearingHex.delete(hex)
           }
           if (isSlot) await syncBlockCounter(core)
         }
         recordCached(hex, core.length, core.byteLength, 0)
-        if (!kept.has(hex) && lastUsedAt.delete(hex)) scheduleLruFlush()
+        if (!kept.has(hex) && !pendingKeep.has(hex) && lastUsedAt.delete(hex)) scheduleLruFlush()
         return clearedBytes
+      } catch (err) {
+        if (err?.code === 'STORAGE_EMPTY') {
+          pruneStaleCacheEntry(hex)
+          return 0
+        }
+        throw err
       } finally {
         if (!isSlot) await core.close().catch(() => {})
       }
@@ -1246,7 +1369,8 @@ export async function createBlobs(ctx) {
           ctx.life.closing ||
           ctx.storage.coreStorage.closed ||
           isOwnedBlob(entry.blobs) ||
-          kept.has(entry.blobs)
+          kept.has(entry.blobs) ||
+          pendingKeep.has(entry.blobs)
         ) {
           return 0
         }
@@ -1255,16 +1379,23 @@ export async function createBlobs(ctx) {
           blobCores.delete(entry.blobs)
           await openCore.close().catch(() => {})
         }
-        if (ctx.life.closing || isOwnedBlob(entry.blobs) || kept.has(entry.blobs)) return 0
+        if (
+          ctx.life.closing ||
+          isOwnedBlob(entry.blobs) ||
+          kept.has(entry.blobs) ||
+          pendingKeep.has(entry.blobs)
+        ) {
+          return 0
+        }
         const isSlot = slotSet.has(entry.blobs)
         if (!isSlot) {
           const info = await lookupCoreInfo(entry.blobs)
+          if (info === undefined) return 0
           if (info === null) {
             pruneStaleCacheEntry(entry.blobs)
             return 0
           }
           if (
-            info &&
             Number(info.core?.version ?? 0) >= ctx.storage.coreStorage.version &&
             (!info.head || Number(info.head.length || 0) === 0)
           ) {
@@ -1274,16 +1405,28 @@ export async function createBlobs(ctx) {
         }
         const core = isSlot
           ? blobCores.get(entry.blobs)
-          : ctx.storage.store.get({ key: b4a.from(entry.blobs, 'hex'), active: false })
+          : ctx.storage.store.get({
+              key: b4a.from(entry.blobs, 'hex'),
+              active: false,
+              createIfMissing: false
+            })
         try {
           if (!core.opened) await core.ready()
-          if (core.writable || isOwnedBlob(entry.blobs) || kept.has(entry.blobs)) return 0
+          if (
+            core.writable ||
+            isOwnedBlob(entry.blobs) ||
+            kept.has(entry.blobs) ||
+            pendingKeep.has(entry.blobs)
+          ) {
+            return 0
+          }
           const bytes = await entryCachedBytes(core, entry)
           if (
             bytes > 0 &&
             !ctx.life.closing &&
             !isOwnedBlob(entry.blobs) &&
             !kept.has(entry.blobs) &&
+            !pendingKeep.has(entry.blobs) &&
             entry.blob.blockLength > 0 &&
             core.length > entry.blob.blockOffset
           ) {
@@ -1302,6 +1445,12 @@ export async function createBlobs(ctx) {
             return bytes
           }
           return 0
+        } catch (err) {
+          if (err?.code === 'STORAGE_EMPTY') {
+            pruneStaleCacheEntry(entry.blobs)
+            return 0
+          }
+          throw err
         } finally {
           if (!isSlot) await core.close().catch(() => {})
         }
@@ -2184,6 +2333,9 @@ export async function createBlobs(ctx) {
       while (hexGates.size > 0) {
         await Promise.allSettled([...hexGates.values()])
       }
+      for (const ranges of warmRanges.values()) for (const r of ranges) r.destroy()
+      warmRanges.clear()
+      warmFull.clear()
       await gcQueue.catch(() => {})
     })()
     return closingPromise
@@ -2223,6 +2375,8 @@ export async function createBlobs(ctx) {
     entryHealth,
     setAlternates,
     keepCopy,
+    withBlobGate: withHexGate,
+    isRetiredOwned: (hex) => retiredOwned.has(hex),
     isKept: (hex) => kept.has(hex),
     gcStorage,
     gcUnreferencedSlotBlob,

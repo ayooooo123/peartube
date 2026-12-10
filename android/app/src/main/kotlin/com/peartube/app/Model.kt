@@ -362,8 +362,10 @@ data class StorageBreakdown(
 
         fun from(json: JSONObject, androidDirs: List<StorageDirUsage> = emptyList()): StorageBreakdown {
             val db = json.optJSONObject("db")
+            val rocksdb = json.optJSONObject("rocksdb")
             val summary = json.optJSONObject("summary")
             val cores = json.optJSONObject("cores")
+            val dbAvailable = db?.optBoolean("available", true) ?: false
             val liveBytes = if (summary != null && !summary.isNull("rocksdbLiveBytes")) {
                 summary.optLong("rocksdbLiveBytes", 0L)
             } else {
@@ -380,13 +382,28 @@ data class StorageBreakdown(
                 androidArr.put(JSONObject().put("name", d.name).put("bytes", d.bytes).put("files", d.files))
             }
             combined.put("androidDirs", androidArr)
+            val corestoreDiskBytes = if (dbAvailable) {
+                db?.optLong("totalBytes", 0L) ?: 0L
+            } else {
+                summary?.optLong("corestoreDiskBytes", rocksdb?.optLong("diskBytes", 0L) ?: 0L) ?: 0L
+            }
+            val blobFileBytes = if (dbAvailable) {
+                db?.optLong("blobFileBytes", 0L) ?: 0L
+            } else {
+                summary?.optLong("blobFileBytes", rocksdb?.optLong("blobBytes", 0L) ?: 0L) ?: 0L
+            }
+            val sstBytes = if (dbAvailable) {
+                db?.optLong("sstBytes", 0L) ?: 0L
+            } else {
+                rocksdb?.optLong("sstBytes", 0L) ?: 0L
+            }
             return StorageBreakdown(
                 activeStorageFolder = json.optString("activeStorageFolder"),
-                corestoreDiskBytes = db?.optLong("totalBytes", 0L) ?: 0L,
-                blobFileBytes = db?.optLong("blobFileBytes", 0L) ?: 0L,
-                blobFileCount = db?.optInt("blobFileCount", 0) ?: 0,
-                sstBytes = db?.optLong("sstBytes", 0L) ?: 0L,
-                walBytes = db?.optLong("walBytes", 0L) ?: 0L,
+                corestoreDiskBytes = corestoreDiskBytes,
+                blobFileBytes = blobFileBytes,
+                blobFileCount = if (dbAvailable) db?.optInt("blobFileCount", 0) ?: 0 else 0,
+                sstBytes = sstBytes,
+                walBytes = if (dbAvailable) db?.optLong("walBytes", 0L) ?: 0L else 0L,
                 rocksdbLiveBytes = liveBytes,
                 rocksdbDeadEstimateBytes = deadBytes,
                 totalCores = cores?.optInt("total", 0) ?: 0,

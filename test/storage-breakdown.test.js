@@ -4,9 +4,11 @@ import { randomBytes } from 'node:crypto'
 import {
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   renameSync,
   rmSync,
+  statSync,
   symlinkSync,
   writeFileSync
 } from 'node:fs'
@@ -19,11 +21,17 @@ import Hypercore from 'hypercore'
 import hypercoreCrypto from 'hypercore-crypto'
 import { createRequire } from 'node:module'
 import { createNode } from '../src/index.js'
-import { createDirScanner } from '../src/node/safe-dir-scan.js'
 
 const MiB = 1024 * 1024
 const VIDEO_BYTES = 1536 * 1024
 
+async function loadSafeDirScan() {
+  try {
+    return await import('../src/node/safe-dir-scan.js')
+  } catch (err) {
+    assert.fail(`safe-dir-scan module missing: ${err?.message || err}`)
+  }
+}
 test(
   'hydrateCachedLru accounts non-catalog LRU cores on boot and storageBreakdown inspects read-only',
   { timeout: 90_000 },
@@ -70,9 +78,17 @@ test(
       `owned bytes accounted (${pubReport.cores.owned.localBytes})`
     )
     assert.ok(
-      pubReport.db.totalBytes > 0 && (pubReport.db.blobFileBytes > 0 || pubReport.db.walBytes > 0),
-      'db file scan reports RocksDB bytes'
+      pubReport.summary.corestoreDiskBytes > 0 ||
+        (pubReport.rocksdb && pubReport.rocksdb.memtableMemoryBytes > 0),
+      'summary reports RocksDB disk or memtable bytes'
     )
+    if (pubReport.db.available) {
+      assert.ok(
+        pubReport.db.totalBytes > 0 &&
+          (pubReport.db.blobFileBytes > 0 || pubReport.db.walBytes > 0),
+        'db file scan reports RocksDB bytes when kernel-fd scan is available'
+      )
+    }
     assert.ok(
       pubReport.rocksdb &&
         (pubReport.rocksdb.liveDataBytes > 0 || pubReport.rocksdb.memtableMemoryBytes > 0),
@@ -120,20 +136,34 @@ test(
       beforeCached >= VIDEO_BYTES,
       `LRU core hydrated into status().cachedBytes (${beforeCached})`
     )
+    writeFileSync(join(viewerDir, 'my-personal-note.txt'), 'private')
     const report = await viewer.storageBreakdown({ trackersDir, castDir })
 
-    assert.equal(report.activeStorageFolder, 'node')
+    assert.equal(report.activeStorageFolder, 'custom', 'non-allowlisted folder redacted to custom')
+    const serialized = JSON.stringify(report)
     assert.equal(
-      /[0-9a-f]{32,}/i.test(JSON.stringify(report)),
+      /[0-9a-f]{32,}/i.test(serialized),
       false,
       'storageBreakdown redacts all 32+ hex keys from copied diagnostics'
     )
-    assert.ok(
-      report.trackersDirs.some((d) => d.name === hexTrackerKey.slice(0, 12)),
-      '64-hex tracker folder name redacted to 12-char prefix'
+    assert.equal(
+      serialized.includes('legacy-stale'),
+      false,
+      'arbitrary tracker directory name never leaks into report'
+    )
+    assert.equal(
+      serialized.includes('my-personal-note'),
+      false,
+      'arbitrary storage file name never leaks into report'
     )
     const coresBeforeClear = report.cores.total
-    assert.ok(report.db.blobFileBytes > 0, 'flushed viewer db reports .blob file bytes')
+    assert.ok(
+      report.summary.blobFileBytes > 0,
+      'flushed viewer reports .blob file bytes via db scan or rocksdb summary'
+    )
+    if (report.db.available) {
+      assert.ok(report.db.blobFileBytes > 0, 'flushed viewer db scan reports .blob file bytes')
+    }
     assert.ok(
       report.rocksdb && report.rocksdb.liveDataBytes > 0,
       'reopened viewer reports RocksDB liveDataBytes'
@@ -153,13 +183,30 @@ test(
     )
     assert.ok(report.cores.channelOrSystem.count >= 1, 'viewer system/channel cores classified')
 
-    const staleEntry = report.trackersDirs.find((d) => d.name === 'legacy-stale')
-    assert.ok(
-      staleEntry && staleEntry.bytes === 128 * 1024 && staleEntry.active === false,
-      'stale tracker folder reported'
-    )
-    assert.ok(report.castDir && report.castDir.bytes >= 2, 'castDir measured')
-
+    if (report.trackersDirsAvailable) {
+      assert.ok(
+        report.trackersDirs.some((d) => d.name === hexTrackerKey.slice(0, 12)),
+        '64-hex tracker folder name redacted to 12-char prefix'
+      )
+      const staleEntry = report.trackersDirs.find((d) => d.name === 'tracker#1')
+      assert.ok(
+        staleEntry && staleEntry.bytes === 128 * 1024 && staleEntry.active === false,
+        'non-allowlisted tracker folder reported under opaque label tracker#1'
+      )
+    }
+    if (report.storageSubdirsAvailable) {
+      assert.ok(
+        report.storageSubdirs.some((d) => d.name === 'corestore'),
+        'allowlisted corestore folder stays verbatim'
+      )
+      assert.ok(
+        report.storageSubdirs.some((d) => d.name === 'entry#1'),
+        'non-allowlisted storage file reported under opaque label entry#1'
+      )
+    }
+    if (report.castDir?.available) {
+      assert.ok(report.castDir.bytes >= 2, 'castDir measured')
+    }
     // Read-only invariant: calling storageBreakdown does not mutate cachedBytes or delete the core.
     assert.equal(viewer.status().cachedBytes, beforeCached)
     const report2 = await viewer.storageBreakdown({ trackersDir, castDir })
@@ -758,67 +805,202 @@ test(
     symlinkSync(outsideDir, join(realCastDir, 'escape-dir'))
     symlinkSync(join(outsideDir, 'secret.bin'), join(realCastDir, 'escape-file.bin'))
 
+    const { createDirScanner, isDirScanSupported } = await loadSafeDirScan()
     assert.equal(typeof viewer.storageBreakdown, 'function', 'node exposes storageBreakdown()')
     const report = await viewer.storageBreakdown({ trackersDir: trackersLink, castDir: castLink })
+    const serializedEdge = JSON.stringify(report)
+    assert.equal(
+      serializedEdge.includes('sparse-multipage'),
+      false,
+      'custom non-hex core alias never leaks verbatim into report'
+    )
+    assert.equal(
+      serializedEdge.includes('legacy-v1-unmigrated'),
+      false,
+      'legacy custom core alias never leaks verbatim into report'
+    )
 
     // Symlinked scan roots, symlinked ancestors, and symlinked children must not escape.
     assert.deepEqual(report.trackersDirs, [], 'symlinked trackersDir root skipped')
-    assert.deepEqual(report.castDir, { bytes: 0, files: 0 }, 'symlinked castDir root skipped')
+    assert.equal(report.castDir?.bytes, 0, 'symlinked castDir root reports 0 bytes')
+    assert.equal(report.castDir?.files, 0, 'symlinked castDir root reports 0 files')
     const childSymlinkReport = await viewer.storageBreakdown({ castDir: realCastDir })
-    assert.deepEqual(
-      childSymlinkReport.castDir,
-      { bytes: 4096, files: 1 },
-      'symlinked child file and directory inside real castDir are skipped'
-    )
+    if (isDirScanSupported()) {
+      assert.deepEqual(
+        childSymlinkReport.castDir,
+        { available: true, bytes: 4096, files: 1 },
+        'symlinked child file and directory inside real castDir are skipped'
+      )
+    } else {
+      assert.deepEqual(
+        childSymlinkReport.castDir,
+        { available: false, bytes: 0, files: 0 },
+        'platforms without kernel /proc/self/fd fail closed with available=false'
+      )
+    }
     const ancestorReport = await viewer.storageBreakdown({
       trackersDir: join(ancestorLink, 'nested-trackers'),
       castDir: join(ancestorLink, 'nested-cast')
     })
     assert.deepEqual(ancestorReport.trackersDirs, [], 'symlinked trackersDir ancestor skipped')
+    assert.equal(ancestorReport.castDir?.bytes, 0, 'symlinked castDir ancestor skipped')
+
+    // Missing O_NOFOLLOW / O_DIRECTORY flags must fail closed with available=false (never OR with 0).
+    const noFlagsScanner = createDirScanner({ constants: { O_RDONLY: 0 } })
+    assert.equal(
+      noFlagsScanner.isSupported(),
+      false,
+      'missing O_NOFOLLOW/O_DIRECTORY disables scan'
+    )
     assert.deepEqual(
-      ancestorReport.castDir,
-      { bytes: 0, files: 0 },
-      'symlinked castDir ancestor skipped'
+      noFlagsScanner.safeDirStats(realCastDir),
+      { available: false, bytes: 0, files: 0 },
+      'safeDirStats fails closed when strict open flags are unavailable'
+    )
+    assert.equal(
+      noFlagsScanner.scanDbDir(viewerDir).available,
+      false,
+      'scanDbDir fails closed when strict open flags are unavailable'
     )
 
-    // Deterministic mid-scan directory replacement guard: swapping a scanned directory to a
-    // symlink pointing outside during readdirSync must fail closed to { bytes: 0, files: 0 }.
-    const swapTarget = join(temp, 'swap-target')
-    const swapMoved = join(temp, 'swap-moved')
-    mkdirSync(swapTarget, { recursive: true })
-    writeFileSync(join(swapTarget, 'local.bin'), randomBytes(2048))
-    let swappedOnce = false
-    const fsMod = req('node:fs')
-    const swapScanner = createDirScanner({
-      platform: 'darwin',
-      readdirSync: (p, opts) => {
-        const entries = fsMod.readdirSync(p, opts)
-        if (!swappedOnce && p === swapTarget) {
-          swappedOnce = true
-          renameSync(swapTarget, swapMoved)
-          symlinkSync(outsideDir, swapTarget)
+    // Kernel-fd /proc/self/fd traversal test: real OS on Linux, plus deterministic transient
+    // symlink swap and allowlisted /data/user/0 -> /data/data hop via mock kernel fd table.
+    if (isDirScanSupported()) {
+      const swapTarget = join(temp, 'swap-target')
+      const swapMoved = join(temp, 'swap-moved')
+      mkdirSync(join(swapTarget, 'sub'), { recursive: true })
+      writeFileSync(join(swapTarget, 'sub', 'local.bin'), randomBytes(2048))
+      let swappedOnce = false
+      const fsMod = req('node:fs')
+      const swapScanner = createDirScanner({
+        readdirSync: (p, opts) => {
+          const entries = fsMod.readdirSync(p, opts)
+          if (!swappedOnce && entries.some((e) => e.name === 'sub')) {
+            swappedOnce = true
+            renameSync(join(swapTarget, 'sub'), swapMoved)
+            symlinkSync(outsideDir, join(swapTarget, 'sub'))
+          }
+          return entries
         }
-        return entries
-      }
-    })
-    assert.deepEqual(
-      swapScanner.safeDirStats(swapTarget),
-      { bytes: 0, files: 0 },
-      'mid-scan directory swap to external symlink fails closed'
-    )
-    assert.equal(swappedOnce, true, 'mid-scan swap hook executed')
+      })
+      assert.deepEqual(
+        swapScanner.safeDirStats(swapTarget),
+        { available: true, bytes: 0, files: 0 },
+        'real Linux kernel O_NOFOLLOW rejects transient mid-scan symlink swap'
+      )
+      assert.equal(swappedOnce, true, 'real Linux mid-scan swap hook executed')
+    }
 
-    const sparseTop = report.cores.unclassified.top.find(
-      (c) => c.alias === 'video:sparse-multipage'
-    )
+    // Simulated /proc/self/fd kernel fd table proves allowlisted /data/user/0 -> /data/data hop
+    // works and any transient child symlink swap triggers ELOOP and contributes 0 bytes.
+    {
+      const tree = {
+        '/': { type: 'dir', ino: 1, children: ['data', 'outside'] },
+        '/outside': { type: 'dir', ino: 2, children: ['secret.bin'] },
+        '/outside/secret.bin': { type: 'file', ino: 3, size: 9999 },
+        '/data': { type: 'dir', ino: 4, children: ['data', 'user'] },
+        '/data/user': { type: 'dir', ino: 5, children: ['0'] },
+        '/data/user/0': { type: 'symlink', ino: 6, target: '/data/data' },
+        '/data/data': { type: 'dir', ino: 7, children: ['app'] },
+        '/data/data/app': { type: 'dir', ino: 8, children: ['ok.bin', 'swapdir'] },
+        '/data/data/app/ok.bin': { type: 'file', ino: 9, size: 777 },
+        '/data/data/app/swapdir': { type: 'dir', ino: 10, children: ['inner.bin'] },
+        '/data/data/app/swapdir/inner.bin': { type: 'file', ino: 11, size: 123 }
+      }
+      let nextFd = 100
+      const openFds = new Map()
+      let swappedChild = false
+      const resolveProcPath = (p) => {
+        if (p === '/') return '/'
+        const m = /^\/proc\/self\/fd\/(\d+)(?:\/(.*))?$/.exec(p)
+        assert.ok(m, `unexpected unbound pathname access: ${p}`)
+        const base = openFds.get(Number(m[1]))
+        assert.ok(base, `invalid fd in ${p}`)
+        const rest = m[2]
+        if (!rest || rest === '.') return base
+        return base === '/' ? `/${rest}` : `${base}/${rest}`
+      }
+      const mkStat = (node) => ({
+        dev: 1,
+        ino: node.ino,
+        size: node.size || 0,
+        isDirectory: () => node.type === 'dir',
+        isFile: () => node.type === 'file',
+        isSymbolicLink: () => node.type === 'symlink'
+      })
+      const simScanner = createDirScanner({
+        platform: 'linux',
+        constants: { O_RDONLY: 0, O_NOFOLLOW: 0x20000, O_DIRECTORY: 0x10000 },
+        openSync: (p, flags) => {
+          assert.ok((flags & 0x20000) !== 0 && (flags & 0x10000) !== 0, 'strict flags passed')
+          const target = resolveProcPath(p)
+          const node = tree[target]
+          if (!node) throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' })
+          if (node.type === 'symlink') throw Object.assign(new Error('ELOOP'), { code: 'ELOOP' })
+          if (node.type !== 'dir') throw Object.assign(new Error('ENOTDIR'), { code: 'ENOTDIR' })
+          const fd = nextFd++
+          openFds.set(fd, target)
+          return fd
+        },
+        closeSync: (fd) => {
+          openFds.delete(fd)
+        },
+        fstatSync: (fd) => mkStat(tree[openFds.get(fd)]),
+        lstatSync: (p) => {
+          const target = resolveProcPath(p)
+          const node = tree[target]
+          if (!node) throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' })
+          return mkStat(node)
+        },
+        readlinkSync: (p) => {
+          const target = resolveProcPath(p)
+          const node = tree[target]
+          if (!node || node.type !== 'symlink') {
+            throw Object.assign(new Error('EINVAL'), { code: 'EINVAL' })
+          }
+          return node.target
+        },
+        readdirSync: (p) => {
+          const target = resolveProcPath(p)
+          const node = tree[target]
+          const names = [...node.children]
+          const out = names.map((name) => {
+            const child = tree[target === '/' ? `/${name}` : `${target}/${name}`]
+            return {
+              name,
+              isDirectory: () => child.type === 'dir',
+              isFile: () => child.type === 'file',
+              isSymbolicLink: () => child.type === 'symlink'
+            }
+          })
+          // Simulate transient swap right after readdir returns swapdir as a directory.
+          if (!swappedChild && target === '/data/data/app') {
+            swappedChild = true
+            tree['/data/data/app/swapdir'] = { type: 'symlink', ino: 99, target: '/outside' }
+          }
+          return out
+        }
+      })
+      assert.deepEqual(
+        simScanner.safeDirStats('/data/user/0/app'),
+        { available: true, bytes: 777, files: 1 },
+        'AOSP /data/user/0 hop succeeds while transient symlink swap contributes 0 bytes'
+      )
+      assert.equal(swappedChild, true)
+      assert.equal(openFds.size, 0, 'all opened directory fds were closed cleanly')
+    }
+
+    const sparseTop = report.cores.unclassified.top.find((c) => c.length === totalBlocks)
     assert.ok(sparseTop, 'sparse multi-page core reported in unclassified.top')
+    assert.ok(
+      /^alias#\d+$/.test(sparseTop.alias || ''),
+      `custom sparse alias redacted to opaque label (${sparseTop.alias})`
+    )
     assert.equal(sparseTop.length, totalBlocks)
     assert.equal(sparseTop.signedBytes, expectedSigned)
     assert.equal(sparseTop.localBytes, expectedBytes)
     assert.equal(report.cores.unavailableCount, 1, 'version-1 unmigrated core reported unavailable')
-    const v1Top = report.cores.unclassified.top.find(
-      (c) => c.alias === 'video:legacy-v1-unmigrated'
-    )
+    const v1Top = report.cores.unclassified.top.find((c) => c.unavailable === true)
     assert.ok(v1Top && v1Top.unavailable === true, 'version-1 core marked unavailable in top list')
 
     // Verify stored version of v1Core remained 1 (inspection did NOT migrate it to v2).
@@ -935,5 +1117,346 @@ test(
     } finally {
       await verifyV1Store.close()
     }
+  }
+)
+
+test(
+  'owned core GC serializes with re-announce, defers physical purge on multi-writer channels, evictBehind honors keepCopy, keepCopy rolls back on write error, and full clear unlinks dead .blob files without relocating live .blob files',
+  { timeout: 90_000 },
+  async (t) => {
+    const temp = mkdtempSync(join(tmpdir(), 'peartube-storage-hardening-'))
+    const pubDir = join(temp, 'pub')
+    const pub2Dir = join(temp, 'pub2')
+    const viewerDir = join(temp, 'viewer')
+    const testnet = await createTestnet(3)
+    let pub = null
+    let pub2 = null
+    let viewer = null
+    t.after(async () => {
+      await viewer?.close().catch(() => {})
+      await pub2?.close().catch(() => {})
+      await pub?.close().catch(() => {})
+      await testnet.destroy().catch(() => {})
+      rmSync(temp, { recursive: true, force: true })
+    })
+
+    // 1. Single-writer concurrent remove + re-announce: retiredOwned blocks dangling re-announce.
+    pub = await createNode({ storage: pubDir, bootstrap: testnet.bootstrap })
+    const owned1 = await pub.publish(
+      { id: 'imdb:tt9910001', title: 'Owned Single Writer' },
+      Readable.from([randomBytes(512 * 1024)])
+    )
+    const [entry1] = await pub.search('imdb:tt9910001')
+    assert.ok(entry1, 'published owned1 entry')
+    await pub.remove(entry1.key)
+    await assert.rejects(
+      () =>
+        pub.publishChannel({
+          type: 'announce',
+          id: 'imdb:tt9910001',
+          title: 'Stale Re-Announce',
+          size: owned1.size,
+          sha256: owned1.sha256,
+          blobs: owned1.blobs,
+          blob: owned1.blob
+        }),
+      /retired before announcement/i,
+      'retired owned blob core cannot be re-announced after purge'
+    )
+
+    // 2. Multi-writer channel: removing an owned per-video entry defers physical core purge so
+    // concurrent remote writers cannot end up with dangling references.
+    pub2 = await createNode({ storage: pub2Dir, bootstrap: testnet.bootstrap })
+    await pub.grantWriter(pub2.status().writer, { role: 'writer', alias: 'co-writer' })
+    const ownedMulti = await pub.publish(
+      { id: 'imdb:tt9910002', title: 'Owned Multi Writer' },
+      Readable.from([randomBytes(512 * 1024)])
+    )
+    const [entryMulti] = await pub.search('imdb:tt9910002')
+    assert.ok(entryMulti, 'published multi-writer entry')
+    await pub.remove(entryMulti.key)
+    const multiSession = pub.openStoreSession()
+    try {
+      const multiCore = multiSession.get({
+        key: Buffer.from(ownedMulti.blobs, 'hex'),
+        active: false,
+        createIfMissing: false
+      })
+      await multiCore.ready()
+      assert.ok(
+        (await multiCore.count(0, multiCore.length)) > 0,
+        'multi-writer channel remove deferred physical purge of owned core'
+      )
+      await multiCore.close()
+    } finally {
+      await multiSession.close()
+    }
+
+    // 3. evictBehind vs keepCopy(hex, true) + keepCopy disk persistence failure rollback +
+    // keepCopy(true)->keepCopy(false) during active clear + dead .blob file unlink & live .blob inode preservation.
+    const liveOwned = await pub.put(
+      { id: 'imdb:tt9910003', title: 'Live Kept Blob' },
+      Readable.from([randomBytes(2 * MiB)])
+    )
+    const victimCached = await pub.put(
+      { id: 'imdb:tt9910004', title: 'Dead Cached Blob' },
+      Readable.from([randomBytes(3 * MiB)])
+    )
+
+    // Create a 140-block core on pub so evictBehind spans multiple 64-block chunks quickly.
+    const ps = pub.openStoreSession()
+    const ebSource = ps.get({ name: 'video:evict-behind-multichunk' })
+    await ebSource.ready()
+    const smallBlock = randomBytes(4096)
+    await ebSource.append(Array.from({ length: 140 }, () => smallBlock))
+    const ebHex = ebSource.key.toString('hex')
+
+    viewer = await createNode({ storage: viewerDir, bootstrap: testnet.bootstrap })
+    const vs = viewer.openStoreSession()
+    const s1 = ps.replicate(true)
+    const s2 = vs.replicate(false)
+    s1.pipe(s2).pipe(s1)
+    for (const hex of [liveOwned.blobs, victimCached.blobs, ebHex]) {
+      const c = await viewer.blobCore(hex)
+      await c.update({ wait: true })
+      await c.download({ start: 0, end: c.length }).done()
+    }
+    s1.destroy()
+    s2.destroy()
+    await ebSource.close()
+    await ps.close()
+    await vs.close()
+
+    const readKeptList = () => {
+      try {
+        return JSON.parse(readFileSync(join(viewerDir, 'kept-copies.json'), 'utf8'))
+      } catch {
+        return []
+      }
+    }
+
+    // Pin liveOwned so its .blob file stays live while victimCached is cleared.
+    await viewer.keepCopy(liveOwned.blobs, true)
+
+    // keepCopy persistence error MUST never throw sync, resolve false, log, and leave in-memory kept state unchanged.
+    const keptFile = join(viewerDir, 'kept-copies.json')
+    rmSync(keptFile, { force: true })
+    mkdirSync(keptFile) // make target path a directory so writeFileSync fails with EISDIR
+    try {
+      let syncThrew = false
+      let p = null
+      try {
+        p = viewer.keepCopy(ebHex, true)
+      } catch {
+        syncThrew = true
+      }
+      assert.equal(syncThrew, false, 'keepCopy returns a Promise instead of throwing sync')
+      assert.equal(await p, false, 'failed keepCopy persistence resolves false')
+      const reportAfterFail = await viewer.storageBreakdown()
+      assert.equal(
+        reportAfterFail.cores.kept.count,
+        1,
+        'failed keepCopy persistence kept in-memory kept state unchanged (only liveOwned stays kept)'
+      )
+    } finally {
+      rmSync(keptFile, { recursive: true, force: true })
+      await viewer.keepCopy(liveOwned.blobs, true)
+    }
+
+    // evictBehind vs concurrent keepCopy(hex, true): evictBehind must abort before chunk 2,
+    // and keepCopy must only resolve/persist once chunk 1 finishes.
+    const origClear = Hypercore.prototype.clear
+    let releaseChunk = null
+    let chunkEntered = null
+    const chunkStarted = new Promise((resolve) => {
+      chunkEntered = resolve
+    })
+    let evictClearCalls = 0
+    Hypercore.prototype.clear = function hookEvictBehind(...args) {
+      if (this.key?.toString('hex') === ebHex) {
+        evictClearCalls++
+        if (evictClearCalls === 1) {
+          chunkEntered()
+          return new Promise((resolve, reject) => {
+            releaseChunk = () => origClear.apply(this, args).then(resolve, reject)
+          })
+        }
+      }
+      return origClear.apply(this, args)
+    }
+    let evictP = null
+    let pinP = null
+    try {
+      const ebCore = await viewer.blobCore(ebHex)
+      evictP = viewer.evictBehind(
+        ebHex,
+        { blockOffset: 0, blockLength: 140, byteLength: 140 * 512 * 1024 },
+        { playheadByte: 140 * 512 * 1024, keepBehindBytes: 0 }
+      )
+      await chunkStarted
+      let pinDone = false
+      pinP = viewer.keepCopy(ebHex, true).then(() => {
+        pinDone = true
+      })
+      await new Promise((r) => setTimeout(r, 30))
+      assert.equal(pinDone, false, 'keepCopy waits for active evictBehind clear')
+      assert.equal(readKeptList().includes(ebHex), false, 'not persisted as kept while clearing')
+      releaseChunk()
+      releaseChunk = null
+      await Promise.all([evictP, pinP])
+      assert.equal(pinDone, true, 'keepCopy resolved after evictBehind finished')
+      assert.equal(evictClearCalls, 1, 'evictBehind aborted before chunk 2 after pendingKeep')
+      assert.equal(readKeptList().includes(ebHex), true, 'ebHex persisted as kept after chunk 1')
+      assert.equal(
+        await ebCore.count(72, 124),
+        52,
+        'chunk 2 blocks remained intact after evictBehind aborted on pendingKeep'
+      )
+    } finally {
+      releaseChunk?.()
+      Hypercore.prototype.clear = origClear
+      await Promise.allSettled([evictP, pinP].filter(Boolean))
+    }
+
+    // Unpin ebHex, then test keepCopy(true) followed immediately by keepCopy(false) during active clear:
+    // the cancelled pin must stay unkept after the clear completes.
+    await viewer.keepCopy(ebHex, false)
+    {
+      let releaseCancelClear = null
+      let cancelEntered = null
+      const cancelStarted = new Promise((resolve) => {
+        cancelEntered = resolve
+      })
+      Hypercore.prototype.clear = function hookCancelPin(...args) {
+        if (!releaseCancelClear && this.key?.toString('hex') === ebHex) {
+          cancelEntered()
+          return new Promise((resolve, reject) => {
+            releaseCancelClear = () => origClear.apply(this, args).then(resolve, reject)
+          })
+        }
+        return origClear.apply(this, args)
+      }
+      let cP = null
+      let p1 = null
+      let p2 = null
+      try {
+        cP = viewer.clearCache()
+        await cancelStarted
+        p1 = viewer.keepCopy(ebHex, true)
+        p2 = viewer.keepCopy(ebHex, false)
+        releaseCancelClear()
+        releaseCancelClear = null
+        await Promise.all([cP, p1, p2])
+        assert.equal(
+          readKeptList().includes(ebHex),
+          false,
+          'unpinning while keepCopy(true) was queued leaves ebHex unkept'
+        )
+      } finally {
+        releaseCancelClear?.()
+        Hypercore.prototype.clear = origClear
+        await Promise.allSettled([cP, p1, p2].filter(Boolean))
+      }
+    }
+    const dbDir = join(viewerDir, 'corestore', 'db')
+    const blobSnapshot = () => {
+      const entries = readdirSync(dbDir).filter((f) => f.endsWith('.blob'))
+      let bytes = 0
+      const inodes = new Map()
+      for (const f of entries) {
+        const st = statSync(join(dbDir, f))
+        bytes += st.size
+        inodes.set(f, st.ino)
+      }
+      return { count: entries.length, bytes, inodes }
+    }
+
+    // Flush liveOwned into its own .blob file first, then seed victimCached in a separate flush
+    // so liveOwned and victimCached reside in distinct .blob files (matching multi-session use).
+    const liveFlush = viewer.openStoreSession()
+    await liveFlush.storage.db.flush()
+    await liveFlush.close()
+    await viewer.close()
+    viewer = null
+    const liveBlobs = blobSnapshot()
+    assert.ok(liveBlobs.count > 0, 'liveOwned materialized its own .blob file(s)')
+
+    viewer = await createNode({ storage: viewerDir, bootstrap: testnet.bootstrap })
+    const ps2 = pub.openStoreSession()
+    const vs2 = viewer.openStoreSession()
+    const r1 = ps2.replicate(true)
+    const r2 = vs2.replicate(false)
+    r1.pipe(r2).pipe(r1)
+    const vcCore = await viewer.blobCore(victimCached.blobs)
+    await vcCore.update({ wait: true })
+    await vcCore.download({ start: 0, end: vcCore.length }).done()
+    r1.destroy()
+    r2.destroy()
+    await vs2.storage.db.flush()
+    await ps2.close()
+    await vs2.close()
+    await viewer.close()
+    viewer = null
+
+    const beforeBlobs = blobSnapshot()
+    const victimBlobNames = [...beforeBlobs.inodes.keys()].filter((n) => !liveBlobs.inodes.has(n))
+    assert.ok(
+      victimBlobNames.length > 0 && beforeBlobs.bytes > liveBlobs.bytes,
+      `victimCached created distinct .blob file(s) (${victimBlobNames.length}, ${beforeBlobs.bytes} > ${liveBlobs.bytes})`
+    )
+
+    // Reopen viewer, start a concurrent live core write during full clearCache(), and verify:
+    // (a) every dead victim .blob file is physically unlinked on disk, (b) total .blob bytes drop
+    // by > 2 MiB, (c) liveOwned's .blob file(s) kept their exact filenames & inodes (no relocation),
+    // and (d) the concurrent live write stayed byte-for-byte intact.
+    viewer = await createNode({ storage: viewerDir, bootstrap: testnet.bootstrap })
+    const liveWriteSession = viewer.openStoreSession()
+    const liveWriteCore = liveWriteSession.get({ name: 'meta:concurrent-live-write' })
+    await liveWriteCore.ready()
+    const concurrentPayload = randomBytes(32 * 1024)
+    try {
+      const [clearRes] = await Promise.all([
+        viewer.clearCache(),
+        liveWriteCore.append(concurrentPayload)
+      ])
+      assert.ok(
+        clearRes.clearedBytes >= 3 * MiB,
+        `cleared dead cached blobs (${clearRes.clearedBytes})`
+      )
+      assert.deepEqual(
+        await liveWriteCore.get(0),
+        concurrentPayload,
+        'concurrent live write succeeded intact alongside full clearCache compaction'
+      )
+    } finally {
+      await liveWriteCore.close()
+      await liveWriteSession.close()
+    }
+    const afterBlobs = blobSnapshot()
+    for (const deadName of victimBlobNames) {
+      assert.equal(
+        afterBlobs.inodes.has(deadName),
+        false,
+        `dead .blob file ${deadName} physically unlinked on disk`
+      )
+    }
+    assert.ok(
+      afterBlobs.bytes < beforeBlobs.bytes - 2 * MiB,
+      `dead .blob bytes reclaimed on disk (${afterBlobs.bytes} < ${beforeBlobs.bytes})`
+    )
+    for (const [name, ino] of liveBlobs.inodes) {
+      assert.equal(
+        afterBlobs.inodes.get(name),
+        ino,
+        `live .blob file ${name} kept its exact filename and inode without relocation`
+      )
+    }
+    const keptCheck = await viewer.blobCore(liveOwned.blobs)
+    await keptCheck.ready()
+    assert.equal(
+      await keptCheck.count(0, keptCheck.length),
+      keptCheck.length,
+      'kept core blocks stayed 100% intact after dead .blob unlink'
+    )
   }
 )

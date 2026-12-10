@@ -4,6 +4,80 @@ import { basename } from 'node:path'
 import { logger } from '#logger'
 import { listDirectSubdirs, safeDirStats, scanDbDir } from './safe-dir-scan.js'
 
+const HEX_ONLY_RE = /^[0-9a-f]{12,}$/i
+
+const ALLOWED_ACTIVE_FOLDERS = new Set([
+  'default',
+  'primary',
+  'store',
+  'storage',
+  'linked',
+  'channels-v2',
+  'cast',
+  'receiver',
+  'peartube',
+  'peartube-cast'
+])
+
+const ALLOWED_STORAGE_ENTRIES = new Set([
+  'corestore',
+  'account-store',
+  'meta-art-cache',
+  'meta-card-cache',
+  'discover.json',
+  'cache-lru.json',
+  'kept-copies.json',
+  'identity.json',
+  'settings.json',
+  'jobs.json',
+  'sources.json',
+  'liked.json',
+  'history.json',
+  'cast',
+  'tmp',
+  'db'
+])
+
+const ALLOWED_TRACKER_FOLDERS = new Set([
+  'default',
+  'primary',
+  'linked',
+  'channels-v2',
+  'cast',
+  'receiver',
+  'peartube',
+  'peartube-cast'
+])
+
+const ALLOWED_SCOPE_KINDS = new Set([
+  'channel',
+  'watch',
+  'meta',
+  'search',
+  'magnet-index',
+  'account',
+  'relay',
+  'source',
+  'cast'
+])
+
+const ALLOWED_EXACT_ALIASES = new Set([
+  'blobs',
+  'bee',
+  'local',
+  'probe',
+  'magnet-index',
+  'hivemind',
+  'hiverelay-beacon-blobs',
+  'hiverelay-beacon',
+  'channel',
+  'meta',
+  'search'
+])
+
+const ALLOWED_BLOB_SLOT_RE = /^blobs-\d+$/
+const ALLOWED_PREFIXED_ALIAS_RE = /^(video|meta|channel):([0-9a-f]{12,})$/i
+
 function addCoreDisc(set, core) {
   if (!core) return
   if (core.discoveryKey) set.add(b4a.toString(core.discoveryKey, 'hex'))
@@ -65,19 +139,45 @@ function isSystemScopeList(scopes) {
   return scopes.some((s) => s === 'search' || s === 'magnet-index' || s.startsWith('meta:'))
 }
 
-const LONG_HEX_RE = /[0-9a-f]{32,}/gi
+function sanitizeActiveFolder(name) {
+  if (!name || typeof name !== 'string') return 'custom'
+  if (ALLOWED_ACTIVE_FOLDERS.has(name)) return name
+  if (HEX_ONLY_RE.test(name)) return name.slice(0, 12).toLowerCase()
+  return 'custom'
+}
 
-function redactHexTokens(value) {
-  if (typeof value !== 'string') return value
-  return value.replace(LONG_HEX_RE, (m) => m.slice(0, 12))
+function sanitizeStorageEntryName(name, state) {
+  if (typeof name === 'string' && ALLOWED_STORAGE_ENTRIES.has(name)) return name
+  state.storageEntry++
+  return `entry#${state.storageEntry}`
+}
+
+function sanitizeTrackerDirName(name, state) {
+  if (typeof name === 'string') {
+    if (ALLOWED_TRACKER_FOLDERS.has(name)) return name
+    if (HEX_ONLY_RE.test(name)) return name.slice(0, 12).toLowerCase()
+  }
+  state.trackerDir++
+  return `tracker#${state.trackerDir}`
+}
+
+function sanitizeCoreAlias(alias, state) {
+  if (!alias || typeof alias !== 'string') return null
+  if (ALLOWED_EXACT_ALIASES.has(alias) || ALLOWED_BLOB_SLOT_RE.test(alias)) return alias
+  const prefixed = ALLOWED_PREFIXED_ALIAS_RE.exec(alias)
+  if (prefixed) return `${prefixed[1].toLowerCase()}:${prefixed[2].slice(0, 12).toLowerCase()}`
+  state.alias++
+  return `alias#${state.alias}`
 }
 
 function sanitizeScopeTypes(scopes) {
   const out = []
   const seen = new Set()
   for (const s of scopes || []) {
-    const kind = String(s || '').split(':')[0]
-    if (!kind || seen.has(kind)) continue
+    const rawKind = String(s || '').split(':')[0]
+    if (!rawKind) continue
+    const kind = ALLOWED_SCOPE_KINDS.has(rawKind) ? rawKind : 'other'
+    if (seen.has(kind)) continue
     seen.add(kind)
     out.push(kind)
   }
@@ -207,7 +307,7 @@ async function probeCoreLocalBytes(ctx, rec) {
   }
 }
 
-async function inspectCoreBuckets(ctx, knownSystemDiscs, activeCatalogBlobs, buckets) {
+async function inspectCoreBuckets(ctx, knownSystemDiscs, activeCatalogBlobs, buckets, labelState) {
   const rawCores = []
   for await (const { discoveryKey, core } of ctx.storage.coreStorage.createCoreStream()) {
     rawCores.push({
@@ -286,7 +386,7 @@ async function inspectCoreBuckets(ctx, knownSystemDiscs, activeCatalogBlobs, buc
     if (!bucket.top) continue
     pushTop(bucket.top, {
       key: (rec.keyHex || rec.discHex).slice(0, 12),
-      alias: redactHexTokens(rec.alias),
+      alias: sanitizeCoreAlias(rec.alias, labelState),
       length: rec.length,
       localBytes,
       signedBytes: rec.signedBytes,
@@ -307,6 +407,7 @@ export async function inspectStorageBreakdown(ctx, { trackersDir = null, castDir
     })
   )
 
+  const labelState = { storageEntry: 0, trackerDir: 0, alias: 0 }
   const knownSystemDiscs = collectKnownSystemDiscs(ctx)
   const activeCatalogBlobs = collectActiveCatalogBlobs(ctx)
   const buckets = {
@@ -321,7 +422,13 @@ export async function inspectStorageBreakdown(ctx, { trackersDir = null, castDir
   let totalCores = 0
   let unavailableCount = 0
   if (!ctx.life.closing && !ctx.storage.coreStorage.closed && ctx.storage.coreStorage.version > 0) {
-    const stats = await inspectCoreBuckets(ctx, knownSystemDiscs, activeCatalogBlobs, buckets)
+    const stats = await inspectCoreBuckets(
+      ctx,
+      knownSystemDiscs,
+      activeCatalogBlobs,
+      buckets,
+      labelState
+    )
     totalCores = stats.totalCores
     unavailableCount = stats.unavailableCount
   }
@@ -331,17 +438,24 @@ export async function inspectStorageBreakdown(ctx, { trackersDir = null, castDir
     buckets.kept.localBytes +
     buckets.cachedCatalog.localBytes +
     buckets.cachedLruUnindexed.localBytes
+  const corestoreDiskBytes = db.available ? db.totalBytes : rocksdb?.diskBytes || 0
+  const blobFileBytes = db.available ? db.blobFileBytes : rocksdb?.blobBytes || 0
   const rocksdbLiveBytes = rocksdb ? rocksdb.liveDataBytes : null
   const rocksdbDeadEstimateBytes =
-    rocksdbLiveBytes !== null ? Math.max(0, db.totalBytes - rocksdbLiveBytes) : null
+    rocksdbLiveBytes !== null ? Math.max(0, corestoreDiskBytes - rocksdbLiveBytes) : null
+
+  const storageSubdirsScan = listDirectSubdirs(storage)
+  const trackersDirsScan = trackersDir
+    ? listDirectSubdirs(trackersDir, storage)
+    : { available: true, entries: [] }
 
   return {
-    activeStorageFolder: redactHexTokens(basename(storage)),
+    activeStorageFolder: sanitizeActiveFolder(basename(storage)),
     db,
     rocksdb,
     summary: {
-      corestoreDiskBytes: db.totalBytes,
-      blobFileBytes: db.blobFileBytes,
+      corestoreDiskBytes,
+      blobFileBytes,
       rocksdbLiveBytes,
       rocksdbDeadEstimateBytes,
       accountedLogicalBytes,
@@ -357,16 +471,16 @@ export async function inspectStorageBreakdown(ctx, { trackersDir = null, castDir
       unavailableCount,
       ...buckets
     },
-    storageSubdirs: listDirectSubdirs(storage).map((d) => ({
+    storageSubdirsAvailable: storageSubdirsScan.available,
+    storageSubdirs: storageSubdirsScan.entries.map((d) => ({
       ...d,
-      name: redactHexTokens(d.name)
+      name: sanitizeStorageEntryName(d.name, labelState)
     })),
-    trackersDirs: trackersDir
-      ? listDirectSubdirs(trackersDir, storage).map((d) => ({
-          ...d,
-          name: redactHexTokens(d.name)
-        }))
-      : [],
+    trackersDirsAvailable: trackersDirsScan.available,
+    trackersDirs: trackersDirsScan.entries.map((d) => ({
+      ...d,
+      name: sanitizeTrackerDirName(d.name, labelState)
+    })),
     castDir: castDir ? safeDirStats(castDir) : null
   }
 }

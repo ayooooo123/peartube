@@ -1219,6 +1219,8 @@ pub(crate) struct PlayerController {
     pub(crate) has_audio: bool,
     pub(crate) video_mode: VideoOutputMode,
     pub(crate) page_hidden: bool,
+    /// True while Software-mode hidden GOP packets are replaying incrementally after tab/window return.
+    pub(crate) hidden_replay_pending: bool,
     pub(crate) clock_media: f64,
     pub(crate) clock_wall_ms: f64,
     pub(crate) clock_playing: bool,
@@ -1300,6 +1302,7 @@ impl PlayerController {
         self.crop_readbacks = 0;
         self.post_seek_grace_pending = false;
         self.post_seek_grace_until_ms = 0.0;
+        self.hidden_replay_pending = false;
     }
 
     pub(crate) fn reset_for_seek(
@@ -1451,6 +1454,8 @@ impl PlayerController {
         };
         let max_audio = if self.page_hidden {
             6.5
+        } else if self.hidden_replay_pending {
+            2.0
         } else if self.video_mode == VideoOutputMode::Mse
             && self.media_bps >= 5_000_000.0
             && self.net_bps > self.media_bps * 1.35
@@ -2466,5 +2471,29 @@ mod tests {
         // has_cached_range verifies contiguous coverage across head + blocks.
         assert!(cache.has_cached_range(0, 600 * 1024));
         assert!(!cache.has_cached_range(550 * 1024, 550 * 1024 + 256 * 1024));
+    }
+
+    #[test]
+    fn hidden_replay_pending_paces_sw_video_while_audio_cushion_holds() {
+        let mut ctrl = PlayerController::default();
+        ctrl.reset(600.0, 1000.0, true, true, VideoOutputMode::Software);
+        ctrl.hidden_replay_pending = true;
+        ctrl.queued_audio_sec = 5.2;
+        ctrl.queued_video_sec = 1.0;
+        // Below 2.5s video lead -> keep pumping hidden replay frames immediately.
+        assert!(!ctrl.buffered_ahead(1000.0, 0.0, 0));
+        // Once 2.5s of software video is queued and audio still has >=2.0s cushion, pause pumping
+        // so main-thread swFrames does not burst to 130+ decoded frames while draining hidden replay.
+        ctrl.queued_video_sec = 2.6;
+        assert!(ctrl.buffered_ahead(1000.0, 0.0, 0));
+        // If audio cushion drops below 2.0s, immediately resume pumping so demux reaches audio in time.
+        ctrl.queued_audio_sec = 1.9;
+        assert!(!ctrl.buffered_ahead(1000.0, 0.0, 0));
+        // Once hidden replay finishes, standard 6.0s audio target resumes.
+        ctrl.hidden_replay_pending = false;
+        ctrl.queued_audio_sec = 4.5;
+        assert!(!ctrl.buffered_ahead(1000.0, 0.0, 0));
+        ctrl.queued_audio_sec = 6.1;
+        assert!(ctrl.buffered_ahead(1000.0, 0.0, 0));
     }
 }

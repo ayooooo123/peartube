@@ -3776,6 +3776,7 @@ struct WebSession {
     video_hidden: bool,
     replaying_hidden_gop: bool,
     hidden_gops: VecDeque<Vec<Packet>>,
+    hidden_replay_pkts: VecDeque<Packet>,
     hidden_wc_gops: VecDeque<Vec<StashedWcPacket>>,
     hidden_gop_bytes: usize,
     mse_gop: Vec<GopPacket>,
@@ -4029,6 +4030,8 @@ impl WebSession {
         self.replaying_hidden_gop = false;
         self.hidden_gops.clear();
         self.hidden_wc_gops.clear();
+        self.hidden_replay_pkts.clear();
+        self.controller.hidden_replay_pending = false;
         self.hidden_gop_bytes = 0;
         self.mse_gop.clear();
         self.mse_seq = 0;
@@ -4493,6 +4496,20 @@ impl WebSession {
             if self.video_mode == VideoOutputMode::Software {
                 self.hidden_gops.clear();
                 self.hidden_gop_bytes = 0;
+                self.replaying_hidden_gop = false;
+                let pending = std::mem::take(&mut self.hidden_replay_pkts);
+                self.controller.hidden_replay_pending = false;
+                // Preserve complete future GOPs still queued for incremental replay so rapid
+                // hide -> show -> hide transitions never lose already-demuxed keyframes.
+                let mut seen_key = false;
+                for pkt in pending {
+                    if pkt.flags.keyframe {
+                        seen_key = true;
+                    }
+                    if seen_key {
+                        self.stash_hidden_gop_packet(pkt);
+                    }
+                }
             }
             return;
         }
@@ -4549,6 +4566,9 @@ impl WebSession {
         let has_packets = hidden.iter().any(|g| !g.is_empty());
         if !has_packets {
             if self.video_mode == VideoOutputMode::Software {
+                self.hidden_replay_pkts.clear();
+                self.replaying_hidden_gop = false;
+                self.controller.hidden_replay_pending = false;
                 self.drop_until_keyframe = true;
                 self.video_seeded = false;
             }
@@ -4556,15 +4576,42 @@ impl WebSession {
         }
         if self.video_mode == VideoOutputMode::Software {
             if let Some(dec) = self.video_dec.as_mut() {
-                let _ = dec.flush();
+                drop(dec.flush());
             }
             self.drop_until_keyframe = false;
             self.video_seeded = false;
-            self.replaying_hidden_gop = true;
+            self.hidden_replay_pkts.clear();
+            let total_pkts: usize = hidden.iter().map(Vec::len).sum();
+            self.hidden_replay_pkts.reserve(total_pkts);
             for pkt in hidden.into_iter().flatten() {
-                self.handle_video_packet(pkt);
+                self.hidden_replay_pkts.push_back(pkt);
             }
-            self.replaying_hidden_gop = false;
+            self.replaying_hidden_gop = !self.hidden_replay_pkts.is_empty();
+            self.controller.hidden_replay_pending = self.replaying_hidden_gop;
+            // Clamp any stale pre-hide video queue credit against the live clock so pump() starts
+            // decoding the active GOP immediately without waiting for the 250 ms creditTimer tick.
+            if let Some(last_pts) = self.controller.last_video_pts {
+                let remaining = (last_pts - self.client_clock).max(0.0);
+                if self.controller.queued_video_sec > remaining {
+                    self.controller.queued_video_sec = remaining;
+                }
+            }
+        }
+    }
+
+    /// Drops fully expired leading GOPs from `hidden_replay_pkts` if playback has already moved
+    /// past a later queued keyframe while still chewing pre-clock reference frames.
+    fn skip_stale_hidden_replay_gops(&mut self) {
+        let Some(tb) = self.video_meta.as_ref().map(|vm| vm.time_base) else {
+            return;
+        };
+        let drop_n = Self::stale_hidden_replay_prefix(&self.hidden_replay_pkts, tb, self.client_clock);
+        if drop_n > 0 {
+            self.hidden_replay_pkts.drain(..drop_n);
+            if let Some(dec) = self.video_dec.as_mut() {
+                drop(dec.flush());
+            }
+            self.video_seeded = false;
         }
     }
 
@@ -4618,6 +4665,30 @@ impl WebSession {
     fn pkt_secs(&self, pkt: &Packet) -> Option<f64> {
         let tb = self.video_meta.as_ref()?.time_base;
         pkt.pts.or(pkt.dts).filter(|_| tb.is_valid()).map(|t| tb.seconds_of(t).max(0.0))
+    }
+
+    /// Returns how many leading packets in `pkts` belong to already-expired GOPs when the front packet
+    /// is still pre-clock (`< client_clock - 0.085`) and a later keyframe is already `<= client_clock + 0.02`.
+    fn stale_hidden_replay_prefix(pkts: &VecDeque<Packet>, tb: TimeBase, client_clock: f64) -> usize {
+        if !tb.is_valid() || pkts.len() < 2 {
+            return 0;
+        }
+        let pkt_secs = |p: &Packet| p.pts.or(p.dts).map(|t| tb.seconds_of(t).max(0.0));
+        let Some(front_secs) = pkts.front().and_then(pkt_secs) else {
+            return 0;
+        };
+        if front_secs + 0.085 >= client_clock {
+            return 0;
+        }
+        let mut latest_key = 0usize;
+        for (i, pkt) in pkts.iter().enumerate().skip(1) {
+            if pkt.flags.keyframe
+                && pkt_secs(pkt).is_some_and(|s| s <= client_clock + 0.02)
+            {
+                latest_key = i;
+            }
+        }
+        latest_key
     }
 
     fn stash_hidden_gop_packet(&mut self, pkt: Packet) {
@@ -5939,6 +6010,32 @@ mod tests {
 
         // Startup ramp (mse_seq < 4) keeps its small base window untouched.
         assert_eq!(effective_mse_min_emit(2, 4, &heavy_gop), 4);
+    }
+
+    #[test]
+    fn stale_hidden_replay_prefix_skips_only_expired_preclock_gops() {
+        let tb = TimeBase::new(1, 1000);
+        let mk = |ms: i64, key: bool| {
+            let mut p = Packet::new(0, tb, vec![0x00, 0x01]);
+            p.pts = Some(ms);
+            p.flags.keyframe = key;
+            p
+        };
+        let pkts: VecDeque<Packet> = VecDeque::from([
+            mk(600_000, true),
+            mk(600_500, false),
+            mk(601_000, true),
+            mk(601_500, false),
+            mk(602_000, true),
+        ]);
+        // Clock inside GOP 0 (600.4s) -> keep GOP 0.
+        assert_eq!(WebSession::stale_hidden_replay_prefix(&pkts, tb, 600.4), 0);
+        // Clock moved past GOP 1 keyframe (601.1s) while front is still 600.0s -> skip to idx 2.
+        assert_eq!(WebSession::stale_hidden_replay_prefix(&pkts, tb, 601.1), 2);
+        // Clock moved past GOP 2 keyframe (602.05s) -> skip straight to idx 4.
+        assert_eq!(WebSession::stale_hidden_replay_prefix(&pkts, tb, 602.05), 4);
+        // Once front has caught up to visible clock (600.05s), never skip ahead.
+        assert_eq!(WebSession::stale_hidden_replay_prefix(&pkts, tb, 600.05), 0);
     }
 }
 

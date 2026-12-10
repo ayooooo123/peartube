@@ -78,7 +78,7 @@ const TAIL_PROBE_BYTES = 256 * 1024
 const SEEK_PROBE_SPAN = 512 * 1024
 const STREAM_CHUNK_FLUSH = 64 * 1024
 const STARTUP_CHUNK_FLUSH = 16 * 1024
-const WORKER_LOOKAHEAD_BLOCKS = 7
+const WORKER_LOOKAHEAD_BLOCKS = 4
 let prewarmCache = null
 let seekPrewarm = null
 const hiddenPrefetchInFlight = new Map()
@@ -96,6 +96,7 @@ const netEst = {
   aggWindowStartMs: 0,
   aggWindowLastMs: 0,
   aggWindowBytes: 0,
+  aggActiveMs: 0,
   aggBps: 0,
   reset () {
     this.srttMs = 0
@@ -104,6 +105,7 @@ const netEst = {
     this.aggWindowStartMs = 0
     this.aggWindowLastMs = 0
     this.aggWindowBytes = 0
+    this.aggActiveMs = 0
     this.aggBps = 0
   },
   recordTtfb (ms) {
@@ -117,23 +119,34 @@ const netEst = {
       this.srttMs = 0.875 * this.srttMs + 0.125 * sample
     }
   },
+  onBackpressurePause () {
+    this.aggWindowLastMs = 0
+  },
   recordBytes (bytes, nowMs = performance.now()) {
     if (!Number.isFinite(bytes) || bytes <= 0) return
-    if (this.aggWindowStartMs <= 0 || (nowMs - this.aggWindowStartMs) > 2500) {
+    if (this.aggWindowStartMs <= 0 || (this.aggWindowLastMs > 0 && (nowMs - this.aggWindowLastMs) > 2500)) {
       this.aggWindowStartMs = nowMs
       this.aggWindowLastMs = nowMs
       this.aggWindowBytes = bytes
+      this.aggActiveMs = 0
       return
     }
-    this.aggWindowBytes += bytes
+    if (this.aggWindowLastMs <= 0) {
+      // First chunk after an explicit backpressure pause starts a new active timing span.
+      this.aggWindowLastMs = nowMs
+      return
+    }
+    const gap = Math.max(0, nowMs - this.aggWindowLastMs)
     this.aggWindowLastMs = nowMs
-    const dt = nowMs - this.aggWindowStartMs
-    if (dt >= 400) {
-      const sampleBps = (this.aggWindowBytes * 1000) / dt
+    this.aggActiveMs += gap
+    this.aggWindowBytes += bytes
+    if (this.aggActiveMs >= 400) {
+      const sampleBps = (this.aggWindowBytes * 1000) / this.aggActiveMs
       this.aggBps = this.aggBps > 0 ? (this.aggBps * 0.6 + sampleBps * 0.4) : sampleBps
       this.aggWindowStartMs = nowMs
       this.aggWindowLastMs = nowMs
       this.aggWindowBytes = 0
+      this.aggActiveMs = 0
     }
   },
   recordTransfer (bytes, elapsedMs) {
@@ -153,9 +166,8 @@ const netEst = {
     if (this.aggBps > 0) return this.aggBps
     const sock = this.socketBps > 0 ? this.socketBps : ewmaBytesPerSec
     if (sock > 0) return sock
-    if (this.aggWindowBytes > 0 && this.aggWindowStartMs > 0) {
-      const dt = Math.max(1, (this.aggWindowLastMs || performance.now()) - this.aggWindowStartMs)
-      return (this.aggWindowBytes * 1000) / dt
+    if (this.aggWindowBytes > 0 && this.aggActiveMs >= 50) {
+      return (this.aggWindowBytes * 1000) / this.aggActiveMs
     }
     return 0
   },
@@ -207,10 +219,10 @@ let wcSetupHint = null
 let tailProbeBytes = null
 let tailProbeStart = 0
 const DEFER_TAIL_MAX_SPAN = 16 * 1024 * 1024
-const CONTINUOUS_BACKPRESSURE_BYTES = 20 * 1024 * 1024
+const CONTINUOUS_BACKPRESSURE_BYTES = 6 * 1024 * 1024
 const CONTINUOUS_PRECONFIG_CAP_BYTES = 4 * 1024 * 1024
-const PARALLEL_AHEAD_CONCURRENCY = 5
-const PARALLEL_LOOKAHEAD_BLOCKS = 6
+const PARALLEL_AHEAD_CONCURRENCY = 3
+const PARALLEL_LOOKAHEAD_BLOCKS = 4
 const SEEK_STRIPE_BYTES = 640 * 1024
 const SEEK_STRIPE_CONCURRENCY = 4
 const CUE_SEARCH_SLICE = 64 * 1024
@@ -228,6 +240,7 @@ let mkvMeta = null
 let binaryCueCache = { gen: -1, cues: [], ranges: [] }
 let cueSearchCtl = null
 let subBackfillCtl = null
+let activeSubBackfillSlice = null
 
 function abortPrewarm () {
   if (!prewarmCache) return
@@ -893,10 +906,19 @@ async function runAsyncSubBackfill (seq, subStream, curTime, offset, len) {
       return
     }
     const ab = await res.arrayBuffer()
-    if (closed || seq !== activeSeq || subBackfillCtl !== ctl || !wasm?.pt_backfill_sub_range || !wasm?.pt_alloc || !wasm?.pt_free) return
+    if (closed || seq !== activeSeq || subBackfillCtl !== ctl || !wasm?.pt_backfill_sub_range) return
     const bytes = new Uint8Array(ab)
     let added = 0
-    if (bytes.byteLength > 0) {
+    if (bytes.byteLength > 512 * 1024) {
+      // Keep multi-MiB OOB backfill slices in JS memory (GC'd immediately) instead of pt_alloc,
+      // preventing permanent +16-32 MiB WASM linear memory growth on 4K PGS subtitle toggle.
+      activeSubBackfillSlice = { base: Math.floor(offset), bytes }
+      try {
+        added = wasm.pt_backfill_sub_range(subStream, curTime, Math.floor(offset), 0, bytes.byteLength) | 0
+      } finally {
+        activeSubBackfillSlice = null
+      }
+    } else if (bytes.byteLength > 0 && wasm.pt_alloc && wasm.pt_free) {
       const ptr = wasm.pt_alloc(bytes.byteLength)
       if (ptr) {
         try {
@@ -1409,7 +1431,10 @@ function scheduleContinuousReconnect (st, nextCursor, readBytes) {
 async function waitContinuousBackpressure (st) {
   while (isContinuousStreamPaused(st)) {
     st.wd?.stop()
+    const pauseStart = performance.now()
     await new Promise(resolve => { st.resumeWaiter = resolve })
+    st.pausedMs = (st.pausedMs || 0) + Math.max(0, performance.now() - pauseStart)
+    netEst.onBackpressurePause()
     if (closed || st.seq !== activeSeq || st.gen !== fetchGen || st.ctl.signal.aborted) return false
     st.wd?.touch()
   }
@@ -1479,7 +1504,7 @@ async function drainContinuousReader (st, reader, initialPendingRead) {
         break
       }
     }
-    recordThroughput(st.bytesRead, performance.now() - t0)
+    recordThroughput(st.bytesRead, Math.max(1, performance.now() - t0 - (st.pausedMs || 0)))
     const nextCursor = st.cursor
     const readBytes = st.bytesRead
     const onSplitReached = st.onSplitReached
@@ -3289,7 +3314,20 @@ async function instantiateWasmUrl (url) {
       host_stream_len: () => BigInt(streamLen),
       host_read_at: (offBig, dstPtr, len) => {
         try {
-          return readAtSync(Number(offBig), dstPtr >>> 0, len >>> 0)
+          const off = Number(offBig)
+          const reqLen = len >>> 0
+          if (activeSubBackfillSlice && off >= activeSubBackfillSlice.base) {
+            const rel = off - activeSubBackfillSlice.base
+            const rem = activeSubBackfillSlice.bytes.byteLength - rel
+            if (rem > 0) {
+              const n = Math.min(reqLen, rem)
+              new Uint8Array(wasm.memory.buffer, dstPtr >>> 0, n).set(
+                activeSubBackfillSlice.bytes.subarray(rel, rel + n)
+              )
+              return n
+            }
+          }
+          return readAtSync(off, dstPtr >>> 0, reqLen)
         } catch (err) {
           void err
           return -1
@@ -3449,14 +3487,16 @@ function readJson () {
 }
 
 function copyPooledSlice (pool, ptr, len) {
-  let ab = null
+  let bestIdx = -1
+  let bestLen = Infinity
   for (let i = 0; i < pool.length; i++) {
-    if (pool[i].byteLength >= len) {
-      ab = pool.splice(i, 1)[0]
-      break
+    const bl = pool[i].byteLength
+    if (bl >= len && bl < bestLen) {
+      bestIdx = i
+      bestLen = bl
     }
   }
-  if (!ab) ab = new ArrayBuffer(len)
+  const ab = bestIdx >= 0 ? pool.splice(bestIdx, 1)[0] : new ArrayBuffer(len)
   if (len > 0) {
     new Uint8Array(ab, 0, len).set(new Uint8Array(wasm.memory.buffer, ptr, len))
   }
@@ -4804,7 +4844,7 @@ self.onmessage = ev => {
   }
   if (msg.cmd === 'recycleMse') {
     const ab = msg.buf
-    if (ab && ab.byteLength > 0 && ab.byteLength <= 6 * 1024 * 1024) {
+    if (ab && ab.byteLength > 0 && ab.byteLength <= 3 * 1024 * 1024) {
       if (freeMsePool.length < 2) {
         freeMsePool.push(ab)
       } else {

@@ -7,7 +7,7 @@ use std::cell::RefCell;
 pub const STREAM_BLOCK_BYTES: u64 = 2 * 1024 * 1024;
 const HEAD_PROBE_KEEP_BYTES: usize = 768 * 1024;
 const TAIL_PROBE_MAX_BYTES: usize = 16 * 1024 * 1024;
-const MAX_PARTIAL_BYTES: usize = 8 * 1024 * 1024;
+const MAX_PARTIAL_BYTES: usize = 6 * 1024 * 1024;
 const MAX_PREWARM_BYTES: usize = 6 * 1024 * 1024;
 
 thread_local! {
@@ -324,9 +324,16 @@ impl StreamCache {
             && self.partial_start.saturating_add(self.partial_data.len() as u64) == start
             && self.partial_data.len().saturating_add(bytes.len()) <= MAX_PARTIAL_BYTES;
         if contiguous {
-            if self.partial_data.try_reserve(bytes.len()).is_ok() {
-                self.partial_data.extend_from_slice(bytes);
+            let needed = self.partial_data.len().saturating_add(bytes.len());
+            if self.partial_data.capacity() < needed {
+                // Grow in bounded 512 KiB increments instead of Vec::try_reserve 2x doubling
+                // (which peaks at 12 MiB during 4 -> 8 MiB growth and triggers wasm memory.grow).
+                let target_cap = needed.next_multiple_of(512 * 1024).min(MAX_PARTIAL_BYTES);
+                if self.partial_data.try_reserve_exact(target_cap - self.partial_data.len()).is_err() {
+                    return;
+                }
             }
+            self.partial_data.extend_from_slice(bytes);
         } else {
             self.set_partial_bytes(start, bytes);
         }
@@ -730,9 +737,9 @@ impl StreamCache {
             self.last_block_hint = Some((b_idx, pos));
             block_pos = Some(pos);
         }
-        if !in_tail && !self.partial_data.is_empty() {
+        if !in_head && !in_tail && !self.partial_data.is_empty() {
             let partial_end = self.partial_start.saturating_add(self.partial_data.len() as u64);
-            if offset >= partial_end {
+            if offset >= partial_end || offset.saturating_add(STREAM_BLOCK_BYTES) < self.partial_start {
                 self.partial_start = 0;
                 self.partial_data = Vec::new();
             }
@@ -1082,9 +1089,9 @@ impl StreamCache {
 const MAX_TRACKED_KEYFRAMES: usize = 128;
 const POST_SEEK_GRACE_MS: f64 = 600.0;
 
-pub const PREFETCH_IN_FLIGHT: usize = 6;
-pub const PREFETCH_LOOKAHEAD_BLOCKS: usize = 24;
-pub const MAX_CACHE_BLOCKS: usize = 10;
+pub const PREFETCH_IN_FLIGHT: usize = 4;
+pub const PREFETCH_LOOKAHEAD_BLOCKS: usize = 4;
+pub const MAX_CACHE_BLOCKS: usize = 7;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct MseTickAction {
@@ -1146,7 +1153,7 @@ impl PlayerController {
         let rebuf_a = if long { 0.45 } else { 0.20 };
         let _ = write!(
             out,
-            r#"{{"minMsePrimeLeadSec":{min_mse},"minSwPrimeFrames":{min_sw},"minAudioPrimeSec":{min_audio},"rebufferVideoSec":{rebuf_v},"rebufferAudioSec":{rebuf_a},"prefetchInFlight":{PREFETCH_IN_FLIGHT},"prefetchLookahead":{PREFETCH_LOOKAHEAD_BLOCKS},"evictTrailBlocks":4}}"#
+            r#"{{"minMsePrimeLeadSec":{min_mse},"minSwPrimeFrames":{min_sw},"minAudioPrimeSec":{min_audio},"rebufferVideoSec":{rebuf_v},"rebufferAudioSec":{rebuf_a},"prefetchInFlight":{PREFETCH_IN_FLIGHT},"prefetchLookahead":{PREFETCH_LOOKAHEAD_BLOCKS},"evictTrailBlocks":2}}"#
         );
     }
 
@@ -1158,7 +1165,7 @@ impl PlayerController {
         let blk_sz = u64::from(block_bytes.max(1));
         let total_blocks = ((total_bytes + blk_sz - 1) / blk_sz) as u32;
         let end_excl = (base_block.saturating_add(PREFETCH_LOOKAHEAD_BLOCKS as u32 + 1)).min(total_blocks);
-        let evict_before = base_block.saturating_sub(4);
+        let evict_before = base_block.saturating_sub(2);
         (base_block, end_excl, evict_before, PREFETCH_IN_FLIGHT as u32)
     }
 
@@ -1743,9 +1750,9 @@ mod tests {
         assert!(act3.exit_rebuffer);
         assert!((act3.snap_to - 18.0).abs() < 1e-6);
 
-        // Prefetch plan bounds 24-block lookahead, 4-block trail eviction, and 6 in flight.
+        // Prefetch plan bounds 4-block lookahead, 2-block trail eviction, and 4 in flight.
         let (start_b, end_b, evict_b, max_f) = PlayerController::prefetch_plan(10, 200 * 1024 * 1024, 2 * 1024 * 1024);
-        assert_eq!((start_b, end_b, evict_b, max_f), (10, 35, 6, 6));
+        assert_eq!((start_b, end_b, evict_b, max_f), (10, 15, 8, 4));
     }
 
     #[test]
@@ -2143,8 +2150,8 @@ mod tests {
     }
 
     #[test]
-    fn stream_cache_10_blocks_total_bytes_capacity_release_and_would_block_miss() {
-        assert_eq!(MAX_CACHE_BLOCKS, 10);
+    fn stream_cache_7_blocks_total_bytes_capacity_release_and_would_block_miss() {
+        assert_eq!(MAX_CACHE_BLOCKS, 7);
         let mut cache = StreamCache::default();
         assert_eq!(cache.total_bytes(), 0);
 
@@ -2287,5 +2294,32 @@ mod tests {
         assert_eq!(act_hi_early.evict_to, 0.0, "2.8s <= 3.0s trigger on >= 5 MB/s must not evict yet");
         let act = ctrl.evaluate_mse_tick(8.5, 8.5, 0.0, 14.0, 4, false, true, 180.0, false, 5.5, 4.0, false);
         assert!((act.evict_to - 7.0).abs() < 1e-6, "expected evict_to=7.0 (8.5 - 1.5), got {}", act.evict_to);
+    }
+
+    #[test]
+    fn partial_data_releases_on_backward_seek_and_grows_without_2x_overshoot() {
+        let mut cache = StreamCache::default();
+        let base = 100 * STREAM_BLOCK_BYTES;
+        cache.set_partial_bytes(base, &vec![0xAA; 256 * 1024]);
+        // Append 4 MiB in 256 KiB chunks: capacity stays within 512 KiB increments, never 8 MiB.
+        for i in 1..17usize {
+            cache.append_partial_bytes(base + (i * 256 * 1024) as u64, &vec![0xBB; 256 * 1024]);
+        }
+        assert_eq!(cache.partial_data.len(), 17 * 256 * 1024);
+        assert!(
+            cache.partial_data.capacity() <= 5 * 1024 * 1024,
+            "expected bounded 512 KiB step growth <= 5 MiB, got {}",
+            cache.partial_data.capacity()
+        );
+
+        // Reading from head_probe (offset 0) must not drop active seek partial_data.
+        cache.put_head_bytes(&[0x11; 1024]);
+        let mut tmp = [0u8; 16];
+        assert_eq!(cache.read_cached(0, &mut tmp, true), 16);
+        assert!(!cache.partial_data.is_empty());
+
+        // Seeking backward > 1 block before partial_start drops partial_data immediately.
+        assert_eq!(cache.read_cached(50 * STREAM_BLOCK_BYTES, &mut tmp, true), 0);
+        assert_eq!(cache.partial_data.capacity(), 0);
     }
 }

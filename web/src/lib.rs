@@ -310,6 +310,29 @@ impl SyntheticOverlay {
     }
 }
 
+#[derive(Clone)]
+pub(crate) enum ExtraSlice {
+    /// Small copied WASM slice (<= 512 KiB) passed via `pt_alloc` by legacy/small callers.
+    Owned { base: u64, data: Arc<[u8]> },
+    /// Host-backed JS slice `[base..base+len)` served via `ffi::read_at` without growing WASM memory.
+    HostRange { base: u64, len: usize },
+}
+
+impl ExtraSlice {
+    fn base(&self) -> u64 {
+        match self {
+            Self::Owned { base, .. } | Self::HostRange { base, .. } => *base,
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Owned { data, .. } => data.len(),
+            Self::HostRange { len, .. } => *len,
+        }
+    }
+}
+
 struct HttpRangeSource {
     len: u64,
     pos: u64,
@@ -318,7 +341,7 @@ struct HttpRangeSource {
     cache_only: bool,
     defer_tail: Option<Arc<DeferTailState>>,
     overlay: Option<Arc<SyntheticOverlay>>,
-    extra_slice: Option<(u64, Arc<[u8]>)>,
+    extra_slice: Option<ExtraSlice>,
     miss_offset: Option<Arc<AtomicU64>>,
     pages: Vec<CachePage>,
 }
@@ -448,15 +471,31 @@ impl Read for HttpRangeSource {
             return Ok(n);
         }
         // Out-of-band fetched range slice for non-disruptive subtitle backfill (never mutates StreamCache).
-        if let Some((base, ref data)) = self.extra_slice
-            && self.pos >= base
-            && self.pos < base.saturating_add(data.len() as u64)
-        {
-            let rel = (self.pos - base) as usize;
-            let n = avail.min(data.len() - rel);
-            out[..n].copy_from_slice(&data[rel..rel + n]);
-            self.pos += n as u64;
-            return Ok(n);
+        if let Some(extra) = &self.extra_slice {
+            match extra {
+                ExtraSlice::Owned { base, data }
+                    if self.pos >= *base && self.pos < base.saturating_add(data.len() as u64) =>
+                {
+                    let rel = (self.pos - *base) as usize;
+                    let n = avail.min(data.len() - rel);
+                    out[..n].copy_from_slice(&data[rel..rel + n]);
+                    self.pos += n as u64;
+                    return Ok(n);
+                }
+                ExtraSlice::HostRange { base, len }
+                    if self.pos >= *base && self.pos < base.saturating_add(*len as u64) =>
+                {
+                    let rem = (base.saturating_add(*len as u64) - self.pos) as usize;
+                    let n = avail.min(rem);
+                    let got = ffi::read_at(self.pos, &mut out[..n]);
+                    if got > 0 {
+                        let got = (got as usize).min(n);
+                        self.pos += got as u64;
+                        return Ok(got);
+                    }
+                }
+                _ => {}
+            }
         }
         // Zero-intermediate-copy fast path: read directly from StreamCache's 2 MiB blocks into `out`,
         // completely bypassing the 4x256 KiB page ring on the 99.9% cache-hit hot path.
@@ -3021,6 +3060,25 @@ fn mse_segment_window(mse_seq: u32, sps_reorder: usize) -> (usize, usize) {
     }
 }
 
+const MSE_SEG_TARGET_BYTES: usize = 1_536 * 1024;
+
+/// Caps steady-state MSE segment size at ~1.5 MiB during high-bitrate 4K spikes so
+/// `mse_gop` + `mse_seg_buf` + worker `freeMsePool` never ratchet WASM linear memory
+/// with 4-7 MiB single segments, while keeping `lookahead` intact for strict PTS order.
+fn effective_mse_min_emit(mse_seq: u32, min_emit: usize, gop: &[GopPacket]) -> usize {
+    if mse_seq < 4 || min_emit <= 4 {
+        return min_emit;
+    }
+    let mut bytes = 0usize;
+    for pkt in gop {
+        bytes = bytes.saturating_add(pkt.data_4byte.len());
+        if bytes >= MSE_SEG_TARGET_BYTES {
+            return 4;
+        }
+    }
+    min_emit
+}
+
 /// Returns `true` when `gop[..k]` forms a gap-free contiguous PTS sequence starting at
 /// `min_dts_90k` (no missing earlier B-frame slots remain), allowing early startup/post-seek
 /// cuts without waiting for extra trailing lookahead frames.
@@ -3125,6 +3183,9 @@ fn build_fmp4_segment_into(
     let total_bytes = moof_size + mdat_size;
     out.clear();
     if out.capacity() < total_bytes {
+        // Drop the old backing buffer first so talc frees it before allocating `total_bytes`,
+        // preventing overlapping `[old_cap] + [new_cap]` allocations that trigger wasm memory.grow.
+        out = Vec::new();
         out.reserve_exact(total_bytes - out.len());
     }
     out.extend_from_slice(&(moof_size as u32).to_be_bytes());
@@ -4157,7 +4218,7 @@ impl WebSession {
         &mut self,
         from_secs: f64,
         to_secs: f64,
-        extra_slice: Option<(u64, Arc<[u8]>)>,
+        extra_slice: Option<ExtraSlice>,
     ) -> SubBackfillResult {
         let Some(si) = self.sub_idx else {
             return SubBackfillResult::Done(0);
@@ -4193,9 +4254,9 @@ impl WebSession {
                 src.defer_tail = Some(Arc::clone(d));
             }
             let offset_available = |off: u64| -> bool {
-                if let Some((base, ref data)) = extra_slice
-                    && off >= base
-                    && off < base.saturating_add(data.len() as u64)
+                if let Some(extra) = &extra_slice
+                    && off >= extra.base()
+                    && off < extra.base().saturating_add(extra.len() as u64)
                 {
                     return true;
                 }
@@ -4241,12 +4302,12 @@ impl WebSession {
                 }
                 if evicted_cue_off.is_none()
                     && matched_cue.is_none()
-                    && let Some((base, _)) = extra_slice.as_ref()
-                    && *base >= layout.segment_data_off
+                    && let Some(extra) = &extra_slice
+                    && extra.base() >= layout.segment_data_off
                 {
                     matched_cue = Some(SeekCue {
                         time_secs: target_seek_secs,
-                        cluster_off: *base,
+                        cluster_off: extra.base(),
                         rel_pos: 0,
                     });
                 }
@@ -4845,7 +4906,8 @@ impl WebSession {
                 .video_idx
                 .map_or(0, |vi| self.demuxer.reorder_depth(vi))
                 .min(8);
-            let (min_emit, lookahead) = mse_segment_window(self.mse_seq, sps_reorder);
+            let (base_min_emit, lookahead) = mse_segment_window(self.mse_seq, sps_reorder);
+            let min_emit = effective_mse_min_emit(self.mse_seq, base_min_emit, &self.mse_gop);
             let frame_ticks_90k = self.mse_cfg.as_ref().map_or(0, |c| c.frame_ticks_90k);
             let early_contig_cut = (self.mse_seq <= 3
                 && self.mse_gop.len() >= min_emit.max(2)
@@ -5854,6 +5916,25 @@ mod tests {
             compute_sub_backfill_range_len(49_999_000_000, -1, 50_000_000_000, 8_000_000.0),
             1_000_000
         );
+    }
+
+    #[test]
+    fn effective_mse_min_emit_caps_steady_4k_segments_by_byte_budget() {
+        let mk_pkt = |pts: i64, size: usize| GopPacket {
+            pts_90k: pts,
+            sync: pts == 0,
+            data_4byte: vec![0x55; size],
+        };
+        // Low-bitrate 12-frame GOP (< 1.5 MiB total) keeps the full 12-frame steady window.
+        let small_gop: Vec<GopPacket> = (0..12).map(|i| mk_pkt(i * 3750, 64 * 1024)).collect();
+        assert_eq!(effective_mse_min_emit(10, 12, &small_gop), 12);
+
+        // Heavy 4K burst (>= 1.5 MiB across queued frames) cuts steady min_emit to 4 frames.
+        let heavy_gop: Vec<GopPacket> = (0..6).map(|i| mk_pkt(i * 3750, 300 * 1024)).collect();
+        assert_eq!(effective_mse_min_emit(10, 12, &heavy_gop), 4);
+
+        // Startup ramp (mse_seq < 4) keeps its small base window untouched.
+        assert_eq!(effective_mse_min_emit(2, 4, &heavy_gop), 4);
     }
 }
 

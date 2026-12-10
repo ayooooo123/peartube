@@ -421,11 +421,11 @@ test('PGS clear cue immediately clamps prior active bitmap cue end so pruneExpir
   )
 })
 
-test('Rust MSE steady-state budget, 10-block ring cache, and fMP4 segment buffer reuse prevent soak RAM bloat and talc churn', () => {
+test('Rust MSE steady-state budget, bounded ring cache, and fMP4 segment buffer reuse prevent soak RAM bloat and talc churn', () => {
   assert.match(
     CONTROLLER_RS,
-    /pub const MAX_CACHE_BLOCKS: usize = 10;/,
-    'controller.rs cuts WASM StreamCache ring to 10 blocks (20 MiB)'
+    /pub const MAX_CACHE_BLOCKS: usize = 7;/,
+    'controller.rs cuts WASM StreamCache ring to 7 blocks (14 MiB)'
   )
   assert.match(
     CONTROLLER_RS,

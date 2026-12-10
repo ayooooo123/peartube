@@ -724,6 +724,9 @@ pub unsafe extern "C" fn pt_open(ext_ptr: *const u8, ext_len: usize) -> i32 {
         let has_full_mkv_cues = matches!(container.as_str(), "matroska" | "webm")
             && deferred_tail_offset.is_none()
             && !seek_cues.is_empty();
+        // Release the open-time tail probe now that header/moov/cues have been parsed;
+        // deferred MKV tail fetches upload a fresh tail buffer asynchronously later.
+        controller::CACHE.with(|c| c.borrow_mut().clear_tail_probe());
         st.json_buf = manifest.into_bytes();
         st.session = Some(WebSession {
             container,
@@ -946,12 +949,16 @@ pub unsafe extern "C" fn pt_backfill_sub_range(
     ptr: *const u8,
     len: usize,
 ) -> i32 {
-    if ptr.is_null() || len == 0 || !cur_secs.is_finite() || cur_secs < 0.0 || !base_offset.is_finite() || base_offset < 0.0 {
+    if len == 0 || !cur_secs.is_finite() || cur_secs < 0.0 || !base_offset.is_finite() || base_offset < 0.0 {
         return 0;
     }
-    let slice = unsafe { core::slice::from_raw_parts(ptr, len) };
-    let data: Arc<[u8]> = Arc::from(slice);
     let base = base_offset as u64;
+    let extra = if ptr.is_null() {
+        ExtraSlice::HostRange { base, len }
+    } else {
+        let slice = unsafe { core::slice::from_raw_parts(ptr, len) };
+        ExtraSlice::Owned { base, data: Arc::from(slice) }
+    };
     STATE.with(|cell| {
         let mut st = cell.borrow_mut();
         st.sub_backfill_offset = 0;
@@ -965,7 +972,7 @@ pub unsafe extern "C" fn pt_backfill_sub_range(
         match sess.backfill_subtitles_window(
             (cur_secs - 2.0).max(0.0),
             cur_secs + 18.0,
-            Some((base, data)),
+            Some(extra),
         ) {
             SubBackfillResult::Done(added) => added.min(i32::MAX as usize) as i32,
             SubBackfillResult::NeedRange { .. } => 0,
@@ -983,6 +990,7 @@ pub extern "C" fn pt_prepare_mkv_cues() -> i32 {
             return 0;
         };
         if sess.has_full_mkv_cues && sess.deferred_tail_offset.is_none() {
+            controller::CACHE.with(|c| c.borrow_mut().clear_tail_probe());
             return sess.seek_cues.len() as i32;
         }
         #[cfg(feature = "lite")]
@@ -1029,6 +1037,9 @@ pub extern "C" fn pt_prepare_mkv_cues() -> i32 {
                 sess.synthetic_cues_dirty = false;
                 controller::CACHE.with(|c| c.borrow_mut().clear_tail_probe());
                 return sess.seek_cues.len() as i32;
+            }
+            if !controller::CACHE.with(|c| c.borrow().had_miss()) {
+                controller::CACHE.with(|c| c.borrow_mut().clear_tail_probe());
             }
         }
         0
@@ -1273,6 +1284,8 @@ fn seek_session_inner(
                     sess.has_full_mkv_cues = true;
                     sess.using_synthetic_cues = false;
                     sess.synthetic_cues_dirty = false;
+                    controller::CACHE.with(|c| c.borrow_mut().clear_tail_probe());
+                } else if !controller::CACHE.with(|c| c.borrow().had_miss()) {
                     controller::CACHE.with(|c| c.borrow_mut().clear_tail_probe());
                 }
                 sess.streaming_io.store(prev_streaming, Ordering::Relaxed);
@@ -2402,7 +2415,7 @@ mod tests {
 
     #[test]
     fn host_would_block_surfaces_step_need_bytes_cleanly_across_open_seek_and_step() {
-        // Verify ABI JSON exposes needBytes: -3 and maxCacheBlocks: 10.
+        // Verify ABI JSON exposes needBytes: -3 and maxCacheBlocks: 7.
         let abi_len = pt_abi_json();
         let abi_json = unsafe {
             std::str::from_utf8(std::slice::from_raw_parts(pt_json_ptr(), abi_len))
@@ -2410,7 +2423,7 @@ mod tests {
                 .to_string()
         };
         assert!(abi_json.contains(r#""needBytes":-3"#), "abi={abi_json}");
-        assert!(abi_json.contains(r#""maxCacheBlocks":10"#), "abi={abi_json}");
+        assert!(abi_json.contains(r#""maxCacheBlocks":7"#), "abi={abi_json}");
 
         let total_len: u64 = 10 * 1024 * 1024 * 1024;
         let tail_cues_off: u64 = total_len - (4 * 1024 * 1024);

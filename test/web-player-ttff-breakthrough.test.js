@@ -722,8 +722,8 @@ test('continuous stream enforces 20 MiB backpressure, resumes on lastReadOff adv
   const pausedCursor = env.evalInWorker('continuousStream.cursor')
   const pausedReads = readCalls
   assert.ok(
-    pausedCursor >= 20 * 1024 * 1024 && pausedCursor <= 22 * 1024 * 1024,
-    `continuous stream pauses at ~20 MiB backpressure cap (cursor=${pausedCursor})`
+    pausedCursor >= 6 * 1024 * 1024 && pausedCursor <= 8 * 1024 * 1024,
+    `continuous stream pauses at ~6 MiB backpressure cap (cursor=${pausedCursor})`
   )
   await tick(30)
   assert.equal(readCalls, pausedReads, 'reader.read() remains paused under backpressure')

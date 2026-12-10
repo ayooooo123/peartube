@@ -239,7 +239,7 @@ export async function createBlobs(ctx) {
   }
   function commitKeptChange(hex, on) {
     const currentlyKept = kept.has(hex)
-    if (on === currentlyKept) return true
+    if (on === currentlyKept) return
     const next = new Set(kept)
     if (on) next.add(hex)
     else next.delete(hex)
@@ -247,29 +247,37 @@ export async function createBlobs(ctx) {
       writeKeptSet(next)
     } catch (err) {
       logger.warn('blobs kept-copies persist failed:', err?.message || err)
-      return false
+      throw err
     }
     if (on) kept.add(hex)
     else kept.delete(hex)
-    return true
   }
   function keepCopy(hex, on = true) {
-    if (!HEX64.test(hex)) return Promise.resolve(false)
+    if (!HEX64.test(hex)) return Promise.resolve()
     const seq = (keepSeq.get(hex) || 0) + 1
     keepSeq.set(hex, seq)
     if (!on) {
       pendingKeep.delete(hex)
-      return Promise.resolve(commitKeptChange(hex, false))
+      try {
+        commitKeptChange(hex, false)
+      } catch (err) {
+        return Promise.reject(err)
+      }
+      return Promise.resolve()
     }
     if (!clearingHex.has(hex)) {
-      const ok = commitKeptChange(hex, true)
-      return withHexGate(hex, () => ok)
+      try {
+        commitKeptChange(hex, true)
+      } catch (err) {
+        return Promise.reject(err)
+      }
+      return withHexGate(hex, () => {})
     }
     pendingKeep.add(hex)
     return withHexGate(hex, () => {
       try {
-        if (keepSeq.get(hex) !== seq) return false
-        return commitKeptChange(hex, true)
+        if (keepSeq.get(hex) !== seq) return
+        commitKeptChange(hex, true)
       } finally {
         if (keepSeq.get(hex) === seq) pendingKeep.delete(hex)
       }

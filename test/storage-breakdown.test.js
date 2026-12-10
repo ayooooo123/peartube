@@ -1238,7 +1238,8 @@ test(
     // Pin liveOwned so its .blob file stays live while victimCached is cleared.
     await viewer.keepCopy(liveOwned.blobs, true)
 
-    // keepCopy persistence error MUST never throw sync, resolve false, log, and leave in-memory kept state unchanged.
+    // keepCopy persistence error MUST reject asynchronously, leave in-memory kept state unchanged,
+    // and abort createAcquirer copyExisting before warming or announcing an unpinned copy.
     const keptFile = join(viewerDir, 'kept-copies.json')
     rmSync(keptFile, { force: true })
     mkdirSync(keptFile) // make target path a directory so writeFileSync fails with EISDIR
@@ -1250,14 +1251,83 @@ test(
       } catch {
         syncThrew = true
       }
-      assert.equal(syncThrew, false, 'keepCopy returns a Promise instead of throwing sync')
-      assert.equal(await p, false, 'failed keepCopy persistence resolves false')
+      assert.equal(syncThrew, false, 'keepCopy returns a rejected Promise instead of throwing sync')
+      await assert.rejects(
+        () => p,
+        /EISDIR|illegal operation/i,
+        'failed keepCopy persistence rejects'
+      )
       const reportAfterFail = await viewer.storageBreakdown()
       assert.equal(
         reportAfterFail.cores.kept.count,
         1,
         'failed keepCopy persistence kept in-memory kept state unchanged (only liveOwned stays kept)'
       )
+
+      // Verify acquire.js awaits keepCopy and refuses to warm or announce when pinning fails.
+      const { createAcquirer } = await import('../src/acquire.js')
+      let warmCalls = 0
+      let putCalls = 0
+      let appendCalls = 0
+      const acquirerNode = {
+        closing: false,
+        keepCopy: (hex, on) => viewer.keepCopy(hex, on),
+        warm: async () => {
+          warmCalls++
+        },
+        blobCore: (hex) => viewer.blobCore(hex),
+        clearCache: (k) => viewer.clearCache(k),
+        put: async () => {
+          putCalls++
+          throw new Error('put must not run after keepCopy failure')
+        },
+        append: async () => {
+          appendCalls++
+        }
+      }
+      const acq = createAcquirer(acquirerNode, join(viewerDir, 'acq-jobs.json'), {
+        retryDelay: 0,
+        maxAttempts: 1
+      })
+      try {
+        const added = acq.add({
+          id: 'imdb:tt9990005',
+          title: 'Pin Failure Must Abort',
+          source: { url: 'https://example.invalid/pin-failure.mp4' },
+          existing: {
+            key: `imdb:tt9990005/pub/${ebHex}:0`,
+            size: 140 * 512 * 1024,
+            sha256: '0'.repeat(64),
+            blobs: ebHex,
+            blob: { blockOffset: 0, blockLength: 140, byteLength: 140 * 512 * 1024 }
+          }
+        })
+        const deadline = Date.now() + 5_000
+        let finalJob = null
+        while (Date.now() < deadline) {
+          finalJob = acq.list().find((j) => j.jobId === added.jobId)
+          if (finalJob && (finalJob.status === 'failed' || finalJob.status === 'done')) break
+          await new Promise((r) => setTimeout(r, 25))
+        }
+        assert.equal(
+          finalJob?.status,
+          'failed',
+          'acquire job failed instead of announcing on keepCopy error'
+        )
+        assert.equal(warmCalls, 0, 'acquire never warmed blob after keepCopy persistence failure')
+        assert.equal(
+          putCalls,
+          0,
+          'acquire aborted instead of falling back after keepCopy persistence failure'
+        )
+        assert.equal(
+          appendCalls,
+          0,
+          'acquire never announced blob after keepCopy persistence failure'
+        )
+      } finally {
+        acq.close()
+      }
     } finally {
       rmSync(keptFile, { recursive: true, force: true })
       await viewer.keepCopy(liveOwned.blobs, true)

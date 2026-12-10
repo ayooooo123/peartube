@@ -56,6 +56,47 @@ class AudioStreamCache(
         return file.isFile && file.length() > 0L
     }
 
+    data class CachedSourceMeta(
+        val watchUrl: String = "",
+        val source: String = "",
+        val videoId: String = "",
+    )
+
+    fun saveSourceMeta(cacheKey: String, watchUrl: String, source: String = "", videoId: String = "") {
+        val cleanUrl = watchUrl.trim()
+        val cleanSource = source.trim()
+        val cleanVid = videoId.trim()
+        if (cacheKey.isBlank() || (cleanUrl.isEmpty() && cleanSource.isEmpty() && cleanVid.isEmpty())) return
+        runCatching {
+            cacheDir.mkdirs()
+            val json = org.json.JSONObject()
+                .put("url", cleanUrl)
+                .put("source", cleanSource)
+                .put("videoId", cleanVid)
+                .toString()
+            sourceFileFor(cacheKey).writeText(json, Charsets.UTF_8)
+        }
+    }
+
+    fun getSourceMeta(cacheKey: String): CachedSourceMeta? {
+        if (cacheKey.isBlank()) return null
+        val file = sourceFileFor(cacheKey)
+        if (!file.isFile || file.length() <= 0L) return null
+        return runCatching {
+            val raw = file.readText(Charsets.UTF_8).trim()
+            if (raw.startsWith("{")) {
+                val obj = org.json.JSONObject(raw)
+                CachedSourceMeta(
+                    watchUrl = obj.optString("url").trim(),
+                    source = obj.optString("source").trim(),
+                    videoId = obj.optString("videoId").trim(),
+                )
+            } else {
+                CachedSourceMeta(watchUrl = raw)
+            }
+        }.getOrNull()?.takeIf { it.watchUrl.isNotEmpty() || it.source.isNotEmpty() || it.videoId.isNotEmpty() }
+    }
+
     fun totalCachedBytes(): Long {
         if (!cacheDir.isDirectory) return 0L
         return cacheDir.listFiles()
@@ -503,6 +544,7 @@ class AudioStreamCache(
                 if (total <= maxBytes) break
                 val len = file.length()
                 if (file.delete()) {
+                    runCatching { File(cacheDir, file.name.removeSuffix(AUDIO_EXT) + SRC_EXT).delete() }
                     total -= len
                 }
             }
@@ -605,6 +647,8 @@ class AudioStreamCache(
 
     private fun tempFileFor(cacheKey: String): File = File(cacheDir, "${sanitizeKey(cacheKey)}$TMP_EXT")
 
+    private fun sourceFileFor(cacheKey: String): File = File(cacheDir, "${sanitizeKey(cacheKey)}$SRC_EXT")
+
     companion object {
         const val DEFAULT_MAX_BYTES: Long = 128L * 1024L * 1024L
         const val DEFAULT_MAX_TRACK_BYTES: Long = 48L * 1024L * 1024L
@@ -618,6 +662,7 @@ class AudioStreamCache(
         private const val MAX_HLS_SEGMENT_BYTES = 2 * 1024 * 1024
         private const val AUDIO_EXT = ".audio"
         private const val TMP_EXT = ".tmp"
+        private const val SRC_EXT = ".src"
         private val HLS_MAP_URI_RE = Regex("""URI="([^"]+)"""")
 
         internal fun parseHlsVodAudioPlaylist(playlistText: String, baseUrl: String): List<String> {

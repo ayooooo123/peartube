@@ -71,7 +71,7 @@ test('controller paces hidden replay while audio cushion holds and resyncOnRetur
     'PlayerController::buffered_ahead lowers audio target to 2.0s during hidden_replay_pending'
   )
   const resyncStart = UI_JS.indexOf('function resyncOnReturn (fromHidden = false)')
-  const resyncEnd = UI_JS.indexOf('addEventListener(\'visibilitychange\'', resyncStart)
+  const resyncEnd = UI_JS.indexOf("addEventListener('visibilitychange'", resyncStart)
   assert.ok(resyncStart > 0 && resyncEnd > resyncStart, 'found resyncOnReturn in src/ui.js')
   const resyncBody = UI_JS.slice(resyncStart, resyncEnd)
   assert.match(

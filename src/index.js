@@ -505,6 +505,7 @@ async function openNode(
     enforceCacheCeiling: ctx.blobs.enforceCacheCeiling,
     gcStorage: ctx.blobs.gcStorage,
     storageUsage: ctx.storage.usage,
+    storageBreakdown: ctx.storage.breakdown,
     telemetry: ctx.telemetry.snapshot,
     status,
     streamUrl: ctx.blobs.streamUrl,

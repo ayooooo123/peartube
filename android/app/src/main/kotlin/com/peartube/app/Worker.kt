@@ -286,6 +286,9 @@ class Worker(context: Context) {
         return (res?.optLong("clearedBytes", 0L) ?: 0L) to (res?.optLong("reclaimedBytes", 0L) ?: 0L)
     }
 
+    suspend fun storageBreakdown(): JSONObject =
+        (call("storageBreakdown", JSONObject()) as? JSONObject) ?: JSONObject()
+
     suspend fun castStatus(): CastStatus =
         CastStatus.from(call("castStatus") as? JSONObject)
 

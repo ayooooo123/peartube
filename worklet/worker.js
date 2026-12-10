@@ -451,7 +451,8 @@ const methods = {
     withDownload,
     getPeerApi: () => peerApi,
     ensureCast,
-    castOnLan
+    castOnLan,
+    getStorageContext: () => ({ trackersDir: lastTrackersDir, castDir: castStorage })
   }),
   // The TV receiver's start: `peerStorage` (or a folder beside the cast storage) holds the films it plays.
   receiverStart: ({

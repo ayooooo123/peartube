@@ -544,6 +544,7 @@ export function createReplication(ctx) {
         s && s.strict && s.scopes.size > 0 && [...s.scopes].every((id) => STRICT_SCOPES.has(id))
       )
     },
+    scopesForDiscovery: (discHex) => [...(coreScopes.get(discHex) || [])],
     destroy
   }
 }

@@ -62,6 +62,10 @@ import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.Path
+import java.nio.file.attribute.BasicFileAttributes
 import java.net.HttpURLConnection
 import java.net.Inet4Address
 import java.net.URL
@@ -5656,6 +5660,9 @@ class AppModel(private val app: Application) {
     val soundFontSelected = MutableStateFlow(SoundFont.file(dataDir).isFile)
     val soundFontBusy = MutableStateFlow(false)
     val soundFontError = MutableStateFlow<String?>(null)
+    val storageBreakdown = MutableStateFlow<StorageBreakdown?>(null)
+    val storageBreakdownBusy = MutableStateFlow(false)
+    val storageBreakdownError = MutableStateFlow<String?>(null)
 
     private val starts = Channel<Settings>(Channel.UNLIMITED)
     private val refreshes = Channel<Unit>(Channel.CONFLATED)
@@ -6739,6 +6746,7 @@ class AppModel(private val app: Application) {
                 notice.value = "Clearing cache & compacting storage…"
                 val (cleared, reclaimed) = worker.clearCache(key)
                 refresh()
+                if (storageBreakdown.value != null) inspectStorageBreakdown()
                 notice.value = when {
                     reclaimed > 0L -> "Freed ${formatBytes(reclaimed)} on device"
                     cleared > 0L -> "Cleared ${formatBytes(cleared)} from cache"
@@ -6746,6 +6754,106 @@ class AppModel(private val app: Application) {
                 }
             } catch (e: Exception) {
                 error.value = e.message
+            }
+        }
+    }
+
+    private fun isAllowedSystemRootSymlink(path: Path): Boolean {
+        val target = runCatching { Files.readSymbolicLink(path).toString().trimStart('/') }.getOrNull()
+            ?: return false
+        return when (path.toString()) {
+            "/var" -> target == "private/var"
+            "/tmp" -> target == "private/tmp"
+            "/etc" -> target == "private/etc"
+            else -> false
+        }
+    }
+
+    private fun hasUnsafeSymlinkPath(dir: File): Boolean {
+        val abs = dir.toPath().toAbsolutePath().normalize()
+        if (!Files.exists(abs, LinkOption.NOFOLLOW_LINKS) || Files.isSymbolicLink(abs)) return true
+        var cur = abs.parent
+        while (cur != null && cur.parent != null) {
+            val attrs = runCatching {
+                Files.readAttributes(cur, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+            }.getOrNull() ?: return true
+            if (attrs.isSymbolicLink) {
+                if (cur.parent?.parent != null || !isAllowedSystemRootSymlink(cur)) return true
+            } else if (!attrs.isDirectory) {
+                return true
+            }
+            cur = cur.parent
+        }
+        return false
+    }
+
+    private fun measureDirectory(dir: File?): Pair<Long, Int> {
+        if (dir == null || hasUnsafeSymlinkPath(dir)) return 0L to 0
+        val rootPath = dir.toPath()
+        val rootAttrs = runCatching {
+            Files.readAttributes(rootPath, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+        }.getOrNull() ?: return 0L to 0
+        if (rootAttrs.isSymbolicLink) return 0L to 0
+        if (!rootAttrs.isDirectory) {
+            return if (rootAttrs.isRegularFile) rootAttrs.size() to 1 else 0L to 0
+        }
+        var bytes = 0L
+        var files = 0
+        fun walk(cur: Path, depth: Int) {
+            if (depth > 8) return
+            val stream = runCatching { Files.newDirectoryStream(cur) }.getOrNull() ?: return
+            stream.use { ds ->
+                for (p in ds) {
+                    val attrs = runCatching {
+                        Files.readAttributes(p, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+                    }.getOrNull() ?: continue
+                    if (attrs.isSymbolicLink) continue
+                    if (attrs.isDirectory) walk(p, depth + 1)
+                    else if (attrs.isRegularFile) {
+                        bytes += attrs.size()
+                        files++
+                    }
+                }
+            }
+        }
+        walk(rootPath, 0)
+        return bytes to files
+    }
+
+    fun inspectStorageBreakdown() {
+        if (storageBreakdownBusy.value) return
+        storageBreakdownBusy.value = true
+        storageBreakdownError.value = null
+        scope.launch(Dispatchers.IO) {
+            try {
+                val raw = worker.storageBreakdown()
+                val androidDirs = buildList {
+                    fun measure(label: String, dir: File?) {
+                        if (dir == null || hasUnsafeSymlinkPath(dir)) return
+                        val (bytes, files) = measureDirectory(dir)
+                        add(StorageDirUsage(name = label, bytes = bytes, files = files))
+                    }
+                    measure("noBackupFilesDir", app.noBackupFilesDir)
+                    if (!hasUnsafeSymlinkPath(app.noBackupFilesDir)) {
+                        runCatching { Files.newDirectoryStream(app.noBackupFilesDir.toPath()) }.getOrNull()?.use { ds ->
+                            for (child in ds) {
+                                val name = child.fileName?.toString() ?: continue
+                                measure("noBackup/$name", child.toFile())
+                            }
+                        }
+                    }
+                    measure("filesDir", app.filesDir)
+                    measure("cacheDir", app.cacheDir)
+                    measure("cache/music-queue-cache", File(app.cacheDir, "music-queue-cache"))
+                    measure("cache/lumen-art", File(app.cacheDir, "lumen-art"))
+                    measure("cache/tmp", File(app.cacheDir, "tmp"))
+                }.sortedByDescending { it.bytes }
+                val parsed = StorageBreakdown.from(raw, androidDirs)
+                storageBreakdown.value = parsed
+            } catch (e: Exception) {
+                storageBreakdownError.value = e.message ?: "Failed to inspect storage"
+            } finally {
+                storageBreakdownBusy.value = false
             }
         }
     }

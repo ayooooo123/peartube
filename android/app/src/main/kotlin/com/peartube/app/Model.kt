@@ -296,6 +296,116 @@ data class Status(
     }
 }
 
+data class StorageDirUsage(
+    val name: String,
+    val bytes: Long,
+    val files: Int,
+    val active: Boolean = false,
+)
+
+data class StorageCoreBucket(
+    val count: Int = 0,
+    val nonEmptyCount: Int = 0,
+    val unavailableCount: Int = 0,
+    val localBytes: Long = 0L,
+    val signedBytes: Long = 0L,
+) {
+    companion object {
+        fun from(json: JSONObject?): StorageCoreBucket {
+            if (json == null) return StorageCoreBucket()
+            return StorageCoreBucket(
+                count = json.optInt("count", 0),
+                nonEmptyCount = json.optInt("nonEmptyCount", 0),
+                unavailableCount = json.optInt("unavailableCount", 0),
+                localBytes = json.optLong("localBytes", 0L),
+                signedBytes = json.optLong("signedBytes", 0L),
+            )
+        }
+    }
+}
+
+data class StorageBreakdown(
+    val activeStorageFolder: String = "",
+    val corestoreDiskBytes: Long = 0L,
+    val blobFileBytes: Long = 0L,
+    val blobFileCount: Int = 0,
+    val sstBytes: Long = 0L,
+    val walBytes: Long = 0L,
+    val rocksdbLiveBytes: Long? = null,
+    val rocksdbDeadEstimateBytes: Long? = null,
+    val totalCores: Int = 0,
+    val unavailableCount: Int = 0,
+    val owned: StorageCoreBucket = StorageCoreBucket(),
+    val kept: StorageCoreBucket = StorageCoreBucket(),
+    val cachedCatalog: StorageCoreBucket = StorageCoreBucket(),
+    val cachedLruUnindexed: StorageCoreBucket = StorageCoreBucket(),
+    val channelOrSystem: StorageCoreBucket = StorageCoreBucket(),
+    val unclassified: StorageCoreBucket = StorageCoreBucket(),
+    val trackersDirs: List<StorageDirUsage> = emptyList(),
+    val storageSubdirs: List<StorageDirUsage> = emptyList(),
+    val androidDirs: List<StorageDirUsage> = emptyList(),
+    val rawJson: String = "{}",
+) {
+    companion object {
+        private fun parseDirs(arr: JSONArray?): List<StorageDirUsage> {
+            if (arr == null) return emptyList()
+            return List(arr.length()) { idx ->
+                val obj = arr.getJSONObject(idx)
+                StorageDirUsage(
+                    name = obj.optString("name"),
+                    bytes = obj.optLong("bytes", 0L),
+                    files = obj.optInt("files", 0),
+                    active = obj.optBoolean("active", false),
+                )
+            }
+        }
+
+        fun from(json: JSONObject, androidDirs: List<StorageDirUsage> = emptyList()): StorageBreakdown {
+            val db = json.optJSONObject("db")
+            val summary = json.optJSONObject("summary")
+            val cores = json.optJSONObject("cores")
+            val liveBytes = if (summary != null && !summary.isNull("rocksdbLiveBytes")) {
+                summary.optLong("rocksdbLiveBytes", 0L)
+            } else {
+                null
+            }
+            val deadBytes = if (summary != null && !summary.isNull("rocksdbDeadEstimateBytes")) {
+                summary.optLong("rocksdbDeadEstimateBytes", 0L)
+            } else {
+                null
+            }
+            val combined = JSONObject(json.toString())
+            val androidArr = JSONArray()
+            for (d in androidDirs) {
+                androidArr.put(JSONObject().put("name", d.name).put("bytes", d.bytes).put("files", d.files))
+            }
+            combined.put("androidDirs", androidArr)
+            return StorageBreakdown(
+                activeStorageFolder = json.optString("activeStorageFolder"),
+                corestoreDiskBytes = db?.optLong("totalBytes", 0L) ?: 0L,
+                blobFileBytes = db?.optLong("blobFileBytes", 0L) ?: 0L,
+                blobFileCount = db?.optInt("blobFileCount", 0) ?: 0,
+                sstBytes = db?.optLong("sstBytes", 0L) ?: 0L,
+                walBytes = db?.optLong("walBytes", 0L) ?: 0L,
+                rocksdbLiveBytes = liveBytes,
+                rocksdbDeadEstimateBytes = deadBytes,
+                totalCores = cores?.optInt("total", 0) ?: 0,
+                unavailableCount = cores?.optInt("unavailableCount", 0) ?: 0,
+                owned = StorageCoreBucket.from(cores?.optJSONObject("owned")),
+                kept = StorageCoreBucket.from(cores?.optJSONObject("kept")),
+                cachedCatalog = StorageCoreBucket.from(cores?.optJSONObject("cachedCatalog")),
+                cachedLruUnindexed = StorageCoreBucket.from(cores?.optJSONObject("cachedLruUnindexed")),
+                channelOrSystem = StorageCoreBucket.from(cores?.optJSONObject("channelOrSystem")),
+                unclassified = StorageCoreBucket.from(cores?.optJSONObject("unclassified")),
+                trackersDirs = parseDirs(json.optJSONArray("trackersDirs")),
+                storageSubdirs = parseDirs(json.optJSONArray("storageSubdirs")),
+                androidDirs = androidDirs,
+                rawJson = combined.toString(2),
+            )
+        }
+    }
+}
+
 data class MusicMeta(
     val title: String? = null,
     val artist: String? = null,

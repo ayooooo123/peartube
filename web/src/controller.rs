@@ -737,14 +737,33 @@ impl StreamCache {
             self.last_block_hint = Some((b_idx, pos));
             block_pos = Some(pos);
         }
-        if !in_head && !in_tail && !self.partial_data.is_empty() {
+        // Never drop mid-stream `partial_data` during non-streaming reads (such as MKV reopen in
+        // `pt_seek_cluster_off` scanning block 0 header bytes past `head_probe`), and never drop
+        // it at `partial_end` while trailing stripes for the same mid-block are still in flight.
+        if streaming_mode && !in_head && !in_tail && !self.partial_data.is_empty() {
             let partial_end = self.partial_start.saturating_add(self.partial_data.len() as u64);
-            if offset >= partial_end || offset.saturating_add(STREAM_BLOCK_BYTES) < self.partial_start {
+            let partial_blk = (partial_end.saturating_sub(1) / STREAM_BLOCK_BYTES) as u32;
+            let tail_in_flight = self.worker_in_flight.contains(&partial_blk);
+            let past_partial = offset >= partial_end && (!tail_in_flight || b_idx > partial_blk);
+            if past_partial || offset.saturating_add(STREAM_BLOCK_BYTES) < self.partial_start {
                 self.partial_start = 0;
                 self.partial_data = Vec::new();
             }
         }
-        let in_cache = in_head || in_tail || block_pos.is_some();
+        let in_partial = !in_head
+            && !in_tail
+            && block_pos.is_none()
+            && !self.partial_data.is_empty()
+            && offset >= self.partial_start
+            && offset < self.partial_start.saturating_add(self.partial_data.len() as u64);
+        let in_prewarm = !in_head
+            && !in_tail
+            && block_pos.is_none()
+            && !in_partial
+            && !self.seek_prewarm_data.is_empty()
+            && offset >= self.seek_prewarm_start
+            && offset < self.seek_prewarm_start.saturating_add(self.seek_prewarm_data.len() as u64);
+        let in_cache = in_head || in_tail || block_pos.is_some() || in_partial || in_prewarm;
         if in_cache && self.waiting_for_block == b_idx as i32 {
             self.waiting_for_block = -1;
         }
@@ -1014,6 +1033,90 @@ impl StreamCache {
         let boff = (off - u64::from(blk) * STREAM_BLOCK_BYTES) as usize;
         self.find_block_slot(blk)
             .is_some_and(|slot| boff < self.blocks[slot].valid_len)
+    }
+
+    /// True when every byte in `[start, end)` is currently cached in `head_probe`, `tail_probe`,
+    /// `partial_data`, or `blocks`.
+    pub(crate) fn has_cached_range(&self, start: u64, end: u64) -> bool {
+        if start >= end {
+            return true;
+        }
+        let mut cur = start;
+        while cur < end {
+            if cur < self.head_probe.len() as u64 {
+                cur = (self.head_probe.len() as u64).min(end);
+                continue;
+            }
+            let tail_end = self.tail_probe_start.saturating_add(self.tail_probe.len() as u64);
+            if !self.tail_probe.is_empty() && cur >= self.tail_probe_start && cur < tail_end {
+                cur = tail_end.min(end);
+                continue;
+            }
+            let partial_end = self.partial_start.saturating_add(self.partial_data.len() as u64);
+            if !self.partial_data.is_empty() && cur >= self.partial_start && cur < partial_end {
+                cur = partial_end.min(end);
+                continue;
+            }
+            let blk = (cur / STREAM_BLOCK_BYTES) as u32;
+            let boff = (cur - u64::from(blk) * STREAM_BLOCK_BYTES) as usize;
+            if let Some(slot) = self.find_block_slot(blk)
+                && boff < self.blocks[slot].valid_len
+            {
+                let blk_valid_end = u64::from(blk) * STREAM_BLOCK_BYTES + self.blocks[slot].valid_len as u64;
+                cur = blk_valid_end.min(end);
+                continue;
+            }
+            return false;
+        }
+        true
+    }
+
+    /// Avoids rounding a page read backwards below `partial_start` / `seek_prewarm_start` /
+    /// `tail_probe_start` when `aligned_start` itself is uncached. Otherwise `HttpRangeSource`
+    /// reading a mid-block seek cluster rounds down to a 256 KiB boundary before `partial_start`,
+    /// misses `partial_data`, and fires a blocking 2 MiB sync XHR for bytes never requested.
+    pub(crate) fn page_start_for(&self, pos: u64, aligned_start: u64) -> u64 {
+        if aligned_start >= pos {
+            return aligned_start;
+        }
+        if aligned_start < self.head_probe.len() as u64 {
+            return aligned_start;
+        }
+        let tail_end = self.tail_probe_start.saturating_add(self.tail_probe.len() as u64);
+        if !self.tail_probe.is_empty() && aligned_start >= self.tail_probe_start && aligned_start < tail_end {
+            return aligned_start;
+        }
+        let b_idx = (aligned_start / STREAM_BLOCK_BYTES) as u32;
+        let b_off = (aligned_start - u64::from(b_idx) * STREAM_BLOCK_BYTES) as usize;
+        if let Some(slot) = self.find_block_slot(b_idx)
+            && b_off < self.blocks[slot].valid_len
+        {
+            return aligned_start;
+        }
+        let partial_end = self.partial_start.saturating_add(self.partial_data.len() as u64);
+        if !self.partial_data.is_empty()
+            && pos >= self.partial_start
+            && pos < partial_end
+            && aligned_start < self.partial_start
+        {
+            return self.partial_start;
+        }
+        let prewarm_end = self.seek_prewarm_start.saturating_add(self.seek_prewarm_data.len() as u64);
+        if !self.seek_prewarm_data.is_empty()
+            && pos >= self.seek_prewarm_start
+            && pos < prewarm_end
+            && aligned_start < self.seek_prewarm_start
+        {
+            return self.seek_prewarm_start;
+        }
+        if !self.tail_probe.is_empty()
+            && pos >= self.tail_probe_start
+            && pos < tail_end
+            && aligned_start < self.tail_probe_start
+        {
+            return self.tail_probe_start;
+        }
+        aligned_start
     }
 
     /// Scans cached RAM blocks (ascending from the earliest cached playback block >= `min_off`)
@@ -2321,5 +2424,47 @@ mod tests {
         // Seeking backward > 1 block before partial_start drops partial_data immediately.
         assert_eq!(cache.read_cached(50 * STREAM_BLOCK_BYTES, &mut tmp, true), 0);
         assert_eq!(cache.partial_data.capacity(), 0);
+    }
+
+    #[test]
+    fn mid_block_partial_preserved_on_reopen_and_clamps_page_start() {
+        let mut cache = StreamCache::default();
+        // Simulate an MKV whose pre-cluster header spans 550 KiB (> 256 KiB head_probe) stored in block 0.
+        cache.put_head_bytes(&vec![0x1A; 600 * 1024]);
+        // Simulate mid-block seek cluster at offset 45_711_933_723 (not 256 KiB aligned).
+        let cluster_off: u64 = 45_711_933_723;
+        cache.append_partial_bytes(cluster_off, &vec![0xCC; 128 * 1024]);
+
+        // Non-streaming reopen reading block 0 past head_probe (offset 300 KiB) MUST keep partial_data.
+        let mut hdr = [0u8; 64];
+        assert_eq!(cache.read_cached(300 * 1024, &mut hdr, false), 64);
+        assert_eq!(cache.partial_start, cluster_off);
+        assert_eq!(cache.partial_data.len(), 128 * 1024);
+
+        // Streaming read at cluster_off hits partial_data with in_cache=true (no forced read_req).
+        let mut out = [0u8; 64];
+        assert_eq!(cache.read_cached(cluster_off, &mut out, true), 64);
+        assert_eq!(out[0], 0xCC);
+        let req = cache.take_read_req();
+        assert_eq!(req & 2, 0, "partial_data hit must not set force=true readBlock request");
+        // While trailing stripes for the partial block are still in flight, hitting `partial_end`
+        // must preserve `partial_data` so subsequent stripes append cleanly instead of forcing sync XHRs.
+        let blk = (cluster_off / STREAM_BLOCK_BYTES) as u32;
+        cache.set_worker_inflight(blk, true);
+        assert_eq!(cache.read_cached(cluster_off + 128 * 1024, &mut out, true), 0);
+        assert_eq!(cache.partial_data.len(), 128 * 1024);
+        cache.set_worker_inflight(blk, false);
+
+        // page_start_for clamps uncached 256 KiB aligned_start up to partial_start.
+        let aligned = (cluster_off / (256 * 1024)) * (256 * 1024);
+        assert!(aligned < cluster_off);
+        assert_eq!(cache.page_start_for(cluster_off, aligned), cluster_off);
+        // Once block 21797 is cached from byte 0, aligned_start is kept.
+        let _ = cache.put_block_bytes(blk, &vec![0xDD; STREAM_BLOCK_BYTES as usize]);
+        assert_eq!(cache.page_start_for(cluster_off, aligned), aligned);
+
+        // has_cached_range verifies contiguous coverage across head + blocks.
+        assert!(cache.has_cached_range(0, 600 * 1024));
+        assert!(!cache.has_cached_range(550 * 1024, 550 * 1024 + 256 * 1024));
     }
 }

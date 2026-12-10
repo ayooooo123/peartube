@@ -385,10 +385,11 @@ impl HttpRangeSource {
             PROBE_PAGE_SIZE
         };
         let aligned_start = (pos / chunk_size as u64) * chunk_size as u64;
-        if aligned_start >= self.len {
+        let page_start = controller::CACHE.with(|c| c.borrow().page_start_for(pos, aligned_start));
+        if page_start >= self.len {
             return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "past stream end"));
         }
-        let want = (self.len - aligned_start).min(chunk_size as u64) as usize;
+        let want = (self.len - page_start).min(chunk_size as u64) as usize;
         let slot = if self.pages.len() < MAX_PAGES {
             let idx = self.pages.len();
             self.pages.push(CachePage {
@@ -412,8 +413,9 @@ impl HttpRangeSource {
         }
         let streaming = self.streaming.load(Ordering::Relaxed);
         let mut filled = 0usize;
+        let need_past_pos = (pos - page_start) as usize;
         while filled < want {
-            let cur_off = aligned_start + filled as u64;
+            let cur_off = page_start + filled as u64;
             let cached_got = controller::CACHE.with(|c| {
                 c.borrow_mut().read_cached(cur_off, &mut page.data[filled..want], streaming)
             });
@@ -421,7 +423,9 @@ impl HttpRangeSource {
                 filled += cached_got;
                 continue;
             }
-            if self.cache_only {
+            // If RAM cache already covered `pos`, return the cached slice immediately instead of
+            // firing a blocking `read_at` sync XHR for trailing bytes still arriving asynchronously.
+            if self.cache_only || filled > need_past_pos {
                 break;
             }
             let req_len = want - filled;
@@ -444,7 +448,7 @@ impl HttpRangeSource {
             page.valid = 0;
             return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "empty Range response"));
         }
-        page.start = aligned_start;
+        page.start = page_start;
         page.valid = filled;
         page.stamp = self.clock;
         Ok(slot)

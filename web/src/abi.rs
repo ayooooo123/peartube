@@ -854,6 +854,8 @@ pub unsafe extern "C" fn pt_open(ext_ptr: *const u8, ext_len: usize) -> i32 {
             client_clock: 0.0,
             video_hidden: false,
             replaying_hidden_gop: false,
+            hidden_skipped_video: false,
+            last_emitted_video_pts: None,
             hidden_gops: VecDeque::new(),
             hidden_replay_pkts: VecDeque::new(),
             hidden_wc_gops: VecDeque::new(),
@@ -892,6 +894,8 @@ pub extern "C" fn pt_configure(video_stream: i32, audio_stream: i32, sub_stream:
         sess.hidden_gops.clear();
         sess.hidden_replay_pkts.clear();
         sess.replaying_hidden_gop = false;
+        sess.hidden_skipped_video = false;
+        sess.last_emitted_video_pts = None;
         sess.controller.hidden_replay_pending = false;
         sess.hidden_wc_gops.clear();
         sess.hidden_gop_bytes = 0;
@@ -1323,6 +1327,8 @@ fn seek_session_inner(
     sess.hidden_gops.clear();
     sess.hidden_replay_pkts.clear();
     sess.replaying_hidden_gop = false;
+    sess.hidden_skipped_video = false;
+    sess.last_emitted_video_pts = None;
     sess.controller.hidden_replay_pending = false;
     sess.hidden_wc_gops.clear();
     sess.hidden_gop_bytes = 0;

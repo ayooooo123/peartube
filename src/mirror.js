@@ -166,9 +166,10 @@ function albumIdentity(files) {
       albumKey({ albumArtist: t.albumArtist || t.artist || '', album: t.album, year: t.year }) ===
         best
   )
-  let release = `album:${createHash('sha256').update(best).digest('hex').slice(0, 20)}`
+  let release
   if (mbid) release = `mb:${mbid}`
   else if (discogs) release = `discogs:r${discogs}`
+  else release = `album:${createHash('sha256').update(best).digest('hex').slice(0, 20)}`
   const title = [named?.albumArtist || named?.artist, named?.album]
     .filter(Boolean)
     .join(' · ')

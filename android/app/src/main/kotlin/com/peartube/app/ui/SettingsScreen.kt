@@ -70,6 +70,7 @@ import com.peartube.app.MainActivity
 import com.peartube.app.PodcastImportFormat
 import com.peartube.app.RelayPeerSettings
 import com.peartube.app.ShareImportMode
+import com.peartube.app.clampCacheMaxGb
 import com.peartube.app.findFragmentActivity
 import com.peartube.shared.formatBytes
 import kotlinx.coroutines.launch
@@ -110,7 +111,7 @@ fun SettingsScreen(model: AppModel) {
     var bootstrap by rememberSaveable { mutableStateOf(settings.bootstrap.joinToString(", ")) }
     var lan by rememberSaveable { mutableStateOf(settings.lanDiscovery) }
     var privateRouting by rememberSaveable { mutableStateOf(settings.privateRouting) }
-    var cacheMaxGb by rememberSaveable { mutableStateOf(settings.cacheMaxGb) }
+    var cacheMaxGb by rememberSaveable { mutableStateOf(clampCacheMaxGb(settings.cacheMaxGb)) }
     var problem by remember { mutableStateOf<String?>(null) }
 
     var relayDraft by remember { mutableStateOf(RelayPeerSettings()) }
@@ -134,6 +135,8 @@ fun SettingsScreen(model: AppModel) {
     val storageBreakdown by model.storageBreakdown.collectAsState()
     val storageBreakdownBusy by model.storageBreakdownBusy.collectAsState()
     val storageBreakdownError by model.storageBreakdownError.collectAsState()
+    val pinnedItems by model.pinnedItems.collectAsState()
+    val stagedCopies by model.stagedCopies.collectAsState()
     val identity by model.identity.collectAsState()
     val revokingWriterKey by model.revokingWriterKey.collectAsState()
     val linkedDeviceError by model.linkedDeviceError.collectAsState()
@@ -888,9 +891,14 @@ fun SettingsScreen(model: AppModel) {
 
                                 // 02 · TEENAGE ENGINEERING 24-SEGMENT STORAGE RULER
                                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                                    LaunchedEffect(Unit) {
+                                        model.refreshPins()
+                                        model.refreshStagedCopies()
+                                    }
                                     val choices = listOf(5, 10, 25, 50, 100, 0)
                                     val choiceLabels = listOf("5G", "10G", "25G", "50G", "100G", "∞")
                                     val cachedBytes = status?.cachedBytes ?: 0L
+                                    val savedBytes = (status?.blobBytes ?: 0L) + (status?.pinnedBytes ?: 0L)
                                     val progress = if (cacheMaxGb > 0) {
                                         (cachedBytes.toFloat() / (cacheMaxGb.toLong() * 1_000_000_000L).toFloat()).coerceIn(0f, 1f)
                                     } else {
@@ -901,6 +909,97 @@ fun SettingsScreen(model: AppModel) {
                                         title = "Storage & Cache",
                                         statusText = if (cacheMaxGb == 0) "UNLIMITED" else "$cacheMaxGb GB CAP",
                                         statusColor = Pearl,
+                                    )
+                                    Text(
+                                        text = "SAVED ON DEVICE",
+                                        color = Dim,
+                                        fontSize = 10.5.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                    )
+                                    Row(
+                                        verticalAlignment = Alignment.Bottom,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        Text(
+                                            text = if (savedBytes > 0L) formatBytes(savedBytes) else "0 B",
+                                            color = Ink,
+                                            fontSize = 24.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            letterSpacing = (-0.6).sp,
+                                            style = TabularNumStyle,
+                                        )
+                                        Text(
+                                            text = "KEPT UNTIL YOU REMOVE IT",
+                                            color = Dim,
+                                            fontSize = 11.5.sp,
+                                            fontFamily = FontFamily.Monospace,
+                                            modifier = Modifier.padding(bottom = 4.dp),
+                                        )
+                                    }
+                                    if (pinnedItems.isNotEmpty()) {
+                                        val shownPins = pinnedItems.sortedByDescending { it.at }.take(30)
+                                        Column(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .cardSurface(CardShape)
+                                                .padding(12.dp),
+                                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                                        ) {
+                                            shownPins.forEach { pin ->
+                                                Row(
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                ) {
+                                                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                                        Text(
+                                                            text = pin.title.ifBlank { pin.id.ifBlank { pin.key } },
+                                                            color = Ink,
+                                                            fontSize = 13.sp,
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis,
+                                                        )
+                                                        Text(
+                                                            text = if (pin.size > 0L && pin.localBytes < pin.size) {
+                                                                "${formatBytes(pin.localBytes)} of ${formatBytes(pin.size)} · Downloading…"
+                                                            } else {
+                                                                formatBytes(pin.size.coerceAtLeast(pin.localBytes))
+                                                            },
+                                                            color = Dim,
+                                                            fontSize = 11.sp,
+                                                            fontFamily = FontFamily.Monospace,
+                                                            maxLines = 1,
+                                                        )
+                                                    }
+                                                    Box(
+                                                        modifier = Modifier
+                                                            .cardSurface(PillShape)
+                                                            .tactilePress { model.unpinKey(pin.key) }
+                                                            .padding(horizontal = 13.dp, vertical = 7.dp),
+                                                    ) {
+                                                        Text(
+                                                            text = "Remove",
+                                                            color = Warn,
+                                                            fontSize = 12.sp,
+                                                            fontWeight = FontWeight.Medium,
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                            if (pinnedItems.size > shownPins.size) {
+                                                Text(
+                                                    text = "+${pinnedItems.size - shownPins.size} more",
+                                                    color = Dim,
+                                                    fontSize = 11.5.sp,
+                                                )
+                                            }
+                                        }
+                                    }
+                                    Text(
+                                        text = "VOLUNTEER CACHE",
+                                        color = Dim,
+                                        fontSize = 10.5.sp,
+                                        fontFamily = FontFamily.Monospace,
                                     )
                                     Row(
                                         verticalAlignment = Alignment.Bottom,
@@ -939,6 +1038,12 @@ fun SettingsScreen(model: AppModel) {
                                         },
                                         subtle = true,
                                         modifier = Modifier.testTag(ContractIds.settingsCacheMaxGb),
+                                    )
+                                    Text(
+                                        text = "Space you lend to the network. Downloads don't count toward it.",
+                                        color = Dim,
+                                        fontSize = 12.5.sp,
+                                        lineHeight = 17.5.sp,
                                     )
                                     Row(
                                         modifier = Modifier.fillMaxWidth(),
@@ -997,6 +1102,39 @@ fun SettingsScreen(model: AppModel) {
                                             }
                                         }
                                     }
+                                    Text(
+                                        text = "Clear Cache frees the volunteer cache. It never removes downloads.",
+                                        color = Dim,
+                                        fontSize = 12.sp,
+                                        lineHeight = 16.sp,
+                                    )
+                                    stagedCopies?.takeIf { it.files > 0 }?.let { staged ->
+                                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                            Text(
+                                                text = "Downloaded files · ${formatBytes(staged.bytes)}",
+                                                color = Ink,
+                                                fontSize = 13.sp,
+                                                fontWeight = FontWeight.Medium,
+                                                style = TabularNumStyle,
+                                            )
+                                            if (staged.copyBytes > 0L) {
+                                                StagedFilesRow(
+                                                    text = "${formatBytes(staged.copyBytes)} also stored in full in your library.",
+                                                    action = "Delete Copies",
+                                                    onClick = { model.dropStagedCopies() },
+                                                )
+                                            }
+                                            val kept = staged.bytes - staged.copyBytes
+                                            if (kept > 0L) {
+                                                Text(
+                                                    text = "${formatBytes(kept)} kept because no complete library copy was found on this device.",
+                                                    color = Dim,
+                                                    fontSize = 12.sp,
+                                                    lineHeight = 16.sp,
+                                                )
+                                            }
+                                        }
+                                    }
                                     storageBreakdownError?.let {
                                         Text(it, color = Danger, fontSize = 12.sp)
                                     }
@@ -1029,7 +1167,7 @@ fun SettingsScreen(model: AppModel) {
                                                 )
                                             }
                                             Text(
-                                                text = "CORES (${report.totalCores}): owned ${formatBytes(report.owned.localBytes)} (${report.owned.nonEmptyCount}) · catalog ${formatBytes(report.cachedCatalog.localBytes)} (${report.cachedCatalog.nonEmptyCount}) · kept ${formatBytes(report.kept.localBytes)}",
+                                                text = "CORES (${report.totalCores}): owned ${formatBytes(report.owned.localBytes)} (${report.owned.nonEmptyCount}) · catalog ${formatBytes(report.cachedCatalog.localBytes)} (${report.cachedCatalog.nonEmptyCount}) · kept ${formatBytes(report.kept.localBytes)} · pinned ${formatBytes(report.pinned.localBytes)} (${report.pinned.nonEmptyCount})",
                                                 color = Ink,
                                                 fontSize = 11.5.sp,
                                                 fontFamily = FontFamily.Monospace,
@@ -1404,4 +1542,23 @@ private fun KeyField(value: String, singleLine: Boolean, onChange: (String) -> U
         colors = fieldColors(),
         modifier = Modifier.fillMaxWidth(),
     )
+}
+
+@Composable
+private fun StagedFilesRow(text: String, action: String, onClick: () -> Unit) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(text, color = Dim, fontSize = 12.sp, lineHeight = 16.sp, modifier = Modifier.weight(1f))
+        Box(
+            modifier = Modifier
+                .cardSurface(PillShape)
+                .tactilePress(onClick = onClick)
+                .padding(horizontal = 13.dp, vertical = 7.dp),
+        ) {
+            Text(action, color = Warn, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+        }
+    }
 }

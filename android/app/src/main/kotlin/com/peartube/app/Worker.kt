@@ -292,6 +292,29 @@ class Worker(context: Context) {
         return (call("storageBreakdown", JSONObject()) as? JSONObject) ?: JSONObject()
     }
 
+    suspend fun stagedCopies(drop: Boolean = false): StagedCopies? {
+        if (!supportsStorageBreakdown) return null
+        val res = call("stagedCopies", JSONObject().put("drop", drop)) as? JSONObject ?: return null
+        return StagedCopies.from(res)
+    }
+
+    /** Keeps [key] on this device (downloading it whole) or releases it back to the cache. Returns the new pinned state. */
+    suspend fun pin(key: String, on: Boolean): Boolean {
+        val res = call("pin", JSONObject().put("key", key).put("on", on)) as? JSONObject
+        return res?.optBoolean("pinned", on) ?: on
+    }
+
+    suspend fun pins(): List<PinnedItem> {
+        val list = call("pins", JSONObject()) as? JSONArray ?: return emptyList()
+        return List(list.length()) { PinnedItem.from(list.getJSONObject(it)) }
+    }
+
+    /** Moves owned media out of old store folders into the current store, then deletes the folders that finished. */
+    suspend fun reclaimLegacyStorage(dirs: List<String>): JSONObject {
+        val params = JSONObject().put("legacyDirs", JSONArray(dirs))
+        return (call("reclaimLegacyStorage", params) as? JSONObject) ?: JSONObject()
+    }
+
     suspend fun castStatus(): CastStatus =
         CastStatus.from(call("castStatus") as? JSONObject)
 

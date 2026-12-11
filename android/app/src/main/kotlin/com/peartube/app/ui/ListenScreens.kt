@@ -85,7 +85,9 @@ import com.peartube.app.MUSIC_MOODS
 import com.peartube.app.SuggestedSong
 import com.peartube.app.buildTrackRows
 import com.peartube.app.canonicalSongId
+import com.peartube.app.downloadingLabel
 import com.peartube.app.fold
+import com.peartube.app.isDownloading
 import com.peartube.app.isSaved
 import com.peartube.app.isYt
 import com.peartube.app.plural
@@ -1033,7 +1035,11 @@ private fun FlatTrackRow(
             val metaLine = listOfNotNull(
                 row.effectiveQualityLabel,
                 row.size.takeIf { it > 0L }?.let { formatBytes(it) },
-                if (!isSaved(row.entry)) "Streams over swarm" else null,
+                when {
+                    isDownloading(row.entry) -> downloadingLabel(listOf(row.entry))
+                    !isSaved(row.entry) -> "Streams over swarm"
+                    else -> null
+                },
             ).joinToString(" · ")
             if (metaLine.isNotEmpty()) {
                 Text(
@@ -1128,6 +1134,10 @@ fun AlbumDetailScreen(
     }
 
     val trackItems = remember(album) { album.toTrackItems() }
+    val albumEntries = remember(album) { album.items.map { it.entry }.filter { !it.locked } }
+    val albumDownloading = albumEntries.filter { isDownloading(it) }
+    val albumCanDownload = albumEntries.any { !it.local && !it.pinned }
+    val albumHasPins = albumEntries.any { it.pinned }
     val moreByArtist = remember(catalog, album) { catalog.albumsByArtist(album.artist, excludeKey = album.key) }
     val provenance = remember(album, status, probedMedia, mediaDeferred) {
         buildAlbumProvenance(
@@ -1279,6 +1289,25 @@ fun AlbumDetailScreen(
                                         text = { Text("Play last") },
                                         onClick = { moreMenu = false; model.music.playLast(trackItems, albumTitle) },
                                     )
+                                    if (albumCanDownload) {
+                                        DropdownMenuItem(
+                                            text = { Text("Download album") },
+                                            onClick = { moreMenu = false; model.pinEntries(albumEntries, on = true) },
+                                        )
+                                    }
+                                    if (albumDownloading.isNotEmpty()) {
+                                        DropdownMenuItem(
+                                            text = { Text(downloadingLabel(albumDownloading)) },
+                                            onClick = {},
+                                            enabled = false,
+                                        )
+                                    }
+                                    if (albumHasPins) {
+                                        DropdownMenuItem(
+                                            text = { Text("Remove download") },
+                                            onClick = { moreMenu = false; model.pinEntries(albumEntries, on = false) },
+                                        )
+                                    }
                                     album.items.firstOrNull()?.entry?.magnetUrl?.takeIf { it.isNotBlank() }?.let { link ->
                                         DropdownMenuItem(
                                             text = { Text("Copy link") },
@@ -1308,7 +1337,11 @@ fun AlbumDetailScreen(
                 val canDelete = status?.let { it.writable && it.channel.isNotEmpty() && it.channel == e.source } == true
                 val metaParts = listOfNotNull(
                     e.music?.artist?.takeIf { it.isNotBlank() && it != album.artist },
-                    if (!isSaved(e)) "Streams over swarm" else null,
+                    when {
+                        isDownloading(e) -> downloadingLabel(listOf(e))
+                        !isSaved(e) -> "Streams over swarm"
+                        else -> null
+                    },
                     if (isYt(e) && !album.isYoutubeOnly) "YouTube" else null,
                     if (item.copies > 1) "${item.copies} copies" else null,
                 ).joinToString(" · ")
@@ -1392,15 +1425,34 @@ fun AlbumDetailScreen(
                                 onClick = { rowMenu = false; model.music.playLast(listOf(trackItems[idx]), albumTitle) },
                             )
                             if (!e.locked) {
+                                if (!e.local && !e.pinned) {
+                                    DropdownMenuItem(
+                                        text = { Text("Download") },
+                                        onClick = { rowMenu = false; model.pinEntry(e) },
+                                    )
+                                }
+                                if (isDownloading(e)) {
+                                    DropdownMenuItem(
+                                        text = { Text(downloadingLabel(listOf(e))) },
+                                        onClick = {},
+                                        enabled = false,
+                                    )
+                                }
+                                if (e.pinned) {
+                                    DropdownMenuItem(
+                                        text = { Text("Remove download") },
+                                        onClick = { rowMenu = false; model.pinEntry(e, on = false) },
+                                    )
+                                }
                                 if (isDl) {
                                     DropdownMenuItem(
-                                        text = { Text("Cancel download") },
+                                        text = { Text("Stop saving to Downloads") },
                                         onClick = { rowMenu = false; model.cancelDownload(e.key) },
                                     )
                                 } else {
                                     DropdownMenuItem(
-                                        text = { Text("Download") },
-                                        onClick = { rowMenu = false; model.downloadEntry(e, trackName(e)) },
+                                        text = { Text("Save file to Downloads") },
+                                        onClick = { rowMenu = false; model.exportEntryToDownloads(e, trackName(e)) },
                                     )
                                 }
                             }

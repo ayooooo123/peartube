@@ -78,6 +78,7 @@ import com.peartube.app.SuggestedArtist
 import com.peartube.app.WatchProgress
 import com.peartube.app.imdbBackdropUrl
 import com.peartube.app.imdbPosterUrl
+import com.peartube.app.isDownloading
 import com.peartube.app.isSaved
 import com.peartube.app.plural
 import com.peartube.app.primaryEntryForVideo
@@ -184,7 +185,6 @@ private fun LibraryTitlePeekContent(
 ) {
     val haptics = LocalHapticFeedback.current
     val history by model.watchHistory.collectAsState()
-    val downloads by model.downloads.collectAsState()
     val isSeries = tile.kind == LibraryKind.Series
     val primaryEntry = remember(tile, history) { primaryEntryForVideo(tile, history) }
     val resumePos = primaryEntry?.let { history[it.key]?.takeIf { p -> p.partial }?.positionMs }
@@ -227,7 +227,7 @@ private fun LibraryTitlePeekContent(
         listOfNotNull(stateLabel, sizeText).joinToString(" · ")
     }
     val alreadySaved = savedAll || (primaryEntry != null && isSaved(primaryEntry))
-    val isDownloading = primaryEntry != null && primaryEntry.key in downloads
+    val pinning = primaryEntry != null && isDownloading(primaryEntry)
 
     val year = meta?.year?.takeIf { it.isNotBlank() } ?: tile.year
     val runtime = meta?.runtime?.takeIf { it.isNotBlank() }
@@ -338,16 +338,16 @@ private fun LibraryTitlePeekContent(
                 )
                 PeekGlassPillButton(
                     text = when {
-                        alreadySaved -> "Offline"
-                        isDownloading -> "Saving…"
+                        alreadySaved -> "Downloaded"
+                        pinning -> "Downloading…"
                         else -> "Download"
                     },
                     icon = if (alreadySaved) CheckIcon else DownloadIcon,
                     tint = if (alreadySaved) Accent else Ink,
-                    enabled = !alreadySaved && !isDownloading && primaryEntry != null,
+                    enabled = !alreadySaved && !pinning && primaryEntry != null,
                     onClick = {
                         if (primaryEntry != null) {
-                            model.downloadEntry(primaryEntry)
+                            model.pinEntry(primaryEntry)
                             onDismiss()
                         }
                     },

@@ -19,20 +19,41 @@ const ALLOWED_ACTIVE_FOLDERS = new Set([
   'peartube-cast'
 ])
 
+// Names the app itself creates in its storage folder (any other name is user-chosen or unknown, so it is redacted).
 const ALLOWED_STORAGE_ENTRIES = new Set([
   'corestore',
   'account-store',
   'meta-art-cache',
   'meta-card-cache',
+  'meta-detail-cache',
+  'meta-segments-cache',
+  'art-cache',
+  'torrent-cache',
+  'staging',
+  'youtube-work',
+  'soundcloud-work',
+  'rumble-work',
+  'ubit',
+  'plugins',
   'discover.json',
+  'discover.enc',
   'cache-lru.json',
   'kept-copies.json',
+  'pins.json',
   'identity.json',
   'settings.json',
   'jobs.json',
   'sources.json',
   'liked.json',
   'history.json',
+  'catalog-cache.json',
+  'catalog-cache.enc',
+  'magnet-index.json',
+  'media-checked.json',
+  'mirror-watch.json',
+  'meta-tombstones.json',
+  'cast-receivers.json',
+  'external-providers.json',
   'cast',
   'tmp',
   'db'
@@ -101,7 +122,7 @@ function addAutobeeDiscs(discs, bee) {
   }
 }
 
-function collectKnownSystemDiscs(ctx) {
+export function collectKnownSystemDiscs(ctx) {
   const discs = new Set()
   addAutobeeDiscs(discs, ctx.channel?.channel)
   for (const wc of ctx.channel?.writerCores?.values?.() || []) addCoreDisc(discs, wc)
@@ -216,6 +237,7 @@ function summarizeRocksdbUsage(raw) {
 
 function classifyCoreKind(ctx, sets, entry, keyHex, scopes) {
   if (keyHex && ctx.blobs.isOwnedBlob(keyHex)) return 'owned'
+  if (keyHex && ctx.blobs.isPinnedBlob(keyHex)) return 'pinned'
   if (keyHex && ctx.blobs.isKept(keyHex)) return 'kept'
   if (keyHex && sets.activeCatalogBlobs.has(keyHex)) return 'cachedCatalog'
   if (
@@ -359,6 +381,7 @@ async function inspectCoreBuckets(ctx, knownSystemDiscs, activeCatalogBlobs, buc
         signedBytes,
         localBytes,
         unavailable: isUnreadable,
+        writable: Boolean(info?.auth?.keyPair),
         scopes
       }
       records.push(rec)
@@ -391,6 +414,7 @@ async function inspectCoreBuckets(ctx, knownSystemDiscs, activeCatalogBlobs, buc
       localBytes,
       signedBytes: rec.signedBytes,
       ...(rec.unavailable ? { unavailable: true } : {}),
+      ...(rec.writable ? { writable: true } : {}),
       scopes: sanitizeScopeTypes(rec.scopes)
     })
   }
@@ -412,6 +436,7 @@ export async function inspectStorageBreakdown(ctx, { trackersDir = null, castDir
   const activeCatalogBlobs = collectActiveCatalogBlobs(ctx)
   const buckets = {
     owned: emptyBucket(false),
+    pinned: emptyBucket(false),
     kept: emptyBucket(false),
     cachedCatalog: emptyBucket(false),
     cachedLruUnindexed: emptyBucket(true),
@@ -435,6 +460,7 @@ export async function inspectStorageBreakdown(ctx, { trackersDir = null, castDir
 
   const accountedLogicalBytes =
     buckets.owned.localBytes +
+    buckets.pinned.localBytes +
     buckets.kept.localBytes +
     buckets.cachedCatalog.localBytes +
     buckets.cachedLruUnindexed.localBytes
@@ -460,6 +486,7 @@ export async function inspectStorageBreakdown(ctx, { trackersDir = null, castDir
       rocksdbDeadEstimateBytes,
       accountedLogicalBytes,
       ownedBytes: buckets.owned.localBytes,
+      pinnedBytes: buckets.pinned.localBytes,
       keptBytes: buckets.kept.localBytes,
       cachedCatalogBytes: buckets.cachedCatalog.localBytes,
       cachedLruUnindexedBytes: buckets.cachedLruUnindexed.localBytes,
@@ -481,6 +508,7 @@ export async function inspectStorageBreakdown(ctx, { trackersDir = null, castDir
       ...d,
       name: sanitizeTrackerDirName(d.name, labelState)
     })),
-    castDir: castDir ? safeDirStats(castDir) : null
+    castDir: castDir ? safeDirStats(castDir) : null,
+    orphanAdoption: ctx.blobs.orphanScanStats?.() ?? null
   }
 }

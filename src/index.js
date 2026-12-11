@@ -424,6 +424,7 @@ async function openNode(
     syncLocalChannel: ctx.blobs.syncLocalChannel,
     rechunkLegacyBlobs: ctx.blobs.rechunkLegacyBlobs,
     migrateLocalLibrary: ctx.migrator.migrateLocalLibrary,
+    reclaimLegacyStorage: ctx.migrator.reclaimLegacyStorage,
     unpublishSource: ctx.channel.unpublishSource,
     publishedSources: ctx.channel.publishedSources,
     addSource: ctx.sources.addSource,
@@ -453,13 +454,11 @@ async function openNode(
     lookupContent: ctx.net.lookupContent,
     releaseContent: ctx.net.releaseContent,
     entryHealth: ctx.blobs.entryHealth,
-    // Bytes of a file this node holds now, without asking any peer.
-    heldBytes: async (entry) =>
-      ctx.blobs.isOwnedBlob(entry.blobs)
-        ? entry.size
-        : ctx.blobs.entryCachedBytes(ctx.blobs.blobCores.get(entry.blobs), entry),
+    heldBytes: ctx.blobs.heldBytes,
     adoptOwned: ctx.blobs.adoptOwned,
     keepCopy: ctx.blobs.keepCopy,
+    pin: ctx.blobs.pin,
+    pins: ctx.blobs.listPins,
     identity,
     ensureVault,
     reopenVaultKey: ctx.identity.reopenVaultKey,

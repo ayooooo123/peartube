@@ -205,10 +205,13 @@ export function createCatalog(ctx) {
         title: cleanText(entry.title, entry.id),
         size: entry.size,
         sha256: entry.sha256,
+        // On this device for good: owned, or a pinned/kept copy that is whole. A whole stream in the volunteer
+        // cache is not: the next eviction pass may take it.
         local:
           Boolean(owned) ||
-          ((ctx.blobs.slotSet.has(entry.blobs) || ctx.blobs.isKept(entry.blobs)) &&
+          ((ctx.blobs.slotSet.has(entry.blobs) || ctx.blobs.isHeldBlob(entry.blobs)) &&
             cached >= entry.size),
+        pinned: ctx.blobs.isPinnedKey(key),
         cachedBytes: cached,
         private: isPrivateEntry,
         epoch: entry.epoch || 0,
@@ -425,6 +428,7 @@ export function createCatalog(ctx) {
         size: entry.size,
         sha256: entry.sha256,
         local: ctx.blobs.isOwnedBlob(entry.blobs),
+        pinned: ctx.blobs.isPinnedKey(key),
         cachedBytes: await ctx.blobs.entryCachedBytes(ctx.blobs.blobCores.get(entry.blobs), entry),
         private: false,
         epoch: 0,

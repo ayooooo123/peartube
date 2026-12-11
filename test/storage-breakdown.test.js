@@ -722,19 +722,12 @@ test(
     const pubDir = join(temp, 'publisher')
     const viewerDir = join(temp, 'viewer')
     const outsideDir = join(temp, 'outside')
-    const outsideNestedTrackers = join(outsideDir, 'nested-trackers')
-    const outsideNestedCast = join(outsideDir, 'nested-cast')
     const trackersLink = join(temp, 'trackers-link')
     const castLink = join(temp, 'cast-link')
-    const ancestorLink = join(temp, 'ancestor-link')
-    mkdirSync(join(outsideNestedTrackers, 'sub'), { recursive: true })
-    mkdirSync(outsideNestedCast, { recursive: true })
+    mkdirSync(outsideDir, { recursive: true })
     writeFileSync(join(outsideDir, 'secret.bin'), randomBytes(64 * 1024))
-    writeFileSync(join(outsideNestedTrackers, 'sub', 'nested.bin'), randomBytes(32 * 1024))
-    writeFileSync(join(outsideNestedCast, 'nested.bin'), randomBytes(32 * 1024))
     symlinkSync(outsideDir, trackersLink)
     symlinkSync(outsideDir, castLink)
-    symlinkSync(outsideDir, ancestorLink)
     const testnet = await createTestnet(3)
     let pub = null
     let viewer = null
@@ -820,7 +813,7 @@ test(
       'legacy custom core alias never leaks verbatim into report'
     )
 
-    // Symlinked scan roots, symlinked ancestors, and symlinked children must not escape.
+    // Symlinked scan roots and symlinked children must not escape.
     assert.deepEqual(report.trackersDirs, [], 'symlinked trackersDir root skipped')
     assert.equal(report.castDir?.bytes, 0, 'symlinked castDir root reports 0 bytes')
     assert.equal(report.castDir?.files, 0, 'symlinked castDir root reports 0 files')
@@ -838,12 +831,6 @@ test(
         'platforms without kernel /proc/self/fd fail closed with available=false'
       )
     }
-    const ancestorReport = await viewer.storageBreakdown({
-      trackersDir: join(ancestorLink, 'nested-trackers'),
-      castDir: join(ancestorLink, 'nested-cast')
-    })
-    assert.deepEqual(ancestorReport.trackersDirs, [], 'symlinked trackersDir ancestor skipped')
-    assert.equal(ancestorReport.castDir?.bytes, 0, 'symlinked castDir ancestor skipped')
 
     // Missing O_NOFOLLOW / O_DIRECTORY flags must fail closed with available=false (never OR with 0).
     const noFlagsScanner = createDirScanner({ constants: { O_RDONLY: 0 } })
@@ -863,8 +850,8 @@ test(
       'scanDbDir fails closed when strict open flags are unavailable'
     )
 
-    // Kernel-fd /proc/self/fd traversal test: real OS on Linux, plus deterministic transient
-    // symlink swap and allowlisted /data/user/0 -> /data/data hop via mock kernel fd table.
+    // Kernel-fd /proc/self/fd traversal test: real OS on Linux, plus a deterministic transient
+    // symlink swap via a mock kernel fd table.
     if (isDirScanSupported()) {
       const swapTarget = join(temp, 'swap-target')
       const swapMoved = join(temp, 'swap-moved')
@@ -891,17 +878,13 @@ test(
       assert.equal(swappedOnce, true, 'real Linux mid-scan swap hook executed')
     }
 
-    // Simulated /proc/self/fd kernel fd table proves allowlisted /data/user/0 -> /data/data hop
-    // works and any transient child symlink swap triggers ELOOP and contributes 0 bytes.
+    // Simulated /proc/self/fd kernel fd table: the scan opens the app dir itself (never `/`, which an Android app
+    // cannot read), and any transient child symlink swap triggers ELOOP and contributes 0 bytes.
     {
       const tree = {
-        '/': { type: 'dir', ino: 1, children: ['data', 'outside'] },
+        '/proc/self/fd': { type: 'dir', ino: 50, children: [] },
         '/outside': { type: 'dir', ino: 2, children: ['secret.bin'] },
         '/outside/secret.bin': { type: 'file', ino: 3, size: 9999 },
-        '/data': { type: 'dir', ino: 4, children: ['data', 'user'] },
-        '/data/user': { type: 'dir', ino: 5, children: ['0'] },
-        '/data/user/0': { type: 'symlink', ino: 6, target: '/data/data' },
-        '/data/data': { type: 'dir', ino: 7, children: ['app'] },
         '/data/data/app': { type: 'dir', ino: 8, children: ['ok.bin', 'swapdir'] },
         '/data/data/app/ok.bin': { type: 'file', ino: 9, size: 777 },
         '/data/data/app/swapdir': { type: 'dir', ino: 10, children: ['inner.bin'] },
@@ -911,14 +894,14 @@ test(
       const openFds = new Map()
       let swappedCount = 0
       const resolveProcPath = (p) => {
-        if (p === '/') return '/'
+        if (!p.startsWith('/proc/self/fd/')) return p
         const m = /^\/proc\/self\/fd\/(\d+)(?:\/(.*))?$/.exec(p)
         assert.ok(m, `unexpected unbound pathname access: ${p}`)
         const base = openFds.get(Number(m[1]))
         assert.ok(base, `invalid fd in ${p}`)
         const rest = m[2]
         if (!rest || rest === '.') return base
-        return base === '/' ? `/${rest}` : `${base}/${rest}`
+        return `${base}/${rest}`
       }
       const mkStat = (node) => ({
         dev: 1,
@@ -931,7 +914,6 @@ test(
       const makeSimScanner = (symlinkErrCode) => {
         let swapped = false
         return createDirScanner({
-          platform: 'linux',
           constants: { O_RDONLY: 0, O_NOFOLLOW: 0x20000, O_DIRECTORY: 0x10000 },
           openSync: (p, flags) => {
             assert.ok((flags & 0x20000) !== 0 && (flags & 0x10000) !== 0, 'strict flags passed')
@@ -956,20 +938,12 @@ test(
             if (!node) throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' })
             return mkStat(node)
           },
-          readlinkSync: (p) => {
-            const target = resolveProcPath(p)
-            const node = tree[target]
-            if (!node || node.type !== 'symlink') {
-              throw Object.assign(new Error('EINVAL'), { code: 'EINVAL' })
-            }
-            return node.target
-          },
           readdirSync: (p) => {
             const target = resolveProcPath(p)
             const node = tree[target]
             const names = [...node.children]
             const out = names.map((name) => {
-              const child = tree[target === '/' ? `/${name}` : `${target}/${name}`]
+              const child = tree[`${target}/${name}`]
               return {
                 name,
                 isDirectory: () => child.type === 'dir',
@@ -992,9 +966,9 @@ test(
         tree['/data/data/app/swapdir'] = { type: 'dir', ino: 10, children: ['inner.bin'] }
         const simScanner = makeSimScanner(symlinkErrCode)
         assert.deepEqual(
-          simScanner.safeDirStats('/data/user/0/app'),
+          simScanner.safeDirStats('/data/data/app'),
           { available: true, bytes: 777, files: 1 },
-          `AOSP /data/user/0 hop succeeds under ${symlinkErrCode} while transient symlink swap contributes 0 bytes`
+          `app dir scan succeeds under ${symlinkErrCode} while transient symlink swap contributes 0 bytes`
         )
         assert.deepEqual(
           simScanner.safeDirStats('/data/data/app/ok.bin'),

@@ -9,6 +9,7 @@ class MediaPlaybackServiceContractTest {
     private class FakeMediaBridge(
         var startFgsResult: Boolean = true,
         var promoteResult: Boolean = true,
+        var promoteFallbackResult: Boolean = false,
         var nowMs: Long = 10_000L,
     ) : MediaForegroundBridge {
         val events = mutableListOf<String>()
@@ -25,6 +26,15 @@ class MediaPlaybackServiceContractTest {
         override fun promoteToForeground(snapshot: MediaSessionSnapshot): Boolean {
             events += "startForeground:${snapshot.title.ifBlank { "PearTube" }}"
             return promoteResult
+        }
+
+        override fun promoteToForegroundFallback(): Boolean {
+            events += "startForeground:fallback"
+            return promoteFallbackResult
+        }
+
+        override fun cleanupUnpromotedResources() {
+            events += "cleanupUnpromoted"
         }
 
         override fun applyActiveSnapshot(snapshot: MediaSessionSnapshot, forceNotification: Boolean) {
@@ -48,6 +58,7 @@ class MediaPlaybackServiceContractTest {
     private class FakeTransferBridge(
         var startFgsResult: Boolean = true,
         var promoteResult: Boolean = true,
+        var promoteFallbackResult: Boolean = false,
     ) : TransferForegroundBridge {
         val events = mutableListOf<String>()
 
@@ -63,6 +74,15 @@ class MediaPlaybackServiceContractTest {
         override fun promoteToForeground(payload: TransferNotificationPayload): Boolean {
             events += "startForeground:${payload.title}"
             return promoteResult
+        }
+
+        override fun promoteToForegroundFallback(): Boolean {
+            events += "startForeground:fallback"
+            return promoteFallbackResult
+        }
+
+        override fun cleanupUnpromotedResources() {
+            events += "cleanupUnpromoted"
         }
 
         override fun updateNotification(payload: TransferNotificationPayload) {
@@ -147,9 +167,43 @@ class MediaPlaybackServiceContractTest {
     }
 
     @Test
-    fun failedStartForegroundKeepsPendingAndDoesNotStopBeforePromotionSucceeds() {
+    fun primaryPromotionFailureFallsBackToMinimalStartForegroundInSameOnStartCommand() {
         val coordinator = MediaForegroundCoordinator()
-        val bridge = FakeMediaBridge(promoteResult = false)
+        val bridge = FakeMediaBridge(promoteResult = false, promoteFallbackResult = true)
+        val instanceA = Any()
+
+        coordinator.onSync(activeTrack, bridge)
+        coordinator.onSync(inactiveTrack, bridge)
+        coordinator.onServiceCreated(instanceA)
+        coordinator.onStartCommand(
+            MediaPlaybackService.ACTION_SYNC,
+            isVideoNow = false,
+            bridge = bridge,
+            instanceToken = instanceA,
+        )
+
+        // Minimal fallback startForeground() completes promotion inside the SAME onStartCommand(),
+        // then stops cleanly without waiting for any second onStartCommand().
+        assertEquals(
+            listOf(
+                "startForegroundService",
+                "startForeground:PearTube",
+                "startForeground:fallback",
+                "stopForeground",
+                "stopSelf",
+            ),
+            bridge.events,
+        )
+        assertFalse(coordinator.foregroundStartPending)
+        assertFalse(coordinator.isForegroundStarted)
+        assertFalse(coordinator.promotionFailed)
+        assertFalse(coordinator.running)
+    }
+
+    @Test
+    fun definitivePromotionFailureCleansUpWithoutWedgingSubsequentActiveOrInactiveSyncs() {
+        val coordinator = MediaForegroundCoordinator()
+        val bridge = FakeMediaBridge(promoteResult = false, promoteFallbackResult = false)
         val instanceA = Any()
 
         coordinator.onSync(activeTrack, bridge)
@@ -161,42 +215,63 @@ class MediaPlaybackServiceContractTest {
             instanceToken = instanceA,
         )
 
-        assertEquals(
-            listOf("startForegroundService", "startForeground:Track One"),
-            bridge.events,
-        )
-        assertTrue(coordinator.foregroundStartPending)
-        assertFalse(coordinator.isForegroundStarted)
-        assertTrue(coordinator.running)
-
-        // Inactive sync while promotion is still unfulfilled must still not call stopSelf/stopService.
-        coordinator.onSync(inactiveTrack, bridge)
-        assertEquals(
-            listOf("startForegroundService", "startForeground:Track One"),
-            bridge.events,
-        )
-
-        // Once a retry promotion succeeds, teardown proceeds cleanly with stopForeground + stopSelf.
-        bridge.promoteResult = true
-        coordinator.onStartCommand(
-            MediaPlaybackService.ACTION_SYNC,
-            isVideoNow = false,
-            bridge = bridge,
-            instanceToken = instanceA,
-        )
+        // Both primary and fallback failed: pending is cleared (not wedged), local resources cleaned,
+        // and stopSelf is NOT called prematurely while fgRequired may still be armed.
         assertEquals(
             listOf(
                 "startForegroundService",
                 "startForeground:Track One",
-                "startForeground:PearTube",
-                "stopForeground",
-                "stopSelf",
+                "startForeground:fallback",
+                "cleanupUnpromoted",
             ),
             bridge.events,
         )
         assertFalse(coordinator.foregroundStartPending)
         assertFalse(coordinator.isForegroundStarted)
         assertFalse(coordinator.running)
+        assertTrue(coordinator.promotionFailed)
+
+        // Next active sync retries promotion directly on the live service instance without requiring
+        // an unscheduled second onStartCommand() from Android.
+        bridge.promoteResult = true
+        coordinator.onSync(activeTrack, bridge)
+        assertEquals(
+            listOf(
+                "startForegroundService",
+                "startForeground:Track One",
+                "startForeground:fallback",
+                "cleanupUnpromoted",
+                "startForeground:Track One",
+                "apply:Track One:true",
+            ),
+            bridge.events,
+        )
+        assertTrue(coordinator.isForegroundStarted)
+        assertTrue(coordinator.running)
+        assertFalse(coordinator.promotionFailed)
+
+        // Subsequent inactive sync stops foreground cleanly.
+        coordinator.onSync(inactiveTrack, bridge)
+        assertEquals("stopSelf", bridge.events.last())
+        assertEquals("stopForeground", bridge.events[bridge.events.size - 2])
+
+        // Verify inactive sync after definitive failure + framework destroy does not wedge next start.
+        val coord2 = MediaForegroundCoordinator()
+        val bridge2 = FakeMediaBridge(promoteResult = false, promoteFallbackResult = false)
+        val inst1 = Any()
+        coord2.onSync(activeTrack, bridge2)
+        coord2.onServiceCreated(inst1)
+        coord2.onStartCommand(MediaPlaybackService.ACTION_SYNC, false, bridge2, inst1)
+        coord2.onSync(inactiveTrack, bridge2)
+        assertFalse(coord2.foregroundStartPending)
+        assertFalse(coord2.promotionFailed)
+        assertFalse(bridge2.events.contains("stopSelf"))
+        assertFalse(bridge2.events.contains("stopService"))
+        coord2.onServiceDestroyed(inst1)
+        bridge2.promoteResult = true
+        coord2.onSync(activeTrack, bridge2)
+        assertTrue(coord2.foregroundStartPending)
+        assertEquals("startForegroundService", bridge2.events.last())
     }
 
     @Test
@@ -385,17 +460,24 @@ class MediaPlaybackServiceContractTest {
         assertTrue(coordinator.foregroundStartPending)
         assertTrue(coordinator.running)
 
-        // Failed promotion on Instance B must keep pending armed without stopping early.
+        // Definitive promotion failure on Instance B clears pending and releases wake lock without
+        // premature stopSelf, and next active sync retries directly on live instance B without needing
+        // a second onStartCommand().
         bridge.promoteResult = false
+        bridge.promoteFallbackResult = false
         coordinator.onServiceCreated(instanceB)
         coordinator.onStartCommand(TransferService.ACTION_SYNC, job, bridge, instanceB)
-        assertTrue(coordinator.foregroundStartPending)
+        assertFalse(coordinator.foregroundStartPending)
         assertFalse(coordinator.isForegroundStarted)
+        assertTrue(coordinator.promotionFailed)
+        assertEquals("cleanupUnpromoted", bridge.events.last())
 
-        // Retry promotion succeeds and handles pending cancel cleanly.
+        // Retry succeeds on next active sync, then cancel stops cleanly.
         bridge.promoteResult = true
+        coordinator.onSync(job, bridge)
+        assertTrue(coordinator.isForegroundStarted)
+        assertFalse(coordinator.promotionFailed)
         coordinator.onSync(null, bridge)
-        coordinator.onStartCommand(TransferService.ACTION_SYNC, job, bridge, instanceB)
         assertFalse(coordinator.foregroundStartPending)
         assertFalse(coordinator.isForegroundStarted)
         assertFalse(coordinator.running)

@@ -26,6 +26,8 @@ internal interface TransferForegroundBridge {
     fun startForegroundServiceSync(payload: TransferNotificationPayload): Boolean
     fun stopServiceDirect()
     fun promoteToForeground(payload: TransferNotificationPayload): Boolean
+    fun promoteToForegroundFallback(): Boolean
+    fun cleanupUnpromotedResources()
     fun updateNotification(payload: TransferNotificationPayload)
     fun stopForegroundAndSelf(wasForeground: Boolean)
 }
@@ -52,6 +54,10 @@ internal class TransferForegroundCoordinator {
         private set
 
     @Volatile
+    var promotionFailed: Boolean = false
+        private set
+
+    @Volatile
     private var lastKey: String = ""
 
     @Volatile
@@ -74,6 +80,11 @@ internal class TransferForegroundCoordinator {
                 stopNow(bridge)
                 return
             }
+            if (promotionFailed) {
+                promotionFailed = false
+                bridge.cleanupUnpromotedResources()
+                return
+            }
             if (running) {
                 running = false
                 activeInstanceToken = null
@@ -94,6 +105,20 @@ internal class TransferForegroundCoordinator {
         if (foregroundStartPending) {
             return
         }
+        if (promotionFailed && activeInstanceToken != null) {
+            val promoted = bridge.promoteToForeground(payload) || bridge.promoteToForegroundFallback()
+            if (promoted) {
+                promotionFailed = false
+                isForegroundStarted = true
+                running = true
+                bridge.updateNotification(payload)
+            } else {
+                lastKey = ""
+                bridge.cleanupUnpromotedResources()
+            }
+            return
+        }
+        promotionFailed = false
 
         val nextGeneration = startGeneration + 1L
         startGeneration = nextGeneration
@@ -112,6 +137,7 @@ internal class TransferForegroundCoordinator {
         activeInstanceToken = instanceToken
         activeInstanceGeneration = startGeneration
         isForegroundStarted = false
+        promotionFailed = false
     }
 
     fun onStartCommand(
@@ -128,12 +154,18 @@ internal class TransferForegroundCoordinator {
             foregroundStartPending || (!isForegroundStarted && action != TransferService.ACTION_STOP)
         if (needsPromotion) {
             val promoPayload = pendingPayload ?: intentPayload
-            val promoted = bridge.promoteToForeground(promoPayload)
+            val promoted =
+                bridge.promoteToForeground(promoPayload) || bridge.promoteToForegroundFallback()
             if (!promoted) {
+                foregroundStartPending = false
                 isForegroundStarted = false
+                running = false
+                promotionFailed = true
                 lastKey = ""
+                bridge.cleanupUnpromotedResources()
                 return
             }
+            promotionFailed = false
             foregroundStartPending = false
             isForegroundStarted = true
             running = true
@@ -153,6 +185,7 @@ internal class TransferForegroundCoordinator {
         }
         activeInstanceToken = null
         isForegroundStarted = false
+        promotionFailed = false
         lastKey = ""
         if (startGeneration == activeInstanceGeneration) {
             running = false
@@ -162,6 +195,7 @@ internal class TransferForegroundCoordinator {
 
     private fun stopNow(bridge: TransferForegroundBridge) {
         running = false
+        promotionFailed = false
         lastKey = ""
         val wasFg = isForegroundStarted
         isForegroundStarted = false
@@ -212,7 +246,22 @@ class TransferService : Service() {
     internal fun promoteToForeground(payload: TransferNotificationPayload): Boolean {
         acquireWakeLock()
         val notification = buildNotification(payload.title, payload.detail, payload.progress)
-        return try {
+        return startForegroundWithNotification(notification, "primary")
+    }
+
+    internal fun promoteToForegroundFallback(): Boolean {
+        acquireWakeLock()
+        val minimal = NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(R.mipmap.ic_launcher)
+            .setContentTitle("PearTube")
+            .setOngoing(true)
+            .setSilent(true)
+            .build()
+        return startForegroundWithNotification(minimal, "fallback")
+    }
+
+    private fun startForegroundWithNotification(notification: Notification, kind: String): Boolean =
+        try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 startForeground(
                     NOTIFICATION_ID,
@@ -224,10 +273,13 @@ class TransferService : Service() {
             }
             true
         } catch (err: Exception) {
-            Log.w(TAG, "startForeground failed for transfer service", err)
+            Log.w(TAG, "startForeground ($kind) failed for transfer service", err)
             releaseWakeLock()
             false
         }
+
+    internal fun cleanupUnpromotedResources() {
+        releaseWakeLock()
     }
 
     internal fun updateNotification(payload: TransferNotificationPayload) {
@@ -384,6 +436,13 @@ class TransferService : Service() {
 
             override fun promoteToForeground(payload: TransferNotificationPayload): Boolean =
                 service?.promoteToForeground(payload) ?: false
+
+            override fun promoteToForegroundFallback(): Boolean =
+                service?.promoteToForegroundFallback() ?: false
+
+            override fun cleanupUnpromotedResources() {
+                service?.cleanupUnpromotedResources()
+            }
 
             override fun updateNotification(payload: TransferNotificationPayload) {
                 service?.updateNotification(payload)

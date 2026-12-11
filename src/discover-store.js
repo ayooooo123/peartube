@@ -149,23 +149,30 @@ export function createDiscoverStore({
   }
 
   let encryptedBlocked = false
+  // Only allow unlinking discover.json after plaintext was successfully read and merged into a durable discover.enc save.
+  let plaintextMerged = false
 
   function loadInitial() {
     if (!isVaultConfigured()) return loadPlaintextCreators(file).creators
     if (isVaultLocked()) {
       // Never delete discover.json while locked: discover.enc may be corrupt, unreadable, or stale.
+      plaintextMerged = false
       return []
     }
     const encRes = loadEncryptedCreators(encFile, decryptAtRest)
     const plainRes = loadPlaintextCreators(file)
     if (!encRes.ok || !plainRes.ok) {
       if (!encRes.ok) encryptedBlocked = true
+      plaintextMerged = false
       return mergeCreatorLists(encRes.creators, plainRes.creators, maxCreators)
     }
     encryptedBlocked = false
     const merged = mergeCreatorLists(encRes.creators, plainRes.creators, maxCreators)
     if (saveEncryptedCreators(encFile, merged, encryptAtRest)) {
+      plaintextMerged = true
       removePlaintext()
+    } else {
+      plaintextMerged = false
     }
     return merged
   }
@@ -180,7 +187,7 @@ export function createDiscoverStore({
       return false
     }
     if (!isVaultLocked() && saveEncryptedCreators(encFile, creators, encryptAtRest)) {
-      removePlaintext()
+      if (plaintextMerged) removePlaintext()
       return true
     }
     return false
@@ -192,6 +199,7 @@ export function createDiscoverStore({
     const plainRes = loadPlaintextCreators(file)
     if (!encRes.ok || !plainRes.ok) {
       if (!encRes.ok) encryptedBlocked = true
+      plaintextMerged = false
       return mergeCreatorLists(
         currentCreators,
         mergeCreatorLists(encRes.creators, plainRes.creators, maxCreators),
@@ -204,14 +212,21 @@ export function createDiscoverStore({
       mergeCreatorLists(encRes.creators, plainRes.creators, maxCreators),
       maxCreators
     )
-    if (saveEncryptedCreators(encFile, merged, encryptAtRest)) removePlaintext()
+    if (saveEncryptedCreators(encFile, merged, encryptAtRest)) {
+      plaintextMerged = true
+      removePlaintext()
+    } else {
+      plaintextMerged = false
+    }
     return merged
   }
 
   function flushBeforeLock(currentCreators) {
     if (encryptedBlocked) return
     if (isVaultConfigured() && !isVaultLocked() && currentCreators.length > 0) {
-      if (saveEncryptedCreators(encFile, currentCreators, encryptAtRest)) removePlaintext()
+      if (saveEncryptedCreators(encFile, currentCreators, encryptAtRest) && plaintextMerged) {
+        removePlaintext()
+      }
     }
   }
 

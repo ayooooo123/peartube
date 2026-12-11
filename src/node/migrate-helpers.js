@@ -1,9 +1,41 @@
 import { lstatSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { Readable } from 'streamx'
+import { HEX48 } from '../crypto-primitives.js'
 import { HEX64 } from '../protocol.js'
 import { readJsonState } from '../state-file.js'
 import { logger } from '#logger'
+
+const VAULT_VERSION = 1
+
+function isValidOptionalFounded(val) {
+  if (val === undefined || val === '') return true
+  if (typeof val !== 'string') return false
+  return HEX64.test(val.trim().toLowerCase())
+}
+
+function isValidIdentityForDiscovery(val) {
+  return (
+    val !== null &&
+    typeof val === 'object' &&
+    !Array.isArray(val) &&
+    isValidOptionalFounded(val.founded)
+  )
+}
+
+function isValidVaultForDiscovery(val) {
+  return (
+    val !== null &&
+    typeof val === 'object' &&
+    !Array.isArray(val) &&
+    val.v === VAULT_VERSION &&
+    typeof val.nonce === 'string' &&
+    HEX48.test(val.nonce.trim().toLowerCase()) &&
+    typeof val.ct === 'string' &&
+    val.ct.length > 0 &&
+    isValidOptionalFounded(val.founded)
+  )
+}
 
 export const WORKLET_READ_STORAGE_OPTS = {
   writeBufferSize: 4 * 1024 * 1024,
@@ -26,10 +58,10 @@ export function readFoundedFromDir(dir) {
     const raw = readJsonState(join(dir, 'identity.json'), {
       onMissing: () => null,
       quarantine: false,
-      validate: (val) => val !== null && typeof val === 'object' && !Array.isArray(val)
+      validate: isValidIdentityForDiscovery
     })
-    if (typeof raw?.founded === 'string' && HEX64.test(raw.founded)) {
-      founded = raw.founded.toLowerCase()
+    if (typeof raw?.founded === 'string' && raw.founded.trim()) {
+      founded = raw.founded.trim().toLowerCase()
     }
   } catch (err) {
     errors.push(`legacy identity.json read failed: ${err?.message || err}`)
@@ -38,11 +70,10 @@ export function readFoundedFromDir(dir) {
     const rawVault = readJsonState(join(dir, 'vault.enc'), {
       onMissing: () => null,
       quarantine: false,
-      validate: (val) =>
-        Boolean(val && typeof val === 'object' && !Array.isArray(val) && typeof val.v === 'number')
+      validate: isValidVaultForDiscovery
     })
-    if (!founded && typeof rawVault?.founded === 'string' && HEX64.test(rawVault.founded)) {
-      founded = rawVault.founded.toLowerCase()
+    if (!founded && typeof rawVault?.founded === 'string' && rawVault.founded.trim()) {
+      founded = rawVault.founded.trim().toLowerCase()
     }
   } catch (err) {
     errors.push(`legacy vault.enc read failed: ${err?.message || err}`)

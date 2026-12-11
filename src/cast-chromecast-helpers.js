@@ -67,7 +67,16 @@ export function parseReceiverStatus(status) {
   }
   const apps = status.applications
   if (!Array.isArray(apps)) return { valid: false, app: null }
-  if (apps.some((a) => !a || typeof a !== 'object' || Array.isArray(a))) {
+  if (
+    apps.some(
+      (a) =>
+        !a ||
+        typeof a !== 'object' ||
+        Array.isArray(a) ||
+        typeof a.appId !== 'string' ||
+        !a.appId.trim()
+    )
+  ) {
     return { valid: false, app: null }
   }
   const app = apps.find((a) => a.appId === APP.DASHCAST) || null

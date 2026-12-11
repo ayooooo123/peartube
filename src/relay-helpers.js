@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import b4a from 'b4a'
 import { followedSources } from './index.js'
-import { publicJob } from './acquire.js'
+import { publicJob, validateJobList } from './acquire.js'
 import { createMetaMirror } from './meta-mirror.js'
 import { readJsonState, writeJsonState } from './state-file.js'
 
@@ -126,7 +126,7 @@ export function createRelayPersistence({ storage, env, cfg, getNode }) {
   function fallbackJobs() {
     return readRelayJson(
       jobsFile,
-      { onMissing: () => [], quarantine: false, validate: Array.isArray },
+      { onMissing: () => [], quarantine: false, validate: validateJobList },
       'jobs.json'
     ).map(publicJob)
   }

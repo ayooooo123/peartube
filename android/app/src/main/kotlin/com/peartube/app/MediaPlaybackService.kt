@@ -63,6 +63,8 @@ internal interface MediaForegroundBridge {
     fun startForegroundServiceSync(): Boolean
     fun stopServiceDirect()
     fun promoteToForeground(snapshot: MediaSessionSnapshot): Boolean
+    fun promoteToForegroundFallback(): Boolean
+    fun cleanupUnpromotedResources()
     fun applyActiveSnapshot(snapshot: MediaSessionSnapshot, forceNotification: Boolean)
     fun stopForegroundAndSelf(wasForeground: Boolean)
     fun dispatchMediaAction(action: MediaAction)
@@ -95,6 +97,10 @@ internal class MediaForegroundCoordinator(
         private set
 
     @Volatile
+    var promotionFailed: Boolean = false
+        private set
+
+    @Volatile
     private var lastStructuralKey: String = ""
 
     @Volatile
@@ -122,6 +128,11 @@ internal class MediaForegroundCoordinator(
                 stopNow(bridge)
                 return
             }
+            if (promotionFailed) {
+                promotionFailed = false
+                bridge.cleanupUnpromotedResources()
+                return
+            }
             if (running) {
                 running = false
                 activeInstanceToken = null
@@ -147,6 +158,20 @@ internal class MediaForegroundCoordinator(
         if (foregroundStartPending) {
             return
         }
+        if (promotionFailed && activeInstanceToken != null) {
+            val promoted = bridge.promoteToForeground(snapshot) || bridge.promoteToForegroundFallback()
+            if (promoted) {
+                promotionFailed = false
+                isForegroundStarted = true
+                running = true
+                bridge.applyActiveSnapshot(snapshot, forceNotification = true)
+            } else {
+                lastStructuralKey = ""
+                bridge.cleanupUnpromotedResources()
+            }
+            return
+        }
+        promotionFailed = false
 
         val nextGeneration = startGeneration + 1L
         startGeneration = nextGeneration
@@ -165,6 +190,7 @@ internal class MediaForegroundCoordinator(
         activeInstanceToken = instanceToken
         activeInstanceGeneration = startGeneration
         isForegroundStarted = false
+        promotionFailed = false
     }
 
     fun onStartCommand(
@@ -186,14 +212,21 @@ internal class MediaForegroundCoordinator(
             } else {
                 MediaSessionSnapshot(active = true, title = "PearTube")
             }
-            val promoted = bridge.promoteToForeground(promoSnapshot)
+            val promoted =
+                bridge.promoteToForeground(promoSnapshot) || bridge.promoteToForegroundFallback()
             if (!promoted) {
-                // Do not treat an unsuccessful startForeground() as satisfying a pending framework
-                // obligation, and do not tear down while fgRequired may still be armed.
+                // Both primary and minimal fallback startForeground() failed. Clear pending so
+                // future active/inactive syncs do not wedge waiting for a second onStartCommand(),
+                // release local resources, and avoid stopSelf() while fgRequired may still be armed.
+                foregroundStartPending = false
                 isForegroundStarted = false
+                running = false
+                promotionFailed = true
                 lastStructuralKey = ""
+                bridge.cleanupUnpromotedResources()
                 return
             }
+            promotionFailed = false
             foregroundStartPending = false
             isForegroundStarted = true
             running = true
@@ -251,6 +284,7 @@ internal class MediaForegroundCoordinator(
         }
         activeInstanceToken = null
         isForegroundStarted = false
+        promotionFailed = false
         lastStructuralKey = ""
         if (startGeneration == activeInstanceGeneration) {
             running = false
@@ -260,6 +294,7 @@ internal class MediaForegroundCoordinator(
 
     private fun stopNow(bridge: MediaForegroundBridge) {
         running = false
+        promotionFailed = false
         lastStructuralKey = ""
         val wasForeground = isForegroundStarted
         isForegroundStarted = false
@@ -475,9 +510,20 @@ class MediaPlaybackService : Service() {
         }
     }
 
-    internal fun promoteToForeground(snapshot: MediaSessionSnapshot): Boolean {
-        val notification = buildNotification(snapshot)
-        return try {
+    internal fun promoteToForeground(snapshot: MediaSessionSnapshot): Boolean =
+        startForegroundWithNotification(buildNotification(snapshot), "primary")
+
+    internal fun promoteToForegroundFallback(): Boolean {
+        val minimal = Notification.Builder(this, CHANNEL_ID)
+            .setSmallIcon(R.mipmap.ic_launcher)
+            .setContentTitle("PearTube")
+            .setOngoing(true)
+            .build()
+        return startForegroundWithNotification(minimal, "fallback")
+    }
+
+    private fun startForegroundWithNotification(notification: Notification, kind: String): Boolean =
+        try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 startForeground(
                     NOTIFICATION_ID,
@@ -489,8 +535,19 @@ class MediaPlaybackService : Service() {
             }
             true
         } catch (err: Exception) {
-            Log.w(TAG, "startForeground failed for media playback service", err)
+            Log.w(TAG, "startForeground ($kind) failed for media playback service", err)
             false
+        }
+
+    internal fun cleanupUnpromotedResources() {
+        lastSnapshot = MediaSessionSnapshot()
+        pausedByTransientFocusLoss = false
+        abandonAudioFocus()
+        releaseWakeLock()
+        try {
+            mediaSession?.isActive = false
+        } catch (err: Exception) {
+            Log.w(TAG, "MediaSession deactivate failed", err)
         }
     }
 
@@ -813,6 +870,13 @@ class MediaPlaybackService : Service() {
 
             override fun promoteToForeground(snapshot: MediaSessionSnapshot): Boolean =
                 service?.promoteToForeground(snapshot) ?: false
+
+            override fun promoteToForegroundFallback(): Boolean =
+                service?.promoteToForegroundFallback() ?: false
+
+            override fun cleanupUnpromotedResources() {
+                service?.cleanupUnpromotedResources()
+            }
 
             override fun applyActiveSnapshot(snapshot: MediaSessionSnapshot, forceNotification: Boolean) {
                 service?.applyActiveSnapshot(snapshot, forceNotification = forceNotification)

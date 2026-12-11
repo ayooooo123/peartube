@@ -25,6 +25,11 @@ export const publicJob = ({
   ...job
 }) => job
 
+export const isValidJobRecord = (job) =>
+  job !== null && typeof job === 'object' && !Array.isArray(job)
+
+export const validateJobList = (val) => Array.isArray(val) && val.every(isValidJobRecord)
+
 export function createAcquirer(
   node,
   file,
@@ -55,12 +60,11 @@ export function createAcquirer(
   } catch (err) {
     if (err?.code !== 'ENOENT') logger.debug('acquire workRoot sweep failed:', err?.message || err)
   }
-  const isValidJobRecord = (j) => j !== null && typeof j === 'object' && !Array.isArray(j)
   let jobs = []
   try {
     jobs = readJsonState(file, {
       onMissing: () => [],
-      validate: (val) => Array.isArray(val) && val.every(isValidJobRecord)
+      validate: validateJobList
     })
   } catch (err) {
     logger.error('acquire jobs load failed:', err?.message || err)

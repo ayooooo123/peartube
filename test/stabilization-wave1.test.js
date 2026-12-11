@@ -10,6 +10,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  renameSync,
   rmSync,
   writeFileSync
 } from 'node:fs'
@@ -35,7 +36,7 @@ import { NS, APP } from '../src/castv2.js'
 import { createCatalogCache } from '../src/node/catalog-cache.js'
 import { createMigrator } from '../src/node/migrate.js'
 import { createNode } from '../src/index.js'
-import { StateFileError, writeJsonState } from '../src/state-file.js'
+import { StateFileError, readJsonState, writeJsonState } from '../src/state-file.js'
 
 function withTempDir(t, label) {
   const dir = mkdtempSync(join(tmpdir(), `peartube-wave1-${label}-`))
@@ -245,6 +246,49 @@ test('JS #2: identity.json validates persisted key fields while allowing empty s
   assert.ok(legacyId.idVault?.channelKey, 'valid legacy mnemonic must load and derive identity')
 })
 
+test('JS #2/#3: concurrent atomic restore during quarantine never deletes the restored live file', (t) => {
+  const dir = withTempDir(t, 'state-concurrent-restore')
+  const file = join(dir, 'identity.json')
+  const tmpRestore = join(dir, 'identity.json.restore-tmp')
+  const badPayload = JSON.stringify({ masterSeed: 'invalid-short-seed' })
+  const restoredPayload = JSON.stringify({ masterSeed: 'ab'.repeat(32), founded: '' })
+  writeFileSync(file, badPayload, { mode: 0o600 })
+
+  // Simulate another writer atomically restoring `file` after readJsonState reads badPayload
+  // and right before quarantine runs.
+  let caught = null
+  assert.throws(
+    () =>
+      readJsonState(file, {
+        now: () => 1700000009999,
+        validate: () => {
+          writeFileSync(tmpRestore, restoredPayload, { mode: 0o600 })
+          renameSync(tmpRestore, file)
+          return false
+        }
+      }),
+    (err) => {
+      caught = err
+      return err instanceof StateFileError && err.code === 'STATE_FILE_CORRUPT'
+    }
+  )
+
+  assert.equal(existsSync(file), true, 'concurrently restored live file must not be deleted')
+  assert.equal(
+    readFileSync(file, 'utf8'),
+    restoredPayload,
+    'concurrently restored live file bytes must stay intact'
+  )
+  assert.ok(caught.quarantinePath, 'corrupt read bytes must still be backed up')
+  assert.equal(
+    readFileSync(caught.quarantinePath, 'utf8'),
+    badPayload,
+    'backup must retain the corrupt bytes rather than the restored bytes'
+  )
+  // Subsequent read of the live restored file succeeds and clears the block.
+  assert.deepEqual(readJsonState(file), JSON.parse(restoredPayload))
+})
+
 test('JS #2: unreadable identity.json fails loudly without moving or overwriting the file', (t) => {
   if (process.platform === 'win32' || process.getuid?.() === 0) return
   const dir = withTempDir(t, 'id-unreadable')
@@ -451,6 +495,49 @@ test('JS #3: corrupt discover.json and unreadable/undecryptable discover.enc nev
     1,
     'blocked unfollowCreator must not mutate in-memory creators'
   )
+
+  // 4. Readable discover.enc + unreadable discover.json (EACCES): subsequent save() and flushBeforeLock()
+  // must NEVER unlink discover.json since its follows were never merged.
+  if (process.platform !== 'win32' && process.getuid?.() !== 0) {
+    const eaccesDir = withTempDir(t, 'disc-eacces-plain')
+    const eaccesEnc = join(eaccesDir, 'discover.enc')
+    const eaccesPlain = join(eaccesDir, 'discover.json')
+    const encCreators = [
+      { source: 'youtube', id: 'youtube:UC_ENC', url: 'https://www.youtube.com/channel/UC_ENC' }
+    ]
+    writeFileSync(
+      eaccesEnc,
+      JSON.stringify({ nonce: 'aa'.repeat(12), ct: JSON.stringify({ creators: encCreators }) }),
+      'utf8'
+    )
+    writeFileSync(eaccesPlain, plainRaw, { mode: 0o600 })
+    chmodSync(eaccesPlain, 0o000)
+    t.after(() => {
+      try {
+        chmodSync(eaccesPlain, 0o600)
+      } catch (err) {
+        assert.equal(err?.code, 'ENOENT')
+      }
+    })
+    const storeEacces = createDiscoverStore({
+      storage: eaccesDir,
+      isVaultConfigured: () => true,
+      isVaultLocked: () => false,
+      decryptAtRest: (env) => JSON.parse(env.ct),
+      encryptAtRest: (p) => ({ nonce: 'bb'.repeat(12), ct: JSON.stringify(p) })
+    })
+    const initial = storeEacces.loadInitial()
+    assert.equal(initial.length, 1)
+    assert.equal(storeEacces.save(initial), true)
+    storeEacces.flushBeforeLock(initial)
+    chmodSync(eaccesPlain, 0o600)
+    assert.equal(
+      existsSync(eaccesPlain),
+      true,
+      'unreadable discover.json must not be unlinked by later save() or flushBeforeLock()'
+    )
+    assert.equal(readFileSync(eaccesPlain, 'utf8'), plainRaw)
+  }
 })
 
 test('JS #3: corrupt jobs.json, cast-receivers.json, settings.json, mirrored list, tombstones, and magnet-index quarantine and refuse overwrite', async (t) => {
@@ -494,6 +581,43 @@ test('JS #3: corrupt jobs.json, cast-receivers.json, settings.json, mirrored lis
   t.after(() => nullAcq?.close())
   assert.deepEqual(nullAcq.list(), [])
   assert.equal(findQuarantined(nullJobDir, 'jobs.json').length, 1)
+
+  // Relay fallbackJobs must share job-record validation so [null] never throws TypeError.
+  let relayHelpers = null
+  try {
+    relayHelpers = await import('../src/relay-helpers.js')
+  } catch (err) {
+    if (err?.code !== 'ERR_MODULE_NOT_FOUND') throw err
+  }
+  assert.ok(relayHelpers, 'src/relay-helpers.js must export createRelayPersistence')
+  const fbNullDir = withTempDir(t, 'relay-fb-null')
+  writeFileSync(join(fbNullDir, 'jobs.json'), '[null]', 'utf8')
+  const fbNull = relayHelpers.createRelayPersistence({
+    storage: fbNullDir,
+    env: {},
+    cfg: () => false,
+    getNode: () => null
+  })
+  assert.deepEqual(
+    fbNull.fallbackJobs(),
+    [],
+    'relay fallbackJobs must reject [null] without throwing TypeError'
+  )
+  const fbValidDir = withTempDir(t, 'relay-fb-valid')
+  writeFileSync(
+    join(fbValidDir, 'jobs.json'),
+    JSON.stringify([
+      { jobId: 'j1', status: 'queued', source: { url: 'https://example.org/a.mp4' } }
+    ]),
+    'utf8'
+  )
+  const fbValid = relayHelpers.createRelayPersistence({
+    storage: fbValidDir,
+    env: {},
+    cfg: () => false,
+    getNode: () => null
+  })
+  assert.deepEqual(fbValid.fallbackJobs(), [{ jobId: 'j1', status: 'queued' }])
 
   // cast-receivers.json
   const castDir = withTempDir(t, 'cast')
@@ -656,6 +780,35 @@ test('JS #4: malformed Chromecast RECEIVER_STATUS applications does not throw sy
     })
   }, 'null status must not throw synchronously')
   assert.equal(ctrl.status().active, true, 'null status must not flip active cast to inactive')
+
+  assert.doesNotThrow(() => {
+    fakeClient.emit('message', {
+      namespace: NS.RECEIVER,
+      payload: { type: 'RECEIVER_STATUS', status: { applications: [{}] } }
+    })
+  }, 'application object missing appId must not throw')
+  assert.equal(
+    ctrl.status().active,
+    true,
+    'application object missing appId must not flip active cast to inactive'
+  )
+  assert.equal(
+    ctrl.status().playerState,
+    'PLAYING',
+    'application object missing appId must preserve PLAYING state'
+  )
+
+  assert.doesNotThrow(() => {
+    fakeClient.emit('message', {
+      namespace: NS.RECEIVER,
+      payload: { type: 'RECEIVER_STATUS', status: { applications: [{ appId: '' }] } }
+    })
+  }, 'application object with empty appId must not throw')
+  assert.equal(
+    ctrl.status().active,
+    true,
+    'application object with empty appId must not flip active cast to inactive'
+  )
 
   // A valid RECEIVER_STATUS showing DashCast stopped MUST still transition to inactive/IDLE.
   fakeClient.emit('message', {
@@ -878,6 +1031,8 @@ test('JS #5: failed Autobee ready() in wakeSource closes namespace and all child
       return wrapTrack(origStoreNs(...args))
     }
 
+    const activeWakeups = new Set()
+    const registeredTopics = new Set()
     const origPreBoot = Autobee.prototype._preBoot
     Autobee.prototype._preBoot = async function () {
       throw new Error('simulated Autobee ready failure after constructor sessions')
@@ -904,8 +1059,19 @@ test('JS #5: failed Autobee ready() in wakeSource closes namespace and all child
         replication: {
           registerKey: () => {},
           scopeStore: (ns) => ns,
-          wakeupFor: () => null,
-          registerTopic: () => {},
+          wakeupFor: (scopeId) => {
+            activeWakeups.add(scopeId)
+            return { scopeId, addStream: () => {} }
+          },
+          destroyWakeup: (scopeId) => {
+            activeWakeups.delete(scopeId)
+          },
+          registerTopic: (dk, scopeId) => {
+            registeredTopics.add(scopeId)
+          },
+          unregisterTopic: (dk, scopeId) => {
+            registeredTopics.delete(scopeId)
+          },
           getWakeupSessions: () => []
         },
         net: {
@@ -920,6 +1086,8 @@ test('JS #5: failed Autobee ready() in wakeSource closes namespace and all child
       await assert.rejects(() => sources.addSource({ key: key1, kind: 'channel' }), /simulated Autobee ready failure/)
       assert.ok(openedSessions >= 3, 'Autobee constructor must have opened namespace + child sessions (got ' + openedSessions + ')')
       assert.equal(closedSessions, openedSessions, 'all partial namespace and child sessions must be closed on ready() failure')
+      assert.equal(activeWakeups.size, 0, 'failed open must release allocated replication wakeup scope')
+      assert.equal(registeredTopics.size, 0, 'failed open must not leave any topic registered')
       ctx.life.closing = true
       await sources.close()
     } finally {
@@ -1136,4 +1304,40 @@ test('JS #6: migration propagates bee.update() failure, founded-key lookup failu
   )
   const badMetaMarker = join(badMetaDir, `.migrated-to-${activeKey.slice(0, 16)}`)
   assert.equal(existsSync(badMetaMarker), false, 'founded-key failure must not write marker')
+
+  // 4. Valid JSON with malformed non-empty `founded` (63 hex chars) or unusable vault.enc must
+  // fail discovery instead of treating as zero candidates and deleting the directory.
+  const badFoundedDir = withTempDir(t, 'mig-bad-founded-63')
+  mkdirSync(join(badFoundedDir, 'corestore'), { recursive: true })
+  writeFileSync(join(badFoundedDir, 'identity.json'), JSON.stringify({ founded: 'a'.repeat(63) }), {
+    mode: 0o600
+  })
+  const badFoundedMig = buildMigrator(async () => op)
+  const badFoundedRes = await badFoundedMig.migrator.migrateLocalLibrary({
+    legacyDirs: [badFoundedDir],
+    cleanupGhosts: true
+  })
+  assert.ok(badFoundedRes.failed > 0, 'malformed non-empty founded key must record discovery error')
+  const reclaimBadFounded = await badFoundedMig.migrator.reclaimLegacyStorage({
+    legacyDirs: [badFoundedDir]
+  })
+  assert.equal(reclaimBadFounded.removed, 0, 'malformed non-empty founded must block deletion')
+  assert.equal(existsSync(badFoundedDir), true, 'legacy dir with invalid founded key must survive')
+  assert.equal(
+    existsSync(join(badFoundedDir, `.migrated-to-${activeKey.slice(0, 16)}`)),
+    false,
+    'invalid founded key must not write v2 completion marker'
+  )
+
+  const badVaultDir = withTempDir(t, 'mig-bad-vault-env')
+  mkdirSync(join(badVaultDir, 'corestore'), { recursive: true })
+  writeFileSync(join(badVaultDir, 'vault.enc'), JSON.stringify({ v: 99, nonce: 'short', ct: '' }), {
+    mode: 0o600
+  })
+  const badVaultMig = buildMigrator(async () => op)
+  const reclaimBadVault = await badVaultMig.migrator.reclaimLegacyStorage({
+    legacyDirs: [badVaultDir]
+  })
+  assert.equal(reclaimBadVault.removed, 0, 'unusable vault.enc envelope must block deletion')
+  assert.equal(existsSync(badVaultDir), true, 'legacy dir with unusable vault.enc must survive')
 })

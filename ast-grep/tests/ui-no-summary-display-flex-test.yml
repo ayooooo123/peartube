@@ -1,0 +1,20 @@
+id: ui-no-summary-display-flex
+valid:
+  - |
+    export const css = `
+    .card summary { cursor: pointer; font-weight: 600; }
+    .card-summary { display: flex; gap: 8px; }
+    `
+  - |
+    export const css = `
+    .summary { display: flex; align-items: center; }
+    `
+invalid:
+  - |
+    export const css = `
+    .rs-more summary { display: flex; align-items: center; gap: 6px; }
+    `
+  - |
+    export const css = `
+    summary { cursor: pointer; display: flex; }
+    `

@@ -1,0 +1,24 @@
+id: ui-no-summary-display-flex
+snapshots:
+  ? |
+    export const css = `
+    .rs-more summary { display: flex; align-items: center; gap: 6px; }
+    `
+  : labels:
+    - source: |2
+
+        .rs-more summary { display: flex; align-items: center; gap: 6px; }
+      style: primary
+      start: 20
+      end: 88
+  ? |
+    export const css = `
+    summary { cursor: pointer; display: flex; }
+    `
+  : labels:
+    - source: |2
+
+        summary { cursor: pointer; display: flex; }
+      style: primary
+      start: 20
+      end: 65

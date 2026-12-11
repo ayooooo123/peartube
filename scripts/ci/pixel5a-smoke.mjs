@@ -187,7 +187,8 @@ function findApksigner(deps) {
   for (const root of [...roots, join(h, 'Android/Sdk')].filter(Boolean)) {
     const bt = join(root, 'build-tools')
     if (!deps.fs.existsSync(bt)) continue
-    const vers = deps.fs.readdirSync(bt).sort().reverse()
+    const cmp = (a, b) => b.localeCompare(a, undefined, { numeric: true })
+    const vers = deps.fs.readdirSync(bt).sort(cmp)
     const ver = vers.find((v) => deps.fs.existsSync(join(bt, v, 'apksigner')))
     if (ver) return join(bt, ver, 'apksigner')
   }
@@ -202,33 +203,42 @@ function parseSignerSha256(text) {
   return /^[0-9a-f]{64}$/.test(clean) ? clean : null
 }
 
-export function verifyApkSigner(apkPath, certBytes, deps) {
-  const mk = (tool, sha, err, dn = null) => ({
-    passed: Boolean(sha) && !err,
+export function verifyApkSigner(apkPath, deps = defaultDeps()) {
+  const mk = (tool, sha, error, dn = null) => ({
+    passed: Boolean(sha) && !error,
     tool,
     signerSha256: sha,
     signerDn: dn,
-    error: err
+    error
   })
+  const fail = (tool, msg) => mk(tool, null, msg)
   const bin = findApksigner(deps)
   if (bin) {
     const r = deps.exec(bin, ['verify', '--print-certs', apkPath])
     const out = `${r.stdout}\n${r.stderr}`
-    const sha = parseSignerSha256(out)
+    const sha = !r.error && r.status === 0 ? parseSignerSha256(out) : null
     const dn = out.match(/Signer #1 certificate DN:\s*(.+)/i)?.[1]?.trim() || null
-    const err = r.status === 0 && sha ? null : out.trim() || 'apksigner failed'
-    return mk('apksigner', sha, err, dn)
+    const msg = out.trim() || 'APK signature could not be cryptographically verified via apksigner'
+    return sha ? mk('apksigner', sha, null, dn) : fail('apksigner', msg)
+  }
+  const js = deps.exec('jarsigner', ['-verify', '-strict', apkPath])
+  const jsOut = `${js.stdout}\n${js.stderr}`
+  if (js.error || js.status !== 0 || /\bjar is unsigned\b/i.test(jsOut)) {
+    const why = js.error
+      ? `jarsigner unavailable: ${js.error.message}`
+      : jsOut.trim() || `exit ${js.status}`
+    const msg = `APK signature could not be cryptographically verified (apksigner unavailable; ${why})`
+    return fail('jarsigner', msg)
   }
   const kt = deps.exec('keytool', ['-printcert', '-jarfile', apkPath])
   const ktOut = `${kt.stdout}\n${kt.stderr}`
-  const ktSha = kt.status === 0 ? parseSignerSha256(ktOut) : null
-  if (ktSha) return mk('keytool-jarfile', ktSha, null)
-  if (certBytes) {
-    const r = deps.exec('keytool', ['-printcert'], { input: certBytes })
-    const sha = r.status === 0 ? parseSignerSha256(`${r.stdout}\n${r.stderr}`) : null
-    if (sha) return mk('keytool-meta-inf', sha, null)
+  const ktSha = !kt.error && kt.status === 0 ? parseSignerSha256(ktOut) : null
+  if (!ktSha) {
+    const why = kt.error ? kt.error.message : ktOut.trim() || `exit ${kt.status}`
+    const msg = `APK signature verified by jarsigner, but certificate SHA-256 unreadable: ${why}`
+    return fail('jarsigner+keytool', msg)
   }
-  return mk('keytool', null, ktOut.trim() || 'signer failed')
+  return mk('jarsigner+keytool', ktSha, null, ktOut.match(/Owner:\s*(.+)/i)?.[1]?.trim() || null)
 }
 
 export function verifyApkArtifact({ apkPath, expectEngine, nativeLockPath }, deps) {
@@ -237,10 +247,8 @@ export function verifyApkArtifact({ apkPath, expectEngine, nativeLockPath }, dep
   }
   const buf = deps.fs.readFileSync(apkPath)
   const ffiPaths = new Set(FFI_SPECS.map((s) => s[1]))
-  const certRe = /^META-INF\/.+\.(?:RSA|DSA|EC)$/i
-  const zipMap = readZipMap(buf, (name) => ffiPaths.has(name) || certRe.test(name))
-  const certBytes = zipMap ? [...zipMap.entries()].find(([k]) => certRe.test(k))?.[1] || null : null
-  const signer = verifyApkSigner(apkPath, certBytes, deps)
+  const zipMap = readZipMap(buf, (name) => ffiPaths.has(name))
+  const signer = verifyApkSigner(apkPath, deps)
   const lock = JSON.parse(deps.fs.readFileSync(nativeLockPath, 'utf8'))
   const assets = lock !== null && typeof lock === 'object' ? lock.assets || {} : {}
   const libs = []

@@ -20,7 +20,8 @@ import {
   resolveAndVerifyTarget,
   runSmokeGate,
   scanLogcatForFatals,
-  verifyApkArtifact
+  verifyApkArtifact,
+  verifyApkSigner
 } from '../scripts/ci/pixel5a-smoke.mjs'
 
 const SCRIPT_PATH = fileURLToPath(new URL('../scripts/ci/pixel5a-smoke.mjs', import.meta.url))
@@ -111,10 +112,11 @@ function buildZipBuffer(files) {
 function createMockHarness(overrides = {}) {
   const calls = []
   const files = new Map(overrides.files || [])
+  const dirs = new Map(overrides.dirs || [])
   const exec = (cmd, args, opts = {}) => {
     calls.push({ cmd, args: [...args], opts })
-    if (cmd === 'apksigner') {
-      if (overrides.noApksigner) {
+    if (cmd === 'apksigner' || cmd.endsWith('/apksigner')) {
+      if (cmd === 'apksigner' && overrides.noApksigner) {
         return { status: 1, stdout: '', stderr: '', error: new Error('ENOENT') }
       }
       if (args[0] === '--version') return { status: 0, stdout: '0.9\n', stderr: '', error: null }
@@ -127,6 +129,23 @@ function createMockHarness(overrides = {}) {
       ].join('\n')
       return { status: 0, stdout: out, stderr: '', error: null }
     }
+    if (cmd === 'jarsigner') {
+      if (overrides.noJarsigner) {
+        return { status: 1, stdout: '', stderr: '', error: new Error('ENOENT') }
+      }
+      if (overrides.jarsignerUnsigned) {
+        return { status: 16, stdout: 'jar is unsigned.\n', stderr: '', error: null }
+      }
+      if (overrides.jarsignerFail || overrides.signerFail) {
+        return {
+          status: 1,
+          stdout: '',
+          stderr: 'jarsigner: java.lang.SecurityException: SHA-256 digest error for classes.dex',
+          error: null
+        }
+      }
+      return { status: 0, stdout: 'jar verified.\n', stderr: '', error: null }
+    }
     if (cmd === 'keytool') {
       if (overrides.keytoolJarFail && args.includes('-jarfile')) {
         return { status: 1, stdout: '', stderr: 'Not a signed jar file', error: null }
@@ -137,7 +156,7 @@ function createMockHarness(overrides = {}) {
       const colonSha = SAMPLE_SIGNER_SHA.match(/../g).join(':').toUpperCase()
       return {
         status: 0,
-        stdout: `Certificate fingerprints:\n\t SHA256: ${colonSha}\n`,
+        stdout: `Owner: CN=PearTube Release\nCertificate fingerprints:\n\t SHA256: ${colonSha}\n`,
         stderr: '',
         error: null
       }
@@ -245,8 +264,8 @@ function createMockHarness(overrides = {}) {
     return { status: 1, stdout: '', stderr: `unhandled adb ${args.join(' ')}`, error: null }
   }
   const fsMock = {
-    existsSync: (p) => files.has(p),
-    readdirSync: () => [],
+    existsSync: (p) => files.has(p) || dirs.has(p),
+    readdirSync: (p) => dirs.get(p) || [],
     readFileSync: (p, enc) => {
       const v = files.get(p)
       if (v === undefined) throw new Error(`ENOENT: ${p}`)
@@ -254,7 +273,13 @@ function createMockHarness(overrides = {}) {
       return Buffer.isBuffer(v) ? v : Buffer.from(v)
     }
   }
-  const deps = { exec, fs: fsMock, sleep: async () => {}, env: {}, homedir: () => '/nonexistent' }
+  const deps = {
+    exec,
+    fs: fsMock,
+    sleep: async () => {},
+    env: overrides.env || {},
+    homedir: () => '/nonexistent'
+  }
   return { calls, deps }
 }
 
@@ -462,24 +487,135 @@ test('APK verification validates native.lock FFI SHA-256 (stored & deflated) and
     jsHarness.deps
   )
   assert.equal(jsPass.passed, true)
-  assert.equal(jsPass.signer.tool, 'keytool-jarfile')
+  assert.equal(jsPass.signer.tool, 'jarsigner+keytool')
   assert.equal(jsPass.signer.signerSha256, SAMPLE_SIGNER_SHA)
+})
 
-  // Fallback to META-INF cert via keytool -printcert when apksigner and keytool -jarfile are unavailable
-  const metaHarness = createMockHarness({
-    noApksigner: true,
-    keytoolJarFail: true,
-    files: [
-      ['/tmp/good.apk', goodApk],
-      ['/tmp/native.lock', lockJson]
-    ]
+test('verifyApkSigner requires cryptographic verification and fails closed without a verifier', () => {
+  const ffiPayload = Buffer.from('fake-rust-ffi-arm64-binary-payload-v1')
+  const ffiSha = createHash('sha256').update(ffiPayload).digest('hex')
+  const lockJson = JSON.stringify({
+    release: 'ffi-test123',
+    assets: { 'android-arm64': { file: 'peartube_native_ffi-android-arm64.so', sha256: ffiSha } }
   })
-  const metaRes = verifyApkArtifact(
-    { apkPath: '/tmp/good.apk', expectEngine: 'rust', nativeLockPath: '/tmp/native.lock' },
-    metaHarness.deps
-  )
-  assert.equal(metaRes.passed, true)
-  assert.equal(metaRes.signer.tool, 'keytool-meta-inf')
+  const apkWithMetaInfCert = buildZipBuffer([
+    { name: 'lib/arm64-v8a/libpeartube_native_ffi.so', data: ffiPayload, method: 0 },
+    { name: 'META-INF/CERT.RSA', data: Buffer.from('copied-cert-bytes'), method: 8 }
+  ])
+
+  // (a) apksigner verify --print-certs on PATH passes and extracts SHA-256 + DN
+  {
+    const h = createMockHarness()
+    const res = verifyApkSigner('/tmp/app.apk', h.deps)
+    assert.equal(res.passed, true)
+    assert.equal(res.tool, 'apksigner')
+    assert.equal(res.signerSha256, SAMPLE_SIGNER_SHA)
+    assert.equal(res.signerDn, 'CN=PearTube Release')
+    assert.deepEqual(
+      h.calls.map((c) => [c.cmd, c.args]),
+      [
+        ['apksigner', ['--version']],
+        ['apksigner', ['verify', '--print-certs', '/tmp/app.apk']]
+      ]
+    )
+  }
+
+  // (a2) apksigner found under ANDROID_HOME/build-tools/*/apksigner when not on PATH
+  {
+    const sdkApksigner = '/opt/android-sdk/build-tools/35.0.0/apksigner'
+    const h = createMockHarness({
+      noApksigner: true,
+      env: { ANDROID_HOME: '/opt/android-sdk' },
+      dirs: [['/opt/android-sdk/build-tools', ['34.0.0', '35.0.0']]],
+      files: [[sdkApksigner, '']]
+    })
+    const res = verifyApkSigner('/tmp/app.apk', h.deps)
+    assert.equal(res.passed, true)
+    assert.equal(res.tool, 'apksigner')
+    assert.equal(res.signerSha256, SAMPLE_SIGNER_SHA)
+    assert.equal(h.calls[1].cmd, sdkApksigner)
+    assert.deepEqual(h.calls[1].args, ['verify', '--print-certs', '/tmp/app.apk'])
+  }
+
+  // (a3) apksigner failure fails closed and never falls back to jarsigner/keytool
+  {
+    const h = createMockHarness({ signerFail: true })
+    const res = verifyApkSigner('/tmp/tampered.apk', h.deps)
+    assert.equal(res.passed, false)
+    assert.equal(res.tool, 'apksigner')
+    assert.equal(res.signerSha256, null)
+    assert.equal(
+      h.calls.some((c) => c.cmd === 'jarsigner' || c.cmd === 'keytool'),
+      false
+    )
+  }
+
+  // (b1) When apksigner is missing, jarsigner -verify -strict MUST run and pass before keytool -printcert -jarfile
+  {
+    const h = createMockHarness({ noApksigner: true })
+    const res = verifyApkSigner('/tmp/app.apk', h.deps)
+    assert.equal(res.passed, true)
+    assert.equal(res.tool, 'jarsigner+keytool')
+    assert.equal(res.signerSha256, SAMPLE_SIGNER_SHA)
+    assert.deepEqual(
+      h.calls.map((c) => [c.cmd, c.args]),
+      [
+        ['apksigner', ['--version']],
+        ['jarsigner', ['-verify', '-strict', '/tmp/app.apk']],
+        ['keytool', ['-printcert', '-jarfile', '/tmp/app.apk']]
+      ]
+    )
+  }
+
+  // (b2) When apksigner is missing and jarsigner -verify -strict fails (tampered APK), fail closed without calling keytool
+  {
+    const h = createMockHarness({
+      noApksigner: true,
+      jarsignerFail: true,
+      files: [
+        ['/tmp/tampered.apk', apkWithMetaInfCert],
+        ['/tmp/native.lock', lockJson]
+      ]
+    })
+    const res = verifyApkArtifact(
+      { apkPath: '/tmp/tampered.apk', expectEngine: 'rust', nativeLockPath: '/tmp/native.lock' },
+      h.deps
+    )
+    assert.equal(res.passed, false)
+    assert.equal(res.signer.passed, false)
+    assert.equal(res.signer.signerSha256, null)
+    assert.match(res.signer.error, /cryptographically verified/i)
+    assert.equal(
+      h.calls.some((c) => c.cmd === 'keytool'),
+      false,
+      'keytool must not run when jarsigner -verify -strict fails'
+    )
+  }
+
+  // (c) When both apksigner and jarsigner are unavailable, fail closed even if META-INF/*.RSA exists and keytool is available
+  {
+    const h = createMockHarness({
+      noApksigner: true,
+      noJarsigner: true,
+      files: [
+        ['/tmp/unverified.apk', apkWithMetaInfCert],
+        ['/tmp/native.lock', lockJson]
+      ]
+    })
+    const res = verifyApkArtifact(
+      { apkPath: '/tmp/unverified.apk', expectEngine: 'rust', nativeLockPath: '/tmp/native.lock' },
+      h.deps
+    )
+    assert.equal(res.passed, false)
+    assert.equal(res.signer.passed, false)
+    assert.equal(res.signer.signerSha256, null)
+    assert.match(res.signer.error, /cryptographically verified/i)
+    assert.equal(
+      h.calls.some((c) => c.cmd === 'keytool'),
+      false,
+      'keytool must never be used to pass an unverified APK from META-INF/*.RSA bytes'
+    )
+  }
 })
 
 test('runSmokeGate fails BEFORE adb install -r when APK FFI SHA-256 mismatches, and installs via -r when valid', async () => {

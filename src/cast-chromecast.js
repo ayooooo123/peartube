@@ -10,9 +10,11 @@ import {
   failClosedError,
   findDashCastApp,
   makeLanUrl,
+  parseReceiverStatus,
   publicDevice,
   resolveChromecastMedia
 } from './cast-chromecast-helpers.js'
+import { logger } from '#logger'
 
 export { RECEIVER_HTML, RECEIVER_JS }
 
@@ -198,7 +200,12 @@ export function createChromecastController({
         return
       }
       if (msg.namespace === NS.RECEIVER && msg.payload?.type === 'RECEIVER_STATUS') {
-        const app = findDashCastApp(msg.payload.status)
+        const parsed = parseReceiverStatus(msg.payload.status)
+        if (!parsed.valid) {
+          logger.debug('ignoring malformed Chromecast RECEIVER_STATUS')
+          return
+        }
+        const { app } = parsed
         if (app) {
           sess.sessionId = app.sessionId || sess.sessionId
           sess.transportId = app.transportId || sess.transportId

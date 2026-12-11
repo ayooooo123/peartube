@@ -5,13 +5,8 @@ import b4a from 'b4a'
 import { downloadPage } from './identify.js'
 import { cleanMusic } from './protocol.js'
 import { privateUrlsAllowed } from './ssrf.js'
-import {
-  TERMINAL_STATUS,
-  createResumableHttp,
-  localSha256,
-  mergeHeaders,
-  waitAbortable
-} from './acquire-http.js'
+import { TERMINAL_STATUS, createResumableHttp, mergeHeaders } from './acquire-http.js'
+import { copyExistingFromPeers } from './acquire-copy.js'
 import { readJsonState, writeJsonState } from './state-file.js'
 import { logger } from '#logger'
 
@@ -60,9 +55,13 @@ export function createAcquirer(
   } catch (err) {
     if (err?.code !== 'ENOENT') logger.debug('acquire workRoot sweep failed:', err?.message || err)
   }
+  const isValidJobRecord = (j) => j !== null && typeof j === 'object' && !Array.isArray(j)
   let jobs = []
   try {
-    jobs = readJsonState(file, { onMissing: () => [], validate: Array.isArray })
+    jobs = readJsonState(file, {
+      onMissing: () => [],
+      validate: (val) => Array.isArray(val) && val.every(isValidJobRecord)
+    })
   } catch (err) {
     logger.error('acquire jobs load failed:', err?.message || err)
   }
@@ -82,9 +81,19 @@ export function createAcquirer(
   // A closed acquirer leaves jobs.json wet as it was at close so the next boot re-queues in-flight work.
   let closed = false
 
-  function save() {
+  function save(nextJobs = jobs) {
     if (closed) return
-    writeJsonState(file, jobs, { mode: 0o600, spaces: 0 })
+    writeJsonState(file, nextJobs, { mode: 0o600, spaces: 0 })
+  }
+
+  function safeSave(label) {
+    try {
+      save()
+      return true
+    } catch (err) {
+      logger.error(`acquire ${label} save failed:`, err?.message || err)
+      return false
+    }
   }
 
   const { openSource, readResumable } = createResumableHttp({
@@ -102,72 +111,13 @@ export function createAcquirer(
     })
   }
 
-  // A feed item another followed channel already publishes (same sha256 and size): take that core from peers instead
-  // of downloading the file again, so every holder seeds one swarm, and keep it out of the cache ceiling. The other
-  // channel's sha256 is only its claim, so the whole copy is hashed here against the feed's digest before this relay
-  // announces it; a copy that does not match is cleared. Returns the announce for this job, or null when no block
-  // arrived for `copyStall` or the bytes are not the feed's file; the job then downloads from its URL.
-  async function copyExisting(job, controller) {
-    const src = job.existing
-    if (!src?.blobs || !src?.blob) return null
-    const { blockOffset: start, blockLength } = src.blob
-    const op = {
-      type: 'announce',
-      id: job.id,
-      title: job.title,
-      size: src.size,
-      sha256: src.sha256,
-      blobs: src.blobs,
-      blob: src.blob,
-      ...(job.music ? { music: job.music } : {})
-    }
-    Object.assign(job, { status: 'copying', total: src.size, bytes: 0 })
-    save()
-    await node.keepCopy(src.blobs)
-    await node.warm(op)
-    let core = null
-    let range = null
-    let have = -1
-    let progressAt = Date.now()
-    try {
-      while (true) {
-        if (controller.aborted) throw new Error('Cancelled')
-        if (!core || core.closed) {
-          range?.destroy()
-          core = await node.blobCore(src.blobs)
-          range = core.download({ start, end: start + blockLength })
-        }
-        const now = await core.count(start, start + blockLength)
-        if (now > have) {
-          have = now
-          progressAt = Date.now()
-        }
-        job.bytes = Math.min(src.size, Math.round((src.size * have) / blockLength))
-        if (have >= blockLength) break
-        if (Date.now() - progressAt > copyStall) return null
-        await waitAbortable(1000, controller)
-      }
-    } finally {
-      range?.destroy()
-    }
-    if (src.blob.byteLength === src.size && (await localSha256(core, src.blob)) === src.sha256)
-      return op
-    await releaseKeptCopy(src.blobs)
-    if (src.key) await node.clearCache(src.key).catch(() => {})
-    return null
+  function copyExisting(job, controller) {
+    return copyExistingFromPeers({ node, job, controller, copyStall, save, releaseKeptCopy })
   }
 
   // A job is spent only once its announce is durable; save the stored blob's announce immediately after put()
   // without triggering foreign-cache GC so a restart re-announces instead of orphaning the core and re-fetching.
   async function run(job) {
-    // Older jobs (and every job on its first attempt) get a durable core name, so the next restart resumes this attempt.
-    // A job left `announcing` has no source until its announce is durable; reading through it spun `next()` on itself.
-    if (job.source && !job.source.page && !job.store) job.store = newStore()
-    // A private job from before per-job keys existed gets one now, or a restart reopens its core under a second key.
-    if (job.private && job.store && !job.storeKey) job.storeKey = randomBytes(32).toString('hex')
-    job.status = job.announce ? 'announcing' : 'running'
-    job.error = null
-    save()
     const controller = {
       aborted: false,
       onabort: null,
@@ -178,6 +128,14 @@ export function createAcquirer(
     }
     running.set(job, controller)
     try {
+      // Older jobs (and every job on its first attempt) get a durable core name, so the next restart resumes this attempt.
+      // A job left `announcing` has no source until its announce is durable; reading through it spun `next()` on itself.
+      if (job.source && !job.source.page && !job.store) job.store = newStore()
+      // A private job from before per-job keys existed gets one now, or a restart reopens its core under a second key.
+      if (job.private && job.store && !job.storeKey) job.storeKey = randomBytes(32).toString('hex')
+      job.status = job.announce ? 'announcing' : 'running'
+      job.error = null
+      save()
       if (!job.announce && job.existing) {
         const op = await copyExisting(job, controller)
         if (closed) throw new Error('Closed')
@@ -348,7 +306,9 @@ export function createAcquirer(
         if (job.store) node.dropStore?.(job.store)?.catch?.(() => {})
         if (job.existing && !job.announce) await releaseKeptCopy(job.existing.blobs)
       }
-      if (!closed && job.status === 'failed' && job.source && retryDelay > 0) {
+      const persistBlocked =
+        err?.code === 'STATE_FILE_BLOCKED' || err?.code === 'STATE_FILE_UNREADABLE'
+      if (!closed && !persistBlocked && job.status === 'failed' && job.source && retryDelay > 0) {
         const delay = Math.min(
           err.retryAfter || retryDelay * 2 ** ((job.attempts || 1) - 1),
           300_000
@@ -356,15 +316,16 @@ export function createAcquirer(
         setTimeout(() => {
           if (job.status === 'failed' && !node.closing && !closed) {
             job.status = 'queued'
-            save()
-            next()
+            if (safeSave('retry')) next()
+            else job.status = 'failed'
           }
         }, delay).unref?.()
       }
+    } finally {
+      running.delete(job)
+      safeSave('finish')
+      if (!node.closing && !closed) next()
     }
-    running.delete(job)
-    save()
-    if (!node.closing && !closed) next()
   }
 
   function next() {
@@ -374,7 +335,10 @@ export function createAcquirer(
         jobs.find((j) => !running.has(j) && j.status === 'announcing' && !(j.retryAt > now)) ||
         jobs.find((j) => !running.has(j) && j.status === 'queued')
       if (!job) break
-      run(job)
+      run(job).catch((err) => {
+        running.delete(job)
+        logger.error('acquire job execution failed:', err?.message || err)
+      })
     }
   }
 
@@ -472,8 +436,10 @@ export function createAcquirer(
       }
     // Private media is encrypted with a per-video key; a resumed core must be reopened with the same one.
     if (job.private) job.storeKey = randomBytes(32).toString('hex')
-    jobs.push(job)
-    save()
+    if (closed) throw new Error('Acquirer is closed')
+    const nextJobs = [...jobs, job]
+    save(nextJobs)
+    jobs = nextJobs
     next()
     return publicJob(job)
   }
@@ -489,15 +455,24 @@ export function createAcquirer(
     }
     if (job.status === 'queued' || job.status === 'running' || job.status === 'copying') {
       const controller = running.get(job)
+      const prevStatus = job.status
+      const prevSource = job.source
       job.status = 'cancelled'
       job.source = null
+      try {
+        save()
+      } catch (err) {
+        job.status = prevStatus
+        job.source = prevSource
+        throw err
+      }
       controller?.abort()
-      save()
       if (!controller) drop()
     } else if (job.status !== 'announcing') {
-      jobs = jobs.filter((j) => j !== job)
+      const nextJobs = jobs.filter((j) => j !== job)
+      save(nextJobs)
+      jobs = nextJobs
       job.status = 'removed'
-      save()
       drop()
     }
     return publicJob(job)
@@ -505,13 +480,17 @@ export function createAcquirer(
 
   function repointBlob(oldTag, target) {
     let updated = 0
-    for (const job of jobs) {
+    const nextJobs = jobs.map((job) => {
       if (job.announce && `${job.announce.blobs}:${job.announce.blob?.blockOffset}` === oldTag) {
-        job.announce = { ...job.announce, blobs: target.blobs, blob: target.blob }
         updated++
+        return { ...job, announce: { ...job.announce, blobs: target.blobs, blob: target.blob } }
       }
+      return job
+    })
+    if (updated > 0) {
+      save(nextJobs)
+      jobs = nextJobs
     }
-    if (updated > 0) save()
     return updated
   }
 

@@ -2,7 +2,6 @@ import { lstatSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { Readable } from 'streamx'
 import { HEX64 } from '../protocol.js'
-import { createVaultManager } from '../vault.js'
 import { readJsonState } from '../state-file.js'
 import { logger } from '#logger'
 
@@ -21,24 +20,34 @@ export const WORKLET_READ_STORAGE_OPTS = {
 }
 
 export function readFoundedFromDir(dir) {
+  let founded = ''
+  const errors = []
   try {
     const raw = readJsonState(join(dir, 'identity.json'), {
       onMissing: () => null,
-      quarantine: false
+      quarantine: false,
+      validate: (val) => val !== null && typeof val === 'object' && !Array.isArray(val)
     })
-    if (typeof raw?.founded === 'string' && HEX64.test(raw.founded))
-      return raw.founded.toLowerCase()
+    if (typeof raw?.founded === 'string' && HEX64.test(raw.founded)) {
+      founded = raw.founded.toLowerCase()
+    }
   } catch (err) {
-    logger.debug('legacy identity.json read skipped:', err?.message || err)
+    errors.push(`legacy identity.json read failed: ${err?.message || err}`)
   }
   try {
-    const meta = createVaultManager(dir).metadata()
-    if (typeof meta?.founded === 'string' && HEX64.test(meta.founded))
-      return meta.founded.toLowerCase()
+    const rawVault = readJsonState(join(dir, 'vault.enc'), {
+      onMissing: () => null,
+      quarantine: false,
+      validate: (val) =>
+        Boolean(val && typeof val === 'object' && !Array.isArray(val) && typeof val.v === 'number')
+    })
+    if (!founded && typeof rawVault?.founded === 'string' && HEX64.test(rawVault.founded)) {
+      founded = rawVault.founded.toLowerCase()
+    }
   } catch (err) {
-    logger.debug('legacy vault metadata read skipped:', err?.message || err)
+    errors.push(`legacy vault.enc read failed: ${err?.message || err}`)
   }
-  return ''
+  return { founded, errors }
 }
 
 export function entryFingerprint(op) {

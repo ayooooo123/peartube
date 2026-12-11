@@ -393,6 +393,9 @@ export function createSettings(storage, env = {}) {
 // Persistent swarm key pair for a relay (`<storage>/swarm-key.json`, mode 0600, private beside settings.json).
 // Keeping one peer identity across restarts and in-process reopens lets followers reconnect to the same key
 // immediately instead of retrying a dead ephemeral key until the next 10-minute topic refresh.
+// Intentional recovery exception: swarm-key.json holds only the relay's DHT transport keypair
+// (never channel, vault, or cast pairing identity). A corrupt file is quarantined aside and
+// rotated so relay boot does not wedge; unreadable files (EACCES/EISDIR) still fail loudly.
 export function relayKeyPair(storage) {
   const file = join(storage, 'swarm-key.json')
   let seed = ''

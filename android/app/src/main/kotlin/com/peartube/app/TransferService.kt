@@ -54,6 +54,15 @@ internal class TransferForegroundCoordinator {
     @Volatile
     private var lastKey: String = ""
 
+    @Volatile
+    private var startGeneration: Long = 0L
+
+    @Volatile
+    private var activeInstanceToken: Any? = null
+
+    @Volatile
+    private var activeInstanceGeneration: Long = 0L
+
     fun onSync(payload: TransferNotificationPayload?, bridge: TransferForegroundBridge) {
         pendingPayload = payload
         if (payload == null) {
@@ -62,13 +71,12 @@ internal class TransferForegroundCoordinator {
                 return
             }
             if (isForegroundStarted) {
-                running = false
-                isForegroundStarted = false
-                bridge.stopForegroundAndSelf(wasForeground = true)
+                stopNow(bridge)
                 return
             }
             if (running) {
                 running = false
+                activeInstanceToken = null
                 bridge.stopServiceDirect()
             }
             return
@@ -87,6 +95,8 @@ internal class TransferForegroundCoordinator {
             return
         }
 
+        val nextGeneration = startGeneration + 1L
+        startGeneration = nextGeneration
         foregroundStartPending = true
         val started = bridge.startForegroundServiceSync(payload)
         if (started) {
@@ -94,10 +104,13 @@ internal class TransferForegroundCoordinator {
         } else {
             foregroundStartPending = false
             running = false
+            lastKey = ""
         }
     }
 
-    fun onServiceCreated() {
+    fun onServiceCreated(instanceToken: Any = this) {
+        activeInstanceToken = instanceToken
+        activeInstanceGeneration = startGeneration
         isForegroundStarted = false
     }
 
@@ -105,40 +118,55 @@ internal class TransferForegroundCoordinator {
         action: String?,
         intentPayload: TransferNotificationPayload,
         bridge: TransferForegroundBridge,
+        instanceToken: Any = this,
     ) {
-        val needsPromotion = foregroundStartPending || (action != TransferService.ACTION_STOP && !isForegroundStarted)
+        if (activeInstanceToken !== instanceToken) {
+            activeInstanceToken = instanceToken
+            activeInstanceGeneration = startGeneration
+        }
+        val needsPromotion =
+            foregroundStartPending || (!isForegroundStarted && action != TransferService.ACTION_STOP)
         if (needsPromotion) {
             val promoPayload = pendingPayload ?: intentPayload
             val promoted = bridge.promoteToForeground(promoPayload)
-            foregroundStartPending = false
             if (!promoted) {
-                running = false
                 isForegroundStarted = false
                 lastKey = ""
-                bridge.stopForegroundAndSelf(wasForeground = false)
                 return
             }
+            foregroundStartPending = false
             isForegroundStarted = true
             running = true
         }
 
         val current = pendingPayload
         if (action == TransferService.ACTION_STOP || current == null) {
-            running = false
-            lastKey = ""
-            val wasFg = isForegroundStarted
-            isForegroundStarted = false
-            bridge.stopForegroundAndSelf(wasForeground = wasFg)
+            stopNow(bridge)
             return
         }
         bridge.updateNotification(current)
     }
 
-    fun onServiceDestroyed() {
-        running = false
+    fun onServiceDestroyed(instanceToken: Any = this) {
+        if (activeInstanceToken !== instanceToken) {
+            return
+        }
+        activeInstanceToken = null
         isForegroundStarted = false
-        foregroundStartPending = false
         lastKey = ""
+        if (startGeneration == activeInstanceGeneration) {
+            running = false
+            foregroundStartPending = false
+        }
+    }
+
+    private fun stopNow(bridge: TransferForegroundBridge) {
+        running = false
+        lastKey = ""
+        val wasFg = isForegroundStarted
+        isForegroundStarted = false
+        activeInstanceToken = null
+        bridge.stopForegroundAndSelf(wasForeground = wasFg)
     }
 }
 
@@ -155,7 +183,7 @@ class TransferService : Service() {
     override fun onCreate() {
         super.onCreate()
         activeInstance = this
-        coordinator.onServiceCreated()
+        coordinator.onServiceCreated(this)
         ensureChannel()
     }
 
@@ -167,6 +195,7 @@ class TransferService : Service() {
             action = intent?.action,
             intentPayload = TransferNotificationPayload(title, detail, progress),
             bridge = createBridge(this, this),
+            instanceToken = this,
         )
         return START_NOT_STICKY
     }
@@ -175,7 +204,7 @@ class TransferService : Service() {
         if (activeInstance === this) {
             activeInstance = null
         }
-        coordinator.onServiceDestroyed()
+        coordinator.onServiceDestroyed(this)
         releaseWakeLock()
         super.onDestroy()
     }
@@ -317,6 +346,14 @@ class TransferService : Service() {
 
         private val coordinator = TransferForegroundCoordinator()
 
+        internal fun startServiceComponent(launch: () -> Any?): Boolean =
+            try {
+                launch() != null
+            } catch (err: Exception) {
+                Log.w(TAG, "startForegroundService failed for transfers", err)
+                false
+            }
+
         private fun createBridge(
             context: Context,
             service: TransferService?,
@@ -328,16 +365,12 @@ class TransferService : Service() {
                     putExtra(EXTRA_DETAIL, payload.detail)
                     putExtra(EXTRA_PROGRESS, payload.progress)
                 }
-                return try {
+                return startServiceComponent {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                         context.startForegroundService(intent)
                     } else {
                         context.startService(intent)
                     }
-                    true
-                } catch (err: Exception) {
-                    Log.w(TAG, "startForegroundService failed for transfers", err)
-                    false
                 }
             }
 

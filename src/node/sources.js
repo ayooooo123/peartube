@@ -1,9 +1,7 @@
-import Autobee from 'autobee'
-import b4a from 'b4a'
 import { cleanText, parseUri } from '../protocol.js'
-import { makeApply, makeIsTrusted } from '../apply.js'
 import { applied } from './channel.js'
 import { createCatalogCache } from './catalog-cache.js'
+import { openSourceBee } from './sources-open.js'
 import { logger } from '#logger'
 import {
   applyDiffChanges,
@@ -281,29 +279,14 @@ export async function createSources(ctx) {
           await hibernateSource(victim)
         }
         if (ctx.life.closing || extraSources.get(k) !== src) return null
-        let bee = null
-        const subApply = makeApply(() => b4a.toString(bee.key, 'hex'))
-        // FindingPeers is per Corestore instance: called on the root store, it never reaches this channel's cores.
-        const beeNs = ctx.storage.store.namespace(`channel:${k}`)
-        const scopeId = `channel:${k}`
-        const scopedBeeNs = ctx.replication.scopeStore(beeNs, scopeId)
-        bee = new Autobee(scopedBeeNs, b4a.from(k, 'hex'), {
-          apply: subApply,
-          update: (view, changes) => {
-            ctx.channel.mirrorLanding(changes, k)
-            src.rev++
-            ctx.update()
-          },
-          optimistic: true,
-          isTrusted: makeIsTrusted(() => b4a.toString(bee.key, 'hex')),
-          wakeup: ctx.replication.wakeupFor(scopeId)
-        })
-        await bee.ready()
-        ctx.replication.registerTopic(bee.discoveryKey, scopeId)
-        if (ctx.life.closing || extraSources.get(k) !== src) {
-          await bee.close().catch(() => {})
-          return null
-        }
+        const opened = await openSourceBee(
+          ctx,
+          src,
+          k,
+          () => !ctx.life.closing && extraSources.get(k) === src
+        )
+        if (!opened) return null
+        const { bee, beeNs } = opened
         src.bee = bee
         src.cachedRev = -1
         src.touchedAt = touch ? ++touchClock : 0

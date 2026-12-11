@@ -22,6 +22,8 @@ import {
 } from './migrate-helpers.js'
 import { logger } from '#logger'
 
+const MIGRATION_MARKER_VERSION = 2
+
 async function discoverCandidateChannels(store, foundedHex, primaryKey) {
   const found = []
   const seen = new Set()
@@ -83,7 +85,7 @@ async function readChannelAnnounces(store, nsName, keyHex) {
   const ops = []
   try {
     await bee.ready()
-    await bee.update().catch(() => {})
+    await bee.update()
     for await (const node of bee.view.createReadStream()) {
       const k = b4a.toString(node.key)
       if (isSystemViewKey(k) || k.startsWith('source/')) continue
@@ -103,11 +105,13 @@ async function migrateSameStore(ctx, existing, migratedChannels) {
   let hadFailure = false
   const errors = []
   const founded = ctx.identity.foundedKey()
-  const candidates = await discoverCandidateChannels(
-    ctx.storage.store,
-    founded,
-    ctx.channel.primaryKey
-  )
+  let candidates = []
+  try {
+    candidates = await discoverCandidateChannels(ctx.storage.store, founded, ctx.channel.primaryKey)
+  } catch (err) {
+    hadFailure = true
+    errors.push(`same-store discovery failed: ${err?.message || err}`)
+  }
   for (const { nsName, keyHex } of candidates) {
     if (ctx.life.closing) break
     let ops
@@ -251,11 +255,19 @@ async function migrateLegacyDir(ctx, legacyDir, existing, migratedChannels, forc
   let locked = 0
   let holdsActive = false
   const marker = join(legacyDir, `.migrated-to-${ctx.channel.primaryKey.slice(0, 16)}`)
-  // A marker from before `holdsActive` was recorded cannot prove the folder is safe to delete: run again (copies
-  // are skipped by fingerprint, so a re-run only re-checks).
-  const prev = force ? null : readJsonState(marker)
+  // Only trust versioned markers written after failure-safe verification. Pre-fix unversioned
+  // markers from origin/main could be written after incomplete copies and must trigger a fresh scan.
+  let prev = null
+  if (!force) {
+    try {
+      prev = readJsonState(marker, { onMissing: () => null, quarantine: false })
+    } catch (err) {
+      logger.warn('migration marker read failed; rescanning:', err?.message || err)
+    }
+  }
   if (
-    prev?.to === ctx.channel.primaryKey &&
+    prev?.version === MIGRATION_MARKER_VERSION &&
+    prev.to === ctx.channel.primaryKey &&
     typeof prev.holdsActive === 'boolean' &&
     Number.isSafeInteger(prev.locked) &&
     prev.locked >= 0
@@ -264,22 +276,26 @@ async function migrateLegacyDir(ctx, legacyDir, existing, migratedChannels, forc
       copied,
       skipped,
       locked: prev.locked,
-      complete: prev.holdsActive === false
+      complete: prev.holdsActive === false,
+      hadFailure: false,
+      errors: []
     }
   }
 
   const csDir = join(legacyDir, 'corestore')
-  if (!existsSync(csDir)) return { copied, skipped, locked, complete: false }
+  if (!existsSync(csDir)) {
+    return { copied, skipped, locked, complete: false, hadFailure: false, errors: [] }
+  }
 
-  const founded = readFoundedFromDir(legacyDir)
+  const { founded, errors: foundedErrors } = readFoundedFromDir(legacyDir)
   const coreStorage = new CoreStorage(
     csDir,
     ctx.opts.worklet ? WORKLET_READ_STORAGE_OPTS : undefined
   )
   const oldStore = new Corestore(coreStorage)
-  let hadFailure = false
+  let hadFailure = foundedErrors.length > 0
   let unmigrated = 0
-  const errors = []
+  const errors = [...foundedErrors]
   try {
     await oldStore.ready()
     const activeInfo = await coreStorage.getInfo(
@@ -329,11 +345,20 @@ async function migrateLegacyDir(ctx, legacyDir, existing, migratedChannels, forc
     try {
       writeJsonState(
         marker,
-        { to: ctx.channel.primaryKey, at: Date.now(), copied, locked, holdsActive },
+        {
+          version: MIGRATION_MARKER_VERSION,
+          to: ctx.channel.primaryKey,
+          at: Date.now(),
+          copied,
+          locked,
+          holdsActive
+        },
         { mode: 0o600 }
       )
       complete = !holdsActive
     } catch (err) {
+      hadFailure = true
+      errors.push(`migration marker write failed: ${err?.message || err}`)
       logger.warn('migration marker write failed:', err?.message || err)
     }
   }

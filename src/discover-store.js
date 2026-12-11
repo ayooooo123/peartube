@@ -1,4 +1,4 @@
-import { existsSync, unlinkSync } from 'node:fs'
+import { unlinkSync } from 'node:fs'
 import { join } from 'node:path'
 import { DISCOVER_SOURCE_SET } from './discover-feeds.js'
 import { readJsonState, writeJsonState } from './state-file.js'
@@ -142,7 +142,9 @@ export function createDiscoverStore({
     try {
       unlinkSync(file)
     } catch (err) {
-      if (err?.code !== 'ENOENT') void err
+      if (err?.code !== 'ENOENT') {
+        logger.warn('discover.json unlink failed:', err?.message || err)
+      }
     }
   }
 
@@ -151,7 +153,7 @@ export function createDiscoverStore({
   function loadInitial() {
     if (!isVaultConfigured()) return loadPlaintextCreators(file).creators
     if (isVaultLocked()) {
-      if (existsSync(encFile)) removePlaintext()
+      // Never delete discover.json while locked: discover.enc may be corrupt, unreadable, or stale.
       return []
     }
     const encRes = loadEncryptedCreators(encFile, decryptAtRest)
@@ -162,7 +164,7 @@ export function createDiscoverStore({
     }
     encryptedBlocked = false
     const merged = mergeCreatorLists(encRes.creators, plainRes.creators, maxCreators)
-    if (saveEncryptedCreators(encFile, merged, encryptAtRest) || existsSync(encFile)) {
+    if (saveEncryptedCreators(encFile, merged, encryptAtRest)) {
       removePlaintext()
     }
     return merged
@@ -181,7 +183,6 @@ export function createDiscoverStore({
       removePlaintext()
       return true
     }
-    if (existsSync(encFile)) removePlaintext()
     return false
   }
 

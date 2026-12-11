@@ -61,10 +61,21 @@ export function makeLanUrl(rawUrl, lanHost, apiPort) {
   return s
 }
 
+export function parseReceiverStatus(status) {
+  if (!status || typeof status !== 'object' || Array.isArray(status)) {
+    return { valid: false, app: null }
+  }
+  const apps = status.applications
+  if (!Array.isArray(apps)) return { valid: false, app: null }
+  if (apps.some((a) => !a || typeof a !== 'object' || Array.isArray(a))) {
+    return { valid: false, app: null }
+  }
+  const app = apps.find((a) => a.appId === APP.DASHCAST) || null
+  return { valid: true, app }
+}
+
 export function findDashCastApp(status) {
-  const apps = status?.applications
-  if (!Array.isArray(apps)) return null
-  return apps.find((a) => a && typeof a === 'object' && a.appId === APP.DASHCAST) || null
+  return parseReceiverStatus(status).app
 }
 
 export async function resolveChromecastMedia(

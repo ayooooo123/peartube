@@ -100,6 +100,15 @@ internal class MediaForegroundCoordinator(
     @Volatile
     private var lastPositionSyncAt: Long = 0L
 
+    @Volatile
+    private var startGeneration: Long = 0L
+
+    @Volatile
+    private var activeInstanceToken: Any? = null
+
+    @Volatile
+    private var activeInstanceGeneration: Long = 0L
+
     fun onSync(snapshot: MediaSessionSnapshot, bridge: MediaForegroundBridge) {
         pendingSnapshot = snapshot
         if (!snapshot.active) {
@@ -110,13 +119,12 @@ internal class MediaForegroundCoordinator(
                 return
             }
             if (isForegroundStarted) {
-                running = false
-                isForegroundStarted = false
-                bridge.stopForegroundAndSelf(wasForeground = true)
+                stopNow(bridge)
                 return
             }
             if (running) {
                 running = false
+                activeInstanceToken = null
                 bridge.stopServiceDirect()
             }
             return
@@ -140,6 +148,8 @@ internal class MediaForegroundCoordinator(
             return
         }
 
+        val nextGeneration = startGeneration + 1L
+        startGeneration = nextGeneration
         foregroundStartPending = true
         val started = bridge.startForegroundServiceSync()
         if (started) {
@@ -147,10 +157,13 @@ internal class MediaForegroundCoordinator(
         } else {
             foregroundStartPending = false
             running = false
+            lastStructuralKey = ""
         }
     }
 
-    fun onServiceCreated() {
+    fun onServiceCreated(instanceToken: Any = this) {
+        activeInstanceToken = instanceToken
+        activeInstanceGeneration = startGeneration
         isForegroundStarted = false
     }
 
@@ -158,8 +171,14 @@ internal class MediaForegroundCoordinator(
         action: String?,
         isVideoNow: Boolean,
         bridge: MediaForegroundBridge,
+        instanceToken: Any = this,
     ) {
-        val needsPromotion = foregroundStartPending || (action == MediaPlaybackService.ACTION_SYNC && !isForegroundStarted)
+        if (activeInstanceToken !== instanceToken) {
+            activeInstanceToken = instanceToken
+            activeInstanceGeneration = startGeneration
+        }
+        val needsPromotion =
+            foregroundStartPending || (!isForegroundStarted && action != MediaPlaybackService.ACTION_STOP)
         if (needsPromotion) {
             val current = pendingSnapshot ?: bridge.currentAppSnapshot() ?: MediaSessionSnapshot()
             val promoSnapshot = if (current.active) {
@@ -168,14 +187,14 @@ internal class MediaForegroundCoordinator(
                 MediaSessionSnapshot(active = true, title = "PearTube")
             }
             val promoted = bridge.promoteToForeground(promoSnapshot)
-            foregroundStartPending = false
             if (!promoted) {
-                running = false
+                // Do not treat an unsuccessful startForeground() as satisfying a pending framework
+                // obligation, and do not tear down while fgRequired may still be armed.
                 isForegroundStarted = false
                 lastStructuralKey = ""
-                bridge.stopForegroundAndSelf(wasForeground = false)
                 return
             }
+            foregroundStartPending = false
             isForegroundStarted = true
             running = true
         }
@@ -226,11 +245,17 @@ internal class MediaForegroundCoordinator(
         stopNow(bridge)
     }
 
-    fun onServiceDestroyed() {
-        running = false
+    fun onServiceDestroyed(instanceToken: Any = this) {
+        if (activeInstanceToken !== instanceToken) {
+            return
+        }
+        activeInstanceToken = null
         isForegroundStarted = false
-        foregroundStartPending = false
         lastStructuralKey = ""
+        if (startGeneration == activeInstanceGeneration) {
+            running = false
+            foregroundStartPending = false
+        }
     }
 
     private fun stopNow(bridge: MediaForegroundBridge) {
@@ -238,6 +263,7 @@ internal class MediaForegroundCoordinator(
         lastStructuralKey = ""
         val wasForeground = isForegroundStarted
         isForegroundStarted = false
+        activeInstanceToken = null
         bridge.stopForegroundAndSelf(wasForeground = wasForeground)
     }
 }
@@ -306,7 +332,7 @@ class MediaPlaybackService : Service() {
     override fun onCreate() {
         super.onCreate()
         activeInstance = this
-        coordinator.onServiceCreated()
+        coordinator.onServiceCreated(this)
         audioManager = getSystemService(AudioManager::class.java)
         ensureChannel()
         initMediaSession()
@@ -318,6 +344,7 @@ class MediaPlaybackService : Service() {
             action = intent?.action,
             isVideoNow = lastSnapshot.isVideo,
             bridge = createBridge(this, this),
+            instanceToken = this,
         )
         return START_NOT_STICKY
     }
@@ -326,7 +353,7 @@ class MediaPlaybackService : Service() {
         if (activeInstance === this) {
             activeInstance = null
         }
-        coordinator.onServiceDestroyed()
+        coordinator.onServiceDestroyed(this)
         artworkJob?.cancel()
         unregisterNoisyReceiver()
         abandonAudioFocus()
@@ -753,22 +780,26 @@ class MediaPlaybackService : Service() {
 
         private val coordinator = MediaForegroundCoordinator(POSITION_SYNC_THROTTLE_MS)
 
+        internal fun startServiceComponent(launch: () -> Any?): Boolean =
+            try {
+                launch() != null
+            } catch (err: Exception) {
+                Log.w(TAG, "startForegroundService failed", err)
+                false
+            }
+
         private fun createBridge(
             context: Context,
             service: MediaPlaybackService?,
         ): MediaForegroundBridge = object : MediaForegroundBridge {
             override fun startForegroundServiceSync(): Boolean {
                 val intent = Intent(context, MediaPlaybackService::class.java).setAction(ACTION_SYNC)
-                return try {
+                return startServiceComponent {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                         context.startForegroundService(intent)
                     } else {
                         context.startService(intent)
                     }
-                    true
-                } catch (err: Exception) {
-                    Log.w(TAG, "startForegroundService failed", err)
-                    false
                 }
             }
 

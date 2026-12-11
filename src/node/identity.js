@@ -41,6 +41,38 @@ function parseOptionalSeed({ masterSeed = '', mnemonic = '' } = {}, strict = fal
   return seedHexFromMnemonic(cleanPhrase)
 }
 
+function validatePersistedIdentity(val) {
+  if (val === null || typeof val !== 'object' || Array.isArray(val)) return false
+  if (val.masterSeed !== undefined) {
+    if (typeof val.masterSeed !== 'string') return false
+    const clean = val.masterSeed.trim().toLowerCase()
+    if (clean && !HEX64.test(clean)) return false
+  }
+  if (val.mnemonic !== undefined) {
+    if (typeof val.mnemonic !== 'string') return false
+    const clean = normalizeMnemonic(val.mnemonic)
+    if (clean && !validateMnemonic(clean)) return false
+  }
+  if (val.founded !== undefined) {
+    if (typeof val.founded !== 'string') return false
+    const clean = val.founded.trim().toLowerCase()
+    if (clean && !HEX64.test(clean)) return false
+  }
+  if (val.accessKeys !== undefined) {
+    if (
+      val.accessKeys === null ||
+      typeof val.accessKeys !== 'object' ||
+      Array.isArray(val.accessKeys)
+    ) {
+      return false
+    }
+    for (const v of Object.values(val.accessKeys)) {
+      if (typeof v !== 'string' || !HEX64.test(v.trim().toLowerCase())) return false
+    }
+  }
+  return true
+}
+
 export function createIdentity({
   storage,
   mnemonic: mnemonicOpt = null,
@@ -60,7 +92,7 @@ export function createIdentity({
 
   const savedIdentity = readJsonState(identityFile, {
     onMissing: () => ({}),
-    validate: (val) => val !== null && typeof val === 'object' && !Array.isArray(val)
+    validate: validatePersistedIdentity
   })
 
   const accessKeys = new Map()

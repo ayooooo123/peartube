@@ -136,6 +136,7 @@ fun SettingsScreen(model: AppModel) {
     val storageBreakdownBusy by model.storageBreakdownBusy.collectAsState()
     val storageBreakdownError by model.storageBreakdownError.collectAsState()
     val pinnedItems by model.pinnedItems.collectAsState()
+    val stagedCopies by model.stagedCopies.collectAsState()
     val identity by model.identity.collectAsState()
     val revokingWriterKey by model.revokingWriterKey.collectAsState()
     val linkedDeviceError by model.linkedDeviceError.collectAsState()
@@ -890,7 +891,10 @@ fun SettingsScreen(model: AppModel) {
 
                                 // 02 · TEENAGE ENGINEERING 24-SEGMENT STORAGE RULER
                                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                                    LaunchedEffect(Unit) { model.refreshPins() }
+                                    LaunchedEffect(Unit) {
+                                        model.refreshPins()
+                                        model.refreshStagedCopies()
+                                    }
                                     val choices = listOf(5, 10, 25, 50, 100, 0)
                                     val choiceLabels = listOf("5G", "10G", "25G", "50G", "100G", "∞")
                                     val cachedBytes = status?.cachedBytes ?: 0L
@@ -1104,6 +1108,40 @@ fun SettingsScreen(model: AppModel) {
                                         fontSize = 12.sp,
                                         lineHeight = 16.sp,
                                     )
+                                    stagedCopies?.takeIf { it.files > 0 }?.let { staged ->
+                                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                            Text(
+                                                text = "Downloaded files · ${formatBytes(staged.bytes)}",
+                                                color = Ink,
+                                                fontSize = 13.sp,
+                                                fontWeight = FontWeight.Medium,
+                                                style = TabularNumStyle,
+                                            )
+                                            if (staged.copyBytes > 0L) {
+                                                StagedFilesRow(
+                                                    text = "${formatBytes(staged.copyBytes)} are copies of items already in your library.",
+                                                    action = "Delete Copies",
+                                                    onClick = { model.dropStagedCopies() },
+                                                )
+                                            }
+                                            if (staged.removedBytes > 0L) {
+                                                StagedFilesRow(
+                                                    text = "${formatBytes(staged.removedBytes)} belong to items you removed from your library.",
+                                                    action = "Delete",
+                                                    onClick = { model.dropStagedCopies(removed = true) },
+                                                )
+                                            }
+                                            val kept = staged.bytes - staged.copyBytes - staged.removedBytes
+                                            if (kept > 0L) {
+                                                Text(
+                                                    text = "${formatBytes(kept)} are the only copies of saved items, so they stay.",
+                                                    color = Dim,
+                                                    fontSize = 12.sp,
+                                                    lineHeight = 16.sp,
+                                                )
+                                            }
+                                        }
+                                    }
                                     storageBreakdownError?.let {
                                         Text(it, color = Danger, fontSize = 12.sp)
                                     }
@@ -1511,4 +1549,23 @@ private fun KeyField(value: String, singleLine: Boolean, onChange: (String) -> U
         colors = fieldColors(),
         modifier = Modifier.fillMaxWidth(),
     )
+}
+
+@Composable
+private fun StagedFilesRow(text: String, action: String, onClick: () -> Unit) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(text, color = Dim, fontSize = 12.sp, lineHeight = 16.sp, modifier = Modifier.weight(1f))
+        Box(
+            modifier = Modifier
+                .cardSurface(PillShape)
+                .tactilePress(onClick = onClick)
+                .padding(horizontal = 13.dp, vertical = 7.dp),
+        ) {
+            Text(action, color = Warn, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+        }
+    }
 }

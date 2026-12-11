@@ -21,6 +21,13 @@ export function createNodeMethods({
     searchGlobal: async ({ query = '', id = null, limit = 0 } = {}) =>
       (await current()).searchGlobal({ query, id, limit }),
     focusSource: async ({ key }) => ({ ok: await (await current()).focusSource(key) }),
+    // Mirror downloads in `<storage>/staging`: copies of items the library holds whole, and files of items since
+    // removed. `drop` / `dropRemoved` delete those (src/mirror.js `stagedCopies`). Null when no mirror runs.
+    stagedCopies: async ({ drop = false, dropRemoved = false } = {}) => {
+      const mirror = getPeerApi()?.state?.mirror
+      if (!mirror) return null
+      return mirror.stagedCopies({ drop: Boolean(drop), dropRemoved: Boolean(dropRemoved) })
+    },
     setPlayerActive: async ({ active }) => (await current()).setPlayerActive(active),
     warm: async ({ key, full = false }) => {
       const n = await current()
@@ -39,7 +46,15 @@ export function createNodeMethods({
       return { ...res, sources: n.listSources(), discovered: await n.discoveredSources() }
     },
     remove: async ({ key }) => {
-      await (await current()).remove(key)
+      const n = await current()
+      const entry = (await n.search(String(key).split('/')[0])).find((e) => e.key === key)
+      await n.remove(key)
+      // A file this device saved goes with its item, as on the relay (src/http.js removeEntries).
+      if (entry?.id && entry.sha256) {
+        await getPeerApi()
+          ?.state?.mirror?.forgetImported([{ id: entry.id, sha256: entry.sha256 }])
+          .catch(() => {})
+      }
       update()
       return { removed: true, key }
     },

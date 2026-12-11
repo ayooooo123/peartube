@@ -111,13 +111,11 @@ export function normalizeAppSettings(raw = {}, { requireChannel = false, previou
     throw new Error('Add a channel key, a 12-word recovery phrase, or a peartube://channel/ link.')
   }
   // The volunteer cache is what this device lends the network: 0 means no limit, any other cap is at least 5 GB.
-  const rawCacheGb = Math.max(0, Math.floor(Number(raw.cacheMaxGb) || 0))
-  const cacheMaxGb =
-    raw.cacheMaxGb === undefined || raw.cacheMaxGb === null || raw.cacheMaxGb === ''
-      ? APP_SETTINGS_DEFAULTS.cacheMaxGb
-      : rawCacheGb > 0
-        ? Math.max(MIN_CACHE_GB, rawCacheGb)
-        : 0
+  let cacheMaxGb = APP_SETTINGS_DEFAULTS.cacheMaxGb
+  if (raw.cacheMaxGb !== undefined && raw.cacheMaxGb !== null && raw.cacheMaxGb !== '') {
+    const gb = Math.max(0, Math.floor(Number(raw.cacheMaxGb) || 0))
+    cacheMaxGb = gb > 0 ? Math.max(MIN_CACHE_GB, gb) : 0
+  }
   return {
     tracker,
     mnemonic,

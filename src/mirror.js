@@ -1404,6 +1404,54 @@ export async function createMirrorHost ({
     return out
   }
 
+  // Staged files this host imported, by what became of their item. A copy: the library holds the item whole on this
+  // device, so the file is a second copy. Removed: no item in the library has the file's id and digest any more (a
+  // removal that did not go through `forgetImported` left it). With `drop` copies are deleted and their ledger rows
+  // stay; with `dropRemoved` removed files are deleted with their rows. A file with no matching row (not imported
+  // yet, or changed since), or whose item is in the library but not whole here, is the only copy and stays. Scans
+  // wait while this runs.
+  async function stagedCopies ({ drop = false, dropRemoved = false } = {}) {
+    const out = { files: 0, bytes: 0, copyFiles: 0, copyBytes: 0, removedFiles: 0, removedBytes: 0, droppedFiles: 0, droppedBytes: 0 }
+    if (!existsSync(stagingDir) || (watchDir && resolve(watchDir) === resolve(stagingDir))) return out
+    for (let i = 0; scanningWatchDir && i < 600; i++) await new Promise(resolve => setTimeout(resolve, 100))
+    if (scanningWatchDir) throw Object.assign(new Error('An import is running; try again when it finishes.'), { status: 503 })
+    scanningWatchDir = true
+    let changed = false
+    try {
+      for (const f of listMedia(resolve(stagingDir))) {
+        out.files++
+        out.bytes += f.st.size
+        const ledgerKey = `staging:${f.rel}`
+        const row = watchLedger[ledgerKey]
+        if (!row || row.size !== f.st.size || row.mtimeMs !== Math.trunc(f.st.mtimeMs)) continue
+        const same = (await node.search(row.id)).filter(e => e.id === row.id && e.sha256 === row.sha256)
+        const copy = same.some(e => e.local && e.cachedBytes >= e.size)
+        if (!copy && same.length) continue
+        if (copy) {
+          out.copyFiles++
+          out.copyBytes += f.st.size
+        } else {
+          out.removedFiles++
+          out.removedBytes += f.st.size
+        }
+        if (!(copy ? drop : dropRemoved)) continue
+        try { unlinkSync(f.full) } catch { continue }
+        try { unlinkSync(`${f.full}.json`) } catch {}
+        if (!copy) {
+          delete watchLedger[ledgerKey]
+          changed = true
+        }
+        out.droppedFiles++
+        out.droppedBytes += f.st.size
+        if (f.dir) dropEmptyAlbumFolder(dirname(f.full), stagingDir)
+      }
+    } finally {
+      if (changed) saveWatchLedger()
+      scanningWatchDir = false
+    }
+    return out
+  }
+
   return {
     register,
     run,
@@ -1412,6 +1460,7 @@ export async function createMirrorHost ({
     close,
     isMedia,
     forgetImported,
+    stagedCopies,
     providerThumb (name, id) {
       const p = plugins.get(name)
       return typeof p?.thumbnail === 'function' ? p.thumbnail(id) : null

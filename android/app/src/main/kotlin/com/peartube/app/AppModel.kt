@@ -6807,6 +6807,35 @@ class AppModel(private val app: Application) {
         }
     }
 
+    /** Mirror downloads on this device; null until read, or when no mirror runs. */
+    val stagedCopies = MutableStateFlow<StagedCopies?>(null)
+
+    fun refreshStagedCopies() {
+        scope.launch {
+            try {
+                stagedCopies.value = worker.stagedCopies()
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                android.util.Log.w("PearTube", "staged copies failed: ${e.message}")
+            }
+        }
+    }
+
+    /** Deletes downloaded source files: copies of items the library holds whole, or with [removed] files of removed items. */
+    fun dropStagedCopies(removed: Boolean = false) {
+        scope.launch {
+            try {
+                val res = if (removed) worker.stagedCopies(dropRemoved = true) else worker.stagedCopies(drop = true)
+                notice.value = "Freed ${formatBytes(res?.droppedBytes ?: 0L)} of downloaded files"
+                stagedCopies.value = worker.stagedCopies()
+                if (storageBreakdown.value != null) inspectStorageBreakdown()
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                error.value = e.message
+            }
+        }
+    }
+
     /** Download [entry] whole and keep it on this device (Saved on device), or release it back to the cache. */
     fun pinEntry(entry: Entry, on: Boolean = true) {
         val title = entry.music?.title?.takeIf { it.isNotBlank() } ?: entry.title.ifBlank { entry.id }

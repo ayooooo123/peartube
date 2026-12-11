@@ -533,6 +533,32 @@ data class PinnedItem(
     }
 }
 
+/**
+ * Mirror downloads kept in `<storage>/staging`. `copy*`: items the library already holds whole on this device.
+ * `removed*`: items no longer in the library. Every other file is the only copy of an item.
+ */
+data class StagedCopies(
+    val files: Int,
+    val bytes: Long,
+    val copyFiles: Int,
+    val copyBytes: Long,
+    val removedFiles: Int,
+    val removedBytes: Long,
+    val droppedBytes: Long,
+) {
+    companion object {
+        fun from(json: JSONObject) = StagedCopies(
+            files = json.optInt("files", 0),
+            bytes = json.optLong("bytes", 0L),
+            copyFiles = json.optInt("copyFiles", 0),
+            copyBytes = json.optLong("copyBytes", 0L),
+            removedFiles = json.optInt("removedFiles", 0),
+            removedBytes = json.optLong("removedBytes", 0L),
+            droppedBytes = json.optLong("droppedBytes", 0L),
+        )
+    }
+}
+
 
 data class WriterInfo(
     val key: String,

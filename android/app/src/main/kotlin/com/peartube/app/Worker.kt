@@ -292,6 +292,17 @@ class Worker(context: Context) {
         return (call("storageBreakdown", JSONObject()) as? JSONObject) ?: JSONObject()
     }
 
+    /**
+     * Mirror downloads in `<storage>/staging`. [drop] deletes the ones the library already holds whole; [dropRemoved]
+     * the ones whose items are no longer in the library. Null when no mirror runs.
+     */
+    suspend fun stagedCopies(drop: Boolean = false, dropRemoved: Boolean = false): StagedCopies? {
+        if (!supportsStorageBreakdown) return null
+        val args = JSONObject().put("drop", drop).put("dropRemoved", dropRemoved)
+        val res = call("stagedCopies", args) as? JSONObject ?: return null
+        return StagedCopies.from(res)
+    }
+
     /** Keeps [key] on this device (downloading it whole) or releases it back to the cache. Returns the new pinned state. */
     suspend fun pin(key: String, on: Boolean): Boolean {
         val res = call("pin", JSONObject().put("key", key).put("on", on)) as? JSONObject

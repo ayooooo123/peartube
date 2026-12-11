@@ -12,6 +12,7 @@ import { Readable } from 'node:stream'
 import createTestnet from 'hyperdht/testnet.js'
 import hypercoreCrypto from 'hypercore-crypto'
 import { createNode } from '../src/index.js'
+import { normalizeAppSettings } from '../src/app-settings.js'
 
 const KiB = 1024
 const MiB = 1024 * KiB
@@ -254,3 +255,9 @@ test(
     )
   }
 )
+
+test('normalizeAppSettings enforces a 5 GB floor on non-zero volunteer cache caps', () => {
+  assert.equal(normalizeAppSettings({ cacheMaxGb: 3 }).cacheMaxGb, 5)
+  assert.equal(normalizeAppSettings({ cacheMaxGb: 6 }).cacheMaxGb, 6)
+  assert.equal(normalizeAppSettings({ cacheMaxGb: 0 }).cacheMaxGb, 0)
+})

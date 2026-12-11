@@ -33,6 +33,7 @@ import { ID, MAX_TITLE, MEDIA_FILE, mediaFormat, parseUri } from './protocol.js'
 import { albumKey, parseTags } from './tags.js'
 import { createHiverelaySeeder } from './hiverelay.js'
 import { createTrafficGate } from './traffic.js'
+import { logger } from '#logger'
 import { send } from './art.js'
 import { createSoulseekPlugin } from './providers/soulseek.js'
 import { ALBUM_PIN, MIRRORED_LIST, RELEASE_ID } from './providers/staging.js'
@@ -165,11 +166,9 @@ function albumIdentity(files) {
       albumKey({ albumArtist: t.albumArtist || t.artist || '', album: t.album, year: t.year }) ===
         best
   )
-  const release = mbid
-    ? `mb:${mbid}`
-    : discogs
-      ? `discogs:r${discogs}`
-      : `album:${createHash('sha256').update(best).digest('hex').slice(0, 20)}`
+  let release = `album:${createHash('sha256').update(best).digest('hex').slice(0, 20)}`
+  if (mbid) release = `mb:${mbid}`
+  else if (discogs) release = `discogs:r${discogs}`
   const title = [named?.albumArtist || named?.artist, named?.album]
     .filter(Boolean)
     .join(' · ')
@@ -257,7 +256,11 @@ export async function createMirrorHost({
   let watchLedger = {}
   try {
     watchLedger = JSON.parse(readFileSync(watchStateFile, 'utf8'))
-  } catch {}
+  } catch (err) {
+    if (err?.code !== 'ENOENT') {
+      logger.debug('mirror watch ledger read failed:', err?.message || err)
+    }
+  }
   let closed = null // The close promise, set before the first plugin stops.
   let stopCaller = null // The plugin whose stop() the host is calling right now: the synchronous part of that call only.
   let othersStopped = null // What a close() call made in that part gets.
@@ -466,10 +469,13 @@ export async function createMirrorHost({
     } catch {
       return null
     } finally {
-      if (fd >= 0)
+      if (fd >= 0) {
         try {
           closeSync(fd)
-        } catch {}
+        } catch (err) {
+          logger.debug('mirror tag fd close failed:', err?.message || err)
+        }
+      }
     }
   }
 
@@ -478,6 +484,11 @@ export async function createMirrorHost({
   // publishing files from outside the import folder. Dot and `@` names are skipped, which keeps macOS `._01.flac` and
   // Synology's `@eaDir` out; both would otherwise match MEDIA_FILE and land as clips.
   const SKIP_NAME = /^[.@]/
+  const cmpName = (a, b) => {
+    if (a.name < b.name) return -1
+    if (a.name > b.name) return 1
+    return 0
+  }
   function listMedia(root) {
     const out = []
     let entries
@@ -486,7 +497,7 @@ export async function createMirrorHost({
     } catch {
       return out
     }
-    for (const dirent of entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))) {
+    for (const dirent of entries.sort(cmpName)) {
       const name = dirent.name
       if (SKIP_NAME.test(name)) continue
       const full = join(root, name)
@@ -497,7 +508,7 @@ export async function createMirrorHost({
         } catch {
           continue
         }
-        for (const kid of kids.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))) {
+        for (const kid of kids.sort(cmpName)) {
           if (SKIP_NAME.test(kid.name) || kid.isDirectory() || !MEDIA_FILE.test(kid.name)) continue
           const path = join(full, kid.name)
           const st = statOf(path)
@@ -592,7 +603,9 @@ export async function createMirrorHost({
         if (existsSync(sidecarPath)) {
           try {
             sidecar = JSON.parse(readFileSync(sidecarPath, 'utf8'))
-          } catch {}
+          } catch (err) {
+            logger.debug('mirror sidecar read failed:', err?.message || err)
+          }
         }
         // One bad file must not stop the album or the scan: an id `put` rejects would otherwise abort every later file
         // on every poll. The failure is reported in the result, not thrown.
@@ -777,13 +790,10 @@ export async function createMirrorHost({
       let skipped = 0
       for (const u of targetUrls) {
         const data = await fetchJson(u, payload?.headers || {})
-        const list = Array.isArray(data)
-          ? data
-          : Array.isArray(data?.items)
-            ? data.items
-            : Array.isArray(data?.results)
-              ? data.results
-              : []
+        let list = []
+        if (Array.isArray(data)) list = data
+        else if (Array.isArray(data?.items)) list = data.items
+        else if (Array.isArray(data?.results)) list = data.results
         const res = await mirrorFeedItems(list, payload?.headers || {}, ctx)
         enqueued += res.enqueued
         skipped += res.skipped
@@ -1210,12 +1220,11 @@ export async function createMirrorHost({
             lookUp
           )
           const afterHave = await countLocal(core, s.blockOffset, s.blockLength)
-          const afterBytes =
-            afterHave >= s.blockLength
-              ? s.size
-              : afterHave > 0
-                ? Math.min(s.size, Math.round((afterHave / s.blockLength) * s.size))
-                : 0
+          let afterBytes = 0
+          if (afterHave >= s.blockLength) afterBytes = s.size
+          else if (afterHave > 0) {
+            afterBytes = Math.min(s.size, Math.round((afterHave / s.blockLength) * s.size))
+          }
           const finalDelta = Math.max(0, afterBytes - priorPartial)
           if (finalDelta > reportedDelta) {
             doneBytes += finalDelta - reportedDelta
@@ -1307,14 +1316,10 @@ export async function createMirrorHost({
     })
   })
 
-  const hrOpts =
-    typeof hiverelay === 'boolean'
-      ? { discover: hiverelay }
-      : typeof hiverelay === 'string' || Array.isArray(hiverelay)
-        ? { relays: hiverelay }
-        : hiverelay && typeof hiverelay === 'object'
-          ? hiverelay
-          : {}
+  let hrOpts = {}
+  if (typeof hiverelay === 'boolean') hrOpts = { discover: hiverelay }
+  else if (typeof hiverelay === 'string' || Array.isArray(hiverelay)) hrOpts = { relays: hiverelay }
+  else if (hiverelay && typeof hiverelay === 'object') hrOpts = hiverelay
   const traffic = createTrafficGate({ node, uploadMbps: hrOpts.uploadMbps })
   const hiverelayPlugin = register(
     createHiverelaySeeder({
@@ -1336,7 +1341,11 @@ export async function createMirrorHost({
       for (const [k, v] of Object.entries(saved.checked))
         if (typeof v === 'boolean') mediaChecked.set(k, v)
     }
-  } catch {}
+  } catch (err) {
+    if (err?.code !== 'ENOENT') {
+      logger.debug('mirror media-checked read failed:', err?.message || err)
+    }
+  }
   let mediaCheckEnabled = Boolean(mediaCheck)
   let mediaChecking = false
   function saveMediaChecked() {
@@ -1706,7 +1715,11 @@ export async function createMirrorHost({
     try {
       if (JSON.parse(readFileSync(join(folder, MIRRORED_LIST), 'utf8')).includes(basename(full)))
         return true
-    } catch {}
+    } catch (err) {
+      if (err?.code !== 'ENOENT') {
+        logger.debug('mirror list read failed:', err?.message || err)
+      }
+    }
     return existsSync(join(folder, ALBUM_PIN))
   }
   function dropEmptyAlbumFolder(folder, root) {
@@ -1725,7 +1738,11 @@ export async function createMirrorHost({
       }
       for (const n of left) unlinkSync(join(folder, n))
       rmdirSync(folder)
-    } catch {}
+    } catch (err) {
+      if (err?.code !== 'ENOENT') {
+        logger.debug('mirror empty album cleanup failed:', err?.message || err)
+      }
+    }
   }
   async function forgetImported(gone) {
     const want = new Set(gone.map((g) => `${g.id}/${g.sha256}`))
@@ -1756,7 +1773,11 @@ export async function createMirrorHost({
         }
         try {
           unlinkSync(`${full}.json`)
-        } catch {}
+        } catch (err) {
+          if (err?.code !== 'ENOENT') {
+            logger.debug('mirror sidecar unlink failed:', err?.message || err)
+          }
+        }
         delete watchLedger[ledgerKey]
         changed = true
         dropEmptyAlbumFolder(dirname(full), root)

@@ -5,7 +5,6 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
-import org.junit.Assume.assumeTrue
 import org.junit.Before
 import org.junit.Test
 import java.io.File
@@ -50,13 +49,9 @@ class SafeDirScannerTest {
         Files.write(parent.resolve(name), ByteArray(size))
     }
 
-    private fun symlink(link: Path, target: Path): Boolean =
-        try {
-            Files.createSymbolicLink(link, target)
-            true
-        } catch (_: Exception) {
-            false
-        }
+    private fun symlink(link: Path, target: Path) {
+        Files.createSymbolicLink(link, target)
+    }
 
     private fun scan(noBackup: Path?, files: Path?, cache: Path?): Map<String, StorageDirUsage> =
         SafeDirScanner.scanAppStorageDirs(
@@ -72,7 +67,7 @@ class SafeDirScannerTest {
         file(dir("no_backup", "node"), "a", 100)
         file(dir("no_backup", "trackers", "t1"), "b", 200)
         file(dir("no_backup", "private-custom-name"), "c", 50)
-        file(dir("no_backup", "abcdef0123456789abcd"), "d", 30)
+        file(dir("no_backup", "a".repeat(40)), "d", 30)
         val files = dir("files")
         file(files, "f", 321)
         val cache = dir("cache")
@@ -91,9 +86,13 @@ class SafeDirScannerTest {
         assertNull(byName["cache/tmp"])
         assertEquals(100L, byName["noBackup/node"]?.bytes)
         assertEquals(200L, byName["noBackup/trackers"]?.bytes)
-        assertEquals(30L, byName["noBackup/abcdef012345"]?.bytes)
+        assertEquals(30L, byName["noBackup/${"a".repeat(12)}"]?.bytes)
         assertEquals(50L, byName["noBackup/dir#1"]?.bytes)
         assertFalse(byName.keys.any { it.contains("private-custom-name") })
+        assertTrue(
+            "no 32+ hex token may remain in scanned names",
+            byName.keys.none { Regex("[0-9a-fA-F]{32,}").containsMatchIn(it) },
+        )
     }
 
     @Test
@@ -105,12 +104,10 @@ class SafeDirScannerTest {
         val files = dir("files")
         file(files, "f", 5)
         val cache = dir("cache")
-        assumeTrue(
-            symlink(noBackup.resolve("escape"), outside) &&
-                symlink(files.resolve("link"), outside) &&
-                symlink(files.resolve("file-link"), outside.resolve("big")) &&
-                symlink(cache.resolve("tmp"), outside),
-        )
+        symlink(noBackup.resolve("escape"), outside)
+        symlink(files.resolve("link"), outside)
+        symlink(files.resolve("file-link"), outside.resolve("big"))
+        symlink(cache.resolve("tmp"), outside)
 
         val byName = scan(noBackup, files, cache)
 
@@ -133,7 +130,9 @@ class SafeDirScannerTest {
         val noBackupLink = links.resolve("no_backup")
         val filesLink = links.resolve("files")
         val cacheLink = links.resolve("cache")
-        assumeTrue(symlink(noBackupLink, real) && symlink(filesLink, real) && symlink(cacheLink, real))
+        symlink(noBackupLink, real)
+        symlink(filesLink, real)
+        symlink(cacheLink, real)
 
         val dirs = SafeDirScanner.scanAppStorageDirs(
             dataDir = links.toFile(),

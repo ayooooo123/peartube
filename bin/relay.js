@@ -30,9 +30,9 @@ import {
   createAutoMirrorController,
   createGuardController,
   createRelayPersistence,
-  readOptFile,
+  readRelayTls,
   reasonOf
-} from './relay-helpers.js'
+} from '../src/relay-helpers.js'
 
 const fatalExit = (kind, err) => {
   console.error(JSON.stringify({ msg: kind, error: err?.stack || err?.message || String(err) }))
@@ -68,15 +68,9 @@ mkdirSync(storage, { recursive: true, mode: 0o700 })
 const settings = createSettings(storage, env)
 const cfg = settings.get
 const ubitConfigDir = env.UBIT_CONFIG_DIR || join(storage, 'ubit')
-const tlsCert = readOptFile(env.PEARTUBE_TLS_CERT || join(storage, 'tls.crt'))
-const tlsKey = readOptFile(env.PEARTUBE_TLS_KEY || join(storage, 'tls.key'))
-const tlsCa = readOptFile(env.PEARTUBE_TLS_CA || join(storage, 'ca.crt'))
-let tlsConfig = null
-if (tlsCert && tlsKey) tlsConfig = { cert: tlsCert, key: tlsKey, ca: tlsCa }
-else if (tlsCa) tlsConfig = { ca: tlsCa }
 const state = {
   node: null,
-  tls: tlsConfig,
+  tls: readRelayTls(env, storage),
   acquirer: null,
   mirror: null,
   cast: null,
@@ -172,7 +166,13 @@ const apiHost = env.PEARTUBE_API_HOST || '0.0.0.0'
 api.listen(apiPort, apiHost)
 if (apiHttps && httpsPort > 0) apiHttps.listen(httpsPort, apiHost)
 let shuttingDown = false
-const guardCtrl = createGuardController({ env, cfg, onUpdate: () => api.notify('update') })
+const guardScript = decodeURIComponent(new URL('./private-relay.js', import.meta.url).pathname)
+const guardCtrl = createGuardController({
+  env,
+  cfg,
+  guardScript,
+  onUpdate: () => api.notify('update')
+})
 const stopGuard = () => guardCtrl.stopGuard()
 const applyGuard = () => guardCtrl.applyGuard()
 // Opens, reopens and live changes run one at a time through `serial`.

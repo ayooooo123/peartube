@@ -2,10 +2,10 @@ import { spawn } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import b4a from 'b4a'
-import { followedSources } from '../src/index.js'
-import { publicJob } from '../src/acquire.js'
-import { createMetaMirror } from '../src/meta-mirror.js'
-import { readJsonState, writeJsonState } from '../src/state-file.js'
+import { followedSources } from './index.js'
+import { publicJob } from './acquire.js'
+import { createMetaMirror } from './meta-mirror.js'
+import { readJsonState, writeJsonState } from './state-file.js'
 
 // Why something failed, as text for the owner. A value that cannot be read still leaves a failure to report.
 export function reasonOf(err) {
@@ -39,6 +39,14 @@ export function readOptFile(p) {
     }
     return null
   }
+}
+
+export function readRelayTls(env, storage) {
+  const cert = readOptFile(env.PEARTUBE_TLS_CERT || join(storage, 'tls.crt'))
+  const key = readOptFile(env.PEARTUBE_TLS_KEY || join(storage, 'tls.key'))
+  const ca = readOptFile(env.PEARTUBE_TLS_CA || join(storage, 'ca.crt'))
+  if (cert && key) return { cert, key, ca }
+  return ca ? { ca } : null
 }
 
 export function createRelayPersistence({ storage, env, cfg, getNode }) {
@@ -153,8 +161,7 @@ export function createRelayPersistence({ storage, env, cfg, getNode }) {
   }
 }
 
-export function createGuardController({ env, cfg, onUpdate }) {
-  const guardScript = decodeURIComponent(new URL('./private-relay.js', import.meta.url).pathname)
+export function createGuardController({ env, cfg, onUpdate, guardScript }) {
   let guard = null
   let guardConfig = ''
 

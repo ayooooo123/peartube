@@ -199,6 +199,10 @@ export function createTorrentAdapter({
       nativeResolver && typeof nativeResolver === 'object'
         ? nativeResolver.releaseSession?.(sessionId)
         : undefined,
+    clearCache: () =>
+      nativeResolver && typeof nativeResolver === 'object' && nativeResolver.clearCache
+        ? nativeResolver.clearCache()
+        : Promise.resolve({ reclaimedBytes: 0 }),
     close: () =>
       nativeResolver && typeof nativeResolver === 'object' ? nativeResolver.close?.() : undefined
   }

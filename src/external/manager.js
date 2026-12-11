@@ -108,8 +108,7 @@ export function createExternalStreaming({
 
   async function pushConfigToAccountSync() {
     const node = getNode?.()
-    if (!node?.accountPut) return
-    if (node.vaultStatus?.()?.locked) return
+    if (!node?.accountPut || node.vaultStatus?.()?.locked) return
     await node.accountPut('external:config', store.exportForSync()).catch((err) => {
       void err
     })
@@ -491,8 +490,7 @@ export function createExternalStreaming({
     const active = sessions.getActiveToken(token)
     if (!active) {
       res.writeHead(404, { ...cors, 'content-type': 'application/json' })
-      res.end(JSON.stringify({ error: 'Stream session expired' }))
-      return
+      return res.end(JSON.stringify({ error: 'Stream session expired' }))
     }
     return serveProxiedStream({
       resolved: active.resolved,
@@ -505,14 +503,12 @@ export function createExternalStreaming({
   }
 
   async function recoverFromLegacyStorage(dirs = []) {
-    const recovered = store.recoverLegacyStorage(dirs)
-    if (recovered) {
-      sessions.clearPrewarm()
-      await applyNodeState()
-      await pushConfigToAccountSync()
-      onchange?.()
-    }
-    return recovered
+    if (!store.recoverLegacyStorage(dirs)) return false
+    sessions.clearPrewarm()
+    await applyNodeState()
+    await pushConfigToAccountSync()
+    onchange?.()
+    return true
   }
 
   async function close() {
@@ -537,8 +533,12 @@ export function createExternalStreaming({
     openAcquireStream,
     proxyStream,
     close,
-    browseCatalog: (opts) => catalog.browse(opts),
-    titleDetail: (id, opts) => catalog.titleDetail(id, opts),
-    similarCatalog: (id, opts) => catalog.similar(id, opts)
+    clearCache: async () => {
+      sessions.clearPrewarm()
+      return (await torrent.clearCache?.()) || { reclaimedBytes: 0 }
+    },
+    browseCatalog: catalog.browse,
+    titleDetail: catalog.titleDetail,
+    similarCatalog: catalog.similar
   }
 }

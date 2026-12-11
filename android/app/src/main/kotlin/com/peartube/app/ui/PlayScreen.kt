@@ -127,9 +127,14 @@ import com.peartube.app.VideoQueueItem
 import com.peartube.app.VideoQueueState
 import com.peartube.app.detectSkipCreditsOrNextPrompt
 import com.peartube.app.detectSkipIntroPrompt
+import com.peartube.app.fitVideoRectInSlot
 import com.peartube.app.normalizePlaybackChapters
 import com.peartube.app.plural
 import com.peartube.app.isSaved
+import com.peartube.app.shouldApplyImmersivePolicy
+import com.peartube.app.shouldApplyOrientationPolicy
+import com.peartube.app.shouldKeepScreenOnForVideo
+import com.peartube.app.shouldReportPipSourceRect
 import com.peartube.shared.formatBytes
 import com.peartube.app.p2pSummary
 import com.peartube.app.ChapterSegment
@@ -604,32 +609,41 @@ fun VideoSessionHost(
     }
 
     val exitOrientation = if (isTv) ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED else ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
-    DisposableEffect(activity, mode, exitOrientation, vaultLocked) {
-        val fullscreen = !vaultLocked && mode == VideoDisplayMode.Fullscreen
-        activity.setImmersive(fullscreen, view)
-        if (!vaultLocked && (fullscreen || mode == VideoDisplayMode.Pip)) {
+    val keepScreenOn = shouldKeepScreenOnForVideo(mode, vaultLocked)
+    DisposableEffect(activity, keepScreenOn) {
+        if (keepScreenOn) {
             activity.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         } else {
             activity.window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         }
-        if (!fullscreen) {
-            activity.requestedOrientation = exitOrientation
-        }
         onDispose {
-            activity.requestedOrientation = exitOrientation
-            activity.setImmersive(false, view)
             activity.window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         }
     }
-    LaunchedEffect(mode, landscapeMode, isTv, vaultLocked) {
-        if (!vaultLocked && mode == VideoDisplayMode.Fullscreen) {
-            activity.requestedOrientation = when {
-                isTv -> ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
-                landscapeMode -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-                else -> ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+    DisposableEffect(activity, exitOrientation) {
+        onDispose {
+            if (!activity.isInPictureInPictureMode) {
+                activity.requestedOrientation = exitOrientation
+                activity.setImmersive(false, view)
             }
-        } else {
-            activity.requestedOrientation = exitOrientation
+        }
+    }
+    LaunchedEffect(activity, mode, landscapeMode, isTv, vaultLocked, exitOrientation) {
+        val inSystemPip = activity.isInPictureInPictureMode
+        if (shouldApplyImmersivePolicy(mode, inSystemPip)) {
+            val fullscreen = !vaultLocked && mode == VideoDisplayMode.Fullscreen
+            activity.setImmersive(fullscreen, view)
+        }
+        if (shouldApplyOrientationPolicy(mode, inSystemPip, vaultLocked)) {
+            if (!vaultLocked && mode == VideoDisplayMode.Fullscreen) {
+                activity.requestedOrientation = when {
+                    isTv -> ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+                    landscapeMode -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                    else -> ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                }
+            } else {
+                activity.requestedOrientation = exitOrientation
+            }
         }
     }
 
@@ -764,7 +778,7 @@ fun VideoSessionHost(
     // Mode 1: Android OS Picture-in-Picture — clean full-bleed video only (no chrome or in-app mini-player!)
     if (mode == VideoDisplayMode.Pip) {
         Box(Modifier.fillMaxSize()) {
-            Slot(host, Modifier.fillMaxSize(), onBoundsInWindow = { model.updateVideoSourceRect(it) })
+            Slot(host, Modifier.fillMaxSize(), onBoundsInWindow = null)
             AnimatedVisibility(!hasFirstFrame && error == null, enter = fadeIn(tween(0)), exit = fadeOut(tween(180))) {
                 Box(Modifier.fillMaxSize().background(Color.Black))
             }
@@ -791,7 +805,11 @@ fun VideoSessionHost(
             onSeekForward = { seekTo(shown + 10_000L) },
             onClose = ::leave,
             onCutoutChanged = onMiniCutoutChanged,
-            onSourceRectChanged = { model.updateVideoSourceRect(it) },
+            onSourceRectChanged = { rect ->
+                if (shouldReportPipSourceRect(latestMode, activity.isInPictureInPictureMode)) {
+                    model.updateVideoSourceRect(rect)
+                }
+            },
         )
         return
     }
@@ -1289,7 +1307,22 @@ fun VideoSessionHost(
     }
 
     Box(Modifier.fillMaxSize()) {
-        Slot(host, Modifier.fillMaxSize(), onBoundsInWindow = { model.updateVideoSourceRect(it) })
+        Slot(
+            host,
+            Modifier.fillMaxSize(),
+            onBoundsInWindow = { bounds ->
+                if (shouldReportPipSourceRect(latestMode, activity.isInPictureInPictureMode)) {
+                    val fitted = fitVideoRectInSlot(
+                        slotLeft = bounds.left,
+                        slotTop = bounds.top,
+                        slotWidth = bounds.width(),
+                        slotHeight = bounds.height(),
+                        aspectRatio = model.videoAspectRatio.value,
+                    )
+                    model.updateVideoSourceRect(Rect(fitted.left, fitted.top, fitted.right, fitted.bottom))
+                }
+            },
+        )
         AnimatedVisibility(!hasFirstFrame && error == null, enter = fadeIn(tween(0)), exit = fadeOut(tween(180))) {
             Box(Modifier.fillMaxSize().background(Color.Black))
         }

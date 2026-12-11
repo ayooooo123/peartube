@@ -413,6 +413,7 @@ export async function openPeerApi({
       return server
     },
     state,
+    storage,
     settings,
     acquirer,
     discover: state.discover,

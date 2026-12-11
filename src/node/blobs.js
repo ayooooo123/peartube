@@ -261,6 +261,7 @@ export async function createBlobs(ctx) {
     orphanScanStats = stats
     const knownSystem = collectKnownSystemDiscs(ctx)
     const unnamed = []
+    const legacyUnnamed = []
     for await (const { discoveryKey, core } of coreStorage.createCoreStream()) {
       stats.cores++
       if (core?.alias?.name) {
@@ -270,6 +271,7 @@ export async function createBlobs(ctx) {
       const version = Number(core?.version ?? 0)
       if (version < coreStorage.version) {
         stats.oldVersion++
+        if (force) legacyUnnamed.push({ discoveryKey, version })
         continue
       }
       unnamed.push({ discoveryKey, version })
@@ -350,6 +352,78 @@ export async function createBlobs(ctx) {
           recordCached(hex, s.length, s.byteLength, s.blocks)
           adopted++
         }
+      }
+    }
+    // On explicit clearCache (force=true), also inspect unnamed pre-upgrade (v < coreStorage.version)
+    // read-only cores that predate cache-lru.json so legacy cached videos are reclaimed too.
+    for (let i = 0; i < legacyUnnamed.length && !ctx.life.closing; i += 256) {
+      const batch = legacyUnnamed.slice(i, i + 256)
+      const infos = await coreStorage
+        .getInfos(
+          batch.map((x) => x.discoveryKey),
+          { auth: true, head: true, hints: false }
+        )
+        .catch((err) => {
+          logger.warn('blobs legacy orphan metadata unavailable:', err?.code || err?.name)
+          return null
+        })
+      if (!infos) continue
+      for (let j = 0; j < batch.length && !ctx.life.closing; j++) {
+        const info = infos[j]
+        if (!info?.auth?.key || info.auth.keyPair) continue
+        const hex = b4a.toString(info.auth.key, 'hex')
+        const discHex = b4a.toString(batch[j].discoveryKey, 'hex')
+        if (
+          isOwnedBlob(hex) ||
+          isHeld(hex) ||
+          slotSet.has(hex) ||
+          knownSystem.has(discHex) ||
+          cachedBlobs.has(hex) ||
+          blobCores.has(hex)
+        ) {
+          continue
+        }
+        const scopes = ctx.replication?.scopesForDiscovery?.(discHex) || []
+        if (scopes.some((s) => s === 'search' || s === 'magnet-index' || s.startsWith('meta:'))) {
+          continue
+        }
+        const didAdopt = await withHexGate(hex, async () => {
+          if (
+            ctx.life.closing ||
+            isOwnedBlob(hex) ||
+            isHeld(hex) ||
+            cachedBlobs.has(hex) ||
+            blobCores.has(hex)
+          ) {
+            return false
+          }
+          const core = ctx.storage.store.get({
+            key: b4a.from(hex, 'hex'),
+            active: false,
+            createIfMissing: false
+          })
+          try {
+            await core.ready()
+            if (core.writable || core.length <= 0 || core.byteLength <= 0) return false
+            if (core.byteLength / core.length < ORPHAN_MIN_AVG_BLOCK) return false
+            const blocks = await core.count(0, core.length)
+            if (blocks <= 0) return false
+            recordCached(hex, core.length, core.byteLength, blocks)
+            return true
+          } catch (err) {
+            logger.debug('blobs legacy orphan probe failed:', hex.slice(0, 12), err?.message || err)
+            return false
+          } finally {
+            await core.close().catch((err) => {
+              logger.debug(
+                'blobs legacy orphan close failed:',
+                hex.slice(0, 12),
+                err?.message || err
+              )
+            })
+          }
+        })
+        if (didAdopt) adopted++
       }
     }
     stats.adopted = adopted
@@ -1899,8 +1973,9 @@ export async function createBlobs(ctx) {
       clearedBytes += await clearBlobHex(hex).catch(() => 0)
     }
     const { reclaimedBytes } = await gcStorage({ full: true })
+    const metaReclaimed = ctx.meta?.clearCaches?.() || 0
     ctx.update()
-    return { clearedBytes, reclaimedBytes }
+    return { clearedBytes, reclaimedBytes: reclaimedBytes + metaReclaimed }
   }
 
   // Mints a dedicated 512 KiB-piece Hypercore per video (`blockOffset: 0`) and closes the write session at rest so Corestore wakes it lazily on demand.

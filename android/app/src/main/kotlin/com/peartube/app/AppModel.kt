@@ -353,13 +353,6 @@ interface VideoControlBridge {
     fun stop()
 }
 
-enum class VideoDisplayMode {
-    Closed,
-    Fullscreen,
-    Mini,
-    Pip,
-}
-
 data class ActiveVideo(
     val entry: Entry,
     val startPositionMs: Long? = null,
@@ -1071,7 +1064,6 @@ data class CatalogShelfBrowseState(
 )
 
 /** Store folders older builds created directly under no-backup storage. */
-private val LEGACY_STORE_DIR_NAMES = listOf("peartube", "default", "linked", "channels-v2")
 
 /** Legacy store cleanup runs at most once per app process. */
 private val legacyStorageReclaimStarted = AtomicBoolean(false)
@@ -6736,7 +6728,22 @@ class AppModel(private val app: Application) {
         scope.launch {
             try {
                 notice.value = "Clearing cache & compacting storage…"
-                val (cleared, reclaimed) = worker.clearCache(key)
+                val (cleared, workerReclaimed) = worker.clearCache(key)
+                var reclaimed = workerReclaimed
+                if (key == null) {
+                    val extraFreed = withContext(Dispatchers.IO) {
+                        var extra = 0L
+                        val vaultLocked = vaultStatus.value.configured && vaultStatus.value.locked
+                        if (!vaultLocked) {
+                            extra += reclaimLegacyStorageNow()
+                        }
+                        extra += runCatching { music.clearAudioCache() }.getOrDefault(0L)
+                        extra += runCatching { ExternalImageCache.clearDiskCache() }.getOrDefault(0L)
+                        extra += SafeDirScanner.purgeDirFiles(File(app.cacheDir, "tmp"))
+                        extra
+                    }
+                    reclaimed += extraFreed
+                }
                 refresh()
                 if (storageBreakdown.value != null) inspectStorageBreakdown()
                 notice.value = when {
@@ -6881,34 +6888,38 @@ class AppModel(private val app: Application) {
     }
 
     /**
-     * Older builds kept separate stores under no-backup storage. Once per process, after the worker starts,
-     * the node moves owned media out of them and deletes the ones it finished. Runs in the background and only logs.
+     * Older builds kept separate stores under no-backup storage. Once per process (and again after
+     * vault unlock if locked legacy items remained), the node moves owned media out of them and
+     * deletes the ones it finished.
      */
+    private suspend fun reclaimLegacyStorageNow(): Long {
+        val dirs = SafeDirScanner.findLegacyStoreDirs(app.noBackupFilesDir)
+        if (dirs.isEmpty()) return 0L
+        val res = worker.reclaimLegacyStorage(dirs)
+        val freed = res.optLong("freedBytes", 0L)
+        val kept = res.optInt("kept", 0)
+        android.util.Log.i(
+            "PearTube",
+            "reclaimLegacyStorage: migrated=${res.optInt("migrated")} removed=${res.optInt("removed")} " +
+                "kept=$kept freed=$freed",
+        )
+        val trackers = File(app.noBackupFilesDir, "trackers")
+        if (trackers.isDirectory && trackers.list()?.isEmpty() == true) trackers.delete()
+        if (kept > 0) {
+            // Vault may have been locked during boot; allow retry once unlocked or on Clear Cache.
+            legacyStorageReclaimStarted.set(false)
+        }
+        return freed
+    }
+
     private fun reclaimLegacyStorageOnce() {
         if (!legacyStorageReclaimStarted.compareAndSet(false, true)) return
         scope.launch(Dispatchers.IO) {
             try {
-                val root = app.noBackupFilesDir
-                val trackers = File(root, "trackers")
-                val candidates = trackers.listFiles()?.toList().orEmpty() +
-                    LEGACY_STORE_DIR_NAMES.map { File(root, it) }
-                val dirs = candidates
-                    .filter { dir ->
-                        dir.name != "node" && dir.name != "cast" &&
-                            !java.nio.file.Files.isSymbolicLink(dir.toPath()) &&
-                            dir.isDirectory && File(dir, "corestore").isDirectory
-                    }
-                    .map { it.absolutePath }
-                if (dirs.isEmpty()) return@launch
-                val res = worker.reclaimLegacyStorage(dirs)
-                android.util.Log.i(
-                    "PearTube",
-                    "reclaimLegacyStorage: migrated=${res.optInt("migrated")} removed=${res.optInt("removed")} " +
-                        "kept=${res.optInt("kept")} freed=${res.optLong("freedBytes")}",
-                )
-                if (trackers.isDirectory && trackers.list()?.isEmpty() == true) trackers.delete()
+                reclaimLegacyStorageNow()
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
+                legacyStorageReclaimStarted.set(false)
                 android.util.Log.w("PearTube", "reclaimLegacyStorage failed: ${e.message}", e)
             }
         }
@@ -7286,6 +7297,9 @@ class AppModel(private val app: Application) {
             if (prev.locked || !furthestStore.loaded) scope.launch { loadVaultFurthest() }
             if (prev.locked || watchHistory.value.isEmpty() || _recentWatches.value.isEmpty()) {
                 scope.launch { loadVaultPersonalState() }
+            }
+            if (prev.locked) {
+                reclaimLegacyStorageOnce()
             }
             if (hasLegacyPlaintextPersonalFiles()) {
                 scope.launch { migrateAndScrubPlaintextPersonalFiles() }

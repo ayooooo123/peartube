@@ -409,8 +409,33 @@ function buildUbitQualities(info, registerStream, qualityLabelFor) {
   return qualities
 }
 
+function buildDirectQualities(streams, registerStream) {
+  return (streams || []).map((s) => {
+    const isHls = Boolean(s.hls || /\.m3u8(\?|$|&)/i.test(String(s.url || '')))
+    const entry = isHls
+      ? { kind: 'hls-ts', playlistUrl: s.url, headers: {}, height: s.height, directUrl: s.url }
+      : {
+          kind: 'http',
+          resolved: { url: s.url, filename: s.filename, sizeBytes: s.sizeBytes || 0 },
+          contentType: 'video/mp4',
+          headers: {},
+          height: s.height,
+          directUrl: s.url
+        }
+    return {
+      id: s.id,
+      label: s.label,
+      height: s.height,
+      codec: s.codec,
+      directUrl: s.url,
+      streamUrl: registerStream(entry)
+    }
+  })
+}
+
 export {
   audioTrackScore,
+  buildDirectQualities,
   buildRangeRequestTarget,
   buildUbitQualities,
   describeStreamEntry,

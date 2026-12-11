@@ -23,6 +23,7 @@ import { serveHttpProxiedStream } from './external/http-proxy.js'
 import { privateUrlsAllowed } from './ssrf.js'
 import { createVirtualWebmSession } from './virtual-webm.js'
 import {
+  buildDirectQualities,
   buildUbitQualities,
   createHlsTsSession,
   describeStreamEntry,
@@ -269,21 +270,7 @@ export function createDiscoverVideo({
   }
 
   async function finalizeDirectWatch(raw, { quality = '', audioOnly = false } = {}) {
-    const qualities = (raw.streams || []).map((s) => ({
-      id: s.id,
-      label: s.label,
-      height: s.height,
-      codec: s.codec,
-      directUrl: s.url,
-      streamUrl: registerStream({
-        kind: 'http',
-        resolved: { url: s.url, filename: s.filename, sizeBytes: s.sizeBytes || 0 },
-        contentType: 'video/mp4',
-        headers: {},
-        height: s.height,
-        directUrl: s.url
-      })
-    }))
+    const qualities = buildDirectQualities(raw.streams, registerStream)
     const picked = pickPreferredQuality(qualities, quality, audioOnly)
     if (!picked)
       throw Object.assign(new Error('No playable streams available for this video'), {
@@ -311,6 +298,7 @@ export function createDiscoverVideo({
       },
       selectedQuality: picked.id,
       streamUrl: picked.streamUrl,
+      ...(picked.directUrl ? { directUrl: picked.directUrl } : {}),
       qualities,
       chapters: raw.chapters || [],
       subtitles: (raw.subtitles || [])

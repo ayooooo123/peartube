@@ -484,8 +484,9 @@ export async function resolveRumbleVideo(
 
   const streams = []
   const seen = new Set()
+  const seenHls = new Set()
   const addMp4 = (entry, labelHeight = 0) => {
-    const url = String(entry?.url || '').trim()
+    const url = fixUrl(entry?.url)
     if (!/^https?:\/\//i.test(url)) return
     const h = Number(entry?.meta?.h) || Number(labelHeight) || Number(data.h) || 480
     if (seen.has(h)) return
@@ -500,14 +501,40 @@ export async function resolveRumbleVideo(
       sizeBytes: Number(entry?.meta?.size) || 0
     })
   }
+  const addHls = (entry, labelHeight = 0) => {
+    const url = fixUrl(entry?.url)
+    if (!/^https?:\/\//i.test(url)) return
+    const h = Number(entry?.meta?.h) || Number(labelHeight) || Number(data.h) || 720
+    if (seenHls.has(h)) return
+    seenHls.add(h)
+    const id = seen.has(h) ? `${h}p-hls` : `${h}p`
+    seen.add(h)
+    streams.push({
+      id,
+      label: h >= 2160 ? `${h}p (4K)` : `${h}p`,
+      height: h,
+      codec: 'mpegts',
+      url,
+      hls: true
+    })
+  }
   const uaMp4 = data?.ua?.mp4
   if (uaMp4 && typeof uaMp4 === 'object') {
     for (const [k, v] of Object.entries(uaMp4)) addMp4(v, Number(k) || 0)
   }
   if (data?.u?.mp4) addMp4(data.u.mp4, Number(data.h) || 0)
+  const uaHls = data?.ua?.hls
+  if (uaHls && typeof uaHls === 'object') {
+    for (const [k, v] of Object.entries(uaHls)) {
+      if (k.toLowerCase() === 'auto') continue
+      addHls(v, Number(k) || 0)
+    }
+    if (!seenHls.size && uaHls.auto) addHls(uaHls.auto, Number(data.h) || 720)
+  }
+  if (!seenHls.size && data?.u?.hls) addHls(data.u.hls, Number(data.h) || 720)
   streams.sort((a, b) => b.height - a.height)
   if (!streams.length)
-    throw Object.assign(new Error('No direct MP4 streams available for this Rumble video'), {
+    throw Object.assign(new Error('No playable streams available for this Rumble video'), {
       status: 502
     })
 
@@ -524,6 +551,7 @@ export async function resolveRumbleVideo(
     .slice(0, 120)
   const authorUrl = String(data?.author?.url || oembed?.author_url || '').trim()
   const dur = Number(data.duration)
+  const liveFlag = Number(data.live) || 0
   return {
     id: `rumble:${embedId}`,
     source: 'rumble',
@@ -534,7 +562,7 @@ export async function resolveRumbleVideo(
     duration: Number.isFinite(dur) && dur > 0 ? Math.round(dur) : null,
     uploadDate: typeof data.pubDate === 'string' ? data.pubDate.slice(0, 10) : '',
     viewCount: null,
-    isLive: Boolean(data.live && data.live > 0),
+    isLive: Boolean(liveFlag === 2 || (liveFlag > 0 && !(Number.isFinite(dur) && dur > 0))),
     thumbnailUrl: String(data.i || oembed?.thumbnail_url || '').trim(),
     webpageUrl: String(data.share_url || rawUrl),
     creator: {

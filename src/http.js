@@ -923,7 +923,18 @@ export function createApi(state) {
     if (req.method === 'POST' && path === '/v1/cache/clear') {
       const n = requireNode(node)
       const { key = null } = await body(req).catch(() => ({}))
-      return n.clearCache(key)
+      const res = await n.clearCache(key)
+      if (!key) {
+        const ext = await external?.clearCache?.().catch(() => ({ reclaimedBytes: 0 }))
+        const extra = Number(ext?.reclaimedBytes) || 0
+        if (extra > 0) {
+          return {
+            clearedBytes: Number(res?.clearedBytes) || 0,
+            reclaimedBytes: (Number(res?.reclaimedBytes) || 0) + extra
+          }
+        }
+      }
+      return res
     }
     if (req.method === 'POST' && path === '/v1/acquire') {
       if (!acquirer)

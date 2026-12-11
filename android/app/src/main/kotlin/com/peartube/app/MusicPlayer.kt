@@ -1256,6 +1256,12 @@ class MusicPlayerController(
         }
     }
 
+    fun clearAudioCache(): Long {
+        val current = _state.value.currentTrack
+        val keepKey = current?.let { AudioStreamCache.cacheKeyFor(it) }?.takeIf { it.isNotBlank() }
+        return audioCache.clearUnpinned(keepKey = keepKey)
+    }
+
     fun clearUpNext() {
         autoplayJob?.cancel()
         autoplayJob = null

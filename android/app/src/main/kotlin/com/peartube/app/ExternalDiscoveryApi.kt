@@ -1058,6 +1058,20 @@ object ExternalImageCache {
         failedUrls.clear()
     }
 
+    /** Clears cached artwork images on disk and in memory while keeping loopback-origins.txt. */
+    fun clearDiskCache(): Long {
+        failedUrls.clear()
+        runCatching { synchronized(cache) { cache.evictAll() } }
+            .onFailure { err ->
+                try {
+                    android.util.Log.w("ExternalImageCache", "clearDiskCache evictAll failed", err)
+                } catch (_: RuntimeException) {
+                    // JVM unit tests without android.util.Log stub
+                }
+            }
+        return SafeDirScanner.purgeDirFiles(diskCacheDir, keepNames = setOf("loopback-origins.txt"))
+    }
+
     internal fun clearNegativeEntry(rawUrl: String) {
         val norm = normalizeImageUrl(rawUrl)
         if (norm.isNotEmpty()) {

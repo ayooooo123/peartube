@@ -95,6 +95,7 @@ class MainActivity : FragmentActivity() {
         newConfig: Configuration,
     ) {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        player.setPipMode(isInPictureInPictureMode)
         val model = (application as PearTubeApp).model
         val dismissed = !isInPictureInPictureMode && lifecycle.currentState == Lifecycle.State.CREATED
         model.onSystemPipChanged(inPip = isInPictureInPictureMode, isDismissed = dismissed)
@@ -138,8 +139,10 @@ class MainActivity : FragmentActivity() {
             .setAspectRatio(Rational(numerator, 1000))
             .setActions(buildPipActions(playing))
 
-        model.videoSourceRect.value?.takeIf { !it.isEmpty }?.let { rect ->
-            builder.setSourceRectHint(rect)
+        if (shouldReportPipSourceRect(model.videoMode.value, isInPictureInPictureMode)) {
+            model.videoSourceRect.value?.takeIf { !it.isEmpty }?.let { rect ->
+                builder.setSourceRectHint(rect)
+            }
         }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {

@@ -24,6 +24,9 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
 import android.widget.Toast
+import com.peartube.app.shouldAllowNonSeamlessFrameRate
+import com.peartube.app.shouldApplyScreenEdges
+import com.peartube.app.shouldSkipLetterboxSampling
 import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
@@ -68,6 +71,18 @@ class PlayerHost(private val activity: Activity) {
     private var generation = 0
     private var backgroundAudio = false
     private var backgroundAudioListener: ((Boolean) -> Unit)? = null
+    private var pipMode = false
+
+    /**
+     * Switches the native video container into or out of full-bleed PiP layout immediately when
+     * `Activity.onPictureInPictureModeChanged` fires, before Compose recomposition completes.
+     */
+    fun setPipMode(enabled: Boolean) {
+        if (destroyed || pipMode == enabled) return
+        pipMode = enabled
+        val current = views?.takeUnless { it.closing } ?: return
+        current.setPipMode(enabled, if (hasFrame) frame else null)
+    }
 
     /** Observes whether the video surface is absent in background audio mode; fires immediately with current state. */
     fun setBackgroundAudioListener(listener: ((Boolean) -> Unit)?) {
@@ -111,7 +126,9 @@ class PlayerHost(private val activity: Activity) {
         frame[2] = width
         frame[3] = height
         hasFrame = true
-        views?.takeUnless { it.closing }?.place(frame)
+        if (!pipMode) {
+            views?.takeUnless { it.closing }?.place(frame)
+        }
     }
 
     /** The picture's width over its height. */
@@ -130,6 +147,7 @@ class PlayerHost(private val activity: Activity) {
      * bars encoded into it. Frames drive this, never a clock; one read-back runs at a time.
      */
     fun shown(positionMs: Long) {
+        if (shouldSkipLetterboxSampling(pipMode || activity.isInPictureInPictureMode)) return
         if (positionMs == readPosition || reading || aspect <= 0f) return
         val current = views?.takeUnless { it.closing } ?: return
         readPosition = positionMs
@@ -297,13 +315,17 @@ class PlayerHost(private val activity: Activity) {
                 it.crop(crop)
                 it.fit(aspect)
                 if (frameRate > 0f) it.setSurfaceFrameRate(frameRate)
-                if (hasFrame) it.place(frame)
+                if (pipMode) {
+                    it.setPipMode(true, if (hasFrame) frame else null)
+                } else if (hasFrame) {
+                    it.place(frame)
+                }
             }
         }
     }
 }
 
-private class PlayerViews(activity: Activity, host: PlayerHost, private val handler: Handler) {
+private class PlayerViews(private val activity: Activity, host: PlayerHost, private val handler: Handler) {
     private val root = FrameLayout(activity)
     private val video = SurfaceView(activity)
     private val videoCallback = SurfaceCallback(activity, host, handler, 1)
@@ -318,6 +340,7 @@ private class PlayerViews(activity: Activity, host: PlayerHost, private val hand
     private var appliedLeft = Int.MIN_VALUE
     private var appliedTop = Int.MIN_VALUE
     private val appliedVideo = IntArray(4) { Int.MIN_VALUE }
+    private var pipMode = false
     var closing = false
         private set
 
@@ -337,13 +360,57 @@ private class PlayerViews(activity: Activity, host: PlayerHost, private val hand
             layoutVideo()
             insets
         }
+        // In PiP, root is MATCH_PARENT and tracks the OS PiP window bounds directly without waiting on Compose.
+        root.addOnLayoutChangeListener { _, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
+            if (!closing && (pipMode || activity.isInPictureInPictureMode)) {
+                val w = right - left
+                val h = bottom - top
+                val oldW = oldRight - oldLeft
+                val oldH = oldBottom - oldTop
+                if (w > 0 && h > 0 && (w != slotWidth || h != slotHeight || w != oldW || h != oldH)) {
+                    slotWidth = w
+                    slotHeight = h
+                    layoutVideo()
+                }
+            }
+        }
         // Invisible views get no surface: none exists until the screen reports its slot.
         root.visibility = View.INVISIBLE
         activity.findViewById<ViewGroup>(android.R.id.content).addView(root, 0, FrameLayout.LayoutParams(0, 0))
     }
 
+    fun setPipMode(enabled: Boolean, savedFrame: IntArray?) {
+        if (closing || pipMode == enabled) return
+        pipMode = enabled
+        if (enabled) {
+            appliedLeft = 0
+            appliedTop = 0
+            root.layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
+            )
+            if (root.visibility != View.VISIBLE) root.visibility = View.VISIBLE
+            val parent = root.parent as? View
+            val w = root.width.takeIf { it > 0 } ?: parent?.width ?: 0
+            val h = root.height.takeIf { it > 0 } ?: parent?.height ?: 0
+            if (w > 0 && h > 0) {
+                slotWidth = w
+                slotHeight = h
+            }
+            layoutVideo()
+        } else {
+            appliedLeft = Int.MIN_VALUE
+            appliedTop = Int.MIN_VALUE
+            if (savedFrame != null) {
+                place(savedFrame)
+            } else {
+                layoutVideo()
+            }
+        }
+    }
+
     fun place(rect: IntArray) {
-        if (closing) return
+        if (closing || pipMode) return
         if (appliedLeft != rect[0] || appliedTop != rect[1] || slotWidth != rect[2] || slotHeight != rect[3]) {
             appliedLeft = rect[0]
             appliedTop = rect[1]
@@ -414,6 +481,9 @@ private class PlayerViews(activity: Activity, host: PlayerHost, private val hand
 
     /** The window's rounded corners and camera holes, in the slot's pixels. */
     private fun screenEdges(): Pair<List<Corner>, List<Box>> {
+        if (!shouldApplyScreenEdges(pipMode || activity.isInPictureInPictureMode)) {
+            return emptyList<Corner>() to emptyList()
+        }
         val insets = root.rootWindowInsets ?: return emptyList<Corner>() to emptyList()
         val origin = IntArray(2)
         (root.parent as? View)?.getLocationInWindow(origin)
@@ -503,9 +573,16 @@ private class SurfaceCallback(
     private fun applySurfaceFrameRate() {
         if (role != 1 || desiredFps <= 0f || Build.VERSION.SDK_INT < 30) return
         val surface = holder?.surface?.takeIf { it.isValid } ?: return
+        val isTv = activity.getSystemService(UiModeManager::class.java)?.currentModeType == Configuration.UI_MODE_TYPE_TELEVISION
+        val inPip = activity.isInPictureInPictureMode
         runCatching {
             if (Build.VERSION.SDK_INT >= 31) {
-                surface.setFrameRate(desiredFps, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE, Surface.CHANGE_FRAME_RATE_ALWAYS)
+                val strategy = if (shouldAllowNonSeamlessFrameRate(isTv, inPip)) {
+                    Surface.CHANGE_FRAME_RATE_ALWAYS
+                } else {
+                    Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS
+                }
+                surface.setFrameRate(desiredFps, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE, strategy)
             } else {
                 surface.setFrameRate(desiredFps, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE)
             }

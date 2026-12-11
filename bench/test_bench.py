@@ -497,6 +497,53 @@ class TestHostguardAndTelemetry(unittest.TestCase):
             self.assertEqual(snap["pss_bytes"], (8192 + 2048) * 1024)
             self.assertEqual(snap["private_dirty_bytes"], (4096 + 1024) * 1024)
 
+            # Partial FD tree (child PID 101 loses its fd/ directory) MUST return fd_count=None.
+            shutil.rmtree(proc / "101" / "fd")
+            snap_partial = telemetry.sample_process_tree(
+                100,
+                exclude_pids={200},
+                proc_root=str(proc),
+                ticks_per_second=100,
+                page_size=4096,
+            )
+            assert snap_partial is not None
+            self.assertEqual(snap_partial["pids"], [100, 101])
+            self.assertIsNone(snap_partial["fd_count"])
+
+    def test_process_tree_sampler_requires_both_start_and_end_snapshots(self) -> None:
+        s1 = {
+            "ts": 1.0,
+            "pids": [100],
+            "user_s": 0.5,
+            "system_s": 0.1,
+            "cpu_s": 0.6,
+            "rss_bytes": 4096,
+            "pss_bytes": 4096,
+            "private_dirty_bytes": 2048,
+            "threads": 2,
+            "fd_count": 10,
+        }
+        s2 = dict(s1, ts=2.0, cpu_s=1.2, fd_count=11)
+
+        # Missing end endpoint (process died before stop) MUST NOT reuse start as end.
+        sampler_no_end = telemetry.ProcessTreeSampler(100, interval_s=10.0)
+        with mock.patch.object(telemetry, "sample_process_tree", side_effect=[s1, None]):
+            sampler_no_end.start()
+            summary = sampler_no_end.stop()
+        self.assertFalse(summary["endpoints_complete"])
+        self.assertIsNone(summary["fd_delta"])
+        self.assertIsNone(summary["cpu_s_delta"])
+
+        # Missing start endpoint (even with mid-run + end samples) MUST NOT fabricate deltas.
+        sampler_no_start = telemetry.ProcessTreeSampler(100, interval_s=10.0)
+        with mock.patch.object(telemetry, "sample_process_tree", side_effect=[None, s2]):
+            sampler_no_start.start()
+            sampler_no_start.samples.append(s1)
+            summary2 = sampler_no_start.stop()
+        self.assertFalse(summary2["endpoints_complete"])
+        self.assertIsNone(summary2["fd_delta"])
+        self.assertIsNone(summary2["cpu_s_delta"])
+
 
 class TestSchemaAndVerify(unittest.TestCase):
     def _make_valid_record(self, pairs: int = 6) -> dict[str, Any]:
@@ -856,6 +903,91 @@ class TestSchemaAndVerify(unittest.TestCase):
         self.assertFalse(audit["gates"]["zero_silent_errors"])
         self.assertTrue(any("missing integer FD telemetry" in e for e in audit["errors"]), audit["errors"])
 
+        # 8. Inconsistent FD delta (fd_start=10, fd_end=25, fd_delta=0) MUST fail.
+        bad_fd_delta = copy.deepcopy(base)
+        bad_fd_delta["trials"][0]["metrics"]["fd_start"] = 10
+        bad_fd_delta["trials"][0]["metrics"]["fd_end"] = 25
+        bad_fd_delta["trials"][0]["metrics"]["fd_delta"] = 0
+        bad_fd_delta["summary"] = schema_check.compute_summary(
+            bad_fd_delta, bootstrap_resamples=resamples
+        )
+        audit = schema_check.verify_bench_record(bad_fd_delta, bootstrap_resamples=resamples)
+        self.assertFalse(audit["ok"])
+        self.assertFalse(audit["gates"]["zero_silent_errors"])
+        self.assertTrue(any("inconsistent fd_delta" in e for e in audit["errors"]), audit["errors"])
+
+        # 9. Unbalanced pair set (6 balanced AB/BA pairs + 7th JS-only slot) MUST fail statistical_rigor.
+        unbalanced = copy.deepcopy(base)
+        unbalanced["plan"]["pairs"] = 7
+        unbalanced["plan"]["order"].append({"pair_index": 6, "arms": ["js"]})
+        unbalanced["plan"]["sha256"] = stats.plan_sha256(unbalanced["plan"])
+        extra_js = copy.deepcopy(next(t for t in unbalanced["trials"] if t["arm"] == "js"))
+        extra_js["trial_id"] = "p06-0-js"
+        extra_js["pair_index"] = 6
+        extra_js["order_in_pair"] = 0
+        unbalanced["trials"].append(extra_js)
+        unbalanced["summary"] = schema_check.compute_summary(unbalanced, bootstrap_resamples=resamples)
+        audit = schema_check.verify_bench_record(unbalanced, bootstrap_resamples=resamples)
+        self.assertFalse(audit["ok"])
+        self.assertFalse(audit["gates"]["statistical_rigor"])
+        self.assertTrue(
+            any("unbalanced or unpaired trial slots" in e for e in audit["errors"]),
+            audit["errors"],
+        )
+
+        # 10. Missing fixture metadata (id / seed / generator / path) MUST be rejected.
+        for field_name, bad_val in (
+            ("id", ""),
+            ("seed", None),
+            ("generator", ""),
+            ("path", ""),
+        ):
+            bad_fx = copy.deepcopy(base)
+            bad_fx["fixtures"][0][field_name] = bad_val
+            audit = schema_check.verify_bench_record(bad_fx, bootstrap_resamples=resamples)
+            self.assertFalse(audit["ok"])
+            self.assertTrue(
+                any(f"fixtures[0].{field_name}" in e for e in audit["errors"]),
+                audit["errors"],
+            )
+
+        # 11. Failed warmup trial MUST fail verification (zero_silent_errors).
+        bad_warmup = copy.deepcopy(base)
+        bad_warmup["plan"]["warmups"] = 1
+        bad_warmup["plan"]["sha256"] = stats.plan_sha256(bad_warmup["plan"])
+        w_js = copy.deepcopy(next(t for t in bad_warmup["trials"] if t["arm"] == "js"))
+        w_js["trial_id"] = "warmup-0-js"
+        w_js["pair_index"] = 0
+        w_js["order_in_pair"] = 0
+        w_js["warmup"] = True
+        w_js["ok"] = False
+        w_js["errors"] = ["receiver_nonzero_exit: rc=3"]
+        w_rust = copy.deepcopy(next(t for t in bad_warmup["trials"] if t["arm"] == "rust"))
+        w_rust["trial_id"] = "warmup-0-rust"
+        w_rust["pair_index"] = 0
+        w_rust["order_in_pair"] = 1
+        w_rust["warmup"] = True
+        bad_warmup["trials"] = [w_js, w_rust] + bad_warmup["trials"]
+        bad_warmup["summary"] = schema_check.compute_summary(bad_warmup, bootstrap_resamples=resamples)
+        audit = schema_check.verify_bench_record(bad_warmup, bootstrap_resamples=resamples)
+        self.assertFalse(audit["ok"])
+        self.assertFalse(audit["gates"]["zero_silent_errors"])
+        self.assertTrue(any("warmup trial warmup-0-js" in e for e in audit["errors"]), audit["errors"])
+
+        # 12. Record with outcome='failed' (e.g., failed seeder teardown) MUST fail verify.
+        failed_outcome = copy.deepcopy(base)
+        failed_outcome["outcome"] = "failed"
+        failed_outcome["summary"] = schema_check.compute_summary(
+            failed_outcome, bootstrap_resamples=resamples
+        )
+        audit = schema_check.verify_bench_record(failed_outcome, bootstrap_resamples=resamples)
+        self.assertFalse(audit["ok"])
+        self.assertFalse(audit["gates"]["zero_silent_errors"])
+        self.assertTrue(
+            any("record outcome is 'failed'" in e for e in audit["errors"]),
+            audit["errors"],
+        )
+
 
 class TestNetlabAndBareGuard(unittest.TestCase):
     def test_netlab_profiles_and_nat_modes(self) -> None:
@@ -898,15 +1030,11 @@ class TestNetlabAndBareGuard(unittest.TestCase):
                 text=True,
                 timeout=10,
             )
-        self.assertNotEqual(proc.returncode, 0)
         stderr_lower = proc.stderr.lower()
+        self.assertEqual(proc.returncode, 2, f"expected exit code 2 under Node.js, got {proc.returncode}: {proc.stderr}")
         self.assertNotIn("usage:", stderr_lower, f"missing-config usage masked guard: {proc.stderr}")
-        explicit_guard = proc.returncode == 2 and "must run on the pinned bare runtime" in stderr_lower
-        missing_bare_pkg = "err_module_not_found" in stderr_lower and "bare-process" in stderr_lower
-        self.assertTrue(
-            explicit_guard or missing_bare_pkg,
-            f"unexpected Node rejection (rc={proc.returncode}): {proc.stderr}",
-        )
+        self.assertNotIn("err_module_not_found", stderr_lower, f"ESM import error masked guard: {proc.stderr}")
+        self.assertIn("must run on the pinned bare runtime", stderr_lower)
 
     def test_deterministic_fixture_generator_and_range_sha256(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1112,6 +1240,8 @@ class TestCliSubcommands(unittest.TestCase):
                     "0",
                     "--fixture-bytes",
                     str(64 * 1024),
+                    "--bare-bin",
+                    str(fake_bare),
                     "--rust-serve-bin",
                     str(debug_rust),
                     "--preflight-window",
@@ -1124,6 +1254,78 @@ class TestCliSubcommands(unittest.TestCase):
             )
             self.assertNotEqual(prep_dbg.returncode, 0)
             self.assertIn("debug", prep_dbg.stderr.lower())
+
+            # Rust-only prepare MUST still require and bind Bare digest for mandatory controls.
+            rust_only_no_bare = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "bench" / "run.py"),
+                    "prepare",
+                    "--out",
+                    str(tmp_path / "rust-only-nobare"),
+                    "--profile",
+                    "nuc-smoke",
+                    "--arms",
+                    "rust",
+                    "--pairs",
+                    "1",
+                    "--warmups",
+                    "0",
+                    "--fixture-bytes",
+                    str(64 * 1024),
+                    "--rust-serve-bin",
+                    str(fake_rust),
+                    "--preflight-window",
+                    "0.05",
+                ],
+                cwd=str(REPO_ROOT),
+                env={**os.environ, "PATH": "/usr/bin:/bin", "PEARTUBE_BARE_BIN": ""},
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertNotEqual(rust_only_no_bare.returncode, 0)
+            self.assertIn("pinned bare binary is required", rust_only_no_bare.stderr.lower())
+
+            rust_only_out = tmp_path / "rust-only-ok"
+            prep_rust_only = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "bench" / "run.py"),
+                    "prepare",
+                    "--out",
+                    str(rust_only_out),
+                    "--profile",
+                    "nuc-smoke",
+                    "--arms",
+                    "rust",
+                    "--pairs",
+                    "1",
+                    "--warmups",
+                    "0",
+                    "--fixture-bytes",
+                    str(64 * 1024),
+                    "--bare-bin",
+                    str(fake_bare),
+                    "--rust-serve-bin",
+                    str(fake_rust),
+                    "--preflight-window",
+                    "0.05",
+                ],
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertEqual(prep_rust_only.returncode, 0, prep_rust_only.stderr)
+            rust_only_plan = json.loads((rust_only_out / "plan.json").read_text(encoding="utf-8"))
+            self.assertFalse(rust_only_plan["builds"]["js"]["present"])
+            self.assertEqual(len(rust_only_plan["digests"]["bare_bin_sha256"]), 64)
+            # Clearing bare_bin_sha256 on a Rust-only plan MUST be rejected before run.
+            rust_only_missing_bare = copy.deepcopy(rust_only_plan)
+            rust_only_missing_bare["digests"]["bare_bin_sha256"] = None
+            with self.assertRaises(bench_run.DigestMismatchError):
+                bench_run.verify_prepared_digests(rust_only_missing_bare)
 
 
 class TestTrialFailClosedAndAbortPersistence(unittest.TestCase):
@@ -1476,6 +1678,196 @@ sys.exit({exit_code})
             otava_lines = [ln for ln in runs_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
             self.assertEqual(len(otava_lines), 1)
             self.assertEqual(json.loads(otava_lines[0])["attributes"]["trial_id"], "p00-0-js")
+
+    def test_failed_control_exit_and_failed_seeder_outcome_propagate_to_verify(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            fx_path = tmp_path / "fx.bin"
+            fixture = p2p_range_16m.generate_deterministic_fixture(fx_path, size_bytes=64 * 1024, seed=11)
+            fake_bare = tmp_path / "bare"
+            fake_bare.write_text("#!/bin/sh\necho 'v1.38.0'\n", encoding="utf-8")
+            fake_bare.chmod(0o755)
+
+            # 1. Nonzero exit code from a control process MUST fail run_negative_controls.
+            fake_proc = mock.MagicMock()
+            with (
+                mock.patch.object(
+                    p2p_range_16m,
+                    "start_seeder",
+                    return_value=(fake_proc, {"peer": {}, "entry": {}}),
+                ),
+                mock.patch.object(subprocess, "Popen", return_value=fake_proc),
+                mock.patch.object(
+                    p2p_range_16m,
+                    "_read_json_line",
+                    side_effect=[
+                        {"event": "ready", "url": "http://127.0.0.1:1/live"},
+                        {"event": "ready", "url": "http://127.0.0.1:1/offline"},
+                    ],
+                ),
+                mock.patch.object(
+                    p2p_range_16m,
+                    "_run_verifier_subprocess",
+                    side_effect=[
+                        {"ok": True},
+                        {"rejected": True, "failure_code": "sha256_mismatch"},
+                        {"rejected": True, "failure_code": "network_error"},
+                    ],
+                ),
+                mock.patch.object(
+                    p2p_range_16m,
+                    "stop_process",
+                    side_effect=[
+                        {"returncode": 5, "killed": False, "stray_processes_killed": False, "stderr": "boom"},
+                        {"returncode": 0, "killed": False, "stray_processes_killed": False, "stderr": ""},
+                        {"returncode": 0, "killed": False, "stray_processes_killed": False, "stderr": ""},
+                        {"returncode": None, "killed": False, "stray_processes_killed": False, "stderr": ""},
+                        {"returncode": None, "killed": False, "stray_processes_killed": False, "stderr": ""},
+                    ],
+                ),
+            ):
+                neg_res = p2p_range_16m.run_negative_controls(
+                    fixture=fixture,
+                    bare_bin=fake_bare,
+                    timeout_s=10.0,
+                )
+            self.assertFalse(neg_res["controls_teardown_ok"])
+            self.assertFalse(neg_res["positive_control_ok"])
+            self.assertFalse(neg_res["wrong_hash_rejected"])
+            self.assertFalse(neg_res["seeder_offline_rejected"])
+            self.assertTrue(
+                any("control_live_receiver_nonzero_exit: rc=5" in e for e in neg_res["control_errors"]),
+                neg_res["control_errors"],
+            )
+
+            # 2. Failed seeder teardown in cmd_run writes outcome='failed' AND verify rejects it.
+            out_dir = tmp_path / "seeder-fail-run"
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc_prep = bench_run.main([
+                    "prepare",
+                    "--out",
+                    str(out_dir),
+                    "--profile",
+                    "nuc-smoke",
+                    "--arms",
+                    "js",
+                    "--pairs",
+                    "1",
+                    "--warmups",
+                    "0",
+                    "--fixture-bytes",
+                    str(64 * 1024),
+                    "--bare-bin",
+                    str(fake_bare),
+                    "--preflight-window",
+                    "0.01",
+                ])
+            self.assertEqual(rc_prep, 0)
+            prepared = json.loads((out_dir / "plan.json").read_text(encoding="utf-8"))
+            prep_fx = prepared["fixtures"][0]
+            ok_trial = {
+                "trial_id": "p00-0-js",
+                "pair_index": 0,
+                "order_in_pair": 0,
+                "arm": "js",
+                "case": p2p_range_16m.CASE_ID,
+                "warmup": False,
+                "started_utc": "2026-12-11T16:00:00+00:00",
+                "ok": True,
+                "excluded": False,
+                "exclusion_reason": None,
+                "host_pre": {"busy": 0.02, "load1": 0.2, "cores": 4, "quiet": True},
+                "host_post": {"busy": 0.03, "load1": 0.2, "cores": 4, "quiet": True},
+                "thermal_c_start": 50.0,
+                "thermal_c_end": 51.0,
+                "throttle_delta": {"supported": False, "package": None, "core": None},
+                "metrics": {
+                    "ttfb_ms": 5.0,
+                    "elapsed_s": 0.05,
+                    "goodput_mbps": 1.31,
+                    "mid80_goodput_mbps": 1.35,
+                    "bytes": prep_fx["bytes"],
+                    "cpu_s": 0.01,
+                    "cpu_s_per_gib": 163.84,
+                    "pss_bytes": 10_000_000,
+                    "private_dirty_bytes": 8_000_000,
+                    "rss_bytes": 12_000_000,
+                    "fd_start": 10,
+                    "fd_end": 10,
+                    "fd_delta": 0,
+                    "threads_peak": 4,
+                    "chunk_latency_ms": {"p50": 1.0, "p95": 2.0, "p99": 2.5, "p99_9": 2.6},
+                },
+                "proof": {
+                    "verifier_sha256": verifier.verifier_source_sha256(),
+                    "http_status": 206,
+                    "content_range": f"bytes 0-{prep_fx['bytes'] - 1}/{prep_fx['bytes']}",
+                    "expected_content_range": f"bytes 0-{prep_fx['bytes'] - 1}/{prep_fx['bytes']}",
+                    "expected_bytes": prep_fx["bytes"],
+                    "actual_bytes": prep_fx["bytes"],
+                    "expected_sha256": prep_fx["sha256"],
+                    "actual_sha256": prep_fx["sha256"],
+                    "peer_rx_delta_bytes": prep_fx["bytes"],
+                    "positive_control_ok": True,
+                    "negative_controls": {
+                        "seeder_offline_rejected": True,
+                        "wrong_hash_rejected": True,
+                    },
+                },
+                "parity": {
+                    "canonical_status": 206,
+                    "canonical_range": f"bytes 0-{prep_fx['bytes'] - 1}/{prep_fx['bytes']}",
+                    "canonical_headers": {"accept-ranges": "bytes"},
+                    "fd_leak_ok": True,
+                    "silent_drop_ok": True,
+                },
+                "errors": [],
+                "artifacts": [],
+            }
+            with (
+                contextlib.redirect_stdout(io.StringIO()),
+                mock.patch.object(
+                    p2p_range_16m,
+                    "run_negative_controls",
+                    return_value={
+                        "positive_control_ok": True,
+                        "wrong_hash_rejected": True,
+                        "seeder_offline_rejected": True,
+                        "controls_teardown_ok": True,
+                        "control_errors": [],
+                    },
+                ),
+                mock.patch.object(
+                    p2p_range_16m,
+                    "start_seeder",
+                    return_value=(None, {"peer": {}, "entry": {}}),
+                ),
+                mock.patch.object(
+                    p2p_range_16m,
+                    "stop_process",
+                    return_value={
+                        "returncode": 9,
+                        "killed": False,
+                        "stray_processes_killed": False,
+                        "stderr": "seeder close failed",
+                    },
+                ),
+                mock.patch.object(p2p_range_16m, "run_trial", return_value=ok_trial),
+            ):
+                rc_run = bench_run.main(["run", "--out", str(out_dir), "--resamples", "200"])
+
+            self.assertEqual(rc_run, 1)
+            persisted = json.loads((out_dir / "BENCH.v1.json").read_text(encoding="utf-8"))
+            self.assertEqual(persisted["outcome"], "failed")
+            audit = schema_check.verify_bench_record(
+                persisted, allow_smoke=True, bootstrap_resamples=200
+            )
+            self.assertFalse(audit["ok"])
+            self.assertFalse(audit["gates"]["zero_silent_errors"])
+            self.assertTrue(
+                any("record outcome is 'failed'" in e for e in audit["errors"]),
+                audit["errors"],
+            )
 
 
 if __name__ == "__main__":

@@ -217,6 +217,7 @@ def sample_process_tree(
     if not pids:
         return None
 
+    sampled_pids: list[int] = []
     user_s = 0.0
     system_s = 0.0
     rss_total = 0
@@ -225,7 +226,7 @@ def sample_process_tree(
     has_smaps = False
     threads_total = 0
     fd_total = 0
-    has_fds = False
+    fd_missing_any = False
 
     for pid in pids:
         stat_path = Path(proc_root) / str(pid) / "stat"
@@ -233,6 +234,7 @@ def sample_process_tree(
             st = parse_proc_stat(stat_path.read_text(encoding="utf-8"), hz, pg)
         except OSError:
             continue
+        sampled_pids.append(pid)
         user_s += st["user_s"]
         system_s += st["system_s"]
         threads_total += st["threads"]
@@ -251,13 +253,17 @@ def sample_process_tree(
         rss_total += rss_pid
 
         fds = count_open_fds(pid, proc_root=proc_root)
-        if fds is not None:
-            has_fds = True
+        if fds is None:
+            fd_missing_any = True
+        else:
             fd_total += fds
+
+    if not sampled_pids:
+        return None
 
     return {
         "ts": round(time.time(), 4),
-        "pids": pids,
+        "pids": sampled_pids,
         "user_s": round(user_s, 6),
         "system_s": round(system_s, 6),
         "cpu_s": round(user_s + system_s, 6),
@@ -265,7 +271,7 @@ def sample_process_tree(
         "pss_bytes": pss_total if has_smaps else None,
         "private_dirty_bytes": priv_dirty_total if has_smaps else None,
         "threads": threads_total,
-        "fd_count": fd_total if has_fds else None,
+        "fd_count": fd_total if not fd_missing_any else None,
     }
 
 
@@ -285,6 +291,8 @@ class ProcessTreeSampler:
         self.exclude_pids = set(exclude_pids or ())
         self.proc_root = proc_root
         self.samples: list[dict[str, Any]] = []
+        self.start_sample: dict[str, Any] | None = None
+        self.end_sample: dict[str, Any] | None = None
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -294,6 +302,7 @@ class ProcessTreeSampler:
             exclude_pids=self.exclude_pids,
             proc_root=self.proc_root,
         )
+        self.start_sample = first
         if first is not None:
             self.samples.append(first)
         self._thread = threading.Thread(target=self._run, daemon=True)
@@ -318,14 +327,17 @@ class ProcessTreeSampler:
             exclude_pids=self.exclude_pids,
             proc_root=self.proc_root,
         )
+        self.end_sample = final
         if final is not None:
             self.samples.append(final)
         return self.summarize()
 
     def summarize(self) -> dict[str, Any]:
+        endpoints_complete = (self.start_sample is not None) and (self.end_sample is not None)
         if not self.samples:
             return {
                 "sample_count": 0,
+                "endpoints_complete": False,
                 "cpu_s_delta": None,
                 "rss_peak_bytes": None,
                 "pss_peak_bytes": None,
@@ -336,21 +348,30 @@ class ProcessTreeSampler:
                 "fd_delta": None,
                 "samples": [],
             }
-        first = self.samples[0]
-        last = self.samples[-1]
 
         def _max_int(key: str) -> int | None:
             vals = [s[key] for s in self.samples if s.get(key) is not None]
             return max(vals) if vals else None
 
         cpu_delta = None
-        if first.get("cpu_s") is not None and last.get("cpu_s") is not None:
-            cpu_delta = round(max(0.0, last["cpu_s"] - first["cpu_s"]), 6)
-        fd_start = first.get("fd_count")
-        fd_end = last.get("fd_count")
-        fd_delta = (fd_end - fd_start) if (fd_start is not None and fd_end is not None) else None
+        if (
+            endpoints_complete
+            and self.start_sample is not None
+            and self.end_sample is not None
+            and self.start_sample.get("cpu_s") is not None
+            and self.end_sample.get("cpu_s") is not None
+        ):
+            cpu_delta = round(max(0.0, self.end_sample["cpu_s"] - self.start_sample["cpu_s"]), 6)
+        fd_start = self.start_sample.get("fd_count") if self.start_sample is not None else None
+        fd_end = self.end_sample.get("fd_count") if self.end_sample is not None else None
+        fd_delta = (
+            (fd_end - fd_start)
+            if (endpoints_complete and fd_start is not None and fd_end is not None)
+            else None
+        )
         return {
             "sample_count": len(self.samples),
+            "endpoints_complete": endpoints_complete,
             "cpu_s_delta": cpu_delta,
             "rss_peak_bytes": _max_int("rss_bytes"),
             "pss_peak_bytes": _max_int("pss_bytes"),

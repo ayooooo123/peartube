@@ -147,12 +147,18 @@ def validate_record_structure(record: dict[str, Any]) -> list[str]:
                 errors.append(
                     f"plan.order length {len(order)} != plan.pairs {pairs_decl}"
                 )
+            seen_pair_indices: set[int] = set()
             for idx, entry in enumerate(order):
                 if not isinstance(entry, dict):
                     errors.append(f"plan.order[{idx}] must be an object")
                     continue
-                if not _is_int(entry.get("pair_index")) or entry["pair_index"] < 0:
+                p_idx = entry.get("pair_index")
+                if not _is_int(p_idx) or p_idx < 0:
                     errors.append(f"plan.order[{idx}].pair_index must be an integer >= 0")
+                elif p_idx in seen_pair_indices:
+                    errors.append(f"plan.order[{idx}].pair_index {p_idx} is duplicated")
+                else:
+                    seen_pair_indices.add(p_idx)
                 arms = entry.get("arms")
                 if (
                     not isinstance(arms, list)
@@ -160,6 +166,8 @@ def validate_record_structure(record: dict[str, Any]) -> list[str]:
                     or any(a not in ("js", "rust") for a in arms)
                 ):
                     errors.append(f"plan.order[{idx}].arms must be a non-empty array of 'js'/'rust'")
+                elif len(set(arms)) != len(arms):
+                    errors.append(f"plan.order[{idx}].arms must not contain duplicate arms")
 
     builds = record.get("builds")
     if not isinstance(builds, dict) or "js" not in builds or "rust" not in builds:
@@ -196,10 +204,18 @@ def validate_record_structure(record: dict[str, Any]) -> list[str]:
             if not isinstance(fx, dict):
                 errors.append(f"fixtures[{idx}] must be an object")
                 continue
+            if not isinstance(fx.get("id"), str) or not fx["id"].strip():
+                errors.append(f"fixtures[{idx}].id must be a non-empty string")
             if not _is_int(fx.get("bytes")) or fx["bytes"] <= 0:
                 errors.append(f"fixtures[{idx}].bytes must be a positive integer")
             if not _is_hex64(fx.get("sha256")):
                 errors.append(f"fixtures[{idx}].sha256 must be 64-char hex")
+            if not _is_int(fx.get("seed")):
+                errors.append(f"fixtures[{idx}].seed must be an integer")
+            if not isinstance(fx.get("generator"), str) or not fx["generator"].strip():
+                errors.append(f"fixtures[{idx}].generator must be a non-empty string")
+            if not isinstance(fx.get("path"), str) or not fx["path"].strip():
+                errors.append(f"fixtures[{idx}].path must be a non-empty string")
 
     trials = record.get("trials")
     if not isinstance(trials, list):
@@ -455,8 +471,13 @@ def evaluate_benchmark_vet(
                 f"caps_and_throttling: pair {p_idx} temp spread {max(temps) - min(temps):.2f}C > {max_pair_delta}C"
             )
 
-    # 4. zero_silent_errors (exact observed execution order, zero silent drops, real FD telemetry, zero FD leaks)
+    # 4. zero_silent_errors (exact observed execution order, zero silent drops, clean warmups/outcome, complete/consistent FD telemetry)
     zero_err_ok = len(measured) > 0
+    if record.get("outcome") != "passed":
+        zero_err_ok = False
+        reasons.append(
+            f"zero_silent_errors: record outcome is {record.get('outcome')!r}, expected 'passed'"
+        )
     max_fd_leak = int(ex_rules.get("max_fd_leak", 2))
     planned_seq = [
         (int(entry["pair_index"]), pos, arm)
@@ -472,6 +493,66 @@ def evaluate_benchmark_vet(
         reasons.append(
             f"zero_silent_errors: observed trial order {observed_seq} != planned order {planned_seq}"
         )
+
+    def _check_fd_telemetry(trial_obj: dict[str, Any], label: str) -> None:
+        nonlocal zero_err_ok
+        m = trial_obj.get("metrics") or {}
+        fd_s = m.get("fd_start")
+        fd_e = m.get("fd_end")
+        fd_d = m.get("fd_delta")
+        if not (_is_int(fd_s) and _is_int(fd_e) and _is_int(fd_d)):
+            zero_err_ok = False
+            reasons.append(
+                f"zero_silent_errors: {label} missing integer FD telemetry "
+                f"(fd_start={fd_s!r}, fd_end={fd_e!r}, fd_delta={fd_d!r})"
+            )
+            return
+        if fd_s < 0 or fd_e < 0:
+            zero_err_ok = False
+            reasons.append(
+                f"zero_silent_errors: {label} negative FD count (fd_start={fd_s}, fd_end={fd_e})"
+            )
+            return
+        if fd_d != (fd_e - fd_s):
+            zero_err_ok = False
+            reasons.append(
+                f"zero_silent_errors: {label} inconsistent fd_delta={fd_d} != fd_end({fd_e}) - fd_start({fd_s})"
+            )
+            return
+        if fd_d > max_fd_leak:
+            zero_err_ok = False
+            reasons.append(
+                f"zero_silent_errors: {label} fd_delta={fd_d} > max_fd_leak={max_fd_leak}"
+            )
+
+    warmups = [
+        t for t in (record.get("trials") or [])
+        if t.get("warmup") and t.get("case") == case
+    ]
+    planned_warmups = int(plan.get("warmups", 0))
+    planned_arms_set = {
+        arm for entry in (plan.get("order") or []) for arm in entry.get("arms", [])
+    }
+    if planned_warmups > 0 and len(warmups) != planned_warmups * len(planned_arms_set):
+        zero_err_ok = False
+        reasons.append(
+            f"zero_silent_errors: observed warmups {len(warmups)} != planned "
+            f"{planned_warmups * len(planned_arms_set)}"
+        )
+    for wt in warmups:
+        wtid = wt.get("trial_id")
+        if not wt.get("ok") or wt.get("errors"):
+            zero_err_ok = False
+            reasons.append(
+                f"zero_silent_errors: warmup trial {wtid} failed (ok={wt.get('ok')}, errors={wt.get('errors')})"
+            )
+        wparity = wt.get("parity") or {}
+        if wparity.get("fd_leak_ok") is not True or wparity.get("silent_drop_ok") is not True:
+            zero_err_ok = False
+            reasons.append(
+                f"zero_silent_errors: warmup trial {wtid} failed fd_leak_ok or silent_drop_ok"
+            )
+        _check_fd_telemetry(wt, f"warmup trial {wtid}")
 
     prev_started: datetime | None = None
     for t in measured:
@@ -498,23 +579,9 @@ def evaluate_benchmark_vet(
         if parity.get("fd_leak_ok") is not True or parity.get("silent_drop_ok") is not True:
             zero_err_ok = False
             reasons.append(f"zero_silent_errors: trial {tid} failed fd_leak_ok or silent_drop_ok")
-        metrics = t.get("metrics") or {}
-        fd_start = metrics.get("fd_start")
-        fd_end = metrics.get("fd_end")
-        fd_delta = metrics.get("fd_delta")
-        if not (_is_int(fd_start) and _is_int(fd_end) and _is_int(fd_delta)):
-            zero_err_ok = False
-            reasons.append(
-                f"zero_silent_errors: trial {tid} missing integer FD telemetry "
-                f"(fd_start={fd_start!r}, fd_end={fd_end!r}, fd_delta={fd_delta!r})"
-            )
-        elif fd_delta > max_fd_leak:
-            zero_err_ok = False
-            reasons.append(
-                f"zero_silent_errors: trial {tid} fd_delta={fd_delta} > max_fd_leak={max_fd_leak}"
-            )
+        _check_fd_telemetry(t, f"trial {tid}")
 
-    # 5. statistical_rigor (>= 6 counterbalanced AB/BA pairs in observed execution order, complete per-pair metrics)
+    # 5. statistical_rigor (>= 6 counterbalanced AB/BA pairs in observed execution order, zero unpaired slots, complete per-pair metrics)
     pairs_map: dict[int, dict[str, dict[str, Any]]] = {}
     duplicate_pair_arm = False
     for t in measured:
@@ -533,7 +600,13 @@ def evaluate_benchmark_vet(
     plan_blocks = [tuple(entry.get("arms", [])) for entry in (plan.get("order") or [])]
     plan_ab = sum(1 for b in plan_blocks if b == ("js", "rust"))
     plan_ba = sum(1 for b in plan_blocks if b == ("rust", "js"))
-    plan_counterbalanced = (plan_ab > 0 and plan_ba > 0 and abs(plan_ab - plan_ba) <= 1)
+    plan_all_paired = (plan_ab + plan_ba) == len(plan_blocks)
+    plan_counterbalanced = (
+        plan_all_paired
+        and plan_ab > 0
+        and plan_ba > 0
+        and abs(plan_ab - plan_ba) <= 1
+    )
 
     obs_ab = 0
     obs_ba = 0
@@ -551,8 +624,14 @@ def evaluate_benchmark_vet(
                 f"statistical_rigor: pair {p_idx} invalid observed order_in_pair "
                 f"(js={js_pos!r}, rust={rust_pos!r})"
             )
+    all_observed_paired = (
+        len(pairs_map) == len(valid_pairs)
+        and len(valid_pairs) == len(plan_blocks)
+        and len(measured) == 2 * len(valid_pairs)
+    )
     obs_counterbalanced = (
         obs_order_valid
+        and all_observed_paired
         and obs_ab > 0
         and obs_ba > 0
         and abs(obs_ab - obs_ba) <= 1
@@ -563,6 +642,12 @@ def evaluate_benchmark_vet(
         stat_ok = len(valid_pairs) >= 6 and plan_counterbalanced and obs_counterbalanced
         if len(valid_pairs) < 6:
             reasons.append(f"statistical_rigor: valid pairs {len(valid_pairs)} < 6")
+        if not plan_all_paired or not all_observed_paired:
+            reasons.append(
+                f"statistical_rigor: unbalanced or unpaired trial slots "
+                f"(plan_blocks={len(plan_blocks)}, paired_blocks={plan_ab + plan_ba}, "
+                f"valid_pairs={len(valid_pairs)}, pairs_seen={len(pairs_map)}, measured={len(measured)})"
+            )
         if not plan_counterbalanced:
             reasons.append(
                 f"statistical_rigor: plan order not counterbalanced AB/BA (AB={plan_ab}, BA={plan_ba})"
@@ -766,13 +851,26 @@ def verify_bench_record(
     require_full_pairs = not is_smoke
     expected_vsha = verifier_source_sha256() if check_current_verifier_sha else None
 
-    # Audit every non-warmup trial proof & differential parity.
+    # Audit every non-warmup trial proof & differential parity, plus outcome and warmup integrity.
+    if record.get("outcome") != "passed":
+        errors.append(f"record outcome is {record.get('outcome')!r}, expected 'passed'")
+
     primary_fixture = _primary_fixture(record)
     cases = list((record.get("plan") or {}).get("cases") or [])
     trials = record.get("trials") or []
     measured = [t for t in trials if not t.get("warmup")]
+    warmups = [t for t in trials if t.get("warmup")]
     if not measured:
         errors.append("no measured (non-warmup) trials present")
+    for wt in warmups:
+        if cases and wt.get("case") not in cases:
+            errors.append(
+                f"warmup trial {wt.get('trial_id')}: case {wt.get('case')!r} not declared in plan.cases"
+            )
+        if not wt.get("ok") or wt.get("errors"):
+            errors.append(
+                f"warmup trial {wt.get('trial_id')}: failed (ok={wt.get('ok')}, errors={wt.get('errors')})"
+            )
     for t in measured:
         if cases and t.get("case") not in cases:
             errors.append(

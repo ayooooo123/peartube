@@ -301,6 +301,19 @@ def stop_process(proc: subprocess.Popen[str] | None, timeout_s: float = 15.0) ->
     }
 
 
+def _teardown_errors(label: str, teardown: dict[str, Any]) -> list[str]:
+    errs: list[str] = []
+    if teardown.get("killed"):
+        errs.append(f"{label}_teardown_killed: process did not exit cleanly before timeout")
+    if teardown.get("stray_processes_killed"):
+        errs.append(f"{label}_stray_processes_killed: descendant processes remained after exit")
+    rc = teardown.get("returncode")
+    if rc not in (0, None):
+        stderr_note = f" ({teardown['stderr']})" if teardown.get("stderr") else ""
+        errs.append(f"{label}_nonzero_exit: rc={rc}{stderr_note}")
+    return errs
+
+
 def run_negative_controls(
     *,
     fixture: dict[str, Any],
@@ -330,6 +343,9 @@ def run_negative_controls(
         "entry": seed_info["entry"],
     }
     recv_proc: subprocess.Popen[str] | None = None
+    control_errors: list[str] = []
+    live_storage_dir: str | None = None
+    offline_storage_dir: str | None = None
     with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as tmp:
         json.dump(cfg, tmp)
         cfg_path = tmp.name
@@ -345,6 +361,7 @@ def run_negative_controls(
             start_new_session=(os.name == "posix"),
         )
         ready = _read_json_line(recv_proc, timeout_s=timeout_s)
+        live_storage_dir = ready.get("storage")
         url = ready["url"]
 
         # Same-range positive control: exact 1 MiB slice must verify against its exact 1 MiB SHA-256.
@@ -369,11 +386,18 @@ def run_negative_controls(
             timeout_s=30.0,
         )
 
-        # Control 2: terminate seeder and start a fresh uncached receiver targeting the dead port.
-        stop_process(recv_proc)
+        # Control 2: terminate live control receiver and seeder, checking clean exit codes.
+        live_recv_td = stop_process(recv_proc)
         recv_proc = None
-        stop_process(seeder_proc)
+        control_errors.extend(_teardown_errors("control_live_receiver", live_recv_td))
+        if live_storage_dir and Path(live_storage_dir).exists():
+            control_errors.append(f"control_live_receiver_storage_not_cleaned: {live_storage_dir}")
+            shutil.rmtree(live_storage_dir, ignore_errors=True)
+            live_storage_dir = None
+
+        seeder_td = stop_process(seeder_proc)
         seeder_proc = None
+        control_errors.extend(_teardown_errors("control_seeder", seeder_td))
 
         offline_cfg = dict(cfg, skipConnect=True)
         with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as tmp2:
@@ -391,6 +415,7 @@ def run_negative_controls(
                 start_new_session=(os.name == "posix"),
             )
             offline_ready = _read_json_line(recv_proc, timeout_s=30.0)
+            offline_storage_dir = offline_ready.get("storage")
             seeder_offline = _run_verifier_subprocess(
                 url=offline_ready["url"],
                 start=0,
@@ -401,24 +426,40 @@ def run_negative_controls(
                 timeout_s=4.0,
             )
         finally:
+            offline_recv_td = stop_process(recv_proc)
+            recv_proc = None
+            control_errors.extend(_teardown_errors("control_offline_receiver", offline_recv_td))
+            if offline_storage_dir and Path(offline_storage_dir).exists():
+                control_errors.append(
+                    f"control_offline_receiver_storage_not_cleaned: {offline_storage_dir}"
+                )
+                shutil.rmtree(offline_storage_dir, ignore_errors=True)
+                offline_storage_dir = None
             try:
                 os.unlink(offline_cfg_path)
             except OSError:
                 pass
 
+        controls_teardown_ok = len(control_errors) == 0
         return {
             "probe_bytes": probe_bytes,
             "probe_sha256": probe_sha256,
             "positive_control": positive_control,
-            "positive_control_ok": bool(positive_control.get("ok")),
+            "positive_control_ok": bool(positive_control.get("ok")) and controls_teardown_ok,
             "wrong_hash": wrong_hash,
             "seeder_offline": seeder_offline,
-            "wrong_hash_rejected": bool(wrong_hash.get("rejected")),
-            "seeder_offline_rejected": bool(seeder_offline.get("rejected")),
+            "wrong_hash_rejected": bool(wrong_hash.get("rejected")) and controls_teardown_ok,
+            "seeder_offline_rejected": bool(seeder_offline.get("rejected")) and controls_teardown_ok,
+            "controls_teardown_ok": controls_teardown_ok,
+            "control_errors": control_errors,
         }
     finally:
         stop_process(recv_proc)
         stop_process(seeder_proc)
+        if live_storage_dir and Path(live_storage_dir).exists():
+            shutil.rmtree(live_storage_dir, ignore_errors=True)
+        if offline_storage_dir and Path(offline_storage_dir).exists():
+            shutil.rmtree(offline_storage_dir, ignore_errors=True)
         try:
             os.unlink(cfg_path)
         except OSError:
@@ -479,6 +520,8 @@ def run_trial(
     errors: list[str] = []
     if negative_controls.get("positive_control_ok") is False:
         errors.append("same_range_positive_control_failed")
+    for ctrl_err in negative_controls.get("control_errors") or []:
+        errors.append(str(ctrl_err))
 
     recv_proc: subprocess.Popen[str] | None = None
     sampler: ProcessTreeSampler | None = None

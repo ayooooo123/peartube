@@ -5,19 +5,19 @@
 //   seed  <fixture_file> [ready_json_path]  — publishes fixture over loopback LAN, waits for stdin EOF
 //   serve <config.json>                     — opens fresh uncached store, dials fixed seeder, emits
 //                                             HTTP stream URL for external verifier, never hashes in-process
-import 'bare-process/global'
-import { createReadStream, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import os from 'node:os'
-import { join } from 'node:path'
-import b4a from 'b4a'
-import hypercoreCrypto from 'hypercore-crypto'
-import { createNode } from '../../src/index.js'
-import { createLan } from '../../src/lan.js'
-
 if (typeof Bare === 'undefined') {
   console.error('bare_receiver.mjs must run on the pinned Bare runtime, not Node.js')
   process.exit(2)
 }
+
+await import('bare-process/global')
+const { createReadStream, mkdirSync, readFileSync, rmSync, writeFileSync } = await import('node:fs')
+const { default: os } = await import('node:os')
+const { join } = await import('node:path')
+const { default: b4a } = await import('b4a')
+const { default: hypercoreCrypto } = await import('hypercore-crypto')
+const { createNode } = await import('../../src/index.js')
+const { createLan } = await import('../../src/lan.js')
 
 const emit = (obj) => {
   process.stdout.write(`${JSON.stringify(obj)}\n`)

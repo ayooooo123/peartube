@@ -181,8 +181,8 @@
           "bytes": { "type": "integer", "minimum": 1 },
           "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
           "seed": { "type": "integer" },
-          "generator": { "type": "string" },
-          "path": { "type": "string" }
+          "generator": { "type": "string", "minLength": 1 },
+          "path": { "type": "string", "minLength": 1 }
         }
       }
     },

@@ -108,23 +108,22 @@ def _collect_builds(
     js_present = "js" in arms
     js_runtime = None
     js_artifact_sha = None
-    resolved_bare: Path | None = None
-    if js_present or bare_bin:
+    # Mandatory Phase-1 controls execute via Bare + bare_receiver.mjs even when preparing Rust alone.
+    try:
         resolved_bare = p2p_range_16m.resolve_bare_binary(explicit=bare_bin)
-        bare_ver = _cmd_version([str(resolved_bare), "--version"]) or "unknown"
-        if resolved_bare.name.lower() in ("node", "nodejs") or "node" in bare_ver.lower():
-            raise SystemExit(f"refusing Node.js binary as Bare runtime: {resolved_bare}")
-        js_artifact_sha = _file_sha256(resolved_bare)
-        if not _is_hex64(js_artifact_sha):
-            raise SystemExit(f"failed to hash Bare binary: {resolved_bare}")
-        if js_present:
-            js_runtime = f"bare {bare_ver}"
-    else:
-        try:
-            resolved_bare = p2p_range_16m.resolve_bare_binary()
-            js_artifact_sha = _file_sha256(resolved_bare)
-        except FileNotFoundError:
-            resolved_bare = None
+    except FileNotFoundError as exc:
+        raise SystemExit(
+            f"pinned Bare binary is required for mandatory controls (even for Rust-only runs): {exc}"
+        ) from exc
+    bare_ver = _cmd_version([str(resolved_bare), "--version"]) or "unknown"
+    if resolved_bare.name.lower() in ("node", "nodejs") or "node" in bare_ver.lower():
+        raise SystemExit(f"refusing Node.js binary as Bare runtime: {resolved_bare}")
+    bare_bin_sha = _file_sha256(resolved_bare)
+    if not _is_hex64(bare_bin_sha):
+        raise SystemExit(f"failed to hash Bare binary: {resolved_bare}")
+    if js_present:
+        js_runtime = f"bare {bare_ver}"
+        js_artifact_sha = bare_bin_sha
 
     rust_present = "rust" in arms
     rust_shas: dict[str, str] = {}
@@ -206,7 +205,7 @@ def _collect_builds(
         "rust_seed_bin": resolved_rust_seed,
     }
     binary_digests: dict[str, str | None] = {
-        "bare_bin_sha256": js_artifact_sha,
+        "bare_bin_sha256": bare_bin_sha,
         "bare_adapter_sha256": bare_adapter_sha,
         "rust_serve_bin_sha256": rust_artifact_sha,
         "rust_seed_bin_sha256": rust_seed_sha,
@@ -271,26 +270,26 @@ def verify_prepared_digests(
             f"bare_receiver.mjs SHA-256 mismatch: {actual_adapter_sha} != prepared {expected_adapter_sha}"
         )
 
-    # 3. Verify Bare binary digest (whenever JS arm is present, or Bare binary was prepared/requested).
+    # 3. Always verify Bare binary digest (mandatory controls depend on pinned Bare even for Rust-only runs).
     js_present = bool((builds.get("js") or {}).get("present"))
     expected_bare_sha = digests.get("bare_bin_sha256")
     bare_candidate = bare_bin or cfg.get("bare_bin")
-    resolved_bare: Path | None = None
-    if js_present or expected_bare_sha or bare_candidate:
-        if not _is_hex64(expected_bare_sha):
-            raise DigestMismatchError("bare_bin was not hashed in prepared manifest")
-        if js_present and (builds.get("js") or {}).get("artifact_sha256") != expected_bare_sha:
-            raise DigestMismatchError("builds.js.artifact_sha256 disagrees with digests.bare_bin_sha256")
-        try:
-            resolved_bare = p2p_range_16m.resolve_bare_binary(explicit=bare_candidate)
-        except FileNotFoundError as exc:
-            raise DigestMismatchError(f"prepared Bare binary unavailable: {exc}") from exc
-        actual_bare_sha = _file_sha256(resolved_bare)
-        if actual_bare_sha != expected_bare_sha:
-            raise DigestMismatchError(
-                f"Bare binary SHA-256 mismatch for {resolved_bare}: "
-                f"{actual_bare_sha} != prepared {expected_bare_sha}"
-            )
+    if not _is_hex64(expected_bare_sha):
+        raise DigestMismatchError("bare_bin was not hashed in prepared manifest")
+    if js_present and (builds.get("js") or {}).get("artifact_sha256") != expected_bare_sha:
+        raise DigestMismatchError("builds.js.artifact_sha256 disagrees with digests.bare_bin_sha256")
+    if not bare_candidate:
+        raise DigestMismatchError("bare_bin path missing from prepared manifest and CLI overrides")
+    try:
+        resolved_bare = p2p_range_16m.resolve_bare_binary(explicit=bare_candidate)
+    except FileNotFoundError as exc:
+        raise DigestMismatchError(f"prepared Bare binary unavailable: {exc}") from exc
+    actual_bare_sha = _file_sha256(resolved_bare)
+    if actual_bare_sha != expected_bare_sha:
+        raise DigestMismatchError(
+            f"Bare binary SHA-256 mismatch for {resolved_bare}: "
+            f"{actual_bare_sha} != prepared {expected_bare_sha}"
+        )
 
     # 4. Verify Rust serve binary digest.
     rust_present = bool((builds.get("rust") or {}).get("present"))
@@ -508,10 +507,14 @@ def cmd_run(args: argparse.Namespace) -> int:
         rust_seed_bin=rust_seed_bin,
         timeout_s=args.timeout,
     )
+    control_errors = list(neg_result.get("control_errors") or [])
+    controls_teardown_ok = bool(neg_result.get("controls_teardown_ok", len(control_errors) == 0))
     neg_summary = {
-        "positive_control_ok": bool(neg_result.get("positive_control_ok", True)),
-        "wrong_hash_rejected": bool(neg_result["wrong_hash_rejected"]),
-        "seeder_offline_rejected": bool(neg_result["seeder_offline_rejected"]),
+        "positive_control_ok": bool(neg_result.get("positive_control_ok", True)) and controls_teardown_ok,
+        "wrong_hash_rejected": bool(neg_result["wrong_hash_rejected"]) and controls_teardown_ok,
+        "seeder_offline_rejected": bool(neg_result["seeder_offline_rejected"]) and controls_teardown_ok,
+        "controls_teardown_ok": controls_teardown_ok,
+        "control_errors": control_errors,
     }
 
     # Start fixed seeder for all paired trials.
@@ -635,12 +638,24 @@ def cmd_run(args: argparse.Namespace) -> int:
                 }
             )
 
+    seeder_failed = (
+        seeder_teardown["killed"]
+        or seeder_teardown["stray_processes_killed"]
+        or (seeder_teardown["returncode"] not in (0, None))
+    )
+    controls_failed = (not controls_teardown_ok) or bool(control_errors)
+    initial_outcome = (
+        "aborted"
+        if aborted
+        else ("failed" if (seeder_failed or controls_failed) else "passed")
+    )
+
     record: dict[str, Any] = {
         "schema_version": 1,
         "run_id": prepared["run_id"],
         "created_utc": prepared["created_utc"],
         "profile": prepared["profile"],
-        "outcome": "aborted" if aborted else "passed",
+        "outcome": initial_outcome,
         "plan": plan,
         "builds": prepared["builds"],
         "target": prepared["target"],
@@ -660,31 +675,41 @@ def cmd_run(args: argparse.Namespace) -> int:
         allow_smoke=not require_full,
         bootstrap_resamples=args.resamples,
     )
+
+    if aborted:
+        record["outcome"] = "aborted"
+        exit_code = abort_exit_code if abort_exit_code is not None else hostguard.EXIT_BUSY
+    elif audit["ok"] and not seeder_failed and not controls_failed:
+        record["outcome"] = "passed"
+        exit_code = 0
+    else:
+        if record["outcome"] != "failed":
+            record["outcome"] = "failed"
+            record["summary"] = compute_summary(
+                record,
+                bootstrap_resamples=args.resamples,
+                require_full_pairs=require_full,
+            )
+            audit = verify_bench_record(
+                record,
+                allow_smoke=not require_full,
+                bootstrap_resamples=args.resamples,
+            )
+        exit_code = 1
+
     run_errors = list(audit["errors"])
     if aborted and abort_reason:
         run_errors.insert(0, abort_reason)
-
-    seeder_failed = (
-        seeder_teardown["killed"]
-        or seeder_teardown["stray_processes_killed"]
-        or (seeder_teardown["returncode"] not in (0, None))
-    )
+    if controls_failed:
+        for err in control_errors:
+            if err not in run_errors:
+                run_errors.append(err)
     if seeder_failed:
         run_errors.append(
             f"seeder_teardown_failed: rc={seeder_teardown['returncode']}, "
             f"killed={seeder_teardown['killed']}, "
             f"stray={seeder_teardown['stray_processes_killed']}"
         )
-
-    if aborted:
-        record["outcome"] = "aborted"
-        exit_code = abort_exit_code if abort_exit_code is not None else hostguard.EXIT_BUSY
-    elif audit["ok"] and not seeder_failed:
-        record["outcome"] = "passed"
-        exit_code = 0
-    else:
-        record["outcome"] = "failed"
-        exit_code = 1
 
     bench_path = out_dir / "BENCH.v1.json"
     bench_path.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")

@@ -12,6 +12,7 @@ import android.content.res.Configuration
 import android.graphics.drawable.Icon
 import android.os.Build
 import android.os.Bundle
+import android.util.Log
 import android.util.Rational
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
@@ -39,6 +40,16 @@ class MainActivity : FragmentActivity() {
                 ACTION_PIP_REWIND -> model.dispatchVideoMediaAction(MediaAction.SkipBack)
                 ACTION_PIP_PLAY_PAUSE -> model.dispatchVideoMediaAction(MediaAction.TogglePlayPause)
                 ACTION_PIP_FORWARD -> model.dispatchVideoMediaAction(MediaAction.SkipForward)
+                ACTION_PIP_BACKGROUND -> {
+                    if (model.enterBackgroundAudioMode()) {
+                        player.setBackgroundAudioHidden(true)
+                        runCatching { setPictureInPictureParams(buildPipParams(model)) }
+                            .onFailure { Log.w("PearTubePiP", "Failed to update PiP params for background audio", it) }
+                        if (isInPictureInPictureMode) {
+                            moveTaskToBack(true)
+                        }
+                    }
+                }
             }
         }
     }
@@ -153,32 +164,38 @@ class MainActivity : FragmentActivity() {
     }
 
     private fun buildPipActions(playing: Boolean): List<RemoteAction> {
-        val rewIntent = pipPendingIntent(ACTION_PIP_REWIND, 201)
-        val toggleIntent = pipPendingIntent(ACTION_PIP_PLAY_PAUSE, 202)
-        val fwdIntent = pipPendingIntent(ACTION_PIP_FORWARD, 203)
-
-        val rew = RemoteAction(
-            Icon.createWithResource(this, android.R.drawable.ic_media_rew),
-            "Back 10s",
-            "Seek back 10 seconds",
-            rewIntent,
-        )
-        val toggle = RemoteAction(
-            Icon.createWithResource(
-                this,
-                if (playing) android.R.drawable.ic_media_pause else android.R.drawable.ic_media_play,
-            ),
-            if (playing) "Pause" else "Play",
-            if (playing) "Pause video" else "Play video",
-            toggleIntent,
-        )
-        val fwd = RemoteAction(
-            Icon.createWithResource(this, android.R.drawable.ic_media_ff),
-            "Forward 10s",
-            "Seek forward 10 seconds",
-            fwdIntent,
-        )
-        return listOf(rew, toggle, fwd)
+        val kinds = selectPipActionKinds(maxNumPictureInPictureActions)
+        return kinds.map { kind ->
+            when (kind) {
+                PipActionKind.Rewind -> RemoteAction(
+                    Icon.createWithResource(this, android.R.drawable.ic_media_rew),
+                    "Back 10s",
+                    "Seek back 10 seconds",
+                    pipPendingIntent(ACTION_PIP_REWIND, 201),
+                )
+                PipActionKind.PlayPause -> RemoteAction(
+                    Icon.createWithResource(
+                        this,
+                        if (playing) android.R.drawable.ic_media_pause else android.R.drawable.ic_media_play,
+                    ),
+                    if (playing) "Pause" else "Play",
+                    if (playing) "Pause video" else "Play video",
+                    pipPendingIntent(ACTION_PIP_PLAY_PAUSE, 202),
+                )
+                PipActionKind.Forward -> RemoteAction(
+                    Icon.createWithResource(this, android.R.drawable.ic_media_ff),
+                    "Forward 10s",
+                    "Seek forward 10 seconds",
+                    pipPendingIntent(ACTION_PIP_FORWARD, 203),
+                )
+                PipActionKind.BackgroundAudio -> RemoteAction(
+                    Icon.createWithResource(this, R.drawable.ic_pip_headphones),
+                    "Background",
+                    "Play audio in background",
+                    pipPendingIntent(ACTION_PIP_BACKGROUND, 204),
+                )
+            }
+        }
     }
 
     private fun pipPendingIntent(action: String, requestCode: Int): PendingIntent {
@@ -193,6 +210,7 @@ class MainActivity : FragmentActivity() {
             addAction(ACTION_PIP_REWIND)
             addAction(ACTION_PIP_PLAY_PAUSE)
             addAction(ACTION_PIP_FORWARD)
+            addAction(ACTION_PIP_BACKGROUND)
         }
         runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -259,6 +277,7 @@ class MainActivity : FragmentActivity() {
         private const val ACTION_PIP_REWIND = "com.peartube.app.action.PIP_REWIND"
         private const val ACTION_PIP_PLAY_PAUSE = "com.peartube.app.action.PIP_PLAY_PAUSE"
         private const val ACTION_PIP_FORWARD = "com.peartube.app.action.PIP_FORWARD"
+        private const val ACTION_PIP_BACKGROUND = "com.peartube.app.action.PIP_BACKGROUND"
     }
 }
 

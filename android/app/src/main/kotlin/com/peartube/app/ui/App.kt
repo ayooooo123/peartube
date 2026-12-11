@@ -197,7 +197,7 @@ fun App(model: AppModel, player: PlayerHost) {
     var navExpanded by remember { mutableStateOf(false) }
     var measuredBottomChromePx by remember { mutableIntStateOf(0) }
     val density = LocalDensity.current
-    var miniCutoutRect by remember { mutableStateOf<MiniCutoutRect?>(null) }
+    var miniCutoutProvider by remember { mutableStateOf<(() -> MiniCutoutRect?)?>(null) }
     val musicSheetOpenFraction = remember { androidx.compose.runtime.mutableFloatStateOf(0f) }
 
     val videoFullscreen = activeVideo != null && videoMode == VideoDisplayMode.Fullscreen
@@ -221,7 +221,7 @@ fun App(model: AppModel, player: PlayerHost) {
     }
     LaunchedEffect(videoMode) {
         if (videoMode != VideoDisplayMode.Mini) {
-            miniCutoutRect = null
+            miniCutoutProvider = null
         }
     }
 
@@ -248,13 +248,13 @@ fun App(model: AppModel, player: PlayerHost) {
         }
     }
 
-    val browsingModifier = if (videoMini && miniCutoutRect != null) {
-        val cutout = miniCutoutRect
+    val browsingModifier = if (videoMini) {
         Modifier
             .fillMaxSize()
             .graphicsLayer(compositingStrategy = CompositingStrategy.Offscreen)
             .drawWithContent {
                 drawContent()
+                val cutout = miniCutoutProvider?.invoke()
                 if (cutout != null && cutout.width > 0f && cutout.height > 0f) {
                     drawRoundRect(
                         color = Color.Transparent,
@@ -734,7 +734,7 @@ fun App(model: AppModel, player: PlayerHost) {
                     playbackId = currentVideo.playbackId,
                     mode = videoMode,
                     miniBottomClearance = extraBottomDp,
-                    onMiniCutoutChanged = { rect -> miniCutoutRect = rect },
+                    onMiniCutoutProviderChanged = { provider -> miniCutoutProvider = provider },
                     vaultLocked = vaultLockedGate,
                 )
             }

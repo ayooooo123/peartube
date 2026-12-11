@@ -10,6 +10,7 @@ import android.content.pm.ActivityInfo
 import android.content.res.Configuration
 import android.graphics.Rect
 import android.os.SystemClock
+import android.util.Log
 import android.view.OrientationEventListener
 import android.view.View
 import android.view.WindowManager
@@ -18,6 +19,7 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.VectorConverter
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -37,6 +39,7 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -89,6 +92,7 @@ import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -119,22 +123,28 @@ import com.peartube.app.copyableVideoSourceLink
 import com.peartube.app.discoverBufferingStallTracker
 import com.peartube.app.Entry
 import com.peartube.app.LocalStreamProxy
+import com.peartube.app.MiniCorner
 import com.peartube.app.Screen
 import com.peartube.app.SkipPrompt
 import com.peartube.app.VideoControlBridge
 import com.peartube.app.VideoDisplayMode
 import com.peartube.app.VideoQueueItem
 import com.peartube.app.VideoQueueState
+import com.peartube.app.clampMiniPlayerPosition
 import com.peartube.app.detectSkipCreditsOrNextPrompt
 import com.peartube.app.detectSkipIntroPrompt
 import com.peartube.app.fitVideoRectInSlot
+import com.peartube.app.miniCornerOffset
 import com.peartube.app.normalizePlaybackChapters
 import com.peartube.app.plural
 import com.peartube.app.isSaved
+import com.peartube.app.resolveMiniPlayerSnapCorner
 import com.peartube.app.shouldApplyImmersivePolicy
 import com.peartube.app.shouldApplyOrientationPolicy
 import com.peartube.app.shouldKeepScreenOnForVideo
+import com.peartube.app.shouldReportMiniSourceRect
 import com.peartube.app.shouldReportPipSourceRect
+import com.peartube.app.shouldShowBackgroundAudioBar
 import com.peartube.shared.formatBytes
 import com.peartube.app.p2pSummary
 import com.peartube.app.ChapterSegment
@@ -147,6 +157,7 @@ import com.peartube.app.player.PlayerHost
 import com.peartube.app.player.PlayerState
 import com.peartube.app.player.Track
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.cancel
@@ -180,16 +191,9 @@ data class MiniCutoutRect(
     val cornerRadiusPx: Float,
 )
 
-private enum class MiniCorner {
-    TopStart,
-    TopEnd,
-    BottomStart,
-    BottomEnd,
-}
-
 /**
  * Hoisted video playback host that keeps one NativePlayer & PlayerHost surface alive across
- * Fullscreen <-> Floating Mini-Player <-> Android OS Picture-in-Picture transitions.
+ * Fullscreen <-> Floating Mini-Player <-> Android OS Picture-in-Picture <-> Background Audio transitions.
  */
 @Composable
 fun VideoSessionHost(
@@ -200,7 +204,7 @@ fun VideoSessionHost(
     playbackId: Long = 0L,
     mode: VideoDisplayMode = VideoDisplayMode.Fullscreen,
     miniBottomClearance: Dp = 92.dp,
-    onMiniCutoutChanged: (MiniCutoutRect?) -> Unit = {},
+    onMiniCutoutProviderChanged: ((() -> MiniCutoutRect?)?) -> Unit = {},
     vaultLocked: Boolean = false,
 ) {
     val context = LocalContext.current
@@ -257,7 +261,7 @@ fun VideoSessionHost(
         model.playStarted = false
         openError = null
         model.setPlayerActive(true)
-        host.open()
+        host.open(hiddenForBackgroundAudio = latestMode == VideoDisplayMode.BackgroundAudio)
         val soundfont = File(context.filesDir, "soundfont.sf2").takeIf { it.isFile }?.path
         val active = AtomicBoolean(true)
         val opening = openingScope.launch(Dispatchers.IO) {
@@ -291,6 +295,10 @@ fun VideoSessionHost(
             }
             withContext(Dispatchers.Main.immediate + NonCancellable) {
                 if (active.get()) {
+                    if (opened != 0L && (vaultLocked || latestMode == VideoDisplayMode.BackgroundAudio)) {
+                        runCatching { NativePlayer.setBackgroundAudio(opened, true) }
+                            .onFailure { Log.w("PearTubePlayer", "initial setBackgroundAudio(true) failed", it) }
+                    }
                     openError = failure ?: if (opened == 0L) "The player did not start." else null
                     handle = opened
                 } else if (opened != 0L) {
@@ -318,7 +326,7 @@ fun VideoSessionHost(
                 maxOf(latestState.positionMs, lastGoodPositionMs)
             }
             model.recordWatchProgress(liveEntry, finalPos, latestState.durationMs, forceSync = true)
-            onMiniCutoutChanged(null)
+            onMiniCutoutProviderChanged(null)
             val opened = handle
             handle = 0L
             host.close()
@@ -326,14 +334,25 @@ fun VideoSessionHost(
         }
     }
 
-    // Sync foreground/background video surface availability with NativePlayer so locking the screen
-    // (or vault lock) drains video packets in background audio-only mode with zero audio buffering.
-    DisposableEffect(handle, vaultLocked) {
+    val audioOnly = mode == VideoDisplayMode.BackgroundAudio
+    val hostDensity = LocalDensity.current
+    val miniCornerRadiusPx = remember(hostDensity) { with(hostDensity) { 18.dp.toPx() } }
+
+    // Keep PlayerHost mini-mode chrome and background-audio surface visibility aligned with mode.
+    LaunchedEffect(host, mode, miniCornerRadiusPx) {
+        host.setMiniMode(mode == VideoDisplayMode.Mini, miniCornerRadiusPx)
+        host.setBackgroundAudioHidden(mode == VideoDisplayMode.BackgroundAudio)
+    }
+
+    // Sync foreground/background video surface availability with NativePlayer so locking the screen,
+    // vault lock, or explicit background audio drains video packets with zero audio buffering.
+    DisposableEffect(handle, vaultLocked, audioOnly) {
         val h = handle
         if (h != 0L) {
             host.setBackgroundAudioListener { bg ->
                 if (handle == h) {
-                    runCatching { NativePlayer.setBackgroundAudio(h, bg || vaultLocked) }
+                    runCatching { NativePlayer.setBackgroundAudio(h, bg || vaultLocked || audioOnly) }
+                        .onFailure { Log.w("PearTubePlayer", "setBackgroundAudio failed", it) }
                 }
             }
         } else {
@@ -439,6 +458,19 @@ fun VideoSessionHost(
                         model.recordWatchProgress(liveEntry, finalPos, latestState.durationMs, forceSync = true)
                         activity.setImmersive(false, view)
                         model.closeVideo()
+                    }
+
+                    override fun enterBackgroundAudio() {
+                        if (handle != h) return
+                        runCatching { NativePlayer.setBackgroundAudio(h, true) }
+                            .onFailure { Log.w("PearTubePlayer", "enterBackgroundAudio failed", it) }
+                    }
+
+                    override fun exitBackgroundAudio() {
+                        if (handle != h) return
+                        // Restore view visibility so SurfaceView recreates and SurfaceCallback.admit()
+                        // clears NativePlayer.setBackgroundAudio(h, false) once the new Surface is bound.
+                        host.setBackgroundAudioHidden(false)
                     }
                 },
             )
@@ -775,6 +807,30 @@ fun VideoSessionHost(
     // without rendering video chrome or transparent Surface cutouts behind VaultLockScreen.
     if (vaultLocked) return
 
+    // Mode 0: Audio-only background playback — video surface stays detached while a compact borderless
+    // bar lets the user return to video, toggle play/pause, or close cleanly at any time.
+    if (mode == VideoDisplayMode.BackgroundAudio) {
+        if (shouldShowBackgroundAudioBar(
+                hasActiveVideo = true,
+                mode = mode,
+                inSystemPip = activity.isInPictureInPictureMode,
+                vaultLocked = vaultLocked,
+            )
+        ) {
+            BackgroundAudioBar(
+                title = liveEntry.title,
+                playing = state.playing,
+                busy = busy,
+                progress = if (length > 0L) (shown.toFloat() / length).coerceIn(0f, 1f) else 0f,
+                bottomClearance = miniBottomClearance,
+                onExpand = { model.expandVideo() },
+                onTogglePlay = ::playPause,
+                onClose = ::leave,
+            )
+        }
+        return
+    }
+
     // Mode 1: Android OS Picture-in-Picture — clean full-bleed video only (no chrome or in-app mini-player!)
     if (mode == VideoDisplayMode.Pip) {
         Box(Modifier.fillMaxSize()) {
@@ -786,7 +842,7 @@ fun VideoSessionHost(
         return
     }
 
-    // Mode 2: Premium floating draggable Mini-Player (224dp x 126dp) with spring corner snap & auto-hiding glass controls
+    // Mode 2: Refined floating draggable Mini-Player with spring corner snap, double-tap enlarge, and background audio
     if (mode == VideoDisplayMode.Mini) {
         val videoAspect by model.videoAspectRatio.collectAsState()
         FloatingVideoMiniPlayer(
@@ -800,11 +856,12 @@ fun VideoSessionHost(
             progress = if (length > 0L) (shown.toFloat() / length).coerceIn(0f, 1f) else 0f,
             bottomClearance = miniBottomClearance,
             onExpand = { model.expandVideo() },
+            onSendToBackground = { model.enterBackgroundAudioMode() },
             onTogglePlay = ::playPause,
             onSeekBack = { seekTo(shown - 10_000L) },
             onSeekForward = { seekTo(shown + 10_000L) },
             onClose = ::leave,
-            onCutoutChanged = onMiniCutoutChanged,
+            onCutoutProviderChanged = onMiniCutoutProviderChanged,
             onSourceRectChanged = { rect ->
                 if (shouldReportPipSourceRect(latestMode, activity.isInPictureInPictureMode)) {
                     model.updateVideoSourceRect(rect)
@@ -1880,6 +1937,148 @@ private fun VideoQueueSheet(
 }
 
 @Composable
+private fun BackgroundAudioBar(
+    title: String,
+    playing: Boolean,
+    busy: Boolean,
+    progress: Float,
+    bottomClearance: Dp,
+    onExpand: () -> Unit,
+    onTogglePlay: () -> Unit,
+    onClose: () -> Unit,
+) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .navigationBarsPadding(),
+    ) {
+        Column(
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth()
+                .padding(start = 14.dp, end = 14.dp, bottom = bottomClearance)
+                .shadow(18.dp, CardShape)
+                .clip(CardShape)
+                .background(CardElevated)
+                .semantics { contentDescription = "Background audio: $title. Tap to return to video" }
+                .clickable(onClick = onExpand),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 12.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(36.dp)
+                        .clip(CircleShape)
+                        .background(CardBg),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = HeadphonesIcon,
+                        contentDescription = null,
+                        tint = Brand,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(1.dp),
+                ) {
+                    Text(
+                        text = title.ifBlank { "Video" },
+                        color = Ink,
+                        fontSize = 13.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = "Background audio",
+                        color = Dim,
+                        fontSize = 11.5.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .size(44.dp)
+                        .clip(CircleShape)
+                        .semantics { contentDescription = if (playing) "Pause background audio" else "Play background audio" }
+                        .clickable(onClick = onTogglePlay),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (busy) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            color = Ink,
+                            strokeWidth = 2.dp,
+                        )
+                    } else {
+                        Icon(
+                            imageVector = if (playing) PauseIcon else PlayIcon,
+                            contentDescription = null,
+                            tint = Ink,
+                            modifier = Modifier.size(22.dp),
+                        )
+                    }
+                }
+                Box(
+                    modifier = Modifier
+                        .size(44.dp)
+                        .clip(CircleShape)
+                        .semantics { contentDescription = "Return to video" }
+                        .clickable(onClick = onExpand),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = ExpandMiniIcon,
+                        contentDescription = null,
+                        tint = Ink,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .size(44.dp)
+                        .clip(CircleShape)
+                        .semantics { contentDescription = "Stop background audio" }
+                        .clickable(onClick = onClose),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = CloseIcon,
+                        contentDescription = null,
+                        tint = Dim,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+            }
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(2.5.dp)
+                    .background(GlassHighlight),
+            ) {
+                val clampedProgress = progress.coerceIn(0f, 1f)
+                if (clampedProgress > 0f) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxHeight()
+                            .fillMaxWidth(clampedProgress)
+                            .background(Brand),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun FloatingVideoMiniPlayer(
     host: PlayerHost,
     title: String,
@@ -1891,21 +2090,21 @@ private fun FloatingVideoMiniPlayer(
     progress: Float,
     bottomClearance: Dp,
     onExpand: () -> Unit,
+    onSendToBackground: () -> Unit,
     onTogglePlay: () -> Unit,
     onSeekBack: () -> Unit,
     onSeekForward: () -> Unit,
     onClose: () -> Unit,
-    onCutoutChanged: (MiniCutoutRect?) -> Unit,
+    onCutoutProviderChanged: ((() -> MiniCutoutRect?)?) -> Unit,
     onSourceRectChanged: (Rect?) -> Unit,
 ) {
     val density = LocalDensity.current
     val haptics = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
+    val latestOnExpand by rememberUpdatedState(onExpand)
     val clampedAspect = aspectRatio.takeIf { it.isFinite() }?.coerceIn(1.35f, 2.0f) ?: (16f / 9f)
-    val miniW = 224.dp
-    val miniH = (miniW / clampedAspect).coerceIn(112.dp, 166.dp)
     val cornerRadius = 18.dp
-    val shape = RoundedCornerShape(cornerRadius)
+    val shape = PanelShape
     val cornerRadiusPx = remember(density) { with(density) { cornerRadius.toPx() } }
 
     var corner by remember { mutableStateOf(MiniCorner.BottomEnd) }
@@ -1913,7 +2112,14 @@ private fun FloatingVideoMiniPlayer(
     var dragging by remember { mutableStateOf(false) }
     var showControls by remember { mutableStateOf(true) }
     var touchTick by remember { mutableIntStateOf(0) }
+    var containerOriginInRoot by remember { mutableStateOf(Offset.Zero) }
+    var containerOriginInWindow by remember { mutableStateOf(Offset.Zero) }
     val posAnim = remember { Animatable(Offset.Zero, Offset.VectorConverter) }
+    val elevation by animateDpAsState(
+        targetValue = if (dragging) 28.dp else 18.dp,
+        animationSpec = tween(140),
+        label = "miniElevation",
+    )
 
     LaunchedEffect(showControls, playing, touchTick, dragging) {
         if (showControls && playing && !dragging) {
@@ -1926,8 +2132,17 @@ private fun FloatingVideoMiniPlayer(
         modifier = Modifier
             .fillMaxSize()
             .statusBarsPadding()
-            .navigationBarsPadding(),
+            .navigationBarsPadding()
+            .onGloballyPositioned { coords ->
+                containerOriginInRoot = coords.positionInRoot()
+                containerOriginInWindow = coords.positionInWindow()
+            },
     ) {
+        val miniW = (maxWidth * 0.62f).coerceIn(236.dp, 288.dp)
+        val miniH = (miniW / clampedAspect).coerceIn(136.dp, 180.dp)
+        val miniWpx = with(density) { miniW.toPx() }
+        val miniHpx = with(density) { miniH.toPx() }
+
         val marginX = 14.dp
         val topMargin = 68.dp
         val minX = with(density) { marginX.toPx() }
@@ -1935,59 +2150,83 @@ private fun FloatingVideoMiniPlayer(
         val minY = with(density) { topMargin.toPx() }
         val maxY = with(density) { (maxHeight - miniH - bottomClearance).coerceAtLeast(topMargin).toPx() }
 
-        fun cornerOffset(c: MiniCorner): Offset = Offset(
-            x = when (c) {
-                MiniCorner.TopStart, MiniCorner.BottomStart -> minX
-                MiniCorner.TopEnd, MiniCorner.BottomEnd -> maxX
-            },
-            y = when (c) {
-                MiniCorner.TopStart, MiniCorner.TopEnd -> minY
-                MiniCorner.BottomStart, MiniCorner.BottomEnd -> maxY
-            },
-        )
+        val (targetX, targetY) = miniCornerOffset(corner, minX, maxX, minY, maxY)
+        val targetOffset = Offset(targetX, targetY)
+        val latestTargetOffset by rememberUpdatedState(targetOffset)
 
-        val targetOffset = cornerOffset(corner)
-        LaunchedEffect(minX, maxX, minY, maxY, corner) {
+        // Provide live cutout coordinates read directly in App's draw pass so BlendMode.Clear
+        // stays locked to the exact same frame as FloatingVideoMiniPlayer and SurfaceView.
+        DisposableEffect(onCutoutProviderChanged, miniWpx, miniHpx, cornerRadiusPx) {
+            onCutoutProviderChanged {
+                val pos = if (initialized) posAnim.value else latestTargetOffset
+                MiniCutoutRect(
+                    left = containerOriginInRoot.x + pos.x.roundToInt(),
+                    top = containerOriginInRoot.y + pos.y.roundToInt(),
+                    width = miniWpx,
+                    height = miniHpx,
+                    cornerRadiusPx = cornerRadiusPx,
+                )
+            }
+            onDispose { onCutoutProviderChanged(null) }
+        }
+
+        // Only snap/re-clamp when container bounds change (never fight onDragEnd's fling spring).
+        LaunchedEffect(minX, maxX, minY, maxY) {
+            posAnim.updateBounds(
+                lowerBound = Offset(minOf(minX, maxX), minOf(minY, maxY)),
+                upperBound = Offset(maxOf(minX, maxX), maxOf(minY, maxY)),
+            )
+            val (destX, destY) = miniCornerOffset(corner, minX, maxX, minY, maxY)
+            val dest = Offset(destX, destY)
             if (!initialized) {
+                posAnim.snapTo(dest)
                 initialized = true
-                posAnim.snapTo(targetOffset)
-            } else if (!dragging) {
+            } else if (!dragging && !posAnim.isRunning) {
                 posAnim.animateTo(
-                    targetValue = targetOffset,
+                    targetValue = dest,
                     animationSpec = spring(
-                        dampingRatio = Spring.DampingRatioMediumBouncy,
+                        dampingRatio = Spring.DampingRatioNoBouncy,
                         stiffness = Spring.StiffnessMediumLow,
                     ),
                 )
             }
         }
 
-        val currentOffset = if (initialized) posAnim.value else targetOffset
+        // Report PictureInPictureParams sourceRectHint only on settle (never mid-drag or mid-fling).
+        LaunchedEffect(initialized, dragging, posAnim.isRunning, corner, minX, maxX, minY, maxY, containerOriginInWindow) {
+            if (initialized && shouldReportMiniSourceRect(VideoDisplayMode.Mini, inSystemPip = false, dragging = dragging, animating = posAnim.isRunning)) {
+                val pos = posAnim.value
+                val left = (containerOriginInWindow.x + pos.x).roundToInt()
+                val top = (containerOriginInWindow.y + pos.y).roundToInt()
+                val w = miniWpx.roundToInt()
+                val h = miniHpx.roundToInt()
+                if (w > 0 && h > 0) {
+                    onSourceRectChanged(Rect(left, top, left + w, top + h))
+                }
+            }
+        }
 
         Box(
             modifier = Modifier
-                .offset { IntOffset(currentOffset.x.roundToInt(), currentOffset.y.roundToInt()) }
-                .size(miniW, miniH)
-                .shadow(24.dp, shape)
-                .clip(shape)
-                .border(StrokeHairline, FloatEdge, shape)
-                .onGloballyPositioned { coords ->
-                    val rootPos = coords.positionInRoot()
-                    onCutoutChanged(
-                        MiniCutoutRect(
-                            left = rootPos.x,
-                            top = rootPos.y,
-                            width = coords.size.width.toFloat(),
-                            height = coords.size.height.toFloat(),
-                            cornerRadiusPx = cornerRadiusPx,
-                        ),
-                    )
+                .offset {
+                    val pos = if (initialized) posAnim.value else targetOffset
+                    IntOffset(pos.x.roundToInt(), pos.y.roundToInt())
                 }
+                .size(miniW, miniH)
+                .shadow(elevation, shape)
+                .clip(shape)
                 .pointerInput(Unit) {
-                    detectTapGestures {
-                        showControls = !showControls
-                        touchTick++
-                    }
+                    detectTapGestures(
+                        onTap = {
+                            showControls = !showControls
+                            touchTick++
+                        },
+                        onDoubleTap = {
+                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                            showControls = false
+                            latestOnExpand()
+                        },
+                    )
                 }
                 .pointerInput(minX, maxX, minY, maxY) {
                     val velocityTracker = VelocityTracker()
@@ -2000,23 +2239,22 @@ private fun FloatingVideoMiniPlayer(
                             dragging = false
                             val end = posAnim.value
                             val vel = velocityTracker.calculateVelocity()
-                            val midX = (minX + maxX) * 0.5f
-                            val midY = (minY + maxY) * 0.5f
-                            val projectedX = end.x + vel.x * 0.24f
-                            val projectedY = end.y + vel.y * 0.24f
-                            val goRight = if (abs(vel.x) > 450f) vel.x > 0f else projectedX >= midX
-                            val goBottom = if (abs(vel.y) > 450f) vel.y > 0f else projectedY >= midY
-                            val snapped = when {
-                                !goRight && !goBottom -> MiniCorner.TopStart
-                                goRight && !goBottom -> MiniCorner.TopEnd
-                                !goRight -> MiniCorner.BottomStart
-                                else -> MiniCorner.BottomEnd
-                            }
+                            val snapped = resolveMiniPlayerSnapCorner(
+                                posX = end.x,
+                                posY = end.y,
+                                velX = vel.x,
+                                velY = vel.y,
+                                minX = minX,
+                                maxX = maxX,
+                                minY = minY,
+                                maxY = maxY,
+                            )
                             if (snapped != corner) {
                                 haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             }
                             corner = snapped
-                            val dest = cornerOffset(snapped)
+                            val (destX, destY) = miniCornerOffset(snapped, minX, maxX, minY, maxY)
+                            val dest = Offset(destX, destY)
                             val initialVel = Offset(
                                 x = vel.x.coerceIn(-4500f, 4500f),
                                 y = vel.y.coerceIn(-4500f, 4500f),
@@ -2026,7 +2264,7 @@ private fun FloatingVideoMiniPlayer(
                                     targetValue = dest,
                                     initialVelocity = initialVel,
                                     animationSpec = spring(
-                                        dampingRatio = 0.78f,
+                                        dampingRatio = 0.88f,
                                         stiffness = Spring.StiffnessMediumLow,
                                     ),
                                 )
@@ -2034,12 +2272,13 @@ private fun FloatingVideoMiniPlayer(
                         },
                         onDragCancel = {
                             dragging = false
-                            val dest = cornerOffset(corner)
+                            val (destX, destY) = miniCornerOffset(corner, minX, maxX, minY, maxY)
+                            val dest = Offset(destX, destY)
                             scope.launch {
                                 posAnim.animateTo(
                                     targetValue = dest,
                                     animationSpec = spring(
-                                        dampingRatio = 0.78f,
+                                        dampingRatio = 0.88f,
                                         stiffness = Spring.StiffnessMediumLow,
                                     ),
                                 )
@@ -2047,49 +2286,60 @@ private fun FloatingVideoMiniPlayer(
                         },
                     ) { change, dragAmount ->
                         change.consume()
-                        val next = Offset(
-                            x = (posAnim.value.x + dragAmount.x).coerceIn(minX, maxX),
-                            y = (posAnim.value.y + dragAmount.y).coerceIn(minY, maxY),
+                        val (nx, ny) = clampMiniPlayerPosition(
+                            x = posAnim.value.x + dragAmount.x,
+                            y = posAnim.value.y + dragAmount.y,
+                            minX = minX,
+                            maxX = maxX,
+                            minY = minY,
+                            maxY = maxY,
                         )
+                        val next = Offset(nx, ny)
                         velocityTracker.addPosition(change.uptimeMillis, next)
-                        scope.launch { posAnim.snapTo(next) }
+                        scope.launch(start = CoroutineStart.UNDISPATCHED) { posAnim.snapTo(next) }
                     }
                 },
         ) {
-            Slot(host, Modifier.fillMaxSize(), onBoundsInWindow = onSourceRectChanged)
+            Slot(host, Modifier.fillMaxSize(), onBoundsInWindow = null)
             if (!hasFirstFrame && error == null) {
-                Box(Modifier.fillMaxSize().background(Color.Black))
+                Box(Modifier.fillMaxSize().background(Bg))
             }
 
             // Tap-to-reveal obsidian glass controls (auto-hides after 3 s while playing for unobstructed video)
             AnimatedVisibility(
                 visible = showControls || !playing || busy,
-                enter = fadeIn(tween(180)),
-                exit = fadeOut(tween(220)),
+                enter = fadeIn(tween(120)),
+                exit = fadeOut(tween(160)),
                 modifier = Modifier.fillMaxSize(),
             ) {
-                Box(
+                Column(
                     modifier = Modifier
                         .fillMaxSize()
-                        .background(MiniScrim),
+                        .background(MiniScrim)
+                        .padding(bottom = 2.5.dp),
                 ) {
-                    // Top bar: truncated title + circular 32dp glass Expand & Close buttons
+                    // Top bar: truncated title + accessible 44dp touch-target Background Audio, Expand & Close buttons
                     Row(
                         modifier = Modifier
-                            .align(Alignment.TopCenter)
                             .fillMaxWidth()
-                            .padding(horizontal = 8.dp, vertical = 7.dp),
+                            .padding(start = 10.dp, end = 2.dp, top = 2.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         Text(
                             text = title,
                             color = Ink,
-                            fontSize = 11.sp,
+                            fontSize = 12.5.sp,
                             fontWeight = FontWeight.SemiBold,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f),
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 4.dp),
+                        )
+                        MiniGlassIconButton(
+                            icon = HeadphonesIcon,
+                            description = "Background audio",
+                            onClick = onSendToBackground,
                         )
                         MiniGlassIconButton(
                             icon = ExpandMiniIcon,
@@ -2107,68 +2357,82 @@ private fun FloatingVideoMiniPlayer(
                     }
 
                     // Center controls: -10s | 44dp Pearl Play/Pause | +10s
-                    Row(
-                        modifier = Modifier.align(Alignment.Center),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth(),
+                        contentAlignment = Alignment.Center,
                     ) {
-                        MiniSeekGlassButton(
-                            description = "Back 10 seconds",
-                            mirrored = false,
-                            onClick = {
-                                touchTick++
-                                onSeekBack()
-                            },
-                        )
-                        Box(
-                            modifier = Modifier
-                                .size(44.dp)
-                                .shadow(10.dp, CircleShape)
-                                .clip(CircleShape)
-                                .background(Pearl)
-                                .clickable {
-                                    touchTick++
-                                    onTogglePlay()
-                                },
-                            contentAlignment = Alignment.Center,
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            if (busy) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(20.dp),
-                                    color = PearlInk,
-                                    strokeWidth = 2.dp,
-                                )
-                            } else {
-                                Icon(
-                                    imageVector = if (playing) PauseIcon else PlayIcon,
-                                    contentDescription = if (playing) "Pause video" else "Play video",
-                                    tint = PearlInk,
-                                    modifier = Modifier.size(24.dp),
-                                )
+                            MiniSeekGlassButton(
+                                description = "Back 10 seconds",
+                                mirrored = false,
+                                onClick = {
+                                    touchTick++
+                                    onSeekBack()
+                                },
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .size(44.dp)
+                                    .shadow(10.dp, CircleShape)
+                                    .clip(CircleShape)
+                                    .background(Pearl)
+                                    .clickable {
+                                        touchTick++
+                                        onTogglePlay()
+                                    },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                if (busy) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(20.dp),
+                                        color = PearlInk,
+                                        strokeWidth = 2.dp,
+                                    )
+                                } else {
+                                    Icon(
+                                        imageVector = if (playing) PauseIcon else PlayIcon,
+                                        contentDescription = if (playing) "Pause video" else "Play video",
+                                        tint = PearlInk,
+                                        modifier = Modifier.size(24.dp),
+                                    )
+                                }
                             }
+                            MiniSeekGlassButton(
+                                description = "Forward 10 seconds",
+                                mirrored = true,
+                                onClick = {
+                                    touchTick++
+                                    onSeekForward()
+                                },
+                            )
                         }
-                        MiniSeekGlassButton(
-                            description = "Forward 10 seconds",
-                            mirrored = true,
-                            onClick = {
-                                touchTick++
-                                onSeekForward()
-                            },
-                        )
                     }
                 }
             }
 
-            // Crisp 2.5dp hairline progress bar along bottom edge (always visible)
-            LinearProgressIndicator(
-                progress = { progress },
+            // Always-visible subtle 2.5dp playback progress hairline along bottom edge (zero layout shift)
+            Box(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .fillMaxWidth()
-                    .height(2.5.dp),
-                color = Pearl,
-                trackColor = GlassHighlight,
-            )
+                    .height(2.5.dp)
+                    .background(GlassHighlight),
+            ) {
+                val clampedProgress = progress.coerceIn(0f, 1f)
+                if (clampedProgress > 0f) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxHeight()
+                            .fillMaxWidth(clampedProgress)
+                            .background(Brand),
+                    )
+                }
+            }
         }
     }
 }
@@ -2181,14 +2445,22 @@ private fun MiniGlassIconButton(
 ) {
     Box(
         modifier = Modifier
-            .size(32.dp)
+            .size(44.dp)
             .clip(CircleShape)
-            .background(MiniButtonBg)
-            .border(StrokeHairline, OverVideoEdge, CircleShape)
+            .semantics { contentDescription = description }
             .clickable(onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
-        Icon(icon, description, tint = Ink, modifier = Modifier.size(16.dp))
+        Box(
+            modifier = Modifier
+                .size(32.dp)
+                .clip(CircleShape)
+                .background(MiniButtonBg)
+                .border(StrokeHairline, OverVideoEdge, CircleShape),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(icon, contentDescription = null, tint = Ink, modifier = Modifier.size(16.dp))
+        }
     }
 }
 
@@ -2200,28 +2472,36 @@ private fun MiniSeekGlassButton(
 ) {
     Box(
         modifier = Modifier
-            .size(34.dp)
+            .size(44.dp)
             .clip(CircleShape)
-            .background(MiniButtonBg)
-            .border(StrokeHairline, OverVideoEdge, CircleShape)
+            .semantics { contentDescription = description }
             .clickable(onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
-        Icon(
-            imageVector = ReplayIcon,
-            contentDescription = description,
-            tint = Ink,
+        Box(
             modifier = Modifier
-                .size(22.dp)
-                .graphicsLayer { if (mirrored) scaleX = -1f },
-        )
-        Text(
-            text = "10",
-            color = Ink,
-            fontSize = 8.sp,
-            fontWeight = FontWeight.Bold,
-            modifier = Modifier.padding(top = 3.dp),
-        )
+                .size(34.dp)
+                .clip(CircleShape)
+                .background(MiniButtonBg)
+                .border(StrokeHairline, OverVideoEdge, CircleShape),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = ReplayIcon,
+                contentDescription = null,
+                tint = Ink,
+                modifier = Modifier
+                    .size(22.dp)
+                    .graphicsLayer { if (mirrored) scaleX = -1f },
+            )
+            Text(
+                text = "10",
+                color = Ink,
+                fontSize = 8.sp,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier.padding(top = 3.dp),
+            )
+        }
     }
 }
 

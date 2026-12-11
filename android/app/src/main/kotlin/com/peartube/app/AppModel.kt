@@ -351,6 +351,8 @@ interface VideoControlBridge {
     fun seekBy(deltaMs: Long)
     fun seekTo(positionMs: Long)
     fun stop()
+    fun enterBackgroundAudio() {}
+    fun exitBackgroundAudio() {}
 }
 
 data class ActiveVideo(
@@ -2245,8 +2247,9 @@ class AppModel(private val app: Application) {
             startPositionMs = startPositionMs,
             playbackId = nextVideoPlaybackId.getAndIncrement(),
         )
-        if (!preserveMode || videoMode.value == VideoDisplayMode.Closed) {
-            videoMode.value = VideoDisplayMode.Fullscreen
+        videoMode.value = resolveVideoModeOnOpen(videoMode.value, preserveMode)
+        if (videoMode.value == VideoDisplayMode.BackgroundAudio) {
+            videoSourceRect.value = null
         }
         isVideoPlaying.value = true
         videoBuffering.value = true
@@ -2267,9 +2270,27 @@ class AppModel(private val app: Application) {
     }
 
     fun expandVideo() {
-        if (activeVideo.value != null) {
-            videoMode.value = VideoDisplayMode.Fullscreen
-        }
+        applyExpandVideoTransition(
+            hasActiveVideo = activeVideo.value != null,
+            videoModeFlow = videoMode,
+            onExitBackgroundAudio = {
+                videoControlBridge?.exitBackgroundAudio()
+                applyBackgroundPolicy()
+            },
+        )
+    }
+
+    /** Sends active video playback to audio-only background without pausing or re-entering PiP. */
+    fun enterBackgroundAudioMode(): Boolean {
+        val entered = applyEnterBackgroundAudioTransition(
+            hasActiveVideo = activeVideo.value != null,
+            videoModeFlow = videoMode,
+            onEnterBackgroundAudio = { videoControlBridge?.enterBackgroundAudio() },
+        )
+        if (!entered) return false
+        videoSourceRect.value = null
+        applyBackgroundPolicy()
+        return true
     }
 
     fun closeVideo() {
@@ -2295,8 +2316,11 @@ class AppModel(private val app: Application) {
         if (hadVideo) refreshes.trySend(Unit)
     }
 
-    fun hasActivePlayingVideo(): Boolean =
-        activeVideo.value != null && videoMode.value != VideoDisplayMode.Closed && isVideoPlaying.value
+    fun hasActivePlayingVideo(): Boolean = shouldAllowAutoPip(
+        hasActiveVideo = activeVideo.value != null,
+        mode = videoMode.value,
+        isPlaying = isVideoPlaying.value,
+    )
 
     fun registerVideoControls(bridge: VideoControlBridge?) {
         videoControlBridge = bridge
@@ -2347,7 +2371,7 @@ class AppModel(private val app: Application) {
             MediaAction.Pause -> bridge.pause()
             MediaAction.TogglePlayPause -> bridge.togglePlayPause()
             MediaAction.Next -> if (_videoQueue.value.hasNext) {
-                playNextInVideoQueue()
+                playNextInVideoQueue(preserveMode = shouldPreserveVideoModeOnQueueAdvance(videoMode.value))
             } else {
                 bridge.seekBy(10_000L)
             }
@@ -2400,6 +2424,7 @@ class AppModel(private val app: Application) {
             val e = vid.entry
             val ext = activeExternalPlayback.value
             val sub = buildList {
+                if (videoMode.value == VideoDisplayMode.BackgroundAudio) add("Background audio")
                 ext?.discoverCreatorName?.takeIf { it.isNotBlank() }?.let { add(it) }
                 if (e.isEpisode) add(e.episodeLabel)
                 e.year?.takeIf { it.isNotBlank() }?.let { add(it) }
@@ -2449,21 +2474,27 @@ class AppModel(private val app: Application) {
     }
 
     fun onSystemPipChanged(inPip: Boolean, isDismissed: Boolean = false) {
-        if (inPip) {
-            if (activeVideo.value != null) {
-                val cur = videoMode.value
-                if (cur == VideoDisplayMode.Fullscreen || cur == VideoDisplayMode.Mini) {
-                    prePipMode = cur
-                }
-                videoMode.value = VideoDisplayMode.Pip
+        val cur = videoMode.value
+        if (inPip && activeVideo.value != null && (cur == VideoDisplayMode.Fullscreen || cur == VideoDisplayMode.Mini)) {
+            prePipMode = cur
+        }
+        when (
+            val next = resolveVideoModeOnPipChange(
+                currentMode = cur,
+                hasActiveVideo = activeVideo.value != null,
+                inPip = inPip,
+                isDismissed = isDismissed,
+            )
+        ) {
+            PipModeTransition.Close -> closeVideo()
+            is PipModeTransition.SetMode -> {
+                videoMode.value = next.mode
                 applyBackgroundPolicy()
             }
-        } else {
-            if (isDismissed) {
-                closeVideo()
-            } else if (activeVideo.value != null && videoMode.value == VideoDisplayMode.Pip) {
-                videoMode.value = VideoDisplayMode.Fullscreen
-                applyBackgroundPolicy()
+            is PipModeTransition.Stay -> {
+                if (next.mode == VideoDisplayMode.BackgroundAudio) {
+                    applyBackgroundPolicy()
+                }
             }
         }
     }
@@ -2709,6 +2740,7 @@ class AppModel(private val app: Application) {
         localOnly: Boolean = false,
         startPositionMs: Long? = null,
         preserveQueue: Boolean = false,
+        preserveMode: Boolean = false,
     ) {
         if (entry.locked) {
             error.value = "Subscriber pass needed: paste this channel's peartube://access/… pass in Search or Add to library."
@@ -2725,7 +2757,12 @@ class AppModel(private val app: Application) {
             if (receiver != null && entry.streamUrl.isNotBlank()) {
                 castEntryToReceiver(receiver, entry, startPositionMs ?: 0L)
             } else {
-                openVideo(entry, startPositionMs, externalPlayback = activeExternalPlayback.value)
+                openVideo(
+                    entry = entry,
+                    startPositionMs = startPositionMs,
+                    externalPlayback = activeExternalPlayback.value,
+                    preserveMode = preserveMode,
+                )
             }
             return
         }
@@ -2736,7 +2773,7 @@ class AppModel(private val app: Application) {
             if (receiver != null) {
                 castToReceiver(receiver, current.key, "auto", start)
             } else {
-                openVideo(current, startPositionMs)
+                openVideo(current, startPositionMs, preserveMode = preserveMode)
             }
         }
     }
@@ -2999,6 +3036,7 @@ class AppModel(private val app: Application) {
     private fun playVideoQueueItemAt(
         index: Int,
         startPositionMs: Long? = null,
+        preserveMode: Boolean = false,
     ) {
         val state = _videoQueue.value
         val item = state.items.getOrNull(index) ?: return
@@ -3023,6 +3061,7 @@ class AppModel(private val app: Application) {
                                 watch = watch,
                                 startMs = startPositionMs ?: 0L,
                                 fromQueue = true,
+                                preserveMode = preserveMode,
                             )
                         },
                         onFailure = { err ->
@@ -3042,6 +3081,7 @@ class AppModel(private val app: Application) {
                 fallbackImdb = item.imdbId.takeIf { it.isNotBlank() },
                 startPositionMs = startPositionMs,
                 preserveQueue = true,
+                preserveMode = preserveMode,
             )
             return
         }
@@ -3058,6 +3098,7 @@ class AppModel(private val app: Application) {
             season = item.season,
             episode = item.episode,
             preserveQueue = true,
+            preserveMode = preserveMode,
         )
     }
 
@@ -3201,11 +3242,11 @@ class AppModel(private val app: Application) {
         }
     }
 
-    fun playNextInVideoQueue(): Boolean {
+    fun playNextInVideoQueue(preserveMode: Boolean = false): Boolean {
         val nextState = VideoQueueLogic.advance(_videoQueue.value) ?: return false
         _videoQueue.value = nextState
         val startPos = if (nextState.shuffleMode) 0L else null
-        playVideoQueueItemAt(nextState.currentIndex, startPositionMs = startPos)
+        playVideoQueueItemAt(nextState.currentIndex, startPositionMs = startPos, preserveMode = preserveMode)
         return true
     }
 
@@ -3243,7 +3284,7 @@ class AppModel(private val app: Application) {
 
     fun onVideoPlaybackEnded(): Boolean {
         if (_videoQueue.value.hasNext) {
-            return playNextInVideoQueue()
+            return playNextInVideoQueue(preserveMode = shouldPreserveVideoModeOnQueueAdvance(videoMode.value))
         }
         closeVideo()
         return false
@@ -9094,6 +9135,7 @@ class AppModel(private val app: Application) {
         qualityId: String? = null,
         startMs: Long = 0L,
         fromQueue: Boolean = false,
+        preserveMode: Boolean = false,
     ) {
         val (selectedEntry, session) = resolveExternalVideoSelection(watch, qualityId) ?: return
         recordWatchedDiscoverUrl(watchedDiscoverUrls, watch.webpageUrl)
@@ -9122,6 +9164,7 @@ class AppModel(private val app: Application) {
             entry = selectedEntry,
             startPositionMs = startMs.takeIf { it > 0L },
             externalPlayback = session,
+            preserveMode = preserveMode,
         )
         if (watch.wantsStoryboardFollowUp) fetchStoryboardLater(watch.webpageUrl)
     }
@@ -10654,10 +10697,16 @@ class AppModel(private val app: Application) {
         fallbackImdb: String? = null,
         startPositionMs: Long? = null,
         preserveQueue: Boolean = false,
+        preserveMode: Boolean = false,
     ) {
         val heldLocally = entry.local || (entry.size > 0L && entry.cachedBytes >= entry.size)
         if (heldLocally && !entry.locked) {
-            playEntry(entry = entry, startPositionMs = startPositionMs, preserveQueue = preserveQueue)
+            playEntry(
+                entry = entry,
+                startPositionMs = startPositionMs,
+                preserveQueue = preserveQueue,
+                preserveMode = preserveMode,
+            )
             return
         }
         val imdb = tile?.imdb?.takeIf { it.isNotBlank() }
@@ -10666,7 +10715,12 @@ class AppModel(private val app: Application) {
         val isSeries = tile?.kind == LibraryKind.Series || entry.isEpisode
         val isMovieOrSeries = tile?.kind == LibraryKind.Movie || isSeries || !imdb.isNullOrBlank()
         if (!isMovieOrSeries) {
-            playEntry(entry = entry, startPositionMs = startPositionMs, preserveQueue = preserveQueue)
+            playEntry(
+                entry = entry,
+                startPositionMs = startPositionMs,
+                preserveQueue = preserveQueue,
+                preserveMode = preserveMode,
+            )
             return
         }
         val cleanTitle = tile?.title?.takeIf { it.isNotBlank() }
@@ -10688,6 +10742,7 @@ class AppModel(private val app: Application) {
             season = entry.season,
             episode = entry.episode,
             preserveQueue = preserveQueue,
+            preserveMode = preserveMode,
         )
     }
 
@@ -10928,6 +10983,7 @@ class AppModel(private val app: Application) {
         query: String = "",
         preferExternal: Boolean = false,
         preserveQueue: Boolean = false,
+        preserveMode: Boolean = false,
     ) {
         if (!preserveQueue) {
             clearVideoQueueInternal()
@@ -10958,6 +11014,7 @@ class AppModel(private val app: Application) {
                         season = season,
                         episode = episode,
                         preserveQueue = preserveQueue,
+                        preserveMode = preserveMode,
                     )
                 }.onFailure { err ->
                     val msg = err.message ?: "Could not find a playable stream."
@@ -11566,7 +11623,7 @@ class AppModel(private val app: Application) {
             val ptEntry = result.entry
             if (ptEntry != null && isPlayableEntryTarget(ptEntry.key, ptEntry.streamUrl, ptEntry.locked, ptEntry.sourceKind)) {
                 activeExternalPlayback.value = null
-                playEntry(ptEntry, preserveQueue = preserveQueue)
+                playEntry(ptEntry, preserveQueue = preserveQueue, preserveMode = preserveMode)
                 return
             }
         }

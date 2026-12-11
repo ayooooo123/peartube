@@ -3,7 +3,9 @@
 // no Recovery Vault is configured, and encrypted catalog-cache.enc (VMK AEAD) when Vault is active.
 import { existsSync, unlinkSync } from 'node:fs'
 import { join } from 'node:path'
+import { decodeOp } from '../protocol.js'
 import { indexChannelRecords } from './sources-view.js'
+import { isStreamableAnnounce } from './catalog.js'
 import { clearStateFileBlock, readJsonState, writeJsonState } from '../state-file.js'
 import { logger } from '#logger'
 
@@ -78,7 +80,10 @@ export function createCatalogCache(ctx, { storage, extraSources, registerCachedK
     const entriesList = []
     for (const pair of cached.entries) {
       if (Array.isArray(pair) && typeof pair[0] === 'string' && pair[1]?.type === 'announce') {
-        entriesList.push({ sub: pair[0], entry: pair[1] })
+        const op = decodeOp(JSON.stringify(pair[1]))
+        if (isStreamableAnnounce(op)) {
+          entriesList.push({ sub: pair[0], entry: op })
+        }
       }
     }
     indexChannelRecords(src, entriesList, Array.isArray(cached.discovered) ? cached.discovered : [])
@@ -107,9 +112,10 @@ export function createCatalogCache(ctx, { storage, extraSources, registerCachedK
     const entriesList = []
     for (const pair of primarySnap.entries) {
       if (Array.isArray(pair) && typeof pair[0] === 'string' && pair[1]?.type === 'announce') {
-        entriesList.push({ sub: pair[0], entry: pair[1] })
-        if (pair[1].blobs) {
-          ctx.replication.registerKey(pair[1].blobs, `channel:${ctx.channel.primaryKey}`)
+        const op = decodeOp(JSON.stringify(pair[1]))
+        if (isStreamableAnnounce(op)) {
+          entriesList.push({ sub: pair[0], entry: op })
+          ctx.replication.registerKey(op.blobs, `channel:${ctx.channel.primaryKey}`)
         }
       }
     }

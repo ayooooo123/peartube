@@ -194,6 +194,31 @@ fun isSc(e: Entry): Boolean = e.id.startsWith("sc:")
 /** Saved on device (Tier 1): owned, or downloaded whole by the user. A fully cached stream is volunteer cache, not saved. */
 fun isSaved(e: Entry): Boolean = e.local
 
+/**
+ * True when [e] carries a structurally streamable target (local/remote P2P blob or valid external
+ * stream). Does not require `local` or `cachedBytes >= size` so genuine remote uncached P2P swarm
+ * entries remain visible and streamable.
+ */
+fun isStreamableLibraryEntry(e: Entry): Boolean {
+    if (e.key.isBlank()) return false
+    val isP2pSource = e.sourceKind.equals("channel", ignoreCase = true) ||
+        e.sourceKind.equals("watch", ignoreCase = true)
+    if (isP2pSource && e.size <= 0L) return false
+    if (e.streamUrl.isNotBlank()) return true
+    if (e.sourceKind.equals("external", ignoreCase = true) ||
+        e.sourceKind.equals("discover", ignoreCase = true)
+    ) {
+        return false
+    }
+    if (e.key.startsWith("ext:") || e.key.startsWith("disc:") || e.key.startsWith("seed-")) {
+        return false
+    }
+    return e.size > 0L
+}
+
+/** True when [e] is playable as a music track (streamable and not encrypted/locked). */
+fun isPlayableMusicEntry(e: Entry): Boolean = !e.locked && isStreamableLibraryEntry(e)
+
 /** The user asked to keep this on device and it is still downloading. */
 fun isDownloading(e: Entry): Boolean = e.pinned && !e.local
 
@@ -277,6 +302,10 @@ fun tileFactsLine(t: LibraryTile): String {
 }
 
 fun tileStateLabel(t: LibraryTile): Pair<String, Boolean> {
+    if (t.items.isNotEmpty() && t.items.all { it.entry.locked }) return "Subscriber pass needed" to false
+    if (t.items.isEmpty() || t.items.none { !it.entry.locked && isStreamableLibraryEntry(it.entry) }) {
+        return "Unavailable" to false
+    }
     if (t.items.isNotEmpty() && t.saved == t.items.size) return "Saved on device" to true
     if (t.saved > 0 || t.partial) {
         val text = when (t.kind) {
@@ -392,6 +421,7 @@ private data class MutableTrackRow(
 fun buildTiles(entries: List<Entry>): List<LibraryTile> {
     val rawTiles = LinkedHashMap<String, RawTile>()
     for (e in entries) {
+        if (!isStreamableLibraryEntry(e)) continue
         val m = IMDB_RE.matchEntire(e.id)
         val music = m == null && (
             e.season != null ||
@@ -408,6 +438,7 @@ fun buildTiles(entries: List<Entry>): List<LibraryTile> {
             m.groupValues[2].isNotEmpty() -> LibraryKind.Series
             else -> LibraryKind.Movie
         }
+        if (kind == LibraryKind.Album && !isPlayableMusicEntry(e)) continue
         val imdbId = m?.groupValues?.get(1)
         val key = when (kind) {
             LibraryKind.Clip -> "v:${e.id}/${e.sha256}"

@@ -52,16 +52,26 @@ internal object LocalStreamProxy {
     @Volatile
     private var serverSocket: ServerSocket? = null
 
-    fun resolvePlayerUrl(url: String, userAgent: String = ""): String {
+    fun resolvePlayerUrl(
+        url: String,
+        userAgent: String = "",
+        contentLength: Long = -1L,
+        contentType: String = "audio/mp4",
+    ): String {
         val trimmed = url.trim()
         return if (trimmed.startsWith("https://", ignoreCase = true)) {
-            register(trimmed, userAgent)
+            register(trimmed, userAgent, contentLength, contentType)
         } else {
             trimmed
         }
     }
 
-    fun register(httpsUrl: String, userAgent: String = ""): String {
+    fun register(
+        httpsUrl: String,
+        userAgent: String = "",
+        contentLength: Long = -1L,
+        contentType: String = "audio/mp4",
+    ): String {
         ensureStarted()
         val port = serverPort
         if (port <= 0) return httpsUrl
@@ -70,6 +80,8 @@ internal object LocalStreamProxy {
         targets[token] = Target(
             url = httpsUrl,
             userAgent = userAgent,
+            contentLength = if (contentLength > 0L) contentLength else -1L,
+            contentType = contentType.trim().ifBlank { "audio/mp4" },
             touchedAt = touchSeq.incrementAndGet(),
         )
         return "http://127.0.0.1:$port/s/$token"
@@ -178,16 +190,7 @@ internal object LocalStreamProxy {
                 }
                 val total = target.contentLength
                 if (probeStatus !in 200..299 || total <= 0L) {
-                    val status = if (probeStatus in 400..599) probeStatus else 502
-                    val text = when (status) {
-                        403 -> "Forbidden"
-                        404 -> "Not Found"
-                        410 -> "Gone"
-                        429 -> "Too Many Requests"
-                        503 -> "Service Unavailable"
-                        else -> "Bad Gateway"
-                    }
-                    writeSimpleStatus(output, status, text)
+                    writeUpstreamFailure(output, probeStatus)
                     return
                 }
                 val contentType = target.contentType
@@ -327,7 +330,7 @@ internal object LocalStreamProxy {
             conn = openUpstream(target, "bytes=$start-$reqEnd")
             val code = conn.responseCode
             if (code != 206 && code != 200) {
-                writeSimpleStatus(output, 502, "Bad Gateway")
+                writeUpstreamFailure(output, code)
                 return
             }
             if (code == 200 && start > 0L) {
@@ -359,11 +362,16 @@ internal object LocalStreamProxy {
             output.write(sb.toString().toByteArray(Charsets.US_ASCII))
             output.flush()
             val buf = ByteArray(32 * 1024)
+            var flushedFirst = false
             conn.inputStream.use { inp ->
                 while (true) {
                     val n = inp.read(buf)
                     if (n < 0) break
                     output.write(buf, 0, n)
+                    if (!flushedFirst) {
+                        output.flush()
+                        flushedFirst = true
+                    }
                 }
             }
             output.flush()
@@ -481,7 +489,7 @@ internal object LocalStreamProxy {
                 return
             }
             if (code != 206) {
-                writeSimpleStatus(output, 502, "Bad Gateway")
+                writeUpstreamFailure(output, code)
                 return
             }
             val expected = spanEnd - start + 1L
@@ -496,6 +504,7 @@ internal object LocalStreamProxy {
             output.flush()
             val buf = ByteArray(32 * 1024)
             var remaining = expected
+            var flushedFirst = false
             conn.inputStream.use { inp ->
                 while (remaining > 0L) {
                     val toRead = minOf(buf.size.toLong(), remaining).toInt()
@@ -503,6 +512,10 @@ internal object LocalStreamProxy {
                     if (n < 0) break
                     output.write(buf, 0, n)
                     remaining -= n.toLong()
+                    if (!flushedFirst) {
+                        output.flush()
+                        flushedFirst = true
+                    }
                 }
             }
             output.flush()
@@ -542,11 +555,16 @@ internal object LocalStreamProxy {
             output.write(sb.toString().toByteArray(Charsets.US_ASCII))
             output.flush()
             val buf = ByteArray(32 * 1024)
+            var flushedFirst = false
             conn.inputStream.use { inp ->
                 while (true) {
                     val n = inp.read(buf)
                     if (n < 0) break
                     output.write(buf, 0, n)
+                    if (!flushedFirst) {
+                        output.flush()
+                        flushedFirst = true
+                    }
                 }
             }
             output.flush()
@@ -634,6 +652,21 @@ internal object LocalStreamProxy {
             }
             start to end
         }
+    }
+
+    private fun writeUpstreamFailure(output: OutputStream, upstreamCode: Int) {
+        val status = if (upstreamCode in 400..599) upstreamCode else 502
+        val text = when (status) {
+            403 -> "Forbidden"
+            404 -> "Not Found"
+            410 -> "Gone"
+            416 -> "Range Not Satisfiable"
+            429 -> "Too Many Requests"
+            502 -> "Bad Gateway"
+            503 -> "Service Unavailable"
+            else -> "Upstream Error"
+        }
+        writeSimpleStatus(output, status, text)
     }
 
     private fun writeSimpleStatus(output: OutputStream, code: Int, text: String) {

@@ -1487,7 +1487,6 @@ class AppModel(private val app: Application) {
     private var externalVideoRequestUrl: String = ""
     private var creatorChannelRequestKey: String = ""
     private var searchExternalVideosQuery: String = ""
-    private var externalStreamResolveJob: Job? = null
     private var radioStartJob: Job? = null
     private var radioBackgroundJob: Job? = null
     val tasteFeedbackStore = TasteFeedbackStore(dataDir)
@@ -1711,7 +1710,6 @@ class AppModel(private val app: Application) {
         shuffleOn: Boolean? = null,
     ) {
         if (songs.isEmpty()) return
-        externalStreamResolveJob?.cancel()
         val currentCatalog = catalog.value
         val items = songs.map { it.toPlayableTrackItem(currentCatalog) }
         music.playTrackList(items, startIndex, sourceLabel, shuffleOn = shuffleOn)
@@ -2036,11 +2034,29 @@ class AppModel(private val app: Application) {
                 loadFeaturedCreatorsIfNeeded()
             }
             Room.Listen -> {
-                if (!settings.value.privateRouting && musicDiscoverData.value == null && !musicDiscoverLoading.value) {
-                    loadMusicDiscover(musicDiscoverMood.value, musicDiscoverQuery.value)
+                if (!settings.value.privateRouting) {
+                    warmYouTubeVisitorDataInBackground()
+                    if (musicDiscoverData.value == null && !musicDiscoverLoading.value) {
+                        loadMusicDiscover(musicDiscoverMood.value, musicDiscoverQuery.value)
+                    }
+                }
+            }
+            Room.Search -> {
+                if (!settings.value.privateRouting) {
+                    warmYouTubeVisitorDataInBackground()
                 }
             }
             else -> {}
+        }
+    }
+
+    private fun warmYouTubeVisitorDataInBackground() {
+        scope.launch(Dispatchers.IO) {
+            runCatching { ExternalDiscoveryApi.warmYouTubeVisitorData() }
+                .onFailure { err ->
+                    if (err is CancellationException) throw err
+                    android.util.Log.w("PearTube", "warmYouTubeVisitorData failed: ${err.message}")
+                }
         }
     }
 
@@ -3384,7 +3400,6 @@ class AppModel(private val app: Application) {
                     runBackgroundJob = runBackgroundJob,
                 )
                 if (batch.isNotEmpty() && runBackgroundJob.isActive) {
-                    externalStreamResolveJob?.cancel()
                     recordGlobalRadioPlayed(batch.first())
                     music.playTrackList(
                         items = batch,
@@ -3811,7 +3826,6 @@ class AppModel(private val app: Application) {
     fun startSongRadio(seedTrack: TrackItem) {
         radioStartJob?.cancel()
         radioBackgroundJob?.cancel()
-        externalStreamResolveJob?.cancel()
         val label = "${seedTrack.title.ifBlank { "Song" }} · Radio"
         music.playTrackList(listOf(seedTrack), 0, label, shuffleOn = false)
         music.ensureAutoplayEnabled(refillNow = true)
@@ -3891,7 +3905,6 @@ class AppModel(private val app: Application) {
                     stationItems = localArtistTracks
                 }
                 if (stationItems.isNotEmpty()) {
-                    externalStreamResolveJob?.cancel()
                     music.playTrackList(stationItems, 0, label, shuffleOn = false)
                     music.ensureAutoplayEnabled(refillNow = false)
                     notice.value = "Playing $label"
@@ -3980,7 +3993,6 @@ class AppModel(private val app: Application) {
         shuffleOn: Boolean? = null,
     ) {
         if (songs.isEmpty()) return
-        externalStreamResolveJob?.cancel()
         val libraryTracks = catalog.value.allTracks
         val byArtistTitle = HashMap<String, TrackRow>(libraryTracks.size)
         for (row in libraryTracks) {
@@ -4270,7 +4282,6 @@ class AppModel(private val app: Application) {
             music.togglePlayPause()
             return
         }
-        externalStreamResolveJob?.cancel()
         val cleanTitle = title.trim().ifBlank { "Audio stream" }
         val cleanArtist = artist.trim()
         val cleanAlbum = album.trim()
@@ -4293,7 +4304,7 @@ class AppModel(private val app: Application) {
                 artist = cleanArtist.takeIf { it.isNotBlank() },
             ),
         )
-        val placeholder = TrackItem(
+        val track = TrackItem(
             entry = placeholderEntry,
             title = cleanTitle,
             artist = cleanArtist,
@@ -4303,37 +4314,13 @@ class AppModel(private val app: Application) {
             seed = seed,
             artUrl = artUrl,
             externalStreamSource = cleanSource,
+            externalSaveUrl = videoId?.trim()?.takeIf { it.isNotEmpty() }?.let { "https://www.youtube.com/watch?v=$it" },
             externalSaveKind = "youtube",
             externalVideoId = videoId?.trim().orEmpty(),
         )
-        music.showExternalResolving(placeholder)
-        externalStreamResolveJob = scope.launch {
-            val resolved = if (!videoId.isNullOrBlank()) {
-                ExternalDiscoveryApi.resolveYouTubeAudioStream(videoId.trim())
-            } else {
-                ExternalDiscoveryApi.resolveFullSongStream(cleanArtist, cleanTitle)
-            }
-            ensureActive()
-            val activeState = music.state.value
-            if (activeState.currentTrack?.key != extKey || !activeState.playing) return@launch
-            if (resolved != null) {
-                val finalEntry = placeholderEntry.copy(streamUrl = resolved.streamUrl)
-                val finalTrack = placeholder.copy(
-                    entry = finalEntry,
-                    streamUserAgent = resolved.userAgent,
-                    externalStreamSource = cleanSource,
-                    externalSaveUrl = resolved.watchUrl,
-                    externalSaveKind = "youtube",
-                    externalVideoId = resolved.videoId,
-                )
-                music.playTrackList(listOf(finalTrack), 0, cleanSource, shuffleOn = false)
-                if (cleanAlbum.isBlank()) {
-                    enrichStreamingTrackAlbum(finalTrack)
-                }
-            } else {
-                music.stopMusic()
-                notice.value = "Could not load full stream for $cleanTitle"
-            }
+        music.playTrackList(listOf(track), 0, cleanSource, shuffleOn = false)
+        if (cleanAlbum.isBlank()) {
+            enrichStreamingTrackAlbum(track)
         }
     }
 

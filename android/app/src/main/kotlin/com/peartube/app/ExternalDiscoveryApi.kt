@@ -201,6 +201,7 @@ data class ResolvedAudioStream(
     val source: String = AudioStreamSource.YOUTUBE.id,
     val isHls: Boolean = false,
     val contentType: String = "audio/mp4",
+    val contentLength: Long = -1L,
 )
 
 data class AudioStreamResolveOutcome(
@@ -2806,6 +2807,7 @@ object ExternalDiscoveryApi {
                     ""
                 }
             }
+            val explicitContentType = json.optString("contentType").trim()
             val resolved = ResolvedAudioStream(
                 videoId = resolvedVid,
                 streamUrl = streamUrl,
@@ -2814,7 +2816,12 @@ object ExternalDiscoveryApi {
                 watchUrl = resolvedWatchUrl,
                 source = sourceId,
                 isHls = isHls,
-                contentType = json.optString("contentType").trim().ifEmpty { "audio/mp4" },
+                contentType = explicitContentType.ifEmpty { "audio/mp4" },
+                contentLength = if (explicitContentType.isNotEmpty()) {
+                    json.optLong("contentLength", -1L).takeIf { it > 0L } ?: -1L
+                } else {
+                    -1L
+                },
             )
             return AudioStreamResolveOutcome(stream = resolved)
         }
@@ -2906,6 +2913,7 @@ object ExternalDiscoveryApi {
                 title = cleanTitle,
                 durationSec = expectedDurationSec,
                 excludeSources = excludeSources.map { it.id }.toSet(),
+                preferWebm = true,
             ).getOrNull()
             if (engineJson != null) {
                 val engineOutcome = parseDiscoverAudioOutcome(engineJson, fallbackVideoId = cleanVid)
@@ -4313,7 +4321,7 @@ object ExternalDiscoveryApi {
         // Step 1: Query local P2P metadata first whenever loopback API is configured
         // (skipped by callers that strictly require YouTube videoId / YTM browseId).
         if (!skipLocalMeta && localApiBaseUrl != null) {
-            val metaTimeoutMs = if (failClosedMeta) 8_000 else 1_500
+            val metaTimeoutMs = if (failClosedMeta) 8_000 else 800
             val (albumHits, artistHits) = coroutineScope {
                 val a = async { localMetaClient.searchMeta(kind = "album", query = clean, limit = 12, readTimeoutMs = metaTimeoutMs) }
                 val ar = async { localMetaClient.searchMeta(kind = "artist", query = clean, limit = 8, readTimeoutMs = metaTimeoutMs) }
@@ -5544,7 +5552,15 @@ object ExternalDiscoveryApi {
             val streamingData = root.optJSONObject("streamingData")
                 ?: return AudioStreamResolveOutcome()
             val formats = streamingData.optJSONArray("adaptiveFormats")
-            data class AudioCand(val url: String, val isMp4: Boolean, val bitrate: Long, val durationMs: Long)
+            data class AudioCand(
+                val url: String,
+                val isWebm: Boolean,
+                val isMp4: Boolean,
+                val contentType: String,
+                val bitrate: Long,
+                val durationMs: Long,
+                val contentLength: Long,
+            )
             val allAudio = ArrayList<AudioCand>()
             if (formats != null) {
                 for (i in 0 until formats.length()) {
@@ -5552,15 +5568,23 @@ object ExternalDiscoveryApi {
                     val mime = f.optString("mimeType").trim()
                     val url = f.optString("url").trim()
                     if (url.isEmpty() || !mime.startsWith("audio/", ignoreCase = true)) continue
+                    val baseMime = mime.substringBefore(';').trim().lowercase(Locale.ROOT)
                     val bitrate = f.optLong("bitrate", 0L).coerceAtLeast(0L)
                     val approxDur = f.optString("approxDurationMs").toLongOrNull()
                         ?: f.optLong("approxDurationMs", 0L)
+                    val contentLen = (
+                        f.optString("contentLength").toLongOrNull()
+                            ?: f.optLong("contentLength", -1L)
+                        ).takeIf { it > 0L } ?: -1L
                     allAudio.add(
                         AudioCand(
                             url = url,
-                            isMp4 = mime.startsWith("audio/mp4", ignoreCase = true),
+                            isWebm = baseMime == "audio/webm",
+                            isMp4 = baseMime == "audio/mp4",
+                            contentType = baseMime.ifBlank { "audio/mp4" },
                             bitrate = bitrate,
                             durationMs = approxDur.coerceAtLeast(0L),
+                            contentLength = contentLen,
                         ),
                     )
                 }
@@ -5573,24 +5597,40 @@ object ExternalDiscoveryApi {
                         val url = f.optString("url").trim()
                         if (url.isEmpty()) continue
                         val mime = f.optString("mimeType").trim()
+                        val baseMime = mime.substringBefore(';').trim().lowercase(Locale.ROOT)
                         val bitrate = f.optLong("bitrate", 0L).coerceAtLeast(0L)
                         val approxDur = f.optString("approxDurationMs").toLongOrNull()
                             ?: f.optLong("approxDurationMs", 0L)
+                        val contentLen = (
+                            f.optString("contentLength").toLongOrNull()
+                                ?: f.optLong("contentLength", -1L)
+                            ).takeIf { it > 0L } ?: -1L
                         allAudio.add(
                             AudioCand(
                                 url = url,
-                                isMp4 = mime.startsWith("video/mp4", ignoreCase = true) ||
-                                    mime.startsWith("audio/mp4", ignoreCase = true),
+                                isWebm = baseMime == "audio/webm",
+                                isMp4 = baseMime == "video/mp4" || baseMime == "audio/mp4",
+                                contentType = baseMime.ifBlank { "audio/mp4" },
                                 bitrate = bitrate,
                                 durationMs = approxDur.coerceAtLeast(0L),
+                                contentLength = contentLen,
                             ),
                         )
                     }
                 }
             }
             if (allAudio.isEmpty()) return AudioStreamResolveOutcome()
+            // Prefer WebM/Opus (itag 251): EBML Info + Tracks + Cues sit in the first ~1 KiB, so
+            // oxideav-mkv opens on the first read (~300 ms) instead of oxideav-mp4 walking every
+            // DASH moof fragment to EOF across serial Range chunks (~4–20 s).
+            val webmPool = allAudio.filter { it.isWebm }
             val mp4Pool = allAudio.filter { it.isMp4 }
-            val best = (if (mp4Pool.isNotEmpty()) mp4Pool else allAudio).maxByOrNull { it.bitrate }
+            val chosenPool = when {
+                webmPool.isNotEmpty() -> webmPool
+                mp4Pool.isNotEmpty() -> mp4Pool
+                else -> allAudio
+            }
+            val best = chosenPool.maxByOrNull { it.bitrate }
                 ?: return AudioStreamResolveOutcome()
             val fallbackDurMs = root.optJSONObject("videoDetails")
                 ?.optString("lengthSeconds")
@@ -5606,6 +5646,8 @@ object ExternalDiscoveryApi {
                     durationMs = durMs,
                     userAgent = userAgent,
                     watchUrl = "https://www.youtube.com/watch?v=$videoId",
+                    contentType = best.contentType,
+                    contentLength = best.contentLength,
                 ),
             )
         } catch (e: Exception) {
@@ -6347,7 +6389,7 @@ object ExternalDiscoveryApi {
             val artists = ArrayList<SuggestedArtist>()
             val seenArtists = HashSet<String>()
             if (cleanQuery.isNotEmpty()) {
-                val metaTimeoutMs = if (failClosedMeta) 8_000 else 1_500
+                val metaTimeoutMs = if (failClosedMeta) 8_000 else 800
                 val hits = localMetaClient.searchMeta(kind = "album", query = cleanQuery, limit = 20, readTimeoutMs = metaTimeoutMs)
                 for (hit in hits) {
                     if (hit.title.isBlank()) continue
@@ -6374,8 +6416,13 @@ object ExternalDiscoveryApi {
                     }
                 }
             } else {
-                val list = localMetaClient.getMetaList("album", normalizedMood)
-                    ?: if (normalizedMood != "featured") localMetaClient.getMetaList("album", "featured") else null
+                val listTimeoutMs = if (failClosedMeta) 8_000 else 1_200
+                val list = localMetaClient.getMetaList("album", normalizedMood, readTimeoutMs = listTimeoutMs)
+                    ?: if (normalizedMood != "featured") {
+                        localMetaClient.getMetaList("album", "featured", readTimeoutMs = listTimeoutMs)
+                    } else {
+                        null
+                    }
                 for (card in list?.cards.orEmpty()) {
                     if (card.title.isBlank()) continue
                     val artUrl = resolveLocalArtUrl(card.posterUrl, card.posterHash)

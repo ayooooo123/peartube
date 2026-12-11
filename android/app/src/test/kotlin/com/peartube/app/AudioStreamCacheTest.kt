@@ -458,6 +458,101 @@ class AudioStreamCacheTest {
         }
     }
 
+    @Test
+    fun localStreamProxyHeadUsesSeededContentLengthWithZeroUpstreamProbe() {
+        val payload = ByteArray(16 * 1024) { idx -> (idx % 233).toByte() }
+        val upstreamRequests = AtomicInteger(0)
+        val server = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
+        val serverThread = Thread {
+            while (!server.isClosed) {
+                val sock = runCatching { server.accept() }.getOrNull() ?: break
+                try {
+                    upstreamRequests.incrementAndGet()
+                    val inp = BufferedInputStream(sock.getInputStream())
+                    val reqLine = readHttpLine(inp) ?: continue
+                    var rangeHdr: String? = null
+                    while (true) {
+                        val line = readHttpLine(inp) ?: break
+                        if (line.isEmpty()) break
+                        if (line.startsWith("Range:", ignoreCase = true)) {
+                            rangeHdr = line.substringAfter(':').trim()
+                        }
+                    }
+                    val out = sock.getOutputStream()
+                    val path = reqLine.split(' ').getOrNull(1).orEmpty()
+                    if (path.startsWith("/forbidden")) {
+                        out.write("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
+                        out.flush()
+                        continue
+                    }
+                    val parsed = LocalStreamProxy.parseRangeHeader(rangeHdr, payload.size.toLong())
+                    if (reqLine.startsWith("GET ") && parsed != null) {
+                        val (s, e) = parsed
+                        val len = (e - s + 1L).toInt()
+                        val hdr = "HTTP/1.1 206 Partial Content\r\n" +
+                            "Content-Type: audio/webm\r\n" +
+                            "Content-Range: bytes $s-$e/${payload.size}\r\n" +
+                            "Content-Length: $len\r\n" +
+                            "Connection: close\r\n\r\n"
+                        out.write(hdr.toByteArray(Charsets.US_ASCII))
+                        out.write(payload, s.toInt(), len)
+                        out.flush()
+                    }
+                } finally {
+                    runCatching { sock.close() }
+                }
+            }
+        }
+        serverThread.isDaemon = true
+        serverThread.start()
+
+        try {
+            val proxyUrl = LocalStreamProxy.register(
+                httpsUrl = "http://127.0.0.1:${server.localPort}/opus.webm",
+                userAgent = "TestAgent/1.0",
+                contentLength = payload.size.toLong(),
+                contentType = "audio/webm",
+            )
+            // HEAD must resolve locally with zero upstream requests when contentLength was seeded.
+            val headConn = (URL(proxyUrl).openConnection() as HttpURLConnection).apply {
+                requestMethod = "HEAD"
+            }
+            assertEquals(200, headConn.responseCode)
+            assertEquals(payload.size.toLong(), headConn.contentLengthLong)
+            assertEquals("audio/webm", headConn.contentType)
+            assertEquals("bytes", headConn.getHeaderField("Accept-Ranges"))
+            headConn.disconnect()
+            assertEquals("HEAD with seeded contentLength must make 0 upstream hits", 0, upstreamRequests.get())
+
+            // First ranged GET makes exactly 1 upstream request and streams the bytes cleanly.
+            val getConn = (URL(proxyUrl).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                setRequestProperty("Range", "bytes=0-4095")
+            }
+            assertEquals(206, getConn.responseCode)
+            val slice = getConn.inputStream.use { it.readBytes() }
+            getConn.disconnect()
+            assertArrayEquals(payload.copyOfRange(0, 4096), slice)
+            assertEquals("First ranged GET must make 1 upstream hit", 1, upstreamRequests.get())
+
+            // Seeded target whose upstream returns 403 on GET must propagate 403 (not generic 502).
+            val blockedProxyUrl = LocalStreamProxy.register(
+                httpsUrl = "http://127.0.0.1:${server.localPort}/forbidden.webm",
+                userAgent = "TestAgent/1.0",
+                contentLength = payload.size.toLong(),
+                contentType = "audio/webm",
+            )
+            val blockedConn = (URL(blockedProxyUrl).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                setRequestProperty("Range", "bytes=0-1023")
+            }
+            assertEquals(403, blockedConn.responseCode)
+            blockedConn.disconnect()
+        } finally {
+            runCatching { server.close() }
+        }
+    }
+
     private fun readHttpLine(inp: BufferedInputStream): String? {
         val sb = StringBuilder()
         var prev = -1

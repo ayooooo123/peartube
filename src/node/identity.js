@@ -11,6 +11,7 @@ import {
   validateMnemonic
 } from '../mnemonic.js'
 import { HEX64 } from '../protocol.js'
+import { readJsonState, writeJsonState } from '../state-file.js'
 import { createVaultManager } from '../vault.js'
 
 function seedHexFromMnemonic(phrase) {
@@ -57,11 +58,10 @@ export function createIdentity({
   const unlockListeners = new Set()
   const setupListeners = new Set()
 
-  let savedIdentity = {}
-  try {
-    savedIdentity = JSON.parse(readFileSync(identityFile, 'utf8')) || {}
-    // ast-grep-ignore: js-no-empty-catch -- missing or unreadable identity.json starts with an empty record
-  } catch {}
+  const savedIdentity = readJsonState(identityFile, {
+    onMissing: () => ({}),
+    validate: (val) => val !== null && typeof val === 'object' && !Array.isArray(val)
+  })
 
   const accessKeys = new Map()
   function loadAccessMap(obj) {
@@ -121,8 +121,7 @@ export function createIdentity({
   }
 
   function writePlaintextIdentity(payload) {
-    writeFileSync(identityFile + '.tmp', JSON.stringify(payload, null, 2), { mode: 0o600 })
-    renameSync(identityFile + '.tmp', identityFile)
+    writeJsonState(identityFile, payload, { mode: 0o600 })
   }
 
   // Throws when identity.json or vault.enc cannot be written: a seed or pass the caller believes is saved must be.

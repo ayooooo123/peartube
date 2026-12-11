@@ -1,0 +1,684 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { EventEmitter } from 'node:events'
+import { spawnSync } from 'node:child_process'
+import { request as httpRequest } from 'node:http'
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync
+} from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { Readable } from 'node:stream'
+import { randomBytes } from 'node:crypto'
+import { createApi } from '../src/http.js'
+import { createIdentity } from '../src/node/identity.js'
+import { createCastController, receiverKeyPair } from '../src/cast.js'
+import { createExternalStore } from '../src/external/store.js'
+import { createDiscoverStore } from '../src/discover-store.js'
+import { createAcquirer } from '../src/acquire.js'
+import { createSettings } from '../src/settings.js'
+import { noteMirrored } from '../src/providers/staging.js'
+import { createTombstoneStore } from '../src/node/meta-tombstones.js'
+import { createMagnetIndex } from '../src/magnet-index.js'
+import { createChromecastController } from '../src/cast-chromecast.js'
+import { NS, APP } from '../src/castv2.js'
+import { createCatalogCache } from '../src/node/catalog-cache.js'
+import { createMigrator } from '../src/node/migrate.js'
+import { createNode } from '../src/index.js'
+import { StateFileError } from '../src/state-file.js'
+
+function withTempDir(t, label) {
+  const dir = mkdtempSync(join(tmpdir(), `peartube-wave1-${label}-`))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  return dir
+}
+
+function findQuarantined(dir, filename) {
+  return readdirSync(dir).filter((name) => name.startsWith(`${filename}.corrupt-`))
+}
+
+function runSubprocessScript(script) {
+  return spawnSync(process.execPath, ['--input-type=module', '-e', script], {
+    cwd: process.cwd(),
+    encoding: 'utf8',
+    timeout: 15_000
+  })
+}
+
+// ---------------------------------------------------------------------------
+// Finding #1 (peartube-js): /v1/cache/clear with bad/oversized/missing body
+// ---------------------------------------------------------------------------
+
+test('JS #1: POST /v1/cache/clear rejects malformed, oversized, and unspecified bodies without clearing cache', async (t) => {
+  const clearCalls = []
+  const api = createApi({
+    node: {
+      status: () => ({ peers: 0 }),
+      clearCache: async (key) => {
+        clearCalls.push(key)
+        return { cleared: 1, key }
+      }
+    },
+    acquirer: null,
+    mirror: null,
+    cast: null,
+    apiToken: null
+  })
+  await new Promise((resolve) => api.listen(0, '127.0.0.1', resolve))
+  t.after(() => api.close())
+  const base = `http://127.0.0.1:${api.address().port}`
+
+  // Truncated / malformed JSON must return 400 and never call clearCache(null).
+  const badJson = await fetch(`${base}/v1/cache/clear`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: '{"key":"abc'
+  })
+  assert.equal(badJson.status, 400, 'malformed JSON must return HTTP 400')
+  assert.deepEqual(clearCalls, [], 'malformed JSON must not invoke clearCache')
+
+  // Body exceeding MAX_BODY (1 MiB) must return 413 and never call clearCache(null).
+  const hugeStatus = await new Promise((resolve, reject) => {
+    const req = httpRequest(
+      {
+        host: '127.0.0.1',
+        port: api.address().port,
+        method: 'POST',
+        path: '/v1/cache/clear',
+        headers: { 'content-type': 'application/json' }
+      },
+      (res) => {
+        res.resume()
+        resolve(res.statusCode)
+      }
+    )
+    req.on('error', (err) => {
+      if (err?.code !== 'ECONNRESET' && err?.code !== 'EPIPE') reject(err)
+    })
+    req.end(JSON.stringify({ key: 'x'.repeat(1024 * 1024 + 64) }))
+  })
+  assert.equal(hugeStatus, 413, 'oversized body must return HTTP 413')
+  assert.deepEqual(clearCalls, [], 'oversized body must not invoke clearCache')
+
+  // Empty object or missing explicit intent must return 400 instead of wiping the whole cache.
+  const emptyObj = await fetch(`${base}/v1/cache/clear`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: '{}'
+  })
+  assert.equal(emptyObj.status, 400, 'empty object without key or all:true must return HTTP 400')
+  assert.deepEqual(clearCalls, [], 'empty object must not invoke clearCache')
+
+  // Valid single-key clear succeeds.
+  const single = await fetch(`${base}/v1/cache/clear`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ key: 'entry-42' })
+  })
+  assert.equal(single.status, 200)
+  assert.deepEqual(clearCalls, ['entry-42'])
+
+  // Explicit { all: true } clears all cache entries.
+  const clearAll = await fetch(`${base}/v1/cache/clear`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ all: true })
+  })
+  assert.equal(clearAll.status, 200)
+  assert.deepEqual(clearCalls, ['entry-42', null])
+})
+
+// ---------------------------------------------------------------------------
+// Finding #2 (peartube-js): Corrupt/unreadable identity.json & receiver.json
+// ---------------------------------------------------------------------------
+
+test('JS #2: corrupt identity.json fails loudly, quarantines bytes, and never overwrites with a new seed', (t) => {
+  const dir = withTempDir(t, 'id-corrupt')
+  const idFile = join(dir, 'identity.json')
+  const badBytes = '{"masterSeed":"0123456789abcdef'
+  writeFileSync(idFile, badBytes, { mode: 0o600 })
+
+  assert.throws(
+    () => createIdentity({ storage: dir }),
+    (err) => err instanceof StateFileError && err.code === 'STATE_FILE_CORRUPT',
+    'corrupt identity.json must throw STATE_FILE_CORRUPT instead of minting a fresh identity'
+  )
+  assert.equal(existsSync(idFile), false, 'corrupt identity.json must be moved aside')
+  const quarantined = findQuarantined(dir, 'identity.json')
+  assert.equal(quarantined.length, 1, 'corrupt identity.json must be quarantined')
+  assert.equal(readFileSync(join(dir, quarantined[0]), 'utf8'), badBytes)
+})
+
+test('JS #2: unreadable identity.json fails loudly without moving or overwriting the file', (t) => {
+  if (process.platform === 'win32' || process.getuid?.() === 0) return
+  const dir = withTempDir(t, 'id-unreadable')
+  const idFile = join(dir, 'identity.json')
+  const original = JSON.stringify({ masterSeed: 'aa'.repeat(32), founded: 'bb'.repeat(32) })
+  writeFileSync(idFile, original, { mode: 0o600 })
+  chmodSync(idFile, 0o000)
+  t.after(() => {
+    try {
+      chmodSync(idFile, 0o600)
+    } catch (err) {
+      assert.equal(err?.code, 'ENOENT')
+    }
+  })
+
+  assert.throws(
+    () => createIdentity({ storage: dir }),
+    (err) => err instanceof StateFileError && err.code === 'STATE_FILE_UNREADABLE',
+    'unreadable identity.json must throw STATE_FILE_UNREADABLE'
+  )
+  chmodSync(idFile, 0o600)
+  assert.equal(readFileSync(idFile, 'utf8'), original, 'unreadable identity.json must stay intact')
+})
+
+test('JS #2: corrupt receiver.json fails loudly, quarantines bytes, and never regenerates keys over it', (t) => {
+  const dir = withTempDir(t, 'recv-corrupt')
+  const recvFile = join(dir, 'receiver.json')
+  const badBytes = '{"seed":"deadbeef","pairToken":'
+  writeFileSync(recvFile, badBytes, { mode: 0o600 })
+
+  assert.throws(
+    () => receiverKeyPair(dir),
+    (err) => err instanceof StateFileError && err.code === 'STATE_FILE_CORRUPT',
+    'corrupt receiver.json must throw STATE_FILE_CORRUPT instead of silently rotating keys'
+  )
+  assert.equal(existsSync(recvFile), false, 'corrupt receiver.json must be moved aside')
+  const quarantined = findQuarantined(dir, 'receiver.json')
+  assert.equal(quarantined.length, 1)
+  assert.equal(readFileSync(join(dir, quarantined[0]), 'utf8'), badBytes)
+})
+
+// ---------------------------------------------------------------------------
+// Finding #3 (peartube-js): Corrupt JS state files quarantine & refuse overwrite
+// ---------------------------------------------------------------------------
+
+test('JS #3: corrupt external-providers.json blocks update() and importFromSync() from overwriting it', (t) => {
+  const dir = withTempDir(t, 'ext-corrupt')
+  const file = join(dir, 'external-providers.json')
+  const corruptBytes = '{"debrid":[{"type":"torbox","apiKey":"keep-my-key"'
+  writeFileSync(file, corruptBytes, 'utf8')
+
+  let loadErr = null
+  const store = createExternalStore(dir, {
+    onError: (err) => {
+      loadErr = err
+    }
+  })
+  assert.ok(loadErr, 'corruption must be reported')
+  assert.throws(
+    () => store.update({ ranking: { maxResolution: '1080p' } }),
+    (err) => err instanceof StateFileError && err.code === 'STATE_FILE_BLOCKED',
+    'update() must refuse to overwrite corrupt external-providers.json'
+  )
+  assert.throws(
+    () =>
+      store.importFromSync({
+        ranking: { maxResolution: '1080p' },
+        updatedAt: Date.now()
+      }),
+    (err) => err instanceof StateFileError && err.code === 'STATE_FILE_BLOCKED',
+    'importFromSync() must refuse to overwrite corrupt external-providers.json'
+  )
+  assert.equal(
+    readFileSync(file, 'utf8'),
+    corruptBytes,
+    'original corrupt bytes must remain intact'
+  )
+})
+
+test('JS #3: corrupt discover.json and unreadable/undecryptable discover.enc never wipe follow lists', (t) => {
+  // 1. Corrupt plaintext discover.json quarantines and refuses blind save.
+  const plainDir = withTempDir(t, 'disc-plain')
+  const plainFile = join(plainDir, 'discover.json')
+  const badPlain = '{"version":1,"creators":[{"id":"youtube:UC1"'
+  writeFileSync(plainFile, badPlain, 'utf8')
+
+  const plainStore = createDiscoverStore({ storage: plainDir })
+  assert.deepEqual(plainStore.loadInitial(), [])
+  const qPlain = findQuarantined(plainDir, 'discover.json')
+  assert.equal(qPlain.length, 1, 'corrupt discover.json must be quarantined')
+  assert.equal(readFileSync(join(plainDir, qPlain[0]), 'utf8'), badPlain)
+  assert.throws(
+    () => plainStore.save([]),
+    (err) => err instanceof StateFileError && err.code === 'STATE_FILE_BLOCKED',
+    'blind save after corrupt discover.json load must be blocked'
+  )
+
+  // 2. Vaulted discover.enc whose decrypt fails must NOT overwrite discover.enc or delete discover.json.
+  const vaultDir = withTempDir(t, 'disc-vault')
+  const encFile = join(vaultDir, 'discover.enc')
+  const legacyPlain = join(vaultDir, 'discover.json')
+  const encRaw = JSON.stringify({ nonce: 'aa'.repeat(12), ct: 'bb'.repeat(32) })
+  const plainRaw = JSON.stringify({
+    version: 1,
+    creators: [{ source: 'youtube', id: 'youtube:UC123', url: 'https://youtube.com/@x' }]
+  })
+  writeFileSync(encFile, encRaw, 'utf8')
+  writeFileSync(legacyPlain, plainRaw, 'utf8')
+
+  let encryptCalls = 0
+  const vaultStore = createDiscoverStore({
+    storage: vaultDir,
+    isVaultConfigured: () => true,
+    isVaultLocked: () => false,
+    decryptAtRest: () => null,
+    encryptAtRest: (p) => {
+      encryptCalls++
+      return { nonce: 'cc'.repeat(12), ct: JSON.stringify(p) }
+    }
+  })
+  const loadedVault = vaultStore.loadInitial()
+  assert.equal(loadedVault.length, 1, 'readable legacy plaintext creators remain accessible')
+  assert.equal(encryptCalls, 0, 'failed decrypt must not overwrite discover.enc')
+  assert.equal(existsSync(legacyPlain), true, 'failed decrypt must not delete discover.json')
+  assert.equal(readFileSync(encFile, 'utf8'), encRaw, 'discover.enc bytes must stay intact')
+})
+
+test('JS #3: corrupt jobs.json, cast-receivers.json, settings.json, mirrored list, tombstones, and magnet-index quarantine and refuse overwrite', (t) => {
+  // acquire jobs.json
+  const acqDir = withTempDir(t, 'acq')
+  const jobsFile = join(acqDir, 'jobs.json')
+  const badJobs = '[{"id":"j1"'
+  writeFileSync(jobsFile, badJobs, 'utf8')
+  const acq = createAcquirer({}, jobsFile)
+  t.after(() => acq.close())
+  const qJobs = findQuarantined(acqDir, 'jobs.json')
+  assert.equal(qJobs.length, 1, 'corrupt jobs.json must be quarantined')
+  assert.equal(readFileSync(join(acqDir, qJobs[0]), 'utf8'), badJobs)
+  assert.throws(
+    () => acq.add({ id: 'clip:1', title: 'Test', source: { url: 'https://example.org/a.mp4' } }),
+    (err) => err instanceof StateFileError && err.code === 'STATE_FILE_BLOCKED',
+    'acquirer must refuse to overwrite after corrupt jobs.json load'
+  )
+
+  // cast-receivers.json
+  const castDir = withTempDir(t, 'cast')
+  const castFile = join(castDir, 'cast-receivers.json')
+  const badCast = '[{"id":"tv-1"'
+  writeFileSync(castFile, badCast, 'utf8')
+  const castCtrl = createCastController({ storage: castDir, getNode: () => null })
+  t.after(() => castCtrl.close())
+  const qCast = findQuarantined(castDir, 'cast-receivers.json')
+  assert.equal(qCast.length, 1, 'corrupt cast-receivers.json must be quarantined')
+  assert.equal(readFileSync(join(castDir, qCast[0]), 'utf8'), badCast)
+
+  // settings.json
+  const setDir = withTempDir(t, 'settings')
+  const setFile = join(setDir, 'settings.json')
+  const badSet = '{"channel":"deadbeef'
+  writeFileSync(setFile, badSet, 'utf8')
+  assert.throws(
+    () => createSettings(setDir),
+    (err) => err instanceof StateFileError && err.code === 'STATE_FILE_CORRUPT',
+    'corrupt settings.json must fail loudly'
+  )
+  const qSet = findQuarantined(setDir, 'settings.json')
+  assert.equal(qSet.length, 1, 'corrupt settings.json must be quarantined')
+  assert.equal(readFileSync(join(setDir, qSet[0]), 'utf8'), badSet)
+
+  // providers/staging.js .peartube-mirrored.json
+  const stgDir = withTempDir(t, 'staging')
+  const mirroredFile = join(stgDir, '.peartube-mirrored.json')
+  const badMirrored = '["01.flac"'
+  writeFileSync(mirroredFile, badMirrored, 'utf8')
+  assert.throws(
+    () => noteMirrored(stgDir, ['02.flac']),
+    (err) => err instanceof StateFileError && err.code === 'STATE_FILE_CORRUPT',
+    'corrupt .peartube-mirrored.json must quarantine and fail loudly instead of overwriting'
+  )
+  const qMirrored = findQuarantined(stgDir, '.peartube-mirrored.json')
+  assert.equal(qMirrored.length, 1)
+  assert.equal(readFileSync(join(stgDir, qMirrored[0]), 'utf8'), badMirrored)
+
+  // meta-tombstones.json
+  const tombDir = withTempDir(t, 'tomb')
+  const tombFile = join(tombDir, 'meta-tombstones.json')
+  const badTomb = '[["aaaa"'
+  writeFileSync(tombFile, badTomb, 'utf8')
+  const tomb = createTombstoneStore(tombFile)
+  const qTomb = findQuarantined(tombDir, 'meta-tombstones.json')
+  assert.equal(qTomb.length, 1, 'corrupt meta-tombstones.json must be quarantined')
+  assert.equal(readFileSync(join(tombDir, qTomb[0]), 'utf8'), badTomb)
+  tomb.applyBatch('a'.repeat(64), { removes: ['card/1'] })
+  assert.equal(
+    existsSync(tombFile),
+    false,
+    'blocked tombstone store must not overwrite corrupt file'
+  )
+
+  // magnet-index.json
+  const magDir = withTempDir(t, 'magnet')
+  const magFile = join(magDir, 'magnet-index.json')
+  const badMag = '{"version":1,"records":[{'
+  writeFileSync(magFile, badMag, 'utf8')
+  const fakeSwarm = Object.assign(new EventEmitter(), {
+    join: () => ({ flushed: async () => {}, destroy: async () => {} })
+  })
+  const mag = createMagnetIndex({
+    storage: magDir,
+    swarm: fakeSwarm,
+    peerConnections: new Map(),
+    connListeners: new Set(),
+    isPrivate: () => true,
+    isLan: () => false,
+    isSourcePeer: () => false
+  })
+  t.after(() => mag.close?.())
+  const qMag = findQuarantined(magDir, 'magnet-index.json')
+  assert.equal(qMag.length, 1, 'corrupt magnet-index.json must be quarantined')
+  assert.equal(readFileSync(join(magDir, qMag[0]), 'utf8'), badMag)
+})
+
+// ---------------------------------------------------------------------------
+// Finding #4 (peartube-js): Sync throws in socket/child-process callbacks
+// ---------------------------------------------------------------------------
+
+test('JS #4: malformed Chromecast RECEIVER_STATUS applications does not throw synchronously', async () => {
+  class FakeCastClient extends EventEmitter {
+    async connect() {}
+    send() {}
+    close() {}
+    async request(_dest, ns, payload) {
+      if (ns === NS.RECEIVER && payload.type === 'GET_STATUS') {
+        return {
+          type: 'RECEIVER_STATUS',
+          status: { applications: [{ appId: APP.DASHCAST, transportId: 't-1', sessionId: 's-1' }] }
+        }
+      }
+      if (ns === NS.MEDIA && payload.type === 'LOAD') {
+        return { type: 'MEDIA_STATUS', status: [{ mediaSessionId: 1, playerState: 'PLAYING' }] }
+      }
+      return { type: 'OK' }
+    }
+  }
+
+  let fakeClient = null
+  const ctrl = createChromecastController({
+    createClient: () => {
+      fakeClient = new FakeCastClient()
+      return fakeClient
+    }
+  })
+
+  await ctrl.play({
+    host: '192.0.2.10',
+    url: 'http://192.0.2.20:8174/media/test.mp4',
+    contentType: 'video/mp4',
+    container: 'mp4',
+    video: 'h264',
+    audio: 'aac',
+    skipReceiverNav: true
+  })
+
+  assert.doesNotThrow(() => {
+    fakeClient.emit('message', {
+      namespace: NS.RECEIVER,
+      payload: { type: 'RECEIVER_STATUS', status: { applications: {} } }
+    })
+  }, 'non-array applications object must not throw synchronously')
+
+  assert.doesNotThrow(() => {
+    fakeClient.emit('message', {
+      namespace: NS.RECEIVER,
+      payload: { type: 'RECEIVER_STATUS', status: { applications: [null, 42, 'bad'] } }
+    })
+  }, 'null/primitive entries in applications array must not throw synchronously')
+
+  await ctrl.close()
+})
+
+test('JS #4: invalid redirect Location header rejects httpFetch and openUpstreamStream cleanly without uncaught throw', () => {
+  const res = runSubprocessScript(`
+    import assert from 'node:assert/strict'
+    import { createServer } from 'node:http'
+    import { httpFetch, openUpstreamStream } from './src/external/http-client.js'
+    const srv = createServer((_req, res) => {
+      res.writeHead(302, { Location: 'https://[' })
+      res.end()
+    })
+    await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve))
+    const url = 'http://127.0.0.1:' + srv.address().port + '/redir'
+    try {
+      await assert.rejects(() => httpFetch(url, { allowPrivate: true, timeoutMs: 2000 }), /redirect|invalid|url/i)
+      await assert.rejects(() => openUpstreamStream(url, { allowPrivate: true, timeoutMs: 2000 }), /redirect|invalid|url/i)
+    } finally {
+      srv.close()
+    }
+    console.log('REDIRECT_GUARD_OK')
+  `)
+  assert.equal(
+    res.status,
+    0,
+    `redirect probe crashed or failed (status=${res.status}):\nSTDOUT: ${res.stdout}\nSTDERR: ${res.stderr}`
+  )
+  assert.match(res.stdout, /REDIRECT_GUARD_OK/)
+})
+
+test('JS #4: ubit returning null JSON rejects ubitInfo and downloadPage cleanly without uncaught throw', async (t) => {
+  const dir = withTempDir(t, 'ubit-null')
+  const stub = join(dir, 'fake-ubit.mjs')
+  writeFileSync(stub, `#!/usr/bin/env node\nprocess.stdout.write('null\\n')\n`, { mode: 0o755 })
+
+  const res = runSubprocessScript(`
+    import assert from 'node:assert/strict'
+    import { ubitInfo, downloadPage } from './src/identify.js'
+    const stub = ${JSON.stringify(stub)}
+    const dir = ${JSON.stringify(dir)}
+    await assert.rejects(() => ubitInfo('https://example.org/watch?v=1', { ubit: stub, timeoutMs: 5000 }), /metadata/i)
+    await assert.rejects(() => downloadPage('https://example.org/watch?v=1', dir, { ubit: stub, stallTimeout: 5000 }), /failed|ubit/i)
+    console.log('UBIT_NULL_GUARD_OK')
+  `)
+  assert.equal(
+    res.status,
+    0,
+    `ubit null probe crashed or failed (status=${res.status}):\nSTDOUT: ${res.stdout}\nSTDERR: ${res.stderr}`
+  )
+  assert.match(res.stdout, /UBIT_NULL_GUARD_OK/)
+})
+
+// ---------------------------------------------------------------------------
+// Finding #5 (peartube-js): Timer callbacks with no error path
+// ---------------------------------------------------------------------------
+
+test('JS #5: catalogCache flush() and close() do not throw when plaintext cleanup fails', (t) => {
+  const dir = withTempDir(t, 'cat-cache')
+  // Create a directory where catalog-cache.json sits so unlinkSync throws EISDIR/EPERM.
+  mkdirSync(join(dir, 'catalog-cache.json'))
+
+  const ctx = {
+    life: { closing: false },
+    identity: {
+      isVaultConfigured: () => true,
+      isVaultLocked: () => true,
+      onVaultLock: () => () => {},
+      onVaultUnlock: () => () => {}
+    },
+    channel: {
+      primaryKey: 'a'.repeat(64),
+      primaryCache: { entries: [], byId: new Map(), discovered: [] },
+      markHasEntries: () => {},
+      bumpView: () => {}
+    },
+    replication: { registerKey: () => {} },
+    update: () => {}
+  }
+
+  let cache = null
+  assert.doesNotThrow(() => {
+    cache = createCatalogCache(ctx, {
+      storage: dir,
+      extraSources: new Map(),
+      registerCachedKeys: () => {}
+    })
+  }, 'createCatalogCache must not throw when plaintext cleanup fails')
+
+  assert.doesNotThrow(() => cache.flush(), 'flush() must not throw on unlink failure')
+  assert.doesNotThrow(() => cache.close(), 'close() must not throw on unlink failure')
+})
+
+test('JS #5: source rotator catches wakeSource rejections and re-arms timer', async (t) => {
+  const dir = withTempDir(t, 'src-rotator')
+  const res = runSubprocessScript(`
+    import assert from 'node:assert/strict'
+    import { join } from 'node:path'
+    import Corestore from 'corestore'
+    import { createSources } from './src/node/sources.js'
+    const dir = ${JSON.stringify(dir)}
+    const key1 = 'c'.repeat(64)
+    const key2 = 'd'.repeat(64)
+    const store = new Corestore(join(dir, 'corestore'))
+    await store.ready()
+    let wakeCalls = 0
+    const origNamespace = store.namespace.bind(store)
+    store.namespace = (name) => {
+      if (name === 'channel:' + key2) {
+        wakeCalls++
+        throw new Error('simulated wake failure')
+      }
+      return origNamespace(name)
+    }
+    const ctx = {
+      opts: { storage: dir, worklet: false, maxActiveSources: 1, sources: [{ key: key1, kind: 'channel' }, { key: key2, kind: 'channel' }] },
+      life: { closing: false, suspended: false },
+      undo: [],
+      identity: {
+        isVaultConfigured: () => false,
+        isVaultLocked: () => false,
+        onVaultLock: () => () => {},
+        onVaultUnlock: () => () => {}
+      },
+      channel: {
+        primaryKey: 'a'.repeat(64),
+        primaryCache: { entries: [], byId: new Map(), discovered: [] },
+        markHasEntries: () => {},
+        bumpView: () => {},
+        viewEpoch: () => 1
+      },
+      storage: { store },
+      replication: {
+        registerKey: () => {},
+        scopeStore: (ns) => ns,
+        wakeupFor: () => null,
+        registerTopic: () => {},
+        getWakeupSessions: () => []
+      },
+      net: {
+        swarm: { flush: async () => {} },
+        joinOverlayTopic: () => {},
+        leaveOverlayTopic: () => {},
+        syncDiscovery: () => {}
+      },
+      update: () => {}
+    }
+    const sources = await createSources(ctx)
+    const deadline = Date.now() + 4500
+    while (wakeCalls === 0 && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 100))
+    }
+    await new Promise((r) => setTimeout(r, 150))
+    assert.ok(wakeCalls >= 1, 'rotator must have attempted wakeSource on key2')
+    assert.ok(sources.sourceRotateTimer !== null, 'rotator timer must re-arm after wakeSource failure')
+    ctx.life.closing = true
+    await sources.close()
+    await store.close()
+    console.log('ROTATOR_GUARD_OK')
+  `)
+  assert.equal(
+    res.status,
+    0,
+    `source rotator probe crashed or failed (status=${res.status}):\nSTDOUT: ${res.stdout}\nSTDERR: ${res.stderr}`
+  )
+  assert.match(res.stdout, /ROTATOR_GUARD_OK/)
+})
+
+// ---------------------------------------------------------------------------
+// Finding #6 (peartube-js): Migration must not delete ghost sources on failure
+// ---------------------------------------------------------------------------
+
+test('JS #6: migrateLocalLibrary does not delete ghost source or write marker when legacy copy fails', async (t) => {
+  const legacyDir = withTempDir(t, 'mig-legacy')
+  const activeDir = withTempDir(t, 'mig-active')
+
+  // Seed a legacy store with one announced film, then delete its blob core so copy fails/is incomplete.
+  const oldNode = await createNode({ storage: legacyDir, bootstrap: [] })
+  const oldKey = oldNode.status().channel
+  const op = await oldNode.put(
+    { id: 'imdb:tt9911001', title: 'Important Legacy Film' },
+    Readable.from([randomBytes(64 * 1024)])
+  )
+  await oldNode.append(op)
+  await oldNode.close()
+
+  // Build a real active node that follows oldKey and has source:<oldKey> in account sync.
+  const activeNode = await createNode({ storage: activeDir, bootstrap: [] })
+  t.after(async () => {
+    await activeNode.close().catch(() => {})
+  })
+  const removedSources = []
+  const deletedAccountKeys = []
+
+  // Inject a failing blobs.put into a real createMigrator bound to activeNode's real store/channel.
+  const migrator = createMigrator({
+    opts: { storage: activeDir, worklet: false },
+    life: { closing: false },
+    identity: {
+      foundedKey: () => '',
+      isVaultLocked: () => false,
+      idVault: { channelKey: activeNode.status().channel }
+    },
+    storage: { store: activeNode.store },
+    channel: {
+      primaryKey: activeNode.status().channel,
+      primaryCache: { entries: [] },
+      refreshPrimaryCache: async () => {},
+      append: async () => {}
+    },
+    blobs: {
+      adoptOwned: async () => false,
+      put: async () => {
+        throw new Error('simulated disk full during migration copy')
+      }
+    },
+    net: {
+      announceContent: () => {},
+      leaveContent: () => {}
+    },
+    sources: {
+      listSources: () => [{ key: oldKey, kind: 'channel' }],
+      removeSource: async (k) => {
+        removedSources.push(k)
+      }
+    },
+    account: {
+      state: async () => ({ raw: { [`source:${oldKey}`]: { key: oldKey } } }),
+      del: async (k) => {
+        deletedAccountKeys.push(k)
+      }
+    },
+    update: () => {}
+  })
+
+  const res = await migrator.migrateLocalLibrary({
+    legacyDirs: [legacyDir],
+    cleanupGhosts: true
+  })
+
+  assert.deepEqual(res.cleanedSources, [], 'failed migration must not clean ghost sources')
+  assert.deepEqual(removedSources, [], 'failed migration must not remove followed source')
+  assert.deepEqual(
+    deletedAccountKeys,
+    [],
+    'failed migration must not delete synced account source record'
+  )
+  const marker = join(legacyDir, `.migrated-to-${activeNode.status().channel.slice(0, 16)}`)
+  assert.equal(existsSync(marker), false, 'failed migration must not write completion marker')
+})

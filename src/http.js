@@ -922,8 +922,22 @@ export function createApi(state) {
     }
     if (req.method === 'POST' && path === '/v1/cache/clear') {
       const n = requireNode(node)
-      const { key = null } = await body(req).catch(() => ({}))
-      return n.clearCache(key)
+      const payload = await body(req)
+      if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+        throw Object.assign(new Error('Body must be a JSON object'), { status: 400 })
+      }
+      if (Object.hasOwn(payload, 'key') && payload.key !== null) {
+        if (typeof payload.key !== 'string' || !payload.key.trim()) {
+          throw Object.assign(new Error('key must be a non-empty string'), { status: 400 })
+        }
+        return n.clearCache(payload.key)
+      }
+      if (payload.all === true) {
+        return n.clearCache(null)
+      }
+      throw Object.assign(new Error('Provide "key" or { "all": true } to clear cache'), {
+        status: 400
+      })
     }
     if (req.method === 'POST' && path === '/v1/acquire') {
       if (!acquirer)

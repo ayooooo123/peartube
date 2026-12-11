@@ -1,6 +1,7 @@
-import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { join } from 'node:path'
 import { HEX64 } from '../protocol.js'
+import { readJsonState, writeJsonState } from '../state-file.js'
+import { logger } from '#logger'
 import {
   createArtDiskCache,
   createCardDiskCache,
@@ -17,7 +18,6 @@ export function createTombstoneStore(filePath, initialMax = DEFAULT_TOMBSTONE_MA
   const maxEntries = Math.max(1, Math.floor(Number(initialMax) || DEFAULT_TOMBSTONE_MAX))
   const entries = new Map() // `${sourceKey}:${key}` -> [sourceKey, key]
   const byKey = new Map() // key -> Set<sourceKey>
-  let tmpSeq = 0
 
   function addEntry(sourceKey, key) {
     const id = `${sourceKey}:${key}`
@@ -51,36 +51,28 @@ export function createTombstoneStore(filePath, initialMax = DEFAULT_TOMBSTONE_MA
   }
 
   try {
-    const raw = JSON.parse(readFileSync(filePath, 'utf8'))
-    if (Array.isArray(raw)) {
-      for (const item of raw) {
-        if (!Array.isArray(item) || item.length !== 2) continue
-        const src = String(item[0] || '')
-          .trim()
-          .toLowerCase()
-        const key = item[1]
-        if (!HEX64.test(src) || !isMetaRecordKey(key)) continue
-        addEntry(src, key)
-      }
+    const raw = readJsonState(filePath, {
+      onMissing: () => [],
+      validate: (val) => Array.isArray(val)
+    })
+    for (const item of raw) {
+      if (!Array.isArray(item) || item.length !== 2) continue
+      const src = String(item[0] || '')
+        .trim()
+        .toLowerCase()
+      const key = item[1]
+      if (!HEX64.test(src) || !isMetaRecordKey(key)) continue
+      addEntry(src, key)
     }
   } catch (err) {
-    void err
+    logger.error('meta-tombstones.json load failed:', err?.message || err)
   }
 
   function persist() {
-    const dir = dirname(filePath)
-    const tmpPath = `${filePath}.tmp.${process.pid}.${++tmpSeq}`
     try {
-      mkdirSync(dir, { recursive: true })
-      writeFileSync(tmpPath, JSON.stringify([...entries.values()]), { mode: 0o600 })
-      renameSync(tmpPath, filePath)
+      writeJsonState(filePath, [...entries.values()], { mode: 0o600, spaces: 0 })
     } catch (err) {
-      void err
-      try {
-        unlinkSync(tmpPath)
-      } catch (e) {
-        void e
-      }
+      logger.warn('meta-tombstones.json persist failed:', err?.message || err)
     }
   }
 

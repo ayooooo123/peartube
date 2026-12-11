@@ -22,6 +22,7 @@ import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
 import android.os.SystemClock
+import android.util.Log
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -58,6 +59,189 @@ data class MediaSessionSnapshot(
         get() = "$active|$isVideo|$isCast|$title|$subtitle|$album|$playing|$buffering|$durationMs|${artworkUrl.orEmpty()}"
 }
 
+internal interface MediaForegroundBridge {
+    fun startForegroundServiceSync(): Boolean
+    fun stopServiceDirect()
+    fun promoteToForeground(snapshot: MediaSessionSnapshot): Boolean
+    fun applyActiveSnapshot(snapshot: MediaSessionSnapshot, forceNotification: Boolean)
+    fun stopForegroundAndSelf(wasForeground: Boolean)
+    fun dispatchMediaAction(action: MediaAction)
+    fun currentAppSnapshot(): MediaSessionSnapshot?
+    fun uptimeMillis(): Long
+}
+
+/**
+ * Pure lifecycle state machine enforcing Android's `startForegroundService()` -> `startForeground()`
+ * promotion contract: once a foreground service start is queued, the service is never stopped via
+ * `stopService()` or `stopSelf()` before `onStartCommand()` satisfies `startForeground()`.
+ */
+internal class MediaForegroundCoordinator(
+    private val positionSyncThrottleMs: Long = 2_500L,
+) {
+    @Volatile
+    var pendingSnapshot: MediaSessionSnapshot? = null
+        private set
+
+    @Volatile
+    var running: Boolean = false
+        private set
+
+    @Volatile
+    var isForegroundStarted: Boolean = false
+        private set
+
+    @Volatile
+    var foregroundStartPending: Boolean = false
+        private set
+
+    @Volatile
+    private var lastStructuralKey: String = ""
+
+    @Volatile
+    private var lastPositionSyncAt: Long = 0L
+
+    fun onSync(snapshot: MediaSessionSnapshot, bridge: MediaForegroundBridge) {
+        pendingSnapshot = snapshot
+        if (!snapshot.active) {
+            lastStructuralKey = ""
+            lastPositionSyncAt = 0L
+            if (foregroundStartPending && !isForegroundStarted) {
+                // Keep pendingSnapshot=inactive; onStartCommand will promote first, then stop cleanly.
+                return
+            }
+            if (isForegroundStarted) {
+                running = false
+                isForegroundStarted = false
+                bridge.stopForegroundAndSelf(wasForeground = true)
+                return
+            }
+            if (running) {
+                running = false
+                bridge.stopServiceDirect()
+            }
+            return
+        }
+
+        val now = bridge.uptimeMillis()
+        val structuralChanged = snapshot.structuralKey != lastStructuralKey
+        if (!structuralChanged && running && isForegroundStarted && !foregroundStartPending &&
+            (now - lastPositionSyncAt) < positionSyncThrottleMs
+        ) {
+            return
+        }
+        lastStructuralKey = snapshot.structuralKey
+        lastPositionSyncAt = now
+
+        if (isForegroundStarted && !foregroundStartPending) {
+            bridge.applyActiveSnapshot(snapshot, forceNotification = structuralChanged)
+            return
+        }
+        if (foregroundStartPending) {
+            return
+        }
+
+        foregroundStartPending = true
+        val started = bridge.startForegroundServiceSync()
+        if (started) {
+            running = true
+        } else {
+            foregroundStartPending = false
+            running = false
+        }
+    }
+
+    fun onServiceCreated() {
+        isForegroundStarted = false
+    }
+
+    fun onStartCommand(
+        action: String?,
+        isVideoNow: Boolean,
+        bridge: MediaForegroundBridge,
+    ) {
+        val needsPromotion = foregroundStartPending || (action == MediaPlaybackService.ACTION_SYNC && !isForegroundStarted)
+        if (needsPromotion) {
+            val current = pendingSnapshot ?: bridge.currentAppSnapshot() ?: MediaSessionSnapshot()
+            val promoSnapshot = if (current.active) {
+                current
+            } else {
+                MediaSessionSnapshot(active = true, title = "PearTube")
+            }
+            val promoted = bridge.promoteToForeground(promoSnapshot)
+            foregroundStartPending = false
+            if (!promoted) {
+                running = false
+                isForegroundStarted = false
+                lastStructuralKey = ""
+                bridge.stopForegroundAndSelf(wasForeground = false)
+                return
+            }
+            isForegroundStarted = true
+            running = true
+        }
+
+        when (action) {
+            MediaPlaybackService.ACTION_STOP -> {
+                bridge.dispatchMediaAction(MediaAction.Stop)
+                stopNow(bridge)
+            }
+            MediaPlaybackService.ACTION_PLAY_PAUSE -> {
+                bridge.dispatchMediaAction(MediaAction.TogglePlayPause)
+                if (needsPromotion && pendingSnapshot?.active != true) {
+                    stopNow(bridge)
+                }
+            }
+            MediaPlaybackService.ACTION_PREV -> {
+                val act = if (isVideoNow) MediaAction.SkipBack else MediaAction.Previous
+                bridge.dispatchMediaAction(act)
+                if (needsPromotion && pendingSnapshot?.active != true) {
+                    stopNow(bridge)
+                }
+            }
+            MediaPlaybackService.ACTION_NEXT -> {
+                val act = if (isVideoNow) MediaAction.SkipForward else MediaAction.Next
+                bridge.dispatchMediaAction(act)
+                if (needsPromotion && pendingSnapshot?.active != true) {
+                    stopNow(bridge)
+                }
+            }
+            else -> {
+                val snapshot = pendingSnapshot ?: bridge.currentAppSnapshot() ?: MediaSessionSnapshot()
+                if (!snapshot.active) {
+                    stopNow(bridge)
+                } else {
+                    bridge.applyActiveSnapshot(snapshot, forceNotification = true)
+                }
+            }
+        }
+    }
+
+    fun onExternalStop(bridge: MediaForegroundBridge) {
+        pendingSnapshot = MediaSessionSnapshot(active = false)
+        lastStructuralKey = ""
+        lastPositionSyncAt = 0L
+        if (foregroundStartPending && !isForegroundStarted) {
+            return
+        }
+        stopNow(bridge)
+    }
+
+    fun onServiceDestroyed() {
+        running = false
+        isForegroundStarted = false
+        foregroundStartPending = false
+        lastStructuralKey = ""
+    }
+
+    private fun stopNow(bridge: MediaForegroundBridge) {
+        running = false
+        lastStructuralKey = ""
+        val wasForeground = isForegroundStarted
+        isForegroundStarted = false
+        bridge.stopForegroundAndSelf(wasForeground = wasForeground)
+    }
+}
+
 /**
  * Dedicated `mediaPlayback` foreground service owning Android's native [MediaSession],
  * lockscreen / notification shade [Notification.MediaStyle] controls, [AudioFocusRequest],
@@ -75,7 +259,6 @@ class MediaPlaybackService : Service() {
     private var focusContentType = AudioAttributes.CONTENT_TYPE_MUSIC
     private var pausedByTransientFocusLoss = false
     private var noisyReceiverRegistered = false
-    private var isForegroundStarted = false
 
     private var lastSnapshot: MediaSessionSnapshot = MediaSessionSnapshot()
     private var lastArtworkUrl: String? = null
@@ -123,6 +306,7 @@ class MediaPlaybackService : Service() {
     override fun onCreate() {
         super.onCreate()
         activeInstance = this
+        coordinator.onServiceCreated()
         audioManager = getSystemService(AudioManager::class.java)
         ensureChannel()
         initMediaSession()
@@ -130,31 +314,11 @@ class MediaPlaybackService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        when (intent?.action) {
-            ACTION_STOP -> {
-                appModelOrNull()?.dispatchMediaAction(MediaAction.Stop)
-                stopPlaybackForeground()
-                return START_NOT_STICKY
-            }
-            ACTION_PLAY_PAUSE -> {
-                appModelOrNull()?.dispatchMediaAction(MediaAction.TogglePlayPause)
-                return START_NOT_STICKY
-            }
-            ACTION_PREV -> {
-                val act = if (lastSnapshot.isVideo) MediaAction.SkipBack else MediaAction.Previous
-                appModelOrNull()?.dispatchMediaAction(act)
-                return START_NOT_STICKY
-            }
-            ACTION_NEXT -> {
-                val act = if (lastSnapshot.isVideo) MediaAction.SkipForward else MediaAction.Next
-                appModelOrNull()?.dispatchMediaAction(act)
-                return START_NOT_STICKY
-            }
-            else -> {
-                val snapshot = pendingSnapshot ?: appModelOrNull()?.currentMediaSnapshot() ?: MediaSessionSnapshot()
-                applySnapshot(snapshot, forceNotification = true)
-            }
-        }
+        coordinator.onStartCommand(
+            action = intent?.action,
+            isVideoNow = lastSnapshot.isVideo,
+            bridge = createBridge(this, this),
+        )
         return START_NOT_STICKY
     }
 
@@ -162,15 +326,16 @@ class MediaPlaybackService : Service() {
         if (activeInstance === this) {
             activeInstance = null
         }
-        running = false
-        lastStructuralKey = ""
+        coordinator.onServiceDestroyed()
         artworkJob?.cancel()
         unregisterNoisyReceiver()
         abandonAudioFocus()
         releaseWakeLock()
-        runCatching {
+        try {
             mediaSession?.isActive = false
             mediaSession?.release()
+        } catch (err: Exception) {
+            Log.w(TAG, "MediaSession release failed", err)
         }
         mediaSession = null
         serviceScope.cancel()
@@ -217,7 +382,7 @@ class MediaPlaybackService : Service() {
             override fun onStop() {
                 pausedByTransientFocusLoss = false
                 appModelOrNull()?.dispatchMediaAction(MediaAction.Stop)
-                stopPlaybackForeground()
+                coordinator.onExternalStop(createBridge(this@MediaPlaybackService, this@MediaPlaybackService))
             }
         })
         session.isActive = true
@@ -227,7 +392,7 @@ class MediaPlaybackService : Service() {
     private fun registerNoisyReceiver() {
         if (noisyReceiverRegistered) return
         val filter = IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY)
-        runCatching {
+        try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 registerReceiver(noisyReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
             } else {
@@ -235,21 +400,22 @@ class MediaPlaybackService : Service() {
                 registerReceiver(noisyReceiver, filter)
             }
             noisyReceiverRegistered = true
+        } catch (err: Exception) {
+            Log.w(TAG, "registerReceiver(ACTION_AUDIO_BECOMING_NOISY) failed", err)
         }
     }
 
     private fun unregisterNoisyReceiver() {
         if (!noisyReceiverRegistered) return
         noisyReceiverRegistered = false
-        runCatching { unregisterReceiver(noisyReceiver) }
+        try {
+            unregisterReceiver(noisyReceiver)
+        } catch (err: Exception) {
+            Log.w(TAG, "unregisterReceiver(ACTION_AUDIO_BECOMING_NOISY) failed", err)
+        }
     }
 
-    internal fun applySnapshot(snapshot: MediaSessionSnapshot, forceNotification: Boolean = false) {
-        if (!snapshot.active) {
-            stopPlaybackForeground()
-            return
-        }
-
+    internal fun applyActiveSnapshot(snapshot: MediaSessionSnapshot, forceNotification: Boolean = false) {
         val structureChanged = snapshot.structuralKey != lastSnapshot.structuralKey
         lastSnapshot = snapshot
 
@@ -277,8 +443,27 @@ class MediaPlaybackService : Service() {
         refreshArtworkIfNeeded(snapshot.artworkUrl)
         updateMediaSession(snapshot)
 
-        if (forceNotification || structureChanged || !isForegroundStarted) {
-            postNotification(snapshot)
+        if (forceNotification || structureChanged) {
+            notifyUpdated(snapshot)
+        }
+    }
+
+    internal fun promoteToForeground(snapshot: MediaSessionSnapshot): Boolean {
+        val notification = buildNotification(snapshot)
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK,
+                )
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+            true
+        } catch (err: Exception) {
+            Log.w(TAG, "startForeground failed for media playback service", err)
+            false
         }
     }
 
@@ -301,7 +486,9 @@ class MediaPlaybackService : Service() {
             if (bmp != null && lastArtworkUrl == url && lastSnapshot.active) {
                 loadedArtwork = bmp
                 updateMediaSession(lastSnapshot)
-                postNotification(lastSnapshot)
+                if (coordinator.isForegroundStarted) {
+                    notifyUpdated(lastSnapshot)
+                }
             }
         }
     }
@@ -348,28 +535,13 @@ class MediaPlaybackService : Service() {
         }
     }
 
-    private fun postNotification(snapshot: MediaSessionSnapshot) {
+    private fun notifyUpdated(snapshot: MediaSessionSnapshot) {
         val notification = buildNotification(snapshot)
-        if (!isForegroundStarted) {
-            try {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    startForeground(
-                        NOTIFICATION_ID,
-                        notification,
-                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK,
-                    )
-                } else {
-                    startForeground(NOTIFICATION_ID, notification)
-                }
-                isForegroundStarted = true
-            } catch (_: Exception) {
-                // Android 12+ may restrict starting a foreground service while already backgrounded.
-                val nm = getSystemService(NotificationManager::class.java)
-                runCatching { nm?.notify(NOTIFICATION_ID, notification) }
-            }
-        } else {
-            val nm = getSystemService(NotificationManager::class.java)
-            runCatching { nm?.notify(NOTIFICATION_ID, notification) }
+        val nm = getSystemService(NotificationManager::class.java) ?: return
+        try {
+            nm.notify(NOTIFICATION_ID, notification)
+        } catch (err: Exception) {
+            Log.w(TAG, "NotificationManager.notify failed", err)
         }
     }
 
@@ -470,7 +642,12 @@ class MediaPlaybackService : Service() {
             .build()
         focusRequest = req
         focusContentType = desiredType
-        val result = runCatching { am.requestAudioFocus(req) }.getOrDefault(AudioManager.AUDIOFOCUS_REQUEST_FAILED)
+        val result = try {
+            am.requestAudioFocus(req)
+        } catch (err: Exception) {
+            Log.w(TAG, "requestAudioFocus failed", err)
+            AudioManager.AUDIOFOCUS_REQUEST_FAILED
+        }
         hasAudioFocus = result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
     }
 
@@ -479,14 +656,22 @@ class MediaPlaybackService : Service() {
         val req = focusRequest ?: return
         hasAudioFocus = false
         focusRequest = null
-        runCatching { am.abandonAudioFocusRequest(req) }
+        try {
+            am.abandonAudioFocusRequest(req)
+        } catch (err: Exception) {
+            Log.w(TAG, "abandonAudioFocusRequest failed", err)
+        }
     }
 
     private fun acquireWakeLock() {
         val existing = wakeLock
         if (existing != null) {
             if (!existing.isHeld) {
-                runCatching { existing.acquire(WAKE_LOCK_TIMEOUT_MS) }
+                try {
+                    existing.acquire(WAKE_LOCK_TIMEOUT_MS)
+                } catch (err: Exception) {
+                    Log.w(TAG, "WakeLock.acquire failed", err)
+                }
             }
             return
         }
@@ -495,28 +680,41 @@ class MediaPlaybackService : Service() {
             setReferenceCounted(false)
         }
         wakeLock = lock
-        runCatching { lock.acquire(WAKE_LOCK_TIMEOUT_MS) }
+        try {
+            lock.acquire(WAKE_LOCK_TIMEOUT_MS)
+        } catch (err: Exception) {
+            Log.w(TAG, "WakeLock.acquire failed", err)
+        }
     }
 
     private fun releaseWakeLock() {
         val lock = wakeLock ?: return
         wakeLock = null
         if (lock.isHeld) {
-            runCatching { lock.release() }
+            try {
+                lock.release()
+            } catch (err: Exception) {
+                Log.w(TAG, "WakeLock.release failed", err)
+            }
         }
     }
 
-    private fun stopPlaybackForeground() {
-        running = false
-        lastStructuralKey = ""
+    internal fun stopPlaybackForeground(wasForeground: Boolean) {
         lastSnapshot = MediaSessionSnapshot()
         pausedByTransientFocusLoss = false
         abandonAudioFocus()
         releaseWakeLock()
-        runCatching { mediaSession?.isActive = false }
-        if (isForegroundStarted) {
-            isForegroundStarted = false
-            runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+        try {
+            mediaSession?.isActive = false
+        } catch (err: Exception) {
+            Log.w(TAG, "MediaSession deactivate failed", err)
+        }
+        if (wasForeground) {
+            try {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+            } catch (err: Exception) {
+                Log.w(TAG, "stopForeground failed", err)
+            }
         }
         stopSelf()
     }
@@ -538,65 +736,73 @@ class MediaPlaybackService : Service() {
     }
 
     companion object {
+        private const val TAG = "MediaPlaybackService"
         private const val CHANNEL_ID = "peartube_media_playback"
         private const val NOTIFICATION_ID = 4103
         private const val WAKE_LOCK_TIMEOUT_MS = 4 * 60 * 60_000L
         private const val POSITION_SYNC_THROTTLE_MS = 2_500L
 
-        private const val ACTION_SYNC = "com.peartube.app.action.MEDIA_SYNC"
-        private const val ACTION_PLAY_PAUSE = "com.peartube.app.action.MEDIA_PLAY_PAUSE"
-        private const val ACTION_PREV = "com.peartube.app.action.MEDIA_PREV"
-        private const val ACTION_NEXT = "com.peartube.app.action.MEDIA_NEXT"
-        private const val ACTION_STOP = "com.peartube.app.action.MEDIA_STOP"
+        internal const val ACTION_SYNC = "com.peartube.app.action.MEDIA_SYNC"
+        internal const val ACTION_PLAY_PAUSE = "com.peartube.app.action.MEDIA_PLAY_PAUSE"
+        internal const val ACTION_PREV = "com.peartube.app.action.MEDIA_PREV"
+        internal const val ACTION_NEXT = "com.peartube.app.action.MEDIA_NEXT"
+        internal const val ACTION_STOP = "com.peartube.app.action.MEDIA_STOP"
 
         @Volatile
         private var activeInstance: MediaPlaybackService? = null
-        @Volatile
-        private var pendingSnapshot: MediaSessionSnapshot? = null
-        @Volatile
-        private var running = false
-        @Volatile
-        private var lastStructuralKey = ""
-        @Volatile
-        private var lastPositionSyncAt = 0L
+
+        private val coordinator = MediaForegroundCoordinator(POSITION_SYNC_THROTTLE_MS)
+
+        private fun createBridge(
+            context: Context,
+            service: MediaPlaybackService?,
+        ): MediaForegroundBridge = object : MediaForegroundBridge {
+            override fun startForegroundServiceSync(): Boolean {
+                val intent = Intent(context, MediaPlaybackService::class.java).setAction(ACTION_SYNC)
+                return try {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        context.startForegroundService(intent)
+                    } else {
+                        context.startService(intent)
+                    }
+                    true
+                } catch (err: Exception) {
+                    Log.w(TAG, "startForegroundService failed", err)
+                    false
+                }
+            }
+
+            override fun stopServiceDirect() {
+                try {
+                    context.stopService(Intent(context, MediaPlaybackService::class.java))
+                } catch (err: Exception) {
+                    Log.w(TAG, "stopService failed", err)
+                }
+            }
+
+            override fun promoteToForeground(snapshot: MediaSessionSnapshot): Boolean =
+                service?.promoteToForeground(snapshot) ?: false
+
+            override fun applyActiveSnapshot(snapshot: MediaSessionSnapshot, forceNotification: Boolean) {
+                service?.applyActiveSnapshot(snapshot, forceNotification = forceNotification)
+            }
+
+            override fun stopForegroundAndSelf(wasForeground: Boolean) {
+                service?.stopPlaybackForeground(wasForeground)
+            }
+
+            override fun dispatchMediaAction(action: MediaAction) {
+                service?.appModelOrNull()?.dispatchMediaAction(action)
+            }
+
+            override fun currentAppSnapshot(): MediaSessionSnapshot? =
+                service?.appModelOrNull()?.currentMediaSnapshot()
+
+            override fun uptimeMillis(): Long = SystemClock.uptimeMillis()
+        }
 
         fun sync(context: Context, snapshot: MediaSessionSnapshot) {
-            pendingSnapshot = snapshot
-            if (!snapshot.active) {
-                if (running || activeInstance != null) {
-                    running = false
-                    lastStructuralKey = ""
-                    lastPositionSyncAt = 0L
-                    activeInstance?.applySnapshot(snapshot)
-                        ?: runCatching { context.stopService(Intent(context, MediaPlaybackService::class.java)) }
-                }
-                return
-            }
-
-            val now = SystemClock.uptimeMillis()
-            val structuralChanged = snapshot.structuralKey != lastStructuralKey
-            if (!structuralChanged && running && (now - lastPositionSyncAt) < POSITION_SYNC_THROTTLE_MS) {
-                return
-            }
-            lastStructuralKey = snapshot.structuralKey
-            lastPositionSyncAt = now
-
-            val instance = activeInstance
-            if (instance != null && running) {
-                instance.applySnapshot(snapshot, forceNotification = structuralChanged)
-                return
-            }
-
-            val intent = Intent(context, MediaPlaybackService::class.java).setAction(ACTION_SYNC)
-            val started = runCatching {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    context.startForegroundService(intent)
-                } else {
-                    context.startService(intent)
-                }
-                true
-            }.getOrDefault(false)
-            running = started
+            coordinator.onSync(snapshot, createBridge(context, activeInstance))
         }
     }
 }

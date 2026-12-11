@@ -1,13 +1,4 @@
-import {
-  createReadStream,
-  mkdtempSync,
-  readdirSync,
-  readFileSync,
-  writeFileSync,
-  renameSync,
-  rmSync,
-  statSync
-} from 'node:fs'
+import { createReadStream, mkdtempSync, readdirSync, rmSync, statSync } from 'node:fs'
 import { randomUUID, randomBytes } from 'node:crypto'
 import { dirname, join } from 'node:path'
 import b4a from 'b4a'
@@ -21,6 +12,7 @@ import {
   mergeHeaders,
   waitAbortable
 } from './acquire-http.js'
+import { readJsonState, writeJsonState } from './state-file.js'
 import { logger } from '#logger'
 
 // Jobs hold private source URLs and auth headers, so they stay collared inside a 0600 file and
@@ -70,9 +62,9 @@ export function createAcquirer(
   }
   let jobs = []
   try {
-    jobs = JSON.parse(readFileSync(file, 'utf8'))
+    jobs = readJsonState(file, { onMissing: () => [], validate: Array.isArray })
   } catch (err) {
-    if (err?.code !== 'ENOENT') logger.debug('acquire jobs load failed:', err?.message || err)
+    logger.error('acquire jobs load failed:', err?.message || err)
   }
   for (const job of jobs) {
     if (
@@ -92,8 +84,7 @@ export function createAcquirer(
 
   function save() {
     if (closed) return
-    writeFileSync(file + '.tmp', JSON.stringify(jobs), { mode: 0o600 })
-    renameSync(file + '.tmp', file)
+    writeJsonState(file, jobs, { mode: 0o600, spaces: 0 })
   }
 
   const { openSource, readResumable } = createResumableHttp({
@@ -541,7 +532,11 @@ export function createAcquirer(
       next()
     },
     close() {
-      save()
+      try {
+        save()
+      } catch (err) {
+        logger.warn('acquire close save failed:', err?.message || err)
+      }
       closed = true
       for (const controller of running.values()) controller.abort()
     }

@@ -1,7 +1,8 @@
 // What every source provider shares about the staging (import) folder: how an album folder is named and pinned, and
 // how the files a relay put there itself are told from the owner's.
-import { readFileSync, statSync, writeFileSync } from 'node:fs'
+import { statSync } from 'node:fs'
 import { basename, extname, join } from 'node:path'
+import { readJsonState, writeJsonState } from '../state-file.js'
 
 // A mirror told which album it fills pins its folder to that release in this dot file (skipped by the media walk);
 // the importer then announces every file in the folder under it, whatever the files' tags say. Source bytes are never
@@ -10,19 +11,24 @@ import { basename, extname, join } from 'node:path'
 export const ALBUM_PIN = '.peartube-album.json'
 // `yt:`, `sc:`, and `rmb:` are source-provider namespaces: an album saved from them never answers for an
 // `mb:`/`discogs:`/`album:` release, so nobody asking for a release is handed a lossy copy.
-export const RELEASE_ID = /^(mb:[0-9a-f]{32}|discogs:r\d{1,12}|album:[0-9a-f]{20}|yt:[0-9a-f]{20}|sc:[0-9a-f]{20}|rmb:[0-9a-f]{20})$/
+export const RELEASE_ID =
+  /^(mb:[0-9a-f]{32}|discogs:r\d{1,12}|album:[0-9a-f]{20}|yt:[0-9a-f]{20}|sc:[0-9a-f]{20}|rmb:[0-9a-f]{20})$/
 // The files this relay mirrored into an album folder, by name, in this dot file. Deleting an entry deletes its file
 // only when the file is listed here (or sits in `<storage>/staging`, where nothing else writes): a file the owner put
 // in the import folder is theirs, and only its announce goes.
 export const MIRRORED_LIST = '.peartube-mirrored.json'
 
 // `<dir>/<name>`, or `<stem> (2)<ext>`… when that name is taken: a mirror never overwrites a file already there.
-export function freePath (dir, name) {
+export function freePath(dir, name) {
   const ext = extname(name)
   const stem = basename(name, ext)
   let candidate = join(dir, name)
   for (let n = 2; n < 1000; n++) {
-    try { statSync(candidate) } catch { return candidate }
+    try {
+      statSync(candidate)
+    } catch {
+      return candidate
+    }
     candidate = join(dir, `${stem} (${n})${ext}`)
   }
   return candidate
@@ -30,7 +36,7 @@ export function freePath (dir, name) {
 
 // `s` cut to at most `max` UTF-8 bytes, between characters. A file name is limited in bytes (255 on most
 // filesystems), not in characters: 84 Chinese characters are 252 bytes.
-export function clipBytes (s, max) {
+export function clipBytes(s, max) {
   let bytes = 0
   let out = ''
   for (const ch of s) {
@@ -44,23 +50,27 @@ export function clipBytes (s, max) {
 
 // One folder or file name: at most 140 characters and 180 bytes, which leaves room for a track number, an
 // extension, a `[YouTube]` marker and a ` (2)` suffix under 255 bytes.
-export function safeSegment (raw, fallback) {
-  const clean = clipBytes(String(raw || '')
-    .replace(/[/\\:*?"<>|\x00-\x1f]+/g, ' ')
-    .replace(/^[.@\s]+/, '')
-    .replace(/\s+/g, ' ')
-    .trim()
-    .slice(0, 140), 180)
-    .replace(/[.\s]+$/, '')
+export function safeSegment(raw, fallback) {
+  const clean = clipBytes(
+    String(raw || '')
+      .replace(/[/\\:*?"<>|\x00-\x1f]+/g, ' ')
+      .replace(/^[.@\s]+/, '')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 140),
+    180
+  ).replace(/[.\s]+$/, '')
   return clean || fallback
 }
 
-export function formatAlbumDir ({ artist, album, year, fallbackTitle }) {
+export function formatAlbumDir({ artist, album, year, fallbackTitle }) {
   if (artist && album) {
     return safeSegment(`${artist} - ${album}${year ? ` (${year})` : ''}`, 'Mirrored Album')
   }
   if (fallbackTitle) {
-    const clean = String(fallbackTitle).replace(/\s*·\s*/g, ' - ').trim()
+    const clean = String(fallbackTitle)
+      .replace(/\s*·\s*/g, ' - ')
+      .trim()
     return safeSegment(clean, 'Mirrored Album')
   }
   if (album) {
@@ -70,10 +80,12 @@ export function formatAlbumDir ({ artist, album, year, fallbackTitle }) {
 }
 
 // Adds `names` to the folder's list of files this relay mirrored (MIRRORED_LIST), which deletion reads.
-export function noteMirrored (dir, names) {
+export function noteMirrored(dir, names) {
   const file = join(dir, MIRRORED_LIST)
-  let list = []
-  try { list = JSON.parse(readFileSync(file, 'utf8')) } catch {}
-  const next = [...new Set([...(Array.isArray(list) ? list : []), ...names])]
-  writeFileSync(file, JSON.stringify(next) + '\n')
+  const list = readJsonState(file, {
+    onMissing: () => [],
+    validate: (val) => Array.isArray(val)
+  })
+  const next = [...new Set([...list, ...names])]
+  writeJsonState(file, next, { spaces: 0 })
 }

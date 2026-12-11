@@ -172,7 +172,13 @@ function quarantineOrRecordError(filePath, now) {
  */
 export function readJsonState(
   filePath,
-  { onMissing = () => null, validate = null, now = Date.now } = {}
+  {
+    onMissing = () => null,
+    validate = null,
+    now = Date.now,
+    quarantine = true,
+    allowEmpty = false
+  } = {}
 ) {
   const key = stateKey(filePath)
   let rawBytes
@@ -194,6 +200,10 @@ export function readJsonState(
   let parsed
   try {
     const rawText = decodeUtf8Strict(rawBytes)
+    if (allowEmpty && !rawText.trim()) {
+      blockedPaths.delete(key)
+      return typeof onMissing === 'function' ? onMissing() : onMissing
+    }
     parsed = JSON.parse(rawText)
     if (validate) {
       const ok = validate(parsed)
@@ -203,10 +213,15 @@ export function readJsonState(
     }
   } catch (err) {
     blockedPaths.add(key)
-    const { quarantinePath, quarantineError } = quarantineOrRecordError(filePath, now)
-    const where = quarantinePath
-      ? ` (moved aside to ${quarantinePath})`
-      : ' (quarantine failed; file kept in place)'
+    const { quarantinePath, quarantineError } = quarantine
+      ? quarantineOrRecordError(filePath, now)
+      : { quarantinePath: null, quarantineError: null }
+    let where = ' (file kept in place)'
+    if (quarantine) {
+      where = quarantinePath
+        ? ` (moved aside to ${quarantinePath})`
+        : ' (quarantine failed; file kept in place)'
+    }
     throw new StateFileError(
       'STATE_FILE_CORRUPT',
       `Corrupt state file ${filePath}${where}: ${err?.message || String(err)}`,

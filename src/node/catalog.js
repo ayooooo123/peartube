@@ -12,6 +12,24 @@ import {
 } from '../protocol.js'
 import { applied } from './channel.js'
 
+export function isStreamableAnnounce(entry) {
+  if (!entry || entry.type !== 'announce') return false
+  if (!str(entry.blobs, HEX64)) return false
+  if (!Number.isSafeInteger(entry.size) || entry.size <= 0) return false
+  const blob = entry.blob
+  if (!blob || typeof blob !== 'object') return false
+  return (
+    Number.isSafeInteger(blob.blockOffset) &&
+    blob.blockOffset >= 0 &&
+    Number.isSafeInteger(blob.blockLength) &&
+    blob.blockLength > 0 &&
+    Number.isSafeInteger(blob.byteOffset) &&
+    blob.byteOffset >= 0 &&
+    Number.isSafeInteger(blob.byteLength) &&
+    blob.byteLength > 0
+  )
+}
+
 export function createCatalog(ctx) {
   const ephemeralWatches = new Map()
   const MAX_WATCHES = 32
@@ -105,6 +123,7 @@ export function createCatalog(ctx) {
     const diskToProbe = []
     const seenBlobs = new Set()
     for (const r of raw) {
+      if (!isStreamableAnnounce(r.entry)) continue
       const h = r.entry.blobs
       if (seenBlobs.has(h) || ctx.blobs.ownedBlobs.has(h)) continue
       seenBlobs.add(h)
@@ -183,6 +202,7 @@ export function createCatalog(ctx) {
       return false
     }
     for (const { key, entry, source, sourceKind } of raw) {
+      if (!isStreamableAnnounce(entry)) continue
       const isPrivateEntry = Boolean(entry.wrappedKey)
       const vk = isPrivateEntry ? ctx.blobs.resolveVideoKey(entry, source) : null
       const locked = Boolean(isPrivateEntry && !vk)

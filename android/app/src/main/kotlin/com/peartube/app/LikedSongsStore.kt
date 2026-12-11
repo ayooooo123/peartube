@@ -81,13 +81,14 @@ data class SavedSongRecord(
      * streamable [TrackItem] that [MusicPlayerController] resolves on demand.
      */
     fun toPlayableTrackItem(catalog: LibraryCatalog): TrackItem {
+        val playableTracks = catalog.allTracks.filter { isPlayableMusicEntry(it.entry) }
         val byKey = entryKey.takeIf { it.isNotBlank() }?.let { key ->
-            catalog.allTracks.firstOrNull { it.entry.key == key }
+            playableTracks.firstOrNull { it.entry.key == key }
         }
         val bySig = if (byKey == null && artist.isNotBlank() && title.isNotBlank()) {
             val targetArtist = fold(artist)
             val targetTitle = fold(title)
-            catalog.allTracks
+            playableTracks
                 .filter { fold(it.artist) == targetArtist && fold(it.name) == targetTitle }
                 .sortedWith(
                     compareByDescending<TrackRow> { isSaved(it.entry) }

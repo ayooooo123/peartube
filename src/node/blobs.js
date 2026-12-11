@@ -13,6 +13,7 @@ import { unwrapVideoKey, wrapVideoKey } from '../mnemonic.js'
 import { logger } from '#logger'
 import { readJsonState, writeJsonState } from '../state-file.js'
 import { collectKnownSystemDiscs } from './storage-breakdown.js'
+import { isStreamableAnnounce } from './catalog.js'
 import {
   BLOB_BLOCK_SIZE,
   HEX64,
@@ -2086,6 +2087,9 @@ export async function createBlobs(ctx) {
         !writer || !writer.id || (resumed && !writer.id.blockMap)
           ? { blockOffset: 0, byteOffset: 0, blockLength: core.length, byteLength: core.byteLength }
           : writer.id
+      if (!(size > 0) || !(blob.blockLength > 0) || !(blob.byteLength > 0)) {
+        throw new Error(`Empty media stream for ${id}`)
+      }
       registerOwned(keyHex, { length: core.length, byteLength: core.byteLength })
       if (videoKey) {
         encryptedBlobs.set(keyHex, { source: ctx.channel.primaryKey, epoch: ep, wrappedKey })
@@ -2152,7 +2156,7 @@ export async function createBlobs(ctx) {
     const op = source
       ? await put(metaOrOp, source)
       : decodeOp(JSON.stringify({ ...metaOrOp, type: 'announce' }))
-    if (!op || op.type !== 'announce') throw new Error('Invalid channel announce payload')
+    if (!isStreamableAnnounce(op)) throw new Error('Invalid channel announce payload')
     await ctx.channel.append(op)
     if (isOwnedBlob(op.blobs)) ctx.net.announceContent(op.blobs)
     const writerHex = b4a.toString(ctx.channel.channel.local.key, 'hex')

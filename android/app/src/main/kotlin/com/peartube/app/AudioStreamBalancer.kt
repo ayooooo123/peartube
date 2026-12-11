@@ -19,14 +19,26 @@ enum class AudioStreamSource(val id: String, val label: String) {
     companion object {
         fun fromId(id: String): AudioStreamSource? =
             entries.firstOrNull { it.id.equals(id.trim(), ignoreCase = true) }
+
+        /**
+         * Third-party text-search fallback sources that are disabled for original-track
+         * resolution so PearTube never plays a cover, stem, click track, or remix while
+         * claiming to play the original recording.
+         */
+        val DISABLED_FALLBACK_SOURCE_IDS: Set<String> = setOf(
+            BANDCAMP.id,
+            SOUNDCLOUD.id,
+            AUDIUS.id,
+            ODYSEE.id,
+        )
     }
 }
 
 /**
- * Health-tracked multi-source circuit breaker and load balancer for external audio streams.
+ * Health-tracked circuit breaker for external audio streams (YouTube and Home Relay).
  *
  * Prevents hammering YouTube's InnerTube `/player` API when an egress IP is bot-checked,
- * routes around degraded providers automatically, and recovers once cooldowns expire.
+ * routes to the user's configured Home Relay when available, and recovers once cooldowns expire.
  */
 internal object AudioStreamBalancer {
     private data class SourceHealth(
@@ -114,29 +126,6 @@ internal object AudioStreamBalancer {
         }
     }
 
-    /**
-     * Returns fallback non-YouTube audio sources ordered by live health (healthy & proven
-     * sources first, natural quality order Bandcamp -> SoundCloud -> Audius -> Odysee on ties).
-     */
-    fun orderedFallbackSources(
-        excludeSources: Set<AudioStreamSource> = emptySet(),
-        nowMs: Long = System.currentTimeMillis(),
-    ): List<AudioStreamSource> {
-        val base = listOf(
-            AudioStreamSource.BANDCAMP,
-            AudioStreamSource.SOUNDCLOUD,
-            AudioStreamSource.AUDIUS,
-            AudioStreamSource.ODYSEE,
-        )
-        return base
-            .filter { it !in excludeSources && isAvailable(it, nowMs) }
-            .sortedWith(
-                compareBy<AudioStreamSource> { health[it]?.consecutiveFailures ?: 0 }
-                    .thenByDescending { health[it]?.successCount ?: 0L }
-                    .thenBy { base.indexOf(it) },
-            )
-    }
-
     fun clearCooldowns() {
         health.clear()
         lastProbeAtMs.set(0L)
@@ -144,21 +133,37 @@ internal object AudioStreamBalancer {
 }
 
 /**
- * Strict artist/title/duration relevance check used across YouTube fallback, SoundCloud,
- * Audius, and Odysee so obscure tracks never silently resolve to unrelated songs or covers.
+ * Strict symmetric artist/title/duration relevance check used when mapping metadata-only
+ * tracks (no `videoId`) onto YouTube Music / YouTube search results so obscure tracks never
+ * resolve to stems, click tracks, remixes, mashups, or covers.
  */
 internal object TrackMatchVerifier {
     private val STOP_WORDS = setOf(
         "the", "and", "for", "with", "feat", "ft", "featuring", "official", "audio",
         "video", "music", "lyric", "lyrics", "hd", "hq", "4k", "remaster", "remastered",
-        "version", "edit", "explicit", "clean", "topic", "vevo", "records", "album",
+        "version", "explicit", "clean", "topic", "vevo", "records", "album",
+    )
+
+    private val TITLE_NOISE_WORDS = setOf(
+        "the", "a", "an", "and", "of", "feat", "ft", "featuring", "official", "audio",
+        "video", "music", "lyric", "lyrics", "hd", "hq", "4k", "remaster", "remastered",
+        "version", "explicit", "clean", "topic", "vevo", "records", "album",
+    )
+
+    private val PART_TOKENS = setOf(
+        "ii", "iii", "iv", "v", "vi", "vii", "viii", "ix", "x", "pt", "part",
     )
 
     private val UNWANTED_VARIANT_MARKERS = listOf(
         "drum solo", "drum cover", "guitar cover", "bass cover", "piano cover", "vocal cover",
-        "karaoke", "instrumental", "tutorial", "how to play", "lesson", "reaction",
-        "nightcore", "sped up", "slowed", "8d audio", "remix", "mashup", "tribute",
-        "full album", "live @", "live at ", "concert", "unplugged", "acoustic cover",
+        "cover", "covers", "karaoke", "instrumental", "instrumentals",
+        "stems", "stem", "clicktrack", "click track", "backing track", "multitrack",
+        "acapella", "a cappella", "tutorial", "how to play", "lesson", "reaction",
+        "nightcore", "sped up", "slowed", "8d audio", "8-bit", "8 bit", "lullaby",
+        "remix", "remixes", "re-mix", "re mix", "beat edit", "bootleg", "flip",
+        "mashup", "medley", "parody", "tribute", "full album", "live", "concert",
+        "unplugged", "acoustic", "demo", "demos", "reprise", "excerpt", "preview",
+        "snippet", "teaser", "orchestral", "symphonic", "string quartet", "lo-fi", "lofi",
     )
 
     private val NOISE_PARENS_RE = Regex(
@@ -167,6 +172,8 @@ internal object TrackMatchVerifier {
     )
 
     private val TOKEN_SPLIT_RE = Regex("""[^a-z0-9]+""")
+
+    private val TITLE_SEPARATORS = listOf(" - ", " – ", " — ", " | ", ": ")
 
     internal fun cleanTitleForQuery(rawTitle: String): String {
         val stripped = NOISE_PARENS_RE.replace(rawTitle, " ").trim()
@@ -185,6 +192,64 @@ internal object TrackMatchVerifier {
             .distinct()
     }
 
+    private fun isPartOrNumberToken(tok: String): Boolean =
+        tok.isNotEmpty() && (tok.all { it.isDigit() } || tok in PART_TOKENS)
+
+    private fun titleTokensAndParts(raw: String): Pair<List<String>, Set<String>> {
+        val cleaned = NOISE_PARENS_RE.replace(raw.lowercase(Locale.ROOT), " ")
+        val out = ArrayList<String>()
+        val seen = HashSet<String>()
+        val parts = HashSet<String>()
+        for (rawTok in TOKEN_SPLIT_RE.split(cleaned)) {
+            val tok = rawTok.trim()
+            if (tok.isEmpty() || tok in TITLE_NOISE_WORDS) continue
+            if (tok.length >= 2 || tok.all { it.isDigit() }) {
+                if (isPartOrNumberToken(tok)) parts.add(tok)
+                if (seen.add(tok)) out.add(tok)
+            }
+        }
+        return out to parts
+    }
+
+    private fun stripArtistFromCandTitle(candTitle: String, artistTokens: List<String>): String {
+        if (artistTokens.isEmpty()) return candTitle
+        for (sep in TITLE_SEPARATORS) {
+            val idx = candTitle.indexOf(sep)
+            if (idx <= 0) continue
+            val left = candTitle.substring(0, idx)
+            val right = candTitle.substring(idx + sep.length)
+            val leftToks = meaningfulTokens(left).toSet()
+            val rightToks = meaningfulTokens(right).toSet()
+            val leftIsArtist = leftToks.isNotEmpty() &&
+                artistTokens.all { it in leftToks } &&
+                leftToks.size <= artistTokens.size + 2
+            if (leftIsArtist && right.trim().isNotEmpty()) {
+                return right.trim()
+            }
+            val rightIsArtist = rightToks.isNotEmpty() &&
+                artistTokens.all { it in rightToks } &&
+                rightToks.size <= artistTokens.size + 2
+            if (rightIsArtist && left.trim().isNotEmpty()) {
+                return left.trim()
+            }
+        }
+        return candTitle
+    }
+
+    private fun containsWordPhrase(haystack: String, phrase: String): Boolean {
+        var start = 0
+        while (start <= haystack.length - phrase.length) {
+            val idx = haystack.indexOf(phrase, start)
+            if (idx < 0) return false
+            val beforeOk = idx == 0 || !haystack[idx - 1].isLetterOrDigit()
+            val end = idx + phrase.length
+            val afterOk = end == haystack.length || !haystack[end].isLetterOrDigit()
+            if (beforeOk && afterOk) return true
+            start = end
+        }
+        return false
+    }
+
     fun isStrongMatch(
         targetArtist: String,
         targetTitle: String,
@@ -199,12 +264,17 @@ internal object TrackMatchVerifier {
         val cArtist = candArtist.trim()
         if (cTitle.isEmpty()) return false
 
-        // Duration guard: reject short snippets (< 45s unless target is short) and huge mixes.
+        // Duration guard: reject short snippets and huge mixes.
         if (candDurationSec > 0) {
-            val minDur = if (expectedDurationSec in 1..60) 15 else 45
+            val minFloor = if (expectedDurationSec in 1..60) 15 else 45
+            val minDur = if (expectedDurationSec > 60) {
+                maxOf(Math.round(expectedDurationSec * 0.65).toInt(), minFloor)
+            } else {
+                minFloor
+            }
             if (candDurationSec < minDur) return false
             if (expectedDurationSec > 0) {
-                val maxDur = maxOf(expectedDurationSec * 2 + 60, expectedDurationSec + 300)
+                val maxDur = maxOf(Math.round(expectedDurationSec * 1.45).toInt(), expectedDurationSec + 60)
                 if (candDurationSec > maxDur) return false
             } else if (candDurationSec > 900) {
                 return false
@@ -214,42 +284,52 @@ internal object TrackMatchVerifier {
         val combinedTargetLow = "$tArtist $tTitle".lowercase(Locale.ROOT)
         val combinedCandLow = "$cArtist $cTitle".lowercase(Locale.ROOT)
 
-        // Reject covers, drum solos, remixes, karaoke, tutorials unless the user asked for one.
+        // Reject covers, stems, click tracks, remixes, beat edits, mashups, karaoke, live unless requested.
         for (marker in UNWANTED_VARIANT_MARKERS) {
-            if (marker in combinedCandLow && marker !in combinedTargetLow) {
+            if (containsWordPhrase(combinedCandLow, marker) && !containsWordPhrase(combinedTargetLow, marker)) {
                 return false
             }
         }
 
-        val candAllTokens = meaningfulTokens("$cArtist $cTitle").toSet()
-        val candTitleTokens = meaningfulTokens(cTitle).toSet()
-        if (candAllTokens.isEmpty()) return false
-
-        // 1. Title check: candidate title must cover target title tokens.
-        val titleTokens = meaningfulTokens(tTitle)
-        if (titleTokens.isNotEmpty()) {
-            // Distinguishing numeric tokens (e.g. "1903" in "Paper Planes II: 1903") must match.
-            val targetNumbers = titleTokens.filter { it.all(Char::isDigit) && it.length >= 2 }
-            if (targetNumbers.any { it !in candAllTokens }) return false
-
-            val hits = titleTokens.count { it in candTitleTokens || it in candAllTokens }
-            val required = when {
-                titleTokens.size <= 2 -> titleTokens.size
-                titleTokens.size == 3 -> 2
-                else -> ((titleTokens.size * 3) + 3) / 4 // >= 75%
-            }
-            if (hits < required) return false
-        }
-
-        // 2. Artist check: primary artist tokens must appear in candidate artist or title.
+        // 1. Artist check: primary artist tokens must appear in candidate artist or title.
         val primaryArtist = ExternalDiscoveryApi.extractPrimaryArtist(tArtist).ifBlank { tArtist }
         val artistTokens = meaningfulTokens(primaryArtist)
         if (artistTokens.isNotEmpty()) {
-            val hits = artistTokens.count { it in candAllTokens }
-            val required = if (artistTokens.size <= 2) artistTokens.size else (artistTokens.size + 1) / 2
+            val candAll = meaningfulTokens(combinedCandLow).toSet()
+            val hits = artistTokens.count { it in candAll }
+            val required = if (artistTokens.size <= 3) artistTokens.size else ((artistTokens.size * 3) + 3) / 4
             if (hits < required) return false
         }
 
-        return true
+        // 2. Symmetric title verification against candidate title only.
+        val (targetTitleTokens, targetParts) = titleTokensAndParts(tTitle)
+        if (targetTitleTokens.isEmpty()) return false
+        val strippedCandTitle = stripArtistFromCandTitle(cTitle, artistTokens)
+        val (candTitleTokensList, rawCandParts) = titleTokensAndParts(strippedCandTitle)
+        val artistTokenSet = artistTokens.toSet()
+        val targetTitleSet = targetTitleTokens.toSet()
+        val candTitleTokens = candTitleTokensList
+            .filter { it in targetTitleSet || it !in artistTokenSet }
+            .toSet()
+        if (candTitleTokens.isEmpty()) return false
+
+        val candParts = rawCandParts.filterTo(HashSet()) { it in candTitleTokens }
+        if (targetParts != candParts) return false
+
+        val titleHits = targetTitleTokens.count { it in candTitleTokens }
+        val requiredTitleHits = if (targetTitleTokens.size <= 4) {
+            targetTitleTokens.size
+        } else {
+            ((targetTitleTokens.size * 85) + 99) / 100
+        }
+        if (titleHits < requiredTitleHits) return false
+
+        val extraTitleTokens = candTitleTokens.count { it !in targetTitleSet }
+        val maxExtraTitle = when (targetTitleTokens.size) {
+            in 0..2 -> 0
+            in 3..4 -> 1
+            else -> (targetTitleTokens.size / 5).coerceIn(1, 2)
+        }
+        return extraTitleTokens <= maxExtraTitle
     }
 }

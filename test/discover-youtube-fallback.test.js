@@ -306,8 +306,15 @@ test('fetchYoutubeInnerTubePlayer preferSeekable seeds visitor_id, uses VISIONOS
     }
     calls.push({
       kind: 'player',
+      url: String(url),
       client: parsed.context.client.clientName,
-      visitor: opts.headers['x-goog-visitor-id'] || ''
+      clientVersion: parsed.context.client.clientVersion,
+      clientScreen: parsed.context.client.clientScreen || '',
+      platform: parsed.context.client.platform || '',
+      osVersion: parsed.context.client.osVersion || '',
+      cpn: parsed.cpn || '',
+      apiFormat: opts.headers['x-goog-api-format-version'] || '',
+      visitor: opts.headers['x-goog-visitor-id'] || parsed.context.client.visitorData || ''
     })
     const clientName = parsed.context.client.clientName
     return {
@@ -324,7 +331,11 @@ test('fetchYoutubeInnerTubePlayer preferSeekable seeds visitor_id, uses VISIONOS
           },
           streamingData: {
             adaptiveFormats: [
-              { itag: 248, url: `https://cdn.example/${clientName}.webm`, height: 1080 }
+              {
+                itag: 248,
+                url: `https://rr1.googlevideo.com/videoplayback?itag=248&client=${clientName}`,
+                height: 1080
+              }
             ]
           }
         })
@@ -344,11 +355,30 @@ test('fetchYoutubeInnerTubePlayer preferSeekable seeds visitor_id, uses VISIONOS
   })
   assert.equal(seekable._ytUserAgent, platforms.YT_VISIONOS_UA)
   assert.equal(seekable.videoDetails?.title, 'Via VISIONOS')
+  assert.equal(seekable._ytCpn?.length, 16)
+  assert.equal(
+    seekable.streamingData?.adaptiveFormats?.[0]?.url,
+    `https://rr1.googlevideo.com/videoplayback?itag=248&client=VISIONOS&cpn=${seekable._ytCpn}`
+  )
   assert.ok(
     calls.some(
       (c) => c.kind === 'player' && c.client === 'VISIONOS' && c.visitor === 'VIS_SEEDED_1'
     )
   )
+  const visionCall = calls.find((c) => c.kind === 'player' && c.client === 'VISIONOS')
+  assert.ok(visionCall)
+  assert.equal(visionCall.clientVersion, '1.04')
+  assert.equal(visionCall.clientScreen, 'WATCH')
+  assert.equal(visionCall.platform, 'MOBILE')
+  assert.equal(visionCall.osVersion, '26.6.0.23O770')
+  assert.equal(visionCall.apiFormat, '2')
+  assert.equal(visionCall.cpn, seekable._ytCpn)
+  assert.ok(
+    visionCall.url.startsWith(
+      'https://youtubei.googleapis.com/youtubei/v1/player?prettyPrint=false&t='
+    )
+  )
+  assert.ok(visionCall.url.endsWith('&id=seekVid12345'))
 })
 
 test('fetchYoutubeInnerTubePlayer failed retry keeps cached visitor and restores first error', async () => {
@@ -367,7 +397,8 @@ test('fetchYoutubeInnerTubePlayer failed retry keeps cached visitor and restores
         )
       }
     }
-    const visitor = opts.headers['x-goog-visitor-id'] || ''
+    const parsed = JSON.parse(opts.body)
+    const visitor = opts.headers['x-goog-visitor-id'] || parsed?.context?.client?.visitorData || ''
     seenVisitors.push(visitor)
     if (mode === 'seed') {
       return {

@@ -70,7 +70,7 @@ class AudioStreamBalancerTest {
     }
 
     @Test
-    fun circuitBreakerCoolsDownBotBlockedYouTubeAndOrdersHealthyFallbacks() {
+    fun circuitBreakerCoolsDownBotBlockedYouTubeAndHomeRelay() {
         val t0 = 1_000_000L
         assertTrue(AudioStreamBalancer.isAvailable(AudioStreamSource.YOUTUBE, t0))
         assertFalse(AudioStreamBalancer.isYouTubeBotBlocked(t0))
@@ -85,29 +85,19 @@ class AudioStreamBalancerTest {
             ),
         )
 
-        // Default healthy fallback order: Bandcamp -> SoundCloud -> Audius -> Odysee.
-        assertEquals(
-            listOf(
-                AudioStreamSource.BANDCAMP,
-                AudioStreamSource.SOUNDCLOUD,
-                AudioStreamSource.AUDIUS,
-                AudioStreamSource.ODYSEE,
+        // Home Relay enters cooldown immediately on unavailability and recovers after cooldown.
+        AudioStreamBalancer.recordFailure(AudioStreamSource.HOME_RELAY, nowMs = t0)
+        assertFalse(AudioStreamBalancer.isAvailable(AudioStreamSource.HOME_RELAY, t0 + 1_000L))
+        assertTrue(
+            AudioStreamBalancer.isAvailable(
+                AudioStreamSource.HOME_RELAY,
+                t0 + AudioStreamBalancer.HOME_RELAY_UNAVAILABLE_COOLDOWN_MS + 1L,
             ),
-            AudioStreamBalancer.orderedFallbackSources(nowMs = t0),
-        )
-
-        // Record a SoundCloud success + Audius consecutive failures -> SoundCloud promoted first, Audius cooled down.
-        AudioStreamBalancer.recordSuccess(AudioStreamSource.SOUNDCLOUD)
-        AudioStreamBalancer.recordFailure(AudioStreamSource.AUDIUS, nowMs = t0)
-        AudioStreamBalancer.recordFailure(AudioStreamSource.AUDIUS, nowMs = t0)
-        assertEquals(
-            listOf(AudioStreamSource.SOUNDCLOUD, AudioStreamSource.BANDCAMP, AudioStreamSource.ODYSEE),
-            AudioStreamBalancer.orderedFallbackSources(nowMs = t0 + 1_000L),
         )
     }
 
     @Test
-    fun trackMatchVerifierRejectsUnrelatedVideosAndCovers() {
+    fun trackMatchVerifierRejectsStemsRemixesMashupsAndCovers() {
         // Must reject unrelated drum solo and M.I.A. for Mike Linden - Paper Planes II: 1903.
         assertFalse(
             TrackMatchVerifier.isStrongMatch(
@@ -127,23 +117,55 @@ class AudioStreamBalancerTest {
                 candDurationSec = 205,
             ),
         )
-        // Must accept authentic SoundCloud / Odysee uploads matching artist + title.
+        // Must reject Bandcamp clicktrack stems, hyphenated re-mixes, and mashup beat edits.
+        assertFalse(
+            TrackMatchVerifier.isStrongMatch(
+                targetArtist = "Arctic Monkeys",
+                targetTitle = "R U Mine?",
+                candArtist = "Arctic Monkeys (First to Eleven Stems)",
+                candTitle = "R U Mine - Mix Stems Clicktrack",
+                candDurationSec = 218,
+                expectedDurationSec = 201,
+            ),
+        )
+        assertFalse(
+            TrackMatchVerifier.isStrongMatch(
+                targetArtist = "Rammstein",
+                targetTitle = "Ich Will",
+                candArtist = "Alex Santana / Rammstein",
+                candTitle = "Ich Will (Down Re-mix)",
+                candDurationSec = 236,
+                expectedDurationSec = 217,
+            ),
+        )
+        assertFalse(
+            TrackMatchVerifier.isStrongMatch(
+                targetArtist = "Linkin Park",
+                targetTitle = "Faint",
+                candArtist = "DIGANTA",
+                candTitle = "Faint (Linkin Park) x Sinais (Bianca Oblivion & ONHELL) - POLAR BEAT EDIT",
+                candDurationSec = 158,
+                expectedDurationSec = 162,
+            ),
+        )
+        // Must accept authentic uploads matching artist + title.
         assertTrue(
             TrackMatchVerifier.isStrongMatch(
                 targetArtist = "System of a Down",
                 targetTitle = "Chop Suey!",
-                candArtist = "Patrick Drummer",
+                candArtist = "System of a Down",
                 candTitle = "System of a down - Chop Suey",
                 candDurationSec = 212,
             ),
         )
         assertTrue(
             TrackMatchVerifier.isStrongMatch(
-                targetArtist = "System of a Down",
-                targetTitle = "Chop Suey!",
-                candArtist = "",
-                candTitle = "System of a Down Chop Suey (HD Rip)",
-                candDurationSec = 210,
+                targetArtist = "Arctic Monkeys",
+                targetTitle = "R U Mine?",
+                candArtist = "Arctic Monkeys",
+                candTitle = "R U Mine?",
+                candDurationSec = 201,
+                expectedDurationSec = 201,
             ),
         )
         // Must reject covers/remixes unless requested.
@@ -285,90 +307,34 @@ class AudioStreamBalancerTest {
     }
 
     @Test
-    fun parseBandcampTralbumExtractsDirectMp3StreamForMatchingTrack() {
-        val rawJson = """{"artist":"Mike Linden","trackinfo":[""" +
-            """{"title":"Paper Planes I: Kites","duration":240.5,"file":{"mp3-128":"https://t4.bcbits.com/stream/kites?token=1"}},""" +
-            """{"title":"Paper Planes II: 1903","duration":349.135,"file":{"mp3-128":"https://t4.bcbits.com/stream/1903?token=2&amp=ok"}}""" +
-            """]}"""
-        val escaped = rawJson
-            .replace("&", "&amp;")
-            .replace("\"", "&quot;")
-        val html = """<html><head><script data-tralbum="$escaped"></script></head></html>"""
-
-        val resolved = ExternalDiscoveryApi.parseBandcampTralbumStream(
-            pageHtml = html,
-            targetArtist = "Mike Linden",
-            targetTitle = "Paper Planes II: 1903",
-            pageUrl = "https://mikelinden.bandcamp.com/album/bubble-squeak",
-        )
-        assertNotNull(resolved)
-        assertEquals(AudioStreamSource.BANDCAMP.id, resolved?.source)
-        assertEquals("audio/mpeg", resolved?.contentType)
-        assertFalse(resolved?.isHls == true)
-        assertEquals("https://t4.bcbits.com/stream/1903?token=2&amp=ok", resolved?.streamUrl)
-        assertEquals(349_135L, resolved?.durationMs)
-
-        // Must return null when target track is absent from the tralbum payload.
-        val missing = ExternalDiscoveryApi.parseBandcampTralbumStream(
-            pageHtml = html,
-            targetArtist = "Mike Linden",
-            targetTitle = "Completely Different Song",
-        )
-        assertEquals(null, missing)
-    }
-
-    @Test
-    fun raceFirstAudioStreamReturnsFastestWinnerAndCancelsSlowerSources() = runBlocking {
-        val fastStream = ResolvedAudioStream(
-            videoId = "",
-            streamUrl = "https://t4.bcbits.com/stream/fast",
-            durationMs = 349_135L,
-            userAgent = "",
-            watchUrl = "https://mikelinden.bandcamp.com/track/paper-planes-ii-1903",
-            source = AudioStreamSource.BANDCAMP.id,
-            contentType = "audio/mpeg",
-        )
-        val t0 = System.currentTimeMillis()
-        val winner = ExternalDiscoveryApi.raceFirstAudioStream(
-            listOf(
-                {
-                    kotlinx.coroutines.delay(5_000L)
-                    null
-                },
-                {
-                    kotlinx.coroutines.delay(40L)
-                    fastStream
-                },
-                {
-                    kotlinx.coroutines.delay(5_000L)
-                    null
-                },
-            ),
-        )
-        val elapsed = System.currentTimeMillis() - t0
-        assertEquals(fastStream, winner)
-        assertTrue("Expected fast parallel race (< 1500ms), took ${elapsed}ms", elapsed < 1_500L)
-    }
-
-    @Test
-    fun parseDiscoverAudioOutcomeMapsUnifiedEnginePayload() {
-        val payload = org.json.JSONObject()
-            .put("source", "bandcamp")
-            .put("streamUrl", "https://t4.bcbits.com/stream/1903")
-            .put("watchUrl", "https://mikelinden.bandcamp.com/track/paper-planes-ii-1903")
-            .put("videoId", "")
-            .put("durationMs", 349135L)
-            .put("userAgent", "Mozilla/5.0")
-            .put("contentType", "audio/mpeg")
+    fun parseDiscoverAudioOutcomeMapsYouTubeAndRejectsDisabledThirdPartyFallbacks() {
+        val ytPayload = org.json.JSONObject()
+            .put("source", "youtube")
+            .put("streamUrl", "https://rr1.googlevideo.com/videoplayback?itag=251&cpn=AbCdEfGh12345678")
+            .put("watchUrl", "https://www.youtube.com/watch?v=VQH8ZTgna3Q")
+            .put("videoId", "VQH8ZTgna3Q")
+            .put("durationMs", 201000L)
+            .put("userAgent", YT_VISIONOS_USER_AGENT)
+            .put("contentType", "audio/webm")
+            .put("contentLength", 3200000L)
             .put("isHls", false)
             .put("networkBlocked", false)
 
-        val outcome = ExternalDiscoveryApi.parseDiscoverAudioOutcome(payload)
-        assertNotNull(outcome.stream)
-        assertEquals("bandcamp", outcome.stream?.source)
-        assertEquals("https://t4.bcbits.com/stream/1903", outcome.stream?.streamUrl)
-        assertEquals("audio/mpeg", outcome.stream?.contentType)
-        assertEquals(349135L, outcome.stream?.durationMs)
+        val ytOutcome = ExternalDiscoveryApi.parseDiscoverAudioOutcome(ytPayload)
+        assertNotNull(ytOutcome.stream)
+        assertEquals("youtube", ytOutcome.stream?.source)
+        assertEquals("audio/webm", ytOutcome.stream?.contentType)
+        assertEquals(3200000L, ytOutcome.stream?.contentLength)
+        assertEquals(201000L, ytOutcome.stream?.durationMs)
+
+        for (disabled in listOf("bandcamp", "soundcloud", "audius", "odysee")) {
+            val badPayload = org.json.JSONObject()
+                .put("source", disabled)
+                .put("streamUrl", "https://example.test/$disabled.mp3")
+                .put("contentType", "audio/mpeg")
+            val rejected = ExternalDiscoveryApi.parseDiscoverAudioOutcome(badPayload)
+            assertEquals("Expected $disabled fallback to be rejected", null, rejected.stream)
+        }
     }
 
     @Test

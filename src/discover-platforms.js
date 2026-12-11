@@ -2,11 +2,13 @@
 //   - YouTube InnerTube player (adaptive WebM + progressive MP4 + captions) & next (related, avatar, chapters)
 //   - Odysee (Lighthouse search, LBRY resolve & channel claim_search, direct MP4)
 //   - PeerTube (SepiaSearch federated search, instance video & channel APIs, multi-quality MP4)
+import crypto from 'node:crypto'
 import { acquireIdFor, asText, sha256Hex } from './discover-feeds.js'
 import { BROWSER_UA } from './external/http-client.js'
 
 export const YT_VISIONOS_UA =
-  'Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15'
+  'com.google.visionos.youtube/1.04(RealityDevice17,1; U; CPU visionOS 26_6_0 like Mac OS X; US)'
+const YT_VISIONOS_GAPIS_BASE = 'https://youtubei.googleapis.com'
 export const YT_ANDROID_UA = 'com.google.android.youtube/20.10.38 (Linux; U; Android 15) gzip'
 export const YT_IOS_UA =
   'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)'
@@ -15,15 +17,19 @@ const TIMEOUT_MS = 20_000
 const YT_VISIONOS_CLIENT = {
   nameId: '101',
   ua: YT_VISIONOS_UA,
+  isVisionOs: true,
   client: {
     clientName: 'VISIONOS',
-    clientVersion: '1.02',
+    clientVersion: '1.04',
+    clientScreen: 'WATCH',
+    platform: 'MOBILE',
     deviceMake: 'Apple',
     deviceModel: 'RealityDevice17,1',
     osName: 'visionOS',
-    osVersion: '26.5.23O471',
+    osVersion: '26.6.0.23O770',
     hl: 'en',
-    gl: 'US'
+    gl: 'US',
+    utcOffsetMinutes: 0
   }
 }
 const YT_INNERTUBE_CLIENTS = [
@@ -127,10 +133,57 @@ function hasPlayableYoutubeUrl(data) {
   return hasDirect(sd.adaptiveFormats) || hasDirect(sd.formats) || Boolean(sd.hlsManifestUrl)
 }
 
+const YT_NONCE_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_'
+
+function generateYtNonce(length) {
+  const bytes = crypto.randomBytes(length)
+  let out = ''
+  for (let i = 0; i < length; i++) {
+    out += YT_NONCE_ALPHABET[bytes[i] & 63]
+  }
+  return out
+}
+
+export function appendCpnToUrl(rawUrl, cpn) {
+  const s = String(rawUrl || '')
+  if (!s || !cpn || s.includes('?cpn=') || s.includes('&cpn=')) return s
+  const low = s.toLowerCase()
+  if (!low.includes('googlevideo.com') && !low.includes('/videoplayback')) return s
+  return `${s}${s.includes('?') ? '&cpn=' : '?cpn='}${cpn}`
+}
+
+function appendCpnToStreamingData(data, cpn) {
+  if (!cpn || !data?.streamingData) return data
+  const rewrite = (list) =>
+    Array.isArray(list)
+      ? list.map((f) => (f?.url ? { ...f, url: appendCpnToUrl(f.url, cpn) } : f))
+      : list
+  return {
+    ...data,
+    streamingData: {
+      ...data.streamingData,
+      ...(Array.isArray(data.streamingData.formats)
+        ? { formats: rewrite(data.streamingData.formats) }
+        : {}),
+      ...(Array.isArray(data.streamingData.adaptiveFormats)
+        ? { adaptiveFormats: rewrite(data.streamingData.adaptiveFormats) }
+        : {})
+    }
+  }
+}
+
+function visionOsPlayerBase(cleanBase) {
+  return cleanBase.toLowerCase() === 'https://www.youtube.com' ? YT_VISIONOS_GAPIS_BASE : cleanBase
+}
+
 async function fetchYoutubeVisitorId(cleanBase, fetchBytes) {
   const endpoint = `${cleanBase}/youtubei/v1/visitor_id?prettyPrint=false`
   const payload = JSON.stringify({
-    context: { client: YT_VISIONOS_CLIENT.client }
+    context: {
+      client: YT_VISIONOS_CLIENT.client,
+      request: { internalExperimentFlags: [], useSsl: true },
+      user: { lockedSafetyMode: false }
+    }
   })
   let res
   try {
@@ -142,8 +195,7 @@ async function fetchYoutubeVisitorId(cleanBase, fetchBytes) {
       headers: {
         'content-type': 'application/json',
         'user-agent': YT_VISIONOS_CLIENT.ua,
-        'x-youtube-client-name': YT_VISIONOS_CLIENT.nameId,
-        'x-youtube-client-version': YT_VISIONOS_CLIENT.client.clientVersion
+        'x-goog-api-format-version': '2'
       }
     })
   } catch {
@@ -155,7 +207,7 @@ async function fetchYoutubeVisitorId(cleanBase, fetchBytes) {
 }
 
 async function tryYoutubePlayerLadder({
-  endpoint,
+  cleanBase,
   videoId,
   fetchBytes,
   clients,
@@ -167,22 +219,47 @@ async function tryYoutubePlayerLadder({
   let activeVisitor = initialVisitor
   let lastErr = null
   for (const profile of clients) {
+    const isVisionOs = Boolean(profile.isVisionOs)
+    const cpn = isVisionOs ? generateYtNonce(16) : ''
     const client = activeVisitor
       ? { ...profile.client, visitorData: activeVisitor }
       : profile.client
-    const payload = JSON.stringify({
-      videoId,
-      contentCheckOk: true,
-      racyCheckOk: true,
-      context: { client }
-    })
-    const headers = {
-      'content-type': 'application/json',
-      'user-agent': profile.ua,
-      'x-youtube-client-name': profile.nameId,
-      'x-youtube-client-version': profile.client.clientVersion,
-      ...(activeVisitor ? { 'x-goog-visitor-id': activeVisitor } : {})
-    }
+    const endpoint = isVisionOs
+      ? `${visionOsPlayerBase(cleanBase)}/youtubei/v1/player?prettyPrint=false&t=${generateYtNonce(12)}&id=${videoId}`
+      : `${cleanBase}/youtubei/v1/player?prettyPrint=false`
+    const payload = JSON.stringify(
+      isVisionOs
+        ? {
+            videoId,
+            cpn,
+            contentCheckOk: true,
+            racyCheckOk: true,
+            context: {
+              client,
+              request: { internalExperimentFlags: [], useSsl: true },
+              user: { lockedSafetyMode: false }
+            }
+          }
+        : {
+            videoId,
+            contentCheckOk: true,
+            racyCheckOk: true,
+            context: { client }
+          }
+    )
+    const headers = isVisionOs
+      ? {
+          'content-type': 'application/json',
+          'user-agent': profile.ua,
+          'x-goog-api-format-version': '2'
+        }
+      : {
+          'content-type': 'application/json',
+          'user-agent': profile.ua,
+          'x-youtube-client-name': profile.nameId,
+          'x-youtube-client-version': profile.client.clientVersion,
+          ...(activeVisitor ? { 'x-goog-visitor-id': activeVisitor } : {})
+        }
     let res
     try {
       res = await fetchBytes(endpoint, {
@@ -220,9 +297,10 @@ async function tryYoutubePlayerLadder({
       )
       continue
     }
+    const decorated = cpn ? appendCpnToStreamingData(data, cpn) : data
     return {
       ok: true,
-      result: { ...data, _ytUserAgent: profile.ua },
+      result: { ...decorated, _ytUserAgent: profile.ua, ...(cpn ? { _ytCpn: cpn } : {}) },
       visitor: activeVisitor
     }
   }
@@ -256,7 +334,6 @@ export async function fetchYoutubeInnerTubePlayer(
       return cached.data
     }
   }
-  const endpoint = `${cleanBase}/youtubei/v1/player?prettyPrint=false`
   const clients = preferSeekable ? YT_SEEKABLE_CLIENTS : YT_INNERTUBE_CLIENTS
   const savedVisitor =
     cachedYtVisitorData && now - cachedYtVisitorAt < YT_VISITOR_TTL_MS ? cachedYtVisitorData : ''
@@ -266,7 +343,7 @@ export async function fetchYoutubeInnerTubePlayer(
       : savedVisitor
 
   let outcome = await tryYoutubePlayerLadder({
-    endpoint,
+    cleanBase,
     videoId,
     fetchBytes,
     clients,
@@ -279,7 +356,7 @@ export async function fetchYoutubeInnerTubePlayer(
     const freshVisitor = await fetchYoutubeVisitorId(cleanBase, fetchBytes)
     if (freshVisitor) {
       const retry = await tryYoutubePlayerLadder({
-        endpoint,
+        cleanBase,
         videoId,
         fetchBytes,
         clients,

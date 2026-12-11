@@ -2,6 +2,7 @@ import peartube.buildlogic.NativeEngineTask
 import peartube.buildlogic.registerNativeEngine
 import peartube.buildlogic.releaseSigning
 import peartube.buildlogic.resolveCargo
+import java.security.MessageDigest
 import javax.inject.Inject
 
 plugins {
@@ -100,15 +101,53 @@ abstract class TvCargoTask @Inject constructor(private val exec: ExecOperations)
         val clang = bin.resolve(if (isArmv7) "armv7a-linux-androideabi29-clang" else "aarch64-linux-android29-clang").path
         val cargo = resolveCargo()
         val manifest = crate.get().asFile.resolve("Cargo.toml")
+        val home = System.getProperty("user.home")
+        val remapHome = home?.takeIf { it.isNotBlank() }
+        var cc = clang
+        var cxx = "$clang++"
+        if (isArmv7 && remapHome != null) {
+            // Pass -ffile-prefix-map via compiler wrappers instead of CFLAGS so spaces/apostrophes
+            // never split in cc-rs and callers' CC_SHELL_ESCAPED_FLAGS parsing mode stays intact.
+            fun shQuote(value: String): String = "'${value.replace("'", "'\\''")}'"
+            val digest = MessageDigest.getInstance("SHA-256")
+                .digest("$clang\u0000$remapHome".toByteArray())
+                .take(8)
+                .joinToString("") { "%02x".format(it) }
+            val wrapperRoot = temporaryDir.resolve("armv7-cc")
+            wrapperRoot.listFiles()?.forEach { if (it.name != digest) it.deleteRecursively() }
+            val wrapperDir = wrapperRoot.resolve(digest).apply { mkdirs() }
+            fun writeWrapper(name: String, compiler: String): String {
+                val script = wrapperDir.resolve(name)
+                val content = "#!/bin/sh\n" +
+                    "if [ \"\${1-}\" != \"-cc1\" ]; then\n" +
+                    "  exec ${shQuote(compiler)} ${shQuote("-ffile-prefix-map=$remapHome=~")} \"\$@\"\n" +
+                    "else\n" +
+                    "  exec ${shQuote(compiler)} \"\$@\"\n" +
+                    "fi\n"
+                if (!script.isFile || script.readText() != content) {
+                    script.writeText(content)
+                }
+                check(script.setExecutable(true)) { "failed to mark ${script.path} executable" }
+                return script.path
+            }
+            cc = writeWrapper("peartube-armv7-cc.sh", clang)
+            cxx = writeWrapper("peartube-armv7-cxx.sh", "$clang++")
+        }
         exec.exec {
             commandLine(cargo, "build", "--manifest-path", manifest.path, "--target", triple, "--profile", profile.get())
             environment("CARGO_TARGET_${tripleUpper}_LINKER", "$clang++")
-            environment("CC_$tripleEnv", clang)
-            environment("CXX_$tripleEnv", "$clang++")
+            environment("CC_$tripleEnv", cc)
+            environment("CXX_$tripleEnv", cxx)
             environment("AR_$tripleEnv", bin.resolve("llvm-ar").path)
-            val home = System.getProperty("user.home")
+            if (isArmv7) {
+                // Pin ARMv7-A + Thumb + NEON at API 29 so compiler-cache shims cannot let cc-rs
+                // fall back to --target=arm-none-linux-android (ARMv4T, 0-byte lock-free atomics).
+                val cFlags = "--target=armv7a-linux-androideabi29 -march=armv7-a -mthumb -mfpu=neon"
+                environment("CFLAGS_$tripleEnv", cFlags)
+                environment("CXXFLAGS_$tripleEnv", cFlags)
+            }
             val linkArg = if (isArmv7) {
-                "-Clink-arg=-Wl,-z,max-page-size=16384,--icf=all,--gc-sections,--no-undefined,--strip-all"
+                "-Clink-arg=-Wl,-soname,libpeartube.so,-z,max-page-size=16384,--icf=all,--gc-sections,--no-undefined,--strip-all"
             } else {
                 "-Clink-arg=-Wl,-z,max-page-size=16384,--icf=all,--gc-sections,--pack-dyn-relocs=relr,--no-undefined,--strip-all"
             }

@@ -88,6 +88,7 @@ import com.peartube.app.canonicalSongId
 import com.peartube.app.downloadingLabel
 import com.peartube.app.fold
 import com.peartube.app.isDownloading
+import com.peartube.app.isPlayableMusicEntry
 import com.peartube.app.isSaved
 import com.peartube.app.isYt
 import com.peartube.app.plural
@@ -1036,6 +1037,8 @@ private fun FlatTrackRow(
                 row.effectiveQualityLabel,
                 row.size.takeIf { it > 0L }?.let { formatBytes(it) },
                 when {
+                    row.entry.locked -> "Subscriber pass needed"
+                    !isPlayableMusicEntry(row.entry) -> "Unavailable"
                     isDownloading(row.entry) -> downloadingLabel(listOf(row.entry))
                     !isSaved(row.entry) -> "Streams over swarm"
                     else -> null
@@ -1133,8 +1136,9 @@ fun AlbumDetailScreen(
         }
     }
 
-    val trackItems = remember(album) { album.toTrackItems() }
-    val albumEntries = remember(album) { album.items.map { it.entry }.filter { !it.locked } }
+    val playableItems = remember(album) { album.items.filter { isPlayableMusicEntry(it.entry) } }
+    val trackItems = remember(album, playableItems) { playableItems.map { TrackRow(album, it).toTrackItem() } }
+    val albumEntries = remember(playableItems) { playableItems.map { it.entry } }
     val albumDownloading = albumEntries.filter { isDownloading(it) }
     val albumCanDownload = albumEntries.any { !it.local && !it.pinned }
     val albumHasPins = albumEntries.any { it.pinned }
@@ -1338,6 +1342,8 @@ fun AlbumDetailScreen(
                 val metaParts = listOfNotNull(
                     e.music?.artist?.takeIf { it.isNotBlank() && it != album.artist },
                     when {
+                        e.locked -> "Subscriber pass needed"
+                        !isPlayableMusicEntry(e) -> "Unavailable"
                         isDownloading(e) -> downloadingLabel(listOf(e))
                         !isSaved(e) -> "Streams over swarm"
                         else -> null
@@ -1353,11 +1359,14 @@ fun AlbumDetailScreen(
                         .combinedClickable(
                             onClick = {
                                 // Rule 13: A row on an album page plays the album from that row.
-                                model.music.playTrackList(trackItems, idx, albumTitle)
+                                val playIdx = playableItems.indexOfFirst { it.entry.key == e.key }
+                                if (playIdx >= 0) {
+                                    model.music.playTrackList(trackItems, playIdx, albumTitle)
+                                }
                             },
                             onLongClick = {
                                 haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                val rowTrack = trackItems[idx]
+                                val rowTrack = TrackRow(album, item).toTrackItem()
                                 model.openTrackMenu(
                                     TrackMenuTarget(
                                         title = rowTrack.title,

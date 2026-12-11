@@ -3764,7 +3764,7 @@ class AppModel(private val app: Application) {
         streamSource: String,
     ): List<TrackItem> {
         if (radioPicks.isEmpty()) return emptyList()
-        val libraryTracks = catalog.value.allTracks
+        val libraryTracks = catalog.value.allTracks.filter { isPlayableMusicEntry(it.entry) }
         val byArtistTitle = HashMap<String, TrackRow>(libraryTracks.size)
         for (row in libraryTracks) {
             val sig = "${fold(row.artist)}|${fold(row.name)}"
@@ -3992,7 +3992,7 @@ class AppModel(private val app: Application) {
         shuffleOn: Boolean? = null,
     ) {
         if (songs.isEmpty()) return
-        val libraryTracks = catalog.value.allTracks
+        val libraryTracks = catalog.value.allTracks.filter { isPlayableMusicEntry(it.entry) }
         val byArtistTitle = HashMap<String, TrackRow>(libraryTracks.size)
         for (row in libraryTracks) {
             val sig = "${fold(row.artist)}|${fold(row.name)}"

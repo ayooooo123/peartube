@@ -161,6 +161,39 @@ class FreshSessionNetworkTest {
     }
 
     @Test
+    fun onlyYoutubeHostsFollowTheHeldSourceAddress() {
+        // Engage a held IPv6 address, then check host routing: googlevideo binds,
+        // unrelated discovery hosts (iTunes) stay on the default route.
+        FreshSessionNetwork.addressesForTesting = listOf(
+            java.net.InetAddress.getByName("2001:db8:1::10") as java.net.Inet6Address,
+        )
+        val bound = FreshSessionNetwork.nextSourceAddress()
+        assertNotNull("Expected a held source address after rotation", bound)
+        // The JVM's URLConnection impl for https is not castable in unit tests, so
+        // observe routing through the test factory: record whether each host was
+        // offered the held source address (second argument).
+        var googlevideoOffered: java.net.InetAddress? = null
+        var itunesOffered: java.net.InetAddress? = null
+        FreshSessionNetwork.connectionFactoryForTesting = { url, src ->
+            if (url.host.endsWith(".googlevideo.com")) googlevideoOffered = src
+            if (url.host == "itunes.apple.com") itunesOffered = src
+            StubConnection("{}")
+        }
+        FreshSessionNetwork.openFreshSessionConnection(URL("https://rr3---sn-x.googlevideo.com/videoplayback"))
+        FreshSessionNetwork.openFreshSessionConnection(URL("https://itunes.apple.com/search?term=jazz"))
+        assertEquals(
+            "googlevideo must follow the held source address",
+            bound,
+            googlevideoOffered,
+        )
+        assertEquals(
+            "iTunes must keep the default route (no held source offered)",
+            null,
+            itunesOffered,
+        )
+    }
+
+    @Test
     fun freshSessionConnectionsAreNeverReused() {
         // The production open path must set Connection: close on every fresh
         // connection so no keep-alive socket is reused across sessions.

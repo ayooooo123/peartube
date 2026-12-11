@@ -5,6 +5,7 @@ import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.NetworkInterface
 import java.net.URL
+import java.util.Locale
 import java.security.SecureRandom
 import java.util.Collections
 import java.util.concurrent.atomic.AtomicLong
@@ -110,17 +111,29 @@ internal object FreshSessionNetwork {
      * upstream, AudioStreamCache) must open through this helper.
      */
     fun openFreshSessionConnection(url: URL): HttpURLConnection {
-        connectionFactoryForTesting?.let { return it(url, heldSourceAddress()) }
+        // Only hosts whose stream URLs are IP-tied follow the held source address;
+        // unrelated discovery hosts (iTunes, Deezer, Odysee) keep the default route.
+        val heldForHost = heldSourceAddress()?.takeIf { isSourceBoundHost(url.host) }
+        connectionFactoryForTesting?.let { return it(url, heldForHost) }
         val conn = url.openConnection() as HttpURLConnection
         conn.setRequestProperty("Connection", "close")
-        (conn as? HttpsURLConnection)?.let { https ->
-            heldSourceAddress()?.let { addr ->
-                if (addr is Inet6Address) {
+        if (heldForHost != null) {
+            (conn as? HttpsURLConnection)?.let { https ->
+                (heldForHost as? Inet6Address)?.let { addr ->
                     https.sslSocketFactory = boundFactory(https.sslSocketFactory, addr)
                 }
             }
         }
         return conn
+    }
+
+    private fun isSourceBoundHost(host: String?): Boolean {
+        val clean = host?.lowercase(Locale.ROOT) ?: return false
+        return clean == "www.youtube.com" ||
+            clean == "music.youtube.com" ||
+            clean == "youtube.com" ||
+            clean.endsWith(".googlevideo.com") ||
+            clean.endsWith(".youtube.com")
     }
 
     /**

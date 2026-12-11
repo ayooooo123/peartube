@@ -89,6 +89,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -217,6 +218,7 @@ internal fun describeTrackAudio(
     audioOutput: String? = null,
     durationMs: Long? = null,
     isExternalStream: Boolean = false,
+    externalStreamSource: String? = null,
 ): TrackAudioDetails {
     val normCodec = codec?.trim()?.lowercase(Locale.ROOT).orEmpty()
     val urlLower = entry.streamUrl.substringBefore('?').lowercase(Locale.ROOT)
@@ -252,7 +254,12 @@ internal fun describeTrackAudio(
     }
 
     val sourceLabel = when {
-        isExternalStream -> "Streaming (YouTube)"
+        isExternalStream -> {
+            val provider = externalStreamSource?.trim()?.takeIf {
+                it.isNotEmpty() && !it.equals("Streaming", ignoreCase = true)
+            }
+            if (provider != null) "Streaming ($provider)" else "Streaming"
+        }
         isYt(entry) -> if (entry.local) "Saved from YouTube" else "YouTube copy (Swarm)"
         isSc(entry) -> if (entry.local) "Saved from SoundCloud" else "SoundCloud copy (Swarm)"
         entry.local -> "Saved on device"
@@ -834,6 +841,7 @@ fun MusicPlayerFullScreen(
                 state.audioOutput,
                 state.durationMs,
                 track.isExternalStream,
+                track.externalStreamSource,
                 saveState,
             ) {
                 val base = describeTrackAudio(
@@ -842,6 +850,7 @@ fun MusicPlayerFullScreen(
                     audioOutput = state.audioOutput,
                     durationMs = state.durationMs,
                     isExternalStream = track.isExternalStream,
+                    externalStreamSource = track.externalStreamSource,
                 )
                 if (track.isExternalStream && saveState == StreamSaveState.Saved) {
                     base.copy(sourceLabel = "Saved in library")
@@ -1235,6 +1244,40 @@ fun MusicPlayerFullScreen(
                                     }
                                 }
                                 if (copyLink != null) {
+                                    if (TrackItem.isOpenableSourceLink(copyLink)) {
+                                        val uriHandler = LocalUriHandler.current
+                                        Row(
+                                            modifier = Modifier
+                                                .heightIn(min = 32.dp)
+                                                .clip(PillShape)
+                                                .background(CardElevated)
+                                                .clickable {
+                                                    runCatching { uriHandler.openUri(copyLink) }.onFailure {
+                                                        copyMusicText(copyLink)
+                                                        model.notice.value = "Stream link copied"
+                                                    }
+                                                }
+                                                .padding(horizontal = 10.dp, vertical = 4.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                        ) {
+                                            Icon(
+                                                imageVector = LinkIcon,
+                                                contentDescription = "Open stream source",
+                                                tint = Ink,
+                                                modifier = Modifier.size(13.dp),
+                                            )
+                                            Text(
+                                                text = "Open source",
+                                                color = Ink,
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.Medium,
+                                                maxLines = 1,
+                                                softWrap = false,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                    }
                                     Row(
                                         modifier = Modifier
                                             .heightIn(min = 32.dp)
@@ -1870,6 +1913,15 @@ private fun TrackInfoSheet(
                 }
                 HorizontalDivider(color = ListDivider, thickness = 0.5.dp)
                 TrackInfoRow(label = "Source", value = details.sourceLabel)
+                val sheetSourceLink = track.copyableSourceLink()
+                if (sheetSourceLink != null) {
+                    HorizontalDivider(color = ListDivider, thickness = 0.5.dp)
+                    TrackInfoRow(
+                        label = "Source link",
+                        value = sheetSourceLink,
+                        valueColor = Accent,
+                    )
+                }
                 details.durationLabel?.let { dur ->
                     HorizontalDivider(color = ListDivider, thickness = 0.5.dp)
                     TrackInfoRow(label = "Duration", value = dur)
@@ -1916,6 +1968,20 @@ private fun TrackInfoSheet(
                 val infoCopyLink = track.copyableSourceLink()
                 if (infoCopyLink != null) {
                     val copyTrackLink = rememberCopyText()
+                    if (TrackItem.isOpenableSourceLink(infoCopyLink)) {
+                        val uriHandler = LocalUriHandler.current
+                        TrackInfoActionChip(
+                            label = "Open source",
+                            icon = LinkIcon,
+                            primary = false,
+                            onClick = {
+                                runCatching { uriHandler.openUri(infoCopyLink) }.onFailure {
+                                    copyTrackLink(infoCopyLink)
+                                }
+                                onDismiss()
+                            },
+                        )
+                    }
                     TrackInfoActionChip(
                         label = "Copy link",
                         icon = CopyIcon,

@@ -2795,14 +2795,25 @@ object ExternalDiscoveryApi {
         ) {
             val sourceId = json.optString("source").trim().ifEmpty { AudioStreamSource.YOUTUBE.id }
             AudioStreamSource.fromId(sourceId)?.let { AudioStreamBalancer.recordSuccess(it) }
+            val resolvedVid = json.optString("videoId").trim().ifEmpty { fallbackVideoId }
+            val isHls = json.optBoolean("isHls", false)
+            val resolvedWatchUrl = json.optString("watchUrl").trim().ifEmpty {
+                if (resolvedVid.isNotEmpty()) {
+                    "https://www.youtube.com/watch?v=$resolvedVid"
+                } else if (!isHls) {
+                    streamUrl
+                } else {
+                    ""
+                }
+            }
             val resolved = ResolvedAudioStream(
-                videoId = json.optString("videoId").trim().ifEmpty { fallbackVideoId },
+                videoId = resolvedVid,
                 streamUrl = streamUrl,
                 durationMs = json.optLong("durationMs", 0L).coerceAtLeast(0L),
                 userAgent = json.optString("userAgent").trim(),
-                watchUrl = json.optString("watchUrl").trim(),
+                watchUrl = resolvedWatchUrl,
                 source = sourceId,
-                isHls = json.optBoolean("isHls", false),
+                isHls = isHls,
                 contentType = json.optString("contentType").trim().ifEmpty { "audio/mp4" },
             )
             return AudioStreamResolveOutcome(stream = resolved)
@@ -3443,7 +3454,9 @@ object ExternalDiscoveryApi {
                 streamUrl = streamUrl,
                 durationMs = durSec * 1000L,
                 userAgent = USER_AGENT,
-                watchUrl = permalink,
+                watchUrl = permalink.ifBlank {
+                    if (fallbackVideoId.isNotBlank()) "https://www.youtube.com/watch?v=$fallbackVideoId" else streamUrl
+                },
                 source = AudioStreamSource.AUDIUS.id,
                 isHls = false,
                 contentType = "audio/mpeg",

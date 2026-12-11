@@ -73,18 +73,15 @@ data class TrackItem(
     val monogramText: String get() = monogram(album.ifBlank { title })
     val isExternalStream: Boolean get() = !externalStreamSource.isNullOrBlank()
 
-    /** Returns the public webpage/stream/magnet link where this track is streamed from, if any. */
+    /** Returns the webpage, stream, magnet, or PearTube channel link where this track is streamed from. */
     fun copyableSourceLink(): String? {
         externalSaveUrl?.trim()?.takeIf { it.isNotEmpty() }?.let { return it }
         externalVideoId.trim().takeIf { it.isNotEmpty() }?.let { return "https://www.youtube.com/watch?v=$it" }
+        extractSourceLinkFromEntryId(entry.id)?.let { return it }
         entry.magnetUrl.trim().takeIf { it.isNotEmpty() }?.let { return it }
-        val raw = entry.streamUrl.trim()
-        if (raw.startsWith("http://", ignoreCase = true) || raw.startsWith("https://", ignoreCase = true)) {
-            val host = runCatching { java.net.URI(raw).host?.lowercase(java.util.Locale.ROOT) }.getOrNull().orEmpty()
-            if (host.isNotEmpty() && host !in setOf("127.0.0.1", "localhost", "::1", "[::1]")) {
-                return raw
-            }
-        }
+        remoteHttpUrlOrNull(entry.downloadUrl)?.let { return it }
+        remoteHttpUrlOrNull(entry.streamUrl)?.let { return it }
+        extractSourceLinkFromChannelSource(entry.source)?.let { return it }
         return null
     }
 
@@ -98,6 +95,7 @@ data class TrackItem(
         .put("entryCachedBytes", entry.cachedBytes)
         .put("entryStreamUrl", entry.streamUrl)
         .put("entryMagnetUrl", entry.magnetUrl)
+        .put("entryDownloadUrl", entry.downloadUrl)
         .put("entrySource", entry.source)
         .put("entrySourceKind", entry.sourceKind)
         .put("title", title)
@@ -162,6 +160,7 @@ data class TrackItem(
                 cachedBytes = json.optLong("entryCachedBytes"),
                 streamUrl = sanitizedStreamUrl,
                 magnetUrl = json.optString("entryMagnetUrl"),
+                downloadUrl = json.optString("entryDownloadUrl"),
                 source = json.optString("entrySource"),
                 sourceKind = json.optString("entrySourceKind"),
                 season = disc,
@@ -187,6 +186,55 @@ data class TrackItem(
                 streamUserAgent = streamUserAgent,
                 externalVideoId = externalVideoId,
             )
+        }
+
+        private val YT_ID_RE = Regex("^[A-Za-z0-9_-]{11}$")
+        private val HEX64_RE = Regex("^[0-9a-fA-F]{64}$")
+
+        fun isOpenableSourceLink(url: String?): Boolean = remoteHttpUrlOrNull(url) != null
+
+        internal fun remoteHttpUrlOrNull(rawUrl: String?): String? {
+            val raw = rawUrl?.trim().orEmpty()
+            if (!raw.startsWith("http://", ignoreCase = true) && !raw.startsWith("https://", ignoreCase = true)) {
+                return null
+            }
+            val host = runCatching { java.net.URI(raw).host?.lowercase(java.util.Locale.ROOT) }.getOrNull().orEmpty()
+            if (host.isEmpty() || host in setOf("127.0.0.1", "localhost", "::1", "[::1]")) {
+                return null
+            }
+            return raw
+        }
+
+        private fun extractSourceLinkFromEntryId(rawId: String): String? {
+            val id = rawId.trim()
+            if (id.isEmpty()) return null
+            return when {
+                id.startsWith("yt:", ignoreCase = true) -> {
+                    val vid = id.substring(3).trim()
+                    if (vid.isNotEmpty()) "https://www.youtube.com/watch?v=$vid" else null
+                }
+                id.startsWith("sc:", ignoreCase = true) -> remoteHttpUrlOrNull(id.substring(3))
+                id.startsWith("ext:ytm:", ignoreCase = true) ||
+                    id.startsWith("ext:global-radio:", ignoreCase = true) ||
+                    id.startsWith("ext:radio:", ignoreCase = true) -> {
+                    val suffix = id.substringAfterLast(':').trim()
+                    if (YT_ID_RE.matches(suffix)) "https://www.youtube.com/watch?v=$suffix" else null
+                }
+                else -> null
+            }
+        }
+
+        private fun extractSourceLinkFromChannelSource(rawSource: String): String? {
+            val src = rawSource.trim()
+            if (src.isEmpty()) return null
+            if (src.startsWith("peartube://", ignoreCase = true) || src.startsWith("magnet:", ignoreCase = true)) {
+                return src
+            }
+            remoteHttpUrlOrNull(src)?.let { return it }
+            if (HEX64_RE.matches(src)) {
+                return "peartube://channel/${src.lowercase(java.util.Locale.ROOT)}"
+            }
+            return null
         }
     }
 }
@@ -1556,16 +1604,23 @@ class MusicPlayerController(
                     userAgent = fresh.userAgent
                     isHls = fresh.isHls
                     contentType = fresh.contentType
+                    val resolvedWatchUrl = fresh.watchUrl.ifBlank {
+                        if (!fresh.isHls) TrackItem.remoteHttpUrlOrNull(fresh.streamUrl).orEmpty() else ""
+                    }.ifBlank {
+                        fresh.videoId.trim().takeIf { it.isNotEmpty() }?.let { "https://www.youtube.com/watch?v=$it" }.orEmpty()
+                    }.ifBlank { nextTrack.externalSaveUrl.orEmpty() }
+                    val resolvedSourceLabel = AudioStreamSource.fromId(fresh.source)?.label ?: nextTrack.externalStreamSource
                     val updatedTrack = nextTrack.copy(
                         entry = nextTrack.entry.copy(streamUrl = if (fresh.isHls) "" else fresh.streamUrl),
                         streamUserAgent = fresh.userAgent,
                         externalVideoId = fresh.videoId.ifBlank { nextTrack.externalVideoId },
-                        externalSaveUrl = fresh.watchUrl.ifBlank { nextTrack.externalSaveUrl.orEmpty() }.takeIf { it.isNotBlank() },
+                        externalSaveUrl = resolvedWatchUrl.takeIf { it.isNotBlank() },
                         externalSaveKind = if (fresh.source == AudioStreamSource.YOUTUBE.id || fresh.source == AudioStreamSource.HOME_RELAY.id) {
                             "youtube"
                         } else {
                             fresh.source
                         },
+                        externalStreamSource = resolvedSourceLabel,
                     )
                     withContext(Dispatchers.Main.immediate) {
                         val latest = _state.value
@@ -1573,6 +1628,22 @@ class MusicPlayerController(
                         if (updatedQueue != latest.queue) {
                             _state.value = latest.copy(queue = updatedQueue)
                         }
+                    }
+                    audioCache.saveSourceMeta(
+                        cacheKey = cacheKey,
+                        watchUrl = resolvedWatchUrl,
+                        source = fresh.source,
+                        videoId = updatedTrack.externalVideoId,
+                    )
+                } else {
+                    val existingLink = nextTrack.copyableSourceLink().orEmpty()
+                    if (existingLink.isNotEmpty()) {
+                        audioCache.saveSourceMeta(
+                            cacheKey = cacheKey,
+                            watchUrl = existingLink,
+                            source = nextTrack.externalSaveKind.orEmpty(),
+                            videoId = nextTrack.externalVideoId,
+                        )
                     }
                 }
                 if (resolvedUrl.isNotBlank()) {
@@ -1694,6 +1765,31 @@ class MusicPlayerController(
                 }
 
                 if (cachedLocalFile != null) {
+                    val cachedMeta = withContext(Dispatchers.IO) {
+                        audioCache.getSourceMeta(AudioStreamCache.cacheKeyFor(activeTrack))
+                    }
+                    if (cachedMeta != null) {
+                        val restoredUrl = cachedMeta.watchUrl.ifBlank { activeTrack.externalSaveUrl.orEmpty() }
+                        val restoredVid = cachedMeta.videoId.ifBlank { activeTrack.externalVideoId }
+                        val restoredKind = cachedMeta.source.ifBlank { activeTrack.externalSaveKind.orEmpty() }
+                        val restoredLabel = AudioStreamSource.fromId(restoredKind)?.label ?: activeTrack.externalStreamSource
+                        val enriched = activeTrack.copy(
+                            externalSaveUrl = restoredUrl.takeIf { it.isNotBlank() },
+                            externalVideoId = restoredVid,
+                            externalSaveKind = restoredKind.takeIf { it.isNotBlank() },
+                            externalStreamSource = restoredLabel,
+                        )
+                        if (enriched != activeTrack) {
+                            activeTrack = enriched
+                            withContext(Dispatchers.Main.immediate) {
+                                val cur = _state.value
+                                val updatedQueue = cur.queue.map { if (it.key == track.key) activeTrack else it }
+                                if (updatedQueue != cur.queue) {
+                                    _state.value = cur.copy(queue = updatedQueue)
+                                }
+                            }
+                        }
+                    }
                     playerUrl = withContext(Dispatchers.IO) {
                         LocalStreamProxy.registerFile(cachedLocalFile)
                     }
@@ -1723,14 +1819,27 @@ class MusicPlayerController(
                         resolvedSource = AudioStreamSource.fromId(fresh.source)
                         val sourceLabel = AudioStreamSource.fromId(fresh.source)?.label ?: "Streaming"
                         val updatedEntry = activeTrack.entry.copy(streamUrl = if (fresh.isHls) "" else fresh.streamUrl)
+                        val resolvedWatchUrl = fresh.watchUrl.ifBlank {
+                            if (!fresh.isHls) TrackItem.remoteHttpUrlOrNull(fresh.streamUrl).orEmpty() else ""
+                        }.ifBlank {
+                            fresh.videoId.trim().takeIf { it.isNotEmpty() }?.let { "https://www.youtube.com/watch?v=$it" }.orEmpty()
+                        }.ifBlank { activeTrack.externalSaveUrl.orEmpty() }
                         activeTrack = activeTrack.copy(
                             entry = updatedEntry,
                             streamUserAgent = fresh.userAgent,
                             externalVideoId = fresh.videoId.ifBlank { activeTrack.externalVideoId },
-                            externalSaveUrl = fresh.watchUrl.ifBlank { activeTrack.externalSaveUrl.orEmpty() }.takeIf { it.isNotBlank() },
+                            externalSaveUrl = resolvedWatchUrl.takeIf { it.isNotBlank() },
                             externalSaveKind = fresh.source,
                             externalStreamSource = sourceLabel,
                         )
+                        withContext(Dispatchers.IO) {
+                            audioCache.saveSourceMeta(
+                                cacheKey = AudioStreamCache.cacheKeyFor(activeTrack),
+                                watchUrl = resolvedWatchUrl,
+                                source = fresh.source,
+                                videoId = activeTrack.externalVideoId,
+                            )
+                        }
                         withContext(Dispatchers.Main.immediate) {
                             val cur = _state.value
                             val updatedQueue = cur.queue.map { if (it.key == track.key) activeTrack else it }

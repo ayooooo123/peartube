@@ -1,5 +1,5 @@
-import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { readJsonState } from '../state-file.js'
 
 export function hasProviderData(cfg) {
   return Boolean(
@@ -27,38 +27,33 @@ export function resolveClearedFlag(
 }
 
 export function inspectConfigFile(path, parseConfig) {
-  if (!existsSync(path)) return { status: 'uninitialized', config: null, error: null }
-  let text
-  try {
-    text = readFileSync(path, 'utf8')
-  } catch (err) {
-    return {
-      status: 'corrupt',
-      config: null,
-      error: new Error(`Failed to read ${path}: ${err?.message || err}`)
-    }
-  }
-  if (!text.trim()) return { status: 'uninitialized', config: null, error: null }
   let raw
   try {
-    raw = JSON.parse(text)
+    raw = readJsonState(path, {
+      onMissing: () => null,
+      quarantine: false,
+      allowEmpty: true,
+      validate: (val) => Boolean(val && typeof val === 'object' && !Array.isArray(val))
+    })
   } catch (err) {
-    return {
-      status: 'corrupt',
-      config: null,
-      error: new Error(`Malformed JSON in ${path}: ${err?.message || err}`)
-    }
+    return { status: 'corrupt', config: null, error: err }
   }
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-    return {
-      status: 'corrupt',
-      config: null,
-      error: new Error(`Invalid external config root in ${path}: expected JSON object`)
-    }
-  }
+  if (raw === null) return { status: 'uninitialized', config: null, error: null }
   try {
     return { status: 'loaded', config: parseConfig(raw), error: null }
   } catch (err) {
+    // Re-read with a failing validator so state-file records the write block for this corrupt config.
+    try {
+      readJsonState(path, { onMissing: () => null, quarantine: false, validate: () => false })
+    } catch (blockErr) {
+      return {
+        status: 'corrupt',
+        config: null,
+        error: new Error(`Invalid external config in ${path}: ${err?.message || err}`, {
+          cause: blockErr
+        })
+      }
+    }
     return {
       status: 'corrupt',
       config: null,

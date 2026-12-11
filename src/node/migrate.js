@@ -7,77 +7,22 @@ import Corestore from 'corestore'
 import CoreStorage from 'hypercore-storage'
 import b4a from 'b4a'
 import hypercoreCrypto from 'hypercore-crypto'
-import { existsSync, lstatSync, readdirSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, rmSync } from 'node:fs'
 import { join, resolve, sep } from 'node:path'
-import { Readable } from 'streamx'
 import { makeApply, makeIsTrusted } from '../apply.js'
 import { HEX64, decodeOp, isSystemViewKey } from '../protocol.js'
-import { createVaultManager } from '../vault.js'
 import { readJsonState, writeJsonState } from '../state-file.js'
+import {
+  WORKLET_READ_STORAGE_OPTS,
+  dirBytes,
+  entryFingerprint,
+  hasWholeBlob,
+  readFoundedFromDir,
+  streamCoreRange
+} from './migrate-helpers.js'
+import { logger } from '#logger'
 
-const WORKLET_READ_STORAGE_OPTS = {
-  writeBufferSize: 4 * 1024 * 1024,
-  maxOpenFiles: 16,
-  maxBackgroundJobs: 2,
-  maxFileOpeningThreads: 2,
-  blockCache: false,
-  tableCacheIndexAndFilterBlocks: false,
-  topLevelIndexPinningTier: 0,
-  partitionPinningTier: 0,
-  unpartitionedPinningTier: 0,
-  optimizeFiltersForMemory: true,
-  treeCache: { maxSize: 128 }
-}
-
-function readFoundedFromDir(dir) {
-  try {
-    const raw = JSON.parse(readFileSync(join(dir, 'identity.json'), 'utf8'))
-    if (typeof raw?.founded === 'string' && HEX64.test(raw.founded))
-      return raw.founded.toLowerCase()
-    // ast-grep-ignore: js-no-empty-catch -- missing or unreadable legacy identity.json is non-fatal
-  } catch {}
-  try {
-    const meta = createVaultManager(dir).metadata()
-    if (typeof meta?.founded === 'string' && HEX64.test(meta.founded))
-      return meta.founded.toLowerCase()
-    // ast-grep-ignore: js-no-empty-catch -- missing or unreadable legacy vault metadata is non-fatal
-  } catch {}
-  return ''
-}
-
-function entryFingerprint(op) {
-  return `${op.id || ''}\0${op.sha256 || ''}\0${op.size || 0}`
-}
-
-async function hasWholeBlob(core, blob) {
-  if (!core || core.length === 0) return false
-  const start = Number(blob?.blockOffset) || 0
-  const len = Number(blob?.blockLength) || 0
-  if (len <= 0 || start < 0 || start + len > core.length) return false
-  return core.has(start, start + len)
-}
-
-function streamCoreRange(core, blob, isClosing) {
-  let idx = Number(blob.blockOffset) || 0
-  const endIdx = idx + (Number(blob.blockLength) || 0)
-  return new Readable({
-    read(cb) {
-      if (isClosing()) return cb(new Error('Node closing'))
-      if (idx >= endIdx) {
-        this.push(null)
-        return cb(null)
-      }
-      const batchEnd = Math.min(endIdx, idx + 32)
-      const reqs = []
-      while (idx < batchEnd) reqs.push(core.get(idx++, { wait: false }))
-      Promise.all(reqs).then((blocks) => {
-        if (blocks.some((b) => !b)) return cb(new Error('Missing local block during migration'))
-        for (const blk of blocks) this.push(blk)
-        cb(null)
-      }, cb)
-    }
-  })
-}
+const MIGRATION_MARKER_VERSION = 2
 
 async function discoverCandidateChannels(store, foundedHex, primaryKey) {
   const found = []
@@ -140,7 +85,7 @@ async function readChannelAnnounces(store, nsName, keyHex) {
   const ops = []
   try {
     await bee.ready()
-    await bee.update().catch(() => {})
+    await bee.update()
     for await (const node of bee.view.createReadStream()) {
       const k = b4a.toString(node.key)
       if (isSystemViewKey(k) || k.startsWith('source/')) continue
@@ -157,45 +102,75 @@ async function readChannelAnnounces(store, nsName, keyHex) {
 async function migrateSameStore(ctx, existing, migratedChannels) {
   let zeroCopy = 0
   let skipped = 0
+  let hadFailure = false
+  const errors = []
   const founded = ctx.identity.foundedKey()
-  const candidates = await discoverCandidateChannels(
-    ctx.storage.store,
-    founded,
-    ctx.channel.primaryKey
-  )
+  let candidates = []
+  try {
+    candidates = await discoverCandidateChannels(ctx.storage.store, founded, ctx.channel.primaryKey)
+  } catch (err) {
+    hadFailure = true
+    errors.push(`same-store discovery failed: ${err?.message || err}`)
+  }
   for (const { nsName, keyHex } of candidates) {
     if (ctx.life.closing) break
-    migratedChannels.add(keyHex)
-    const ops = await readChannelAnnounces(ctx.storage.store, nsName, keyHex).catch(() => [])
+    let ops
+    try {
+      ops = await readChannelAnnounces(ctx.storage.store, nsName, keyHex)
+    } catch (err) {
+      hadFailure = true
+      errors.push(`channel ${keyHex.slice(0, 12)} read failed: ${err?.message || err}`)
+      continue
+    }
+    let channelComplete = true
     for (const op of ops) {
-      if (ctx.life.closing) break
+      if (ctx.life.closing) {
+        channelComplete = false
+        break
+      }
       const fp = entryFingerprint(op)
-      if (existing.has(fp) || op.wrappedKey) {
+      if (existing.has(fp)) {
         skipped++
         continue
       }
-      const adopted = await ctx.blobs.adoptOwned(op)
-      if (!adopted) {
+      if (op.wrappedKey) {
+        channelComplete = false
         skipped++
         continue
       }
-      ctx.net.announceContent(op.blobs)
-      const nextOp = {
-        type: 'announce',
-        id: op.id,
-        title: op.title,
-        size: op.size,
-        sha256: op.sha256,
-        blobs: op.blobs,
-        blob: op.blob,
-        ...(op.music ? { music: op.music } : {})
+      try {
+        const adopted = await ctx.blobs.adoptOwned(op)
+        if (!adopted) {
+          channelComplete = false
+          skipped++
+          continue
+        }
+        ctx.net.announceContent(op.blobs)
+        const nextOp = {
+          type: 'announce',
+          id: op.id,
+          title: op.title,
+          size: op.size,
+          sha256: op.sha256,
+          blobs: op.blobs,
+          blob: op.blob,
+          ...(op.music ? { music: op.music } : {})
+        }
+        await ctx.channel.append(nextOp)
+        existing.add(fp)
+        zeroCopy++
+      } catch (err) {
+        hadFailure = true
+        channelComplete = false
+        skipped++
+        errors.push(`channel ${keyHex.slice(0, 12)} adopt failed: ${err?.message || err}`)
       }
-      await ctx.channel.append(nextOp)
-      existing.add(fp)
-      zeroCopy++
+    }
+    if (channelComplete && !ctx.life.closing) {
+      migratedChannels.add(keyHex)
     }
   }
-  return { zeroCopy, skipped }
+  return { zeroCopy, skipped, hadFailure, errors }
 }
 
 async function copyEntryFromLegacyStore(ctx, oldStore, op) {
@@ -233,9 +208,15 @@ async function copyChannelOps(ctx, oldStore, ops, existing) {
   let copied = 0
   let skipped = 0
   let locked = 0
+  let unmigrated = 0
   let hadFailure = false
+  let incomplete = false
+  const errors = []
   for (const op of ops) {
-    if (ctx.life.closing) break
+    if (ctx.life.closing) {
+      incomplete = true
+      break
+    }
     const fp = entryFingerprint(op)
     if (existing.has(fp)) {
       skipped++
@@ -252,30 +233,17 @@ async function copyChannelOps(ctx, oldStore, ops, existing) {
       if (ok) {
         existing.add(fp)
         copied++
-      } else skipped++
-    } catch {
+      } else {
+        unmigrated++
+        skipped++
+      }
+    } catch (err) {
       hadFailure = true
       skipped++
+      errors.push(`entry ${op.id || 'unknown'} copy failed: ${err?.message || err}`)
     }
   }
-  return { copied, skipped, locked, hadFailure }
-}
-
-// Bytes of regular files under `dir`, never following links (the same files `rmSync` removes).
-function dirBytes(dir) {
-  let total = 0
-  let entries = []
-  try {
-    entries = readdirSync(dir, { withFileTypes: true })
-  } catch {
-    return 0
-  }
-  for (const ent of entries) {
-    const path = join(dir, ent.name)
-    if (ent.isDirectory()) total += dirBytes(path)
-    else if (ent.isFile()) total += lstatSync(path, { throwIfNoEntry: false })?.size || 0
-  }
-  return total
+  return { copied, skipped, locked, unmigrated, hadFailure, incomplete, errors }
 }
 
 // `complete`: every owned entry of the folder now lives in the current store, so the folder holds nothing the
@@ -287,11 +255,19 @@ async function migrateLegacyDir(ctx, legacyDir, existing, migratedChannels, forc
   let locked = 0
   let holdsActive = false
   const marker = join(legacyDir, `.migrated-to-${ctx.channel.primaryKey.slice(0, 16)}`)
-  // A marker from before `holdsActive` was recorded cannot prove the folder is safe to delete: run again (copies
-  // are skipped by fingerprint, so a re-run only re-checks).
-  const prev = force ? null : readJsonState(marker)
+  // Only trust versioned markers written after failure-safe verification. Pre-fix unversioned
+  // markers from origin/main could be written after incomplete copies and must trigger a fresh scan.
+  let prev = null
+  if (!force) {
+    try {
+      prev = readJsonState(marker, { onMissing: () => null, quarantine: false })
+    } catch (err) {
+      logger.warn('migration marker read failed; rescanning:', err?.message || err)
+    }
+  }
   if (
-    prev?.to === ctx.channel.primaryKey &&
+    prev?.version === MIGRATION_MARKER_VERSION &&
+    prev.to === ctx.channel.primaryKey &&
     typeof prev.holdsActive === 'boolean' &&
     Number.isSafeInteger(prev.locked) &&
     prev.locked >= 0
@@ -300,20 +276,26 @@ async function migrateLegacyDir(ctx, legacyDir, existing, migratedChannels, forc
       copied,
       skipped,
       locked: prev.locked,
-      complete: prev.holdsActive === false
+      complete: prev.holdsActive === false,
+      hadFailure: false,
+      errors: []
     }
   }
 
   const csDir = join(legacyDir, 'corestore')
-  if (!existsSync(csDir)) return { copied, skipped, locked, complete: false }
+  if (!existsSync(csDir)) {
+    return { copied, skipped, locked, complete: false, hadFailure: false, errors: [] }
+  }
 
-  const founded = readFoundedFromDir(legacyDir)
+  const { founded, errors: foundedErrors } = readFoundedFromDir(legacyDir)
   const coreStorage = new CoreStorage(
     csDir,
     ctx.opts.worklet ? WORKLET_READ_STORAGE_OPTS : undefined
   )
   const oldStore = new Corestore(coreStorage)
-  let hadFailure = false
+  let hadFailure = foundedErrors.length > 0
+  let unmigrated = 0
+  const errors = [...foundedErrors]
   try {
     await oldStore.ready()
     const activeInfo = await coreStorage.getInfo(
@@ -323,35 +305,64 @@ async function migrateLegacyDir(ctx, legacyDir, existing, migratedChannels, forc
     holdsActive = Number(activeInfo?.head?.length) > 0
     const candidates = await discoverCandidateChannels(oldStore, founded, ctx.channel.primaryKey)
     for (const { nsName, keyHex } of candidates) {
-      if (ctx.life.closing) break
-      migratedChannels.add(keyHex)
-      const ops = await readChannelAnnounces(oldStore, nsName, keyHex).catch(() => {
+      if (ctx.life.closing) {
         hadFailure = true
-        return []
-      })
+        break
+      }
+      let ops
+      try {
+        ops = await readChannelAnnounces(oldStore, nsName, keyHex)
+      } catch (err) {
+        hadFailure = true
+        errors.push(`legacy channel ${keyHex.slice(0, 12)} read failed: ${err?.message || err}`)
+        continue
+      }
       const res = await copyChannelOps(ctx, oldStore, ops, existing)
       copied += res.copied
       skipped += res.skipped
       locked += res.locked
-      if (res.hadFailure) hadFailure = true
+      unmigrated += res.unmigrated
+      if (res.errors.length) errors.push(...res.errors)
+      if (res.hadFailure || res.incomplete) hadFailure = true
+      if (
+        !ctx.life.closing &&
+        !res.hadFailure &&
+        !res.incomplete &&
+        res.locked === 0 &&
+        res.unmigrated === 0
+      ) {
+        migratedChannels.add(keyHex)
+      }
     }
   } finally {
-    await oldStore.close().catch(() => {})
+    await oldStore.close().catch((err) => {
+      logger.debug('legacy corestore close failed:', err?.message || err)
+    })
   }
 
   let complete = false
-  if (!ctx.life.closing && !hadFailure) {
+  if (!ctx.life.closing && !hadFailure && unmigrated === 0) {
     try {
       writeJsonState(
         marker,
-        { to: ctx.channel.primaryKey, at: Date.now(), copied, locked, holdsActive },
+        {
+          version: MIGRATION_MARKER_VERSION,
+          to: ctx.channel.primaryKey,
+          at: Date.now(),
+          copied,
+          locked,
+          holdsActive
+        },
         { mode: 0o600 }
       )
       complete = !holdsActive
-      // ast-grep-ignore: js-no-empty-catch -- migration marker write is best-effort
-    } catch {}
+    } catch (err) {
+      hadFailure = true
+      errors.push(`migration marker write failed: ${err?.message || err}`)
+      logger.warn('migration marker write failed:', err?.message || err)
+    }
   }
-  return { copied, skipped, locked, complete }
+  return { copied, skipped, locked, complete, hadFailure, errors }
 }
 
 async function cleanupGhostSources(ctx, migratedChannels) {
@@ -399,6 +410,8 @@ export function createMigrator(ctx) {
       const same = await migrateSameStore(ctx, existing, migratedChannels)
       let copied = 0
       let skipped = same.skipped
+      let hadFailure = same.hadFailure
+      const errors = [...same.errors]
       const dirs = []
 
       const selfDir = resolve(ctx.opts.storage)
@@ -408,18 +421,37 @@ export function createMigrator(ctx) {
         const absDir = resolve(String(rawDir))
         if (seenDirs.has(absDir)) continue
         seenDirs.add(absDir)
-        const res = await migrateLegacyDir(ctx, absDir, existing, migratedChannels, force).catch(
-          () => ({ copied: 0, skipped: 0, locked: 0, complete: false })
-        )
+        let res
+        try {
+          res = await migrateLegacyDir(ctx, absDir, existing, migratedChannels, force)
+        } catch (err) {
+          hadFailure = true
+          errors.push(`legacy dir ${absDir}: ${err?.message || err}`)
+          res = { copied: 0, skipped: 0, locked: 0, complete: false, hadFailure: true, errors: [] }
+        }
         copied += res.copied
         skipped += res.skipped
+        if (res.hadFailure) hadFailure = true
+        if (res.errors?.length) errors.push(...res.errors)
         dirs.push({ dir: absDir, complete: res.complete, locked: res.locked })
       }
 
-      const cleanedSources = cleanupGhosts ? await cleanupGhostSources(ctx, migratedChannels) : []
+      const cleanedSources =
+        cleanupGhosts && !hadFailure && !ctx.life.closing
+          ? await cleanupGhostSources(ctx, migratedChannels)
+          : []
       const migrated = same.zeroCopy + copied
       if (migrated > 0 || cleanedSources.length > 0) ctx.update()
-      return { migrated, zeroCopy: same.zeroCopy, copied, skipped, cleanedSources, dirs }
+      return {
+        migrated,
+        zeroCopy: same.zeroCopy,
+        copied,
+        skipped,
+        failed: errors.length,
+        errors,
+        cleanedSources,
+        dirs
+      }
     })().finally(() => {
       inflight = null
     })

@@ -17,7 +17,6 @@ import {
   fstatSync,
   mkdirSync,
   openSync,
-  readFileSync,
   readSync,
   renameSync,
   rmSync,
@@ -30,6 +29,8 @@ import b4a from 'b4a'
 import { ID, MAX_TITLE, MEDIA_FILE } from '../protocol.js'
 import { albumKey, parseTags } from '../tags.js'
 import { ALBUM_PIN, formatAlbumDir, freePath, noteMirrored, safeSegment } from './staging.js'
+import { readJsonState, writeJsonState } from '../state-file.js'
+import { logger } from '#logger'
 
 // Maximum normalised file candidates returned by `POST /v1/providers/soulseek/search` after ranking.
 export const SOULSEEK_SEARCH_CAP = 200
@@ -668,13 +669,10 @@ export function createSoulseekPlugin({
       })
     }
     const path = join(storage, JOBS_FILENAME)
-    const tmp = `${path}.tmp`
     try {
-      mkdirSync(storage, { recursive: true })
-      writeFileSync(tmp, JSON.stringify({ version: 1, jobs: snapshot }), { mode: 0o600 })
-      renameSync(tmp, path)
-    } catch {
-      // Disk persistence is best-effort; in-memory queue continues
+      writeJsonState(path, { version: 1, jobs: snapshot }, { mode: 0o600, spaces: 0 })
+    } catch (err) {
+      logger.warn('soulseek jobs save failed:', err?.message || err)
       return
     }
   }
@@ -682,21 +680,32 @@ export function createSoulseekPlugin({
   function loadPersistedJobs() {
     if (!persistJobs || !storage) return
     const path = join(storage, JOBS_FILENAME)
-    if (!existsSync(path)) return
     let parsed = null
     try {
-      parsed = JSON.parse(readFileSync(path, 'utf8'))
-    } catch {
-      // ast-grep-ignore: js-no-empty-catch -- corrupt persisted snapshot falls back to empty queue
+      parsed = readJsonState(path, {
+        onMissing: () => null,
+        validate: (val) =>
+          Boolean(val && typeof val === 'object' && !Array.isArray(val) && Array.isArray(val.jobs))
+      })
+    } catch (err) {
+      logger.error('soulseek jobs load failed:', err?.message || err)
       return
     }
+    if (!parsed) return
     const now = Date.now()
-    for (const entry of Array.isArray(parsed?.jobs) ? parsed.jobs : []) {
+    for (const entry of parsed.jobs) {
       if (
         !entry?.id ||
         !Array.isArray(entry.items) ||
         !entry.items.length ||
-        !entry.request?.username
+        !entry.request?.username ||
+        entry.items.some(
+          (item) =>
+            !item ||
+            typeof item !== 'object' ||
+            typeof item.base !== 'string' ||
+            typeof item.filename !== 'string'
+        )
       )
         continue
       const workDir = join(storage, `.slsk-job-${entry.id}`)

@@ -1,6 +1,8 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { unlinkSync } from 'node:fs'
+import { join } from 'node:path'
 import { DISCOVER_SOURCE_SET } from './discover-feeds.js'
+import { readJsonState, writeJsonState } from './state-file.js'
+import { logger } from '#logger'
 
 function sanitizeCreatorList(list) {
   return Array.isArray(list)
@@ -15,39 +17,63 @@ function sanitizeCreatorList(list) {
 }
 
 function loadPlaintextCreators(file) {
-  if (!existsSync(file)) return []
   try {
-    return sanitizeCreatorList(JSON.parse(readFileSync(file, 'utf8'))?.creators)
-  } catch {
-    return []
+    const parsed = readJsonState(file, {
+      onMissing: () => null,
+      validate: (val) =>
+        Boolean(
+          val && typeof val === 'object' && !Array.isArray(val) && Array.isArray(val.creators)
+        )
+    })
+    return { ok: true, creators: parsed ? sanitizeCreatorList(parsed.creators) : [] }
+  } catch (err) {
+    logger.error('discover.json load failed:', err?.message || err)
+    return { ok: false, creators: [] }
   }
 }
 
 function loadEncryptedCreators(file, decryptAtRest) {
-  if (typeof decryptAtRest !== 'function' || !existsSync(file)) return []
+  if (typeof decryptAtRest !== 'function') return { ok: true, creators: [] }
+  let envelope
   try {
-    const envelope = JSON.parse(readFileSync(file, 'utf8'))
-    return sanitizeCreatorList(decryptAtRest(envelope)?.creators)
-  } catch {
-    return []
+    envelope = readJsonState(file, {
+      onMissing: () => null,
+      validate: (val) =>
+        Boolean(
+          val &&
+          typeof val === 'object' &&
+          !Array.isArray(val) &&
+          typeof val.nonce === 'string' &&
+          typeof val.ct === 'string'
+        )
+    })
+  } catch (err) {
+    logger.error('discover.enc load failed:', err?.message || err)
+    return { ok: false, creators: [] }
+  }
+  if (!envelope) return { ok: true, creators: [] }
+  try {
+    const decrypted = decryptAtRest(envelope)
+    if (!decrypted || typeof decrypted !== 'object' || !Array.isArray(decrypted.creators)) {
+      logger.error('discover.enc decryption failed; refusing to overwrite encrypted follow list')
+      return { ok: false, creators: [] }
+    }
+    return { ok: true, creators: sanitizeCreatorList(decrypted.creators) }
+  } catch (err) {
+    logger.error('discover.enc decryption threw:', err?.message || err)
+    return { ok: false, creators: [] }
   }
 }
 
 function savePlaintextCreators(file, creators) {
-  mkdirSync(dirname(file), { recursive: true })
-  const tmp = `${file}.tmp.${process.pid}.${Date.now()}`
-  writeFileSync(tmp, JSON.stringify({ version: 1, creators }, null, 2) + '\n', { mode: 0o600 })
-  renameSync(tmp, file)
+  writeJsonState(file, { version: 1, creators }, { mode: 0o600 })
 }
 
 function saveEncryptedCreators(file, creators, encryptAtRest) {
   if (typeof encryptAtRest !== 'function') return false
   const enc = encryptAtRest({ version: 1, creators })
   if (!enc) return false
-  mkdirSync(dirname(file), { recursive: true })
-  const tmp = `${file}.tmp.${process.pid}.${Date.now()}`
-  writeFileSync(tmp, JSON.stringify(enc), { mode: 0o600 })
-  renameSync(tmp, file)
+  writeJsonState(file, enc, { mode: 0o600, spaces: 0 })
   return true
 }
 
@@ -116,23 +142,37 @@ export function createDiscoverStore({
     try {
       unlinkSync(file)
     } catch (err) {
-      if (err?.code !== 'ENOENT') void err
+      if (err?.code !== 'ENOENT') {
+        logger.warn('discover.json unlink failed:', err?.message || err)
+      }
     }
   }
 
+  let encryptedBlocked = false
+  // Only allow unlinking discover.json after plaintext was successfully read and merged into a durable discover.enc save.
+  let plaintextMerged = false
+
   function loadInitial() {
-    if (!isVaultConfigured()) return loadPlaintextCreators(file)
+    if (!isVaultConfigured()) return loadPlaintextCreators(file).creators
     if (isVaultLocked()) {
-      if (existsSync(encFile)) removePlaintext()
+      // Never delete discover.json while locked: discover.enc may be corrupt, unreadable, or stale.
+      plaintextMerged = false
       return []
     }
-    const merged = mergeCreatorLists(
-      loadEncryptedCreators(encFile, decryptAtRest),
-      loadPlaintextCreators(file),
-      maxCreators
-    )
-    if (saveEncryptedCreators(encFile, merged, encryptAtRest) || existsSync(encFile)) {
+    const encRes = loadEncryptedCreators(encFile, decryptAtRest)
+    const plainRes = loadPlaintextCreators(file)
+    if (!encRes.ok || !plainRes.ok) {
+      if (!encRes.ok) encryptedBlocked = true
+      plaintextMerged = false
+      return mergeCreatorLists(encRes.creators, plainRes.creators, maxCreators)
+    }
+    encryptedBlocked = false
+    const merged = mergeCreatorLists(encRes.creators, plainRes.creators, maxCreators)
+    if (saveEncryptedCreators(encFile, merged, encryptAtRest)) {
+      plaintextMerged = true
       removePlaintext()
+    } else {
+      plaintextMerged = false
     }
     return merged
   }
@@ -142,32 +182,51 @@ export function createDiscoverStore({
       savePlaintextCreators(file, creators)
       return true
     }
+    if (encryptedBlocked) {
+      logger.error('Refusing to overwrite discover.enc after a prior load/decrypt failure')
+      return false
+    }
     if (!isVaultLocked() && saveEncryptedCreators(encFile, creators, encryptAtRest)) {
-      removePlaintext()
+      if (plaintextMerged) removePlaintext()
       return true
     }
-    if (existsSync(encFile)) removePlaintext()
     return false
   }
 
   function loadForVaultUnlock(currentCreators) {
     if (!isVaultConfigured() || isVaultLocked()) return null
+    const encRes = loadEncryptedCreators(encFile, decryptAtRest)
+    const plainRes = loadPlaintextCreators(file)
+    if (!encRes.ok || !plainRes.ok) {
+      if (!encRes.ok) encryptedBlocked = true
+      plaintextMerged = false
+      return mergeCreatorLists(
+        currentCreators,
+        mergeCreatorLists(encRes.creators, plainRes.creators, maxCreators),
+        maxCreators
+      )
+    }
+    encryptedBlocked = false
     const merged = mergeCreatorLists(
       currentCreators,
-      mergeCreatorLists(
-        loadEncryptedCreators(encFile, decryptAtRest),
-        loadPlaintextCreators(file),
-        maxCreators
-      ),
+      mergeCreatorLists(encRes.creators, plainRes.creators, maxCreators),
       maxCreators
     )
-    if (saveEncryptedCreators(encFile, merged, encryptAtRest)) removePlaintext()
+    if (saveEncryptedCreators(encFile, merged, encryptAtRest)) {
+      plaintextMerged = true
+      removePlaintext()
+    } else {
+      plaintextMerged = false
+    }
     return merged
   }
 
   function flushBeforeLock(currentCreators) {
+    if (encryptedBlocked) return
     if (isVaultConfigured() && !isVaultLocked() && currentCreators.length > 0) {
-      if (saveEncryptedCreators(encFile, currentCreators, encryptAtRest)) removePlaintext()
+      if (saveEncryptedCreators(encFile, currentCreators, encryptAtRest) && plaintextMerged) {
+        removePlaintext()
+      }
     }
   }
 

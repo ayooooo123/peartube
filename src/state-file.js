@@ -3,21 +3,32 @@ import {
   chmodSync,
   closeSync,
   constants,
-  existsSync,
+  fstatSync,
   fsyncSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   openSync,
+  readdirSync,
   readFileSync,
+  readSync,
   renameSync,
+  rmdirSync,
   unlinkSync,
   writeSync
 } from 'node:fs'
-import { dirname, resolve } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 import process from 'node:process'
+import {
+  decodeUtf8Strict,
+  isDirSyncUnsupported,
+  isHardLinkUnsupported,
+  sameFileIdentity
+} from './state-file-utf8.js'
 
 let tmpCounter = 0
 const blockedPaths = new Set()
+const explicitlyCleared = new Set()
 
 export class StateFileError extends Error {
   constructor(
@@ -42,74 +53,9 @@ function stateKey(filePath) {
  * Clears a write block recorded after a failed state-file load (for explicit recovery paths).
  */
 export function clearStateFileBlock(filePath) {
-  blockedPaths.delete(stateKey(filePath))
-}
-
-/**
- * Strictly validates UTF-8 bytes per RFC 3629 (rejecting invalid bytes, overlong encodings,
- * UTF-16 surrogates, >U+10FFFF, and truncated sequences) before decoding to a JS string.
- * Pure JS so it works identically in both Node and Bare (where global TextDecoder is absent).
- */
-function decodeUtf8Strict(bytes) {
-  let i = 0
-  const len = bytes.length
-  while (i < len) {
-    const b0 = bytes[i]
-    if (b0 <= 0x7f) {
-      i += 1
-    } else if (b0 >= 0xc2 && b0 <= 0xdf) {
-      if (i + 1 >= len || (bytes[i + 1] & 0xc0) !== 0x80) {
-        throw new Error(`Invalid UTF-8 sequence at byte offset ${i}`)
-      }
-      i += 2
-    } else if (b0 >= 0xe0 && b0 <= 0xef) {
-      if (i + 2 >= len) {
-        throw new Error(`Truncated UTF-8 sequence at byte offset ${i}`)
-      }
-      const b1 = bytes[i + 1]
-      const b2 = bytes[i + 2]
-      let okB1 = b1 >= 0x80 && b1 <= 0xbf
-      if (b0 === 0xe0) {
-        okB1 = b1 >= 0xa0 && b1 <= 0xbf
-      } else if (b0 === 0xed) {
-        okB1 = b1 >= 0x80 && b1 <= 0x9f
-      }
-      if (!okB1 || (b2 & 0xc0) !== 0x80) {
-        throw new Error(`Invalid UTF-8 sequence at byte offset ${i}`)
-      }
-      i += 3
-    } else if (b0 >= 0xf0 && b0 <= 0xf4) {
-      if (i + 3 >= len) {
-        throw new Error(`Truncated UTF-8 sequence at byte offset ${i}`)
-      }
-      const b1 = bytes[i + 1]
-      const b2 = bytes[i + 2]
-      const b3 = bytes[i + 3]
-      let okB1 = b1 >= 0x80 && b1 <= 0xbf
-      if (b0 === 0xf0) {
-        okB1 = b1 >= 0x90 && b1 <= 0xbf
-      } else if (b0 === 0xf4) {
-        okB1 = b1 >= 0x80 && b1 <= 0x8f
-      }
-      if (!okB1 || (b2 & 0xc0) !== 0x80 || (b3 & 0xc0) !== 0x80) {
-        throw new Error(`Invalid UTF-8 sequence at byte offset ${i}`)
-      }
-      i += 4
-    } else {
-      throw new Error(`Invalid UTF-8 leading byte 0x${b0.toString(16)} at byte offset ${i}`)
-    }
-  }
-  return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('utf8')
-}
-
-function isDirSyncUnsupported(err) {
-  return (
-    err?.code === 'EINVAL' ||
-    err?.code === 'EBADF' ||
-    err?.code === 'EPERM' ||
-    err?.code === 'EISDIR' ||
-    err?.code === 'ENOSYS'
-  )
+  const key = stateKey(filePath)
+  blockedPaths.delete(key)
+  explicitlyCleared.add(key)
 }
 
 function syncParentDir(dirPath) {
@@ -126,63 +72,284 @@ function syncParentDir(dirPath) {
   }
 }
 
-function nextQuarantinePath(filePath, timestamp) {
+function findQuarantineBackup(filePath) {
+  const dir = dirname(filePath)
+  const prefix = `${basename(filePath)}.corrupt-`
+  let entries
+  try {
+    entries = readdirSync(dir)
+  } catch (err) {
+    if (err?.code === 'ENOENT') return null
+    throw new StateFileError(
+      'STATE_FILE_UNREADABLE',
+      `Failed to inspect state directory for ${filePath}: ${err?.message || String(err)}`,
+      { filePath, cause: err }
+    )
+  }
+  const matches = entries.filter((name) => name.startsWith(prefix)).sort()
+  return matches.length ? join(dir, matches[matches.length - 1]) : null
+}
+
+function writeRawBytesExclusive(destPath, bytes) {
+  let fd = -1
+  try {
+    fd = openSync(destPath, 'wx', 0o600)
+    let offset = 0
+    while (offset < bytes.length) {
+      const written = writeSync(fd, bytes, offset, bytes.length - offset)
+      if (written <= 0) throw new Error('Short write while quarantining state file')
+      offset += written
+    }
+    fsyncSync(fd)
+    closeSync(fd)
+    fd = -1
+  } catch (err) {
+    if (fd !== -1) closeSync(fd)
+    if (err?.code !== 'EEXIST') cleanupTempFile(destPath)
+    throw err
+  }
+}
+
+function cleanupStageDir(stageDir) {
+  try {
+    rmdirSync(stageDir)
+  } catch (err) {
+    if (err?.code !== 'ENOENT') return err
+  }
+  return null
+}
+
+function createExclusiveStageDir(filePath) {
+  for (let i = 0; i <= 10_000; i++) {
+    tmpCounter += 1
+    const stageDir = `${filePath}.quarantine-stage-${process.pid}-${tmpCounter}`
+    try {
+      mkdirSync(stageDir, { mode: 0o700 })
+      return stageDir
+    } catch (err) {
+      if (err?.code === 'EEXIST') continue
+      throw err
+    }
+  }
+  throw new StateFileError(
+    'STATE_FILE_CORRUPT',
+    `Could not allocate exclusive quarantine stage dir for ${filePath}`,
+    { filePath }
+  )
+}
+
+function syncDirWithQuarantinePath(dirPath, quarantinePath) {
+  try {
+    syncParentDir(dirPath)
+  } catch (err) {
+    err.quarantinePath = quarantinePath
+    throw err
+  }
+}
+
+function writeUniqueBackupBytes(filePath, timestamp, bytes) {
   const base = `${filePath}.corrupt-${timestamp}`
-  if (!existsSync(base)) return base
-  for (let i = 1; i <= 10_000; i++) {
-    const candidate = `${base}-${i}`
-    if (!existsSync(candidate)) return candidate
+  for (let i = 0; i <= 10_000; i++) {
+    const candidate = i === 0 ? base : `${base}-${i}`
+    try {
+      writeRawBytesExclusive(candidate, bytes)
+      return candidate
+    } catch (err) {
+      if (err?.code === 'EEXIST') continue
+      throw err
+    }
   }
   throw new StateFileError(
     'STATE_FILE_CORRUPT',
     `Could not allocate unique quarantine path for ${filePath}`,
-    {
-      filePath
-    }
+    { filePath }
   )
 }
 
+function publishStagedBackup(stagedPath, stageDir, filePath, timestamp) {
+  const base = `${filePath}.corrupt-${timestamp}`
+  let copyBytes = null
+  for (let i = 0; i <= 10_000; i++) {
+    const candidate = i === 0 ? base : `${base}-${i}`
+    if (!copyBytes) {
+      try {
+        linkSync(stagedPath, candidate)
+        try {
+          unlinkSync(stagedPath)
+        } finally {
+          cleanupStageDir(stageDir)
+        }
+        return candidate
+      } catch (err) {
+        if (err?.code === 'EEXIST') continue
+        if (!isHardLinkUnsupported(err)) throw err
+        copyBytes = readFileSync(stagedPath)
+      }
+    }
+    try {
+      writeRawBytesExclusive(candidate, copyBytes)
+      try {
+        unlinkSync(stagedPath)
+      } finally {
+        cleanupStageDir(stageDir)
+      }
+      return candidate
+    } catch (err) {
+      if (err?.code === 'EEXIST') continue
+      throw err
+    }
+  }
+  throw new StateFileError(
+    'STATE_FILE_CORRUPT',
+    `Could not allocate unique quarantine path for ${filePath}`,
+    { filePath }
+  )
+}
+
+function restoreStagedToLive(stagedPath, stageDir, filePath, timestamp) {
+  try {
+    linkSync(stagedPath, filePath)
+    unlinkSync(stagedPath)
+    cleanupStageDir(stageDir)
+  } catch (err) {
+    if (err?.code === 'EEXIST') {
+      // Another writer already installed a newer live file; keep the displaced file as a backup.
+      publishStagedBackup(stagedPath, stageDir, filePath, timestamp)
+      return
+    }
+    throw err
+  }
+}
+
 /**
- * Moves a corrupt state file aside so its bytes are preserved and never overwritten.
+ * Atomically moves a corrupt state file out of `filePath` via a single-syscall `renameSync`
+ * into an exclusively created staging directory, then publishes it to an exclusively reserved
+ * `<filePath>.corrupt-<ts>` backup without overwriting any existing backup or unlinking a
+ * concurrently restored live file. Distinguishes a failed move from a post-move directory-sync error.
  */
-export function quarantineStateFile(filePath, { now = Date.now } = {}) {
+export function quarantineStateFile(
+  filePath,
+  { now = Date.now, expectedStat = null, rawBytes = null } = {}
+) {
   const timestamp = now()
-  const quarantinePath = nextQuarantinePath(filePath, timestamp)
-  renameSync(filePath, quarantinePath)
-  syncParentDir(dirname(filePath))
+  if (expectedStat) {
+    let curStat = null
+    try {
+      curStat = lstatSync(filePath)
+    } catch (err) {
+      if (err?.code !== 'ENOENT') throw err
+    }
+    if (!curStat || !sameFileIdentity(curStat, expectedStat)) {
+      if (!rawBytes) return null
+      const backupPath = writeUniqueBackupBytes(filePath, timestamp, rawBytes)
+      syncDirWithQuarantinePath(dirname(filePath), backupPath)
+      return backupPath
+    }
+  }
+
+  const stageDir = createExclusiveStageDir(filePath)
+  const stagedPath = `${stageDir}/data`
+  try {
+    renameSync(filePath, stagedPath)
+  } catch (err) {
+    cleanupStageDir(stageDir)
+    if (err?.code === 'ENOENT' && rawBytes) {
+      const backupPath = writeUniqueBackupBytes(filePath, timestamp, rawBytes)
+      syncDirWithQuarantinePath(dirname(filePath), backupPath)
+      return backupPath
+    }
+    throw err
+  }
+
+  if (expectedStat) {
+    const stagedStat = lstatSync(stagedPath)
+    if (!sameFileIdentity(stagedStat, expectedStat)) {
+      restoreStagedToLive(stagedPath, stageDir, filePath, timestamp)
+      if (!rawBytes) return null
+      const backupPath = writeUniqueBackupBytes(filePath, timestamp, rawBytes)
+      syncDirWithQuarantinePath(dirname(filePath), backupPath)
+      return backupPath
+    }
+  }
+
+  const quarantinePath = publishStagedBackup(stagedPath, stageDir, filePath, timestamp)
+  syncDirWithQuarantinePath(dirname(filePath), quarantinePath)
   return quarantinePath
 }
 
-function quarantineOrRecordError(filePath, now) {
+function quarantineOrRecordError(filePath, { now, expectedStat, rawBytes }) {
   try {
-    return { quarantinePath: quarantineStateFile(filePath, { now }), quarantineError: null }
+    return {
+      quarantinePath: quarantineStateFile(filePath, { now, expectedStat, rawBytes }),
+      quarantineError: null
+    }
   } catch (err) {
-    return { quarantinePath: null, quarantineError: err }
+    return { quarantinePath: err?.quarantinePath || null, quarantineError: err }
+  }
+}
+
+function readBytesAndStat(filePath) {
+  let fd = -1
+  try {
+    fd = openSync(filePath, 'r')
+    const stat = fstatSync(fd)
+    const chunks = []
+    const buf = Buffer.alloc(Math.min(Math.max(stat.size || 4096, 4096), 65536))
+    let pos = 0
+    while (true) {
+      const n = readSync(fd, buf, 0, buf.length, pos)
+      if (n <= 0) break
+      chunks.push(Buffer.from(buf.subarray(0, n)))
+      pos += n
+    }
+    return { rawBytes: Buffer.concat(chunks), stat }
+  } finally {
+    if (fd !== -1) closeSync(fd)
   }
 }
 
 /**
  * Loads a persisted JSON state file.
- * - ENOENT (first run): clears any write block and returns onMissing() without creating a file.
+ * - ENOENT (first run): returns onMissing() without creating a file, UNLESS an unrecovered
+ *   quarantine backup (`<file>.corrupt-*`) or active write block exists for this path.
  * - Any other read error (EACCES, EISDIR, EIO): blocks writes to this path, leaves it untouched,
  *   and throws StateFileError('STATE_FILE_UNREADABLE').
- * - Malformed UTF-8, invalid JSON, or validation failure: moves the bad file aside to
+ * - Malformed UTF-8, invalid JSON, or validation failure: atomically stages and reserves
  *   `<file>.corrupt-<ts>`, blocks blind writes until explicit recovery/reload, and throws
  *   StateFileError('STATE_FILE_CORRUPT').
  */
 export function readJsonState(
   filePath,
-  { onMissing = () => null, validate = null, now = Date.now } = {}
+  {
+    onMissing = () => null,
+    validate = null,
+    now = Date.now,
+    quarantine = true,
+    allowEmpty = false
+  } = {}
 ) {
   const key = stateKey(filePath)
   let rawBytes
+  let readStat
   try {
-    rawBytes = readFileSync(filePath)
+    ;({ rawBytes, stat: readStat } = readBytesAndStat(filePath))
   } catch (err) {
     if (err?.code === 'ENOENT') {
+      if (!explicitlyCleared.has(key)) {
+        const backup = findQuarantineBackup(filePath)
+        if (backup || blockedPaths.has(key)) {
+          blockedPaths.add(key)
+          throw new StateFileError(
+            'STATE_FILE_CORRUPT',
+            `State file ${filePath} is quarantined awaiting recovery${backup ? ` (${backup})` : ''}`,
+            { filePath, quarantinePath: backup }
+          )
+        }
+      }
       blockedPaths.delete(key)
       return typeof onMissing === 'function' ? onMissing() : onMissing
     }
+    explicitlyCleared.delete(key)
     blockedPaths.add(key)
     throw new StateFileError(
       'STATE_FILE_UNREADABLE',
@@ -194,6 +361,11 @@ export function readJsonState(
   let parsed
   try {
     const rawText = decodeUtf8Strict(rawBytes)
+    if (allowEmpty && !rawText.trim()) {
+      blockedPaths.delete(key)
+      explicitlyCleared.delete(key)
+      return typeof onMissing === 'function' ? onMissing() : onMissing
+    }
     parsed = JSON.parse(rawText)
     if (validate) {
       const ok = validate(parsed)
@@ -202,11 +374,21 @@ export function readJsonState(
       }
     }
   } catch (err) {
+    explicitlyCleared.delete(key)
     blockedPaths.add(key)
-    const { quarantinePath, quarantineError } = quarantineOrRecordError(filePath, now)
-    const where = quarantinePath
-      ? ` (moved aside to ${quarantinePath})`
-      : ' (quarantine failed; file kept in place)'
+    const { quarantinePath, quarantineError } = quarantine
+      ? quarantineOrRecordError(filePath, { now, expectedStat: readStat, rawBytes })
+      : { quarantinePath: null, quarantineError: null }
+    let where = ' (file kept in place)'
+    if (quarantine) {
+      if (quarantinePath && quarantineError) {
+        where = ` (moved aside to ${quarantinePath}; directory sync failed)`
+      } else if (quarantinePath) {
+        where = ` (moved aside to ${quarantinePath})`
+      } else {
+        where = ' (quarantine failed; file kept in place)'
+      }
+    }
     throw new StateFileError(
       'STATE_FILE_CORRUPT',
       `Corrupt state file ${filePath}${where}: ${err?.message || String(err)}`,
@@ -215,6 +397,7 @@ export function readJsonState(
   }
 
   blockedPaths.delete(key)
+  explicitlyCleared.delete(key)
   return parsed
 }
 
@@ -223,7 +406,20 @@ function assertExistingTargetReadable(filePath, key) {
   try {
     st = lstatSync(filePath)
   } catch (err) {
-    if (err?.code === 'ENOENT') return
+    if (err?.code === 'ENOENT') {
+      if (!explicitlyCleared.has(key)) {
+        const backup = findQuarantineBackup(filePath)
+        if (backup) {
+          blockedPaths.add(key)
+          throw new StateFileError(
+            'STATE_FILE_BLOCKED',
+            `Refusing to overwrite quarantined state file ${filePath} (${backup}); clear the block or recover first`,
+            { filePath, quarantinePath: backup }
+          )
+        }
+      }
+      return
+    }
     blockedPaths.add(key)
     throw new StateFileError(
       'STATE_FILE_UNREADABLE',
@@ -328,6 +524,8 @@ export function writeJsonState(filePath, value, { mode = null, spaces = 2 } = {}
     }
     renameSync(tmpPath, filePath)
     syncParentDir(dir)
+    blockedPaths.delete(key)
+    explicitlyCleared.delete(key)
   } catch (err) {
     if (fd !== -1) {
       closeSync(fd)

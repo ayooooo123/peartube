@@ -18,7 +18,6 @@ import {
   readSync,
   readdirSync,
   readFileSync,
-  renameSync,
   rmdirSync,
   statSync,
   statfsSync,
@@ -33,6 +32,7 @@ import { ID, MAX_TITLE, MEDIA_FILE, mediaFormat, parseUri } from './protocol.js'
 import { albumKey, parseTags } from './tags.js'
 import { createHiverelaySeeder } from './hiverelay.js'
 import { createTrafficGate } from './traffic.js'
+import { readJsonState, writeJsonState } from './state-file.js'
 import { logger } from '#logger'
 import { send } from './art.js'
 import { createSoulseekPlugin } from './providers/soulseek.js'
@@ -256,11 +256,12 @@ export async function createMirrorHost({
   const watchStateFile = join(storage, 'mirror-watch.json')
   let watchLedger = {}
   try {
-    watchLedger = JSON.parse(readFileSync(watchStateFile, 'utf8'))
+    watchLedger = readJsonState(watchStateFile, {
+      onMissing: () => ({}),
+      validate: (val) => val !== null && typeof val === 'object' && !Array.isArray(val)
+    })
   } catch (err) {
-    if (err?.code !== 'ENOENT') {
-      logger.debug('mirror watch ledger read failed:', err?.message || err)
-    }
+    logger.error('mirror watch ledger load failed:', err?.message || err)
   }
   let closed = null // The close promise, set before the first plugin stops.
   let stopCaller = null // The plugin whose stop() the host is calling right now: the synchronous part of that call only.
@@ -268,8 +269,7 @@ export async function createMirrorHost({
   const closeCallers = new Set() // The plugins that made such a call.
 
   function saveWatchLedger() {
-    writeFileSync(watchStateFile + '.tmp', JSON.stringify(watchLedger, null, 2), { mode: 0o600 })
-    renameSync(watchStateFile + '.tmp', watchStateFile)
+    writeJsonState(watchStateFile, watchLedger, { mode: 0o600 })
   }
 
   function ctxFor(pluginName) {
@@ -1337,24 +1337,34 @@ export async function createMirrorHost({
   const mediaCheckedFile = join(storage, 'media-checked.json')
   const mediaChecked = new Map()
   try {
-    const saved = JSON.parse(readFileSync(mediaCheckedFile, 'utf8'))
-    if (saved?.version === 1 && saved.checked && typeof saved.checked === 'object') {
+    const saved = readJsonState(mediaCheckedFile, {
+      onMissing: () => null,
+      validate: (val) =>
+        Boolean(
+          val &&
+          typeof val === 'object' &&
+          !Array.isArray(val) &&
+          val.version === 1 &&
+          val.checked &&
+          typeof val.checked === 'object' &&
+          !Array.isArray(val.checked)
+        )
+    })
+    if (saved) {
       for (const [k, v] of Object.entries(saved.checked))
         if (typeof v === 'boolean') mediaChecked.set(k, v)
     }
   } catch (err) {
-    if (err?.code !== 'ENOENT') {
-      logger.debug('mirror media-checked read failed:', err?.message || err)
-    }
+    logger.error('mirror media-checked load failed:', err?.message || err)
   }
   let mediaCheckEnabled = Boolean(mediaCheck)
   let mediaChecking = false
   function saveMediaChecked() {
-    const tmp = `${mediaCheckedFile}.tmp`
-    writeFileSync(tmp, JSON.stringify({ version: 1, checked: Object.fromEntries(mediaChecked) }), {
-      mode: 0o600
-    })
-    renameSync(tmp, mediaCheckedFile)
+    writeJsonState(
+      mediaCheckedFile,
+      { version: 1, checked: Object.fromEntries(mediaChecked) },
+      { mode: 0o600, spaces: 0 }
+    )
   }
   async function readFirstBlock(entry) {
     const core = node.store.get({ key: b4a.from(entry.blobs, 'hex'), active: false })
@@ -1714,12 +1724,14 @@ export async function createMirrorHost({
     const folder = dirname(full)
     if (resolve(folder) === resolve(root)) return false
     try {
-      if (JSON.parse(readFileSync(join(folder, MIRRORED_LIST), 'utf8')).includes(basename(full)))
-        return true
+      const list = readJsonState(join(folder, MIRRORED_LIST), {
+        onMissing: () => null,
+        quarantine: false,
+        validate: (val) => Array.isArray(val)
+      })
+      if (list && list.includes(basename(full))) return true
     } catch (err) {
-      if (err?.code !== 'ENOENT') {
-        logger.debug('mirror list read failed:', err?.message || err)
-      }
+      logger.debug('mirror list read failed:', err?.message || err)
     }
     return existsSync(join(folder, ALBUM_PIN))
   }
@@ -1729,12 +1741,19 @@ export async function createMirrorHost({
       const list = join(folder, MIRRORED_LIST)
       const left = readdirSync(folder)
       if (left.some((n) => n !== ALBUM_PIN && n !== MIRRORED_LIST)) {
-        if (left.includes(MIRRORED_LIST))
-          writeFileSync(
-            list,
-            JSON.stringify(JSON.parse(readFileSync(list, 'utf8')).filter((n) => left.includes(n))) +
-              '\n'
-          )
+        if (left.includes(MIRRORED_LIST)) {
+          const existing = readJsonState(list, {
+            onMissing: () => null,
+            validate: (val) => Array.isArray(val)
+          })
+          if (existing) {
+            writeJsonState(
+              list,
+              existing.filter((n) => left.includes(n)),
+              { spaces: 0 }
+            )
+          }
+        }
         return
       }
       for (const n of left) unlinkSync(join(folder, n))

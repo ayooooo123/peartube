@@ -922,10 +922,22 @@ export function createApi(state) {
     }
     if (req.method === 'POST' && path === '/v1/cache/clear') {
       const n = requireNode(node)
-      const { key = null } = await body(req).catch(() => ({}))
-      const res = await n.clearCache(key)
-      if (!key) {
-        const ext = await external?.clearCache?.().catch(() => ({ reclaimedBytes: 0 }))
+      const payload = await body(req)
+      if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+        throw Object.assign(new Error('Body must be a JSON object'), { status: 400 })
+      }
+      if (Object.hasOwn(payload, 'key') && payload.key !== null) {
+        if (typeof payload.key !== 'string' || !payload.key.trim()) {
+          throw Object.assign(new Error('key must be a non-empty string'), { status: 400 })
+        }
+        return n.clearCache(payload.key)
+      }
+      if (payload.all === true) {
+        const res = await n.clearCache(null)
+        const ext = await state.external?.clearCache?.().catch((err) => {
+          console.error('external cache clear failed:', err?.message || err)
+          return { reclaimedBytes: 0 }
+        })
         const extra = Number(ext?.reclaimedBytes) || 0
         if (extra > 0) {
           return {
@@ -933,8 +945,11 @@ export function createApi(state) {
             reclaimedBytes: (Number(res?.reclaimedBytes) || 0) + extra
           }
         }
+        return res
       }
-      return res
+      throw Object.assign(new Error('Provide "key" or { "all": true } to clear cache'), {
+        status: 400
+      })
     }
     if (req.method === 'POST' && path === '/v1/acquire') {
       if (!acquirer)

@@ -1,9 +1,8 @@
-import Autobee from 'autobee'
-import b4a from 'b4a'
 import { cleanText, parseUri } from '../protocol.js'
-import { makeApply, makeIsTrusted } from '../apply.js'
 import { applied } from './channel.js'
 import { createCatalogCache } from './catalog-cache.js'
+import { openSourceBee } from './sources-open.js'
+import { logger } from '#logger'
 import {
   applyDiffChanges,
   diffChannelView,
@@ -280,29 +279,14 @@ export async function createSources(ctx) {
           await hibernateSource(victim)
         }
         if (ctx.life.closing || extraSources.get(k) !== src) return null
-        let bee = null
-        const subApply = makeApply(() => b4a.toString(bee.key, 'hex'))
-        // FindingPeers is per Corestore instance: called on the root store, it never reaches this channel's cores.
-        const beeNs = ctx.storage.store.namespace(`channel:${k}`)
-        const scopeId = `channel:${k}`
-        const scopedBeeNs = ctx.replication.scopeStore(beeNs, scopeId)
-        bee = new Autobee(scopedBeeNs, b4a.from(k, 'hex'), {
-          apply: subApply,
-          update: (view, changes) => {
-            ctx.channel.mirrorLanding(changes, k)
-            src.rev++
-            ctx.update()
-          },
-          optimistic: true,
-          isTrusted: makeIsTrusted(() => b4a.toString(bee.key, 'hex')),
-          wakeup: ctx.replication.wakeupFor(scopeId)
-        })
-        await bee.ready()
-        ctx.replication.registerTopic(bee.discoveryKey, scopeId)
-        if (ctx.life.closing || extraSources.get(k) !== src) {
-          await bee.close().catch(() => {})
-          return null
-        }
+        const opened = await openSourceBee(
+          ctx,
+          src,
+          k,
+          () => !ctx.life.closing && extraSources.get(k) === src
+        )
+        if (!opened) return null
+        const { bee, beeNs } = opened
         src.bee = bee
         src.cachedRev = -1
         src.touchedAt = touch ? ++touchClock : 0
@@ -429,6 +413,49 @@ export async function createSources(ctx) {
 
   let rotatingSources = false
   let sourceRotateTimer = null
+  async function runSourceRotatorTick() {
+    if (rotatingSources || ctx.life.suspended) return
+    rotatingSources = true
+    try {
+      const prevEpoch = ctx.channel.viewEpoch()
+      // An awake channel nobody asks again keeps the view it woke with, and a frozen view
+      // serves blob keys its publisher already repointed (a video that never loads).
+      for (const s of [...extraSources.values()]) {
+        if (ctx.life.closing) break
+        if (!s.bee || s.closing) continue
+        await refreshSourceCache(s, { force: true }).catch((err) => {
+          logger.debug('source rotator refresh failed:', s.key.slice(0, 12), err?.message || err)
+        })
+      }
+      // Dormant channels take their turn even under the cap: a phone follows one channel,
+      // so the cap is never reached there and this was the only path that ever woke it.
+      const dormant = []
+      for (const s of extraSources.values()) {
+        if (!s.bee && !s.opening && !s.closing) dormant.push(s)
+      }
+      dormant.sort((a, b) => {
+        if (a.hydrated === b.hydrated) return a.syncedAt - b.syncedAt
+        return a.hydrated ? 1 : -1
+      })
+      const budget =
+        extraSources.size > activeSourceCap ? Math.min(2, activeSourceCap) : dormant.length
+      for (const s of dormant.slice(0, budget)) {
+        if (ctx.life.closing) break
+        const bee = await wakeSource(s.key, { touch: false }).catch((err) => {
+          logger.warn('source rotator wake failed:', s.key.slice(0, 12), err?.message || err)
+          return null
+        })
+        if (!bee) continue
+        await refreshSourceCache(s).catch((err) => {
+          logger.debug('source rotator refresh failed:', s.key.slice(0, 12), err?.message || err)
+        })
+      }
+      if (ctx.channel.viewEpoch() !== prevEpoch && !ctx.life.closing) ctx.update()
+    } finally {
+      rotatingSources = false
+    }
+  }
+
   function armSourceRotator() {
     if (ctx.life.closing) return
     let unhydrated = false
@@ -442,39 +469,13 @@ export async function createSources(ctx) {
     sourceRotateTimer = setTimeout(async () => {
       sourceRotateTimer = null
       if (ctx.life.closing) return
-      if (!rotatingSources && !ctx.life.suspended) {
-        rotatingSources = true
-        try {
-          const prevEpoch = ctx.channel.viewEpoch()
-          // An awake channel nobody asks again keeps the view it woke with, and a frozen view
-          // serves blob keys its publisher already repointed (a video that never loads).
-          for (const s of [...extraSources.values()]) {
-            if (ctx.life.closing) break
-            if (s.bee && !s.closing) await refreshSourceCache(s, { force: true }).catch(() => {})
-          }
-          // Dormant channels take their turn even under the cap: a phone follows one channel,
-          // so the cap is never reached there and this was the only path that ever woke it.
-          const dormant = []
-          for (const s of extraSources.values()) {
-            if (!s.bee && !s.opening && !s.closing) dormant.push(s)
-          }
-          dormant.sort((a, b) => {
-            if (a.hydrated === b.hydrated) return a.syncedAt - b.syncedAt
-            return a.hydrated ? 1 : -1
-          })
-          const budget =
-            extraSources.size > activeSourceCap ? Math.min(2, activeSourceCap) : dormant.length
-          for (const s of dormant.slice(0, budget)) {
-            if (ctx.life.closing) break
-            const bee = await wakeSource(s.key, { touch: false })
-            if (bee) await refreshSourceCache(s).catch(() => {})
-          }
-          if (ctx.channel.viewEpoch() !== prevEpoch && !ctx.life.closing) ctx.update()
-        } finally {
-          rotatingSources = false
-        }
+      try {
+        await runSourceRotatorTick()
+      } catch (err) {
+        logger.warn('source rotator tick failed:', err?.message || err)
+      } finally {
+        armSourceRotator()
       }
-      armSourceRotator()
     }, delay)
     sourceRotateTimer.unref?.()
   }

@@ -2,10 +2,10 @@
 // direct torrent fallback, ranking preferences, and home relay handoff.
 // Secrets are never returned in API views and never written to Corestore; they sync across
 // linked devices solely via the encrypted Account Autobee (`external:config`).
-import { mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { DEFAULT_RANKING } from './release-parser.js'
+import { writeJsonState } from '../state-file.js'
 import {
   collectLegacyCandidates,
   inspectConfigFile,
@@ -309,19 +309,7 @@ export function createExternalStore(storage, { legacyStorageDirs = [], onError =
   }
 
   function persistState(nextState) {
-    mkdirSync(dirname(file), { recursive: true })
-    const tmp = `${file}.tmp.${process.pid}.${Date.now()}`
-    try {
-      writeFileSync(tmp, JSON.stringify(nextState, null, 2) + '\n', { mode: 0o600 })
-      renameSync(tmp, file)
-    } catch (err) {
-      try {
-        rmSync(tmp, { force: true })
-      } catch (cleanupErr) {
-        void cleanupErr
-      }
-      throw err
-    }
+    writeJsonState(file, nextState, { mode: 0o600 })
   }
 
   function mergeUpdate(cur, patch, { explicitUpdate = true } = {}) {

@@ -11,6 +11,7 @@ import {
   validateMnemonic
 } from '../mnemonic.js'
 import { HEX64 } from '../protocol.js'
+import { readJsonState, writeJsonState } from '../state-file.js'
 import { createVaultManager } from '../vault.js'
 
 function seedHexFromMnemonic(phrase) {
@@ -40,6 +41,38 @@ function parseOptionalSeed({ masterSeed = '', mnemonic = '' } = {}, strict = fal
   return seedHexFromMnemonic(cleanPhrase)
 }
 
+function validatePersistedIdentity(val) {
+  if (val === null || typeof val !== 'object' || Array.isArray(val)) return false
+  if (val.masterSeed !== undefined) {
+    if (typeof val.masterSeed !== 'string') return false
+    const clean = val.masterSeed.trim().toLowerCase()
+    if (clean && !HEX64.test(clean)) return false
+  }
+  if (val.mnemonic !== undefined) {
+    if (typeof val.mnemonic !== 'string') return false
+    const clean = normalizeMnemonic(val.mnemonic)
+    if (clean && !validateMnemonic(clean)) return false
+  }
+  if (val.founded !== undefined) {
+    if (typeof val.founded !== 'string') return false
+    const clean = val.founded.trim().toLowerCase()
+    if (clean && !HEX64.test(clean)) return false
+  }
+  if (val.accessKeys !== undefined) {
+    if (
+      val.accessKeys === null ||
+      typeof val.accessKeys !== 'object' ||
+      Array.isArray(val.accessKeys)
+    ) {
+      return false
+    }
+    for (const v of Object.values(val.accessKeys)) {
+      if (typeof v !== 'string' || !HEX64.test(v.trim().toLowerCase())) return false
+    }
+  }
+  return true
+}
+
 export function createIdentity({
   storage,
   mnemonic: mnemonicOpt = null,
@@ -57,11 +90,10 @@ export function createIdentity({
   const unlockListeners = new Set()
   const setupListeners = new Set()
 
-  let savedIdentity = {}
-  try {
-    savedIdentity = JSON.parse(readFileSync(identityFile, 'utf8')) || {}
-    // ast-grep-ignore: js-no-empty-catch -- missing or unreadable identity.json starts with an empty record
-  } catch {}
+  const savedIdentity = readJsonState(identityFile, {
+    onMissing: () => ({}),
+    validate: validatePersistedIdentity
+  })
 
   const accessKeys = new Map()
   function loadAccessMap(obj) {
@@ -121,8 +153,7 @@ export function createIdentity({
   }
 
   function writePlaintextIdentity(payload) {
-    writeFileSync(identityFile + '.tmp', JSON.stringify(payload, null, 2), { mode: 0o600 })
-    renameSync(identityFile + '.tmp', identityFile)
+    writeJsonState(identityFile, payload, { mode: 0o600 })
   }
 
   // Throws when identity.json or vault.enc cannot be written: a seed or pass the caller believes is saved must be.

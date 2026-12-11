@@ -10,6 +10,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_channel::mpsc::{UnboundedReceiver, unbounded};
 use peartube::soundfont;
+use peartube::state_file::{load_json_state, save_json_state};
 use peartube::worker::{AccountMusicStatePlan, DATA_DIR, Entry};
 use player::{AppleBackend, AudioOutputMode, Event, Player, PlayerOptions, State};
 use serde::{Deserialize, Serialize};
@@ -300,10 +301,11 @@ fn shuffle_slice(slice: &mut [usize], mut seed: u64) {
 
 impl MusicQueue {
     pub fn load() -> Self {
-        let mut loaded: Self = std::fs::read(DATA_DIR.join("music-state.json"))
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default();
+        let path = DATA_DIR.join("music-state.json");
+        let mut loaded: Self = match load_json_state(&path) {
+            Ok(Some(q)) => q,
+            _ => Self::default(),
+        };
         // Ephemeral /v1/discover/stream/ tokens never survive a relay restart; drop them on load
         // so reopening the app never shows a dead 404 player.
         let before = loaded.queue.len();
@@ -322,14 +324,11 @@ impl MusicQueue {
         loaded
     }
 
+    /// Now uses G3 fail-loud persistence; error is logged instead of swallowed (G2).
     pub fn save(&self) {
-        let file = DATA_DIR.join("music-state.json");
-        let tmp = file.with_extension("json.tmp");
-        let _ = std::fs::create_dir_all(&*DATA_DIR);
-        if let Ok(bytes) = serde_json::to_vec(self)
-            && std::fs::write(&tmp, bytes).is_ok()
-        {
-            let _ = std::fs::rename(&tmp, &file);
+        let path = DATA_DIR.join("music-state.json");
+        if let Err(e) = save_json_state(&path, self) {
+            eprintln!("Failed to save music state to {}: {}", path.display(), e);
         }
     }
 

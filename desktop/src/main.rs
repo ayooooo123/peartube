@@ -3,6 +3,7 @@
 //! by title, and plays one in the window.
 
 #![forbid(unsafe_code)]
+#![recursion_limit = "512"]
 
 mod app;
 mod cast_screen;
@@ -10,6 +11,7 @@ mod discover_search;
 mod discover_video;
 mod external_settings;
 mod external_ui;
+mod external_intent;
 mod home;
 mod list;
 mod listen;
@@ -18,10 +20,15 @@ mod music_player;
 mod network;
 mod pairing_screen;
 mod pip;
+mod pip_state;
 mod play;
 mod qr;
+mod receiver_session;
+mod receiver_state;
 mod settings_screen;
 mod sleeves;
+mod state_file;
+mod state_persistence;
 mod theme;
 mod video;
 mod watch;

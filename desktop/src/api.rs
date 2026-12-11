@@ -1151,18 +1151,24 @@ pub fn decode_chunked(mut data: &[u8]) -> Result<Vec<u8>, String> {
         let hex_part = size_line.split(';').next().unwrap_or("").trim();
         let size = usize::from_str_radix(hex_part, 16)
             .map_err(|_| format!("Invalid chunk size: {hex_part}"))?;
+        if size > MAX_RESPONSE_BYTES {
+            return Err(format!("Chunk size {size} exceeds MAX_RESPONSE_BYTES"));
+        }
         data = &data[crlf + 2..];
         if size == 0 {
             break;
         }
-        if data.len() < size + 2 {
+        let terminator_offset = size
+            .checked_add(2)
+            .ok_or_else(|| "Chunk size too large for address space".to_string())?;
+        if data.len() < terminator_offset {
             return Err("Truncated chunked HTTP response".to_string());
         }
         out.extend_from_slice(&data[..size]);
         if &data[size..size + 2] != b"\r\n" {
             return Err("Malformed chunk terminator".to_string());
         }
-        data = &data[size + 2..];
+        data = &data[terminator_offset..];
     }
     Ok(out)
 }
@@ -2892,20 +2898,17 @@ pub struct VisitedShelf {
 }
 
 pub fn load_visited_shelves() -> Vec<VisitedShelf> {
-    std::fs::read(DATA_DIR.join("visited-shelves.json"))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Vec<VisitedShelf>>(&bytes).ok())
-        .unwrap_or_default()
+    let path = DATA_DIR.join("visited-shelves.json");
+    match crate::state_file::load_json_state::<Vec<VisitedShelf>>(&path) {
+        Ok(Some(list)) => list,
+        _ => Vec::new(),
+    }
 }
 
 pub fn save_visited_shelves(list: &[VisitedShelf]) {
-    let file = DATA_DIR.join("visited-shelves.json");
-    let tmp = file.with_extension("json.tmp");
-    let _ = std::fs::create_dir_all(&*DATA_DIR);
-    if let Ok(bytes) = serde_json::to_vec_pretty(list)
-        && std::fs::write(&tmp, bytes).is_ok()
-    {
-        let _ = std::fs::rename(&tmp, &file);
+    let path = DATA_DIR.join("visited-shelves.json");
+    if let Err(e) = crate::state_file::save_json_state(&path, &list) {
+        eprintln!("Failed to save visited shelves to {}: {}", path.display(), e);
     }
 }
 
@@ -5910,6 +5913,19 @@ mod tests {
 
         let truncated = b"HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\n{\"ok\":true}";
         assert!(parse_http_response(truncated).is_err());
+
+        // JS audit #9: large chunk size must error safely (no panic on checked_add or alloc)
+        let large_chunk = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n10000000\r\n0\r\n\r\n";
+        assert!(
+            parse_http_response(large_chunk).is_err(),
+            "chunk size > MAX_RESPONSE_BYTES must be rejected"
+        );
+
+        // Strong red->green for original panic on ffffffffffffffff (usize::MAX +2 overflow in old code)
+        let panic_chunk = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\n0\r\n\r\n";
+        let result = std::panic::catch_unwind(|| parse_http_response(panic_chunk));
+        assert!(result.is_ok(), "must not panic on max chunk size");
+        assert!(result.unwrap().is_err(), "max chunk must error safely");
 
         let err_resp = HttpResponse {
             status: 400,

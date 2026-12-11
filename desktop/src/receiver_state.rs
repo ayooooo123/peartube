@@ -18,6 +18,7 @@ use peartube::external_api::{
 use peartube::playback::CODECS;
 use peartube::settings::Settings;
 use peartube::soundfont;
+use peartube::state_file::{load_json_state, save_json_state};
 use peartube::worker::{DATA_DIR, Entry};
 use player::{AppleBackend, AudioOutputMode, Event, Player, PlayerOptions, State};
 use serde::{Deserialize, Serialize};
@@ -603,20 +604,17 @@ pub struct TvWatchProgress {
 }
 
 pub fn load_watch_history() -> HashMap<String, TvWatchProgress> {
-    std::fs::read(DATA_DIR.join("watch-history.json"))
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default()
+    let path = DATA_DIR.join("watch-history.json");
+    match load_json_state(&path) {
+        Ok(Some(map)) => map,
+        _ => HashMap::new(),
+    }
 }
 
 pub fn save_watch_history(map: &HashMap<String, TvWatchProgress>) {
-    let file = DATA_DIR.join("watch-history.json");
-    let tmp = file.with_extension("json.tmp");
-    let _ = std::fs::create_dir_all(&*DATA_DIR);
-    if let Ok(bytes) = serde_json::to_vec(map)
-        && std::fs::write(&tmp, bytes).is_ok()
-    {
-        let _ = std::fs::rename(&tmp, &file);
+    let path = DATA_DIR.join("watch-history.json");
+    if let Err(e) = save_json_state(&path, map) {
+        eprintln!("Failed to save watch history to {}: {}", path.display(), e);
     }
 }
 

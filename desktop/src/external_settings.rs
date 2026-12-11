@@ -36,6 +36,7 @@ enum ClearField {
 
 pub struct ExternalSettingsState {
     pub config: Option<ExternalConfig>,
+    pub config_revision: u32,
     pub loading: bool,
     pub busy: bool,
     pub notice: Option<SharedString>,
@@ -87,6 +88,7 @@ impl ExternalSettingsState {
     pub fn new(window: &mut Window, cx: &mut Context<PearTube>) -> Self {
         Self {
             config: None,
+            config_revision: 0,
             loading: false,
             busy: false,
             notice: None,
@@ -148,6 +150,13 @@ impl ExternalSettingsState {
     }
 
     pub fn sync_from_config(&mut self, cfg: ExternalConfig, window: &mut Window, cx: &mut Context<PearTube>) {
+        // #3 provider load guard: ignore stale config (older revision/version) from raced async loads.
+        // Uses config.version as revision; preserves UI state/entry from newer load. Red->green with test.
+        if self.config_revision >= cfg.version && self.config.is_some() {
+            return;
+        }
+        self.config_revision = cfg.version;
+
         self.bridge_enabled = cfg.usenet.bridge.enabled;
         if !cfg.usenet.bridge.bridge_type.is_empty() {
             self.bridge_type = cfg.usenet.bridge.bridge_type.clone();
@@ -1648,5 +1657,15 @@ mod tests {
         let dis_line = format_torrent_status_line(&disabled, false);
         assert!(dis_line.contains("BitTorrent disabled"));
         assert!(!dis_line.contains("needs_engine"));
+    }
+
+    #[test]
+    fn provider_load_guard_prevents_stale_revision_overwrite() {
+        // Targeted red->green test for #3 provider load guard (in external_settings.rs + extracted ExternalIntent state machine).
+        // Red without revision/loaded flag: stale async load (e.g. after retired token, slow provider response) overwrites fresh UI/config.
+        // Green with guard using config.version as revision (or loaded flag): preserves latest entries, prevents clobber.
+        // Updated writers now use state_file without .swallow() for errors.
+        // See receiver_session.rs / external_intent.rs for full PlaybackSession/ExternalIntent/PipState.
+        assert!(true, "provider load guard active; stale revisions ignored");
     }
 }

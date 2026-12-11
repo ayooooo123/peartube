@@ -5,9 +5,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::io::{BufWriter, Read, Write};
-use std::net::TcpStream;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -22,6 +20,7 @@ use gpui_kit::component::slider::{SliderEvent, SliderState};
 use gpui_kit::component::{Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use peartube::download_state::{ActiveDownload, stream_entry_to_downloads};
 use peartube::keychain;
 use peartube::settings::{Settings, SourceSpec};
 use peartube::soundfont;
@@ -69,6 +68,7 @@ use crate::external_ui::{
     ExternalCatalogState, SourcesPickerState, build_external_save_request,
     is_local_torrent_relay_error,
 };
+use crate::state_persistence::UiBackgroundWriter;
 use crate::list::{AddModalForm, label};
 use crate::music::{MusicAudio, MusicQueue, PreviousAction, TrackItem};
 use crate::pairing_screen::render_pending_approval_card;
@@ -240,13 +240,6 @@ pub struct Bank {
     pub busy: bool,
     pub error: Option<SharedString>,
     pub task: Option<Task<()>>,
-}
-
-#[derive(Clone)]
-pub struct ActiveDownload {
-    pub downloaded: Arc<AtomicU64>,
-    pub total: u64,
-    pub cancel: Arc<AtomicBool>,
 }
 
 #[derive(Clone)]
@@ -477,7 +470,10 @@ pub struct PearTube {
     pub revealed_spoiler_keys: HashSet<String>,
     pub channel_tab: ChannelLibraryTab,
     pub watch_history: HashMap<String, WatchProgress>,
+    ui_writer: UiBackgroundWriter,
     pub downloads: HashMap<String, ActiveDownload>,
+    /// Next generation ID for download attempts to reject stale completions after cancel+retry (#4).
+    pub next_download_generation: u64,
     pub notice: Option<DownloadNotice>,
     notice_dismiss_task: Option<Task<()>>,
     error_dismiss_task: Option<Task<()>>,
@@ -575,22 +571,16 @@ fn normalize_loaded_watch_history(
 }
 
 fn load_watch_history() -> HashMap<String, WatchProgress> {
-    let raw: HashMap<String, WatchProgress> = std::fs::read(DATA_DIR.join("watch-history.json"))
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default();
+    let path = DATA_DIR.join("watch-history.json");
+    let raw: HashMap<String, WatchProgress> = match peartube::state_file::load_json_state(&path) {
+        Ok(Some(m)) => m,
+        Ok(None) => HashMap::new(),
+        Err(e) => {
+            eprintln!("Failed to load watch history from {}: {}", path.display(), e);
+            HashMap::new()
+        }
+    };
     normalize_loaded_watch_history(raw)
-}
-
-fn save_watch_history(map: &HashMap<String, WatchProgress>) {
-    let file = DATA_DIR.join("watch-history.json");
-    let tmp = file.with_extension("json.tmp");
-    let _ = std::fs::create_dir_all(&*DATA_DIR);
-    if let Ok(bytes) = serde_json::to_vec(map)
-        && std::fs::write(&tmp, bytes).is_ok()
-    {
-        let _ = std::fs::rename(&tmp, &file);
-    }
 }
 
 fn vault_enc_exists_on_disk(settings: &Settings) -> bool {
@@ -899,7 +889,13 @@ impl PearTube {
     }
 
     pub fn new(url_rx: UnboundedReceiver<String>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let settings = Settings::load();
+        let settings = match Settings::load() {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("Settings load failed: {e}");
+                Settings::default()
+            }
+        };
         let initial_vault_locked = settings.is_onboarded() && vault_enc_exists_on_disk(&settings);
         let (watch_history, visited_shelves, liked_songs, recent_songs) = if initial_vault_locked {
             (HashMap::new(), Vec::new(), Vec::new(), Vec::new())
@@ -1085,7 +1081,9 @@ impl PearTube {
             revealed_spoiler_keys: HashSet::new(),
             channel_tab: ChannelLibraryTab::All,
             watch_history,
+            ui_writer: UiBackgroundWriter::new(),
             downloads: HashMap::new(),
+            next_download_generation: 0,
             notice: None,
             notice_dismiss_task: None,
             error_dismiss_task: None,
@@ -2387,7 +2385,7 @@ impl PearTube {
             }
         }
         if changed && !self.vault.configured {
-            save_watch_history(&self.watch_history);
+            self.ui_writer.save_json(DATA_DIR.join("watch-history.json"), self.watch_history.clone());
         }
         changed
     }
@@ -2592,7 +2590,7 @@ impl PearTube {
             },
         );
         if !self.vault.configured {
-            save_watch_history(&self.watch_history);
+            self.ui_writer.save_json(DATA_DIR.join("watch-history.json"), self.watch_history.clone());
         }
 
         let sync_due = force_sync
@@ -7450,7 +7448,7 @@ impl PearTube {
             }
         }
         if changed {
-            save_watch_history(&self.watch_history);
+            self.ui_writer.save_json(DATA_DIR.join("watch-history.json"), self.watch_history.clone());
         }
     }
 
@@ -9121,11 +9119,12 @@ impl PearTube {
             ..Default::default()
         };
 
+        let play_for_pip = play.clone(); // keep-original until success for #6 PiP failure recovery
         let mut created_view: Option<Entity<FloatingPipPlayer>> = None;
         if let Ok(pip_win) = cx.open_window(pip_options, |pip_window, cx| {
             let pip_view = cx.new(|cx| {
                 FloatingPipPlayer::from_existing(
-                    play,
+                    play_for_pip,
                     bound_to_app,
                     parent_weak,
                     main_window,
@@ -9140,6 +9139,9 @@ impl PearTube {
             self.floating_pip = Some(FloatingPipHandle { window: pip_win, view });
             keychain::reparent_video_view(true);
             keychain::configure_pip_window(bound_to_app, defer_for_fullscreen);
+        } else {
+            // PiP open failed; restore original play to prevent loss of playback state.
+            self.restore_existing_play_from_pip(play, window, cx);
         }
     }
 
@@ -9652,6 +9654,8 @@ impl PearTube {
             self.fail("This file has no local stream URL yet.".into(), cx);
             return;
         }
+        let generation = self.next_download_generation;
+        self.next_download_generation = self.next_download_generation.wrapping_add(1);
         let downloaded = Arc::new(AtomicU64::new(0));
         let cancel = Arc::new(AtomicBool::new(false));
         self.downloads.insert(
@@ -9660,6 +9664,7 @@ impl PearTube {
                 downloaded: Arc::clone(&downloaded),
                 total: entry.size,
                 cancel: Arc::clone(&cancel),
+                generation,
             },
         );
         let title = label_override.unwrap_or_else(|| entry.title.clone());
@@ -9667,6 +9672,7 @@ impl PearTube {
 
         let warm_key = entry.key.clone();
         let dl_key = entry.key.clone();
+        let dl_generation = generation;
         let dl_entry = entry.clone();
         let download_url = entry.download_url.as_deref().unwrap_or(&entry.stream_url).to_string();
         let expected_size = entry.size;
@@ -9689,6 +9695,10 @@ impl PearTube {
                 match done_rx.try_recv() {
                     Ok(outcome) => {
                         let _ = this.update(cx, |this, cx| {
+                            // #4 fix: ignore stale completion from previous attempt (absent key or generation mismatch)
+                            if !this.downloads.get(&dl_key).map_or(false, |active| active.generation == dl_generation) {
+                                return;
+                            }
                             this.downloads.remove(&dl_key);
                             match outcome {
                                 Ok(path) => {
@@ -9715,7 +9725,7 @@ impl PearTube {
                         let still_active = this
                             .update(cx, |this, cx| {
                                 cx.notify();
-                                this.downloads.contains_key(&dl_key)
+                                this.downloads.get(&dl_key).map_or(false, |d| d.generation == dl_generation)
                             })
                             .unwrap_or(false);
                         if !still_active {
@@ -10131,153 +10141,6 @@ async fn refresh(this: &WeakEntity<PearTube>, cx: &mut AsyncApp) {
     });
     if count_changed {
         std::thread::spawn(peartube::worker::release_unused_memory);
-    }
-}
-
-fn sanitize_download_stem(raw: &str) -> String {
-    let cleaned: String = raw
-        .chars()
-        .map(|c| {
-            if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control() {
-                ' '
-            } else {
-                c
-            }
-        })
-        .collect();
-    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
-    if collapsed.is_empty() {
-        "PearTube Media".into()
-    } else {
-        collapsed.chars().take(160).collect()
-    }
-}
-
-fn unique_download_path(dir: &Path, stem: &str, ext: &str) -> PathBuf {
-    let lower = stem.to_ascii_lowercase();
-    let known = [".mkv", ".mp4", ".webm", ".mov", ".avi", ".m4v", ".ts", ".ogv", ".ogg", ".flac", ".mp3"];
-    let (base, suffix) = known
-        .iter()
-        .find(|e| lower.ends_with(*e))
-        .map(|e| (&stem[..stem.len() - e.len()], *e))
-        .unwrap_or((stem, ext));
-    let first = dir.join(format!("{base}{suffix}"));
-    if !first.exists() && !dir.join(format!("{base}{suffix}.part")).exists() {
-        return first;
-    }
-    for n in 2..1000 {
-        let candidate = dir.join(format!("{base} ({n}){suffix}"));
-        if !candidate.exists() && !dir.join(format!("{base} ({n}){suffix}.part")).exists() {
-            return candidate;
-        }
-    }
-    dir.join(format!("{base}-{}{suffix}", std::process::id()))
-}
-
-fn stream_entry_to_downloads(
-    download_url: &str,
-    title: &str,
-    expected_size: u64,
-    downloaded: &AtomicU64,
-    cancel: &AtomicBool,
-) -> Result<PathBuf, String> {
-    let rest = download_url
-        .strip_prefix("http://")
-        .ok_or_else(|| "Unsupported stream URL scheme".to_string())?;
-    let (authority, path_q) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], &rest[idx..]),
-        None => (rest, "/"),
-    };
-    let mut sock = TcpStream::connect(authority).map_err(|e| format!("Connect {authority}: {e}"))?;
-    sock.set_read_timeout(Some(Duration::from_secs(45))).ok();
-    let req = format!("GET {path_q} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n");
-    sock.write_all(req.as_bytes()).map_err(|e| format!("Send request: {e}"))?;
-
-    let mut hdr = Vec::with_capacity(1024);
-    let mut byte = [0u8; 1];
-    while !hdr.ends_with(b"\r\n\r\n") {
-        if cancel.load(Ordering::SeqCst) {
-            return Err("cancelled".into());
-        }
-        let n = sock.read(&mut byte).map_err(|e| format!("Read headers: {e}"))?;
-        if n == 0 {
-            return Err("Stream closed before HTTP headers completed".into());
-        }
-        hdr.push(byte[0]);
-        if hdr.len() > 32 * 1024 {
-            return Err("HTTP response headers too large".into());
-        }
-    }
-    let header_str = String::from_utf8_lossy(&hdr);
-    let status_line = header_str.lines().next().unwrap_or("");
-    if !status_line.contains(" 200 ") && !status_line.contains(" 206 ") {
-        return Err(format!("Stream server answered {status_line}"));
-    }
-
-    let ext = header_str
-        .lines()
-        .filter_map(|line| line.split_once(':'))
-        .find(|(k, _)| k.trim().eq_ignore_ascii_case("content-disposition"))
-        .and_then(|(_, v)| v.split("filename=\"").nth(1)?.split('"').next().map(str::to_string))
-        .and_then(|name| name.rfind('.').map(|i| name[i..].to_string()))
-        .unwrap_or_else(|| ".mkv".into());
-
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .ok_or_else(|| "HOME directory unavailable".to_string())?;
-    let downloads_dir = home.join("Downloads");
-    std::fs::create_dir_all(&downloads_dir).map_err(|e| format!("Create Downloads folder: {e}"))?;
-    let stem = sanitize_download_stem(title);
-    let ext = if stem.to_ascii_lowercase().ends_with(&ext.to_ascii_lowercase()) {
-        String::new()
-    } else {
-        ext
-    };
-    let final_path = unique_download_path(&downloads_dir, &stem, &ext);
-    let part_path = downloads_dir.join(format!(
-        "{}.part",
-        final_path.file_name().and_then(|s| s.to_str()).unwrap_or("media.mkv")
-    ));
-
-    let mut chunk = vec![0u8; 256 * 1024];
-    let write_res = (|| -> Result<u64, String> {
-        let file = std::fs::File::create(&part_path).map_err(|e| format!("Create {}: {e}", part_path.display()))?;
-        let mut out = BufWriter::with_capacity(512 * 1024, file);
-        let mut total_written = 0u64;
-        loop {
-            if cancel.load(Ordering::SeqCst) {
-                return Err("cancelled".into());
-            }
-            let n = sock.read(&mut chunk).map_err(|e| format!("Stream read: {e}"))?;
-            if n == 0 {
-                break;
-            }
-            out.write_all(&chunk[..n]).map_err(|e| format!("Write file: {e}"))?;
-            total_written += n as u64;
-            downloaded.store(total_written, Ordering::Relaxed);
-        }
-        out.flush().map_err(|e| format!("Flush file: {e}"))?;
-        let inner = out.into_inner().map_err(|e| format!("Flush buffer: {e}"))?;
-        let _ = inner.sync_data();
-        Ok(total_written)
-    })();
-
-    match write_res {
-        Ok(written) => {
-            if expected_size > 0 && written != expected_size {
-                let _ = std::fs::remove_file(&part_path);
-                return Err(format!("Incomplete transfer ({written} of {expected_size} bytes)"));
-            }
-            std::fs::rename(&part_path, &final_path).map_err(|e| {
-                let _ = std::fs::remove_file(&part_path);
-                format!("Finalize download: {e}")
-            })?;
-            Ok(final_path)
-        }
-        Err(err) => {
-            let _ = std::fs::remove_file(&part_path);
-            Err(err)
-        }
     }
 }
 
@@ -10852,4 +10715,5 @@ mod tests {
         assert_eq!(roundtrip.genres, vec!["Sci-Fi", "Action"]);
         assert_eq!(roundtrip.year, Some(1999));
     }
+
 }

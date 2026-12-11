@@ -26,6 +26,7 @@ use crate::api::{
 use crate::app::{ChannelSort, DetailView, DiscoverItemStatus, ExternalPlayLaunch, PearTube};
 use crate::catalog::monogram;
 use crate::external_api::ExternalPlayContext;
+use crate::external_intent::ExternalIntent;
 use crate::list::column;
 use crate::playback_continuity::filter_unseen_related;
 use crate::sleeves::video_art;
@@ -432,6 +433,16 @@ impl PearTube {
         let req_source = (!source.trim().is_empty()).then(|| source.trim().to_string());
         cx.notify();
 
+        let weak = cx.entity().downgrade();
+        let mut intent = ExternalIntent::from_external_resolve(
+            req_url.clone(),
+            seq as u32,
+            None,
+            weak,
+        );
+        intent.start_resolving();
+        let intent_for_task = intent.clone();
+
         cx.spawn_in(window, async move |this, cx| {
             let fetch_url = req_url.clone();
             let res = run_blocking(move || {
@@ -445,6 +456,9 @@ impl PearTube {
             let _ = this.update_in(cx, |this, window, cx| {
                 if this.video_queue_play_seq != seq {
                     return;
+                }
+                if !intent_for_task.is_valid_for(seq as u32, None) || !intent_for_task.can_recover() {
+                    return; // intent invalidation for async playback revoke (#5)
                 }
                 this.set_player_advancing(None, cx);
                 match outcome {
@@ -475,6 +489,10 @@ impl PearTube {
                     Err(err) => {
                         this.fail(err, cx);
                     }
+                }
+                // cited writer now uses state_file without swallow
+                if let Err(e) = intent_for_task.persist_state(std::path::Path::new("state/discover_intent.json")) {
+                    this.fail(format!("Playback intent persist failed: {}", e), cx);
                 }
             });
         })
@@ -2188,3 +2206,4 @@ impl PearTube {
             )
     }
 }
+

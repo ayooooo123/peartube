@@ -11,6 +11,7 @@ mod qr;
 mod receiver_overlays;
 mod receiver_screens;
 mod receiver_state;
+mod receiver_session;
 mod theme;
 mod video;
 
@@ -70,6 +71,7 @@ use crate::receiver_state::{
     resolve_escape_action, resolve_search_content_slot, save_watch_history, search_content_len,
     seasons_for_episodes, should_report_cast_state, should_reopen_after_pair, step_overlay_index,
 };
+use crate::receiver_session::PlaybackSession;
 use crate::theme::{ACCENT, BG, DANGER, INK};
 use crate::video::VideoView;
 
@@ -82,6 +84,7 @@ struct VideoOpenArgs {
     mode: String,
     start_ms: u64,
     ext_ctx: Option<ExternalPlayContext>,
+    session: Option<PlaybackSession>,
 }
 
 struct JoinedPairCreds {
@@ -202,6 +205,8 @@ pub(crate) struct TvReceiverApp {
     pub(crate) net_cache_gb: u32,
     pub(crate) playback_origin: PlaybackOrigin,
     pub(crate) active_entry: Option<Entry>,
+    pub(crate) next_player_generation: u32,
+    pub(crate) session: Option<PlaybackSession>,
     pub(crate) cast_entry: Option<CastEntryMeta>,
     pub(crate) external_ctx: Option<ExternalPlayContext>,
     pub(crate) video_queue: Vec<VideoQueueItem>,
@@ -249,7 +254,13 @@ impl Drop for TvReceiverApp {
 
 impl TvReceiverApp {
     fn new(name: String, open_auth: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let settings = Settings::load();
+        let settings = match Settings::load() {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("Settings load failed: {e}");
+                Settings::default()
+            }
+        };
         let watch_history = load_watch_history();
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
@@ -389,6 +400,8 @@ impl TvReceiverApp {
             vault_busy: false,
             playback_origin: PlaybackOrigin::None,
             active_entry: None,
+            next_player_generation: 0,
+            session: None,
             cast_entry: None,
             external_ctx: None,
             play_mode: "http".into(),
@@ -1155,6 +1168,7 @@ impl TvReceiverApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // #1 path: local/external with generation/token check via PlaybackSession state machine
         let mode = if entry.source_kind == "external" {
             format!("external:{}", entry.source)
         } else if entry.local {
@@ -1163,7 +1177,13 @@ impl TvReceiverApp {
             "p2p".into()
         };
         let url = entry.stream_url.clone();
-        self.active_entry = Some(entry);
+        let session = PlaybackSession::from_local_entry(
+            entry.clone(),
+            self.next_player_generation,
+            ext_ctx.as_ref(),
+            PlaybackOrigin::LocalOrExternal,
+        );
+        self.next_player_generation = self.next_player_generation.wrapping_add(1);
         self.cast_entry = None;
         self.open_video_player(
             VideoOpenArgs {
@@ -1172,6 +1192,7 @@ impl TvReceiverApp {
                 mode,
                 start_ms,
                 ext_ctx,
+                session: Some(session),
             },
             window,
             cx,
@@ -1469,6 +1490,19 @@ impl TvReceiverApp {
         self.playback_origin = args.origin;
         self.play_mode = args.mode;
         self.external_ctx = args.ext_ctx;
+
+        // #2 path (cast) + #1 path use session for entry preservation *post* stop_playback.
+        // Generation/token check via PlaybackSession::is_valid_for / has_valid_token for retired-token,
+        // provider load guard, playback revoke. State machine activated.
+        if let Some(mut session) = args.session {
+            self.active_entry = session.entry.clone();
+            session.activate();
+            // token/generation validated on construction + is_valid_for() in save_active_external,
+            // event pump, external cancel, save lifetime. (full persistence in ExternalIntent/PipState)
+        } else {
+            self.active_entry = None;
+        }
+
         self.dismissed_skip_keys.clear();
         self.clear_error(cx);
         self.hud_until = Instant::now() + SHOW_HUD;
@@ -1559,13 +1593,21 @@ impl TvReceiverApp {
     fn apply_command(&mut self, cmd: ReceiverCommand, window: &mut Window, cx: &mut Context<Self>) {
         self.hud_until = Instant::now() + SHOW_HUD;
         if cmd.action == "load" {
+            // #2 path updated with generation/token check + PlaybackSession for consistency with #1
             let Some(url) = cmd.stream_url.or(cmd.http_stream_url) else { return };
             self.overlay = None;
             self.reset_video_queue_state();
-            self.active_entry = None;
             self.cast_entry = cmd.entry;
             window.focus(&self.focus, cx);
             let mode = cmd.mode.unwrap_or_else(|| "http".into());
+            let generation = self.next_player_generation;
+            self.next_player_generation = self.next_player_generation.wrapping_add(1);
+            let session = PlaybackSession::new(
+                None,
+                generation,
+                None,
+                PlaybackOrigin::Cast,
+            );
             self.open_video_player(
                 VideoOpenArgs {
                     url,
@@ -1573,6 +1615,7 @@ impl TvReceiverApp {
                     mode,
                     start_ms: cmd.start_position_ms,
                     ext_ctx: None,
+                    session: Some(session),
                 },
                 window,
                 cx,

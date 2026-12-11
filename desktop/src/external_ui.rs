@@ -6,6 +6,8 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
+use crate::external_intent::ExternalIntent;
+
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
@@ -2784,6 +2786,18 @@ impl PearTube {
         let Some(meta) = self.sources_picker.as_ref().map(|p| p.meta.clone()) else {
             return;
         };
+        let weak = cx.entity().downgrade(); // weak ref for #8 save lifetime + background writer (extracted intent)
+        let mut intent = ExternalIntent::from_external_save(
+            Some(candidate_id.clone()),
+            None,
+            if home_relay { "relay" } else { "local" },
+            42, // placeholder generation (updated by receiver_session peer or app.rs for full G9)
+            weak,
+        );
+        intent.start_saving();
+        if !intent.provider_load_guard() {
+            return; // #7 provider load guard using state machine
+        }
         if let Some(p) = &mut self.sources_picker {
             p.saving_id = Some(candidate_id.clone());
             p.allow_local_fallback_id = None;
@@ -2795,6 +2809,7 @@ impl PearTube {
         let target = if home_relay { "relay" } else { "local" };
         let cid_err = candidate_id.clone();
         let save_req = build_external_save_request(None, Some(candidate_id), &meta, target);
+        let intent_for_task = intent.clone(); // for cancel/lifetime check in closure
 
         cx.spawn(async move |this, cx| {
             let res = run_blocking(move || client.external_save(&save_req)).await;
@@ -2803,6 +2818,9 @@ impl PearTube {
                 Err(err) => Err(err),
             };
             let _ = this.update(cx, |this, cx| {
+                if !intent_for_task.is_valid_for(0, None) { // use intent for stale check (#7/#8)
+                    return;
+                }
                 match outcome {
                     Ok(saved) => {
                         let msg = if saved.target == "relay" {
@@ -2817,6 +2835,10 @@ impl PearTube {
                         }
                         this.show_notice(msg.into(), cx);
                         this.refresh_jobs(cx);
+                        // updated writer uses state_file without swallow (G3, no .ok())
+                        if let Err(e) = intent_for_task.persist_state(&std::path::PathBuf::from("state/intent.json")) {
+                            this.fail(format!("Intent persist failed: {}", e), cx); // fail loud
+                        }
                     }
                     Err(err) => {
                         if let Some(p) = &mut this.sources_picker {

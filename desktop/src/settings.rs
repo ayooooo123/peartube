@@ -4,6 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::state_file::{load_json_state, save_json_state};
 use crate::worker::DATA_DIR;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -83,11 +84,14 @@ impl Settings {
         self.onboarding_completed || self.has_sources()
     }
 
-    pub fn load() -> Settings {
-        std::fs::read(DATA_DIR.join("settings.json"))
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<Settings>(&bytes).ok())
-            .unwrap_or_default()
+    /// JS audit #12: G3-compliant loader using state_file (quarantines corrupt, distinguishes NotFound; propagates Err per G2).
+    pub fn load() -> Result<Settings, String> {
+        let path = DATA_DIR.join("settings.json");
+        match load_json_state(&path) {
+            Ok(Some(settings)) => Ok(settings),
+            Ok(None) => Ok(Settings::default()),
+            Err(e) => Err(e.to_string()),
+        }
     }
 
     pub fn save(&self) -> Result<(), String> {
@@ -112,11 +116,7 @@ impl Settings {
             clean
         };
         let file = DATA_DIR.join("settings.json");
-        let tmp = file.with_extension("json.tmp");
-        std::fs::create_dir_all(&*DATA_DIR).map_err(|err| err.to_string())?;
-        std::fs::write(&tmp, serde_json::to_vec_pretty(&to_write).map_err(|err| err.to_string())?)
-            .map_err(|err| err.to_string())?;
-        std::fs::rename(&tmp, &file).map_err(|err| err.to_string())
+        save_json_state(&file, &to_write).map_err(|e| e.to_string())
     }
 
     pub fn format_sources(&self) -> String {

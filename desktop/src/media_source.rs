@@ -357,6 +357,16 @@ pub fn download_p2p_entry(
         let _ = std::fs::remove_file(&part_path);
         return Err(err);
     }
+    // JS audit #11: verify length/completion before committing final path (rejects truncated and empty/unknown-size P2P; core uses -1 for unknown)
+    if opened.size > 0 {
+        if written != opened.size as u64 {
+            std::fs::remove_file(&part_path).ok();
+            return Err(format!("Truncated P2P download: wrote {written} of {}", opened.size));
+        }
+    } else if written == 0 {
+        std::fs::remove_file(&part_path).ok();
+        return Err("Empty or unverified P2P download".to_string());
+    }
     std::fs::rename(&part_path, &final_path).map_err(|e| {
         let _ = std::fs::remove_file(&part_path);
         format!("Cannot save download {}: {e}", final_path.display())

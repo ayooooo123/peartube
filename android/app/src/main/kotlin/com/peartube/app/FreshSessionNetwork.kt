@@ -60,7 +60,7 @@ internal object FreshSessionNetwork {
     internal fun ipv6TemporaryAddresses(): List<Inet6Address> {
         addressesForTesting?.let { return it }
         val found = ArrayList<Inet6Address>()
-        runCatching {
+        val scan = runCatching {
             val nets: List<NetworkInterface> = Collections.list(NetworkInterface.getNetworkInterfaces())
             for (net in nets) {
                 if (!net.isUp) continue
@@ -69,6 +69,7 @@ internal object FreshSessionNetwork {
                 }
             }
         }
+        if (scan.isFailure) return addressesForTesting.orEmpty()
         return found
     }
 
@@ -165,7 +166,8 @@ private class BindingSSLSocketFactory(
     // the local address is fixed and the remote site already saw the old one.
     override fun createSocket(s: java.net.Socket, host: String, port: Int, autoClose: Boolean): javax.net.ssl.SSLSocket {
         if (!s.isBound && !s.isConnected) {
-            runCatching { s.bind(java.net.InetSocketAddress(source, 0)) }
+            val bound = runCatching { s.bind(java.net.InetSocketAddress(source, 0)) }
+            if (bound.isFailure) return delegate.createSocket(s, host, port, autoClose) as javax.net.ssl.SSLSocket
         }
         return delegate.createSocket(s, host, port, autoClose) as javax.net.ssl.SSLSocket
     }

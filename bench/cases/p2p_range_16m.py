@@ -14,6 +14,7 @@ import json
 import os
 import select
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -68,6 +69,25 @@ def generate_deterministic_fixture(
         "generator": "sha256-ctr-v1",
         "path": str(dest_path),
     }
+
+
+def file_range_sha256(path: Path, start: int, length: int) -> str:
+    """Compute exact SHA-256 of the byte slice `[start, start + length)` from `path`."""
+    if start < 0 or length <= 0:
+        raise ValueError(f"invalid range: start={start}, length={length}")
+    hasher = hashlib.sha256()
+    remaining = length
+    with open(path, "rb") as handle:
+        handle.seek(start)
+        while remaining > 0:
+            chunk = handle.read(min(65_536, remaining))
+            if not chunk:
+                raise ValueError(
+                    f"fixture {path} shorter than requested range [{start}, {start + length})"
+                )
+            hasher.update(chunk)
+            remaining -= len(chunk)
+    return hasher.hexdigest()
 
 
 def resolve_bare_binary(repo_root: Path = REPO_ROOT, explicit: str | None = None) -> Path:
@@ -193,6 +213,7 @@ def start_seeder(
         stderr=subprocess.PIPE,
         text=True,
         bufsize=1,
+        start_new_session=(os.name == "posix"),
     )
     try:
         ready = _read_json_line(proc, timeout_s=timeout_s)
@@ -200,25 +221,84 @@ def start_seeder(
             raise RuntimeError(f"unexpected seeder event: {ready}")
         return proc, ready
     except Exception:
-        proc.kill()
-        proc.wait(timeout=5)
+        stop_process(proc, timeout_s=2.0)
         raise
 
 
-def stop_process(proc: subprocess.Popen[str] | None, timeout_s: float = 15.0) -> None:
-    """Gracefully close stdin and wait for process exit, killing on timeout."""
+def stop_process(proc: subprocess.Popen[str] | None, timeout_s: float = 15.0) -> dict[str, Any]:
+    """Gracefully close stdin, verify clean exit & process-group cleanup, and close pipes."""
     if proc is None:
-        return
+        return {
+            "returncode": None,
+            "killed": False,
+            "stray_processes_killed": False,
+            "stderr": "",
+        }
+    pgid: int | None = None
+    if os.name == "posix":
+        try:
+            cand_pgid = os.getpgid(proc.pid)
+            if cand_pgid == proc.pid:
+                pgid = cand_pgid
+        except OSError:
+            pgid = None
+
+    killed = False
+    stray_killed = False
+    stderr_tail = ""
     try:
-        if proc.stdin and not proc.stdin.closed:
-            proc.stdin.close()
-    except OSError:
-        pass
-    try:
-        proc.wait(timeout=timeout_s)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        proc.wait(timeout=5)
+        try:
+            if proc.stdin and not proc.stdin.closed:
+                proc.stdin.close()
+        except OSError:
+            pass
+
+        try:
+            proc.wait(timeout=timeout_s)
+        except subprocess.TimeoutExpired:
+            killed = True
+            if pgid is not None:
+                try:
+                    os.killpg(pgid, signal.SIGKILL)
+                except OSError:
+                    proc.kill()
+            else:
+                proc.kill()
+            proc.wait(timeout=5)
+
+        if pgid is not None:
+            try:
+                os.killpg(pgid, 0)
+            except ProcessLookupError:
+                pass
+            except OSError:
+                pass
+            else:
+                stray_killed = True
+                try:
+                    os.killpg(pgid, signal.SIGKILL)
+                except OSError:
+                    pass
+
+        if proc.stderr and not proc.stderr.closed:
+            try:
+                stderr_tail = proc.stderr.read()[-600:].strip()
+            except OSError:
+                stderr_tail = ""
+    finally:
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            if stream is not None and not stream.closed:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+
+    return {
+        "returncode": proc.returncode,
+        "killed": killed,
+        "stray_processes_killed": stray_killed,
+        "stderr": stderr_tail,
+    }
 
 
 def run_negative_controls(
@@ -228,10 +308,14 @@ def run_negative_controls(
     rust_seed_bin: Path | None = None,
     timeout_s: float = 60.0,
 ) -> dict[str, Any]:
-    """Run both mandatory Phase-1 negative controls:
-    1. wrong_hash: live seeder + live receiver, corrupted expected SHA-256 -> verifier must reject.
-    2. seeder_offline: seeder closed after dial -> HTTP Range fetch must fail visibly.
+    """Run same-range positive control and both mandatory Phase-1 negative controls:
+    0. positive_control: live seeder + live receiver on [0, probe_bytes) with exact range SHA-256.
+    1. wrong_hash: same range with mutated expected SHA-256 -> HTTP 206 rejected specifically for sha256_mismatch.
+    2. seeder_offline: seeder closed -> uncached receiver HTTP Range fetch fails via transport/HTTP/incomplete transfer.
     """
+    probe_bytes = min(int(fixture["bytes"]), 1024 * 1024)
+    probe_sha256 = file_range_sha256(Path(fixture["path"]), 0, probe_bytes)
+
     seeder_proc, seed_info = start_seeder(
         Path(fixture["path"]),
         bare_bin=bare_bin,
@@ -258,18 +342,29 @@ def run_negative_controls(
             stderr=subprocess.PIPE,
             text=True,
             bufsize=1,
+            start_new_session=(os.name == "posix"),
         )
         ready = _read_json_line(recv_proc, timeout_s=timeout_s)
         url = ready["url"]
 
-        # Control 1: wrong expected hash (on first 1 MiB slice for speed, full proof check).
-        probe_bytes = min(fixture["bytes"], 1024 * 1024)
+        # Same-range positive control: exact 1 MiB slice must verify against its exact 1 MiB SHA-256.
+        positive_control = _run_verifier_subprocess(
+            url=url,
+            start=0,
+            expected_bytes=probe_bytes,
+            total_size=fixture["bytes"],
+            expected_sha256=probe_sha256,
+            mode="positive",
+            timeout_s=30.0,
+        )
+
+        # Control 1: wrong expected hash on the exact same 1 MiB slice (mutating probe_sha256).
         wrong_hash = _run_verifier_subprocess(
             url=url,
             start=0,
             expected_bytes=probe_bytes,
             total_size=fixture["bytes"],
-            expected_sha256=fixture["sha256"],
+            expected_sha256=probe_sha256,
             mode="wrong-hash",
             timeout_s=30.0,
         )
@@ -293,6 +388,7 @@ def run_negative_controls(
                 stderr=subprocess.PIPE,
                 text=True,
                 bufsize=1,
+                start_new_session=(os.name == "posix"),
             )
             offline_ready = _read_json_line(recv_proc, timeout_s=30.0)
             seeder_offline = _run_verifier_subprocess(
@@ -300,7 +396,7 @@ def run_negative_controls(
                 start=0,
                 expected_bytes=probe_bytes,
                 total_size=fixture["bytes"],
-                expected_sha256=fixture["sha256"],
+                expected_sha256=probe_sha256,
                 mode="seeder-offline",
                 timeout_s=4.0,
             )
@@ -311,6 +407,10 @@ def run_negative_controls(
                 pass
 
         return {
+            "probe_bytes": probe_bytes,
+            "probe_sha256": probe_sha256,
+            "positive_control": positive_control,
+            "positive_control_ok": bool(positive_control.get("ok")),
             "wrong_hash": wrong_hash,
             "seeder_offline": seeder_offline,
             "wrong_hash_rejected": bool(wrong_hash.get("rejected")),
@@ -377,13 +477,23 @@ def run_trial(
         raise ValueError(f"unsupported arm: {arm}")
 
     errors: list[str] = []
+    if negative_controls.get("positive_control_ok") is False:
+        errors.append("same_range_positive_control_failed")
+
     recv_proc: subprocess.Popen[str] | None = None
     sampler: ProcessTreeSampler | None = None
     verifier_res: dict[str, Any] | None = None
+    storage_dir: str | None = None
     rx_before = 0
     rx_after = 0
     active_streams_after = 0
     tele_summary: dict[str, Any] = {}
+    teardown: dict[str, Any] = {
+        "returncode": None,
+        "killed": False,
+        "stray_processes_killed": False,
+        "stderr": "",
+    }
 
     try:
         recv_proc = subprocess.Popen(
@@ -394,10 +504,12 @@ def run_trial(
             stderr=subprocess.PIPE,
             text=True,
             bufsize=1,
+            start_new_session=(os.name == "posix"),
         )
         ready = _read_json_line(recv_proc, timeout_s=min(60.0, timeout_s))
         if ready.get("event") != "ready":
             raise RuntimeError(f"receiver did not emit ready event: {ready}")
+        storage_dir = ready.get("storage")
         rx_before = int(ready.get("peer_rx_bytes") or 0)
         url = ready["url"]
 
@@ -422,6 +534,8 @@ def run_trial(
             recv_proc.stdin.write("stats\n")
             recv_proc.stdin.flush()
             stats_evt = _read_json_line(recv_proc, timeout_s=10.0)
+            if stats_evt.get("event") != "stats":
+                errors.append(f"receiver_stats_event_unexpected: {stats_evt.get('event')!r}")
             rx_after = int(stats_evt.get("peer_rx_bytes") or 0)
             active_streams_after = int(stats_evt.get("active_streams") or 0)
 
@@ -433,15 +547,27 @@ def run_trial(
             if final_evt.get("event") == "final":
                 rx_after = max(rx_after, int(final_evt.get("peer_rx_bytes") or 0))
                 active_streams_after = int(final_evt.get("active_streams") or 0)
-        except (RuntimeError, TimeoutError):
-            pass
-        recv_proc.wait(timeout=15.0)
+            else:
+                errors.append(f"receiver_final_event_unexpected: {final_evt.get('event')!r}")
+        except (RuntimeError, TimeoutError) as exc:
+            errors.append(f"receiver_final_event_error: {exc}")
     except Exception as exc:
         errors.append(str(exc))
         if sampler is not None and not tele_summary:
             tele_summary = sampler.stop()
     finally:
-        stop_process(recv_proc)
+        teardown = stop_process(recv_proc)
+        if recv_proc is not None:
+            if teardown["killed"]:
+                errors.append("receiver_teardown_killed: process did not exit cleanly before timeout")
+            if teardown["stray_processes_killed"]:
+                errors.append("receiver_stray_processes_killed: descendant processes remained after exit")
+            if teardown["returncode"] != 0:
+                stderr_note = f" ({teardown['stderr']})" if teardown["stderr"] else ""
+                errors.append(f"receiver_nonzero_exit: rc={teardown['returncode']}{stderr_note}")
+        if storage_dir and Path(storage_dir).exists():
+            errors.append(f"receiver_storage_not_cleaned: {storage_dir}")
+            shutil.rmtree(storage_dir, ignore_errors=True)
         try:
             os.unlink(cfg_path)
         except OSError:
@@ -474,13 +600,20 @@ def run_trial(
         if (cpu_s is not None and actual_bytes > 0)
         else None
     )
+    fd_start = tele_summary.get("fd_start")
+    fd_end = tele_summary.get("fd_end")
     fd_delta = tele_summary.get("fd_delta")
-    fd_leak_ok = (fd_delta is None or fd_delta <= max_fd_leak) and active_streams_after == 0
+    fd_missing = fd_start is None or fd_end is None or fd_delta is None
+    fd_leak_ok = (not fd_missing) and (fd_delta <= max_fd_leak) and (active_streams_after == 0)
     silent_drop_ok = (actual_bytes == fixture["bytes"]) and (peer_rx_delta > 0)
 
     if peer_rx_delta <= 0:
         errors.append(f"peer_rx_delta_bytes={peer_rx_delta} must be > 0")
-    if not fd_leak_ok:
+    if fd_missing:
+        errors.append(
+            f"fd_telemetry_missing: fd_start={fd_start}, fd_end={fd_end}, fd_delta={fd_delta}"
+        )
+    elif not fd_leak_ok:
         errors.append(
             f"fd_leak_detected: fd_delta={fd_delta} (max {max_fd_leak}), "
             f"active_streams_after={active_streams_after}"
@@ -490,7 +623,10 @@ def run_trial(
         t_delta.get("supported")
         and ((t_delta.get("package") or 0) > 0 or (t_delta.get("core") or 0) > 0)
     )
-    ok = len(errors) == 0 and bool((verifier_res or {}).get("ok"))
+    positive_ok = bool((verifier_res or {}).get("ok")) and bool(
+        negative_controls.get("positive_control_ok", True)
+    )
+    ok = len(errors) == 0 and positive_ok
     excluded = throttled
     exclusion_reason = "thermal_throttle_delta_nonzero" if throttled else None
 
@@ -521,8 +657,8 @@ def run_trial(
             "pss_bytes": tele_summary.get("pss_peak_bytes"),
             "private_dirty_bytes": tele_summary.get("private_dirty_peak_bytes"),
             "rss_bytes": tele_summary.get("rss_peak_bytes"),
-            "fd_start": tele_summary.get("fd_start"),
-            "fd_end": tele_summary.get("fd_end"),
+            "fd_start": fd_start,
+            "fd_end": fd_end,
             "fd_delta": fd_delta,
             "threads_peak": tele_summary.get("threads_peak"),
             "chunk_latency_ms": v_metrics.get("chunk_latency_ms"),
@@ -538,7 +674,7 @@ def run_trial(
             "expected_sha256": fixture["sha256"],
             "actual_sha256": v_proof.get("actual_sha256"),
             "peer_rx_delta_bytes": peer_rx_delta,
-            "positive_control_ok": bool((verifier_res or {}).get("ok")),
+            "positive_control_ok": positive_ok,
             "negative_controls": {
                 "seeder_offline_rejected": bool(negative_controls.get("seeder_offline_rejected")),
                 "wrong_hash_rejected": bool(negative_controls.get("wrong_hash_rejected")),

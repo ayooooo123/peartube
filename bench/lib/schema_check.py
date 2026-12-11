@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import math
 import re
+from datetime import datetime
 from typing import Any
 
 from bench.lib.stats import (
@@ -23,6 +24,7 @@ from bench.lib.stats import (
 from bench.lib.verifier import verifier_source_sha256
 
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+CONTENT_RANGE_RE = re.compile(r"^bytes (\d+)-(\d+)/(\d+)$")
 
 SUMMARY_METRICS: tuple[tuple[str, str, str], ...] = (
     ("goodput_mbps", "MB/s", "higher_is_better"),
@@ -62,8 +64,31 @@ def _is_hex64(value: Any) -> bool:
     return isinstance(value, str) and bool(HEX64_RE.match(value))
 
 
+def _is_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
 def _is_finite_number(value: Any) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value))
+
+
+def _parse_iso_utc(raw: Any) -> datetime | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    text = raw.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        return datetime.fromisoformat(text)
+    except ValueError:
+        return None
+
+
+def _primary_fixture(record: dict[str, Any]) -> dict[str, Any] | None:
+    fixtures = record.get("fixtures")
+    if isinstance(fixtures, list) and fixtures and isinstance(fixtures[0], dict):
+        return fixtures[0]
+    return None
 
 
 def validate_record_structure(record: dict[str, Any]) -> list[str]:
@@ -101,6 +126,41 @@ def validate_record_structure(record: dict[str, Any]) -> list[str]:
         if not isinstance(ex, dict) or ex.get("drop_silently") is not False:
             errors.append("plan.exclusion_rules.drop_silently must be false")
 
+        cases = plan.get("cases")
+        if (
+            not isinstance(cases, list)
+            or len(cases) == 0
+            or any(not isinstance(c, str) or not c.strip() for c in cases)
+        ):
+            errors.append("plan.cases must be a non-empty array of non-empty strings")
+        elif len(set(cases)) != len(cases):
+            errors.append("plan.cases must not contain duplicate case IDs")
+
+        pairs_decl = plan.get("pairs")
+        order = plan.get("order")
+        if not _is_int(pairs_decl) or pairs_decl < 1:
+            errors.append("plan.pairs must be an integer >= 1")
+        if not isinstance(order, list) or len(order) == 0:
+            errors.append("plan.order must be a non-empty array")
+        else:
+            if _is_int(pairs_decl) and len(order) != pairs_decl:
+                errors.append(
+                    f"plan.order length {len(order)} != plan.pairs {pairs_decl}"
+                )
+            for idx, entry in enumerate(order):
+                if not isinstance(entry, dict):
+                    errors.append(f"plan.order[{idx}] must be an object")
+                    continue
+                if not _is_int(entry.get("pair_index")) or entry["pair_index"] < 0:
+                    errors.append(f"plan.order[{idx}].pair_index must be an integer >= 0")
+                arms = entry.get("arms")
+                if (
+                    not isinstance(arms, list)
+                    or len(arms) == 0
+                    or any(a not in ("js", "rust") for a in arms)
+                ):
+                    errors.append(f"plan.order[{idx}].arms must be a non-empty array of 'js'/'rust'")
+
     builds = record.get("builds")
     if not isinstance(builds, dict) or "js" not in builds or "rust" not in builds:
         errors.append("builds must contain 'js' and 'rust'")
@@ -136,6 +196,8 @@ def validate_record_structure(record: dict[str, Any]) -> list[str]:
             if not isinstance(fx, dict):
                 errors.append(f"fixtures[{idx}] must be an object")
                 continue
+            if not _is_int(fx.get("bytes")) or fx["bytes"] <= 0:
+                errors.append(f"fixtures[{idx}].bytes must be a positive integer")
             if not _is_hex64(fx.get("sha256")):
                 errors.append(f"fixtures[{idx}].sha256 must be 64-char hex")
 
@@ -154,8 +216,9 @@ def check_trial_proof(
     trial: dict[str, Any],
     *,
     expected_verifier_sha256: str | None = None,
+    fixture: dict[str, Any] | None = None,
 ) -> list[str]:
-    """Validate one trial's external proof block."""
+    """Validate one trial's external proof block against both itself and the authoritative fixture."""
     errors: list[str] = []
     tid = trial.get("trial_id", "?")
     proof = trial.get("proof")
@@ -172,23 +235,72 @@ def check_trial_proof(
 
     if proof.get("http_status") != 206:
         errors.append(f"trial {tid}: proof.http_status={proof.get('http_status')} != 206")
-    if proof.get("content_range") != proof.get("expected_content_range"):
+
+    exp_range = proof.get("expected_content_range")
+    act_range = proof.get("content_range")
+    if act_range != exp_range:
         errors.append(
-            f"trial {tid}: content_range {proof.get('content_range')!r} != "
-            f"{proof.get('expected_content_range')!r}"
+            f"trial {tid}: content_range {act_range!r} != {exp_range!r}"
         )
     exp_b = proof.get("expected_bytes")
     act_b = proof.get("actual_bytes")
-    if not isinstance(exp_b, int) or exp_b <= 0 or act_b != exp_b:
+    if not _is_int(exp_b) or exp_b <= 0 or act_b != exp_b:
         errors.append(f"trial {tid}: actual_bytes={act_b} != expected_bytes={exp_b}")
+
+    if isinstance(exp_range, str):
+        m = CONTENT_RANGE_RE.match(exp_range)
+        if not m:
+            errors.append(f"trial {tid}: malformed expected_content_range {exp_range!r}")
+        elif _is_int(exp_b):
+            r_start, r_end, r_total = int(m.group(1)), int(m.group(2)), int(m.group(3))
+            if r_end < r_start or (r_end - r_start + 1) != exp_b or r_end >= r_total:
+                errors.append(
+                    f"trial {tid}: expected_content_range {exp_range!r} inconsistent with expected_bytes={exp_b}"
+                )
+    else:
+        errors.append(f"trial {tid}: expected_content_range must be a string")
 
     exp_sha = proof.get("expected_sha256")
     act_sha = proof.get("actual_sha256")
     if not _is_hex64(exp_sha) or act_sha != exp_sha:
         errors.append(f"trial {tid}: actual_sha256={act_sha!r} != expected_sha256={exp_sha!r}")
 
+    # Cross-check against authoritative fixture so self-reported proof expectations cannot be spoofed.
+    if fixture is not None:
+        fix_bytes = fixture.get("bytes")
+        fix_sha = fixture.get("sha256")
+        if _is_int(fix_bytes) and fix_bytes > 0:
+            fix_range = f"bytes 0-{fix_bytes - 1}/{fix_bytes}"
+            if exp_b != fix_bytes or act_b != fix_bytes:
+                errors.append(
+                    f"trial {tid}: proof bytes ({act_b}/{exp_b}) != fixture bytes {fix_bytes}"
+                )
+            if exp_range != fix_range or act_range != fix_range:
+                errors.append(
+                    f"trial {tid}: proof range ({act_range!r}/{exp_range!r}) != fixture range {fix_range!r}"
+                )
+            metric_bytes = (trial.get("metrics") or {}).get("bytes")
+            if metric_bytes != fix_bytes:
+                errors.append(
+                    f"trial {tid}: metrics.bytes={metric_bytes} != fixture bytes {fix_bytes}"
+                )
+            parity = trial.get("parity") or {}
+            if parity.get("canonical_status") != 206:
+                errors.append(
+                    f"trial {tid}: parity.canonical_status={parity.get('canonical_status')} != 206"
+                )
+            if parity.get("canonical_range") != fix_range:
+                errors.append(
+                    f"trial {tid}: parity.canonical_range={parity.get('canonical_range')!r} != {fix_range!r}"
+                )
+        if _is_hex64(fix_sha):
+            if exp_sha != fix_sha or act_sha != fix_sha:
+                errors.append(
+                    f"trial {tid}: proof sha256 ({act_sha!r}/{exp_sha!r}) != fixture sha256 {fix_sha!r}"
+                )
+
     rx_delta = proof.get("peer_rx_delta_bytes")
-    if not isinstance(rx_delta, int) or rx_delta <= 0:
+    if not _is_int(rx_delta) or rx_delta <= 0:
         errors.append(f"trial {tid}: peer_rx_delta_bytes={rx_delta} must be > 0")
 
     if proof.get("positive_control_ok") is not True:
@@ -284,7 +396,7 @@ def evaluate_benchmark_vet(
             lim_ok = False
             reasons.append(f"limiter_telemetry: trial {t.get('trial_id')} missing throttle_delta")
 
-    # 2. fair_parity (Bare not Node; Rust release build when present; both arms for strict full)
+    # 2. fair_parity (Bare not Node; Rust release build when present; bound artifact digests; both arms for strict full)
     fair_ok = True
     js_build = builds.get("js") or {}
     rust_build = builds.get("rust") or {}
@@ -293,11 +405,18 @@ def evaluate_benchmark_vet(
         if "bare" not in runtime or "node" in runtime:
             fair_ok = False
             reasons.append(f"fair_parity: JS arm runtime must be pinned Bare, got {runtime!r}")
+        if not _is_hex64(js_build.get("artifact_sha256")):
+            fair_ok = False
+            reasons.append("fair_parity: JS arm missing valid 64-char artifact_sha256")
     if rust_build.get("present"):
         argv = [str(a) for a in (rust_build.get("build_argv") or [])]
-        if "--debug" in argv:
+        features = [str(f).lower() for f in (rust_build.get("features") or [])]
+        if "--debug" in argv or "debug" in features:
             fair_ok = False
             reasons.append("fair_parity: Rust arm must not use debug build")
+        if not _is_hex64(rust_build.get("artifact_sha256")):
+            fair_ok = False
+            reasons.append("fair_parity: Rust arm missing valid 64-char artifact_sha256")
     if require_full_pairs and not (js_build.get("present") and rust_build.get("present")):
         fair_ok = False
         reasons.append("fair_parity: full A/B verification requires both js and rust builds")
@@ -336,21 +455,39 @@ def evaluate_benchmark_vet(
                 f"caps_and_throttling: pair {p_idx} temp spread {max(temps) - min(temps):.2f}C > {max_pair_delta}C"
             )
 
-    # 4. zero_silent_errors (all planned trials accounted for, zero silent drops, zero FD leaks)
-    zero_err_ok = True
-    planned_slots = [
-        (entry["pair_index"], arm)
+    # 4. zero_silent_errors (exact observed execution order, zero silent drops, real FD telemetry, zero FD leaks)
+    zero_err_ok = len(measured) > 0
+    max_fd_leak = int(ex_rules.get("max_fd_leak", 2))
+    planned_seq = [
+        (int(entry["pair_index"]), pos, arm)
         for entry in (plan.get("order") or [])
-        for arm in entry.get("arms", [])
+        for pos, arm in enumerate(entry.get("arms", []))
     ]
-    observed_slots = [(t.get("pair_index"), t.get("arm")) for t in measured]
-    if sorted(observed_slots) != sorted(planned_slots):
+    observed_seq = [
+        (t.get("pair_index"), t.get("order_in_pair"), t.get("arm"))
+        for t in measured
+    ]
+    if observed_seq != planned_seq:
         zero_err_ok = False
         reasons.append(
-            f"zero_silent_errors: observed trial slots {len(observed_slots)} != planned {len(planned_slots)}"
+            f"zero_silent_errors: observed trial order {observed_seq} != planned order {planned_seq}"
         )
+
+    prev_started: datetime | None = None
     for t in measured:
         tid = t.get("trial_id")
+        started_dt = _parse_iso_utc(t.get("started_utc"))
+        if started_dt is None:
+            zero_err_ok = False
+            reasons.append(f"zero_silent_errors: trial {tid} has invalid started_utc {t.get('started_utc')!r}")
+        elif prev_started is not None and started_dt < prev_started:
+            zero_err_ok = False
+            reasons.append(
+                f"zero_silent_errors: trial {tid} started_utc {t.get('started_utc')} precedes prior trial"
+            )
+        if started_dt is not None:
+            prev_started = started_dt
+
         if not t.get("ok"):
             zero_err_ok = False
             reasons.append(f"zero_silent_errors: trial {tid} ok=False ({t.get('errors')})")
@@ -361,30 +498,106 @@ def evaluate_benchmark_vet(
         if parity.get("fd_leak_ok") is not True or parity.get("silent_drop_ok") is not True:
             zero_err_ok = False
             reasons.append(f"zero_silent_errors: trial {tid} failed fd_leak_ok or silent_drop_ok")
+        metrics = t.get("metrics") or {}
+        fd_start = metrics.get("fd_start")
+        fd_end = metrics.get("fd_end")
+        fd_delta = metrics.get("fd_delta")
+        if not (_is_int(fd_start) and _is_int(fd_end) and _is_int(fd_delta)):
+            zero_err_ok = False
+            reasons.append(
+                f"zero_silent_errors: trial {tid} missing integer FD telemetry "
+                f"(fd_start={fd_start!r}, fd_end={fd_end!r}, fd_delta={fd_delta!r})"
+            )
+        elif fd_delta > max_fd_leak:
+            zero_err_ok = False
+            reasons.append(
+                f"zero_silent_errors: trial {tid} fd_delta={fd_delta} > max_fd_leak={max_fd_leak}"
+            )
 
-    # 5. statistical_rigor (>= 6 counterbalanced AB/BA pairs when strict)
+    # 5. statistical_rigor (>= 6 counterbalanced AB/BA pairs in observed execution order, complete per-pair metrics)
     pairs_map: dict[int, dict[str, dict[str, Any]]] = {}
+    duplicate_pair_arm = False
     for t in measured:
         if t.get("ok") and not t.get("excluded"):
-            pairs_map.setdefault(int(t["pair_index"]), {})[t["arm"]] = t
+            p_idx = int(t["pair_index"])
+            arm = str(t["arm"])
+            pair_bucket = pairs_map.setdefault(p_idx, {})
+            if arm in pair_bucket:
+                duplicate_pair_arm = True
+                reasons.append(f"statistical_rigor: duplicate valid trial for pair {p_idx} arm {arm}")
+            pair_bucket[arm] = t
     valid_pairs = [
-        p for p in pairs_map.values() if "js" in p and "rust" in p
+        (p_idx, p) for p_idx, p in sorted(pairs_map.items()) if "js" in p and "rust" in p
     ]
-    order_blocks = [tuple(entry.get("arms", [])) for entry in (plan.get("order") or [])]
-    ab_count = sum(1 for b in order_blocks if b == ("js", "rust"))
-    ba_count = sum(1 for b in order_blocks if b == ("rust", "js"))
-    counterbalanced = (ab_count > 0 and ba_count > 0 and abs(ab_count - ba_count) <= 1)
+
+    plan_blocks = [tuple(entry.get("arms", [])) for entry in (plan.get("order") or [])]
+    plan_ab = sum(1 for b in plan_blocks if b == ("js", "rust"))
+    plan_ba = sum(1 for b in plan_blocks if b == ("rust", "js"))
+    plan_counterbalanced = (plan_ab > 0 and plan_ba > 0 and abs(plan_ab - plan_ba) <= 1)
+
+    obs_ab = 0
+    obs_ba = 0
+    obs_order_valid = (observed_seq == planned_seq) and not duplicate_pair_arm
+    for p_idx, pair in valid_pairs:
+        js_pos = pair["js"].get("order_in_pair")
+        rust_pos = pair["rust"].get("order_in_pair")
+        if (js_pos, rust_pos) == (0, 1):
+            obs_ab += 1
+        elif (js_pos, rust_pos) == (1, 0):
+            obs_ba += 1
+        else:
+            obs_order_valid = False
+            reasons.append(
+                f"statistical_rigor: pair {p_idx} invalid observed order_in_pair "
+                f"(js={js_pos!r}, rust={rust_pos!r})"
+            )
+    obs_counterbalanced = (
+        obs_order_valid
+        and obs_ab > 0
+        and obs_ba > 0
+        and abs(obs_ab - obs_ba) <= 1
+        and (obs_ab + obs_ba) == len(valid_pairs)
+    )
 
     if require_full_pairs:
-        stat_ok = len(valid_pairs) >= 6 and counterbalanced
+        stat_ok = len(valid_pairs) >= 6 and plan_counterbalanced and obs_counterbalanced
         if len(valid_pairs) < 6:
             reasons.append(f"statistical_rigor: valid pairs {len(valid_pairs)} < 6")
-        if not counterbalanced:
+        if not plan_counterbalanced:
             reasons.append(
-                f"statistical_rigor: plan order not counterbalanced AB/BA (AB={ab_count}, BA={ba_count})"
+                f"statistical_rigor: plan order not counterbalanced AB/BA (AB={plan_ab}, BA={plan_ba})"
             )
+        if not obs_counterbalanced:
+            reasons.append(
+                f"statistical_rigor: observed execution order not counterbalanced AB/BA matching plan "
+                f"(observed AB={obs_ab}, BA={obs_ba}, order_matches_plan={observed_seq == planned_seq})"
+            )
+        for metric, _, _ in SUMMARY_METRICS:
+            metric_pairs = 0
+            for _, pair in valid_pairs:
+                jv = (pair["js"].get("metrics") or {}).get(metric)
+                rv = (pair["rust"].get("metrics") or {}).get(metric)
+                if _is_finite_number(jv) and _is_finite_number(rv) and float(jv) > 0 and float(rv) > 0:
+                    metric_pairs += 1
+            if metric_pairs < 6 or metric_pairs < len(valid_pairs):
+                stat_ok = False
+                reasons.append(
+                    f"statistical_rigor: metric {metric} has only {metric_pairs} complete positive pairs "
+                    f"(require >= 6 and all {len(valid_pairs)} valid pairs)"
+                )
     else:
-        stat_ok = len(measured) >= 1 and all(t.get("ok") for t in measured)
+        stat_ok = len(measured) >= 1 and all(t.get("ok") for t in measured) and observed_seq == planned_seq
+        for t in measured:
+            if not t.get("ok"):
+                continue
+            metrics = t.get("metrics") or {}
+            for metric, _, _ in SUMMARY_METRICS:
+                val = metrics.get(metric)
+                if not _is_finite_number(val) or (metric != "cpu_s_per_gib" and float(val) <= 0) or float(val) < 0:
+                    stat_ok = False
+                    reasons.append(
+                        f"statistical_rigor: trial {t.get('trial_id')} missing valid metric {metric}={val!r}"
+                    )
 
     # 6. end_to_end_relevance (real P2P rx bytes > 0 and HTTP 206)
     e2e_ok = len(measured) > 0
@@ -397,9 +610,16 @@ def evaluate_benchmark_vet(
             )
 
     # 7. work_executed_proof
-    proof_ok = len(measured) > 0
+    primary_fixture = _primary_fixture(record)
+    proof_ok = len(measured) > 0 and primary_fixture is not None
+    if primary_fixture is None:
+        reasons.append("work_executed_proof: missing authoritative fixture record")
     for t in measured:
-        p_errs = check_trial_proof(t, expected_verifier_sha256=expected_verifier_sha256)
+        p_errs = check_trial_proof(
+            t,
+            expected_verifier_sha256=expected_verifier_sha256,
+            fixture=primary_fixture,
+        )
         if p_errs:
             proof_ok = False
             reasons.extend(p_errs)
@@ -491,7 +711,7 @@ def compute_summary(
                     "unit": unit,
                     "direction": direction,
                     "pairs_total": pairs_total,
-                    "pairs_valid": len(valid_pair_indices),
+                    "pairs_valid": len(js_paired),
                     "js_stats": js_stats,
                     "rust_stats": rust_stats,
                     "paired_comparison": paired_comp,
@@ -547,12 +767,24 @@ def verify_bench_record(
     expected_vsha = verifier_source_sha256() if check_current_verifier_sha else None
 
     # Audit every non-warmup trial proof & differential parity.
+    primary_fixture = _primary_fixture(record)
+    cases = list((record.get("plan") or {}).get("cases") or [])
     trials = record.get("trials") or []
     measured = [t for t in trials if not t.get("warmup")]
     if not measured:
         errors.append("no measured (non-warmup) trials present")
     for t in measured:
-        errors.extend(check_trial_proof(t, expected_verifier_sha256=expected_vsha))
+        if cases and t.get("case") not in cases:
+            errors.append(
+                f"trial {t.get('trial_id')}: case {t.get('case')!r} not declared in plan.cases"
+            )
+        errors.extend(
+            check_trial_proof(
+                t,
+                expected_verifier_sha256=expected_vsha,
+                fixture=primary_fixture,
+            )
+        )
     errors.extend(check_differential_parity(trials))
 
     # Recompute summary and verify against stored summary.
@@ -565,18 +797,22 @@ def verify_bench_record(
     stored = record.get("summary") or []
     errors.extend(_approx_equal(stored, recomputed, tol=1e-3, path="summary"))
 
-    # Aggregate 7 benchmark-vet gates across cases.
-    all_gates: dict[str, bool] = {g: True for g in BENCHMARK_VET_GATES}
-    for case in (record.get("plan") or {}).get("cases", []):
-        gates, gate_reasons = evaluate_benchmark_vet(
-            record,
-            case=case,
-            require_full_pairs=require_full_pairs,
-            expected_verifier_sha256=expected_vsha,
-        )
-        for g, val in gates.items():
-            all_gates[g] = all_gates[g] and val
-        errors.extend(gate_reasons)
+    # Aggregate 7 benchmark-vet gates across cases (never pass on an empty case list).
+    if not cases:
+        all_gates: dict[str, bool] = {g: False for g in BENCHMARK_VET_GATES}
+        errors.append("plan.cases must be non-empty")
+    else:
+        all_gates = {g: True for g in BENCHMARK_VET_GATES}
+        for case in cases:
+            gates, gate_reasons = evaluate_benchmark_vet(
+                record,
+                case=case,
+                require_full_pairs=require_full_pairs,
+                expected_verifier_sha256=expected_vsha,
+            )
+            for g, val in gates.items():
+                all_gates[g] = all_gates[g] and val
+            errors.extend(gate_reasons)
 
     # Deduplicate while preserving order.
     dedup_errors = list(dict.fromkeys(errors))

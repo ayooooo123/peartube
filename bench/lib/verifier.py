@@ -41,6 +41,22 @@ CANONICAL_HEADER_KEYS = (
     "content-type",
 )
 
+_FAILURE_CODE_PRIORITY = (
+    "network_error",
+    "http_error",
+    "http_status_mismatch",
+    "content_range_mismatch",
+    "byte_count_mismatch",
+    "sha256_mismatch",
+)
+
+
+def _select_failure_code(error_codes: list[str]) -> str | None:
+    for code in _FAILURE_CODE_PRIORITY:
+        if code in error_codes:
+            return code
+    return error_codes[0] if error_codes else None
+
 
 def verifier_source_sha256() -> str:
     """Return SHA-256 of this verifier script for `proof.verifier_sha256`."""
@@ -116,6 +132,12 @@ def verify_http_range(
     content_range: str | None = None
     canonical_headers: dict[str, str] = {}
     errors: list[str] = []
+    error_codes: list[str] = []
+
+    def _add_error(code: str, message: str) -> None:
+        if code not in error_codes:
+            error_codes.append(code)
+        errors.append(message)
 
     try:
         conn.request(
@@ -133,57 +155,86 @@ def verify_http_range(
         content_range = canonical_headers.get("content-range")
 
         if status_code != 206:
-            errors.append(f"http_status_mismatch: expected 206, got {status_code}")
+            _add_error(
+                "http_status_mismatch",
+                f"http_status_mismatch: expected 206, got {status_code}",
+            )
         if content_range != exp_range:
-            errors.append(
-                f"content_range_mismatch: expected '{exp_range}', got '{content_range}'"
+            _add_error(
+                "content_range_mismatch",
+                f"content_range_mismatch: expected '{exp_range}', got '{content_range}'",
             )
 
         prev_ts = t_send
-        while True:
-            chunk = resp.read(chunk_size)
-            now_ts = time.perf_counter_ns()
-            if not chunk:
-                break
-            if t_first_byte is None:
-                t_first_byte = now_ts
-            chunk_latencies_ms.append((now_ts - prev_ts) / 1e6)
-            prev_ts = now_ts
+        # Read a single byte first so TTFB reflects true first-byte arrival rather than waiting for 256 KiB.
+        first_byte = resp.read(1)
+        if first_byte:
+            first_ts = time.perf_counter_ns()
+            t_first_byte = first_ts
+            chunk_latencies_ms.append((first_ts - prev_ts) / 1e6)
+            prev_ts = first_ts
 
-            hasher.update(chunk)
-            actual_bytes += len(chunk)
-
+            hasher.update(first_byte)
+            actual_bytes += len(first_byte)
             if t_10 is None and actual_bytes >= threshold_10:
-                t_10 = now_ts
+                t_10 = first_ts
                 bytes_10 = actual_bytes
             if t_90 is None and actual_bytes >= threshold_90:
-                t_90 = now_ts
+                t_90 = first_ts
                 bytes_90 = actual_bytes
 
-            if rate_bytes_per_s and rate_bytes_per_s > 0:
-                elapsed_s_now = (now_ts - t_send) / 1e9
-                target_s = actual_bytes / rate_bytes_per_s
-                if target_s > elapsed_s_now:
-                    time.sleep(min(target_s - elapsed_s_now, timeout_s))
+            while True:
+                chunk = resp.read(chunk_size)
+                now_ts = time.perf_counter_ns()
+                if not chunk:
+                    break
+                chunk_latencies_ms.append((now_ts - prev_ts) / 1e6)
+                prev_ts = now_ts
+
+                hasher.update(chunk)
+                actual_bytes += len(chunk)
+
+                if t_10 is None and actual_bytes >= threshold_10:
+                    t_10 = now_ts
+                    bytes_10 = actual_bytes
+                if t_90 is None and actual_bytes >= threshold_90:
+                    t_90 = now_ts
+                    bytes_90 = actual_bytes
+
+                if rate_bytes_per_s and rate_bytes_per_s > 0:
+                    elapsed_s_now = (now_ts - t_send) / 1e9
+                    target_s = actual_bytes / rate_bytes_per_s
+                    if target_s > elapsed_s_now:
+                        time.sleep(min(target_s - elapsed_s_now, timeout_s))
 
         t_end = time.perf_counter_ns()
     except OSError as exc:
         t_end = time.perf_counter_ns()
-        errors.append(f"network_error: {exc}")
+        _add_error("network_error", f"network_error: {exc}")
     except http.client.HTTPException as exc:
         t_end = time.perf_counter_ns()
-        errors.append(f"http_error: {exc}")
+        _add_error("http_error", f"http_error: {exc}")
     finally:
         conn.close()
 
     actual_sha256 = hasher.hexdigest() if actual_bytes > 0 else None
     if actual_bytes != expected_bytes:
-        errors.append(
-            f"byte_count_mismatch: expected {expected_bytes}, got {actual_bytes}"
+        _add_error(
+            "byte_count_mismatch",
+            f"byte_count_mismatch: expected {expected_bytes}, got {actual_bytes}",
         )
-    if expected_sha256 and actual_sha256 != expected_sha256.lower():
-        errors.append(
-            f"sha256_mismatch: expected {expected_sha256.lower()}, got {actual_sha256}"
+    has_transport_error = "network_error" in error_codes or "http_error" in error_codes
+    if (
+        expected_sha256
+        and not has_transport_error
+        and status_code == 206
+        and actual_bytes == expected_bytes
+        and actual_sha256 is not None
+        and actual_sha256 != expected_sha256.lower()
+    ):
+        _add_error(
+            "sha256_mismatch",
+            f"sha256_mismatch: expected {expected_sha256.lower()}, got {actual_sha256}",
         )
 
     elapsed_s = max((t_end - t_send) / 1e9, 1e-9)
@@ -197,8 +248,11 @@ def verify_http_range(
         mid80_mbps = round(goodput_mbps, 6)
 
     ok = len(errors) == 0
+    failure_code = _select_failure_code(error_codes)
     return {
         "ok": ok,
+        "failure_code": failure_code,
+        "error_codes": error_codes,
         "errors": errors,
         "proof": {
             "verifier_sha256": verifier_hash,
@@ -235,8 +289,9 @@ def run_wrong_hash_negative_control(
     true_sha256: str,
     timeout_s: float = 60.0,
 ) -> dict[str, Any]:
-    """Negative control: verify that a mutated expected SHA-256 is visibly rejected."""
-    bad_hash = flip_first_hex_nibble(true_sha256)
+    """Negative control: require HTTP 206 with exact range bytes rejected specifically for SHA-256 mismatch."""
+    expected_true = true_sha256.lower()
+    bad_hash = flip_first_hex_nibble(expected_true)
     res = verify_http_range(
         url,
         start=start,
@@ -245,14 +300,42 @@ def run_wrong_hash_negative_control(
         expected_sha256=bad_hash,
         timeout_s=timeout_s,
     )
-    rejected = (not res["ok"]) and any(
-        err.startswith("sha256_mismatch") for err in res["errors"]
+    proof = res["proof"]
+    error_codes = list(res.get("error_codes") or [])
+    only_hash_mismatch = (
+        (not res["ok"])
+        and res["failure_code"] == "sha256_mismatch"
+        and error_codes == ["sha256_mismatch"]
+        and proof["http_status"] == 206
+        and proof["content_range"] == proof["expected_content_range"]
+        and proof["actual_bytes"] == expected_bytes
     )
+    actual_matches_true = proof["actual_sha256"] == expected_true
+    rejected = only_hash_mismatch and actual_matches_true
+
+    if rejected:
+        failure_code = "sha256_mismatch"
+    elif res["ok"]:
+        failure_code = "wrong_hash_accepted"
+    elif res["failure_code"] != "sha256_mismatch":
+        failure_code = res["failure_code"] or "unknown_error"
+    elif not actual_matches_true:
+        failure_code = "actual_sha256_unexpected"
+    else:
+        failure_code = "unexpected_rejection_reason"
+
     return {
         "control": "wrong_hash",
         "rejected": rejected,
+        "failure_code": failure_code,
+        "error_codes": error_codes,
         "errors": res["errors"],
-        "actual_sha256": res["proof"]["actual_sha256"],
+        "http_status": proof["http_status"],
+        "content_range": proof["content_range"],
+        "expected_bytes": expected_bytes,
+        "actual_bytes": proof["actual_bytes"],
+        "true_sha256": expected_true,
+        "actual_sha256": proof["actual_sha256"],
         "bad_expected_sha256": bad_hash,
     }
 
@@ -266,7 +349,7 @@ def run_seeder_offline_negative_control(
     expected_sha256: str,
     timeout_s: float = 5.0,
 ) -> dict[str, Any]:
-    """Negative control: verify that fetching with seeder offline fails visibly."""
+    """Negative control: verify that fetching with seeder offline fails via transport/HTTP/incomplete transfer."""
     res = verify_http_range(
         url,
         start=start,
@@ -275,13 +358,38 @@ def run_seeder_offline_negative_control(
         expected_sha256=expected_sha256,
         timeout_s=timeout_s,
     )
-    rejected = not res["ok"]
+    proof = res["proof"]
+    error_codes = list(res.get("error_codes") or [])
+    has_offline_error = any(
+        code in error_codes
+        for code in ("network_error", "http_error", "http_status_mismatch", "byte_count_mismatch")
+    )
+    full_206_received = (
+        proof["http_status"] == 206
+        and proof["actual_bytes"] == expected_bytes
+    )
+    rejected = (
+        (not res["ok"])
+        and has_offline_error
+        and (not full_206_received)
+        and res["failure_code"] != "sha256_mismatch"
+    )
+    if rejected:
+        failure_code = res["failure_code"]
+    elif res["ok"]:
+        failure_code = "offline_unexpected_success"
+    elif res["failure_code"] == "sha256_mismatch":
+        failure_code = "offline_served_full_range_hash_mismatch"
+    else:
+        failure_code = res["failure_code"] or "unknown_error"
     return {
         "control": "seeder_offline",
         "rejected": rejected,
+        "failure_code": failure_code,
+        "error_codes": error_codes,
         "errors": res["errors"],
-        "http_status": res["proof"]["http_status"],
-        "actual_bytes": res["proof"]["actual_bytes"],
+        "http_status": proof["http_status"],
+        "actual_bytes": proof["actual_bytes"],
     }
 
 

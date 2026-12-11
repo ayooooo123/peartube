@@ -39,6 +39,23 @@ from bench.lib.stats import (
 )
 
 
+class DigestMismatchError(RuntimeError):
+    """Raised when runtime binaries, adapter, plan, or fixtures drift from prepared digests."""
+
+
+def _is_hex64(value: Any) -> bool:
+    return isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
+
+
+def _require_executable(path_str: str, label: str, *, forbid_debug_dir: bool = False) -> Path:
+    path = Path(path_str).expanduser().resolve()
+    if not path.is_file() or not os.access(path, os.X_OK):
+        raise SystemExit(f"{label} must be an existing executable file: {path}")
+    if forbid_debug_dir and any(part.lower() == "debug" for part in path.parts):
+        raise SystemExit(f"{label} must be a release binary, refusing debug path: {path}")
+    return path
+
+
 def _file_sha256(path: Path) -> str | None:
     if not path.is_file():
         return None
@@ -81,8 +98,9 @@ def _collect_builds(
     arms: tuple[str, ...],
     bare_bin: str | None,
     rust_serve_bin: str | None,
+    rust_seed_bin: str | None,
     rust_repo: str | None,
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any], dict[str, Path | None], dict[str, str | None]]:
     repo_sha, repo_dirty = _git_info(REPO_ROOT)
     pkg_lock_sha = _file_sha256(REPO_ROOT / "package-lock.json")
     native_lock_sha = _file_sha256(REPO_ROOT / "native.lock")
@@ -90,11 +108,23 @@ def _collect_builds(
     js_present = "js" in arms
     js_runtime = None
     js_artifact_sha = None
-    if js_present:
+    resolved_bare: Path | None = None
+    if js_present or bare_bin:
         resolved_bare = p2p_range_16m.resolve_bare_binary(explicit=bare_bin)
         bare_ver = _cmd_version([str(resolved_bare), "--version"]) or "unknown"
-        js_runtime = f"bare {bare_ver}"
+        if resolved_bare.name.lower() in ("node", "nodejs") or "node" in bare_ver.lower():
+            raise SystemExit(f"refusing Node.js binary as Bare runtime: {resolved_bare}")
         js_artifact_sha = _file_sha256(resolved_bare)
+        if not _is_hex64(js_artifact_sha):
+            raise SystemExit(f"failed to hash Bare binary: {resolved_bare}")
+        if js_present:
+            js_runtime = f"bare {bare_ver}"
+    else:
+        try:
+            resolved_bare = p2p_range_16m.resolve_bare_binary()
+            js_artifact_sha = _file_sha256(resolved_bare)
+        except FileNotFoundError:
+            resolved_bare = None
 
     rust_present = "rust" in arms
     rust_shas: dict[str, str] = {}
@@ -103,7 +133,16 @@ def _collect_builds(
     rust_toolchain = None
     rust_artifact_sha = None
     rust_argv: list[str] = []
+    resolved_rust_serve: Path | None = None
     if rust_present:
+        if not rust_serve_bin:
+            raise SystemExit("--rust-serve-bin is required when preparing the 'rust' arm")
+        resolved_rust_serve = _require_executable(
+            rust_serve_bin, "--rust-serve-bin", forbid_debug_dir=True
+        )
+        rust_artifact_sha = _file_sha256(resolved_rust_serve)
+        if not _is_hex64(rust_artifact_sha):
+            raise SystemExit(f"failed to hash Rust serve binary: {resolved_rust_serve}")
         if rust_repo:
             r_sha, rust_dirty = _git_info(Path(rust_repo))
             if r_sha:
@@ -119,11 +158,25 @@ def _collect_builds(
             except OSError:
                 pass
         rust_toolchain = _cmd_version(["rustc", "--version"])
-        if rust_serve_bin:
-            rust_artifact_sha = _file_sha256(Path(rust_serve_bin))
-            rust_argv = ["cargo", "build", "--release"]
+        rust_argv = ["cargo", "build", "--release"]
+    elif rust_serve_bin:
+        raise SystemExit("--rust-serve-bin was provided but 'rust' is not in --arms")
 
-    return {
+    resolved_rust_seed: Path | None = None
+    rust_seed_sha: str | None = None
+    if rust_seed_bin:
+        resolved_rust_seed = _require_executable(
+            rust_seed_bin, "--rust-seed-bin", forbid_debug_dir=True
+        )
+        rust_seed_sha = _file_sha256(resolved_rust_seed)
+        if not _is_hex64(rust_seed_sha):
+            raise SystemExit(f"failed to hash Rust seed binary: {resolved_rust_seed}")
+
+    bare_adapter_sha = _file_sha256(p2p_range_16m.BARE_ADAPTER)
+    if not _is_hex64(bare_adapter_sha):
+        raise SystemExit(f"failed to hash Bare adapter: {p2p_range_16m.BARE_ADAPTER}")
+
+    builds = {
         "js": {
             "present": js_present,
             "shas": {"peartube": repo_sha or "unknown"} if js_present else {},
@@ -132,8 +185,8 @@ def _collect_builds(
             "runtime": js_runtime,
             "toolchain": _cmd_version(["npm", "--version"]) if js_present else None,
             "build_argv": ["bare", "bench/adapters/bare_receiver.mjs"] if js_present else [],
-            "features": ["worklet"],
-            "artifact_sha256": js_artifact_sha,
+            "features": ["worklet"] if js_present else [],
+            "artifact_sha256": js_artifact_sha if js_present else None,
         },
         "rust": {
             "present": rust_present,
@@ -146,6 +199,154 @@ def _collect_builds(
             "features": ["release"] if rust_present else [],
             "artifact_sha256": rust_artifact_sha,
         },
+    }
+    resolved_paths: dict[str, Path | None] = {
+        "bare_bin": resolved_bare,
+        "rust_serve_bin": resolved_rust_serve,
+        "rust_seed_bin": resolved_rust_seed,
+    }
+    binary_digests: dict[str, str | None] = {
+        "bare_bin_sha256": js_artifact_sha,
+        "bare_adapter_sha256": bare_adapter_sha,
+        "rust_serve_bin_sha256": rust_artifact_sha,
+        "rust_seed_bin_sha256": rust_seed_sha,
+    }
+    return builds, resolved_paths, binary_digests
+
+
+def verify_prepared_digests(
+    prepared: dict[str, Any],
+    *,
+    bare_bin: str | None = None,
+    rust_serve_bin: str | None = None,
+    rust_seed_bin: str | None = None,
+) -> dict[str, Path | None]:
+    """Verify plan, fixture payloads, adapter, and runtime binaries against prepared digests."""
+    plan = prepared.get("plan")
+    if not isinstance(plan, dict) or plan.get("sha256") != plan_sha256(plan):
+        raise DigestMismatchError("plan.json plan.sha256 mismatch; refusing to run tampered plan")
+
+    digests = prepared.get("digests")
+    if not isinstance(digests, dict):
+        raise DigestMismatchError("plan.json missing prepared digests manifest; re-run prepare")
+
+    builds = prepared.get("builds") or {}
+    cfg = prepared.get("config") or {}
+
+    # 1. Verify every prepared fixture payload on disk.
+    fixtures = prepared.get("fixtures") or []
+    fixture_digests = digests.get("fixtures")
+    if not fixtures or not isinstance(fixture_digests, dict):
+        raise DigestMismatchError("plan.json missing prepared fixture digests")
+    for fx in fixtures:
+        fx_id = fx.get("id")
+        fx_path = Path(str(fx.get("path", "")))
+        expected_fx = fixture_digests.get(fx_id)
+        if not isinstance(expected_fx, dict):
+            raise DigestMismatchError(f"fixture {fx_id!r} missing from prepared digests manifest")
+        expected_sha = expected_fx.get("sha256")
+        expected_bytes = expected_fx.get("bytes")
+        if not _is_hex64(expected_sha) or expected_sha != fx.get("sha256"):
+            raise DigestMismatchError(f"fixture {fx_id!r} digest entry disagrees with fixtures[]")
+        if not fx_path.is_file():
+            raise DigestMismatchError(f"prepared fixture missing on disk: {fx_path}")
+        actual_bytes = fx_path.stat().st_size
+        if actual_bytes != expected_bytes or actual_bytes != fx.get("bytes"):
+            raise DigestMismatchError(
+                f"fixture {fx_id!r} size mismatch: on disk {actual_bytes} != prepared {expected_bytes}"
+            )
+        actual_sha = _file_sha256(fx_path)
+        if actual_sha != expected_sha:
+            raise DigestMismatchError(
+                f"fixture {fx_id!r} SHA-256 mismatch: on disk {actual_sha} != prepared {expected_sha}"
+            )
+
+    # 2. Verify Bare adapter script digest.
+    expected_adapter_sha = digests.get("bare_adapter_sha256")
+    if not _is_hex64(expected_adapter_sha):
+        raise DigestMismatchError("prepared manifest missing bare_adapter_sha256")
+    actual_adapter_sha = _file_sha256(p2p_range_16m.BARE_ADAPTER)
+    if actual_adapter_sha != expected_adapter_sha:
+        raise DigestMismatchError(
+            f"bare_receiver.mjs SHA-256 mismatch: {actual_adapter_sha} != prepared {expected_adapter_sha}"
+        )
+
+    # 3. Verify Bare binary digest (whenever JS arm is present, or Bare binary was prepared/requested).
+    js_present = bool((builds.get("js") or {}).get("present"))
+    expected_bare_sha = digests.get("bare_bin_sha256")
+    bare_candidate = bare_bin or cfg.get("bare_bin")
+    resolved_bare: Path | None = None
+    if js_present or expected_bare_sha or bare_candidate:
+        if not _is_hex64(expected_bare_sha):
+            raise DigestMismatchError("bare_bin was not hashed in prepared manifest")
+        if js_present and (builds.get("js") or {}).get("artifact_sha256") != expected_bare_sha:
+            raise DigestMismatchError("builds.js.artifact_sha256 disagrees with digests.bare_bin_sha256")
+        try:
+            resolved_bare = p2p_range_16m.resolve_bare_binary(explicit=bare_candidate)
+        except FileNotFoundError as exc:
+            raise DigestMismatchError(f"prepared Bare binary unavailable: {exc}") from exc
+        actual_bare_sha = _file_sha256(resolved_bare)
+        if actual_bare_sha != expected_bare_sha:
+            raise DigestMismatchError(
+                f"Bare binary SHA-256 mismatch for {resolved_bare}: "
+                f"{actual_bare_sha} != prepared {expected_bare_sha}"
+            )
+
+    # 4. Verify Rust serve binary digest.
+    rust_present = bool((builds.get("rust") or {}).get("present"))
+    expected_rust_sha = digests.get("rust_serve_bin_sha256")
+    rust_serve_candidate = rust_serve_bin or cfg.get("rust_serve_bin")
+    resolved_rust_serve: Path | None = None
+    if rust_present:
+        if not _is_hex64(expected_rust_sha):
+            raise DigestMismatchError("prepared manifest missing rust_serve_bin_sha256 for rust arm")
+        if (builds.get("rust") or {}).get("artifact_sha256") != expected_rust_sha:
+            raise DigestMismatchError("builds.rust.artifact_sha256 disagrees with digests.rust_serve_bin_sha256")
+        if not rust_serve_candidate:
+            raise DigestMismatchError("rust_serve_bin missing for prepared rust arm")
+        cand_path = Path(rust_serve_candidate).expanduser().resolve()
+        if not cand_path.is_file() or not os.access(cand_path, os.X_OK):
+            raise DigestMismatchError(f"rust_serve_bin is not an executable file: {cand_path}")
+        if any(part.lower() == "debug" for part in cand_path.parts):
+            raise DigestMismatchError(f"refusing debug rust_serve_bin path: {cand_path}")
+        actual_rust_sha = _file_sha256(cand_path)
+        if actual_rust_sha != expected_rust_sha:
+            raise DigestMismatchError(
+                f"rust_serve_bin SHA-256 mismatch for {cand_path}: "
+                f"{actual_rust_sha} != prepared {expected_rust_sha}"
+            )
+        resolved_rust_serve = cand_path
+    elif rust_serve_bin:
+        raise DigestMismatchError("rust_serve_bin passed at run time, but rust arm was not prepared")
+
+    # 5. Verify optional Rust seed binary digest.
+    expected_seed_sha = digests.get("rust_seed_bin_sha256")
+    rust_seed_candidate = rust_seed_bin or cfg.get("rust_seed_bin")
+    resolved_rust_seed: Path | None = None
+    if expected_seed_sha is not None:
+        if not _is_hex64(expected_seed_sha):
+            raise DigestMismatchError("prepared manifest has invalid rust_seed_bin_sha256")
+        if not rust_seed_candidate:
+            raise DigestMismatchError("rust_seed_bin was prepared but path is missing")
+        seed_path = Path(rust_seed_candidate).expanduser().resolve()
+        if not seed_path.is_file() or not os.access(seed_path, os.X_OK):
+            raise DigestMismatchError(f"rust_seed_bin is not an executable file: {seed_path}")
+        actual_seed_sha = _file_sha256(seed_path)
+        if actual_seed_sha != expected_seed_sha:
+            raise DigestMismatchError(
+                f"rust_seed_bin SHA-256 mismatch for {seed_path}: "
+                f"{actual_seed_sha} != prepared {expected_seed_sha}"
+            )
+        resolved_rust_seed = seed_path
+    elif rust_seed_candidate:
+        raise DigestMismatchError(
+            f"rust_seed_bin {rust_seed_candidate} was not prepared and hashed at prepare time"
+        )
+
+    return {
+        "bare_bin": resolved_bare,
+        "rust_serve_bin": resolved_rust_serve,
+        "rust_seed_bin": resolved_rust_seed,
     }
 
 
@@ -200,10 +401,11 @@ def cmd_prepare(args: argparse.Namespace) -> int:
     }
     plan_body["sha256"] = plan_sha256(plan_body)
 
-    builds = _collect_builds(
+    builds, resolved_paths, binary_digests = _collect_builds(
         arms=arms,
         bare_bin=args.bare_bin,
         rust_serve_bin=args.rust_serve_bin,
+        rust_seed_bin=args.rust_seed_bin,
         rust_repo=args.rust_repo,
     )
     affinity_cpus = _parse_cpus(args.cpus)
@@ -237,9 +439,23 @@ def cmd_prepare(args: argparse.Namespace) -> int:
         "fixtures": [fixture],
         "preflight": preflight,
         "config": {
-            "bare_bin": args.bare_bin,
-            "rust_serve_bin": args.rust_serve_bin,
-            "rust_seed_bin": args.rust_seed_bin,
+            "bare_bin": str(resolved_paths["bare_bin"]) if resolved_paths["bare_bin"] else None,
+            "rust_serve_bin": (
+                str(resolved_paths["rust_serve_bin"]) if resolved_paths["rust_serve_bin"] else None
+            ),
+            "rust_seed_bin": (
+                str(resolved_paths["rust_seed_bin"]) if resolved_paths["rust_seed_bin"] else None
+            ),
+        },
+        "digests": {
+            **binary_digests,
+            "fixtures": {
+                fixture["id"]: {
+                    "path": fixture["path"],
+                    "bytes": fixture["bytes"],
+                    "sha256": fixture["sha256"],
+                }
+            },
         },
     }
     plan_path = out_dir / "plan.json"
@@ -250,6 +466,7 @@ def cmd_prepare(args: argparse.Namespace) -> int:
         "plan_path": str(plan_path),
         "plan_sha256": plan_body["sha256"],
         "fixture_sha256": fixture["sha256"],
+        "digests": prepared["digests"],
         "preflight_quiet": preflight["quiet"],
         "preflight_failures": preflight["gate_failures"],
     }))
@@ -262,27 +479,29 @@ def cmd_run(args: argparse.Namespace) -> int:
     if not plan_path.is_file():
         raise SystemExit(f"plan.json not found in {out_dir}; run `prepare` first")
     prepared = json.loads(plan_path.read_text(encoding="utf-8"))
+    try:
+        verified_bins = verify_prepared_digests(
+            prepared,
+            bare_bin=args.bare_bin,
+            rust_serve_bin=args.rust_serve_bin,
+            rust_seed_bin=args.rust_seed_bin,
+        )
+    except DigestMismatchError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+
     plan = prepared["plan"]
     fixture = prepared["fixtures"][0]
     ex_rules = plan["exclusion_rules"]
-    cfg = prepared.get("config") or {}
-    bare_bin = Path(args.bare_bin or cfg["bare_bin"]) if (args.bare_bin or cfg.get("bare_bin")) else None
-    rust_serve_bin = (
-        Path(args.rust_serve_bin or cfg["rust_serve_bin"])
-        if (args.rust_serve_bin or cfg.get("rust_serve_bin"))
-        else None
-    )
-    rust_seed_bin = (
-        Path(args.rust_seed_bin or cfg["rust_seed_bin"])
-        if (args.rust_seed_bin or cfg.get("rust_seed_bin"))
-        else None
-    )
+    bare_bin = verified_bins["bare_bin"]
+    rust_serve_bin = verified_bins["rust_serve_bin"]
+    rust_seed_bin = verified_bins["rust_seed_bin"]
     affinity_prefix = (prepared.get("target") or {}).get("affinity", {}).get("command_prefix") or []
     telemetry_path = out_dir / "telemetry.jsonl"
     if telemetry_path.exists():
         telemetry_path.unlink()
 
-    # Mandatory negative controls run once per benchmark batch before timed trials.
+    # Mandatory same-range positive + negative controls run once per batch before timed trials.
     neg_result = p2p_range_16m.run_negative_controls(
         fixture=fixture,
         bare_bin=bare_bin,
@@ -290,6 +509,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         timeout_s=args.timeout,
     )
     neg_summary = {
+        "positive_control_ok": bool(neg_result.get("positive_control_ok", True)),
         "wrong_hash_rejected": bool(neg_result["wrong_hash_rejected"]),
         "seeder_offline_rejected": bool(neg_result["seeder_offline_rejected"]),
     }
@@ -304,6 +524,15 @@ def cmd_run(args: argparse.Namespace) -> int:
 
     trials: list[dict[str, Any]] = []
     otava_records: list[dict[str, Any]] = []
+    aborted = False
+    abort_reason: str | None = None
+    abort_exit_code: int | None = None
+    seeder_teardown: dict[str, Any] = {
+        "returncode": None,
+        "killed": False,
+        "stray_processes_killed": False,
+        "stderr": "",
+    }
     try:
         arms = list(prepared.get("arms") or ["js"])
         # Warmups (recorded with warmup=True, never included in summary stats).
@@ -378,8 +607,12 @@ def cmd_run(args: argparse.Namespace) -> int:
                         timestamp_s=int(time.time()),
                     )
                 )
+    except hostguard.BusyHost as exc:
+        aborted = True
+        abort_reason = str(exc)
+        abort_exit_code = hostguard.EXIT_BUSY
     finally:
-        p2p_range_16m.stop_process(seeder_proc)
+        seeder_teardown = p2p_range_16m.stop_process(seeder_proc)
 
     runs_jsonl_path = out_dir / "runs.jsonl"
     with open(runs_jsonl_path, "w", encoding="utf-8") as handle:
@@ -407,7 +640,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         "run_id": prepared["run_id"],
         "created_utc": prepared["created_utc"],
         "profile": prepared["profile"],
-        "outcome": "passed",
+        "outcome": "aborted" if aborted else "passed",
         "plan": plan,
         "builds": prepared["builds"],
         "target": prepared["target"],
@@ -427,7 +660,31 @@ def cmd_run(args: argparse.Namespace) -> int:
         allow_smoke=not require_full,
         bootstrap_resamples=args.resamples,
     )
-    record["outcome"] = "passed" if audit["ok"] else "failed"
+    run_errors = list(audit["errors"])
+    if aborted and abort_reason:
+        run_errors.insert(0, abort_reason)
+
+    seeder_failed = (
+        seeder_teardown["killed"]
+        or seeder_teardown["stray_processes_killed"]
+        or (seeder_teardown["returncode"] not in (0, None))
+    )
+    if seeder_failed:
+        run_errors.append(
+            f"seeder_teardown_failed: rc={seeder_teardown['returncode']}, "
+            f"killed={seeder_teardown['killed']}, "
+            f"stray={seeder_teardown['stray_processes_killed']}"
+        )
+
+    if aborted:
+        record["outcome"] = "aborted"
+        exit_code = abort_exit_code if abort_exit_code is not None else hostguard.EXIT_BUSY
+    elif audit["ok"] and not seeder_failed:
+        record["outcome"] = "passed"
+        exit_code = 0
+    else:
+        record["outcome"] = "failed"
+        exit_code = 1
 
     bench_path = out_dir / "BENCH.v1.json"
     bench_path.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
@@ -435,13 +692,16 @@ def cmd_run(args: argparse.Namespace) -> int:
         "event": "run_complete",
         "run_id": record["run_id"],
         "outcome": record["outcome"],
+        "aborted": aborted,
+        "abort_reason": abort_reason,
+        "completed_trials": len(trials),
         "bench_path": str(bench_path),
         "runs_jsonl": str(runs_jsonl_path),
         "negative_controls": neg_summary,
         "gates": audit["gates"],
-        "errors": audit["errors"],
+        "errors": run_errors,
     }))
-    return 0 if audit["ok"] else 1
+    return exit_code
 
 
 def cmd_verify(args: argparse.Namespace) -> int:

@@ -101,16 +101,38 @@ def _descendant_pids_linux(root_pid: int, proc_root: str = "/proc") -> list[int]
     return seen
 
 
+def _darwin_fd_count(pid: int) -> int | None:
+    """Count open file descriptors on macOS via libproc PROC_PIDLISTFDS."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        libproc = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+        libproc.proc_pidinfo.argtypes = [
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_uint64,
+            ctypes.c_void_p,
+            ctypes.c_int,
+        ]
+        libproc.proc_pidinfo.restype = ctypes.c_int
+        nbytes = libproc.proc_pidinfo(int(pid), 1, 0, None, 0)  # 1 = PROC_PIDLISTFDS
+        if nbytes <= 0:
+            return None
+        return nbytes // 8  # sizeof(struct proc_fdinfo) == 8
+    except OSError:
+        return None
+
+
 def count_open_fds(pid: int, proc_root: str = "/proc") -> int | None:
-    """Count open file descriptors for a single PID (Linux `/proc/<pid>/fd`)."""
+    """Count open file descriptors for a single PID (Linux `/proc/<pid>/fd` or macOS libproc)."""
     if sys.platform == "linux" or proc_root != "/proc":
         fd_dir = Path(proc_root) / str(pid) / "fd"
         try:
             return sum(1 for _ in fd_dir.iterdir())
         except OSError:
             return None
-    # On macOS, /dev/fd is only for self; return None for external processes
-    # unless lsof is explicitly invoked by caller.
+    if sys.platform == "darwin":
+        return _darwin_fd_count(pid)
     return None
 
 
@@ -156,7 +178,7 @@ def _darwin_usage(pid: int) -> dict[str, Any] | None:
             "pss_bytes": int(info.phys_footprint),
             "private_dirty_bytes": int(info.phys_footprint),
             "threads": None,
-            "fd_count": None,
+            "fd_count": _darwin_fd_count(pid),
         }
     except OSError:
         return None

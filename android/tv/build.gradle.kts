@@ -110,7 +110,17 @@ abstract class TvCargoTask @Inject constructor(private val exec: ExecOperations)
             if (isArmv7) {
                 // Pin ARMv7-A + Thumb + NEON at API 29 so compiler-cache shims cannot let cc-rs
                 // fall back to --target=arm-none-linux-android (ARMv4T, 0-byte lock-free atomics).
-                val cFlags = "--target=armv7a-linux-androideabi29 -march=armv7-a -mthumb -mfpu=neon -ffile-prefix-map=$home=~"
+                val cFlags = buildList {
+                    add("--target=armv7a-linux-androideabi29")
+                    add("-march=armv7-a")
+                    add("-mthumb")
+                    add("-mfpu=neon")
+                    val remapHome = home?.takeIf { it.isNotBlank() }
+                    if (remapHome != null) {
+                        add("'-ffile-prefix-map=${remapHome.replace("'", "'\\''")}=~'")
+                    }
+                }.joinToString(" ")
+                environment("CC_SHELL_ESCAPED_FLAGS", "1")
                 environment("CFLAGS_$tripleEnv", cFlags)
                 environment("CXXFLAGS_$tripleEnv", cFlags)
             }

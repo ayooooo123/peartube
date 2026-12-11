@@ -196,7 +196,7 @@ class AudioStreamCache(
         var resolvedUrl: String
         var alreadyComplete = false
         try {
-            conn = (URL(url).openConnection() as HttpURLConnection).apply {
+            conn = FreshSessionNetwork.openFreshSessionConnection(URL(url)).apply {
                 requestMethod = "GET"
                 connectTimeout = CONNECT_TIMEOUT_MS
                 readTimeout = READ_TIMEOUT_MS
@@ -345,7 +345,7 @@ class AudioStreamCache(
         if (expected <= 0) return null
         var conn: HttpURLConnection? = null
         return try {
-            conn = (URL(url).openConnection() as HttpURLConnection).apply {
+            conn = FreshSessionNetwork.openFreshSessionConnection(URL(url)).apply {
                 requestMethod = "GET"
                 connectTimeout = CONNECT_TIMEOUT_MS
                 readTimeout = READ_TIMEOUT_MS
@@ -474,7 +474,7 @@ class AudioStreamCache(
     private fun fetchSmallBytes(url: String, userAgent: String, maxBytes: Int): ByteArray? {
         var conn: HttpURLConnection? = null
         return try {
-            conn = (URL(url).openConnection() as HttpURLConnection).apply {
+            conn = FreshSessionNetwork.openFreshSessionConnection(URL(url)).apply {
                 requestMethod = "GET"
                 connectTimeout = CONNECT_TIMEOUT_MS
                 readTimeout = READ_TIMEOUT_MS
@@ -571,7 +571,7 @@ class AudioStreamCache(
                     }
                     var conn: HttpURLConnection? = null
                     try {
-                        conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                        conn = FreshSessionNetwork.openFreshSessionConnection(URL(url)).apply {
                             requestMethod = "GET"
                             connectTimeout = CONNECT_TIMEOUT_MS
                             readTimeout = READ_TIMEOUT_MS

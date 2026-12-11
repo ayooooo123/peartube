@@ -578,7 +578,7 @@ internal object LocalStreamProxy {
         var method = initialMethod
         var redirects = 0
         while (true) {
-            val conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+            val conn = FreshSessionNetwork.openFreshSessionConnection(URL(currentUrl)).apply {
                 requestMethod = method
                 connectTimeout = CONNECT_TIMEOUT_MS
                 readTimeout = READ_TIMEOUT_MS

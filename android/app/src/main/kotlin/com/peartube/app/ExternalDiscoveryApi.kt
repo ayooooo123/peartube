@@ -192,6 +192,9 @@ const val YT_IOS_USER_AGENT =
 const val YT_ANDROID_VR_USER_AGENT =
     "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
 
+const val YT_TV_EMBEDDED_USER_AGENT =
+    "Mozilla/5.0 (PlayStation; PlayStation 4/12.00) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.0 Safari/605.1.15"
+
 data class ResolvedAudioStream(
     val videoId: String,
     val streamUrl: String,
@@ -2423,6 +2426,26 @@ object ExternalDiscoveryApi {
                 "androidSdkVersion" to 32,
             ),
         ),
+        // Embedded/TV players run inside trusted host apps and rarely see the
+        // visitor sign-in wall, so they extend the ladder on flagged routes.
+        YtAudioClientProfile(
+            nameId = "85",
+            clientName = "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
+            clientVersion = "2.0",
+            userAgent = YT_TV_EMBEDDED_USER_AGENT,
+            extraFields = mapOf(
+                "clientScreen" to "EMBED",
+            ),
+        ),
+        YtAudioClientProfile(
+            nameId = "56",
+            clientName = "WEB_EMBEDDED_PLAYER",
+            clientVersion = "1.20250310.01.00",
+            userAgent = YT_TV_EMBEDDED_USER_AGENT,
+            extraFields = mapOf(
+                "clientScreen" to "EMBED",
+            ),
+        ),
     )
 
     private suspend fun tryYouTubeAudioPlayerLadder(
@@ -2580,6 +2603,22 @@ object ExternalDiscoveryApi {
                         source = AudioStreamSource.YOUTUBE,
                         reason = outcome.errorMessage,
                     )
+                    // Fresh-session retry: the active route just saw a visitor
+                    // check, so present a brand-new session (fresh visitorData,
+                    // new sockets, rotated source address) instead of hammering
+                    // the same warmed-up connection.
+                    FreshSessionNetwork.rotateSourceAddress()
+                    val freshVisitor = fetchYouTubeVisitorData(cleanId, forceFresh = true)
+                    val freshToUse = freshVisitor.ifEmpty { visitorData }
+                    val (freshOutcome, freshVisitorOut) = tryYouTubeAudioPlayerLadder(cleanId, freshToUse)
+                    if (freshOutcome.stream != null) {
+                        outcome = freshOutcome
+                        nextVisitor = freshVisitorOut
+                    } else if (freshOutcome.networkBlocked) {
+                        outcome = freshOutcome
+                    }
+                    // Otherwise keep the original blocked outcome so the balancer
+                    // cooldown still applies.
                 } else if (outcome.stream == null && hadCachedVisitor) {
                     // Retry once with a fresh visitor_id only when the failure is not an egress bot-check.
                     val freshVisitor = fetchYouTubeVisitorData(cleanId, forceFresh = true)
@@ -6606,7 +6645,7 @@ object ExternalDiscoveryApi {
             var conn: HttpURLConnection? = null
             try {
                 if (isCancelled()) return@executeCancellableHttp null
-                conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                conn = FreshSessionNetwork.openFreshSessionConnection(URL(url)).apply {
                     requestMethod = "POST"
                     connectTimeout = connectTimeoutMs.coerceAtLeast(1)
                     readTimeout = readTimeoutMs.coerceAtLeast(1)
@@ -6667,7 +6706,7 @@ object ExternalDiscoveryApi {
                 if (isCancelled()) return@executeCancellableHttp null
                 var conn: HttpURLConnection? = null
                 try {
-                    conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+                    conn = FreshSessionNetwork.openFreshSessionConnection(URL(currentUrl)).apply {
                         requestMethod = "GET"
                         connectTimeout = connectTimeoutMs.coerceAtLeast(1)
                         readTimeout = readTimeoutMs.coerceAtLeast(1)

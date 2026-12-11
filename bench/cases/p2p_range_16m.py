@@ -90,15 +90,16 @@ def file_range_sha256(path: Path, start: int, length: int) -> str:
     return hasher.hexdigest()
 
 
-def resolve_bare_binary(repo_root: Path = REPO_ROOT, explicit: str | None = None) -> Path:
+def resolve_bare_binary(repo_root: Path | None = None, explicit: str | None = None) -> Path:
     """Resolve the repository's actual pinned `bare` binary (never Node.js)."""
+    root = REPO_ROOT if repo_root is None else repo_root
     candidates: list[Path] = []
     if explicit:
         candidates.append(Path(explicit))
     env_bare = os.environ.get("PEARTUBE_BARE_BIN")
     if env_bare:
         candidates.append(Path(env_bare))
-    candidates.append(repo_root / "node_modules" / ".bin" / "bare")
+    candidates.append(root / "node_modules" / ".bin" / "bare")
     which_bare = shutil.which("bare")
     if which_bare:
         candidates.append(Path(which_bare))
@@ -189,7 +190,21 @@ def _run_verifier_subprocess(
             f"verifier subprocess ({mode}) produced no JSON (rc={proc.returncode}): "
             f"{proc.stderr[-600:]}"
         )
-    return json.loads(lines[-1])
+    result = json.loads(lines[-1])
+    result["returncode"] = proc.returncode
+    if proc.returncode != 0:
+        errs = list(result.get("errors") or [])
+        stderr_tail = proc.stderr[-600:].strip()
+        note = f" ({stderr_tail})" if stderr_tail else ""
+        errs.append(f"verifier_subprocess_nonzero_exit ({mode}): rc={proc.returncode}{note}")
+        result["errors"] = errs
+        if mode == "positive":
+            result["ok"] = False
+        else:
+            result["rejected"] = False
+        if not result.get("failure_code"):
+            result["failure_code"] = "verifier_nonzero_exit"
+    return result
 
 
 def start_seeder(

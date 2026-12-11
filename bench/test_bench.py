@@ -510,6 +510,18 @@ class TestHostguardAndTelemetry(unittest.TestCase):
             self.assertEqual(snap_partial["pids"], [100, 101])
             self.assertIsNone(snap_partial["fd_count"])
 
+            # Missing stat on a discovered child PID MUST fail closed (return None, never partial FDs).
+            (proc / "101" / "fd").mkdir()
+            (proc / "101" / "stat").unlink()
+            snap_stat_missing = telemetry.sample_process_tree(
+                100,
+                exclude_pids={200},
+                proc_root=str(proc),
+                ticks_per_second=100,
+                page_size=4096,
+            )
+            self.assertIsNone(snap_stat_missing)
+
     def test_process_tree_sampler_requires_both_start_and_end_snapshots(self) -> None:
         s1 = {
             "ts": 1.0,
@@ -1255,37 +1267,50 @@ class TestCliSubcommands(unittest.TestCase):
             self.assertNotEqual(prep_dbg.returncode, 0)
             self.assertIn("debug", prep_dbg.stderr.lower())
 
-            # Rust-only prepare MUST still require and bind Bare digest for mandatory controls.
-            rust_only_no_bare = subprocess.run(
-                [
-                    sys.executable,
-                    str(REPO_ROOT / "bench" / "run.py"),
-                    "prepare",
-                    "--out",
-                    str(tmp_path / "rust-only-nobare"),
-                    "--profile",
-                    "nuc-smoke",
-                    "--arms",
-                    "rust",
-                    "--pairs",
-                    "1",
-                    "--warmups",
-                    "0",
-                    "--fixture-bytes",
-                    str(64 * 1024),
-                    "--rust-serve-bin",
-                    str(fake_rust),
-                    "--preflight-window",
-                    "0.05",
-                ],
-                cwd=str(REPO_ROOT),
-                env={**os.environ, "PATH": "/usr/bin:/bin", "PEARTUBE_BARE_BIN": ""},
-                capture_output=True,
-                text=True,
-                timeout=20,
-            )
-            self.assertNotEqual(rust_only_no_bare.returncode, 0)
-            self.assertIn("pinned bare binary is required", rust_only_no_bare.stderr.lower())
+            # Rust-only prepare MUST still require and bind Bare digest for mandatory controls,
+            # isolated from any installed repo node_modules/.bin/bare and PATH.
+            empty_repo = tmp_path / "empty-repo"
+            empty_repo.mkdir()
+            with (
+                mock.patch.object(p2p_range_16m, "REPO_ROOT", empty_repo),
+                mock.patch.dict(os.environ, {"PATH": "", "PEARTUBE_BARE_BIN": ""}),
+                mock.patch.object(shutil, "which", return_value=None),
+            ):
+                with self.assertRaises(SystemExit) as cm:
+                    bench_run.main([
+                        "prepare",
+                        "--out",
+                        str(tmp_path / "rust-only-nobare"),
+                        "--profile",
+                        "nuc-smoke",
+                        "--arms",
+                        "rust",
+                        "--pairs",
+                        "1",
+                        "--warmups",
+                        "0",
+                        "--fixture-bytes",
+                        str(64 * 1024),
+                        "--rust-serve-bin",
+                        str(fake_rust),
+                        "--preflight-window",
+                        "0.05",
+                    ])
+            self.assertIn("pinned bare binary is required", str(cm.exception).lower())
+
+            # Positive check: an installed node_modules/.bin/bare under a repo root IS resolved,
+            # confirming the negative check above truly isolated repo_root.
+            installed_repo = tmp_path / "installed-repo"
+            installed_bare = installed_repo / "node_modules" / ".bin" / "bare"
+            installed_bare.parent.mkdir(parents=True)
+            installed_bare.write_text("#!/bin/sh\necho 'v1.38.0'\n", encoding="utf-8")
+            installed_bare.chmod(0o755)
+            with (
+                mock.patch.object(p2p_range_16m, "REPO_ROOT", installed_repo),
+                mock.patch.dict(os.environ, {"PATH": "", "PEARTUBE_BARE_BIN": ""}),
+                mock.patch.object(shutil, "which", return_value=None),
+            ):
+                self.assertEqual(p2p_range_16m.resolve_bare_binary(), installed_bare.resolve())
 
             rust_only_out = tmp_path / "rust-only-ok"
             prep_rust_only = subprocess.run(
@@ -1868,6 +1893,52 @@ sys.exit({exit_code})
                 any("record outcome is 'failed'" in e for e in audit["errors"]),
                 audit["errors"],
             )
+
+    def test_verifier_subprocess_nonzero_exit_never_accepts_control_or_positive_json(self) -> None:
+        # Even if stdout printed ok=True or rejected=True, a nonzero verifier exit code MUST fail closed.
+        pos_completed = subprocess.CompletedProcess(
+            args=["verifier"],
+            returncode=2,
+            stdout=json.dumps({"ok": True, "errors": [], "proof": {}, "metrics": {}, "parity": {}}) + "\n",
+            stderr="fatal verifier teardown error",
+        )
+        with mock.patch.object(subprocess, "run", return_value=pos_completed):
+            pos_res = p2p_range_16m._run_verifier_subprocess(
+                url="http://127.0.0.1:1/blob",
+                start=0,
+                expected_bytes=1024,
+                total_size=1024,
+                expected_sha256="a" * 64,
+                mode="positive",
+            )
+        self.assertFalse(pos_res["ok"])
+        self.assertEqual(pos_res["returncode"], 2)
+        self.assertTrue(
+            any("verifier_subprocess_nonzero_exit (positive): rc=2" in e for e in pos_res["errors"]),
+            pos_res["errors"],
+        )
+
+        ctrl_completed = subprocess.CompletedProcess(
+            args=["verifier"],
+            returncode=3,
+            stdout=json.dumps({"control": "wrong_hash", "rejected": True, "errors": []}) + "\n",
+            stderr="crash after stdout",
+        )
+        with mock.patch.object(subprocess, "run", return_value=ctrl_completed):
+            ctrl_res = p2p_range_16m._run_verifier_subprocess(
+                url="http://127.0.0.1:1/blob",
+                start=0,
+                expected_bytes=1024,
+                total_size=1024,
+                expected_sha256="a" * 64,
+                mode="wrong-hash",
+            )
+        self.assertFalse(ctrl_res["rejected"])
+        self.assertEqual(ctrl_res["returncode"], 3)
+        self.assertTrue(
+            any("verifier_subprocess_nonzero_exit (wrong-hash): rc=3" in e for e in ctrl_res["errors"]),
+            ctrl_res["errors"],
+        )
 
 
 if __name__ == "__main__":

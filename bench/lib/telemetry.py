@@ -232,8 +232,9 @@ def sample_process_tree(
         stat_path = Path(proc_root) / str(pid) / "stat"
         try:
             st = parse_proc_stat(stat_path.read_text(encoding="utf-8"), hz, pg)
-        except OSError:
-            continue
+        except (OSError, ValueError, IndexError):
+            # Fail closed: never report remaining PIDs' CPU/memory/FD totals as a complete tree sample.
+            return None
         sampled_pids.append(pid)
         user_s += st["user_s"]
         system_s += st["system_s"]

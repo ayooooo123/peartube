@@ -1119,22 +1119,15 @@ fun SettingsScreen(model: AppModel) {
                                             )
                                             if (staged.copyBytes > 0L) {
                                                 StagedFilesRow(
-                                                    text = "${formatBytes(staged.copyBytes)} are copies of items already in your library.",
+                                                    text = "${formatBytes(staged.copyBytes)} also stored in full in your library.",
                                                     action = "Delete Copies",
                                                     onClick = { model.dropStagedCopies() },
                                                 )
                                             }
-                                            if (staged.removedBytes > 0L) {
-                                                StagedFilesRow(
-                                                    text = "${formatBytes(staged.removedBytes)} belong to items you removed from your library.",
-                                                    action = "Delete",
-                                                    onClick = { model.dropStagedCopies(removed = true) },
-                                                )
-                                            }
-                                            val kept = staged.bytes - staged.copyBytes - staged.removedBytes
+                                            val kept = staged.bytes - staged.copyBytes
                                             if (kept > 0L) {
                                                 Text(
-                                                    text = "${formatBytes(kept)} are the only copies of saved items, so they stay.",
+                                                    text = "${formatBytes(kept)} kept because no complete library copy was found on this device.",
                                                     color = Dim,
                                                     fontSize = 12.sp,
                                                     lineHeight = 16.sp,

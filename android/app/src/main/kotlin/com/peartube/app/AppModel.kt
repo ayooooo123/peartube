@@ -6821,11 +6821,11 @@ class AppModel(private val app: Application) {
         }
     }
 
-    /** Deletes downloaded source files: copies of items the library holds whole, or with [removed] files of removed items. */
-    fun dropStagedCopies(removed: Boolean = false) {
+    /** Deletes staged copies only when the library holds the whole file on this device. */
+    fun dropStagedCopies() {
         scope.launch {
             try {
-                val res = if (removed) worker.stagedCopies(dropRemoved = true) else worker.stagedCopies(drop = true)
+                val res = worker.stagedCopies(drop = true)
                 notice.value = "Freed ${formatBytes(res?.droppedBytes ?: 0L)} of downloaded files"
                 stagedCopies.value = worker.stagedCopies()
                 if (storageBreakdown.value != null) inspectStorageBreakdown()

@@ -47,6 +47,7 @@ test(
       await pub.close().catch(() => {})
       await testnet.destroy()
     })
+    assert.equal(typeof viewer.pin, 'function', 'the viewer supports saved downloads')
     const saved = await pub.publish(
       { id: 'imdb:tt9200001', title: 'Saved Film' },
       Readable.from([randomBytes(VIDEO_BYTES)])
@@ -176,7 +177,7 @@ test(
 )
 
 test(
-  'a nameless core this node wrote and no channel uses is cache; a named upload in progress is not',
+  'Clear Cache preserves writable cores even when the catalog does not list them',
   { timeout: 180_000 },
   async (t) => {
     const testnet = await createTestnet(3)
@@ -193,17 +194,17 @@ test(
       await core.close()
       return hex
     }
-    // An older build's leftover: writable, nameless, in no channel.
+    // The channel may still reference this core even if its announce is not visible locally.
     const leftover = await writeCore({ keyPair: hypercoreCrypto.keyPair() })
     // Today's uploads are named `video:…` and stay writable until the announce lands.
     const upload = await writeCore({ name: 'video:in-progress' })
 
     node.setCacheMaxBytes(100 * MiB)
     await node.enforceCacheCeiling()
-    assert.equal(node.status().cachedBytes, VIDEO_BYTES, 'only the leftover counts as cache')
+    assert.equal(node.status().cachedBytes, 0, 'neither writable core counts as cache')
     await node.clearCache()
     assert.equal(node.status().cachedBytes, 0)
-    assert.equal(await blocksOf(node, leftover), 0, 'Clear cache reaches the leftover')
+    assert.equal(await blocksOf(node, leftover), 3, 'Clear Cache preserves the nameless core')
     assert.equal(await blocksOf(node, upload), 3, 'the named upload is untouched')
   }
 )
@@ -233,6 +234,7 @@ test(
       rmSync(legacyDir, { recursive: true, force: true })
       rmSync(nestingDir, { recursive: true, force: true })
     })
+    assert.equal(typeof node.reclaimLegacyStorage, 'function', 'the node supports legacy reclaim')
 
     const res = await node.reclaimLegacyStorage({ legacyDirs: [legacyDir, nestingDir, activeDir] })
     assert.equal(res.migrated, 2, `both owned films copied (${JSON.stringify(res)})`)

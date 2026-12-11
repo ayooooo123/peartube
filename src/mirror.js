@@ -7,7 +7,24 @@
 //   - Recruits existing HiveRelays (`hiverelay-seed`) via HTTP `/seed-core` and P2P `hiverelay-seed` DHT as supplemental seeders
 //   - Checks that held public files are media before global search offers them (`media-check`)
 //   - Dynamically loads custom user plugins dropped into `/data/plugins/*.mjs` or `*.js`
-import { closeSync, createReadStream, existsSync, fstatSync, mkdirSync, openSync, readSync, readdirSync, readFileSync, renameSync, rmdirSync, statSync, statfsSync, unlinkSync, writeFileSync } from 'node:fs'
+import {
+  closeSync,
+  createReadStream,
+  existsSync,
+  fstatSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmdirSync,
+  statSync,
+  statfsSync,
+  unlinkSync,
+  writeFileSync
+} from 'node:fs'
 import { basename, dirname, extname, join, resolve, sep } from 'node:path'
 import { createHash } from 'node:crypto'
 import b4a from 'b4a'
@@ -31,8 +48,12 @@ const LOSSY_FILE = /\.(mp3|aac|opus|wma)$/i
 // from the peers this node already has.
 const REPLICA_LOOKUP_AFTER_MS = 5000
 
-async function fetchJson (url, headers = {}) {
-  const res = await send(url, { headers: { accept: 'application/json', ...headers }, timeoutMs: 60_000, maxBytes: 8 * 1024 * 1024 })
+async function fetchJson(url, headers = {}) {
+  const res = await send(url, {
+    headers: { accept: 'application/json', ...headers },
+    timeoutMs: 60_000,
+    maxBytes: 8 * 1024 * 1024
+  })
   if (res.status < 200 || res.status >= 300) {
     const { host, pathname } = new URL(res.url)
     // Plugin errors are public on /v1/plugins: name the feed by host and path, never its query or credentials.
@@ -49,10 +70,13 @@ async function fetchJson (url, headers = {}) {
 // a compilation names a different artist on every track and a folder where only some rips carry a MusicBrainz id must
 // still be one album. `title` is the album on every track, the way an episode's title is its show's name: the clients
 // name a group from its first row, so a track's own name travels in `music` instead.
-function inferMediaMeta (filePath, sidecar = null, tags = null, album = null) {
+function inferMediaMeta(filePath, sidecar = null, tags = null, album = null) {
   const stem = basename(filePath, extname(filePath))
   if (sidecar && typeof sidecar.id === 'string' && ID.test(sidecar.id.toLowerCase())) {
-    return { id: sidecar.id.toLowerCase(), title: String(sidecar.title || stem).slice(0, MAX_TITLE) }
+    return {
+      id: sidecar.id.toLowerCase(),
+      title: String(sidecar.title || stem).slice(0, MAX_TITLE)
+    }
   }
   // A file in an album folder joins that album even when its own tags are missing or partial: its track number is
   // its own, else the leading number in its name ("03 - ..."), else the caller passes the position it sits at. A
@@ -61,7 +85,10 @@ function inferMediaMeta (filePath, sidecar = null, tags = null, album = null) {
   // No release means no album identity (no tag in the folder names one): `album.release` would print as "undefined".
   if (album?.release && (tags || album.tracks > 1 || album.pinned)) {
     const fromName = /^(\d{1,3})\b/.exec(stem)
-    const track = clamp(tags?.track, 1, 999) || clamp(fromName && Number(fromName[1]), 1, 999) || clamp(album.position, 1, 999)
+    const track =
+      clamp(tags?.track, 1, 999) ||
+      clamp(fromName && Number(fromName[1]), 1, 999) ||
+      clamp(album.position, 1, 999)
     if (track) {
       const disc = clamp(tags?.disc, 1, 99) || 1
       const se = `s${String(disc).padStart(2, '0')}e${String(track).padStart(2, '0')}`
@@ -69,28 +96,41 @@ function inferMediaMeta (filePath, sidecar = null, tags = null, album = null) {
       return {
         id: `${album.release}:${se}`,
         title: album.title,
-        music: { title: named, artist: tags?.artist || tags?.albumArtist || album.artist || undefined }
+        music: {
+          title: named,
+          artist: tags?.artist || tags?.albumArtist || album.artist || undefined
+        }
       }
     }
   }
   const imdb = stem.match(/\b(tt\d{6,10})\b/i)
   const ep = stem.match(/\bs(\d{2})e(\d{2,3})\b/i)
   if (imdb && ep) {
-    const cleanTitle = stem.replace(/\btt\d{6,10}\b/ig, '').replace(/\bs\d{2}e\d{2,3}\b/ig, '').replace(/[._-]+/g, ' ').trim()
+    const cleanTitle = stem
+      .replace(/\btt\d{6,10}\b/gi, '')
+      .replace(/\bs\d{2}e\d{2,3}\b/gi, '')
+      .replace(/[._-]+/g, ' ')
+      .trim()
     return { id: `imdb:${imdb[1].toLowerCase()}:s${ep[1]}e${ep[2]}`, title: cleanTitle || stem }
   }
   if (imdb) {
-    const cleanTitle = stem.replace(/\btt\d{6,10}\b/ig, '').replace(/[._-]+/g, ' ').trim()
+    const cleanTitle = stem
+      .replace(/\btt\d{6,10}\b/gi, '')
+      .replace(/[._-]+/g, ' ')
+      .trim()
     return { id: `imdb:${imdb[1].toLowerCase()}`, title: cleanTitle || stem }
   }
   const slug = stem.toLowerCase().replace(/[^a-z0-9]+/g, '')
-  const suffix = slug.length >= 4 ? slug.slice(0, 24) : createHash('sha256').update(stem).digest('hex').slice(0, 12)
+  const suffix =
+    slug.length >= 4
+      ? slug.slice(0, 24)
+      : createHash('sha256').update(stem).digest('hex').slice(0, 12)
   return { id: `clip:${suffix}`, title: stem.replace(/[._]+/g, ' ').trim() || stem }
 }
 
 // The id suffix is `s<disc>e<track>`: two digits each, three for a track, so an out-of-range or unparseable number
 // would produce an id `decodeOp` rejects and abort the whole scan. Clamp instead, and let `null` mean "not stated".
-const clamp = (v, lo, hi) => Number.isSafeInteger(v) && v >= lo ? Math.min(v, hi) : null
+const clamp = (v, lo, hi) => (Number.isSafeInteger(v) && v >= lo ? Math.min(v, hi) : null)
 
 // One album's identity, from every tagged file in its folder rather than from any single one of them.
 //
@@ -99,7 +139,7 @@ const clamp = (v, lo, hi) => Number.isSafeInteger(v) && v >= lo ? Math.min(v, hi
 // it is taken. Without one, the album's names and year are hashed; the year is the first four digits only, since a
 // reissue and a full date would otherwise split one album, and `albumKey` folds case, punctuation and accents so a
 // differently-typed folder still agrees.
-function albumIdentity (files) {
+function albumIdentity(files) {
   let mbid = null
   let discogs = null
   const names = new Map()
@@ -118,13 +158,22 @@ function albumIdentity (files) {
   // The most common album across the folder: a bonus track or a guest credit does not rename the release.
   const best = [...names.entries()].sort((a, b) => b[1] - a[1])[0]?.[0]
   if (!best && !mbid && !discogs) return null
-  const named = [...files].find(t => t && t.album && albumKey({ albumArtist: t.albumArtist || t.artist || '', album: t.album, year: t.year }) === best)
+  const named = [...files].find(
+    (t) =>
+      t &&
+      t.album &&
+      albumKey({ albumArtist: t.albumArtist || t.artist || '', album: t.album, year: t.year }) ===
+        best
+  )
   const release = mbid
     ? `mb:${mbid}`
     : discogs
       ? `discogs:r${discogs}`
       : `album:${createHash('sha256').update(best).digest('hex').slice(0, 20)}`
-  const title = [named?.albumArtist || named?.artist, named?.album].filter(Boolean).join(' · ').slice(0, MAX_TITLE)
+  const title = [named?.albumArtist || named?.artist, named?.album]
+    .filter(Boolean)
+    .join(' · ')
+    .slice(0, MAX_TITLE)
   // A track with no number of its own takes the place it sorts at, so a folder of untagged rips is still one album.
   return {
     release,
@@ -135,7 +184,7 @@ function albumIdentity (files) {
 
 // The release a folder is pinned to (`<folder>/.peartube-album.json` `{ release, title?, artist? }`), or null. Dot
 // names are skipped by the media walk, so the pin is never itself imported.
-function readAlbumPin (folder) {
+function readAlbumPin(folder) {
   try {
     const pin = JSON.parse(readFileSync(join(folder, ALBUM_PIN), 'utf8'))
     if (typeof pin?.release !== 'string' || !RELEASE_ID.test(pin.release)) return null
@@ -150,8 +199,11 @@ function readAlbumPin (folder) {
 }
 
 // Whether files can be created in `dir` (made if missing): a read-only bind mount reports as present but refuses writes.
-function writableDir (dir) {
-  const probe = join(dir, `.peartube-write-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`)
+function writableDir(dir) {
+  const probe = join(
+    dir,
+    `.peartube-write-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`
+  )
   try {
     mkdirSync(dir, { recursive: true })
     writeFileSync(probe, '')
@@ -162,7 +214,7 @@ function writableDir (dir) {
   }
 }
 
-export async function createMirrorHost ({
+export async function createMirrorHost({
   node,
   storage,
   acquirer,
@@ -203,55 +255,79 @@ export async function createMirrorHost ({
   const loopBackoff = new TaskBackoff({ maxDelay: 100, ref: false })
   const watchStateFile = join(storage, 'mirror-watch.json')
   let watchLedger = {}
-  try { watchLedger = JSON.parse(readFileSync(watchStateFile, 'utf8')) } catch {}
+  try {
+    watchLedger = JSON.parse(readFileSync(watchStateFile, 'utf8'))
+  } catch {}
   let closed = null // The close promise, set before the first plugin stops.
   let stopCaller = null // The plugin whose stop() the host is calling right now: the synchronous part of that call only.
   let othersStopped = null // What a close() call made in that part gets.
   const closeCallers = new Set() // The plugins that made such a call.
 
-  function saveWatchLedger () {
+  function saveWatchLedger() {
     writeFileSync(watchStateFile + '.tmp', JSON.stringify(watchLedger, null, 2), { mode: 0o600 })
     renameSync(watchStateFile + '.tmp', watchStateFile)
   }
 
-  function ctxFor (pluginName) {
+  function ctxFor(pluginName) {
     return {
       node,
       storage,
       acquirer,
-      async has ({ id = null, sha256 = null } = {}) {
+      async has({ id = null, sha256 = null } = {}) {
         if (acquirer) {
-          const active = acquirer.list().some(j =>
-            (j.status === 'queued' || j.status === 'copying' || j.status === 'running' || j.status === 'announcing' || j.status === 'done') &&
-            ((id && j.id === id) || (sha256 && j.sha256 === sha256))
-          )
+          const active = acquirer
+            .list()
+            .some(
+              (j) =>
+                (j.status === 'queued' ||
+                  j.status === 'copying' ||
+                  j.status === 'running' ||
+                  j.status === 'announcing' ||
+                  j.status === 'done') &&
+                ((id && j.id === id) || (sha256 && j.sha256 === sha256))
+            )
           if (active) return true
         }
         const entries = await node.search(id || null)
-        return entries.some(e => (id ? e.id === id : true) && (sha256 ? e.sha256 === sha256 : true) && (e.local || !sha256))
+        return entries.some(
+          (e) =>
+            (id ? e.id === id : true) &&
+            (sha256 ? e.sha256 === sha256 : true) &&
+            (e.local || !sha256)
+        )
       },
       // `existing`: the announce of a public copy another followed channel already publishes; the job copies that
       // core from peers and falls back to `source` (src/acquire.js `copyExisting`).
-      enqueue ({ id, title, source, channel = mirrorChannel, existing = null }) {
+      enqueue({ id, title, source, channel = mirrorChannel, existing = null }) {
         if (!acquirer) throw new Error('HTTP acquirer unavailable on this peer')
         const job = acquirer.add({ id, title, source, channel, plugin: pluginName, existing })
         onchange?.()
         return job
       },
-      async ingestStream ({ id, title, stream, private: isPrivate = false, music = null }) {
+      async ingestStream({ id, title, stream, private: isPrivate = false, music = null }) {
         const op = await node.put({ id, title, private: Boolean(isPrivate), music }, stream)
         await node.append(op)
         onchange?.()
         return op
       },
-      async repost (entry, { pin = false, channel = mirrorChannel, tracker = true } = {}) {
-        const op = { type: 'announce', id: entry.id, title: entry.title, size: entry.size, sha256: entry.sha256, blobs: entry.blobs, blob: entry.blob, ...(entry.epoch ? { epoch: entry.epoch } : {}), ...(entry.wrappedKey ? { wrappedKey: entry.wrappedKey } : {}) }
+      async repost(entry, { pin = false, channel = mirrorChannel, tracker = true } = {}) {
+        const op = {
+          type: 'announce',
+          id: entry.id,
+          title: entry.title,
+          size: entry.size,
+          sha256: entry.sha256,
+          blobs: entry.blobs,
+          blob: entry.blob,
+          ...(entry.epoch ? { epoch: entry.epoch } : {}),
+          ...(entry.wrappedKey ? { wrappedKey: entry.wrappedKey } : {})
+        }
         if (tracker || channel) await node.append(op)
         if (pin) await node.warm(op)
         onchange?.()
         return op
       },
-      async publishDirectory ({ sourceKey, title }) {
+      async publishDirectory({ sourceKey, title }) {
         const res = await node.publishSource({ sourceKey, title })
         onchange?.()
         return res
@@ -259,17 +335,18 @@ export async function createMirrorHost ({
     }
   }
 
-  function register (plugin) {
+  function register(plugin) {
     if (!plugin || typeof plugin.name !== 'string' || !plugin.name.trim()) {
       throw new Error('Mirror plugin requires a non-empty name')
     }
     const name = plugin.name.trim()
     plugins.set(name, plugin)
-    if (!stats.has(name)) stats.set(name, { runs: 0, lastRunAt: null, lastResult: null, lastError: null })
+    if (!stats.has(name))
+      stats.set(name, { runs: 0, lastRunAt: null, lastResult: null, lastError: null })
     return plugin
   }
 
-  async function run (name, payload = {}) {
+  async function run(name, payload = {}) {
     const plugin = plugins.get(name)
     if (!plugin) throw Object.assign(new Error(`Unknown mirror plugin: ${name}`), { status: 404 })
     if (typeof plugin.run !== 'function') throw new Error(`Plugin ${name} has no run handler`)
@@ -291,25 +368,33 @@ export async function createMirrorHost ({
   register({
     name: 'http-acquire',
     description: 'Durable HTTP/HTTPS stream acquirer backed by jobs.json',
-    async run (payload, ctx) {
+    async run(payload, ctx) {
       const { id, title, source, channel = mirrorChannel, dedupe = false } = payload || {}
-      if (dedupe && id && await ctx.has({ id })) return { skipped: true, id, reason: 'already_present' }
+      if (dedupe && id && (await ctx.has({ id })))
+        return { skipped: true, id, reason: 'already_present' }
       return { queued: true, job: ctx.enqueue({ id, title, source, channel }) }
     },
-    info () {
+    info() {
       const list = acquirer ? acquirer.list() : []
       return {
         totalJobs: list.length,
-        activeJobs: list.filter(j => j.status === 'queued' || j.status === 'copying' || j.status === 'running' || j.status === 'announcing').length,
-        doneJobs: list.filter(j => j.status === 'done').length
+        activeJobs: list.filter(
+          (j) =>
+            j.status === 'queued' ||
+            j.status === 'copying' ||
+            j.status === 'running' ||
+            j.status === 'announcing'
+        ).length,
+        doneJobs: list.filter((j) => j.status === 'done').length
       }
     }
   })
 
   register({
     name: 'channel-backfill',
-    description: 'Backfills previously saved local tracker blobs into this relay\'s single-writer channel with zero byte duplication',
-    async run () {
+    description:
+      "Backfills previously saved local tracker blobs into this relay's single-writer channel with zero byte duplication",
+    async run() {
       if (typeof node.status === 'function' && node.status()?.writable === false) {
         return { backfilled: 0, skipped: true }
       }
@@ -317,11 +402,21 @@ export async function createMirrorHost ({
     }
   })
 
-  let rechunkProgress = { running: false, total: 0, migrated: 0, deduped: 0, remaining: 0, migratedBytes: 0, currentId: null, currentTitle: null }
+  let rechunkProgress = {
+    running: false,
+    total: 0,
+    migrated: 0,
+    deduped: 0,
+    remaining: 0,
+    migratedBytes: 0,
+    currentId: null,
+    currentTitle: null
+  }
   register({
     name: 'blob-rechunk',
-    description: 'Re-chunks legacy variable-block local blobs into uniform 512 KiB blocks with SHA-256 verification and space reclamation',
-    async run (payload = {}) {
+    description:
+      'Re-chunks legacy variable-block local blobs into uniform 512 KiB blocks with SHA-256 verification and space reclamation',
+    async run(payload = {}) {
       if (rechunkProgress.running) return { busy: true, ...rechunkProgress }
       if (typeof node.rechunkLegacyBlobs !== 'function') return { skipped: true }
       rechunkProgress = { ...rechunkProgress, running: true }
@@ -329,9 +424,16 @@ export async function createMirrorHost ({
         const res = await node.rechunkLegacyBlobs({
           id: typeof payload?.id === 'string' && payload.id.trim() ? payload.id.trim() : null,
           foreground: Boolean(payload?.foreground),
-          limit: Number.isFinite(Number(payload?.limit)) && Number(payload.limit) > 0 ? Number(payload.limit) : Infinity,
-          onMigrate: (oldTag, target) => { acquirer?.repointBlob?.(oldTag, target) },
-          onProgress: p => { rechunkProgress = { running: true, ...p } }
+          limit:
+            Number.isFinite(Number(payload?.limit)) && Number(payload.limit) > 0
+              ? Number(payload.limit)
+              : Infinity,
+          onMigrate: (oldTag, target) => {
+            acquirer?.repointBlob?.(oldTag, target)
+          },
+          onProgress: (p) => {
+            rechunkProgress = { running: true, ...p }
+          }
         })
         rechunkProgress = { running: false, ...res, currentId: null, currentTitle: null }
         return res
@@ -339,7 +441,7 @@ export async function createMirrorHost ({
         rechunkProgress.running = false
       }
     },
-    info () {
+    info() {
       return { ...rechunkProgress }
     }
   })
@@ -349,7 +451,7 @@ export async function createMirrorHost ({
   // comment an album carries; a file whose tags sit past it falls back to its name, as before. Synchronous, because a
   // scan names every file of an album before it writes any of them, and the whole read is a few ms off page cache.
   const TAG_BYTES = 1024 * 1024
-  function readTags (full) {
+  function readTags(full) {
     let fd = -1
     try {
       fd = openSync(full, 'r')
@@ -364,7 +466,10 @@ export async function createMirrorHost ({
     } catch {
       return null
     } finally {
-      if (fd >= 0) try { closeSync(fd) } catch {}
+      if (fd >= 0)
+        try {
+          closeSync(fd)
+        } catch {}
     }
   }
 
@@ -373,17 +478,25 @@ export async function createMirrorHost ({
   // publishing files from outside the import folder. Dot and `@` names are skipped, which keeps macOS `._01.flac` and
   // Synology's `@eaDir` out; both would otherwise match MEDIA_FILE and land as clips.
   const SKIP_NAME = /^[.@]/
-  function listMedia (root) {
+  function listMedia(root) {
     const out = []
     let entries
-    try { entries = readdirSync(root, { withFileTypes: true }) } catch { return out }
+    try {
+      entries = readdirSync(root, { withFileTypes: true })
+    } catch {
+      return out
+    }
     for (const dirent of entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))) {
       const name = dirent.name
       if (SKIP_NAME.test(name)) continue
       const full = join(root, name)
       if (dirent.isDirectory()) {
         let kids
-        try { kids = readdirSync(full, { withFileTypes: true }) } catch { continue }
+        try {
+          kids = readdirSync(full, { withFileTypes: true })
+        } catch {
+          continue
+        }
         for (const kid of kids.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))) {
           if (SKIP_NAME.test(kid.name) || kid.isDirectory() || !MEDIA_FILE.test(kid.name)) continue
           const path = join(full, kid.name)
@@ -398,11 +511,13 @@ export async function createMirrorHost ({
     }
     return out
   }
-  function statOf (path) {
+  function statOf(path) {
     try {
       const st = statSync(path)
       return st.isFile() && st.size > 0 ? st : null
-    } catch { return null }
+    } catch {
+      return null
+    }
   }
 
   // One album's identity per folder, decided from every file in it that has tags, before the first track is read.
@@ -410,23 +525,36 @@ export async function createMirrorHost ({
   // the channel does not renumber its neighbours when the new file's tags read differently. A folder pinned to a
   // release (`.peartube-album.json`, written by a mirror that was told which album it fills) takes that release
   // over anything its files' tags say.
-  async function albumFor (group, root, ledgerKeyOf) {
+  async function albumFor(group, root, ledgerKeyOf) {
     const tags = []
     for (const f of group) {
       const prev = watchLedger[ledgerKeyOf(f)]
-      const hit = prev?.id?.match(/^(mb:[0-9a-f]{32}|discogs:r\d{1,12}|album:[0-9a-f]{20}):s\d{2}e\d{2,3}$/)
-      if (hit) tags.push({ track: 1, mbid: hit[1].startsWith('mb:') ? hit[1].slice(3) : null, discogs: hit[1].startsWith('discogs:r') ? hit[1].slice('discogs:r'.length) : null })
+      const hit = prev?.id?.match(
+        /^(mb:[0-9a-f]{32}|discogs:r\d{1,12}|album:[0-9a-f]{20}):s\d{2}e\d{2,3}$/
+      )
+      if (hit)
+        tags.push({
+          track: 1,
+          mbid: hit[1].startsWith('mb:') ? hit[1].slice(3) : null,
+          discogs: hit[1].startsWith('discogs:r') ? hit[1].slice('discogs:r'.length) : null
+        })
       else tags.push(readTags(f.full))
     }
     const identity = albumIdentity(tags.map((t, i) => (t ? { ...t, file: group[i].full } : null)))
     const pinned = readAlbumPin(join(root, group[0].dir))
     if (!pinned) return identity
-    return { release: pinned.release, title: pinned.title || identity?.title || group[0].dir, artist: pinned.artist, tracks: group.length, pinned: true }
+    return {
+      release: pinned.release,
+      title: pinned.title || identity?.title || group[0].dir,
+      artist: pinned.artist,
+      tracks: group.length,
+      pinned: true
+    }
   }
 
   const stagingDir = join(storage, 'staging')
   let scanningWatchDir = false
-  async function scanFolder (dir, ctx, prefix = '') {
+  async function scanFolder(dir, ctx, prefix = '') {
     if (!dir || !existsSync(dir)) return { scanned: 0, ingested: 0, items: [] }
     if (scanningWatchDir) return { scanned: 0, ingested: 0, busy: true, items: [] }
     scanningWatchDir = true
@@ -438,15 +566,18 @@ export async function createMirrorHost ({
       for (const f of files) if (f.dir) albums.get(f.dir).push(f)
       // A file already recorded under its base name (every import before this change) keeps that key, so an existing
       // mirror-watch.json is not invalidated and nothing already imported is ingested a second time.
-      const ledgerKey = f => prefix + f.rel
-      const unchanged = f => {
-        const prev = watchLedger[ledgerKey(f)] || (f.dir || prefix ? null : watchLedger[basename(f.rel)])
+      const ledgerKey = (f) => prefix + f.rel
+      const unchanged = (f) => {
+        const prev =
+          watchLedger[ledgerKey(f)] || (f.dir || prefix ? null : watchLedger[basename(f.rel)])
         return Boolean(prev && prev.size === f.st.size && prev.mtimeMs === Math.trunc(f.st.mtimeMs))
       }
       // An album is identified only when it has a file to import: reading every imported album's tags on each 60 s
       // poll read 1 MiB per file, synchronously, for nothing.
       const identities = new Map()
-      for (const [name, group] of albums) if (!group.every(unchanged)) identities.set(name, await albumFor(group, resolve(dir), ledgerKey))
+      for (const [name, group] of albums)
+        if (!group.every(unchanged))
+          identities.set(name, await albumFor(group, resolve(dir), ledgerKey))
       let scanned = 0
       const ingested = []
       const failed = []
@@ -459,7 +590,9 @@ export async function createMirrorHost ({
         let sidecar = null
         const sidecarPath = `${full}.json`
         if (existsSync(sidecarPath)) {
-          try { sidecar = JSON.parse(readFileSync(sidecarPath, 'utf8')) } catch {}
+          try {
+            sidecar = JSON.parse(readFileSync(sidecarPath, 'utf8'))
+          } catch {}
         }
         // One bad file must not stop the album or the scan: an id `put` rejects would otherwise abort every later file
         // on every poll. The failure is reported in the result, not thrown.
@@ -467,12 +600,37 @@ export async function createMirrorHost ({
           const tags = album ? readTags(full) : null
           // A file with no track number of its own takes the place it holds in the folder, so a folder of untagged
           // rips still numbers its tracks 1..n instead of every one of them landing on track 1.
-          const position = album ? albums.get(album).findIndex(f => f.rel === rel) + 1 : 0
-          const meta = inferMediaMeta(full, sidecar, tags, album ? { ...identities.get(album), position } : null)
-          const op = await ctx.ingestStream({ id: meta.id, title: meta.title, stream: createReadStream(full), channel: mirrorChannel, music: meta.music || null })
-          watchLedger[key] = { size: st.size, mtimeMs: Math.trunc(st.mtimeMs), id: op.id, blobs: op.blobs, sha256: op.sha256, ingestedAt: Date.now() }
+          const position = album ? albums.get(album).findIndex((f) => f.rel === rel) + 1 : 0
+          const meta = inferMediaMeta(
+            full,
+            sidecar,
+            tags,
+            album ? { ...identities.get(album), position } : null
+          )
+          const op = await ctx.ingestStream({
+            id: meta.id,
+            title: meta.title,
+            stream: createReadStream(full),
+            channel: mirrorChannel,
+            music: meta.music || null
+          })
+          watchLedger[key] = {
+            size: st.size,
+            mtimeMs: Math.trunc(st.mtimeMs),
+            id: op.id,
+            blobs: op.blobs,
+            sha256: op.sha256,
+            ingestedAt: Date.now()
+          }
           saveWatchLedger()
-          ingested.push({ file: basename(rel), rel, id: op.id, title: op.title, size: op.size, sha256: op.sha256 })
+          ingested.push({
+            file: basename(rel),
+            rel,
+            id: op.id,
+            title: op.title,
+            size: op.size,
+            sha256: op.sha256
+          })
         } catch (err) {
           failed.push({ file: basename(rel), rel, error: err?.message || String(err) })
         }
@@ -487,12 +645,24 @@ export async function createMirrorHost ({
   // folder only once no other scan holds it, and the scan starts in the same tick, so no other scan sees a
   // half-placed album. While it waits nothing is placed: a save that is cancelled, or that gives up after `waitMs`
   // (a first import of a large folder can run for hours), leaves nothing behind.
-  async function placeAndScan (dir, ctx, prefix, place, { cancelled = () => false, waitMs = importWaitMs } = {}) {
+  async function placeAndScan(
+    dir,
+    ctx,
+    prefix,
+    place,
+    { cancelled = () => false, waitMs = importWaitMs } = {}
+  ) {
     const end = Date.now() + waitMs
     while (scanningWatchDir) {
       if (closed || cancelled()) throw new Error('Cancelled')
-      if (Date.now() >= end) throw Object.assign(new Error(`Another import has held the folder for ${Math.ceil(waitMs / 1000)} s. Nothing was saved; try again when it finishes.`), { status: 503 })
-      await new Promise(resolve => setTimeout(resolve, 100))
+      if (Date.now() >= end)
+        throw Object.assign(
+          new Error(
+            `Another import has held the folder for ${Math.ceil(waitMs / 1000)} s. Nothing was saved; try again when it finishes.`
+          ),
+          { status: 503 }
+        )
+      await new Promise((resolve) => setTimeout(resolve, 100))
     }
     // The folder also comes free when the relay closes (the running import stops between files) or the job was
     // cancelled in the last moment of the wait: neither may place anything.
@@ -505,12 +675,23 @@ export async function createMirrorHost ({
   // point the relay at another folder on its disk.
   register({
     name: 'watch-dir',
-    description: 'Ingests media files dropped into the import folder (PEARTUBE_WATCH_DIR) once, tracking fingerprints in mirror-watch.json',
-    async run (_payload, ctx) {
-      const hasStaging = existsSync(stagingDir) && resolve(stagingDir) !== (watchDir ? resolve(watchDir) : '')
-      if (!watchDir && !hasStaging) return { skipped: true, reason: 'watch_dir_not_configured', scanned: 0, ingested: 0, items: [] }
+    description:
+      'Ingests media files dropped into the import folder (PEARTUBE_WATCH_DIR) once, tracking fingerprints in mirror-watch.json',
+    async run(_payload, ctx) {
+      const hasStaging =
+        existsSync(stagingDir) && resolve(stagingDir) !== (watchDir ? resolve(watchDir) : '')
+      if (!watchDir && !hasStaging)
+        return {
+          skipped: true,
+          reason: 'watch_dir_not_configured',
+          scanned: 0,
+          ingested: 0,
+          items: []
+        }
       const a = watchDir ? await scanFolder(watchDir, ctx) : { scanned: 0, ingested: 0, items: [] }
-      const b = hasStaging ? await scanFolder(stagingDir, ctx, 'staging:') : { scanned: 0, ingested: 0, items: [] }
+      const b = hasStaging
+        ? await scanFolder(stagingDir, ctx, 'staging:')
+        : { scanned: 0, ingested: 0, items: [] }
       return {
         scanned: (a.scanned || 0) + (b.scanned || 0),
         ingested: (a.ingested || 0) + (b.ingested || 0),
@@ -518,8 +699,9 @@ export async function createMirrorHost ({
         items: [...(a.items || []), ...(b.items || [])]
       }
     },
-    async poll (ctx) {
-      const hasStaging = existsSync(stagingDir) && resolve(stagingDir) !== (watchDir ? resolve(watchDir) : '')
+    async poll(ctx) {
+      const hasStaging =
+        existsSync(stagingDir) && resolve(stagingDir) !== (watchDir ? resolve(watchDir) : '')
       if (!watchDir && !hasStaging) return null
       const a = watchDir ? await scanFolder(watchDir, ctx) : null
       const b = hasStaging ? await scanFolder(stagingDir, ctx, 'staging:') : null
@@ -535,7 +717,7 @@ export async function createMirrorHost ({
   })
 
   const configuredFeeds = [...feeds]
-  async function mirrorFeedItems (items, headers, ctx) {
+  async function mirrorFeedItems(items, headers, ctx) {
     let enqueued = 0
     let skipped = 0
     const jobs = []
@@ -543,10 +725,11 @@ export async function createMirrorHost ({
     // downloading, and hashes it against this feed's digest before announcing it. `has` above answers only for
     // copies this relay wrote or has a job for, never for another channel's claim.
     let bySha = null
-    const copyOf = async sha256 => {
+    const copyOf = async (sha256) => {
       if (!bySha) {
         bySha = new Map()
-        for (const e of await ctx.node.search(null)) if (e.sha256 && !e.private && !e.locked && !e.epoch) bySha.set(e.sha256, e)
+        for (const e of await ctx.node.search(null))
+          if (e.sha256 && !e.private && !e.locked && !e.epoch) bySha.set(e.sha256, e)
       }
       const e = bySha.get(sha256)
       const op = e ? await ctx.node.findEntry(e.key).catch(() => null) : null
@@ -556,10 +739,19 @@ export async function createMirrorHost ({
       if (!item || typeof item !== 'object') continue
       const id = String(item.id || '').toLowerCase()
       if (!ID.test(id)) continue
-      const sha256 = typeof item.sha256 === 'string' && /^[0-9a-f]{64}$/i.test(item.sha256) ? item.sha256.toLowerCase() : null
-      if (await ctx.has({ id, sha256 })) { skipped++; continue }
+      const sha256 =
+        typeof item.sha256 === 'string' && /^[0-9a-f]{64}$/i.test(item.sha256)
+          ? item.sha256.toLowerCase()
+          : null
+      if (await ctx.has({ id, sha256 })) {
+        skipped++
+        continue
+      }
       const url = item.source?.url || item.url || item.streamUrl
-      if (typeof url !== 'string' || !/^https?:\/\//.test(url)) { skipped++; continue }
+      if (typeof url !== 'string' || !/^https?:\/\//.test(url)) {
+        skipped++
+        continue
+      }
       const job = ctx.enqueue({
         id,
         title: item.title || id,
@@ -575,22 +767,30 @@ export async function createMirrorHost ({
 
   register({
     name: 'feed-mirror',
-    description: 'Mirrors remote JSON manifests or peer PearTube relay /v1/entries catalogs with idempotent deduplication',
-    async run (payload, ctx) {
-      if (Array.isArray(payload?.items)) return mirrorFeedItems(payload.items, payload.headers || {}, ctx)
+    description:
+      'Mirrors remote JSON manifests or peer PearTube relay /v1/entries catalogs with idempotent deduplication',
+    async run(payload, ctx) {
+      if (Array.isArray(payload?.items))
+        return mirrorFeedItems(payload.items, payload.headers || {}, ctx)
       const targetUrls = payload?.url ? [payload.url] : configuredFeeds
       let enqueued = 0
       let skipped = 0
       for (const u of targetUrls) {
         const data = await fetchJson(u, payload?.headers || {})
-        const list = Array.isArray(data) ? data : (Array.isArray(data?.items) ? data.items : (Array.isArray(data?.results) ? data.results : []))
+        const list = Array.isArray(data)
+          ? data
+          : Array.isArray(data?.items)
+            ? data.items
+            : Array.isArray(data?.results)
+              ? data.results
+              : []
         const res = await mirrorFeedItems(list, payload?.headers || {}, ctx)
         enqueued += res.enqueued
         skipped += res.skipped
       }
       return { feeds: targetUrls.length, enqueued, skipped }
     },
-    async poll (ctx) {
+    async poll(ctx) {
       if (!configuredFeeds.length) return null
       return this.run({}, ctx)
     },
@@ -600,11 +800,13 @@ export async function createMirrorHost ({
 
   let allowReplicateKeys = null
   let replicateEnabled = false
-  function setReplicate (value) {
-    allowReplicateKeys = Array.isArray(value) && value.length
-      ? new Set(value.map(k => String(k).trim().toLowerCase()).filter(Boolean))
-      : null
-    replicateEnabled = Boolean(value) && (!Array.isArray(value) || Boolean(allowReplicateKeys?.size))
+  function setReplicate(value) {
+    allowReplicateKeys =
+      Array.isArray(value) && value.length
+        ? new Set(value.map((k) => String(k).trim().toLowerCase()).filter(Boolean))
+        : null
+    replicateEnabled =
+      Boolean(value) && (!Array.isArray(value) || Boolean(allowReplicateKeys?.size))
   }
   setReplicate(replicate)
   const activeReplicaRanges = new Set()
@@ -622,7 +824,7 @@ export async function createMirrorHost ({
     skippedUnavailable: 0
   }
 
-  function freeDiskBytes () {
+  function freeDiskBytes() {
     try {
       const st = statfsSync(storage)
       return Number(st.bavail) * Number(st.bsize)
@@ -632,16 +834,23 @@ export async function createMirrorHost ({
   }
 
   // Purges cached spans in non-writable replica cores that no live catalog entry still points at so fresh Unraid flesh can take their place.
-  async function pruneUnreferencedReplicaBlocks (allItems) {
+  async function pruneUnreferencedReplicaBlocks(allItems) {
     const keepByCore = new Map()
     for (const item of allItems) {
       if (!item?.magnetUrl) continue
       let parsed
-      try { parsed = parseUri(item.magnetUrl) } catch { continue }
+      try {
+        parsed = parseUri(item.magnetUrl)
+      } catch {
+        continue
+      }
       const b = parsed?.entry?.blob
       if (!parsed?.entry?.blobs || !b || !(b.blockLength > 0)) continue
       let list = keepByCore.get(parsed.entry.blobs)
-      if (!list) { list = []; keepByCore.set(parsed.entry.blobs, list) }
+      if (!list) {
+        list = []
+        keepByCore.set(parsed.entry.blobs, list)
+      }
       list.push([b.blockOffset, b.blockOffset + b.blockLength])
     }
     let clearedAny = false
@@ -658,13 +867,13 @@ export async function createMirrorHost ({
       let cursor = 0
       for (const [s, e] of merged) {
         const gapEnd = Math.min(s, core.length)
-        if (gapEnd > cursor && await core.count(cursor, gapEnd) > 0) {
+        if (gapEnd > cursor && (await core.count(cursor, gapEnd)) > 0) {
           await core.clear(cursor, gapEnd)
           cleared = true
         }
         cursor = Math.max(cursor, e)
       }
-      if (cursor < core.length && await core.count(cursor, core.length) > 0) {
+      if (cursor < core.length && (await core.count(cursor, core.length)) > 0) {
         await core.clear(cursor, core.length)
         cleared = true
       }
@@ -680,27 +889,35 @@ export async function createMirrorHost ({
   // One shared pacer for every replica worker: greedy backfill must leave seeders and this disk room for viewers.
   let replicateBytesPerMs = replicateMbps > 0 ? replicateMbps * 125 : 0
   let replicatePaceAt = 0
-  async function paceReplica (bytes) {
+  async function paceReplica(bytes) {
     if (!replicateBytesPerMs || bytes <= 0) return
     const now = Date.now()
     const start = Math.max(now, replicatePaceAt)
     replicatePaceAt = start + bytes / replicateBytesPerMs
-    if (start > now) await new Promise(resolve => setTimeout(resolve, start - now))
+    if (start > now) await new Promise((resolve) => setTimeout(resolve, start - now))
   }
 
   // Blocks of a slice this node stores, via Hypercore's public count().
-  const countLocal = (core, offset, length) => core.length > offset
-    ? core.count(offset, Math.min(offset + length, core.length))
-    : Promise.resolve(0)
+  const countLocal = (core, offset, length) =>
+    core.length > offset
+      ? core.count(offset, Math.min(offset + length, core.length))
+      : Promise.resolve(0)
 
   // Backfill stands down while any connected relay reports it is serving viewers (`peartube/bulk-busy`).
   const peersBusy = () => traffic.peersBusy()
-  async function waitWhilePeersBusy () {
-    while (!closed && peersBusy()) await new Promise(resolve => setTimeout(resolve, 500))
+  async function waitWhilePeersBusy() {
+    while (!closed && peersBusy()) await new Promise((resolve) => setTimeout(resolve, 500))
   }
 
   // Double-buffered 16 MiB linear windows stay sequential on spinning platters while the pacer spaces them out.
-  async function downloadReplicaSlice (core, slice, minFreeBytes, stallMs, onProgress = null, onQuiet = null) {
+  async function downloadReplicaSlice(
+    core,
+    slice,
+    minFreeBytes,
+    stallMs,
+    onProgress = null,
+    onQuiet = null
+  ) {
     const endBlock = slice.blockOffset + slice.blockLength
     const countHave = () => countLocal(core, slice.blockOffset, slice.blockLength)
     let lastHave = await countHave()
@@ -708,19 +925,33 @@ export async function createMirrorHost ({
     const avgBlock = slice.blockLength > 0 ? Math.max(4096, slice.size / slice.blockLength) : 65536
     const winBlocks = Math.max(16, Math.min(256, Math.ceil((16 * 1024 * 1024) / avgBlock)))
     const cursor = slice.blockOffset
-    const openWin = async start => {
+    const openWin = async (start) => {
       if (start >= endBlock) return null
       const end = Math.min(endBlock, start + winBlocks)
       const have = await countLocal(core, start, end - start)
       await paceReplica((end - start - have) * avgBlock)
       await waitWhilePeersBusy()
       if (closed) return null
-      const handle = { start, end, range: core.download({ start, end, linear: true }), done: false, err: null }
+      const handle = {
+        start,
+        end,
+        range: core.download({ start, end, linear: true }),
+        done: false,
+        err: null
+      }
       activeReplicaRanges.add(handle.range)
-      handle.range.done().then(() => { handle.done = true }, err => { handle.err = err; handle.done = true })
+      handle.range.done().then(
+        () => {
+          handle.done = true
+        },
+        (err) => {
+          handle.err = err
+          handle.done = true
+        }
+      )
       return handle
     }
-    const closeWin = h => {
+    const closeWin = (h) => {
       if (!h) return
       activeReplicaRanges.delete(h.range)
       h.range.destroy()
@@ -732,7 +963,7 @@ export async function createMirrorHost ({
     try {
       while (cur && !closed) {
         while (!cur.done && !closed) {
-          await new Promise(resolve => setTimeout(resolve, 250))
+          await new Promise((resolve) => setTimeout(resolve, 250))
           if (peersBusy()) {
             // Drop the windows so no requests sit queued at the seeder, then pick up from this window's start.
             const resumeAt = cur.start
@@ -773,28 +1004,39 @@ export async function createMirrorHost ({
         cur = next
         next = cur && cur.end < endBlock ? await openWin(cur.end) : null
       }
-      return { ok: await countHave() >= slice.blockLength, bytes: slice.size }
+      return { ok: (await countHave()) >= slice.blockLength, bytes: slice.size }
     } finally {
       closeWin(cur)
       closeWin(next)
     }
   }
 
-  async function runReplicatePass (payload = {}) {
-    const minFreeBytes = payload?.minFreeBytes != null ? Number(payload.minFreeBytes) : replicateMinFreeBytes
+  async function runReplicatePass(payload = {}) {
+    const minFreeBytes =
+      payload?.minFreeBytes != null ? Number(payload.minFreeBytes) : replicateMinFreeBytes
     const stallMs = payload?.stallMs != null ? Number(payload.stallMs) : replicateStallMs
-    const filterSet = Array.isArray(payload?.sources) && payload.sources.length
-      ? new Set(payload.sources.map(k => String(k).trim().toLowerCase()))
-      : allowReplicateKeys
+    const filterSet =
+      Array.isArray(payload?.sources) && payload.sources.length
+        ? new Set(payload.sources.map((k) => String(k).trim().toLowerCase()))
+        : allowReplicateKeys
     const baseItems = await node.search()
-    const channelSources = node.listSources?.().filter(s => s.kind === 'channel' && !s.writable) || []
-    const channelItems = (await Promise.all(channelSources.map(s => node.search(null, { source: s.key }).catch(() => [])))).flat()
+    const channelSources =
+      node.listSources?.().filter((s) => s.kind === 'channel' && !s.writable) || []
+    const channelItems = (
+      await Promise.all(
+        channelSources.map((s) => node.search(null, { source: s.key }).catch(() => []))
+      )
+    ).flat()
     const allItems = [...baseItems, ...channelItems]
     const sliceMap = new Map()
     for (const item of allItems) {
       if (item.local || !item.magnetUrl) continue
       let parsed
-      try { parsed = parseUri(item.magnetUrl) } catch { continue }
+      try {
+        parsed = parseUri(item.magnetUrl)
+      } catch {
+        continue
+      }
       const entry = parsed?.entry
       const b = entry?.blob
       if (!entry?.blobs || !b || !(b.blockLength > 0)) continue
@@ -816,13 +1058,19 @@ export async function createMirrorHost ({
       }
       if (item.source) rec.owners.add(String(item.source).toLowerCase())
       if (item.sourceKind === 'channel') rec.inChannel = true
-      if (typeof item.key === 'string' && !item.key.startsWith('channel:') && !item.key.startsWith('watch/')) {
+      if (
+        typeof item.key === 'string' &&
+        !item.key.startsWith('channel:') &&
+        !item.key.startsWith('watch/')
+      ) {
         const rawKey = item.key.replace(/^tracker:[0-9a-f]{64}\//i, '')
         const writer = rawKey.split('/')[1]
         if (writer) rec.owners.add(writer.toLowerCase())
       }
     }
-    const slices = [...sliceMap.values()].filter(s => !filterSet || [...s.owners].some(o => filterSet.has(o)))
+    const slices = [...sliceMap.values()].filter(
+      (s) => !filterSet || [...s.owners].some((o) => filterSet.has(o))
+    )
     repState.totalEntries = slices.length
     repState.targetBytes = slices.reduce((sum, s) => sum + s.size, 0)
     let doneEntries = 0
@@ -846,7 +1094,10 @@ export async function createMirrorHost ({
     for (const [hex, list] of byCore) {
       if (closed) break
       const core = await node.blobCore(hex).catch(() => null)
-      if (!core) { skippedDead += list.length; continue }
+      if (!core) {
+        skippedDead += list.length
+        continue
+      }
       for (const s of list) {
         const have = await countLocal(core, s.blockOffset, s.blockLength)
         if (have >= s.blockLength) {
@@ -856,14 +1107,16 @@ export async function createMirrorHost ({
         }
         if (have > 0) doneBytes += Math.min(s.size, Math.round((have / s.blockLength) * s.size))
         // A slice whose length this node knows, or that a connected peer has, goes before one that nothing vouches for.
-        s.known = core.length >= s.blockOffset + s.blockLength || Boolean(core.peers?.some(p => (p.remoteLength || 0) > s.blockOffset))
+        s.known =
+          core.length >= s.blockOffset + s.blockLength ||
+          Boolean(core.peers?.some((p) => (p.remoteLength || 0) > s.blockOffset))
         pending.push(s)
       }
     }
     pending.sort((a, b) => {
       if (a.inChannel !== b.inChannel) return a.inChannel ? -1 : 1
       if (a.known !== b.known) return a.known ? -1 : 1
-      return a.blobs.localeCompare(b.blobs) || (a.blockOffset - b.blockOffset)
+      return a.blobs.localeCompare(b.blobs) || a.blockOffset - b.blockOffset
     })
 
     repState.replicatedEntries = doneEntries
@@ -875,7 +1128,7 @@ export async function createMirrorHost ({
     const activeTitles = new Set()
     const lookedUp = new Map() // core key -> slices of this pass that look it up now
     const workerCount = Math.max(1, Math.min(replicateConcurrency, pending.length))
-    async function worker () {
+    async function worker() {
       // Switching replication off stops every worker at its next slice.
       while (!closed && replicateEnabled) {
         const s = pending[idx++]
@@ -899,7 +1152,8 @@ export async function createMirrorHost ({
           repState.replicatedEntries = doneEntries
           continue
         }
-        const priorPartial = have > 0 ? Math.min(s.size, Math.round((have / s.blockLength) * s.size)) : 0
+        const priorPartial =
+          have > 0 ? Math.min(s.size, Math.round((have / s.blockLength) * s.size)) : 0
         const missingBytes = Math.max(0, s.size - priorPartial)
         if (freeDiskBytes() - inflightMissingBytes - missingBytes < minFreeBytes) {
           if (!prunedOnce) {
@@ -936,21 +1190,32 @@ export async function createMirrorHost ({
           node.lookupContent?.(s.blobs)
         }
         try {
-          const res = await downloadReplicaSlice(core, s, minFreeBytes, stallMs, nowHave => {
-            const curBytes = nowHave >= s.blockLength
-              ? s.size
-              : Math.min(s.size, Math.round((nowHave / s.blockLength) * s.size))
-            const nextDelta = Math.max(0, curBytes - priorPartial)
-            if (nextDelta > reportedDelta) {
-              doneBytes += nextDelta - reportedDelta
-              reportedDelta = nextDelta
-              repState.replicatedBytes = doneBytes
-            }
-          }, lookUp)
+          const res = await downloadReplicaSlice(
+            core,
+            s,
+            minFreeBytes,
+            stallMs,
+            (nowHave) => {
+              const curBytes =
+                nowHave >= s.blockLength
+                  ? s.size
+                  : Math.min(s.size, Math.round((nowHave / s.blockLength) * s.size))
+              const nextDelta = Math.max(0, curBytes - priorPartial)
+              if (nextDelta > reportedDelta) {
+                doneBytes += nextDelta - reportedDelta
+                reportedDelta = nextDelta
+                repState.replicatedBytes = doneBytes
+              }
+            },
+            lookUp
+          )
           const afterHave = await countLocal(core, s.blockOffset, s.blockLength)
-          const afterBytes = afterHave >= s.blockLength
-            ? s.size
-            : (afterHave > 0 ? Math.min(s.size, Math.round((afterHave / s.blockLength) * s.size)) : 0)
+          const afterBytes =
+            afterHave >= s.blockLength
+              ? s.size
+              : afterHave > 0
+                ? Math.min(s.size, Math.round((afterHave / s.blockLength) * s.size))
+                : 0
           const finalDelta = Math.max(0, afterBytes - priorPartial)
           if (finalDelta > reportedDelta) {
             doneBytes += finalDelta - reportedDelta
@@ -963,7 +1228,7 @@ export async function createMirrorHost ({
             onchange?.()
           } else if (res.reason === 'stalled') {
             const st = node.status()
-            const hasAnyPeers = (st.peers + st.lanPeers) > 0
+            const hasAnyPeers = st.peers + st.lanPeers > 0
             deadReplicaCores.set(s.blobs, Date.now() + (hasAnyPeers ? 5 * 60_000 : 15_000))
             skippedDead++
             repState.skippedUnavailable = skippedDead
@@ -1004,8 +1269,9 @@ export async function createMirrorHost ({
 
   register({
     name: 'p2p-replicate',
-    description: 'Replicates remote Hyperblobs slices across P2P/LAN up to a free-disk reserve with zero duplicate catalog entries',
-    async run (payload) {
+    description:
+      'Replicates remote Hyperblobs slices across P2P/LAN up to a free-disk reserve with zero duplicate catalog entries',
+    async run(payload) {
       if (!replicateEnabled) return { running: false, ...this.info() }
       if (replicating) {
         replicateRerun = true
@@ -1023,11 +1289,11 @@ export async function createMirrorHost ({
         replicating = false
       }
     },
-    async poll () {
+    async poll() {
       if (!replicateEnabled || replicating) return null
       return this.run({})
     },
-    async stop () {
+    async stop() {
       for (const r of activeReplicaRanges) r.destroy()
       activeReplicaRanges.clear()
     },
@@ -1041,18 +1307,23 @@ export async function createMirrorHost ({
     })
   })
 
-  const hrOpts = typeof hiverelay === 'boolean'
-    ? { discover: hiverelay }
-    : (typeof hiverelay === 'string' || Array.isArray(hiverelay))
+  const hrOpts =
+    typeof hiverelay === 'boolean'
+      ? { discover: hiverelay }
+      : typeof hiverelay === 'string' || Array.isArray(hiverelay)
         ? { relays: hiverelay }
-        : (hiverelay && typeof hiverelay === 'object' ? hiverelay : {})
+        : hiverelay && typeof hiverelay === 'object'
+          ? hiverelay
+          : {}
   const traffic = createTrafficGate({ node, uploadMbps: hrOpts.uploadMbps })
-  const hiverelayPlugin = register(createHiverelaySeeder({
-    node,
-    ...hrOpts,
-    traffic,
-    onchange
-  }))
+  const hiverelayPlugin = register(
+    createHiverelaySeeder({
+      node,
+      ...hrOpts,
+      traffic,
+      onchange
+    })
+  )
 
   // Global search offers only files whose first bytes are media (src/search.js). Each held public file is read once,
   // its first block from local disk, and the verdict kept in media-checked.json, keyed by `<blobs>:<blockOffset>` (the
@@ -1062,17 +1333,20 @@ export async function createMirrorHost ({
   try {
     const saved = JSON.parse(readFileSync(mediaCheckedFile, 'utf8'))
     if (saved?.version === 1 && saved.checked && typeof saved.checked === 'object') {
-      for (const [k, v] of Object.entries(saved.checked)) if (typeof v === 'boolean') mediaChecked.set(k, v)
+      for (const [k, v] of Object.entries(saved.checked))
+        if (typeof v === 'boolean') mediaChecked.set(k, v)
     }
   } catch {}
   let mediaCheckEnabled = Boolean(mediaCheck)
   let mediaChecking = false
-  function saveMediaChecked () {
+  function saveMediaChecked() {
     const tmp = `${mediaCheckedFile}.tmp`
-    writeFileSync(tmp, JSON.stringify({ version: 1, checked: Object.fromEntries(mediaChecked) }), { mode: 0o600 })
+    writeFileSync(tmp, JSON.stringify({ version: 1, checked: Object.fromEntries(mediaChecked) }), {
+      mode: 0o600
+    })
     renameSync(tmp, mediaCheckedFile)
   }
-  async function readFirstBlock (entry) {
+  async function readFirstBlock(entry) {
     const core = node.store.get({ key: b4a.from(entry.blobs, 'hex'), active: false })
     try {
       await core.ready()
@@ -1084,7 +1358,7 @@ export async function createMirrorHost ({
   register({
     name: 'media-check',
     description: 'Checks once that each held public file is media, so global search can offer it',
-    async run () {
+    async run() {
       if (!mediaCheckEnabled || mediaChecking) return { busy: mediaChecking }
       mediaChecking = true
       let checked = 0
@@ -1097,30 +1371,48 @@ export async function createMirrorHost ({
           held.add(key)
           if (mediaChecked.has(key)) continue
           if (loopBackoff.backoff()) await loopBackoff.wait()
-          await new Promise(resolve => setTimeout(resolve, traffic.info().servingViewers ? 5000 : 500))
-          if (closed || !mediaCheckEnabled) { whole = false; break }
+          await new Promise((resolve) =>
+            setTimeout(resolve, traffic.info().servingViewers ? 5000 : 500)
+          )
+          if (closed || !mediaCheckEnabled) {
+            whole = false
+            break
+          }
           const head = await readFirstBlock(entry).catch(() => null)
           if (!head) continue // not on this disk after all: the next run tries again
           mediaChecked.set(key, Boolean(mediaFormat(head)))
           checked++
-          if (Date.now() - savedAt > 10_000) { saveMediaChecked(); savedAt = Date.now() }
+          if (Date.now() - savedAt > 10_000) {
+            saveMediaChecked()
+            savedAt = Date.now()
+          }
         }
         let dropped = 0
-        if (whole) for (const key of mediaChecked.keys()) if (!held.has(key)) { mediaChecked.delete(key); dropped++ }
+        if (whole)
+          for (const key of mediaChecked.keys())
+            if (!held.has(key)) {
+              mediaChecked.delete(key)
+              dropped++
+            }
         if (checked || dropped) saveMediaChecked()
         return { checked, dropped }
       } finally {
         mediaChecking = false
       }
     },
-    async poll () {
+    async poll() {
       if (!mediaCheckEnabled || mediaChecking) return null
       return this.run()
     },
-    info () {
+    info() {
       let media = 0
       for (const v of mediaChecked.values()) if (v) media++
-      return { enabled: mediaCheckEnabled, checking: mediaChecking, checkedFiles: mediaChecked.size, mediaFiles: media }
+      return {
+        enabled: mediaCheckEnabled,
+        checking: mediaChecking,
+        checkedFiles: mediaChecked.size,
+        mediaFiles: media
+      }
     }
   })
 
@@ -1128,73 +1420,103 @@ export async function createMirrorHost ({
   // the albums imported from there, under the same ledger keys. A read-only import folder (a `:ro` Docker mount)
   // cannot take them; they go to `<storage>/staging`, which `watch-dir` sweeps too under the `staging:` prefix.
   const slskStaging = watchDir && writableDir(watchDir) ? resolve(watchDir) : stagingDir
-  const slskStagingLabel = slskStaging === stagingDir ? (watchDir ? 'storage (import folder is read-only)' : 'storage') : 'import folder'
-  console.error(JSON.stringify({ msg: 'soulseek staging root', root: slskStaging, sweptAs: slskStaging === stagingDir ? 'staging:' : 'watch-dir' }))
-  const scanStaged = (place, ctx, opts) => placeAndScan(slskStaging, ctx, watchDir && resolve(watchDir) === resolve(slskStaging) ? '' : 'staging:', place, opts)
-  const fetchBytes = (url, opts = {}) => send(url, {
-    binary: true,
-    timeoutMs: opts.timeoutMs || 12_000,
-    maxBytes: opts.maxBytes || 4 * 1024 * 1024,
-    headers: opts.headers || {}
-  })
-  const soulseekPlugin = register(createSoulseekPlugin({
-    storage,
-    stagingRoot: slskStaging,
-    stagingLabel: slskStagingLabel,
-    placeAndScan: scanStaged,
-    slskUser,
-    slskPass,
-    slskServer,
-    slskListenPort,
-    slskShare,
-    slskShareMaxFiles,
-    onchange,
-    ...soulseekOpts
-  }))
-  register(createYoutubePlugin({
-    storage,
-    stagingRoot: slskStaging,
-    stagingLabel: slskStagingLabel,
-    placeAndScan: scanStaged,
-    info: youtube?.info || null,
-    download: youtube?.download || null,
-    fetchBytes: url => send(url, { binary: true, timeoutMs: 8000, maxBytes: 512 * 1024 }),
-    onchange
-  }))
-  register(createSoundcloudPlugin({
-    storage,
-    stagingRoot: slskStaging,
-    stagingLabel: slskStagingLabel,
-    placeAndScan: scanStaged,
-    download: soundcloud?.download || youtube?.download || null,
-    fetchBytes: soundcloud?.fetchBytes || fetchBytes,
-    siteBase: soundcloud?.siteBase,
-    apiBase: soundcloud?.apiBase,
-    searchTracks: soundcloud?.searchTracks,
-    onchange
-  }))
-  register(createRumblePlugin({
-    storage,
-    stagingRoot: slskStaging,
-    stagingLabel: slskStagingLabel,
-    placeAndScan: scanStaged,
-    download: rumble?.download || youtube?.download || null,
-    fetchBytes: rumble?.fetchBytes || fetchBytes,
-    ubitInfo: rumble?.info || youtube?.info || null,
-    searchBase: rumble?.searchBase,
-    siteOrigin: rumble?.siteOrigin,
-    onchange
-  }))
+  let slskStagingLabel = 'import folder'
+  if (slskStaging === stagingDir) {
+    slskStagingLabel = watchDir ? 'storage (import folder is read-only)' : 'storage'
+  }
+  console.error(
+    JSON.stringify({
+      msg: 'soulseek staging root',
+      root: slskStaging,
+      sweptAs: slskStaging === stagingDir ? 'staging:' : 'watch-dir'
+    })
+  )
+  const scanStaged = (place, ctx, opts) =>
+    placeAndScan(
+      slskStaging,
+      ctx,
+      watchDir && resolve(watchDir) === resolve(slskStaging) ? '' : 'staging:',
+      place,
+      opts
+    )
+  const fetchBytes = (url, opts = {}) =>
+    send(url, {
+      binary: true,
+      timeoutMs: opts.timeoutMs || 12_000,
+      maxBytes: opts.maxBytes || 4 * 1024 * 1024,
+      headers: opts.headers || {}
+    })
+  const soulseekPlugin = register(
+    createSoulseekPlugin({
+      storage,
+      stagingRoot: slskStaging,
+      stagingLabel: slskStagingLabel,
+      placeAndScan: scanStaged,
+      slskUser,
+      slskPass,
+      slskServer,
+      slskListenPort,
+      slskShare,
+      slskShareMaxFiles,
+      onchange,
+      ...soulseekOpts
+    })
+  )
+  register(
+    createYoutubePlugin({
+      storage,
+      stagingRoot: slskStaging,
+      stagingLabel: slskStagingLabel,
+      placeAndScan: scanStaged,
+      info: youtube?.info || null,
+      download: youtube?.download || null,
+      fetchBytes: (url) => send(url, { binary: true, timeoutMs: 8000, maxBytes: 512 * 1024 }),
+      onchange
+    })
+  )
+  register(
+    createSoundcloudPlugin({
+      storage,
+      stagingRoot: slskStaging,
+      stagingLabel: slskStagingLabel,
+      placeAndScan: scanStaged,
+      download: soundcloud?.download || youtube?.download || null,
+      fetchBytes: soundcloud?.fetchBytes || fetchBytes,
+      siteBase: soundcloud?.siteBase,
+      apiBase: soundcloud?.apiBase,
+      searchTracks: soundcloud?.searchTracks,
+      onchange
+    })
+  )
+  register(
+    createRumblePlugin({
+      storage,
+      stagingRoot: slskStaging,
+      stagingLabel: slskStagingLabel,
+      placeAndScan: scanStaged,
+      download: rumble?.download || youtube?.download || null,
+      fetchBytes: rumble?.fetchBytes || fetchBytes,
+      ubitInfo: rumble?.info || youtube?.info || null,
+      searchBase: rumble?.searchBase,
+      siteOrigin: rumble?.siteOrigin,
+      onchange
+    })
+  )
 
   if (pluginsDir && existsSync(pluginsDir)) {
     for (const file of readdirSync(pluginsDir).sort()) {
       if (!file.endsWith('.mjs') && !file.endsWith('.js')) continue
       try {
         const mod = await import(`file://${resolve(pluginsDir, file)}`)
-        const plug = typeof mod.default === 'function' ? await mod.default({ storage, node }) : (mod.default || mod)
+        const plug =
+          typeof mod.default === 'function'
+            ? await mod.default({ storage, node })
+            : mod.default || mod
         if (plug?.name) register(plug)
       } catch (err) {
-        console.error(JSON.stringify({ msg: 'plugin load error', file, error: err?.message || String(err) }))
+        console.error(
+          JSON.stringify({ msg: 'plugin load error', file, error: err?.message || String(err) })
+        )
       }
     }
   }
@@ -1209,9 +1531,13 @@ export async function createMirrorHost ({
     run('blob-rechunk').catch(() => {})
   } else if (!closed) {
     // Count legacy blobs without moving any, so the UI can offer the migration only when there is something to migrate.
-    node.rechunkLegacyBlobs?.({ limit: 0 }).then(res => {
-      if (!rechunkProgress.running) rechunkProgress = { ...rechunkProgress, ...res, running: false }
-    }).catch(() => {})
+    node
+      .rechunkLegacyBlobs?.({ limit: 0 })
+      .then((res) => {
+        if (!rechunkProgress.running)
+          rechunkProgress = { ...rechunkProgress, ...res, running: false }
+      })
+      .catch(() => {})
   }
   // The folder import stops between files once the host is closed.
   const canWrite = typeof node.status === 'function' ? node.status()?.writable !== false : true
@@ -1219,7 +1545,12 @@ export async function createMirrorHost ({
     mkdirSync(watchDir, { recursive: true })
     await run('watch-dir').catch(() => {})
   }
-  if (canWrite && existsSync(stagingDir) && (!watchDir || resolve(watchDir) !== resolve(stagingDir)) && !closed) {
+  if (
+    canWrite &&
+    existsSync(stagingDir) &&
+    (!watchDir || resolve(watchDir) !== resolve(stagingDir)) &&
+    !closed
+  ) {
     await scanFolder(stagingDir, ctxFor('watch-dir'), 'staging:').catch(() => {})
   }
   if (configuredFeeds.length && !closed) {
@@ -1238,28 +1569,29 @@ export async function createMirrorHost ({
     soulseekPlugin.resumePersisted?.(ctxFor('soulseek'))
   }
 
-  timer = pollIntervalMs > 0 && !closed
-    ? setInterval(async () => {
-        if (closed) return
-        for (const [name, p] of plugins) {
-          if (typeof p.poll !== 'function') continue
-          try {
-            const res = await p.poll(ctxFor(name))
-            if (res) {
+  timer =
+    pollIntervalMs > 0 && !closed
+      ? setInterval(async () => {
+          if (closed) return
+          for (const [name, p] of plugins) {
+            if (typeof p.poll !== 'function') continue
+            try {
+              const res = await p.poll(ctxFor(name))
+              if (res) {
+                const st = stats.get(name)
+                st.lastRunAt = Date.now()
+                st.lastResult = res
+              }
+            } catch (err) {
               const st = stats.get(name)
-              st.lastRunAt = Date.now()
-              st.lastResult = res
+              st.lastError = err.message
             }
-          } catch (err) {
-            const st = stats.get(name)
-            st.lastError = err.message
           }
-        }
-      }, pollIntervalMs)
-    : null
+        }, pollIntervalMs)
+      : null
   timer?.unref?.()
 
-  function list () {
+  function list() {
     return [...plugins.entries()].map(([name, p]) => ({
       name,
       description: p.description || '',
@@ -1270,13 +1602,22 @@ export async function createMirrorHost ({
   }
 
   // Live settings: followed feeds and replication take effect without a restart. The import folder is fixed at start.
-  function configure ({ feeds: nextFeeds, replicate: rep, replicateMinFreeBytes: minFree, replicateMbps: mbps, mediaCheck: check, slskUser: nextSlskUser, slskPass: nextSlskPass, slskServer: nextSlskServer } = {}) {
+  function configure({
+    feeds: nextFeeds,
+    replicate: rep,
+    replicateMinFreeBytes: minFree,
+    replicateMbps: mbps,
+    mediaCheck: check,
+    slskUser: nextSlskUser,
+    slskPass: nextSlskPass,
+    slskServer: nextSlskServer
+  } = {}) {
     if (check !== undefined && Boolean(check) !== mediaCheckEnabled) {
       mediaCheckEnabled = Boolean(check)
       if (mediaCheckEnabled) run('media-check').catch(() => {})
     }
     if (Array.isArray(nextFeeds) && JSON.stringify(nextFeeds) !== JSON.stringify(configuredFeeds)) {
-      const added = nextFeeds.filter(u => !configuredFeeds.includes(u))
+      const added = nextFeeds.filter((u) => !configuredFeeds.includes(u))
       configuredFeeds.splice(0, configuredFeeds.length, ...nextFeeds)
       for (const url of added) run('feed-mirror', { url }).catch(() => {})
     }
@@ -1292,7 +1633,11 @@ export async function createMirrorHost ({
       if (replicateEnabled) run('p2p-replicate').catch(() => {})
     }
     if (nextSlskUser !== undefined || nextSlskPass !== undefined || nextSlskServer !== undefined) {
-      soulseekPlugin.configure({ slskUser: nextSlskUser, slskPass: nextSlskPass, slskServer: nextSlskServer })
+      soulseekPlugin.configure({
+        slskUser: nextSlskUser,
+        slskPass: nextSlskPass,
+        slskServer: nextSlskServer
+      })
     }
     onchange?.()
   }
@@ -1307,7 +1652,7 @@ export async function createMirrorHost ({
   // still runs once and all stops start in the first call.
   // Limit: a close() call that a stop makes after its first await gets the shared promise, because
   // the host cannot tell it from another caller. Such a stop waits for itself.
-  function close () {
+  function close() {
     if (stopCaller) {
       closeCallers.add(stopCaller)
       return othersStopped
@@ -1319,29 +1664,33 @@ export async function createMirrorHost ({
     return closed
   }
 
-  async function stopAll () {
+  async function stopAll() {
     clearInterval(timer)
     // Cancel parked work in this turn. Keep the node available until every stop has settled.
     const others = Promise.withResolvers()
     othersStopped = others.promise
-    const stops = [...plugins.values()].map(plugin => {
+    const stops = [...plugins.values()].map((plugin) => {
       stopCaller = plugin
       const stop = (async () => plugin.stop?.())()
       stopCaller = null
       return { plugin, stop }
     })
     // A stop's own close() must not wait for that stop, so this promise covers only the other plugins.
-    others.resolve(Promise.allSettled(stops.filter(s => !closeCallers.has(s.plugin)).map(s => s.stop)).then(() => {}))
-    const stopped = await Promise.allSettled(stops.map(s => s.stop))
+    others.resolve(
+      Promise.allSettled(stops.filter((s) => !closeCallers.has(s.plugin)).map((s) => s.stop)).then(
+        () => {}
+      )
+    )
+    const stopped = await Promise.allSettled(stops.map((s) => s.stop))
     loopBackoff.destroy()
     traffic.stop()
-    const errors = stopped.filter(r => r.status === 'rejected').map(r => r.reason)
+    const errors = stopped.filter((r) => r.status === 'rejected').map((r) => r.reason)
     if (errors.length === 1) throw errors[0]
     if (errors.length) throw new AggregateError(errors, `${errors.length} plugins failed to stop`)
   }
 
   // Whether the file at `<blobs>:<blockOffset>` has been checked and is media (src/search.js offers only those).
-  const isMedia = key => mediaChecked.get(key) === true
+  const isMedia = (key) => mediaChecked.get(key) === true
 
   // After the owner removed announces (POST /v1/entries/remove): each `{ id, sha256 }` this relay imported from a
   // folder loses its file and its mirror-watch.json row when this relay mirrored that file, so the next scan has
@@ -1351,29 +1700,38 @@ export async function createMirrorHost ({
   // row matches the untouched file, which keeps the scan from importing it again until the file changes. An album
   // folder left with no files is removed with its pin. Scans wait while this runs. Returns `id/sha256` ->
   // 'deleted' | 'kept' for each file it found.
-  function mirroredHere (full, root) {
+  function mirroredHere(full, root) {
     const folder = dirname(full)
     if (resolve(folder) === resolve(root)) return false
-    try { if (JSON.parse(readFileSync(join(folder, MIRRORED_LIST), 'utf8')).includes(basename(full))) return true } catch {}
+    try {
+      if (JSON.parse(readFileSync(join(folder, MIRRORED_LIST), 'utf8')).includes(basename(full)))
+        return true
+    } catch {}
     return existsSync(join(folder, ALBUM_PIN))
   }
-  function dropEmptyAlbumFolder (folder, root) {
+  function dropEmptyAlbumFolder(folder, root) {
     if (resolve(folder) === resolve(root)) return
     try {
       const list = join(folder, MIRRORED_LIST)
       const left = readdirSync(folder)
-      if (left.some(n => n !== ALBUM_PIN && n !== MIRRORED_LIST)) {
-        if (left.includes(MIRRORED_LIST)) writeFileSync(list, JSON.stringify(JSON.parse(readFileSync(list, 'utf8')).filter(n => left.includes(n))) + '\n')
+      if (left.some((n) => n !== ALBUM_PIN && n !== MIRRORED_LIST)) {
+        if (left.includes(MIRRORED_LIST))
+          writeFileSync(
+            list,
+            JSON.stringify(JSON.parse(readFileSync(list, 'utf8')).filter((n) => left.includes(n))) +
+              '\n'
+          )
         return
       }
       for (const n of left) unlinkSync(join(folder, n))
       rmdirSync(folder)
     } catch {}
   }
-  async function forgetImported (gone) {
-    const want = new Set(gone.map(g => `${g.id}/${g.sha256}`))
+  async function forgetImported(gone) {
+    const want = new Set(gone.map((g) => `${g.id}/${g.sha256}`))
     const out = new Map()
-    for (let i = 0; scanningWatchDir && i < 600; i++) await new Promise(resolve => setTimeout(resolve, 100))
+    for (let i = 0; scanningWatchDir && i < 600; i++)
+      await new Promise((resolve) => setTimeout(resolve, 100))
     scanningWatchDir = true
     try {
       let changed = false
@@ -1388,10 +1746,17 @@ export async function createMirrorHost ({
           if (!out.has(fk)) out.set(fk, 'kept')
           continue
         }
-        try { unlinkSync(full) } catch (err) {
-          if (err?.code !== 'ENOENT') { if (!out.has(fk)) out.set(fk, 'kept'); continue }
+        try {
+          unlinkSync(full)
+        } catch (err) {
+          if (err?.code !== 'ENOENT') {
+            if (!out.has(fk)) out.set(fk, 'kept')
+            continue
+          }
         }
-        try { unlinkSync(`${full}.json`) } catch {}
+        try {
+          unlinkSync(`${full}.json`)
+        } catch {}
         delete watchLedger[ledgerKey]
         changed = true
         dropEmptyAlbumFolder(dirname(full), root)
@@ -1404,49 +1769,86 @@ export async function createMirrorHost ({
     return out
   }
 
-  // Staged files this host imported, by what became of their item. A copy: the library holds the item whole on this
-  // device, so the file is a second copy. Removed: no item in the library has the file's id and digest any more (a
-  // removal that did not go through `forgetImported` left it). With `drop` copies are deleted and their ledger rows
-  // stay; with `dropRemoved` removed files are deleted with their rows. A file with no matching row (not imported
-  // yet, or changed since), or whose item is in the library but not whole here, is the only copy and stays. Scans
-  // wait while this runs.
-  async function stagedCopies ({ drop = false, dropRemoved = false } = {}) {
-    const out = { files: 0, bytes: 0, copyFiles: 0, copyBytes: 0, removedFiles: 0, removedBytes: 0, droppedFiles: 0, droppedBytes: 0 }
-    if (!existsSync(stagingDir) || (watchDir && resolve(watchDir) === resolve(stagingDir))) return out
-    for (let i = 0; scanningWatchDir && i < 600; i++) await new Promise(resolve => setTimeout(resolve, 100))
-    if (scanningWatchDir) throw Object.assign(new Error('An import is running; try again when it finishes.'), { status: 503 })
+  // A catalog row can report owned bytes even when the blocks are missing. Check the actual slice.
+  async function stagedCopies({ drop = false } = {}) {
+    const out = { files: 0, bytes: 0, copyFiles: 0, copyBytes: 0, droppedFiles: 0, droppedBytes: 0 }
+    if (!existsSync(stagingDir) || (watchDir && resolve(watchDir) === resolve(stagingDir)))
+      return out
+    if (!lstatSync(stagingDir).isDirectory()) return out
+    if (scanningWatchDir) throw new Error('An import is running; try again when it finishes.')
     scanningWatchDir = true
-    let changed = false
     try {
       for (const f of listMedia(resolve(stagingDir))) {
         out.files++
         out.bytes += f.st.size
-        const ledgerKey = `staging:${f.rel}`
-        const row = watchLedger[ledgerKey]
+        const row = watchLedger[`staging:${f.rel}`]
         if (!row || row.size !== f.st.size || row.mtimeMs !== Math.trunc(f.st.mtimeMs)) continue
-        const same = (await node.search(row.id)).filter(e => e.id === row.id && e.sha256 === row.sha256)
-        const copy = same.some(e => e.local && e.cachedBytes >= e.size)
-        if (!copy && same.length) continue
-        if (copy) {
-          out.copyFiles++
-          out.copyBytes += f.st.size
-        } else {
-          out.removedFiles++
-          out.removedBytes += f.st.size
+        const item = (await node.search(row.id)).find(
+          (e) =>
+            e.id === row.id &&
+            e.sha256 === row.sha256 &&
+            e.size === f.st.size &&
+            e.local &&
+            !e.locked
+        )
+        if (!item) continue
+        const op = await node.findEntry(item.key)
+        if (!op?.blob || op.sha256 !== row.sha256 || op.size !== f.st.size) continue
+        if (drop) {
+          if (!lstatSync(f.full).isFile()) continue
+          const hash = createHash('sha256')
+          for await (const chunk of createReadStream(f.full)) hash.update(chunk)
+          if (hash.digest('hex') !== row.sha256) continue
         }
-        if (!(copy ? drop : dropRemoved)) continue
-        try { unlinkSync(f.full) } catch { continue }
-        try { unlinkSync(`${f.full}.json`) } catch {}
-        if (!copy) {
-          delete watchLedger[ledgerKey]
-          changed = true
+        const { blockOffset, blockLength } = op.blob
+        if (
+          !Number.isSafeInteger(blockOffset) ||
+          blockOffset < 0 ||
+          !Number.isSafeInteger(blockLength) ||
+          blockLength <= 0
+        )
+          continue
+        const core = node.store.get({
+          key: b4a.from(op.blobs, 'hex'),
+          active: false,
+          createIfMissing: false
+        })
+        try {
+          await core.ready()
+          if (
+            core.length < blockOffset + blockLength ||
+            !(await core.has(blockOffset, blockOffset + blockLength))
+          )
+            continue
+        } finally {
+          await core.close()
         }
+        out.copyFiles++
+        out.copyBytes += f.st.size
+        if (!drop) continue
+        if (
+          !lstatSync(stagingDir).isDirectory() ||
+          (f.dir && !lstatSync(dirname(f.full)).isDirectory())
+        )
+          continue
+        const current = lstatSync(f.full)
+        if (
+          !current.isFile() ||
+          current.ino !== f.st.ino ||
+          current.dev !== f.st.dev ||
+          current.size !== f.st.size ||
+          current.mtimeMs !== f.st.mtimeMs ||
+          current.ctimeMs !== f.st.ctimeMs
+        )
+          continue
+        unlinkSync(f.full)
+        const sidecar = `${f.full}.json`
+        if (existsSync(sidecar)) unlinkSync(sidecar)
         out.droppedFiles++
         out.droppedBytes += f.st.size
         if (f.dir) dropEmptyAlbumFolder(dirname(f.full), stagingDir)
       }
     } finally {
-      if (changed) saveWatchLedger()
       scanningWatchDir = false
     }
     return out
@@ -1461,105 +1863,144 @@ export async function createMirrorHost ({
     isMedia,
     forgetImported,
     stagedCopies,
-    providerThumb (name, id) {
+    providerThumb(name, id) {
       const p = plugins.get(name)
       return typeof p?.thumbnail === 'function' ? p.thumbnail(id) : null
     },
-    searchProvider (name, payload) {
+    searchProvider(name, payload) {
       const p = plugins.get(name)
-      if (!p || typeof p.search !== 'function') throw Object.assign(new Error(`Unknown provider: ${name}`), { status: 404 })
+      if (!p || typeof p.search !== 'function')
+        throw Object.assign(new Error(`Unknown provider: ${name}`), { status: 404 })
       return p.search(payload, ctxFor(name))
     },
     // One query over several sources. Each source answers under its own deadline and its own ranking: a queue place
     // on one and relevance on another cannot be compared, so rows are grouped by source, never scored across them.
     // A source that fails is one `errors` entry; the others still answer. `onSource` gets each source's part as it
     // finishes (the fastest first), for a caller that streams.
-    async searchSources ({ query, sources, limit, timeoutMs } = {}, onSource = null) {
+    async searchSources({ query, sources, limit, timeoutMs } = {}, onSource = null) {
       const q = String(query || '').trim()
       if (!q) throw Object.assign(new Error('query is required'), { status: 400 })
-      const known = [...plugins.entries()].filter(([, p]) => typeof p.search === 'function').map(([name]) => name)
+      const known = [...plugins.entries()]
+        .filter(([, p]) => typeof p.search === 'function')
+        .map(([name]) => name)
       // No `sources` means every source. Anything else must be a list that names at least one: a string or an
       // empty list is a caller's mistake, not a request for everything.
-      if (sources != null && (!Array.isArray(sources) || !sources.length || sources.some(s => typeof s !== 'string'))) {
-        throw Object.assign(new Error(`sources must be a list of source names (known: ${known.join(', ')})`), { status: 400 })
+      if (
+        sources != null &&
+        (!Array.isArray(sources) || !sources.length || sources.some((s) => typeof s !== 'string'))
+      ) {
+        throw Object.assign(
+          new Error(`sources must be a list of source names (known: ${known.join(', ')})`),
+          { status: 400 }
+        )
       }
       const wanted = sources ? [...new Set(sources)] : known
-      const unknown = wanted.find(name => !known.includes(name))
-      if (unknown) throw Object.assign(new Error(`Unknown source: ${unknown} (known: ${known.join(', ')})`), { status: 400 })
+      const unknown = wanted.find((name) => !known.includes(name))
+      if (unknown)
+        throw Object.assign(new Error(`Unknown source: ${unknown} (known: ${known.join(', ')})`), {
+          status: 400
+        })
       const deadline = Math.max(1000, Math.min(45_000, Number(timeoutMs) || 30_000))
-      const parts = await Promise.all(wanted.map(async name => {
-        let timer
-        let part
-        try {
-          const res = await Promise.race([
-            plugins.get(name).search({ query: q, ...(limit ? { limit } : {}) }, ctxFor(name)),
-            new Promise((_resolve, reject) => {
-              timer = setTimeout(() => reject(Object.assign(new Error(`No answer in ${Math.round(deadline / 1000)} s`), { status: 504 })), deadline)
-            })
-          ])
-          const results = (res?.candidates || []).map(c => ({
-            title: c.title || String(c.filename || '').replace(/\\/g, '/').split('/').pop() || '',
-            lossy: c.lossy === true || LOSSY_FILE.test(String(c.filename || '')) ? true : null,
-            ...c,
-            source: name
-          }))
-          part = { source: name, results, truncated: Boolean(res?.truncated) }
-        } catch (err) {
-          part = { source: name, results: [], truncated: false, error: { source: name, status: Number(err?.status) || 502, message: String(err?.message || err).slice(0, 300) } }
-        } finally {
-          clearTimeout(timer)
-        }
-        onSource?.(part)
-        return part
-      }))
+      const parts = await Promise.all(
+        wanted.map(async (name) => {
+          let timer
+          let part
+          try {
+            const res = await Promise.race([
+              plugins.get(name).search({ query: q, ...(limit ? { limit } : {}) }, ctxFor(name)),
+              new Promise((_resolve, reject) => {
+                timer = setTimeout(
+                  () =>
+                    reject(
+                      Object.assign(new Error(`No answer in ${Math.round(deadline / 1000)} s`), {
+                        status: 504
+                      })
+                    ),
+                  deadline
+                )
+              })
+            ])
+            const results = (res?.candidates || []).map((c) => ({
+              title:
+                c.title ||
+                String(c.filename || '')
+                  .replace(/\\/g, '/')
+                  .split('/')
+                  .pop() ||
+                '',
+              lossy: c.lossy === true || LOSSY_FILE.test(String(c.filename || '')) ? true : null,
+              ...c,
+              source: name
+            }))
+            part = { source: name, results, truncated: Boolean(res?.truncated) }
+          } catch (err) {
+            part = {
+              source: name,
+              results: [],
+              truncated: false,
+              error: {
+                source: name,
+                status: Number(err?.status) || 502,
+                message: String(err?.message || err).slice(0, 300)
+              }
+            }
+          } finally {
+            clearTimeout(timer)
+          }
+          onSource?.(part)
+          return part
+        })
+      )
       return {
         query: q,
         sources: wanted,
-        results: parts.flatMap(p => p.results),
-        bySource: Object.fromEntries(parts.map(p => [p.source, p.results.length])),
-        truncated: Object.fromEntries(parts.map(p => [p.source, p.truncated])),
-        errors: parts.filter(p => p.error).map(p => p.error)
+        results: parts.flatMap((p) => p.results),
+        bySource: Object.fromEntries(parts.map((p) => [p.source, p.results.length])),
+        truncated: Object.fromEntries(parts.map((p) => [p.source, p.truncated])),
+        errors: parts.filter((p) => p.error).map((p) => p.error)
       }
     },
-    browseProvider (name, payload) {
+    browseProvider(name, payload) {
       const p = plugins.get(name)
-      if (!p || typeof p.browse !== 'function') throw Object.assign(new Error(`Unknown provider: ${name}`), { status: 404 })
+      if (!p || typeof p.browse !== 'function')
+        throw Object.assign(new Error(`Unknown provider: ${name}`), { status: 404 })
       return p.browse(payload, ctxFor(name))
     },
-    mirrorProvider (name, payload) {
+    mirrorProvider(name, payload) {
       const p = plugins.get(name)
-      if (!p || typeof p.mirror !== 'function') throw Object.assign(new Error(`Unknown provider: ${name}`), { status: 404 })
+      if (!p || typeof p.mirror !== 'function')
+        throw Object.assign(new Error(`Unknown provider: ${name}`), { status: 404 })
       return p.mirror(payload, ctxFor(name))
     },
-    listProviderJobs () {
+    listProviderJobs() {
       const out = []
       for (const p of plugins.values()) {
         if (typeof p.listJobs === 'function') out.push(...p.listJobs())
       }
       return out
     },
-    getProviderJob (jobId) {
+    getProviderJob(jobId) {
       for (const p of plugins.values()) {
         const j = p.getJob?.(jobId)
         if (j) return j
       }
       return null
     },
-    cancelProviderJob (jobId) {
+    cancelProviderJob(jobId) {
       for (const p of plugins.values()) {
         const j = p.cancelJob?.(jobId)
         if (j) return j
       }
       return null
     },
-    retryProviderJob (jobId) {
+    retryProviderJob(jobId) {
       for (const [name, p] of plugins) {
         const j = p.retryJob?.(jobId, ctxFor(name))
         if (j) return j
       }
       return null
     },
-    wakeProviderJobs () {
+    wakeProviderJobs() {
       let count = 0
       for (const [name, p] of plugins) {
         count += Number(p.wakeJobs?.(ctxFor(name))) || 0

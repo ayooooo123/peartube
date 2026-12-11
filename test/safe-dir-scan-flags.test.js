@@ -4,15 +4,16 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { constants } from 'node:fs'
 import { arch, platform } from 'node:os'
-import { linuxOpenFlags } from '../src/node/safe-dir-scan.js'
+import * as scanner from '../src/node/safe-dir-scan.js'
 
-test(
-  'the fallback open flags match the kernel values on this Linux host',
-  { skip: platform() !== 'linux' && 'needs a Linux host' },
-  () => {
-    assert.deepEqual(linuxOpenFlags(platform(), arch()), {
+test('use kernel open flags only on supported Linux and Android architectures', () => {
+  assert.equal(typeof scanner.linuxOpenFlags, 'function')
+  assert.equal(scanner.linuxOpenFlags('darwin', 'arm64'), null)
+  assert.equal(scanner.linuxOpenFlags('linux', 'unknown'), null)
+  if (platform() === 'linux') {
+    assert.deepEqual(scanner.linuxOpenFlags(platform(), arch()), {
       O_DIRECTORY: constants.O_DIRECTORY,
       O_NOFOLLOW: constants.O_NOFOLLOW
     })
   }
-)
+})

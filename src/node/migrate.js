@@ -7,12 +7,13 @@ import Corestore from 'corestore'
 import CoreStorage from 'hypercore-storage'
 import b4a from 'b4a'
 import hypercoreCrypto from 'hypercore-crypto'
-import { existsSync, lstatSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, lstatSync, readdirSync, readFileSync, rmSync } from 'node:fs'
 import { join, resolve, sep } from 'node:path'
 import { Readable } from 'streamx'
 import { makeApply, makeIsTrusted } from '../apply.js'
 import { HEX64, decodeOp, isSystemViewKey } from '../protocol.js'
 import { createVaultManager } from '../vault.js'
+import { readJsonState, writeJsonState } from '../state-file.js'
 
 const WORKLET_READ_STORAGE_OPTS = {
   writeBufferSize: 4 * 1024 * 1024,
@@ -260,14 +261,6 @@ async function copyChannelOps(ctx, oldStore, ops, existing) {
   return { copied, skipped, locked, hadFailure }
 }
 
-function readMarker(marker) {
-  try {
-    return JSON.parse(readFileSync(marker, 'utf8'))
-  } catch {
-    return null
-  }
-}
-
 // Bytes of regular files under `dir`, never following links (the same files `rmSync` removes).
 function dirBytes(dir) {
   let total = 0
@@ -296,12 +289,17 @@ async function migrateLegacyDir(ctx, legacyDir, existing, migratedChannels, forc
   const marker = join(legacyDir, `.migrated-to-${ctx.channel.primaryKey.slice(0, 16)}`)
   // A marker from before `holdsActive` was recorded cannot prove the folder is safe to delete: run again (copies
   // are skipped by fingerprint, so a re-run only re-checks).
-  const prev = !force && existsSync(marker) ? readMarker(marker) : null
-  if (prev && typeof prev.holdsActive === 'boolean') {
+  const prev = force ? null : readJsonState(marker)
+  if (
+    prev?.to === ctx.channel.primaryKey &&
+    typeof prev.holdsActive === 'boolean' &&
+    Number.isSafeInteger(prev.locked) &&
+    prev.locked >= 0
+  ) {
     return {
       copied,
       skipped,
-      locked: Number(prev.locked) || 0,
+      locked: prev.locked,
       complete: prev.holdsActive === false
     }
   }
@@ -344,9 +342,9 @@ async function migrateLegacyDir(ctx, legacyDir, existing, migratedChannels, forc
   let complete = false
   if (!ctx.life.closing && !hadFailure) {
     try {
-      writeFileSync(
+      writeJsonState(
         marker,
-        JSON.stringify({ to: ctx.channel.primaryKey, at: Date.now(), copied, locked, holdsActive }),
+        { to: ctx.channel.primaryKey, at: Date.now(), copied, locked, holdsActive },
         { mode: 0o600 }
       )
       complete = !holdsActive

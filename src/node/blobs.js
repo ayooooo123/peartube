@@ -11,6 +11,7 @@ import { readdirSync, readFileSync, statfsSync, statSync, writeFileSync } from '
 import { join } from 'node:path'
 import { unwrapVideoKey, wrapVideoKey } from '../mnemonic.js'
 import { logger } from '#logger'
+import { readJsonState, writeJsonState } from '../state-file.js'
 import { collectKnownSystemDiscs } from './storage-breakdown.js'
 import {
   BLOB_BLOCK_SIZE,
@@ -231,11 +232,9 @@ export async function createBlobs(ctx) {
   // first (they have no recency). Never a named core (every write today, including a resumable upload, is named
   // `video:…`), a core this node owns or holds, a known channel/system core, a search/meta core, or small-block
   // (log/index) data.
-  // A nameless core this node can write is a leftover from older builds that no channel here uses: it counts as
-  // cache too, and `authoredOrphans` lets the clear paths reach it past their `core.writable` guard.
+  // A sparse channel view can miss an owned file. Never infer that a writable core is disposable.
   const ORPHAN_MIN_AVG_BLOCK = 32 * 1024
   let orphanScanDone = false
-  const authoredOrphans = new Set()
   // Why the last scan adopted or skipped each core, for Inspect Storage.
   let orphanScanStats = null
   async function adoptOrphanCores({ force = false } = {}) {
@@ -283,7 +282,10 @@ export async function createBlobs(ctx) {
           batch.map((x) => x.discoveryKey),
           { auth: true, head: true, hints: false }
         )
-        .catch(() => null)
+        .catch((err) => {
+          logger.warn('blobs orphan metadata unavailable:', err?.code || err?.name)
+          return null
+        })
       if (!infos) {
         stats.noInfo += batch.length
         continue
@@ -314,26 +316,24 @@ export async function createBlobs(ctx) {
           stats.scoped++
           continue
         }
-        const authored = Boolean(info.auth.keyPair)
+        if (info.auth.keyPair) {
+          stats.authored++
+          continue
+        }
         if (cachedBlobs.has(hex) || blobCores.has(hex)) {
-          if (authored) {
-            authoredOrphans.add(hex)
-            stats.authored++
-          }
           stats.tracked++
           continue
         }
-        probe.push({ hex, authored, ...batch[j] })
+        probe.push({ hex, ...batch[j] })
       }
       for (let k = 0; k < probe.length && !ctx.life.closing; k += 16) {
         const coreStats = await Promise.all(
-          probe
-            .slice(k, k + 16)
-            .map((x) =>
-              ctx.storage
-                .readCoreStats(x.discoveryKey, { coreVersion: x.version })
-                .catch(() => null)
-            )
+          probe.slice(k, k + 16).map((x) =>
+            ctx.storage.readCoreStats(x.discoveryKey, { coreVersion: x.version }).catch((err) => {
+              logger.warn('blobs orphan stats unavailable:', err?.code || err?.name)
+              return null
+            })
+          )
         )
         for (let m = 0; m < coreStats.length; m++) {
           const s = coreStats[m]
@@ -345,12 +345,8 @@ export async function createBlobs(ctx) {
             stats.smallBlocks++
             continue
           }
-          const { hex, authored } = probe[k + m]
+          const { hex } = probe[k + m]
           if (cachedBlobs.has(hex) || blobCores.has(hex) || isHeld(hex)) continue
-          if (authored) {
-            authoredOrphans.add(hex)
-            stats.authored++
-          }
           recordCached(hex, s.length, s.byteLength, s.blocks)
           adopted++
         }
@@ -448,17 +444,13 @@ export async function createBlobs(ctx) {
       p.blob.blockLength >= 0
     )
   }
-  try {
-    for (const p of JSON.parse(readFileSync(pinsPath, 'utf8'))) {
-      if (!validPin(p)) continue
-      pins.set(p.key, p)
-      indexPin(p)
-    }
-  } catch (err) {
-    if (err?.code !== 'ENOENT') logger.warn('blobs pins load failed:', err?.message || err)
+  for (const p of readJsonState(pinsPath, { onMissing: [], validate: Array.isArray })) {
+    if (!validPin(p)) continue
+    pins.set(p.key, p)
+    indexPin(p)
   }
   function writePins(next) {
-    writeFileSync(pinsPath, JSON.stringify([...next.values()]), { mode: 0o600 })
+    writeJsonState(pinsPath, [...next.values()], { mode: 0o600 })
   }
   // Persist first, then change memory: a failed write leaves both as they were.
   function commitPin(key, p) {
@@ -601,7 +593,7 @@ export async function createBlobs(ctx) {
     }
     const size = Math.max(0, Number(entry.size) || 0)
     if (!isOwnedBlob(entry.blobs) && !pins.has(key)) {
-      const have = await entryCachedBytes(blobCores.get(entry.blobs), entry).catch(() => 0)
+      const have = await entryCachedBytes(blobCores.get(entry.blobs), entry)
       const need = Math.max(0, size - have)
       const room = cacheFloorBytes() + cachedTotalBytes()
       if (need > room) throw pinError('Not enough free space to keep this on device', 507)
@@ -634,7 +626,10 @@ export async function createBlobs(ctx) {
   async function listPins() {
     const out = []
     for (const p of pins.values()) {
-      const localBytes = await heldBytes(p).catch(() => 0)
+      const localBytes = await heldBytes(p).catch((err) => {
+        logger.warn('blobs pin stats unavailable:', err?.code || err?.name)
+        return 0
+      })
       out.push({ key: p.key, id: p.id, title: p.title, size: p.size, localBytes, at: p.at })
     }
     return out.sort((a, b) => b.at - a.at)
@@ -645,7 +640,10 @@ export async function createBlobs(ctx) {
     for (const p of [...pins.values()]) {
       if (ctx.life.closing) return
       if (!pins.has(p.key)) continue
-      const entry = await ctx.catalog?.findEntry?.(p.key).catch(() => null)
+      const entry = await ctx.catalog?.findEntry?.(p.key).catch((err) => {
+        logger.warn('blobs pin entry unavailable:', err?.code || err?.name)
+        return null
+      })
       if (entry?.blobs && entry.blob && HEX64.test(entry.blobs) && entry.blobs !== p.blobs) {
         try {
           commitPin(p.key, {
@@ -1565,12 +1563,7 @@ export async function createBlobs(ctx) {
       let clearedBytes = 0
       try {
         if (!core.opened) await core.ready()
-        if (
-          (core.writable && !authoredOrphans.has(hex)) ||
-          isOwnedBlob(hex) ||
-          isHeld(hex) ||
-          pendingKeep.has(hex)
-        ) {
+        if (core.writable || isOwnedBlob(hex) || isHeld(hex) || pendingKeep.has(hex)) {
           return 0
         }
         if (core.length === 0) {
@@ -1834,7 +1827,7 @@ export async function createBlobs(ctx) {
         try {
           if (!core.opened) await core.ready()
           if (
-            (core.writable && !authoredOrphans.has(entry.blobs)) ||
+            core.writable ||
             isOwnedBlob(entry.blobs) ||
             isHeld(entry.blobs) ||
             pendingKeep.has(entry.blobs)

@@ -221,12 +221,22 @@ export function createMetaCaches(ctx, isSeedFull) {
     }
   }
 
+  function clearCaches() {
+    return (
+      (artCache.clear?.() || 0) +
+      (cardCache.clear?.() || 0) +
+      (detailCache.clear?.() || 0) +
+      (segmentsCache.clear?.() || 0)
+    )
+  }
+
   return {
     artCache,
     cardCache,
     detailCache,
     segmentsCache,
     applyLimits,
+    clearCaches,
     limits,
     removedMeta,
     createApplyHooks

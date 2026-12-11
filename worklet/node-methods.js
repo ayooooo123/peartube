@@ -1,4 +1,21 @@
+import { join } from 'node:path'
 import { generateRecoveryPhrase } from '../src/mnemonic.js'
+import { purgeDirContentsSafe } from '../src/node/safe-dir-scan.js'
+
+const IDLE_WORK_DIRS = ['youtube-work', 'rumble-work', 'soundcloud-work']
+
+function clearIdleWorkDirs(storage, api) {
+  if (!storage) return 0
+  const activeAcquire = api?.acquirer
+    ?.list?.()
+    ?.some((j) => j && (j.state === 'queued' || j.state === 'running'))
+  if (activeAcquire) return 0
+  let freed = 0
+  for (const name of IDLE_WORK_DIRS) {
+    freed += purgeDirContentsSafe(join(storage, name))
+  }
+  return freed
+}
 
 export function createNodeMethods({
   current,
@@ -164,9 +181,20 @@ export function createNodeMethods({
       return res
     },
     clearCache: async ({ key = null } = {}) => {
-      const res = await (await current()).clearCache(key)
+      const n = await current()
+      const res = await n.clearCache(key)
+      let extraReclaimed = 0
+      if (!key) {
+        const api = getPeerApi()
+        const ext = await api?.external?.clearCache?.().catch(() => ({ reclaimedBytes: 0 }))
+        extraReclaimed += Number(ext?.reclaimedBytes) || 0
+        extraReclaimed += clearIdleWorkDirs(api?.storage, api)
+      }
       update()
-      return res
+      return {
+        clearedBytes: Number(res?.clearedBytes) || 0,
+        reclaimedBytes: (Number(res?.reclaimedBytes) || 0) + extraReclaimed
+      }
     },
     pin: async ({ key, on = true } = {}) => {
       const res = await (await current()).pin(key, on)

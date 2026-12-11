@@ -124,16 +124,16 @@ class PlayerHost(private val activity: Activity) {
     }
 
     /** Requests fresh views; old ones stay attached until native retirement is proved. */
-    fun open() {
+    fun open(hiddenForBackgroundAudio: Boolean = false) {
         if (destroyed) return
         wanted = true
-        hiddenForBackgroundAudio = false
+        this.hiddenForBackgroundAudio = hiddenForBackgroundAudio
         aspect = 0f
         frameRate = 0f
         val interactive = runCatching {
             activity.getSystemService(PowerManager::class.java)?.isInteractive != false
         }.getOrDefault(true)
-        setBackgroundAudio(!interactive)
+        setBackgroundAudio(hiddenForBackgroundAudio || !interactive)
         forgetPicture()
         beginRetirement()
         advance()

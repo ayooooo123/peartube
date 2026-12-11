@@ -294,4 +294,144 @@ class MiniPlayerAndPipUpgradesTest {
         assertTrue("MiniGlassIconButton must provide >=44dp touch target", iconBtnBody.contains(".size(44.dp)"))
         assertTrue("MiniSeekGlassButton must provide >=44dp touch target", seekBtnBody.contains(".size(44.dp)"))
     }
+
+    // ── R2 Council MUST-FIX & SHOULD-FIX: BackgroundAudio bar, expand/close, queue advance ──
+
+    @Test
+    fun backgroundAudioBarVisibilityPolicyMatchesActiveBackgroundModeOnly() {
+        assertTrue(
+            shouldShowBackgroundAudioBar(
+                hasActiveVideo = true,
+                mode = VideoDisplayMode.BackgroundAudio,
+                inSystemPip = false,
+                vaultLocked = false,
+            ),
+        )
+        assertFalse(shouldShowBackgroundAudioBar(hasActiveVideo = false, mode = VideoDisplayMode.BackgroundAudio))
+        assertFalse(shouldShowBackgroundAudioBar(hasActiveVideo = true, mode = VideoDisplayMode.Closed))
+        assertFalse(shouldShowBackgroundAudioBar(hasActiveVideo = true, mode = VideoDisplayMode.Fullscreen))
+        assertFalse(shouldShowBackgroundAudioBar(hasActiveVideo = true, mode = VideoDisplayMode.Mini))
+        assertFalse(shouldShowBackgroundAudioBar(hasActiveVideo = true, mode = VideoDisplayMode.Pip))
+        assertFalse(
+            shouldShowBackgroundAudioBar(
+                hasActiveVideo = true,
+                mode = VideoDisplayMode.BackgroundAudio,
+                inSystemPip = true,
+            ),
+        )
+        assertFalse(
+            shouldShowBackgroundAudioBar(
+                hasActiveVideo = true,
+                mode = VideoDisplayMode.BackgroundAudio,
+                vaultLocked = true,
+            ),
+        )
+    }
+
+    @Test
+    fun backgroundAudioExpandAndCloseTransitionsWorkCleanlyWithoutOneWayDoor() {
+        val mode = kotlinx.coroutines.flow.MutableStateFlow(VideoDisplayMode.BackgroundAudio)
+        var exitBgCalls = 0
+        var closeCalls = 0
+
+        // BackgroundAudio -> expandVideo() restores Fullscreen and clears background-audio-only state
+        val expanded = applyExpandVideoTransition(
+            hasActiveVideo = true,
+            videoModeFlow = mode,
+            onExitBackgroundAudio = { exitBgCalls++ },
+        )
+        assertTrue(expanded)
+        assertEquals(VideoDisplayMode.Fullscreen, mode.value)
+        assertEquals(1, exitBgCalls)
+        assertTrue(shouldAllowAutoPip(hasActiveVideo = true, mode = mode.value, isPlaying = true))
+
+        // Re-enter BackgroundAudio -> close transitions cleanly to Closed
+        mode.value = VideoDisplayMode.BackgroundAudio
+        val closed = applyCloseVideoTransition(
+            videoModeFlow = mode,
+            onClose = { closeCalls++ },
+        )
+        assertTrue(closed)
+        assertEquals(VideoDisplayMode.Closed, mode.value)
+        assertEquals(1, closeCalls)
+        assertFalse(shouldShowBackgroundAudioBar(hasActiveVideo = false, mode = mode.value))
+    }
+
+    @Test
+    fun queueAutoAdvancePreservesBackgroundAudioInsteadOfForcingFullscreen() {
+        assertTrue(shouldPreserveVideoModeOnQueueAdvance(VideoDisplayMode.BackgroundAudio))
+        assertTrue(shouldPreserveVideoModeOnQueueAdvance(VideoDisplayMode.Mini))
+        assertTrue(shouldPreserveVideoModeOnQueueAdvance(VideoDisplayMode.Pip))
+        assertFalse(shouldPreserveVideoModeOnQueueAdvance(VideoDisplayMode.Fullscreen))
+        assertFalse(shouldPreserveVideoModeOnQueueAdvance(VideoDisplayMode.Closed))
+
+        // Auto-advance while in BackgroundAudio keeps BackgroundAudio
+        assertEquals(
+            VideoDisplayMode.BackgroundAudio,
+            resolveVideoModeOnOpen(
+                currentMode = VideoDisplayMode.BackgroundAudio,
+                preserveMode = shouldPreserveVideoModeOnQueueAdvance(VideoDisplayMode.BackgroundAudio),
+            ),
+        )
+
+        // Manual new video open (preserveMode = false) still opens Fullscreen
+        assertEquals(
+            VideoDisplayMode.Fullscreen,
+            resolveVideoModeOnOpen(
+                currentMode = VideoDisplayMode.BackgroundAudio,
+                preserveMode = false,
+            ),
+        )
+
+        // Opening from Closed always opens Fullscreen even when preserveMode = true
+        assertEquals(
+            VideoDisplayMode.Fullscreen,
+            resolveVideoModeOnOpen(
+                currentMode = VideoDisplayMode.Closed,
+                preserveMode = true,
+            ),
+        )
+
+        // Contract check: AppModel queue auto-advance passes preserveMode through playNextInVideoQueue
+        val appModelSrc = appSource("AppModel.kt")
+        assertTrue(
+            "AppModel.onVideoPlaybackEnded must preserve video mode during queue auto-advance",
+            appModelSrc.contains("shouldPreserveVideoModeOnQueueAdvance("),
+        )
+        assertTrue(
+            "AppModel.openVideo must delegate mode resolution to resolveVideoModeOnOpen",
+            appModelSrc.contains("resolveVideoModeOnOpen("),
+        )
+    }
+
+    @Test
+    fun backgroundAudioBarProvidesAccessibleExpandPlayPauseAndCloseWithoutRestingBorder() {
+        val playScreenSrc = appSource("ui/PlayScreen.kt")
+        val barStart = playScreenSrc.indexOf("private fun BackgroundAudioBar(")
+        assertTrue("PlayScreen.kt must define BackgroundAudioBar", barStart >= 0)
+        val barEnd = playScreenSrc.indexOf("private fun FloatingVideoMiniPlayer(", barStart)
+        assertTrue("BackgroundAudioBar must be defined cleanly in PlayScreen.kt", barEnd > barStart)
+        val bar = playScreenSrc.substring(barStart, barEnd)
+
+        assertFalse("BackgroundAudioBar must not draw a decorative resting border", bar.contains(".border("))
+        assertTrue("BackgroundAudioBar must render HeadphonesIcon indicator", bar.contains("HeadphonesIcon"))
+        assertTrue("BackgroundAudioBar must wire expand action", bar.contains("onExpand"))
+        assertTrue("BackgroundAudioBar must wire play/pause action", bar.contains("onTogglePlay"))
+        assertTrue("BackgroundAudioBar must wire close/stop action", bar.contains("onClose"))
+        assertTrue("BackgroundAudioBar must provide >=44dp touch targets", bar.contains(".size(44.dp)"))
+        assertTrue("BackgroundAudioBar must render a subtle progress hairline", bar.contains("Brand"))
+
+        // Verify VideoSessionHost renders BackgroundAudioBar instead of returning an empty screen in BackgroundAudio
+        val modeBranchStart = playScreenSrc.indexOf("if (mode == VideoDisplayMode.BackgroundAudio)")
+        assertTrue("VideoSessionHost must handle VideoDisplayMode.BackgroundAudio explicitly", modeBranchStart >= 0)
+        val modeBranch = playScreenSrc.substring(modeBranchStart, minOf(playScreenSrc.length, modeBranchStart + 700))
+        assertTrue(
+            "VideoSessionHost must render BackgroundAudioBar when shouldShowBackgroundAudioBar is true",
+            modeBranch.contains("shouldShowBackgroundAudioBar(") && modeBranch.contains("BackgroundAudioBar("),
+        )
+        assertFalse(
+            "VideoSessionHost must NOT mount a video Slot while in BackgroundAudio",
+            modeBranch.contains("Slot("),
+        )
+    }
 }

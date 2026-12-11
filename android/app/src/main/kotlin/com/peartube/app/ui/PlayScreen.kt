@@ -144,6 +144,7 @@ import com.peartube.app.shouldApplyOrientationPolicy
 import com.peartube.app.shouldKeepScreenOnForVideo
 import com.peartube.app.shouldReportMiniSourceRect
 import com.peartube.app.shouldReportPipSourceRect
+import com.peartube.app.shouldShowBackgroundAudioBar
 import com.peartube.shared.formatBytes
 import com.peartube.app.p2pSummary
 import com.peartube.app.ChapterSegment
@@ -260,7 +261,7 @@ fun VideoSessionHost(
         model.playStarted = false
         openError = null
         model.setPlayerActive(true)
-        host.open()
+        host.open(hiddenForBackgroundAudio = latestMode == VideoDisplayMode.BackgroundAudio)
         val soundfont = File(context.filesDir, "soundfont.sf2").takeIf { it.isFile }?.path
         val active = AtomicBoolean(true)
         val opening = openingScope.launch(Dispatchers.IO) {
@@ -294,6 +295,10 @@ fun VideoSessionHost(
             }
             withContext(Dispatchers.Main.immediate + NonCancellable) {
                 if (active.get()) {
+                    if (opened != 0L && (vaultLocked || latestMode == VideoDisplayMode.BackgroundAudio)) {
+                        runCatching { NativePlayer.setBackgroundAudio(opened, true) }
+                            .onFailure { Log.w("PearTubePlayer", "initial setBackgroundAudio(true) failed", it) }
+                    }
                     openError = failure ?: if (opened == 0L) "The player did not start." else null
                     handle = opened
                 } else if (opened != 0L) {
@@ -459,6 +464,13 @@ fun VideoSessionHost(
                         if (handle != h) return
                         runCatching { NativePlayer.setBackgroundAudio(h, true) }
                             .onFailure { Log.w("PearTubePlayer", "enterBackgroundAudio failed", it) }
+                    }
+
+                    override fun exitBackgroundAudio() {
+                        if (handle != h) return
+                        // Restore view visibility so SurfaceView recreates and SurfaceCallback.admit()
+                        // clears NativePlayer.setBackgroundAudio(h, false) once the new Surface is bound.
+                        host.setBackgroundAudioHidden(false)
                     }
                 },
             )
@@ -791,9 +803,33 @@ fun VideoSessionHost(
         NativePlayer.seek(handle, to)
     }
 
-    // While the vault is locked or audio-only background mode is active, keep NativePlayer and
-    // MediaPlaybackService audio alive without rendering video chrome or transparent Surface cutouts.
-    if (vaultLocked || mode == VideoDisplayMode.BackgroundAudio) return
+    // While the vault is locked, keep NativePlayer and lockscreen MediaSession audio alive
+    // without rendering video chrome or transparent Surface cutouts behind VaultLockScreen.
+    if (vaultLocked) return
+
+    // Mode 0: Audio-only background playback — video surface stays detached while a compact borderless
+    // bar lets the user return to video, toggle play/pause, or close cleanly at any time.
+    if (mode == VideoDisplayMode.BackgroundAudio) {
+        if (shouldShowBackgroundAudioBar(
+                hasActiveVideo = true,
+                mode = mode,
+                inSystemPip = activity.isInPictureInPictureMode,
+                vaultLocked = vaultLocked,
+            )
+        ) {
+            BackgroundAudioBar(
+                title = liveEntry.title,
+                playing = state.playing,
+                busy = busy,
+                progress = if (length > 0L) (shown.toFloat() / length).coerceIn(0f, 1f) else 0f,
+                bottomClearance = miniBottomClearance,
+                onExpand = { model.expandVideo() },
+                onTogglePlay = ::playPause,
+                onClose = ::leave,
+            )
+        }
+        return
+    }
 
     // Mode 1: Android OS Picture-in-Picture — clean full-bleed video only (no chrome or in-app mini-player!)
     if (mode == VideoDisplayMode.Pip) {
@@ -1894,6 +1930,148 @@ private fun VideoQueueSheet(
                             )
                         }
                     }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun BackgroundAudioBar(
+    title: String,
+    playing: Boolean,
+    busy: Boolean,
+    progress: Float,
+    bottomClearance: Dp,
+    onExpand: () -> Unit,
+    onTogglePlay: () -> Unit,
+    onClose: () -> Unit,
+) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .navigationBarsPadding(),
+    ) {
+        Column(
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth()
+                .padding(start = 14.dp, end = 14.dp, bottom = bottomClearance)
+                .shadow(18.dp, CardShape)
+                .clip(CardShape)
+                .background(CardElevated)
+                .semantics { contentDescription = "Background audio: $title. Tap to return to video" }
+                .clickable(onClick = onExpand),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 12.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(36.dp)
+                        .clip(CircleShape)
+                        .background(CardBg),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = HeadphonesIcon,
+                        contentDescription = null,
+                        tint = Brand,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(1.dp),
+                ) {
+                    Text(
+                        text = title.ifBlank { "Video" },
+                        color = Ink,
+                        fontSize = 13.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = "Background audio",
+                        color = Dim,
+                        fontSize = 11.5.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .size(44.dp)
+                        .clip(CircleShape)
+                        .semantics { contentDescription = if (playing) "Pause background audio" else "Play background audio" }
+                        .clickable(onClick = onTogglePlay),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (busy) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            color = Ink,
+                            strokeWidth = 2.dp,
+                        )
+                    } else {
+                        Icon(
+                            imageVector = if (playing) PauseIcon else PlayIcon,
+                            contentDescription = null,
+                            tint = Ink,
+                            modifier = Modifier.size(22.dp),
+                        )
+                    }
+                }
+                Box(
+                    modifier = Modifier
+                        .size(44.dp)
+                        .clip(CircleShape)
+                        .semantics { contentDescription = "Return to video" }
+                        .clickable(onClick = onExpand),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = ExpandMiniIcon,
+                        contentDescription = null,
+                        tint = Ink,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .size(44.dp)
+                        .clip(CircleShape)
+                        .semantics { contentDescription = "Stop background audio" }
+                        .clickable(onClick = onClose),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = CloseIcon,
+                        contentDescription = null,
+                        tint = Dim,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+            }
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(2.5.dp)
+                    .background(GlassHighlight),
+            ) {
+                val clampedProgress = progress.coerceIn(0f, 1f)
+                if (clampedProgress > 0f) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxHeight()
+                            .fillMaxWidth(clampedProgress)
+                            .background(Brand),
+                    )
                 }
             }
         }

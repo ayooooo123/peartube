@@ -208,6 +208,62 @@ internal fun applyEnterBackgroundAudioTransition(
     return true
 }
 
+/**
+ * Expands an active video session back to fullscreen, invoking [onExitBackgroundAudio] when
+ * returning from [VideoDisplayMode.BackgroundAudio] so the video surface and audio-only drain reset cleanly.
+ */
+internal fun applyExpandVideoTransition(
+    hasActiveVideo: Boolean,
+    videoModeFlow: MutableStateFlow<VideoDisplayMode>,
+    onExitBackgroundAudio: () -> Unit = {},
+): Boolean {
+    if (!hasActiveVideo) return false
+    val wasBackground = videoModeFlow.value == VideoDisplayMode.BackgroundAudio
+    videoModeFlow.value = VideoDisplayMode.Fullscreen
+    if (wasBackground) {
+        onExitBackgroundAudio()
+    }
+    return true
+}
+
+/** Closes video playback cleanly from any display mode, including [VideoDisplayMode.BackgroundAudio]. */
+internal fun applyCloseVideoTransition(
+    videoModeFlow: MutableStateFlow<VideoDisplayMode>,
+    onClose: () -> Unit = {},
+): Boolean {
+    val wasOpen = videoModeFlow.value != VideoDisplayMode.Closed
+    videoModeFlow.value = VideoDisplayMode.Closed
+    onClose()
+    return wasOpen
+}
+
+/**
+ * Shows the compact in-app Background Audio bar whenever a video is actively playing in
+ * [VideoDisplayMode.BackgroundAudio] outside system PiP and vault lock.
+ */
+internal fun shouldShowBackgroundAudioBar(
+    hasActiveVideo: Boolean,
+    mode: VideoDisplayMode,
+    inSystemPip: Boolean = false,
+    vaultLocked: Boolean = false,
+): Boolean = hasActiveVideo && mode == VideoDisplayMode.BackgroundAudio && !inSystemPip && !vaultLocked
+
+/** Preserves non-fullscreen display modes (BackgroundAudio, Mini, Pip) during automatic queue advance. */
+internal fun shouldPreserveVideoModeOnQueueAdvance(currentMode: VideoDisplayMode): Boolean =
+    currentMode == VideoDisplayMode.BackgroundAudio ||
+        currentMode == VideoDisplayMode.Mini ||
+        currentMode == VideoDisplayMode.Pip
+
+/** Resolves the video display mode when opening a video item (explicit opens enter Fullscreen; preserved advances keep mode). */
+internal fun resolveVideoModeOnOpen(
+    currentMode: VideoDisplayMode,
+    preserveMode: Boolean,
+): VideoDisplayMode = if (!preserveMode || currentMode == VideoDisplayMode.Closed) {
+    VideoDisplayMode.Fullscreen
+} else {
+    currentMode
+}
+
 /** Clamps a floating mini-player position inside the safe drag bounds. */
 internal fun clampMiniPlayerPosition(
     x: Float,

@@ -228,21 +228,51 @@ export async function createBlobs(ctx) {
   }
   // Media cores on disk that no ledger names (a republished entry's old core, a cache-lru.json that predates them,
   // a source no longer followed) are still volunteer cache: adopt them so the budget counts them and evicts them
-  // first (they have no recency). Only another channel's read-only media qualifies: never a core this node can
-  // write, a named core, a known channel/system core, a search/meta core, or small-block (log/index) data.
+  // first (they have no recency). Never a named core (every write today, including a resumable upload, is named
+  // `video:…`), a core this node owns or holds, a known channel/system core, a search/meta core, or small-block
+  // (log/index) data.
+  // A nameless core this node can write is a leftover from older builds that no channel here uses: it counts as
+  // cache too, and `authoredOrphans` lets the clear paths reach it past their `core.writable` guard.
   const ORPHAN_MIN_AVG_BLOCK = 32 * 1024
   let orphanScanDone = false
+  const authoredOrphans = new Set()
+  // Why the last scan adopted or skipped each core, for Inspect Storage.
+  let orphanScanStats = null
   async function adoptOrphanCores({ force = false } = {}) {
     if (orphanScanDone && !force) return 0
     const coreStorage = ctx.storage.coreStorage
     if (ctx.life.closing || coreStorage.closed || coreStorage.version === 0) return 0
     orphanScanDone = true
+    const stats = {
+      at: Date.now(),
+      force,
+      cores: 0,
+      named: 0,
+      oldVersion: 0,
+      noInfo: 0,
+      authored: 0,
+      empty: 0,
+      tracked: 0,
+      system: 0,
+      scoped: 0,
+      noStats: 0,
+      smallBlocks: 0,
+      adopted: 0
+    }
+    orphanScanStats = stats
     const knownSystem = collectKnownSystemDiscs(ctx)
     const unnamed = []
     for await (const { discoveryKey, core } of coreStorage.createCoreStream()) {
-      if (core?.alias?.name) continue
+      stats.cores++
+      if (core?.alias?.name) {
+        stats.named++
+        continue
+      }
       const version = Number(core?.version ?? 0)
-      if (version < coreStorage.version) continue
+      if (version < coreStorage.version) {
+        stats.oldVersion++
+        continue
+      }
       unnamed.push({ discoveryKey, version })
     }
     let adopted = 0
@@ -254,23 +284,49 @@ export async function createBlobs(ctx) {
           { auth: true, head: true, hints: false }
         )
         .catch(() => null)
-      if (!infos) continue
+      if (!infos) {
+        stats.noInfo += batch.length
+        continue
+      }
       const probe = []
       for (let j = 0; j < batch.length; j++) {
         const info = infos[j]
-        if (!info?.auth?.key || info.auth.keyPair || !(Number(info.head?.length) > 0)) continue
-        const hex = b4a.toString(info.auth.key, 'hex')
-        const discHex = b4a.toString(batch[j].discoveryKey, 'hex')
-        if (isOwnedBlob(hex) || isHeld(hex) || cachedBlobs.has(hex) || blobCores.has(hex)) continue
-        if (knownSystem.has(discHex)) continue
-        const scopes = ctx.replication?.scopesForDiscovery?.(discHex) || []
-        if (scopes.some((s) => s === 'search' || s === 'magnet-index' || s.startsWith('meta:'))) {
+        if (!info?.auth?.key) {
+          stats.noInfo++
           continue
         }
-        probe.push({ hex, ...batch[j] })
+        if (!(Number(info.head?.length) > 0)) {
+          stats.empty++
+          continue
+        }
+        const hex = b4a.toString(info.auth.key, 'hex')
+        const discHex = b4a.toString(batch[j].discoveryKey, 'hex')
+        if (isOwnedBlob(hex) || isHeld(hex) || slotSet.has(hex)) {
+          stats.tracked++
+          continue
+        }
+        if (knownSystem.has(discHex)) {
+          stats.system++
+          continue
+        }
+        const scopes = ctx.replication?.scopesForDiscovery?.(discHex) || []
+        if (scopes.some((s) => s === 'search' || s === 'magnet-index' || s.startsWith('meta:'))) {
+          stats.scoped++
+          continue
+        }
+        const authored = Boolean(info.auth.keyPair)
+        if (cachedBlobs.has(hex) || blobCores.has(hex)) {
+          if (authored) {
+            authoredOrphans.add(hex)
+            stats.authored++
+          }
+          stats.tracked++
+          continue
+        }
+        probe.push({ hex, authored, ...batch[j] })
       }
       for (let k = 0; k < probe.length && !ctx.life.closing; k += 16) {
-        const stats = await Promise.all(
+        const coreStats = await Promise.all(
           probe
             .slice(k, k + 16)
             .map((x) =>
@@ -279,17 +335,28 @@ export async function createBlobs(ctx) {
                 .catch(() => null)
             )
         )
-        for (let m = 0; m < stats.length; m++) {
-          const s = stats[m]
-          if (!s || s.blocks <= 0 || s.length <= 0) continue
-          if (s.byteLength / s.length < ORPHAN_MIN_AVG_BLOCK) continue
-          const { hex } = probe[k + m]
+        for (let m = 0; m < coreStats.length; m++) {
+          const s = coreStats[m]
+          if (!s || s.blocks <= 0 || s.length <= 0) {
+            stats.noStats++
+            continue
+          }
+          if (s.byteLength / s.length < ORPHAN_MIN_AVG_BLOCK) {
+            stats.smallBlocks++
+            continue
+          }
+          const { hex, authored } = probe[k + m]
           if (cachedBlobs.has(hex) || blobCores.has(hex) || isHeld(hex)) continue
+          if (authored) {
+            authoredOrphans.add(hex)
+            stats.authored++
+          }
           recordCached(hex, s.length, s.byteLength, s.blocks)
           adopted++
         }
       }
     }
+    stats.adopted = adopted
     if (adopted > 0) ctx.update()
     return adopted
   }
@@ -1498,7 +1565,14 @@ export async function createBlobs(ctx) {
       let clearedBytes = 0
       try {
         if (!core.opened) await core.ready()
-        if (core.writable || isOwnedBlob(hex) || isHeld(hex) || pendingKeep.has(hex)) return 0
+        if (
+          (core.writable && !authoredOrphans.has(hex)) ||
+          isOwnedBlob(hex) ||
+          isHeld(hex) ||
+          pendingKeep.has(hex)
+        ) {
+          return 0
+        }
         if (core.length === 0) {
           pruneStaleCacheEntry(hex)
           return 0
@@ -1760,7 +1834,7 @@ export async function createBlobs(ctx) {
         try {
           if (!core.opened) await core.ready()
           if (
-            core.writable ||
+            (core.writable && !authoredOrphans.has(entry.blobs)) ||
             isOwnedBlob(entry.blobs) ||
             isHeld(entry.blobs) ||
             pendingKeep.has(entry.blobs)
@@ -2752,6 +2826,7 @@ export async function createBlobs(ctx) {
     listPins,
     heldTotalBytes,
     adoptOrphanCores,
+    orphanScanStats: () => orphanScanStats,
     gcStorage,
     gcUnreferencedSlotBlob,
     evictBehind,

@@ -360,6 +360,7 @@ async function inspectCoreBuckets(ctx, knownSystemDiscs, activeCatalogBlobs, buc
         signedBytes,
         localBytes,
         unavailable: isUnreadable,
+        writable: Boolean(info?.auth?.keyPair),
         scopes
       }
       records.push(rec)
@@ -392,6 +393,7 @@ async function inspectCoreBuckets(ctx, knownSystemDiscs, activeCatalogBlobs, buc
       localBytes,
       signedBytes: rec.signedBytes,
       ...(rec.unavailable ? { unavailable: true } : {}),
+      ...(rec.writable ? { writable: true } : {}),
       scopes: sanitizeScopeTypes(rec.scopes)
     })
   }
@@ -485,6 +487,7 @@ export async function inspectStorageBreakdown(ctx, { trackersDir = null, castDir
       ...d,
       name: sanitizeTrackerDirName(d.name, labelState)
     })),
-    castDir: castDir ? safeDirStats(castDir) : null
+    castDir: castDir ? safeDirStats(castDir) : null,
+    orphanAdoption: ctx.blobs.orphanScanStats?.() ?? null
   }
 }

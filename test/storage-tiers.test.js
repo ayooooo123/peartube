@@ -10,6 +10,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
 import createTestnet from 'hyperdht/testnet.js'
+import hypercoreCrypto from 'hypercore-crypto'
 import { createNode } from '../src/index.js'
 
 const KiB = 1024
@@ -171,6 +172,39 @@ test(
     assert.equal(viewer.status().cachedBytes, 0)
     assert.equal(await blocksOf(viewer, film.blobs), 0, 'Clear cache reaches the orphaned film')
     assert.equal(await blocksOf(viewer, tiny.blobs), 1, 'small-block data is left alone')
+  }
+)
+
+test(
+  'a nameless core this node wrote and no channel uses is cache; a named upload in progress is not',
+  { timeout: 180_000 },
+  async (t) => {
+    const testnet = await createTestnet(3)
+    const node = await createNode({ storage: tmp('authored'), bootstrap: testnet.bootstrap })
+    t.after(async () => {
+      await node.close().catch(() => {})
+      await testnet.destroy()
+    })
+    const writeCore = async (opts) => {
+      const core = node.store.get(opts)
+      await core.ready()
+      for (let i = 0; i < VIDEO_BYTES / (512 * KiB); i++) await core.append(randomBytes(512 * KiB))
+      const hex = core.key.toString('hex')
+      await core.close()
+      return hex
+    }
+    // An older build's leftover: writable, nameless, in no channel.
+    const leftover = await writeCore({ keyPair: hypercoreCrypto.keyPair() })
+    // Today's uploads are named `video:…` and stay writable until the announce lands.
+    const upload = await writeCore({ name: 'video:in-progress' })
+
+    node.setCacheMaxBytes(100 * MiB)
+    await node.enforceCacheCeiling()
+    assert.equal(node.status().cachedBytes, VIDEO_BYTES, 'only the leftover counts as cache')
+    await node.clearCache()
+    assert.equal(node.status().cachedBytes, 0)
+    assert.equal(await blocksOf(node, leftover), 0, 'Clear cache reaches the leftover')
+    assert.equal(await blocksOf(node, upload), 3, 'the named upload is untouched')
   }
 )
 

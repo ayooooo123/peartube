@@ -52,8 +52,13 @@ internal object FreshSessionNetwork {
     @Volatile
     var connectionFactoryForTesting: ((URL, InetAddress?) -> HttpURLConnection)? = null
 
+    /** Test seam: fixed list of rotatable source addresses; null in production. */
+    @Volatile
+    internal var addressesForTesting: List<Inet6Address>? = null
+
     /** IPv6 temporary (privacy-extension) addresses available for rotation. */
     internal fun ipv6TemporaryAddresses(): List<Inet6Address> {
+        addressesForTesting?.let { return it }
         val found = ArrayList<Inet6Address>()
         runCatching {
             val nets: List<NetworkInterface> = Collections.list(NetworkInterface.getNetworkInterfaces())
@@ -140,6 +145,7 @@ internal object FreshSessionNetwork {
         rotationCounter.set(0L)
         pinnedAddress = null
         pinnedUntilMs = 0L
+        addressesForTesting = null
     }
 }
 

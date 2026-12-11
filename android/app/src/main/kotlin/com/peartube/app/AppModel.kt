@@ -351,6 +351,7 @@ interface VideoControlBridge {
     fun seekBy(deltaMs: Long)
     fun seekTo(positionMs: Long)
     fun stop()
+    fun enterBackgroundAudio() {}
 }
 
 data class ActiveVideo(
@@ -2272,6 +2273,19 @@ class AppModel(private val app: Application) {
         }
     }
 
+    /** Sends active video playback to audio-only background without pausing or re-entering PiP. */
+    fun enterBackgroundAudioMode(): Boolean {
+        val entered = applyEnterBackgroundAudioTransition(
+            hasActiveVideo = activeVideo.value != null,
+            videoModeFlow = videoMode,
+            onEnterBackgroundAudio = { videoControlBridge?.enterBackgroundAudio() },
+        )
+        if (!entered) return false
+        videoSourceRect.value = null
+        applyBackgroundPolicy()
+        return true
+    }
+
     fun closeVideo() {
         val hadVideo = activeVideo.value != null
         videoRecoveryJob?.cancel()
@@ -2295,8 +2309,11 @@ class AppModel(private val app: Application) {
         if (hadVideo) refreshes.trySend(Unit)
     }
 
-    fun hasActivePlayingVideo(): Boolean =
-        activeVideo.value != null && videoMode.value != VideoDisplayMode.Closed && isVideoPlaying.value
+    fun hasActivePlayingVideo(): Boolean = shouldAllowAutoPip(
+        hasActiveVideo = activeVideo.value != null,
+        mode = videoMode.value,
+        isPlaying = isVideoPlaying.value,
+    )
 
     fun registerVideoControls(bridge: VideoControlBridge?) {
         videoControlBridge = bridge
@@ -2400,6 +2417,7 @@ class AppModel(private val app: Application) {
             val e = vid.entry
             val ext = activeExternalPlayback.value
             val sub = buildList {
+                if (videoMode.value == VideoDisplayMode.BackgroundAudio) add("Background audio")
                 ext?.discoverCreatorName?.takeIf { it.isNotBlank() }?.let { add(it) }
                 if (e.isEpisode) add(e.episodeLabel)
                 e.year?.takeIf { it.isNotBlank() }?.let { add(it) }
@@ -2449,21 +2467,27 @@ class AppModel(private val app: Application) {
     }
 
     fun onSystemPipChanged(inPip: Boolean, isDismissed: Boolean = false) {
-        if (inPip) {
-            if (activeVideo.value != null) {
-                val cur = videoMode.value
-                if (cur == VideoDisplayMode.Fullscreen || cur == VideoDisplayMode.Mini) {
-                    prePipMode = cur
-                }
-                videoMode.value = VideoDisplayMode.Pip
+        val cur = videoMode.value
+        if (inPip && activeVideo.value != null && (cur == VideoDisplayMode.Fullscreen || cur == VideoDisplayMode.Mini)) {
+            prePipMode = cur
+        }
+        when (
+            val next = resolveVideoModeOnPipChange(
+                currentMode = cur,
+                hasActiveVideo = activeVideo.value != null,
+                inPip = inPip,
+                isDismissed = isDismissed,
+            )
+        ) {
+            PipModeTransition.Close -> closeVideo()
+            is PipModeTransition.SetMode -> {
+                videoMode.value = next.mode
                 applyBackgroundPolicy()
             }
-        } else {
-            if (isDismissed) {
-                closeVideo()
-            } else if (activeVideo.value != null && videoMode.value == VideoDisplayMode.Pip) {
-                videoMode.value = VideoDisplayMode.Fullscreen
-                applyBackgroundPolicy()
+            is PipModeTransition.Stay -> {
+                if (next.mode == VideoDisplayMode.BackgroundAudio) {
+                    applyBackgroundPolicy()
+                }
             }
         }
     }

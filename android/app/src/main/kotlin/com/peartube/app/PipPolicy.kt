@@ -1,5 +1,7 @@
 package com.peartube.app
 
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 enum class VideoDisplayMode {
@@ -7,6 +9,27 @@ enum class VideoDisplayMode {
     Fullscreen,
     Mini,
     Pip,
+    BackgroundAudio,
+}
+
+enum class MiniCorner {
+    TopStart,
+    TopEnd,
+    BottomStart,
+    BottomEnd,
+}
+
+enum class PipActionKind {
+    Rewind,
+    PlayPause,
+    Forward,
+    BackgroundAudio,
+}
+
+sealed interface PipModeTransition {
+    data object Close : PipModeTransition
+    data class SetMode(val mode: VideoDisplayMode) : PipModeTransition
+    data class Stay(val mode: VideoDisplayMode) : PipModeTransition
 }
 
 /** Integer pixel bounds independent of Android framework Rect so geometry stays JVM-testable. */
@@ -86,3 +109,161 @@ internal fun shouldSkipLetterboxSampling(inPip: Boolean): Boolean = inPip
 
 /** Only Android TV may request non-seamless display refresh-rate switches; phones stay seamless. */
 internal fun shouldAllowNonSeamlessFrameRate(isTv: Boolean, inPip: Boolean): Boolean = isTv && !inPip
+
+/** Display rounded corners and camera holes apply only to fullscreen video, never floating mini or PiP boxes. */
+internal fun shouldApplyScreenEdgesForMode(mode: VideoDisplayMode, inPip: Boolean): Boolean =
+    !inPip && mode == VideoDisplayMode.Fullscreen
+
+/** Skip PixelCopy letterbox readbacks while in system PiP, floating mini, or background audio. */
+internal fun shouldSkipLetterboxSamplingForMode(mode: VideoDisplayMode, inPip: Boolean): Boolean =
+    inPip || mode != VideoDisplayMode.Fullscreen
+
+/** Report sourceRectHint for mini player only when settled (never mid-drag or mid-fling). */
+internal fun shouldReportMiniSourceRect(
+    mode: VideoDisplayMode,
+    inSystemPip: Boolean,
+    dragging: Boolean,
+    animating: Boolean,
+): Boolean = shouldReportPipSourceRect(mode, inSystemPip) && !dragging && !animating
+
+/** Only visible in-app / PiP playing videos may auto-enter system PiP; background audio-only must never re-enter PiP. */
+internal fun shouldAllowAutoPip(
+    hasActiveVideo: Boolean,
+    mode: VideoDisplayMode,
+    isPlaying: Boolean,
+): Boolean = hasActiveVideo && isPlaying && mode != VideoDisplayMode.Closed && mode != VideoDisplayMode.BackgroundAudio
+
+/**
+ * Selects System PiP RemoteActions within the device's [maxActions] budget
+ * (`Activity.getMaxNumPictureInPictureActions()`).
+ *
+ * Pixel phones report `maxActions == 3` and silently drop a 4th action, so Play/Pause and
+ * Background Audio are always kept within the 3-action slot.
+ */
+internal fun selectPipActionKinds(maxActions: Int): List<PipActionKind> = when {
+    maxActions >= 4 -> listOf(
+        PipActionKind.Rewind,
+        PipActionKind.PlayPause,
+        PipActionKind.Forward,
+        PipActionKind.BackgroundAudio,
+    )
+    maxActions == 3 -> listOf(
+        PipActionKind.Rewind,
+        PipActionKind.PlayPause,
+        PipActionKind.BackgroundAudio,
+    )
+    maxActions == 2 -> listOf(
+        PipActionKind.PlayPause,
+        PipActionKind.BackgroundAudio,
+    )
+    maxActions == 1 -> listOf(
+        PipActionKind.PlayPause,
+    )
+    else -> emptyList()
+}
+
+/**
+ * Resolves the next [VideoDisplayMode] when `Activity.onPictureInPictureModeChanged` fires.
+ * Preserves [VideoDisplayMode.BackgroundAudio] when PiP exits via `moveTaskToBack(true)` after
+ * the user taps Background Audio, while still closing regular PiP dismissals.
+ */
+internal fun resolveVideoModeOnPipChange(
+    currentMode: VideoDisplayMode,
+    hasActiveVideo: Boolean,
+    inPip: Boolean,
+    isDismissed: Boolean,
+): PipModeTransition {
+    if (inPip) {
+        return if (hasActiveVideo) {
+            PipModeTransition.SetMode(VideoDisplayMode.Pip)
+        } else {
+            PipModeTransition.Stay(currentMode)
+        }
+    }
+    if (currentMode == VideoDisplayMode.BackgroundAudio) {
+        return PipModeTransition.Stay(VideoDisplayMode.BackgroundAudio)
+    }
+    if (isDismissed) {
+        return PipModeTransition.Close
+    }
+    return if (hasActiveVideo && currentMode == VideoDisplayMode.Pip) {
+        PipModeTransition.SetMode(VideoDisplayMode.Fullscreen)
+    } else {
+        PipModeTransition.Stay(currentMode)
+    }
+}
+
+/**
+ * Transitions an active video session into background audio-only mode without pausing playback.
+ * Invokes [onEnterBackgroundAudio] before UI/surface hide so the native player drains video packets cleanly.
+ */
+internal fun applyEnterBackgroundAudioTransition(
+    hasActiveVideo: Boolean,
+    videoModeFlow: MutableStateFlow<VideoDisplayMode>,
+    onEnterBackgroundAudio: () -> Unit,
+): Boolean {
+    if (!hasActiveVideo) return false
+    onEnterBackgroundAudio()
+    videoModeFlow.value = VideoDisplayMode.BackgroundAudio
+    return true
+}
+
+/** Clamps a floating mini-player position inside the safe drag bounds. */
+internal fun clampMiniPlayerPosition(
+    x: Float,
+    y: Float,
+    minX: Float,
+    maxX: Float,
+    minY: Float,
+    maxY: Float,
+): Pair<Float, Float> {
+    val loX = minOf(minX, maxX)
+    val hiX = maxOf(minX, maxX)
+    val loY = minOf(minY, maxY)
+    val hiY = maxOf(minY, maxY)
+    return x.coerceIn(loX, hiX) to y.coerceIn(loY, hiY)
+}
+
+/** Maps a snapped [MiniCorner] to its target (x, y) pixel offset inside safe bounds. */
+internal fun miniCornerOffset(
+    corner: MiniCorner,
+    minX: Float,
+    maxX: Float,
+    minY: Float,
+    maxY: Float,
+): Pair<Float, Float> {
+    val x = when (corner) {
+        MiniCorner.TopStart, MiniCorner.BottomStart -> minX
+        MiniCorner.TopEnd, MiniCorner.BottomEnd -> maxX
+    }
+    val y = when (corner) {
+        MiniCorner.TopStart, MiniCorner.TopEnd -> minY
+        MiniCorner.BottomStart, MiniCorner.BottomEnd -> maxY
+    }
+    return x to y
+}
+
+/** Projects drag release position and velocity to determine the destination snap corner. */
+internal fun resolveMiniPlayerSnapCorner(
+    posX: Float,
+    posY: Float,
+    velX: Float,
+    velY: Float,
+    minX: Float,
+    maxX: Float,
+    minY: Float,
+    maxY: Float,
+): MiniCorner {
+    val midX = (minX + maxX) * 0.5f
+    val midY = (minY + maxY) * 0.5f
+    val projectedX = posX + velX * 0.24f
+    val projectedY = posY + velY * 0.24f
+    val goRight = if (abs(velX) > 450f) velX > 0f else projectedX >= midX
+    val goBottom = if (abs(velY) > 450f) velY > 0f else projectedY >= midY
+    return when {
+        !goRight && !goBottom -> MiniCorner.TopStart
+        goRight && !goBottom -> MiniCorner.TopEnd
+        !goRight -> MiniCorner.BottomStart
+        else -> MiniCorner.BottomEnd
+    }
+}

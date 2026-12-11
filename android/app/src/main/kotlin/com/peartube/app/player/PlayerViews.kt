@@ -5,6 +5,7 @@ import android.app.UiModeManager
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Color
+import android.graphics.Outline
 import android.graphics.PixelFormat
 import android.os.Build
 import android.os.Handler
@@ -22,11 +23,13 @@ import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
 import android.view.ViewGroup
+import android.view.ViewOutlineProvider
 import android.widget.FrameLayout
 import android.widget.Toast
+import com.peartube.app.VideoDisplayMode
 import com.peartube.app.shouldAllowNonSeamlessFrameRate
-import com.peartube.app.shouldApplyScreenEdges
-import com.peartube.app.shouldSkipLetterboxSampling
+import com.peartube.app.shouldApplyScreenEdgesForMode
+import com.peartube.app.shouldSkipLetterboxSamplingForMode
 import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
@@ -72,6 +75,9 @@ class PlayerHost(private val activity: Activity) {
     private var backgroundAudio = false
     private var backgroundAudioListener: ((Boolean) -> Unit)? = null
     private var pipMode = false
+    private var miniMode = false
+    private var miniCornerRadiusPx = 0f
+    private var hiddenForBackgroundAudio = false
 
     /**
      * Switches the native video container into or out of full-bleed PiP layout immediately when
@@ -82,6 +88,26 @@ class PlayerHost(private val activity: Activity) {
         pipMode = enabled
         val current = views?.takeUnless { it.closing } ?: return
         current.setPipMode(enabled, if (hasFrame) frame else null)
+    }
+
+    /** Configures floating mini-player surface chrome (transparent backing, hardware corner clip, no screen-edge shrink). */
+    fun setMiniMode(enabled: Boolean, cornerRadiusPx: Float = 0f) {
+        if (destroyed) return
+        val nextRadius = if (enabled) cornerRadiusPx.coerceAtLeast(0f) else 0f
+        if (miniMode == enabled && abs(miniCornerRadiusPx - nextRadius) < 0.5f) return
+        miniMode = enabled
+        miniCornerRadiusPx = nextRadius
+        views?.takeUnless { it.closing }?.setMiniMode(miniMode, miniCornerRadiusPx)
+    }
+
+    /** Hides or restores the native video surface for explicit audio-only background playback. */
+    fun setBackgroundAudioHidden(hidden: Boolean) {
+        if (destroyed || hiddenForBackgroundAudio == hidden) return
+        hiddenForBackgroundAudio = hidden
+        if (hidden) {
+            setBackgroundAudio(true)
+        }
+        views?.takeUnless { it.closing }?.setBackgroundAudioHidden(hidden, if (hasFrame) frame else null)
     }
 
     /** Observes whether the video surface is absent in background audio mode; fires immediately with current state. */
@@ -101,6 +127,7 @@ class PlayerHost(private val activity: Activity) {
     fun open() {
         if (destroyed) return
         wanted = true
+        hiddenForBackgroundAudio = false
         aspect = 0f
         frameRate = 0f
         val interactive = runCatching {
@@ -147,7 +174,13 @@ class PlayerHost(private val activity: Activity) {
      * bars encoded into it. Frames drive this, never a clock; one read-back runs at a time.
      */
     fun shown(positionMs: Long) {
-        if (shouldSkipLetterboxSampling(pipMode || activity.isInPictureInPictureMode)) return
+        val currentMode = when {
+            hiddenForBackgroundAudio -> VideoDisplayMode.BackgroundAudio
+            pipMode || activity.isInPictureInPictureMode -> VideoDisplayMode.Pip
+            miniMode -> VideoDisplayMode.Mini
+            else -> VideoDisplayMode.Fullscreen
+        }
+        if (shouldSkipLetterboxSamplingForMode(currentMode, pipMode || activity.isInPictureInPictureMode)) return
         if (positionMs == readPosition || reading || aspect <= 0f) return
         val current = views?.takeUnless { it.closing } ?: return
         readPosition = positionMs
@@ -258,6 +291,9 @@ class PlayerHost(private val activity: Activity) {
     fun close() {
         wanted = false
         hasFrame = false
+        miniMode = false
+        miniCornerRadiusPx = 0f
+        hiddenForBackgroundAudio = false
         setBackgroundAudio(false)
         stopVsyncSampling()
         restoreDisplayMode()
@@ -314,8 +350,11 @@ class PlayerHost(private val activity: Activity) {
             views = PlayerViews(activity, this, handler).also {
                 it.crop(crop)
                 it.fit(aspect)
+                it.setMiniMode(miniMode, miniCornerRadiusPx)
                 if (frameRate > 0f) it.setSurfaceFrameRate(frameRate)
-                if (pipMode) {
+                if (hiddenForBackgroundAudio) {
+                    it.setBackgroundAudioHidden(true, null)
+                } else if (pipMode) {
                     it.setPipMode(true, if (hasFrame) frame else null)
                 } else if (hasFrame) {
                     it.place(frame)
@@ -341,6 +380,9 @@ private class PlayerViews(private val activity: Activity, host: PlayerHost, priv
     private var appliedTop = Int.MIN_VALUE
     private val appliedVideo = IntArray(4) { Int.MIN_VALUE }
     private var pipMode = false
+    private var miniMode = false
+    private var miniCornerRadiusPx = 0f
+    private var hiddenForBackgroundAudio = false
     var closing = false
         private set
 
@@ -357,7 +399,7 @@ private class PlayerViews(private val activity: Activity, host: PlayerHost, priv
         root.keepScreenOn = true
         // Rotation and fullscreen move the rounded corners and the camera hole the picture avoids.
         root.setOnApplyWindowInsetsListener { _, insets ->
-            layoutVideo()
+            if (!miniMode && !closing) layoutVideo()
             insets
         }
         // In PiP, root is MATCH_PARENT and tracks the OS PiP window bounds directly without waiting on Compose.
@@ -379,17 +421,73 @@ private class PlayerViews(private val activity: Activity, host: PlayerHost, priv
         activity.findViewById<ViewGroup>(android.R.id.content).addView(root, 0, FrameLayout.LayoutParams(0, 0))
     }
 
+    private fun applyMiniSurfaceChrome() {
+        val activeMini = miniMode && !pipMode && !hiddenForBackgroundAudio
+        root.setBackgroundColor(if (activeMini) Color.TRANSPARENT else Color.BLACK)
+        val radius = if (activeMini) miniCornerRadiusPx else 0f
+        if (radius > 0f) {
+            val provider = object : ViewOutlineProvider() {
+                override fun getOutline(view: View, outline: Outline) {
+                    outline.setRoundRect(0, 0, view.width, view.height, radius)
+                }
+            }
+            root.outlineProvider = provider
+            root.clipToOutline = true
+            if (Build.VERSION.SDK_INT >= 33) {
+                video.outlineProvider = provider
+                video.clipToOutline = true
+            }
+        } else {
+            root.outlineProvider = ViewOutlineProvider.BACKGROUND
+            root.clipToOutline = false
+            if (Build.VERSION.SDK_INT >= 33) {
+                video.outlineProvider = ViewOutlineProvider.BACKGROUND
+                video.clipToOutline = false
+            }
+        }
+    }
+
+    fun setMiniMode(enabled: Boolean, cornerRadiusPx: Float) {
+        if (closing) return
+        if (miniMode == enabled && abs(miniCornerRadiusPx - cornerRadiusPx) < 0.5f) return
+        miniMode = enabled
+        miniCornerRadiusPx = cornerRadiusPx
+        applyMiniSurfaceChrome()
+        layoutVideo()
+    }
+
+    fun setBackgroundAudioHidden(hidden: Boolean, savedFrame: IntArray?) {
+        if (closing || hiddenForBackgroundAudio == hidden) return
+        hiddenForBackgroundAudio = hidden
+        if (hidden) {
+            root.keepScreenOn = false
+            root.visibility = View.INVISIBLE
+        } else {
+            root.keepScreenOn = true
+            applyMiniSurfaceChrome()
+            if (pipMode) {
+                root.visibility = View.VISIBLE
+                layoutVideo()
+            } else if (savedFrame != null) {
+                place(savedFrame)
+            }
+        }
+    }
+
     fun setPipMode(enabled: Boolean, savedFrame: IntArray?) {
         if (closing || pipMode == enabled) return
         pipMode = enabled
+        applyMiniSurfaceChrome()
         if (enabled) {
             appliedLeft = 0
             appliedTop = 0
+            root.translationX = 0f
+            root.translationY = 0f
             root.layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT,
             )
-            if (root.visibility != View.VISIBLE) root.visibility = View.VISIBLE
+            if (!hiddenForBackgroundAudio && root.visibility != View.VISIBLE) root.visibility = View.VISIBLE
             val parent = root.parent as? View
             val w = root.width.takeIf { it > 0 } ?: parent?.width ?: 0
             val h = root.height.takeIf { it > 0 } ?: parent?.height ?: 0
@@ -401,7 +499,9 @@ private class PlayerViews(private val activity: Activity, host: PlayerHost, priv
         } else {
             appliedLeft = Int.MIN_VALUE
             appliedTop = Int.MIN_VALUE
-            if (savedFrame != null) {
+            slotWidth = 0
+            slotHeight = 0
+            if (!hiddenForBackgroundAudio && savedFrame != null) {
                 place(savedFrame)
             } else {
                 layoutVideo()
@@ -411,18 +511,23 @@ private class PlayerViews(private val activity: Activity, host: PlayerHost, priv
 
     fun place(rect: IntArray) {
         if (closing || pipMode) return
-        if (appliedLeft != rect[0] || appliedTop != rect[1] || slotWidth != rect[2] || slotHeight != rect[3]) {
-            appliedLeft = rect[0]
-            appliedTop = rect[1]
+        val sizeChanged = slotWidth != rect[2] || slotHeight != rect[3]
+        val posChanged = appliedLeft != rect[0] || appliedTop != rect[1]
+        if (sizeChanged) {
             slotWidth = rect[2]
             slotHeight = rect[3]
-            root.layoutParams = FrameLayout.LayoutParams(rect[2], rect[3]).apply {
-                leftMargin = rect[0]
-                topMargin = rect[1]
-            }
+            root.layoutParams = FrameLayout.LayoutParams(rect[2], rect[3])
+        }
+        if (posChanged) {
+            appliedLeft = rect[0]
+            appliedTop = rect[1]
+            root.translationX = rect[0].toFloat()
+            root.translationY = rect[1].toFloat()
+        }
+        if (sizeChanged || (posChanged && !miniMode)) {
             layoutVideo()
         }
-        if (root.visibility != View.VISIBLE) root.visibility = View.VISIBLE
+        if (!hiddenForBackgroundAudio && root.visibility != View.VISIBLE) root.visibility = View.VISIBLE
     }
 
     fun fit(aspect: Float) {
@@ -481,7 +586,13 @@ private class PlayerViews(private val activity: Activity, host: PlayerHost, priv
 
     /** The window's rounded corners and camera holes, in the slot's pixels. */
     private fun screenEdges(): Pair<List<Corner>, List<Box>> {
-        if (!shouldApplyScreenEdges(pipMode || activity.isInPictureInPictureMode)) {
+        val inPip = pipMode || activity.isInPictureInPictureMode
+        val mode = when {
+            inPip -> VideoDisplayMode.Pip
+            miniMode -> VideoDisplayMode.Mini
+            else -> VideoDisplayMode.Fullscreen
+        }
+        if (!shouldApplyScreenEdgesForMode(mode, inPip)) {
             return emptyList<Corner>() to emptyList()
         }
         val insets = root.rootWindowInsets ?: return emptyList<Corner>() to emptyList()

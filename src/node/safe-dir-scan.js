@@ -6,6 +6,7 @@ import {
   openSync,
   readdirSync
 } from 'node:fs'
+import { arch, platform } from 'node:os'
 import { resolve } from 'node:path'
 import { logger } from '#logger'
 
@@ -13,8 +14,19 @@ import { logger } from '#logger'
 // through kernel fds (/proc/self/fd) so a child swapped for a symlink mid-scan is never followed. They never start
 // at `/`: Android apps cannot read `/data`, and app data paths reach their dir through the `/data/user/0` link.
 
+// The kernel ABI values of O_DIRECTORY / O_NOFOLLOW on Linux and Android. bare-fs (the worklet's `node:fs`)
+// exports neither, so without these the scan reports "unavailable" on every phone.
+export function linuxOpenFlags(os, cpu) {
+  if (os !== 'linux' && os !== 'android') return null
+  if (cpu === 'arm64' || cpu === 'arm') return { O_DIRECTORY: 0o40000, O_NOFOLLOW: 0o100000 }
+  if (cpu === 'x64' || cpu === 'ia32' || cpu === 'riscv64') {
+    return { O_DIRECTORY: 0o200000, O_NOFOLLOW: 0o400000 }
+  }
+  return null
+}
+
 const DEFAULT_FS = {
-  constants: fsConstants,
+  constants: { ...linuxOpenFlags(platform(), arch()), ...fsConstants },
   closeSync,
   fstatSync,
   lstatSync,

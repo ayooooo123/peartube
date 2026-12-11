@@ -49,8 +49,9 @@ class FreshSessionNetworkTest {
         }
     }
 
-    /** [url, freshSession] per player call; freshSession=true after rotation. */
-    private val playerCalls = CopyOnWriteArrayList<Pair<String, Boolean>>()
+    /** [url, freshSession, visitorId] per player call; freshSession=true after rotation. */
+    private val playerCalls = CopyOnWriteArrayList<Triple<String, Boolean, String>>()
+    private val visitorIds = CopyOnWriteArrayList<String>()
     private var visitorMintCount = 0
 
     @Before
@@ -58,16 +59,20 @@ class FreshSessionNetworkTest {
         AudioStreamBalancer.clearCooldowns()
         ExternalDiscoveryApi.clearVisitorDataCacheForTesting()
         FreshSessionNetwork.resetForTesting()
+        FreshSessionNetwork.addressesForTesting = listOf(
+            java.net.InetAddress.getByName("2001:db8:1::10") as java.net.Inet6Address,
+            java.net.InetAddress.getByName("2001:db8:2::20") as java.net.Inet6Address,
+        )
         FreshSessionNetwork.connectionFactoryForTesting = { url, _ ->
             if (url.toString().contains("/youtubei/v1/player")) {
-                val freshSession = FreshSessionNetwork.heldSourceAddress() != null ||
-                    playerCalls.isNotEmpty()
-                playerCalls.add(url.toString() to freshSession)
+                val freshSession = FreshSessionNetwork.heldSourceAddress() != null
+                playerCalls.add(Triple(url.toString(), freshSession, latestVisitorId))
                 StubConnection(if (freshSession) okBody else visitorCheckBody)
             } else if (url.toString().contains("/youtubei/v1/visitor_id")) {
                 visitorMintCount++
+                latestVisitorId = "Cgt0ZXN0LXZpc2l0b3It$visitorMintCount"
                 StubConnection(
-                    """{"responseContext":{"visitorData":"Cgt0ZXN0LXZpc2l0b3It${visitorMintCount}"}}""",
+                    """{"responseContext":{"visitorData":"$latestVisitorId"}}""",
                 )
             } else {
                 StubConnection("""{"responseContext":{"visitorData":"Cgt0ZXN0LXZpc2l0b3I"}}""")
@@ -79,11 +84,16 @@ class FreshSessionNetworkTest {
     fun tearDown() {
         FreshSessionNetwork.connectionFactoryForTesting = null
         FreshSessionNetwork.resetForTesting()
+        FreshSessionNetwork.addressesForTesting = null
         AudioStreamBalancer.clearCooldowns()
         ExternalDiscoveryApi.clearVisitorDataCacheForTesting()
         ExternalDiscoveryApi.clearnetRequestHook = null
         ExternalDiscoveryApi.configureLocalMeta(null, false)
     }
+
+    /** Visitor id seen by the most recent visitor_id endpoint call. */
+    @Volatile
+    private var latestVisitorId: String = ""
 
     private val visitorCheckBody = JSONObject()
         .put(
@@ -139,6 +149,15 @@ class FreshSessionNetworkTest {
         )
         // Fresh-session retry mints brand-new visitor data instead of reusing the flagged one.
         assertTrue("Expected a second visitor_id mint, got $visitorMintCount", visitorMintCount >= 2)
+        assertTrue(
+            "Retry player call must carry a different visitor id than the flagged call",
+            playerCalls[1].third.isNotEmpty() && playerCalls[0].third.isNotEmpty() &&
+                playerCalls[1].third != playerCalls[0].third,
+        )
+        assertTrue(
+            "Retry must ride a rotated source identity (held address after rotation)",
+            FreshSessionNetwork.heldSourceAddress() != null,
+        )
     }
 
     @Test

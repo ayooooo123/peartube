@@ -2222,6 +2222,7 @@ class LoopbackApi(private val baseUrlProvider: () -> String?) {
         title: String = "",
         durationSec: Int = 0,
         excludeSources: Set<String> = emptySet(),
+        preferWebm: Boolean = false,
     ): Result<JSONObject> {
         val payload = JSONObject()
             .put("videoId", videoId.trim())
@@ -2232,6 +2233,7 @@ class LoopbackApi(private val baseUrlProvider: () -> String?) {
                 if (excludeSources.isNotEmpty()) {
                     put("excludeSources", JSONArray(excludeSources.toList()))
                 }
+                if (preferWebm) put("preferWebm", true)
             }
         return requestJson(
             method = "POST",
@@ -2302,7 +2304,7 @@ class LoopbackApi(private val baseUrlProvider: () -> String?) {
         }.getOrNull()
     }
 
-    suspend fun getMetaList(kind: String, slug: String): MetaList? {
+    suspend fun getMetaList(kind: String, slug: String, readTimeoutMs: Int = 10_000): MetaList? {
         val cleanKind = kind.trim().lowercase(Locale.ROOT)
         val cleanSlug = slug.trim().lowercase(Locale.ROOT).trim('/')
         if (cleanKind.isEmpty() || cleanSlug.isEmpty()) return null
@@ -2313,7 +2315,7 @@ class LoopbackApi(private val baseUrlProvider: () -> String?) {
         return requestJson(
             method = "GET",
             path = "/v1/meta/list/$encodedKind/$encodedSlug",
-            readTimeoutMs = 10_000,
+            readTimeoutMs = readTimeoutMs,
         ).mapCatching { json ->
             val list = MetaList.from(json)
             list.takeIf { it.kind.isNotBlank() || it.cards.isNotEmpty() || it.ids.isNotEmpty() }

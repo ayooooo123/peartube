@@ -67,6 +67,8 @@ data class TrackItem(
     val externalSaveUrl: String? = null,
     val externalSaveKind: String? = null,
     val streamUserAgent: String = "",
+    val streamContentType: String = "",
+    val streamContentLength: Long = -1L,
     val externalVideoId: String = "",
 ) {
     val key: String get() = entry.key
@@ -277,6 +279,25 @@ data class QueueStep(
  * Pure queue state transitions and JSON serialization (JVM-testable, no Android framework imports).
  */
 object MusicQueue {
+    /**
+     * Merges newly resolved stream fields onto the live queue item without overwriting
+     * concurrent metadata enrichment (album, artist, artUrl, albumBrowseId, track number).
+     */
+    fun mergeResolvedStreamFields(existing: TrackItem, resolved: TrackItem): TrackItem =
+        existing.copy(
+            entry = existing.entry.copy(
+                streamUrl = resolved.entry.streamUrl,
+                size = resolved.entry.size,
+            ),
+            streamUserAgent = resolved.streamUserAgent,
+            streamContentType = resolved.streamContentType,
+            streamContentLength = resolved.streamContentLength,
+            externalVideoId = resolved.externalVideoId.ifBlank { existing.externalVideoId },
+            externalSaveUrl = resolved.externalSaveUrl ?: existing.externalSaveUrl,
+            externalSaveKind = resolved.externalSaveKind ?: existing.externalSaveKind,
+            externalStreamSource = resolved.externalStreamSource ?: existing.externalStreamSource,
+        )
+
     fun playList(
         state: MusicState,
         items: List<TrackItem>,
@@ -1011,29 +1032,6 @@ class MusicPlayerController(
         persist(restored, notifyRemote = false)
     }
 
-    fun showExternalResolving(placeholder: TrackItem) {
-        openJob?.cancel()
-        openJob = null
-        closeHandle()
-        onStartingMusic()
-        _state.value = _state.value.copy(
-            queue = listOf(placeholder),
-            order = listOf(0),
-            index = 0,
-            sourceLabel = placeholder.externalStreamSource.orEmpty().ifBlank { "Streaming" },
-            pausedForVideo = false,
-            positionMs = 0L,
-            durationMs = null,
-            playing = true,
-            buffering = true,
-            error = null,
-            audioCodec = null,
-            audioOutput = null,
-            updatedAt = System.currentTimeMillis(),
-        )
-        onPlaybackActiveChanged(true)
-    }
-
     fun playTrackList(
         items: List<TrackItem>,
         startIndex: Int = 0,
@@ -1326,6 +1324,8 @@ class MusicPlayerController(
         }
         var rawUrl = track.entry.streamUrl.trim()
         var userAgent = track.streamUserAgent
+        var contentLength = if (track.streamContentType.isNotBlank()) track.streamContentLength else -1L
+        var contentType = track.streamContentType.ifBlank { "audio/mp4" }
         if (rawUrl.isBlank()) {
             val fresh = withContext(Dispatchers.IO) {
                 runCatching {
@@ -1350,12 +1350,14 @@ class MusicPlayerController(
                 }
                 rawUrl = fresh.streamUrl.trim()
                 userAgent = fresh.userAgent
+                contentLength = fresh.contentLength
+                contentType = fresh.contentType
             }
         }
         if (rawUrl.isBlank()) return ""
         return if (rawUrl.startsWith("https://", ignoreCase = true) && userAgent.isNotBlank()) {
             withContext(Dispatchers.IO) {
-                LocalStreamProxy.register(rawUrl, userAgent)
+                LocalStreamProxy.register(rawUrl, userAgent, contentLength, contentType)
             }
         } else {
             rawUrl
@@ -1798,8 +1800,15 @@ class MusicPlayerController(
                     if (existingUrl.isNotBlank()) {
                         resolvedSource = AudioStreamSource.fromId(activeTrack.externalSaveKind.orEmpty())
                             ?: AudioStreamSource.YOUTUBE
+                        val seededType = activeTrack.streamContentType
+                        val seededLength = if (seededType.isNotBlank()) activeTrack.streamContentLength else -1L
                         playerUrl = withContext(Dispatchers.IO) {
-                            LocalStreamProxy.resolvePlayerUrl(existingUrl, activeTrack.streamUserAgent)
+                            LocalStreamProxy.resolvePlayerUrl(
+                                url = existingUrl,
+                                userAgent = activeTrack.streamUserAgent,
+                                contentLength = seededLength,
+                                contentType = seededType.ifBlank { "audio/mp4" },
+                            )
                         }
                     } else {
                         val resolveStartMs = System.currentTimeMillis()
@@ -1818,7 +1827,10 @@ class MusicPlayerController(
                         }
                         resolvedSource = AudioStreamSource.fromId(fresh.source)
                         val sourceLabel = AudioStreamSource.fromId(fresh.source)?.label ?: "Streaming"
-                        val updatedEntry = activeTrack.entry.copy(streamUrl = if (fresh.isHls) "" else fresh.streamUrl)
+                        val updatedEntry = activeTrack.entry.copy(
+                            streamUrl = if (fresh.isHls) "" else fresh.streamUrl,
+                            size = fresh.contentLength.takeIf { it > 0L } ?: 0L,
+                        )
                         val resolvedWatchUrl = fresh.watchUrl.ifBlank {
                             if (!fresh.isHls) TrackItem.remoteHttpUrlOrNull(fresh.streamUrl).orEmpty() else ""
                         }.ifBlank {
@@ -1827,22 +1839,32 @@ class MusicPlayerController(
                         activeTrack = activeTrack.copy(
                             entry = updatedEntry,
                             streamUserAgent = fresh.userAgent,
+                            streamContentType = fresh.contentType,
+                            streamContentLength = fresh.contentLength,
                             externalVideoId = fresh.videoId.ifBlank { activeTrack.externalVideoId },
                             externalSaveUrl = resolvedWatchUrl.takeIf { it.isNotBlank() },
                             externalSaveKind = fresh.source,
                             externalStreamSource = sourceLabel,
                         )
-                        withContext(Dispatchers.IO) {
+                        val metaCacheKey = AudioStreamCache.cacheKeyFor(activeTrack)
+                        val metaVideoId = activeTrack.externalVideoId
+                        scope.launch(Dispatchers.IO) {
                             audioCache.saveSourceMeta(
-                                cacheKey = AudioStreamCache.cacheKeyFor(activeTrack),
+                                cacheKey = metaCacheKey,
                                 watchUrl = resolvedWatchUrl,
                                 source = fresh.source,
-                                videoId = activeTrack.externalVideoId,
+                                videoId = metaVideoId,
                             )
                         }
                         withContext(Dispatchers.Main.immediate) {
                             val cur = _state.value
-                            val updatedQueue = cur.queue.map { if (it.key == track.key) activeTrack else it }
+                            val updatedQueue = cur.queue.map { existing ->
+                                if (existing.key == track.key) {
+                                    MusicQueue.mergeResolvedStreamFields(existing, activeTrack)
+                                } else {
+                                    existing
+                                }
+                            }
                             _state.value = cur.copy(
                                 queue = updatedQueue,
                                 durationMs = fresh.durationMs.takeIf { it > 0L } ?: cur.durationMs,
@@ -1882,12 +1904,22 @@ class MusicPlayerController(
                                 if (cachedMp3 != null) {
                                     LocalStreamProxy.registerFile(cachedMp3, fresh.contentType)
                                 } else {
-                                    LocalStreamProxy.resolvePlayerUrl(fresh.streamUrl, fresh.userAgent)
+                                    LocalStreamProxy.resolvePlayerUrl(
+                                        url = fresh.streamUrl,
+                                        userAgent = fresh.userAgent,
+                                        contentLength = fresh.contentLength,
+                                        contentType = fresh.contentType,
+                                    )
                                 }
                             }
                         } else {
                             playerUrl = withContext(Dispatchers.IO) {
-                                LocalStreamProxy.resolvePlayerUrl(fresh.streamUrl, fresh.userAgent)
+                                LocalStreamProxy.resolvePlayerUrl(
+                                    url = fresh.streamUrl,
+                                    userAgent = fresh.userAgent,
+                                    contentLength = fresh.contentLength,
+                                    contentType = fresh.contentType,
+                                )
                             }
                         }
                     }

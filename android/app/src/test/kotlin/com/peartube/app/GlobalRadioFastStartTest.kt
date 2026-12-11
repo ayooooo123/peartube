@@ -477,4 +477,49 @@ class GlobalRadioFastStartTest {
             ),
         )
     }
+
+    @Test
+    fun discoverMusicBoundsLocalMetaListTimeoutBeforeClearnetFallback() = runBlocking {
+        val server = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
+        val running = AtomicBoolean(true)
+        val openSockets = CopyOnWriteArrayList<java.net.Socket>()
+        val acceptThread = Thread {
+            while (running.get()) {
+                val client = runCatching { server.accept() }.getOrNull() ?: break
+                openSockets.add(client)
+                // Intentionally hold connection open without replying to simulate a stalled P2P meta list query.
+            }
+        }.apply {
+            isDaemon = true
+            start()
+        }
+
+        try {
+            ExternalDiscoveryApi.configureLocalMeta("http://127.0.0.1:${server.localPort}", failClosed = false)
+            val clearnetUrls = CopyOnWriteArrayList<String>()
+            ExternalDiscoveryApi.clearnetRequestHook = { url ->
+                clearnetUrls.add(url)
+                throw CancellationException("offline intercept")
+            }
+            val startMs = System.currentTimeMillis()
+            val err = runCatching {
+                ExternalDiscoveryApi.discoverMusic("featured")
+            }.exceptionOrNull()
+            val elapsedMs = System.currentTimeMillis() - startMs
+
+            assertTrue("Expected clearnet fallback interception, got $err", err is CancellationException)
+            assertTrue("Expected clearnet music discovery fallback, got $clearnetUrls", clearnetUrls.isNotEmpty())
+            assertTrue(
+                "Expected bounded P2P meta list timeout (~1.2s) instead of 10s stall, took ${elapsedMs}ms",
+                elapsedMs < 4_000L,
+            )
+        } finally {
+            ExternalDiscoveryApi.clearnetRequestHook = null
+            ExternalDiscoveryApi.configureLocalMeta(null, failClosed = false)
+            running.set(false)
+            openSockets.forEach { runCatching { it.close() } }
+            runCatching { server.close() }
+            runCatching { acceptThread.join(500) }
+        }
+    }
 }

@@ -1,24 +1,24 @@
 {
-  "release": "ffi-9a42219f8",
-  "commit": "9a42219f8484bd0d5eb861cb7ce1783b1d9c1abb",
-  "jsRef": "7d0fd8b6107fb8ec8e9bd7190436f16e4e943a76",
+  "release": "ffi-9e731be8f",
+  "commit": "9e731be8fd8ff2c2d8af9182c8fd027e348caf18",
+  "jsRef": "9d947f50f338722683b7b810e5bc914681f4e91d",
   "abiVersion": 2,
   "assets": {
     "android-arm64": {
       "file": "peartube_native_ffi-android-arm64.so",
-      "sha256": "98be508c646f45aaa4956ea6f405abe65daa047dbecfcf2f79636923910f9065"
+      "sha256": "3722445c32155f4e757ba486ba4df33c4e48a1b4ebb21ac8135606d875eb17e1"
     },
     "android-arm64-dev": {
       "file": "peartube_native_ffi-android-arm64-dev.so",
-      "sha256": "0cf0890a56b27bb08c69120492535283cea56e3c0c1e5ea6d39e44f6f066a4bb"
+      "sha256": "14e516fab50945d4bbc050485f1f6c1761f718712c5752d225827a5a0a7bb824"
     },
     "android-armv7": {
       "file": "peartube_native_ffi-android-armv7.so",
-      "sha256": "668039b3ccab8b1a7fdb2a31380de5e1e1d302c54367b87b77258e9471b255d7"
+      "sha256": "490b77567ad97ed9fd1ad803a02b994a5a66ec4349c7182123a677a06cc477dc"
     },
     "darwin-arm64": {
       "file": "peartube_native_ffi-darwin-arm64.dylib",
-      "sha256": "b0737c1d0eb05b21c1279977ef01abbb3d589adf74ece7903b110b7a569720d9"
+      "sha256": "753cc4185c54cbb45b41b0b6c298d11bf878ce49e13782282738606459099bc0"
     },
     "header": {
       "file": "peartube_native.h",

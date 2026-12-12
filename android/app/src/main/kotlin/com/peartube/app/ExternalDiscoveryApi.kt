@@ -2511,8 +2511,7 @@ object ExternalDiscoveryApi {
         val audioQuality = watch.qualities.firstOrNull {
             it.id.equals("audio", ignoreCase = true) && it.streamUrl.isNotBlank()
         }
-        val rawUrl = (audioQuality?.streamUrl?.takeIf { it.isNotBlank() } ?: watch.streamUrl).trim()
-        if (rawUrl.isEmpty()) return null
+        val rawUrl = audioQuality?.streamUrl?.trim() ?: return null
         val absoluteUrl = if (rawUrl.startsWith("/")) {
             val base = localApiBaseUrl?.trimEnd('/') ?: return null
             "$base$rawUrl"

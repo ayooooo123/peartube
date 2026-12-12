@@ -560,6 +560,8 @@ class ExternalDiscoveryApiTest {
         assertEquals("http://10.0.40.100:8174/v1/discover/stream/audio-tok", fromWatch?.streamUrl)
         assertEquals(321_000L, fromWatch?.durationMs)
         assertEquals("", fromWatch?.userAgent)
+        val videoOnly = relayWatch.copy(qualities = relayWatch.qualities.take(1))
+        assertEquals(null, ExternalDiscoveryApi.extractAudioStreamFromDiscoverWatch(videoOnly, "FGBhQbmPwH8"))
 
         assertTrue(ExternalDiscoveryApi.isYtmArtistBrowseId("UCRr1xG_2WIDs18a6cIiCxeA"))
         assertEquals(false, ExternalDiscoveryApi.isYtmArtistBrowseId("mb:056e4f3e-d505-4dad-8ec1-d04f521cbb56"))

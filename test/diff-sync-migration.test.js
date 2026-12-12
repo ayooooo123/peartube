@@ -6,13 +6,36 @@ import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createRequire } from 'node:module'
+import b4a from 'b4a'
+import CoreStorage from 'hypercore-storage'
 import createTestnet from 'hyperdht/testnet.js'
 import { createNode } from '../src/index.js'
+import { LOCAL_DB_CF } from '../src/node/local-db.js'
 
 const require = createRequire(import.meta.url)
 const Hyperbee2 = require('hyperbee2')
 
 const tmp = () => mkdtempSync(join(tmpdir(), 'peartube-diff-sync-test-'))
+
+async function assertLocalChannel (dir, key, expected) {
+  const cs = new CoreStorage(join(dir, 'corestore'), { columnFamilies: [LOCAL_DB_CF] })
+  await cs.ready()
+  try {
+    const cf = cs.rocks.columnFamily(LOCAL_DB_CF)
+    try {
+      const raw = await cf.get(b4a.from(`catalog/ch/${key}`))
+      assert.ok(raw, 'local-db persisted Channel A')
+      const saved = JSON.parse(b4a.toString(raw))
+      assert.equal(saved.viewKey, expected.viewKey)
+      assert.equal(saved.viewVersion, expected.viewVersion)
+      assert.deepEqual(saved.entries.map(([, e]) => e.id).sort(), expected.entries.map(([, e]) => e.id).sort())
+    } finally {
+      await cf.close()
+    }
+  } finally {
+    await cs.close()
+  }
+}
 
 async function until (fn, ms = 30_000, label = 'condition') {
   const end = Date.now() + ms
@@ -105,10 +128,10 @@ test('zombie deletion fix: removed title does not resurrect on hibernation or co
   assert.equal(savedA.viewKey.length, 64, 'catalog-cache.json persisted 64-hex viewKey')
   assert.ok(Number.isInteger(savedA.viewVersion) && savedA.viewVersion > 0, 'catalog-cache.json persisted positive viewVersion')
   assert.deepEqual(savedA.entries.map(([, e]) => e.id).sort(), ['imdb:tt0133093', 'imdb:tt0242653'], 'catalog-cache.json must persist only surviving movies')
+  await assertLocalChannel(bDir, chA, savedA)
 
-  // Restart B offline with Channel A placed 3rd so it stays hibernated and serves purely from catalog-cache.json.
-  bRestarted = await createNode({
-    storage: bDir,
+  // Keep Channel A hibernated on both offline starts.
+  const offline = {
     bootstrap: [{ host: '127.0.0.1', port: 1 }],
     sources: [
       { key: chC, kind: 'channel' },
@@ -116,8 +139,19 @@ test('zombie deletion fix: removed title does not resurrect on hibernation or co
       { key: chA, kind: 'channel' }
     ],
     maxActiveSources: 2
-  })
+  }
+  const rollback = tmp()
+  writeFileSync(join(rollback, 'catalog-cache.json'), readFileSync(join(bDir, 'catalog-cache.json')), { mode: 0o600 })
+  bRestarted = await createNode({ storage: bDir, ...offline })
+  const local = await bRestarted.search()
+  assert.equal(local.some(e => e.id === 'imdb:tt0133093'), true, 'Movie 1 survives cold restart from local-db')
+  assert.equal(local.some(e => e.id === 'imdb:tt0234215'), false, 'Deleted Movie 2 stays absent from local-db')
+  assert.equal((await bRestarted.search('imdb:tt0234215')).length, 0, 'Deleted ID stays absent from local-db')
+  await bRestarted.close()
+  bRestarted = null
 
+  // No local-db rows or import marker: only the rollback file can supply Channel A.
+  bRestarted = await createNode({ storage: rollback, ...offline })
   const afterRestart = await bRestarted.search()
   assert.equal(afterRestart.some(e => e.id === 'imdb:tt0133093'), true, 'Movie 1 survives cold restart from catalog-cache.json')
   assert.equal(afterRestart.some(e => e.id === 'imdb:tt0234215'), false, 'Deleted Movie 2 must NOT resurrect after cold restart')
@@ -273,4 +307,5 @@ test('smooth v0.5.0 catalog-cache.json migration: readable at boot before sync a
   assert.equal(upgradedA.viewKey.length, 64, 'Upgraded cache persisted viewKey')
   assert.ok(Number.isInteger(upgradedA.viewVersion) && upgradedA.viewVersion > 0, 'Upgraded cache persisted viewVersion')
   assert.deepEqual(upgradedA.entries.map(([, e]) => e.id).sort(), ['imdb:tt2000001', 'imdb:tt2000003'])
+  await assertLocalChannel(bDir, chA, upgradedA)
 })

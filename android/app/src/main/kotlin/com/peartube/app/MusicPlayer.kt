@@ -70,6 +70,7 @@ data class TrackItem(
     val streamContentType: String = "",
     val streamContentLength: Long = -1L,
     val externalVideoId: String = "",
+    val expectedDurationSec: Int = 0,
 ) {
     val key: String get() = entry.key
     val monogramText: String get() = monogram(album.ifBlank { title })
@@ -1606,6 +1607,7 @@ class MusicPlayerController(
                             videoId = nextTrack.externalVideoId,
                             artist = nextTrack.artist,
                             title = nextTrack.title,
+                            expectedDurationSec = nextTrack.expectedDurationSec,
                         ).stream
                     }.getOrNull() ?: continue
                     resolvedUrl = fresh.streamUrl
@@ -1822,6 +1824,7 @@ class MusicPlayerController(
                             videoId = activeTrack.externalVideoId,
                             artist = activeTrack.artist,
                             title = activeTrack.title,
+                            expectedDurationSec = activeTrack.expectedDurationSec,
                             excludeSources = failedSources,
                         )
                         resolveElapsedMs = (System.currentTimeMillis() - resolveStartMs).coerceAtLeast(0L)

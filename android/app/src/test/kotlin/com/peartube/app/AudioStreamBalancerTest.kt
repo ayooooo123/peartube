@@ -1105,6 +1105,43 @@ class AudioStreamBalancerTest {
                 expectedDurationSec = 0,
             ),
         )
+        assertFalse(TrackMatchVerifier.isStrongMatch("", "Faint", "Karaoke Version", "Faint", 162, 162))
+        assertFalse(TrackMatchVerifier.isStrongMatch("", "No Time for Tears (feat. Little Mix)", "Karaoke Version, Little Mix", "No Time for Tears", 196, 196))
+        assertTrue(TrackMatchVerifier.isStrongMatch("", "Lightning Crashes", "Live", "Lightning Crashes", 325, 325))
+        assertEquals(
+            "playYears01" to true,
+            ExternalDiscoveryApi.pickBestMatchingCandidate(
+                candidates = listOf(
+                    ExternalDiscoveryApi.RankedTrackCandidate(
+                        videoId = "playYears01",
+                        artist = "Jax Jones & Years & Years",
+                        title = "Play",
+                        durationSec = 186,
+                        linkedArtists = listOf("Jax Jones", "Years & Years"),
+                    ),
+                ),
+                cleanArtist = "",
+                cleanTitle = "Play (feat. Years & Years)",
+                expectedDurationSec = 0,
+            ),
+        )
+        assertEquals(
+            "seeYouLink2" to true,
+            ExternalDiscoveryApi.pickBestMatchingCandidate(
+                candidates = listOf(
+                    ExternalDiscoveryApi.RankedTrackCandidate(
+                        videoId = "seeYouLink2",
+                        artist = "Tyler, The Creator & Kali Uchis",
+                        title = "Tyler, The Creator & Kali Uchis - See You Again",
+                        durationSec = 180,
+                        linkedArtists = listOf("Tyler, The Creator", "Kali Uchis"),
+                    ),
+                ),
+                cleanArtist = "",
+                cleanTitle = "See You Again (feat. Kali Uchis)",
+                expectedDurationSec = 0,
+            ),
+        )
         assertEquals(
             null,
             ExternalDiscoveryApi.pickBestMatchingCandidate(

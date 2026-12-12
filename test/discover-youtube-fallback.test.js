@@ -858,6 +858,28 @@ test('external stream sessions describe /v1/external/stream/ tokens for Chromeca
     })
     assert.equal(pickedAudio.contentType, 'audio/mp4')
 
+    // Actual MP4 URL extension must win over proxy.js's synthesized .mkv filename fallback,
+    // and Movie.AAC.mp4 without height must retain video/mp4 (especially when caller supplies video).
+    const synthMkvTok = sessions.registerToken(
+      { kind: 'http', url: 'https://cdn.example/movie.mp4', filename: 'Movie.mkv' },
+      { candidate: { title: 'Movie AAC' } }
+    )
+    receivedPayload = null
+    const synthRes = await fetch(`http://127.0.0.1:${port}/v1/chromecast/play`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        host: '192.168.1.50',
+        url: `/v1/external/stream/${synthMkvTok}`,
+        video: 'h264'
+      })
+    })
+    assert.equal(synthRes.status, 200)
+    assert.equal(receivedPayload.container, 'mp4')
+    assert.equal(receivedPayload.contentType, 'video/mp4')
+    const pickedMovie = resolveForDevice(receivedPayload, PROFILES.chromecast2ndGen)
+    assert.equal(pickedMovie.contentType, 'video/mp4')
+
     // Android IPC chromecast.play command must also validate and enrich external tokens.
     const { createPeerCommands } = await import('../src/peer-commands.js')
     let ipcPayload = null

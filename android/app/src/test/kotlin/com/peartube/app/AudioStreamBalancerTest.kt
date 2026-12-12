@@ -731,6 +731,8 @@ class AudioStreamBalancerTest {
         assertFalse(TrackMatchVerifier.isStrongMatch("The Piano Guys", "A Thousand Years", "The Piano Guys", "A Thousand Years - Official Piano Version", 286, 286))
         assertFalse(TrackMatchVerifier.isStrongMatch("Years & Years", "King", "Years", "King", 215, 215))
         assertFalse(TrackMatchVerifier.isStrongMatch("Years & Years", "King", "", "Years - King - Years", 215, 215))
+        assertFalse(TrackMatchVerifier.isStrongMatch("Years & Years", "Years of Love", "", "Years of Love - Years & Love - Love & Years", 215, 215))
+        assertFalse(TrackMatchVerifier.isStrongMatch("Billy Joel", "Piano Man", "Billy Joel", "Piano Man - Official Piano Version", 339, 339))
         assertTrue(TrackMatchVerifier.isStrongMatch("Years & Years", "King", "Years & Years - Topic", "King", 215, 215))
         // HLS master variant selection must skip low-bandwidth video-only variants and pick audio-bearing variants.
         val videoOnlyMaster = """

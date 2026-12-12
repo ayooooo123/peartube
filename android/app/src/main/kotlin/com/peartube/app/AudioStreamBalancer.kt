@@ -245,7 +245,6 @@ internal object TrackMatchVerifier {
         val cleaned = normalizedKeys.lowercase(Locale.ROOT)
         val allTokens = TOKEN_SPLIT_RE.split(cleaned).map { it.trim() }.filter { it.isNotEmpty() }
         val out = ArrayList<String>()
-        val seen = HashSet<String>()
         val parts = ArrayList<String>()
         val keyNotes = setOf("a", "b", "c", "d", "e", "f", "g")
         val keyModes = setOf("major", "minor")
@@ -266,12 +265,10 @@ internal object TrackMatchVerifier {
                 isKeyMode
             if (!isPart && tok in TITLE_NOISE_WORDS) continue
             if (isPart) parts.add(tok)
-            if (seen.add(tok)) out.add(tok)
+            out.add(tok)
         }
         if (out.isEmpty()) {
-            for (tok in allTokens) {
-                if (seen.add(tok)) out.add(tok)
-            }
+            out.addAll(allTokens)
         }
         return out to parts
     }
@@ -416,13 +413,30 @@ internal object TrackMatchVerifier {
         return true
     }
 
+    private fun splitAtomicTitleSegments(raw: String): List<String> {
+        var segs = listOf(raw)
+        for (sep in TITLE_SEPARATORS) {
+            val next = ArrayList<String>()
+            for (seg in segs) {
+                for (part in seg.split(sep)) {
+                    val p = part.trim()
+                    if (p.isNotEmpty()) next.add(p)
+                }
+            }
+            segs = next
+        }
+        return segs
+    }
+
     private fun inferArtistFromTitle(
         candTitle: String,
         targetArtistId: String,
         coreTargetSegs: List<String>,
     ): String {
         val cleanedTitle = stripNoiseParens(candTitle)
-        fun sideMatches(side: String): Boolean {
+        val atomicSegs = splitAtomicTitleSegments(cleanedTitle)
+        if (atomicSegs.size < 2) return ""
+        fun segMatches(side: String): Boolean {
             val sideId = normalizeArtistIdentity(side)
             if (targetArtistId.isNotEmpty() && (
                     sideId == targetArtistId ||
@@ -434,13 +448,8 @@ internal object TrackMatchVerifier {
             val segs = splitArtistSegments(side.lowercase(Locale.ROOT), false, true)
             return matchesCoreCredits(segs, coreTargetSegs, exactLen = false)
         }
-        for (sep in TITLE_SEPARATORS) {
-            val idx = cleanedTitle.indexOf(sep)
-            if (idx <= 0) continue
-            val left = cleanedTitle.substring(0, idx)
-            val right = cleanedTitle.substring(idx + sep.length)
-            if (sideMatches(left)) return left.trim()
-            if (sideMatches(right)) return right.trim()
+        for (seg in atomicSegs) {
+            if (segMatches(seg)) return seg
         }
         return ""
     }
@@ -593,20 +602,11 @@ internal object TrackMatchVerifier {
         }
         val (targetTitleTokens, targetParts) = titleTokensAndParts(strippedTargetTitle)
         if (targetTitleTokens.isEmpty()) return false
-        val (candTitleTokensList, rawCandParts) = titleTokensAndParts(strippedCandTitle)
-        val targetTitleSet = targetTitleTokens.toSet()
-        val candTitleTokens = candTitleTokensList.toSet()
-        if (candTitleTokens.isEmpty()) return false
+        val (candTitleTokens, rawCandParts) = titleTokensAndParts(strippedCandTitle)
+        if (candTitleTokens.isEmpty() || targetParts != rawCandParts) return false
 
-        if (targetParts != rawCandParts) return false
-
-        val titleHits = targetTitleTokens.count { it in candTitleTokens }
-        if (titleHits < targetTitleTokens.size) return false
-
-        // After edition cleanup and artist-prefix removal, reject any extra meaningful
-        // title token (e.g. "One More Time - Official Piano Version") so unparenthesized
-        // variants never substitute for the requested recording.
-        val extraTitleTokens = candTitleTokens.count { it !in targetTitleSet }
-        return extraTitleTokens == 0
+        // Compare meaningful title tokens directly with multiplicity so repeated words
+        // (e.g. "Piano Man - Official Piano Version") or extra qualifiers never match.
+        return targetTitleTokens == candTitleTokens
     }
 }

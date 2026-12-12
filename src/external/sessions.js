@@ -118,6 +118,16 @@ export function createStreamSessions({ onRelease = null } = {}) {
     return ''
   }
 
+  function urlPathnameLower(rawUrl) {
+    const s = String(rawUrl || '').trim()
+    if (!s) return ''
+    try {
+      return new URL(s).pathname.toLowerCase()
+    } catch {
+      return s.split(/[?#]/)[0].toLowerCase()
+    }
+  }
+
   function describeStreamToken(token) {
     const entry = getActiveToken(token)
     if (!entry) return null
@@ -126,12 +136,24 @@ export function createStreamSessions({ onRelease = null } = {}) {
     const hasHeaders = Boolean(r.headers && Object.keys(r.headers).length)
     const rawHls =
       r.kind === 'hls-ts' || /\.m3u8(?:$|[?#&])/i.test(String(r.playlistUrl || r.url || ''))
-    const rawName = String(r.filename || cand.filename || cand.title || r.url || '').toLowerCase()
+    // Prefer explicit candidate filename and actual upstream URL extension over proxy.js's
+    // synthesized default `.mkv` filename fallback.
+    const urlPath = urlPathnameLower(r.url)
+    const candFile = String(cand.filename || '').toLowerCase()
+    const resolvedFile = String(r.filename || '').toLowerCase()
+    const candTitle = String(cand.title || '').toLowerCase()
+    const container =
+      inferContainerFromName(candFile, rawHls) ||
+      inferContainerFromName(urlPath, false) ||
+      inferContainerFromName(resolvedFile, false) ||
+      inferContainerFromName(candTitle, false)
+    const extSource = candFile || urlPath || resolvedFile || candTitle
     const hint = [
       cand.title,
       cand.codec,
       cand.resolution,
       ...(Array.isArray(cand.badges) ? cand.badges : []),
+      cand.filename,
       r.filename
     ]
       .filter(Boolean)
@@ -141,12 +163,10 @@ export function createStreamSessions({ onRelease = null } = {}) {
     // upstream headers server-side and serves continuous MPEG-TS) rather than exposing the
     // raw upstream playlist URL to Chromecast.
     const hls = rawHls && !hasHeaders
-    const container = inferContainerFromName(rawName, rawHls)
     const video = inferVideoCodec(hint, rawHls)
-    const audio = inferAudioCodec(hint, rawName, rawHls)
+    const audio = inferAudioCodec(hint, extSource, rawHls)
     const height = inferHeight(hint, cand.height)
-    const isAudioOnly =
-      !hls && !video && (/\.m4a\b/.test(rawName) || (Boolean(audio) && height === 0))
+    const isAudioOnly = !hls && !video && /\.(m4a|mp3|aac|flac|ogg|opus)\b/.test(extSource)
     const contentType = inferContentType(container, hls, isAudioOnly)
     let directUrl = ''
     if (hls) {
@@ -162,6 +182,7 @@ export function createStreamSessions({ onRelease = null } = {}) {
       audio,
       height,
       hls,
+      isAudioOnly,
       contentType
     }
   }
@@ -276,16 +297,32 @@ function enrichExternalCastEntry(entry, external) {
     }
   }
   const nextUrl = desc.hls && desc.url ? desc.url : desc.streamUrl || raw
+  const mergedContainer = desc.container || entry.container || undefined
+  const mergedVideo = entry.video || desc.video || undefined
+  const mergedAudio = entry.audio || desc.audio || undefined
+  const mergedHls = Boolean(desc.hls)
+  const mergedAudioOnly =
+    !mergedHls && !mergedVideo && (Boolean(entry.audioOnly) || Boolean(desc.isAudioOnly))
+  let mergedContentType = desc.contentType || entry.contentType || undefined
+  if (mergedHls) {
+    mergedContentType = 'application/vnd.apple.mpegurl'
+  } else if (mergedContainer === 'ts') {
+    mergedContentType = 'video/mp2t'
+  } else if (mergedContainer === 'mp4') {
+    mergedContentType = mergedAudioOnly ? 'audio/mp4' : 'video/mp4'
+  } else if (mergedContainer === 'webm') {
+    mergedContentType = mergedAudioOnly ? 'audio/webm' : 'video/webm'
+  }
   const merged = {
     ...entry,
     url: nextUrl,
     media: mergedMedia,
-    container: desc.container || entry.container || undefined,
-    video: entry.video || desc.video || undefined,
-    audio: entry.audio || desc.audio || undefined,
+    container: mergedContainer,
+    video: mergedVideo,
+    audio: mergedAudio,
     height: entry.height || desc.height || undefined,
-    hls: Boolean(desc.hls),
-    contentType: desc.contentType || entry.contentType || undefined
+    hls: mergedHls,
+    contentType: mergedContentType
   }
   for (const hit of tokenHits) {
     merged[hit.key] = nextUrl

@@ -453,6 +453,14 @@ class ExternalDiscoveryApiTest {
             cpn = "AbCdEfGh12345678",
         )
         assertEquals("https://rr1.googlevideo.com/aac128?cpn=AbCdEfGh12345678", withCpn?.streamUrl)
+        assertEquals(
+            "https://cdn.example/videoplayback?itag=140",
+            ExternalDiscoveryApi.appendCpnToUrl("https://cdn.example/videoplayback?itag=140", "AbCdEfGh12345678"),
+        )
+        assertEquals(
+            "http://127.0.0.1:8080/yt-360.mp4",
+            ExternalDiscoveryApi.appendCpnToUrl("http://127.0.0.1:8080/yt-360.mp4", "AbCdEfGh12345678"),
+        )
 
         // HLS manifest fallback when VISIONOS returns hlsManifestUrl without direct adaptive URLs.
         val hlsPayload = JSONObject()

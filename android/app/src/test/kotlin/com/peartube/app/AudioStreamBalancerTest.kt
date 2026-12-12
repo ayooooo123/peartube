@@ -307,6 +307,84 @@ class AudioStreamBalancerTest {
     }
 
     @Test
+    fun prefetchHlsAudioResolvesMasterManifestAudioRenditionBeforeFetchingSegments() = runBlocking {
+        val seg0 = ByteArray(1024) { (it % 251).toByte() }
+        val seg1 = ByteArray(768) { ((it * 5) % 251).toByte() }
+        val expected = seg0 + seg1
+        val masterM3u8 = """
+            #EXTM3U
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="234",NAME="English",DEFAULT=YES,AUTOSELECT=YES,URI="audio/index.m3u8"
+            #EXT-X-STREAM-INF:BANDWIDTH=800000,AUDIO="234"
+            video/index.m3u8
+        """.trimIndent().toByteArray(Charsets.UTF_8)
+        val audioM3u8 = """
+            #EXTM3U
+            #EXT-X-VERSION:3
+            #EXT-X-TARGETDURATION:10
+            #EXTINF:10.0,
+            seg0.aac
+            #EXTINF:8.0,
+            seg1.aac
+            #EXT-X-ENDLIST
+        """.trimIndent().toByteArray(Charsets.UTF_8)
+
+        val server = ServerSocket(0)
+        val t = Thread {
+            while (!server.isClosed) {
+                val sock = runCatching { server.accept() }.getOrNull() ?: break
+                try {
+                    val reader = sock.getInputStream().bufferedReader(Charsets.US_ASCII)
+                    val reqLine = reader.readLine() ?: continue
+                    while (true) {
+                        val line = reader.readLine() ?: break
+                        if (line.isEmpty()) break
+                    }
+                    val path = reqLine.split(' ').getOrNull(1).orEmpty()
+                    val body = when (path) {
+                        "/yt/master.m3u8" -> masterM3u8
+                        "/yt/audio/index.m3u8" -> audioM3u8
+                        "/yt/audio/seg0.aac" -> seg0
+                        "/yt/audio/seg1.aac" -> seg1
+                        else -> ByteArray(0)
+                    }
+                    val status = if (body.isNotEmpty()) "200 OK" else "404 Not Found"
+                    val out = sock.getOutputStream()
+                    out.write(
+                        ("HTTP/1.1 $status\r\nContent-Length: ${body.size}\r\nConnection: close\r\n\r\n")
+                            .toByteArray(Charsets.US_ASCII),
+                    )
+                    out.write(body)
+                    out.flush()
+                } finally {
+                    runCatching { sock.close() }
+                }
+            }
+        }
+        t.isDaemon = true
+        t.start()
+
+        val tempDir: File = Files.createTempDirectory("hls-master-cache-test").toFile()
+        try {
+            val masterUrl = "http://127.0.0.1:${server.localPort}/yt/master.m3u8"
+            val masterText = masterM3u8.toString(Charsets.UTF_8)
+            assertEquals(
+                "http://127.0.0.1:${server.localPort}/yt/audio/index.m3u8",
+                AudioStreamCache.resolveHlsMasterAudioPlaylistUrl(masterText, masterUrl),
+            )
+            // Master manifests must never be parsed as raw media segments.
+            assertTrue(AudioStreamCache.parseHlsVodAudioPlaylist(masterText, masterUrl).isEmpty())
+
+            val cache = AudioStreamCache(tempDir)
+            val file = cache.prefetchHlsAudio("yt_hls_master_test", masterUrl)
+            assertNotNull(file)
+            assertArrayEquals(expected, file!!.readBytes())
+        } finally {
+            runCatching { server.close() }
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
     fun parseDiscoverAudioOutcomeMapsYouTubeAndRejectsDisabledThirdPartyFallbacks() {
         val ytPayload = org.json.JSONObject()
             .put("source", "youtube")

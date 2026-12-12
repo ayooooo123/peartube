@@ -420,7 +420,23 @@ class AudioStreamCache(
         val m3u8Text = fetchSmallBytes(playlistUrl, ua, maxBytes = 512 * 1024)
             ?.toString(Charsets.UTF_8)
             ?: return null
-        val segmentUrls = parseHlsVodAudioPlaylist(m3u8Text, playlistUrl)
+        val (mediaPlaylistText, mediaBaseUrl) = run {
+            val childUrl = resolveHlsMasterAudioPlaylistUrl(m3u8Text, playlistUrl)
+            if (childUrl != null) {
+                if (childUrl.startsWith("http://", ignoreCase = true) &&
+                    !ExternalImageCache.isLoopbackUrl(childUrl)
+                ) {
+                    return null
+                }
+                val childText = fetchSmallBytes(childUrl, ua, maxBytes = 512 * 1024)
+                    ?.toString(Charsets.UTF_8)
+                    ?: return null
+                childText to childUrl
+            } else {
+                m3u8Text to playlistUrl
+            }
+        }
+        val segmentUrls = parseHlsVodAudioPlaylist(mediaPlaylistText, mediaBaseUrl)
         if (segmentUrls.isEmpty() || segmentUrls.size > MAX_HLS_SEGMENTS) return null
 
         val sem = Semaphore(HLS_CONCURRENCY)
@@ -667,6 +683,60 @@ class AudioStreamCache(
         private const val TMP_EXT = ".tmp"
         private const val SRC_EXT = ".src"
         private val HLS_MAP_URI_RE = Regex("""URI="([^"]+)"""")
+        private val HLS_BANDWIDTH_RE = Regex("""BANDWIDTH=(\d+)""", RegexOption.IGNORE_CASE)
+
+        internal fun resolveHlsMasterAudioPlaylistUrl(playlistText: String, baseUrl: String): String? {
+            val lines = playlistText.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toList()
+            val isMaster = lines.any {
+                it.startsWith("#EXT-X-STREAM-INF", ignoreCase = true) ||
+                    it.startsWith("#EXT-X-MEDIA", ignoreCase = true)
+            }
+            if (!isMaster) return null
+            val base = runCatching { URL(baseUrl) }.getOrNull() ?: return null
+
+            var defaultAudioUrl: String? = null
+            var autoselectAudioUrl: String? = null
+            var firstAudioUrl: String? = null
+            for (line in lines) {
+                if (!line.startsWith("#EXT-X-MEDIA", ignoreCase = true)) continue
+                if (!line.contains("TYPE=AUDIO", ignoreCase = true)) continue
+                val uri = HLS_MAP_URI_RE.find(line)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+                if (uri.isEmpty()) continue
+                val resolved = runCatching { URL(base, uri).toString() }.getOrNull() ?: continue
+                if (firstAudioUrl == null) firstAudioUrl = resolved
+                if (autoselectAudioUrl == null && line.contains("AUTOSELECT=YES", ignoreCase = true)) {
+                    autoselectAudioUrl = resolved
+                }
+                if (defaultAudioUrl == null && line.contains("DEFAULT=YES", ignoreCase = true)) {
+                    defaultAudioUrl = resolved
+                }
+            }
+            (defaultAudioUrl ?: autoselectAudioUrl ?: firstAudioUrl)?.let { return it }
+
+            var bestVariantUrl: String? = null
+            var bestBandwidth = Long.MAX_VALUE
+            var i = 0
+            while (i < lines.size) {
+                val line = lines[i]
+                if (line.startsWith("#EXT-X-STREAM-INF", ignoreCase = true)) {
+                    val bw = HLS_BANDWIDTH_RE.find(line)?.groupValues?.getOrNull(1)?.toLongOrNull()
+                        ?: Long.MAX_VALUE
+                    var j = i + 1
+                    while (j < lines.size && lines[j].startsWith("#")) j++
+                    if (j < lines.size) {
+                        val resolved = runCatching { URL(base, lines[j]).toString() }.getOrNull()
+                        if (resolved != null && (bestVariantUrl == null || bw < bestBandwidth)) {
+                            bestVariantUrl = resolved
+                            bestBandwidth = bw
+                        }
+                        i = j + 1
+                        continue
+                    }
+                }
+                i++
+            }
+            return bestVariantUrl
+        }
 
         internal fun parseHlsVodAudioPlaylist(playlistText: String, baseUrl: String): List<String> {
             val base = runCatching { URL(baseUrl) }.getOrNull() ?: return emptyList()
@@ -674,6 +744,12 @@ class AudioStreamCache(
             for (rawLine in playlistText.lineSequence()) {
                 val line = rawLine.trim()
                 if (line.isEmpty()) continue
+                if (line.startsWith("#EXT-X-STREAM-INF", ignoreCase = true) ||
+                    line.startsWith("#EXT-X-MEDIA", ignoreCase = true)
+                ) {
+                    // Master manifests list child playlists, not audio segments.
+                    return emptyList()
+                }
                 if (line.startsWith("#EXT-X-KEY", ignoreCase = true) &&
                     !line.contains("METHOD=NONE", ignoreCase = true)
                 ) {

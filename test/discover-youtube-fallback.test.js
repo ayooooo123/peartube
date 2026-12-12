@@ -467,3 +467,87 @@ test('fetchYoutubeInnerTubePlayer failed retry keeps cached visitor and restores
   await platforms.fetchYoutubeInnerTubePlayer('checkVid123', fetchBytes, { preferSeekable: true })
   assert.equal(seenVisitors[0], 'VIS_GOOD_CACHED')
 })
+
+test('fetchYoutubeInnerTubePlayer falls through an HLS-only VISIONOS response to direct streams', async () => {
+  const seenClients = []
+  const fetchBytes = async (url, opts = {}) => {
+    const body = JSON.parse(opts.body || '{}')
+    if (String(url).includes('/youtubei/v1/visitor_id')) {
+      return {
+        status: 200,
+        headers: {},
+        body: b4a.from(JSON.stringify({ responseContext: { visitorData: 'VIS_HLS_FALLTHROUGH' } }))
+      }
+    }
+    const clientName = body?.context?.client?.clientName || ''
+    seenClients.push(clientName)
+    if (clientName === 'VISIONOS') {
+      return {
+        status: 200,
+        headers: {},
+        body: b4a.from(
+          JSON.stringify({
+            playabilityStatus: { status: 'OK' },
+            videoDetails: { videoId: 'hlsOnly1234', title: 'HLS Only', lengthSeconds: '120' },
+            streamingData: {
+              adaptiveFormats: [],
+              hlsManifestUrl:
+                'https://manifest.googlevideo.com/api/manifest/hls_variant/id/hlsOnly1234/file/index.m3u8'
+            }
+          })
+        )
+      }
+    }
+    return {
+      status: 200,
+      headers: {},
+      body: b4a.from(
+        JSON.stringify({
+          playabilityStatus: { status: 'OK' },
+          videoDetails: { videoId: 'hlsOnly1234', title: 'HLS Only', lengthSeconds: '120' },
+          streamingData: {
+            adaptiveFormats: [
+              {
+                itag: 251,
+                mimeType: 'audio/webm; codecs="opus"',
+                url: 'https://rr1.googlevideo.com/videoplayback?itag=251'
+              }
+            ]
+          }
+        })
+      )
+    }
+  }
+
+  const res = await platforms.fetchYoutubeInnerTubePlayer('hlsOnly1234', fetchBytes, {
+    preferSeekable: true
+  })
+  assert.equal(seenClients[0], 'VISIONOS')
+  assert.ok(seenClients.length >= 2, 'must fall through VISIONOS HLS-only response')
+  assert.equal(res.streamingData.adaptiveFormats[0].itag, 251)
+})
+
+test('appendCpnToUrl restricts CPN injection to YouTube playback hosts', () => {
+  assert.equal(
+    platforms.appendCpnToUrl(
+      'https://rr1.googlevideo.com/videoplayback?itag=251',
+      'AbCdEfGh12345678'
+    ),
+    'https://rr1.googlevideo.com/videoplayback?itag=251&cpn=AbCdEfGh12345678'
+  )
+  assert.equal(
+    platforms.appendCpnToUrl(
+      'https://rr1.googlevideo.com/videoplayback?itag=251&cpn=existing',
+      'AbCdEfGh12345678'
+    ),
+    'https://rr1.googlevideo.com/videoplayback?itag=251&cpn=existing'
+  )
+  assert.equal(
+    platforms.appendCpnToUrl('https://cdn.example/videoplayback?itag=251', 'AbCdEfGh12345678'),
+    'https://cdn.example/videoplayback?itag=251'
+  )
+  assert.equal(
+    platforms.appendCpnToUrl('http://127.0.0.1:8080/yt-360.mp4', 'AbCdEfGh12345678'),
+    'http://127.0.0.1:8080/yt-360.mp4'
+  )
+})

@@ -130,7 +130,7 @@ function hasPlayableYoutubeUrl(data) {
   const sd = data?.streamingData
   if (!sd) return false
   const hasDirect = (list) => Array.isArray(list) && list.some((f) => Boolean(f?.url))
-  return hasDirect(sd.adaptiveFormats) || hasDirect(sd.formats) || Boolean(sd.hlsManifestUrl)
+  return hasDirect(sd.adaptiveFormats) || hasDirect(sd.formats)
 }
 
 const YT_NONCE_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_'
@@ -147,8 +147,23 @@ function generateYtNonce(length) {
 export function appendCpnToUrl(rawUrl, cpn) {
   const s = String(rawUrl || '')
   if (!s || !cpn || s.includes('?cpn=') || s.includes('&cpn=')) return s
-  const low = s.toLowerCase()
-  if (!low.includes('googlevideo.com') && !low.includes('/videoplayback')) return s
+  let parsed
+  try {
+    parsed = new URL(s)
+  } catch {
+    return s
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return s
+  const host = parsed.hostname.toLowerCase()
+  const isGoogleVideo = host === 'googlevideo.com' || host.endsWith('.googlevideo.com')
+  const isYoutubePlayback =
+    (host === 'youtube.com' ||
+      host.endsWith('.youtube.com') ||
+      host === 'youtube-nocookie.com' ||
+      host.endsWith('.youtube-nocookie.com')) &&
+    parsed.pathname.toLowerCase().includes('/videoplayback')
+  if (!isGoogleVideo && !isYoutubePlayback) return s
+  if (parsed.searchParams.has('cpn')) return s
   return `${s}${s.includes('?') ? '&cpn=' : '?cpn='}${cpn}`
 }
 

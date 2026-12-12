@@ -2389,6 +2389,18 @@ object ExternalDiscoveryApi {
     internal fun appendCpnToUrl(rawUrl: String, cpn: String): String {
         if (rawUrl.isEmpty() || cpn.isEmpty()) return rawUrl
         if (rawUrl.contains("?cpn=") || rawUrl.contains("&cpn=")) return rawUrl
+        val parsed = runCatching { java.net.URL(rawUrl) }.getOrNull() ?: return rawUrl
+        val proto = parsed.protocol.lowercase(Locale.ROOT)
+        if (proto != "http" && proto != "https") return rawUrl
+        val host = parsed.host.lowercase(Locale.ROOT)
+        val isGoogleVideo = host == "googlevideo.com" || host.endsWith(".googlevideo.com")
+        val isYoutubePlayback = (
+            host == "youtube.com" ||
+                host.endsWith(".youtube.com") ||
+                host == "youtube-nocookie.com" ||
+                host.endsWith(".youtube-nocookie.com")
+            ) && (parsed.path ?: "").lowercase(Locale.ROOT).contains("/videoplayback")
+        if (!isGoogleVideo && !isYoutubePlayback) return rawUrl
         val sep = if (rawUrl.contains('?')) "&cpn=" else "?cpn="
         return "$rawUrl$sep$cpn"
     }

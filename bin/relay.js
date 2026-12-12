@@ -170,7 +170,11 @@ async function shutdown () {
   shuttingDown = true
   // Only a shutdown that hangs is killed; a clean one exits 0, so service managers see a normal stop.
   setTimeout(() => { try { os.kill?.(process.pid, 9) } catch {} process.exit(1) }, 3000).unref()
+  api.closeIdleConnections?.()
   api.close()
+  api.closeAllConnections?.()
+  apiHttps?.closeIdleConnections?.()
+  apiHttps?.closeAllConnections?.()
   const guardStopped = stopGuard()
   // A step in flight gets 2 s to end by itself. An open that finishes in that time has its node closed below, not cut
   // off mid-open. A reopen ends with its stop, because `start` opens nothing from now on; if that stop takes longer,
@@ -186,9 +190,9 @@ async function shutdown () {
   if (failure) console.error(JSON.stringify({ msg: 'relay did not stop cleanly', error: failure }))
   process.exit(failure ? 1 : 0)
 }
-for (const signal of ['SIGINT', 'SIGTERM']) {
-  process.on(signal, shutdown)
-}
+for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, shutdown)
+process.on('uncaughtException', err => console.error(JSON.stringify({ msg: 'relay uncaughtException', error: err?.stack || reasonOf(err) })))
+process.on('unhandledRejection', err => console.error(JSON.stringify({ msg: 'relay unhandledRejection', error: err?.stack || reasonOf(err) })))
 
 // Why something failed, as text for the owner. A value that cannot be read still leaves a failure to report.
 function reasonOf (err) {

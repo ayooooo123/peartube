@@ -1,5 +1,6 @@
 import b4a from 'b4a'
 import Corestore from 'corestore'
+import Hypercore from 'hypercore'
 import CoreStorage from 'hypercore-storage'
 import { getDiskUsage, getUsage } from 'rocksdb-usage'
 import os from 'node:os'
@@ -7,6 +8,8 @@ import { join } from 'node:path'
 import { unlinkSync } from 'node:fs'
 import { logger } from '#logger'
 import { inspectStorageBreakdown } from './storage-breakdown.js'
+
+Hypercore.enable(Hypercore.SMALL_WANTS)
 
 const BITFIELD_BITS_PER_PAGE = 32768
 const POPCOUNT = new Uint8Array(256)
@@ -46,6 +49,8 @@ export async function createStorage(ctx) {
   // The node owns its hypercore-storage so compaction and core lookups go through that instance, not Corestore internals.
   // App worklets keep RocksDB caches and open SST readers small: a 50 GB library rides the OS page cache instead of app RAM.
   const isMobileWorklet = isWorklet && os.platform() !== 'darwin'
+  // Never set blobGarbageCollectionAgeCutOff: 1 globally on HypercoreStorage: on a relay holding
+  // live owned `.blob` files, RocksDB would rewrite live blobs during compaction.
   const storageOpts = isWorklet
     ? {
         writeBufferSize: isMobileWorklet ? 12 * 1024 * 1024 : 32 * 1024 * 1024,
@@ -62,7 +67,7 @@ export async function createStorage(ctx) {
       }
     : undefined
   let coreStorage = new CoreStorage(csDir, storageOpts)
-  let store = new Corestore(coreStorage)
+  let store = new Corestore(coreStorage, { suspend: true })
   try {
     await store.ready()
   } catch (err) {
@@ -76,10 +81,20 @@ export async function createStorage(ctx) {
       }
     }
     coreStorage = new CoreStorage(csDir, storageOpts)
-    store = new Corestore(coreStorage)
+    store = new Corestore(coreStorage, { suspend: true })
     await store.ready()
   }
   ctx.undo.push(() => store.close())
+
+  async function flushWal() {
+    if (coreStorage.closed) return
+    try {
+      if (typeof coreStorage.db?.flushWAL === 'function') await coreStorage.db.flushWAL()
+      else if (typeof coreStorage.flush === 'function') await coreStorage.flush()
+    } catch (err) {
+      logger.debug('storage flushWal failed:', err?.message || err)
+    }
+  }
   async function usage() {
     if (ctx.life.closing || coreStorage.closed || !coreStorage.db) return null
     try {
@@ -169,6 +184,7 @@ export async function createStorage(ctx) {
     coreStorage,
     store,
     isMobileWorklet,
+    flushWal,
     usage,
     readCoreStats,
     breakdown: (opts = {}) => inspectStorageBreakdown(ctx, opts)

@@ -6,6 +6,9 @@ import { createPrivateSwarm } from '../private-overlay.js'
 import { SEARCH_TOPIC } from '../search.js'
 import { MAGNET_INDEX_TOPIC } from '../magnet-index.js'
 import { HEX64, str } from '../protocol.js'
+import { loadDhtNodes, saveDhtNodes } from './dht-cache.js'
+
+const ignore = () => {}
 
 // How many videos a node announces at once, and how often one past that cap gets its turn on the DHT.
 const MAX_ANNOUNCED = 48
@@ -19,24 +22,13 @@ const HEX64_CI = /^[0-9a-f]{64}$/i
 
 // Coarse 256-bucket content discovery topic (`00`..`ff`), keyed by the first byte of a file's SHA-256.
 export function contentBucketTopic (sha256Hex) {
-  if (typeof sha256Hex !== 'string' || !HEX64_CI.test(sha256Hex)) {
-    throw new Error('Expected a 64-character hex SHA-256 digest')
-  }
+  if (typeof sha256Hex !== 'string' || !HEX64_CI.test(sha256Hex)) throw new Error('Expected a 64-character hex SHA-256 digest')
   return hypercoreCrypto.hash(b4a.from(`peartube/content-bucket/v1/${sha256Hex.slice(0, 2).toLowerCase()}`))
 }
 
 export async function createNetwork (ctx) {
-  const {
-    bootstrap,
-    privateHost = null,
-    dhtPort,
-    privateRouting = false,
-    relayThrough = null,
-    allowedPeers = null,
-    worklet: isWorklet = false,
-    announceCache = false,
-    keyPair = null
-  } = ctx.opts
+  const { bootstrap, privateHost = null, dhtPort, privateRouting = false, relayThrough = null } = ctx.opts
+  const { allowedPeers = null, worklet: isWorklet = false, announceCache = false, keyPair = null } = ctx.opts
 
   const host = privateHost ?? (Array.isArray(bootstrap) && bootstrap.some(b => String(b?.host || b).startsWith('127.')) ? '127.0.0.1' : undefined)
   const isPrivate = Boolean(privateRouting)
@@ -81,6 +73,10 @@ export async function createNetwork (ctx) {
     ctx.replication.attach(conn, peerInfo)
     for (const fn of connListeners) fn(conn)
   }
+  const relayKeys = Array.isArray(relayThrough) && relayThrough.length
+    ? relayThrough.map(k => (typeof k === 'string' ? b4a.from(k, 'hex') : k))
+    : undefined
+  const cachedNodes = !isPrivate && !bootstrap ? loadDhtNodes(ctx.opts.storage) : []
   const swarm = isPrivate
     ? await createPrivateSwarm({
         host,
@@ -94,11 +90,14 @@ export async function createNetwork (ctx) {
     : new Hyperswarm({
         maxParallel: 16,
         bootstrap,
+        nodes: cachedNodes.length ? cachedNodes : undefined,
+        deferRandomPunch: true,
         port: dhtPort || [0, 0],
         firewall,
         keyPair: keyPair || undefined,
-        relayThrough: relayThrough && (force => force ? relayThrough.map(k => b4a.from(k, 'hex')) : null)
+        relayThrough: relayKeys
       })
+  const flushDhtCache = () => (!isPrivate && !bootstrap ? saveDhtNodes(ctx.opts.storage, swarm.dht) : 0)
   if (!isPrivate) tuneDht(swarm.dht)
   // dht-rpc takes another port without an error when the fixed one is busy, so a port forward would point at nothing.
   // It binds one tick after construction: listen in the same turn, with no await in between.
@@ -113,6 +112,7 @@ export async function createNetwork (ctx) {
     })
   }
   swarm.on('connection', (conn, peerInfo) => {
+    if (ctx.life.closing) { conn.on('error', ignore); conn.destroy(); return }
     if (hasLanPeer(conn.remotePublicKey)) { conn.destroy(); return }
     trackConn(conn, isPrivate ? traffic.private : traffic.public, peerInfo)
     if (isPrivate) ctx.channel.channel.update().catch(() => {})
@@ -436,10 +436,8 @@ export async function createNetwork (ctx) {
     if (!factory || ctx.life.closing || isPrivate) return
     const next = factory(swarm.keyPair)
     next.on('connection', (conn, info) => {
-      if (allowedSet && conn.remotePublicKey && !allowedSet.has(b4a.toString(conn.remotePublicKey, 'hex'))) {
-        conn.destroy()
-        return
-      }
+      if (ctx.life.closing) { conn.on('error', ignore); conn.destroy(); return }
+      if (allowedSet && conn.remotePublicKey && !allowedSet.has(b4a.toString(conn.remotePublicKey, 'hex'))) { conn.destroy(); return }
       lanPeers.add(conn)
       conn.once('close', () => lanPeers.delete(conn))
       if (conn.remotePublicKey) {
@@ -458,10 +456,7 @@ export async function createNetwork (ctx) {
       await next.destroy()
       throw err
     }
-    if (ctx.life.closing) {
-      await next.destroy()
-      return
-    }
+    if (ctx.life.closing) { await next.destroy(); return }
     for (const discKey of lanTopics.values()) next.join(discKey)
     for (const held of [...announced.values(), ...lookups.values(), ...contentBuckets.values()]) next.join(held.topic)
     lan = next
@@ -551,7 +546,7 @@ export async function createNetwork (ctx) {
   }
 
   return {
-    swarm, destroySwarm, close,
+    swarm, destroySwarm, close, flushDhtCache,
     isPrivate: () => isPrivate, prefersLanWait: () => !isPrivate && Boolean(lan),
     supportsTopicDiscovery: () => Boolean(swarm.supportsTopicDiscovery?.() ?? true),
     recommendedInflightRange, syncDiscovery, start, isStarted: () => started,

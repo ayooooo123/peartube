@@ -1466,7 +1466,33 @@ export function createApi(state) {
     res.writeHead(status, { ...cors, 'content-type': 'application/json' })
     res.end(JSON.stringify(payload))
   }
-  const srv = createServer(handle)
+  const trackedSockets = new Set()
+  const busySockets = new Set()
+  const srv = createServer((req, res) => {
+    const sock = req.socket
+    if (sock) {
+      busySockets.add(sock)
+      const release = () => busySockets.delete(sock)
+      res.once('finish', release)
+      res.once('close', release)
+    }
+    return handle(req, res)
+  })
+  srv.on('connection', (sock) => {
+    trackedSockets.add(sock)
+    sock.once('close', () => {
+      trackedSockets.delete(sock)
+      busySockets.delete(sock)
+    })
+  })
+  const nativeCloseIdle =
+    typeof srv.closeIdleConnections === 'function' ? srv.closeIdleConnections.bind(srv) : null
+  srv.closeIdleConnections = () => {
+    nativeCloseIdle?.()
+    for (const sock of [...trackedSockets]) {
+      if (!busySockets.has(sock)) sock.destroy()
+    }
+  }
   srv.probeMedia = mediaOf
 
   // One closed or broken client must not stop the others' notifications.

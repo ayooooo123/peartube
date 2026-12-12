@@ -102,10 +102,12 @@ export function createBlobRangeServer (store, opts = {}) {
   const token = opts.token === null ? null : (opts.token || b4a.toString(hypercoreCrypto.randomBytes(32), 'hex'))
 
   const connections = new Set()
+  const busySockets = new Set()
   const activeStreams = new Set()
   const progress = new Map() // hex -> farthest byte read
   let listeningPromise = null
   let closingPromise = null
+  let suspended = false
 
   const server = {
     host,
@@ -162,6 +164,17 @@ export function createBlobRangeServer (store, opts = {}) {
       }
       return Promise.all(closing)
     },
+    async suspend () {
+      suspended = true
+      await server.abortStreams()
+      httpServer.closeIdleConnections?.()
+      for (const sock of [...connections]) {
+        if (!busySockets.has(sock)) sock.destroy()
+      }
+    },
+    resume () {
+      suspended = false
+    },
     close () {
       if (closingPromise) return closingPromise
       closingPromise = (async () => {
@@ -186,9 +199,21 @@ export function createBlobRangeServer (store, opts = {}) {
   }
 
   const httpServer = createServer((req, res) => {
+    const sock = req.socket
+    if (sock) {
+      busySockets.add(sock)
+      const release = () => busySockets.delete(sock)
+      res.once('finish', release)
+      res.once('close', release)
+    }
     res.setHeader('Access-Control-Allow-Origin', '*')
     res.setHeader('Access-Control-Allow-Headers', 'Range, If-Range')
     res.setHeader('Access-Control-Expose-Headers', 'Accept-Ranges, Content-Length, Content-Range')
+    if (suspended || closingPromise) {
+      res.statusCode = 503
+      res.end()
+      return
+    }
     if (req.method === 'OPTIONS') {
       res.statusCode = 204
       res.end()
@@ -212,7 +237,10 @@ export function createBlobRangeServer (store, opts = {}) {
 
   httpServer.on('connection', sock => {
     connections.add(sock)
-    sock.once('close', () => connections.delete(sock))
+    sock.once('close', () => {
+      connections.delete(sock)
+      busySockets.delete(sock)
+    })
   })
 
   // `resolve` may answer with another core holding the same file (`blob` names where in that core): the bytes are

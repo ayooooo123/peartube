@@ -506,11 +506,15 @@ const fatal = (err) => {
 const suspendState = new Suspendify({
   suspend: async () => {
     suspended = true
+    peerApi?.suspend?.()
+    mediaSessions?.suspend?.()
     await serialLan(moveLan).catch(() => {})
     await serial(() => node?.suspend())
   },
   resume: async () => {
     suspended = false
+    peerApi?.resume?.()
+    mediaSessions?.resume?.()
     await serial(() => node?.resume())
     serialLan(moveLan).catch(fatal)
   }
@@ -542,7 +546,7 @@ function start({ ipc: channel }, ready) {
   return async function stop() {
     clearInterval(lanTimer)
     clearInterval(transferTimer)
-    await serial(close)
+    await withTimeout(serial(close), 15_000, 'worklet teardown')
   }
 }
 

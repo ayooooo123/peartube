@@ -333,6 +333,7 @@ export async function createAccountSync(ctx) {
     }
     if (ctx.identity.isVaultLocked() || !ctx.identity.idVault) throw new Error('Vault is locked')
     await serial(() => openUnlocked())
+    if (ctx.life.closing) throw new Error('Node closing')
     if (ctx.identity.isVaultLocked() || !ctx.identity.idVault || !accountBee)
       throw new Error('Account sync unavailable while locked or suspended')
     const idVault = ctx.identity.idVault

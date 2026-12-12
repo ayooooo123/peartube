@@ -59,10 +59,12 @@ function makeMockCatalogCtx(rawEntries) {
       isHeldBlob: () => false,
       isPinnedKey: () => false,
       setAlternates: () => {},
+      entryHealth: () => ({ open: false, wholePeers: 0 }),
       streamUrl: (entry) => `http://127.0.0.1:8175/?key=${entry.blobs}&len=${entry.blob.byteLength}`
     },
     net: {
-      offerCopy: () => {}
+      offerCopy: () => {},
+      isDiscoverySettled: () => false
     },
     replication: {
       registerKey: () => {}

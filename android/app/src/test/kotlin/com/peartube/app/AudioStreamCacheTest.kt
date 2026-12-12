@@ -274,6 +274,81 @@ class AudioStreamCacheTest {
         val buckets1 = canonicalLibraryTitleKeys("Artist feat. Guest - Song One").toSet()
         val buckets2 = canonicalLibraryTitleKeys("Artist feat. Guest - Song Two").toSet()
         assertTrue("Expected zero shared buckets, got ${buckets1.intersect(buckets2)}", buckets1.intersect(buckets2).isEmpty())
+
+        // Solo vs featured recordings must have distinct canonicalSongIds for likes and savedKeys.
+        val soloRecord = SavedSongRecord(
+            id = canonicalSongId("Bad Blood", "Taylor Swift"),
+            title = "Bad Blood",
+            artist = "Taylor Swift",
+            externalStreamSource = "Streaming",
+        )
+        val featRecord = SavedSongRecord(
+            id = canonicalSongId("Bad Blood (feat. Kendrick Lamar)", "Taylor Swift"),
+            title = "Bad Blood (feat. Kendrick Lamar)",
+            artist = "Taylor Swift",
+            externalStreamSource = "Streaming",
+        )
+        assertTrue("Solo and featured recordings must have distinct IDs", soloRecord.id != featRecord.id)
+        val (likedAfterSolo, _) = SongCollectionReducer.toggleLiked(emptyList(), soloRecord)
+        val (likedAfterFeat, featAdded) = SongCollectionReducer.toggleLiked(likedAfterSolo, featRecord)
+        assertTrue("Liking featured version must add it instead of unliking solo version", featAdded)
+        assertEquals(2, likedAfterFeat.size)
+        val savedSoloKeys = streamSaveLookupKeys("ext:solo", "", "Taylor Swift", "Bad Blood")
+        assertEquals(
+            StreamSaveState.Unsaved,
+            resolveStreamSaveState(
+                track = featRecord.toPlayableTrackItem(LibraryCatalog.Empty),
+                catalog = LibraryCatalog.Empty,
+                jobs = emptyList(),
+                saveJobMap = emptyMap(),
+                submittingKeys = emptySet(),
+                savedKeys = savedSoloKeys,
+            ),
+        )
+
+        // Mid-playback metadata enrichment (vid:<id> -> sig:v2:...) must update in place without doubling playCount.
+        val initialVidRecent = SavedSongRecord(
+            id = canonicalSongId("Bad Blood", "", externalVideoId = "vidBadBlood1"),
+            title = "Bad Blood",
+            artist = "",
+            externalVideoId = "vidBadBlood1",
+            externalStreamSource = "Streaming",
+        )
+        val enrichedSigRecent = SavedSongRecord(
+            id = canonicalSongId("Bad Blood", "Taylor Swift", externalVideoId = "vidBadBlood1"),
+            title = "Bad Blood",
+            artist = "Taylor Swift",
+            externalVideoId = "vidBadBlood1",
+            externalStreamSource = "Streaming",
+        )
+        val recents1 = SongCollectionReducer.recordRecent(emptyList(), initialVidRecent, nowMs = 1_000L)
+        val (recents2, nextId) = SongCollectionReducer.updateRecentMetadata(
+            recents1,
+            previousId = initialVidRecent.id,
+            updated = enrichedSigRecent,
+            nowMs = 1_500L,
+        )
+        assertEquals(1, recents2.size)
+        assertEquals(enrichedSigRecent.id, nextId)
+        assertEquals(1, recents2[0].playCount)
+
+        // Library index must recognize verified artist suffixes ("Faint - Linkin Park (Official Audio)")
+        // without creating a shared artist-only bucket.
+        val faintSuffixEntry = plainEntry.copy(
+            key = "lib-faint-suffix",
+            id = "album:meteora:s01e07",
+            music = MusicMeta(title = "Faint - Linkin Park (Official Audio)", artist = "Linkin Park"),
+        )
+        val faintCatalog = LibraryCatalog.build(listOf(faintSuffixEntry))
+        val faintLookup = SavedSongRecord(
+            id = canonicalSongId("Faint", "Linkin Park"),
+            title = "Faint",
+            artist = "Linkin Park",
+            externalStreamSource = "Streaming",
+        )
+        val faintPlayable = faintLookup.toPlayableTrackItem(faintCatalog)
+        assertFalse("Verified artist-suffix library entry must match via indexed bucket", faintPlayable.isExternalStream)
+        assertEquals("lib-faint-suffix", faintPlayable.key)
     }
 
     @Test

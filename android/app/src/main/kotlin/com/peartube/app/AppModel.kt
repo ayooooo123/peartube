@@ -166,7 +166,7 @@ internal fun resolveStreamSaveState(
     if (keys.any { it in savedKeys }) return StreamSaveState.Saved
     if (track.artist.isNotBlank() &&
         track.title.isNotBlank() &&
-        catalog.candidateTracksForTitle(track.title).any { row ->
+        catalog.candidateTracksForTitle(track.title, track.artist).any { row ->
             TrackMatchVerifier.evaluateMatch(
                 targetArtist = track.artist,
                 targetTitle = track.title,
@@ -1295,6 +1295,7 @@ class AppModel(private val app: Application) {
     private val recentSongsStore = SongCollectionFileStore(File(dataDir, "recent-songs.json"))
     val recentSongs = MutableStateFlow(recentSongsStore.load())
     private var lastRecordedRecentTrackId: String = ""
+    private var lastRecordedRecentTrackKey: String = ""
     val onboardingCompleted = MutableStateFlow(
         loadOnboardingCompleted() || settings.value.hasSources || watchHistory.value.isNotEmpty() || vaultStatus.value.configured,
     )
@@ -1575,10 +1576,22 @@ class AppModel(private val app: Application) {
             recordGlobalRadioPlayed(track)
         }
         val record = SavedSongRecord.fromTrackItem(track) ?: return
-        val recentIdentity = "${track.key}|${record.id}"
-        if (recentIdentity == lastRecordedRecentTrackId) return
-        lastRecordedRecentTrackId = recentIdentity
-        val updated = SongCollectionReducer.recordRecent(recentSongs.value, record)
+        val instanceKey = "${track.key}#${snapshot.index}"
+        val updated = if (instanceKey == lastRecordedRecentTrackKey) {
+            if (record.id == lastRecordedRecentTrackId) return
+            val (nextList, nextId) = SongCollectionReducer.updateRecentMetadata(
+                recentSongs.value,
+                previousId = lastRecordedRecentTrackId,
+                updated = record,
+            )
+            lastRecordedRecentTrackId = nextId
+            nextList
+        } else {
+            lastRecordedRecentTrackKey = instanceKey
+            val nextList = SongCollectionReducer.recordRecent(recentSongs.value, record)
+            lastRecordedRecentTrackId = nextList.firstOrNull()?.id ?: record.id
+            nextList
+        }
         recentSongs.value = updated
         refreshGlobalRadioSubtitle()
         scope.launch(Dispatchers.IO) {
@@ -3787,7 +3800,7 @@ class AppModel(private val app: Application) {
         val seenKeys = HashSet<String>(radioPicks.size)
         for (pick in radioPicks) {
             val localMatch = if (pick.artist.isNotBlank() && pick.title.isNotBlank()) {
-                currentCatalog.candidateTracksForTitle(pick.title).firstOrNull { row ->
+                currentCatalog.candidateTracksForTitle(pick.title, pick.artist).firstOrNull { row ->
                     TrackMatchVerifier.evaluateMatch(
                         targetArtist = pick.artist,
                         targetTitle = pick.title,
@@ -4017,7 +4030,7 @@ class AppModel(private val app: Application) {
         val currentCatalog = catalog.value
         val items = songs.mapIndexed { idx, song ->
             val localMatch = if (song.artist.isNotBlank() && song.title.isNotBlank()) {
-                currentCatalog.candidateTracksForTitle(song.title).firstOrNull { row ->
+                currentCatalog.candidateTracksForTitle(song.title, song.artist).firstOrNull { row ->
                     TrackMatchVerifier.evaluateMatch(
                         targetArtist = song.artist,
                         targetTitle = song.title,

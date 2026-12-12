@@ -1181,6 +1181,46 @@ test('nested media probe on Movie.2160p.AAC.mp4 never classifies as audio-only o
     'not playable on this device'
   )
 
+  // General numeric resolution (1440p) and mp4a.6B (MP3, not AAC) must fail closed on 1080p 2nd-gen Chromecast.
+  const qhdTok = sessions.registerToken(
+    {
+      kind: 'http',
+      url: 'https://debrid.example/Movie.1440p.H264.AAC.mp4',
+      filename: 'Movie.mkv'
+    },
+    { candidate: { title: 'Movie' } }
+  )
+  assert.equal(
+    resolveForDevice(
+      enrichExternalCastPayload({ url: `/v1/external/stream/${qhdTok}` }, sessions),
+      PROFILES.chromecast2ndGen
+    ).error,
+    'not playable on this device'
+  )
+  const mp3AudioTok = sessions.registerToken(
+    { kind: 'http', url: 'https://debrid.example/Movie.1080p.H264.mp4', filename: 'Movie.mkv' },
+    { candidate: { title: 'Movie 1080p H264' } }
+  )
+  assert.equal(
+    resolveForDevice(
+      enrichExternalCastPayload(
+        {
+          formats: [
+            {
+              url: `/v1/external/stream/${mp3AudioTok}`,
+              vcodec: 'h264',
+              acodec: 'mp4a.6B',
+              height: 1080
+            }
+          ]
+        },
+        sessions
+      ),
+      PROFILES.chromecast2ndGen
+    ).error,
+    'not playable on this device'
+  )
+
   const m4aTok = sessions.registerToken(
     { kind: 'http', url: 'https://debrid.example/song.m4a', filename: 'song.m4a' },
     { candidate: { title: 'Song', badges: ['AAC'] } }

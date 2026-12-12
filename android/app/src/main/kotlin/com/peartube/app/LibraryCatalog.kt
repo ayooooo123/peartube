@@ -112,7 +112,7 @@ data class LibraryCatalog(
     private val tracksByBucket: Map<String, List<TrackRow>> by lazy {
         val map = HashMap<String, MutableList<TrackRow>>(allTracks.size)
         for (row in allTracks) {
-            for (k in canonicalLibraryTitleKeys(row.name)) {
+            for (k in canonicalLibraryTitleKeys(row.name, row.artist)) {
                 map.getOrPut(k) { ArrayList(2) }.add(row)
             }
         }
@@ -122,8 +122,8 @@ data class LibraryCatalog(
     fun trackByEntryKey(entryKey: String): TrackRow? =
         entryKey.takeIf { it.isNotBlank() }?.let { tracksByEntryKey[it] }
 
-    fun candidateTracksForTitle(title: String): List<TrackRow> {
-        val keys = canonicalLibraryTitleKeys(title)
+    fun candidateTracksForTitle(title: String, artist: String = ""): List<TrackRow> {
+        val keys = canonicalLibraryTitleKeys(title, artist)
         if (keys.isEmpty()) return emptyList()
         if (keys.size == 1) return tracksByBucket[keys[0]].orEmpty()
         val seen = LinkedHashSet<TrackRow>()
@@ -817,7 +817,7 @@ private val LIB_BUCKET_PARENS_RE = Regex("""\s*[\(\[][^\)\]]*[\)\]]""")
 private val LIB_BUCKET_FEAT_TAIL_RE = Regex("""\s+(?:feat\.?|ft\.?|featuring)\b.*$""", RegexOption.IGNORE_CASE)
 private val LIB_BUCKET_SEPS = listOf(" - ", " – ", " — ", " | ", ": ")
 
-internal fun canonicalLibraryTitleKeys(rawTitle: String): List<String> {
+internal fun canonicalLibraryTitleKeys(rawTitle: String, artist: String = ""): List<String> {
     fun baseKey(s: String, stripFeatTail: Boolean): String {
         val withoutParens = s.replace(LIB_BUCKET_PARENS_RE, " ")
         val stripped = if (stripFeatTail) {
@@ -828,7 +828,23 @@ internal fun canonicalLibraryTitleKeys(rawTitle: String): List<String> {
         val folded = fold(stripped.ifEmpty { s })
         return folded.ifEmpty { TrackMatchVerifier.normalizePunctTitle(stripped.ifEmpty { s }) }
     }
-    val keys = LinkedHashSet<String>(2)
+    val keys = LinkedHashSet<String>(3)
+    val verifiedStripped = if (artist.isNotBlank()) {
+        TrackMatchVerifier.stripVerifiedArtistFromTitle(rawTitle, artist)
+    } else {
+        rawTitle
+    }
+    if (verifiedStripped != rawTitle) {
+        // Verified artist prefix OR suffix removed (e.g. "Faint - Linkin Park (Official Audio)"
+        // -> "Faint (Official Audio)") without indexing the artist name itself as a bucket.
+        baseKey(verifiedStripped, stripFeatTail = true)
+            .takeIf { it.isNotEmpty() }
+            ?.let { keys.add(it) }
+        baseKey(rawTitle, stripFeatTail = false)
+            .takeIf { it.isNotEmpty() }
+            ?.let { keys.add(it) }
+        return keys.toList()
+    }
     var splitMatched = false
     for (sep in LIB_BUCKET_SEPS) {
         val idx = rawTitle.indexOf(sep)

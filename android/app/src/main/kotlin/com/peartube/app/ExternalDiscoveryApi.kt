@@ -3199,7 +3199,7 @@ object ExternalDiscoveryApi {
     ): Pair<String, Boolean> {
         val cleanedTitle = TrackMatchVerifier.cleanTitleForQuery(cleanTitle).ifBlank { cleanTitle }
         val baseQuery = listOf(cleanArtist, cleanedTitle).filter { it.isNotEmpty() }.joinToString(" ")
-        if (baseQuery.length < 2) return "" to true
+        if (baseQuery.isEmpty()) return "" to true
         val ytmSongs = searchYouTubeMusic(baseQuery, skipLocalMeta = true).songs
         currentCoroutineContext().ensureActive()
         val ytmPick = pickBestMatchingCandidate(
@@ -3250,21 +3250,10 @@ object ExternalDiscoveryApi {
     ): List<RadioTrackSuggestion> = withContext(Dispatchers.IO) {
         if (failClosedMeta) return@withContext emptyList()
         val seedId = seedVideoId?.trim()?.takeIf { it.length == 11 } ?: run {
-            val baseQuery = listOf(artist.trim(), title.trim()).filter { it.isNotEmpty() }.joinToString(" ")
-            if (baseQuery.length < 2) return@withContext emptyList()
-            val ytmSeed = searchYouTubeMusic(baseQuery, skipLocalMeta = true).songs
-                .firstOrNull { it.videoId.length == 11 }
-                ?.videoId
-            ytmSeed ?: run {
-                currentCoroutineContext().ensureActive()
-                val candidates = discoverYouTubeVideos("$baseQuery official audio").ifEmpty {
-                    currentCoroutineContext().ensureActive()
-                    discoverYouTubeVideos(baseQuery)
-                }
-                val pick = candidates.firstOrNull { (parseDurationTextSeconds(it.durationText) ?: 0) in 60..900 }
-                    ?: candidates.firstOrNull()
-                pick?.videoId?.trim().orEmpty()
-            }
+            val cleanArtist = artist.trim()
+            val cleanTitle = title.trim()
+            if (cleanArtist.isEmpty() && cleanTitle.isEmpty()) return@withContext emptyList()
+            findMatchingYouTubeVideoId(cleanArtist, cleanTitle, expectedDurationSec = 0).first
         }
         if (seedId.length != 11) return@withContext emptyList()
         currentCoroutineContext().ensureActive()
@@ -3385,6 +3374,9 @@ object ExternalDiscoveryApi {
         var artist = shortByline
         var album = ""
         if (longRuns != null) {
+            if (artist.isEmpty()) {
+                artist = extractYtmArtistSegment(longRuns).first
+            }
             for (i in 0 until longRuns.length()) {
                 val run = longRuns.optJSONObject(i) ?: continue
                 val text = run.optString("text").trim()
@@ -3395,9 +3387,7 @@ object ExternalDiscoveryApi {
                     ?.optJSONObject("browseEndpointContextMusicConfig")
                     ?.optString("pageType")
                     .orEmpty()
-                if (artist.isEmpty() && (pageType.contains("ARTIST") || i == 0)) {
-                    artist = text
-                } else if (album.isEmpty() && pageType == "MUSIC_PAGE_TYPE_ALBUM") {
+                if (album.isEmpty() && pageType == "MUSIC_PAGE_TYPE_ALBUM") {
                     album = text
                 }
             }

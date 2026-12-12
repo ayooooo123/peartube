@@ -1,5 +1,6 @@
 // Ephemeral in-memory caches for external search candidates, active stream tokens, and prewarm results.
 import { randomBytes } from 'node:crypto'
+import { normalizeVideoCodec, normalizeAudioCodec } from '../source-resolver.js'
 import b4a from 'b4a'
 
 const CANDIDATE_TTL_MS = 30 * 60_000
@@ -102,12 +103,17 @@ export function createStreamSessions({ onRelease = null } = {}) {
   }
 
   function inferHeight(hint, candHeight) {
-    let inferred = 0
-    if (/(?:^|[^a-z0-9])(2160p\d*|4k|uhd)(?:[^a-z0-9]|$)/i.test(hint)) inferred = 2160
-    else if (/(?:^|[^a-z0-9])1080p\d*(?:[^a-z0-9]|$)/i.test(hint)) inferred = 1080
-    else if (/(?:^|[^a-z0-9])720p\d*(?:[^a-z0-9]|$)/i.test(hint)) inferred = 720
-    else if (/(?:^|[^a-z0-9])480p\d*(?:[^a-z0-9]|$)/i.test(hint)) inferred = 480
-    return Math.max(inferred, Number(candHeight) || 0)
+    let maxH = Number(candHeight) || 0
+    if (/(?:^|[^a-z0-9])8k(?:[^a-z0-9]|$)/i.test(hint)) maxH = Math.max(maxH, 4320)
+    if (/(?:^|[^a-z0-9])(4k|uhd)(?:[^a-z0-9]|$)/i.test(hint)) maxH = Math.max(maxH, 2160)
+    const re = /(?:^|[^a-z0-9])(\d{3,4})p\d*(?=[^a-z0-9]|$)/gi
+    let match = re.exec(hint)
+    while (match) {
+      const h = Number(match[1]) || 0
+      if (h >= 240 && h <= 4320) maxH = Math.max(maxH, h)
+      match = re.exec(hint)
+    }
+    return maxH
   }
 
   function inferContentType(container, hls, isAudioOnly) {
@@ -274,36 +280,27 @@ export function createStreamSessions({ onRelease = null } = {}) {
 
 const CAST_URL_KEYS = ['url', 'mediaUrl', 'source', 'streamUrl', 'directUrl']
 
-function normalizeCastCodecHint(raw) {
-  const s = String(raw || '')
-    .trim()
-    .toLowerCase()
+function normalizeCastCodecHint(raw, kind) {
+  const s = String(raw || '').trim()
   if (!s) return ''
-  if (/^(h\.?264|x264|avc1?)$/.test(s) || s.startsWith('avc1.')) return 'h264'
-  if (/^(hevc|h\.?265|x265|hvc1|hev1)$/.test(s) || s.startsWith('hvc1.') || s.startsWith('hev1.'))
-    return 'hevc'
-  if (/^(av1|av01)$/.test(s) || s.startsWith('av01.')) return 'av1'
-  if (/^(vp9|vp09)$/.test(s) || s.startsWith('vp09.')) return 'vp9'
-  if (/^(aac|mp4a)$/.test(s) || s.startsWith('mp4a.')) return 'aac'
-  if (/^(eac3|e-ac-3|ddp|ec-3)$/.test(s)) return 'eac3'
-  if (/^(ac3|ac-3)$/.test(s)) return 'ac3'
-  return s
+  const norm = kind === 'audio' ? normalizeAudioCodec(s) : normalizeVideoCodec(s)
+  return norm === 'none' ? '' : norm
 }
 
-function resolveAuthoritativeCodec(clientCodec, descCodec) {
-  const c = normalizeCastCodecHint(clientCodec)
-  const d = normalizeCastCodecHint(descCodec)
+function resolveAuthoritativeCodec(clientCodec, descCodec, kind) {
+  const c = normalizeCastCodecHint(clientCodec, kind)
+  const d = normalizeCastCodecHint(descCodec, kind)
   if (c && d && c !== d) return 'unknown'
   return d || c || undefined
 }
 
-function mergeExternalTrackList(tracks, fallbackTrack) {
+function mergeExternalTrackList(tracks, fallbackTrack, kind) {
   if (!fallbackTrack) return tracks
   if (!Array.isArray(tracks) || tracks.length === 0) return [fallbackTrack]
   return tracks.map((t, i) => {
     if (i !== 0 || !t || typeof t !== 'object') return t
     const merged = { ...t }
-    const nextCodec = resolveAuthoritativeCodec(merged.codec, fallbackTrack.codec)
+    const nextCodec = resolveAuthoritativeCodec(merged.codec, fallbackTrack.codec, kind)
     if (nextCodec) merged.codec = nextCodec
     const nextHeight = Math.max(Number(merged.height) || 0, Number(fallbackTrack.height) || 0)
     if (nextHeight > 0) merged.height = nextHeight
@@ -342,16 +339,16 @@ function enrichExternalCastEntry(entry, external) {
     mergedMedia = {
       ...mergedMedia,
       format: desc.container || mergedMedia.format || undefined,
-      video: mergeExternalTrackList(mergedMedia.video, fbVideo),
-      audio: mergeExternalTrackList(mergedMedia.audio, fbAudio)
+      video: mergeExternalTrackList(mergedMedia.video, fbVideo, 'video'),
+      audio: mergeExternalTrackList(mergedMedia.audio, fbAudio, 'audio')
     }
   }
   const nextUrl = desc.hls && desc.url ? desc.url : desc.streamUrl || raw
   const mergedContainer = desc.container || entry.container || undefined
-  const clientVideo = resolveAuthoritativeCodec(entry.vcodec, entry.video)
-  const clientAudio = resolveAuthoritativeCodec(entry.acodec, entry.audio)
-  const mergedVideo = resolveAuthoritativeCodec(clientVideo, desc.video)
-  const mergedAudio = resolveAuthoritativeCodec(clientAudio, desc.audio)
+  const clientVideo = resolveAuthoritativeCodec(entry.vcodec, entry.video, 'video')
+  const clientAudio = resolveAuthoritativeCodec(entry.acodec, entry.audio, 'audio')
+  const mergedVideo = resolveAuthoritativeCodec(clientVideo, desc.video, 'video')
+  const mergedAudio = resolveAuthoritativeCodec(clientAudio, desc.audio, 'audio')
   const mergedHls = Boolean(desc.hls)
   const nestedVideoHeight =
     Array.isArray(mergedMedia?.video) && mergedMedia.video[0]?.height

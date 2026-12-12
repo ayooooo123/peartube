@@ -6,16 +6,8 @@ import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
 
-private val SONG_FEAT_PAREN_RE = Regex("\\s*[\\(\\[]\\s*(?:feat\\.?|ft\\.?|featuring)\\b[^\\)\\]]*[\\)\\]]", RegexOption.IGNORE_CASE)
-private val SONG_FEAT_TAIL_RE = Regex("\\s+(?:feat\\.?|ft\\.?|featuring)\\b.*$", RegexOption.IGNORE_CASE)
-
-private fun normalizeCanonicalTitle(title: String): String {
-    val stripped = title
-        .replace(SONG_FEAT_PAREN_RE, "")
-        .replace(SONG_FEAT_TAIL_RE, "")
-        .trim()
-    return TrackMatchVerifier.normalizePunctTitle(stripped.ifEmpty { title })
-}
+private fun normalizeCanonicalTitle(title: String): String =
+    TrackMatchVerifier.normalizePunctTitle(title)
 
 /**
  * Canonical cross-source song identity so starring a streamed song stays starred once a local or
@@ -94,7 +86,7 @@ data class SavedSongRecord(
             ) != true
         val byKey = if (rejectedKeyMatch) null else rawKeyMatch
         val bySig = if (byKey == null && artist.isNotBlank() && title.isNotBlank()) {
-            catalog.candidateTracksForTitle(title)
+            catalog.candidateTracksForTitle(title, artist)
                 .filter {
                     TrackMatchVerifier.evaluateMatch(
                         targetArtist = artist,
@@ -369,6 +361,63 @@ object SongCollectionReducer {
         )
         val remaining = current.filterNot { it.id == resolvedId }
         return (listOf(merged) + remaining).take(maxItems)
+    }
+
+    /**
+     * Updates an already-recorded recent play in place when mid-playback metadata enrichment
+     * refines the track's identity (e.g. `vid:<id>` -> `sig:v2:...`) without counting one play twice.
+     */
+    fun updateRecentMetadata(
+        current: List<SavedSongRecord>,
+        previousId: String,
+        updated: SavedSongRecord,
+        nowMs: Long = System.currentTimeMillis(),
+        maxItems: Int = 36,
+    ): Pair<List<SavedSongRecord>, String> {
+        val prevEntry = current.firstOrNull { it.id == previousId }
+            ?: return recordRecent(current, updated, nowMs = nowMs, maxItems = maxItems).let { list ->
+                list to (list.firstOrNull()?.id ?: updated.id)
+            }
+        val withoutPrev = current.filterNot { it.id == previousId }
+        val existingMatchIdx = withoutPrev.indexOfFirst { existing ->
+            val idFamilyMatches = existing.id == updated.id || existing.id.startsWith("${updated.id}#")
+            idFamilyMatches && (
+                (updated.artist.isBlank() && updated.title.isBlank()) ||
+                    TrackMatchVerifier.evaluateMatch(
+                        targetArtist = updated.artist,
+                        targetTitle = updated.title,
+                        candArtist = existing.artist,
+                        candTitle = existing.title,
+                    ) == true
+                )
+        }
+        val existingTarget = if (existingMatchIdx >= 0) withoutPrev[existingMatchIdx] else null
+        val resolvedId = when {
+            existingTarget != null -> existingTarget.id
+            withoutPrev.any { it.id == updated.id } -> {
+                val disambig = sleeveHash("${updated.artist}|${updated.title}|${updated.externalVideoId}").toUInt()
+                "${updated.id}#$disambig"
+            }
+            else -> updated.id
+        }
+        val merged = updated.copy(
+            id = resolvedId,
+            artUrl = updated.artUrl.ifBlank { existingTarget?.artUrl.orEmpty() }.ifBlank { prevEntry.artUrl },
+            album = updated.album.ifBlank { existingTarget?.album.orEmpty() }.ifBlank { prevEntry.album },
+            albumKey = updated.albumKey.ifBlank { existingTarget?.albumKey.orEmpty() }.ifBlank { prevEntry.albumKey },
+            entryKey = updated.entryKey.ifBlank { existingTarget?.entryKey.orEmpty() }.ifBlank { prevEntry.entryKey },
+            externalVideoId = updated.externalVideoId.ifBlank { existingTarget?.externalVideoId.orEmpty() }.ifBlank { prevEntry.externalVideoId },
+            albumBrowseId = updated.albumBrowseId.ifBlank { existingTarget?.albumBrowseId.orEmpty() }.ifBlank { prevEntry.albumBrowseId },
+            timestampMs = maxOf(prevEntry.timestampMs, nowMs),
+            playCount = (existingTarget?.playCount ?: 0) + prevEntry.playCount.coerceAtLeast(1),
+            durationSecs = when {
+                updated.durationSecs > 0 -> updated.durationSecs
+                (existingTarget?.durationSecs ?: 0) > 0 -> existingTarget!!.durationSecs
+                else -> prevEntry.durationSecs
+            },
+        )
+        val remaining = withoutPrev.filterNot { it.id == resolvedId }
+        return (listOf(merged) + remaining).take(maxItems) to resolvedId
     }
 
     fun encode(items: List<SavedSongRecord>): String {

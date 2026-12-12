@@ -986,6 +986,38 @@ class AudioStreamBalancerTest {
         assertTrue(TrackMatchVerifier.isStrongMatch("Artist", "?", "Artist", "?", 180, 180))
         assertFalse(TrackMatchVerifier.isStrongMatch("Artist", "?", "Artist", "!", 180, 180))
         assertTrue(TrackMatchVerifier.isStrongMatch("Artist", "❤️", "Artist", "❤️", 180, 180))
+        assertFalse(TrackMatchVerifier.isStrongMatch("Artist", "#", "Artist", "Sharp", 180, 180))
+        assertTrue(TrackMatchVerifier.isStrongMatch("Artist", "#", "Artist", "#", 180, 180))
+        assertTrue(TrackMatchVerifier.isStrongMatch("Artist, Guest feat. Guest", "Song", "Artist, Guest feat. Guest", "Song", 200, 200))
+        assertFalse(TrackMatchVerifier.isStrongMatch("Kendrick Lamar, Taylor Swift", "Taylor Swift feat. Kendrick Lamar - Bad Blood", "Kendrick Lamar feat. Taylor Swift", "Bad Blood", 200, 200))
+        assertTrue(TrackMatchVerifier.isStrongMatch("Lil Nas X feat. Billy Ray Cyrus", "Old Town Road", "Lil Nas X", "Lil Nas X - Old Town Road (feat. Billy Ray Cyrus)", 157, 157))
+        // Radio renderer must preserve collaborating artists from longBylineText when shortBylineText is absent.
+        val radioJson = """
+            {
+              "contents": [
+                {
+                  "playlistPanelVideoRenderer": {
+                    "videoId": "radDuet1234",
+                    "title": { "runs": [ { "text": "Bad Blood" } ] },
+                    "lengthText": { "runs": [ { "text": "3:20" } ] },
+                    "longBylineText": {
+                      "runs": [
+                        { "text": "Taylor Swift", "navigationEndpoint": { "browseEndpoint": { "browseId": "UC1111111111111111111111", "browseEndpointContextSupportedConfigs": { "browseEndpointContextMusicConfig": { "pageType": "MUSIC_PAGE_TYPE_ARTIST" } } } } },
+                        { "text": " & " },
+                        { "text": "Kendrick Lamar", "navigationEndpoint": { "browseEndpoint": { "browseId": "UC2222222222222222222222", "browseEndpointContextSupportedConfigs": { "browseEndpointContextMusicConfig": { "pageType": "MUSIC_PAGE_TYPE_ARTIST" } } } } },
+                        { "text": " • " },
+                        { "text": "1989", "navigationEndpoint": { "browseEndpoint": { "browseId": "MPREb_12345", "browseEndpointContextSupportedConfigs": { "browseEndpointContextMusicConfig": { "pageType": "MUSIC_PAGE_TYPE_ALBUM" } } } } }
+                      ]
+                    }
+                  }
+                }
+              ]
+            }
+        """.trimIndent()
+        val radioTracks = ExternalDiscoveryApi.parseYouTubeRadioNext(radioJson)
+        assertEquals(1, radioTracks.size)
+        assertEquals("Taylor Swift & Kendrick Lamar", radioTracks[0].artist)
+        assertEquals("1989", radioTracks[0].album)
         assertFalse(TrackMatchVerifier.isStrongMatch("Artist", "Song (Mono)", "Artist", "Song (Stereo)", 200, 200))
         assertTrue(TrackMatchVerifier.isStrongMatch("Artist", "Song (Mono)", "Artist", "Song (Mono)", 200, 200))
         assertFalse(TrackMatchVerifier.isStrongMatch("Artist", "Song (Single Version)", "Artist", "Song (Album Version)", 200, 200))

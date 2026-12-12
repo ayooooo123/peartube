@@ -157,6 +157,21 @@ fn bare_worklet(manifest: &Path, root: &Path, out: &Path, host: &str) {
         .arg(&addons)
         .current_dir(root));
 
+    // HRPC can resolve a different bare-rpc than the app root. The embedded
+    // worklet has no wire negotiation, so query its public constants at build time.
+    println!("cargo:rerun-if-env-changed=PEARTUBE_WORKLET_ROOT");
+    run(Command::new("node")
+        .arg("-e")
+        .arg(r#"
+            const { createRequire } = require('node:module')
+            const entry = require('node:path').resolve(process.env.PEARTUBE_WORKLET_ROOT || '.', 'spec/ipc-hrpc/index.js')
+            const runtime = createRequire(createRequire(entry).resolve('hrpc/runtime'))
+            const constants = runtime.resolve('bare-rpc/constants')
+            console.log('cargo:rerun-if-changed=' + constants)
+            console.log('cargo:rustc-env=WORKLET_RPC_CANCEL=' + (runtime(constants).type.CANCEL === 4))
+        "#)
+        .current_dir(root));
+
     let kit = worklet.join("vendor/bare-kit/rust-darwin/libbare_kit.a");
     if !kit.is_file() {
         panic!("bare-kit is not built for macOS: run `sh worklet/bare-kit.sh darwin`");

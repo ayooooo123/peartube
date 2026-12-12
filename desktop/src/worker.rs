@@ -791,6 +791,9 @@ impl HrpcHandler for WorkerEventHandler {
 // The JS engine: Holepunch's bare-kit-rust + bare-stow-host crates (raw HRPC binary stream).
 
 #[cfg(not(feature = "engine-rust"))]
+mod worklet_frames;
+
+#[cfg(not(feature = "engine-rust"))]
 struct Transport {
     worklet: Arc<bare_kit::Worklet>,
     ipc: Arc<bare_stow_host::Ipc>,
@@ -844,6 +847,9 @@ impl Transport {
                 let ipc = Arc::clone(&ipc);
                 move || {
                     while let Some(chunk) = out_rx.blocking_recv() {
+                        if !worklet_frames::supported(&chunk, env!("WORKLET_RPC_CANCEL") == "true") {
+                            continue;
+                        }
                         if (&*ipc).write_all(&chunk).is_err() {
                             break;
                         }

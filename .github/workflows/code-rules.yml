@@ -73,3 +73,18 @@ jobs:
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
         run: node scripts/ci/prettier-changed.mjs --base "$BASE"
+
+  doc-hygiene:
+    name: Doc hygiene & tracked bloat guard
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Run doc hygiene and WASM demo function tests
+        if: hashFiles('test/doc-hygiene.test.js') != ''
+        run: node --test test/doc-hygiene.test.js test/wasm-demo-function.test.js

@@ -1,0 +1,13 @@
+id: ui-no-summary-display-flex
+language: javascript
+severity: error
+message: "Do not set display: flex on summary elements in src/ui.js; it hides the native <details> disclosure marker."
+note: |
+  Browsers suppress the default <details> triangle marker when <summary> switches from display: list-item
+  to display: flex. Keep summary as list-item (or inline-block/block only if intentionally replacing the marker
+  outside summary flex layouts) so native disclosure markers remain visible.
+files:
+  - src/ui.js
+rule:
+  kind: string_fragment
+  regex: "(?:^|\\n)[^\\n]*(?:^|[^\\w.-])summary\\s*\\{[^}]*\\bdisplay\\s*:\\s*flex\\b"

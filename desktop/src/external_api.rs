@@ -467,7 +467,7 @@ impl ExternalLibraryEntry {
             base_title,
             year: self.year,
             download_url: self.download_url,
-            music: None,
+            ..Entry::default()
         }
     }
 }
@@ -549,7 +549,7 @@ impl ExternalPearTubeHit {
             base_title,
             year: self.year,
             download_url: self.download_url,
-            music: None,
+            ..Entry::default()
         }
     }
 }
@@ -759,7 +759,7 @@ impl ExternalPlayResult {
             base_title: display_title,
             year: meta.year.map(|y| y.to_string()),
             download_url: None,
-            music: None,
+            ..Entry::default()
         };
         Ok((entry, None))
     }
@@ -825,7 +825,7 @@ impl ExternalPlayResult {
             base_title: display_title.clone(),
             year: meta.year.map(|y| y.to_string()),
             download_url: None,
-            music: None,
+            ..Entry::default()
         };
 
         let ctx = ExternalPlayContext {

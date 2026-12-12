@@ -7,7 +7,7 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use crate::worker::Entry;
+use crate::worker::{Entry, SwarmState};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VideoKind {
@@ -475,6 +475,9 @@ pub fn build_catalog(entries: &[Entry]) -> Catalog {
     let mut raw_albums: HashMap<String, RawAlbumBucket> = HashMap::new();
 
     for e in entries {
+        if e.swarm_state == SwarmState::Settled && e.playable == Some(false) {
+            continue;
+        }
         if let Some((imdb, season, episode)) = parse_imdb_id(&e.id) {
             let (kind, key) = if season.is_some() {
                 (VideoKind::Series, format!("show:{imdb}"))
@@ -895,6 +898,43 @@ mod tests {
                 ..Default::default()
             }),
             ..Entry::default()
+        }
+    }
+
+    #[test]
+    fn hides_only_settled_unplayable_albums() {
+        use serde_json::json;
+
+        let mut row = json!({
+            "key": "channel:demo/mb:album:s01e01", "id": "mb:album:s01e01", "title": "Album",
+            "size": 100, "sha256": "a".repeat(64), "local": false, "streamUrl": "",
+            "sourceKind": "channel", "season": 1, "episode": 1, "seriesKey": "mb:album"
+        });
+        let legacy = serde_json::from_value(row.clone()).unwrap();
+        assert_eq!(build_catalog(&[legacy]).albums.len(), 1);
+
+        row["swarmState"] = json!("settled");
+        let unknown = serde_json::from_value(row.clone()).unwrap();
+        assert_eq!(build_catalog(&[unknown]).albums.len(), 1);
+
+        for (case, local, cached, seeders, state, playable, visible) in [
+            ("local", true, 0, 0, "settled", true, 1),
+            ("full cache", false, 100, 0, "settled", true, 1),
+            ("partial cache", false, 50, 0, "settled", false, 0),
+            ("seeded", false, 0, 2, "settled", true, 1),
+            ("unseeded", false, 0, 0, "settled", false, 0),
+            ("unopened", false, 0, 0, "discovering", false, 1),
+        ] {
+            row["local"] = json!(local);
+            row["cachedBytes"] = json!(cached);
+            row["seeders"] = json!(seeders);
+            row["open"] = json!(state == "settled");
+            row["swarmState"] = json!(state);
+            row["playable"] = json!(playable);
+            let entry = serde_json::from_value(row.clone()).unwrap();
+            let catalog = build_catalog(&[entry]);
+            assert_eq!(catalog.albums.len(), visible, "{case}");
+            assert_eq!(catalog.tracks.len(), visible, "{case}");
         }
     }
 

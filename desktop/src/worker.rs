@@ -146,6 +146,15 @@ pub struct MusicMeta {
     pub dz_album: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SwarmState {
+    Settled,
+    #[default]
+    #[serde(other)]
+    Discovering,
+}
+
 /// One tracker or channel entry, matching `/v1/search` results.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -158,6 +167,11 @@ pub struct Entry {
     pub local: bool,
     #[serde(default)]
     pub cached_bytes: u64,
+    // Live availability belongs to this search, not the saved playback queue.
+    #[serde(default, skip_serializing)]
+    pub swarm_state: SwarmState,
+    #[serde(default, skip_serializing)]
+    pub playable: Option<bool>,
     #[serde(rename = "private", default)]
     pub is_private: bool,
     #[serde(default)]

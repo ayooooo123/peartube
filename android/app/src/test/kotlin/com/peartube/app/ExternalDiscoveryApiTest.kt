@@ -521,27 +521,52 @@ class ExternalDiscoveryApiTest {
             hlsFallbackWins.first.stream?.streamUrl,
         )
 
-        // Slow later ladder clients must time out cleanly and preserve a usable VISIONOS HLS fallback.
+        // Live HLS manifests must not be returned as cacheable VOD audio streams.
+        val liveHlsPayload = JSONObject()
+            .put("playabilityStatus", JSONObject().put("status", "OK"))
+            .put("videoDetails", JSONObject().put("isLive", true).put("lengthSeconds", "0"))
+            .put(
+                "streamingData",
+                JSONObject()
+                    .put("adaptiveFormats", JSONArray())
+                    .put(
+                        "hlsManifestUrl",
+                        "https://manifest.googlevideo.com/api/manifest/hls_variant/id/liveVid1234/file/index.m3u8",
+                    ),
+            )
+            .toString()
+        assertEquals(null, ExternalDiscoveryApi.parseYouTubeAudioStream(liveHlsPayload, "liveVid1234"))
+
+        // Cumulative probe budget must reserve time inside an outer deadline so slow subsequent
+        // clients never cause the outer timeout to cancel and discard a usable VISIONOS HLS result.
+        val outerTimeoutMs = 200L
         val delayedHlsPreserved = kotlinx.coroutines.runBlocking {
-            ExternalDiscoveryApi.tryYouTubeAudioPlayerLadder(
-                cleanId = "VQH8ZTgna3Q",
-                initialVisitor = "CgtVISITOR99",
-                directFallbackTimeoutMs = 40L,
-            ) { req ->
-                val clientName = JSONObject(req.body)
-                    .optJSONObject("context")
-                    ?.optJSONObject("client")
-                    ?.optString("clientName")
-                    .orEmpty()
-                if (clientName == "VISIONOS") {
-                    hlsPayload
-                } else {
-                    kotlinx.coroutines.delay(250L)
-                    payload
+            val deadlineMs = System.currentTimeMillis() + outerTimeoutMs
+            kotlinx.coroutines.withTimeoutOrNull(outerTimeoutMs) {
+                ExternalDiscoveryApi.tryYouTubeAudioPlayerLadder(
+                    cleanId = "VQH8ZTgna3Q",
+                    initialVisitor = "CgtVISITOR99",
+                    directFallbackTimeoutMs = 150L,
+                    deadlineMs = deadlineMs,
+                    hlsReserveMs = 60L,
+                ) { req ->
+                    val clientName = JSONObject(req.body)
+                        .optJSONObject("context")
+                        ?.optJSONObject("client")
+                        ?.optString("clientName")
+                        .orEmpty()
+                    if (clientName == "VISIONOS") {
+                        kotlinx.coroutines.delay(50L)
+                        hlsPayload
+                    } else {
+                        kotlinx.coroutines.delay(120L)
+                        payload
+                    }
                 }
             }
         }
-        assertEquals(true, delayedHlsPreserved.first.stream?.isHls)
+        assertNotNull(delayedHlsPreserved)
+        assertEquals(true, delayedHlsPreserved!!.first.stream?.isHls)
         assertEquals(
             "https://manifest.googlevideo.com/api/manifest/hls_variant/id/VQH8ZTgna3Q/file/index.m3u8",
             delayedHlsPreserved.first.stream?.streamUrl,

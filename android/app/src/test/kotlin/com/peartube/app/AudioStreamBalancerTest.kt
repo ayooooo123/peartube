@@ -547,8 +547,61 @@ class AudioStreamBalancerTest {
                 source = "youtube",
                 videoId = "goodVid1234",
             )
-            assertTrue(cache.isCached("yt_goodVid1234"))
-            assertEquals(goodAudio.absolutePath, cache.getCachedFile("yt_goodVid1234")?.absolutePath)
+            assertTrue(cache.isCached("yt_goodVid1234", requireVerifiedSource = true))
+            assertEquals(
+                goodAudio.absolutePath,
+                cache.getCachedFile("yt_goodVid1234", requireVerifiedSource = true)?.absolutePath,
+            )
+
+            // Unmarked legacy .audio files without .src metadata must be evicted when verified origin is required.
+            val unmarkedAudio = File(tempDir, "yt_legacyNoSrc1.audio").apply { writeBytes(ByteArray(256) { 5 }) }
+            assertFalse(cache.isCached("yt_legacyNoSrc1", requireVerifiedSource = true))
+            assertEquals(null, cache.getCachedFile("yt_legacyNoSrc1", requireVerifiedSource = true))
+            assertFalse(unmarkedAudio.exists())
+
+            // Restored queue items pointing at disabled third-party URLs must be rejected across playback/cast/prefetch.
+            val bandcampTrack = TrackItem(
+                entry = Entry(
+                    key = "ext:bc1",
+                    id = "ext:bc1",
+                    title = "R U Mine?",
+                    size = 0L,
+                    sha256 = "",
+                    local = false,
+                    streamUrl = "https://t4.bcbits.com/stream/abc/mp3-128/123",
+                ),
+                title = "R U Mine?",
+                artist = "Arctic Monkeys",
+                album = "AM",
+                albumKey = "am",
+                hue = 0,
+                seed = 1L,
+                externalVideoId = "VQH8ZTgna3Q",
+                externalSaveUrl = "https://firsttoelevenstems.bandcamp.com/track/r-u-mine-mix-stems-clicktrack",
+                externalSaveKind = "bandcamp",
+            )
+            assertEquals("", MusicPlayerController.sanitizePersistedStreamUrl(bandcampTrack))
+            val youtubeTrack = bandcampTrack.copy(
+                entry = bandcampTrack.entry.copy(streamUrl = "https://rr1.googlevideo.com/videoplayback?itag=251"),
+                externalSaveUrl = "https://www.youtube.com/watch?v=VQH8ZTgna3Q",
+                externalSaveKind = "youtube",
+            )
+            assertEquals(
+                "https://rr1.googlevideo.com/videoplayback?itag=251",
+                MusicPlayerController.sanitizePersistedStreamUrl(youtubeTrack),
+            )
+
+            // Unfinished / live HLS playlists without #EXT-X-ENDLIST must NOT be cached as VOD audio.
+            assertFalse(
+                AudioStreamCache.isCompletedHlsVodPlaylist(
+                    "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-MEDIA-SEQUENCE:42\n#EXTINF:6.0,\nseg42.ts\n",
+                ),
+            )
+            assertTrue(
+                AudioStreamCache.isCompletedHlsVodPlaylist(
+                    "#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:6.0,\nseg0.ts\n#EXT-X-ENDLIST\n",
+                ),
+            )
             assertTrue(
                 AudioStreamCache.isDisabledThirdPartySource(
                     "",
@@ -565,17 +618,21 @@ class AudioStreamBalancerTest {
             tempDir.deleteRecursively()
         }
 
-        // Unicode titles, distinct Roman numerals, standalone single-letter titles/artists, and
-        // third-party uploaders putting target artist in the title.
+        // Unicode titles, distinct Roman numerals (incl. I vs bare Part), parenthesized parts,
+        // standalone single-letter titles/artists (rejecting "DJ V"), and third-party uploaders.
         assertTrue(TrackMatchVerifier.isStrongMatch("YOASOBI", "夜に駆ける", "YOASOBI", "夜に駆ける", 261, 261))
         assertFalse(TrackMatchVerifier.isStrongMatch("YOASOBI", "夜に駆ける", "Other Artist", "夜に駆ける", 261, 261))
+        assertFalse(TrackMatchVerifier.isStrongMatch("Bach", "Suite Part I", "Bach", "Suite Part", 200, 200))
+        assertTrue(TrackMatchVerifier.isStrongMatch("Bach", "Suite Part I", "Bach", "Suite Part I", 200, 200))
         assertFalse(TrackMatchVerifier.isStrongMatch("Bach", "Suite Part V", "Bach", "Suite Part X", 200, 200))
         assertTrue(TrackMatchVerifier.isStrongMatch("Bach", "Suite Part V", "Bach", "Suite Part V", 200, 200))
+        assertFalse(TrackMatchVerifier.isStrongMatch("Bach", "Suite (Part A - Remastered)", "Bach", "Suite (Part B - Remastered)", 200, 200))
         assertTrue(TrackMatchVerifier.isStrongMatch("Kendrick Lamar", "i", "Kendrick Lamar", "i", 232, 232))
         assertFalse(TrackMatchVerifier.isStrongMatch("Kendrick Lamar", "i", "Kendrick Lamar", "u", 232, 232))
         assertTrue(TrackMatchVerifier.isStrongMatch("Artist", "A", "Artist", "A", 180, 180))
         assertFalse(TrackMatchVerifier.isStrongMatch("Artist", "A", "Artist", "B", 180, 180))
         assertTrue(TrackMatchVerifier.isStrongMatch("V", "Slow Dancing", "V", "Slow Dancing", 187, 187))
+        assertFalse(TrackMatchVerifier.isStrongMatch("V", "Slow Dancing", "DJ V", "Slow Dancing", 187, 187))
         assertFalse(TrackMatchVerifier.isStrongMatch("V", "Slow Dancing", "Other Performer", "Slow Dancing", 187, 187))
         assertFalse(TrackMatchVerifier.isStrongMatch("Linkin Park", "Faint", "Other Performer", "Linkin Park - Faint", 162, 162))
     }

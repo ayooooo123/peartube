@@ -1314,8 +1314,9 @@ class MusicPlayerController(
      */
     suspend fun resolveCastStreamUrl(track: TrackItem): String {
         if (!track.isExternalStream) return ""
+        val cacheKey = AudioStreamCache.cacheKeyFor(track)
         val cachedLocalFile = withContext(Dispatchers.IO) {
-            audioCache.getCachedFile(AudioStreamCache.cacheKeyFor(track))
+            audioCache.getCachedFile(cacheKey, requireVerifiedSource = true)
         }
         if (cachedLocalFile != null) {
             return withContext(Dispatchers.IO) {
@@ -1326,13 +1327,7 @@ class MusicPlayerController(
                 LocalStreamProxy.registerFile(cachedLocalFile, cachedType)
             }
         }
-        var rawUrl = track.entry.streamUrl.trim()
-        if (rawUrl.isNotBlank() &&
-            (AudioStreamCache.isDisabledThirdPartySource(track.externalSaveKind.orEmpty(), rawUrl) ||
-                AudioStreamCache.isDisabledThirdPartySource(track.externalSaveKind.orEmpty(), track.externalSaveUrl.orEmpty()))
-        ) {
-            rawUrl = ""
-        }
+        var rawUrl = sanitizePersistedStreamUrl(track)
         var userAgent = track.streamUserAgent
         var contentLength = if (track.streamContentType.isNotBlank()) track.streamContentLength else -1L
         var contentType = track.streamContentType.ifBlank { "audio/mp4" }
@@ -1349,9 +1344,22 @@ class MusicPlayerController(
             if (fresh != null) {
                 if (fresh.isHls) {
                     val hlsFile = withContext(Dispatchers.IO) {
-                        audioCache.prefetchHlsAudio(AudioStreamCache.cacheKeyFor(track), fresh.streamUrl, fresh.userAgent)
+                        audioCache.prefetchHlsAudio(cacheKey, fresh.streamUrl, fresh.userAgent)
                     }
                     if (hlsFile != null) {
+                        val watchUrl = fresh.watchUrl.ifBlank {
+                            fresh.videoId.trim().takeIf { it.isNotEmpty() }
+                                ?.let { "https://www.youtube.com/watch?v=$it" }
+                                .orEmpty()
+                        }
+                        withContext(Dispatchers.IO) {
+                            audioCache.saveSourceMeta(
+                                cacheKey = cacheKey,
+                                watchUrl = watchUrl,
+                                source = fresh.source,
+                                videoId = fresh.videoId.ifBlank { track.externalVideoId },
+                            )
+                        }
                         val assembledType = withContext(Dispatchers.IO) {
                             AudioStreamCache.sniffAssembledMediaContentType(hlsFile, fresh.contentType)
                         }
@@ -1601,8 +1609,8 @@ class MusicPlayerController(
                     continue
                 }
                 val cacheKey = AudioStreamCache.cacheKeyFor(nextTrack)
-                if (audioCache.isCached(cacheKey)) continue
-                val existingUrl = nextTrack.entry.streamUrl.trim()
+                if (audioCache.isCached(cacheKey, requireVerifiedSource = true)) continue
+                val existingUrl = sanitizePersistedStreamUrl(nextTrack)
                 var resolvedUrl = existingUrl
                 var userAgent = nextTrack.streamUserAgent
                 var isHls = false
@@ -1773,7 +1781,10 @@ class MusicPlayerController(
 
                 val cachedLocalFile = if (attempt == 0) {
                     withContext(Dispatchers.IO) {
-                        audioCache.getCachedFile(AudioStreamCache.cacheKeyFor(activeTrack))
+                        audioCache.getCachedFile(
+                            AudioStreamCache.cacheKeyFor(activeTrack),
+                            requireVerifiedSource = true,
+                        )
                     }
                 } else {
                     null
@@ -1813,15 +1824,7 @@ class MusicPlayerController(
                         LocalStreamProxy.registerFile(cachedLocalFile, cachedType)
                     }
                 } else {
-                    val persistedUrl = if (attempt == 0) activeTrack.entry.streamUrl.trim() else ""
-                    val existingUrl = if (persistedUrl.isNotBlank() &&
-                        (AudioStreamCache.isDisabledThirdPartySource(activeTrack.externalSaveKind.orEmpty(), persistedUrl) ||
-                            AudioStreamCache.isDisabledThirdPartySource(activeTrack.externalSaveKind.orEmpty(), activeTrack.externalSaveUrl.orEmpty()))
-                    ) {
-                        ""
-                    } else {
-                        persistedUrl
-                    }
+                    val existingUrl = if (attempt == 0) sanitizePersistedStreamUrl(activeTrack) else ""
                     if (existingUrl.isNotBlank()) {
                         resolvedSource = AudioStreamSource.fromId(activeTrack.externalSaveKind.orEmpty())
                             ?: AudioStreamSource.YOUTUBE
@@ -2124,5 +2127,17 @@ class MusicPlayerController(
         private const val PREFETCH_LOOKAHEAD = 1
         private const val PREFETCH_DELAY_MS = 4_000L
         private const val MAX_SOURCE_FAILOVERS = 3
+
+        internal fun sanitizePersistedStreamUrl(track: TrackItem): String {
+            val rawUrl = track.entry.streamUrl.trim()
+            if (rawUrl.isEmpty()) return ""
+            val kind = track.externalSaveKind.orEmpty()
+            if (AudioStreamCache.isDisabledThirdPartySource(kind, rawUrl) ||
+                AudioStreamCache.isDisabledThirdPartySource(kind, track.externalSaveUrl.orEmpty())
+            ) {
+                return ""
+            }
+            return rawUrl
+        }
     }
 }

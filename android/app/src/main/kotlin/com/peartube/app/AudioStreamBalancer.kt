@@ -175,15 +175,22 @@ internal object TrackMatchVerifier {
 
     private val TITLE_SEPARATORS = listOf(" - ", " – ", " — ", " | ", ": ")
 
+    private val PART_LABEL_RE = Regex("""\b(part|pt)\b""", RegexOption.IGNORE_CASE)
+
+    private fun stripNoiseParens(raw: String): String =
+        NOISE_PARENS_RE.replace(raw) { m ->
+            if (PART_LABEL_RE.containsMatchIn(m.value)) m.value else " "
+        }
+
     internal fun cleanTitleForQuery(rawTitle: String): String {
-        val stripped = NOISE_PARENS_RE.replace(rawTitle, " ").trim()
+        val stripped = stripNoiseParens(rawTitle).trim()
         return stripped.replace(Regex("""\s+"""), " ")
     }
 
     private fun isNonAscii(tok: String): Boolean = tok.any { it.code > 0x7F }
 
     internal fun meaningfulTokens(raw: String): List<String> {
-        val cleaned = NOISE_PARENS_RE.replace(raw.lowercase(Locale.ROOT), " ")
+        val cleaned = stripNoiseParens(raw.lowercase(Locale.ROOT))
         val allTokens = TOKEN_SPLIT_RE.split(cleaned).map { it.trim() }.filter { it.isNotEmpty() }
         val filtered = allTokens
             .filter { tok ->
@@ -198,14 +205,17 @@ internal object TrackMatchVerifier {
         tok.isNotEmpty() && (tok.all { it.isDigit() } || tok in PART_TOKENS)
 
     private fun titleTokensAndParts(raw: String): Pair<List<String>, Set<String>> {
-        val cleaned = NOISE_PARENS_RE.replace(raw.lowercase(Locale.ROOT), " ")
+        val cleaned = stripNoiseParens(raw.lowercase(Locale.ROOT))
         val allTokens = TOKEN_SPLIT_RE.split(cleaned).map { it.trim() }.filter { it.isNotEmpty() }
         val out = ArrayList<String>()
         val seen = HashSet<String>()
         val parts = HashSet<String>()
-        for (tok in allTokens) {
-            if (tok in TITLE_NOISE_WORDS) continue
-            val isPart = isPartOrNumberToken(tok)
+        for (idx in allTokens.indices) {
+            val tok = allTokens[idx]
+            val prevIsPartLabel = idx > 0 && (allTokens[idx - 1] == "part" || allTokens[idx - 1] == "pt")
+            val isPart = isPartOrNumberToken(tok) ||
+                (prevIsPartLabel && tok.length == 1 && tok[0].isLetter())
+            if (!isPart && tok in TITLE_NOISE_WORDS) continue
             if (tok.length >= 2 || tok.all { it.isDigit() } || isNonAscii(tok) || isPart) {
                 if (isPart) parts.add(tok)
                 if (seen.add(tok)) out.add(tok)
@@ -304,11 +314,24 @@ internal object TrackMatchVerifier {
         val primaryArtist = ExternalDiscoveryApi.extractPrimaryArtist(tArtist).ifBlank { tArtist }
         val artistTokens = meaningfulTokens(primaryArtist)
         if (artistTokens.isNotEmpty()) {
-            val artistHaystack = cArtist.ifEmpty { combinedCandLow }
-            val candArtistTokens = meaningfulTokens(artistHaystack).toSet()
-            val hits = artistTokens.count { it in candArtistTokens }
-            val required = if (artistTokens.size <= 3) artistTokens.size else ((artistTokens.size * 3) + 3) / 4
-            if (hits < required) return false
+            val artistHaystack = stripNoiseParens(cArtist.ifEmpty { combinedCandLow }.lowercase(Locale.ROOT))
+            val isSingleLetterArtist = artistTokens.size == 1 && artistTokens[0].length == 1
+            if (isSingleLetterArtist) {
+                val targetTok = artistTokens[0]
+                val exactSegmentHit = artistHaystack.split(',', '&', '/', ';', '•', '·').any { seg ->
+                    val toks = TOKEN_SPLIT_RE.split(seg).map { it.trim() }.filter { it.isNotEmpty() }
+                    toks.size == 1 && toks[0] == targetTok
+                }
+                if (!exactSegmentHit) return false
+            } else {
+                val candArtistTokens = TOKEN_SPLIT_RE.split(artistHaystack)
+                    .map { it.trim() }
+                    .filter { it.isNotEmpty() }
+                    .toSet()
+                val hits = artistTokens.count { it in candArtistTokens }
+                val required = if (artistTokens.size <= 3) artistTokens.size else ((artistTokens.size * 3) + 3) / 4
+                if (hits < required) return false
+            }
         }
 
         // 2. Symmetric title verification against candidate title only.

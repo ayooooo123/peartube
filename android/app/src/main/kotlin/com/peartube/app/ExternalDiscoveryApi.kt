@@ -2539,6 +2539,8 @@ object ExternalDiscoveryApi {
         cleanId: String,
         initialVisitor: String,
         directFallbackTimeoutMs: Long = 3_500L,
+        deadlineMs: Long = System.currentTimeMillis() + RESOLVE_AUDIO_TIMEOUT_MS,
+        hlsReserveMs: Long = 1_000L,
         fetchPlayer: suspend (YouTubePlayerRequestSpec) -> String? = { req ->
             httpPostText(
                 url = req.url,
@@ -2560,9 +2562,12 @@ object ExternalDiscoveryApi {
                 visitorData = activeVisitor,
             )
             val body = if (hlsFallback != null && directFallbackTimeoutMs > 0L) {
-                // Once we already have a usable HLS manifest, bound remaining direct-stream
-                // probes so a slow client cannot consume the outer deadline and discard HLS.
-                withTimeoutOrNull(directFallbackTimeoutMs) { fetchPlayer(req) }
+                // Share one remaining budget across subsequent direct-stream probes and reserve
+                // time before the outer deadline so a valid HLS fallback is never cancelled.
+                val remainingMs = (deadlineMs - hlsReserveMs - System.currentTimeMillis())
+                    .coerceAtMost(directFallbackTimeoutMs)
+                if (remainingMs <= 0L) break
+                withTimeoutOrNull(remainingMs) { fetchPlayer(req) }
             } else {
                 fetchPlayer(req)
             } ?: continue
@@ -2674,6 +2679,7 @@ object ExternalDiscoveryApi {
                 return@withContext AudioStreamResolveOutcome(stream = cached)
             }
         }
+        val deadlineMs = now + totalTimeoutMs.coerceAtLeast(1L)
         withTimeoutOrNull(totalTimeoutMs.coerceAtLeast(1L)) {
             var outcome = AudioStreamResolveOutcome()
             val ytAllowed = AudioStreamSource.YOUTUBE !in excludeSources &&
@@ -2686,7 +2692,11 @@ object ExternalDiscoveryApi {
                 val visitorData = fetchYouTubeVisitorData(cleanId)
                 currentCoroutineContext().ensureActive()
 
-                val firstAttempt = tryYouTubeAudioPlayerLadder(cleanId, visitorData)
+                val firstAttempt = tryYouTubeAudioPlayerLadder(
+                    cleanId = cleanId,
+                    initialVisitor = visitorData,
+                    deadlineMs = deadlineMs,
+                )
                 outcome = firstAttempt.first
                 var nextVisitor = firstAttempt.second
                 if (outcome.networkBlocked) {
@@ -2698,7 +2708,11 @@ object ExternalDiscoveryApi {
                     // Retry once with a fresh visitor_id only when the failure is not an egress bot-check.
                     val freshVisitor = fetchYouTubeVisitorData(cleanId, forceFresh = true)
                     if (freshVisitor.isNotEmpty() && freshVisitor != visitorData) {
-                        val (retryOutcome, retryVisitor) = tryYouTubeAudioPlayerLadder(cleanId, freshVisitor)
+                        val (retryOutcome, retryVisitor) = tryYouTubeAudioPlayerLadder(
+                            cleanId = cleanId,
+                            initialVisitor = freshVisitor,
+                            deadlineMs = deadlineMs,
+                        )
                         if (retryOutcome.stream != null) {
                             outcome = retryOutcome
                             nextVisitor = retryVisitor
@@ -5180,7 +5194,9 @@ object ExternalDiscoveryApi {
                     }
                 }
             }
-            val fallbackDurMs = root.optJSONObject("videoDetails")
+            val videoDetails = root.optJSONObject("videoDetails")
+            val isLive = videoDetails?.optBoolean("isLive", false) == true
+            val fallbackDurMs = videoDetails
                 ?.optString("lengthSeconds")
                 ?.toLongOrNull()
                 ?.takeIf { it > 0L }
@@ -5188,8 +5204,9 @@ object ExternalDiscoveryApi {
                 ?: 0L
             if (allAudio.isEmpty()) {
                 val hlsUrl = streamingData.optString("hlsManifestUrl").trim()
-                if (hlsUrl.startsWith("https://", ignoreCase = true) ||
-                    hlsUrl.startsWith("http://", ignoreCase = true)
+                if (!isLive &&
+                    (hlsUrl.startsWith("https://", ignoreCase = true) ||
+                        hlsUrl.startsWith("http://", ignoreCase = true))
                 ) {
                     return AudioStreamResolveOutcome(
                         stream = ResolvedAudioStream(

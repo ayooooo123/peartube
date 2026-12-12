@@ -42,12 +42,18 @@ class AudioStreamCache(
         if (cacheKey.isNotBlank()) pinnedKeys.remove(cacheKey)
     }
 
-    fun getCachedFile(cacheKey: String): File? {
+    fun getCachedFile(cacheKey: String, requireVerifiedSource: Boolean = false): File? {
         if (cacheKey.isBlank()) return null
         val file = fileFor(cacheKey)
         if (!file.isFile || file.length() <= 0L) return null
         val meta = getSourceMeta(cacheKey)
-        if (meta != null && isDisabledThirdPartySource(meta.source, meta.watchUrl)) {
+        val invalidOrigin = if (meta == null) {
+            requireVerifiedSource
+        } else {
+            isDisabledThirdPartySource(meta.source, meta.watchUrl) ||
+                (requireVerifiedSource && !isVerifiedAllowedSource(meta.source, meta.watchUrl))
+        }
+        if (invalidOrigin) {
             runCatching { file.delete() }
             runCatching { sourceFileFor(cacheKey).delete() }
             return null
@@ -56,12 +62,18 @@ class AudioStreamCache(
         return file
     }
 
-    fun isCached(cacheKey: String): Boolean {
+    fun isCached(cacheKey: String, requireVerifiedSource: Boolean = false): Boolean {
         if (cacheKey.isBlank()) return false
         val file = fileFor(cacheKey)
         if (!file.isFile || file.length() <= 0L) return false
         val meta = getSourceMeta(cacheKey)
-        if (meta != null && isDisabledThirdPartySource(meta.source, meta.watchUrl)) {
+        val invalidOrigin = if (meta == null) {
+            requireVerifiedSource
+        } else {
+            isDisabledThirdPartySource(meta.source, meta.watchUrl) ||
+                (requireVerifiedSource && !isVerifiedAllowedSource(meta.source, meta.watchUrl))
+        }
+        if (invalidOrigin) {
             runCatching { file.delete() }
             runCatching { sourceFileFor(cacheKey).delete() }
             return false
@@ -449,6 +461,7 @@ class AudioStreamCache(
                 m3u8Text to playlistUrl
             }
         }
+        if (!isCompletedHlsVodPlaylist(mediaPlaylistText)) return null
         val segmentUrls = parseHlsVodAudioPlaylist(mediaPlaylistText, mediaBaseUrl)
         if (segmentUrls.isEmpty() || segmentUrls.size > MAX_HLS_SEGMENTS) return null
 
@@ -718,6 +731,23 @@ class AudioStreamCache(
                 host == domain || host.endsWith(".$domain")
             }
         }
+
+        internal fun isVerifiedAllowedSource(source: String, url: String = ""): Boolean {
+            if (isDisabledThirdPartySource(source, url)) return false
+            val cleanSource = source.trim().lowercase(Locale.ROOT)
+            if (cleanSource == "youtube" || cleanSource == "home_relay") return true
+            val cleanUrl = url.trim()
+            if (cleanUrl.isEmpty()) return false
+            val host = runCatching { URL(cleanUrl).host.lowercase(Locale.ROOT) }.getOrNull().orEmpty()
+            return host == "youtube.com" ||
+                host.endsWith(".youtube.com") ||
+                host == "youtu.be" ||
+                host == "googlevideo.com" ||
+                host.endsWith(".googlevideo.com")
+        }
+
+        internal fun isCompletedHlsVodPlaylist(playlistText: String): Boolean =
+            playlistText.lineSequence().any { it.trim().equals("#EXT-X-ENDLIST", ignoreCase = true) }
 
         internal fun resolveHlsMasterAudioPlaylistUrl(playlistText: String, baseUrl: String): String? {
             val lines = playlistText.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toList()

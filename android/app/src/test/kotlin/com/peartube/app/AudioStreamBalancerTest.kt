@@ -728,7 +728,9 @@ class AudioStreamBalancerTest {
         assertFalse(TrackMatchVerifier.isStrongMatch("Linkin Park", "Faint", "Linkin Park", "Faint (Official Vocals Only)", 162, 162))
         assertFalse(TrackMatchVerifier.isStrongMatch("Daft Punk", "One More Time", "Daft Punk", "One More Time (Official Piano Version)", 320, 320))
         assertFalse(TrackMatchVerifier.isStrongMatch("Daft Punk", "One More Time", "Daft Punk", "One More Time - Official Piano Version", 320, 320))
+        assertFalse(TrackMatchVerifier.isStrongMatch("The Piano Guys", "A Thousand Years", "The Piano Guys", "A Thousand Years - Official Piano Version", 286, 286))
         assertFalse(TrackMatchVerifier.isStrongMatch("Years & Years", "King", "Years", "King", 215, 215))
+        assertFalse(TrackMatchVerifier.isStrongMatch("Years & Years", "King", "", "Years - King - Years", 215, 215))
         assertTrue(TrackMatchVerifier.isStrongMatch("Years & Years", "King", "Years & Years - Topic", "King", 215, 215))
         // HLS master variant selection must skip low-bandwidth video-only variants and pick audio-bearing variants.
         val videoOnlyMaster = """
@@ -741,6 +743,15 @@ class AudioStreamBalancerTest {
         assertEquals(
             "https://cdn.example/hls/audio_aac.m3u8",
             AudioStreamCache.resolveHlsMasterAudioPlaylistUrl(videoOnlyMaster, "https://cdn.example/hls/master.m3u8"),
+        )
+        val dvSupplementalMaster = """
+            #EXTM3U
+            #EXT-X-STREAM-INF:BANDWIDTH=512000,SUPPLEMENTAL-CODECS="dvh1.05.06",CODECS="avc1.640028,mp4a.40.2"
+            dv_muxed.m3u8
+        """.trimIndent()
+        assertEquals(
+            "https://cdn.example/hls/dv_muxed.m3u8",
+            AudioStreamCache.resolveHlsMasterAudioPlaylistUrl(dvSupplementalMaster, "https://cdn.example/hls/master.m3u8"),
         )
         val silentOnlyMaster = """
             #EXTM3U

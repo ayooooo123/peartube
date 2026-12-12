@@ -416,22 +416,31 @@ internal object TrackMatchVerifier {
         return true
     }
 
-    private fun inferArtistFromTitle(candTitle: String, coreTargetSegs: List<String>): String {
-        if (coreTargetSegs.isEmpty()) return ""
+    private fun inferArtistFromTitle(
+        candTitle: String,
+        targetArtistId: String,
+        coreTargetSegs: List<String>,
+    ): String {
         val cleanedTitle = stripNoiseParens(candTitle)
+        fun sideMatches(side: String): Boolean {
+            val sideId = normalizeArtistIdentity(side)
+            if (targetArtistId.isNotEmpty() && (
+                    sideId == targetArtistId ||
+                        stripTrailingChannelSuffixes(sideId, targetArtistId) == targetArtistId
+                    )
+            ) {
+                return true
+            }
+            val segs = splitArtistSegments(side.lowercase(Locale.ROOT), false, true)
+            return matchesCoreCredits(segs, coreTargetSegs, exactLen = false)
+        }
         for (sep in TITLE_SEPARATORS) {
             val idx = cleanedTitle.indexOf(sep)
             if (idx <= 0) continue
             val left = cleanedTitle.substring(0, idx)
             val right = cleanedTitle.substring(idx + sep.length)
-            val leftSegs = splitArtistSegments(left.lowercase(Locale.ROOT), false, true)
-            if (matchesCoreCredits(leftSegs, coreTargetSegs, exactLen = false)) {
-                return left.trim()
-            }
-            val rightSegs = splitArtistSegments(right.lowercase(Locale.ROOT), false, true)
-            if (matchesCoreCredits(rightSegs, coreTargetSegs, exactLen = false)) {
-                return right.trim()
-            }
+            if (sideMatches(left)) return left.trim()
+            if (sideMatches(right)) return right.trim()
         }
         return ""
     }
@@ -527,27 +536,34 @@ internal object TrackMatchVerifier {
         val targetArtistLow = tArtist.lowercase(Locale.ROOT)
         val candArtistLow = cArtist.lowercase(Locale.ROOT)
 
-        // 1. Artist check: require either exact full-artist identity OR every core target credit
-        // segment (before feat./ft./featuring/with) to have an exact normalized match in the
-        // candidate credits. Matches "V & IU" against "V, IU" while rejecting corrupted compound
-        // names like "Earth, Wind & Fire (Unofficial Orchestra)".
+        // 1. Artist check: when artist metadata is absent, require single-segment inference from
+        // the title so credits cannot pool across separators ("Years - King - Years"). When artist
+        // metadata is present, require exact full-artist identity or distinct-segment core credit
+        // matching.
         val primaryArtist = extractPrimaryArtistForMatch(tArtist).ifBlank { tArtist }
-        val artistTokens = meaningfulTokens(primaryArtist)
         val targetArtistId = normalizeArtistIdentity(tArtist)
         val coreTarget = extractCoreArtist(tArtist)
         val coreTargetSegs = splitArtistSegments(normalizeArtistIdentity(coreTarget), false, true)
-        if (targetArtistId.isNotEmpty() || coreTargetSegs.isNotEmpty()) {
-            val candArtistEmpty = cArtist.isEmpty()
-            val rawHaystack = if (candArtistEmpty) stripNoiseParens(cTitle) else stripChannelTopicSuffix(cArtist)
-            val artistHaystack = rawHaystack.lowercase(Locale.ROOT)
-            val candArtistId = normalizeArtistIdentity(rawHaystack)
-            val exactFullArtist = targetArtistId.isNotEmpty() && (
-                candArtistId == targetArtistId ||
-                    stripTrailingChannelSuffixes(candArtistId, targetArtistId) == targetArtistId
-                )
-            val candSegs = splitArtistSegments(artistHaystack, candArtistEmpty, true)
-            val allCoreMatch = matchesCoreCredits(candSegs, coreTargetSegs, exactLen = false)
-            if (!exactFullArtist && !allCoreMatch) return false
+        val effectiveCandArtist = if (cArtist.isEmpty()) {
+            val inferred = inferArtistFromTitle(cTitle, targetArtistId, coreTargetSegs)
+            if ((targetArtistId.isNotEmpty() || coreTargetSegs.isNotEmpty()) && inferred.isEmpty()) {
+                return false
+            }
+            inferred
+        } else {
+            if (targetArtistId.isNotEmpty() || coreTargetSegs.isNotEmpty()) {
+                val rawHaystack = stripChannelTopicSuffix(cArtist)
+                val artistHaystack = rawHaystack.lowercase(Locale.ROOT)
+                val candArtistId = normalizeArtistIdentity(rawHaystack)
+                val exactFullArtist = targetArtistId.isNotEmpty() && (
+                    candArtistId == targetArtistId ||
+                        stripTrailingChannelSuffixes(candArtistId, targetArtistId) == targetArtistId
+                    )
+                val candSegs = splitArtistSegments(artistHaystack, false, true)
+                val allCoreMatch = matchesCoreCredits(candSegs, coreTargetSegs, exactLen = false)
+                if (!exactFullArtist && !allCoreMatch) return false
+            }
+            candArtistLow
         }
 
         // Strip artist prefix from both titles BEFORE checking variant markers so an artist name
@@ -558,11 +574,6 @@ internal object TrackMatchVerifier {
         val strippedTargetNorm = normalizePhraseSpace(strippedTargetTitle)
         val strippedCandNorm = normalizePhraseSpace(strippedCandTitle)
         val targetArtistNorm = normalizePhraseSpace(targetArtistLow)
-        val effectiveCandArtist = if (cArtist.isEmpty()) {
-            inferArtistFromTitle(cTitle, coreTargetSegs)
-        } else {
-            candArtistLow
-        }
         val candArtistNorm = normalizePhraseSpace(effectiveCandArtist)
         for (marker in UNWANTED_VARIANT_MARKERS) {
             val titleUnwanted = countWordPhrase(strippedCandNorm, marker) !=
@@ -576,19 +587,15 @@ internal object TrackMatchVerifier {
 
         // 2. Symmetric title verification against candidate title only.
         // Require any meaningful parenthetical qualifiers remaining after allowlisted edition
-        // cleanup (e.g. "(Official Piano Version)", "(Part II)") to match before token tolerance.
+        // cleanup (e.g. "(Official Piano Version)", "(Part II)") to match before token comparison.
         if (remainingParenQualifiers(strippedTargetTitle) != remainingParenQualifiers(strippedCandTitle)) {
             return false
         }
         val (targetTitleTokens, targetParts) = titleTokensAndParts(strippedTargetTitle)
         if (targetTitleTokens.isEmpty()) return false
         val (candTitleTokensList, rawCandParts) = titleTokensAndParts(strippedCandTitle)
-        val artistTokenSet = artistTokens.toSet()
         val targetTitleSet = targetTitleTokens.toSet()
-        val candPartsSet = rawCandParts.toSet()
-        val candTitleTokens = candTitleTokensList
-            .filter { it in targetTitleSet || it in candPartsSet || it !in artistTokenSet }
-            .toSet()
+        val candTitleTokens = candTitleTokensList.toSet()
         if (candTitleTokens.isEmpty()) return false
 
         if (targetParts != rawCandParts) return false

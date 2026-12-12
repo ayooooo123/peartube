@@ -90,14 +90,14 @@ export function createStreamSessions({ onRelease = null } = {}) {
     return ''
   }
 
-  function inferAudioCodec(hint, hls) {
+  function inferAudioCodec(hint, rawName, hls) {
     if (/\b(dts|truehd)\b/.test(hint)) return 'dts'
     if (/\b(eac3|e-ac-3|ddp|dd\+)\b/.test(hint)) return 'eac3'
     if (/\b(ac3|ac-3|dd5\.1)\b/.test(hint)) return 'ac3'
     if (/\bopus\b/.test(hint)) return 'opus'
     if (/\bflac\b/.test(hint)) return 'flac'
     if (/\bmp3\b/.test(hint)) return 'mp3'
-    if (/\b(aac|mp4a)\b/.test(hint) || hls) return 'aac'
+    if (/\b(aac|mp4a)\b/.test(hint) || /\.m4a\b/.test(rawName) || hls) return 'aac'
     return ''
   }
 
@@ -109,11 +109,11 @@ export function createStreamSessions({ onRelease = null } = {}) {
     return Number(candHeight) || 0
   }
 
-  function inferContentType(container, hls) {
+  function inferContentType(container, hls, isAudioOnly) {
     if (hls) return 'application/vnd.apple.mpegurl'
     if (container === 'ts') return 'video/mp2t'
-    if (container === 'mp4') return 'video/mp4'
-    if (container === 'webm') return 'video/webm'
+    if (container === 'mp4') return isAudioOnly ? 'audio/mp4' : 'video/mp4'
+    if (container === 'webm') return isAudioOnly ? 'audio/webm' : 'video/webm'
     if (container === 'mkv') return 'video/x-matroska'
     return ''
   }
@@ -143,9 +143,11 @@ export function createStreamSessions({ onRelease = null } = {}) {
     const hls = rawHls && !hasHeaders
     const container = inferContainerFromName(rawName, rawHls)
     const video = inferVideoCodec(hint, rawHls)
-    const audio = inferAudioCodec(hint, rawHls)
+    const audio = inferAudioCodec(hint, rawName, rawHls)
     const height = inferHeight(hint, cand.height)
-    const contentType = inferContentType(container, hls)
+    const isAudioOnly =
+      !hls && !video && (/\.m4a\b/.test(rawName) || (Boolean(audio) && height === 0))
+    const contentType = inferContentType(container, hls, isAudioOnly)
     let directUrl = ''
     if (hls) {
       directUrl = String(r.playlistUrl || r.url || '')

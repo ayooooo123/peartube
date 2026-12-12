@@ -836,6 +836,28 @@ test('external stream sessions describe /v1/external/stream/ tokens for Chromeca
     assert.equal(pickedHls.protocol, 'hls')
     assert.equal(pickedHls.contentType, 'application/x-mpegURL')
 
+    // M4A audio sessions must preserve audio/mp4 MIME type and resolve cleanly for audioOnly casts.
+    const m4aTok = sessions.registerToken(
+      { kind: 'http', url: 'https://cdn.example/song.m4a', filename: 'song.m4a' },
+      { candidate: { title: 'Song' } }
+    )
+    receivedPayload = null
+    const m4aRes = await fetch(`http://127.0.0.1:${port}/v1/chromecast/play`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        host: '192.168.1.50',
+        url: `/v1/external/stream/${m4aTok}`,
+        audioOnly: true
+      })
+    })
+    assert.equal(m4aRes.status, 200)
+    assert.equal(receivedPayload.contentType, 'audio/mp4')
+    const pickedAudio = resolveForDevice(receivedPayload, PROFILES.chromecast2ndGen, {
+      audioOnly: true
+    })
+    assert.equal(pickedAudio.contentType, 'audio/mp4')
+
     // Android IPC chromecast.play command must also validate and enrich external tokens.
     const { createPeerCommands } = await import('../src/peer-commands.js')
     let ipcPayload = null

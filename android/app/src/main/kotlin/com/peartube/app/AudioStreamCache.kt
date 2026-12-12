@@ -727,7 +727,7 @@ class AudioStreamCache(
         private const val SRC_EXT = ".src"
         private val HLS_MAP_URI_RE = Regex("""URI="([^"]+)"""")
         private val HLS_BANDWIDTH_RE = Regex("""BANDWIDTH=(\d+)""", RegexOption.IGNORE_CASE)
-        private val HLS_CODECS_RE = Regex("""CODECS="([^"]+)"""", RegexOption.IGNORE_CASE)
+        private val HLS_CODECS_RE = Regex("""(?:^|[:,])\s*CODECS="([^"]+)"""", RegexOption.IGNORE_CASE)
 
         private fun classifyHlsVariantCodecs(line: String): Int {
             // Return tier: 0 = explicit audio-only, 1 = muxed audio+video, 2 = unspecified codecs,

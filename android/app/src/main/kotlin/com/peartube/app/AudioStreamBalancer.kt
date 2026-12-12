@@ -214,21 +214,32 @@ internal object TrackMatchVerifier {
         tok.isNotEmpty() && (tok.all { it.isDigit() } || tok in PART_TOKENS)
 
     private fun titleTokensAndParts(raw: String): Pair<List<String>, List<String>> {
-        val cleaned = stripNoiseParens(raw.lowercase(Locale.ROOT))
+        val normalizedKeys = stripNoiseParens(raw)
+            .replace("#", " sharp ")
+            .replace("♯", " sharp ")
+            .replace("♭", " flat ")
+        val cleaned = normalizedKeys.lowercase(Locale.ROOT)
         val allTokens = TOKEN_SPLIT_RE.split(cleaned).map { it.trim() }.filter { it.isNotEmpty() }
         val out = ArrayList<String>()
         val seen = HashSet<String>()
         val parts = ArrayList<String>()
+        val keyNotes = setOf("a", "b", "c", "d", "e", "f", "g")
+        val keyModes = setOf("major", "minor")
+        val keyAccidentals = setOf("sharp", "flat")
         for (idx in allTokens.indices) {
             val tok = allTokens[idx]
             val prev = if (idx > 0) allTokens[idx - 1] else null
+            val prev2 = if (idx > 1) allTokens[idx - 2] else null
             val next = if (idx + 1 < allTokens.size) allTokens[idx + 1] else null
             val prevIsPartLabel = prev == "part" || prev == "pt"
-            val isMusicalKey = tok in setOf("a", "b", "c", "d", "e", "f", "g") &&
-                (prev == "in" || next in setOf("major", "minor", "flat", "sharp"))
+            val isKeyNote = tok in keyNotes && (prev == "in" || next in keyModes || next in keyAccidentals)
+            val isKeyAccidental = tok in keyAccidentals && prev in keyNotes
+            val isKeyMode = tok in keyModes && (prev in keyNotes || (prev in keyAccidentals && prev2 in keyNotes))
             val isPart = isPartOrNumberToken(tok) ||
                 (prevIsPartLabel && tok.length == 1 && tok[0].isLetter()) ||
-                isMusicalKey
+                isKeyNote ||
+                isKeyAccidental ||
+                isKeyMode
             if (!isPart && tok in TITLE_NOISE_WORDS) continue
             if (isPart) parts.add(tok)
             if (seen.add(tok)) out.add(tok)
@@ -239,6 +250,26 @@ internal object TrackMatchVerifier {
             }
         }
         return out to parts
+    }
+
+    private fun splitArtistSegments(raw: String): List<String> {
+        var segs = listOf(raw)
+        val delims = listOf(
+            ", ", ";", "•", "·",
+            " feat. ", " feat ", " ft. ", " ft ", " featuring ",
+            " with ", " and ", " & ", " x ", " / ",
+        )
+        for (delim in delims) {
+            val next = ArrayList<String>()
+            for (seg in segs) {
+                for (part in seg.split(delim)) {
+                    val p = part.trim()
+                    if (p.isNotEmpty()) next.add(p)
+                }
+            }
+            segs = next
+        }
+        return segs
     }
 
     private fun stripArtistFromCandTitle(
@@ -327,32 +358,23 @@ internal object TrackMatchVerifier {
         }
 
         val targetArtistLow = tArtist.lowercase(Locale.ROOT)
-        val targetTitleLow = tTitle.lowercase(Locale.ROOT)
         val candArtistLow = cArtist.lowercase(Locale.ROOT)
-        val candTitleLow = cTitle.lowercase(Locale.ROOT)
         val combinedCandLow = "$cArtist $cTitle".lowercase(Locale.ROOT)
 
-        // Compare variant markers separately for titles and artists so an artist name containing a
-        // marker word (e.g. "Little Mix") never masks a "(Mix)" variant in the candidate title.
-        for (marker in UNWANTED_VARIANT_MARKERS) {
-            val titleUnwanted = containsWordPhrase(candTitleLow, marker) &&
-                !containsWordPhrase(targetTitleLow, marker)
-            val artistUnwanted = containsWordPhrase(candArtistLow, marker) &&
-                !containsWordPhrase(targetArtistLow, marker)
-            if (titleUnwanted || artistUnwanted) {
-                return false
-            }
-        }
-
-        // 1. Artist check: verify primary artist tokens within a single artist segment so separate
-        // performers ("DJ M, V") cannot combine to impersonate "DJ V".
+        // 1. Artist check: verify exact full artist identity first (preserving "AC/DC", "Simon &
+        // Garfunkel"), then require all primary artist tokens within a single collaboration segment.
         val primaryArtist = ExternalDiscoveryApi.extractPrimaryArtist(tArtist).ifBlank { tArtist }
         val artistTokens = meaningfulTokens(primaryArtist)
+        val fullTargetArtistTokens = meaningfulTokens(tArtist)
         if (artistTokens.isNotEmpty()) {
             val artistHaystack = stripNoiseParens(cArtist.ifEmpty { combinedCandLow }.lowercase(Locale.ROOT))
+            val wholeToks = TOKEN_SPLIT_RE.split(artistHaystack).map { it.trim() }.filter { it.isNotEmpty() }
+            val exactFullArtist = fullTargetArtistTokens.isNotEmpty() &&
+                wholeToks.size == fullTargetArtistTokens.size &&
+                fullTargetArtistTokens.all { it in wholeToks }
             val isSingleLetterArtist = artistTokens.size == 1 && artistTokens[0].length == 1
             val required = if (artistTokens.size <= 3) artistTokens.size else ((artistTokens.size * 3) + 3) / 4
-            val segmentMatches = artistHaystack.split(',', '&', '/', ';', '•', '·').any { seg ->
+            val segmentMatches = exactFullArtist || splitArtistSegments(artistHaystack).any { seg ->
                 val toks = TOKEN_SPLIT_RE.split(seg).map { it.trim() }.filter { it.isNotEmpty() }
                 if (isSingleLetterArtist) {
                     toks.size == 1 && toks[0] == artistTokens[0]
@@ -364,11 +386,25 @@ internal object TrackMatchVerifier {
             if (!segmentMatches) return false
         }
 
-        // 2. Symmetric title verification against candidate title only.
+        // Strip artist prefix from both titles BEFORE checking variant markers so an artist name
+        // containing a marker word (e.g. "Little Mix - Black Magic") never masks "(Mix)".
         val strippedTargetTitle = stripArtistFromCandTitle(tTitle, primaryArtist, artistTokens)
+        val strippedCandTitle = stripArtistFromCandTitle(cTitle, primaryArtist, artistTokens)
+        val strippedTargetLow = strippedTargetTitle.lowercase(Locale.ROOT)
+        val strippedCandLow = strippedCandTitle.lowercase(Locale.ROOT)
+        for (marker in UNWANTED_VARIANT_MARKERS) {
+            val titleUnwanted = containsWordPhrase(strippedCandLow, marker) &&
+                !containsWordPhrase(strippedTargetLow, marker)
+            val artistUnwanted = containsWordPhrase(candArtistLow, marker) &&
+                !containsWordPhrase(targetArtistLow, marker)
+            if (titleUnwanted || artistUnwanted) {
+                return false
+            }
+        }
+
+        // 2. Symmetric title verification against candidate title only.
         val (targetTitleTokens, targetParts) = titleTokensAndParts(strippedTargetTitle)
         if (targetTitleTokens.isEmpty()) return false
-        val strippedCandTitle = stripArtistFromCandTitle(cTitle, primaryArtist, artistTokens)
         val (candTitleTokensList, rawCandParts) = titleTokensAndParts(strippedCandTitle)
         val artistTokenSet = artistTokens.toSet()
         val targetTitleSet = targetTitleTokens.toSet()

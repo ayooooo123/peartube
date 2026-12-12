@@ -5159,11 +5159,33 @@ class AppModel(private val app: Application) {
                 fun toAbs(raw: String): String =
                     if (raw.startsWith("/")) "$apiBase$raw" else raw
 
+                fun toCastUrl(raw: String): String {
+                    val s = raw.trim()
+                    if (s.isEmpty()) return ""
+                    if (s.startsWith("/")) return s
+                    // Normalize absolute loopback relay URLs back to relative paths so
+                    // cast-chromecast resolves them against the active LAN bridge port.
+                    val parsed = runCatching { java.net.URL(s) }.getOrNull()
+                    if (parsed != null) {
+                        val host = parsed.host.lowercase(Locale.ROOT)
+                        val path = parsed.path.orEmpty()
+                        val isLocalApi = path.startsWith("/v1/discover/stream/") ||
+                            path.startsWith("/v1/blob") ||
+                            path.startsWith("/media/")
+                        if ((host == "127.0.0.1" || host == "localhost") && isLocalApi) {
+                            val q = parsed.query?.takeIf { it.isNotEmpty() }?.let { "?$it" }.orEmpty()
+                            return "$path$q"
+                        }
+                    }
+                    return toAbs(s)
+                }
+
                 fun buildPlayPayload(
                     mediaUrl: String,
                     title: String,
                     startMs: Long,
                     qualities: List<VideoQualityOption> = emptyList(),
+                    libraryKey: String = "",
                 ): JSONObject {
                     val payload = JSONObject()
                         .put("deviceId", device.id)
@@ -5177,13 +5199,12 @@ class AppModel(private val app: Application) {
                         .put("autoTranscode", false)
                         .put("audioOnly", target.isAudio)
                     if (mediaUrl.isNotBlank()) {
-                        // Keep local API paths relative so the cast controller resolves them
-                        // against the active LAN bridge port rather than a closed loopback port.
-                        val castUrl = if (mediaUrl.startsWith("/")) mediaUrl else toAbs(mediaUrl)
-                        payload.put("url", castUrl)
+                        payload.put("url", toCastUrl(mediaUrl))
+                    } else if (libraryKey.isNotBlank()) {
+                        payload.put("key", libraryKey)
                     }
                     if (qualities.isNotEmpty()) {
-                        val fmts = ChromecastStreamSelector.buildChromecastFormatsJson(qualities, ::toAbs)
+                        val fmts = ChromecastStreamSelector.buildChromecastFormatsJson(qualities, ::toCastUrl)
                         if (fmts.length() > 0) {
                             payload.put("formats", fmts)
                         }
@@ -5370,16 +5391,19 @@ class AppModel(private val app: Application) {
                         } else {
                             null
                         }
-                        val upstreamDirect = (resolvedOutcome
-                            ?: ExternalDiscoveryApi.resolveBestAudioStreamOutcome(
-                                videoId = ytVid.orEmpty(),
-                                artist = mTrack.artist,
-                                title = mTrack.title,
-                            ).stream)
-                            ?.takeIf { !it.isHls && it.streamUrl.isNotBlank() && !ExternalImageCache.isLoopbackUrl(it.streamUrl) }
-                            ?.streamUrl
-                            ?.trim()
-                        relayedUrl ?: upstreamDirect.orEmpty()
+                        relayedUrl ?: run {
+                            val upstream = resolvedOutcome
+                                ?: ExternalDiscoveryApi.resolveBestAudioStreamOutcome(
+                                    videoId = ytVid.orEmpty(),
+                                    artist = mTrack.artist,
+                                    title = mTrack.title,
+                                ).stream
+                            upstream
+                                ?.takeIf { !it.isHls && it.streamUrl.isNotBlank() && !ExternalImageCache.isLoopbackUrl(it.streamUrl) }
+                                ?.streamUrl
+                                ?.trim()
+                                .orEmpty()
+                        }
                     }
                 } else {
                     target.streamUrl.trim()
@@ -5387,9 +5411,6 @@ class AppModel(private val app: Application) {
                 if (mediaUrl.isBlank() && target.musicTrack != null && target.musicTrack.isExternalStream) {
                     chromecastError.value = "Could not resolve audio stream for ${device.name}."
                     return@launch
-                }
-                if (mediaUrl.isBlank() && target.entryKey.isNotBlank()) {
-                    mediaUrl = "/v1/blob?key=${Uri.encode(target.entryKey)}"
                 }
 
                 val watch = externalVideoWatch.value
@@ -5411,7 +5432,7 @@ class AppModel(private val app: Application) {
                 if (bestWatchQuality != null) {
                     val preferredUrl = bestWatchQuality.directUrl.ifBlank { bestWatchQuality.streamUrl }
                     if (preferredUrl.isNotBlank()) {
-                        mediaUrl = toAbs(preferredUrl)
+                        mediaUrl = toCastUrl(preferredUrl)
                     }
                 }
 
@@ -5420,6 +5441,7 @@ class AppModel(private val app: Application) {
                     title = target.title,
                     startMs = target.startPositionMs,
                     qualities = watchQualities,
+                    libraryKey = if (mediaUrl.isBlank()) target.entryKey else "",
                 )
 
                 val castRes = loopbackApi.chromecastPlay(payload)

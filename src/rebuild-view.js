@@ -12,6 +12,7 @@ import Corestore from 'corestore'
 import CoreStorage from 'hypercore-storage'
 import { makeApply } from './apply.js'
 import { deriveIdentity, deriveIdentityFromSeed } from './mnemonic.js'
+import { LOCAL_DB_CF } from './node/local-db.js'
 import { HEX64, decodeOp, isSystemViewKey } from './protocol.js'
 
 export async function rebuildView({
@@ -30,7 +31,9 @@ export async function rebuildView({
     throw new Error('Channel key unknown: pass it as the second argument')
   const owner = Boolean(vault && vault.channelKey === channelHex)
   const backupFile = join(storage, 'rebuild-view.backup.json')
-  const store = new Corestore(new CoreStorage(join(storage, 'corestore')))
+  const store = new Corestore(
+    new CoreStorage(join(storage, 'corestore'), { columnFamilies: [LOCAL_DB_CF] })
+  )
   await store.ready()
   const channelNs = `channel:${channelHex}`
   const ns = store.namespace(channelNs)

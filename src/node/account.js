@@ -25,14 +25,11 @@ import {
 import { createAccountAuth } from './account-auth.js'
 import { WORKLET_ACCOUNT_STORAGE_OPTS, createAccountFlush } from './account-flush.js'
 import { applied } from './channel.js'
+import { dryRunAccountOp } from './dry-run.js'
 
 export async function createAccountSync(ctx) {
-  const {
-    storage,
-    join: joinOpt = false,
-    worklet: isWorklet = false,
-    blindMirrorAccount = false
-  } = ctx.opts
+  const { storage, join: joinOpt = false, worklet: isWorklet = false, blindMirrorAccount = false } =
+    ctx.opts
   const accDir = join(storage, 'account-store')
 
   let accountStore = null
@@ -261,6 +258,8 @@ export async function createAccountSync(ctx) {
       !bee.writable && op.type !== 'claim'
         ? { ...op, claim: idVault.signClaim(currentAccountKey, writerHex) }
         : op
+    const dry = await dryRunAccountOp(bee, payload, writerHex)
+    if (!dry.ok || !dry.changed) return { skipped: true, ok: dry.ok, changed: false, reason: dry.reason || 'noop' }
     const before = bee.local.length
     await bee.append(b4a.from(JSON.stringify(payload)), { optimistic: !bee.writable })
     await bee.updated()
@@ -322,13 +321,7 @@ export async function createAccountSync(ctx) {
     const slotKey = deriveAccountSlotKey(idVault.accountEncryptionKey, key)
     const rev = (await readCurrentRev(slotKey)) + 1
     const ts = Date.now()
-    const op = encryptAccountValue(idVault.accountEncryptionKey, currentAccountKey, {
-      logicalKey: key,
-      deleted: false,
-      value: cleanValue,
-      rev,
-      ts
-    })
+    const op = encryptAccountValue(idVault.accountEncryptionKey, currentAccountKey, { logicalKey: key, deleted: false, value: cleanValue, rev, ts })
     await appendOp(op)
     return { key, value: cleanValue, slotKey, rev, ts }
   }
@@ -348,12 +341,7 @@ export async function createAccountSync(ctx) {
     const slotKey = deriveAccountSlotKey(idVault.accountEncryptionKey, key)
     const rev = (await readCurrentRev(slotKey)) + 1
     const ts = Date.now()
-    const op = encryptAccountValue(idVault.accountEncryptionKey, currentAccountKey, {
-      logicalKey: key,
-      deleted: true,
-      rev,
-      ts
-    })
+    const op = encryptAccountValue(idVault.accountEncryptionKey, currentAccountKey, { logicalKey: key, deleted: true, rev, ts })
     await appendOp(op)
     return { key, slotKey, rev, ts, deleted: true }
   }

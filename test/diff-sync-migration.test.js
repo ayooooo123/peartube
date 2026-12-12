@@ -2,17 +2,33 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { randomBytes } from 'node:crypto'
 import { Readable } from 'node:stream'
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createRequire } from 'node:module'
+import b4a from 'b4a'
+import CoreStorage from 'hypercore-storage'
 import createTestnet from 'hyperdht/testnet.js'
 import { createNode } from '../src/index.js'
+import { LOCAL_DB_CF } from '../src/node/local-db.js'
 
 const require = createRequire(import.meta.url)
 const Hyperbee2 = require('hyperbee2')
 
 const tmp = () => mkdtempSync(join(tmpdir(), 'peartube-diff-sync-test-'))
+
+async function readSavedChannel(dir, channelKey) {
+  const cs = new CoreStorage(join(dir, 'corestore'), { columnFamilies: [LOCAL_DB_CF] })
+  await cs.ready()
+  try {
+    const cf = cs.rocks.columnFamily(LOCAL_DB_CF)
+    const raw = await cf.get(b4a.from(`catalog/ch/${channelKey}`))
+    await cf.close()
+    return raw ? JSON.parse(b4a.toString(raw)) : null
+  } finally {
+    await cs.close()
+  }
+}
 
 async function until (fn, ms = 30_000, label = 'condition') {
   const end = Date.now() + ms
@@ -94,17 +110,16 @@ test('zombie deletion fix: removed title does not resurrect on hibernation or co
   assert.equal((await b.search('imdb:tt0234215')).length, 0, 'ID lookup must NOT resurrect deleted Movie 2')
   assert.equal(await b.findEntry(`channel:${chA}/${movie2.key}`), null, 'findEntry must NOT resurrect deleted Movie 2')
 
-  // Close B (flushes catalog-cache.json) and verify disk cache + cold restart without A online.
+  // Close B (flushes local-db catalog snapshot) and verify CF cache + cold restart without A online.
   await b.close()
   b = null
 
-  const saved = JSON.parse(readFileSync(join(bDir, 'catalog-cache.json'), 'utf8'))
-  const savedA = saved.channels[chA]
-  assert.ok(savedA, 'catalog-cache.json persisted Channel A')
+  const savedA = await readSavedChannel(bDir, chA)
+  assert.ok(savedA, 'local-db persisted Channel A')
   assert.equal(typeof savedA.viewKey, 'string')
-  assert.equal(savedA.viewKey.length, 64, 'catalog-cache.json persisted 64-hex viewKey')
-  assert.ok(Number.isInteger(savedA.viewVersion) && savedA.viewVersion > 0, 'catalog-cache.json persisted positive viewVersion')
-  assert.deepEqual(savedA.entries.map(([, e]) => e.id).sort(), ['imdb:tt0133093', 'imdb:tt0242653'], 'catalog-cache.json must persist only surviving movies')
+  assert.equal(savedA.viewKey.length, 64, 'local-db persisted 64-hex viewKey')
+  assert.ok(Number.isInteger(savedA.viewVersion) && savedA.viewVersion > 0, 'local-db persisted positive viewVersion')
+  assert.deepEqual(savedA.entries.map(([, e]) => e.id).sort(), ['imdb:tt0133093', 'imdb:tt0242653'], 'local-db must persist only surviving movies')
 
   // Restart B offline with Channel A placed 3rd so it stays hibernated and serves purely from catalog-cache.json.
   bRestarted = await createNode({
@@ -265,10 +280,9 @@ test('smooth v0.5.0 catalog-cache.json migration: readable at boot before sync a
   await bOnline.close()
   bOnline = null
 
-  // Verify catalog-cache.json was upgraded in place with viewKey & viewVersion and without the stale entry.
-  const upgraded = JSON.parse(readFileSync(join(bDir, 'catalog-cache.json'), 'utf8'))
-  const upgradedA = upgraded.channels[chA]
-  assert.equal(upgraded.version, 1)
+  // Verify local-db snapshot was upgraded with viewKey & viewVersion and without the stale entry.
+  const upgradedA = await readSavedChannel(bDir, chA)
+  assert.ok(upgradedA, 'Upgraded cache persisted Channel A in local-db')
   assert.equal(typeof upgradedA.viewKey, 'string')
   assert.equal(upgradedA.viewKey.length, 64, 'Upgraded cache persisted viewKey')
   assert.ok(Number.isInteger(upgradedA.viewVersion) && upgradedA.viewVersion > 0, 'Upgraded cache persisted viewVersion')

@@ -1343,8 +1343,17 @@ class MusicPlayerController(
             }
             if (fresh != null) {
                 if (fresh.isHls) {
+                    val hlsCacheKey = AudioStreamCache.cacheKeyFor(
+                        track.copy(externalVideoId = fresh.videoId.ifBlank { track.externalVideoId }),
+                    )
                     val hlsFile = withContext(Dispatchers.IO) {
-                        audioCache.prefetchHlsAudio(cacheKey, fresh.streamUrl, fresh.userAgent)
+                        audioCache.evictIfUnverified(hlsCacheKey)
+                        audioCache.prefetchHlsAudio(
+                            cacheKey = hlsCacheKey,
+                            playlistUrl = fresh.streamUrl,
+                            userAgent = fresh.userAgent,
+                            requireVerifiedSource = true,
+                        )
                     }
                     if (hlsFile != null) {
                         val watchUrl = fresh.watchUrl.ifBlank {
@@ -1354,7 +1363,7 @@ class MusicPlayerController(
                         }
                         withContext(Dispatchers.IO) {
                             audioCache.saveSourceMeta(
-                                cacheKey = cacheKey,
+                                cacheKey = hlsCacheKey,
                                 watchUrl = watchUrl,
                                 source = fresh.source,
                                 videoId = fresh.videoId.ifBlank { track.externalVideoId },
@@ -1610,6 +1619,7 @@ class MusicPlayerController(
                 }
                 val cacheKey = AudioStreamCache.cacheKeyFor(nextTrack)
                 if (audioCache.isCached(cacheKey, requireVerifiedSource = true)) continue
+                var effectiveCacheKey = cacheKey
                 val existingUrl = sanitizePersistedStreamUrl(nextTrack)
                 var resolvedUrl = existingUrl
                 var userAgent = nextTrack.streamUserAgent
@@ -1645,6 +1655,7 @@ class MusicPlayerController(
                         },
                         externalStreamSource = resolvedSourceLabel,
                     )
+                    effectiveCacheKey = AudioStreamCache.cacheKeyFor(updatedTrack)
                     withContext(Dispatchers.Main.immediate) {
                         val latest = _state.value
                         val updatedQueue = latest.queue.map { if (it.key == nextTrack.key) updatedTrack else it }
@@ -1652,8 +1663,9 @@ class MusicPlayerController(
                             _state.value = latest.copy(queue = updatedQueue)
                         }
                     }
+                    audioCache.evictIfUnverified(effectiveCacheKey)
                     audioCache.saveSourceMeta(
-                        cacheKey = cacheKey,
+                        cacheKey = effectiveCacheKey,
                         watchUrl = resolvedWatchUrl,
                         source = fresh.source,
                         videoId = updatedTrack.externalVideoId,
@@ -1661,8 +1673,9 @@ class MusicPlayerController(
                 } else {
                     val existingLink = nextTrack.copyableSourceLink().orEmpty()
                     if (existingLink.isNotEmpty()) {
+                        audioCache.evictIfUnverified(effectiveCacheKey)
                         audioCache.saveSourceMeta(
-                            cacheKey = cacheKey,
+                            cacheKey = effectiveCacheKey,
                             watchUrl = existingLink,
                             source = nextTrack.externalSaveKind.orEmpty(),
                             videoId = nextTrack.externalVideoId,
@@ -1671,10 +1684,25 @@ class MusicPlayerController(
                 }
                 if (resolvedUrl.isNotBlank()) {
                     when {
-                        isHls -> audioCache.prefetchHlsAudio(cacheKey, resolvedUrl, userAgent)
+                        isHls -> audioCache.prefetchHlsAudio(
+                            effectiveCacheKey,
+                            resolvedUrl,
+                            userAgent,
+                            requireVerifiedSource = true,
+                        )
                         contentType.equals("audio/mpeg", ignoreCase = true) ->
-                            audioCache.prefetchParallel(cacheKey, resolvedUrl, userAgent)
-                        else -> audioCache.prefetch(cacheKey, resolvedUrl, userAgent)
+                            audioCache.prefetchParallel(
+                                effectiveCacheKey,
+                                resolvedUrl,
+                                userAgent,
+                                requireVerifiedSource = true,
+                            )
+                        else -> audioCache.prefetch(
+                            effectiveCacheKey,
+                            resolvedUrl,
+                            userAgent,
+                            requireVerifiedSource = true,
+                        )
                     }
                 }
             }
@@ -1876,7 +1904,11 @@ class MusicPlayerController(
                         )
                         val metaCacheKey = AudioStreamCache.cacheKeyFor(activeTrack)
                         val metaVideoId = activeTrack.externalVideoId
-                        scope.launch(Dispatchers.IO) {
+                        withContext(Dispatchers.IO) {
+                            // If resolution transitioned the key (e.g. sig_ -> yt_<vid>), evict any
+                            // unverified legacy .audio file under the target key BEFORE writing .src
+                            // metadata so old third-party bytes cannot acquire YouTube provenance.
+                            audioCache.evictIfUnverified(metaCacheKey)
                             audioCache.saveSourceMeta(
                                 cacheKey = metaCacheKey,
                                 watchUrl = resolvedWatchUrl,
@@ -1901,9 +1933,10 @@ class MusicPlayerController(
                         if (fresh.isHls) {
                             val hlsFile = withContext(Dispatchers.IO) {
                                 audioCache.prefetchHlsAudio(
-                                    cacheKey = AudioStreamCache.cacheKeyFor(activeTrack),
+                                    cacheKey = metaCacheKey,
                                     playlistUrl = fresh.streamUrl,
                                     userAgent = fresh.userAgent,
+                                    requireVerifiedSource = true,
                                 )
                             }
                             if (hlsFile == null) {

@@ -553,11 +553,23 @@ class AudioStreamBalancerTest {
                 cache.getCachedFile("yt_goodVid1234", requireVerifiedSource = true)?.absolutePath,
             )
 
-            // Unmarked legacy .audio files without .src metadata must be evicted when verified origin is required.
+            // Unmarked legacy .audio files without .src metadata must be evicted when verified origin is required,
+            // including before saving fresh .src metadata on a changed-key transition (sig_ -> yt_<vid>).
             val unmarkedAudio = File(tempDir, "yt_legacyNoSrc1.audio").apply { writeBytes(ByteArray(256) { 5 }) }
             assertFalse(cache.isCached("yt_legacyNoSrc1", requireVerifiedSource = true))
             assertEquals(null, cache.getCachedFile("yt_legacyNoSrc1", requireVerifiedSource = true))
             assertFalse(unmarkedAudio.exists())
+
+            val legacyChangedKeyAudio = File(tempDir, "yt_changedKey99.audio").apply { writeBytes(ByteArray(256) { 6 }) }
+            cache.evictIfUnverified("yt_changedKey99")
+            assertFalse(legacyChangedKeyAudio.exists())
+            cache.saveSourceMeta(
+                cacheKey = "yt_changedKey99",
+                watchUrl = "https://www.youtube.com/watch?v=changedKey99",
+                source = "youtube",
+                videoId = "changedKey99",
+            )
+            assertEquals(null, cache.getCachedFile("yt_changedKey99", requireVerifiedSource = true))
 
             // Restored queue items pointing at disabled third-party URLs must be rejected across playback/cast/prefetch.
             val bandcampTrack = TrackItem(
@@ -624,6 +636,10 @@ class AudioStreamBalancerTest {
         assertFalse(TrackMatchVerifier.isStrongMatch("YOASOBI", "夜に駆ける", "Other Artist", "夜に駆ける", 261, 261))
         assertFalse(TrackMatchVerifier.isStrongMatch("Bach", "Suite Part I", "Bach", "Suite Part", 200, 200))
         assertTrue(TrackMatchVerifier.isStrongMatch("Bach", "Suite Part I", "Bach", "Suite Part I", 200, 200))
+        assertFalse(TrackMatchVerifier.isStrongMatch("Bach", "Suite I", "Bach", "Suite", 200, 200))
+        assertFalse(TrackMatchVerifier.isStrongMatch("Bach", "Suite (I - Remastered)", "Bach", "Suite (II - Remastered)", 200, 200))
+        assertTrue(TrackMatchVerifier.isStrongMatch("Bach", "Suite (I - Remastered)", "Bach", "Suite (I - Remastered)", 200, 200))
+        assertTrue(TrackMatchVerifier.isStrongMatch("Bach", "Bach: Goldberg Variations", "Bach", "Bach: Goldberg Variations", 240, 240))
         assertFalse(TrackMatchVerifier.isStrongMatch("Bach", "Suite Part V", "Bach", "Suite Part X", 200, 200))
         assertTrue(TrackMatchVerifier.isStrongMatch("Bach", "Suite Part V", "Bach", "Suite Part V", 200, 200))
         assertFalse(TrackMatchVerifier.isStrongMatch("Bach", "Suite (Part A - Remastered)", "Bach", "Suite (Part B - Remastered)", 200, 200))

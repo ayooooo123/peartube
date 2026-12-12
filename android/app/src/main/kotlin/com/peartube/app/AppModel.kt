@@ -4839,7 +4839,7 @@ class AppModel(private val app: Application) {
             entryKey = track.entry.key,
             title = castTitle,
             startPositionMs = startPositionMs.coerceAtLeast(0L),
-            streamUrl = if (isLibrary) "" else track.entry.streamUrl.trim(),
+            streamUrl = if (isLibrary) "" else MusicPlayerController.sanitizePersistedStreamUrl(track),
             id = castId,
             size = track.entry.size,
             entry = track.entry,
@@ -5334,7 +5334,15 @@ class AppModel(private val app: Application) {
                 }
 
                 // Path 3: Direct library / YouTube / Rumble / already-playing stream.
-                var mediaUrl = target.streamUrl.trim()
+                var mediaUrl = if (target.musicTrack != null && target.musicTrack.isExternalStream) {
+                    music.resolveCastStreamUrl(target.musicTrack)
+                } else {
+                    target.streamUrl.trim()
+                }
+                if (mediaUrl.isBlank() && target.musicTrack != null && target.musicTrack.isExternalStream) {
+                    chromecastError.value = "Could not resolve audio stream for ${device.name}."
+                    return@launch
+                }
                 if (mediaUrl.isBlank() && target.entryKey.isNotBlank()) {
                     mediaUrl = "$apiBase/v1/blob?key=${Uri.encode(target.entryKey)}"
                 } else if (mediaUrl.startsWith("/")) {

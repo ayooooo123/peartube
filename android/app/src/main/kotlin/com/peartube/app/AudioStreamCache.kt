@@ -42,6 +42,20 @@ class AudioStreamCache(
         if (cacheKey.isNotBlank()) pinnedKeys.remove(cacheKey)
     }
 
+    fun evictIfUnverified(cacheKey: String) {
+        if (cacheKey.isBlank()) return
+        val file = fileFor(cacheKey)
+        if (!file.isFile) return
+        val meta = getSourceMeta(cacheKey)
+        val verified = meta != null &&
+            !isDisabledThirdPartySource(meta.source, meta.watchUrl) &&
+            isVerifiedAllowedSource(meta.source, meta.watchUrl)
+        if (!verified) {
+            runCatching { file.delete() }
+            runCatching { sourceFileFor(cacheKey).delete() }
+        }
+    }
+
     fun getCachedFile(cacheKey: String, requireVerifiedSource: Boolean = false): File? {
         if (cacheKey.isBlank()) return null
         val file = fileFor(cacheKey)
@@ -140,6 +154,7 @@ class AudioStreamCache(
         cacheKey: String,
         url: String,
         userAgent: String = "",
+        requireVerifiedSource: Boolean = false,
     ): File? = withContext(Dispatchers.IO) {
         if (cacheKey.isBlank() || url.isBlank()) return@withContext null
         // Android's network_security_config blocks cleartext HttpURLConnection to non-loopback LAN hosts
@@ -147,7 +162,7 @@ class AudioStreamCache(
         if (url.startsWith("http://", ignoreCase = true) && !ExternalImageCache.isLoopbackUrl(url)) {
             return@withContext null
         }
-        getCachedFile(cacheKey)?.let { return@withContext it }
+        getCachedFile(cacheKey, requireVerifiedSource = requireVerifiedSource)?.let { return@withContext it }
 
         val mine = CompletableDeferred<File?>()
         val existing = inFlight.putIfAbsent(cacheKey, mine)
@@ -180,12 +195,13 @@ class AudioStreamCache(
         cacheKey: String,
         url: String,
         userAgent: String = "",
+        requireVerifiedSource: Boolean = false,
     ): File? = withContext(Dispatchers.IO) {
         if (cacheKey.isBlank() || url.isBlank()) return@withContext null
         if (url.startsWith("http://", ignoreCase = true) && !ExternalImageCache.isLoopbackUrl(url)) {
             return@withContext null
         }
-        getCachedFile(cacheKey)?.let { return@withContext it }
+        getCachedFile(cacheKey, requireVerifiedSource = requireVerifiedSource)?.let { return@withContext it }
 
         val mine = CompletableDeferred<File?>()
         val existing = inFlight.putIfAbsent(cacheKey, mine)
@@ -407,12 +423,13 @@ class AudioStreamCache(
         cacheKey: String,
         playlistUrl: String,
         userAgent: String = "",
+        requireVerifiedSource: Boolean = false,
     ): File? = withContext(Dispatchers.IO) {
         if (cacheKey.isBlank() || playlistUrl.isBlank()) return@withContext null
         if (playlistUrl.startsWith("http://", ignoreCase = true) && !ExternalImageCache.isLoopbackUrl(playlistUrl)) {
             return@withContext null
         }
-        getCachedFile(cacheKey)?.let { return@withContext it }
+        getCachedFile(cacheKey, requireVerifiedSource = requireVerifiedSource)?.let { return@withContext it }
 
         val mine = CompletableDeferred<File?>()
         val existing = inFlight.putIfAbsent(cacheKey, mine)

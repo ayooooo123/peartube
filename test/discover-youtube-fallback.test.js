@@ -594,3 +594,30 @@ test('appendCpnToUrl restricts CPN injection to YouTube playback hosts', () => {
     'http://127.0.0.1:8080/yt-360.mp4'
   )
 })
+
+test('resolveYoutubeChannelIdInnerTube succeeds on HLS-only player responses', async () => {
+  const { resolveYoutubeChannelIdInnerTube } = await import('../src/discover-channels.js')
+  const fetchBytes = async () => ({
+    status: 200,
+    headers: {},
+    body: b4a.from(
+      JSON.stringify({
+        playabilityStatus: { status: 'OK' },
+        videoDetails: {
+          videoId: 'hlsChan1234',
+          channelId: 'UC1234567890abcdefghij12'
+        },
+        streamingData: {
+          adaptiveFormats: [],
+          hlsManifestUrl:
+            'https://manifest.googlevideo.com/api/manifest/hls_variant/id/hlsChan1234/file/index.m3u8'
+        }
+      })
+    )
+  })
+  const cid = await resolveYoutubeChannelIdInnerTube(
+    'https://www.youtube.com/watch?v=hlsChan1234',
+    fetchBytes
+  )
+  assert.equal(cid, 'UC1234567890abcdefghij12')
+})

@@ -151,7 +151,7 @@ internal object TrackMatchVerifier {
     )
 
     private val PART_TOKENS = setOf(
-        "ii", "iii", "iv", "v", "vi", "vii", "viii", "ix", "x", "pt", "part",
+        "i", "ii", "iii", "iv", "v", "vi", "vii", "viii", "ix", "x", "pt", "part",
     )
 
     private val UNWANTED_VARIANT_MARKERS = listOf(
@@ -175,7 +175,10 @@ internal object TrackMatchVerifier {
 
     private val TITLE_SEPARATORS = listOf(" - ", " – ", " — ", " | ", ": ")
 
-    private val PART_LABEL_RE = Regex("""\b(part|pt)\b""", RegexOption.IGNORE_CASE)
+    private val PART_LABEL_RE = Regex(
+        """\b(part|pt|i|ii|iii|iv|v|vi|vii|viii|ix|x)\b""",
+        RegexOption.IGNORE_CASE,
+    )
 
     private fun stripNoiseParens(raw: String): String =
         NOISE_PARENS_RE.replace(raw) { m ->
@@ -335,7 +338,8 @@ internal object TrackMatchVerifier {
         }
 
         // 2. Symmetric title verification against candidate title only.
-        val (targetTitleTokens, targetParts) = titleTokensAndParts(tTitle)
+        val strippedTargetTitle = stripArtistFromCandTitle(tTitle, artistTokens)
+        val (targetTitleTokens, targetParts) = titleTokensAndParts(strippedTargetTitle)
         if (targetTitleTokens.isEmpty()) return false
         val strippedCandTitle = stripArtistFromCandTitle(cTitle, artistTokens)
         val (candTitleTokensList, rawCandParts) = titleTokensAndParts(strippedCandTitle)

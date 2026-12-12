@@ -834,7 +834,7 @@ internal object TrackMatchVerifier {
         candTitle: String,
         candDurationSec: Int = 0,
         expectedDurationSec: Int = 0,
-        candSingleLinkedArtist: Boolean = false,
+        candLinkedArtists: List<String> = emptyList(),
     ): Boolean? {
         val tTitle = targetTitle.trim()
         val tArtist = targetArtist.trim()
@@ -987,22 +987,26 @@ internal object TrackMatchVerifier {
             val rawHaystack = stripChannelTopicSuffix(cArtist)
             val candArtistId = normalizeArtistIdentity(rawHaystack)
             val (artistPrimary, artistFeatured) = splitArtistPrimaryAndFeatured(candArtistId)
-            val singleLinkedIdentity = targetPrimary.isEmpty() &&
-                candSingleLinkedArtist &&
+            val preserveLinkedBoundaries = targetPrimary.isEmpty() &&
+                candLinkedArtists.isNotEmpty() &&
                 artistFeatured.isEmpty() &&
-                candArtistId.isNotEmpty()
-            val effectiveArtistPrimary = if (singleLinkedIdentity) {
-                listOf(candArtistId)
+                candLinkedArtists.all { a ->
+                    val norm = normalizeArtistIdentity(a)
+                    norm.isNotEmpty() && splitArtistPrimaryAndFeatured(norm).second.isEmpty()
+                }
+            val effectiveArtistPrimary = if (preserveLinkedBoundaries) {
+                candLinkedArtists.map { normalizeArtistIdentity(it) }
             } else {
                 artistPrimary
             }
-            val effectivePrefixPrimary = if (singleLinkedIdentity &&
+            val effectivePrefixPrimary = if (preserveLinkedBoundaries &&
+                candLinkedArtists.size == 1 &&
                 strippedCandPrefixRaw.isNotEmpty() && (
                 strippedCandPrefixRaw == candArtistId ||
                     stripTrailingChannelSuffixes(strippedCandPrefixRaw, candArtistId) == candArtistId
                 )
             ) {
-                listOf(candArtistId)
+                effectiveArtistPrimary
             } else {
                 prefixPrimary
             }
@@ -1038,8 +1042,8 @@ internal object TrackMatchVerifier {
         }
 
         // Check recording-variant markers on the pure song titles (after removing artist prefixes
-        // and verified featured-artist credits) and on known artist credit lists (without penalizing
-        // an unspecified primary artist such as "Little Mix" on title-only queries).
+        // and verified featured-artist credits) and on known artist credit lists (reconciling flat
+        // guest credits after the primary artist when target_primary is omitted).
         val cleanTargetNorm = normalizePhraseSpace(cleanTargetTitle)
         val cleanCandNorm = normalizePhraseSpace(cleanCandTitle)
         val targetArtistNorm = if (targetPrimary.isEmpty()) {
@@ -1048,7 +1052,12 @@ internal object TrackMatchVerifier {
             normalizePhraseSpace(targetAllSegs.joinToString(" "))
         }
         val candArtistNorm = if (targetPrimary.isEmpty()) {
-            normalizePhraseSpace(candFeaturedForMarkers.joinToString(" "))
+            when {
+                candFeaturedForMarkers.isNotEmpty() -> normalizePhraseSpace(candFeaturedForMarkers.joinToString(" "))
+                targetFeatured.isNotEmpty() && candAllSegs.size > 1 ->
+                    normalizePhraseSpace(candAllSegs.drop(1).joinToString(" "))
+                else -> ""
+            }
         } else {
             normalizePhraseSpace(candAllSegs.joinToString(" "))
         }

@@ -248,7 +248,7 @@ data class YtmSongItem(
     val durationSecs: Int = 0,
     val playsText: String = "",
     val artUrl: String = "",
-    val singleLinkedArtist: Boolean = false,
+    val linkedArtists: List<String> = emptyList(),
 )
 
 data class YtmAlbumSummary(
@@ -3145,7 +3145,7 @@ object ExternalDiscoveryApi {
         val artist: String,
         val title: String,
         val durationSec: Int,
-        val singleLinkedArtist: Boolean = false,
+        val linkedArtists: List<String> = emptyList(),
     )
 
     internal fun pickBestMatchingCandidate(
@@ -3169,7 +3169,7 @@ object ExternalDiscoveryApi {
                 candTitle = cand.title,
                 candDurationSec = cand.durationSec,
                 expectedDurationSec = expectedDurationSec,
-                candSingleLinkedArtist = cand.singleLinkedArtist,
+                candLinkedArtists = cand.linkedArtists,
             ) ?: return@forEachIndexed
             val exactRank = if (exactPunct) 0 else 1
             val durKnownRank = if (expectedDurationSec > 0 && cand.durationSec <= 0) 1 else 0
@@ -3212,7 +3212,7 @@ object ExternalDiscoveryApi {
                     artist = song.artist,
                     title = song.title,
                     durationSec = song.durationSecs,
-                    singleLinkedArtist = song.singleLinkedArtist,
+                    linkedArtists = song.linkedArtists,
                 )
             },
             cleanArtist = cleanArtist,
@@ -4493,7 +4493,7 @@ object ExternalDiscoveryApi {
                             durationText = durText,
                             durationSecs = parseDurationTextSeconds(durText) ?: 0,
                             artUrl = thumb,
-                            singleLinkedArtist = artistMeta?.singleLinkedArtist == true,
+                            linkedArtists = artistMeta?.linkedArtists.orEmpty(),
                         ),
                     )
                 }
@@ -4610,13 +4610,22 @@ object ExternalDiscoveryApi {
     internal data class YtmArtistMeta(
         val artist: String,
         val browseId: String,
-        val singleLinkedArtist: Boolean,
+        val linkedArtists: List<String>,
     )
+
+    private fun isArtistSeparatorPiece(piece: String): Boolean {
+        val trimmed = piece.trim()
+        if (trimmed.isEmpty()) return true
+        return when (trimmed.lowercase(Locale.ROOT)) {
+            ",", "&", "and", "x", "/", ";" -> true
+            else -> false
+        }
+    }
 
     internal fun extractYtmArtistMeta(runs: JSONArray): YtmArtistMeta {
         data class Seg(
-            var linkedArtistCount: Int = 0,
-            var hasUnlinkedNonspace: Boolean = false,
+            val linkedArtistPieces: MutableList<String> = ArrayList(),
+            var hasUnlinkedArtist: Boolean = false,
             var hasNonArtistLink: Boolean = false,
             var firstBrowseId: String = "",
             val pieces: MutableList<String> = ArrayList(),
@@ -4641,7 +4650,7 @@ object ExternalDiscoveryApi {
                 if (piece.isNotEmpty()) {
                     val cur = segments.last()
                     if (isArtistLink && piece.trim().isNotEmpty()) {
-                        cur.linkedArtistCount++
+                        cur.linkedArtistPieces.add(piece.trim())
                         if (cur.firstBrowseId.isEmpty() && bid.isNotEmpty()) {
                             cur.firstBrowseId = bid
                         }
@@ -4649,7 +4658,7 @@ object ExternalDiscoveryApi {
                     } else if (isNonArtistLink && piece.trim().isNotEmpty()) {
                         cur.hasNonArtistLink = true
                     } else if (!isNonArtistLink) {
-                        if (piece.trim().isNotEmpty()) cur.hasUnlinkedNonspace = true
+                        if (!isArtistSeparatorPiece(piece)) cur.hasUnlinkedArtist = true
                         cur.pieces.add(piece)
                     }
                 }
@@ -4672,19 +4681,19 @@ object ExternalDiscoveryApi {
             return sb.toString().trim()
         }
         val linkedTexts = ArrayList<String>()
+        val allLinkedArtists = ArrayList<String>()
         var firstBrowseId = ""
-        var totalLinkedRuns = 0
-        var anyUnlinkedNonspace = false
+        var anyUnlinkedArtist = false
         for (seg in segments) {
-            if (seg.linkedArtistCount > 0) {
+            if (seg.linkedArtistPieces.isNotEmpty()) {
                 val joined = joinSeg(seg.pieces)
                 if (joined.isNotEmpty()) {
                     linkedTexts.add(joined)
+                    allLinkedArtists.addAll(seg.linkedArtistPieces)
                     if (firstBrowseId.isEmpty() && seg.firstBrowseId.isNotEmpty()) {
                         firstBrowseId = seg.firstBrowseId
                     }
-                    totalLinkedRuns += seg.linkedArtistCount
-                    if (seg.hasUnlinkedNonspace) anyUnlinkedNonspace = true
+                    if (seg.hasUnlinkedArtist) anyUnlinkedArtist = true
                 }
             }
         }
@@ -4692,7 +4701,7 @@ object ExternalDiscoveryApi {
             return YtmArtistMeta(
                 artist = linkedTexts.joinToString(", "),
                 browseId = firstBrowseId,
-                singleLinkedArtist = totalLinkedRuns == 1 && !anyUnlinkedNonspace,
+                linkedArtists = if (anyUnlinkedArtist) emptyList() else allLinkedArtists,
             )
         }
         for (seg in segments) {
@@ -4703,9 +4712,9 @@ object ExternalDiscoveryApi {
             if (low == "song" || low == "video" || low == "single" || low == "ep") continue
             if (DURATION_MMSS_RE.matches(joined)) continue
             if (PLAYS_OR_VIEWS_COUNT_RE.matches(joined)) continue
-            return YtmArtistMeta(artist = joined, browseId = "", singleLinkedArtist = false)
+            return YtmArtistMeta(artist = joined, browseId = "", linkedArtists = emptyList())
         }
-        return YtmArtistMeta(artist = "", browseId = "", singleLinkedArtist = false)
+        return YtmArtistMeta(artist = "", browseId = "", linkedArtists = emptyList())
     }
 
     internal fun extractYtmArtistSegment(runs: JSONArray): Pair<String, String> =
@@ -4722,7 +4731,7 @@ object ExternalDiscoveryApi {
         val flex = r.optJSONArray("flexColumns")
         var artist = ""
         var artistBrowseId = ""
-        var singleLinkedArtist = false
+        var linkedArtists: List<String> = emptyList()
         var album = ""
         var albumBrowseId = ""
         var durationText = ""
@@ -4739,7 +4748,7 @@ object ExternalDiscoveryApi {
                     if (artistMeta.artist.isNotEmpty() && (artistMeta.browseId.isNotEmpty() || c == 1)) {
                         artist = artistMeta.artist
                         artistBrowseId = artistMeta.browseId
-                        singleLinkedArtist = artistMeta.singleLinkedArtist
+                        linkedArtists = artistMeta.linkedArtists
                     }
                 }
                 for (i in 0 until runs.length()) {
@@ -4792,7 +4801,7 @@ object ExternalDiscoveryApi {
             durationSecs = parseDurationTextSeconds(durationText) ?: 0,
             playsText = playsText,
             artUrl = thumb,
-            singleLinkedArtist = singleLinkedArtist,
+            linkedArtists = linkedArtists,
         )
     }
 

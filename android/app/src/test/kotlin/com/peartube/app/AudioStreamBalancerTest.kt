@@ -1070,6 +1070,7 @@ class AudioStreamBalancerTest {
         assertTrue(TrackMatchVerifier.isStrongMatch("Artist", "İKİ feat. V", "Artist", "İKİ feat. V", 200, 200))
         assertTrue(TrackMatchVerifier.isStrongMatch("", "Black Magic", "Little Mix", "Black Magic", 211, 0))
         assertFalse(TrackMatchVerifier.isStrongMatch("", "Black Magic", "Little Mix", "Black Magic (Remix)", 211, 0))
+        assertTrue(TrackMatchVerifier.isStrongMatch("", "No Time for Tears (feat. Little Mix)", "Nathan Dawe, Little Mix", "No Time for Tears", 196, 196))
         assertEquals(
             "seeYouAg123" to true,
             ExternalDiscoveryApi.pickBestMatchingCandidate(
@@ -1079,7 +1080,24 @@ class AudioStreamBalancerTest {
                         artist = "Tyler, The Creator",
                         title = "See You Again (feat. Kali Uchis)",
                         durationSec = 180,
-                        singleLinkedArtist = true,
+                        linkedArtists = listOf("Tyler, The Creator"),
+                    ),
+                ),
+                cleanArtist = "",
+                cleanTitle = "See You Again (feat. Kali Uchis)",
+                expectedDurationSec = 0,
+            ),
+        )
+        assertEquals(
+            "seeYouLink1" to true,
+            ExternalDiscoveryApi.pickBestMatchingCandidate(
+                candidates = listOf(
+                    ExternalDiscoveryApi.RankedTrackCandidate(
+                        videoId = "seeYouLink1",
+                        artist = "Tyler, The Creator & Kali Uchis",
+                        title = "See You Again",
+                        durationSec = 180,
+                        linkedArtists = listOf("Tyler, The Creator", "Kali Uchis"),
                     ),
                 ),
                 cleanArtist = "",
@@ -1096,7 +1114,7 @@ class AudioStreamBalancerTest {
                         artist = "Taylor Swift",
                         title = "Taylor Swift, Kendrick Lamar - Bad Blood",
                         durationSec = 200,
-                        singleLinkedArtist = true,
+                        linkedArtists = listOf("Taylor Swift"),
                     ),
                 ),
                 cleanArtist = "",
@@ -1104,8 +1122,8 @@ class AudioStreamBalancerTest {
                 expectedDurationSec = 0,
             ),
         )
-        // Separate linked artist segments must all be collected, while a single linked artist with a
-        // comma ("Tyler, The Creator") must still match title-only searches.
+        // Separate linked artist segments must all be collected, while individual linked artist
+        // boundaries ("Tyler, The Creator") are preserved for title-only searches.
         val splitLinkedMeta = ExternalDiscoveryApi.extractYtmArtistMeta(
             org.json.JSONArray(
                 """[
@@ -1120,7 +1138,7 @@ class AudioStreamBalancerTest {
             ),
         )
         assertEquals("Taylor Swift, Kendrick Lamar", splitLinkedMeta.artist)
-        assertFalse(splitLinkedMeta.singleLinkedArtist)
+        assertEquals(listOf("Taylor Swift", "Kendrick Lamar"), splitLinkedMeta.linkedArtists)
         val tylerMeta = ExternalDiscoveryApi.extractYtmArtistMeta(
             org.json.JSONArray(
                 """[
@@ -1131,7 +1149,7 @@ class AudioStreamBalancerTest {
             ),
         )
         assertEquals("Tyler, The Creator", tylerMeta.artist)
-        assertTrue(tylerMeta.singleLinkedArtist)
+        assertEquals(listOf("Tyler, The Creator"), tylerMeta.linkedArtists)
         assertEquals(
             "earfquake12" to true,
             ExternalDiscoveryApi.pickBestMatchingCandidate(
@@ -1141,7 +1159,7 @@ class AudioStreamBalancerTest {
                         artist = tylerMeta.artist,
                         title = "EARFQUAKE",
                         durationSec = 190,
-                        singleLinkedArtist = tylerMeta.singleLinkedArtist,
+                        linkedArtists = tylerMeta.linkedArtists,
                     ),
                 ),
                 cleanArtist = "",

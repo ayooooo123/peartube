@@ -479,6 +479,12 @@ data class Entry(
     val baseTitle: String = "",
     val year: String? = null,
     val music: MusicMeta? = null,
+    // Live swarm availability from /v1/entries. `playable` is null on older engines that never emit it;
+    // `swarmState` defaults to 'discovering' so an absent field keeps the structural playability rules.
+    val playable: Boolean? = null,
+    val seeders: Int = 0,
+    val swarmState: String = "discovering",
+    val healthOpen: Boolean = false,
 ) {
     val isEpisode: Boolean get() = season != null && episode != null
     val episodeLabel: String get() = if (season != null && episode != null) "S%02dE%02d".format(Locale.ROOT, season, episode) else "Movie"
@@ -508,6 +514,10 @@ data class Entry(
             baseTitle = json.optString("baseTitle", json.getString("title")),
             year = if (json.isNull("year")) null else json.optString("year").takeIf { it.isNotEmpty() },
             music = MusicMeta.from(json.optJSONObject("music")),
+            playable = if (json.has("playable") && !json.isNull("playable")) json.optBoolean("playable", false) else null,
+            seeders = json.optInt("seeders", 0),
+            swarmState = json.optString("swarmState", "discovering"),
+            healthOpen = json.optBoolean("open", false),
         )
     }
 }

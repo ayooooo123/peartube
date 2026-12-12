@@ -3,8 +3,10 @@ package com.peartube.app
 import com.peartube.app.ui.buildAlbumProvenance
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.json.JSONObject
 
 class SwarmAlbumPlayabilityTest {
     private fun albumEntry(
@@ -20,6 +22,10 @@ class SwarmAlbumPlayabilityTest {
         source: String = "a".repeat(64),
         sourceKind: String = "channel",
         streamUrl: String = "",
+        playable: Boolean? = null,
+        seeders: Int = 0,
+        swarmState: String = "discovering",
+        healthOpen: Boolean = false,
     ): Entry = Entry(
         key = key,
         id = id,
@@ -38,6 +44,10 @@ class SwarmAlbumPlayabilityTest {
         seriesKey = id.substringBeforeLast(":s"),
         baseTitle = "System of a Down · $album",
         music = MusicMeta(title = trackTitle, artist = "System of a Down"),
+        playable = playable,
+        seeders = seeders,
+        swarmState = swarmState,
+        healthOpen = healthOpen,
     )
 
     @Test
@@ -226,5 +236,181 @@ class SwarmAlbumPlayabilityTest {
         assertFalse(zeroProv.fitValue.contains("swarm", ignoreCase = true))
         assertFalse(zeroProv.mediaDeferred)
         assertEquals("Unavailable ▾", zeroProv.truthLine)
+    }
+
+    @Test
+    fun hidesSettledUnseededSwarmAlbumsAndNeverBadgesThemSwarm() {
+        val deadSettled = albumEntry(
+            key = "channel:${"a".repeat(64)}/mb:soadtox:s01e01",
+            id = "mb:soadtox:s01e01",
+            album = "Toxicity",
+            trackTitle = "Prison Song",
+            trackNo = 1,
+            size = 32_000_000L,
+            local = false,
+            cachedBytes = 0L,
+            playable = false,
+            seeders = 0,
+            swarmState = "settled",
+            healthOpen = true,
+        )
+        val partialCacheSettled = albumEntry(
+            key = "channel:${"a".repeat(64)}/mb:soadmez:s01e01",
+            id = "mb:soadmez:s01e01",
+            album = "Mezmerize",
+            trackTitle = "B.Y.O.B.",
+            trackNo = 1,
+            size = 28_000_000L,
+            local = false,
+            cachedBytes = 8_000_000L,
+            playable = false,
+            seeders = 0,
+            swarmState = "settled",
+            healthOpen = true,
+        )
+
+        val catalog = LibraryCatalog.build(listOf(deadSettled, partialCacheSettled))
+        val albumNames = catalog.albums.map { it.album }
+        assertFalse("Settled 0-seeder album must not appear in library albums", "Toxicity" in albumNames)
+        assertFalse("Settled partial-cache 0-seeder album must not appear", "Mezmerize" in albumNames)
+        assertTrue(catalog.allTracks.none { it.item.entry.id == deadSettled.id })
+        assertTrue(catalog.allTracks.none { it.item.entry.id == partialCacheSettled.id })
+
+        val deadTile = LibraryTile(
+            key = "album:mb:soadtox",
+            kind = LibraryKind.Album,
+            title = "System of a Down · Toxicity",
+            artist = "System of a Down",
+            album = "Toxicity",
+            items = listOf(TileItem(entry = deadSettled, season = 1, episode = 1)),
+        )
+        val (state, saved) = tileStateLabel(deadTile)
+        assertEquals("Unavailable", state)
+        assertFalse(saved)
+    }
+
+    @Test
+    fun keepsDiscoveringSwarmAlbumsVisibleOnColdBoot() {
+        val discovering = albumEntry(
+            key = "channel:${"a".repeat(64)}/mb:soadsteal:s01e01",
+            id = "mb:soadsteal:s01e01",
+            album = "Steal This Album!",
+            trackTitle = "Chic 'N' Stu",
+            trackNo = 1,
+            size = 24_000_000L,
+            local = false,
+            cachedBytes = 0L,
+            playable = false,
+            seeders = 0,
+            swarmState = "discovering",
+            healthOpen = false,
+        )
+        val catalog = LibraryCatalog.build(listOf(discovering))
+        assertTrue(
+            "Discovering swarm album must stay visible on cold boot",
+            "Steal This Album!" in catalog.albums.map { it.album },
+        )
+        val tile = catalog.albums.first { it.album == "Steal This Album!" }
+        assertEquals("Streams over swarm" to false, tileStateLabel(tile))
+    }
+
+    @Test
+    fun keepsSettledPlayableSwarmAlbumsVisible() {
+        val localComplete = albumEntry(
+            key = "channel:${"a".repeat(64)}/mb:soadlocal:s01e01",
+            id = "mb:soadlocal:s01e01",
+            album = "Local Album",
+            trackTitle = "Local Track",
+            trackNo = 1,
+            size = 28_000_000L,
+            local = true,
+            cachedBytes = 28_000_000L,
+            playable = true,
+            seeders = 0,
+            swarmState = "settled",
+            healthOpen = false,
+        )
+        val seededRemote = albumEntry(
+            key = "channel:${"a".repeat(64)}/mb:soadseed:s01e01",
+            id = "mb:soadseed:s01e01",
+            album = "Seeded Album",
+            trackTitle = "Seeded Track",
+            trackNo = 1,
+            size = 28_000_000L,
+            local = false,
+            cachedBytes = 0L,
+            playable = true,
+            seeders = 3,
+            swarmState = "settled",
+            healthOpen = true,
+        )
+        val catalog = LibraryCatalog.build(listOf(localComplete, seededRemote))
+        val names = catalog.albums.map { it.album }
+        assertTrue("Local complete album must stay visible", "Local Album" in names)
+        assertTrue("Settled seeded album must stay visible", "Seeded Album" in names)
+        assertEquals(
+            "Saved on device" to true,
+            tileStateLabel(catalog.albums.first { it.album == "Local Album" }),
+        )
+        assertEquals(
+            "Streams over swarm" to false,
+            tileStateLabel(catalog.albums.first { it.album == "Seeded Album" }),
+        )
+    }
+
+    @Test
+    fun backwardCompatPayloadOmittingAvailabilityFieldsBehavesLikeStructuralRule() {
+        val legacy = JSONObject().apply {
+            put("key", "channel:${"a".repeat(64)}/mb:soadsteal:s01e01")
+            put("id", "mb:soadsteal:s01e01")
+            put("title", "System of a Down · Steal This Album!")
+            put("size", 24_000_000L)
+            put("sha256", "b".repeat(64))
+            put("local", false)
+            put("cachedBytes", 0L)
+            put("locked", false)
+            put("streamUrl", "")
+            put("source", "a".repeat(64))
+            put("sourceKind", "channel")
+            put("season", 1)
+            put("episode", 1)
+            put("seriesKey", "mb:soadsteal")
+        }
+        val e = Entry.from(legacy)
+        assertNull(e.playable)
+        assertEquals(0, e.seeders)
+        assertEquals("discovering", e.swarmState)
+        assertFalse(e.healthOpen)
+        assertTrue(
+            "Remote uncached P2P entry from an older engine stays streamable",
+            isStreamableLibraryEntry(e),
+        )
+
+        val settled = JSONObject().apply {
+            put("key", "channel:${"a".repeat(64)}/mb:soadtox:s01e01")
+            put("id", "mb:soadtox:s01e01")
+            put("title", "System of a Down · Toxicity")
+            put("size", 32_000_000L)
+            put("sha256", "c".repeat(64))
+            put("local", false)
+            put("cachedBytes", 0L)
+            put("locked", false)
+            put("streamUrl", "")
+            put("source", "a".repeat(64))
+            put("sourceKind", "channel")
+            put("season", 1)
+            put("episode", 1)
+            put("seriesKey", "mb:soadtox")
+            put("playable", false)
+            put("seeders", 0)
+            put("swarmState", "settled")
+            put("open", true)
+        }
+        val settledEntry = Entry.from(settled)
+        assertEquals(false, settledEntry.playable)
+        assertEquals(0, settledEntry.seeders)
+        assertEquals("settled", settledEntry.swarmState)
+        assertTrue(settledEntry.healthOpen)
+        assertFalse("Settled 0-seeder entry must not be streamable", isStreamableLibraryEntry(settledEntry))
     }
 }

@@ -1,0 +1,389 @@
+import hypercoreCrypto from 'hypercore-crypto'
+import b4a from 'b4a'
+import { logger } from '#logger'
+import { HEX64, str } from '../protocol.js'
+
+// How many videos a node announces at once, and how often one past that cap gets its turn on the DHT.
+const MAX_ANNOUNCED = 48
+const ANNOUNCE_ROTATE_MS = 20_000
+// Titles looked up at once: the one playing and the last few opened.
+const MAX_LOOKUPS = 4
+// Ephemeral watch-link source swarms and opt-in coarse 256-bucket content topics.
+const MAX_EPHEMERAL_SOURCES = 4
+const MAX_CONTENT_BUCKETS = 16
+const HEX64_CI = /^[0-9a-f]{64}$/i
+
+// Coarse 256-bucket content discovery topic (`00`..`ff`), keyed by the first byte of a file's SHA-256.
+export function contentBucketTopic(sha256Hex) {
+  if (typeof sha256Hex !== 'string' || !HEX64_CI.test(sha256Hex)) {
+    throw new Error('Expected a 64-character hex SHA-256 digest')
+  }
+  return hypercoreCrypto.hash(
+    b4a.from(`peartube/content-bucket/v1/${sha256Hex.slice(0, 2).toLowerCase()}`)
+  )
+}
+
+export async function createContentDiscovery(deps) {
+  const { ctx, swarm, isPrivate, announceCache, getLan, scopeOfOverlayId } = deps
+  const discoveries = new Map()
+  const lanTopics = new Map()
+  const lastOverlayRefresh = new Map()
+  const overlayDiscKeys = new Map() // id -> discKey
+
+  function joinOverlayTopic(id, keyBuf, discKey) {
+    if (discoveries.has(id)) return
+    overlayDiscKeys.set(id, discKey)
+    ctx.replication.registerTopic(discKey, scopeOfOverlayId(id))
+    if (typeof swarm.joinSource === 'function') {
+      discoveries.set(id, swarm.joinSource(id, keyBuf))
+      return
+    }
+    const disc = swarm.join(discKey, { server: true, client: true })
+    discoveries.set(id, disc)
+    lanTopics.set(id, discKey)
+    getLan()?.join(discKey)
+  }
+
+  // Trigger an immediate upstream Hyperswarm discovery refresh on a joined topic (rate-limited per topic) so
+  // playback on a cold or stale client discovers a restarted or NAT-rebound relay without waiting 10 minutes.
+  function refreshOverlayTopic(id, { minIntervalMs = 5_000 } = {}) {
+    const disc = !ctx.life.closing && !ctx.life.suspended ? discoveries.get(id) : null
+    const now = Date.now()
+    if (!disc?.refresh || now - (lastOverlayRefresh.get(id) || 0) < minIntervalMs) return false
+    lastOverlayRefresh.set(id, now)
+    disc.refresh().catch((err) => logger.debug('discovery refresh failed:', err?.message || err))
+    if (!isPrivate && lanTopics.get(id)) getLan()?.join(lanTopics.get(id))
+    return true
+  }
+
+  const refreshAllOverlayTopics = (opts) =>
+    [...discoveries.keys()].filter((id) => refreshOverlayTopic(id, opts)).length
+
+  // A topic only this LAN hears: the peers on it connect to each other here, and it is never announced on the DHT.
+  function joinLanTopic(id, topic) {
+    if (isPrivate || lanTopics.has(id)) return
+    lanTopics.set(id, topic)
+    getLan()?.join(topic)
+  }
+
+  // Drops one hold on a LAN-only topic; the LAN leaves the topic once its last hold goes.
+  function leaveLanTopic(id) {
+    const topic = lanTopics.get(id)
+    if (!topic) return
+    lanTopics.delete(id)
+    if (![...lanTopics.values()].some((held) => b4a.equals(held, topic))) getLan()?.leave?.(topic)
+  }
+
+  // Two holds can share one topic: a followed channel and a watch link to it. Leaving one ends only that hold, and
+  // the topic leaves the DHT and the LAN with its last hold.
+  const ephemeralSources = new Set() // keyHex, LRU-ordered (oldest first)
+
+  async function leaveOverlayTopic(id) {
+    const disc = discoveries.get(id)
+    const discKey = overlayDiscKeys.get(id) || lanTopics.get(id)
+    discoveries.delete(id)
+    overlayDiscKeys.delete(id)
+    lanTopics.delete(id)
+    lastOverlayRefresh.delete(id)
+    if (id.startsWith('source-swarm:')) ephemeralSources.delete(id.slice(13))
+    if (discKey) {
+      const scope = scopeOfOverlayId(id)
+      const stillHeldForScope = [...overlayDiscKeys.entries()].some(
+        ([oid, dk]) => scopeOfOverlayId(oid) === scope && b4a.equals(dk, discKey)
+      )
+      if (!stillHeldForScope) ctx.replication.unregisterTopic(discKey, scope)
+      if (![...lanTopics.values()].some((held) => b4a.equals(held, discKey)))
+        getLan()?.leave?.(discKey)
+    }
+    if (typeof swarm.leaveSource === 'function')
+      await swarm
+        .leaveSource(id)
+        .catch((err) => logger.debug('discovery leave failed:', err?.message || err))
+    else if (disc)
+      await disc
+        .destroy()
+        .catch((err) => logger.debug('discovery destroy failed:', err?.message || err))
+  }
+
+  // Joins a channel's swarm ephemerally for a watch link on both public Hyperswarm and 2-hop privateRouting,
+  // capped at 4 holds. Eviction drops only `source-swarm:` and never touches a followed `channel:` topic.
+  function joinEphemeralSource(sourceKeyHex) {
+    if (ctx.life.closing || typeof sourceKeyHex !== 'string') return false
+    const keyHex = sourceKeyHex.trim().toLowerCase()
+    if (!HEX64.test(keyHex)) return false
+    if (ephemeralSources.has(keyHex)) {
+      ephemeralSources.delete(keyHex)
+      ephemeralSources.add(keyHex)
+      return true
+    }
+    const keyBuf = b4a.from(keyHex, 'hex')
+    joinOverlayTopic(`source-swarm:${keyHex}`, keyBuf, hypercoreCrypto.discoveryKey(keyBuf))
+    ephemeralSources.add(keyHex)
+    while (ephemeralSources.size > MAX_EPHEMERAL_SOURCES) {
+      const oldest = ephemeralSources.values().next().value
+      ephemeralSources.delete(oldest)
+      leaveOverlayTopic(`source-swarm:${oldest}`).catch((err) =>
+        logger.debug('ephemeral source eviction failed:', err?.message || err)
+      )
+    }
+    return true
+  }
+
+  async function leaveEphemeralSource(sourceKeyHex) {
+    if (typeof sourceKeyHex !== 'string') return false
+    const keyHex = sourceKeyHex.trim().toLowerCase()
+    if (!ephemeralSources.delete(keyHex)) return false
+    await leaveOverlayTopic(`source-swarm:${keyHex}`)
+    return true
+  }
+
+  // Opt-in coarse 256-bucket content swarming (`00`..`ff`), capped and strictly disabled under privateRouting.
+  const contentBuckets = new Map() // prefix2 -> { prefix, topic, server, client, session }
+
+  function dropBucket(prefix) {
+    const held = contentBuckets.get(prefix)
+    if (!held) return false
+    contentBuckets.delete(prefix)
+    ctx.replication.unregisterTopic(held.topic, `bucket:${prefix}`)
+    held.session
+      .destroy()
+      .catch((err) => logger.debug('content bucket destroy failed:', err?.message || err))
+    getLan()?.leave?.(held.topic)
+    return true
+  }
+
+  function joinContentBucket(sha256Hex, { server = false, client = true } = {}) {
+    if (isPrivate || ctx.life.closing || typeof sha256Hex !== 'string' || !HEX64_CI.test(sha256Hex))
+      return null
+    const prefix = sha256Hex.slice(0, 2).toLowerCase()
+    const wantServer = Boolean(server)
+    const wantClient = Boolean(client)
+    const existing = contentBuckets.get(prefix)
+    if (existing) {
+      contentBuckets.delete(prefix)
+      contentBuckets.set(prefix, existing)
+      if ((wantServer && !existing.server) || (wantClient && !existing.client)) {
+        existing.server = existing.server || wantServer
+        existing.client = existing.client || wantClient
+        existing.session
+          .refresh({ server: existing.server, client: existing.client })
+          .catch((err) => logger.debug('content bucket refresh failed:', err?.message || err))
+      }
+      return existing
+    }
+    if (contentBuckets.size >= MAX_CONTENT_BUCKETS) dropBucket(contentBuckets.keys().next().value)
+    const topic = contentBucketTopic(sha256Hex)
+    ctx.replication.registerTopic(topic, `bucket:${prefix}`)
+    getLan()?.join(topic)
+    const entry = {
+      prefix,
+      topic,
+      server: wantServer,
+      client: wantClient,
+      session: swarm.join(topic, { server: wantServer, client: wantClient })
+    }
+    contentBuckets.set(prefix, entry)
+    return entry
+  }
+
+  function leaveContentBucket(sha256OrPrefix) {
+    if (typeof sha256OrPrefix !== 'string') return false
+    const norm = sha256OrPrefix.trim().toLowerCase()
+    if (!HEX64.test(norm) && !/^[0-9a-f]{2}$/.test(norm)) return false
+    return dropBucket(norm.slice(0, 2))
+  }
+
+  // A video's DHT topic is its Hypercore discoveryKey, the one HiveRelays and every PearTube since v0.4.32 use.
+  // Announcing it tells the DHT and the LAN that this address holds the video. So a node announces only what it
+  // published, plus its complete cached copies when it is a relay (`announceCache`), and never looks peers up for
+  // those. A title being read is looked up without announcing. A peer that is already connected (the channel's
+  // swarm, the LAN) serves any video it stores over that connection with no topic at all.
+  const announced = new Map() // blobsHex -> { topic, session }, least recently served first
+  const lookups = new Map() // the same, least recently read first
+  const lastLookupRefresh = new Map()
+  // A blob's swarm state settles once its first client lookup flushes: the catalog then knows the seeder
+  // count, so an open core with 0 whole peers is a real 'no seeders' verdict, not 'still connecting'.
+  // Reading this never touches the DHT, and a catalog listing never writes it.
+  const isDiscoverySettled = (hex) => lookups.get(hex)?.settled === true
+  const usable = (hex) => !isPrivate && !ctx.life.closing && str(hex, HEX64)
+  const holdsAll = (hex) => {
+    const meta = ctx.blobs.cachedBlobs.get(hex)
+    return Boolean(meta && meta.length > 0 && meta.blocks >= meta.length)
+  }
+  function dropTopic(map, hex) {
+    const held = map.get(hex)
+    if (!held) return
+    map.delete(hex)
+    if (map === lookups) lastLookupRefresh.delete(hex)
+    if (!announced.has(hex) && !lookups.has(hex)) {
+      ctx.replication.unregisterTopic(held.topic, `watch:${hex}`)
+    }
+    held.session
+      .destroy()
+      .catch((err) => logger.debug('topic destroy failed:', err?.message || err))
+    getLan()?.leave?.(held.topic)
+  }
+  function joinTopic(hex, opts) {
+    const topic = hypercoreCrypto.discoveryKey(b4a.from(hex, 'hex'))
+    ctx.replication.registerTopic(topic, `watch:${hex}`)
+    ctx.replication.registerDiscoveryKey(topic, `watch:${hex}`)
+    getLan()?.join(topic)
+    return { topic, session: swarm.join(topic, opts) }
+  }
+  // Asking again for a held topic only refreshes its place in line: a title being played is the last one dropped.
+  function touch(map, hex) {
+    const held = map.get(hex)
+    if (!held) return false
+    map.delete(hex)
+    map.set(hex, held)
+    return true
+  }
+  function announceContent(hex, evict = true) {
+    if (!usable(hex) || touch(announced, hex)) return
+    if (announced.size >= MAX_ANNOUNCED) {
+      // Catalog reads never displace a topic just because a refresh saw a complete copy. Deliberate
+      // joins still rotate the least recently served title out, owned or not: a finished download
+      // walks the same queue, so a large library still gets its turn.
+      if (!evict) return
+      dropTopic(announced, announced.keys().next().value)
+    }
+    const looked = lookups.get(hex)
+    lookups.delete(hex)
+    looked?.session
+      .refresh({ server: true, client: false })
+      .catch((err) => logger.debug('announce refresh failed:', err?.message || err))
+    announced.set(hex, looked || joinTopic(hex, { server: true, client: false }))
+  }
+  function lookupContent(hex) {
+    if (!usable(hex) || announced.has(hex)) return
+    const now = Date.now()
+    if (touch(lookups, hex)) {
+      if (now - (lastLookupRefresh.get(hex) || 0) >= 5_000) {
+        lastLookupRefresh.set(hex, now)
+        lookups
+          .get(hex)
+          ?.session.refresh?.()
+          .catch((err) => logger.debug('lookup refresh failed:', err?.message || err))
+      }
+      return
+    }
+    if (lookups.size >= MAX_LOOKUPS) dropTopic(lookups, lookups.keys().next().value)
+    lastLookupRefresh.set(hex, now)
+    const held = joinTopic(hex, { server: false, client: true })
+    lookups.set(hex, held)
+    // Only a flush that finished settles the round: a failed discovery proves nothing about the seeder
+    // count, so the blob stays 'discovering' instead of being hidden as a dead swarm.
+    swarm.flush().then(
+      () => {
+        held.settled = true
+      },
+      () => {}
+    )
+  }
+  // A title about to be read: find its peers, unless this node holds all of it.
+  function wantContent(hex) {
+    if (ctx.blobs.isOwnedBlob(hex) || (announceCache && holdsAll(hex))) announceContent(hex)
+    else if (!holdsAll(hex)) lookupContent(hex)
+  }
+  function leaveContent(hex) {
+    dropTopic(announced, hex)
+    dropTopic(lookups, hex)
+  }
+  // A reader that looked a title up itself has finished with it: the lookup ends. What this node announces stays announced.
+  const releaseContent = (hex) => dropTopic(lookups, hex)
+  // A complete cached copy seen while the catalog is listed: a relay announces it when a slot is free.
+  const offerCopy = (hex) => {
+    if (announceCache) announceContent(hex, false)
+  }
+  const bootSlots = []
+  for (const s of ctx.blobs.blobSlots) {
+    if (s.core.length > 0 && (await s.core.count(0, s.core.length)) > 0) bootSlots.push(s.key)
+  }
+  // Content past the cap gets its turn slowly, one complete copy at a time. The status poll used to
+  // join every cached core it walked, which churned the DHT and evicted whatever it happened to see.
+  const rotateTimer = setInterval(() => {
+    if (ctx.life.closing || ctx.life.suspended) return
+    const candidates = []
+    if (announceCache) {
+      for (const [hex, core] of ctx.blobs.blobCores) {
+        if (announced.has(hex) || ctx.blobs.isOwnedBlob(hex) || !core.opened || core.length === 0)
+          continue
+        ctx.blobs.ensureBlockCounter(core, hex)
+        if (ctx.blobs.localBlocks(core) >= core.length) candidates.push(hex)
+      }
+      for (const hex of ctx.blobs.cachedBlobs.keys()) {
+        if (
+          !announced.has(hex) &&
+          !ctx.blobs.blobCores.has(hex) &&
+          !ctx.blobs.isOwnedBlob(hex) &&
+          holdsAll(hex)
+        )
+          candidates.push(hex)
+      }
+    }
+    for (const hex of ctx.blobs.ownedBlobs.keys()) if (!announced.has(hex)) candidates.push(hex)
+    if (candidates.length > 0) announceContent(candidates[0])
+  }, ANNOUNCE_ROTATE_MS)
+  rotateTimer.unref?.()
+  ctx.undo.push(() => clearInterval(rotateTimer))
+  function syncDiscovery(findingPeersFn) {
+    const done = findingPeersFn?.()
+    if (!done) return
+    const t = setTimeout(done, 3_000)
+    t.unref?.()
+    swarm
+      .flush()
+      .then(done, done)
+      .finally(() => clearTimeout(t))
+  }
+  let started = false
+  function start() {
+    if (started || ctx.life.closing) return
+    started = true
+    for (const key of bootSlots) announceContent(key)
+    for (const hex of ctx.blobs.ownedBlobs.keys()) {
+      if (announced.size >= MAX_ANNOUNCED) break
+      announceContent(hex)
+    }
+    if (ctx.channel.usePrimary()) {
+      joinOverlayTopic(
+        `channel:${ctx.channel.primaryKey}`,
+        ctx.channel.channel.key,
+        ctx.channel.channel.discoveryKey
+      )
+      syncDiscovery(() => ctx.channel.findingPeers())
+      ctx.channel.channel
+        .update()
+        .then(() => (ctx.life.closing ? null : ctx.blobs.hydrateOwned()))
+        .catch((err) => logger.warn('channel update failed:', err?.message || err))
+    }
+  }
+  return {
+    discoveries,
+    lanTopics,
+    announced,
+    lookups,
+    contentBuckets,
+    rotateTimer,
+    isStarted: () => started,
+    isDiscoverySettled,
+    announceContent,
+    lookupContent,
+    wantContent,
+    leaveContent,
+    releaseContent,
+    offerCopy,
+    joinOverlayTopic,
+    refreshOverlayTopic,
+    refreshAllOverlayTopics,
+    leaveOverlayTopic,
+    joinEphemeralSource,
+    leaveEphemeralSource,
+    joinContentBucket,
+    leaveContentBucket,
+    joinLanTopic,
+    leaveLanTopic,
+    syncDiscovery,
+    start
+  }
+}

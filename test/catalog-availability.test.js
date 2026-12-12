@@ -1,0 +1,241 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { createCatalog } from '../src/node/catalog.js'
+
+const SIZE = 28_000_000
+const SOURCE_KEY = '1'.repeat(64)
+
+// A 64-hex string unique to `i` (all lowercase, so it satisfies HEX64).
+function hexFor(i) {
+  return i.toString(16).padStart(64, '0')
+}
+
+// Builds a catalog ctx whose in-memory swarm state is fixed per entry, so every
+// (owned/cache, open, wholePeers, topicSettled) combination is deterministic and the listing can be
+// proven to read only in-memory state: `entryHealth` for open/wholePeers and `isDiscoverySettled` for
+// the discovery round. Any DHT lookup/announce/bucket join or core open during the listing is recorded
+// (or throws), so the test fails if the availability fields ever provoke network traffic.
+function makeAvailabilityCtx(specs) {
+  const rawEntries = specs.map((s, i) => ({ sub: `${s.id}/w/${i}:0`, entry: s.entry }))
+  const primaryCache = { entries: rawEntries, byId: new Map(), discovered: [] }
+  const ownedBlobs = new Map()
+  const cachedBlobs = new Map()
+  const health = new Map()
+  const settled = new Map()
+  const cachedByHex = new Map()
+  for (const s of specs) {
+    const hex = s.entry.blobs
+    if (s.owned) ownedBlobs.set(hex, {})
+    if (!s.owned && s.cached > 0) cachedBlobs.set(hex, { blocks: 1, length: 1 })
+    health.set(hex, { open: s.open, wholePeers: s.wholePeers })
+    settled.set(hex, s.settled)
+    cachedByHex.set(hex, s.cached)
+  }
+  const calls = { entryHealth: 0, lookups: [] }
+  const ctx = {
+    channel: {
+      primaryKey: SOURCE_KEY,
+      primaryCache,
+      usePrimary: () => true,
+      hasEntries: () => rawEntries.length > 0,
+      refreshPrimaryCache: async () => {},
+      viewEpoch: () => 1,
+      bumpView: () => {}
+    },
+    sources: {
+      extraSources: new Map(),
+      listSources: () => [],
+      refreshSourceCache: async () => {},
+      wakeSource: async () => null
+    },
+    storage: {
+      coreStorage: { getInfos: async (discs) => discs.map(() => null) },
+      store: {
+        get: () => {
+          throw new Error('unexpected core open in unit test')
+        }
+      }
+    },
+    blobs: {
+      ownedBlobs,
+      slotSet: new Set(),
+      blobCores: new Map(),
+      cachedBlobs,
+      absentDisc: new Set(),
+      blobDisc: (hex) => ({ hex, buf: Buffer.from(hex, 'hex') }),
+      resolveVideoKey: () => null,
+      entryCachedBytes: async (core, entry) => cachedByHex.get(entry.blobs) || 0,
+      isHeldBlob: () => false,
+      isPinnedKey: () => false,
+      setAlternates: () => {},
+      entryHealth: (entry) => {
+        calls.entryHealth++
+        return health.get(entry.blobs) || { open: false, wholePeers: 0 }
+      },
+      blobCore: () => {
+        throw new Error('catalog listing must not open a core')
+      },
+      streamUrl: (entry) => `http://127.0.0.1:8175/?key=${entry.blobs}&len=${entry.blob.byteLength}`
+    },
+    net: {
+      offerCopy: () => {},
+      isDiscoverySettled: (hex) => settled.get(hex) === true,
+      lookupContent: () => {
+        calls.lookups.push('lookupContent')
+      },
+      wantContent: () => {
+        calls.lookups.push('wantContent')
+      },
+      announceContent: () => {
+        calls.lookups.push('announceContent')
+      },
+      joinContentBucket: () => {
+        calls.lookups.push('joinContentBucket')
+      },
+      refreshOverlayTopic: () => {
+        calls.lookups.push('refreshOverlayTopic')
+      }
+    },
+    replication: { registerKey: () => {} },
+    life: { closing: false },
+    update: () => {}
+  }
+  return { ctx, calls }
+}
+
+test('catalog availability: exact open/seeders/swarmState/playable across every local/cache/swarm combination', async () => {
+  const specs = []
+  const states = [
+    { name: 'owned', owned: true, cached: SIZE },
+    { name: 'cached-full', owned: false, cached: SIZE },
+    { name: 'cached-partial', owned: false, cached: Math.floor(SIZE / 2) },
+    { name: 'uncached', owned: false, cached: 0 }
+  ]
+  let n = 0
+  for (const s of states) {
+    for (const open of [false, true]) {
+      for (const wholePeers of open ? [0, 2] : [0]) {
+        for (const settled of [false, true]) {
+          const id = `mb:avail${n.toString(16)}:s01e01`
+          specs.push({
+            id,
+            owned: s.owned,
+            cached: s.cached,
+            open,
+            wholePeers,
+            settled,
+            entry: {
+              type: 'announce',
+              id,
+              title: `Availability ${n}`,
+              size: SIZE,
+              sha256: hexFor(0x100000 + n + 1),
+              blobs: hexFor(n + 1),
+              blob: { blockOffset: 0, blockLength: 55, byteOffset: 0, byteLength: SIZE },
+              music: { artist: 'System of a Down', title: `Track ${n}` }
+            }
+          })
+          n++
+        }
+      }
+    }
+  }
+
+  const { ctx, calls } = makeAvailabilityCtx(specs)
+  const catalog = createCatalog(ctx)
+  const results = await catalog.search()
+  assert.equal(results.length, specs.length)
+
+  // Availability is derived purely from in-memory reads: once per deduped entry for `entryHealth`, and
+  // zero DHT lookups/announces/bucket joins or core opens while listing.
+  assert.equal(
+    calls.entryHealth,
+    specs.length,
+    'open/seeders must come from in-memory entryHealth, once per deduped entry'
+  )
+  assert.deepEqual(
+    calls.lookups,
+    [],
+    'catalog listing must not trigger any DHT lookup/announce/bucket join'
+  )
+
+  const byId = new Map(results.map((r) => [r.id, r]))
+  for (const s of specs) {
+    const r = byId.get(s.id)
+    assert.ok(r, `missing result for ${s.id}`)
+    const fullCache = s.cached >= SIZE && SIZE > 0
+    const seeders = s.open ? s.wholePeers : 0
+    const swarmState = s.open && s.settled ? 'settled' : 'discovering'
+    const playable = Boolean(s.owned || fullCache || (s.open && seeders > 0))
+    assert.equal(r.open, s.open, `open for ${s.id}`)
+    assert.equal(r.seeders, seeders, `seeders for ${s.id}`)
+    assert.equal(r.swarmState, swarmState, `swarmState for ${s.id}`)
+    assert.equal(r.playable, playable, `playable for ${s.id}`)
+    // Backwards-compatible fields are preserved.
+    assert.equal(r.local, s.owned, `local for ${s.id}`)
+    assert.equal(r.cachedBytes, s.owned ? SIZE : s.cached, `cachedBytes for ${s.id}`)
+    assert.equal(r.size, SIZE)
+  }
+})
+
+test('an opened core with 0 whole peers after discovery settles reports settled/seeders:0/playable:false', async () => {
+  // The report's exact failing shape: a mirrored core that is already open, discovery completed, but no
+  // peer holds the whole file, and nothing is cached here.
+  const id = 'mb:soadtox:s01e01'
+  const spec = {
+    id,
+    owned: false,
+    cached: 0,
+    open: true,
+    wholePeers: 0,
+    settled: true,
+    entry: {
+      type: 'announce',
+      id,
+      title: 'System of a Down · Toxicity',
+      size: SIZE,
+      sha256: hexFor(0x200001),
+      blobs: hexFor(0x200002),
+      blob: { blockOffset: 0, blockLength: 55, byteOffset: 0, byteLength: SIZE },
+      music: { artist: 'System of a Down', title: 'Prison Song' }
+    }
+  }
+  const { ctx } = makeAvailabilityCtx([spec])
+  const results = await createCatalog(ctx).search()
+  assert.equal(results.length, 1)
+  const r = results[0]
+  assert.equal(r.open, true)
+  assert.equal(r.seeders, 0)
+  assert.equal(r.swarmState, 'settled')
+  assert.equal(r.playable, false)
+})
+
+test('a complete local copy plays offline regardless of open/seeders/discovery', async () => {
+  const id = 'mb:soadsteal:s01e01'
+  const spec = {
+    id,
+    owned: true,
+    cached: SIZE,
+    open: false,
+    wholePeers: 0,
+    settled: false,
+    entry: {
+      type: 'announce',
+      id,
+      title: 'System of a Down · Steal This Album!',
+      size: SIZE,
+      sha256: hexFor(0x300001),
+      blobs: hexFor(0x300002),
+      blob: { blockOffset: 0, blockLength: 55, byteOffset: 0, byteLength: SIZE },
+      music: { artist: 'System of a Down', title: 'Chic N Stu' }
+    }
+  }
+  const { ctx } = makeAvailabilityCtx([spec])
+  const results = await createCatalog(ctx).search()
+  assert.equal(results.length, 1)
+  const r = results[0]
+  assert.equal(r.open, false)
+  assert.equal(r.seeders, 0)
+  assert.equal(r.swarmState, 'discovering')
+  assert.equal(r.playable, true)
+})

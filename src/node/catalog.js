@@ -294,12 +294,27 @@ export function createCatalog(ctx) {
   // an announce written by a build without it simply has none.
   function entryView({ entry, ...rest }) {
     const music = cleanMusic(entry.music)
+    // Live swarm playability, read only from in-memory state so listing the catalog never triggers a DHT
+    // lookup or opens a closed core. `entryHealth` reports what is already open here; `seeders` counts peers
+    // holding the whole file. A complete local copy plays offline regardless of the swarm.
+    const health = ctx.blobs.entryHealth(entry)
+    const open = health.open === true
+    const seeders = open ? Math.max(0, Number(health.wholePeers) || 0) : 0
+    const local = rest.local === true
+    const fullCache = Number(rest.size) > 0 && Number(rest.cachedBytes) >= Number(rest.size)
+    const topicSettled = ctx.net.isDiscoverySettled(entry.blobs)
+    const swarmState = open && topicSettled ? 'settled' : 'discovering'
+    const playable = Boolean(local || fullCache || (open && seeders > 0))
     return {
       ...rest,
       ...(music ? { music } : {}),
       ...describeEntry(rest.id, rest.title),
       streamUrl: ctx.blobs.streamUrl(entry),
-      magnetUrl: formatWatchUri(entry, rest.source, 'channel')
+      magnetUrl: formatWatchUri(entry, rest.source, 'channel'),
+      open,
+      seeders,
+      swarmState,
+      playable
     }
   }
 

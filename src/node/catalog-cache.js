@@ -17,13 +17,7 @@ const CHANNEL_PREFIX = 'catalog/ch/'
 const PRIMARY_KEY = 'catalog/primary'
 
 function isEncryptedEnvelope(obj) {
-  return Boolean(
-    obj &&
-    typeof obj === 'object' &&
-    typeof obj.nonce === 'string' &&
-    typeof obj.ct === 'string' &&
-    !Array.isArray(obj.entries)
-  )
+  return typeof obj?.nonce === 'string' && typeof obj.ct === 'string' && !Array.isArray(obj.entries)
 }
 
 function parseJsonSafe(raw) {
@@ -129,17 +123,21 @@ export function createCatalogCache(ctx, { storage, extraSources, registerCachedK
     return found
   }
 
+  function applyEncryptedLegacy(env) {
+    try {
+      return applyDecryptedLegacyPayload(ctx.identity.decryptAtRest?.(env))
+    } catch (err) {
+      logger.warn('catalog-cache.enc decrypt failed:', err?.message || err)
+      return false
+    }
+  }
+
   function loadLegacySyncFallback() {
     if (ctx.identity.isVaultConfigured()) {
       removePlaintextCatalogCache()
       if (ctx.identity.isVaultLocked()) return
       const env = readLegacyEncryptedEnvelope()
-      if (!env) return
-      try {
-        applyDecryptedLegacyPayload(ctx.identity.decryptAtRest?.(env))
-      } catch (err) {
-        logger.warn('catalog-cache.enc decrypt failed:', err?.message || err)
-      }
+      if (env) applyEncryptedLegacy(env)
       return
     }
     const plain = readLegacyPlaintext()
@@ -263,12 +261,7 @@ export function createCatalogCache(ctx, { storage, extraSources, registerCachedK
         if (locked) {
           legacyEncEnvelope = env
         } else {
-          try {
-            const dec = ctx.identity.decryptAtRest?.(env)
-            if (applyDecryptedLegacyPayload(dec)) forceReencryptAll = true
-          } catch (err) {
-            logger.warn('catalog-cache.enc decrypt failed:', err?.message || err)
-          }
+          if (applyEncryptedLegacy(env)) forceReencryptAll = true
         }
       }
     } else {

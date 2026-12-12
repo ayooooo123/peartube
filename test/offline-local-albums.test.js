@@ -9,8 +9,10 @@ import b4a from 'b4a'
 import CoreStorage from 'hypercore-storage'
 import createTestnet from 'hyperdht/testnet.js'
 import { createNode } from '../src/index.js'
-import { LOCAL_DB_CF } from '../src/node/local-db.js'
 import { createMediaSessionManager } from '../src/media-session.js'
+
+// The column family src/node/local-db.js mounts on the node's RocksDB; openers must list it.
+const LOCAL_DB_CF = 'peartube/local-db'
 
 const tmp = () => mkdtempSync(join(tmpdir(), 'peartube-offline-albums-test-'))
 
@@ -119,13 +121,16 @@ test('vault-configured client keeps followed downloaded album visible and playab
   )
   const inspectCs = new CoreStorage(join(phoneDir, 'corestore'), { columnFamilies: [LOCAL_DB_CF] })
   await inspectCs.ready()
-  let cfRaw = ''
+  let encRaw = ''
   try {
     const cf = inspectCs.rocks.columnFamily(LOCAL_DB_CF)
     const buf = await cf.get(b4a.from(`catalog/ch/${relayChannel}`))
-    assert.ok(buf, 'encrypted catalog/ch/<key> must be persisted in local-db when vault is configured')
-    cfRaw = b4a.toString(buf)
-    const env = JSON.parse(cfRaw)
+    assert.ok(
+      buf,
+      'encrypted catalog/ch/<key> must be persisted in local-db when vault is configured'
+    )
+    encRaw = b4a.toString(buf)
+    const env = JSON.parse(encRaw)
     assert.equal(env.version, 1)
     assert.equal(typeof env.nonce, 'string')
     assert.equal(typeof env.ct, 'string')
@@ -134,14 +139,14 @@ test('vault-configured client keeps followed downloaded album visible and playab
     await inspectCs.close()
   }
   assert.equal(
-    cfRaw.includes('System of a Down'),
+    encRaw.includes('System of a Down'),
     false,
-    'local-db catalog entry must not contain plaintext artist names'
+    'catalog-cache.enc must not contain plaintext artist names'
   )
   assert.equal(
-    cfRaw.includes('Toxicity'),
+    encRaw.includes('Toxicity'),
     false,
-    'local-db catalog entry must not contain plaintext album names'
+    'catalog-cache.enc must not contain plaintext album names'
   )
 
   // Cold-restart phone completely OFFLINE (relay is dead, no bootstrap peers) with vault locked first, then unlock.

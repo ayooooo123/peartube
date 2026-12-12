@@ -1,6 +1,6 @@
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { logger } from '#logger'
+import { clearStateFileBlock, readJsonState, writeJsonState } from '../state-file.js'
 
 const DHT_CACHE_FILE = 'dht-nodes.json'
 const MAX_DHT_NODES = 64
@@ -30,13 +30,13 @@ function sanitizeNodes(list) {
 
 export function loadDhtNodes(storageDir) {
   if (typeof storageDir !== 'string' || storageDir.length === 0) return []
+  const file = join(storageDir, DHT_CACHE_FILE)
   try {
-    const raw = readFileSync(join(storageDir, DHT_CACHE_FILE), 'utf8')
-    return sanitizeNodes(JSON.parse(raw))
+    const parsed = readJsonState(file, { onMissing: () => [] })
+    return sanitizeNodes(parsed)
   } catch (err) {
-    if (err?.code !== 'ENOENT') {
-      logger.debug('dht-cache load failed:', err?.message || err)
-    }
+    clearStateFileBlock(file)
+    logger.debug('dht-cache load failed:', err?.message || err)
     return []
   }
 }
@@ -47,11 +47,9 @@ export function saveDhtNodes(storageDir, dht) {
   try {
     const nodes = sanitizeNodes(dht.toArray({ limit: MAX_DHT_NODES }))
     if (nodes.length === 0) return 0
-    mkdirSync(storageDir, { recursive: true, mode: 0o700 })
     const file = join(storageDir, DHT_CACHE_FILE)
-    const tmp = `${file}.tmp`
-    writeFileSync(tmp, JSON.stringify(nodes), { mode: 0o600 })
-    renameSync(tmp, file)
+    clearStateFileBlock(file)
+    writeJsonState(file, nodes, { mode: 0o600, spaces: 0 })
     return nodes.length
   } catch (err) {
     logger.debug('dht-cache save failed:', err?.message || err)

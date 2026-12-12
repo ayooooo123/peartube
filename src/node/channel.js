@@ -4,7 +4,7 @@ import { makeApply, makeIsTrusted } from '../apply.js'
 import { HEX64, cleanText, decodeOp } from '../protocol.js'
 import { createLandingTracker } from './channel-landings.js'
 import { createChannelWriters } from './channel-writers.js'
-import { dryRunChannelOp } from './dry-run.js'
+import { channelAppendSkip } from './dry-run.js'
 import { logger } from '#logger'
 
 // Reads take a tracker's view as far as Autobee has applied it, waiting at most a second for more. A fresh
@@ -453,14 +453,9 @@ export async function createChannel(ctx) {
       !channel.writable && canClaim && idVault && op.type !== 'claim'
         ? { ...op, claim: idVault.signClaim(primaryKey, writerHex) }
         : op
-    const dry = await dryRunChannelOp(channel, payload, writerHex, {
-      optimistic: !channel.writable,
-      writable: channel.writable
-    })
-    if (!dry.ok || !dry.changed) {
-      logger.debug('channel append skipped by dry-run:', dry.reason || 'noop')
-      return { skipped: true, ok: dry.ok, changed: false, reason: dry.reason || 'noop' }
-    }
+    // An unadmitted writer has no role yet, so the dry-run would drop the write that Autobase holds for a grant.
+    const skipped = unadmitted ? null : await channelAppendSkip(channel, payload, writerHex)
+    if (skipped) return skipped
     if (op.type === 'announce' || op.type === 'source') channelHasEntries = true
     const before = channel.local.length
     await channel.append(b4a.from(JSON.stringify(payload)), { optimistic: !channel.writable })

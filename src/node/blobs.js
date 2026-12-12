@@ -1372,6 +1372,8 @@ export async function createBlobs(ctx) {
           blobGarbageCollectionPolicy: 2,
           bottommostLevelCompaction: full && !streaming ? 2 : 0
         })
+        // The catalog shares the WAL. Its memtable can still pin the old log after core compaction.
+        if (full) await ctx.localDb.flush()
       }
       const afterBytes = dbDiskBytes()
       return { beforeBytes, afterBytes, reclaimedBytes: Math.max(0, beforeBytes - afterBytes) }

@@ -32,9 +32,12 @@ export function createLifecycle(ctx) {
       ctx.life.suspended = true
       try {
         ctx.net.flushDhtCache?.()
+        await ctx.sources.flushCatalogCache?.()
+        await ctx.localDb?.suspend()
         await ctx.storage.flushWal?.()
         await ctx.storage.store.suspend()
       } catch (err) {
+        ctx.localDb?.resume()
         ctx.life.suspended = false
         throw err
       }
@@ -49,6 +52,7 @@ export function createLifecycle(ctx) {
     inOrder(async () => {
       if (ctx.life.closing || !ctx.life.suspended) return
       await ctx.storage.store.resume()
+      ctx.localDb?.resume()
       ctx.blobs.resume?.()
       await ctx.net.swarm.resume()
       ctx.life.suspended = false
@@ -65,8 +69,10 @@ export function createLifecycle(ctx) {
       await runCloseStep(errors, 'search', () => ctx.search.close())
       await runCloseStep(errors, 'magnetIndex', () => ctx.magnetIndex.close())
       await runCloseStep(errors, 'coreWatch', () => ctx.coreWatch?.())
+      await runCloseStep(errors, 'guards', () => ctx.guards?.destroy())
       if (ctx.life.suspended) {
         await runCloseStep(errors, 'store.resume', () => ctx.storage.store.resume())
+        ctx.localDb?.resume()
         ctx.life.suspended = false
       }
       await runCloseStep(errors, 'dhtCache', () => ctx.net.flushDhtCache?.())
@@ -78,6 +84,7 @@ export function createLifecycle(ctx) {
       await runCloseStep(errors, 'account', () => ctx.account.close())
       await runCloseStep(errors, 'sources', () => ctx.sources.close())
       await runCloseStep(errors, 'channel', () => ctx.channel.close())
+      await runCloseStep(errors, 'localDb', () => ctx.localDb?.close())
       // Only flush WAL and close Corestore when every corestore-holding subsystem closed cleanly;
       // closing the store underneath a failed child handle masks unclean relay exits.
       if (errors.length === 0) {

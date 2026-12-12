@@ -7,6 +7,7 @@ import os from 'node:os'
 import { join } from 'node:path'
 import { unlinkSync } from 'node:fs'
 import { logger } from '#logger'
+import { LOCAL_DB_CF } from './local-db.js'
 import { inspectStorageBreakdown } from './storage-breakdown.js'
 
 Hypercore.enable(Hypercore.SMALL_WANTS)
@@ -63,9 +64,10 @@ export async function createStorage(ctx) {
         partitionPinningTier: 0,
         unpartitionedPinningTier: 0,
         optimizeFiltersForMemory: true,
-        treeCache: { maxSize: 512 }
+        treeCache: { maxSize: 512 },
+        columnFamilies: [LOCAL_DB_CF]
       }
-    : undefined
+    : { columnFamilies: [LOCAL_DB_CF] }
   let coreStorage = new CoreStorage(csDir, storageOpts)
   let store = new Corestore(coreStorage, { suspend: true })
   try {
@@ -88,8 +90,12 @@ export async function createStorage(ctx) {
 
   async function flushWal() {
     if (coreStorage.closed) return
-    if (typeof coreStorage.db?.flushWAL === 'function') await coreStorage.db.flushWAL()
-    else await coreStorage.flush()
+    try {
+      if (typeof coreStorage.db?.flushWAL === 'function') await coreStorage.db.flushWAL()
+      else if (typeof coreStorage.flush === 'function') await coreStorage.flush()
+    } catch (err) {
+      logger.debug('storage flushWal failed:', err?.message || err)
+    }
   }
   async function usage() {
     if (ctx.life.closing || coreStorage.closed || !coreStorage.db) return null

@@ -13,6 +13,7 @@ import Hyperswarm from 'hyperswarm'
 import b4a from 'b4a'
 import { createNode } from '../src/index.js'
 import { makeApply } from '../src/apply.js'
+const LOCAL_DB_CF = 'peartube/local-db'
 import { deriveIdentity, deriveIdentityFromSeed } from '../src/mnemonic.js'
 
 const tmp = () => mkdtempSync(join(tmpdir(), 'peartube-test-'))
@@ -78,7 +79,7 @@ async function blockHashes(core) {
 }
 
 function openStore(dir) {
-  return new Corestore(new CoreStorage(join(dir, 'corestore')))
+  return new Corestore(new CoreStorage(join(dir, 'corestore'), { columnFamilies: [LOCAL_DB_CF] }))
 }
 
 test("rebuild-view replays the owner's oplog with the current apply, keeps the oplog, and restamps the rebuilt view", async (t) => {
@@ -102,6 +103,10 @@ test("rebuild-view replays the owner's oplog with the current apply, keeps the o
 
   const storeOld = openStore(dirA)
   await storeOld.ready()
+  const local = storeOld.storage.rocks.columnFamily(LOCAL_DB_CF)
+  const marker = await local.get(b4a.from('meta/legacy_imported'))
+  await local.close()
+  assert.deepEqual(marker, b4a.from('1'), 'the founding node completed local catalog migration')
   const chan = storeOld
     .namespace(`channel:${tracker}`)
     .get({ key: b4a.from(tracker, 'hex'), active: false })
@@ -230,6 +235,13 @@ test("rebuild-view replays the owner's oplog with the current apply, keeps the o
     fastForward: false
   })
   await aCheck.ready()
+  const rebuiltLocal = storeA.storage.rocks.columnFamily(LOCAL_DB_CF)
+  assert.deepEqual(
+    await rebuiltLocal.get(b4a.from('meta/legacy_imported')),
+    marker,
+    'rebuild preserved local DB state'
+  )
+  await rebuiltLocal.close()
   await aCheck.update()
   assert.deepEqual(await dump(aCheck), reference)
   assert.equal(aCheck.local.length, oplogLength + 1)

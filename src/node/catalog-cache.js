@@ -1,17 +1,72 @@
-// Persists channel catalog snapshots (primary + followed channels) so locally downloaded media
-// remains visible and playable offline across restarts. Uses plaintext catalog-cache.json when
-// no Recovery Vault is configured, and encrypted catalog-cache.enc (VMK AEAD) when Vault is active.
+// Persists channel catalog snapshots (primary + followed channels) incrementally in the shared
+// RocksDB local-db column family under `catalog/ch/<channelKey>` and `catalog/primary`.
+// Encrypts every CF value with VMK AEAD when Recovery Vault is configured, and migrates legacy
+// catalog-cache.json / catalog-cache.enc files on first boot.
+import b4a from 'b4a'
 import { existsSync, unlinkSync } from 'node:fs'
+import { clearStateFileBlock, readJsonState, writeJsonState } from '../state-file.js'
 import { join } from 'node:path'
-import { decodeOp } from '../protocol.js'
+import { logger } from '#logger'
+import { HEX64, decodeOp } from '../protocol.js'
 import { indexChannelRecords } from './sources-view.js'
 import { isStreamableAnnounce } from './catalog.js'
-import { clearStateFileBlock, readJsonState, writeJsonState } from '../state-file.js'
-import { logger } from '#logger'
+
+const IMPORTED = 'meta/legacy_imported'
+const CATALOG_PREFIX = 'catalog/'
+const CHANNEL_PREFIX = 'catalog/ch/'
+const PRIMARY_KEY = 'catalog/primary'
+
+function isEncryptedEnvelope(obj) {
+  return Boolean(
+    obj &&
+    typeof obj === 'object' &&
+    typeof obj.nonce === 'string' &&
+    typeof obj.ct === 'string' &&
+    !Array.isArray(obj.entries)
+  )
+}
+
+function parseJsonSafe(raw) {
+  if (!raw) return null
+  try {
+    const str = typeof raw === 'string' ? raw : b4a.toString(raw)
+    return JSON.parse(str)
+  } catch {
+    return null
+  }
+}
+
+function buildChannelSnapshot(src) {
+  return {
+    syncedAt: src.syncedAt || 0,
+    viewKey: src.viewKey || '',
+    viewVersion: Number.isInteger(src.viewVersion) ? src.viewVersion : -1,
+    viewFork: Number.isInteger(src.viewFork) && src.viewFork >= 0 ? src.viewFork : 0,
+    entries: src.entries.map((it) => [it.sub, it.entry]),
+    discovered: src.discovered
+  }
+}
 
 export function createCatalogCache(ctx, { storage, extraSources, registerCachedKeys }) {
   const catalogCacheFile = join(storage, 'catalog-cache.json')
   const catalogCacheEncFile = join(storage, 'catalog-cache.enc')
+  let writing = Promise.resolve()
+  let firstFailure = null
+  let markImported = false
+
+  let savedCatalog = {}
+  let savedPrimary = null
+  const encryptedCatalog = new Map()
+  let encryptedPrimary = null
+  let legacyEncEnvelope = null
+  const plaintextCfKeys = new Set()
+
+  const dirtyChannels = new Set()
+  const deletedChannels = new Set()
+  let dirtyPrimary = false
+  let forceReencryptAll = false
+  let catalogSaveTimer = null
+  let legacyFileDirty = false
 
   function removePlaintextCatalogCache() {
     try {
@@ -39,41 +94,57 @@ export function createCatalogCache(ctx, { storage, extraSources, registerCachedK
     }
   }
 
-  function loadPayload() {
-    if (ctx.identity.isVaultConfigured()) {
-      removePlaintextCatalogCache()
-      if (ctx.identity.isVaultLocked()) return { channels: {}, primary: null }
-      const envelope = readDerivedCache(catalogCacheEncFile)
-      if (!envelope) return { channels: {}, primary: null }
-      try {
-        const decrypted = ctx.identity.decryptAtRest?.(envelope)
-        if (decrypted && typeof decrypted === 'object') {
-          return {
-            channels:
-              decrypted.channels && typeof decrypted.channels === 'object'
-                ? decrypted.channels
-                : {},
-            primary:
-              decrypted.primary && typeof decrypted.primary === 'object' ? decrypted.primary : null
-          }
-        }
-      } catch (err) {
-        logger.warn('catalog-cache.enc decrypt failed:', err?.message || err)
-      }
-      return { channels: {}, primary: null }
-    }
+  function readLegacyPlaintext() {
     const parsed = readDerivedCache(catalogCacheFile)
-    if (!parsed) return { channels: {}, primary: null }
+    if (!parsed) return null
     return {
       channels: parsed.channels && typeof parsed.channels === 'object' ? parsed.channels : {},
       primary: parsed.primary && typeof parsed.primary === 'object' ? parsed.primary : null
     }
   }
 
-  let savedPayload = loadPayload()
-  let savedCatalog = savedPayload.channels
-  let catalogSaveTimer = null
-  let catalogCacheDirty = false
+  function readLegacyEncryptedEnvelope() {
+    const env = readDerivedCache(catalogCacheEncFile)
+    return isEncryptedEnvelope(env) ? env : null
+  }
+
+  function applyDecryptedLegacyPayload(decrypted) {
+    if (!decrypted || typeof decrypted !== 'object') return false
+    const channels =
+      decrypted.channels && typeof decrypted.channels === 'object' ? decrypted.channels : {}
+    const primary =
+      decrypted.primary && typeof decrypted.primary === 'object' ? decrypted.primary : null
+    let found = false
+    for (const [key, snap] of Object.entries(channels)) {
+      const k = key.trim().toLowerCase()
+      if (HEX64.test(k) && snap && typeof snap === 'object') {
+        savedCatalog[k] = snap
+        dirtyChannels.add(k)
+        found = true
+      }
+    }
+    if (primary) {
+      savedPrimary = primary
+      dirtyPrimary = true
+      found = true
+    }
+    return found
+  }
+
+  function loadLegacySyncFallback() {
+    if (ctx.identity.isVaultConfigured()) {
+      removePlaintextCatalogCache()
+      if (ctx.identity.isVaultLocked()) return
+      const env = readLegacyEncryptedEnvelope()
+      const decrypted = env ? ctx.identity.decryptAtRest?.(env) : null
+      applyDecryptedLegacyPayload(decrypted)
+      return
+    }
+    const plain = readLegacyPlaintext()
+    if (!plain) return
+    savedCatalog = plain.channels
+    savedPrimary = plain.primary
+  }
 
   function hydrateSource(src, cached = savedCatalog[src.key]) {
     if (!cached || !Array.isArray(cached.entries)) return false
@@ -81,9 +152,7 @@ export function createCatalogCache(ctx, { storage, extraSources, registerCachedK
     for (const pair of cached.entries) {
       if (Array.isArray(pair) && typeof pair[0] === 'string' && pair[1]?.type === 'announce') {
         const op = decodeOp(JSON.stringify(pair[1]))
-        if (isStreamableAnnounce(op)) {
-          entriesList.push({ sub: pair[0], entry: op })
-        }
+        if (isStreamableAnnounce(op)) entriesList.push({ sub: pair[0], entry: op })
       }
     }
     indexChannelRecords(src, entriesList, Array.isArray(cached.discovered) ? cached.discovered : [])
@@ -104,7 +173,7 @@ export function createCatalogCache(ctx, { storage, extraSources, registerCachedK
     return true
   }
 
-  function hydratePrimary(primarySnap = savedPayload.primary) {
+  function hydratePrimary(primarySnap = savedPrimary) {
     if (!primarySnap || primarySnap.key !== ctx.channel.primaryKey) return false
     if (!Array.isArray(primarySnap.entries) || ctx.channel.primaryCache.entries.length > 0) {
       return false
@@ -129,36 +198,203 @@ export function createCatalogCache(ctx, { storage, extraSources, registerCachedK
     return true
   }
 
-  hydratePrimary(savedPayload.primary)
+  function ingestCfRow(row, useVault, locked) {
+    const parsed = parseJsonSafe(row.value)
+    if (!parsed || typeof parsed !== 'object') return
+    const isPrimary = row.key === PRIMARY_KEY
+    const chKey = row.key.startsWith(CHANNEL_PREFIX) ? row.key.slice(CHANNEL_PREFIX.length) : ''
+    if (!isPrimary && !HEX64.test(chKey)) return
 
-  function flush() {
-    if (catalogSaveTimer) {
-      clearTimeout(catalogSaveTimer)
-      catalogSaveTimer = null
+    if (isEncryptedEnvelope(parsed)) {
+      if (isPrimary) encryptedPrimary = parsed
+      else encryptedCatalog.set(chKey, parsed)
+      if (!useVault || locked) return
+      const dec = ctx.identity.decryptAtRest?.(parsed)
+      if (!dec || typeof dec !== 'object') return
+      if (isPrimary) savedPrimary = dec
+      else savedCatalog[chKey] = dec
+      return
     }
+
+    plaintextCfKeys.add(row.key)
+    if (useVault) {
+      if (!locked) {
+        if (isPrimary) {
+          savedPrimary = parsed
+          dirtyPrimary = true
+        } else {
+          savedCatalog[chKey] = parsed
+          dirtyChannels.add(chKey)
+        }
+      }
+      return
+    }
+    if (isPrimary) savedPrimary = parsed
+    else savedCatalog[chKey] = parsed
+  }
+
+  async function ready() {
+    if (!ctx.localDb) return
+    const useVault = ctx.identity.isVaultConfigured()
+    const locked = ctx.identity.isVaultLocked()
+    if (useVault) removePlaintextCatalogCache()
+
+    const rows = await ctx.localDb.scanPrefix(CATALOG_PREFIX)
+    const imported = await ctx.localDb.get(IMPORTED)
+    if (rows.length > 0 || imported) {
+      for (const row of rows) ingestCfRow(row, useVault, locked)
+      // Never leave plaintext CF records on disk when vault is configured and locked.
+      if (useVault && locked && plaintextCfKeys.size > 0) {
+        const dels = [...plaintextCfKeys].map((key) => ({ type: 'del', key }))
+        plaintextCfKeys.clear()
+        await ctx.localDb.batch(dels)
+      }
+      if (!imported) await ctx.localDb.put(IMPORTED, '1')
+      hydratePrimary(savedPrimary)
+      return
+    }
+
+    // One-time automatic migration from legacy disk files when local-db has no catalog/ keys yet.
+    if (useVault) {
+      const env = readLegacyEncryptedEnvelope()
+      if (env) {
+        if (locked) {
+          legacyEncEnvelope = env
+        } else {
+          const dec = ctx.identity.decryptAtRest?.(env)
+          if (applyDecryptedLegacyPayload(dec)) forceReencryptAll = true
+        }
+      }
+    } else {
+      const plain = readLegacyPlaintext()
+      if (plain) applyDecryptedLegacyPayload(plain)
+    }
+    hydratePrimary(savedPrimary)
+    if (legacyEncEnvelope) return
+    if (dirtyChannels.size || dirtyPrimary) {
+      markImported = true
+      await flush()
+    } else {
+      await ctx.localDb.put(IMPORTED, '1')
+    }
+  }
+
+  function serializeRecord(snap, useVault) {
+    if (!useVault) return { raw: JSON.stringify(snap), env: null }
+    const enc = ctx.identity.encryptAtRest?.(snap)
+    if (!enc) return null
+    const env = { version: 1, nonce: enc.nonce, ct: enc.ct }
+    return { raw: JSON.stringify(env), env }
+  }
+
+  function collectBatchOps({ forceAll = false } = {}) {
     const useVault = ctx.identity.isVaultConfigured()
     if (useVault) {
       removePlaintextCatalogCache()
       if (ctx.identity.isVaultLocked()) {
-        catalogCacheDirty = false
+        dirtyChannels.clear()
+        deletedChannels.clear()
+        dirtyPrimary = false
+        return []
+      }
+    }
+
+    const rewriteAll = forceAll || forceReencryptAll
+    const ops = []
+    const writtenKeys = new Set()
+
+    for (const k of deletedChannels) {
+      const cfKey = `${CHANNEL_PREFIX}${k}`
+      ops.push({ type: 'del', key: cfKey })
+      writtenKeys.add(cfKey)
+      plaintextCfKeys.delete(cfKey)
+      encryptedCatalog.delete(k)
+    }
+
+    const keysToWrite = rewriteAll
+      ? new Set([...dirtyChannels, ...extraSources.keys(), ...Object.keys(savedCatalog)])
+      : new Set(dirtyChannels)
+
+    for (const k of keysToWrite) {
+      if (deletedChannels.has(k)) continue
+      const src = extraSources.get(k)
+      const snap = src?.hydrated ? buildChannelSnapshot(src) : savedCatalog[k]
+      if (!snap) continue
+      const encoded = serializeRecord(snap, useVault)
+      if (!encoded) return []
+      const cfKey = `${CHANNEL_PREFIX}${k}`
+      savedCatalog[k] = snap
+      if (encoded.env) {
+        encryptedCatalog.set(k, encoded.env)
+        plaintextCfKeys.delete(cfKey)
+      } else {
+        plaintextCfKeys.add(cfKey)
+      }
+      ops.push({ type: 'put', key: cfKey, value: encoded.raw })
+      writtenKeys.add(cfKey)
+    }
+
+    if (dirtyPrimary || rewriteAll) {
+      const primaryEntries = ctx.channel.primaryCache.entries
+      const primary =
+        dirtyPrimary || primaryEntries.length > 0
+          ? {
+              key: ctx.channel.primaryKey,
+              syncedAt: Date.now(),
+              entries: primaryEntries.map((it) => [it.sub, it.entry]),
+              discovered: ctx.channel.primaryCache.discovered || []
+            }
+          : savedPrimary
+      if (primary) {
+        const encoded = serializeRecord(primary, useVault)
+        if (!encoded) return []
+        savedPrimary = primary
+        if (encoded.env) {
+          encryptedPrimary = encoded.env
+          plaintextCfKeys.delete(PRIMARY_KEY)
+        } else {
+          plaintextCfKeys.add(PRIMARY_KEY)
+        }
+        savedPrimary = primary
+        ops.push({ type: 'put', key: PRIMARY_KEY, value: encoded.raw })
+        writtenKeys.add(PRIMARY_KEY)
+      }
+    }
+
+    if (useVault && plaintextCfKeys.size > 0) {
+      for (const stalePlainKey of [...plaintextCfKeys]) {
+        if (!writtenKeys.has(stalePlainKey)) {
+          ops.push({ type: 'del', key: stalePlainKey })
+          plaintextCfKeys.delete(stalePlainKey)
+        }
+      }
+    }
+
+    if (markImported) {
+      ops.push({ type: 'put', key: IMPORTED, value: '1' })
+      markImported = false
+    }
+    dirtyChannels.clear()
+    deletedChannels.clear()
+    dirtyPrimary = false
+    forceReencryptAll = false
+    return ops
+  }
+
+  function flushLegacyFiles() {
+    const useVault = ctx.identity.isVaultConfigured()
+    if (useVault) {
+      removePlaintextCatalogCache()
+      if (ctx.identity.isVaultLocked()) {
+        legacyFileDirty = false
         return
       }
     }
-    if (!catalogCacheDirty && (!useVault || existsSync(catalogCacheEncFile))) return
-    catalogCacheDirty = false
+    if (!legacyFileDirty && (!useVault || existsSync(catalogCacheEncFile))) return
+    legacyFileDirty = false
     try {
-      const channels = {}
-      for (const [k, s] of extraSources) {
-        if (!s.hydrated) continue
-        channels[k] = {
-          syncedAt: s.syncedAt || 0,
-          viewKey: s.viewKey || '',
-          viewVersion: Number.isInteger(s.viewVersion) ? s.viewVersion : -1,
-          viewFork: Number.isInteger(s.viewFork) && s.viewFork >= 0 ? s.viewFork : 0,
-          entries: s.entries.map((it) => [it.sub, it.entry]),
-          discovered: s.discovered
-        }
-      }
+      const channels = { ...savedCatalog }
+      for (const [k, s] of extraSources) if (s.hydrated) channels[k] = buildChannelSnapshot(s)
       const primaryEntries = ctx.channel.primaryCache.entries
       const primary =
         primaryEntries.length > 0
@@ -168,7 +404,7 @@ export function createCatalogCache(ctx, { storage, extraSources, registerCachedK
               entries: primaryEntries.map((it) => [it.sub, it.entry]),
               discovered: ctx.channel.primaryCache.discovered || []
             }
-          : savedPayload.primary
+          : savedPrimary
       const payload = primary ? { version: 1, channels, primary } : { version: 1, channels }
       if (useVault) {
         const enc = ctx.identity.encryptAtRest?.(payload)
@@ -186,28 +422,90 @@ export function createCatalogCache(ctx, { storage, extraSources, registerCachedK
     }
   }
 
-  function scheduleSave() {
-    catalogCacheDirty = true
-    if (ctx.life.closing || catalogSaveTimer) return
-    catalogSaveTimer = setTimeout(flush, 5_000)
+  // Capture while the vault key is still available. A lock, suspend or close must drain every
+  // earlier batch, including one already issued by the timer. Never let a late put undo a delete.
+  function flush({ forceAll = false } = {}) {
+    clearTimeout(catalogSaveTimer)
+    catalogSaveTimer = null
+    if (!ctx.localDb) return flushLegacyFiles()
+    const ops = collectBatchOps({ forceAll })
+    if (ops.length) {
+      writing = writing
+        .then(() => ctx.localDb.batch(ops))
+        .catch((err) => {
+          firstFailure ??= err
+          logger.warn('catalog projection write failed:', err?.message || err)
+        })
+    }
+    return writing.then(() => {
+      if (firstFailure) throw firstFailure
+    })
+  }
+
+  function scheduleSave(target) {
+    if (target === 'primary') {
+      dirtyPrimary = true
+    } else if (typeof target === 'string' && target.length > 0) {
+      deletedChannels.delete(target)
+      dirtyChannels.add(target)
+    } else {
+      for (const [k, s] of extraSources) {
+        if (s.hydrated) dirtyChannels.add(k)
+      }
+      if (ctx.channel.primaryCache.entries.length > 0 || savedPrimary) dirtyPrimary = true
+    }
+    legacyFileDirty = true
+    if (ctx.life.closing || ctx.life.suspended || catalogSaveTimer) return
+    catalogSaveTimer = setTimeout(() => {
+      catalogSaveTimer = null
+      if (!ctx.life.suspended)
+        flush()?.catch((err) => logger.warn('catalog timer failed:', err?.message || err))
+    }, 5_000)
     catalogSaveTimer.unref?.()
   }
 
+  const unsubVaultSetup = ctx.identity.onVaultSetup?.(() => {
+    removePlaintextCatalogCache()
+    forceReencryptAll = true
+    scheduleSave()
+  })
+
   const unsubVaultLock = ctx.identity.onVaultLock(() => {
-    // Flush encrypted catalog-cache.enc while VMK is still unlocked (lockListeners run before vault.lock()).
-    flush()
     if (catalogSaveTimer) {
       clearTimeout(catalogSaveTimer)
       catalogSaveTimer = null
     }
-    catalogCacheDirty = false
     removePlaintextCatalogCache()
+    // Keep a rollback snapshot only at lock/close, not on every incremental update.
+    flushLegacyFiles()
+    if (ctx.localDb)
+      flush({ forceAll: true }).catch((err) =>
+        logger.warn('catalog lock failed:', err?.message || err)
+      )
   })
 
   const unsubVaultUnlock = ctx.identity.onVaultUnlock?.(() => {
-    savedPayload = loadPayload()
-    savedCatalog = savedPayload.channels
-    let changed = hydratePrimary(savedPayload.primary)
+    if (!ctx.localDb) {
+      loadLegacySyncFallback()
+    } else {
+      if (legacyEncEnvelope) {
+        const dec = ctx.identity.decryptAtRest?.(legacyEncEnvelope)
+        if (dec) {
+          legacyEncEnvelope = null
+          markImported = true
+          if (applyDecryptedLegacyPayload(dec)) forceReencryptAll = true
+        }
+      }
+      if (encryptedPrimary) {
+        const dec = ctx.identity.decryptAtRest?.(encryptedPrimary)
+        if (dec && typeof dec === 'object') savedPrimary = dec
+      }
+      for (const [k, env] of encryptedCatalog) {
+        const dec = ctx.identity.decryptAtRest?.(env)
+        if (dec && typeof dec === 'object') savedCatalog[k] = dec
+      }
+    }
+    let changed = hydratePrimary(savedPrimary)
     for (const [k, s] of extraSources) {
       if (s.hydrated) continue
       if (hydrateSource(s, savedCatalog[k])) {
@@ -219,17 +517,33 @@ export function createCatalogCache(ctx, { storage, extraSources, registerCachedK
       ctx.channel.bumpView()
       ctx.update()
     }
+    if (markImported || forceReencryptAll || dirtyChannels.size > 0 || dirtyPrimary) scheduleSave()
   })
 
   function deleteChannel(key) {
     delete savedCatalog[key]
+    encryptedCatalog.delete(key)
+    dirtyChannels.delete(key)
+    deletedChannels.add(key)
+    legacyFileDirty = true
   }
 
-  function close() {
+  async function close() {
     unsubVaultLock?.()
     unsubVaultUnlock?.()
-    flush()
+    unsubVaultSetup?.()
+    if (catalogSaveTimer) {
+      clearTimeout(catalogSaveTimer)
+      catalogSaveTimer = null
+    }
+    await flush()
+    if (ctx.localDb) flushLegacyFiles()
   }
 
-  return { hydrateSource, deleteChannel, flush, scheduleSave, close }
+  if (!ctx.localDb) {
+    loadLegacySyncFallback()
+    hydratePrimary(savedPrimary)
+  }
+
+  return { ready, hydrateSource, deleteChannel, flush, scheduleSave, close }
 }

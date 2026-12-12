@@ -1052,9 +1052,20 @@ test(
 
     // Downgrade that remote cached blob core record to version=1 and ensure cache-lru.json tracks it.
     const Corestore = req('corestore')
-    const rawStore = new Corestore(join(viewerDir, 'corestore'))
+    const CoreStorage = req('hypercore-storage')
+    const rawStore = new Corestore(
+      new CoreStorage(join(viewerDir, 'corestore'), { columnFamilies: ['peartube/local-db'] })
+    )
     await rawStore.ready()
     try {
+      const local = rawStore.storage.rocks.columnFamily('peartube/local-db')
+      const marker = await local.get(Buffer.from('meta/legacy_imported'))
+      await local.close()
+      assert.deepEqual(
+        marker,
+        Buffer.from('1'),
+        'cold catalog was initialized alongside the legacy cache'
+      )
       const v1RemoteDisc = hypercoreCrypto.discoveryKey(Buffer.from(pubV1.blobs, 'hex'))
       const rv = new StorageView()
       const rrx = new CorestoreRX(rawStore.storage.db, rv)
@@ -1090,9 +1101,18 @@ test(
     // Verify the cleared legacy v1 core actually has 0 blocks on disk after restart.
     await viewer.close()
     viewer = null
-    const verifyV1Store = new Corestore(join(viewerDir, 'corestore'))
+    const verifyV1Store = new Corestore(
+      new CoreStorage(join(viewerDir, 'corestore'), { columnFamilies: ['peartube/local-db'] })
+    )
     await verifyV1Store.ready()
     try {
+      const local = verifyV1Store.storage.rocks.columnFamily('peartube/local-db')
+      assert.deepEqual(
+        await local.get(Buffer.from('meta/legacy_imported')),
+        Buffer.from('1'),
+        'clearCache retained the catalog marker'
+      )
+      await local.close()
       const verifyV1Core = verifyV1Store.get({
         key: Buffer.from(pubV1.blobs, 'hex'),
         active: false

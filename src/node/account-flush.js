@@ -1,3 +1,5 @@
+import { logger } from '#logger'
+
 // Drains sealed-pending offline account writes once the vault unlocks and the Account Autobee is writable.
 export const WORKLET_ACCOUNT_STORAGE_OPTS = {
   writeBufferSize: 4 * 1024 * 1024,
@@ -76,4 +78,25 @@ export function createAccountFlush(ctx, { canFlush, put, del }) {
   }
 
   return { scheduleFlush }
+}
+
+export function announceAccountWakeup(accountWakeup, accountBee) {
+  if (!accountWakeup || !accountBee) return
+  const hint = [{ key: accountBee.local.key, length: accountBee.local.length }]
+  for (const session of accountWakeup.getSessions(accountBee.key, {
+    discoveryKey: accountBee.discoveryKey
+  })) {
+    for (const peer of session.peers) {
+      try {
+        session.announce(peer, hint)
+      } catch (err) {
+        logger.debug('account wakeup announce failed:', err?.message || err)
+      }
+    }
+    try {
+      session.broadcastLookup()
+    } catch (err) {
+      logger.debug('account wakeup lookup failed:', err?.message || err)
+    }
+  }
 }

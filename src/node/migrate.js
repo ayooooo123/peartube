@@ -20,6 +20,7 @@ import {
   readFoundedFromDir,
   streamCoreRange
 } from './migrate-helpers.js'
+import { LOCAL_DB_CF } from './local-db.js'
 import { logger } from '#logger'
 
 const MIGRATION_MARKER_VERSION = 2
@@ -288,10 +289,10 @@ async function migrateLegacyDir(ctx, legacyDir, existing, migratedChannels, forc
   }
 
   const { founded, errors: foundedErrors } = readFoundedFromDir(legacyDir)
-  const coreStorage = new CoreStorage(
-    csDir,
-    ctx.opts.worklet ? WORKLET_READ_STORAGE_OPTS : undefined
-  )
+  const coreStorage = new CoreStorage(csDir, {
+    ...(ctx.opts.worklet ? WORKLET_READ_STORAGE_OPTS : {}),
+    columnFamilies: [LOCAL_DB_CF]
+  })
   const oldStore = new Corestore(coreStorage)
   let hadFailure = foundedErrors.length > 0
   let unmigrated = 0

@@ -168,6 +168,12 @@ android {
     namespace = "com.peartube.receiver"
     compileSdk = 36
 
+    testOptions {
+        unitTests.all {
+            it.systemProperty("robolectric.dependency.repo.url", "https://repo.maven.apache.org/maven2")
+        }
+    }
+
     defaultConfig {
         applicationId = "com.peartube.receiver"
         minSdk = 29

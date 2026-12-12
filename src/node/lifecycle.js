@@ -45,6 +45,7 @@ export function createLifecycle(ctx) {
       ctx.magnetIndex.suspend()
       await ctx.account.suspend()
       await ctx.blobs.suspend?.()
+      await ctx.net.channelSlots?.suspend()
       await ctx.net.swarm.suspend()
     })
 
@@ -55,6 +56,7 @@ export function createLifecycle(ctx) {
       ctx.localDb?.resume()
       ctx.blobs.resume?.()
       await ctx.net.swarm.resume()
+      ctx.net.channelSlots?.resume()
       ctx.life.suspended = false
       await ctx.account.resume()
     })

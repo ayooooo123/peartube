@@ -17,7 +17,7 @@ export function contentBucketTopic(sha256Hex) {
   if (typeof sha256Hex !== 'string' || !HEX64_CI.test(sha256Hex))
     throw new Error('Expected a 64-character hex SHA-256 digest')
   return hypercoreCrypto.hash(
-    b4a.from(`peartube/content-bucket/v1/${sha256Hex.slice(0, 2).toLowerCase()}`)
+    b4a.from(`peartube/content-bucket/v1/${sha256Hex.slice(0, 2).toLowerCase()}`),
   )
 }
 
@@ -27,7 +27,7 @@ export async function createNetwork(ctx) {
     privateHost = null,
     dhtPort,
     privateRouting = false,
-    relayThrough = null
+    relayThrough = null,
   } = ctx.opts
   const { allowedPeers = null, worklet: isWorklet = false, keyPair = null } = ctx.opts
 
@@ -49,8 +49,8 @@ export async function createNetwork(ctx) {
     Boolean(
       keyBuf &&
       [...lanPeers].some(
-        (c) => !c.destroyed && c.remotePublicKey && b4a.equals(c.remotePublicKey, keyBuf)
-      )
+        (c) => !c.destroyed && c.remotePublicKey && b4a.equals(c.remotePublicKey, keyBuf),
+      ),
     )
   // Never feed LAN peers into Hyperswarm's firewall: Hyperswarm bans rejected keys for life (`peerInfo.ban(true)`),
   // blinding cellular handoff once Wi-Fi drops; duplicate public sockets get destroyed cleanly on open instead.
@@ -73,6 +73,7 @@ export async function createNetwork(ctx) {
       .catch(() => {})
   // Every replication connection, public swarm and LAN alike, for plugins that act per peer.
   const peerConns = new Set()
+  let allowLate = () => true
   const peerInfos = new Map() // conn -> peerInfo (for topic updates on already-open connections)
   const connListeners = new Set()
   ctx.replication.registerTopic(SEARCH_TOPIC, 'search')
@@ -85,7 +86,10 @@ export async function createNetwork(ctx) {
     peerConns.add(conn)
     if (peerInfo) {
       peerInfos.set(conn, peerInfo)
-      const onTopic = (topic) => ctx.replication.grantTopicsOnConn(conn, [topic])
+      const onTopic = (topic) => {
+        if (path === traffic.lan || allowLate(topic))
+          ctx.replication.grantTopicsOnConn(conn, [topic])
+      }
       peerInfo.on?.('topic', onTopic)
       conn.once('close', () => peerInfo.off?.('topic', onTopic))
     }
@@ -117,7 +121,7 @@ export async function createNetwork(ctx) {
         allowLoopback: privateOpts.allowLoopback,
         resolveAddress: privateOpts.resolveAddress,
         firewall,
-        keyPair: keyPair || undefined
+        keyPair: keyPair || undefined,
       })
     : new Hyperswarm({
         maxParallel: 16,
@@ -127,7 +131,7 @@ export async function createNetwork(ctx) {
         port: dhtPort || [0, 0],
         firewall,
         keyPair: keyPair || undefined,
-        relayThrough: relayKeys
+        relayThrough: relayKeys,
       })
   const flushDhtCache = () =>
     !isPrivate && !bootstrap ? saveDhtNodes(ctx.opts.storage, swarm.dht) : 0
@@ -159,10 +163,13 @@ export async function createNetwork(ctx) {
     if (isPrivate) ctx.channel.channel.update().catch(() => {})
   })
   swarm.on('update', () => {
-    for (const [conn, info] of peerInfos) ctx.replication.grantScopeOnPeerTopics(conn, info)
+    for (const [conn, info] of peerInfos) {
+      if (isPrivate || lanPeers.has(conn)) ctx.replication.grantScopeOnPeerTopics(conn, info)
+      else ctx.replication.grantTopicsOnConn(conn, info.topics?.filter(allowLate))
+    }
   })
   swarm.on('peer-topic', (conn, topic) => {
-    ctx.replication.grantTopicsOnConn(conn, [topic])
+    if (allowLate(topic)) ctx.replication.grantTopicsOnConn(conn, [topic])
   })
   swarm.on('source-join', (id, keyBuf) => {
     ctx.replication.registerTopic(hypercoreCrypto.discoveryKey(keyBuf), scopeOfOverlayId(id))
@@ -185,9 +192,10 @@ export async function createNetwork(ctx) {
     swarm,
     isPrivate,
     getLan: () => lan,
-    contentBucketTopic
+    contentBucketTopic,
   })
 
+  allowLate = topics.allowLate
   let refreshTimer = null
 
   async function setLan(factory) {
@@ -252,7 +260,7 @@ export async function createNetwork(ctx) {
       swarm.listen().catch(() => {})
     }
     await setLan(createLan).catch((err) =>
-      console.error('LAN discovery did not start: ' + (err?.message || err))
+      console.error('LAN discovery did not start: ' + (err?.message || err)),
     )
     ctx.undo.push(() => lan?.destroy())
   }
@@ -272,6 +280,7 @@ export async function createNetwork(ctx) {
     clearInterval(refreshTimer)
     refreshTimer = null
     clearInterval(topics.api.rotateTimer)
+    await topics.api.channelSlots?.close()
     await lan?.destroy()
     lan = null
     await destroySwarm()
@@ -312,13 +321,13 @@ export async function createNetwork(ctx) {
         rxBytes,
         txBytes,
         downBps: path.downBps,
-        upBps: path.upBps
+        upBps: path.upBps,
       }
     }
     const routes = {
       private: measure(traffic.private, isPrivate ? swarm.connections : null),
       public: measure(traffic.public, isPrivate ? null : swarm.connections),
-      lan: measure(traffic.lan, lanPeers)
+      lan: measure(traffic.lan, lanPeers),
     }
     const rxBytes = routes.private.rxBytes + routes.public.rxBytes + routes.lan.rxBytes
     const txBytes = routes.private.txBytes + routes.public.txBytes + routes.lan.txBytes
@@ -337,7 +346,7 @@ export async function createNetwork(ctx) {
       upBps,
       contributingPeers,
       rtt: rttCount ? Math.round(rttSum / rttCount) : 0,
-      retransmits
+      retransmits,
     }
   }
 
@@ -390,6 +399,6 @@ export async function createNetwork(ctx) {
     },
     get upBps() {
       return upBps
-    }
+    },
   }
 }

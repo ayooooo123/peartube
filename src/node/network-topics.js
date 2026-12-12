@@ -1,4 +1,5 @@
 import hypercoreCrypto from 'hypercore-crypto'
+import { channelSlots } from './channel-slots.js'
 import b4a from 'b4a'
 import { HEX64, str } from '../protocol.js'
 
@@ -23,16 +24,36 @@ export async function createNetworkTopics(ctx, { swarm, isPrivate, getLan, conte
   const lastOverlayRefresh = new Map()
 
   const overlayDiscKeys = new Map() // id -> discKey
+  const slots = isPrivate ? null : channelSlots(swarm)
+  if (slots) ctx.undo.push(() => slots.close())
+  function allowLate(topic) {
+    if (!slots) return true
+    const hex = b4a.toString(topic, 'hex')
+    return (
+      !ctx.life.closing &&
+      (slots.allows(hex) ||
+        [...ephemeralSources].some((key) =>
+          b4a.equals(overlayDiscKeys.get(`source-swarm:${key}`), topic),
+        ))
+    )
+  }
 
   function joinOverlayTopic(id, keyBuf, discKey) {
-    if (discoveries.has(id)) return
+    if (ctx.life.closing || discoveries.has(id)) return
     overlayDiscKeys.set(id, discKey)
     ctx.replication.registerTopic(discKey, scopeOfOverlayId(id))
     if (typeof swarm.joinSource === 'function') {
       discoveries.set(id, swarm.joinSource(id, keyBuf))
       return
     }
-    const disc = swarm.join(discKey, { server: true, client: true })
+    const disc =
+      slots && id.startsWith('channel:')
+        ? slots.hold(
+            b4a.toString(discKey, 'hex'),
+            discKey,
+            id === `channel:${ctx.channel.primaryKey}`,
+          )
+        : swarm.join(discKey, { server: true, client: true })
     discoveries.set(id, disc)
     lanTopics.set(id, discKey)
     getLan()?.join(discKey)
@@ -40,18 +61,19 @@ export async function createNetworkTopics(ctx, { swarm, isPrivate, getLan, conte
 
   // Trigger an immediate upstream Hyperswarm discovery refresh on a joined topic (rate-limited per topic) so
   // playback on a cold or stale client discovers a restarted or NAT-rebound relay without waiting 10 minutes.
-  function refreshOverlayTopic(id, { minIntervalMs = 5_000 } = {}) {
+  function refreshOverlayTopic(id, { minIntervalMs = 5_000 } = {}, promote = true) {
     const disc = !ctx.life.closing && !ctx.life.suspended ? discoveries.get(id) : null
     const now = Date.now()
     if (!disc?.refresh || now - (lastOverlayRefresh.get(id) || 0) < minIntervalMs) return false
     lastOverlayRefresh.set(id, now)
-    disc.refresh().catch(() => {})
+    if (slots && id.startsWith('channel:')) disc.refresh(promote).catch(() => {})
+    else disc.refresh().catch(() => {})
     if (!isPrivate && lanTopics.get(id)) getLan()?.join(lanTopics.get(id))
     return true
   }
 
   const refreshAllOverlayTopics = (opts) =>
-    [...discoveries.keys()].filter((id) => refreshOverlayTopic(id, opts)).length
+    [...discoveries.keys()].filter((id) => refreshOverlayTopic(id, opts, false)).length
 
   // A topic only this LAN hears: the peers on it connect to each other here, and it is never announced on the DHT.
   function joinLanTopic(id, topic) {
@@ -83,7 +105,7 @@ export async function createNetworkTopics(ctx, { swarm, isPrivate, getLan, conte
     if (discKey) {
       const scope = scopeOfOverlayId(id)
       const stillHeldForScope = [...overlayDiscKeys.entries()].some(
-        ([oid, dk]) => scopeOfOverlayId(oid) === scope && b4a.equals(dk, discKey)
+        ([oid, dk]) => scopeOfOverlayId(oid) === scope && b4a.equals(dk, discKey),
       )
       if (!stillHeldForScope) ctx.replication.unregisterTopic(discKey, scope)
       if (![...lanTopics.values()].some((held) => b4a.equals(held, discKey)))
@@ -169,7 +191,7 @@ export async function createNetworkTopics(ctx, { swarm, isPrivate, getLan, conte
       topic,
       server: wantServer,
       client: wantClient,
-      session: swarm.join(topic, { server: wantServer, client: wantClient })
+      session: swarm.join(topic, { server: wantServer, client: wantClient }),
     }
     contentBuckets.set(prefix, entry)
     return entry
@@ -321,7 +343,7 @@ export async function createNetworkTopics(ctx, { swarm, isPrivate, getLan, conte
       joinOverlayTopic(
         `channel:${ctx.channel.primaryKey}`,
         ctx.channel.channel.key,
-        ctx.channel.channel.discoveryKey
+        ctx.channel.channel.discoveryKey,
       )
       syncDiscovery(() => ctx.channel.findingPeers())
       ctx.channel.channel
@@ -338,7 +360,9 @@ export async function createNetworkTopics(ctx, { swarm, isPrivate, getLan, conte
   }
   return {
     joinLan,
+    allowLate,
     api: {
+      channelSlots: slots,
       syncDiscovery,
       start,
       isStarted: () => started,
@@ -360,7 +384,7 @@ export async function createNetworkTopics(ctx, { swarm, isPrivate, getLan, conte
       offerCopy,
       joinLanTopic,
       leaveLanTopic,
-      rotateTimer
-    }
+      rotateTimer,
+    },
   }
 }

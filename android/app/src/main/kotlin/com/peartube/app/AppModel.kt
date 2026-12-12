@@ -5160,24 +5160,9 @@ class AppModel(private val app: Application) {
                     if (raw.startsWith("/")) "$apiBase$raw" else raw
 
                 fun toCastUrl(raw: String): String {
-                    val s = raw.trim()
-                    if (s.isEmpty()) return ""
-                    if (s.startsWith("/")) return s
-                    // Normalize absolute loopback relay URLs back to relative paths so
-                    // cast-chromecast resolves them against the active LAN bridge port.
-                    val parsed = runCatching { java.net.URL(s) }.getOrNull()
-                    if (parsed != null) {
-                        val host = parsed.host.lowercase(Locale.ROOT)
-                        val path = parsed.path.orEmpty()
-                        val isLocalApi = path.startsWith("/v1/discover/stream/") ||
-                            path.startsWith("/v1/blob") ||
-                            path.startsWith("/media/")
-                        if ((host == "127.0.0.1" || host == "localhost") && isLocalApi) {
-                            val q = parsed.query?.takeIf { it.isNotEmpty() }?.let { "?$it" }.orEmpty()
-                            return "$path$q"
-                        }
-                    }
-                    return toAbs(s)
+                    val normalized = ChromecastStreamSelector.normalizeLocalRelayUrl(raw)
+                    if (normalized.isEmpty() || normalized.startsWith("/")) return normalized
+                    return toAbs(normalized)
                 }
 
                 fun buildPlayPayload(
@@ -5413,8 +5398,9 @@ class AppModel(private val app: Application) {
                     return@launch
                 }
 
+                val isLibraryCast = mediaUrl.isBlank() && target.entryKey.isNotBlank()
                 val watch = externalVideoWatch.value
-                val watchQualities = if (target.isAudio) {
+                val watchQualities = if (target.isAudio || isLibraryCast) {
                     emptyList()
                 } else {
                     target.watchQualities.ifEmpty {
@@ -5424,7 +5410,7 @@ class AppModel(private val app: Application) {
                         }?.qualities.orEmpty()
                     }
                 }
-                val bestWatchQuality = if (!target.isAudio && watchQualities.isNotEmpty()) {
+                val bestWatchQuality = if (!target.isAudio && !isLibraryCast && watchQualities.isNotEmpty()) {
                     ChromecastStreamSelector.selectWatchQualityForChromecast(watchQualities, device.profile)
                 } else {
                     null

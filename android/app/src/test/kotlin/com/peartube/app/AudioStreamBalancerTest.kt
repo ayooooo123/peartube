@@ -288,10 +288,22 @@ class AudioStreamBalancerTest {
                 ),
                 parsed,
             )
-            // Encrypted playlists must be rejected cleanly.
+            // Encrypted and byte-range playlists must be rejected cleanly.
             assertTrue(
                 AudioStreamCache.parseHlsVodAudioPlaylist(
                     "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"k.key\"\nseg0.ts\n",
+                    playlistUrl,
+                ).isEmpty(),
+            )
+            assertTrue(
+                AudioStreamCache.parseHlsVodAudioPlaylist(
+                    "#EXTM3U\n#EXTINF:10,\n#EXT-X-BYTERANGE:1024@0\nmedia.m4a\n#EXT-X-ENDLIST\n",
+                    playlistUrl,
+                ).isEmpty(),
+            )
+            assertTrue(
+                AudioStreamCache.parseHlsVodAudioPlaylist(
+                    "#EXTM3U\n#EXT-X-MAP:URI=\"media.m4a\",BYTERANGE=\"512@0\"\n#EXTINF:10,\nmedia.m4a\n#EXT-X-ENDLIST\n",
                     playlistUrl,
                 ).isEmpty(),
             )
@@ -674,9 +686,21 @@ class AudioStreamBalancerTest {
         assertFalse(TrackMatchVerifier.isStrongMatch("Chopin", "Prelude in C Minor", "Chopin", "Prelude in C Sharp Minor", 180, 180))
         assertFalse(TrackMatchVerifier.isStrongMatch("Little Mix", "Little Mix - Black Magic", "Little Mix", "Black Magic (Mix)", 211, 211))
         assertFalse(TrackMatchVerifier.isStrongMatch("DJ V", "Slow Dancing", "DJ M, V", "Slow Dancing", 187, 187))
+        assertFalse(TrackMatchVerifier.isStrongMatch("DJ V", "Slow Dancing", "DJ M,V", "Slow Dancing", 187, 187))
+        assertFalse(TrackMatchVerifier.isStrongMatch("DJ V", "Slow Dancing", "DJ M&V", "Slow Dancing", 187, 187))
+        assertFalse(TrackMatchVerifier.isStrongMatch("DJ V", "Slow Dancing", "DJ, V", "Slow Dancing", 187, 187))
+        assertFalse(TrackMatchVerifier.isStrongMatch("DJ V", "Slow Dancing", "DJ M feat.V", "Slow Dancing", 187, 187))
         assertFalse(TrackMatchVerifier.isStrongMatch("DJ V", "Slow Dancing", "DJ M feat. V", "Slow Dancing", 187, 187))
         assertTrue(TrackMatchVerifier.isStrongMatch("AC/DC", "Back in Black", "AC/DC", "Back in Black", 255, 255))
         assertTrue(TrackMatchVerifier.isStrongMatch("Simon & Garfunkel", "The Sound of Silence", "Simon & Garfunkel", "The Sound of Silence", 185, 185))
+        assertTrue(TrackMatchVerifier.isStrongMatch("Simon & Garfunkel", "The Sound of Silence", "Simon & Garfunkel - Topic", "The Sound of Silence", 185, 185))
+        assertFalse(TrackMatchVerifier.isStrongMatch("Simon & Garfunkel", "The Sound of Silence", "Paul Simon", "The Sound of Silence", 185, 185))
+        assertFalse(TrackMatchVerifier.isStrongMatch("Chopin", "Prelude (C Minor - Remastered)", "Chopin", "Prelude (C# Minor - Remastered)", 180, 180))
+        assertFalse(TrackMatchVerifier.isStrongMatch("Little Mix feat. Jason Derulo", "Little Mix feat. Jason Derulo - Secret Love Song", "Little Mix feat. Jason Derulo", "Little Mix feat. Jason Derulo - Secret Love Song (Mix)", 249, 249))
+        assertFalse(TrackMatchVerifier.isStrongMatch("Linkin Park", "Faint", "Linkin Park", "Faint - Linkin Park (Official Remix)", 162, 162))
+        assertTrue(TrackMatchVerifier.isStrongMatch("Linkin Park", "Faint", "Linkin Park", "Faint - Linkin Park (Official Audio)", 162, 162))
+        assertFalse(TrackMatchVerifier.isStrongMatch("Wings", "Live and Let Die", "Wings", "Live and Let Die (Live)", 193, 193))
+        assertTrue(TrackMatchVerifier.isStrongMatch("Wings", "Live and Let Die", "Wings", "Live and Let Die", 193, 193))
         assertFalse(TrackMatchVerifier.isStrongMatch("Bach", "Suite Part V", "Bach", "Suite Part X", 200, 200))
         assertTrue(TrackMatchVerifier.isStrongMatch("Bach", "Suite Part V", "Bach", "Suite Part V", 200, 200))
         assertFalse(TrackMatchVerifier.isStrongMatch("Bach", "Suite (Part A - Remastered)", "Bach", "Suite (Part B - Remastered)", 200, 200))

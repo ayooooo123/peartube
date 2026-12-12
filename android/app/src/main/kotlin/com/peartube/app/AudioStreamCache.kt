@@ -917,7 +917,14 @@ class AudioStreamCache(
                     // Encrypted HLS streams cannot be concatenated directly.
                     return emptyList()
                 }
+                if (line.startsWith("#EXT-X-BYTERANGE", ignoreCase = true)) {
+                    // Byte-range HLS playlists cannot be concatenated via full-URI GETs.
+                    return emptyList()
+                }
                 if (line.startsWith("#EXT-X-MAP", ignoreCase = true)) {
+                    if (line.contains("BYTERANGE=", ignoreCase = true)) {
+                        return emptyList()
+                    }
                     val uri = HLS_MAP_URI_RE.find(line)?.groupValues?.getOrNull(1)?.trim().orEmpty()
                     if (uri.isNotEmpty()) {
                         runCatching { URL(base, uri).toString() }.getOrNull()?.let { out.add(it) }

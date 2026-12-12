@@ -205,6 +205,38 @@ test('vault-configured client keeps followed downloaded album visible and playab
   )
 })
 
+test('closing rejects vault unlock and account writes without losing queued progress', async (t) => {
+  const opts = { storage: tmp(), bootstrap: [], worklet: true }
+  const creds = { passphrase: 'offline-shutdown-test-passphrase' }
+  const key = 'imdb:tt0133093'
+  const progress = { key, id: key, positionMs: 42_000, durationMs: 120_000, updatedAt: Date.now() }
+  let phone = await createNode(opts)
+  t.after(() => phone.close())
+  await phone.setupVault({ kind: 'passphrase', ...creds, iterations: 10_000, label: 'Phone' })
+  phone.lockVault()
+  const queued = await phone.accountPut(`watch:${key}`, progress)
+  assert.equal(queued.queued, true)
+  assert.equal(phone.vaultStatus().pendingCount, 1)
+
+  const closing = phone.close()
+  assert.equal(phone.close(), closing)
+  assert.throws(() => phone.unlockVault(creds), /Node closing/, 'reject unlock during shutdown')
+  await assert.rejects(phone.accountPut(`watch:${key}`, progress), /Node closing/)
+  await assert.rejects(phone.accountDelete(`watch:${key}`), /Node closing/)
+  await closing
+
+  phone = await createNode(opts)
+  assert.equal(phone.vaultStatus().locked, true)
+  assert.equal(phone.vaultStatus().pendingCount, 1)
+  await phone.unlockVault(creds)
+  await until(() => phone.vaultStatus().pendingCount === 0, 15_000, 'pending progress drain')
+  const state = await phone.accountState()
+  assert.equal(state.watchHistory[key].positionMs, progress.positionMs)
+  const removed = await phone.accountDelete(`watch:${key}`)
+  assert.equal(removed.deleted, true)
+  assert.equal((await phone.accountState()).watchHistory[key], undefined)
+})
+
 test('sealed pending updates drain to zero on unlock even when tracker is set to a home relay channel', async (t) => {
   const phoneDir = tmp()
   const homeRelayTracker = '115932df5e3b460bc057ec916881c56404f8ccbff854e096c0899b154e6852ea'

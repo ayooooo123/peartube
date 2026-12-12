@@ -441,7 +441,10 @@ async function openNode(
     decryptAtRest: ctx.identity.decryptAtRest,
     vaultStatus: ctx.identity.vaultStatus,
     setupVault: ctx.identity.setupVault,
-    unlockVault: ctx.identity.unlockVault,
+    unlockVault: (creds) => {
+      if (ctx.life.closing) throw new Error('Node closing')
+      return ctx.identity.unlockVault(creds)
+    },
     lockVault: ctx.identity.lockVault,
     addVaultSlot: ctx.identity.addVaultSlot,
     removeVaultSlot: ctx.identity.removeVaultSlot,

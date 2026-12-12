@@ -71,6 +71,52 @@ export function createStreamSessions({ onRelease = null } = {}) {
     return entry
   }
 
+  function inferContainerFromName(rawName, hls) {
+    if (hls) return 'ts'
+    if (/\.mp4\b|\.m4v\b|\.m4a\b/.test(rawName)) return 'mp4'
+    if (/\.webm\b/.test(rawName)) return 'webm'
+    if (/\.mkv\b/.test(rawName)) return 'mkv'
+    if (/\.mov\b/.test(rawName)) return 'mov'
+    if (/\.avi\b/.test(rawName)) return 'avi'
+    if (/\.ts\b|\.m2ts\b/.test(rawName)) return 'ts'
+    return ''
+  }
+
+  function inferVideoCodec(hint, hls) {
+    if (/\b(hevc|h\.?265|x265|hvc1|hev1)\b/.test(hint)) return 'hevc'
+    if (/\b(av1|av01)\b/.test(hint)) return 'av1'
+    if (/\b(vp9|vp09)\b/.test(hint)) return 'vp9'
+    if (/\b(h\.?264|x264|avc1?)\b/.test(hint) || hls) return 'h264'
+    return ''
+  }
+
+  function inferAudioCodec(hint, hls) {
+    if (/\b(dts|truehd)\b/.test(hint)) return 'dts'
+    if (/\b(eac3|e-ac-3|ddp|dd\+)\b/.test(hint)) return 'eac3'
+    if (/\b(ac3|ac-3|dd5\.1)\b/.test(hint)) return 'ac3'
+    if (/\bopus\b/.test(hint)) return 'opus'
+    if (/\bflac\b/.test(hint)) return 'flac'
+    if (/\bmp3\b/.test(hint)) return 'mp3'
+    if (/\b(aac|mp4a)\b/.test(hint) || hls) return 'aac'
+    return ''
+  }
+
+  function inferHeight(hint, candHeight) {
+    if (/\b(2160p|4k|uhd)\b/.test(hint)) return 2160
+    if (/\b1080p\b/.test(hint)) return 1080
+    if (/\b720p\b/.test(hint)) return 720
+    if (/\b480p\b/.test(hint)) return 480
+    return Number(candHeight) || 0
+  }
+
+  function inferContentType(container, hls) {
+    if (hls) return 'application/vnd.apple.mpegurl'
+    if (container === 'mp4') return 'video/mp4'
+    if (container === 'webm') return 'video/webm'
+    if (container === 'mkv') return 'video/x-matroska'
+    return ''
+  }
+
   function describeStreamToken(token) {
     const entry = getActiveToken(token)
     if (!entry) return null
@@ -89,66 +135,17 @@ export function createStreamSessions({ onRelease = null } = {}) {
       .filter(Boolean)
       .join(' ')
       .toLowerCase()
-    const container = hls
-      ? 'ts'
-      : /\.mp4\b|\.m4v\b|\.m4a\b/.test(rawName)
-        ? 'mp4'
-        : /\.webm\b/.test(rawName)
-          ? 'webm'
-          : /\.mkv\b/.test(rawName)
-            ? 'mkv'
-            : /\.mov\b/.test(rawName)
-              ? 'mov'
-              : /\.ts\b|\.m2ts\b/.test(rawName)
-                ? 'ts'
-                : ''
-    const video = /\b(hevc|h\.?265|x265|hvc1|hev1)\b/.test(hint)
-      ? 'hevc'
-      : /\b(av1|av01)\b/.test(hint)
-        ? 'av1'
-        : /\b(vp9|vp09)\b/.test(hint)
-          ? 'vp9'
-          : /\b(h\.?264|x264|avc1?)\b/.test(hint) || hls
-            ? 'h264'
-            : ''
-    const audio = /\b(dts|truehd)\b/.test(hint)
-      ? 'dts'
-      : /\b(eac3|e-ac-3|ddp|dd\+)\b/.test(hint)
-        ? 'eac3'
-        : /\b(ac3|ac-3|dd5\.1)\b/.test(hint)
-          ? 'ac3'
-          : /\bopus\b/.test(hint)
-            ? 'opus'
-            : /\bflac\b/.test(hint)
-              ? 'flac'
-              : /\bmp3\b/.test(hint)
-                ? 'mp3'
-                : /\b(aac|mp4a)\b/.test(hint) || hls
-                  ? 'aac'
-                  : ''
-    const height = /\b(2160p|4k|uhd)\b/.test(hint)
-      ? 2160
-      : /\b1080p\b/.test(hint)
-        ? 1080
-        : /\b720p\b/.test(hint)
-          ? 720
-          : /\b480p\b/.test(hint)
-            ? 480
-            : Number(cand.height) || 0
-    const contentType = hls
-      ? 'application/vnd.apple.mpegurl'
-      : container === 'mp4'
-        ? 'video/mp4'
-        : container === 'webm'
-          ? 'video/webm'
-          : container === 'mkv'
-            ? 'video/x-matroska'
-            : ''
-    const directUrl = hls
-      ? String(r.playlistUrl || r.url || '')
-      : r.kind === 'http' && r.url && !Object.keys(r.headers || {}).length
-        ? String(r.url)
-        : ''
+    const container = inferContainerFromName(rawName, hls)
+    const video = inferVideoCodec(hint, hls)
+    const audio = inferAudioCodec(hint, hls)
+    const height = inferHeight(hint, cand.height)
+    const contentType = inferContentType(container, hls)
+    let directUrl = ''
+    if (hls) {
+      directUrl = String(r.playlistUrl || r.url || '')
+    } else if (r.kind === 'http' && r.url && !Object.keys(r.headers || {}).length) {
+      directUrl = String(r.url)
+    }
     return {
       url: directUrl,
       streamUrl: `/v1/external/stream/${token}`,

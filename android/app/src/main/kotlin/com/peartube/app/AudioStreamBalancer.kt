@@ -265,11 +265,26 @@ internal object TrackMatchVerifier {
         return out to parts
     }
 
-    private val COLLAB_DELIMS = listOf(
-        ",", ";", "•", "·", "&",
+    private val PRIMARY_ARTIST_DELIMS = listOf(
+        ",", ";", "•", "·",
         " feat.", " feat ", " ft.", " ft ", " featuring ",
-        " with ", " and ", " x ", " / ",
+        " with ", " x ", " / ",
     )
+    private val COLLAB_EXTRA_DELIMS = listOf(" and ", "&")
+
+    private fun extractPrimaryArtistForMatch(raw: String): String {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return ""
+        val low = trimmed.lowercase(Locale.ROOT)
+        val earliest = PRIMARY_ARTIST_DELIMS
+            .mapNotNull { sep -> low.indexOf(sep).takeIf { it >= 1 } }
+            .minOrNull()
+        if (earliest != null) {
+            val head = trimmed.substring(0, earliest).trim()
+            if (head.isNotEmpty()) return head
+        }
+        return trimmed
+    }
 
     private fun stripChannelTopicSuffix(raw: String): String {
         val trimmed = raw.trim()
@@ -307,7 +322,11 @@ internal object TrackMatchVerifier {
             .trim()
             .replace(Regex("""\s+"""), " ")
 
-    private fun splitArtistSegments(raw: String, splitTitleSeps: Boolean = false): List<String> {
+    private fun splitArtistSegments(
+        raw: String,
+        splitTitleSeps: Boolean = false,
+        splitAmpersand: Boolean = true,
+    ): List<String> {
         var segs = listOf(raw)
         if (splitTitleSeps) {
             for (sep in TITLE_SEPARATORS) {
@@ -321,7 +340,7 @@ internal object TrackMatchVerifier {
                 segs = next
             }
         }
-        for (delim in COLLAB_DELIMS) {
+        for (delim in PRIMARY_ARTIST_DELIMS) {
             val next = ArrayList<String>()
             for (seg in segs) {
                 for (part in seg.split(delim)) {
@@ -331,6 +350,18 @@ internal object TrackMatchVerifier {
             }
             segs = next
         }
+        if (splitAmpersand) {
+            for (delim in COLLAB_EXTRA_DELIMS) {
+                val next = ArrayList<String>()
+                for (seg in segs) {
+                    for (part in seg.split(delim)) {
+                        val p = part.trim()
+                        if (p.isNotEmpty()) next.add(p)
+                    }
+                }
+                segs = next
+            }
+        }
         return segs
     }
 
@@ -339,42 +370,31 @@ internal object TrackMatchVerifier {
         fullArtist: String,
         primaryArtist: String,
     ): String {
-        fun collectToks(s: String): List<String> =
-            TOKEN_SPLIT_RE.split(stripNoiseParens(s.lowercase(Locale.ROOT)))
-                .map { it.trim() }
-                .filter { it.isNotEmpty() }
-        val fullArtistTokens = collectToks(fullArtist)
-        val primaryArtistTokens = collectToks(primaryArtist)
         val fullArtistId = normalizeArtistIdentity(fullArtist)
         val primaryArtistId = normalizeArtistIdentity(primaryArtist)
-        if (fullArtistTokens.isEmpty() && primaryArtistTokens.isEmpty() && fullArtistId.isEmpty()) {
+        if (fullArtistId.isEmpty() && primaryArtistId.isEmpty()) {
             return candTitle
         }
-        fun matchesArtist(rawSeg: String, toks: List<String>): Boolean {
+        fun matchesArtist(rawSeg: String): Boolean {
             val segId = normalizeArtistIdentity(rawSeg)
-            if ((fullArtistId.isNotEmpty() && segId == fullArtistId) ||
-                (primaryArtistId.isNotEmpty() && segId == primaryArtistId)
-            ) {
-                return true
-            }
-            if (toks.isEmpty()) return false
-            return (fullArtistTokens.isNotEmpty() && toks == fullArtistTokens) ||
-                (primaryArtistTokens.isNotEmpty() && toks == primaryArtistTokens)
+            val cleanedSegId = normalizeArtistIdentity(stripNoiseParens(rawSeg))
+            return (fullArtistId.isNotEmpty() && (segId == fullArtistId || cleanedSegId == fullArtistId)) ||
+                (primaryArtistId.isNotEmpty() && (segId == primaryArtistId || cleanedSegId == primaryArtistId))
         }
         for (sep in TITLE_SEPARATORS) {
             val idx = candTitle.indexOf(sep)
             if (idx <= 0) continue
             val left = candTitle.substring(0, idx)
             val right = candTitle.substring(idx + sep.length)
-            // Compare ordered token sequences with multiplicity (including single-letter
-            // numerals like I/V/X and repeated words like "The The") so segments like
-            // "Bach: I" or "The Remix" are never misidentified as a pure artist segment.
-            val leftToks = collectToks(left)
-            if (matchesArtist(left, leftToks) && right.trim().isNotEmpty()) {
+            // Preserve punctuation in artist-segment matching so "+44" never strips "44 - ...",
+            // and never strip a right-hand suffix that matches an unwanted variant marker
+            // (e.g. band "Live" must not strip "- Live" from "Lightning Crashes - Live").
+            if (matchesArtist(left) && right.trim().isNotEmpty()) {
                 return right.trim()
             }
-            val rightToks = collectToks(right)
-            if (matchesArtist(right, rightToks) && left.trim().isNotEmpty()) {
+            val rightNorm = normalizePhraseSpace(right)
+            val rightIsVariantMarker = UNWANTED_VARIANT_MARKERS.any { countWordPhrase(rightNorm, it) > 0 }
+            if (!rightIsVariantMarker && matchesArtist(right) && left.trim().isNotEmpty()) {
                 return left.trim()
             }
         }
@@ -433,9 +453,10 @@ internal object TrackMatchVerifier {
 
         // 1. Artist check: gate on normalized identity (so punctuation-only artists like "!!!"
         // are never bypassed), preserve artist qualifiers (never stripping arbitrary parens),
-        // and require exact full-artist identity or an exact normalized collaboration segment
-        // (allowing only recognized trailing channel suffixes like "- Topic", "Official", "VEVO").
-        val primaryArtist = ExternalDiscoveryApi.extractPrimaryArtist(tArtist).ifBlank { tArtist }
+        // keep compound "&"/"and" band names intact, and require exact full-artist identity or
+        // an exact normalized collaboration segment (allowing only recognized trailing channel
+        // suffixes like "- Topic", "Official", "VEVO").
+        val primaryArtist = extractPrimaryArtistForMatch(tArtist).ifBlank { tArtist }
         val artistTokens = meaningfulTokens(primaryArtist)
         val targetArtistId = normalizeArtistIdentity(tArtist)
         val primaryArtistId = normalizeArtistIdentity(primaryArtist)
@@ -448,9 +469,10 @@ internal object TrackMatchVerifier {
                 candArtistId == targetArtistId ||
                     stripTrailingChannelSuffixes(candArtistId, targetArtistId) == targetArtistId
                 )
+            val splitAmpersand = !primaryArtistId.contains('&') && !primaryArtistId.contains(" and ")
             val segmentMatches = exactFullArtist || (
                 primaryArtistId.isNotEmpty() &&
-                    splitArtistSegments(artistHaystack, candArtistEmpty).any { seg ->
+                    splitArtistSegments(artistHaystack, candArtistEmpty, splitAmpersand).any { seg ->
                         stripTrailingChannelSuffixes(seg, primaryArtistId) == primaryArtistId
                     }
                 )
@@ -469,8 +491,11 @@ internal object TrackMatchVerifier {
         for (marker in UNWANTED_VARIANT_MARKERS) {
             val titleUnwanted = countWordPhrase(strippedCandNorm, marker) !=
                 countWordPhrase(strippedTargetNorm, marker)
-            val artistUnwanted = countWordPhrase(candArtistNorm, marker) >
-                countWordPhrase(targetArtistNorm, marker)
+            val artistUnwanted = if (cArtist.isNotEmpty()) {
+                countWordPhrase(candArtistNorm, marker) != countWordPhrase(targetArtistNorm, marker)
+            } else {
+                false
+            }
             if (titleUnwanted || artistUnwanted) {
                 return false
             }

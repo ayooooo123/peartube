@@ -663,6 +663,50 @@ test('external stream sessions describe /v1/external/stream/ tokens for Chromeca
     assert.equal(receivedPayload.audio, 'aac')
     assert.equal(receivedPayload.height, 720)
     assert.equal(receivedPayload.contentType, 'video/mp4')
+
+    // Partial client metadata must merge missing session fields (e.g., audio codec).
+    receivedPayload = null
+    const partialRes = await fetch(`http://127.0.0.1:${port}/v1/chromecast/play`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        host: '192.168.1.50',
+        url: `/v1/external/stream/${token}`,
+        container: 'mp4',
+        video: 'h264'
+      })
+    })
+    assert.equal(partialRes.status, 200)
+    assert.equal(receivedPayload.audio, 'aac')
+
+    // Expired external stream tokens must return 404 instead of falling through to ubitInfo.
+    receivedPayload = null
+    const expiredRes = await fetch(`http://127.0.0.1:${port}/v1/chromecast/play`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        host: '192.168.1.50',
+        url: `/v1/external/stream/${'f'.repeat(48)}`
+      })
+    })
+    assert.equal(expiredRes.status, 404)
+    assert.equal(receivedPayload, null)
+
+    // Undescribed external stream tokens must return 422 instead of reaching ubitInfo.
+    const unknownTok = sessions.registerToken(
+      { kind: 'http', url: 'https://debrid.example/stream', filename: 'clip.bin' },
+      { candidate: { title: 'Unknown Clip' } }
+    )
+    const undescribedRes = await fetch(`http://127.0.0.1:${port}/v1/chromecast/play`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        host: '192.168.1.50',
+        url: `/v1/external/stream/${unknownTok}`
+      })
+    })
+    assert.equal(undescribedRes.status, 422)
+    assert.equal(receivedPayload, null)
   } finally {
     await new Promise((resolve) => server.close(resolve))
   }

@@ -679,20 +679,66 @@ test('external stream sessions describe /v1/external/stream/ tokens for Chromeca
     assert.equal(partialRes.status, 200)
     assert.equal(receivedPayload.audio, 'aac')
 
-    // Expired external stream tokens must return 404 instead of falling through to ubitInfo.
+    // Partial nested media metadata must merge missing session codecs into media.
+    receivedPayload = null
+    const nestedRes = await fetch(`http://127.0.0.1:${port}/v1/chromecast/play`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        host: '192.168.1.50',
+        url: `/v1/external/stream/${token}`,
+        media: { video: [{ codec: 'h264', height: 720 }] }
+      })
+    })
+    assert.equal(nestedRes.status, 200)
+    assert.equal(receivedPayload.media.format, 'mp4')
+    assert.deepEqual(receivedPayload.media.audio, [{ codec: 'aac' }])
+
+    // Expired external stream tokens must return 404 even when client supplies codec hints.
     receivedPayload = null
     const expiredRes = await fetch(`http://127.0.0.1:${port}/v1/chromecast/play`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({
         host: '192.168.1.50',
-        url: `/v1/external/stream/${'f'.repeat(48)}`
+        url: `/v1/external/stream/${'f'.repeat(48)}`,
+        container: 'mp4',
+        video: 'h264',
+        audio: 'aac'
       })
     })
     assert.equal(expiredRes.status, 404)
     assert.equal(receivedPayload, null)
 
+    // Header-dependent HLS sessions must stay behind the local relay URL, not expose raw playlistUrl.
+    const hdrHlsTok = sessions.registerToken(
+      {
+        kind: 'hls-ts',
+        playlistUrl: 'https://protected.example/index.m3u8',
+        headers: { Referer: 'https://protected.example/' },
+        filename: 'stream.ts'
+      },
+      { candidate: { title: 'Protected 720p', badges: ['720p'] } }
+    )
+    const hdrDesc = sessions.describeStreamToken(hdrHlsTok)
+    assert.equal(hdrDesc.url, '')
+    assert.equal(hdrDesc.hls, false)
+    assert.equal(hdrDesc.contentType, 'video/mp2t')
+    receivedPayload = null
+    const hdrRes = await fetch(`http://127.0.0.1:${port}/v1/chromecast/play`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        host: '192.168.1.50',
+        url: `/v1/external/stream/${hdrHlsTok}`
+      })
+    })
+    assert.equal(hdrRes.status, 200)
+    assert.equal(receivedPayload.url, `/v1/external/stream/${hdrHlsTok}`)
+    assert.equal(receivedPayload.hls, false)
+
     // Undescribed external stream tokens must return 422 instead of reaching ubitInfo.
+    receivedPayload = null
     const unknownTok = sessions.registerToken(
       { kind: 'http', url: 'https://debrid.example/stream', filename: 'clip.bin' },
       { candidate: { title: 'Unknown Clip' } }

@@ -1027,24 +1027,41 @@ export function createApi(state) {
             typeof state.external?.describeStreamToken === 'function'
               ? state.external.describeStreamToken(extTokMatch[1])
               : null
-          const merged = {
-            ...castBody,
-            url: desc?.hls && desc.url ? desc.url : desc?.streamUrl || rawCastUrl,
-            container: castBody?.container || desc?.container || undefined,
-            video: castBody?.video || desc?.video || undefined,
-            audio: castBody?.audio || desc?.audio || undefined,
-            height: castBody?.height || desc?.height || undefined,
-            hls: castBody?.hls !== undefined ? Boolean(castBody.hls) : Boolean(desc?.hls),
-            contentType: castBody?.contentType || desc?.contentType || undefined
-          }
-          const hasMeta = Boolean(
-            merged.media || merged.container || merged.video || merged.audio || merged.contentType
-          )
-          if (!desc && !hasMeta) {
+          if (!desc) {
             throw Object.assign(new Error('External stream token expired or not found'), {
               status: 404
             })
           }
+          let mergedMedia = castBody?.media
+          if (mergedMedia && typeof mergedMedia === 'object') {
+            const hasVideo = Array.isArray(mergedMedia.video) && mergedMedia.video.length > 0
+            const hasAudio = Array.isArray(mergedMedia.audio) && mergedMedia.audio.length > 0
+            let nextVideo = mergedMedia.video
+            if (!hasVideo && desc.video)
+              nextVideo = [{ codec: desc.video, height: desc.height || 0 }]
+            let nextAudio = mergedMedia.audio
+            if (!hasAudio && desc.audio) nextAudio = [{ codec: desc.audio }]
+            mergedMedia = {
+              ...mergedMedia,
+              format: mergedMedia.format || desc.container || undefined,
+              video: nextVideo,
+              audio: nextAudio
+            }
+          }
+          const merged = {
+            ...castBody,
+            url: desc.hls && desc.url ? desc.url : desc.streamUrl || rawCastUrl,
+            media: mergedMedia,
+            container: castBody?.container || desc.container || undefined,
+            video: castBody?.video || desc.video || undefined,
+            audio: castBody?.audio || desc.audio || undefined,
+            height: castBody?.height || desc.height || undefined,
+            hls: castBody?.hls !== undefined ? Boolean(castBody.hls) : Boolean(desc.hls),
+            contentType: castBody?.contentType || desc.contentType || undefined
+          }
+          const hasMeta = Boolean(
+            merged.media || merged.container || merged.video || merged.audio || merged.contentType
+          )
           if (!hasMeta) {
             throw Object.assign(new Error('Unsupported or undescribed external stream'), {
               status: 422

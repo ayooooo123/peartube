@@ -111,6 +111,7 @@ export function createStreamSessions({ onRelease = null } = {}) {
 
   function inferContentType(container, hls) {
     if (hls) return 'application/vnd.apple.mpegurl'
+    if (container === 'ts') return 'video/mp2t'
     if (container === 'mp4') return 'video/mp4'
     if (container === 'webm') return 'video/webm'
     if (container === 'mkv') return 'video/x-matroska'
@@ -122,7 +123,8 @@ export function createStreamSessions({ onRelease = null } = {}) {
     if (!entry) return null
     const r = entry.resolved || {}
     const cand = entry.meta?.candidate || {}
-    const hls =
+    const hasHeaders = Boolean(r.headers && Object.keys(r.headers).length)
+    const rawHls =
       r.kind === 'hls-ts' || /\.m3u8(?:$|[?#&])/i.test(String(r.playlistUrl || r.url || ''))
     const rawName = String(r.filename || cand.filename || cand.title || r.url || '').toLowerCase()
     const hint = [
@@ -135,15 +137,19 @@ export function createStreamSessions({ onRelease = null } = {}) {
       .filter(Boolean)
       .join(' ')
       .toLowerCase()
-    const container = inferContainerFromName(rawName, hls)
-    const video = inferVideoCodec(hint, hls)
-    const audio = inferAudioCodec(hint, hls)
+    // Header-dependent HLS streams must stay behind the local relay proxy (which injects
+    // upstream headers server-side and serves continuous MPEG-TS) rather than exposing the
+    // raw upstream playlist URL to Chromecast.
+    const hls = rawHls && !hasHeaders
+    const container = inferContainerFromName(rawName, rawHls)
+    const video = inferVideoCodec(hint, rawHls)
+    const audio = inferAudioCodec(hint, rawHls)
     const height = inferHeight(hint, cand.height)
     const contentType = inferContentType(container, hls)
     let directUrl = ''
     if (hls) {
       directUrl = String(r.playlistUrl || r.url || '')
-    } else if (r.kind === 'http' && r.url && !Object.keys(r.headers || {}).length) {
+    } else if (r.kind === 'http' && r.url && !hasHeaders) {
       directUrl = String(r.url)
     }
     return {

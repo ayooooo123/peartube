@@ -300,14 +300,65 @@ data class SavedSongRecord(
 
 /** Pure immutable operations on liked songs and recent plays, shared by UI and unit tests. */
 object SongCollectionReducer {
+    fun matchesRecord(
+        existing: SavedSongRecord,
+        id: String,
+        title: String,
+        artist: String,
+    ): Boolean {
+        val exactId = id.isNotBlank() && (
+            existing.id == id ||
+                existing.id.startsWith("$id#") ||
+                id.startsWith("${existing.id}#")
+            )
+        if (exactId) {
+            if ((artist.isBlank() && title.isBlank()) || (existing.artist.isBlank() && existing.title.isBlank())) {
+                return true
+            }
+            return TrackMatchVerifier.evaluateMatch(
+                targetArtist = artist,
+                targetTitle = title,
+                candArtist = existing.artist,
+                candTitle = existing.title,
+            ) == true
+        }
+        if (artist.isNotBlank() && title.isNotBlank() && existing.artist.isNotBlank() && existing.title.isNotBlank()) {
+            return TrackMatchVerifier.evaluateMatch(
+                targetArtist = artist,
+                targetTitle = title,
+                candArtist = existing.artist,
+                candTitle = existing.title,
+            ) == true
+        }
+        return false
+    }
+
+    fun isLiked(
+        likedSongs: List<SavedSongRecord>,
+        title: String,
+        artist: String,
+        entryKey: String = "",
+        externalVideoId: String = "",
+    ): Boolean {
+        val id = canonicalSongId(title, artist, entryKey, externalVideoId)
+        if (id.isBlank()) return false
+        return likedSongs.any { matchesRecord(it, id, title, artist) }
+    }
+
     fun toggleLiked(
         current: List<SavedSongRecord>,
         record: SavedSongRecord,
         nowMs: Long = System.currentTimeMillis(),
     ): Pair<List<SavedSongRecord>, Boolean> {
-        val existingIdx = current.indexOfFirst { it.id == record.id }
+        val exactIdx = current.indexOfFirst { it.id == record.id }
+        val existingIdx = if (exactIdx >= 0) {
+            exactIdx
+        } else {
+            current.indexOfFirst { matchesRecord(it, record.id, record.title, record.artist) }
+        }
         return if (existingIdx >= 0) {
-            current.filterNot { it.id == record.id } to false
+            val targetId = current[existingIdx].id
+            current.filterNot { it.id == targetId } to false
         } else {
             (listOf(record.copy(timestampMs = nowMs)) + current) to true
         }
@@ -317,7 +368,9 @@ object SongCollectionReducer {
         current: List<SavedSongRecord>,
         record: SavedSongRecord,
     ): List<SavedSongRecord> {
-        if (current.any { it.id == record.id }) return current
+        if (current.any { it.id == record.id || matchesRecord(it, record.id, record.title, record.artist) }) {
+            return current
+        }
         return (listOf(record) + current).sortedByDescending { it.timestampMs }
     }
 
@@ -327,17 +380,14 @@ object SongCollectionReducer {
         nowMs: Long = System.currentTimeMillis(),
         maxItems: Int = 36,
     ): List<SavedSongRecord> {
-        val matchingIdx = current.indexOfFirst { existing ->
+        val exactIdx = current.indexOfFirst { existing ->
             val idFamilyMatches = existing.id == record.id || existing.id.startsWith("${record.id}#")
-            idFamilyMatches && (
-                (record.artist.isBlank() && record.title.isBlank()) ||
-                    TrackMatchVerifier.evaluateMatch(
-                        targetArtist = record.artist,
-                        targetTitle = record.title,
-                        candArtist = existing.artist,
-                        candTitle = existing.title,
-                    ) == true
-                )
+            idFamilyMatches && matchesRecord(existing, record.id, record.title, record.artist)
+        }
+        val matchingIdx = if (exactIdx >= 0) {
+            exactIdx
+        } else {
+            current.indexOfFirst { existing -> matchesRecord(existing, record.id, record.title, record.artist) }
         }
         val inheritPrev = if (matchingIdx >= 0) current[matchingIdx] else null
         val resolvedId = when {
@@ -380,17 +430,14 @@ object SongCollectionReducer {
                 list to (list.firstOrNull()?.id ?: updated.id)
             }
         val withoutPrev = current.filterNot { it.id == previousId }
-        val existingMatchIdx = withoutPrev.indexOfFirst { existing ->
+        val exactTargetIdx = withoutPrev.indexOfFirst { existing ->
             val idFamilyMatches = existing.id == updated.id || existing.id.startsWith("${updated.id}#")
-            idFamilyMatches && (
-                (updated.artist.isBlank() && updated.title.isBlank()) ||
-                    TrackMatchVerifier.evaluateMatch(
-                        targetArtist = updated.artist,
-                        targetTitle = updated.title,
-                        candArtist = existing.artist,
-                        candTitle = existing.title,
-                    ) == true
-                )
+            idFamilyMatches && matchesRecord(existing, updated.id, updated.title, updated.artist)
+        }
+        val existingMatchIdx = if (exactTargetIdx >= 0) {
+            exactTargetIdx
+        } else {
+            withoutPrev.indexOfFirst { existing -> matchesRecord(existing, updated.id, updated.title, updated.artist) }
         }
         val existingTarget = if (existingMatchIdx >= 0) withoutPrev[existingMatchIdx] else null
         val resolvedId = when {
@@ -430,13 +477,33 @@ object SongCollectionReducer {
     fun decode(raw: String): List<SavedSongRecord> = runCatching {
         val obj = JSONObject(raw)
         val arr = obj.optJSONArray("items") ?: return emptyList()
-        val seen = HashSet<String>(arr.length())
-        buildList(arr.length()) {
-            for (i in 0 until arr.length()) {
-                val item = arr.optJSONObject(i)?.let(SavedSongRecord::fromJson) ?: continue
-                if (seen.add(item.id)) add(item)
+        val out = ArrayList<SavedSongRecord>(arr.length())
+        for (i in 0 until arr.length()) {
+            val item = arr.optJSONObject(i)?.let(SavedSongRecord::fromJson) ?: continue
+            val existingIdx = out.indexOfFirst { existing ->
+                matchesRecord(existing, item.id, item.title, item.artist)
+            }
+            if (existingIdx >= 0) {
+                val prev = out[existingIdx]
+                val newer = if (item.timestampMs > prev.timestampMs) item else prev
+                val older = if (item.timestampMs > prev.timestampMs) prev else item
+                out[existingIdx] = newer.copy(
+                    id = prev.id,
+                    artUrl = newer.artUrl.ifBlank { older.artUrl },
+                    album = newer.album.ifBlank { older.album },
+                    albumKey = newer.albumKey.ifBlank { older.albumKey },
+                    entryKey = newer.entryKey.ifBlank { older.entryKey },
+                    externalVideoId = newer.externalVideoId.ifBlank { older.externalVideoId },
+                    albumBrowseId = newer.albumBrowseId.ifBlank { older.albumBrowseId },
+                    timestampMs = maxOf(prev.timestampMs, item.timestampMs),
+                    playCount = prev.playCount.coerceAtLeast(1) + item.playCount.coerceAtLeast(1),
+                    durationSecs = if (newer.durationSecs > 0) newer.durationSecs else older.durationSecs,
+                )
+            } else {
+                out.add(item)
             }
         }
+        out
     }.getOrDefault(emptyList())
 }
 

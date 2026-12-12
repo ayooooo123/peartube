@@ -350,17 +350,20 @@ class AudioStreamCacheTest {
         assertFalse("Verified artist-suffix library entry must match via indexed bucket", faintPlayable.isExternalStream)
         assertEquals("lib-faint-suffix", faintPlayable.key)
 
-        // Equivalent featured-credit representations must share a canonical song ID after library
-        // substitution without collapsing solo vs featured or reversed-role recordings.
+        // Equivalent featured-credit representations must preserve liked state and deduplicate
+        // after library substitution without collapsing solo/featured or swapped co-primary/featured roles.
         val featTitleId = canonicalSongId("Bad Blood (feat. Kendrick Lamar)", "Taylor Swift")
         val featArtistId = canonicalSongId("Bad Blood", "Taylor Swift, Kendrick Lamar")
         val featExplicitId = canonicalSongId("Bad Blood", "Taylor Swift feat. Kendrick Lamar")
         val soloBadBloodId = canonicalSongId("Bad Blood", "Taylor Swift")
         val reversedBadBloodId = canonicalSongId("Bad Blood (feat. Taylor Swift)", "Kendrick Lamar")
-        assertEquals(featTitleId, featArtistId)
         assertEquals(featTitleId, featExplicitId)
         assertTrue(featTitleId != soloBadBloodId)
         assertTrue(featTitleId != reversedBadBloodId)
+        assertTrue(
+            "Co-primary vs featured role swaps (A, B feat. C vs A, C feat. B) must keep distinct canonical IDs",
+            canonicalSongId("Song", "A, B feat. C") != canonicalSongId("Song", "A, C feat. B"),
+        )
         val likedDuet = SavedSongRecord(
             id = featTitleId,
             title = "Bad Blood (feat. Kendrick Lamar)",
@@ -375,16 +378,59 @@ class AudioStreamCacheTest {
         )
         val (afterLike, nowLiked) = SongCollectionReducer.toggleLiked(emptyList(), likedDuet, nowMs = 1_000L)
         assertTrue(nowLiked)
+        assertTrue(SongCollectionReducer.isLiked(afterLike, "Bad Blood", "Taylor Swift, Kendrick Lamar"))
+        assertFalse(SongCollectionReducer.isLiked(afterLike, "Bad Blood", "Taylor Swift"))
         val (afterUnlike, stillLiked) = SongCollectionReducer.toggleLiked(afterLike, substitutedDuet, nowMs = 2_000L)
         assertFalse("Unliking a library-substituted equivalent duet must remove the existing like", stillLiked)
         assertTrue(afterUnlike.isEmpty())
 
-        // Stopping and restarting the same track must advance playbackInstanceId so replays record again.
+        // Combined artist-prefix library substitution ("Artist" / "Artist, Guest - Song") must also
+        // preserve liked state and unlike without adding a duplicate.
+        val likedGuest = SavedSongRecord(
+            id = canonicalSongId("Song (feat. Guest)", "Artist"),
+            title = "Song (feat. Guest)",
+            artist = "Artist",
+            externalStreamSource = "Streaming",
+        )
+        val subCombinedPrefix = SavedSongRecord(
+            id = canonicalSongId("Artist, Guest - Song", "Artist"),
+            title = "Artist, Guest - Song",
+            artist = "Artist",
+            entryKey = "lib-artist-guest-prefix",
+        )
+        val (afterGuestLike, _) = SongCollectionReducer.toggleLiked(emptyList(), likedGuest, nowMs = 1_000L)
+        assertTrue(SongCollectionReducer.isLiked(afterGuestLike, "Artist, Guest - Song", "Artist"))
+        val (afterGuestUnlike, stillGuestLiked) = SongCollectionReducer.toggleLiked(afterGuestLike, subCombinedPrefix, nowMs = 2_000L)
+        assertFalse(stillGuestLiked)
+        assertTrue(afterGuestUnlike.isEmpty())
+
+        // Legacy decode must merge equivalent migrated recents and preserve total playCount + newest timestamp.
+        val legacyRecentsJson = """
+            {"version":1,"items":[
+              {"id":"sig:taylor swift|bad blood (feat. kendrick lamar)","title":"Bad Blood (feat. Kendrick Lamar)","artist":"Taylor Swift","playCount":3,"timestampMs":1000},
+              {"id":"sig:taylor swift, kendrick lamar|bad blood","title":"Bad Blood","artist":"Taylor Swift, Kendrick Lamar","playCount":2,"timestampMs":2500}
+            ]}
+        """.trimIndent()
+        val decodedRecents = SongCollectionReducer.decode(legacyRecentsJson)
+        assertEquals(1, decodedRecents.size)
+        assertEquals(5, decodedRecents[0].playCount)
+        assertEquals(2500L, decodedRecents[0].timestampMs)
+
+        // Stopping and restarting the same track must advance playbackInstanceId and clear playbackStarted
+        // so failed attempts do not record plays until native playback starts.
         val sampleTrack = likedDuet.toPlayableTrackItem(LibraryCatalog.build(emptyList()))
         val play1 = MusicQueue.playList(MusicState(), listOf(sampleTrack), startIndex = 0, sourceLabel = "Test", nowMs = 1_000L)
+        assertFalse("playList must not mark playbackStarted before player open succeeds", play1.state.playbackStarted)
         val stopped = MusicQueue.stop(play1.state, nowMs = 2_000L)
+        assertFalse(stopped.playbackStarted)
         val play2 = MusicQueue.playList(stopped, listOf(sampleTrack), startIndex = 0, sourceLabel = "Test", nowMs = 3_000L)
         assertTrue("Restarting after stop must use a new playbackInstanceId", play2.state.playbackInstanceId > play1.state.playbackInstanceId)
+        assertFalse(play2.state.playbackStarted)
+
+        // Active-track indicator must distinguish punctuation variants ("In the Flesh" vs "In the Flesh?").
+        val activePlainTrack = LibraryCatalog.build(listOf(plainEntry)).allTracks.first().toTrackItem()
+        assertTrue(isMatchingExternalTrack(activePlainTrack, YtmSongItem(videoId = "other123456", title = "In the Flesh", artist = "Pink Floyd")))
+        assertFalse(isMatchingExternalTrack(activePlainTrack, YtmSongItem(videoId = "other123457", title = "In the Flesh?", artist = "Pink Floyd")))
     }
 
     @Test

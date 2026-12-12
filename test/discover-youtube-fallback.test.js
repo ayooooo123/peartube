@@ -1236,7 +1236,8 @@ test('nested media probe on Movie.2160p.AAC.mp4 never classifies as audio-only o
     ).error,
     'not playable on this device'
   )
-  // Explicit client mimeType codecs must be reconciled before mimeType is stripped.
+  // Explicit client mimeType codecs must be reconciled before mimeType is stripped,
+  // including when nested media tracks omit their own codec field.
   const plainMp4Tok = sessions.registerToken(
     { kind: 'http', url: 'https://debrid.example/movie.mp4', filename: 'movie.mp4' },
     { candidate: { title: 'Movie' } }
@@ -1251,6 +1252,28 @@ test('nested media probe on Movie.2160p.AAC.mp4 never classifies as audio-only o
               mimeType: 'video/mp4; codecs="hev1, mp4a.40.2"'
             }
           ]
+        },
+        sessions
+      ),
+      PROFILES.chromecast2ndGen
+    ).error,
+    'not playable on this device'
+  )
+  const h264SessionTok = sessions.registerToken(
+    {
+      kind: 'http',
+      url: 'https://debrid.example/Movie.1080p.H264.AAC.mp4',
+      filename: 'Movie.mkv'
+    },
+    { candidate: { title: 'Movie' } }
+  )
+  assert.equal(
+    resolveForDevice(
+      enrichExternalCastPayload(
+        {
+          url: `/v1/external/stream/${h264SessionTok}`,
+          mimeType: 'video/mp4; codecs="hev1, mp4a.40.2"',
+          media: { video: [{ height: 1080 }], audio: [{}] }
         },
         sessions
       ),

@@ -4601,14 +4601,15 @@ object ExternalDiscoveryApi {
             val run = runs.optJSONObject(i) ?: continue
             val raw = run.optString("text")
             if (raw.isEmpty()) continue
-            val be = run.optJSONObject("navigationEndpoint")?.optJSONObject("browseEndpoint")
+            val nav = run.optJSONObject("navigationEndpoint")
+            val be = nav?.optJSONObject("browseEndpoint")
             val bid = be?.optString("browseId").orEmpty().trim()
             val pt = be?.optJSONObject("browseEndpointContextSupportedConfigs")
                 ?.optJSONObject("browseEndpointContextMusicConfig")
                 ?.optString("pageType")
                 .orEmpty()
             val isArtistLink = pt == "MUSIC_PAGE_TYPE_ARTIST" || bid.startsWith("UC")
-            val isAlbumLink = pt == "MUSIC_PAGE_TYPE_ALBUM"
+            val isNonArtistLink = !isArtistLink && nav != null && nav.length() > 0
             val parts = raw.split('•', '·')
             parts.forEachIndexed { idx, piece ->
                 if (idx > 0) segments.add(Seg())
@@ -4619,7 +4620,7 @@ object ExternalDiscoveryApi {
                         if (cur.firstBrowseId.isEmpty() && bid.isNotEmpty()) {
                             cur.firstBrowseId = bid
                         }
-                    } else if (isAlbumLink && piece.trim().isNotEmpty()) {
+                    } else if (isNonArtistLink && piece.trim().isNotEmpty()) {
                         cur.hasAlbumLink = true
                     }
                     cur.pieces.add(piece)

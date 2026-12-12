@@ -342,18 +342,6 @@ function enrichExternalCastEntry(entry, external) {
     if (!primaryDesc) primaryDesc = { desc, raw: hit.raw }
   }
   const { desc, raw } = primaryDesc
-  let mergedMedia = entry.media
-  if (mergedMedia && typeof mergedMedia === 'object') {
-    const fbVideo =
-      desc.video || desc.height ? { codec: desc.video, height: desc.height || 0 } : null
-    const fbAudio = desc.audio ? { codec: desc.audio } : null
-    mergedMedia = {
-      ...mergedMedia,
-      format: desc.container || mergedMedia.format || undefined,
-      video: mergeExternalTrackList(mergedMedia.video, fbVideo, 'video'),
-      audio: mergeExternalTrackList(mergedMedia.audio, fbAudio, 'audio')
-    }
-  }
   const nextUrl = desc.hls && desc.url ? desc.url : desc.streamUrl || raw
   const mergedContainer = desc.container || entry.container || undefined
   const clientMime = parseMimeType(entry.mimeType || entry.contentType)
@@ -387,8 +375,28 @@ function enrichExternalCastEntry(entry, external) {
     resolveAuthoritativeCodec(clientMime.audio, shorthandAudio, 'audio'),
     'audio'
   )
-  const mergedVideo = resolveAuthoritativeCodec(clientVideo, desc.video, 'video')
-  const mergedAudio = resolveAuthoritativeCodec(clientAudio, desc.audio, 'audio')
+  let mergedVideo = resolveAuthoritativeCodec(clientVideo, desc.video, 'video')
+  let mergedAudio = resolveAuthoritativeCodec(clientAudio, desc.audio, 'audio')
+  let mergedMedia = entry.media
+  if (mergedMedia && typeof mergedMedia === 'object') {
+    const fbVideo =
+      mergedVideo || desc.height ? { codec: mergedVideo, height: desc.height || 0 } : null
+    const fbAudio = mergedAudio ? { codec: mergedAudio } : null
+    mergedMedia = {
+      ...mergedMedia,
+      format: mergedContainer || mergedMedia.format || undefined,
+      video: mergeExternalTrackList(mergedMedia.video, fbVideo, 'video'),
+      audio: mergeExternalTrackList(mergedMedia.audio, fbAudio, 'audio')
+    }
+    const nestedVideoCodec = Array.isArray(mergedMedia.video) ? mergedMedia.video[0]?.codec : ''
+    const nestedAudioCodec = Array.isArray(mergedMedia.audio) ? mergedMedia.audio[0]?.codec : ''
+    if (nestedVideoCodec) {
+      mergedVideo = resolveAuthoritativeCodec(nestedVideoCodec, mergedVideo, 'video')
+    }
+    if (nestedAudioCodec) {
+      mergedAudio = resolveAuthoritativeCodec(nestedAudioCodec, mergedAudio, 'audio')
+    }
+  }
   const mergedHls = Boolean(desc.hls)
   const nestedVideoHeight =
     Array.isArray(mergedMedia?.video) && mergedMedia.video[0]?.height

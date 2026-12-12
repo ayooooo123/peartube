@@ -1049,6 +1049,15 @@ class AudioStreamBalancerTest {
         // credits, and omitted-duration long/short recordings must match native semantics.
         assertTrue(TrackMatchVerifier.isStrongMatch("Artist", "Song (feat. Guest)", "Artist", "Artist, Guest - Song", 200, 200))
         assertTrue(TrackMatchVerifier.isStrongMatch("Artist", "Artist, Guest - Song", "Artist", "Song (feat. Guest)", 200, 200))
+        assertFalse(TrackMatchVerifier.isStrongMatch("Artist", "Song (feat. Guest)", "Artist", "Guest, Artist - Song", 200, 200))
+        assertFalse(TrackMatchVerifier.isStrongMatch("Artist", "Guest, Artist - Song", "Artist", "Song (feat. Guest)", 200, 200))
+        assertTrue(TrackMatchVerifier.isStrongMatch("Artist", "Artist, Guest - Song (feat. Other)", "Artist, Guest feat. Other", "Song", 200, 200))
+        assertTrue(TrackMatchVerifier.isStrongMatch("Artist, Guest feat. Other", "Song", "Artist", "Artist, Guest - Song (feat. Other)", 200, 200))
+        assertTrue(TrackMatchVerifier.isStrongMatch("Artist", "Song (feat. Roxy Music)", "Artist, Roxy Music", "Song", 200, 200))
+        assertFalse(TrackMatchVerifier.isStrongMatch("", "Bad Blood", "Taylor Swift (feat. Kendrick Lamar)", "Bad Blood", 200, 0))
+        assertFalse(TrackMatchVerifier.isStrongMatch("", "Bad Blood", "Taylor Swift (with Kendrick Lamar)", "Bad Blood", 200, 0))
+        assertTrue(TrackMatchVerifier.isStrongMatch("Artist (feat. Guest)", "Artist - Song", "Artist", "Song (feat. Guest)", 200, 200))
+        assertTrue(TrackMatchVerifier.isStrongMatch("Artist", "Song (feat. Guest)", "Artist (feat. Guest)", "Artist - Song", 200, 200))
         assertTrue(
             TrackMatchVerifier.isStrongMatch(
                 "Kendrick Lamar, Taylor Swift",

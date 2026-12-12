@@ -264,6 +264,7 @@ data class MusicState(
     val audioOutput: String? = null,
     val updatedAt: Long = 0L,
     val playbackInstanceId: Long = 0L,
+    val playbackStarted: Boolean = false,
 ) {
     val hasQueue: Boolean get() = order.isNotEmpty() && index in order.indices
     val currentTrack: TrackItem? get() = if (hasQueue) queue.getOrNull(order[index]) else null
@@ -350,6 +351,7 @@ object MusicQueue {
             audioOutput = null,
             updatedAt = nowMs,
             playbackInstanceId = state.playbackInstanceId + 1L,
+            playbackStarted = false,
         )
         return QueueStep(state = nextState, openTrack = track)
     }
@@ -514,6 +516,7 @@ object MusicQueue {
                     error = null,
                     updatedAt = nowMs,
                     playbackInstanceId = state.playbackInstanceId + 1L,
+                    playbackStarted = false,
                 ),
                 openTrack = state.currentTrack,
             )
@@ -533,6 +536,7 @@ object MusicQueue {
                     error = null,
                     updatedAt = nowMs,
                     playbackInstanceId = state.playbackInstanceId + 1L,
+                    playbackStarted = false,
                 ),
                 openTrack = track,
             )
@@ -551,6 +555,7 @@ object MusicQueue {
                     error = null,
                     updatedAt = nowMs,
                     playbackInstanceId = state.playbackInstanceId + 1L,
+                    playbackStarted = false,
                 ),
                 openTrack = track,
             )
@@ -593,6 +598,7 @@ object MusicQueue {
                 error = null,
                 updatedAt = nowMs,
                 playbackInstanceId = state.playbackInstanceId + 1L,
+                playbackStarted = false,
             ),
             openTrack = track,
         )
@@ -617,6 +623,7 @@ object MusicQueue {
                 error = null,
                 updatedAt = nowMs,
                 playbackInstanceId = state.playbackInstanceId + 1L,
+                playbackStarted = false,
             ),
             openTrack = track,
         )
@@ -669,6 +676,7 @@ object MusicQueue {
                         error = null,
                         updatedAt = nowMs,
                         playbackInstanceId = if (state.playing) state.playbackInstanceId + 1L else state.playbackInstanceId,
+                        playbackStarted = false,
                     ),
                     openTrack = if (state.playing) nextTrack else null,
                 )
@@ -740,6 +748,7 @@ object MusicQueue {
             audioOutput = null,
             updatedAt = nowMs,
             playbackInstanceId = state.playbackInstanceId + 1L,
+            playbackStarted = false,
         )
 
     fun applyRemoteState(
@@ -904,11 +913,15 @@ internal fun isMatchingExternalTrack(
     if (songVid.isNotEmpty() && curVid.isNotEmpty() && curVid == songVid) {
         return true
     }
-    val targetTitle = fold(song.title)
-    if (targetTitle.isEmpty() || fold(current.title) != targetTitle) return false
-    val targetArtist = fold(song.artist.ifBlank { fallbackArtist })
-    val curArtist = fold(current.artist)
-    return targetArtist.isEmpty() || curArtist.isEmpty() || curArtist == targetArtist
+    val targetTitle = song.title.trim()
+    if (targetTitle.isEmpty() || current.title.isBlank()) return false
+    val targetArtist = song.artist.ifBlank { fallbackArtist }.trim()
+    return TrackMatchVerifier.evaluateMatch(
+        targetArtist = targetArtist,
+        targetTitle = targetTitle,
+        candArtist = current.artist,
+        candTitle = current.title,
+    ) == true
 }
 
 internal object ExternalStreamRetryPolicy {
@@ -2096,6 +2109,9 @@ class MusicPlayerController(
                 }
                 handle = openedHandle
                 openedKey = track.key
+                val startedState = _state.value.copy(playbackStarted = true)
+                _state.value = startedState
+                persist(startedState)
                 ensurePolling(openedHandle)
                 schedulePrefetchUpcoming()
             }

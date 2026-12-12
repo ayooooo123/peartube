@@ -284,6 +284,13 @@ internal object TrackMatchVerifier {
         " feat.", " feat ", " ft.", " ft ", " featuring ", " with ",
     )
 
+    private val CHANNEL_SUFFIX_WORDS = setOf("topic", "official", "vevo", "music", "records")
+
+    private fun isChannelSuffixTail(raw: String): Boolean {
+        val words = raw.trim().split(Regex("""\s+""")).filter { it.isNotEmpty() }
+        return words.isNotEmpty() && words.all { it in CHANNEL_SUFFIX_WORDS }
+    }
+
     private fun findCollabXSep(low: String): Int? {
         var offset = 0
         while (offset < low.length) {
@@ -292,7 +299,8 @@ internal object TrackMatchVerifier {
             val after = low.substring(idx + 3).trimStart()
             if (idx >= 1 &&
                 after.firstOrNull()?.isLetterOrDigit() == true &&
-                !after.startsWith("and ")
+                !after.startsWith("and ") &&
+                !isChannelSuffixTail(after)
             ) {
                 return idx
             }
@@ -302,7 +310,8 @@ internal object TrackMatchVerifier {
     }
 
     private fun extractPrimaryArtistForMatch(raw: String): String {
-        val trimmed = raw.trim()
+        val (withoutParenFeat, _) = extractFeaturedArtistsFromTitle(raw)
+        val trimmed = withoutParenFeat.trim()
         if (trimmed.isEmpty()) return ""
         val low = trimmed.lowercase(Locale.ROOT)
         // Prioritize explicit collaboration/featuring delimiters over standalone " x " so artist
@@ -394,14 +403,18 @@ internal object TrackMatchVerifier {
                 segs = next
             }
         }
-        // Split standalone " x " LAST (after "&", " and ", commas, etc.) so artist names ending
-        // in X such as "Lil Nas X & Billy Ray Cyrus" never lose the trailing X.
+        // Split standalone " x " LAST (after "&", " and ", commas, etc.), skipping channel-suffix
+        // tails such as "Lil Nas X Official" so artist names ending in X stay intact.
         val afterX = ArrayList<String>()
         for (seg in segs) {
-            for (part in seg.split(" x ")) {
-                val p = part.trim()
-                if (p.isNotEmpty()) afterX.add(p)
+            var rest = seg
+            while (true) {
+                val idx = findCollabXSep(rest.lowercase(Locale.ROOT)) ?: break
+                val left = rest.substring(0, idx).trim()
+                if (left.isNotEmpty()) afterX.add(left)
+                rest = rest.substring(idx + 3).trim()
             }
+            if (rest.isNotEmpty()) afterX.add(rest)
         }
         return afterX
     }
@@ -409,17 +422,19 @@ internal object TrackMatchVerifier {
     private fun splitArtistPrimaryAndFeatured(raw: String): Pair<List<String>, List<String>> {
         val trimmed = raw.trim()
         if (trimmed.isEmpty()) return emptyList<String>() to emptyList()
-        val low = trimmed.lowercase(Locale.ROOT)
+        val (withoutParenFeat, parenFeatured) = extractFeaturedArtistsFromTitle(trimmed)
+        val head = withoutParenFeat.trim()
+        val low = head.lowercase(Locale.ROOT)
         val earliest = FEATURING_DELIMS
             .mapNotNull { sep -> low.indexOf(sep).takeIf { it >= 1 }?.let { it to sep.length } }
             .minByOrNull { it.first }
         return if (earliest != null) {
             val (idx, sepLen) = earliest
-            val primary = splitArtistSegments(trimmed.substring(0, idx), false, true)
-            val featured = splitArtistSegments(trimmed.substring(idx + sepLen), false, true)
-            primary to featured
+            val primary = splitArtistSegments(head.substring(0, idx), false, true)
+            val inlineFeatured = splitArtistSegments(head.substring(idx + sepLen), false, true)
+            primary to mergeCreditMultisets(inlineFeatured, parenFeatured)
         } else {
-            splitArtistSegments(trimmed, false, true) to emptyList()
+            splitArtistSegments(head, false, true) to parenFeatured
         }
     }
 
@@ -492,8 +507,7 @@ internal object TrackMatchVerifier {
             ) {
                 return true
             }
-            val sideStripped = stripTrailingChannelSuffixes(side, targetArtistId)
-            val segs = splitArtistSegments(sideStripped, false, true)
+            val segs = splitArtistSegments(sideId, false, true)
             return matchesCoreCredits(segs, coreTargetSegs, exactLen = false)
         }
         for (seg in atomicSegs) {
@@ -518,12 +532,12 @@ internal object TrackMatchVerifier {
             val cleanedRaw = stripNoiseParens(rawSeg)
             val cleanedSegId = normalizeArtistIdentity(cleanedRaw)
             val strippedSegId = stripTrailingChannelSuffixes(cleanedRaw, fullArtistId)
-            val segSegs = splitArtistSegments(strippedSegId, false, true)
+            val segSegs = splitArtistSegments(cleanedSegId, false, true)
             return if ((fullArtistId.isNotEmpty() && (segId == fullArtistId || cleanedSegId == fullArtistId || strippedSegId == fullArtistId)) ||
                 (primaryArtistId.isNotEmpty() && (segId == primaryArtistId || cleanedSegId == primaryArtistId || strippedSegId == primaryArtistId)) ||
                 matchesCoreCredits(segSegs, coreTargetSegs, exactLen = true)
             ) {
-                strippedSegId
+                cleanedSegId
             } else {
                 null
             }
@@ -575,7 +589,7 @@ internal object TrackMatchVerifier {
         return count
     }
 
-    private val FEAT_PREFIXES = listOf("feat. ", "feat.", "feat ", "ft. ", "ft.", "ft ", "featuring ")
+    private val FEAT_PREFIXES = listOf("feat. ", "feat.", "feat ", "ft. ", "ft.", "ft ", "featuring ", "with ")
     private val TRAILING_FEAT_SEPS = listOf(" feat. ", " feat ", " ft. ", " ft ", " featuring ")
 
     private fun stripFeatPrefix(raw: String): String? {
@@ -708,11 +722,13 @@ internal object TrackMatchVerifier {
         val artistKey = when {
             primary.isNotEmpty() -> {
                 val lead = primary.first()
-                val rest = (primary.drop(1) + featured).sorted()
-                (listOf(lead) + rest).joinToString(",") { "${it.length}:$it" }
+                val coPrimary = primary.drop(1).sorted()
+                val pPart = (listOf(lead) + coPrimary).joinToString(",") { "${it.length}:$it" }
+                val fPart = featured.sorted().joinToString(",") { "${it.length}:$it" }
+                if (featured.isEmpty()) "p:$pPart" else "p:$pPart;f:$fPart"
             }
             featured.isNotEmpty() -> {
-                "feat:" + featured.sorted().joinToString(",") { "${it.length}:$it" }
+                "f:" + featured.sorted().joinToString(",") { "${it.length}:$it" }
             }
             else -> return null
         }
@@ -766,35 +782,61 @@ internal object TrackMatchVerifier {
         // 1. Normalize artist credits and extract featured artists from both artist & title fields.
         val primaryArtist = extractPrimaryArtistForMatch(tArtist).ifBlank { tArtist }
         val targetArtistId = normalizeArtistIdentity(tArtist)
-        val coreTargetSegs = splitArtistSegments(targetArtistId, false, true)
+        val (targetArtistPrimary, targetArtistFeatured) = splitArtistPrimaryAndFeatured(targetArtistId)
+        val coreTargetSegs = mergeCreditMultisets(targetArtistPrimary, targetArtistFeatured)
 
         // Strip artist prefix from both titles BEFORE extracting featured credits or checking
         // variant markers so an artist name containing a marker word (e.g. "Little Mix - Black Magic")
         // never masks "(Mix)" in the title.
         var (strippedTargetTitle, strippedTargetPrefixRaw) =
             stripArtistFromCandTitle(tTitle, tArtist, primaryArtist, coreTargetSegs)
+        if (strippedTargetPrefixRaw.isEmpty() && targetArtistPrimary.isNotEmpty()) {
+            val primaryStrip = stripArtistFromCandTitle(tTitle, tArtist, primaryArtist, targetArtistPrimary)
+            strippedTargetTitle = primaryStrip.first
+            strippedTargetPrefixRaw = primaryStrip.second
+        }
         if (strippedTargetPrefixRaw.isEmpty() && coreTargetSegs.isNotEmpty()) {
             val candArtistIdHint = normalizeArtistIdentity(cArtist)
-            val candArtistSegsHint = splitArtistSegments(candArtistIdHint, false, true)
+            val (candArtistPrimaryHint, candArtistFeaturedHint) =
+                splitArtistPrimaryAndFeatured(candArtistIdHint)
             val (candPreStripped, candPrePrefix) =
                 stripArtistFromCandTitle(cTitle, tArtist, primaryArtist, coreTargetSegs)
-            val candPrefixSegsHint = splitArtistSegments(candPrePrefix, false, true)
-            val (_, candTitleFeatHint) = extractFeaturedArtistsFromTitle(candPreStripped)
-            val candHintSegs = mergeCreditMultisets(
-                mergeCreditMultisets(candArtistSegsHint, candPrefixSegsHint),
-                candTitleFeatHint,
-            )
-            if (candHintSegs.size > coreTargetSegs.size &&
-                matchesCoreCredits(candHintSegs, coreTargetSegs, exactLen = false)
+            val (candPrefixPrimaryHint, candPrefixFeaturedHint) =
+                splitArtistPrimaryAndFeatured(candPrePrefix)
+            val candPrimaryHint = mergeCreditMultisets(candArtistPrimaryHint, candPrefixPrimaryHint)
+            if (candPrimaryHint.size > coreTargetSegs.size &&
+                matchesCoreCredits(candPrimaryHint, coreTargetSegs, exactLen = false)
             ) {
-                val targetCombinedStrip =
-                    stripArtistFromCandTitle(tTitle, tArtist, primaryArtist, candHintSegs)
-                strippedTargetTitle = targetCombinedStrip.first
-                strippedTargetPrefixRaw = targetCombinedStrip.second
+                val primaryStrip = stripArtistFromCandTitle(tTitle, tArtist, primaryArtist, candPrimaryHint)
+                strippedTargetTitle = primaryStrip.first
+                strippedTargetPrefixRaw = primaryStrip.second
+            }
+            val candNonTitleHint = mergeCreditMultisets(
+                candPrimaryHint,
+                mergeCreditMultisets(candArtistFeaturedHint, candPrefixFeaturedHint),
+            )
+            if (strippedTargetPrefixRaw.isEmpty() &&
+                candNonTitleHint.size > coreTargetSegs.size &&
+                matchesCoreCredits(candNonTitleHint, coreTargetSegs, exactLen = false)
+            ) {
+                val nonTitleStrip = stripArtistFromCandTitle(tTitle, tArtist, primaryArtist, candNonTitleHint)
+                strippedTargetTitle = nonTitleStrip.first
+                strippedTargetPrefixRaw = nonTitleStrip.second
+            }
+            if (strippedTargetPrefixRaw.isEmpty()) {
+                val (_, candTitleFeatHint) = extractFeaturedArtistsFromTitle(candPreStripped)
+                val candHintSegs = mergeCreditMultisets(candNonTitleHint, candTitleFeatHint)
+                if (candHintSegs.size > coreTargetSegs.size &&
+                    matchesCoreCredits(candHintSegs, coreTargetSegs, exactLen = false)
+                ) {
+                    val targetCombinedStrip =
+                        stripArtistFromCandTitle(tTitle, tArtist, primaryArtist, candHintSegs)
+                    strippedTargetTitle = targetCombinedStrip.first
+                    strippedTargetPrefixRaw = targetCombinedStrip.second
+                }
             }
         }
         val (cleanTargetTitle, targetTitleFeatured) = extractFeaturedArtistsFromTitle(strippedTargetTitle)
-        val (targetArtistPrimary, targetArtistFeatured) = splitArtistPrimaryAndFeatured(targetArtistId)
         val (tPrefixPrimary, tPrefixFeatured) = splitArtistPrimaryAndFeatured(strippedTargetPrefixRaw)
         val targetFeatured = mergeCreditMultisets(
             mergeCreditMultisets(targetArtistFeatured, tPrefixFeatured),
@@ -885,9 +927,13 @@ internal object TrackMatchVerifier {
             if ((targetArtistId.isNotEmpty() || targetAllSegs.isNotEmpty()) && inferred.isEmpty()) {
                 return null
             }
-            val inferredStripped = stripTrailingChannelSuffixes(inferred, targetArtistId)
-            val (inferredPrimary, inferredFeatured) = splitArtistPrimaryAndFeatured(inferredStripped)
-            val candPrimaryRaw = mergeCreditMultisets(inferredPrimary, prefixPrimary)
+            val inferredNorm = normalizeArtistIdentity(inferred)
+            val (inferredPrimary, inferredFeatured) = splitArtistPrimaryAndFeatured(inferredNorm)
+            val candPrimaryRaw = if (prefixPrimary.isNotEmpty()) {
+                mergeCreditMultisets(prefixPrimary, inferredPrimary)
+            } else {
+                inferredPrimary
+            }
             val candFeatured = mergeCreditMultisets(
                 mergeCreditMultisets(inferredFeatured, prefixFeatured),
                 candTitleFeatured,
@@ -898,23 +944,28 @@ internal object TrackMatchVerifier {
                 addAll(candFeatured)
             }
             if (targetArtistId.isNotEmpty() || targetAllSegs.isNotEmpty()) {
-                val inferredId = normalizeArtistIdentity(inferred)
                 val exactInferred = targetArtistId.isNotEmpty() &&
                     targetFeatured.isEmpty() &&
                     candFeatured.isEmpty() &&
                     strippedCandPrefixRaw.isEmpty() && (
-                    inferredId == targetArtistId ||
-                        stripTrailingChannelSuffixes(inferredId, targetArtistId) == targetArtistId
+                    inferredNorm == targetArtistId ||
+                        stripTrailingChannelSuffixes(inferredNorm, targetArtistId) == targetArtistId
                     )
                 val artistOk = exactInferred || rolesCompatible(candPrimaryRaw, candFeatured, combined)
                 if (!artistOk) return null
+            } else if (candFeatured.isNotEmpty()) {
+                return null
             }
             combined
         } else {
             val rawHaystack = stripChannelTopicSuffix(cArtist)
-            val haystackStripped = stripTrailingChannelSuffixes(rawHaystack, targetArtistId)
-            val (artistPrimary, artistFeatured) = splitArtistPrimaryAndFeatured(haystackStripped)
-            val candPrimaryRaw = mergeCreditMultisets(artistPrimary, prefixPrimary)
+            val candArtistId = normalizeArtistIdentity(rawHaystack)
+            val (artistPrimary, artistFeatured) = splitArtistPrimaryAndFeatured(candArtistId)
+            val candPrimaryRaw = if (prefixPrimary.isNotEmpty()) {
+                mergeCreditMultisets(prefixPrimary, artistPrimary)
+            } else {
+                artistPrimary
+            }
             val candFeatured = mergeCreditMultisets(
                 mergeCreditMultisets(artistFeatured, prefixFeatured),
                 candTitleFeatured,
@@ -925,7 +976,6 @@ internal object TrackMatchVerifier {
                 addAll(candFeatured)
             }
             if (targetArtistId.isNotEmpty() || targetAllSegs.isNotEmpty()) {
-                val candArtistId = normalizeArtistIdentity(rawHaystack)
                 val exactFullArtist = targetArtistId.isNotEmpty() &&
                     targetFeatured.isEmpty() &&
                     candFeatured.isEmpty() &&
@@ -935,6 +985,8 @@ internal object TrackMatchVerifier {
                     )
                 val artistOk = exactFullArtist || rolesCompatible(candPrimaryRaw, candFeatured, combined)
                 if (!artistOk) return null
+            } else if (candFeatured.isNotEmpty()) {
+                return null
             }
             combined
         }

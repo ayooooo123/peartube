@@ -1576,6 +1576,7 @@ class AppModel(private val app: Application) {
             lastRecordedRecentTrackId = ""
             return
         }
+        if (!snapshot.playbackStarted && snapshot.positionMs <= 0L) return
         if (!snapshot.playing && snapshot.positionMs <= 0L) return
         if (snapshot.sourceLabel == GLOBAL_RADIO_SOURCE_LABEL) {
             recordGlobalRadioPlayed(track)

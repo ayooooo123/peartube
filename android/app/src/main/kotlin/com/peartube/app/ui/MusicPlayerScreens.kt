@@ -111,6 +111,7 @@ import com.peartube.app.RepeatMode
 import com.peartube.app.StreamSaveState
 import com.peartube.app.ThumbHash
 import com.peartube.app.TrackItem
+import com.peartube.app.SongCollectionReducer
 import com.peartube.app.canonicalSongId
 import com.peartube.app.downloadingLabel
 import com.peartube.app.fold
@@ -308,8 +309,7 @@ fun MiniPlayerDock(
     val likedSongs by model.likedSongs.collectAsState()
     val track = state.currentTrack ?: return
     val trackLiked = remember(track.key, track.title, track.artist, track.externalVideoId, likedSongs) {
-        val id = canonicalSongId(track.title, track.artist, track.key, track.externalVideoId)
-        id.isNotBlank() && likedSongs.any { it.id == id }
+        SongCollectionReducer.isLiked(likedSongs, track.title, track.artist, track.key, track.externalVideoId)
     }
     val saveState = remember(track.key, track.externalVideoId, catalog.allTracks, acquireJobs, saveJobMap, submittingKeys, savedKeys) {
         resolveStreamSaveState(track, catalog, acquireJobs, saveJobMap, submittingKeys, savedKeys)
@@ -603,10 +603,7 @@ fun MusicPlayerFullScreen(
     val track = state.currentTrack
     val trackLiked = remember(track?.key, track?.title, track?.artist, track?.externalVideoId, likedSongs) {
         if (track == null) false
-        else {
-            val id = canonicalSongId(track.title, track.artist, track.key, track.externalVideoId)
-            id.isNotBlank() && likedSongs.any { it.id == id }
-        }
+        else SongCollectionReducer.isLiked(likedSongs, track.title, track.artist, track.key, track.externalVideoId)
     }
     var scrub by remember { mutableStateOf<Float?>(null) }
     var activeTab by remember { mutableStateOf(MusicSheetTab.NowPlaying) }

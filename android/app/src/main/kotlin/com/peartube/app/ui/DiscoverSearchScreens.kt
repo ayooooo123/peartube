@@ -133,6 +133,8 @@ import com.peartube.app.TrackMenuTarget
 import com.peartube.app.TrackRow
 import com.peartube.app.VideoQueueItem
 import com.peartube.app.YouTubeCandidate
+import com.peartube.app.SongCollectionReducer
+import com.peartube.app.TrackMatchVerifier
 import com.peartube.app.canonicalSongId
 import com.peartube.app.findIn
 import com.peartube.app.fold
@@ -3904,9 +3906,15 @@ fun SearchScreen(
 
     val libraryCount = matchedFilms.size + matchedAlbums.size + matchedTracks.size + matchedClips.size
     val hasLibraryHits = libraryCount > 0
-    val ownedTrackSignatures = remember(catalog.allTracks) {
-        catalog.allTracks.map { "${fold(it.artist)}|${fold(it.name)}" }.toHashSet()
-    }
+    fun isSongInLibrary(song: com.peartube.app.YtmSongItem): Boolean =
+        catalog.candidateTracksForTitle(song.title, song.artist).any { row ->
+            TrackMatchVerifier.evaluateMatch(
+                targetArtist = song.artist,
+                targetTitle = song.title,
+                candArtist = row.artist,
+                candTitle = row.name,
+            ) == true
+        }
     val musicCatalogMatch = rawYtmSearch.query.equals(activeQuery, ignoreCase = true)
     val musicResult = remember(rawYtmSearch, musicCatalogMatch, activeQuery) {
         if (musicCatalogMatch) SearchRanking.rankMusicResult(activeQuery, rawYtmSearch)
@@ -4796,9 +4804,14 @@ fun SearchScreen(
                                                     ) {
                                                         val previewSongs = musicResult.songs.take(4)
                                                         previewSongs.forEachIndexed { idx, song ->
-                                                            val inLib = "${fold(song.artist)}|${fold(song.title)}" in ownedTrackSignatures
-                                                            val songId = canonicalSongId(song.title, song.artist, externalVideoId = song.videoId)
+                                                            val inLib = isSongInLibrary(song)
                                                             val isActive = isMatchingExternalTrack(musicState.currentTrack, song)
+                                                            val songLiked = SongCollectionReducer.isLiked(
+                                                                likedSongs,
+                                                                song.title,
+                                                                song.artist,
+                                                                externalVideoId = song.videoId,
+                                                            )
                                                             YtmSongListRow(
                                                                 song = song,
                                                                 indexLabel = null,
@@ -4806,7 +4819,7 @@ fun SearchScreen(
                                                                 isActive = isActive,
                                                                 isBuffering = isActive && musicState.buffering && musicState.playing,
                                                                 isPlaying = isActive && musicState.playing,
-                                                                liked = songId in likedIds,
+                                                                liked = songLiked,
                                                                 onToggleLike = { model.toggleLikeYtmSong(song) },
                                                                 onPlay = {
                                                                     focusManager.clearFocus()
@@ -5419,9 +5432,14 @@ fun SearchScreen(
                                         SectionHeader(title = "Songs")
                                     }
                                     itemsIndexed(musicResult.songs, key = { idx, s -> "ms-song-$idx-${s.videoId}" }) { idx, song ->
-                                        val inLib = "${fold(song.artist)}|${fold(song.title)}" in ownedTrackSignatures
-                                        val songId = canonicalSongId(song.title, song.artist, externalVideoId = song.videoId)
+                                        val inLib = isSongInLibrary(song)
                                         val isActive = isMatchingExternalTrack(musicState.currentTrack, song)
+                                        val songLiked = SongCollectionReducer.isLiked(
+                                            likedSongs,
+                                            song.title,
+                                            song.artist,
+                                            externalVideoId = song.videoId,
+                                        )
                                         YtmSongListRow(
                                             song = song,
                                             indexLabel = null,
@@ -5429,7 +5447,7 @@ fun SearchScreen(
                                             isActive = isActive,
                                             isBuffering = isActive && musicState.buffering && musicState.playing,
                                             isPlaying = isActive && musicState.playing,
-                                            liked = songId in likedIds,
+                                            liked = songLiked,
                                             onToggleLike = { model.toggleLikeYtmSong(song) },
                                             onPlay = {
                                                 focusManager.clearFocus()

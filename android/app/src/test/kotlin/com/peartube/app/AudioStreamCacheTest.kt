@@ -106,6 +106,33 @@ class AudioStreamCacheTest {
     }
 
     @Test
+    fun savedSuggestedSongPreservesDurationAndDiskCacheKeyIsVersionedByDuration() {
+        val suggested = SuggestedSong(
+            id = "short-intro-1",
+            title = "Intro",
+            artist = "Daft Punk",
+            album = "Discovery",
+            durationSecs = 10,
+            previewUrl = "",
+            artUrl = "https://img.example/intro.jpg",
+        )
+        val record = SavedSongRecord.fromSuggestedSong(suggested)
+        assertNotNull(record)
+        assertEquals(10, record!!.durationSecs)
+        val restored = SavedSongRecord.fromJson(record.toJson())
+        assertNotNull(restored)
+        assertEquals(10, restored!!.durationSecs)
+        val track10 = restored.toPlayableTrackItem(LibraryCatalog.Empty)
+        assertEquals(10, track10.expectedDurationSec)
+
+        val track60 = track10.copy(expectedDurationSec = 60)
+        val key10 = AudioStreamCache.cacheKeyFor(track10)
+        val key60 = AudioStreamCache.cacheKeyFor(track60)
+        assertTrue("Metadata disk cache key must use versioned sig2_ prefix: $key10", key10.startsWith("sig2_"))
+        assertTrue("Metadata disk cache key must include expectedDurationSec", key10 != key60)
+    }
+
+    @Test
     fun audioStreamCacheEnforcesLruBudgetAndRespectsPinnedKeys() {
         val dir = Files.createTempDirectory("pt-audio-cache-lru").toFile()
         try {

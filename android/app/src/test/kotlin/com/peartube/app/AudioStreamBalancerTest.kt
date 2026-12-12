@@ -70,7 +70,7 @@ class AudioStreamBalancerTest {
     }
 
     @Test
-    fun circuitBreakerCoolsDownBotBlockedYouTubeAndOrdersHealthyFallbacks() {
+    fun circuitBreakerCoolsDownBotBlockedYouTubeAndHomeRelay() {
         val t0 = 1_000_000L
         assertTrue(AudioStreamBalancer.isAvailable(AudioStreamSource.YOUTUBE, t0))
         assertFalse(AudioStreamBalancer.isYouTubeBotBlocked(t0))
@@ -85,29 +85,19 @@ class AudioStreamBalancerTest {
             ),
         )
 
-        // Default healthy fallback order: Bandcamp -> SoundCloud -> Audius -> Odysee.
-        assertEquals(
-            listOf(
-                AudioStreamSource.BANDCAMP,
-                AudioStreamSource.SOUNDCLOUD,
-                AudioStreamSource.AUDIUS,
-                AudioStreamSource.ODYSEE,
+        // Home Relay enters cooldown immediately on unavailability and recovers after cooldown.
+        AudioStreamBalancer.recordFailure(AudioStreamSource.HOME_RELAY, nowMs = t0)
+        assertFalse(AudioStreamBalancer.isAvailable(AudioStreamSource.HOME_RELAY, t0 + 1_000L))
+        assertTrue(
+            AudioStreamBalancer.isAvailable(
+                AudioStreamSource.HOME_RELAY,
+                t0 + AudioStreamBalancer.HOME_RELAY_UNAVAILABLE_COOLDOWN_MS + 1L,
             ),
-            AudioStreamBalancer.orderedFallbackSources(nowMs = t0),
-        )
-
-        // Record a SoundCloud success + Audius consecutive failures -> SoundCloud promoted first, Audius cooled down.
-        AudioStreamBalancer.recordSuccess(AudioStreamSource.SOUNDCLOUD)
-        AudioStreamBalancer.recordFailure(AudioStreamSource.AUDIUS, nowMs = t0)
-        AudioStreamBalancer.recordFailure(AudioStreamSource.AUDIUS, nowMs = t0)
-        assertEquals(
-            listOf(AudioStreamSource.SOUNDCLOUD, AudioStreamSource.BANDCAMP, AudioStreamSource.ODYSEE),
-            AudioStreamBalancer.orderedFallbackSources(nowMs = t0 + 1_000L),
         )
     }
 
     @Test
-    fun trackMatchVerifierRejectsUnrelatedVideosAndCovers() {
+    fun trackMatchVerifierRejectsStemsRemixesMashupsAndCovers() {
         // Must reject unrelated drum solo and M.I.A. for Mike Linden - Paper Planes II: 1903.
         assertFalse(
             TrackMatchVerifier.isStrongMatch(
@@ -127,23 +117,55 @@ class AudioStreamBalancerTest {
                 candDurationSec = 205,
             ),
         )
-        // Must accept authentic SoundCloud / Odysee uploads matching artist + title.
+        // Must reject Bandcamp clicktrack stems, hyphenated re-mixes, and mashup beat edits.
+        assertFalse(
+            TrackMatchVerifier.isStrongMatch(
+                targetArtist = "Arctic Monkeys",
+                targetTitle = "R U Mine?",
+                candArtist = "Arctic Monkeys (First to Eleven Stems)",
+                candTitle = "R U Mine - Mix Stems Clicktrack",
+                candDurationSec = 218,
+                expectedDurationSec = 201,
+            ),
+        )
+        assertFalse(
+            TrackMatchVerifier.isStrongMatch(
+                targetArtist = "Rammstein",
+                targetTitle = "Ich Will",
+                candArtist = "Alex Santana / Rammstein",
+                candTitle = "Ich Will (Down Re-mix)",
+                candDurationSec = 236,
+                expectedDurationSec = 217,
+            ),
+        )
+        assertFalse(
+            TrackMatchVerifier.isStrongMatch(
+                targetArtist = "Linkin Park",
+                targetTitle = "Faint",
+                candArtist = "DIGANTA",
+                candTitle = "Faint (Linkin Park) x Sinais (Bianca Oblivion & ONHELL) - POLAR BEAT EDIT",
+                candDurationSec = 158,
+                expectedDurationSec = 162,
+            ),
+        )
+        // Must accept authentic uploads matching artist + title.
         assertTrue(
             TrackMatchVerifier.isStrongMatch(
                 targetArtist = "System of a Down",
                 targetTitle = "Chop Suey!",
-                candArtist = "Patrick Drummer",
+                candArtist = "System of a Down",
                 candTitle = "System of a down - Chop Suey",
                 candDurationSec = 212,
             ),
         )
         assertTrue(
             TrackMatchVerifier.isStrongMatch(
-                targetArtist = "System of a Down",
-                targetTitle = "Chop Suey!",
-                candArtist = "",
-                candTitle = "System of a Down Chop Suey (HD Rip)",
-                candDurationSec = 210,
+                targetArtist = "Arctic Monkeys",
+                targetTitle = "R U Mine?",
+                candArtist = "Arctic Monkeys",
+                candTitle = "R U Mine?",
+                candDurationSec = 201,
+                expectedDurationSec = 201,
             ),
         )
         // Must reject covers/remixes unless requested.
@@ -266,10 +288,22 @@ class AudioStreamBalancerTest {
                 ),
                 parsed,
             )
-            // Encrypted playlists must be rejected cleanly.
+            // Encrypted and byte-range playlists must be rejected cleanly.
             assertTrue(
                 AudioStreamCache.parseHlsVodAudioPlaylist(
                     "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"k.key\"\nseg0.ts\n",
+                    playlistUrl,
+                ).isEmpty(),
+            )
+            assertTrue(
+                AudioStreamCache.parseHlsVodAudioPlaylist(
+                    "#EXTM3U\n#EXTINF:10,\n#EXT-X-BYTERANGE:1024@0\nmedia.m4a\n#EXT-X-ENDLIST\n",
+                    playlistUrl,
+                ).isEmpty(),
+            )
+            assertTrue(
+                AudioStreamCache.parseHlsVodAudioPlaylist(
+                    "#EXTM3U\n#EXT-X-MAP:URI=\"media.m4a\",BYTERANGE=\"512@0\"\n#EXTINF:10,\nmedia.m4a\n#EXT-X-ENDLIST\n",
                     playlistUrl,
                 ).isEmpty(),
             )
@@ -285,90 +319,155 @@ class AudioStreamBalancerTest {
     }
 
     @Test
-    fun parseBandcampTralbumExtractsDirectMp3StreamForMatchingTrack() {
-        val rawJson = """{"artist":"Mike Linden","trackinfo":[""" +
-            """{"title":"Paper Planes I: Kites","duration":240.5,"file":{"mp3-128":"https://t4.bcbits.com/stream/kites?token=1"}},""" +
-            """{"title":"Paper Planes II: 1903","duration":349.135,"file":{"mp3-128":"https://t4.bcbits.com/stream/1903?token=2&amp=ok"}}""" +
-            """]}"""
-        val escaped = rawJson
-            .replace("&", "&amp;")
-            .replace("\"", "&quot;")
-        val html = """<html><head><script data-tralbum="$escaped"></script></head></html>"""
-
-        val resolved = ExternalDiscoveryApi.parseBandcampTralbumStream(
-            pageHtml = html,
-            targetArtist = "Mike Linden",
-            targetTitle = "Paper Planes II: 1903",
-            pageUrl = "https://mikelinden.bandcamp.com/album/bubble-squeak",
+    fun prefetchHlsAudioResolvesMasterManifestAudioRenditionBeforeFetchingSegments() = runBlocking {
+        // RFC 8216 packed HLS AAC segments begin with a 10-byte ID3v2 header + payload before ADTS.
+        val id3PayloadLen = 16
+        val id3Header = byteArrayOf(
+            'I'.code.toByte(), 'D'.code.toByte(), '3'.code.toByte(),
+            4, 0, 0,
+            0, 0, 0, id3PayloadLen.toByte(),
         )
-        assertNotNull(resolved)
-        assertEquals(AudioStreamSource.BANDCAMP.id, resolved?.source)
-        assertEquals("audio/mpeg", resolved?.contentType)
-        assertFalse(resolved?.isHls == true)
-        assertEquals("https://t4.bcbits.com/stream/1903?token=2&amp=ok", resolved?.streamUrl)
-        assertEquals(349_135L, resolved?.durationMs)
+        val id3Body = ByteArray(id3PayloadLen) { 0x20 }
+        val adtsBody = ByteArray(1024) { (it % 251).toByte() }.apply {
+            this[0] = 0xFF.toByte()
+            this[1] = 0xF1.toByte()
+        }
+        val seg0 = id3Header + id3Body + adtsBody
+        val seg1 = ByteArray(768) { ((it * 5) % 251).toByte() }
+        val expected = seg0 + seg1
+        val masterM3u8 = """
+            #EXTM3U
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="234",NAME="English",DEFAULT=YES,AUTOSELECT=YES,URI="audio/index.m3u8"
+            #EXT-X-STREAM-INF:BANDWIDTH=800000,AUDIO="234"
+            video/index.m3u8
+        """.trimIndent().toByteArray(Charsets.UTF_8)
+        val audioM3u8 = """
+            #EXTM3U
+            #EXT-X-VERSION:3
+            #EXT-X-TARGETDURATION:10
+            #EXT-X-MEDIA-SEQUENCE:0
+            #EXTINF:10.0,
+            seg0.aac
+            #EXTINF:8.0,
+            seg1.aac
+            #EXT-X-ENDLIST
+        """.trimIndent().toByteArray(Charsets.UTF_8)
 
-        // Must return null when target track is absent from the tralbum payload.
-        val missing = ExternalDiscoveryApi.parseBandcampTralbumStream(
-            pageHtml = html,
-            targetArtist = "Mike Linden",
-            targetTitle = "Completely Different Song",
-        )
-        assertEquals(null, missing)
+        val server = ServerSocket(0)
+        val t = Thread {
+            while (!server.isClosed) {
+                val sock = runCatching { server.accept() }.getOrNull() ?: break
+                try {
+                    val reader = sock.getInputStream().bufferedReader(Charsets.US_ASCII)
+                    val reqLine = reader.readLine() ?: continue
+                    while (true) {
+                        val line = reader.readLine() ?: break
+                        if (line.isEmpty()) break
+                    }
+                    val path = reqLine.split(' ').getOrNull(1).orEmpty()
+                    val body = when (path) {
+                        "/yt/master.m3u8" -> masterM3u8
+                        "/yt/audio/index.m3u8" -> audioM3u8
+                        "/yt/audio/seg0.aac" -> seg0
+                        "/yt/audio/seg1.aac" -> seg1
+                        else -> ByteArray(0)
+                    }
+                    val status = if (body.isNotEmpty()) "200 OK" else "404 Not Found"
+                    val out = sock.getOutputStream()
+                    out.write(
+                        ("HTTP/1.1 $status\r\nContent-Length: ${body.size}\r\nConnection: close\r\n\r\n")
+                            .toByteArray(Charsets.US_ASCII),
+                    )
+                    out.write(body)
+                    out.flush()
+                } finally {
+                    runCatching { sock.close() }
+                }
+            }
+        }
+        t.isDaemon = true
+        t.start()
+
+        val tempDir: File = Files.createTempDirectory("hls-master-cache-test").toFile()
+        try {
+            val masterUrl = "http://127.0.0.1:${server.localPort}/yt/master.m3u8"
+            val audioUrl = "http://127.0.0.1:${server.localPort}/yt/audio/index.m3u8"
+            val masterText = masterM3u8.toString(Charsets.UTF_8)
+            val audioText = audioM3u8.toString(Charsets.UTF_8)
+            assertEquals(
+                audioUrl,
+                AudioStreamCache.resolveHlsMasterAudioPlaylistUrl(masterText, masterUrl),
+            )
+            // Media playlists with #EXT-X-MEDIA-SEQUENCE must NOT be mistaken for master manifests.
+            assertEquals(null, AudioStreamCache.resolveHlsMasterAudioPlaylistUrl(audioText, audioUrl))
+            assertEquals(2, AudioStreamCache.parseHlsVodAudioPlaylist(audioText, audioUrl).size)
+            // Master manifests must never be parsed as raw media segments.
+            assertTrue(AudioStreamCache.parseHlsVodAudioPlaylist(masterText, masterUrl).isEmpty())
+
+            val cache = AudioStreamCache(tempDir)
+            val file = cache.prefetchHlsAudio("yt_hls_master_test", masterUrl)
+            assertNotNull(file)
+            assertArrayEquals(expected, file!!.readBytes())
+            // Assembled segments must be served with their sniffed media type, never a playlist MIME.
+            val cachedFile = cache.getCachedFile("yt_hls_master_test")
+            assertNotNull(cachedFile)
+            val sniffedType = AudioStreamCache.sniffAssembledMediaContentType(
+                cachedFile!!,
+                "application/vnd.apple.mpegurl",
+            )
+            assertEquals("audio/aac", sniffedType)
+            val proxyUrl = LocalStreamProxy.registerFile(cachedFile, sniffedType)
+            val conn = (java.net.URL(proxyUrl).openConnection() as java.net.HttpURLConnection).apply {
+                connectTimeout = 3000
+                readTimeout = 3000
+            }
+            try {
+                assertEquals(200, conn.responseCode)
+                assertEquals("audio/aac", conn.contentType)
+                assertArrayEquals(expected, conn.inputStream.readBytes())
+            } finally {
+                conn.disconnect()
+            }
+            val unknownFile = File(tempDir, "unknown.audio").apply { writeBytes(ByteArray(16) { 1 }) }
+            assertEquals(
+                "audio/mp4",
+                AudioStreamCache.sniffAssembledMediaContentType(unknownFile, "application/vnd.apple.mpegurl"),
+            )
+        } finally {
+            runCatching { server.close() }
+            tempDir.deleteRecursively()
+        }
     }
 
     @Test
-    fun raceFirstAudioStreamReturnsFastestWinnerAndCancelsSlowerSources() = runBlocking {
-        val fastStream = ResolvedAudioStream(
-            videoId = "",
-            streamUrl = "https://t4.bcbits.com/stream/fast",
-            durationMs = 349_135L,
-            userAgent = "",
-            watchUrl = "https://mikelinden.bandcamp.com/track/paper-planes-ii-1903",
-            source = AudioStreamSource.BANDCAMP.id,
-            contentType = "audio/mpeg",
-        )
-        val t0 = System.currentTimeMillis()
-        val winner = ExternalDiscoveryApi.raceFirstAudioStream(
-            listOf(
-                {
-                    kotlinx.coroutines.delay(5_000L)
-                    null
-                },
-                {
-                    kotlinx.coroutines.delay(40L)
-                    fastStream
-                },
-                {
-                    kotlinx.coroutines.delay(5_000L)
-                    null
-                },
-            ),
-        )
-        val elapsed = System.currentTimeMillis() - t0
-        assertEquals(fastStream, winner)
-        assertTrue("Expected fast parallel race (< 1500ms), took ${elapsed}ms", elapsed < 1_500L)
-    }
-
-    @Test
-    fun parseDiscoverAudioOutcomeMapsUnifiedEnginePayload() {
-        val payload = org.json.JSONObject()
-            .put("source", "bandcamp")
-            .put("streamUrl", "https://t4.bcbits.com/stream/1903")
-            .put("watchUrl", "https://mikelinden.bandcamp.com/track/paper-planes-ii-1903")
-            .put("videoId", "")
-            .put("durationMs", 349135L)
-            .put("userAgent", "Mozilla/5.0")
-            .put("contentType", "audio/mpeg")
+    fun parseDiscoverAudioOutcomeMapsYouTubeAndRejectsDisabledThirdPartyFallbacks() {
+        val ytPayload = org.json.JSONObject()
+            .put("source", "youtube")
+            .put("streamUrl", "https://rr1.googlevideo.com/videoplayback?itag=251&cpn=AbCdEfGh12345678")
+            .put("watchUrl", "https://www.youtube.com/watch?v=VQH8ZTgna3Q")
+            .put("videoId", "VQH8ZTgna3Q")
+            .put("durationMs", 201000L)
+            .put("userAgent", YT_VISIONOS_USER_AGENT)
+            .put("contentType", "audio/webm")
+            .put("contentLength", 3200000L)
             .put("isHls", false)
             .put("networkBlocked", false)
 
-        val outcome = ExternalDiscoveryApi.parseDiscoverAudioOutcome(payload)
-        assertNotNull(outcome.stream)
-        assertEquals("bandcamp", outcome.stream?.source)
-        assertEquals("https://t4.bcbits.com/stream/1903", outcome.stream?.streamUrl)
-        assertEquals("audio/mpeg", outcome.stream?.contentType)
-        assertEquals(349135L, outcome.stream?.durationMs)
+        val ytOutcome = ExternalDiscoveryApi.parseDiscoverAudioOutcome(ytPayload)
+        assertNotNull(ytOutcome.stream)
+        assertEquals("youtube", ytOutcome.stream?.source)
+        assertEquals("audio/webm", ytOutcome.stream?.contentType)
+        assertEquals(3200000L, ytOutcome.stream?.contentLength)
+        assertEquals(201000L, ytOutcome.stream?.durationMs)
+
+        for (disabled in listOf("bandcamp", "soundcloud", "audius", "odysee")) {
+            val badPayload = org.json.JSONObject()
+                .put("source", disabled)
+                .put("streamUrl", "https://example.test/$disabled.mp3")
+                .put("contentType", "audio/mpeg")
+            val rejected = ExternalDiscoveryApi.parseDiscoverAudioOutcome(badPayload)
+            assertEquals("Expected $disabled fallback to be rejected", null, rejected.stream)
+        }
     }
 
     @Test
@@ -435,5 +534,318 @@ class AudioStreamBalancerTest {
             runCatching { server.close() }
             tempDir.deleteRecursively()
         }
+    }
+
+    @Test
+    fun upgradeEvictsCachedThirdPartyFallbackAndMatcherHandlesUnicodeAndSingleLetters() {
+        val tempDir: File = Files.createTempDirectory("third-party-evict-test").toFile()
+        try {
+            val cache = AudioStreamCache(tempDir)
+            val badAudio = File(tempDir, "yt_VQH8ZTgna3Q.audio").apply { writeBytes(ByteArray(256) { 7 }) }
+            cache.saveSourceMeta(
+                cacheKey = "yt_VQH8ZTgna3Q",
+                watchUrl = "https://firsttoelevenstems.bandcamp.com/track/r-u-mine-mix-stems-clicktrack",
+                source = "bandcamp",
+                videoId = "VQH8ZTgna3Q",
+            )
+            assertFalse(cache.isCached("yt_VQH8ZTgna3Q"))
+            assertEquals(null, cache.getCachedFile("yt_VQH8ZTgna3Q"))
+            assertFalse(badAudio.exists())
+
+            val goodAudio = File(tempDir, "yt_goodVid1234.audio").apply { writeBytes(ByteArray(256) { 9 }) }
+            cache.saveSourceMeta(
+                cacheKey = "yt_goodVid1234",
+                watchUrl = "https://www.youtube.com/watch?v=goodVid1234",
+                source = "youtube",
+                videoId = "goodVid1234",
+            )
+            assertTrue(cache.isCached("yt_goodVid1234", requireVerifiedSource = true))
+            assertEquals(
+                goodAudio.absolutePath,
+                cache.getCachedFile("yt_goodVid1234", requireVerifiedSource = true)?.absolutePath,
+            )
+
+            // Unmarked legacy .audio files without .src metadata must be evicted when verified origin is required,
+            // including before saving fresh .src metadata on a changed-key transition (sig_ -> yt_<vid>).
+            val unmarkedAudio = File(tempDir, "yt_legacyNoSrc1.audio").apply { writeBytes(ByteArray(256) { 5 }) }
+            assertFalse(cache.isCached("yt_legacyNoSrc1", requireVerifiedSource = true))
+            assertEquals(null, cache.getCachedFile("yt_legacyNoSrc1", requireVerifiedSource = true))
+            assertFalse(unmarkedAudio.exists())
+
+            val legacyChangedKeyAudio = File(tempDir, "yt_changedKey99.audio").apply { writeBytes(ByteArray(256) { 6 }) }
+            cache.evictIfUnverified("yt_changedKey99")
+            assertFalse(legacyChangedKeyAudio.exists())
+            cache.saveSourceMeta(
+                cacheKey = "yt_changedKey99",
+                watchUrl = "https://www.youtube.com/watch?v=changedKey99",
+                source = "youtube",
+                videoId = "changedKey99",
+            )
+            assertEquals(null, cache.getCachedFile("yt_changedKey99", requireVerifiedSource = true))
+
+            // Restored queue items pointing at disabled third-party URLs must be rejected across playback/cast/prefetch.
+            val bandcampTrack = TrackItem(
+                entry = Entry(
+                    key = "ext:bc1",
+                    id = "ext:bc1",
+                    title = "R U Mine?",
+                    size = 0L,
+                    sha256 = "",
+                    local = false,
+                    streamUrl = "https://t4.bcbits.com/stream/abc/mp3-128/123",
+                ),
+                title = "R U Mine?",
+                artist = "Arctic Monkeys",
+                album = "AM",
+                albumKey = "am",
+                hue = 0,
+                seed = 1L,
+                externalVideoId = "VQH8ZTgna3Q",
+                externalSaveUrl = "https://firsttoelevenstems.bandcamp.com/track/r-u-mine-mix-stems-clicktrack",
+                externalSaveKind = "bandcamp",
+            )
+            assertEquals("", MusicPlayerController.sanitizePersistedStreamUrl(bandcampTrack))
+            val youtubeTrack = bandcampTrack.copy(
+                entry = bandcampTrack.entry.copy(streamUrl = "https://rr1.googlevideo.com/videoplayback?itag=251"),
+                externalSaveUrl = "https://www.youtube.com/watch?v=VQH8ZTgna3Q",
+                externalSaveKind = "youtube",
+            )
+            assertEquals(
+                "https://rr1.googlevideo.com/videoplayback?itag=251",
+                MusicPlayerController.sanitizePersistedStreamUrl(youtubeTrack),
+            )
+            // User-explicit direct audio links (saveKind == "url") must be preserved even on
+            // hosts that were previously used by automatic fallbacks.
+            val explicitUrlTrack = bandcampTrack.copy(
+                externalSaveUrl = "https://t4.bcbits.com/stream/abc/mp3-128/123",
+                externalSaveKind = "url",
+            )
+            assertEquals(
+                "https://t4.bcbits.com/stream/abc/mp3-128/123",
+                MusicPlayerController.sanitizePersistedStreamUrl(explicitUrlTrack),
+            )
+            val explicitAudio = File(tempDir, "url_explicit1.audio").apply { writeBytes(ByteArray(128) { 3 }) }
+            cache.saveSourceMeta(
+                cacheKey = "url_explicit1",
+                watchUrl = "https://t4.bcbits.com/stream/abc/mp3-128/123",
+                source = "url",
+            )
+            assertEquals(
+                explicitAudio.absolutePath,
+                cache.getCachedFile("url_explicit1", requireVerifiedSource = true)?.absolutePath,
+            )
+
+            // Unfinished / live HLS playlists without #EXT-X-ENDLIST must NOT be cached as VOD audio.
+            assertFalse(
+                AudioStreamCache.isCompletedHlsVodPlaylist(
+                    "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-MEDIA-SEQUENCE:42\n#EXTINF:6.0,\nseg42.ts\n",
+                ),
+            )
+            assertTrue(
+                AudioStreamCache.isCompletedHlsVodPlaylist(
+                    "#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:6.0,\nseg0.ts\n#EXT-X-ENDLIST\n",
+                ),
+            )
+            assertTrue(
+                AudioStreamCache.isDisabledThirdPartySource(
+                    "",
+                    "https://t4.bcbits.com/stream/abc/mp3-128/123",
+                ),
+            )
+            assertFalse(
+                AudioStreamCache.isDisabledThirdPartySource(
+                    "youtube",
+                    "https://rr1.googlevideo.com/videoplayback?itag=251",
+                ),
+            )
+        } finally {
+            tempDir.deleteRecursively()
+        }
+
+        // Unicode titles, distinct Roman numerals (incl. I vs bare Part), parenthesized parts,
+        // standalone single-letter titles/artists (rejecting "DJ V"), and third-party uploaders.
+        assertTrue(TrackMatchVerifier.isStrongMatch("YOASOBI", "夜に駆ける", "YOASOBI", "夜に駆ける", 261, 261))
+        assertFalse(TrackMatchVerifier.isStrongMatch("YOASOBI", "夜に駆ける", "Other Artist", "夜に駆ける", 261, 261))
+        assertFalse(TrackMatchVerifier.isStrongMatch("Bach", "Suite Part I", "Bach", "Suite Part", 200, 200))
+        assertTrue(TrackMatchVerifier.isStrongMatch("Bach", "Suite Part I", "Bach", "Suite Part I", 200, 200))
+        assertFalse(TrackMatchVerifier.isStrongMatch("Bach", "Suite I", "Bach", "Suite", 200, 200))
+        assertFalse(TrackMatchVerifier.isStrongMatch("Bach", "Suite (I - Remastered)", "Bach", "Suite (II - Remastered)", 200, 200))
+        assertTrue(TrackMatchVerifier.isStrongMatch("Bach", "Suite (I - Remastered)", "Bach", "Suite (I - Remastered)", 200, 200))
+        assertTrue(TrackMatchVerifier.isStrongMatch("Bach", "Bach: Goldberg Variations", "Bach", "Bach: Goldberg Variations", 240, 240))
+        assertFalse(TrackMatchVerifier.isStrongMatch("Bach", "Bach: Suite I - Prelude", "Bach", "Bach: Suite II - Prelude", 200, 200))
+        assertFalse(TrackMatchVerifier.isStrongMatch("Bach", "Bach: I - Prelude", "Bach", "Bach: V - Prelude", 200, 200))
+        assertFalse(TrackMatchVerifier.isStrongMatch("Bach", "Suite 1 Part 2", "Bach", "Suite 2 Part 1", 200, 200))
+        assertFalse(TrackMatchVerifier.isStrongMatch("Daft Punk", "One More Time", "Daft Punk", "One More Time (Remixed)", 320, 320))
+        assertFalse(TrackMatchVerifier.isStrongMatch("V", "Suite Part", "V", "Suite Part V", 200, 200))
+        assertTrue(TrackMatchVerifier.isStrongMatch("The 1975", "The 1975 - Somebody Else", "The 1975", "Somebody Else", 347, 347))
+        assertFalse(TrackMatchVerifier.isStrongMatch("Bach", "Suite (1 - Remastered)", "Bach", "Suite (2 - Remastered)", 200, 200))
+        assertFalse(TrackMatchVerifier.isStrongMatch("Little Mix", "Black Magic", "Little Mix", "Black Magic (Mix)", 211, 211))
+        assertTrue(TrackMatchVerifier.isStrongMatch("Little Mix", "Black Magic", "Little Mix", "Black Magic", 211, 211))
+        assertFalse(TrackMatchVerifier.isStrongMatch("Chopin", "Prelude in E Minor", "Chopin", "Prelude in B Minor", 180, 180))
+        assertFalse(TrackMatchVerifier.isStrongMatch("Chopin", "Prelude in C Minor", "Chopin", "Prelude in C# Minor", 180, 180))
+        assertFalse(TrackMatchVerifier.isStrongMatch("Chopin", "Prelude in C Minor", "Chopin", "Prelude in C Sharp Minor", 180, 180))
+        assertFalse(TrackMatchVerifier.isStrongMatch("Little Mix", "Little Mix - Black Magic", "Little Mix", "Black Magic (Mix)", 211, 211))
+        assertFalse(TrackMatchVerifier.isStrongMatch("DJ V", "Slow Dancing", "DJ M, V", "Slow Dancing", 187, 187))
+        assertFalse(TrackMatchVerifier.isStrongMatch("DJ V", "Slow Dancing", "DJ M,V", "Slow Dancing", 187, 187))
+        assertFalse(TrackMatchVerifier.isStrongMatch("DJ V", "Slow Dancing", "DJ M&V", "Slow Dancing", 187, 187))
+        assertFalse(TrackMatchVerifier.isStrongMatch("DJ V", "Slow Dancing", "DJ, V", "Slow Dancing", 187, 187))
+        assertFalse(TrackMatchVerifier.isStrongMatch("DJ V", "Slow Dancing", "DJ M feat.V", "Slow Dancing", 187, 187))
+        assertFalse(TrackMatchVerifier.isStrongMatch("DJ V", "Slow Dancing", "DJ M feat. V", "Slow Dancing", 187, 187))
+        assertTrue(TrackMatchVerifier.isStrongMatch("AC/DC", "Back in Black", "AC/DC", "Back in Black", 255, 255))
+        assertTrue(TrackMatchVerifier.isStrongMatch("Simon & Garfunkel", "The Sound of Silence", "Simon & Garfunkel", "The Sound of Silence", 185, 185))
+        assertTrue(TrackMatchVerifier.isStrongMatch("Simon & Garfunkel", "The Sound of Silence", "Simon & Garfunkel - Topic", "The Sound of Silence", 185, 185))
+        assertFalse(TrackMatchVerifier.isStrongMatch("Simon & Garfunkel", "The Sound of Silence", "Paul Simon", "The Sound of Silence", 185, 185))
+        assertFalse(TrackMatchVerifier.isStrongMatch("Chopin", "Prelude (C Minor - Remastered)", "Chopin", "Prelude (C# Minor - Remastered)", 180, 180))
+        assertFalse(TrackMatchVerifier.isStrongMatch("Little Mix feat. Jason Derulo", "Little Mix feat. Jason Derulo - Secret Love Song", "Little Mix feat. Jason Derulo", "Little Mix feat. Jason Derulo - Secret Love Song (Mix)", 249, 249))
+        assertFalse(TrackMatchVerifier.isStrongMatch("Linkin Park", "Faint", "Linkin Park", "Faint - Linkin Park (Official Remix)", 162, 162))
+        assertFalse(TrackMatchVerifier.isStrongMatch("Linkin Park", "Faint", "Linkin Park", "Faint (Official Click-Track Audio)", 162, 162))
+        assertTrue(TrackMatchVerifier.isStrongMatch("Linkin Park", "Faint", "Linkin Park", "Faint - Linkin Park (Official Audio)", 162, 162))
+        assertFalse(TrackMatchVerifier.isStrongMatch("Wings", "Live and Let Die", "Wings", "Live and Let Die (Live)", 193, 193))
+        assertFalse(TrackMatchVerifier.isStrongMatch("Wings", "Live and Let Die (Live)", "Wings", "Live and Let Die", 193, 193))
+        assertTrue(TrackMatchVerifier.isStrongMatch("Wings", "Live and Let Die", "Wings", "Live and Let Die", 193, 193))
+        assertTrue(TrackMatchVerifier.isStrongMatch("Wings", "Live and Let Die (Live)", "Wings", "Live and Let Die (Live)", 193, 193))
+        assertFalse(TrackMatchVerifier.isStrongMatch("+44", "When Your Heart Stops Beating", "44", "When Your Heart Stops Beating", 192, 192))
+        assertTrue(TrackMatchVerifier.isStrongMatch("+44", "When Your Heart Stops Beating", "+44 - Topic", "When Your Heart Stops Beating", 192, 192))
+        assertFalse(TrackMatchVerifier.isStrongMatch("Pink Floyd", "Money", "The Australian Pink Floyd Show", "Money", 382, 382))
+        assertFalse(TrackMatchVerifier.isStrongMatch("Pink Floyd", "Money", "Pink Floyd (Unofficial Orchestra)", "Money", 382, 382))
+        assertTrue(TrackMatchVerifier.isStrongMatch("Pink Floyd", "Money", "Pink Floyd - Topic", "Money", 382, 382))
+        assertFalse(TrackMatchVerifier.isStrongMatch("!!!", "Me and Giuliani Down by the School Yard", "Other Artist", "Me and Giuliani Down by the School Yard", 543, 543))
+        assertTrue(TrackMatchVerifier.isStrongMatch("!!!", "Me and Giuliani Down by the School Yard", "!!!", "Me and Giuliani Down by the School Yard", 543, 543))
+        assertFalse(TrackMatchVerifier.isStrongMatch("The The", "This Is the Day", "The The", "This Is the Day - The Remix", 297, 297))
+        assertFalse(TrackMatchVerifier.isStrongMatch("Simon & Garfunkel", "The Sound of Silence", "Simon & Garfunkel (Unofficial Orchestra)", "The Sound of Silence", 185, 185))
+        assertFalse(TrackMatchVerifier.isStrongMatch("Live", "Lightning Crashes", "Live", "Lightning Crashes - Live", 325, 325))
+        assertTrue(TrackMatchVerifier.isStrongMatch("Live", "Lightning Crashes", "Live", "Lightning Crashes", 325, 325))
+        assertFalse(TrackMatchVerifier.isStrongMatch("+44", "When Your Heart Stops Beating", "+44", "44 - When Your Heart Stops Beating", 192, 192))
+        assertFalse(TrackMatchVerifier.isStrongMatch("Wings feat. Live", "Live and Let Die", "Wings", "Live and Let Die", 193, 193))
+        assertFalse(TrackMatchVerifier.isStrongMatch("Wings feat. Live", "Live and Let Die", "", "Wings - Live and Let Die", 193, 193))
+        assertFalse(TrackMatchVerifier.isStrongMatch("Earth, Wind & Fire", "September", "Earth, Wind & Fire (Unofficial Orchestra)", "September", 215, 215))
+        assertTrue(TrackMatchVerifier.isStrongMatch("Earth, Wind & Fire", "September", "Earth, Wind & Fire - Topic", "September", 215, 215))
+        assertTrue(TrackMatchVerifier.isStrongMatch("V & IU", "Love wins all", "V, IU", "Love wins all", 271, 271))
+        assertTrue(TrackMatchVerifier.isStrongMatch("V & IU", "Love wins all", "V, IU", "V, IU - Love wins all", 271, 271))
+        assertTrue(TrackMatchVerifier.isStrongMatch("V & IU", "Love wins all", "", "V, IU - Love wins all", 271, 271))
+        assertTrue(TrackMatchVerifier.isStrongMatch("V & IU", "Love wins all", "", "Love wins all - V, IU (Official Audio)", 271, 271))
+        assertFalse(TrackMatchVerifier.isStrongMatch("Linkin Park", "Faint", "Linkin Park", "Faint (Official Mash-Up)", 162, 162))
+        assertFalse(TrackMatchVerifier.isStrongMatch("Linkin Park", "Faint", "Linkin Park", "Faint (Official Vocals Only)", 162, 162))
+        assertFalse(TrackMatchVerifier.isStrongMatch("Daft Punk", "One More Time", "Daft Punk", "One More Time (Official Piano Version)", 320, 320))
+        assertFalse(TrackMatchVerifier.isStrongMatch("Daft Punk", "One More Time", "Daft Punk", "One More Time - Official Piano Version", 320, 320))
+        assertFalse(TrackMatchVerifier.isStrongMatch("The Piano Guys", "A Thousand Years", "The Piano Guys", "A Thousand Years - Official Piano Version", 286, 286))
+        assertFalse(TrackMatchVerifier.isStrongMatch("Years & Years", "King", "Years", "King", 215, 215))
+        assertFalse(TrackMatchVerifier.isStrongMatch("Years & Years", "King", "", "Years - King - Years", 215, 215))
+        assertFalse(TrackMatchVerifier.isStrongMatch("Years & Years", "Years of Love", "", "Years of Love - Years & Love - Love & Years", 215, 215))
+        assertFalse(TrackMatchVerifier.isStrongMatch("Billy Joel", "Piano Man", "Billy Joel", "Piano Man - Official Piano Version", 339, 339))
+        assertTrue(TrackMatchVerifier.isStrongMatch("Daft Punk", "Intro", "Daft Punk", "Intro", 10, 10))
+        assertFalse(TrackMatchVerifier.isStrongMatch("Daft Punk", "Intro", "Daft Punk", "Intro", 60, 10))
+        assertFalse(TrackMatchVerifier.isStrongMatch("Taylor Swift feat. Kendrick Lamar", "Bad Blood", "Taylor Swift", "Bad Blood", 200, 200))
+        assertTrue(TrackMatchVerifier.isStrongMatch("Taylor Swift feat. Kendrick Lamar", "Bad Blood", "Taylor Swift, Kendrick Lamar", "Bad Blood", 200, 200))
+        // TrackItem must preserve expectedDurationSec across JSON serialization for queue/prefetch/cast.
+        val shortEntry = Entry(key = "ext:song:short", id = "ext:song:short", title = "Intro", size = 0L, sha256 = "", local = false, streamUrl = "")
+        val shortTrack = TrackItem(
+            entry = shortEntry,
+            title = "Intro",
+            artist = "Daft Punk",
+            album = "Discovery",
+            albumKey = "",
+            hue = 0,
+            seed = 1L,
+            externalStreamSource = "Streaming",
+            expectedDurationSec = 10,
+        )
+        assertEquals(10, TrackItem.fromJson(shortTrack.toJson()).expectedDurationSec)
+        // Native & fallback resolved audio streams must both validate resolved duration for metadata-derived tracks.
+        val resolved60s = ResolvedAudioStream(
+            streamUrl = "https://rr1.googlevideo.com/videoplayback?itag=251",
+            userAgent = "TestAgent/1.0",
+            watchUrl = "https://www.youtube.com/watch?v=wrong60s123",
+            source = "youtube",
+            durationMs = 60_000L,
+            videoId = "wrong60s123",
+        )
+        val resolved10s = resolved60s.copy(durationMs = 10_000L, videoId = "right10s123")
+        assertFalse(
+            ExternalDiscoveryApi.isAcceptableResolvedAudioStream(
+                stream = resolved60s,
+                metadataDerived = true,
+                expectedDurationSec = 10,
+            ),
+        )
+        assertTrue(
+            ExternalDiscoveryApi.isAcceptableResolvedAudioStream(
+                stream = resolved10s,
+                metadataDerived = true,
+                expectedDurationSec = 10,
+            ),
+        )
+        assertTrue(
+            ExternalDiscoveryApi.isAcceptableResolvedAudioStream(
+                stream = resolved60s,
+                metadataDerived = false,
+                expectedDurationSec = 10,
+            ),
+        )
+        // Candidate ranking and strict punctuation-mismatch duration validation (Pink Floyd "In the Flesh?" vs "In the Flesh").
+        val fleshQ = ExternalDiscoveryApi.RankedTrackCandidate("fleshQ12345", "Pink Floyd", "In the Flesh?", 196)
+        val fleshP = ExternalDiscoveryApi.RankedTrackCandidate("fleshP12345", "Pink Floyd", "In the Flesh", 255)
+        assertEquals("fleshQ12345" to true, ExternalDiscoveryApi.pickBestMatchingCandidate(listOf(fleshP, fleshQ), "Pink Floyd", "In the Flesh?", 196))
+        assertEquals("fleshQ12345" to true, ExternalDiscoveryApi.pickBestMatchingCandidate(listOf(fleshQ, fleshP), "Pink Floyd", "In the Flesh?", 196))
+        assertEquals("fleshP12345" to true, ExternalDiscoveryApi.pickBestMatchingCandidate(listOf(fleshP, fleshQ), "Pink Floyd", "In the Flesh", 255))
+        assertEquals("fleshP12345" to true, ExternalDiscoveryApi.pickBestMatchingCandidate(listOf(fleshQ, fleshP), "Pink Floyd", "In the Flesh", 255))
+        assertEquals(null, ExternalDiscoveryApi.pickBestMatchingCandidate(listOf(fleshP), "Pink Floyd", "In the Flesh?", 196))
+        assertEquals(null, ExternalDiscoveryApi.pickBestMatchingCandidate(listOf(fleshQ), "Pink Floyd", "In the Flesh", 255))
+        assertEquals("fleshQ12345" to true, ExternalDiscoveryApi.pickBestMatchingCandidate(listOf(fleshP, fleshQ), "Pink Floyd", "Pink Floyd - In the Flesh?", 0))
+        assertEquals("fleshQ12345" to true, ExternalDiscoveryApi.pickBestMatchingCandidate(listOf(fleshQ, fleshP), "Pink Floyd", "Pink Floyd - In the Flesh?", 0))
+        assertFalse(TrackMatchVerifier.resolvedDurationMatches(255, 196, exactPunctTitle = false))
+        assertFalse(TrackMatchVerifier.resolvedDurationMatches(196, 255, exactPunctTitle = false))
+        assertTrue(TrackMatchVerifier.resolvedDurationMatches(202, 201, exactPunctTitle = false))
+        // Cross-field featured-artist credit equivalence without accepting solo-vs-duet substitutions.
+        assertTrue(TrackMatchVerifier.isStrongMatch("Taylor Swift", "Bad Blood (feat. Kendrick Lamar)", "Taylor Swift, Kendrick Lamar", "Bad Blood", 200, 200))
+        assertFalse(TrackMatchVerifier.isStrongMatch("Taylor Swift", "Bad Blood (feat. Kendrick Lamar)", "Taylor Swift", "Bad Blood", 200, 200))
+        assertTrue(TrackMatchVerifier.isStrongMatch("Taylor Swift, Kendrick Lamar", "Bad Blood", "Taylor Swift", "Bad Blood (feat. Kendrick Lamar)", 200, 200))
+        assertFalse(TrackMatchVerifier.isStrongMatch("Taylor Swift", "Bad Blood", "Taylor Swift", "Bad Blood (feat. Kendrick Lamar)", 200, 200))
+        assertFalse(TrackMatchVerifier.isStrongMatch("Taylor Swift", "Bad Blood", "Taylor Swift, Kendrick Lamar", "Bad Blood", 200, 200))
+        assertTrue(TrackMatchVerifier.isStrongMatch("Nathan Dawe", "No Time for Tears (feat. Little Mix)", "Nathan Dawe, Little Mix", "No Time for Tears", 196, 196))
+        assertTrue(TrackMatchVerifier.isStrongMatch("Nathan Dawe, Little Mix", "No Time for Tears", "Nathan Dawe", "No Time for Tears (feat. Little Mix)", 196, 196))
+        assertFalse(TrackMatchVerifier.isStrongMatch("Nathan Dawe", "No Time for Tears (feat. Little Mix)", "Nathan Dawe, Little Mix", "No Time for Tears (Mix)", 196, 196))
+        assertTrue(TrackMatchVerifier.isStrongMatch("Years & Years", "King", "Years & Years - Topic", "King", 215, 215))
+        // HLS master variant selection must skip low-bandwidth video-only variants and pick audio-bearing variants.
+        val videoOnlyMaster = """
+            #EXTM3U
+            #EXT-X-STREAM-INF:BANDWIDTH=128000,CODECS="avc1.42c01e"
+            video_only.m3u8
+            #EXT-X-STREAM-INF:BANDWIDTH=256000,CODECS="mp4a.40.2"
+            audio_aac.m3u8
+        """.trimIndent()
+        assertEquals(
+            "https://cdn.example/hls/audio_aac.m3u8",
+            AudioStreamCache.resolveHlsMasterAudioPlaylistUrl(videoOnlyMaster, "https://cdn.example/hls/master.m3u8"),
+        )
+        val dvSupplementalMaster = """
+            #EXTM3U
+            #EXT-X-STREAM-INF:BANDWIDTH=512000,SUPPLEMENTAL-CODECS="dvh1.05.06",CODECS="avc1.640028,mp4a.40.2"
+            dv_muxed.m3u8
+        """.trimIndent()
+        assertEquals(
+            "https://cdn.example/hls/dv_muxed.m3u8",
+            AudioStreamCache.resolveHlsMasterAudioPlaylistUrl(dvSupplementalMaster, "https://cdn.example/hls/master.m3u8"),
+        )
+        val silentOnlyMaster = """
+            #EXTM3U
+            #EXT-X-STREAM-INF:BANDWIDTH=128000,CODECS="avc1.42c01e"
+            video_only.m3u8
+        """.trimIndent()
+        assertEquals(
+            null,
+            AudioStreamCache.resolveHlsMasterAudioPlaylistUrl(silentOnlyMaster, "https://cdn.example/hls/master.m3u8"),
+        )
+        assertFalse(TrackMatchVerifier.isStrongMatch("Bach", "Suite Part V", "Bach", "Suite Part X", 200, 200))
+        assertTrue(TrackMatchVerifier.isStrongMatch("Bach", "Suite Part V", "Bach", "Suite Part V", 200, 200))
+        assertFalse(TrackMatchVerifier.isStrongMatch("Bach", "Suite (Part A - Remastered)", "Bach", "Suite (Part B - Remastered)", 200, 200))
+        assertTrue(TrackMatchVerifier.isStrongMatch("Kendrick Lamar", "i", "Kendrick Lamar", "i", 232, 232))
+        assertFalse(TrackMatchVerifier.isStrongMatch("Kendrick Lamar", "i", "Kendrick Lamar", "u", 232, 232))
+        assertTrue(TrackMatchVerifier.isStrongMatch("Artist", "A", "Artist", "A", 180, 180))
+        assertFalse(TrackMatchVerifier.isStrongMatch("Artist", "A", "Artist", "B", 180, 180))
+        assertTrue(TrackMatchVerifier.isStrongMatch("V", "Slow Dancing", "V", "Slow Dancing", 187, 187))
+        assertFalse(TrackMatchVerifier.isStrongMatch("V", "Slow Dancing", "DJ V", "Slow Dancing", 187, 187))
+        assertFalse(TrackMatchVerifier.isStrongMatch("V", "Slow Dancing", "Other Performer", "Slow Dancing", 187, 187))
+        assertFalse(TrackMatchVerifier.isStrongMatch("Linkin Park", "Faint", "Other Performer", "Linkin Park - Faint", 162, 162))
     }
 }

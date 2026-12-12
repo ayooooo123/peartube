@@ -230,6 +230,23 @@ internal object ChromecastStreamSelector {
             )
     }
 
+    internal fun normalizeLocalRelayUrl(raw: String): String {
+        val s = raw.trim()
+        if (s.isEmpty() || s.startsWith("/")) return s
+        if (!ExternalImageCache.isLoopbackUrl(s)) return s
+        val parsed = runCatching { java.net.URI(s) }.getOrNull() ?: return s
+        val path = parsed.rawPath.orEmpty()
+        val isLocalApi = path.startsWith("/v1/discover/stream/") ||
+            path.startsWith("/v1/external/stream/") ||
+            path.startsWith("/v1/blob") ||
+            path.startsWith("/media/")
+        if (isLocalApi) {
+            val q = parsed.rawQuery?.takeIf { it.isNotEmpty() }?.let { "?$it" }.orEmpty()
+            return "$path$q"
+        }
+        return s
+    }
+
     fun buildChromecastFormatsJson(
         qualities: List<VideoQualityOption>,
         toAbs: (String) -> String,
@@ -244,7 +261,8 @@ internal object ChromecastStreamSelector {
             }
             if (rawUrl.isBlank() || q.height <= 0) continue
             val (cont, vc, ac) = parseQualityMediaHints(q)
-            val absUrl = if (rawUrl.startsWith("/")) toAbs(rawUrl) else rawUrl
+            val normalizedRaw = normalizeLocalRelayUrl(rawUrl)
+            val absUrl = if (normalizedRaw.startsWith("/")) toAbs(normalizedRaw) else normalizedRaw
             val obj = JSONObject()
                 .put("url", absUrl)
                 .put("container", cont)
@@ -253,10 +271,11 @@ internal object ChromecastStreamSelector {
                 .put("height", q.height)
                 .put("hls", hls)
                 .put("muxed", (cont == "mp4" || cont == "ts") && vc.isNotEmpty() && ac.isNotEmpty())
-            if (q.directUrl.startsWith("http://", ignoreCase = true) ||
-                q.directUrl.startsWith("https://", ignoreCase = true)
+            val normalizedDirect = normalizeLocalRelayUrl(q.directUrl)
+            if (normalizedDirect.startsWith("http://", ignoreCase = true) ||
+                normalizedDirect.startsWith("https://", ignoreCase = true)
             ) {
-                obj.put("directUrl", q.directUrl)
+                obj.put("directUrl", normalizedDirect)
             }
             fmts.put(obj)
         }

@@ -16,6 +16,7 @@ import {
   updateMetaSources
 } from './meta-http.js'
 import { isStoryboardSheetToken } from './discover-storyboard.js'
+import { enrichExternalCastPayload } from './external/sessions.js'
 
 function requireFeature(obj, label) {
   if (!obj) throw new Error(`${label} unavailable on this peer`)
@@ -285,6 +286,7 @@ function buildHandlers(getState, { ensureHttpBridge = null, notify = null } = {}
           if (bridge.port && !next.apiPort) next = { ...next, apiPort: bridge.port }
         }
       }
+      next = enrichExternalCastPayload(next, S().external)
       return requireFeature(S().chromecast, 'Chromecast').play(next)
     },
     'chromecast.control': async (params = {}) =>

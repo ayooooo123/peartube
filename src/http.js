@@ -13,6 +13,7 @@ import {
   isClearnetMetaBlocked
 } from './meta-http.js'
 import { isStoryboardSheetToken } from './discover-storyboard.js'
+import { enrichExternalCastPayload } from './external/sessions.js'
 import { RECEIVER_HTML, RECEIVER_JS } from './chromecast-receiver.js'
 import { MEDIA_FILE, ipv6Groups, mediaFormat, parseUri, safeEqual } from './protocol.js'
 
@@ -1042,8 +1043,10 @@ export function createApi(state) {
       if (req.method === 'POST' && path === '/v1/chromecast/discover')
         return { devices: await state.chromecast.discover(await body(req)) }
       if (req.method === 'GET' && path === '/v1/chromecast/status') return state.chromecast.status()
-      if (req.method === 'POST' && path === '/v1/chromecast/play')
-        return state.chromecast.play(await body(req))
+      if (req.method === 'POST' && path === '/v1/chromecast/play') {
+        const castBody = await body(req)
+        return state.chromecast.play(enrichExternalCastPayload(castBody, state.external))
+      }
       if (req.method === 'POST' && path === '/v1/chromecast/control')
         return state.chromecast.control(await body(req))
       if (req.method === 'POST' && path === '/v1/chromecast/stop') return state.chromecast.stop()

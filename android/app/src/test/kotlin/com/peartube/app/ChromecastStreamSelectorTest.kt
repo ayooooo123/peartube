@@ -163,4 +163,26 @@ class ChromecastStreamSelectorTest {
         assertEquals("aac", obj.getString("acodec"))
         assertTrue(obj.getBoolean("hls"))
     }
+
+    @Test
+    fun buildChromecastFormatsJsonNormalizesAbsoluteLoopbackRelayUrls() {
+        val qualities = listOf(
+            VideoQualityOption(
+                id = "720p",
+                height = 720,
+                codec = "mp4",
+                streamUrl = "http://127.0.0.1:8174/v1/discover/stream/aaa?t=1",
+                directUrl = "http://127.0.0.1:8174/v1/external/stream/bbb",
+            ),
+        )
+        val fmts = ChromecastStreamSelector.buildChromecastFormatsJson(qualities) { it }
+        assertEquals(1, fmts.length())
+        val obj = fmts.getJSONObject(0)
+        assertEquals("/v1/discover/stream/aaa?t=1", obj.getString("url"))
+        assertFalse(obj.has("directUrl"))
+        assertEquals(
+            "/v1/external/stream/abc",
+            ChromecastStreamSelector.normalizeLocalRelayUrl("http://[::1]:8174/v1/external/stream/abc"),
+        )
+    }
 }

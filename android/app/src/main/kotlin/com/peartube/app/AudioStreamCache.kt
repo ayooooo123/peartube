@@ -42,18 +42,57 @@ class AudioStreamCache(
         if (cacheKey.isNotBlank()) pinnedKeys.remove(cacheKey)
     }
 
-    fun getCachedFile(cacheKey: String): File? {
+    fun evictIfUnverified(cacheKey: String) {
+        if (cacheKey.isBlank()) return
+        val file = fileFor(cacheKey)
+        if (!file.isFile) return
+        val meta = getSourceMeta(cacheKey)
+        val verified = meta != null &&
+            !isDisabledThirdPartySource(meta.source, meta.watchUrl) &&
+            isVerifiedAllowedSource(meta.source, meta.watchUrl)
+        if (!verified) {
+            runCatching { file.delete() }
+            runCatching { sourceFileFor(cacheKey).delete() }
+        }
+    }
+
+    fun getCachedFile(cacheKey: String, requireVerifiedSource: Boolean = false): File? {
         if (cacheKey.isBlank()) return null
         val file = fileFor(cacheKey)
         if (!file.isFile || file.length() <= 0L) return null
+        val meta = getSourceMeta(cacheKey)
+        val invalidOrigin = if (meta == null) {
+            requireVerifiedSource
+        } else {
+            isDisabledThirdPartySource(meta.source, meta.watchUrl) ||
+                (requireVerifiedSource && !isVerifiedAllowedSource(meta.source, meta.watchUrl))
+        }
+        if (invalidOrigin) {
+            runCatching { file.delete() }
+            runCatching { sourceFileFor(cacheKey).delete() }
+            return null
+        }
         runCatching { file.setLastModified(System.currentTimeMillis()) }
         return file
     }
 
-    fun isCached(cacheKey: String): Boolean {
+    fun isCached(cacheKey: String, requireVerifiedSource: Boolean = false): Boolean {
         if (cacheKey.isBlank()) return false
         val file = fileFor(cacheKey)
-        return file.isFile && file.length() > 0L
+        if (!file.isFile || file.length() <= 0L) return false
+        val meta = getSourceMeta(cacheKey)
+        val invalidOrigin = if (meta == null) {
+            requireVerifiedSource
+        } else {
+            isDisabledThirdPartySource(meta.source, meta.watchUrl) ||
+                (requireVerifiedSource && !isVerifiedAllowedSource(meta.source, meta.watchUrl))
+        }
+        if (invalidOrigin) {
+            runCatching { file.delete() }
+            runCatching { sourceFileFor(cacheKey).delete() }
+            return false
+        }
+        return true
     }
 
     data class CachedSourceMeta(
@@ -115,6 +154,7 @@ class AudioStreamCache(
         cacheKey: String,
         url: String,
         userAgent: String = "",
+        requireVerifiedSource: Boolean = false,
     ): File? = withContext(Dispatchers.IO) {
         if (cacheKey.isBlank() || url.isBlank()) return@withContext null
         // Android's network_security_config blocks cleartext HttpURLConnection to non-loopback LAN hosts
@@ -122,7 +162,7 @@ class AudioStreamCache(
         if (url.startsWith("http://", ignoreCase = true) && !ExternalImageCache.isLoopbackUrl(url)) {
             return@withContext null
         }
-        getCachedFile(cacheKey)?.let { return@withContext it }
+        getCachedFile(cacheKey, requireVerifiedSource = requireVerifiedSource)?.let { return@withContext it }
 
         val mine = CompletableDeferred<File?>()
         val existing = inFlight.putIfAbsent(cacheKey, mine)
@@ -155,12 +195,13 @@ class AudioStreamCache(
         cacheKey: String,
         url: String,
         userAgent: String = "",
+        requireVerifiedSource: Boolean = false,
     ): File? = withContext(Dispatchers.IO) {
         if (cacheKey.isBlank() || url.isBlank()) return@withContext null
         if (url.startsWith("http://", ignoreCase = true) && !ExternalImageCache.isLoopbackUrl(url)) {
             return@withContext null
         }
-        getCachedFile(cacheKey)?.let { return@withContext it }
+        getCachedFile(cacheKey, requireVerifiedSource = requireVerifiedSource)?.let { return@withContext it }
 
         val mine = CompletableDeferred<File?>()
         val existing = inFlight.putIfAbsent(cacheKey, mine)
@@ -382,12 +423,13 @@ class AudioStreamCache(
         cacheKey: String,
         playlistUrl: String,
         userAgent: String = "",
+        requireVerifiedSource: Boolean = false,
     ): File? = withContext(Dispatchers.IO) {
         if (cacheKey.isBlank() || playlistUrl.isBlank()) return@withContext null
         if (playlistUrl.startsWith("http://", ignoreCase = true) && !ExternalImageCache.isLoopbackUrl(playlistUrl)) {
             return@withContext null
         }
-        getCachedFile(cacheKey)?.let { return@withContext it }
+        getCachedFile(cacheKey, requireVerifiedSource = requireVerifiedSource)?.let { return@withContext it }
 
         val mine = CompletableDeferred<File?>()
         val existing = inFlight.putIfAbsent(cacheKey, mine)
@@ -420,7 +462,24 @@ class AudioStreamCache(
         val m3u8Text = fetchSmallBytes(playlistUrl, ua, maxBytes = 512 * 1024)
             ?.toString(Charsets.UTF_8)
             ?: return null
-        val segmentUrls = parseHlsVodAudioPlaylist(m3u8Text, playlistUrl)
+        val (mediaPlaylistText, mediaBaseUrl) = run {
+            val childUrl = resolveHlsMasterAudioPlaylistUrl(m3u8Text, playlistUrl)
+            if (childUrl != null) {
+                if (childUrl.startsWith("http://", ignoreCase = true) &&
+                    !ExternalImageCache.isLoopbackUrl(childUrl)
+                ) {
+                    return null
+                }
+                val childText = fetchSmallBytes(childUrl, ua, maxBytes = 512 * 1024)
+                    ?.toString(Charsets.UTF_8)
+                    ?: return null
+                childText to childUrl
+            } else {
+                m3u8Text to playlistUrl
+            }
+        }
+        if (!isCompletedHlsVodPlaylist(mediaPlaylistText)) return null
+        val segmentUrls = parseHlsVodAudioPlaylist(mediaPlaylistText, mediaBaseUrl)
         if (segmentUrls.isEmpty() || segmentUrls.size > MAX_HLS_SEGMENTS) return null
 
         val sem = Semaphore(HLS_CONCURRENCY)
@@ -693,6 +752,223 @@ class AudioStreamCache(
         private const val TMP_EXT = ".tmp"
         private const val SRC_EXT = ".src"
         private val HLS_MAP_URI_RE = Regex("""URI="([^"]+)"""")
+        private val HLS_BANDWIDTH_RE = Regex("""BANDWIDTH=(\d+)""", RegexOption.IGNORE_CASE)
+        private val HLS_CODECS_RE = Regex("""(?:^|[:,])\s*CODECS="([^"]+)"""", RegexOption.IGNORE_CASE)
+
+        private fun classifyHlsVariantCodecs(line: String): Int {
+            // Return tier: 0 = explicit audio-only, 1 = muxed audio+video, 2 = unspecified codecs,
+            // -1 = explicitly video-only (must not be picked for music playback).
+            val raw = HLS_CODECS_RE.find(line)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+            if (raw.isEmpty()) return 2
+            val codecs = raw.split(',').map { it.trim().lowercase(Locale.ROOT) }.filter { it.isNotEmpty() }
+            if (codecs.isEmpty()) return 2
+            val hasAudio = codecs.any { c ->
+                c.startsWith("mp4a") ||
+                    c.startsWith("opus") ||
+                    c.startsWith("ac-3") ||
+                    c.startsWith("ec-3") ||
+                    c.startsWith("mp3") ||
+                    c.startsWith("flac") ||
+                    c.startsWith("vorbis") ||
+                    c.startsWith("alac") ||
+                    c.startsWith("aac")
+            }
+            val hasVideo = codecs.any { c ->
+                c.startsWith("avc1") ||
+                    c.startsWith("avc3") ||
+                    c.startsWith("hvc1") ||
+                    c.startsWith("hev1") ||
+                    c.startsWith("dvh1") ||
+                    c.startsWith("dvhe") ||
+                    c.startsWith("vp09") ||
+                    c.startsWith("vp9") ||
+                    c.startsWith("vp08") ||
+                    c.startsWith("vp8") ||
+                    c.startsWith("av01") ||
+                    c.startsWith("mp4v")
+            }
+            if (!hasAudio) return -1
+            return if (!hasVideo) 0 else 1
+        }
+        private val DISABLED_THIRD_PARTY_SOURCES = setOf("bandcamp", "soundcloud", "audius", "odysee")
+        private val DISABLED_THIRD_PARTY_HOSTS = setOf(
+            "bandcamp.com",
+            "bcbits.com",
+            "soundcloud.com",
+            "sndcdn.com",
+            "audius.co",
+            "odysee.com",
+        )
+
+        internal fun isDisabledThirdPartySource(source: String, url: String = ""): Boolean {
+            val cleanSource = source.trim().lowercase(Locale.ROOT)
+            if (cleanSource == "url") return false
+            if (cleanSource in DISABLED_THIRD_PARTY_SOURCES) return true
+            val cleanUrl = url.trim()
+            if (cleanUrl.isEmpty()) return false
+            val host = runCatching { URL(cleanUrl).host.lowercase(Locale.ROOT) }.getOrNull().orEmpty()
+            if (host.isEmpty()) return false
+            return DISABLED_THIRD_PARTY_HOSTS.any { domain ->
+                host == domain || host.endsWith(".$domain")
+            }
+        }
+
+        internal fun isVerifiedAllowedSource(source: String, url: String = ""): Boolean {
+            val cleanSource = source.trim().lowercase(Locale.ROOT)
+            if (cleanSource == "url") return true
+            if (isDisabledThirdPartySource(source, url)) return false
+            if (cleanSource == "youtube" || cleanSource == "home_relay") return true
+            val cleanUrl = url.trim()
+            if (cleanUrl.isEmpty()) return false
+            val host = runCatching { URL(cleanUrl).host.lowercase(Locale.ROOT) }.getOrNull().orEmpty()
+            return host == "youtube.com" ||
+                host.endsWith(".youtube.com") ||
+                host == "youtu.be" ||
+                host == "googlevideo.com" ||
+                host.endsWith(".googlevideo.com")
+        }
+
+        internal fun isCompletedHlsVodPlaylist(playlistText: String): Boolean =
+            playlistText.lineSequence().any { it.trim().equals("#EXT-X-ENDLIST", ignoreCase = true) }
+
+        internal fun resolveHlsMasterAudioPlaylistUrl(playlistText: String, baseUrl: String): String? {
+            val lines = playlistText.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toList()
+            val isMaster = lines.any {
+                it.startsWith("#EXT-X-STREAM-INF:", ignoreCase = true) ||
+                    it.startsWith("#EXT-X-MEDIA:", ignoreCase = true)
+            }
+            if (!isMaster) return null
+            val base = runCatching { URL(baseUrl) }.getOrNull() ?: return null
+
+            var defaultAudioUrl: String? = null
+            var autoselectAudioUrl: String? = null
+            var firstAudioUrl: String? = null
+            for (line in lines) {
+                if (!line.startsWith("#EXT-X-MEDIA:", ignoreCase = true)) continue
+                if (!line.contains("TYPE=AUDIO", ignoreCase = true)) continue
+                val uri = HLS_MAP_URI_RE.find(line)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+                if (uri.isEmpty()) continue
+                val resolved = runCatching { URL(base, uri).toString() }.getOrNull() ?: continue
+                if (firstAudioUrl == null) firstAudioUrl = resolved
+                if (autoselectAudioUrl == null && line.contains("AUTOSELECT=YES", ignoreCase = true)) {
+                    autoselectAudioUrl = resolved
+                }
+                if (defaultAudioUrl == null && line.contains("DEFAULT=YES", ignoreCase = true)) {
+                    defaultAudioUrl = resolved
+                }
+            }
+            (defaultAudioUrl ?: autoselectAudioUrl ?: firstAudioUrl)?.let { return it }
+
+            var bestVariantUrl: String? = null
+            var bestTier = Int.MAX_VALUE
+            var bestBandwidth = Long.MAX_VALUE
+            var i = 0
+            while (i < lines.size) {
+                val line = lines[i]
+                if (line.startsWith("#EXT-X-STREAM-INF:", ignoreCase = true)) {
+                    val tier = classifyHlsVariantCodecs(line)
+                    val bw = HLS_BANDWIDTH_RE.find(line)?.groupValues?.getOrNull(1)?.toLongOrNull()
+                        ?: Long.MAX_VALUE
+                    var j = i + 1
+                    while (j < lines.size && lines[j].startsWith("#")) j++
+                    if (j < lines.size) {
+                        if (tier >= 0) {
+                            val resolved = runCatching { URL(base, lines[j]).toString() }.getOrNull()
+                            val isBetter = bestVariantUrl == null ||
+                                tier < bestTier ||
+                                (tier == bestTier && bw < bestBandwidth)
+                            if (resolved != null && isBetter) {
+                                bestVariantUrl = resolved
+                                bestTier = tier
+                                bestBandwidth = bw
+                            }
+                        }
+                        i = j + 1
+                        continue
+                    }
+                }
+                i++
+            }
+            return bestVariantUrl
+        }
+
+        internal fun sniffAssembledMediaContentType(file: File, fallback: String = "audio/mp4"): String {
+            val head = ByteArray(256)
+            val n = runCatching {
+                file.inputStream().use { it.read(head) }
+            }.getOrDefault(0)
+            detectContainerContentType(head, n)?.let { return it }
+
+            // RFC 8216 packed HLS AAC segments begin with an ID3v2 timestamp tag before the
+            // ADTS frame sync. Skip past any leading ID3v2 tag before deciding AAC vs MP3.
+            if (n >= 10 &&
+                head[0] == 'I'.code.toByte() &&
+                head[1] == 'D'.code.toByte() &&
+                head[2] == '3'.code.toByte()
+            ) {
+                val flags = head[5].toInt() and 0xFF
+                val tagSize = ((head[6].toInt() and 0x7F) shl 21) or
+                    ((head[7].toInt() and 0x7F) shl 14) or
+                    ((head[8].toInt() and 0x7F) shl 7) or
+                    (head[9].toInt() and 0x7F)
+                val footerBytes = if ((flags and 0x10) != 0) 10 else 0
+                val payloadOffset = 10L + tagSize.toLong() + footerBytes.toLong()
+                val afterTag = ByteArray(256)
+                val m = runCatching {
+                    java.io.RandomAccessFile(file, "r").use { raf ->
+                        if (payloadOffset < raf.length()) {
+                            raf.seek(payloadOffset)
+                            raf.read(afterTag)
+                        } else {
+                            0
+                        }
+                    }
+                }.getOrDefault(0)
+                detectContainerContentType(afterTag, m)?.let { return it }
+                return "audio/mpeg"
+            }
+
+            val cleanFallback = fallback.trim().lowercase(Locale.ROOT)
+            return if (cleanFallback.isBlank() || cleanFallback.contains("mpegurl")) {
+                "audio/mp4"
+            } else {
+                fallback
+            }
+        }
+
+        private fun detectContainerContentType(buf: ByteArray, len: Int): String? {
+            if (len >= 8) {
+                val box = String(buf, 4, 4, Charsets.US_ASCII)
+                if (box == "ftyp" || box == "styp" || box == "moov" || box == "moof") {
+                    return "audio/mp4"
+                }
+            }
+            if (len >= 4 &&
+                buf[0] == 0x1A.toByte() &&
+                buf[1] == 0x45.toByte() &&
+                buf[2] == 0xDF.toByte() &&
+                buf[3] == 0xA3.toByte()
+            ) {
+                return "audio/webm"
+            }
+            if (len >= 4 &&
+                buf[0] == 'O'.code.toByte() &&
+                buf[1] == 'g'.code.toByte() &&
+                buf[2] == 'g'.code.toByte() &&
+                buf[3] == 'S'.code.toByte()
+            ) {
+                return "audio/ogg"
+            }
+            if (len >= 189 && buf[0] == 0x47.toByte() && buf[188] == 0x47.toByte()) {
+                return "video/mp2t"
+            }
+            if (len >= 2 && (buf[0].toInt() and 0xFF) == 0xFF) {
+                val b1 = buf[1].toInt() and 0xFF
+                if ((b1 and 0xF6) == 0xF0) return "audio/aac"
+                if ((b1 and 0xE0) == 0xE0) return "audio/mpeg"
+            }
+            return null
+        }
 
         internal fun parseHlsVodAudioPlaylist(playlistText: String, baseUrl: String): List<String> {
             val base = runCatching { URL(baseUrl) }.getOrNull() ?: return emptyList()
@@ -700,13 +976,26 @@ class AudioStreamCache(
             for (rawLine in playlistText.lineSequence()) {
                 val line = rawLine.trim()
                 if (line.isEmpty()) continue
+                if (line.startsWith("#EXT-X-STREAM-INF:", ignoreCase = true) ||
+                    line.startsWith("#EXT-X-MEDIA:", ignoreCase = true)
+                ) {
+                    // Master manifests list child playlists, not audio segments.
+                    return emptyList()
+                }
                 if (line.startsWith("#EXT-X-KEY", ignoreCase = true) &&
                     !line.contains("METHOD=NONE", ignoreCase = true)
                 ) {
                     // Encrypted HLS streams cannot be concatenated directly.
                     return emptyList()
                 }
+                if (line.startsWith("#EXT-X-BYTERANGE", ignoreCase = true)) {
+                    // Byte-range HLS playlists cannot be concatenated via full-URI GETs.
+                    return emptyList()
+                }
                 if (line.startsWith("#EXT-X-MAP", ignoreCase = true)) {
+                    if (line.contains("BYTERANGE=", ignoreCase = true)) {
+                        return emptyList()
+                    }
                     val uri = HLS_MAP_URI_RE.find(line)?.groupValues?.getOrNull(1)?.trim().orEmpty()
                     if (uri.isNotEmpty()) {
                         runCatching { URL(base, uri).toString() }.getOrNull()?.let { out.add(it) }
@@ -726,8 +1015,13 @@ class AudioStreamCache(
             if (url.startsWith("http://", ignoreCase = true) || url.startsWith("https://", ignoreCase = true)) {
                 return "url_${sha256Short(url)}"
             }
-            val sig = "${track.artist.trim().lowercase(Locale.ROOT)}|${track.title.trim().lowercase(Locale.ROOT)}"
-            if (sig != "|") return "sig_${sha256Short(sig)}"
+            val artist = track.artist.trim().lowercase(Locale.ROOT)
+            val title = track.title.trim().lowercase(Locale.ROOT)
+            if (artist.isNotEmpty() || title.isNotEmpty()) {
+                val dur = track.expectedDurationSec.coerceAtLeast(0)
+                val sig = "v2|${artist.length}:$artist|${title.length}:$title|$dur"
+                return "sig2_${sha256Short(sig)}"
+            }
             return "key_${sha256Short(track.key)}"
         }
 

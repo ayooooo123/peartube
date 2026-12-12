@@ -831,6 +831,7 @@ fun DiscoverScreen(
                                             album = song.album,
                                             artUrl = song.artUrl,
                                             sourceLabel = "Streaming",
+                                            durationSecs = song.durationSecs,
                                         )
                                     },
                                     onGet = { model.openSearchFor("${song.artist} ${song.title}", askRelays = true) },

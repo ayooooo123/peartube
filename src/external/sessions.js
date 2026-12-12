@@ -71,6 +71,137 @@ export function createStreamSessions({ onRelease = null } = {}) {
     return entry
   }
 
+  function inferContainerFromName(rawName, hls) {
+    if (hls) return 'ts'
+    if (/\.(mp4|m4v|m4a)$/.test(rawName)) return 'mp4'
+    if (rawName.endsWith('.webm')) return 'webm'
+    if (rawName.endsWith('.mkv')) return 'mkv'
+    if (rawName.endsWith('.mov')) return 'mov'
+    if (rawName.endsWith('.avi')) return 'avi'
+    if (/\.(ts|m2ts)$/.test(rawName)) return 'ts'
+    return ''
+  }
+
+  function inferVideoCodec(hint, hls) {
+    if (/\b(hevc|h\.?265|x265|hvc1|hev1)\b/.test(hint)) return 'hevc'
+    if (/\b(av1|av01)\b/.test(hint)) return 'av1'
+    if (/\b(vp9|vp09)\b/.test(hint)) return 'vp9'
+    if (/\b(h\.?264|x264|avc1?)\b/.test(hint) || hls) return 'h264'
+    return ''
+  }
+
+  function inferAudioCodec(hint, extSource, hls) {
+    if (/\b(dts|truehd)\b/.test(hint)) return 'dts'
+    if (/\b(eac3|e-ac-3|ddp|dd\+)\b/.test(hint)) return 'eac3'
+    if (/\b(ac3|ac-3|dd5\.1)\b/.test(hint)) return 'ac3'
+    if (/\bopus\b/.test(hint)) return 'opus'
+    if (/\bflac\b/.test(hint)) return 'flac'
+    if (/\bmp3\b/.test(hint)) return 'mp3'
+    if (/\b(aac|mp4a)\b/.test(hint) || /\.(m4a|aac)$/.test(extSource) || hls) return 'aac'
+    return ''
+  }
+
+  function inferHeight(hint, candHeight) {
+    if (/\b(2160p|4k|uhd)\b/.test(hint)) return 2160
+    if (/\b1080p\b/.test(hint)) return 1080
+    if (/\b720p\b/.test(hint)) return 720
+    if (/\b480p\b/.test(hint)) return 480
+    return Number(candHeight) || 0
+  }
+
+  function inferContentType(container, hls, isAudioOnly) {
+    if (hls) return 'application/vnd.apple.mpegurl'
+    if (container === 'ts') return 'video/mp2t'
+    if (container === 'mp4') return isAudioOnly ? 'audio/mp4' : 'video/mp4'
+    if (container === 'webm') return isAudioOnly ? 'audio/webm' : 'video/webm'
+    if (container === 'mkv') return 'video/x-matroska'
+    return ''
+  }
+
+  function urlPathnameLower(rawUrl) {
+    const s = String(rawUrl || '').trim()
+    if (!s) return ''
+    try {
+      return new URL(s).pathname.toLowerCase()
+    } catch {
+      return s.split(/[?#]/)[0].toLowerCase()
+    }
+  }
+
+  function describeStreamToken(token) {
+    const entry = getActiveToken(token)
+    if (!entry) return null
+    const r = entry.resolved || {}
+    const cand = entry.meta?.candidate || {}
+    const hasHeaders = Boolean(r.headers && Object.keys(r.headers).length)
+    const rawHls =
+      r.kind === 'hls-ts' || /\.m3u8(?:$|[?#&])/i.test(String(r.playlistUrl || r.url || ''))
+    // Prefer explicit candidate filename and actual upstream URL extension over proxy.js's
+    // synthesized default `.mkv` filename fallback.
+    const urlPath = urlPathnameLower(r.url)
+    const candFile = String(cand.filename || '')
+      .trim()
+      .toLowerCase()
+    const resolvedFile = String(r.filename || '')
+      .trim()
+      .toLowerCase()
+    const candTitle = String(cand.title || '')
+      .trim()
+      .toLowerCase()
+    let container = rawHls ? 'ts' : ''
+    let extSource = ''
+    for (const candidateName of [candFile, urlPath, resolvedFile, candTitle]) {
+      if (!candidateName) continue
+      const c = inferContainerFromName(candidateName, false)
+      if (c) {
+        if (!container) container = c
+        extSource = candidateName
+        break
+      }
+      if (!extSource && /\.(mp3|aac|flac|ogg|opus)$/.test(candidateName)) {
+        extSource = candidateName
+        break
+      }
+    }
+    const hint = [
+      cand.title,
+      cand.codec,
+      cand.resolution,
+      ...(Array.isArray(cand.badges) ? cand.badges : []),
+      cand.filename,
+      r.filename
+    ]
+      .filter(Boolean)
+      .join(' ')
+      .toLowerCase()
+    // Header-dependent HLS streams must stay behind the local relay proxy (which injects
+    // upstream headers server-side and serves continuous MPEG-TS) rather than exposing the
+    // raw upstream playlist URL to Chromecast.
+    const hls = rawHls && !hasHeaders
+    const video = inferVideoCodec(hint, rawHls)
+    const audio = inferAudioCodec(hint, extSource, rawHls)
+    const height = inferHeight(hint, cand.height)
+    const isAudioOnly = !hls && !video && /\.(m4a|mp3|aac|flac|ogg|opus)$/.test(extSource)
+    const contentType = inferContentType(container, hls, isAudioOnly)
+    let directUrl = ''
+    if (hls) {
+      directUrl = String(r.playlistUrl || r.url || '')
+    } else if (r.kind === 'http' && r.url && !hasHeaders) {
+      directUrl = String(r.url)
+    }
+    return {
+      url: directUrl,
+      streamUrl: `/v1/external/stream/${token}`,
+      container,
+      video,
+      audio,
+      height,
+      hls,
+      isAudioOnly,
+      contentType
+    }
+  }
+
   function getPrewarmed(key) {
     if (!key) return null
     const hit = prewarmCache.get(key)
@@ -122,6 +253,7 @@ export function createStreamSessions({ onRelease = null } = {}) {
     getCachedCandidatesForId,
     registerToken,
     getActiveToken,
+    describeStreamToken,
     getPrewarmed,
     rememberPrewarmed,
     deletePrewarm,
@@ -129,4 +261,133 @@ export function createStreamSessions({ onRelease = null } = {}) {
     clearPrewarm,
     clearAll
   }
+}
+
+const CAST_URL_KEYS = ['url', 'mediaUrl', 'source', 'streamUrl', 'directUrl']
+
+function mergeExternalTrackList(tracks, fallbackTrack) {
+  if (!fallbackTrack) return tracks
+  if (!Array.isArray(tracks) || tracks.length === 0) return [fallbackTrack]
+  return tracks.map((t, i) => {
+    if (i !== 0 || !t || typeof t !== 'object') return t
+    const merged = { ...t }
+    if (!merged.codec && fallbackTrack.codec) merged.codec = fallbackTrack.codec
+    if (!merged.height && fallbackTrack.height) merged.height = fallbackTrack.height
+    return merged
+  })
+}
+
+function enrichExternalCastEntry(entry, external) {
+  if (!entry || typeof entry !== 'object') return entry
+  const tokenHits = []
+  for (const key of CAST_URL_KEYS) {
+    const raw = String(entry[key] || '').trim()
+    const match = /\/v1\/external\/stream\/([^/?#]+)/i.exec(raw)
+    if (match) tokenHits.push({ key, raw, token: match[1] })
+  }
+  if (tokenHits.length === 0) return entry
+  let primaryDesc = null
+  for (const hit of tokenHits) {
+    const desc =
+      typeof external?.describeStreamToken === 'function'
+        ? external.describeStreamToken(hit.token)
+        : null
+    if (!desc) {
+      throw Object.assign(new Error('External stream token expired or not found'), {
+        status: 404
+      })
+    }
+    if (!primaryDesc) primaryDesc = { desc, raw: hit.raw }
+  }
+  const { desc, raw } = primaryDesc
+  let mergedMedia = entry.media
+  if (mergedMedia && typeof mergedMedia === 'object') {
+    const fbVideo =
+      desc.video || desc.height ? { codec: desc.video, height: desc.height || 0 } : null
+    const fbAudio = desc.audio ? { codec: desc.audio } : null
+    mergedMedia = {
+      ...mergedMedia,
+      format: desc.container || mergedMedia.format || undefined,
+      video: mergeExternalTrackList(mergedMedia.video, fbVideo),
+      audio: mergeExternalTrackList(mergedMedia.audio, fbAudio)
+    }
+  }
+  const nextUrl = desc.hls && desc.url ? desc.url : desc.streamUrl || raw
+  const mergedContainer = desc.container || entry.container || undefined
+  const mergedVideo = entry.video || desc.video || undefined
+  const mergedAudio = entry.audio || desc.audio || undefined
+  const mergedHls = Boolean(desc.hls)
+  const nestedVideoHeight =
+    Array.isArray(mergedMedia?.video) && mergedMedia.video[0]?.height
+      ? Number(mergedMedia.video[0].height) || 0
+      : 0
+  const hasNestedVideo = Array.isArray(mergedMedia?.video) && mergedMedia.video.length > 0
+  const mergedHeight = entry.height || desc.height || nestedVideoHeight || 0
+  const mergedAudioOnly =
+    !mergedHls &&
+    !mergedVideo &&
+    !hasNestedVideo &&
+    mergedHeight === 0 &&
+    (Boolean(entry.audioOnly) || Boolean(desc.isAudioOnly))
+  let mergedContentType = desc.contentType || entry.contentType || undefined
+  if (mergedHls) {
+    mergedContentType = 'application/vnd.apple.mpegurl'
+  } else if (mergedContainer === 'ts') {
+    mergedContentType = 'video/mp2t'
+  } else if (mergedContainer === 'mp4') {
+    mergedContentType = mergedAudioOnly ? 'audio/mp4' : 'video/mp4'
+  } else if (mergedContainer === 'webm') {
+    mergedContentType = mergedAudioOnly ? 'audio/webm' : 'video/webm'
+  }
+  const merged = {
+    ...entry,
+    url: nextUrl,
+    media: mergedMedia,
+    container: mergedContainer,
+    video: mergedVideo,
+    audio: mergedAudio,
+    height: entry.height || desc.height || undefined,
+    hls: mergedHls,
+    contentType: mergedContentType
+  }
+  for (const hit of tokenHits) {
+    merged[hit.key] = nextUrl
+  }
+  const hasMeta = Boolean(
+    merged.media || merged.container || merged.video || merged.audio || merged.contentType
+  )
+  if (!hasMeta) {
+    throw Object.assign(new Error('Unsupported or undescribed external stream'), {
+      status: 422
+    })
+  }
+  return merged
+}
+
+export function enrichExternalCastPayload(payload, external) {
+  if (!payload || typeof payload !== 'object') return payload
+  let next = enrichExternalCastEntry(payload, external)
+  if (Array.isArray(next.formats)) {
+    next = {
+      ...next,
+      formats: next.formats.map((f) => enrichExternalCastEntry(f, external))
+    }
+  }
+  if (Array.isArray(next.qualities)) {
+    next = {
+      ...next,
+      qualities: next.qualities.map((q) => enrichExternalCastEntry(q, external))
+    }
+  }
+  if (next.streamingData && typeof next.streamingData === 'object') {
+    const sd = { ...next.streamingData }
+    if (Array.isArray(sd.formats)) {
+      sd.formats = sd.formats.map((f) => enrichExternalCastEntry(f, external))
+    }
+    if (Array.isArray(sd.adaptiveFormats)) {
+      sd.adaptiveFormats = sd.adaptiveFormats.map((f) => enrichExternalCastEntry(f, external))
+    }
+    next = { ...next, streamingData: sd }
+  }
+  return next
 }

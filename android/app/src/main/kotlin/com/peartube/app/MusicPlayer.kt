@@ -1327,6 +1327,12 @@ class MusicPlayerController(
             }
         }
         var rawUrl = track.entry.streamUrl.trim()
+        if (rawUrl.isNotBlank() &&
+            (AudioStreamCache.isDisabledThirdPartySource(track.externalSaveKind.orEmpty(), rawUrl) ||
+                AudioStreamCache.isDisabledThirdPartySource(track.externalSaveKind.orEmpty(), track.externalSaveUrl.orEmpty()))
+        ) {
+            rawUrl = ""
+        }
         var userAgent = track.streamUserAgent
         var contentLength = if (track.streamContentType.isNotBlank()) track.streamContentLength else -1L
         var contentType = track.streamContentType.ifBlank { "audio/mp4" }
@@ -1807,7 +1813,15 @@ class MusicPlayerController(
                         LocalStreamProxy.registerFile(cachedLocalFile, cachedType)
                     }
                 } else {
-                    val existingUrl = if (attempt == 0) activeTrack.entry.streamUrl.trim() else ""
+                    val persistedUrl = if (attempt == 0) activeTrack.entry.streamUrl.trim() else ""
+                    val existingUrl = if (persistedUrl.isNotBlank() &&
+                        (AudioStreamCache.isDisabledThirdPartySource(activeTrack.externalSaveKind.orEmpty(), persistedUrl) ||
+                            AudioStreamCache.isDisabledThirdPartySource(activeTrack.externalSaveKind.orEmpty(), activeTrack.externalSaveUrl.orEmpty()))
+                    ) {
+                        ""
+                    } else {
+                        persistedUrl
+                    }
                     if (existingUrl.isNotBlank()) {
                         resolvedSource = AudioStreamSource.fromId(activeTrack.externalSaveKind.orEmpty())
                             ?: AudioStreamSource.YOUTUBE

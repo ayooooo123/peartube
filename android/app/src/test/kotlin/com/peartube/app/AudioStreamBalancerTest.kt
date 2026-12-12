@@ -523,4 +523,60 @@ class AudioStreamBalancerTest {
             tempDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun upgradeEvictsCachedThirdPartyFallbackAndMatcherHandlesUnicodeAndSingleLetters() {
+        val tempDir: File = Files.createTempDirectory("third-party-evict-test").toFile()
+        try {
+            val cache = AudioStreamCache(tempDir)
+            val badAudio = File(tempDir, "yt_VQH8ZTgna3Q.audio").apply { writeBytes(ByteArray(256) { 7 }) }
+            cache.saveSourceMeta(
+                cacheKey = "yt_VQH8ZTgna3Q",
+                watchUrl = "https://firsttoelevenstems.bandcamp.com/track/r-u-mine-mix-stems-clicktrack",
+                source = "bandcamp",
+                videoId = "VQH8ZTgna3Q",
+            )
+            assertFalse(cache.isCached("yt_VQH8ZTgna3Q"))
+            assertEquals(null, cache.getCachedFile("yt_VQH8ZTgna3Q"))
+            assertFalse(badAudio.exists())
+
+            val goodAudio = File(tempDir, "yt_goodVid1234.audio").apply { writeBytes(ByteArray(256) { 9 }) }
+            cache.saveSourceMeta(
+                cacheKey = "yt_goodVid1234",
+                watchUrl = "https://www.youtube.com/watch?v=goodVid1234",
+                source = "youtube",
+                videoId = "goodVid1234",
+            )
+            assertTrue(cache.isCached("yt_goodVid1234"))
+            assertEquals(goodAudio.absolutePath, cache.getCachedFile("yt_goodVid1234")?.absolutePath)
+            assertTrue(
+                AudioStreamCache.isDisabledThirdPartySource(
+                    "",
+                    "https://t4.bcbits.com/stream/abc/mp3-128/123",
+                ),
+            )
+            assertFalse(
+                AudioStreamCache.isDisabledThirdPartySource(
+                    "youtube",
+                    "https://rr1.googlevideo.com/videoplayback?itag=251",
+                ),
+            )
+        } finally {
+            tempDir.deleteRecursively()
+        }
+
+        // Unicode titles, distinct Roman numerals, standalone single-letter titles/artists, and
+        // third-party uploaders putting target artist in the title.
+        assertTrue(TrackMatchVerifier.isStrongMatch("YOASOBI", "夜に駆ける", "YOASOBI", "夜に駆ける", 261, 261))
+        assertFalse(TrackMatchVerifier.isStrongMatch("YOASOBI", "夜に駆ける", "Other Artist", "夜に駆ける", 261, 261))
+        assertFalse(TrackMatchVerifier.isStrongMatch("Bach", "Suite Part V", "Bach", "Suite Part X", 200, 200))
+        assertTrue(TrackMatchVerifier.isStrongMatch("Bach", "Suite Part V", "Bach", "Suite Part V", 200, 200))
+        assertTrue(TrackMatchVerifier.isStrongMatch("Kendrick Lamar", "i", "Kendrick Lamar", "i", 232, 232))
+        assertFalse(TrackMatchVerifier.isStrongMatch("Kendrick Lamar", "i", "Kendrick Lamar", "u", 232, 232))
+        assertTrue(TrackMatchVerifier.isStrongMatch("Artist", "A", "Artist", "A", 180, 180))
+        assertFalse(TrackMatchVerifier.isStrongMatch("Artist", "A", "Artist", "B", 180, 180))
+        assertTrue(TrackMatchVerifier.isStrongMatch("V", "Slow Dancing", "V", "Slow Dancing", 187, 187))
+        assertFalse(TrackMatchVerifier.isStrongMatch("V", "Slow Dancing", "Other Performer", "Slow Dancing", 187, 187))
+        assertFalse(TrackMatchVerifier.isStrongMatch("Linkin Park", "Faint", "Other Performer", "Linkin Park - Faint", 162, 162))
+    }
 }

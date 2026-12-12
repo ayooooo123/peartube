@@ -4523,7 +4523,9 @@ class AppModel(private val app: Application) {
     ): Result<AcquireJob>? {
         val cleanId = videoId.trim()
         if (cleanId.length != 11) return null
-        val resolved = ExternalDiscoveryApi.resolveYouTubeAudioStream(cleanId) ?: return null
+        val resolved = ExternalDiscoveryApi.resolveYouTubeAudioStream(cleanId)
+            ?.takeIf { !it.isHls }
+            ?: return null
         val cleanTitle = title.trim().ifBlank { "Track" }
         val cleanArtist = artist.trim().ifBlank { "YouTube" }
         val cleanAlbum = album.trim().ifBlank { cleanTitle }

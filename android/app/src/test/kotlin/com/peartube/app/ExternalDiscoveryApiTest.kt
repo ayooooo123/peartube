@@ -521,6 +521,32 @@ class ExternalDiscoveryApiTest {
             hlsFallbackWins.first.stream?.streamUrl,
         )
 
+        // Slow later ladder clients must time out cleanly and preserve a usable VISIONOS HLS fallback.
+        val delayedHlsPreserved = kotlinx.coroutines.runBlocking {
+            ExternalDiscoveryApi.tryYouTubeAudioPlayerLadder(
+                cleanId = "VQH8ZTgna3Q",
+                initialVisitor = "CgtVISITOR99",
+                directFallbackTimeoutMs = 40L,
+            ) { req ->
+                val clientName = JSONObject(req.body)
+                    .optJSONObject("context")
+                    ?.optJSONObject("client")
+                    ?.optString("clientName")
+                    .orEmpty()
+                if (clientName == "VISIONOS") {
+                    hlsPayload
+                } else {
+                    kotlinx.coroutines.delay(250L)
+                    payload
+                }
+            }
+        }
+        assertEquals(true, delayedHlsPreserved.first.stream?.isHls)
+        assertEquals(
+            "https://manifest.googlevideo.com/api/manifest/hls_variant/id/VQH8ZTgna3Q/file/index.m3u8",
+            delayedHlsPreserved.first.stream?.streamUrl,
+        )
+
         // Merging resolved stream fields must preserve concurrent album enrichment and clear stale size.
         val enrichedTrack = TrackItem(
             entry = Entry(

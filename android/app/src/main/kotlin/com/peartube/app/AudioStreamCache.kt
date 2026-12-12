@@ -46,6 +46,12 @@ class AudioStreamCache(
         if (cacheKey.isBlank()) return null
         val file = fileFor(cacheKey)
         if (!file.isFile || file.length() <= 0L) return null
+        val meta = getSourceMeta(cacheKey)
+        if (meta != null && isDisabledThirdPartySource(meta.source, meta.watchUrl)) {
+            runCatching { file.delete() }
+            runCatching { sourceFileFor(cacheKey).delete() }
+            return null
+        }
         runCatching { file.setLastModified(System.currentTimeMillis()) }
         return file
     }
@@ -53,7 +59,14 @@ class AudioStreamCache(
     fun isCached(cacheKey: String): Boolean {
         if (cacheKey.isBlank()) return false
         val file = fileFor(cacheKey)
-        return file.isFile && file.length() > 0L
+        if (!file.isFile || file.length() <= 0L) return false
+        val meta = getSourceMeta(cacheKey)
+        if (meta != null && isDisabledThirdPartySource(meta.source, meta.watchUrl)) {
+            runCatching { file.delete() }
+            runCatching { sourceFileFor(cacheKey).delete() }
+            return false
+        }
+        return true
     }
 
     data class CachedSourceMeta(
@@ -684,6 +697,27 @@ class AudioStreamCache(
         private const val SRC_EXT = ".src"
         private val HLS_MAP_URI_RE = Regex("""URI="([^"]+)"""")
         private val HLS_BANDWIDTH_RE = Regex("""BANDWIDTH=(\d+)""", RegexOption.IGNORE_CASE)
+        private val DISABLED_THIRD_PARTY_SOURCES = setOf("bandcamp", "soundcloud", "audius", "odysee")
+        private val DISABLED_THIRD_PARTY_HOSTS = setOf(
+            "bandcamp.com",
+            "bcbits.com",
+            "soundcloud.com",
+            "sndcdn.com",
+            "audius.co",
+            "odysee.com",
+        )
+
+        internal fun isDisabledThirdPartySource(source: String, url: String = ""): Boolean {
+            val cleanSource = source.trim().lowercase(Locale.ROOT)
+            if (cleanSource in DISABLED_THIRD_PARTY_SOURCES) return true
+            val cleanUrl = url.trim()
+            if (cleanUrl.isEmpty()) return false
+            val host = runCatching { URL(cleanUrl).host.lowercase(Locale.ROOT) }.getOrNull().orEmpty()
+            if (host.isEmpty()) return false
+            return DISABLED_THIRD_PARTY_HOSTS.any { domain ->
+                host == domain || host.endsWith(".$domain")
+            }
+        }
 
         internal fun resolveHlsMasterAudioPlaylistUrl(playlistText: String, baseUrl: String): String? {
             val lines = playlistText.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toList()

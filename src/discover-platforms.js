@@ -126,7 +126,27 @@ export function extractChaptersFromDescription(description, durationSec = 0) {
   })
 }
 
-function hasPlayableYoutubeUrl(data) {
+const WATCHABLE_WEBM_AUDIO_ITAGS = new Set([251, 250, 249])
+
+function hasWatchableYoutubeStream(data) {
+  const sd = data?.streamingData
+  if (!sd) return false
+  if (Array.isArray(sd.formats) && sd.formats.some((f) => Boolean(f?.url))) return true
+  const adaptive = Array.isArray(sd.adaptiveFormats) ? sd.adaptiveFormats : []
+  return adaptive.some((f) => {
+    if (!f?.url) return false
+    const itag = Number(f?.itag)
+    if (itag === 140 || /^audio\/mp4/i.test(f?.mimeType || '')) return true
+    return (
+      WATCHABLE_WEBM_AUDIO_ITAGS.has(itag) &&
+      Boolean(f?.indexRange?.end) &&
+      Number(f?.contentLength) > 0
+    )
+  })
+}
+
+function hasPlayableYoutubeUrl(data, requireWatchable = false) {
+  if (requireWatchable) return hasWatchableYoutubeStream(data)
   const sd = data?.streamingData
   if (!sd) return false
   const hasDirect = (list) => Array.isArray(list) && list.some((f) => Boolean(f?.url))
@@ -227,7 +247,8 @@ async function tryYoutubePlayerLadder({
   fetchBytes,
   clients,
   initialVisitor,
-  requireStreams
+  requireStreams,
+  requireWatchable = false
 }) {
   // Keep visitor updates in memory until a client succeeds so a failed attempt
   // or failed retry never overwrites the cached visitor.
@@ -305,7 +326,7 @@ async function tryYoutubePlayerLadder({
       lastErr = Object.assign(new Error(`YouTube video unavailable: ${reason}`), { status: 403 })
       continue
     }
-    if (requireStreams && !hasPlayableYoutubeUrl(data)) {
+    if (requireStreams && !hasPlayableYoutubeUrl(data, requireWatchable)) {
       lastErr = Object.assign(
         new Error('No playable stream formats found for this YouTube video'),
         { status: 502 }
@@ -332,6 +353,7 @@ export async function fetchYoutubeInnerTubePlayer(
     apiBase = 'https://www.youtube.com',
     forceRefresh = false,
     requireStreams = true,
+    requireWatchable = false,
     preferSeekable = false
   } = {}
 ) {
@@ -343,7 +365,7 @@ export async function fetchYoutubeInnerTubePlayer(
     if (
       cached &&
       now - cached.at < YT_PLAYER_CACHE_TTL_MS &&
-      (!requireStreams || hasPlayableYoutubeUrl(cached.data)) &&
+      (!requireStreams || hasPlayableYoutubeUrl(cached.data, requireWatchable)) &&
       (!preferSeekable || cached.seekable)
     ) {
       return cached.data
@@ -363,7 +385,8 @@ export async function fetchYoutubeInnerTubePlayer(
     fetchBytes,
     clients,
     initialVisitor,
-    requireStreams
+    requireStreams,
+    requireWatchable
   })
   if (!outcome.ok && preferSeekable && savedVisitor) {
     // Hold the fresh visitor in memory only; persist it only if the retry succeeds,
@@ -376,7 +399,8 @@ export async function fetchYoutubeInnerTubePlayer(
         fetchBytes,
         clients,
         initialVisitor: freshVisitor,
-        requireStreams
+        requireStreams,
+        requireWatchable
       })
       if (retry.ok) outcome = retry
     }
@@ -387,7 +411,7 @@ export async function fetchYoutubeInnerTubePlayer(
     cachedYtVisitorData = outcome.visitor
     cachedYtVisitorAt = Date.now()
   }
-  if (hasPlayableYoutubeUrl(outcome.result)) {
+  if (hasPlayableYoutubeUrl(outcome.result, requireWatchable)) {
     ytPlayerCache.set(cacheKey, {
       at: Date.now(),
       data: outcome.result,

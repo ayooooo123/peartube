@@ -468,17 +468,26 @@ test('fetchYoutubeInnerTubePlayer failed retry keeps cached visitor and restores
   assert.equal(seenVisitors[0], 'VIS_GOOD_CACHED')
 })
 
-test('fetchYoutubeInnerTubePlayer falls through an HLS-only VISIONOS response to direct streams', async () => {
+test('watchYoutube falls through HLS-only VISIONOS and incomplete WebM ANDROID to playable IOS stream', async () => {
+  const { createDiscoverYoutube } = await import('../src/discover-youtube.js')
   const seenClients = []
   const fetchBytes = async (url, opts = {}) => {
-    const body = JSON.parse(opts.body || '{}')
-    if (String(url).includes('/youtubei/v1/visitor_id')) {
+    const u = String(url)
+    if (u.includes('/youtubei/v1/visitor_id')) {
       return {
         status: 200,
         headers: {},
         body: b4a.from(JSON.stringify({ responseContext: { visitorData: 'VIS_HLS_FALLTHROUGH' } }))
       }
     }
+    if (u.includes('/youtubei/v1/next')) {
+      return {
+        status: 200,
+        headers: {},
+        body: b4a.from(JSON.stringify({ contents: {} }))
+      }
+    }
+    const body = JSON.parse(opts.body || '{}')
     const clientName = body?.context?.client?.clientName || ''
     seenClients.push(clientName)
     if (clientName === 'VISIONOS') {
@@ -498,6 +507,28 @@ test('fetchYoutubeInnerTubePlayer falls through an HLS-only VISIONOS response to
         )
       }
     }
+    if (clientName === 'ANDROID') {
+      // Missing indexRange.end and contentLength -> buildYoutubeQualities cannot use this itag 251.
+      return {
+        status: 200,
+        headers: {},
+        body: b4a.from(
+          JSON.stringify({
+            playabilityStatus: { status: 'OK' },
+            videoDetails: { videoId: 'hlsOnly1234', title: 'HLS Only', lengthSeconds: '120' },
+            streamingData: {
+              adaptiveFormats: [
+                {
+                  itag: 251,
+                  mimeType: 'audio/webm; codecs="opus"',
+                  url: 'https://rr1.googlevideo.com/videoplayback?itag=251'
+                }
+              ]
+            }
+          })
+        )
+      }
+    }
     return {
       status: 200,
       headers: {},
@@ -508,9 +539,10 @@ test('fetchYoutubeInnerTubePlayer falls through an HLS-only VISIONOS response to
           streamingData: {
             adaptiveFormats: [
               {
-                itag: 251,
-                mimeType: 'audio/webm; codecs="opus"',
-                url: 'https://rr1.googlevideo.com/videoplayback?itag=251'
+                itag: 140,
+                mimeType: 'audio/mp4; codecs="mp4a.40.2"',
+                url: 'https://rr1.googlevideo.com/videoplayback?itag=140',
+                contentLength: '1900000'
               }
             ]
           }
@@ -519,12 +551,23 @@ test('fetchYoutubeInnerTubePlayer falls through an HLS-only VISIONOS response to
     }
   }
 
-  const res = await platforms.fetchYoutubeInnerTubePlayer('hlsOnly1234', fetchBytes, {
-    preferSeekable: true
+  const { watchYoutube } = createDiscoverYoutube({
+    fetchBytes,
+    registerThumb: (u) => u,
+    getEntries: () => [],
+    youtubeApiBase: 'https://www.youtube.com',
+    registerStream: (spec) => `/stream/${spec.directUrl || 'virtual'}`,
+    registerSub: (u) => u,
+    isFollowed: () => false
   })
-  assert.equal(seenClients[0], 'VISIONOS')
-  assert.ok(seenClients.length >= 2, 'must fall through VISIONOS HLS-only response')
-  assert.equal(res.streamingData.adaptiveFormats[0].itag, 251)
+  const watchRes = await watchYoutube('https://www.youtube.com/watch?v=hlsOnly1234')
+  assert.deepEqual(seenClients, ['VISIONOS', 'ANDROID', 'IOS'])
+  assert.equal(watchRes.qualities.length, 1)
+  assert.equal(watchRes.qualities[0].id, 'audio')
+  assert.equal(
+    watchRes.qualities[0].directUrl,
+    'https://rr1.googlevideo.com/videoplayback?itag=140'
+  )
 })
 
 test('appendCpnToUrl restricts CPN injection to YouTube playback hosts', () => {

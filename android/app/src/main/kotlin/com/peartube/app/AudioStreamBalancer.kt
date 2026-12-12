@@ -171,7 +171,7 @@ internal object TrackMatchVerifier {
         RegexOption.IGNORE_CASE,
     )
 
-    private val TOKEN_SPLIT_RE = Regex("""[^a-z0-9]+""")
+    private val TOKEN_SPLIT_RE = Regex("""[^\p{L}\p{N}]+""")
 
     private val TITLE_SEPARATORS = listOf(" - ", " – ", " — ", " | ", ": ")
 
@@ -180,16 +180,18 @@ internal object TrackMatchVerifier {
         return stripped.replace(Regex("""\s+"""), " ")
     }
 
+    private fun isNonAscii(tok: String): Boolean = tok.any { it.code > 0x7F }
+
     internal fun meaningfulTokens(raw: String): List<String> {
         val cleaned = NOISE_PARENS_RE.replace(raw.lowercase(Locale.ROOT), " ")
-        return TOKEN_SPLIT_RE.split(cleaned)
-            .map { it.trim() }
+        val allTokens = TOKEN_SPLIT_RE.split(cleaned).map { it.trim() }.filter { it.isNotEmpty() }
+        val filtered = allTokens
             .filter { tok ->
-                tok.isNotEmpty() &&
-                    tok !in STOP_WORDS &&
-                    (tok.length >= 2 || tok.all { it.isDigit() })
+                tok !in STOP_WORDS &&
+                    (tok.length >= 2 || tok.all { it.isDigit() } || isNonAscii(tok))
             }
             .distinct()
+        return filtered.ifEmpty { allTokens.distinct() }
     }
 
     private fun isPartOrNumberToken(tok: String): Boolean =
@@ -197,14 +199,20 @@ internal object TrackMatchVerifier {
 
     private fun titleTokensAndParts(raw: String): Pair<List<String>, Set<String>> {
         val cleaned = NOISE_PARENS_RE.replace(raw.lowercase(Locale.ROOT), " ")
+        val allTokens = TOKEN_SPLIT_RE.split(cleaned).map { it.trim() }.filter { it.isNotEmpty() }
         val out = ArrayList<String>()
         val seen = HashSet<String>()
         val parts = HashSet<String>()
-        for (rawTok in TOKEN_SPLIT_RE.split(cleaned)) {
-            val tok = rawTok.trim()
-            if (tok.isEmpty() || tok in TITLE_NOISE_WORDS) continue
-            if (tok.length >= 2 || tok.all { it.isDigit() }) {
-                if (isPartOrNumberToken(tok)) parts.add(tok)
+        for (tok in allTokens) {
+            if (tok in TITLE_NOISE_WORDS) continue
+            val isPart = isPartOrNumberToken(tok)
+            if (tok.length >= 2 || tok.all { it.isDigit() } || isNonAscii(tok) || isPart) {
+                if (isPart) parts.add(tok)
+                if (seen.add(tok)) out.add(tok)
+            }
+        }
+        if (out.isEmpty()) {
+            for (tok in allTokens) {
                 if (seen.add(tok)) out.add(tok)
             }
         }
@@ -291,12 +299,14 @@ internal object TrackMatchVerifier {
             }
         }
 
-        // 1. Artist check: primary artist tokens must appear in candidate artist or title.
+        // 1. Artist check: verify primary artist tokens against candidate artist metadata when
+        // present so a third-party uploader titled "Target Artist - Song" cannot pass.
         val primaryArtist = ExternalDiscoveryApi.extractPrimaryArtist(tArtist).ifBlank { tArtist }
         val artistTokens = meaningfulTokens(primaryArtist)
         if (artistTokens.isNotEmpty()) {
-            val candAll = meaningfulTokens(combinedCandLow).toSet()
-            val hits = artistTokens.count { it in candAll }
+            val artistHaystack = cArtist.ifEmpty { combinedCandLow }
+            val candArtistTokens = meaningfulTokens(artistHaystack).toSet()
+            val hits = artistTokens.count { it in candArtistTokens }
             val required = if (artistTokens.size <= 3) artistTokens.size else ((artistTokens.size * 3) + 3) / 4
             if (hits < required) return false
         }

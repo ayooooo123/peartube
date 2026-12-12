@@ -2538,6 +2538,7 @@ object ExternalDiscoveryApi {
     internal suspend fun tryYouTubeAudioPlayerLadder(
         cleanId: String,
         initialVisitor: String,
+        directFallbackTimeoutMs: Long = 3_500L,
         fetchPlayer: suspend (YouTubePlayerRequestSpec) -> String? = { req ->
             httpPostText(
                 url = req.url,
@@ -2558,7 +2559,13 @@ object ExternalDiscoveryApi {
                 profile = profile,
                 visitorData = activeVisitor,
             )
-            val body = fetchPlayer(req) ?: continue
+            val body = if (hlsFallback != null && directFallbackTimeoutMs > 0L) {
+                // Once we already have a usable HLS manifest, bound remaining direct-stream
+                // probes so a slow client cannot consume the outer deadline and discard HLS.
+                withTimeoutOrNull(directFallbackTimeoutMs) { fetchPlayer(req) }
+            } else {
+                fetchPlayer(req)
+            } ?: continue
             val nextVisitor = runCatching {
                 JSONObject(body)
                     .optJSONObject("responseContext")

@@ -1,4 +1,4 @@
-import test from 'node:test'
+import test, { after } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -10,9 +10,15 @@ import { createAccountSync } from '../src/node/account.js'
 const PHRASE =
   'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about'
 
-function tmp(t) {
+// Remove stores only after every test has run its own close hooks.
+const dirs = []
+after(() => {
+  for (const dir of dirs) rmSync(dir, { recursive: true, force: true })
+})
+
+function tmp() {
   const dir = mkdtempSync(join(tmpdir(), 'peartube-account-shutdown-test-'))
-  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  dirs.push(dir)
   return dir
 }
 
@@ -118,7 +124,7 @@ function accountCtx(storage) {
 }
 
 test('a vault lock during a pending account open stops it before the swarm join', async (t) => {
-  const ctx = accountCtx(tmp(t))
+  const ctx = accountCtx(tmp())
   ctx.duringOpen = () => ctx.lock()
   const account = await createAccountSync(ctx)
   t.after(() => account.close())
@@ -132,8 +138,8 @@ test('a vault lock during a pending account open stops it before the swarm join'
   assert.equal(ctx.joins.length, 1)
 })
 
-test('node close during a pending account open stops it before the closed swarm', async (t) => {
-  const ctx = accountCtx(tmp(t))
+test('node close during a pending account open stops it before the closed swarm', async () => {
+  const ctx = accountCtx(tmp())
   // Node close without a vault lock: only the closing flag can cancel the open.
   ctx.duringOpen = () => {
     ctx.life.closing = true
@@ -147,7 +153,7 @@ test('node close during a pending account open stops it before the closed swarm'
 })
 
 test('lock or close during the version read rejects the write without changing state', async (t) => {
-  const storage = tmp(t)
+  const storage = tmp()
   const ctx = accountCtx(storage)
   const account = await createAccountSync(ctx)
   const key = 'imdb:tt0133093'
@@ -178,8 +184,8 @@ test('lock or close during the version read rejects the write without changing s
 test('two accounts keep queued watch progress apart through close and restart', async (t) => {
   const key = 'imdb:tt0133093'
   const onlyB = 'imdb:tt0234215'
-  const a = { opts: { storage: tmp(t), bootstrap: [] }, creds: { passphrase: 'account-a-pass' } }
-  const b = { opts: { storage: tmp(t), bootstrap: [] }, creds: { passphrase: 'account-b-pass' } }
+  const a = { opts: { storage: tmp(), bootstrap: [] }, creds: { passphrase: 'account-a-pass' } }
+  const b = { opts: { storage: tmp(), bootstrap: [] }, creds: { passphrase: 'account-b-pass' } }
   t.after(() => Promise.all([a.node?.close(), b.node?.close()]))
   for (const [acc, label] of [
     [a, 'A'],
@@ -220,7 +226,7 @@ test('two accounts keep queued watch progress apart through close and restart', 
 test('lock or close after the serial wait rejects account writes and deletes', async (t) => {
   const key = 'imdb:tt0133093'
   const creds = { passphrase: 'serial-wait-pass' }
-  const opts = { storage: tmp(t), bootstrap: [] }
+  const opts = { storage: tmp(), bootstrap: [] }
   let node = await createNode(opts)
   t.after(() => node.close())
   await node.setupVault({ kind: 'passphrase', ...creds, iterations: 10_000, label: 'Phone' })
@@ -255,7 +261,7 @@ test('lock or close after the serial wait rejects account writes and deletes', a
 
 test('close after the serial wait rejects account writes on a node without a vault', async (t) => {
   const key = 'imdb:tt0133093'
-  const opts = { storage: tmp(t), bootstrap: [] }
+  const opts = { storage: tmp(), bootstrap: [] }
   let node = await createNode(opts)
   t.after(() => node.close())
   assert.equal(node.vaultStatus().configured, false)

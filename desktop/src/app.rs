@@ -1774,6 +1774,7 @@ impl PearTube {
 
     pub fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.detail = None;
+        self.ext_video_seq = self.ext_video_seq.wrapping_add(1); // retire in-flight resolve (#5)
         self.room = Room::Search;
         window.focus(&self.search.read(cx).focus_handle(cx), cx);
         cx.notify();

@@ -2781,8 +2781,8 @@ impl PearTube {
                 Err(err) => Err(err),
             };
             let _ = this.update_in(cx, |this, window, cx| {
-                // Revoked (picker closed or a newer candidate chosen): do not start playback (#5).
-                if this.sources_picker_seq != resolve_seq {
+                // Revoked (picker dismissed, or a newer candidate chosen): do not start playback (#5).
+                if this.sources_picker_seq != resolve_seq || this.sources_picker.is_none() {
                     return;
                 }
                 match outcome {

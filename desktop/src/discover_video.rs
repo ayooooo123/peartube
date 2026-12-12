@@ -875,6 +875,7 @@ impl PearTube {
                             .label("Back")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if let Some((source, url, name)) = this.ext_video_return_channel.take() {
+                                    this.ext_video_seq = this.ext_video_seq.wrapping_add(1); // retire in-flight resolve (#5)
                                     this.detail = Some(DetailView::CreatorChannel { source, url, name });
                                     cx.notify();
                                 } else {

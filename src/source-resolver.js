@@ -78,7 +78,7 @@ export function normalizeAudioCodec(raw) {
   return 'unknown'
 }
 
-function parseMimeType(mimeType) {
+export function parseMimeType(mimeType) {
   const raw = String(mimeType || '').trim()
   if (!raw) return { container: 'unknown', video: '', audio: '', isAudioMime: false, hls: false }
   const [basePart] = raw.split(';')
@@ -105,7 +105,7 @@ function parseMimeType(mimeType) {
   return { container, video, audio, isAudioMime, hls }
 }
 
-function inferFromShorthandCodec(codecStr, url) {
+export function inferFromShorthandCodec(codecStr, url) {
   const s = String(codecStr || '')
     .trim()
     .toLowerCase()

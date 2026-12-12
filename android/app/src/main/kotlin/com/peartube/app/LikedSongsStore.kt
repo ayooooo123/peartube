@@ -20,11 +20,12 @@ fun canonicalSongId(
     entryKey: String = "",
     externalVideoId: String = "",
 ): String {
-    val normArtist = TrackMatchVerifier.normalizePunctTitle(artist)
-    val normTitle = normalizeCanonicalTitle(title)
-    if (normArtist.isNotEmpty() && normTitle.isNotEmpty()) {
-        return "sig:v2:${normArtist.length}:$normArtist|${normTitle.length}:$normTitle"
+    val canonical = TrackMatchVerifier.canonicalRecordingKey(artist, title)
+    if (canonical != null) {
+        val (artistKey, normTitle) = canonical
+        return "sig:v3:${artistKey.length}:$artistKey|${normTitle.length}:$normTitle"
     }
+    val normTitle = normalizeCanonicalTitle(title)
     val cleanVid = externalVideoId.trim()
     if (cleanVid.isNotEmpty()) return "vid:$cleanVid"
     val cleanKey = entryKey.trim()
@@ -163,10 +164,10 @@ data class SavedSongRecord(
             val videoId = json.optString("externalVideoId").trim()
             val rawId = json.optString("id").trim()
             val computedId = canonicalSongId(title, artist, entryKey, videoId)
-            // Migrate legacy folded `sig:` IDs (without `v2:` length-prefixed boundaries) on load
-            // so upgrades never misattribute likes across punctuation variants or `|` collisions.
-            val isLegacySig = rawId.startsWith("sig:") && !rawId.startsWith("sig:v2:")
-            val id = if (rawId.isBlank() || (isLegacySig && computedId.startsWith("sig:v2:"))) {
+            // Migrate legacy `sig:` / `sig:v2:` IDs to `sig:v3:` recording-normalized IDs on load
+            // so upgrades unify equivalent featured-credit forms without merging solo/featured or punctuation variants.
+            val isLegacySig = rawId.startsWith("sig:") && !rawId.startsWith("sig:v3:")
+            val id = if (rawId.isBlank() || (isLegacySig && computedId.startsWith("sig:v3:"))) {
                 computedId
             } else {
                 rawId
@@ -412,7 +413,7 @@ object SongCollectionReducer {
             playCount = (existingTarget?.playCount ?: 0) + prevEntry.playCount.coerceAtLeast(1),
             durationSecs = when {
                 updated.durationSecs > 0 -> updated.durationSecs
-                (existingTarget?.durationSecs ?: 0) > 0 -> existingTarget!!.durationSecs
+                existingTarget != null && existingTarget.durationSecs > 0 -> existingTarget.durationSecs
                 else -> prevEntry.durationSecs
             },
         )

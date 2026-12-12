@@ -349,6 +349,42 @@ class AudioStreamCacheTest {
         val faintPlayable = faintLookup.toPlayableTrackItem(faintCatalog)
         assertFalse("Verified artist-suffix library entry must match via indexed bucket", faintPlayable.isExternalStream)
         assertEquals("lib-faint-suffix", faintPlayable.key)
+
+        // Equivalent featured-credit representations must share a canonical song ID after library
+        // substitution without collapsing solo vs featured or reversed-role recordings.
+        val featTitleId = canonicalSongId("Bad Blood (feat. Kendrick Lamar)", "Taylor Swift")
+        val featArtistId = canonicalSongId("Bad Blood", "Taylor Swift, Kendrick Lamar")
+        val featExplicitId = canonicalSongId("Bad Blood", "Taylor Swift feat. Kendrick Lamar")
+        val soloBadBloodId = canonicalSongId("Bad Blood", "Taylor Swift")
+        val reversedBadBloodId = canonicalSongId("Bad Blood (feat. Taylor Swift)", "Kendrick Lamar")
+        assertEquals(featTitleId, featArtistId)
+        assertEquals(featTitleId, featExplicitId)
+        assertTrue(featTitleId != soloBadBloodId)
+        assertTrue(featTitleId != reversedBadBloodId)
+        val likedDuet = SavedSongRecord(
+            id = featTitleId,
+            title = "Bad Blood (feat. Kendrick Lamar)",
+            artist = "Taylor Swift",
+            externalStreamSource = "Streaming",
+        )
+        val substitutedDuet = SavedSongRecord(
+            id = featArtistId,
+            title = "Bad Blood",
+            artist = "Taylor Swift, Kendrick Lamar",
+            entryKey = "lib-bad-blood-duet",
+        )
+        val (afterLike, nowLiked) = SongCollectionReducer.toggleLiked(emptyList(), likedDuet, nowMs = 1_000L)
+        assertTrue(nowLiked)
+        val (afterUnlike, stillLiked) = SongCollectionReducer.toggleLiked(afterLike, substitutedDuet, nowMs = 2_000L)
+        assertFalse("Unliking a library-substituted equivalent duet must remove the existing like", stillLiked)
+        assertTrue(afterUnlike.isEmpty())
+
+        // Stopping and restarting the same track must advance playbackInstanceId so replays record again.
+        val sampleTrack = likedDuet.toPlayableTrackItem(LibraryCatalog.build(emptyList()))
+        val play1 = MusicQueue.playList(MusicState(), listOf(sampleTrack), startIndex = 0, sourceLabel = "Test", nowMs = 1_000L)
+        val stopped = MusicQueue.stop(play1.state, nowMs = 2_000L)
+        val play2 = MusicQueue.playList(stopped, listOf(sampleTrack), startIndex = 0, sourceLabel = "Test", nowMs = 3_000L)
+        assertTrue("Restarting after stop must use a new playbackInstanceId", play2.state.playbackInstanceId > play1.state.playbackInstanceId)
     }
 
     @Test

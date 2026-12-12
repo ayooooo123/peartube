@@ -1018,6 +1018,79 @@ class AudioStreamBalancerTest {
         assertEquals(1, radioTracks.size)
         assertEquals("Taylor Swift & Kendrick Lamar", radioTracks[0].artist)
         assertEquals("1989", radioTracks[0].album)
+        // When shortBylineText truncates collaborators, prefer the full linked longBylineText artist segment.
+        val truncatedShortRadioJson = """
+            {
+              "contents": [
+                {
+                  "playlistPanelVideoRenderer": {
+                    "videoId": "radDuet5678",
+                    "title": { "runs": [ { "text": "Bad Blood" } ] },
+                    "lengthText": { "runs": [ { "text": "3:20" } ] },
+                    "shortBylineText": { "runs": [ { "text": "Taylor Swift" } ] },
+                    "longBylineText": {
+                      "runs": [
+                        { "text": "Taylor Swift", "navigationEndpoint": { "browseEndpoint": { "browseId": "UC1111111111111111111111", "browseEndpointContextSupportedConfigs": { "browseEndpointContextMusicConfig": { "pageType": "MUSIC_PAGE_TYPE_ARTIST" } } } } },
+                        { "text": " & " },
+                        { "text": "Kendrick Lamar", "navigationEndpoint": { "browseEndpoint": { "browseId": "UC2222222222222222222222", "browseEndpointContextSupportedConfigs": { "browseEndpointContextMusicConfig": { "pageType": "MUSIC_PAGE_TYPE_ARTIST" } } } } },
+                        { "text": " • " },
+                        { "text": "1989", "navigationEndpoint": { "browseEndpoint": { "browseId": "MPREb_12345", "browseEndpointContextSupportedConfigs": { "browseEndpointContextMusicConfig": { "pageType": "MUSIC_PAGE_TYPE_ALBUM" } } } } }
+                      ]
+                    }
+                  }
+                }
+              ]
+            }
+        """.trimIndent()
+        val truncatedRadioTracks = ExternalDiscoveryApi.parseYouTubeRadioNext(truncatedShortRadioJson)
+        assertEquals(1, truncatedRadioTracks.size)
+        assertEquals("Taylor Swift & Kendrick Lamar", truncatedRadioTracks[0].artist)
+        // Symmetric combined artist prefixes, reconciled target primaries, exact featured-only
+        // credits, and omitted-duration long/short recordings must match native semantics.
+        assertTrue(TrackMatchVerifier.isStrongMatch("Artist", "Song (feat. Guest)", "Artist", "Artist, Guest - Song", 200, 200))
+        assertTrue(TrackMatchVerifier.isStrongMatch("Artist", "Artist, Guest - Song", "Artist", "Song (feat. Guest)", 200, 200))
+        assertTrue(
+            TrackMatchVerifier.isStrongMatch(
+                "Kendrick Lamar, Taylor Swift",
+                "Taylor Swift feat. Kendrick Lamar - Bad Blood",
+                "Taylor Swift",
+                "Taylor Swift - Bad Blood (feat. Kendrick Lamar)",
+                200,
+                200,
+            ),
+        )
+        assertTrue(
+            TrackMatchVerifier.isStrongMatch(
+                "Kendrick Lamar, Taylor Swift",
+                "Taylor Swift feat. Kendrick Lamar - Bad Blood",
+                "",
+                "Taylor Swift - Bad Blood (feat. Kendrick Lamar)",
+                200,
+                200,
+            ),
+        )
+        assertFalse(
+            TrackMatchVerifier.isStrongMatch(
+                "",
+                "Bad Blood (feat. Kendrick Lamar)",
+                "Taylor Swift feat. Kendrick Lamar & Another Guest",
+                "Bad Blood",
+                200,
+                200,
+            ),
+        )
+        assertFalse(
+            TrackMatchVerifier.isStrongMatch(
+                "",
+                "Bad Blood (feat. Kendrick Lamar)",
+                "Taylor Swift, Kendrick Lamar, Another Guest",
+                "Bad Blood (feat. Kendrick Lamar)",
+                200,
+                200,
+            ),
+        )
+        assertTrue(TrackMatchVerifier.isStrongMatch("Pink Floyd", "Echoes", "Pink Floyd", "Echoes", 1412, 0))
+        assertTrue(TrackMatchVerifier.isStrongMatch("The Beatles", "Her Majesty", "The Beatles", "Her Majesty", 23, 0))
         assertFalse(TrackMatchVerifier.isStrongMatch("Artist", "Song (Mono)", "Artist", "Song (Stereo)", 200, 200))
         assertTrue(TrackMatchVerifier.isStrongMatch("Artist", "Song (Mono)", "Artist", "Song (Mono)", 200, 200))
         assertFalse(TrackMatchVerifier.isStrongMatch("Artist", "Song (Single Version)", "Artist", "Song (Album Version)", 200, 200))

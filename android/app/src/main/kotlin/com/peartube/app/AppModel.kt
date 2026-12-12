@@ -1570,13 +1570,18 @@ class AppModel(private val app: Application) {
     val musicState: StateFlow<MusicState> = music.state
 
     private fun recordRecentFromSnapshot(snapshot: MusicState) {
-        val track = snapshot.currentTrack ?: return
+        val track = snapshot.currentTrack
+        if (track == null || !snapshot.hasQueue || snapshot.finished) {
+            lastRecordedRecentTrackKey = ""
+            lastRecordedRecentTrackId = ""
+            return
+        }
         if (!snapshot.playing && snapshot.positionMs <= 0L) return
         if (snapshot.sourceLabel == GLOBAL_RADIO_SOURCE_LABEL) {
             recordGlobalRadioPlayed(track)
         }
         val record = SavedSongRecord.fromTrackItem(track) ?: return
-        val instanceKey = "${track.key}#${snapshot.index}"
+        val instanceKey = "${snapshot.playbackInstanceId}#${track.key}#${snapshot.index}"
         val updated = if (instanceKey == lastRecordedRecentTrackKey) {
             if (record.id == lastRecordedRecentTrackId) return
             val (nextList, nextId) = SongCollectionReducer.updateRecentMetadata(
@@ -3969,7 +3974,7 @@ class AppModel(private val app: Application) {
         val q = rawQuery.trim()
         ytmSearchJob?.cancel()
         val seq = ++ytmSearchSeq
-        if (q.length < 2 || q.startsWith("@") || isSearchLink(q)) {
+        if (q.isEmpty() || q.startsWith("@") || isSearchLink(q)) {
             ytmSearch.value = YtmSearchResult("")
             ytmSearchBusy.value = false
             return

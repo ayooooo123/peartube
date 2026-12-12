@@ -263,6 +263,7 @@ data class MusicState(
     val audioCodec: String? = null,
     val audioOutput: String? = null,
     val updatedAt: Long = 0L,
+    val playbackInstanceId: Long = 0L,
 ) {
     val hasQueue: Boolean get() = order.isNotEmpty() && index in order.indices
     val currentTrack: TrackItem? get() = if (hasQueue) queue.getOrNull(order[index]) else null
@@ -348,6 +349,7 @@ object MusicQueue {
             audioCodec = null,
             audioOutput = null,
             updatedAt = nowMs,
+            playbackInstanceId = state.playbackInstanceId + 1L,
         )
         return QueueStep(state = nextState, openTrack = track)
     }
@@ -504,7 +506,15 @@ object MusicQueue {
         if (!state.hasQueue) return QueueStep(state)
         if (!userTriggered && state.repeat == RepeatMode.One) {
             return QueueStep(
-                state = state.copy(pausedForVideo = false, finished = false, positionMs = 0L, playing = true, error = null, updatedAt = nowMs),
+                state = state.copy(
+                    pausedForVideo = false,
+                    finished = false,
+                    positionMs = 0L,
+                    playing = true,
+                    error = null,
+                    updatedAt = nowMs,
+                    playbackInstanceId = state.playbackInstanceId + 1L,
+                ),
                 openTrack = state.currentTrack,
             )
         }
@@ -522,6 +532,7 @@ object MusicQueue {
                     buffering = true,
                     error = null,
                     updatedAt = nowMs,
+                    playbackInstanceId = state.playbackInstanceId + 1L,
                 ),
                 openTrack = track,
             )
@@ -539,6 +550,7 @@ object MusicQueue {
                     buffering = true,
                     error = null,
                     updatedAt = nowMs,
+                    playbackInstanceId = state.playbackInstanceId + 1L,
                 ),
                 openTrack = track,
             )
@@ -580,6 +592,7 @@ object MusicQueue {
                 buffering = true,
                 error = null,
                 updatedAt = nowMs,
+                playbackInstanceId = state.playbackInstanceId + 1L,
             ),
             openTrack = track,
         )
@@ -603,6 +616,7 @@ object MusicQueue {
                 buffering = true,
                 error = null,
                 updatedAt = nowMs,
+                playbackInstanceId = state.playbackInstanceId + 1L,
             ),
             openTrack = track,
         )
@@ -654,6 +668,7 @@ object MusicQueue {
                         buffering = state.playing,
                         error = null,
                         updatedAt = nowMs,
+                        playbackInstanceId = if (state.playing) state.playbackInstanceId + 1L else state.playbackInstanceId,
                     ),
                     openTrack = if (state.playing) nextTrack else null,
                 )
@@ -724,6 +739,7 @@ object MusicQueue {
             audioCodec = null,
             audioOutput = null,
             updatedAt = nowMs,
+            playbackInstanceId = state.playbackInstanceId + 1L,
         )
 
     fun applyRemoteState(

@@ -1,6 +1,11 @@
 // Ephemeral in-memory caches for external search candidates, active stream tokens, and prewarm results.
 import { randomBytes } from 'node:crypto'
-import { normalizeVideoCodec, normalizeAudioCodec } from '../source-resolver.js'
+import {
+  inferFromShorthandCodec,
+  normalizeAudioCodec,
+  normalizeVideoCodec,
+  parseMimeType
+} from '../source-resolver.js'
 import b4a from 'b4a'
 
 const CANDIDATE_TTL_MS = 30 * 60_000
@@ -87,6 +92,7 @@ export function createStreamSessions({ onRelease = null } = {}) {
     if (/\b(hevc|h\.?265|x265|hvc1|hev1)\b/.test(hint)) return 'hevc'
     if (/\b(av1|av01)\b/.test(hint)) return 'av1'
     if (/\b(vp9|vp09)\b/.test(hint)) return 'vp9'
+    if (/\b(vp8|vp08)\b/.test(hint)) return 'vp8'
     if (/\b(h\.?264|x264|avc1?)\b/.test(hint) || hls) return 'h264'
     return ''
   }
@@ -97,8 +103,13 @@ export function createStreamSessions({ onRelease = null } = {}) {
     if (/\b(ac3|ac-3|dd5\.1)\b/.test(hint)) return 'ac3'
     if (/\bopus\b/.test(hint)) return 'opus'
     if (/\bflac\b/.test(hint)) return 'flac'
+    const mp4aMatch = /\bmp4a(?:\.[0-9a-f]+)*/.exec(hint)
+    if (mp4aMatch) {
+      const norm = normalizeAudioCodec(mp4aMatch[0])
+      if (norm !== 'none' && norm !== 'unknown') return norm
+    }
     if (/\bmp3\b/.test(hint)) return 'mp3'
-    if (/\b(aac|mp4a)\b/.test(hint) || /\.(m4a|aac)$/.test(extSource) || hls) return 'aac'
+    if (/\baac\b/.test(hint) || /\.(m4a|aac)$/.test(extSource) || hls) return 'aac'
     return ''
   }
 
@@ -345,8 +356,37 @@ function enrichExternalCastEntry(entry, external) {
   }
   const nextUrl = desc.hls && desc.url ? desc.url : desc.streamUrl || raw
   const mergedContainer = desc.container || entry.container || undefined
-  const clientVideo = resolveAuthoritativeCodec(entry.vcodec, entry.video, 'video')
-  const clientAudio = resolveAuthoritativeCodec(entry.acodec, entry.audio, 'audio')
+  const clientMime = parseMimeType(entry.mimeType || entry.contentType)
+  const rawCodecStr = String(entry.codec || '').trim()
+  const lowerCodecStr = rawCodecStr.toLowerCase()
+  const isContainerOnlyShorthand = lowerCodecStr === 'mp4' || lowerCodecStr === 'webm'
+  const clientShorthand = isContainerOnlyShorthand
+    ? null
+    : inferFromShorthandCodec(rawCodecStr, raw)
+  let shorthandVideo =
+    clientShorthand?.video && clientShorthand.video !== 'none' ? clientShorthand.video : ''
+  let shorthandAudio =
+    clientShorthand?.audio && clientShorthand.audio !== 'none' ? clientShorthand.audio : ''
+  if (!clientShorthand && !isContainerOnlyShorthand && rawCodecStr) {
+    const vNorm = normalizeVideoCodec(rawCodecStr)
+    const aNorm = normalizeAudioCodec(rawCodecStr)
+    if (vNorm !== 'none' && vNorm !== 'unknown') shorthandVideo = vNorm
+    if (aNorm !== 'none' && aNorm !== 'unknown') shorthandAudio = aNorm
+  }
+  const clientVideo = resolveAuthoritativeCodec(
+    resolveAuthoritativeCodec(entry.vcodec, entry.video, 'video'),
+    resolveAuthoritativeCodec(clientMime.video, shorthandVideo, 'video'),
+    'video'
+  )
+  const clientAudio = resolveAuthoritativeCodec(
+    resolveAuthoritativeCodec(
+      resolveAuthoritativeCodec(entry.acodec, entry.audio, 'audio'),
+      entry.audioCodec,
+      'audio'
+    ),
+    resolveAuthoritativeCodec(clientMime.audio, shorthandAudio, 'audio'),
+    'audio'
+  )
   const mergedVideo = resolveAuthoritativeCodec(clientVideo, desc.video, 'video')
   const mergedAudio = resolveAuthoritativeCodec(clientAudio, desc.audio, 'audio')
   const mergedHls = Boolean(desc.hls)
@@ -365,7 +405,10 @@ function enrichExternalCastEntry(entry, external) {
     !mergedVideo &&
     !hasNestedVideo &&
     mergedHeight === 0 &&
-    (Boolean(entry.audioOnly) || Boolean(desc.isAudioOnly))
+    (Boolean(entry.audioOnly) ||
+      Boolean(desc.isAudioOnly) ||
+      clientMime.isAudioMime ||
+      clientShorthand?.video === 'none')
   let mergedContentType = desc.contentType || entry.contentType || undefined
   if (mergedHls) {
     mergedContentType = 'application/vnd.apple.mpegurl'

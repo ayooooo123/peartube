@@ -3809,7 +3809,7 @@ fun SearchScreen(
 
     // Live debounced pre-flight spellcheck + Music + Movies & TV + Creators + Videos (YouTube/Rumble/Odysee/PeerTube)
     LaunchedEffect(trimmed, isLink, skipSpellCheckQuery) {
-        if (isLink || trimmed.length < 2) {
+        if (isLink || trimmed.isEmpty()) {
             effectiveQuery = trimmed
             correctedFrom = null
             dispatchedQuery = ""
@@ -3833,18 +3833,25 @@ fun SearchScreen(
             correctedFrom = if (fixed != null) trimmed else null
 
             model.searchMusicCatalog(activeQ)
-            model.searchExternalCatalog(activeQ)
-            model.searchCreatorSuggestions(activeQ)
-            if (activeQ.startsWith("tt", ignoreCase = true) || activeQ.startsWith("imdb:", ignoreCase = true)) {
-                model.searchUnifiedExternal(activeQ)
-            } else if (activeQ.length >= 2) {
-                model.searchExternalVideoSources(activeQ)
+            if (activeQ.length >= 2) {
+                model.searchExternalCatalog(activeQ)
+                model.searchCreatorSuggestions(activeQ)
+                if (activeQ.startsWith("tt", ignoreCase = true) || activeQ.startsWith("imdb:", ignoreCase = true)) {
+                    model.searchUnifiedExternal(activeQ)
+                } else {
+                    model.searchExternalVideoSources(activeQ)
+                }
+            } else {
+                model.clearCreatorSuggestions()
+                model.searchExternalCatalog("")
+                model.searchUnifiedExternal("")
+                model.clearSearchExternalVideos()
             }
             dispatchedQuery = trimmed
         }
     }
 
-    val searchDispatchPending = !isLink && trimmed.length >= 2 && dispatchedQuery != trimmed
+    val searchDispatchPending = !isLink && trimmed.isNotEmpty() && dispatchedQuery != trimmed
 
     val activeQuery = if (effectiveQuery.isNotBlank() && (correctedFrom == null || correctedFrom.equals(trimmed, ignoreCase = true))) {
         effectiveQuery
@@ -3906,7 +3913,7 @@ fun SearchScreen(
         else com.peartube.app.YtmSearchResult(activeQuery)
     }
     val musicCount = musicResult.totalCount
-    val musicBusy = activeQuery.length >= 2 && !activeQuery.startsWith("@") && !isLink && ytmSearchBusy
+    val musicBusy = activeQuery.isNotEmpty() && !activeQuery.startsWith("@") && !isLink && ytmSearchBusy
 
     // Merge multi-platform creators (Rumble, Odysee, PeerTube, YouTube from /v1/discover/browse)
     // with YouTube typeahead & local swarm channels so official Rumble/Odysee/PeerTube creators rank natively.
@@ -4530,7 +4537,7 @@ fun SearchScreen(
                             }
                             val catalogItems = rankedCatalogItems
                             val showCatalogPreview = activeQuery.length >= 2 && !activeQuery.startsWith("@") && (catalogItems.isNotEmpty() || catalogBusy)
-                            val showMusicPreview = activeQuery.length >= 2 && !activeQuery.startsWith("@") && (musicCount > 0 || musicBusy)
+                            val showMusicPreview = activeQuery.isNotEmpty() && !activeQuery.startsWith("@") && (musicCount > 0 || musicBusy)
                             val showCreatorsPreview = activeQuery.length >= 2 && (
                                 activeQuery.startsWith("@") ||
                                     creatorSuggestions.isNotEmpty() ||
@@ -5209,8 +5216,8 @@ fun SearchScreen(
                             } else if (noTopResultsYet) {
                                 item(key = "top-empty-all") {
                                     Text(
-                                        text = if (activeQuery.length < 2) {
-                                            "Type at least two characters to search."
+                                        text = if (activeQuery.isEmpty()) {
+                                            "Type to search."
                                         } else {
                                             "No results found for \"$activeQuery\"."
                                         },

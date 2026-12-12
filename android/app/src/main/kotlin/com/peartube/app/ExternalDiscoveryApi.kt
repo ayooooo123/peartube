@@ -3359,7 +3359,7 @@ object ExternalDiscoveryApi {
         }
     }
 
-    private fun parseRadioRenderer(r: JSONObject): RadioTrackSuggestion? {
+    internal fun parseRadioRenderer(r: JSONObject): RadioTrackSuggestion? {
         val videoId = r.optString("videoId").trim()
         if (videoId.length != 11) return null
         val rawTitle = readYtText(r.optJSONObject("title")).trim()
@@ -3369,14 +3369,21 @@ object ExternalDiscoveryApi {
         // Skip very short bumpers or hour-long full-album compilations in radio autoplay.
         if (durationSecs < 45 || durationSecs > 1200) return null
 
-        val shortByline = readYtText(r.optJSONObject("shortBylineText")).trim()
+        val shortBylineObj = r.optJSONObject("shortBylineText")
+        val shortByline = readYtText(shortBylineObj).trim()
+        val shortSeg = shortBylineObj?.optJSONArray("runs")?.let { extractYtmArtistSegment(it) }
+        val shortArtist = shortSeg?.first?.ifBlank { shortByline } ?: shortByline
         val longRuns = r.optJSONObject("longBylineText")?.optJSONArray("runs")
-        var artist = shortByline
+        val longSeg = longRuns?.let { extractYtmArtistSegment(it) }
+        val artist = when {
+            longSeg != null && longSeg.first.isNotEmpty() && longSeg.second.isNotEmpty() -> longSeg.first
+            shortSeg != null && shortSeg.first.isNotEmpty() && shortSeg.second.isNotEmpty() -> shortSeg.first
+            longSeg != null && longSeg.first.isNotEmpty() &&
+                (shortArtist.isEmpty() || longSeg.first.length > shortArtist.length) -> longSeg.first
+            else -> shortArtist
+        }
         var album = ""
         if (longRuns != null) {
-            if (artist.isEmpty()) {
-                artist = extractYtmArtistSegment(longRuns).first
-            }
             for (i in 0 until longRuns.length()) {
                 val run = longRuns.optJSONObject(i) ?: continue
                 val text = run.optString("text").trim()
@@ -3975,7 +3982,7 @@ object ExternalDiscoveryApi {
         skipLocalMeta: Boolean = false,
     ): YtmSearchResult = withContext(Dispatchers.IO) {
         val clean = query.trim()
-        if (clean.length < 2) return@withContext YtmSearchResult(query = clean)
+        if (clean.isEmpty()) return@withContext YtmSearchResult(query = clean)
         val baseKey = clean.lowercase(Locale.ROOT)
         val cacheKey = if (skipLocalMeta) "ytm:$baseKey" else baseKey
         val now = System.currentTimeMillis()

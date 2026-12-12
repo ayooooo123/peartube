@@ -1220,6 +1220,44 @@ test('nested media probe on Movie.2160p.AAC.mp4 never classifies as audio-only o
     ).error,
     'not playable on this device'
   )
+  // Session codec inference must also normalize mp4a.6B to MP3 when the client omits acodec.
+  const mp3HintTok = sessions.registerToken(
+    {
+      kind: 'http',
+      url: 'https://debrid.example/Movie.1080p.H264.mp4a.6B.mp4',
+      filename: 'Movie.mkv'
+    },
+    { candidate: { title: 'Movie' } }
+  )
+  assert.equal(
+    resolveForDevice(
+      enrichExternalCastPayload({ url: `/v1/external/stream/${mp3HintTok}` }, sessions),
+      PROFILES.chromecast2ndGen
+    ).error,
+    'not playable on this device'
+  )
+  // Explicit client mimeType codecs must be reconciled before mimeType is stripped.
+  const plainMp4Tok = sessions.registerToken(
+    { kind: 'http', url: 'https://debrid.example/movie.mp4', filename: 'movie.mp4' },
+    { candidate: { title: 'Movie' } }
+  )
+  assert.equal(
+    resolveForDevice(
+      enrichExternalCastPayload(
+        {
+          formats: [
+            {
+              url: `/v1/external/stream/${plainMp4Tok}`,
+              mimeType: 'video/mp4; codecs="hev1, mp4a.40.2"'
+            }
+          ]
+        },
+        sessions
+      ),
+      PROFILES.chromecast2ndGen
+    ).error,
+    'not playable on this device'
+  )
 
   const m4aTok = sessions.registerToken(
     { kind: 'http', url: 'https://debrid.example/song.m4a', filename: 'song.m4a' },

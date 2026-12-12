@@ -733,6 +733,24 @@ class AudioStreamBalancerTest {
         assertFalse(TrackMatchVerifier.isStrongMatch("Years & Years", "King", "", "Years - King - Years", 215, 215))
         assertFalse(TrackMatchVerifier.isStrongMatch("Years & Years", "Years of Love", "", "Years of Love - Years & Love - Love & Years", 215, 215))
         assertFalse(TrackMatchVerifier.isStrongMatch("Billy Joel", "Piano Man", "Billy Joel", "Piano Man - Official Piano Version", 339, 339))
+        assertTrue(TrackMatchVerifier.isStrongMatch("Daft Punk", "Intro", "Daft Punk", "Intro", 10, 10))
+        assertFalse(TrackMatchVerifier.isStrongMatch("Daft Punk", "Intro", "Daft Punk", "Intro", 60, 10))
+        assertFalse(TrackMatchVerifier.isStrongMatch("Taylor Swift feat. Kendrick Lamar", "Bad Blood", "Taylor Swift", "Bad Blood", 200, 200))
+        assertTrue(TrackMatchVerifier.isStrongMatch("Taylor Swift feat. Kendrick Lamar", "Bad Blood", "Taylor Swift, Kendrick Lamar", "Bad Blood", 200, 200))
+        // TrackItem must preserve expectedDurationSec across JSON serialization for queue/prefetch/cast.
+        val shortEntry = Entry(key = "ext:song:short", id = "ext:song:short", title = "Intro", size = 0L, sha256 = "", local = false, streamUrl = "")
+        val shortTrack = TrackItem(
+            entry = shortEntry,
+            title = "Intro",
+            artist = "Daft Punk",
+            album = "Discovery",
+            albumKey = "",
+            hue = 0,
+            seed = 1L,
+            externalStreamSource = "Streaming",
+            expectedDurationSec = 10,
+        )
+        assertEquals(10, TrackItem.fromJson(shortTrack.toJson()).expectedDurationSec)
         assertTrue(TrackMatchVerifier.isStrongMatch("Years & Years", "King", "Years & Years - Topic", "King", 215, 215))
         // HLS master variant selection must skip low-bandwidth video-only variants and pick audio-bearing variants.
         val videoOnlyMaster = """

@@ -511,6 +511,17 @@ internal object TrackMatchVerifier {
         return count
     }
 
+    internal fun durationMatches(candDurationSec: Int, expectedDurationSec: Int): Boolean {
+        if (candDurationSec <= 0) return true
+        return if (expectedDurationSec > 0) {
+            val minDur = maxOf(Math.round(expectedDurationSec * 0.65).toInt(), 1)
+            val maxDur = maxOf(Math.round(expectedDurationSec * 1.45).toInt(), expectedDurationSec + 5)
+            candDurationSec in minDur..maxDur
+        } else {
+            candDurationSec in 45..900
+        }
+    }
+
     fun isStrongMatch(
         targetArtist: String,
         targetTitle: String,
@@ -525,30 +536,18 @@ internal object TrackMatchVerifier {
         val cArtist = candArtist.trim()
         if (cTitle.isEmpty()) return false
 
-        // Duration guard: bound relative to known target duration so short intros match exact
-        // length while rejecting 60s mismatches; when target duration is unknown, reject snippets
-        // and huge mixes.
-        if (candDurationSec > 0) {
-            if (expectedDurationSec > 0) {
-                val minDur = maxOf(Math.round(expectedDurationSec * 0.65).toInt(), 1)
-                val maxDur = maxOf(Math.round(expectedDurationSec * 1.45).toInt(), expectedDurationSec + 5)
-                if (candDurationSec < minDur || candDurationSec > maxDur) return false
-            } else if (candDurationSec < 45 || candDurationSec > 900) {
-                return false
-            }
-        }
+        if (!durationMatches(candDurationSec, expectedDurationSec)) return false
 
         val targetArtistLow = tArtist.lowercase(Locale.ROOT)
         val candArtistLow = cArtist.lowercase(Locale.ROOT)
 
         // 1. Artist check: when artist metadata is absent, require single-segment inference from
-        // the title so credits cannot pool across separators ("Years - King - Years"). When artist
-        // metadata is present, require exact full-artist identity or distinct-segment core credit
-        // matching.
+        // the title so credits cannot pool across separators ("Years - King - Years"). Require all
+        // explicitly requested artist credits (including featured guests such as
+        // "Taylor Swift feat. Kendrick Lamar") so solo recordings cannot replace duets.
         val primaryArtist = extractPrimaryArtistForMatch(tArtist).ifBlank { tArtist }
         val targetArtistId = normalizeArtistIdentity(tArtist)
-        val coreTarget = extractCoreArtist(tArtist)
-        val coreTargetSegs = splitArtistSegments(normalizeArtistIdentity(coreTarget), false, true)
+        val coreTargetSegs = splitArtistSegments(targetArtistId, false, true)
         val effectiveCandArtist = if (cArtist.isEmpty()) {
             val inferred = inferArtistFromTitle(cTitle, targetArtistId, coreTargetSegs)
             if ((targetArtistId.isNotEmpty() || coreTargetSegs.isNotEmpty()) && inferred.isEmpty()) {

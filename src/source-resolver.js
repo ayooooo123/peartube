@@ -241,7 +241,20 @@ function normalizeSingleFormat(f, preferRelayUrl = false) {
   const fps = Number(f.fps) || 0
   const bitrate = Number(f.bitrate || f.tbr || f.averageBitrate) || 0
   const itag = Number(f.itag ?? f.id) || 0
-  const audioOnly = video === 'none' && audio !== 'none'
+  const explicitNoVideo =
+    String(f.vcodec || '').toLowerCase() === 'none' ||
+    String(f.video || '').toLowerCase() === 'none' ||
+    shorthand?.video === 'none' ||
+    Boolean(f.audioOnly)
+  const urlPathOnly = url.split(/[?#]/)[0]
+  const positiveAudioOnly =
+    mimeInfo.isAudioMime || explicitNoVideo || /\.(m4a|mp3|aac|flac|ogg|opus)$/i.test(urlPathOnly)
+  // Distinguish an unknown video codec from an absent video track so a video file with
+  // an unspecified video codec (e.g. Movie.2160p.AAC.mp4) never bypasses video checks.
+  if (video === 'none' && !positiveAudioOnly) {
+    video = 'unknown'
+  }
+  const audioOnly = video === 'none' && audio !== 'none' && positiveAudioOnly
   const protocol = hls ? 'hls' : 'http'
   const contentType =
     String(f.contentType || '')

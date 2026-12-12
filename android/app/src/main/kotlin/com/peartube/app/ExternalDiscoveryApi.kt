@@ -3001,7 +3001,7 @@ object ExternalDiscoveryApi {
         val cacheKey = if (cleanVid.isNotEmpty()) {
             cleanVid
         } else {
-            "${cleanArtist.lowercase(Locale.ROOT)}|${cleanTitle.lowercase(Locale.ROOT)}"
+            "${cleanArtist.lowercase(Locale.ROOT)}|${cleanTitle.lowercase(Locale.ROOT)}|$expectedDurationSec"
         }
         val now = System.currentTimeMillis()
         resolvedAudioCache[cacheKey]?.let { (ts, cached) ->
@@ -3074,10 +3074,14 @@ object ExternalDiscoveryApi {
             }
         }
 
+        val metadataDerived = cleanVid.isEmpty()
         if (winner != null) {
-            AudioStreamSource.fromId(winner.source)?.let { AudioStreamBalancer.recordSuccess(it) }
-            resolvedAudioCache[cacheKey] = System.currentTimeMillis() to winner
-            return@withContext AudioStreamResolveOutcome(stream = winner)
+            val resolvedDurSec = if (winner.durationMs > 0L) ((winner.durationMs + 500L) / 1000L).toInt() else 0
+            if (!metadataDerived || TrackMatchVerifier.durationMatches(resolvedDurSec, expectedDurationSec)) {
+                AudioStreamSource.fromId(winner.source)?.let { AudioStreamBalancer.recordSuccess(it) }
+                resolvedAudioCache[cacheKey] = System.currentTimeMillis() to winner
+                return@withContext AudioStreamResolveOutcome(stream = winner)
+            }
         }
 
         val finalMessage = when {

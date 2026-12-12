@@ -4050,6 +4050,7 @@ class AppModel(private val app: Application) {
                     externalSaveUrl = song.videoId.takeIf { it.isNotBlank() }?.let { "https://www.youtube.com/watch?v=$it" },
                     externalSaveKind = if (song.videoId.isNotBlank()) "youtube" else null,
                     externalVideoId = song.videoId,
+                    expectedDurationSec = song.durationSecs.coerceAtLeast(0),
                 )
             }
         }
@@ -4283,6 +4284,7 @@ class AppModel(private val app: Application) {
         artUrl: String = "",
         videoId: String? = null,
         sourceLabel: String = "Streaming",
+        durationSecs: Int = 0,
     ) {
         val extKey = "ext:$id"
         if (music.state.value.currentTrack?.key == extKey) {
@@ -4324,6 +4326,7 @@ class AppModel(private val app: Application) {
             externalSaveUrl = videoId?.trim()?.takeIf { it.isNotEmpty() }?.let { "https://www.youtube.com/watch?v=$it" },
             externalSaveKind = "youtube",
             externalVideoId = videoId?.trim().orEmpty(),
+            expectedDurationSec = durationSecs.coerceAtLeast(0),
         )
         music.playTrackList(listOf(track), 0, cleanSource, shuffleOn = false)
         if (cleanAlbum.isBlank()) {
@@ -5391,6 +5394,7 @@ class AppModel(private val app: Application) {
                                 videoId = mTrack.externalVideoId,
                                 artist = mTrack.artist,
                                 title = mTrack.title,
+                                expectedDurationSec = mTrack.expectedDurationSec,
                             ).stream
                         } else {
                             null
@@ -5416,6 +5420,7 @@ class AppModel(private val app: Application) {
                                     videoId = ytVid.orEmpty(),
                                     artist = mTrack.artist,
                                     title = mTrack.title,
+                                    expectedDurationSec = mTrack.expectedDurationSec,
                                 ).stream
                             upstream
                                 ?.takeIf { !it.isHls && it.streamUrl.isNotBlank() && !ExternalImageCache.isLoopbackUrl(it.streamUrl) }

@@ -70,6 +70,7 @@ data class TrackItem(
     val streamContentType: String = "",
     val streamContentLength: Long = -1L,
     val externalVideoId: String = "",
+    val expectedDurationSec: Int = 0,
 ) {
     val key: String get() = entry.key
     val monogramText: String get() = monogram(album.ifBlank { title })
@@ -117,6 +118,7 @@ data class TrackItem(
             externalSaveKind?.takeIf { it.isNotBlank() }?.let { put("externalSaveKind", it) }
             if (streamUserAgent.isNotBlank()) put("streamUserAgent", streamUserAgent)
             if (externalVideoId.isNotBlank()) put("externalVideoId", externalVideoId)
+            if (expectedDurationSec > 0) put("expectedDurationSec", expectedDurationSec)
         }
 
     companion object {
@@ -187,6 +189,7 @@ data class TrackItem(
                 externalSaveKind = externalSaveKind,
                 streamUserAgent = streamUserAgent,
                 externalVideoId = externalVideoId,
+                expectedDurationSec = json.optInt("expectedDurationSec", 0).coerceAtLeast(0),
             )
         }
 
@@ -1338,6 +1341,7 @@ class MusicPlayerController(
                         videoId = track.externalVideoId,
                         artist = track.artist,
                         title = track.title,
+                        expectedDurationSec = track.expectedDurationSec,
                     ).stream
                 }.getOrNull()
             }
@@ -1631,6 +1635,7 @@ class MusicPlayerController(
                             videoId = nextTrack.externalVideoId,
                             artist = nextTrack.artist,
                             title = nextTrack.title,
+                            expectedDurationSec = nextTrack.expectedDurationSec,
                         ).stream
                     }.getOrNull() ?: continue
                     resolvedUrl = fresh.streamUrl
@@ -1872,6 +1877,7 @@ class MusicPlayerController(
                             videoId = activeTrack.externalVideoId,
                             artist = activeTrack.artist,
                             title = activeTrack.title,
+                            expectedDurationSec = activeTrack.expectedDurationSec,
                             excludeSources = failedSources,
                         )
                         resolveElapsedMs = (System.currentTimeMillis() - resolveStartMs).coerceAtLeast(0L)

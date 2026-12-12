@@ -867,6 +867,28 @@ test('external stream sessions describe /v1/external/stream/ tokens for Chromeca
     assert.equal(movieAacDesc.container, 'mp4')
     assert.equal(movieAacDesc.contentType, 'video/mp4')
 
+    // 2160p video with unspecified video codec must NOT be misclassified as audioOnly and bypass 1080p limit.
+    const movie4kAacTok = sessions.registerToken(
+      {
+        kind: 'http',
+        url: 'https://cdn.example/Movie.2160p.AAC.mp4',
+        filename: 'Movie.2160p.AAC.mp4'
+      },
+      { candidate: { title: 'Movie 2160p AAC' } }
+    )
+    receivedPayload = null
+    const movie4kRes = await fetch(`http://127.0.0.1:${port}/v1/chromecast/play`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        host: '192.168.1.50',
+        url: `/v1/external/stream/${movie4kAacTok}`
+      })
+    })
+    assert.equal(movie4kRes.status, 200)
+    const picked4kOn2ndGen = resolveForDevice(receivedPayload, PROFILES.chromecast2ndGen)
+    assert.equal(picked4kOn2ndGen.error, 'not playable on this device')
+
     // Extensionless URL (/stream) with resolved filename song.m4a must preserve audio/mp4 + aac.
     const extlessM4aTok = sessions.registerToken(
       { kind: 'http', url: 'https://cdn.example/stream', filename: 'song.m4a' },

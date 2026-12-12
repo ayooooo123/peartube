@@ -124,7 +124,8 @@ jobs:
             liked_songs:: picker_save_rejects_remote_repeat_and_same_candidate_after_reopen \
             decode_chunked_rejects_oversize parse_http_response_content_length_and_chunked
           cargo test --manifest-path desktop/Cargo.toml --bin PearTube -- \
-            external_settings:: external_ui:: pip:: account_shelves_merge watch_progress
+            external_settings:: external_ui:: pip:: account_shelves_merge watch_progress \
+            watch::tests::build_title_source_target app::tests::normalize_loaded_watch_history
           cargo test --manifest-path desktop/Cargo.toml --bin PearTubeReceiver -- \
             receiver_session:: receiver_state::
       - name: Check G2 desktop clippy baseline (let_underscore_must_use, let_underscore_future)

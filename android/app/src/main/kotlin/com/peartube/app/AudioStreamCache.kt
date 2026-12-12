@@ -688,8 +688,8 @@ class AudioStreamCache(
         internal fun resolveHlsMasterAudioPlaylistUrl(playlistText: String, baseUrl: String): String? {
             val lines = playlistText.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toList()
             val isMaster = lines.any {
-                it.startsWith("#EXT-X-STREAM-INF", ignoreCase = true) ||
-                    it.startsWith("#EXT-X-MEDIA", ignoreCase = true)
+                it.startsWith("#EXT-X-STREAM-INF:", ignoreCase = true) ||
+                    it.startsWith("#EXT-X-MEDIA:", ignoreCase = true)
             }
             if (!isMaster) return null
             val base = runCatching { URL(baseUrl) }.getOrNull() ?: return null
@@ -698,7 +698,7 @@ class AudioStreamCache(
             var autoselectAudioUrl: String? = null
             var firstAudioUrl: String? = null
             for (line in lines) {
-                if (!line.startsWith("#EXT-X-MEDIA", ignoreCase = true)) continue
+                if (!line.startsWith("#EXT-X-MEDIA:", ignoreCase = true)) continue
                 if (!line.contains("TYPE=AUDIO", ignoreCase = true)) continue
                 val uri = HLS_MAP_URI_RE.find(line)?.groupValues?.getOrNull(1)?.trim().orEmpty()
                 if (uri.isEmpty()) continue
@@ -718,7 +718,7 @@ class AudioStreamCache(
             var i = 0
             while (i < lines.size) {
                 val line = lines[i]
-                if (line.startsWith("#EXT-X-STREAM-INF", ignoreCase = true)) {
+                if (line.startsWith("#EXT-X-STREAM-INF:", ignoreCase = true)) {
                     val bw = HLS_BANDWIDTH_RE.find(line)?.groupValues?.getOrNull(1)?.toLongOrNull()
                         ?: Long.MAX_VALUE
                     var j = i + 1
@@ -738,14 +738,64 @@ class AudioStreamCache(
             return bestVariantUrl
         }
 
+        internal fun sniffAssembledMediaContentType(file: File, fallback: String = "audio/mp4"): String {
+            val head = ByteArray(256)
+            val n = runCatching {
+                file.inputStream().use { it.read(head) }
+            }.getOrDefault(0)
+            if (n >= 8) {
+                val box = String(head, 4, 4, Charsets.US_ASCII)
+                if (box == "ftyp" || box == "styp" || box == "moov" || box == "moof") {
+                    return "audio/mp4"
+                }
+            }
+            if (n >= 4 &&
+                head[0] == 0x1A.toByte() &&
+                head[1] == 0x45.toByte() &&
+                head[2] == 0xDF.toByte() &&
+                head[3] == 0xA3.toByte()
+            ) {
+                return "audio/webm"
+            }
+            if (n >= 4 &&
+                head[0] == 'O'.code.toByte() &&
+                head[1] == 'g'.code.toByte() &&
+                head[2] == 'g'.code.toByte() &&
+                head[3] == 'S'.code.toByte()
+            ) {
+                return "audio/ogg"
+            }
+            if (n >= 189 && head[0] == 0x47.toByte() && head[188] == 0x47.toByte()) {
+                return "video/mp2t"
+            }
+            if (n >= 3 &&
+                head[0] == 'I'.code.toByte() &&
+                head[1] == 'D'.code.toByte() &&
+                head[2] == '3'.code.toByte()
+            ) {
+                return "audio/mpeg"
+            }
+            if (n >= 2 && (head[0].toInt() and 0xFF) == 0xFF) {
+                val b1 = head[1].toInt() and 0xFF
+                if ((b1 and 0xF6) == 0xF0) return "audio/aac"
+                if ((b1 and 0xE0) == 0xE0) return "audio/mpeg"
+            }
+            val cleanFallback = fallback.trim().lowercase(Locale.ROOT)
+            return if (cleanFallback.isBlank() || cleanFallback.contains("mpegurl")) {
+                "audio/mp4"
+            } else {
+                fallback
+            }
+        }
+
         internal fun parseHlsVodAudioPlaylist(playlistText: String, baseUrl: String): List<String> {
             val base = runCatching { URL(baseUrl) }.getOrNull() ?: return emptyList()
             val out = ArrayList<String>(32)
             for (rawLine in playlistText.lineSequence()) {
                 val line = rawLine.trim()
                 if (line.isEmpty()) continue
-                if (line.startsWith("#EXT-X-STREAM-INF", ignoreCase = true) ||
-                    line.startsWith("#EXT-X-MEDIA", ignoreCase = true)
+                if (line.startsWith("#EXT-X-STREAM-INF:", ignoreCase = true) ||
+                    line.startsWith("#EXT-X-MEDIA:", ignoreCase = true)
                 ) {
                     // Master manifests list child playlists, not audio segments.
                     return emptyList()

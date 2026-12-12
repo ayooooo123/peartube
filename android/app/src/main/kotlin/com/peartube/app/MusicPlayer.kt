@@ -1342,8 +1342,11 @@ class MusicPlayerController(
                         audioCache.prefetchHlsAudio(AudioStreamCache.cacheKeyFor(track), fresh.streamUrl, fresh.userAgent)
                     }
                     if (hlsFile != null) {
+                        val assembledType = withContext(Dispatchers.IO) {
+                            AudioStreamCache.sniffAssembledMediaContentType(hlsFile, fresh.contentType)
+                        }
                         return withContext(Dispatchers.IO) {
-                            LocalStreamProxy.registerFile(hlsFile, fresh.contentType)
+                            LocalStreamProxy.registerFile(hlsFile, assembledType)
                         }
                     }
                     return ""
@@ -1886,7 +1889,11 @@ class MusicPlayerController(
                                 continue
                             }
                             playerUrl = withContext(Dispatchers.IO) {
-                                LocalStreamProxy.registerFile(hlsFile, fresh.contentType)
+                                val assembledType = AudioStreamCache.sniffAssembledMediaContentType(
+                                    hlsFile,
+                                    fresh.contentType,
+                                )
+                                LocalStreamProxy.registerFile(hlsFile, assembledType)
                             }
                         } else if (fresh.contentType.equals("audio/mpeg", ignoreCase = true)) {
                             // `oxideav-mp3` walks every frame header to EOF during open().

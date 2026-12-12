@@ -5177,7 +5177,7 @@ object ExternalDiscoveryApi {
                             userAgent = userAgent,
                             watchUrl = "https://www.youtube.com/watch?v=$videoId",
                             isHls = true,
-                            contentType = "application/vnd.apple.mpegurl",
+                            contentType = "audio/mp4",
                             contentLength = -1L,
                         ),
                     )

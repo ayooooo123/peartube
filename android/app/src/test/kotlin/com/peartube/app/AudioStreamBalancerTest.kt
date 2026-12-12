@@ -308,7 +308,10 @@ class AudioStreamBalancerTest {
 
     @Test
     fun prefetchHlsAudioResolvesMasterManifestAudioRenditionBeforeFetchingSegments() = runBlocking {
-        val seg0 = ByteArray(1024) { (it % 251).toByte() }
+        val seg0 = ByteArray(1024) { (it % 251).toByte() }.apply {
+            this[0] = 0xFF.toByte()
+            this[1] = 0xF1.toByte()
+        }
         val seg1 = ByteArray(768) { ((it * 5) % 251).toByte() }
         val expected = seg0 + seg1
         val masterM3u8 = """
@@ -321,6 +324,7 @@ class AudioStreamBalancerTest {
             #EXTM3U
             #EXT-X-VERSION:3
             #EXT-X-TARGETDURATION:10
+            #EXT-X-MEDIA-SEQUENCE:0
             #EXTINF:10.0,
             seg0.aac
             #EXTINF:8.0,
@@ -366,11 +370,16 @@ class AudioStreamBalancerTest {
         val tempDir: File = Files.createTempDirectory("hls-master-cache-test").toFile()
         try {
             val masterUrl = "http://127.0.0.1:${server.localPort}/yt/master.m3u8"
+            val audioUrl = "http://127.0.0.1:${server.localPort}/yt/audio/index.m3u8"
             val masterText = masterM3u8.toString(Charsets.UTF_8)
+            val audioText = audioM3u8.toString(Charsets.UTF_8)
             assertEquals(
-                "http://127.0.0.1:${server.localPort}/yt/audio/index.m3u8",
+                audioUrl,
                 AudioStreamCache.resolveHlsMasterAudioPlaylistUrl(masterText, masterUrl),
             )
+            // Media playlists with #EXT-X-MEDIA-SEQUENCE must NOT be mistaken for master manifests.
+            assertEquals(null, AudioStreamCache.resolveHlsMasterAudioPlaylistUrl(audioText, audioUrl))
+            assertEquals(2, AudioStreamCache.parseHlsVodAudioPlaylist(audioText, audioUrl).size)
             // Master manifests must never be parsed as raw media segments.
             assertTrue(AudioStreamCache.parseHlsVodAudioPlaylist(masterText, masterUrl).isEmpty())
 
@@ -378,6 +387,16 @@ class AudioStreamBalancerTest {
             val file = cache.prefetchHlsAudio("yt_hls_master_test", masterUrl)
             assertNotNull(file)
             assertArrayEquals(expected, file!!.readBytes())
+            // Assembled segments must be served with their sniffed media type, never a playlist MIME.
+            assertEquals(
+                "audio/aac",
+                AudioStreamCache.sniffAssembledMediaContentType(file, "application/vnd.apple.mpegurl"),
+            )
+            val unknownFile = File(tempDir, "unknown.audio").apply { writeBytes(ByteArray(16) { 1 }) }
+            assertEquals(
+                "audio/mp4",
+                AudioStreamCache.sniffAssembledMediaContentType(unknownFile, "application/vnd.apple.mpegurl"),
+            )
         } finally {
             runCatching { server.close() }
             tempDir.deleteRecursively()

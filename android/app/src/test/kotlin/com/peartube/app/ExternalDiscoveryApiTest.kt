@@ -479,7 +479,7 @@ class ExternalDiscoveryApiTest {
         val hlsResolved = ExternalDiscoveryApi.parseYouTubeAudioStream(hlsPayload, "VQH8ZTgna3Q")
         assertNotNull(hlsResolved)
         assertEquals(true, hlsResolved?.isHls)
-        assertEquals("application/vnd.apple.mpegurl", hlsResolved?.contentType)
+        assertEquals("audio/mp4", hlsResolved?.contentType)
         assertEquals(201_000L, hlsResolved?.durationMs)
         assertEquals(-1L, hlsResolved?.contentLength)
 

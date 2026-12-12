@@ -7632,29 +7632,48 @@ impl PearTube {
     }
 
     fn apply_account_shelves_plan(&mut self, plan: AccountVisitedShelvesPlan) {
-        if !plan.changed {
+        let Some((merged, persist_plaintext)) =
+            Self::merge_visited_shelves_plan(&self.visited_shelves, plan, self.vault.configured)
+        else {
             return;
+        };
+        self.visited_shelves = merged;
+        if persist_plaintext {
+            save_visited_shelves(&self.visited_shelves);
         }
-        let existing: HashMap<String, (usize, u64)> = self
-            .visited_shelves
-            .iter()
-            .map(|s| (s.peer.to_ascii_lowercase(), (s.tracks, s.size)))
-            .collect();
-        self.visited_shelves = plan
-            .list
-            .into_iter()
-            .map(|s| {
-                let prev = existing.get(&s.peer.to_ascii_lowercase()).copied().unwrap_or((0, 0));
-                VisitedShelf {
-                    peer: s.peer,
-                    tracks: s.track_count.unwrap_or(prev.0),
-                    size: s.folder_count.unwrap_or(prev.1),
-                    visited_at: normalize_ts_ms(s.visited_at),
-                }
-            })
-            .collect();
-        save_visited_shelves(&self.visited_shelves);
     }
+
+/// Merges a remote visited-shelves plan into the local list. Returns `None` when the plan is
+/// unchanged. When changed, returns the merged list plus whether it may be persisted as plaintext:
+/// never while the vault is configured, so a post-purge account merge cannot resurrect
+/// visited-shelves.json.
+fn merge_visited_shelves_plan(
+    existing: &[VisitedShelf],
+    plan: AccountVisitedShelvesPlan,
+    vault_configured: bool,
+) -> Option<(Vec<VisitedShelf>, bool)> {
+    if !plan.changed {
+        return None;
+    }
+    let existing_map: HashMap<String, (usize, u64)> = existing
+        .iter()
+        .map(|s| (s.peer.to_ascii_lowercase(), (s.tracks, s.size)))
+        .collect();
+    let merged: Vec<VisitedShelf> = plan
+        .list
+        .into_iter()
+        .map(|s| {
+            let prev = existing_map.get(&s.peer.to_ascii_lowercase()).copied().unwrap_or((0, 0));
+            VisitedShelf {
+                peer: s.peer,
+                tracks: s.track_count.unwrap_or(prev.0),
+                size: s.folder_count.unwrap_or(prev.1),
+                visited_at: normalize_ts_ms(s.visited_at),
+            }
+        })
+        .collect();
+    Some((merged, !vault_configured))
+}
 
     fn apply_account_network_plan(&mut self, plan: AccountNetworkPrefsPlan) -> (bool, bool) {
         let Some(prefs) = plan.apply else {
@@ -10625,10 +10644,11 @@ mod tests {
     use std::collections::HashMap;
 
     use super::{
-        Entry, PearTube, WatchProgress, normalize_loaded_watch_history, normalize_ts_ms,
-        watch_progress_for,
+        AccountVisitedShelvesPlan, Entry, PearTube, VisitedShelf, WatchProgress,
+        normalize_loaded_watch_history, normalize_ts_ms, watch_progress_for,
     };
     use crate::external_api::ExternalCandidate;
+    use peartube::worker::AccountVisitedShelf;
 
     #[test]
     fn build_unified_candidate_meta_normalizes_imdb_ids() {
@@ -10667,6 +10687,57 @@ mod tests {
         assert_eq!(normalize_ts_ms(1001), 1001);
         assert_eq!(normalize_ts_ms(1_700_000_000), 1_700_000_000_000);
         assert_eq!(normalize_ts_ms(1_764_000_000_000), 1_764_000_000_000);
+    }
+
+    #[test]
+    fn account_shelves_merge_preserves_local_counts_and_skips_plaintext_when_vault_configured() {
+        let existing = vec![VisitedShelf {
+            peer: "Shelf A".into(),
+            tracks: 12,
+            size: 3400,
+            visited_at: 1_700_000_000,
+        }];
+        let plan = AccountVisitedShelvesPlan {
+            changed: true,
+            list: vec![
+                AccountVisitedShelf {
+                    peer: "Shelf A".into(),
+                    label: "Shelf A".into(),
+                    visited_at: 100,
+                    track_count: None,
+                    folder_count: None,
+                },
+                AccountVisitedShelf {
+                    peer: "Shelf B".into(),
+                    label: "Shelf B".into(),
+                    visited_at: 200,
+                    track_count: Some(3),
+                    folder_count: Some(9),
+                },
+            ],
+        };
+
+        // Vault not configured: merge applies and plaintext persistence is allowed.
+        let (merged, persist) =
+            PearTube::merge_visited_shelves_plan(&existing, plan.clone(), false).unwrap();
+        assert!(persist);
+        assert_eq!(merged.len(), 2);
+        // Local counts are preserved when the remote omits them.
+        assert_eq!(merged[0].tracks, 12);
+        assert_eq!(merged[0].size, 3400);
+        assert_eq!(merged[0].visited_at, 100);
+        assert_eq!(merged[1].tracks, 3);
+        assert_eq!(merged[1].size, 9);
+
+        // Vault configured: the merge still applies in memory, but the plaintext file must not be
+        // re-written after a lock purge.
+        let (merged2, persist2) = PearTube::merge_visited_shelves_plan(&existing, plan, true).unwrap();
+        assert!(!persist2);
+        assert_eq!(merged2.len(), 2);
+
+        // An unchanged plan is a no-op and never persists.
+        let unchanged = AccountVisitedShelvesPlan { changed: false, list: vec![] };
+        assert!(PearTube::merge_visited_shelves_plan(&existing, unchanged, false).is_none());
     }
 
     #[test]

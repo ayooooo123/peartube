@@ -482,51 +482,50 @@ class AudioStreamCache(
         val segmentUrls = parseHlsVodAudioPlaylist(mediaPlaylistText, mediaBaseUrl)
         if (segmentUrls.isEmpty() || segmentUrls.size > MAX_HLS_SEGMENTS) return null
 
-        val sem = Semaphore(HLS_CONCURRENCY)
-        val parts = coroutineScope {
-            segmentUrls.map { segUrl ->
-                async(Dispatchers.IO) {
-                    sem.withPermit {
-                        fetchSmallBytes(segUrl, ua, maxBytes = MAX_HLS_SEGMENT_BYTES)
-                    }
-                }
-            }.awaitAll()
-        }
-        if (parts.any { it == null || it.isEmpty() }) return null
-
         cacheDir.mkdirs()
         val tmp = tempFileFor(cacheKey)
         val target = fileFor(cacheKey)
         var written = 0L
+        var committed = false
         try {
+            // Stream segments in bounded sliding batches so peak RAM stays <= HLS_CONCURRENCY * MAX_HLS_SEGMENT_BYTES
+            // and abort immediately once written bytes exceed maxTrackBytes.
             FileOutputStream(tmp).use { out ->
-                for (seg in parts) {
-                    val bytes = seg ?: return null
-                    written += bytes.size.toLong()
-                    if (written > maxTrackBytes) {
-                        return null
+                for (batchStart in segmentUrls.indices step HLS_CONCURRENCY) {
+                    val batchEnd = minOf(batchStart + HLS_CONCURRENCY, segmentUrls.size)
+                    val batchBytes = coroutineScope {
+                        (batchStart until batchEnd).map { idx ->
+                            async(Dispatchers.IO) {
+                                fetchSmallBytes(segmentUrls[idx], ua, maxBytes = MAX_HLS_SEGMENT_BYTES)
+                            }
+                        }.awaitAll()
                     }
-                    out.write(bytes)
+                    for (seg in batchBytes) {
+                        val bytes = seg ?: return null
+                        if (bytes.isEmpty()) return null
+                        written += bytes.size.toLong()
+                        if (written > maxTrackBytes) {
+                            return null
+                        }
+                        out.write(bytes)
+                    }
                 }
                 out.flush()
             }
-            if (written <= 0L) {
-                runCatching { tmp.delete() }
-                return null
-            }
+            if (written <= 0L) return null
             if (target.exists()) target.delete()
-            if (!tmp.renameTo(target)) {
-                runCatching { tmp.delete() }
-                return null
-            }
+            if (!tmp.renameTo(target)) return null
+            committed = true
             pruneIfNeeded(keepKey = cacheKey)
             return target
         } catch (ce: CancellationException) {
-            runCatching { tmp.delete() }
             throw ce
         } catch (_: Exception) {
-            runCatching { tmp.delete() }
             return null
+        } finally {
+            if (!committed) {
+                runCatching { tmp.delete() }
+            }
         }
     }
 

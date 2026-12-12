@@ -99,6 +99,16 @@ data class LibraryCatalog(
     val artists: List<ArtistGroup>,
     val allTracks: List<TrackRow>,
 ) {
+    private val tracksByEntryKey: Map<String, TrackRow> by lazy {
+        val map = HashMap<String, TrackRow>(allTracks.size)
+        for (row in allTracks) {
+            if (row.entry.key.isNotEmpty() && !map.containsKey(row.entry.key)) {
+                map[row.entry.key] = row
+            }
+        }
+        map
+    }
+
     private val tracksByBucket: Map<String, List<TrackRow>> by lazy {
         val map = HashMap<String, MutableList<TrackRow>>(allTracks.size)
         for (row in allTracks) {
@@ -108,6 +118,9 @@ data class LibraryCatalog(
         }
         map
     }
+
+    fun trackByEntryKey(entryKey: String): TrackRow? =
+        entryKey.takeIf { it.isNotBlank() }?.let { tracksByEntryKey[it] }
 
     fun candidateTracksForTitle(title: String): List<TrackRow> {
         val keys = canonicalLibraryTitleKeys(title)
@@ -812,12 +825,13 @@ internal fun canonicalLibraryTitleKeys(rawTitle: String): List<String> {
             .trim()
         return fold(stripped.ifEmpty { s })
     }
-    val keys = LinkedHashSet<String>(3)
+    val keys = LinkedHashSet<String>(2)
     baseKey(rawTitle).takeIf { it.isNotEmpty() }?.let { keys.add(it) }
     for (sep in LIB_BUCKET_SEPS) {
         val idx = rawTitle.indexOf(sep)
         if (idx > 0) {
-            baseKey(rawTitle.substring(0, idx)).takeIf { it.isNotEmpty() }?.let { keys.add(it) }
+            // Only index the title side after an artist-title separator so tracks sharing an
+            // artist prefix ("Artist - Song 1", "Artist - Song 2") do not collapse into one bucket.
             baseKey(rawTitle.substring(idx + sep.length)).takeIf { it.isNotEmpty() }?.let { keys.add(it) }
         }
     }

@@ -1113,6 +1113,55 @@ test('nested media probe on Movie.2160p.AAC.mp4 never classifies as audio-only o
     'not playable on this device'
   )
 
+  // Frame-rate suffix resolution labels (2160p60) and conflicting video codecs (client h264 vs resolved HEVC)
+  // must fail closed on 1080p 2nd-gen Chromecast.
+  const fpsTok = sessions.registerToken(
+    {
+      kind: 'http',
+      url: 'https://debrid.example/Movie.2160p60.H264.AAC.mp4',
+      filename: 'Movie.mkv'
+    },
+    { candidate: { title: 'Movie', height: 1080 } }
+  )
+  assert.equal(
+    resolveForDevice(
+      enrichExternalCastPayload({ url: `/v1/external/stream/${fpsTok}`, height: 1080 }, sessions),
+      PROFILES.chromecast2ndGen
+    ).error,
+    'not playable on this device'
+  )
+  const hevcTok = sessions.registerToken(
+    {
+      kind: 'http',
+      url: 'https://debrid.example/Movie.1080p.HEVC.AAC.mp4',
+      filename: 'Movie.mkv'
+    },
+    { candidate: { title: 'Movie' } }
+  )
+  assert.equal(
+    resolveForDevice(
+      enrichExternalCastPayload(
+        { url: `/v1/external/stream/${hevcTok}`, video: 'h264', audio: 'aac', height: 1080 },
+        sessions
+      ),
+      PROFILES.chromecast2ndGen
+    ).error,
+    'not playable on this device'
+  )
+  assert.equal(
+    resolveForDevice(
+      enrichExternalCastPayload(
+        {
+          url: `/v1/external/stream/${hevcTok}`,
+          media: { video: [{ codec: 'h264', height: 1080 }], audio: [{ codec: 'aac' }] }
+        },
+        sessions
+      ),
+      PROFILES.chromecast2ndGen
+    ).error,
+    'not playable on this device'
+  )
+
   const m4aTok = sessions.registerToken(
     { kind: 'http', url: 'https://debrid.example/song.m4a', filename: 'song.m4a' },
     { candidate: { title: 'Song', badges: ['AAC'] } }

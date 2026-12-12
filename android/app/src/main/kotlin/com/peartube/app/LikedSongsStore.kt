@@ -14,13 +14,13 @@ private fun normalizeCanonicalTitle(title: String): String {
         .replace(SONG_FEAT_PAREN_RE, "")
         .replace(SONG_FEAT_TAIL_RE, "")
         .trim()
-    return fold(stripped.ifEmpty { title })
+    return TrackMatchVerifier.normalizePunctTitle(stripped.ifEmpty { title })
 }
 
 /**
  * Canonical cross-source song identity so starring a streamed song stays starred once a local or
- * swarm copy is added to the library, and vice versa. Strips featuring credits so YouTube Music
- * and album/library metadata unify cleanly.
+ * swarm copy is added to the library, and vice versa. Preserves recording-distinguishing
+ * punctuation (e.g. "In the Flesh?" vs "In the Flesh") while unifying whitespace and casing.
  */
 fun canonicalSongId(
     title: String,
@@ -28,7 +28,7 @@ fun canonicalSongId(
     entryKey: String = "",
     externalVideoId: String = "",
 ): String {
-    val normArtist = fold(artist)
+    val normArtist = TrackMatchVerifier.normalizePunctTitle(artist)
     val normTitle = normalizeCanonicalTitle(title)
     if (normArtist.isNotEmpty() && normTitle.isNotEmpty()) {
         return "sig:$normArtist|$normTitle"
@@ -83,19 +83,16 @@ data class SavedSongRecord(
      * streamable [TrackItem] that [MusicPlayerController] resolves on demand.
      */
     fun toPlayableTrackItem(catalog: LibraryCatalog): TrackItem {
-        val byKey = entryKey.takeIf { it.isNotBlank() }?.let { key ->
-            catalog.allTracks.firstOrNull { row ->
-                row.entry.key == key && (
-                    (artist.isBlank() && title.isBlank()) ||
-                        TrackMatchVerifier.evaluateMatch(
-                            targetArtist = artist,
-                            targetTitle = title,
-                            candArtist = row.artist,
-                            candTitle = row.name,
-                        ) == true
-                    )
-            }
-        }
+        val rawKeyMatch = entryKey.takeIf { it.isNotBlank() }?.let { catalog.trackByEntryKey(it) }
+        val rejectedKeyMatch = rawKeyMatch != null &&
+            (artist.isNotBlank() || title.isNotBlank()) &&
+            TrackMatchVerifier.evaluateMatch(
+                targetArtist = artist,
+                targetTitle = title,
+                candArtist = rawKeyMatch.artist,
+                candTitle = rawKeyMatch.name,
+            ) != true
+        val byKey = if (rejectedKeyMatch) null else rawKeyMatch
         val bySig = if (byKey == null && artist.isNotBlank() && title.isNotBlank()) {
             catalog.candidateTracksForTitle(title)
                 .filter {
@@ -120,18 +117,19 @@ data class SavedSongRecord(
                 if (item.artUrl.isBlank() && artUrl.isNotBlank()) item.copy(artUrl = artUrl) else item
             }
         }
+        val safeEntryKey = if (rejectedKeyMatch) "" else entryKey
         val resolvedKey = when {
             externalVideoId.isNotBlank() -> "ext:ytm:$externalVideoId"
-            entryKey.isNotBlank() -> entryKey
+            safeEntryKey.isNotBlank() -> safeEntryKey
             else -> "ext:saved:${id.hashCode().toUInt()}"
         }
         val resolvedSeed = if (seed != 0L) seed else sleeveHash("$artist|$album|$title|$id")
         val resolvedHue = if (seed != 0L) hue else (((resolvedSeed % 360L).toInt()) + 360) % 360
         // Preserve library-backed tracks when catalog hasn't hydrated yet instead of misrouting them
-        // to an external YouTube search.
-        val isLibraryRecord = entryKey.isNotBlank() &&
-            !entryKey.startsWith("ext:", ignoreCase = true) &&
-            !entryKey.startsWith("discover:", ignoreCase = true) &&
+        // to an external YouTube search, but never reuse a library key that failed identity checks.
+        val isLibraryRecord = safeEntryKey.isNotBlank() &&
+            !safeEntryKey.startsWith("ext:", ignoreCase = true) &&
+            !safeEntryKey.startsWith("discover:", ignoreCase = true) &&
             externalVideoId.isBlank() &&
             externalStreamSource.isNullOrBlank()
         val entry = Entry(
@@ -339,7 +337,14 @@ object SongCollectionReducer {
                 ) == true
             )
         val inheritPrev = if (sameRecording) prev else null
+        val resolvedId = if (prev != null && !sameRecording) {
+            val disambig = sleeveHash("${record.artist}|${record.title}|${record.externalVideoId}").toUInt()
+            "${record.id}#$disambig"
+        } else {
+            record.id
+        }
         val merged = record.copy(
+            id = resolvedId,
             artUrl = record.artUrl.ifBlank { inheritPrev?.artUrl.orEmpty() },
             album = record.album.ifBlank { inheritPrev?.album.orEmpty() },
             albumKey = record.albumKey.ifBlank { inheritPrev?.albumKey.orEmpty() },
@@ -350,11 +355,7 @@ object SongCollectionReducer {
             playCount = (inheritPrev?.playCount ?: 0) + 1,
             durationSecs = if (record.durationSecs > 0) record.durationSecs else (inheritPrev?.durationSecs ?: 0),
         )
-        val remaining = if (sameRecording) {
-            current.filterNot { it.id == record.id }
-        } else {
-            current
-        }
+        val remaining = current.filterNot { it.id == resolvedId }
         return (listOf(merged) + remaining).take(maxItems)
     }
 

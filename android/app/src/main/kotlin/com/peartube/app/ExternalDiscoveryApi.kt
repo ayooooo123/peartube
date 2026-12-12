@@ -4462,7 +4462,11 @@ object ExternalDiscoveryApi {
                     val parts = subtitle.split("•").map { it.trim() }
                     val durText = parts.firstOrNull { DURATION_MMSS_RE.matches(it) }.orEmpty()
                     val artistPart = parts.firstOrNull {
-                        it.isNotEmpty() && !it.equals("Song", true) && !it.equals("Video", true) && !DURATION_MMSS_RE.matches(it) && !it.contains("plays", true) && !it.contains("views", true)
+                        it.isNotEmpty() &&
+                            !it.equals("Song", true) &&
+                            !it.equals("Video", true) &&
+                            !DURATION_MMSS_RE.matches(it) &&
+                            !PLAYS_OR_VIEWS_COUNT_RE.matches(it)
                     }.orEmpty()
                     val menuAlbumBrowseId = extractMenuAlbumBrowseId(card.optJSONObject("menu"))
                     songs.add(

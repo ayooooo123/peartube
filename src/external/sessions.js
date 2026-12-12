@@ -102,11 +102,12 @@ export function createStreamSessions({ onRelease = null } = {}) {
   }
 
   function inferHeight(hint, candHeight) {
-    if (/\b(2160p|4k|uhd)\b/.test(hint)) return 2160
-    if (/\b1080p\b/.test(hint)) return 1080
-    if (/\b720p\b/.test(hint)) return 720
-    if (/\b480p\b/.test(hint)) return 480
-    return Number(candHeight) || 0
+    let inferred = 0
+    if (/(?:^|[^a-z0-9])(2160p\d*|4k|uhd)(?:[^a-z0-9]|$)/i.test(hint)) inferred = 2160
+    else if (/(?:^|[^a-z0-9])1080p\d*(?:[^a-z0-9]|$)/i.test(hint)) inferred = 1080
+    else if (/(?:^|[^a-z0-9])720p\d*(?:[^a-z0-9]|$)/i.test(hint)) inferred = 720
+    else if (/(?:^|[^a-z0-9])480p\d*(?:[^a-z0-9]|$)/i.test(hint)) inferred = 480
+    return Math.max(inferred, Number(candHeight) || 0)
   }
 
   function inferContentType(container, hls, isAudioOnly) {
@@ -273,13 +274,37 @@ export function createStreamSessions({ onRelease = null } = {}) {
 
 const CAST_URL_KEYS = ['url', 'mediaUrl', 'source', 'streamUrl', 'directUrl']
 
+function normalizeCastCodecHint(raw) {
+  const s = String(raw || '')
+    .trim()
+    .toLowerCase()
+  if (!s) return ''
+  if (/^(h\.?264|x264|avc1?)$/.test(s) || s.startsWith('avc1.')) return 'h264'
+  if (/^(hevc|h\.?265|x265|hvc1|hev1)$/.test(s) || s.startsWith('hvc1.') || s.startsWith('hev1.'))
+    return 'hevc'
+  if (/^(av1|av01)$/.test(s) || s.startsWith('av01.')) return 'av1'
+  if (/^(vp9|vp09)$/.test(s) || s.startsWith('vp09.')) return 'vp9'
+  if (/^(aac|mp4a)$/.test(s) || s.startsWith('mp4a.')) return 'aac'
+  if (/^(eac3|e-ac-3|ddp|ec-3)$/.test(s)) return 'eac3'
+  if (/^(ac3|ac-3)$/.test(s)) return 'ac3'
+  return s
+}
+
+function resolveAuthoritativeCodec(clientCodec, descCodec) {
+  const c = normalizeCastCodecHint(clientCodec)
+  const d = normalizeCastCodecHint(descCodec)
+  if (c && d && c !== d) return 'unknown'
+  return d || c || undefined
+}
+
 function mergeExternalTrackList(tracks, fallbackTrack) {
   if (!fallbackTrack) return tracks
   if (!Array.isArray(tracks) || tracks.length === 0) return [fallbackTrack]
   return tracks.map((t, i) => {
     if (i !== 0 || !t || typeof t !== 'object') return t
     const merged = { ...t }
-    if (!merged.codec && fallbackTrack.codec) merged.codec = fallbackTrack.codec
+    const nextCodec = resolveAuthoritativeCodec(merged.codec, fallbackTrack.codec)
+    if (nextCodec) merged.codec = nextCodec
     const nextHeight = Math.max(Number(merged.height) || 0, Number(fallbackTrack.height) || 0)
     if (nextHeight > 0) merged.height = nextHeight
     return merged
@@ -323,8 +348,8 @@ function enrichExternalCastEntry(entry, external) {
   }
   const nextUrl = desc.hls && desc.url ? desc.url : desc.streamUrl || raw
   const mergedContainer = desc.container || entry.container || undefined
-  const mergedVideo = entry.video || desc.video || undefined
-  const mergedAudio = entry.audio || desc.audio || undefined
+  const mergedVideo = resolveAuthoritativeCodec(entry.video, desc.video)
+  const mergedAudio = resolveAuthoritativeCodec(entry.audio, desc.audio)
   const mergedHls = Boolean(desc.hls)
   const nestedVideoHeight =
     Array.isArray(mergedMedia?.video) && mergedMedia.video[0]?.height

@@ -969,12 +969,21 @@ class AudioStreamBalancerTest {
         assertEquals(null, ExternalDiscoveryApi.pickBestMatchingCandidate(listOf(coldplayCand), "Coldplay", "My Universe", 228))
         assertEquals("univ1234567" to true, ExternalDiscoveryApi.pickBestMatchingCandidate(listOf(coldplayCand), "Coldplay & BTS", "My Universe", 228))
 
-        // Channel-suffixed artist + artist-prefixed title, featured-only title requests, and Mono/Stereo.
+        // Channel-suffixed artist + artist-prefixed title, featured-only title requests, reversed roles,
+        // artist names ending in X, and Mono/Stereo/Single/Album qualifiers.
         assertTrue(TrackMatchVerifier.isStrongMatch("Linkin Park", "Faint", "Linkin Park Official", "Linkin Park - Faint", 162, 162))
+        assertTrue(TrackMatchVerifier.isStrongMatch("Linkin Park", "Faint", "Linkin Park Official", "Linkin Park VEVO - Faint", 162, 162))
+        assertTrue(TrackMatchVerifier.isStrongMatch("Lil Nas X", "Old Town Road", "Lil Nas X Official", "Lil Nas X - Old Town Road", 157, 157))
         assertTrue(TrackMatchVerifier.isStrongMatch("", "Bad Blood (feat. Kendrick Lamar)", "Taylor Swift, Kendrick Lamar", "Bad Blood", 200, 200))
+        assertTrue(TrackMatchVerifier.isStrongMatch("", "Bad Blood (feat. Kendrick Lamar)", "Taylor Swift", "Bad Blood (feat. Kendrick Lamar)", 200, 200))
         assertFalse(TrackMatchVerifier.isStrongMatch("", "Bad Blood (feat. Kendrick Lamar)", "Kendrick Lamar", "Bad Blood", 200, 200))
+        assertFalse(TrackMatchVerifier.isStrongMatch("", "Bad Blood (feat. Kendrick Lamar)", "Kendrick Lamar", "Bad Blood (feat. Taylor Swift)", 200, 200))
+        assertFalse(TrackMatchVerifier.isStrongMatch("", "Bad Blood (feat. Kendrick Lamar)", "Kendrick Lamar", "Bad Blood (feat. Kendrick Lamar)", 200, 200))
+        assertFalse(TrackMatchVerifier.isStrongMatch("Taylor Swift", "Bad Blood (feat. Kendrick Lamar)", "Kendrick Lamar", "Bad Blood (feat. Taylor Swift)", 200, 200))
         assertFalse(TrackMatchVerifier.isStrongMatch("Artist", "Song (Mono)", "Artist", "Song (Stereo)", 200, 200))
         assertTrue(TrackMatchVerifier.isStrongMatch("Artist", "Song (Mono)", "Artist", "Song (Mono)", 200, 200))
+        assertFalse(TrackMatchVerifier.isStrongMatch("Artist", "Song (Single Version)", "Artist", "Song (Album Version)", 200, 200))
+        assertTrue(TrackMatchVerifier.isStrongMatch("Artist", "Song (Single Version)", "Artist", "Song (Single Version)", 200, 200))
         assertTrue(TrackMatchVerifier.isStrongMatch("Years & Years", "King", "Years & Years - Topic", "King", 215, 215))
         // HLS master variant selection must skip low-bandwidth video-only variants and pick audio-bearing variants.
         val videoOnlyMaster = """

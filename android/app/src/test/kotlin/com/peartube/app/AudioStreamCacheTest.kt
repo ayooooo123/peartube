@@ -193,11 +193,23 @@ class AudioStreamCacheTest {
         assertEquals("", recordedQ.entryKey)
         assertTrue(recordedQ.toPlayableTrackItem(wallCatalog).isExternalStream)
 
-        val staleKeyQuestion = streamedQuestionRecent.copy(entryKey = "lib-flesh-plain")
-        assertTrue(
-            "Stale entryKey pointing to a different recording must not bypass identity check",
-            staleKeyQuestion.toPlayableTrackItem(wallCatalog).isExternalStream,
+        val staleKeyQuestion = streamedQuestionRecent.copy(
+            entryKey = "lib-flesh-plain",
+            externalStreamSource = null,
+            externalVideoId = "",
         )
+        val staleResolved = staleKeyQuestion.toPlayableTrackItem(wallCatalog)
+        assertTrue(
+            "Stale entryKey pointing to a different recording must not bypass identity check even when external fields are blank",
+            staleResolved.isExternalStream,
+        )
+        assertTrue("Rejected library key must never be reused", staleResolved.key != "lib-flesh-plain")
+        assertTrue(
+            "Distinct punctuation variants must produce distinct canonicalSongIds for Compose keys and persistence",
+            localPlainRecent.id != streamedQuestionRecent.id,
+        )
+        assertEquals(2, afterRecents.map { it.id }.toSet().size)
+        assertEquals(2, SongCollectionReducer.decode(SongCollectionReducer.encode(afterRecents)).size)
     }
 
     @Test

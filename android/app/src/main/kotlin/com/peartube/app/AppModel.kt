@@ -1566,8 +1566,9 @@ class AppModel(private val app: Application) {
             recordGlobalRadioPlayed(track)
         }
         val record = SavedSongRecord.fromTrackItem(track) ?: return
-        if (record.id == lastRecordedRecentTrackId) return
-        lastRecordedRecentTrackId = record.id
+        val recentIdentity = "${record.id}|${record.artist}|${record.title}|${record.externalVideoId}"
+        if (recentIdentity == lastRecordedRecentTrackId) return
+        lastRecordedRecentTrackId = recentIdentity
         val updated = SongCollectionReducer.recordRecent(recentSongs.value, record)
         recentSongs.value = updated
         refreshGlobalRadioSubtitle()
@@ -4003,13 +4004,17 @@ class AppModel(private val app: Application) {
         if (songs.isEmpty()) return
         val currentCatalog = catalog.value
         val items = songs.mapIndexed { idx, song ->
-            val localMatch = currentCatalog.candidateTracksForTitle(song.title).firstOrNull { row ->
-                TrackMatchVerifier.evaluateMatch(
-                    targetArtist = song.artist,
-                    targetTitle = song.title,
-                    candArtist = row.artist,
-                    candTitle = row.name,
-                ) == true
+            val localMatch = if (song.artist.isNotBlank() && song.title.isNotBlank()) {
+                currentCatalog.candidateTracksForTitle(song.title).firstOrNull { row ->
+                    TrackMatchVerifier.evaluateMatch(
+                        targetArtist = song.artist,
+                        targetTitle = song.title,
+                        candArtist = row.artist,
+                        candTitle = row.name,
+                    ) == true
+                }
+            } else {
+                null
             }
             if (localMatch != null) {
                 trackItemFromRow(localMatch, expectedDurationSec = song.durationSecs.coerceAtLeast(0))

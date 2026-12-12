@@ -60,7 +60,14 @@ export function createLocalDb(ctx, { walPinIntervalMs = DEFAULT_WAL_PIN_INTERVAL
   function startWalTimer() {
     if (walTimer || closing || closed || suspended || walPinIntervalMs <= 0) return
     walTimer = setInterval(() => {
-      if (walChecking || closing || closed || suspended || ctx.life?.closing || ctx.life?.suspended) {
+      if (
+        walChecking ||
+        closing ||
+        closed ||
+        suspended ||
+        ctx.life?.closing ||
+        ctx.life?.suspended
+      ) {
         return
       }
       walChecking = true

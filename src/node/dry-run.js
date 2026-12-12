@@ -2,6 +2,7 @@
 // Mirrors src/apply.js and src/account-apply.js against a read-only view snapshot
 // so invalid, unauthorized, stale, or noop writes never grow local writer logs.
 import b4a from 'b4a'
+import { logger } from '#logger'
 import { decodeAccountOp } from '../account-apply.js'
 import { verifyClaim } from '../mnemonic.js'
 import { cleanText, decodeOp } from '../protocol.js'
@@ -47,7 +48,9 @@ function isEmptyViewHead(bee) {
 }
 
 async function resolveChannelRole(snap, { bee, decoded, chHex, writer, opts }) {
-  const revoked = Boolean(await snap.get(b4a.from(`revoked/${writer}`), { timeout: SNAP_TIMEOUT_MS }))
+  const revoked = Boolean(
+    await snap.get(b4a.from(`revoked/${writer}`), { timeout: SNAP_TIMEOUT_MS })
+  )
   if (revoked) return { role: '', claimedHere: false, revoked: true }
   if (writer === chHex) return { role: 'owner', claimedHere: false, revoked: false }
 
@@ -75,7 +78,12 @@ async function resolveChannelRole(snap, { bee, decoded, chHex, writer, opts }) {
       return { role: 'writer', claimedHere: false, revoked: false, unverified: true }
     }
   }
-  if (opts?.writable && bee?.writable && bee?.local?.key && b4a.toString(bee.local.key, 'hex') === writer) {
+  if (
+    opts?.writable &&
+    bee?.writable &&
+    bee?.local?.key &&
+    b4a.toString(bee.local.key, 'hex') === writer
+  ) {
     return { role: 'writer', claimedHere: false, revoked: false }
   }
   return { role: '', claimedHere: false, revoked: false }
@@ -210,12 +218,16 @@ export async function dryRunChannelOp(channelBee, op, writerKeyHex, opts = null)
     if (isViewUnavailable(err)) return { ok: true, changed: true }
     throw err
   } finally {
-    await snap.close().catch(() => {})
+    await snap.close().catch((err) => {
+      logger.debug('dry-run snapshot close failed:', err?.message || err)
+    })
   }
 }
 
 async function resolveAccountOwner(snap, bee, decoded, accHex, writer) {
-  const revoked = Boolean(await snap.get(b4a.from(`revoked/${writer}`), { timeout: SNAP_TIMEOUT_MS }))
+  const revoked = Boolean(
+    await snap.get(b4a.from(`revoked/${writer}`), { timeout: SNAP_TIMEOUT_MS })
+  )
   if (revoked) return { isOwner: false, claimedHere: false, revoked: true }
   if (writer === accHex) return { isOwner: true, claimedHere: false, revoked: false }
 
@@ -306,6 +318,8 @@ export async function dryRunAccountOp(accountBee, op, writerKeyHex) {
     if (isViewUnavailable(err)) return { ok: true, changed: true }
     throw err
   } finally {
-    await snap.close().catch(() => {})
+    await snap.close().catch((err) => {
+      logger.debug('dry-run snapshot close failed:', err?.message || err)
+    })
   }
 }

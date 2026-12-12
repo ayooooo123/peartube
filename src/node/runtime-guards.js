@@ -4,12 +4,15 @@ import TaskBackoff from 'task-backoff'
 import ScopeLock from 'scope-lock'
 import Promaphore from 'promaphore'
 import ReadyGuard from 'ready-guard'
+import { logger } from '#logger'
 
 export function createReadyGate() {
   const gate = new ReadyGuard()
   // Observe internal promise rejection so tearing down an unopened gate never triggers
   // unhandledRejection while explicit awaiters of gate.ready() still receive the error.
-  gate.promise.catch(() => {})
+  gate.promise.catch((err) => {
+    logger.debug('ready-gate closed before ready:', err?.message || err)
+  })
   return gate
 }
 

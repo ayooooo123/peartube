@@ -123,7 +123,10 @@ test('vault-configured client keeps followed downloaded album visible and playab
   try {
     const cf = inspectCs.rocks.columnFamily(LOCAL_DB_CF)
     const buf = await cf.get(b4a.from(`catalog/ch/${relayChannel}`))
-    assert.ok(buf, 'encrypted catalog/ch/<key> must be persisted in local-db when vault is configured')
+    assert.ok(
+      buf,
+      'encrypted catalog/ch/<key> must be persisted in local-db when vault is configured'
+    )
     cfRaw = b4a.toString(buf)
     const env = JSON.parse(cfRaw)
     assert.equal(env.version, 1)

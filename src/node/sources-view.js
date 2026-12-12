@@ -1,20 +1,24 @@
 import b4a from 'b4a'
+import { logger } from '#logger'
 import { cleanText, decodeOp, isSystemViewKey } from '../protocol.js'
 import { withPermits, yieldIfBusy } from './runtime-guards.js'
 
 const BACKOFF_STRIDE = 64
 
-export function indexChannelRecords (target, entriesList, discoveredList, { merge = false } = {}) {
+export function indexChannelRecords(target, entriesList, discoveredList, { merge = false } = {}) {
   // A view can be read while it is still catching up, and a follower's scan then holds fewer
   // announces than the library already knows. Replacing wholesale let one partial read wipe the
   // catalog down to a single title; merging keeps what was already proven and adds what is new.
   const byId = merge ? new Map(target.byId) : new Map()
   const bySub = merge ? new Map(target.bySub) : new Map()
-  const entries = merge ? new Map(target.entries.map(it => [it.sub, it])) : new Map()
+  const entries = merge ? new Map(target.entries.map((it) => [it.sub, it])) : new Map()
   for (const item of entriesList) {
     if (!bySub.has(item.sub)) {
       let bucket = byId.get(item.entry.id)
-      if (!bucket) { bucket = []; byId.set(item.entry.id, bucket) }
+      if (!bucket) {
+        bucket = []
+        byId.set(item.entry.id, bucket)
+      }
       bucket.push(item)
     }
     bySub.set(item.sub, item.entry)
@@ -26,13 +30,17 @@ export function indexChannelRecords (target, entriesList, discoveredList, { merg
   target.discovered = discoveredList
 }
 
-export function viewHeadInfo (view) {
+export function viewHeadInfo(view) {
   const head = view.head()
   if (!head) return null
-  return { key: head.key ? b4a.toString(head.key, 'hex') : '', length: head.length, fork: view.core?.fork || 0 }
+  return {
+    key: head.key ? b4a.toString(head.key, 'hex') : '',
+    length: head.length,
+    fork: view.core?.fork || 0
+  }
 }
 
-export async function scanChannelView (view, viaKey, registerKey, backoff = null) {
+export async function scanChannelView(view, viaKey, registerKey, backoff = null) {
   const entriesList = []
   const discoveredList = []
   const discoveredBySub = new Map()
@@ -43,7 +51,12 @@ export async function scanChannelView (view, viaKey, registerKey, backoff = null
     if (sub.startsWith('source/')) {
       const op = decodeOp(node.value)
       if (op?.type === 'source') {
-        const item = { key: op.sourceKey, kind: 'channel', title: cleanText(op.title, op.sourceKey.slice(0, 12)), via: viaKey }
+        const item = {
+          key: op.sourceKey,
+          kind: 'channel',
+          title: cleanText(op.title, op.sourceKey.slice(0, 12)),
+          via: viaKey
+        }
         discoveredList.push(item)
         discoveredBySub.set(sub, item)
       }
@@ -58,15 +71,15 @@ export async function scanChannelView (view, viaKey, registerKey, backoff = null
   return { entriesList, discoveredList, discoveredBySub }
 }
 
-function removeIdEntry (byId, id, sub) {
+function removeIdEntry(byId, id, sub) {
   const bucket = byId.get(id)
   if (!bucket) return
-  const next = bucket.filter(it => it.sub !== sub)
+  const next = bucket.filter((it) => it.sub !== sub)
   if (next.length > 0) byId.set(id, next)
   else byId.delete(id)
 }
 
-export function applyDiffChanges (src, diffOps, registerKey) {
+export function applyDiffChanges(src, diffOps, registerKey) {
   const scopeId = `channel:${src.key}`
   const deletedSubs = new Set()
   const updatedItems = new Map()
@@ -82,11 +95,20 @@ export function applyDiffChanges (src, diffOps, registerKey) {
       const nextOp = left ? decodeOp(left.value) : null
       if (prevOp?.type === 'source') {
         if (src.discoveredBySub.size === 0 && src.discovered.length > 0) return null
-        src.discoveredBySub.delete(sub); removedDiscKeys.add(prevOp.sourceKey); changed = true
+        src.discoveredBySub.delete(sub)
+        removedDiscKeys.add(prevOp.sourceKey)
+        changed = true
       }
       if (nextOp?.type === 'source') {
-        const item = { key: nextOp.sourceKey, kind: 'channel', title: cleanText(nextOp.title, nextOp.sourceKey.slice(0, 12)), via: src.key }
-        src.discoveredBySub.set(sub, item); addedDisc.push(item); changed = true
+        const item = {
+          key: nextOp.sourceKey,
+          kind: 'channel',
+          title: cleanText(nextOp.title, nextOp.sourceKey.slice(0, 12)),
+          via: src.key
+        }
+        src.discoveredBySub.set(sub, item)
+        addedDisc.push(item)
+        changed = true
       }
       continue
     }
@@ -99,24 +121,32 @@ export function applyDiffChanges (src, diffOps, registerKey) {
       const item = { sub, entry: nextOp }
       src.bySub.set(sub, nextOp)
       let bucket = src.byId.get(nextOp.id)
-      if (!bucket) { bucket = []; src.byId.set(nextOp.id, bucket) }
+      if (!bucket) {
+        bucket = []
+        src.byId.set(nextOp.id, bucket)
+      }
       bucket.push(item)
       if (prevEntry) updatedItems.set(sub, item)
       else addedItems.push(item)
       changed = true
     } else if (prevEntry) {
-      src.bySub.delete(sub); deletedSubs.add(sub); changed = true
+      src.bySub.delete(sub)
+      deletedSubs.add(sub)
+      changed = true
     }
   }
 
   if (deletedSubs.size > 0 || updatedItems.size > 0) {
-    src.entries = src.entries.filter(it => !deletedSubs.has(it.sub)).map(it => updatedItems.get(it.sub) || it).concat(addedItems)
+    src.entries = src.entries
+      .filter((it) => !deletedSubs.has(it.sub))
+      .map((it) => updatedItems.get(it.sub) || it)
+      .concat(addedItems)
   } else if (addedItems.length > 0) {
     src.entries.push(...addedItems)
   }
 
   if (removedDiscKeys.size > 0 || addedDisc.length > 0) {
-    const byKey = new Map(src.discovered.map(d => [d.key, d]))
+    const byKey = new Map(src.discovered.map((d) => [d.key, d]))
     for (const dk of removedDiscKeys) byKey.delete(dk)
     for (const item of src.discoveredBySub.values()) byKey.set(item.key, item)
     for (const item of addedDisc) byKey.set(item.key, item)
@@ -125,7 +155,7 @@ export function applyDiffChanges (src, diffOps, registerKey) {
   return changed
 }
 
-export async function diffChannelView (snap, prevVersion, currentViewKey, backoff = null) {
+export async function diffChannelView(snap, prevVersion, currentViewKey, backoff = null) {
   const prevView = snap.checkout({ length: prevVersion, key: b4a.from(currentViewKey, 'hex') })
   const diffOps = []
   let seen = 0
@@ -135,12 +165,14 @@ export async function diffChannelView (snap, prevVersion, currentViewKey, backof
       diffOps.push(change)
     }
   } finally {
-    await prevView.close().catch(() => {})
+    await prevView.close().catch((err) => {
+      logger.debug('sources-view prevView close failed:', err?.message || err)
+    })
   }
   return diffOps
 }
 
-export async function runSourceRotationPass ({
+export async function runSourceRotationPass({
   ctx,
   extraSources,
   activeSourceCap,
@@ -156,7 +188,9 @@ export async function runSourceRotationPass ({
         if (ctx.life.closing || !s.bee || s.closing) return
         await yieldIfBusy(ctx.backoff)
         if (ctx.life.closing || !s.bee || s.closing) return
-        await refreshSourceCache(s, { force: true }).catch(() => {})
+        await refreshSourceCache(s, { force: true }).catch((err) => {
+          logger.debug('sources-view forced refresh failed:', err?.message || err)
+        })
       })
     )
   )
@@ -176,7 +210,11 @@ export async function runSourceRotationPass ({
         await yieldIfBusy(ctx.backoff)
         if (ctx.life.closing) return
         const bee = await wakeSource(s.key, { touch: false })
-        if (bee) await refreshSourceCache(s).catch(() => {})
+        if (bee) {
+          await refreshSourceCache(s).catch((err) => {
+            logger.debug('sources-view wake refresh failed:', err?.message || err)
+          })
+        }
       })
     )
   )

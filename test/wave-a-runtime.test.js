@@ -109,7 +109,11 @@ test('local-db: CF CRUD, atomic batch, scanPrefix, WAL-pin flush, and zero distu
   await cs.db.flush()
   const minBefore = Number(await cs.rocks.getProperty('rocksdb.min-log-number-to-keep'))
   const walBefore = (await cs.rocks.currentWalFile()).number
-  assert.notEqual(minBefore, walBefore, 'local-db memtable pins an older WAL file before checkWalPin')
+  assert.notEqual(
+    minBefore,
+    walBefore,
+    'local-db memtable pins an older WAL file before checkWalPin'
+  )
   const flushed = await localDb.checkWalPin()
   assert.equal(flushed, true, 'checkWalPin flushes local-db CF when min-log != current WAL')
   const minAfter = Number(await cs.rocks.getProperty('rocksdb.min-log-number-to-keep'))
@@ -212,10 +216,11 @@ test('catalog-cache: incremental per-channel CF writes only dirty keys and migra
   cache.scheduleSave(HEX_3)
   await cache.flush()
   assert.equal(batchLog.length, 1)
-  assert.deepEqual(
-    batchLog[0].map((o) => o.key).sort(),
-    [`catalog/ch/${HEX_1}`, `catalog/ch/${HEX_2}`, `catalog/ch/${HEX_3}`]
-  )
+  assert.deepEqual(batchLog[0].map((o) => o.key).sort(), [
+    `catalog/ch/${HEX_1}`,
+    `catalog/ch/${HEX_2}`,
+    `catalog/ch/${HEX_3}`
+  ])
 
   // Clean flush does zero CF writes.
   await cache.flush()
@@ -264,7 +269,10 @@ test('catalog-cache: incremental per-channel CF writes only dirty keys and migra
   const migStore = new Corestore(migCs, { suspend: true })
   await migStore.ready()
   const migLocalDb = createLocalDb(
-    { storage: { coreStorage: migCs, store: migStore }, life: { closing: false, suspended: false } },
+    {
+      storage: { coreStorage: migCs, store: migStore },
+      life: { closing: false, suspended: false }
+    },
     { walPinIntervalMs: 0 }
   )
   await migLocalDb.ready()
@@ -287,7 +295,11 @@ test('catalog-cache: incremental per-channel CF writes only dirty keys and migra
     discovered: [],
     hydrated: false
   }
-  assert.equal(migCache.hydrateSource(migSrc), true, 'legacy catalog-cache.json hydrated on first boot')
+  assert.equal(
+    migCache.hydrateSource(migSrc),
+    true,
+    'legacy catalog-cache.json hydrated on first boot'
+  )
   assert.equal(migSrc.entries[0].entry.id, 'imdb:tt0000099')
   await migCache.close()
   assert.ok(
@@ -325,10 +337,10 @@ test('dryRunChannelOp: rejects invalid, unauthorized, stale, and noop ops withou
     await dryRunChannelOp(node.channel, { type: 'remove', key: 'meta/owner' }, selfWriter),
     { ok: false, reason: 'protected_key' }
   )
-  assert.deepEqual(
-    await dryRunChannelOp(node.channel, { type: 'epoch', epoch: 1 }, selfWriter),
-    { ok: false, reason: 'stale_epoch' }
-  )
+  assert.deepEqual(await dryRunChannelOp(node.channel, { type: 'epoch', epoch: 1 }, selfWriter), {
+    ok: false,
+    reason: 'stale_epoch'
+  })
   assert.deepEqual(
     await dryRunChannelOp(
       node.channel,
@@ -346,7 +358,11 @@ test('dryRunChannelOp: rejects invalid, unauthorized, stale, and noop ops withou
   assert.equal(node.channel.local.length, lenBeforeInvalid, 'stale epoch did not grow writer log')
 
   await node.remove(`imdb:tt9999999/${selfWriter}/${HEX_B}:0`)
-  assert.equal(node.channel.local.length, lenBeforeInvalid, 'removing nonexistent key did not grow writer log')
+  assert.equal(
+    node.channel.local.length,
+    lenBeforeInvalid,
+    'removing nonexistent key did not grow writer log'
+  )
 
   // 3. Valid announce succeeds and grows writer core length, while identical duplicate announce is skipped as noop.
   const validOp = makeAnnounce('imdb:tt1000010', 'Valid Film')
@@ -364,7 +380,11 @@ test('dryRunChannelOp: rejects invalid, unauthorized, stale, and noop ops withou
   })
   const dupRes = await node.append(validOp)
   assert.equal(dupRes.skipped, true)
-  assert.equal(node.channel.local.length, lenAfterValid, 'duplicate identical announce did not grow writer log')
+  assert.equal(
+    node.channel.local.length,
+    lenAfterValid,
+    'duplicate identical announce did not grow writer log'
+  )
 
   // 4. Granting a regular writer and verifying writer cannot remove owner's entry or grant others.
   await node.grantWriter(HEX_2, { role: 'writer', alias: 'Guest' })
@@ -510,7 +530,11 @@ test('runtime-guards: TaskBackoff, ReadyGuard, debounced ScopeLock, Promaphore, 
   await new Promise((r) => setTimeout(r, 15))
   releaseFirst()
   await Promise.all(burst)
-  assert.equal(runs, 2, 'debounced ScopeLock coalesces 8 concurrent triggers into active + 1 trailing run')
+  assert.equal(
+    runs,
+    2,
+    'debounced ScopeLock coalesces 8 concurrent triggers into active + 1 trailing run'
+  )
   lock.destroy()
 
   // 2. Promaphore bounds concurrent work strictly to the configured limit.

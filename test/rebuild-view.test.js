@@ -79,9 +79,7 @@ async function blockHashes(core) {
 }
 
 function openStore(dir) {
-  return new Corestore(
-    new CoreStorage(join(dir, 'corestore'), { columnFamilies: [LOCAL_DB_CF] })
-  )
+  return new Corestore(new CoreStorage(join(dir, 'corestore'), { columnFamilies: [LOCAL_DB_CF] }))
 }
 
 test("rebuild-view replays the owner's oplog with the current apply, keeps the oplog, and restamps the rebuilt view", async (t) => {

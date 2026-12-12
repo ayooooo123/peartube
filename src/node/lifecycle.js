@@ -19,7 +19,9 @@ export function createLifecycle(ctx) {
   let turn = Promise.resolve()
   const inOrder = (work) => {
     const done = turn.then(work)
-    turn = done.catch(() => {})
+    turn = done.catch((err) => {
+      logger.debug('lifecycle step rejected:', err?.message || err)
+    })
     return done
   }
 

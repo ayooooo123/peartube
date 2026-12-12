@@ -18,10 +18,10 @@ const PRIMARY_KEY = 'catalog/primary'
 function isEncryptedEnvelope(obj) {
   return Boolean(
     obj &&
-      typeof obj === 'object' &&
-      typeof obj.nonce === 'string' &&
-      typeof obj.ct === 'string' &&
-      !Array.isArray(obj.entries)
+    typeof obj === 'object' &&
+    typeof obj.nonce === 'string' &&
+    typeof obj.ct === 'string' &&
+    !Array.isArray(obj.entries)
   )
 }
 

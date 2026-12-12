@@ -5,9 +5,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::io::{BufWriter, Read, Write};
-use std::net::TcpStream;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -22,6 +20,7 @@ use gpui_kit::component::slider::{SliderEvent, SliderState};
 use gpui_kit::component::{Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use peartube::download_state::{ActiveDownload, stream_entry_to_downloads};
 use peartube::keychain;
 use peartube::settings::{Settings, SourceSpec};
 use peartube::soundfont;
@@ -69,6 +68,7 @@ use crate::external_ui::{
     ExternalCatalogState, SourcesPickerState, build_external_save_request,
     is_local_torrent_relay_error,
 };
+use crate::state_persistence::UiBackgroundWriter;
 use crate::list::{AddModalForm, label};
 use crate::music::{MusicAudio, MusicQueue, PreviousAction, TrackItem};
 use crate::pairing_screen::render_pending_approval_card;
@@ -240,13 +240,6 @@ pub struct Bank {
     pub busy: bool,
     pub error: Option<SharedString>,
     pub task: Option<Task<()>>,
-}
-
-#[derive(Clone)]
-pub struct ActiveDownload {
-    pub downloaded: Arc<AtomicU64>,
-    pub total: u64,
-    pub cancel: Arc<AtomicBool>,
 }
 
 #[derive(Clone)]
@@ -443,7 +436,10 @@ pub struct PearTube {
     search_spell_seq: u64,
     pub external_catalog: ExternalCatalogState,
     pub sources_picker: Option<SourcesPickerState>,
+    pub(crate) sources_picker_seq: u64,
     pub external_play_busy: bool,
+    pub(crate) external_play_busy_owner: Option<u64>,
+    pub(crate) external_play_busy_seq: u64,
     pub video_queue: Vec<VideoQueueItem>,
     pub video_queue_index: Option<usize>,
     pub video_queue_shuffle: bool,
@@ -477,7 +473,10 @@ pub struct PearTube {
     pub revealed_spoiler_keys: HashSet<String>,
     pub channel_tab: ChannelLibraryTab,
     pub watch_history: HashMap<String, WatchProgress>,
+    ui_writer: UiBackgroundWriter,
     pub downloads: HashMap<String, ActiveDownload>,
+    /// Next generation ID for download attempts to reject stale completions after cancel+retry (#4).
+    pub next_download_generation: u64,
     pub notice: Option<DownloadNotice>,
     notice_dismiss_task: Option<Task<()>>,
     error_dismiss_task: Option<Task<()>>,
@@ -575,22 +574,16 @@ fn normalize_loaded_watch_history(
 }
 
 fn load_watch_history() -> HashMap<String, WatchProgress> {
-    let raw: HashMap<String, WatchProgress> = std::fs::read(DATA_DIR.join("watch-history.json"))
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default();
+    let path = DATA_DIR.join("watch-history.json");
+    let raw: HashMap<String, WatchProgress> = match peartube::state_file::load_json_state(&path) {
+        Ok(Some(m)) => m,
+        Ok(None) => HashMap::new(),
+        Err(e) => {
+            eprintln!("Failed to load watch history from {}: {}", path.display(), e);
+            HashMap::new()
+        }
+    };
     normalize_loaded_watch_history(raw)
-}
-
-fn save_watch_history(map: &HashMap<String, WatchProgress>) {
-    let file = DATA_DIR.join("watch-history.json");
-    let tmp = file.with_extension("json.tmp");
-    let _ = std::fs::create_dir_all(&*DATA_DIR);
-    if let Ok(bytes) = serde_json::to_vec(map)
-        && std::fs::write(&tmp, bytes).is_ok()
-    {
-        let _ = std::fs::rename(&tmp, &file);
-    }
 }
 
 fn vault_enc_exists_on_disk(settings: &Settings) -> bool {
@@ -899,7 +892,13 @@ impl PearTube {
     }
 
     pub fn new(url_rx: UnboundedReceiver<String>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let settings = Settings::load();
+        let settings = match Settings::load() {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("Settings load failed: {e}");
+                Settings::default()
+            }
+        };
         let initial_vault_locked = settings.is_onboarded() && vault_enc_exists_on_disk(&settings);
         let (watch_history, visited_shelves, liked_songs, recent_songs) = if initial_vault_locked {
             (HashMap::new(), Vec::new(), Vec::new(), Vec::new())
@@ -1046,7 +1045,10 @@ impl PearTube {
             search_spell_seq: 0,
             external_catalog: ExternalCatalogState::default(),
             sources_picker: None,
+            sources_picker_seq: 0,
             external_play_busy: false,
+            external_play_busy_owner: None,
+            external_play_busy_seq: 0,
             video_queue: Vec::new(),
             video_queue_index: None,
             video_queue_shuffle: false,
@@ -1085,7 +1087,9 @@ impl PearTube {
             revealed_spoiler_keys: HashSet::new(),
             channel_tab: ChannelLibraryTab::All,
             watch_history,
+            ui_writer: UiBackgroundWriter::new(),
             downloads: HashMap::new(),
+            next_download_generation: 0,
             notice: None,
             notice_dismiss_task: None,
             error_dismiss_task: None,
@@ -1578,6 +1582,7 @@ impl PearTube {
         self.menu_drawer_open = false;
         self.cmdk_open = false;
         self.detail = None;
+        self.ext_video_seq = self.ext_video_seq.wrapping_add(1); // invalidate in-flight discover (#5)
         let room_changed = self.room != room;
         self.room = room.clone();
         self.screen = Screen::List;
@@ -1763,11 +1768,13 @@ impl PearTube {
         self.detail = None;
         self.provenance_popover_open = false;
         self.revealed_spoiler_keys.clear();
+        self.ext_video_seq = self.ext_video_seq.wrapping_add(1); // invalidate in-flight discover (#5)
         cx.notify();
     }
 
     pub fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.detail = None;
+        self.ext_video_seq = self.ext_video_seq.wrapping_add(1); // retire in-flight resolve (#5)
         self.room = Room::Search;
         window.focus(&self.search.read(cx).focus_handle(cx), cx);
         cx.notify();
@@ -2387,7 +2394,7 @@ impl PearTube {
             }
         }
         if changed && !self.vault.configured {
-            save_watch_history(&self.watch_history);
+            self.ui_writer.save_json(DATA_DIR.join("watch-history.json"), &self.watch_history);
         }
         changed
     }
@@ -2592,7 +2599,7 @@ impl PearTube {
             },
         );
         if !self.vault.configured {
-            save_watch_history(&self.watch_history);
+            self.ui_writer.save_json(DATA_DIR.join("watch-history.json"), &self.watch_history);
         }
 
         let sync_due = force_sync
@@ -2701,7 +2708,7 @@ impl PearTube {
         }
 
         self.music_queue.clear_paused_for_video();
-        self.music_queue.save();
+        self.save_music_queue_background();
         self.push_music_state_to_account(true, cx);
 
         if let Some(rec) = track.to_saved_song_record() {
@@ -2771,7 +2778,7 @@ impl PearTube {
                 self.music_audio.close();
                 self.music_state = PlayerState::default();
                 self.music_queue.saved_position_ms = 0;
-                self.music_queue.save();
+                self.save_music_queue_background();
                 self.push_music_state_to_account(true, cx);
                 cx.notify();
             }
@@ -2807,7 +2814,7 @@ impl PearTube {
             if let Some(d) = self.music_state.duration {
                 self.music_queue.saved_duration_ms = d.as_millis() as u64;
             }
-            self.music_queue.save();
+            self.save_music_queue_background();
             self.push_music_state_to_account(false, cx);
         }
         let next_sig = (
@@ -2837,7 +2844,7 @@ impl PearTube {
                 self.music_audio.seek(Duration::from_secs_f32(secs));
                 self.music_queue.saved_position_ms = (secs * 1000.0) as u64;
                 self.music_queue.stamp_updated_at();
-                self.music_queue.save();
+                self.save_music_queue_background();
                 self.push_music_state_to_account(true, cx);
             }
         }
@@ -3030,7 +3037,7 @@ impl PearTube {
             self.music_audio.seek(Duration::from_secs_f32(clean));
             self.music_queue.saved_position_ms = new_ms;
             self.music_queue.stamp_updated_at();
-            self.music_queue.save();
+            self.save_music_queue_background();
             self.push_music_state_to_account(true, cx);
 
             if new_ms.abs_diff(prev_ms) >= 15_000 {
@@ -3057,7 +3064,7 @@ impl PearTube {
         self.music_audio.seek(Duration::from_millis(prev_ms));
         self.music_queue.saved_position_ms = prev_ms;
         self.music_queue.stamp_updated_at();
-        self.music_queue.save();
+        self.save_music_queue_background();
         self.push_music_state_to_account(true, cx);
         cx.notify();
     }
@@ -3074,7 +3081,7 @@ impl PearTube {
         self.music_audio.seek(Duration::from_secs_f32(next));
         self.music_queue.saved_position_ms = (next * 1000.0) as u64;
         self.music_queue.stamp_updated_at();
-        self.music_queue.save();
+        self.save_music_queue_background();
         self.push_music_state_to_account(true, cx);
         cx.notify();
     }
@@ -3107,7 +3114,7 @@ impl PearTube {
         cx: &mut Context<Self>,
     ) {
         let should_start = self.music_queue.play_next(items, fallback_source);
-        self.music_queue.save();
+        self.save_music_queue_background();
         if should_start {
             self.open_current_music_track(0, window, cx);
         } else {
@@ -3124,7 +3131,7 @@ impl PearTube {
         cx: &mut Context<Self>,
     ) {
         let should_start = self.music_queue.play_last(items, fallback_source);
-        self.music_queue.save();
+        self.save_music_queue_background();
         if should_start {
             self.open_current_music_track(0, window, cx);
         } else {
@@ -3272,14 +3279,14 @@ impl PearTube {
                 self.music_state.playing = false;
                 self.music_queue.saved_position_ms = self.music_state.position.as_millis() as u64;
                 self.music_queue.stamp_updated_at();
-                self.music_queue.save();
+                self.save_music_queue_background();
                 self.push_music_state_to_account(true, cx);
             } else {
                 self.close_video_for_music(window, cx);
                 self.music_queue.clear_paused_for_video();
                 self.music_audio.play();
                 self.music_state.playing = true;
-                self.music_queue.save();
+                self.save_music_queue_background();
                 self.push_music_state_to_account(true, cx);
             }
             cx.notify();
@@ -3308,7 +3315,7 @@ impl PearTube {
         } else {
             self.music_audio.close();
             self.music_state = PlayerState::default();
-            self.music_queue.save();
+            self.save_music_queue_background();
             self.push_music_state_to_account(true, cx);
             cx.notify();
         }
@@ -3321,7 +3328,7 @@ impl PearTube {
                 if self.music_audio.is_open() && self.music_state.error.is_none() {
                     self.music_audio.seek(Duration::ZERO);
                     self.music_queue.saved_position_ms = 0;
-                    self.music_queue.save();
+                    self.save_music_queue_background();
                     self.push_music_state_to_account(true, cx);
                     cx.notify();
                 } else {
@@ -3343,28 +3350,28 @@ impl PearTube {
 
     pub fn music_toggle_shuffle(&mut self, cx: &mut Context<Self>) {
         self.music_queue.toggle_shuffle();
-        self.music_queue.save();
+        self.save_music_queue_background();
         self.push_music_state_to_account(true, cx);
         cx.notify();
     }
 
     pub fn music_cycle_repeat(&mut self, cx: &mut Context<Self>) {
         self.music_queue.cycle_repeat();
-        self.music_queue.save();
+        self.save_music_queue_background();
         self.push_music_state_to_account(true, cx);
         cx.notify();
     }
 
     pub fn music_remove_at(&mut self, order_idx: usize, cx: &mut Context<Self>) {
         self.music_queue.remove_at(order_idx);
-        self.music_queue.save();
+        self.save_music_queue_background();
         self.push_music_state_to_account(true, cx);
         cx.notify();
     }
 
     pub fn music_clear_up_next(&mut self, cx: &mut Context<Self>) {
         self.music_queue.clear_up_next();
-        self.music_queue.save();
+        self.save_music_queue_background();
         self.push_music_state_to_account(true, cx);
         cx.notify();
     }
@@ -3380,7 +3387,7 @@ impl PearTube {
         self.scrub_undo_task = None;
         self.music_tick = None;
         self.music_queue.stop();
-        self.music_queue.save();
+        self.save_music_queue_background();
         self.push_music_state_to_account(true, cx);
         if matches!(self.detail, Some(DetailView::Playing)) {
             self.detail = None;
@@ -5933,10 +5940,24 @@ impl PearTube {
         .detach();
     }
 
-    fn purge_plaintext_personal_files(&mut self) {
-        let _ = std::fs::remove_file(DATA_DIR.join("watch-history.json"));
-        let _ = std::fs::remove_file(DATA_DIR.join("visited-shelves.json"));
-        let _ = self.settings.save_for_vault(true);
+    /// Deletes plaintext personal caches and persists the vaulted setting. The deletion runs
+    /// through the same serialized UI writer as the background saves and only returns once the
+    /// purge completes, so a queued plaintext save can never resurrect the files after success.
+    fn purge_plaintext_personal_files(&mut self) -> Result<(), String> {
+        let paths = vec![
+            DATA_DIR.join("watch-history.json"),
+            DATA_DIR.join("visited-shelves.json"),
+        ];
+        self.ui_writer.purge(paths)?;
+        self.settings.save_for_vault(true)
+    }
+
+    /// Offloads the frequent (5 s audio tick) music-state write to the background writer instead
+    /// of fsync-ing on the UI thread. Serialization stays on the caller; the durable write moves
+    /// off-thread.
+    fn save_music_queue_background(&self) {
+        self.ui_writer
+            .save_json(DATA_DIR.join("music-state.json"), &self.music_queue);
     }
 
     fn clear_personal_memory_on_lock(&mut self) {
@@ -6121,8 +6142,16 @@ impl PearTube {
                         if !this.settings.mnemonic.is_empty() {
                             keychain::zeroize_string(&mut this.settings.mnemonic);
                         }
-                        this.purge_plaintext_personal_files();
-                        this.show_notice("Vault encrypted with Touch ID / macOS Keychain — plaintext caches cleared.".into(), cx);
+                        match this.purge_plaintext_personal_files() {
+                            Ok(()) => this.show_notice(
+                                "Vault encrypted with Touch ID / macOS Keychain — plaintext caches cleared.".into(),
+                                cx,
+                            ),
+                            Err(err) => {
+                                this.vault_error = Some(err.into());
+                                cx.notify();
+                            }
+                        }
                     }
                     Err(err) => {
                         this.vault_error = Some(err.into());
@@ -6238,8 +6267,13 @@ impl PearTube {
                         this.vault = st;
                         this.vault_error = None;
                         this.clear_personal_memory_on_lock();
-                        this.purge_plaintext_personal_files();
-                        this.show_notice("Vault locked — keys cleared from memory.".into(), cx);
+                        match this.purge_plaintext_personal_files() {
+                            Ok(()) => this.show_notice("Vault locked — keys cleared from memory.".into(), cx),
+                            Err(err) => {
+                                this.vault_error = Some(err.into());
+                                cx.notify();
+                            }
+                        }
                     }
                     Err(err) => {
                         this.vault_error = Some(err.into());
@@ -7449,8 +7483,8 @@ impl PearTube {
                 changed = true;
             }
         }
-        if changed {
-            save_watch_history(&self.watch_history);
+        if changed && !self.vault.configured {
+            self.ui_writer.save_json(DATA_DIR.join("watch-history.json"), &self.watch_history);
         }
     }
 
@@ -7468,7 +7502,7 @@ impl PearTube {
                 self.music_seek = None;
                 self.music_tick = None;
             }
-            self.music_queue.save();
+            self.save_music_queue_background();
         }
     }
 
@@ -7603,29 +7637,48 @@ impl PearTube {
     }
 
     fn apply_account_shelves_plan(&mut self, plan: AccountVisitedShelvesPlan) {
-        if !plan.changed {
+        let Some((merged, persist_plaintext)) =
+            Self::merge_visited_shelves_plan(&self.visited_shelves, plan, self.vault.configured)
+        else {
             return;
+        };
+        self.visited_shelves = merged;
+        if persist_plaintext {
+            save_visited_shelves(&self.visited_shelves);
         }
-        let existing: HashMap<String, (usize, u64)> = self
-            .visited_shelves
-            .iter()
-            .map(|s| (s.peer.to_ascii_lowercase(), (s.tracks, s.size)))
-            .collect();
-        self.visited_shelves = plan
-            .list
-            .into_iter()
-            .map(|s| {
-                let prev = existing.get(&s.peer.to_ascii_lowercase()).copied().unwrap_or((0, 0));
-                VisitedShelf {
-                    peer: s.peer,
-                    tracks: s.track_count.unwrap_or(prev.0),
-                    size: s.folder_count.unwrap_or(prev.1),
-                    visited_at: normalize_ts_ms(s.visited_at),
-                }
-            })
-            .collect();
-        save_visited_shelves(&self.visited_shelves);
     }
+
+/// Merges a remote visited-shelves plan into the local list. Returns `None` when the plan is
+/// unchanged. When changed, returns the merged list plus whether it may be persisted as plaintext:
+/// never while the vault is configured, so a post-purge account merge cannot resurrect
+/// visited-shelves.json.
+fn merge_visited_shelves_plan(
+    existing: &[VisitedShelf],
+    plan: AccountVisitedShelvesPlan,
+    vault_configured: bool,
+) -> Option<(Vec<VisitedShelf>, bool)> {
+    if !plan.changed {
+        return None;
+    }
+    let existing_map: HashMap<String, (usize, u64)> = existing
+        .iter()
+        .map(|s| (s.peer.to_ascii_lowercase(), (s.tracks, s.size)))
+        .collect();
+    let merged: Vec<VisitedShelf> = plan
+        .list
+        .into_iter()
+        .map(|s| {
+            let prev = existing_map.get(&s.peer.to_ascii_lowercase()).copied().unwrap_or((0, 0));
+            VisitedShelf {
+                peer: s.peer,
+                tracks: s.track_count.unwrap_or(prev.0),
+                size: s.folder_count.unwrap_or(prev.1),
+                visited_at: normalize_ts_ms(s.visited_at),
+            }
+        })
+        .collect();
+    Some((merged, !vault_configured))
+}
 
     fn apply_account_network_plan(&mut self, plan: AccountNetworkPrefsPlan) -> (bool, bool) {
         let Some(prefs) = plan.apply else {
@@ -8148,6 +8201,9 @@ impl PearTube {
         self.video_queue_label.clear();
         self.last_prewarmed_queue_id = None;
         self.video_queue_play_seq = self.video_queue_play_seq.wrapping_add(1);
+        // Retire in-flight external play/cast on queue reset (#7).
+        self.external_play_busy = false;
+        self.external_play_busy_owner = None;
     }
 
     pub fn sync_video_queue_to_player(&self, cx: &mut Context<Self>) {
@@ -8877,7 +8933,7 @@ impl PearTube {
             self.music_audio.pause();
             self.music_state.playing = false;
             self.music_queue.pause_for_video(pos, dur);
-            self.music_queue.save();
+            self.save_music_queue_background();
             self.push_music_state_to_account(true, cx);
         }
 
@@ -9032,27 +9088,35 @@ impl PearTube {
     }
 
     pub fn minimize_player(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !matches!(self.screen, Screen::Play(_)) {
-            return;
-        }
-        let was_fullscreen = window.is_fullscreen();
-        if was_fullscreen {
-            window.toggle_fullscreen();
-        }
-        let prev = std::mem::replace(&mut self.screen, Screen::List);
-        let Screen::Play(play) = prev else {
+        let Screen::Play(play) = &self.screen else {
             return;
         };
-        self.cast_modal = None;
-        self.player_events = None;
-        self.player_observer = None;
-        self.close_minimized_video(window, cx);
+        let play = play.clone();
+        let was_fullscreen = window.is_fullscreen();
         let bound = self.settings.pip_bound_to_app;
         // Both in-app mini-player (bound child window clamped strictly inside main PearTube window)
         // and system PiP (free-floating window across Spaces) share the same hardware-composited
         // 120fps FloatingPipPlayer with zero reload and zero corner snapping.
-        self.open_floating_pip_from_existing(play, bound, was_fullscreen, window, cx);
-        window.set_background_appearance(WindowBackgroundAppearance::Opaque);
+        //
+        // Open the floating window FIRST; only on success do we exit fullscreen and tear down the
+        // full player. On failure the full player and fullscreen state stay intact (#6 PiP handoff).
+        match self.open_floating_pip_from_existing(play, bound, was_fullscreen, window, cx) {
+            Ok(()) => {
+                if was_fullscreen {
+                    window.toggle_fullscreen();
+                }
+                let prev = std::mem::replace(&mut self.screen, Screen::List);
+                debug_assert!(matches!(prev, Screen::Play(_)));
+                self.cast_modal = None;
+                self.player_events = None;
+                self.player_observer = None;
+                self.close_minimized_video(window, cx);
+                window.set_background_appearance(WindowBackgroundAppearance::Opaque);
+            }
+            Err(err) => {
+                self.fail(err, cx);
+            }
+        }
         cx.notify();
     }
 
@@ -9085,7 +9149,7 @@ impl PearTube {
         defer_for_fullscreen: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Result<(), String> {
         self.close_floating_pip(cx);
         let (pip_w, pip_h) = if bound_to_app {
             (px(384.), px(216.))
@@ -9121,11 +9185,12 @@ impl PearTube {
             ..Default::default()
         };
 
+        let play_for_pip = play.clone(); // keep-original until success for #6 PiP failure recovery
         let mut created_view: Option<Entity<FloatingPipPlayer>> = None;
         if let Ok(pip_win) = cx.open_window(pip_options, |pip_window, cx| {
             let pip_view = cx.new(|cx| {
                 FloatingPipPlayer::from_existing(
-                    play,
+                    play_for_pip,
                     bound_to_app,
                     parent_weak,
                     main_window,
@@ -9140,6 +9205,11 @@ impl PearTube {
             self.floating_pip = Some(FloatingPipHandle { window: pip_win, view });
             keychain::reparent_video_view(true);
             keychain::configure_pip_window(bound_to_app, defer_for_fullscreen);
+            Ok(())
+        } else {
+            // PiP open failed. Do NOT touch the caller's playback/fullscreen state here; the
+            // caller decides how to recover (and reports the error).
+            Err("Failed to open the floating player window.".to_string())
         }
     }
 
@@ -9286,7 +9356,11 @@ impl PearTube {
         self.player_observer = None;
         keychain::set_video_view_in_app_mini(false, 0.0, false);
         window.set_background_appearance(WindowBackgroundAppearance::Opaque);
-        self.open_floating_pip_from_existing(mini, false, false, window, cx);
+        if let Err(err) = self.open_floating_pip_from_existing(mini.clone(), false, false, window, cx) {
+            // Safe fallback: put the live PlayScreen back as the full player and report the error.
+            self.restore_existing_play_from_pip(mini, window, cx);
+            self.fail(err, cx);
+        }
         cx.notify();
     }
 
@@ -9652,14 +9726,19 @@ impl PearTube {
             self.fail("This file has no local stream URL yet.".into(), cx);
             return;
         }
+        let generation = self.next_download_generation;
+        self.next_download_generation = self.next_download_generation.wrapping_add(1);
         let downloaded = Arc::new(AtomicU64::new(0));
         let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_notify = Arc::new(tokio::sync::Notify::new());
         self.downloads.insert(
             entry.key.clone(),
             ActiveDownload {
                 downloaded: Arc::clone(&downloaded),
                 total: entry.size,
                 cancel: Arc::clone(&cancel),
+                generation,
+                cancel_notify: Arc::clone(&cancel_notify),
             },
         );
         let title = label_override.unwrap_or_else(|| entry.title.clone());
@@ -9667,6 +9746,7 @@ impl PearTube {
 
         let warm_key = entry.key.clone();
         let dl_key = entry.key.clone();
+        let dl_generation = generation;
         let dl_entry = entry.clone();
         let download_url = entry.download_url.as_deref().unwrap_or(&entry.stream_url).to_string();
         let expected_size = entry.size;
@@ -9674,9 +9754,22 @@ impl PearTube {
 
         std::thread::spawn(move || {
             let res = if peartube::media_source::is_p2p_entry(&dl_entry) {
-                peartube::media_source::download_p2p_entry(&dl_entry, &downloaded, &cancel)
+                peartube::media_source::download_p2p_entry(
+                    &dl_entry,
+                    &downloaded,
+                    &cancel,
+                    generation,
+                    &cancel_notify,
+                )
             } else {
-                stream_entry_to_downloads(&download_url, &title, expected_size, &downloaded, &cancel)
+                stream_entry_to_downloads(
+                    &download_url,
+                    &title,
+                    expected_size,
+                    &downloaded,
+                    &cancel,
+                    generation,
+                )
             };
             let _ = done_tx.unbounded_send(res);
         });
@@ -9689,6 +9782,10 @@ impl PearTube {
                 match done_rx.try_recv() {
                     Ok(outcome) => {
                         let _ = this.update(cx, |this, cx| {
+                            // #4 fix: ignore stale completion from previous attempt (absent key or generation mismatch)
+                            if !this.downloads.get(&dl_key).map_or(false, |active| active.generation == dl_generation) {
+                                return;
+                            }
                             this.downloads.remove(&dl_key);
                             match outcome {
                                 Ok(path) => {
@@ -9715,7 +9812,7 @@ impl PearTube {
                         let still_active = this
                             .update(cx, |this, cx| {
                                 cx.notify();
-                                this.downloads.contains_key(&dl_key)
+                                this.downloads.get(&dl_key).map_or(false, |d| d.generation == dl_generation)
                             })
                             .unwrap_or(false);
                         if !still_active {
@@ -9732,6 +9829,8 @@ impl PearTube {
     pub fn cancel_download(&mut self, key: &str, cx: &mut Context<Self>) {
         if let Some(active) = self.downloads.remove(key) {
             active.cancel.store(true, Ordering::SeqCst);
+            // Wake a blocked P2P read parked on the Notify so it observes the cancel promptly.
+            active.cancel_notify.notify_waiters();
             self.clear_notice(cx);
         }
     }
@@ -9838,7 +9937,9 @@ async fn follow(this: WeakEntity<PearTube>, cx: &mut AsyncApp) {
                         this.vault = st;
                         if now_locked {
                             this.clear_personal_memory_on_lock();
-                            this.purge_plaintext_personal_files();
+                            if let Err(e) = this.purge_plaintext_personal_files() {
+                                this.vault_error = Some(e.into());
+                            }
                         }
                         cx.notify();
                     });
@@ -10080,7 +10181,7 @@ async fn refresh(this: &WeakEntity<PearTube>, cx: &mut AsyncApp) {
                     if this.music_queue.refresh_entries(&this.entries, api_base)
                         && !this.vault.configured
                     {
-                        this.music_queue.save();
+                        this.save_music_queue_background();
                     }
                     if !this.music_is_playing()
                         && this.music_queue.apply_pending_remote_music_state(&this.entries)
@@ -10092,7 +10193,7 @@ async fn refresh(this: &WeakEntity<PearTube>, cx: &mut AsyncApp) {
                             this.music_tick = None;
                         }
                         if !this.vault.configured {
-                            this.music_queue.save();
+                            this.save_music_queue_background();
                         }
                     }
                     this.prefetch_catalog_posters(cx);
@@ -10131,153 +10232,6 @@ async fn refresh(this: &WeakEntity<PearTube>, cx: &mut AsyncApp) {
     });
     if count_changed {
         std::thread::spawn(peartube::worker::release_unused_memory);
-    }
-}
-
-fn sanitize_download_stem(raw: &str) -> String {
-    let cleaned: String = raw
-        .chars()
-        .map(|c| {
-            if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control() {
-                ' '
-            } else {
-                c
-            }
-        })
-        .collect();
-    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
-    if collapsed.is_empty() {
-        "PearTube Media".into()
-    } else {
-        collapsed.chars().take(160).collect()
-    }
-}
-
-fn unique_download_path(dir: &Path, stem: &str, ext: &str) -> PathBuf {
-    let lower = stem.to_ascii_lowercase();
-    let known = [".mkv", ".mp4", ".webm", ".mov", ".avi", ".m4v", ".ts", ".ogv", ".ogg", ".flac", ".mp3"];
-    let (base, suffix) = known
-        .iter()
-        .find(|e| lower.ends_with(*e))
-        .map(|e| (&stem[..stem.len() - e.len()], *e))
-        .unwrap_or((stem, ext));
-    let first = dir.join(format!("{base}{suffix}"));
-    if !first.exists() && !dir.join(format!("{base}{suffix}.part")).exists() {
-        return first;
-    }
-    for n in 2..1000 {
-        let candidate = dir.join(format!("{base} ({n}){suffix}"));
-        if !candidate.exists() && !dir.join(format!("{base} ({n}){suffix}.part")).exists() {
-            return candidate;
-        }
-    }
-    dir.join(format!("{base}-{}{suffix}", std::process::id()))
-}
-
-fn stream_entry_to_downloads(
-    download_url: &str,
-    title: &str,
-    expected_size: u64,
-    downloaded: &AtomicU64,
-    cancel: &AtomicBool,
-) -> Result<PathBuf, String> {
-    let rest = download_url
-        .strip_prefix("http://")
-        .ok_or_else(|| "Unsupported stream URL scheme".to_string())?;
-    let (authority, path_q) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], &rest[idx..]),
-        None => (rest, "/"),
-    };
-    let mut sock = TcpStream::connect(authority).map_err(|e| format!("Connect {authority}: {e}"))?;
-    sock.set_read_timeout(Some(Duration::from_secs(45))).ok();
-    let req = format!("GET {path_q} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n");
-    sock.write_all(req.as_bytes()).map_err(|e| format!("Send request: {e}"))?;
-
-    let mut hdr = Vec::with_capacity(1024);
-    let mut byte = [0u8; 1];
-    while !hdr.ends_with(b"\r\n\r\n") {
-        if cancel.load(Ordering::SeqCst) {
-            return Err("cancelled".into());
-        }
-        let n = sock.read(&mut byte).map_err(|e| format!("Read headers: {e}"))?;
-        if n == 0 {
-            return Err("Stream closed before HTTP headers completed".into());
-        }
-        hdr.push(byte[0]);
-        if hdr.len() > 32 * 1024 {
-            return Err("HTTP response headers too large".into());
-        }
-    }
-    let header_str = String::from_utf8_lossy(&hdr);
-    let status_line = header_str.lines().next().unwrap_or("");
-    if !status_line.contains(" 200 ") && !status_line.contains(" 206 ") {
-        return Err(format!("Stream server answered {status_line}"));
-    }
-
-    let ext = header_str
-        .lines()
-        .filter_map(|line| line.split_once(':'))
-        .find(|(k, _)| k.trim().eq_ignore_ascii_case("content-disposition"))
-        .and_then(|(_, v)| v.split("filename=\"").nth(1)?.split('"').next().map(str::to_string))
-        .and_then(|name| name.rfind('.').map(|i| name[i..].to_string()))
-        .unwrap_or_else(|| ".mkv".into());
-
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .ok_or_else(|| "HOME directory unavailable".to_string())?;
-    let downloads_dir = home.join("Downloads");
-    std::fs::create_dir_all(&downloads_dir).map_err(|e| format!("Create Downloads folder: {e}"))?;
-    let stem = sanitize_download_stem(title);
-    let ext = if stem.to_ascii_lowercase().ends_with(&ext.to_ascii_lowercase()) {
-        String::new()
-    } else {
-        ext
-    };
-    let final_path = unique_download_path(&downloads_dir, &stem, &ext);
-    let part_path = downloads_dir.join(format!(
-        "{}.part",
-        final_path.file_name().and_then(|s| s.to_str()).unwrap_or("media.mkv")
-    ));
-
-    let mut chunk = vec![0u8; 256 * 1024];
-    let write_res = (|| -> Result<u64, String> {
-        let file = std::fs::File::create(&part_path).map_err(|e| format!("Create {}: {e}", part_path.display()))?;
-        let mut out = BufWriter::with_capacity(512 * 1024, file);
-        let mut total_written = 0u64;
-        loop {
-            if cancel.load(Ordering::SeqCst) {
-                return Err("cancelled".into());
-            }
-            let n = sock.read(&mut chunk).map_err(|e| format!("Stream read: {e}"))?;
-            if n == 0 {
-                break;
-            }
-            out.write_all(&chunk[..n]).map_err(|e| format!("Write file: {e}"))?;
-            total_written += n as u64;
-            downloaded.store(total_written, Ordering::Relaxed);
-        }
-        out.flush().map_err(|e| format!("Flush file: {e}"))?;
-        let inner = out.into_inner().map_err(|e| format!("Flush buffer: {e}"))?;
-        let _ = inner.sync_data();
-        Ok(total_written)
-    })();
-
-    match write_res {
-        Ok(written) => {
-            if expected_size > 0 && written != expected_size {
-                let _ = std::fs::remove_file(&part_path);
-                return Err(format!("Incomplete transfer ({written} of {expected_size} bytes)"));
-            }
-            std::fs::rename(&part_path, &final_path).map_err(|e| {
-                let _ = std::fs::remove_file(&part_path);
-                format!("Finalize download: {e}")
-            })?;
-            Ok(final_path)
-        }
-        Err(err) => {
-            let _ = std::fs::remove_file(&part_path);
-            Err(err)
-        }
     }
 }
 
@@ -10698,10 +10652,11 @@ mod tests {
     use std::collections::HashMap;
 
     use super::{
-        Entry, PearTube, WatchProgress, normalize_loaded_watch_history, normalize_ts_ms,
-        watch_progress_for,
+        AccountVisitedShelvesPlan, Entry, PearTube, VisitedShelf, WatchProgress,
+        normalize_loaded_watch_history, normalize_ts_ms, watch_progress_for,
     };
     use crate::external_api::ExternalCandidate;
+    use peartube::worker::AccountVisitedShelf;
 
     #[test]
     fn build_unified_candidate_meta_normalizes_imdb_ids() {
@@ -10740,6 +10695,41 @@ mod tests {
         assert_eq!(normalize_ts_ms(1001), 1001);
         assert_eq!(normalize_ts_ms(1_700_000_000), 1_700_000_000_000);
         assert_eq!(normalize_ts_ms(1_764_000_000_000), 1_764_000_000_000);
+    }
+
+    #[test]
+    fn account_shelves_merge_preserves_local_counts_and_skips_plaintext_when_vault_configured() {
+        let existing = vec![VisitedShelf {
+            peer: "Shelf A".into(),
+            tracks: 12,
+            size: 3400,
+            ..Default::default()
+        }];
+        let shelf = |peer: &str, visited_at: u64, track_count: Option<usize>, folder_count: Option<u64>| AccountVisitedShelf {
+            peer: peer.into(),
+            label: peer.into(),
+            visited_at,
+            track_count,
+            folder_count,
+        };
+        let plan = AccountVisitedShelvesPlan {
+            changed: true,
+            list: vec![shelf("Shelf A", 100, None, None), shelf("Shelf B", 200, Some(3), Some(9))],
+        };
+
+        // Vault off: merge applies, plaintext persist allowed, local counts survive omitted remote fields.
+        let (merged, persist) = PearTube::merge_visited_shelves_plan(&existing, plan.clone(), false).unwrap();
+        assert!(persist);
+        assert_eq!((merged[0].tracks, merged[0].size, merged[0].visited_at), (12, 3400, 100));
+        assert_eq!((merged[1].tracks, merged[1].size), (3, 9));
+
+        // Vault on: merge still applies in memory, but the plaintext file must not be re-written.
+        let (merged2, persist2) = PearTube::merge_visited_shelves_plan(&existing, plan, true).unwrap();
+        assert!(!persist2);
+        assert_eq!(merged2.len(), 2);
+
+        // Unchanged plan is a no-op.
+        assert!(PearTube::merge_visited_shelves_plan(&existing, AccountVisitedShelvesPlan::default(), false).is_none());
     }
 
     #[test]
@@ -10852,4 +10842,5 @@ mod tests {
         assert_eq!(roundtrip.genres, vec!["Sci-Fi", "Action"]);
         assert_eq!(roundtrip.year, Some(1999));
     }
+
 }

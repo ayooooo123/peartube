@@ -41,9 +41,10 @@ fn main() {
     });
     let worker = worker().expect("start the engine");
     let mut events = worker.subscribe();
+    let settings = Settings::load().expect("load settings.json");
     futures_executor::block_on(async {
         let started = Instant::now();
-        let status = worker.start(&Settings::load()).await.expect("start the node");
+        let status = worker.start(&settings).await.expect("start the node");
         let entry = loop {
             if let Some(entry) = worker.search(Some(&id)).await.expect("search").into_iter().next() {
                 break entry;

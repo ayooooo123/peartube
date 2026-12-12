@@ -3,6 +3,7 @@
 //! by title, and plays one in the window.
 
 #![forbid(unsafe_code)]
+#![recursion_limit = "512"]
 
 mod app;
 mod cast_screen;
@@ -20,6 +21,8 @@ mod pairing_screen;
 mod pip;
 mod play;
 mod qr;
+mod receiver_session;
+mod receiver_state;
 mod settings_screen;
 mod sleeves;
 mod theme;
@@ -28,7 +31,7 @@ mod watch;
 
 pub(crate) use peartube::{
     api, catalog, catalog_shelves, external_api, liked_songs, mini_drag, playback_continuity,
-    search_rank, video_queue,
+    search_rank, state_file, state_persistence, video_queue,
 };
 
 use std::borrow::Cow;

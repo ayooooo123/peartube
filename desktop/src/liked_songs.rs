@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::api::SuggestedSong;
 use crate::catalog::{Catalog, TrackRow, fold, is_saved, is_yt, monogram, sleeve_hash};
+use crate::state_file::{load_json_state, save_json_state};
 use crate::worker::DATA_DIR;
 
 const MAX_RECENT_SONGS: usize = 36;
@@ -276,62 +277,51 @@ fn default_version() -> u32 {
     1
 }
 
-fn decode_collection(bytes: &[u8]) -> Vec<SavedSongRecord> {
-    let Ok(env) = serde_json::from_slice::<SongCollectionEnvelope>(bytes) else {
-        return Vec::new();
-    };
-    let mut seen = HashSet::with_capacity(env.items.len());
-    let mut out = Vec::with_capacity(env.items.len());
-    for mut item in env.items {
-        item.title = item.title.trim().to_string();
-        item.artist = item.artist.trim().to_string();
-        item.album = item.album.trim().to_string();
-        if item.id.trim().is_empty() {
-            item.id = canonical_song_id_with_fallback(
-                &item.title,
-                &item.artist,
-                &item.album,
-                &item.entry_key,
-                &item.external_video_id,
-            );
-        }
-        if item.id.is_empty() || item.title.is_empty() {
-            continue;
-        }
-        if item.seed == 0 {
-            item.seed = sleeve_hash(&format!("{}|{}|{}|{}", item.artist, item.album, item.title, item.id));
-            item.hue = item.seed % 360;
-        }
-        if item.play_count == 0 {
-            item.play_count = 1;
-        }
-        if seen.insert(item.id.clone()) {
-            out.push(item);
-        }
-    }
-    out
-}
-
 fn load_collection_at(path: &Path) -> Vec<SavedSongRecord> {
-    std::fs::read(path)
-        .ok()
-        .map(|b| decode_collection(&b))
-        .unwrap_or_default()
+    match load_json_state::<SongCollectionEnvelope>(path) {
+        Ok(Some(env)) => {
+            let mut seen = HashSet::with_capacity(env.items.len());
+            let mut out = Vec::with_capacity(env.items.len());
+            for mut item in env.items {
+                item.title = item.title.trim().to_string();
+                item.artist = item.artist.trim().to_string();
+                item.album = item.album.trim().to_string();
+                if item.id.trim().is_empty() {
+                    item.id = canonical_song_id_with_fallback(
+                        &item.title,
+                        &item.artist,
+                        &item.album,
+                        &item.entry_key,
+                        &item.external_video_id,
+                    );
+                }
+                if item.id.is_empty() || item.title.is_empty() {
+                    continue;
+                }
+                if item.seed == 0 {
+                    item.seed = sleeve_hash(&format!("{}|{}|{}|{}", item.artist, item.album, item.title, item.id));
+                    item.hue = item.seed % 360;
+                }
+                if item.play_count == 0 {
+                    item.play_count = 1;
+                }
+                if seen.insert(item.id.clone()) {
+                    out.push(item);
+                }
+            }
+            out
+        }
+        _ => Vec::new(),
+    }
 }
 
 fn save_collection_at(path: &Path, items: &[SavedSongRecord]) {
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let tmp = path.with_extension("json.tmp");
     let env = SongCollectionEnvelope {
         version: 1,
         items: items.to_vec(),
     };
-    if let Ok(bytes) = serde_json::to_vec(&env)
-        && std::fs::write(&tmp, bytes).is_ok()
-    {
-        let _ = std::fs::rename(&tmp, path);
+    if let Err(e) = save_json_state(path, &env) {
+        eprintln!("failed to save collection at {:?}: {}", path, e);
     }
 }
 
@@ -340,7 +330,7 @@ pub fn load_liked_songs() -> Vec<SavedSongRecord> {
 }
 
 pub fn save_liked_songs(items: &[SavedSongRecord]) {
-    save_collection_at(&DATA_DIR.join("liked-songs.json"), items);
+    save_collection_at(&DATA_DIR.join("liked-songs.json"), items)
 }
 
 pub fn load_recent_songs() -> Vec<SavedSongRecord> {
@@ -348,7 +338,7 @@ pub fn load_recent_songs() -> Vec<SavedSongRecord> {
 }
 
 pub fn save_recent_songs(items: &[SavedSongRecord]) {
-    save_collection_at(&DATA_DIR.join("recent-songs.json"), items);
+    save_collection_at(&DATA_DIR.join("recent-songs.json"), items)
 }
 
 /// Toggles `record` in `items`. Returns `(added, removed_record)` so the UI can

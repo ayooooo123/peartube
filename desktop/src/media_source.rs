@@ -273,8 +273,24 @@ fn downloads_dir() -> Result<PathBuf, String> {
 fn unique_download_path(dir: &std::path::Path, filename: &str) -> PathBuf {
     let clean = filename.trim();
     let name = if clean.is_empty() { "media.mkv" } else { clean };
+    // Treat any final file and any in-flight `.part`/`.part-*` sibling as occupied so two
+    // overlapping attempts never share a destination (#4).
+    let occupied: std::collections::HashSet<String> = std::fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter_map(|e| e.file_name().to_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let is_taken = |n: &str| {
+        occupied.contains(n)
+            || occupied
+                .iter()
+                .any(|e| e.starts_with(&format!("{n}.part")))
+    };
     let first = dir.join(name);
-    if !first.exists() {
+    if !is_taken(name) {
         return first;
     }
     let (stem, ext) = match name.rsplit_once('.') {
@@ -283,14 +299,22 @@ fn unique_download_path(dir: &std::path::Path, filename: &str) -> PathBuf {
     };
     for n in 2..10_000 {
         let candidate = match ext {
-            Some(e) => dir.join(format!("{stem} ({n}).{e}")),
-            None => dir.join(format!("{stem} ({n})")),
+            Some(e) => format!("{stem} ({n}).{e}"),
+            None => format!("{stem} ({n})"),
         };
-        if !candidate.exists() {
-            return candidate;
+        if !is_taken(&candidate) {
+            return dir.join(candidate);
         }
     }
     first
+}
+
+fn remove_partial_download(path: &std::path::Path) {
+    if let Err(e) = std::fs::remove_file(path)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        eprintln!("media_source: failed to remove partial download {}: {e}", path.display());
+    }
 }
 
 /// Streams a P2P entry directly over HRPC `mediaOpen` + `mediaRead` into `~/Downloads/`.
@@ -298,6 +322,8 @@ pub fn download_p2p_entry(
     entry: &Entry,
     downloaded: &Arc<AtomicU64>,
     cancel: &Arc<AtomicBool>,
+    attempt: u64,
+    cancel_notify: &Arc<tokio::sync::Notify>,
 ) -> Result<PathBuf, String> {
     let w = worker()?;
     let opened = w.media_open_blocking(MediaOpenReq {
@@ -314,18 +340,16 @@ pub fn download_p2p_entry(
         opened.suggested_filename.clone()
     };
     let final_path = unique_download_path(&dir, &filename);
-    let part_path = final_path.with_extension(format!(
-        "{}part",
-        final_path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| format!("{e}."))
-            .unwrap_or_default()
-    ));
+    // Attempt-exclusive partial path: `{name}.part-{attempt}`. Never shared with a concurrent or
+    // retried attempt, so a cancel can only ever remove its own partial (#4).
+    let file_name = final_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("media.mkv");
+    let part_path = dir.join(format!("{file_name}.part-{attempt}"));
 
     let mut file = std::fs::File::create(&part_path)
         .map_err(|e| format!("Cannot create {}: {e}", part_path.display()))?;
-    let cancel_notify = Arc::new(tokio::sync::Notify::new());
     let mut written = 0u64;
     let res = w.media_read_stream_blocking(
         MediaReadReq {
@@ -338,7 +362,7 @@ pub fn download_p2p_entry(
             },
         },
         cancel,
-        &cancel_notify,
+        cancel_notify,
         |chunk| {
             if cancel.load(Ordering::Acquire) {
                 return Err("cancelled".into());
@@ -354,19 +378,78 @@ pub fn download_p2p_entry(
     drop(file);
 
     if let Err(err) = res {
-        let _ = std::fs::remove_file(&part_path);
+        remove_partial_download(&part_path);
+        return Err(err);
+    }
+    // Cancel that lands after the final read but before the rename must not publish a file (#4).
+    if cancel.load(Ordering::Acquire) {
+        remove_partial_download(&part_path);
+        return Err("cancelled".into());
+    }
+    // JS audit #11: verify length/completion before committing the final path.
+    if let Err(err) = verify_p2p_download_size(opened.size, written) {
+        remove_partial_download(&part_path);
         return Err(err);
     }
     std::fs::rename(&part_path, &final_path).map_err(|e| {
-        let _ = std::fs::remove_file(&part_path);
+        remove_partial_download(&part_path);
         format!("Cannot save download {}: {e}", final_path.display())
     })?;
     Ok(final_path)
 }
 
+/// Verifies a completed P2P byte count against the opened size before committing the final path.
+/// A known size requires an exact byte count (early EOF and overlong both fail); an unknown size
+/// (`<= 0`; the core uses `-1`) has no trustworthy completion signal and fails closed.
+fn verify_p2p_download_size(known_size: i64, written: u64) -> Result<(), String> {
+    if known_size > 0 {
+        if written != known_size as u64 {
+            return Err(format!("Truncated P2P download: wrote {written} of {known_size}"));
+        }
+        Ok(())
+    } else {
+        Err("Unknown-size P2P download has no trustworthy completion signal".to_string())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verify_p2p_download_size_requires_exact_length_and_rejects_unknown() {
+        // Exact length is the only success case.
+        assert!(verify_p2p_download_size(100, 100).is_ok());
+        // Early EOF and overlong both fail with a length error.
+        assert!(verify_p2p_download_size(100, 99).is_err());
+        assert!(verify_p2p_download_size(100, 101).is_err());
+        // Unknown size (core uses -1) and zero have no trustworthy completion signal.
+        assert!(verify_p2p_download_size(-1, 500).is_err());
+        assert!(verify_p2p_download_size(0, 0).is_err());
+        assert!(verify_p2p_download_size(0, 1234).is_err());
+    }
+
+    #[test]
+    fn unique_download_path_avoids_in_flight_part_siblings() {
+        let dir = std::env::temp_dir().join(format!("pt-dl-path-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // A completed file occupies its name.
+        std::fs::write(dir.join("Movie.mkv"), b"x").unwrap();
+        // An in-flight partial for "Other.mkv" must also reserve that name.
+        std::fs::write(dir.join("Other.mkv.part-1"), b"y").unwrap();
+
+        let p1 = unique_download_path(&dir, "Movie.mkv");
+        assert_ne!(p1, dir.join("Movie.mkv"), "existing final file must be avoided");
+
+        let p2 = unique_download_path(&dir, "Other.mkv");
+        assert_ne!(
+            p2,
+            dir.join("Other.mkv"),
+            "an in-flight .part-1 sibling must reserve the destination name"
+        );
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn p2p_detection_handles_stale_loopback_and_external_urls() {

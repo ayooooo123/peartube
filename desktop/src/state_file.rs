@@ -41,6 +41,10 @@ pub enum StateFileError {
         source: serde_json::Error,
         quarantine_error: Option<io::Error>,
     },
+    UnresolvedQuarantine {
+        path: PathBuf,
+        quarantine_path: PathBuf,
+    },
     Serialize {
         path: PathBuf,
         source: serde_json::Error,
@@ -74,6 +78,14 @@ impl fmt::Display for StateFileError {
                 }
                 write!(f, ": {source}")
             }
+            Self::UnresolvedQuarantine { path, quarantine_path } => {
+                write!(
+                    f,
+                    "state file {} has an unresolved quarantine at {}; recover it explicitly before loading or saving",
+                    path.display(),
+                    quarantine_path.display()
+                )
+            }
             Self::Serialize { path, source } => {
                 write!(f, "failed to serialize state file {}: {source}", path.display())
             }
@@ -87,6 +99,7 @@ impl std::error::Error for StateFileError {
             Self::Io { source, .. } => Some(source),
             Self::Blocked { .. } => None,
             Self::Corrupt { source, .. } => Some(source),
+            Self::UnresolvedQuarantine { .. } => None,
             Self::Serialize { source, .. } => Some(source),
         }
     }
@@ -121,10 +134,62 @@ fn is_blocked(path: &Path) -> bool {
 }
 
 /// Clears a write block recorded after a failed state-file load (for explicit recovery paths).
+/// Also removes any on-disk `.corrupt-*` quarantine markers so an explicit recovery actually
+/// unblocks subsequent loads and saves.
 pub fn clear_state_file_block(path: &Path) {
     let key = state_key(path);
     let mut guard = BLOCKED_PATHS.lock().unwrap_or_else(|e| e.into_inner());
     guard.remove(&key);
+    if let Err(err) = remove_quarantine_markers(path) {
+        eprintln!(
+            "state_file: failed to remove quarantine markers for {}: {err}",
+            path.display()
+        );
+    }
+}
+
+/// Returns the file name prefix used by quarantine markers (`<name>.corrupt-`).
+fn quarantine_marker_prefix(path: &Path) -> Option<(PathBuf, String)> {
+    let file_name = path.file_name()?.to_str()?;
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    Some((parent.to_path_buf(), format!("{file_name}.corrupt-")))
+}
+
+/// Finds the first on-disk quarantine marker for `path`, if any. A marker means a previous
+/// process (or load) moved a corrupt file aside and recovery has not yet run, so the path must
+/// stay fail-closed even across restarts (distinct from a clean first-run `NotFound`).
+fn find_quarantine_marker(path: &Path) -> Option<PathBuf> {
+    let (parent, prefix) = quarantine_marker_prefix(path)?;
+    let entries = fs::read_dir(&parent).ok()?;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if name.to_string_lossy().starts_with(&prefix) {
+            return Some(entry.path());
+        }
+    }
+    None
+}
+
+fn remove_quarantine_markers(path: &Path) -> io::Result<()> {
+    let Some((parent, prefix)) = quarantine_marker_prefix(path) else {
+        return Ok(());
+    };
+    let entries = match fs::read_dir(&parent) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if name.to_string_lossy().starts_with(&prefix) {
+            if let Err(err) = fs::remove_file(entry.path())
+                && err.kind() != io::ErrorKind::NotFound
+            {
+                return Err(err);
+            }
+        }
+    }
+    Ok(())
 }
 
 fn unix_timestamp_ms() -> u128 {
@@ -214,6 +279,16 @@ fn load_json_state_with_timestamp<T: DeserializeOwned>(
     let bytes = match fs::read(path) {
         Ok(b) => b,
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            // Durable quarantine: if a previous load moved the file aside and recovery has not
+            // run, this is an unresolved corruption — not a clean first run. Stay fail-closed so
+            // `read -> read -> save` and `read -> restart -> save` never recreate a live file.
+            if let Some(quarantine_path) = find_quarantine_marker(path) {
+                mark_blocked(path);
+                return Err(StateFileError::UnresolvedQuarantine {
+                    path: path.to_path_buf(),
+                    quarantine_path,
+                });
+            }
             clear_state_file_block(path);
             return Ok(None);
         }
@@ -285,18 +360,33 @@ fn assert_existing_target_readable(path: &Path) -> Result<(), StateFileError> {
 /// parent directory sync. Refuses to overwrite a path blocked by a failed load or an existing
 /// unreadable file.
 pub fn save_json_state<T: Serialize>(path: &Path, value: &T) -> Result<(), StateFileError> {
-    if is_blocked(path) {
-        return Err(StateFileError::Blocked {
-            path: path.to_path_buf(),
-        });
-    }
-    assert_existing_target_readable(path)?;
-
     let mut payload = serde_json::to_vec_pretty(value).map_err(|source| StateFileError::Serialize {
         path: path.to_path_buf(),
         source,
     })?;
     payload.push(b'\n');
+    save_json_state_bytes(path, &payload)
+}
+
+/// Durably writes already-serialized bytes via sibling temp file, `sync_all`, atomic rename, and
+/// parent directory sync. Refuses to overwrite a path blocked by a failed load, an existing
+/// unreadable file, or an unresolved on-disk quarantine marker.
+pub fn save_json_state_bytes(path: &Path, payload: &[u8]) -> Result<(), StateFileError> {
+    if is_blocked(path) {
+        return Err(StateFileError::Blocked {
+            path: path.to_path_buf(),
+        });
+    }
+    // Durable fail-closed on save: an on-disk quarantine marker survives a restart, so even a
+    // fresh process refuses to recreate the live file until recovery removes the marker.
+    if let Some(quarantine_path) = find_quarantine_marker(path) {
+        mark_blocked(path);
+        return Err(StateFileError::UnresolvedQuarantine {
+            path: path.to_path_buf(),
+            quarantine_path,
+        });
+    }
+    assert_existing_target_readable(path)?;
 
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent).map_err(|source| StateFileError::Io {
@@ -319,7 +409,7 @@ pub fn save_json_state<T: Serialize>(path: &Path, value: &T) -> Result<(), State
             .write(true)
             .create_new(true)
             .open(&tmp_path)?;
-        file.write_all(&payload)?;
+        file.write_all(payload)?;
         file.sync_all()?;
         drop(file);
         fs::rename(&tmp_path, path)?;
@@ -440,6 +530,72 @@ mod tests {
         save_json_state(&path, &replacement).expect("save succeeds after clear_state_file_block");
         let reloaded: Option<SampleState> = load_json_state(&path).expect("reload saved state");
         assert_eq!(reloaded, Some(replacement));
+
+        fs::remove_dir_all(&dir).expect("cleanup temp dir");
+    }
+
+    #[test]
+    fn read_then_read_then_save_stays_fail_closed_until_recovery() {
+        let dir = temp_dir("readreadsave");
+        let path = dir.join("state.json");
+        fs::write(&path, b"{truncated").expect("write corrupt file");
+
+        // First read quarantines the corrupt file.
+        let err = load_json_state::<SampleState>(&path).expect_err("corrupt load fails");
+        assert!(matches!(err, StateFileError::Corrupt { .. }));
+        assert!(!path.exists(), "corrupt file moved aside");
+
+        // Second read must NOT collapse to a clean first-run Ok(None): the unresolved
+        // quarantine is durable and stays fail-closed.
+        let err2 = load_json_state::<SampleState>(&path).expect_err("second read stays blocked");
+        assert!(matches!(err2, StateFileError::UnresolvedQuarantine { .. }));
+
+        // Save is refused while the quarantine is unresolved (either the in-memory block from the
+        // failed load or the durable marker; both must refuse).
+        let replacement = SampleState { name: "x".into(), count: 1 };
+        let save_err = save_json_state(&path, &replacement).expect_err("save stays blocked");
+        assert!(
+            matches!(
+                save_err,
+                StateFileError::Blocked { .. } | StateFileError::UnresolvedQuarantine { .. }
+            ),
+            "save must be refused while quarantine is unresolved: {save_err:?}"
+        );
+        assert!(!path.exists(), "no live file is recreated before recovery");
+
+        // Explicit recovery clears the marker and unblocks saving.
+        clear_state_file_block(&path);
+        assert!(find_quarantine_marker(&path).is_none(), "recovery removes the marker");
+        save_json_state(&path, &replacement).expect("save succeeds after recovery");
+        let reloaded: Option<SampleState> = load_json_state(&path).expect("reload after recovery");
+        assert_eq!(reloaded, Some(replacement));
+
+        fs::remove_dir_all(&dir).expect("cleanup temp dir");
+    }
+
+    #[test]
+    fn restart_quarantine_marker_blocks_save_and_load() {
+        // Simulate a prior run's quarantine surviving a restart: the in-memory block is empty
+        // (fresh process) but the `.corrupt-*` marker remains on disk.
+        let dir = temp_dir("restart");
+        let path = dir.join("state.json");
+        fs::write(&dir.join("state.json.corrupt-1700000000000"), b"old corrupt bytes")
+            .expect("write quarantine marker");
+
+        // A fresh process (no prior load in this process) refuses to save over the durable marker.
+        let replacement = SampleState { name: "y".into(), count: 2 };
+        let save_err = save_json_state(&path, &replacement).expect_err("restart save blocked");
+        assert!(matches!(save_err, StateFileError::UnresolvedQuarantine { .. }));
+        assert!(!path.exists(), "live file must not be recreated across restart");
+
+        // A fresh-process load also sees the marker and refuses (not Ok(None) first-run).
+        let load_err = load_json_state::<SampleState>(&path).expect_err("restart load blocked");
+        assert!(matches!(load_err, StateFileError::UnresolvedQuarantine { .. }));
+
+        // Recovery unblocks.
+        clear_state_file_block(&path);
+        assert!(!dir.join("state.json.corrupt-1700000000000").exists());
+        save_json_state(&path, &replacement).expect("save after restart recovery");
 
         fs::remove_dir_all(&dir).expect("cleanup temp dir");
     }

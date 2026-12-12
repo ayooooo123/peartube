@@ -16,6 +16,7 @@ pub mod ipc_hrpc {
 pub mod keychain;
 pub mod liked_songs;
 pub mod media_source;
+pub mod download_state;
 pub mod mini_drag;
 pub mod playback;
 pub mod playback_continuity;
@@ -25,6 +26,7 @@ pub mod settings;
 pub mod soundfont;
 #[forbid(unsafe_code)]
 pub mod state_file;
+pub mod state_persistence;
 #[forbid(unsafe_code)]
 pub mod thumbhash;
 pub mod video_queue;

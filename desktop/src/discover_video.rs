@@ -199,6 +199,9 @@ impl PearTube {
             self.ext_video_quality = None;
         }
 
+        self.ext_video_seq = self.ext_video_seq.wrapping_add(1); // retire any in-flight resolve before every attempt (#5)
+        let seq = self.ext_video_seq;
+
         let Some(api_url) = self.status.as_ref().and_then(|s| s.api_url.clone()).filter(|u| !u.is_empty()) else {
             self.ext_video_loading = false;
             self.ext_video_error = Some("Local engine is still starting — try again in a moment.".into());
@@ -206,13 +209,12 @@ impl PearTube {
             return;
         };
 
-        self.ext_video_seq = self.ext_video_seq.wrapping_add(1);
-        let seq = self.ext_video_seq;
         let req_url = clean_url.clone();
         let req_source = source.filter(|s| !s.trim().is_empty());
         cx.notify();
 
         cx.spawn_in(window, async move |this, cx| {
+            let guard_url = req_url.clone(); // revoke if the detail moved on before completion (#5)
             let res = run_blocking(move || {
                 fetch_discover_watch(&api_url, &req_url, req_source.as_deref(), None, false)
             })
@@ -222,7 +224,9 @@ impl PearTube {
                 Err(err) => Err(err),
             };
             let _ = this.update_in(cx, |this, window, cx| {
-                if this.ext_video_seq != seq {
+                if this.ext_video_seq != seq
+                    || !matches!(&this.detail, Some(DetailView::ExternalVideo(url)) if url == &guard_url)
+                {
                     return;
                 }
                 this.ext_video_loading = false;
@@ -443,6 +447,7 @@ impl PearTube {
                 Err(err) => Err(err),
             };
             let _ = this.update_in(cx, |this, window, cx| {
+                // Async playback revoke (#5): only the still-current request may commit a player.
                 if this.video_queue_play_seq != seq {
                     return;
                 }
@@ -874,6 +879,7 @@ impl PearTube {
                             .label("Back")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if let Some((source, url, name)) = this.ext_video_return_channel.take() {
+                                    this.ext_video_seq = this.ext_video_seq.wrapping_add(1); // retire in-flight resolve (#5)
                                     this.detail = Some(DetailView::CreatorChannel { source, url, name });
                                     cx.notify();
                                 } else {
@@ -2188,3 +2194,4 @@ impl PearTube {
             )
     }
 }
+

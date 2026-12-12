@@ -80,7 +80,7 @@ fn main() {
     let channel = std::env::args().nth(1).expect(usage);
     let expected: usize = std::env::args().nth(2).and_then(|v| v.parse().ok()).expect(usage);
     let stream_secs: u64 = std::env::args().nth(3).and_then(|v| v.parse().ok()).unwrap_or(180);
-    let mut settings = Settings::load();
+    let mut settings = Settings::load().expect("load settings.json");
     if !settings.sources.iter().any(|s| s.key == channel) {
         let spec = serde_json::from_value(serde_json::json!({ "key": channel, "kind": "channel" })).expect("source spec");
         settings.add_or_update_source(spec);

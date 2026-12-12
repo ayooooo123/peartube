@@ -2548,6 +2548,9 @@ impl PearTube {
             self.fail("Local engine is still starting — wait a moment and try again.".into(), cx);
             return;
         };
+        self.external_play_busy_seq = self.external_play_busy_seq.wrapping_add(1);
+        let busy_owner = self.external_play_busy_seq;
+        self.external_play_busy_owner = Some(busy_owner);
         self.external_play_busy = true;
         self.clear_error(cx);
         cx.spawn_in(window, async move |this, cx| {
@@ -2559,7 +2562,13 @@ impl PearTube {
             .await
             .and_then(|r| r);
             let _ = this.update_in(cx, |this, window, cx| {
+                // Guard the entire completion by owner: a stale/canceled cast must neither clear a
+                // newer request's busy flag nor open a cast sheet (#7).
+                if this.external_play_busy_owner != Some(busy_owner) {
+                    return;
+                }
                 this.external_play_busy = false;
+                this.external_play_busy_owner = None;
                 match res {
                     Ok((entry, _ext_ctx)) => {
                         let target = this.pending_cast_for(&entry, 0);
@@ -2624,6 +2633,9 @@ impl PearTube {
             (Some(s), Some(e)) => format!("Loading {}…", format_episode_tag(s, e)),
             _ => format!("Loading {}…", meta.title),
         };
+        self.external_play_busy_seq = self.external_play_busy_seq.wrapping_add(1);
+        let busy_owner = self.external_play_busy_seq;
+        self.external_play_busy_owner = Some(busy_owner);
         self.external_play_busy = true;
         self.clear_error(cx);
         self.set_player_advancing(Some(loading_label), cx);
@@ -2641,10 +2653,17 @@ impl PearTube {
                 Err(err) => Err(err),
             };
             let _ = this.update_in(cx, |this, window, cx| {
-                if this.video_queue_play_seq != seq {
+                // Guard by owner first: a canceled/newer request must not act at all, and the owner
+                // retirement must run even when the queue seq moved on (e.g. close_player), so Play
+                // never stays disabled (#7).
+                if this.external_play_busy_owner != Some(busy_owner) {
                     return;
                 }
                 this.external_play_busy = false;
+                this.external_play_busy_owner = None;
+                if this.video_queue_play_seq != seq {
+                    return;
+                }
                 this.set_player_advancing(None, cx);
                 match outcome {
                     Ok((entry, ext_ctx)) => {
@@ -2673,6 +2692,8 @@ impl PearTube {
         self.hood_open = false;
         self.cast_modal = None;
         self.add_modal = None;
+        // A fresh picker supersedes any in-flight resolve/save from a previous one (#5).
+        self.sources_picker_seq = self.sources_picker_seq.wrapping_add(1);
         self.sources_picker = Some(SourcesPickerState {
             meta: meta.clone(),
             loading: true,
@@ -2719,6 +2740,9 @@ impl PearTube {
 
     pub fn close_sources_picker(&mut self, cx: &mut Context<Self>) {
         self.sources_picker = None;
+        // Closing the picker revokes any in-flight candidate resolve so it cannot start playback
+        // after the picker is gone (#5).
+        self.sources_picker_seq = self.sources_picker_seq.wrapping_add(1);
         cx.notify();
     }
 
@@ -2739,6 +2763,9 @@ impl PearTube {
             p.error = None;
             p.notice = None;
         }
+        // Each resolve supersedes any earlier one under the same picker (#5).
+        self.sources_picker_seq = self.sources_picker_seq.wrapping_add(1);
+        let resolve_seq = self.sources_picker_seq;
         cx.notify();
 
         cx.spawn_in(window, async move |this, cx| {
@@ -2754,6 +2781,10 @@ impl PearTube {
                 Err(err) => Err(err),
             };
             let _ = this.update_in(cx, |this, window, cx| {
+                // Revoked (picker dismissed, or a newer candidate chosen): do not start playback (#5).
+                if this.sources_picker_seq != resolve_seq || this.sources_picker.is_none() {
+                    return;
+                }
                 match outcome {
                     Ok((entry, ext_ctx)) => {
                         this.sources_picker = None;
@@ -2856,6 +2887,9 @@ impl PearTube {
             return;
         }
         play_entity.update(cx, |p, cx| p.set_external_save_state(true, None, None, cx));
+        // Weak handle (#8): the save must not keep a closed PlayScreen alive; skip the UI update
+        // if the player is gone by the time the request completes.
+        let weak = play_entity.downgrade();
 
         if ext.provider == "discover-video" {
             let title = ext.title.clone();
@@ -2867,6 +2901,7 @@ impl PearTube {
                 audio: false,
                 music: None,
             };
+            let weak = weak.clone();
             cx.spawn(async move |this, cx| {
                 let res = run_blocking(move || client.acquire(&req)).await;
                 let outcome = match res {
@@ -2881,15 +2916,19 @@ impl PearTube {
                             this.jobs.insert(0, job);
                             this.had_active_jobs = true;
                             this.ensure_jobs_poller(cx);
-                            play_entity.update(cx, |p, cx| {
-                                p.set_external_save_state(false, Some(msg.clone()), None, cx);
-                            });
+                            if let Some(play_entity) = weak.upgrade() {
+                                play_entity.update(cx, |p, cx| {
+                                    p.set_external_save_state(false, Some(msg.clone()), None, cx);
+                                });
+                            }
                             this.show_notice(msg.into(), cx);
                         }
                         Err(err) => {
-                            play_entity.update(cx, |p, cx| {
-                                p.set_external_save_state(false, None, Some(err.clone()), cx);
-                            });
+                            if let Some(play_entity) = weak.upgrade() {
+                                play_entity.update(cx, |p, cx| {
+                                    p.set_external_save_state(false, None, Some(err.clone()), cx);
+                                });
+                            }
                             this.fail(err, cx);
                         }
                     }
@@ -2928,16 +2967,20 @@ impl PearTube {
                         } else {
                             format!("Saving \"{}\" to your PearTube library.", saved.title)
                         };
-                        play_entity.update(cx, |p, cx| {
-                            p.set_external_save_state(false, Some(msg.clone()), None, cx);
-                        });
+                        if let Some(play_entity) = weak.upgrade() {
+                            play_entity.update(cx, |p, cx| {
+                                p.set_external_save_state(false, Some(msg.clone()), None, cx);
+                            });
+                        }
                         this.show_notice(msg.into(), cx);
                         this.refresh_jobs(cx);
                     }
                     Err(err) => {
-                        play_entity.update(cx, |p, cx| {
-                            p.set_external_save_state(false, None, Some(err.clone()), cx);
-                        });
+                        if let Some(play_entity) = weak.upgrade() {
+                            play_entity.update(cx, |p, cx| {
+                                p.set_external_save_state(false, None, Some(err.clone()), cx);
+                            });
+                        }
                         this.fail(err, cx);
                     }
                 }

@@ -1281,6 +1281,21 @@ test('nested media probe on Movie.2160p.AAC.mp4 never classifies as audio-only o
     ).error,
     'not playable on this device'
   )
+  // Extensionless stream with inferred H.264/AAC and client mimeType: "video/mp4" must retain MP4 container.
+  const extlessMp4Tok = sessions.registerToken(
+    { kind: 'http', url: 'https://debrid.example/stream/98765', filename: '' },
+    { candidate: { title: 'Movie 1080p H264 AAC' } }
+  )
+  const extlessRes = resolveForDevice(
+    enrichExternalCastPayload(
+      { url: `/v1/external/stream/${extlessMp4Tok}`, mimeType: 'video/mp4' },
+      sessions
+    ),
+    PROFILES.chromecast2ndGen
+  )
+  assert.equal(extlessRes.error, undefined)
+  assert.equal(extlessRes.container, 'mp4')
+  assert.equal(extlessRes.contentType, 'video/mp4')
 
   const m4aTok = sessions.registerToken(
     { kind: 'http', url: 'https://debrid.example/song.m4a', filename: 'song.m4a' },

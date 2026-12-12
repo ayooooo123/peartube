@@ -48,6 +48,7 @@ import com.peartube.app.LibraryCatalog
 import com.peartube.app.MUSIC_MOODS
 import com.peartube.app.MusicState
 import com.peartube.app.SavedSongRecord
+import com.peartube.app.SongCollectionReducer
 import com.peartube.app.SuggestedAlbum
 import com.peartube.app.SuggestedArtist
 import com.peartube.app.SuggestedSong
@@ -231,7 +232,7 @@ internal fun QuickPicksPagerSection(
     title: String,
     tracks: List<QuickPickTrack>,
     activeTrackId: String?,
-    likedIds: Set<String>,
+    likedSongs: List<SavedSongRecord>,
     loading: Boolean,
     showMoodPills: Boolean,
     selectedMood: String,
@@ -345,7 +346,13 @@ internal fun QuickPicksPagerSection(
                             QuickPickTrackRow(
                                 pick = pick,
                                 isPlaying = isPlaying,
-                                liked = pick.record.id in likedIds,
+                                liked = SongCollectionReducer.isLiked(
+                                    likedSongs,
+                                    pick.record.title,
+                                    pick.record.artist,
+                                    pick.record.entryKey,
+                                    pick.record.externalVideoId,
+                                ),
                                 onPlay = { onPlayTrack(flatIdx) },
                                 onToggleLike = { onToggleLike(pick.record) },
                                 onLongClick = onLongClickTrack?.let { cb -> { cb(pick) } },

@@ -427,10 +427,28 @@ class AudioStreamCacheTest {
         assertTrue("Restarting after stop must use a new playbackInstanceId", play2.state.playbackInstanceId > play1.state.playbackInstanceId)
         assertFalse(play2.state.playbackStarted)
 
-        // Active-track and library-ownership indicators must distinguish punctuation variants ("In the Flesh" vs "In the Flesh?").
+        // Active-track and library-ownership indicators must distinguish punctuation variants ("In the Flesh" vs "In the Flesh?"),
+        // and title buckets must match suffix-credited recordings ("Artist" / "Song - Artist, Guest") with ("Artist" / "Song (feat. Guest)").
         val plainOnlyCatalog = LibraryCatalog.build(listOf(plainEntry))
         assertTrue(plainOnlyCatalog.containsMatchingTrack("In the Flesh", "Pink Floyd"))
         assertFalse(plainOnlyCatalog.containsMatchingTrack("In the Flesh?", "Pink Floyd"))
+        val suffixDuetEntry = plainEntry.copy(
+            key = "lib-song-suffix-duet",
+            id = "album:test:s01e09",
+            music = MusicMeta(title = "Song - Artist, Guest", artist = "Artist"),
+        )
+        val suffixDuetCatalog = LibraryCatalog.build(listOf(suffixDuetEntry))
+        assertTrue(suffixDuetCatalog.containsMatchingTrack("Song (feat. Guest)", "Artist"))
+        val unicodeDecodeJson = """
+            {"version":1,"items":[
+              {"id":"sig:u1","title":"İKİ feat. V","artist":"Artist","playCount":1,"timestampMs":1000},
+              {"id":"sig:u2","title":"Song - Artist, Guest","artist":"Artist","playCount":2,"timestampMs":1200},
+              {"id":"sig:u3","title":"Song (feat. Guest)","artist":"Artist","playCount":3,"timestampMs":1500}
+            ]}
+        """.trimIndent()
+        val unicodeDecoded = SongCollectionReducer.decode(unicodeDecodeJson)
+        assertEquals(2, unicodeDecoded.size)
+        assertEquals(5, unicodeDecoded.first { it.title.startsWith("Song") }.playCount)
         val activePlainTrack = plainOnlyCatalog.allTracks.first().toTrackItem()
         assertTrue(isMatchingExternalTrack(activePlainTrack, YtmSongItem(videoId = "other123456", title = "In the Flesh", artist = "Pink Floyd")))
         assertFalse(isMatchingExternalTrack(activePlainTrack, YtmSongItem(videoId = "other123457", title = "In the Flesh?", artist = "Pink Floyd")))

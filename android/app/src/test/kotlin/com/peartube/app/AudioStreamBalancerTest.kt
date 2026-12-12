@@ -1062,6 +1062,48 @@ class AudioStreamBalancerTest {
         assertTrue(TrackMatchVerifier.isStrongMatch("Artist", "Artist (feat. Guest) - Song", "Artist", "Song (feat. Guest)", 200, 200))
         assertTrue(TrackMatchVerifier.isStrongMatch("Artist", "Artist (feat. Guest) - Song", "Artist", "Artist, Guest - Song", 200, 200))
         assertTrue(TrackMatchVerifier.isStrongMatch("Artist", "Artist, Guest - Song", "Artist", "Artist (feat. Guest) - Song", 200, 200))
+        // Duet target prefix must not match solo candidate, Unicode 'İ' expansion must not throw,
+        // single-linked artist with comma must match featured-only title requests, and title-only
+        // searches must allow legitimate artist names containing marker words ("Little Mix").
+        assertFalse(TrackMatchVerifier.isStrongMatch("Artist", "Artist, Guest - Song", "Artist", "Song", 200, 200))
+        assertFalse(TrackMatchVerifier.isStrongMatch("Artist", "Song", "Artist", "Artist, Guest - Song", 200, 200))
+        assertTrue(TrackMatchVerifier.isStrongMatch("Artist", "İKİ feat. V", "Artist", "İKİ feat. V", 200, 200))
+        assertTrue(TrackMatchVerifier.isStrongMatch("", "Black Magic", "Little Mix", "Black Magic", 211, 0))
+        assertFalse(TrackMatchVerifier.isStrongMatch("", "Black Magic", "Little Mix", "Black Magic (Remix)", 211, 0))
+        assertEquals(
+            "seeYouAg123" to true,
+            ExternalDiscoveryApi.pickBestMatchingCandidate(
+                candidates = listOf(
+                    ExternalDiscoveryApi.RankedTrackCandidate(
+                        videoId = "seeYouAg123",
+                        artist = "Tyler, The Creator",
+                        title = "See You Again (feat. Kali Uchis)",
+                        durationSec = 180,
+                        singleLinkedArtist = true,
+                    ),
+                ),
+                cleanArtist = "",
+                cleanTitle = "See You Again (feat. Kali Uchis)",
+                expectedDurationSec = 0,
+            ),
+        )
+        assertEquals(
+            null,
+            ExternalDiscoveryApi.pickBestMatchingCandidate(
+                candidates = listOf(
+                    ExternalDiscoveryApi.RankedTrackCandidate(
+                        videoId = "badbloodD12",
+                        artist = "Taylor Swift",
+                        title = "Taylor Swift, Kendrick Lamar - Bad Blood",
+                        durationSec = 200,
+                        singleLinkedArtist = true,
+                    ),
+                ),
+                cleanArtist = "",
+                cleanTitle = "Bad Blood",
+                expectedDurationSec = 0,
+            ),
+        )
         // Separate linked artist segments must all be collected, while a single linked artist with a
         // comma ("Tyler, The Creator") must still match title-only searches.
         val splitLinkedMeta = ExternalDiscoveryApi.extractYtmArtistMeta(

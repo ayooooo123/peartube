@@ -4468,13 +4468,19 @@ object ExternalDiscoveryApi {
                 if (seenSongs.add(watchVideoId)) {
                     val parts = subtitle.split("•").map { it.trim() }
                     val durText = parts.firstOrNull { DURATION_MMSS_RE.matches(it) }.orEmpty()
-                    val artistPart = parts.firstOrNull {
-                        it.isNotEmpty() &&
-                            !it.equals("Song", true) &&
-                            !it.equals("Video", true) &&
-                            !DURATION_MMSS_RE.matches(it) &&
-                            !PLAYS_OR_VIEWS_COUNT_RE.matches(it)
-                    }.orEmpty()
+                    val subtitleRuns = card.optJSONObject("subtitle")?.optJSONArray("runs")
+                    val artistMeta = subtitleRuns?.let { extractYtmArtistMeta(it) }
+                    val artistPart = if (subtitleRuns != null) {
+                        artistMeta?.artist.orEmpty()
+                    } else {
+                        parts.firstOrNull {
+                            it.isNotEmpty() &&
+                                !it.equals("Song", true) &&
+                                !it.equals("Video", true) &&
+                                !DURATION_MMSS_RE.matches(it) &&
+                                !PLAYS_OR_VIEWS_COUNT_RE.matches(it)
+                        }.orEmpty()
+                    }
                     val menuAlbumBrowseId = extractMenuAlbumBrowseId(card.optJSONObject("menu"))
                     songs.add(
                         0,
@@ -4482,10 +4488,12 @@ object ExternalDiscoveryApi {
                             videoId = watchVideoId,
                             title = cleanMediaTitle(title).ifBlank { title },
                             artist = cleanChannelName(artistPart),
+                            artistBrowseId = artistMeta?.browseId.orEmpty(),
                             albumBrowseId = menuAlbumBrowseId,
                             durationText = durText,
                             durationSecs = parseDurationTextSeconds(durText) ?: 0,
                             artUrl = thumb,
+                            singleLinkedArtist = artistMeta?.singleLinkedArtist == true,
                         ),
                     )
                 }

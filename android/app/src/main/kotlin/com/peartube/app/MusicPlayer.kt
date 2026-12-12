@@ -847,6 +847,8 @@ object MusicQueue {
             audioCodec = null,
             audioOutput = null,
             updatedAt = remote.updatedAt,
+            playbackInstanceId = cur.playbackInstanceId + 1L,
+            playbackStarted = false,
         )
     }
 

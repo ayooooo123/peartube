@@ -343,7 +343,6 @@ function enrichExternalCastEntry(entry, external) {
   }
   const { desc, raw } = primaryDesc
   const nextUrl = desc.hls && desc.url ? desc.url : desc.streamUrl || raw
-  const mergedContainer = desc.container || entry.container || undefined
   const clientMime = parseMimeType(entry.mimeType || entry.contentType)
   const rawCodecStr = String(entry.codec || '').trim()
   const lowerCodecStr = rawCodecStr.toLowerCase()
@@ -351,6 +350,14 @@ function enrichExternalCastEntry(entry, external) {
   const clientShorthand = isContainerOnlyShorthand
     ? null
     : inferFromShorthandCodec(rawCodecStr, raw)
+  const clientContainer =
+    entry.container ||
+    (clientMime.container && clientMime.container !== 'unknown' ? clientMime.container : '') ||
+    (clientShorthand?.container && clientShorthand.container !== 'unknown'
+      ? clientShorthand.container
+      : '') ||
+    (isContainerOnlyShorthand ? lowerCodecStr : '')
+  const mergedContainer = desc.container || clientContainer || undefined
   let shorthandVideo =
     clientShorthand?.video && clientShorthand.video !== 'none' ? clientShorthand.video : ''
   let shorthandAudio =

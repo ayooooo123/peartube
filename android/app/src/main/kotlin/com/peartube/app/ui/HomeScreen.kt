@@ -607,7 +607,7 @@ fun HomeScreen(
                     title = "Quick Picks",
                     tracks = quickPickTracks,
                     activeTrackId = activeTrackId,
-                    likedIds = likedIds,
+                    likedSongs = likedSongs,
                     loading = musicDiscoverLoading,
                     showMoodPills = false,
                     selectedMood = musicMood,
@@ -670,7 +670,13 @@ fun HomeScreen(
                         itemsIndexed(recentSongs.take(12), key = { _, s -> "rec-${s.id}" }) { idx, song ->
                             RecentSongShelfCard(
                                 song = song,
-                                liked = song.id in likedIds,
+                                liked = SongCollectionReducer.isLiked(
+                                    likedSongs,
+                                    song.title,
+                                    song.artist,
+                                    song.entryKey,
+                                    song.externalVideoId,
+                                ),
                                 isPlaying = song.id == activeTrackId,
                                 onPlay = {
                                     model.playSavedSongsList(

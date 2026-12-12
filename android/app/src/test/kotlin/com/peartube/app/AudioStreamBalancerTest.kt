@@ -727,6 +727,30 @@ class AudioStreamBalancerTest {
         assertFalse(TrackMatchVerifier.isStrongMatch("Linkin Park", "Faint", "Linkin Park", "Faint (Official Mash-Up)", 162, 162))
         assertFalse(TrackMatchVerifier.isStrongMatch("Linkin Park", "Faint", "Linkin Park", "Faint (Official Vocals Only)", 162, 162))
         assertFalse(TrackMatchVerifier.isStrongMatch("Daft Punk", "One More Time", "Daft Punk", "One More Time (Official Piano Version)", 320, 320))
+        assertFalse(TrackMatchVerifier.isStrongMatch("Daft Punk", "One More Time", "Daft Punk", "One More Time - Official Piano Version", 320, 320))
+        assertFalse(TrackMatchVerifier.isStrongMatch("Years & Years", "King", "Years", "King", 215, 215))
+        assertTrue(TrackMatchVerifier.isStrongMatch("Years & Years", "King", "Years & Years - Topic", "King", 215, 215))
+        // HLS master variant selection must skip low-bandwidth video-only variants and pick audio-bearing variants.
+        val videoOnlyMaster = """
+            #EXTM3U
+            #EXT-X-STREAM-INF:BANDWIDTH=128000,CODECS="avc1.42c01e"
+            video_only.m3u8
+            #EXT-X-STREAM-INF:BANDWIDTH=256000,CODECS="mp4a.40.2"
+            audio_aac.m3u8
+        """.trimIndent()
+        assertEquals(
+            "https://cdn.example/hls/audio_aac.m3u8",
+            AudioStreamCache.resolveHlsMasterAudioPlaylistUrl(videoOnlyMaster, "https://cdn.example/hls/master.m3u8"),
+        )
+        val silentOnlyMaster = """
+            #EXTM3U
+            #EXT-X-STREAM-INF:BANDWIDTH=128000,CODECS="avc1.42c01e"
+            video_only.m3u8
+        """.trimIndent()
+        assertEquals(
+            null,
+            AudioStreamCache.resolveHlsMasterAudioPlaylistUrl(silentOnlyMaster, "https://cdn.example/hls/master.m3u8"),
+        )
         assertFalse(TrackMatchVerifier.isStrongMatch("Bach", "Suite Part V", "Bach", "Suite Part X", 200, 200))
         assertTrue(TrackMatchVerifier.isStrongMatch("Bach", "Suite Part V", "Bach", "Suite Part V", 200, 200))
         assertFalse(TrackMatchVerifier.isStrongMatch("Bach", "Suite (Part A - Remastered)", "Bach", "Suite (Part B - Remastered)", 200, 200))

@@ -716,6 +716,34 @@ test('external stream sessions describe /v1/external/stream/ tokens for Chromeca
     assert.equal(expiredFmtRes.status, 404)
     assert.equal(receivedPayload, null)
 
+    // Expired external tokens inside qualities and streamingData collections must also return 404.
+    for (const badBody of [
+      {
+        host: '192.168.1.50',
+        qualities: [{ streamUrl: `/v1/external/stream/${'c'.repeat(48)}`, height: 720 }]
+      },
+      {
+        host: '192.168.1.50',
+        streamingData: {
+          formats: [{ url: `/v1/external/stream/${'b'.repeat(48)}`, mimeType: 'video/mp4' }]
+        }
+      },
+      {
+        host: '192.168.1.50',
+        streamingData: {
+          adaptiveFormats: [{ url: `/v1/external/stream/${'a'.repeat(48)}`, mimeType: 'audio/mp4' }]
+        }
+      }
+    ]) {
+      const badRes = await fetch(`http://127.0.0.1:${port}/v1/chromecast/play`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(badBody)
+      })
+      assert.equal(badRes.status, 404)
+      assert.equal(receivedPayload, null)
+    }
+
     // Expired external stream tokens must return 404 even when client supplies codec hints.
     receivedPayload = null
     const expiredRes = await fetch(`http://127.0.0.1:${port}/v1/chromecast/play`, {

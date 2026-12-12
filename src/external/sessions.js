@@ -308,5 +308,21 @@ export function enrichExternalCastPayload(payload, external) {
       formats: next.formats.map((f) => enrichExternalCastEntry(f, external))
     }
   }
+  if (Array.isArray(next.qualities)) {
+    next = {
+      ...next,
+      qualities: next.qualities.map((q) => enrichExternalCastEntry(q, external))
+    }
+  }
+  if (next.streamingData && typeof next.streamingData === 'object') {
+    const sd = { ...next.streamingData }
+    if (Array.isArray(sd.formats)) {
+      sd.formats = sd.formats.map((f) => enrichExternalCastEntry(f, external))
+    }
+    if (Array.isArray(sd.adaptiveFormats)) {
+      sd.adaptiveFormats = sd.adaptiveFormats.map((f) => enrichExternalCastEntry(f, external))
+    }
+    next = { ...next, streamingData: sd }
+  }
   return next
 }

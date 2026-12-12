@@ -394,6 +394,28 @@ internal object TrackMatchVerifier {
         return segs
     }
 
+    private fun matchesCoreCredits(
+        candSegs: List<String>,
+        coreTargetSegs: List<String>,
+        exactLen: Boolean,
+    ): Boolean {
+        if (coreTargetSegs.isEmpty()) return false
+        if (exactLen && candSegs.size != coreTargetSegs.size) return false
+        val used = BooleanArray(candSegs.size)
+        for (tSeg in coreTargetSegs) {
+            var matchedIdx = -1
+            for (i in candSegs.indices) {
+                if (!used[i] && stripTrailingChannelSuffixes(candSegs[i], tSeg) == tSeg) {
+                    matchedIdx = i
+                    break
+                }
+            }
+            if (matchedIdx < 0) return false
+            used[matchedIdx] = true
+        }
+        return true
+    }
+
     private fun inferArtistFromTitle(candTitle: String, coreTargetSegs: List<String>): String {
         if (coreTargetSegs.isEmpty()) return ""
         val cleanedTitle = stripNoiseParens(candTitle)
@@ -403,11 +425,11 @@ internal object TrackMatchVerifier {
             val left = cleanedTitle.substring(0, idx)
             val right = cleanedTitle.substring(idx + sep.length)
             val leftSegs = splitArtistSegments(left.lowercase(Locale.ROOT), false, true)
-            if (coreTargetSegs.all { t -> leftSegs.any { c -> stripTrailingChannelSuffixes(c, t) == t } }) {
+            if (matchesCoreCredits(leftSegs, coreTargetSegs, exactLen = false)) {
                 return left.trim()
             }
             val rightSegs = splitArtistSegments(right.lowercase(Locale.ROOT), false, true)
-            if (coreTargetSegs.all { t -> rightSegs.any { c -> stripTrailingChannelSuffixes(c, t) == t } }) {
+            if (matchesCoreCredits(rightSegs, coreTargetSegs, exactLen = false)) {
                 return right.trim()
             }
         }
@@ -433,11 +455,8 @@ internal object TrackMatchVerifier {
             ) {
                 return true
             }
-            if (coreTargetSegs.isEmpty()) return false
             val segSegs = splitArtistSegments(cleanedSegId, false, true)
-            return segSegs.size == coreTargetSegs.size && coreTargetSegs.all { tSeg ->
-                segSegs.any { cSeg -> stripTrailingChannelSuffixes(cSeg, tSeg) == tSeg }
-            }
+            return matchesCoreCredits(segSegs, coreTargetSegs, exactLen = true)
         }
         for (sep in TITLE_SEPARATORS) {
             val idx = candTitle.indexOf(sep)
@@ -527,9 +546,7 @@ internal object TrackMatchVerifier {
                     stripTrailingChannelSuffixes(candArtistId, targetArtistId) == targetArtistId
                 )
             val candSegs = splitArtistSegments(artistHaystack, candArtistEmpty, true)
-            val allCoreMatch = coreTargetSegs.isNotEmpty() && coreTargetSegs.all { tSeg ->
-                candSegs.any { cSeg -> stripTrailingChannelSuffixes(cSeg, tSeg) == tSeg }
-            }
+            val allCoreMatch = matchesCoreCredits(candSegs, coreTargetSegs, exactLen = false)
             if (!exactFullArtist && !allCoreMatch) return false
         }
 
@@ -577,19 +594,12 @@ internal object TrackMatchVerifier {
         if (targetParts != rawCandParts) return false
 
         val titleHits = targetTitleTokens.count { it in candTitleTokens }
-        val requiredTitleHits = if (targetTitleTokens.size <= 4) {
-            targetTitleTokens.size
-        } else {
-            ((targetTitleTokens.size * 85) + 99) / 100
-        }
-        if (titleHits < requiredTitleHits) return false
+        if (titleHits < targetTitleTokens.size) return false
 
+        // After edition cleanup and artist-prefix removal, reject any extra meaningful
+        // title token (e.g. "One More Time - Official Piano Version") so unparenthesized
+        // variants never substitute for the requested recording.
         val extraTitleTokens = candTitleTokens.count { it !in targetTitleSet }
-        val maxExtraTitle = when (targetTitleTokens.size) {
-            in 0..2 -> 0
-            in 3..4 -> 1
-            else -> (targetTitleTokens.size / 5).coerceIn(1, 2)
-        }
-        return extraTitleTokens <= maxExtraTitle
+        return extraTitleTokens == 0
     }
 }

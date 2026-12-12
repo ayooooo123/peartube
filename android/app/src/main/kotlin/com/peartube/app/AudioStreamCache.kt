@@ -727,6 +727,43 @@ class AudioStreamCache(
         private const val SRC_EXT = ".src"
         private val HLS_MAP_URI_RE = Regex("""URI="([^"]+)"""")
         private val HLS_BANDWIDTH_RE = Regex("""BANDWIDTH=(\d+)""", RegexOption.IGNORE_CASE)
+        private val HLS_CODECS_RE = Regex("""CODECS="([^"]+)"""", RegexOption.IGNORE_CASE)
+
+        private fun classifyHlsVariantCodecs(line: String): Int {
+            // Return tier: 0 = explicit audio-only, 1 = muxed audio+video, 2 = unspecified codecs,
+            // -1 = explicitly video-only (must not be picked for music playback).
+            val raw = HLS_CODECS_RE.find(line)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+            if (raw.isEmpty()) return 2
+            val codecs = raw.split(',').map { it.trim().lowercase(Locale.ROOT) }.filter { it.isNotEmpty() }
+            if (codecs.isEmpty()) return 2
+            val hasAudio = codecs.any { c ->
+                c.startsWith("mp4a") ||
+                    c.startsWith("opus") ||
+                    c.startsWith("ac-3") ||
+                    c.startsWith("ec-3") ||
+                    c.startsWith("mp3") ||
+                    c.startsWith("flac") ||
+                    c.startsWith("vorbis") ||
+                    c.startsWith("alac") ||
+                    c.startsWith("aac")
+            }
+            val hasVideo = codecs.any { c ->
+                c.startsWith("avc1") ||
+                    c.startsWith("avc3") ||
+                    c.startsWith("hvc1") ||
+                    c.startsWith("hev1") ||
+                    c.startsWith("dvh1") ||
+                    c.startsWith("dvhe") ||
+                    c.startsWith("vp09") ||
+                    c.startsWith("vp9") ||
+                    c.startsWith("vp08") ||
+                    c.startsWith("vp8") ||
+                    c.startsWith("av01") ||
+                    c.startsWith("mp4v")
+            }
+            if (!hasAudio) return -1
+            return if (!hasVideo) 0 else 1
+        }
         private val DISABLED_THIRD_PARTY_SOURCES = setOf("bandcamp", "soundcloud", "audius", "odysee")
         private val DISABLED_THIRD_PARTY_HOSTS = setOf(
             "bandcamp.com",
@@ -797,20 +834,28 @@ class AudioStreamCache(
             (defaultAudioUrl ?: autoselectAudioUrl ?: firstAudioUrl)?.let { return it }
 
             var bestVariantUrl: String? = null
+            var bestTier = Int.MAX_VALUE
             var bestBandwidth = Long.MAX_VALUE
             var i = 0
             while (i < lines.size) {
                 val line = lines[i]
                 if (line.startsWith("#EXT-X-STREAM-INF:", ignoreCase = true)) {
+                    val tier = classifyHlsVariantCodecs(line)
                     val bw = HLS_BANDWIDTH_RE.find(line)?.groupValues?.getOrNull(1)?.toLongOrNull()
                         ?: Long.MAX_VALUE
                     var j = i + 1
                     while (j < lines.size && lines[j].startsWith("#")) j++
                     if (j < lines.size) {
-                        val resolved = runCatching { URL(base, lines[j]).toString() }.getOrNull()
-                        if (resolved != null && (bestVariantUrl == null || bw < bestBandwidth)) {
-                            bestVariantUrl = resolved
-                            bestBandwidth = bw
+                        if (tier >= 0) {
+                            val resolved = runCatching { URL(base, lines[j]).toString() }.getOrNull()
+                            val isBetter = bestVariantUrl == null ||
+                                tier < bestTier ||
+                                (tier == bestTier && bw < bestBandwidth)
+                            if (resolved != null && isBetter) {
+                                bestVariantUrl = resolved
+                                bestTier = tier
+                                bestBandwidth = bw
+                            }
                         }
                         i = j + 1
                         continue

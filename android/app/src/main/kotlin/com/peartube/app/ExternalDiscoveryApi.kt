@@ -248,6 +248,7 @@ data class YtmSongItem(
     val durationSecs: Int = 0,
     val playsText: String = "",
     val artUrl: String = "",
+    val singleLinkedArtist: Boolean = false,
 )
 
 data class YtmAlbumSummary(
@@ -3144,6 +3145,7 @@ object ExternalDiscoveryApi {
         val artist: String,
         val title: String,
         val durationSec: Int,
+        val singleLinkedArtist: Boolean = false,
     )
 
     internal fun pickBestMatchingCandidate(
@@ -3167,6 +3169,7 @@ object ExternalDiscoveryApi {
                 candTitle = cand.title,
                 candDurationSec = cand.durationSec,
                 expectedDurationSec = expectedDurationSec,
+                candSingleLinkedArtist = cand.singleLinkedArtist,
             ) ?: return@forEachIndexed
             val exactRank = if (exactPunct) 0 else 1
             val durKnownRank = if (expectedDurationSec > 0 && cand.durationSec <= 0) 1 else 0
@@ -3209,6 +3212,7 @@ object ExternalDiscoveryApi {
                     artist = song.artist,
                     title = song.title,
                     durationSec = song.durationSecs,
+                    singleLinkedArtist = song.singleLinkedArtist,
                 )
             },
             cleanArtist = cleanArtist,
@@ -3370,9 +3374,15 @@ object ExternalDiscoveryApi {
         if (durationSecs < 45 || durationSecs > 1200) return null
 
         val shortBylineObj = r.optJSONObject("shortBylineText")
-        val shortByline = readYtText(shortBylineObj).trim()
-        val shortSeg = shortBylineObj?.optJSONArray("runs")?.let { extractYtmArtistSegment(it) }
-        val shortArtist = shortSeg?.first?.ifBlank { shortByline } ?: shortByline
+        val shortRuns = shortBylineObj?.optJSONArray("runs")
+        val shortSeg = shortRuns?.let { extractYtmArtistSegment(it) }
+        // Only fall back to unstructured simpleText when runs are absent; never resurrect a
+        // rejected non-artist navigation link from runs.
+        val shortArtist = if (shortRuns != null) {
+            shortSeg?.first.orEmpty()
+        } else {
+            readYtText(shortBylineObj).trim()
+        }
         val longRuns = r.optJSONObject("longBylineText")?.optJSONArray("runs")
         val longSeg = longRuns?.let { extractYtmArtistSegment(it) }
         val artist = when {
@@ -4589,10 +4599,17 @@ object ExternalDiscoveryApi {
         RegexOption.IGNORE_CASE,
     )
 
-    internal fun extractYtmArtistSegment(runs: JSONArray): Pair<String, String> {
+    internal data class YtmArtistMeta(
+        val artist: String,
+        val browseId: String,
+        val singleLinkedArtist: Boolean,
+    )
+
+    internal fun extractYtmArtistMeta(runs: JSONArray): YtmArtistMeta {
         data class Seg(
-            var hasArtistLink: Boolean = false,
-            var hasAlbumLink: Boolean = false,
+            var linkedArtistCount: Int = 0,
+            var hasUnlinkedNonspace: Boolean = false,
+            var hasNonArtistLink: Boolean = false,
             var firstBrowseId: String = "",
             val pieces: MutableList<String> = ArrayList(),
         )
@@ -4616,14 +4633,17 @@ object ExternalDiscoveryApi {
                 if (piece.isNotEmpty()) {
                     val cur = segments.last()
                     if (isArtistLink && piece.trim().isNotEmpty()) {
-                        cur.hasArtistLink = true
+                        cur.linkedArtistCount++
                         if (cur.firstBrowseId.isEmpty() && bid.isNotEmpty()) {
                             cur.firstBrowseId = bid
                         }
+                        cur.pieces.add(piece)
                     } else if (isNonArtistLink && piece.trim().isNotEmpty()) {
-                        cur.hasAlbumLink = true
+                        cur.hasNonArtistLink = true
+                    } else if (!isNonArtistLink) {
+                        if (piece.trim().isNotEmpty()) cur.hasUnlinkedNonspace = true
+                        cur.pieces.add(piece)
                     }
-                    cur.pieces.add(piece)
                 }
             }
         }
@@ -4643,24 +4663,45 @@ object ExternalDiscoveryApi {
             }
             return sb.toString().trim()
         }
+        val linkedTexts = ArrayList<String>()
+        var firstBrowseId = ""
+        var totalLinkedRuns = 0
+        var anyUnlinkedNonspace = false
         for (seg in segments) {
-            if (seg.hasArtistLink) {
+            if (seg.linkedArtistCount > 0) {
                 val joined = joinSeg(seg.pieces)
-                if (joined.isNotEmpty()) return joined to seg.firstBrowseId
+                if (joined.isNotEmpty()) {
+                    linkedTexts.add(joined)
+                    if (firstBrowseId.isEmpty() && seg.firstBrowseId.isNotEmpty()) {
+                        firstBrowseId = seg.firstBrowseId
+                    }
+                    totalLinkedRuns += seg.linkedArtistCount
+                    if (seg.hasUnlinkedNonspace) anyUnlinkedNonspace = true
+                }
             }
         }
+        if (linkedTexts.isNotEmpty()) {
+            return YtmArtistMeta(
+                artist = linkedTexts.joinToString(", "),
+                browseId = firstBrowseId,
+                singleLinkedArtist = totalLinkedRuns == 1 && !anyUnlinkedNonspace,
+            )
+        }
         for (seg in segments) {
-            if (seg.hasAlbumLink) continue
+            if (seg.hasNonArtistLink) continue
             val joined = joinSeg(seg.pieces)
             if (joined.isEmpty()) continue
             val low = joined.lowercase(Locale.ROOT)
             if (low == "song" || low == "video" || low == "single" || low == "ep") continue
             if (DURATION_MMSS_RE.matches(joined)) continue
             if (PLAYS_OR_VIEWS_COUNT_RE.matches(joined)) continue
-            return joined to ""
+            return YtmArtistMeta(artist = joined, browseId = "", singleLinkedArtist = false)
         }
-        return "" to ""
+        return YtmArtistMeta(artist = "", browseId = "", singleLinkedArtist = false)
     }
+
+    internal fun extractYtmArtistSegment(runs: JSONArray): Pair<String, String> =
+        extractYtmArtistMeta(runs).let { it.artist to it.browseId }
 
     internal fun parseYtmSongFromRow(
         r: JSONObject,
@@ -4673,6 +4714,7 @@ object ExternalDiscoveryApi {
         val flex = r.optJSONArray("flexColumns")
         var artist = ""
         var artistBrowseId = ""
+        var singleLinkedArtist = false
         var album = ""
         var albumBrowseId = ""
         var durationText = ""
@@ -4685,10 +4727,11 @@ object ExternalDiscoveryApi {
                     ?.optJSONObject("text")
                     ?.optJSONArray("runs") ?: continue
                 if (artist.isEmpty()) {
-                    val (parsedArtist, parsedBrowseId) = extractYtmArtistSegment(runs)
-                    if (parsedArtist.isNotEmpty() && (parsedBrowseId.isNotEmpty() || c == 1)) {
-                        artist = parsedArtist
-                        artistBrowseId = parsedBrowseId
+                    val artistMeta = extractYtmArtistMeta(runs)
+                    if (artistMeta.artist.isNotEmpty() && (artistMeta.browseId.isNotEmpty() || c == 1)) {
+                        artist = artistMeta.artist
+                        artistBrowseId = artistMeta.browseId
+                        singleLinkedArtist = artistMeta.singleLinkedArtist
                     }
                 }
                 for (i in 0 until runs.length()) {
@@ -4741,6 +4784,7 @@ object ExternalDiscoveryApi {
             durationSecs = parseDurationTextSeconds(durationText) ?: 0,
             playsText = playsText,
             artUrl = thumb,
+            singleLinkedArtist = singleLinkedArtist,
         )
     }
 

@@ -71,6 +71,7 @@ import com.peartube.app.YtmAlbumSummary
 import com.peartube.app.YtmArtistPage
 import com.peartube.app.YtmArtistSummary
 import com.peartube.app.YtmSongItem
+import com.peartube.app.SongCollectionReducer
 import com.peartube.app.canonicalSongId
 import com.peartube.app.fold
 import com.peartube.app.isMatchingExternalTrack
@@ -224,9 +225,6 @@ fun ExternalArtistDetailScreen(
     val topGlow = Color.hsl(hue.toFloat(), 0.52f, 0.24f, alpha = 0.36f)
     val localAlbums = remember(catalog.albums, displayName) {
         catalog.albumsByArtist(displayName)
-    }
-    val ownedTrackSignatures = remember(catalog.allTracks) {
-        catalog.allTracks.map { "${fold(it.artist)}|${fold(it.name)}" }.toHashSet()
     }
     val filteredSongs = remember(allSongs, songFilter) {
         val needle = fold(songFilter)
@@ -567,9 +565,14 @@ fun ExternalArtistDetailScreen(
                 }
                 itemsIndexed(displayedSongs, key = { idx, s -> "song-$idx-${s.videoId}" }) { idx, song ->
                     val artistName = song.artist.ifBlank { displayName }
-                    val inLibrary = "${fold(artistName)}|${fold(song.title)}" in ownedTrackSignatures
-                    val songId = canonicalSongId(song.title, artistName, externalVideoId = song.videoId)
+                    val inLibrary = catalog.containsMatchingTrack(song.title, artistName)
                     val activeKey = isMatchingExternalTrack(musicState.currentTrack, song, fallbackArtist = displayName)
+                    val songLiked = SongCollectionReducer.isLiked(
+                        likedSongs,
+                        song.title,
+                        artistName,
+                        externalVideoId = song.videoId,
+                    )
                     YtmSongListRow(
                         song = song,
                         indexLabel = null,
@@ -577,7 +580,7 @@ fun ExternalArtistDetailScreen(
                         isActive = activeKey,
                         isBuffering = activeKey && musicState.buffering && musicState.playing,
                         isPlaying = activeKey && musicState.playing,
-                        liked = songId in likedIds,
+                        liked = songLiked,
                         onToggleLike = { model.toggleLikeYtmSong(song, fallbackArtist = displayName) },
                         onPlay = {
                             model.playYtmSongList(displayedSongs, startIndex = idx, sourceLabel = displayName, shuffleOn = false)
@@ -758,12 +761,11 @@ fun ExternalAlbumDetailScreen(
     val seed = remember(displayArtist, displayTitle) { sleeveHash("${fold(displayArtist)}\n${fold(displayTitle)}") }
     val hue = remember(seed) { (((seed % 360L).toInt()) + 360) % 360 }
     val topGlow = Color.hsl(hue.toFloat(), 0.54f, 0.24f, alpha = 0.36f)
-    val ownedTrackSignatures = remember(catalog.allTracks) {
-        catalog.allTracks.map { "${fold(it.artist)}|${fold(it.name)}" }.toHashSet()
-    }
     val allTracks = page?.tracks.orEmpty()
-    val ownedCount = remember(allTracks, ownedTrackSignatures) {
-        allTracks.count { t -> "${fold(t.artist)}|${fold(t.title)}" in ownedTrackSignatures }
+    val ownedCount = remember(allTracks, catalog, displayArtist) {
+        allTracks.count { t ->
+            catalog.containsMatchingTrack(t.title, t.artist.ifBlank { displayArtist })
+        }
     }
     val extProvenance = remember(allTracks.size, ownedCount) {
         buildExternalAlbumProvenance(
@@ -957,9 +959,14 @@ fun ExternalAlbumDetailScreen(
             val tracks = page?.tracks.orEmpty()
             itemsIndexed(tracks, key = { idx, t -> "trk-$idx-${t.videoId}" }) { idx, song ->
                 val artistName = song.artist.ifBlank { displayArtist }
-                val inLibrary = "${fold(artistName)}|${fold(song.title)}" in ownedTrackSignatures
-                val songId = canonicalSongId(song.title, artistName, externalVideoId = song.videoId)
+                val inLibrary = catalog.containsMatchingTrack(song.title, artistName)
                 val isActive = isMatchingExternalTrack(musicState.currentTrack, song, fallbackArtist = displayArtist)
+                val songLiked = SongCollectionReducer.isLiked(
+                    likedSongs,
+                    song.title,
+                    artistName,
+                    externalVideoId = song.videoId,
+                )
                 YtmSongListRow(
                     song = song,
                     indexLabel = (idx + 1).toString().padStart(2, '0'),
@@ -967,7 +974,7 @@ fun ExternalAlbumDetailScreen(
                     isActive = isActive,
                     isBuffering = isActive && musicState.buffering && musicState.playing,
                     isPlaying = isActive && musicState.playing,
-                    liked = songId in likedIds,
+                    liked = songLiked,
                     onToggleLike = { model.toggleLikeYtmSong(song, fallbackArtist = displayArtist) },
                     onPlay = {
                         model.playYtmSongList(tracks, startIndex = idx, sourceLabel = displayTitle, shuffleOn = false)
@@ -1438,8 +1445,14 @@ fun TrackDetailActionSheet(
             externalVideoId = target.videoId,
         )
     }
-    val isLiked = remember(likedSongs, songId) {
-        songId.isNotBlank() && likedSongs.any { it.id == songId }
+    val isLiked = remember(likedSongs, target, effectiveArtist) {
+        SongCollectionReducer.isLiked(
+            likedSongs,
+            title = target.title,
+            artist = effectiveArtist,
+            entryKey = target.entryKey,
+            externalVideoId = target.videoId,
+        )
     }
     val isArtistFollowed = remember(favoriteArtists, target.artistBrowseId, effectiveArtist) {
         effectiveArtist.isNotBlank() && favoriteArtists.any { it.matches(target.artistBrowseId, effectiveArtist) }

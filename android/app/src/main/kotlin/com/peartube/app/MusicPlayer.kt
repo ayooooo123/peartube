@@ -1136,11 +1136,19 @@ class MusicPlayerController(
         if (cur.playing && handle != 0L && openedKey == track.key) return
         onStartingMusic()
         pendingRemoteState = null
-        val resumed = cur.copy(pausedForVideo = false, finished = false, playing = true, error = null, updatedAt = System.currentTimeMillis())
+        val h = handle
+        val alreadyOpen = h != 0L && openedKey == track.key
+        val resumed = cur.copy(
+            pausedForVideo = false,
+            finished = false,
+            playing = true,
+            playbackStarted = alreadyOpen,
+            error = null,
+            updatedAt = System.currentTimeMillis(),
+        )
         _state.value = resumed
         persist(resumed)
-        val h = handle
-        if (h != 0L && openedKey == track.key) {
+        if (alreadyOpen) {
             runCatching { NativePlayer.play(h) }
             onPlaybackActiveChanged(true)
             ensurePolling(h)
@@ -1822,6 +1830,9 @@ class MusicPlayerController(
                     }
                     handle = opened
                     openedKey = track.key
+                    val startedState = _state.value.copy(playbackStarted = true)
+                    _state.value = startedState
+                    persist(startedState)
                     ensurePolling(opened)
                     schedulePrefetchUpcoming()
                 }

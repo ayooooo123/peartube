@@ -427,8 +427,11 @@ class AudioStreamCacheTest {
         assertTrue("Restarting after stop must use a new playbackInstanceId", play2.state.playbackInstanceId > play1.state.playbackInstanceId)
         assertFalse(play2.state.playbackStarted)
 
-        // Active-track indicator must distinguish punctuation variants ("In the Flesh" vs "In the Flesh?").
-        val activePlainTrack = LibraryCatalog.build(listOf(plainEntry)).allTracks.first().toTrackItem()
+        // Active-track and library-ownership indicators must distinguish punctuation variants ("In the Flesh" vs "In the Flesh?").
+        val plainOnlyCatalog = LibraryCatalog.build(listOf(plainEntry))
+        assertTrue(plainOnlyCatalog.containsMatchingTrack("In the Flesh", "Pink Floyd"))
+        assertFalse(plainOnlyCatalog.containsMatchingTrack("In the Flesh?", "Pink Floyd"))
+        val activePlainTrack = plainOnlyCatalog.allTracks.first().toTrackItem()
         assertTrue(isMatchingExternalTrack(activePlainTrack, YtmSongItem(videoId = "other123456", title = "In the Flesh", artist = "Pink Floyd")))
         assertFalse(isMatchingExternalTrack(activePlainTrack, YtmSongItem(videoId = "other123457", title = "In the Flesh?", artist = "Pink Floyd")))
     }

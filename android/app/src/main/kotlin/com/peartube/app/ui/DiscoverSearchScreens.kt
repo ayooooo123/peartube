@@ -3907,14 +3907,7 @@ fun SearchScreen(
     val libraryCount = matchedFilms.size + matchedAlbums.size + matchedTracks.size + matchedClips.size
     val hasLibraryHits = libraryCount > 0
     fun isSongInLibrary(song: com.peartube.app.YtmSongItem): Boolean =
-        catalog.candidateTracksForTitle(song.title, song.artist).any { row ->
-            TrackMatchVerifier.evaluateMatch(
-                targetArtist = song.artist,
-                targetTitle = song.title,
-                candArtist = row.artist,
-                candTitle = row.name,
-            ) == true
-        }
+        catalog.containsMatchingTrack(song.title, song.artist)
     val musicCatalogMatch = rawYtmSearch.query.equals(activeQuery, ignoreCase = true)
     val musicResult = remember(rawYtmSearch, musicCatalogMatch, activeQuery) {
         if (musicCatalogMatch) SearchRanking.rankMusicResult(activeQuery, rawYtmSearch)

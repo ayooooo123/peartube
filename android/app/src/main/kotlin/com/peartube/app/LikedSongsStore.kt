@@ -478,16 +478,30 @@ object SongCollectionReducer {
         val obj = JSONObject(raw)
         val arr = obj.optJSONArray("items") ?: return emptyList()
         val out = ArrayList<SavedSongRecord>(arr.length())
+        val byId = HashMap<String, Int>(arr.length())
+        val byTitleBucket = HashMap<String, MutableList<Int>>(arr.length())
         for (i in 0 until arr.length()) {
             val item = arr.optJSONObject(i)?.let(SavedSongRecord::fromJson) ?: continue
-            val existingIdx = out.indexOfFirst { existing ->
-                matchesRecord(existing, item.id, item.title, item.artist)
+            val buckets = canonicalLibraryTitleKeys(item.title, item.artist)
+            var existingIdx = byId[item.id]?.takeIf { idx ->
+                matchesRecord(out[idx], item.id, item.title, item.artist)
+            } ?: -1
+            if (existingIdx < 0) {
+                outer@ for (bucket in buckets) {
+                    val candidates = byTitleBucket[bucket] ?: continue
+                    for (idx in candidates) {
+                        if (matchesRecord(out[idx], item.id, item.title, item.artist)) {
+                            existingIdx = idx
+                            break@outer
+                        }
+                    }
+                }
             }
             if (existingIdx >= 0) {
                 val prev = out[existingIdx]
                 val newer = if (item.timestampMs > prev.timestampMs) item else prev
                 val older = if (item.timestampMs > prev.timestampMs) prev else item
-                out[existingIdx] = newer.copy(
+                val merged = newer.copy(
                     id = prev.id,
                     artUrl = newer.artUrl.ifBlank { older.artUrl },
                     album = newer.album.ifBlank { older.album },
@@ -499,8 +513,19 @@ object SongCollectionReducer {
                     playCount = prev.playCount.coerceAtLeast(1) + item.playCount.coerceAtLeast(1),
                     durationSecs = if (newer.durationSecs > 0) newer.durationSecs else older.durationSecs,
                 )
+                out[existingIdx] = merged
+                byId.putIfAbsent(item.id, existingIdx)
+                for (bucket in buckets) {
+                    val list = byTitleBucket.getOrPut(bucket) { ArrayList(2) }
+                    if (existingIdx !in list) list.add(existingIdx)
+                }
             } else {
+                val newIdx = out.size
                 out.add(item)
+                byId.putIfAbsent(item.id, newIdx)
+                for (bucket in buckets) {
+                    byTitleBucket.getOrPut(bucket) { ArrayList(2) }.add(newIdx)
+                }
             }
         }
         out

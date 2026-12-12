@@ -1058,6 +1058,92 @@ class AudioStreamBalancerTest {
         assertFalse(TrackMatchVerifier.isStrongMatch("", "Bad Blood", "Taylor Swift (with Kendrick Lamar)", "Bad Blood", 200, 0))
         assertTrue(TrackMatchVerifier.isStrongMatch("Artist (feat. Guest)", "Artist - Song", "Artist", "Song (feat. Guest)", 200, 200))
         assertTrue(TrackMatchVerifier.isStrongMatch("Artist", "Song (feat. Guest)", "Artist (feat. Guest)", "Artist - Song", 200, 200))
+        assertTrue(TrackMatchVerifier.isStrongMatch("Artist", "Song (feat. Guest)", "Artist", "Artist (feat. Guest) - Song", 200, 200))
+        assertTrue(TrackMatchVerifier.isStrongMatch("Artist", "Artist (feat. Guest) - Song", "Artist", "Song (feat. Guest)", 200, 200))
+        assertTrue(TrackMatchVerifier.isStrongMatch("Artist", "Artist (feat. Guest) - Song", "Artist", "Artist, Guest - Song", 200, 200))
+        assertTrue(TrackMatchVerifier.isStrongMatch("Artist", "Artist, Guest - Song", "Artist", "Artist (feat. Guest) - Song", 200, 200))
+        // Separate linked artist segments must all be collected, while a single linked artist with a
+        // comma ("Tyler, The Creator") must still match title-only searches.
+        val splitLinkedMeta = ExternalDiscoveryApi.extractYtmArtistMeta(
+            org.json.JSONArray(
+                """[
+                    {"text":"Song"},
+                    {"text":" • "},
+                    {"text":"Taylor Swift","navigationEndpoint":{"browseEndpoint":{"browseId":"UC1111111111111111111111","browseEndpointContextSupportedConfigs":{"browseEndpointContextMusicConfig":{"pageType":"MUSIC_PAGE_TYPE_ARTIST"}}}}},
+                    {"text":" • "},
+                    {"text":"Kendrick Lamar","navigationEndpoint":{"browseEndpoint":{"browseId":"UC2222222222222222222222","browseEndpointContextSupportedConfigs":{"browseEndpointContextMusicConfig":{"pageType":"MUSIC_PAGE_TYPE_ARTIST"}}}}},
+                    {"text":" • "},
+                    {"text":"3:20"}
+                ]""",
+            ),
+        )
+        assertEquals("Taylor Swift, Kendrick Lamar", splitLinkedMeta.artist)
+        assertFalse(splitLinkedMeta.singleLinkedArtist)
+        val tylerMeta = ExternalDiscoveryApi.extractYtmArtistMeta(
+            org.json.JSONArray(
+                """[
+                    {"text":"Tyler, The Creator","navigationEndpoint":{"browseEndpoint":{"browseId":"UC3333333333333333333333","browseEndpointContextSupportedConfigs":{"browseEndpointContextMusicConfig":{"pageType":"MUSIC_PAGE_TYPE_ARTIST"}}}}},
+                    {"text":" • "},
+                    {"text":"3:10"}
+                ]""",
+            ),
+        )
+        assertEquals("Tyler, The Creator", tylerMeta.artist)
+        assertTrue(tylerMeta.singleLinkedArtist)
+        assertEquals(
+            "earfquake12" to true,
+            ExternalDiscoveryApi.pickBestMatchingCandidate(
+                candidates = listOf(
+                    ExternalDiscoveryApi.RankedTrackCandidate(
+                        videoId = "earfquake12",
+                        artist = tylerMeta.artist,
+                        title = "EARFQUAKE",
+                        durationSec = 190,
+                        singleLinkedArtist = tylerMeta.singleLinkedArtist,
+                    ),
+                ),
+                cleanArtist = "",
+                cleanTitle = "EARFQUAKE",
+                expectedDurationSec = 0,
+            ),
+        )
+        // Three-artist lead-position mismatch must reject symmetrically in both directions.
+        assertFalse(TrackMatchVerifier.isStrongMatch("A, B feat. C", "Song", "A", "B, A, C - Song", 200, 200))
+        assertFalse(TrackMatchVerifier.isStrongMatch("A", "B, A, C - Song", "A, B feat. C", "Song", 200, 200))
+        assertTrue(TrackMatchVerifier.isStrongMatch("A, B feat. C", "Song", "A", "A, B, C - Song", 200, 200))
+        assertTrue(TrackMatchVerifier.isStrongMatch("A", "A, B, C - Song", "A, B feat. C", "Song", 200, 200))
+        // Consecutive X tokens and title-only multi-artist candidates must match native rules.
+        assertTrue(TrackMatchVerifier.isStrongMatch("Lil Nas X x Billy Ray Cyrus", "Old Town Road", "Lil Nas X, Billy Ray Cyrus", "Old Town Road", 157, 157))
+        assertFalse(TrackMatchVerifier.isStrongMatch("", "Bad Blood", "Taylor Swift, Kendrick Lamar", "Bad Blood", 200, 0))
+        // Radio shortBylineText containing only a non-artist nav link must not resurrect rejected text,
+        // and mixed artist+non-artist segments must drop the non-artist link piece.
+        val navLinkRadioJson = """
+            {
+              "contents": [
+                {
+                  "playlistPanelVideoRenderer": {
+                    "videoId": "radNav12345",
+                    "title": { "runs": [ { "text": "Song" } ] },
+                    "lengthText": { "runs": [ { "text": "3:20" } ] },
+                    "shortBylineText": {
+                      "runs": [
+                        { "text": "V", "navigationEndpoint": { "watchPlaylistEndpoint": { "playlistId": "OLAK5uy_test" } } }
+                      ]
+                    },
+                    "longBylineText": {
+                      "runs": [
+                        { "text": "Real Artist", "navigationEndpoint": { "browseEndpoint": { "browseId": "UC1111111111111111111111", "browseEndpointContextSupportedConfigs": { "browseEndpointContextMusicConfig": { "pageType": "MUSIC_PAGE_TYPE_ARTIST" } } } } },
+                        { "text": " Mix", "navigationEndpoint": { "watchPlaylistEndpoint": { "playlistId": "OLAK5uy_test" } } }
+                      ]
+                    }
+                  }
+                }
+              ]
+            }
+        """.trimIndent()
+        val navRadioTracks = ExternalDiscoveryApi.parseYouTubeRadioNext(navLinkRadioJson)
+        assertEquals(1, navRadioTracks.size)
+        assertEquals("Real Artist", navRadioTracks[0].artist)
         assertTrue(
             TrackMatchVerifier.isStrongMatch(
                 "Kendrick Lamar, Taylor Swift",

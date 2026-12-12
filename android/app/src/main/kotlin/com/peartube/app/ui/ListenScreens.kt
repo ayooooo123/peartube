@@ -84,6 +84,7 @@ import com.peartube.app.buildArtists
 import com.peartube.app.MUSIC_MOODS
 import com.peartube.app.SuggestedSong
 import com.peartube.app.buildTrackRows
+import com.peartube.app.SongCollectionReducer
 import com.peartube.app.canonicalSongId
 import com.peartube.app.downloadingLabel
 import com.peartube.app.fold
@@ -886,11 +887,16 @@ fun ListenScreen(
                             modifier = Modifier.fillMaxSize(),
                         ) {
                             itemsIndexed(tracks, key = { idx, row -> "${row.entry.key}-$idx" }) { idx, row ->
-                                val rowId = canonicalSongId(row.name, row.artist, entryKey = row.entry.key)
+                                val rowLiked = SongCollectionReducer.isLiked(
+                                    likedSongs,
+                                    row.name,
+                                    row.artist,
+                                    entryKey = row.entry.key,
+                                )
                                 FlatTrackRow(
                                     row = row,
                                     isPlaying = row.entry.key == activeKey,
-                                    liked = rowId in likedIds,
+                                    liked = rowLiked,
                                     onToggleLike = { model.toggleLikeTrackRow(row) },
                                     onPlay = {
                                         val items = tracks.map { it.toTrackItem() }
@@ -932,10 +938,16 @@ fun ListenScreen(
                     ) {
                         itemsIndexed(songs.take(20), key = { _, s -> "disc-trk-${s.id}" }) { idx, song ->
                             val songId = canonicalSongId(song.title, song.artist, entryKey = "discover:${song.id}")
+                            val songLiked = SongCollectionReducer.isLiked(
+                                likedSongs,
+                                song.title,
+                                song.artist,
+                                entryKey = "discover:${song.id}",
+                            )
                             ListenDiscoverSongRow(
                                 song = song,
                                 isPlaying = songId == activeTrackId,
-                                liked = songId in likedIds,
+                                liked = songLiked,
                                 onToggleLike = { model.toggleLikeSuggestedSong(song) },
                                 onPlay = {
                                     model.playSuggestedSongsList(
@@ -1401,7 +1413,12 @@ fun AlbumDetailScreen(
                         }
                     }
                     val rowTrack = trackItems[idx]
-                    val rowLiked = canonicalSongId(rowTrack.title, rowTrack.artist, entryKey = rowTrack.key) in likedIds
+                    val rowLiked = SongCollectionReducer.isLiked(
+                        likedSongs,
+                        rowTrack.title,
+                        rowTrack.artist,
+                        entryKey = rowTrack.key,
+                    )
                     LikeSongButton(
                         liked = rowLiked,
                         onToggle = { model.toggleLikeTrack(rowTrack) },
@@ -1736,11 +1753,16 @@ fun ArtistDetailScreen(
             }
 
             itemsIndexed(visibleTracks, key = { idx, row -> "${row.entry.key}-$idx" }) { idx, row ->
-                val rowId = canonicalSongId(row.name, row.artist, entryKey = row.entry.key)
+                val rowLiked = SongCollectionReducer.isLiked(
+                    likedSongs,
+                    row.name,
+                    row.artist,
+                    entryKey = row.entry.key,
+                )
                 FlatTrackRow(
                     row = row,
                     isPlaying = row.entry.key == activeKey,
-                    liked = rowId in likedIds,
+                    liked = rowLiked,
                     onToggleLike = { model.toggleLikeTrackRow(row) },
                     onPlay = {
                         // Rule 13: Plays the artist's visible tracks list from this row.

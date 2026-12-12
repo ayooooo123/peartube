@@ -133,6 +133,16 @@ data class LibraryCatalog(
         return seen.toList()
     }
 
+    fun containsMatchingTrack(title: String, artist: String): Boolean =
+        candidateTracksForTitle(title, artist).any { row ->
+            TrackMatchVerifier.evaluateMatch(
+                targetArtist = artist,
+                targetTitle = title,
+                candArtist = row.artist,
+                candTitle = row.name,
+            ) == true
+        }
+
     fun tileByKey(key: String): LibraryTile? = tiles.firstOrNull { it.key == key }
     fun albumByKey(key: String): LibraryTile? = albums.firstOrNull { it.key == key }
     fun artistByKey(key: String): ArtistGroup? = artists.firstOrNull { it.key == key }

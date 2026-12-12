@@ -77,3 +77,22 @@ export function createAccountFlush(ctx, { canFlush, put, del }) {
 
   return { scheduleFlush }
 }
+
+export function announceAccountWakeup(accountWakeup, accountBee) {
+  if (!accountWakeup || !accountBee) return
+  const hint = [{ key: accountBee.local.key, length: accountBee.local.length }]
+  for (const session of accountWakeup.getSessions(accountBee.key, {
+    discoveryKey: accountBee.discoveryKey
+  })) {
+    for (const peer of session.peers) {
+      try {
+        session.announce(peer, hint)
+        // ast-grep-ignore: js-no-empty-catch -- wakeup announce is best-effort
+      } catch {}
+    }
+    try {
+      session.broadcastLookup()
+      // ast-grep-ignore: js-no-empty-catch -- wakeup broadcast is best-effort
+    } catch {}
+  }
+}

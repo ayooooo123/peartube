@@ -2,11 +2,14 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { randomBytes } from 'node:crypto'
 import { Readable } from 'node:stream'
-import { appendFileSync, existsSync, mkdtempSync, readFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import b4a from 'b4a'
+import CoreStorage from 'hypercore-storage'
 import createTestnet from 'hyperdht/testnet.js'
 import { createNode } from '../src/index.js'
+import { LOCAL_DB_CF } from '../src/node/local-db.js'
 import { createMediaSessionManager } from '../src/media-session.js'
 
 const tmp = () => mkdtempSync(join(tmpdir(), 'peartube-offline-albums-test-'))
@@ -108,28 +111,40 @@ test('vault-configured client keeps followed downloaded album visible and playab
   await relay.close()
   relay = null
 
-  // Verify privacy invariant: no plaintext catalog-cache.json exists, and catalog-cache.enc is ciphertext.
+  // Verify privacy invariant: no plaintext catalog-cache.json exists, and local-db CF holds ciphertext.
   assert.equal(
     existsSync(join(phoneDir, 'catalog-cache.json')),
     false,
     'plaintext catalog-cache.json must not exist when vault is configured'
   )
-  const encPath = join(phoneDir, 'catalog-cache.enc')
+  const inspectCs = new CoreStorage(join(phoneDir, 'corestore'), { columnFamilies: [LOCAL_DB_CF] })
+  await inspectCs.ready()
+  let cfRaw = ''
+  try {
+    const cf = inspectCs.rocks.columnFamily(LOCAL_DB_CF)
+    const buf = await cf.get(b4a.from(`catalog/ch/${relayChannel}`))
+    assert.ok(
+      buf,
+      'encrypted catalog/ch/<key> must be persisted in local-db when vault is configured'
+    )
+    cfRaw = b4a.toString(buf)
+    const env = JSON.parse(cfRaw)
+    assert.equal(env.version, 1)
+    assert.equal(typeof env.nonce, 'string')
+    assert.equal(typeof env.ct, 'string')
+    await cf.close()
+  } finally {
+    await inspectCs.close()
+  }
   assert.equal(
-    existsSync(encPath),
-    true,
-    'encrypted catalog-cache.enc must be persisted when vault is configured'
-  )
-  const encRaw = readFileSync(encPath, 'utf8')
-  assert.equal(
-    encRaw.includes('System of a Down'),
+    cfRaw.includes('System of a Down'),
     false,
-    'catalog-cache.enc must not contain plaintext artist names'
+    'local-db catalog entry must not contain plaintext artist names'
   )
   assert.equal(
-    encRaw.includes('Toxicity'),
+    cfRaw.includes('Toxicity'),
     false,
-    'catalog-cache.enc must not contain plaintext album names'
+    'local-db catalog entry must not contain plaintext album names'
   )
 
   // Cold-restart phone completely OFFLINE (relay is dead, no bootstrap peers) with vault locked first, then unlock.

@@ -12,6 +12,7 @@ import { join, resolve, sep } from 'node:path'
 import { Readable } from 'streamx'
 import { makeApply, makeIsTrusted } from '../apply.js'
 import { HEX64, decodeOp, isSystemViewKey } from '../protocol.js'
+import { LOCAL_DB_CF } from './local-db.js'
 import { createVaultManager } from '../vault.js'
 import { readJsonState, writeJsonState } from '../state-file.js'
 
@@ -310,7 +311,9 @@ async function migrateLegacyDir(ctx, legacyDir, existing, migratedChannels, forc
   const founded = readFoundedFromDir(legacyDir)
   const coreStorage = new CoreStorage(
     csDir,
-    ctx.opts.worklet ? WORKLET_READ_STORAGE_OPTS : undefined
+    ctx.opts.worklet
+      ? { ...WORKLET_READ_STORAGE_OPTS, columnFamilies: [LOCAL_DB_CF] }
+      : { columnFamilies: [LOCAL_DB_CF] }
   )
   const oldStore = new Corestore(coreStorage)
   let hadFailure = false

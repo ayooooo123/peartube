@@ -7,6 +7,7 @@ import os from 'node:os'
 import { join } from 'node:path'
 import { unlinkSync } from 'node:fs'
 import { logger } from '#logger'
+import { LOCAL_DB_CF } from './local-db.js'
 import { inspectStorageBreakdown } from './storage-breakdown.js'
 
 Hypercore.enable(Hypercore.SMALL_WANTS)
@@ -63,9 +64,10 @@ export async function createStorage(ctx) {
         partitionPinningTier: 0,
         unpartitionedPinningTier: 0,
         optimizeFiltersForMemory: true,
-        treeCache: { maxSize: 512 }
+        treeCache: { maxSize: 512 },
+        columnFamilies: [LOCAL_DB_CF]
       }
-    : undefined
+    : { columnFamilies: [LOCAL_DB_CF] }
   let coreStorage = new CoreStorage(csDir, storageOpts)
   let store = new Corestore(coreStorage, { suspend: true })
   try {

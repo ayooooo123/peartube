@@ -4,10 +4,12 @@ import { cleanText, parseUri } from '../protocol.js'
 import { makeApply, makeIsTrusted } from '../apply.js'
 import { applied } from './channel.js'
 import { createCatalogCache } from './catalog-cache.js'
+import { createDebouncedLock, createSyncLimiter } from './runtime-guards.js'
 import {
   applyDiffChanges,
   diffChannelView,
   indexChannelRecords,
+  runSourceRotationPass,
   scanChannelView,
   viewHeadInfo
 } from './sources-view.js'
@@ -33,8 +35,11 @@ export async function createSources(ctx) {
   }
 
   const catalogCache = createCatalogCache(ctx, { storage, extraSources, registerCachedKeys })
+  await catalogCache.ready()
   const flushCatalogCache = catalogCache.flush
   const scheduleCatalogSave = catalogCache.scheduleSave
+  const syncLimiter = ctx.guards?.syncLimiter || createSyncLimiter(isWorklet ? 2 : 4)
+  const ownsSyncLimiter = !ctx.guards?.syncLimiter
 
   const registerKey = (blobs, scopeId) => ctx.replication.registerKey(blobs, scopeId)
 
@@ -48,7 +53,7 @@ export async function createSources(ctx) {
     src.viewFork = head.fork
     src.hydrated = true
     src.syncedAt = Date.now()
-    scheduleCatalogSave()
+    scheduleCatalogSave(src.key)
     if (bumped) ctx.channel.bumpView()
     if (prevVer >= 0 && (prevVer !== head.length || prevKey !== head.key || prevFork !== head.fork))
       ctx.update()
@@ -118,7 +123,7 @@ export async function createSources(ctx) {
       if (canDiff) {
         let diffOps = null
         try {
-          diffOps = await diffChannelView(snap, src.viewVersion, currentViewKey)
+          diffOps = await diffChannelView(snap, src.viewVersion, currentViewKey, ctx.backoff)
         } catch (err) {
           // Sparse followers or peers missing historical view blocks at `prevVersion` can hit
           // BLOCK_NOT_AVAILABLE or REQUEST_TIMEOUT on the diff; fall through to a clean full scan.
@@ -135,7 +140,7 @@ export async function createSources(ctx) {
 
       let scan
       try {
-        scan = await scanChannelView(snap, src.key, registerKey)
+        scan = await scanChannelView(snap, src.key, registerKey, ctx.backoff)
       } catch (err) {
         if (err?.code !== 'REQUEST_TIMEOUT') throw err
         src.cachedRev = -1
@@ -156,12 +161,18 @@ export async function createSources(ctx) {
     }
   }
 
-  function refreshSourceCache(src, opts = {}) {
-    if (!src?.bee || ctx.life.closing) return Promise.resolve()
-    const run = () => runRefreshSourceCache(src, opts)
-    const next = src.refreshGate.then(run, run)
-    src.refreshGate = next.catch(() => {})
-    return next
+  async function refreshSourceCache(src, opts = {}) {
+    if (!src?.bee || ctx.life.closing) return
+    if (opts.force) src.pendingForceRefresh = true
+    const acquired = await src.refreshLock.lock()
+    if (!acquired) return
+    try {
+      const force = Boolean(opts.force || src.pendingForceRefresh)
+      src.pendingForceRefresh = false
+      await runRefreshSourceCache(src, { ...opts, force })
+    } finally {
+      src.refreshLock.unlock()
+    }
   }
 
   function ensureSourceRecord(key, alias = '') {
@@ -184,7 +195,8 @@ export async function createSources(ctx) {
       viewFork: -1,
       hydrated: false,
       keysRegistered: false,
-      refreshGate: Promise.resolve(),
+      refreshLock: createDebouncedLock(),
+      pendingForceRefresh: false,
       touchedAt: 0,
       syncedAt: 0,
       entries: [],
@@ -380,6 +392,7 @@ export async function createSources(ctx) {
     const src = extraSources.get(k)
     if (!src) return { removed: false }
     extraSources.delete(k)
+    src.refreshLock.destroy()
     catalogCache.deleteChannel(k)
     scheduleCatalogSave()
     if (src.opening) await src.opening.catch(() => {})
@@ -445,31 +458,14 @@ export async function createSources(ctx) {
       if (!rotatingSources && !ctx.life.suspended) {
         rotatingSources = true
         try {
-          const prevEpoch = ctx.channel.viewEpoch()
-          // An awake channel nobody asks again keeps the view it woke with, and a frozen view
-          // serves blob keys its publisher already repointed (a video that never loads).
-          for (const s of [...extraSources.values()]) {
-            if (ctx.life.closing) break
-            if (s.bee && !s.closing) await refreshSourceCache(s, { force: true }).catch(() => {})
-          }
-          // Dormant channels take their turn even under the cap: a phone follows one channel,
-          // so the cap is never reached there and this was the only path that ever woke it.
-          const dormant = []
-          for (const s of extraSources.values()) {
-            if (!s.bee && !s.opening && !s.closing) dormant.push(s)
-          }
-          dormant.sort((a, b) => {
-            if (a.hydrated === b.hydrated) return a.syncedAt - b.syncedAt
-            return a.hydrated ? 1 : -1
+          await runSourceRotationPass({
+            ctx,
+            extraSources,
+            activeSourceCap,
+            syncLimiter,
+            refreshSourceCache,
+            wakeSource
           })
-          const budget =
-            extraSources.size > activeSourceCap ? Math.min(2, activeSourceCap) : dormant.length
-          for (const s of dormant.slice(0, budget)) {
-            if (ctx.life.closing) break
-            const bee = await wakeSource(s.key, { touch: false })
-            if (bee) await refreshSourceCache(s).catch(() => {})
-          }
-          if (ctx.channel.viewEpoch() !== prevEpoch && !ctx.life.closing) ctx.update()
         } finally {
           rotatingSources = false
         }
@@ -484,7 +480,9 @@ export async function createSources(ctx) {
   async function close() {
     clearTimeout(sourceRotateTimer)
     sourceRotateTimer = null
-    catalogCache.close()
+    if (ownsSyncLimiter) syncLimiter.destroy()
+    for (const s of extraSources.values()) s.refreshLock.destroy()
+    await catalogCache.close()
     for (const s of extraSources.values()) {
       if (s.opening) await s.opening.catch(() => {})
       if (s.closing) await s.closing.catch(() => {})
@@ -500,7 +498,7 @@ export async function createSources(ctx) {
     flushCatalogCache,
     scheduleCatalogSave,
     indexChannelRecords,
-    scanChannelView: (view, viaKey) => scanChannelView(view, viaKey, registerKey),
+    scanChannelView: (view, viaKey) => scanChannelView(view, viaKey, registerKey, ctx.backoff),
     refreshSourceCache,
     wakeSource,
     addSource,

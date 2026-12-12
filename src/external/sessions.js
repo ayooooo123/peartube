@@ -224,3 +224,89 @@ export function createStreamSessions({ onRelease = null } = {}) {
     clearAll
   }
 }
+
+const CAST_URL_KEYS = ['url', 'mediaUrl', 'source', 'streamUrl', 'directUrl']
+
+function mergeExternalTrackList(tracks, fallbackTrack) {
+  if (!fallbackTrack) return tracks
+  if (!Array.isArray(tracks) || tracks.length === 0) return [fallbackTrack]
+  return tracks.map((t, i) => {
+    if (i !== 0 || !t || typeof t !== 'object') return t
+    const merged = { ...t }
+    if (!merged.codec && fallbackTrack.codec) merged.codec = fallbackTrack.codec
+    if (!merged.height && fallbackTrack.height) merged.height = fallbackTrack.height
+    return merged
+  })
+}
+
+function enrichExternalCastEntry(entry, external) {
+  if (!entry || typeof entry !== 'object') return entry
+  const tokenHits = []
+  for (const key of CAST_URL_KEYS) {
+    const raw = String(entry[key] || '').trim()
+    const match = /\/v1\/external\/stream\/([^/?#]+)/i.exec(raw)
+    if (match) tokenHits.push({ key, raw, token: match[1] })
+  }
+  if (tokenHits.length === 0) return entry
+  let primaryDesc = null
+  for (const hit of tokenHits) {
+    const desc =
+      typeof external?.describeStreamToken === 'function'
+        ? external.describeStreamToken(hit.token)
+        : null
+    if (!desc) {
+      throw Object.assign(new Error('External stream token expired or not found'), {
+        status: 404
+      })
+    }
+    if (!primaryDesc) primaryDesc = { desc, raw: hit.raw }
+  }
+  const { desc, raw } = primaryDesc
+  let mergedMedia = entry.media
+  if (mergedMedia && typeof mergedMedia === 'object') {
+    const fbVideo = desc.video ? { codec: desc.video, height: desc.height || 0 } : null
+    const fbAudio = desc.audio ? { codec: desc.audio } : null
+    mergedMedia = {
+      ...mergedMedia,
+      format: desc.container || mergedMedia.format || undefined,
+      video: mergeExternalTrackList(mergedMedia.video, fbVideo),
+      audio: mergeExternalTrackList(mergedMedia.audio, fbAudio)
+    }
+  }
+  const nextUrl = desc.hls && desc.url ? desc.url : desc.streamUrl || raw
+  const merged = {
+    ...entry,
+    url: nextUrl,
+    media: mergedMedia,
+    container: desc.container || entry.container || undefined,
+    video: entry.video || desc.video || undefined,
+    audio: entry.audio || desc.audio || undefined,
+    height: entry.height || desc.height || undefined,
+    hls: Boolean(desc.hls),
+    contentType: desc.contentType || entry.contentType || undefined
+  }
+  for (const hit of tokenHits) {
+    merged[hit.key] = nextUrl
+  }
+  const hasMeta = Boolean(
+    merged.media || merged.container || merged.video || merged.audio || merged.contentType
+  )
+  if (!hasMeta) {
+    throw Object.assign(new Error('Unsupported or undescribed external stream'), {
+      status: 422
+    })
+  }
+  return merged
+}
+
+export function enrichExternalCastPayload(payload, external) {
+  if (!payload || typeof payload !== 'object') return payload
+  let next = enrichExternalCastEntry(payload, external)
+  if (Array.isArray(next.formats)) {
+    next = {
+      ...next,
+      formats: next.formats.map((f) => enrichExternalCastEntry(f, external))
+    }
+  }
+  return next
+}

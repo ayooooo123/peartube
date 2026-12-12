@@ -6,11 +6,23 @@ import { PROFILES } from './device-profile.js'
 const HLS_URL_RE = /\.m3u8(\?|$|&|#)/i
 const TIMELINE_RE = /^timeline-/i
 
-export function normalizeContainer (raw, url = '', hls = false) {
-  const s = String(raw || '').trim().toLowerCase()
-  if (s === 'mp4' || s === 'm4v' || s === 'm4a' || s === 'video/mp4' || s === 'audio/mp4') return 'mp4'
+export function normalizeContainer(raw, url = '', hls = false) {
+  const s = String(raw || '')
+    .trim()
+    .toLowerCase()
+  if (s === 'mp4' || s === 'm4v' || s === 'm4a' || s === 'video/mp4' || s === 'audio/mp4')
+    return 'mp4'
   if (s === 'webm' || s === 'video/webm' || s === 'audio/webm') return 'webm'
-  if (s === 'ts' || s === 'm2ts' || s === 'mp2t' || s === 'mpegts' || s === 'video/mp2t' || s === 'hls' || s === 'm3u8') return 'ts'
+  if (
+    s === 'ts' ||
+    s === 'm2ts' ||
+    s === 'mp2t' ||
+    s === 'mpegts' ||
+    s === 'video/mp2t' ||
+    s === 'hls' ||
+    s === 'm3u8'
+  )
+    return 'ts'
   if (s === 'mkv' || s === 'matroska' || s === 'video/x-matroska') return 'mkv'
   if (s === 'mov' || s === 'video/quicktime') return 'mov'
   if (s === 'avi' || s === 'video/x-msvideo') return 'avi'
@@ -22,9 +34,12 @@ export function normalizeContainer (raw, url = '', hls = false) {
     pathname = new URL(url, 'http://localhost').pathname.toLowerCase()
   } catch (err) {
     void err
-    pathname = String(url || '').split('?')[0].toLowerCase()
+    pathname = String(url || '')
+      .split('?')[0]
+      .toLowerCase()
   }
-  if (pathname.endsWith('.mp4') || pathname.endsWith('.m4v') || pathname.endsWith('.m4a')) return 'mp4'
+  if (pathname.endsWith('.mp4') || pathname.endsWith('.m4v') || pathname.endsWith('.m4a'))
+    return 'mp4'
   if (pathname.endsWith('.webm')) return 'webm'
   if (pathname.endsWith('.mkv')) return 'mkv'
   if (pathname.endsWith('.ts') || pathname.endsWith('.m2ts')) return 'ts'
@@ -34,8 +49,10 @@ export function normalizeContainer (raw, url = '', hls = false) {
   return 'unknown'
 }
 
-export function normalizeVideoCodec (raw) {
-  const s = String(raw || '').trim().toLowerCase()
+export function normalizeVideoCodec(raw) {
+  const s = String(raw || '')
+    .trim()
+    .toLowerCase()
   if (!s || s === 'none') return 'none'
   if (/avc1|avc\b|h\.?264|x264/.test(s)) return 'h264'
   if (/vp0?9/.test(s)) return 'vp9'
@@ -45,8 +62,10 @@ export function normalizeVideoCodec (raw) {
   return 'unknown'
 }
 
-export function normalizeAudioCodec (raw) {
-  const s = String(raw || '').trim().toLowerCase()
+export function normalizeAudioCodec(raw) {
+  const s = String(raw || '')
+    .trim()
+    .toLowerCase()
   if (!s || s === 'none') return 'none'
   if (/mp4a\.6b|mp3|mpeg/.test(s)) return 'mp3'
   if (/mp4a|aac/.test(s)) return 'aac'
@@ -59,7 +78,7 @@ export function normalizeAudioCodec (raw) {
   return 'unknown'
 }
 
-function parseMimeType (mimeType) {
+function parseMimeType(mimeType) {
   const raw = String(mimeType || '').trim()
   if (!raw) return { container: 'unknown', video: '', audio: '', isAudioMime: false, hls: false }
   const [basePart] = raw.split(';')
@@ -86,16 +105,20 @@ function parseMimeType (mimeType) {
   return { container, video, audio, isAudioMime, hls }
 }
 
-function inferFromShorthandCodec (codecStr, url) {
-  const s = String(codecStr || '').trim().toLowerCase()
+function inferFromShorthandCodec(codecStr, url) {
+  const s = String(codecStr || '')
+    .trim()
+    .toLowerCase()
   if (!s) return null
   if (s === 'h264+aac') return { container: 'mp4', video: 'h264', audio: 'aac', hls: false }
   if (s === 'vp9+opus') return { container: 'webm', video: 'vp9', audio: 'opus', hls: false }
   if (s === 'av1+opus') return { container: 'webm', video: 'av1', audio: 'opus', hls: false }
-  if (s === 'mpegts' || s === 'hls-ts' || s === 'hls') return { container: 'ts', video: 'h264', audio: 'aac', hls: true }
+  if (s === 'mpegts' || s === 'hls-ts' || s === 'hls')
+    return { container: 'ts', video: 'h264', audio: 'aac', hls: true }
   if (s === 'mp4') return { container: 'mp4', video: 'h264', audio: 'aac', hls: false }
   if (s === 'webm') return { container: 'webm', video: 'vp9', audio: 'opus', hls: false }
-  if (s === 'aac' || s === 'm4a') return { container: 'mp4', video: 'none', audio: 'aac', hls: false }
+  if (s === 'aac' || s === 'm4a')
+    return { container: 'mp4', video: 'none', audio: 'aac', hls: false }
   if (s === 'opus') return { container: 'webm', video: 'none', audio: 'opus', hls: false }
   if (s.includes('+')) {
     const [vPart, aPart] = s.split('+')
@@ -107,7 +130,7 @@ function inferFromShorthandCodec (codecStr, url) {
   return null
 }
 
-function isHlsFormat (f, url, mimeInfo) {
+function isHlsFormat(f, url, mimeInfo) {
   if (f?.hls === true) return true
   const proto = String(f?.proto || f?.protocol || '').toLowerCase()
   if (proto === 'hls' || proto === 'm3u8' || proto === 'm3u8_native') return true
@@ -116,7 +139,7 @@ function isHlsFormat (f, url, mimeInfo) {
   return HLS_URL_RE.test(url)
 }
 
-function inferCodecsFromFilename (url) {
+function inferCodecsFromFilename(url) {
   let name = ''
   try {
     name = decodeURIComponent(new URL(url, 'http://localhost').pathname.split('/').pop() || '')
@@ -141,7 +164,7 @@ function inferCodecsFromFilename (url) {
   return { video, audio }
 }
 
-function contentTypeFor (container, audioOnly, hls) {
+function contentTypeFor(container, audioOnly, hls) {
   if (hls) return 'application/x-mpegURL'
   if (container === 'mp4') return audioOnly ? 'audio/mp4' : 'video/mp4'
   if (container === 'webm') return audioOnly ? 'audio/webm' : 'video/webm'
@@ -150,7 +173,7 @@ function contentTypeFor (container, audioOnly, hls) {
   return 'application/octet-stream'
 }
 
-function normalizeSingleFormat (f, preferRelayUrl = false) {
+function normalizeSingleFormat(f, preferRelayUrl = false) {
   if (!f || typeof f !== 'object') return null
   if (TIMELINE_RE.test(String(f.id || ''))) return null
   const url = preferRelayUrl
@@ -159,7 +182,12 @@ function normalizeSingleFormat (f, preferRelayUrl = false) {
   if (!url) return null
 
   const mimeInfo = parseMimeType(f.mimeType || f.contentType)
-  if (String(f.mimeType || f.contentType || '').toLowerCase().startsWith('image/')) return null
+  if (
+    String(f.mimeType || f.contentType || '')
+      .toLowerCase()
+      .startsWith('image/')
+  )
+    return null
   const shorthand = inferFromShorthandCodec(f.codec, url)
   const hls = isHlsFormat(f, url, mimeInfo) || Boolean(shorthand?.hls)
 
@@ -176,12 +204,21 @@ function normalizeSingleFormat (f, preferRelayUrl = false) {
   let audio = 'none'
   if (f.acodec !== undefined && f.acodec !== '') audio = normalizeAudioCodec(f.acodec)
   else if (f.audio !== undefined && f.audio !== '') audio = normalizeAudioCodec(f.audio)
-  else if (f.audioCodec !== undefined && f.audioCodec !== '') audio = normalizeAudioCodec(f.audioCodec)
+  else if (f.audioCodec !== undefined && f.audioCodec !== '')
+    audio = normalizeAudioCodec(f.audioCodec)
   else if (mimeInfo.audio) audio = mimeInfo.audio
   else if (shorthand?.audio) audio = shorthand.audio
 
   // If a raw format gave a video container without explicit codec strings (e.g. direct URL or simple metadata).
-  if (!f.vcodec && !f.acodec && !f.video && !f.audio && !mimeInfo.video && !mimeInfo.audio && !shorthand) {
+  if (
+    !f.vcodec &&
+    !f.acodec &&
+    !f.video &&
+    !f.audio &&
+    !mimeInfo.video &&
+    !mimeInfo.audio &&
+    !shorthand
+  ) {
     const hints = inferCodecsFromFilename(url)
     if (mimeInfo.isAudioMime || url.toLowerCase().endsWith('.m4a')) {
       video = 'none'
@@ -206,7 +243,10 @@ function normalizeSingleFormat (f, preferRelayUrl = false) {
   const itag = Number(f.itag ?? f.id) || 0
   const audioOnly = video === 'none' && audio !== 'none'
   const protocol = hls ? 'hls' : 'http'
-  const contentType = String(f.contentType || '').split(';')[0].trim() || contentTypeFor(container, audioOnly, hls)
+  const contentType =
+    String(f.contentType || '')
+      .split(';')[0]
+      .trim() || contentTypeFor(container, audioOnly, hls)
 
   let formatId = ''
   if (f.id != null) formatId = String(f.id)
@@ -230,41 +270,44 @@ function normalizeSingleFormat (f, preferRelayUrl = false) {
   }
 }
 
-function normalizeFromMediaProbe (source, preferRelayUrl) {
+function normalizeFromMediaProbe(source, preferRelayUrl) {
   const url = preferRelayUrl
     ? String(source.streamUrl || source.url || source.directUrl || '').trim()
     : String(source.url || source.directUrl || source.streamUrl || '').trim()
   if (!url) return []
   const m = source.media
-  const container = normalizeContainer(m.format || source.container || source.contentType, url, false)
+  const hls = Boolean(source.hls)
+  const container = normalizeContainer(m.format || source.container || source.contentType, url, hls)
   const vTrack = Array.isArray(m.video) && m.video[0] ? m.video[0] : null
   const aTrack = Array.isArray(m.audio) && m.audio[0] ? m.audio[0] : null
   const video = vTrack ? normalizeVideoCodec(vTrack.codec) : 'none'
   const audio = aTrack ? normalizeAudioCodec(aTrack.codec) : 'none'
   const height = Number(vTrack?.height || source.height) || 0
   const audioOnly = video === 'none' && audio !== 'none'
-  return [{
-    id: String(source.id || ''),
-    itag: 0,
-    url,
-    container,
-    video,
-    audio,
-    height,
-    fps: Number(vTrack?.fps || source.fps) || 0,
-    bitrate: Number(source.bitrate) || 0,
-    hls: false,
-    protocol: 'http',
-    audioOnly,
-    contentType: contentTypeFor(container, audioOnly, false),
-    headers: source.headers || null
-  }]
+  return [
+    {
+      id: String(source.id || ''),
+      itag: 0,
+      url,
+      container,
+      video,
+      audio,
+      height,
+      fps: Number(vTrack?.fps || source.fps) || 0,
+      bitrate: Number(source.bitrate) || 0,
+      hls,
+      protocol: hls ? 'hls' : 'http',
+      audioOnly,
+      contentType: contentTypeFor(container, audioOnly, hls),
+      headers: source.headers || null
+    }
+  ]
 }
 
-function collectCandidates (source, preferRelayUrl) {
+function collectCandidates(source, preferRelayUrl) {
   if (!source) return []
   if (Array.isArray(source)) {
-    return source.map(f => normalizeSingleFormat(f, preferRelayUrl)).filter(Boolean)
+    return source.map((f) => normalizeSingleFormat(f, preferRelayUrl)).filter(Boolean)
   }
   if (typeof source === 'string') {
     const one = normalizeSingleFormat({ url: source }, preferRelayUrl)
@@ -277,11 +320,12 @@ function collectCandidates (source, preferRelayUrl) {
   if (Array.isArray(source.formats)) raw.push(...source.formats)
   if (source.streamingData) {
     if (Array.isArray(source.streamingData.formats)) raw.push(...source.streamingData.formats)
-    if (Array.isArray(source.streamingData.adaptiveFormats)) raw.push(...source.streamingData.adaptiveFormats)
+    if (Array.isArray(source.streamingData.adaptiveFormats))
+      raw.push(...source.streamingData.adaptiveFormats)
   }
   if (Array.isArray(source.qualities)) raw.push(...source.qualities)
   if (raw.length > 0) {
-    return raw.map(f => normalizeSingleFormat(f, preferRelayUrl)).filter(Boolean)
+    return raw.map((f) => normalizeSingleFormat(f, preferRelayUrl)).filter(Boolean)
   }
   if (source.url || source.directUrl || source.streamUrl) {
     const one = normalizeSingleFormat(source, preferRelayUrl)
@@ -290,7 +334,7 @@ function collectCandidates (source, preferRelayUrl) {
   return []
 }
 
-function fpsPreference (height, fps, maxHeight) {
+function fpsPreference(height, fps, maxHeight) {
   if (maxHeight <= 1080 && height >= 1080) {
     if (fps <= 31) return 3
     if (fps <= 61) return 2
@@ -302,13 +346,15 @@ function fpsPreference (height, fps, maxHeight) {
 
 const byHeight = (a, b) => (b.height || 0) - (a.height || 0)
 
-function rankVideo (profile) {
+function rankVideo(profile) {
   return (a, b) => {
     const hDiff = (b.height || 0) - (a.height || 0)
     if (hDiff !== 0) return hDiff
     const hlsDiff = Number(a.hls) - Number(b.hls)
     if (hlsDiff !== 0) return hlsDiff
-    const fpsDiff = fpsPreference(b.height, b.fps, profile.maxHeight) - fpsPreference(a.height, a.fps, profile.maxHeight)
+    const fpsDiff =
+      fpsPreference(b.height, b.fps, profile.maxHeight) -
+      fpsPreference(a.height, a.fps, profile.maxHeight)
     if (fpsDiff !== 0) return fpsDiff
     const mp4Diff = Number(b.container === 'mp4') - Number(a.container === 'mp4')
     if (mp4Diff !== 0) return mp4Diff
@@ -318,7 +364,7 @@ function rankVideo (profile) {
   }
 }
 
-function rankAudio (a, b) {
+function rankAudio(a, b) {
   const itag140Diff = Number(b.itag === 140) - Number(a.itag === 140)
   if (itag140Diff !== 0) return itag140Diff
   const aacHiA = a.audio === 'aac' && a.bitrate >= 96_000 ? 1 : 0
@@ -329,7 +375,7 @@ function rankAudio (a, b) {
   return (b.bitrate || 0) - (a.bitrate || 0)
 }
 
-function summarizeFormats (candidates) {
+function summarizeFormats(candidates) {
   const seen = new Set()
   const out = []
   for (const c of candidates) {
@@ -347,7 +393,7 @@ function summarizeFormats (candidates) {
   return out
 }
 
-function isCompatibleVideo (c, profile) {
+function isCompatibleVideo(c, profile) {
   if (c.hls && !profile.hls) return false
   if (!profile.containers.includes(c.container)) return false
   if (!profile.video.includes(c.video)) return false
@@ -356,14 +402,14 @@ function isCompatibleVideo (c, profile) {
   return true
 }
 
-function isCompatibleAudio (c, profile) {
+function isCompatibleAudio(c, profile) {
   if (c.hls && !profile.hls) return false
   if (!profile.containers.includes(c.container)) return false
   if (!profile.audio.includes(c.audio)) return false
   return true
 }
 
-function formatSuccess (picked) {
+function formatSuccess(picked) {
   return {
     url: picked.url,
     contentType: picked.contentType,
@@ -377,7 +423,7 @@ function formatSuccess (picked) {
   }
 }
 
-export function resolveForDevice (source, profile = PROFILES.chromecast2ndGen, opts = {}) {
+export function resolveForDevice(source, profile = PROFILES.chromecast2ndGen, opts = {}) {
   const target = profile || PROFILES.chromecast2ndGen
   const preferRelayUrl = Boolean(opts.preferRelayUrl)
   const audioOnly = Boolean(opts.audioOnly)
@@ -393,13 +439,19 @@ export function resolveForDevice (source, profile = PROFILES.chromecast2ndGen, o
   }
 
   // Classify following src/hls-ts.js conventions: directMuxed, hlsMuxed, audioFmts.
-  const directMuxed = candidates.filter(c => !c.hls && c.video !== 'none' && c.audio !== 'none').sort(byHeight)
-  const hlsMuxed = candidates.filter(c => c.hls && c.video !== 'none' && c.audio !== 'none').sort(byHeight)
-  const audioFmts = candidates.filter(c => !c.hls && c.video === 'none' && c.audio !== 'none').sort(rankAudio)
-  const hasAnyVideo = candidates.some(c => c.video !== 'none')
+  const directMuxed = candidates
+    .filter((c) => !c.hls && c.video !== 'none' && c.audio !== 'none')
+    .sort(byHeight)
+  const hlsMuxed = candidates
+    .filter((c) => c.hls && c.video !== 'none' && c.audio !== 'none')
+    .sort(byHeight)
+  const audioFmts = candidates
+    .filter((c) => !c.hls && c.video === 'none' && c.audio !== 'none')
+    .sort(rankAudio)
+  const hasAnyVideo = candidates.some((c) => c.video !== 'none')
 
   if (audioOnly || !hasAnyVideo) {
-    const compatAudio = audioFmts.filter(c => isCompatibleAudio(c, target)).sort(rankAudio)
+    const compatAudio = audioFmts.filter((c) => isCompatibleAudio(c, target)).sort(rankAudio)
     if (compatAudio.length > 0) return formatSuccess(compatAudio[0])
     return {
       error: 'not playable on this device',
@@ -409,7 +461,7 @@ export function resolveForDevice (source, profile = PROFILES.chromecast2ndGen, o
   }
 
   const muxedPool = [...directMuxed, ...hlsMuxed]
-  const compatible = muxedPool.filter(c => isCompatibleVideo(c, target)).sort(rankVideo(target))
+  const compatible = muxedPool.filter((c) => isCompatibleVideo(c, target)).sort(rankVideo(target))
   if (compatible.length > 0) return formatSuccess(compatible[0])
 
   return {

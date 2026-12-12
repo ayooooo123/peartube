@@ -172,7 +172,8 @@ export function createDiscoverYoutube({
       fetchYoutubeInnerTubePlayer(videoId, fetchBytes, {
         apiBase: youtubeApiBase,
         preferSeekable: true,
-        requireWatchable: true
+        requireWatchable: true,
+        requireAudio: Boolean(audioOnly)
       }),
       fetchYoutubeNextMeta(videoId, fetchBytes, registerThumb, { apiBase: youtubeApiBase })
     ])

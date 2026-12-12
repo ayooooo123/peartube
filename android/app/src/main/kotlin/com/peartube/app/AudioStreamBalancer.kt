@@ -189,17 +189,36 @@ internal object TrackMatchVerifier {
             .filter { it.isNotEmpty() }
             .joinToString(" ")
 
+    private fun isEditionYearToken(tok: String): Boolean =
+        tok.length == 4 && tok.all { it.isDigit() } && (tok.toIntOrNull() in 1900..2099)
+
     private fun stripNoiseParens(raw: String): String =
         NOISE_PARENS_RE.replace(raw) { m ->
             val inner = m.value.substring(1, m.value.length - 1)
             if ('#' in inner || '♯' in inner || '♭' in inner) return@replace m.value
             val toks = normalizePhraseSpace(inner).split(" ").filter { it.isNotEmpty() }
             val allAllowlisted = toks.isNotEmpty() && toks.all { t ->
-                t in EDITION_ALLOWLIST ||
-                    (t.length == 4 && t.all { it.isDigit() } && (t.toIntOrNull() in 1900..2099))
+                t in EDITION_ALLOWLIST || isEditionYearToken(t)
             }
             if (allAllowlisted) " " else m.value
         }
+
+    private fun remainingParenQualifiers(raw: String): List<List<String>> {
+        val cleaned = stripNoiseParens(raw)
+        val out = ArrayList<List<String>>()
+        for (m in NOISE_PARENS_RE.findAll(cleaned)) {
+            val inner = m.value.substring(1, m.value.length - 1)
+            val normalizedKeys = inner
+                .replace("#", " sharp ")
+                .replace("♯", " sharp ")
+                .replace("♭", " flat ")
+            val toks = normalizePhraseSpace(normalizedKeys)
+                .split(" ")
+                .filter { it.isNotEmpty() && it !in EDITION_ALLOWLIST && !isEditionYearToken(it) }
+            if (toks.isNotEmpty()) out.add(toks)
+        }
+        return out
+    }
 
     internal fun cleanTitleForQuery(rawTitle: String): String {
         val stripped = stripNoiseParens(rawTitle).trim()
@@ -377,11 +396,12 @@ internal object TrackMatchVerifier {
 
     private fun inferArtistFromTitle(candTitle: String, coreTargetSegs: List<String>): String {
         if (coreTargetSegs.isEmpty()) return ""
+        val cleanedTitle = stripNoiseParens(candTitle)
         for (sep in TITLE_SEPARATORS) {
-            val idx = candTitle.indexOf(sep)
+            val idx = cleanedTitle.indexOf(sep)
             if (idx <= 0) continue
-            val left = candTitle.substring(0, idx)
-            val right = candTitle.substring(idx + sep.length)
+            val left = cleanedTitle.substring(0, idx)
+            val right = cleanedTitle.substring(idx + sep.length)
             val leftSegs = splitArtistSegments(left.lowercase(Locale.ROOT), false, true)
             if (coreTargetSegs.all { t -> leftSegs.any { c -> stripTrailingChannelSuffixes(c, t) == t } }) {
                 return left.trim()
@@ -487,7 +507,6 @@ internal object TrackMatchVerifier {
 
         val targetArtistLow = tArtist.lowercase(Locale.ROOT)
         val candArtistLow = cArtist.lowercase(Locale.ROOT)
-        val combinedCandLow = "$cArtist $cTitle".lowercase(Locale.ROOT)
 
         // 1. Artist check: require either exact full-artist identity OR every core target credit
         // segment (before feat./ft./featuring/with) to have an exact normalized match in the
@@ -500,7 +519,7 @@ internal object TrackMatchVerifier {
         val coreTargetSegs = splitArtistSegments(normalizeArtistIdentity(coreTarget), false, true)
         if (targetArtistId.isNotEmpty() || coreTargetSegs.isNotEmpty()) {
             val candArtistEmpty = cArtist.isEmpty()
-            val rawHaystack = if (candArtistEmpty) combinedCandLow else stripChannelTopicSuffix(cArtist)
+            val rawHaystack = if (candArtistEmpty) stripNoiseParens(cTitle) else stripChannelTopicSuffix(cArtist)
             val artistHaystack = rawHaystack.lowercase(Locale.ROOT)
             val candArtistId = normalizeArtistIdentity(rawHaystack)
             val exactFullArtist = targetArtistId.isNotEmpty() && (
@@ -539,6 +558,11 @@ internal object TrackMatchVerifier {
         }
 
         // 2. Symmetric title verification against candidate title only.
+        // Require any meaningful parenthetical qualifiers remaining after allowlisted edition
+        // cleanup (e.g. "(Official Piano Version)", "(Part II)") to match before token tolerance.
+        if (remainingParenQualifiers(strippedTargetTitle) != remainingParenQualifiers(strippedCandTitle)) {
+            return false
+        }
         val (targetTitleTokens, targetParts) = titleTokensAndParts(strippedTargetTitle)
         if (targetTitleTokens.isEmpty()) return false
         val (candTitleTokensList, rawCandParts) = titleTokensAndParts(strippedCandTitle)

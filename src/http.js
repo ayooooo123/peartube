@@ -13,6 +13,7 @@ import {
   isClearnetMetaBlocked
 } from './meta-http.js'
 import { isStoryboardSheetToken } from './discover-storyboard.js'
+import { enrichExternalCastPayload } from './external/sessions.js'
 import { RECEIVER_HTML, RECEIVER_JS } from './chromecast-receiver.js'
 import { MEDIA_FILE, ipv6Groups, mediaFormat, parseUri, safeEqual } from './protocol.js'
 
@@ -1018,72 +1019,7 @@ export function createApi(state) {
       if (req.method === 'GET' && path === '/v1/chromecast/status') return state.chromecast.status()
       if (req.method === 'POST' && path === '/v1/chromecast/play') {
         const castBody = await body(req)
-        const mergeExternalTrackList = (tracks, fallbackTrack) => {
-          if (!fallbackTrack) return tracks
-          if (!Array.isArray(tracks) || tracks.length === 0) return [fallbackTrack]
-          return tracks.map((t, i) => {
-            if (i !== 0 || !t || typeof t !== 'object') return t
-            const merged = { ...t }
-            if (!merged.codec && fallbackTrack.codec) merged.codec = fallbackTrack.codec
-            if (!merged.height && fallbackTrack.height) merged.height = fallbackTrack.height
-            return merged
-          })
-        }
-        const enrichExternalEntry = (entry) => {
-          const rawUrl = String(entry?.url || entry?.mediaUrl || entry?.source || '').trim()
-          const tokMatch = /\/v1\/external\/stream\/([^/?#]+)/i.exec(rawUrl)
-          if (!tokMatch) return entry
-          const desc =
-            typeof state.external?.describeStreamToken === 'function'
-              ? state.external.describeStreamToken(tokMatch[1])
-              : null
-          if (!desc) {
-            throw Object.assign(new Error('External stream token expired or not found'), {
-              status: 404
-            })
-          }
-          let mergedMedia = entry?.media
-          if (mergedMedia && typeof mergedMedia === 'object') {
-            const fbVideo = desc.video ? { codec: desc.video, height: desc.height || 0 } : null
-            const fbAudio = desc.audio ? { codec: desc.audio } : null
-            mergedMedia = {
-              ...mergedMedia,
-              format: mergedMedia.format || desc.container || undefined,
-              video: mergeExternalTrackList(mergedMedia.video, fbVideo),
-              audio: mergeExternalTrackList(mergedMedia.audio, fbAudio)
-            }
-          }
-          // Session descriptor is authoritative for external stream transport (direct HLS vs
-          // header-protected MPEG-TS relay) and MIME type.
-          const merged = {
-            ...entry,
-            url: desc.hls && desc.url ? desc.url : desc.streamUrl || rawUrl,
-            media: mergedMedia,
-            container: desc.container || entry?.container || undefined,
-            video: entry?.video || desc.video || undefined,
-            audio: entry?.audio || desc.audio || undefined,
-            height: entry?.height || desc.height || undefined,
-            hls: Boolean(desc.hls),
-            contentType: desc.contentType || entry?.contentType || undefined
-          }
-          const hasMeta = Boolean(
-            merged.media || merged.container || merged.video || merged.audio || merged.contentType
-          )
-          if (!hasMeta) {
-            throw Object.assign(new Error('Unsupported or undescribed external stream'), {
-              status: 422
-            })
-          }
-          return merged
-        }
-        let nextBody = enrichExternalEntry(castBody)
-        if (Array.isArray(nextBody?.formats)) {
-          nextBody = {
-            ...nextBody,
-            formats: nextBody.formats.map((f) => enrichExternalEntry(f))
-          }
-        }
-        return state.chromecast.play(nextBody)
+        return state.chromecast.play(enrichExternalCastPayload(castBody, state.external))
       }
       if (req.method === 'POST' && path === '/v1/chromecast/control')
         return state.chromecast.control(await body(req))

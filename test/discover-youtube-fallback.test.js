@@ -695,7 +695,8 @@ test('external stream sessions describe /v1/external/stream/ tokens for Chromeca
     assert.deepEqual(receivedPayload.media.video, [{ height: 720, codec: 'h264' }])
     assert.deepEqual(receivedPayload.media.audio, [{ codec: 'aac' }])
 
-    // Expired external stream tokens inside formats arrays must also return 404.
+    // Expired external stream tokens inside formats arrays (including streamUrl/directUrl aliases)
+    // must also return 404.
     receivedPayload = null
     const expiredFmtRes = await fetch(`http://127.0.0.1:${port}/v1/chromecast/play`, {
       method: 'POST',
@@ -704,7 +705,7 @@ test('external stream sessions describe /v1/external/stream/ tokens for Chromeca
         host: '192.168.1.50',
         formats: [
           {
-            url: `/v1/external/stream/${'e'.repeat(48)}`,
+            streamUrl: `/v1/external/stream/${'e'.repeat(48)}`,
             container: 'mp4',
             vcodec: 'h264',
             acodec: 'aac'
@@ -778,7 +779,141 @@ test('external stream sessions describe /v1/external/stream/ tokens for Chromeca
     })
     assert.equal(undescribedRes.status, 422)
     assert.equal(receivedPayload, null)
+
+    // Unprotected HLS with nested media preserves authoritative HLS transport and MIME type.
+    const { resolveForDevice } = await import('../src/source-resolver.js')
+    const { PROFILES } = await import('../src/device-profile.js')
+    const openHlsTok = sessions.registerToken(
+      {
+        kind: 'hls-ts',
+        playlistUrl: 'https://open.example/master.m3u8',
+        filename: 'stream.ts'
+      },
+      { candidate: { title: 'Open 720p', badges: ['720p'] } }
+    )
+    receivedPayload = null
+    const openHlsRes = await fetch(`http://127.0.0.1:${port}/v1/chromecast/play`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        host: '192.168.1.50',
+        url: `/v1/external/stream/${openHlsTok}`,
+        media: { video: [{ codec: 'h264', height: 720 }], audio: [{ codec: 'aac' }] }
+      })
+    })
+    assert.equal(openHlsRes.status, 200)
+    assert.equal(receivedPayload.hls, true)
+    assert.equal(receivedPayload.url, 'https://open.example/master.m3u8')
+    const pickedHls = resolveForDevice(receivedPayload, PROFILES.chromecastUltra4k)
+    assert.equal(pickedHls.protocol, 'hls')
+    assert.equal(pickedHls.contentType, 'application/x-mpegURL')
+
+    // Android IPC chromecast.play command must also validate and enrich external tokens.
+    const { createPeerCommands } = await import('../src/peer-commands.js')
+    let ipcPayload = null
+    const cmds = createPeerCommands(() => ({
+      external: { describeStreamToken: (t) => sessions.describeStreamToken(t) },
+      chromecast: {
+        play: async (p) => {
+          ipcPayload = p
+          return { ok: true, status: { active: true } }
+        }
+      }
+    }))
+    await cmds.dispatchControl('chromecast.play', {
+      host: '192.168.1.50',
+      url: `/v1/external/stream/${token}`
+    })
+    assert.equal(ipcPayload.container, 'mp4')
+    assert.equal(ipcPayload.audio, 'aac')
+    await assert.rejects(
+      () =>
+        cmds.dispatchControl('chromecast.play', {
+          host: '192.168.1.50',
+          url: `/v1/external/stream/${'d'.repeat(48)}`
+        }),
+      /expired|not found/i
+    )
   } finally {
     await new Promise((resolve) => server.close(resolve))
   }
+})
+
+test('watchYoutube audioOnly falls through video-only progressive VISIONOS to audio-bearing client', async () => {
+  const { createDiscoverYoutube } = await import('../src/discover-youtube.js')
+  const seenClients = []
+  const fetchBytes = async (url, opts = {}) => {
+    if (url.includes('/youtubei/v1/visitor_id')) {
+      return {
+        status: 200,
+        headers: {},
+        body: b4a.from(JSON.stringify({ responseContext: { visitorData: 'VIS_AUDIO_ONLY' } }))
+      }
+    }
+    if (url.includes('/youtubei/v1/next')) {
+      return { status: 200, headers: {}, body: b4a.from(JSON.stringify({})) }
+    }
+    const reqBody = JSON.parse(String(opts.body || '{}'))
+    const clientName = reqBody?.context?.client?.clientName || 'UNKNOWN'
+    seenClients.push(clientName)
+    if (clientName === 'VISIONOS') {
+      // Progressive video-only response (no adaptive audio stream)
+      return {
+        status: 200,
+        headers: {},
+        body: b4a.from(
+          JSON.stringify({
+            playabilityStatus: { status: 'OK' },
+            videoDetails: { videoId: 'audFall1234', title: 'Track', lengthSeconds: '180' },
+            streamingData: {
+              formats: [
+                {
+                  itag: 18,
+                  url: 'https://rr1.googlevideo.com/videoplayback?itag=18',
+                  mimeType: 'video/mp4; codecs="avc1.42001E, mp4a.40.2"',
+                  height: 360
+                }
+              ],
+              adaptiveFormats: []
+            }
+          })
+        )
+      }
+    }
+    return {
+      status: 200,
+      headers: {},
+      body: b4a.from(
+        JSON.stringify({
+          playabilityStatus: { status: 'OK' },
+          videoDetails: { videoId: 'audFall1234', title: 'Track', lengthSeconds: '180' },
+          streamingData: {
+            adaptiveFormats: [
+              {
+                itag: 140,
+                url: 'https://rr2.googlevideo.com/videoplayback?itag=140',
+                mimeType: 'audio/mp4; codecs="mp4a.40.2"',
+                contentLength: '2500000'
+              }
+            ]
+          }
+        })
+      )
+    }
+  }
+  const yt = createDiscoverYoutube({
+    fetchBytes,
+    getEntries: () => [],
+    isFollowed: () => false,
+    registerStream: (meta) => `/v1/discover/stream/${meta.resolved?.filename || 's'}`,
+    registerThumb: () => '',
+    registerSub: () => ''
+  })
+  const watched = await yt.watchYoutube('https://www.youtube.com/watch?v=audFall1234', {
+    audioOnly: true
+  })
+  assert.equal(seenClients[0], 'VISIONOS')
+  assert.ok(seenClients.length >= 2, 'expected fallback past video-only VISIONOS')
+  assert.ok(watched.qualities.some((q) => q.id === 'audio'))
+  assert.equal(watched.selectedQuality, 'audio')
 })

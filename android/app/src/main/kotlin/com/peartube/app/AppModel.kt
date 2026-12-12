@@ -4001,17 +4001,9 @@ class AppModel(private val app: Application) {
         shuffleOn: Boolean? = null,
     ) {
         if (songs.isEmpty()) return
-        val libraryTracks = catalog.value.allTracks
-        val byArtistTitle = HashMap<String, MutableList<TrackRow>>(libraryTracks.size)
-        for (row in libraryTracks) {
-            val sig = "${fold(row.artist)}|${fold(row.name)}"
-            if (sig != "|") {
-                byArtistTitle.getOrPut(sig) { ArrayList(2) }.add(row)
-            }
-        }
+        val currentCatalog = catalog.value
         val items = songs.mapIndexed { idx, song ->
-            val sig = "${fold(song.artist)}|${fold(song.title)}"
-            val localMatch = byArtistTitle[sig]?.firstOrNull { row ->
+            val localMatch = currentCatalog.candidateTracksForTitle(song.title).firstOrNull { row ->
                 TrackMatchVerifier.evaluateMatch(
                     targetArtist = song.artist,
                     targetTitle = song.title,

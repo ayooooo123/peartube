@@ -280,7 +280,8 @@ function mergeExternalTrackList(tracks, fallbackTrack) {
     if (i !== 0 || !t || typeof t !== 'object') return t
     const merged = { ...t }
     if (!merged.codec && fallbackTrack.codec) merged.codec = fallbackTrack.codec
-    if (!merged.height && fallbackTrack.height) merged.height = fallbackTrack.height
+    const nextHeight = Math.max(Number(merged.height) || 0, Number(fallbackTrack.height) || 0)
+    if (nextHeight > 0) merged.height = nextHeight
     return merged
   })
 }
@@ -330,7 +331,11 @@ function enrichExternalCastEntry(entry, external) {
       ? Number(mergedMedia.video[0].height) || 0
       : 0
   const hasNestedVideo = Array.isArray(mergedMedia?.video) && mergedMedia.video.length > 0
-  const mergedHeight = entry.height || desc.height || nestedVideoHeight || 0
+  const mergedHeight = Math.max(
+    Number(entry.height) || 0,
+    Number(desc.height) || 0,
+    nestedVideoHeight
+  )
   const mergedAudioOnly =
     !mergedHls &&
     !mergedVideo &&
@@ -354,7 +359,7 @@ function enrichExternalCastEntry(entry, external) {
     container: mergedContainer,
     video: mergedVideo,
     audio: mergedAudio,
-    height: entry.height || desc.height || undefined,
+    height: mergedHeight || undefined,
     hls: mergedHls,
     contentType: mergedContentType
   }

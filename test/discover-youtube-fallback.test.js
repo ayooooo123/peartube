@@ -1080,6 +1080,39 @@ test('nested media probe on Movie.2160p.AAC.mp4 never classifies as audio-only o
   const resUrlOnly = resolveForDevice(enrichedUrlOnly, PROFILES.chromecast2ndGen)
   assert.equal(resUrlOnly.error, 'not playable on this device')
 
+  // Conflicting client 1080p metadata must not override a resolved 2160p stream URL.
+  const conflictTok = sessions.registerToken(
+    {
+      kind: 'http',
+      url: 'https://debrid.example/Movie.2160p.H264.AAC.mp4',
+      filename: 'Movie.mkv'
+    },
+    { candidate: { title: 'Movie', height: 1080 } }
+  )
+  const enrichedConflictFlat = enrichExternalCastPayload(
+    {
+      url: `/v1/external/stream/${conflictTok}`,
+      height: 1080
+    },
+    sessions
+  )
+  assert.equal(
+    resolveForDevice(enrichedConflictFlat, PROFILES.chromecast2ndGen).error,
+    'not playable on this device'
+  )
+  const enrichedConflictNested = enrichExternalCastPayload(
+    {
+      url: `/v1/external/stream/${conflictTok}`,
+      height: 1080,
+      media: { video: [{ codec: 'h264', height: 1080 }], audio: [{ codec: 'aac' }] }
+    },
+    sessions
+  )
+  assert.equal(
+    resolveForDevice(enrichedConflictNested, PROFILES.chromecast2ndGen).error,
+    'not playable on this device'
+  )
+
   const m4aTok = sessions.registerToken(
     { kind: 'http', url: 'https://debrid.example/song.m4a', filename: 'song.m4a' },
     { candidate: { title: 'Song', badges: ['AAC'] } }

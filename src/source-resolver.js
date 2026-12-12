@@ -294,7 +294,7 @@ function normalizeFromMediaProbe(source, preferRelayUrl) {
   const container = normalizeContainer(m.format || source.container || source.contentType, url, hls)
   const vTrack = Array.isArray(m.video) && m.video[0] ? m.video[0] : null
   const aTrack = Array.isArray(m.audio) && m.audio[0] ? m.audio[0] : null
-  const height = Number(vTrack?.height || source.height) || 0
+  const height = Math.max(Number(vTrack?.height) || 0, Number(source.height) || 0)
   const rawVideoCodec = vTrack?.codec || source.video
   let video = rawVideoCodec ? normalizeVideoCodec(rawVideoCodec) : 'none'
   const urlPathOnly = url.split(/[?#]/)[0]

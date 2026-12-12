@@ -4583,6 +4583,11 @@ object ExternalDiscoveryApi {
         }
     }
 
+    private val PLAYS_OR_VIEWS_COUNT_RE = Regex(
+        """^\s*\d[\d.,]*\s*[KMBT]?\+?\s+(?:plays?|views?)\s*$""",
+        RegexOption.IGNORE_CASE,
+    )
+
     internal fun extractYtmArtistSegment(runs: JSONArray): Pair<String, String> {
         data class Seg(
             var hasArtistLink: Boolean = false,
@@ -4649,7 +4654,7 @@ object ExternalDiscoveryApi {
             val low = joined.lowercase(Locale.ROOT)
             if (low == "song" || low == "video" || low == "single" || low == "ep") continue
             if (DURATION_MMSS_RE.matches(joined)) continue
-            if (joined.contains("play", ignoreCase = true) || joined.contains("view", ignoreCase = true)) continue
+            if (PLAYS_OR_VIEWS_COUNT_RE.matches(joined)) continue
             return joined to ""
         }
         return "" to ""
@@ -4702,7 +4707,7 @@ object ExternalDiscoveryApi {
                             }
                         }
                         DURATION_MMSS_RE.matches(text) -> durationText = text
-                        text.contains("play", ignoreCase = true) || text.contains("view", ignoreCase = true) -> playsText = text
+                        PLAYS_OR_VIEWS_COUNT_RE.matches(text) -> playsText = text
                     }
                 }
             }

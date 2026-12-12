@@ -931,6 +931,50 @@ class AudioStreamBalancerTest {
                 200,
             ),
         )
+        // Raw YTM row parsing must preserve (Explicit) qualifiers and unlinked artist names
+        // containing "play"/"view" substrings (e.g. "Coldplay & BTS").
+        val rawExplicitRow = org.json.JSONObject(
+            """
+            {
+              "flexColumns": [
+                { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [ { "text": "Song (Explicit)" } ] } } },
+                { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [ { "text": "Song" }, { "text": " • " }, { "text": "Artist" }, { "text": " • " }, { "text": "3:20" } ] } } }
+              ]
+            }
+            """.trimIndent(),
+        )
+        val parsedExplicit = ExternalDiscoveryApi.parseYtmSongFromRow(rawExplicitRow, "expl1234567", "Song (Explicit)", "")
+        assertNotNull(parsedExplicit)
+        assertEquals("Song (Explicit)", parsedExplicit!!.title)
+        val explicitCand = ExternalDiscoveryApi.RankedTrackCandidate(parsedExplicit.videoId, parsedExplicit.artist, parsedExplicit.title, parsedExplicit.durationSecs)
+        assertEquals(null, ExternalDiscoveryApi.pickBestMatchingCandidate(listOf(explicitCand), "Artist", "Song (Clean)", 200))
+        assertEquals(null, ExternalDiscoveryApi.pickBestMatchingCandidate(listOf(explicitCand), "Artist", "Song", 200))
+        assertEquals("expl1234567" to true, ExternalDiscoveryApi.pickBestMatchingCandidate(listOf(explicitCand), "Artist", "Song (Explicit)", 200))
+
+        val coldplayDuetRow = org.json.JSONObject(
+            """
+            {
+              "flexColumns": [
+                { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [ { "text": "My Universe" } ] } } },
+                { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [ { "text": "Song" }, { "text": " • " }, { "text": "Coldplay & BTS" }, { "text": " • " }, { "text": "1.2B plays" }, { "text": " • " }, { "text": "3:48" } ] } } }
+              ]
+            }
+            """.trimIndent(),
+        )
+        val parsedColdplay = ExternalDiscoveryApi.parseYtmSongFromRow(coldplayDuetRow, "univ1234567", "My Universe", "", defaultArtist = "Coldplay")
+        assertNotNull(parsedColdplay)
+        assertEquals("Coldplay & BTS", parsedColdplay!!.artist)
+        assertEquals("1.2B plays", parsedColdplay.playsText)
+        val coldplayCand = ExternalDiscoveryApi.RankedTrackCandidate(parsedColdplay.videoId, parsedColdplay.artist, parsedColdplay.title, parsedColdplay.durationSecs)
+        assertEquals(null, ExternalDiscoveryApi.pickBestMatchingCandidate(listOf(coldplayCand), "Coldplay", "My Universe", 228))
+        assertEquals("univ1234567" to true, ExternalDiscoveryApi.pickBestMatchingCandidate(listOf(coldplayCand), "Coldplay & BTS", "My Universe", 228))
+
+        // Channel-suffixed artist + artist-prefixed title, featured-only title requests, and Mono/Stereo.
+        assertTrue(TrackMatchVerifier.isStrongMatch("Linkin Park", "Faint", "Linkin Park Official", "Linkin Park - Faint", 162, 162))
+        assertTrue(TrackMatchVerifier.isStrongMatch("", "Bad Blood (feat. Kendrick Lamar)", "Taylor Swift, Kendrick Lamar", "Bad Blood", 200, 200))
+        assertFalse(TrackMatchVerifier.isStrongMatch("", "Bad Blood (feat. Kendrick Lamar)", "Kendrick Lamar", "Bad Blood", 200, 200))
+        assertFalse(TrackMatchVerifier.isStrongMatch("Artist", "Song (Mono)", "Artist", "Song (Stereo)", 200, 200))
+        assertTrue(TrackMatchVerifier.isStrongMatch("Artist", "Song (Mono)", "Artist", "Song (Mono)", 200, 200))
         assertTrue(TrackMatchVerifier.isStrongMatch("Years & Years", "King", "Years & Years - Topic", "King", 215, 215))
         // HLS master variant selection must skip low-bandwidth video-only variants and pick audio-bearing variants.
         val videoOnlyMaster = """

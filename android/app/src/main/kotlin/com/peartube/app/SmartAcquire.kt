@@ -102,7 +102,7 @@ private val DASH_SPLIT_RE = Regex("\\s+[-–—]\\s+")
 private val MULTI_SPACE_RE = Regex("\\s+")
 
 private val NOISY_BRACKET_RE = Regex(
-    pattern = "\\s*[(\\[](?:official\\s+(?:music\\s+)?video|official\\s+audio|official\\s+lyric\\s+video|official\\s+visualizer|lyric\\s+video|lyrics|audio|visualizer|music\\s+video|4k(?:\\s+remaster(?:ed)?)?|hd|hq|uhd|1080p|2160p|remaster(?:ed)?|explicit)[)\\]]",
+    pattern = "\\s*[(\\[](?:official\\s+(?:music\\s+)?video|official\\s+audio|official\\s+lyric\\s+video|official\\s+visualizer|lyric\\s+video|lyrics|audio|visualizer|music\\s+video|4k(?:\\s+remaster(?:ed)?)?|hd|hq|uhd|1080p|2160p|remaster(?:ed)?)[)\\]]",
     option = RegexOption.IGNORE_CASE,
 )
 

@@ -99,6 +99,27 @@ data class LibraryCatalog(
     val artists: List<ArtistGroup>,
     val allTracks: List<TrackRow>,
 ) {
+    private val tracksByBucket: Map<String, List<TrackRow>> by lazy {
+        val map = HashMap<String, MutableList<TrackRow>>(allTracks.size)
+        for (row in allTracks) {
+            for (k in canonicalLibraryTitleKeys(row.name)) {
+                map.getOrPut(k) { ArrayList(2) }.add(row)
+            }
+        }
+        map
+    }
+
+    fun candidateTracksForTitle(title: String): List<TrackRow> {
+        val keys = canonicalLibraryTitleKeys(title)
+        if (keys.isEmpty()) return emptyList()
+        if (keys.size == 1) return tracksByBucket[keys[0]].orEmpty()
+        val seen = LinkedHashSet<TrackRow>()
+        for (k in keys) {
+            tracksByBucket[k]?.let { seen.addAll(it) }
+        }
+        return seen.toList()
+    }
+
     fun tileByKey(key: String): LibraryTile? = tiles.firstOrNull { it.key == key }
     fun albumByKey(key: String): LibraryTile? = albums.firstOrNull { it.key == key }
     fun artistByKey(key: String): ArtistGroup? = artists.firstOrNull { it.key == key }
@@ -777,6 +798,30 @@ fun pickSurpriseVideo(
         videos
     }
     return pool[random.nextInt(pool.size)]
+}
+
+private val LIB_BUCKET_PARENS_RE = Regex("""\s*[\(\[][^\)\]]*[\)\]]""")
+private val LIB_BUCKET_FEAT_TAIL_RE = Regex("""\s+(?:feat\.?|ft\.?|featuring)\b.*$""", RegexOption.IGNORE_CASE)
+private val LIB_BUCKET_SEPS = listOf(" - ", " – ", " — ", " | ", ": ")
+
+internal fun canonicalLibraryTitleKeys(rawTitle: String): List<String> {
+    fun baseKey(s: String): String {
+        val stripped = s
+            .replace(LIB_BUCKET_PARENS_RE, " ")
+            .replace(LIB_BUCKET_FEAT_TAIL_RE, " ")
+            .trim()
+        return fold(stripped.ifEmpty { s })
+    }
+    val keys = LinkedHashSet<String>(3)
+    baseKey(rawTitle).takeIf { it.isNotEmpty() }?.let { keys.add(it) }
+    for (sep in LIB_BUCKET_SEPS) {
+        val idx = rawTitle.indexOf(sep)
+        if (idx > 0) {
+            baseKey(rawTitle.substring(0, idx)).takeIf { it.isNotEmpty() }?.let { keys.add(it) }
+            baseKey(rawTitle.substring(idx + sep.length)).takeIf { it.isNotEmpty() }?.let { keys.add(it) }
+        }
+    }
+    return keys.toList()
 }
 
 fun TrackRow.toTrackItem(expectedDurationSec: Int = 0): TrackItem = TrackItem(

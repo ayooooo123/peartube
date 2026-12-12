@@ -167,6 +167,37 @@ class AudioStreamCacheTest {
         assertFalse("Exact library track should match", plainTrack.isExternalStream)
         assertEquals("lib-flesh-plain", plainTrack.key)
         assertEquals(255, plainTrack.expectedDurationSec)
+
+        // recordRecent must NOT inherit library entryKey across mismatched punctuation variants,
+        // and byKey lookup must validate recording identity before substituting a library track.
+        val localPlainRecent = SavedSongRecord(
+            id = canonicalSongId("In the Flesh", "Pink Floyd"),
+            title = "In the Flesh",
+            artist = "Pink Floyd",
+            entryKey = "lib-flesh-plain",
+            durationSecs = 255,
+        )
+        val streamedQuestionRecent = SavedSongRecord(
+            id = canonicalSongId("In the Flesh?", "Pink Floyd"),
+            title = "In the Flesh?",
+            artist = "Pink Floyd",
+            externalStreamSource = "Discover",
+            durationSecs = 196,
+        )
+        val afterRecents = SongCollectionReducer.recordRecent(
+            listOf(localPlainRecent),
+            streamedQuestionRecent,
+            nowMs = 2_000L,
+        )
+        val recordedQ = afterRecents.first()
+        assertEquals("", recordedQ.entryKey)
+        assertTrue(recordedQ.toPlayableTrackItem(wallCatalog).isExternalStream)
+
+        val staleKeyQuestion = streamedQuestionRecent.copy(entryKey = "lib-flesh-plain")
+        assertTrue(
+            "Stale entryKey pointing to a different recording must not bypass identity check",
+            staleKeyQuestion.toPlayableTrackItem(wallCatalog).isExternalStream,
+        )
     }
 
     @Test

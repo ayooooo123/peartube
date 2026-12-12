@@ -84,10 +84,20 @@ data class SavedSongRecord(
      */
     fun toPlayableTrackItem(catalog: LibraryCatalog): TrackItem {
         val byKey = entryKey.takeIf { it.isNotBlank() }?.let { key ->
-            catalog.allTracks.firstOrNull { it.entry.key == key }
+            catalog.allTracks.firstOrNull { row ->
+                row.entry.key == key && (
+                    (artist.isBlank() && title.isBlank()) ||
+                        TrackMatchVerifier.evaluateMatch(
+                            targetArtist = artist,
+                            targetTitle = title,
+                            candArtist = row.artist,
+                            candTitle = row.name,
+                        ) == true
+                    )
+            }
         }
         val bySig = if (byKey == null && artist.isNotBlank() && title.isNotBlank()) {
-            catalog.allTracks
+            catalog.candidateTracksForTitle(title)
                 .filter {
                     TrackMatchVerifier.evaluateMatch(
                         targetArtist = artist,
@@ -319,18 +329,33 @@ object SongCollectionReducer {
         maxItems: Int = 36,
     ): List<SavedSongRecord> {
         val prev = current.firstOrNull { it.id == record.id }
+        val sameRecording = prev != null && (
+            (record.artist.isBlank() && record.title.isBlank()) ||
+                TrackMatchVerifier.evaluateMatch(
+                    targetArtist = record.artist,
+                    targetTitle = record.title,
+                    candArtist = prev.artist,
+                    candTitle = prev.title,
+                ) == true
+            )
+        val inheritPrev = if (sameRecording) prev else null
         val merged = record.copy(
-            artUrl = record.artUrl.ifBlank { prev?.artUrl.orEmpty() },
-            album = record.album.ifBlank { prev?.album.orEmpty() },
-            albumKey = record.albumKey.ifBlank { prev?.albumKey.orEmpty() },
-            entryKey = record.entryKey.ifBlank { prev?.entryKey.orEmpty() },
-            externalVideoId = record.externalVideoId.ifBlank { prev?.externalVideoId.orEmpty() },
-            albumBrowseId = record.albumBrowseId.ifBlank { prev?.albumBrowseId.orEmpty() },
+            artUrl = record.artUrl.ifBlank { inheritPrev?.artUrl.orEmpty() },
+            album = record.album.ifBlank { inheritPrev?.album.orEmpty() },
+            albumKey = record.albumKey.ifBlank { inheritPrev?.albumKey.orEmpty() },
+            entryKey = record.entryKey.ifBlank { inheritPrev?.entryKey.orEmpty() },
+            externalVideoId = record.externalVideoId.ifBlank { inheritPrev?.externalVideoId.orEmpty() },
+            albumBrowseId = record.albumBrowseId.ifBlank { inheritPrev?.albumBrowseId.orEmpty() },
             timestampMs = nowMs,
-            playCount = (prev?.playCount ?: 0) + 1,
-            durationSecs = if (record.durationSecs > 0) record.durationSecs else (prev?.durationSecs ?: 0),
+            playCount = (inheritPrev?.playCount ?: 0) + 1,
+            durationSecs = if (record.durationSecs > 0) record.durationSecs else (inheritPrev?.durationSecs ?: 0),
         )
-        return (listOf(merged) + current.filterNot { it.id == record.id }).take(maxItems)
+        val remaining = if (sameRecording) {
+            current.filterNot { it.id == record.id }
+        } else {
+            current
+        }
+        return (listOf(merged) + remaining).take(maxItems)
     }
 
     fun encode(items: List<SavedSongRecord>): String {

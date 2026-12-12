@@ -602,6 +602,26 @@ class AudioStreamBalancerTest {
                 "https://rr1.googlevideo.com/videoplayback?itag=251",
                 MusicPlayerController.sanitizePersistedStreamUrl(youtubeTrack),
             )
+            // User-explicit direct audio links (saveKind == "url") must be preserved even on
+            // hosts that were previously used by automatic fallbacks.
+            val explicitUrlTrack = bandcampTrack.copy(
+                externalSaveUrl = "https://t4.bcbits.com/stream/abc/mp3-128/123",
+                externalSaveKind = "url",
+            )
+            assertEquals(
+                "https://t4.bcbits.com/stream/abc/mp3-128/123",
+                MusicPlayerController.sanitizePersistedStreamUrl(explicitUrlTrack),
+            )
+            val explicitAudio = File(tempDir, "url_explicit1.audio").apply { writeBytes(ByteArray(128) { 3 }) }
+            cache.saveSourceMeta(
+                cacheKey = "url_explicit1",
+                watchUrl = "https://t4.bcbits.com/stream/abc/mp3-128/123",
+                source = "url",
+            )
+            assertEquals(
+                explicitAudio.absolutePath,
+                cache.getCachedFile("url_explicit1", requireVerifiedSource = true)?.absolutePath,
+            )
 
             // Unfinished / live HLS playlists without #EXT-X-ENDLIST must NOT be cached as VOD audio.
             assertFalse(
@@ -640,6 +660,11 @@ class AudioStreamBalancerTest {
         assertFalse(TrackMatchVerifier.isStrongMatch("Bach", "Suite (I - Remastered)", "Bach", "Suite (II - Remastered)", 200, 200))
         assertTrue(TrackMatchVerifier.isStrongMatch("Bach", "Suite (I - Remastered)", "Bach", "Suite (I - Remastered)", 200, 200))
         assertTrue(TrackMatchVerifier.isStrongMatch("Bach", "Bach: Goldberg Variations", "Bach", "Bach: Goldberg Variations", 240, 240))
+        assertFalse(TrackMatchVerifier.isStrongMatch("Bach", "Bach: Suite I - Prelude", "Bach", "Bach: Suite II - Prelude", 200, 200))
+        assertFalse(TrackMatchVerifier.isStrongMatch("Bach", "Bach: I - Prelude", "Bach", "Bach: V - Prelude", 200, 200))
+        assertFalse(TrackMatchVerifier.isStrongMatch("Bach", "Suite 1 Part 2", "Bach", "Suite 2 Part 1", 200, 200))
+        assertFalse(TrackMatchVerifier.isStrongMatch("Daft Punk", "One More Time", "Daft Punk", "One More Time (Remixed)", 320, 320))
+        assertFalse(TrackMatchVerifier.isStrongMatch("V", "Suite Part", "V", "Suite Part V", 200, 200))
         assertFalse(TrackMatchVerifier.isStrongMatch("Bach", "Suite Part V", "Bach", "Suite Part X", 200, 200))
         assertTrue(TrackMatchVerifier.isStrongMatch("Bach", "Suite Part V", "Bach", "Suite Part V", 200, 200))
         assertFalse(TrackMatchVerifier.isStrongMatch("Bach", "Suite (Part A - Remastered)", "Bach", "Suite (Part B - Remastered)", 200, 200))

@@ -2164,7 +2164,10 @@ class MusicPlayerController(
         internal fun sanitizePersistedStreamUrl(track: TrackItem): String {
             val rawUrl = track.entry.streamUrl.trim()
             if (rawUrl.isEmpty()) return ""
-            val kind = track.externalSaveKind.orEmpty()
+            val kind = track.externalSaveKind.orEmpty().trim()
+            // Explicit direct audio URLs chosen by the user in the Add sheet carry saveKind == "url"
+            // and must play directly instead of being converted into a YouTube search.
+            if (kind.equals("url", ignoreCase = true)) return rawUrl
             if (AudioStreamCache.isDisabledThirdPartySource(kind, rawUrl) ||
                 AudioStreamCache.isDisabledThirdPartySource(kind, track.externalSaveUrl.orEmpty())
             ) {

@@ -5335,7 +5335,51 @@ class AppModel(private val app: Application) {
 
                 // Path 3: Direct library / YouTube / Rumble / already-playing stream.
                 var mediaUrl = if (target.musicTrack != null && target.musicTrack.isExternalStream) {
-                    music.resolveCastStreamUrl(target.musicTrack)
+                    val mTrack = target.musicTrack
+                    val persisted = MusicPlayerController.sanitizePersistedStreamUrl(mTrack)
+                        .takeIf { it.isNotBlank() && !ExternalImageCache.isLoopbackUrl(it) }
+                    if (persisted != null) {
+                        persisted
+                    } else {
+                        val directVid = mTrack.externalVideoId.trim().takeIf { it.length == 11 }
+                        val resolvedOutcome = if (directVid == null) {
+                            ExternalDiscoveryApi.resolveBestAudioStreamOutcome(
+                                videoId = mTrack.externalVideoId,
+                                artist = mTrack.artist,
+                                title = mTrack.title,
+                            ).stream
+                        } else {
+                            null
+                        }
+                        val ytVid = directVid ?: resolvedOutcome?.videoId?.trim()?.takeIf { it.length == 11 }
+                        val relayedUrl = if (ytVid != null) {
+                            loopbackApi.discoverWatch(
+                                url = "https://www.youtube.com/watch?v=$ytVid",
+                                quality = "audio",
+                                audioOnly = true,
+                            ).getOrNull()?.let { w ->
+                                val audioQ = w.qualities.firstOrNull {
+                                    it.id.equals("audio", ignoreCase = true) && it.streamUrl.isNotBlank()
+                                }
+                                (audioQ?.streamUrl?.takeIf { it.isNotBlank() } ?: w.streamUrl)
+                                    .trim()
+                                    .takeIf { it.isNotBlank() }
+                                    ?.let { toAbs(it) }
+                            }
+                        } else {
+                            null
+                        }
+                        val upstreamDirect = (resolvedOutcome
+                            ?: ExternalDiscoveryApi.resolveBestAudioStreamOutcome(
+                                videoId = ytVid.orEmpty(),
+                                artist = mTrack.artist,
+                                title = mTrack.title,
+                            ).stream)
+                            ?.takeIf { !it.isHls && it.streamUrl.isNotBlank() && !ExternalImageCache.isLoopbackUrl(it.streamUrl) }
+                            ?.streamUrl
+                            ?.trim()
+                        relayedUrl ?: upstreamDirect.orEmpty()
+                    }
                 } else {
                     target.streamUrl.trim()
                 }
@@ -5350,13 +5394,17 @@ class AppModel(private val app: Application) {
                 }
 
                 val watch = externalVideoWatch.value
-                val watchQualities = target.watchQualities.ifEmpty {
-                    watch?.takeIf { w ->
-                        (w.streamUrl.isNotBlank() && mediaUrl.endsWith(w.streamUrl)) ||
-                            (w.title.isNotBlank() && w.title == target.title)
-                    }?.qualities.orEmpty()
+                val watchQualities = if (target.isAudio) {
+                    emptyList()
+                } else {
+                    target.watchQualities.ifEmpty {
+                        watch?.takeIf { w ->
+                            (w.streamUrl.isNotBlank() && mediaUrl.endsWith(w.streamUrl)) ||
+                                (w.title.isNotBlank() && w.title == target.title)
+                        }?.qualities.orEmpty()
+                    }
                 }
-                val bestWatchQuality = if (watchQualities.isNotEmpty()) {
+                val bestWatchQuality = if (!target.isAudio && watchQualities.isNotEmpty()) {
                     ChromecastStreamSelector.selectWatchQualityForChromecast(watchQualities, device.profile)
                 } else {
                     null

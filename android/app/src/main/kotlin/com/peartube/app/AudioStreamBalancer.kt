@@ -160,7 +160,9 @@ internal object TrackMatchVerifier {
         "stems", "stem", "clicktrack", "click track", "backing track", "multitrack",
         "acapella", "a cappella", "tutorial", "how to play", "lesson", "reaction",
         "nightcore", "sped up", "slowed", "8d audio", "8-bit", "8 bit", "lullaby",
-        "remix", "remixes", "re-mix", "re mix", "beat edit", "bootleg", "flip",
+        "remix", "remixes", "remixed", "re-mix", "re mix", "rework", "reworked",
+        "beat edit", "club mix", "dub mix", "vip mix", "extended mix", "radio edit",
+        "bootleg", "flip",
         "mashup", "medley", "parody", "tribute", "full album", "live", "concert",
         "unplugged", "acoustic", "demo", "demos", "reprise", "excerpt", "preview",
         "snippet", "teaser", "orchestral", "symphonic", "string quartet", "lo-fi", "lofi",
@@ -207,12 +209,12 @@ internal object TrackMatchVerifier {
     private fun isPartOrNumberToken(tok: String): Boolean =
         tok.isNotEmpty() && (tok.all { it.isDigit() } || tok in PART_TOKENS)
 
-    private fun titleTokensAndParts(raw: String): Pair<List<String>, Set<String>> {
+    private fun titleTokensAndParts(raw: String): Pair<List<String>, List<String>> {
         val cleaned = stripNoiseParens(raw.lowercase(Locale.ROOT))
         val allTokens = TOKEN_SPLIT_RE.split(cleaned).map { it.trim() }.filter { it.isNotEmpty() }
         val out = ArrayList<String>()
         val seen = HashSet<String>()
-        val parts = HashSet<String>()
+        val parts = ArrayList<String>()
         for (idx in allTokens.indices) {
             val tok = allTokens[idx]
             val prevIsPartLabel = idx > 0 && (allTokens[idx - 1] == "part" || allTokens[idx - 1] == "pt")
@@ -239,17 +241,23 @@ internal object TrackMatchVerifier {
             if (idx <= 0) continue
             val left = candTitle.substring(0, idx)
             val right = candTitle.substring(idx + sep.length)
-            val leftToks = meaningfulTokens(left).toSet()
-            val rightToks = meaningfulTokens(right).toSet()
+            // Compare all alphanumeric tokens (including single-letter numerals like I/V/X) so
+            // compound segments like "Bach: Suite I" or "Bach: I" are never stripped as artist text.
+            val leftToks = TOKEN_SPLIT_RE.split(stripNoiseParens(left.lowercase(Locale.ROOT)))
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
             val leftIsArtist = leftToks.isNotEmpty() &&
-                artistTokens.all { it in leftToks } &&
-                leftToks.size <= artistTokens.size + 2
+                leftToks.size == artistTokens.size &&
+                artistTokens.all { it in leftToks }
             if (leftIsArtist && right.trim().isNotEmpty()) {
                 return right.trim()
             }
+            val rightToks = TOKEN_SPLIT_RE.split(stripNoiseParens(right.lowercase(Locale.ROOT)))
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
             val rightIsArtist = rightToks.isNotEmpty() &&
-                artistTokens.all { it in rightToks } &&
-                rightToks.size <= artistTokens.size + 2
+                rightToks.size == artistTokens.size &&
+                artistTokens.all { it in rightToks }
             if (rightIsArtist && left.trim().isNotEmpty()) {
                 return left.trim()
             }
@@ -345,13 +353,13 @@ internal object TrackMatchVerifier {
         val (candTitleTokensList, rawCandParts) = titleTokensAndParts(strippedCandTitle)
         val artistTokenSet = artistTokens.toSet()
         val targetTitleSet = targetTitleTokens.toSet()
+        val candPartsSet = rawCandParts.toSet()
         val candTitleTokens = candTitleTokensList
-            .filter { it in targetTitleSet || it !in artistTokenSet }
+            .filter { it in targetTitleSet || it in candPartsSet || it !in artistTokenSet }
             .toSet()
         if (candTitleTokens.isEmpty()) return false
 
-        val candParts = rawCandParts.filterTo(HashSet()) { it in candTitleTokens }
-        if (targetParts != candParts) return false
+        if (targetParts != rawCandParts) return false
 
         val titleHits = targetTitleTokens.count { it in candTitleTokens }
         val requiredTitleHits = if (targetTitleTokens.size <= 4) {

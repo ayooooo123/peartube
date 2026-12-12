@@ -739,6 +739,7 @@ class AudioStreamCache(
 
         internal fun isDisabledThirdPartySource(source: String, url: String = ""): Boolean {
             val cleanSource = source.trim().lowercase(Locale.ROOT)
+            if (cleanSource == "url") return false
             if (cleanSource in DISABLED_THIRD_PARTY_SOURCES) return true
             val cleanUrl = url.trim()
             if (cleanUrl.isEmpty()) return false
@@ -750,8 +751,9 @@ class AudioStreamCache(
         }
 
         internal fun isVerifiedAllowedSource(source: String, url: String = ""): Boolean {
-            if (isDisabledThirdPartySource(source, url)) return false
             val cleanSource = source.trim().lowercase(Locale.ROOT)
+            if (cleanSource == "url") return true
+            if (isDisabledThirdPartySource(source, url)) return false
             if (cleanSource == "youtube" || cleanSource == "home_relay") return true
             val cleanUrl = url.trim()
             if (cleanUrl.isEmpty()) return false

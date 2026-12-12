@@ -21,6 +21,8 @@ import {
 } from './node/devices.js'
 import { createDevicePairing } from './node/pairing.js'
 import { createMigrator } from './node/migrate.js'
+import { attachCoreAnomalyWatch } from './node/core-watch.js'
+import { createLifecycle } from './node/lifecycle.js'
 import { createGlobalSearch } from './search.js'
 import { createMagnetIndex } from './magnet-index.js'
 
@@ -181,6 +183,8 @@ async function openNode(
   }
 
   ctx.storage = await createStorage(ctx)
+  ctx.coreWatch = attachCoreAnomalyWatch(ctx)
+  undo.push(() => ctx.coreWatch?.())
   ctx.identity = createIdentity({
     storage,
     mnemonic: mnemonicOpt,
@@ -318,61 +322,7 @@ async function openNode(
   const { status, seedableCores, joinPeer, leavePeer, connectPeer } = createNodeRuntime(ctx)
   ctx.status = status
 
-  // One at a time, in the order of the calls: a resume that overtook a suspend in progress left the DHT suspended
-  // under a node that reported itself resumed (Hyperswarm sets `suspended` at once but suspends its DHT later).
-  let turn = Promise.resolve()
-  const inOrder = (work) => {
-    const done = turn.then(work)
-    turn = done.catch(() => {})
-    return done
-  }
-
-  // Suspends swarm sockets before parking RocksDB + CORESTORE flock so iOS never slaughters backgrounded worklets.
-  // Unlocked vault keys stay in RAM across brief suspend/resume cycles; close() and explicit lockVault() zeroize them.
-  const suspend = () =>
-    inOrder(async () => {
-      if (ctx.life.closing || ctx.life.suspended) return
-      ctx.life.suspended = true
-      ctx.search.suspend()
-      ctx.magnetIndex.suspend()
-      await ctx.account.suspend()
-      await ctx.net.swarm.suspend()
-      await ctx.storage.store.suspend()
-    })
-
-  const resume = () =>
-    inOrder(async () => {
-      if (ctx.life.closing || !ctx.life.suspended) return
-      await ctx.storage.store.resume()
-      await ctx.net.swarm.resume()
-      ctx.life.suspended = false
-      await ctx.account.resume()
-    })
-
-  let closingPromise = null
-  function close() {
-    if (closingPromise) return closingPromise
-    ctx.life.closing = true
-    ctx.identity.lockVault()
-    ctx.search.close()
-    ctx.magnetIndex.close()
-    closingPromise = (async () => {
-      if (ctx.life.suspended) {
-        await ctx.storage.store.resume().catch(() => {})
-        ctx.life.suspended = false
-      }
-      await ctx.blobs.close()
-      await ctx.meta.close()
-      ctx.replication.destroy()
-      ctx.pairing.close()
-      await ctx.net.close()
-      await ctx.account.close()
-      await ctx.sources.close()
-      await ctx.channel.close()
-      await ctx.storage.store.close()
-    })()
-    return closingPromise
-  }
+  const { suspend, resume, close } = createLifecycle(ctx)
 
   ctx.net.start()
   return {
@@ -503,6 +453,7 @@ async function openNode(
     setCacheMaxBytes: ctx.blobs.setCacheMaxBytes,
     enforceCacheCeiling: ctx.blobs.enforceCacheCeiling,
     gcStorage: ctx.blobs.gcStorage,
+    compactClearedRange: ctx.blobs.compactClearedRange,
     storageUsage: ctx.storage.usage,
     storageBreakdown: ctx.storage.breakdown,
     telemetry: ctx.telemetry.snapshot,

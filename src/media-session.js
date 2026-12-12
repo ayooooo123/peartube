@@ -173,6 +173,7 @@ export function createMediaSessionManager(opts = {}) {
   } = opts
 
   let nextHandle = 1
+  let suspended = false
   const sessions = new Map() // handle -> session record
   const progress = new Map() // hex -> farthest byte served
 
@@ -423,14 +424,31 @@ export function createMediaSessionManager(opts = {}) {
     await Promise.allSettled(targets.map(async (h) => close(h)))
   }
 
+  function suspend() {
+    suspended = true
+    for (const session of [...sessions.values()]) {
+      for (const abortRead of [...session.activeReads]) abortRead()
+      session.activeReads.clear()
+    }
+  }
+
+  function resume() {
+    suspended = false
+  }
+
   return {
     get activeCount() {
       return sessions.size
+    },
+    get suspended() {
+      return suspended
     },
     open,
     readStream,
     close,
     abortAll,
+    suspend,
+    resume,
     streamingHexes,
     streamProgress
   }

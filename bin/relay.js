@@ -195,7 +195,11 @@ async function shutdown() {
     }
     process.exit(1)
   }, 3000).unref()
+  api.closeIdleConnections?.()
   api.close()
+  api.closeAllConnections?.()
+  apiHttps?.closeIdleConnections?.()
+  apiHttps?.closeAllConnections?.()
   const guardStopped = stopGuard()
   // A step in flight gets 2 s to end by itself. An open that finishes in that time has its node closed below, not cut
   // off mid-open. A reopen ends with its stop, because `start` opens nothing from now on; if that stop takes longer,
@@ -223,9 +227,7 @@ async function shutdown() {
   if (failure) console.error(JSON.stringify({ msg: 'relay did not stop cleanly', error: failure }))
   process.exit(failure ? 1 : 0)
 }
-for (const signal of ['SIGINT', 'SIGTERM']) {
-  process.on(signal, shutdown)
-}
+for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, shutdown)
 
 const list = (value) => (value.length ? value : null)
 const replicateValue = () => {

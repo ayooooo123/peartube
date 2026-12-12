@@ -159,9 +159,13 @@ async function runServe(configPath) {
   try {
     const peers = Array.isArray(config.peers) ? config.peers : []
     const allowed = new Set(peers.map((p) => p.publicKey))
+    // Direct dials have no shared discovery topics. Attach only the fixture core;
+    // the HTTP Range request still drives all block downloads.
+    const core = await node.blobCore(config.entry.blobs)
     node.onConnection((socket) => {
       const hex = socket.remotePublicKey ? b4a.toString(socket.remotePublicKey, 'hex') : ''
-      if (!allowed.has(hex)) socket.destroy()
+      if (!allowed.has(hex)) return socket.destroy()
+      core.replicate(socket)
     })
     node.setAllowedPeers([...allowed])
     if (peers.length > 0 && !config.skipConnect) {

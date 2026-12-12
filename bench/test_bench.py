@@ -1048,6 +1048,21 @@ class TestNetlabAndBareGuard(unittest.TestCase):
         self.assertNotIn("err_module_not_found", stderr_lower, f"ESM import error masked guard: {proc.stderr}")
         self.assertIn("must run on the pinned bare runtime", stderr_lower)
 
+    @unittest.skipUnless(sys.platform == "linux", "Bare loopback smoke runs on Linux")
+    def test_bare_direct_peer_serves_uncached_range(self) -> None:
+        bare = REPO_ROOT / "node_modules" / ".bin" / "bare"
+        if not bare.is_file():
+            self.skipTest("repository Bare runtime not installed")
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture = p2p_range_16m.generate_deterministic_fixture(
+                Path(tmp) / "fixture.bin", size_bytes=2 * 1024 * 1024
+            )
+            controls = p2p_range_16m.run_negative_controls(fixture=fixture, bare_bin=bare)
+        self.assertTrue(controls["controls_teardown_ok"], controls["control_errors"])
+        self.assertTrue(controls["positive_control_ok"], controls["positive_control"]["errors"])
+        self.assertTrue(controls["wrong_hash_rejected"], controls["wrong_hash"])
+        self.assertTrue(controls["seeder_offline_rejected"], controls["seeder_offline"])
+
     def test_deterministic_fixture_generator_and_range_sha256(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             p1 = Path(tmp) / "a.bin"

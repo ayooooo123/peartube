@@ -1018,46 +1018,53 @@ export function createApi(state) {
       if (req.method === 'GET' && path === '/v1/chromecast/status') return state.chromecast.status()
       if (req.method === 'POST' && path === '/v1/chromecast/play') {
         const castBody = await body(req)
-        const rawCastUrl = String(
-          castBody?.url || castBody?.mediaUrl || castBody?.source || ''
-        ).trim()
-        const extTokMatch = /\/v1\/external\/stream\/([^/?#]+)/i.exec(rawCastUrl)
-        if (extTokMatch) {
+        const mergeExternalTrackList = (tracks, fallbackTrack) => {
+          if (!fallbackTrack) return tracks
+          if (!Array.isArray(tracks) || tracks.length === 0) return [fallbackTrack]
+          return tracks.map((t, i) => {
+            if (i !== 0 || !t || typeof t !== 'object') return t
+            const merged = { ...t }
+            if (!merged.codec && fallbackTrack.codec) merged.codec = fallbackTrack.codec
+            if (!merged.height && fallbackTrack.height) merged.height = fallbackTrack.height
+            return merged
+          })
+        }
+        const enrichExternalEntry = (entry) => {
+          const rawUrl = String(entry?.url || entry?.mediaUrl || entry?.source || '').trim()
+          const tokMatch = /\/v1\/external\/stream\/([^/?#]+)/i.exec(rawUrl)
+          if (!tokMatch) return entry
           const desc =
             typeof state.external?.describeStreamToken === 'function'
-              ? state.external.describeStreamToken(extTokMatch[1])
+              ? state.external.describeStreamToken(tokMatch[1])
               : null
           if (!desc) {
             throw Object.assign(new Error('External stream token expired or not found'), {
               status: 404
             })
           }
-          let mergedMedia = castBody?.media
+          let mergedMedia = entry?.media
           if (mergedMedia && typeof mergedMedia === 'object') {
-            const hasVideo = Array.isArray(mergedMedia.video) && mergedMedia.video.length > 0
-            const hasAudio = Array.isArray(mergedMedia.audio) && mergedMedia.audio.length > 0
-            let nextVideo = mergedMedia.video
-            if (!hasVideo && desc.video)
-              nextVideo = [{ codec: desc.video, height: desc.height || 0 }]
-            let nextAudio = mergedMedia.audio
-            if (!hasAudio && desc.audio) nextAudio = [{ codec: desc.audio }]
+            const fbVideo = desc.video ? { codec: desc.video, height: desc.height || 0 } : null
+            const fbAudio = desc.audio ? { codec: desc.audio } : null
             mergedMedia = {
               ...mergedMedia,
               format: mergedMedia.format || desc.container || undefined,
-              video: nextVideo,
-              audio: nextAudio
+              video: mergeExternalTrackList(mergedMedia.video, fbVideo),
+              audio: mergeExternalTrackList(mergedMedia.audio, fbAudio)
             }
           }
+          // Session descriptor is authoritative for external stream transport (direct HLS vs
+          // header-protected MPEG-TS relay) and MIME type.
           const merged = {
-            ...castBody,
-            url: desc.hls && desc.url ? desc.url : desc.streamUrl || rawCastUrl,
+            ...entry,
+            url: desc.hls && desc.url ? desc.url : desc.streamUrl || rawUrl,
             media: mergedMedia,
-            container: castBody?.container || desc.container || undefined,
-            video: castBody?.video || desc.video || undefined,
-            audio: castBody?.audio || desc.audio || undefined,
-            height: castBody?.height || desc.height || undefined,
-            hls: castBody?.hls !== undefined ? Boolean(castBody.hls) : Boolean(desc.hls),
-            contentType: castBody?.contentType || desc.contentType || undefined
+            container: desc.container || entry?.container || undefined,
+            video: entry?.video || desc.video || undefined,
+            audio: entry?.audio || desc.audio || undefined,
+            height: entry?.height || desc.height || undefined,
+            hls: Boolean(desc.hls),
+            contentType: desc.contentType || entry?.contentType || undefined
           }
           const hasMeta = Boolean(
             merged.media || merged.container || merged.video || merged.audio || merged.contentType
@@ -1067,9 +1074,16 @@ export function createApi(state) {
               status: 422
             })
           }
-          return state.chromecast.play(merged)
+          return merged
         }
-        return state.chromecast.play(castBody)
+        let nextBody = enrichExternalEntry(castBody)
+        if (Array.isArray(nextBody?.formats)) {
+          nextBody = {
+            ...nextBody,
+            formats: nextBody.formats.map((f) => enrichExternalEntry(f))
+          }
+        }
+        return state.chromecast.play(nextBody)
       }
       if (req.method === 'POST' && path === '/v1/chromecast/control')
         return state.chromecast.control(await body(req))

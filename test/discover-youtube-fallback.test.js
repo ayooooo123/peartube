@@ -679,7 +679,7 @@ test('external stream sessions describe /v1/external/stream/ tokens for Chromeca
     assert.equal(partialRes.status, 200)
     assert.equal(receivedPayload.audio, 'aac')
 
-    // Partial nested media metadata must merge missing session codecs into media.
+    // Partial nested media track objects missing codecs must merge session codecs.
     receivedPayload = null
     const nestedRes = await fetch(`http://127.0.0.1:${port}/v1/chromecast/play`, {
       method: 'POST',
@@ -687,12 +687,33 @@ test('external stream sessions describe /v1/external/stream/ tokens for Chromeca
       body: JSON.stringify({
         host: '192.168.1.50',
         url: `/v1/external/stream/${token}`,
-        media: { video: [{ codec: 'h264', height: 720 }] }
+        media: { video: [{ height: 720 }], audio: [{}] }
       })
     })
     assert.equal(nestedRes.status, 200)
     assert.equal(receivedPayload.media.format, 'mp4')
+    assert.deepEqual(receivedPayload.media.video, [{ height: 720, codec: 'h264' }])
     assert.deepEqual(receivedPayload.media.audio, [{ codec: 'aac' }])
+
+    // Expired external stream tokens inside formats arrays must also return 404.
+    receivedPayload = null
+    const expiredFmtRes = await fetch(`http://127.0.0.1:${port}/v1/chromecast/play`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        host: '192.168.1.50',
+        formats: [
+          {
+            url: `/v1/external/stream/${'e'.repeat(48)}`,
+            container: 'mp4',
+            vcodec: 'h264',
+            acodec: 'aac'
+          }
+        ]
+      })
+    })
+    assert.equal(expiredFmtRes.status, 404)
+    assert.equal(receivedPayload, null)
 
     // Expired external stream tokens must return 404 even when client supplies codec hints.
     receivedPayload = null
@@ -710,7 +731,8 @@ test('external stream sessions describe /v1/external/stream/ tokens for Chromeca
     assert.equal(expiredRes.status, 404)
     assert.equal(receivedPayload, null)
 
-    // Header-dependent HLS sessions must stay behind the local relay URL, not expose raw playlistUrl.
+    // Header-dependent HLS sessions must stay behind the local relay URL, not expose raw playlistUrl,
+    // and session transport (hls=false, contentType=video/mp2t) overrides client hls=true hints.
     const hdrHlsTok = sessions.registerToken(
       {
         kind: 'hls-ts',
@@ -730,12 +752,15 @@ test('external stream sessions describe /v1/external/stream/ tokens for Chromeca
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({
         host: '192.168.1.50',
-        url: `/v1/external/stream/${hdrHlsTok}`
+        url: `/v1/external/stream/${hdrHlsTok}`,
+        container: 'ts',
+        hls: true
       })
     })
     assert.equal(hdrRes.status, 200)
     assert.equal(receivedPayload.url, `/v1/external/stream/${hdrHlsTok}`)
     assert.equal(receivedPayload.hls, false)
+    assert.equal(receivedPayload.contentType, 'video/mp2t')
 
     // Undescribed external stream tokens must return 422 instead of reaching ubitInfo.
     receivedPayload = null

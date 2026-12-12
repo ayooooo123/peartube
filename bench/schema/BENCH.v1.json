@@ -1,0 +1,434 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://peartube.dev/schemas/BENCH.v1.json",
+  "title": "PearTube Benchmark and Differential Evaluation Record (BENCH.v1)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "run_id",
+    "created_utc",
+    "profile",
+    "outcome",
+    "plan",
+    "builds",
+    "target",
+    "fixtures",
+    "trials",
+    "summary",
+    "artifacts"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "run_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "created_utc": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "profile": {
+      "type": "string",
+      "enum": ["nuc-smoke", "nuc-full", "pixel5a"]
+    },
+    "outcome": {
+      "type": "string",
+      "enum": ["passed", "failed", "invalid", "aborted"]
+    },
+    "plan": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "sha256",
+        "seed",
+        "pairs",
+        "order",
+        "warmups",
+        "cases",
+        "exclusion_rules"
+      ],
+      "properties": {
+        "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "seed": { "type": "integer" },
+        "pairs": { "type": "integer", "minimum": 1 },
+        "order": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["pair_index", "arms"],
+            "properties": {
+              "pair_index": { "type": "integer", "minimum": 0 },
+              "arms": {
+                "type": "array",
+                "minItems": 1,
+                "items": { "type": "string", "enum": ["js", "rust"] }
+              }
+            }
+          }
+        },
+        "warmups": { "type": "integer", "minimum": 0 },
+        "cases": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "exclusion_rules": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "drop_silently",
+            "max_busy",
+            "max_load_per_core",
+            "max_start_temp_c",
+            "max_pair_temp_delta_c",
+            "max_throttle_delta",
+            "max_fd_leak"
+          ],
+          "properties": {
+            "drop_silently": { "const": false },
+            "max_busy": { "type": "number", "minimum": 0, "maximum": 1 },
+            "max_load_per_core": { "type": "number", "minimum": 0 },
+            "max_start_temp_c": { "type": "number", "minimum": 0 },
+            "max_pair_temp_delta_c": { "type": "number", "minimum": 0 },
+            "max_throttle_delta": { "type": "integer", "minimum": 0 },
+            "max_fd_leak": { "type": "integer", "minimum": 0 }
+          }
+        }
+      }
+    },
+    "builds": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["js", "rust"],
+      "properties": {
+        "js": { "$ref": "#/$defs/buildSpec" },
+        "rust": { "$ref": "#/$defs/buildSpec" }
+      }
+    },
+    "target": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "host",
+        "kernel",
+        "cpu",
+        "ram_bytes",
+        "filesystem",
+        "affinity",
+        "network",
+        "thermal_policy",
+        "telemetry_artifact"
+      ],
+      "properties": {
+        "host": { "type": "string" },
+        "kernel": { "type": "string" },
+        "cpu": {
+          "type": "object",
+          "required": ["model", "logical_cores", "physical_cores", "governors", "governor_match"],
+          "properties": {
+            "model": { "type": "string" },
+            "logical_cores": { "type": "integer", "minimum": 1 },
+            "physical_cores": { "type": "integer", "minimum": 1 },
+            "governors": { "type": "array", "items": { "type": "string" } },
+            "governor_match": { "type": "boolean" }
+          }
+        },
+        "ram_bytes": { "type": ["integer", "null"] },
+        "filesystem": { "type": "string" },
+        "affinity": {
+          "type": "object",
+          "required": ["enabled", "cpus", "command_prefix"],
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "cpus": { "type": "array", "items": { "type": "integer", "minimum": 0 } },
+            "command_prefix": { "type": "array", "items": { "type": "string" } }
+          }
+        },
+        "network": {
+          "type": "object",
+          "required": ["mode", "profile"],
+          "properties": {
+            "mode": { "type": "string" },
+            "profile": { "type": ["string", "null"] }
+          }
+        },
+        "thermal_policy": {
+          "type": "object",
+          "required": ["max_start_temp_c", "max_pair_temp_delta_c", "require_zero_throttle"],
+          "properties": {
+            "max_start_temp_c": { "type": "number" },
+            "max_pair_temp_delta_c": { "type": "number" },
+            "require_zero_throttle": { "type": "boolean" }
+          }
+        },
+        "telemetry_artifact": { "type": ["string", "null"] }
+      }
+    },
+    "fixtures": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "bytes", "sha256", "seed", "generator", "path"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "bytes": { "type": "integer", "minimum": 1 },
+          "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+          "seed": { "type": "integer" },
+          "generator": { "type": "string", "minLength": 1 },
+          "path": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
+    "trials": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/trialRecord" }
+    },
+    "summary": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/summaryRecord" }
+    },
+    "artifacts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["kind", "path", "sha256", "bytes"],
+        "properties": {
+          "kind": { "type": "string", "minLength": 1 },
+          "path": { "type": "string", "minLength": 1 },
+          "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+          "bytes": { "type": "integer", "minimum": 0 }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "buildSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "present",
+        "shas",
+        "dirty",
+        "lock_sha256",
+        "runtime",
+        "toolchain",
+        "build_argv",
+        "features",
+        "artifact_sha256"
+      ],
+      "properties": {
+        "present": { "type": "boolean" },
+        "shas": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        },
+        "dirty": { "type": ["boolean", "null"] },
+        "lock_sha256": { "type": ["string", "null"] },
+        "runtime": { "type": ["string", "null"] },
+        "toolchain": { "type": ["string", "null"] },
+        "build_argv": { "type": "array", "items": { "type": "string" } },
+        "features": { "type": "array", "items": { "type": "string" } },
+        "artifact_sha256": { "type": ["string", "null"] }
+      }
+    },
+    "trialRecord": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "trial_id",
+        "pair_index",
+        "order_in_pair",
+        "arm",
+        "case",
+        "warmup",
+        "started_utc",
+        "ok",
+        "excluded",
+        "exclusion_reason",
+        "host_pre",
+        "host_post",
+        "thermal_c_start",
+        "thermal_c_end",
+        "throttle_delta",
+        "metrics",
+        "proof",
+        "parity",
+        "errors",
+        "artifacts"
+      ],
+      "properties": {
+        "trial_id": { "type": "string", "minLength": 1 },
+        "pair_index": { "type": "integer", "minimum": 0 },
+        "order_in_pair": { "type": "integer", "minimum": 0 },
+        "arm": { "type": "string", "enum": ["js", "rust"] },
+        "case": { "type": "string", "minLength": 1 },
+        "warmup": { "type": "boolean" },
+        "started_utc": { "type": "string" },
+        "ok": { "type": "boolean" },
+        "excluded": { "type": "boolean" },
+        "exclusion_reason": { "type": ["string", "null"] },
+        "host_pre": { "type": "object" },
+        "host_post": { "type": "object" },
+        "thermal_c_start": { "type": ["number", "null"] },
+        "thermal_c_end": { "type": ["number", "null"] },
+        "throttle_delta": {
+          "type": "object",
+          "required": ["package", "core", "supported"],
+          "properties": {
+            "package": { "type": ["integer", "null"] },
+            "core": { "type": ["integer", "null"] },
+            "supported": { "type": "boolean" }
+          }
+        },
+        "metrics": {
+          "type": "object",
+          "required": [
+            "ttfb_ms",
+            "elapsed_s",
+            "goodput_mbps",
+            "mid80_goodput_mbps",
+            "bytes",
+            "cpu_s",
+            "cpu_s_per_gib",
+            "pss_bytes",
+            "private_dirty_bytes",
+            "rss_bytes",
+            "fd_start",
+            "fd_end",
+            "fd_delta",
+            "threads_peak",
+            "chunk_latency_ms"
+          ],
+          "properties": {
+            "ttfb_ms": { "type": ["number", "null"] },
+            "elapsed_s": { "type": ["number", "null"] },
+            "goodput_mbps": { "type": ["number", "null"] },
+            "mid80_goodput_mbps": { "type": ["number", "null"] },
+            "bytes": { "type": "integer", "minimum": 0 },
+            "cpu_s": { "type": ["number", "null"] },
+            "cpu_s_per_gib": { "type": ["number", "null"] },
+            "pss_bytes": { "type": ["integer", "null"] },
+            "private_dirty_bytes": { "type": ["integer", "null"] },
+            "rss_bytes": { "type": ["integer", "null"] },
+            "fd_start": { "type": ["integer", "null"] },
+            "fd_end": { "type": ["integer", "null"] },
+            "fd_delta": { "type": ["integer", "null"] },
+            "threads_peak": { "type": ["integer", "null"] },
+            "chunk_latency_ms": { "type": ["object", "null"] }
+          }
+        },
+        "proof": {
+          "type": "object",
+          "required": [
+            "verifier_sha256",
+            "http_status",
+            "content_range",
+            "expected_content_range",
+            "expected_bytes",
+            "actual_bytes",
+            "expected_sha256",
+            "actual_sha256",
+            "peer_rx_delta_bytes",
+            "positive_control_ok",
+            "negative_controls"
+          ],
+          "properties": {
+            "verifier_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+            "http_status": { "type": ["integer", "null"] },
+            "content_range": { "type": ["string", "null"] },
+            "expected_content_range": { "type": "string" },
+            "expected_bytes": { "type": "integer", "minimum": 0 },
+            "actual_bytes": { "type": "integer", "minimum": 0 },
+            "expected_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+            "actual_sha256": { "type": ["string", "null"] },
+            "peer_rx_delta_bytes": { "type": "integer" },
+            "positive_control_ok": { "type": "boolean" },
+            "negative_controls": {
+              "type": "object",
+              "required": ["seeder_offline_rejected", "wrong_hash_rejected"],
+              "properties": {
+                "seeder_offline_rejected": { "type": "boolean" },
+                "wrong_hash_rejected": { "type": "boolean" }
+              }
+            }
+          }
+        },
+        "parity": {
+          "type": "object",
+          "required": [
+            "canonical_status",
+            "canonical_range",
+            "canonical_headers",
+            "fd_leak_ok",
+            "silent_drop_ok"
+          ],
+          "properties": {
+            "canonical_status": { "type": ["integer", "null"] },
+            "canonical_range": { "type": ["string", "null"] },
+            "canonical_headers": { "type": "object" },
+            "fd_leak_ok": { "type": "boolean" },
+            "silent_drop_ok": { "type": "boolean" }
+          }
+        },
+        "errors": { "type": "array", "items": { "type": "string" } },
+        "artifacts": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "summaryRecord": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "case",
+        "metric",
+        "unit",
+        "direction",
+        "pairs_total",
+        "pairs_valid",
+        "js_stats",
+        "rust_stats",
+        "paired_comparison",
+        "benchmark_vet"
+      ],
+      "properties": {
+        "case": { "type": "string" },
+        "metric": { "type": "string" },
+        "unit": { "type": "string" },
+        "direction": { "type": "string", "enum": ["higher_is_better", "lower_is_better"] },
+        "pairs_total": { "type": "integer", "minimum": 0 },
+        "pairs_valid": { "type": "integer", "minimum": 0 },
+        "js_stats": { "type": ["object", "null"] },
+        "rust_stats": { "type": ["object", "null"] },
+        "paired_comparison": { "type": ["object", "null"] },
+        "benchmark_vet": {
+          "type": "object",
+          "required": [
+            "limiter_telemetry",
+            "fair_parity",
+            "caps_and_throttling",
+            "zero_silent_errors",
+            "statistical_rigor",
+            "end_to_end_relevance",
+            "work_executed_proof"
+          ],
+          "properties": {
+            "limiter_telemetry": { "type": "boolean" },
+            "fair_parity": { "type": "boolean" },
+            "caps_and_throttling": { "type": "boolean" },
+            "zero_silent_errors": { "type": "boolean" },
+            "statistical_rigor": { "type": "boolean" },
+            "end_to_end_relevance": { "type": "boolean" },
+            "work_executed_proof": { "type": "boolean" }
+          }
+        }
+      }
+    }
+  }
+}

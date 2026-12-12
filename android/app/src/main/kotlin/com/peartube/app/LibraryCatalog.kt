@@ -779,7 +779,7 @@ fun pickSurpriseVideo(
     return pool[random.nextInt(pool.size)]
 }
 
-fun TrackRow.toTrackItem(): TrackItem = TrackItem(
+fun TrackRow.toTrackItem(expectedDurationSec: Int = 0): TrackItem = TrackItem(
     entry = entry,
     title = name,
     artist = artist,
@@ -790,6 +790,7 @@ fun TrackRow.toTrackItem(): TrackItem = TrackItem(
     trackNo = number,
     disc = item.season,
     track = item.episode,
+    expectedDurationSec = expectedDurationSec.coerceAtLeast(0),
 )
 
 fun LibraryTile.toTrackItems(): List<TrackItem> = items.map { item ->

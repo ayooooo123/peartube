@@ -1065,6 +1065,21 @@ test('nested media probe on Movie.2160p.AAC.mp4 never classifies as audio-only o
   const resEmptyVideo = resolveForDevice(enrichedEmptyVideo, PROFILES.chromecast2ndGen)
   assert.equal(resEmptyVideo.error, 'not playable on this device')
 
+  // Direct upstream URL carrying 2160p hint with generic candidate title and synthesized .mkv filename.
+  const urlOnlyMovieTok = sessions.registerToken(
+    { kind: 'http', url: 'https://debrid.example/Movie.2160p.AAC.mp4', filename: 'Movie.mkv' },
+    { candidate: { title: 'Movie' } }
+  )
+  const enrichedUrlOnly = enrichExternalCastPayload(
+    {
+      url: `/v1/external/stream/${urlOnlyMovieTok}`,
+      media: { video: [], audio: [{ codec: 'aac' }] }
+    },
+    sessions
+  )
+  const resUrlOnly = resolveForDevice(enrichedUrlOnly, PROFILES.chromecast2ndGen)
+  assert.equal(resUrlOnly.error, 'not playable on this device')
+
   const m4aTok = sessions.registerToken(
     { kind: 'http', url: 'https://debrid.example/song.m4a', filename: 'song.m4a' },
     { candidate: { title: 'Song', badges: ['AAC'] } }

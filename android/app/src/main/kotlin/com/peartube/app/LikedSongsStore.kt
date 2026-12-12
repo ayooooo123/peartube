@@ -87,10 +87,15 @@ data class SavedSongRecord(
             catalog.allTracks.firstOrNull { it.entry.key == key }
         }
         val bySig = if (byKey == null && artist.isNotBlank() && title.isNotBlank()) {
-            val targetArtist = fold(artist)
-            val targetTitle = fold(title)
             catalog.allTracks
-                .filter { fold(it.artist) == targetArtist && fold(it.name) == targetTitle }
+                .filter {
+                    TrackMatchVerifier.evaluateMatch(
+                        targetArtist = artist,
+                        targetTitle = title,
+                        candArtist = it.artist,
+                        candTitle = it.name,
+                    ) == true
+                }
                 .sortedWith(
                     compareByDescending<TrackRow> { isSaved(it.entry) }
                         .thenBy { isYt(it.entry) || isSc(it.entry) },
@@ -101,7 +106,7 @@ data class SavedSongRecord(
         }
         val localMatch = byKey ?: bySig
         if (localMatch != null) {
-            return localMatch.toTrackItem().let { item ->
+            return localMatch.toTrackItem(expectedDurationSec = durationSecs.coerceAtLeast(0)).let { item ->
                 if (item.artUrl.isBlank() && artUrl.isNotBlank()) item.copy(artUrl = artUrl) else item
             }
         }

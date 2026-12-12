@@ -3925,7 +3925,7 @@ class AppModel(private val app: Application) {
         }
     }
 
-    private fun trackItemFromRow(row: TrackRow): TrackItem = TrackItem(
+    private fun trackItemFromRow(row: TrackRow, expectedDurationSec: Int = 0): TrackItem = TrackItem(
         entry = row.entry,
         title = row.name,
         artist = row.artist,
@@ -3936,6 +3936,7 @@ class AppModel(private val app: Application) {
         trackNo = row.number,
         disc = row.item.season,
         track = row.item.episode,
+        expectedDurationSec = expectedDurationSec.coerceAtLeast(0),
     )
 
     fun searchMusicCatalog(rawQuery: String) {
@@ -4001,18 +4002,25 @@ class AppModel(private val app: Application) {
     ) {
         if (songs.isEmpty()) return
         val libraryTracks = catalog.value.allTracks
-        val byArtistTitle = HashMap<String, TrackRow>(libraryTracks.size)
+        val byArtistTitle = HashMap<String, MutableList<TrackRow>>(libraryTracks.size)
         for (row in libraryTracks) {
             val sig = "${fold(row.artist)}|${fold(row.name)}"
-            if (sig != "|" && !byArtistTitle.containsKey(sig)) {
-                byArtistTitle[sig] = row
+            if (sig != "|") {
+                byArtistTitle.getOrPut(sig) { ArrayList(2) }.add(row)
             }
         }
         val items = songs.mapIndexed { idx, song ->
             val sig = "${fold(song.artist)}|${fold(song.title)}"
-            val localMatch = byArtistTitle[sig]
+            val localMatch = byArtistTitle[sig]?.firstOrNull { row ->
+                TrackMatchVerifier.evaluateMatch(
+                    targetArtist = song.artist,
+                    targetTitle = song.title,
+                    candArtist = row.artist,
+                    candTitle = row.name,
+                ) == true
+            }
             if (localMatch != null) {
-                trackItemFromRow(localMatch)
+                trackItemFromRow(localMatch, expectedDurationSec = song.durationSecs.coerceAtLeast(0))
             } else {
                 val seed = sleeveHash("${song.artist}|${song.album}|${song.title}|${song.videoId}")
                 val hue = ((seed % 360L).toInt() + 360) % 360

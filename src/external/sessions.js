@@ -163,12 +163,20 @@ export function createStreamSessions({ onRelease = null } = {}) {
         break
       }
     }
+    const rawUrlFilename = urlPath.split('/').pop() || ''
+    let urlFilename = rawUrlFilename
+    try {
+      urlFilename = decodeURIComponent(rawUrlFilename)
+    } catch {
+      urlFilename = rawUrlFilename
+    }
     const hint = [
       cand.title,
       cand.codec,
       cand.resolution,
       ...(Array.isArray(cand.badges) ? cand.badges : []),
       cand.filename,
+      urlFilename,
       r.filename
     ]
       .filter(Boolean)

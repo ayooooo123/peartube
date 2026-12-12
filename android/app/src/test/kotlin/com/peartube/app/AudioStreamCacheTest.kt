@@ -130,6 +130,43 @@ class AudioStreamCacheTest {
         val key60 = AudioStreamCache.cacheKeyFor(track60)
         assertTrue("Metadata disk cache key must use versioned sig2_ prefix: $key10", key10.startsWith("sig2_"))
         assertTrue("Metadata disk cache key must include expectedDurationSec", key10 != key60)
+
+        // Library substitution must distinguish punctuation variants ("In the Flesh?" vs "In the Flesh")
+        // and preserve expectedDurationSec on matched library tracks.
+        val plainEntry = Entry(
+            key = "lib-flesh-plain",
+            id = "album:wall:s02e08",
+            title = "Pink Floyd · The Wall",
+            size = 8_000_000L,
+            sha256 = "sha-plain",
+            local = true,
+            streamUrl = "http://127.0.0.1:41234/?key=wall&blob=8",
+            season = 2,
+            episode = 8,
+            music = MusicMeta(title = "In the Flesh", artist = "Pink Floyd"),
+        )
+        val wallCatalog = LibraryCatalog.build(listOf(plainEntry))
+        val questionRecord = SavedSongRecord(
+            id = "sig:pink floyd|in the flesh?",
+            title = "In the Flesh?",
+            artist = "Pink Floyd",
+            album = "The Wall",
+            externalStreamSource = "Discover",
+            durationSecs = 196,
+        )
+        val questionTrack = questionRecord.toPlayableTrackItem(wallCatalog)
+        assertTrue("Punctuation variant must not substitute library track", questionTrack.isExternalStream)
+        assertEquals(196, questionTrack.expectedDurationSec)
+
+        val plainRecord = questionRecord.copy(
+            id = "sig:pink floyd|in the flesh",
+            title = "In the Flesh",
+            durationSecs = 255,
+        )
+        val plainTrack = plainRecord.toPlayableTrackItem(wallCatalog)
+        assertFalse("Exact library track should match", plainTrack.isExternalStream)
+        assertEquals("lib-flesh-plain", plainTrack.key)
+        assertEquals(255, plainTrack.expectedDurationSec)
     }
 
     @Test

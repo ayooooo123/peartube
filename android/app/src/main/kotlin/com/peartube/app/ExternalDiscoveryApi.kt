@@ -2998,11 +2998,7 @@ object ExternalDiscoveryApi {
             return@withContext AudioStreamResolveOutcome()
         }
 
-        val cacheKey = if (cleanVid.isNotEmpty()) {
-            cleanVid
-        } else {
-            "${cleanArtist.lowercase(Locale.ROOT)}|${cleanTitle.lowercase(Locale.ROOT)}|$expectedDurationSec"
-        }
+        val cacheKey = buildResolvedAudioCacheKey(cleanVid, cleanArtist, cleanTitle, expectedDurationSec)
         val now = System.currentTimeMillis()
         resolvedAudioCache[cacheKey]?.let { (ts, cached) ->
             val src = AudioStreamSource.fromId(cached.source)
@@ -3015,7 +3011,7 @@ object ExternalDiscoveryApi {
 
         // Primary unified path: delegate to `peartube-native` (`discover.audio` over HRPC).
         // Always exclude third-party fallback IDs so older native FFI builds cannot return them,
-        // and validate resolved duration before caching/returning metadata-derived matches.
+        // and apply strict duration validation when exact punctuation title match is not reported.
         if (localApiBaseUrl != null || ActiveEngineBridge.current()?.isBinaryRpc == true) {
             val engineExcludes = excludeSources.map { it.id }.toSet() +
                 AudioStreamSource.DISABLED_FALLBACK_SOURCE_IDS
@@ -3030,12 +3026,13 @@ object ExternalDiscoveryApi {
             if (engineJson != null) {
                 val engineOutcome = parseDiscoverAudioOutcome(engineJson, fallbackVideoId = cleanVid)
                 val engineStream = engineOutcome.stream
+                val nativeExactPunct = engineJson.optBoolean("exactPunctTitle", false)
                 if (engineStream != null) {
                     if (isAcceptableResolvedAudioStream(
                             stream = engineStream,
                             metadataDerived = metadataDerived,
                             expectedDurationSec = expectedDurationSec,
-                            exactPunctTitle = true,
+                            exactPunctTitle = nativeExactPunct,
                         )
                     ) {
                         resolvedAudioCache[cacheKey] = System.currentTimeMillis() to engineStream
@@ -3113,11 +3110,25 @@ object ExternalDiscoveryApi {
         )
     }
 
+    internal fun buildResolvedAudioCacheKey(
+        videoId: String,
+        artist: String,
+        title: String,
+        expectedDurationSec: Int,
+    ): String {
+        val cleanVid = videoId.trim()
+        if (cleanVid.isNotEmpty()) return "vid:$cleanVid"
+        val normArtist = artist.trim().lowercase(Locale.ROOT)
+        val normTitle = title.trim().lowercase(Locale.ROOT)
+        val dur = expectedDurationSec.coerceAtLeast(0)
+        return "meta:v2:${normArtist.length}:$normArtist|${normTitle.length}:$normTitle|$dur"
+    }
+
     internal fun isAcceptableResolvedAudioStream(
         stream: ResolvedAudioStream,
         metadataDerived: Boolean,
         expectedDurationSec: Int,
-        exactPunctTitle: Boolean = true,
+        exactPunctTitle: Boolean = false,
     ): Boolean {
         if (!metadataDerived) return true
         val resolvedDurSec = if (stream.durationMs > 0L) ((stream.durationMs + 500L) / 1000L).toInt() else 0
@@ -3141,7 +3152,6 @@ object ExternalDiscoveryApi {
         cleanTitle: String,
         expectedDurationSec: Int,
     ): Pair<String, Boolean>? {
-        val targetPunct = TrackMatchVerifier.canonicalPunctTitle(cleanTitle, cleanArtist)
         var best: Pair<String, Boolean>? = null
         var bestExactRank = Int.MAX_VALUE
         var bestDurKnownRank = Int.MAX_VALUE
@@ -3150,19 +3160,14 @@ object ExternalDiscoveryApi {
         candidates.forEachIndexed { idx, cand ->
             val vid = cand.videoId.trim()
             if (vid.isEmpty()) return@forEachIndexed
-            if (!TrackMatchVerifier.isStrongMatch(
-                    targetArtist = cleanArtist,
-                    targetTitle = cleanTitle,
-                    candArtist = cand.artist,
-                    candTitle = cand.title,
-                    candDurationSec = cand.durationSec,
-                    expectedDurationSec = expectedDurationSec,
-                )
-            ) {
-                return@forEachIndexed
-            }
-            val candPunct = TrackMatchVerifier.canonicalPunctTitle(cand.title, cleanArtist)
-            val exactPunct = candPunct == targetPunct
+            val exactPunct = TrackMatchVerifier.evaluateMatch(
+                targetArtist = cleanArtist,
+                targetTitle = cleanTitle,
+                candArtist = cand.artist,
+                candTitle = cand.title,
+                candDurationSec = cand.durationSec,
+                expectedDurationSec = expectedDurationSec,
+            ) ?: return@forEachIndexed
             val exactRank = if (exactPunct) 0 else 1
             val durKnownRank = if (expectedDurationSec > 0 && cand.durationSec <= 0) 1 else 0
             val durDiff = if (expectedDurationSec > 0 && cand.durationSec > 0) {
@@ -4578,7 +4583,79 @@ object ExternalDiscoveryApi {
         }
     }
 
-    private fun parseYtmSongFromRow(
+    internal fun extractYtmArtistSegment(runs: JSONArray): Pair<String, String> {
+        data class Seg(
+            var hasArtistLink: Boolean = false,
+            var hasAlbumLink: Boolean = false,
+            var firstBrowseId: String = "",
+            val pieces: MutableList<String> = ArrayList(),
+        )
+        val segments = ArrayList<Seg>().apply { add(Seg()) }
+        for (i in 0 until runs.length()) {
+            val run = runs.optJSONObject(i) ?: continue
+            val raw = run.optString("text")
+            if (raw.isEmpty()) continue
+            val be = run.optJSONObject("navigationEndpoint")?.optJSONObject("browseEndpoint")
+            val bid = be?.optString("browseId").orEmpty().trim()
+            val pt = be?.optJSONObject("browseEndpointContextSupportedConfigs")
+                ?.optJSONObject("browseEndpointContextMusicConfig")
+                ?.optString("pageType")
+                .orEmpty()
+            val isArtistLink = pt == "MUSIC_PAGE_TYPE_ARTIST" || bid.startsWith("UC")
+            val isAlbumLink = pt == "MUSIC_PAGE_TYPE_ALBUM"
+            val parts = raw.split('•', '·')
+            parts.forEachIndexed { idx, piece ->
+                if (idx > 0) segments.add(Seg())
+                if (piece.isNotEmpty()) {
+                    val cur = segments.last()
+                    if (isArtistLink && piece.trim().isNotEmpty()) {
+                        cur.hasArtistLink = true
+                        if (cur.firstBrowseId.isEmpty() && bid.isNotEmpty()) {
+                            cur.firstBrowseId = bid
+                        }
+                    } else if (isAlbumLink && piece.trim().isNotEmpty()) {
+                        cur.hasAlbumLink = true
+                    }
+                    cur.pieces.add(piece)
+                }
+            }
+        }
+        fun joinSeg(pieces: List<String>): String {
+            val sb = StringBuilder()
+            for (piece in pieces) {
+                if (sb.isEmpty()) {
+                    sb.append(piece)
+                } else {
+                    val prevEnd = sb[sb.length - 1]
+                    val nextStart = piece[0]
+                    if (prevEnd.isLetterOrDigit() && nextStart.isLetterOrDigit()) {
+                        sb.append(", ")
+                    }
+                    sb.append(piece)
+                }
+            }
+            return sb.toString().trim()
+        }
+        for (seg in segments) {
+            if (seg.hasArtistLink) {
+                val joined = joinSeg(seg.pieces)
+                if (joined.isNotEmpty()) return joined to seg.firstBrowseId
+            }
+        }
+        for (seg in segments) {
+            if (seg.hasAlbumLink) continue
+            val joined = joinSeg(seg.pieces)
+            if (joined.isEmpty()) continue
+            val low = joined.lowercase(Locale.ROOT)
+            if (low == "song" || low == "video" || low == "single" || low == "ep") continue
+            if (DURATION_MMSS_RE.matches(joined)) continue
+            if (joined.contains("play", ignoreCase = true) || joined.contains("view", ignoreCase = true)) continue
+            return joined to ""
+        }
+        return "" to ""
+    }
+
+    internal fun parseYtmSongFromRow(
         r: JSONObject,
         videoId: String,
         rawTitle: String,
@@ -4600,6 +4677,13 @@ object ExternalDiscoveryApi {
                     ?.optJSONObject("musicResponsiveListItemFlexColumnRenderer")
                     ?.optJSONObject("text")
                     ?.optJSONArray("runs") ?: continue
+                if (artist.isEmpty()) {
+                    val (parsedArtist, parsedBrowseId) = extractYtmArtistSegment(runs)
+                    if (parsedArtist.isNotEmpty() && (parsedBrowseId.isNotEmpty() || c == 1)) {
+                        artist = parsedArtist
+                        artistBrowseId = parsedBrowseId
+                    }
+                }
                 for (i in 0 until runs.length()) {
                     val run = runs.optJSONObject(i) ?: continue
                     val text = run.optString("text").trim()
@@ -4611,12 +4695,6 @@ object ExternalDiscoveryApi {
                         ?.optString("pageType")
                         .orEmpty()
                     when {
-                        pt == "MUSIC_PAGE_TYPE_ARTIST" -> {
-                            if (artist.isEmpty()) {
-                                artist = text
-                                artistBrowseId = bid
-                            }
-                        }
                         pt == "MUSIC_PAGE_TYPE_ALBUM" -> {
                             if (album.isEmpty()) {
                                 album = text
@@ -4625,9 +4703,6 @@ object ExternalDiscoveryApi {
                         }
                         DURATION_MMSS_RE.matches(text) -> durationText = text
                         text.contains("play", ignoreCase = true) || text.contains("view", ignoreCase = true) -> playsText = text
-                        !text.equals("Song", true) && !text.equals("Video", true) && artist.isEmpty() && c == 1 -> {
-                            artist = text
-                        }
                     }
                 }
             }

@@ -805,6 +805,132 @@ class AudioStreamBalancerTest {
         assertTrue(TrackMatchVerifier.isStrongMatch("Nathan Dawe", "No Time for Tears (feat. Little Mix)", "Nathan Dawe, Little Mix", "No Time for Tears", 196, 196))
         assertTrue(TrackMatchVerifier.isStrongMatch("Nathan Dawe, Little Mix", "No Time for Tears", "Nathan Dawe", "No Time for Tears (feat. Little Mix)", 196, 196))
         assertFalse(TrackMatchVerifier.isStrongMatch("Nathan Dawe", "No Time for Tears (feat. Little Mix)", "Nathan Dawe, Little Mix", "No Time for Tears (Mix)", 196, 196))
+        // Strict default duration check on native-resolved metadata matches rejects 255s for 196s.
+        val resolved255s = resolved60s.copy(durationMs = 255_000L, videoId = "fleshP12345")
+        val resolved196s = resolved60s.copy(durationMs = 196_000L, videoId = "fleshQ12345")
+        assertFalse(
+            ExternalDiscoveryApi.isAcceptableResolvedAudioStream(
+                stream = resolved255s,
+                metadataDerived = true,
+                expectedDurationSec = 196,
+            ),
+        )
+        assertTrue(
+            ExternalDiscoveryApi.isAcceptableResolvedAudioStream(
+                stream = resolved196s,
+                metadataDerived = true,
+                expectedDurationSec = 196,
+            ),
+        )
+        // In-memory metadata cache key must be collision-free across delimiter characters.
+        assertTrue(
+            ExternalDiscoveryApi.buildResolvedAudioCacheKey("", "A|B", "C", 180) !=
+                ExternalDiscoveryApi.buildResolvedAudioCacheKey("", "A", "B|C", 180),
+        )
+        // Featured-artist multiplicity ("Years & Years") and combined-prefix exact ranking.
+        assertTrue(TrackMatchVerifier.isStrongMatch("Jax Jones", "Play (feat. Years & Years)", "Jax Jones, Years & Years", "Play", 186, 186))
+        assertFalse(TrackMatchVerifier.isStrongMatch("Jax Jones", "Play (feat. Years & Years)", "Jax Jones, Years", "Play", 186, 186))
+        val combinedPrefixCand = ExternalDiscoveryApi.RankedTrackCandidate(
+            "tears123456",
+            "Nathan Dawe, Little Mix",
+            "Nathan Dawe, Little Mix - No Time for Tears",
+            196,
+        )
+        assertEquals(
+            "tears123456" to true,
+            ExternalDiscoveryApi.pickBestMatchingCandidate(
+                listOf(combinedPrefixCand),
+                "Nathan Dawe",
+                "No Time for Tears (feat. Little Mix)",
+                196,
+            ),
+        )
+        // Parser-to-ranking end-to-end: YTM multi-artist runs (both linked and partially linked)
+        // must preserve all collaborating artists so duets match duets and solo requests reject duets.
+        val ytmDuetRow = org.json.JSONObject(
+            """
+            {
+              "flexColumns": [
+                { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [ { "text": "Bad Blood" } ] } } },
+                {
+                  "musicResponsiveListItemFlexColumnRenderer": {
+                    "text": {
+                      "runs": [
+                        { "text": "Song" },
+                        { "text": " • " },
+                        { "text": "Taylor Swift", "navigationEndpoint": { "browseEndpoint": { "browseId": "UC1111111111111111111111", "browseEndpointContextSupportedConfigs": { "browseEndpointContextMusicConfig": { "pageType": "MUSIC_PAGE_TYPE_ARTIST" } } } } },
+                        { "text": " & " },
+                        { "text": "Kendrick Lamar", "navigationEndpoint": { "browseEndpoint": { "browseId": "UC2222222222222222222222", "browseEndpointContextSupportedConfigs": { "browseEndpointContextMusicConfig": { "pageType": "MUSIC_PAGE_TYPE_ARTIST" } } } } },
+                        { "text": " • " },
+                        { "text": "3:20" }
+                      ]
+                    }
+                  }
+                }
+              ]
+            }
+            """.trimIndent(),
+        )
+        val parsedDuet = ExternalDiscoveryApi.parseYtmSongFromRow(ytmDuetRow, "duet1234567", "Bad Blood", "")
+        assertNotNull(parsedDuet)
+        assertEquals("Taylor Swift & Kendrick Lamar", parsedDuet!!.artist)
+        val duetCand = ExternalDiscoveryApi.RankedTrackCandidate(parsedDuet.videoId, parsedDuet.artist, parsedDuet.title, parsedDuet.durationSecs)
+        assertEquals(
+            "duet1234567" to true,
+            ExternalDiscoveryApi.pickBestMatchingCandidate(listOf(duetCand), "Taylor Swift", "Bad Blood (feat. Kendrick Lamar)", 200),
+        )
+        assertEquals(
+            null,
+            ExternalDiscoveryApi.pickBestMatchingCandidate(listOf(duetCand), "Taylor Swift", "Bad Blood", 200),
+        )
+        val partialYtmRow = org.json.JSONObject(
+            """
+            {
+              "flexColumns": [
+                { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [ { "text": "Slow Dancing" } ] } } },
+                {
+                  "musicResponsiveListItemFlexColumnRenderer": {
+                    "text": {
+                      "runs": [
+                        { "text": "Song" },
+                        { "text": " • " },
+                        { "text": "V", "navigationEndpoint": { "browseEndpoint": { "browseId": "UC3333333333333333333333", "browseEndpointContextSupportedConfigs": { "browseEndpointContextMusicConfig": { "pageType": "MUSIC_PAGE_TYPE_ARTIST" } } } } },
+                        { "text": " & " },
+                        { "text": "IU" },
+                        { "text": " • " },
+                        { "text": "3:07" }
+                      ]
+                    }
+                  }
+                }
+              ]
+            }
+            """.trimIndent(),
+        )
+        val parsedPartial = ExternalDiscoveryApi.parseYtmSongFromRow(partialYtmRow, "part1234567", "Slow Dancing", "")
+        assertNotNull(parsedPartial)
+        assertEquals("V & IU", parsedPartial!!.artist)
+        val partialCand = ExternalDiscoveryApi.RankedTrackCandidate(parsedPartial.videoId, parsedPartial.artist, parsedPartial.title, parsedPartial.durationSecs)
+        assertEquals(null, ExternalDiscoveryApi.pickBestMatchingCandidate(listOf(partialCand), "V", "Slow Dancing", 187))
+        assertEquals("part1234567" to true, ExternalDiscoveryApi.pickBestMatchingCandidate(listOf(partialCand), "V, IU", "Slow Dancing", 187))
+        // Combined prefix preserves guest credits even when artist column lists only primary artist.
+        assertTrue(TrackMatchVerifier.isStrongMatch("Nathan Dawe", "No Time for Tears (feat. Little Mix)", "Nathan Dawe", "Nathan Dawe, Little Mix - No Time for Tears", 196, 196))
+        assertFalse(TrackMatchVerifier.isStrongMatch("Nathan Dawe", "No Time for Tears (feat. Little Mix)", "Other Performer", "Nathan Dawe, Little Mix - No Time for Tears", 196, 196))
+        // Clean vs Explicit qualifiers must not collapse into identical titles.
+        assertFalse(TrackMatchVerifier.isStrongMatch("Artist", "Song (Clean)", "Artist", "Song (Explicit)", 200, 200))
+        assertTrue(TrackMatchVerifier.isStrongMatch("Artist", "Song (Clean)", "Artist", "Song (Clean)", 200, 200))
+        assertEquals(
+            "clen1234567" to true,
+            ExternalDiscoveryApi.pickBestMatchingCandidate(
+                listOf(
+                    ExternalDiscoveryApi.RankedTrackCandidate("expl1234567", "Artist", "Song (Explicit)", 200),
+                    ExternalDiscoveryApi.RankedTrackCandidate("clen1234567", "Artist", "Song (Clean)", 200),
+                ),
+                "Artist",
+                "Song (Clean)",
+                200,
+            ),
+        )
         assertTrue(TrackMatchVerifier.isStrongMatch("Years & Years", "King", "Years & Years - Topic", "King", 215, 215))
         // HLS master variant selection must skip low-bandwidth video-only variants and pick audio-bearing variants.
         val videoOnlyMaster = """

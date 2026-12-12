@@ -3,7 +3,7 @@
 //! token validation for retired-token guard on external saves, playback revoke, and lifetime checks.
 //! Part of G9 extractions to shrink app.rs and receiver_main.rs.
 
-use peartube::external_api::ExternalPlayContext;
+use peartube::external_api::{ExternalPlayContext, ExternalSaveResult};
 use peartube::worker::Entry;
 use crate::receiver_state::PlaybackOrigin;
 
@@ -65,6 +65,30 @@ impl PlaybackSession {
             && matches!(self.state, PlaybackState::Active | PlaybackState::Initializing)
     }
 
+    pub fn finish_save(
+        &self,
+        generation: u32,
+        token: &str,
+        ext: &mut ExternalPlayContext,
+        outcome: Result<ExternalSaveResult, String>,
+    ) -> bool {
+        if !self.is_valid_for(generation, Some(token)) || ext.token != token || !ext.saving {
+            return false;
+        }
+        ext.saving = false;
+        match outcome {
+            Ok(saved) => {
+                ext.saved_notice = Some(if saved.target == "relay" {
+                    format!("Sent \"{}\" to Home Relay.", saved.title)
+                } else {
+                    format!("Saving \"{}\" to PearTube.", saved.title)
+                });
+            }
+            Err(err) => ext.save_error = Some(err),
+        }
+        true
+    }
+
     pub fn revoke(&mut self) {
         self.state = PlaybackState::Revoked;
     }
@@ -102,10 +126,94 @@ impl PlaybackSession {
     }
 }
 
+/// A cancellation releases the controls immediately. A late reply cannot release a newer owner.
+#[derive(Default)]
+pub(crate) struct PlayRequests {
+    pub seq: u64,
+    pub busy: bool,
+}
+
+impl PlayRequests {
+    pub fn advance(&mut self) -> u64 {
+        self.seq = self.seq.wrapping_add(1);
+        self.busy = false;
+        self.seq
+    }
+
+    pub fn begin(&mut self) -> u64 {
+        let seq = self.advance();
+        self.busy = true;
+        seq
+    }
+
+    pub fn cancel(&mut self) {
+        if self.busy {
+            self.advance();
+        }
+    }
+
+    pub fn finish(&mut self, seq: u64) -> bool {
+        if !self.busy || self.seq != seq {
+            return false;
+        }
+        self.busy = false;
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use peartube::worker::Entry;
+
+    #[test]
+    fn delayed_save_cannot_update_another_stream_or_reused_token() {
+        let mut ext = ExternalPlayContext {
+            token: "B".into(), media_id: "B".into(), title: "B".into(), year: None,
+            season: None, episode: None, provider: String::new(), can_save_to_peartube: true,
+            home_relay_configured: false, saving: true, saved_notice: None, save_error: None,
+        };
+        let mut live = PlaybackSession::from_local_entry(
+            Entry::default(), 2, Some(&ext), PlaybackOrigin::LocalOrExternal,
+        );
+        live.activate();
+        for (generation, token) in [(1, "A"), (1, "B"), (2, "A")] {
+            assert!(!live.finish_save(generation, token, &mut ext, Ok(Default::default())));
+            assert!(!live.finish_save(generation, token, &mut ext, Err("late".into())));
+            assert!(ext.saving && ext.saved_notice.is_none() && ext.save_error.is_none());
+        }
+        assert!(live.finish_save(2, "B", &mut ext, Ok(Default::default())));
+        assert!(ext.saved_notice.is_some() && !ext.saving);
+    }
+
+    #[test]
+    fn dismissal_or_cast_releases_play_and_rejects_late_resolve() {
+        let mut requests = PlayRequests::default();
+        let candidate = requests.begin();
+        requests.cancel();
+        assert!(!requests.busy);
+        assert!(!requests.finish(candidate));
+        let external = requests.begin();
+        requests.advance();
+        assert!(!requests.busy);
+        assert!(!requests.finish(external));
+    }
+
+    #[test]
+    fn only_newest_play_can_commit_in_either_reply_order() {
+        for old_first in [true, false] {
+            let mut requests = PlayRequests::default();
+            let old = requests.begin();
+            let new = requests.begin();
+            if old_first {
+                assert!(!requests.finish(old));
+                assert!(requests.busy);
+            }
+            assert!(requests.finish(new));
+            assert!(!requests.finish(old));
+            assert!(!requests.busy);
+        }
+    }
 
     #[test]
     fn entry_preservation_and_retired_token_guard() {

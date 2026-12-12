@@ -75,6 +75,15 @@ impl Default for Settings {
 }
 
 impl Settings {
+    /// Check the current node store and legacy tracker stores before loading personal caches.
+    pub fn vault_exists_on_disk(&self) -> bool {
+        let trackers = DATA_DIR.join("trackers");
+        crate::worker::node_storage_dir().join("vault.enc").exists()
+            || [self.tracker.as_str(), "linked", "default", "local", "desktop"]
+                .into_iter()
+                .any(|f| !f.is_empty() && trackers.join(f).join("vault.enc").exists())
+    }
+
     pub fn has_sources(&self) -> bool {
         !self.tracker.is_empty() || !self.mnemonic.is_empty() || !self.sources.is_empty()
     }

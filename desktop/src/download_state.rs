@@ -46,38 +46,72 @@ fn unique_download_path(dir: &Path, stem: &str, ext: &str) -> PathBuf {
         .find(|e| lower.ends_with(*e))
         .map(|e| (&stem[..stem.len() - e.len()], *e))
         .unwrap_or((stem, ext));
-    // Treat any final file and any in-flight `.part`/`.part-*` sibling as occupied so two
-    // concurrent or overlapping attempts never share a destination (#4).
-    let occupied: std::collections::HashSet<String> = std::fs::read_dir(dir)
-        .map(|entries| {
-            entries
-                .flatten()
-                .filter_map(|e| e.file_name().to_str().map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default();
-    let is_taken = |name: &str| {
-        occupied.contains(name)
-            || occupied
-                .iter()
-                .any(|n| n.starts_with(&format!("{name}.part")))
-    };
-    let first = format!("{base}{suffix}");
-    if !is_taken(&first) {
-        return dir.join(first);
+    available_download_path(dir, &format!("{base}{suffix}"))
+}
+
+fn numbered_path(path: &Path, n: u32) -> PathBuf {
+    let mut name = path.file_stem().unwrap_or_default().to_owned();
+    name.push(format!(" ({n})"));
+    if let Some(ext) = path.extension() {
+        name.push(".");
+        name.push(ext);
     }
-    for n in 2..1000 {
-        let candidate = format!("{base} ({n}){suffix}");
-        if !is_taken(&candidate) {
-            return dir.join(candidate);
+    path.with_file_name(name)
+}
+
+pub(crate) fn available_download_path(dir: &Path, filename: &str) -> PathBuf {
+    let name = Path::new(filename.trim()).file_name().unwrap_or("media.mkv".as_ref());
+    let first = dir.join(name);
+    // This snapshot is only a naming hint. Publication must be exclusive even if it is stale.
+    let mut occupied = std::collections::HashSet::new();
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_lowercase();
+            if let Some((base, tail)) = name.rsplit_once(".part")
+                && (tail.is_empty() || tail.starts_with('-'))
+            {
+                occupied.insert(base.to_owned());
+            }
+            occupied.insert(name);
         }
     }
-    dir.join(format!("{base}-{}{suffix}", std::process::id()))
+    let taken = |path: &Path| occupied.contains(&path.file_name().unwrap().to_string_lossy().to_lowercase());
+    if !taken(&first) {
+        return first;
+    }
+    for n in 2..10_000 {
+        let path = numbered_path(&first, n);
+        if !taken(&path) {
+            return path;
+        }
+    }
+    first
+}
+
+pub(crate) fn publish_download(part: &Path, first: PathBuf, cancel: &AtomicBool) -> Result<PathBuf, String> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    let mut path = first.clone();
+    for n in 2..=10_000 {
+        if cancel.load(Ordering::Acquire) {
+            remove_partial(part);
+            return Err("cancelled".into());
+        }
+        match renameat_with(CWD, part, CWD, &path, RenameFlags::NOREPLACE) {
+            Ok(()) => return Ok(path),
+            Err(rustix::io::Errno::EXIST) => path = numbered_path(&first, n),
+            Err(err) => {
+                remove_partial(part);
+                return Err(format!("Cannot save download {}: {err}", path.display()));
+            }
+        }
+    }
+    remove_partial(part);
+    Err(format!("No free download name for {}", first.display()))
 }
 
 /// Removes a partial download file, logging (never silently swallowing) a cleanup failure. The
 /// primary error is returned separately by the caller.
-fn remove_partial(path: &Path) {
+pub(crate) fn remove_partial(path: &Path) {
     if let Err(e) = std::fs::remove_file(path)
         && e.kind() != std::io::ErrorKind::NotFound
     {
@@ -153,9 +187,9 @@ pub fn stream_entry_to_downloads(
         final_path.file_name().and_then(|s| s.to_str()).unwrap_or("media.mkv")
     ));
 
+    let file = std::fs::File::create_new(&part_path).map_err(|e| format!("Create {}: {e}", part_path.display()))?;
     let mut chunk = vec![0u8; 256 * 1024];
     let write_res = (|| -> Result<u64, String> {
-        let file = std::fs::File::create(&part_path).map_err(|e| format!("Create {}: {e}", part_path.display()))?;
         let mut out = BufWriter::with_capacity(512 * 1024, file);
         let mut total_written = 0u64;
         loop {
@@ -178,21 +212,11 @@ pub fn stream_entry_to_downloads(
 
     match write_res {
         Ok(written) => {
-            // Cancel that lands after the final read but before the rename must not publish a
-            // completed file (#4).
-            if cancel.load(Ordering::SeqCst) {
-                remove_partial(&part_path);
-                return Err("cancelled".into());
-            }
             if expected_size > 0 && written != expected_size {
                 remove_partial(&part_path);
                 return Err(format!("Incomplete transfer ({written} of {expected_size} bytes)"));
             }
-            std::fs::rename(&part_path, &final_path).map_err(|e| {
-                remove_partial(&part_path);
-                format!("Finalize download: {e}")
-            })?;
-            Ok(final_path)
+            publish_download(&part_path, final_path, cancel)
         }
         Err(err) => {
             remove_partial(&part_path);
@@ -204,6 +228,46 @@ pub fn stream_entry_to_downloads(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concurrent_publication_preserves_both_files_and_existing_alias() {
+        let dir = std::env::temp_dir().join(format!("pt-publish-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("Movie.mkv"), b"original").unwrap();
+        let first = unique_download_path(&dir, "movie", ".mkv");
+        assert_eq!(first, dir.join("movie (2).mkv"));
+        let start = std::sync::Barrier::new(2);
+        let publish = |id: u8| {
+            let part = dir.join(format!("movie (2).mkv.part-{id}"));
+            std::fs::write(&part, [id]).unwrap();
+            start.wait();
+            let path = publish_download(&part, first.clone(), &AtomicBool::new(false)).unwrap();
+            assert!(!part.exists());
+            path
+        };
+        let (a, b) = std::thread::scope(|s| {
+            let a = s.spawn(|| publish(1));
+            let b = publish(2);
+            (a.join().unwrap(), b)
+        });
+        assert_ne!(a, b);
+        assert_eq!(std::fs::read(a).unwrap(), [1]);
+        assert_eq!(std::fs::read(b).unwrap(), [2]);
+        assert_eq!(std::fs::read(dir.join("Movie.mkv")).unwrap(), b"original");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn cancelled_publication_only_removes_its_partial() {
+        let dir = std::env::temp_dir().join(format!("pt-cancel-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let part = dir.join("Movie.mkv.part-1");
+        let target = dir.join("Movie.mkv");
+        std::fs::write(&part, b"cancelled").unwrap();
+        assert_eq!(publish_download(&part, target.clone(), &AtomicBool::new(true)).unwrap_err(), "cancelled");
+        assert!(!part.exists() && !target.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn unique_download_path_reserves_in_flight_part_siblings() {

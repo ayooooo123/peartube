@@ -117,8 +117,15 @@ jobs:
       - run: sh worklet/bare-kit.sh darwin
       - run: sh desktop/bundle.sh --engine js
       - run: sh desktop/bundle.sh --receiver --engine js
-      - name: Run G3 desktop state-file loader unit tests
-        run: cargo test --manifest-path desktop/Cargo.toml --lib state_file
+      - name: Run desktop persistence, download, parser and playback regressions
+        run: |
+          cargo test --manifest-path desktop/Cargo.toml --lib -- \
+            state_file:: state_persistence:: download_state:: media_source:: \
+            decode_chunked_rejects_oversize parse_http_response_content_length_and_chunked
+          cargo test --manifest-path desktop/Cargo.toml --bin PearTube -- \
+            external_settings:: account_shelves_merge
+          cargo test --manifest-path desktop/Cargo.toml --bin PearTubeReceiver -- \
+            receiver_session:: receiver_state::
       - name: Check G2 desktop clippy baseline (let_underscore_must_use, let_underscore_future)
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

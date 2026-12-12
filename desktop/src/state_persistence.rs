@@ -15,6 +15,11 @@ use std::thread::JoinHandle;
 use serde::Serialize;
 
 use crate::state_file;
+use crate::worker::VaultStatus;
+
+pub fn can_apply_account_result(vault: &VaultStatus, issued_epoch: u64, current_epoch: u64) -> bool {
+    issued_epoch == current_epoch && !(vault.configured && vault.locked)
+}
 
 enum Command {
     Save { path: PathBuf, payload: Vec<u8> },
@@ -48,6 +53,20 @@ impl UiBackgroundWriter {
             .map_err(|_| {
                 eprintln!("CRITICAL: UI background writer channel closed; a state write was dropped");
             })
+    }
+
+    pub fn save_personal_json<T: Serialize>(&self, vault: &VaultStatus, dir: &Path, name: &str, value: &T) {
+        if !vault.configured {
+            self.save_json(dir.join(name), value);
+        }
+    }
+
+    pub fn purge_personal(&self, dir: &Path) -> Result<(), String> {
+        self.purge(vec![
+            dir.join("watch-history.json"),
+            dir.join("visited-shelves.json"),
+            dir.join("music-state.json"),
+        ])
     }
 
     /// Serializes `value` on the caller and defers the durable write (fsync + rename) to the
@@ -178,6 +197,34 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).expect("create temp dir");
         dir
+    }
+
+    #[test]
+    fn vault_purge_blocks_later_ticks_and_delayed_account_results() {
+        let dir = temp_dir("vault");
+        let writer = UiBackgroundWriter::new();
+        let mut vault = VaultStatus::default();
+        let names = ["watch-history.json", "visited-shelves.json", "music-state.json"];
+        for name in names {
+            writer.save_personal_json(&vault, &dir, name, &1);
+        }
+        writer.drain();
+        assert!(names.iter().all(|name| dir.join(name).exists()));
+        vault.configured = true;
+        vault.locked = true;
+        writer.purge_personal(&dir).unwrap();
+        assert!(!can_apply_account_result(&vault, 1, 1));
+        for locked in [true, false] {
+            vault.locked = locked;
+            for name in names {
+                writer.save_personal_json(&vault, &dir, name, &2);
+            }
+            writer.drain();
+            assert!(names.iter().all(|name| !dir.join(name).exists()));
+        }
+        assert!(!can_apply_account_result(&vault, 0, 2));
+        assert!(can_apply_account_result(&vault, 2, 2));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

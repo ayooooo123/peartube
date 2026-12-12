@@ -824,7 +824,7 @@ impl TvReceiverApp {
                     .gap_3()
                     .child(
                         div().rounded(px(10.)).border_2().border_color(if sub_focused && self.nav.sub_idx == 0 { rgb(RING) } else { transparent_black().into() }).child(
-                            Button::new("td-play").primary().disabled(self.play_busy).label(if self.play_busy { "Opening…" } else { "Play" }).on_click(cx.listener(move |this, _, window, cx| {
+                            Button::new("td-play").primary().disabled(self.play_requests.busy).label(if self.play_requests.busy { "Opening…" } else { "Play" }).on_click(cx.listener(move |this, _, window, cx| {
                                 if has_series_eps && let Some(d) = &detail_for_play {
                                     let (s, e) = first_episode_for_season(Some(d), selected_season);
                                     let (items, start_idx) = build_catalog_series_queue(d, None, Some((s, e)));
@@ -842,7 +842,7 @@ impl TvReceiverApp {
                             if is_series {
                                 Button::new("td-shuffle")
                                     .ghost()
-                                    .disabled(self.play_busy || !has_series_eps)
+                                    .disabled(self.play_requests.busy || !has_series_eps)
                                     .label("Shuffle")
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         if let Some(d) = &detail_for_shuf {
@@ -873,6 +873,7 @@ impl TvReceiverApp {
                     .child(
                         div().rounded(px(10.)).border_2().border_color(if sub_focused && self.nav.sub_idx == 3 { rgb(RING) } else { transparent_black().into() }).child(
                             Button::new("td-back").ghost().label("Back").on_click(cx.listener(|this, _, _, cx| {
+                                this.play_requests.cancel();
                                 this.title_detail = None;
                                 cx.notify();
                             })),

@@ -17,6 +17,7 @@ use parking_lot::Mutex;
 use player::backend::Backend;
 use player::{ByteSource, Event, Player, PlayerOptions};
 
+use crate::download_state::{available_download_path as unique_download_path, publish_download, remove_partial};
 use crate::ipc_schema::peartube_ipc::{MediaOpenReq, MediaReadReq};
 use crate::playback::CODECS;
 use crate::worker::{Entry, worker};
@@ -270,53 +271,6 @@ fn downloads_dir() -> Result<PathBuf, String> {
     Ok(dir)
 }
 
-fn unique_download_path(dir: &std::path::Path, filename: &str) -> PathBuf {
-    let clean = filename.trim();
-    let name = if clean.is_empty() { "media.mkv" } else { clean };
-    // Treat any final file and any in-flight `.part`/`.part-*` sibling as occupied so two
-    // overlapping attempts never share a destination (#4).
-    let occupied: std::collections::HashSet<String> = std::fs::read_dir(dir)
-        .map(|entries| {
-            entries
-                .flatten()
-                .filter_map(|e| e.file_name().to_str().map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default();
-    let is_taken = |n: &str| {
-        occupied.contains(n)
-            || occupied
-                .iter()
-                .any(|e| e.starts_with(&format!("{n}.part")))
-    };
-    let first = dir.join(name);
-    if !is_taken(name) {
-        return first;
-    }
-    let (stem, ext) = match name.rsplit_once('.') {
-        Some((s, e)) if !s.is_empty() && !e.is_empty() => (s, Some(e)),
-        _ => (name, None),
-    };
-    for n in 2..10_000 {
-        let candidate = match ext {
-            Some(e) => format!("{stem} ({n}).{e}"),
-            None => format!("{stem} ({n})"),
-        };
-        if !is_taken(&candidate) {
-            return dir.join(candidate);
-        }
-    }
-    first
-}
-
-fn remove_partial_download(path: &std::path::Path) {
-    if let Err(e) = std::fs::remove_file(path)
-        && e.kind() != std::io::ErrorKind::NotFound
-    {
-        eprintln!("media_source: failed to remove partial download {}: {e}", path.display());
-    }
-}
-
 /// Streams a P2P entry directly over HRPC `mediaOpen` + `mediaRead` into `~/Downloads/`.
 pub fn download_p2p_entry(
     entry: &Entry,
@@ -348,8 +302,10 @@ pub fn download_p2p_entry(
         .unwrap_or("media.mkv");
     let part_path = dir.join(format!("{file_name}.part-{attempt}"));
 
-    let mut file = std::fs::File::create(&part_path)
-        .map_err(|e| format!("Cannot create {}: {e}", part_path.display()))?;
+    let mut file = std::fs::File::create_new(&part_path).map_err(|e| {
+        w.media_close_async(opened.handle);
+        format!("Cannot create {}: {e}", part_path.display())
+    })?;
     let mut written = 0u64;
     let res = w.media_read_stream_blocking(
         MediaReadReq {
@@ -377,25 +333,11 @@ pub fn download_p2p_entry(
     w.media_close_async(opened.handle);
     drop(file);
 
-    if let Err(err) = res {
-        remove_partial_download(&part_path);
+    if let Err(err) = res.and_then(|_| verify_p2p_download_size(opened.size, written)) {
+        remove_partial(&part_path);
         return Err(err);
     }
-    // Cancel that lands after the final read but before the rename must not publish a file (#4).
-    if cancel.load(Ordering::Acquire) {
-        remove_partial_download(&part_path);
-        return Err("cancelled".into());
-    }
-    // JS audit #11: verify length/completion before committing the final path.
-    if let Err(err) = verify_p2p_download_size(opened.size, written) {
-        remove_partial_download(&part_path);
-        return Err(err);
-    }
-    std::fs::rename(&part_path, &final_path).map_err(|e| {
-        remove_partial_download(&part_path);
-        format!("Cannot save download {}: {e}", final_path.display())
-    })?;
-    Ok(final_path)
+    publish_download(&part_path, final_path, cancel)
 }
 
 /// Verifies a completed P2P byte count against the opened size before committing the final path.

@@ -137,9 +137,7 @@ fn is_blocked(path: &Path) -> bool {
 /// Also removes any on-disk `.corrupt-*` quarantine markers so an explicit recovery actually
 /// unblocks subsequent loads and saves.
 pub fn clear_state_file_block(path: &Path) {
-    let key = state_key(path);
-    let mut guard = BLOCKED_PATHS.lock().unwrap_or_else(|e| e.into_inner());
-    guard.remove(&key);
+    clear_memory_block(path);
     if let Err(err) = remove_quarantine_markers(path) {
         eprintln!(
             "state_file: failed to remove quarantine markers for {}: {err}",
@@ -148,26 +146,49 @@ pub fn clear_state_file_block(path: &Path) {
     }
 }
 
+fn clear_memory_block(path: &Path) {
+    let key = state_key(path);
+    BLOCKED_PATHS.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+}
+
 /// Returns the file name prefix used by quarantine markers (`<name>.corrupt-`).
 fn quarantine_marker_prefix(path: &Path) -> Option<(PathBuf, String)> {
     let file_name = path.file_name()?.to_str()?;
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     Some((parent.to_path_buf(), format!("{file_name}.corrupt-")))
 }
 
 /// Finds the first on-disk quarantine marker for `path`, if any. A marker means a previous
 /// process (or load) moved a corrupt file aside and recovery has not yet run, so the path must
 /// stay fail-closed even across restarts (distinct from a clean first-run `NotFound`).
-fn find_quarantine_marker(path: &Path) -> Option<PathBuf> {
-    let (parent, prefix) = quarantine_marker_prefix(path)?;
-    let entries = fs::read_dir(&parent).ok()?;
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        if name.to_string_lossy().starts_with(&prefix) {
-            return Some(entry.path());
+fn find_quarantine_marker(path: &Path) -> io::Result<Option<PathBuf>> {
+    let (parent, prefix) = quarantine_marker_prefix(path)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid state filename"))?;
+    let entries = match fs::read_dir(parent) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    for entry in entries {
+        let entry = entry?;
+        if entry.file_name().to_string_lossy().starts_with(&prefix) {
+            return Ok(Some(entry.path()));
         }
     }
-    None
+    Ok(None)
+}
+
+fn check_quarantine(path: &Path) -> Result<(), StateFileError> {
+    let err = match find_quarantine_marker(path) {
+        Ok(None) => return Ok(()),
+        Ok(Some(quarantine_path)) => StateFileError::UnresolvedQuarantine {
+            path: path.to_path_buf(),
+            quarantine_path,
+        },
+        Err(source) => StateFileError::Io { path: path.to_path_buf(), source },
+    };
+    mark_blocked(path);
+    Err(err)
 }
 
 fn remove_quarantine_markers(path: &Path) -> io::Result<()> {
@@ -179,7 +200,8 @@ fn remove_quarantine_markers(path: &Path) -> io::Result<()> {
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(err) => return Err(err),
     };
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = entry?;
         let name = entry.file_name();
         if name.to_string_lossy().starts_with(&prefix) {
             if let Err(err) = fs::remove_file(entry.path())
@@ -282,14 +304,8 @@ fn load_json_state_with_timestamp<T: DeserializeOwned>(
             // Durable quarantine: if a previous load moved the file aside and recovery has not
             // run, this is an unresolved corruption — not a clean first run. Stay fail-closed so
             // `read -> read -> save` and `read -> restart -> save` never recreate a live file.
-            if let Some(quarantine_path) = find_quarantine_marker(path) {
-                mark_blocked(path);
-                return Err(StateFileError::UnresolvedQuarantine {
-                    path: path.to_path_buf(),
-                    quarantine_path,
-                });
-            }
-            clear_state_file_block(path);
+            check_quarantine(path)?;
+            clear_memory_block(path);
             return Ok(None);
         }
         Err(source) => {
@@ -303,7 +319,7 @@ fn load_json_state_with_timestamp<T: DeserializeOwned>(
 
     match serde_json::from_slice::<T>(&bytes) {
         Ok(value) => {
-            clear_state_file_block(path);
+            clear_memory_block(path);
             Ok(Some(value))
         }
         Err(source) => {
@@ -379,13 +395,7 @@ pub fn save_json_state_bytes(path: &Path, payload: &[u8]) -> Result<(), StateFil
     }
     // Durable fail-closed on save: an on-disk quarantine marker survives a restart, so even a
     // fresh process refuses to recreate the live file until recovery removes the marker.
-    if let Some(quarantine_path) = find_quarantine_marker(path) {
-        mark_blocked(path);
-        return Err(StateFileError::UnresolvedQuarantine {
-            path: path.to_path_buf(),
-            quarantine_path,
-        });
-    }
+    check_quarantine(path)?;
     assert_existing_target_readable(path)?;
 
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
@@ -565,12 +575,45 @@ mod tests {
 
         // Explicit recovery clears the marker and unblocks saving.
         clear_state_file_block(&path);
-        assert!(find_quarantine_marker(&path).is_none(), "recovery removes the marker");
+        assert!(find_quarantine_marker(&path).unwrap().is_none(), "recovery removes the marker");
         save_json_state(&path, &replacement).expect("save succeeds after recovery");
         let reloaded: Option<SampleState> = load_json_state(&path).expect("reload after recovery");
         assert_eq!(reloaded, Some(replacement));
 
         fs::remove_dir_all(&dir).expect("cleanup temp dir");
+    }
+
+    #[test]
+    fn valid_restoration_does_not_discard_quarantined_bytes() {
+        let dir = temp_dir("restored");
+        let path = dir.join("state.json");
+        let copy = dir.join("state.json.corrupt-123");
+        fs::write(&path, b"broken").unwrap();
+        assert!(matches!(load_json_state_with_timestamp::<u32>(&path, 123), Err(StateFileError::Corrupt { .. })));
+        fs::write(&path, b"42").unwrap();
+        assert_eq!(load_json_state::<u32>(&path).unwrap(), Some(42));
+        assert_eq!(fs::read(&copy).unwrap(), b"broken");
+        assert!(matches!(save_json_state(&path, &0), Err(StateFileError::UnresolvedQuarantine { .. })));
+        assert_eq!(fs::read(&path).unwrap(), b"42");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unlistable_parent_blocks_missing_load_and_fresh_save() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("unlistable");
+        let path = dir.join("state.json");
+        assert_eq!(load_json_state::<u32>(&path).unwrap(), None);
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o300)).unwrap();
+        let load = load_json_state::<u32>(&path);
+        clear_memory_block(&path);
+        let save = save_json_state(&path, &1);
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(matches!(load, Err(StateFileError::Io { .. })));
+        assert!(matches!(save, Err(StateFileError::Io { .. })));
+        assert!(!path.exists());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

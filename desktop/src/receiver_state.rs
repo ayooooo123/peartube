@@ -12,13 +12,13 @@ use futures_channel::mpsc::{UnboundedReceiver, unbounded};
 use gpui_kit::{ImageFormat, SharedString};
 use peartube::catalog::{AlbumTile, TrackRow, track_name, track_no};
 use peartube::external_api::{
-    CatalogTitleDetail, ExternalCandidate, ExternalSaveRequest, ExternalSearchResult,
+    CatalogTitleDetail, ExternalCandidate, ExternalConfig, ExternalSaveRequest, ExternalSearchResult,
     PlayTargetMeta,
 };
 use peartube::playback::CODECS;
 use peartube::settings::Settings;
 use peartube::soundfont;
-use peartube::state_file::{load_json_state, save_json_state};
+use peartube::state_file::load_json_state;
 use peartube::worker::{DATA_DIR, Entry};
 use player::{AppleBackend, AudioOutputMode, Event, Player, PlayerOptions, State};
 use serde::{Deserialize, Serialize};
@@ -235,6 +235,10 @@ pub fn choose_save_target(home_relay_configured: bool) -> TvSaveTarget {
     } else {
         TvSaveTarget::Local
     }
+}
+
+pub fn editable_config(config: Option<&ExternalConfig>, loading: bool, busy: bool) -> Option<&ExternalConfig> {
+    config.filter(|_| !loading && !busy)
 }
 
 pub fn build_save_request(
@@ -611,13 +615,6 @@ pub fn load_watch_history() -> HashMap<String, TvWatchProgress> {
     }
 }
 
-pub fn save_watch_history(map: &HashMap<String, TvWatchProgress>) {
-    let path = DATA_DIR.join("watch-history.json");
-    if let Err(e) = save_json_state(&path, map) {
-        eprintln!("Failed to save watch history to {}: {}", path.display(), e);
-    }
-}
-
 pub fn now_epoch_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -859,6 +856,21 @@ impl TvMusicPlayer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn provider_replacements_require_an_idle_loaded_snapshot() {
+        let cfg: ExternalConfig = serde_json::from_value(serde_json::json!({
+            "debrid": [{"id":"a"}], "indexers": [{"id":"b"}], "usenet": {"servers":[{"id":"c"}]}
+        })).unwrap();
+        let ready = editable_config(Some(&cfg), false, false).unwrap();
+        assert_eq!(ready.debrid[0].id, "a");
+        assert_eq!(ready.indexers[0].id, "b");
+        assert_eq!(ready.usenet.servers[0].id, "c");
+        assert!(editable_config(None, true, false).is_none());
+        assert!(editable_config(None, false, false).is_none());
+        assert!(editable_config(Some(&cfg), true, false).is_none());
+        assert!(editable_config(Some(&cfg), false, true).is_none());
+    }
     use peartube::worker::ReceiverInfo;
     use serde_json::json;
 

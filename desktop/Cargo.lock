@@ -5515,6 +5515,7 @@ dependencies = [
  "oxideav-core",
  "parking_lot",
  "player",
+ "rustix",
  "serde",
  "serde_json",
  "sha2 0.10.9",

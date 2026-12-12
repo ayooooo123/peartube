@@ -185,7 +185,7 @@ impl TvReceiverApp {
                     )
                     .child(dpad_wrap(
                         sub_focused && self.nav.sub_idx == 0,
-                        Button::new("prov-refresh").ghost().small().disabled(self.ext_loading).label("Refresh").on_click(cx.listener(|this, _, window, cx| {
+                        Button::new("prov-refresh").ghost().small().disabled(self.ext_loading || self.ext_busy).label("Refresh").on_click(cx.listener(|this, _, window, cx| {
                             this.load_external_config(window, cx);
                         })),
                     )),
@@ -201,7 +201,7 @@ impl TvReceiverApp {
 
     fn render_debrid_card(&self, content_focused: bool, cx: &mut Context<Self>) -> Div {
         let list = self.ext_config.as_ref().map(|c| c.debrid.clone()).unwrap_or_default();
-        let busy = self.ext_busy;
+        let busy = self.editable_config().is_none();
         card_box(
             "Debrid Providers",
             v_flex()
@@ -261,7 +261,7 @@ impl TvReceiverApp {
 
     fn render_indexers_card(&self, content_focused: bool, cx: &mut Context<Self>) -> Div {
         let list = self.ext_config.as_ref().map(|c| c.indexers.clone()).unwrap_or_default();
-        let busy = self.ext_busy;
+        let busy = self.editable_config().is_none();
         card_box(
             "Indexers",
             v_flex()
@@ -323,7 +323,7 @@ impl TvReceiverApp {
 
     fn render_usenet_card(&self, content_focused: bool, cx: &mut Context<Self>) -> Div {
         let servers = self.ext_config.as_ref().map(|c| c.usenet.servers.clone()).unwrap_or_default();
-        let busy = self.ext_busy;
+        let busy = self.editable_config().is_none();
         card_box(
             "Usenet (NNTP + HTTP Bridge)",
             v_flex()
@@ -402,7 +402,7 @@ impl TvReceiverApp {
     }
 
     fn render_torrent_and_relay_card(&self, content_focused: bool, cx: &mut Context<Self>) -> Div {
-        let busy = self.ext_busy;
+        let busy = self.editable_config().is_none();
         card_box(
             "Direct BitTorrent & Home Relay",
             v_flex()
@@ -460,7 +460,7 @@ impl TvReceiverApp {
     }
 
     fn render_ranking_card(&self, content_focused: bool, cx: &mut Context<Self>) -> Div {
-        let busy = self.ext_busy;
+        let busy = self.editable_config().is_none();
         card_box(
             "Quality Ranking & Clearnet Guard",
             v_flex()
@@ -757,6 +757,7 @@ impl TvReceiverApp {
             820.,
             empty_close,
             cx.listener(|this, _, _, cx| {
+                this.play_requests.cancel();
                 this.overlay = None;
                 cx.notify();
             }),

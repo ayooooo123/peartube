@@ -68,7 +68,7 @@ use crate::external_ui::{
     ExternalCatalogState, SourcesPickerState, build_external_save_request,
     is_local_torrent_relay_error,
 };
-use crate::state_persistence::UiBackgroundWriter;
+use crate::state_persistence::{UiBackgroundWriter, can_apply_account_result};
 use crate::list::{AddModalForm, label};
 use crate::music::{MusicAudio, MusicQueue, PreviousAction, TrackItem};
 use crate::pairing_screen::render_pending_approval_card;
@@ -586,16 +586,6 @@ fn load_watch_history() -> HashMap<String, WatchProgress> {
     normalize_loaded_watch_history(raw)
 }
 
-fn vault_enc_exists_on_disk(settings: &Settings) -> bool {
-    let trackers = DATA_DIR.join("trackers");
-    let mut folders: Vec<&str> = Vec::new();
-    if !settings.tracker.is_empty() {
-        folders.push(settings.tracker.as_str());
-    }
-    folders.extend(["linked", "default", "local", "desktop"]);
-    folders.into_iter().any(|f| trackers.join(f).join("vault.enc").exists())
-}
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DesktopSearchTab {
     #[default]
@@ -899,7 +889,7 @@ impl PearTube {
                 Settings::default()
             }
         };
-        let initial_vault_locked = settings.is_onboarded() && vault_enc_exists_on_disk(&settings);
+        let initial_vault_locked = settings.vault_exists_on_disk();
         let (watch_history, visited_shelves, liked_songs, recent_songs) = if initial_vault_locked {
             (HashMap::new(), Vec::new(), Vec::new(), Vec::new())
         } else {
@@ -910,7 +900,7 @@ impl PearTube {
                 load_recent_songs(),
             )
         };
-        let music_queue = MusicQueue::load();
+        let music_queue = if initial_vault_locked { MusicQueue::default() } else { MusicQueue::load() };
         let inputs = Self::build_app_inputs(window, cx);
         let screen = if !settings.is_onboarded() { Screen::Welcome } else { Screen::List };
         peartube::keychain::configure_main_window_metal_memory();
@@ -5944,11 +5934,7 @@ impl PearTube {
     /// through the same serialized UI writer as the background saves and only returns once the
     /// purge completes, so a queued plaintext save can never resurrect the files after success.
     fn purge_plaintext_personal_files(&mut self) -> Result<(), String> {
-        let paths = vec![
-            DATA_DIR.join("watch-history.json"),
-            DATA_DIR.join("visited-shelves.json"),
-        ];
-        self.ui_writer.purge(paths)?;
+        self.ui_writer.purge_personal(&DATA_DIR)?;
         self.settings.save_for_vault(true)
     }
 
@@ -5956,8 +5942,7 @@ impl PearTube {
     /// of fsync-ing on the UI thread. Serialization stays on the caller; the durable write moves
     /// off-thread.
     fn save_music_queue_background(&self) {
-        self.ui_writer
-            .save_json(DATA_DIR.join("music-state.json"), &self.music_queue);
+        self.ui_writer.save_personal_json(&self.vault, &DATA_DIR, "music-state.json", &self.music_queue);
     }
 
     fn clear_personal_memory_on_lock(&mut self) {
@@ -7191,6 +7176,7 @@ impl PearTube {
             return;
         }
         self.account_syncing = true;
+        let epoch = self.vault_epoch;
         let locked = self.vault.configured && self.vault.locked;
         let local_snapshot = self.build_account_local_snapshot();
         cx.spawn(async move |this, cx| {
@@ -7209,7 +7195,9 @@ impl PearTube {
                 if let Some(st) = status {
                     this.account_sync = st;
                 }
-                if let Some(merge_plan) = plan {
+                if let Some(merge_plan) = plan
+                    && can_apply_account_result(&this.vault, epoch, this.vault_epoch)
+                {
                     this.apply_account_merge_plan(merge_plan, cx);
                 }
                 cx.notify();

@@ -437,6 +437,8 @@ pub struct PearTube {
     pub external_catalog: ExternalCatalogState,
     pub sources_picker: Option<SourcesPickerState>,
     pub external_play_busy: bool,
+    pub(crate) external_play_busy_owner: Option<u64>,
+    pub(crate) external_play_busy_seq: u64,
     pub video_queue: Vec<VideoQueueItem>,
     pub video_queue_index: Option<usize>,
     pub video_queue_shuffle: bool,
@@ -1043,6 +1045,8 @@ impl PearTube {
             external_catalog: ExternalCatalogState::default(),
             sources_picker: None,
             external_play_busy: false,
+            external_play_busy_owner: None,
+            external_play_busy_seq: 0,
             video_queue: Vec::new(),
             video_queue_index: None,
             video_queue_shuffle: false,
@@ -2385,7 +2389,7 @@ impl PearTube {
             }
         }
         if changed && !self.vault.configured {
-            self.ui_writer.save_json(DATA_DIR.join("watch-history.json"), self.watch_history.clone());
+            self.ui_writer.save_json(DATA_DIR.join("watch-history.json"), &self.watch_history);
         }
         changed
     }
@@ -2590,7 +2594,7 @@ impl PearTube {
             },
         );
         if !self.vault.configured {
-            self.ui_writer.save_json(DATA_DIR.join("watch-history.json"), self.watch_history.clone());
+            self.ui_writer.save_json(DATA_DIR.join("watch-history.json"), &self.watch_history);
         }
 
         let sync_due = force_sync
@@ -2699,7 +2703,7 @@ impl PearTube {
         }
 
         self.music_queue.clear_paused_for_video();
-        self.music_queue.save();
+        self.save_music_queue_background();
         self.push_music_state_to_account(true, cx);
 
         if let Some(rec) = track.to_saved_song_record() {
@@ -2769,7 +2773,7 @@ impl PearTube {
                 self.music_audio.close();
                 self.music_state = PlayerState::default();
                 self.music_queue.saved_position_ms = 0;
-                self.music_queue.save();
+                self.save_music_queue_background();
                 self.push_music_state_to_account(true, cx);
                 cx.notify();
             }
@@ -2805,7 +2809,7 @@ impl PearTube {
             if let Some(d) = self.music_state.duration {
                 self.music_queue.saved_duration_ms = d.as_millis() as u64;
             }
-            self.music_queue.save();
+            self.save_music_queue_background();
             self.push_music_state_to_account(false, cx);
         }
         let next_sig = (
@@ -2835,7 +2839,7 @@ impl PearTube {
                 self.music_audio.seek(Duration::from_secs_f32(secs));
                 self.music_queue.saved_position_ms = (secs * 1000.0) as u64;
                 self.music_queue.stamp_updated_at();
-                self.music_queue.save();
+                self.save_music_queue_background();
                 self.push_music_state_to_account(true, cx);
             }
         }
@@ -3028,7 +3032,7 @@ impl PearTube {
             self.music_audio.seek(Duration::from_secs_f32(clean));
             self.music_queue.saved_position_ms = new_ms;
             self.music_queue.stamp_updated_at();
-            self.music_queue.save();
+            self.save_music_queue_background();
             self.push_music_state_to_account(true, cx);
 
             if new_ms.abs_diff(prev_ms) >= 15_000 {
@@ -3055,7 +3059,7 @@ impl PearTube {
         self.music_audio.seek(Duration::from_millis(prev_ms));
         self.music_queue.saved_position_ms = prev_ms;
         self.music_queue.stamp_updated_at();
-        self.music_queue.save();
+        self.save_music_queue_background();
         self.push_music_state_to_account(true, cx);
         cx.notify();
     }
@@ -3072,7 +3076,7 @@ impl PearTube {
         self.music_audio.seek(Duration::from_secs_f32(next));
         self.music_queue.saved_position_ms = (next * 1000.0) as u64;
         self.music_queue.stamp_updated_at();
-        self.music_queue.save();
+        self.save_music_queue_background();
         self.push_music_state_to_account(true, cx);
         cx.notify();
     }
@@ -3105,7 +3109,7 @@ impl PearTube {
         cx: &mut Context<Self>,
     ) {
         let should_start = self.music_queue.play_next(items, fallback_source);
-        self.music_queue.save();
+        self.save_music_queue_background();
         if should_start {
             self.open_current_music_track(0, window, cx);
         } else {
@@ -3122,7 +3126,7 @@ impl PearTube {
         cx: &mut Context<Self>,
     ) {
         let should_start = self.music_queue.play_last(items, fallback_source);
-        self.music_queue.save();
+        self.save_music_queue_background();
         if should_start {
             self.open_current_music_track(0, window, cx);
         } else {
@@ -3270,14 +3274,14 @@ impl PearTube {
                 self.music_state.playing = false;
                 self.music_queue.saved_position_ms = self.music_state.position.as_millis() as u64;
                 self.music_queue.stamp_updated_at();
-                self.music_queue.save();
+                self.save_music_queue_background();
                 self.push_music_state_to_account(true, cx);
             } else {
                 self.close_video_for_music(window, cx);
                 self.music_queue.clear_paused_for_video();
                 self.music_audio.play();
                 self.music_state.playing = true;
-                self.music_queue.save();
+                self.save_music_queue_background();
                 self.push_music_state_to_account(true, cx);
             }
             cx.notify();
@@ -3306,7 +3310,7 @@ impl PearTube {
         } else {
             self.music_audio.close();
             self.music_state = PlayerState::default();
-            self.music_queue.save();
+            self.save_music_queue_background();
             self.push_music_state_to_account(true, cx);
             cx.notify();
         }
@@ -3319,7 +3323,7 @@ impl PearTube {
                 if self.music_audio.is_open() && self.music_state.error.is_none() {
                     self.music_audio.seek(Duration::ZERO);
                     self.music_queue.saved_position_ms = 0;
-                    self.music_queue.save();
+                    self.save_music_queue_background();
                     self.push_music_state_to_account(true, cx);
                     cx.notify();
                 } else {
@@ -3341,28 +3345,28 @@ impl PearTube {
 
     pub fn music_toggle_shuffle(&mut self, cx: &mut Context<Self>) {
         self.music_queue.toggle_shuffle();
-        self.music_queue.save();
+        self.save_music_queue_background();
         self.push_music_state_to_account(true, cx);
         cx.notify();
     }
 
     pub fn music_cycle_repeat(&mut self, cx: &mut Context<Self>) {
         self.music_queue.cycle_repeat();
-        self.music_queue.save();
+        self.save_music_queue_background();
         self.push_music_state_to_account(true, cx);
         cx.notify();
     }
 
     pub fn music_remove_at(&mut self, order_idx: usize, cx: &mut Context<Self>) {
         self.music_queue.remove_at(order_idx);
-        self.music_queue.save();
+        self.save_music_queue_background();
         self.push_music_state_to_account(true, cx);
         cx.notify();
     }
 
     pub fn music_clear_up_next(&mut self, cx: &mut Context<Self>) {
         self.music_queue.clear_up_next();
-        self.music_queue.save();
+        self.save_music_queue_background();
         self.push_music_state_to_account(true, cx);
         cx.notify();
     }
@@ -3378,7 +3382,7 @@ impl PearTube {
         self.scrub_undo_task = None;
         self.music_tick = None;
         self.music_queue.stop();
-        self.music_queue.save();
+        self.save_music_queue_background();
         self.push_music_state_to_account(true, cx);
         if matches!(self.detail, Some(DetailView::Playing)) {
             self.detail = None;
@@ -5931,10 +5935,24 @@ impl PearTube {
         .detach();
     }
 
-    fn purge_plaintext_personal_files(&mut self) {
-        let _ = std::fs::remove_file(DATA_DIR.join("watch-history.json"));
-        let _ = std::fs::remove_file(DATA_DIR.join("visited-shelves.json"));
-        let _ = self.settings.save_for_vault(true);
+    /// Deletes plaintext personal caches and persists the vaulted setting. The deletion runs
+    /// through the same serialized UI writer as the background saves and only returns once the
+    /// purge completes, so a queued plaintext save can never resurrect the files after success.
+    fn purge_plaintext_personal_files(&mut self) -> Result<(), String> {
+        let paths = vec![
+            DATA_DIR.join("watch-history.json"),
+            DATA_DIR.join("visited-shelves.json"),
+        ];
+        self.ui_writer.purge(paths)?;
+        self.settings.save_for_vault(true)
+    }
+
+    /// Offloads the frequent (5 s audio tick) music-state write to the background writer instead
+    /// of fsync-ing on the UI thread. Serialization stays on the caller; the durable write moves
+    /// off-thread.
+    fn save_music_queue_background(&self) {
+        self.ui_writer
+            .save_json(DATA_DIR.join("music-state.json"), &self.music_queue);
     }
 
     fn clear_personal_memory_on_lock(&mut self) {
@@ -6119,8 +6137,16 @@ impl PearTube {
                         if !this.settings.mnemonic.is_empty() {
                             keychain::zeroize_string(&mut this.settings.mnemonic);
                         }
-                        this.purge_plaintext_personal_files();
-                        this.show_notice("Vault encrypted with Touch ID / macOS Keychain — plaintext caches cleared.".into(), cx);
+                        match this.purge_plaintext_personal_files() {
+                            Ok(()) => this.show_notice(
+                                "Vault encrypted with Touch ID / macOS Keychain — plaintext caches cleared.".into(),
+                                cx,
+                            ),
+                            Err(err) => {
+                                this.vault_error = Some(err.into());
+                                cx.notify();
+                            }
+                        }
                     }
                     Err(err) => {
                         this.vault_error = Some(err.into());
@@ -6236,8 +6262,13 @@ impl PearTube {
                         this.vault = st;
                         this.vault_error = None;
                         this.clear_personal_memory_on_lock();
-                        this.purge_plaintext_personal_files();
-                        this.show_notice("Vault locked — keys cleared from memory.".into(), cx);
+                        match this.purge_plaintext_personal_files() {
+                            Ok(()) => this.show_notice("Vault locked — keys cleared from memory.".into(), cx),
+                            Err(err) => {
+                                this.vault_error = Some(err.into());
+                                cx.notify();
+                            }
+                        }
                     }
                     Err(err) => {
                         this.vault_error = Some(err.into());
@@ -7447,8 +7478,8 @@ impl PearTube {
                 changed = true;
             }
         }
-        if changed {
-            self.ui_writer.save_json(DATA_DIR.join("watch-history.json"), self.watch_history.clone());
+        if changed && !self.vault.configured {
+            self.ui_writer.save_json(DATA_DIR.join("watch-history.json"), &self.watch_history);
         }
     }
 
@@ -7466,7 +7497,7 @@ impl PearTube {
                 self.music_seek = None;
                 self.music_tick = None;
             }
-            self.music_queue.save();
+            self.save_music_queue_background();
         }
     }
 
@@ -8875,7 +8906,7 @@ impl PearTube {
             self.music_audio.pause();
             self.music_state.playing = false;
             self.music_queue.pause_for_video(pos, dur);
-            self.music_queue.save();
+            self.save_music_queue_background();
             self.push_music_state_to_account(true, cx);
         }
 
@@ -9030,27 +9061,35 @@ impl PearTube {
     }
 
     pub fn minimize_player(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !matches!(self.screen, Screen::Play(_)) {
-            return;
-        }
-        let was_fullscreen = window.is_fullscreen();
-        if was_fullscreen {
-            window.toggle_fullscreen();
-        }
-        let prev = std::mem::replace(&mut self.screen, Screen::List);
-        let Screen::Play(play) = prev else {
+        let Screen::Play(play) = &self.screen else {
             return;
         };
-        self.cast_modal = None;
-        self.player_events = None;
-        self.player_observer = None;
-        self.close_minimized_video(window, cx);
+        let play = play.clone();
+        let was_fullscreen = window.is_fullscreen();
         let bound = self.settings.pip_bound_to_app;
         // Both in-app mini-player (bound child window clamped strictly inside main PearTube window)
         // and system PiP (free-floating window across Spaces) share the same hardware-composited
         // 120fps FloatingPipPlayer with zero reload and zero corner snapping.
-        self.open_floating_pip_from_existing(play, bound, was_fullscreen, window, cx);
-        window.set_background_appearance(WindowBackgroundAppearance::Opaque);
+        //
+        // Open the floating window FIRST; only on success do we exit fullscreen and tear down the
+        // full player. On failure the full player and fullscreen state stay intact (#6 PiP handoff).
+        match self.open_floating_pip_from_existing(play, bound, was_fullscreen, window, cx) {
+            Ok(()) => {
+                if was_fullscreen {
+                    window.toggle_fullscreen();
+                }
+                let prev = std::mem::replace(&mut self.screen, Screen::List);
+                debug_assert!(matches!(prev, Screen::Play(_)));
+                self.cast_modal = None;
+                self.player_events = None;
+                self.player_observer = None;
+                self.close_minimized_video(window, cx);
+                window.set_background_appearance(WindowBackgroundAppearance::Opaque);
+            }
+            Err(err) => {
+                self.fail(err, cx);
+            }
+        }
         cx.notify();
     }
 
@@ -9083,7 +9122,7 @@ impl PearTube {
         defer_for_fullscreen: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Result<(), String> {
         self.close_floating_pip(cx);
         let (pip_w, pip_h) = if bound_to_app {
             (px(384.), px(216.))
@@ -9139,9 +9178,11 @@ impl PearTube {
             self.floating_pip = Some(FloatingPipHandle { window: pip_win, view });
             keychain::reparent_video_view(true);
             keychain::configure_pip_window(bound_to_app, defer_for_fullscreen);
+            Ok(())
         } else {
-            // PiP open failed; restore original play to prevent loss of playback state.
-            self.restore_existing_play_from_pip(play, window, cx);
+            // PiP open failed. Do NOT touch the caller's playback/fullscreen state here; the
+            // caller decides how to recover (and reports the error).
+            Err("Failed to open the floating player window.".to_string())
         }
     }
 
@@ -9288,7 +9329,11 @@ impl PearTube {
         self.player_observer = None;
         keychain::set_video_view_in_app_mini(false, 0.0, false);
         window.set_background_appearance(WindowBackgroundAppearance::Opaque);
-        self.open_floating_pip_from_existing(mini, false, false, window, cx);
+        if let Err(err) = self.open_floating_pip_from_existing(mini.clone(), false, false, window, cx) {
+            // Safe fallback: put the live PlayScreen back as the full player and report the error.
+            self.restore_existing_play_from_pip(mini, window, cx);
+            self.fail(err, cx);
+        }
         cx.notify();
     }
 
@@ -9658,6 +9703,7 @@ impl PearTube {
         self.next_download_generation = self.next_download_generation.wrapping_add(1);
         let downloaded = Arc::new(AtomicU64::new(0));
         let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_notify = Arc::new(tokio::sync::Notify::new());
         self.downloads.insert(
             entry.key.clone(),
             ActiveDownload {
@@ -9665,6 +9711,7 @@ impl PearTube {
                 total: entry.size,
                 cancel: Arc::clone(&cancel),
                 generation,
+                cancel_notify: Arc::clone(&cancel_notify),
             },
         );
         let title = label_override.unwrap_or_else(|| entry.title.clone());
@@ -9680,9 +9727,22 @@ impl PearTube {
 
         std::thread::spawn(move || {
             let res = if peartube::media_source::is_p2p_entry(&dl_entry) {
-                peartube::media_source::download_p2p_entry(&dl_entry, &downloaded, &cancel)
+                peartube::media_source::download_p2p_entry(
+                    &dl_entry,
+                    &downloaded,
+                    &cancel,
+                    generation,
+                    &cancel_notify,
+                )
             } else {
-                stream_entry_to_downloads(&download_url, &title, expected_size, &downloaded, &cancel)
+                stream_entry_to_downloads(
+                    &download_url,
+                    &title,
+                    expected_size,
+                    &downloaded,
+                    &cancel,
+                    generation,
+                )
             };
             let _ = done_tx.unbounded_send(res);
         });
@@ -9742,6 +9802,8 @@ impl PearTube {
     pub fn cancel_download(&mut self, key: &str, cx: &mut Context<Self>) {
         if let Some(active) = self.downloads.remove(key) {
             active.cancel.store(true, Ordering::SeqCst);
+            // Wake a blocked P2P read parked on the Notify so it observes the cancel promptly.
+            active.cancel_notify.notify_waiters();
             self.clear_notice(cx);
         }
     }
@@ -9848,7 +9910,9 @@ async fn follow(this: WeakEntity<PearTube>, cx: &mut AsyncApp) {
                         this.vault = st;
                         if now_locked {
                             this.clear_personal_memory_on_lock();
-                            this.purge_plaintext_personal_files();
+                            if let Err(e) = this.purge_plaintext_personal_files() {
+                                this.vault_error = Some(e.into());
+                            }
                         }
                         cx.notify();
                     });
@@ -10090,7 +10154,7 @@ async fn refresh(this: &WeakEntity<PearTube>, cx: &mut AsyncApp) {
                     if this.music_queue.refresh_entries(&this.entries, api_base)
                         && !this.vault.configured
                     {
-                        this.music_queue.save();
+                        this.save_music_queue_background();
                     }
                     if !this.music_is_playing()
                         && this.music_queue.apply_pending_remote_music_state(&this.entries)
@@ -10102,7 +10166,7 @@ async fn refresh(this: &WeakEntity<PearTube>, cx: &mut AsyncApp) {
                             this.music_tick = None;
                         }
                         if !this.vault.configured {
-                            this.music_queue.save();
+                            this.save_music_queue_background();
                         }
                     }
                     this.prefetch_catalog_posters(cx);

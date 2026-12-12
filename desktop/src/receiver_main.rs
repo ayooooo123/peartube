@@ -1486,22 +1486,29 @@ impl TvReceiverApp {
         cx: &mut Context<Self>,
     ) {
         self.music.pause_for_video();
+        // Preserve cast metadata across stop_playback so the HUD still shows the incoming cast
+        // title/artist after the old player is torn down (#1 cast handoff).
+        let preserve_cast = args.origin == PlaybackOrigin::Cast;
+        let cast_entry = self.cast_entry.clone();
         self.stop_playback(window);
         self.playback_origin = args.origin;
         self.play_mode = args.mode;
         self.external_ctx = args.ext_ctx;
+        if preserve_cast {
+            self.cast_entry = cast_entry;
+        }
 
-        // #2 path (cast) + #1 path use session for entry preservation *post* stop_playback.
-        // Generation/token check via PlaybackSession::is_valid_for / has_valid_token for retired-token,
-        // provider load guard, playback revoke. State machine activated.
+        // Live playback owner: the session lives on self so event handlers can verify the
+        // generation (retired-player gating, #2) and the entry survives stop_playback.
         if let Some(mut session) = args.session {
-            self.active_entry = session.entry.clone();
             session.activate();
-            // token/generation validated on construction + is_valid_for() in save_active_external,
-            // event pump, external cancel, save lifetime. (full persistence in ExternalIntent/PipState)
+            self.active_entry = session.entry.clone();
+            self.session = Some(session);
         } else {
             self.active_entry = None;
+            self.session = None;
         }
+        let session_gen = self.session.as_ref().map(|s| s.generation);
 
         self.dismissed_skip_keys.clear();
         self.clear_error(cx);
@@ -1544,7 +1551,14 @@ impl TvReceiverApp {
                         if this
                             .update_in(cx, |this, window, cx| {
                                 this.report_now(cx);
-                                if ended {
+                                // Retired-player gating (#2): a stale player's Ended event must
+                                // not advance the queue once a newer session owns playback.
+                                if ended
+                                    && this
+                                        .session
+                                        .as_ref()
+                                        .is_some_and(|s| Some(s.generation) == session_gen)
+                                {
                                     this.finish_ended(window, cx);
                                 }
                             })
@@ -1563,11 +1577,16 @@ impl TvReceiverApp {
 
     pub(crate) fn start_music_queue(&mut self, queue: Vec<TvTrackItem>, idx: usize, cx: &mut Context<Self>) {
         if let Some(mut events) = self.music.open_queue(queue, idx) {
+            let music_gen = self.music.generation;
             self.overlay = None;
             cx.spawn(async move |this, cx| {
                 while let Some(ev) = events.next().await {
                     if matches!(ev, Event::Ended) {
-                        let _ = this.update(cx, |this, cx| this.music_step(1, cx));
+                        let _ = this.update(cx, |this, cx| {
+                            if this.music.generation == music_gen {
+                                this.music_step(1, cx);
+                            }
+                        });
                     }
                 }
             })
@@ -1578,10 +1597,17 @@ impl TvReceiverApp {
 
     pub(crate) fn music_step(&mut self, delta: isize, cx: &mut Context<Self>) {
         if let Some(mut events) = self.music.advance(delta) {
+            let music_gen = self.music.generation;
             cx.spawn(async move |this, cx| {
                 while let Some(ev) = events.next().await {
                     if matches!(ev, Event::Ended) {
-                        let _ = this.update(cx, |this, cx| this.music_step(1, cx));
+                        let _ = this.update(cx, |this, cx| {
+                            // Stale music player gating (#2): a superseded player's End must not
+                            // advance the queue.
+                            if this.music.generation == music_gen {
+                                this.music_step(1, cx);
+                            }
+                        });
                     }
                 }
             })

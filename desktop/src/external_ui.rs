@@ -6,8 +6,6 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
-use crate::external_intent::ExternalIntent;
-
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
@@ -2550,6 +2548,9 @@ impl PearTube {
             self.fail("Local engine is still starting — wait a moment and try again.".into(), cx);
             return;
         };
+        self.external_play_busy_seq = self.external_play_busy_seq.wrapping_add(1);
+        let busy_owner = self.external_play_busy_seq;
+        self.external_play_busy_owner = Some(busy_owner);
         self.external_play_busy = true;
         self.clear_error(cx);
         cx.spawn_in(window, async move |this, cx| {
@@ -2561,7 +2562,12 @@ impl PearTube {
             .await
             .and_then(|r| r);
             let _ = this.update_in(cx, |this, window, cx| {
-                this.external_play_busy = false;
+                // Only the owning request may clear the busy flag; a stale cast response must not
+                // unmark a newer request (#7 busy owner).
+                if this.external_play_busy_owner == Some(busy_owner) {
+                    this.external_play_busy = false;
+                    this.external_play_busy_owner = None;
+                }
                 match res {
                     Ok((entry, _ext_ctx)) => {
                         let target = this.pending_cast_for(&entry, 0);
@@ -2626,6 +2632,9 @@ impl PearTube {
             (Some(s), Some(e)) => format!("Loading {}…", format_episode_tag(s, e)),
             _ => format!("Loading {}…", meta.title),
         };
+        self.external_play_busy_seq = self.external_play_busy_seq.wrapping_add(1);
+        let busy_owner = self.external_play_busy_seq;
+        self.external_play_busy_owner = Some(busy_owner);
         self.external_play_busy = true;
         self.clear_error(cx);
         self.set_player_advancing(Some(loading_label), cx);
@@ -2646,7 +2655,10 @@ impl PearTube {
                 if this.video_queue_play_seq != seq {
                     return;
                 }
-                this.external_play_busy = false;
+                if this.external_play_busy_owner == Some(busy_owner) {
+                    this.external_play_busy = false;
+                    this.external_play_busy_owner = None;
+                }
                 this.set_player_advancing(None, cx);
                 match outcome {
                     Ok((entry, ext_ctx)) => {
@@ -2786,18 +2798,6 @@ impl PearTube {
         let Some(meta) = self.sources_picker.as_ref().map(|p| p.meta.clone()) else {
             return;
         };
-        let weak = cx.entity().downgrade(); // weak ref for #8 save lifetime + background writer (extracted intent)
-        let mut intent = ExternalIntent::from_external_save(
-            Some(candidate_id.clone()),
-            None,
-            if home_relay { "relay" } else { "local" },
-            42, // placeholder generation (updated by receiver_session peer or app.rs for full G9)
-            weak,
-        );
-        intent.start_saving();
-        if !intent.provider_load_guard() {
-            return; // #7 provider load guard using state machine
-        }
         if let Some(p) = &mut self.sources_picker {
             p.saving_id = Some(candidate_id.clone());
             p.allow_local_fallback_id = None;
@@ -2809,7 +2809,6 @@ impl PearTube {
         let target = if home_relay { "relay" } else { "local" };
         let cid_err = candidate_id.clone();
         let save_req = build_external_save_request(None, Some(candidate_id), &meta, target);
-        let intent_for_task = intent.clone(); // for cancel/lifetime check in closure
 
         cx.spawn(async move |this, cx| {
             let res = run_blocking(move || client.external_save(&save_req)).await;
@@ -2818,9 +2817,6 @@ impl PearTube {
                 Err(err) => Err(err),
             };
             let _ = this.update(cx, |this, cx| {
-                if !intent_for_task.is_valid_for(0, None) { // use intent for stale check (#7/#8)
-                    return;
-                }
                 match outcome {
                     Ok(saved) => {
                         let msg = if saved.target == "relay" {
@@ -2835,10 +2831,6 @@ impl PearTube {
                         }
                         this.show_notice(msg.into(), cx);
                         this.refresh_jobs(cx);
-                        // updated writer uses state_file without swallow (G3, no .ok())
-                        if let Err(e) = intent_for_task.persist_state(&std::path::PathBuf::from("state/intent.json")) {
-                            this.fail(format!("Intent persist failed: {}", e), cx); // fail loud
-                        }
                     }
                     Err(err) => {
                         if let Some(p) = &mut this.sources_picker {
@@ -2878,6 +2870,9 @@ impl PearTube {
             return;
         }
         play_entity.update(cx, |p, cx| p.set_external_save_state(true, None, None, cx));
+        // Weak handle (#8): the save must not keep a closed PlayScreen alive; skip the UI update
+        // if the player is gone by the time the request completes.
+        let weak = play_entity.downgrade();
 
         if ext.provider == "discover-video" {
             let title = ext.title.clone();
@@ -2889,6 +2884,7 @@ impl PearTube {
                 audio: false,
                 music: None,
             };
+            let weak = weak.clone();
             cx.spawn(async move |this, cx| {
                 let res = run_blocking(move || client.acquire(&req)).await;
                 let outcome = match res {
@@ -2903,15 +2899,19 @@ impl PearTube {
                             this.jobs.insert(0, job);
                             this.had_active_jobs = true;
                             this.ensure_jobs_poller(cx);
-                            play_entity.update(cx, |p, cx| {
-                                p.set_external_save_state(false, Some(msg.clone()), None, cx);
-                            });
+                            if let Some(play_entity) = weak.upgrade() {
+                                play_entity.update(cx, |p, cx| {
+                                    p.set_external_save_state(false, Some(msg.clone()), None, cx);
+                                });
+                            }
                             this.show_notice(msg.into(), cx);
                         }
                         Err(err) => {
-                            play_entity.update(cx, |p, cx| {
-                                p.set_external_save_state(false, None, Some(err.clone()), cx);
-                            });
+                            if let Some(play_entity) = weak.upgrade() {
+                                play_entity.update(cx, |p, cx| {
+                                    p.set_external_save_state(false, None, Some(err.clone()), cx);
+                                });
+                            }
                             this.fail(err, cx);
                         }
                     }
@@ -2950,16 +2950,20 @@ impl PearTube {
                         } else {
                             format!("Saving \"{}\" to your PearTube library.", saved.title)
                         };
-                        play_entity.update(cx, |p, cx| {
-                            p.set_external_save_state(false, Some(msg.clone()), None, cx);
-                        });
+                        if let Some(play_entity) = weak.upgrade() {
+                            play_entity.update(cx, |p, cx| {
+                                p.set_external_save_state(false, Some(msg.clone()), None, cx);
+                            });
+                        }
                         this.show_notice(msg.into(), cx);
                         this.refresh_jobs(cx);
                     }
                     Err(err) => {
-                        play_entity.update(cx, |p, cx| {
-                            p.set_external_save_state(false, None, Some(err.clone()), cx);
-                        });
+                        if let Some(play_entity) = weak.upgrade() {
+                            play_entity.update(cx, |p, cx| {
+                                p.set_external_save_state(false, None, Some(err.clone()), cx);
+                            });
+                        }
                         this.fail(err, cx);
                     }
                 }

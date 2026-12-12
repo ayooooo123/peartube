@@ -11,7 +11,6 @@ mod discover_search;
 mod discover_video;
 mod external_settings;
 mod external_ui;
-mod external_intent;
 mod home;
 mod list;
 mod listen;
@@ -20,22 +19,19 @@ mod music_player;
 mod network;
 mod pairing_screen;
 mod pip;
-mod pip_state;
 mod play;
 mod qr;
 mod receiver_session;
 mod receiver_state;
 mod settings_screen;
 mod sleeves;
-mod state_file;
-mod state_persistence;
 mod theme;
 mod video;
 mod watch;
 
 pub(crate) use peartube::{
     api, catalog, catalog_shelves, external_api, liked_songs, mini_drag, playback_continuity,
-    search_rank, video_queue,
+    search_rank, state_file, state_persistence, video_queue,
 };
 
 use std::borrow::Cow;

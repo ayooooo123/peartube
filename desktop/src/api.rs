@@ -5900,6 +5900,24 @@ mod tests {
     }
 
     #[test]
+    fn decode_chunked_rejects_oversize_with_cap_error() {
+        // A well-formed size line declaring a chunk over the cap must produce the cap-specific
+        // error deterministically (before any body slicing), and a max-address-space size must
+        // error without panicking.
+        let oversize = b"10000000\r\n";
+        let err = decode_chunked(oversize).expect_err("oversize chunk must be rejected");
+        assert!(
+            err.contains("exceeds MAX_RESPONSE_BYTES"),
+            "cap-specific error expected, got: {err}"
+        );
+
+        let huge = b"ffffffffffffffff\r\n0\r\n\r\n";
+        let res = std::panic::catch_unwind(|| decode_chunked(huge));
+        assert!(res.is_ok(), "max chunk size must not panic");
+        assert!(res.unwrap().is_err(), "max chunk size must error");
+    }
+
+    #[test]
     fn parse_http_response_content_length_and_chunked() {
         let cl = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\n\r\n{\"ok\":true}";
         let parsed = parse_http_response(cl).expect("content-length response");
@@ -5914,12 +5932,16 @@ mod tests {
         let truncated = b"HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\n{\"ok\":true}";
         assert!(parse_http_response(truncated).is_err());
 
-        // JS audit #9: large chunk size must error safely (no panic on checked_add or alloc)
+        // JS audit #9: a chunk declaring a size over the cap must fail with the cap-specific
+        // error (not merely a truncation error), even when the chunk terminator is well-formed.
         let large_chunk = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n10000000\r\n0\r\n\r\n";
-        assert!(
-            parse_http_response(large_chunk).is_err(),
-            "chunk size > MAX_RESPONSE_BYTES must be rejected"
-        );
+        match parse_http_response(large_chunk) {
+            Err(msg) => assert!(
+                msg.contains("exceeds MAX_RESPONSE_BYTES"),
+                "oversize chunk must fail with the cap-specific error, got: {msg}"
+            ),
+            Ok(_) => panic!("oversize chunk must be rejected"),
+        }
 
         // Strong red->green for original panic on ffffffffffffffff (usize::MAX +2 overflow in old code)
         let panic_chunk = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\n0\r\n\r\n";

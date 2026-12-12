@@ -15,6 +15,8 @@ pub struct ActiveDownload {
     pub cancel: Arc<AtomicBool>,
     /// Generation/attempt ID to reject stale completions from previous cancel+retry (#4).
     pub generation: u64,
+    /// Wakes a blocked P2P read when the download is cancelled (the read parks on this Notify).
+    pub cancel_notify: Arc<tokio::sync::Notify>,
 }
 
 fn sanitize_download_stem(raw: &str) -> String {
@@ -44,17 +46,43 @@ fn unique_download_path(dir: &Path, stem: &str, ext: &str) -> PathBuf {
         .find(|e| lower.ends_with(*e))
         .map(|e| (&stem[..stem.len() - e.len()], *e))
         .unwrap_or((stem, ext));
-    let first = dir.join(format!("{base}{suffix}"));
-    if !first.exists() && !dir.join(format!("{base}{suffix}.part")).exists() {
-        return first;
+    // Treat any final file and any in-flight `.part`/`.part-*` sibling as occupied so two
+    // concurrent or overlapping attempts never share a destination (#4).
+    let occupied: std::collections::HashSet<String> = std::fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter_map(|e| e.file_name().to_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let is_taken = |name: &str| {
+        occupied.contains(name)
+            || occupied
+                .iter()
+                .any(|n| n.starts_with(&format!("{name}.part")))
+    };
+    let first = format!("{base}{suffix}");
+    if !is_taken(&first) {
+        return dir.join(first);
     }
     for n in 2..1000 {
-        let candidate = dir.join(format!("{base} ({n}){suffix}"));
-        if !candidate.exists() && !dir.join(format!("{base} ({n}){suffix}.part")).exists() {
-            return candidate;
+        let candidate = format!("{base} ({n}){suffix}");
+        if !is_taken(&candidate) {
+            return dir.join(candidate);
         }
     }
     dir.join(format!("{base}-{}{suffix}", std::process::id()))
+}
+
+/// Removes a partial download file, logging (never silently swallowing) a cleanup failure. The
+/// primary error is returned separately by the caller.
+fn remove_partial(path: &Path) {
+    if let Err(e) = std::fs::remove_file(path)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        eprintln!("download: failed to remove partial file {}: {e}", path.display());
+    }
 }
 
 pub fn stream_entry_to_downloads(
@@ -63,6 +91,7 @@ pub fn stream_entry_to_downloads(
     expected_size: u64,
     downloaded: &AtomicU64,
     cancel: &AtomicBool,
+    attempt: u64,
 ) -> Result<PathBuf, String> {
     let rest = download_url
         .strip_prefix("http://")
@@ -117,8 +146,10 @@ pub fn stream_entry_to_downloads(
         ext
     };
     let final_path = unique_download_path(&downloads_dir, &stem, &ext);
+    // Attempt-exclusive partial path so a cancel+retry never shares (or deletes) a sibling's
+    // in-flight file (#4).
     let part_path = downloads_dir.join(format!(
-        "{}.part",
+        "{}.part-{attempt}",
         final_path.file_name().and_then(|s| s.to_str()).unwrap_or("media.mkv")
     ));
 
@@ -147,19 +178,49 @@ pub fn stream_entry_to_downloads(
 
     match write_res {
         Ok(written) => {
+            // Cancel that lands after the final read but before the rename must not publish a
+            // completed file (#4).
+            if cancel.load(Ordering::SeqCst) {
+                remove_partial(&part_path);
+                return Err("cancelled".into());
+            }
             if expected_size > 0 && written != expected_size {
-                std::fs::remove_file(&part_path).ok();
+                remove_partial(&part_path);
                 return Err(format!("Incomplete transfer ({written} of {expected_size} bytes)"));
             }
             std::fs::rename(&part_path, &final_path).map_err(|e| {
-                std::fs::remove_file(&part_path).ok();
+                remove_partial(&part_path);
                 format!("Finalize download: {e}")
             })?;
             Ok(final_path)
         }
         Err(err) => {
-            std::fs::remove_file(&part_path).ok();
+            remove_partial(&part_path);
             Err(err)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unique_download_path_reserves_in_flight_part_siblings() {
+        let dir = std::env::temp_dir().join(format!("pt-http-dl-path-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Show.mkv"), b"x").unwrap();
+        std::fs::write(dir.join("Film.mkv.part-7"), b"y").unwrap();
+
+        // The final file is occupied.
+        assert_ne!(unique_download_path(&dir, "Show.mkv", ".mkv"), dir.join("Show.mkv"));
+        // An in-flight `.part-7` reserves "Film.mkv" even though the final file is absent.
+        assert_ne!(
+            unique_download_path(&dir, "Film.mkv", ".mkv"),
+            dir.join("Film.mkv"),
+            "in-flight .part-7 must reserve the destination name"
+        );
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

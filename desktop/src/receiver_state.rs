@@ -752,6 +752,9 @@ pub struct TvMusicPlayer {
     pub player: Option<Arc<Player>>,
     pub state: State,
     pub paused_for_video: bool,
+    /// Bumped whenever a new queue is opened or the index advances; stale player End events are
+    /// ignored when the generation no longer matches.
+    pub generation: u32,
 }
 
 impl Drop for TvMusicPlayer {
@@ -773,6 +776,7 @@ impl TvMusicPlayer {
         self.queue = queue;
         self.index = start_idx.min(self.queue.len() - 1);
         self.paused_for_video = false;
+        self.generation = self.generation.wrapping_add(1);
         self.open_current()
     }
 
@@ -824,6 +828,7 @@ impl TvMusicPlayer {
         }
         self.index = next as usize;
         self.paused_for_video = false;
+        self.generation = self.generation.wrapping_add(1);
         self.open_current()
     }
 

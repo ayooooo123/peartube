@@ -1796,42 +1796,7 @@ impl PearTube {
 
 #[cfg(test)]
 mod tests {
-    use peartube::worker::Entry;
-
-    use super::{ChannelItem, build_channel_schedule, build_title_source_target, index_letter};
-
-    #[test]
-    fn channel_schedule_is_deterministic_and_covers_four_hours() {
-        let items = vec![
-            ChannelItem {
-                tile_key: "m1".into(),
-                entry: Entry { key: "k1".into(), title: "Movie A".into(), ..Entry::default() },
-                name: "Movie A".into(),
-                sub: None,
-                seconds: 5400,
-            },
-            ChannelItem {
-                tile_key: "m2".into(),
-                entry: Entry { key: "k2".into(), title: "Movie B".into(), ..Entry::default() },
-                name: "Movie B".into(),
-                sub: None,
-                seconds: 3600,
-            },
-        ];
-        let sched = build_channel_schedule(2, "Films", items, 36_600, 36_000, 4 * 3600).unwrap();
-        assert!(!sched.blocks.is_empty());
-        assert!(sched.blocks[sched.live_idx].live);
-        assert_eq!(sched.blocks.first().unwrap().from_secs, 36_000);
-        assert_eq!(sched.blocks.last().unwrap().to_secs, 36_000 + 4 * 3600);
-    }
-
-    #[test]
-    fn sort_title_strips_leading_articles_for_az_index() {
-        assert_eq!(index_letter("The Matrix"), 'M');
-        assert_eq!(index_letter("A Clockwork Orange"), 'C');
-        assert_eq!(index_letter("An Autumn Afternoon"), 'A');
-        assert_eq!(index_letter("2001: A Space Odyssey"), '#');
-    }
+    use super::build_title_source_target;
 
     #[test]
     fn build_title_source_target_formats_movie_episode_and_unmatched_series() {

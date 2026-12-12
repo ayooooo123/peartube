@@ -36,7 +36,9 @@ enum ClearField {
 
 pub struct ExternalSettingsState {
     pub config: Option<ExternalConfig>,
-    pub config_revision: u32,
+    /// Monotonic load/apply sequence: bumped by every config load and every manual mutation
+    /// (add/remove/save). A stale in-flight load only applies while its captured seq is current.
+    pub load_seq: u64,
     pub loading: bool,
     pub busy: bool,
     pub notice: Option<SharedString>,
@@ -88,7 +90,7 @@ impl ExternalSettingsState {
     pub fn new(window: &mut Window, cx: &mut Context<PearTube>) -> Self {
         Self {
             config: None,
-            config_revision: 0,
+            load_seq: 0,
             loading: false,
             busy: false,
             notice: None,
@@ -150,13 +152,9 @@ impl ExternalSettingsState {
     }
 
     pub fn sync_from_config(&mut self, cfg: ExternalConfig, window: &mut Window, cx: &mut Context<PearTube>) {
-        // #3 provider load guard: ignore stale config (older revision/version) from raced async loads.
-        // Uses config.version as revision; preserves UI state/entry from newer load. Red->green with test.
-        if self.config_revision >= cfg.version && self.config.is_some() {
-            return;
-        }
-        self.config_revision = cfg.version;
-
+        // Apply unconditionally: the caller (load_external_config) already gates stale loads on
+        // load_seq, and manual mutations are always the latest state, so there is no revision
+        // number to compare here.
         self.bridge_enabled = cfg.usenet.bridge.enabled;
         if !cfg.usenet.bridge.bridge_type.is_empty() {
             self.bridge_type = cfg.usenet.bridge.bridge_type.clone();
@@ -264,6 +262,42 @@ fn serialize_usenet_server(s: &UsenetServerView) -> Value {
         "password": KEEP_SECRET,
         "connections": s.connections,
     })
+}
+
+/// Builds the full replacement debrid list for an add: the existing providers (preserving id,
+/// priority, secret) plus the new row. Fails when the config has not loaded, so an add can never
+/// erase providers that are merely still being fetched.
+fn debrid_add_list(config: Option<&ExternalConfig>, new_row: Value) -> Result<Vec<Value>, &'static str> {
+    let Some(cfg) = config else {
+        return Err("External providers are still loading — try again in a moment.");
+    };
+    let mut list: Vec<Value> = cfg.debrid.iter().map(serialize_debrid_item).collect();
+    list.push(new_row);
+    Ok(list)
+}
+
+fn indexer_add_list(config: Option<&ExternalConfig>, new_row: Value) -> Result<Vec<Value>, &'static str> {
+    let Some(cfg) = config else {
+        return Err("External providers are still loading — try again in a moment.");
+    };
+    let mut list: Vec<Value> = cfg.indexers.iter().map(serialize_indexer_item).collect();
+    list.push(new_row);
+    Ok(list)
+}
+
+fn usenet_add_list(config: Option<&ExternalConfig>, new_row: Value) -> Result<Vec<Value>, &'static str> {
+    let Some(cfg) = config else {
+        return Err("External providers are still loading — try again in a moment.");
+    };
+    let mut list: Vec<Value> = cfg.usenet.servers.iter().map(serialize_usenet_server).collect();
+    list.push(new_row);
+    Ok(list)
+}
+
+/// A config-load response applies only when nothing newer (a manual mutation or a subsequent
+/// load) has bumped the sequence since the request was issued.
+fn should_apply_load(captured_seq: u64, current_seq: u64) -> bool {
+    captured_seq == current_seq
 }
 
 fn subheading(title: &'static str) -> Div {
@@ -399,10 +433,14 @@ impl PearTube {
         let Some(client) = self.api_client() else {
             return;
         };
-        if let Screen::Settings(form) = &mut self.screen {
+        let seq = if let Screen::Settings(form) = &mut self.screen {
+            form.external.load_seq = form.external.load_seq.wrapping_add(1);
             form.external.loading = true;
             form.external.error = None;
-        }
+            form.external.load_seq
+        } else {
+            return;
+        };
         cx.notify();
 
         cx.spawn_in(window, async move |this, cx| {
@@ -414,6 +452,12 @@ impl PearTube {
             let _ = this.update_in(cx, |this, window, cx| {
                 if let Screen::Settings(form) = &mut this.screen {
                     form.external.loading = false;
+                    // Reject a stale load: a manual mutation (or a newer load) bumped load_seq
+                    // while this request was in flight.
+                    if !should_apply_load(seq, form.external.load_seq) {
+                        cx.notify();
+                        return;
+                    }
                     match outcome {
                         Ok(cfg) => form.external.sync_from_config(cfg, window, cx),
                         Err(err) => form.external.error = Some(err.into()),
@@ -441,6 +485,8 @@ impl PearTube {
             return;
         };
         if let Screen::Settings(form) = &mut self.screen {
+            // A manual mutation supersedes any in-flight config load.
+            form.external.load_seq = form.external.load_seq.wrapping_add(1);
             form.external.busy = true;
             form.external.error = None;
             form.external.notice = None;
@@ -543,32 +589,35 @@ impl PearTube {
             let ptype = ext.debrid_type.clone();
             let name = ext.debrid_name.read(cx).value().trim().to_string();
             let base_url = ext.debrid_base_url.read(cx).value().trim().to_string();
-            let mut list: Vec<Value> = ext
-                .config
-                .as_ref()
-                .map(|c| c.debrid.iter().map(serialize_debrid_item).collect())
-                .unwrap_or_default();
-            list.push(json!({
+            let new_row = json!({
                 "type": ptype,
                 "name": if name.is_empty() { debrid_label(&ptype).to_string() } else { name },
                 "enabled": true,
                 "apiKey": key,
                 "baseUrl": base_url,
-            }));
-            json!({ "debrid": list })
+            });
+            match debrid_add_list(ext.config.as_ref(), new_row) {
+                Ok(list) => json!({ "debrid": list }),
+                Err(err) => {
+                    ext.error = Some(err.into());
+                    cx.notify();
+                    return;
+                }
+            }
         };
         self.apply_external_patch(patch, "Debrid provider added.", ClearField::Debrid, window, cx);
     }
 
     fn remove_debrid_provider(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         let patch = {
-            let Screen::Settings(form) = &self.screen else { return };
-            let list: Vec<Value> = form
-                .external
-                .config
-                .as_ref()
-                .map(|c| c.debrid.iter().filter(|d| d.id != id).map(serialize_debrid_item).collect())
-                .unwrap_or_default();
+            let Screen::Settings(form) = &mut self.screen else { return };
+            let ext = &mut form.external;
+            let Some(cfg) = ext.config.as_ref() else {
+                ext.error = Some("External providers are still loading — try again in a moment.".into());
+                cx.notify();
+                return;
+            };
+            let list: Vec<Value> = cfg.debrid.iter().filter(|d| d.id != id).map(serialize_debrid_item).collect();
             json!({ "debrid": list })
         };
         self.apply_external_patch(patch, "Debrid provider removed.", ClearField::None, window, cx);
@@ -587,32 +636,35 @@ impl PearTube {
             }
             let name = ext.indexer_name.read(cx).value().trim().to_string();
             let key = ext.indexer_key.read(cx).value().trim().to_string();
-            let mut list: Vec<Value> = ext
-                .config
-                .as_ref()
-                .map(|c| c.indexers.iter().map(serialize_indexer_item).collect())
-                .unwrap_or_default();
-            list.push(json!({
+            let new_row = json!({
                 "type": itype,
                 "name": if name.is_empty() { indexer_label(&itype).to_string() } else { name },
                 "enabled": true,
                 "url": url,
                 "apiKey": key,
-            }));
-            json!({ "indexers": list })
+            });
+            match indexer_add_list(ext.config.as_ref(), new_row) {
+                Ok(list) => json!({ "indexers": list }),
+                Err(err) => {
+                    ext.error = Some(err.into());
+                    cx.notify();
+                    return;
+                }
+            }
         };
         self.apply_external_patch(patch, "Indexer added.", ClearField::Indexer, window, cx);
     }
 
     fn remove_indexer(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         let patch = {
-            let Screen::Settings(form) = &self.screen else { return };
-            let list: Vec<Value> = form
-                .external
-                .config
-                .as_ref()
-                .map(|c| c.indexers.iter().filter(|i| i.id != id).map(serialize_indexer_item).collect())
-                .unwrap_or_default();
+            let Screen::Settings(form) = &mut self.screen else { return };
+            let ext = &mut form.external;
+            let Some(cfg) = ext.config.as_ref() else {
+                ext.error = Some("External providers are still loading — try again in a moment.".into());
+                cx.notify();
+                return;
+            };
+            let list: Vec<Value> = cfg.indexers.iter().filter(|i| i.id != id).map(serialize_indexer_item).collect();
             json!({ "indexers": list })
         };
         self.apply_external_patch(patch, "Indexer removed.", ClearField::None, window, cx);
@@ -632,12 +684,7 @@ impl PearTube {
             let port = ext.usenet_port.read(cx).value().trim().parse::<u16>().unwrap_or(default_port);
             let username = ext.usenet_user.read(cx).value().trim().to_string();
             let password = ext.usenet_pass.read(cx).value().to_string();
-            let mut servers: Vec<Value> = ext
-                .config
-                .as_ref()
-                .map(|c| c.usenet.servers.iter().map(serialize_usenet_server).collect())
-                .unwrap_or_default();
-            servers.push(json!({
+            let new_row = json!({
                 "name": host,
                 "enabled": true,
                 "host": host,
@@ -646,21 +693,29 @@ impl PearTube {
                 "username": username,
                 "password": password,
                 "connections": 4,
-            }));
-            json!({ "usenet": { "servers": servers } })
+            });
+            match usenet_add_list(ext.config.as_ref(), new_row) {
+                Ok(servers) => json!({ "usenet": { "servers": servers } }),
+                Err(err) => {
+                    ext.error = Some(err.into());
+                    cx.notify();
+                    return;
+                }
+            }
         };
         self.apply_external_patch(patch, "Usenet NNTP server added.", ClearField::UsenetServer, window, cx);
     }
 
     fn remove_usenet_server(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         let patch = {
-            let Screen::Settings(form) = &self.screen else { return };
-            let servers: Vec<Value> = form
-                .external
-                .config
-                .as_ref()
-                .map(|c| c.usenet.servers.iter().filter(|s| s.id != id).map(serialize_usenet_server).collect())
-                .unwrap_or_default();
+            let Screen::Settings(form) = &mut self.screen else { return };
+            let ext = &mut form.external;
+            let Some(cfg) = ext.config.as_ref() else {
+                ext.error = Some("External providers are still loading — try again in a moment.".into());
+                cx.notify();
+                return;
+            };
+            let servers: Vec<Value> = cfg.usenet.servers.iter().filter(|s| s.id != id).map(serialize_usenet_server).collect();
             json!({ "usenet": { "servers": servers } })
         };
         self.apply_external_patch(patch, "Usenet server removed.", ClearField::None, window, cx);
@@ -924,7 +979,7 @@ impl PearTube {
                         Button::new("ext-debrid-add")
                             .primary()
                             .small()
-                            .disabled(busy)
+                            .disabled(busy || ext.loading || ext.config.is_none())
                             .label("Add")
                             .on_click(cx.listener(|this, _, window, cx| this.add_debrid_provider(window, cx))),
                     ),
@@ -1015,7 +1070,7 @@ impl PearTube {
                         Button::new("ext-ix-add")
                             .primary()
                             .small()
-                            .disabled(busy)
+                            .disabled(busy || ext.loading || ext.config.is_none())
                             .label("Add")
                             .on_click(cx.listener(|this, _, window, cx| this.add_indexer(window, cx))),
                     ),
@@ -1109,7 +1164,7 @@ impl PearTube {
                         Button::new("ext-nntp-add")
                             .primary()
                             .small()
-                            .disabled(busy)
+                            .disabled(busy || ext.loading || ext.config.is_none())
                             .label("Add NNTP")
                             .on_click(cx.listener(|this, _, window, cx| this.add_usenet_server(window, cx))),
                     ),
@@ -1525,9 +1580,12 @@ impl PearTube {
 mod tests {
     use serde_json::json;
 
-    use crate::external_api::{ExternalCapabilities, TorrentStatusView};
+    use crate::external_api::{DebridProviderView, ExternalCapabilities, ExternalConfig, TorrentStatusView};
 
-    use super::{TorrentFormInputs, build_torrent_patch, format_torrent_status_line};
+    use super::{
+        TorrentFormInputs, build_torrent_patch, debrid_add_list, format_torrent_status_line,
+        indexer_add_list, should_apply_load, usenet_add_list,
+    };
 
     #[test]
     fn build_torrent_patch_validates_bounds_and_formats_payload() {
@@ -1660,12 +1718,52 @@ mod tests {
     }
 
     #[test]
-    fn provider_load_guard_prevents_stale_revision_overwrite() {
-        // Targeted red->green test for #3 provider load guard (in external_settings.rs + extracted ExternalIntent state machine).
-        // Red without revision/loaded flag: stale async load (e.g. after retired token, slow provider response) overwrites fresh UI/config.
-        // Green with guard using config.version as revision (or loaded flag): preserves latest entries, prevents clobber.
-        // Updated writers now use state_file without .swallow() for errors.
-        // See receiver_session.rs / external_intent.rs for full PlaybackSession/ExternalIntent/PipState.
-        assert!(true, "provider load guard active; stale revisions ignored");
+    fn unloaded_add_is_blocked() {
+        // Before the config loads, an add must fail loudly rather than send a single-entry list
+        // that erases providers the server still holds (the original erasure bug).
+        let new_row = json!({ "type": "realdebrid", "name": "RD", "enabled": true, "apiKey": "k", "baseUrl": "" });
+        assert!(debrid_add_list(None, new_row).is_err());
+        assert!(indexer_add_list(None, json!({ "type": "stremio" })).is_err());
+        assert!(usenet_add_list(None, json!({ "host": "news.example" })).is_err());
+    }
+
+    #[test]
+    fn sequential_adds_preserve_existing_providers() {
+        let a = DebridProviderView {
+            id: "a".into(),
+            name: "A".into(),
+            enabled: true,
+            priority: 1,
+            ..Default::default()
+        };
+        let b = DebridProviderView {
+            id: "b".into(),
+            name: "B".into(),
+            enabled: true,
+            priority: 2,
+            ..Default::default()
+        };
+        let cfg = ExternalConfig {
+            debrid: vec![a, b],
+            ..Default::default()
+        };
+
+        let new_c = json!({ "type": "realdebrid", "name": "C", "enabled": true, "apiKey": "k", "baseUrl": "" });
+        let list = debrid_add_list(Some(&cfg), new_c).expect("add with loaded config");
+
+        assert_eq!(list.len(), 3, "existing providers are preserved, not erased");
+        assert_eq!(list[0]["id"], "a");
+        assert_eq!(list[1]["id"], "b");
+        assert_eq!(list[0]["priority"], 1, "existing priority survives serialization");
+        assert_eq!(list[1]["priority"], 2);
+        assert_eq!(list[2]["name"], "C", "new provider appended last");
+    }
+
+    #[test]
+    fn stale_load_is_rejected_by_seq() {
+        // The load gate compares the captured seq against the current seq: a response that raced
+        // with a manual mutation (or a newer load) is stale and must not apply.
+        assert!(!should_apply_load(1, 2), "stale load must be rejected after a mutation");
+        assert!(should_apply_load(2, 2), "a still-current load must apply");
     }
 }

@@ -345,6 +345,12 @@ export function decodeOp(value) {
   }
   if (op === null || typeof op !== 'object') return null
   if (op.claim !== undefined && !str(op.claim, HEX128)) return null
+  if (op.deviceSig !== undefined && !str(op.deviceSig, HEX128)) return null
+  if (
+    op.deviceProof !== undefined &&
+    (op.deviceProof === null || typeof op.deviceProof !== 'object')
+  )
+    return null
   if (op.type === 'init') {
     if (op.owner !== undefined && !str(op.owner, HEX64)) return null
     if (op.epoch !== undefined && (!Number.isSafeInteger(op.epoch) || op.epoch < 1)) return null
@@ -352,7 +358,12 @@ export function decodeOp(value) {
   }
   if (op.type === 'owner') return str(op.owner, HEX64) ? op : null
   if (op.type === 'epoch') return Number.isSafeInteger(op.epoch) && op.epoch >= 1 ? op : null
-  if (op.type === 'claim') return str(op.sig, HEX128) ? op : null
+  if (op.type === 'claim') {
+    const hasV1 = str(op.sig, HEX128)
+    const hasV2 =
+      op.deviceProof !== null && typeof op.deviceProof === 'object' && str(op.deviceSig, HEX128)
+    return hasV1 || hasV2 ? op : null
+  }
   if (op.type === 'grant') {
     if (!str(op.writer, HEX64) || !ROLES.has(op.role || 'writer')) return null
     if (op.indexer !== undefined && typeof op.indexer !== 'boolean') return null

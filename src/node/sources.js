@@ -7,7 +7,9 @@ import { createCatalogCache } from './catalog-cache.js'
 import { createDebouncedLock, createSyncLimiter } from './runtime-guards.js'
 import {
   applyDiffChanges,
+  applySnapshotsToSources,
   diffChannelView,
+  formatSourceListEntry,
   indexChannelRecords,
   runSourceRotationPass,
   scanChannelView,
@@ -22,6 +24,7 @@ export async function createSources(ctx) {
   const activeSourceCap = Math.max(1, Number(maxActiveSources) || (isWorklet ? 8 : 24))
   const extraSources = new Map()
   const activeSources = new Set()
+  const accountSnapshots = new Map()
   let primaryAlias = ''
   let touchClock = 0
 
@@ -203,11 +206,17 @@ export async function createSources(ctx) {
       byId: new Map(),
       bySub: new Map(),
       discovered: [],
-      discoveredBySub: new Map()
+      discoveredBySub: new Map(),
+      snapshot: accountSnapshots.get(key) || null
     }
     catalogCache.hydrateSource(src)
+    if (!src.alias && src.snapshot?.title) src.alias = src.snapshot.title
     extraSources.set(key, src)
     return { src, existed: false }
+  }
+
+  function applyAccountSnapshots(snapshots = []) {
+    if (applySnapshotsToSources(accountSnapshots, extraSources, snapshots)) ctx.update()
   }
 
   async function hibernateSource(src, { purge = false } = {}) {
@@ -416,20 +425,7 @@ export async function createSources(ctx) {
         writable
       })
     }
-    for (const s of extraSources.values()) {
-      // What this follower actually holds right now: the app can show "390 videos, syncing"
-      // instead of pretending a hibernated snapshot is the whole channel.
-      list.push({
-        key: s.key,
-        kind: 'channel',
-        alias: s.alias,
-        primary: false,
-        writable: false,
-        entries: s.entries.length,
-        active: Boolean(s.bee),
-        hydrated: s.hydrated
-      })
-    }
+    for (const s of extraSources.values()) list.push(formatSourceListEntry(s))
     return list
   }
 
@@ -504,6 +500,8 @@ export async function createSources(ctx) {
     addSource,
     removeSource,
     listSources,
+    applyAccountSnapshots,
+    accountSnapshots,
     close,
     get sourceRotateTimer() {
       return sourceRotateTimer

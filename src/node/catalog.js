@@ -257,7 +257,40 @@ export function createCatalog(ctx) {
   }
 
   async function search(id = null, { source = null, query = null, limit = 0, offset = 0 } = {}) {
-    let list = await collect(id, { source })
+    let list = (await collect(id, { source })).map(entryView)
+    const seenIds = new Set(list.map((r) => `${r.source}:${r.id}`))
+    for (const s of ctx.sources.extraSources.values()) {
+      if (source && source !== s.key) continue
+      if (s.hydrated || s.entries.length > 0 || !s.snapshot?.latest?.length) continue
+      for (const item of s.snapshot.latest) {
+        if (id && item.id !== id) continue
+        if (seenIds.has(`${s.key}:${item.id}`)) continue
+        seenIds.add(`${s.key}:${item.id}`)
+        list.push({
+          key: `channel:${s.key}/snapshot:${item.id}`,
+          id: item.id,
+          title: item.title,
+          year: item.year || null,
+          kind: item.kind || '',
+          duration: item.duration || 0,
+          blobs: item.blobs || '',
+          size: 0,
+          sha256: '',
+          local: false,
+          pinned: false,
+          cachedBytes: 0,
+          private: false,
+          epoch: 0,
+          locked: false,
+          preview: true,
+          source: s.key,
+          sourceKind: 'channel',
+          ...describeEntry(item.id, item.title),
+          streamUrl: '',
+          magnetUrl: ''
+        })
+      }
+    }
     const q = typeof query === 'string' ? query.trim().toLowerCase() : ''
     if (q) {
       list = list.filter((r) => r.title.toLowerCase().includes(q) || r.id.toLowerCase().includes(q))
@@ -267,7 +300,7 @@ export function createCatalog(ctx) {
     if (off > 0 || lim > 0) {
       list = lim > 0 ? list.slice(off, off + lim) : list.slice(off)
     }
-    return list.map(entryView)
+    return list
   }
 
   // The announces global search may offer (src/search.js): public, from a channel, and held whole by this node, so

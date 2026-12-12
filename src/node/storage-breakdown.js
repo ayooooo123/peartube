@@ -41,6 +41,8 @@ const ALLOWED_STORAGE_ENTRIES = new Set([
   'kept-copies.json',
   'pins.json',
   'identity.json',
+  'profiles.json',
+  'profiles',
   'settings.json',
   'jobs.json',
   'sources.json',

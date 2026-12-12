@@ -16,10 +16,9 @@ import {
 } from './replication-scopes.js'
 
 // Single-Corestore scoped replication: keeps ONE RocksDB Corestore while tracking which Hypercores and
-// ProtomuxWakeup topics belong to each scope (`channel:<hex>`, `watch:<hex>`, `meta:<hex>`, `search`).
-// Unlike `store.replicate(conn)` (which broadcasts every open `active: true` core to every peer), each
-// connection only receives proactive opens for scopes it actually shares, and strict scopes (`search`,
-// `meta:*`) refuse discovery-key probes for cores outside their allowed boundary.
+// ProtomuxWakeup topics belong to each scope (`channel:<hex>`, `watch:<hex>`, `meta:<hex>`, `account:<hex>`,
+// `pair:<sid>`, `search`). Strict scopes (`search`, `magnet-index`, `meta:*`, `account:*`) never leak
+// across unrelated connections; `account:*` scopes are granted strictly after `protomux-wakeup` capability auth.
 export function createReplication(ctx) {
   const topicScopes = new Map() // topicHex -> Set<scopeId>
   const scopeCores = new Map() // scopeId -> Map<discHex, Set<Hypercore>>
@@ -27,6 +26,9 @@ export function createReplication(ctx) {
   const scopeWakeups = new Map() // scopeId -> ProtomuxWakeup
   const scopeAliases = new Map() // oldScopeId -> currentScopeId
   const conns = new Map() // conn -> ConnState
+  const streamToConn = new WeakMap() // stream | muxer.stream | conn -> conn
+  const capabilityWakeup = new ProtomuxWakeup()
+  const capabilityTopics = new Map() // capDiscHex -> scopeId
 
   function resolveScope(scopeId) {
     let cur = scopeId
@@ -36,8 +38,7 @@ export function createReplication(ctx) {
 
   function registerTopic(topic, scopeId) {
     if (!topic || !scopeId) return
-    const hex = toHex(topic)
-    addMapSet(topicScopes, hex, scopeId)
+    addMapSet(topicScopes, toHex(topic), scopeId)
   }
 
   function unregisterTopic(topic, scopeId) {
@@ -137,11 +138,13 @@ export function createReplication(ctx) {
 
   function registerCore(core, scopeId) {
     if (!core || !scopeId) return core
+    const resolved = resolveScope(scopeId)
+    if (core.discoveryKey) addMapSet(coreScopes, toHex(core.discoveryKey), resolved)
     if (core.opened && core.discoveryKey) {
-      trackReadyCore(core, scopeId)
+      trackReadyCore(core, resolved)
     } else {
       core.ready().then(
-        () => trackReadyCore(core, scopeId),
+        () => trackReadyCore(core, resolved),
         () => {}
       )
     }
@@ -151,12 +154,36 @@ export function createReplication(ctx) {
   // Wraps a Corestore namespace so every Hypercore opened by Autobee (bootstrap, local, system, view,
   // remote writers, fast-forward landings) is automatically registered under `scopeId`.
   function scopeStore(storeSession, scopeId) {
-    return createScopeStore(storeSession, scopeId, registerCore)
+    const registerWithOpts = (core, sid) => registerCore(core, sid)
+    return createScopeStore(storeSession, scopeId, registerWithOpts)
   }
 
   function installWakeupRouter(state) {
     if (state.closed || state.conn.destroyed) return
     state.muxer.pair({ protocol: 'wakeup' }, (id) => onIncomingWakeup(state, id))
+  }
+
+  function wireCapabilityWakeupOnState(state) {
+    if (state.closed || state.conn.destroyed || state.capWakeupAttached) return
+    state.capWakeupAttached = true
+    const wire = () => {
+      if (state.closed || state.conn.destroyed) return
+      capabilityWakeup.addStream(state.stream)
+      installWakeupRouter(state)
+    }
+    if (state.conn.connected) wire()
+    else state.conn.once('open', wire)
+  }
+
+  function registerCapabilityScope(capDiscoveryKey, scopeId) {
+    if (!capDiscoveryKey || !scopeId) return
+    capabilityTopics.set(toHex(capDiscoveryKey), resolveScope(scopeId))
+    for (const state of conns.values()) wireCapabilityWakeupOnState(state)
+  }
+
+  function unregisterCapabilityScope(capDiscoveryKey) {
+    if (!capDiscoveryKey) return
+    capabilityTopics.delete(toHex(capDiscoveryKey))
   }
 
   function attachWakeupScope(state, scopeId) {
@@ -219,6 +246,14 @@ export function createReplication(ctx) {
     }
   }
 
+  function revokeScopeOnAll(rawScopeId) {
+    const scopeId = resolveScope(rawScopeId)
+    for (const state of conns.values()) {
+      state.scopes.delete(scopeId)
+      state.wakeupScopes.delete(scopeId)
+    }
+  }
+
   function admitDirectTopicScopes(state, discHex, allowChannel) {
     const directTopicScopes = topicScopes.get(discHex)
     if (!directTopicScopes || directTopicScopes.size === 0) return false
@@ -237,27 +272,22 @@ export function createReplication(ctx) {
 
   function onIncomingWakeup(state, id) {
     if (state.closed || state.conn.destroyed || !id) return
-    const scopes = topicScopes.get(toHex(id))
-    if (!scopes || scopes.size === 0) {
-      for (const secWake of state.secondaryWakeups) {
-        if (secWake.topics?.has(toHex(id))) {
-          secWake.addStream(state.stream)
-          installWakeupRouter(state)
-        }
-      }
+    const idHex = toHex(id)
+    if (capabilityTopics.has(idHex)) {
+      capabilityWakeup.addStream(state.stream)
+      installWakeupRouter(state)
       return
     }
+    const scopes = topicScopes.get(idHex)
+    if (!scopes || scopes.size === 0) return
     for (const rawScopeId of scopes) {
       const scopeId = resolveScope(rawScopeId)
       const isMeta = isMetaScope(scopeId)
       if (isStrictScope(scopeId) && !isMeta) continue
-      // Proving knowledge of a channel's or metadata channel's own 256-bit discoveryKey/topic
-      // upgrades a strict connection for THAT scope alone (keeping `state.strict = true`).
       if (state.strict && !state.scopes.has(scopeId) && !scopeId.startsWith('channel:') && !isMeta)
         continue
       if (isMeta && !hasNonStrictScope(state)) state.strict = true
       if (state.scopes.has(scopeId) && state.wakeupScopes.has(scopeId)) {
-        // Re-pair if ProtomuxWakeup GC'd an idle peer channel while the connection stayed alive.
         const w = scopeWakeups.get(scopeId)
         if (w) {
           w.addStream(state.stream)
@@ -280,6 +310,8 @@ export function createReplication(ctx) {
         }
       }
     }
+    const adHoc = adHocCores.get(discHex)
+    if (adHoc && !adHoc.closed && !adHoc.closing) return adHoc
     return null
   }
 
@@ -290,12 +322,8 @@ export function createReplication(ctx) {
       for (const scopeId of scopes) {
         if (state.scopes.has(scopeId)) return true
       }
-      // Only grant a full channel/meta scope when the peer proved knowledge of its OWN discoveryKey/topic
-      // (`topicScopes`), never transitively from a single video blob or artwork shard core.
       if (admitDirectTopicScopes(state, discHex, true)) return true
       if (state.strict) return false
-      // Single non-strict core (e.g. a video blob or writer core requested directly by discoveryKey):
-      // admit ONLY this single core without exposing any enclosing channel's other cores or wakeup.
       for (const scopeId of scopes) {
         if (isStrictScope(scopeId)) continue
         state.allowedDisc.add(discHex)
@@ -332,13 +360,6 @@ export function createReplication(ctx) {
       if (live) attachCoreToConn(state, live)
       else await openWeakCore(ctx.storage.store, state, discoveryKey)
     }
-    for (const secStore of state.secondaryStores) {
-      if (ctx.life.closing || state.closed || state.conn.destroyed) return
-      if (secStore.closing || secStore.closed) continue
-      if (await secStore.storage?.hasCore?.(discoveryKey).catch(() => false)) {
-        await openWeakCore(secStore, state, discoveryKey)
-      }
-    }
   }
 
   function scopesFromTopics(topics) {
@@ -359,6 +380,7 @@ export function createReplication(ctx) {
       for (const s of extra) {
         if (!existing.strict || existing.scopes.has(s)) grantScope(existing, s)
       }
+      if (capabilityTopics.size > 0) wireCapabilityWakeupOnState(existing)
       return existing.stream
     }
     const state = {
@@ -369,8 +391,7 @@ export function createReplication(ctx) {
       allowedDisc: new Set(),
       wakeupScopes: new Set(),
       weakCores: new Set(),
-      secondaryStores: new Set(),
-      secondaryWakeups: new Set(),
+      capWakeupAttached: false,
       strict: false,
       closed: false
     }
@@ -381,6 +402,9 @@ export function createReplication(ctx) {
     })
     state.muxer = Hypercore.getProtocolMuxer(state.stream)
     conns.set(conn, state)
+    streamToConn.set(conn, conn)
+    streamToConn.set(state.stream, conn)
+    if (state.muxer?.stream) streamToConn.set(state.muxer.stream, conn)
 
     const initial = scopesFromTopics(peerInfo?.topics)
     if (initial.size > 0 && [...initial].every(isStrictScope)) {
@@ -388,52 +412,23 @@ export function createReplication(ctx) {
     }
     installWakeupRouter(state)
     for (const scopeId of initial) grantScope(state, scopeId)
+    if (!state.strict && state.scopes.size === 0) {
+      for (const c of adHocCores.values()) attachCoreToConn(state, c)
+    }
+    if (capabilityTopics.size > 0) wireCapabilityWakeupOnState(state)
 
     conn.once('close', () => {
       state.closed = true
       conns.delete(conn)
-      state.secondaryStores.clear()
-      state.secondaryWakeups.clear()
       for (const c of state.weakCores) c.close().catch(() => {})
       state.weakCores.clear()
     })
     return state.stream
   }
 
-  // Attaches an isolated secondary Corestore (e.g. authenticated Account Sync) onto an existing
-  // peer connection without letting `secondaryStore.replicate(conn)` or `secondaryWakeup.addStream`
-  // clobber the main Corestore's `hypercore/alpha` discoveryKey or `wakeup` Protomux routers.
-  function attachSecondaryStore(conn, secondaryStore, secondaryWakeup = null) {
-    const state = conns.get(conn)
-    if (!state || state.closed || conn.destroyed || !secondaryStore) return null
-    state.secondaryStores.add(secondaryStore)
-    const stream = secondaryStore.replicate(conn)
-    Hypercore.createProtocolStream(conn, {
-      ondiscoverykey: (dk) => {
-        onDiscoveryKey(state, dk).catch(() => {})
-      }
-    })
-    if (secondaryWakeup) {
-      state.secondaryWakeups.add(secondaryWakeup)
-      secondaryWakeup.addStream(stream)
-      installWakeupRouter(state)
-    }
-    return stream
-  }
-
-  function detachSecondaryStore(secondaryStore, secondaryWakeup = null) {
-    for (const state of conns.values()) {
-      if (secondaryStore) state.secondaryStores.delete(secondaryStore)
-      if (secondaryWakeup) state.secondaryWakeups.delete(secondaryWakeup)
-    }
-  }
-
   function grantTopicsOnConn(conn, topics) {
     const state = conns.get(conn)
     if (!state || state.closed) return
-    // Topics here come from local Swarm/LAN discovery (never untrusted remote probes), so when a peer
-    // that initially connected on `search` is later discovered on a locally-joined channel/watch topic,
-    // upgrade the connection out of strict search-only mode for that locally shared scope.
     for (const rawScopeId of scopesFromTopics(topics)) {
       const scopeId = resolveScope(rawScopeId)
       if (!isStrictScope(scopeId)) {
@@ -445,7 +440,6 @@ export function createReplication(ctx) {
     }
   }
 
-  // Grants a single blob core on a specific connection (e.g. a public global-search hit returned on a strict `search` conn).
   function allowCoreOnConn(conn, keyOrDisc) {
     const state = conns.get(conn)
     if (!state || state.closed || !keyOrDisc) return
@@ -463,20 +457,13 @@ export function createReplication(ctx) {
     grantTopicsOnConn(conn, peerInfo?.topics)
   }
 
-  // Ad-hoc cores opened directly on `node.store.get(key)` (outside channel/blob helpers, e.g. plugins or
-  // direct `joinPeer` links) replicate only on unscoped, non-strict direct connections — never onto channel,
-  // search, or metadata connections.
-  const adHocCores = new Map() // discHex -> Hypercore
+  const adHocCores = new Map()
   function onStoreWatch(raw) {
     if (ctx.life.closing || !raw?.discoveryKey) return
     const discHex = toHex(raw.discoveryKey)
     if (coreScopes.has(discHex)) return
     queueMicrotask(() => {
       if (ctx.life.closing || coreScopes.has(discHex) || adHocCores.has(discHex)) return
-      const direct = [...conns.values()].filter(
-        (s) => !s.closed && !s.strict && s.scopes.size === 0
-      )
-      if (direct.length === 0) return
       const openOpts = raw.key
         ? { key: raw.key, active: false, weak: true }
         : { discoveryKey: raw.discoveryKey, active: false, weak: true }
@@ -508,6 +495,8 @@ export function createReplication(ctx) {
     ctx.storage.store.unwatch(onStoreWatch)
     for (const c of adHocCores.values()) c.close().catch(() => {})
     adHocCores.clear()
+    capabilityTopics.clear()
+    capabilityWakeup.destroy()
     for (const w of scopeWakeups.values()) w.destroy()
     scopeWakeups.clear()
     for (const state of conns.values()) {
@@ -519,6 +508,10 @@ export function createReplication(ctx) {
   }
 
   return {
+    wakeup: capabilityWakeup,
+    registerCapabilityScope,
+    unregisterCapabilityScope,
+    connForStream: (stream) => (stream ? streamToConn.get(stream) || null : null),
     registerTopic,
     unregisterTopic,
     registerDiscoveryKey,
@@ -532,9 +525,8 @@ export function createReplication(ctx) {
     getWakeupSessions,
     destroyWakeup,
     attach,
-    attachSecondaryStore,
-    detachSecondaryStore,
     grantScope: (conn, scopeId) => grantScope(conns.get(conn), scopeId),
+    revokeScopeOnAll,
     grantTopicsOnConn,
     grantScopeOnPeerTopics,
     allowCoreOnConn,

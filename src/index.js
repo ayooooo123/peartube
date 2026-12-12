@@ -92,6 +92,7 @@ async function openNode(
     blindMirrorAccount = false,
     accountKey = null,
     accountAuthKey = null,
+    accountWakeupCapability = null,
     join: joinOpt = false,
     guest: guestOpt = false,
     sources: initialSources = [],
@@ -136,6 +137,7 @@ async function openNode(
     blindMirrorAccount,
     accountKey,
     accountAuthKey,
+    accountWakeupCapability,
     join: joinOpt,
     guest: Boolean(guestOpt),
     sources: initialSources,
@@ -220,6 +222,10 @@ async function openNode(
   ctx.account = await createAccountSync(ctx)
   undo.push(() => ctx.account.close())
   ctx.sources = await createSources(ctx)
+  ctx.account.listChannelSnapshots().then(
+    (s) => ctx.sources.applyAccountSnapshots(s),
+    () => {}
+  )
   ctx.offlineBoot.exit()
   ctx.meta = await createMeta(ctx)
 
@@ -456,6 +462,13 @@ async function openNode(
     accountDelete: ctx.account.del,
     accountClaimDevice: ctx.account.claimDevice,
     accountSyncStatus: ctx.account.status,
+    accountActiveClock: ctx.account.activeClock,
+    putChannelSnapshot: ctx.account.putChannelSnapshot,
+    listChannelSnapshots: ctx.account.listChannelSnapshots,
+    registerDeviceIdentity: ctx.account.registerDeviceIdentity,
+    revokeDeviceIdentity: ctx.account.revokeDeviceIdentity,
+    listDeviceIdentities: ctx.account.listDeviceIdentities,
+    onDeviceRevoked: ctx.account.onDeviceRevoked,
     onAccountChange: ctx.account.onChange,
     pairStart: ctx.pairing.start,
     pairCancel: ctx.pairing.cancel,

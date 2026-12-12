@@ -1,0 +1,171 @@
+{
+  "version": 1,
+  "paths": {
+    "rootIdentity": [
+      48,
+      5338,
+      0,
+      0,
+      0
+    ],
+    "profileDiscovery": [
+      48,
+      5338,
+      0,
+      0,
+      1
+    ],
+    "accountGenesis": [
+      48,
+      5338,
+      0,
+      0,
+      2
+    ],
+    "accountEncV2": [
+      "peartube",
+      "account-enc-v2"
+    ],
+    "accountWakeupV2": [
+      "peartube",
+      "account-wakeup-v2"
+    ],
+    "epochRootV2": [
+      "peartube",
+      "epoch-root-v2"
+    ]
+  },
+  "fromMnemonic": {
+    "mnemonic": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+    "slipSeedHex": "5eb00bbddcf069084889a8ab9155568165f5c453ccb85e70811aaed6f6da5fc19a5ac40b389cd370d086206dec8aa6c43daea6690f20ad3d8d48b2d2ce9e38e4",
+    "rootPublicKey": "de1ab94806ced05c64c0098de00ffadae052351b9fbdb6be4d645123ac9d8798",
+    "rootSeedHex": "51e73411f9089bd8da9208243cca114c798044bc8c4d5a44ad23b9c86ac92bbd",
+    "rootChainCodeHex": "d39ea5e7929ccfd10426725eb7873d871bc4ae2f39b13af4ecbd4ba6ae083cca",
+    "profileDiscoveryPublicKey": "d813e89066d0e82b0e4ca1998ce4dc062b5214c2f6903b8e64c0cfd9b2834aa1",
+    "accountV2PublicKey": "0f3e2f237f069e18d6bbb8b86fc39d488278369d19db8496b0c88e3cdf3f901e",
+    "accountV2Key": "343da683aa391216734c68693fe4b82d8aa8394b1df37dc75ece6a970ac1dc32",
+    "accountEncryptionKeyHex": "5bd3e00c354b59c5656f4881a1927affd201c685dd52703d93ed926150ddd060",
+    "accountWakeupCapabilityHex": "21fb84f3d9283ff7e43e4f879e5688032580443e8069aa2685d1b473a7bc7e61",
+    "epochRootKeyHex": "b84810afe14ec6973845ab2be284a7b4e55bb401ad6eb302e92c07cf2c32a801"
+  },
+  "fromMasterSeed32": {
+    "masterSeed32Hex": "00112233445566778899aabbccddeeff0123456789abcdef0123456789abcdef",
+    "slipSeedHex": "3a1703d0060f17d372d81c1d1ecda7601edddb3e8501ddfda276ba87ce8291e283f69da0024e41c2a738e792d435d7dc0f0caf2675b8d5bcb25b1119eb8533e1",
+    "rootPublicKey": "e9e32fb1bf11a991750e74620c7f4568ad0ff9d362a07c9549ce6b87c055e665",
+    "rootSeedHex": "1555b6537627c3954a5a5246e58702e485a8b654e74c806bea5c7e4742ba8de9",
+    "rootChainCodeHex": "e41acdb2ee61b92fe54dd7d37364a5d991869e7e6c43a53e1665d30d031bebd7",
+    "profileDiscoveryPublicKey": "04336890cf28291f865bf94afe1b8020ef1cec156a5fd9ff3c488dd09d0d1338",
+    "accountV2PublicKey": "765f526a04daa997390b4f8474eea33a9d4b864161528243f7c3e0d35f8958cf",
+    "accountV2Key": "0b52244a62e33d660c3fb5e953e112bbbf625c3c07de3359745a4fd69818bbcc",
+    "accountEncryptionKeyHex": "7ac833a6b1a1730efc5769e346802f2e10c63a47f073a4aa882ea79f39d001a1",
+    "accountWakeupCapabilityHex": "835887d60b5580ef9c1ed672b87854e9e72589b911ee22d159e3e1d1b26bff76",
+    "epochRootKeyHex": "ef140719dbf42499250dd85996f2a4c10904bd9a39693fc117182acaffbf602d"
+  },
+  "proofChain": {
+    "deviceA": {
+      "seedHex": "1111111111111111111111111111111111111111111111111111111111111111",
+      "publicKeyHex": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+      "sealPublicKeyHex": "7a46e129fd805047448437e4744f1f1576be8c449fdf57e0c580d36c5cfc6668"
+    },
+    "deviceB": {
+      "seedHex": "2222222222222222222222222222222222222222222222222222222222222222",
+      "publicKeyHex": "a09aa5f47a6759802ff955f8dc2d2a14a5c99d23be97f864127ff9383455a4f0",
+      "sealPublicKeyHex": "9d8d78b9c9e6661e552f2f1af02095ee2f8743fa2e6183f41bb7077ef51b5379"
+    },
+    "deviceC": {
+      "seedHex": "3333333333333333333333333333333333333333333333333333333333333333",
+      "publicKeyHex": "17cb79fb2b4120f2b1ec65e4198d6e08b28e813feb01e4a400839b85e18080ce",
+      "sealPublicKeyHex": "4eb4fafee2bd3018a24e310de8106333c2b364eaed029a7f05d7b45ccc77683a"
+    },
+    "bootstrapProof": {
+      "v": 1,
+      "rootPublicKey": "e9e32fb1bf11a991750e74620c7f4568ad0ff9d362a07c9549ce6b87c055e665",
+      "devicePublicKey": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+      "links": [
+        {
+          "kind": "bootstrap",
+          "issuer": "e9e32fb1bf11a991750e74620c7f4568ad0ff9d362a07c9549ce6b87c055e665",
+          "subject": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+          "issuedAt": 1700000000000,
+          "sig": "c3515b19f85306a4baac5ab64405910de6254dc1b7cb20b6812b40dfb7bc3002fac8cacd314d2890a838258d8c1203e0a1e3c2cf961a0c1e219495aeb84f8f0f"
+        }
+      ]
+    },
+    "delegatedProof2Hop": {
+      "v": 1,
+      "rootPublicKey": "e9e32fb1bf11a991750e74620c7f4568ad0ff9d362a07c9549ce6b87c055e665",
+      "devicePublicKey": "a09aa5f47a6759802ff955f8dc2d2a14a5c99d23be97f864127ff9383455a4f0",
+      "links": [
+        {
+          "kind": "bootstrap",
+          "issuer": "e9e32fb1bf11a991750e74620c7f4568ad0ff9d362a07c9549ce6b87c055e665",
+          "subject": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+          "issuedAt": 1700000000000,
+          "sig": "c3515b19f85306a4baac5ab64405910de6254dc1b7cb20b6812b40dfb7bc3002fac8cacd314d2890a838258d8c1203e0a1e3c2cf961a0c1e219495aeb84f8f0f"
+        },
+        {
+          "kind": "delegate",
+          "issuer": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+          "subject": "a09aa5f47a6759802ff955f8dc2d2a14a5c99d23be97f864127ff9383455a4f0",
+          "issuedAt": 1700000001000,
+          "sig": "7f082767556f669094be901c1ee53fdd0089ac53524bdc94acd39b3f25b684cf579c83441aefd1178d71c16884c5b35bd8a90dc037235bd9ea7d9346dec1040f"
+        }
+      ]
+    },
+    "delegatedProof3Hop": {
+      "v": 1,
+      "rootPublicKey": "e9e32fb1bf11a991750e74620c7f4568ad0ff9d362a07c9549ce6b87c055e665",
+      "devicePublicKey": "17cb79fb2b4120f2b1ec65e4198d6e08b28e813feb01e4a400839b85e18080ce",
+      "links": [
+        {
+          "kind": "bootstrap",
+          "issuer": "e9e32fb1bf11a991750e74620c7f4568ad0ff9d362a07c9549ce6b87c055e665",
+          "subject": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+          "issuedAt": 1700000000000,
+          "sig": "c3515b19f85306a4baac5ab64405910de6254dc1b7cb20b6812b40dfb7bc3002fac8cacd314d2890a838258d8c1203e0a1e3c2cf961a0c1e219495aeb84f8f0f"
+        },
+        {
+          "kind": "delegate",
+          "issuer": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+          "subject": "a09aa5f47a6759802ff955f8dc2d2a14a5c99d23be97f864127ff9383455a4f0",
+          "issuedAt": 1700000001000,
+          "sig": "7f082767556f669094be901c1ee53fdd0089ac53524bdc94acd39b3f25b684cf579c83441aefd1178d71c16884c5b35bd8a90dc037235bd9ea7d9346dec1040f"
+        },
+        {
+          "kind": "delegate",
+          "issuer": "a09aa5f47a6759802ff955f8dc2d2a14a5c99d23be97f864127ff9383455a4f0",
+          "subject": "17cb79fb2b4120f2b1ec65e4198d6e08b28e813feb01e4a400839b85e18080ce",
+          "issuedAt": 1700000002000,
+          "sig": "926ec265a222cfd1923f23cccf1b079fa3c8aebc5f9e0d8633a4549a7027871c66543fbb316b292c469745721e5072b5488d1b4dbdd8de778c6dd00d5ad19208"
+        }
+      ]
+    },
+    "shortenedProof": {
+      "v": 1,
+      "rootPublicKey": "e9e32fb1bf11a991750e74620c7f4568ad0ff9d362a07c9549ce6b87c055e665",
+      "devicePublicKey": "17cb79fb2b4120f2b1ec65e4198d6e08b28e813feb01e4a400839b85e18080ce",
+      "links": [
+        {
+          "kind": "bootstrap",
+          "issuer": "e9e32fb1bf11a991750e74620c7f4568ad0ff9d362a07c9549ce6b87c055e665",
+          "subject": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+          "issuedAt": 1700000000000,
+          "sig": "c3515b19f85306a4baac5ab64405910de6254dc1b7cb20b6812b40dfb7bc3002fac8cacd314d2890a838258d8c1203e0a1e3c2cf961a0c1e219495aeb84f8f0f"
+        },
+        {
+          "kind": "delegate",
+          "issuer": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+          "subject": "17cb79fb2b4120f2b1ec65e4198d6e08b28e813feb01e4a400839b85e18080ce",
+          "issuedAt": 1700000003000,
+          "sig": "5b3224463c932e5cd8f03f5115bc41a05273258ebfa13e174b934828454450c411f0aa7fa15665fb1030ce179939e8df1b3022690730e5939f20930c0908a600"
+        }
+      ]
+    },
+    "dataAttestation": {
+      "domain": "account-claim",
+      "payloadUtf8": "0b52244a62e33d660c3fb5e953e112bbbf625c3c07de3359745a4fd69818bbcc:a09aa5f47a6759802ff955f8dc2d2a14a5c99d23be97f864127ff9383455a4f0",
+      "payloadHex": "306235323234346136326533336436363063336662356539353365313132626262663632356333633037646533333539373435613466643639383138626263633a61303961613566343761363735393830326666393535663864633264326131346135633939643233626539376638363431323766663933383334353561346630",
+      "sigHex": "c5d57a1982835d60b677c645fa5d1667f4ff55c3b778137befb75d626b356f4c3f9c5f9379475d2f0a2816fe872e941260a1e48c9b137ff57d35ea75d954c501"
+    }
+  }
+}

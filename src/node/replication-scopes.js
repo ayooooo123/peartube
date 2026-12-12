@@ -2,7 +2,9 @@ import b4a from 'b4a'
 
 export const STRICT_SCOPES = new Set(['search', 'magnet-index'])
 export const isMetaScope = (scopeId) => scopeId.startsWith('meta:')
-export const isStrictScope = (scopeId) => STRICT_SCOPES.has(scopeId) || isMetaScope(scopeId)
+export const isAccountScope = (scopeId) => scopeId.startsWith('account:')
+export const isStrictScope = (scopeId) =>
+  STRICT_SCOPES.has(scopeId) || isMetaScope(scopeId) || isAccountScope(scopeId)
 export const hasNonStrictScope = (state) => [...state.scopes].some((s) => !isStrictScope(s))
 export const toHex = (buf) =>
   typeof buf === 'string' ? buf.toLowerCase() : b4a.toString(buf, 'hex')

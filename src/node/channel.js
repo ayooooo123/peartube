@@ -1,9 +1,13 @@
 import Autobee from 'autobee'
 import b4a from 'b4a'
 import { makeApply, makeIsTrusted } from '../apply.js'
-import { HEX64, cleanText, decodeOp } from '../protocol.js'
+import { HEX64, decodeOp } from '../protocol.js'
 import { createLandingTracker } from './channel-landings.js'
-import { createChannelWriters } from './channel-writers.js'
+import {
+  buildChannelClaimAuth,
+  buildChannelClaimOp,
+  createChannelWriters
+} from './channel-writers.js'
 import { dryRunChannelOp } from './dry-run.js'
 import { logger } from '#logger'
 
@@ -39,7 +43,9 @@ export async function createChannel(ctx) {
       .toLowerCase() || null
   if (targetKey && !HEX64.test(targetKey)) throw new Error('Channel key must be 64 hex characters')
   const initialVault = ctx.identity.idVault
-  if (!isGuest && joinOpt && initialVault && !targetKey) targetKey = initialVault.channelKey
+  if (!isGuest && initialVault && !targetKey && (joinOpt || initialVault.isDelegated)) {
+    targetKey = initialVault.channelKey
+  }
 
   const explicitTracker = Boolean(targetKey)
   let founderKeyPair = null
@@ -56,6 +62,7 @@ export async function createChannel(ctx) {
       const idVault = ctx.identity.idVault
       if (
         idVault &&
+        !idVault.isDelegated &&
         idVault.channelKey === targetKey &&
         (ctx.opts.found || ctx.identity.foundedKey() === targetKey)
       ) {
@@ -76,9 +83,11 @@ export async function createChannel(ctx) {
           ctx.identity.foundedKey() !== ensuredVault.channelKey
         ) {
           targetKey = ensuredVault.channelKey
-        } else if (ensuredVault) {
+        } else if (ensuredVault && !ensuredVault.isDelegated) {
           founderKeyPair = ensuredVault.genesisKeyPair
           founderChannelKey = ensuredVault.channelKey
+        } else if (ensuredVault?.isDelegated) {
+          targetKey = ensuredVault.channelKey
         }
       }
     } else if (!ctx.identity.idVault && !joinOpt && !ctx.identity.isVaultLocked()) {
@@ -239,11 +248,15 @@ export async function createChannel(ctx) {
     const claimVault = ctx.identity.idVault
     if (!channel.writable && claimVault && claimVault.channelKey === primaryKey) {
       const writerHex = b4a.toString(channel.local.key, 'hex')
-      await append({
-        type: 'claim',
-        sig: claimVault.signClaim(primaryKey, writerHex),
-        alias: ''
-      }).catch(() => {})
+      const ownerRec = await channel.view.get(b4a.from('meta/owner')).catch(() => null)
+      const claimOp = buildChannelClaimOp(
+        claimVault,
+        primaryKey,
+        writerHex,
+        '',
+        ownerRec ? b4a.toString(ownerRec.value) : ''
+      )
+      if (claimOp) await append(claimOp).catch(() => {})
     }
   }
 
@@ -331,71 +344,6 @@ export async function createChannel(ctx) {
     }
   }
 
-  async function publishSource({ sourceKey, title }) {
-    const op = decodeOp(
-      JSON.stringify({
-        type: 'source',
-        sourceKey: String(sourceKey || '').toLowerCase(),
-        kind: 'channel',
-        title: cleanText(title, String(sourceKey).slice(0, 12))
-      })
-    )
-    if (!op) throw new Error('Invalid source directory record')
-    await append(op)
-    ctx.update()
-    return op
-  }
-
-  async function unpublishSource(sourceKey) {
-    const k = String(sourceKey || '')
-      .trim()
-      .toLowerCase()
-    if (!HEX64.test(k)) throw new Error('Invalid source key')
-    await channel.update()
-    const writer = b4a.toString(channel.local.key, 'hex')
-    const pfx = 'source/'
-    for await (const n of channel.view.createReadStream({
-      gte: b4a.from(pfx),
-      lt: b4a.from(`${pfx}\xff`)
-    })) {
-      const fullKey = b4a.toString(n.key)
-      if (
-        fullKey.endsWith(`/${k}`) &&
-        (fullKey === `source/${writer}/${k}` || (await localRole()) === 'owner')
-      ) {
-        await append({ type: 'remove', key: fullKey })
-      }
-    }
-    ctx.update()
-    return { unpublished: true, key: k }
-  }
-
-  async function publishedSources() {
-    const out = new Map()
-    if (!usePrimaryChannel && !channelHasEntries) return []
-    await applied(channel)
-    const pfx = 'source/'
-    try {
-      for await (const node of channel.view.createReadStream({
-        gte: b4a.from(pfx),
-        lt: b4a.from(`${pfx}\xff`),
-        timeout: VIEW_READ_TIMEOUT_MS
-      })) {
-        const op = decodeOp(node.value)
-        if (op?.type === 'source' && !out.has(op.sourceKey)) {
-          out.set(op.sourceKey, {
-            key: op.sourceKey,
-            kind: 'channel',
-            title: cleanText(op.title, op.sourceKey.slice(0, 12))
-          })
-        }
-      }
-    } catch (err) {
-      if (!isViewUnavailable(err)) throw err
-    }
-    return [...out.values()]
-  }
-
   async function remove(key) {
     const hasPrefix =
       key.startsWith(`channel:${primaryKey}/`) || key.startsWith(`tracker:${primaryKey}/`)
@@ -435,18 +383,21 @@ export async function createChannel(ctx) {
         ? await channel.view.get(b4a.from('meta/owner'))
         : null
     const idVault = ctx.identity.idVault
+    const ownerHex = ownerRec ? b4a.toString(ownerRec.value) : ''
     const canClaim = Boolean(
       idVault &&
       (idVault.channelKey === primaryKey ||
-        (ownerRec && b4a.toString(ownerRec.value) === idVault.ownerPublicKey))
+        (ownerHex &&
+          (ownerHex === idVault.ownerPublicKey || ownerHex === idVault.legacyOwnerPublicKey)))
     )
     if (!channel.writable && !canClaim && op.type !== 'claim' && ctx.identity.isVaultLocked()) {
       throw new Error('Vault is locked')
     }
-    const payload =
+    const authFields =
       !channel.writable && canClaim && idVault && op.type !== 'claim'
-        ? { ...op, claim: idVault.signClaim(primaryKey, writerHex) }
-        : op
+        ? buildChannelClaimAuth(idVault, primaryKey, writerHex, ownerHex)
+        : null
+    const payload = authFields ? { ...op, ...authFields } : op
     const dry = await dryRunChannelOp(channel, payload, writerHex, {
       optimistic: !channel.writable,
       writable: channel.writable
@@ -486,7 +437,15 @@ export async function createChannel(ctx) {
     ctx.update()
   }
 
-  const { localRole, listWriters, grantWriter, revokeWriter } = createChannelWriters(ctx, {
+  const {
+    localRole,
+    listWriters,
+    grantWriter,
+    revokeWriter,
+    publishSource,
+    unpublishSource,
+    publishedSources
+  } = createChannelWriters(ctx, {
     channel,
     primaryKey,
     isGuest,
@@ -518,7 +477,7 @@ export async function createChannel(ctx) {
     currentChannelEpoch,
     publishSource,
     unpublishSource,
-    publishedSources,
+    publishedSources: () => publishedSources(() => usePrimaryChannel || channelHasEntries),
     remove,
     append,
     localRole,

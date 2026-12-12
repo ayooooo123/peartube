@@ -106,6 +106,7 @@
         "src/protocol.js",
         "src/apply.js",
         "src/account-apply.js",
+        "src/device-identity.js",
         "src/mnemonic.js",
         "src/app-settings.js",
         "worklet/**/*.js"
@@ -169,7 +170,7 @@
       }
     },
     {
-      // Shared ACL apply contract; may import ./protocol.js and ./mnemonic.js only.
+      // Shared ACL apply contract; may import ./protocol.js, ./mnemonic.js, and ./device-identity.js only.
       "files": ["src/apply.js"],
       "rules": {
         "no-restricted-imports": [
@@ -177,8 +178,8 @@
           {
             "patterns": [
               {
-                "group": ["./*", "./**", "../*", "../**", "!./protocol.js", "!./mnemonic.js"],
-                "message": "src/apply.js may only import ./protocol.js and ./mnemonic.js from PearTube."
+                "group": ["./*", "./**", "../*", "../**", "!./protocol.js", "!./mnemonic.js", "!./device-identity.js"],
+                "message": "src/apply.js may only import ./protocol.js, ./mnemonic.js, and ./device-identity.js from PearTube."
               }
             ]
           }

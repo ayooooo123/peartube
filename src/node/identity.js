@@ -1,44 +1,21 @@
 import b4a from 'b4a'
-import sodium from 'sodium-native'
 import { join } from 'node:path'
-import { existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
-import {
-  deriveIdentityFromSeed,
-  formatAccessUri,
-  generateMnemonic,
-  mnemonicToMasterSeed,
-  normalizeMnemonic,
-  validateMnemonic
-} from '../mnemonic.js'
+import { readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { formatAccessUri, generateMnemonic } from '../mnemonic.js'
 import { HEX64 } from '../protocol.js'
 import { createVaultManager } from '../vault.js'
-
-function seedHexFromMnemonic(phrase) {
-  const buf = mnemonicToMasterSeed(phrase)
-  try {
-    return b4a.toString(buf, 'hex')
-  } finally {
-    sodium.sodium_memzero(buf)
-  }
-}
-
-function parseOptionalSeed({ masterSeed = '', mnemonic = '' } = {}, strict = false) {
-  const cleanSeed = String(masterSeed || '')
-    .trim()
-    .toLowerCase()
-  if (cleanSeed) {
-    if (HEX64.test(cleanSeed)) return cleanSeed
-    if (strict) throw new Error('Master seed must be 64 hex characters')
-    return ''
-  }
-  const cleanPhrase = normalizeMnemonic(mnemonic)
-  if (!cleanPhrase) return ''
-  if (!validateMnemonic(cleanPhrase)) {
-    if (strict) throw new Error('Invalid 12- or 24-word recovery phrase')
-    return ''
-  }
-  return seedHexFromMnemonic(cleanPhrase)
-}
+import {
+  buildDelegatedIdentityVault,
+  buildRootIdentityVault,
+  createIdentityRollbackTx,
+  loadAccessKeyMap,
+  parseAccessKeyEntry,
+  parseOptionalSeed,
+  resolveSetupSlot,
+  restoreOrCreateDeviceKeyPair,
+  seedHexFromMnemonic,
+  validateDelegatedEnvelope
+} from './identity-delegated.js'
 
 export function createIdentity({
   storage,
@@ -56,6 +33,7 @@ export function createIdentity({
   const lockListeners = new Set()
   const unlockListeners = new Set()
   const setupListeners = new Set()
+  const revokedListeners = new Set()
 
   let savedIdentity = {}
   try {
@@ -64,15 +42,12 @@ export function createIdentity({
   } catch {}
 
   const accessKeys = new Map()
-  function loadAccessMap(obj) {
-    accessKeys.clear()
-    for (const [k, v] of Object.entries(obj || {})) {
-      if (typeof v === 'string' && HEX64.test(v.toLowerCase()))
-        accessKeys.set(k.toLowerCase(), v.toLowerCase())
-    }
-  }
+  const loadAccessMap = (obj) => loadAccessKeyMap(accessKeys, obj)
 
   let currentSeedHex = ''
+  let delegatedRecord = null
+  let deviceKeyPair = null
+  let deviceSecretHex = ''
   let idVault = null
   const vaultMeta = vault.metadata()
   let foundedKey = ''
@@ -83,14 +58,57 @@ export function createIdentity({
   }
   let dirty = false
 
+  function ensureDeviceKeyPair(savedSecret = '') {
+    if (deviceKeyPair) return deviceKeyPair
+    const { keyPair, created } = restoreOrCreateDeviceKeyPair(
+      savedSecret || deviceSecretHex || savedIdentity.deviceSecretKey || ''
+    )
+    deviceKeyPair = keyPair
+    deviceSecretHex = b4a.toString(keyPair.secretKey, 'hex')
+    if (created && !guest) dirty = true
+    return deviceKeyPair
+  }
+
+  function hydrateVaultFromState(payload = {}) {
+    if (idVault) {
+      idVault.zeroize()
+      idVault = null
+    }
+    if (typeof payload.deviceSecretKey === 'string' && payload.deviceSecretKey) {
+      deviceSecretHex = payload.deviceSecretKey
+      if (deviceKeyPair) {
+        deviceKeyPair.zeroize()
+        deviceKeyPair = null
+      }
+    }
+    if (currentSeedHex) {
+      delegatedRecord = null
+      idVault = buildRootIdentityVault(
+        currentSeedHex,
+        ensureDeviceKeyPair(payload.deviceSecretKey || ''),
+        payload.bootstrapProof || null
+      )
+      return
+    }
+    if (payload.delegated && typeof payload.delegated === 'object') {
+      try {
+        const kp = ensureDeviceKeyPair(payload.deviceSecretKey || '')
+        const clean = validateDelegatedEnvelope(payload.delegated, kp.publicKeyHex)
+        delegatedRecord = clean
+        idVault = buildDelegatedIdentityVault(clean, kp)
+      } catch {
+        delegatedRecord = null
+      }
+    }
+  }
+
   if (vault.isConfigured()) {
     if (vaultKey) {
       try {
         const unlocked = vault.unlock({ vmkHex: vaultKey })
         currentSeedHex = parseOptionalSeed(unlocked, false)
-        if (currentSeedHex) idVault = deriveIdentityFromSeed(currentSeedHex)
+        hydrateVaultFromState(unlocked)
         loadAccessMap(unlocked.accessKeys)
-        // Auto-migrate legacy vault payloads that still contained plaintext `mnemonic`.
         if (unlocked.mnemonic && currentSeedHex) dirty = true
       } catch (err) {
         if (!bestEffortVaultKey) throw err
@@ -99,9 +117,8 @@ export function createIdentity({
     if (masterSeedOpt || mnemonicOpt) {
       const optSeed = parseOptionalSeed({ masterSeed: masterSeedOpt, mnemonic: mnemonicOpt }, true)
       if (!vault.isLocked()) {
-        if (idVault) idVault.zeroize()
         currentSeedHex = optSeed
-        idVault = deriveIdentityFromSeed(currentSeedHex)
+        hydrateVaultFromState({})
         dirty = true
       }
     }
@@ -112,11 +129,12 @@ export function createIdentity({
     } else {
       currentSeedHex = parseOptionalSeed(savedIdentity, false)
     }
-    idVault = currentSeedHex ? deriveIdentityFromSeed(currentSeedHex) : null
+    hydrateVaultFromState(savedIdentity)
     const savedSeed = parseOptionalSeed({ masterSeed: savedIdentity.masterSeed }, false)
-    // Mark dirty when adopting a new seed OR migrating away from a legacy saved `mnemonic`.
     dirty = Boolean(
-      (currentSeedHex && currentSeedHex !== savedSeed) || (savedIdentity.mnemonic && currentSeedHex)
+      dirty ||
+      (currentSeedHex && currentSeedHex !== savedSeed) ||
+      (savedIdentity.mnemonic && currentSeedHex)
     )
   }
 
@@ -125,29 +143,41 @@ export function createIdentity({
     renameSync(identityFile + '.tmp', identityFile)
   }
 
+  function secretPayloadForSave() {
+    const out = {
+      masterSeed: currentSeedHex || '',
+      accessKeys: Object.fromEntries(accessKeys)
+    }
+    if (deviceSecretHex) out.deviceSecretKey = deviceSecretHex
+    if (idVault && !idVault.isDelegated && idVault.deviceProof) {
+      out.bootstrapProof = idVault.deviceProof
+    }
+    if (idVault?.isDelegated) {
+      out.delegated = idVault.serialize()
+    } else if (delegatedRecord) {
+      out.delegated = delegatedRecord
+    }
+    return out
+  }
+
   // Throws when identity.json or vault.enc cannot be written: a seed or pass the caller believes is saved must be.
   function saveIdentity() {
     if (vault.isConfigured()) {
       if (vault.isLocked()) throw new Error('Vault is locked')
-      vault.saveUnlocked(
-        { masterSeed: currentSeedHex || '', accessKeys: Object.fromEntries(accessKeys) },
-        {
-          channelKey: idVault?.channelKey || vault.metadata()?.channelKey || '',
-          ownerPublicKey: idVault?.ownerPublicKey || vault.metadata()?.ownerPublicKey || '',
-          founded: foundedKey || '',
-          sealPublicKey: idVault?.sealPublicKey || vault.metadata()?.sealPublicKey || ''
-        }
-      )
+      vault.saveUnlocked(secretPayloadForSave(), {
+        channelKey: idVault?.channelKey || vault.metadata()?.channelKey || '',
+        ownerPublicKey: idVault?.ownerPublicKey || vault.metadata()?.ownerPublicKey || '',
+        founded: foundedKey || '',
+        sealPublicKey: idVault?.sealPublicKey || vault.metadata()?.sealPublicKey || ''
+      })
       writePlaintextIdentity({ masterSeed: '', founded: foundedKey || '', accessKeys: {} })
       dirty = false
       return
     }
-    const payload = {
-      masterSeed: currentSeedHex || '',
-      founded: foundedKey || '',
-      accessKeys: Object.fromEntries(accessKeys)
-    }
-    writePlaintextIdentity(payload)
+    writePlaintextIdentity({
+      ...secretPayloadForSave(),
+      founded: foundedKey || ''
+    })
     dirty = false
   }
 
@@ -155,7 +185,7 @@ export function createIdentity({
     if (vault.isLocked()) return null
     if (!idVault) {
       currentSeedHex = seedHexFromMnemonic(generateMnemonic(12))
-      idVault = deriveIdentityFromSeed(currentSeedHex)
+      hydrateVaultFromState({})
       dirty = true
     }
     return idVault
@@ -165,40 +195,12 @@ export function createIdentity({
     return vault.status()
   }
 
-  function resolveSetupSlot(opts) {
-    if (opts.slot) return opts.slot
-    if (opts.passphrase) {
-      return {
-        kind: 'passphrase',
-        label: opts.slotLabel || 'Passphrase',
-        passphrase: opts.passphrase,
-        saltHex: opts.saltHex,
-        iterations: opts.iterations
-      }
-    }
-    if (opts.credentialId) {
-      return {
-        kind: 'passkey',
-        label: opts.slotLabel || 'Passkey',
-        credentialId: opts.credentialId,
-        rpId: opts.rpId || '',
-        saltHex: opts.saltHex,
-        prfOutputHex: opts.prfOutputHex
-      }
-    }
-    return {
-      kind: opts.slotKind || 'keychain',
-      label: opts.slotLabel || 'Device Keychain',
-      rawKeyHex: opts.rawKeyHex || ''
-    }
-  }
-
   function setupVault(opts = {}) {
     if (vault.isLocked()) throw new Error('Unlock the existing vault before changing it')
     if (!idVault) ensureVault()
     const slot = resolveSetupSlot(opts)
     const res = vault.setup({
-      payload: { masterSeed: currentSeedHex || '', accessKeys: Object.fromEntries(accessKeys) },
+      payload: secretPayloadForSave(),
       metadata: {
         channelKey: idVault?.channelKey || '',
         ownerPublicKey: idVault?.ownerPublicKey || '',
@@ -222,9 +224,8 @@ export function createIdentity({
 
   function unlockVault(creds = {}) {
     const payload = vault.unlock(creds)
-    if (idVault) idVault.zeroize()
     currentSeedHex = parseOptionalSeed(payload, false)
-    idVault = currentSeedHex ? deriveIdentityFromSeed(currentSeedHex) : null
+    hydrateVaultFromState(payload)
     loadAccessMap(payload.accessKeys)
     // Silently migrate legacy vault.enc payloads that stored `mnemonic` to `masterSeed`-only on unlock.
     if (payload.mnemonic && currentSeedHex) {
@@ -258,6 +259,12 @@ export function createIdentity({
       idVault.zeroize()
       idVault = null
     }
+    if (deviceKeyPair) {
+      deviceKeyPair.zeroize()
+      deviceKeyPair = null
+    }
+    deviceSecretHex = ''
+    delegatedRecord = null
     currentSeedHex = ''
     accessKeys.clear()
     const st = vault.lock()
@@ -284,18 +291,20 @@ export function createIdentity({
   function switchMasterSeed(seedHex) {
     if (vault.isLocked()) throw new Error('Vault is locked')
     const cleanSeed = parseOptionalSeed({ masterSeed: seedHex }, true)
-    if (idVault && cleanSeed === currentSeedHex) {
+    if (idVault && !idVault.isDelegated && cleanSeed === currentSeedHex) {
       if (dirty) saveIdentity()
       return idVault
     }
-    const nextVault = deriveIdentityFromSeed(cleanSeed)
-    const before = { currentSeedHex, idVault }
+    const kp = ensureDeviceKeyPair()
+    const nextVault = buildRootIdentityVault(cleanSeed, kp, null)
+    const before = { currentSeedHex, delegatedRecord, idVault }
     currentSeedHex = cleanSeed
+    delegatedRecord = null
     idVault = nextVault
     try {
       saveIdentity()
     } catch (err) {
-      ;({ currentSeedHex, idVault } = before)
+      ;({ currentSeedHex, delegatedRecord, idVault } = before)
       nextVault.zeroize()
       throw err
     }
@@ -303,24 +312,79 @@ export function createIdentity({
     return nextVault
   }
 
+  function adoptDelegatedCredentials(envelope, providedKeyPair = null) {
+    if (vault.isLocked()) throw new Error('Vault is locked')
+    const kp = providedKeyPair || ensureDeviceKeyPair()
+    if (providedKeyPair && providedKeyPair !== deviceKeyPair) {
+      if (deviceKeyPair) deviceKeyPair.zeroize()
+      deviceKeyPair = providedKeyPair
+      deviceSecretHex = b4a.toString(providedKeyPair.secretKey, 'hex')
+    }
+    const nextVault = buildDelegatedIdentityVault(envelope, kp)
+    const before = { currentSeedHex, delegatedRecord, idVault }
+    currentSeedHex = ''
+    delegatedRecord = nextVault.serialize()
+    idVault = nextVault
+    try {
+      saveIdentity()
+    } catch (err) {
+      ;({ currentSeedHex, delegatedRecord, idVault } = before)
+      nextVault.zeroize()
+      throw err
+    }
+    if (before.idVault && before.idVault !== nextVault) before.idVault.zeroize()
+    onUpdate?.()
+    return nextVault
+  }
+
+  function updateDelegatedProof(shorterProof) {
+    if (!idVault || !shorterProof) return false
+    if (!idVault.updateDeviceProof?.(shorterProof)) return false
+    if (idVault.isDelegated) delegatedRecord = idVault.serialize()
+    try {
+      saveIdentity()
+      // ast-grep-ignore: js-no-empty-catch -- best-effort persistence of shortened proof
+    } catch {}
+    onUpdate?.()
+    return true
+  }
+
+  const emitRevoked = (ev) => {
+    for (const fn of revokedListeners) {
+      try {
+        fn(ev)
+        // ast-grep-ignore: js-no-empty-catch -- listener errors must not disrupt auto-logout
+      } catch {}
+    }
+  }
+
+  function logoutDelegated(reason = 'device_revoked') {
+    const devPub = idVault?.devicePublicKey || deviceKeyPair?.publicKeyHex || ''
+    if (idVault) idVault.zeroize()
+    if (deviceKeyPair) deviceKeyPair.zeroize()
+    idVault = null
+    deviceKeyPair = null
+    deviceSecretHex = ''
+    delegatedRecord = null
+    currentSeedHex = ''
+    try {
+      if (!vault.isConfigured() || !vault.isLocked()) saveIdentity()
+      // ast-grep-ignore: js-no-empty-catch -- best-effort clearing of revoked delegated credentials on disk
+    } catch {}
+    const event = { devicePublicKey: devPub, reason, at: Date.now() }
+    emitRevoked(event)
+    onUpdate?.()
+    return event
+  }
+
   function switchMnemonic(phrase) {
     const seedHex = parseOptionalSeed({ mnemonic: phrase }, true)
     return switchMasterSeed(seedHex)
   }
 
-  async function addAccessKey({ channel: chHex, epoch, key: keyHex }) {
+  async function addAccessKey(spec) {
     if (vault.isLocked()) throw new Error('Vault is locked')
-    const c = String(chHex || '')
-      .trim()
-      .toLowerCase()
-    const k = String(keyHex || '')
-      .trim()
-      .toLowerCase()
-    const ep = Number(epoch)
-    if (!HEX64.test(c) || !HEX64.test(k) || !Number.isSafeInteger(ep) || ep < 1) {
-      throw new Error('Invalid subscriber access key')
-    }
-    const id = `${c}:${ep}`
+    const { channel: c, epoch: ep, key: k, id } = parseAccessKeyEntry(spec)
     const before = accessKeys.get(id)
     accessKeys.set(id, k)
     try {
@@ -350,71 +414,39 @@ export function createIdentity({
     if (vault.isLocked()) {
       throw Object.assign(new Error('vault_locked'), { code: 'vault_locked', status: 423 })
     }
-    const hadFile = existsSync(identityFile)
-    const prevRawFile = hadFile ? readFileSync(identityFile) : null
-    const vaultFile = vault.vaultFile
-    const hadVaultFile = existsSync(vaultFile)
-    const prevVaultRaw = hadVaultFile ? readFileSync(vaultFile) : null
-    const prevSeedBuf = currentSeedHex ? b4a.from(currentSeedHex, 'hex') : null
-    const prevFounded = foundedKey
-    let settled = false
-    const cleanup = () => {
-      if (prevSeedBuf) sodium.sodium_memzero(prevSeedBuf)
-      if (prevRawFile) sodium.sodium_memzero(prevRawFile)
-      if (prevVaultRaw) sodium.sodium_memzero(prevVaultRaw)
-    }
-    return {
-      commit() {
-        if (settled) return
-        settled = true
-        cleanup()
-      },
-      rollback() {
-        if (settled) return
-        settled = true
-        try {
-          if (idVault) {
-            idVault.zeroize()
-            idVault = null
-          }
-          foundedKey = prevFounded
-          const lockedNow = vault.isLocked()
-          if (lockedNow) {
-            // Restore the encrypted vault.enc bytes on disk and reload the vault manager in locked state.
-            if (hadVaultFile && prevVaultRaw) {
-              writeFileSync(vaultFile + '.tmp', prevVaultRaw, { mode: 0o600 })
-              renameSync(vaultFile + '.tmp', vaultFile)
-            } else if (!hadVaultFile) {
-              try {
-                unlinkSync(vaultFile)
-                // ast-grep-ignore: js-no-empty-catch -- vault.enc may not exist if rolled back before setup
-              } catch {}
-            }
-            vault = createVaultManager(storage)
-            currentSeedHex = ''
-            idVault = null
-            accessKeys.clear()
-          } else {
-            currentSeedHex = prevSeedBuf ? b4a.toString(prevSeedBuf, 'hex') : ''
-            idVault = currentSeedHex ? deriveIdentityFromSeed(currentSeedHex) : null
-            if (vault.isConfigured()) saveIdentity()
-          }
-          if (hadFile && prevRawFile) {
-            writeFileSync(identityFile + '.tmp', prevRawFile, { mode: 0o600 })
-            renameSync(identityFile + '.tmp', identityFile)
-          } else if (!hadFile) {
-            try {
-              unlinkSync(identityFile)
-              // ast-grep-ignore: js-no-empty-catch -- identity.json may not exist if rolled back before write
-            } catch {}
-          }
-          dirty = false
-          onUpdate?.()
-        } finally {
-          cleanup()
+    return createIdentityRollbackTx({
+      identityFile,
+      vaultFile: vault.vaultFile,
+      currentSeedHex,
+      foundedKey,
+      restoreState({
+        prevSeedHex,
+        prevFounded,
+        parsedPrev,
+        restoreVaultBytes,
+        restoreIdentityBytes
+      }) {
+        if (idVault) {
+          idVault.zeroize()
+          idVault = null
         }
+        foundedKey = prevFounded
+        if (vault.isLocked()) {
+          restoreVaultBytes()
+          vault = createVaultManager(storage)
+          currentSeedHex = ''
+          delegatedRecord = null
+          accessKeys.clear()
+        } else {
+          currentSeedHex = prevSeedHex
+          hydrateVaultFromState(parsedPrev)
+          if (vault.isConfigured()) saveIdentity()
+        }
+        restoreIdentityBytes()
+        dirty = false
+        onUpdate?.()
       }
-    }
+    })
   }
 
   function ensureVaultPersisted() {
@@ -429,14 +461,15 @@ export function createIdentity({
   }
 
   function isGuest() {
-    return Boolean(guest && !currentSeedHex && !vault.isConfigured())
+    return Boolean(guest && !currentSeedHex && !delegatedRecord && !vault.isConfigured())
   }
 
   // The 12-word recovery phrase is shown strictly once at generation and never retained or revealed again.
   function vaultIdentityFields() {
     return {
       guest: isGuest(),
-      mnemonicSet: Boolean(currentSeedHex || vault.isConfigured()),
+      delegated: Boolean(idVault?.isDelegated),
+      mnemonicSet: Boolean(currentSeedHex || delegatedRecord || vault.isConfigured()),
       vaultConfigured: vault.isConfigured(),
       vaultLocked: vault.isLocked()
     }
@@ -447,6 +480,15 @@ export function createIdentity({
       return idVault
     },
     isGuest,
+    isDelegated: () => Boolean(idVault?.isDelegated),
+    ensureDeviceKeyPair: () => ensureDeviceKeyPair(),
+    adoptDelegatedCredentials,
+    updateDelegatedProof,
+    logoutDelegated,
+    onDeviceRevoked: (fn) => {
+      revokedListeners.add(fn)
+      return () => revokedListeners.delete(fn)
+    },
     ensureVault,
     ensureVaultPersisted,
     beginSeedSwitch,

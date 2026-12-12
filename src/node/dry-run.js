@@ -2,7 +2,8 @@
 // Mirrors src/apply.js and src/account-apply.js against a read-only view snapshot
 // so invalid, unauthorized, stale, or noop writes never grow local writer logs.
 import b4a from 'b4a'
-import { decodeAccountOp } from '../account-apply.js'
+import { decodeAccountOp, opClockOf, slotClockOf } from '../account-apply.js'
+import { verifyAttestedData, verifyDeviceProof } from '../device-identity.js'
 import { verifyClaim } from '../mnemonic.js'
 import { cleanText, decodeOp } from '../protocol.js'
 
@@ -46,8 +47,35 @@ function isEmptyViewHead(bee) {
   return !head || Number(head.length || 0) === 0
 }
 
+async function verifySnapDelegatedClaim(
+  snap,
+  { decoded, domain, payload, curOwner, checkDeviceRevoked }
+) {
+  if (!decoded.deviceProof || !decoded.deviceSig || !curOwner) return false
+  const revokedDevices = new Set()
+  const links = Array.isArray(decoded.deviceProof.links) ? decoded.deviceProof.links : []
+  for (const link of links) {
+    for (const k of [link?.issuer, link?.subject]) {
+      if (typeof k !== 'string') continue
+      if (await snap.get(b4a.from(`revoked/${k}`), { timeout: SNAP_TIMEOUT_MS })) {
+        revokedDevices.add(k)
+      } else if (
+        checkDeviceRevoked &&
+        (await snap.get(b4a.from(`revoked-device/${k}`), { timeout: SNAP_TIMEOUT_MS }))
+      ) {
+        revokedDevices.add(k)
+      }
+    }
+  }
+  const opts = { expectedRoot: curOwner, revokedDevices }
+  if (!verifyDeviceProof(decoded.deviceProof, opts)) return false
+  return verifyAttestedData(decoded.deviceProof, domain, b4a.from(payload), decoded.deviceSig, opts)
+}
+
 async function resolveChannelRole(snap, { bee, decoded, chHex, writer, opts }) {
-  const revoked = Boolean(await snap.get(b4a.from(`revoked/${writer}`), { timeout: SNAP_TIMEOUT_MS }))
+  const revoked = Boolean(
+    await snap.get(b4a.from(`revoked/${writer}`), { timeout: SNAP_TIMEOUT_MS })
+  )
   if (revoked) return { role: '', claimedHere: false, revoked: true }
   if (writer === chHex) return { role: 'owner', claimedHere: false, revoked: false }
 
@@ -61,7 +89,21 @@ async function resolveChannelRole(snap, { bee, decoded, chHex, writer, opts }) {
   if (claimSig && curOwner && verifyClaim(chHex, writer, curOwner, claimSig)) {
     return { role: 'owner', claimedHere: true, revoked: false }
   }
-  if (claimSig && !curOwner && isEmptyViewHead(bee)) {
+  const hasDelegated = Boolean(decoded.deviceProof && decoded.deviceSig)
+  if (
+    hasDelegated &&
+    curOwner &&
+    (await verifySnapDelegatedClaim(snap, {
+      decoded,
+      domain: 'channel-claim',
+      payload: `${chHex}:${writer}`,
+      curOwner,
+      checkDeviceRevoked: false
+    }))
+  ) {
+    return { role: 'owner', claimedHere: true, revoked: false }
+  }
+  if ((claimSig || hasDelegated) && !curOwner && isEmptyViewHead(bee)) {
     return { role: 'owner', claimedHere: true, revoked: false, unverified: true }
   }
   // Pre-sync optimistic co-writers (granted remotely before writer/<self> replicates)
@@ -75,7 +117,12 @@ async function resolveChannelRole(snap, { bee, decoded, chHex, writer, opts }) {
       return { role: 'writer', claimedHere: false, revoked: false, unverified: true }
     }
   }
-  if (opts?.writable && bee?.writable && bee?.local?.key && b4a.toString(bee.local.key, 'hex') === writer) {
+  if (
+    opts?.writable &&
+    bee?.writable &&
+    bee?.local?.key &&
+    b4a.toString(bee.local.key, 'hex') === writer
+  ) {
     return { role: 'writer', claimedHere: false, revoked: false }
   }
   return { role: '', claimedHere: false, revoked: false }
@@ -215,7 +262,9 @@ export async function dryRunChannelOp(channelBee, op, writerKeyHex, opts = null)
 }
 
 async function resolveAccountOwner(snap, bee, decoded, accHex, writer) {
-  const revoked = Boolean(await snap.get(b4a.from(`revoked/${writer}`), { timeout: SNAP_TIMEOUT_MS }))
+  const revoked = Boolean(
+    await snap.get(b4a.from(`revoked/${writer}`), { timeout: SNAP_TIMEOUT_MS })
+  )
   if (revoked) return { isOwner: false, claimedHere: false, revoked: true }
   if (writer === accHex) return { isOwner: true, claimedHere: false, revoked: false }
 
@@ -230,21 +279,46 @@ async function resolveAccountOwner(snap, bee, decoded, accHex, writer) {
   if (claimSig && curOwner && verifyClaim(accHex, writer, curOwner, claimSig)) {
     return { isOwner: true, claimedHere: true, revoked: false }
   }
-  if (claimSig && !curOwner && isEmptyViewHead(bee)) {
+  const hasDelegated = Boolean(decoded.deviceProof && decoded.deviceSig)
+  if (
+    hasDelegated &&
+    curOwner &&
+    (await verifySnapDelegatedClaim(snap, {
+      decoded,
+      domain: 'account-claim',
+      payload: `${accHex}:${writer}`,
+      curOwner,
+      checkDeviceRevoked: true
+    }))
+  ) {
+    return { isOwner: true, claimedHere: true, revoked: false }
+  }
+  if ((claimSig || hasDelegated) && !curOwner && isEmptyViewHead(bee)) {
     return { isOwner: true, claimedHere: true, revoked: false, unverified: true }
   }
   return { isOwner: false, claimedHere: false, revoked: false }
 }
 
 function checkAccountSlotFreshness(decoded, writer, cur) {
+  const opClock = opClockOf(decoded)
+  const curClock = slotClockOf(cur)
+  if (decoded.bootFrom !== undefined) {
+    if (curClock !== decoded.bootFrom) return { ok: false, reason: 'cas_mismatch' }
+    if (!cur) return { ok: true, changed: true }
+  }
   if (!cur) return { ok: true, changed: true }
+  if (opClock !== curClock) {
+    if (opClock > curClock) return { ok: true, changed: true }
+    const legacyRevOnly = decoded.clock === undefined && decoded.rev < cur.rev
+    return { ok: false, reason: legacyRevOnly ? 'stale_rev' : 'stale_clock' }
+  }
   if (decoded.rev !== cur.rev) {
     return decoded.rev > cur.rev ? { ok: true, changed: true } : { ok: false, reason: 'stale_rev' }
   }
-  if (decoded.ts !== cur.ts) {
-    return decoded.ts > cur.ts ? { ok: true, changed: true } : { ok: false, reason: 'stale_ts' }
-  }
   if (writer > String(cur.writer || '')) return { ok: true, changed: true }
+  if (decoded.clock === undefined && decoded.ts < cur.ts) {
+    return { ok: false, reason: 'stale_ts' }
+  }
   return { ok: false, reason: 'stale_writer' }
 }
 

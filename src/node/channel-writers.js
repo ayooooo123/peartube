@@ -1,10 +1,33 @@
 // Writer role queries and owner grant/revoke operations for a primary channel Autobee.
 import b4a from 'b4a'
-import { HEX64, ROLES, cleanText } from '../protocol.js'
+import { HEX64, ROLES, cleanText, decodeOp } from '../protocol.js'
 
 const VIEW_READ_TIMEOUT_MS = 5_000
 const isViewUnavailable = (err) =>
   err?.code === 'REQUEST_TIMEOUT' || err?.code === 'BLOCK_NOT_AVAILABLE'
+
+export function buildChannelClaimAuth(idVault, primaryKey, writerHex, ownerHex = '') {
+  if (!idVault) return null
+  if (idVault.isDelegated && idVault.signChannelClaim) {
+    return idVault.signChannelClaim(primaryKey, writerHex)
+  }
+  if (ownerHex && idVault.legacyOwnerPublicKey && ownerHex === idVault.legacyOwnerPublicKey) {
+    return { claim: idVault.signLegacyClaim(primaryKey, writerHex) }
+  }
+  if (idVault.signChannelClaim && idVault.deviceProof) {
+    return idVault.signChannelClaim(primaryKey, writerHex)
+  }
+  return { claim: idVault.signClaim(primaryKey, writerHex) }
+}
+
+export function buildChannelClaimOp(idVault, primaryKey, writerHex, alias = '', ownerHex = '') {
+  const auth = buildChannelClaimAuth(idVault, primaryKey, writerHex, ownerHex)
+  if (!auth) return null
+  if (auth.deviceProof && auth.deviceSig) {
+    return { type: 'claim', deviceProof: auth.deviceProof, deviceSig: auth.deviceSig, alias }
+  }
+  return { type: 'claim', sig: auth.claim, alias }
+}
 
 export function createChannelWriters(
   ctx,
@@ -35,9 +58,11 @@ export function createChannelWriters(
     }
     const ownerRec = ctx.identity.idVault ? await viewGetBounded(b4a.from('meta/owner')) : null
     const idVault = ctx.identity.idVault
+    const ownerVal = ownerRec ? b4a.toString(ownerRec.value) : ''
     return idVault &&
       (idVault.channelKey === primaryKey ||
-        (ownerRec && b4a.toString(ownerRec.value) === idVault.ownerPublicKey))
+        (ownerVal &&
+          (ownerVal === idVault.ownerPublicKey || ownerVal === idVault.legacyOwnerPublicKey)))
       ? 'owner'
       : null
   }
@@ -131,5 +156,76 @@ export function createChannelWriters(
     return result
   }
 
-  return { localRole, listWriters, grantWriter, revokeWriter }
+  async function publishSource({ sourceKey, title }) {
+    const op = decodeOp(
+      JSON.stringify({
+        type: 'source',
+        sourceKey: String(sourceKey || '').toLowerCase(),
+        kind: 'channel',
+        title: cleanText(title, String(sourceKey).slice(0, 12))
+      })
+    )
+    if (!op) throw new Error('Invalid source directory record')
+    await append(op)
+    ctx.update()
+    return op
+  }
+
+  async function unpublishSource(sourceKey) {
+    const k = String(sourceKey || '')
+      .trim()
+      .toLowerCase()
+    if (!HEX64.test(k)) throw new Error('Invalid source key')
+    await channel.update()
+    const writer = b4a.toString(channel.local.key, 'hex')
+    for await (const n of channel.view.createReadStream({
+      gte: b4a.from('source/'),
+      lt: b4a.from('source/\xff')
+    })) {
+      const fullKey = b4a.toString(n.key)
+      if (
+        fullKey.endsWith(`/${k}`) &&
+        (fullKey === `source/${writer}/${k}` || (await localRole()) === 'owner')
+      ) {
+        await append({ type: 'remove', key: fullKey })
+      }
+    }
+    ctx.update()
+    return { unpublished: true, key: k }
+  }
+
+  async function publishedSources(canRead) {
+    const out = new Map()
+    if (!canRead()) return []
+    await applied(channel)
+    try {
+      for await (const node of channel.view.createReadStream({
+        gte: b4a.from('source/'),
+        lt: b4a.from('source/\xff'),
+        timeout: VIEW_READ_TIMEOUT_MS
+      })) {
+        const op = decodeOp(node.value)
+        if (op?.type === 'source' && !out.has(op.sourceKey)) {
+          out.set(op.sourceKey, {
+            key: op.sourceKey,
+            kind: 'channel',
+            title: cleanText(op.title, op.sourceKey.slice(0, 12))
+          })
+        }
+      }
+    } catch (err) {
+      if (!isViewUnavailable(err)) throw err
+    }
+    return [...out.values()]
+  }
+
+  return {
+    localRole,
+    listWriters,
+    grantWriter,
+    revokeWriter,
+    publishSource,
+    unpublishSource,
+    publishedSources
+  }
 }

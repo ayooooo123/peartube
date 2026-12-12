@@ -5,6 +5,12 @@ import {
   planSoulseek,
   planVisitedShelves
 } from './account-discover.js'
+import {
+  normalizeChannelSnapshot,
+  normalizeDeviceIdentityValue,
+  normalizeDeviceValue,
+  normalizeShelfValue
+} from './account-snapshots.js'
 import { formatAccessUri } from './mnemonic.js'
 import { HEX64, cleanText } from './protocol.js'
 
@@ -97,6 +103,17 @@ export function canonicalizeAccountKey(logicalKey) {
     const writer = lower.slice(7).trim()
     if (!HEX64.test(writer)) throw new Error('Account device key must be 64 hex characters')
     return `device:${writer}`
+  }
+  if (lower.startsWith('device-identity:')) {
+    const devPub = lower.slice(16).trim()
+    if (!HEX64.test(devPub))
+      throw new Error('Account device-identity key must be 64 hex characters')
+    return `device-identity:${devPub}`
+  }
+  if (lower.startsWith('snapshot:')) {
+    const ch = lower.slice(9).trim()
+    if (!HEX64.test(ch)) throw new Error('Account snapshot key must be 64 hex characters')
+    return `snapshot:${ch}`
   }
   return trimmed
 }
@@ -204,48 +221,11 @@ function normalizeSoulseekValue(obj, now) {
   }
 }
 
-function normalizeShelfValue(keyPeer, obj, now) {
-  const peer = cleanText(obj.peer || keyPeer).trim() || keyPeer
-  const out = {
-    peer,
-    label: cleanText(obj.label || peer),
-    visitedAt: normalizeTsMs(obj.visitedAt ?? obj.updatedAt, now)
-  }
-  if (
-    obj.trackCount !== undefined &&
-    obj.trackCount !== null &&
-    Number.isFinite(Number(obj.trackCount)) &&
-    Number(obj.trackCount) >= 0
-  ) {
-    out.trackCount = Math.floor(Number(obj.trackCount))
-  }
-  if (
-    obj.folderCount !== undefined &&
-    obj.folderCount !== null &&
-    Number.isFinite(Number(obj.folderCount)) &&
-    Number(obj.folderCount) >= 0
-  ) {
-    out.folderCount = Math.floor(Number(obj.folderCount))
-  }
-  return out
-}
-
 function normalizeNetworkPrefsValue(obj, now) {
   return {
     privateRouting: Boolean(obj.privateRouting),
     relayThrough: uniqueHex64List(obj.relayThrough),
     bootstrap: uniqueBootstrapList(obj.bootstrap),
-    updatedAt: normalizeTsMs(obj.updatedAt, now)
-  }
-}
-
-function normalizeDeviceValue(writerHex, obj, now) {
-  const acc =
-    typeof obj.accountWriterKey === 'string' ? obj.accountWriterKey.trim().toLowerCase() : ''
-  return {
-    key: writerHex,
-    name: cleanText(obj.name || ''),
-    ...(HEX64.test(acc) ? { accountWriterKey: acc } : {}),
     updatedAt: normalizeTsMs(obj.updatedAt, now)
   }
 }
@@ -261,8 +241,14 @@ export function canonicalizeAccountWrite(logicalKey, value, nowMs = Date.now()) 
     return { key, value: normalizeDiscoverValue(key, obj, now, normalizeTsMs) }
   if (key.startsWith('access:')) return { key, value: normalizeAccessValue(key, obj, now) }
   if (key === 'soulseek:config') return { key, value: normalizeSoulseekValue(obj, now) }
-  if (key.startsWith('shelf:')) return { key, value: normalizeShelfValue(key.slice(6), obj, now) }
-  if (key.startsWith('device:')) return { key, value: normalizeDeviceValue(key.slice(7), obj, now) }
+  if (key.startsWith('shelf:'))
+    return { key, value: normalizeShelfValue(key.slice(6), obj, now, normalizeTsMs) }
+  if (key.startsWith('device:'))
+    return { key, value: normalizeDeviceValue(key.slice(7), obj, now, normalizeTsMs) }
+  if (key.startsWith('device-identity:'))
+    return { key, value: normalizeDeviceIdentityValue(key.slice(16), obj, now, normalizeTsMs) }
+  if (key.startsWith('snapshot:'))
+    return { key, value: normalizeChannelSnapshot(key.slice(9), obj, now, normalizeTsMs) }
   if (key === 'prefs:network') return { key, value: normalizeNetworkPrefsValue(obj, now) }
   if (isPlainObj(value))
     return { key, value: { ...value, updatedAt: normalizeTsMs(value.updatedAt, now) } }
@@ -303,6 +289,8 @@ export function groupAccountRecords(decrypted, tombstones = null) {
     externalConfig: null,
     albumArt: {},
     devices: {},
+    deviceIdentities: {},
+    channelSnapshots: {},
     tombstones: normalizeTombstones(tombstones),
     raw: {}
   }
@@ -329,6 +317,8 @@ export function groupAccountRecords(decrypted, tombstones = null) {
     else if (key === 'external:config') out.externalConfig = value
     else if (key.startsWith('art:')) out.albumArt[key.slice(4)] = value
     else if (key.startsWith('device:')) out.devices[key.slice(7)] = value
+    else if (key.startsWith('device-identity:')) out.deviceIdentities[key.slice(16)] = value
+    else if (key.startsWith('snapshot:')) out.channelSnapshots[key.slice(9)] = value
   }
   return out
 }
@@ -498,7 +488,9 @@ export function accountMergePlan(localSnapshot = {}, remoteState = {}) {
     discoverCreators: planDiscoverCreators(local, remote, tombstones, normalizeTsMs),
     accessKeys: planAccessKeys(local, remote, tombstones),
     soulseek: planSoulseek(local, remote, tombstones, normalizeSoulseekValue, normalizeTsMs),
-    visitedShelves: planVisitedShelves(local, remote, tombstones, normalizeShelfValue),
+    visitedShelves: planVisitedShelves(local, remote, tombstones, (peer, obj, now) =>
+      normalizeShelfValue(peer, obj, now, normalizeTsMs)
+    ),
     networkPrefs: planNetworkPrefs(local, remote, tombstones),
     externalConfig: isPlainObj(remote.externalConfig) ? remote.externalConfig : null,
     albumArt: isPlainObj(remote.albumArt) ? remote.albumArt : {}

@@ -1,18 +1,4 @@
 // Drains sealed-pending offline account writes once the vault unlocks and the Account Autobee is writable.
-export const WORKLET_ACCOUNT_STORAGE_OPTS = {
-  writeBufferSize: 4 * 1024 * 1024,
-  maxOpenFiles: 16,
-  maxBackgroundJobs: 2,
-  maxFileOpeningThreads: 2,
-  blockCache: false,
-  tableCacheIndexAndFilterBlocks: false,
-  topLevelIndexPinningTier: 0,
-  partitionPinningTier: 0,
-  unpartitionedPinningTier: 0,
-  optimizeFiltersForMemory: true,
-  treeCache: { maxSize: 128 }
-}
-
 export function createAccountFlush(ctx, { canFlush, put, del }) {
   let flushing = null
   let flushAgain = false

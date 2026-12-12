@@ -1,10 +1,13 @@
 import b4a from 'b4a'
+import Hypercore from 'hypercore'
 import { getDiskUsage, getUsage } from 'rocksdb-usage'
 import os from 'node:os'
 import { join } from 'node:path'
 import { logger } from '#logger'
 import { openCorestore } from './corestore-open.js'
 import { inspectStorageBreakdown } from './storage-breakdown.js'
+
+Hypercore.enable(Hypercore.SMALL_WANTS)
 
 const BITFIELD_BITS_PER_PAGE = 32768
 const POPCOUNT = new Uint8Array(256)
@@ -44,6 +47,8 @@ export async function createStorage(ctx) {
   // The node owns its hypercore-storage so compaction and core lookups go through that instance, not Corestore internals.
   // App worklets keep RocksDB caches and open SST readers small: a 50 GB library rides the OS page cache instead of app RAM.
   const isMobileWorklet = isWorklet && os.platform() !== 'darwin'
+  // Never set blobGarbageCollectionAgeCutOff: 1 globally on HypercoreStorage: on a relay holding
+  // live owned `.blob` files, RocksDB would rewrite live blobs during compaction.
   const storageOpts = isWorklet
     ? {
         writeBufferSize: isMobileWorklet ? 12 * 1024 * 1024 : 32 * 1024 * 1024,
@@ -59,8 +64,18 @@ export async function createStorage(ctx) {
         treeCache: { maxSize: 512 }
       }
     : undefined
-  const { store, coreStorage } = await openCorestore(csDir, storageOpts)
+  const { store, coreStorage } = await openCorestore(csDir, storageOpts, { suspend: true })
   ctx.undo.push(() => store.close())
+
+  async function flushWal() {
+    if (coreStorage.closed) return
+    try {
+      if (typeof coreStorage.db?.flushWAL === 'function') await coreStorage.db.flushWAL()
+      else if (typeof coreStorage.flush === 'function') await coreStorage.flush()
+    } catch (err) {
+      logger.debug('storage flushWal failed:', err?.message || err)
+    }
+  }
   async function usage() {
     if (ctx.life.closing || coreStorage.closed || !coreStorage.db) return null
     try {
@@ -150,6 +165,7 @@ export async function createStorage(ctx) {
     coreStorage,
     store,
     isMobileWorklet,
+    flushWal,
     usage,
     readCoreStats,
     breakdown: (opts = {}) => inspectStorageBreakdown(ctx, opts)

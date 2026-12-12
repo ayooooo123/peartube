@@ -847,7 +847,8 @@ impl Transport {
                 let ipc = Arc::clone(&ipc);
                 move || {
                     while let Some(chunk) = out_rx.blocking_recv() {
-                        if !worklet_frames::supported(&chunk, env!("WORKLET_RPC_CANCEL") == "true") {
+                        if !worklet_frames::supported(&chunk, env!("WORKLET_RPC_CANCEL") == "true")
+                        {
                             continue;
                         }
                         if (&*ipc).write_all(&chunk).is_err() {

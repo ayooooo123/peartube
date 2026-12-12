@@ -160,6 +160,12 @@ fn bare_worklet(manifest: &Path, root: &Path, out: &Path, host: &str) {
     // HRPC can resolve a different bare-rpc than the app root. The embedded
     // worklet has no wire negotiation, so query its public constants at build time.
     println!("cargo:rerun-if-env-changed=PEARTUBE_WORKLET_ROOT");
+    if let Some(dir) = env::var_os("PEARTUBE_WORKLET_ROOT").filter(|v| !v.is_empty()) {
+        let resolved = root.join(dir);
+        for file in ["package.json", "package-lock.json"] {
+            println!("cargo:rerun-if-changed={}", resolved.join(file).display());
+        }
+    }
     run(Command::new("node")
         .arg("-e")
         .arg(r#"

@@ -120,7 +120,7 @@ jobs:
       - name: Run desktop persistence, download, parser and playback regressions
         run: |
           cargo test --manifest-path desktop/Cargo.toml --lib -- \
-            state_file:: state_persistence:: download_state:: media_source:: \
+            state_file:: state_persistence:: download_state:: media_source:: worker::worklet_frames:: \
             liked_songs:: picker_save_rejects_remote_repeat_and_same_candidate_after_reopen \
             decode_chunked_rejects_oversize parse_http_response_content_length_and_chunked
           cargo test --manifest-path desktop/Cargo.toml --bin PearTube -- \

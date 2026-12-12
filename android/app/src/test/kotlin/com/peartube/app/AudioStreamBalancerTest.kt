@@ -388,10 +388,25 @@ class AudioStreamBalancerTest {
             assertNotNull(file)
             assertArrayEquals(expected, file!!.readBytes())
             // Assembled segments must be served with their sniffed media type, never a playlist MIME.
-            assertEquals(
-                "audio/aac",
-                AudioStreamCache.sniffAssembledMediaContentType(file, "application/vnd.apple.mpegurl"),
+            val cachedFile = cache.getCachedFile("yt_hls_master_test")
+            assertNotNull(cachedFile)
+            val sniffedType = AudioStreamCache.sniffAssembledMediaContentType(
+                cachedFile!!,
+                "application/vnd.apple.mpegurl",
             )
+            assertEquals("audio/aac", sniffedType)
+            val proxyUrl = LocalStreamProxy.registerFile(cachedFile, sniffedType)
+            val conn = (java.net.URL(proxyUrl).openConnection() as java.net.HttpURLConnection).apply {
+                connectTimeout = 3000
+                readTimeout = 3000
+            }
+            try {
+                assertEquals(200, conn.responseCode)
+                assertEquals("audio/aac", conn.contentType)
+                assertArrayEquals(expected, conn.inputStream.readBytes())
+            } finally {
+                conn.disconnect()
+            }
             val unknownFile = File(tempDir, "unknown.audio").apply { writeBytes(ByteArray(16) { 1 }) }
             assertEquals(
                 "audio/mp4",

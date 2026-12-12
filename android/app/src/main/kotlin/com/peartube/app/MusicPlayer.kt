@@ -1319,7 +1319,11 @@ class MusicPlayerController(
         }
         if (cachedLocalFile != null) {
             return withContext(Dispatchers.IO) {
-                LocalStreamProxy.registerFile(cachedLocalFile)
+                val cachedType = AudioStreamCache.sniffAssembledMediaContentType(
+                    cachedLocalFile,
+                    track.streamContentType,
+                )
+                LocalStreamProxy.registerFile(cachedLocalFile, cachedType)
             }
         }
         var rawUrl = track.entry.streamUrl.trim()
@@ -1796,7 +1800,11 @@ class MusicPlayerController(
                         }
                     }
                     playerUrl = withContext(Dispatchers.IO) {
-                        LocalStreamProxy.registerFile(cachedLocalFile)
+                        val cachedType = AudioStreamCache.sniffAssembledMediaContentType(
+                            cachedLocalFile,
+                            activeTrack.streamContentType,
+                        )
+                        LocalStreamProxy.registerFile(cachedLocalFile, cachedType)
                     }
                 } else {
                     val existingUrl = if (attempt == 0) activeTrack.entry.streamUrl.trim() else ""

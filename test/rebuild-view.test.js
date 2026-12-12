@@ -13,6 +13,7 @@ import Hyperswarm from 'hyperswarm'
 import b4a from 'b4a'
 import { createNode } from '../src/index.js'
 import { makeApply } from '../src/apply.js'
+import { LOCAL_DB_CF } from '../src/node/local-db.js'
 import { deriveIdentity, deriveIdentityFromSeed } from '../src/mnemonic.js'
 
 const tmp = () => mkdtempSync(join(tmpdir(), 'peartube-test-'))
@@ -78,7 +79,9 @@ async function blockHashes(core) {
 }
 
 function openStore(dir) {
-  return new Corestore(new CoreStorage(join(dir, 'corestore')))
+  return new Corestore(
+    new CoreStorage(join(dir, 'corestore'), { columnFamilies: [LOCAL_DB_CF] })
+  )
 }
 
 test("rebuild-view replays the owner's oplog with the current apply, keeps the oplog, and restamps the rebuilt view", async (t) => {

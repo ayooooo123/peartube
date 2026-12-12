@@ -4,7 +4,7 @@
 import proc from 'node:process'
 import http from 'node:http'
 import { createHash } from 'node:crypto'
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { Readable } from 'streamx'
@@ -305,8 +305,15 @@ async function run () {
   {
     const baseDir = join(os.tmpdir(), `pt-phone-${Date.now()}-${Math.random().toString(16).slice(2)}`)
     const phoneDir = join(baseDir, 'phone')
-    const cachePath = join(phoneDir, 'catalog-cache.json')
-    const cachedText = () => { try { return readFileSync(cachePath, 'utf8') } catch { return '' } }
+    let key = ''
+    const cachedText = async () => {
+      try {
+        const raw = phone?.localDb ? await phone.localDb.get(`catalog/ch/${key}`) : null
+        return raw ? b4a.toString(raw) : ''
+      } catch {
+        return ''
+      }
+    }
     const stageStart = Date.now()
     mkdirSync(baseDir, { recursive: true })
     let pub = null
@@ -317,7 +324,7 @@ async function run () {
       pub = await createNode({ storage: join(baseDir, 'pub'), bootstrap: [{ host: '127.0.0.1', port: 1 }] })
       const firstBuf = b4a.alloc(65536, 31)
       await pub.publish({ id: 'imdb:tt99010001', title: 'Phone One 2026' }, Readable.from([firstBuf]))
-      const key = pub.status().channel
+      key = pub.status().channel
 
       phone = await createNode({
         storage: phoneDir,
@@ -336,7 +343,7 @@ async function run () {
       let bornAt = 0
       const bornDeadline = Date.now() + 15000
       while (Date.now() < bornDeadline) {
-        if (cachedText().includes('imdb:tt99010001')) { bornAt = Date.now(); break }
+        if ((await cachedText()).includes('imdb:tt99010001')) { bornAt = Date.now(); break }
         await new Promise(r => setTimeout(r, 200))
       }
       check(bornAt > 0, 'the rotator put an unfocused channel into the saved library without a search')
@@ -347,7 +354,7 @@ async function run () {
       let refreshMs = 0
       const refreshDeadline = Date.now() + 40000
       while (Date.now() < refreshDeadline) {
-        if (cachedText().includes('imdb:tt99010002')) { refreshMs = Date.now() - bornAt; break }
+        if ((await cachedText()).includes('imdb:tt99010002')) { refreshMs = Date.now() - bornAt; break }
         await new Promise(r => setTimeout(r, 250))
       }
       check(refreshMs > 0, 'a later announce reached the saved library with no search and no focus')

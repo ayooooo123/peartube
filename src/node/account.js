@@ -24,6 +24,7 @@ import { createAccountAuth } from './account-auth.js'
 import { openCorestore } from './corestore-open.js'
 import { WORKLET_ACCOUNT_STORAGE_OPTS, createAccountFlush } from './account-flush.js'
 import { applied } from './channel.js'
+import { dryRunAccountOp } from './dry-run.js'
 
 export async function createAccountSync(ctx) {
   const {
@@ -266,6 +267,9 @@ export async function createAccountSync(ctx) {
       !bee.writable && op.type !== 'claim'
         ? { ...op, claim: idVault.signClaim(currentAccountKey, writerHex) }
         : op
+    const dry = await dryRunAccountOp(bee, payload, writerHex)
+    if (!dry.ok || !dry.changed)
+      return { skipped: true, ok: dry.ok, changed: false, reason: dry.reason || 'noop' }
     const before = bee.local.length
     await bee.append(b4a.from(JSON.stringify(payload)), { optimistic: !bee.writable })
     await bee.updated()

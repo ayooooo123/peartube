@@ -2,6 +2,8 @@ import b4a from 'b4a'
 import { cleanText } from './protocol.js'
 import { formatAccessUri, generateRecoveryPhrase } from './mnemonic.js'
 import { createStorage } from './node/storage.js'
+import { createLocalDb } from './node/local-db.js'
+import { createRuntimeGuards } from './node/runtime-guards.js'
 import { createIdentity } from './node/identity.js'
 import { createReplication } from './node/replication.js'
 import { createChannel } from './node/channel.js'
@@ -172,7 +174,18 @@ async function openNode(
     }
   }
 
+  const guards = createRuntimeGuards({ maxDelay: 100, syncConcurrency: isWorklet ? 2 : 4 })
+  ctx.guards = guards
+  ctx.backoff = guards.backoff
+  ctx.offlineBoot = guards.offlineBoot
+  ctx.onlineBoot = guards.onlineBoot
+  undo.push(() => guards.destroy())
+
+  ctx.offlineBoot.enter()
   ctx.storage = await createStorage(ctx)
+  ctx.localDb = createLocalDb(ctx)
+  await ctx.localDb.ready()
+  undo.push(() => ctx.localDb.close())
   ctx.coreWatch = attachCoreAnomalyWatch(ctx)
   undo.push(() => ctx.coreWatch?.())
   ctx.identity = createIdentity({
@@ -192,6 +205,7 @@ async function openNode(
   ctx.account = await createAccountSync(ctx)
   undo.push(() => ctx.account.close())
   ctx.sources = await createSources(ctx)
+  ctx.offlineBoot.exit()
   ctx.meta = await createMeta(ctx)
 
   async function finalizeClaim(nextVault, alias) {
@@ -314,9 +328,15 @@ async function openNode(
 
   const { suspend, resume, close } = createLifecycle(ctx)
 
+  ctx.onlineBoot.enter()
   ctx.net.start()
+  ctx.onlineBoot.exit()
   return {
     store: ctx.storage.store,
+    localDb: ctx.localDb,
+    backoff: ctx.backoff,
+    offlineReady: () => ctx.offlineBoot.ready(),
+    onlineReady: () => ctx.onlineBoot.ready(),
     findEntry: ctx.catalog.findEntry,
     blobCore: ctx.blobs.blobCore,
     seedableCores,

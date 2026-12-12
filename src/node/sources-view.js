@@ -1,5 +1,8 @@
 import b4a from 'b4a'
 import { cleanText, decodeOp, isSystemViewKey } from '../protocol.js'
+import { withPermits, yieldIfBusy } from './runtime-guards.js'
+
+const BACKOFF_STRIDE = 64
 
 export function indexChannelRecords (target, entriesList, discoveredList, { merge = false } = {}) {
   // A view can be read while it is still catching up, and a follower's scan then holds fewer
@@ -29,11 +32,13 @@ export function viewHeadInfo (view) {
   return { key: head.key ? b4a.toString(head.key, 'hex') : '', length: head.length, fork: view.core?.fork || 0 }
 }
 
-export async function scanChannelView (view, viaKey, registerKey) {
+export async function scanChannelView (view, viaKey, registerKey, backoff = null) {
   const entriesList = []
   const discoveredList = []
   const discoveredBySub = new Map()
+  let seen = 0
   for await (const node of view.createReadStream({ timeout: 5_000 })) {
+    if (backoff && ++seen % BACKOFF_STRIDE === 0) await yieldIfBusy(backoff)
     const sub = b4a.toString(node.key)
     if (sub.startsWith('source/')) {
       const op = decodeOp(node.value)
@@ -120,13 +125,60 @@ export function applyDiffChanges (src, diffOps, registerKey) {
   return changed
 }
 
-export async function diffChannelView (snap, prevVersion, currentViewKey) {
+export async function diffChannelView (snap, prevVersion, currentViewKey, backoff = null) {
   const prevView = snap.checkout({ length: prevVersion, key: b4a.from(currentViewKey, 'hex') })
   const diffOps = []
+  let seen = 0
   try {
-    for await (const change of snap.createDiffStream(prevView, { timeout: 5_000 })) diffOps.push(change)
+    for await (const change of snap.createDiffStream(prevView, { timeout: 5_000 })) {
+      if (backoff && ++seen % BACKOFF_STRIDE === 0) await yieldIfBusy(backoff)
+      diffOps.push(change)
+    }
   } finally {
     await prevView.close().catch(() => {})
   }
   return diffOps
+}
+
+export async function runSourceRotationPass ({
+  ctx,
+  extraSources,
+  activeSourceCap,
+  syncLimiter,
+  refreshSourceCache,
+  wakeSource
+}) {
+  const prevEpoch = ctx.channel.viewEpoch()
+  const awake = [...extraSources.values()].filter((s) => s.bee && !s.closing)
+  await Promise.allSettled(
+    awake.map((s) =>
+      withPermits(syncLimiter, async () => {
+        if (ctx.life.closing || !s.bee || s.closing) return
+        await yieldIfBusy(ctx.backoff)
+        if (ctx.life.closing || !s.bee || s.closing) return
+        await refreshSourceCache(s, { force: true }).catch(() => {})
+      })
+    )
+  )
+  const dormant = []
+  for (const s of extraSources.values()) {
+    if (!s.bee && !s.opening && !s.closing) dormant.push(s)
+  }
+  dormant.sort((a, b) => {
+    if (a.hydrated === b.hydrated) return a.syncedAt - b.syncedAt
+    return a.hydrated ? 1 : -1
+  })
+  const budget = extraSources.size > activeSourceCap ? Math.min(2, activeSourceCap) : dormant.length
+  await Promise.allSettled(
+    dormant.slice(0, budget).map((s) =>
+      withPermits(syncLimiter, async () => {
+        if (ctx.life.closing) return
+        await yieldIfBusy(ctx.backoff)
+        if (ctx.life.closing) return
+        const bee = await wakeSource(s.key, { touch: false })
+        if (bee) await refreshSourceCache(s).catch(() => {})
+      })
+    )
+  )
+  if (ctx.channel.viewEpoch() !== prevEpoch && !ctx.life.closing) ctx.update()
 }

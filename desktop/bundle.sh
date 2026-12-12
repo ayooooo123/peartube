@@ -7,25 +7,33 @@
 #   sh desktop/bundle.sh --zip    and zip it for a release, beside the app:
 #                                 PearTube-<version>-macos-<arch>.zip
 #   sh desktop/bundle.sh --engine rust   build it with the Rust engine
+#   sh desktop/bundle.sh --engine rust --native-prebuilt <path>
+#                                 link a prebuilt dylib file or directory
+#                                 (or set PEARTUBE_NATIVE_PREBUILT)
 #   sh desktop/bundle.sh --engine rust --static <stack-dir>
 #                                 statically link peartube-native-ffi under one Fat LTO pass
 #   sh desktop/bundle.sh --engine both --zip   build both JS and Rust release zips
 # --engine picks the P2P engine: js (the Bare worklet: BareKit and its addon
-# frameworks) or rust (the pinned peartube-native dylib, or static rlib when
+# frameworks) or rust (the pinned peartube-native dylib, a prebuilt dylib when
+# --native-prebuilt / PEARTUBE_NATIVE_PREBUILT is set, or static rlib when
 # --static / PEARTUBE_NATIVE_STACK is set). The default is native.lock's
 # engine.desktop. Set PEARTUBE_NIGHTLY_SIZE=1 (or --nightly-size) with the rust
 # engine to rebuild std with panic=immediate-abort and -Z location-detail=none.
 #
 # The js engine needs `npm ci` at the repo root and `sh worklet/bare-kit.sh
-# darwin` once; the rust engine needs sync-native.py's fetch, which cargo runs
+# darwin` once; the rust engine needs sync-native.py's fetch (unless
+# --native-prebuilt / PEARTUBE_NATIVE_PREBUILT is set), which cargo runs
 # as part of the build.
 set -eu
+orig_pwd="$PWD"
 cd "$(dirname "$0")"
 version=$(node -p 'require("../package.json").version')
 host=darwin-$(uname -m | sed 's/x86_64/x64/')
 
 engine="${PEARTUBE_ENGINE:-}"
 static_stack="${PEARTUBE_NATIVE_STACK:-}"
+native_prebuilt="${PEARTUBE_NATIVE_PREBUILT:-}"
+native_local="${PEARTUBE_NATIVE_LOCAL:-}"
 nightly_size="${PEARTUBE_NIGHTLY_SIZE:-0}"
 receiver=0
 action=""
@@ -39,6 +47,11 @@ while [ $# -gt 0 ]; do
       shift
       [ $# -gt 0 ] || { echo "--static needs a peartube-native stack directory" >&2; exit 2; }
       static_stack="$1" ;;
+    --native-prebuilt)
+      shift
+      [ $# -gt 0 ] || { echo "--native-prebuilt needs a dylib file or directory path" >&2; exit 2; }
+      [ -n "$1" ] || { echo "--native-prebuilt needs a non-empty path" >&2; exit 2; }
+      native_prebuilt="$1" ;;
     --engine)
       shift
       [ $# -gt 0 ] || { echo "--engine needs js, rust or both" >&2; exit 2; }
@@ -47,19 +60,42 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
+if [ -n "$native_prebuilt" ]; then
+  case "$native_prebuilt" in
+    /*) ;;
+    "~/"*) native_prebuilt="$HOME/${native_prebuilt#~/}" ;;
+    *) native_prebuilt="$orig_pwd/$native_prebuilt" ;;
+  esac
+fi
+if [ -n "$native_prebuilt" ] && [ -n "$static_stack" ]; then
+  echo "--native-prebuilt / PEARTUBE_NATIVE_PREBUILT cannot be combined with --static / PEARTUBE_NATIVE_STACK" >&2
+  exit 2
+fi
+if [ -n "$native_prebuilt" ] && [ -n "$native_local" ]; then
+  echo "--native-prebuilt / PEARTUBE_NATIVE_PREBUILT cannot be combined with PEARTUBE_NATIVE_LOCAL" >&2
+  exit 2
+fi
 [ -n "$engine" ] || engine=$(node -p 'JSON.parse(fs.readFileSync("../native.lock", "utf8")).engine.desktop')
+case "$engine" in
+  js|rust|both) ;;
+  *) echo "--engine must be js, rust or both, not $engine" >&2; exit 2 ;;
+esac
+if [ -n "$native_prebuilt" ] && [ "$engine" != "js" ] && [ ! -e "$native_prebuilt" ]; then
+  echo "--native-prebuilt path not found: $native_prebuilt" >&2
+  exit 2
+fi
 if [ "$engine" = "both" ]; then
   [ "$action" != "--open" ] || { echo "--open cannot open both engines at once" >&2; exit 2; }
   rec_arg=""
   [ "$receiver" = "1" ] && rec_arg="--receiver"
-  PEARTUBE_NATIVE_STACK="" PEARTUBE_NIGHTLY_SIZE=0 sh "$self" $rec_arg --engine js ${action:+"$action"}
-  PEARTUBE_NATIVE_STACK="$static_stack" PEARTUBE_NIGHTLY_SIZE="$nightly_size" sh "$self" $rec_arg --engine rust ${action:+"$action"}
+  PEARTUBE_NATIVE_STACK="" PEARTUBE_NATIVE_PREBUILT="" PEARTUBE_NIGHTLY_SIZE=0 sh "$self" $rec_arg --engine js ${action:+"$action"}
+  if [ -n "$native_prebuilt" ]; then
+    PEARTUBE_NATIVE_STACK="$static_stack" PEARTUBE_NIGHTLY_SIZE="$nightly_size" sh "$self" $rec_arg --engine rust --native-prebuilt "$native_prebuilt" ${action:+"$action"}
+  else
+    PEARTUBE_NATIVE_STACK="$static_stack" PEARTUBE_NIGHTLY_SIZE="$nightly_size" sh "$self" $rec_arg --engine rust ${action:+"$action"}
+  fi
   exit 0
 fi
-case "$engine" in
-  js|rust) ;;
-  *) echo "--engine must be js, rust or both, not $engine" >&2; exit 2 ;;
-esac
 
 if [ "$receiver" = "1" ]; then
   exe="PearTubeReceiver"
@@ -101,7 +137,7 @@ if [ "$engine" = "rust" ]; then
         --config 'profile.release.build-override.opt-level=0' \
         --config 'profile.release.build-override.strip="none"'
     else
-      env -u MACOSX_DEPLOYMENT_TARGET CARGO_ENCODED_RUSTFLAGS="$rustflags" \
+      env -u MACOSX_DEPLOYMENT_TARGET PEARTUBE_NATIVE_PREBUILT="$native_prebuilt" CARGO_ENCODED_RUSTFLAGS="$rustflags" \
         cargo +nightly build --release --target "$triple" --bin "$exe" --no-default-features --features engine-rust \
         -Z build-std=std,panic_abort -Z build-std-features=optimize_for_size \
         --config 'profile.release.build-override.opt-level=0' \
@@ -114,7 +150,7 @@ if [ "$engine" = "rust" ]; then
       --config 'profile.release.build-override.opt-level=0' \
       --config 'profile.release.build-override.strip="none"'
   else
-    env -u MACOSX_DEPLOYMENT_TARGET CARGO_ENCODED_RUSTFLAGS="$rustflags" \
+    env -u MACOSX_DEPLOYMENT_TARGET PEARTUBE_NATIVE_PREBUILT="$native_prebuilt" CARGO_ENCODED_RUSTFLAGS="$rustflags" \
       cargo build --release --target "$triple" --bin "$exe" --no-default-features --features engine-rust \
       --config 'profile.release.build-override.opt-level=0' \
       --config 'profile.release.build-override.strip="none"'
@@ -133,7 +169,7 @@ mkdir -p "$app/Contents/MacOS" "$app/Contents/Frameworks"
 cp "$built_bin" "$app/Contents/MacOS/"
 if [ "$engine" = "rust" ]; then
   if [ "$rust_static" = "0" ]; then
-    # build.rs staged the library the build linked (pinned, or the local checkout).
+    # build.rs staged the library the build linked (pinned, local checkout, or prebuilt).
     lib="target/native/$host/libpeartube_native_ffi.dylib"
     [ -f "$lib" ] || { echo "$lib is missing: the rust build staged no library" >&2; exit 1; }
     cp "$lib" "$app/Contents/Frameworks/"

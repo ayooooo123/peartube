@@ -34,6 +34,22 @@ const progress = (key, positionMs) => ({
   updatedAt: 1_700_000_000_000 + positionMs
 })
 
+// Account keys whose encryption key read runs `ctx.beforeVersionRead` once. write() reads that key
+// to derive the slot key after its queue wait and checks, just before it reads the current version.
+function vaultKeys(ctx) {
+  const keys = deriveIdentity(PHRASE)
+  return Object.create(keys, {
+    accountEncryptionKey: {
+      get() {
+        const fn = ctx.beforeVersionRead
+        ctx.beforeVersionRead = null
+        fn?.()
+        return keys.accountEncryptionKey
+      }
+    }
+  })
+}
+
 // Minimal node context around the real account subsystem. `duringOpen` runs inside the account
 // open, after the account store is ready and before the swarm join.
 function accountCtx(storage) {
@@ -46,6 +62,7 @@ function accountCtx(storage) {
     life: { closing: false, suspended: false },
     update() {},
     duringOpen: null,
+    beforeVersionRead: null,
     joins,
     net: {
       connListeners: new Set(),
@@ -63,7 +80,7 @@ function accountCtx(storage) {
     },
     replication: { attachSecondaryStore() {}, detachSecondaryStore() {} },
     identity: {
-      idVault: deriveIdentity(PHRASE),
+      idVault: null,
       vaultMetadata: () => null,
       foundedKey() {
         const fn = ctx.duringOpen
@@ -91,11 +108,12 @@ function accountCtx(storage) {
       locked = true
     },
     unlock() {
-      ctx.identity.idVault = deriveIdentity(PHRASE)
+      ctx.identity.idVault = vaultKeys(ctx)
       locked = false
       for (const fn of unlockFns) fn()
     }
   }
+  ctx.identity.idVault = vaultKeys(ctx)
   return ctx
 }
 
@@ -126,6 +144,35 @@ test('node close during a pending account open stops it before the closed swarm'
   assert.deepEqual(ctx.joins, [])
   await account.close()
   assert.equal((await account.status()).open, false)
+})
+
+test('lock or close during the version read rejects the write without changing state', async (t) => {
+  const storage = tmp(t)
+  const ctx = accountCtx(storage)
+  const account = await createAccountSync(ctx)
+  const key = 'imdb:tt0133093'
+  const position = async (acc) => (await acc.state()).watchHistory[key]?.positionMs
+  await account.put(`watch:${key}`, progress(key, 10_000))
+
+  ctx.beforeVersionRead = () => ctx.lock()
+  await assert.rejects(account.put(`watch:${key}`, progress(key, 20_000)), /locked/)
+  assert.equal(ctx.beforeVersionRead, null, 'the lock ran before the version read')
+  ctx.unlock()
+  assert.equal(await position(account), 10_000)
+
+  // Node close without a vault lock: the account Autobee closes while the write reads its version.
+  let closing = null
+  ctx.beforeVersionRead = () => {
+    ctx.life.closing = true
+    closing = account.close()
+  }
+  await assert.rejects(account.del(`watch:${key}`), /Node closing/)
+  assert.ok(closing, 'the close ran before the version read')
+  await closing
+
+  const reopened = await createAccountSync(accountCtx(storage))
+  t.after(() => reopened.close())
+  assert.equal(await position(reopened), 10_000)
 })
 
 test('two accounts keep queued watch progress apart through close and restart', async (t) => {

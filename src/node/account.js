@@ -304,10 +304,9 @@ export async function createAccountSync(ctx) {
     notifyChange()
   }
 
-  async function readCurrentRev(slotKey) {
-    if (!accountBee) return 0
-    await applied(accountBee)
-    const n = await accountBee.view.get(b4a.from(`a/${slotKey}`))
+  async function readCurrentRev(bee, slotKey) {
+    await applied(bee)
+    const n = await bee.view.get(b4a.from(`a/${slotKey}`))
     if (!n) return 0
     try {
       return Number(JSON.parse(b4a.toString(n.value))?.rev) || 0
@@ -333,12 +332,18 @@ export async function createAccountSync(ctx) {
     }
     if (ctx.identity.isVaultLocked() || !ctx.identity.idVault) throw new Error('Vault is locked')
     await serial(() => openUnlocked())
-    if (ctx.life.closing) throw new Error('Node closing')
-    if (ctx.identity.isVaultLocked() || !ctx.identity.idVault || !accountBee)
-      throw new Error('Account sync unavailable while locked or suspended')
+    const bee = accountBee
+    // Close or lock can land during the queue wait or the version read; both report the same way.
+    const ensureOpen = () => {
+      if (ctx.life.closing) throw new Error('Node closing')
+      if (ctx.identity.isVaultLocked() || !ctx.identity.idVault || !bee || accountBee !== bee)
+        throw new Error('Account sync unavailable while locked or suspended')
+    }
+    ensureOpen()
     const idVault = ctx.identity.idVault
     const slotKey = deriveAccountSlotKey(idVault.accountEncryptionKey, key)
-    const rev = (await readCurrentRev(slotKey)) + 1
+    const rev = (await readCurrentRev(bee, slotKey)) + 1
+    ensureOpen()
     const ts = Date.now()
     const op = encryptAccountValue(idVault.accountEncryptionKey, currentAccountKey, {
       logicalKey: key,

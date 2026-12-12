@@ -1,3 +1,5 @@
+import { logger } from '#logger'
+
 // Logical holds outlive discovery sessions. Retiring sessions still occupy capacity.
 export function channelSlots(swarm, capacity = 8, deadline = 3000) {
   const held = new Map()
@@ -5,16 +7,23 @@ export function channelSlots(swarm, capacity = 8, deadline = 3000) {
   let paused = false
   let closed = false
   let clock = 0
+  async function destroySession(session) {
+    try {
+      await session.destroy()
+    } catch (err) {
+      logger.warn('Channel discovery retirement failed:', err?.message || err)
+    }
+  }
   function retire(slot) {
     const session = slot.session
     if (!session) return
     slot.session = null
-    const done = Promise.resolve(session.destroy())
-      .catch(() => {})
+    const done = destroySession(session)
       .then(() => {
         retiring.delete(done)
         balance()
       })
+      .catch((err) => logger.warn('Channel discovery rebalance failed:', err?.message || err))
     retiring.add(done)
   }
   function balance() {

@@ -1,3 +1,4 @@
+import { logger } from '#logger'
 import hypercoreCrypto from 'hypercore-crypto'
 import { channelSlots } from './channel-slots.js'
 import b4a from 'b4a'
@@ -66,8 +67,8 @@ export async function createNetworkTopics(ctx, { swarm, isPrivate, getLan, conte
     const now = Date.now()
     if (!disc?.refresh || now - (lastOverlayRefresh.get(id) || 0) < minIntervalMs) return false
     lastOverlayRefresh.set(id, now)
-    if (slots && id.startsWith('channel:')) disc.refresh(promote).catch(() => {})
-    else disc.refresh().catch(() => {})
+    const pending = slots && id.startsWith('channel:') ? disc.refresh(promote) : disc.refresh()
+    pending.catch((err) => logger.warn('Overlay discovery refresh failed:', err?.message || err))
     if (!isPrivate && lanTopics.get(id)) getLan()?.join(lanTopics.get(id))
     return true
   }

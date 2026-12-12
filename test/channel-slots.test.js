@@ -1,4 +1,5 @@
 import test from 'node:test'
+import { logger } from '#logger'
 import assert from 'node:assert/strict'
 import { setImmediate as tick } from 'node:timers/promises'
 import crypto from 'hypercore-crypto'
@@ -121,6 +122,48 @@ test('capacity, duplicate IDs, pin churn, promotion, renewal and lifecycle', asy
   await f.channelSlots.close()
   assert.equal(f.sessions.size, 0)
   assert.equal(f.allow(topic(12)), false)
+})
+test('channel refresh reports failure without changing the synchronous throttle', async (t) => {
+  const f = await fixture(t)
+  const warn = t.mock.method(logger, 'warn', () => {})
+  f.join(1)
+  const [session] = f.sessions
+  const failure = new Error('refresh rejected')
+  session.refresh = async () => {
+    throw failure
+  }
+  assert.equal(f.refreshOverlayTopic(id(1)), true)
+  await tick()
+  assert.deepEqual(warn.mock.calls.map((call) => call.arguments), [
+    ['Overlay discovery refresh failed:', failure.message],
+  ])
+  assert.equal(f.refreshOverlayTopic(id(1)), false)
+  await assert.rejects(f.discoveries.get(id(1)).refresh(), (err) => err === failure)
+})
+test('failed channel retirement reports the error and frees capacity', async (t) => {
+  const warn = t.mock.method(logger, 'warn', () => {})
+  const slots = channelSlots(
+    {
+      join(topic) {
+        return {
+          async destroy() {
+            if (topic === 1) throw new Error('retirement rejected')
+          },
+        }
+      },
+    },
+    1,
+  )
+  t.after(() => slots.close())
+  const first = slots.hold('first', 1, false)
+  slots.hold('next', 2, false)
+  assert.equal(slots.allows('next'), false)
+  await first.destroy()
+  await tick()
+  assert.equal(slots.allows('next'), true)
+  assert.deepEqual(warn.mock.calls.map((call) => call.arguments), [
+    ['Channel discovery retirement failed:', 'retirement rejected'],
+  ])
 })
 test('release while retiring, duplicate key pins and bounded suspend', async () => {
   let finish

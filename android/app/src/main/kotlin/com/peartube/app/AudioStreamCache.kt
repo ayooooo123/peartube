@@ -743,49 +743,77 @@ class AudioStreamCache(
             val n = runCatching {
                 file.inputStream().use { it.read(head) }
             }.getOrDefault(0)
-            if (n >= 8) {
-                val box = String(head, 4, 4, Charsets.US_ASCII)
-                if (box == "ftyp" || box == "styp" || box == "moov" || box == "moof") {
-                    return "audio/mp4"
-                }
-            }
-            if (n >= 4 &&
-                head[0] == 0x1A.toByte() &&
-                head[1] == 0x45.toByte() &&
-                head[2] == 0xDF.toByte() &&
-                head[3] == 0xA3.toByte()
-            ) {
-                return "audio/webm"
-            }
-            if (n >= 4 &&
-                head[0] == 'O'.code.toByte() &&
-                head[1] == 'g'.code.toByte() &&
-                head[2] == 'g'.code.toByte() &&
-                head[3] == 'S'.code.toByte()
-            ) {
-                return "audio/ogg"
-            }
-            if (n >= 189 && head[0] == 0x47.toByte() && head[188] == 0x47.toByte()) {
-                return "video/mp2t"
-            }
-            if (n >= 3 &&
+            detectContainerContentType(head, n)?.let { return it }
+
+            // RFC 8216 packed HLS AAC segments begin with an ID3v2 timestamp tag before the
+            // ADTS frame sync. Skip past any leading ID3v2 tag before deciding AAC vs MP3.
+            if (n >= 10 &&
                 head[0] == 'I'.code.toByte() &&
                 head[1] == 'D'.code.toByte() &&
                 head[2] == '3'.code.toByte()
             ) {
+                val flags = head[5].toInt() and 0xFF
+                val tagSize = ((head[6].toInt() and 0x7F) shl 21) or
+                    ((head[7].toInt() and 0x7F) shl 14) or
+                    ((head[8].toInt() and 0x7F) shl 7) or
+                    (head[9].toInt() and 0x7F)
+                val footerBytes = if ((flags and 0x10) != 0) 10 else 0
+                val payloadOffset = 10L + tagSize.toLong() + footerBytes.toLong()
+                val afterTag = ByteArray(256)
+                val m = runCatching {
+                    java.io.RandomAccessFile(file, "r").use { raf ->
+                        if (payloadOffset < raf.length()) {
+                            raf.seek(payloadOffset)
+                            raf.read(afterTag)
+                        } else {
+                            0
+                        }
+                    }
+                }.getOrDefault(0)
+                detectContainerContentType(afterTag, m)?.let { return it }
                 return "audio/mpeg"
             }
-            if (n >= 2 && (head[0].toInt() and 0xFF) == 0xFF) {
-                val b1 = head[1].toInt() and 0xFF
-                if ((b1 and 0xF6) == 0xF0) return "audio/aac"
-                if ((b1 and 0xE0) == 0xE0) return "audio/mpeg"
-            }
+
             val cleanFallback = fallback.trim().lowercase(Locale.ROOT)
             return if (cleanFallback.isBlank() || cleanFallback.contains("mpegurl")) {
                 "audio/mp4"
             } else {
                 fallback
             }
+        }
+
+        private fun detectContainerContentType(buf: ByteArray, len: Int): String? {
+            if (len >= 8) {
+                val box = String(buf, 4, 4, Charsets.US_ASCII)
+                if (box == "ftyp" || box == "styp" || box == "moov" || box == "moof") {
+                    return "audio/mp4"
+                }
+            }
+            if (len >= 4 &&
+                buf[0] == 0x1A.toByte() &&
+                buf[1] == 0x45.toByte() &&
+                buf[2] == 0xDF.toByte() &&
+                buf[3] == 0xA3.toByte()
+            ) {
+                return "audio/webm"
+            }
+            if (len >= 4 &&
+                buf[0] == 'O'.code.toByte() &&
+                buf[1] == 'g'.code.toByte() &&
+                buf[2] == 'g'.code.toByte() &&
+                buf[3] == 'S'.code.toByte()
+            ) {
+                return "audio/ogg"
+            }
+            if (len >= 189 && buf[0] == 0x47.toByte() && buf[188] == 0x47.toByte()) {
+                return "video/mp2t"
+            }
+            if (len >= 2 && (buf[0].toInt() and 0xFF) == 0xFF) {
+                val b1 = buf[1].toInt() and 0xFF
+                if ((b1 and 0xF6) == 0xF0) return "audio/aac"
+                if ((b1 and 0xE0) == 0xE0) return "audio/mpeg"
+            }
+            return null
         }
 
         internal fun parseHlsVodAudioPlaylist(playlistText: String, baseUrl: String): List<String> {

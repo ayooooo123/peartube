@@ -483,6 +483,44 @@ class ExternalDiscoveryApiTest {
         assertEquals(201_000L, hlsResolved?.durationMs)
         assertEquals(-1L, hlsResolved?.contentLength)
 
+        // Direct streams from later ladder clients must win over an HLS-only VISIONOS response,
+        // while VISIONOS HLS is still returned when no client yields a direct stream.
+        val seenLadderClients = mutableListOf<String>()
+        val directWins = kotlinx.coroutines.runBlocking {
+            ExternalDiscoveryApi.tryYouTubeAudioPlayerLadder("VQH8ZTgna3Q", "CgtVISITOR99") { req ->
+                val clientName = JSONObject(req.body)
+                    .optJSONObject("context")
+                    ?.optJSONObject("client")
+                    ?.optString("clientName")
+                    .orEmpty()
+                seenLadderClients.add(clientName)
+                when (clientName) {
+                    "VISIONOS" -> hlsPayload
+                    "ANDROID" -> payload
+                    else -> null
+                }
+            }
+        }
+        assertEquals(listOf("VISIONOS", "ANDROID"), seenLadderClients)
+        assertEquals(false, directWins.first.stream?.isHls)
+        assertEquals("https://rr1.googlevideo.com/aac128", directWins.first.stream?.streamUrl)
+
+        val hlsFallbackWins = kotlinx.coroutines.runBlocking {
+            ExternalDiscoveryApi.tryYouTubeAudioPlayerLadder("VQH8ZTgna3Q", "CgtVISITOR99") { req ->
+                val clientName = JSONObject(req.body)
+                    .optJSONObject("context")
+                    ?.optJSONObject("client")
+                    ?.optString("clientName")
+                    .orEmpty()
+                if (clientName == "VISIONOS") hlsPayload else null
+            }
+        }
+        assertEquals(true, hlsFallbackWins.first.stream?.isHls)
+        assertEquals(
+            "https://manifest.googlevideo.com/api/manifest/hls_variant/id/VQH8ZTgna3Q/file/index.m3u8",
+            hlsFallbackWins.first.stream?.streamUrl,
+        )
+
         // Merging resolved stream fields must preserve concurrent album enrichment and clear stale size.
         val enrichedTrack = TrackItem(
             entry = Entry(

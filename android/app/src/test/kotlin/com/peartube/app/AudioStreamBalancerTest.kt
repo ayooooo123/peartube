@@ -308,10 +308,19 @@ class AudioStreamBalancerTest {
 
     @Test
     fun prefetchHlsAudioResolvesMasterManifestAudioRenditionBeforeFetchingSegments() = runBlocking {
-        val seg0 = ByteArray(1024) { (it % 251).toByte() }.apply {
+        // RFC 8216 packed HLS AAC segments begin with a 10-byte ID3v2 header + payload before ADTS.
+        val id3PayloadLen = 16
+        val id3Header = byteArrayOf(
+            'I'.code.toByte(), 'D'.code.toByte(), '3'.code.toByte(),
+            4, 0, 0,
+            0, 0, 0, id3PayloadLen.toByte(),
+        )
+        val id3Body = ByteArray(id3PayloadLen) { 0x20 }
+        val adtsBody = ByteArray(1024) { (it % 251).toByte() }.apply {
             this[0] = 0xFF.toByte()
             this[1] = 0xF1.toByte()
         }
+        val seg0 = id3Header + id3Body + adtsBody
         val seg1 = ByteArray(768) { ((it * 5) % 251).toByte() }
         val expected = seg0 + seg1
         val masterM3u8 = """

@@ -2535,12 +2535,22 @@ object ExternalDiscoveryApi {
         }
     }
 
-    private suspend fun tryYouTubeAudioPlayerLadder(
+    internal suspend fun tryYouTubeAudioPlayerLadder(
         cleanId: String,
         initialVisitor: String,
+        fetchPlayer: suspend (YouTubePlayerRequestSpec) -> String? = { req ->
+            httpPostText(
+                url = req.url,
+                body = req.body,
+                headers = req.headers,
+                connectTimeoutMs = AUDIO_PLAYER_CONNECT_TIMEOUT_MS,
+                readTimeoutMs = AUDIO_PLAYER_READ_TIMEOUT_MS,
+            )
+        },
     ): Pair<AudioStreamResolveOutcome, String> {
         var activeVisitor = initialVisitor
         var lastFailure: AudioStreamResolveOutcome? = null
+        var hlsFallback: Pair<AudioStreamResolveOutcome, String>? = null
         for (profile in ytAudioClientLadder) {
             currentCoroutineContext().ensureActive()
             val req = buildYouTubePlayerRequest(
@@ -2548,13 +2558,7 @@ object ExternalDiscoveryApi {
                 profile = profile,
                 visitorData = activeVisitor,
             )
-            val body = httpPostText(
-                url = req.url,
-                body = req.body,
-                headers = req.headers,
-                connectTimeoutMs = AUDIO_PLAYER_CONNECT_TIMEOUT_MS,
-                readTimeoutMs = AUDIO_PLAYER_READ_TIMEOUT_MS,
-            ) ?: continue
+            val body = fetchPlayer(req) ?: continue
             val nextVisitor = runCatching {
                 JSONObject(body)
                     .optJSONObject("responseContext")
@@ -2567,7 +2571,15 @@ object ExternalDiscoveryApi {
             }
             val outcome = parseYouTubeAudioStreamOutcome(body, cleanId, profile.userAgent, cpn = req.cpn)
             if (outcome.stream != null) {
-                return outcome to activeVisitor
+                if (!outcome.stream.isHls) {
+                    return outcome to activeVisitor
+                }
+                // Keep HLS as a fallback while continuing the ladder so a direct stream from
+                // ANDROID/IOS wins over HLS assembly (avoiding the segment cap and extra latency).
+                if (hlsFallback == null) {
+                    hlsFallback = outcome to activeVisitor
+                }
+                continue
             }
             if (!outcome.errorMessage.isNullOrBlank()) {
                 lastFailure = outcome
@@ -2577,6 +2589,9 @@ object ExternalDiscoveryApi {
                 // so we do not amplify rate-limiting on this IP.
                 break
             }
+        }
+        if (hlsFallback != null) {
+            return hlsFallback
         }
         return (lastFailure ?: AudioStreamResolveOutcome()) to activeVisitor
     }

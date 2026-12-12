@@ -17,7 +17,7 @@ const Hyperbee2 = require('hyperbee2')
 
 const tmp = () => mkdtempSync(join(tmpdir(), 'peartube-diff-sync-test-'))
 
-async function assertLocalChannel (dir, key, expected) {
+async function assertLocalChannel(dir, key, expected) {
   const cs = new CoreStorage(join(dir, 'corestore'), { columnFamilies: [LOCAL_DB_CF] })
   await cs.ready()
   try {
@@ -28,7 +28,10 @@ async function assertLocalChannel (dir, key, expected) {
       const saved = JSON.parse(b4a.toString(raw))
       assert.equal(saved.viewKey, expected.viewKey)
       assert.equal(saved.viewVersion, expected.viewVersion)
-      assert.deepEqual(saved.entries.map(([, e]) => e.id).sort(), expected.entries.map(([, e]) => e.id).sort())
+      assert.deepEqual(
+        saved.entries.map(([, e]) => e.id).sort(),
+        expected.entries.map(([, e]) => e.id).sort()
+      )
     } finally {
       await cf.close()
     }
@@ -141,12 +144,28 @@ test('zombie deletion fix: removed title does not resurrect on hibernation or co
     maxActiveSources: 2
   }
   const rollback = tmp()
-  writeFileSync(join(rollback, 'catalog-cache.json'), readFileSync(join(bDir, 'catalog-cache.json')), { mode: 0o600 })
+  writeFileSync(
+    join(rollback, 'catalog-cache.json'),
+    readFileSync(join(bDir, 'catalog-cache.json')),
+    { mode: 0o600 }
+  )
   bRestarted = await createNode({ storage: bDir, ...offline })
   const local = await bRestarted.search()
-  assert.equal(local.some(e => e.id === 'imdb:tt0133093'), true, 'Movie 1 survives cold restart from local-db')
-  assert.equal(local.some(e => e.id === 'imdb:tt0234215'), false, 'Deleted Movie 2 stays absent from local-db')
-  assert.equal((await bRestarted.search('imdb:tt0234215')).length, 0, 'Deleted ID stays absent from local-db')
+  assert.equal(
+    local.some((e) => e.id === 'imdb:tt0133093'),
+    true,
+    'Movie 1 survives cold restart from local-db'
+  )
+  assert.equal(
+    local.some((e) => e.id === 'imdb:tt0234215'),
+    false,
+    'Deleted Movie 2 stays absent from local-db'
+  )
+  assert.equal(
+    (await bRestarted.search('imdb:tt0234215')).length,
+    0,
+    'Deleted ID stays absent from local-db'
+  )
   await bRestarted.close()
   bRestarted = null
 

@@ -248,7 +248,8 @@ function normalizeSingleFormat(f, preferRelayUrl = false) {
     Boolean(f.audioOnly)
   const urlPathOnly = url.split(/[?#]/)[0]
   const positiveAudioOnly =
-    mimeInfo.isAudioMime || explicitNoVideo || /\.(m4a|mp3|aac|flac|ogg|opus)$/i.test(urlPathOnly)
+    height === 0 &&
+    (mimeInfo.isAudioMime || explicitNoVideo || /\.(m4a|mp3|aac|flac|ogg|opus)$/i.test(urlPathOnly))
   // Distinguish an unknown video codec from an absent video track so a video file with
   // an unspecified video codec (e.g. Movie.2160p.AAC.mp4) never bypasses video checks.
   if (video === 'none' && !positiveAudioOnly) {
@@ -293,10 +294,29 @@ function normalizeFromMediaProbe(source, preferRelayUrl) {
   const container = normalizeContainer(m.format || source.container || source.contentType, url, hls)
   const vTrack = Array.isArray(m.video) && m.video[0] ? m.video[0] : null
   const aTrack = Array.isArray(m.audio) && m.audio[0] ? m.audio[0] : null
-  const video = vTrack ? normalizeVideoCodec(vTrack.codec) : 'none'
-  const audio = aTrack ? normalizeAudioCodec(aTrack.codec) : 'none'
   const height = Number(vTrack?.height || source.height) || 0
-  const audioOnly = video === 'none' && audio !== 'none'
+  const rawVideoCodec = vTrack?.codec || source.video
+  let video = rawVideoCodec ? normalizeVideoCodec(rawVideoCodec) : 'none'
+  const urlPathOnly = url.split(/[?#]/)[0]
+  const contentTypeLow = String(source.contentType || '')
+    .trim()
+    .toLowerCase()
+  const positiveAudioOnly =
+    !vTrack &&
+    height === 0 &&
+    (Boolean(source.audioOnly) ||
+      contentTypeLow.startsWith('audio/') ||
+      /\.(m4a|mp3|aac|flac|ogg|opus)$/i.test(urlPathOnly) ||
+      (Array.isArray(m.video) && m.video.length === 0))
+  // Distinguish an unknown/unprobed video codec from an absent video track so a video
+  // probe like { video: [{ height: 2160 }], audio: [{ codec: 'aac' }] } never classifies
+  // as audioOnly and bypasses device height/codec checks.
+  if (video === 'none' && (vTrack || height > 0 || !positiveAudioOnly)) {
+    video = 'unknown'
+  }
+  const rawAudioCodec = aTrack?.codec || source.audio
+  const audio = aTrack || rawAudioCodec ? normalizeAudioCodec(rawAudioCodec) : 'none'
+  const audioOnly = video === 'none' && audio !== 'none' && positiveAudioOnly
   return [
     {
       id: String(source.id || ''),

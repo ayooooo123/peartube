@@ -302,7 +302,8 @@ function enrichExternalCastEntry(entry, external) {
   const { desc, raw } = primaryDesc
   let mergedMedia = entry.media
   if (mergedMedia && typeof mergedMedia === 'object') {
-    const fbVideo = desc.video ? { codec: desc.video, height: desc.height || 0 } : null
+    const fbVideo =
+      desc.video || desc.height ? { codec: desc.video, height: desc.height || 0 } : null
     const fbAudio = desc.audio ? { codec: desc.audio } : null
     mergedMedia = {
       ...mergedMedia,
@@ -316,8 +317,18 @@ function enrichExternalCastEntry(entry, external) {
   const mergedVideo = entry.video || desc.video || undefined
   const mergedAudio = entry.audio || desc.audio || undefined
   const mergedHls = Boolean(desc.hls)
+  const nestedVideoHeight =
+    Array.isArray(mergedMedia?.video) && mergedMedia.video[0]?.height
+      ? Number(mergedMedia.video[0].height) || 0
+      : 0
+  const hasNestedVideo = Array.isArray(mergedMedia?.video) && mergedMedia.video.length > 0
+  const mergedHeight = entry.height || desc.height || nestedVideoHeight || 0
   const mergedAudioOnly =
-    !mergedHls && !mergedVideo && (Boolean(entry.audioOnly) || Boolean(desc.isAudioOnly))
+    !mergedHls &&
+    !mergedVideo &&
+    !hasNestedVideo &&
+    mergedHeight === 0 &&
+    (Boolean(entry.audioOnly) || Boolean(desc.isAudioOnly))
   let mergedContentType = desc.contentType || entry.contentType || undefined
   if (mergedHls) {
     mergedContentType = 'application/vnd.apple.mpegurl'

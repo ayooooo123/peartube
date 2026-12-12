@@ -3011,8 +3011,11 @@ object ExternalDiscoveryApi {
             }
         }
 
+        val metadataDerived = cleanVid.isEmpty()
+
         // Primary unified path: delegate to `peartube-native` (`discover.audio` over HRPC).
-        // Always exclude third-party fallback IDs so older native FFI builds cannot return them.
+        // Always exclude third-party fallback IDs so older native FFI builds cannot return them,
+        // and validate resolved duration before caching/returning metadata-derived matches.
         if (localApiBaseUrl != null || ActiveEngineBridge.current()?.isBinaryRpc == true) {
             val engineExcludes = excludeSources.map { it.id }.toSet() +
                 AudioStreamSource.DISABLED_FALLBACK_SOURCE_IDS
@@ -3028,10 +3031,17 @@ object ExternalDiscoveryApi {
                 val engineOutcome = parseDiscoverAudioOutcome(engineJson, fallbackVideoId = cleanVid)
                 val engineStream = engineOutcome.stream
                 if (engineStream != null) {
-                    resolvedAudioCache[cacheKey] = System.currentTimeMillis() to engineStream
-                    return@withContext engineOutcome
-                }
-                if (!engineOutcome.errorMessage.isNullOrBlank()) {
+                    if (isAcceptableResolvedAudioStream(
+                            stream = engineStream,
+                            metadataDerived = metadataDerived,
+                            expectedDurationSec = expectedDurationSec,
+                            exactPunctTitle = true,
+                        )
+                    ) {
+                        resolvedAudioCache[cacheKey] = System.currentTimeMillis() to engineStream
+                        return@withContext engineOutcome
+                    }
+                } else if (!engineOutcome.errorMessage.isNullOrBlank()) {
                     return@withContext engineOutcome
                 }
             }
@@ -3044,12 +3054,12 @@ object ExternalDiscoveryApi {
             AudioStreamBalancer.isAvailable(AudioStreamSource.HOME_RELAY)
         val ytOrRelayEligible = ytOk || relayOk
 
-        val resolvedVid = if (cleanVid.isNotEmpty()) {
-            cleanVid
+        val (resolvedVid, exactPunctTitle) = if (!metadataDerived) {
+            cleanVid to true
         } else if (ytOrRelayEligible && (cleanArtist.isNotEmpty() || cleanTitle.isNotEmpty())) {
             findMatchingYouTubeVideoId(cleanArtist, cleanTitle, expectedDurationSec)
         } else {
-            ""
+            "" to true
         }
 
         var winner: ResolvedAudioStream? = null
@@ -3074,10 +3084,14 @@ object ExternalDiscoveryApi {
             }
         }
 
-        val metadataDerived = cleanVid.isEmpty()
         if (winner != null) {
-            val resolvedDurSec = if (winner.durationMs > 0L) ((winner.durationMs + 500L) / 1000L).toInt() else 0
-            if (!metadataDerived || TrackMatchVerifier.durationMatches(resolvedDurSec, expectedDurationSec)) {
+            if (isAcceptableResolvedAudioStream(
+                    stream = winner,
+                    metadataDerived = metadataDerived,
+                    expectedDurationSec = expectedDurationSec,
+                    exactPunctTitle = exactPunctTitle,
+                )
+            ) {
                 AudioStreamSource.fromId(winner.source)?.let { AudioStreamBalancer.recordSuccess(it) }
                 resolvedAudioCache[cacheKey] = System.currentTimeMillis() to winner
                 return@withContext AudioStreamResolveOutcome(stream = winner)
@@ -3099,45 +3113,123 @@ object ExternalDiscoveryApi {
         )
     }
 
+    internal fun isAcceptableResolvedAudioStream(
+        stream: ResolvedAudioStream,
+        metadataDerived: Boolean,
+        expectedDurationSec: Int,
+        exactPunctTitle: Boolean = true,
+    ): Boolean {
+        if (!metadataDerived) return true
+        val resolvedDurSec = if (stream.durationMs > 0L) ((stream.durationMs + 500L) / 1000L).toInt() else 0
+        return TrackMatchVerifier.resolvedDurationMatches(
+            resolvedDurSec = resolvedDurSec,
+            expectedDurationSec = expectedDurationSec,
+            exactPunctTitle = exactPunctTitle,
+        )
+    }
+
+    internal data class RankedTrackCandidate(
+        val videoId: String,
+        val artist: String,
+        val title: String,
+        val durationSec: Int,
+    )
+
+    internal fun pickBestMatchingCandidate(
+        candidates: List<RankedTrackCandidate>,
+        cleanArtist: String,
+        cleanTitle: String,
+        expectedDurationSec: Int,
+    ): Pair<String, Boolean>? {
+        val targetPunct = TrackMatchVerifier.canonicalPunctTitle(cleanTitle, cleanArtist)
+        var best: Pair<String, Boolean>? = null
+        var bestExactRank = Int.MAX_VALUE
+        var bestDurKnownRank = Int.MAX_VALUE
+        var bestDurDiff = Int.MAX_VALUE
+        var bestIdx = Int.MAX_VALUE
+        candidates.forEachIndexed { idx, cand ->
+            val vid = cand.videoId.trim()
+            if (vid.isEmpty()) return@forEachIndexed
+            if (!TrackMatchVerifier.isStrongMatch(
+                    targetArtist = cleanArtist,
+                    targetTitle = cleanTitle,
+                    candArtist = cand.artist,
+                    candTitle = cand.title,
+                    candDurationSec = cand.durationSec,
+                    expectedDurationSec = expectedDurationSec,
+                )
+            ) {
+                return@forEachIndexed
+            }
+            val candPunct = TrackMatchVerifier.canonicalPunctTitle(cand.title, cleanArtist)
+            val exactPunct = candPunct == targetPunct
+            val exactRank = if (exactPunct) 0 else 1
+            val durKnownRank = if (expectedDurationSec > 0 && cand.durationSec <= 0) 1 else 0
+            val durDiff = if (expectedDurationSec > 0 && cand.durationSec > 0) {
+                kotlin.math.abs(cand.durationSec - expectedDurationSec)
+            } else {
+                Int.MAX_VALUE
+            }
+            val isBetter = when {
+                exactRank != bestExactRank -> exactRank < bestExactRank
+                durKnownRank != bestDurKnownRank -> durKnownRank < bestDurKnownRank
+                durDiff != bestDurDiff -> durDiff < bestDurDiff
+                else -> idx < bestIdx
+            }
+            if (isBetter) {
+                bestExactRank = exactRank
+                bestDurKnownRank = durKnownRank
+                bestDurDiff = durDiff
+                bestIdx = idx
+                best = vid to exactPunct
+            }
+        }
+        return best
+    }
+
     private suspend fun findMatchingYouTubeVideoId(
         cleanArtist: String,
         cleanTitle: String,
         expectedDurationSec: Int,
-    ): String {
+    ): Pair<String, Boolean> {
         val cleanedTitle = TrackMatchVerifier.cleanTitleForQuery(cleanTitle).ifBlank { cleanTitle }
         val baseQuery = listOf(cleanArtist, cleanedTitle).filter { it.isNotEmpty() }.joinToString(" ")
-        if (baseQuery.length < 2) return ""
+        if (baseQuery.length < 2) return "" to true
         val ytmSongs = searchYouTubeMusic(baseQuery, skipLocalMeta = true).songs
         currentCoroutineContext().ensureActive()
-        val ytmPick = ytmSongs.firstOrNull { song ->
-            song.videoId.isNotBlank() &&
-                TrackMatchVerifier.isStrongMatch(
-                    targetArtist = cleanArtist,
-                    targetTitle = cleanTitle,
-                    candArtist = song.artist,
-                    candTitle = song.title,
-                    candDurationSec = song.durationSecs,
-                    expectedDurationSec = expectedDurationSec,
+        val ytmPick = pickBestMatchingCandidate(
+            candidates = ytmSongs.map { song ->
+                RankedTrackCandidate(
+                    videoId = song.videoId,
+                    artist = song.artist,
+                    title = song.title,
+                    durationSec = song.durationSecs,
                 )
-        }
-        if (ytmPick != null) return ytmPick.videoId
+            },
+            cleanArtist = cleanArtist,
+            cleanTitle = cleanTitle,
+            expectedDurationSec = expectedDurationSec,
+        )
+        if (ytmPick != null) return ytmPick
 
         val candidates = discoverYouTubeVideos("$baseQuery official audio").ifEmpty {
             currentCoroutineContext().ensureActive()
             discoverYouTubeVideos(baseQuery)
         }
-        val ytPick = candidates.firstOrNull { cand ->
-            cand.videoId.isNotBlank() &&
-                TrackMatchVerifier.isStrongMatch(
-                    targetArtist = cleanArtist,
-                    targetTitle = cleanTitle,
-                    candArtist = cand.channelName,
-                    candTitle = cand.title,
-                    candDurationSec = parseDurationTextSeconds(cand.durationText) ?: 0,
-                    expectedDurationSec = expectedDurationSec,
+        val ytPick = pickBestMatchingCandidate(
+            candidates = candidates.map { cand ->
+                RankedTrackCandidate(
+                    videoId = cand.videoId,
+                    artist = cand.channelName,
+                    title = cand.title,
+                    durationSec = parseDurationTextSeconds(cand.durationText) ?: 0,
                 )
-        }
-        return ytPick?.videoId.orEmpty()
+            },
+            cleanArtist = cleanArtist,
+            cleanTitle = cleanTitle,
+            expectedDurationSec = expectedDurationSec,
+        )
+        return ytPick ?: ("" to true)
     }
 
     /**

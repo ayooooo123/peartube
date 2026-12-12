@@ -1030,3 +1030,54 @@ test('watchYoutube audioOnly falls through video-only progressive VISIONOS to au
   assert.ok(watched.qualities.some((q) => q.id === 'audio'))
   assert.equal(watched.selectedQuality, 'audio')
 })
+
+test('nested media probe on Movie.2160p.AAC.mp4 never classifies as audio-only on 1080p Chromecast', async () => {
+  const { createStreamSessions, enrichExternalCastPayload } =
+    await import('../src/external/sessions.js')
+  const { resolveForDevice } = await import('../src/source-resolver.js')
+  const { PROFILES } = await import('../src/device-profile.js')
+  const sessions = createStreamSessions()
+  const movieTok = sessions.registerToken(
+    {
+      kind: 'http',
+      url: 'https://debrid.example/Movie.2160p.AAC.mp4',
+      filename: 'Movie.2160p.AAC.mp4'
+    },
+    { candidate: { title: 'Movie 2160p AAC', badges: ['2160p', 'AAC'] } }
+  )
+  const enrichedNested = enrichExternalCastPayload(
+    {
+      url: `/v1/external/stream/${movieTok}`,
+      media: { video: [{ height: 2160 }], audio: [{}] }
+    },
+    sessions
+  )
+  const resNested = resolveForDevice(enrichedNested, PROFILES.chromecast2ndGen)
+  assert.equal(resNested.error, 'not playable on this device')
+
+  const enrichedEmptyVideo = enrichExternalCastPayload(
+    {
+      url: `/v1/external/stream/${movieTok}`,
+      media: { video: [], audio: [{}] }
+    },
+    sessions
+  )
+  const resEmptyVideo = resolveForDevice(enrichedEmptyVideo, PROFILES.chromecast2ndGen)
+  assert.equal(resEmptyVideo.error, 'not playable on this device')
+
+  const m4aTok = sessions.registerToken(
+    { kind: 'http', url: 'https://debrid.example/song.m4a', filename: 'song.m4a' },
+    { candidate: { title: 'Song', badges: ['AAC'] } }
+  )
+  const enrichedAudio = enrichExternalCastPayload(
+    {
+      url: `/v1/external/stream/${m4aTok}`,
+      media: { video: [], audio: [{}] }
+    },
+    sessions
+  )
+  const resAudio = resolveForDevice(enrichedAudio, PROFILES.chromecast2ndGen)
+  assert.equal(resAudio.error, undefined)
+  assert.equal(resAudio.contentType, 'audio/mp4')
+  assert.equal(resAudio.audioCodec, 'aac')
+})

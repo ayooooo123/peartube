@@ -989,8 +989,13 @@ class AudioStreamCache(
             if (url.startsWith("http://", ignoreCase = true) || url.startsWith("https://", ignoreCase = true)) {
                 return "url_${sha256Short(url)}"
             }
-            val sig = "${track.artist.trim().lowercase(Locale.ROOT)}|${track.title.trim().lowercase(Locale.ROOT)}"
-            if (sig != "|") return "sig_${sha256Short(sig)}"
+            val artist = track.artist.trim().lowercase(Locale.ROOT)
+            val title = track.title.trim().lowercase(Locale.ROOT)
+            if (artist.isNotEmpty() || title.isNotEmpty()) {
+                val dur = track.expectedDurationSec.coerceAtLeast(0)
+                val sig = "v2|${artist.length}:$artist|${title.length}:$title|$dur"
+                return "sig2_${sha256Short(sig)}"
+            }
             return "key_${sha256Short(track.key)}"
         }
 

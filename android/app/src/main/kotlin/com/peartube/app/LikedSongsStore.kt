@@ -55,6 +55,7 @@ data class SavedSongRecord(
     val seed: Long = 0L,
     val timestampMs: Long = 0L,
     val playCount: Int = 1,
+    val durationSecs: Int = 0,
 ) {
     val monogramText: String get() = monogram(album.ifBlank { title })
 
@@ -70,6 +71,7 @@ data class SavedSongRecord(
         .put("externalVideoId", externalVideoId)
         .apply {
             externalStreamSource?.takeIf { it.isNotBlank() }?.let { put("externalStreamSource", it) }
+            if (durationSecs > 0) put("durationSecs", durationSecs)
         }
         .put("hue", hue)
         .put("seed", seed)
@@ -144,6 +146,7 @@ data class SavedSongRecord(
             externalSaveUrl = externalVideoId.takeIf { it.isNotBlank() }?.let { "https://www.youtube.com/watch?v=$it" },
             externalSaveKind = if (isLibraryRecord) null else "youtube",
             externalVideoId = externalVideoId,
+            expectedDurationSec = durationSecs.coerceAtLeast(0),
         )
     }
 
@@ -178,6 +181,7 @@ data class SavedSongRecord(
                 seed = seed,
                 timestampMs = json.optLong("timestampMs", 0L),
                 playCount = json.optInt("playCount", 1).coerceAtLeast(1),
+                durationSecs = json.optInt("durationSecs", 0).coerceAtLeast(0),
             )
         }
 
@@ -203,6 +207,7 @@ data class SavedSongRecord(
                 hue = track.hue,
                 seed = track.seed,
                 timestampMs = nowMs,
+                durationSecs = track.expectedDurationSec.coerceAtLeast(0),
             )
         }
 
@@ -250,6 +255,7 @@ data class SavedSongRecord(
                 hue = hue,
                 seed = seed,
                 timestampMs = nowMs,
+                durationSecs = song.durationSecs.coerceAtLeast(0),
             )
         }
 
@@ -272,6 +278,7 @@ data class SavedSongRecord(
                 hue = hue,
                 seed = seed,
                 timestampMs = nowMs,
+                durationSecs = song.durationSecs.coerceAtLeast(0),
             )
         }
     }
@@ -316,6 +323,7 @@ object SongCollectionReducer {
             albumBrowseId = record.albumBrowseId.ifBlank { prev?.albumBrowseId.orEmpty() },
             timestampMs = nowMs,
             playCount = (prev?.playCount ?: 0) + 1,
+            durationSecs = if (record.durationSecs > 0) record.durationSecs else (prev?.durationSecs ?: 0),
         )
         return (listOf(merged) + current.filterNot { it.id == record.id }).take(maxItems)
     }

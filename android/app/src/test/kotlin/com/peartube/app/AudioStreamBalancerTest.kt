@@ -751,6 +751,60 @@ class AudioStreamBalancerTest {
             expectedDurationSec = 10,
         )
         assertEquals(10, TrackItem.fromJson(shortTrack.toJson()).expectedDurationSec)
+        // Native & fallback resolved audio streams must both validate resolved duration for metadata-derived tracks.
+        val resolved60s = ResolvedAudioStream(
+            streamUrl = "https://rr1.googlevideo.com/videoplayback?itag=251",
+            userAgent = "TestAgent/1.0",
+            watchUrl = "https://www.youtube.com/watch?v=wrong60s123",
+            source = "youtube",
+            durationMs = 60_000L,
+            videoId = "wrong60s123",
+        )
+        val resolved10s = resolved60s.copy(durationMs = 10_000L, videoId = "right10s123")
+        assertFalse(
+            ExternalDiscoveryApi.isAcceptableResolvedAudioStream(
+                stream = resolved60s,
+                metadataDerived = true,
+                expectedDurationSec = 10,
+            ),
+        )
+        assertTrue(
+            ExternalDiscoveryApi.isAcceptableResolvedAudioStream(
+                stream = resolved10s,
+                metadataDerived = true,
+                expectedDurationSec = 10,
+            ),
+        )
+        assertTrue(
+            ExternalDiscoveryApi.isAcceptableResolvedAudioStream(
+                stream = resolved60s,
+                metadataDerived = false,
+                expectedDurationSec = 10,
+            ),
+        )
+        // Candidate ranking and strict punctuation-mismatch duration validation (Pink Floyd "In the Flesh?" vs "In the Flesh").
+        val fleshQ = ExternalDiscoveryApi.RankedTrackCandidate("fleshQ12345", "Pink Floyd", "In the Flesh?", 196)
+        val fleshP = ExternalDiscoveryApi.RankedTrackCandidate("fleshP12345", "Pink Floyd", "In the Flesh", 255)
+        assertEquals("fleshQ12345" to true, ExternalDiscoveryApi.pickBestMatchingCandidate(listOf(fleshP, fleshQ), "Pink Floyd", "In the Flesh?", 196))
+        assertEquals("fleshQ12345" to true, ExternalDiscoveryApi.pickBestMatchingCandidate(listOf(fleshQ, fleshP), "Pink Floyd", "In the Flesh?", 196))
+        assertEquals("fleshP12345" to true, ExternalDiscoveryApi.pickBestMatchingCandidate(listOf(fleshP, fleshQ), "Pink Floyd", "In the Flesh", 255))
+        assertEquals("fleshP12345" to true, ExternalDiscoveryApi.pickBestMatchingCandidate(listOf(fleshQ, fleshP), "Pink Floyd", "In the Flesh", 255))
+        assertEquals(null, ExternalDiscoveryApi.pickBestMatchingCandidate(listOf(fleshP), "Pink Floyd", "In the Flesh?", 196))
+        assertEquals(null, ExternalDiscoveryApi.pickBestMatchingCandidate(listOf(fleshQ), "Pink Floyd", "In the Flesh", 255))
+        assertEquals("fleshQ12345" to true, ExternalDiscoveryApi.pickBestMatchingCandidate(listOf(fleshP, fleshQ), "Pink Floyd", "Pink Floyd - In the Flesh?", 0))
+        assertEquals("fleshQ12345" to true, ExternalDiscoveryApi.pickBestMatchingCandidate(listOf(fleshQ, fleshP), "Pink Floyd", "Pink Floyd - In the Flesh?", 0))
+        assertFalse(TrackMatchVerifier.resolvedDurationMatches(255, 196, exactPunctTitle = false))
+        assertFalse(TrackMatchVerifier.resolvedDurationMatches(196, 255, exactPunctTitle = false))
+        assertTrue(TrackMatchVerifier.resolvedDurationMatches(202, 201, exactPunctTitle = false))
+        // Cross-field featured-artist credit equivalence without accepting solo-vs-duet substitutions.
+        assertTrue(TrackMatchVerifier.isStrongMatch("Taylor Swift", "Bad Blood (feat. Kendrick Lamar)", "Taylor Swift, Kendrick Lamar", "Bad Blood", 200, 200))
+        assertFalse(TrackMatchVerifier.isStrongMatch("Taylor Swift", "Bad Blood (feat. Kendrick Lamar)", "Taylor Swift", "Bad Blood", 200, 200))
+        assertTrue(TrackMatchVerifier.isStrongMatch("Taylor Swift, Kendrick Lamar", "Bad Blood", "Taylor Swift", "Bad Blood (feat. Kendrick Lamar)", 200, 200))
+        assertFalse(TrackMatchVerifier.isStrongMatch("Taylor Swift", "Bad Blood", "Taylor Swift", "Bad Blood (feat. Kendrick Lamar)", 200, 200))
+        assertFalse(TrackMatchVerifier.isStrongMatch("Taylor Swift", "Bad Blood", "Taylor Swift, Kendrick Lamar", "Bad Blood", 200, 200))
+        assertTrue(TrackMatchVerifier.isStrongMatch("Nathan Dawe", "No Time for Tears (feat. Little Mix)", "Nathan Dawe, Little Mix", "No Time for Tears", 196, 196))
+        assertTrue(TrackMatchVerifier.isStrongMatch("Nathan Dawe, Little Mix", "No Time for Tears", "Nathan Dawe", "No Time for Tears (feat. Little Mix)", 196, 196))
+        assertFalse(TrackMatchVerifier.isStrongMatch("Nathan Dawe", "No Time for Tears (feat. Little Mix)", "Nathan Dawe, Little Mix", "No Time for Tears (Mix)", 196, 196))
         assertTrue(TrackMatchVerifier.isStrongMatch("Years & Years", "King", "Years & Years - Topic", "King", 215, 215))
         // HLS master variant selection must skip low-bandwidth video-only variants and pick audio-bearing variants.
         val videoOnlyMaster = """

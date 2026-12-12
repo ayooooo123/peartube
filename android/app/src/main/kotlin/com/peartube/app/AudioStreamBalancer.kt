@@ -525,19 +525,15 @@ internal object TrackMatchVerifier {
         val cArtist = candArtist.trim()
         if (cTitle.isEmpty()) return false
 
-        // Duration guard: reject short snippets and huge mixes.
+        // Duration guard: bound relative to known target duration so short intros match exact
+        // length while rejecting 60s mismatches; when target duration is unknown, reject snippets
+        // and huge mixes.
         if (candDurationSec > 0) {
-            val minFloor = if (expectedDurationSec in 1..60) 15 else 45
-            val minDur = if (expectedDurationSec > 60) {
-                maxOf(Math.round(expectedDurationSec * 0.65).toInt(), minFloor)
-            } else {
-                minFloor
-            }
-            if (candDurationSec < minDur) return false
             if (expectedDurationSec > 0) {
-                val maxDur = maxOf(Math.round(expectedDurationSec * 1.45).toInt(), expectedDurationSec + 60)
-                if (candDurationSec > maxDur) return false
-            } else if (candDurationSec > 900) {
+                val minDur = maxOf(Math.round(expectedDurationSec * 0.65).toInt(), 1)
+                val maxDur = maxOf(Math.round(expectedDurationSec * 1.45).toInt(), expectedDurationSec + 5)
+                if (candDurationSec < minDur || candDurationSec > maxDur) return false
+            } else if (candDurationSec < 45 || candDurationSec > 900) {
                 return false
             }
         }

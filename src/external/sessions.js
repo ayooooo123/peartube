@@ -73,12 +73,12 @@ export function createStreamSessions({ onRelease = null } = {}) {
 
   function inferContainerFromName(rawName, hls) {
     if (hls) return 'ts'
-    if (/\.mp4\b|\.m4v\b|\.m4a\b/.test(rawName)) return 'mp4'
-    if (/\.webm\b/.test(rawName)) return 'webm'
-    if (/\.mkv\b/.test(rawName)) return 'mkv'
-    if (/\.mov\b/.test(rawName)) return 'mov'
-    if (/\.avi\b/.test(rawName)) return 'avi'
-    if (/\.ts\b|\.m2ts\b/.test(rawName)) return 'ts'
+    if (/\.(mp4|m4v|m4a)$/.test(rawName)) return 'mp4'
+    if (rawName.endsWith('.webm')) return 'webm'
+    if (rawName.endsWith('.mkv')) return 'mkv'
+    if (rawName.endsWith('.mov')) return 'mov'
+    if (rawName.endsWith('.avi')) return 'avi'
+    if (/\.(ts|m2ts)$/.test(rawName)) return 'ts'
     return ''
   }
 
@@ -90,14 +90,14 @@ export function createStreamSessions({ onRelease = null } = {}) {
     return ''
   }
 
-  function inferAudioCodec(hint, rawName, hls) {
+  function inferAudioCodec(hint, extSource, hls) {
     if (/\b(dts|truehd)\b/.test(hint)) return 'dts'
     if (/\b(eac3|e-ac-3|ddp|dd\+)\b/.test(hint)) return 'eac3'
     if (/\b(ac3|ac-3|dd5\.1)\b/.test(hint)) return 'ac3'
     if (/\bopus\b/.test(hint)) return 'opus'
     if (/\bflac\b/.test(hint)) return 'flac'
     if (/\bmp3\b/.test(hint)) return 'mp3'
-    if (/\b(aac|mp4a)\b/.test(hint) || /\.m4a\b/.test(rawName) || hls) return 'aac'
+    if (/\b(aac|mp4a)\b/.test(hint) || /\.(m4a|aac)$/.test(extSource) || hls) return 'aac'
     return ''
   }
 
@@ -139,15 +139,30 @@ export function createStreamSessions({ onRelease = null } = {}) {
     // Prefer explicit candidate filename and actual upstream URL extension over proxy.js's
     // synthesized default `.mkv` filename fallback.
     const urlPath = urlPathnameLower(r.url)
-    const candFile = String(cand.filename || '').toLowerCase()
-    const resolvedFile = String(r.filename || '').toLowerCase()
-    const candTitle = String(cand.title || '').toLowerCase()
-    const container =
-      inferContainerFromName(candFile, rawHls) ||
-      inferContainerFromName(urlPath, false) ||
-      inferContainerFromName(resolvedFile, false) ||
-      inferContainerFromName(candTitle, false)
-    const extSource = candFile || urlPath || resolvedFile || candTitle
+    const candFile = String(cand.filename || '')
+      .trim()
+      .toLowerCase()
+    const resolvedFile = String(r.filename || '')
+      .trim()
+      .toLowerCase()
+    const candTitle = String(cand.title || '')
+      .trim()
+      .toLowerCase()
+    let container = rawHls ? 'ts' : ''
+    let extSource = ''
+    for (const candidateName of [candFile, urlPath, resolvedFile, candTitle]) {
+      if (!candidateName) continue
+      const c = inferContainerFromName(candidateName, false)
+      if (c) {
+        if (!container) container = c
+        extSource = candidateName
+        break
+      }
+      if (!extSource && /\.(mp3|aac|flac|ogg|opus)$/.test(candidateName)) {
+        extSource = candidateName
+        break
+      }
+    }
     const hint = [
       cand.title,
       cand.codec,
@@ -166,7 +181,7 @@ export function createStreamSessions({ onRelease = null } = {}) {
     const video = inferVideoCodec(hint, rawHls)
     const audio = inferAudioCodec(hint, extSource, rawHls)
     const height = inferHeight(hint, cand.height)
-    const isAudioOnly = !hls && !video && /\.(m4a|mp3|aac|flac|ogg|opus)\b/.test(extSource)
+    const isAudioOnly = !hls && !video && /\.(m4a|mp3|aac|flac|ogg|opus)$/.test(extSource)
     const contentType = inferContentType(container, hls, isAudioOnly)
     let directUrl = ''
     if (hls) {

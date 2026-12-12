@@ -858,6 +858,25 @@ test('external stream sessions describe /v1/external/stream/ tokens for Chromeca
     })
     assert.equal(pickedAudio.contentType, 'audio/mp4')
 
+    // Movie.AAC.mp4 without explicit video codec must still retain video/mp4 (not audio/mp4).
+    const movieAacTok = sessions.registerToken(
+      { kind: 'http', url: 'https://cdn.example/Movie.AAC.mp4', filename: 'Movie.AAC.mp4' },
+      { candidate: { title: 'Movie AAC' } }
+    )
+    const movieAacDesc = sessions.describeStreamToken(movieAacTok)
+    assert.equal(movieAacDesc.container, 'mp4')
+    assert.equal(movieAacDesc.contentType, 'video/mp4')
+
+    // Extensionless URL (/stream) with resolved filename song.m4a must preserve audio/mp4 + aac.
+    const extlessM4aTok = sessions.registerToken(
+      { kind: 'http', url: 'https://cdn.example/stream', filename: 'song.m4a' },
+      { candidate: { title: 'Song' } }
+    )
+    const extlessM4aDesc = sessions.describeStreamToken(extlessM4aTok)
+    assert.equal(extlessM4aDesc.container, 'mp4')
+    assert.equal(extlessM4aDesc.audio, 'aac')
+    assert.equal(extlessM4aDesc.contentType, 'audio/mp4')
+
     // Actual MP4 URL extension must win over proxy.js's synthesized .mkv filename fallback,
     // and Movie.AAC.mp4 without height must retain video/mp4 (especially when caller supplies video).
     const synthMkvTok = sessions.registerToken(

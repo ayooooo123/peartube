@@ -5175,8 +5175,12 @@ class AppModel(private val app: Application) {
                         .put("currentTime", startMs.coerceAtLeast(0L) / 1000.0)
                         .put("autoplay", false)
                         .put("autoTranscode", false)
+                        .put("audioOnly", target.isAudio)
                     if (mediaUrl.isNotBlank()) {
-                        payload.put("url", toAbs(mediaUrl))
+                        // Keep local API paths relative so the cast controller resolves them
+                        // against the active LAN bridge port rather than a closed loopback port.
+                        val castUrl = if (mediaUrl.startsWith("/")) mediaUrl else toAbs(mediaUrl)
+                        payload.put("url", castUrl)
                     }
                     if (qualities.isNotEmpty()) {
                         val fmts = ChromecastStreamSelector.buildChromecastFormatsJson(qualities, ::toAbs)
@@ -5358,13 +5362,10 @@ class AppModel(private val app: Application) {
                                 quality = "audio",
                                 audioOnly = true,
                             ).getOrNull()?.let { w ->
-                                val audioQ = w.qualities.firstOrNull {
+                                // Require an explicit audio quality; never fall back to a video streamUrl.
+                                w.qualities.firstOrNull {
                                     it.id.equals("audio", ignoreCase = true) && it.streamUrl.isNotBlank()
-                                }
-                                (audioQ?.streamUrl?.takeIf { it.isNotBlank() } ?: w.streamUrl)
-                                    .trim()
-                                    .takeIf { it.isNotBlank() }
-                                    ?.let { toAbs(it) }
+                                }?.streamUrl?.trim()?.takeIf { it.isNotBlank() }
                             }
                         } else {
                             null
@@ -5388,9 +5389,7 @@ class AppModel(private val app: Application) {
                     return@launch
                 }
                 if (mediaUrl.isBlank() && target.entryKey.isNotBlank()) {
-                    mediaUrl = "$apiBase/v1/blob?key=${Uri.encode(target.entryKey)}"
-                } else if (mediaUrl.startsWith("/")) {
-                    mediaUrl = "$apiBase$mediaUrl"
+                    mediaUrl = "/v1/blob?key=${Uri.encode(target.entryKey)}"
                 }
 
                 val watch = externalVideoWatch.value

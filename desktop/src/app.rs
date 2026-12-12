@@ -436,6 +436,7 @@ pub struct PearTube {
     search_spell_seq: u64,
     pub external_catalog: ExternalCatalogState,
     pub sources_picker: Option<SourcesPickerState>,
+    pub(crate) sources_picker_seq: u64,
     pub external_play_busy: bool,
     pub(crate) external_play_busy_owner: Option<u64>,
     pub(crate) external_play_busy_seq: u64,
@@ -1044,6 +1045,7 @@ impl PearTube {
             search_spell_seq: 0,
             external_catalog: ExternalCatalogState::default(),
             sources_picker: None,
+            sources_picker_seq: 0,
             external_play_busy: false,
             external_play_busy_owner: None,
             external_play_busy_seq: 0,
@@ -1580,6 +1582,7 @@ impl PearTube {
         self.menu_drawer_open = false;
         self.cmdk_open = false;
         self.detail = None;
+        self.ext_video_seq = self.ext_video_seq.wrapping_add(1); // invalidate in-flight discover (#5)
         let room_changed = self.room != room;
         self.room = room.clone();
         self.screen = Screen::List;
@@ -1765,6 +1768,7 @@ impl PearTube {
         self.detail = None;
         self.provenance_popover_open = false;
         self.revealed_spoiler_keys.clear();
+        self.ext_video_seq = self.ext_video_seq.wrapping_add(1); // invalidate in-flight discover (#5)
         cx.notify();
     }
 
@@ -8196,6 +8200,9 @@ fn merge_visited_shelves_plan(
         self.video_queue_label.clear();
         self.last_prewarmed_queue_id = None;
         self.video_queue_play_seq = self.video_queue_play_seq.wrapping_add(1);
+        // Retire in-flight external play/cast on queue reset (#7).
+        self.external_play_busy = false;
+        self.external_play_busy_owner = None;
     }
 
     pub fn sync_video_queue_to_player(&self, cx: &mut Context<Self>) {
@@ -10695,49 +10702,33 @@ mod tests {
             peer: "Shelf A".into(),
             tracks: 12,
             size: 3400,
-            visited_at: 1_700_000_000,
+            ..Default::default()
         }];
+        let shelf = |peer: &str, visited_at: u64, track_count: Option<usize>, folder_count: Option<u64>| AccountVisitedShelf {
+            peer: peer.into(),
+            label: peer.into(),
+            visited_at,
+            track_count,
+            folder_count,
+        };
         let plan = AccountVisitedShelvesPlan {
             changed: true,
-            list: vec![
-                AccountVisitedShelf {
-                    peer: "Shelf A".into(),
-                    label: "Shelf A".into(),
-                    visited_at: 100,
-                    track_count: None,
-                    folder_count: None,
-                },
-                AccountVisitedShelf {
-                    peer: "Shelf B".into(),
-                    label: "Shelf B".into(),
-                    visited_at: 200,
-                    track_count: Some(3),
-                    folder_count: Some(9),
-                },
-            ],
+            list: vec![shelf("Shelf A", 100, None, None), shelf("Shelf B", 200, Some(3), Some(9))],
         };
 
-        // Vault not configured: merge applies and plaintext persistence is allowed.
-        let (merged, persist) =
-            PearTube::merge_visited_shelves_plan(&existing, plan.clone(), false).unwrap();
+        // Vault off: merge applies, plaintext persist allowed, local counts survive omitted remote fields.
+        let (merged, persist) = PearTube::merge_visited_shelves_plan(&existing, plan.clone(), false).unwrap();
         assert!(persist);
-        assert_eq!(merged.len(), 2);
-        // Local counts are preserved when the remote omits them.
-        assert_eq!(merged[0].tracks, 12);
-        assert_eq!(merged[0].size, 3400);
-        assert_eq!(merged[0].visited_at, 100);
-        assert_eq!(merged[1].tracks, 3);
-        assert_eq!(merged[1].size, 9);
+        assert_eq!((merged[0].tracks, merged[0].size, merged[0].visited_at), (12, 3400, 100));
+        assert_eq!((merged[1].tracks, merged[1].size), (3, 9));
 
-        // Vault configured: the merge still applies in memory, but the plaintext file must not be
-        // re-written after a lock purge.
+        // Vault on: merge still applies in memory, but the plaintext file must not be re-written.
         let (merged2, persist2) = PearTube::merge_visited_shelves_plan(&existing, plan, true).unwrap();
         assert!(!persist2);
         assert_eq!(merged2.len(), 2);
 
-        // An unchanged plan is a no-op and never persists.
-        let unchanged = AccountVisitedShelvesPlan { changed: false, list: vec![] };
-        assert!(PearTube::merge_visited_shelves_plan(&existing, unchanged, false).is_none());
+        // Unchanged plan is a no-op.
+        assert!(PearTube::merge_visited_shelves_plan(&existing, AccountVisitedShelvesPlan::default(), false).is_none());
     }
 
     #[test]

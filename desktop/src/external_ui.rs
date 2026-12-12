@@ -2562,12 +2562,13 @@ impl PearTube {
             .await
             .and_then(|r| r);
             let _ = this.update_in(cx, |this, window, cx| {
-                // Only the owning request may clear the busy flag; a stale cast response must not
-                // unmark a newer request (#7 busy owner).
-                if this.external_play_busy_owner == Some(busy_owner) {
-                    this.external_play_busy = false;
-                    this.external_play_busy_owner = None;
+                // Guard the entire completion by owner: a stale/canceled cast must neither clear a
+                // newer request's busy flag nor open a cast sheet (#7).
+                if this.external_play_busy_owner != Some(busy_owner) {
+                    return;
                 }
+                this.external_play_busy = false;
+                this.external_play_busy_owner = None;
                 match res {
                     Ok((entry, _ext_ctx)) => {
                         let target = this.pending_cast_for(&entry, 0);
@@ -2652,12 +2653,16 @@ impl PearTube {
                 Err(err) => Err(err),
             };
             let _ = this.update_in(cx, |this, window, cx| {
-                if this.video_queue_play_seq != seq {
+                // Guard by owner first: a canceled/newer request must not act at all, and the owner
+                // retirement must run even when the queue seq moved on (e.g. close_player), so Play
+                // never stays disabled (#7).
+                if this.external_play_busy_owner != Some(busy_owner) {
                     return;
                 }
-                if this.external_play_busy_owner == Some(busy_owner) {
-                    this.external_play_busy = false;
-                    this.external_play_busy_owner = None;
+                this.external_play_busy = false;
+                this.external_play_busy_owner = None;
+                if this.video_queue_play_seq != seq {
+                    return;
                 }
                 this.set_player_advancing(None, cx);
                 match outcome {
@@ -2687,6 +2692,8 @@ impl PearTube {
         self.hood_open = false;
         self.cast_modal = None;
         self.add_modal = None;
+        // A fresh picker supersedes any in-flight resolve/save from a previous one (#5).
+        self.sources_picker_seq = self.sources_picker_seq.wrapping_add(1);
         self.sources_picker = Some(SourcesPickerState {
             meta: meta.clone(),
             loading: true,
@@ -2733,6 +2740,9 @@ impl PearTube {
 
     pub fn close_sources_picker(&mut self, cx: &mut Context<Self>) {
         self.sources_picker = None;
+        // Closing the picker revokes any in-flight candidate resolve so it cannot start playback
+        // after the picker is gone (#5).
+        self.sources_picker_seq = self.sources_picker_seq.wrapping_add(1);
         cx.notify();
     }
 
@@ -2753,6 +2763,9 @@ impl PearTube {
             p.error = None;
             p.notice = None;
         }
+        // Each resolve supersedes any earlier one under the same picker (#5).
+        self.sources_picker_seq = self.sources_picker_seq.wrapping_add(1);
+        let resolve_seq = self.sources_picker_seq;
         cx.notify();
 
         cx.spawn_in(window, async move |this, cx| {
@@ -2768,6 +2781,10 @@ impl PearTube {
                 Err(err) => Err(err),
             };
             let _ = this.update_in(cx, |this, window, cx| {
+                // Revoked (picker closed or a newer candidate chosen): do not start playback (#5).
+                if this.sources_picker_seq != resolve_seq {
+                    return;
+                }
                 match outcome {
                     Ok((entry, ext_ctx)) => {
                         this.sources_picker = None;

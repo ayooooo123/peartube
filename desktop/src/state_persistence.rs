@@ -62,10 +62,10 @@ impl UiBackgroundWriter {
             }
         };
         payload.push(b'\n');
-        let _ = self.enqueue(Command::Save {
+        drop(self.enqueue(Command::Save {
             path: display,
             payload,
-        });
+        }));
     }
 
     /// Deletes the given files only after every previously-enqueued save has flushed, and blocks
@@ -84,7 +84,7 @@ impl UiBackgroundWriter {
         if self.enqueue(Command::Drain { ack }).is_err() {
             return;
         }
-        let _ = rx.recv();
+        drop(rx.recv());
     }
 }
 
@@ -100,7 +100,7 @@ impl Drop for UiBackgroundWriter {
         // writes finish before the process quits.
         drop(self.tx.take());
         if let Some(handle) = self.worker.take() {
-            let _ = handle.join();
+            drop(handle.join());
         }
     }
 }
@@ -136,11 +136,11 @@ fn handle(cmd: Command, pending: &mut Vec<(PathBuf, Vec<u8>)>) {
                     err = Some(format!("failed to purge {}: {e}", path.display()));
                 }
             }
-            let _ = ack.send(err.map_or(Ok(()), Err));
+            drop(ack.send(err.map_or(Ok(()), Err)));
         }
         Command::Drain { ack } => {
             flush(pending);
-            let _ = ack.send(());
+            drop(ack.send(()));
         }
     }
 }
@@ -209,8 +209,9 @@ mod tests {
         writer.save_json(&path, &serde_json::json!({ "n": 3 }));
         writer.drain();
 
-        let bytes = std::fs::read(&path).expect("read written file");
-        let value: serde_json::Value = serde_json::from_slice(&bytes).expect("parse json");
+        let value: serde_json::Value = crate::state_file::load_json_state(&path)
+            .expect("load written file")
+            .expect("file present");
         assert_eq!(value, serde_json::json!({ "n": 3 }), "last write wins");
 
         std::fs::remove_dir_all(&dir).expect("cleanup");

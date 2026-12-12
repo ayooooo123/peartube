@@ -180,5 +180,9 @@ class ChromecastStreamSelectorTest {
         val obj = fmts.getJSONObject(0)
         assertEquals("/v1/discover/stream/aaa?t=1", obj.getString("url"))
         assertFalse(obj.has("directUrl"))
+        assertEquals(
+            "/v1/external/stream/abc",
+            ChromecastStreamSelector.normalizeLocalRelayUrl("http://[::1]:8174/v1/external/stream/abc"),
+        )
     }
 }

@@ -1016,8 +1016,41 @@ export function createApi(state) {
       if (req.method === 'POST' && path === '/v1/chromecast/discover')
         return { devices: await state.chromecast.discover(await body(req)) }
       if (req.method === 'GET' && path === '/v1/chromecast/status') return state.chromecast.status()
-      if (req.method === 'POST' && path === '/v1/chromecast/play')
-        return state.chromecast.play(await body(req))
+      if (req.method === 'POST' && path === '/v1/chromecast/play') {
+        const castBody = await body(req)
+        const rawCastUrl = String(
+          castBody?.url || castBody?.mediaUrl || castBody?.source || ''
+        ).trim()
+        const extTokMatch = /\/v1\/external\/stream\/([0-9a-f]{48})\b/i.exec(rawCastUrl)
+        const hasExplicit = Boolean(
+          castBody?.media ||
+          castBody?.container ||
+          castBody?.video ||
+          castBody?.audio ||
+          castBody?.contentType
+        )
+        if (
+          extTokMatch &&
+          !hasExplicit &&
+          typeof state.external?.describeStreamToken === 'function'
+        ) {
+          const desc = state.external.describeStreamToken(extTokMatch[1])
+          if (desc) {
+            const nextUrl = desc.hls && desc.url ? desc.url : desc.streamUrl || rawCastUrl
+            return state.chromecast.play({
+              ...castBody,
+              url: nextUrl,
+              container: desc.container || castBody.container,
+              video: desc.video || castBody.video,
+              audio: desc.audio || castBody.audio,
+              height: desc.height || castBody.height,
+              hls: Boolean(desc.hls),
+              contentType: desc.contentType || castBody.contentType
+            })
+          }
+        }
+        return state.chromecast.play(castBody)
+      }
       if (req.method === 'POST' && path === '/v1/chromecast/control')
         return state.chromecast.control(await body(req))
       if (req.method === 'POST' && path === '/v1/chromecast/stop') return state.chromecast.stop()

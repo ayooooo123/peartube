@@ -5171,6 +5171,8 @@ class AppModel(private val app: Application) {
                     startMs: Long,
                     qualities: List<VideoQualityOption> = emptyList(),
                     libraryKey: String = "",
+                    candidate: ExternalCandidate? = null,
+                    filename: String = "",
                 ): JSONObject {
                     val payload = JSONObject()
                         .put("deviceId", device.id)
@@ -5187,6 +5189,30 @@ class AppModel(private val app: Application) {
                         payload.put("url", toCastUrl(mediaUrl))
                     } else if (libraryKey.isNotBlank()) {
                         payload.put("key", libraryKey)
+                    }
+                    if (candidate != null || filename.isNotBlank()) {
+                        val effectiveCand = candidate?.let {
+                            if (filename.isNotBlank() && it.filename.isBlank()) it.copy(filename = filename) else it
+                        }
+                        val container = effectiveCand?.let { ChromecastStreamSelector.inferContainer(it) }
+                            ?.ifBlank { "" }
+                            ?: when {
+                                filename.endsWith(".mp4", true) || filename.endsWith(".m4v", true) -> "mp4"
+                                filename.endsWith(".webm", true) -> "webm"
+                                filename.endsWith(".mkv", true) -> "mkv"
+                                filename.endsWith(".ts", true) || filename.endsWith(".m3u8", true) -> "ts"
+                                else -> ""
+                            }
+                        val vcodec = effectiveCand?.let { ChromecastStreamSelector.inferVideoCodec(it) }.orEmpty()
+                        val acodec = effectiveCand?.let { ChromecastStreamSelector.inferAudioCodec(it) }.orEmpty()
+                        val height = effectiveCand?.let { ChromecastStreamSelector.extractHeight(it) } ?: 0
+                        if (container.isNotBlank()) {
+                            payload.put("container", if (container == "hls") "ts" else container)
+                            if (container == "hls") payload.put("hls", true)
+                        }
+                        if (vcodec.isNotBlank()) payload.put("video", vcodec)
+                        if (acodec.isNotBlank()) payload.put("audio", acodec)
+                        if (height > 0) payload.put("height", height)
                     }
                     if (qualities.isNotEmpty()) {
                         val fmts = ChromecastStreamSelector.buildChromecastFormatsJson(qualities, ::toCastUrl)
@@ -5259,6 +5285,8 @@ class AppModel(private val app: Application) {
                             mediaUrl = resolvedUrl,
                             title = target.title,
                             startMs = target.startPositionMs,
+                            candidate = playResult.candidate ?: cand,
+                            filename = playResult.filename,
                         )
                         val castRes = loopbackApi.chromecastPlay(payload)
                         if (castRes.isSuccess) {
@@ -5298,7 +5326,13 @@ class AppModel(private val app: Application) {
                     if (playResult != null) {
                         val resolvedUrl = playResult.streamUrl.ifBlank { playResult.directUrl }
                         val castRes = loopbackApi.chromecastPlay(
-                            buildPlayPayload(resolvedUrl, target.title, target.startPositionMs),
+                            buildPlayPayload(
+                                mediaUrl = resolvedUrl,
+                                title = target.title,
+                                startMs = target.startPositionMs,
+                                candidate = playResult.candidate ?: explicitCand,
+                                filename = playResult.filename,
+                            ),
                         )
                         if (castRes.isSuccess) {
                             castRes.getOrNull()?.let { onCastSuccess(it) }

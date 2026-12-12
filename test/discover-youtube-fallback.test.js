@@ -621,3 +621,49 @@ test('resolveYoutubeChannelIdInnerTube succeeds on HLS-only player responses', a
   )
   assert.equal(cid, 'UC1234567890abcdefghij12')
 })
+
+test('external stream sessions describe /v1/external/stream/ tokens for Chromecast play', async () => {
+  const { createStreamSessions } = await import('../src/external/sessions.js')
+  const { createApi } = await import('../src/http.js')
+  const sessions = createStreamSessions()
+  const token = sessions.registerToken(
+    { kind: 'http', url: 'https://debrid.example/movie.mp4', filename: 'Sample.720p.x264.AAC.mp4' },
+    { candidate: { title: 'Sample 720p H264 AAC', badges: ['720p', 'MP4'] } }
+  )
+  let receivedPayload = null
+  const server = createApi({
+    node: null,
+    external: { describeStreamToken: (t) => sessions.describeStreamToken(t) },
+    chromecast: {
+      devices: () => [],
+      status: () => ({ active: false }),
+      play: async (payload) => {
+        receivedPayload = payload
+        return { ok: true, status: { active: true } }
+      }
+    }
+  })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  try {
+    const port = server.address().port
+    const res = await fetch(`http://127.0.0.1:${port}/v1/chromecast/play`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        host: '192.168.1.50',
+        url: `/v1/external/stream/${token}`,
+        title: 'Sample'
+      })
+    })
+    assert.equal(res.status, 200)
+    assert.ok(receivedPayload)
+    assert.equal(receivedPayload.url, `/v1/external/stream/${token}`)
+    assert.equal(receivedPayload.container, 'mp4')
+    assert.equal(receivedPayload.video, 'h264')
+    assert.equal(receivedPayload.audio, 'aac')
+    assert.equal(receivedPayload.height, 720)
+    assert.equal(receivedPayload.contentType, 'video/mp4')
+  } finally {
+    await new Promise((resolve) => server.close(resolve))
+  }
+})

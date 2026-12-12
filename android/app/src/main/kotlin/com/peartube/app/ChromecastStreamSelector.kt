@@ -233,15 +233,15 @@ internal object ChromecastStreamSelector {
     internal fun normalizeLocalRelayUrl(raw: String): String {
         val s = raw.trim()
         if (s.isEmpty() || s.startsWith("/")) return s
-        val parsed = runCatching { java.net.URL(s) }.getOrNull() ?: return s
-        val host = parsed.host.lowercase(Locale.ROOT)
-        val path = parsed.path.orEmpty()
+        if (!ExternalImageCache.isLoopbackUrl(s)) return s
+        val parsed = runCatching { java.net.URI(s) }.getOrNull() ?: return s
+        val path = parsed.rawPath.orEmpty()
         val isLocalApi = path.startsWith("/v1/discover/stream/") ||
             path.startsWith("/v1/external/stream/") ||
             path.startsWith("/v1/blob") ||
             path.startsWith("/media/")
-        if ((host == "127.0.0.1" || host == "localhost") && isLocalApi) {
-            val q = parsed.query?.takeIf { it.isNotEmpty() }?.let { "?$it" }.orEmpty()
+        if (isLocalApi) {
+            val q = parsed.rawQuery?.takeIf { it.isNotEmpty() }?.let { "?$it" }.orEmpty()
             return "$path$q"
         }
         return s

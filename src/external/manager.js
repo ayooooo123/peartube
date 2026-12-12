@@ -536,6 +536,7 @@ export function createExternalStreaming({
     saveToPearTube,
     openAcquireStream,
     proxyStream,
+    describeStreamToken: (token) => sessions.describeStreamToken(token),
     close,
     browseCatalog: (opts) => catalog.browse(opts),
     titleDetail: (id, opts) => catalog.titleDetail(id, opts),

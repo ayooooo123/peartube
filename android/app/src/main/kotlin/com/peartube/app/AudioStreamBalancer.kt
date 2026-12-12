@@ -159,18 +159,21 @@ internal object TrackMatchVerifier {
         "cover", "covers", "karaoke", "instrumental", "instrumentals",
         "stems", "stem", "clicktrack", "click track", "backing track", "multitrack",
         "acapella", "a cappella", "tutorial", "how to play", "lesson", "reaction",
-        "nightcore", "sped up", "slowed", "8d audio", "8-bit", "8 bit", "lullaby",
-        "remix", "remixes", "remixed", "mixed", "mix", "re-mix", "re mix", "rework", "reworked",
+        "nightcore", "sped up", "slowed", "8d audio", "8 bit", "lullaby",
+        "remix", "remixes", "remixed", "mixed", "mix", "re mix", "rework", "reworked",
         "beat edit", "club mix", "dub mix", "vip mix", "extended mix", "radio edit",
         "bootleg", "flip",
         "mashup", "medley", "parody", "tribute", "full album", "live", "concert",
         "unplugged", "acoustic", "demo", "demos", "reprise", "excerpt", "preview",
-        "snippet", "teaser", "orchestral", "symphonic", "string quartet", "lo-fi", "lofi",
+        "snippet", "teaser", "orchestral", "symphonic", "string quartet", "lo fi", "lofi",
     )
 
     private val NOISE_PARENS_RE = Regex(
-        """[\(\[][^\)\]]*(official|audio|video|lyric|remaster|explicit|clean|hd|hq|4k|feat\.?|ft\.?)[^\)\]]*[\)\]]""",
-        RegexOption.IGNORE_CASE,
+        """[\(\[][^\)\]]*[\)\]]""",
+    )
+    private val EDITION_NOISE_WORDS = setOf(
+        "official", "audio", "video", "lyric", "lyrics", "remaster", "remastered",
+        "explicit", "clean", "hd", "hq", "4k", "feat", "ft", "featuring",
     )
 
     private val TOKEN_SPLIT_RE = Regex("""[^\p{L}\p{N}]+""")
@@ -192,11 +195,18 @@ internal object TrackMatchVerifier {
         }
     }
 
+    private fun normalizePhraseSpace(raw: String): String =
+        TOKEN_SPLIT_RE.split(raw.lowercase(Locale.ROOT))
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .joinToString(" ")
+
     private fun stripNoiseParens(raw: String): String =
         NOISE_PARENS_RE.replace(raw) { m ->
-            val low = m.value.lowercase(Locale.ROOT)
-            val hasVariantMarker = UNWANTED_VARIANT_MARKERS.any { countWordPhrase(low, it) > 0 }
-            if (hasPartOrMovementMarker(m.value) || hasVariantMarker) m.value else " "
+            val norm = normalizePhraseSpace(m.value)
+            val hasVariantMarker = UNWANTED_VARIANT_MARKERS.any { countWordPhrase(norm, it) > 0 }
+            val hasNoiseWord = EDITION_NOISE_WORDS.any { countWordPhrase(norm, it) > 0 }
+            if (!hasPartOrMovementMarker(m.value) && !hasVariantMarker && hasNoiseWord) " " else m.value
         }
 
     internal fun cleanTitleForQuery(rawTitle: String): String {
@@ -271,8 +281,28 @@ internal object TrackMatchVerifier {
         return trimmed
     }
 
+    private fun stripTrailingChannelSuffixes(raw: String, targetNorm: String): String {
+        var s = stripChannelTopicSuffix(raw)
+            .lowercase(Locale.ROOT)
+            .trim()
+            .replace(Regex("""\s+"""), " ")
+        val suffixes = listOf(" topic", " official", " vevo", " music", " records")
+        while (true) {
+            var stripped = false
+            for (suffix in suffixes) {
+                if (s.endsWith(suffix) && s.length > suffix.length && !targetNorm.endsWith(suffix)) {
+                    s = s.substring(0, s.length - suffix.length).trimEnd()
+                    stripped = true
+                    break
+                }
+            }
+            if (!stripped) break
+        }
+        return s
+    }
+
     private fun normalizeArtistIdentity(raw: String): String =
-        stripNoiseParens(stripChannelTopicSuffix(raw))
+        stripChannelTopicSuffix(raw)
             .lowercase(Locale.ROOT)
             .trim()
             .replace(Regex("""\s+"""), " ")
@@ -308,36 +338,43 @@ internal object TrackMatchVerifier {
         candTitle: String,
         fullArtist: String,
         primaryArtist: String,
-        artistTokens: List<String>,
     ): String {
-        if (artistTokens.isEmpty()) return candTitle
         fun collectToks(s: String): List<String> =
             TOKEN_SPLIT_RE.split(stripNoiseParens(s.lowercase(Locale.ROOT)))
                 .map { it.trim() }
                 .filter { it.isNotEmpty() }
         val fullArtistTokens = collectToks(fullArtist)
         val primaryArtistTokens = collectToks(primaryArtist)
-        fun matchesArtist(toks: List<String>): Boolean {
+        val fullArtistId = normalizeArtistIdentity(fullArtist)
+        val primaryArtistId = normalizeArtistIdentity(primaryArtist)
+        if (fullArtistTokens.isEmpty() && primaryArtistTokens.isEmpty() && fullArtistId.isEmpty()) {
+            return candTitle
+        }
+        fun matchesArtist(rawSeg: String, toks: List<String>): Boolean {
+            val segId = normalizeArtistIdentity(rawSeg)
+            if ((fullArtistId.isNotEmpty() && segId == fullArtistId) ||
+                (primaryArtistId.isNotEmpty() && segId == primaryArtistId)
+            ) {
+                return true
+            }
             if (toks.isEmpty()) return false
-            fun exactMatch(expected: List<String>): Boolean =
-                expected.isNotEmpty() && toks.size == expected.size && expected.all { it in toks }
-            return exactMatch(fullArtistTokens) ||
-                exactMatch(primaryArtistTokens) ||
-                exactMatch(artistTokens)
+            return (fullArtistTokens.isNotEmpty() && toks == fullArtistTokens) ||
+                (primaryArtistTokens.isNotEmpty() && toks == primaryArtistTokens)
         }
         for (sep in TITLE_SEPARATORS) {
             val idx = candTitle.indexOf(sep)
             if (idx <= 0) continue
             val left = candTitle.substring(0, idx)
             val right = candTitle.substring(idx + sep.length)
-            // Compare all alphanumeric tokens (including single-letter numerals like I/V/X) so
-            // compound segments like "Bach: Suite I" or "Bach: I" are never stripped as artist text.
+            // Compare ordered token sequences with multiplicity (including single-letter
+            // numerals like I/V/X and repeated words like "The The") so segments like
+            // "Bach: I" or "The Remix" are never misidentified as a pure artist segment.
             val leftToks = collectToks(left)
-            if (matchesArtist(leftToks) && right.trim().isNotEmpty()) {
+            if (matchesArtist(left, leftToks) && right.trim().isNotEmpty()) {
                 return right.trim()
             }
             val rightToks = collectToks(right)
-            if (matchesArtist(rightToks) && left.trim().isNotEmpty()) {
+            if (matchesArtist(right, rightToks) && left.trim().isNotEmpty()) {
                 return left.trim()
             }
         }
@@ -394,48 +431,46 @@ internal object TrackMatchVerifier {
         val candArtistLow = cArtist.lowercase(Locale.ROOT)
         val combinedCandLow = "$cArtist $cTitle".lowercase(Locale.ROOT)
 
-        // 1. Artist check: compare exact whitespace-normalized identity first (preserving
-        // punctuation like "AC/DC" and "Simon & Garfunkel" while rejecting "DJ, V" against
-        // "DJ V"), then require a matching collaboration segment (exact segment match for
-        // single-token primary artists so "Simon & Garfunkel" cannot match "Paul Simon").
+        // 1. Artist check: gate on normalized identity (so punctuation-only artists like "!!!"
+        // are never bypassed), preserve artist qualifiers (never stripping arbitrary parens),
+        // and require exact full-artist identity or an exact normalized collaboration segment
+        // (allowing only recognized trailing channel suffixes like "- Topic", "Official", "VEVO").
         val primaryArtist = ExternalDiscoveryApi.extractPrimaryArtist(tArtist).ifBlank { tArtist }
         val artistTokens = meaningfulTokens(primaryArtist)
-        val primaryRawToks = TOKEN_SPLIT_RE.split(stripNoiseParens(primaryArtist.lowercase(Locale.ROOT)))
-            .map { it.trim() }
-            .filter { it.isNotEmpty() }
         val targetArtistId = normalizeArtistIdentity(tArtist)
-        if (artistTokens.isNotEmpty()) {
+        val primaryArtistId = normalizeArtistIdentity(primaryArtist)
+        if (targetArtistId.isNotEmpty() || primaryArtistId.isNotEmpty()) {
             val candArtistEmpty = cArtist.isEmpty()
             val rawHaystack = if (candArtistEmpty) combinedCandLow else stripChannelTopicSuffix(cArtist)
-            val artistHaystack = stripNoiseParens(rawHaystack.lowercase(Locale.ROOT))
+            val artistHaystack = rawHaystack.lowercase(Locale.ROOT)
             val candArtistId = normalizeArtistIdentity(rawHaystack)
-            val exactFullArtist = targetArtistId.isNotEmpty() && candArtistId == targetArtistId
-            val isSingleTokenArtist = artistTokens.size == 1
-            val required = if (artistTokens.size <= 3) artistTokens.size else ((artistTokens.size * 3) + 3) / 4
-            val segmentMatches = exactFullArtist || splitArtistSegments(artistHaystack, candArtistEmpty).any { seg ->
-                val toks = TOKEN_SPLIT_RE.split(seg).map { it.trim() }.filter { it.isNotEmpty() }
-                if (isSingleTokenArtist) {
-                    toks == primaryRawToks || (toks.size == 1 && toks[0] == artistTokens[0])
-                } else {
-                    val segSet = toks.toSet()
-                    artistTokens.count { it in segSet } >= required
-                }
-            }
+            val exactFullArtist = targetArtistId.isNotEmpty() && (
+                candArtistId == targetArtistId ||
+                    stripTrailingChannelSuffixes(candArtistId, targetArtistId) == targetArtistId
+                )
+            val segmentMatches = exactFullArtist || (
+                primaryArtistId.isNotEmpty() &&
+                    splitArtistSegments(artistHaystack, candArtistEmpty).any { seg ->
+                        stripTrailingChannelSuffixes(seg, primaryArtistId) == primaryArtistId
+                    }
+                )
             if (!segmentMatches) return false
         }
 
         // Strip artist prefix from both titles BEFORE checking variant markers so an artist name
         // containing a marker word (e.g. "Little Mix - Black Magic" or
         // "Little Mix feat. Jason Derulo - Secret Love Song") never masks "(Mix)".
-        val strippedTargetTitle = stripArtistFromCandTitle(tTitle, tArtist, primaryArtist, artistTokens)
-        val strippedCandTitle = stripArtistFromCandTitle(cTitle, tArtist, primaryArtist, artistTokens)
-        val strippedTargetLow = strippedTargetTitle.lowercase(Locale.ROOT)
-        val strippedCandLow = strippedCandTitle.lowercase(Locale.ROOT)
+        val strippedTargetTitle = stripArtistFromCandTitle(tTitle, tArtist, primaryArtist)
+        val strippedCandTitle = stripArtistFromCandTitle(cTitle, tArtist, primaryArtist)
+        val strippedTargetNorm = normalizePhraseSpace(strippedTargetTitle)
+        val strippedCandNorm = normalizePhraseSpace(strippedCandTitle)
+        val targetArtistNorm = normalizePhraseSpace(targetArtistLow)
+        val candArtistNorm = normalizePhraseSpace(candArtistLow)
         for (marker in UNWANTED_VARIANT_MARKERS) {
-            val titleUnwanted = countWordPhrase(strippedCandLow, marker) >
-                countWordPhrase(strippedTargetLow, marker)
-            val artistUnwanted = countWordPhrase(candArtistLow, marker) >
-                countWordPhrase(targetArtistLow, marker)
+            val titleUnwanted = countWordPhrase(strippedCandNorm, marker) !=
+                countWordPhrase(strippedTargetNorm, marker)
+            val artistUnwanted = countWordPhrase(candArtistNorm, marker) >
+                countWordPhrase(targetArtistNorm, marker)
             if (titleUnwanted || artistUnwanted) {
                 return false
             }

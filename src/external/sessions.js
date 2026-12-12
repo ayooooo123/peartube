@@ -71,6 +71,96 @@ export function createStreamSessions({ onRelease = null } = {}) {
     return entry
   }
 
+  function describeStreamToken(token) {
+    const entry = getActiveToken(token)
+    if (!entry) return null
+    const r = entry.resolved || {}
+    const cand = entry.meta?.candidate || {}
+    const hls =
+      r.kind === 'hls-ts' || /\.m3u8(?:$|[?#&])/i.test(String(r.playlistUrl || r.url || ''))
+    const rawName = String(r.filename || cand.filename || cand.title || r.url || '').toLowerCase()
+    const hint = [
+      cand.title,
+      cand.codec,
+      cand.resolution,
+      ...(Array.isArray(cand.badges) ? cand.badges : []),
+      r.filename
+    ]
+      .filter(Boolean)
+      .join(' ')
+      .toLowerCase()
+    const container = hls
+      ? 'ts'
+      : /\.mp4\b|\.m4v\b|\.m4a\b/.test(rawName)
+        ? 'mp4'
+        : /\.webm\b/.test(rawName)
+          ? 'webm'
+          : /\.mkv\b/.test(rawName)
+            ? 'mkv'
+            : /\.mov\b/.test(rawName)
+              ? 'mov'
+              : /\.ts\b|\.m2ts\b/.test(rawName)
+                ? 'ts'
+                : ''
+    const video = /\b(hevc|h\.?265|x265|hvc1|hev1)\b/.test(hint)
+      ? 'hevc'
+      : /\b(av1|av01)\b/.test(hint)
+        ? 'av1'
+        : /\b(vp9|vp09)\b/.test(hint)
+          ? 'vp9'
+          : /\b(h\.?264|x264|avc1?)\b/.test(hint) || hls
+            ? 'h264'
+            : ''
+    const audio = /\b(dts|truehd)\b/.test(hint)
+      ? 'dts'
+      : /\b(eac3|e-ac-3|ddp|dd\+)\b/.test(hint)
+        ? 'eac3'
+        : /\b(ac3|ac-3|dd5\.1)\b/.test(hint)
+          ? 'ac3'
+          : /\bopus\b/.test(hint)
+            ? 'opus'
+            : /\bflac\b/.test(hint)
+              ? 'flac'
+              : /\bmp3\b/.test(hint)
+                ? 'mp3'
+                : /\b(aac|mp4a)\b/.test(hint) || hls
+                  ? 'aac'
+                  : ''
+    const height = /\b(2160p|4k|uhd)\b/.test(hint)
+      ? 2160
+      : /\b1080p\b/.test(hint)
+        ? 1080
+        : /\b720p\b/.test(hint)
+          ? 720
+          : /\b480p\b/.test(hint)
+            ? 480
+            : Number(cand.height) || 0
+    const contentType = hls
+      ? 'application/vnd.apple.mpegurl'
+      : container === 'mp4'
+        ? 'video/mp4'
+        : container === 'webm'
+          ? 'video/webm'
+          : container === 'mkv'
+            ? 'video/x-matroska'
+            : ''
+    const directUrl = hls
+      ? String(r.playlistUrl || r.url || '')
+      : r.kind === 'http' && r.url && !Object.keys(r.headers || {}).length
+        ? String(r.url)
+        : ''
+    return {
+      url: directUrl,
+      streamUrl: `/v1/external/stream/${token}`,
+      container,
+      video,
+      audio,
+      height,
+      hls,
+      contentType
+    }
+  }
+
   function getPrewarmed(key) {
     if (!key) return null
     const hit = prewarmCache.get(key)
@@ -122,6 +212,7 @@ export function createStreamSessions({ onRelease = null } = {}) {
     getCachedCandidatesForId,
     registerToken,
     getActiveToken,
+    describeStreamToken,
     getPrewarmed,
     rememberPrewarmed,
     deletePrewarm,

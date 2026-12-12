@@ -80,6 +80,7 @@ pub struct FloatingPipHandle {
 }
 
 pub struct FloatingPipPlayer {
+    focus: FocusHandle,
     play: Entity<PlayScreen>,
     parent: WeakEntity<PearTube>,
     main_window: AnyWindowHandle,
@@ -156,7 +157,10 @@ impl FloatingPipPlayer {
                 _ => {}
             }
         });
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
         FloatingPipPlayer {
+            focus,
             play,
             parent,
             main_window,
@@ -312,6 +316,7 @@ impl Render for FloatingPipPlayer {
 
         div()
             .id("floating-pip-root")
+            .track_focus(&self.focus)
             .relative()
             .size_full()
             .rounded(px(14.))

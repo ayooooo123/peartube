@@ -271,29 +271,71 @@ fn downloads_dir() -> Result<PathBuf, String> {
     Ok(dir)
 }
 
+pub enum DownloadSource {
+    P2p(MediaOpenReq),
+    Http(String),
+}
+
+pub fn download_source(entry: &Entry) -> Option<DownloadSource> {
+    // The HRPC worklet does not run a blob HTTP server. mediaOpen resolves the key.
+    if is_p2p_entry(entry) {
+        return Some(DownloadSource::P2p(MediaOpenReq {
+            kind: "p2p".into(),
+            key: entry.key.clone(),
+            blobs: String::new(),
+            blob_spec: Bytes::new(),
+            purpose: "download".into(),
+        }));
+    }
+    if entry.stream_url.trim().is_empty() {
+        return None;
+    }
+    Some(DownloadSource::Http(entry.download_url.as_ref().unwrap_or(&entry.stream_url).clone()))
+}
+
 /// Streams a P2P entry directly over HRPC `mediaOpen` + `mediaRead` into `~/Downloads/`.
 pub fn download_p2p_entry(
-    entry: &Entry,
+    request: MediaOpenReq,
+    title: &str,
     downloaded: &Arc<AtomicU64>,
     cancel: &Arc<AtomicBool>,
     attempt: u64,
     cancel_notify: &Arc<tokio::sync::Notify>,
 ) -> Result<PathBuf, String> {
     let w = worker()?;
-    let opened = w.media_open_blocking(MediaOpenReq {
-        kind: "p2p".into(),
-        key: entry.key.clone(),
-        blobs: String::new(),
-        blob_spec: Bytes::new(),
-        purpose: "download".into(),
-    })?;
     let dir = downloads_dir()?;
+    let opened = w.media_open_blocking(request)?;
     let filename = if opened.suggested_filename.is_empty() {
-        format!("{}.mkv", entry.title.trim())
+        format!("{}.mkv", title.trim())
     } else {
         opened.suggested_filename.clone()
     };
-    let final_path = unique_download_path(&dir, &filename);
+    let result = write_p2p_download(&dir, &filename, opened.size, downloaded, cancel, attempt, |on_chunk| {
+        w.media_read_stream_blocking(
+            MediaReadReq {
+                handle: opened.handle,
+                offset: 0,
+                length: opened.size.max(0) as u64,
+            },
+            cancel,
+            cancel_notify,
+            on_chunk,
+        )
+    });
+    w.media_close_async(opened.handle);
+    result
+}
+
+fn write_p2p_download(
+    dir: &std::path::Path,
+    filename: &str,
+    size: i64,
+    downloaded: &AtomicU64,
+    cancel: &AtomicBool,
+    attempt: u64,
+    read: impl FnOnce(&mut dyn FnMut(&[u8]) -> Result<bool, String>) -> Result<(), String>,
+) -> Result<PathBuf, String> {
+    let final_path = unique_download_path(dir, filename);
     // Attempt-exclusive partial path: `{name}.part-{attempt}`. Never shared with a concurrent or
     // retried attempt, so a cancel can only ever remove its own partial (#4).
     let file_name = final_path
@@ -302,38 +344,21 @@ pub fn download_p2p_entry(
         .unwrap_or("media.mkv");
     let part_path = dir.join(format!("{file_name}.part-{attempt}"));
 
-    let mut file = std::fs::File::create_new(&part_path).map_err(|e| {
-        w.media_close_async(opened.handle);
-        format!("Cannot create {}: {e}", part_path.display())
-    })?;
+    let mut file = std::fs::File::create_new(&part_path)
+        .map_err(|e| format!("Cannot create {}: {e}", part_path.display()))?;
     let mut written = 0u64;
-    let res = w.media_read_stream_blocking(
-        MediaReadReq {
-            handle: opened.handle,
-            offset: 0,
-            length: if opened.size > 0 {
-                opened.size as u64
-            } else {
-                0
-            },
-        },
-        cancel,
-        cancel_notify,
-        |chunk| {
-            if cancel.load(Ordering::Acquire) {
-                return Err("cancelled".into());
-            }
-            file.write_all(chunk)
-                .map_err(|e| format!("Write download failed: {e}"))?;
-            written = written.saturating_add(chunk.len() as u64);
-            downloaded.store(written, Ordering::Relaxed);
-            Ok(true)
-        },
-    );
-    w.media_close_async(opened.handle);
+    let res = read(&mut |chunk| {
+        if cancel.load(Ordering::Acquire) {
+            return Err("cancelled".into());
+        }
+        file.write_all(chunk).map_err(|e| format!("Write download failed: {e}"))?;
+        written = written.saturating_add(chunk.len() as u64);
+        downloaded.store(written, Ordering::Relaxed);
+        Ok(true)
+    });
     drop(file);
 
-    if let Err(err) = res.and_then(|_| verify_p2p_download_size(opened.size, written)) {
+    if let Err(err) = res.and_then(|_| verify_p2p_download_size(size, written)) {
         remove_partial(&part_path);
         return Err(err);
     }
@@ -357,6 +382,65 @@ fn verify_p2p_download_size(known_size: i64, written: u64) -> Result<(), String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keyed_download_without_blob_server_opens_by_key() {
+        let entry = Entry { key: "imdb:tt0111161".into(), ..Entry::default() };
+        let Some(DownloadSource::P2p(req)) = download_source(&entry) else {
+            panic!("HRPC channel downloads must not require a loopback URL");
+        };
+        assert_eq!(req.kind, "p2p");
+        assert_eq!(req.key, entry.key);
+        assert_eq!(req.purpose, "download");
+    }
+
+    #[test]
+    fn download_rejects_missing_and_non_library_references_and_preserves_http() {
+        for key in ["", "  ", "external:1", "discover-song:1", "http://127.0.0.1/foo"] {
+            assert!(download_source(&Entry { key: key.into(), ..Entry::default() }).is_none());
+        }
+        let mut entry = Entry {
+            key: "external:1".into(),
+            stream_url: "http://127.0.0.1:8174/v1/external/stream".into(),
+            ..Entry::default()
+        };
+        assert!(matches!(download_source(&entry), Some(DownloadSource::Http(url)) if url == entry.stream_url));
+        entry.download_url = Some("http://127.0.0.1:8174/v1/external/file".into());
+        assert!(matches!(download_source(&entry), Some(DownloadSource::Http(url)) if Some(&url) == entry.download_url.as_ref()));
+    }
+
+    #[test]
+    fn pending_p2p_cancel_rejects_late_bytes_and_leaves_no_file() {
+        use std::sync::mpsc::sync_channel;
+        use std::time::Duration;
+
+        let dir = std::env::temp_dir().join(format!("pt-pending-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let cancel = AtomicBool::new(false);
+        let downloaded = AtomicU64::new(0);
+        let (ready, pending) = sync_channel(0);
+        let (resume, late) = sync_channel(0);
+        std::thread::scope(|scope| {
+            let (path, count, flag) = (&dir, &downloaded, &cancel);
+            let writer = scope.spawn(move || {
+                write_p2p_download(path, "clip.mkv", 6, count, flag, 1, |chunk| {
+                    chunk(b"abc")?;
+                    ready.send(()).unwrap();
+                    late.recv_timeout(Duration::from_secs(5)).unwrap();
+                    chunk(b"def")?;
+                    Ok(())
+                })
+            });
+            pending.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(std::fs::read(dir.join("clip.mkv.part-1")).unwrap(), b"abc");
+            cancel.store(true, Ordering::Release);
+            resume.send(()).unwrap();
+            assert_eq!(writer.join().unwrap().unwrap_err(), "cancelled");
+        });
+        assert_eq!(downloaded.load(Ordering::Relaxed), 3);
+        assert!(std::fs::read_dir(&dir).unwrap().next().is_none());
+        std::fs::remove_dir(dir).unwrap();
+    }
 
     #[test]
     fn verify_p2p_download_size_requires_exact_length_and_rejects_unknown() {

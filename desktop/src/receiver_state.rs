@@ -19,7 +19,7 @@ use peartube::playback::CODECS;
 use peartube::settings::Settings;
 use peartube::soundfont;
 use peartube::state_file::load_json_state;
-use peartube::worker::{DATA_DIR, Entry};
+use peartube::worker::Entry;
 use player::{AppleBackend, AudioOutputMode, Event, Player, PlayerOptions, State};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -522,7 +522,7 @@ pub struct TvSourcesPickerState {
     pub meta: PlayTargetMeta,
     pub loading: bool,
     pub resolving_id: Option<String>,
-    pub saving_id: Option<String>,
+    pub requests: peartube::external_api::PickerRequests,
     pub result: Option<ExternalSearchResult>,
     pub error: Option<SharedString>,
     pub notice: Option<SharedString>,
@@ -607,8 +607,11 @@ pub struct TvWatchProgress {
     pub updated_at: u64,
 }
 
-pub fn load_watch_history() -> HashMap<String, TvWatchProgress> {
-    let path = DATA_DIR.join("watch-history.json");
+pub fn load_watch_history(dir: &std::path::Path, locked: bool) -> HashMap<String, TvWatchProgress> {
+    if locked {
+        return HashMap::new();
+    }
+    let path = dir.join("watch-history.json");
     match load_json_state(&path) {
         Ok(Some(map)) => map,
         _ => HashMap::new(),
@@ -807,12 +810,17 @@ impl TvMusicPlayer {
     }
 
     pub fn pause_for_video(&mut self) {
+        // Ended can already be queued when the decoder reports playing=false.
+        self.paused_for_video = true;
         if let Some(p) = &self.player
             && p.state().playing
         {
             p.pause();
-            self.paused_for_video = true;
         }
+    }
+
+    pub fn accepts_ended(&self, generation: u32) -> bool {
+        self.generation == generation && !self.paused_for_video
     }
 
     pub fn advance(&mut self, delta: isize) -> Option<UnboundedReceiver<Event>> {
@@ -856,6 +864,34 @@ impl TvMusicPlayer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn locked_receiver_restart_hides_history_and_keeps_recovery_bytes() {
+        let dir = std::env::temp_dir().join(format!("receiver-history-{}-{}", std::process::id(), now_epoch_ms()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("watch-history.json");
+        let data = br#"{"episode":{"entryKey":"episode","id":"v","positionMs":80,"durationMs":100,"updatedAt":4}}"#;
+        std::fs::write(&path, data).unwrap();
+        assert_eq!(load_watch_history(&dir, false)["episode"].position_ms, 80);
+        assert!(load_watch_history(&dir, true).is_empty());
+        assert_eq!(std::fs::read(&path).unwrap(), data);
+        std::fs::write(&path, b"interrupted").unwrap();
+        assert!(load_watch_history(&dir, true).is_empty());
+        assert_eq!(std::fs::read(&path).unwrap(), b"interrupted");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn video_claims_music_even_if_decoder_has_already_stopped() {
+        let mut music = TvMusicPlayer::default();
+        let generation = music.generation;
+        assert!(music.accepts_ended(generation));
+        music.pause_for_video();
+        assert!(!music.accepts_ended(generation));
+        music.toggle_play();
+        assert!(music.accepts_ended(generation));
+        assert!(!music.accepts_ended(generation.wrapping_sub(1)));
+    }
 
     #[test]
     fn provider_replacements_require_an_idle_loaded_snapshot() {

@@ -38,7 +38,7 @@ pub struct ExternalSettingsState {
     pub config: Option<ExternalConfig>,
     /// Monotonic load/apply sequence: bumped by every config load and every manual mutation
     /// (add/remove/save). A stale in-flight load only applies while its captured seq is current.
-    pub load_seq: u64,
+    load_seq: u64,
     pub loading: bool,
     pub busy: bool,
     pub notice: Option<SharedString>,
@@ -152,9 +152,6 @@ impl ExternalSettingsState {
     }
 
     pub fn sync_from_config(&mut self, cfg: ExternalConfig, window: &mut Window, cx: &mut Context<PearTube>) {
-        // Apply unconditionally: the caller (load_external_config) already gates stale loads on
-        // load_seq, and manual mutations are always the latest state, so there is no revision
-        // number to compare here.
         self.bridge_enabled = cfg.usenet.bridge.enabled;
         if !cfg.usenet.bridge.bridge_type.is_empty() {
             self.bridge_type = cfg.usenet.bridge.bridge_type.clone();
@@ -294,8 +291,13 @@ fn usenet_add_list(config: Option<&ExternalConfig>, new_row: Value) -> Result<Ve
     Ok(list)
 }
 
-/// A config-load response applies only when nothing newer (a manual mutation or a subsequent
-/// load) has bumped the sequence since the request was issued.
+// Form-local counters repeat after Settings closes and reopens.
+fn next_request() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 fn should_apply_load(captured_seq: u64, current_seq: u64) -> bool {
     captured_seq == current_seq
 }
@@ -434,9 +436,17 @@ impl PearTube {
             return;
         };
         let seq = if let Screen::Settings(form) = &mut self.screen {
-            form.external.load_seq = form.external.load_seq.wrapping_add(1);
+            if form.external.busy {
+                return;
+            }
+            form.external.load_seq = next_request();
             form.external.loading = true;
             form.external.error = None;
+            if self.external_patch_pending {
+                // The old form's PATCH must commit before this form reads its rows.
+                cx.notify();
+                return;
+            }
             form.external.load_seq
         } else {
             return;
@@ -451,13 +461,10 @@ impl PearTube {
             };
             let _ = this.update_in(cx, |this, window, cx| {
                 if let Screen::Settings(form) = &mut this.screen {
-                    form.external.loading = false;
-                    // Reject a stale load: a manual mutation (or a newer load) bumped load_seq
-                    // while this request was in flight.
                     if !should_apply_load(seq, form.external.load_seq) {
-                        cx.notify();
                         return;
                     }
+                    form.external.loading = false;
                     match outcome {
                         Ok(cfg) => form.external.sync_from_config(cfg, window, cx),
                         Err(err) => form.external.error = Some(err.into()),
@@ -484,13 +491,17 @@ impl PearTube {
             }
             return;
         };
-        if let Screen::Settings(form) = &mut self.screen {
-            // A manual mutation supersedes any in-flight config load.
-            form.external.load_seq = form.external.load_seq.wrapping_add(1);
-            form.external.busy = true;
-            form.external.error = None;
-            form.external.notice = None;
+        let Screen::Settings(form) = &mut self.screen else { return };
+        let ext = &mut form.external;
+        if self.external_patch_pending || ext.busy || ext.loading || ext.config.is_none() {
+            return;
         }
+        self.external_patch_pending = true;
+        let seq = next_request();
+        ext.load_seq = seq;
+        ext.busy = true;
+        ext.error = None;
+        ext.notice = None;
         cx.notify();
 
         cx.spawn_in(window, async move |this, cx| {
@@ -500,7 +511,12 @@ impl PearTube {
                 Err(err) => Err(err),
             };
             let _ = this.update_in(cx, |this, window, cx| {
+                this.external_patch_pending = false;
                 if let Screen::Settings(form) = &mut this.screen {
+                    if !should_apply_load(seq, form.external.load_seq) {
+                        this.load_external_config(window, cx);
+                        return;
+                    }
                     form.external.busy = false;
                     match outcome {
                         Ok(cfg) => {
@@ -531,11 +547,15 @@ impl PearTube {
         let Some(client) = self.api_client() else {
             return;
         };
-        if let Screen::Settings(form) = &mut self.screen {
-            form.external.busy = true;
-            form.external.error = None;
-            form.external.notice = None;
+        let Screen::Settings(form) = &mut self.screen else { return };
+        if form.external.busy || form.external.loading {
+            return;
         }
+        let seq = next_request();
+        form.external.load_seq = seq;
+        form.external.busy = true;
+        form.external.error = None;
+        form.external.notice = None;
         cx.notify();
 
         cx.spawn(async move |this, cx| {
@@ -546,6 +566,9 @@ impl PearTube {
             };
             let _ = this.update(cx, |this, cx| {
                 if let Screen::Settings(form) = &mut this.screen {
+                    if !should_apply_load(seq, form.external.load_seq) {
+                        return;
+                    }
                     form.external.busy = false;
                     match outcome {
                         Ok(reply) if reply.ok => {
@@ -1757,6 +1780,22 @@ mod tests {
         assert_eq!(list[0]["priority"], 1, "existing priority survives serialization");
         assert_eq!(list[1]["priority"], 2);
         assert_eq!(list[2]["name"], "C", "new provider appended last");
+    }
+
+    #[test]
+    fn reopened_form_keeps_new_rows_after_old_load_and_patch() {
+        let old_load = super::next_request();
+        let old_patch = super::next_request();
+        let current = super::next_request();
+        let mut config = None;
+        for (request, id) in [(current, "new"), (old_patch, "old"), (old_load, "older")] {
+            if should_apply_load(request, current) {
+                config = Some(serde_json::from_value(json!({"debrid": [{"id": id}]})).unwrap());
+            }
+        }
+        let rows = debrid_add_list(config.as_ref(), json!({"name":"next"})).unwrap();
+        assert_eq!(rows[0]["id"], "new");
+        assert_eq!(rows[1]["name"], "next");
     }
 
     #[test]

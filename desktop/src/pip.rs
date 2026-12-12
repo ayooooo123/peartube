@@ -22,6 +22,58 @@ use crate::play::{PlayEvent, PlayScreen};
 use crate::theme::{BRAND, BRAND_HOVER, PEARL, PEARL_INK, float_edge, over_video_edge};
 use crate::video_queue::VideoQueueSnapshot;
 
+pub(crate) fn window_options(bounds: Bounds<Pixels>, bound: bool, existing: bool, music: bool) -> WindowOptions {
+    let (width, height) = if bound { (px(384.), px(216.)) } else { (px(416.), px(234.)) };
+    let bottom = if !existing && bound && music { px(98.) } else { px(24.) };
+    let x = (bounds.origin.x + bounds.size.width - width - px(24.)).max(bounds.origin.x + px(16.));
+    let y = (bounds.origin.y + bounds.size.height - height - bottom).max(bounds.origin.y + px(48.));
+    // A live handoff needs an NSPanel even when bound: macOS would tab a normal window.
+    let floating = existing || !bound;
+    WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(x, y), size(width, height)))),
+        titlebar: None,
+        focus: false,
+        show: true,
+        kind: if floating { WindowKind::Floating } else { WindowKind::Normal },
+        is_movable: true,
+        app_owns_titlebar_drag: true,
+        is_resizable: floating,
+        is_minimizable: false,
+        window_background: WindowBackgroundAppearance::Transparent,
+        window_min_size: Some(size(px(288.), px(162.))),
+        app_id: Some("com.peartube.app.pip".into()),
+        ..Default::default()
+    }
+}
+
+pub(crate) fn commit_handoff<W, V, E>(
+    window: Result<W, E>,
+    view: Option<V>,
+    commit: impl FnOnce(W, V),
+) -> Result<(), String> {
+    let (Ok(window), Some(view)) = (window, view) else {
+        return Err("Failed to open the floating player window.".to_string());
+    };
+    commit(window, view);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::commit_handoff;
+
+    #[test]
+    fn live_pip_handoff_needs_both_window_and_view_before_reparenting() {
+        let mut owner = ("main", "live");
+        for (window, view) in [(Err(()), Some("live")), (Ok("pip"), None)] {
+            assert!(commit_handoff(window, view, |w, v| owner = (w, v)).is_err());
+            assert_eq!(owner, ("main", "live"));
+        }
+        commit_handoff(Ok::<_, ()>("pip"), Some("live"), |w, v| owner = (w, v)).unwrap();
+        assert_eq!(owner, ("pip", "live"));
+    }
+}
+
 pub struct FloatingPipHandle {
     pub window: WindowHandle<Root>,
     pub view: Entity<FloatingPipPlayer>,

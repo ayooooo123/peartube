@@ -52,8 +52,8 @@ use crate::cast_screen::CastSheetForm;
 use crate::catalog::{ArtistGroup, Catalog, TrackRow, VideoTile, build_catalog, is_music_entry, is_saved};
 use crate::catalog_shelves::WatchedTitleMeta;
 use crate::liked_songs::{
-    SavedSongRecord, canonical_song_id, load_liked_songs, load_recent_songs, record_recent,
-    restore_liked, save_liked_songs, save_recent_songs, toggle_liked,
+    SavedSongRecord, SongVault, canonical_song_id, load_liked_songs, load_recent_songs, record_recent,
+    restore_liked, save_collection, toggle_liked,
 };
 pub use crate::mini_drag::MiniCorner;
 use crate::mini_drag::{
@@ -437,6 +437,7 @@ pub struct PearTube {
     pub external_catalog: ExternalCatalogState,
     pub sources_picker: Option<SourcesPickerState>,
     pub(crate) sources_picker_seq: u64,
+    pub(crate) external_patch_pending: bool,
     pub external_play_busy: bool,
     pub(crate) external_play_busy_owner: Option<u64>,
     pub(crate) external_play_busy_seq: u64,
@@ -461,6 +462,7 @@ pub struct PearTube {
     pub cmdk_open: bool,
     pub home_hero_index: usize,
     pub home_scope: HomeScope,
+    song_vault: Option<SongVault>,
     pub liked_songs: Vec<SavedSongRecord>,
     pub recent_songs: Vec<SavedSongRecord>,
     pub liked_filter: Entity<InputState>,
@@ -1036,6 +1038,7 @@ impl PearTube {
             external_catalog: ExternalCatalogState::default(),
             sources_picker: None,
             sources_picker_seq: 0,
+            external_patch_pending: false,
             external_play_busy: false,
             external_play_busy_owner: None,
             external_play_busy_seq: 0,
@@ -1065,6 +1068,7 @@ impl PearTube {
             cmdk_open: false,
             home_hero_index: 0,
             home_scope: HomeScope::All,
+            song_vault: None,
             liked_songs,
             recent_songs,
             liked_filter: inputs.liked_filter,
@@ -2535,7 +2539,7 @@ impl PearTube {
         force_sync: bool,
         cx: &mut Context<Self>,
     ) {
-        if duration_ms == 0 {
+        if duration_ms == 0 || (self.vault.configured && self.vault.locked) {
             return;
         }
         let clean_key = entry_key.trim().to_string();
@@ -2679,6 +2683,9 @@ impl PearTube {
     }
 
     fn open_current_music_track(&mut self, start_pos_ms: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if self.vault.configured && self.vault.locked {
+            return;
+        }
         self.close_video_for_music(window, cx);
         let api_base = self.status.as_ref().and_then(|s| s.api_url.as_deref());
         self.music_queue.refresh_entries(&self.entries, api_base);
@@ -2701,9 +2708,15 @@ impl PearTube {
         self.save_music_queue_background();
         self.push_music_state_to_account(true, cx);
 
-        if let Some(rec) = track.to_saved_song_record() {
+        if !self.vault_busy && (!self.vault.configured || self.song_vault.is_some())
+            && let Some(rec) = track.to_saved_song_record()
+        {
             record_recent(&mut self.recent_songs, rec);
-            save_recent_songs(&self.recent_songs);
+            if let Err(e) = save_collection(&self.ui_writer, &self.vault, self.song_vault.as_ref(),
+                &DATA_DIR, "recent-songs.json", &self.recent_songs)
+            {
+                self.vault_error = Some(e.into());
+            }
         }
 
         let warm_key = track.entry.key.clone();
@@ -2863,8 +2876,15 @@ impl PearTube {
     }
 
     pub fn toggle_like_record(&mut self, record: SavedSongRecord, cx: &mut Context<Self>) -> bool {
+        if self.vault_busy || (self.vault.configured && (self.vault.locked || self.song_vault.is_none())) {
+            return false;
+        }
         let (added, removed) = toggle_liked(&mut self.liked_songs, record);
-        save_liked_songs(&self.liked_songs);
+        if let Err(e) = save_collection(&self.ui_writer, &self.vault, self.song_vault.as_ref(),
+            &DATA_DIR, "liked-songs.json", &self.liked_songs)
+        {
+            self.fail(e, cx);
+        }
         if added {
             self.liked_undo = None;
             self.liked_undo_dismiss_task = None;
@@ -2915,8 +2935,15 @@ impl PearTube {
     }
 
     pub fn restore_liked_song(&mut self, record: SavedSongRecord, cx: &mut Context<Self>) {
+        if self.vault_busy || (self.vault.configured && (self.vault.locked || self.song_vault.is_none())) {
+            return;
+        }
         restore_liked(&mut self.liked_songs, record);
-        save_liked_songs(&self.liked_songs);
+        if let Err(e) = save_collection(&self.ui_writer, &self.vault, self.song_vault.as_ref(),
+            &DATA_DIR, "liked-songs.json", &self.liked_songs)
+        {
+            self.fail(e, cx);
+        }
         self.liked_undo = None;
         self.liked_undo_dismiss_task = None;
         cx.notify();
@@ -5930,12 +5957,9 @@ impl PearTube {
         .detach();
     }
 
-    /// Deletes plaintext personal caches and persists the vaulted setting. The deletion runs
-    /// through the same serialized UI writer as the background saves and only returns once the
-    /// purge completes, so a queued plaintext save can never resurrect the files after success.
-    fn purge_plaintext_personal_files(&mut self) -> Result<(), String> {
-        self.ui_writer.purge_personal(&DATA_DIR)?;
-        self.settings.save_for_vault(true)
+    fn check_local_recovery(&self) -> Result<(), String> {
+        self.ui_writer.check_pending(&DATA_DIR)?;
+        Settings::require_migrated(&DATA_DIR.join("settings.json"))
     }
 
     /// Offloads the frequent (5 s audio tick) music-state write to the background writer instead
@@ -5945,7 +5969,57 @@ impl PearTube {
         self.ui_writer.save_personal_json(&self.vault, &DATA_DIR, "music-state.json", &self.music_queue);
     }
 
+    fn migrate_unlocked(&mut self, key: SongVault, cx: &mut Context<Self>) {
+        use crate::state_persistence::vault_migration::Migration;
+        self.vault_busy = true;
+        let plan = Migration::capture_desktop(&self.ui_writer, &DATA_DIR, &self.vault, self.vault_epoch, |raw| {
+            let queue: MusicQueue = serde_json::from_value(raw).map_err(|e| e.to_string())?;
+            Ok(queue.to_account_music_state(queue.saved_position_ms))
+        }).and_then(|mut plan| {
+            key.check_existing(&DATA_DIR)?;
+            for c in &self.discover_creators {
+                plan.add_creator(json!({"source":c.source, "id":c.id, "name":c.name, "url":c.url, "handle":c.handle}))?;
+            }
+            Ok(plan)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = async { plan?.transfer(worker()?).await }.await;
+            let _ = this.update(cx, |this, cx| {
+                this.vault_busy = false;
+                let result = result.and_then(|confirmed| confirmed.finish_desktop(
+                    &this.ui_writer, &DATA_DIR, &this.vault, this.vault_epoch, &key,
+                ));
+                match result {
+                    Ok(songs) => {
+                        let [liked, recent] = songs.collections;
+                        this.liked_songs = liked;
+                        this.recent_songs = recent;
+                        this.song_vault = Some(key);
+                        this.vault_error = songs.recovery_warning.map(Into::into);
+                        if let Some(warning) = songs.recovery_warning {
+                            this.show_notice(warning.into(), cx);
+                        } else {
+                            this.show_notice("Vault unlocked. Local migration confirmed.".into(), cx);
+                            this.sync_from_account(cx);
+                        }
+                    }
+                    Err(e) => this.vault_error = Some(e.into()),
+                }
+                cx.notify();
+            });
+        }).detach();
+    }
+
     fn clear_personal_memory_on_lock(&mut self) {
+        self.song_vault = None;
+        self.recent_songs.clear();
+        self.liked_songs.clear();
+        self.liked_undo = None;
+        self.liked_undo_dismiss_task = None;
+        self.music_tick = None;
+        self.music_audio.close();
+        self.music_state = PlayerState::default();
+        self.music_queue = MusicQueue::default();
         self.watch_history.clear();
         self.visited_shelves.clear();
         self.synced_album_art.clear();
@@ -5969,23 +6043,38 @@ impl PearTube {
         self.vault_error = None;
         cx.notify();
 
-        let snapshot_sources = self.settings.sources.clone();
-        let snapshot_meta = self.settings.meta_sources.clone();
-        let snapshot_watch = self.watch_history.clone();
-        let snapshot_shelves = self.visited_shelves.clone();
-        let snapshot_creators = self.discover_creators.clone();
-        let snapshot_net = (
-            self.settings.private_routing,
-            self.settings.relay_through.clone(),
-            self.settings.bootstrap.clone(),
-        );
-
+        if self.vault.configured || self.settings.vault_exists_on_disk() {
+            self.vault_busy = false;
+            self.vault_error = Some("A vault already exists. Unlock it instead.".into());
+            return;
+        }
+        if let Err(e) = self.ui_writer.drain() {
+            self.vault_busy = false;
+            self.vault_error = Some(e.into());
+            return;
+        }
         cx.spawn_in(window, async move |this, cx| {
             let key_res = run_blocking(|| {
-                let mut vmk_hex = keychain::generate_vmk_hex()?;
-                if let Err(err) = keychain::save_key(vmk_hex.as_bytes()) {
+                let stored = keychain::has_stored_key();
+                let mut vmk_hex = if stored {
+                    String::from_utf8(keychain::load_key("Resume PearTube vault setup")?).map_err(|e| {
+                        keychain::zeroize_bytes(&mut e.into_bytes());
+                        "Invalid stored vault key"
+                    })?
+                } else {
+                    keychain::generate_vmk_hex()?
+                };
+                vmk_hex.make_ascii_lowercase();
+                let result = if vmk_hex.len() != 64 || !vmk_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    Err("Invalid stored vault key".into())
+                } else {
+                    SongVault::new(&vmk_hex).check_existing(&DATA_DIR).and_then(|()| {
+                        if stored { Ok(()) } else { keychain::save_key(vmk_hex.as_bytes()) }
+                    })
+                };
+                if let Err(e) = result {
                     keychain::zeroize_string(&mut vmk_hex);
-                    return Err(err);
+                    return Err(e);
                 }
                 Ok::<String, String>(vmk_hex)
             })
@@ -6003,117 +6092,17 @@ impl PearTube {
                 }
             };
 
-            let setup_res = match worker() {
-                Ok(w) => {
-                    let res = w
-                        .vault_setup(json!({
-                            "vmkHex": vmk_hex.as_str(),
-                            "slotKind": "keychain",
-                            "slotLabel": "macOS Keychain",
-                        }))
-                        .await;
-                    if res.is_ok() {
-                        // Migrate existing personal state into the encrypted Private Account Autobee
-                        // before purging plaintext local JSON caches.
-                        let now_ms = now_epoch_ms();
-                        for src in &snapshot_sources {
-                            let k = src.key.to_ascii_lowercase();
-                            if k.len() == 64 {
-                                let _ = w
-                                    .account_put(
-                                        &format!("source:{k}"),
-                                        json!({
-                                            "key": k,
-                                            "kind": "channel",
-                                            "alias": src.alias,
-                                            "addedAt": now_ms,
-                                        }),
-                                    )
-                                    .await;
-                            }
-                        }
-                        for raw_meta in &snapshot_meta {
-                            if let Some(k) = normalize_meta_key(raw_meta) {
-                                let _ = w
-                                    .account_put(
-                                        &format!("meta:{k}"),
-                                        json!({
-                                            "key": k,
-                                            "uri": format!("peartube://meta/{k}"),
-                                            "addedAt": now_ms,
-                                        }),
-                                    )
-                                    .await;
-                            }
-                        }
-                        for prog in snapshot_watch.values() {
-                            if !prog.entry_key.is_empty() && prog.duration_ms > 0 {
-                                let _ = w
-                                    .account_put(
-                                        &format!("watch:{}", prog.entry_key),
-                                        json!({
-                                            "key": prog.entry_key,
-                                            "id": prog.id,
-                                            "positionMs": prog.position_ms,
-                                            "durationMs": prog.duration_ms,
-                                            "updatedAt": normalize_ts_ms(prog.updated_at),
-                                        }),
-                                    )
-                                    .await;
-                            }
-                        }
-                        for sh in &snapshot_shelves {
-                            if !sh.peer.is_empty() {
-                                let _ = w
-                                    .account_put(
-                                        &format!("shelf:{}", sh.peer),
-                                        json!({
-                                            "peer": sh.peer,
-                                            "label": sh.peer,
-                                            "visitedAt": sh.visited_at,
-                                        }),
-                                    )
-                                    .await;
-                            }
-                        }
-                        for c in &snapshot_creators {
-                            if !c.source.is_empty() && !c.id.is_empty() {
-                                let _ = w
-                                    .account_put(
-                                        &format!("discover:{}:{}", c.source, c.id),
-                                        json!({
-                                            "source": c.source,
-                                            "id": c.id,
-                                            "name": c.name,
-                                            "url": c.url,
-                                            "handle": c.handle,
-                                            "addedAt": now_ms,
-                                        }),
-                                    )
-                                    .await;
-                            }
-                        }
-                        let _ = w
-                            .account_put(
-                                "prefs:network",
-                                json!({
-                                    "privateRouting": snapshot_net.0,
-                                    "relayThrough": snapshot_net.1,
-                                    "bootstrap": snapshot_net.2,
-                                }),
-                            )
-                            .await;
-                    }
-                    res
+            let setup_res = async {
+                let w = worker()?;
+                if w.vault_status().await?.configured {
+                    return Err("Refusing to replace an existing vault".to_string());
                 }
-                Err(err) => Err(err),
-            };
+                w.vault_setup(json!({
+                    "vmkHex": vmk_hex.as_str(), "slotKind": "keychain", "slotLabel": "macOS Keychain",
+                })).await
+            }.await;
+            let song_key = SongVault::new(&vmk_hex);
             keychain::zeroize_string(&mut vmk_hex);
-
-            if setup_res.is_err() {
-                let _ = run_blocking(keychain::delete_key).await;
-            }
-
             let succeeded = setup_res.is_ok();
             let _ = this.update(cx, |this, cx| {
                 this.vault_busy = false;
@@ -6127,16 +6116,7 @@ impl PearTube {
                         if !this.settings.mnemonic.is_empty() {
                             keychain::zeroize_string(&mut this.settings.mnemonic);
                         }
-                        match this.purge_plaintext_personal_files() {
-                            Ok(()) => this.show_notice(
-                                "Vault encrypted with Touch ID / macOS Keychain — plaintext caches cleared.".into(),
-                                cx,
-                            ),
-                            Err(err) => {
-                                this.vault_error = Some(err.into());
-                                cx.notify();
-                            }
-                        }
+                        this.migrate_unlocked(song_key, cx);
                     }
                     Err(err) => {
                         this.vault_error = Some(err.into());
@@ -6188,8 +6168,9 @@ impl PearTube {
             };
             keychain::zeroize_bytes(&mut vmk_bytes);
 
+            vmk_hex.make_ascii_lowercase();
             let trimmed = vmk_hex.trim();
-            let unlock_res = if trimmed.len() != 64 {
+            let unlock_res = if trimmed.len() != 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
                 Err("Stored vault key has an invalid length.".to_string())
             } else {
                 match worker() {
@@ -6197,6 +6178,7 @@ impl PearTube {
                     Err(err) => Err(err),
                 }
             };
+            let song_key = SongVault::new(trimmed);
             keychain::zeroize_string(&mut vmk_hex);
 
             let succeeded = unlock_res.is_ok();
@@ -6208,14 +6190,7 @@ impl PearTube {
                         this.vault = res.status;
                         this.vault_error = None;
                         this.discover_thumbs_failed.clear();
-                        let pending = res.pending.len();
-                        let msg = if pending > 0 {
-                            format!("Vault unlocked ({pending} sealed updates applied).")
-                        } else {
-                            "Vault unlocked.".to_string()
-                        };
-                        this.show_notice(msg.into(), cx);
-                        this.sync_from_account(cx);
+                        this.migrate_unlocked(song_key, cx);
                     }
                     Err(err) => {
                         this.vault_error = Some(err.into());
@@ -6232,6 +6207,11 @@ impl PearTube {
 
     pub fn lock_vault_now(&mut self, cx: &mut Context<Self>) {
         if self.vault_busy {
+            return;
+        }
+        if let Err(e) = self.ui_writer.drain() {
+            self.vault_error = Some(e.into());
+            cx.notify();
             return;
         }
         self.vault_busy = true;
@@ -6252,7 +6232,7 @@ impl PearTube {
                         this.vault = st;
                         this.vault_error = None;
                         this.clear_personal_memory_on_lock();
-                        match this.purge_plaintext_personal_files() {
+                        match this.check_local_recovery() {
                             Ok(()) => this.show_notice("Vault locked — keys cleared from memory.".into(), cx),
                             Err(err) => {
                                 this.vault_error = Some(err.into());
@@ -7172,7 +7152,7 @@ impl PearTube {
     }
 
     pub fn sync_from_account(&mut self, cx: &mut Context<Self>) {
-        if self.account_syncing || !self.settings.is_onboarded() {
+        if self.vault_busy || self.account_syncing || !self.settings.is_onboarded() {
             return;
         }
         self.account_syncing = true;
@@ -7196,7 +7176,7 @@ impl PearTube {
                     this.account_sync = st;
                 }
                 if let Some(merge_plan) = plan
-                    && can_apply_account_result(&this.vault, epoch, this.vault_epoch)
+                    && !this.vault_busy && can_apply_account_result(&this.vault, epoch, this.vault_epoch)
                 {
                     this.apply_account_merge_plan(merge_plan, cx);
                 }
@@ -9139,46 +9119,14 @@ fn merge_visited_shelves_plan(
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         self.close_floating_pip(cx);
-        let (pip_w, pip_h) = if bound_to_app {
-            (px(384.), px(216.))
-        } else {
-            (px(416.), px(234.))
-        };
-        let main_bounds = window.bounds();
-        let min_x = main_bounds.origin.x + px(16.);
-        let min_y = main_bounds.origin.y + px(48.);
-        let origin_x = (main_bounds.origin.x + main_bounds.size.width - pip_w - px(24.)).max(min_x);
-        let origin_y = (main_bounds.origin.y + main_bounds.size.height - pip_h - px(24.)).max(min_y);
-        let pip_bounds = Bounds::new(point(origin_x, origin_y), size(pip_w, pip_h));
+        let pip_options = crate::pip::window_options(window.bounds(), bound_to_app, true, false);
         let main_window = window.window_handle();
         let parent_weak = cx.entity().downgrade();
-
-        let pip_options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(pip_bounds)),
-            titlebar: None,
-            focus: false,
-            show: true,
-            // Always create as Floating (NSPanel) so macOS never tabs it into mainWin,
-            // hover mouse-moved events work immediately, and it stays visible during
-            // fullscreen exit; configure_pip_window demotes it to an NSNormalWindowLevel
-            // child window clamped inside mainWin when bound_to_app is true.
-            kind: WindowKind::Floating,
-            is_movable: true,
-            app_owns_titlebar_drag: true,
-            is_resizable: true,
-            is_minimizable: false,
-            window_background: WindowBackgroundAppearance::Transparent,
-            window_min_size: Some(size(px(288.), px(162.))),
-            app_id: Some("com.peartube.app.pip".into()),
-            ..Default::default()
-        };
-
-        let play_for_pip = play.clone(); // keep-original until success for #6 PiP failure recovery
         let mut created_view: Option<Entity<FloatingPipPlayer>> = None;
-        if let Ok(pip_win) = cx.open_window(pip_options, |pip_window, cx| {
+        let opened = cx.open_window(pip_options, |pip_window, cx| {
             let pip_view = cx.new(|cx| {
                 FloatingPipPlayer::from_existing(
-                    play_for_pip,
+                    play,
                     bound_to_app,
                     parent_weak,
                     main_window,
@@ -9188,17 +9136,12 @@ fn merge_visited_shelves_plan(
             });
             created_view = Some(pip_view.clone());
             cx.new(|cx| gpui_kit::base::Root::new(pip_view, pip_window, cx).bg(transparent_black()))
-        }) && let Some(view) = created_view
-        {
-            self.floating_pip = Some(FloatingPipHandle { window: pip_win, view });
+        });
+        crate::pip::commit_handoff(opened, created_view, |window, view| {
+            self.floating_pip = Some(FloatingPipHandle { window, view });
             keychain::reparent_video_view(true);
             keychain::configure_pip_window(bound_to_app, defer_for_fullscreen);
-            Ok(())
-        } else {
-            // PiP open failed. Do NOT touch the caller's playback/fullscreen state here; the
-            // caller decides how to recover (and reports the error).
-            Err("Failed to open the floating player window.".to_string())
-        }
+        })
     }
 
     pub fn restore_existing_play_from_pip(
@@ -9241,43 +9184,11 @@ fn merge_visited_shelves_plan(
         self.close_floating_pip(cx);
         let queue_snapshot = self.video_queue_snapshot();
 
-        // Bound PiP stays a sleek floating 16:9 PiP contained cleanly inside the app window;
-        // unbound PiP floats freely anywhere across the desktop.
-        let (pip_w, pip_h) = if bound_to_app {
-            (px(384.), px(216.))
-        } else {
-            (px(416.), px(234.))
-        };
-        let main_bounds = window.bounds();
-        let bottom_inset = if bound_to_app && self.music_queue.current().is_some() {
-            px(98.)
-        } else {
-            px(24.)
-        };
-        let min_x = main_bounds.origin.x + px(16.);
-        let min_y = main_bounds.origin.y + px(48.);
-        let origin_x = (main_bounds.origin.x + main_bounds.size.width - pip_w - px(24.)).max(min_x);
-        let origin_y = (main_bounds.origin.y + main_bounds.size.height - pip_h - bottom_inset).max(min_y);
-        let pip_bounds = Bounds::new(point(origin_x, origin_y), size(pip_w, pip_h));
+        let pip_options = crate::pip::window_options(
+            window.bounds(), bound_to_app, false, self.music_queue.current().is_some(),
+        );
         let main_window = window.window_handle();
         let parent_weak = cx.entity().downgrade();
-
-        let pip_options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(pip_bounds)),
-            titlebar: None,
-            focus: false,
-            show: true,
-            kind: if bound_to_app { WindowKind::Normal } else { WindowKind::Floating },
-            is_movable: true,
-            app_owns_titlebar_drag: true,
-            is_resizable: !bound_to_app,
-            is_minimizable: false,
-            window_background: WindowBackgroundAppearance::Transparent,
-            window_min_size: Some(size(px(288.), px(162.))),
-            app_id: Some("com.peartube.app.pip".into()),
-            ..Default::default()
-        };
-
         let mut created_view: Option<Entity<FloatingPipPlayer>> = None;
         if let Ok(pip_win) = cx.open_window(pip_options, |pip_window, cx| {
             let pip_view = cx.new(|cx| {
@@ -9921,13 +9832,20 @@ async fn follow(this: WeakEntity<PearTube>, cx: &mut AsyncApp) {
                 Event::Vault(st) => {
                     let _ = this.update(cx, |this, cx| {
                         let now_locked = st.configured && st.locked;
-                        this.vault_epoch = this.vault_epoch.wrapping_add(1);
+                        if (st.configured, st.locked, &st.owner_public_key)
+                            != (this.vault.configured, this.vault.locked, &this.vault.owner_public_key)
+                        {
+                            this.vault_epoch = this.vault_epoch.wrapping_add(1);
+                            this.song_vault = None;
+                        }
                         this.vault = st;
                         if now_locked {
                             this.clear_personal_memory_on_lock();
-                            if let Err(e) = this.purge_plaintext_personal_files() {
-                                this.vault_error = Some(e.into());
-                            }
+                        }
+                        if this.vault.configured && !this.vault_busy
+                            && let Err(e) = this.check_local_recovery()
+                        {
+                            this.vault_error.get_or_insert_with(|| e.into());
                         }
                         cx.notify();
                     });
@@ -10140,7 +10058,22 @@ async fn refresh(this: &WeakEntity<PearTube>, cx: &mut AsyncApp) {
         if let Ok(vs) = result.3
             && this.vault_epoch == vault_epoch_before
         {
+            let transition = this.vault_epoch == 0
+                || (vs.configured, vs.locked, &vs.owner_public_key)
+                    != (this.vault.configured, this.vault.locked, &this.vault.owner_public_key);
             this.vault = vs;
+            if transition {
+                this.vault_epoch = this.vault_epoch.wrapping_add(1);
+                this.song_vault = None;
+                if this.vault.configured && this.vault.locked {
+                    this.clear_personal_memory_on_lock();
+                }
+                if this.vault.configured && !this.vault_busy
+                    && let Err(e) = this.check_local_recovery()
+                {
+                    this.vault_error = Some(e.into());
+                }
+            }
         }
         if let Ok(acc) = result.4 {
             this.account_sync = acc;

@@ -266,7 +266,7 @@ pub struct SourcesPickerState {
     pub meta: PlayTargetMeta,
     pub loading: bool,
     pub resolving_id: Option<String>,
-    pub saving_id: Option<String>,
+    pub requests: crate::external_api::PickerRequests,
     pub allow_local_fallback_id: Option<String>,
     pub result: Option<ExternalSearchResult>,
     pub error: Option<SharedString>,
@@ -2694,11 +2694,13 @@ impl PearTube {
         self.add_modal = None;
         // A fresh picker supersedes any in-flight resolve/save from a previous one (#5).
         self.sources_picker_seq = self.sources_picker_seq.wrapping_add(1);
+        let requests = crate::external_api::PickerRequests::default();
+        let generation = requests.generation;
         self.sources_picker = Some(SourcesPickerState {
-            meta: meta.clone(),
+            meta,
             loading: true,
             resolving_id: None,
-            saving_id: None,
+            requests,
             allow_local_fallback_id: None,
             result: None,
             error: None,
@@ -2715,7 +2717,6 @@ impl PearTube {
             return;
         };
 
-        let target_id = meta.id.clone();
         cx.spawn(async move |this, cx| {
             let res = run_blocking(move || client.external_search(&req)).await;
             let outcome = match res {
@@ -2724,7 +2725,7 @@ impl PearTube {
             };
             let _ = this.update(cx, |this, cx| {
                 if let Some(p) = &mut this.sources_picker
-                    && p.meta.id == target_id
+                    && p.requests.generation == generation
                 {
                     p.loading = false;
                     match outcome {
@@ -2812,15 +2813,12 @@ impl PearTube {
         let Some(client) = self.api_client() else {
             return;
         };
-        let Some(meta) = self.sources_picker.as_ref().map(|p| p.meta.clone()) else {
-            return;
-        };
-        if let Some(p) = &mut self.sources_picker {
-            p.saving_id = Some(candidate_id.clone());
-            p.allow_local_fallback_id = None;
-            p.error = None;
-            p.notice = None;
-        }
+        let Some(p) = &mut self.sources_picker else { return };
+        let Some(generation) = p.requests.begin_save(&candidate_id) else { return };
+        let meta = p.meta.clone();
+        p.allow_local_fallback_id = None;
+        p.error = None;
+        p.notice = None;
         cx.notify();
 
         let target = if home_relay { "relay" } else { "local" };
@@ -2834,6 +2832,10 @@ impl PearTube {
                 Err(err) => Err(err),
             };
             let _ = this.update(cx, |this, cx| {
+                let Some(p) = &mut this.sources_picker else { return };
+                if !p.requests.finish_save(generation) {
+                    return;
+                }
                 match outcome {
                     Ok(saved) => {
                         let msg = if saved.target == "relay" {
@@ -2841,25 +2843,19 @@ impl PearTube {
                         } else {
                             format!("Queued \"{}\" to save in PearTube.", saved.title)
                         };
-                        if let Some(p) = &mut this.sources_picker {
-                            p.saving_id = None;
-                            p.allow_local_fallback_id = None;
-                            p.notice = Some(msg.clone().into());
-                        }
+                        p.allow_local_fallback_id = None;
+                        p.notice = Some(msg.clone().into());
                         this.show_notice(msg.into(), cx);
                         this.refresh_jobs(cx);
                     }
                     Err(err) => {
-                        if let Some(p) = &mut this.sources_picker {
-                            p.saving_id = None;
-                            if home_relay && is_local_torrent_relay_error(&err) {
-                                p.allow_local_fallback_id = Some(cid_err);
-                                p.error = Some(
-                                    "Embedded BitTorrent streams save to this device — click \"Save locally\" on the release.".into(),
-                                );
-                            } else {
-                                p.error = Some(err.into());
-                            }
+                        if home_relay && is_local_torrent_relay_error(&err) {
+                            p.allow_local_fallback_id = Some(cid_err);
+                            p.error = Some(
+                                "Embedded BitTorrent streams save to this device — click \"Save locally\" on the release.".into(),
+                            );
+                        } else {
+                            p.error = Some(err.into());
                         }
                     }
                 }
@@ -5135,7 +5131,7 @@ impl PearTube {
                     id_prefix: "pick-ext",
                     home_relay_configured: res.home_relay_configured,
                     resolving_id: picker.resolving_id.as_deref(),
-                    saving_id: picker.saving_id.as_deref(),
+                    saving_id: picker.requests.saving_id(),
                     allow_local_fallback: picker.allow_local_fallback_id.as_deref() == Some(cand.id.as_str()),
                 };
                 self.render_candidate_row(cand, row_state, cx)

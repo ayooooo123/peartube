@@ -587,7 +587,9 @@ impl TvReceiverApp {
     }
 
     fn render_vault_card(&self, content_focused: bool, cx: &mut Context<Self>) -> Div {
-        let desc = if !self.vault.configured {
+        let desc = if let Some(error) = &self.vault_error {
+            error.to_string()
+        } else if !self.vault.configured {
             "Optional passphrase protection for account keys on this TV.".to_string()
         } else if self.vault.locked {
             format!("Vault is locked ({} pending updates).", self.vault.pending_count)
@@ -844,7 +846,7 @@ impl TvReceiverApp {
                         let meta_p = picker.meta.clone();
                         let meta_s = picker.meta.clone();
                         let resolving = picker.resolving_id.as_deref() == Some(cand.id.as_str());
-                        let saving = picker.saving_id.as_deref() == Some(cand.id.as_str());
+                        let saving = picker.requests.saving_id() == Some(cand.id.as_str());
                         let play_focused = focused_action == Some(SourcesOverlayAction::CandPlay(i));
                         let save_focused = focused_action == Some(SourcesOverlayAction::CandSave(i));
                         let allow_save = can_save_candidate(cand, bridge_enabled);
@@ -885,7 +887,7 @@ impl TvReceiverApp {
                                     .when(allow_save, |row| {
                                         row.child(dpad_wrap(
                                             save_focused,
-                                            Button::new(SharedString::from(format!("ov-ext-s-{i}"))).ghost().small().disabled(picker.saving_id.is_some()).label(if saving { "Saving…" } else if home_relay { "Save to Home Relay" } else { "Save to PearTube" }).on_click(cx.listener(move |this, _, _, cx| {
+                                            Button::new(SharedString::from(format!("ov-ext-s-{i}"))).ghost().small().disabled(picker.requests.saving_id().is_some()).label(if saving { "Saving…" } else if home_relay { "Save to Home Relay" } else { "Save to PearTube" }).on_click(cx.listener(move |this, _, _, cx| {
                                                 this.save_candidate(cid_s.clone(), meta_s.clone(), home_relay, cx);
                                             })),
                                         ))

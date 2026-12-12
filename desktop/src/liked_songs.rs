@@ -8,11 +8,14 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use ring::{aead, hkdf, rand::{SecureRandom, SystemRandom}};
 use serde::{Deserialize, Serialize};
 
 use crate::api::SuggestedSong;
 use crate::catalog::{Catalog, TrackRow, fold, is_saved, is_yt, monogram, sleeve_hash};
-use crate::state_file::{load_json_state, save_json_state};
+use crate::state_file::load_json_state;
+use crate::state_persistence::UiBackgroundWriter;
+use crate::worker::VaultStatus;
 use crate::worker::DATA_DIR;
 
 const MAX_RECENT_SONGS: usize = 36;
@@ -315,30 +318,126 @@ fn load_collection_at(path: &Path) -> Vec<SavedSongRecord> {
     }
 }
 
-fn save_collection_at(path: &Path, items: &[SavedSongRecord]) {
-    let env = SongCollectionEnvelope {
-        version: 1,
-        items: items.to_vec(),
-    };
-    if let Err(e) = save_json_state(path, &env) {
-        eprintln!("failed to save collection at {:?}: {}", path, e);
+pub(crate) const COLLECTIONS: [&str; 2] = ["liked-songs.json", "recent-songs.json"];
+
+/// Device-local songs are not part of account sync. Bind each ciphertext to its
+/// collection so a swapped file cannot silently replace the user's likes.
+pub struct SongVault(aead::LessSafeKey);
+
+impl SongVault {
+    pub fn new(vmk_hex: &str) -> Self {
+        let salt = hkdf::Salt::new(hkdf::HKDF_SHA256, b"peartube/desktop/songs/v1");
+        let prk = salt.extract(vmk_hex.as_bytes());
+        let material = prk.expand(&[], &aead::CHACHA20_POLY1305).expect("fixed key length");
+        Self(aead::LessSafeKey::new(aead::UnboundKey::from(material)))
     }
+
+    fn seal(&self, name: &str, mut bytes: Vec<u8>) -> Result<Vec<u8>, String> {
+        let mut nonce = [0; aead::NONCE_LEN];
+        SystemRandom::new().fill(&mut nonce).map_err(|_| "Cannot generate song nonce")?;
+        self.0.seal_in_place_append_tag(
+            aead::Nonce::assume_unique_for_key(nonce), aead::Aad::from(name.as_bytes()), &mut bytes,
+        ).map_err(|_| "Cannot encrypt songs")?;
+        bytes.extend_from_slice(&nonce);
+        Ok(bytes)
+    }
+
+    fn open(&self, name: &str, mut bytes: Vec<u8>) -> Result<serde_json::Value, String> {
+        let offset = bytes.len().checked_sub(aead::NONCE_LEN).ok_or("Missing song nonce")?;
+        let (body, nonce) = bytes.split_at_mut(offset);
+        let nonce = aead::Nonce::try_assume_unique_for_key(nonce).map_err(|_| "Invalid song nonce")?;
+        let opened = self.0.open_in_place(nonce, aead::Aad::from(name.as_bytes()), body)
+            .map_err(|_| format!("Cannot authenticate {name}; recovery files retained"))?;
+        serde_json::from_slice(opened).map_err(|e| e.to_string())
+    }
+
+    fn restore(&self, dir: &Path, name: &str, migrate: bool) -> Result<Vec<SavedSongRecord>, String> {
+        let plain = dir.join(name);
+        let encrypted = dir.join(format!("{name}.enc"));
+        for path in [&plain, &encrypted] {
+            crate::state_file::check_state_change(path).map_err(|e| e.to_string())?;
+        }
+        let legacy = load_json_state::<serde_json::Value>(&plain).map_err(|e| e.to_string())?;
+        let exists = encrypted.try_exists().map_err(|e| e.to_string())?;
+        let saved = if exists {
+            let value = self.open(name, std::fs::read(&encrypted).map_err(|e| e.to_string())?)?;
+            if legacy.as_ref().is_some_and(|old| old != &value) {
+                return Err(format!("Conflicting copies of {name}; recover them before continuing"));
+            }
+            value
+        } else if let Some(value) = legacy {
+            value
+        } else {
+            return Ok(Vec::new());
+        };
+        if !saved["items"].is_array() || saved.get("version").is_some_and(|v| v != 1) {
+            return Err(format!("Unsupported song collection in {name}"));
+        }
+        let encoded = if migrate && !exists {
+            Some(serde_json::to_vec(&saved).map_err(|e| e.to_string())?)
+        } else {
+            None
+        };
+        let envelope: SongCollectionEnvelope = serde_json::from_value(saved).map_err(|e| e.to_string())?;
+        if let Some(bytes) = encoded {
+            let sealed = self.seal(name, bytes)?;
+            crate::state_file::save_json_state_bytes(&encrypted, &sealed).map_err(|e| e.to_string())?;
+        }
+        Ok(envelope.items)
+    }
+
+    pub fn check_existing(&self, dir: &Path) -> Result<(), String> {
+        for name in COLLECTIONS {
+            self.restore(dir, name, false)?;
+        }
+        Ok(())
+    }
+
+    pub fn unlock(&self, writer: &UiBackgroundWriter, dir: &Path) -> Result<[Vec<SavedSongRecord>; 2], String> {
+        writer.drain()?;
+        self.check_existing(dir)?;
+        let liked = self.restore(dir, COLLECTIONS[0], true)?;
+        let recent = self.restore(dir, COLLECTIONS[1], true)?;
+        // A missing destination is not a successful readback.
+        for name in COLLECTIONS {
+            if dir.join(name).try_exists().map_err(|e| e.to_string())?
+                && !dir.join(format!("{name}.enc")).try_exists().map_err(|e| e.to_string())?
+            {
+                return Err(format!("Missing protected copy of {name}"));
+            }
+        }
+        self.check_existing(dir)?;
+        writer.purge(COLLECTIONS.iter().map(|name| dir.join(name)).collect())?;
+        Ok([liked, recent])
+    }
+}
+
+pub fn save_collection(
+    writer: &UiBackgroundWriter, vault: &VaultStatus, key: Option<&SongVault>,
+    dir: &Path, name: &str, items: &[SavedSongRecord],
+) -> Result<(), String> {
+    #[derive(Serialize)]
+    struct Collection<'a> {
+        version: u32,
+        items: &'a [SavedSongRecord],
+    }
+    let collection = Collection { version: 1, items };
+    if !vault.configured {
+        writer.save_personal_json(vault, dir, name, &collection);
+    } else if !vault.locked {
+        let key = key.ok_or("Unlock the desktop vault to save songs")?;
+        let bytes = serde_json::to_vec(&collection).map_err(|e| e.to_string())?;
+        writer.save_bytes(dir.join(format!("{name}.enc")), key.seal(name, bytes)?);
+    }
+    Ok(())
 }
 
 pub fn load_liked_songs() -> Vec<SavedSongRecord> {
     load_collection_at(&DATA_DIR.join("liked-songs.json"))
 }
 
-pub fn save_liked_songs(items: &[SavedSongRecord]) {
-    save_collection_at(&DATA_DIR.join("liked-songs.json"), items)
-}
-
 pub fn load_recent_songs() -> Vec<SavedSongRecord> {
     load_collection_at(&DATA_DIR.join("recent-songs.json"))
-}
-
-pub fn save_recent_songs(items: &[SavedSongRecord]) {
-    save_collection_at(&DATA_DIR.join("recent-songs.json"), items)
 }
 
 /// Toggles `record` in `items`. Returns `(added, removed_record)` so the UI can
@@ -424,6 +523,73 @@ mod tests {
             is_yt: id.starts_with("yt:"),
             saved: local,
         }
+    }
+
+    #[test]
+    fn song_collections_roundtrip_then_stay_absent_after_vault_purge() {
+        let dir = std::env::temp_dir().join(format!("songs-{}-{}", std::process::id(), now_epoch_ms()));
+        std::fs::create_dir(&dir).unwrap();
+        let writer = UiBackgroundWriter::new();
+        let row = mk_track_row("song", "1", "Track", "Artist", "Album", true, 10);
+        let songs = [SavedSongRecord::from_track_row(&row).unwrap()];
+        let mut vault = VaultStatus::default();
+        for name in COLLECTIONS {
+            save_collection(&writer, &vault, None, &dir, name, &songs).unwrap();
+        }
+        assert!(writer.check_pending(&dir).is_err());
+        let key = SongVault::new("test-only");
+        let restored = key.unlock(&writer, &dir).unwrap();
+        assert_eq!(restored[0], songs);
+        assert_eq!(restored[1], songs);
+        writer.check_pending(&dir).unwrap();
+        vault.configured = true;
+        for name in COLLECTIONS {
+            vault.locked = false;
+            save_collection(&writer, &vault, Some(&key), &dir, name, &songs).unwrap();
+            vault.locked = true;
+            save_collection(&writer, &vault, None, &dir, name, &[]).unwrap();
+            writer.drain().unwrap();
+            assert!(!dir.join(name).exists());
+        }
+        assert!(SongVault::new("wrong").unlock(&writer, &dir).is_err());
+        assert_eq!(key.unlock(&writer, &dir).unwrap(), restored);
+        let marker = dir.join("liked-songs.json.corrupt-123");
+        std::fs::write(&marker, b"recover me").unwrap();
+        assert!(key.unlock(&writer, &dir).is_err());
+        assert_eq!(std::fs::read(marker).unwrap(), b"recover me");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn interrupted_migration_rejects_changed_key_and_conflicts_then_resumes() {
+        let dir = std::env::temp_dir().join(format!("song-retry-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let writer = UiBackgroundWriter::new();
+        let old = SongVault::new("original");
+        let changed = SongVault::new("replacement");
+        let first = dir.join(COLLECTIONS[0]);
+        let second = dir.join(COLLECTIONS[1]);
+        let encrypted = dir.join(format!("{}.enc", COLLECTIONS[0]));
+        let original = br#"{"version":1,"items":[{"title":"original"}]}"#;
+        for path in [&first, &second] {
+            std::fs::write(path, original).unwrap();
+        }
+        old.restore(&dir, COLLECTIONS[0], true).unwrap();
+        let protected = std::fs::read(&encrypted).unwrap();
+        assert!(changed.check_existing(&dir).is_err());
+        assert!(changed.unlock(&writer, &dir).is_err());
+        assert_eq!(std::fs::read(&first).unwrap(), original);
+        std::fs::write(&first, br#"{"version":1,"items":[]}"#).unwrap();
+        assert!(old.unlock(&writer, &dir).is_err());
+        assert_eq!(std::fs::read(&encrypted).unwrap(), protected);
+        assert_eq!(std::fs::read(&second).unwrap(), original);
+        std::fs::write(&first, original).unwrap();
+        let restored = old.unlock(&writer, &dir).unwrap();
+        assert_eq!(restored[0][0].title, "original");
+        assert_eq!(restored[1][0].title, "original");
+        assert!(!first.exists() && !second.exists());
+        assert_eq!(std::fs::read(&encrypted).unwrap(), protected);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

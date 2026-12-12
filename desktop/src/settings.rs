@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 use crate::state_file::{load_json_state, save_json_state};
 use crate::worker::DATA_DIR;
 
+pub(crate) static SETTINGS_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct SourceSpec {
@@ -78,10 +80,11 @@ impl Settings {
     /// Check the current node store and legacy tracker stores before loading personal caches.
     pub fn vault_exists_on_disk(&self) -> bool {
         let trackers = DATA_DIR.join("trackers");
-        crate::worker::node_storage_dir().join("vault.enc").exists()
+        // Permission errors are not evidence that no vault exists.
+        crate::worker::node_storage_dir().join("vault.enc").try_exists().unwrap_or(true)
             || [self.tracker.as_str(), "linked", "default", "local", "desktop"]
                 .into_iter()
-                .any(|f| !f.is_empty() && trackers.join(f).join("vault.enc").exists())
+                .any(|f| !f.is_empty() && trackers.join(f).join("vault.enc").try_exists().unwrap_or(true))
     }
 
     pub fn has_sources(&self) -> bool {
@@ -111,7 +114,10 @@ impl Settings {
     /// (`mnemonic`, `sources`, `meta_sources`, `relay_through`, `bootstrap`) so the encrypted Private
     /// Account Autobee (`account-store/`) is the single source of truth on disk.
     pub fn save_for_vault(&self, vault_configured: bool) -> Result<(), String> {
-        let to_write = if vault_configured {
+        let _guard = SETTINGS_WRITE.lock().map_err(|_| "Settings lock failed")?;
+        let file = DATA_DIR.join("settings.json");
+        let to_write = if vault_configured || self.vault_exists_on_disk() {
+            Self::require_migrated(&file)?;
             let mut stripped = self.clone();
             stripped.mnemonic.clear();
             stripped.sources.clear();
@@ -124,8 +130,18 @@ impl Settings {
             clean.mnemonic.clear();
             clean
         };
-        let file = DATA_DIR.join("settings.json");
         save_json_state(&file, &to_write).map_err(|e| e.to_string())
+    }
+
+    pub fn require_migrated(path: &std::path::Path) -> Result<(), String> {
+        crate::state_file::check_state_change(path).map_err(|e| e.to_string())?;
+        if let Some(old) = load_json_state::<Self>(path).map_err(|e| e.to_string())?
+            && (!old.mnemonic.is_empty() || !old.sources.is_empty() || !old.meta_sources.is_empty()
+                || !old.relay_through.is_empty() || !old.bootstrap.is_empty())
+        {
+            return Err("Settings retained until the vault confirms migration.".into());
+        }
+        Ok(())
     }
 
     pub fn format_sources(&self) -> String {

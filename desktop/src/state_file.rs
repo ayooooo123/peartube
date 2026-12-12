@@ -388,6 +388,11 @@ pub fn save_json_state<T: Serialize>(path: &Path, value: &T) -> Result<(), State
 /// parent directory sync. Refuses to overwrite a path blocked by a failed load, an existing
 /// unreadable file, or an unresolved on-disk quarantine marker.
 pub fn save_json_state_bytes(path: &Path, payload: &[u8]) -> Result<(), StateFileError> {
+    check_state_change(path)?;
+    write_state_bytes(path, payload)
+}
+
+pub(crate) fn check_state_change(path: &Path) -> Result<(), StateFileError> {
     if is_blocked(path) {
         return Err(StateFileError::Blocked {
             path: path.to_path_buf(),
@@ -396,8 +401,10 @@ pub fn save_json_state_bytes(path: &Path, payload: &[u8]) -> Result<(), StateFil
     // Durable fail-closed on save: an on-disk quarantine marker survives a restart, so even a
     // fresh process refuses to recreate the live file until recovery removes the marker.
     check_quarantine(path)?;
-    assert_existing_target_readable(path)?;
+    assert_existing_target_readable(path)
+}
 
+fn write_state_bytes(path: &Path, payload: &[u8]) -> Result<(), StateFileError> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent).map_err(|source| StateFileError::Io {
         path: path.to_path_buf(),

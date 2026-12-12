@@ -202,6 +202,7 @@ pub(crate) struct TvReceiverApp {
     pub(crate) vault_pass_input: Entity<InputState>,
     pub(crate) vault_error: Option<SharedString>,
     pub(crate) vault_busy: bool,
+    migration_pending: bool,
     pub(crate) net_lan: bool,
     pub(crate) net_private: bool,
     pub(crate) net_p2p_meta: bool,
@@ -264,7 +265,7 @@ impl TvReceiverApp {
             }
         };
         let locked = settings.vault_exists_on_disk();
-        let watch_history = if locked { HashMap::new() } else { load_watch_history() };
+        let watch_history = load_watch_history(&DATA_DIR, locked);
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
 
@@ -402,6 +403,7 @@ impl TvReceiverApp {
             vault_pass_input,
             vault_error: None,
             vault_busy: false,
+            migration_pending: false,
             playback_origin: PlaybackOrigin::None,
             active_entry: None,
             next_player_generation: 0,
@@ -1045,13 +1047,14 @@ impl TvReceiverApp {
     }
 
     pub(crate) fn open_sources_picker(&mut self, req: ExternalSearchRequest, meta: PlayTargetMeta, cx: &mut Context<Self>) {
-        let target_id = meta.id.clone();
+        let requests = peartube::external_api::PickerRequests::default();
+        let generation = requests.generation;
         self.open_overlay(
             TvOverlay::SourcesPicker(Box::new(TvSourcesPickerState {
                 meta,
                 loading: true,
                 resolving_id: None,
-                saving_id: None,
+                requests,
                 result: None,
                 error: None,
                 notice: None,
@@ -1072,7 +1075,7 @@ impl TvReceiverApp {
             let outcome = res.and_then(|r| r);
             let _ = this.update(cx, |this, cx| {
                 if let Some(TvOverlay::SourcesPicker(p)) = &mut this.overlay
-                    && p.meta.id == target_id
+                    && p.requests.generation == generation
                 {
                     p.loading = false;
                     match outcome {
@@ -1088,16 +1091,20 @@ impl TvReceiverApp {
 
     pub(crate) fn save_candidate(&mut self, candidate_id: String, meta: PlayTargetMeta, home_relay: bool, cx: &mut Context<Self>) {
         let Some(client) = self.api_client() else { return };
-        if let Some(TvOverlay::SourcesPicker(p)) = &mut self.overlay {
-            p.saving_id = Some(candidate_id.clone());
-            p.error = None;
-        }
+        let Some(TvOverlay::SourcesPicker(p)) = &mut self.overlay else { return };
+        let Some(generation) = p.requests.begin_save(&candidate_id) else { return };
+        p.error = None;
+        p.notice = None;
         let req = build_save_request(None, Some(candidate_id), &meta.id, &meta.title, meta.year, home_relay);
         cx.notify();
         cx.spawn(async move |this, cx| {
             let res = run_blocking(move || client.external_save(&req)).await;
             let outcome = res.and_then(|r| r);
             let _ = this.update(cx, |this, cx| {
+                let Some(TvOverlay::SourcesPicker(p)) = &mut this.overlay else { return };
+                if !p.requests.finish_save(generation) {
+                    return;
+                }
                 match outcome {
                     Ok(saved) => {
                         let msg = if saved.target == "relay" {
@@ -1105,20 +1112,12 @@ impl TvReceiverApp {
                         } else {
                             format!("Queued \"{}\" to save in PearTube.", saved.title)
                         };
-                        if let Some(TvOverlay::SourcesPicker(p)) = &mut this.overlay {
-                            p.saving_id = None;
-                            p.notice = Some(msg.clone().into());
-                        }
+                        p.notice = Some(msg.clone().into());
                         this.set_notice(msg, cx);
                     }
                     Err(e) => {
-                        if let Some(TvOverlay::SourcesPicker(p)) = &mut this.overlay {
-                            p.saving_id = None;
-                            p.error = Some(e.into());
-                            cx.notify();
-                        } else {
-                            this.set_error(e, cx);
-                        }
+                        p.error = Some(e.into());
+                        cx.notify();
                     }
                 }
             });
@@ -1591,7 +1590,7 @@ impl TvReceiverApp {
                 while let Some(ev) = events.next().await {
                     if matches!(ev, Event::Ended) {
                         let _ = this.update(cx, |this, cx| {
-                            if this.music.generation == music_gen {
+                            if this.music.accepts_ended(music_gen) {
                                 this.music_step(1, cx);
                             }
                         });
@@ -1612,7 +1611,7 @@ impl TvReceiverApp {
                         let _ = this.update(cx, |this, cx| {
                             // Stale music player gating (#2): a superseded player's End must not
                             // advance the queue.
-                            if this.music.generation == music_gen {
+                            if this.music.accepts_ended(music_gen) {
                                 this.music_step(1, cx);
                             }
                         });
@@ -2338,6 +2337,19 @@ impl TvReceiverApp {
     }
 
     pub(crate) fn submit_vault_passphrase(&mut self, setup_mode: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.vault_busy {
+            return;
+        }
+        if setup_mode && (self.vault.configured || self.settings.vault_exists_on_disk()) {
+            self.vault_error = Some("A vault already exists. Unlock it instead.".into());
+            cx.notify();
+            return;
+        }
+        if let Err(e) = self.ui_writer.drain() {
+            self.vault_error = Some(e.into());
+            cx.notify();
+            return;
+        }
         let pass = self.vault_pass_input.read(cx).value().to_string();
         if pass.trim().is_empty() {
             self.vault_error = Some("Enter a passphrase.".into());
@@ -2348,16 +2360,18 @@ impl TvReceiverApp {
         self.vault_error = None;
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
-            let Ok(w) = worker() else { return };
-            let res: Result<(VaultStatus, Option<String>), String> = if setup_mode {
-                w.vault_setup(json!({ "kind": "passphrase", "label": "TV Passphrase", "passphrase": pass }))
-                    .await
-                    .map(|r| (r.status, (!r.vmk_hex.is_empty()).then_some(r.vmk_hex)))
-            } else {
-                w.vault_unlock(json!({ "passphrase": pass }))
-                    .await
-                    .map(|r| (r.status, None))
-            };
+            let res: Result<(VaultStatus, Option<String>), String> = async {
+                let w = worker()?;
+                if setup_mode {
+                    if w.vault_status().await?.configured {
+                        return Err("Refusing to replace an existing vault".into());
+                    }
+                    w.vault_setup(json!({ "kind": "passphrase", "label": "TV Passphrase", "passphrase": pass }))
+                        .await.map(|r| (r.status, (!r.vmk_hex.is_empty()).then_some(r.vmk_hex)))
+                } else {
+                    w.vault_unlock(json!({ "passphrase": pass })).await.map(|r| (r.status, None))
+                }
+            }.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.vault_busy = false;
                 this.vault_pass_input.update(cx, |i, cx| i.set_value("", window, cx));
@@ -2384,14 +2398,16 @@ impl TvReceiverApp {
     }
 
     fn apply_vault_status(&mut self, status: VaultStatus) {
-        let changed = (status.configured, status.locked) != (self.vault.configured, self.vault.locked);
+        let changed = (status.configured, status.locked, &status.owner_public_key)
+            != (self.vault.configured, self.vault.locked, &self.vault.owner_public_key);
         if status.configured && (changed || self.vault_epoch == 0) {
             if status.locked {
                 self.watch_history.clear();
             }
-            if let Err(err) = self.ui_writer.purge(vec![DATA_DIR.join("watch-history.json")]) {
-                self.vault_error = Some(err.into());
-            }
+            let pending = self.ui_writer.check_pending(&DATA_DIR)
+                .and_then(|()| Settings::require_migrated(&DATA_DIR.join("settings.json")));
+            self.migration_pending = pending.is_err();
+            self.vault_error = pending.err().map(Into::into);
         }
         if changed || self.vault_epoch == 0 {
             self.vault_epoch = self.vault_epoch.wrapping_add(1);
@@ -2421,14 +2437,31 @@ impl TvReceiverApp {
     }
 
     pub(crate) fn sync_from_account(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.account_syncing {
+        use peartube::state_persistence::vault_migration::Migration;
+        if self.account_syncing || self.vault_busy {
             return;
         }
         self.account_syncing = true;
         let epoch = self.vault_epoch;
         let locked = self.vault.configured && self.vault.locked;
+        let plan = (self.vault.configured && !locked && self.migration_pending).then(|| {
+            Migration::capture(&self.ui_writer, &DATA_DIR, &self.vault, epoch,
+                |_| Err("Receiver cannot migrate a desktop music queue".into()))
+        });
         cx.spawn_in(window, async move |this, cx| {
-            let Ok(w) = worker() else { return };
+            let migration = if let Some(plan) = plan {
+                Some(async { plan?.transfer(worker()?).await }.await)
+            } else {
+                None
+            };
+            let Ok(w) = worker() else {
+                let _ = this.update(cx, |this, cx| {
+                    this.account_syncing = false;
+                    this.vault_error = Some("Account worker unavailable; local data retained.".into());
+                    cx.notify();
+                });
+                return;
+            };
             let status = w.account_sync_status().await.ok();
             let state = if !locked && status.as_ref().is_some_and(|s| s.open && !s.blind_mirror) {
                 w.account_state().await.ok()
@@ -2440,6 +2473,18 @@ impl TvReceiverApp {
                     return;
                 }
                 this.account_syncing = false;
+                if let Some(result) = migration {
+                    let result = result.and_then(|confirmed| confirmed.finish(
+                        &this.ui_writer, &DATA_DIR, &this.vault, this.vault_epoch,
+                        || Ok(()),
+                    )).and_then(|()| this.ui_writer.check_pending(&DATA_DIR));
+                    this.migration_pending = result.is_err();
+                    this.vault_error = result.err().map(Into::into);
+                    if this.vault_error.is_some() {
+                        cx.notify();
+                        return;
+                    }
+                }
                 if let Some(st) = status {
                     this.account_sync = st;
                 }

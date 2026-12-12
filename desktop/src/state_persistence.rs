@@ -5,8 +5,7 @@
 //! The writer:
 //! - serializes on the caller (cheap CPU) and moves the fsync/rename onto a background thread,
 //! - coalesces rapid writes to the same path (last write wins),
-//! - drains pending writes on drop so app quit never loses state,
-//! - returns errors from purges and logs save failures instead of panicking on a closed channel.
+//! - retains failed writes for retry and reports them at every durability barrier.
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -17,14 +16,16 @@ use serde::Serialize;
 use crate::state_file;
 use crate::worker::VaultStatus;
 
+#[path = "vault_migration.rs"]
+pub mod vault_migration;
+
 pub fn can_apply_account_result(vault: &VaultStatus, issued_epoch: u64, current_epoch: u64) -> bool {
     issued_epoch == current_epoch && !(vault.configured && vault.locked)
 }
 
 enum Command {
-    Save { path: PathBuf, payload: Vec<u8> },
-    Purge { paths: Vec<PathBuf>, ack: Sender<Result<(), String>> },
-    Drain { ack: Sender<()> },
+    Save { path: PathBuf, payload: Result<Vec<u8>, String> },
+    Barrier { paths: Vec<PathBuf>, ack: Sender<Result<(), String>> },
 }
 
 pub struct UiBackgroundWriter {
@@ -61,12 +62,18 @@ impl UiBackgroundWriter {
         }
     }
 
-    pub fn purge_personal(&self, dir: &Path) -> Result<(), String> {
-        self.purge(vec![
-            dir.join("watch-history.json"),
-            dir.join("visited-shelves.json"),
-            dir.join("music-state.json"),
-        ])
+    /// Locked startup must not load or remove local history.
+    pub fn check_pending(&self, dir: &Path) -> Result<(), String> {
+        self.drain()?;
+        for name in ["watch-history.json", "visited-shelves.json", "music-state.json",
+                     "recent-songs.json", "liked-songs.json"] {
+            let path = dir.join(name);
+            state_file::check_state_change(&path).map_err(|e| e.to_string())?;
+            if path.try_exists().map_err(|e| e.to_string())? {
+                return Err("Local data retained. Unlock the vault to finish migration.".into());
+            }
+        }
+        Ok(())
     }
 
     /// Serializes `value` on the caller and defers the durable write (fsync + rename) to the
@@ -76,34 +83,36 @@ impl UiBackgroundWriter {
         let mut payload = match serde_json::to_vec_pretty(value) {
             Ok(payload) => payload,
             Err(e) => {
-                eprintln!("CRITICAL: failed to serialize state for {}: {e}", display.display());
+                let payload = Err(format!("Cannot serialize {}: {e}", display.display()));
+                if self.enqueue(Command::Save { path: display, payload }).is_err() {
+                    eprintln!("UI writer could not record serialization failure");
+                }
                 return;
             }
         };
         payload.push(b'\n');
-        drop(self.enqueue(Command::Save {
-            path: display,
-            payload,
-        }));
+        self.save_bytes(display, payload);
+    }
+
+    pub(crate) fn save_bytes(&self, path: PathBuf, payload: Vec<u8>) {
+        if self.enqueue(Command::Save { path, payload: Ok(payload) }).is_err() {
+            eprintln!("UI writer stopped before save");
+        }
     }
 
     /// Deletes the given files only after every previously-enqueued save has flushed, and blocks
     /// until the purge (and those saves) complete. Returns the first error, if any.
-    pub fn purge(&self, paths: Vec<PathBuf>) -> Result<(), String> {
+    pub(crate) fn purge(&self, paths: Vec<PathBuf>) -> Result<(), String> {
         let (ack, rx) = mpsc::channel();
-        self.enqueue(Command::Purge { paths, ack })
+        self.enqueue(Command::Barrier { paths, ack })
             .map_err(|_| "UI background writer channel closed".to_string())?;
         rx.recv()
             .map_err(|_| "UI background writer channel closed".to_string())?
     }
 
     /// Blocks until every previously-enqueued save and purge has completed (used on app quit).
-    pub fn drain(&self) {
-        let (ack, rx) = mpsc::channel();
-        if self.enqueue(Command::Drain { ack }).is_err() {
-            return;
-        }
-        drop(rx.recv());
+    pub fn drain(&self) -> Result<(), String> {
+        self.purge(Vec::new())
     }
 }
 
@@ -124,53 +133,63 @@ impl Drop for UiBackgroundWriter {
     }
 }
 
-fn flush(pending: &mut Vec<(PathBuf, Vec<u8>)>) {
-    for (path, payload) in pending.drain(..) {
-        if let Err(e) = state_file::save_json_state_bytes(&path, &payload) {
-            eprintln!("CRITICAL: UI state save failure for {}: {e}", path.display());
+type Pending = Vec<(PathBuf, Result<Vec<u8>, String>)>;
+
+fn flush(pending: &mut Pending) -> Result<(), String> {
+    let mut failure = None;
+    pending.retain(|(path, payload)| {
+        let result = match payload {
+            Ok(bytes) => state_file::save_json_state_bytes(path, bytes).map_err(|e| e.to_string()),
+            Err(e) => Err(e.clone()),
+        };
+        if let Err(e) = result {
+            failure.get_or_insert(e);
+            return true;
         }
-    }
+        false
+    });
+    failure.map_or(Ok(()), Err)
 }
 
-fn handle(cmd: Command, pending: &mut Vec<(PathBuf, Vec<u8>)>) {
+fn purge_files(paths: &[PathBuf]) -> Result<(), String> {
+    for path in paths {
+        state_file::check_state_change(path).map_err(|e| e.to_string())?;
+    }
+    for path in paths {
+        if let Err(e) = std::fs::remove_file(path)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(format!("Cannot purge {}: {e}", path.display()));
+        }
+    }
+    Ok(())
+}
+
+fn handle(cmd: Command, pending: &mut Pending) {
     match cmd {
         Command::Save { path, payload } => {
-            // Coalesce: keep only the latest payload for a given path in this burst.
             if let Some(slot) = pending.iter_mut().find(|(p, _)| *p == path) {
                 slot.1 = payload;
             } else {
                 pending.push((path, payload));
             }
         }
-        Command::Purge { paths, ack } => {
-            // Drop queued saves to the purged files (they would be deleted anyway); this avoids
-            // a transient plaintext rewrite after a vault lock.
-            pending.retain(|(p, _)| !paths.iter().any(|q| q == p));
-            flush(pending);
-            let mut err: Option<String> = None;
-            for path in &paths {
-                if let Err(e) = std::fs::remove_file(path)
-                    && e.kind() != std::io::ErrorKind::NotFound
-                {
-                    err = Some(format!("failed to purge {}: {e}", path.display()));
-                }
-            }
-            drop(ack.send(err.map_or(Ok(()), Err)));
-        }
-        Command::Drain { ack } => {
-            flush(pending);
-            drop(ack.send(()));
+        Command::Barrier { paths, ack } => {
+            let result = flush(pending).and_then(|()| purge_files(&paths));
+            drop(ack.send(result));
         }
     }
 }
 
 fn run(rx: Receiver<Command>) {
-    let mut pending: Vec<(PathBuf, Vec<u8>)> = Vec::new();
+    let mut pending = Pending::new();
     loop {
         match rx.recv() {
             Ok(cmd) => handle(cmd, &mut pending),
             Err(_) => {
-                flush(&mut pending);
+                if let Err(e) = flush(&mut pending) {
+                    eprintln!("UI state not saved at shutdown: {e}");
+                }
                 return;
             }
         }
@@ -178,7 +197,9 @@ fn run(rx: Receiver<Command>) {
         while let Ok(cmd) = rx.try_recv() {
             handle(cmd, &mut pending);
         }
-        flush(&mut pending);
+        if let Err(e) = flush(&mut pending) {
+            eprintln!("UI state write pending: {e}");
+        }
     }
 }
 
@@ -186,7 +207,7 @@ fn run(rx: Receiver<Command>) {
 mod tests {
     use super::*;
 
-    fn temp_dir(label: &str) -> PathBuf {
+    pub(super) fn temp_dir(label: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "peartube-ui-writer-{label}-{}-{}",
             std::process::id(),
@@ -208,22 +229,52 @@ mod tests {
         for name in names {
             writer.save_personal_json(&vault, &dir, name, &1);
         }
-        writer.drain();
+        writer.drain().unwrap();
         assert!(names.iter().all(|name| dir.join(name).exists()));
         vault.configured = true;
         vault.locked = true;
-        writer.purge_personal(&dir).unwrap();
+        writer.purge(names.iter().map(|name| dir.join(name)).collect()).unwrap();
         assert!(!can_apply_account_result(&vault, 1, 1));
         for locked in [true, false] {
             vault.locked = locked;
             for name in names {
                 writer.save_personal_json(&vault, &dir, name, &2);
             }
-            writer.drain();
+            writer.drain().unwrap();
             assert!(names.iter().all(|name| !dir.join(name).exists()));
         }
         assert!(!can_apply_account_result(&vault, 0, 2));
         assert!(can_apply_account_result(&vault, 2, 2));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn personal_purge_reports_quarantine_and_preserves_recovery_bytes() {
+        let writer = UiBackgroundWriter::new();
+        for name in ["watch-history.json", "recent-songs.json", "liked-songs.json"] {
+            let dir = temp_dir("recovery");
+            let marker = dir.join(format!("{name}.corrupt-1"));
+            std::fs::write(&marker, b"recover").unwrap();
+            let live = dir.join(name);
+            std::fs::write(&live, b"{}").unwrap();
+            std::fs::write(dir.join("music-state.json"), b"{}").unwrap();
+            assert!(writer.check_pending(&dir).is_err());
+            assert_eq!(std::fs::read(&marker).unwrap(), b"recover");
+            assert_eq!(std::fs::read(&live).unwrap(), b"{}");
+            assert!(dir.join("music-state.json").exists());
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn locked_startup_does_not_open_or_delete_unread_history() {
+        let dir = temp_dir("startup");
+        let path = dir.join("watch-history.json");
+        std::fs::write(&path, b"truncated").unwrap();
+        let writer = UiBackgroundWriter::new();
+        assert!(writer.check_pending(&dir).is_err());
+        assert!(writer.check_pending(&dir).is_err());
+        assert_eq!(std::fs::read(path).unwrap(), b"truncated");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -233,9 +284,7 @@ mod tests {
         let path = dir.join("watch-history.json");
         let writer = UiBackgroundWriter::new();
 
-        // Enqueue a save, then a purge of the same file. The purge drops the still-pending save
-        // (never writing plaintext after a lock) and deletes any already-flushed copy, so a late
-        // write can never resurrect the file.
+        // A successful barrier cannot be undone by an earlier pending save.
         writer.save_json(&path, &serde_json::json!({ "a": 1 }));
         let result = writer.purge(vec![path.clone()]);
         assert!(result.is_ok(), "purge must succeed: {result:?}");
@@ -254,7 +303,7 @@ mod tests {
         writer.save_json(&path, &serde_json::json!({ "n": 1 }));
         writer.save_json(&path, &serde_json::json!({ "n": 2 }));
         writer.save_json(&path, &serde_json::json!({ "n": 3 }));
-        writer.drain();
+        writer.drain().unwrap();
 
         let value: serde_json::Value = crate::state_file::load_json_state(&path)
             .expect("load written file")
@@ -265,13 +314,36 @@ mod tests {
     }
 
     #[test]
+    fn failed_save_blocks_reload_and_purge_until_newest_edit_is_durable() {
+        let dir = temp_dir("blocked-write");
+        let writer = UiBackgroundWriter::new();
+        let history = dir.join("watch-history.json");
+        let original = dir.join("original.json");
+        std::fs::write(&original, b"{}").unwrap();
+        std::fs::create_dir(&history).unwrap();
+        writer.save_json(&history, &1);
+        assert!(writer.drain().is_err());
+        assert!(writer.purge(vec![original.clone()]).is_err());
+        assert!(original.exists());
+        writer.save_json(&history, &2);
+        assert!(writer.drain().is_err());
+        std::fs::remove_dir(&history).unwrap();
+        assert!(writer.drain().is_err());
+        // A clean reread after repair clears only the in-memory block.
+        assert!(state_file::load_json_state::<u32>(&history).unwrap().is_none());
+        writer.drain().unwrap();
+        assert_eq!(state_file::load_json_state::<u32>(&history).unwrap(), Some(2));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn drain_blocks_until_writes_flush() {
         let dir = temp_dir("drain");
         let path = dir.join("state.json");
         let writer = UiBackgroundWriter::new();
 
         writer.save_json(&path, &serde_json::json!({ "done": true }));
-        writer.drain();
+        writer.drain().unwrap();
         // After drain returns, the file is durably on disk.
         assert!(path.exists(), "drain must flush pending writes");
 

@@ -9,6 +9,53 @@ use serde_json::{Value, json};
 
 use crate::api::{ApiClient, DEFAULT_TIMEOUT, LONG_TIMEOUT, percent_encode_component};
 
+/// A reopened picker can have the same title and candidate IDs as its predecessor.
+#[derive(Clone, Debug)]
+pub struct PickerRequests {
+    pub generation: u64,
+    saving: Option<String>,
+}
+
+impl Default for PickerRequests {
+    fn default() -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self { generation: NEXT.fetch_add(1, Ordering::Relaxed), saving: None }
+    }
+}
+
+impl PickerRequests {
+    pub fn saving_id(&self) -> Option<&str> {
+        self.saving.as_deref()
+    }
+
+    pub fn begin_save(&mut self, id: &str) -> Option<u64> {
+        if self.saving.is_some() {
+            return None;
+        }
+        self.saving = Some(id.to_owned());
+        Some(self.generation)
+    }
+
+    pub fn finish_save(&mut self, generation: u64) -> bool {
+        generation == self.generation && self.saving.take().is_some()
+    }
+}
+
+#[test]
+fn picker_save_rejects_remote_repeat_and_same_candidate_after_reopen() {
+    let mut picker = PickerRequests::default();
+    let old = picker.begin_save("a").unwrap();
+    assert_eq!(picker.begin_save("a"), None);
+    assert_eq!(picker.begin_save("b"), None);
+    let mut reopened = PickerRequests::default();
+    let new = reopened.begin_save("a").unwrap();
+    assert!(!reopened.finish_save(old));
+    assert_eq!(reopened.saving_id(), Some("a"));
+    assert!(reopened.finish_save(new));
+    assert_eq!(reopened.saving_id(), None);
+}
+
 /// Supported Debrid providers (`id`, display label).
 pub const DEBRID_PROVIDERS: &[(&str, &str)] = &[
     ("realdebrid", "Real-Debrid"),

@@ -2,7 +2,7 @@
 //! Fixes stale completion races (#4) and extracts the download path from the app.rs god file (G9 ratchet).
 
 use std::io::{BufWriter, Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, atomic::{AtomicBool, AtomicU64, Ordering}};
 use std::time::Duration;
@@ -119,6 +119,21 @@ pub(crate) fn remove_partial(path: &Path) {
     }
 }
 
+fn read_http(sock: &mut TcpStream, buf: &mut [u8], cancel: &AtomicBool) -> Result<usize, String> {
+    let start = std::time::Instant::now();
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            return Err("cancelled".into());
+        }
+        match sock.read(buf) {
+            Ok(n) => return Ok(n),
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut)
+                && start.elapsed() < Duration::from_secs(45) => continue,
+            Err(e) => return Err(format!("Stream read: {e}")),
+        }
+    }
+}
+
 pub fn stream_entry_to_downloads(
     download_url: &str,
     title: &str,
@@ -127,6 +142,24 @@ pub fn stream_entry_to_downloads(
     cancel: &AtomicBool,
     attempt: u64,
 ) -> Result<PathBuf, String> {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .ok_or_else(|| "HOME directory unavailable".to_string())?;
+    stream_to_dir(download_url, title, expected_size, downloaded, cancel, attempt, &home.join("Downloads"))
+}
+
+fn stream_to_dir(
+    download_url: &str,
+    title: &str,
+    expected_size: u64,
+    downloaded: &AtomicU64,
+    cancel: &AtomicBool,
+    attempt: u64,
+    downloads_dir: &Path,
+) -> Result<PathBuf, String> {
+    if cancel.load(Ordering::Acquire) {
+        return Err("cancelled".into());
+    }
     let rest = download_url
         .strip_prefix("http://")
         .ok_or_else(|| "Unsupported stream URL scheme".to_string())?;
@@ -134,18 +167,30 @@ pub fn stream_entry_to_downloads(
         Some(idx) => (&rest[..idx], &rest[idx..]),
         None => (rest, "/"),
     };
-    let mut sock = TcpStream::connect(authority).map_err(|e| format!("Connect {authority}: {e}"))?;
-    sock.set_read_timeout(Some(Duration::from_secs(45))).ok();
+    let addresses = authority.to_socket_addrs().map_err(|e| format!("Resolve {authority}: {e}"))?;
+    let mut connection = Err(format!("No address for {authority}"));
+    for address in addresses {
+        if cancel.load(Ordering::Acquire) {
+            return Err("cancelled".into());
+        }
+        connection = TcpStream::connect_timeout(&address, Duration::from_secs(1))
+            .map_err(|e| format!("Connect {authority}: {e}"));
+        if connection.is_ok() {
+            break;
+        }
+    }
+    let mut sock = connection?;
+    sock.set_write_timeout(Some(Duration::from_secs(1)))
+        .map_err(|e| format!("Set request timeout: {e}"))?;
+    sock.set_read_timeout(Some(Duration::from_millis(150)))
+        .map_err(|e| format!("Set download timeout: {e}"))?;
     let req = format!("GET {path_q} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n");
     sock.write_all(req.as_bytes()).map_err(|e| format!("Send request: {e}"))?;
 
     let mut hdr = Vec::with_capacity(1024);
     let mut byte = [0u8; 1];
     while !hdr.ends_with(b"\r\n\r\n") {
-        if cancel.load(Ordering::SeqCst) {
-            return Err("cancelled".into());
-        }
-        let n = sock.read(&mut byte).map_err(|e| format!("Read headers: {e}"))?;
+        let n = read_http(&mut sock, &mut byte, cancel)?;
         if n == 0 {
             return Err("Stream closed before HTTP headers completed".into());
         }
@@ -160,6 +205,20 @@ pub fn stream_entry_to_downloads(
         return Err(format!("Stream server answered {status_line}"));
     }
 
+    let mut length = None;
+    for (name, value) in header_str.lines().filter_map(|line| line.split_once(':')) {
+        if name.trim().eq_ignore_ascii_case("content-length") {
+            let n = value.trim().parse::<u64>().map_err(|_| "Invalid Content-Length")?;
+            if length.replace(n).is_some_and(|previous| previous != n) {
+                return Err("Conflicting Content-Length headers".into());
+            }
+        }
+    }
+    if expected_size != 0 && length.is_some_and(|n| n != expected_size) {
+        return Err("Content-Length does not match the expected download size".into());
+    }
+    let expected = length.or_else(|| (expected_size != 0).then_some(expected_size));
+
     let ext = header_str
         .lines()
         .filter_map(|line| line.split_once(':'))
@@ -168,18 +227,14 @@ pub fn stream_entry_to_downloads(
         .and_then(|name| name.rfind('.').map(|i| name[i..].to_string()))
         .unwrap_or_else(|| ".mkv".into());
 
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .ok_or_else(|| "HOME directory unavailable".to_string())?;
-    let downloads_dir = home.join("Downloads");
-    std::fs::create_dir_all(&downloads_dir).map_err(|e| format!("Create Downloads folder: {e}"))?;
+    std::fs::create_dir_all(downloads_dir).map_err(|e| format!("Create Downloads folder: {e}"))?;
     let stem = sanitize_download_stem(title);
     let ext = if stem.to_ascii_lowercase().ends_with(&ext.to_ascii_lowercase()) {
         String::new()
     } else {
         ext
     };
-    let final_path = unique_download_path(&downloads_dir, &stem, &ext);
+    let final_path = unique_download_path(downloads_dir, &stem, &ext);
     // Attempt-exclusive partial path so a cancel+retry never shares (or deletes) a sibling's
     // in-flight file (#4).
     let part_path = downloads_dir.join(format!(
@@ -193,10 +248,7 @@ pub fn stream_entry_to_downloads(
         let mut out = BufWriter::with_capacity(512 * 1024, file);
         let mut total_written = 0u64;
         loop {
-            if cancel.load(Ordering::SeqCst) {
-                return Err("cancelled".into());
-            }
-            let n = sock.read(&mut chunk).map_err(|e| format!("Stream read: {e}"))?;
+            let n = read_http(&mut sock, &mut chunk, cancel)?;
             if n == 0 {
                 break;
             }
@@ -212,9 +264,9 @@ pub fn stream_entry_to_downloads(
 
     match write_res {
         Ok(written) => {
-            if expected_size > 0 && written != expected_size {
+            if let Some(size) = expected && written != size {
                 remove_partial(&part_path);
-                return Err(format!("Incomplete transfer ({written} of {expected_size} bytes)"));
+                return Err(format!("Incomplete transfer ({written} of {size} bytes)"));
             }
             publish_download(&part_path, final_path, cancel)
         }
@@ -228,6 +280,57 @@ pub fn stream_entry_to_downloads(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_http_cancel_and_content_length_before_publication() {
+        use std::net::TcpListener;
+        use std::sync::mpsc;
+        let dir = std::env::temp_dir().join(format!("pt-http-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        for (response, stall, expected) in [
+            ("HTTP/1.1 200 OK\r\n", true, "cancelled"),
+            ("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nabc", true, "cancelled"),
+            ("HTTP/1.1 200 OK\r\ncontent-LENGTH: 4\r\n\r\nabc", false, "Incomplete transfer"),
+            ("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc", false, ""),
+        ] {
+            let server = TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/media", server.local_addr().unwrap());
+            let cancel = AtomicBool::new(false);
+            let downloaded = AtomicU64::new(0);
+            let (tx, rx) = mpsc::channel();
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    tx.send(stream_to_dir(&url, "title", 0, &downloaded, &cancel, 1, &dir)).unwrap();
+                });
+                let (mut socket, _) = server.accept().unwrap();
+                socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    let mut byte = [0];
+                    socket.read_exact(&mut byte).unwrap();
+                    request.push(byte[0]);
+                }
+                socket.write_all(response.as_bytes()).unwrap();
+                if stall {
+                    assert!(matches!(rx.recv_timeout(Duration::from_millis(300)), Err(mpsc::RecvTimeoutError::Timeout)));
+                    if response.ends_with("abc") {
+                        assert_eq!(downloaded.load(Ordering::Relaxed), 3);
+                    }
+                    cancel.store(true, Ordering::Release);
+                } else {
+                    socket.shutdown(std::net::Shutdown::Write).unwrap();
+                }
+                let result = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                if expected.is_empty() {
+                    assert_eq!(std::fs::read(result.unwrap()).unwrap(), b"abc");
+                } else {
+                    assert!(result.unwrap_err().starts_with(expected));
+                    assert!(std::fs::read_dir(&dir).unwrap().next().is_none());
+                }
+            });
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn concurrent_publication_preserves_both_files_and_existing_alias() {

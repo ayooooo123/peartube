@@ -486,7 +486,10 @@ mod macos {
         if vmk_bytes.is_empty() {
             return Err("Vault master key cannot be empty".to_string());
         }
-        let _ = delete_key();
+        // SecItemAdd is insert-only. Never replace recovery material during setup.
+        if has_stored_key() {
+            return Err("A vault key already exists. Unlock it instead of replacing it.".into());
+        }
 
         let label = cf_string(LABEL)?;
         let value = cf_data(vmk_bytes)?;

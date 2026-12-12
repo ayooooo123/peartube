@@ -31,7 +31,7 @@ fun canonicalSongId(
     val normArtist = TrackMatchVerifier.normalizePunctTitle(artist)
     val normTitle = normalizeCanonicalTitle(title)
     if (normArtist.isNotEmpty() && normTitle.isNotEmpty()) {
-        return "sig:$normArtist|$normTitle"
+        return "sig:v2:${normArtist.length}:$normArtist|${normTitle.length}:$normTitle"
     }
     val cleanVid = externalVideoId.trim()
     if (cleanVid.isNotEmpty()) return "vid:$cleanVid"
@@ -170,7 +170,15 @@ data class SavedSongRecord(
             val entryKey = json.optString("entryKey").trim()
             val videoId = json.optString("externalVideoId").trim()
             val rawId = json.optString("id").trim()
-            val id = rawId.ifBlank { canonicalSongId(title, artist, entryKey, videoId) }
+            val computedId = canonicalSongId(title, artist, entryKey, videoId)
+            // Migrate legacy folded `sig:` IDs (without `v2:` length-prefixed boundaries) on load
+            // so upgrades never misattribute likes across punctuation variants or `|` collisions.
+            val isLegacySig = rawId.startsWith("sig:") && !rawId.startsWith("sig:v2:")
+            val id = if (rawId.isBlank() || (isLegacySig && computedId.startsWith("sig:v2:"))) {
+                computedId
+            } else {
+                rawId
+            }
             if (id.isBlank() || title.isBlank()) return null
             val album = json.optString("album").trim()
             val seed = json.optLong("seed", 0L).let { if (it != 0L) it else sleeveHash("$artist|$album|$title|$id") }
@@ -326,22 +334,26 @@ object SongCollectionReducer {
         nowMs: Long = System.currentTimeMillis(),
         maxItems: Int = 36,
     ): List<SavedSongRecord> {
-        val prev = current.firstOrNull { it.id == record.id }
-        val sameRecording = prev != null && (
-            (record.artist.isBlank() && record.title.isBlank()) ||
-                TrackMatchVerifier.evaluateMatch(
-                    targetArtist = record.artist,
-                    targetTitle = record.title,
-                    candArtist = prev.artist,
-                    candTitle = prev.title,
-                ) == true
-            )
-        val inheritPrev = if (sameRecording) prev else null
-        val resolvedId = if (prev != null && !sameRecording) {
-            val disambig = sleeveHash("${record.artist}|${record.title}|${record.externalVideoId}").toUInt()
-            "${record.id}#$disambig"
-        } else {
-            record.id
+        val matchingIdx = current.indexOfFirst { existing ->
+            val idFamilyMatches = existing.id == record.id || existing.id.startsWith("${record.id}#")
+            idFamilyMatches && (
+                (record.artist.isBlank() && record.title.isBlank()) ||
+                    TrackMatchVerifier.evaluateMatch(
+                        targetArtist = record.artist,
+                        targetTitle = record.title,
+                        candArtist = existing.artist,
+                        candTitle = existing.title,
+                    ) == true
+                )
+        }
+        val inheritPrev = if (matchingIdx >= 0) current[matchingIdx] else null
+        val resolvedId = when {
+            inheritPrev != null -> inheritPrev.id
+            current.any { it.id == record.id } -> {
+                val disambig = sleeveHash("${record.artist}|${record.title}|${record.externalVideoId}").toUInt()
+                "${record.id}#$disambig"
+            }
+            else -> record.id
         }
         val merged = record.copy(
             id = resolvedId,

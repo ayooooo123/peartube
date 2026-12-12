@@ -1161,6 +1161,25 @@ test('nested media probe on Movie.2160p.AAC.mp4 never classifies as audio-only o
     ).error,
     'not playable on this device'
   )
+  assert.equal(
+    resolveForDevice(
+      enrichExternalCastPayload(
+        {
+          formats: [
+            {
+              url: `/v1/external/stream/${hevcTok}`,
+              vcodec: 'h264',
+              acodec: 'aac',
+              height: 1080
+            }
+          ]
+        },
+        sessions
+      ),
+      PROFILES.chromecast2ndGen
+    ).error,
+    'not playable on this device'
+  )
 
   const m4aTok = sessions.registerToken(
     { kind: 'http', url: 'https://debrid.example/song.m4a', filename: 'song.m4a' },

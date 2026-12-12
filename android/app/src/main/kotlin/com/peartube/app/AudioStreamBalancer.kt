@@ -276,7 +276,7 @@ internal object TrackMatchVerifier {
     private val PRIMARY_ARTIST_DELIMS = listOf(
         ",", ";", "•", "·",
         " feat.", " feat ", " ft.", " ft ", " featuring ",
-        " with ", " x ", " / ",
+        " with ", " / ",
     )
     private val COLLAB_EXTRA_DELIMS = listOf(" and ", "&")
 
@@ -284,27 +284,31 @@ internal object TrackMatchVerifier {
         " feat.", " feat ", " ft.", " ft ", " featuring ", " with ",
     )
 
-    private fun extractCoreArtist(raw: String): String {
-        val trimmed = raw.trim()
-        if (trimmed.isEmpty()) return ""
-        val low = trimmed.lowercase(Locale.ROOT)
-        val earliest = FEATURING_DELIMS
-            .mapNotNull { sep -> low.indexOf(sep).takeIf { it >= 1 } }
-            .minOrNull()
-        if (earliest != null) {
-            val head = trimmed.substring(0, earliest).trim()
-            if (head.isNotEmpty()) return head
+    private fun findCollabXSep(low: String): Int? {
+        var offset = 0
+        while (offset < low.length) {
+            val idx = low.indexOf(" x ", offset)
+            if (idx < 0) return null
+            val after = low.substring(idx + 3).trimStart()
+            if (idx >= 1 &&
+                after.firstOrNull()?.isLetterOrDigit() == true &&
+                !after.startsWith("and ")
+            ) {
+                return idx
+            }
+            offset = idx + 3
         }
-        return trimmed
+        return null
     }
 
     private fun extractPrimaryArtistForMatch(raw: String): String {
         val trimmed = raw.trim()
         if (trimmed.isEmpty()) return ""
         val low = trimmed.lowercase(Locale.ROOT)
-        val earliest = PRIMARY_ARTIST_DELIMS
-            .mapNotNull { sep -> low.indexOf(sep).takeIf { it >= 1 } }
-            .minOrNull()
+        val earliest = (
+            PRIMARY_ARTIST_DELIMS.mapNotNull { sep -> low.indexOf(sep).takeIf { it >= 1 } } +
+                listOfNotNull(findCollabXSep(low))
+            ).minOrNull()
         if (earliest != null) {
             val head = trimmed.substring(0, earliest).trim()
             if (head.isNotEmpty()) return head
@@ -388,7 +392,48 @@ internal object TrackMatchVerifier {
                 segs = next
             }
         }
-        return segs
+        // Split standalone " x " LAST (after "&", " and ", commas, etc.) so artist names ending
+        // in X such as "Lil Nas X & Billy Ray Cyrus" never lose the trailing X.
+        val afterX = ArrayList<String>()
+        for (seg in segs) {
+            for (part in seg.split(" x ")) {
+                val p = part.trim()
+                if (p.isNotEmpty()) afterX.add(p)
+            }
+        }
+        return afterX
+    }
+
+    private fun splitArtistPrimaryAndFeatured(raw: String): Pair<List<String>, List<String>> {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return emptyList<String>() to emptyList()
+        val low = trimmed.lowercase(Locale.ROOT)
+        val earliest = FEATURING_DELIMS
+            .mapNotNull { sep -> low.indexOf(sep).takeIf { it >= 1 }?.let { it to sep.length } }
+            .minByOrNull { it.first }
+        return if (earliest != null) {
+            val (idx, sepLen) = earliest
+            val primary = splitArtistSegments(trimmed.substring(0, idx), false, true)
+            val featured = splitArtistSegments(trimmed.substring(idx + sepLen), false, true)
+            primary to featured
+        } else {
+            splitArtistSegments(trimmed, false, true) to emptyList()
+        }
+    }
+
+    private fun removeOverlappingGuests(primary: List<String>, featured: List<String>): List<String> {
+        if (featured.isEmpty()) return primary
+        val remainingGuests = ArrayList(featured)
+        val out = ArrayList<String>(primary.size)
+        for (seg in primary) {
+            val idx = remainingGuests.indexOfFirst { g -> creditsEquivalent(seg, g) }
+            if (idx >= 0) {
+                remainingGuests.removeAt(idx)
+            } else {
+                out.add(seg)
+            }
+        }
+        return out
     }
 
     private fun matchesCoreCredits(
@@ -460,13 +505,13 @@ internal object TrackMatchVerifier {
         fullArtist: String,
         primaryArtist: String,
         coreTargetSegs: List<String>,
-    ): Pair<String, List<String>> {
+    ): Pair<String, String> {
         val fullArtistId = normalizeArtistIdentity(fullArtist)
         val primaryArtistId = normalizeArtistIdentity(primaryArtist)
         if (fullArtistId.isEmpty() && primaryArtistId.isEmpty() && coreTargetSegs.isEmpty()) {
-            return candTitle to emptyList()
+            return candTitle to ""
         }
-        fun matchedArtistSegs(rawSeg: String): List<String>? {
+        fun matchedArtistRaw(rawSeg: String): String? {
             val segId = normalizeArtistIdentity(rawSeg)
             val cleanedRaw = stripNoiseParens(rawSeg)
             val cleanedSegId = normalizeArtistIdentity(cleanedRaw)
@@ -476,7 +521,7 @@ internal object TrackMatchVerifier {
                 (primaryArtistId.isNotEmpty() && (segId == primaryArtistId || cleanedSegId == primaryArtistId || strippedSegId == primaryArtistId)) ||
                 matchesCoreCredits(segSegs, coreTargetSegs, exactLen = true)
             ) {
-                segSegs
+                strippedSegId
             } else {
                 null
             }
@@ -490,17 +535,17 @@ internal object TrackMatchVerifier {
             // and never strip a right-hand suffix that matches an unwanted variant marker
             // (e.g. band "Live" must not strip "- Live" from "Lightning Crashes - Live").
             if (right.trim().isNotEmpty()) {
-                val segs = matchedArtistSegs(left)
-                if (segs != null) return right.trim() to segs
+                val matched = matchedArtistRaw(left)
+                if (matched != null) return right.trim() to matched
             }
             val rightNorm = normalizePhraseSpace(right)
             val rightIsVariantMarker = UNWANTED_VARIANT_MARKERS.any { countWordPhrase(rightNorm, it) > 0 }
             if (!rightIsVariantMarker && left.trim().isNotEmpty()) {
-                val segs = matchedArtistSegs(right)
-                if (segs != null) return left.trim() to segs
+                val matched = matchedArtistRaw(right)
+                if (matched != null) return left.trim() to matched
             }
         }
-        return candTitle to emptyList()
+        return candTitle to ""
     }
 
     private fun countWordPhrase(haystack: String, phrase: String): Int {
@@ -681,47 +726,53 @@ internal object TrackMatchVerifier {
         // never masks "(Mix)" in the title.
         val (strippedTargetTitle, _) = stripArtistFromCandTitle(tTitle, tArtist, primaryArtist, coreTargetSegs)
         val (cleanTargetTitle, targetTitleFeatured) = extractFeaturedArtistsFromTitle(strippedTargetTitle)
+        val (targetArtistPrimary, targetArtistFeatured) = splitArtistPrimaryAndFeatured(targetArtistId)
+        val targetFeatured = mergeCreditMultisets(targetArtistFeatured, targetTitleFeatured)
+        val targetPrimary = removeOverlappingGuests(targetArtistPrimary, targetFeatured)
         val targetAllSegs = mergeCreditMultisets(coreTargetSegs, targetTitleFeatured)
 
-        var (strippedCandTitle, strippedCandPrefixSegs) =
+        var (strippedCandTitle, strippedCandPrefixRaw) =
             stripArtistFromCandTitle(cTitle, tArtist, primaryArtist, coreTargetSegs)
-        if (strippedCandPrefixSegs.isEmpty() && targetAllSegs.size > coreTargetSegs.size) {
+        if (strippedCandPrefixRaw.isEmpty() && targetAllSegs.size > coreTargetSegs.size) {
             val combinedStrip = stripArtistFromCandTitle(cTitle, tArtist, primaryArtist, targetAllSegs)
             strippedCandTitle = combinedStrip.first
-            strippedCandPrefixSegs = combinedStrip.second
+            strippedCandPrefixRaw = combinedStrip.second
         }
         val (cleanCandTitle, candTitleFeatured) = extractFeaturedArtistsFromTitle(strippedCandTitle)
+        val (prefixPrimary, prefixFeatured) = splitArtistPrimaryAndFeatured(strippedCandPrefixRaw)
 
-        val featuredOnlyTarget = coreTargetSegs.isEmpty() && targetTitleFeatured.isNotEmpty()
-        fun rolesCompatible(primarySegs: List<String>, combined: List<String>): Boolean {
+        val featuredOnlyTarget = targetPrimary.isEmpty() && targetFeatured.isNotEmpty()
+        fun rolesCompatible(
+            candPrimaryRaw: List<String>,
+            candFeatured: List<String>,
+            combined: List<String>,
+        ): Boolean {
+            val candPrimary = removeOverlappingGuests(candPrimaryRaw, candFeatured)
             if (featuredOnlyTarget) {
-                return if (candTitleFeatured.isNotEmpty()) {
-                    val hasDistinctPrimary = primarySegs.any { p ->
-                        targetTitleFeatured.none { g -> creditsEquivalent(p, g) }
-                    }
-                    hasDistinctPrimary &&
-                        matchesCoreCredits(candTitleFeatured, targetTitleFeatured, exactLen = false)
+                return if (candFeatured.isNotEmpty()) {
+                    candPrimary.isNotEmpty() &&
+                        matchesCoreCredits(candFeatured, targetFeatured, exactLen = false)
                 } else {
                     combined.size > targetAllSegs.size &&
                         combined.firstOrNull()?.let { p -> targetAllSegs.none { g -> creditsEquivalent(p, g) } } == true &&
                         matchesCoreCredits(combined.drop(1), targetAllSegs, exactLen = false)
                 }
             }
-            if (candTitleFeatured.isNotEmpty()) {
-                if (targetTitleFeatured.isNotEmpty()) {
-                    if (!matchesCoreCredits(primarySegs, coreTargetSegs, exactLen = false) ||
-                        !matchesCoreCredits(candTitleFeatured, targetTitleFeatured, exactLen = true)
+            if (candFeatured.isNotEmpty()) {
+                if (targetFeatured.isNotEmpty()) {
+                    if (!matchesCoreCredits(candPrimary, targetPrimary, exactLen = true) ||
+                        !matchesCoreCredits(candFeatured, targetFeatured, exactLen = true)
                     ) {
                         return false
                     }
-                } else if (coreTargetSegs.isNotEmpty() &&
-                    !matchesCoreCredits(primarySegs, listOf(coreTargetSegs[0]), exactLen = false)
+                } else if (targetPrimary.isNotEmpty() &&
+                    !matchesCoreCredits(candPrimary, listOf(targetPrimary[0]), exactLen = false)
                 ) {
                     return false
                 }
-            } else if (targetTitleFeatured.isNotEmpty() && coreTargetSegs.isNotEmpty()) {
-                val lead = coreTargetSegs[0]
-                val candLead = primarySegs.firstOrNull() ?: return false
+            } else if (targetFeatured.isNotEmpty() && targetPrimary.isNotEmpty()) {
+                val lead = targetPrimary[0]
+                val candLead = candPrimary.firstOrNull() ?: return false
                 if (stripTrailingChannelSuffixes(candLead, lead) != lead) return false
             }
             return matchesCoreCredits(combined, targetAllSegs, exactLen = true)
@@ -738,38 +789,46 @@ internal object TrackMatchVerifier {
                 return null
             }
             val inferredStripped = stripTrailingChannelSuffixes(inferred, targetArtistId)
-            val inferredSegs = splitArtistSegments(inferredStripped, false, true)
-            val withPrefix = mergeCreditMultisets(inferredSegs, strippedCandPrefixSegs)
-            val combined = mergeCreditMultisets(withPrefix, candTitleFeatured)
+            val (inferredPrimary, inferredFeatured) = splitArtistPrimaryAndFeatured(inferredStripped)
+            val candPrimaryRaw = mergeCreditMultisets(inferredPrimary, prefixPrimary)
+            val candFeatured = mergeCreditMultisets(
+                mergeCreditMultisets(inferredFeatured, prefixFeatured),
+                candTitleFeatured,
+            )
+            val combined = mergeCreditMultisets(candPrimaryRaw, candFeatured)
             if (targetArtistId.isNotEmpty() || targetAllSegs.isNotEmpty()) {
                 val inferredId = normalizeArtistIdentity(inferred)
                 val exactInferred = targetArtistId.isNotEmpty() &&
-                    targetTitleFeatured.isEmpty() &&
-                    candTitleFeatured.isEmpty() &&
-                    strippedCandPrefixSegs.isEmpty() && (
+                    targetFeatured.isEmpty() &&
+                    candFeatured.isEmpty() &&
+                    strippedCandPrefixRaw.isEmpty() && (
                     inferredId == targetArtistId ||
                         stripTrailingChannelSuffixes(inferredId, targetArtistId) == targetArtistId
                     )
-                val artistOk = exactInferred || rolesCompatible(withPrefix, combined)
+                val artistOk = exactInferred || rolesCompatible(candPrimaryRaw, candFeatured, combined)
                 if (!artistOk) return null
             }
             combined
         } else {
             val rawHaystack = stripChannelTopicSuffix(cArtist)
             val haystackStripped = stripTrailingChannelSuffixes(rawHaystack, targetArtistId)
-            val artistSegs = splitArtistSegments(haystackStripped, false, true)
-            val withPrefix = mergeCreditMultisets(artistSegs, strippedCandPrefixSegs)
-            val combined = mergeCreditMultisets(withPrefix, candTitleFeatured)
+            val (artistPrimary, artistFeatured) = splitArtistPrimaryAndFeatured(haystackStripped)
+            val candPrimaryRaw = mergeCreditMultisets(artistPrimary, prefixPrimary)
+            val candFeatured = mergeCreditMultisets(
+                mergeCreditMultisets(artistFeatured, prefixFeatured),
+                candTitleFeatured,
+            )
+            val combined = mergeCreditMultisets(candPrimaryRaw, candFeatured)
             if (targetArtistId.isNotEmpty() || targetAllSegs.isNotEmpty()) {
                 val candArtistId = normalizeArtistIdentity(rawHaystack)
                 val exactFullArtist = targetArtistId.isNotEmpty() &&
-                    targetTitleFeatured.isEmpty() &&
-                    candTitleFeatured.isEmpty() &&
-                    strippedCandPrefixSegs.isEmpty() && (
+                    targetFeatured.isEmpty() &&
+                    candFeatured.isEmpty() &&
+                    strippedCandPrefixRaw.isEmpty() && (
                     candArtistId == targetArtistId ||
                         stripTrailingChannelSuffixes(candArtistId, targetArtistId) == targetArtistId
                     )
-                val artistOk = exactFullArtist || rolesCompatible(withPrefix, combined)
+                val artistOk = exactFullArtist || rolesCompatible(candPrimaryRaw, candFeatured, combined)
                 if (!artistOk) return null
             }
             combined
@@ -796,15 +855,28 @@ internal object TrackMatchVerifier {
             return null
         }
         val (targetTitleTokens, targetParts) = titleTokensAndParts(cleanTargetTitle)
-        if (targetTitleTokens.isEmpty()) return null
         val (candTitleTokens, rawCandParts) = titleTokensAndParts(cleanCandTitle)
-        if (candTitleTokens.isEmpty() || targetParts != rawCandParts) return null
+        val targetPunctTitle = normalizePunctTitle(cleanTargetTitle)
+        val candPunctTitle = normalizePunctTitle(cleanCandTitle)
+        if (targetTitleTokens.isEmpty() || candTitleTokens.isEmpty()) {
+            // Allow exact punctuation-only / symbol-only titles (e.g. "?" or "❤️") when both
+            // titles produce no alphanumeric tokens and match verbatim after normalization.
+            if (targetTitleTokens.isEmpty() &&
+                candTitleTokens.isEmpty() &&
+                targetPunctTitle.isNotEmpty() &&
+                targetPunctTitle == candPunctTitle
+            ) {
+                return true
+            }
+            return null
+        }
+        if (targetParts != rawCandParts) return null
 
         if (targetTitleTokens != candTitleTokens) return null
 
         // Reject punctuation-mismatched candidates with materially different durations
         // (e.g. Pink Floyd "In the Flesh?" 196s vs "In the Flesh" 255s).
-        val exactPunctTitle = normalizePunctTitle(cleanCandTitle) == normalizePunctTitle(cleanTargetTitle)
+        val exactPunctTitle = candPunctTitle == targetPunctTitle
         if (!exactPunctTitle &&
             !strictPunctuationMismatchDurationMatches(candDurationSec, expectedDurationSec)
         ) {

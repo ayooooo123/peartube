@@ -148,8 +148,8 @@ internal fun streamSaveLookupKeys(
     if (trackKey.isNotBlank()) keys.add(trackKey)
     val cleanVid = videoId.trim()
     if (cleanVid.isNotBlank()) keys.add("ytv:$cleanVid")
-    val sig = "${fold(artist)}|${fold(title)}"
-    if (sig != "|") keys.add("sig:$sig")
+    val canonicalId = canonicalSongId(title = title, artist = artist)
+    if (canonicalId.startsWith("sig:")) keys.add(canonicalId)
     return keys
 }
 
@@ -164,8 +164,17 @@ internal fun resolveStreamSaveState(
     if (!track.isExternalStream) return StreamSaveState.Saved
     val keys = streamSaveLookupKeys(track.key, track.externalVideoId, track.artist, track.title)
     if (keys.any { it in savedKeys }) return StreamSaveState.Saved
-    val sig = "${fold(track.artist)}|${fold(track.title)}"
-    if (sig != "|" && catalog.allTracks.any { "${fold(it.artist)}|${fold(it.name)}" == sig }) {
+    if (track.artist.isNotBlank() &&
+        track.title.isNotBlank() &&
+        catalog.candidateTracksForTitle(track.title).any { row ->
+            TrackMatchVerifier.evaluateMatch(
+                targetArtist = track.artist,
+                targetTitle = track.title,
+                candArtist = row.artist,
+                candTitle = row.name,
+            ) == true
+        }
+    ) {
         return StreamSaveState.Saved
     }
     val jobsById = jobs.associateBy { it.jobId }
@@ -1566,7 +1575,7 @@ class AppModel(private val app: Application) {
             recordGlobalRadioPlayed(track)
         }
         val record = SavedSongRecord.fromTrackItem(track) ?: return
-        val recentIdentity = "${record.id}|${record.artist}|${record.title}|${record.externalVideoId}"
+        val recentIdentity = "${track.key}|${record.id}"
         if (recentIdentity == lastRecordedRecentTrackId) return
         lastRecordedRecentTrackId = recentIdentity
         val updated = SongCollectionReducer.recordRecent(recentSongs.value, record)
@@ -3773,21 +3782,24 @@ class AppModel(private val app: Application) {
         streamSource: String,
     ): List<TrackItem> {
         if (radioPicks.isEmpty()) return emptyList()
-        val libraryTracks = catalog.value.allTracks
-        val byArtistTitle = HashMap<String, TrackRow>(libraryTracks.size)
-        for (row in libraryTracks) {
-            val sig = "${fold(row.artist)}|${fold(row.name)}"
-            if (sig != "|" && !byArtistTitle.containsKey(sig)) {
-                byArtistTitle[sig] = row
-            }
-        }
+        val currentCatalog = catalog.value
         val out = ArrayList<TrackItem>(radioPicks.size)
         val seenKeys = HashSet<String>(radioPicks.size)
         for (pick in radioPicks) {
-            val sig = "${fold(pick.artist)}|${fold(pick.title)}"
-            val localMatch = byArtistTitle[sig]
+            val localMatch = if (pick.artist.isNotBlank() && pick.title.isNotBlank()) {
+                currentCatalog.candidateTracksForTitle(pick.title).firstOrNull { row ->
+                    TrackMatchVerifier.evaluateMatch(
+                        targetArtist = pick.artist,
+                        targetTitle = pick.title,
+                        candArtist = row.artist,
+                        candTitle = row.name,
+                    ) == true
+                }
+            } else {
+                null
+            }
             val item = if (localMatch != null) {
-                trackItemFromRow(localMatch)
+                trackItemFromRow(localMatch, expectedDurationSec = pick.durationSecs.coerceAtLeast(0))
             } else {
                 val itemSeed = sleeveHash("${pick.artist}|${pick.album}|${pick.title}|${pick.videoId}")
                 val hue = ((itemSeed % 360L).toInt() + 360) % 360

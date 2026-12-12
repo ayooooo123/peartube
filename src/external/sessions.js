@@ -348,8 +348,10 @@ function enrichExternalCastEntry(entry, external) {
   }
   const nextUrl = desc.hls && desc.url ? desc.url : desc.streamUrl || raw
   const mergedContainer = desc.container || entry.container || undefined
-  const mergedVideo = resolveAuthoritativeCodec(entry.video, desc.video)
-  const mergedAudio = resolveAuthoritativeCodec(entry.audio, desc.audio)
+  const clientVideo = resolveAuthoritativeCodec(entry.vcodec, entry.video)
+  const clientAudio = resolveAuthoritativeCodec(entry.acodec, entry.audio)
+  const mergedVideo = resolveAuthoritativeCodec(clientVideo, desc.video)
+  const mergedAudio = resolveAuthoritativeCodec(clientAudio, desc.audio)
   const mergedHls = Boolean(desc.hls)
   const nestedVideoHeight =
     Array.isArray(mergedMedia?.video) && mergedMedia.video[0]?.height
@@ -382,11 +384,18 @@ function enrichExternalCastEntry(entry, external) {
     url: nextUrl,
     media: mergedMedia,
     container: mergedContainer,
+    ext: mergedContainer || entry.ext || undefined,
     video: mergedVideo,
+    vcodec: mergedVideo,
     audio: mergedAudio,
+    acodec: mergedAudio,
     height: mergedHeight || undefined,
     hls: mergedHls,
     contentType: mergedContentType
+  }
+  if (desc.video || desc.audio || desc.container) {
+    delete merged.codec
+    delete merged.mimeType
   }
   for (const hit of tokenHits) {
     merged[hit.key] = nextUrl

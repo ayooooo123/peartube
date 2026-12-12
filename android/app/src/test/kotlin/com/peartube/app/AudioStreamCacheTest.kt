@@ -210,6 +210,70 @@ class AudioStreamCacheTest {
         )
         assertEquals(2, afterRecents.map { it.id }.toSet().size)
         assertEquals(2, SongCollectionReducer.decode(SongCollectionReducer.encode(afterRecents)).size)
+
+        // Legacy folded liked JSON migrates on decode to unambiguous v2 IDs, and delimiter collisions cannot happen.
+        val legacyLikedJson = """{"version":1,"items":[{"id":"sig:pink floyd|in the flesh","title":"In the Flesh?","artist":"Pink Floyd"}]}"""
+        val migrated = SongCollectionReducer.decode(legacyLikedJson)
+        assertEquals(1, migrated.size)
+        assertEquals(canonicalSongId("In the Flesh?", "Pink Floyd"), migrated[0].id)
+        assertTrue(migrated[0].id != canonicalSongId("In the Flesh", "Pink Floyd"))
+        assertTrue(canonicalSongId("C", "A|B") != canonicalSongId("B|C", "A"))
+
+        // Replaying a disambiguated recent record retrieves its #hash record and increments playCount.
+        val collidingA = SavedSongRecord(id = "custom:1", title = "In the Flesh", artist = "Pink Floyd", playCount = 1)
+        val collidingB = SavedSongRecord(id = "custom:1", title = "In the Flesh?", artist = "Pink Floyd", playCount = 1)
+        val afterDisambig1 = SongCollectionReducer.recordRecent(listOf(collidingA), collidingB, nowMs = 3_000L)
+        assertEquals(2, afterDisambig1.size)
+        assertEquals(1, afterDisambig1.first().playCount)
+        val afterDisambig2 = SongCollectionReducer.recordRecent(afterDisambig1, collidingB, nowMs = 4_000L)
+        assertEquals(2, afterDisambig2.size)
+        assertEquals(2, afterDisambig2.first().playCount)
+
+        // Punctuation-only library titles ("?", "❤️") stay playable via both key and title bucket.
+        val symEntry = plainEntry.copy(
+            key = "lib-sym-q",
+            id = "album:sym:s01e01",
+            music = MusicMeta(title = "?", artist = "Artist"),
+        )
+        val symCatalog = LibraryCatalog.build(listOf(symEntry))
+        val symRecord = SavedSongRecord(
+            id = canonicalSongId("?", "Artist", entryKey = "lib-sym-q"),
+            title = "?",
+            artist = "Artist",
+            entryKey = "lib-sym-q",
+        )
+        val symTrack = symRecord.toPlayableTrackItem(symCatalog)
+        assertFalse(symTrack.isExternalStream)
+        assertEquals("lib-sym-q", symTrack.key)
+
+        // Save-state lookup must distinguish punctuation variants ("In the Flesh?" vs library "In the Flesh").
+        assertEquals(
+            StreamSaveState.Unsaved,
+            resolveStreamSaveState(
+                track = questionTrack,
+                catalog = wallCatalog,
+                jobs = emptyList(),
+                saveJobMap = emptyMap(),
+                submittingKeys = emptySet(),
+                savedKeys = emptySet(),
+            ),
+        )
+        assertEquals(
+            StreamSaveState.Saved,
+            resolveStreamSaveState(
+                track = questionTrack.copy(title = "In the Flesh"),
+                catalog = wallCatalog,
+                jobs = emptyList(),
+                saveJobMap = emptyMap(),
+                submittingKeys = emptySet(),
+                savedKeys = emptySet(),
+            ),
+        )
+
+        // Featured-artist prefixes must split BEFORE feat-tail stripping so songs do not share an "artist" bucket.
+        val buckets1 = canonicalLibraryTitleKeys("Artist feat. Guest - Song One").toSet()
+        val buckets2 = canonicalLibraryTitleKeys("Artist feat. Guest - Song Two").toSet()
+        assertTrue("Expected zero shared buckets, got ${buckets1.intersect(buckets2)}", buckets1.intersect(buckets2).isEmpty())
     }
 
     @Test

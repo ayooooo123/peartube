@@ -818,23 +818,32 @@ private val LIB_BUCKET_FEAT_TAIL_RE = Regex("""\s+(?:feat\.?|ft\.?|featuring)\b.
 private val LIB_BUCKET_SEPS = listOf(" - ", " – ", " — ", " | ", ": ")
 
 internal fun canonicalLibraryTitleKeys(rawTitle: String): List<String> {
-    fun baseKey(s: String): String {
-        val stripped = s
-            .replace(LIB_BUCKET_PARENS_RE, " ")
-            .replace(LIB_BUCKET_FEAT_TAIL_RE, " ")
-            .trim()
-        return fold(stripped.ifEmpty { s })
+    fun baseKey(s: String, stripFeatTail: Boolean): String {
+        val withoutParens = s.replace(LIB_BUCKET_PARENS_RE, " ")
+        val stripped = if (stripFeatTail) {
+            withoutParens.replace(LIB_BUCKET_FEAT_TAIL_RE, " ").trim()
+        } else {
+            withoutParens.trim()
+        }
+        val folded = fold(stripped.ifEmpty { s })
+        return folded.ifEmpty { TrackMatchVerifier.normalizePunctTitle(stripped.ifEmpty { s }) }
     }
     val keys = LinkedHashSet<String>(2)
-    baseKey(rawTitle).takeIf { it.isNotEmpty() }?.let { keys.add(it) }
+    var splitMatched = false
     for (sep in LIB_BUCKET_SEPS) {
         val idx = rawTitle.indexOf(sep)
         if (idx > 0) {
-            // Only index the title side after an artist-title separator so tracks sharing an
-            // artist prefix ("Artist - Song 1", "Artist - Song 2") do not collapse into one bucket.
-            baseKey(rawTitle.substring(idx + sep.length)).takeIf { it.isNotEmpty() }?.let { keys.add(it) }
+            // Split artist prefixes BEFORE removing featuring credits so "Artist feat. Guest - Song 1"
+            // and "Artist feat. Guest - Song 2" never collapse into one shared "artist" bucket.
+            baseKey(rawTitle.substring(idx + sep.length), stripFeatTail = true)
+                .takeIf { it.isNotEmpty() }
+                ?.let { keys.add(it) }
+            splitMatched = true
         }
     }
+    baseKey(rawTitle, stripFeatTail = !splitMatched)
+        .takeIf { it.isNotEmpty() }
+        ?.let { keys.add(it) }
     return keys.toList()
 }
 

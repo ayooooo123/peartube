@@ -16,6 +16,10 @@ export const WORKLET_ACCOUNT_STORAGE_OPTS = {
 export function createAccountFlush(ctx, { canFlush, put, del }) {
   let flushing = null
   let flushAgain = false
+  // The queue can keep lines that only another identity can open. After a read finds nothing for this identity,
+  // later flushes skip the read until the identity or the queue size changes.
+  let idle = null
+  const queued = () => ctx.identity.vaultStatus?.().pendingCount
 
   // `owner` is the account whose seal key read `pending`: a replaced identity stops the flush, so the next record
   // does not go to the new account.
@@ -68,7 +72,10 @@ export function createAccountFlush(ctx, { canFlush, put, del }) {
         flushAgain = false
         if (!canFlush()) break
         const owner = ctx.identity.idVault?.accountKey
-        await flushPending(ctx.identity.readSealedPending(), ctx.identity.clearSealedPending, owner)
+        if (idle && idle.owner === owner && idle.queued === queued()) break
+        const pending = ctx.identity.readSealedPending()
+        idle = pending.length === 0 ? { owner, queued: queued() } : null
+        await flushPending(pending, ctx.identity.clearSealedPending, owner)
       } while (flushAgain && canFlush())
     })()
       .catch(() => {})

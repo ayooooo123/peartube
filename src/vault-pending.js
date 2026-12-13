@@ -1,6 +1,7 @@
 // Write-only sealed-box pending queue (<storage>/sealed-pending.ndjson).
-// Works while the vault is locked with zero secret keys in RAM; unreadable or foreign-key lines
-// are pruned on unlock so pendingCount never gets stuck above zero.
+// Works while the vault is locked with zero secret keys in RAM. Malformed lines are pruned on unlock so they never
+// keep pendingCount above zero. A well-formed sealed box that this key cannot open stays: another identity on this
+// node may have sealed it.
 import b4a from 'b4a'
 import sodium from 'sodium-native'
 import {
@@ -17,6 +18,12 @@ import { sealForPublicKey, unsealWithKeyPair } from './mnemonic.js'
 import { HEX64 } from './protocol.js'
 
 const MAX_PENDING_BYTES = 64 * 1024
+
+// The shape that sealForPublicKey writes: hex of at least one sealed-box overhead.
+const isSealedBoxHex = (line) =>
+  line.length >= sodium.crypto_box_SEALBYTES * 2 &&
+  line.length % 2 === 0 &&
+  /^[0-9a-f]+$/i.test(line)
 
 function writeAtomic0600(filePath, text) {
   mkdirSync(dirname(filePath), { recursive: true })
@@ -105,7 +112,7 @@ export function createVaultPendingQueue(storage, getSealPublicKey) {
       if (!line) continue
       const buf = unsealWithKeyPair(line, sealKeyPair)
       if (!buf) {
-        unreadable.push(line)
+        if (!isSealedBoxHex(line)) unreadable.push(line)
         continue
       }
       try {

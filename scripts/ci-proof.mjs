@@ -145,22 +145,43 @@ function kotlinResults(tree, files) {
       module === 'buildSrc' ? 'test' : 'testDebugUnitTest'
     )
     const reports = existsSync(dir) ? readdirSync(dir) : []
+    const owns = (names, r) =>
+      names.some((n) => r === `TEST-${n}.xml` || r.startsWith(`TEST-${n}$`))
     const found = new Map()
     for (const [file, names] of classes) {
-      const own = reports.filter((r) =>
-        names.some((n) => r === `TEST-${n}.xml` || r.startsWith(`TEST-${n}$`))
-      )
+      const own = reports.filter((r) => owns(names, r))
       if (abnormal) found.set(file, abnormal)
       else if (own.length)
         found.set(file, junitVerdict(own.map((r) => readFileSync(join(dir, r), 'utf8'))))
       else
         found.set(file, /Compilation error|^e: /m.test(output) ? 'compile error' : 'incomplete run')
     }
-    // Gradle fails the run when a selected test fails. A failed run with no failed test broke elsewhere,
-    // so its clean reports do not count as a pass.
-    const broken = run.status !== 0 && ![...found.values()].some((v) => v.includes('failure'))
+    // When selected tests fail, Gradle fails the run with exactly this one error, and a report shows the failure.
+    // Any other error, alone or beside failed tests (a crashed test JVM, a second failed task), a failed run
+    // with only clean reports, or a failed report that no selected class owns (an executor error), broke the
+    // run: its reports prove nothing.
+    const selected = [...classes.values()].flat()
+    const testsFailed =
+      output.includes(
+        `FAILURE: Build failed with an exception.\n\n* What went wrong:\nExecution failed for task '${module === 'buildSrc' ? ':test' : `:${module}:testDebugUnitTest`}'.\n> There were failing tests.`
+      ) && output.match(/^\* What went wrong:$/gm).length === 1
+    const broken =
+      run.status !== 0 &&
+      !(
+        testsFailed &&
+        [...found.values()].some((v) => v.includes('failure')) &&
+        !reports.some(
+          (r) =>
+            r.endsWith('.xml') &&
+            !owns(selected, r) &&
+            /<(?:failure|error)\b/.test(readFileSync(join(dir, r), 'utf8'))
+        )
+      )
     for (const [file, verdict] of found)
-      verdicts.set(file, broken && verdict === 'pass' ? 'other failure' : verdict)
+      verdicts.set(
+        file,
+        broken && (verdict === 'pass' || verdict.includes('assertion')) ? 'other failure' : verdict
+      )
     if (run.status !== 0)
       console.error(
         output

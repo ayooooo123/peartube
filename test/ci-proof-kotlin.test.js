@@ -109,7 +109,9 @@ if (!ran) { console.log('No tests found for given includes'); process.exit(1); }
 if (values.killed) process.kill(process.pid, 'SIGKILL');
 if (values.flood) { process.stdout.write('x'.repeat(65 << 20), () => process.exit(1)); return; }
 if (values.broken) { console.log('FAILURE: Build failed with an exception.'); process.exit(1); }
-process.exit(failed ? 1 : 0);
+// Gradle's own text when selected tests fail, as printed on a Linux runner.
+if (failed) { console.error("FAILURE: Build failed with an exception.\\n\\n* What went wrong:\\nExecution failed for task '" + (p >= 0 ? ':test' : ':' + mod + ':testDebugUnitTest') + "'.\\n> There were failing tests. See the report at: file:///x/index.html"); process.exit(1); }
+process.exit(0);
 `
 const kt = (cls, step) => `package fx\n\n${step}\nclass ${cls} {\n}\n`
 function gradleFixture(t, modules) {

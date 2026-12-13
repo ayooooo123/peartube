@@ -128,6 +128,13 @@ function kotlinResults(tree, files) {
       timeout: 600_000,
       maxBuffer: 64 << 20
     })
+    // A killed or failed process may leave reports from a partial run: never read them.
+    const abnormal =
+      run.error?.code === 'ETIMEDOUT'
+        ? 'timeout'
+        : run.error || run.signal
+          ? 'incomplete run'
+          : null
     const output = `${run.stdout ?? ''}${run.stderr ?? ''}`
     const dir = join(
       tree,
@@ -143,7 +150,7 @@ function kotlinResults(tree, files) {
       const own = reports.filter((r) =>
         names.some((n) => r === `TEST-${n}.xml` || r.startsWith(`TEST-${n}$`))
       )
-      if (run.error?.code === 'ETIMEDOUT') found.set(file, 'timeout')
+      if (abnormal) found.set(file, abnormal)
       else if (own.length)
         found.set(file, junitVerdict(own.map((r) => readFileSync(join(dir, r), 'utf8'))))
       else

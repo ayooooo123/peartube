@@ -76,9 +76,13 @@ function expect(r, code, ...needles) {
 
 // Stands in for the fixture's Gradle wrapper. Like kotlinc, one unresolved key fails the whole module and writes no
 // report. Each test class holds one case: `// expect key=value`, `// throws Type`, or `// ignored`.
+// Like Gradle, buildSrc is its own build: only `-p buildSrc test` runs it, and its reports go to test-results/test.
 const FAKE_GRADLE = `const fs = require('fs'), path = require('path');
 const args = process.argv.slice(2);
-const mod = (args.find(a => a.startsWith(':')) || '::').split(':')[1];
+const p = args.indexOf('-p');
+const mod = p >= 0 ? args[p + 1] : (args.find(a => a.startsWith(':')) || '::').split(':')[1];
+const task = p >= 0 ? 'test' : 'testDebugUnitTest';
+if (p < 0 ? mod === 'buildSrc' || !args.includes(':' + mod + ':testDebugUnitTest') : !args.includes('test')) { console.log('Task not found'); process.exit(1); }
 const classes = args.filter((a, i) => args[i - 1] === '--tests');
 const root = path.join(__dirname, mod);
 const values = Object.fromEntries(fs.readFileSync(path.join(root, 'src/main/values.txt'), 'utf8').trim().split('\\n').map(l => l.split('=')));
@@ -86,7 +90,7 @@ const dir = path.join(root, 'src/test/kotlin');
 const sources = fs.readdirSync(dir, { recursive: true }).filter(f => f.endsWith('.kt')).map(f => fs.readFileSync(path.join(dir, f), 'utf8'));
 for (const s of sources) for (const [, k] of s.matchAll(/^\\/\\/ expect (\\w+)=/gm)) if (!(k in values)) { console.log('e: Unresolved reference: ' + k); process.exit(1); }
 if (values.noreport) { console.log('FAILURE: Build failed with an exception.'); process.exit(1); }
-const out = path.join(root, 'build/test-results/testDebugUnitTest');
+const out = path.join(root, 'build/test-results', task);
 fs.mkdirSync(out, { recursive: true });
 let ran = 0, failed = false;
 for (const cls of classes) {
@@ -102,6 +106,8 @@ for (const cls of classes) {
   fs.writeFileSync(path.join(out, 'TEST-' + cls + '.xml'), '<testsuite><testcase name="t" classname="' + cls + '">' + body + '</testcase></testsuite>');
 }
 if (!ran) { console.log('No tests found for given includes'); process.exit(1); }
+if (values.killed) process.kill(process.pid, 'SIGKILL');
+if (values.flood) { process.stdout.write('x'.repeat(65 << 20), () => process.exit(1)); return; }
 if (values.broken) { console.log('FAILURE: Build failed with an exception.'); process.exit(1); }
 process.exit(failed ? 1 : 0);
 `
@@ -261,6 +267,79 @@ test('a failed base build never proves, even with clean or missing reports', (t)
     'MISMATCH ' + row('android/app/src/test/kotlin/fx/CleanReportTest.kt', 'other failure', 'pass'),
     'MISMATCH ' + row('android/tv/src/test/kotlin/fx/NoRunTest.kt', 'incomplete run', 'pass')
   )
+})
+
+test('Gradle killed or failing after assertion reports never proves; its reports are not read', (t) => {
+  // App: Gradle writes an assertion report, then dies by a signal. TV: it writes one, then overruns the
+  // output buffer, which is a spawn error.
+  const { root, base } = gradleFixture(t, { app: 'v=1\nkilled=1\n', tv: 'v=1\nflood=1\n' })
+  const headFiles = {
+    'android/app/src/main/values.txt': 'v=2\n',
+    'android/app/src/test/kotlin/fx/KilledTest.kt': kt('KilledTest', '// expect v=2'),
+    'android/tv/src/main/values.txt': 'v=2\n',
+    'android/tv/src/test/kotlin/fx/FloodTest.kt': kt('FloodTest', '// expect v=2')
+  }
+  write(root, headFiles)
+  const head = commit(root, 'head', Object.keys(headFiles))
+  expect(
+    run(root, [base, head]),
+    1,
+    'MISMATCH ' + row('android/app/src/test/kotlin/fx/KilledTest.kt', 'incomplete run', 'pass'),
+    'MISMATCH ' + row('android/tv/src/test/kotlin/fx/FloodTest.kt', 'incomplete run', 'pass')
+  )
+})
+
+test('a base Gradle that cannot start never proves, even with a committed assertion report', (t) => {
+  // The spawn fails with EACCES: an error with no signal. The report in the tree is not from this run.
+  const { root } = gradleFixture(t, { app: 'v=1\n' })
+  const report = 'android/app/build/test-results/testDebugUnitTest/TEST-fx.StartTest.xml'
+  write(root, {
+    [report]:
+      '<testsuite><testcase name="t" classname="fx.StartTest"><failure message="expected" type="java.lang.AssertionError">java.lang.AssertionError</failure></testcase></testsuite>'
+  })
+  fs.chmodSync(path.join(root, 'android/gradlew'), 0o644)
+  git(root, ['update-index', '--chmod=-x', 'android/gradlew'])
+  const base = commit(root, 'no runnable wrapper', [report, 'android/gradlew'])
+  const headFiles = {
+    'android/app/src/main/values.txt': 'v=2\n',
+    'android/app/src/test/kotlin/fx/StartTest.kt': kt('StartTest', '// expect v=2')
+  }
+  write(root, headFiles)
+  fs.chmodSync(path.join(root, 'android/gradlew'), 0o755)
+  git(root, ['update-index', '--chmod=+x', 'android/gradlew'])
+  const head = commit(root, 'head', [...Object.keys(headFiles), 'android/gradlew'])
+  expect(
+    run(root, [base, head]),
+    1,
+    'MISMATCH ' + row('android/app/src/test/kotlin/fx/StartTest.kt', 'incomplete run', 'pass')
+  )
+})
+
+test('buildSrc tests run as -p buildSrc test and prove from test-results/test', (t) => {
+  const { root, base } = gradleFixture(t, { buildSrc: 'v=1\nw=1\n' })
+  const fix = {
+    'android/buildSrc/src/main/values.txt': 'v=2\nw=1\n',
+    'android/buildSrc/src/test/kotlin/fx/ProofTest.kt': kt('ProofTest', '// expect v=2')
+  }
+  write(root, fix)
+  const head = commit(root, 'fix', Object.keys(fix))
+  expect(
+    run(root, [base, head]),
+    0,
+    row('android/buildSrc/src/test/kotlin/fx/ProofTest.kt', 'assertion failure', 'pass')
+  )
+  write(root, {
+    'android/buildSrc/src/test/kotlin/fx/BasePassTest.kt': kt('BasePassTest', '// expect w=1')
+  })
+  const more = commit(root, 'base pass', ['android/buildSrc/src/test/kotlin/fx/BasePassTest.kt'])
+  const r = run(root, [base, more])
+  expect(
+    r,
+    1,
+    row('android/buildSrc/src/test/kotlin/fx/ProofTest.kt', 'assertion failure', 'pass'),
+    'MISMATCH ' + row('android/buildSrc/src/test/kotlin/fx/BasePassTest.kt', 'pass', 'pass')
+  )
+  assert.ok(!r.out.includes('MISMATCH android/buildSrc/src/test/kotlin/fx/ProofTest.kt'))
 })
 
 test('a Kotlin test that does not compile on base is never a proof', (t) => {

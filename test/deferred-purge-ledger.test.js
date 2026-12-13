@@ -1,82 +1,137 @@
-// deferred-purge.json storage: entries survive a reopen, bad entries drop, and an unreadable file is never
-// replaced, so it can only keep cores on disk.
+// deferred-purge.json as a node reads it at boot: valid entries survive a restart, malformed entries drop,
+// and an unreadable file is kept aside and never replaced, so it can only keep cores on disk.
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { randomBytes } from 'node:crypto'
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { DEFERRED_PURGE_FILE, openDeferredPurgeLedger } from '../src/node/deferred-purge-ledger.js'
+import createTestnet from 'hyperdht/testnet.js'
+import { createNode } from '../src/index.js'
 
-const hex = () => randomBytes(32).toString('hex')
+const LEDGER = 'deferred-purge.json'
 
-function tempStorage(t) {
-  const dir = mkdtempSync(join(tmpdir(), 'peartube-deferred-ledger-'))
-  t.after(() => rmSync(dir, { recursive: true, force: true }))
-  return dir
+async function until(fn, ms, label) {
+  const end = Date.now() + ms
+  for (;;) {
+    const value = await fn()
+    if (value) return value
+    if (Date.now() > end) throw new Error(`Timed out waiting for ${label}`)
+    await new Promise((resolve) => setTimeout(resolve, 150))
+  }
 }
 
-test('deferrals survive a reopen, forget removes them, and invalid entries are dropped', (t) => {
-  const storage = tempStorage(t)
-  const [a, b] = [hex(), hex()]
-  let clock = 1000
-  const ledger = openDeferredPurgeLedger(storage, { now: () => clock++ })
-  assert.equal(ledger.readable, true)
-  ledger.defer(a, 'remote-writers')
-  ledger.defer(b, 'uncertain')
-  ledger.defer(a, 'saved')
-  ledger.defer('not-a-key', 'remote-writers')
-  assert.deepEqual(ledger.list(), [
-    { hex: a, at: 1000, blocker: 'saved' },
-    { hex: b, at: 1001, blocker: 'uncertain' }
-  ])
+async function harness(t, prefix) {
+  const temp = mkdtempSync(join(tmpdir(), prefix))
+  const testnet = await createTestnet(3)
+  const nodes = new Set()
+  t.after(async () => {
+    for (const node of nodes) await node.close().catch(() => {})
+    await testnet.destroy().catch(() => {})
+    rmSync(temp, { recursive: true, force: true })
+  })
+  return {
+    temp,
+    async open(dir) {
+      const node = await createNode({ storage: dir, bootstrap: testnet.bootstrap })
+      nodes.add(node)
+      return node
+    },
+    async close(node) {
+      nodes.delete(node)
+      await node.close()
+    }
+  }
+}
 
-  const reopened = openDeferredPurgeLedger(storage)
-  assert.deepEqual(reopened.keys(), [a, b], 'both deferrals persist')
-  assert.equal(reopened.list()[0].at, 1000, 'first deferral time is kept')
-  assert.equal(reopened.list()[0].blocker, null, 'blockers are not persisted')
-  reopened.forget(a)
-  assert.deepEqual(openDeferredPurgeLedger(storage).keys(), [b])
+test(
+  'a node keeps valid ledger entries across a restart and drops malformed ones',
+  { timeout: 120_000 },
+  async (t) => {
+    const h = await harness(t, 'peartube-ledger-entries-')
+    const aDir = join(h.temp, 'a')
+    let a = await h.open(aDir)
+    const co = await h.open(join(h.temp, 'co'))
+    // A granted co-writer keeps every retry blocked, so the entry stays listed.
+    await a.grantWriter(co.status().writer, { role: 'writer', alias: 'co-writer' })
+    await h.close(a)
 
-  const c = hex()
-  writeFileSync(
-    join(storage, DEFERRED_PURGE_FILE),
-    JSON.stringify({ [c]: 5, [b.toUpperCase()]: 6, short: 7, [hex()]: 'later', [hex()]: null })
-  )
-  assert.deepEqual(
-    openDeferredPurgeLedger(storage).keys(),
-    [c],
-    'only lowercase keys with a time load'
-  )
-})
+    const valid = randomBytes(32).toString('hex')
+    writeFileSync(
+      join(aDir, LEDGER),
+      JSON.stringify({
+        [valid]: 5,
+        [randomBytes(32).toString('hex').toUpperCase()]: 6,
+        short: 7,
+        [randomBytes(32).toString('hex')]: 'later',
+        [randomBytes(32).toString('hex')]: null
+      })
+    )
+    a = await h.open(aDir)
+    const first = await a.storageBreakdown()
+    assert.equal(first.deferredPurgeLedgerReadable, true, 'the ledger loads')
+    assert.deepEqual(
+      first.deferredPurges.map((d) => [d.key, d.removedAt]),
+      [[valid.slice(0, 12), 5]],
+      'only a lowercase key with a numeric time loads'
+    )
+    const report = await until(
+      async () => {
+        const r = await a.storageBreakdown()
+        return r.deferredPurges[0]?.blocker ? r : null
+      },
+      30_000,
+      'the boot retry to record its blocker'
+    )
+    assert.deepEqual(report.deferredPurges, [
+      { key: valid.slice(0, 12), removedAt: 5, blocker: 'remote-writers' }
+    ])
+  }
+)
 
 for (const [label, content] of [
   ['corrupt JSON', '{"broken'],
   ['an array', '[]'],
   ['a bare value', '42']
 ]) {
-  test(`a ledger holding ${label} loads empty, reports unreadable and is never overwritten`, (t) => {
-    const storage = tempStorage(t)
-    const file = join(storage, DEFERRED_PURGE_FILE)
-    writeFileSync(file, content)
-    const ledger = openDeferredPurgeLedger(storage)
-    assert.equal(ledger.readable, false)
-    assert.deepEqual(ledger.keys(), [], 'nothing is named for deletion')
+  test(
+    `a node with a ledger holding ${label} lists nothing and never overwrites it`,
+    { timeout: 120_000 },
+    async (t) => {
+      const h = await harness(t, 'peartube-ledger-unreadable-')
+      const aDir = join(h.temp, 'a')
+      mkdirSync(aDir, { recursive: true })
+      writeFileSync(join(aDir, LEDGER), content)
 
-    const fresh = hex()
-    ledger.defer(fresh, 'remote-writers')
-    assert.equal(ledger.has(fresh), true, 'this session still remembers a new deferral')
-    ledger.forget(fresh)
+      let a = await h.open(aDir)
+      const report = await a.storageBreakdown()
+      assert.equal(
+        report.deferredPurgeLedgerReadable,
+        false,
+        'Inspect Storage flags the unreadable ledger'
+      )
+      assert.deepEqual(report.deferredPurges, [], 'nothing is named for deletion')
+      const aside = readdirSync(aDir).filter((n) => n.startsWith(`${LEDGER}.corrupt-`))
+      assert.equal(aside.length, 1, 'the unreadable file is kept aside')
+      assert.equal(readFileSync(join(aDir, aside[0]), 'utf8'), content, 'its bytes are unchanged')
+      assert.equal(existsSync(join(aDir, LEDGER)), false, 'no new ledger replaces it')
 
-    const aside = readdirSync(storage).filter((n) =>
-      n.startsWith(`${DEFERRED_PURGE_FILE}.corrupt-`)
-    )
-    assert.equal(aside.length, 1, 'the unreadable file is kept aside')
-    assert.equal(readFileSync(join(storage, aside[0]), 'utf8'), content, 'its bytes are unchanged')
-    assert.equal(existsSync(file), false, 'no new ledger replaces it')
-
-    const again = openDeferredPurgeLedger(storage)
-    assert.equal(again.readable, false, 'it stays unreadable until someone recovers it')
-    assert.deepEqual(again.keys(), [])
-  })
+      await h.close(a)
+      a = await h.open(aDir)
+      assert.equal(
+        (await a.storageBreakdown()).deferredPurgeLedgerReadable,
+        false,
+        'it stays unreadable until someone recovers it'
+      )
+      assert.equal(existsSync(join(aDir, LEDGER)), false)
+    }
+  )
 }

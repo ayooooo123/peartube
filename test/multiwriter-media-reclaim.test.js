@@ -261,6 +261,13 @@ test(
       'Inspect Storage flags the unreadable ledger'
     )
     assert.deepEqual(report.deferredPurges, [])
+    // A removal in this session still defers in memory, but the damaged file is never written over.
+    const later = await publishAndRemove(a, 'imdb:tt9920006', 'Removed After Damage')
+    assert.deepEqual(
+      (await a.storageBreakdown()).deferredPurges.map((d) => [d.key, d.blocker]),
+      [[later.blobs.slice(0, 12), 'remote-writers']]
+    )
+    assert.equal(existsSync(join(aDir, 'deferred-purge.json')), false)
     await a.revokeWriter(coWriter)
     await a.clearCache(null)
     await assertWhole(a, video.blobs, 'a core the ledger can no longer name stays on disk')

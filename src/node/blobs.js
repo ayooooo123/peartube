@@ -1533,7 +1533,9 @@ export async function createBlobs(ctx) {
         }
       } while (deferredRetryAgain && !ctx.life.closing)
       if (purged > 0) {
-        await gcStorage({ full: false }).catch(() => {})
+        await gcStorage({ full: false }).catch((err) => {
+          logger.warn('blobs deferred purge compaction failed:', err?.message || err)
+        })
         ctx.update()
       }
       return { purged, deferred: deferredPurge.size }
@@ -1545,7 +1547,9 @@ export async function createBlobs(ctx) {
   if (deferredPurge.size > 0 && !ctx.life.closing) {
     deferredBootTimer = setTimeout(() => {
       deferredBootTimer = null
-      retryDeferredPurges().catch(() => {})
+      retryDeferredPurges().catch((err) => {
+        logger.warn('blobs deferred purge boot retry failed:', err?.message || err)
+      })
     }, 5_000)
     deferredBootTimer.unref?.()
   }
@@ -2976,7 +2980,9 @@ export async function createBlobs(ctx) {
         logger.debug('blobs LRU hydration ended on close:', err?.message || err)
       })
       await ceilingPass?.catch(() => {})
-      await deferredRetryPass?.catch(() => {})
+      await deferredRetryPass?.catch((err) => {
+        logger.debug('blobs deferred purge retry ended on close:', err?.message || err)
+      })
       while (hexGates.size > 0) {
         await Promise.allSettled([...hexGates.values()])
       }

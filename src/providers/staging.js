@@ -19,15 +19,18 @@ export const RELEASE_ID =
 export const MIRRORED_LIST = '.peartube-mirrored.json'
 
 // `<dir>/<name>`, or `<stem> (2)<ext>`… when that name is taken: a mirror never overwrites a file already there.
-export function freePath(dir, name) {
+// `taken`: paths already given to other files of the same placement, which are not on disk yet.
+export function freePath(dir, name, taken = null) {
   const ext = extname(name)
   const stem = basename(name, ext)
   let candidate = join(dir, name)
   for (let n = 2; n < 1000; n++) {
-    try {
-      statSync(candidate)
-    } catch {
-      return candidate
+    if (!taken?.has(candidate)) {
+      try {
+        statSync(candidate)
+      } catch {
+        return candidate
+      }
     }
     candidate = join(dir, `${stem} (${n})${ext}`)
   }

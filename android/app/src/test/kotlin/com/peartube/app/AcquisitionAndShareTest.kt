@@ -186,6 +186,31 @@ class AcquisitionAndShareTest {
         assertTrue(retryableFailed.retryable)
     }
 
+    // A failed Soulseek job whose files are saved cannot run again: the relay refuses Retry, and the next import adds
+    // the files. The app showed Retry and then "Resuming" for it.
+    @Test
+    fun aSavedFailedJobOffersNoRetryAndARefusedRetryShowsItsReason() {
+        fun job(status: String, saved: Boolean = false, retryable: Boolean = false, plugin: String = "soulseek") =
+            AcquireJob.from(
+                JSONObject().put("jobId", "j").put("plugin", plugin).put("status", status)
+                    .put("error", "The files are saved, and the next import tries them again.")
+                    .apply {
+                        if (saved) put("saved", true)
+                        if (retryable) put("retryable", true)
+                    },
+            )
+        assertFalse(job("failed", saved = true).canRetry)
+        assertTrue(job("failed", retryable = true).canRetry)
+        assertTrue(job("failed").canRetry)
+        assertFalse(job("failed", plugin = "http").canRetry)
+        assertFalse(job("queued").canRetry)
+        assertEquals(
+            "The files are saved, and the next import tries them again.",
+            job("failed", saved = true).retryRefusal(),
+        )
+        assertNull(job("queued").retryRefusal())
+    }
+
     // Every step after the bytes arrived read "Saving", so a job stuck on its library write looked like a slow save.
     @Test
     fun saveStepsShowTheirPhaseAndAStalledWriteShowsItsReason() {

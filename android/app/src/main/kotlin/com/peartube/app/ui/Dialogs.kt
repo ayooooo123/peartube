@@ -1065,7 +1065,7 @@ fun AddToLibrarySheet(
                         AcquireJobCard(
                             job = job,
                             onAction = { model.cancelOrDismissJob(job.jobId) },
-                            onRetry = if (job.isFailed && (job.retryable || job.plugin.equals("soulseek", ignoreCase = true))) {
+                            onRetry = if (job.canRetry) {
                                 { model.retryJob(job.jobId) }
                             } else {
                                 null

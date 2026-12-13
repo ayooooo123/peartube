@@ -51,6 +51,38 @@ const MAX_AUTO_WAKE_RESUMES = 3
 const STALE_JOB_TTL_MS = 7 * 24 * 60 * 60 * 1000
 const JOBS_FILENAME = 'soulseek-jobs.json'
 
+// 'same' when `b` holds the bytes of `a`, 'prefix' when `b` holds only their start (a copy that stopped part way), else
+// 'different'.
+function compareFiles(a, b) {
+  const fa = openSync(a, 'r')
+  try {
+    const fb = openSync(b, 'r')
+    try {
+      const sizeA = fstatSync(fa).size
+      const sizeB = fstatSync(fb).size
+      if (sizeB > sizeA) return 'different'
+      const bufA = b4a.alloc(Math.min(sizeB, 1 << 20))
+      const bufB = b4a.alloc(bufA.length)
+      for (let pos = 0; pos < sizeB;) {
+        const n = Math.min(bufA.length, sizeB - pos)
+        const readA = readSync(fa, bufA, 0, n, pos)
+        const readB = readSync(fb, bufB, 0, n, pos)
+        if (readA !== n || readB !== n || !b4a.equals(bufA.subarray(0, n), bufB.subarray(0, n)))
+          return 'different'
+        pos += n
+      }
+      return sizeB === sizeA ? 'same' : 'prefix'
+    } finally {
+      closeSync(fb)
+    }
+  } finally {
+    closeSync(fa)
+  }
+}
+
+const placingError = (failure) =>
+  `Moving the saved files into the import folder failed: ${failure}. The app tries again when it restarts.`
+
 function moveIntoPlace(from, to) {
   try {
     renameSync(from, to)
@@ -748,8 +780,7 @@ export function createSoulseekPlugin({
       if (closedWhileSaving) status = 'failed'
       const unplaced = Array.isArray(entry.placing) ? finishPlacing(workDir, entry.placing) : null
       let error = entry.error || null
-      if (unplaced)
-        error = `Moving the saved files into the import folder failed: ${unplaced}. The app tries again when it restarts.`
+      if (unplaced) error = placingError(unplaced)
       else if (closedWhileSaving || Array.isArray(entry.placing))
         error = 'The app closed before the file reached the library. The next import adds it.'
 
@@ -832,39 +863,60 @@ export function createSoulseekPlugin({
   // the download folder can hold the only full copy of a track.
   function finishPlacing(workDir, placing) {
     const root = resolve(stagingRoot)
+    // Every planned destination, so that a file moved to a new name does not take another file's name.
+    const taken = new Set(placing.map((p) => resolve(root, String(p?.to || ''))))
     let failure = null
     for (const p of placing) {
-      const dst = resolve(root, String(p?.to || ''))
-      if (!dst.startsWith(root + sep) || typeof p.from !== 'string' || p.from !== basename(p.from))
+      const planned = resolve(root, String(p?.to || ''))
+      if (
+        !planned.startsWith(root + sep) ||
+        typeof p.from !== 'string' ||
+        p.from !== basename(p.from)
+      )
         continue
-      const src = join(workDir, p.from)
       try {
-        // Every download is complete before the first move, so it replaces a copy that stopped part way.
-        if (existsSync(src)) {
-          if (existsSync(dst) && statSync(dst).size === statSync(src).size)
-            rmSync(src, { force: true })
-          else {
-            mkdirSync(dirname(dst), { recursive: true })
-            moveFile(src, dst)
-          }
-        }
+        const dst = placeSaved(join(workDir, p.from), planned, taken)
+        p.to = relative(root, dst)
         if (typeof p.sidecar === 'string' && !existsSync(`${dst}.json`))
           writeFileSync(`${dst}.json`, p.sidecar)
         noteMirrored(dirname(dst), [basename(dst)])
       } catch (err) {
         failure ||= err?.message || String(err)
         logger.warn('soulseek placement finish failed:', failure)
-        // A part copy must not reach the import: the full download stays in the download folder for the next try.
-        try {
-          if (existsSync(src) && existsSync(dst) && statSync(dst).size !== statSync(src).size)
-            rmSync(dst, { force: true })
-        } catch (cleanupErr) {
-          logger.warn('soulseek part copy removal failed:', cleanupErr?.message || cleanupErr)
-        }
       }
     }
     if (!failure) cleanupDir(workDir)
     return failure
+  }
+
+  // Moves one saved download `src` to its `planned` name and returns where it went. A file already there that holds
+  // the same bytes is this move, finished before the stop. A file that holds only their start is a copy of this download
+  // that stopped part way: the full download replaces it. Any other file keeps its name, and the download takes a free
+  // one.
+  function placeSaved(src, planned, taken) {
+    if (!existsSync(src)) return planned
+    const found = existsSync(planned) ? compareFiles(src, planned) : null
+    if (found === 'same') {
+      rmSync(src, { force: true })
+      return planned
+    }
+    const dst =
+      found === 'different' ? freePath(dirname(planned), basename(planned), taken) : planned
+    taken.add(dst)
+    mkdirSync(dirname(dst), { recursive: true })
+    try {
+      moveFile(src, dst)
+    } catch (err) {
+      // A part copy must not reach the import: the full download stays in the download folder for the next try. `dst`
+      // held nothing, or a part copy of this download, before this move.
+      try {
+        if (existsSync(dst) && compareFiles(src, dst) !== 'same') rmSync(dst, { force: true })
+      } catch (cleanupErr) {
+        logger.warn('soulseek part copy removal failed:', cleanupErr?.message || cleanupErr)
+      }
+      throw err
+    }
+    return dst
   }
 
   async function loginWithBackoff(job) {
@@ -1170,10 +1222,13 @@ export function createSoulseekPlugin({
           downloaded.length === 1 && !single && !callerRelease && callerId && ID.test(callerId)
             ? JSON.stringify({ id: callerId, title: job.title })
             : null
-        const moves = downloaded.map((d) => ({
-          d,
-          dst: freePath(finalAlbumDir, single ? single.file : d.name)
-        }))
+        // Each destination is taken as it is planned: two downloads never get the same free name.
+        const taken = new Set()
+        const moves = downloaded.map((d) => {
+          const dst = freePath(finalAlbumDir, single ? single.file : d.name, taken)
+          taken.add(dst)
+          return { d, dst }
+        })
         // The plan is saved before the first file moves: a process that stops between two moves, or before the next
         // save, comes back with `placing` and finishes the moves (`finishPlacing`). It must not download again: the
         // next import adds the files.
@@ -1439,7 +1494,7 @@ export function createSoulseekPlugin({
 
   // `idleMs`: how long a waiting or transferring job has gone without a phase change or a new byte, so a client can
   // tell a slow peer from a stuck one without comparing clocks.
-  function publicSlskJob({ cancelled: _c, progressAt, ...rest }) {
+  function publicSlskJob({ cancelled: _c, progressAt, placing: _p, ...rest }) {
     const waiting = rest.status === 'queued' || rest.status === 'transferring'
     return {
       ...rest,
@@ -1476,6 +1531,17 @@ export function createSoulseekPlugin({
       return publicSlskJob(j)
     }
     if (j.status !== 'announcing') {
+      // A job with files not yet placed holds the only full copy: it goes only once the moves succeed.
+      if (j.placing && meta) {
+        const failure = finishPlacing(meta.workDir, j.placing)
+        if (failure) {
+          j.error = placingError(failure)
+          saveJobs()
+          onchange?.()
+          return publicSlskJob(j)
+        }
+        delete j.placing
+      }
       if (persistJobs && meta?.workDir) cleanupDir(meta.workDir)
       jobs.delete(jobId)
       jobMeta.delete(jobId)

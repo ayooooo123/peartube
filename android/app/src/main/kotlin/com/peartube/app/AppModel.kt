@@ -8002,6 +8002,11 @@ class AppModel(private val app: Application) {
         scope.launch {
             loopbackApi.retryJob(jobId).fold(
                 onSuccess = { job ->
+                    val refusal = job.retryRefusal()
+                    if (refusal != null) {
+                        error.value = refusal
+                        return@fold
+                    }
                     recordSubmittedJob(job)
                     notice.value = "Resuming ${job.title.ifBlank { "download" }}…"
                 },

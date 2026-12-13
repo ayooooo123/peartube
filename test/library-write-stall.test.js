@@ -524,8 +524,8 @@ async function importThenRemoveAll(mirror, storage, albumDir) {
 
 // `releaseId`: the mirror pins its album folder to that release (ALBUM_PIN) before it moves a file. `allGone`: no
 // download is in its folder at the restart, so the restore moves nothing. `orphans`: another program has a sidecar
-// with no file beside it at the free name of One and at the planned name of Three, and the user dismisses the job
-// after the restart.
+// with no file beside it at the free name of One and at the planned name of Three. The process is still stopped at
+// the restart, so the restore at load moves nothing, and the user then dismisses the job: the dismiss moves the files.
 async function restartKeepsOtherFiles(
   t,
   { releaseId = null, allGone = false, orphans = false } = {}
@@ -599,13 +599,20 @@ async function restartKeepsOtherFiles(
     : {}
   for (const [path, body] of Object.entries(orphanSidecars)) writeFileSync(path, body)
 
-  stop = false
+  stop = orphans
   const second = await slsk()
   const oursAtFreeName = join(albumDir, `01 - One (${orphans ? 3 : 2}).flac`)
   const oursThree = orphans ? join(albumDir, '03 - Three (2).flac') : planned['03 - Three']
+  if (orphans) {
+    assert.ok(second.getProviderJob(entry.id), 'the restore at load keeps the job')
+    assert.ok(existsSync(src['03 - Three']), 'and its download, which it did not move')
+    stop = false
+    const dismissed = second.cancelProviderJob(entry.id)
+    assert.equal(dismissed?.status, 'removed', 'the dismiss moves the files and removes the job')
+    assert.equal(second.getProviderJob(entry.id), null)
+  }
   const listFile = join(albumDir, MIRRORED_LIST)
   const marked = existsSync(listFile) ? JSON.parse(readFileSync(listFile, 'utf8')).sort() : null
-  if (orphans) second.cancelProviderJob(entry.id)
 
   await importThenRemoveAll(second, storage, albumDir)
 

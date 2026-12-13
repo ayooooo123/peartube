@@ -186,6 +186,26 @@ class AcquisitionAndShareTest {
         assertTrue(retryableFailed.retryable)
     }
 
+    // Every step after the bytes arrived read "Saving", so a job stuck on its library write looked like a slow save.
+    @Test
+    fun saveStepsShowTheirPhaseAndAStalledWriteShowsItsReason() {
+        fun label(status: String, phase: String? = null, error: String? = null) =
+            AcquireJob.from(
+                JSONObject().put("jobId", "j").put("status", status).apply {
+                    if (phase != null) put("phase", phase)
+                    if (error != null) put("error", error)
+                },
+            ).statusLabel()
+        assertEquals("Adding to library", label("announcing"))
+        assertEquals("Waiting to import", label("announcing", phase = "waiting"))
+        assertEquals("Importing", label("announcing", phase = "importing"))
+        assertEquals(
+            "Retrying: Adding to the library took over 60 s. It keeps trying.",
+            label("announcing", error = "Adding to the library took over 60 s. It keeps trying."),
+        )
+        assertEquals("Saving", label("muxing"))
+    }
+
     @Test
     fun parsesUnifiedSourceSearchResults() {
         val payload = JSONObject()

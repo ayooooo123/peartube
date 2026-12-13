@@ -1122,6 +1122,9 @@ export function createSoulseekPlugin({
       if (placeAndScan)
         finalScan = await placeAndScan(place, ctx, { cancelled: () => closed || job.cancelled })
       else place()
+      // The files are saved; a channel write past its limit (src/mirror.js `scanFolder`) adds them when it lands.
+      if (finalScan?.failed?.some((f) => f.pending))
+        job.note = 'Saved. The track appears in your library soon.'
 
       Object.assign(job, {
         status: 'done',

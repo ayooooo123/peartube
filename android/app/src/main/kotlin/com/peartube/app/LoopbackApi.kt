@@ -247,7 +247,14 @@ data class AcquireJob(
                     else -> "Downloading…"
                 }
             }
-            "saving", "importing", "processing", "muxing", "verifying", "scanning", "publishing", "announcing" -> "Saving"
+            // The engine retries a channel write that failed or ran past its limit: show why instead of "Saving".
+            "saving", "importing", "processing", "muxing", "verifying", "scanning", "publishing", "announcing" -> when {
+                !error.isNullOrBlank() -> "Retrying: $error"
+                phase.equals("waiting", ignoreCase = true) -> "Waiting to import"
+                phase.equals("importing", ignoreCase = true) || st == "importing" -> "Importing"
+                st == "announcing" || st == "publishing" -> "Adding to library"
+                else -> "Saving"
+            }
             "done", "completed", "complete", "added" -> "Added"
             "cancelled", "canceled" -> "Cancelled"
             "failed", "error", "dead" -> if (!error.isNullOrBlank()) "Failed: $error" else "Failed"

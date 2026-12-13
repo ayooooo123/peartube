@@ -33,6 +33,7 @@ import { albumKey, parseTags } from './tags.js'
 import { createHiverelaySeeder } from './hiverelay.js'
 import { createTrafficGate } from './traffic.js'
 import { readJsonState, writeJsonState } from './state-file.js'
+import { announceWithin } from './announce-within.js'
 import { logger } from '#logger'
 import { send } from './art.js'
 import { createSoulseekPlugin } from './providers/soulseek.js'
@@ -245,6 +246,8 @@ export async function createMirrorHost({
   pollIntervalMs = 60_000,
   // How long a provider's finished save waits for another import to finish before it gives up with nothing placed.
   importWaitMs = 120_000,
+  // How long an imported file waits for its channel write before the import moves on (`announceWithin`).
+  announceTimeoutMs = 60_000,
   onchange = null,
   // Called with the host before the startup backfill and folder import, so a caller can close it while they run.
   // A host that is closed inside this call starts neither.
@@ -308,9 +311,24 @@ export async function createMirrorHost({
         onchange?.()
         return job
       },
+      // A write that runs past the limit rejects with `late`: the op once that write lands, or null if it fails.
       async ingestStream({ id, title, stream, private: isPrivate = false, music = null }) {
         const op = await node.put({ id, title, private: Boolean(isPrivate), music }, stream)
-        await node.append(op)
+        const write = Promise.resolve().then(() => node.append(op))
+        try {
+          await announceWithin(write, announceTimeoutMs)
+        } catch (err) {
+          if (err.code === 'ANNOUNCE_TIMEOUT') {
+            err.late = write.then(
+              () => {
+                onchange?.()
+                return op
+              },
+              () => null
+            )
+          }
+          throw err
+        }
         onchange?.()
         return op
       },
@@ -566,6 +584,8 @@ export async function createMirrorHost({
 
   const stagingDir = join(storage, 'staging')
   let scanningWatchDir = false
+  // Ledger keys of files whose channel write ran past its limit and still runs: no scan puts them a second time.
+  const lateWrites = new Set()
   async function scanFolder(dir, ctx, prefix = '') {
     if (!dir || !existsSync(dir)) return { scanned: 0, ingested: 0, items: [] }
     if (scanningWatchDir) return { scanned: 0, ingested: 0, busy: true, items: [] }
@@ -580,6 +600,7 @@ export async function createMirrorHost({
       // mirror-watch.json is not invalidated and nothing already imported is ingested a second time.
       const ledgerKey = (f) => prefix + f.rel
       const unchanged = (f) => {
+        if (lateWrites.has(ledgerKey(f))) return true
         const prev =
           watchLedger[ledgerKey(f)] || (f.dir || prefix ? null : watchLedger[basename(f.rel)])
         return Boolean(prev && prev.size === f.st.size && prev.mtimeMs === Math.trunc(f.st.mtimeMs))
@@ -628,15 +649,7 @@ export async function createMirrorHost({
             channel: mirrorChannel,
             music: meta.music || null
           })
-          watchLedger[key] = {
-            size: st.size,
-            mtimeMs: Math.trunc(st.mtimeMs),
-            id: op.id,
-            blobs: op.blobs,
-            sha256: op.sha256,
-            ingestedAt: Date.now()
-          }
-          saveWatchLedger()
+          recordIngest(key, st, op)
           ingested.push({
             file: basename(rel),
             rel,
@@ -646,13 +659,40 @@ export async function createMirrorHost({
             sha256: op.sha256
           })
         } catch (err) {
-          failed.push({ file: basename(rel), rel, error: err?.message || String(err) })
+          // A write past its limit is recorded once it lands; one that fails leaves the file for the next scan.
+          if (err?.late) {
+            lateWrites.add(key)
+            err.late
+              .then((op) => {
+                if (op) recordIngest(key, st, op)
+              })
+              .catch((lateErr) => logger.warn('mirror late ledger save failed:', lateErr?.message))
+              .finally(() => lateWrites.delete(key))
+          }
+          failed.push({
+            file: basename(rel),
+            rel,
+            error: err?.message || String(err),
+            ...(err?.late ? { pending: true } : {})
+          })
         }
       }
       return { scanned, ingested: ingested.length, failed, items: ingested }
     } finally {
       scanningWatchDir = false
     }
+  }
+
+  function recordIngest(key, st, op) {
+    watchLedger[key] = {
+      size: st.size,
+      mtimeMs: Math.trunc(st.mtimeMs),
+      id: op.id,
+      blobs: op.blobs,
+      sha256: op.sha256,
+      ingestedAt: Date.now()
+    }
+    saveWatchLedger()
   }
 
   // A provider's finished files and their import as one step. `place` (synchronous) moves the files into the import

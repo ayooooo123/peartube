@@ -6809,7 +6809,7 @@ impl PearTube {
         let old_api = self.api_client();
 
         let mut next_settings = self.settings.clone();
-        next_settings.tracker = channel_key.clone();
+        let previous_tracker = std::mem::replace(&mut next_settings.tracker, channel_key.clone());
         // Never persist plaintext mnemonic to disk; pass mnemonic only in memory if no master_seed.
         keychain::zeroize_string(&mut next_settings.mnemonic);
         next_settings.onboarding_completed = true;
@@ -6881,7 +6881,7 @@ impl PearTube {
                 Ok(st) => {
                     let _ = w.claim_device(&master_seed, &mnemonic, &dev_name).await;
                     if keep_local_channel {
-                        let _ = w.migrate_local_library().await;
+                        let _ = w.migrate_local_library(&previous_tracker).await;
                     }
                     if merge_local_data {
                         let now_ms = now_epoch_ms();

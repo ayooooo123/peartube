@@ -13,6 +13,7 @@ import { unwrapVideoKey, wrapVideoKey } from '../mnemonic.js'
 import { logger } from '#logger'
 import { readJsonState, writeJsonState } from '../state-file.js'
 import { collectKnownSystemDiscs } from './storage-breakdown.js'
+import { openDeferredPurgeLedger } from './deferred-purge-ledger.js'
 import { isStreamableAnnounce } from './catalog.js'
 import {
   BLOB_BLOCK_SIZE,
@@ -1411,39 +1412,8 @@ export async function createBlobs(ctx) {
   const DEFERRED_VIEW_TIMEOUT_MS = 5_000
   // Owned per-video cores whose removal deferred the physical purge. Without this ledger they stay on disk for
   // good: after a restart nothing names them owned, and Clear Cache never touches a named, writable core.
-  // Private, beside settings.json: `{ [blobsHex]: removedAtMs }`. A ledger that cannot be read purges nothing.
-  const deferredPurgePath = join(storage, 'deferred-purge.json')
-  const deferredPurge = new Map() // blobsHex -> { at, blocker }
-  try {
-    const saved = readJsonState(deferredPurgePath, {
-      onMissing: {},
-      validate: (v) => v !== null && typeof v === 'object' && !Array.isArray(v)
-    })
-    for (const [hex, at] of Object.entries(saved)) {
-      if (HEX64.test(hex) && Number.isFinite(at)) deferredPurge.set(hex, { at, blocker: null })
-    }
-  } catch (err) {
-    logger.warn('blobs deferred-purge ledger unreadable:', err?.code || err?.message || err)
-  }
-  function writeDeferredPurge() {
-    try {
-      writeJsonState(
-        deferredPurgePath,
-        Object.fromEntries([...deferredPurge].map(([hex, d]) => [hex, d.at])),
-        { mode: 0o600 }
-      )
-    } catch (err) {
-      logger.warn('blobs deferred-purge persist failed:', err?.code || err?.message || err)
-    }
-  }
-  function noteDeferredPurge(hex, blocker) {
-    const prev = deferredPurge.get(hex)
-    deferredPurge.set(hex, { at: prev?.at || Date.now(), blocker })
-    if (!prev) writeDeferredPurge()
-  }
-  function forgetDeferredPurge(hex) {
-    if (deferredPurge.delete(hex)) writeDeferredPurge()
-  }
+  // The ledger only remembers; every purge decision below re-checks the live state.
+  const deferredPurge = openDeferredPurgeLedger(storage)
   // A followed channel that announces this core may hold no other copy of it.
   function followedSourceReference(hex) {
     for (const src of ctx.sources?.extraSources?.values?.() || []) {
@@ -1453,8 +1423,8 @@ export async function createBlobs(ctx) {
   }
 
   // Physically removes an owned per-video core once its last reference is gone. Runs under the hex gate.
-  // Returns false (nothing purged) when a reference reappears, or when `requireWritable` finds a core this node
-  // did not author.
+  // Returns 'purged' (or already gone), 'referenced' when a reference reappears, 'closing', or 'not-owned' when
+  // `requireWritable` finds a core this node did not author.
   async function purgeOwnedCore(hex, { requireWritable = false, timeout = 0 } = {}) {
     for (const [tag, ranges] of warmRanges) {
       if (tag.startsWith(`${hex}:`)) {
@@ -1466,7 +1436,8 @@ export async function createBlobs(ctx) {
     const openSession = blobCores.get(hex)
     blobCores.delete(hex)
     if (openSession) await openSession.close().catch(() => {})
-    if (ctx.life.closing || (await hasLiveBlobReference(hex, null, { timeout }))) return false
+    if (ctx.life.closing) return 'closing'
+    if (await hasLiveBlobReference(hex, null, { timeout })) return 'referenced'
     const victim = ctx.storage.store.get({
       key: b4a.from(hex, 'hex'),
       active: false,
@@ -1480,7 +1451,7 @@ export async function createBlobs(ctx) {
         if (err?.code !== 'STORAGE_EMPTY') throw err
         empty = true
       }
-      if (!empty && requireWritable && !victim.writable) return false
+      if (!empty && requireWritable && !victim.writable) return 'not-owned'
       ctx.net.leaveContent(hex)
       retiredOwned.add(hex)
       await dropOwned(hex)
@@ -1498,7 +1469,7 @@ export async function createBlobs(ctx) {
       .catch(() => null)
     if (beaconDisc)
       await ctx.storage.store.purge({ discoveryKey: beaconDisc }, { force: true }).catch(() => {})
-    return true
+    return 'purged'
   }
 
   // Re-checks one deferred core under its gate with the same gates as the first attempt, plus saved copies,
@@ -1508,25 +1479,27 @@ export async function createBlobs(ctx) {
   async function retryDeferredPurgeUnlocked(hex) {
     if (ctx.life.closing || ctx.storage.coreStorage.closed) return 'closing'
     if (isHeld(hex) || pendingKeep.has(hex)) return 'saved'
+    // A live slot or entry makes the core current media again; a later removal defers it anew.
     if (slotSet.has(hex)) {
-      forgetDeferredPurge(hex)
+      deferredPurge.forget(hex)
       return 'slot'
     }
     if (await hasLiveBlobReference(hex, null, { timeout: DEFERRED_VIEW_TIMEOUT_MS })) {
-      forgetDeferredPurge(hex)
+      deferredPurge.forget(hex)
       return 'referenced'
     }
     if (followedSourceReference(hex)) return 'followed-source'
     if (isBlobActive(hex)) return 'playing'
     if (await hasRemoteChannelWriters()) return 'remote-writers'
     if (isHeld(hex) || pendingKeep.has(hex)) return 'saved'
-    const purged = await purgeOwnedCore(hex, {
+    const outcome = await purgeOwnedCore(hex, {
       requireWritable: true,
       timeout: DEFERRED_VIEW_TIMEOUT_MS
     })
-    if (!purged) return ctx.life.closing ? 'closing' : 'referenced'
-    forgetDeferredPurge(hex)
-    return null
+    if (outcome === 'closing') return outcome
+    // Purged, live again, or not ours (cache rules own it): nothing left to defer. Forgetting never deletes.
+    deferredPurge.forget(hex)
+    return outcome === 'purged' ? null : outcome
   }
 
   let deferredRetryPass = null
@@ -1543,7 +1516,7 @@ export async function createBlobs(ctx) {
       let purged = 0
       do {
         deferredRetryAgain = false
-        for (const hex of [...deferredPurge.keys()]) {
+        for (const hex of deferredPurge.keys()) {
           if (ctx.life.closing) break
           const blocker = await withHexGate(hex, () => retryDeferredPurgeUnlocked(hex)).catch(
             (err) => {
@@ -1556,7 +1529,7 @@ export async function createBlobs(ctx) {
             }
           )
           if (blocker === null) purged++
-          else if (deferredPurge.has(hex)) deferredPurge.get(hex).blocker = blocker
+          else deferredPurge.block(hex, blocker)
         }
       } while (deferredRetryAgain && !ctx.life.closing)
       if (purged > 0) {
@@ -1589,15 +1562,15 @@ export async function createBlobs(ctx) {
         try {
           if (await hasLiveBlobReference(entry.blobs, null)) return
           if (await hasRemoteChannelWriters()) {
-            noteDeferredPurge(entry.blobs, 'remote-writers')
+            deferredPurge.defer(entry.blobs, 'remote-writers')
             return
           }
         } catch (err) {
-          noteDeferredPurge(entry.blobs, 'uncertain')
+          deferredPurge.defer(entry.blobs, 'uncertain')
           throw err
         }
-        didClear = await purgeOwnedCore(entry.blobs)
-        if (didClear) forgetDeferredPurge(entry.blobs)
+        didClear = (await purgeOwnedCore(entry.blobs)) === 'purged'
+        if (didClear) deferredPurge.forget(entry.blobs)
         return
       }
       const slot = blobSlots.find((s) => s.key === entry.blobs)
@@ -3064,8 +3037,7 @@ export async function createBlobs(ctx) {
     gcStorage,
     gcUnreferencedSlotBlob,
     retryDeferredPurges,
-    deferredPurges: () =>
-      [...deferredPurge].map(([hex, d]) => ({ hex, at: d.at, blocker: d.blocker })),
+    deferredPurges: () => ({ readable: deferredPurge.readable, entries: deferredPurge.list() }),
     evictBehind,
     cachedTotalBytes,
     get cacheMaxBytes() {

@@ -471,6 +471,7 @@ export async function inspectStorageBreakdown(ctx, { trackersDir = null, castDir
   const rocksdbDeadEstimateBytes =
     rocksdbLiveBytes !== null ? Math.max(0, corestoreDiskBytes - rocksdbLiveBytes) : null
 
+  const deferred = ctx.blobs.deferredPurges?.() ?? null
   const storageSubdirsScan = listDirectSubdirs(storage)
   const trackersDirsScan = trackersDir
     ? listDirectSubdirs(trackersDir, storage)
@@ -512,7 +513,9 @@ export async function inspectStorageBreakdown(ctx, { trackersDir = null, castDir
     castDir: castDir ? safeDirStats(castDir) : null,
     orphanAdoption: ctx.blobs.orphanScanStats?.() ?? null,
     // Removed media whose purge waits; `blocker` names the check that held it (null: not retried yet).
-    deferredPurges: (ctx.blobs.deferredPurges?.() || []).map((d) => ({
+    // An unreadable ledger lists nothing and purges nothing; the flag says the list may be incomplete.
+    deferredPurgeLedgerReadable: deferred ? deferred.readable : null,
+    deferredPurges: (deferred?.entries || []).map((d) => ({
       key: d.hex.slice(0, 12),
       removedAt: d.at,
       blocker: d.blocker

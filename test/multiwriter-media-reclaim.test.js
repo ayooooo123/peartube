@@ -3,7 +3,15 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { randomBytes } from 'node:crypto'
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs'
+import {
+  existsSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
@@ -212,5 +220,54 @@ test(
     await a.clearCache(null)
     assert.deepEqual(ledger(aDir), [], 'a live entry retires the deferral instead of purging')
     await assertWhole(a, video.blobs, 'core stays whole while B entry references it')
+  }
+)
+
+test(
+  'an unreadable ledger at boot purges nothing, even after the last co-writer is revoked',
+  { timeout: 150_000 },
+  async (t) => {
+    const temp = mkdtempSync(join(tmpdir(), 'peartube-mw-unreadable-'))
+    const aDir = join(temp, 'a')
+    const testnet = await createTestnet(3)
+    const nodes = new Set()
+    const open = async (dir) => {
+      const node = await createNode({ storage: dir, bootstrap: testnet.bootstrap })
+      nodes.add(node)
+      return node
+    }
+    t.after(async () => {
+      for (const node of nodes) await node.close().catch(() => {})
+      await testnet.destroy().catch(() => {})
+      rmSync(temp, { recursive: true, force: true })
+    })
+
+    let a = await open(aDir)
+    const co = await open(join(temp, 'co'))
+    const coWriter = co.status().writer
+    await a.grantWriter(coWriter, { role: 'writer', alias: 'co-writer' })
+    const video = await publishAndRemove(a, 'imdb:tt9920005', 'Removed Before Damage')
+    assert.deepEqual(ledger(aDir), [video.blobs])
+
+    nodes.delete(a)
+    await a.close()
+    writeFileSync(join(aDir, 'deferred-purge.json'), '{"damaged')
+    a = await open(aDir)
+
+    const report = await a.storageBreakdown()
+    assert.equal(
+      report.deferredPurgeLedgerReadable,
+      false,
+      'Inspect Storage flags the unreadable ledger'
+    )
+    assert.deepEqual(report.deferredPurges, [])
+    await a.revokeWriter(coWriter)
+    await a.clearCache(null)
+    await assertWhole(a, video.blobs, 'a core the ledger can no longer name stays on disk')
+    assert.equal(
+      existsSync(join(aDir, 'deferred-purge.json')),
+      false,
+      'no new ledger replaces the damaged one'
+    )
   }
 )

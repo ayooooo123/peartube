@@ -3,6 +3,13 @@ package com.peartube.app
 // The Listen tab's library views list only music the library holds. Discover suggestions that the user never saved
 // stay apart: the Tracks tab never shows them, and the Albums tab shows them only after a "Suggested" heading.
 
+/**
+ * True when Listen shows one full-page "No music yet" message instead of its tabs: nothing in the library, no
+ * Discover picks, and no saved songs. The Tracks tab keeps its own empty state, so that it can offer Explore music.
+ */
+fun listenShowsNoMusicPage(tab: ListenTab, hasLibraryMusic: Boolean, hasDiscoverMusic: Boolean, hasSavedSongs: Boolean): Boolean =
+    tab != ListenTab.Tracks && !hasLibraryMusic && !hasDiscoverMusic && !hasSavedSongs
+
 /** Suggested albums that the library does not already hold, in Discover order, at most [limit]. */
 fun suggestedAlbumsNotOwned(
     owned: List<LibraryTile>,

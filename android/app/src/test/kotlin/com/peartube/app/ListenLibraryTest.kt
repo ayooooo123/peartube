@@ -1,6 +1,7 @@
 package com.peartube.app
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -57,6 +58,15 @@ class ListenLibraryTest {
             ),
             cells,
         )
+    }
+
+    @Test
+    fun emptyListenReachesTheTracksEmptyStateInsteadOfTheNoMusicPage() {
+        // Nothing in the library, no Discover picks (for example private routing), and no saved songs.
+        assertFalse(listenShowsNoMusicPage(ListenTab.Tracks, hasLibraryMusic = false, hasDiscoverMusic = false, hasSavedSongs = false))
+        assertTrue(listenShowsNoMusicPage(ListenTab.ForYou, hasLibraryMusic = false, hasDiscoverMusic = false, hasSavedSongs = false))
+        assertFalse(listenShowsNoMusicPage(ListenTab.ForYou, hasLibraryMusic = false, hasDiscoverMusic = true, hasSavedSongs = false))
+        assertFalse(listenShowsNoMusicPage(ListenTab.Albums, hasLibraryMusic = true, hasDiscoverMusic = false, hasSavedSongs = false))
     }
 
     @Test

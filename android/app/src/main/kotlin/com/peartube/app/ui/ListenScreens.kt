@@ -76,6 +76,7 @@ import com.peartube.app.LibraryCatalog
 import com.peartube.app.LibraryTile
 import com.peartube.app.ListenAlbumCell
 import com.peartube.app.listenAlbumCells
+import com.peartube.app.listenShowsNoMusicPage
 import com.peartube.app.suggestedAlbumsNotOwned
 import com.peartube.app.PeekTarget
 import com.peartube.app.Screen
@@ -244,7 +245,8 @@ fun ListenScreen(
             musicDiscoverLoading
         )
 
-    if (!hasLibraryMusic && !hasDiscoverMusic && likedSongs.isEmpty() && favoriteArtists.isEmpty() && recentSongs.isEmpty()) {
+    val hasSavedSongs = likedSongs.isNotEmpty() || favoriteArtists.isNotEmpty() || recentSongs.isNotEmpty()
+    if (listenShowsNoMusicPage(tab, hasLibraryMusic, hasDiscoverMusic, hasSavedSongs)) {
         Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
             Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Box(

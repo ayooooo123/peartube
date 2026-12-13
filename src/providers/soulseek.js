@@ -741,7 +741,12 @@ export function createSoulseekPlugin({
       const saved = Boolean(entry.saved)
       const closedWhileSaving = saved && status === 'queued'
       if (closedWhileSaving) status = 'failed'
-      if (Array.isArray(entry.placing)) finishPlacing(workDir, entry.placing)
+      const unplaced = Array.isArray(entry.placing) ? finishPlacing(workDir, entry.placing) : null
+      let error = entry.error || null
+      if (unplaced)
+        error = `Moving the saved files into the import folder failed: ${unplaced}. The app tries again when it restarts.`
+      else if (closedWhileSaving || Array.isArray(entry.placing))
+        error = 'The app closed before the file reached the library. The next import adds it.'
 
       let diskBytes = 0
       if (status !== 'done' && existsSync(workDir)) {
@@ -794,11 +799,10 @@ export function createSoulseekPlugin({
         listenPort: 0,
         bytes,
         total: entry.total ?? albumTotal,
-        error: closedWhileSaving
-          ? 'The app closed before the file reached the library. The next import adds it.'
-          : entry.error || null,
+        error,
         ...(entry.note ? { note: entry.note } : {}),
         ...(saved ? { saved: true } : {}),
+        ...(unplaced ? { placing: entry.placing } : {}),
         ...(status === 'done' ? { size: bytes, sha256s: [] } : {}),
         cancelled: false,
         progressAt: now
@@ -818,27 +822,44 @@ export function createSoulseekPlugin({
   }
 
   // A placement the process did not finish: `placing` was saved before the first file moved. Moves what is still in the
-  // download folder, so the next import finds every file and nothing is downloaded again.
+  // download folder, so the next import finds every file and nothing is downloaded again. Returns null once every
+  // file is in place, else the first error: then the plan and the download folder stay for the next restart, because
+  // the download folder can hold the only full copy of a track.
   function finishPlacing(workDir, placing) {
     const root = resolve(stagingRoot)
+    let failure = null
     for (const p of placing) {
       const dst = resolve(root, String(p?.to || ''))
       if (!dst.startsWith(root + sep) || typeof p.from !== 'string' || p.from !== basename(p.from))
         continue
       const src = join(workDir, p.from)
       try {
-        if (existsSync(src) && !existsSync(dst)) {
-          mkdirSync(dirname(dst), { recursive: true })
-          moveFile(src, dst)
+        // Every download is complete before the first move, so it replaces a copy that stopped part way.
+        if (existsSync(src)) {
+          if (existsSync(dst) && statSync(dst).size === statSync(src).size)
+            rmSync(src, { force: true })
+          else {
+            mkdirSync(dirname(dst), { recursive: true })
+            moveFile(src, dst)
+          }
         }
         if (typeof p.sidecar === 'string' && !existsSync(`${dst}.json`))
           writeFileSync(`${dst}.json`, p.sidecar)
         noteMirrored(dirname(dst), [basename(dst)])
       } catch (err) {
-        logger.warn('soulseek placement finish failed:', err?.message || err)
+        failure ||= err?.message || String(err)
+        logger.warn('soulseek placement finish failed:', failure)
+        // A part copy must not reach the import: the full download stays in the download folder for the next try.
+        try {
+          if (existsSync(src) && existsSync(dst) && statSync(dst).size !== statSync(src).size)
+            rmSync(dst, { force: true })
+        } catch (cleanupErr) {
+          logger.warn('soulseek part copy removal failed:', cleanupErr?.message || cleanupErr)
+        }
       }
     }
-    cleanupDir(workDir)
+    if (!failure) cleanupDir(workDir)
+    return failure
   }
 
   async function loginWithBackoff(job) {

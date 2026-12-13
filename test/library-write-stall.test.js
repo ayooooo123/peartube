@@ -173,7 +173,13 @@ test(
     // `crash`: the host stops right after the first file of `crash.album` moved, and `crash.jobs` keeps the job
     // file as it was at that moment, as a killed process leaves it.
     let crash = null
+    // `failMoves`: every move fails part way, as on a full disk, and leaves a part copy at the destination.
+    let failMoves = false
     const moveFile = (from, to) => {
+      if (failMoves) {
+        writeFileSync(to, readFileSync(from).subarray(0, 100))
+        throw new Error('disk is full')
+      }
       renameSync(from, to)
       if (!crash || crash.jobs || !to.includes(crash.album)) return
       crash.jobs = readFileSync(jobsFile)
@@ -382,6 +388,54 @@ test(
     await sleep(500)
     assert.equal(downloads.get('Seventh'), 2, 'each track was downloaded once')
     assert.deepEqual(files('Seventh').sort(), ['01 - One.flac', '02 - Two.flac'], 'and placed once')
+
+    // 8. As 7, but the restart cannot move the rest (a copy stops part way). The download folder and the plan stay;
+    // the part copy is not imported; the next restart moves the full file, and nothing is downloaded again.
+    crash = { album: 'Eighth' }
+    const eighth = (await start('Eighth', false, ['01 - One', '02 - Two'])).job.jobId
+    await until(() => job(eighth).status === 'failed', 'the process stopped after the first move')
+    await mirror.close()
+    writeFileSync(jobsFile, crash.jobs)
+    crash = null
+    const workDir = join(storage, `.slsk-job-${eighth}`)
+    const [left] = readdirSync(workDir)
+    const fullSize = statSync(join(workDir, left)).size
+    const beforeEighth = await inLibraryCount()
+    failMoves = true
+    mirror = await slsk()
+    failMoves = false
+    assert.equal(job(eighth).status, 'failed')
+    assert.match(
+      job(eighth).error,
+      /Moving the saved files into the import folder failed: disk is full/
+    )
+    assert.equal(job(eighth).retryable, undefined)
+    assert.deepEqual(readdirSync(workDir), [left], 'the only full copy is kept')
+    assert.equal(files('Eighth').length, 1, 'the part copy was removed')
+    await until(async () => {
+      await mirror.run('watch-dir')
+      return (await inLibraryCount()) === beforeEighth + 1
+    }, 'the next import adds the track that was moved')
+    await mirror.close()
+    mirror = await slsk()
+    assert.match(job(eighth).error, /closed before the file reached the library/)
+    assert.deepEqual(
+      files('Eighth').sort(),
+      ['01 - One.flac', '02 - Two.flac'],
+      'the next restart moved it'
+    )
+    const moved = readdirSync(watchDir).find((d) => d.includes('Eighth'))
+    assert.equal(
+      statSync(join(watchDir, moved, left)).size,
+      fullSize,
+      'the full file, not a part copy'
+    )
+    await until(async () => {
+      await mirror.run('watch-dir')
+      return (await inLibraryCount()) === beforeEighth + 2
+    }, 'the next import adds it')
+    await sleep(300)
+    assert.equal(downloads.get('Eighth'), 2, 'each track was downloaded once')
 
     for (const album of ['First', 'Second', 'Third']) {
       assert.equal(downloads.get(album), 1, `${album} was downloaded once`)

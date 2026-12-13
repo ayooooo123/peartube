@@ -1,0 +1,115 @@
+package com.peartube.app
+
+import java.io.IOException
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
+import org.junit.Assert.assertEquals
+import org.junit.Test
+
+// Clear Cache ends while Inspect Storage reads the disk: the totals on screen must come from after the clear.
+class StorageInspectRefreshTest {
+    /** Read n waits for [gate] when n is in [held], and fails when n is in [failing]. */
+    private class Harness(val held: Set<Int> = emptySet(), val failing: Set<Int> = emptySet()) {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val disk = AtomicLong(900L)
+        val reads = AtomicInteger(0)
+        private val gates = ConcurrentHashMap<Int, CompletableDeferred<Unit>>()
+        private val starts = ConcurrentHashMap<Int, CompletableDeferred<Unit>>()
+        fun gate(n: Int) = gates.computeIfAbsent(n) { CompletableDeferred() }
+        fun started(n: Int) = starts.computeIfAbsent(n) { CompletableDeferred() }
+        val inspection = StorageInspection(scope) {
+            val n = reads.incrementAndGet()
+            val bytes = disk.get()
+            started(n).complete(Unit)
+            if (n in held) gate(n).await()
+            if (n in failing) throw IOException("disk read failed")
+            StorageBreakdown(corestoreDiskBytes = bytes)
+        }
+
+        suspend fun shows(bytes: Long) =
+            withTimeoutOrNull(5_000) { inspection.breakdown.first { it?.corestoreDiskBytes == bytes } }
+
+        suspend fun idle() = withTimeoutOrNull(5_000) { inspection.busy.first { !it } }
+    }
+
+    @Test
+    fun clearThatEndsDuringInspectionShowsFreedTotals() = runBlocking {
+        val h = Harness(held = setOf(2))
+        try {
+            h.inspection.request() // an earlier inspection is on screen
+            h.shows(900L)
+            h.idle()
+            h.inspection.request() // user taps Inspect Storage again
+            withTimeoutOrNull(5_000) { h.started(2).await() } // it has read the totals from before the clear
+            h.disk.set(100L) // Clear Cache frees space
+            h.inspection.refreshIfShown() // and asks for a fresh breakdown
+            h.gate(2).complete(Unit)
+
+            h.shows(100L)
+            assertEquals(
+                "Inspect Storage shows the totals after the clear",
+                100L,
+                h.inspection.breakdown.value?.corestoreDiskBytes,
+            )
+        } finally {
+            h.scope.cancel()
+        }
+    }
+
+    @Test
+    fun clearThatEndsDuringFirstInspectionShowsFreedTotals() = runBlocking {
+        val h = Harness(held = setOf(1))
+        try {
+            h.inspection.request() // first Inspect Storage tap: nothing is shown yet
+            withTimeoutOrNull(5_000) { h.started(1).await() }
+            h.disk.set(100L)
+            h.inspection.refreshIfShown() // Clear Cache ends while the first inspection is in flight
+            h.gate(1).complete(Unit)
+
+            h.shows(100L)
+            assertEquals(
+                "the first inspection ends with the totals after the clear",
+                100L,
+                h.inspection.breakdown.value?.corestoreDiskBytes,
+            )
+        } finally {
+            h.scope.cancel()
+        }
+    }
+
+    @Test
+    fun failedReadAfterClearDropsOlderTotalsAndRetryRestoresThem() = runBlocking {
+        val h = Harness(failing = setOf(2))
+        try {
+            h.inspection.request()
+            h.shows(900L)
+            h.idle()
+            h.disk.set(100L)
+            h.inspection.refreshIfShown() // Clear Cache asks again, and that read fails
+            withTimeoutOrNull(5_000) { h.inspection.error.first { it != null } }
+            h.idle()
+            assertEquals("disk read failed", h.inspection.error.value)
+            assertEquals(
+                "totals from before the clear never show beside the error",
+                null,
+                h.inspection.breakdown.value?.corestoreDiskBytes,
+            )
+
+            h.inspection.request() // user taps Inspect Storage again, and the read succeeds
+            h.shows(100L)
+            assertEquals(100L, h.inspection.breakdown.value?.corestoreDiskBytes)
+            assertEquals(null, h.inspection.error.value)
+        } finally {
+            h.scope.cancel()
+        }
+    }
+}

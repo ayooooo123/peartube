@@ -30,26 +30,27 @@ class MiniPlayerAndPipUpgradesTest {
 
     private fun floatingMiniPlayerBlock(): String {
         val src = appSource("ui/PlayScreen.kt")
-        val start = src.indexOf("private fun FloatingVideoMiniPlayer(")
+        val start = src.indexOf("fun FloatingVideoMiniPlayer(")
         assertTrue("Missing FloatingVideoMiniPlayer in PlayScreen.kt", start >= 0)
         val end = src.indexOf("private fun MiniGlassIconButton(", start)
         assertTrue("Missing MiniGlassIconButton in PlayScreen.kt", end > start)
         return src.substring(start, end)
     }
 
-    // ── Deliverable 1: Restore double-tap to enlarge on in-app mini player ─────────────
-
     @Test
     fun floatingMiniPlayerRestoresDoubleTapToEnlargeWithHapticAndControlHide() {
         val mini = floatingMiniPlayerBlock()
         val tapBlockStart = mini.indexOf("detectTapGestures(")
         assertTrue("FloatingVideoMiniPlayer must use detectTapGestures(...) with named handlers", tapBlockStart >= 0)
-        val tapBlock = mini.substring(tapBlockStart, minOf(mini.length, tapBlockStart + 500))
-        assertTrue("Single tap must toggle mini controls", tapBlock.contains("onTap ="))
-        assertTrue("Double tap must be wired to enlarge mini player", tapBlock.contains("onDoubleTap ="))
-        assertTrue("Double tap must hide mini controls before expanding", tapBlock.contains("showControls = false"))
-        assertTrue("Double tap must trigger subtle haptic feedback", tapBlock.contains("performHapticFeedback("))
-        assertTrue("Double tap must call expand callback", tapBlock.contains("latestOnExpand()") || tapBlock.contains("onExpand()"))
+        val tapBlock = mini.substring(tapBlockStart).substringBefore(".pointerInput")
+        val singleTap = tapBlock.substringAfter("onTap =", "").substringBefore("}")
+        assertTrue("Single tap must toggle mini controls", singleTap.contains("showControls = !showControls"))
+        assertTrue("Double tap must be wired to enlarge mini player", tapBlock.contains("onDoubleTap = { expandOnDoubleTap() }"))
+        val action = mini.substringAfter("val expandOnDoubleTap = {").substringBefore("}")
+        val expand = action.indexOf("latestOnExpand()")
+        assertTrue("Double tap must call expand callback", expand >= 0)
+        assertTrue("Double tap must hide mini controls before expanding", action.indexOf("showControls = false") in 0 until expand)
+        assertTrue("Double tap must trigger subtle haptic feedback", action.contains("performHapticFeedback("))
     }
 
     // ── Deliverable 2: Zero-black-frame fling, bounds clamping, settle-only sourceRect ──
@@ -409,7 +410,7 @@ class MiniPlayerAndPipUpgradesTest {
         val playScreenSrc = appSource("ui/PlayScreen.kt")
         val barStart = playScreenSrc.indexOf("private fun BackgroundAudioBar(")
         assertTrue("PlayScreen.kt must define BackgroundAudioBar", barStart >= 0)
-        val barEnd = playScreenSrc.indexOf("private fun FloatingVideoMiniPlayer(", barStart)
+        val barEnd = playScreenSrc.indexOf("fun FloatingVideoMiniPlayer(", barStart)
         assertTrue("BackgroundAudioBar must be defined cleanly in PlayScreen.kt", barEnd > barStart)
         val bar = playScreenSrc.substring(barStart, barEnd)
 

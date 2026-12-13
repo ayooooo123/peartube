@@ -285,7 +285,19 @@ androidComponents {
     }
 }
 
+// Resolve the API 29 test image through Gradle, as in the TV module.
+val robolectricSdk: Configuration by configurations.creating { isTransitive = false }
+tasks.withType<Test>().configureEach {
+    inputs.files(robolectricSdk).withPropertyName("robolectricSdk").withPathSensitivity(PathSensitivity.NAME_ONLY)
+    jvmArgumentProviders += CommandLineArgumentProvider {
+        listOf("-Drobolectric.dependency.dir=${robolectricSdk.singleFile.parent}")
+    }
+}
+
 dependencies {
+    robolectricSdk("org.robolectric:android-all-instrumented:10-robolectric-5803371-i7")
+    testImplementation("org.robolectric:robolectric:4.15.1")
+    testImplementation("androidx.compose.ui:ui-test-junit4")
     val compose = platform("androidx.compose:compose-bom:2025.08.01")
     implementation(compose)
     implementation("androidx.compose.ui:ui")

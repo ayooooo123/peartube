@@ -25,9 +25,11 @@ import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
@@ -2078,8 +2080,9 @@ private fun BackgroundAudioBar(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun FloatingVideoMiniPlayer(
+internal fun FloatingVideoMiniPlayer(
     host: PlayerHost,
     title: String,
     aspectRatio: Float,
@@ -2111,6 +2114,11 @@ private fun FloatingVideoMiniPlayer(
     var initialized by remember { mutableStateOf(false) }
     var dragging by remember { mutableStateOf(false) }
     var showControls by remember { mutableStateOf(true) }
+    val expandOnDoubleTap = {
+        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+        showControls = false
+        latestOnExpand()
+    }
     var touchTick by remember { mutableIntStateOf(0) }
     var containerOriginInRoot by remember { mutableStateOf(Offset.Zero) }
     var containerOriginInWindow by remember { mutableStateOf(Offset.Zero) }
@@ -2221,11 +2229,7 @@ private fun FloatingVideoMiniPlayer(
                             showControls = !showControls
                             touchTick++
                         },
-                        onDoubleTap = {
-                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                            showControls = false
-                            latestOnExpand()
-                        },
+                        onDoubleTap = { expandOnDoubleTap() },
                     )
                 }
                 .pointerInput(minX, maxX, minY, maxY) {
@@ -2370,6 +2374,7 @@ private fun FloatingVideoMiniPlayer(
                             MiniSeekGlassButton(
                                 description = "Back 10 seconds",
                                 mirrored = false,
+                                onDoubleClick = expandOnDoubleTap,
                                 onClick = {
                                     touchTick++
                                     onSeekBack()
@@ -2381,7 +2386,7 @@ private fun FloatingVideoMiniPlayer(
                                     .shadow(10.dp, CircleShape)
                                     .clip(CircleShape)
                                     .background(Pearl)
-                                    .clickable {
+                                    .combinedClickable(onDoubleClick = expandOnDoubleTap) {
                                         touchTick++
                                         onTogglePlay()
                                     },
@@ -2405,6 +2410,7 @@ private fun FloatingVideoMiniPlayer(
                             MiniSeekGlassButton(
                                 description = "Forward 10 seconds",
                                 mirrored = true,
+                                onDoubleClick = expandOnDoubleTap,
                                 onClick = {
                                     touchTick++
                                     onSeekForward()
@@ -2464,10 +2470,12 @@ private fun MiniGlassIconButton(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun MiniSeekGlassButton(
     description: String,
     mirrored: Boolean,
+    onDoubleClick: () -> Unit,
     onClick: () -> Unit,
 ) {
     Box(
@@ -2475,7 +2483,7 @@ private fun MiniSeekGlassButton(
             .size(44.dp)
             .clip(CircleShape)
             .semantics { contentDescription = description }
-            .clickable(onClick = onClick),
+            .combinedClickable(onDoubleClick = onDoubleClick, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
         Box(

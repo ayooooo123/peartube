@@ -78,6 +78,16 @@ class ListenLibraryTest {
         assertEquals(listOf(ListenGridCell.Owned(catalog.albums.single())), cells)
     }
 
+    @Test
+    fun savedOnlyKeepsSavedTracksOfAPartlySavedAlbum() {
+        val catalog = LibraryCatalog.build(listOf(track("t1", 1, "So What"), track("t2", 2, "Freddie Freeloader", local = false)))
+        fun names(savedOnly: Boolean) =
+            listenTrackRows(catalog.albums, savedOnly, filter = "", sort = TrackSort.LibraryOrder, ascending = true).map { it.name }
+
+        assertEquals(listOf("So What"), names(savedOnly = true))
+        assertEquals(listOf("So What", "Freddie Freeloader"), names(savedOnly = false))
+    }
+
     private fun artist(name: String, inLibrary: Boolean) =
         HomeArtistCircleItem(key = name, name = name, subtitle = "", artUrl = "", hue = 0, inLibrary = inLibrary, onClick = {})
 

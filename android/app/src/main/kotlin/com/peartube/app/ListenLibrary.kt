@@ -10,6 +10,21 @@ package com.peartube.app
 fun listenShowsNoMusicPage(tab: ListenTab, hasLibraryMusic: Boolean, hasDiscoverMusic: Boolean, hasSavedSongs: Boolean): Boolean =
     tab != ListenTab.Tracks && !hasLibraryMusic && !hasDiscoverMusic && !hasSavedSongs
 
+/**
+ * The Tracks tab rows: library tracks only, never suggestions. With [savedOnly], keep each saved track, even when
+ * the rest of its album is not saved.
+ */
+fun listenTrackRows(
+    albums: List<LibraryTile>,
+    savedOnly: Boolean,
+    filter: String,
+    sort: TrackSort,
+    ascending: Boolean,
+): List<TrackRow> {
+    val rows = buildTrackRows(albums, filter, sort, ascending)
+    return if (savedOnly) rows.filter { isSaved(it.entry) } else rows
+}
+
 /** Suggested albums that the library does not already hold, in Discover order, at most [limit]. */
 fun suggestedAlbumsNotOwned(
     owned: List<LibraryTile>,

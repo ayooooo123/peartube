@@ -77,6 +77,7 @@ import com.peartube.app.LibraryTile
 import com.peartube.app.ListenGridCell
 import com.peartube.app.listenGridCells
 import com.peartube.app.listenShowsNoMusicPage
+import com.peartube.app.listenTrackRows
 import com.peartube.app.suggestedAlbumsNotOwned
 import com.peartube.app.PeekTarget
 import com.peartube.app.Screen
@@ -86,7 +87,6 @@ import com.peartube.app.TrackSort
 import com.peartube.app.YtmArtistSummary
 import com.peartube.app.buildArtists
 import com.peartube.app.MUSIC_MOODS
-import com.peartube.app.buildTrackRows
 import com.peartube.app.canonicalSongId
 import com.peartube.app.downloadingLabel
 import com.peartube.app.fold
@@ -222,8 +222,8 @@ fun ListenScreen(
         if (savedOnly) catalog.albums.filter { it.allSaved } else catalog.albums
     }
     val artists = remember(filteredAlbums) { buildArtists(filteredAlbums) }
-    val tracks = remember(filteredAlbums, trackFilter, trackSort, sortAsc) {
-        buildTrackRows(filteredAlbums, trackFilter, trackSort, sortAsc)
+    val tracks = remember(catalog.albums, savedOnly, trackFilter, trackSort, sortAsc) {
+        listenTrackRows(catalog.albums, savedOnly, trackFilter, trackSort, sortAsc)
     }
     val quickPickTracks = remember(catalog.allTracks, musicDiscover, musicMood) {
         buildQuickPickTracks(catalog, musicDiscover?.songs.orEmpty(), musicMood)

@@ -723,7 +723,12 @@ export function createSoulseekPlugin({
         continue
       const workDir = join(storage, `.slsk-job-${entry.id}`)
       const age = now - Math.max(Number(entry.updated) || 0, Number(entry.created) || 0)
-      if (age > STALE_JOB_TTL_MS && (entry.status === 'done' || entry.status === 'failed')) {
+      // A job with a pending `placing` keeps its download folder at any age: it holds the only full copy.
+      if (
+        !Array.isArray(entry.placing) &&
+        age > STALE_JOB_TTL_MS &&
+        (entry.status === 'done' || entry.status === 'failed')
+      ) {
         cleanupDir(workDir)
         continue
       }
@@ -1287,6 +1292,8 @@ export function createSoulseekPlugin({
   function trimJobs() {
     if (jobs.size <= 48) return
     for (const [id, j] of jobs) {
+      // A job with a pending `placing` holds the only full copy of its tracks in its download folder.
+      if (j.placing) continue
       if (j.status === 'done' || j.status === 'failed' || j.status === 'cancelled') {
         const meta = jobMeta.get(id)
         if (persistJobs && meta?.workDir) cleanupDir(meta.workDir)

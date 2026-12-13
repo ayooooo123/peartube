@@ -131,13 +131,11 @@ test(
           files: [{ filename: `@@m\\Artist\\${album} (2001)\\01 - One.flac`, size: 100 }],
           wait: true
         }),
-        new Promise((_resolve, reject) => {
-          limit = setTimeout(
-            () => reject(new Error('the mirror never answered: its library write holds it')),
-            20_000
-          )
+        new Promise((resolve) => {
+          limit = setTimeout(() => resolve(null), 20_000)
         })
       ]).finally(() => clearTimeout(limit))
+      assert.ok(res, 'the mirror never answered: its library write holds it')
       return res.jobId
     }
     const job = (jobId) => mirror.getProviderJob(jobId)

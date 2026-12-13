@@ -4,6 +4,7 @@
 // real playback, persistence, latency, and layout-overlap invariants.
 //
 //   node android/e2e-full-app.mjs --serial <adb serial> [--apk path] [--out dir]
+// Put aapt from the SDK build-tools on PATH; the script refuses any other APK before it touches the device.
 import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -21,6 +22,12 @@ const { values: opts } = parseArgs({
 if (!opts.serial) throw new Error('--serial is required')
 
 const pkg = 'com.peartube.app.dev.firstrun'
+// Check the APK offline before any device or file operation: only the isolated debug package may be installed and removed.
+const badging = execFileSync('aapt', ['dump', 'badging', opts.apk], { encoding: 'utf8' })
+const apkIds = [...badging.matchAll(/^package: name='([^']+)'/gm)].map(m => m[1])
+if (apkIds.length !== 1 || apkIds[0] !== pkg || !/^application-debuggable$/m.test(badging)) {
+  throw new Error(`Refusing ${opts.apk}: expected one debuggable ${pkg} package, found ${apkIds.join(', ') || 'none'}. Build it with -Ppeartube.e2e`)
+}
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
 const adb = (...args) => execFileSync('adb', ['-s', opts.serial, ...args], { encoding: 'utf8', maxBuffer: 64 << 20 })
 const shell = cmd => adb('shell', cmd)
@@ -84,8 +91,15 @@ const byText = text => ns => ns.find(n => n.text === text)
 const byDesc = desc => ns => ns.find(n => n.desc === desc)
 const byTextRegex = re => ns => ns.find(n => re.test(n.text))
 
+// Start the test package's own launcher activity. Never use monkey: it re-enables system auto-rotate.
 function launchApp () {
-  shell(`monkey -p ${pkg} -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1`)
+  const resolved = shell(`cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER ${pkg}`)
+  const component = resolved.trim().split('\n').at(-1).trim()
+  if (!component.startsWith(`${pkg}/`) || !/^[\w.]+\/[\w.$]+$/.test(component)) {
+    throw new Error(`Refusing to launch: the launcher activity of ${pkg} resolved to ${JSON.stringify(component)}`)
+  }
+  const started = shell(`am start -W -n ${component}`)
+  if (/^Error/m.test(started)) throw new Error(`am start failed for ${component}: ${started.trim()}`)
 }
 
 function seedOnboardingCompleted () {

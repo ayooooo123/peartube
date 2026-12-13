@@ -78,6 +78,7 @@ import com.peartube.app.ListenGridCell
 import com.peartube.app.listenGridCells
 import com.peartube.app.listenShowsNoMusicPage
 import com.peartube.app.listenTrackRows
+import com.peartube.app.savedOnlyAlbums
 import com.peartube.app.suggestedAlbumsNotOwned
 import com.peartube.app.PeekTarget
 import com.peartube.app.Screen
@@ -219,7 +220,7 @@ fun ListenScreen(
         canonicalSongId(cur.title, cur.artist, cur.key, cur.externalVideoId)
     }
     val filteredAlbums = remember(catalog.albums, savedOnly) {
-        if (savedOnly) catalog.albums.filter { it.allSaved } else catalog.albums
+        if (savedOnly) savedOnlyAlbums(catalog.albums) else catalog.albums
     }
     val artists = remember(filteredAlbums) { buildArtists(filteredAlbums) }
     val tracks = remember(catalog.albums, savedOnly, trackFilter, trackSort, sortAsc) {

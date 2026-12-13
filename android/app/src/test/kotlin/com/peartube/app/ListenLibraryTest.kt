@@ -88,6 +88,53 @@ class ListenLibraryTest {
         assertEquals(listOf("So What", "Freddie Freeloader"), names(savedOnly = false))
     }
 
+    private fun albumTrack(rel: String, ep: Int, artist: String, album: String, title: String, local: Boolean) = Entry(
+        key = "$rel-$ep",
+        id = "mb:$rel:s01e0$ep",
+        title = "$artist · $album",
+        size = 30_000_000L,
+        sha256 = "sha-$rel-$ep",
+        local = local,
+        cachedBytes = if (local) 30_000_000L else 0L,
+        streamUrl = "http://127.0.0.1:8175/blob/$rel-$ep",
+        season = 1,
+        episode = ep,
+        seriesKey = "mb:$rel",
+        baseTitle = album,
+        music = MusicMeta(title, artist),
+    )
+
+    @Test
+    fun savedOnlyGridsKeepPartlySavedAlbumsAsTheyAre() {
+        val catalog = LibraryCatalog.build(
+            listOf(
+                // Mixed: one saved track, one unsaved.
+                albumTrack("kob", 1, "Miles Davis", "Kind of Blue", "So What", local = true),
+                albumTrack("kob", 2, "Miles Davis", "Kind of Blue", "Freddie Freeloader", local = false),
+                // All saved.
+                albumTrack("gs", 1, "John Coltrane", "Giant Steps", "Giant Steps", local = true),
+                albumTrack("gs", 2, "John Coltrane", "Giant Steps", "Cousin Mary", local = true),
+                // None saved.
+                albumTrack("ir", 1, "Radiohead", "In Rainbows", "15 Step", local = false),
+            ),
+        )
+        val before = catalog.albums.toList()
+        val byName = catalog.albums.associateBy { it.album }
+
+        val grid = savedOnlyAlbums(catalog.albums)
+
+        assertEquals(setOf("Kind of Blue", "Giant Steps"), grid.map { it.album }.toSet())
+        assertEquals(setOf("John Coltrane", "Miles Davis"), buildArtists(grid).map { it.name }.toSet())
+        // The partly saved album is the catalog's own tile: both tracks, still "1 of 2 saved", never "Saved on device".
+        val mixed = grid.single { it.album == "Kind of Blue" }
+        assertTrue(mixed === byName.getValue("Kind of Blue"))
+        assertEquals(listOf("So What", "Freddie Freeloader"), mixed.toTrackItems().map { it.title })
+        assertEquals("1 of 2 saved" to false, tileStateLabel(mixed))
+        assertEquals("Saved on device" to true, tileStateLabel(grid.single { it.album == "Giant Steps" }))
+        // The catalog itself does not change.
+        assertEquals(before, catalog.albums)
+    }
+
     private fun artist(name: String, inLibrary: Boolean) =
         HomeArtistCircleItem(key = name, name = name, subtitle = "", artUrl = "", hue = 0, inLibrary = inLibrary, onClick = {})
 

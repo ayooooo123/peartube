@@ -25,6 +25,14 @@ fun listenTrackRows(
     return if (savedOnly) rows.filter { isSaved(it.entry) } else rows
 }
 
+/**
+ * The Albums and Artists grids with Saved on device on: every album that has at least one saved track. Each tile
+ * stays as the catalog built it, so a partly saved album never gets the "Saved on device" label, its peek reads
+ * "1 of 2 saved", and its actions cover the whole album.
+ */
+fun savedOnlyAlbums(albums: List<LibraryTile>): List<LibraryTile> =
+    albums.filter { album -> album.items.any { isSaved(it.entry) } }
+
 /** Suggested albums that the library does not already hold, in Discover order, at most [limit]. */
 fun suggestedAlbumsNotOwned(
     owned: List<LibraryTile>,

@@ -6788,7 +6788,7 @@ class AppModel(private val app: Application) {
                 refresh()
                 if (storageBreakdown.value != null) inspectStorageBreakdown()
                 notice.value = when {
-                    reclaimed > 0L -> "Freed ${formatBytes(reclaimed)} on device"
+                    reclaimed > 0L -> "Estimated storage reduction: ${formatBytes(reclaimed)}"
                     cleared > 0L -> "Cleared ${formatBytes(cleared)} from cache"
                     else -> "Storage cache compacted"
                 }

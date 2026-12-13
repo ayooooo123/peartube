@@ -2919,7 +2919,7 @@ impl PearTube {
                                             Button::new("hood-clear-cache")
                                                 .ghost()
                                                 .small()
-                                                .label(format!("Free up {}", format_bytes(cached)))
+                                                .label(format!("Clear cache (about {})", format_bytes(cached)))
                                                 .on_click(cx.listener(|this, _, _, cx| this.clear_cache(None, cx))),
                                         )
                                     })

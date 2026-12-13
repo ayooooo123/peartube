@@ -134,7 +134,8 @@ class PearTubeIpcTest {
         val receivedEvents = CopyOnWriteArrayList<Pair<String, JSONObject>>()
 
         val stopSignal = CompletableDeferred<Unit>()
-        lateinit var deliverToClient: (ByteArray) -> Unit
+        // Completes when EngineBridge.read() attaches its receiver; replies wait for it instead of racing it.
+        val client = CompletableDeferred<(ByteArray) -> Unit>()
 
         fun encodeResponse(id: Long, data: ByteArray): ByteArray {
             val enc = CompactEncoder(16 + data.size)
@@ -176,6 +177,7 @@ class PearTubeIpcTest {
             override val supportsBinaryRpc: Boolean = true
 
             override suspend fun sendBytes(data: ByteArray) {
+                val deliverToClient = client.await()
                 val dec = CompactDecoder(data, 4, data.size)
                 val msgType = dec.uint()
                 val id = dec.uint()
@@ -232,7 +234,7 @@ class PearTubeIpcTest {
             }
 
             override suspend fun readBytes(onBytes: (ByteArray) -> Unit) {
-                deliverToClient = onBytes
+                client.complete(onBytes)
                 // Emit a worker-event push
                 val evFrame = BareRpcWire.encodeRequest(
                     0L,
@@ -293,7 +295,8 @@ class PearTubeIpcTest {
         suspend fun requestsFor(titleArt: Boolean): List<ArtGetReq> {
             val received = CopyOnWriteArrayList<ArtGetReq>()
             val stopSignal = CompletableDeferred<Unit>()
-            lateinit var deliverToClient: (ByteArray) -> Unit
+            // Completes when EngineBridge.read() attaches its receiver; replies wait for it instead of racing it.
+            val client = CompletableDeferred<(ByteArray) -> Unit>()
             val transport = object : EngineTransport {
                 override val supportsBinaryRpc: Boolean = true
                 override val supportsTitleArt: Boolean = titleArt
@@ -313,11 +316,11 @@ class PearTubeIpcTest {
                     enc.bool(false)
                     enc.uint(0L)
                     enc.buffer(ArtGetRes(true, "image/webp", "\"$hash\"", byteArrayOf(1, 2, 3)).encode())
-                    deliverToClient(BareRpcWire.frame(enc.toByteArray()))
+                    client.await()(BareRpcWire.frame(enc.toByteArray()))
                 }
 
                 override suspend fun readBytes(onBytes: (ByteArray) -> Unit) {
-                    deliverToClient = onBytes
+                    client.complete(onBytes)
                     stopSignal.await()
                 }
             }
@@ -696,7 +699,8 @@ class PearTubeIpcTest {
         val stopSignal = CompletableDeferred<Unit>()
         val mediaReadOffsets = CopyOnWriteArrayList<Long>()
         val streamIds = CopyOnWriteArrayList<Long>()
-        lateinit var deliverToClient: (ByteArray) -> Unit
+        // Completes when EngineBridge.read() attaches its receiver; replies wait for it instead of racing it.
+        val client = CompletableDeferred<(ByteArray) -> Unit>()
 
         val firstChunk = ByteArray(60 * 1024) { ((it + 3) and 0xff).toByte() }
         val secondChunk = ByteArray(60 * 1024) { ((it + 9) and 0xff).toByte() }
@@ -724,6 +728,7 @@ class PearTubeIpcTest {
             override val supportsBinaryRpc: Boolean = true
 
             override suspend fun sendBytes(data: ByteArray) {
+                val deliverToClient = client.await()
                 val dec = CompactDecoder(data, 4, data.size)
                 if (dec.uint() != BareRpcWire.TYPE_REQUEST) return
                 val id = dec.uint()
@@ -749,7 +754,7 @@ class PearTubeIpcTest {
             }
 
             override suspend fun readBytes(onBytes: (ByteArray) -> Unit) {
-                deliverToClient = onBytes
+                client.complete(onBytes)
                 stopSignal.await()
             }
         }
@@ -769,7 +774,7 @@ class PearTubeIpcTest {
             assertEquals(listOf(500_000L), mediaReadOffsets.toList())
 
             // Push second chunk on the SAME open stream; sequential read must reuse it (no second MEDIA_READ).
-            deliverToClient(encodeStreamChunk(streamIds.first(), secondChunk))
+            client.await()(encodeStreamChunk(streamIds.first(), secondChunk))
             val n2 = source.readAt(500_000L + firstChunk.size, dest, 512 * 1024)
             assertEquals(secondChunk.size, n2)
             val got2 = ByteArray(n2)

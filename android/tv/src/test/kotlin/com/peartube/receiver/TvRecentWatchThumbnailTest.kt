@@ -62,7 +62,8 @@ class TvRecentWatchThumbnailTest {
     ): Triple<EngineBridge, CopyOnWriteArrayList<ArtGetReq>, suspend () -> Unit> {
         val received = CopyOnWriteArrayList<ArtGetReq>()
         val stopSignal = CompletableDeferred<Unit>()
-        lateinit var deliverToClient: (ByteArray) -> Unit
+        // Completes when EngineBridge.read() attaches its receiver; replies wait for it instead of racing it.
+        val client = CompletableDeferred<(ByteArray) -> Unit>()
         val transport = object : EngineTransport {
             override val supportsBinaryRpc: Boolean = true
             override val supportsTitleArt: Boolean = supportsTitleArt
@@ -84,11 +85,11 @@ class TvRecentWatchThumbnailTest {
                 enc.bool(false)
                 enc.uint(0L)
                 enc.buffer(res.encode())
-                deliverToClient(BareRpcWire.frame(enc.toByteArray()))
+                client.await()(BareRpcWire.frame(enc.toByteArray()))
             }
 
             override suspend fun readBytes(onBytes: (ByteArray) -> Unit) {
-                deliverToClient = onBytes
+                client.complete(onBytes)
                 stopSignal.await()
             }
         }

@@ -1108,6 +1108,37 @@ test('JS #5: failed Autobee ready() in wakeSource closes namespace and all child
 // Finding #6 (peartube-js): Migration must not delete ghost sources on failure
 // ---------------------------------------------------------------------------
 
+test('offline migration keeps legacy media until the joined channel has synced', async (t) => {
+  const legacy = withTempDir(t, 'offline-legacy')
+  const old = await createNode({ storage: legacy, bootstrap: [] })
+  const bytes = randomBytes(1024)
+  const op = await old.put({ id: 'imdb:tt9911003', title: 'Offline' }, Readable.from([bytes]))
+  await old.append(op)
+  await old.close()
+
+  const joined = await createNode({
+    storage: withTempDir(t, 'offline-joined'),
+    tracker: randomBytes(32).toString('hex'),
+    join: true,
+    bootstrap: []
+  })
+  t.after(() => joined.close())
+  const before = readdirSync(legacy)
+  const result = await joined.migrateLocalLibrary({ legacyDirs: [legacy] })
+  assert.equal(result.failed, 1)
+  assert.equal(result.migrated, 0)
+  assert.deepEqual(result.cleanedSources, [])
+  assert.equal((await joined.reclaimLegacyStorage({ legacyDirs: [legacy] })).removed, 0)
+  assert.deepEqual(readdirSync(legacy), before)
+
+  const ready = await createNode({ storage: withTempDir(t, 'offline-ready'), bootstrap: [] })
+  t.after(() => ready.close())
+  assert.equal((await ready.migrateLocalLibrary({ legacyDirs: [legacy] })).copied, 1)
+  const [row] = await ready.search(op.id)
+  const response = await fetch(row.streamUrl)
+  assert.deepEqual(Buffer.from(await response.arrayBuffer()), bytes)
+})
+
 test('JS #6: migrateLocalLibrary does not delete ghost source or write marker when legacy copy fails', async (t) => {
   const legacyDir = withTempDir(t, 'mig-legacy')
   const activeDir = withTempDir(t, 'mig-active')
@@ -1141,6 +1172,7 @@ test('JS #6: migrateLocalLibrary does not delete ghost source or write marker wh
     },
     storage: { store: activeNode.store },
     channel: {
+      channel: activeNode.channel,
       primaryKey: activeNode.status().channel,
       primaryCache: { entries: [] },
       refreshPrimaryCache: async () => {},
@@ -1219,6 +1251,7 @@ test('JS #6: migration propagates bee.update() failure, founded-key lookup failu
       },
       storage: { store: activeNode.store },
       channel: {
+        channel: activeNode.channel,
         primaryKey: activeKey,
         primaryCache: { entries: [] },
         refreshPrimaryCache: async () => {},

@@ -670,11 +670,10 @@ export async function createMirrorHost({
               .catch((lateErr) => logger.warn('mirror late ledger save failed:', lateErr?.message))
               .finally(() => lateWrites.delete(key))
             late.push({ file: basename(rel), rel, error: err.message, written: err.late })
-          }
-          failed.push({ file: basename(rel), rel, error: err?.message || String(err) })
+          } else failed.push({ file: basename(rel), rel, error: err?.message || String(err) })
         }
       }
-      // `late`: files whose channel write still runs; `written` settles with the op once it lands, or null.
+      // `late`: files whose channel write still runs (not failed); `written` settles with the op once it lands, or null.
       return { scanned, ingested: ingested.length, failed, items: ingested, late }
     } finally {
       scanningWatchDir = false
@@ -697,12 +696,14 @@ export async function createMirrorHost({
   // folder only once no other scan holds it, and the scan starts in the same tick, so no other scan sees a
   // half-placed album. While it waits nothing is placed: a save that is cancelled, or that gives up after `waitMs`
   // (a first import of a large folder can run for hours), leaves nothing behind.
+  // `awaitLate`: wait for writes that ran past their limit (after the folder is free again), so a slow write is
+  // reported as imported once it lands, not as failed. A caller that tracks `late` itself passes false.
   async function placeAndScan(
     dir,
     ctx,
     prefix,
     place,
-    { cancelled = () => false, waitMs = importWaitMs } = {}
+    { cancelled = () => false, waitMs = importWaitMs, awaitLate = true } = {}
   ) {
     const end = Date.now() + waitMs
     while (scanningWatchDir) {
@@ -720,7 +721,18 @@ export async function createMirrorHost({
     // cancelled in the last moment of the wait: neither may place anything.
     if (closed || cancelled()) throw new Error('Cancelled')
     place()
-    return scanFolder(dir, ctx, prefix)
+    const scan = await scanFolder(dir, ctx, prefix)
+    if (!awaitLate || !scan.late?.length) return scan
+    const ops = await Promise.all(scan.late.map((it) => it.written))
+    const items = [...scan.items]
+    const failed = [...scan.failed]
+    scan.late.forEach(({ file, rel }, i) => {
+      const op = ops[i]
+      if (op)
+        items.push({ file, rel, id: op.id, title: op.title, size: op.size, sha256: op.sha256 })
+      else failed.push({ file, rel, error: 'Adding to the library failed.' })
+    })
+    return { ...scan, ingested: items.length, failed, items, late: [] }
   }
 
   // The folder comes only from the host (PEARTUBE_WATCH_DIR), never from a run's payload: the API must not be able to

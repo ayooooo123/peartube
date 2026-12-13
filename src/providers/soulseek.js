@@ -1123,13 +1123,19 @@ export function createSoulseekPlugin({
           }
         }
         noteMirrored(finalAlbumDir, placed)
+        // Saved before the downloads are deleted: after a restart or a failure from here on, the next import adds
+        // the placed files, and a new download would place a second copy.
+        Object.assign(job, { phase: 'importing', saved: true })
+        saveJobs()
         cleanupDir(workDir)
-        job.phase = 'importing'
         onchange?.()
       }
       let finalScan = { scanned: 0, ingested: 0, items: [] }
       if (placeAndScan)
-        finalScan = await placeAndScan(place, ctx, { cancelled: () => closed || job.cancelled })
+        finalScan = await placeAndScan(place, ctx, {
+          cancelled: () => closed || job.cancelled,
+          awaitLate: false
+        })
       else place()
       const mine = (it) => placed.has(it.file) && it.rel === `${folderName}/${it.file}`
       const shas = (finalScan?.items || []).filter(mine).map((it) => it.sha256)
@@ -1149,7 +1155,7 @@ export function createSoulseekPlugin({
       // until that write lands: it shows the reason meanwhile. A failed write leaves the file for the next import.
       const pending = (finalScan?.late || []).filter(mine)
       if (pending.length) {
-        Object.assign(job, { phase: 'importing', saved: true, error: pending[0].error })
+        Object.assign(job, { phase: 'importing', error: pending[0].error })
         saveJobs()
         onchange?.()
         Promise.all(pending.map((it) => it.written)).then((ops) => {
@@ -1195,8 +1201,9 @@ export function createSoulseekPlugin({
         job.status = 'failed'
         job.phase = 'failed'
         job.error = scrub(err?.message || String(err), secrets())
-        meta.transientFailure = isTransientError(err)
-        if (persistJobs) job.note = 'Progress saved — tap Retry to continue.'
+        meta.transientFailure = !job.saved && isTransientError(err)
+        if (job.saved) job.note = 'The file is saved, and the next import adds it.'
+        else if (persistJobs) job.note = 'Progress saved — tap Retry to continue.'
         notePeerFailure(err)
       }
       job.speed = 0
@@ -1455,6 +1462,8 @@ export function createSoulseekPlugin({
         active++
         continue
       }
+      // A saved album is imported by the next scan; resuming it would download and place it a second time.
+      if (j.saved) continue
       const resumeQueued = j.status === 'queued'
       const resumeTransient =
         j.status === 'failed' && meta.transientFailure && meta.autoResumes < MAX_AUTO_WAKE_RESUMES

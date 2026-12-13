@@ -115,6 +115,9 @@ test('a channel write that never returns ends each attempt with a reason and fin
     land()
     await until(() => acq.get('stalled-job').status === 'done', 'the late write finishes the job')
     assert.equal(acq.get('stalled-job').error, null)
+    // A retry after the late write lands neither appends again nor finishes the job a second time.
+    acq.kick()
+    await new Promise((resolve) => setTimeout(resolve, 300))
     assert.deepEqual(done, ['stalled-job'])
     assert.deepEqual(appended, [announce])
   } finally {

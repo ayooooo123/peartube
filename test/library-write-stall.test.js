@@ -22,7 +22,7 @@ import { basename, dirname, join } from 'node:path'
 import createTestnet from 'hyperdht/testnet.js'
 import { createNode } from '../src/index.js'
 import { createMirrorHost } from '../src/mirror.js'
-import { ALBUM_PIN, MIRRORED_LIST } from '../src/providers/staging.js'
+import { ALBUM_PIN, MIRRORED_LIST, formatAlbumDir } from '../src/providers/staging.js'
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
@@ -498,9 +498,38 @@ test(
   }
 )
 
+const sha = (path) => {
+  assert.ok(existsSync(path), `${basename(path)} is there`)
+  return createHash('sha256').update(readFileSync(path)).digest('hex')
+}
+const digest = (buf) => createHash('sha256').update(buf).digest('hex')
+const text = (path) => {
+  assert.ok(existsSync(path), `${basename(path)} is there`)
+  return readFileSync(path, 'utf8')
+}
+
+// The import adds every file in `albumDir`, then the user removes them all from the library.
+async function importThenRemoveAll(mirror, storage, albumDir) {
+  const ledgerFile = join(storage, 'mirror-watch.json')
+  const rows = () => (existsSync(ledgerFile) ? JSON.parse(readFileSync(ledgerFile, 'utf8')) : {})
+  await until(async () => {
+    await mirror.run('watch-dir')
+    const keys = Object.keys(rows())
+    return readdirSync(albumDir)
+      .filter((n) => n.endsWith('.flac'))
+      .every((n) => keys.some((k) => k.endsWith(`/${n}`)))
+  }, 'the import adds every file')
+  await mirror.forgetImported(Object.values(rows()).map(({ id, sha256 }) => ({ id, sha256 })))
+}
+
 // `releaseId`: the mirror pins its album folder to that release (ALBUM_PIN) before it moves a file. `allGone`: no
-// download is in its folder at the restart, so the restore moves nothing.
-async function restartKeepsOtherFiles(t, releaseId, allGone = false) {
+// download is in its folder at the restart, so the restore moves nothing. `orphans`: another program has a sidecar
+// with no file beside it at the free name of One and at the planned name of Three, and the user dismisses the job
+// after the restart.
+async function restartKeepsOtherFiles(
+  t,
+  { releaseId = null, allGone = false, orphans = false } = {}
+) {
   const { host, storage, watchDir } = await setup(t)
   const jobsFile = join(storage, 'soulseek-jobs.json')
   // `stop`: the process stops after the plan is saved, before any file moves.
@@ -562,30 +591,26 @@ async function restartKeepsOtherFiles(t, releaseId, allGone = false) {
   mkdirSync(kept)
   const gone = allGone ? Object.keys(src) : ['02 - Two']
   for (const k of gone) renameSync(src[k], join(kept, `${k}.flac`))
+  const orphanSidecars = orphans
+    ? {
+        [join(albumDir, '01 - One (2).flac.json')]: '{"id":"theirs-one-2"}',
+        [`${planned['03 - Three']}.json`]: '{"id":"theirs-three"}'
+      }
+    : {}
+  for (const [path, body] of Object.entries(orphanSidecars)) writeFileSync(path, body)
 
   stop = false
   const second = await slsk()
-  const sha = (path) => {
-    assert.ok(existsSync(path), `${basename(path)} is there`)
-    return createHash('sha256').update(readFileSync(path)).digest('hex')
-  }
-  const digest = (buf) => createHash('sha256').update(buf).digest('hex')
-  const oursAtFreeName = join(albumDir, `${basename(planned['01 - One'], '.flac')} (2).flac`)
+  const oursAtFreeName = join(albumDir, `01 - One (${orphans ? 3 : 2}).flac`)
+  const oursThree = orphans ? join(albumDir, '03 - Three (2).flac') : planned['03 - Three']
   const listFile = join(albumDir, MIRRORED_LIST)
   const marked = existsSync(listFile) ? JSON.parse(readFileSync(listFile, 'utf8')).sort() : null
+  if (orphans) second.cancelProviderJob(entry.id)
 
-  // The import adds every file in the album folder, then the user removes them all from the library.
-  const ledgerFile = join(storage, 'mirror-watch.json')
-  const rows = () => (existsSync(ledgerFile) ? JSON.parse(readFileSync(ledgerFile, 'utf8')) : {})
-  await until(async () => {
-    await second.run('watch-dir')
-    const keys = Object.keys(rows())
-    return readdirSync(albumDir)
-      .filter((n) => n.endsWith('.flac'))
-      .every((n) => keys.some((k) => k.endsWith(`/${n}`)))
-  }, 'the import adds every file')
-  await second.forgetImported(Object.values(rows()).map(({ id, sha256 }) => ({ id, sha256 })))
+  await importThenRemoveAll(second, storage, albumDir)
 
+  for (const [path, body] of Object.entries(orphanSidecars))
+    assert.equal(text(path), body, `their sidecar ${basename(path)} stays`)
   assert.equal(sha(planned['01 - One']), digest(theirs.one), 'their copy with the same bytes stays')
   assert.equal(
     readFileSync(`${planned['01 - One']}.json`, 'utf8'),
@@ -604,7 +629,7 @@ async function restartKeepsOtherFiles(t, releaseId, allGone = false) {
   )
   assert.deepEqual(
     marked,
-    allGone ? [] : [basename(oursAtFreeName), basename(planned['03 - Three'])].sort(),
+    allGone ? [] : [basename(oursAtFreeName), basename(oursThree)].sort(),
     'the restart marked only the files that it moved as mirrored, in a list that exists even when it is empty'
   )
   assert.equal(
@@ -612,24 +637,77 @@ async function restartKeepsOtherFiles(t, releaseId, allGone = false) {
     false,
     'the removal deletes the files that the relay mirrored'
   )
-  assert.equal(existsSync(planned['03 - Three']), false, 'including the file of a normal recovery')
+  assert.equal(existsSync(oursThree), false, 'including the file of a normal recovery')
   for (const k of gone) assert.equal(sha(join(kept, `${k}.flac`)), digest(ours[k]))
+}
+
+// A mirror with no stop, into a folder where another program has a sidecar with no file beside it at the name of One,
+// and a file at the name of Two with a sidecar with no file beside it at the next free name of Two.
+async function freshKeepsOtherSidecars(t) {
+  const { host, storage, watchDir } = await setup(t)
+  const mirror = await host({
+    slskUser: 'alice',
+    slskPass: 'secret',
+    soulseekOpts: { persistJobs: true, loadAddon: async () => fakeAddon() }
+  })
+  const albumDir = join(
+    watchDir,
+    formatAlbumDir({ artist: 'Artist', album: 'Fresh', year: '2001' })
+  )
+  mkdirSync(albumDir, { recursive: true })
+  const theirTwo = buildFlac({ TRACKNUMBER: '2', TITLE: 'Theirs', ALBUM: 'Fresh', ARTIST: 'Other' })
+  writeFileSync(join(albumDir, '02 - Two.flac'), theirTwo)
+  const orphanSidecars = {
+    [join(albumDir, '01 - One.flac.json')]: '{"id":"theirs-one"}',
+    [join(albumDir, '02 - Two (2).flac.json')]: '{"id":"theirs-two-2"}'
+  }
+  for (const [path, body] of Object.entries(orphanSidecars)) writeFileSync(path, body)
+
+  const res = await mirror.mirrorProvider('soulseek', {
+    username: 'bob',
+    files: ['01 - One', '02 - Two'].map((name) => ({
+      filename: `@@m\\Artist\\Fresh (2001)\\${name}.flac`,
+      size: 100
+    })),
+    wait: true
+  })
+  assert.equal(mirror.getProviderJob(res.jobId).status, 'done')
+  const ours = [join(albumDir, '01 - One (2).flac'), join(albumDir, '02 - Two (3).flac')]
+  for (const path of ours) sha(path)
+  await importThenRemoveAll(mirror, storage, albumDir)
+
+  for (const [path, body] of Object.entries(orphanSidecars))
+    assert.equal(text(path), body, `their sidecar ${basename(path)} stays`)
+  assert.equal(sha(join(albumDir, '02 - Two.flac')), digest(theirTwo), 'their file stays')
+  for (const path of ours) assert.equal(existsSync(path), false, `${basename(path)} is removed`)
 }
 
 test(
   'a restart marks only the files that it moved as mirrored, so a removal keeps every file of another program',
   { timeout: 120_000 },
-  (t) => restartKeepsOtherFiles(t, null)
+  (t) => restartKeepsOtherFiles(t)
 )
 
 test(
   'in a folder pinned to a release, a removal after a restart also keeps every file of another program',
   { timeout: 120_000 },
-  (t) => restartKeepsOtherFiles(t, `mb:${'e'.repeat(32)}`)
+  (t) => restartKeepsOtherFiles(t, { releaseId: `mb:${'e'.repeat(32)}` })
 )
 
 test(
   'in a pinned folder where the restore moves nothing, a removal keeps every file of another program',
   { timeout: 120_000 },
-  (t) => restartKeepsOtherFiles(t, `mb:${'f'.repeat(32)}`, true)
+  (t) => restartKeepsOtherFiles(t, { releaseId: `mb:${'f'.repeat(32)}`, allGone: true })
+)
+
+test(
+  'a restart, a dismiss, and a removal keep every sidecar of another program, at a planned or a numbered name',
+  { timeout: 120_000 },
+  (t) => restartKeepsOtherFiles(t, { orphans: true })
+)
+
+test(
+  'a mirror never pairs a file with a sidecar of another program, so a removal keeps every sidecar',
+  { timeout: 120_000 },
+  (t) => freshKeepsOtherSidecars(t)
 )

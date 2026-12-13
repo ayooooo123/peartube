@@ -31,7 +31,14 @@ import { basename, dirname, extname, join, relative, resolve, sep } from 'node:p
 import b4a from 'b4a'
 import { ID, MAX_TITLE, MEDIA_FILE } from '../protocol.js'
 import { albumKey, parseTags } from '../tags.js'
-import { ALBUM_PIN, formatAlbumDir, freePath, noteMirrored, safeSegment } from './staging.js'
+import {
+  ALBUM_PIN,
+  formatAlbumDir,
+  freePath,
+  nameTaken,
+  noteMirrored,
+  safeSegment
+} from './staging.js'
 import { readJsonState, writeJsonState } from '../state-file.js'
 import { logger } from '#logger'
 
@@ -932,13 +939,14 @@ export function createSoulseekPlugin({
     }
   }
 
-  // Moves one saved download `src` to its `planned` name, or to a free name when a file is there, and returns where it
-  // went. Returns null when `src` is gone: nothing then shows which file at the planned name is this download, so no
-  // file there is marked as mirrored or gets a sidecar. A file at the planned name is never taken as this download,
-  // even with the same bytes: only a file that this call moved is the provider's, and only that file can be removed.
+  // Moves one saved download `src` to its `planned` name, or to a free name when a file or a sidecar is there
+  // (`nameTaken`), and returns where it went. Returns null when `src` is gone: nothing then shows which file at the
+  // planned name is this download, so no file there is marked as mirrored or gets a sidecar. A file at the planned
+  // name is never taken as this download, even with the same bytes: only a file that this call moved is the
+  // provider's, and only that file can be removed.
   function placeSaved(src, planned, taken, partDir) {
     if (!existsSync(src)) return null
-    const dst = existsSync(planned) ? freePath(dirname(planned), basename(planned), taken) : planned
+    const dst = nameTaken(planned) ? freePath(dirname(planned), basename(planned), taken) : planned
     taken.add(dst)
     mkdirSync(dirname(dst), { recursive: true })
     moveFile(src, dst, partDir)

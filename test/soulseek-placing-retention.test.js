@@ -18,6 +18,7 @@ import {
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { createSoulseekPlugin } from '../src/providers/soulseek.js'
+import { freePath } from '../src/providers/staging.js'
 
 // A file of another program, under the name that the copy of an earlier version wrote its part copy to.
 const namedPart = (dir, name) => join(dir, `.${name}.slsk-part`)
@@ -456,4 +457,15 @@ test('a mirror between file systems copies through a temp folder that it makes a
     'a file of another program under the part-copy name keeps its bytes after a restart'
   )
   await second.stop()
+})
+
+test('a free name is not beside a sidecar of another program, at the given name or a numbered one', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'pt-slsk-free-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  writeFileSync(join(dir, 'A.flac'), 'theirs')
+  writeFileSync(join(dir, 'A (2).flac.json'), '{"id":"theirs"}')
+  writeFileSync(join(dir, 'B.flac.json'), '{"id":"theirs"}')
+  assert.equal(freePath(dir, 'A.flac'), join(dir, 'A (3).flac'))
+  assert.equal(freePath(dir, 'B.flac'), join(dir, 'B (2).flac'))
+  assert.equal(freePath(dir, 'C.flac'), join(dir, 'C.flac'))
 })

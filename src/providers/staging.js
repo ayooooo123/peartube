@@ -1,6 +1,6 @@
 // What every source provider shares about the staging (import) folder: how an album folder is named and pinned, and
 // how the files a relay put there itself are told from the owner's.
-import { statSync } from 'node:fs'
+import { existsSync } from 'node:fs'
 import { basename, extname, join } from 'node:path'
 import { readJsonState, writeJsonState } from '../state-file.js'
 
@@ -18,20 +18,21 @@ export const RELEASE_ID =
 // in the import folder is theirs, and only its announce goes.
 export const MIRRORED_LIST = '.peartube-mirrored.json'
 
-// `<dir>/<name>`, or `<stem> (2)<ext>`… when that name is taken: a mirror never overwrites a file already there.
-// `taken`: paths already given to other files of the same placement, which are not on disk yet.
+// True when a file is at `path`, or its sidecar (`<path>.json`) is. A file placed beside a sidecar that another program
+// wrote would pair with it: the import reads it as the file's sidecar, and a removal of the file deletes it.
+export function nameTaken(path) {
+  return existsSync(path) || existsSync(`${path}.json`)
+}
+
+// `<dir>/<name>`, or `<stem> (2)<ext>`… when that name is taken (`nameTaken`): a mirror never overwrites a file
+// already there, or pairs with a sidecar already there. `taken`: paths already given to other files of the same
+// placement, which are not on disk yet.
 export function freePath(dir, name, taken = null) {
   const ext = extname(name)
   const stem = basename(name, ext)
   let candidate = join(dir, name)
   for (let n = 2; n < 1000; n++) {
-    if (!taken?.has(candidate)) {
-      try {
-        statSync(candidate)
-      } catch {
-        return candidate
-      }
-    }
+    if (!taken?.has(candidate) && !nameTaken(candidate)) return candidate
     candidate = join(dir, `${stem} (${n})${ext}`)
   }
   return candidate

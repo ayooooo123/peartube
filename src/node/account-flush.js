@@ -17,9 +17,9 @@ export function createAccountFlush(ctx, { canFlush, put, del }) {
   let flushing = null
   let flushAgain = false
   // The queue can keep lines that only another identity can open. After a read finds nothing for this identity,
-  // later flushes skip the read until the identity or the queue size changes.
+  // later flushes skip the read until the identity changes or the queue changes in any way.
   let idle = null
-  const queued = () => ctx.identity.vaultStatus?.().pendingCount
+  const revision = () => ctx.identity.sealedPendingRevision?.()
 
   // `owner` is the account whose seal key read `pending`: a replaced identity stops the flush, so the next record
   // does not go to the new account.
@@ -72,9 +72,9 @@ export function createAccountFlush(ctx, { canFlush, put, del }) {
         flushAgain = false
         if (!canFlush()) break
         const owner = ctx.identity.idVault?.accountKey
-        if (idle && idle.owner === owner && idle.queued === queued()) break
+        if (idle && idle.owner === owner && idle.revision === revision()) break
         const pending = ctx.identity.readSealedPending()
-        idle = pending.length === 0 ? { owner, queued: queued() } : null
+        idle = pending.length === 0 ? { owner, revision: revision() } : null
         await flushPending(pending, ctx.identity.clearSealedPending, owner)
       } while (flushAgain && canFlush())
     })()

@@ -30,6 +30,7 @@ function flusher(identity) {
         return identity.idVault
       },
       vaultStatus: () => identity.vaultStatus(),
+      sealedPendingRevision: () => identity.sealedPendingRevision(),
       readSealedPending: () => {
         counter.reads++
         return identity.readSealedPending()
@@ -87,4 +88,56 @@ test("another identity's flush keeps A's locked progress, and A writes it once a
     'A writes its queued progress exactly once'
   )
   assert.equal(restarted.vaultStatus().pendingCount, 0)
+})
+
+test('progress that B queues after it skips foreign lines is read', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'peartube-account-queue-test-'))
+  dirs.push(dir)
+  const node = createIdentity({ storage: dir, mnemonic: PHRASE_A })
+  node.setupVault({ passphrase: PASSPHRASE, iterations: 10_000 })
+  node.lockVault()
+  node.sealPending({ type: 'watchProgress', key: 'imdb:tt0832001', positionMs: 42_000 })
+  node.unlockVault({ passphrase: PASSPHRASE })
+  node.switchMnemonic(PHRASE_B)
+  const accountB = node.idVault.accountKey
+  const underB = flusher(node)
+  await underB.flush.scheduleFlush()
+  assert.equal(underB.counter.reads, 1)
+
+  node.sealPending({ type: 'watchProgress', key: 'imdb:tt0832002', positionMs: 7_000 })
+  await underB.flush.scheduleFlush()
+  assert.deepEqual(
+    underB.writes,
+    [{ account: accountB, key: 'watch:imdb:tt0832002', positionMs: 7_000 }],
+    'B writes the progress that it queued'
+  )
+  assert.equal(node.vaultStatus().pendingCount, 1, "A's sealed item stays")
+})
+
+test('a queue that changes to the same size is read again', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'peartube-account-queue-test-'))
+  dirs.push(dir)
+  const node = createIdentity({ storage: dir, mnemonic: PHRASE_A })
+  node.setupVault({ passphrase: PASSPHRASE, iterations: 10_000 })
+  node.lockVault()
+  node.sealPending({ type: 'watchProgress', key: 'imdb:tt0832001', positionMs: 42_000 })
+  node.unlockVault({ passphrase: PASSPHRASE })
+  node.switchMnemonic(PHRASE_B)
+  const accountB = node.idVault.accountKey
+  const underB = flusher(node)
+  await underB.flush.scheduleFlush()
+  assert.equal(underB.counter.reads, 1)
+  assert.equal(node.vaultStatus().pendingCount, 1, "B keeps A's sealed item")
+
+  // The queue changes but keeps one line: A's item goes, and B queues its own.
+  node.clearSealedPending()
+  node.sealPending({ type: 'watchProgress', key: 'imdb:tt0832002', positionMs: 7_000 })
+  assert.equal(node.vaultStatus().pendingCount, 1)
+  await underB.flush.scheduleFlush()
+  assert.deepEqual(
+    underB.writes,
+    [{ account: accountB, key: 'watch:imdb:tt0832002', positionMs: 7_000 }],
+    'B writes the progress that it queued'
+  )
+  assert.equal(node.vaultStatus().pendingCount, 0)
 })

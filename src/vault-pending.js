@@ -25,6 +25,10 @@ const isSealedBoxHex = (line) =>
   line.length % 2 === 0 &&
   /^[0-9a-f]+$/i.test(line)
 
+// Each queue change takes a new number, unique in this process, so a reader sees a change even when the queue size
+// stays the same. The number is never stored.
+let lastRevision = 0
+
 function writeAtomic0600(filePath, text) {
   mkdirSync(dirname(filePath), { recursive: true })
   const tmp = `${filePath}.tmp`
@@ -34,6 +38,7 @@ function writeAtomic0600(filePath, text) {
 
 export function createVaultPendingQueue(storage, getSealPublicKey) {
   const pendingFile = join(storage, 'sealed-pending.ndjson')
+  let revision = ++lastRevision
 
   function pendingCount() {
     if (!existsSync(pendingFile)) return 0
@@ -57,11 +62,13 @@ export function createVaultPendingQueue(storage, getSealPublicKey) {
     const sealed = sealForPublicKey(raw, pubKey)
     mkdirSync(dirname(pendingFile), { recursive: true })
     appendFileSync(pendingFile, sealed + '\n', { mode: 0o600 })
+    revision = ++lastRevision
     return { queued: true, pendingCount: pendingCount() }
   }
 
   function clearSealedPending(consumedLines = null) {
     if (!existsSync(pendingFile)) return 0
+    revision = ++lastRevision
     if (consumedLines === null || consumedLines === undefined) {
       try {
         unlinkSync(pendingFile)
@@ -140,6 +147,7 @@ export function createVaultPendingQueue(storage, getSealPublicKey) {
   return {
     pendingFile,
     pendingCount,
+    revision: () => revision,
     sealPending,
     readSealedPending,
     clearSealedPending,

@@ -8,6 +8,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
@@ -16,6 +17,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertSame
 import org.junit.Test
 
 // Clear Cache ends while Inspect Storage reads the disk: the totals on screen must come from after the clear.
@@ -207,6 +209,79 @@ class StorageInspectRefreshTest {
                 h.inspection.breakdown.value?.corestoreDiskBytes,
             )
             assertEquals(2, h.reads.get())
+        } finally {
+            h.scope.cancel()
+        }
+    }
+
+    @Test
+    fun clearThatFailsPartWayDropsOlderTotals() = runBlocking {
+        val h = Harness(held = setOf(2))
+        val boom = IOException("clear failed part way")
+        var followedUp = false
+        try {
+            h.inspection.request()
+            h.shows(900L)
+            h.idle()
+            val failure = runCatching {
+                h.inspection.mutate(
+                    mutation = {
+                        h.disk.set(100L) // some files are gone before the failure
+                        throw boom
+                    },
+                    followUp = { followedUp = true },
+                )
+            }.exceptionOrNull()
+            assertSame("the caller gets the clear's own failure", boom, failure)
+            assertEquals("no follow-up runs after a failed clear", false, followedUp)
+            assertEquals(
+                "the totals from before the failed clear leave the screen",
+                null,
+                h.inspection.breakdown.value,
+            )
+            withTimeout(5_000) { h.started(2).await() } // the replacement read is held
+            assertEquals(
+                "while the replacement read waits, no totals from before the clear show or copy",
+                null,
+                h.inspection.breakdown.value,
+            )
+            h.gate(2).complete(Unit)
+
+            h.shows(100L)
+            h.idle()
+            assertEquals(100L, h.inspection.breakdown.value?.corestoreDiskBytes)
+            assertEquals(2, h.reads.get())
+        } finally {
+            h.scope.cancel()
+        }
+    }
+
+    @Test
+    fun clearCancelledWithTheAppStartsNoRead() = runBlocking {
+        val h = Harness()
+        val inMutation = CompletableDeferred<Unit>()
+        var followedUp = false
+        try {
+            h.inspection.request()
+            h.shows(900L)
+            h.idle()
+            val clear = h.scope.launch {
+                h.inspection.mutate(
+                    mutation = {
+                        inMutation.complete(Unit)
+                        awaitCancellation()
+                    },
+                    followUp = { followedUp = true },
+                )
+            }
+            withTimeout(5_000) { inMutation.await() }
+            h.scope.cancel() // the app's scope ends during the clear
+            clear.join()
+            delay(200) // a read after cancellation would start within this window
+            assertEquals("no read starts after the app's scope ends", 1, h.reads.get())
+            assertEquals(false, h.inspection.busy.value)
+            assertEquals(900L, h.inspection.breakdown.value?.corestoreDiskBytes)
+            assertEquals(false, followedUp)
         } finally {
             h.scope.cancel()
         }

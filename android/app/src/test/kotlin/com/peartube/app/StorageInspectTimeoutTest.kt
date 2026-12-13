@@ -10,7 +10,6 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
-import kotlinx.coroutines.withTimeoutOrNull
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Test
@@ -29,15 +28,15 @@ class StorageInspectTimeoutTest {
             StorageBreakdown(corestoreDiskBytes = bytes)
         }
         suspend fun shows(bytes: Long) =
-            withTimeoutOrNull(5_000) { inspection.breakdown.first { it?.corestoreDiskBytes == bytes } }
-        suspend fun idle() = withTimeoutOrNull(5_000) { inspection.busy.first { !it } }
+            withTimeout(5_000) { inspection.breakdown.first { it?.corestoreDiskBytes == bytes } }
+        suspend fun idle() = withTimeout(5_000) { inspection.busy.first { !it } }
         try {
             inspection.request()
-            shows(900L)
+            assertEquals(900L, shows(900L)?.corestoreDiskBytes)
             idle()
             disk.set(100L)
             inspection.refreshIfShown() // Clear Cache asks again, and that read times out
-            withTimeoutOrNull(5_000) { inspection.error.first { it != null } }
+            withTimeout(5_000) { inspection.error.first { it != null } }
             idle()
             assertNotNull("the timeout shows as an error", inspection.error.value)
             assertEquals(
@@ -46,9 +45,12 @@ class StorageInspectTimeoutTest {
                 inspection.breakdown.value?.corestoreDiskBytes,
             )
 
+            disk.set(75L)
             inspection.request() // user taps Inspect Storage again, and the read succeeds
-            shows(100L)
-            assertEquals(100L, inspection.breakdown.value?.corestoreDiskBytes)
+            shows(75L)
+            idle()
+            assertEquals(3, reads.get())
+            assertEquals(75L, inspection.breakdown.value?.corestoreDiskBytes)
             assertEquals(null, inspection.error.value)
         } finally {
             scope.cancel()

@@ -5687,6 +5687,27 @@ class AppModel(private val app: Application) {
     val storageBreakdownBusy = MutableStateFlow(false)
     val storageBreakdownError = MutableStateFlow<String?>(null)
 
+    // A Clear Cache that ends during an inspection asks again; the rerun reads the freed totals.
+    private val storageInspection = LatestRefresh(scope, storageBreakdownBusy) {
+        withContext(Dispatchers.IO) {
+            storageBreakdownError.value = null
+            try {
+                val raw = worker.storageBreakdown()
+                val dataDir = app.applicationInfo?.dataDir?.let(::File)
+                val androidDirs = SafeDirScanner.scanAppStorageDirs(
+                    dataDir = dataDir,
+                    noBackupDir = app.noBackupFilesDir,
+                    filesDir = app.filesDir,
+                    cacheDir = app.cacheDir,
+                )
+                storageBreakdown.value = StorageBreakdown.from(raw, androidDirs)
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                storageBreakdownError.value = e.message ?: "Failed to inspect storage"
+            }
+        }
+    }
+
     private val starts = Channel<Settings>(Channel.UNLIMITED)
     private val refreshes = Channel<Unit>(Channel.CONFLATED)
 
@@ -6805,27 +6826,7 @@ class AppModel(private val app: Application) {
             storageBreakdownError.value = "Storage inspection is only available on the JS engine"
             return
         }
-        if (storageBreakdownBusy.value) return
-        storageBreakdownBusy.value = true
-        storageBreakdownError.value = null
-        scope.launch(Dispatchers.IO) {
-            try {
-                val raw = worker.storageBreakdown()
-                val dataDir = app.applicationInfo?.dataDir?.let(::File)
-                val androidDirs = SafeDirScanner.scanAppStorageDirs(
-                    dataDir = dataDir,
-                    noBackupDir = app.noBackupFilesDir,
-                    filesDir = app.filesDir,
-                    cacheDir = app.cacheDir,
-                )
-                val parsed = StorageBreakdown.from(raw, androidDirs)
-                storageBreakdown.value = parsed
-            } catch (e: Exception) {
-                storageBreakdownError.value = e.message ?: "Failed to inspect storage"
-            } finally {
-                storageBreakdownBusy.value = false
-            }
-        }
+        storageInspection.request()
     }
 
     /** Everything the user asked to keep on this device, with how much of each is held now. */

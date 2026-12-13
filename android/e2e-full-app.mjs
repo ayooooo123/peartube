@@ -4,6 +4,7 @@
 // real playback, persistence, latency, and layout-overlap invariants.
 //
 //   node android/e2e-full-app.mjs --serial <adb serial> [--apk path] [--out dir]
+// Put aapt from the SDK build-tools on PATH; the script refuses any other APK before it touches the device.
 import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -21,6 +22,12 @@ const { values: opts } = parseArgs({
 if (!opts.serial) throw new Error('--serial is required')
 
 const pkg = 'com.peartube.app.dev.firstrun'
+// Check the APK offline before any device or file operation: only the isolated debug package may be installed and removed.
+const badging = execFileSync('aapt', ['dump', 'badging', opts.apk], { encoding: 'utf8' })
+const apkIds = [...badging.matchAll(/^package: name='([^']+)'/gm)].map(m => m[1])
+if (apkIds.length !== 1 || apkIds[0] !== pkg || !/^application-debuggable$/m.test(badging)) {
+  throw new Error(`Refusing ${opts.apk}: expected one debuggable ${pkg} package, found ${apkIds.join(', ') || 'none'}. Build it with -Ppeartube.e2e`)
+}
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
 const adb = (...args) => execFileSync('adb', ['-s', opts.serial, ...args], { encoding: 'utf8', maxBuffer: 64 << 20 })
 const shell = cmd => adb('shell', cmd)

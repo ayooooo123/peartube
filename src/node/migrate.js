@@ -287,7 +287,7 @@ async function migrateLegacyDir(ctx, legacyDir, existing, migratedChannels, forc
     )
     holdsActive = Number(activeInfo?.head?.length) > 0
     if (holdsActive) {
-      const restored = await restoreActiveBlobs(ctx, oldStore, coreStorage)
+      const restored = await restoreActiveBlobs(ctx, oldStore, coreStorage, legacyDir)
       copied += restored.copied
       if (restored.errors.length) hadFailure = true
       errors.push(...restored.errors)

@@ -29,7 +29,7 @@ async function checkOffline(node, films) {
   }
 }
 
-async function syncedLibrary(t, partial = false) {
+async function syncedLibrary(t, partial = false, layout = null) {
   const root = mkdtempSync(join(tmpdir(), 'pt-active-migration-'))
   const linked = join(root, 'linked')
   const other = join(root, 'default')
@@ -85,8 +85,39 @@ async function syncedLibrary(t, partial = false) {
     await core.get(0)
     assert.equal(await core.count(0, core.length), 1)
   }
+  if (layout?.whole) {
+    const target = await node.blobCore(film.op.blobs)
+    await target.download({ start: 0, end: film.op.blob.blockLength }).done()
+    assert.ok(await target.has(0, film.op.blob.blockLength))
+  }
   a.destroy()
   b.destroy()
+  if (layout) {
+    const { blobs, blob } = film.op
+    let legacy = owner
+    if (layout.replica) {
+      old = await createNode({ ...active, storage: other })
+      const up = owner.store.replicate(true)
+      const down = old.store.replicate(false)
+      up.pipe(down).pipe(up)
+      await t.waitFor(async () => {
+        await old.channel.update()
+        assert.equal((await old.search()).length, 1)
+      })
+      const copy = await old.blobCore(blobs)
+      await copy.download({ start: 0, end: blob.blockLength }).done()
+      assert.equal(copy.writable, false)
+      up.destroy()
+      down.destroy()
+      if (layout.replica === 'kept') await old.keepCopy(blobs)
+      if (layout.replica === 'pinned') await old.pin((await old.search())[0].key)
+      legacy = old
+    }
+    const source = await legacy.blobCore(blobs)
+    if (layout.missing) await source.clear(0, layout.missing)
+    assert.equal(await source.count(0, blob.blockLength), blob.blockLength - (layout.missing || 0))
+    if (old) await old.close()
+  }
   await owner.close()
   const [synced] = await node.search()
   const marker = join(linked, `.migrated-to-${tracker.slice(0, 16)}`)
@@ -96,6 +127,56 @@ async function syncedLibrary(t, partial = false) {
     return node
   }
   return { node, film, rest, tracker, synced, linked, other, marker, active, reopen }
+}
+
+for (const layout of [
+  { name: 'complete destination', whole: true, missing: 1 },
+  { name: 'complementary ranges', missing: 1 },
+  { name: 'kept replica', replica: 'kept', missing: 1 },
+  { name: 'pinned replica', replica: 'pinned', missing: 1 },
+  { name: 'ordinary complete cache', replica: 'cache', whole: true },
+  { name: 'ordinary complementary cache', replica: 'cache', missing: 1 },
+  { name: 'unavailable block', missing: 2 }
+]) {
+  test(
+    `active migration through clear and cold restart: ${layout.name}`,
+    { timeout: 30000 },
+    async (t) => {
+      const { node, film, linked, other, synced, reopen } = await syncedLibrary(t, true, layout)
+      const opts = { legacyDirs: [layout.replica ? other : linked] }
+      const before = node.channel.local.length
+      const result = await node.migrateLocalLibrary(opts)
+      assert.equal(result.dirs[0].complete, false)
+      assert.equal(node.channel.local.length, before)
+      await node.clearCache(synced.key)
+      const cold = await reopen()
+      const [row] = await cold.search()
+      const core = await cold.blobCore(film.op.blobs)
+      assert.equal(core.writable, false)
+      assert.equal(row.key, synced.key)
+      if (layout.replica === 'cache') {
+        assert.equal(result.copied, 0)
+        assert.equal(row.local, false)
+        assert.equal(row.pinned, false)
+        assert.equal(row.cachedBytes, 0)
+      } else if (layout.missing === 2) {
+        assert.equal(result.copied, 0)
+        assert.equal(row.local, false)
+        assert.equal(await core.has(1), false)
+        assert.equal(await core.has(0), true, 'do not evict the only surviving first block')
+      } else {
+        await checkOffline(cold, [film])
+        assert.deepEqual(result.errors, [])
+        assert.equal(result.copied, layout.whole ? 0 : 1)
+        assert.equal(row.pinned, layout.replica === 'pinned')
+        assert.equal((await cold.migrateLocalLibrary(opts)).copied, 0)
+        if (row.pinned) {
+          await cold.pin(row.key, false)
+          assert.ok((await cold.clearCache(row.key)).clearedBytes > 0)
+        }
+      }
+    }
+  )
 }
 
 test(

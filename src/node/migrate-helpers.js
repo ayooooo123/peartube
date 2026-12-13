@@ -124,7 +124,7 @@ async function copyMissingBlocks(ctx, source, { blobs, blob }) {
   try {
     await target.ready()
     if (await hasWholeBlob(target, blob)) return false
-    const end = blob.blockOffset + blob.blockLength
+    const end = Math.min(source.length, blob.blockOffset + blob.blockLength)
     if (target.length < end) {
       const start = target.length
       const proof = await source.proof({ upgrade: { start, length: source.length - start } })
@@ -133,30 +133,32 @@ async function copyMissingBlocks(ctx, source, { blobs, blob }) {
     }
     for (let index = blob.blockOffset; index < end; index++) {
       if (ctx.life.closing) throw new Error('Node closing')
-      if (await target.has(index)) continue
+      if ((await target.has(index)) || !(await source.has(index))) continue
       const nodes = await target.missingNodes(index)
       const proof = await source.proof({ block: { index, nodes } })
       if (!proof.block.value || !(await target.applyProof(proof))) {
         throw new Error('Cannot verify legacy block')
       }
     }
-    if (!(await hasWholeBlob(target, blob))) throw new Error('Incomplete legacy copy')
     ctx.blobs.recordCached(
       blobs,
       target.length,
       target.byteLength,
       await target.count(0, target.length)
     )
-    return true
+    return await hasWholeBlob(target, blob)
   } finally {
     await target.close()
   }
 }
 
-export async function restoreActiveBlobs(ctx, oldStore, storage) {
+export async function restoreActiveBlobs(ctx, oldStore, storage, legacyDir) {
   let copied = 0
   const errors = []
-  for (const { entry } of ctx.channel.primaryCache.entries) {
+  const options = { onMissing: [], validate: Array.isArray, quarantine: false }
+  const mirrors = new Set(readJsonState(join(legacyDir, 'kept-copies.json'), options))
+  const pins = new Map(readJsonState(join(legacyDir, 'pins.json'), options).map((p) => [p?.key, p]))
+  for (const { sub, entry } of ctx.channel.primaryCache.entries) {
     if (ctx.life.closing) break
     if (!isStreamableAnnounce(entry) || entry.wrappedKey || ctx.blobs.isOwnedBlob(entry.blobs))
       continue
@@ -171,16 +173,24 @@ export async function restoreActiveBlobs(ctx, oldStore, storage) {
       if (!info?.head?.length) continue
       source = oldStore.get({ key: b4a.from(blobs, 'hex'), active: false })
       await source.ready()
-      if (!(await hasWholeBlob(source, blob))) continue
-      const { changed, kept } = await ctx.blobs.withBlobGate(blobs, async () => {
-        const changed = await copyMissingBlocks(ctx, source, entry)
+      // A streamed replica, even a complete one, is not evidence of a saved download.
+      const pin = pins.get(sub)
+      const pinned =
+        pin?.blobs === blobs &&
+        pin.blob?.blockOffset === blob.blockOffset &&
+        pin.blob.blockLength === blob.blockLength
+      const preserve = source.writable || mirrors.has(blobs)
+      if (!preserve && !pinned && !ctx.blobs.isHeldBlob(blobs)) continue
+      const { recovered, kept } = await ctx.blobs.withBlobGate(blobs, async () => {
+        const recovered = await copyMissingBlocks(ctx, source, entry)
+        if (pinned && !ctx.blobs.isPinnedKey(sub)) await ctx.blobs.pin(sub)
         // Persist before a queued clear can run, even on retry. keepCopy's barrier takes
         // this same gate, so only await it after releasing the gate.
-        const kept = ctx.blobs.isKept(blobs) ? null : ctx.blobs.keepCopy(blobs)
-        return { changed, kept }
+        const kept = preserve && !ctx.blobs.isKept(blobs) ? ctx.blobs.keepCopy(blobs) : null
+        return { recovered, kept }
       })
       await kept
-      if (changed) copied++
+      if (recovered) copied++
     } catch (err) {
       errors.push(`active entry ${entry.id} restore failed: ${err?.message || err}`)
     } finally {

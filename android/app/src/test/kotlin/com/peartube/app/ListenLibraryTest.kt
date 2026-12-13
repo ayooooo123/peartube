@@ -1,5 +1,7 @@
 package com.peartube.app
 
+import com.peartube.app.ui.HomeArtistCircleItem
+import com.peartube.app.ui.listenArtistCells
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -34,11 +36,11 @@ class ListenLibraryTest {
         assertEquals(emptyList<TrackRow>(), catalog.allTracks)
         assertEquals(
             listOf(
-                ListenAlbumCell.SuggestedHeading,
-                ListenAlbumCell.Suggested(kindOfBlue),
-                ListenAlbumCell.Suggested(okComputer),
+                ListenGridCell.SuggestedHeading,
+                ListenGridCell.Suggested(kindOfBlue),
+                ListenGridCell.Suggested(okComputer),
             ),
-            listenAlbumCells(catalog.albums, suggested, savedOnly = false),
+            listenGridCells(catalog.albums, suggested, savedOnly = false),
         )
     }
 
@@ -49,12 +51,12 @@ class ListenLibraryTest {
 
         assertEquals(listOf("So What", "Freddie Freeloader"), catalog.allTracks.map { it.name })
         assertEquals(listOf(okComputer), suggested)
-        val cells = listenAlbumCells(catalog.albums, suggested, savedOnly = false)
+        val cells = listenGridCells(catalog.albums, suggested, savedOnly = false)
         assertEquals(
             listOf(
-                ListenAlbumCell.Owned(catalog.albums.single()),
-                ListenAlbumCell.SuggestedHeading,
-                ListenAlbumCell.Suggested(okComputer),
+                ListenGridCell.Owned(catalog.albums.single()),
+                ListenGridCell.SuggestedHeading,
+                ListenGridCell.Suggested(okComputer),
             ),
             cells,
         )
@@ -72,8 +74,35 @@ class ListenLibraryTest {
     @Test
     fun savedOnlyViewShowsNoSuggestions() {
         val catalog = LibraryCatalog.build(listOf(track("t1", 1, "So What")))
-        val cells = listenAlbumCells(catalog.albums, listOf(okComputer), savedOnly = true)
-        assertTrue(cells.all { it is ListenAlbumCell.Owned })
-        assertEquals(1, cells.size)
+        val cells = listenGridCells(catalog.albums, listOf(okComputer), savedOnly = true)
+        assertEquals(listOf(ListenGridCell.Owned(catalog.albums.single())), cells)
+    }
+
+    private fun artist(name: String, inLibrary: Boolean) =
+        HomeArtistCircleItem(key = name, name = name, subtitle = "", artUrl = "", hue = 0, inLibrary = inLibrary, onClick = {})
+
+    @Test
+    fun ownedArtistsNeverSitUnderTheSuggestedHeading() {
+        // Mixed ownership, as the Artists tab gets it when its library grid is empty: owned and suggested in one list.
+        val miles = artist("Miles Davis", inLibrary = true)
+        val radiohead = artist("Radiohead", inLibrary = false)
+        val coltrane = artist("John Coltrane", inLibrary = true)
+        val daftPunk = artist("Daft Punk", inLibrary = false)
+
+        assertEquals(
+            listOf(
+                ListenGridCell.Owned(miles),
+                ListenGridCell.Owned(coltrane),
+                ListenGridCell.SuggestedHeading,
+                ListenGridCell.Suggested(radiohead),
+                ListenGridCell.Suggested(daftPunk),
+            ),
+            listenArtistCells(listOf(miles, radiohead, coltrane, daftPunk), savedOnly = false),
+        )
+        // Saved on device: the owned artists stay, and no suggestion appears.
+        assertEquals(
+            listOf(ListenGridCell.Owned(miles), ListenGridCell.Owned(coltrane)),
+            listenArtistCells(listOf(miles, radiohead, coltrane, daftPunk), savedOnly = true),
+        )
     }
 }

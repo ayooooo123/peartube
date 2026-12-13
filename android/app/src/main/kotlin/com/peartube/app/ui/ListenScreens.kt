@@ -74,8 +74,8 @@ import com.peartube.app.ArtistGroup
 import com.peartube.app.EntryMediaInfo
 import com.peartube.app.LibraryCatalog
 import com.peartube.app.LibraryTile
-import com.peartube.app.ListenAlbumCell
-import com.peartube.app.listenAlbumCells
+import com.peartube.app.ListenGridCell
+import com.peartube.app.listenGridCells
 import com.peartube.app.listenShowsNoMusicPage
 import com.peartube.app.suggestedAlbumsNotOwned
 import com.peartube.app.PeekTarget
@@ -235,8 +235,9 @@ fun ListenScreen(
         suggestedAlbumsNotOwned(catalog.albums, musicDiscover?.albums.orEmpty())
     }
     val albumCells = remember(filteredAlbums, discoverAlbums, savedOnly) {
-        listenAlbumCells(filteredAlbums, discoverAlbums, savedOnly)
+        listenGridCells(filteredAlbums, discoverAlbums, savedOnly)
     }
+    val artistCells = remember(unifiedArtists, savedOnly) { listenArtistCells(unifiedArtists, savedOnly) }
 
     val hasLibraryMusic = catalog.albums.isNotEmpty() || catalog.allTracks.isNotEmpty()
     val hasDiscoverMusic = !settings.privateRouting && (
@@ -589,18 +590,18 @@ fun ListenScreen(
                         albumCells,
                         key = { cell ->
                             when (cell) {
-                                is ListenAlbumCell.Owned -> cell.album.key
-                                ListenAlbumCell.SuggestedHeading -> "grid-suggested-heading"
-                                is ListenAlbumCell.Suggested -> "grid-disc-${cell.album.artist}-${cell.album.title}"
+                                is ListenGridCell.Owned -> cell.item.key
+                                ListenGridCell.SuggestedHeading -> "grid-suggested-heading"
+                                is ListenGridCell.Suggested -> "grid-disc-${cell.item.artist}-${cell.item.title}"
                             }
                         },
                         span = { cell ->
-                            GridItemSpan(if (cell == ListenAlbumCell.SuggestedHeading) maxLineSpan else 1)
+                            GridItemSpan(if (cell == ListenGridCell.SuggestedHeading) maxLineSpan else 1)
                         },
                     ) { cell ->
                         when (cell) {
-                            is ListenAlbumCell.Owned -> {
-                                val album = cell.album
+                            is ListenGridCell.Owned -> {
+                                val album = cell.item
                                 AlbumShelfCard(
                                     album = album,
                                     onOpen = { onOpenAlbum(album.key) },
@@ -619,9 +620,9 @@ fun ListenScreen(
                                     showStateLine = !embedded,
                                 )
                             }
-                            ListenAlbumCell.SuggestedHeading -> SuggestedHeading()
-                            is ListenAlbumCell.Suggested -> {
-                                val alb = cell.album
+                            ListenGridCell.SuggestedHeading -> SuggestedHeading()
+                            is ListenGridCell.Suggested -> {
+                                val alb = cell.item
                                 DiscoverAlbumShelfCard(
                                     album = alb,
                                     onClick = {
@@ -711,13 +712,25 @@ fun ListenScreen(
                             verticalArrangement = Arrangement.spacedBy(20.dp),
                             modifier = Modifier.weight(1f).fillMaxWidth(),
                         ) {
-                            if (unifiedArtists.isNotEmpty()) {
-                                item(key = "artists-suggested-heading", span = { GridItemSpan(maxLineSpan) }) {
-                                    SuggestedHeading()
+                            items(
+                                artistCells,
+                                key = { cell ->
+                                    when (cell) {
+                                        is ListenGridCell.Owned -> cell.item.key
+                                        ListenGridCell.SuggestedHeading -> "artists-suggested-heading"
+                                        is ListenGridCell.Suggested -> cell.item.key
+                                    }
+                                },
+                                span = { cell ->
+                                    GridItemSpan(if (cell == ListenGridCell.SuggestedHeading) maxLineSpan else 1)
+                                },
+                            ) { cell ->
+                                val artist = when (cell) {
+                                    is ListenGridCell.Owned -> cell.item
+                                    is ListenGridCell.Suggested -> cell.item
+                                    ListenGridCell.SuggestedHeading -> null
                                 }
-                            }
-                            items(unifiedArtists, key = { it.key }) { artist ->
-                                Column(
+                                if (artist == null) SuggestedHeading() else Column(
                                     modifier = Modifier.fillMaxWidth().clickable(onClick = artist.onClick),
                                     horizontalAlignment = Alignment.CenterHorizontally,
                                     verticalArrangement = Arrangement.spacedBy(7.dp),

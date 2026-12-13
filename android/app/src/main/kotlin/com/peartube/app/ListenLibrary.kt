@@ -20,22 +20,21 @@ fun suggestedAlbumsNotOwned(
     return suggestions.filter { "${fold(it.artist)}|${fold(it.title)}" !in ownedSigs }.take(limit)
 }
 
-/** One cell of the Albums tab grid. */
-sealed interface ListenAlbumCell {
-    data class Owned(val album: LibraryTile) : ListenAlbumCell
-    data object SuggestedHeading : ListenAlbumCell
-    data class Suggested(val album: SuggestedAlbum) : ListenAlbumCell
+/** One cell of a Listen library grid (Albums or Artists): an owned item, the Suggested heading, or a suggestion. */
+sealed interface ListenGridCell<out O, out S> {
+    data class Owned<O>(val item: O) : ListenGridCell<O, Nothing>
+    data object SuggestedHeading : ListenGridCell<Nothing, Nothing>
+    data class Suggested<S>(val item: S) : ListenGridCell<Nothing, S>
 }
 
-/** The Albums tab grid: the owned albums, then (unless [savedOnly]) a Suggested heading and the suggestions. */
-fun listenAlbumCells(
-    owned: List<LibraryTile>,
-    suggested: List<SuggestedAlbum>,
-    savedOnly: Boolean,
-): List<ListenAlbumCell> = buildList {
-    owned.forEach { add(ListenAlbumCell.Owned(it)) }
+/**
+ * A Listen library grid: every owned item without a label, then (unless [savedOnly]) the Suggested heading and the
+ * suggestions. Only suggestions sit under the heading, so the grid never labels an owned item "Not in your library".
+ */
+fun <O, S> listenGridCells(owned: List<O>, suggested: List<S>, savedOnly: Boolean): List<ListenGridCell<O, S>> = buildList {
+    owned.forEach { add(ListenGridCell.Owned(it)) }
     if (!savedOnly && suggested.isNotEmpty()) {
-        add(ListenAlbumCell.SuggestedHeading)
-        suggested.forEach { add(ListenAlbumCell.Suggested(it)) }
+        add(ListenGridCell.SuggestedHeading)
+        suggested.forEach { add(ListenGridCell.Suggested(it)) }
     }
 }

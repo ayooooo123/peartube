@@ -102,6 +102,8 @@ export async function revokeDevice(ctx, writerKey, opts = {}) {
     }
     await ctx.account.del(`device:${wHex}`).catch(() => {})
   }
+  // The revoked writer can no longer announce removed media, so a purge it blocked may now be safe.
+  ctx.blobs?.retryDeferredPurges?.().catch(() => {})
   ctx.update()
   return res
 }

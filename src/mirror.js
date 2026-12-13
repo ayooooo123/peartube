@@ -1765,8 +1765,9 @@ export async function createMirrorHost({
   // After the owner removed announces (POST /v1/entries/remove): each `{ id, sha256 }` this relay imported from a
   // folder loses its file and its mirror-watch.json row when this relay mirrored that file, so the next scan has
   // nothing to import again. Mirrored means: it sits in `<storage>/staging`, or its album folder's MIRRORED_LIST
-  // names it, or that folder carries an ALBUM_PIN (only a mirror writes one; mirrors made before MIRRORED_LIST
-  // existed have the pin and no list). A file the owner put in the import folder stays, and so does its row: the
+  // names it. Only a folder with no list goes by its ALBUM_PIN (only a mirror writes one; mirrors made before
+  // MIRRORED_LIST existed have the pin and no list): a list decides even when it is empty, and a list that cannot be
+  // read keeps every file. A file the owner put in the import folder stays, and so does its row: the
   // row matches the untouched file, which keeps the scan from importing it again until the file changes. An album
   // folder left with no files is removed with its pin. Scans wait while this runs. Returns `id/sha256` ->
   // 'deleted' | 'kept' for each file it found.
@@ -1779,9 +1780,10 @@ export async function createMirrorHost({
         quarantine: false,
         validate: (val) => Array.isArray(val)
       })
-      if (list && list.includes(basename(full))) return true
+      if (list) return list.includes(basename(full))
     } catch (err) {
-      logger.debug('mirror list read failed:', err?.message || err)
+      logger.debug('mirror list read failed, keeping the file:', err?.message || err)
+      return false
     }
     return existsSync(join(folder, ALBUM_PIN))
   }

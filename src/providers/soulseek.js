@@ -1230,6 +1230,9 @@ export function createSoulseekPlugin({
       const placed = new Set()
       const place = () => {
         mkdirSync(finalAlbumDir, { recursive: true })
+        // The list comes before the pin: a folder with a pin and no list counts every file in it as mirrored, and a
+        // stop before the moves must not leave the files of another program in such a folder.
+        noteMirrored(finalAlbumDir, [])
         const pinPath = join(finalAlbumDir, ALBUM_PIN)
         if (callerRelease)
           writeFileSync(

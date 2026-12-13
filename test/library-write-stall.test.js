@@ -22,7 +22,7 @@ import { basename, dirname, join } from 'node:path'
 import createTestnet from 'hyperdht/testnet.js'
 import { createNode } from '../src/index.js'
 import { createMirrorHost } from '../src/mirror.js'
-import { MIRRORED_LIST } from '../src/providers/staging.js'
+import { ALBUM_PIN, MIRRORED_LIST } from '../src/providers/staging.js'
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
@@ -498,121 +498,138 @@ test(
   }
 )
 
+// `releaseId`: the mirror pins its album folder to that release (ALBUM_PIN) before it moves a file. `allGone`: no
+// download is in its folder at the restart, so the restore moves nothing.
+async function restartKeepsOtherFiles(t, releaseId, allGone = false) {
+  const { host, storage, watchDir } = await setup(t)
+  const jobsFile = join(storage, 'soulseek-jobs.json')
+  // `stop`: the process stops after the plan is saved, before any file moves.
+  let stop = false
+  const moveFile = (from, to) => {
+    if (stop) throw new Error('the process stopped')
+    renameSync(from, to)
+  }
+  const slsk = () =>
+    host({
+      slskUser: 'alice',
+      slskPass: 'secret',
+      soulseekOpts: { persistJobs: true, loadAddon: async () => fakeAddon(), moveFile }
+    })
+  const first = await slsk()
+  stop = true
+  await first
+    .mirrorProvider('soulseek', {
+      username: 'bob',
+      files: ['01 - One', '02 - Two', '03 - Three'].map((name) => ({
+        filename: `@@m\\Artist\\Owned (2001)\\${name}.flac`,
+        size: 100
+      })),
+      ...(releaseId ? { releaseId } : {}),
+      wait: true
+    })
+    .catch(() => null)
+  await first.close()
+  const [entry] = JSON.parse(readFileSync(jobsFile, 'utf8')).jobs.filter((j) => j.placing)
+  assert.ok(entry, 'the plan was saved before the stop')
+  const track = (p) => basename(p.to, '.flac')
+  const planned = Object.fromEntries(entry.placing.map((p) => [track(p), join(watchDir, p.to)]))
+  const src = Object.fromEntries(
+    entry.placing.map((p) => [track(p), join(storage, `.slsk-job-${entry.id}`, p.from)])
+  )
+  const albumDir = dirname(planned['01 - One'])
+  assert.equal(
+    existsSync(join(albumDir, ALBUM_PIN)),
+    Boolean(releaseId),
+    'the folder has a pin only when the mirror names a release'
+  )
+
+  // Before the restart, another program puts files at two planned names, each with a sidecar: a copy with the same
+  // bytes as the download of One, and a different file at Two, whose download is no longer in its folder (with
+  // `allGone`, no download is).
+  const ours = Object.fromEntries(Object.entries(src).map(([k, p]) => [k, readFileSync(p)]))
+  const theirs = {
+    one: Buffer.from(ours['01 - One']),
+    two: buildFlac({ TRACKNUMBER: '2', TITLE: 'Theirs', ALBUM: 'Owned', ARTIST: 'Other' }),
+    oneSidecar: '{"id":"theirs-one"}',
+    twoSidecar: '{"id":"theirs-two"}'
+  }
+  mkdirSync(albumDir, { recursive: true })
+  writeFileSync(planned['01 - One'], theirs.one)
+  writeFileSync(`${planned['01 - One']}.json`, theirs.oneSidecar)
+  writeFileSync(planned['02 - Two'], theirs.two)
+  writeFileSync(`${planned['02 - Two']}.json`, theirs.twoSidecar)
+  const kept = join(storage, 'kept-download')
+  mkdirSync(kept)
+  const gone = allGone ? Object.keys(src) : ['02 - Two']
+  for (const k of gone) renameSync(src[k], join(kept, `${k}.flac`))
+
+  stop = false
+  const second = await slsk()
+  const sha = (path) => {
+    assert.ok(existsSync(path), `${basename(path)} is there`)
+    return createHash('sha256').update(readFileSync(path)).digest('hex')
+  }
+  const digest = (buf) => createHash('sha256').update(buf).digest('hex')
+  const oursAtFreeName = join(albumDir, `${basename(planned['01 - One'], '.flac')} (2).flac`)
+  const listFile = join(albumDir, MIRRORED_LIST)
+  const marked = existsSync(listFile) ? JSON.parse(readFileSync(listFile, 'utf8')).sort() : null
+
+  // The import adds every file in the album folder, then the user removes them all from the library.
+  const ledgerFile = join(storage, 'mirror-watch.json')
+  const rows = () => (existsSync(ledgerFile) ? JSON.parse(readFileSync(ledgerFile, 'utf8')) : {})
+  await until(async () => {
+    await second.run('watch-dir')
+    const keys = Object.keys(rows())
+    return readdirSync(albumDir)
+      .filter((n) => n.endsWith('.flac'))
+      .every((n) => keys.some((k) => k.endsWith(`/${n}`)))
+  }, 'the import adds every file')
+  await second.forgetImported(Object.values(rows()).map(({ id, sha256 }) => ({ id, sha256 })))
+
+  assert.equal(sha(planned['01 - One']), digest(theirs.one), 'their copy with the same bytes stays')
+  assert.equal(
+    readFileSync(`${planned['01 - One']}.json`, 'utf8'),
+    theirs.oneSidecar,
+    'with its sidecar'
+  )
+  assert.equal(
+    sha(planned['02 - Two']),
+    digest(theirs.two),
+    'their file at a name whose download was gone stays'
+  )
+  assert.equal(
+    readFileSync(`${planned['02 - Two']}.json`, 'utf8'),
+    theirs.twoSidecar,
+    'with its sidecar'
+  )
+  assert.deepEqual(
+    marked,
+    allGone ? [] : [basename(oursAtFreeName), basename(planned['03 - Three'])].sort(),
+    'the restart marked only the files that it moved as mirrored, in a list that exists even when it is empty'
+  )
+  assert.equal(
+    existsSync(oursAtFreeName),
+    false,
+    'the removal deletes the files that the relay mirrored'
+  )
+  assert.equal(existsSync(planned['03 - Three']), false, 'including the file of a normal recovery')
+  for (const k of gone) assert.equal(sha(join(kept, `${k}.flac`)), digest(ours[k]))
+}
+
 test(
   'a restart marks only the files that it moved as mirrored, so a removal keeps every file of another program',
   { timeout: 120_000 },
-  async (t) => {
-    const { host, storage, watchDir } = await setup(t)
-    const jobsFile = join(storage, 'soulseek-jobs.json')
-    // `stop`: the process stops after the plan is saved, before any file moves.
-    let stop = false
-    const moveFile = (from, to) => {
-      if (stop) throw new Error('the process stopped')
-      renameSync(from, to)
-    }
-    const slsk = () =>
-      host({
-        slskUser: 'alice',
-        slskPass: 'secret',
-        soulseekOpts: { persistJobs: true, loadAddon: async () => fakeAddon(), moveFile }
-      })
-    const first = await slsk()
-    stop = true
-    await first
-      .mirrorProvider('soulseek', {
-        username: 'bob',
-        files: ['01 - One', '02 - Two', '03 - Three'].map((name) => ({
-          filename: `@@m\\Artist\\Owned (2001)\\${name}.flac`,
-          size: 100
-        })),
-        wait: true
-      })
-      .catch(() => null)
-    await first.close()
-    const [entry] = JSON.parse(readFileSync(jobsFile, 'utf8')).jobs.filter((j) => j.placing)
-    assert.ok(entry, 'the plan was saved before the stop')
-    const track = (p) => basename(p.to, '.flac')
-    const planned = Object.fromEntries(entry.placing.map((p) => [track(p), join(watchDir, p.to)]))
-    const src = Object.fromEntries(
-      entry.placing.map((p) => [track(p), join(storage, `.slsk-job-${entry.id}`, p.from)])
-    )
-    const albumDir = dirname(planned['01 - One'])
+  (t) => restartKeepsOtherFiles(t, null)
+)
 
-    // Before the restart, another program puts files at two planned names, each with a sidecar: a copy with the same
-    // bytes as the download of One, and a different file at Two, whose download is no longer in its folder.
-    const ours = Object.fromEntries(Object.entries(src).map(([k, p]) => [k, readFileSync(p)]))
-    const theirs = {
-      one: Buffer.from(ours['01 - One']),
-      two: buildFlac({ TRACKNUMBER: '2', TITLE: 'Theirs', ALBUM: 'Owned', ARTIST: 'Other' }),
-      oneSidecar: '{"id":"theirs-one"}',
-      twoSidecar: '{"id":"theirs-two"}'
-    }
-    mkdirSync(albumDir, { recursive: true })
-    writeFileSync(planned['01 - One'], theirs.one)
-    writeFileSync(`${planned['01 - One']}.json`, theirs.oneSidecar)
-    writeFileSync(planned['02 - Two'], theirs.two)
-    writeFileSync(`${planned['02 - Two']}.json`, theirs.twoSidecar)
-    const kept = join(storage, 'kept-download')
-    mkdirSync(kept)
-    renameSync(src['02 - Two'], join(kept, 'two.flac'))
+test(
+  'in a folder pinned to a release, a removal after a restart also keeps every file of another program',
+  { timeout: 120_000 },
+  (t) => restartKeepsOtherFiles(t, `mb:${'e'.repeat(32)}`)
+)
 
-    stop = false
-    const second = await slsk()
-    const sha = (path) => {
-      assert.ok(existsSync(path), `${basename(path)} is there`)
-      return createHash('sha256').update(readFileSync(path)).digest('hex')
-    }
-    const digest = (buf) => createHash('sha256').update(buf).digest('hex')
-    const oursAtFreeName = join(albumDir, `${basename(planned['01 - One'], '.flac')} (2).flac`)
-    const marked = JSON.parse(readFileSync(join(albumDir, MIRRORED_LIST), 'utf8')).sort()
-
-    // The import adds every file in the album folder, then the user removes them all from the library.
-    const ledgerFile = join(storage, 'mirror-watch.json')
-    const rows = () => (existsSync(ledgerFile) ? JSON.parse(readFileSync(ledgerFile, 'utf8')) : {})
-    await until(async () => {
-      await second.run('watch-dir')
-      const keys = Object.keys(rows())
-      return readdirSync(albumDir)
-        .filter((n) => n.endsWith('.flac'))
-        .every((n) => keys.some((k) => k.endsWith(`/${n}`)))
-    }, 'the import adds every file')
-    await second.forgetImported(Object.values(rows()).map(({ id, sha256 }) => ({ id, sha256 })))
-
-    assert.equal(
-      sha(planned['01 - One']),
-      digest(theirs.one),
-      'their copy with the same bytes stays'
-    )
-    assert.equal(
-      readFileSync(`${planned['01 - One']}.json`, 'utf8'),
-      theirs.oneSidecar,
-      'with its sidecar'
-    )
-    assert.equal(
-      sha(planned['02 - Two']),
-      digest(theirs.two),
-      'their file at a name whose download was gone stays'
-    )
-    assert.equal(
-      readFileSync(`${planned['02 - Two']}.json`, 'utf8'),
-      theirs.twoSidecar,
-      'with its sidecar'
-    )
-    assert.deepEqual(
-      marked,
-      [basename(oursAtFreeName), basename(planned['03 - Three'])].sort(),
-      'the restart marked only the files that it moved as mirrored'
-    )
-    assert.equal(
-      existsSync(oursAtFreeName),
-      false,
-      'the removal deletes the files that the relay mirrored'
-    )
-    assert.equal(
-      existsSync(planned['03 - Three']),
-      false,
-      'including the file of a normal recovery'
-    )
-    assert.equal(sha(join(kept, 'two.flac')), digest(ours['02 - Two']))
-  }
+test(
+  'in a pinned folder where the restore moves nothing, a removal keeps every file of another program',
+  { timeout: 120_000 },
+  (t) => restartKeepsOtherFiles(t, `mb:${'f'.repeat(32)}`, true)
 )

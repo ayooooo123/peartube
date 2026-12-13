@@ -125,7 +125,7 @@ function kotlinResults(tree, files) {
     const run = spawnSync('./gradlew', ['--console=plain', '--no-daemon', ...task, ...filters], {
       cwd: join(tree, 'android'),
       encoding: 'utf8',
-      timeout: 1_800_000,
+      timeout: 600_000,
       maxBuffer: 64 << 20
     })
     const output = `${run.stdout ?? ''}${run.stderr ?? ''}`

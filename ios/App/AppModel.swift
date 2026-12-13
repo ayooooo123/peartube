@@ -2065,6 +2065,10 @@ final class AppModel: ObservableObject {
             let job = try await api.retryJob(jobId: jobId)
             upsertJob(job)
             await refreshJobs(silent: true)
+            if let refusal = job.retryRefusal {
+                self.error = refusal
+                return
+            }
             notice = "Resuming \(job.title)…"
         } catch {
             self.error = error.localizedDescription

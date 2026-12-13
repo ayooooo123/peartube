@@ -140,12 +140,11 @@ async function copyMissingBlocks(ctx, source, { blobs, blob }) {
         throw new Error('Cannot verify legacy block')
       }
     }
-    ctx.blobs.recordCached(
-      blobs,
-      target.length,
-      target.byteLength,
-      await target.count(0, target.length)
-    )
+    // Local proofs can fill holes without a download or append event on the catalog session.
+    const open = ctx.blobs.blobCores.get(blobs)
+    if (open?.opened) await ctx.blobs.syncBlockCounter(open)
+    const blocks = open?.opened ? ctx.blobs.localBlocks(open) : await target.count(0, target.length)
+    ctx.blobs.recordCached(blobs, target.length, target.byteLength, blocks)
     return await hasWholeBlob(target, blob)
   } finally {
     await target.close()

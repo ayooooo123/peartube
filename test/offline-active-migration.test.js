@@ -236,6 +236,38 @@ test(
 )
 
 test(
+  'cold retry after a failed keep and global clear updates search before playback',
+  { timeout: 30000 },
+  async (t) => {
+    const { node, film, linked, active, reopen } = await syncedLibrary(t)
+    const opts = { legacyDirs: [linked] }
+    const kept = join(active.storage, 'kept-copies.json')
+    mkdirSync(kept)
+    const core = await node.blobCore(film.op.blobs)
+    let clearing
+    core.once('append', () => {
+      clearing = node.clearCache()
+    })
+    const failed = await node.migrateLocalLibrary(opts)
+    assert.equal(failed.failed, 1)
+    assert.equal(failed.copied, 0)
+    assert.ok(clearing)
+    await clearing
+    renameSync(kept, `${kept}.blocked`)
+
+    const cold = await reopen()
+    const open = await cold.blobCore(film.op.blobs)
+    assert.equal(open.length, film.op.blob.blockLength)
+    assert.equal(await open.count(0, open.length), 0)
+    const retry = await cold.migrateLocalLibrary(opts)
+    assert.deepEqual(retry.errors, [])
+    assert.equal(retry.copied, 1)
+    assert.equal(retry.dirs[0].complete, false)
+    await checkOffline(cold, [film])
+  }
+)
+
+test(
   'a partial active blob retries after a failed keep without publishing or claiming completion',
   { timeout: 30000 },
   async (t) => {

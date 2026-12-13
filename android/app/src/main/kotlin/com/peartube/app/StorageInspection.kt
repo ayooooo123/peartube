@@ -1,7 +1,6 @@
 package com.peartube.app
 
 import java.util.concurrent.atomic.AtomicBoolean
-import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -32,9 +31,9 @@ class StorageInspection(
             try {
                 breakdown.value = read()
             } catch (e: Exception) {
-                // A failed replacement read must not leave older totals beside its error. A cancelled
-                // read keeps them: the scope ended, the disk did not fail.
-                if (e !is CancellationException) breakdown.value = null
+                // A failed replacement read must not leave older totals beside its error. Only a read
+                // whose own scope ended keeps them; a timeout inside the read still fails it.
+                if (isActive) breakdown.value = null
                 error.value = e.message ?: "Failed to inspect storage"
             } finally {
                 busy.value = false

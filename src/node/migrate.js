@@ -7,7 +7,7 @@ import Corestore from 'corestore'
 import CoreStorage from 'hypercore-storage'
 import b4a from 'b4a'
 import hypercoreCrypto from 'hypercore-crypto'
-import { existsSync, rmSync } from 'node:fs'
+import { existsSync, readdirSync, rmSync } from 'node:fs'
 import { join, resolve, sep } from 'node:path'
 import { makeApply, makeIsTrusted } from '../apply.js'
 import { HEX64, decodeOp, isSystemViewKey } from '../protocol.js'
@@ -23,6 +23,8 @@ import {
 import { logger } from '#logger'
 
 const MIGRATION_MARKER_VERSION = 2
+// discover.json, discover.enc, and their quarantined `.corrupt-*` copies or write blocks.
+const DISCOVER_FILE = /^discover\.(json|enc)(\.|$)/
 
 async function discoverCandidateChannels(store, foundedHex, primaryKey) {
   const found = []
@@ -389,6 +391,21 @@ async function cleanupGhostSources(ctx, migratedChannels) {
   return cleaned
 }
 
+// True when `dir` holds no Discover follows, or all of them were durably imported into the active store.
+async function discoverFollowsMoved(dir, importDiscoverFollows) {
+  try {
+    const found = readdirSync(dir).filter((name) => DISCOVER_FILE.test(name))
+    if (found.length === 0) return true
+    // A quarantined copy or an interrupted write cannot be imported, so the folder stays.
+    if (found.some((name) => !/^discover\.(json|enc)$/.test(name))) return false
+    if (typeof importDiscoverFollows !== 'function') return false
+    return (await importDiscoverFollows(dir)) === true
+  } catch (err) {
+    logger.warn('legacy discover follows check failed:', err?.message || err)
+    return false
+  }
+}
+
 export function createMigrator(ctx) {
   let inflight = null
 
@@ -460,8 +477,13 @@ export function createMigrator(ctx) {
 
   // Pre-unification installs left whole store folders behind. Copy what the user owns out of each, then delete
   // the folders whose copy finished with nothing private left behind. The active store, anything inside it or
-  // above it, and the protected folders (the cast store) are never deleted.
-  async function reclaimLegacyStorage({ legacyDirs = [], protectDirs = [] } = {}) {
+  // above it, and the protected folders (the cast store) are never deleted. A folder holding Discover follows is
+  // deleted only after `importDiscoverFollows(dir)` returns true (every follow durably saved in the active store).
+  async function reclaimLegacyStorage({
+    legacyDirs = [],
+    protectDirs = [],
+    importDiscoverFollows = null
+  } = {}) {
     const res = await migrateLocalLibrary({ legacyDirs, cleanupGhosts: true })
     const guarded = [ctx.opts.storage, ...protectDirs]
       .filter(Boolean)
@@ -473,6 +495,10 @@ export function createMigrator(ctx) {
     let freedBytes = 0
     for (const { dir, complete, locked } of res.dirs || []) {
       if (!complete || locked > 0 || overlaps(dir) || resolve(dir, '..') === dir) {
+        kept++
+        continue
+      }
+      if (!(await discoverFollowsMoved(dir, importDiscoverFollows))) {
         kept++
         continue
       }

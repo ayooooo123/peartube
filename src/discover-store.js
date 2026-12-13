@@ -1,4 +1,4 @@
-import { unlinkSync } from 'node:fs'
+import { existsSync, unlinkSync } from 'node:fs'
 import { join } from 'node:path'
 import { DISCOVER_SOURCE_SET } from './discover-feeds.js'
 import { readJsonState, writeJsonState } from './state-file.js'
@@ -230,5 +230,17 @@ export function createDiscoverStore({
     }
   }
 
-  return { loadInitial, save, loadForVaultUnlock, flushBeforeLock }
+  // Another store folder's follow list, read with this store's vault key. Null when any follow file there cannot be
+  // read or decrypted (corrupt, another vault, or this vault locked), so the caller keeps that folder.
+  function loadFrom(dir) {
+    const plainRes = loadPlaintextCreators(join(dir, 'discover.json'))
+    if (!plainRes.ok) return null
+    const legacyEnc = join(dir, 'discover.enc')
+    if (!existsSync(legacyEnc)) return plainRes.creators
+    if (!isVaultConfigured() || isVaultLocked()) return null
+    const encRes = loadEncryptedCreators(legacyEnc, decryptAtRest)
+    return encRes.ok ? mergeCreatorLists(encRes.creators, plainRes.creators, Infinity) : null
+  }
+
+  return { loadInitial, save, loadForVaultUnlock, flushBeforeLock, loadFrom }
 }

@@ -54,33 +54,6 @@ const MAX_AUTO_WAKE_RESUMES = 3
 const STALE_JOB_TTL_MS = 7 * 24 * 60 * 60 * 1000
 const JOBS_FILENAME = 'soulseek-jobs.json'
 
-// True when files `a` and `b` hold the same bytes.
-function sameBytes(a, b) {
-  const fa = openSync(a, 'r')
-  try {
-    const fb = openSync(b, 'r')
-    try {
-      const size = fstatSync(fa).size
-      if (fstatSync(fb).size !== size) return false
-      const bufA = b4a.alloc(Math.min(size, 1 << 20))
-      const bufB = b4a.alloc(bufA.length)
-      for (let pos = 0; pos < size;) {
-        const n = Math.min(bufA.length, size - pos)
-        const readA = readSync(fa, bufA, 0, n, pos)
-        const readB = readSync(fb, bufB, 0, n, pos)
-        if (readA !== n || readB !== n || !b4a.equals(bufA.subarray(0, n), bufB.subarray(0, n)))
-          return false
-        pos += n
-      }
-      return true
-    } finally {
-      closeSync(fb)
-    }
-  } finally {
-    closeSync(fa)
-  }
-}
-
 // The temp folder a placement makes for itself in the import folder (`mkdtempSync`). Its `owner` file holds a random
 // token that the job records before the first copy: a name alone does not make a folder the job's.
 const PART_DIR_PREFIX = '.slsk-part-'
@@ -909,6 +882,7 @@ export function createSoulseekPlugin({
           continue
         try {
           const dst = placeSaved(join(workDir, p.from), planned, taken, partDir.dir)
+          if (!dst) continue
           p.to = relative(root, dst)
           if (typeof p.sidecar === 'string' && !existsSync(`${dst}.json`))
             writeFileSync(`${dst}.json`, p.sidecar)
@@ -958,17 +932,13 @@ export function createSoulseekPlugin({
     }
   }
 
-  // Moves one saved download `src` to its `planned` name and returns where it went. A file already there that holds
-  // the same bytes is this move, finished before the stop. Any other file there keeps its name, and the download takes
-  // a free one. A copy that stopped part way is only ever in a placement temp folder.
+  // Moves one saved download `src` to its `planned` name, or to a free name when a file is there, and returns where it
+  // went. Returns null when `src` is gone: nothing then shows which file at the planned name is this download, so no
+  // file there is marked as mirrored or gets a sidecar. A file at the planned name is never taken as this download,
+  // even with the same bytes: only a file that this call moved is the provider's, and only that file can be removed.
   function placeSaved(src, planned, taken, partDir) {
-    if (!existsSync(src)) return planned
-    const occupied = existsSync(planned)
-    if (occupied && sameBytes(src, planned)) {
-      rmSync(src, { force: true })
-      return planned
-    }
-    const dst = occupied ? freePath(dirname(planned), basename(planned), taken) : planned
+    if (!existsSync(src)) return null
+    const dst = existsSync(planned) ? freePath(dirname(planned), basename(planned), taken) : planned
     taken.add(dst)
     mkdirSync(dirname(dst), { recursive: true })
     moveFile(src, dst, partDir)

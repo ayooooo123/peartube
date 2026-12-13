@@ -1,9 +1,10 @@
 // Followed Discover creators must survive the upgrade from a pre-unification store folder
 // (`trackers/channels-v2/`) to the single canonical `node/` store, including Android's
-// reclaimLegacyStorage pass that deletes legacy folders after their media moved.
+// reclaimLegacyStorage pass that deletes legacy folders after their media moved. Follows move only between
+// stores of the same account; another or unproven account's folder stays untouched.
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createDiscover } from '../src/discover.js'
@@ -13,6 +14,9 @@ const CHAN_A = 'UCSJ4gkVC6NrvII8umztf0Ow'
 const CHAN_B = 'UC_x5XG1OV2P6uZZ5FSM9Ttw'
 const CHAN_C = 'UCBJycsmduvYEL83R_U4JriQ'
 const PASSPHRASE = 'upgrade-retention-passphrase'
+// Synthetic account seeds; never real user keys.
+const ACCOUNT_1 = '11'.repeat(32)
+const ACCOUNT_2 = '22'.repeat(32)
 
 const noFetch = async () => {
   throw new Error('unexpected network fetch')
@@ -52,8 +56,14 @@ function upgradeLayout(t, label) {
     for (const n of openNodes.splice(0)) await n.close().catch(() => {})
     rmSync(base, { recursive: true, force: true })
   })
-  const open = async (storage) => {
-    const n = await createNode({ storage, bootstrap: [], worklet: true, streamServer: false })
+  const open = async (storage, masterSeed = null) => {
+    const n = await createNode({
+      storage,
+      bootstrap: [],
+      worklet: true,
+      streamServer: false,
+      ...(masterSeed ? { masterSeed } : {})
+    })
     openNodes.push(n)
     return n
   }
@@ -61,19 +71,25 @@ function upgradeLayout(t, label) {
     for (const n of openNodes.splice(0)) await n.close()
   }
   const legacyDir = join(base, 'trackers', 'channels-v2')
+  const nodeDir = join(base, 'node')
   return {
+    base,
     legacyDir,
-    nodeDir: join(base, 'node'),
+    nodeDir,
     open,
     closeAll,
-    // Pre-#769 install: the app ran in trackers/channels-v2 and followed creators there.
-    seedLegacy: async (follows) => {
-      await open(legacyDir)
-      const legacy = plainDiscover(legacyDir)
-      for (const [id, name] of follows) await follow(legacy, id, name)
+    // Post-#769 boot of the active account (ACCOUNT_1) on node/.
+    openActive: () => open(nodeDir, ACCOUNT_1),
+    // Pre-#769 install: the app ran in a trackers/ folder and followed creators there. With `account`, the
+    // install linked that account before the upgrade; without it, the folder kept its own random identity.
+    seedLegacy: async (follows, { dir = legacyDir, account = ACCOUNT_1 } = {}) => {
+      const legacy = await open(dir)
+      if (account) await legacy.claimWithSeed(account)
+      const discover = plainDiscover(dir)
+      for (const [id, name] of follows) await follow(discover, id, name)
       await closeAll()
-      assert.equal(existsSync(join(legacyDir, 'discover.json')), true)
-      assert.equal(existsSync(join(legacyDir, 'corestore')), true)
+      assert.equal(existsSync(join(dir, 'discover.json')), true)
+      assert.equal(existsSync(join(dir, 'corestore')), true)
     }
   }
 }
@@ -82,14 +98,14 @@ test(
   'upgrade reclaim moves legacy follows into node/, keeps newer node/ follows, and they survive restart',
   { timeout: 120_000 },
   async (t) => {
-    const { legacyDir, nodeDir, open, closeAll, seedLegacy } = upgradeLayout(t, 'plain')
+    const { legacyDir, nodeDir, openActive, closeAll, seedLegacy } = upgradeLayout(t, 'plain')
     await seedLegacy([
       [CHAN_A, 'Legacy A'],
       [CHAN_B, 'Legacy B']
     ])
 
     // Post-#769 boot on node/; the user follows creators there before Android reclaims the legacy folder.
-    const node = await open(nodeDir)
+    const node = await openActive()
     const discover = plainDiscover(nodeDir)
     await follow(discover, CHAN_A, 'Newer A')
     await follow(discover, CHAN_C, 'Newer C')
@@ -113,10 +129,10 @@ test(
   'interrupted follow import keeps the legacy folder and a retry finishes the move',
   { timeout: 120_000 },
   async (t) => {
-    const { legacyDir, nodeDir, open, closeAll, seedLegacy } = upgradeLayout(t, 'retry')
+    const { legacyDir, nodeDir, openActive, closeAll, seedLegacy } = upgradeLayout(t, 'retry')
     await seedLegacy([[CHAN_A, 'Legacy A']])
 
-    const node = await open(nodeDir)
+    const node = await openActive()
     const failed = await node.reclaimLegacyStorage({
       legacyDirs: [legacyDir],
       importDiscoverFollows: () => {
@@ -129,7 +145,7 @@ test(
     await closeAll()
 
     // Restart; the follows were saved in node/, then the app died before the folder was deleted.
-    const node2 = await open(nodeDir)
+    const node2 = await openActive()
     const discover = plainDiscover(nodeDir)
     assert.equal(discover.importLegacyFollows(legacyDir), true)
     const retried = await node2.reclaimLegacyStorage({
@@ -143,36 +159,113 @@ test(
   }
 )
 
-test('reclaim keeps a legacy folder with follows when no importer can take them', async (t) => {
-  const { legacyDir, nodeDir, open, seedLegacy } = upgradeLayout(t, 'noimport')
-  await seedLegacy([[CHAN_A, 'Legacy A']])
+test(
+  'reclaim keeps a legacy folder with follows when no importer can take them',
+  { timeout: 120_000 },
+  async (t) => {
+    const { legacyDir, openActive, seedLegacy } = upgradeLayout(t, 'noimport')
+    await seedLegacy([[CHAN_A, 'Legacy A']])
 
-  const node = await open(nodeDir)
-  const res = await node.reclaimLegacyStorage({ legacyDirs: [legacyDir] })
-  assert.equal(res.removed, 0, JSON.stringify(res))
-  assert.equal(existsSync(join(legacyDir, 'discover.json')), true)
-})
+    const node = await openActive()
+    const res = await node.reclaimLegacyStorage({ legacyDirs: [legacyDir] })
+    assert.equal(res.removed, 0, JSON.stringify(res))
+    assert.equal(existsSync(join(legacyDir, 'discover.json')), true)
+  }
+)
 
-test('reclaim keeps a legacy folder holding a quarantined follow file', async (t) => {
-  const { legacyDir, nodeDir, open, seedLegacy } = upgradeLayout(t, 'quarantine')
-  await seedLegacy([[CHAN_A, 'Legacy A']])
-  writeFileSync(join(legacyDir, 'discover.json.corrupt-1'), '{"creators":[', { mode: 0o600 })
+test(
+  'another account in trackers/ keeps its follows and folder while the active account imports its own',
+  { timeout: 120_000 },
+  async (t) => {
+    const { base, legacyDir, nodeDir, openActive, closeAll, seedLegacy } = upgradeLayout(
+      t,
+      'twoacct'
+    )
+    const otherDir = join(base, 'trackers', 'default')
+    await seedLegacy([[CHAN_A, 'Mine A']])
+    await seedLegacy([[CHAN_B, 'Other B']], { dir: otherDir, account: ACCOUNT_2 })
+    const otherBytes = readFileSync(join(otherDir, 'discover.json'))
 
-  const node = await open(nodeDir)
-  const discover = plainDiscover(nodeDir)
-  const res = await node.reclaimLegacyStorage({
-    legacyDirs: [legacyDir],
-    importDiscoverFollows: (dir) => discover.importLegacyFollows(dir)
-  })
-  assert.equal(res.removed, 0, JSON.stringify(res))
-  assert.equal(existsSync(join(legacyDir, 'discover.json.corrupt-1')), true)
-})
+    const node = await openActive()
+    const discover = plainDiscover(nodeDir)
+    const reclaim = await node.reclaimLegacyStorage({
+      legacyDirs: [legacyDir, otherDir],
+      importDiscoverFollows: (dir) => discover.importLegacyFollows(dir)
+    })
+    assert.equal(reclaim.removed, 1, JSON.stringify(reclaim))
+    assert.equal(reclaim.kept, 1)
+    assert.equal(existsSync(legacyDir), false)
+    assert.deepEqual(readFileSync(join(otherDir, 'discover.json')), otherBytes)
+    await closeAll()
+
+    assert.deepEqual(followNames(nodeDir), { [`youtube:${CHAN_A}`]: 'Mine A' })
+  }
+)
+
+test(
+  'a legacy folder with its own unlinked identity is never imported or deleted',
+  { timeout: 120_000 },
+  async (t) => {
+    const { legacyDir, nodeDir, openActive, seedLegacy } = upgradeLayout(t, 'unlinked')
+    await seedLegacy([[CHAN_A, 'Legacy A']], { account: null })
+    const legacyBytes = readFileSync(join(legacyDir, 'discover.json'))
+
+    const node = await openActive()
+    const discover = plainDiscover(nodeDir)
+    const reclaim = await node.reclaimLegacyStorage({
+      legacyDirs: [legacyDir],
+      importDiscoverFollows: (dir) => discover.importLegacyFollows(dir)
+    })
+    assert.equal(reclaim.removed, 0, JSON.stringify(reclaim))
+    assert.deepEqual(readFileSync(join(legacyDir, 'discover.json')), legacyBytes)
+    assert.deepEqual(followNames(nodeDir), {})
+  }
+)
+
+test(
+  'a legacy folder whose identity file is missing is never imported or deleted',
+  { timeout: 120_000 },
+  async (t) => {
+    const { legacyDir, nodeDir, openActive, seedLegacy } = upgradeLayout(t, 'noident')
+    await seedLegacy([[CHAN_A, 'Legacy A']])
+    rmSync(join(legacyDir, 'identity.json'))
+
+    const node = await openActive()
+    const discover = plainDiscover(nodeDir)
+    const reclaim = await node.reclaimLegacyStorage({
+      legacyDirs: [legacyDir],
+      importDiscoverFollows: (dir) => discover.importLegacyFollows(dir)
+    })
+    assert.equal(reclaim.removed, 0, JSON.stringify(reclaim))
+    assert.equal(existsSync(join(legacyDir, 'discover.json')), true)
+    assert.deepEqual(followNames(nodeDir), {})
+  }
+)
+
+test(
+  'reclaim keeps a legacy folder holding a quarantined follow file',
+  { timeout: 120_000 },
+  async (t) => {
+    const { legacyDir, nodeDir, openActive, seedLegacy } = upgradeLayout(t, 'quarantine')
+    await seedLegacy([[CHAN_A, 'Legacy A']])
+    writeFileSync(join(legacyDir, 'discover.json.corrupt-1'), '{"creators":[', { mode: 0o600 })
+
+    const node = await openActive()
+    const discover = plainDiscover(nodeDir)
+    const res = await node.reclaimLegacyStorage({
+      legacyDirs: [legacyDir],
+      importDiscoverFollows: (dir) => discover.importLegacyFollows(dir)
+    })
+    assert.equal(res.removed, 0, JSON.stringify(res))
+    assert.equal(existsSync(join(legacyDir, 'discover.json.corrupt-1')), true)
+  }
+)
 
 test(
   'vaulted discover.enc from another vault is never deleted by upgrade reclaim',
   { timeout: 120_000 },
   async (t) => {
-    const { legacyDir, nodeDir, open, closeAll } = upgradeLayout(t, 'vault')
+    const { legacyDir, nodeDir, open, openActive, closeAll } = upgradeLayout(t, 'vault')
 
     // Pre-#769 install with a Recovery Vault: follows live only in encrypted discover.enc.
     const legacy = await open(legacyDir)
@@ -188,7 +281,7 @@ test(
     assert.equal(existsSync(join(legacyDir, 'discover.json')), false)
 
     // node/ cannot decrypt that file, so the import fails closed and the folder stays.
-    const node = await open(nodeDir)
+    const node = await openActive()
     const discover = vaultedDiscover(nodeDir, node)
     const reclaim = await node.reclaimLegacyStorage({
       legacyDirs: [legacyDir],
@@ -203,10 +296,10 @@ test(
   'legacy plaintext follows stay in the legacy folder while the node/ vault is locked',
   { timeout: 120_000 },
   async (t) => {
-    const { legacyDir, nodeDir, open, closeAll, seedLegacy } = upgradeLayout(t, 'locked')
+    const { legacyDir, nodeDir, openActive, closeAll, seedLegacy } = upgradeLayout(t, 'locked')
     await seedLegacy([[CHAN_A, 'Legacy A']])
 
-    const first = await open(nodeDir)
+    const first = await openActive()
     await first.setupVault({
       slotKind: 'passphrase',
       slotLabel: 'Test',
@@ -215,7 +308,7 @@ test(
     })
     await closeAll()
 
-    const node = await open(nodeDir)
+    const node = await openActive()
     assert.equal(node.vaultStatus().locked, true)
     const discover = vaultedDiscover(nodeDir, node)
     const reclaim = await node.reclaimLegacyStorage({

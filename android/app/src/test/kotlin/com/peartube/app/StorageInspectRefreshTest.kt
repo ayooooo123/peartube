@@ -286,4 +286,27 @@ class StorageInspectRefreshTest {
             h.scope.cancel()
         }
     }
+
+    @Test
+    fun clearWhoseAppScopeEndsBeforeItReturnsStartsNoRead() = runBlocking {
+        val h = Harness()
+        try {
+            h.inspection.request()
+            h.shows(900L)
+            h.idle()
+            h.inspection.mutate(
+                mutation = {
+                    h.disk.set(100L)
+                    h.scope.cancel() // the app's scope ends, and the clear still returns normally
+                },
+                followUp = {},
+            )
+            delay(200) // a read after cancellation would start within this window
+            assertEquals("no read starts after the app's scope ends", 1, h.reads.get())
+            assertEquals(false, h.inspection.busy.value)
+            assertEquals(900L, h.inspection.breakdown.value?.corestoreDiskBytes)
+        } finally {
+            h.scope.cancel()
+        }
+    }
 }

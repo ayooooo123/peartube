@@ -52,16 +52,15 @@ class StorageInspection(
      * Clear Cache or a drop of staged copies: runs [mutation], then drops the shown totals and inspects
      * again before [followUp] starts, so a follow-up that waits or fails cannot leave totals from before
      * the mutation on screen. A mutation that fails can still have changed the disk part way, so it drops
-     * and inspects too, unless [scope] has ended; [followUp] does not run, and the caller gets the failure.
+     * and inspects too; [followUp] does not run, and the caller gets the failure. Once [scope] has ended,
+     * neither exit asks for a read.
      */
     suspend fun <T> mutate(mutation: suspend () -> T, followUp: suspend (T) -> Unit) {
         val result = try {
             mutation()
-        } catch (e: Throwable) {
+        } finally {
             if (scope.isActive) refreshIfShown()
-            throw e
         }
-        refreshIfShown()
         followUp(result)
     }
 

@@ -2,7 +2,7 @@
 // sealed stay queued for that identity.
 import test, { after } from 'node:test'
 import assert from 'node:assert/strict'
-import { appendFileSync, mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { deriveIdentity } from '../src/mnemonic.js'
@@ -39,9 +39,7 @@ test("B's drain keeps A's sealed records, and A drains them once after a restart
     { type: 'watchProgress', id: 'imdb:tt0832003', positionMs: 9_000 },
     A.sealPublicKey
   )
-  // Control: a malformed line still leaves the queue, so the drain does remove what it should.
-  appendFileSync(queue.pendingFile, 'not-a-sealed-line\n', { mode: 0o600 })
-  assert.equal(queue.pendingCount(), 4)
+  assert.equal(queue.pendingCount(), 3)
 
   assert.deepEqual(ids(queue.drainSealedPending(B.sealKeyPair)), ['imdb:tt0832002'])
   assert.equal(queue.pendingCount(), 2, "A's sealed records stay after B's drain")

@@ -24,7 +24,7 @@ import {
   writeFileSync
 } from 'node:fs'
 import process from 'node:process'
-import { basename, extname, join } from 'node:path'
+import { basename, dirname, extname, join, relative, resolve, sep } from 'node:path'
 import b4a from 'b4a'
 import { ID, MAX_TITLE, MEDIA_FILE } from '../protocol.js'
 import { albumKey, parseTags } from '../tags.js'
@@ -50,6 +50,15 @@ const DURABLE_RETRY_BACKOFF_MS = [5_000, 15_000, 45_000, 120_000, 300_000]
 const MAX_AUTO_WAKE_RESUMES = 3
 const STALE_JOB_TTL_MS = 7 * 24 * 60 * 60 * 1000
 const JOBS_FILENAME = 'soulseek-jobs.json'
+
+function moveIntoPlace(from, to) {
+  try {
+    renameSync(from, to)
+  } catch {
+    copyFileSync(from, to)
+    rmSync(from, { force: true })
+  }
+}
 
 // BareKit worklets on macOS/iOS (JSC/QuickJS) do not support dynamic `import()`, so
 // `worklet/worker.js` statically imports `peartube-soulseek-bare` and registers it here at boot.
@@ -395,7 +404,9 @@ export function createSoulseekPlugin({
   noConnectMs = NO_CONNECT_MS,
   persistJobs = false,
   onchange = null,
-  loadAddon = null
+  loadAddon = null,
+  // `(from, to)`: moves one downloaded file into its album folder.
+  moveFile = moveIntoPlace
 }) {
   const listenPort =
     Number.isInteger(Number(slskListenPort)) &&
@@ -665,6 +676,7 @@ export function createSoulseekPlugin({
         error: j.error || null,
         note: j.note || null,
         ...(j.saved ? { saved: true } : {}),
+        ...(j.placing ? { placing: j.placing } : {}),
         transientFailure: Boolean(meta.transientFailure),
         autoResumes: Number(meta.autoResumes) || 0
       })
@@ -729,6 +741,7 @@ export function createSoulseekPlugin({
       const saved = Boolean(entry.saved)
       const closedWhileSaving = saved && status === 'queued'
       if (closedWhileSaving) status = 'failed'
+      if (Array.isArray(entry.placing)) finishPlacing(workDir, entry.placing)
 
       let diskBytes = 0
       if (status !== 'done' && existsSync(workDir)) {
@@ -802,6 +815,30 @@ export function createSoulseekPlugin({
       })
     }
     if (jobs.size > 0) saveJobs()
+  }
+
+  // A placement the process did not finish: `placing` was saved before the first file moved. Moves what is still in the
+  // download folder, so the next import finds every file and nothing is downloaded again.
+  function finishPlacing(workDir, placing) {
+    const root = resolve(stagingRoot)
+    for (const p of placing) {
+      const dst = resolve(root, String(p?.to || ''))
+      if (!dst.startsWith(root + sep) || typeof p.from !== 'string' || p.from !== basename(p.from))
+        continue
+      const src = join(workDir, p.from)
+      try {
+        if (existsSync(src) && !existsSync(dst)) {
+          mkdirSync(dirname(dst), { recursive: true })
+          moveFile(src, dst)
+        }
+        if (typeof p.sidecar === 'string' && !existsSync(`${dst}.json`))
+          writeFileSync(`${dst}.json`, p.sidecar)
+        noteMirrored(dirname(dst), [basename(dst)])
+      } catch (err) {
+        logger.warn('soulseek placement finish failed:', err?.message || err)
+      }
+    }
+    cleanupDir(workDir)
   }
 
   async function loginWithBackoff(job) {
@@ -1103,29 +1140,31 @@ export function createSoulseekPlugin({
             pinPath,
             JSON.stringify({ release: single.release, title: single.albumTitle }) + '\n'
           )
-        for (const d of downloaded) {
-          const dst = freePath(finalAlbumDir, single ? single.file : d.name)
+        const sidecar =
+          downloaded.length === 1 && !single && !callerRelease && callerId && ID.test(callerId)
+            ? JSON.stringify({ id: callerId, title: job.title })
+            : null
+        const moves = downloaded.map((d) => ({
+          d,
+          dst: freePath(finalAlbumDir, single ? single.file : d.name)
+        }))
+        // The plan is saved before the first file moves: a process that stops between two moves, or before the next
+        // save, comes back with `placing` and finishes the moves (`finishPlacing`). It must not download again: the
+        // next import adds the files.
+        job.placing = moves.map(({ d, dst }) => ({
+          from: basename(d.tmpPath),
+          to: relative(stagingRoot, dst),
+          ...(sidecar ? { sidecar } : {})
+        }))
+        Object.assign(job, { phase: 'importing', saved: true })
+        saveJobs()
+        for (const { d, dst } of moves) {
           placed.add(basename(dst))
-          try {
-            renameSync(d.tmpPath, dst)
-          } catch {
-            copyFileSync(d.tmpPath, dst)
-            rmSync(d.tmpPath, { force: true })
-          }
-          if (
-            downloaded.length === 1 &&
-            !single &&
-            !callerRelease &&
-            callerId &&
-            ID.test(callerId)
-          ) {
-            writeFileSync(`${dst}.json`, JSON.stringify({ id: callerId, title: job.title }))
-          }
+          moveFile(d.tmpPath, dst)
+          if (sidecar) writeFileSync(`${dst}.json`, sidecar)
         }
         noteMirrored(finalAlbumDir, placed)
-        // Saved before the downloads are deleted: after a restart or a failure from here on, the next import adds
-        // the placed files, and a new download would place a second copy.
-        Object.assign(job, { phase: 'importing', saved: true })
+        delete job.placing
         saveJobs()
         cleanupDir(workDir)
         onchange?.()

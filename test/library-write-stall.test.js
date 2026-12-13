@@ -5,7 +5,16 @@
 // A provider that waits for its import (YouTube) must report a slow write as imported once it lands, not as failed.
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import createTestnet from 'hyperdht/testnet.js'
@@ -152,19 +161,29 @@ async function setup(t) {
     return h
   }
   const inLibrary = async (sha256) => (await node.search(null)).some((e) => e.sha256 === sha256)
-  return { node, ctl, host, hosts, watchDir, inLibrary }
+  return { node, ctl, host, hosts, storage, watchDir, inLibrary }
 }
 
 test(
   'a Soulseek mirror whose library write stalls stays open with its reason and is never downloaded twice',
   { timeout: 180_000 },
   async (t) => {
-    const { node, ctl, host, hosts, watchDir, inLibrary } = await setup(t)
+    const { node, ctl, host, hosts, storage, watchDir, inLibrary } = await setup(t)
+    const jobsFile = join(storage, 'soulseek-jobs.json')
+    // `crash`: the host stops right after the first file of `crash.album` moved, and `crash.jobs` keeps the job
+    // file as it was at that moment, as a killed process leaves it.
+    let crash = null
+    const moveFile = (from, to) => {
+      renameSync(from, to)
+      if (!crash || crash.jobs || !to.includes(crash.album)) return
+      crash.jobs = readFileSync(jobsFile)
+      throw new Error('the process stopped')
+    }
     const slsk = () =>
       host({
         slskUser: 'alice',
         slskPass: 'secret',
-        soulseekOpts: { persistJobs: true, loadAddon: async () => fakeAddon() }
+        soulseekOpts: { persistJobs: true, loadAddon: async () => fakeAddon(), moveFile }
       })
     let mirror = await slsk()
     const start = (album, wait, tracks = ['01 - One']) =>
@@ -333,6 +352,36 @@ test(
     assert.deepEqual(files('Sixth').sort(), ['01 - One.flac', '02 - Two.flac'])
     assert.equal(downloads.get('Fifth'), 1)
     assert.equal(files('Fifth').length, 1)
+
+    // 7. The process stops between two moves, before any later save. The restart finishes the moves, does not
+    // download the album again, and the next import adds both tracks.
+    crash = { album: 'Seventh' }
+    const seventh = (await start('Seventh', false, ['01 - One', '02 - Two'])).job.jobId
+    await until(() => job(seventh).status === 'failed', 'the process stopped after the first move')
+    assert.ok(crash.jobs)
+    assert.equal(files('Seventh').length, 1, 'one track moved, one still in the download folder')
+    await mirror.close()
+    writeFileSync(jobsFile, crash.jobs)
+    crash = null
+    const beforeSeventh = await inLibraryCount()
+    mirror = await slsk()
+    assert.equal(job(seventh).status, 'failed')
+    assert.match(job(seventh).error, /closed before the file reached the library/)
+    assert.equal(job(seventh).retryable, undefined)
+    assert.deepEqual(
+      files('Seventh').sort(),
+      ['01 - One.flac', '02 - Two.flac'],
+      'the restart moved the rest'
+    )
+    assert.equal(mirror.retryProviderJob(seventh).status, 'failed')
+    mirror.wakeProviderJobs()
+    await until(async () => {
+      await mirror.run('watch-dir')
+      return (await inLibraryCount()) === beforeSeventh + 2
+    }, 'the next import adds both tracks')
+    await sleep(500)
+    assert.equal(downloads.get('Seventh'), 2, 'each track was downloaded once')
+    assert.deepEqual(files('Seventh').sort(), ['01 - One.flac', '02 - Two.flac'], 'and placed once')
 
     for (const album of ['First', 'Second', 'Third']) {
       assert.equal(downloads.get(album), 1, `${album} was downloaded once`)

@@ -1310,8 +1310,29 @@ impl Worker {
         };
         self.call("claimDevice", params).await
     }
-    pub async fn migrate_local_library(&self) -> Result<Value, String> {
-        self.call("migrateLocalLibrary", json!({})).await
+    pub async fn migrate_local_library(&self, previous_tracker: &str) -> Result<Value, String> {
+        #[cfg(feature = "engine-rust")]
+        let params = {
+            let _ = previous_tracker;
+            json!({})
+        };
+        #[cfg(not(feature = "engine-rust"))]
+        let params = {
+            let trackers = STORE_DIR.join("trackers");
+            let mut legacy_dirs = Vec::new();
+            if !trackers.is_symlink() {
+                let fixed = (previous_tracker.len() == 64 && previous_tracker.bytes().all(|b| b.is_ascii_hexdigit()))
+                    .then_some(previous_tracker);
+                for folder in ["linked", "default"].into_iter().chain(fixed) {
+                    let dir = trackers.join(folder);
+                    if dir.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
+                        legacy_dirs.push(dir);
+                    }
+                }
+            }
+            json!({ "legacyDirs": legacy_dirs })
+        };
+        self.call("migrateLocalLibrary", params).await
     }
     /// Fire-and-forget synchronous `vaultLock` dispatch for app shutdown paths.
     pub fn lock_vault_now(&self) {

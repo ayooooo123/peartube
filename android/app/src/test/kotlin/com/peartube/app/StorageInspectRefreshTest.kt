@@ -14,9 +14,9 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertSame
 import org.junit.Test
 
@@ -54,7 +54,7 @@ class StorageInspectRefreshTest {
             h.shows(900L)
             h.idle()
             h.inspection.request() // user taps Inspect Storage again
-            withTimeout(5_000) { h.started(2).await() } // it has read the totals from before the clear
+            assertNotNull("read 2 starts", withTimeoutOrNull(5_000) { h.started(2).await() }) // it has read the totals from before the clear
             h.disk.set(100L) // Clear Cache frees space
             h.inspection.refreshIfShown() // and asks for a fresh breakdown
             assertEquals(
@@ -63,7 +63,7 @@ class StorageInspectRefreshTest {
                 h.inspection.breakdown.value,
             )
             h.gate(2).complete(Unit)
-            withTimeout(5_000) { h.started(3).await() } // the replacement read is held
+            assertNotNull("replacement read 3 starts", withTimeoutOrNull(5_000) { h.started(3).await() }) // the replacement read is held
             assertEquals(
                 "while the replacement read waits, no totals from before the clear show or copy",
                 null,
@@ -89,11 +89,11 @@ class StorageInspectRefreshTest {
         val h = Harness(held = setOf(1, 2))
         try {
             h.inspection.request() // first Inspect Storage tap: nothing is shown yet
-            withTimeout(5_000) { h.started(1).await() } // it has read the totals from before the clear
+            assertNotNull("read 1 starts", withTimeoutOrNull(5_000) { h.started(1).await() }) // it has read the totals from before the clear
             h.disk.set(100L)
             h.inspection.refreshIfShown() // Clear Cache ends while the first inspection is in flight
             h.gate(1).complete(Unit)
-            withTimeout(5_000) { h.started(2).await() } // the replacement read is held
+            assertNotNull("replacement read 2 starts", withTimeoutOrNull(5_000) { h.started(2).await() }) // the replacement read is held
             assertEquals(
                 "while the replacement read waits, no totals from before the clear show or copy",
                 null,
@@ -165,7 +165,7 @@ class StorageInspectRefreshTest {
             delay(200) // a read that started before the mutation ended would start within this window
             assertEquals("no read starts while the mutation runs", 1, h.reads.get())
             mutation.complete(Unit)
-            withTimeout(5_000) { h.started(2).await() } // the replacement read starts while the follow-up waits
+            assertNotNull("replacement read 2 starts", withTimeoutOrNull(5_000) { h.started(2).await() }) // the replacement read starts while the follow-up waits
             assertEquals(
                 "the totals from before the clear leave the screen while the follow-up waits",
                 null,
@@ -239,7 +239,7 @@ class StorageInspectRefreshTest {
                 null,
                 h.inspection.breakdown.value,
             )
-            withTimeout(5_000) { h.started(2).await() } // the replacement read is held
+            assertNotNull("replacement read 2 starts", withTimeoutOrNull(5_000) { h.started(2).await() }) // the replacement read is held
             assertEquals(
                 "while the replacement read waits, no totals from before the clear show or copy",
                 null,
@@ -274,7 +274,7 @@ class StorageInspectRefreshTest {
                     followUp = { followedUp = true },
                 )
             }
-            withTimeout(5_000) { inMutation.await() }
+            assertNotNull("the clear starts", withTimeoutOrNull(5_000) { inMutation.await() })
             h.scope.cancel() // the app's scope ends during the clear
             clear.join()
             delay(200) // a read after cancellation would start within this window

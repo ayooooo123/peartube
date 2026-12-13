@@ -14,8 +14,9 @@ const queued = (n) => ({
 })
 
 // A synthetic node: the queue holds two of A's sealed records, and `put` records which account was current when
-// each write started.
-function harness({ switchDuringFirstWrite }) {
+// each write started. The first write waits until the test releases it, so the test can change the identity while
+// that write is in progress.
+function harness() {
   const writes = []
   const cleared = []
   const ctx = {
@@ -26,23 +27,37 @@ function harness({ switchDuringFirstWrite }) {
       clearSealedPending: (lines) => cleared.push(...lines)
     }
   }
-  const put = async (key) => {
+  const firstEntered = Promise.withResolvers()
+  const firstWrite = Promise.withResolvers()
+  const put = (key) => {
     writes.push({ key, account: ctx.identity.idVault.accountKey })
-    if (switchDuringFirstWrite && writes.length === 1)
-      ctx.identity.idVault = { accountKey: ACCOUNT_B }
-    await Promise.resolve()
+    if (writes.length > 1) return Promise.resolve()
+    firstEntered.resolve()
+    return firstWrite.promise
   }
   const flush = createAccountFlush(ctx, {
     canFlush: () => true,
     put,
     del: async () => assert.fail('no queued delete')
   })
-  return { flush, writes, cleared }
+  return {
+    ctx,
+    flush,
+    writes,
+    cleared,
+    firstEntered: firstEntered.promise,
+    releaseFirst: firstWrite.resolve
+  }
 }
 
 test('a replaced identity stops the queue flush before the next record', async () => {
-  const { flush, writes, cleared } = harness({ switchDuringFirstWrite: true })
-  await flush.scheduleFlush()
+  const { ctx, flush, writes, cleared, firstEntered, releaseFirst } = harness()
+  const done = flush.scheduleFlush()
+  await firstEntered
+  // A's first write is in progress; B replaces A before it ends.
+  ctx.identity.idVault = { accountKey: ACCOUNT_B }
+  releaseFirst()
+  await done
   assert.deepEqual(
     writes,
     [{ key: 'watch:imdb:tt0832001', account: ACCOUNT_A }],
@@ -52,8 +67,11 @@ test('a replaced identity stops the queue flush before the next record', async (
 })
 
 test('the same identity drains every queued record', async () => {
-  const { flush, writes, cleared } = harness({ switchDuringFirstWrite: false })
-  await flush.scheduleFlush()
+  const { flush, writes, cleared, firstEntered, releaseFirst } = harness()
+  const done = flush.scheduleFlush()
+  await firstEntered
+  releaseFirst()
+  await done
   assert.deepEqual(writes, [
     { key: 'watch:imdb:tt0832001', account: ACCOUNT_A },
     { key: 'watch:imdb:tt0832002', account: ACCOUNT_A }

@@ -130,7 +130,10 @@ export function createMigrationRetry(ctx, migrate) {
         if (ctx.identity.idVault !== request.vault || !request.isCurrent()) return
         return migrate(request.options)
       })
-      .catch((err) => logger.warn('Migration retry failed:', err?.message || err))
+      .catch((err) => {
+        if (pending === request) request.draining = false
+        logger.warn('Migration retry failed:', err?.message || err)
+      })
   }
 
   return { defer, cancel, onChannelUpdate }
@@ -204,13 +207,19 @@ async function copyMissingBlocks(ctx, source, { blobs, blob }) {
   }
 }
 
-export async function restoreActiveBlobs(ctx, oldStore, storage, legacyDir) {
+function* activeRanges(entries, late) {
+  yield* entries
+  // Pins require a current listing. Only independently saved bytes qualify before sync.
+  for (const entry of late) yield { entry }
+}
+
+export async function restoreActiveBlobs(ctx, oldStore, storage, legacyDir, late) {
   let copied = 0
   const errors = []
   const options = { onMissing: [], validate: Array.isArray, quarantine: false }
   const mirrors = new Set(readJsonState(join(legacyDir, 'kept-copies.json'), options))
   const pins = new Map(readJsonState(join(legacyDir, 'pins.json'), options).map((p) => [p?.key, p]))
-  for (const { sub, entry } of ctx.channel.primaryCache.entries) {
+  for (const { sub, entry } of activeRanges(ctx.channel.primaryCache.entries, late)) {
     if (ctx.life.closing) break
     if (!isStreamableAnnounce(entry) || entry.wrappedKey || ctx.blobs.isOwnedBlob(entry.blobs))
       continue
@@ -226,7 +235,7 @@ export async function restoreActiveBlobs(ctx, oldStore, storage, legacyDir) {
       source = oldStore.get({ key: b4a.from(blobs, 'hex'), active: false })
       await source.ready()
       // A streamed replica, even a complete one, is not evidence of a saved download.
-      const pin = pins.get(sub)
+      const pin = sub && pins.get(sub)
       const pinned =
         pin?.blobs === blobs &&
         pin.blob?.blockOffset === blob.blockOffset &&

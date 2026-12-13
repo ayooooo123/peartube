@@ -80,7 +80,7 @@ async function discoverCandidateChannels(store, foundedHex, primaryKey) {
   return found
 }
 
-async function readChannelAnnounces(store, nsName, keyHex) {
+async function readChannelAnnounces(store, nsName, keyHex, known = null) {
   const ns = store.namespace(nsName)
   const bee = new Autobee(ns, b4a.from(keyHex, 'hex'), {
     apply: makeApply(() => keyHex),
@@ -95,7 +95,9 @@ async function readChannelAnnounces(store, nsName, keyHex) {
       const k = b4a.toString(node.key)
       if (isSystemViewKey(k) || k.startsWith('source/')) continue
       const op = decodeOp(node.value)
-      if (op?.type === 'announce') ops.push(op)
+      if (op?.type !== 'announce') continue
+      if (known?.get(op.id)?.some((item) => item.sub === k)) continue
+      ops.push(op)
     }
   } finally {
     await bee.close().catch(() => {})
@@ -288,7 +290,16 @@ async function migrateLegacyDir(ctx, legacyDir, existing, migratedChannels, forc
     )
     holdsActive = Number(activeInfo?.head?.length) > 0
     if (holdsActive) {
-      const restored = await restoreActiveBlobs(ctx, oldStore, coreStorage, legacyDir)
+      // A successful claim can precede other writers. Use their local view for
+      // saved ranges only, never as a source of new announcements.
+      const key = ctx.channel.primaryKey
+      const late = await readChannelAnnounces(
+        oldStore,
+        `channel:${key}`,
+        key,
+        ctx.channel.primaryCache.byId
+      )
+      const restored = await restoreActiveBlobs(ctx, oldStore, coreStorage, legacyDir, late)
       copied += restored.copied
       if (restored.errors.length) hadFailure = true
       errors.push(...restored.errors)

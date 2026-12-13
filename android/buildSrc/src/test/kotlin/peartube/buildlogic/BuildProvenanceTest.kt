@@ -53,6 +53,36 @@ class BuildProvenanceTest {
     }
 
     @Test
+    fun aSourceTreeInsideAnotherRepositoryHasNoCommit() {
+        val outer = temp.newFolder("outer")
+        git(outer, "init", "-q")
+        File(outer, "a.txt").writeText("a")
+        git(outer, "add", "a.txt")
+        git(outer, "commit", "-q", "-m", "a")
+        val archive = File(outer, "peartube-src").apply { mkdirs() }
+        File(archive, "package.json").writeText("{}")
+
+        val rev = project().sourceRevision(archive)
+        assertEquals("", rev.commit)
+        assertFalse(rev.modified)
+    }
+
+    @Test
+    fun anUntrackedFileCountsEvenWhenGitConfigHidesUntrackedFiles() {
+        val repo = temp.newFolder("repo")
+        git(repo, "init", "-q")
+        git(repo, "config", "status.showUntrackedFiles", "no")
+        File(repo, "a.txt").writeText("a")
+        git(repo, "add", "a.txt")
+        git(repo, "commit", "-q", "-m", "a")
+        val project = project()
+        assertFalse(project.sourceRevision(repo).modified)
+
+        File(repo, "new.kt").writeText("")
+        assertTrue(project.sourceRevision(repo).modified)
+    }
+
+    @Test
     fun nativeCommitIsPinnedOnlyForAPinnedRustBuild() {
         val lock = mapOf("commit" to "9e731be8fd8ff2c2d8af9182c8fd027e348caf18")
         assertEquals("9e731be8f", nativeEngineCommit("rust", lock, localNative = false))

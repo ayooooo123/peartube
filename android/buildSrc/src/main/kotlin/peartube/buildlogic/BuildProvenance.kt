@@ -11,7 +11,9 @@ private val SHORT_HASH = Regex("^[0-9a-f]{7,40}$")
 /**
  * Reads [dir]'s commit with git: a 9-character hash, and whether the tree has changes (edits or untracked files
  * that are not ignored). The tree counts as modified when git cannot say it is clean. Without git or a repository
- * the build still succeeds, with an empty commit. Only the hash and the flag leave this function, never paths.
+ * the build still succeeds, with an empty commit. [dir] must be the repository root: a source archive unpacked
+ * inside another repository gets an empty commit, not the outer repository's. Only the hash and the flag leave
+ * this function, never paths.
  */
 fun Project.sourceRevision(dir: File): SourceRevision {
     fun git(vararg args: String): String? = runCatching {
@@ -23,9 +25,12 @@ fun Project.sourceRevision(dir: File): SourceRevision {
         if (run.result.get().exitValue == 0) run.standardOutput.asText.get().trim() else null
     }.getOrNull()
 
-    val commit = git("rev-parse", "--short=9", "HEAD")?.takeIf { SHORT_HASH.matches(it) }
+    val (root, commit) = git("rev-parse", "--show-toplevel", "--short=9", "HEAD")?.lines()
+        ?.takeIf { it.size == 2 && SHORT_HASH.matches(it[1]) }
         ?: return SourceRevision("", false)
-    return SourceRevision(commit, git("status", "--porcelain")?.isEmpty() != true)
+    if (File(root).canonicalFile != dir.canonicalFile) return SourceRevision("", false)
+    // --untracked-files=all overrides a status.showUntrackedFiles=no setting that would hide new files.
+    return SourceRevision(commit, git("status", "--porcelain", "--untracked-files=all")?.isEmpty() != true)
 }
 
 /**

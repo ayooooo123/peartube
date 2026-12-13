@@ -404,15 +404,13 @@ function isActiveAccountDir(ctx, dir) {
 }
 
 // True when `dir` holds no Discover follows, or all of them were durably imported into the active store.
-// Follows of another or unproven account are never imported, so their folder stays untouched.
-async function discoverFollowsMoved(ctx, dir, importDiscoverFollows) {
+async function discoverFollowsMoved(dir, importDiscoverFollows) {
   try {
     const found = readdirSync(dir).filter((name) => DISCOVER_FILE.test(name))
     if (found.length === 0) return true
     // A quarantined copy or an interrupted write cannot be imported, so the folder stays.
     if (found.some((name) => !/^discover\.(json|enc)$/.test(name))) return false
     if (typeof importDiscoverFollows !== 'function') return false
-    if (!isActiveAccountDir(ctx, dir)) return false
     return (await importDiscoverFollows(dir)) === true
   } catch (err) {
     logger.warn('legacy discover follows check failed:', err?.message || err)
@@ -491,9 +489,9 @@ export function createMigrator(ctx) {
 
   // Pre-unification installs left whole store folders behind. Copy what the user owns out of each, then delete
   // the folders whose copy finished with nothing private left behind. The active store, anything inside it or
-  // above it, and the protected folders (the cast store) are never deleted. A folder holding Discover follows is
-  // deleted only when it belongs to the active account and `importDiscoverFollows(dir)` returns true (every
-  // follow durably saved in the active store); any other folder with follows stays untouched.
+  // above it, and the protected folders (the cast store) are never deleted. A folder of another or unproven
+  // account is never deleted and its follows are never imported. A folder holding Discover follows is deleted
+  // only after `importDiscoverFollows(dir)` returns true (every follow durably saved in the active store).
   async function reclaimLegacyStorage({
     legacyDirs = [],
     protectDirs = [],
@@ -509,11 +507,17 @@ export function createMigrator(ctx) {
     let kept = 0
     let freedBytes = 0
     for (const { dir, complete, locked } of res.dirs || []) {
-      if (!complete || locked > 0 || overlaps(dir) || resolve(dir, '..') === dir) {
+      if (
+        !complete ||
+        locked > 0 ||
+        overlaps(dir) ||
+        resolve(dir, '..') === dir ||
+        !isActiveAccountDir(ctx, dir)
+      ) {
         kept++
         continue
       }
-      if (!(await discoverFollowsMoved(ctx, dir, importDiscoverFollows))) {
+      if (!(await discoverFollowsMoved(dir, importDiscoverFollows))) {
         kept++
         continue
       }

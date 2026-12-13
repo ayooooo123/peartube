@@ -88,7 +88,7 @@ function upgradeLayout(t, label) {
       const discover = plainDiscover(dir)
       for (const [id, name] of follows) await follow(discover, id, name)
       await closeAll()
-      assert.equal(existsSync(join(dir, 'discover.json')), true)
+      assert.equal(existsSync(join(dir, 'discover.json')), follows.length > 0)
       assert.equal(existsSync(join(dir, 'corestore')), true)
     }
   }
@@ -239,6 +239,31 @@ test(
     assert.equal(reclaim.removed, 0, JSON.stringify(reclaim))
     assert.equal(existsSync(join(legacyDir, 'discover.json')), true)
     assert.deepEqual(followNames(nodeDir), {})
+  }
+)
+
+test(
+  'a legacy folder without follows is deleted only when it belongs to the active account',
+  { timeout: 120_000 },
+  async (t) => {
+    const { base, legacyDir, openActive, seedLegacy } = upgradeLayout(t, 'nofollows')
+    const otherDir = join(base, 'trackers', 'default')
+    const noIdentityDir = join(base, 'trackers', 'linked')
+    await seedLegacy([])
+    await seedLegacy([], { dir: otherDir, account: null })
+    await seedLegacy([], { dir: noIdentityDir })
+    rmSync(join(noIdentityDir, 'identity.json'))
+
+    const node = await openActive()
+    const reclaim = await node.reclaimLegacyStorage({
+      legacyDirs: [legacyDir, otherDir, noIdentityDir]
+    })
+    assert.equal(reclaim.removed, 1, JSON.stringify(reclaim))
+    assert.equal(reclaim.kept, 2)
+    assert.equal(existsSync(legacyDir), false)
+    assert.equal(existsSync(join(otherDir, 'corestore')), true)
+    assert.equal(existsSync(join(otherDir, 'identity.json')), true)
+    assert.equal(existsSync(join(noIdentityDir, 'corestore')), true)
   }
 )
 

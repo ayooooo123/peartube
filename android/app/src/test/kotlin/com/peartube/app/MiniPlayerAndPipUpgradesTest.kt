@@ -163,6 +163,11 @@ class MiniPlayerAndPipUpgradesTest {
 
     @Test
     fun pipActionBudgetAlwaysIncludesBackgroundAudioAndPlayPauseOnPixelAndTablets() {
+        val pixelActions = selectPipActionKinds(maxActions = 3)
+        assertTrue("3-action Pixel PiP MUST include BackgroundAudio", PipActionKind.BackgroundAudio in pixelActions)
+        assertTrue("3-action Pixel PiP MUST include PlayPause", PipActionKind.PlayPause in pixelActions)
+        assertEquals(PipActionKind.PlayPause, pixelActions[1])
+
         // Grayjay's System PiP: Background, then Play/Pause, and no seek buttons at any budget.
         val grayjay = listOf(PipActionKind.BackgroundAudio, PipActionKind.PlayPause)
         assertEquals(grayjay, selectPipActionKinds(maxActions = 3))
@@ -243,7 +248,9 @@ class MiniPlayerAndPipUpgradesTest {
     @Test
     fun mainActivityWiresBackgroundAudioPipActionAndCrispHeadphonesDrawable() {
         val mainActivity = appSource("MainActivity.kt")
+        assertTrue("MainActivity must define ACTION_PIP_BACKGROUND", mainActivity.contains("ACTION_PIP_BACKGROUND"))
         assertTrue("MainActivity must query maxNumPictureInPictureActions", mainActivity.contains("maxNumPictureInPictureActions"))
+        assertTrue("MainActivity must use ic_pip_headphones drawable", mainActivity.contains("R.drawable.ic_pip_headphones"))
         assertTrue("MainActivity must call enterBackgroundAudioMode()", mainActivity.contains("enterBackgroundAudioMode()"))
         assertTrue("MainActivity must dismiss PiP via moveTaskToBack(true)", mainActivity.contains("moveTaskToBack(true)"))
 

@@ -1,11 +1,14 @@
 package com.peartube.app
 
+import android.app.PendingIntent
 import android.app.PictureInPictureParams
+import android.app.RemoteAction
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
 import android.content.res.Configuration
+import android.graphics.drawable.Icon
 import android.os.Build
 import android.os.Bundle
 import android.util.Log
@@ -143,7 +146,7 @@ class MainActivity : FragmentActivity() {
 
         val builder = PictureInPictureParams.Builder()
             .setAspectRatio(Rational(numerator, 1000))
-            .setActions(buildPipRemoteActions(this, playing, maxNumPictureInPictureActions))
+            .setActions(buildPipActions(playing))
 
         if (shouldReportPipSourceRect(model.videoMode.value, isInPictureInPictureMode)) {
             model.videoSourceRect.value?.takeIf { !it.isEmpty }?.let { rect ->
@@ -156,6 +159,44 @@ class MainActivity : FragmentActivity() {
             builder.setSeamlessResizeEnabled(true)
         }
         return builder.build()
+    }
+
+    /**
+     * The System PiP buttons for this device's action budget (see [selectPipActionKinds]).
+     * As in Grayjay, the play button sends Pause while [playing] and Play while paused: each tap sends the command its
+     * icon shows, so a button drawn before the state changed cannot invert playback the way a toggle can.
+     */
+    internal fun buildPipActions(playing: Boolean): List<RemoteAction> =
+        selectPipActionKinds(maxNumPictureInPictureActions).map { kind ->
+            when (kind) {
+                PipActionKind.BackgroundAudio -> RemoteAction(
+                    Icon.createWithResource(this, R.drawable.ic_pip_headphones),
+                    "Background",
+                    "Play audio in background",
+                    pipPendingIntent(ACTION_PIP_BACKGROUND, 204),
+                )
+                PipActionKind.PlayPause -> if (playing) {
+                    RemoteAction(
+                        Icon.createWithResource(this, android.R.drawable.ic_media_pause),
+                        "Pause",
+                        "Pause video",
+                        pipPendingIntent(ACTION_PIP_PAUSE, 202),
+                    )
+                } else {
+                    RemoteAction(
+                        Icon.createWithResource(this, android.R.drawable.ic_media_play),
+                        "Play",
+                        "Play video",
+                        pipPendingIntent(ACTION_PIP_PLAY, 205),
+                    )
+                }
+            }
+        }
+
+    private fun pipPendingIntent(action: String, requestCode: Int): PendingIntent {
+        val intent = Intent(action).setPackage(packageName)
+        val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        return PendingIntent.getBroadcast(this, requestCode, intent, flags)
     }
 
     private fun registerPipReceiver() {

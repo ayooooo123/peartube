@@ -1151,8 +1151,15 @@ export function createSoulseekPlugin({
         saveJobs()
         onchange?.()
       }
+      // A track the import refused is not in the library: the job fails with the reason, never "done". The files stay
+      // saved for the next import; `saved` keeps Retry from downloading and placing them a second time.
+      const notAdded = (count, reason) =>
+        placed.size === 1
+          ? `The track was not added to the library: ${reason}. The file is saved, and the next import tries it again.`
+          : `${count} of ${placed.size} tracks were not added to the library: ${reason}. The files are saved, and the next import tries them again.`
+      const refused = (finalScan?.failed || []).filter(mine)
       // The files are saved, but a channel write ran past its limit (src/mirror.js `scanFolder`). The job is not done
-      // until that write lands: it shows the reason meanwhile. A failed write leaves the file for the next import.
+      // until that write lands: it shows the reason meanwhile.
       const pending = (finalScan?.late || []).filter(mine)
       if (pending.length) {
         Object.assign(job, { phase: 'importing', error: pending[0].error })
@@ -1160,17 +1167,19 @@ export function createSoulseekPlugin({
         onchange?.()
         Promise.all(pending.map((it) => it.written)).then((ops) => {
           if (closed || job.cancelled || job.status !== 'announcing') return
-          if (ops.every(Boolean)) return finish([...shas, ...ops.map((op) => op.sha256)])
-          // `saved`: a Retry would download the files again and place a second copy beside them.
+          const lost = ops.filter((op) => !op).length
+          if (!lost && !refused.length) return finish([...shas, ...ops.map((op) => op.sha256)])
           Object.assign(job, {
             status: 'failed',
             phase: 'failed',
-            error: 'Adding to the library failed. The file is saved, and the next import adds it.'
+            error: notAdded(lost + refused.length, refused[0]?.error || 'the library write failed')
           })
           saveJobs()
           onchange?.()
         })
-      } else finish(shas)
+      } else if (refused.length)
+        throw Object.assign(new Error(notAdded(refused.length, refused[0].error)), { status: 500 })
+      else finish(shas)
       return {
         jobId,
         folder: folderName,
@@ -1202,7 +1211,7 @@ export function createSoulseekPlugin({
         job.phase = 'failed'
         job.error = scrub(err?.message || String(err), secrets())
         meta.transientFailure = !job.saved && isTransientError(err)
-        if (job.saved) job.note = 'The file is saved, and the next import adds it.'
+        if (job.saved) job.note = 'The files are saved, and the next import tries them again.'
         else if (persistJobs) job.note = 'Progress saved — tap Retry to continue.'
         notePeerFailure(err)
       }

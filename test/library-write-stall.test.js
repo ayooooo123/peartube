@@ -88,6 +88,11 @@ function stallingNode(node) {
   stalling.append = (op) => {
     ctl.appends.push(op)
     if (ctl.mode === 'pass') return node.append(op)
+    if (ctl.mode === 'reject') return Promise.reject(new Error('Vault is locked'))
+    if (ctl.mode === 'rejectOnce') {
+      ctl.mode = 'pass'
+      return Promise.reject(new Error('Vault is locked'))
+    }
     if (ctl.mode === 'slow') return sleep(600).then(() => node.append(op))
     const entry = { op }
     ctl.held.push(entry)
@@ -162,10 +167,13 @@ test(
         soulseekOpts: { persistJobs: true, loadAddon: async () => fakeAddon() }
       })
     let mirror = await slsk()
-    const start = (album, wait) =>
+    const start = (album, wait, tracks = ['01 - One']) =>
       mirror.mirrorProvider('soulseek', {
         username: 'bob',
-        files: [{ filename: `@@m\\Artist\\${album} (2001)\\01 - One.flac`, size: 100 }],
+        files: tracks.map((name) => ({
+          filename: `@@m\\Artist\\${album} (2001)\\${name}.flac`,
+          size: 100
+        })),
         wait
       })
     const mirrorAlbum = async (album) => {
@@ -227,7 +235,7 @@ test(
     ctl.mode = 'fail'
     const second = await mirrorAlbum('Second')
     await until(() => job(second).status === 'failed', 'a failed late write fails the job')
-    assert.match(job(second).error, /next import adds it/)
+    assert.match(job(second).error, /not added to the library.*next import tries it again/)
     assert.equal(job(second).retryable, undefined)
     assert.equal(
       mirror.retryProviderJob(second).status,
@@ -280,6 +288,51 @@ test(
     assert.deepEqual(files('Fourth'), ['01 - One.flac'], 'and no second copy was placed')
     stopped.stop()
     await hosts[hosts.length - 2].close()
+    const inLibraryCount = async () => (await node.search(null)).length
+
+    // 5. The write fails at once, before the limit: the job fails with the reason, not "done" without the track.
+    ctl.mode = 'reject'
+    const beforeFifth = await inLibraryCount()
+    const fifth = (await start('Fifth', false)).job.jobId
+    await until(() => job(fifth).status === 'failed', 'a write that fails at once fails the job')
+    assert.match(
+      job(fifth).error,
+      /^The track was not added to the library: Vault is locked\..*next import tries it again/
+    )
+    assert.equal(job(fifth).retryable, undefined)
+    assert.equal(
+      mirror.retryProviderJob(fifth).status,
+      'failed',
+      'Retry does not download it again'
+    )
+    mirror.wakeProviderJobs()
+    ctl.mode = 'pass'
+    await until(async () => {
+      await mirror.run('watch-dir')
+      return (await inLibraryCount()) === beforeFifth + 1
+    }, 'the next import adds the refused track')
+
+    // 6. One track of two is refused: the album job fails and says how many are missing.
+    ctl.mode = 'rejectOnce'
+    const beforeSixth = await inLibraryCount()
+    const sixth = (await start('Sixth', false, ['01 - One', '02 - Two'])).job.jobId
+    await until(() => job(sixth).status === 'failed', 'one refused track of two fails the job')
+    assert.match(
+      job(sixth).error,
+      /^1 of 2 tracks were not added to the library: Vault is locked\./
+    )
+    assert.equal(await inLibraryCount(), beforeSixth + 1, 'the other track is in the library')
+    assert.equal(mirror.retryProviderJob(sixth).status, 'failed')
+    mirror.wakeProviderJobs()
+    await until(async () => {
+      await mirror.run('watch-dir')
+      return (await inLibraryCount()) === beforeSixth + 2
+    }, 'the next import adds the refused track')
+    await sleep(300)
+    assert.equal(downloads.get('Sixth'), 2, 'each track was downloaded once')
+    assert.deepEqual(files('Sixth').sort(), ['01 - One.flac', '02 - Two.flac'])
+    assert.equal(downloads.get('Fifth'), 1)
+    assert.equal(files('Fifth').length, 1)
 
     for (const album of ['First', 'Second', 'Third']) {
       assert.equal(downloads.get(album), 1, `${album} was downloaded once`)

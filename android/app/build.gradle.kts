@@ -1,7 +1,9 @@
 import peartube.buildlogic.NativeEngineTask
+import peartube.buildlogic.nativeEngineCommit
 import peartube.buildlogic.registerNativeEngine
 import peartube.buildlogic.releaseSigning
 import peartube.buildlogic.resolveCargo
+import peartube.buildlogic.sourceRevision
 import javax.inject.Inject
 
 plugins {
@@ -25,6 +27,13 @@ val nativeLocal = providers.gradleProperty("peartube.nativeLocal").orNull
 val nativePrebuilt = providers.gradleProperty("peartube.nativePrebuilt").orNull
 val nativeStack = providers.gradleProperty("peartube.nativeStack").orNull
 val nativeMerged = engine == "rust" && !nativeStack.isNullOrBlank()
+// Settings > About this build: the commit and engine this APK was built from.
+val buildSource = sourceRevision(checkout)
+val nativeCommit = nativeEngineCommit(
+    engine,
+    nativeLock,
+    localNative = listOf(nativeLocal, nativePrebuilt, nativeStack).any { !it.isNullOrBlank() },
+)
 
 /** Packs the P2P worklet and gathers the native libraries it loads (android/worklet.mjs). */
 abstract class WorkletTask @Inject constructor(private val exec: ExecOperations) : DefaultTask() {
@@ -201,6 +210,9 @@ android {
         versionName = appVersion
         ndk { abiFilters += "arm64-v8a" }
         buildConfigField("String", "ENGINE", "\"$engine\"")
+        buildConfigField("String", "SOURCE_COMMIT", "\"${buildSource.commit}\"")
+        buildConfigField("boolean", "SOURCE_MODIFIED", "${buildSource.modified}")
+        buildConfigField("String", "NATIVE_COMMIT", "\"$nativeCommit\"")
     }
     // The version CI installs; worklet/bare-kit.sh builds against the newest one.
     ndkVersion = "29.0.14206865"
@@ -285,7 +297,19 @@ androidComponents {
     }
 }
 
+// Resolve the API 29 test image through Gradle, as in the TV module.
+val robolectricSdk: Configuration by configurations.creating { isTransitive = false }
+tasks.withType<Test>().configureEach {
+    inputs.files(robolectricSdk).withPropertyName("robolectricSdk").withPathSensitivity(PathSensitivity.NAME_ONLY)
+    jvmArgumentProviders += CommandLineArgumentProvider {
+        listOf("-Drobolectric.dependency.dir=${robolectricSdk.singleFile.parent}")
+    }
+}
+
 dependencies {
+    robolectricSdk("org.robolectric:android-all-instrumented:10-robolectric-5803371-i7")
+    testImplementation("org.robolectric:robolectric:4.15.1")
+    testImplementation("androidx.compose.ui:ui-test-junit4")
     val compose = platform("androidx.compose:compose-bom:2025.08.01")
     implementation(compose)
     implementation("androidx.compose.ui:ui")

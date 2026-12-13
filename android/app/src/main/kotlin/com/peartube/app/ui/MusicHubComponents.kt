@@ -41,7 +41,6 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.peartube.app.AppModel
 import com.peartube.app.ExternalDiscoveryApi
 import com.peartube.app.GLOBAL_RADIO_SOURCE_LABEL
 import com.peartube.app.LibraryCatalog
@@ -117,7 +116,7 @@ internal fun buildQuickPickTracks(
 internal fun buildMusicArtists(
     catalog: LibraryCatalog,
     discoverArtists: List<SuggestedArtist>,
-    model: AppModel,
+    onOpenSuggestedArtist: (SuggestedArtist) -> Unit,
     onOpenArtist: (String) -> Unit,
 ): List<HomeArtistCircleItem> {
     val result = mutableListOf<HomeArtistCircleItem>()
@@ -158,20 +157,26 @@ internal fun buildMusicArtists(
                 artUrl = artist.artUrl,
                 hue = hue,
                 inLibrary = false,
-                onClick = { model.openExternalArtist(name = artist.name, artUrl = artist.artUrl) },
+                onClick = { onOpenSuggestedArtist(artist) },
             ),
         )
     }
     return result
 }
 
-/** The Artists tab grid for [buildMusicArtists] items: library artists unlabelled, then the suggested ones. */
-internal fun listenArtistCells(
+/**
+ * The Artists tab fallback grid, for when no library artist passes the tab's filter: [buildMusicArtists] items with
+ * library artists unlabelled, then the suggested ones. With [savedOnly] the fallback is empty. The library grid is
+ * then empty only because no album has a saved track, so every library artist here has no saved music, and
+ * suggestions stay hidden.
+ */
+internal fun listenArtistFallbackCells(
     items: List<HomeArtistCircleItem>,
     savedOnly: Boolean,
 ): List<ListenGridCell<HomeArtistCircleItem, HomeArtistCircleItem>> {
+    if (savedOnly) return emptyList()
     val (owned, suggested) = items.partition { it.inLibrary }
-    return listenGridCells(owned, suggested, savedOnly)
+    return listenGridCells(owned, suggested, savedOnly = false)
 }
 
 /**

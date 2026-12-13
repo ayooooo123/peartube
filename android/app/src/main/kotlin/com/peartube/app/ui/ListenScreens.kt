@@ -230,7 +230,12 @@ fun ListenScreen(
         buildQuickPickTracks(catalog, musicDiscover?.songs.orEmpty(), musicMood)
     }
     val unifiedArtists = remember(catalog.albums, musicDiscover) {
-        buildMusicArtists(catalog, musicDiscover?.artists.orEmpty(), model, onOpenArtist)
+        buildMusicArtists(
+            catalog,
+            musicDiscover?.artists.orEmpty(),
+            onOpenSuggestedArtist = { model.openExternalArtist(name = it.name, artUrl = it.artUrl) },
+            onOpenArtist = onOpenArtist,
+        )
     }
     val discoverAlbums = remember(musicDiscover, catalog.albums) {
         suggestedAlbumsNotOwned(catalog.albums, musicDiscover?.albums.orEmpty())
@@ -238,7 +243,7 @@ fun ListenScreen(
     val albumCells = remember(filteredAlbums, discoverAlbums, savedOnly) {
         listenGridCells(filteredAlbums, discoverAlbums, savedOnly)
     }
-    val artistCells = remember(unifiedArtists, savedOnly) { listenArtistCells(unifiedArtists, savedOnly) }
+    val artistCells = remember(unifiedArtists, savedOnly) { listenArtistFallbackCells(unifiedArtists, savedOnly) }
 
     val hasLibraryMusic = catalog.albums.isNotEmpty() || catalog.allTracks.isNotEmpty()
     val hasDiscoverMusic = !settings.privateRouting && (
@@ -704,6 +709,16 @@ fun ListenScreen(
                                     Text(plural(artist.albumCount, "album", "albums"), color = Dim, fontSize = 12.sp)
                                 }
                             }
+                        }
+                    } else if (artistCells.isEmpty()) {
+                        if (savedOnly) {
+                            Text(
+                                text = "No artists saved on device yet.",
+                                color = Dim,
+                                fontSize = 14.sp,
+                                textAlign = TextAlign.Center,
+                                modifier = Modifier.fillMaxWidth().padding(horizontal = edgePad, vertical = 32.dp),
+                            )
                         }
                     } else {
                         LazyVerticalGrid(

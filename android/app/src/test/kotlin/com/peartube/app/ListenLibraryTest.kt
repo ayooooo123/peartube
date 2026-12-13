@@ -1,7 +1,8 @@
 package com.peartube.app
 
 import com.peartube.app.ui.HomeArtistCircleItem
-import com.peartube.app.ui.listenArtistCells
+import com.peartube.app.ui.buildMusicArtists
+import com.peartube.app.ui.listenArtistFallbackCells
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -154,12 +155,36 @@ class ListenLibraryTest {
                 ListenGridCell.Suggested(radiohead),
                 ListenGridCell.Suggested(daftPunk),
             ),
-            listenArtistCells(listOf(miles, radiohead, coltrane, daftPunk), savedOnly = false),
+            listenArtistFallbackCells(listOf(miles, radiohead, coltrane, daftPunk), savedOnly = false),
         )
-        // Saved on device: the owned artists stay, and no suggestion appears.
-        assertEquals(
-            listOf(ListenGridCell.Owned(miles), ListenGridCell.Owned(coltrane)),
-            listenArtistCells(listOf(miles, radiohead, coltrane, daftPunk), savedOnly = true),
+    }
+
+    @Test
+    fun savedOnlyArtistsTabNeverFallsBackToArtistsWithoutSavedMusic() {
+        val daftPunk = SuggestedArtist(name = "Daft Punk", genre = "Electronic", artUrl = "")
+        fun fallbackNames(catalog: LibraryCatalog, savedOnly: Boolean) =
+            listenArtistFallbackCells(buildMusicArtists(catalog, listOf(daftPunk), {}, {}), savedOnly).map { cell ->
+                when (cell) {
+                    is ListenGridCell.Owned -> "owned:${cell.item.name}"
+                    ListenGridCell.SuggestedHeading -> "heading"
+                    is ListenGridCell.Suggested -> "suggested:${cell.item.name}"
+                }
+            }
+        val unsaved = LibraryCatalog.build(listOf(albumTrack("ir", 1, "Radiohead", "In Rainbows", "15 Step", local = false)))
+        val partlySaved = LibraryCatalog.build(
+            listOf(
+                albumTrack("ir", 1, "Radiohead", "In Rainbows", "15 Step", local = false),
+                albumTrack("kob", 1, "Miles Davis", "Kind of Blue", "So What", local = true),
+                albumTrack("kob", 2, "Miles Davis", "Kind of Blue", "Freddie Freeloader", local = false),
+            ),
         )
+
+        // Empty control: nothing saved. The saved library grid is empty, and its fallback shows no artist either.
+        assertEquals(emptyList<ArtistGroup>(), buildArtists(savedOnlyAlbums(unsaved.albums)))
+        assertEquals(emptyList<String>(), fallbackNames(unsaved, savedOnly = true))
+        // Non-empty control: one saved track keeps its artist in the saved library grid, and only that artist.
+        assertEquals(listOf("Miles Davis"), buildArtists(savedOnlyAlbums(partlySaved.albums)).map { it.name })
+        // Saved on device off: the fallback still lists the library artist unlabelled, then the suggestion.
+        assertEquals(listOf("owned:Radiohead", "heading", "suggested:Daft Punk"), fallbackNames(unsaved, savedOnly = false))
     }
 }

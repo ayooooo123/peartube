@@ -138,9 +138,10 @@ export function createVaultPendingQueue(storage, getSealPublicKey) {
     return out
   }
 
+  // Removes only the records that this key opens; lines that another identity sealed stay queued for it.
   function drainSealedPending(sealKeyPair) {
-    const items = readSealedPending(sealKeyPair)
-    clearSealedPending(null)
+    const items = readSealedPending(sealKeyPair, { pruneUnreadable: true })
+    if (items.length > 0) clearSealedPending(items.map((item) => item.line))
     return items.map(({ ts, record }) => ({ ts, record }))
   }
 

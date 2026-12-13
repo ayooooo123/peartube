@@ -5683,30 +5683,20 @@ class AppModel(private val app: Application) {
     val soundFontSelected = MutableStateFlow(SoundFont.file(dataDir).isFile)
     val soundFontBusy = MutableStateFlow(false)
     val soundFontError = MutableStateFlow<String?>(null)
-    val storageBreakdown = MutableStateFlow<StorageBreakdown?>(null)
-    val storageBreakdownBusy = MutableStateFlow(false)
-    val storageBreakdownError = MutableStateFlow<String?>(null)
-
-    // A Clear Cache that ends during an inspection asks again; the rerun reads the freed totals.
-    private val storageInspection = LatestRefresh(scope, storageBreakdownBusy) {
-        withContext(Dispatchers.IO) {
-            storageBreakdownError.value = null
-            try {
-                val raw = worker.storageBreakdown()
-                val dataDir = app.applicationInfo?.dataDir?.let(::File)
-                val androidDirs = SafeDirScanner.scanAppStorageDirs(
-                    dataDir = dataDir,
-                    noBackupDir = app.noBackupFilesDir,
-                    filesDir = app.filesDir,
-                    cacheDir = app.cacheDir,
-                )
-                storageBreakdown.value = StorageBreakdown.from(raw, androidDirs)
-            } catch (e: Exception) {
-                if (e is CancellationException) throw e
-                storageBreakdownError.value = e.message ?: "Failed to inspect storage"
-            }
-        }
+    private val storageInspection = StorageInspection(scope) {
+        val raw = worker.storageBreakdown()
+        val dataDir = app.applicationInfo?.dataDir?.let(::File)
+        val androidDirs = SafeDirScanner.scanAppStorageDirs(
+            dataDir = dataDir,
+            noBackupDir = app.noBackupFilesDir,
+            filesDir = app.filesDir,
+            cacheDir = app.cacheDir,
+        )
+        StorageBreakdown.from(raw, androidDirs)
     }
+    val storageBreakdown = storageInspection.breakdown
+    val storageBreakdownBusy = storageInspection.busy
+    val storageBreakdownError = storageInspection.error
 
     private val starts = Channel<Settings>(Channel.UNLIMITED)
     private val refreshes = Channel<Unit>(Channel.CONFLATED)
@@ -6790,29 +6780,35 @@ class AppModel(private val app: Application) {
         scope.launch {
             try {
                 notice.value = "Clearing cache & compacting storage…"
-                val (cleared, workerReclaimed) = worker.clearCache(key)
-                var reclaimed = workerReclaimed
-                if (key == null) {
-                    val extraFreed = withContext(Dispatchers.IO) {
-                        var extra = 0L
-                        val vaultLocked = vaultStatus.value.configured && vaultStatus.value.locked
-                        if (!vaultLocked) {
-                            extra += reclaimLegacyStorageNow()
+                storageInspection.mutate(
+                    mutation = {
+                        val (cleared, workerReclaimed) = worker.clearCache(key)
+                        var reclaimed = workerReclaimed
+                        if (key == null) {
+                            val extraFreed = withContext(Dispatchers.IO) {
+                                var extra = 0L
+                                val vaultLocked = vaultStatus.value.configured && vaultStatus.value.locked
+                                if (!vaultLocked) {
+                                    extra += reclaimLegacyStorageNow()
+                                }
+                                extra += runCatching { music.clearAudioCache() }.getOrDefault(0L)
+                                extra += runCatching { ExternalImageCache.clearDiskCache() }.getOrDefault(0L)
+                                extra += SafeDirScanner.purgeDirFiles(File(app.cacheDir, "tmp"))
+                                extra
+                            }
+                            reclaimed += extraFreed
                         }
-                        extra += runCatching { music.clearAudioCache() }.getOrDefault(0L)
-                        extra += runCatching { ExternalImageCache.clearDiskCache() }.getOrDefault(0L)
-                        extra += SafeDirScanner.purgeDirFiles(File(app.cacheDir, "tmp"))
-                        extra
-                    }
-                    reclaimed += extraFreed
-                }
-                refresh()
-                storageInspection.refreshIfStarted()
-                notice.value = when {
-                    reclaimed > 0L -> "Freed ${formatBytes(reclaimed)} on device"
-                    cleared > 0L -> "Cleared ${formatBytes(cleared)} from cache"
-                    else -> "Storage cache compacted"
-                }
+                        cleared to reclaimed
+                    },
+                    followUp = { (cleared, reclaimed) ->
+                        refresh()
+                        notice.value = when {
+                            reclaimed > 0L -> "Freed ${formatBytes(reclaimed)} on device"
+                            cleared > 0L -> "Cleared ${formatBytes(cleared)} from cache"
+                            else -> "Storage cache compacted"
+                        }
+                    },
+                )
             } catch (e: Exception) {
                 error.value = e.message
             }
@@ -6861,10 +6857,13 @@ class AppModel(private val app: Application) {
     fun dropStagedCopies() {
         scope.launch {
             try {
-                val res = worker.stagedCopies(drop = true)
-                notice.value = "Freed ${formatBytes(res?.droppedBytes ?: 0L)} of downloaded files"
-                stagedCopies.value = worker.stagedCopies()
-                storageInspection.refreshIfStarted()
+                storageInspection.mutate(
+                    mutation = { worker.stagedCopies(drop = true) },
+                    followUp = { res ->
+                        notice.value = "Freed ${formatBytes(res?.droppedBytes ?: 0L)} of downloaded files"
+                        stagedCopies.value = worker.stagedCopies()
+                    },
+                )
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
                 error.value = e.message

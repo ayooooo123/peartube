@@ -116,6 +116,7 @@ export async function createChannel(ctx) {
     apply: primaryApply,
     update: (view, changes) => {
       mirrorLanding(changes, b4a.toString(channel.key, 'hex'))
+      ctx.migrator?.onChannelUpdate()
       syncWriterCores().catch(() => {})
       refreshLocalIndexer().catch(() => {})
       ctx.update()

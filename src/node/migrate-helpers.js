@@ -1,5 +1,5 @@
 import { lstatSync, readdirSync } from 'node:fs'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { Readable } from 'streamx'
 import b4a from 'b4a'
 import { isStreamableAnnounce } from './catalog.js'
@@ -98,6 +98,59 @@ export async function hasWholeBlob(core, blob) {
   const len = Number(blob?.blockLength) || 0
   if (len <= 0 || start < 0 || start + len > core.length) return false
   return core.has(start, start + len)
+}
+
+export function createMigrationRetry(ctx, migrate) {
+  let pending = null
+
+  function defer(isCurrent, options) {
+    const vault = ctx.identity.idVault
+    if (isCurrent && vault?.channelKey === ctx.channel.primaryKey) {
+      pending = { channel: ctx.channel.channel, vault, isCurrent, options }
+    }
+    return offlineMigrationResult(options.legacyDirs)
+  }
+
+  function cancel() {
+    pending = null
+  }
+
+  // Bootstrap append precedes the applied view. Never await the drain inside its own
+  // update handler. Consume the request before migration can cause another update.
+  function onChannelUpdate() {
+    const request = pending
+    if (!request || request.draining || !request.channel.bootstrap.length) return
+    request.draining = true
+    request.channel
+      .updated()
+      .then(() => {
+        if (pending !== request) return
+        cancel()
+        if (ctx.life.closing || ctx.channel.channel !== request.channel) return
+        if (ctx.identity.idVault !== request.vault || !request.isCurrent()) return
+        return migrate(request.options)
+      })
+      .catch((err) => logger.warn('Migration retry failed:', err?.message || err))
+  }
+
+  return { defer, cancel, onChannelUpdate }
+}
+
+function offlineMigrationResult(legacyDirs) {
+  return {
+    migrated: 0,
+    zeroCopy: 0,
+    copied: 0,
+    skipped: 0,
+    failed: 1,
+    errors: ['Channel history unavailable. Retry migration after syncing.'],
+    cleanedSources: [],
+    dirs: legacyDirs.filter(Boolean).map((dir) => ({
+      dir: resolve(String(dir)),
+      complete: false,
+      locked: 0
+    }))
+  }
 }
 
 export function completedMigration(marker, primaryKey, version) {

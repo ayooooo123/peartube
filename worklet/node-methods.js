@@ -19,6 +19,7 @@ function clearIdleWorkDirs(storage, api) {
 
 export function createNodeMethods({
   current,
+  isCurrentDesktopNode,
   send,
   update,
   withDownload,
@@ -149,7 +150,8 @@ export function createNodeMethods({
       const res = await n.migrateLocalLibrary({
         legacyDirs,
         cleanupGhosts,
-        force
+        force,
+        retryIfCurrent: isCurrentDesktopNode && (() => isCurrentDesktopNode(n))
       })
       if (res.migrated > 0 || res.cleanedSources.length > 0) update()
       return res

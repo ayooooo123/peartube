@@ -446,6 +446,7 @@ const methods = {
   },
   ...createNodeMethods({
     current,
+    isCurrentDesktopNode: os.platform() === 'darwin' ? (owner) => node === owner : null,
     send,
     update,
     withDownload,

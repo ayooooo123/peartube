@@ -15,6 +15,7 @@ import { writeJsonState } from '../state-file.js'
 import {
   WORKLET_READ_STORAGE_OPTS,
   completedMigration,
+  createMigrationRetry,
   restoreActiveBlobs,
   dirBytes,
   entryFingerprint,
@@ -407,33 +408,23 @@ async function discoverFollowsMoved(dir, importDiscoverFollows) {
 
 export function createMigrator(ctx) {
   let inflight = null
+  const retry = createMigrationRetry(ctx, migrateLocalLibrary)
 
   async function migrateLocalLibrary({
     legacyDirs = [],
     cleanupGhosts = true,
-    force = false
+    force = false,
+    retryIfCurrent = null
   } = {}) {
     if (inflight) return inflight
+    retry.cancel()
     inflight = (async () => {
       if (ctx.life.closing)
         return { migrated: 0, zeroCopy: 0, copied: 0, skipped: 0, cleanedSources: [] }
       // Without bootstrap history an optimistic append can leave the local log unchanged.
       const { channel } = ctx.channel
       if (!channel.writable && channel.bootstrap.length === 0) {
-        return {
-          migrated: 0,
-          zeroCopy: 0,
-          copied: 0,
-          skipped: 0,
-          failed: 1,
-          errors: ['Channel history unavailable. Retry migration after syncing.'],
-          cleanedSources: [],
-          dirs: legacyDirs.filter(Boolean).map((dir) => ({
-            dir: resolve(String(dir)),
-            complete: false,
-            locked: 0
-          }))
-        }
+        return retry.defer(retryIfCurrent, { legacyDirs, cleanupGhosts, force })
       }
       await ctx.channel.refreshPrimaryCache()
       const existing = new Set(
@@ -538,5 +529,5 @@ export function createMigrator(ctx) {
     return { migrated: res.migrated, removed, freedBytes, kept }
   }
 
-  return { migrateLocalLibrary, reclaimLegacyStorage }
+  return { migrateLocalLibrary, reclaimLegacyStorage, onChannelUpdate: retry.onChannelUpdate }
 }

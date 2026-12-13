@@ -18,7 +18,7 @@ import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipe
 import androidx.compose.ui.unit.dp
 import com.peartube.app.player.PlayerHost
-import com.peartube.app.ui.FloatingVideoMiniPlayer
+import com.peartube.app.ui.MiniPlayerContent
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -46,7 +46,7 @@ class MiniPlayerTouchTest {
         val host = PlayerHost(activity)
         activity.setContent {
             CompositionLocalProvider(LocalHapticFeedback provides feedback) {
-                FloatingVideoMiniPlayer(
+                MiniPlayerContent(
                     host, "Video", 16f / 9f, playing = true, busy = false, hasFirstFrame = true,
                     error = null, progress = 0.5f, bottomClearance = 12.dp,
                     onExpand = { events += "expand" }, onSendToBackground = { events += "background" },

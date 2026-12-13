@@ -846,22 +846,18 @@ fun VideoSessionHost(
 
     // Mode 2: Refined floating draggable Mini-Player with spring corner snap, double-tap enlarge, and background audio
     if (mode == VideoDisplayMode.Mini) {
-        val videoAspect by model.videoAspectRatio.collectAsState()
         FloatingVideoMiniPlayer(
+            model = model,
             host = host,
             title = liveEntry.title,
-            aspectRatio = videoAspect,
-            playing = state.playing,
+            state = state,
             busy = busy,
             hasFirstFrame = hasFirstFrame,
             error = visibleError,
-            progress = if (length > 0L) (shown.toFloat() / length).coerceIn(0f, 1f) else 0f,
+            shown = shown,
             bottomClearance = miniBottomClearance,
-            onExpand = { model.expandVideo() },
-            onSendToBackground = { model.enterBackgroundAudioMode() },
             onTogglePlay = ::playPause,
-            onSeekBack = { seekTo(shown - 10_000L) },
-            onSeekForward = { seekTo(shown + 10_000L) },
+            seekTo = ::seekTo,
             onClose = ::leave,
             onCutoutProviderChanged = onMiniCutoutProviderChanged,
             onSourceRectChanged = { rect ->
@@ -2080,9 +2076,49 @@ private fun BackgroundAudioBar(
     }
 }
 
+@Composable
+private fun FloatingVideoMiniPlayer(
+    model: AppModel,
+    host: PlayerHost,
+    title: String,
+    state: PlayerState,
+    busy: Boolean,
+    hasFirstFrame: Boolean,
+    error: String?,
+    shown: Long,
+    bottomClearance: Dp,
+    onTogglePlay: () -> Unit,
+    seekTo: (Long) -> Unit,
+    onClose: () -> Unit,
+    onCutoutProviderChanged: ((() -> MiniCutoutRect?)?) -> Unit,
+    onSourceRectChanged: (Rect?) -> Unit,
+) {
+    val videoAspect by model.videoAspectRatio.collectAsState()
+    val length = state.durationMs ?: 0L
+    MiniPlayerContent(
+        host = host,
+        title = title,
+        aspectRatio = videoAspect,
+        playing = state.playing,
+        busy = busy,
+        hasFirstFrame = hasFirstFrame,
+        error = error,
+        progress = if (length > 0L) (shown.toFloat() / length).coerceIn(0f, 1f) else 0f,
+        bottomClearance = bottomClearance,
+        onExpand = { model.expandVideo() },
+        onSendToBackground = { model.enterBackgroundAudioMode() },
+        onTogglePlay = onTogglePlay,
+        onSeekBack = { seekTo(shown - 10_000L) },
+        onSeekForward = { seekTo(shown + 10_000L) },
+        onClose = onClose,
+        onCutoutProviderChanged = onCutoutProviderChanged,
+        onSourceRectChanged = onSourceRectChanged,
+    )
+}
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-internal fun FloatingVideoMiniPlayer(
+internal fun MiniPlayerContent(
     host: PlayerHost,
     title: String,
     aspectRatio: Float,
@@ -2229,7 +2265,11 @@ internal fun FloatingVideoMiniPlayer(
                             showControls = !showControls
                             touchTick++
                         },
-                        onDoubleTap = { expandOnDoubleTap() },
+                        onDoubleTap = {
+                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                            showControls = false
+                            latestOnExpand()
+                        },
                     )
                 }
                 .pointerInput(minX, maxX, minY, maxY) {

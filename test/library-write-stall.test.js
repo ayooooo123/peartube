@@ -6,7 +6,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -17,7 +16,7 @@ import {
   writeFileSync
 } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { basename, dirname, join } from 'node:path'
+import { join } from 'node:path'
 import createTestnet from 'hyperdht/testnet.js'
 import { createNode } from '../src/index.js'
 import { createMirrorHost } from '../src/mirror.js'
@@ -174,13 +173,12 @@ test(
     // `crash`: the host stops right after the first file of `crash.album` moved, and `crash.jobs` keeps the job
     // file as it was at that moment, as a killed process leaves it.
     let crash = null
-    // `failMoves`: every move stops part way, as when the process is killed during a copy, and leaves a part copy
-    // where the plugin's copy writes it before its rename.
-    const partPath = (to) => join(dirname(to), `.${basename(to)}.slsk-part`)
+    // `failMoves`: every move stops part way, as when the process is killed during a copy, and leaves a part copy in
+    // the temp folder that the plugin gives the move.
     let failMoves = false
-    const moveFile = (from, to) => {
+    const moveFile = (from, to, partDir) => {
       if (failMoves) {
-        writeFileSync(partPath(to), readFileSync(from).subarray(0, 100))
+        writeFileSync(join(partDir, 'part'), readFileSync(from).subarray(0, 100))
         throw new Error('disk is full')
       }
       renameSync(from, to)
@@ -428,10 +426,10 @@ test(
       'the next restart moved it'
     )
     const moved = readdirSync(watchDir).find((d) => d.includes('Eighth'))
-    assert.equal(
-      existsSync(partPath(join(watchDir, moved, left))),
-      false,
-      'the part copy was removed'
+    assert.deepEqual(
+      readdirSync(watchDir).filter((n) => n.startsWith('.slsk-part-')),
+      [],
+      'the temp folder with the part copy was removed'
     )
     assert.equal(
       statSync(join(watchDir, moved, left)).size,

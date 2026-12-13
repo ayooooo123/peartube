@@ -16,9 +16,12 @@ import {
   existsSync,
   fstatSync,
   mkdirSync,
+  mkdtempSync,
   openSync,
+  readFileSync,
   readSync,
   renameSync,
+  rmdirSync,
   rmSync,
   statSync,
   writeFileSync
@@ -78,29 +81,36 @@ function sameBytes(a, b) {
   }
 }
 
-// Where a copy into `to` is written before its rename. No import reads the name (it has no media extension), and only
-// this provider writes it, so a part copy never sits at a file's own name and a restore can tell it is its own.
-function partPath(to) {
-  return join(dirname(to), `.${basename(to)}.slsk-part`)
-}
+// The temp folder a placement makes for itself in the import folder (`mkdtempSync`). Its `owner` file holds a random
+// token that the job records before the first copy: a name alone does not make a folder the job's.
+const PART_DIR_PREFIX = '.slsk-part-'
+const PART_DIR_NAME = /^\.slsk-part-[A-Za-z0-9]{6}$/
+const PART_OWNER = 'owner'
+const PART_FILE = 'part'
 
 const placingError = (failure) =>
   `Moving the saved files into the import folder failed: ${failure}. The app tries again when it restarts.`
 
-function moveIntoPlace(from, to) {
-  try {
-    renameSync(from, to)
-  } catch {
-    const part = partPath(to)
-    try {
-      copyFileSync(from, part)
-      renameSync(part, to)
-    } catch (err) {
-      rmSync(part, { force: true })
-      throw err
-    }
-    rmSync(from, { force: true })
+// Moves `from` to `to`, and never replaces a file at `to`. When a rename cannot move it (another file system), it copies
+// into `partDir`, the placement's own temp folder on the side of `to`, and renames the copy onto `to`: a part copy never
+// sits at a name that another file can have. `rename` is for tests.
+export function moveIntoPlace(from, to, partDir, rename = renameSync) {
+  const free = () => {
+    if (existsSync(to))
+      throw Object.assign(new Error(`${basename(to)} is already in the folder`), { code: 'EEXIST' })
   }
+  free()
+  try {
+    rename(from, to)
+    return
+  } catch {
+    // ast-grep-ignore: js-no-empty-catch -- the copy below moves it, or throws its own error
+  }
+  const part = join(partDir, PART_FILE)
+  copyFileSync(from, part)
+  free()
+  rename(part, to)
+  rmSync(from, { force: true })
 }
 
 // BareKit worklets on macOS/iOS (JSC/QuickJS) do not support dynamic `import()`, so
@@ -448,7 +458,7 @@ export function createSoulseekPlugin({
   persistJobs = false,
   onchange = null,
   loadAddon = null,
-  // `(from, to)`: moves one downloaded file into its album folder.
+  // `(from, to, partDir)`: moves one downloaded file into its album folder (`moveIntoPlace`).
   moveFile = moveIntoPlace
 }) {
   const listenPort =
@@ -720,6 +730,7 @@ export function createSoulseekPlugin({
         note: j.note || null,
         ...(j.saved ? { saved: true } : {}),
         ...(j.placing ? { placing: j.placing } : {}),
+        ...(j.partDir ? { partDir: j.partDir } : {}),
         transientFailure: Boolean(meta.transientFailure),
         autoResumes: Number(meta.autoResumes) || 0
       })
@@ -789,6 +800,7 @@ export function createSoulseekPlugin({
       const saved = Boolean(entry.saved)
       const closedWhileSaving = saved && status === 'queued'
       if (closedWhileSaving) status = 'failed'
+      removePartDir(entry.partDir)
       const unplaced = Array.isArray(entry.placing) ? finishPlacing(workDir, entry.placing) : null
       let error = entry.error || null
       if (unplaced) error = placingError(unplaced)
@@ -874,37 +886,79 @@ export function createSoulseekPlugin({
   // the download folder can hold the only full copy of a track.
   function finishPlacing(workDir, placing) {
     const root = resolve(stagingRoot)
+    let partDir
+    try {
+      partDir = makePartDir()
+    } catch (err) {
+      return err?.message || String(err)
+    }
     // Every planned destination, so that a file moved to a new name does not take another file's name.
     const taken = new Set(placing.map((p) => resolve(root, String(p?.to || ''))))
     let failure = null
-    for (const p of placing) {
-      const planned = resolve(root, String(p?.to || ''))
-      if (
-        !planned.startsWith(root + sep) ||
-        typeof p.from !== 'string' ||
-        p.from !== basename(p.from)
-      )
-        continue
-      try {
-        const dst = placeSaved(join(workDir, p.from), planned, taken)
-        p.to = relative(root, dst)
-        if (typeof p.sidecar === 'string' && !existsSync(`${dst}.json`))
-          writeFileSync(`${dst}.json`, p.sidecar)
-        noteMirrored(dirname(dst), [basename(dst)])
-      } catch (err) {
-        failure ||= err?.message || String(err)
-        logger.warn('soulseek placement finish failed:', failure)
+    try {
+      for (const p of placing) {
+        const planned = resolve(root, String(p?.to || ''))
+        if (
+          !planned.startsWith(root + sep) ||
+          typeof p.from !== 'string' ||
+          p.from !== basename(p.from)
+        )
+          continue
+        try {
+          const dst = placeSaved(join(workDir, p.from), planned, taken, partDir.dir)
+          p.to = relative(root, dst)
+          if (typeof p.sidecar === 'string' && !existsSync(`${dst}.json`))
+            writeFileSync(`${dst}.json`, p.sidecar)
+          noteMirrored(dirname(dst), [basename(dst)])
+        } catch (err) {
+          failure ||= err?.message || String(err)
+          logger.warn('soulseek placement finish failed:', failure)
+        }
       }
+    } finally {
+      removePartDir(partDir)
     }
     if (!failure) cleanupDir(workDir)
     return failure
   }
 
+  // A new temp folder for one placement, `{ dir, token }`. It is in the import folder, so that its copies are on the
+  // file system of the album folders.
+  function makePartDir() {
+    mkdirSync(stagingRoot, { recursive: true })
+    const dir = mkdtempSync(join(stagingRoot, PART_DIR_PREFIX))
+    const token = randomUUID()
+    writeFileSync(join(dir, PART_OWNER), token)
+    return { dir, token }
+  }
+
+  // Removes the two files that a placement puts in its temp folder, then the folder if it is empty. A folder is the
+  // placement's only when it is directly in the import folder and its `owner` file holds the recorded token. Any other
+  // folder, and any other file in the folder, stays.
+  function removePartDir(record) {
+    const dir = record?.dir
+    if (
+      typeof dir !== 'string' ||
+      typeof record.token !== 'string' ||
+      dirname(resolve(dir)) !== resolve(stagingRoot) ||
+      !PART_DIR_NAME.test(basename(dir))
+    )
+      return
+    try {
+      if (readFileSync(join(dir, PART_OWNER), 'utf8') !== record.token) return
+      rmSync(join(dir, PART_FILE), { force: true })
+      rmSync(join(dir, PART_OWNER))
+      rmdirSync(dir)
+    } catch (err) {
+      if (err?.code !== 'ENOENT')
+        logger.warn('soulseek temp folder removal failed:', err?.message || err)
+    }
+  }
+
   // Moves one saved download `src` to its `planned` name and returns where it went. A file already there that holds
   // the same bytes is this move, finished before the stop. Any other file there keeps its name, and the download takes
-  // a free one: only `partPath` holds a copy of this download that stopped part way, and that copy is removed.
-  function placeSaved(src, planned, taken) {
-    rmSync(partPath(planned), { force: true })
+  // a free one. A copy that stopped part way is only ever in a placement temp folder.
+  function placeSaved(src, planned, taken, partDir) {
     if (!existsSync(src)) return planned
     const occupied = existsSync(planned)
     if (occupied && sameBytes(src, planned)) {
@@ -914,7 +968,7 @@ export function createSoulseekPlugin({
     const dst = occupied ? freePath(dirname(planned), basename(planned), taken) : planned
     taken.add(dst)
     mkdirSync(dirname(dst), { recursive: true })
-    moveFile(src, dst)
+    moveFile(src, dst, partDir)
     return dst
   }
 
@@ -1236,12 +1290,19 @@ export function createSoulseekPlugin({
           to: relative(stagingRoot, dst),
           ...(sidecar ? { sidecar } : {})
         }))
+        // The temp folder is recorded with the plan, before any copy into it.
+        job.partDir = makePartDir()
         Object.assign(job, { phase: 'importing', saved: true })
         saveJobs()
-        for (const { d, dst } of moves) {
-          placed.add(basename(dst))
-          moveFile(d.tmpPath, dst)
-          if (sidecar) writeFileSync(`${dst}.json`, sidecar)
+        try {
+          for (const { d, dst } of moves) {
+            placed.add(basename(dst))
+            moveFile(d.tmpPath, dst, job.partDir.dir)
+            if (sidecar) writeFileSync(`${dst}.json`, sidecar)
+          }
+        } finally {
+          removePartDir(job.partDir)
+          delete job.partDir
         }
         noteMirrored(finalAlbumDir, placed)
         delete job.placing
@@ -1493,7 +1554,7 @@ export function createSoulseekPlugin({
 
   // `idleMs`: how long a waiting or transferring job has gone without a phase change or a new byte, so a client can
   // tell a slow peer from a stuck one without comparing clocks.
-  function publicSlskJob({ cancelled: _c, progressAt, placing: _p, ...rest }) {
+  function publicSlskJob({ cancelled: _c, progressAt, placing: _p, partDir: _d, ...rest }) {
     const waiting = rest.status === 'queued' || rest.status === 'transferring'
     return {
       ...rest,

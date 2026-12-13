@@ -48,6 +48,17 @@ class StorageInspection(
         }
     }
 
+    /**
+     * Clear Cache or a drop of staged copies: runs [mutation], then drops the shown totals and inspects
+     * again before [followUp] starts, so a follow-up that waits or fails cannot leave totals from before
+     * the mutation on screen. A failed mutation changes nothing here and throws to the caller.
+     */
+    suspend fun <T> mutate(mutation: suspend () -> T, followUp: suspend (T) -> Unit) {
+        val result = mutation()
+        refreshIfShown()
+        followUp(result)
+    }
+
     /** After Clear Cache or a drop of staged copies: inspects again while a breakdown is shown or loading. */
     fun refreshIfShown() {
         if (!busy.value && breakdown.value == null) return

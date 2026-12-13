@@ -9,7 +9,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
@@ -132,6 +134,79 @@ class StorageInspectRefreshTest {
             h.shows(100L)
             assertEquals(100L, h.inspection.breakdown.value?.corestoreDiskBytes)
             assertEquals(null, h.inspection.error.value)
+        } finally {
+            h.scope.cancel()
+        }
+    }
+
+    // Clear Cache and a drop of staged copies both run through mutate(). After the mutation, Clear Cache
+    // refreshes the catalog and the drop reads the staged copies again; either follow-up can wait or fail.
+
+    @Test
+    fun heldFollowUpAfterClearDoesNotKeepOlderTotals() = runBlocking {
+        val h = Harness(held = setOf(2))
+        val mutation = CompletableDeferred<Unit>()
+        val followUp = CompletableDeferred<Unit>()
+        try {
+            h.inspection.request()
+            h.shows(900L)
+            h.idle()
+            val clear = launch {
+                h.inspection.mutate(
+                    mutation = {
+                        mutation.await()
+                        h.disk.set(100L)
+                    },
+                    followUp = { followUp.await() },
+                )
+            }
+            delay(200) // a read that started before the mutation ended would start within this window
+            assertEquals("no read starts while the mutation runs", 1, h.reads.get())
+            mutation.complete(Unit)
+            withTimeout(5_000) { h.started(2).await() } // the replacement read starts while the follow-up waits
+            assertEquals(
+                "the totals from before the clear leave the screen while the follow-up waits",
+                null,
+                h.inspection.breakdown.value,
+            )
+            h.gate(2).complete(Unit)
+            h.shows(100L)
+            assertEquals("the follow-up still waits", true, clear.isActive)
+            assertEquals(100L, h.inspection.breakdown.value?.corestoreDiskBytes)
+
+            followUp.complete(Unit)
+            clear.join()
+            assertEquals(2, h.reads.get())
+        } finally {
+            mutation.complete(Unit)
+            followUp.complete(Unit)
+            h.scope.cancel()
+        }
+    }
+
+    @Test
+    fun failedFollowUpAfterClearStillShowsFreedTotals() = runBlocking {
+        val h = Harness()
+        try {
+            h.inspection.request()
+            h.shows(900L)
+            h.idle()
+            val failure = runCatching {
+                h.inspection.mutate(
+                    mutation = { h.disk.set(100L) },
+                    followUp = { throw IOException("refresh failed") },
+                )
+            }.exceptionOrNull()
+            assertEquals("the caller still gets the follow-up's failure", "refresh failed", failure?.message)
+
+            h.shows(100L)
+            h.idle()
+            assertEquals(
+                "totals from after the clear replace the older ones",
+                100L,
+                h.inspection.breakdown.value?.corestoreDiskBytes,
+            )
+            assertEquals(2, h.reads.get())
         } finally {
             h.scope.cancel()
         }

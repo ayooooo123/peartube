@@ -6780,29 +6780,35 @@ class AppModel(private val app: Application) {
         scope.launch {
             try {
                 notice.value = "Clearing cache & compacting storage…"
-                val (cleared, workerReclaimed) = worker.clearCache(key)
-                var reclaimed = workerReclaimed
-                if (key == null) {
-                    val extraFreed = withContext(Dispatchers.IO) {
-                        var extra = 0L
-                        val vaultLocked = vaultStatus.value.configured && vaultStatus.value.locked
-                        if (!vaultLocked) {
-                            extra += reclaimLegacyStorageNow()
+                storageInspection.mutate(
+                    mutation = {
+                        val (cleared, workerReclaimed) = worker.clearCache(key)
+                        var reclaimed = workerReclaimed
+                        if (key == null) {
+                            val extraFreed = withContext(Dispatchers.IO) {
+                                var extra = 0L
+                                val vaultLocked = vaultStatus.value.configured && vaultStatus.value.locked
+                                if (!vaultLocked) {
+                                    extra += reclaimLegacyStorageNow()
+                                }
+                                extra += runCatching { music.clearAudioCache() }.getOrDefault(0L)
+                                extra += runCatching { ExternalImageCache.clearDiskCache() }.getOrDefault(0L)
+                                extra += SafeDirScanner.purgeDirFiles(File(app.cacheDir, "tmp"))
+                                extra
+                            }
+                            reclaimed += extraFreed
                         }
-                        extra += runCatching { music.clearAudioCache() }.getOrDefault(0L)
-                        extra += runCatching { ExternalImageCache.clearDiskCache() }.getOrDefault(0L)
-                        extra += SafeDirScanner.purgeDirFiles(File(app.cacheDir, "tmp"))
-                        extra
-                    }
-                    reclaimed += extraFreed
-                }
-                refresh()
-                storageInspection.refreshIfShown()
-                notice.value = when {
-                    reclaimed > 0L -> "Freed ${formatBytes(reclaimed)} on device"
-                    cleared > 0L -> "Cleared ${formatBytes(cleared)} from cache"
-                    else -> "Storage cache compacted"
-                }
+                        cleared to reclaimed
+                    },
+                    followUp = { (cleared, reclaimed) ->
+                        refresh()
+                        notice.value = when {
+                            reclaimed > 0L -> "Freed ${formatBytes(reclaimed)} on device"
+                            cleared > 0L -> "Cleared ${formatBytes(cleared)} from cache"
+                            else -> "Storage cache compacted"
+                        }
+                    },
+                )
             } catch (e: Exception) {
                 error.value = e.message
             }
@@ -6851,10 +6857,13 @@ class AppModel(private val app: Application) {
     fun dropStagedCopies() {
         scope.launch {
             try {
-                val res = worker.stagedCopies(drop = true)
-                notice.value = "Freed ${formatBytes(res?.droppedBytes ?: 0L)} of downloaded files"
-                stagedCopies.value = worker.stagedCopies()
-                storageInspection.refreshIfShown()
+                storageInspection.mutate(
+                    mutation = { worker.stagedCopies(drop = true) },
+                    followUp = { res ->
+                        notice.value = "Freed ${formatBytes(res?.droppedBytes ?: 0L)} of downloaded files"
+                        stagedCopies.value = worker.stagedCopies()
+                    },
+                )
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
                 error.value = e.message

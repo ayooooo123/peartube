@@ -51,8 +51,11 @@ export const WORKLET_READ_STORAGE_OPTS = {
   treeCache: { maxSize: 128 }
 }
 
-export function readFoundedFromDir(dir) {
+// Reads the account a legacy store folder belonged to: its founded channel and, when saved in plaintext, its
+// master seed. A vaulted folder keeps the seed encrypted, so `seed` stays ''.
+export function readLegacyIdentity(dir) {
   let founded = ''
+  let seed = ''
   const errors = []
   try {
     const raw = readJsonState(join(dir, 'identity.json'), {
@@ -63,6 +66,8 @@ export function readFoundedFromDir(dir) {
     if (typeof raw?.founded === 'string' && raw.founded.trim()) {
       founded = raw.founded.trim().toLowerCase()
     }
+    const rawSeed = typeof raw?.masterSeed === 'string' ? raw.masterSeed.trim().toLowerCase() : ''
+    if (HEX64.test(rawSeed)) seed = rawSeed
   } catch (err) {
     errors.push(`legacy identity.json read failed: ${err?.message || err}`)
   }
@@ -78,7 +83,7 @@ export function readFoundedFromDir(dir) {
   } catch (err) {
     errors.push(`legacy vault.enc read failed: ${err?.message || err}`)
   }
-  return { founded, errors }
+  return { founded, seed, errors }
 }
 
 export function entryFingerprint(op) {

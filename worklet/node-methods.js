@@ -160,7 +160,8 @@ export function createNodeMethods({
         await current()
       ).reclaimLegacyStorage({
         legacyDirs,
-        protectDirs: [getStorageContext?.()?.castDir]
+        protectDirs: [getStorageContext?.()?.castDir],
+        importDiscoverFollows: (dir) => getPeerApi()?.state?.discover?.importLegacyFollows(dir)
       })
       if (res.migrated > 0 || res.removed > 0) update()
       return res

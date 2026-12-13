@@ -15,8 +15,11 @@ import {
   writeFileSync
 } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { createSoulseekPlugin } from '../src/providers/soulseek.js'
+
+// Where the plugin's copy into `to` writes before its rename.
+const partPath = (to) => join(dirname(to), `.${basename(to)}.slsk-part`)
 
 const DAY = 24 * 60 * 60 * 1000
 const sha = (buf) => createHash('sha256').update(buf).digest('hex')
@@ -175,22 +178,30 @@ test('a placement gives each file its own name: One.flac in the folder, then One
   await second.stop()
 })
 
-test('a restore keeps a file it did not put at a planned name, and replaces only its own part copy', async (t) => {
+test('a restore keeps every file it did not put at a planned name, and removes only its own part copy', async (t) => {
   const storage = mkdtempSync(join(tmpdir(), 'pt-slsk-restore-names-'))
   t.after(() => rmSync(storage, { recursive: true, force: true }))
-  const ours = { one: track(20), two: track(21), three: track(22) }
+  const ours = { one: track(20), two: track(21), three: track(22), four: track(23) }
   const albumDir = join(storage, 'staging', 'Artist', 'Album')
   mkdirSync(albumDir, { recursive: true })
-  // Another file with the same size, a larger file, and a copy of ours that stopped part way.
+  // Another file with the same size, a larger file, a shorter file that holds exactly the start of ours, and a copy of
+  // ours that stopped part way where the copy writes it.
   const sameSize = track(30)
   const larger = Buffer.concat([track(31), Buffer.alloc(1024, 1)])
+  const shorterPrefix = ours.three.subarray(0, 1000)
   writeFileSync(join(albumDir, 'One.flac'), sameSize)
   writeFileSync(join(albumDir, 'Two.flac'), larger)
-  writeFileSync(join(albumDir, 'Three.flac'), ours.three.subarray(0, 1000))
+  writeFileSync(join(albumDir, 'Three.flac'), shorterPrefix)
+  writeFileSync(partPath(join(albumDir, 'Four.flac')), ours.four.subarray(0, 1000))
   const pending = jobFixture(storage, {
     id: 'pending',
-    files: { 'One.flac': ours.one, 'Two.flac': ours.two, 'Three.flac': ours.three },
-    placing: ['One.flac', 'Two.flac', 'Three.flac'].map((name) => ({
+    files: {
+      'One.flac': ours.one,
+      'Two.flac': ours.two,
+      'Three.flac': ours.three,
+      'Four.flac': ours.four
+    },
+    placing: ['One.flac', 'Two.flac', 'Three.flac', 'Four.flac'].map((name) => ({
       from: name,
       to: join('Artist', 'Album', name)
     }))
@@ -206,8 +217,19 @@ test('a restore keeps a file it did not put at a planned name, and replaces only
   assert.equal(shaOf('One (2).flac'), sha(ours.one), 'and the download takes a free name')
   assert.equal(shaOf('Two.flac'), sha(larger), 'a larger file keeps its bytes')
   assert.equal(shaOf('Two (2).flac'), sha(ours.two))
-  assert.equal(shaOf('Three.flac'), sha(ours.three), 'the full download replaced its part copy')
-  assert.equal(existsSync(join(albumDir, 'Three (2).flac')), false)
+  assert.equal(
+    shaOf('Three.flac'),
+    sha(shorterPrefix),
+    'a shorter file with the same start keeps its bytes'
+  )
+  assert.equal(shaOf('Three (2).flac'), sha(ours.three))
+  assert.equal(shaOf('Four.flac'), sha(ours.four), 'the full download took its own name')
+  assert.equal(
+    existsSync(partPath(join(albumDir, 'Four.flac'))),
+    false,
+    'and its part copy was removed'
+  )
+  assert.equal(existsSync(join(albumDir, 'Four (2).flac')), false)
   assert.equal(existsSync(pending.workDir), false, 'every file moved, so the download folder went')
   await restored.stop()
 })

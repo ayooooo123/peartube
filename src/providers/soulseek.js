@@ -51,33 +51,37 @@ const MAX_AUTO_WAKE_RESUMES = 3
 const STALE_JOB_TTL_MS = 7 * 24 * 60 * 60 * 1000
 const JOBS_FILENAME = 'soulseek-jobs.json'
 
-// 'same' when `b` holds the bytes of `a`, 'prefix' when `b` holds only their start (a copy that stopped part way), else
-// 'different'.
-function compareFiles(a, b) {
+// True when files `a` and `b` hold the same bytes.
+function sameBytes(a, b) {
   const fa = openSync(a, 'r')
   try {
     const fb = openSync(b, 'r')
     try {
-      const sizeA = fstatSync(fa).size
-      const sizeB = fstatSync(fb).size
-      if (sizeB > sizeA) return 'different'
-      const bufA = b4a.alloc(Math.min(sizeB, 1 << 20))
+      const size = fstatSync(fa).size
+      if (fstatSync(fb).size !== size) return false
+      const bufA = b4a.alloc(Math.min(size, 1 << 20))
       const bufB = b4a.alloc(bufA.length)
-      for (let pos = 0; pos < sizeB;) {
-        const n = Math.min(bufA.length, sizeB - pos)
+      for (let pos = 0; pos < size;) {
+        const n = Math.min(bufA.length, size - pos)
         const readA = readSync(fa, bufA, 0, n, pos)
         const readB = readSync(fb, bufB, 0, n, pos)
         if (readA !== n || readB !== n || !b4a.equals(bufA.subarray(0, n), bufB.subarray(0, n)))
-          return 'different'
+          return false
         pos += n
       }
-      return sizeB === sizeA ? 'same' : 'prefix'
+      return true
     } finally {
       closeSync(fb)
     }
   } finally {
     closeSync(fa)
   }
+}
+
+// Where a copy into `to` is written before its rename. No import reads the name (it has no media extension), and only
+// this provider writes it, so a part copy never sits at a file's own name and a restore can tell it is its own.
+function partPath(to) {
+  return join(dirname(to), `.${basename(to)}.slsk-part`)
 }
 
 const placingError = (failure) =>
@@ -87,7 +91,14 @@ function moveIntoPlace(from, to) {
   try {
     renameSync(from, to)
   } catch {
-    copyFileSync(from, to)
+    const part = partPath(to)
+    try {
+      copyFileSync(from, part)
+      renameSync(part, to)
+    } catch (err) {
+      rmSync(part, { force: true })
+      throw err
+    }
     rmSync(from, { force: true })
   }
 }
@@ -890,32 +901,20 @@ export function createSoulseekPlugin({
   }
 
   // Moves one saved download `src` to its `planned` name and returns where it went. A file already there that holds
-  // the same bytes is this move, finished before the stop. A file that holds only their start is a copy of this download
-  // that stopped part way: the full download replaces it. Any other file keeps its name, and the download takes a free
-  // one.
+  // the same bytes is this move, finished before the stop. Any other file there keeps its name, and the download takes
+  // a free one: only `partPath` holds a copy of this download that stopped part way, and that copy is removed.
   function placeSaved(src, planned, taken) {
+    rmSync(partPath(planned), { force: true })
     if (!existsSync(src)) return planned
-    const found = existsSync(planned) ? compareFiles(src, planned) : null
-    if (found === 'same') {
+    const occupied = existsSync(planned)
+    if (occupied && sameBytes(src, planned)) {
       rmSync(src, { force: true })
       return planned
     }
-    const dst =
-      found === 'different' ? freePath(dirname(planned), basename(planned), taken) : planned
+    const dst = occupied ? freePath(dirname(planned), basename(planned), taken) : planned
     taken.add(dst)
     mkdirSync(dirname(dst), { recursive: true })
-    try {
-      moveFile(src, dst)
-    } catch (err) {
-      // A part copy must not reach the import: the full download stays in the download folder for the next try. `dst`
-      // held nothing, or a part copy of this download, before this move.
-      try {
-        if (existsSync(dst) && compareFiles(src, dst) !== 'same') rmSync(dst, { force: true })
-      } catch (cleanupErr) {
-        logger.warn('soulseek part copy removal failed:', cleanupErr?.message || cleanupErr)
-      }
-      throw err
-    }
+    moveFile(src, dst)
     return dst
   }
 

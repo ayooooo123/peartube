@@ -39,6 +39,7 @@ const ALLOWED_STORAGE_ENTRIES = new Set([
   'discover.enc',
   'cache-lru.json',
   'kept-copies.json',
+  'deferred-purge.json',
   'pins.json',
   'identity.json',
   'settings.json',
@@ -509,6 +510,12 @@ export async function inspectStorageBreakdown(ctx, { trackersDir = null, castDir
       name: sanitizeTrackerDirName(d.name, labelState)
     })),
     castDir: castDir ? safeDirStats(castDir) : null,
-    orphanAdoption: ctx.blobs.orphanScanStats?.() ?? null
+    orphanAdoption: ctx.blobs.orphanScanStats?.() ?? null,
+    // Removed media whose purge waits; `blocker` names the check that held it (null: not retried yet).
+    deferredPurges: (ctx.blobs.deferredPurges?.() || []).map((d) => ({
+      key: d.hex.slice(0, 12),
+      removedAt: d.at,
+      blocker: d.blocker
+    }))
   }
 }

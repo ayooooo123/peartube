@@ -188,7 +188,8 @@ export function createDiscoverVideo({
     const info = await ubitInfo(rawUrl, { timeoutMs: 25_000 })
     const qualities = buildUbitQualities(info, registerStream, qualityLabelFor)
     const picked = pickPreferredQuality(qualities, quality, audioOnly)
-    if (!picked)
+    const needsAudio = sourceHint === 'youtube' && (audioOnly || quality === 'audio')
+    if (!picked || (needsAudio && picked.id !== 'audio'))
       throw Object.assign(
         new Error(`No direct playable video streams found for ${info?.site || 'this page'}`),
         { status: 502 }

@@ -6807,7 +6807,7 @@ class AppModel(private val app: Application) {
                     reclaimed += extraFreed
                 }
                 refresh()
-                if (storageBreakdown.value != null) inspectStorageBreakdown()
+                storageInspection.refreshIfStarted()
                 notice.value = when {
                     reclaimed > 0L -> "Freed ${formatBytes(reclaimed)} on device"
                     cleared > 0L -> "Cleared ${formatBytes(cleared)} from cache"
@@ -6864,7 +6864,7 @@ class AppModel(private val app: Application) {
                 val res = worker.stagedCopies(drop = true)
                 notice.value = "Freed ${formatBytes(res?.droppedBytes ?: 0L)} of downloaded files"
                 stagedCopies.value = worker.stagedCopies()
-                if (storageBreakdown.value != null) inspectStorageBreakdown()
+                storageInspection.refreshIfStarted()
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
                 error.value = e.message

@@ -38,7 +38,8 @@ jobs:
   proof:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # Changed Kotlin unit tests run through Gradle twice per module: base and head.
+    timeout-minutes: 45
     permissions:
       contents: read
       pull-requests: read
@@ -52,6 +53,16 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22.x
+      - uses: actions/setup-java@v4
+        with:
+          distribution: zulu
+          java-version: 17
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-unit-${{ runner.os }}-${{ hashFiles('android/**/*.gradle.kts', 'android/gradle/wrapper/gradle-wrapper.properties') }}
       - run: node scripts/ci-proof.mjs
         env:
           # A re-run replays the old event, even if the author corrected the PR description.

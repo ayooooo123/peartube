@@ -250,8 +250,7 @@ test('lock or close after the serial wait rejects account writes and deletes', a
     node.accountPut(`watch:${key}`, progress(key, 30_000)),
     node.accountDelete(`watch:${key}`)
   ].map((p) => assert.rejects(p, /Node closing/))
-  await node.close()
-  await Promise.all(late)
+  await Promise.all([node.close(), ...late])
   assert.equal(node.vaultStatus().pendingCount, 0, 'a rejected write is not queued')
 
   node = await createNode(opts)
@@ -272,8 +271,7 @@ test('close after the serial wait rejects account writes on a node without a vau
     node.accountPut(`watch:${key}`, progress(key, 30_000)),
     node.accountDelete(`watch:${key}`)
   ].map((p) => assert.rejects(p, /Node closing/))
-  await node.close()
-  await Promise.all(late)
+  await Promise.all([node.close(), ...late])
 
   node = await createNode(opts)
   assert.equal((await node.accountState()).watchHistory[key].positionMs, 10_000)

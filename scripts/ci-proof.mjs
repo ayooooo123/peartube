@@ -220,7 +220,8 @@ function passesOnMain(lines, files) {
       group.push(file)
       rest = rest.slice(file.length).replace(/^[\s,:]+/, '')
     }
-    if (!group.length || rest.startsWith('test/') || !/[\p{L}\p{N}]/u.test(rest)) {
+    // An unmatched test path left over is a typo, not the reason.
+    if (!group.length || /^(?:test|android)\//.test(rest) || !/[\p{L}\p{N}]/u.test(rest)) {
       console.error(`Ignoring invalid exception: ${line}`)
       continue
     }

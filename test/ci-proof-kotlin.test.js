@@ -189,6 +189,22 @@ test('Kotlin negative controls never prove; Passes-on-main still applies', (t) =
     row('android/app/src/test/kotlin/fx/BasePassTest.kt', 'pass', 'pass', 'passes (Passes-on-main)')
   )
   assert.ok(!exempt.out.includes('MISMATCH android/app/src/test/kotlin/fx/BasePassTest.kt'))
+  const typo = run(
+    root,
+    [],
+    event(
+      root,
+      'Passes-on-main: android/app/src/test/kotlin/fx/BasePassTest.kt, android/app/src/test/kotlin/fx/TypoTest.kt',
+      before,
+      head
+    )
+  )
+  expect(
+    typo,
+    1,
+    'Ignoring invalid exception',
+    'MISMATCH ' + row('android/app/src/test/kotlin/fx/BasePassTest.kt', 'pass', 'pass')
+  )
 })
 
 test('JUnit reports: only assertion types prove a failure; skips never pass', () => {

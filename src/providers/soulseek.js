@@ -103,8 +103,11 @@ export function moveIntoPlace(from, to, partDir, rename = renameSync) {
   try {
     rename(from, to)
     return
-  } catch {
-    // ast-grep-ignore: js-no-empty-catch -- the copy below moves it, or throws its own error
+  } catch (err) {
+    logger.debug(
+      `soulseek rename of ${basename(from)} failed, copying it instead:`,
+      err?.message || err
+    )
   }
   const part = join(partDir, PART_FILE)
   copyFileSync(from, part)

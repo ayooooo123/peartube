@@ -464,7 +464,7 @@ struct AcquireJob: Identifiable, Decodable, Hashable {
         self.error = try? c.decodeIfPresent(String.self, forKey: .error)
         self.note = try? c.decodeIfPresent(String.self, forKey: .note)
         self.retryable = (try? c.decodeIfPresent(Bool.self, forKey: .retryable)) ?? false
-        self.saved = (try? c.decodeIfPresent(Bool.self, forKey: .saved)) ?? false
+        self.saved = try c.decodeIfPresent(Bool.self, forKey: .saved) ?? false
         self.created = (try? c.decodeIfPresent(FlexibleDouble.self, forKey: .created))?.value ?? 0
     }
 }

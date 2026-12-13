@@ -331,16 +331,18 @@ export async function createAccountSync(ctx) {
       return deleted ? { key, deleted: true, ...sealed } : { key, ...sealed }
     }
     if (ctx.identity.isVaultLocked() || !ctx.identity.idVault) throw new Error('Vault is locked')
+    // The write belongs to the identity that is current now, not to one that replaces it later.
+    const idVault = ctx.identity.idVault
     await serial(() => openUnlocked())
     const bee = accountBee
-    // Close or lock can land during the queue wait or the version read; both report the same way.
+    // Close, lock or a replaced identity can land during the queue wait or the version read.
     const ensureOpen = () => {
       if (ctx.life.closing) throw new Error('Node closing')
       if (ctx.identity.isVaultLocked() || !ctx.identity.idVault || !bee || accountBee !== bee)
         throw new Error('Account sync unavailable while locked or suspended')
+      if (ctx.identity.idVault !== idVault) throw new Error('Account changed during the write')
     }
     ensureOpen()
-    const idVault = ctx.identity.idVault
     const slotKey = deriveAccountSlotKey(idVault.accountEncryptionKey, key)
     const rev = (await readCurrentRev(bee, slotKey)) + 1
     ensureOpen()

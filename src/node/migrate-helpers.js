@@ -1,6 +1,8 @@
 import { lstatSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { Readable } from 'streamx'
+import b4a from 'b4a'
+import { isStreamableAnnounce } from './catalog.js'
 import { HEX48 } from '../crypto-primitives.js'
 import { HEX64 } from '../protocol.js'
 import { readJsonState } from '../state-file.js'
@@ -96,6 +98,96 @@ export async function hasWholeBlob(core, blob) {
   const len = Number(blob?.blockLength) || 0
   if (len <= 0 || start < 0 || start + len > core.length) return false
   return core.has(start, start + len)
+}
+
+export function completedMigration(marker, primaryKey, version) {
+  try {
+    const prev = readJsonState(marker, { onMissing: () => null, quarantine: false })
+    // Active roots can supply bytes for listings synced after a previous attempt.
+    if (
+      prev?.version === version &&
+      prev.to === primaryKey &&
+      prev.holdsActive === false &&
+      Number.isSafeInteger(prev.locked) &&
+      prev.locked >= 0
+    )
+      return prev
+  } catch (err) {
+    logger.warn('migration marker read failed; rescanning:', err?.message || err)
+  }
+  return null
+}
+
+// Restore the signed range under its original key. No peer, writer secret or new announcement.
+async function copyMissingBlocks(ctx, source, { blobs, blob }) {
+  const target = ctx.storage.store.get({ key: source.key, active: false })
+  try {
+    await target.ready()
+    if (await hasWholeBlob(target, blob)) return false
+    const end = blob.blockOffset + blob.blockLength
+    if (target.length < end) {
+      const start = target.length
+      const proof = await source.proof({ upgrade: { start, length: source.length - start } })
+      proof.manifest = source.manifest
+      if (!(await target.applyProof(proof))) throw new Error('Cannot verify legacy core')
+    }
+    for (let index = blob.blockOffset; index < end; index++) {
+      if (ctx.life.closing) throw new Error('Node closing')
+      if (await target.has(index)) continue
+      const nodes = await target.missingNodes(index)
+      const proof = await source.proof({ block: { index, nodes } })
+      if (!proof.block.value || !(await target.applyProof(proof))) {
+        throw new Error('Cannot verify legacy block')
+      }
+    }
+    if (!(await hasWholeBlob(target, blob))) throw new Error('Incomplete legacy copy')
+    ctx.blobs.recordCached(
+      blobs,
+      target.length,
+      target.byteLength,
+      await target.count(0, target.length)
+    )
+    return true
+  } finally {
+    await target.close()
+  }
+}
+
+export async function restoreActiveBlobs(ctx, oldStore, storage) {
+  let copied = 0
+  const errors = []
+  for (const { entry } of ctx.channel.primaryCache.entries) {
+    if (ctx.life.closing) break
+    if (!isStreamableAnnounce(entry) || entry.wrappedKey || ctx.blobs.isOwnedBlob(entry.blobs))
+      continue
+    const { blobs, blob } = entry
+    let source
+    try {
+      const info = await storage.getInfo(ctx.blobs.blobDisc(blobs).buf, {
+        auth: false,
+        head: true,
+        hints: false
+      })
+      if (!info?.head?.length) continue
+      source = oldStore.get({ key: b4a.from(blobs, 'hex'), active: false })
+      await source.ready()
+      if (!(await hasWholeBlob(source, blob))) continue
+      const { changed, kept } = await ctx.blobs.withBlobGate(blobs, async () => {
+        const changed = await copyMissingBlocks(ctx, source, entry)
+        // Persist before a queued clear can run, even on retry. keepCopy's barrier takes
+        // this same gate, so only await it after releasing the gate.
+        const kept = ctx.blobs.isKept(blobs) ? null : ctx.blobs.keepCopy(blobs)
+        return { changed, kept }
+      })
+      await kept
+      if (changed) copied++
+    } catch (err) {
+      errors.push(`active entry ${entry.id} restore failed: ${err?.message || err}`)
+    } finally {
+      await source?.close()
+    }
+  }
+  return { copied, errors }
 }
 
 export function streamCoreRange(core, blob, isClosing) {

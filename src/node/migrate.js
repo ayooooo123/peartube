@@ -11,9 +11,11 @@ import { existsSync, readdirSync, rmSync } from 'node:fs'
 import { join, resolve, sep } from 'node:path'
 import { makeApply, makeIsTrusted } from '../apply.js'
 import { HEX64, decodeOp, isSystemViewKey } from '../protocol.js'
-import { readJsonState, writeJsonState } from '../state-file.js'
+import { writeJsonState } from '../state-file.js'
 import {
   WORKLET_READ_STORAGE_OPTS,
+  completedMigration,
+  restoreActiveBlobs,
   dirBytes,
   entryFingerprint,
   hasWholeBlob,
@@ -257,31 +259,10 @@ async function migrateLegacyDir(ctx, legacyDir, existing, migratedChannels, forc
   let locked = 0
   let holdsActive = false
   const marker = join(legacyDir, `.migrated-to-${ctx.channel.primaryKey.slice(0, 16)}`)
-  // Only trust versioned markers written after failure-safe verification. Pre-fix unversioned
-  // markers from origin/main could be written after incomplete copies and must trigger a fresh scan.
-  let prev = null
-  if (!force) {
-    try {
-      prev = readJsonState(marker, { onMissing: () => null, quarantine: false })
-    } catch (err) {
-      logger.warn('migration marker read failed; rescanning:', err?.message || err)
-    }
-  }
-  if (
-    prev?.version === MIGRATION_MARKER_VERSION &&
-    prev.to === ctx.channel.primaryKey &&
-    typeof prev.holdsActive === 'boolean' &&
-    Number.isSafeInteger(prev.locked) &&
-    prev.locked >= 0
-  ) {
-    return {
-      copied,
-      skipped,
-      locked: prev.locked,
-      complete: prev.holdsActive === false,
-      hadFailure: false,
-      errors: []
-    }
+  const prev =
+    !force && completedMigration(marker, ctx.channel.primaryKey, MIGRATION_MARKER_VERSION)
+  if (prev) {
+    return { copied, skipped, locked: prev.locked, complete: true, hadFailure: false, errors: [] }
   }
 
   const csDir = join(legacyDir, 'corestore')
@@ -305,6 +286,12 @@ async function migrateLegacyDir(ctx, legacyDir, existing, migratedChannels, forc
       { auth: false, head: true, hints: false }
     )
     holdsActive = Number(activeInfo?.head?.length) > 0
+    if (holdsActive) {
+      const restored = await restoreActiveBlobs(ctx, oldStore, coreStorage)
+      copied += restored.copied
+      if (restored.errors.length) hadFailure = true
+      errors.push(...restored.errors)
+    }
     const candidates = await discoverCandidateChannels(oldStore, founded, ctx.channel.primaryKey)
     for (const { nsName, keyHex } of candidates) {
       if (ctx.life.closing) {
@@ -343,7 +330,7 @@ async function migrateLegacyDir(ctx, legacyDir, existing, migratedChannels, forc
   }
 
   let complete = false
-  if (!ctx.life.closing && !hadFailure && unmigrated === 0) {
+  if (!holdsActive && !ctx.life.closing && !hadFailure && unmigrated === 0) {
     try {
       writeJsonState(
         marker,
@@ -357,7 +344,7 @@ async function migrateLegacyDir(ctx, legacyDir, existing, migratedChannels, forc
         },
         { mode: 0o600 }
       )
-      complete = !holdsActive
+      complete = true
     } catch (err) {
       hadFailure = true
       errors.push(`migration marker write failed: ${err?.message || err}`)
@@ -442,7 +429,9 @@ export function createMigrator(ctx) {
           errors: ['Channel history unavailable. Retry migration after syncing.'],
           cleanedSources: [],
           dirs: legacyDirs.filter(Boolean).map((dir) => ({
-            dir: resolve(String(dir)), complete: false, locked: 0
+            dir: resolve(String(dir)),
+            complete: false,
+            locked: 0
           }))
         }
       }

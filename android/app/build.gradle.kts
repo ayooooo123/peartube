@@ -1,7 +1,9 @@
 import peartube.buildlogic.NativeEngineTask
+import peartube.buildlogic.nativeEngineCommit
 import peartube.buildlogic.registerNativeEngine
 import peartube.buildlogic.releaseSigning
 import peartube.buildlogic.resolveCargo
+import peartube.buildlogic.sourceRevision
 import javax.inject.Inject
 
 plugins {
@@ -25,6 +27,13 @@ val nativeLocal = providers.gradleProperty("peartube.nativeLocal").orNull
 val nativePrebuilt = providers.gradleProperty("peartube.nativePrebuilt").orNull
 val nativeStack = providers.gradleProperty("peartube.nativeStack").orNull
 val nativeMerged = engine == "rust" && !nativeStack.isNullOrBlank()
+// Settings > About this build: the commit and engine this APK was built from.
+val buildSource = sourceRevision(checkout)
+val nativeCommit = nativeEngineCommit(
+    engine,
+    nativeLock,
+    localNative = listOf(nativeLocal, nativePrebuilt, nativeStack).any { !it.isNullOrBlank() },
+)
 
 /** Packs the P2P worklet and gathers the native libraries it loads (android/worklet.mjs). */
 abstract class WorkletTask @Inject constructor(private val exec: ExecOperations) : DefaultTask() {
@@ -201,6 +210,9 @@ android {
         versionName = appVersion
         ndk { abiFilters += "arm64-v8a" }
         buildConfigField("String", "ENGINE", "\"$engine\"")
+        buildConfigField("String", "SOURCE_COMMIT", "\"${buildSource.commit}\"")
+        buildConfigField("boolean", "SOURCE_MODIFIED", "${buildSource.modified}")
+        buildConfigField("String", "NATIVE_COMMIT", "\"$nativeCommit\"")
     }
     // The version CI installs; worklet/bare-kit.sh builds against the newest one.
     ndkVersion = "29.0.14206865"

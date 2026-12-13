@@ -1,7 +1,9 @@
 import peartube.buildlogic.NativeEngineTask
+import peartube.buildlogic.nativeEngineCommit
 import peartube.buildlogic.registerNativeEngine
 import peartube.buildlogic.releaseSigning
 import peartube.buildlogic.resolveCargo
+import peartube.buildlogic.sourceRevision
 import java.security.MessageDigest
 import javax.inject.Inject
 
@@ -26,6 +28,13 @@ require(engine == "js" || engine == "rust") { "peartube.engine must be js or rus
 val nativeLocal = providers.gradleProperty("peartube.nativeLocal").orNull
 val nativePrebuilt = providers.gradleProperty("peartube.nativePrebuilt").orNull
 val targetAbi = providers.gradleProperty("peartube.abi").orNull ?: "arm64-v8a"
+// Account > About this build: the commit and engine this APK was built from.
+val buildSource = sourceRevision(checkout)
+val nativeCommit = nativeEngineCommit(
+    engine,
+    nativeLock,
+    localNative = listOf(nativeLocal, nativePrebuilt).any { !it.isNullOrBlank() },
+)
 require(targetAbi == "arm64-v8a" || targetAbi == "armeabi-v7a") {
     "peartube.abi must be arm64-v8a or armeabi-v7a, not $targetAbi"
 }
@@ -178,6 +187,9 @@ android {
         versionName = appVersion
         ndk { abiFilters += targetAbi }
         buildConfigField("String", "ENGINE", "\"$engine\"")
+        buildConfigField("String", "SOURCE_COMMIT", "\"${buildSource.commit}\"")
+        buildConfigField("boolean", "SOURCE_MODIFIED", "${buildSource.modified}")
+        buildConfigField("String", "NATIVE_COMMIT", "\"$nativeCommit\"")
     }
     ndkVersion = "29.0.14206865"
 

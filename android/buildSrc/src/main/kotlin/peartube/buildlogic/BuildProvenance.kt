@@ -1,0 +1,39 @@
+package peartube.buildlogic
+
+import org.gradle.api.Project
+import java.io.File
+
+/** The commit a build comes from. [commit] is empty when git or the repository is missing; the apps show "unknown". */
+class SourceRevision(val commit: String, val modified: Boolean)
+
+private val SHORT_HASH = Regex("^[0-9a-f]{7,40}$")
+
+/**
+ * Reads [dir]'s commit with git: a 9-character hash, and whether the tree has changes (edits or untracked files
+ * that are not ignored). The tree counts as modified when git cannot say it is clean. Without git or a repository
+ * the build still succeeds, with an empty commit. Only the hash and the flag leave this function, never paths.
+ */
+fun Project.sourceRevision(dir: File): SourceRevision {
+    fun git(vararg args: String): String? = runCatching {
+        val run = providers.exec { spec ->
+            spec.workingDir = dir
+            spec.commandLine("git", "--no-optional-locks", *args)
+            spec.isIgnoreExitValue = true
+        }
+        if (run.result.get().exitValue == 0) run.standardOutput.asText.get().trim() else null
+    }.getOrNull()
+
+    val commit = git("rev-parse", "--short=9", "HEAD")?.takeIf { SHORT_HASH.matches(it) }
+        ?: return SourceRevision("", false)
+    return SourceRevision(commit, git("status", "--porcelain")?.isEmpty() != true)
+}
+
+/**
+ * The peartube-native commit the Rust engine links: native.lock's `commit` (9 characters), "local" for a build from
+ * a local checkout, stack or prebuilt library (its commit is not the pinned one), and empty for the JS engine.
+ */
+fun nativeEngineCommit(engine: String, nativeLock: Map<*, *>, localNative: Boolean): String = when {
+    engine != "rust" -> ""
+    localNative -> "local"
+    else -> (nativeLock["commit"] as? String)?.take(9).orEmpty()
+}

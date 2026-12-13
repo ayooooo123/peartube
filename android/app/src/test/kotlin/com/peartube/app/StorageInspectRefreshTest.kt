@@ -11,6 +11,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import org.junit.Assert.assertEquals
 import org.junit.Test
@@ -49,7 +50,7 @@ class StorageInspectRefreshTest {
             h.shows(900L)
             h.idle()
             h.inspection.request() // user taps Inspect Storage again
-            withTimeoutOrNull(5_000) { h.started(2).await() } // it has read the totals from before the clear
+            withTimeout(5_000) { h.started(2).await() } // it has read the totals from before the clear
             h.disk.set(100L) // Clear Cache frees space
             h.inspection.refreshIfShown() // and asks for a fresh breakdown
             assertEquals(
@@ -58,7 +59,7 @@ class StorageInspectRefreshTest {
                 h.inspection.breakdown.value,
             )
             h.gate(2).complete(Unit)
-            withTimeoutOrNull(5_000) { h.started(3).await() } // the replacement read is held
+            withTimeout(5_000) { h.started(3).await() } // the replacement read is held
             assertEquals(
                 "while the replacement read waits, no totals from before the clear show or copy",
                 null,
@@ -84,11 +85,11 @@ class StorageInspectRefreshTest {
         val h = Harness(held = setOf(1, 2))
         try {
             h.inspection.request() // first Inspect Storage tap: nothing is shown yet
-            withTimeoutOrNull(5_000) { h.started(1).await() } // it has read the totals from before the clear
+            withTimeout(5_000) { h.started(1).await() } // it has read the totals from before the clear
             h.disk.set(100L)
             h.inspection.refreshIfShown() // Clear Cache ends while the first inspection is in flight
             h.gate(1).complete(Unit)
-            withTimeoutOrNull(5_000) { h.started(2).await() } // the replacement read is held
+            withTimeout(5_000) { h.started(2).await() } // the replacement read is held
             assertEquals(
                 "while the replacement read waits, no totals from before the clear show or copy",
                 null,

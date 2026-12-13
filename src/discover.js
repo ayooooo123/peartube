@@ -74,7 +74,6 @@ export function createDiscover({
 }) {
   const store = createDiscoverStore({
     storage,
-    maxCreators: MAX_CREATORS,
     isVaultConfigured,
     isVaultLocked,
     encryptAtRest,

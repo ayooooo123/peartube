@@ -76,7 +76,7 @@ function accountCtx(storage) {
       swarmClosed: false,
       swarm: {
         join(topic) {
-          if (ctx.net.swarmClosed) throw new Error('Swarm closed')
+          assert.equal(ctx.net.swarmClosed, false, 'must not join a closed swarm')
           joins.push(topic)
           return { destroy: async () => {} }
         }

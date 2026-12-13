@@ -91,8 +91,15 @@ const byText = text => ns => ns.find(n => n.text === text)
 const byDesc = desc => ns => ns.find(n => n.desc === desc)
 const byTextRegex = re => ns => ns.find(n => re.test(n.text))
 
+// Start the test package's own launcher activity. Never use monkey: it re-enables system auto-rotate.
 function launchApp () {
-  shell(`monkey -p ${pkg} -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1`)
+  const resolved = shell(`cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER ${pkg}`)
+  const component = resolved.trim().split('\n').at(-1).trim()
+  if (!component.startsWith(`${pkg}/`) || !/^[\w.]+\/[\w.$]+$/.test(component)) {
+    throw new Error(`Refusing to launch: the launcher activity of ${pkg} resolved to ${JSON.stringify(component)}`)
+  }
+  const started = shell(`am start -W -n ${component}`)
+  if (/^Error/m.test(started)) throw new Error(`am start failed for ${component}: ${started.trim()}`)
 }
 
 function seedOnboardingCompleted () {

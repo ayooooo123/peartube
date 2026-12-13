@@ -10,7 +10,9 @@ import kotlinx.coroutines.launch
 /**
  * Inspect Storage: runs [read] one at a time on the IO dispatcher and shows its result in [breakdown],
  * or its failure in [error]. [busy] is true while a read is in flight. A request during a read starts
- * one more read after it, so the last result reads the disk after the last request.
+ * one more read after it, so the last result reads the disk after the last request. A clear drops the
+ * shown totals at once, and a read that a clear overlapped never shows its result: the read that the
+ * clear queued replaces it.
  */
 class StorageInspection(
     private val scope: CoroutineScope,
@@ -20,6 +22,8 @@ class StorageInspection(
     val busy = MutableStateFlow(false)
     val error = MutableStateFlow<String?>(null)
     private val again = AtomicBoolean(false)
+    private val lock = Any()
+    private var clears = 0L // guarded by lock
 
     fun request() {
         // Mark before the busy check: a read that ends after a failed check still sees the mark.
@@ -28,8 +32,10 @@ class StorageInspection(
         again.set(false)
         error.value = null
         scope.launch(Dispatchers.IO) {
+            val clearsBefore = synchronized(lock) { clears }
             try {
-                breakdown.value = read()
+                val result = read()
+                synchronized(lock) { if (clears == clearsBefore) breakdown.value = result }
             } catch (e: Exception) {
                 // A failed replacement read must not leave older totals beside its error. Only a read
                 // whose own scope ended keeps them; a timeout inside the read still fails it.
@@ -44,6 +50,11 @@ class StorageInspection(
 
     /** After Clear Cache or a drop of staged copies: inspects again while a breakdown is shown or loading. */
     fun refreshIfShown() {
-        if (busy.value || breakdown.value != null) request()
+        if (!busy.value && breakdown.value == null) return
+        synchronized(lock) {
+            clears++
+            breakdown.value = null
+        }
+        request()
     }
 }

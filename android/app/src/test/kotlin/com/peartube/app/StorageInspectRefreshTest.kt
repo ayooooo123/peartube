@@ -43,7 +43,7 @@ class StorageInspectRefreshTest {
 
     @Test
     fun clearThatEndsDuringInspectionShowsFreedTotals() = runBlocking {
-        val h = Harness(held = setOf(2))
+        val h = Harness(held = setOf(2, 3))
         try {
             h.inspection.request() // an earlier inspection is on screen
             h.shows(900L)
@@ -52,14 +52,28 @@ class StorageInspectRefreshTest {
             withTimeoutOrNull(5_000) { h.started(2).await() } // it has read the totals from before the clear
             h.disk.set(100L) // Clear Cache frees space
             h.inspection.refreshIfShown() // and asks for a fresh breakdown
+            assertEquals(
+                "the totals from before the clear leave the screen when the clear ends",
+                null,
+                h.inspection.breakdown.value,
+            )
             h.gate(2).complete(Unit)
+            withTimeoutOrNull(5_000) { h.started(3).await() } // the replacement read is held
+            assertEquals(
+                "while the replacement read waits, no totals from before the clear show or copy",
+                null,
+                h.inspection.breakdown.value,
+            )
+            h.gate(3).complete(Unit)
 
             h.shows(100L)
+            h.idle()
             assertEquals(
                 "Inspect Storage shows the totals after the clear",
                 100L,
                 h.inspection.breakdown.value?.corestoreDiskBytes,
             )
+            assertEquals(3, h.reads.get())
         } finally {
             h.scope.cancel()
         }
@@ -67,20 +81,29 @@ class StorageInspectRefreshTest {
 
     @Test
     fun clearThatEndsDuringFirstInspectionShowsFreedTotals() = runBlocking {
-        val h = Harness(held = setOf(1))
+        val h = Harness(held = setOf(1, 2))
         try {
             h.inspection.request() // first Inspect Storage tap: nothing is shown yet
-            withTimeoutOrNull(5_000) { h.started(1).await() }
+            withTimeoutOrNull(5_000) { h.started(1).await() } // it has read the totals from before the clear
             h.disk.set(100L)
             h.inspection.refreshIfShown() // Clear Cache ends while the first inspection is in flight
             h.gate(1).complete(Unit)
+            withTimeoutOrNull(5_000) { h.started(2).await() } // the replacement read is held
+            assertEquals(
+                "while the replacement read waits, no totals from before the clear show or copy",
+                null,
+                h.inspection.breakdown.value,
+            )
+            h.gate(2).complete(Unit)
 
             h.shows(100L)
+            h.idle()
             assertEquals(
                 "the first inspection ends with the totals after the clear",
                 100L,
                 h.inspection.breakdown.value?.corestoreDiskBytes,
             )
+            assertEquals(2, h.reads.get())
         } finally {
             h.scope.cancel()
         }

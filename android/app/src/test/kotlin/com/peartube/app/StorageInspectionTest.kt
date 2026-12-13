@@ -133,7 +133,7 @@ class StorageInspectionTest {
             h.disk.set(100L)
             h.inspection.request()
             withTimeoutOrNull(5_000) { h.started(2).await() }
-            h.inspection.refreshIfShown() // a clear ends while the read is in flight
+            h.inspection.request() // user taps again while the read is in flight, which queues one more read
             h.scope.cancel() // the app's scope ends during the read
             h.idle()
             delay(200) // a read after cancellation would start within this window

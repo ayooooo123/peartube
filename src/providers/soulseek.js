@@ -664,6 +664,7 @@ export function createSoulseekPlugin({
         fileIndex: j.fileIndex || 1,
         error: j.error || null,
         note: j.note || null,
+        ...(j.saved ? { saved: true } : {}),
         transientFailure: Boolean(meta.transientFailure),
         autoResumes: Number(meta.autoResumes) || 0
       })
@@ -723,6 +724,11 @@ export function createSoulseekPlugin({
         entry.status !== 'announcing'
       )
         continue
+      // A saved album whose library write still ran at close: the next import adds its files; a new download would
+      // place a second copy.
+      const saved = Boolean(entry.saved)
+      const closedWhileSaving = saved && status === 'queued'
+      if (closedWhileSaving) status = 'failed'
 
       let diskBytes = 0
       if (status !== 'done' && existsSync(workDir)) {
@@ -775,8 +781,11 @@ export function createSoulseekPlugin({
         listenPort: 0,
         bytes,
         total: entry.total ?? albumTotal,
-        error: entry.error || null,
+        error: closedWhileSaving
+          ? 'The app closed before the file reached the library. The next import adds it.'
+          : entry.error || null,
         ...(entry.note ? { note: entry.note } : {}),
+        ...(saved ? { saved: true } : {}),
         ...(status === 'done' ? { size: bytes, sha256s: [] } : {}),
         cancelled: false,
         progressAt: now
@@ -1122,27 +1131,47 @@ export function createSoulseekPlugin({
       if (placeAndScan)
         finalScan = await placeAndScan(place, ctx, { cancelled: () => closed || job.cancelled })
       else place()
-      // The files are saved; a channel write past its limit (src/mirror.js `scanFolder`) adds them when it lands.
-      if (finalScan?.failed?.some((f) => f.pending))
-        job.note = 'Saved. The track appears in your library soon.'
-
-      Object.assign(job, {
-        status: 'done',
-        size: completedBytes,
-        bytes: completedBytes,
-        total: completedBytes,
-        sha256s: (finalScan?.items || [])
-          .filter((it) => placed.has(it.file) && it.rel === `${folderName}/${it.file}`)
-          .map((it) => it.sha256)
-      })
-      saveJobs()
-      onchange?.()
+      const mine = (it) => placed.has(it.file) && it.rel === `${folderName}/${it.file}`
+      const shas = (finalScan?.items || []).filter(mine).map((it) => it.sha256)
+      const finish = (sha256s) => {
+        Object.assign(job, {
+          status: 'done',
+          error: null,
+          size: completedBytes,
+          bytes: completedBytes,
+          total: completedBytes,
+          sha256s
+        })
+        saveJobs()
+        onchange?.()
+      }
+      // The files are saved, but a channel write ran past its limit (src/mirror.js `scanFolder`). The job is not done
+      // until that write lands: it shows the reason meanwhile. A failed write leaves the file for the next import.
+      const pending = (finalScan?.late || []).filter(mine)
+      if (pending.length) {
+        Object.assign(job, { phase: 'importing', saved: true, error: pending[0].error })
+        saveJobs()
+        onchange?.()
+        Promise.all(pending.map((it) => it.written)).then((ops) => {
+          if (closed || job.cancelled || job.status !== 'announcing') return
+          if (ops.every(Boolean)) return finish([...shas, ...ops.map((op) => op.sha256)])
+          // `saved`: a Retry would download the files again and place a second copy beside them.
+          Object.assign(job, {
+            status: 'failed',
+            phase: 'failed',
+            error: 'Adding to the library failed. The file is saved, and the next import adds it.'
+          })
+          saveJobs()
+          onchange?.()
+        })
+      } else finish(shas)
       return {
         jobId,
         folder: folderName,
         files: downloaded.length,
         bytes: completedBytes,
         ingested: finalScan?.ingested || 0,
+        ...(pending.length ? { pending: pending.length } : {}),
         items: finalScan?.items || [],
         ...(single
           ? {
@@ -1331,7 +1360,7 @@ export function createSoulseekPlugin({
     const waiting = rest.status === 'queued' || rest.status === 'transferring'
     return {
       ...rest,
-      ...(persistJobs && rest.status === 'failed' ? { retryable: true } : {}),
+      ...(persistJobs && rest.status === 'failed' && !rest.saved ? { retryable: true } : {}),
       idleMs: waiting ? Date.now() - progressAt : null
     }
   }
@@ -1380,7 +1409,7 @@ export function createSoulseekPlugin({
     const j = jobs.get(jobId)
     const meta = jobMeta.get(jobId)
     if (!j || !meta) return null
-    if (j.status !== 'failed' || meta.activeRunner) return publicSlskJob(j)
+    if (j.status !== 'failed' || j.saved || meta.activeRunner) return publicSlskJob(j)
     Object.assign(j, {
       status: 'queued',
       phase: 'queued',

@@ -1,7 +1,8 @@
 // A Soulseek mirror whose files were saved sat at "Saving" with a full bar for good when its library write never
-// returned: the import (src/mirror.js `scanFolder` -> `ingestStream`) awaited node.append() with no limit. The mirror
-// must finish in bounded time, a scan while that write still runs must not put the file a second time, and the write
-// must add the track once it lands.
+// returned: the import (src/mirror.js `scanFolder` -> `ingestStream`) awaited node.append() with no limit. The job
+// must show why within bounded time, must not claim "done" before the track is in the library, and must not
+// download the album again. A write that lands finishes the job; one that fails, or never lands before the app
+// closes, leaves the saved file for the next import.
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs'
@@ -12,6 +13,12 @@ import { createNode } from '../src/index.js'
 import { createMirrorHost } from '../src/mirror.js'
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+async function until(ok, what, ms = 10_000) {
+  const end = Date.now() + ms
+  while (!(await ok()) && Date.now() < end) await sleep(25)
+  assert.ok(await ok(), what)
+}
 
 const u32le = (n) => {
   const b = Buffer.allocUnsafe(4)
@@ -34,7 +41,8 @@ function buildFlac(tags) {
   return Buffer.concat([enc('fLaC'), header, comment, payload])
 }
 
-// The addon surface the provider uses: logged in, and every download completes with a tagged track.
+// The addon surface the provider uses. A download of `@@m\Artist\<Album> (<Year>)\<NN> - <Title>.flac` completes
+// with those tags, so each album lands in its own folder.
 const fakeAddon = () => ({
   Soulseek: class {
     state() {
@@ -53,12 +61,13 @@ const fakeAddon = () => ({
       return []
     }
 
-    async download(_user, _filename, dest, onProgress) {
-      onProgress({ phase: 'transferring', bytes: 50, total: 100, speed: 5000, queue: null })
-      writeFileSync(
-        dest,
-        buildFlac({ TRACKNUMBER: '1', TITLE: 'One', ALBUM: 'Album', ARTIST: 'Artist' })
+    async download(_user, filename, dest, onProgress) {
+      const [, album, year, track, title] = filename.match(
+        /\\([^\\]+) \((\d{4})\)\\(\d+) - ([^\\]+)\.flac$/
       )
+      onProgress({ phase: 'transferring', bytes: 50, total: 100, speed: 5000, queue: null })
+      const tags = { TRACKNUMBER: track, TITLE: title, ALBUM: album, ARTIST: 'Artist', DATE: year }
+      writeFileSync(dest, buildFlac(tags))
       return { path: dest, size: statSync(dest).size }
     }
 
@@ -67,8 +76,8 @@ const fakeAddon = () => ({
 })
 
 test(
-  'a mirror whose library write stalls finishes, and the write adds the track once it lands',
-  { timeout: 120_000 },
+  'a mirror whose library write stalls stays open with its reason until the track is in the library',
+  { timeout: 180_000 },
   async (t) => {
     const dir = mkdtempSync(join(tmpdir(), 'slsk-stall-'))
     const storage = join(dir, 'storage')
@@ -76,75 +85,126 @@ test(
     for (const d of [storage, watchDir]) mkdirSync(d, { recursive: true })
     const testnet = await createTestnet(3)
     const node = await createNode({ storage, bootstrap: testnet.bootstrap })
-    let release = null
-    const gate = new Promise((resolve) => {
-      release = resolve
-    })
+
+    // The node as the mirror sees it. `hold`: a write waits until the test releases it (or never). `fail`: a write
+    // fails after the limit. `pass`: writes go straight through.
+    let mode = 'hold'
     const held = []
-    const writes = []
-    // The node as the mirror sees it: every channel write waits until the test lets it through.
     const stalling = Object.create(node)
     stalling.append = (op) => {
-      held.push(op)
-      const write = gate.then(() => node.append(op))
-      writes.push(write)
-      return write
+      if (mode === 'pass') return node.append(op)
+      const entry = { op }
+      held.push(entry)
+      if (mode === 'fail')
+        return sleep(600).then(() => Promise.reject(new Error('Vault is locked')))
+      entry.write = new Promise((resolve) => {
+        entry.release = resolve
+      }).then(() => node.append(op))
+      return entry.write
     }
-    const mirror = await createMirrorHost({
-      node: stalling,
-      storage,
-      acquirer: null,
-      watchDir,
-      pollIntervalMs: 0,
-      announceTimeoutMs: 200,
-      slskUser: 'alice',
-      slskPass: 'secret',
-      soulseekOpts: { loadAddon: async () => fakeAddon() }
-    })
+    const host = () =>
+      createMirrorHost({
+        node: stalling,
+        storage,
+        acquirer: null,
+        watchDir,
+        pollIntervalMs: 0,
+        announceTimeoutMs: 200,
+        slskUser: 'alice',
+        slskPass: 'secret',
+        soulseekOpts: { persistJobs: true, loadAddon: async () => fakeAddon() }
+      })
+    let mirror = await host()
     t.after(async () => {
-      release()
       await mirror.close()
       await node.close()
       await testnet.destroy()
       rmSync(dir, { recursive: true, force: true })
     })
 
-    let limit = null
-    const res = await Promise.race([
-      mirror.mirrorProvider('soulseek', {
-        username: 'bob',
-        files: [{ filename: '@@m\\Artist\\Album (2001)\\01 - One.flac', size: 100 }],
-        wait: true
-      }),
-      new Promise((_resolve, reject) => {
-        limit = setTimeout(
-          () => reject(new Error('the mirror never finished: its library write holds it')),
-          20_000
-        )
-      })
-    ]).finally(() => clearTimeout(limit))
-    const job = mirror.listProviderJobs().find((j) => j.jobId === res.jobId)
-    assert.equal(job.status, 'done')
-    assert.match(job.note, /appears in your library soon/)
+    const inLibrary = async (op) => (await node.search(null)).some((e) => e.sha256 === op.sha256)
+    const mirrorAlbum = async (album) => {
+      let limit = null
+      const res = await Promise.race([
+        mirror.mirrorProvider('soulseek', {
+          username: 'bob',
+          files: [{ filename: `@@m\\Artist\\${album} (2001)\\01 - One.flac`, size: 100 }],
+          wait: true
+        }),
+        new Promise((_resolve, reject) => {
+          limit = setTimeout(
+            () => reject(new Error('the mirror never answered: its library write holds it')),
+            20_000
+          )
+        })
+      ]).finally(() => clearTimeout(limit))
+      return res.jobId
+    }
+    const job = (jobId) => mirror.getProviderJob(jobId)
+
+    // 1. The write stalls, then lands.
+    const first = await mirrorAlbum('First')
     assert.equal(held.length, 1, 'the import wrote the track once')
-
+    assert.equal(job(first).status, 'announcing', 'not done while the track is not in the library')
+    assert.equal(job(first).phase, 'importing')
+    assert.match(job(first).error, /took over 1 s/)
+    await sleep(1_000)
+    assert.equal(
+      job(first).status,
+      'announcing',
+      'still open, still not done, after five times the limit'
+    )
+    assert.equal(job(first).retryable, undefined, 'a Retry would download the album a second time')
     assert.equal(
       (await mirror.run('watch-dir')).ingested,
       0,
-      'a scan while the write runs does not put the file again'
+      'a scan while the write runs does not put it again'
     )
     assert.equal(held.length, 1)
-
-    release()
-    await Promise.all(writes)
-    const listed = async () => (await node.search(null)).some((e) => e.sha256 === held[0].sha256)
-    for (let i = 0; i < 100 && !(await listed()); i++) await sleep(50)
-    assert.ok(await listed(), 'the late write adds the track to the library')
+    held[0].release()
+    await until(() => job(first).status === 'done', 'the late write finishes the job')
+    assert.equal(job(first).error, null)
+    assert.deepEqual(job(first).sha256s, [held[0].op.sha256])
+    assert.ok(await inLibrary(held[0].op), 'and the track is in the library')
     assert.equal(
       (await mirror.run('watch-dir')).ingested,
       0,
-      'and the file is recorded, so no scan imports it again'
+      'the file is recorded: no scan imports it again'
     )
-    assert.equal(held.length, 1)
+
+    // 2. The write fails after the limit: the job fails without a Retry that downloads again, and the next import adds
+    // the saved file.
+    mode = 'fail'
+    const second = await mirrorAlbum('Second')
+    await until(() => job(second).status === 'failed', 'a failed late write fails the job')
+    assert.match(job(second).error, /next import adds it/)
+    assert.equal(job(second).retryable, undefined)
+    assert.equal(
+      mirror.retryProviderJob(second).status,
+      'failed',
+      'Retry does not download it again'
+    )
+    mode = 'pass'
+    const secondImport = await mirror.run('watch-dir')
+    assert.equal(secondImport.ingested, 1, 'the next import adds the saved file')
+    assert.ok(await inLibrary(secondImport.items[0]))
+
+    // 3. The write never lands before the app closes: after a restart the job says so, offers no Retry that
+    // downloads again, and the next import adds the saved file.
+    mode = 'hold'
+    const third = await mirrorAlbum('Third')
+    assert.equal(job(third).status, 'announcing')
+    await mirror.close()
+    mode = 'pass'
+    mirror = await host()
+    assert.equal(job(third).status, 'failed')
+    assert.match(job(third).error, /closed before the file reached the library/)
+    assert.equal(job(third).retryable, undefined)
+    // The reopened host imports on start, so this run may find the folder busy or the file already added.
+    const neverLanded = held.at(-1).op
+    await until(async () => {
+      await mirror.run('watch-dir')
+      return inLibrary(neverLanded)
+    }, 'the next import adds the file whose write never landed')
   }
 )

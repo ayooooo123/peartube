@@ -614,6 +614,7 @@ export async function createMirrorHost({
       let scanned = 0
       const ingested = []
       const failed = []
+      const late = []
       for (const f of files) {
         const { rel, dir: album, full, st } = f
         if (closed) break
@@ -668,16 +669,13 @@ export async function createMirrorHost({
               })
               .catch((lateErr) => logger.warn('mirror late ledger save failed:', lateErr?.message))
               .finally(() => lateWrites.delete(key))
+            late.push({ file: basename(rel), rel, error: err.message, written: err.late })
           }
-          failed.push({
-            file: basename(rel),
-            rel,
-            error: err?.message || String(err),
-            ...(err?.late ? { pending: true } : {})
-          })
+          failed.push({ file: basename(rel), rel, error: err?.message || String(err) })
         }
       }
-      return { scanned, ingested: ingested.length, failed, items: ingested }
+      // `late`: files whose channel write still runs; `written` settles with the op once it lands, or null.
+      return { scanned, ingested: ingested.length, failed, items: ingested, late }
     } finally {
       scanningWatchDir = false
     }

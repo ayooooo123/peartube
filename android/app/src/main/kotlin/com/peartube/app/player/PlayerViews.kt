@@ -72,7 +72,7 @@ class PlayerHost(private val activity: Activity) {
     private var readPosition = Long.MIN_VALUE
     // Bumped whenever the picture changes, so a read-back of the last one is dropped.
     private var generation = 0
-    private var backgroundAudio = false
+    private val drain = VideoDrain()
     private var backgroundAudioListener: ((Boolean) -> Unit)? = null
     private var pipMode = false
     private var miniMode = false
@@ -105,22 +105,28 @@ class PlayerHost(private val activity: Activity) {
         if (destroyed || hiddenForBackgroundAudio == hidden) return
         hiddenForBackgroundAudio = hidden
         if (hidden) {
-            setBackgroundAudio(true)
+            publish(drain.hide())
         }
         views?.takeUnless { it.closing }?.setBackgroundAudioHidden(hidden, if (hasFrame) frame else null)
+        if (!hidden) {
+            publish(drain.reveal())
+        }
     }
 
     /** Observes whether the video surface is absent in background audio mode; fires immediately with current state. */
     fun setBackgroundAudioListener(listener: ((Boolean) -> Unit)?) {
         backgroundAudioListener = listener
-        listener?.invoke(backgroundAudio)
+        listener?.invoke(drain.audioOnly)
     }
 
-    internal fun setBackgroundAudio(enabled: Boolean) {
-        if (backgroundAudio != enabled) {
-            backgroundAudio = enabled
-            backgroundAudioListener?.invoke(enabled)
-        }
+    internal fun setBackgroundAudio(enabled: Boolean) = publish(drain.set(enabled))
+
+    internal fun videoSurfaceBound() = publish(drain.surfaceBound())
+
+    internal fun videoSurfaceLost() = publish(drain.surfaceLost())
+
+    private fun publish(changed: Boolean) {
+        if (changed) backgroundAudioListener?.invoke(drain.audioOnly)
     }
 
     /** Requests fresh views; old ones stay attached until native retirement is proved. */
@@ -133,7 +139,7 @@ class PlayerHost(private val activity: Activity) {
         val interactive = runCatching {
             activity.getSystemService(PowerManager::class.java)?.isInteractive != false
         }.getOrDefault(true)
-        setBackgroundAudio(hiddenForBackgroundAudio || !interactive)
+        publish(drain.reset(hiddenForBackgroundAudio || !interactive))
         forgetPicture()
         beginRetirement()
         advance()
@@ -294,7 +300,7 @@ class PlayerHost(private val activity: Activity) {
         miniMode = false
         miniCornerRadiusPx = 0f
         hiddenForBackgroundAudio = false
-        setBackgroundAudio(false)
+        publish(drain.reset(false))
         stopVsyncSampling()
         restoreDisplayMode()
         beginRetirement()
@@ -718,7 +724,7 @@ private class SurfaceCallback(
         // Switch the native player into background audio-only drain mode BEFORE retiring the
         // SurfaceView so MediaCodec releases cleanly while AAudio plays with zero buffering.
         if (role == 1 && !closed) {
-            host.setBackgroundAudio(true)
+            host.videoSurfaceLost()
         }
         retire(abandonReceipt = false, forced = true)
     }
@@ -751,7 +757,7 @@ private class SurfaceCallback(
                     val error = NativePlayer.surfaceRegistrationError(id)
                     if (error == null) {
                         if (role == 1) {
-                            host.setBackgroundAudio(false)
+                            host.videoSurfaceBound()
                         }
                         return
                     }

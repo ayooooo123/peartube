@@ -1,6 +1,6 @@
 // Rumble ubit listing, channel, search, and watch-enrichment helpers shared by discover.js and discover-video.js.
 import b4a from 'b4a'
-import { parseRumbleSearchHtml } from './providers/rumble-search.js'
+import { parseRumbleSearchHtml } from './providers/rumble.js'
 import { RUMBLE_CHALLENGE_ERROR, isCloudflareChallenge } from './discover-channels.js'
 import { acquireIdFor, asText, metaContent, parseRssItems } from './discover-feeds.js'
 

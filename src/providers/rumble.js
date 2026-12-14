@@ -10,6 +10,7 @@ import b4a from 'b4a'
 import { MAX_TITLE, MEDIA_FILE } from '../protocol.js'
 import { albumKey } from '../tags.js'
 import { RUMBLE_SEARCH_CAP, parseRumbleSearchHtml } from './rumble-search.js'
+export { RUMBLE_SEARCH_CAP, parseRumbleDuration, parseRumbleSearchHtml } from './rumble-search.js'
 import {
   createSaveJobs,
   downloadProgress,

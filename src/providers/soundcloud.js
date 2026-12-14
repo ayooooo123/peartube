@@ -19,6 +19,11 @@ import {
   extractScriptUrls,
   normalizeSoundcloudResults
 } from './soundcloud-search.js'
+export {
+  SOUNDCLOUD_BITRATE,
+  SOUNDCLOUD_SEARCH_CAP,
+  normalizeSoundcloudResults
+} from './soundcloud-search.js'
 import {
   createSaveJobs,
   downloadProgress,

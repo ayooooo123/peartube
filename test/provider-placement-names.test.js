@@ -11,10 +11,69 @@ import fs, {
 import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { createRumblePlugin, rumbleRelease } from '../src/providers/rumble.js'
-import { createSoundcloudPlugin, soundcloudRelease } from '../src/providers/soundcloud.js'
+import * as rumble from '../src/providers/rumble.js'
+import * as soundcloud from '../src/providers/soundcloud.js'
 import { ALBUM_PIN, MIRRORED_LIST } from '../src/providers/staging.js'
 import { createYoutubePlugin, youtubeRelease } from '../src/providers/youtube.js'
+
+const { createRumblePlugin, rumbleRelease } = rumble
+const { createSoundcloudPlugin, soundcloudRelease } = soundcloud
+
+// Other modules import the search parsing from rumble.js and soundcloud.js. A namespace import gives `undefined` for
+// a missing export, so a lost export fails an assertion here, not the load of this file.
+test('rumble.js exports the Rumble search parsing', () => {
+  assert.equal(rumble.RUMBLE_SEARCH_CAP, 20)
+  assert.equal(typeof rumble.parseRumbleDuration, 'function')
+  assert.equal(typeof rumble.parseRumbleSearchHtml, 'function')
+  assert.equal(rumble.parseRumbleDuration('1:02:03'), 3723)
+  const html =
+    '<li class="video-listing-entry"><a href="/v7j0tou-a.html"><h3>A &amp; B</h3></a>' +
+    '<span class="duration">4:05</span></li>'
+  assert.deepEqual(rumble.parseRumbleSearchHtml(html), [
+    {
+      title: 'A & B',
+      channel: null,
+      length: 245,
+      rumbleId: 'v7j0tou',
+      url: 'https://rumble.com/v7j0tou-a.html',
+      thumbnail: '/v1/providers/rumble/thumb/v7j0tou',
+      video: true
+    }
+  ])
+})
+
+test('soundcloud.js exports the SoundCloud search parsing', () => {
+  assert.equal(soundcloud.SOUNDCLOUD_SEARCH_CAP, 20)
+  assert.equal(soundcloud.SOUNDCLOUD_BITRATE, 128)
+  assert.equal(typeof soundcloud.normalizeSoundcloudResults, 'function')
+  const data = {
+    collection: [
+      {
+        id: 123,
+        title: 'Song',
+        permalink_url: 'https://soundcloud.com/a/song',
+        user: { username: 'Artist' },
+        duration: 61000
+      }
+    ]
+  }
+  assert.deepEqual(soundcloud.normalizeSoundcloudResults(data), [
+    {
+      title: 'Song',
+      artist: 'Artist',
+      length: 61,
+      size: null,
+      bitrate: 128,
+      sample_rate: null,
+      bit_depth: null,
+      lossy: true,
+      trackId: '123',
+      url: 'https://soundcloud.com/a/song',
+      channel: 'Artist',
+      thumbnail: '/v1/providers/soundcloud/thumb/123'
+    }
+  ])
+})
 
 const album = { artist: 'Artist', album: 'Album' }
 const titled = (extra) =>

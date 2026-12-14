@@ -538,14 +538,19 @@ test(
     assert.match(job.error, /closed before the file reached the library/)
     assert.equal(job.retryable, undefined)
     assert.equal(files('Halt').length, 2)
-    const first = own.op.sha256
-    assert.ok(await inLibrary(first))
+    // Each track's sha256 from its saved file, by name.
+    const halt = readdirSync(watchDir).find((d) => d.includes('Halt'))
+    const savedSha = (name) => digest(readFileSync(join(watchDir, halt, name)))
+    const [one, two] = [savedSha('01 - One.flac'), savedSha('02 - Two.flac')]
+    assert.equal(own.op.sha256, one, 'the write that landed at the close was the first track')
+    assert.ok(await inLibrary(one))
     // The reopened host imports on start, so one run may find the folder busy or the track already added.
     await until(async () => {
       await mirror.run('watch-dir')
-      return ctl.appends.length === 5 && inLibrary(ctl.appends[4].sha256)
+      return inLibrary(two)
     }, 'the next import adds the second track')
-    assert.ok(![first, otherSha].includes(ctl.appends[4].sha256), 'it is the second track')
+    assert.equal(ctl.appends.length, 5)
+    assert.equal(ctl.appends[4].sha256, two, 'the one write after the restart is the second track')
     assert.equal((await mirror.run('watch-dir')).ingested, 0, 'and adds it once')
     assert.equal(files('Halt').length, 2)
   }

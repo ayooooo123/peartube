@@ -1,6 +1,6 @@
 // What every source provider shares about the staging (import) folder: how an album folder is named and pinned, and
 // how the files a relay put there itself are told from the owner's.
-import { existsSync } from 'node:fs'
+import { existsSync, readdirSync } from 'node:fs'
 import { basename, extname, join } from 'node:path'
 import { readJsonState, writeJsonState } from '../state-file.js'
 
@@ -27,15 +27,41 @@ export function nameTaken(path) {
 // The last numbered name that `freePath` tries: `<stem> (999)<ext>`.
 const LAST_FREE_NUMBER = 999
 
-// `<dir>/<name>`, or `<stem> (2)<ext>` up to `<stem> (999)<ext>` when that name is taken (`nameTaken`): a mirror never
-// overwrites a file already there, or pairs with a sidecar already there. `taken`: paths already given to other files
-// of the same placement, which are not on disk yet. Throws (`EEXIST`) when every one of those names is taken.
+// The key by which a case-insensitive or normalization-insensitive volume (APFS, HFS+, NTFS, exFAT) can compare two
+// names: `Clip` and `clip`, or `Café` in NFC and in NFD, can be one file there. Two names with one key are never given
+// to two files, on any host.
+const nameKey = (path) => path.toUpperCase().toLowerCase().normalize('NFC')
+
+// The keys of the paths in `taken` and of the names in `dir` (none when `dir` is not made yet).
+function takenKeys(dir, taken) {
+  const keys = new Set()
+  for (const path of taken || []) keys.add(nameKey(path))
+  let names = []
+  try {
+    names = readdirSync(dir)
+  } catch (err) {
+    if (err?.code !== 'ENOENT') throw err
+  }
+  for (const n of names) keys.add(nameKey(join(dir, n)))
+  return keys
+}
+
+// `<dir>/<name>`, or `<stem> (2)<ext>` up to `<stem> (999)<ext>` when that name is taken: a mirror never overwrites a
+// file already there, or pairs with a sidecar already there. A name is taken when its key (`nameKey`) or the key of
+// its sidecar (`<name>.json`) is the key of a name in `dir` or of a path in `taken`, or when `nameTaken` finds it.
+// `taken`: paths already given to other files of the same placement, which are not on disk yet. Throws (`EEXIST`)
+// when every one of those names is taken.
 export function freePath(dir, name, taken = null) {
+  return firstFree(dir, name, takenKeys(dir, taken))
+}
+
+function firstFree(dir, name, keys) {
   const ext = extname(name)
   const stem = basename(name, ext)
   for (let n = 1; n <= LAST_FREE_NUMBER; n++) {
     const candidate = join(dir, n === 1 ? name : `${stem} (${n})${ext}`)
-    if (!taken?.has(candidate) && !nameTaken(candidate)) return candidate
+    const key = nameKey(candidate)
+    if (!keys.has(key) && !keys.has(`${key}.json`) && !nameTaken(candidate)) return candidate
   }
   throw Object.assign(
     new Error(
@@ -46,12 +72,13 @@ export function freePath(dir, name, taken = null) {
 }
 
 // A free path in `dir` for each of `names`, all chosen before the first file moves: two files never get the same
-// name, and a folder with no free name for one file fails the placement before it places any file.
+// name or two names with one key, and a folder with no free name for one file fails the placement before it places
+// any file.
 export function freePaths(dir, names) {
-  const taken = new Set()
+  const keys = takenKeys(dir, null)
   return names.map((name) => {
-    const dst = freePath(dir, name, taken)
-    taken.add(dst)
+    const dst = firstFree(dir, name, keys)
+    keys.add(nameKey(dst))
     return dst
   })
 }

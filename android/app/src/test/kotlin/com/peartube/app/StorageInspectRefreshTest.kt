@@ -10,8 +10,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
@@ -44,6 +44,9 @@ class StorageInspectRefreshTest {
             withTimeoutOrNull(5_000) { inspection.breakdown.first { it?.corestoreDiskBytes == bytes } }
 
         suspend fun idle() = withTimeoutOrNull(5_000) { inspection.busy.first { !it } }
+
+        /** After [scope] is cancelled: waits until none of its coroutines, reads included, is left. */
+        suspend fun ended() = withTimeoutOrNull(5_000) { scope.coroutineContext.job.join() }
     }
 
     @Test
@@ -147,6 +150,7 @@ class StorageInspectRefreshTest {
     @Test
     fun heldFollowUpAfterClearDoesNotKeepOlderTotals() = runBlocking {
         val h = Harness(held = setOf(2))
+        val inMutation = CompletableDeferred<Unit>()
         val mutation = CompletableDeferred<Unit>()
         val followUp = CompletableDeferred<Unit>()
         try {
@@ -156,13 +160,16 @@ class StorageInspectRefreshTest {
             val clear = launch {
                 h.inspection.mutate(
                     mutation = {
+                        inMutation.complete(Unit)
                         mutation.await()
                         h.disk.set(100L)
                     },
                     followUp = { followUp.await() },
                 )
             }
-            delay(200) // a read that started before the mutation ended would start within this window
+            assertNotNull("the mutation starts", withTimeoutOrNull(5_000) { inMutation.await() })
+            // request() sets busy before it returns, so a read asked for before the mutation shows here.
+            assertEquals("no read is asked for while the mutation runs", false, h.inspection.busy.value)
             assertEquals("no read starts while the mutation runs", 1, h.reads.get())
             mutation.complete(Unit)
             assertNotNull("replacement read 2 starts", withTimeoutOrNull(5_000) { h.started(2).await() }) // the replacement read starts while the follow-up waits
@@ -277,7 +284,7 @@ class StorageInspectRefreshTest {
             assertNotNull("the clear starts", withTimeoutOrNull(5_000) { inMutation.await() })
             h.scope.cancel() // the app's scope ends during the clear
             clear.join()
-            delay(200) // a read after cancellation would start within this window
+            assertNotNull("the app's scope ends", h.ended())
             assertEquals("no read starts after the app's scope ends", 1, h.reads.get())
             assertEquals(false, h.inspection.busy.value)
             assertEquals(900L, h.inspection.breakdown.value?.corestoreDiskBytes)
@@ -301,7 +308,7 @@ class StorageInspectRefreshTest {
                 },
                 followUp = {},
             )
-            delay(200) // a read after cancellation would start within this window
+            assertNotNull("the app's scope ends", h.ended())
             assertEquals("no read starts after the app's scope ends", 1, h.reads.get())
             assertEquals(false, h.inspection.busy.value)
             assertEquals(900L, h.inspection.breakdown.value?.corestoreDiskBytes)

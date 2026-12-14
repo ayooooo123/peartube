@@ -9,8 +9,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.job
+import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
 import org.junit.Assert.assertEquals
@@ -41,6 +42,18 @@ class StorageInspectionTest {
             withTimeoutOrNull(5_000) { inspection.breakdown.first { it?.corestoreDiskBytes == bytes } }
 
         suspend fun idle() = withTimeoutOrNull(5_000) { inspection.busy.first { !it } }
+
+        /** Waits until no read runs: a read that ends launches the next one before it completes. */
+        suspend fun settled() = withTimeoutOrNull(5_000) {
+            while (true) {
+                val running = scope.coroutineContext.job.children.toList()
+                if (running.isEmpty()) break
+                running.joinAll()
+            }
+        }
+
+        /** After [scope] is cancelled: waits until none of its coroutines, reads included, is left. */
+        suspend fun ended() = withTimeoutOrNull(5_000) { scope.coroutineContext.job.join() }
     }
 
     @Test
@@ -53,7 +66,7 @@ class StorageInspectionTest {
             h.gate(1).complete(Unit)
             h.shows(900L)
             h.idle()
-            delay(200) // a stray second read would start within this window
+            assertNotNull("every read ends", h.settled())
             assertEquals(900L, h.inspection.breakdown.value?.corestoreDiskBytes)
             assertEquals(null, h.inspection.error.value)
             assertEquals(1, h.reads.get())
@@ -67,7 +80,7 @@ class StorageInspectionTest {
         val h = Harness()
         try {
             h.inspection.refreshIfShown()
-            delay(200)
+            assertNotNull("every read ends", h.settled())
             assertEquals(0, h.reads.get())
             assertEquals(null, h.inspection.breakdown.value)
             assertEquals(false, h.inspection.busy.value)
@@ -137,7 +150,7 @@ class StorageInspectionTest {
             h.inspection.request() // user taps again while the read is in flight, which queues one more read
             h.scope.cancel() // the app's scope ends during the read
             h.idle()
-            delay(200) // a read after cancellation would start within this window
+            assertNotNull("the app's scope ends", h.ended())
             assertEquals(false, h.inspection.busy.value)
             assertEquals(900L, h.inspection.breakdown.value?.corestoreDiskBytes)
             assertEquals(2, h.reads.get())

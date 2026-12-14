@@ -156,6 +156,127 @@ class AudioStreamBalancerTest {
                 candDurationSec = 332,
             ),
         )
+        // Bandcamp matches with the strict artist field. Must reject short titles with extra words,
+        // 1-word substitutions, and part/Roman numeral mismatches.
+        assertFalse(
+            bandcampMatches(
+                targetArtist = "Edward Sharpe",
+                targetTitle = "Home",
+                candArtist = "Edward Sharpe",
+                candTitle = "Take Me Home Tonight",
+                candDurationSec = 220,
+            ),
+        )
+        assertFalse(
+            bandcampMatches(
+                targetArtist = "Daft Punk",
+                targetTitle = "One More Time",
+                candArtist = "Daft Punk",
+                candTitle = "One More Night",
+                candDurationSec = 220,
+            ),
+        )
+        assertFalse(
+            bandcampMatches(
+                targetArtist = "Mike Linden",
+                targetTitle = "Paper Planes",
+                candArtist = "Mike Linden",
+                candTitle = "Paper Planes II: 1903",
+                candDurationSec = 349,
+            ),
+        )
+        assertFalse(
+            bandcampMatches(
+                targetArtist = "Mike Linden",
+                targetTitle = "Paper Planes I: Kites",
+                candArtist = "Mike Linden",
+                candTitle = "Paper Planes II: 1903",
+                candDurationSec = 349,
+            ),
+        )
+        // Contraction "I'm" must not be mistaken for Roman numeral Part I.
+        assertTrue(
+            bandcampMatches(
+                targetArtist = "Jason Mraz",
+                targetTitle = "I'm Yours",
+                candArtist = "Jason Mraz",
+                candTitle = "Im Yours",
+                candDurationSec = 242,
+            ),
+        )
+        // Artist tokens cannot satisfy missing title tokens; strict artist field rejects tribute/different bands.
+        assertFalse(
+            bandcampMatches(
+                targetArtist = "System of a Down",
+                targetTitle = "System",
+                candArtist = "System of a Down",
+                candTitle = "Toxicity",
+                candDurationSec = 219,
+            ),
+        )
+        assertFalse(
+            bandcampMatches(
+                targetArtist = "Tool",
+                targetTitle = "Schism",
+                candArtist = "Tool Shed",
+                candTitle = "Schism",
+                candDurationSec = 406,
+            ),
+        )
+        for (variant in listOf(
+            "Chop Suey (Acoustic)",
+            "Chop Suey (Live at Reading)",
+            "Chop Suey (Cover)",
+            "Chop Suey (Demo)",
+            "Chop Suey (8-Bit Lullaby)",
+        )) {
+            assertFalse(
+                "Expected rejection for $variant",
+                bandcampMatches(
+                    targetArtist = "System of a Down",
+                    targetTitle = "Chop Suey!",
+                    candArtist = "System of a Down",
+                    candTitle = variant,
+                    candDurationSec = 210,
+                ),
+            )
+        }
+        // Duration mismatch guard rejects wildly different track runtimes when expected duration is known.
+        assertFalse(
+            bandcampMatches(
+                targetArtist = "Mike Linden",
+                targetTitle = "Paper Planes II: 1903",
+                candArtist = "Mike Linden",
+                candTitle = "Paper Planes II: 1903",
+                candDurationSec = 110,
+                expectedDurationSec = 349,
+            ),
+        )
+    }
+
+    /** True when a one-track Bandcamp page by [candArtist] resolves for the target track. */
+    private fun bandcampMatches(
+        targetArtist: String,
+        targetTitle: String,
+        candArtist: String,
+        candTitle: String,
+        candDurationSec: Int,
+        expectedDurationSec: Int = 0,
+    ): Boolean {
+        val track = org.json.JSONObject()
+            .put("title", candTitle)
+            .put("duration", candDurationSec)
+            .put("file", org.json.JSONObject().put("mp3-128", "https://t4.bcbits.com/stream/track"))
+        val page = org.json.JSONObject()
+            .put("artist", candArtist)
+            .put("trackinfo", org.json.JSONArray().put(track))
+        val html = """<html><head><script data-tralbum="${page.toString().replace("&", "&amp;").replace("\"", "&quot;")}"></script></head></html>"""
+        return ExternalDiscoveryApi.parseBandcampTralbumStream(
+            pageHtml = html,
+            targetArtist = targetArtist,
+            targetTitle = targetTitle,
+            expectedDurationSec = expectedDurationSec,
+        ) != null
     }
 
     @Test
@@ -315,6 +436,20 @@ class AudioStreamBalancerTest {
             targetTitle = "Completely Different Song",
         )
         assertEquals(null, missing)
+
+        // Must return null when artist metadata is blank (never substitute targetArtist).
+        val noArtistHtml = """<html><head><script data-tralbum="${
+            """{"artist":"","trackinfo":[{"title":"Paper Planes II: 1903","duration":349.135,"file":{"mp3-128":"https://t4.bcbits.com/stream/1903"}}]}"""
+                .replace("\"", "&quot;")
+        }"></script></head></html>"""
+        assertEquals(
+            null,
+            ExternalDiscoveryApi.parseBandcampTralbumStream(
+                pageHtml = noArtistHtml,
+                targetArtist = "Mike Linden",
+                targetTitle = "Paper Planes II: 1903",
+            ),
+        )
     }
 
     @Test

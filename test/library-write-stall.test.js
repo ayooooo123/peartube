@@ -456,6 +456,101 @@ test(
   }
 )
 
+// A Soulseek album whose import stopped at a close after its first track was saved as done with that track alone,
+// and the restart showed it as done: the second track was not in the library, and no job said so.
+test(
+  'a Soulseek album whose import stops at a close after its first track is not done, and the restart says so',
+  { timeout: 120_000 },
+  async (t) => {
+    const { ctl, host, storage, watchDir, inLibrary } = await setup(t)
+    const slsk = () =>
+      host({
+        slskUser: 'alice',
+        slskPass: 'secret',
+        soulseekOpts: { persistJobs: true, loadAddon: async () => fakeAddon() }
+      })
+    // The save's answer, or the error it ends with.
+    const save = (mirror, album) =>
+      within(
+        mirror
+          .mirrorProvider('soulseek', {
+            username: 'bob',
+            files: ['01 - One', '02 - Two'].map((name) => ({
+              filename: `@@m\\Artist\\${album} (2001)\\${name}.flac`,
+              size: 100
+            })),
+            wait: true
+          })
+          .catch((err) => err),
+        20_000
+      )
+    const files = (album) =>
+      readdirSync(watchDir)
+        .filter((d) => d.includes(album))
+        .flatMap((d) => readdirSync(join(watchDir, d)).filter((f) => f.endsWith('.flac')))
+    let mirror = await slsk()
+
+    // Control: with no close, the album is done with both tracks.
+    const whole = await save(mirror, 'Whole')
+    assert.ok(whole?.jobId, 'the save answered')
+    const done = mirror.getProviderJob(whole.jobId)
+    assert.equal(done.status, 'done')
+    assert.equal(ctl.appends.length, 2)
+    assert.deepEqual([...done.sha256s].sort(), ctl.appends.map((op) => op.sha256).sort())
+
+    // Another album's file with the name of the second track: the same import writes it first, and it is not this
+    // save's.
+    const other = join(watchDir, 'Artist - Aaa (2001)', '02 - Two.flac')
+    mkdirSync(dirname(other), { recursive: true })
+    writeFileSync(
+      other,
+      buildFlac({ TRACKNUMBER: '2', TITLE: 'Other', ALBUM: 'Aaa', ARTIST: 'Artist', DATE: '2001' })
+    )
+    const otherSha = digest(readFileSync(other))
+
+    // The host closes while the first track's write runs; that write lands, and the import stops before the second.
+    ctl.mode = 'hold'
+    const halted = save(mirror, 'Halt')
+    let own = null
+    await until(() => {
+      for (const e of ctl.held)
+        if (e.op.sha256 === otherSha) e.release()
+        else own = e
+      return own
+    }, 'the first track write started')
+    const closing = mirror.close()
+    own.release()
+    await closing
+    assert.ok(await halted, 'the save ended')
+    assert.ok(await inLibrary(otherSha), 'the other file landed in the same import')
+    assert.equal(ctl.appends.length, 4, 'the import stopped before the second track')
+    const entry = JSON.parse(readFileSync(join(storage, 'soulseek-jobs.json'), 'utf8')).jobs.find(
+      (j) => j.items.some((it) => it.filename.includes('Halt'))
+    )
+    assert.notEqual(entry?.status, 'done', 'the saved job is not done')
+
+    // After the restart, the job says the album did not reach the library, offers no Retry that downloads again,
+    // and both saved files stay; the next import adds the second track once.
+    ctl.mode = 'pass'
+    mirror = await slsk()
+    const job = mirror.getProviderJob(entry.id)
+    assert.equal(job.status, 'failed')
+    assert.match(job.error, /closed before the file reached the library/)
+    assert.equal(job.retryable, undefined)
+    assert.equal(files('Halt').length, 2)
+    const first = own.op.sha256
+    assert.ok(await inLibrary(first))
+    // The reopened host imports on start, so one run may find the folder busy or the track already added.
+    await until(async () => {
+      await mirror.run('watch-dir')
+      return ctl.appends.length === 5 && inLibrary(ctl.appends[4].sha256)
+    }, 'the next import adds the second track')
+    assert.ok(![first, otherSha].includes(ctl.appends[4].sha256), 'it is the second track')
+    assert.equal((await mirror.run('watch-dir')).ingested, 0, 'and adds it once')
+    assert.equal(files('Halt').length, 2)
+  }
+)
+
 test(
   'a YouTube save whose library write is slow is imported once the write lands, not reported as failed',
   {

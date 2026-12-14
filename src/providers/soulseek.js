@@ -1317,7 +1317,11 @@ export function createSoulseekPlugin({
         })
       else place()
       const mine = (it) => placed.has(it.file) && it.rel === `${folderName}/${it.file}`
-      const shas = (finalScan?.items || []).filter(mine).map((it) => it.sha256)
+      // A placed file counts only on evidence: this import's write of it landed (with the sha256 of the bytes
+      // written), or the ledger records it from an earlier import (src/providers/save-jobs.js `finishSave`).
+      const wrote = new Map((finalScan?.items || []).filter(mine).map((it) => [it.file, it.sha256]))
+      const recorded = finalScan?.recorded
+      const shaOf = (name) => wrote.get(name) ?? recorded?.(`${folderName}/${name}`) ?? null
       const finish = (sha256s) => {
         Object.assign(job, {
           status: 'done',
@@ -1336,10 +1340,24 @@ export function createSoulseekPlugin({
         placed.size === 1
           ? `The track was not added to the library: ${reason}. The file is saved, and the next import tries it again.`
           : `${count} of ${placed.size} tracks were not added to the library: ${reason}. The files are saved, and the next import tries them again.`
-      const refused = (finalScan?.failed || []).filter(mine)
       // The files are saved, but a channel write ran past its limit (src/mirror.js `scanFolder`). The job is not done
       // until that write lands: it shows the reason meanwhile.
       const pending = (finalScan?.late || []).filter(mine)
+      const open = new Set(
+        [...(finalScan?.failed || []), ...pending].filter(mine).map((it) => it.file)
+      )
+      // A placed file with no evidence is not in the library: the import stopped before it (at a close), or another
+      // write of that path still ran. It fails the job as a refused file does; at a close, the job is kept for the
+      // restart, which reports it.
+      const missed = recorded ? [...placed].filter((n) => !open.has(n) && !shaOf(n)) : []
+      const refused = [
+        ...(finalScan?.failed || []).filter(mine),
+        ...missed.map((file) => ({ file, error: 'the import did not reach it' }))
+      ]
+      const shas = [...placed]
+        .filter((n) => !open.has(n))
+        .map(shaOf)
+        .filter(Boolean)
       if (pending.length) {
         Object.assign(job, { phase: 'importing', error: pending[0].error })
         saveJobs()

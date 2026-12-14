@@ -355,13 +355,16 @@ export function createAcquirer(
 
   // While announces and downloads both wait, free slots alternate between the two kinds. Two stalled announces that
   // take turns cannot hold one slot from a queued download for good, and a long queue cannot hold it from an announce.
+  // Among ready announces, the one that came due first (the lowest `retryAt`) goes first: two that never land cannot
+  // take every turn from a third.
   let announcedLast = false
   function next() {
     const now = Date.now()
     while (!closed && running.size < concurrency) {
-      const announcing = jobs.find(
-        (j) => !running.has(j) && j.status === 'announcing' && !(j.retryAt > now)
-      )
+      let announcing = null
+      for (const j of jobs)
+        if (!running.has(j) && j.status === 'announcing' && !(j.retryAt > now))
+          if (!announcing || (j.retryAt || 0) < (announcing.retryAt || 0)) announcing = j
       const queued = jobs.find((j) => !running.has(j) && j.status === 'queued')
       const job = announcedLast ? queued || announcing : announcing || queued
       if (!job) break

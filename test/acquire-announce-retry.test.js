@@ -46,7 +46,9 @@ function oneSlot(t, records) {
   const settle = () => new Promise((resolve) => setImmediate(resolve))
   // Ends the run that waits on `key` with an error, then lets the acquirer pick the next job.
   const fail = async (key) => {
+    assert.ok(pending.has(key), `${key} runs: ${calls.join(', ')}`)
     pending.get(key).reject(new Error(`${key} failed`))
+    pending.delete(key)
     for (let i = 0; i < 5; i++) await settle()
   }
   return { calls, fail, settle, tick: (ms) => t.mock.timers.tick(ms) }
@@ -67,6 +69,29 @@ test('two stalled announces that take turns leave the one slot to a queued downl
   if (calls.at(-1) === 'append b') await fail('append b')
   assert.ok(calls.includes('put c'), `the queued download ran: ${calls.join(', ')}`)
   assert.deepEqual(calls.slice(0, 2), ['append a', 'put c'], 'right after the first announce')
+})
+
+// Two announces that never land each ended an attempt after the other's 3 s backoff ran out. The first ready announce
+// in the list always got the slot, so the two took every turn, and a third ready announce never ran.
+test('two stalled announces that take turns leave the one slot to a third announce', async (t) => {
+  const { calls, fail, settle, tick } = oneSlot(t, [
+    { jobId: 'a', status: 'announcing' },
+    { jobId: 'b', status: 'announcing' },
+    { jobId: 'c', status: 'announcing' }
+  ])
+  await settle()
+  for (const key of ['append a', 'append b']) {
+    tick(3_100)
+    await fail(key)
+  }
+  assert.deepEqual(
+    calls,
+    ['append a', 'append b', 'append c'],
+    'c goes before a gets a second turn'
+  )
+  tick(3_100)
+  await fail('append c')
+  assert.deepEqual(calls.slice(3), ['append a'], 'then the turns go round again')
 })
 
 test('a long queue of downloads leaves the one slot to an announce whose backoff ran out', async (t) => {

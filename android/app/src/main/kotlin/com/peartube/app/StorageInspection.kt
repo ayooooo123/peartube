@@ -28,6 +28,15 @@ class StorageInspection(
     fun request() {
         // Mark before the busy check: a read that ends after a failed check still sees the mark.
         again.set(true)
+        start()
+    }
+
+    /**
+     * Starts a read unless one is in flight. Only [request] marks [again]: a read that ends and finds
+     * the mark starts the next read through here, so it cannot leave a fresh mark behind after a
+     * request that won the busy check has cleared it, which would start a third read for two requests.
+     */
+    private fun start() {
         if (!busy.compareAndSet(false, true)) return
         again.set(false)
         error.value = null
@@ -43,7 +52,7 @@ class StorageInspection(
                 error.value = e.message ?: "Failed to inspect storage"
             } finally {
                 busy.value = false
-                if (isActive && again.get()) request()
+                if (isActive && again.get()) start()
             }
         }
     }

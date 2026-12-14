@@ -8,7 +8,10 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import org.json.JSONObject
 import java.io.IOException
+import java.net.InetAddress
+import java.net.ServerSocket
 import java.net.URI
 import java.util.concurrent.CopyOnWriteArrayList
 
@@ -88,6 +91,70 @@ class DropThirdPartyAudioFallbackTest {
 
         assertEquals(emptyList<String>(), thirdPartyRequests())
         assertNull(result.getOrNull()?.stream)
+    }
+
+    @Test
+    fun engineDiscoverAudioRequestExcludesThirdPartyTextSearchSources() = runBlocking {
+        val server = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))
+        val requestBodies = CopyOnWriteArrayList<String>()
+        val serverThread = Thread {
+            while (true) {
+                val client = runCatching { server.accept() }.getOrNull() ?: break
+                client.use { socket ->
+                    val input = socket.getInputStream().bufferedReader(Charsets.UTF_8)
+                    var contentLength = 0
+                    while (true) {
+                        val line = input.readLine() ?: break
+                        if (line.isEmpty()) break
+                        if (line.startsWith("Content-Length:", ignoreCase = true)) {
+                            contentLength = line.substringAfter(':').trim().toInt()
+                        }
+                    }
+                    val body = CharArray(contentLength)
+                    var read = 0
+                    while (read < contentLength) {
+                        val n = input.read(body, read, contentLength - read)
+                        if (n < 0) break
+                        read += n
+                    }
+                    requestBodies.add(String(body, 0, read))
+                    // An engine reply that refuses the track, so the resolver stops after the engine call.
+                    val reply = """{"error":"YouTube bot check","networkBlocked":true}""".toByteArray()
+                    socket.getOutputStream().apply {
+                        write(
+                            ("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n" +
+                                "Content-Length: ${reply.size}\r\nConnection: close\r\n\r\n").toByteArray(),
+                        )
+                        write(reply)
+                        flush()
+                    }
+                }
+            }
+        }.apply {
+            isDaemon = true
+            start()
+        }
+        try {
+            ExternalDiscoveryApi.configureLocalMeta("http://127.0.0.1:${server.localPort}", failClosed = false)
+
+            val outcome = ExternalDiscoveryApi.resolveBestAudioStreamOutcome(
+                videoId = "dropFallbk3",
+                artist = "Radiohead",
+                title = "House of Cards",
+                expectedDurationSec = 328,
+            )
+
+            val audioRequest = requestBodies.map { JSONObject(it) }.single { it.optString("videoId") == "dropFallbk3" }
+            val excluded = audioRequest.optJSONArray("excludeSources")
+                ?.let { arr -> (0 until arr.length()).map { arr.getString(it) }.toSet() }
+                .orEmpty()
+            assertEquals(setOf("bandcamp", "soundcloud", "audius", "odysee"), excluded)
+            assertNull(outcome.stream)
+            assertFalse(outcome.errorMessage.isNullOrBlank())
+        } finally {
+            runCatching { server.close() }
+            runCatching { serverThread.join(500) }
+        }
     }
 
     private companion object {

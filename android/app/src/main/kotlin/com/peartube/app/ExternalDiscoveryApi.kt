@@ -1680,6 +1680,14 @@ object ExternalDiscoveryApi {
     private const val CINEMA_DISCOVER_DISK_TTL_MS = 30 * 60_000L
     private const val EXTERNAL_VIDEOS_TTL_MS = 15 * 60_000L
     private const val RESOLVED_AUDIO_TTL_MS = 30 * 60_000L
+
+    /** Text-search audio sources that the engine's `discover.audio` must never use for a track. */
+    private val TEXT_SEARCH_AUDIO_SOURCES = setOf(
+        AudioStreamSource.BANDCAMP,
+        AudioStreamSource.SOUNDCLOUD,
+        AudioStreamSource.AUDIUS,
+        AudioStreamSource.ODYSEE,
+    )
     private const val RADIO_NEXT_TTL_MS = 15 * 60_000L
     private const val YTM_CACHE_TTL_MS = 15 * 60_000L
     private const val YTM_SEARCH_SONGS_PARAMS = "EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D"
@@ -2925,7 +2933,8 @@ object ExternalDiscoveryApi {
                 artist = cleanArtist,
                 title = cleanTitle,
                 durationSec = expectedDurationSec,
-                excludeSources = excludeSources.map { it.id }.toSet(),
+                // Engines older than peartube-native #114 still race these text searches unless excluded.
+                excludeSources = (excludeSources + TEXT_SEARCH_AUDIO_SOURCES).mapTo(HashSet()) { it.id },
                 preferWebm = true,
             ).getOrNull()
             if (engineJson != null) {

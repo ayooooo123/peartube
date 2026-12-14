@@ -39,6 +39,7 @@ const ALLOWED_STORAGE_ENTRIES = new Set([
   'discover.enc',
   'cache-lru.json',
   'kept-copies.json',
+  'deferred-purge.json',
   'pins.json',
   'identity.json',
   'settings.json',
@@ -470,6 +471,7 @@ export async function inspectStorageBreakdown(ctx, { trackersDir = null, castDir
   const rocksdbDeadEstimateBytes =
     rocksdbLiveBytes !== null ? Math.max(0, corestoreDiskBytes - rocksdbLiveBytes) : null
 
+  const deferred = ctx.blobs.deferredPurges?.() ?? null
   const storageSubdirsScan = listDirectSubdirs(storage)
   const trackersDirsScan = trackersDir
     ? listDirectSubdirs(trackersDir, storage)
@@ -509,6 +511,14 @@ export async function inspectStorageBreakdown(ctx, { trackersDir = null, castDir
       name: sanitizeTrackerDirName(d.name, labelState)
     })),
     castDir: castDir ? safeDirStats(castDir) : null,
-    orphanAdoption: ctx.blobs.orphanScanStats?.() ?? null
+    orphanAdoption: ctx.blobs.orphanScanStats?.() ?? null,
+    // Removed media whose purge waits; `blocker` names the check that held it (null: not retried yet).
+    // An unreadable ledger lists nothing and purges nothing; the flag says the list may be incomplete.
+    deferredPurgeLedgerReadable: deferred ? deferred.readable : null,
+    deferredPurges: (deferred?.entries || []).map((d) => ({
+      key: d.hex.slice(0, 12),
+      removedAt: d.at,
+      blocker: d.blocker
+    }))
   }
 }

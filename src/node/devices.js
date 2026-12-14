@@ -1,4 +1,5 @@
 import b4a from 'b4a'
+import { logger } from '#logger'
 import { HEX64, cleanText } from '../protocol.js'
 
 async function readAccountDevices(ctx) {
@@ -102,6 +103,10 @@ export async function revokeDevice(ctx, writerKey, opts = {}) {
     }
     await ctx.account.del(`device:${wHex}`).catch(() => {})
   }
+  // The revoked writer can no longer announce removed media, so a purge it blocked may now be safe.
+  ctx.blobs?.retryDeferredPurges?.().catch((err) => {
+    logger.warn('deferred purge retry after revoke failed:', err?.message || err)
+  })
   ctx.update()
   return res
 }

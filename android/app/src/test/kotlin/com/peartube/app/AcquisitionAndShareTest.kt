@@ -186,6 +186,51 @@ class AcquisitionAndShareTest {
         assertTrue(retryableFailed.retryable)
     }
 
+    // A failed Soulseek job whose files are saved cannot run again: the relay refuses Retry, and the next import adds
+    // the files. The app showed Retry and then "Resuming" for it.
+    @Test
+    fun aSavedFailedJobOffersNoRetryAndARefusedRetryShowsItsReason() {
+        fun job(status: String, saved: Boolean = false, retryable: Boolean = false, plugin: String = "soulseek") =
+            AcquireJob.from(
+                JSONObject().put("jobId", "j").put("plugin", plugin).put("status", status)
+                    .put("error", "The files are saved, and the next import tries them again.")
+                    .apply {
+                        if (saved) put("saved", true)
+                        if (retryable) put("retryable", true)
+                    },
+            )
+        assertFalse(job("failed", saved = true).canRetry)
+        assertTrue(job("failed", retryable = true).canRetry)
+        assertTrue(job("failed").canRetry)
+        assertFalse(job("failed", plugin = "http").canRetry)
+        assertFalse(job("queued").canRetry)
+        assertEquals(
+            "The files are saved, and the next import tries them again.",
+            job("failed", saved = true).retryRefusal(),
+        )
+        assertNull(job("queued").retryRefusal())
+    }
+
+    // Every step after the bytes arrived read "Saving", so a job stuck on its library write looked like a slow save.
+    @Test
+    fun saveStepsShowTheirPhaseAndAStalledWriteShowsItsReason() {
+        fun label(status: String, phase: String? = null, error: String? = null) =
+            AcquireJob.from(
+                JSONObject().put("jobId", "j").put("status", status).apply {
+                    if (phase != null) put("phase", phase)
+                    if (error != null) put("error", error)
+                },
+            ).statusLabel()
+        assertEquals("Adding to library", label("announcing"))
+        assertEquals("Waiting to import", label("announcing", phase = "waiting"))
+        assertEquals("Importing", label("announcing", phase = "importing"))
+        assertEquals(
+            "Retrying: Adding to the library took over 60 s. It keeps trying.",
+            label("announcing", error = "Adding to the library took over 60 s. It keeps trying."),
+        )
+        assertEquals("Saving", label("muxing"))
+    }
+
     @Test
     fun parsesUnifiedSourceSearchResults() {
         val payload = JSONObject()

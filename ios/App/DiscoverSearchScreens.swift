@@ -3096,7 +3096,7 @@ struct AddToLibrarySheet: View {
                         .foregroundStyle(job.isFailed ? PTColor.bad : (job.isDone ? PTColor.ok : PTColor.dim))
                 }
                 Spacer(minLength: 8)
-                if job.isFailed && (job.retryable || job.plugin.lowercased() == "soulseek") {
+                if job.canRetry {
                     Button("Retry") {
                         Task { await model.retryJob(job.jobId) }
                     }

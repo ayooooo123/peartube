@@ -689,7 +689,7 @@ private fun SoulseekActiveDownloadsCard(
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
-                    if (job.isFailed || (job.isActive && (job.isRetrying || job.idleMs >= 15_000L))) {
+                    if (job.canRetry || (job.isActive && (job.isRetrying || job.idleMs >= 15_000L))) {
                         Text(
                             text = "Retry",
                             color = Brand,

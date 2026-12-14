@@ -6,7 +6,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createNodeMethods } from '../worklet/node-methods.js'
 
-function setup(t, { acquireJobs = [], providerJobs = [] }) {
+// `providerJobs`: the jobs of each mirror plugin by name; the stub filters by name as src/mirror.js does.
+function setup(t, { acquireJobs = [], providerJobs = {} }) {
   const storage = mkdtempSync(join(tmpdir(), 'pt-clear-work-'))
   t.after(() => rmSync(storage, { recursive: true, force: true }))
   const part = join(storage, 'youtube-work', 'job-1', 'video.part')
@@ -20,7 +21,14 @@ function setup(t, { acquireJobs = [], providerJobs = [] }) {
     getPeerApi: () => ({
       storage,
       acquirer: { list: () => acquireJobs },
-      state: { mirror: { listProviderJobs: () => providerJobs } }
+      state: {
+        mirror: {
+          listProviderJobs: (names = null) =>
+            Object.entries(providerJobs)
+              .filter(([name]) => !names || names.includes(name))
+              .flatMap(([, jobs]) => jobs)
+        }
+      }
     }),
     ensureCast: async () => null,
     castOnLan: async () => null,
@@ -30,11 +38,15 @@ function setup(t, { acquireJobs = [], providerJobs = [] }) {
 }
 
 for (const [name, jobs] of [
-  ['a running acquire job', { acquireJobs: [{ id: 'a', status: 'running' }] }],
-  ['an acquire job that announces', { acquireJobs: [{ id: 'a', status: 'announcing' }] }],
-  ['a provider save that transfers', { providerJobs: [{ jobId: 'p', status: 'transferring' }] }],
-  ['a queued provider save', { providerJobs: [{ jobId: 'p', status: 'queued' }] }],
-  ['a provider save that announces', { providerJobs: [{ jobId: 'p', status: 'announcing' }] }]
+  [
+    'a YouTube save transfers',
+    { providerJobs: { youtube: [{ jobId: 'p', status: 'transferring' }] } }
+  ],
+  ['a Rumble save is queued', { providerJobs: { rumble: [{ jobId: 'p', status: 'queued' }] } }],
+  [
+    'a SoundCloud save announces',
+    { providerJobs: { soundcloud: [{ jobId: 'p', status: 'announcing' }] } }
+  ]
 ]) {
   test(`Clear Cache keeps the work folders while ${name}`, async (t) => {
     const { methods, part } = setup(t, jobs)
@@ -43,13 +55,16 @@ for (const [name, jobs] of [
   })
 }
 
-test('Clear Cache empties the work folders once every job has ended', async (t) => {
+// Neither of these jobs writes a work folder; a queued Soulseek job is restored after every restart.
+test('Clear Cache empties the work folders while only other jobs are live', async (t) => {
   const { methods, part } = setup(t, {
-    acquireJobs: [
-      { id: 'a', status: 'done' },
-      { id: 'b', status: 'failed' }
-    ],
-    providerJobs: [{ jobId: 'p', status: 'cancelled' }]
+    acquireJobs: [{ id: 'a', status: 'announcing' }],
+    providerJobs: {
+      youtube: [{ jobId: 'y', status: 'done' }],
+      rumble: [{ jobId: 'r', status: 'failed' }],
+      soundcloud: [{ jobId: 's', status: 'cancelled' }],
+      soulseek: [{ jobId: 'q', status: 'queued' }]
+    }
   })
   const res = await methods.clearCache({})
   assert.equal(existsSync(part), false, 'the abandoned partial is gone')

@@ -66,7 +66,7 @@ test(
       storage,
       getConfig: () => ({ enabled: true })
     })
-    let activeJobs = [{ id: 'j1', status: 'running' }]
+    let activeJobs = [{ jobId: 'j1', status: 'transferring' }]
     const methods = createNodeMethods({
       current: async () => node,
       send: () => {},
@@ -74,7 +74,7 @@ test(
       withDownload: (x) => x,
       getPeerApi: () => ({
         storage,
-        acquirer: { list: () => activeJobs },
+        state: { mirror: { listProviderJobs: () => activeJobs } },
         external: { clearCache: () => resolver.clearCache() }
       }),
       ensureCast: async () => null,
@@ -82,7 +82,7 @@ test(
       getStorageContext: () => ({})
     })
 
-    // While an acquire job is running, work dirs stay protected, while torrent-cache and meta caches clear.
+    // While a provider save job runs, work dirs stay protected, while torrent-cache and meta caches clear.
     const firstClear = await methods.clearCache({ key: null })
     assert.ok(
       firstClear.reclaimedBytes >= 64 * 1024,
@@ -106,11 +106,11 @@ test(
     assert.equal(
       existsSync(join(ytWork, 'abandoned.part')),
       true,
-      'active acquire job protects youtube-work'
+      'active provider save protects youtube-work'
     )
     assert.equal(existsSync(join(stagingDir, 'user-download.mkv')), true, 'staging file preserved')
 
-    // Once acquire jobs are idle, clearCache reclaims abandoned work dirs too.
+    // Once provider save jobs are idle, clearCache reclaims abandoned work dirs too.
     activeJobs = []
     const secondClear = await methods.clearCache({ key: null })
     assert.ok(

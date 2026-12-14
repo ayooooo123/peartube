@@ -578,6 +578,8 @@ node --test --test-force-exit test/global-search.e2e.js   # global search: find,
 npm run test:desktop             # Mac worklet E2E: exact bytes, live publish/remove, LAN-only run
 npm run test:cast                # test receiver in its own process, LAN and DHT casts, initiator loss, private-routing TV
 node test/ui.e2e.js              # web UI in headless Brave at 1440×900 and 390×844, light/dark
+npm run e2e:sm                   # state machines: acquire, playback, storage, account, discover, TV (engine flows + JVM tests)
+npm run e2e:sm -- --list         # which flows and test classes each area runs; --area, --lane, --runtime=rust select
 # The phone test needs adb and aapt on PATH. It installs and removes a separate debug app.
 (cd android && ./gradlew -Ppeartube.e2e :app:assembleDebug)
 node android/e2e.mjs --serial <adb serial> --first-run-only

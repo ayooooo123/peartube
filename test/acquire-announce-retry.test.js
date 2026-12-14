@@ -7,6 +7,82 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createAcquirer } from '../src/acquire.js'
 
+// One acquirer with one slot over the given saved jobs. `put` and `append` wait until the test settles them, so each
+// run ends where the test says; Date is mocked, so each announce backoff ends where the test says.
+function oneSlot(t, records) {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 })
+  const jobsFile = join(mkdtempSync(join(tmpdir(), 'peartube-acquire-fair-')), 'jobs.json')
+  writeFileSync(
+    jobsFile,
+    JSON.stringify(
+      records.map(({ jobId, status }, i) => ({
+        jobId,
+        id: `imdb:tt990010${i}`,
+        title: jobId,
+        plugin: 'http-acquire',
+        channel: true,
+        status,
+        created: 1_000_000,
+        ...(status === 'announcing'
+          ? { announce: { type: 'announce', id: jobId, size: 1, sha256: '2'.repeat(64) } }
+          : { source: { url: `https://example.invalid/${jobId}.mp4` } })
+      }))
+    )
+  )
+  const calls = []
+  const pending = new Map()
+  const wait = (key) =>
+    new Promise((resolve, reject) => {
+      calls.push(key)
+      pending.set(key, { resolve, reject })
+    })
+  const node = {
+    closing: false,
+    append: (op) => wait(`append ${op.id}`),
+    put: (meta) => wait(`put ${meta.title}`)
+  }
+  const acq = createAcquirer(node, jobsFile, { concurrency: 1, retryDelay: 0 })
+  t.after(() => acq.close())
+  const settle = () => new Promise((resolve) => setImmediate(resolve))
+  // Ends the run that waits on `key` with an error, then lets the acquirer pick the next job.
+  const fail = async (key) => {
+    pending.get(key).reject(new Error(`${key} failed`))
+    for (let i = 0; i < 5; i++) await settle()
+  }
+  return { calls, fail, settle, tick: (ms) => t.mock.timers.tick(ms) }
+}
+
+test('two stalled announces that take turns leave the one slot to a queued download', async (t) => {
+  const { calls, fail, settle, tick } = oneSlot(t, [
+    { jobId: 'a', status: 'announcing' },
+    { jobId: 'b', status: 'announcing' },
+    { jobId: 'c', status: 'queued' }
+  ])
+  await settle()
+  assert.deepEqual(calls, ['append a'])
+  // Each announce attempt ends after its 3 s backoff of the other one ran out.
+  tick(3_100)
+  await fail('append a')
+  tick(3_100)
+  if (calls.at(-1) === 'append b') await fail('append b')
+  assert.ok(calls.includes('put c'), `the queued download ran: ${calls.join(', ')}`)
+  assert.deepEqual(calls.slice(0, 2), ['append a', 'put c'], 'right after the first announce')
+})
+
+test('a long queue of downloads leaves the one slot to an announce whose backoff ran out', async (t) => {
+  const { calls, fail, settle, tick } = oneSlot(t, [
+    { jobId: 'a', status: 'announcing' },
+    { jobId: 'q1', status: 'queued' },
+    { jobId: 'q2', status: 'queued' }
+  ])
+  await settle()
+  await fail('append a')
+  assert.deepEqual(calls, ['append a', 'put q1'], 'the announce waits out its backoff')
+  tick(3_100)
+  await fail('put q1')
+  assert.deepEqual(calls, ['append a', 'put q1', 'append a'], 'the announce goes before q2')
+})
+
 test('a job left announcing with a future retryAt is announced at once after a restart', async () => {
   const jobsFile = join(mkdtempSync(join(tmpdir(), 'peartube-announce-retry-')), 'jobs.json')
   const announce = {

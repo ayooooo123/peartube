@@ -353,13 +353,19 @@ export function createAcquirer(
     }
   }
 
+  // While announces and downloads both wait, free slots alternate between the two kinds. Two stalled announces that
+  // take turns cannot hold one slot from a queued download for good, and a long queue cannot hold it from an announce.
+  let announcedLast = false
   function next() {
     const now = Date.now()
     while (!closed && running.size < concurrency) {
-      const job =
-        jobs.find((j) => !running.has(j) && j.status === 'announcing' && !(j.retryAt > now)) ||
-        jobs.find((j) => !running.has(j) && j.status === 'queued')
+      const announcing = jobs.find(
+        (j) => !running.has(j) && j.status === 'announcing' && !(j.retryAt > now)
+      )
+      const queued = jobs.find((j) => !running.has(j) && j.status === 'queued')
+      const job = announcedLast ? queued || announcing : announcing || queued
       if (!job) break
+      announcedLast = job === announcing
       run(job).catch((err) => {
         running.delete(job)
         logger.error('acquire job execution failed:', err?.message || err)

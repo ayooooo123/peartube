@@ -1,6 +1,7 @@
 package com.peartube.app.player
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Test
 
 /**
@@ -9,7 +10,32 @@ import org.junit.Test
  * makes that report happen itself.
  */
 class HdrLayerRefreshTest {
-    private val refresh = HdrLayerRefresh()
+    /**
+     * [HdrLayerRefresh], loaded by name: CI proof runs this file against the base revision too,
+     * where the policy is missing, and only an assertion failure there proves the regression.
+     */
+    private class Policy {
+        private val type = runCatching { Class.forName("com.peartube.app.player.HdrLayerRefresh") }.getOrNull()
+        private val target: Any
+        private val sample: java.lang.reflect.Method
+        private val clear: java.lang.reflect.Method
+
+        init {
+            assertNotNull("the player has an HDR layer refresh policy", type)
+            val cls = type!!
+            target = cls.getDeclaredConstructor().newInstance()
+            sample = cls.getMethod("onSample", String::class.java, Long::class.javaPrimitiveType)
+            clear = cls.getMethod("reset")
+        }
+
+        fun onSample(dynamicRange: String?, positionMs: Long): Boolean = sample.invoke(target, dynamicRange, positionMs) as Boolean
+
+        fun reset() {
+            clear.invoke(target)
+        }
+    }
+
+    private val refresh by lazy { Policy() }
 
     /** Positions are state samples; returns the samples that asked for a refresh. */
     private fun refreshesFor(vararg samples: Pair<String?, Long>): List<Pair<String?, Long>> =

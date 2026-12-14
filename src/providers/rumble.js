@@ -10,23 +10,33 @@ import b4a from 'b4a'
 import { MAX_TITLE, MEDIA_FILE } from '../protocol.js'
 import { albumKey } from '../tags.js'
 import { RUMBLE_SEARCH_CAP, parseRumbleSearchHtml } from './rumble-search.js'
-import { createSaveJobs, downloadProgress, failSave, finishSave, placeFiles, skippedNote } from './save-jobs.js'
+import {
+  createSaveJobs,
+  downloadProgress,
+  failSave,
+  finishSave,
+  placeFiles,
+  skippedNote
+} from './save-jobs.js'
 import { safeSegment } from './staging.js'
 
 export const NAME = 'rumble'
 const MAX_TRACKS = 100
 const RUMBLE_ID = /^v[a-z0-9]{2,32}$/i
 
-export function rumbleRelease ({ artist, album, year }) {
-  return `rmb:${createHash('sha256').update(albumKey({ albumArtist: artist, album, year })).digest('hex').slice(0, 20)}`
+export function rumbleRelease({ artist, album, year }) {
+  return `rmb:${createHash('sha256')
+    .update(albumKey({ albumArtist: artist, album, year }))
+    .digest('hex')
+    .slice(0, 20)}`
 }
 
-function asText (body) {
+function asText(body) {
   if (typeof body === 'string') return body
   return body ? b4a.toString(body, 'utf8') : ''
 }
 
-export function createRumblePlugin ({
+export function createRumblePlugin({
   storage,
   stagingRoot = join(storage, 'staging'),
   stagingLabel = 'storage',
@@ -48,20 +58,29 @@ export function createRumblePlugin ({
   const thumbs = new Map()
   const workRoot = join(storage, 'rumble-work')
   // ast-grep-ignore: js-no-empty-catch -- best-effort cleanup of leftover scratch dir at startup
-  if (canSave) try { rmSync(workRoot, { recursive: true, force: true }) } catch {}
+  if (canSave)
+    try {
+      rmSync(workRoot, { recursive: true, force: true })
+    } catch {}
   let closed = false
   let chain = Promise.resolve()
   let lastSearchAt = null
   let lastResultCount = null
   let lastError = null
 
-  const unavailable = () => Object.assign(new Error('Rumble is not available on this device'), { status: 503 })
+  const unavailable = () =>
+    Object.assign(new Error('Rumble is not available on this device'), { status: 503 })
 
-  async function search ({ query, limit = RUMBLE_SEARCH_CAP, timeoutMs = searchTimeoutMs } = {}) {
+  async function search({ query, limit = RUMBLE_SEARCH_CAP, timeoutMs = searchTimeoutMs } = {}) {
     if (!canSearch) throw unavailable()
-    const q = String(query || '').trim().slice(0, 200)
+    const q = String(query || '')
+      .trim()
+      .slice(0, 200)
     if (!q) throw Object.assign(new Error('query is required'), { status: 400 })
-    const cap = Math.max(1, Math.min(RUMBLE_SEARCH_CAP, Math.trunc(Number(limit)) || RUMBLE_SEARCH_CAP))
+    const cap = Math.max(
+      1,
+      Math.min(RUMBLE_SEARCH_CAP, Math.trunc(Number(limit)) || RUMBLE_SEARCH_CAP)
+    )
     const ms = Math.max(1000, Math.min(45_000, Number(timeoutMs) || searchTimeoutMs))
     let candidates
     try {
@@ -72,51 +91,71 @@ export function createRumblePlugin ({
       if (typeof ubitInfo === 'function') {
         try {
           const m = await ubitInfo(url, { timeoutMs: ms })
-          candidates = (Array.isArray(m?.entries) ? m.entries : []).slice(0, cap + 1).map(e => {
-            const rumbleId = String(e.id || '').toLowerCase()
-            if (thumbUrls && e.thumbnail) thumbUrls.set(rumbleId, e.thumbnail)
-            return {
-              title: e.title || rumbleId,
-              channel: e.author || null,
-              length: e.duration ? Math.round(e.duration) : null,
-              uploadDate: e.uploadDate || null,
-              rumbleId,
-              url: e.url,
-              thumbnail: `/v1/providers/rumble/thumb/${rumbleId}`,
-              video: true
-            }
-          }).filter(c => RUMBLE_ID.test(c.rumbleId))
+          candidates = (Array.isArray(m?.entries) ? m.entries : [])
+            .slice(0, cap + 1)
+            .map((e) => {
+              const rumbleId = String(e.id || '').toLowerCase()
+              if (thumbUrls && e.thumbnail) thumbUrls.set(rumbleId, e.thumbnail)
+              return {
+                title: e.title || rumbleId,
+                channel: e.author || null,
+                length: e.duration ? Math.round(e.duration) : null,
+                uploadDate: e.uploadDate || null,
+                rumbleId,
+                url: e.url,
+                thumbnail: `/v1/providers/rumble/thumb/${rumbleId}`,
+                video: true
+              }
+            })
+            .filter((c) => RUMBLE_ID.test(c.rumbleId))
         } catch {
           candidates = []
         }
       }
       if (!candidates.length) {
-        const res = await fetchBytes(url, { timeoutMs: ms, maxBytes: 4 * 1024 * 1024, headers: { accept: 'text/html' } })
+        const res = await fetchBytes(url, {
+          timeoutMs: ms,
+          maxBytes: 4 * 1024 * 1024,
+          headers: { accept: 'text/html' }
+        })
         if (res.status < 200 || res.status >= 300) {
-          throw Object.assign(new Error(`Rumble answered ${res.status}`), { status: res.status === 429 ? 429 : 502 })
+          throw Object.assign(new Error(`Rumble answered ${res.status}`), {
+            status: res.status === 429 ? 429 : 502
+          })
         }
-        candidates = parseRumbleSearchHtml(asText(res.body), { limit: cap + 1, siteOrigin, thumbUrls })
+        candidates = parseRumbleSearchHtml(asText(res.body), {
+          limit: cap + 1,
+          siteOrigin,
+          thumbUrls
+        })
       }
       lastError = null
     } catch (err) {
       lastError = String(err?.message || err).slice(0, 200)
       onchange?.()
-      throw Object.assign(new Error(`Rumble search failed: ${lastError}`), { status: Number(err?.status) || 502 })
+      throw Object.assign(new Error(`Rumble search failed: ${lastError}`), {
+        status: Number(err?.status) || 502
+      })
     }
     lastSearchAt = Date.now()
     lastResultCount = candidates.length
     onchange?.()
-    return { candidates: candidates.slice(0, cap), cap: RUMBLE_SEARCH_CAP, truncated: candidates.length > cap }
+    return {
+      candidates: candidates.slice(0, cap),
+      cap: RUMBLE_SEARCH_CAP,
+      truncated: candidates.length > cap
+    }
   }
 
-  function resolveItemUrl (item) {
-    if (typeof item?.url === 'string' && /^https?:\/\//i.test(item.url.trim())) return item.url.trim()
+  function resolveItemUrl(item) {
+    if (typeof item?.url === 'string' && /^https?:\/\//i.test(item.url.trim()))
+      return item.url.trim()
     const rid = String(item?.rumbleId || '').trim()
     if (RUMBLE_ID.test(rid)) return `${siteOrigin.replace(/\/+$/, '')}/${rid.toLowerCase()}.html`
     return ''
   }
 
-  async function mirror (payload = {}, ctx) {
+  async function mirror(payload = {}, ctx) {
     if (!canSave) throw unavailable()
     const audio = Boolean(payload.audio)
     const yearMatch = /^(1[89]\d{2}|20\d{2})$/.exec(String(payload.year ?? '').trim())
@@ -133,7 +172,8 @@ export function createRumblePlugin ({
       if (hasTracks) {
         artist = safeSegment(payload.artist, '').slice(0, 120)
         album = safeSegment(payload.album, '').slice(0, 120)
-        if (!artist || !album) throw Object.assign(new Error('artist and album are required'), { status: 400 })
+        if (!artist || !album)
+          throw Object.assign(new Error('artist and album are required'), { status: 400 })
         rawItems = payload.tracks
       } else {
         const rawTitle = safeSegment(payload.title, '').slice(0, 120)
@@ -142,21 +182,32 @@ export function createRumblePlugin ({
         album = safeSegment(payload.album || rawTitle, rawTitle).slice(0, 120)
         rawItems = [{ title: rawTitle, url: payload.url, rumbleId: payload.rumbleId, track: 1 }]
       }
-      if (rawItems.length > MAX_TRACKS) throw Object.assign(new Error(`An album takes at most ${MAX_TRACKS} tracks`), { status: 400 })
+      if (rawItems.length > MAX_TRACKS)
+        throw Object.assign(new Error(`An album takes at most ${MAX_TRACKS} tracks`), {
+          status: 400
+        })
       entryId = rumbleRelease({ artist, album, year })
       title = `${artist} · ${album}`.slice(0, MAX_TITLE)
-      folderName = `${safeSegment(`${artist} - ${album}${year ? ` (${year})` : ''}`, 'Album').slice(0, 128).trimEnd()} [Rumble]`
+      folderName = `${safeSegment(`${artist} - ${album}${year ? ` (${year})` : ''}`, 'Album')
+        .slice(0, 128)
+        .trimEnd()} [Rumble]`
     } else {
-      rawItems = Array.isArray(payload.tracks) && payload.tracks.length
-        ? payload.tracks
-        : [{ title: payload.title, url: payload.url, rumbleId: payload.rumbleId }]
+      rawItems =
+        Array.isArray(payload.tracks) && payload.tracks.length
+          ? payload.tracks
+          : [{ title: payload.title, url: payload.url, rumbleId: payload.rumbleId }]
       const primaryTitle = safeSegment(payload.title || rawItems[0]?.title, '').slice(0, 120)
       if (!primaryTitle) throw Object.assign(new Error('title is required'), { status: 400 })
       title = primaryTitle.slice(0, MAX_TITLE)
-      const rid = String(payload.rumbleId || rawItems[0]?.rumbleId || '').trim().toLowerCase()
+      const rid = String(payload.rumbleId || rawItems[0]?.rumbleId || '')
+        .trim()
+        .toLowerCase()
       entryId = RUMBLE_ID.test(rid)
         ? `rmb:${rid}`
-        : `clip:${createHash('sha256').update(resolveItemUrl(rawItems[0]) || title).digest('hex').slice(0, 12)}`
+        : `clip:${createHash('sha256')
+            .update(resolveItemUrl(rawItems[0]) || title)
+            .digest('hex')
+            .slice(0, 12)}`
       folderName = `${safeSegment(primaryTitle, 'Video').slice(0, 128).trimEnd()} [Rumble]`
     }
 
@@ -164,30 +215,60 @@ export function createRumblePlugin ({
     const numbers = new Set()
     for (const [i, t] of rawItems.entries()) {
       const url = resolveItemUrl(t)
-      if (!url) throw Object.assign(new Error(`Item ${i + 1} has no valid URL or rumbleId`), { status: 400 })
+      if (!url)
+        throw Object.assign(new Error(`Item ${i + 1} has no valid URL or rumbleId`), {
+          status: 400
+        })
       const itemTitle = safeSegment(t?.title || title, '').slice(0, 120)
       if (!itemTitle) throw Object.assign(new Error(`Item ${i + 1} has no title`), { status: 400 })
       const given = Math.trunc(Number(t?.track))
       const track = given >= 1 && given <= 999 ? given : i + 1
       if (audio) {
-        if (numbers.has(track)) throw Object.assign(new Error(`Two tracks are numbered ${track}`), { status: 400 })
+        if (numbers.has(track))
+          throw Object.assign(new Error(`Two tracks are numbered ${track}`), { status: 400 })
         numbers.add(track)
       }
-      const rid = String(t?.rumbleId || '').trim().toLowerCase()
+      const rid = String(t?.rumbleId || '')
+        .trim()
+        .toLowerCase()
       items.push({ url, title: itemTitle, track, rumbleId: RUMBLE_ID.test(rid) ? rid : '' })
     }
-    if (!items.length) throw Object.assign(new Error('At least one video is required'), { status: 400 })
+    if (!items.length)
+      throw Object.assign(new Error('At least one video is required'), { status: 400 })
 
-    const fileOf = (item, ext) => audio
-      ? safeSegment(`${String(item.track).padStart(2, '0')} - ${item.title}`, String(item.track).padStart(2, '0')) + ext
-      : safeSegment(item.title, 'Video') + ext
+    const fileOf = (item, ext) =>
+      audio
+        ? safeSegment(
+            `${String(item.track).padStart(2, '0')} - ${item.title}`,
+            String(item.track).padStart(2, '0')
+          ) + ext
+        : safeSegment(item.title, 'Video') + ext
     const defaultExt = audio ? '.m4a' : '.mp4'
     const jobId = randomUUID()
     const job = {
-      jobId, id: entryId, title, plugin: NAME, source: NAME, audio, channel: true, private: false,
-      status: 'queued', phase: 'queued', created: Date.now(), peer: null, queuePlace: null,
-      file: fileOf(items[0], defaultExt), fileIndex: 1, fileCount: items.length, speed: 0,
-      bytes: 0, total: null, error: null, skipped: [], note: null, progressAt: Date.now(),
+      jobId,
+      id: entryId,
+      title,
+      plugin: NAME,
+      source: NAME,
+      audio,
+      channel: true,
+      private: false,
+      status: 'queued',
+      phase: 'queued',
+      created: Date.now(),
+      peer: null,
+      queuePlace: null,
+      file: fileOf(items[0], defaultExt),
+      fileIndex: 1,
+      fileCount: items.length,
+      speed: 0,
+      bytes: 0,
+      total: null,
+      error: null,
+      skipped: [],
+      note: null,
+      progressAt: Date.now(),
       controller: { aborted: false, onabort: null }
     }
     saveJobs.add(job)
@@ -202,7 +283,14 @@ export function createRumblePlugin ({
         let doneBytes = 0
         for (const [i, item] of items.entries()) {
           if (job.controller.aborted || closed) throw new Error('Cancelled')
-          Object.assign(job, { status: 'transferring', phase: 'downloading', file: fileOf(item, defaultExt), fileIndex: i + 1, speed: 0, progressAt: Date.now() })
+          Object.assign(job, {
+            status: 'transferring',
+            phase: 'downloading',
+            file: fileOf(item, defaultExt),
+            fileIndex: i + 1,
+            speed: 0,
+            progressAt: Date.now()
+          })
           onchange?.()
           const outDir = join(workDir, String(i + 1))
           mkdirSync(outDir)
@@ -213,7 +301,10 @@ export function createRumblePlugin ({
               onProgress: downloadProgress(job, doneBytes, onchange)
             })
             const ext = extname(dl.path).toLowerCase()
-            if (!MEDIA_FILE.test(`x${ext}`)) throw new Error(`Rumble sent a file this relay does not import (${ext || 'no extension'})`)
+            if (!MEDIA_FILE.test(`x${ext}`))
+              throw new Error(
+                `Rumble sent a file this relay does not import (${ext || 'no extension'})`
+              )
             const size = statSync(dl.path).size
             if (!size) throw new Error('Rumble sent an empty file')
             got.push({ item, path: dl.path, ext })
@@ -227,9 +318,14 @@ export function createRumblePlugin ({
         }
         if (!got.length) {
           const first = job.skipped[0]
-          throw Object.assign(new Error(items.length === 1
-            ? `Rumble did not send “${first.title}”: ${first.error}`
-            : `Rumble sent none of the ${items.length} items. First reason: ${first.error}`), { status: 502 })
+          throw Object.assign(
+            new Error(
+              items.length === 1
+                ? `Rumble did not send “${first.title}”: ${first.error}`
+                : `Rumble sent none of the ${items.length} items. First reason: ${first.error}`
+            ),
+            { status: 502 }
+          )
         }
         if (job.skipped.length) job.note = skippedNote(job, items.length, 'items')
         const finalDir = join(stagingRoot, folderName)
@@ -237,24 +333,55 @@ export function createRumblePlugin ({
         const place = () => {
           // Audio is an album, pinned to its release. A video is one file, with its id in a `<file>.json` sidecar.
           const pin = audio ? { release: entryId, title, artist } : null
-          const sidecarOf = item => JSON.stringify({ id: item.rumbleId ? `rmb:${item.rumbleId}` : entryId, title: item.title }) + '\n'
-          const files = got.map(g => ({ path: g.path, name: fileOf(g.item, g.ext), sidecar: audio ? null : sidecarOf(g.item) }))
+          const sidecarOf = (item) =>
+            JSON.stringify({
+              id: item.rumbleId ? `rmb:${item.rumbleId}` : entryId,
+              title: item.title
+            }) + '\n'
+          const files = got.map((g) => ({
+            path: g.path,
+            name: fileOf(g.item, g.ext),
+            sidecar: audio ? null : sidecarOf(g.item)
+          }))
           placeFiles({ finalDir, folderName, pin, files, placed })
           job.phase = 'importing'
           onchange?.()
         }
-        Object.assign(job, { status: 'announcing', phase: 'waiting', speed: 0, progressAt: Date.now() })
+        Object.assign(job, {
+          status: 'announcing',
+          phase: 'waiting',
+          speed: 0,
+          progressAt: Date.now()
+        })
         onchange?.()
         let scan = { scanned: 0, ingested: 0, items: [] }
-        if (placeAndScan) scan = await placeAndScan(place, ctx, { cancelled: () => closed || job.controller.aborted })
+        if (placeAndScan)
+          scan = await placeAndScan(place, ctx, {
+            cancelled: () => closed || job.controller.aborted
+          })
         else place()
         const count = items.length
-        return finishSave({ job, scan, placed, folderName, got, fileOf, doneBytes, count, noun: 'items', saved: 'media', onchange })
+        return finishSave({
+          job,
+          scan,
+          placed,
+          folderName,
+          got,
+          fileOf,
+          doneBytes,
+          count,
+          noun: 'items',
+          saved: 'media',
+          onchange
+        })
       } catch (err) {
         throw failSave(job, err, job.controller.aborted || closed, onchange)
       } finally {
         // ast-grep-ignore: js-no-empty-catch -- best-effort cleanup of per-job scratch dir
-        if (workDir) try { rmSync(workDir, { recursive: true, force: true }) } catch {}
+        if (workDir)
+          try {
+            rmSync(workDir, { recursive: true, force: true })
+          } catch {}
       }
     }
 
@@ -265,7 +392,7 @@ export function createRumblePlugin ({
     return { queued: true, job: publicJob(job) }
   }
 
-  function info () {
+  function info() {
     const activeJobs = saveJobs.activeCount()
     return {
       status: !available ? 'unavailable' : 'ready',
@@ -281,16 +408,22 @@ export function createRumblePlugin ({
     }
   }
 
-  async function thumbnail (rumbleId) {
+  async function thumbnail(rumbleId) {
     const id = String(rumbleId || '').toLowerCase()
     const thumbUrl = thumbUrls.get(id)
     if (!fetchBytes || !RUMBLE_ID.test(id) || !thumbUrl) return null
     if (!thumbs.has(id)) {
       const pending = fetchBytes(thumbUrl, { timeoutMs: 8000, maxBytes: 512 * 1024 }).then(
-        res => res.status === 200 && res.body.byteLength && /^image\/(jpeg|webp|png|gif)/i.test(String(res.headers['content-type'] || ''))
-          ? { type: String(res.headers['content-type']).split(';')[0], bytes: res.body }
-          : null,
-        () => { if (thumbs.get(id) === pending) thumbs.delete(id); return null }
+        (res) =>
+          res.status === 200 &&
+          res.body.byteLength &&
+          /^image\/(jpeg|webp|png|gif)/i.test(String(res.headers['content-type'] || ''))
+            ? { type: String(res.headers['content-type']).split(';')[0], bytes: res.body }
+            : null,
+        () => {
+          if (thumbs.get(id) === pending) thumbs.delete(id)
+          return null
+        }
       )
       thumbs.set(id, pending)
       while (thumbs.size > 64) thumbs.delete(thumbs.keys().next().value)
@@ -298,7 +431,7 @@ export function createRumblePlugin ({
     return thumbs.get(id)
   }
 
-  async function stop () {
+  async function stop() {
     closed = true
     saveJobs.abortAll()
     await chain
@@ -307,9 +440,14 @@ export function createRumblePlugin ({
   return {
     name: NAME,
     description: 'Finds videos on Rumble and saves video or audio into the staging folder',
-    async run (payload = {}, ctx) {
+    async run(payload = {}, ctx) {
       if (!available) return { skipped: true, status: 'unavailable' }
-      if (Array.isArray(payload?.tracks) || typeof payload?.url === 'string' || typeof payload?.rumbleId === 'string') return mirror(payload, ctx)
+      if (
+        Array.isArray(payload?.tracks) ||
+        typeof payload?.url === 'string' ||
+        typeof payload?.rumbleId === 'string'
+      )
+        return mirror(payload, ctx)
       if (typeof payload?.query === 'string') return search(payload)
       return { ok: true, ...info() }
     },

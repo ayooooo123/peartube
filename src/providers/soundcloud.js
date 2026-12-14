@@ -19,23 +19,33 @@ import {
   extractScriptUrls,
   normalizeSoundcloudResults
 } from './soundcloud-search.js'
-import { createSaveJobs, downloadProgress, failSave, finishSave, placeFiles, skippedNote } from './save-jobs.js'
+import {
+  createSaveJobs,
+  downloadProgress,
+  failSave,
+  finishSave,
+  placeFiles,
+  skippedNote
+} from './save-jobs.js'
 import { safeSegment } from './staging.js'
 
 export const NAME = 'soundcloud'
 const MAX_TRACKS = 100
 
 // The `sc:` release an album saved from SoundCloud is pinned to: same hash recipe as `album:<hex>` and `yt:<hex>`.
-export function soundcloudRelease ({ artist, album, year }) {
-  return `sc:${createHash('sha256').update(albumKey({ albumArtist: artist, album, year })).digest('hex').slice(0, 20)}`
+export function soundcloudRelease({ artist, album, year }) {
+  return `sc:${createHash('sha256')
+    .update(albumKey({ albumArtist: artist, album, year }))
+    .digest('hex')
+    .slice(0, 20)}`
 }
 
-function asText (body) {
+function asText(body) {
   if (typeof body === 'string') return body
   return body ? b4a.toString(body, 'utf8') : ''
 }
 
-export function createSoundcloudPlugin ({
+export function createSoundcloudPlugin({
   storage,
   stagingRoot = join(storage, 'staging'),
   stagingLabel = 'storage',
@@ -57,7 +67,10 @@ export function createSoundcloudPlugin ({
   const thumbs = new Map()
   const workRoot = join(storage, 'soundcloud-work')
   // ast-grep-ignore: js-no-empty-catch -- best-effort cleanup of leftover scratch dir at startup
-  if (canSave) try { rmSync(workRoot, { recursive: true, force: true }) } catch {}
+  if (canSave)
+    try {
+      rmSync(workRoot, { recursive: true, force: true })
+    } catch {}
   let closed = false
   let chain = Promise.resolve()
   let cachedClientId = null
@@ -65,12 +78,19 @@ export function createSoundcloudPlugin ({
   let lastResultCount = null
   let lastError = null
 
-  const unavailable = () => Object.assign(new Error('SoundCloud is not available on this device'), { status: 503 })
+  const unavailable = () =>
+    Object.assign(new Error('SoundCloud is not available on this device'), { status: 503 })
 
-  async function scrapeClientId (timeoutMs) {
-    const pageRes = await fetchBytes(siteBase, { timeoutMs, maxBytes: 4 * 1024 * 1024, headers: { accept: 'text/html' } })
+  async function scrapeClientId(timeoutMs) {
+    const pageRes = await fetchBytes(siteBase, {
+      timeoutMs,
+      maxBytes: 4 * 1024 * 1024,
+      headers: { accept: 'text/html' }
+    })
     if (pageRes.status < 200 || pageRes.status >= 300) {
-      throw Object.assign(new Error(`SoundCloud homepage answered ${pageRes.status}`), { status: 502 })
+      throw Object.assign(new Error(`SoundCloud homepage answered ${pageRes.status}`), {
+        status: 502
+      })
     }
     const html = asText(pageRes.body)
     const inline = extractClientId(html)
@@ -89,18 +109,24 @@ export function createSoundcloudPlugin ({
     throw Object.assign(new Error('Could not find a SoundCloud client_id'), { status: 502 })
   }
 
-  async function queryApi (q, limit, timeoutMs) {
+  async function queryApi(q, limit, timeoutMs) {
     if (typeof searchTracks === 'function') return searchTracks({ query: q, limit, timeoutMs })
     for (let attempt = 0; attempt < 2; attempt++) {
       if (!cachedClientId) cachedClientId = await scrapeClientId(timeoutMs)
       const url = `${apiBase.replace(/\/+$/, '')}/search/tracks?q=${encodeURIComponent(q)}&client_id=${encodeURIComponent(cachedClientId)}&limit=${limit}`
-      const res = await fetchBytes(url, { timeoutMs, maxBytes: 2 * 1024 * 1024, headers: { accept: 'application/json' } })
+      const res = await fetchBytes(url, {
+        timeoutMs,
+        maxBytes: 2 * 1024 * 1024,
+        headers: { accept: 'application/json' }
+      })
       if ((res.status === 401 || res.status === 403) && attempt === 0) {
         cachedClientId = null
         continue
       }
       if (res.status < 200 || res.status >= 300) {
-        throw Object.assign(new Error(`SoundCloud API answered ${res.status}`), { status: res.status === 429 ? 429 : 502 })
+        throw Object.assign(new Error(`SoundCloud API answered ${res.status}`), {
+          status: res.status === 429 ? 429 : 502
+        })
       }
       try {
         return JSON.parse(asText(res.body))
@@ -111,11 +137,20 @@ export function createSoundcloudPlugin ({
     throw Object.assign(new Error('SoundCloud refused the client_id'), { status: 502 })
   }
 
-  async function search ({ query, limit = SOUNDCLOUD_SEARCH_CAP, timeoutMs = searchTimeoutMs } = {}) {
+  async function search({
+    query,
+    limit = SOUNDCLOUD_SEARCH_CAP,
+    timeoutMs = searchTimeoutMs
+  } = {}) {
     if (!canSearch) throw unavailable()
-    const q = String(query || '').trim().slice(0, 200)
+    const q = String(query || '')
+      .trim()
+      .slice(0, 200)
     if (!q) throw Object.assign(new Error('query is required'), { status: 400 })
-    const cap = Math.max(1, Math.min(SOUNDCLOUD_SEARCH_CAP, Math.trunc(Number(limit)) || SOUNDCLOUD_SEARCH_CAP))
+    const cap = Math.max(
+      1,
+      Math.min(SOUNDCLOUD_SEARCH_CAP, Math.trunc(Number(limit)) || SOUNDCLOUD_SEARCH_CAP)
+    )
     const ms = Math.max(1000, Math.min(45_000, Number(timeoutMs) || searchTimeoutMs))
     let candidates
     try {
@@ -125,15 +160,21 @@ export function createSoundcloudPlugin ({
     } catch (err) {
       lastError = String(err?.message || err).slice(0, 200)
       onchange?.()
-      throw Object.assign(new Error(`SoundCloud search failed: ${lastError}`), { status: Number(err?.status) || 502 })
+      throw Object.assign(new Error(`SoundCloud search failed: ${lastError}`), {
+        status: Number(err?.status) || 502
+      })
     }
     lastSearchAt = Date.now()
     lastResultCount = candidates.length
     onchange?.()
-    return { candidates: candidates.slice(0, cap), cap: SOUNDCLOUD_SEARCH_CAP, truncated: candidates.length > cap }
+    return {
+      candidates: candidates.slice(0, cap),
+      cap: SOUNDCLOUD_SEARCH_CAP,
+      truncated: candidates.length > cap
+    }
   }
 
-  async function mirror (payload = {}, ctx) {
+  async function mirror(payload = {}, ctx) {
     if (!canSave) throw unavailable()
     const isSingle = !Array.isArray(payload.tracks) && typeof payload.url === 'string'
     let artist
@@ -144,21 +185,26 @@ export function createSoundcloudPlugin ({
       if (!singleTitle) throw Object.assign(new Error('title is required'), { status: 400 })
       artist = safeSegment(payload.artist, 'SoundCloud').slice(0, 120)
       album = safeSegment(payload.album || singleTitle, singleTitle).slice(0, 120)
-      raw = [{ trackId: payload.trackId || '', url: payload.url, title: singleTitle, track: 1, disc: 1 }]
+      raw = [
+        { trackId: payload.trackId || '', url: payload.url, title: singleTitle, track: 1, disc: 1 }
+      ]
     } else {
       artist = safeSegment(payload.artist, '').slice(0, 120)
       album = safeSegment(payload.album, '').slice(0, 120)
-      if (!artist || !album) throw Object.assign(new Error('artist and album are required'), { status: 400 })
+      if (!artist || !album)
+        throw Object.assign(new Error('artist and album are required'), { status: 400 })
       raw = Array.isArray(payload.tracks) ? payload.tracks : []
     }
-    if (raw.length > MAX_TRACKS) throw Object.assign(new Error(`An album takes at most ${MAX_TRACKS} tracks`), { status: 400 })
+    if (raw.length > MAX_TRACKS)
+      throw Object.assign(new Error(`An album takes at most ${MAX_TRACKS} tracks`), { status: 400 })
     const yearMatch = /^(1[89]\d{2}|20\d{2})$/.exec(String(payload.year ?? '').trim())
     const year = yearMatch ? yearMatch[1] : ''
     const tracks = []
     const numbers = new Set()
     for (const [i, t] of raw.entries()) {
       const url = typeof t?.url === 'string' ? t.url.trim() : ''
-      if (!/^https?:\/\//i.test(url)) throw Object.assign(new Error(`Track ${i + 1} has no valid URL`), { status: 400 })
+      if (!/^https?:\/\//i.test(url))
+        throw Object.assign(new Error(`Track ${i + 1} has no valid URL`), { status: 400 })
       const title = safeSegment(t.title, '').slice(0, 120)
       if (!title) throw Object.assign(new Error(`Track ${i + 1} has no title`), { status: 400 })
       const givenTrack = Math.trunc(Number(t.track))
@@ -166,22 +212,48 @@ export function createSoundcloudPlugin ({
       const givenDisc = Math.trunc(Number(t.disc))
       const disc = givenDisc >= 1 && givenDisc <= 99 ? givenDisc : 1
       const numKey = `${disc}:${track}`
-      if (numbers.has(numKey)) throw Object.assign(new Error(`Two tracks are numbered ${track}`), { status: 400 })
+      if (numbers.has(numKey))
+        throw Object.assign(new Error(`Two tracks are numbered ${track}`), { status: 400 })
       numbers.add(numKey)
       tracks.push({ trackId: String(t.trackId || ''), url, title, track, disc })
     }
-    if (!tracks.length) throw Object.assign(new Error('tracks must list at least one track'), { status: 400 })
+    if (!tracks.length)
+      throw Object.assign(new Error('tracks must list at least one track'), { status: 400 })
 
     const release = soundcloudRelease({ artist, album, year })
     const albumTitle = `${artist} · ${album}`.slice(0, MAX_TITLE)
-    const folderName = `${safeSegment(`${artist} - ${album}${year ? ` (${year})` : ''}`, 'Album').slice(0, 128).trimEnd()} [SoundCloud]`
-    const fileOf = (t, ext) => safeSegment(`${String(t.track).padStart(2, '0')} - ${t.title}`, String(t.track).padStart(2, '0')) + ext
+    const folderName = `${safeSegment(`${artist} - ${album}${year ? ` (${year})` : ''}`, 'Album')
+      .slice(0, 128)
+      .trimEnd()} [SoundCloud]`
+    const fileOf = (t, ext) =>
+      safeSegment(
+        `${String(t.track).padStart(2, '0')} - ${t.title}`,
+        String(t.track).padStart(2, '0')
+      ) + ext
     const jobId = randomUUID()
     const job = {
-      jobId, id: release, title: albumTitle, plugin: NAME, source: NAME, channel: true, private: false,
-      status: 'queued', phase: 'queued', created: Date.now(), peer: null, queuePlace: null,
-      file: fileOf(tracks[0], '.mp3'), fileIndex: 1, fileCount: tracks.length, speed: 0,
-      bytes: 0, total: null, error: null, skipped: [], note: null, progressAt: Date.now(),
+      jobId,
+      id: release,
+      title: albumTitle,
+      plugin: NAME,
+      source: NAME,
+      channel: true,
+      private: false,
+      status: 'queued',
+      phase: 'queued',
+      created: Date.now(),
+      peer: null,
+      queuePlace: null,
+      file: fileOf(tracks[0], '.mp3'),
+      fileIndex: 1,
+      fileCount: tracks.length,
+      speed: 0,
+      bytes: 0,
+      total: null,
+      error: null,
+      skipped: [],
+      note: null,
+      progressAt: Date.now(),
       controller: { aborted: false, onabort: null }
     }
     saveJobs.add(job)
@@ -196,7 +268,14 @@ export function createSoundcloudPlugin ({
         let doneBytes = 0
         for (const [i, t] of tracks.entries()) {
           if (job.controller.aborted || closed) throw new Error('Cancelled')
-          Object.assign(job, { status: 'transferring', phase: 'downloading', file: fileOf(t, '.mp3'), fileIndex: i + 1, speed: 0, progressAt: Date.now() })
+          Object.assign(job, {
+            status: 'transferring',
+            phase: 'downloading',
+            file: fileOf(t, '.mp3'),
+            fileIndex: i + 1,
+            speed: 0,
+            progressAt: Date.now()
+          })
           onchange?.()
           const outDir = join(workDir, String(i + 1))
           mkdirSync(outDir)
@@ -207,7 +286,10 @@ export function createSoundcloudPlugin ({
               onProgress: downloadProgress(job, doneBytes, onchange)
             })
             const ext = extname(dl.path).toLowerCase()
-            if (!MEDIA_FILE.test(`x${ext}`)) throw new Error(`SoundCloud sent a file this relay does not import (${ext || 'no extension'})`)
+            if (!MEDIA_FILE.test(`x${ext}`))
+              throw new Error(
+                `SoundCloud sent a file this relay does not import (${ext || 'no extension'})`
+              )
             const size = statSync(dl.path).size
             if (!size) throw new Error('SoundCloud sent an empty file')
             got.push({ item: t, path: dl.path, ext })
@@ -221,32 +303,63 @@ export function createSoundcloudPlugin ({
         }
         if (!got.length) {
           const first = job.skipped[0]
-          throw Object.assign(new Error(tracks.length === 1
-            ? `SoundCloud did not send “${first.title}”: ${first.error}`
-            : `SoundCloud sent none of the ${tracks.length} tracks. First reason: ${first.error}`), { status: 502 })
+          throw Object.assign(
+            new Error(
+              tracks.length === 1
+                ? `SoundCloud did not send “${first.title}”: ${first.error}`
+                : `SoundCloud sent none of the ${tracks.length} tracks. First reason: ${first.error}`
+            ),
+            { status: 502 }
+          )
         }
         if (job.skipped.length) job.note = skippedNote(job, tracks.length, 'tracks')
         const finalDir = join(stagingRoot, folderName)
         const placed = new Set()
         const place = () => {
           const pin = { release, title: albumTitle, artist }
-          const files = got.map(g => ({ path: g.path, name: fileOf(g.item, g.ext), sidecar: null }))
+          const files = got.map((g) => ({
+            path: g.path,
+            name: fileOf(g.item, g.ext),
+            sidecar: null
+          }))
           placeFiles({ finalDir, folderName, pin, files, placed })
           job.phase = 'importing'
           onchange?.()
         }
-        Object.assign(job, { status: 'announcing', phase: 'waiting', speed: 0, progressAt: Date.now() })
+        Object.assign(job, {
+          status: 'announcing',
+          phase: 'waiting',
+          speed: 0,
+          progressAt: Date.now()
+        })
         onchange?.()
         let scan = { scanned: 0, ingested: 0, items: [] }
-        if (placeAndScan) scan = await placeAndScan(place, ctx, { cancelled: () => closed || job.controller.aborted })
+        if (placeAndScan)
+          scan = await placeAndScan(place, ctx, {
+            cancelled: () => closed || job.controller.aborted
+          })
         else place()
         const count = tracks.length
-        return finishSave({ job, scan, placed, folderName, got, fileOf, doneBytes, count, noun: 'tracks', onchange })
+        return finishSave({
+          job,
+          scan,
+          placed,
+          folderName,
+          got,
+          fileOf,
+          doneBytes,
+          count,
+          noun: 'tracks',
+          onchange
+        })
       } catch (err) {
         throw failSave(job, err, job.controller.aborted || closed, onchange)
       } finally {
         // ast-grep-ignore: js-no-empty-catch -- best-effort cleanup of per-job scratch dir
-        if (workDir) try { rmSync(workDir, { recursive: true, force: true }) } catch {}
+        if (workDir)
+          try {
+            rmSync(workDir, { recursive: true, force: true })
+          } catch {}
       }
     }
 
@@ -257,7 +370,7 @@ export function createSoundcloudPlugin ({
     return { queued: true, job: publicJob(job) }
   }
 
-  function info () {
+  function info() {
     const activeJobs = saveJobs.activeCount()
     return {
       status: !available ? 'unavailable' : 'ready',
@@ -274,16 +387,22 @@ export function createSoundcloudPlugin ({
     }
   }
 
-  async function thumbnail (trackId) {
+  async function thumbnail(trackId) {
     const id = String(trackId || '')
     const artUrl = thumbUrls.get(id)
     if (!fetchBytes || !TRACK_ID.test(id) || !artUrl) return null
     if (!thumbs.has(id)) {
       const pending = fetchBytes(artUrl, { timeoutMs: 8000, maxBytes: 512 * 1024 }).then(
-        res => res.status === 200 && res.body.byteLength && /^image\/(jpeg|webp|png|gif)/i.test(String(res.headers['content-type'] || ''))
-          ? { type: String(res.headers['content-type']).split(';')[0], bytes: res.body }
-          : null,
-        () => { if (thumbs.get(id) === pending) thumbs.delete(id); return null }
+        (res) =>
+          res.status === 200 &&
+          res.body.byteLength &&
+          /^image\/(jpeg|webp|png|gif)/i.test(String(res.headers['content-type'] || ''))
+            ? { type: String(res.headers['content-type']).split(';')[0], bytes: res.body }
+            : null,
+        () => {
+          if (thumbs.get(id) === pending) thumbs.delete(id)
+          return null
+        }
       )
       thumbs.set(id, pending)
       while (thumbs.size > 64) thumbs.delete(thumbs.keys().next().value)
@@ -291,7 +410,7 @@ export function createSoundcloudPlugin ({
     return thumbs.get(id)
   }
 
-  async function stop () {
+  async function stop() {
     closed = true
     saveJobs.abortAll()
     await chain
@@ -300,9 +419,10 @@ export function createSoundcloudPlugin ({
   return {
     name: NAME,
     description: 'Finds music on SoundCloud and saves its audio as albums in the staging folder',
-    async run (payload = {}, ctx) {
+    async run(payload = {}, ctx) {
       if (!available) return { skipped: true, status: 'unavailable' }
-      if (Array.isArray(payload?.tracks) || typeof payload?.url === 'string') return mirror(payload, ctx)
+      if (Array.isArray(payload?.tracks) || typeof payload?.url === 'string')
+        return mirror(payload, ctx)
       if (typeof payload?.query === 'string') return search(payload)
       return { ok: true, ...info() }
     },

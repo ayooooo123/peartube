@@ -12,7 +12,14 @@ import { mkdirSync, mkdtempSync, rmSync, statSync } from 'node:fs'
 import { extname, join } from 'node:path'
 import { MAX_TITLE, MEDIA_FILE } from '../protocol.js'
 import { albumKey } from '../tags.js'
-import { createSaveJobs, downloadProgress, failSave, finishSave, placeFiles, skippedNote } from './save-jobs.js'
+import {
+  createSaveJobs,
+  downloadProgress,
+  failSave,
+  finishSave,
+  placeFiles,
+  skippedNote
+} from './save-jobs.js'
 import { safeSegment } from './staging.js'
 
 // One page of results is all `ubit` returns.
@@ -30,11 +37,14 @@ const BOT_CHECK = /not a bot/i
 
 // The `yt:` release an album saved from YouTube is pinned to: the same hash the importer gives an untagged folder as
 // `album:<hex>`, so the two name one album without sharing an id.
-export function youtubeRelease ({ artist, album, year }) {
-  return `yt:${createHash('sha256').update(albumKey({ albumArtist: artist, album, year })).digest('hex').slice(0, 20)}`
+export function youtubeRelease({ artist, album, year }) {
+  return `yt:${createHash('sha256')
+    .update(albumKey({ albumArtist: artist, album, year }))
+    .digest('hex')
+    .slice(0, 20)}`
 }
 
-export function normalizeYoutubeResults (info, limit = YOUTUBE_SEARCH_CAP) {
+export function normalizeYoutubeResults(info, limit = YOUTUBE_SEARCH_CAP) {
   const rows = []
   const seen = new Set()
   for (const e of Array.isArray(info?.entries) ? info.entries : []) {
@@ -43,7 +53,10 @@ export function normalizeYoutubeResults (info, limit = YOUTUBE_SEARCH_CAP) {
     seen.add(videoId)
     const length = Number(e.duration)
     rows.push({
-      title: String(e.title || '').trim().slice(0, 300) || videoId,
+      title:
+        String(e.title || '')
+          .trim()
+          .slice(0, 300) || videoId,
       length: Number.isFinite(length) && length > 0 ? Math.round(length) : null,
       size: null,
       bitrate: YOUTUBE_BITRATE,
@@ -53,7 +66,10 @@ export function normalizeYoutubeResults (info, limit = YOUTUBE_SEARCH_CAP) {
       videoId,
       url: `https://www.youtube.com/watch?v=${videoId}`,
       // `ubit` gives no uploader for search results today, so this is null until it does.
-      channel: String(e.author || e.channel || e.uploader || '').trim().slice(0, 120) || null,
+      channel:
+        String(e.author || e.channel || e.uploader || '')
+          .trim()
+          .slice(0, 120) || null,
       // Served by this relay (`thumbnail()` below), so the owner's browser never contacts YouTube's image host.
       thumbnail: `/v1/providers/youtube/thumb/${videoId}`
     })
@@ -62,7 +78,7 @@ export function normalizeYoutubeResults (info, limit = YOUTUBE_SEARCH_CAP) {
   return rows
 }
 
-export function createYoutubePlugin ({
+export function createYoutubePlugin({
   storage,
   stagingRoot = join(storage, 'staging'),
   stagingLabel = 'storage',
@@ -81,7 +97,10 @@ export function createYoutubePlugin ({
   const { publicJob, listJobs, getJob, cancelJob } = saveJobs
   const workRoot = join(storage, 'youtube-work')
   // Whatever a killed relay left half-downloaded.
-  if (available) try { rmSync(workRoot, { recursive: true, force: true }) } catch {}
+  if (available)
+    try {
+      rmSync(workRoot, { recursive: true, force: true })
+    } catch {}
   let closed = false
   // `ubit` holds one connection at a time, so saves run one after another across jobs.
   let chain = Promise.resolve()
@@ -93,23 +112,36 @@ export function createYoutubePlugin ({
   // search keeps working. It is the network's state, not one video's: set by a refused save, cleared by a saved one.
   let savesBlocked = false
 
-  const unavailable = () => Object.assign(new Error('YouTube is not available on this device'), { status: 503 })
+  const unavailable = () =>
+    Object.assign(new Error('YouTube is not available on this device'), { status: 503 })
 
-  async function search ({ query, limit = YOUTUBE_SEARCH_CAP, timeoutMs = searchTimeoutMs } = {}) {
+  async function search({ query, limit = YOUTUBE_SEARCH_CAP, timeoutMs = searchTimeoutMs } = {}) {
     if (!available) throw unavailable()
-    const q = String(query || '').trim().slice(0, 200)
+    const q = String(query || '')
+      .trim()
+      .slice(0, 200)
     if (!q) throw Object.assign(new Error('query is required'), { status: 400 })
-    const cap = Math.max(1, Math.min(YOUTUBE_SEARCH_CAP, Math.trunc(Number(limit)) || YOUTUBE_SEARCH_CAP))
+    const cap = Math.max(
+      1,
+      Math.min(YOUTUBE_SEARCH_CAP, Math.trunc(Number(limit)) || YOUTUBE_SEARCH_CAP)
+    )
     let candidates
     try {
       // One row past the cap, to know whether rows were left out.
-      candidates = normalizeYoutubeResults(await ubitInfo(`ytsearch:${q}`, { timeoutMs: Math.max(1000, Math.min(45_000, Number(timeoutMs) || searchTimeoutMs)) }), cap + 1)
+      candidates = normalizeYoutubeResults(
+        await ubitInfo(`ytsearch:${q}`, {
+          timeoutMs: Math.max(1000, Math.min(45_000, Number(timeoutMs) || searchTimeoutMs))
+        }),
+        cap + 1
+      )
       lastError = null
     } catch (err) {
       if (!/no youtube results/i.test(String(err?.message))) {
         lastError = String(err?.message || err).slice(0, 200)
         onchange?.()
-        throw Object.assign(new Error(`YouTube search failed: ${lastError}`), { status: Number(err?.status) || 502 })
+        throw Object.assign(new Error(`YouTube search failed: ${lastError}`), {
+          status: Number(err?.status) || 502
+        })
       }
       candidates = []
       lastError = null
@@ -118,41 +150,56 @@ export function createYoutubePlugin ({
     lastResultCount = candidates.length
     emptyStreak = candidates.length || q.length <= 3 ? 0 : emptyStreak + 1
     onchange?.()
-    return { candidates: candidates.slice(0, cap), cap: YOUTUBE_SEARCH_CAP, truncated: candidates.length > cap }
+    return {
+      candidates: candidates.slice(0, cap),
+      cap: YOUTUBE_SEARCH_CAP,
+      truncated: candidates.length > cap
+    }
   }
 
   // Artist and album come from the caller: a video title is not album metadata, and guessing it here would file
   // albums under whatever an uploader typed.
-  async function mirror (payload = {}, ctx) {
+  async function mirror(payload = {}, ctx) {
     if (!available) throw unavailable()
     const artist = safeSegment(payload.artist, '').slice(0, 120)
     const album = safeSegment(payload.album, '').slice(0, 120)
-    if (!artist || !album) throw Object.assign(new Error('artist and album are required'), { status: 400 })
+    if (!artist || !album)
+      throw Object.assign(new Error('artist and album are required'), { status: 400 })
     const yearMatch = /^(1[89]\d{2}|20\d{2})$/.exec(String(payload.year ?? '').trim())
     const year = yearMatch ? yearMatch[1] : ''
     const raw = Array.isArray(payload.tracks) ? payload.tracks : []
-    if (raw.length > MAX_TRACKS) throw Object.assign(new Error(`An album takes at most ${MAX_TRACKS} tracks`), { status: 400 })
+    if (raw.length > MAX_TRACKS)
+      throw Object.assign(new Error(`An album takes at most ${MAX_TRACKS} tracks`), { status: 400 })
     const tracks = []
     const numbers = new Set()
     for (const [i, t] of raw.entries()) {
       const videoId = String(t?.videoId || '')
-      if (!VIDEO_ID.test(videoId)) throw Object.assign(new Error(`Track ${i + 1} has no valid video id`), { status: 400 })
+      if (!VIDEO_ID.test(videoId))
+        throw Object.assign(new Error(`Track ${i + 1} has no valid video id`), { status: 400 })
       const title = safeSegment(t.title, '').slice(0, 120)
       if (!title) throw Object.assign(new Error(`Track ${i + 1} has no title`), { status: 400 })
       const given = Math.trunc(Number(t.track))
       const track = given >= 1 && given <= 999 ? given : i + 1
-      if (numbers.has(track)) throw Object.assign(new Error(`Two tracks are numbered ${track}`), { status: 400 })
+      if (numbers.has(track))
+        throw Object.assign(new Error(`Two tracks are numbered ${track}`), { status: 400 })
       numbers.add(track)
       tracks.push({ videoId, title, track })
     }
-    if (!tracks.length) throw Object.assign(new Error('tracks must list at least one video'), { status: 400 })
+    if (!tracks.length)
+      throw Object.assign(new Error('tracks must list at least one video'), { status: 400 })
 
     const release = youtubeRelease({ artist, album, year })
     const albumTitle = `${artist} · ${album}`.slice(0, MAX_TITLE)
     // Its own folder, never the one a lossless copy of the same album sits in: the pin would re-file those tracks
     // under `yt:`. The name is cut before the marker, so a long one cannot lose it and land on the other folder.
-    const folderName = `${safeSegment(`${artist} - ${album}${year ? ` (${year})` : ''}`, 'Album').slice(0, 128).trimEnd()} [YouTube]`
-    const fileOf = (t, ext) => safeSegment(`${String(t.track).padStart(2, '0')} - ${t.title}`, String(t.track).padStart(2, '0')) + ext
+    const folderName = `${safeSegment(`${artist} - ${album}${year ? ` (${year})` : ''}`, 'Album')
+      .slice(0, 128)
+      .trimEnd()} [YouTube]`
+    const fileOf = (t, ext) =>
+      safeSegment(
+        `${String(t.track).padStart(2, '0')} - ${t.title}`,
+        String(t.track).padStart(2, '0')
+      ) + ext
     const jobId = randomUUID()
     const job = {
       jobId,
@@ -201,7 +248,14 @@ export function createYoutubePlugin ({
             job.skipped.push({ track: t.track, title: t.title, error: refused })
             continue
           }
-          Object.assign(job, { status: 'transferring', phase: 'downloading', file: fileOf(t, '.m4a'), fileIndex: i + 1, speed: 0, progressAt: Date.now() })
+          Object.assign(job, {
+            status: 'transferring',
+            phase: 'downloading',
+            file: fileOf(t, '.m4a'),
+            fileIndex: i + 1,
+            speed: 0,
+            progressAt: Date.now()
+          })
           onchange?.()
           const outDir = join(workDir, String(i + 1))
           mkdirSync(outDir)
@@ -212,7 +266,10 @@ export function createYoutubePlugin ({
               onProgress: downloadProgress(job, doneBytes, onchange)
             })
             const ext = extname(dl.path).toLowerCase()
-            if (!MEDIA_FILE.test(`x${ext}`)) throw new Error(`YouTube sent a file this relay does not import (${ext || 'no extension'})`)
+            if (!MEDIA_FILE.test(`x${ext}`))
+              throw new Error(
+                `YouTube sent a file this relay does not import (${ext || 'no extension'})`
+              )
             const size = statSync(dl.path).size
             if (!size) throw new Error('YouTube sent an empty file')
             got.push({ item: t, path: dl.path, ext })
@@ -233,8 +290,20 @@ export function createYoutubePlugin ({
         if (!got.length) {
           const first = job.skipped[0]
           throw refused
-            ? Object.assign(new Error('YouTube is refusing downloads from this relay\'s network (its bot check). Search still works; saving needs another network.'), { status: 503 })
-            : Object.assign(new Error(tracks.length === 1 ? `YouTube did not send “${first.title}”: ${first.error}` : `YouTube sent none of the ${tracks.length} tracks. First reason: ${first.error}`), { status: 502 })
+            ? Object.assign(
+                new Error(
+                  "YouTube is refusing downloads from this relay's network (its bot check). Search still works; saving needs another network."
+                ),
+                { status: 503 }
+              )
+            : Object.assign(
+                new Error(
+                  tracks.length === 1
+                    ? `YouTube did not send “${first.title}”: ${first.error}`
+                    : `YouTube sent none of the ${tracks.length} tracks. First reason: ${first.error}`
+                ),
+                { status: 502 }
+              )
         }
         if (job.skipped.length) job.note = skippedNote(job, tracks.length, 'tracks')
         const finalDir = join(stagingRoot, folderName)
@@ -245,23 +314,49 @@ export function createYoutubePlugin ({
         const place = () => {
           // Only a folder this album's own pin already names, or an empty one, is taken.
           const pin = { release, title: albumTitle, artist }
-          const files = got.map(g => ({ path: g.path, name: fileOf(g.item, g.ext), sidecar: null }))
+          const files = got.map((g) => ({
+            path: g.path,
+            name: fileOf(g.item, g.ext),
+            sidecar: null
+          }))
           placeFiles({ finalDir, folderName, pin, files, placed })
           job.phase = 'importing'
           onchange?.()
         }
         // 'waiting' (for another import to finish; Cancel still works) then 'importing' (this album's own files).
-        Object.assign(job, { status: 'announcing', phase: 'waiting', speed: 0, progressAt: Date.now() })
+        Object.assign(job, {
+          status: 'announcing',
+          phase: 'waiting',
+          speed: 0,
+          progressAt: Date.now()
+        })
         onchange?.()
         let scan = { scanned: 0, ingested: 0, items: [] }
-        if (placeAndScan) scan = await placeAndScan(place, ctx, { cancelled: () => closed || job.controller.aborted })
+        if (placeAndScan)
+          scan = await placeAndScan(place, ctx, {
+            cancelled: () => closed || job.controller.aborted
+          })
         else place()
         const count = tracks.length
-        return finishSave({ job, scan, placed, folderName, got, fileOf, doneBytes, count, noun: 'tracks', onchange })
+        return finishSave({
+          job,
+          scan,
+          placed,
+          folderName,
+          got,
+          fileOf,
+          doneBytes,
+          count,
+          noun: 'tracks',
+          onchange
+        })
       } catch (err) {
         throw failSave(job, err, job.controller.aborted || closed, onchange)
       } finally {
-        if (workDir) try { rmSync(workDir, { recursive: true, force: true }) } catch {}
+        if (workDir)
+          try {
+            rmSync(workDir, { recursive: true, force: true })
+          } catch {}
       }
     }
 
@@ -272,7 +367,7 @@ export function createYoutubePlugin ({
     return { queued: true, job: publicJob(job) }
   }
 
-  function info () {
+  function info() {
     const degraded = savesBlocked || emptyStreak >= EMPTY_STREAK
     const activeJobs = saveJobs.activeCount()
     return {
@@ -301,13 +396,21 @@ export function createYoutubePlugin ({
   // A result's picture, fetched by the relay so the owner's browser never contacts YouTube's image host. A few are
   // kept in memory; null when there is none.
   const thumbs = new Map()
-  async function thumbnail (videoId) {
+  async function thumbnail(videoId) {
     if (!fetchBytes || !VIDEO_ID.test(String(videoId))) return null
     if (!thumbs.has(videoId)) {
       const pending = fetchBytes(`https://i.ytimg.com/vi/${videoId}/mqdefault.jpg`).then(
-        res => res.status === 200 && res.body.byteLength && /^image\/(jpeg|webp|png)$/.test(String(res.headers['content-type'] || '')) ? { type: res.headers['content-type'], bytes: res.body } : null,
+        (res) =>
+          res.status === 200 &&
+          res.body.byteLength &&
+          /^image\/(jpeg|webp|png)$/.test(String(res.headers['content-type'] || ''))
+            ? { type: res.headers['content-type'], bytes: res.body }
+            : null,
         // A failed request is not "no picture": forget it, so the next look asks again.
-        () => { if (thumbs.get(videoId) === pending) thumbs.delete(videoId); return null }
+        () => {
+          if (thumbs.get(videoId) === pending) thumbs.delete(videoId)
+          return null
+        }
       )
       thumbs.set(videoId, pending)
       while (thumbs.size > 64) thumbs.delete(thumbs.keys().next().value)
@@ -315,7 +418,7 @@ export function createYoutubePlugin ({
     return thumbs.get(videoId)
   }
 
-  async function stop () {
+  async function stop() {
     closed = true
     saveJobs.abortAll()
     // Each job above ends at its next step (a killed download, the wait's next check), so this is short; it keeps
@@ -325,8 +428,9 @@ export function createYoutubePlugin ({
 
   return {
     name: 'youtube',
-    description: 'Finds music on YouTube and saves its audio (AAC, lossy) as albums in the staging folder',
-    async run (payload = {}, ctx) {
+    description:
+      'Finds music on YouTube and saves its audio (AAC, lossy) as albums in the staging folder',
+    async run(payload = {}, ctx) {
       if (!available) return { skipped: true, status: 'unavailable' }
       if (Array.isArray(payload?.tracks)) return mirror(payload, ctx)
       if (typeof payload?.query === 'string') return search(payload)

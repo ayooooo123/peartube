@@ -856,28 +856,162 @@ const ledgerOf = (storage) => {
   return existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) : {}
 }
 
-// The ledger records a late write only after the import reads the file back. A save that reported the write as soon
-// as it landed found no record of its own unchanged file, and counted that file as not imported.
+// The ledger records a late write only after the import reads the file back, and the save sees the write settle only
+// after that. A save that heard of the write as soon as it landed answered before the ledger was up to date.
 test(
-  'a write that lands late within the wait counts once the ledger records its unchanged file',
+  'a write that lands late within the wait settles for the save only once the ledger records its unchanged file',
   { timeout: 120_000 },
   async (t) => {
-    const { ctl, host, storage } = await setup(t)
+    const { ctl, host, storage, watchDir } = await setup(t)
     const mirror = await youtubeHost(host, { importWaitMs: 20_000 })
+    const read = fs.read
+    t.after(() => {
+      fs.read = read
+    })
     try {
       ctl.mode = 'hold'
       const answer = within(saveWait(mirror, 'youtube', lateSaves.youtube('Wait', 1, 'k')), 30_000)
       await until(() => ctl.held.length === 1, 'the write started')
+      const rel = 'Late - Wait [YouTube]/01 - Track 1.m4a'
+      const { ino } = statSync(join(watchDir, rel))
+      // File streams read through `fs.read`: each read of the file waits at the gate, so the check that reads the file
+      // back holds until the test opens it.
+      let open = null
+      const gate = new Promise((resolve) => {
+        open = resolve
+      })
+      let paused = false
+      fs.read = function (fd, ...args) {
+        if (fs.fstatSync(fd).ino !== ino) return read.call(this, fd, ...args)
+        paused = true
+        gate.then(() => read.call(this, fd, ...args))
+      }
       await sleep(400)
       ctl.held[0].release()
+      await until(() => paused, 'the check reads the file back')
+      assert.equal(await within(answer, 1_000), false, 'the save waits for the check')
+      assert.equal(ledgerOf(storage)[rel], undefined, 'not recorded yet')
+      open()
       const res = await answer
+      fs.read = read
       assert.ok(res, 'the save answered')
       assert.deepEqual([res.error, res.ingested, res.pending], [undefined, 1, 0])
       const { sha256 } = ctl.held[0].op
       const job = mirror.getProviderJob(res.jobId)
       assert.deepEqual([job.status, job.sha256s, job.note], ['done', [sha256], undefined])
-      assert.equal(ledgerOf(storage)['Late - Wait [YouTube]/01 - Track 1.m4a']?.sha256, sha256)
+      assert.equal(ledgerOf(storage)[rel]?.sha256, sha256)
     } finally {
+      fs.read = read
+      for (const e of ctl.held) e.release?.()
+    }
+  }
+)
+
+// A write that landed while the save waited counted only through the ledger: when the check could not read the file
+// back, the save called the file not imported, though a write that landed after the wait counted.
+test(
+  'a write that lands before or after the wait counts with its sha256 when the ledger cannot record it',
+  { timeout: 120_000 },
+  async (t) => {
+    const { ctl, host, storage, watchDir } = await setup(t)
+    const mirror = await youtubeHost(host, { importWaitMs: 3_000 })
+    const real = { openSync: fs.openSync, fstatSync: fs.fstatSync }
+    const restore = () => {
+      Object.assign(fs, real)
+      syncBuiltinESMExports()
+    }
+    t.after(restore)
+    // Mocked: a file goes in `failing` once its write began, and the stat of its next open fails, so the check cannot
+    // read it back. The scan reads the tags before the write, so only the check meets it.
+    const failing = new Set()
+    const checks = new Set()
+    fs.openSync = (path, flags, ...rest) => {
+      const fd = real.openSync(path, flags, ...rest)
+      if (failing.delete(path)) checks.add(fd)
+      return fd
+    }
+    fs.fstatSync = (fd, ...rest) => {
+      if (!checks.delete(fd)) return real.fstatSync(fd, ...rest)
+      throw Object.assign(new Error('EIO: mocked stat failure'), { code: 'EIO' })
+    }
+    syncBuiltinESMExports()
+    const rel = (album) => `Late - ${album} [YouTube]/01 - Track 1.m4a`
+    try {
+      ctl.mode = 'hold'
+      // Before the wait ends.
+      const answer = within(
+        saveWait(mirror, 'youtube', lateSaves.youtube('Inside', 1, 'p')),
+        20_000
+      )
+      await until(() => ctl.held.length === 1, 'the first write started')
+      failing.add(join(watchDir, rel('Inside')))
+      await sleep(400)
+      ctl.held[0].release()
+      const inside = await answer
+      assert.ok(inside, 'the first save answered')
+      assert.deepEqual([inside.error, inside.ingested, inside.pending], [undefined, 1, 0])
+      const first = mirror.getProviderJob(inside.jobId)
+      assert.deepEqual(
+        [first.status, first.sha256s, first.note],
+        ['done', [ctl.held[0].op.sha256], undefined]
+      )
+      assert.deepEqual([failing.size, checks.size], [0, 0], 'the check met the failing stat')
+      assert.equal(
+        ledgerOf(storage)[rel('Inside')],
+        undefined,
+        'the ledger holds only what an import read back'
+      )
+
+      // After the wait ends. Another album's file of the same name lands in the same import, and is not this save's.
+      const other = join(watchDir, rel('Aaa'))
+      mkdirSync(dirname(other), { recursive: true })
+      writeFileSync(
+        other,
+        Buffer.concat([Buffer.from([0, 0, 0, 24]), Buffer.from('ftypM4A '), Buffer.from('other')])
+      )
+      const otherSha = createHash('sha256').update(readFileSync(other)).digest('hex')
+      // The import scans the whole folder: the other file and the first one (which the ledger does not record) are
+      // written again in it, and land at once. The test knows each held write by the sha256 of its file.
+      const afterName = join(watchDir, rel('After'))
+      const afterSha = () =>
+        existsSync(afterName) && createHash('sha256').update(readFileSync(afterName)).digest('hex')
+      const released = new Set([ctl.held[0]])
+      let own = null
+      const later = within(saveWait(mirror, 'youtube', lateSaves.youtube('After', 1, 'q')), 20_000)
+      await until(() => {
+        for (const e of ctl.held)
+          if (e.op.sha256 === afterSha()) own = e
+          else if (!released.has(e)) {
+            released.add(e)
+            e.release()
+          }
+        return own
+      }, 'the second write started')
+      failing.add(afterName)
+      const after = await later
+      for (const e of ctl.held) if (e !== own && !released.has(e)) e.release()
+      assert.ok(after, 'the second save answered while its write runs')
+      assert.deepEqual([after.error, after.pending], [undefined, 1])
+      assert.ok(
+        ctl.held.some((e) => e.op.sha256 === otherSha),
+        'the other file was written in this import'
+      )
+      assert.deepEqual(mirror.getProviderJob(after.jobId).sha256s, [], 'not the other file')
+      own.release()
+      const second = () => mirror.getProviderJob(after.jobId)
+      await until(() => second().status === 'done', 'the second save is done once its write lands')
+      assert.deepEqual(second().sha256s, [own.op.sha256])
+
+      assert.deepEqual([failing.size, checks.size], [0, 0], 'the check met the failing stat')
+      const ledger = ledgerOf(storage)
+      assert.equal(
+        ledger[rel('After')],
+        undefined,
+        'the ledger holds only what an import read back'
+      )
+      assert.equal(ledger[rel('Aaa')]?.sha256, otherSha)
+    } finally {
+      restore()
       for (const e of ctl.held) e.release?.()
     }
   }

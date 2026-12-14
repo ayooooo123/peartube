@@ -19,14 +19,23 @@ test('a stale account store device file does not stop the node, and the account 
   const key = 'imdb:tt0133093'
   let node = await createNode({ storage, bootstrap: [], mnemonic: PHRASE })
   t.after(() => node?.close())
-  const entry = { key, id: key, positionMs: 10_000, durationMs: 600_000, updatedAt: 1_700_000_000_000 }
+  const entry = {
+    key,
+    id: key,
+    positionMs: 10_000,
+    durationMs: 600_000,
+    updatedAt: 1_700_000_000_000
+  }
   await node.accountPut(`watch:${key}`, entry)
   await node.close()
 
   // The device file now names another inode than its own, as on a phone whose app data was rewritten.
   const file = join(storage, 'account-store', 'CORESTORE')
   const text = readFileSync(file, 'utf8')
-  const stale = text.replace(/^device\/inode=(\d+)$/m, (_, ino) => `device/inode=${Number(ino) + 1}`)
+  const stale = text.replace(
+    /^device\/inode=(\d+)$/m,
+    (_, ino) => `device/inode=${Number(ino) + 1}`
+  )
   assert.notEqual(stale, text, 'the fixture changes the recorded inode')
   writeFileSync(file, stale)
 

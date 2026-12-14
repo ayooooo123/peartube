@@ -315,7 +315,7 @@ export function createAcquirer(
       if (job.status !== 'cancelled') job.status = job.announce ? 'announcing' : 'failed'
       job.error = err.message
       if (job.status === 'announcing' && !closed) {
-        const blocked = err?.code === 'CHANNEL_NOT_WRITABLE' || /vault is locked/i.test(String(err?.message))
+        const blocked = err.code === 'CHANNEL_NOT_WRITABLE' || /vault is locked/i.test(err.message)
         const waitMs = blocked ? 15_000 : 3_000
         job.retryAt = Date.now() + waitMs
         setTimeout(() => {

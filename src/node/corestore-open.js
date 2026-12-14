@@ -14,7 +14,9 @@ export async function openCorestore(dir, storageOpts) {
     await store.ready()
   } catch (err) {
     if (!/Invalid device file/i.test(err?.message || '')) throw err
-    await store.close().catch(() => {})
+    await store.close().catch((closeErr) => {
+      logger.debug('storage close after a stale device file failed:', closeErr?.message || closeErr)
+    })
     try {
       unlinkSync(join(dir, 'CORESTORE'))
     } catch (err) {

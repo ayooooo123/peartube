@@ -4,7 +4,6 @@
 
 #![forbid(unsafe_code)]
 
-use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::worker::Entry;
@@ -559,13 +558,9 @@ pub fn build_catalog(entries: &[Entry]) -> Catalog {
         }
     }
 
+    // Each sort lowercases a title once per tile, not twice per comparison.
     let sort_videos = |list: &mut Vec<VideoTile>| {
-        list.sort_by(|a, b| {
-            a.title
-                .to_lowercase()
-                .cmp(&b.title.to_lowercase())
-                .then_with(|| a.key.cmp(&b.key))
-        });
+        list.sort_by_cached_key(|t| (t.title.to_lowercase(), t.key.clone()));
     };
     sort_videos(&mut movies);
     sort_videos(&mut series);
@@ -609,12 +604,7 @@ pub fn build_catalog(entries: &[Entry]) -> Catalog {
             }
         })
         .collect();
-    artists.sort_by(|a, b| {
-        a.name
-            .to_lowercase()
-            .cmp(&b.name.to_lowercase())
-            .then_with(|| a.key.cmp(&b.key))
-    });
+    artists.sort_by_cached_key(|a| (a.name.to_lowercase(), a.key.clone()));
 
     // Build flat track rows
     let mut tracks = Vec::new();
@@ -663,34 +653,34 @@ fn merge_albums(buckets: Vec<RawAlbumBucket>) -> Vec<AlbumTile> {
 
     let mut groups: BTreeMap<String, Group> = BTreeMap::new();
     for bucket in buckets {
-        let mut votes: HashMap<(String, String), usize> = HashMap::new();
+        let mut votes: HashMap<(&str, &str), usize> = HashMap::new();
         for item in &bucket.items {
             let a = item
                 .entry
                 .music
                 .as_ref()
                 .and_then(|m| m.artist.as_deref())
-                .unwrap_or("")
-                .to_string();
-            let prefix = if a.is_empty() {
-                String::new()
+                .unwrap_or("");
+            let title = item.entry.title.as_str();
+            // "{artist} · {album}" titles vote for the album name alone.
+            let name = if a.is_empty() {
+                title
             } else {
-                format!("{a} · ")
-            };
-            let name = if !prefix.is_empty() && item.entry.title.starts_with(&prefix) {
-                item.entry.title[prefix.len()..].to_string()
-            } else {
-                item.entry.title.clone()
+                title
+                    .strip_prefix(a)
+                    .and_then(|rest| rest.strip_prefix(" · "))
+                    .unwrap_or(title)
             };
             *votes.entry((a, name)).or_insert(0) += 1;
         }
         let Some(((top_a, top_name), _)) = votes.into_iter().max_by(|(k1, n1), (k2, n2)| {
             n1.cmp(n2)
-                .then_with(|| k2.0.cmp(&k1.0))
-                .then_with(|| k2.1.cmp(&k1.1))
+                .then_with(|| k2.0.cmp(k1.0))
+                .then_with(|| k2.1.cmp(k1.1))
         }) else {
             continue;
         };
+        let (top_a, top_name) = (top_a.to_string(), top_name.to_string());
         let id = format!("{}\n{}", fold(&top_a), fold(&top_name));
         let g = groups.entry(id).or_insert_with(|| Group {
             artist: top_a,
@@ -731,13 +721,15 @@ fn merge_albums(buckets: Vec<RawAlbumBucket>) -> Vec<AlbumTile> {
                     .then_with(|| b.entry.size.cmp(&a.entry.size))
             });
 
+            // `folded[i]` is `fold(track_name(..))` of `deduped[i].entry`, computed once per track.
+            // A pure-yt track keeps its own entry through the merge below, so its key stays valid.
             let mut deduped: Vec<AlbumTrack> = Vec::new();
+            let mut folded: Vec<String> = Vec::new();
             for item in all {
+                let fk = fold(&track_name(&item.entry));
                 let merge = deduped.last().is_some_and(|prev| {
-                    prev.season == item.season
-                        && prev.episode == item.episode
-                        && fold(&track_name(&prev.entry)) == fold(&track_name(&item.entry))
-                });
+                    prev.season == item.season && prev.episode == item.episode
+                }) && folded.last() == Some(&fk);
                 if merge {
                     if let Some(prev) = deduped.last_mut() {
                         prev.copies += 1;
@@ -745,15 +737,15 @@ fn merge_albums(buckets: Vec<RawAlbumBucket>) -> Vec<AlbumTile> {
                     }
                 } else {
                     deduped.push(item);
+                    folded.push(fk);
                 }
             }
 
             // Merge yt: copies onto matching named non-yt tracks.
-            let mut named_idx: HashMap<String, usize> = HashMap::new();
+            let mut named_idx: HashMap<&str, usize> = HashMap::new();
             for (idx, item) in deduped.iter().enumerate() {
                 if !is_yt(&item.entry) {
-                    let fk = fold(&track_name(&item.entry));
-                    named_idx.entry(fk).or_insert(idx);
+                    named_idx.entry(folded[idx].as_str()).or_insert(idx);
                 }
             }
 
@@ -764,8 +756,7 @@ fn merge_albums(buckets: Vec<RawAlbumBucket>) -> Vec<AlbumTile> {
                 if !is_pure_yt {
                     continue;
                 }
-                let fk = fold(&track_name(&deduped[idx].entry));
-                let Some(&twin_idx) = named_idx.get(&fk) else {
+                let Some(&twin_idx) = named_idx.get(folded[idx].as_str()) else {
                     continue;
                 };
                 if twin_idx == idx {
@@ -849,14 +840,7 @@ fn merge_albums(buckets: Vec<RawAlbumBucket>) -> Vec<AlbumTile> {
         }
     }
 
-    albums.sort_by(|a, b| {
-        let cmp = a.album.to_lowercase().cmp(&b.album.to_lowercase());
-        if cmp == Ordering::Equal {
-            a.title.to_lowercase().cmp(&b.title.to_lowercase())
-        } else {
-            cmp
-        }
-    });
+    albums.sort_by_cached_key(|a| (a.album.to_lowercase(), a.title.to_lowercase()));
     albums
 }
 
@@ -982,6 +966,75 @@ mod tests {
         assert_eq!(cat.albums.len(), 6);
         let slots: BTreeSet<u32> = cat.albums.iter().map(|a| a.hue / 60).collect();
         assert_eq!(slots.len(), 6, "all 6 albums by one artist must take distinct 60-deg slots");
+    }
+
+    #[test]
+    fn dedups_by_folded_track_name_and_absorbs_youtube_twins() {
+        let t = |key: &str, id: &str, size: u64, local: bool, ep: u32, name: &str| {
+            mk_entry(key, id, "Nina Simone · Pastel Blues", size, local, Some(1), Some(ep), "", Some((name, "Nina Simone")))
+        };
+        let mut entries = vec![
+            t("a1", "mb:a:s01e01", 9_000, false, 1, "Be My Husband"),
+            // Same slot, same folded name: merges onto a1 as a second copy.
+            t("b1", "discogs:b:s01e01", 8_000, false, 1, "BE MY HUSBAND!"),
+            // Same slot, different name: stays its own row.
+            t("b1x", "discogs:b:s01e01x", 7_000, false, 1, "Ain't No Use"),
+            t("a2", "mb:a:s01e02", 6_000, false, 2, "Nobody Knows"),
+            // Pure YouTube copy of track 2 under another number: absorbed into a2.
+            t("y5", "yt:v:s01e05", 1_000, false, 5, "nobody knows"),
+            // Pure YouTube copy with no named twin: stays a row.
+            t("y6", "yt:v:s01e06", 1_000, false, 6, "Sinnerman"),
+        ];
+        for e in &mut entries {
+            e.series_key = e.id.rsplit_once(':').map_or(String::new(), |(sk, _)| sk.to_string());
+        }
+
+        let cat = build_catalog(&entries);
+        assert_eq!(cat.albums.len(), 1);
+        let rows: Vec<(&str, usize, Vec<&str>)> = cat.albums[0]
+            .items
+            .iter()
+            .map(|i| (i.entry.key.as_str(), i.copies, i.alts.iter().map(|a| a.key.as_str()).collect()))
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                ("a1", 2, vec!["b1"]),
+                ("b1x", 1, vec![]),
+                ("a2", 2, vec!["y5"]),
+                ("y6", 1, vec![]),
+            ]
+        );
+    }
+
+    #[test]
+    fn album_vote_strips_only_an_exact_artist_prefix() {
+        let entries = vec![
+            mk_entry("p1", "mb:p:s01e01", "Miles Davis · Kind of Blue", 1, true, Some(1), Some(1), "mb:p", Some(("So What", "Miles"))),
+            mk_entry("q1", "mb:q:s01e01", "Miles · Sketches", 1, true, Some(1), Some(1), "mb:q", Some(("Saeta", "Miles"))),
+        ];
+        let cat = build_catalog(&entries);
+        let albums: Vec<&str> = cat.albums.iter().map(|a| a.album.as_str()).collect();
+        assert_eq!(albums, vec!["Miles Davis · Kind of Blue", "Sketches"]);
+    }
+
+    #[test]
+    fn sorts_titles_case_insensitively_with_stable_tiebreaks() {
+        let entries = vec![
+            mk_entry("m3", "imdb:tt0000003", "Brazil", 1, true, None, None, "", None),
+            mk_entry("m2", "imdb:tt0000002", "alien", 1, true, None, None, "", None),
+            mk_entry("m1", "imdb:tt0000001", "Alien", 1, true, None, None, "", None),
+            mk_entry("z1", "mb:z:s01e01", "!Zed · Greatest Hits", 1, true, Some(1), Some(1), "mb:z", Some(("One", "!Zed"))),
+            mk_entry("a1", "mb:y:s01e01", "Alpha · greatest hits", 1, true, Some(1), Some(1), "mb:y", Some(("Two", "Alpha"))),
+        ];
+        let cat = build_catalog(&entries);
+        let movies: Vec<&str> = cat.movies.iter().map(|m| m.key.as_str()).collect();
+        assert_eq!(movies, vec!["movie:tt0000001", "movie:tt0000002", "movie:tt0000003"]);
+        // Equal album names fall back to the "artist · album" title: "!zed" sorts before "alpha".
+        let albums: Vec<&str> = cat.albums.iter().map(|a| a.artist.as_str()).collect();
+        assert_eq!(albums, vec!["!Zed", "Alpha"]);
+        let artists: Vec<&str> = cat.artists.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(artists, vec!["!Zed", "Alpha"]);
     }
 
     #[test]

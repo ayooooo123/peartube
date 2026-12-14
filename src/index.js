@@ -167,17 +167,7 @@ async function openNode(
     update: () => {
       ctx.channel?.bumpView()
       if (onchange) queueMicrotask(onchange)
-    },
-    storage: null,
-    identity: null,
-    replication: null,
-    channel: null,
-    blobs: null,
-    net: null,
-    sources: null,
-    meta: null,
-    catalog: null,
-    status: null
+    }
   }
 
   ctx.storage = await createStorage(ctx)
@@ -466,7 +456,10 @@ async function openNode(
     decryptAtRest: ctx.identity.decryptAtRest,
     vaultStatus: ctx.identity.vaultStatus,
     setupVault: ctx.identity.setupVault,
-    unlockVault: ctx.identity.unlockVault,
+    unlockVault: (creds) => {
+      if (ctx.life.closing) throw new Error('Node closing')
+      return ctx.identity.unlockVault(creds)
+    },
     lockVault: ctx.identity.lockVault,
     addVaultSlot: ctx.identity.addVaultSlot,
     removeVaultSlot: ctx.identity.removeVaultSlot,

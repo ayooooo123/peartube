@@ -17,6 +17,7 @@ use bare_rpc::{BoxFuture, CancelSignal, Options as RpcOptions, OutgoingStream, R
 use bytes::Bytes;
 use futures_channel::{mpsc, oneshot};
 use parking_lot::Mutex;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::mpsc as tokio_mpsc;
@@ -1163,7 +1164,7 @@ impl Worker {
             "settings": settings_json,
             "useReceiverKey": false,
         });
-        parse(self.call("start", params).await?)
+        self.call_as("start", params).await
     }
 
     pub async fn start_with_seed(&self, settings: &Settings, master_seed: Option<&str>) -> Result<Status, String> {
@@ -1188,14 +1189,14 @@ impl Worker {
         if let Some(vk) = vault_key.filter(|s| !s.is_empty()) {
             params["vaultKey"] = Value::String(vk.to_string());
         }
-        let status: Status = parse(self.call("start", params).await?)?;
+        let status: Status = self.call_as("start", params).await?;
         eprintln!("PearTube: node started, channel {} tracker {}", status.channel, status.tracker);
         Ok(status)
     }
 
     pub async fn normalize_settings(&self, raw: Value, require_channel: bool) -> Result<Settings, String> {
-        let res = self.call("normalizeSettings", json!({ "settings": raw, "requireChannel": require_channel })).await?;
-        parse(res)
+        self.call_as("normalizeSettings", json!({ "settings": raw, "requireChannel": require_channel }))
+            .await
     }
 
     /// Applies the playback cache ceiling without restarting the engine.
@@ -1205,12 +1206,12 @@ impl Worker {
     }
 
     pub async fn status(&self) -> Result<Status, String> {
-        parse(self.call("status", json!({})).await?)
+        self.call_as("status", json!({})).await
     }
 
     /// Every entry for `id`, or the whole subscribed catalog when `id` is None.
     pub async fn search(&self, id: Option<&str>) -> Result<Vec<Entry>, String> {
-        parse(self.call("search", json!({ "id": id })).await?)
+        self.call_as("search", json!({ "id": id })).await
     }
 
     pub async fn add_source(&self, key: &str, alias: &str) -> Result<Value, String> {
@@ -1226,13 +1227,13 @@ impl Worker {
     }
 
     pub async fn open_uri(&self, uri: &str) -> Result<OpenUriResult, String> {
-        parse(self.call("openUri", json!({ "uri": uri })).await?)
+        self.call_as("openUri", json!({ "uri": uri })).await
     }
 
     /// Relays this app does not follow, searched by words in any order. The same query again within 10 s returns
     /// the answers that arrived since; after that it asks the relays again.
     pub async fn search_global(&self, query: &str) -> Result<Vec<GlobalHit>, String> {
-        parse(self.call("searchGlobal", json!({ "query": query })).await?)
+        self.call_as("searchGlobal", json!({ "query": query })).await
     }
 
 
@@ -1249,31 +1250,31 @@ impl Worker {
         self.call("remove", json!({ "key": key })).await.map(drop)
     }
     pub async fn identity(&self, reveal_mnemonic: bool) -> Result<IdentityInfo, String> {
-        parse(self.call("identity", json!({ "revealMnemonic": reveal_mnemonic })).await?)
+        self.call_as("identity", json!({ "revealMnemonic": reveal_mnemonic })).await
     }
     pub async fn vault_status(&self) -> Result<VaultStatus, String> {
-        parse(self.call("vaultStatus", json!({})).await?)
+        self.call_as("vaultStatus", json!({})).await
     }
     pub async fn vault_setup(&self, params: Value) -> Result<VaultSetupResult, String> {
-        parse(self.call("vaultSetup", params).await?)
+        self.call_as("vaultSetup", params).await
     }
     pub async fn vault_unlock(&self, params: Value) -> Result<VaultUnlockResult, String> {
-        parse(self.call("vaultUnlock", params).await?)
+        self.call_as("vaultUnlock", params).await
     }
     pub async fn vault_lock(&self) -> Result<VaultStatus, String> {
-        parse(self.call("vaultLock", json!({})).await?)
+        self.call_as("vaultLock", json!({})).await
     }
     pub async fn vault_seal_pending(&self, record: Value) -> Result<VaultSealResult, String> {
-        parse(self.call("vaultSealPending", json!({ "record": record })).await?)
+        self.call_as("vaultSealPending", json!({ "record": record })).await
     }
     pub async fn account_sync_status(&self) -> Result<AccountSyncStatus, String> {
-        parse(self.call("accountSyncStatus", json!({})).await?)
+        self.call_as("accountSyncStatus", json!({})).await
     }
     pub async fn account_state(&self) -> Result<AccountState, String> {
-        parse(self.call("accountState", json!({})).await?)
+        self.call_as("accountState", json!({})).await
     }
     pub async fn account_merge_plan(&self, local_snapshot: Value) -> Result<AccountMergePlan, String> {
-        parse(self.call("accountMergePlan", json!({ "localSnapshot": local_snapshot })).await?)
+        self.call_as("accountMergePlan", json!({ "localSnapshot": local_snapshot })).await
     }
     pub async fn account_put(&self, key: &str, value: Value) -> Result<Value, String> {
         self.call("accountPut", json!({ "key": key, "value": value })).await
@@ -1282,13 +1283,13 @@ impl Worker {
         self.call("accountDelete", json!({ "key": key })).await
     }
     pub async fn pair_start(&self, params: Value) -> Result<PairStatus, String> {
-        parse(self.call("pairStart", params).await?)
+        self.call_as("pairStart", params).await
     }
     pub async fn pair_cancel(&self) -> Result<PairStatus, String> {
-        parse(self.call("pairCancel", json!({})).await?)
+        self.call_as("pairCancel", json!({})).await
     }
     pub async fn pair_status(&self) -> Result<PairStatus, String> {
-        parse(self.call("pairStatus", json!({})).await?)
+        self.call_as("pairStatus", json!({})).await
     }
     pub async fn pair_approve(&self, request_id: &str) -> Result<Value, String> {
         self.call("pairApprove", json!({ "requestId": request_id })).await
@@ -1297,10 +1298,10 @@ impl Worker {
         self.call("pairDeny", json!({ "requestId": request_id })).await
     }
     pub async fn pair_join(&self, params: Value) -> Result<PairJoinResult, String> {
-        parse(self.call("pairJoin", params).await?)
+        self.call_as("pairJoin", params).await
     }
     pub async fn generate_recovery_phrase(&self, word_count: u8) -> Result<RecoveryPhraseDraft, String> {
-        parse(self.call("generateRecoveryPhrase", json!({ "wordCount": word_count })).await?)
+        self.call_as("generateRecoveryPhrase", json!({ "wordCount": word_count })).await
     }
     pub async fn claim_device(&self, master_seed: &str, mnemonic: &str, alias: &str) -> Result<Value, String> {
         let params = if !master_seed.is_empty() {
@@ -1338,15 +1339,15 @@ impl Worker {
         self.call("clearCache", json!({ "key": key })).await.map(drop)
     }
     pub async fn cast_status(&self) -> Result<CastStatus, String> {
-        parse(self.call("castStatus", json!({})).await?)
+        self.call_as("castStatus", json!({})).await
     }
 
     pub async fn cast_pair(&self, params: Value) -> Result<CastStatus, String> {
-        parse(self.call("castPair", params).await?)
+        self.call_as("castPair", params).await
     }
 
     pub async fn cast_remove(&self, id: &str) -> Result<CastStatus, String> {
-        parse(self.call("castRemove", json!({ "id": id })).await?)
+        self.call_as("castRemove", json!({ "id": id })).await
     }
 
     pub async fn cast_play(&self, receiver_id: &str, key: &str, prefer_mode: &str, start_position_ms: u64) -> Result<CastStatus, String> {
@@ -1388,15 +1389,15 @@ impl Worker {
                 obj.insert("size".into(), json!(target.size));
             }
         }
-        parse(self.call("castPlay", params).await?)
+        self.call_as("castPlay", params).await
     }
 
     pub async fn cast_control(&self, params: Value) -> Result<CastStatus, String> {
-        parse(self.call("castControl", params).await?)
+        self.call_as("castControl", params).await
     }
 
     pub async fn cast_stop(&self, stop_playback: bool) -> Result<CastStatus, String> {
-        parse(self.call("castStop", json!({ "stopPlayback": stop_playback })).await?)
+        self.call_as("castStop", json!({ "stopPlayback": stop_playback })).await
     }
 
     pub async fn receiver_start(&self, name: &str, open_auth: bool) -> Result<ReceiverInfo, String> {
@@ -1424,7 +1425,7 @@ impl Worker {
         if let Some(seed) = master_seed.filter(|s| !s.is_empty()) {
             params["masterSeed"] = Value::String(seed.to_string());
         }
-        parse(self.call("receiverStart", params).await?)
+        self.call_as("receiverStart", params).await
     }
 
     pub async fn receiver_report_state(&self, state: Value) -> Result<(), String> {
@@ -1438,6 +1439,12 @@ impl Worker {
 
     /// Executes an HRPC `controlCall` asynchronously (safe to await on GPUI's executor).
     pub async fn call(&self, method: &str, params: Value) -> Reply {
+        self.call_as(method, params).await
+    }
+
+    /// Executes an HRPC `controlCall` and decodes the reply JSON straight into `T` on the IPC
+    /// runtime: no intermediate `Value`, and no decode work on GPUI's foreground thread.
+    async fn call_as<T: DeserializeOwned + Send + 'static>(&self, method: &str, params: Value) -> Result<T, String> {
         let (tx, rx) = oneshot::channel();
         let hrpc = self.hrpc.clone();
         let req = ControlReq {
@@ -1449,10 +1456,7 @@ impl Worker {
                 .control_call(&req)
                 .await
                 .map_err(|e| e.to_string())
-                .and_then(|r| {
-                    serde_json::from_str::<Value>(&r.result_json)
-                        .map_err(|e| format!("Invalid worker JSON reply: {e}"))
-                });
+                .and_then(|r| decode_reply(&r.result_json));
             let _ = tx.send(res);
         });
         rx.await.map_err(|_| "The P2P worker stopped".to_string())?
@@ -1635,8 +1639,12 @@ impl Shared {
     }
 }
 
-fn parse<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, String> {
-    serde_json::from_value(value).map_err(|err| format!("Unexpected reply from the P2P worker: {err}"))
+/// Decodes a worker reply: malformed JSON and a reply of the wrong shape keep distinct messages.
+fn decode_reply<T: DeserializeOwned>(json: &str) -> Result<T, String> {
+    serde_json::from_str(json).map_err(|err| match err.classify() {
+        serde_json::error::Category::Data => format!("Unexpected reply from the P2P worker: {err}"),
+        _ => format!("Invalid worker JSON reply: {err}"),
+    })
 }
 
 /// A transfer rate is a JSON number and may be fractional; the UI shows whole bytes.
@@ -1691,6 +1699,31 @@ fn app_dir(in_home: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decode_reply_matches_value_decode_and_keeps_error_kinds() {
+        let reply = json!([
+            { "key": "k1", "id": "imdb:tt1", "title": "A", "size": 5, "sha256": "s", "local": true,
+              "streamUrl": "http://x/1", "private": true, "season": null, "extra": { "ignored": [1, 2] } },
+            { "key": "k2", "id": "mb:r:s01e02", "title": "B · C", "size": 7, "sha256": "t", "local": false,
+              "cachedBytes": 3, "streamUrl": "http://x/2", "season": 1, "episode": 2, "seriesKey": "mb:r",
+              "downloadUrl": "http://x/d", "music": { "title": "T", "artist": "B", "dzAlbum": "9" } }
+        ])
+        .to_string();
+        let direct: Vec<Entry> = decode_reply(&reply).expect("search reply");
+        let via_value: Vec<Entry> =
+            serde_json::from_value(serde_json::from_str::<Value>(&reply).expect("reply JSON")).expect("reply entries");
+        assert_eq!(direct, via_value);
+        assert!(direct[0].is_private);
+        assert_eq!(direct[1].music.as_ref().and_then(|m| m.dz_album.as_deref()), Some("9"));
+
+        let malformed = decode_reply::<Vec<Entry>>("[{").unwrap_err();
+        assert!(malformed.starts_with("Invalid worker JSON reply:"), "{malformed}");
+        let wrong_shape = decode_reply::<Vec<Entry>>(r#"{"key":"k"}"#).unwrap_err();
+        assert!(wrong_shape.starts_with("Unexpected reply from the P2P worker:"), "{wrong_shape}");
+        let missing_field = decode_reply::<Vec<Entry>>(r#"[{"key":"k"}]"#).unwrap_err();
+        assert!(missing_field.starts_with("Unexpected reply from the P2P worker:"), "{missing_field}");
+    }
 
     #[test]
     fn open_uri_result_deserializes_access_and_channel_payloads() {

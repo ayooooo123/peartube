@@ -1,6 +1,7 @@
 // Write-only sealed-box pending queue (<storage>/sealed-pending.ndjson).
-// Works while the vault is locked with zero secret keys in RAM; unreadable or foreign-key lines
-// are pruned on unlock so pendingCount never gets stuck above zero.
+// Works while the vault is locked with zero secret keys in RAM. Malformed lines are pruned on unlock so they never
+// keep pendingCount above zero. A well-formed sealed box that this key cannot open stays: another identity on this
+// node may have sealed it.
 import b4a from 'b4a'
 import sodium from 'sodium-native'
 import {
@@ -18,6 +19,16 @@ import { HEX64 } from './protocol.js'
 
 const MAX_PENDING_BYTES = 64 * 1024
 
+// The shape that sealForPublicKey writes: hex of at least one sealed-box overhead.
+const isSealedBoxHex = (line) =>
+  line.length >= sodium.crypto_box_SEALBYTES * 2 &&
+  line.length % 2 === 0 &&
+  /^[0-9a-f]+$/i.test(line)
+
+// Each queue change takes a new number, unique in this process, so a reader sees a change even when the queue size
+// stays the same. The number is never stored.
+let lastRevision = 0
+
 function writeAtomic0600(filePath, text) {
   mkdirSync(dirname(filePath), { recursive: true })
   const tmp = `${filePath}.tmp`
@@ -27,6 +38,7 @@ function writeAtomic0600(filePath, text) {
 
 export function createVaultPendingQueue(storage, getSealPublicKey) {
   const pendingFile = join(storage, 'sealed-pending.ndjson')
+  let revision = ++lastRevision
 
   function pendingCount() {
     if (!existsSync(pendingFile)) return 0
@@ -50,11 +62,13 @@ export function createVaultPendingQueue(storage, getSealPublicKey) {
     const sealed = sealForPublicKey(raw, pubKey)
     mkdirSync(dirname(pendingFile), { recursive: true })
     appendFileSync(pendingFile, sealed + '\n', { mode: 0o600 })
+    revision = ++lastRevision
     return { queued: true, pendingCount: pendingCount() }
   }
 
   function clearSealedPending(consumedLines = null) {
     if (!existsSync(pendingFile)) return 0
+    revision = ++lastRevision
     if (consumedLines === null || consumedLines === undefined) {
       try {
         unlinkSync(pendingFile)
@@ -105,7 +119,7 @@ export function createVaultPendingQueue(storage, getSealPublicKey) {
       if (!line) continue
       const buf = unsealWithKeyPair(line, sealKeyPair)
       if (!buf) {
-        unreadable.push(line)
+        if (!isSealedBoxHex(line)) unreadable.push(line)
         continue
       }
       try {
@@ -124,15 +138,17 @@ export function createVaultPendingQueue(storage, getSealPublicKey) {
     return out
   }
 
+  // Removes only the records that this key opens; lines that another identity sealed stay queued for it.
   function drainSealedPending(sealKeyPair) {
     const items = readSealedPending(sealKeyPair)
-    clearSealedPending(null)
+    if (items.length > 0) clearSealedPending(items.map((item) => item.line))
     return items.map(({ ts, record }) => ({ ts, record }))
   }
 
   return {
     pendingFile,
     pendingCount,
+    revision: () => revision,
     sealPending,
     readSealedPending,
     clearSealedPending,

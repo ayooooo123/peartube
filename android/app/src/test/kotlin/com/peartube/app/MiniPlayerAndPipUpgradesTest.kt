@@ -164,24 +164,17 @@ class MiniPlayerAndPipUpgradesTest {
     @Test
     fun pipActionBudgetAlwaysIncludesBackgroundAudioAndPlayPauseOnPixelAndTablets() {
         val pixelActions = selectPipActionKinds(maxActions = 3)
-        assertEquals(3, pixelActions.size)
         assertTrue("3-action Pixel PiP MUST include BackgroundAudio", PipActionKind.BackgroundAudio in pixelActions)
         assertTrue("3-action Pixel PiP MUST include PlayPause", PipActionKind.PlayPause in pixelActions)
         assertEquals(PipActionKind.PlayPause, pixelActions[1])
 
-        val wideActions = selectPipActionKinds(maxActions = 4)
-        assertEquals(
-            listOf(
-                PipActionKind.Rewind,
-                PipActionKind.PlayPause,
-                PipActionKind.Forward,
-                PipActionKind.BackgroundAudio,
-            ),
-            wideActions,
-        )
-
-        val crampedActions = selectPipActionKinds(maxActions = 2)
-        assertEquals(listOf(PipActionKind.PlayPause, PipActionKind.BackgroundAudio), crampedActions)
+        // Grayjay's System PiP: Background, then Play/Pause, and no seek buttons at any budget.
+        val grayjay = listOf(PipActionKind.BackgroundAudio, PipActionKind.PlayPause)
+        assertEquals(grayjay, selectPipActionKinds(maxActions = 3))
+        assertEquals(grayjay, selectPipActionKinds(maxActions = 4))
+        assertEquals(grayjay, selectPipActionKinds(maxActions = 2))
+        assertEquals(listOf(PipActionKind.PlayPause), selectPipActionKinds(maxActions = 1))
+        assertEquals(emptyList<PipActionKind>(), selectPipActionKinds(maxActions = 0))
     }
 
     @Test

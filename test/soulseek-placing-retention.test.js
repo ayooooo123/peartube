@@ -1,0 +1,753 @@
+// A Soulseek job with a pending `placing` holds the only full copy of its tracks in its download folder. Neither the
+// seven-day expiry, the job-list trim, nor a dismissal may delete that folder; all still clean up finished jobs. A
+// placement never puts one file over another: every copy keeps its bytes. A copy that stops part way is only in the
+// placement's own temp folder, so a file of another program keeps its bytes, whatever its name.
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
+import fs, {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  renameSync,
+  rmSync,
+  writeFileSync
+} from 'node:fs'
+import { syncBuiltinESMExports } from 'node:module'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
+import { createSoulseekPlugin } from '../src/providers/soulseek.js'
+import { MIRRORED_LIST, freePath } from '../src/providers/staging.js'
+
+// `A (2).flac` to `A (<last>).flac`: the numbered names that `freePath` gives after `A.flac`.
+const numbered = (dir, stem, last) =>
+  Array.from({ length: last - 1 }, (_, i) => join(dir, `${stem} (${i + 2}).flac`))
+
+// A file of another program, under the name that the copy of an earlier version wrote its part copy to.
+const namedPart = (dir, name) => join(dir, `.${name}.slsk-part`)
+// A rename that cannot move a file out of a download folder, as between two file systems.
+const crossDeviceRename = (from, to) => {
+  if (from.includes('.slsk-job-'))
+    throw Object.assign(new Error('cross-device link not permitted'), { code: 'EXDEV' })
+  renameSync(from, to)
+}
+
+const DAY = 24 * 60 * 60 * 1000
+const sha = (buf) => createHash('sha256').update(buf).digest('hex')
+const shaAt = (path) => {
+  assert.ok(existsSync(path), `${path} is there`)
+  return sha(readFileSync(path))
+}
+const track = (seed) => Buffer.concat([Buffer.from('fLaC'), Buffer.alloc(64 * 1024, seed)])
+
+// `served`: the bytes each peer file name gives, one entry per download; any other file gives `track(9)`.
+function fakeAddon(served = new Map()) {
+  return async () => ({
+    Soulseek: class {
+      state() {
+        return { connected: true, logged_in: true, listen_port: 0 }
+      }
+
+      async login() {
+        return { connected: true, logged_in: true, listen_port: 0 }
+      }
+
+      async download(_user, filename, dest, onProgress) {
+        const data = served.get(filename)?.shift() || track(9)
+        writeFileSync(dest, data)
+        onProgress?.({ phase: 'completed', bytes: data.length, total: data.length })
+        return { size: data.length }
+      }
+
+      close() {}
+    }
+  })
+}
+
+// Writes one job to the job file and its download folder: `files` are the names and bytes left in that folder.
+function jobFixture(
+  storage,
+  { id, status = 'failed', ageMs = 0, files = {}, placing = null, partDir = null }
+) {
+  const workDir = join(storage, `.slsk-job-${id}`)
+  mkdirSync(workDir, { recursive: true })
+  for (const [name, bytes] of Object.entries(files)) writeFileSync(join(workDir, name), bytes)
+  const at = Date.now() - ageMs
+  return {
+    entry: {
+      id,
+      request: { username: 'peer', rawTitle: `Artist - ${id}` },
+      items: [{ base: '01 - One.flac', filename: `Music\\${id}\\01 - One.flac`, size: 4 }],
+      completedFiles: [],
+      status,
+      created: at,
+      updated: at,
+      bytes: 4,
+      total: 4,
+      error: status === 'failed' ? 'earlier failure' : null,
+      ...(placing ? { saved: true, placing } : {}),
+      ...(partDir ? { partDir } : {})
+    },
+    workDir
+  }
+}
+
+function writeJobs(storage, entries) {
+  writeFileSync(join(storage, 'soulseek-jobs.json'), JSON.stringify({ version: 1, jobs: entries }))
+}
+
+// `moves.fail`: moves out of the pending job's download folder fail, as on a full disk. `moves.stop`: the process
+// stops before the next move. `move`: the move that runs when neither applies.
+function plugin(
+  storage,
+  {
+    failMoves = false,
+    moves = { fail: failMoves },
+    served,
+    move = (from, to) => renameSync(from, to)
+  } = {}
+) {
+  return createSoulseekPlugin({
+    storage,
+    slskUser: 'tester',
+    slskPass: 'secret',
+    persistJobs: true,
+    loadAddon: fakeAddon(served),
+    moveFile: (from, to, partDir) => {
+      if (moves.stop) throw new Error('the process stopped')
+      if (moves.fail && from.includes('.slsk-job-pending')) throw new Error('disk is full')
+      move(from, to, partDir)
+    }
+  })
+}
+
+// The sha256 of every file in each album folder of the import folder.
+function stagedShas(storage) {
+  const root = join(storage, 'staging')
+  const out = []
+  for (const dir of readdirSync(root))
+    for (const name of readdirSync(join(root, dir)))
+      if (name.endsWith('.flac')) out.push(sha(readFileSync(join(root, dir, name))))
+  return out.sort()
+}
+
+test('a dismissal keeps a job whose files are not placed yet until the moves succeed', async (t) => {
+  const storage = mkdtempSync(join(tmpdir(), 'pt-slsk-dismiss-'))
+  t.after(() => rmSync(storage, { recursive: true, force: true }))
+  const full = track(3)
+  const pending = jobFixture(storage, {
+    id: 'pending',
+    files: { '01 - One.flac': full },
+    placing: [{ from: '01 - One.flac', to: join('Artist', 'Album', '01 - One.flac') }]
+  })
+  const finished = jobFixture(storage, {
+    id: 'finished',
+    files: { 'leftover.part': Buffer.from('x') }
+  })
+  writeJobs(storage, [pending.entry, finished.entry])
+  const moves = { fail: true }
+  const first = plugin(storage, { moves })
+
+  const kept = first.cancelJob('pending')
+  assert.equal(kept.status, 'failed', 'the dismissal kept the job that holds the only copy')
+  assert.match(kept.error, /import folder failed: disk is full/)
+  assert.ok(first.getJob('pending'))
+  assert.equal(sha(readFileSync(join(pending.workDir, '01 - One.flac'))), sha(full))
+  assert.equal(first.cancelJob('finished').status, 'removed', 'a finished job is dismissed')
+  assert.equal(existsSync(finished.workDir), false, 'with its download folder')
+
+  // Once the move works, the dismissal places the file and removes the job.
+  moves.fail = false
+  assert.equal(first.cancelJob('pending').status, 'removed')
+  const placed = join(storage, 'staging', 'Artist', 'Album', '01 - One.flac')
+  assert.equal(sha(readFileSync(placed)), sha(full), 'with every byte')
+  assert.equal(existsSync(pending.workDir), false)
+  await first.stop()
+
+  const second = plugin(storage)
+  assert.ok(!second.getJob('pending'), 'the dismissal holds across a restart')
+  assert.equal(sha(readFileSync(placed)), sha(full))
+  await second.stop()
+})
+
+test('a placement gives each file its own name: One.flac in the folder, then One.flac and One (2).flac', async (t) => {
+  const storage = mkdtempSync(join(tmpdir(), 'pt-slsk-names-'))
+  t.after(() => rmSync(storage, { recursive: true, force: true }))
+  const [zero, oldOne, newOne, newTwo, twoOne, twoTwo] = [10, 11, 12, 13, 14, 15].map(track)
+  const served = new Map([
+    ['Music\\Artist - Album\\Zero.flac', [zero]],
+    ['Music\\Artist - Album\\One.flac', [oldOne, newOne, twoOne]],
+    ['Music\\Artist - Album\\One (2).flac', [newTwo, twoTwo]]
+  ])
+  const files = (...names) =>
+    names.map((n) => ({ filename: `Music\\Artist - Album\\${n}`, size: track(0).length }))
+  const moves = { stop: false }
+  const first = plugin(storage, { moves, served })
+  const album = { username: 'peer', title: 'Artist - Album (2024)', wait: true }
+  await first.mirror({ ...album, files: files('Zero.flac', 'One.flac') })
+  await first.mirror({ ...album, files: files('One.flac', 'One (2).flac') })
+  assert.deepEqual(
+    stagedShas(storage),
+    [zero, oldOne, newOne, newTwo].map(sha).sort(),
+    'every copy kept'
+  )
+
+  // The same album again, and the process stops after the plan is saved, before any file moves.
+  moves.stop = true
+  await assert.rejects(first.mirror({ ...album, files: files('One.flac', 'One (2).flac') }))
+  await first.stop()
+  const second = plugin(storage, { served })
+  assert.deepEqual(
+    stagedShas(storage),
+    [zero, oldOne, newOne, newTwo, twoOne, twoTwo].map(sha).sort(),
+    'the restart placed both files, each under its own name'
+  )
+  await second.stop()
+})
+
+test('a placement whose plan cannot be saved moves no file, and a restart keeps the download', async (t) => {
+  const storage = mkdtempSync(join(tmpdir(), 'pt-slsk-plan-save-'))
+  t.after(() => rmSync(storage, { recursive: true, force: true }))
+  const jobsFile = join(storage, 'soulseek-jobs.json')
+  const rename = fs.renameSync
+  const restore = () => {
+    fs.renameSync = rename
+    syncBuiltinESMExports()
+  }
+  t.after(restore)
+  // Each save of the job list that holds a placement plan fails, as on a full disk; every other save works.
+  fs.renameSync = (from, to) => {
+    if (to === jobsFile && readFileSync(from, 'utf8').includes('"placing"'))
+      throw Object.assign(new Error('no space left on device'), { code: 'ENOSPC' })
+    return rename(from, to)
+  }
+  syncBuiltinESMExports()
+  const ours = { one: track(70), two: track(71) }
+  const served = new Map([
+    ['Music\\Artist - Album\\One.flac', [ours.one]],
+    ['Music\\Artist - Album\\Two.flac', [ours.two]]
+  ])
+  const moved = []
+  const first = plugin(storage, {
+    served,
+    move: (from, to) => {
+      moved.push(to)
+      renameSync(from, to)
+    }
+  })
+  await assert.rejects(
+    first.mirror({
+      username: 'peer',
+      title: 'Artist - Album (2024)',
+      wait: true,
+      files: ['One.flac', 'Two.flac'].map((n) => ({
+        filename: `Music\\Artist - Album\\${n}`,
+        size: track(0).length
+      }))
+    }),
+    /could not be saved, so no file was moved/
+  )
+  assert.deepEqual(moved, [], 'no file moved')
+  // Before any restart: the placement removed its temp folder and its record. A record left behind is removed only
+  // at a restart, and a second placement of the job overwrites it, so its folder would stay for good.
+  assert.deepEqual(
+    readdirSync(join(storage, 'staging')).filter((n) => n.startsWith('.slsk-part-')),
+    [],
+    'the temp folder is gone before a restart'
+  )
+  assert.equal(
+    JSON.parse(readFileSync(jobsFile, 'utf8')).jobs[0].partDir ?? null,
+    null,
+    'no temp folder is recorded'
+  )
+  await first.stop()
+  restore()
+
+  const second = plugin(storage, { served })
+  const workDirs = readdirSync(storage).filter((n) => n.startsWith('.slsk-job-'))
+  assert.equal(workDirs.length, 1, 'the download folder is still there')
+  const kept = readdirSync(join(storage, workDirs[0])).map((n) =>
+    sha(readFileSync(join(storage, workDirs[0], n)))
+  )
+  for (const [name, bytes] of Object.entries(ours))
+    assert.ok(kept.includes(sha(bytes)), `the download of ${name} keeps its bytes`)
+  assert.deepEqual(stagedShas(storage), [], 'no track is in an album folder')
+  const saved = JSON.parse(readFileSync(jobsFile, 'utf8')).jobs
+  assert.deepEqual(
+    saved.map((j) => [j.status, j.saved ?? false, j.placing ?? null]),
+    [['failed', false, null]],
+    'the job is kept as failed, with no plan and not marked as saved'
+  )
+  assert.ok(
+    readdirSync(join(storage, 'staging')).every((n) => !n.startsWith('.slsk-part-')),
+    'the temp folder of the placement is gone'
+  )
+  await second.stop()
+})
+
+test('a restore keeps every file it did not put at a planned name, and removes only its own temp folder', async (t) => {
+  const storage = mkdtempSync(join(tmpdir(), 'pt-slsk-restore-names-'))
+  t.after(() => rmSync(storage, { recursive: true, force: true }))
+  const ours = { one: track(20), two: track(21), three: track(22), four: track(23) }
+  const staging = join(storage, 'staging')
+  const albumDir = join(staging, 'Artist', 'Album')
+  mkdirSync(albumDir, { recursive: true })
+  // Another file with the same size, a larger file, and a shorter file that holds exactly the start of ours.
+  const sameSize = track(30)
+  const larger = Buffer.concat([track(31), Buffer.alloc(1024, 1)])
+  const shorterPrefix = ours.three.subarray(0, 1000)
+  writeFileSync(join(albumDir, 'One.flac'), sameSize)
+  writeFileSync(join(albumDir, 'Two.flac'), larger)
+  writeFileSync(join(albumDir, 'Three.flac'), shorterPrefix)
+  // Four.flac moved before the stop, so its download folder no longer has it.
+  writeFileSync(join(albumDir, 'Four.flac'), ours.four)
+  // Files of another program under part-copy names, next to a file that still moves and next to one that moved.
+  const foreign = { one: track(40), four: track(41), folder: track(42) }
+  writeFileSync(namedPart(albumDir, 'One.flac'), foreign.one)
+  writeFileSync(namedPart(albumDir, 'Four.flac'), foreign.four)
+  // The temp folder that the job recorded, with its token and a copy that stopped part way. Then two folders with the
+  // same kind of name: one that no job recorded, and one that a job recorded but that holds the files of another
+  // program.
+  const recorded = { dir: join(staging, '.slsk-part-Ab12Cd'), token: 'token-of-the-pending-job' }
+  const unrecorded = join(staging, '.slsk-part-Zz99Yy')
+  const replaced = { dir: join(staging, '.slsk-part-Qr34St'), token: 'token-of-the-other-job' }
+  for (const dir of [recorded.dir, unrecorded, replaced.dir]) mkdirSync(dir)
+  writeFileSync(join(recorded.dir, 'owner'), recorded.token)
+  writeFileSync(join(recorded.dir, 'part'), ours.two.subarray(0, 1000))
+  writeFileSync(join(unrecorded, 'part'), foreign.folder)
+  writeFileSync(join(replaced.dir, 'owner'), 'another program')
+  writeFileSync(join(replaced.dir, 'part'), foreign.folder)
+  const pending = jobFixture(storage, {
+    id: 'pending',
+    files: { 'One.flac': ours.one, 'Two.flac': ours.two, 'Three.flac': ours.three },
+    placing: ['One.flac', 'Two.flac', 'Three.flac', 'Four.flac'].map((name) => ({
+      from: name,
+      to: join('Artist', 'Album', name)
+    })),
+    partDir: recorded
+  })
+  const other = jobFixture(storage, { id: 'other', partDir: replaced })
+  writeJobs(storage, [pending.entry, other.entry])
+
+  const restored = plugin(storage)
+  const shaOf = (name) => {
+    assert.ok(existsSync(join(albumDir, name)), `${name} is in the album folder`)
+    return sha(readFileSync(join(albumDir, name)))
+  }
+  assert.equal(shaOf('One.flac'), sha(sameSize), 'a file with the same size keeps its bytes')
+  assert.equal(shaOf('One (2).flac'), sha(ours.one), 'and the download takes a free name')
+  assert.equal(shaOf('Two.flac'), sha(larger), 'a larger file keeps its bytes')
+  assert.equal(shaOf('Two (2).flac'), sha(ours.two))
+  assert.equal(
+    shaOf('Three.flac'),
+    sha(shorterPrefix),
+    'a shorter file with the same start keeps its bytes'
+  )
+  assert.equal(shaOf('Three (2).flac'), sha(ours.three))
+  assert.equal(shaOf('Four.flac'), sha(ours.four), 'a file moved before the stop stays')
+  for (const [name, bytes] of [
+    ['.One.flac.slsk-part', foreign.one],
+    ['.Four.flac.slsk-part', foreign.four]
+  ])
+    assert.equal(shaOf(name), sha(bytes), `${name} of another program keeps its bytes`)
+  assert.equal(existsSync(recorded.dir), false, 'the temp folder that the job recorded was removed')
+  for (const dir of [unrecorded, replaced.dir])
+    assert.equal(
+      shaAt(join(dir, 'part')),
+      sha(foreign.folder),
+      `${dir} holds no token of a job, so it keeps its files`
+    )
+  assert.equal(shaAt(join(replaced.dir, 'owner')), sha(Buffer.from('another program')))
+  assert.deepEqual(
+    readdirSync(staging)
+      .filter((n) => n.startsWith('.slsk-part-'))
+      .sort(),
+    ['.slsk-part-Qr34St', '.slsk-part-Zz99Yy'],
+    'the restore removed the temp folder that it made itself'
+  )
+  assert.equal(existsSync(join(albumDir, 'Four (2).flac')), false)
+  assert.equal(existsSync(pending.workDir), false, 'every file moved, so the download folder went')
+  await restored.stop()
+})
+
+test('the seven-day expiry keeps a job whose files are not placed yet, and still removes finished jobs', async (t) => {
+  const storage = mkdtempSync(join(tmpdir(), 'pt-slsk-expiry-'))
+  t.after(() => rmSync(storage, { recursive: true, force: true }))
+  const full = track(1)
+  const pending = jobFixture(storage, {
+    id: 'pending',
+    ageMs: 8 * DAY,
+    files: { '01 - One.flac': full },
+    placing: [{ from: '01 - One.flac', to: join('Artist', 'Album', '01 - One.flac') }]
+  })
+  const finished = jobFixture(storage, {
+    id: 'finished',
+    status: 'done',
+    ageMs: 8 * DAY,
+    files: { 'leftover.part': Buffer.from('x') }
+  })
+  writeJobs(storage, [pending.entry, finished.entry])
+
+  // The first restart cannot move the file: the plan and the only full copy stay.
+  const first = plugin(storage, { failMoves: true })
+  const ids = first.listJobs().map((j) => j.jobId)
+  assert.ok(ids.includes('pending'), 'the expiry kept the job that holds the only copy')
+  assert.ok(!ids.includes('finished'), 'the expiry removed the finished job')
+  assert.equal(existsSync(finished.workDir), false, 'and its download folder')
+  assert.match(first.getJob('pending').error, /import folder failed: disk is full/)
+  assert.ok(existsSync(join(pending.workDir, '01 - One.flac')), 'the only full copy is kept')
+  assert.equal(sha(readFileSync(join(pending.workDir, '01 - One.flac'))), sha(full))
+  await first.stop()
+
+  // The next restart moves it: every byte reaches the import folder.
+  const second = plugin(storage)
+  assert.match(second.getJob('pending').error, /closed before the file reached the library/)
+  const placed = join(storage, 'staging', 'Artist', 'Album', '01 - One.flac')
+  assert.ok(existsSync(placed), 'the restart placed the file')
+  assert.equal(sha(readFileSync(placed)), sha(full), 'with every byte')
+  assert.equal(existsSync(pending.workDir), false, 'and then removed the empty download folder')
+  await second.stop()
+})
+
+test('the job-list trim keeps a job whose files are not placed yet, and still removes finished jobs', async (t) => {
+  const storage = mkdtempSync(join(tmpdir(), 'pt-slsk-trim-'))
+  t.after(() => rmSync(storage, { recursive: true, force: true }))
+  const full = track(2)
+  // The pending job comes first, so the trim reaches it before any finished job.
+  const pending = jobFixture(storage, {
+    id: 'pending',
+    files: { '01 - One.flac': full },
+    placing: [{ from: '01 - One.flac', to: join('Artist', 'Album', '01 - One.flac') }]
+  })
+  const finished = Array.from({ length: 50 }, (_, i) =>
+    jobFixture(storage, { id: `finished-${i}`, files: { 'leftover.part': Buffer.from('x') } })
+  )
+  writeJobs(storage, [pending.entry, ...finished.map((f) => f.entry)])
+
+  const first = plugin(storage, { failMoves: true })
+  assert.equal(first.listJobs().length, 51)
+  // A new mirror trims the job list.
+  await first.mirror({
+    username: 'peer',
+    title: 'Artist - New (2024)',
+    files: [{ filename: 'Music\\New\\01 - New.flac', size: 4 }],
+    wait: true
+  })
+  const ids = first.listJobs().map((j) => j.jobId)
+  assert.ok(ids.includes('pending'), 'the trim kept the job that holds the only copy')
+  const trimmed = finished.filter((f) => !ids.includes(f.entry.id))
+  assert.ok(trimmed.length > 0, 'the trim removed finished jobs')
+  for (const f of trimmed) assert.equal(existsSync(f.workDir), false, 'and their download folders')
+  assert.ok(existsSync(join(pending.workDir, '01 - One.flac')), 'the only full copy is kept')
+  assert.equal(sha(readFileSync(join(pending.workDir, '01 - One.flac'))), sha(full))
+  await first.stop()
+
+  const second = plugin(storage)
+  assert.ok(second.getJob('pending'), 'the job is still in the saved job list')
+  const placed = join(storage, 'staging', 'Artist', 'Album', '01 - One.flac')
+  assert.ok(existsSync(placed), 'the restart placed the file')
+  assert.equal(sha(readFileSync(placed)), sha(full), 'with every byte')
+  await second.stop()
+})
+
+test('a move between file systems copies through its own temp folder and never replaces a file', async (t) => {
+  const { moveIntoPlace } = await import('../src/providers/soulseek.js')
+  assert.equal(typeof moveIntoPlace, 'function', 'the plugin exports the move that it uses')
+  const root = mkdtempSync(join(tmpdir(), 'pt-slsk-move-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const from = join(root, '.slsk-job-x', 'One.flac')
+  const albumDir = join(root, 'Album')
+  mkdirSync(dirname(from))
+  mkdirSync(albumDir)
+  const partDir = mkdtempSync(join(root, '.slsk-part-'))
+  const [ours, other, held] = [50, 51, 52].map(track)
+  writeFileSync(from, ours)
+  writeFileSync(namedPart(albumDir, 'One.flac'), other)
+  writeFileSync(join(albumDir, 'Two.flac'), held)
+
+  moveIntoPlace(from, join(albumDir, 'One.flac'), partDir, crossDeviceRename)
+  assert.equal(shaAt(join(albumDir, 'One.flac')), sha(ours), 'the copy arrived whole')
+  assert.equal(
+    shaAt(namedPart(albumDir, 'One.flac')),
+    sha(other),
+    'a file of another program under the part-copy name keeps its bytes'
+  )
+  assert.equal(existsSync(from), false, 'the download moved')
+  assert.deepEqual(readdirSync(partDir), [], 'and left the temp folder')
+
+  // A file already at the destination stays, and so does the download, with a rename and with a copy.
+  writeFileSync(from, ours)
+  const two = join(albumDir, 'Two.flac')
+  assert.throws(() => moveIntoPlace(from, two, partDir), { code: 'EEXIST' })
+  assert.throws(() => moveIntoPlace(from, two, partDir, crossDeviceRename), { code: 'EEXIST' })
+  assert.equal(shaAt(two), sha(held), 'the file at the destination keeps its bytes')
+  assert.equal(shaAt(from), sha(ours), 'the download keeps its bytes')
+})
+
+test('a mirror between file systems copies through a temp folder that it makes and then removes', async (t) => {
+  const { moveIntoPlace } = await import('../src/providers/soulseek.js')
+  assert.equal(typeof moveIntoPlace, 'function', 'the plugin exports the move that it uses')
+  const storage = mkdtempSync(join(tmpdir(), 'pt-slsk-cross-device-'))
+  t.after(() => rmSync(storage, { recursive: true, force: true }))
+  const staging = join(storage, 'staging')
+  const [zero, nine, one, two, other] = [60, 63, 61, 64, 62].map(track)
+  const served = new Map([
+    ['Music\\Artist - Album\\Zero.flac', [zero]],
+    ['Music\\Artist - Album\\Nine.flac', [nine]],
+    ['Music\\Artist - Album\\One.flac', [one]],
+    ['Music\\Artist - Album\\Two.flac', [two]]
+  ])
+  const files = (...names) =>
+    names.map((n) => ({ filename: `Music\\Artist - Album\\${n}`, size: track(0).length }))
+  const seen = []
+  const move = (from, to, partDir) => {
+    seen.push({ partDir, existed: typeof partDir === 'string' && existsSync(partDir) })
+    moveIntoPlace(from, to, partDir, crossDeviceRename)
+  }
+  const first = plugin(storage, { served, move })
+  const album = { username: 'peer', title: 'Artist - Album (2024)', wait: true }
+  await first.mirror({ ...album, files: files('Zero.flac', 'Nine.flac') })
+  const [albumName] = readdirSync(staging).filter((n) => !n.startsWith('.'))
+  assert.ok(albumName, 'the first file has an album folder')
+  const albumDir = join(staging, albumName)
+  writeFileSync(namedPart(albumDir, 'One.flac'), other)
+  await first.mirror({ ...album, files: files('One.flac', 'Two.flac') })
+  await first.stop()
+
+  assert.equal(seen.length, 4, 'each file moved once')
+  for (const { partDir, existed } of seen) {
+    assert.equal(
+      typeof partDir === 'string' && dirname(partDir),
+      staging,
+      'in a temp folder of the import folder'
+    )
+    assert.ok(existed, 'that the placement made before the move')
+  }
+  assert.deepEqual(
+    readdirSync(staging).filter((n) => n.startsWith('.slsk-part-')),
+    [],
+    'and removed after the moves'
+  )
+  const second = plugin(storage, { served })
+  assert.deepEqual(
+    ['Zero.flac', 'Nine.flac', 'One.flac', 'Two.flac'].map((n) => shaAt(join(albumDir, n))),
+    [zero, nine, one, two].map(sha),
+    'each copy arrived whole'
+  )
+  assert.equal(
+    shaAt(namedPart(albumDir, 'One.flac')),
+    sha(other),
+    'a file of another program under the part-copy name keeps its bytes after a restart'
+  )
+  await second.stop()
+})
+
+test('a free name is not beside a sidecar of another program, at the given name or a numbered one', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'pt-slsk-free-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  writeFileSync(join(dir, 'A.flac'), 'theirs')
+  writeFileSync(join(dir, 'A (2).flac.json'), '{"id":"theirs"}')
+  writeFileSync(join(dir, 'B.flac.json'), '{"id":"theirs"}')
+  assert.equal(freePath(dir, 'A.flac'), join(dir, 'A (3).flac'))
+  assert.equal(freePath(dir, 'B.flac'), join(dir, 'B (2).flac'))
+  assert.equal(freePath(dir, 'C.flac'), join(dir, 'C.flac'))
+})
+
+test('a free name checks the last numbered name too, and fails when every name is taken', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'pt-slsk-free-last-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const upTo998 = new Set([join(dir, 'A.flac'), ...numbered(dir, 'A', 998)])
+  const nameOrCode = (taken) => {
+    try {
+      return freePath(dir, 'A.flac', taken)
+    } catch (err) {
+      return err.code
+    }
+  }
+  assert.equal(nameOrCode(upTo998), join(dir, 'A (999).flac'), 'a free last name')
+  assert.throws(
+    () => freePath(dir, 'A.flac', new Set([...upTo998, join(dir, 'A (999).flac')])),
+    { code: 'EEXIST', message: /No free name for “A\.flac”/ },
+    'a last name that the same placement already took'
+  )
+  writeFileSync(join(dir, 'A (999).flac.json'), '{"id":"theirs"}')
+  assert.throws(
+    () => freePath(dir, 'A.flac', upTo998),
+    { code: 'EEXIST' },
+    'a last name beside a sidecar of another program'
+  )
+  assert.equal(readFileSync(join(dir, 'A (999).flac.json'), 'utf8'), '{"id":"theirs"}')
+  assert.deepEqual(readdirSync(dir), ['A (999).flac.json'])
+})
+
+// A file of another program at `One.flac`, and a sidecar of another program at each numbered name: no name is free.
+function fillNames(albumDir) {
+  mkdirSync(albumDir, { recursive: true })
+  const theirs = track(50)
+  writeFileSync(join(albumDir, 'One.flac'), theirs)
+  for (const path of numbered(albumDir, 'One', 999))
+    writeFileSync(`${path}.json`, '{"id":"theirs"}')
+  return () => {
+    assert.equal(shaAt(join(albumDir, 'One.flac')), sha(theirs), 'their file keeps its bytes')
+    for (const path of numbered(albumDir, 'One', 999)) {
+      assert.equal(existsSync(path), false, `nothing is placed at ${path}`)
+      assert.equal(readFileSync(`${path}.json`, 'utf8'), '{"id":"theirs"}')
+    }
+  }
+}
+
+test('a restore and a dismissal with no free name keep the job and its download', async (t) => {
+  const storage = mkdtempSync(join(tmpdir(), 'pt-slsk-no-name-'))
+  t.after(() => rmSync(storage, { recursive: true, force: true }))
+  const checkTheirs = fillNames(join(storage, 'staging', 'Artist', 'Album'))
+  const ours = track(51)
+  const pending = jobFixture(storage, {
+    id: 'pending',
+    files: { 'One.flac': ours },
+    placing: [{ from: 'One.flac', to: join('Artist', 'Album', 'One.flac') }]
+  })
+  writeJobs(storage, [pending.entry])
+
+  const restored = plugin(storage)
+  assert.match(restored.getJob('pending')?.error || '', /No free name for “One\.flac”/)
+  assert.equal(shaAt(join(pending.workDir, 'One.flac')), sha(ours), 'the download stays')
+  const kept = restored.cancelJob('pending')
+  assert.equal(kept?.status, 'failed', 'the dismissal keeps the job')
+  assert.match(kept.error, /No free name/)
+  assert.equal(shaAt(join(pending.workDir, 'One.flac')), sha(ours), 'and the download')
+  checkTheirs()
+  await restored.stop()
+  const jobs = JSON.parse(readFileSync(join(storage, 'soulseek-jobs.json'), 'utf8')).jobs
+  assert.deepEqual(
+    jobs.map((j) => [j.id, j.placing?.length]),
+    [['pending', 1]],
+    'the plan is still saved'
+  )
+})
+
+// On Linux, `Clip.flac` and `clip.flac.json` are two files; on APFS or NTFS, the sidecar of another program pairs
+// with `Clip.flac`. A restore and a dismissal compare names in every case and Unicode form, as a new placement does,
+// so the planned names are the same on every host.
+test('a dismissal after a failed restore does not place a planned name beside a sidecar in another case', async (t) => {
+  const storage = mkdtempSync(join(tmpdir(), 'pt-slsk-case-sidecar-'))
+  t.after(() => rmSync(storage, { recursive: true, force: true }))
+  const albumDir = join(storage, 'staging', 'Artist', 'Album')
+  mkdirSync(albumDir, { recursive: true })
+  writeFileSync(join(albumDir, 'clip.flac.json'), '{"id":"theirs"}')
+  const ours = track(60)
+  const pending = jobFixture(storage, {
+    id: 'pending',
+    files: { 'Clip.flac': ours },
+    placing: [{ from: 'Clip.flac', to: join('Artist', 'Album', 'Clip.flac') }]
+  })
+  writeJobs(storage, [pending.entry])
+  const moves = { fail: true }
+  const restored = plugin(storage, { moves })
+  assert.match(restored.getJob('pending')?.error || '', /disk is full/, 'the restore moved nothing')
+
+  moves.fail = false
+  assert.equal(restored.cancelJob('pending')?.status, 'removed')
+  assert.deepEqual(
+    readdirSync(albumDir).sort(),
+    [MIRRORED_LIST, 'Clip (2).flac', 'clip.flac.json'].sort()
+  )
+  assert.equal(shaAt(join(albumDir, 'Clip (2).flac')), sha(ours))
+  assert.equal(readFileSync(join(albumDir, 'clip.flac.json'), 'utf8'), '{"id":"theirs"}')
+  assert.deepEqual(JSON.parse(readFileSync(join(albumDir, MIRRORED_LIST), 'utf8')), [
+    'Clip (2).flac'
+  ])
+  await restored.stop()
+})
+
+test('a restore keeps each free planned name: a plan is not reserved against itself', async (t) => {
+  const storage = mkdtempSync(join(tmpdir(), 'pt-slsk-own-plan-'))
+  t.after(() => rmSync(storage, { recursive: true, force: true }))
+  const albumDir = join(storage, 'staging', 'Artist', 'Album')
+  const ours = { clip: track(61), other: track(62) }
+  const pending = jobFixture(storage, {
+    id: 'pending',
+    files: { 'Clip.flac': ours.clip, 'Other.flac': ours.other },
+    placing: ['Clip.flac', 'Other.flac'].map((name) => ({
+      from: name,
+      to: join('Artist', 'Album', name)
+    }))
+  })
+  writeJobs(storage, [pending.entry])
+
+  const restored = plugin(storage)
+  assert.equal(shaAt(join(albumDir, 'Clip.flac')), sha(ours.clip))
+  assert.equal(shaAt(join(albumDir, 'Other.flac')), sha(ours.other))
+  assert.deepEqual(readdirSync(albumDir).sort(), [MIRRORED_LIST, 'Clip.flac', 'Other.flac'].sort())
+  await restored.stop()
+})
+
+test('a restore that renames a file skips a name that another file of the plan holds in another case', async (t) => {
+  const storage = mkdtempSync(join(tmpdir(), 'pt-slsk-other-plan-'))
+  t.after(() => rmSync(storage, { recursive: true, force: true }))
+  const albumDir = join(storage, 'staging', 'Artist', 'Album')
+  mkdirSync(albumDir, { recursive: true })
+  const theirs = track(63)
+  writeFileSync(join(albumDir, 'Song.flac'), theirs)
+  const ours = { a: track(64), b: track(65) }
+  // `a.flac` finds its planned name taken; `b.flac` still holds `song (2).flac` in the plan.
+  const pending = jobFixture(storage, {
+    id: 'pending',
+    files: { 'a.flac': ours.a, 'b.flac': ours.b },
+    placing: [
+      { from: 'a.flac', to: join('Artist', 'Album', 'Song.flac') },
+      { from: 'b.flac', to: join('Artist', 'Album', 'song (2).flac') }
+    ]
+  })
+  writeJobs(storage, [pending.entry])
+
+  const restored = plugin(storage)
+  assert.equal(shaAt(join(albumDir, 'Song.flac')), sha(theirs), 'their file keeps its bytes')
+  assert.equal(shaAt(join(albumDir, 'Song (3).flac')), sha(ours.a))
+  assert.equal(shaAt(join(albumDir, 'song (2).flac')), sha(ours.b), 'the other plan keeps its name')
+  assert.deepEqual(
+    readdirSync(albumDir).sort(),
+    [MIRRORED_LIST, 'Song.flac', 'Song (3).flac', 'song (2).flac'].sort()
+  )
+  await restored.stop()
+})
+
+test('a mirror with no free name fails before it moves a file, and keeps every download', async (t) => {
+  const storage = mkdtempSync(join(tmpdir(), 'pt-slsk-no-name-fresh-'))
+  t.after(() => rmSync(storage, { recursive: true, force: true }))
+  // The mirror names the album folder after the folder on the peer.
+  const albumDir = join(storage, 'staging', 'Artist - Album')
+  const checkTheirs = fillNames(albumDir)
+  const [zero, one] = [track(52), track(53)]
+  const served = new Map([
+    ['Music\\Artist - Album\\Zero.flac', [zero]],
+    ['Music\\Artist - Album\\One.flac', [one]]
+  ])
+  const p = plugin(storage, { served })
+  await assert.rejects(
+    p.mirror({
+      username: 'peer',
+      title: 'Artist - Album (2024)',
+      wait: true,
+      files: ['Zero.flac', 'One.flac'].map((n) => ({
+        filename: `Music\\Artist - Album\\${n}`,
+        size: track(0).length
+      }))
+    }),
+    /No free name for “One\.flac”/
+  )
+  assert.deepEqual(readdirSync(join(storage, 'staging')), ['Artist - Album'])
+  assert.equal(existsSync(join(albumDir, 'Zero.flac')), false, 'no file moved')
+  checkTheirs()
+  const workDirs = readdirSync(storage).filter((n) => n.startsWith('.slsk-job-'))
+  assert.equal(workDirs.length, 1)
+  assert.deepEqual(
+    readdirSync(join(storage, workDirs[0]))
+      .map((n) => shaAt(join(storage, workDirs[0], n)))
+      .sort(),
+    [zero, one].map(sha).sort(),
+    'both downloads stay in the download folder'
+  )
+  await p.stop()
+})

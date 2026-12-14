@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
@@ -73,8 +74,13 @@ import com.peartube.app.ArtistGroup
 import com.peartube.app.EntryMediaInfo
 import com.peartube.app.LibraryCatalog
 import com.peartube.app.LibraryTile
+import com.peartube.app.ListenGridCell
+import com.peartube.app.listenGridCells
+import com.peartube.app.listenShowsNoMusicPage
+import com.peartube.app.listenTrackRows
+import com.peartube.app.savedOnlyAlbums
+import com.peartube.app.suggestedAlbumsNotOwned
 import com.peartube.app.PeekTarget
-import com.peartube.app.SavedSongRecord
 import com.peartube.app.Screen
 import com.peartube.app.TrackMenuTarget
 import com.peartube.app.TrackRow
@@ -82,8 +88,6 @@ import com.peartube.app.TrackSort
 import com.peartube.app.YtmArtistSummary
 import com.peartube.app.buildArtists
 import com.peartube.app.MUSIC_MOODS
-import com.peartube.app.SuggestedSong
-import com.peartube.app.buildTrackRows
 import com.peartube.app.canonicalSongId
 import com.peartube.app.downloadingLabel
 import com.peartube.app.fold
@@ -101,85 +105,15 @@ import com.peartube.app.trackNo
 import com.peartube.shared.formatBytes
 import kotlinx.coroutines.launch
 
-@OptIn(ExperimentalFoundationApi::class)
+/** Heading over suggestions in a library grid, so the user never takes them for music they hold. */
 @Composable
-private fun ListenDiscoverSongRow(
-    song: SuggestedSong,
-    isPlaying: Boolean,
-    liked: Boolean,
-    onToggleLike: () -> Unit,
-    onPlay: () -> Unit,
-    modifier: Modifier = Modifier,
-    onLongClick: (() -> Unit)? = null,
-) {
-    val haptics = LocalHapticFeedback.current
-    val shape = RoundedCornerShape(10.dp)
-    Row(
-        modifier = modifier
-            .fillMaxWidth()
-            .clip(shape)
-            .background(if (isPlaying) Brand.copy(alpha = 0.14f) else Color.Transparent)
-            .combinedClickable(
-                onClick = onPlay,
-                onLongClick = onLongClick?.let { cb ->
-                    {
-                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                        cb()
-                    }
-                },
-            )
-            .padding(start = 6.dp, end = 4.dp, top = 7.dp, bottom = 7.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
+private fun SuggestedHeading() {
+    Column(
+        modifier = Modifier.fillMaxWidth().padding(top = 10.dp, bottom = 2.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
     ) {
-        val artShape = RoundedCornerShape(8.dp)
-        Box(
-            modifier = Modifier
-                .size(46.dp)
-                .clip(artShape)
-                .then(if (isPlaying) Modifier.border(1.dp, BrandHover, artShape) else Modifier.opticalFrame(artShape)),
-        ) {
-            ExternalArtwork(
-                url = song.artUrl,
-                title = song.title,
-                cornerRadius = 8.dp,
-                modifier = Modifier.fillMaxSize(),
-            )
-            if (isPlaying) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(Bg.copy(alpha = 0.56f)),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(PlayIcon, contentDescription = null, tint = BrandHover, modifier = Modifier.size(18.dp))
-                }
-            }
-        }
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text(
-                text = song.title,
-                color = if (isPlaying) BrandHover else Ink,
-                fontSize = 14.5.sp,
-                fontWeight = if (isPlaying) FontWeight.SemiBold else FontWeight.Medium,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Text(
-                text = listOf(song.artist, song.album).filter { it.isNotBlank() }.joinToString(" · "),
-                color = Dim,
-                fontSize = 12.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
-        LikeSongButton(
-            liked = liked,
-            onToggle = onToggleLike,
-            touchSize = 40.dp,
-            iconSize = 19.dp,
-            unlikedTint = Dim.copy(alpha = 0.5f),
-        )
+        Text("Suggested", color = Ink, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+        Text("Not in your library", color = Dim, fontSize = 12.sp)
     }
 }
 
@@ -286,24 +220,30 @@ fun ListenScreen(
         canonicalSongId(cur.title, cur.artist, cur.key, cur.externalVideoId)
     }
     val filteredAlbums = remember(catalog.albums, savedOnly) {
-        if (savedOnly) catalog.albums.filter { it.allSaved } else catalog.albums
+        if (savedOnly) savedOnlyAlbums(catalog.albums) else catalog.albums
     }
     val artists = remember(filteredAlbums) { buildArtists(filteredAlbums) }
-    val tracks = remember(filteredAlbums, trackFilter, trackSort, sortAsc) {
-        buildTrackRows(filteredAlbums, trackFilter, trackSort, sortAsc)
+    val tracks = remember(catalog.albums, savedOnly, trackFilter, trackSort, sortAsc) {
+        listenTrackRows(catalog.albums, savedOnly, trackFilter, trackSort, sortAsc)
     }
     val quickPickTracks = remember(catalog.allTracks, musicDiscover, musicMood) {
         buildQuickPickTracks(catalog, musicDiscover?.songs.orEmpty(), musicMood)
     }
     val unifiedArtists = remember(catalog.albums, musicDiscover) {
-        buildMusicArtists(catalog, musicDiscover?.artists.orEmpty(), model, onOpenArtist)
+        buildMusicArtists(
+            catalog,
+            musicDiscover?.artists.orEmpty(),
+            onOpenSuggestedArtist = { model.openExternalArtist(name = it.name, artUrl = it.artUrl) },
+            onOpenArtist = onOpenArtist,
+        )
     }
     val discoverAlbums = remember(musicDiscover, catalog.albums) {
-        val ownedSigs = catalog.albums.map { "${fold(it.artist)}|${fold(it.album.ifBlank { it.title })}" }.toHashSet()
-        musicDiscover?.albums.orEmpty()
-            .filter { "${fold(it.artist)}|${fold(it.title)}" !in ownedSigs }
-            .take(12)
+        suggestedAlbumsNotOwned(catalog.albums, musicDiscover?.albums.orEmpty())
     }
+    val albumCells = remember(filteredAlbums, discoverAlbums, savedOnly) {
+        listenGridCells(filteredAlbums, discoverAlbums, savedOnly)
+    }
+    val artistCells = remember(unifiedArtists, savedOnly) { listenArtistFallbackCells(unifiedArtists, savedOnly) }
 
     val hasLibraryMusic = catalog.albums.isNotEmpty() || catalog.allTracks.isNotEmpty()
     val hasDiscoverMusic = !settings.privateRouting && (
@@ -312,7 +252,8 @@ fun ListenScreen(
             musicDiscoverLoading
         )
 
-    if (!hasLibraryMusic && !hasDiscoverMusic && likedSongs.isEmpty() && favoriteArtists.isEmpty() && recentSongs.isEmpty()) {
+    val hasSavedSongs = likedSongs.isNotEmpty() || favoriteArtists.isNotEmpty() || recentSongs.isNotEmpty()
+    if (listenShowsNoMusicPage(tab, hasLibraryMusic, hasDiscoverMusic, hasSavedSongs)) {
         Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
             Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Box(
@@ -540,11 +481,11 @@ fun ListenScreen(
                         }
                     }
 
-                    if (catalog.albums.isNotEmpty() || discoverAlbums.isNotEmpty()) {
+                    if (catalog.albums.isNotEmpty()) {
                         item(key = "listen-albums-shelf") {
                             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                                 SectionHeader(
-                                    title = if (catalog.albums.isNotEmpty()) "Albums" else "Albums to Explore",
+                                    title = "Albums",
                                     actionLabel = "See all",
                                     onAction = { model.listenTab.value = ListenTab.Albums },
                                 )
@@ -571,6 +512,18 @@ fun ListenScreen(
                                             showStateLine = false,
                                         )
                                     }
+                                }
+                            }
+                        }
+                    }
+                    if (discoverAlbums.isNotEmpty()) {
+                        item(key = "listen-suggested-albums-shelf") {
+                            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                                SectionHeader(title = "Albums to Explore")
+                                LazyRow(
+                                    contentPadding = PaddingValues(horizontal = edgePad),
+                                    horizontalArrangement = Arrangement.spacedBy(14.dp),
+                                ) {
                                     items(discoverAlbums, key = { "ldisc-${it.artist}-${it.title}" }) { alb ->
                                         DiscoverAlbumShelfCard(
                                             album = alb,
@@ -629,8 +582,7 @@ fun ListenScreen(
                             ),
                         )
                         Spacer(Modifier.weight(1f))
-                        val displayedAlbumCount = filteredAlbums.size + if (savedOnly) 0 else discoverAlbums.size
-                        Text(plural(displayedAlbumCount, "album", "albums"), color = Dim, fontSize = 12.sp)
+                        Text(plural(filteredAlbums.size, "album", "albums"), color = Dim, fontSize = 12.sp)
                     }
                 }
                 LazyVerticalGrid(
@@ -640,43 +592,60 @@ fun ListenScreen(
                     verticalArrangement = Arrangement.spacedBy(18.dp),
                     modifier = Modifier.fillMaxSize(),
                 ) {
-                    items(filteredAlbums, key = { it.key }) { album ->
-                        AlbumShelfCard(
-                            album = album,
-                            onOpen = { onOpenAlbum(album.key) },
-                            onPlay = {
-                                val list = album.toTrackItems()
-                                if (list.isNotEmpty()) {
-                                    model.music.playTrackList(list, 0, album.album.ifBlank { album.title }, shuffleOn = false)
-                                }
-                            },
-                            onLongClick = {
-                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                model.openPeek(PeekTarget.LibraryAlbum(album))
-                            },
-                            modifier = Modifier.fillMaxWidth(),
-                            showPlayOverlay = false,
-                            showStateLine = !embedded,
-                        )
-                    }
-                    if (!savedOnly) {
-                        items(discoverAlbums, key = { "grid-disc-${it.artist}-${it.title}" }) { alb ->
-                            DiscoverAlbumShelfCard(
-                                album = alb,
-                                onClick = {
-                                    model.openExternalAlbum(
-                                        browseId = "",
-                                        title = alb.title,
-                                        artist = alb.artist,
-                                        artUrl = alb.artUrl,
-                                    )
-                                },
-                                onLongClick = {
-                                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                    model.openPeek(PeekTarget.DiscoverAlbum(alb))
-                                },
-                                modifier = Modifier.fillMaxWidth(),
-                            )
+                    items(
+                        albumCells,
+                        key = { cell ->
+                            when (cell) {
+                                is ListenGridCell.Owned -> cell.item.key
+                                ListenGridCell.SuggestedHeading -> "grid-suggested-heading"
+                                is ListenGridCell.Suggested -> "grid-disc-${cell.item.artist}-${cell.item.title}"
+                            }
+                        },
+                        span = { cell ->
+                            GridItemSpan(if (cell == ListenGridCell.SuggestedHeading) maxLineSpan else 1)
+                        },
+                    ) { cell ->
+                        when (cell) {
+                            is ListenGridCell.Owned -> {
+                                val album = cell.item
+                                AlbumShelfCard(
+                                    album = album,
+                                    onOpen = { onOpenAlbum(album.key) },
+                                    onPlay = {
+                                        val list = album.toTrackItems()
+                                        if (list.isNotEmpty()) {
+                                            model.music.playTrackList(list, 0, album.album.ifBlank { album.title }, shuffleOn = false)
+                                        }
+                                    },
+                                    onLongClick = {
+                                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        model.openPeek(PeekTarget.LibraryAlbum(album))
+                                    },
+                                    modifier = Modifier.fillMaxWidth(),
+                                    showPlayOverlay = false,
+                                    showStateLine = !embedded,
+                                )
+                            }
+                            ListenGridCell.SuggestedHeading -> SuggestedHeading()
+                            is ListenGridCell.Suggested -> {
+                                val alb = cell.item
+                                DiscoverAlbumShelfCard(
+                                    album = alb,
+                                    onClick = {
+                                        model.openExternalAlbum(
+                                            browseId = "",
+                                            title = alb.title,
+                                            artist = alb.artist,
+                                            artUrl = alb.artUrl,
+                                        )
+                                    },
+                                    onLongClick = {
+                                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        model.openPeek(PeekTarget.DiscoverAlbum(alb))
+                                    },
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                            }
                         }
                     }
                 }
@@ -741,6 +710,16 @@ fun ListenScreen(
                                 }
                             }
                         }
+                    } else if (artistCells.isEmpty()) {
+                        if (savedOnly) {
+                            Text(
+                                text = "No artists saved on device yet.",
+                                color = Dim,
+                                fontSize = 14.sp,
+                                textAlign = TextAlign.Center,
+                                modifier = Modifier.fillMaxWidth().padding(horizontal = edgePad, vertical = 32.dp),
+                            )
+                        }
                     } else {
                         LazyVerticalGrid(
                             columns = GridCells.Fixed(3),
@@ -749,8 +728,25 @@ fun ListenScreen(
                             verticalArrangement = Arrangement.spacedBy(20.dp),
                             modifier = Modifier.weight(1f).fillMaxWidth(),
                         ) {
-                            items(unifiedArtists, key = { it.key }) { artist ->
-                                Column(
+                            items(
+                                artistCells,
+                                key = { cell ->
+                                    when (cell) {
+                                        is ListenGridCell.Owned -> cell.item.key
+                                        ListenGridCell.SuggestedHeading -> "artists-suggested-heading"
+                                        is ListenGridCell.Suggested -> cell.item.key
+                                    }
+                                },
+                                span = { cell ->
+                                    GridItemSpan(if (cell == ListenGridCell.SuggestedHeading) maxLineSpan else 1)
+                                },
+                            ) { cell ->
+                                val artist = when (cell) {
+                                    is ListenGridCell.Owned -> cell.item
+                                    is ListenGridCell.Suggested -> cell.item
+                                    ListenGridCell.SuggestedHeading -> null
+                                }
+                                if (artist == null) SuggestedHeading() else Column(
                                     modifier = Modifier.fillMaxWidth().clickable(onClick = artist.onClick),
                                     horizontalAlignment = Alignment.CenterHorizontally,
                                     verticalArrangement = Arrangement.spacedBy(7.dp),
@@ -925,43 +921,35 @@ fun ListenScreen(
                         }
                     }
                 } else {
-                    val songs = musicDiscover?.songs.orEmpty()
-                    LazyColumn(
-                        modifier = Modifier.fillMaxSize(),
-                        contentPadding = PaddingValues(top = 6.dp, bottom = bottomPadding),
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    // Tracks lists only the library. Suggestions live in For You, never here.
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 28.dp, vertical = 48.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        itemsIndexed(songs.take(20), key = { _, s -> "disc-trk-${s.id}" }) { idx, song ->
-                            val songId = canonicalSongId(song.title, song.artist, entryKey = "discover:${song.id}")
-                            ListenDiscoverSongRow(
-                                song = song,
-                                isPlaying = songId == activeTrackId,
-                                liked = songId in likedIds,
-                                onToggleLike = { model.toggleLikeSuggestedSong(song) },
-                                onPlay = {
-                                    model.playSuggestedSongsList(
-                                        songs = songs.take(20),
-                                        startIndex = idx,
-                                        sourceLabel = "Tracks",
-                                        shuffleOn = false,
-                                    )
-                                },
-                                onLongClick = {
-                                    model.openTrackMenu(
-                                        TrackMenuTarget(
-                                            title = song.title,
-                                            artist = song.artist,
-                                            album = song.album,
-                                            artUrl = song.artUrl,
-                                            inLibrary = false,
-                                            isExternal = true,
-                                            savedRecord = SavedSongRecord.fromSuggestedSong(song),
-                                        ),
-                                    )
-                                },
-                                modifier = Modifier.padding(horizontal = 14.dp),
-                            )
-                        }
+                        Text(
+                            text = "No songs in your library yet",
+                            color = Ink,
+                            fontSize = 18.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            textAlign = TextAlign.Center,
+                        )
+                        Text(
+                            text = "Songs you add or save show up here.",
+                            color = Dim,
+                            fontSize = 13.5.sp,
+                            textAlign = TextAlign.Center,
+                            lineHeight = 19.sp,
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        HeroPrimaryButton(
+                            text = "Explore music",
+                            icon = ListenIcon,
+                            shape = PillShape,
+                            onClick = { model.listenTab.value = ListenTab.ForYou },
+                        )
                     }
                 }
             }

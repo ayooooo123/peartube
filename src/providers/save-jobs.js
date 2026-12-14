@@ -6,10 +6,21 @@ import {
   readFileSync,
   readdirSync,
   renameSync,
+  rmSync,
   writeFileSync
 } from 'node:fs'
 import { basename, join } from 'node:path'
+import { logger } from '#logger'
 import { ALBUM_PIN, freePaths, noteMirrored } from './staging.js'
+
+// Removes a scratch folder of downloads. A folder that stays is removed at the next start of the relay.
+export function removeScratch(dir, source) {
+  try {
+    rmSync(dir, { recursive: true, force: true })
+  } catch (err) {
+    logger.warn(`${source}: could not remove the scratch folder ${dir}:`, err?.message || err)
+  }
+}
 
 // A job that has placed nothing yet. Cancel works until the album's own import starts: while it waits for another
 // import, nothing is placed yet.

@@ -8,7 +8,7 @@
 // `info` and `download` are the relay's `ubitInfo` and `downloadPage` (src/identify.js), passed in: a host without
 // them (the apps' worklet cannot run ubit) reports `unavailable`.
 import { createHash, randomUUID } from 'node:crypto'
-import { mkdirSync, mkdtempSync, rmSync, statSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, statSync } from 'node:fs'
 import { extname, join } from 'node:path'
 import { MAX_TITLE, MEDIA_FILE } from '../protocol.js'
 import { albumKey } from '../tags.js'
@@ -18,6 +18,7 @@ import {
   failSave,
   finishSave,
   placeFiles,
+  removeScratch,
   skippedNote
 } from './save-jobs.js'
 import { safeSegment } from './staging.js'
@@ -97,10 +98,7 @@ export function createYoutubePlugin({
   const { publicJob, listJobs, getJob, cancelJob } = saveJobs
   const workRoot = join(storage, 'youtube-work')
   // Whatever a killed relay left half-downloaded.
-  if (available)
-    try {
-      rmSync(workRoot, { recursive: true, force: true })
-    } catch {}
+  if (available) removeScratch(workRoot, 'youtube')
   let closed = false
   // `ubit` holds one connection at a time, so saves run one after another across jobs.
   let chain = Promise.resolve()
@@ -353,10 +351,7 @@ export function createYoutubePlugin({
       } catch (err) {
         throw failSave(job, err, job.controller.aborted || closed, onchange)
       } finally {
-        if (workDir)
-          try {
-            rmSync(workDir, { recursive: true, force: true })
-          } catch {}
+        if (workDir) removeScratch(workDir, 'youtube')
       }
     }
 

@@ -4,7 +4,7 @@
 //   - Saves chosen videos via `ubit` (`downloadPage`) into `<staging>/<Title> [Rumble]/`, or with `audio: true` into
 //     `<staging>/<Artist> - <Album> [Rumble]/NN - Title.<ext>` pinned to an `rmb:` release, then triggers a scan
 import { createHash, randomUUID } from 'node:crypto'
-import { mkdirSync, mkdtempSync, rmSync, statSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, statSync } from 'node:fs'
 import { extname, join } from 'node:path'
 import b4a from 'b4a'
 import { MAX_TITLE, MEDIA_FILE } from '../protocol.js'
@@ -16,6 +16,7 @@ import {
   failSave,
   finishSave,
   placeFiles,
+  removeScratch,
   skippedNote
 } from './save-jobs.js'
 import { safeSegment } from './staging.js'
@@ -57,11 +58,8 @@ export function createRumblePlugin({
   const thumbUrls = new Map()
   const thumbs = new Map()
   const workRoot = join(storage, 'rumble-work')
-  // ast-grep-ignore: js-no-empty-catch -- best-effort cleanup of leftover scratch dir at startup
-  if (canSave)
-    try {
-      rmSync(workRoot, { recursive: true, force: true })
-    } catch {}
+  // Whatever a killed relay left half-downloaded.
+  if (canSave) removeScratch(workRoot, NAME)
   let closed = false
   let chain = Promise.resolve()
   let lastSearchAt = null
@@ -377,11 +375,7 @@ export function createRumblePlugin({
       } catch (err) {
         throw failSave(job, err, job.controller.aborted || closed, onchange)
       } finally {
-        // ast-grep-ignore: js-no-empty-catch -- best-effort cleanup of per-job scratch dir
-        if (workDir)
-          try {
-            rmSync(workDir, { recursive: true, force: true })
-          } catch {}
+        if (workDir) removeScratch(workDir, NAME)
       }
     }
 

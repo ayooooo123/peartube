@@ -20,10 +20,8 @@ enum class MiniCorner {
 }
 
 enum class PipActionKind {
-    Rewind,
-    PlayPause,
-    Forward,
     BackgroundAudio,
+    PlayPause,
 }
 
 sealed interface PipModeTransition {
@@ -137,28 +135,12 @@ internal fun shouldAllowAutoPip(
  * Selects System PiP RemoteActions within the device's [maxActions] budget
  * (`Activity.getMaxNumPictureInPictureActions()`).
  *
- * Pixel phones report `maxActions == 3` and silently drop a 4th action, so Play/Pause and
- * Background Audio are always kept within the 3-action slot.
+ * Grayjay's System PiP shows Background, then Play/Pause, and no seek buttons; seeking stays in the app. A budget of
+ * one keeps Play/Pause.
  */
 internal fun selectPipActionKinds(maxActions: Int): List<PipActionKind> = when {
-    maxActions >= 4 -> listOf(
-        PipActionKind.Rewind,
-        PipActionKind.PlayPause,
-        PipActionKind.Forward,
-        PipActionKind.BackgroundAudio,
-    )
-    maxActions == 3 -> listOf(
-        PipActionKind.Rewind,
-        PipActionKind.PlayPause,
-        PipActionKind.BackgroundAudio,
-    )
-    maxActions == 2 -> listOf(
-        PipActionKind.PlayPause,
-        PipActionKind.BackgroundAudio,
-    )
-    maxActions == 1 -> listOf(
-        PipActionKind.PlayPause,
-    )
+    maxActions >= 2 -> listOf(PipActionKind.BackgroundAudio, PipActionKind.PlayPause)
+    maxActions == 1 -> listOf(PipActionKind.PlayPause)
     else -> emptyList()
 }
 

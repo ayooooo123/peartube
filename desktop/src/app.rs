@@ -10070,8 +10070,12 @@ async fn refresh(this: &WeakEntity<PearTube>, cx: &mut AsyncApp) {
                     this.clear_personal_memory_on_lock();
                 } else {
                     count_changed = this.entries.len() != entries.len();
-                    this.catalog = build_catalog(&entries);
-                    this.entries = entries;
+                    // The catalog is a pure function of the entries, and every other writer
+                    // clears both together: an unchanged reply keeps the catalog it built.
+                    if this.entries != entries {
+                        this.catalog = build_catalog(&entries);
+                        this.entries = entries;
+                    }
                     let api_base = this.status.as_ref().and_then(|s| s.api_url.as_deref());
                     if this.music_queue.refresh_entries(&this.entries, api_base)
                         && !this.vault.configured

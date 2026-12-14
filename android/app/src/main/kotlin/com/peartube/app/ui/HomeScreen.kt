@@ -274,7 +274,12 @@ fun HomeScreen(
     }
 
     val homeArtists = remember(catalog.albums, musicDiscover) {
-        buildMusicArtists(catalog, musicDiscover?.artists.orEmpty(), model, onOpenArtist)
+        buildMusicArtists(
+            catalog,
+            musicDiscover?.artists.orEmpty(),
+            onOpenSuggestedArtist = { model.openExternalArtist(name = it.name, artUrl = it.artUrl) },
+            onOpenArtist = onOpenArtist,
+        )
     }
 
     val cinemaSpotlight: CinemaSpotlight? = remember(startedVideos, films, catalog.clips, cinemaData) {

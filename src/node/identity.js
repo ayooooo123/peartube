@@ -508,6 +508,7 @@ export function createIdentity({
     readSealedPending: () =>
       idVault ? vault.readSealedPending(idVault.sealKeyPair, { pruneUnreadable: true }) : [],
     clearSealedPending: (lines) => vault.clearSealedPending(lines),
+    sealedPendingRevision: () => vault.pendingRevision(),
     onVaultLock: (fn) => {
       lockListeners.add(fn)
       return () => lockListeners.delete(fn)

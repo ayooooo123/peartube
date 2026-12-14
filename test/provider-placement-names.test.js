@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs, {
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -176,7 +177,7 @@ for (const provider of providers) {
 // Pins that do not show whose folder it is: cut short, not an object, or with no release.
 const badPins = ['{"release":"yt:', 'null\n', '{"title":"Album"}\n', '{"release":""}\n']
 
-test('pinnedRelease reads a pin, and fails on every read of a bad pin until the pin goes', (t) => {
+test('pinnedRelease reads a pin, and fails on every read after a bad pin until a valid pin is there', (t) => {
   assert.equal(typeof staging.pinnedRelease, 'function', 'staging.js exports pinnedRelease')
   const root = mkdtempSync(join(tmpdir(), 'pt-album-pin-'))
   t.after(() => rmSync(root, { recursive: true, force: true }))
@@ -192,18 +193,33 @@ test('pinnedRelease reads a pin, and fails on every read of a bad pin until the 
     assert.equal(readFileSync(pin, 'utf8'), text, 'and keeps its bytes')
   }
   rmSync(pin)
+  assert.throws(
+    () => staging.pinnedRelease(root),
+    /state file/i,
+    'the pin is gone, the block stays'
+  )
+  writeFileSync(pin, JSON.stringify({ release: 'yt:abc' }))
   let after
   assert.doesNotThrow(() => {
     after = staging.pinnedRelease(root)
-  }, 'a removed bad pin leaves no block')
-  assert.equal(after, null)
+  }, 'a valid pin ends the block')
+  assert.equal(after, 'yt:abc')
+  rmSync(pin)
+  assert.equal(staging.pinnedRelease(root), null, 'and then a folder with no pin has no pin')
+})
+
+test('pinnedRelease fails on every read when only a moved-aside copy of the pin is there', (t) => {
+  assert.equal(typeof staging.pinnedRelease, 'function', 'staging.js exports pinnedRelease')
+  const root = mkdtempSync(join(tmpdir(), 'pt-album-pin-aside-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  writeFileSync(join(root, `${ALBUM_PIN}.corrupt-20260101T000000Z`), '{"release":"yt:')
+  for (const read of ['a read', 'the next read'])
+    assert.throws(() => staging.pinnedRelease(root), /quarantined/, read)
 })
 
 for (const provider of providers) {
-  test(`${provider.name}: a pin that cannot be read fails the save and its retry, until the pin goes`, async (t) => {
-    const { albumDir, mirror } = setup(t, provider, (place) => place())
-    mkdirSync(albumDir, { recursive: true })
-    writeFileSync(join(albumDir, ALBUM_PIN), badPins[0])
+  // Every save of the folder fails, and writes nothing, until the folder shows whose it is.
+  const rejectsTwice = async (mirror, albumDir) => {
     const before = snapshot(albumDir)
     for (const attempt of ['the save', 'the retry']) {
       await assert.rejects(mirror(), (err) => {
@@ -211,15 +227,24 @@ for (const provider of providers) {
         assert.equal(err.status, 409, attempt)
         return true
       })
-      assert.deepEqual(snapshot(albumDir), before, `${attempt} keeps the pin and writes nothing`)
+      assert.deepEqual(snapshot(albumDir), before, `${attempt} changes nothing in the folder`)
     }
+  }
+
+  test(`${provider.name}: a pin that cannot be read fails the save and its retry, until the pin is valid`, async (t) => {
+    const { albumDir, mirror } = setup(t, provider, (place) => place())
+    mkdirSync(albumDir, { recursive: true })
+    writeFileSync(join(albumDir, ALBUM_PIN), badPins[0])
+    await rejectsTwice(mirror, albumDir)
 
     rmSync(join(albumDir, ALBUM_PIN))
-    await assert.doesNotReject(mirror(), 'a removed bad pin leaves no block')
+    await rejectsTwice(mirror, albumDir)
+
+    writeFileSync(join(albumDir, ALBUM_PIN), JSON.stringify({ release: provider.release }))
+    await assert.doesNotReject(mirror(), 'a valid pin of this release ends the block')
     assert.equal(
       JSON.parse(readFileSync(join(albumDir, ALBUM_PIN), 'utf8')).release,
-      provider.release,
-      'once the pin is gone, the next retry saves the album'
+      provider.release
     )
     assert.deepEqual(
       readdirSync(albumDir)
@@ -227,6 +252,14 @@ for (const provider of providers) {
         .sort(),
       ['01 - One.m4a', '02 - Two.m4a']
     )
+  })
+
+  test(`${provider.name}: a folder with only a moved-aside copy of its pin fails the save and its retry`, async (t) => {
+    const { albumDir, mirror } = setup(t, provider, (place) => place())
+    mkdirSync(albumDir, { recursive: true })
+    writeFileSync(join(albumDir, `${ALBUM_PIN}.corrupt-20260101T000000Z`), badPins[0])
+    await rejectsTwice(mirror, albumDir)
+    assert.equal(existsSync(join(albumDir, ALBUM_PIN)), false, 'no new pin is written')
   })
 }
 

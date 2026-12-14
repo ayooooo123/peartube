@@ -2,7 +2,7 @@
 // how the files a relay put there itself are told from the owner's.
 import { existsSync, readdirSync } from 'node:fs'
 import { basename, extname, join } from 'node:path'
-import { clearStateFileBlock, readJsonState, writeJsonState } from '../state-file.js'
+import { readJsonState, writeJsonState } from '../state-file.js'
 
 // A mirror told which album it fills pins its folder to that release in this dot file (skipped by the media walk);
 // the importer then announces every file in the folder under it, whatever the files' tags say. Source bytes are never
@@ -11,22 +11,18 @@ import { clearStateFileBlock, readJsonState, writeJsonState } from '../state-fil
 export const ALBUM_PIN = '.peartube-album.json'
 
 // The release that the ALBUM_PIN of `dir` names, or null when `dir` has no pin. Throws when a pin is there but cannot
-// be read or names no release: then nothing shows whose folder it is, so no save may take it or write a new pin. The
-// pin stays where it is (no quarantine), and the failed read leaves no block, so a later save reads the folder again.
+// be read or names no release, or when only a moved-aside copy of a pin is there: then nothing shows whose folder it
+// is, so no save may take it or write a new pin. The pin stays where it is (no quarantine). The loader keeps the
+// path blocked after a failed read, so every later read fails too, also with the pin gone, until a read finds a
+// valid pin.
 export function pinnedRelease(dir) {
-  const path = join(dir, ALBUM_PIN)
-  try {
-    return (
-      readJsonState(path, {
-        onMissing: () => null,
-        quarantine: false,
-        validate: (pin) => typeof pin?.release === 'string' && pin.release !== ''
-      })?.release ?? null
-    )
-  } catch (err) {
-    clearStateFileBlock(path)
-    throw err
-  }
+  return (
+    readJsonState(join(dir, ALBUM_PIN), {
+      onMissing: () => null,
+      quarantine: false,
+      validate: (pin) => typeof pin?.release === 'string' && pin.release !== ''
+    })?.release ?? null
+  )
 }
 
 // `yt:`, `sc:`, and `rmb:` are source-provider namespaces: an album saved from them never answers for an

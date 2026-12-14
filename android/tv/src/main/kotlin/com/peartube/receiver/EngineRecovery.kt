@@ -16,5 +16,9 @@ internal object EngineRestartPolicy {
     /** An engine that stops sooner than this after the process started fails at startup, so a restart would loop. */
     const val MIN_UPTIME_MS = 60_000L
 
-    fun afterExit(uptimeMs: Long, screenVisible: Boolean): EngineRecovery = EngineRecovery.Banner
+    fun afterExit(uptimeMs: Long, screenVisible: Boolean): EngineRecovery = when {
+        uptimeMs < MIN_UPTIME_MS -> EngineRecovery.Banner
+        screenVisible -> EngineRecovery.RelaunchScreen
+        else -> EngineRecovery.RestartProcess
+    }
 }

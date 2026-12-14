@@ -1270,6 +1270,9 @@ class AppModel(private val app: Application) {
     val streamingSavedKeys = MutableStateFlow<Set<String>>(emptySet())
     val downloads = MutableStateFlow<Map<String, DownloadProgress>>(emptyMap())
     private val downloadJobs = ConcurrentHashMap<String, Job>()
+
+    /** Everything the user asked to keep on this device, with how much of each is held now. */
+    val pinnedItems = MutableStateFlow<List<PinnedItem>>(emptyList())
     private val historyFile = AtomicFile(File(dataDir, "watch-history.json"))
     val watchHistory = MutableStateFlow(loadWatchHistory())
     private val likedSongsStore = SongCollectionFileStore(File(dataDir, "liked-songs.json"))
@@ -5846,6 +5849,7 @@ class AppModel(private val app: Application) {
                 if (apiUrl != null && apiUrl != lastLoadedApiUrl) {
                     lastLoadedApiUrl = apiUrl
                     refreshAcquireJobs()
+                    refreshPins()
                     refreshPlugins()
                     refreshSoulseekSettings()
                     refreshMetaSources()
@@ -5869,6 +5873,14 @@ class AppModel(private val app: Application) {
                     refreshAcquireJobs()
                     delay(2_000L)
                 }
+            }
+        }
+        // Pins download in the engine; poll them so the background policy sees each one finish.
+        scope.launch {
+            while (true) {
+                pinnedItems.first { downloadingPins(it).isNotEmpty() }
+                delay(5_000L)
+                loadPins()
             }
         }
         scope.launch {
@@ -6141,6 +6153,7 @@ class AppModel(private val app: Application) {
             (activeVideo.value != null && videoMode.value != VideoDisplayMode.Closed) ||
             downloads.value.isNotEmpty() ||
             acquireJobs.value.any { it.isActive } ||
+            downloadingPins(pinnedItems.value).isNotEmpty() ||
             System.currentTimeMillis() < backgroundSyncUntil
 
     // The one rule for the background: in front, or behind with a cast, active music, a download or
@@ -6165,7 +6178,7 @@ class AppModel(private val app: Application) {
             if (wifiLock.isHeld) wifiLock.release()
             if (multicastLock.isHeld) multicastLock.release()
         }
-        TransferService.sync(app, acquireJobs.value, downloads.value)
+        TransferService.sync(app, acquireJobs.value, downloads.value, pinnedItems.value)
         MediaPlaybackService.sync(app, currentMediaSnapshot())
     }
 
@@ -6828,17 +6841,18 @@ class AppModel(private val app: Application) {
         }
     }
 
-    /** Everything the user asked to keep on this device, with how much of each is held now. */
-    val pinnedItems = MutableStateFlow<List<PinnedItem>>(emptyList())
-
     fun refreshPins() {
-        scope.launch {
-            try {
-                pinnedItems.value = worker.pins()
-            } catch (e: Exception) {
-                if (e is CancellationException) throw e
-                android.util.Log.w("PearTube", "pins failed: ${e.message}")
-            }
+        scope.launch { loadPins() }
+    }
+
+    private suspend fun loadPins() {
+        try {
+            val wasDownloading = downloadingPins(pinnedItems.value).isNotEmpty()
+            pinnedItems.value = worker.pins()
+            if (wasDownloading || downloadingPins(pinnedItems.value).isNotEmpty()) applyBackgroundPolicy()
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            android.util.Log.w("PearTube", "pins failed: ${e.message}")
         }
     }
 

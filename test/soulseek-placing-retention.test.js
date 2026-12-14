@@ -5,7 +5,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import {
+import fs, {
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -15,6 +15,7 @@ import {
   rmSync,
   writeFileSync
 } from 'node:fs'
+import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { createSoulseekPlugin } from '../src/providers/soulseek.js'
@@ -202,6 +203,74 @@ test('a placement gives each file its own name: One.flac in the folder, then One
     stagedShas(storage),
     [zero, oldOne, newOne, newTwo, twoOne, twoTwo].map(sha).sort(),
     'the restart placed both files, each under its own name'
+  )
+  await second.stop()
+})
+
+test('a placement whose plan cannot be saved moves no file, and a restart keeps the download', async (t) => {
+  const storage = mkdtempSync(join(tmpdir(), 'pt-slsk-plan-save-'))
+  t.after(() => rmSync(storage, { recursive: true, force: true }))
+  const jobsFile = join(storage, 'soulseek-jobs.json')
+  const rename = fs.renameSync
+  const restore = () => {
+    fs.renameSync = rename
+    syncBuiltinESMExports()
+  }
+  t.after(restore)
+  // Each save of the job list that holds a placement plan fails, as on a full disk; every other save works.
+  fs.renameSync = (from, to) => {
+    if (to === jobsFile && readFileSync(from, 'utf8').includes('"placing"'))
+      throw Object.assign(new Error('no space left on device'), { code: 'ENOSPC' })
+    return rename(from, to)
+  }
+  syncBuiltinESMExports()
+  const ours = { one: track(70), two: track(71) }
+  const served = new Map([
+    ['Music\\Artist - Album\\One.flac', [ours.one]],
+    ['Music\\Artist - Album\\Two.flac', [ours.two]]
+  ])
+  const moved = []
+  const first = plugin(storage, {
+    served,
+    move: (from, to) => {
+      moved.push(to)
+      renameSync(from, to)
+    }
+  })
+  await assert.rejects(
+    first.mirror({
+      username: 'peer',
+      title: 'Artist - Album (2024)',
+      wait: true,
+      files: ['One.flac', 'Two.flac'].map((n) => ({
+        filename: `Music\\Artist - Album\\${n}`,
+        size: track(0).length
+      }))
+    }),
+    /could not be saved, so no file was moved/
+  )
+  assert.deepEqual(moved, [], 'no file moved')
+  await first.stop()
+  restore()
+
+  const second = plugin(storage, { served })
+  const workDirs = readdirSync(storage).filter((n) => n.startsWith('.slsk-job-'))
+  assert.equal(workDirs.length, 1, 'the download folder is still there')
+  const kept = readdirSync(join(storage, workDirs[0])).map((n) =>
+    sha(readFileSync(join(storage, workDirs[0], n)))
+  )
+  for (const [name, bytes] of Object.entries(ours))
+    assert.ok(kept.includes(sha(bytes)), `the download of ${name} keeps its bytes`)
+  assert.deepEqual(stagedShas(storage), [], 'no track is in an album folder')
+  const saved = JSON.parse(readFileSync(jobsFile, 'utf8')).jobs
+  assert.deepEqual(
+    saved.map((j) => [j.status, j.saved ?? false, j.placing ?? null]),
+    [['failed', false, null]],
+    'the job is kept as failed, with no plan and not marked as saved'
+  )
+  assert.ok(
+    readdirSync(join(storage, 'staging')).every((n) => !n.startsWith('.slsk-part-')),
+    'the temp folder of the placement is gone'
   )
   await second.stop()
 })

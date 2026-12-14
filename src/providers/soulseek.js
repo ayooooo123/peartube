@@ -689,8 +689,10 @@ export function createSoulseekPlugin({
     })
   }
 
+  // Writes the job list. Returns false when the write failed (it logs a warning): only the save of a placement plan
+  // must hold up the work that follows it.
   function saveJobs() {
-    if (!persistJobs || !storage) return
+    if (!persistJobs || !storage) return true
     const now = Date.now()
     const snapshot = []
     for (const [id, j] of jobs) {
@@ -723,8 +725,9 @@ export function createSoulseekPlugin({
       writeJsonState(path, { version: 1, jobs: snapshot }, { mode: 0o600, spaces: 0 })
     } catch (err) {
       logger.warn('soulseek jobs save failed:', err?.message || err)
-      return
+      return false
     }
+    return true
   }
 
   function loadPersistedJobs() {
@@ -1276,9 +1279,20 @@ export function createSoulseekPlugin({
           ...(sidecar ? { sidecar } : {})
         }))
         // The temp folder is recorded with the plan, before any copy into it.
+        const wasSaved = job.saved
         job.partDir = makePartDir()
         Object.assign(job, { phase: 'importing', saved: true })
-        saveJobs()
+        // A plan that is not saved cannot finish after a stop between two moves: no file moves, and the downloads
+        // stay in the download folder.
+        if (!saveJobs()) {
+          removePartDir(job.partDir)
+          delete job.partDir
+          delete job.placing
+          job.saved = wasSaved
+          throw new Error(
+            'The job list could not be saved, so no file was moved. The download is kept.'
+          )
+        }
         try {
           for (const { d, dst } of moves) {
             placed.add(basename(dst))

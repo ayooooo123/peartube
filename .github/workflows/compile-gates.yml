@@ -53,10 +53,12 @@ jobs:
             echo "$FILES" | grep -Eq "$1"
           }
 
-          SHARED='^(worklet/|src/|package\.json$|package-lock\.json$|native\.lock$|\.github/workflows/compile-gates\.yml$)'
+          # spec/ and packages/ (local file: deps such as peartube-torrent-bare) are bundled with src/.
+          SHARED='^(worklet/|src/|spec/|packages/|package\.json$|package-lock\.json$|native\.lock$|\.github/workflows/compile-gates\.yml$)'
 
           if has_match "^ios/" || has_match "$SHARED"; then echo "ios=true" >> "$GITHUB_OUTPUT"; else echo "ios=false" >> "$GITHUB_OUTPUT"; fi
-          if has_match "^tvos/" || has_match "^\.github/workflows/compile-gates\.yml$"; then echo "tvos=true" >> "$GITHUB_OUTPUT"; else echo "tvos=false" >> "$GITHUB_OUTPUT"; fi
+          # tvOS compiles ../ios/App/GeneratedTokens.swift (tvos/project.mjs).
+          if has_match "^tvos/" || has_match "^ios/App/GeneratedTokens\.swift$" || has_match "^\.github/workflows/compile-gates\.yml$"; then echo "tvos=true" >> "$GITHUB_OUTPUT"; else echo "tvos=false" >> "$GITHUB_OUTPUT"; fi
           if has_match "^desktop/" || has_match "$SHARED"; then echo "desktop=true" >> "$GITHUB_OUTPUT"; else echo "desktop=false" >> "$GITHUB_OUTPUT"; fi
           if has_match "^android/" || has_match "$SHARED"; then echo "android=true" >> "$GITHUB_OUTPUT"; else echo "android=false" >> "$GITHUB_OUTPUT"; fi
 

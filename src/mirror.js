@@ -9,6 +9,7 @@
 //   - Dynamically loads custom user plugins dropped into `/data/plugins/*.mjs` or `*.js`
 import {
   closeSync,
+  constants as fsConstants,
   createReadStream,
   existsSync,
   fstatSync,
@@ -196,6 +197,30 @@ function readAlbumPin(folder) {
     }
   } catch {
     return null
+  }
+}
+
+// The stat of the file at `full` when it holds the bytes with `sha256` and the name still leads to that file,
+// unchanged, after the read; else null. The bytes come from one open file. A name that leads to a FIFO or a device
+// must not hold the read or the stop: the open does not wait where the system allows it, and only a regular file is
+// read.
+async function landedFile(full, sha256) {
+  const fd = openSync(full, fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0))
+  let stream = null
+  try {
+    const read = fstatSync(fd)
+    if (!read.isFile()) return null
+    const hash = createHash('sha256')
+    stream = createReadStream(full, { fd })
+    for await (const chunk of stream) hash.update(chunk)
+    const now = lstatSync(full, { throwIfNoEntry: false })
+    const same =
+      now && ['ino', 'dev', 'size', 'mtimeMs', 'ctimeMs'].every((k) => now[k] === read[k])
+    return same && hash.digest('hex') === sha256 ? read : null
+  } finally {
+    // The stream closes the file once it ends or fails; with no stream, the file is closed here.
+    if (stream) stream.destroy()
+    else closeSync(fd)
   }
 }
 
@@ -663,13 +688,22 @@ export async function createMirrorHost({
           // A write past its limit is recorded once it lands; one that fails leaves the file for the next scan.
           if (err?.late) {
             lateWrites.add(key)
-            err.late
-              .then((op) => {
-                if (op) recordIngest(key, st, op)
+            // `written` settles once the ledger is up to date. A write that lands is recorded only while the file
+            // still holds the bytes that landed (`landedFile`), as the file was read: a file put under the name
+            // meanwhile is not recorded, so the next scan adds it, and a file whose mtime alone changed is not written
+            // again.
+            const written = err.late
+              .then(async (op) => {
+                try {
+                  const read = op && (await landedFile(full, op.sha256))
+                  if (read) recordIngest(key, read, op)
+                } catch (lateErr) {
+                  logger.warn('mirror late ledger save failed:', lateErr?.message)
+                }
+                return op
               })
-              .catch((lateErr) => logger.warn('mirror late ledger save failed:', lateErr?.message))
               .finally(() => lateWrites.delete(key))
-            late.push({ file: basename(rel), rel, error: err.message, written: err.late })
+            late.push({ file: basename(rel), rel, error: err.message, written })
           } else failed.push({ file: basename(rel), rel, error: err?.message || String(err) })
         }
       }

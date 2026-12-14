@@ -9,8 +9,9 @@ package com.peartube.app.player
  * layer whose first frames were not HDR-tagged then shows HDR frames at SDR brightness until some
  * other window (the volume panel, for example) changes the hierarchy.
  *
- * One refresh per HDR range, after playback has moved past the sample that first reported it, so a
- * frame of that range is on the layer when SurfaceFlinger looks again. UI thread only.
+ * A refresh is due once a video frame was presented after the sample that first reported the HDR
+ * range, so a frame of that range is on the layer when SurfaceFlinger looks again. It stays due
+ * until one takes effect ([done]). UI thread only.
  */
 internal class HdrLayerRefresh {
     private var range: String? = null
@@ -22,18 +23,21 @@ internal class HdrLayerRefresh {
         range = null
     }
 
-    /** Returns true once per HDR [dynamicRange], on the first sample after a frame of it was shown. */
-    fun onSample(dynamicRange: String?, positionMs: Long): Boolean {
+    /** True while the video is HDR, a frame was presented since its range was first reported, and no refresh took effect. */
+    fun due(dynamicRange: String?, presentedFrames: Long): Boolean {
         val hdr = dynamicRange?.takeUnless { it == SDR }
         if (hdr != range) {
             range = hdr
-            since = positionMs
+            since = presentedFrames
             refreshed = false
             return false
         }
-        if (hdr == null || refreshed || positionMs == since) return false
+        return hdr != null && !refreshed && presentedFrames != since
+    }
+
+    /** The refresh for the current range took effect on a shown layer. */
+    fun done() {
         refreshed = true
-        return true
     }
 
     private companion object {

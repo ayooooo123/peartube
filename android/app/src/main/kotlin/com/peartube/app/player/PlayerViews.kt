@@ -132,13 +132,14 @@ class PlayerHost(private val activity: Activity) {
     }
 
     /**
-     * A playback state sample: the stream's dynamic range ("SDR", "HDR10", ...) at [positionMs].
-     * Once a frame of HDR video is on screen, makes SurfaceFlinger report the video layer to the
-     * display again ([HdrLayerRefresh]); otherwise HDR video can stay at SDR brightness.
+     * A playback state sample: the stream's dynamic range ("SDR", "HDR10", ...) and the count of
+     * video frames presented so far. Once a frame of HDR video is on screen, makes SurfaceFlinger
+     * report the video layer to the display again ([HdrLayerRefresh]); otherwise HDR video can
+     * stay at SDR brightness. Retries on later samples until the layer takes the refresh.
      */
-    fun dynamicRange(range: String?, positionMs: Long) {
-        if (!hdrRefresh.onSample(range, positionMs)) return
-        views?.takeUnless { it.closing }?.refreshHdrLayer()
+    fun dynamicRange(range: String?, presentedFrames: Long) {
+        if (!hdrRefresh.due(range, presentedFrames)) return
+        if (views?.takeUnless { it.closing }?.refreshHdrLayer() == true) hdrRefresh.done()
     }
 
     internal fun videoSurfaceLost() = publish(drain.surfaceLost())
@@ -576,12 +577,14 @@ private class PlayerViews(private val activity: Activity, host: PlayerHost, priv
      * Makes one visible-region change on the video layer without a visible change: alpha one step
      * down, then opaque again. SurfaceFlinger then reports the layer's HDR frames to the display.
      * The video view sits below its window, so SurfaceView never sets this layer's alpha itself.
+     * Returns false when no shown layer took the change.
      */
-    fun refreshHdrLayer() {
-        if (closing) return
-        val layer = video.surfaceControl?.takeIf { it.isValid } ?: return
+    fun refreshHdrLayer(): Boolean {
+        if (closing || hiddenForBackgroundAudio) return false
+        val layer = video.surfaceControl?.takeIf { it.isValid } ?: return false
         SurfaceControl.Transaction().use { it.setAlpha(layer, HDR_REFRESH_ALPHA).apply() }
         SurfaceControl.Transaction().use { it.setAlpha(layer, 1f).apply() }
+        return true
     }
 
     /** Copies the video surface's latest frame, whatever the view's size, scaled into [into]. */

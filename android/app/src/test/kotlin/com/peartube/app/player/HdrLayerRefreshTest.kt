@@ -17,18 +17,24 @@ class HdrLayerRefreshTest {
     private class Policy {
         private val type = runCatching { Class.forName("com.peartube.app.player.HdrLayerRefresh") }.getOrNull()
         private val target: Any
-        private val sample: java.lang.reflect.Method
+        private val due: java.lang.reflect.Method
+        private val done: java.lang.reflect.Method
         private val clear: java.lang.reflect.Method
 
         init {
             assertNotNull("the player has an HDR layer refresh policy", type)
             val cls = type!!
             target = cls.getDeclaredConstructor().newInstance()
-            sample = cls.getMethod("onSample", String::class.java, Long::class.javaPrimitiveType)
+            due = cls.getMethod("due", String::class.java, Long::class.javaPrimitiveType)
+            done = cls.getMethod("done")
             clear = cls.getMethod("reset")
         }
 
-        fun onSample(dynamicRange: String?, positionMs: Long): Boolean = sample.invoke(target, dynamicRange, positionMs) as Boolean
+        fun due(dynamicRange: String?, presentedFrames: Long): Boolean = due.invoke(target, dynamicRange, presentedFrames) as Boolean
+
+        fun done() {
+            done.invoke(target)
+        }
 
         fun reset() {
             clear.invoke(target)
@@ -37,35 +43,56 @@ class HdrLayerRefreshTest {
 
     private val refresh by lazy { Policy() }
 
-    /** Positions are state samples; returns the samples that asked for a refresh. */
-    private fun refreshesFor(vararg samples: Pair<String?, Long>): List<Pair<String?, Long>> =
-        samples.filter { (range, position) -> refresh.onSample(range, position) }
+    /**
+     * Each sample is (dynamic range, frames presented so far), as PlayerHost sees them; a due
+     * refresh takes effect unless [applies] says no layer took it. Returns the samples that refreshed.
+     */
+    private fun refreshesFor(
+        vararg samples: Pair<String?, Long>,
+        applies: (Pair<String?, Long>) -> Boolean = { true },
+    ): List<Pair<String?, Long>> = samples.filter { sample ->
+        refresh.due(sample.first, sample.second) && applies(sample).also { if (it) refresh.done() }
+    }
 
     @Test
-    fun hdrVideoRefreshesOnceAfterItsFirstFrameIsShown() {
-        val asked = refreshesFor("HDR10" to 0L, "HDR10" to 0L, "HDR10" to 250L, "HDR10" to 500L, "HDR10" to 750L)
-        assertEquals("one refresh, once playback moved past the first HDR sample", listOf("HDR10" to 250L), asked)
+    fun hdrVideoRefreshesOnceAfterAFrameIsPresented() {
+        val asked = refreshesFor("HDR10" to 0L, "HDR10" to 0L, "HDR10" to 6L, "HDR10" to 12L, "HDR10" to 18L)
+        assertEquals("one refresh, once a frame was presented after HDR was reported", listOf("HDR10" to 6L), asked)
     }
 
     @Test
     fun sdrOrUnknownVideoNeverRefreshes() {
-        val asked = refreshesFor(null to 0L, null to 250L, "SDR" to 500L, "SDR" to 750L, "SDR" to 1_000L)
+        val asked = refreshesFor(null to 0L, null to 6L, "SDR" to 12L, "SDR" to 18L, "SDR" to 24L)
         assertEquals(emptyList<Pair<String?, Long>>(), asked)
     }
 
-    // Paused or still buffering at the start: no frame of the new range is known to be on screen.
+    // Paused on the first frame, buffering, or decoding audio only: no new frame reaches the layer.
     @Test
-    fun waitsWhilePlaybackHasNotMoved() {
-        val asked = refreshesFor("HLG" to 4_000L, "HLG" to 4_000L, "HLG" to 4_000L)
+    fun waitsWhileNoFrameIsPresented() {
+        val asked = refreshesFor("HLG" to 1L, "HLG" to 1L, "HLG" to 1L)
         assertEquals(emptyList<Pair<String?, Long>>(), asked)
-        assertEquals(true, refresh.onSample("HLG", 4_040L))
+        assertEquals(true, refresh.due("HLG", 2L))
     }
 
     // The range is known only after a few frames (headers parsed from the first packets).
     @Test
     fun hdrReportedMidPlaybackRefreshesAfterTheNextFrame() {
-        val asked = refreshesFor("SDR" to 0L, "SDR" to 250L, "HDR10" to 500L, "HDR10" to 750L, "HDR10" to 1_000L)
-        assertEquals(listOf("HDR10" to 750L), asked)
+        val asked = refreshesFor("SDR" to 0L, "SDR" to 6L, "HDR10" to 12L, "HDR10" to 18L, "HDR10" to 24L)
+        assertEquals(listOf("HDR10" to 18L), asked)
+    }
+
+    // No shown layer yet (views replaced, Surface not bound, hidden for Background Audio).
+    @Test
+    fun aRefreshNoLayerTookIsRetried() {
+        val asked = refreshesFor(
+            "HDR10" to 0L,
+            "HDR10" to 6L,
+            "HDR10" to 12L,
+            "HDR10" to 18L,
+            "HDR10" to 24L,
+            applies = { (_, frames) -> frames >= 18L },
+        )
+        assertEquals(listOf("HDR10" to 18L), asked)
     }
 
     // A track or decoder change gives the layer frames of another HDR kind.
@@ -73,26 +100,26 @@ class HdrLayerRefreshTest {
     fun aNewHdrRangeRefreshesAgain() {
         val asked = refreshesFor(
             "HDR10" to 0L,
-            "HDR10" to 250L,
-            "Dolby Vision P8.1" to 500L,
-            "Dolby Vision P8.1" to 750L,
-            "Dolby Vision P8.1" to 1_000L,
+            "HDR10" to 6L,
+            "Dolby Vision P8.1" to 12L,
+            "Dolby Vision P8.1" to 18L,
+            "Dolby Vision P8.1" to 24L,
         )
-        assertEquals(listOf("HDR10" to 250L, "Dolby Vision P8.1" to 750L), asked)
+        assertEquals(listOf("HDR10" to 6L, "Dolby Vision P8.1" to 18L), asked)
     }
 
     @Test
     fun sdrBetweenTwoHdrStretchesRearmsTheRefresh() {
-        val asked = refreshesFor("HDR10" to 0L, "HDR10" to 250L, "SDR" to 500L, "HDR10" to 750L, "HDR10" to 1_000L)
-        assertEquals(listOf("HDR10" to 250L, "HDR10" to 1_000L), asked)
+        val asked = refreshesFor("HDR10" to 0L, "HDR10" to 6L, "SDR" to 12L, "HDR10" to 18L, "HDR10" to 24L)
+        assertEquals(listOf("HDR10" to 6L, "HDR10" to 24L), asked)
     }
 
     // New views, or the video Surface bound again (PiP, Background Audio): a new layer.
     @Test
     fun resetRefreshesTheNextLayerOfTheSameVideo() {
-        assertEquals(listOf("HDR10" to 250L), refreshesFor("HDR10" to 0L, "HDR10" to 250L))
+        assertEquals(listOf("HDR10" to 6L), refreshesFor("HDR10" to 0L, "HDR10" to 6L))
         refresh.reset()
-        val asked = refreshesFor("HDR10" to 500L, "HDR10" to 500L, "HDR10" to 750L)
-        assertEquals(listOf("HDR10" to 750L), asked)
+        val asked = refreshesFor("HDR10" to 12L, "HDR10" to 12L, "HDR10" to 18L)
+        assertEquals(listOf("HDR10" to 18L), asked)
     }
 }

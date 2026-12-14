@@ -519,7 +519,7 @@ fun VideoSessionHost(
             st.displayAspect?.let { host.fit(it) }
             st.videoFps?.let { host.matchFrameRate(it) }
             host.shown(st.positionMs)
-            host.dynamicRange(st.videoDynamicRange, st.positionMs)
+            host.dynamicRange(st.videoDynamicRange, st.presentedFrames)
             state = st
             model.updateVideoPlaybackState(
                 playing = st.playing && !st.ended,

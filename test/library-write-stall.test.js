@@ -91,9 +91,9 @@ const fakeAddon = () => ({
   }
 })
 
-// The node as the mirror sees it. `mode` for appends — `hold`: waits until the test releases it (or never); `fail`:
-// fails after the limit; `slow`: lands after the limit; `pass`: straight through. `holdNextPut()`: the next put
-// waits until the test rejects it, as in a process that stops mid-import.
+// The node as the mirror sees it. `mode` for appends — `hold`: waits until the test releases or fails it (or
+// never); `fail`: fails after the limit; `slow`: lands after the limit; `pass`: straight through. `holdNextPut()`:
+// the next put waits until the test rejects it, as in a process that stops mid-import.
 function stallingNode(node) {
   const ctl = { mode: 'pass', held: [], appends: [], nextPut: null }
   const stalling = Object.create(node)
@@ -110,8 +110,9 @@ function stallingNode(node) {
     ctl.held.push(entry)
     if (ctl.mode === 'fail')
       return sleep(600).then(() => Promise.reject(new Error('Vault is locked')))
-    entry.write = new Promise((resolve) => {
+    entry.write = new Promise((resolve, reject) => {
       entry.release = resolve
+      entry.fail = () => reject(new Error('Vault is locked'))
     }).then(() => node.append(op))
     return entry.write
   }
@@ -552,10 +553,11 @@ test(
       assert.ok(held, 'the save answered while its library write still runs')
       assert.equal(held.files, 1)
       assert.equal(held.ingested, 0, 'the write has not landed')
-      const job = mirror.getProviderJob(held.jobId)
-      assert.equal(job.status, 'done')
-      assert.match(job.note, /1 of 1 tracks are still being added to the library/)
-      assert.deepEqual(job.sha256s, [])
+      assert.equal(held.pending, 1)
+      const job = () => mirror.getProviderJob(held.jobId)
+      assert.deepEqual([job().status, job().phase], ['announcing', 'importing'], 'not done yet')
+      assert.match(job().note, /1 of 1 tracks are still being added to the library/)
+      assert.deepEqual(job().sha256s, [])
       assert.equal(ctl.held.length, 1)
 
       ctl.mode = 'pass'
@@ -569,9 +571,131 @@ test(
       ctl.held[0].release()
       await ctl.held[0].write
       await until(async () => inLibrary(ctl.held[0].op.sha256), 'the held write lands')
+      await until(() => job().status === 'done', 'the job is done once its write lands')
+      assert.deepEqual(job().sha256s, [ctl.held[0].op.sha256])
+      assert.equal(job().note, undefined, 'no track is reported as pending or not saved')
       await sleep(200)
       assert.equal((await mirror.run('watch-dir')).ingested, 0, 'the ledger records the late write')
       assert.equal(ctl.appends.length, 2, 'still one write per track')
+    } finally {
+      for (const e of ctl.held) e.release?.()
+    }
+  }
+)
+
+// Saves of `n` tracks for each provider that ends its save with `finishSave`. Each URL is new for each album.
+const lateSaves = {
+  youtube: (album, n, seed) => ({
+    artist: 'Late',
+    album,
+    tracks: Array.from({ length: n }, (_, i) => ({
+      videoId: `${seed.repeat(10)}${i + 1}`,
+      title: `Track ${i + 1}`
+    }))
+  }),
+  soundcloud: (album, n) => ({
+    artist: 'Late',
+    album,
+    tracks: Array.from({ length: n }, (_, i) => ({
+      url: `https://soundcloud.com/late/${encodeURIComponent(album)}-${i + 1}`,
+      title: `Track ${i + 1}`
+    }))
+  }),
+  rumble: (album, n) => ({
+    audio: true,
+    artist: 'Late',
+    album,
+    tracks: Array.from({ length: n }, (_, i) => ({
+      url: `https://rumble.com/v${encodeURIComponent(album)}-${i + 1}.html`,
+      title: `Track ${i + 1}`
+    }))
+  })
+}
+
+// A save whose writes ran past its wait showed "done" at once, with no sha for those files, and never changed again.
+test(
+  'each provider shows a late library write as pending until it settles, and keeps the file of a write that fails',
+  { timeout: 180_000 },
+  async (t) => {
+    const { ctl, host, inLibrary, watchDir } = await setup(t)
+    const mirror = await youtubeHost(host, { importWaitMs: 1_000 })
+    const media = (album) =>
+      readdirSync(watchDir)
+        .filter((d) => d.startsWith(`Late - ${album}`))
+        .flatMap((d) => readdirSync(join(watchDir, d)).filter((f) => f.endsWith('.m4a')))
+    const save = (name, payload) =>
+      within(
+        mirror.mirrorProvider(name, { ...payload, wait: true }).then(
+          (res) => res,
+          (err) => ({ error: String(err?.message || err) })
+        ),
+        20_000
+      )
+    try {
+      for (const [name, payload] of Object.entries(lateSaves)) {
+        // One write lands late, one fails late.
+        const album = `Split ${name}`
+        ctl.mode = 'hold'
+        const from = ctl.held.length
+        const before = ctl.appends.length
+        const res = await save(name, payload(album, 2, 'b'))
+        assert.ok(res, `${name}: the save answered while its writes still run`)
+        assert.deepEqual([res.error, res.files, res.ingested, res.pending], [undefined, 2, 0, 2])
+        const job = () => mirror.getProviderJob(res.jobId)
+        assert.deepEqual(
+          [job().status, job().phase, job().sha256s],
+          ['announcing', 'importing', []],
+          `${name}: not done while its writes run`
+        )
+        assert.match(job().note, /2 of 2 \w+ are still being added to the library/)
+        const [lands, fails] = ctl.held.slice(from)
+        assert.ok(lands && fails, `${name}: both writes are held`)
+        lands.release()
+        await until(() => job().sha256s.length === 1, `${name}: the write that landed counts`)
+        assert.equal(job().status, 'announcing', `${name}: one write still runs`)
+        assert.match(job().note, /1 of 2 \w+ are still being added to the library/)
+        ctl.mode = 'pass'
+        fails.fail()
+        await until(() => job().status === 'done', `${name}: done once each write settled`)
+        assert.deepEqual(job().sha256s, [lands.op.sha256])
+        assert.ok(await inLibrary(lands.op.sha256))
+        assert.equal(job().skipped.length, 1)
+        assert.match(job().skipped[0].error, /Adding to the library failed/)
+        assert.match(job().note, /1 of 2 \w+ not saved/)
+        assert.doesNotMatch(job().note, /still being added/)
+        assert.equal(media(album).length, 2, `${name}: both files stay`)
+        assert.equal(ctl.appends.length - before, 2, `${name}: one write per file`)
+        await sleep(200)
+        assert.equal(
+          (await mirror.run('watch-dir')).ingested,
+          1,
+          `${name}: the next import adds it`
+        )
+        assert.equal((await mirror.run('watch-dir')).ingested, 0, `${name}: once`)
+        assert.equal(ctl.appends.length - before, 3, `${name}: no second write of the landed file`)
+
+        // The only write fails late: the job fails, and the file stays for the next import.
+        const gone = `Gone ${name}`
+        ctl.mode = 'hold'
+        const one = await save(name, payload(gone, 1, 'c'))
+        assert.ok(one, `${name}: the second save answered`)
+        assert.deepEqual([one.error, one.pending], [undefined, 1])
+        ctl.mode = 'pass'
+        ctl.held.at(-1).fail()
+        const failed = () => mirror.getProviderJob(one.jobId)
+        await until(
+          () => failed().status === 'failed',
+          `${name}: a save with no file imported fails`
+        )
+        assert.match(failed().error, /could not import the saved .*Adding to the library failed/)
+        assert.equal(media(gone).length, 1, `${name}: its file stays`)
+        await sleep(200)
+        assert.equal(
+          (await mirror.run('watch-dir')).ingested,
+          1,
+          `${name}: the next import adds it`
+        )
+      }
     } finally {
       for (const e of ctl.held) e.release?.()
     }

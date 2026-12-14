@@ -168,12 +168,13 @@ export function placeFiles({ finalDir, folderName, pin, files, placed }) {
 }
 
 // Ends a save after the album's own import (`scan`): a placed file that the import refused joins `job.skipped`, and
-// the job is done. A placed file whose library write still runs (`scan.late`) is counted in `job.note`: the mirror
-// records it once the write lands. Throws when the import took none of the placed files. `got`: the downloads
-// (`{ item, ext }`);
-// `fileOf(item, ext)`: the name each one was saved under. `noun`: what the save counts ("tracks"); `saved`: what the
-// error calls the files. Matches are by path inside the import folder: another album's file of the same name is not
-// this save's.
+// the job is done. While a placed file's library write still runs (`scan.late`), the job stays at "importing" and
+// `job.note` counts the file. Each such write ends the job's wait when it settles: a write that lands adds its file
+// to `job.sha256s`, and a write that fails puts its file in `job.skipped`. The file stays in the import folder in both
+// cases, so the next import adds a file whose write failed. Throws when the import took none of the placed files.
+// `got`: the downloads (`{ item, ext }`); `fileOf(item, ext)`: the name each one was saved under. `noun`: what the
+// save counts ("tracks"); `saved`: what the error calls the files. Matches are by path inside the import folder:
+// another album's file of the same name is not this save's.
 export function finishSave({
   job,
   scan,
@@ -188,16 +189,18 @@ export function finishSave({
   onchange
 }) {
   const relOf = (name) => `${folderName}/${name}`
-  const refused = (scan?.failed || []).filter((f) => placed.has(f.file) && f.rel === relOf(f.file))
-  for (const f of refused) {
+  const mine = (f) => placed.has(f.file) && f.rel === relOf(f.file)
+  const skip = (f, error) => {
     const g = got.find((x) => fileOf(x.item, x.ext) === f.file)
     job.skipped.push({
       track: g?.item.track ?? null,
       title: g?.item.title || f.file,
-      error: `Not imported: ${String(f.error).slice(0, 160)}`
+      error: `Not imported: ${String(error).slice(0, 160)}`
     })
   }
-  const imported = placed.size - refused.length
+  const refused = (scan?.failed || []).filter(mine)
+  for (const f of refused) skip(f, f.error)
+  let imported = placed.size - refused.length
   if (!imported)
     throw Object.assign(
       new Error(`The relay could not import the saved ${saved}: ${refused[0].error}`),
@@ -205,23 +208,45 @@ export function finishSave({
         status: 500
       }
     )
-  if (job.skipped.length) job.note = skippedNote(job, count, noun)
-  const pending = (scan?.late || []).filter((f) => placed.has(f.file) && f.rel === relOf(f.file))
-  if (pending.length) {
-    const still = `${pending.length} of ${count} ${noun} are still being added to the library.`
-    job.note = job.note ? `${job.note} ${still}`.slice(0, 600) : still
-  }
   const items = scan?.items || []
+  const pending = (scan?.late || []).filter(mine)
+  let left = pending.length
+  // The state and the note for what is known now.
+  const show = () => {
+    const notes = job.skipped.length ? [skippedNote(job, count, noun)] : []
+    if (left) notes.push(`${left} of ${count} ${noun} are still being added to the library.`)
+    if (notes.length) job.note = notes.join(' ').slice(0, 600)
+    else delete job.note
+    Object.assign(
+      job,
+      left ? { status: 'announcing', phase: 'importing' } : { status: 'done', phase: 'done' }
+    )
+  }
   Object.assign(job, {
-    status: 'done',
-    phase: 'done',
     size: doneBytes,
     bytes: doneBytes,
     total: doneBytes,
-    sha256s: items
-      .filter((it) => placed.has(it.file) && it.rel === relOf(it.file))
-      .map((it) => it.sha256)
+    sha256s: items.filter(mine).map((it) => it.sha256)
   })
+  show()
+  for (const f of pending)
+    f.written.then((op) => {
+      left--
+      if (op) job.sha256s.push(op.sha256)
+      else {
+        skip(f, 'Adding to the library failed.')
+        imported--
+      }
+      show()
+      if (!imported)
+        failSave(
+          job,
+          new Error(`The relay could not import the saved ${saved}: Adding to the library failed.`),
+          false,
+          null
+        )
+      onchange?.()
+    })
   onchange?.()
   return {
     jobId: job.jobId,
@@ -230,6 +255,7 @@ export function finishSave({
     files: imported,
     bytes: doneBytes,
     ingested: scan?.ingested || 0,
+    pending: pending.length,
     items,
     skipped: job.skipped
   }

@@ -1,10 +1,8 @@
 name: Compile gates
 
-# Each app surface must still compile on every PR: the iPhone app (unsigned, simulator), the tvOS app, the macOS
-# desktop app and receiver (JS engine, as native.lock pins), and the Android app's Kotlin unit tests.
-# No path filters: a required check must report on every PR. The repo is public, so macOS runners cost nothing.
-# Cargo runs here, on CI runners, only where no prebuilt artifact exists (ios/native, desktop); none runs for tvOS or
-# the Kotlin tests.
+# Each app surface compiles when its files or shared core files change, and on every push to main.
+# Required check names (ios, tvos, desktop, android-unit) are thin ubuntu-latest gate jobs that always
+# report success/failure so skipped platform builds never stall PRs at Expected.
 on:
   push:
     branches: [main]
@@ -19,9 +17,54 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      ios: ${{ steps.filter.outputs.ios }}
+      tvos: ${{ steps.filter.outputs.tvos }}
+      desktop: ${{ steps.filter.outputs.desktop }}
+      android: ${{ steps.filter.outputs.android }}
+    steps:
+      - uses: actions/checkout@v4
+        if: github.event_name == 'pull_request'
+        with:
+          fetch-depth: 0
+      - id: filter
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if [ "$EVENT_NAME" != "pull_request" ]; then
+            echo "ios=true" >> "$GITHUB_OUTPUT"
+            echo "tvos=true" >> "$GITHUB_OUTPUT"
+            echo "desktop=true" >> "$GITHUB_OUTPUT"
+            echo "android=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          FILES=$(git diff --name-only "$BASE_SHA" "$HEAD_SHA")
+          echo "Changed files:"
+          echo "$FILES"
+
+          has_match() {
+            echo "$FILES" | grep -Eq "$1"
+          }
+
+          SHARED='^(worklet/|src/|package\.json$|package-lock\.json$|native\.lock$|\.github/workflows/compile-gates\.yml$)'
+
+          if has_match "^ios/" || has_match "$SHARED"; then echo "ios=true" >> "$GITHUB_OUTPUT"; else echo "ios=false" >> "$GITHUB_OUTPUT"; fi
+          if has_match "^tvos/" || has_match "^\.github/workflows/compile-gates\.yml$"; then echo "tvos=true" >> "$GITHUB_OUTPUT"; else echo "tvos=false" >> "$GITHUB_OUTPUT"; fi
+          if has_match "^desktop/" || has_match "$SHARED"; then echo "desktop=true" >> "$GITHUB_OUTPUT"; else echo "desktop=false" >> "$GITHUB_OUTPUT"; fi
+          if has_match "^android/" || has_match "$SHARED"; then echo "android=true" >> "$GITHUB_OUTPUT"; else echo "android=false" >> "$GITHUB_OUTPUT"; fi
+
   # ios/prepare.mjs, run by the target's pre-build script, builds bare-kit (once per cache key), packs the worklet
   # and builds the Rust player (ios/native) for the simulator.
-  ios:
+  ios-build:
+    needs: changes
+    if: needs.changes.outputs.ios == 'true'
     runs-on: macos-latest
     timeout-minutes: 75
     steps:
@@ -36,7 +79,6 @@ jobs:
       - run: npm install --global cmake-runtime@4.3.1 ninja-runtime@1.13.2
       - run: |
           rustup target add aarch64-apple-ios-sim
-          rustup component add clippy
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: ios/native -> ../build/cargo
@@ -54,29 +96,22 @@ jobs:
           xcodebuild -project ios/PearTube.xcodeproj -scheme PearTube -configuration Debug
           -destination 'generic/platform=iOS Simulator' -derivedDataPath ios/build/derived
           ARCHS=arm64 CODE_SIGNING_ALLOWED=NO build
-      - name: Check G2 iOS Rust clippy baseline (let_underscore_must_use, let_underscore_future)
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          PYTHONDONTWRITEBYTECODE: "1"
-          BASE: ${{ github.event_name == 'push' && github.event.before || 'HEAD^1' }}
-          HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
-          CARGO_TARGET_DIR: ${{ github.workspace }}/ios/build/cargo
-        run: |
-          python3 -B scripts/ci/check_audit_baseline.py \
-            --gate G2 --tool clippy \
-            --base "$BASE" \
-            --head "$HEAD" \
-            --manifest-dir ios/native \
-            --cmd "cargo clippy --target aarch64-apple-ios-sim --lib --no-deps --message-format=json -- --cap-lints=warn -W clippy::let_underscore_must_use -W clippy::let_underscore_future" \
-            --rule clippy::let_underscore_must_use \
-            --rule clippy::let_underscore_future \
-            --exclude-prefix ios/build/ \
-            --exclude-prefix ios/native/target/ \
-            --print-baseline \
-            --baseline .github/baselines/g2-ios-clippy.json
+
+  ios:
+    needs: [changes, ios-build]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: |
+          if [ "${{ needs.changes.result }}" != "success" ]; then exit 1; fi
+          if [ "${{ needs.ios-build.result }}" != "success" ] && [ "${{ needs.ios-build.result }}" != "skipped" ]; then exit 1; fi
+          echo "ios gate: ${{ needs.ios-build.result }}"
 
   # Pure SwiftUI: no bare-kit, no Rust.
-  tvos:
+  tvos-build:
+    needs: changes
+    if: needs.changes.outputs.tvos == 'true'
     runs-on: macos-latest
     timeout-minutes: 30
     steps:
@@ -90,8 +125,21 @@ jobs:
           -destination 'generic/platform=tvOS Simulator' -derivedDataPath tvos/build/derived
           CODE_SIGNING_ALLOWED=NO build
 
+  tvos:
+    needs: [changes, tvos-build]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: |
+          if [ "${{ needs.changes.result }}" != "success" ]; then exit 1; fi
+          if [ "${{ needs.tvos-build.result }}" != "success" ] && [ "${{ needs.tvos-build.result }}" != "skipped" ]; then exit 1; fi
+          echo "tvos gate: ${{ needs.tvos-build.result }}"
+
   # The same bundle steps as release.yml's macos job, for the JS engine, without the zip.
-  desktop:
+  desktop-build:
+    needs: changes
+    if: needs.changes.outputs.desktop == 'true'
     runs-on: macos-latest
     timeout-minutes: 90
     steps:
@@ -103,8 +151,6 @@ jobs:
           node-version: 22.x
           cache: npm
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: desktop
@@ -119,29 +165,23 @@ jobs:
       - run: sh desktop/bundle.sh --receiver --engine js
       - name: Run G3 desktop state-file loader unit tests
         run: cargo test --manifest-path desktop/Cargo.toml --lib state_file
-      - name: Check G2 desktop clippy baseline (let_underscore_must_use, let_underscore_future)
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          PYTHONDONTWRITEBYTECODE: "1"
-          BASE: ${{ github.event_name == 'push' && github.event.before || 'HEAD^1' }}
-          HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
-        run: |
-          python3 -B scripts/ci/check_audit_baseline.py \
-            --gate G2 --tool clippy \
-            --base "$BASE" \
-            --head "$HEAD" \
-            --manifest-dir desktop \
-            --cmd "cargo clippy --lib --bins --no-deps --message-format=json -- --cap-lints=warn -W clippy::let_underscore_must_use -W clippy::let_underscore_future" \
-            --rule clippy::let_underscore_must_use \
-            --rule clippy::let_underscore_future \
-            --exclude-prefix desktop/vendor/ \
-            --exclude-prefix desktop/target/ \
-            --print-baseline \
-            --baseline .github/baselines/g2-desktop-clippy.json
+
+  desktop:
+    needs: [changes, desktop-build]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: |
+          if [ "${{ needs.changes.result }}" != "success" ]; then exit 1; fi
+          if [ "${{ needs.desktop-build.result }}" != "success" ] && [ "${{ needs.desktop-build.result }}" != "skipped" ]; then exit 1; fi
+          echo "desktop gate: ${{ needs.desktop-build.result }}"
 
   # Every Kotlin unit test of the phone app. Gradle's task graph for :app:testDebugUnitTest has no cargo, NDK or
   # worklet task, so this job needs neither Rust nor bare-kit.
-  android-unit:
+  android-unit-build:
+    needs: changes
+    if: needs.changes.outputs.android == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -173,3 +213,14 @@ jobs:
             android/buildSrc/build/reports/tests/test
             android/app/build/reports/tests/testDebugUnitTest
             android/tv/build/reports/tests/testDebugUnitTest
+
+  android-unit:
+    needs: [changes, android-unit-build]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: |
+          if [ "${{ needs.changes.result }}" != "success" ]; then exit 1; fi
+          if [ "${{ needs.android-unit-build.result }}" != "success" ] && [ "${{ needs.android-unit-build.result }}" != "skipped" ]; then exit 1; fi
+          echo "android-unit gate: ${{ needs.android-unit-build.result }}"

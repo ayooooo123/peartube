@@ -986,6 +986,8 @@ interface TvCandidateLinkingHost {
     fun currentStatus(): Status?
     fun guestDataSummary(): TvGuestDataSummary
     fun onBeforeStartLinking() {}
+    /** The link flow that reopened the node ended: applied, failed, stopped, or cancelled. */
+    fun onLinkedReopenEnded() {}
     fun onVaultLockedRequired() {}
     fun onPairStatusUpdated(status: PairStatus) {}
     suspend fun pairStartCandidate(deviceName: String, ttlMs: Long): PairStatus
@@ -1296,6 +1298,7 @@ class TvCandidateLinkingController(
         if (finalizeLinkJob?.isActive == true) return
         finalizeLinkJob = scope.launch {
             var enteredPostCommit = false
+            var reopened = false
             try {
                 if (!isSessionActive(attemptId, sessionId)) return@launch
                 val expectedChannel = event.channelKey.trim().lowercase(Locale.ROOT)
@@ -1311,6 +1314,7 @@ class TvCandidateLinkingController(
                     (expectedChannel.isNotBlank() && curStatus?.channel?.lowercase(Locale.ROOT) != expectedChannel)
                 var reopenedStatus: Status? = null
                 if (needsReopen) {
+                    reopened = true
                     reopenedStatus = host.reopenLinkedNode(
                         settings = nextSettings,
                         deviceName = host.defaultDeviceName(),
@@ -1443,6 +1447,8 @@ class TvCandidateLinkingController(
                         closeSession = true,
                     )
                 }
+            } finally {
+                if (reopened) host.onLinkedReopenEnded()
             }
         }
     }
@@ -1678,6 +1684,10 @@ internal interface TvLinkingAndSyncStateCallbacks {
     fun guestDataSummary(): TvGuestDataSummary
     fun defaultDeviceName(): String
     fun onBeforeStartLinkingUi() {}
+    /** The node starts to open the account of a link that is not verified yet. */
+    fun onLinkedAccountReopening() {}
+    /** The link flow that reopened the node ended: applied, failed, stopped, or cancelled. */
+    fun onLinkedAccountReopenEnded() {}
     fun onVaultLockedRequired() {}
     fun onPairStatusUpdated(status: PairStatus) {}
     fun onAccountSyncStatusUpdated(status: AccountSyncStatus) {}
@@ -1790,6 +1800,7 @@ internal class TvLinkingAndSyncWiring(
                 syncCoordinator.deferredAccountSyncAfterLink = false
                 callbacks.onBeforeStartLinkingUi()
             }
+            override fun onLinkedReopenEnded() = callbacks.onLinkedAccountReopenEnded()
             override fun onVaultLockedRequired() = callbacks.onVaultLockedRequired()
             override fun onPairStatusUpdated(status: PairStatus) = callbacks.onPairStatusUpdated(status)
             override suspend fun pairStartCandidate(deviceName: String, ttlMs: Long): PairStatus =
@@ -1801,6 +1812,7 @@ internal class TvLinkingAndSyncWiring(
                 keepCurrentStorage: Boolean,
                 skipAutoMigrate: Boolean,
             ): Pair<Status, String?> {
+                callbacks.onLinkedAccountReopening()
                 val (started, recInfo) = engine.startNodeAndReceiver(
                     settings = settings,
                     name = deviceName,

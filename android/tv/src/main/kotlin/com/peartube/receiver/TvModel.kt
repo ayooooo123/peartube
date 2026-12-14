@@ -2164,6 +2164,7 @@ object TvStateLogic {
 class TvModel(
     private val appContext: Context,
     val worker: ReceiverWorker,
+    librarySearch: (suspend () -> List<Entry>)? = null,
 ) {
     companion object {
         private val EPISODE_CODE_RE = Regex("""s(\d{1,2})e(\d{1,3})""", RegexOption.IGNORE_CASE)
@@ -2195,6 +2196,16 @@ class TvModel(
 
     private val _catalog = MutableStateFlow(LibraryCatalog.Empty)
     val catalog: StateFlow<LibraryCatalog> = _catalog.asStateFlow()
+
+    private val library = TvLibraryLoader(
+        search = librarySearch ?: { worker.search() },
+        publish = { list, built ->
+            _entries.value = list
+            _catalog.value = built
+        },
+    )
+    val libraryLoad: StateFlow<TvLibraryLoad> = library.state
+    private val libraryLinking = TvLibraryLinking(library)
 
     private val _watchHistory = MutableStateFlow(loadLocalWatchHistory())
     val watchHistory: StateFlow<Map<String, WatchProgress>> = _watchHistory.asStateFlow()
@@ -2327,8 +2338,12 @@ class TvModel(
         TvLinkingAndSyncWiring(
             scope = scope,
             firstRunState = _firstRunState,
-            engine = worker.asLinkingEngine(),
+            engine = libraryLinking.engine(worker.asLinkingEngine()),
             callbacks = object : TvLinkingAndSyncStateCallbacks {
+                // The library shows no list of the new account until the link is verified and saved, or, after the
+                // link flow ended without it, until a new link or a new status shows the node on the saved account.
+                override fun onLinkedAccountReopening() = libraryLinking.onReopening()
+                override fun onLinkedAccountReopenEnded() = libraryLinking.onReopenEnded()
                 override fun currentSettings(): Settings = _settings.value
                 override fun currentStatus(): Status? = _status.value
                 override fun currentWatchHistory(): Map<String, WatchProgress> = _watchHistory.value
@@ -2407,8 +2422,7 @@ class TvModel(
                     _status.value = status
                     _identity.value = identity
                     _accountSyncStatus.value = syncStatus
-                    _entries.value = entries
-                    _catalog.value = withContext(Dispatchers.Default) { LibraryCatalog.build(entries) }
+                    libraryLinking.onApplied(entries)
                 }
                 override fun onVaultStatusUpdated(status: VaultStatus) {
                     _vaultStatus.value = status
@@ -3048,17 +3062,25 @@ class TvModel(
     fun refreshCore() {
         refreshJob?.cancel()
         refreshJob = scope.launch {
-            runCatching { worker.status() }.onSuccess { st ->
-                _status.value = st
-                handleApiUrlCandidate(st.apiUrl)
-            }
-            runCatching { worker.search() }.onSuccess { list ->
-                val built = withContext(Dispatchers.Default) { LibraryCatalog.build(list) }
-                _entries.value = list
-                _catalog.value = built
-            }
+            library.recoverWith(
+                status = {
+                    runCatching { worker.status() }.onSuccess { st ->
+                        _status.value = st
+                        handleApiUrlCandidate(st.apiUrl)
+                    }.getOrNull()
+                },
+                serves = { st -> servesSavedAccount(st, _settings.value, _firstRunState.value.accountMode.isGuestLike) },
+            )
+            // runCatching above also catches a cancel; recoverWith ends a cancelled refresh before its search, so it
+            // does not replace a newer library search.
+            library.refresh()
             refreshAccountDetailsInternal()
         }
+    }
+
+    // Searches the library again; the Retry of the library screen. A search still running gives way to this one.
+    fun retryLibrary() {
+        scope.launch { library.refresh() }
     }
 
     fun refreshAccountDetails() {

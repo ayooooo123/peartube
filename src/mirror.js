@@ -725,6 +725,15 @@ export async function createMirrorHost({
     if (closed || cancelled()) throw new Error('Cancelled')
     place()
     const scan = await scanFolder(dir, ctx, prefix)
+    // The sha256 that the ledger records for `rel` (in `dir`) when the record matches the file as it now is, or null.
+    // A scan also skips a file whose write still runs (`lateWrites`): that file is not recorded.
+    scan.recorded = (rel) => {
+      const prev = watchLedger[prefix + rel]
+      const st = prev && statSync(join(dir, rel), { throwIfNoEntry: false })
+      return st && prev.size === st.size && prev.mtimeMs === Math.trunc(st.mtimeMs)
+        ? prev.sha256
+        : null
+    }
     if (!awaitLate || !scan.late?.length) return scan
     const ops = scan.late.map(() => undefined)
     const landed = Promise.all(

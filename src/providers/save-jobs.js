@@ -171,7 +171,10 @@ export function placeFiles({ finalDir, folderName, pin, files, placed }) {
 // the job is done. While a placed file's library write still runs (`scan.late`), the job stays at "importing" and
 // `job.note` counts the file. Each such write ends the job's wait when it settles: a write that lands adds its file
 // to `job.sha256s`, and a write that fails puts its file in `job.skipped`. The file stays in the import folder in both
-// cases, so the next import adds a file whose write failed. Throws when the import took none of the placed files.
+// cases, so the next import adds a file whose write failed. A placed file counts as imported only when the ledger
+// records it (`scan.recorded`, from this import or an earlier one): a file that the import did not reach (it stopped
+// at a close, or another write of that path still runs) is skipped. Throws when the import took none of the placed
+// files.
 // `got`: the downloads (`{ item, ext }`); `fileOf(item, ext)`: the name each one was saved under. `noun`: what the
 // save counts ("tracks"); `saved`: what the error calls the files. Matches are by path inside the import folder:
 // another album's file of the same name is not this save's.
@@ -200,16 +203,23 @@ export function finishSave({
   }
   const refused = (scan?.failed || []).filter(mine)
   for (const f of refused) skip(f, f.error)
-  let imported = placed.size - refused.length
+  const pending = (scan?.late || []).filter(mine)
+  const recorded = scan?.recorded
+  const open = new Set([...refused, ...pending].map((f) => f.file))
+  const missed = recorded ? [...placed].filter((n) => !open.has(n) && !recorded(relOf(n))) : []
+  const notReached = 'The import did not add this file. The next import adds it.'
+  for (const file of missed) skip({ file }, notReached)
+  let imported = placed.size - refused.length - missed.length
   if (!imported)
     throw Object.assign(
-      new Error(`The relay could not import the saved ${saved}: ${refused[0].error}`),
+      new Error(
+        `The relay could not import the saved ${saved}: ${refused[0]?.error ?? notReached}`
+      ),
       {
         status: 500
       }
     )
   const items = scan?.items || []
-  const pending = (scan?.late || []).filter(mine)
   let left = pending.length
   // The state and the note for what is known now.
   const show = () => {
@@ -226,7 +236,7 @@ export function finishSave({
     size: doneBytes,
     bytes: doneBytes,
     total: doneBytes,
-    sha256s: items.filter(mine).map((it) => it.sha256)
+    sha256s: recorded ? [...placed].map((n) => recorded(relOf(n))).filter(Boolean) : []
   })
   show()
   for (const f of pending)

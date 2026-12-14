@@ -15,6 +15,7 @@ import {
   renameSync,
   rmSync,
   statSync,
+  utimesSync,
   writeFileSync
 } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -499,8 +500,9 @@ test(
   }
 )
 
-// A YouTube host whose downloads are synthetic M4A files. `opts` go to the host.
-const youtubeHost = (host, opts) =>
+// A YouTube host whose downloads are synthetic M4A files that hold the URL. `opts` go to the host. `at`: the mtime
+// (seconds) of each download, or null for the time of the write.
+const youtubeHost = (host, opts, at = null) =>
   host({
     ...opts,
     youtube: {
@@ -511,10 +513,22 @@ const youtubeHost = (host, opts) =>
           path,
           Buffer.concat([Buffer.from([0, 0, 0, 24]), Buffer.from('ftypM4A '), Buffer.from(url)])
         )
+        if (at) utimesSync(path, at, at)
         return { path, size: null }
       }
     }
   })
+// The media files that the saves of `album` placed in `watchDir`.
+const mediaIn = (watchDir, album) =>
+  readdirSync(watchDir)
+    .filter((d) => d.startsWith(`Late - ${album}`))
+    .flatMap((d) => readdirSync(join(watchDir, d)).filter((f) => f.endsWith('.m4a')))
+// The answer of a save that waits, or `{ error }` when it rejects.
+const saveWait = (mirror, name, payload) =>
+  mirror.mirrorProvider(name, { ...payload, wait: true }).then(
+    (res) => res,
+    (err) => ({ error: String(err?.message || err) })
+  )
 // The save's answer, or `{ error }` when it rejects, so a wrong answer fails an assertion.
 const saveOne = (mirror, album, videoId) =>
   mirror
@@ -619,18 +633,8 @@ test(
   async (t) => {
     const { ctl, host, inLibrary, watchDir } = await setup(t)
     const mirror = await youtubeHost(host, { importWaitMs: 1_000 })
-    const media = (album) =>
-      readdirSync(watchDir)
-        .filter((d) => d.startsWith(`Late - ${album}`))
-        .flatMap((d) => readdirSync(join(watchDir, d)).filter((f) => f.endsWith('.m4a')))
-    const save = (name, payload) =>
-      within(
-        mirror.mirrorProvider(name, { ...payload, wait: true }).then(
-          (res) => res,
-          (err) => ({ error: String(err?.message || err) })
-        ),
-        20_000
-      )
+    const media = (album) => mediaIn(watchDir, album)
+    const save = (name, payload) => within(saveWait(mirror, name, payload), 20_000)
     try {
       for (const [name, payload] of Object.entries(lateSaves)) {
         // One write lands late, one fails late.
@@ -696,6 +700,149 @@ test(
           `${name}: the next import adds it`
         )
       }
+    } finally {
+      for (const e of ctl.held) e.release?.()
+    }
+  }
+)
+
+// The import stops at a close before the second of two tracks. The save counted that track as imported: its count was
+// the placed files less the refused ones. `settle(entry)` ends the held first write once the close has begun.
+async function stopDuringFirstWrite(t, settle) {
+  const { ctl, host, watchDir } = await setup(t)
+  // Longer than the test takes to settle the write: the close waits for it, not for this limit.
+  const mirror = await youtubeHost(host, { announceTimeoutMs: 5_000 })
+  try {
+    ctl.mode = 'hold'
+    const queued = await mirror.mirrorProvider('youtube', lateSaves.youtube('Stop', 2, 'd'))
+    await until(() => ctl.held.length === 1, 'the first write started')
+    const closing = mirror.close().then(
+      () => true,
+      (err) => ({ error: String(err?.message || err) })
+    )
+    settle(ctl.held[0])
+    assert.equal(await within(closing, 10_000), true, 'the host stopped')
+    assert.equal(ctl.appends.length, 1, 'the import stopped before the second track')
+    assert.equal(mediaIn(watchDir, 'Stop').length, 2, 'both files stay')
+    return { job: mirror.getProviderJob(queued.job.jobId), held: ctl.held[0] }
+  } finally {
+    for (const e of ctl.held) e.release?.()
+  }
+}
+
+test(
+  'a save whose first write fails at a close does not count its second track, which the import never reached',
+  { timeout: 120_000 },
+  async (t) => {
+    const { job } = await stopDuringFirstWrite(t, (entry) => entry.fail())
+    assert.notEqual(job.status, 'done', `no track was imported: ${JSON.stringify(job)}`)
+    assert.deepEqual(job.sha256s ?? [], [])
+  }
+)
+
+test(
+  'a save whose first write lands at a close counts only that track, and names the track the import never reached',
+  { timeout: 120_000 },
+  async (t) => {
+    const { job, held } = await stopDuringFirstWrite(t, (entry) => entry.release())
+    assert.equal(job.status, 'done')
+    assert.deepEqual(job.sha256s, [held.op.sha256])
+    assert.match(job.note ?? '', /1 of 2 tracks not saved/)
+    assert.deepEqual(
+      job.skipped.map((s) => [s.title, s.error]),
+      [['Track 2', 'Not imported: The import did not add this file. The next import adds it.']]
+    )
+  }
+)
+
+// A file that the ledger already records, as it now is, is not imported again: the save counts it with the
+// sha256 of the import that recorded it.
+test(
+  'a placed file that the ledger already records counts as imported, with its recorded sha256',
+  { timeout: 120_000 },
+  async (t) => {
+    const { ctl, host, storage } = await setup(t)
+    const at = 1_700_000_000
+    const url = 'https://www.youtube.com/watch?v=eeeeeeeeee1'
+    const recorded = 'e'.repeat(64)
+    writeFileSync(
+      join(storage, 'mirror-watch.json'),
+      JSON.stringify({
+        'Late - Known [YouTube]/01 - Track 1.m4a': {
+          size: 12 + Buffer.byteLength(url),
+          mtimeMs: at * 1000,
+          id: 'recorded',
+          sha256: recorded
+        }
+      })
+    )
+    const mirror = await youtubeHost(host, {}, at)
+    const res = await within(
+      saveWait(mirror, 'youtube', lateSaves.youtube('Known', 1, 'e')),
+      20_000
+    )
+    assert.ok(res, 'the save answered')
+    assert.deepEqual(
+      [res.error, res.files, res.ingested],
+      [undefined, 1, 0],
+      'nothing new to write'
+    )
+    assert.equal(ctl.appends.length, 0)
+    const job = mirror.getProviderJob(res.jobId)
+    assert.deepEqual([job.status, job.sha256s, job.note], ['done', [recorded], undefined])
+  }
+)
+
+// A scan skips a file whose write still runs as it skips a file the ledger records. Only the ledger shows an import:
+// a save whose file a held write covers counted it as imported.
+test(
+  'a placed file that a held write still covers is not counted as imported, and is written once after that write fails',
+  { timeout: 120_000 },
+  async (t) => {
+    const { ctl, host, storage, watchDir } = await setup(t)
+    const mirror = await youtubeHost(host, { importWaitMs: 1_000 })
+    try {
+      ctl.mode = 'hold'
+      const first = await within(
+        saveWait(mirror, 'youtube', lateSaves.youtube('Reuse', 1, 'f')),
+        20_000
+      )
+      assert.ok(first, 'the first save answered while its write runs')
+      assert.deepEqual([first.error, first.pending], [undefined, 1])
+      // The held file moves out of the folder, so the next save of the album places its file under the same name.
+      const name = join(watchDir, 'Late - Reuse [YouTube]', '01 - Track 1.m4a')
+      const moved = join(storage, 'moved.m4a')
+      renameSync(name, moved)
+      ctl.mode = 'pass'
+      const second = await within(
+        saveWait(mirror, 'youtube', lateSaves.youtube('Reuse', 1, 'g')),
+        20_000
+      )
+      assert.ok(second, 'the second save answered')
+      assert.match(
+        second.error ?? '',
+        /could not import the saved tracks: The import did not add this file/
+      )
+      assert.equal(
+        (await mirror.run('watch-dir')).ingested,
+        0,
+        'no scan writes a file a held write covers'
+      )
+      assert.equal(ctl.appends.length, 1, 'only the held write')
+
+      ctl.held[0].fail()
+      const job = () => mirror.getProviderJob(first.jobId)
+      await until(() => job().status === 'failed', 'the first save fails once its write fails')
+      assert.deepEqual(job().sha256s, [])
+      await sleep(200)
+      assert.equal(
+        (await mirror.run('watch-dir')).ingested,
+        1,
+        'the next import adds the placed file'
+      )
+      assert.equal((await mirror.run('watch-dir')).ingested, 0, 'once')
+      assert.equal(ctl.appends.length, 2, 'one write per file')
+      assert.ok(existsSync(name) && existsSync(moved), 'both files stay')
     } finally {
       for (const e of ctl.held) e.release?.()
     }

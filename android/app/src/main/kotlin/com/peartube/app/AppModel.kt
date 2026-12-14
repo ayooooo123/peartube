@@ -5683,9 +5683,20 @@ class AppModel(private val app: Application) {
     val soundFontSelected = MutableStateFlow(SoundFont.file(dataDir).isFile)
     val soundFontBusy = MutableStateFlow(false)
     val soundFontError = MutableStateFlow<String?>(null)
-    val storageBreakdown = MutableStateFlow<StorageBreakdown?>(null)
-    val storageBreakdownBusy = MutableStateFlow(false)
-    val storageBreakdownError = MutableStateFlow<String?>(null)
+    private val storageInspection = StorageInspection(scope) {
+        val raw = worker.storageBreakdown()
+        val dataDir = app.applicationInfo?.dataDir?.let(::File)
+        val androidDirs = SafeDirScanner.scanAppStorageDirs(
+            dataDir = dataDir,
+            noBackupDir = app.noBackupFilesDir,
+            filesDir = app.filesDir,
+            cacheDir = app.cacheDir,
+        )
+        StorageBreakdown.from(raw, androidDirs)
+    }
+    val storageBreakdown = storageInspection.breakdown
+    val storageBreakdownBusy = storageInspection.busy
+    val storageBreakdownError = storageInspection.error
 
     private val starts = Channel<Settings>(Channel.UNLIMITED)
     private val refreshes = Channel<Unit>(Channel.CONFLATED)
@@ -6769,29 +6780,35 @@ class AppModel(private val app: Application) {
         scope.launch {
             try {
                 notice.value = "Clearing cache & compacting storage…"
-                val (cleared, workerReclaimed) = worker.clearCache(key)
-                var reclaimed = workerReclaimed
-                if (key == null) {
-                    val extraFreed = withContext(Dispatchers.IO) {
-                        var extra = 0L
-                        val vaultLocked = vaultStatus.value.configured && vaultStatus.value.locked
-                        if (!vaultLocked) {
-                            extra += reclaimLegacyStorageNow()
+                storageInspection.mutate(
+                    mutation = {
+                        val (cleared, workerReclaimed) = worker.clearCache(key)
+                        var reclaimed = workerReclaimed
+                        if (key == null) {
+                            val extraFreed = withContext(Dispatchers.IO) {
+                                var extra = 0L
+                                val vaultLocked = vaultStatus.value.configured && vaultStatus.value.locked
+                                if (!vaultLocked) {
+                                    extra += reclaimLegacyStorageNow()
+                                }
+                                extra += runCatching { music.clearAudioCache() }.getOrDefault(0L)
+                                extra += runCatching { ExternalImageCache.clearDiskCache() }.getOrDefault(0L)
+                                extra += SafeDirScanner.purgeDirFiles(File(app.cacheDir, "tmp"))
+                                extra
+                            }
+                            reclaimed += extraFreed
                         }
-                        extra += runCatching { music.clearAudioCache() }.getOrDefault(0L)
-                        extra += runCatching { ExternalImageCache.clearDiskCache() }.getOrDefault(0L)
-                        extra += SafeDirScanner.purgeDirFiles(File(app.cacheDir, "tmp"))
-                        extra
-                    }
-                    reclaimed += extraFreed
-                }
-                refresh()
-                if (storageBreakdown.value != null) inspectStorageBreakdown()
-                notice.value = when {
-                    reclaimed > 0L -> "Freed ${formatBytes(reclaimed)} on device"
-                    cleared > 0L -> "Cleared ${formatBytes(cleared)} from cache"
-                    else -> "Storage cache compacted"
-                }
+                        refresh()
+                        cleared to reclaimed
+                    },
+                    followUp = { (cleared, reclaimed) ->
+                        notice.value = when {
+                            reclaimed > 0L -> "Freed ${formatBytes(reclaimed)} on device"
+                            cleared > 0L -> "Cleared ${formatBytes(cleared)} from cache"
+                            else -> "Storage cache compacted"
+                        }
+                    },
+                )
             } catch (e: Exception) {
                 error.value = e.message
             }
@@ -6805,27 +6822,7 @@ class AppModel(private val app: Application) {
             storageBreakdownError.value = "Storage inspection is only available on the JS engine"
             return
         }
-        if (storageBreakdownBusy.value) return
-        storageBreakdownBusy.value = true
-        storageBreakdownError.value = null
-        scope.launch(Dispatchers.IO) {
-            try {
-                val raw = worker.storageBreakdown()
-                val dataDir = app.applicationInfo?.dataDir?.let(::File)
-                val androidDirs = SafeDirScanner.scanAppStorageDirs(
-                    dataDir = dataDir,
-                    noBackupDir = app.noBackupFilesDir,
-                    filesDir = app.filesDir,
-                    cacheDir = app.cacheDir,
-                )
-                val parsed = StorageBreakdown.from(raw, androidDirs)
-                storageBreakdown.value = parsed
-            } catch (e: Exception) {
-                storageBreakdownError.value = e.message ?: "Failed to inspect storage"
-            } finally {
-                storageBreakdownBusy.value = false
-            }
-        }
+        storageInspection.request()
     }
 
     /** Everything the user asked to keep on this device, with how much of each is held now. */
@@ -6860,10 +6857,14 @@ class AppModel(private val app: Application) {
     fun dropStagedCopies() {
         scope.launch {
             try {
-                val res = worker.stagedCopies(drop = true)
-                notice.value = "Freed ${formatBytes(res?.droppedBytes ?: 0L)} of downloaded files"
-                stagedCopies.value = worker.stagedCopies()
-                if (storageBreakdown.value != null) inspectStorageBreakdown()
+                storageInspection.mutate(
+                    mutation = {
+                        val res = worker.stagedCopies(drop = true)
+                        notice.value = "Freed ${formatBytes(res?.droppedBytes ?: 0L)} of downloaded files"
+                        stagedCopies.value = worker.stagedCopies()
+                    },
+                    followUp = {},
+                )
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
                 error.value = e.message

@@ -440,8 +440,15 @@ export async function createChannel(ctx) {
       (idVault.channelKey === primaryKey ||
         (ownerRec && b4a.toString(ownerRec.value) === idVault.ownerPublicKey))
     )
-    if (!channel.writable && !canClaim && op.type !== 'claim' && ctx.identity.isVaultLocked()) {
-      throw new Error('Vault is locked')
+    // src/apply.js admits an unknown writer only with a valid claim: without one the write can never land.
+    if (!channel.writable && !canClaim && op.type !== 'claim') {
+      if (ctx.identity.isVaultLocked()) throw new Error('Vault is locked')
+      throw Object.assign(
+        new Error(
+          'This device cannot add to this channel: it is not a writer and cannot claim it. Link the device to the channel again.'
+        ),
+        { code: 'CHANNEL_NOT_WRITABLE' }
+      )
     }
     const payload =
       !channel.writable && canClaim && idVault && op.type !== 'claim'

@@ -697,7 +697,10 @@ export async function createMirrorHost({
   // half-placed album. While it waits nothing is placed: a save that is cancelled, or that gives up after `waitMs`
   // (a first import of a large folder can run for hours), leaves nothing behind.
   // `awaitLate`: wait for writes that ran past their limit (after the folder is free again), so a slow write is
-  // reported as imported once it lands, not as failed. A caller that tracks `late` itself passes false.
+  // reported as imported once it lands, not as failed. A caller that tracks `late` itself passes false. A write that
+  // never lands must not hold this save, the saves queued behind it, or a stop: the wait ends after `waitMs` more, or
+  // at a cancel or a close. A write that still runs then stays in `late`: no scan puts its file again (`lateWrites`),
+  // and the ledger records it once it lands.
   async function placeAndScan(
     dir,
     ctx,
@@ -723,16 +726,34 @@ export async function createMirrorHost({
     place()
     const scan = await scanFolder(dir, ctx, prefix)
     if (!awaitLate || !scan.late?.length) return scan
-    const ops = await Promise.all(scan.late.map((it) => it.written))
+    const ops = scan.late.map(() => undefined)
+    const landed = Promise.all(
+      scan.late.map((it, i) =>
+        it.written.then((op) => {
+          ops[i] = op
+        })
+      )
+    )
+    let waiting = true
+    const lateEnd = Date.now() + waitMs
+    const bound = (async () => {
+      while (waiting && !closed && !cancelled() && Date.now() < lateEnd)
+        await new Promise((resolve) => setTimeout(resolve, 100))
+    })()
+    await Promise.race([landed, bound])
+    waiting = false
     const items = [...scan.items]
     const failed = [...scan.failed]
-    scan.late.forEach(({ file, rel }, i) => {
+    const late = []
+    scan.late.forEach((it, i) => {
+      const { file, rel } = it
       const op = ops[i]
       if (op)
         items.push({ file, rel, id: op.id, title: op.title, size: op.size, sha256: op.sha256 })
-      else failed.push({ file, rel, error: 'Adding to the library failed.' })
+      else if (op === null) failed.push({ file, rel, error: 'Adding to the library failed.' })
+      else late.push(it)
     })
-    return { ...scan, ingested: items.length, failed, items, late: [] }
+    return { ...scan, ingested: items.length, failed, items, late }
   }
 
   // The folder comes only from the host (PEARTUBE_WATCH_DIR), never from a run's payload: the API must not be able to

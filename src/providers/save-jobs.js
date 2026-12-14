@@ -168,7 +168,9 @@ export function placeFiles({ finalDir, folderName, pin, files, placed }) {
 }
 
 // Ends a save after the album's own import (`scan`): a placed file that the import refused joins `job.skipped`, and
-// the job is done. Throws when the import took none of the placed files. `got`: the downloads (`{ item, ext }`);
+// the job is done. A placed file whose library write still runs (`scan.late`) is counted in `job.note`: the mirror
+// records it once the write lands. Throws when the import took none of the placed files. `got`: the downloads
+// (`{ item, ext }`);
 // `fileOf(item, ext)`: the name each one was saved under. `noun`: what the save counts ("tracks"); `saved`: what the
 // error calls the files. Matches are by path inside the import folder: another album's file of the same name is not
 // this save's.
@@ -204,6 +206,11 @@ export function finishSave({
       }
     )
   if (job.skipped.length) job.note = skippedNote(job, count, noun)
+  const pending = (scan?.late || []).filter((f) => placed.has(f.file) && f.rel === relOf(f.file))
+  if (pending.length) {
+    const still = `${pending.length} of ${count} ${noun} are still being added to the library.`
+    job.note = job.note ? `${job.note} ${still}`.slice(0, 600) : still
+  }
   const items = scan?.items || []
   Object.assign(job, {
     status: 'done',

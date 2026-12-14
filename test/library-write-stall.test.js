@@ -498,6 +498,114 @@ test(
   }
 )
 
+// A YouTube host whose downloads are synthetic M4A files. `opts` go to the host.
+const youtubeHost = (host, opts) =>
+  host({
+    ...opts,
+    youtube: {
+      info: async () => ({ entries: [] }),
+      download: async (url, outDir) => {
+        const path = join(outDir, 'audio.m4a')
+        writeFileSync(
+          path,
+          Buffer.concat([Buffer.from([0, 0, 0, 24]), Buffer.from('ftypM4A '), Buffer.from(url)])
+        )
+        return { path, size: null }
+      }
+    }
+  })
+// The save's answer, or `{ error }` when it rejects, so a wrong answer fails an assertion.
+const saveOne = (mirror, album, videoId) =>
+  mirror
+    .mirrorProvider('youtube', {
+      artist: 'Held',
+      album,
+      tracks: [{ videoId, title: album }],
+      wait: true
+    })
+    .then(
+      (res) => res,
+      (err) => ({ error: String(err?.message || err) })
+    )
+// `promise`, or false when it has not settled within `ms`.
+const within = (promise, ms) => {
+  let limit = null
+  return Promise.race([
+    promise,
+    new Promise((resolve) => {
+      limit = setTimeout(() => resolve(false), ms)
+    })
+  ]).finally(() => clearTimeout(limit))
+}
+
+// The import waited for every late library write with no limit. One write that never landed held its YouTube save,
+// every save queued behind it (they run one at a time), and the stop of the host.
+test(
+  'a YouTube save whose library write never lands ends after its wait, and the write is recorded once when it lands',
+  { timeout: 120_000 },
+  async (t) => {
+    const { ctl, host, inLibrary } = await setup(t)
+    const mirror = await youtubeHost(host, { importWaitMs: 1_000 })
+    try {
+      ctl.mode = 'hold'
+      const held = await within(saveOne(mirror, 'First', 'aaaaaaaaaa1'), 20_000)
+      assert.ok(held, 'the save answered while its library write still runs')
+      assert.equal(held.files, 1)
+      assert.equal(held.ingested, 0, 'the write has not landed')
+      const job = mirror.getProviderJob(held.jobId)
+      assert.equal(job.status, 'done')
+      assert.match(job.note, /1 of 1 tracks are still being added to the library/)
+      assert.deepEqual(job.sha256s, [])
+      assert.equal(ctl.held.length, 1)
+
+      ctl.mode = 'pass'
+      const next = await within(saveOne(mirror, 'Second', 'aaaaaaaaaa2'), 20_000)
+      assert.ok(next, 'the next save ran')
+      assert.equal(next.ingested, 1)
+      assert.ok(await inLibrary(next.items[0].sha256))
+      assert.equal((await mirror.run('watch-dir')).ingested, 0, 'no scan puts the held file again')
+      assert.equal(ctl.appends.length, 2, 'one write per track')
+
+      ctl.held[0].release()
+      await ctl.held[0].write
+      await until(async () => inLibrary(ctl.held[0].op.sha256), 'the held write lands')
+      await sleep(200)
+      assert.equal((await mirror.run('watch-dir')).ingested, 0, 'the ledger records the late write')
+      assert.equal(ctl.appends.length, 2, 'still one write per track')
+    } finally {
+      for (const e of ctl.held) e.release?.()
+    }
+  }
+)
+
+test(
+  'a host stops while a YouTube save waits for a library write that never lands',
+  { timeout: 120_000 },
+  async (t) => {
+    const { ctl, host } = await setup(t)
+    // Far longer than the test: only the stop can end the wait.
+    const mirror = await youtubeHost(host, { importWaitMs: 600_000 })
+    try {
+      ctl.mode = 'hold'
+      const settled = saveOne(mirror, 'Stopped', 'aaaaaaaaaa3').then(() => true)
+      await until(() => ctl.held.length === 1, 'the library write started')
+      await sleep(400)
+      assert.equal(
+        await within(
+          mirror.close().then(() => true),
+          10_000
+        ),
+        true,
+        'the host stopped'
+      )
+      assert.equal(await within(settled, 1_000), true, 'the save answered')
+      assert.equal(ctl.appends.length, 1, 'written once')
+    } finally {
+      for (const e of ctl.held) e.release?.()
+    }
+  }
+)
+
 const sha = (path) => {
   assert.ok(existsSync(path), `${basename(path)} is there`)
   return createHash('sha256').update(readFileSync(path)).digest('hex')

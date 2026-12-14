@@ -250,6 +250,18 @@ test('a placement whose plan cannot be saved moves no file, and a restart keeps 
     /could not be saved, so no file was moved/
   )
   assert.deepEqual(moved, [], 'no file moved')
+  // Before any restart: the placement removed its temp folder and its record. A record left behind is removed only
+  // at a restart, and a second placement of the job overwrites it, so its folder would stay for good.
+  assert.deepEqual(
+    readdirSync(join(storage, 'staging')).filter((n) => n.startsWith('.slsk-part-')),
+    [],
+    'the temp folder is gone before a restart'
+  )
+  assert.equal(
+    JSON.parse(readFileSync(jobsFile, 'utf8')).jobs[0].partDir ?? null,
+    null,
+    'no temp folder is recorded'
+  )
   await first.stop()
   restore()
 

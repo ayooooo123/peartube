@@ -8,11 +8,12 @@
 // `info` and `download` are the relay's `ubitInfo` and `downloadPage` (src/identify.js), passed in: a host without
 // them (the apps' worklet cannot run ubit) reports `unavailable`.
 import { createHash, randomUUID } from 'node:crypto'
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
-import { basename, extname, join } from 'node:path'
+import { mkdirSync, mkdtempSync, rmSync, statSync } from 'node:fs'
+import { extname, join } from 'node:path'
 import { MAX_TITLE, MEDIA_FILE } from '../protocol.js'
 import { albumKey } from '../tags.js'
-import { ALBUM_PIN, freePath, noteMirrored, safeSegment } from './staging.js'
+import { createSaveJobs, downloadProgress, failSave, finishSave, placeFiles, skippedNote } from './save-jobs.js'
+import { safeSegment } from './staging.js'
 
 // One page of results is all `ubit` returns.
 export const YOUTUBE_SEARCH_CAP = 20
@@ -76,7 +77,8 @@ export function createYoutubePlugin ({
   onchange = null
 }) {
   const available = typeof ubitInfo === 'function' && typeof downloadPage === 'function'
-  const jobs = new Map()
+  const saveJobs = createSaveJobs({ onchange })
+  const { publicJob, listJobs, getJob, cancelJob } = saveJobs
   const workRoot = join(storage, 'youtube-work')
   // Whatever a killed relay left half-downloaded.
   if (available) try { rmSync(workRoot, { recursive: true, force: true }) } catch {}
@@ -118,21 +120,6 @@ export function createYoutubePlugin ({
     onchange?.()
     return { candidates: candidates.slice(0, cap), cap: YOUTUBE_SEARCH_CAP, truncated: candidates.length > cap }
   }
-
-  function trimJobs () {
-    if (jobs.size <= 48) return
-    for (const [id, j] of jobs) {
-      if (j.status === 'done' || j.status === 'failed' || j.status === 'cancelled') {
-        jobs.delete(id)
-        if (jobs.size <= 32) break
-      }
-    }
-  }
-
-  const publicJob = ({ controller: _c, progressAt, ...rest }) => ({
-    ...rest,
-    idleMs: rest.status === 'queued' || rest.status === 'transferring' ? Date.now() - progressAt : null
-  })
 
   // Artist and album come from the caller: a video title is not album metadata, and guessing it here would file
   // albums under whatever an uploader typed.
@@ -195,9 +182,7 @@ export function createYoutubePlugin ({
       progressAt: Date.now(),
       controller: { aborted: false, onabort: null }
     }
-    trimJobs()
-    jobs.set(jobId, job)
-    onchange?.()
+    saveJobs.add(job)
 
     const run = async () => {
       let workDir = null
@@ -220,30 +205,17 @@ export function createYoutubePlugin ({
           onchange?.()
           const outDir = join(workDir, String(i + 1))
           mkdirSync(outDir)
-          let rateAt = Date.now()
-          let rateBytes = 0
           try {
             const dl = await downloadPage(`https://www.youtube.com/watch?v=${t.videoId}`, outDir, {
               audio: true,
               controller: job.controller,
-              onProgress ({ bytes }) {
-                const now = Date.now()
-                if (doneBytes + bytes > job.bytes) job.progressAt = now
-                job.bytes = Math.max(job.bytes, doneBytes + bytes)
-                if (now - rateAt >= 1000) {
-                  const rate = (bytes - rateBytes) / ((now - rateAt) / 1000)
-                  job.speed = Math.max(0, Math.round(job.speed ? job.speed * 0.5 + rate * 0.5 : rate))
-                  rateAt = now
-                  rateBytes = bytes
-                  onchange?.()
-                }
-              }
+              onProgress: downloadProgress(job, doneBytes, onchange)
             })
             const ext = extname(dl.path).toLowerCase()
             if (!MEDIA_FILE.test(`x${ext}`)) throw new Error(`YouTube sent a file this relay does not import (${ext || 'no extension'})`)
             const size = statSync(dl.path).size
             if (!size) throw new Error('YouTube sent an empty file')
-            got.push({ t, path: dl.path, ext })
+            got.push({ item: t, path: dl.path, ext })
             doneBytes += size
             job.bytes = doneBytes
             savesBlocked = false
@@ -264,35 +236,17 @@ export function createYoutubePlugin ({
             ? Object.assign(new Error('YouTube is refusing downloads from this relay\'s network (its bot check). Search still works; saving needs another network.'), { status: 503 })
             : Object.assign(new Error(tracks.length === 1 ? `YouTube did not send “${first.title}”: ${first.error}` : `YouTube sent none of the ${tracks.length} tracks. First reason: ${first.error}`), { status: 502 })
         }
-        if (job.skipped.length) {
-          job.note = `${job.skipped.length} of ${tracks.length} tracks not saved: ${job.skipped.map(s => `${s.title} (${s.error})`).join('; ')}`.slice(0, 600)
-        }
+        if (job.skipped.length) job.note = skippedNote(job, tracks.length, 'tracks')
         const finalDir = join(stagingRoot, folderName)
         const placed = new Set()
         // Runs only once no other import holds the folder (`placeAndScan`), in one step with this album's own
         // import: until then nothing is in the import folder, so a save that is cancelled or gives up while it waits
         // leaves nothing for a later scan to add.
         const place = () => {
-          const pinPath = join(finalDir, ALBUM_PIN)
-          let pinned = null
-          try { pinned = JSON.parse(readFileSync(pinPath, 'utf8'))?.release } catch {}
-          // Only a folder this album's own pin already names, or an empty one, is taken: a pin written into a
-          // folder of the owner's files would re-file them under `yt:`.
-          let held = []
-          try { held = readdirSync(finalDir).filter(n => !/^[.@]/.test(n)) } catch {}
-          if (pinned ? pinned !== release : held.length) throw Object.assign(new Error(`The folder “${folderName}” already holds other files`), { status: 409 })
-          mkdirSync(finalDir, { recursive: true })
-          writeFileSync(pinPath, JSON.stringify({ release, title: albumTitle, artist }) + '\n')
-          for (const g of got) {
-            const dst = freePath(finalDir, fileOf(g.t, g.ext))
-            try {
-              renameSync(g.path, dst)
-            } catch {
-              copyFileSync(g.path, dst)
-            }
-            placed.add(basename(dst))
-          }
-          noteMirrored(finalDir, placed)
+          // Only a folder this album's own pin already names, or an empty one, is taken.
+          const pin = { release, title: albumTitle, artist }
+          const files = got.map(g => ({ path: g.path, name: fileOf(g.item, g.ext), sidecar: null }))
+          placeFiles({ finalDir, folderName, pin, files, placed })
           job.phase = 'importing'
           onchange?.()
         }
@@ -302,40 +256,10 @@ export function createYoutubePlugin ({
         let scan = { scanned: 0, ingested: 0, items: [] }
         if (placeAndScan) scan = await placeAndScan(place, ctx, { cancelled: () => closed || job.controller.aborted })
         else place()
-        // By path inside the import folder: another album's file of the same name is not this save's.
-        const relOf = name => `${folderName}/${name}`
-        const refusedImport = (scan?.failed || []).filter(f => placed.has(f.file) && f.rel === relOf(f.file))
-        for (const f of refusedImport) {
-          const g = got.find(x => fileOf(x.t, x.ext) === f.file)
-          job.skipped.push({ track: g?.t.track ?? null, title: g?.t.title || f.file, error: `Not imported: ${String(f.error).slice(0, 160)}` })
-        }
-        const imported = placed.size - refusedImport.length
-        if (!imported) throw Object.assign(new Error(`The relay could not import the saved tracks: ${refusedImport[0].error}`), { status: 500 })
-        if (job.skipped.length) {
-          job.note = `${job.skipped.length} of ${tracks.length} tracks not saved: ${job.skipped.map(s => `${s.title} (${s.error})`).join('; ')}`.slice(0, 600)
-        }
-        Object.assign(job, {
-          status: 'done',
-          phase: 'done',
-          size: doneBytes,
-          bytes: doneBytes,
-          total: doneBytes,
-          sha256s: (scan?.items || []).filter(it => placed.has(it.file) && it.rel === relOf(it.file)).map(it => it.sha256)
-        })
-        onchange?.()
-        return { jobId, id: release, folder: folderName, files: imported, bytes: doneBytes, ingested: scan?.ingested || 0, items: scan?.items || [], skipped: job.skipped }
+        const count = tracks.length
+        return finishSave({ job, scan, placed, folderName, got, fileOf, doneBytes, count, noun: 'tracks', onchange })
       } catch (err) {
-        if (job.controller.aborted || closed) {
-          job.status = 'cancelled'
-          job.phase = 'cancelled'
-        } else {
-          job.status = 'failed'
-          job.phase = 'failed'
-          job.error = String(err?.message || err).slice(0, 300)
-        }
-        job.speed = 0
-        onchange?.()
-        throw Object.assign(new Error(job.error || 'Cancelled'), { status: err?.status || 502 })
+        throw failSave(job, err, job.controller.aborted || closed, onchange)
       } finally {
         if (workDir) try { rmSync(workDir, { recursive: true, force: true }) } catch {}
       }
@@ -348,39 +272,9 @@ export function createYoutubePlugin ({
     return { queued: true, job: publicJob(job) }
   }
 
-  function listJobs () {
-    return [...jobs.values()].map(publicJob)
-  }
-
-  function getJob (jobId) {
-    const j = jobs.get(jobId)
-    return j ? publicJob(j) : null
-  }
-
-  function cancelJob (jobId) {
-    const j = jobs.get(jobId)
-    if (!j) return null
-    // Cancel works until this album's own import starts: while it waits for another import, nothing is placed yet.
-    if (j.status === 'queued' || j.status === 'transferring' || (j.status === 'announcing' && j.phase === 'waiting')) {
-      j.controller.aborted = true
-      j.controller.onabort?.()
-      j.status = 'cancelled'
-      j.phase = 'cancelled'
-      onchange?.()
-      return publicJob(j)
-    }
-    if (j.status !== 'announcing') {
-      jobs.delete(jobId)
-      onchange?.()
-      return { ...publicJob(j), status: 'removed' }
-    }
-    return publicJob(j)
-  }
-
   function info () {
     const degraded = savesBlocked || emptyStreak >= EMPTY_STREAK
-    let activeJobs = 0
-    for (const j of jobs.values()) if (j.status === 'queued' || j.status === 'transferring' || j.status === 'announcing') activeJobs++
+    const activeJobs = saveJobs.activeCount()
     return {
       status: !available ? 'unavailable' : degraded ? 'degraded' : 'ready',
       message: !available
@@ -423,14 +317,7 @@ export function createYoutubePlugin ({
 
   async function stop () {
     closed = true
-    for (const j of jobs.values()) {
-      // A save waiting for another import has placed nothing: closing ends it as a cancel, as Cancel would.
-      if (j.status === 'queued' || j.status === 'transferring' || (j.status === 'announcing' && j.phase === 'waiting')) {
-        j.controller.aborted = true
-        j.controller.onabort?.()
-        if (j.status === 'announcing') Object.assign(j, { status: 'cancelled', phase: 'cancelled' })
-      }
-    }
+    saveJobs.abortAll()
     // Each job above ends at its next step (a killed download, the wait's next check), so this is short; it keeps
     // a job from writing after the host has closed.
     await chain

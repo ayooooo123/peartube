@@ -4,13 +4,14 @@
 //   - Saves chosen videos via `ubit` (`downloadPage`) into `<staging>/<Title> [Rumble]/`, or with `audio: true` into
 //     `<staging>/<Artist> - <Album> [Rumble]/NN - Title.<ext>` pinned to an `rmb:` release, then triggers a scan
 import { createHash, randomUUID } from 'node:crypto'
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
-import { basename, extname, join } from 'node:path'
+import { mkdirSync, mkdtempSync, rmSync, statSync } from 'node:fs'
+import { extname, join } from 'node:path'
 import b4a from 'b4a'
 import { MAX_TITLE, MEDIA_FILE } from '../protocol.js'
 import { albumKey } from '../tags.js'
 import { RUMBLE_SEARCH_CAP, parseRumbleSearchHtml } from './rumble-search.js'
-import { ALBUM_PIN, freePath, noteMirrored, safeSegment } from './staging.js'
+import { createSaveJobs, downloadProgress, failSave, finishSave, placeFiles, skippedNote } from './save-jobs.js'
+import { safeSegment } from './staging.js'
 
 export const NAME = 'rumble'
 const MAX_TRACKS = 100
@@ -41,7 +42,8 @@ export function createRumblePlugin ({
   const canSearch = typeof fetchBytes === 'function'
   const canSave = typeof downloadPage === 'function'
   const available = canSearch && canSave
-  const jobs = new Map()
+  const saveJobs = createSaveJobs({ onchange })
+  const { publicJob, listJobs, getJob, cancelJob } = saveJobs
   const thumbUrls = new Map()
   const thumbs = new Map()
   const workRoot = join(storage, 'rumble-work')
@@ -106,21 +108,6 @@ export function createRumblePlugin ({
     onchange?.()
     return { candidates: candidates.slice(0, cap), cap: RUMBLE_SEARCH_CAP, truncated: candidates.length > cap }
   }
-
-  function trimJobs () {
-    if (jobs.size <= 48) return
-    for (const [id, j] of jobs) {
-      if (j.status === 'done' || j.status === 'failed' || j.status === 'cancelled') {
-        jobs.delete(id)
-        if (jobs.size <= 32) break
-      }
-    }
-  }
-
-  const publicJob = ({ controller: _c, progressAt, ...rest }) => ({
-    ...rest,
-    idleMs: rest.status === 'queued' || rest.status === 'transferring' ? Date.now() - progressAt : null
-  })
 
   function resolveItemUrl (item) {
     if (typeof item?.url === 'string' && /^https?:\/\//i.test(item.url.trim())) return item.url.trim()
@@ -203,9 +190,7 @@ export function createRumblePlugin ({
       bytes: 0, total: null, error: null, skipped: [], note: null, progressAt: Date.now(),
       controller: { aborted: false, onabort: null }
     }
-    trimJobs()
-    jobs.set(jobId, job)
-    onchange?.()
+    saveJobs.add(job)
 
     const run = async () => {
       let workDir = null
@@ -221,24 +206,11 @@ export function createRumblePlugin ({
           onchange?.()
           const outDir = join(workDir, String(i + 1))
           mkdirSync(outDir)
-          let rateAt = Date.now()
-          let rateBytes = 0
           try {
             const dl = await downloadPage(item.url, outDir, {
               audio,
               controller: job.controller,
-              onProgress ({ bytes }) {
-                const now = Date.now()
-                if (doneBytes + bytes > job.bytes) job.progressAt = now
-                job.bytes = Math.max(job.bytes, doneBytes + bytes)
-                if (now - rateAt >= 1000) {
-                  const rate = (bytes - rateBytes) / ((now - rateAt) / 1000)
-                  job.speed = Math.max(0, Math.round(job.speed ? job.speed * 0.5 + rate * 0.5 : rate))
-                  rateAt = now
-                  rateBytes = bytes
-                  onchange?.()
-                }
-              }
+              onProgress: downloadProgress(job, doneBytes, onchange)
             })
             const ext = extname(dl.path).toLowerCase()
             if (!MEDIA_FILE.test(`x${ext}`)) throw new Error(`Rumble sent a file this relay does not import (${ext || 'no extension'})`)
@@ -259,34 +231,15 @@ export function createRumblePlugin ({
             ? `Rumble did not send “${first.title}”: ${first.error}`
             : `Rumble sent none of the ${items.length} items. First reason: ${first.error}`), { status: 502 })
         }
-        if (job.skipped.length) {
-          job.note = `${job.skipped.length} of ${items.length} items not saved: ${job.skipped.map(s => `${s.title} (${s.error})`).join('; ')}`.slice(0, 600)
-        }
+        if (job.skipped.length) job.note = skippedNote(job, items.length, 'items')
         const finalDir = join(stagingRoot, folderName)
         const placed = new Set()
         const place = () => {
-          if (audio) {
-            const pinPath = join(finalDir, ALBUM_PIN)
-            let pinned = null
-            try { pinned = JSON.parse(readFileSync(pinPath, 'utf8'))?.release } catch { pinned = null }
-            let held = []
-            try { held = readdirSync(finalDir).filter(n => !/^[.@]/.test(n)) } catch { held = [] }
-            if (pinned ? pinned !== entryId : held.length) throw Object.assign(new Error(`The folder “${folderName}” already holds other files`), { status: 409 })
-            mkdirSync(finalDir, { recursive: true })
-            writeFileSync(pinPath, JSON.stringify({ release: entryId, title, artist }) + '\n')
-          } else {
-            mkdirSync(finalDir, { recursive: true })
-          }
-          for (const g of got) {
-            const dst = freePath(finalDir, fileOf(g.item, g.ext))
-            try { renameSync(g.path, dst) } catch { copyFileSync(g.path, dst) }
-            if (!audio) {
-              const sidecarId = g.item.rumbleId ? `rmb:${g.item.rumbleId}` : entryId
-              writeFileSync(`${dst}.json`, JSON.stringify({ id: sidecarId, title: g.item.title }) + '\n')
-            }
-            placed.add(basename(dst))
-          }
-          noteMirrored(finalDir, placed)
+          // Audio is an album, pinned to its release. A video is one file, with its id in a `<file>.json` sidecar.
+          const pin = audio ? { release: entryId, title, artist } : null
+          const sidecarOf = item => JSON.stringify({ id: item.rumbleId ? `rmb:${item.rumbleId}` : entryId, title: item.title }) + '\n'
+          const files = got.map(g => ({ path: g.path, name: fileOf(g.item, g.ext), sidecar: audio ? null : sidecarOf(g.item) }))
+          placeFiles({ finalDir, folderName, pin, files, placed })
           job.phase = 'importing'
           onchange?.()
         }
@@ -295,39 +248,10 @@ export function createRumblePlugin ({
         let scan = { scanned: 0, ingested: 0, items: [] }
         if (placeAndScan) scan = await placeAndScan(place, ctx, { cancelled: () => closed || job.controller.aborted })
         else place()
-        const relOf = name => `${folderName}/${name}`
-        const refusedImport = (scan?.failed || []).filter(f => placed.has(f.file) && f.rel === relOf(f.file))
-        for (const f of refusedImport) {
-          const g = got.find(x => fileOf(x.item, x.ext) === f.file)
-          job.skipped.push({ track: g?.item.track ?? null, title: g?.item.title || f.file, error: `Not imported: ${String(f.error).slice(0, 160)}` })
-        }
-        const imported = placed.size - refusedImport.length
-        if (!imported) throw Object.assign(new Error(`The relay could not import the saved media: ${refusedImport[0].error}`), { status: 500 })
-        if (job.skipped.length) {
-          job.note = `${job.skipped.length} of ${items.length} items not saved: ${job.skipped.map(s => `${s.title} (${s.error})`).join('; ')}`.slice(0, 600)
-        }
-        Object.assign(job, {
-          status: 'done',
-          phase: 'done',
-          size: doneBytes,
-          bytes: doneBytes,
-          total: doneBytes,
-          sha256s: (scan?.items || []).filter(it => placed.has(it.file) && it.rel === relOf(it.file)).map(it => it.sha256)
-        })
-        onchange?.()
-        return { jobId, id: entryId, folder: folderName, files: imported, bytes: doneBytes, ingested: scan?.ingested || 0, items: scan?.items || [], skipped: job.skipped }
+        const count = items.length
+        return finishSave({ job, scan, placed, folderName, got, fileOf, doneBytes, count, noun: 'items', saved: 'media', onchange })
       } catch (err) {
-        if (job.controller.aborted || closed) {
-          job.status = 'cancelled'
-          job.phase = 'cancelled'
-        } else {
-          job.status = 'failed'
-          job.phase = 'failed'
-          job.error = String(err?.message || err).slice(0, 300)
-        }
-        job.speed = 0
-        onchange?.()
-        throw Object.assign(new Error(job.error || 'Cancelled'), { status: err?.status || 502 })
+        throw failSave(job, err, job.controller.aborted || closed, onchange)
       } finally {
         // ast-grep-ignore: js-no-empty-catch -- best-effort cleanup of per-job scratch dir
         if (workDir) try { rmSync(workDir, { recursive: true, force: true }) } catch {}
@@ -341,37 +265,8 @@ export function createRumblePlugin ({
     return { queued: true, job: publicJob(job) }
   }
 
-  function listJobs () {
-    return [...jobs.values()].map(publicJob)
-  }
-
-  function getJob (jobId) {
-    const j = jobs.get(jobId)
-    return j ? publicJob(j) : null
-  }
-
-  function cancelJob (jobId) {
-    const j = jobs.get(jobId)
-    if (!j) return null
-    if (j.status === 'queued' || j.status === 'transferring' || (j.status === 'announcing' && j.phase === 'waiting')) {
-      j.controller.aborted = true
-      j.controller.onabort?.()
-      j.status = 'cancelled'
-      j.phase = 'cancelled'
-      onchange?.()
-      return publicJob(j)
-    }
-    if (j.status !== 'announcing') {
-      jobs.delete(jobId)
-      onchange?.()
-      return { ...publicJob(j), status: 'removed' }
-    }
-    return publicJob(j)
-  }
-
   function info () {
-    let activeJobs = 0
-    for (const j of jobs.values()) if (j.status === 'queued' || j.status === 'transferring' || j.status === 'announcing') activeJobs++
+    const activeJobs = saveJobs.activeCount()
     return {
       status: !available ? 'unavailable' : 'ready',
       message: !available ? 'Rumble search needs the relay.' : lastError || '',
@@ -405,13 +300,7 @@ export function createRumblePlugin ({
 
   async function stop () {
     closed = true
-    for (const j of jobs.values()) {
-      if (j.status === 'queued' || j.status === 'transferring' || (j.status === 'announcing' && j.phase === 'waiting')) {
-        j.controller.aborted = true
-        j.controller.onabort?.()
-        if (j.status === 'announcing') Object.assign(j, { status: 'cancelled', phase: 'cancelled' })
-      }
-    }
+    saveJobs.abortAll()
     await chain
   }
 

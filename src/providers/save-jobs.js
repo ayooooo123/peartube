@@ -1,0 +1,228 @@
+// The save jobs of the YouTube, SoundCloud, and Rumble providers: the job list, the progress of one download, the
+// move of the saved files into the import folder, and the result of their import.
+import {
+  copyFileSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  renameSync,
+  writeFileSync
+} from 'node:fs'
+import { basename, join } from 'node:path'
+import { ALBUM_PIN, freePath, noteMirrored } from './staging.js'
+
+// A job that has placed nothing yet. Cancel works until the album's own import starts: while it waits for another
+// import, nothing is placed yet.
+const cancellable = (j) =>
+  j.status === 'queued' ||
+  j.status === 'transferring' ||
+  (j.status === 'announcing' && j.phase === 'waiting')
+
+export function createSaveJobs({ onchange }) {
+  const jobs = new Map()
+
+  const publicJob = ({ controller: _c, progressAt, ...rest }) => ({
+    ...rest,
+    idleMs:
+      rest.status === 'queued' || rest.status === 'transferring' ? Date.now() - progressAt : null
+  })
+
+  // Adds a job. Above 48 jobs, the oldest finished jobs go first, down to 32.
+  function add(job) {
+    if (jobs.size > 48) {
+      for (const [id, j] of jobs) {
+        if (j.status === 'done' || j.status === 'failed' || j.status === 'cancelled') {
+          jobs.delete(id)
+          if (jobs.size <= 32) break
+        }
+      }
+    }
+    jobs.set(job.jobId, job)
+    onchange?.()
+  }
+
+  function getJob(jobId) {
+    const j = jobs.get(jobId)
+    return j ? publicJob(j) : null
+  }
+
+  function cancelJob(jobId) {
+    const j = jobs.get(jobId)
+    if (!j) return null
+    if (cancellable(j)) {
+      j.controller.aborted = true
+      j.controller.onabort?.()
+      j.status = 'cancelled'
+      j.phase = 'cancelled'
+      onchange?.()
+      return publicJob(j)
+    }
+    if (j.status !== 'announcing') {
+      jobs.delete(jobId)
+      onchange?.()
+      return { ...publicJob(j), status: 'removed' }
+    }
+    return publicJob(j)
+  }
+
+  // Stops each job that has placed nothing yet. A save that waits for another import ends as a cancel, as Cancel
+  // would; the others end at their next step (a killed download, the wait's next check).
+  function abortAll() {
+    for (const j of jobs.values()) {
+      if (cancellable(j)) {
+        j.controller.aborted = true
+        j.controller.onabort?.()
+        if (j.status === 'announcing') Object.assign(j, { status: 'cancelled', phase: 'cancelled' })
+      }
+    }
+  }
+
+  function activeCount() {
+    let n = 0
+    for (const j of jobs.values())
+      if (j.status === 'queued' || j.status === 'transferring' || j.status === 'announcing') n++
+    return n
+  }
+
+  const listJobs = () => [...jobs.values()].map(publicJob)
+
+  return { publicJob, add, listJobs, getJob, cancelJob, abortAll, activeCount }
+}
+
+// The `onProgress` of one download: `bytes` of this file, after `doneBytes` of the files before it.
+export function downloadProgress(job, doneBytes, onchange) {
+  let rateAt = Date.now()
+  let rateBytes = 0
+  return ({ bytes }) => {
+    const now = Date.now()
+    if (doneBytes + bytes > job.bytes) job.progressAt = now
+    job.bytes = Math.max(job.bytes, doneBytes + bytes)
+    if (now - rateAt >= 1000) {
+      const rate = (bytes - rateBytes) / ((now - rateAt) / 1000)
+      job.speed = Math.max(0, Math.round(job.speed ? job.speed * 0.5 + rate * 0.5 : rate))
+      rateAt = now
+      rateBytes = bytes
+      onchange?.()
+    }
+  }
+}
+
+// `job.note` for the `job.skipped` files: "2 of 9 tracks not saved: …".
+export function skippedNote(job, count, noun) {
+  const list = job.skipped.map((s) => `${s.title} (${s.error})`).join('; ')
+  return `${job.skipped.length} of ${count} ${noun} not saved: ${list}`.slice(0, 600)
+}
+
+// Moves the saved `files` (`{ path, name, sidecar }`) into `finalDir` under free names, and lists them as mirrored.
+// `placed` gets the name of each file placed. With `pin` (`{ release, title, artist }`), the folder must be empty or
+// pinned to the same release: a pin written into a folder of the owner's files would re-file them under the
+// provider's release. `sidecar`: the text of a `<name>.json` written beside the file, or null.
+export function placeFiles({ finalDir, folderName, pin, files, placed }) {
+  if (pin) {
+    let pinned = null
+    try {
+      pinned = JSON.parse(readFileSync(join(finalDir, ALBUM_PIN), 'utf8'))?.release
+    } catch {
+      pinned = null
+    }
+    let held = []
+    try {
+      held = readdirSync(finalDir).filter((n) => !/^[.@]/.test(n))
+    } catch {
+      held = []
+    }
+    if (pinned ? pinned !== pin.release : held.length)
+      throw Object.assign(new Error(`The folder “${folderName}” already holds other files`), {
+        status: 409
+      })
+  }
+  mkdirSync(finalDir, { recursive: true })
+  if (pin) writeFileSync(join(finalDir, ALBUM_PIN), JSON.stringify(pin) + '\n')
+  for (const f of files) {
+    const dst = freePath(finalDir, f.name)
+    try {
+      renameSync(f.path, dst)
+    } catch {
+      copyFileSync(f.path, dst)
+    }
+    if (f.sidecar) writeFileSync(`${dst}.json`, f.sidecar)
+    placed.add(basename(dst))
+  }
+  noteMirrored(finalDir, placed)
+}
+
+// Ends a save after the album's own import (`scan`): a placed file that the import refused joins `job.skipped`, and
+// the job is done. Throws when the import took none of the placed files. `got`: the downloads (`{ item, ext }`);
+// `fileOf(item, ext)`: the name each one was saved under. `noun`: what the save counts ("tracks"); `saved`: what the
+// error calls the files. Matches are by path inside the import folder: another album's file of the same name is not
+// this save's.
+export function finishSave({
+  job,
+  scan,
+  placed,
+  folderName,
+  got,
+  fileOf,
+  doneBytes,
+  count,
+  noun,
+  saved = noun,
+  onchange
+}) {
+  const relOf = (name) => `${folderName}/${name}`
+  const refused = (scan?.failed || []).filter((f) => placed.has(f.file) && f.rel === relOf(f.file))
+  for (const f of refused) {
+    const g = got.find((x) => fileOf(x.item, x.ext) === f.file)
+    job.skipped.push({
+      track: g?.item.track ?? null,
+      title: g?.item.title || f.file,
+      error: `Not imported: ${String(f.error).slice(0, 160)}`
+    })
+  }
+  const imported = placed.size - refused.length
+  if (!imported)
+    throw Object.assign(
+      new Error(`The relay could not import the saved ${saved}: ${refused[0].error}`),
+      {
+        status: 500
+      }
+    )
+  if (job.skipped.length) job.note = skippedNote(job, count, noun)
+  const items = scan?.items || []
+  Object.assign(job, {
+    status: 'done',
+    phase: 'done',
+    size: doneBytes,
+    bytes: doneBytes,
+    total: doneBytes,
+    sha256s: items
+      .filter((it) => placed.has(it.file) && it.rel === relOf(it.file))
+      .map((it) => it.sha256)
+  })
+  onchange?.()
+  return {
+    jobId: job.jobId,
+    id: job.id,
+    folder: folderName,
+    files: imported,
+    bytes: doneBytes,
+    ingested: scan?.ingested || 0,
+    items,
+    skipped: job.skipped
+  }
+}
+
+// Ends a run that failed or was cancelled, and gives the error that the save rejects with.
+export function failSave(job, err, cancelled, onchange) {
+  if (cancelled) {
+    job.status = 'cancelled'
+    job.phase = 'cancelled'
+  } else {
+    job.status = 'failed'
+    job.phase = 'failed'
+    job.error = String(err?.message || err).slice(0, 300)
+  }
+  job.speed = 0
+  onchange?.()
+  return Object.assign(new Error(job.error || 'Cancelled'), { status: err?.status || 502 })
+}

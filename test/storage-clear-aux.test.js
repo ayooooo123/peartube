@@ -66,7 +66,7 @@ test(
       storage,
       getConfig: () => ({ enabled: true })
     })
-    let activeJobs = [{ id: 'j1', state: 'running' }]
+    let activeJobs = [{ id: 'j1', status: 'running' }]
     const methods = createNodeMethods({
       current: async () => node,
       send: () => {},

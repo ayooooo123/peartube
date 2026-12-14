@@ -118,8 +118,6 @@ async function openNode(
     tombstoneMax = null,
     shareMagnetIndex = true,
     magnetIndexIdleMs = undefined,
-    // How long a write from a device that is neither a writer nor able to claim waits for a grant (src/node/channel.js).
-    unadmittedWriteMs = undefined,
     onchange = null
   },
   undo
@@ -159,7 +157,6 @@ async function openNode(
     detailCacheMax,
     detailCacheMaxBytes,
     tombstoneMax,
-    unadmittedWriteMs,
     onchange
   }
 

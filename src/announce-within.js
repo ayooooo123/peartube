@@ -1,3 +1,7 @@
+// How long the acquirer's channel write waits for a grant when this device can neither write nor claim the channel
+// (src/node/channel.js `append`). It is under the 60 s announce attempt, so a job shows CHANNEL_NOT_WRITABLE.
+export const UNADMITTED_WAIT = { unadmittedWaitMs: 20_000 }
+
 // A channel write (src/node/channel.js `append`) waits on Autobee and has no limit of its own. A file that is saved must
 // not wait behind it at "Saving" forever: after `ms` this rejects with ANNOUNCE_TIMEOUT. The write keeps running.
 export function announceWithin(write, ms) {

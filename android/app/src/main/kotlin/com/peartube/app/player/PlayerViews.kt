@@ -132,10 +132,10 @@ class PlayerHost(private val activity: Activity) {
     }
 
     /**
-     * A playback state sample: the stream's dynamic range ("SDR", "HDR10", ...) and the count of
-     * video frames presented so far. Once a frame of HDR video is on screen, makes SurfaceFlinger
+     * A playback state sample: the stream's dynamic range ("SDR", "HDR10", ...) and the native
+     * `presentedFrames` count. Once HDR pictures have reached the screen, makes SurfaceFlinger
      * report the video layer to the display again ([HdrLayerRefresh]); otherwise HDR video can
-     * stay at SDR brightness. Retries on later samples until the layer takes the refresh.
+     * stay at SDR brightness. Retries on later samples until the layer takes each refresh.
      */
     fun dynamicRange(range: String?, presentedFrames: Long) {
         if (!hdrRefresh.due(range, presentedFrames)) return

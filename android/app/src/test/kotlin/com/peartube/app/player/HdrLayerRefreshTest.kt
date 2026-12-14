@@ -44,7 +44,7 @@ class HdrLayerRefreshTest {
     private val refresh by lazy { Policy() }
 
     /**
-     * Each sample is (dynamic range, frames presented so far), as PlayerHost sees them; a due
+     * Each sample is (dynamic range, frames counted so far), as PlayerHost sees them; a due
      * refresh takes effect unless [applies] says no layer took it. Returns the samples that refreshed.
      */
     private fun refreshesFor(
@@ -54,31 +54,43 @@ class HdrLayerRefreshTest {
         refresh.due(sample.first, sample.second) && applies(sample).also { if (it) refresh.done() }
     }
 
+    // Frames are counted when the decoder holds them, before rendering: the first counted HDR
+    // frames may not be on screen yet, so a refresh then would report the old layer again.
     @Test
-    fun hdrVideoRefreshesOnceAfterAFrameIsPresented() {
-        val asked = refreshesFor("HDR10" to 0L, "HDR10" to 0L, "HDR10" to 6L, "HDR10" to 12L, "HDR10" to 18L)
-        assertEquals("one refresh, once a frame was presented after HDR was reported", listOf("HDR10" to 6L), asked)
+    fun hdrVideoRefreshesAfterItsFramesLeftTheDecoderAndOnceMoreLater() {
+        val asked = refreshesFor(
+            "HDR10" to 0L,
+            "HDR10" to 1L,
+            "HDR10" to 2L,
+            "HDR10" to 3L,
+            "HDR10" to 10L,
+            "HDR10" to 59L,
+            "HDR10" to 60L,
+            "HDR10" to 200L,
+            "HDR10" to 900L,
+        )
+        assertEquals(listOf("HDR10" to 3L, "HDR10" to 60L), asked)
     }
 
     @Test
     fun sdrOrUnknownVideoNeverRefreshes() {
-        val asked = refreshesFor(null to 0L, null to 6L, "SDR" to 12L, "SDR" to 18L, "SDR" to 24L)
+        val asked = refreshesFor(null to 0L, null to 6L, "SDR" to 12L, "SDR" to 80L, "SDR" to 200L)
         assertEquals(emptyList<Pair<String?, Long>>(), asked)
     }
 
-    // Paused on the first frame, buffering, or decoding audio only: no new frame reaches the layer.
+    // Paused on the first frame, buffering, or decoding audio only: the decoder holds no new frames.
     @Test
-    fun waitsWhileNoFrameIsPresented() {
-        val asked = refreshesFor("HLG" to 1L, "HLG" to 1L, "HLG" to 1L)
+    fun waitsWhileNoNewFrameIsCounted() {
+        val asked = refreshesFor("HLG" to 1L, "HLG" to 2L, "HLG" to 2L, "HLG" to 3L)
         assertEquals(emptyList<Pair<String?, Long>>(), asked)
-        assertEquals(true, refresh.due("HLG", 2L))
+        assertEquals(true, refresh.due("HLG", 4L))
     }
 
     // The range is known only after a few frames (headers parsed from the first packets).
     @Test
-    fun hdrReportedMidPlaybackRefreshesAfterTheNextFrame() {
-        val asked = refreshesFor("SDR" to 0L, "SDR" to 6L, "HDR10" to 12L, "HDR10" to 18L, "HDR10" to 24L)
-        assertEquals(listOf("HDR10" to 18L), asked)
+    fun hdrReportedMidPlaybackCountsFromThatSample() {
+        val asked = refreshesFor("SDR" to 0L, "SDR" to 20L, "HDR10" to 40L, "HDR10" to 42L, "HDR10" to 43L, "HDR10" to 100L)
+        assertEquals(listOf("HDR10" to 43L, "HDR10" to 100L), asked)
     }
 
     // No shown layer yet (views replaced, Surface not bound, hidden for Background Audio).
@@ -86,13 +98,13 @@ class HdrLayerRefreshTest {
     fun aRefreshNoLayerTookIsRetried() {
         val asked = refreshesFor(
             "HDR10" to 0L,
+            "HDR10" to 3L,
             "HDR10" to 6L,
+            "HDR10" to 9L,
             "HDR10" to 12L,
-            "HDR10" to 18L,
-            "HDR10" to 24L,
-            applies = { (_, frames) -> frames >= 18L },
+            applies = { (_, frames) -> frames >= 9L },
         )
-        assertEquals(listOf("HDR10" to 18L), asked)
+        assertEquals(listOf("HDR10" to 9L), asked)
     }
 
     // A track or decoder change gives the layer frames of another HDR kind.
@@ -100,26 +112,26 @@ class HdrLayerRefreshTest {
     fun aNewHdrRangeRefreshesAgain() {
         val asked = refreshesFor(
             "HDR10" to 0L,
-            "HDR10" to 6L,
+            "HDR10" to 5L,
+            "Dolby Vision P8.1" to 10L,
             "Dolby Vision P8.1" to 12L,
-            "Dolby Vision P8.1" to 18L,
-            "Dolby Vision P8.1" to 24L,
+            "Dolby Vision P8.1" to 13L,
         )
-        assertEquals(listOf("HDR10" to 6L, "Dolby Vision P8.1" to 18L), asked)
+        assertEquals(listOf("HDR10" to 5L, "Dolby Vision P8.1" to 13L), asked)
     }
 
     @Test
     fun sdrBetweenTwoHdrStretchesRearmsTheRefresh() {
-        val asked = refreshesFor("HDR10" to 0L, "HDR10" to 6L, "SDR" to 12L, "HDR10" to 18L, "HDR10" to 24L)
-        assertEquals(listOf("HDR10" to 6L, "HDR10" to 24L), asked)
+        val asked = refreshesFor("HDR10" to 0L, "HDR10" to 5L, "SDR" to 10L, "HDR10" to 20L, "HDR10" to 25L)
+        assertEquals(listOf("HDR10" to 5L, "HDR10" to 25L), asked)
     }
 
     // New views, or the video Surface bound again (PiP, Background Audio): a new layer.
     @Test
     fun resetRefreshesTheNextLayerOfTheSameVideo() {
-        assertEquals(listOf("HDR10" to 6L), refreshesFor("HDR10" to 0L, "HDR10" to 6L))
+        assertEquals(listOf("HDR10" to 5L), refreshesFor("HDR10" to 0L, "HDR10" to 5L))
         refresh.reset()
-        val asked = refreshesFor("HDR10" to 12L, "HDR10" to 12L, "HDR10" to 18L)
-        assertEquals(listOf("HDR10" to 18L), asked)
+        val asked = refreshesFor("HDR10" to 10L, "HDR10" to 12L, "HDR10" to 13L)
+        assertEquals(listOf("HDR10" to 13L), asked)
     }
 }

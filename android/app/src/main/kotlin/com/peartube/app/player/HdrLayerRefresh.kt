@@ -9,39 +9,44 @@ package com.peartube.app.player
  * layer whose first frames were not HDR-tagged then shows HDR frames at SDR brightness until some
  * other window (the volume panel, for example) changes the hierarchy.
  *
- * A refresh is due once a video frame was presented after the sample that first reported the HDR
- * range, so a frame of that range is on the layer when SurfaceFlinger looks again. It stays due
- * until one takes effect ([done]). UI thread only.
+ * `presentedFrames` counts pictures when the decoder holds them, before they are rendered, and the
+ * decoder holds one picture at a time. So when the count is [GAPS] frames past the sample that
+ * first reported the HDR range, earlier pictures of that range have left the decoder for the
+ * screen. The second refresh covers a picture that was discarded or not yet latched at the first.
+ * Each refresh stays due until a shown layer takes it ([done]). UI thread only.
  */
 internal class HdrLayerRefresh {
     private var range: String? = null
     private var since = 0L
-    private var refreshed = false
+    private var step = 0
 
     /** New views or a newly bound video Surface: their layer has had no refresh yet. */
     fun reset() {
         range = null
     }
 
-    /** True while the video is HDR, a frame was presented since its range was first reported, and no refresh took effect. */
+    /** True while the video is HDR and enough frames have passed since its range was first reported for the next refresh. */
     fun due(dynamicRange: String?, presentedFrames: Long): Boolean {
         val hdr = dynamicRange?.takeUnless { it == SDR }
         if (hdr != range) {
             range = hdr
             since = presentedFrames
-            refreshed = false
+            step = 0
             return false
         }
-        return hdr != null && !refreshed && presentedFrames != since
+        return hdr != null && step < GAPS.size && presentedFrames - since >= GAPS[step]
     }
 
-    /** The refresh for the current range took effect on a shown layer. */
+    /** The due refresh took effect on a shown layer. */
     fun done() {
-        refreshed = true
+        step++
     }
 
     private companion object {
         /** The native player's summary for standard dynamic range video. */
         const val SDR = "SDR"
+
+        /** Frames counted after the range was first reported, before each refresh. */
+        val GAPS = longArrayOf(3, 60)
     }
 }

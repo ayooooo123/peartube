@@ -457,13 +457,20 @@ class TransferService : Service() {
             context: Context,
             jobs: List<AcquireJob>,
             localDownloads: Map<String, DownloadProgress>,
+            pins: List<PinnedItem> = emptyList(),
         ) {
+            coordinator.onSync(payload(jobs, localDownloads, pins), createBridge(context, activeInstance))
+        }
+
+        /** The notification for the active transfers, or null when none runs and the service should stop. */
+        internal fun payload(
+            jobs: List<AcquireJob>,
+            localDownloads: Map<String, DownloadProgress>,
+            pins: List<PinnedItem>,
+        ): TransferNotificationPayload? {
             val activeJobs = jobs.filter { it.isActive }
             val totalActive = activeJobs.size + localDownloads.size
-            if (totalActive == 0) {
-                coordinator.onSync(null, createBridge(context, activeInstance))
-                return
-            }
+            if (totalActive == 0) return null
 
             val lead = activeJobs.firstOrNull()
             val title = when {
@@ -486,11 +493,7 @@ class TransferService : Service() {
                 }
                 else -> -1
             }
-
-            coordinator.onSync(
-                TransferNotificationPayload(title, detail, progress),
-                createBridge(context, activeInstance),
-            )
+            return TransferNotificationPayload(title, detail, progress)
         }
     }
 }

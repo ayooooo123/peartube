@@ -44,6 +44,7 @@ export async function createAccountSync(ctx) {
   let topicSession = null
   let currentTopic = null
   let lifecycle = Promise.resolve()
+  let lockEpoch = 0
 
   const writerCores = new Map()
   const changeListeners = new Set()
@@ -160,7 +161,10 @@ export async function createAccountSync(ctx) {
     if (!idVault && !canBlind) return
     const targetAccKey = canBlind ? explicitKey : idVault.accountKey
     if (accountStore && currentAccountKey === targetAccKey && blindMirror === canBlind) return
+    const epoch = lockEpoch
+    const cancelled = () => ctx.life.closing || epoch !== lockEpoch
     await closeUnlocked()
+    if (cancelled()) return
 
     const coreStorage = new CoreStorage(
       accDir,
@@ -168,6 +172,7 @@ export async function createAccountSync(ctx) {
     )
     accountStore = new Corestore(coreStorage)
     await accountStore.ready()
+    if (cancelled()) return
     accountWakeup = new ProtomuxWakeup()
     currentAccountKey = targetAccKey
     blindMirror = canBlind
@@ -206,6 +211,7 @@ export async function createAccountSync(ctx) {
       await probeNs.close()
     }
 
+    if (cancelled()) return
     const isExistingFounder = hasLocal && localHex === targetAccKey
     // Connecting to a home relay or third-party content tracker does NOT mean joining another
     // device's personal Account Autobee (which is keyed by idVault.accountKey).
@@ -231,6 +237,7 @@ export async function createAccountSync(ctx) {
       wakeup: accountWakeup
     })
     await accountBee.ready()
+    if (cancelled()) return
 
     if (useFounder && accountBee.local.length === 0 && accountBee.bootstrap.writable && idVault) {
       await accountBee.append(
@@ -239,6 +246,8 @@ export async function createAccountSync(ctx) {
       await accountBee.updated()
     }
 
+    // Lock and close queue cleanup behind this open, but the swarm can already be gone.
+    if (cancelled()) return
     currentTopic = accountTopic(currentAccountKey)
     topicSession = ctx.net.swarm.join(currentTopic, { server: true, client: true })
     ctx.net.joinLanTopic('account:sync', currentTopic)
@@ -295,10 +304,9 @@ export async function createAccountSync(ctx) {
     notifyChange()
   }
 
-  async function readCurrentRev(slotKey) {
-    if (!accountBee) return 0
-    await applied(accountBee)
-    const n = await accountBee.view.get(b4a.from(`a/${slotKey}`))
+  async function readCurrentRev(bee, slotKey) {
+    await applied(bee)
+    const n = await bee.view.get(b4a.from(`a/${slotKey}`))
     if (!n) return 0
     try {
       return Number(JSON.parse(b4a.toString(n.value))?.rev) || 0
@@ -307,55 +315,49 @@ export async function createAccountSync(ctx) {
     }
   }
 
-  async function put(logicalKey, value) {
-    const { key, value: cleanValue } = canonicalizeAccountWrite(logicalKey, value)
+  const put = (logicalKey, value) => write(logicalKey, value, false)
+  const del = (logicalKey) => write(logicalKey, undefined, true)
+
+  async function write(logicalKey, value, deleted) {
+    if (ctx.life.closing) throw new Error('Node closing')
+    const { key, value: cleanValue } = deleted
+      ? { key: canonicalizeAccountKey(logicalKey) }
+      : canonicalizeAccountWrite(logicalKey, value)
     if (ctx.identity.isVaultConfigured() && ctx.identity.isVaultLocked()) {
-      const sealed = ctx.identity.sealPending({ type: 'put', key, value: cleanValue })
+      const sealed = ctx.identity.sealPending(
+        deleted ? { type: 'del', key } : { type: 'put', key, value: cleanValue }
+      )
       ctx.update()
-      return { key, ...sealed }
+      return deleted ? { key, deleted: true, ...sealed } : { key, ...sealed }
     }
     if (ctx.identity.isVaultLocked() || !ctx.identity.idVault) throw new Error('Vault is locked')
-    await serial(() => openUnlocked())
-    if (ctx.identity.isVaultLocked() || !ctx.identity.idVault || !accountBee)
-      throw new Error('Account sync unavailable while locked or suspended')
+    // The write belongs to the identity that is current now, not to one that replaces it later.
     const idVault = ctx.identity.idVault
+    await serial(() => openUnlocked())
+    const bee = accountBee
+    // Close, lock or a replaced identity can land during the queue wait or the version read.
+    const ensureOpen = () => {
+      if (ctx.life.closing) throw new Error('Node closing')
+      if (ctx.identity.isVaultLocked() || !ctx.identity.idVault || !bee || accountBee !== bee)
+        throw new Error('Account sync unavailable while locked or suspended')
+      if (ctx.identity.idVault !== idVault) throw new Error('Account changed during the write')
+    }
+    ensureOpen()
     const slotKey = deriveAccountSlotKey(idVault.accountEncryptionKey, key)
-    const rev = (await readCurrentRev(slotKey)) + 1
+    const rev = (await readCurrentRev(bee, slotKey)) + 1
+    ensureOpen()
     const ts = Date.now()
     const op = encryptAccountValue(idVault.accountEncryptionKey, currentAccountKey, {
       logicalKey: key,
-      deleted: false,
+      deleted,
       value: cleanValue,
       rev,
       ts
     })
     await appendOp(op)
-    return { key, value: cleanValue, slotKey, rev, ts }
-  }
-
-  async function del(logicalKey) {
-    const key = canonicalizeAccountKey(logicalKey)
-    if (ctx.identity.isVaultConfigured() && ctx.identity.isVaultLocked()) {
-      const sealed = ctx.identity.sealPending({ type: 'del', key })
-      ctx.update()
-      return { key, deleted: true, ...sealed }
-    }
-    if (ctx.identity.isVaultLocked() || !ctx.identity.idVault) throw new Error('Vault is locked')
-    await serial(() => openUnlocked())
-    if (ctx.identity.isVaultLocked() || !ctx.identity.idVault || !accountBee)
-      throw new Error('Account sync unavailable while locked or suspended')
-    const idVault = ctx.identity.idVault
-    const slotKey = deriveAccountSlotKey(idVault.accountEncryptionKey, key)
-    const rev = (await readCurrentRev(slotKey)) + 1
-    const ts = Date.now()
-    const op = encryptAccountValue(idVault.accountEncryptionKey, currentAccountKey, {
-      logicalKey: key,
-      deleted: true,
-      rev,
-      ts
-    })
-    await appendOp(op)
-    return { key, slotKey, rev, ts, deleted: true }
+    return deleted
+      ? { key, slotKey, rev, ts, deleted }
+      : { key, value: cleanValue, slotKey, rev, ts }
   }
 
   async function claimDevice(alias = '') {
@@ -502,6 +504,7 @@ export async function createAccountSync(ctx) {
   flushScheduler = scheduleFlush
 
   ctx.identity.onVaultLock(() => {
+    lockEpoch++
     serial(() => closeUnlocked()).catch(() => {})
   })
   ctx.identity.onVaultUnlock(() => {

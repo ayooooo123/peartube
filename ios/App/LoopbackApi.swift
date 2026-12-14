@@ -322,6 +322,8 @@ struct AcquireJob: Identifiable, Decodable, Hashable {
     var error: String?
     var note: String?
     var retryable: Bool = false
+    /// The files are saved: the job only waits for its import, so a Retry cannot start it again.
+    var saved: Bool = false
     var created: Double
 
     var id: String { jobId }
@@ -337,6 +339,17 @@ struct AcquireJob: Identifiable, Decodable, Hashable {
 
     var isFailed: Bool { status.lowercased() == "failed" }
     var isDone: Bool { status.lowercased() == "done" }
+
+    var canRetry: Bool {
+        isFailed && !saved && (retryable || plugin.lowercased() == "soulseek")
+    }
+
+    /// Why a Retry reply did not start the job again, or nil when it runs again.
+    var retryRefusal: String? {
+        if isActive { return nil }
+        if let error, !error.isEmpty { return error }
+        return "This download cannot be retried."
+    }
 
     var progress: Double? {
         if let total, total > 0 {
@@ -381,7 +394,7 @@ struct AcquireJob: Identifiable, Decodable, Hashable {
 
     enum CodingKeys: String, CodingKey {
         case job, jobId, id, title, plugin, source, status, phase, bytes, total, speed
-        case peer, queuePlace, file, fileIndex, fileCount, error, note, retryable, created
+        case peer, queuePlace, file, fileIndex, fileCount, error, note, retryable, saved, created
     }
 
     init(
@@ -403,6 +416,7 @@ struct AcquireJob: Identifiable, Decodable, Hashable {
         error: String? = nil,
         note: String? = nil,
         retryable: Bool = false,
+        saved: Bool = false,
         created: Double = 0
     ) {
         self.jobId = jobId
@@ -423,6 +437,7 @@ struct AcquireJob: Identifiable, Decodable, Hashable {
         self.error = error
         self.note = note
         self.retryable = retryable
+        self.saved = saved
         self.created = created
     }
 
@@ -449,6 +464,7 @@ struct AcquireJob: Identifiable, Decodable, Hashable {
         self.error = try? c.decodeIfPresent(String.self, forKey: .error)
         self.note = try? c.decodeIfPresent(String.self, forKey: .note)
         self.retryable = (try? c.decodeIfPresent(Bool.self, forKey: .retryable)) ?? false
+        self.saved = try c.decodeIfPresent(Bool.self, forKey: .saved) ?? false
         self.created = (try? c.decodeIfPresent(FlexibleDouble.self, forKey: .created))?.value ?? 0
     }
 }

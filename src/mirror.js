@@ -9,6 +9,7 @@
 //   - Dynamically loads custom user plugins dropped into `/data/plugins/*.mjs` or `*.js`
 import {
   closeSync,
+  constants as fsConstants,
   createReadStream,
   existsSync,
   fstatSync,
@@ -33,6 +34,7 @@ import { albumKey, parseTags } from './tags.js'
 import { createHiverelaySeeder } from './hiverelay.js'
 import { createTrafficGate } from './traffic.js'
 import { readJsonState, writeJsonState } from './state-file.js'
+import { announceWithin } from './announce-within.js'
 import { logger } from '#logger'
 import { send } from './art.js'
 import { createSoulseekPlugin } from './providers/soulseek.js'
@@ -198,6 +200,30 @@ function readAlbumPin(folder) {
   }
 }
 
+// The stat of the file at `full` when it holds the bytes with `sha256` and the name still leads to that file,
+// unchanged, after the read; else null. The bytes come from one open file. A name that leads to a FIFO or a device
+// must not hold the read or the stop: the open does not wait where the system allows it, and only a regular file is
+// read.
+async function landedFile(full, sha256) {
+  const fd = openSync(full, fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0))
+  let stream = null
+  try {
+    const read = fstatSync(fd)
+    if (!read.isFile()) return null
+    const hash = createHash('sha256')
+    stream = createReadStream(full, { fd })
+    for await (const chunk of stream) hash.update(chunk)
+    const now = lstatSync(full, { throwIfNoEntry: false })
+    const same =
+      now && ['ino', 'dev', 'size', 'mtimeMs', 'ctimeMs'].every((k) => now[k] === read[k])
+    return same && hash.digest('hex') === sha256 ? read : null
+  } finally {
+    // The stream closes the file once it ends or fails; with no stream, the file is closed here.
+    if (stream) stream.destroy()
+    else closeSync(fd)
+  }
+}
+
 // Whether files can be created in `dir` (made if missing): a read-only bind mount reports as present but refuses writes.
 function writableDir(dir) {
   const probe = join(
@@ -245,6 +271,8 @@ export async function createMirrorHost({
   pollIntervalMs = 60_000,
   // How long a provider's finished save waits for another import to finish before it gives up with nothing placed.
   importWaitMs = 120_000,
+  // How long an imported file waits for its channel write before the import moves on (`announceWithin`).
+  announceTimeoutMs = 60_000,
   onchange = null,
   // Called with the host before the startup backfill and folder import, so a caller can close it while they run.
   // A host that is closed inside this call starts neither.
@@ -308,9 +336,24 @@ export async function createMirrorHost({
         onchange?.()
         return job
       },
+      // A write that runs past the limit rejects with `late`: the op once that write lands, or null if it fails.
       async ingestStream({ id, title, stream, private: isPrivate = false, music = null }) {
         const op = await node.put({ id, title, private: Boolean(isPrivate), music }, stream)
-        await node.append(op)
+        const write = Promise.resolve().then(() => node.append(op))
+        try {
+          await announceWithin(write, announceTimeoutMs)
+        } catch (err) {
+          if (err.code === 'ANNOUNCE_TIMEOUT') {
+            err.late = write.then(
+              () => {
+                onchange?.()
+                return op
+              },
+              () => null
+            )
+          }
+          throw err
+        }
         onchange?.()
         return op
       },
@@ -566,6 +609,8 @@ export async function createMirrorHost({
 
   const stagingDir = join(storage, 'staging')
   let scanningWatchDir = false
+  // Ledger keys of files whose channel write ran past its limit and still runs: no scan puts them a second time.
+  const lateWrites = new Set()
   async function scanFolder(dir, ctx, prefix = '') {
     if (!dir || !existsSync(dir)) return { scanned: 0, ingested: 0, items: [] }
     if (scanningWatchDir) return { scanned: 0, ingested: 0, busy: true, items: [] }
@@ -580,6 +625,7 @@ export async function createMirrorHost({
       // mirror-watch.json is not invalidated and nothing already imported is ingested a second time.
       const ledgerKey = (f) => prefix + f.rel
       const unchanged = (f) => {
+        if (lateWrites.has(ledgerKey(f))) return true
         const prev =
           watchLedger[ledgerKey(f)] || (f.dir || prefix ? null : watchLedger[basename(f.rel)])
         return Boolean(prev && prev.size === f.st.size && prev.mtimeMs === Math.trunc(f.st.mtimeMs))
@@ -593,6 +639,7 @@ export async function createMirrorHost({
       let scanned = 0
       const ingested = []
       const failed = []
+      const late = []
       for (const f of files) {
         const { rel, dir: album, full, st } = f
         if (closed) break
@@ -628,15 +675,7 @@ export async function createMirrorHost({
             channel: mirrorChannel,
             music: meta.music || null
           })
-          watchLedger[key] = {
-            size: st.size,
-            mtimeMs: Math.trunc(st.mtimeMs),
-            id: op.id,
-            blobs: op.blobs,
-            sha256: op.sha256,
-            ingestedAt: Date.now()
-          }
-          saveWatchLedger()
+          recordIngest(key, st, op)
           ingested.push({
             file: basename(rel),
             rel,
@@ -646,25 +685,62 @@ export async function createMirrorHost({
             sha256: op.sha256
           })
         } catch (err) {
-          failed.push({ file: basename(rel), rel, error: err?.message || String(err) })
+          // A write past its limit is recorded once it lands; one that fails leaves the file for the next scan.
+          if (err?.late) {
+            lateWrites.add(key)
+            // `written` settles once the ledger is up to date. A write that lands is recorded only while the file
+            // still holds the bytes that landed (`landedFile`), as the file was read: a file put under the name
+            // meanwhile is not recorded, so the next scan adds it, and a file whose mtime alone changed is not written
+            // again.
+            const written = err.late
+              .then(async (op) => {
+                try {
+                  const read = op && (await landedFile(full, op.sha256))
+                  if (read) recordIngest(key, read, op)
+                } catch (lateErr) {
+                  logger.warn('mirror late ledger save failed:', lateErr?.message)
+                }
+                return op
+              })
+              .finally(() => lateWrites.delete(key))
+            late.push({ file: basename(rel), rel, error: err.message, written })
+          } else failed.push({ file: basename(rel), rel, error: err?.message || String(err) })
         }
       }
-      return { scanned, ingested: ingested.length, failed, items: ingested }
+      // `late`: files whose channel write still runs (not failed); `written` settles with the op once it lands, or null.
+      return { scanned, ingested: ingested.length, failed, items: ingested, late }
     } finally {
       scanningWatchDir = false
     }
+  }
+
+  function recordIngest(key, st, op) {
+    watchLedger[key] = {
+      size: st.size,
+      mtimeMs: Math.trunc(st.mtimeMs),
+      id: op.id,
+      blobs: op.blobs,
+      sha256: op.sha256,
+      ingestedAt: Date.now()
+    }
+    saveWatchLedger()
   }
 
   // A provider's finished files and their import as one step. `place` (synchronous) moves the files into the import
   // folder only once no other scan holds it, and the scan starts in the same tick, so no other scan sees a
   // half-placed album. While it waits nothing is placed: a save that is cancelled, or that gives up after `waitMs`
   // (a first import of a large folder can run for hours), leaves nothing behind.
+  // `awaitLate`: wait for writes that ran past their limit (after the folder is free again), so a slow write is
+  // reported as imported once it lands, not as failed. A caller that tracks `late` itself passes false. A write that
+  // never lands must not hold this save, the saves queued behind it, or a stop: the wait ends after `waitMs` more, or
+  // at a cancel or a close. A write that still runs then stays in `late`: no scan puts its file again (`lateWrites`),
+  // and the ledger records it once it lands.
   async function placeAndScan(
     dir,
     ctx,
     prefix,
     place,
-    { cancelled = () => false, waitMs = importWaitMs } = {}
+    { cancelled = () => false, waitMs = importWaitMs, awaitLate = true } = {}
   ) {
     const end = Date.now() + waitMs
     while (scanningWatchDir) {
@@ -682,7 +758,45 @@ export async function createMirrorHost({
     // cancelled in the last moment of the wait: neither may place anything.
     if (closed || cancelled()) throw new Error('Cancelled')
     place()
-    return scanFolder(dir, ctx, prefix)
+    const scan = await scanFolder(dir, ctx, prefix)
+    // The sha256 that the ledger records for `rel` (in `dir`) when the record matches the file as it now is, or null.
+    // A scan also skips a file whose write still runs (`lateWrites`): that file is not recorded.
+    scan.recorded = (rel) => {
+      const prev = watchLedger[prefix + rel]
+      const st = prev && statSync(join(dir, rel), { throwIfNoEntry: false })
+      return st && prev.size === st.size && prev.mtimeMs === Math.trunc(st.mtimeMs)
+        ? prev.sha256
+        : null
+    }
+    if (!awaitLate || !scan.late?.length) return scan
+    const ops = scan.late.map(() => undefined)
+    const landed = Promise.all(
+      scan.late.map((it, i) =>
+        it.written.then((op) => {
+          ops[i] = op
+        })
+      )
+    )
+    let waiting = true
+    const lateEnd = Date.now() + waitMs
+    const bound = (async () => {
+      while (waiting && !closed && !cancelled() && Date.now() < lateEnd)
+        await new Promise((resolve) => setTimeout(resolve, 100))
+    })()
+    await Promise.race([landed, bound])
+    waiting = false
+    const items = [...scan.items]
+    const failed = [...scan.failed]
+    const late = []
+    scan.late.forEach((it, i) => {
+      const { file, rel } = it
+      const op = ops[i]
+      if (op)
+        items.push({ file, rel, id: op.id, title: op.title, size: op.size, sha256: op.sha256 })
+      else if (op === null) failed.push({ file, rel, error: 'Adding to the library failed.' })
+      else late.push(it)
+    })
+    return { ...scan, ingested: items.length, failed, items, late }
   }
 
   // The folder comes only from the host (PEARTUBE_WATCH_DIR), never from a run's payload: the API must not be able to
@@ -1715,8 +1829,9 @@ export async function createMirrorHost({
   // After the owner removed announces (POST /v1/entries/remove): each `{ id, sha256 }` this relay imported from a
   // folder loses its file and its mirror-watch.json row when this relay mirrored that file, so the next scan has
   // nothing to import again. Mirrored means: it sits in `<storage>/staging`, or its album folder's MIRRORED_LIST
-  // names it, or that folder carries an ALBUM_PIN (only a mirror writes one; mirrors made before MIRRORED_LIST
-  // existed have the pin and no list). A file the owner put in the import folder stays, and so does its row: the
+  // names it. Only a folder with no list goes by its ALBUM_PIN (only a mirror writes one; mirrors made before
+  // MIRRORED_LIST existed have the pin and no list): a list decides even when it is empty, and a list that cannot be
+  // read keeps every file. A file the owner put in the import folder stays, and so does its row: the
   // row matches the untouched file, which keeps the scan from importing it again until the file changes. An album
   // folder left with no files is removed with its pin. Scans wait while this runs. Returns `id/sha256` ->
   // 'deleted' | 'kept' for each file it found.
@@ -1729,9 +1844,10 @@ export async function createMirrorHost({
         quarantine: false,
         validate: (val) => Array.isArray(val)
       })
-      if (list && list.includes(basename(full))) return true
+      if (list) return list.includes(basename(full))
     } catch (err) {
-      logger.debug('mirror list read failed:', err?.message || err)
+      logger.debug('mirror list read failed, keeping the file:', err?.message || err)
+      return false
     }
     return existsSync(join(folder, ALBUM_PIN))
   }

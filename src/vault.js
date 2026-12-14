@@ -433,6 +433,7 @@ export function createVaultManager(storage) {
     readSealedPending: pending.readSealedPending,
     clearSealedPending: pending.clearSealedPending,
     drainSealedPending: pending.drainSealedPending,
+    pendingRevision: pending.revision,
     pendingCount
   }
 }

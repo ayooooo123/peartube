@@ -16,12 +16,18 @@ export const WORKLET_ACCOUNT_STORAGE_OPTS = {
 export function createAccountFlush(ctx, { canFlush, put, del }) {
   let flushing = null
   let flushAgain = false
+  // The queue can keep lines that only another identity can open. After a read finds nothing for this identity,
+  // later flushes skip the read until the identity changes or the queue changes in any way.
+  let idle = null
+  const revision = () => ctx.identity.sealedPendingRevision?.()
 
-  async function flushPending(pending, clearSealedPending) {
+  // `owner` is the account whose seal key read `pending`: a replaced identity stops the flush, so the next record
+  // does not go to the new account.
+  async function flushPending(pending, clearSealedPending, owner) {
     if (!Array.isArray(pending) || pending.length === 0 || !canFlush()) return
     const consumed = []
     for (const item of pending) {
-      if (!canFlush()) break
+      if (!canFlush() || ctx.identity.idVault?.accountKey !== owner) break
       const rec = item?.record
       if (!rec || typeof rec !== 'object') {
         if (item?.line) consumed.push(item.line)
@@ -65,7 +71,11 @@ export function createAccountFlush(ctx, { canFlush, put, del }) {
       do {
         flushAgain = false
         if (!canFlush()) break
-        await flushPending(ctx.identity.readSealedPending(), ctx.identity.clearSealedPending)
+        const owner = ctx.identity.idVault?.accountKey
+        if (idle && idle.owner === owner && idle.revision === revision()) break
+        const pending = ctx.identity.readSealedPending()
+        idle = pending.length === 0 ? { owner, revision: revision() } : null
+        await flushPending(pending, ctx.identity.clearSealedPending, owner)
       } while (flushAgain && canFlush())
     })()
       .catch(() => {})

@@ -14,6 +14,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Test
 
 // Inspect Storage without a clear that overlaps it: one read per request, errors, retries and cancellation.
@@ -139,6 +140,28 @@ class StorageInspectionTest {
             delay(200) // a read after cancellation would start within this window
             assertEquals(false, h.inspection.busy.value)
             assertEquals(900L, h.inspection.breakdown.value?.corestoreDiskBytes)
+            assertEquals(2, h.reads.get())
+        } finally {
+            h.scope.cancel()
+        }
+    }
+
+    @Test
+    fun requestDuringReadStartsOneMoreRead() = runBlocking {
+        val h = Harness(held = setOf(1))
+        try {
+            h.inspection.request()
+            assertNotNull("read 1 starts", withTimeoutOrNull(5_000) { h.started(1).await() })
+            h.disk.set(100L)
+            h.inspection.request() // user taps again while read 1 holds the older totals
+            h.gate(1).complete(Unit)
+            assertNotNull(
+                "the tap during read 1 starts read 2 after it",
+                withTimeoutOrNull(5_000) { h.started(2).await() },
+            )
+            h.shows(100L)
+            h.idle()
+            assertEquals(100L, h.inspection.breakdown.value?.corestoreDiskBytes)
             assertEquals(2, h.reads.get())
         } finally {
             h.scope.cancel()

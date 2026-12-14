@@ -18,7 +18,7 @@ import {
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { createSoulseekPlugin } from '../src/providers/soulseek.js'
-import { freePath } from '../src/providers/staging.js'
+import { MIRRORED_LIST, freePath } from '../src/providers/staging.js'
 
 // `A (2).flac` to `A (<last>).flac`: the numbered names that `freePath` gives after `A.flac`.
 const numbered = (dir, stem, last) =>
@@ -544,6 +544,92 @@ test('a restore and a dismissal with no free name keep the job and its download'
     [['pending', 1]],
     'the plan is still saved'
   )
+})
+
+// On Linux, `Clip.flac` and `clip.flac.json` are two files; on APFS or NTFS, the sidecar of another program pairs
+// with `Clip.flac`. A restore and a dismissal compare names in every case and Unicode form, as a new placement does,
+// so the planned names are the same on every host.
+test('a dismissal after a failed restore does not place a planned name beside a sidecar in another case', async (t) => {
+  const storage = mkdtempSync(join(tmpdir(), 'pt-slsk-case-sidecar-'))
+  t.after(() => rmSync(storage, { recursive: true, force: true }))
+  const albumDir = join(storage, 'staging', 'Artist', 'Album')
+  mkdirSync(albumDir, { recursive: true })
+  writeFileSync(join(albumDir, 'clip.flac.json'), '{"id":"theirs"}')
+  const ours = track(60)
+  const pending = jobFixture(storage, {
+    id: 'pending',
+    files: { 'Clip.flac': ours },
+    placing: [{ from: 'Clip.flac', to: join('Artist', 'Album', 'Clip.flac') }]
+  })
+  writeJobs(storage, [pending.entry])
+  const moves = { fail: true }
+  const restored = plugin(storage, { moves })
+  assert.match(restored.getJob('pending')?.error || '', /disk is full/, 'the restore moved nothing')
+
+  moves.fail = false
+  assert.equal(restored.cancelJob('pending')?.status, 'removed')
+  assert.deepEqual(
+    readdirSync(albumDir).sort(),
+    [MIRRORED_LIST, 'Clip (2).flac', 'clip.flac.json'].sort()
+  )
+  assert.equal(shaAt(join(albumDir, 'Clip (2).flac')), sha(ours))
+  assert.equal(readFileSync(join(albumDir, 'clip.flac.json'), 'utf8'), '{"id":"theirs"}')
+  assert.deepEqual(JSON.parse(readFileSync(join(albumDir, MIRRORED_LIST), 'utf8')), [
+    'Clip (2).flac'
+  ])
+  await restored.stop()
+})
+
+test('a restore keeps each free planned name: a plan is not reserved against itself', async (t) => {
+  const storage = mkdtempSync(join(tmpdir(), 'pt-slsk-own-plan-'))
+  t.after(() => rmSync(storage, { recursive: true, force: true }))
+  const albumDir = join(storage, 'staging', 'Artist', 'Album')
+  const ours = { clip: track(61), other: track(62) }
+  const pending = jobFixture(storage, {
+    id: 'pending',
+    files: { 'Clip.flac': ours.clip, 'Other.flac': ours.other },
+    placing: ['Clip.flac', 'Other.flac'].map((name) => ({
+      from: name,
+      to: join('Artist', 'Album', name)
+    }))
+  })
+  writeJobs(storage, [pending.entry])
+
+  const restored = plugin(storage)
+  assert.equal(shaAt(join(albumDir, 'Clip.flac')), sha(ours.clip))
+  assert.equal(shaAt(join(albumDir, 'Other.flac')), sha(ours.other))
+  assert.deepEqual(readdirSync(albumDir).sort(), [MIRRORED_LIST, 'Clip.flac', 'Other.flac'].sort())
+  await restored.stop()
+})
+
+test('a restore that renames a file skips a name that another file of the plan holds in another case', async (t) => {
+  const storage = mkdtempSync(join(tmpdir(), 'pt-slsk-other-plan-'))
+  t.after(() => rmSync(storage, { recursive: true, force: true }))
+  const albumDir = join(storage, 'staging', 'Artist', 'Album')
+  mkdirSync(albumDir, { recursive: true })
+  const theirs = track(63)
+  writeFileSync(join(albumDir, 'Song.flac'), theirs)
+  const ours = { a: track(64), b: track(65) }
+  // `a.flac` finds its planned name taken; `b.flac` still holds `song (2).flac` in the plan.
+  const pending = jobFixture(storage, {
+    id: 'pending',
+    files: { 'a.flac': ours.a, 'b.flac': ours.b },
+    placing: [
+      { from: 'a.flac', to: join('Artist', 'Album', 'Song.flac') },
+      { from: 'b.flac', to: join('Artist', 'Album', 'song (2).flac') }
+    ]
+  })
+  writeJobs(storage, [pending.entry])
+
+  const restored = plugin(storage)
+  assert.equal(shaAt(join(albumDir, 'Song.flac')), sha(theirs), 'their file keeps its bytes')
+  assert.equal(shaAt(join(albumDir, 'Song (3).flac')), sha(ours.a))
+  assert.equal(shaAt(join(albumDir, 'song (2).flac')), sha(ours.b), 'the other plan keeps its name')
+  assert.deepEqual(
+    readdirSync(albumDir).sort(),
+    [MIRRORED_LIST, 'Song.flac', 'Song (3).flac', 'song (2).flac'].sort()
+  )
+  await restored.stop()
 })
 
 test('a mirror with no free name fails before it moves a file, and keeps every download', async (t) => {

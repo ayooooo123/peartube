@@ -36,7 +36,6 @@ import {
   formatAlbumDir,
   freePath,
   freePaths,
-  nameTaken,
   noteMirrored,
   safeSegment
 } from './staging.js'
@@ -876,12 +875,13 @@ export function createSoulseekPlugin({
     } catch (err) {
       return err?.message || String(err)
     }
-    // Every planned destination, so that a file moved to a new name does not take another file's name.
-    const taken = new Set(placing.map((p) => resolve(root, String(p?.to || ''))))
+    // Every planned destination, then the name each file moved to: a file moved to a new name does not take a name
+    // that another file of the plan holds, in any case or Unicode form (`freePath`).
+    const reserved = placing.map((p) => resolve(root, String(p?.to || '')))
     let failure = null
     try {
-      for (const p of placing) {
-        const planned = resolve(root, String(p?.to || ''))
+      for (const [i, p] of placing.entries()) {
+        const planned = reserved[i]
         if (
           !planned.startsWith(root + sep) ||
           typeof p.from !== 'string' ||
@@ -889,8 +889,11 @@ export function createSoulseekPlugin({
         )
           continue
         try {
-          const dst = placeSaved(join(workDir, p.from), planned, taken, partDir.dir)
+          // This file's own planned name is not reserved against itself.
+          const others = reserved.filter((_, j) => j !== i)
+          const dst = placeSaved(join(workDir, p.from), planned, others, partDir.dir)
           if (!dst) continue
+          reserved[i] = dst
           p.to = relative(root, dst)
           if (typeof p.sidecar === 'string' && !existsSync(`${dst}.json`))
             writeFileSync(`${dst}.json`, p.sidecar)
@@ -940,15 +943,14 @@ export function createSoulseekPlugin({
     }
   }
 
-  // Moves one saved download `src` to its `planned` name, or to a free name when a file or a sidecar is there
-  // (`nameTaken`), and returns where it went. Returns null when `src` is gone: nothing then shows which file at the
-  // planned name is this download, so no file there is marked as mirrored or gets a sidecar. A file at the planned
-  // name is never taken as this download, even with the same bytes: only a file that this call moved is the
-  // provider's, and only that file can be removed.
-  function placeSaved(src, planned, taken, partDir) {
+  // Moves one saved download `src` to its `planned` name, or to a free name (`freePath`) when a file or a sidecar in
+  // the folder, or a path in `reserved`, takes that name in any case or Unicode form. Returns where it went. Returns
+  // null when `src` is gone: nothing then shows which file at the planned name is this download, so no file there is
+  // marked as mirrored or gets a sidecar. A file at the planned name is never taken as this download, even with the
+  // same bytes: only a file that this call moved is the provider's, and only that file can be removed.
+  function placeSaved(src, planned, reserved, partDir) {
     if (!existsSync(src)) return null
-    const dst = nameTaken(planned) ? freePath(dirname(planned), basename(planned), taken) : planned
-    taken.add(dst)
+    const dst = freePath(dirname(planned), basename(planned), reserved)
     mkdirSync(dirname(dst), { recursive: true })
     moveFile(src, dst, partDir)
     return dst

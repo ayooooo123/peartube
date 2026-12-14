@@ -20,6 +20,10 @@ import { dirname, join } from 'node:path'
 import { createSoulseekPlugin } from '../src/providers/soulseek.js'
 import { freePath } from '../src/providers/staging.js'
 
+// `A (2).flac` to `A (<last>).flac`: the numbered names that `freePath` gives after `A.flac`.
+const numbered = (dir, stem, last) =>
+  Array.from({ length: last - 1 }, (_, i) => join(dir, `${stem} (${i + 2}).flac`))
+
 // A file of another program, under the name that the copy of an earlier version wrote its part copy to.
 const namedPart = (dir, name) => join(dir, `.${name}.slsk-part`)
 // A rename that cannot move a file out of a download folder, as between two file systems.
@@ -468,4 +472,115 @@ test('a free name is not beside a sidecar of another program, at the given name 
   assert.equal(freePath(dir, 'A.flac'), join(dir, 'A (3).flac'))
   assert.equal(freePath(dir, 'B.flac'), join(dir, 'B (2).flac'))
   assert.equal(freePath(dir, 'C.flac'), join(dir, 'C.flac'))
+})
+
+test('a free name checks the last numbered name too, and fails when every name is taken', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'pt-slsk-free-last-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const upTo998 = new Set([join(dir, 'A.flac'), ...numbered(dir, 'A', 998)])
+  const nameOrCode = (taken) => {
+    try {
+      return freePath(dir, 'A.flac', taken)
+    } catch (err) {
+      return err.code
+    }
+  }
+  assert.equal(nameOrCode(upTo998), join(dir, 'A (999).flac'), 'a free last name')
+  assert.throws(
+    () => freePath(dir, 'A.flac', new Set([...upTo998, join(dir, 'A (999).flac')])),
+    { code: 'EEXIST', message: /No free name for “A\.flac”/ },
+    'a last name that the same placement already took'
+  )
+  writeFileSync(join(dir, 'A (999).flac.json'), '{"id":"theirs"}')
+  assert.throws(
+    () => freePath(dir, 'A.flac', upTo998),
+    { code: 'EEXIST' },
+    'a last name beside a sidecar of another program'
+  )
+  assert.equal(readFileSync(join(dir, 'A (999).flac.json'), 'utf8'), '{"id":"theirs"}')
+  assert.deepEqual(readdirSync(dir), ['A (999).flac.json'])
+})
+
+// A file of another program at `One.flac`, and a sidecar of another program at each numbered name: no name is free.
+function fillNames(albumDir) {
+  mkdirSync(albumDir, { recursive: true })
+  const theirs = track(50)
+  writeFileSync(join(albumDir, 'One.flac'), theirs)
+  for (const path of numbered(albumDir, 'One', 999))
+    writeFileSync(`${path}.json`, '{"id":"theirs"}')
+  return () => {
+    assert.equal(shaAt(join(albumDir, 'One.flac')), sha(theirs), 'their file keeps its bytes')
+    for (const path of numbered(albumDir, 'One', 999)) {
+      assert.equal(existsSync(path), false, `nothing is placed at ${path}`)
+      assert.equal(readFileSync(`${path}.json`, 'utf8'), '{"id":"theirs"}')
+    }
+  }
+}
+
+test('a restore and a dismissal with no free name keep the job and its download', async (t) => {
+  const storage = mkdtempSync(join(tmpdir(), 'pt-slsk-no-name-'))
+  t.after(() => rmSync(storage, { recursive: true, force: true }))
+  const checkTheirs = fillNames(join(storage, 'staging', 'Artist', 'Album'))
+  const ours = track(51)
+  const pending = jobFixture(storage, {
+    id: 'pending',
+    files: { 'One.flac': ours },
+    placing: [{ from: 'One.flac', to: join('Artist', 'Album', 'One.flac') }]
+  })
+  writeJobs(storage, [pending.entry])
+
+  const restored = plugin(storage)
+  assert.match(restored.getJob('pending')?.error || '', /No free name for “One\.flac”/)
+  assert.equal(shaAt(join(pending.workDir, 'One.flac')), sha(ours), 'the download stays')
+  const kept = restored.cancelJob('pending')
+  assert.equal(kept?.status, 'failed', 'the dismissal keeps the job')
+  assert.match(kept.error, /No free name/)
+  assert.equal(shaAt(join(pending.workDir, 'One.flac')), sha(ours), 'and the download')
+  checkTheirs()
+  await restored.stop()
+  const jobs = JSON.parse(readFileSync(join(storage, 'soulseek-jobs.json'), 'utf8')).jobs
+  assert.deepEqual(
+    jobs.map((j) => [j.id, j.placing?.length]),
+    [['pending', 1]],
+    'the plan is still saved'
+  )
+})
+
+test('a mirror with no free name fails before it moves a file, and keeps every download', async (t) => {
+  const storage = mkdtempSync(join(tmpdir(), 'pt-slsk-no-name-fresh-'))
+  t.after(() => rmSync(storage, { recursive: true, force: true }))
+  // The mirror names the album folder after the folder on the peer.
+  const albumDir = join(storage, 'staging', 'Artist - Album')
+  const checkTheirs = fillNames(albumDir)
+  const [zero, one] = [track(52), track(53)]
+  const served = new Map([
+    ['Music\\Artist - Album\\Zero.flac', [zero]],
+    ['Music\\Artist - Album\\One.flac', [one]]
+  ])
+  const p = plugin(storage, { served })
+  await assert.rejects(
+    p.mirror({
+      username: 'peer',
+      title: 'Artist - Album (2024)',
+      wait: true,
+      files: ['Zero.flac', 'One.flac'].map((n) => ({
+        filename: `Music\\Artist - Album\\${n}`,
+        size: track(0).length
+      }))
+    }),
+    /No free name for “One\.flac”/
+  )
+  assert.deepEqual(readdirSync(join(storage, 'staging')), ['Artist - Album'])
+  assert.equal(existsSync(join(albumDir, 'Zero.flac')), false, 'no file moved')
+  checkTheirs()
+  const workDirs = readdirSync(storage).filter((n) => n.startsWith('.slsk-job-'))
+  assert.equal(workDirs.length, 1)
+  assert.deepEqual(
+    readdirSync(join(storage, workDirs[0]))
+      .map((n) => shaAt(join(storage, workDirs[0], n)))
+      .sort(),
+    [zero, one].map(sha).sort(),
+    'both downloads stay in the download folder'
+  )
+  await p.stop()
 })

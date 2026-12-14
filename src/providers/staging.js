@@ -24,18 +24,25 @@ export function nameTaken(path) {
   return existsSync(path) || existsSync(`${path}.json`)
 }
 
-// `<dir>/<name>`, or `<stem> (2)<ext>`… when that name is taken (`nameTaken`): a mirror never overwrites a file
-// already there, or pairs with a sidecar already there. `taken`: paths already given to other files of the same
-// placement, which are not on disk yet.
+// The last numbered name that `freePath` tries: `<stem> (999)<ext>`.
+const LAST_FREE_NUMBER = 999
+
+// `<dir>/<name>`, or `<stem> (2)<ext>` up to `<stem> (999)<ext>` when that name is taken (`nameTaken`): a mirror never
+// overwrites a file already there, or pairs with a sidecar already there. `taken`: paths already given to other files
+// of the same placement, which are not on disk yet. Throws (`EEXIST`) when every one of those names is taken.
 export function freePath(dir, name, taken = null) {
   const ext = extname(name)
   const stem = basename(name, ext)
-  let candidate = join(dir, name)
-  for (let n = 2; n < 1000; n++) {
+  for (let n = 1; n <= LAST_FREE_NUMBER; n++) {
+    const candidate = join(dir, n === 1 ? name : `${stem} (${n})${ext}`)
     if (!taken?.has(candidate) && !nameTaken(candidate)) return candidate
-    candidate = join(dir, `${stem} (${n})${ext}`)
   }
-  return candidate
+  throw Object.assign(
+    new Error(
+      `No free name for “${name}” in its folder: “${stem} (${LAST_FREE_NUMBER})${ext}” and every name before it are taken`
+    ),
+    { code: 'EEXIST' }
+  )
 }
 
 // `s` cut to at most `max` UTF-8 bytes, between characters. A file name is limited in bytes (255 on most

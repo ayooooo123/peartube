@@ -45,6 +45,17 @@ export function freePath(dir, name, taken = null) {
   )
 }
 
+// A free path in `dir` for each of `names`, all chosen before the first file moves: two files never get the same
+// name, and a folder with no free name for one file fails the placement before it places any file.
+export function freePaths(dir, names) {
+  const taken = new Set()
+  return names.map((name) => {
+    const dst = freePath(dir, name, taken)
+    taken.add(dst)
+    return dst
+  })
+}
+
 // `s` cut to at most `max` UTF-8 bytes, between characters. A file name is limited in bytes (255 on most
 // filesystems), not in characters: 84 Chinese characters are 252 bytes.
 export function clipBytes(s, max) {

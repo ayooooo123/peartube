@@ -35,6 +35,7 @@ import {
   ALBUM_PIN,
   formatAlbumDir,
   freePath,
+  freePaths,
   nameTaken,
   noteMirrored,
   safeSegment
@@ -1259,13 +1260,11 @@ export function createSoulseekPlugin({
           downloaded.length === 1 && !single && !callerRelease && callerId && ID.test(callerId)
             ? JSON.stringify({ id: callerId, title: job.title })
             : null
-        // Each destination is taken as it is planned: two downloads never get the same free name.
-        const taken = new Set()
-        const moves = downloaded.map((d) => {
-          const dst = freePath(finalAlbumDir, single ? single.file : d.name, taken)
-          taken.add(dst)
-          return { d, dst }
-        })
+        const dsts = freePaths(
+          finalAlbumDir,
+          downloaded.map((d) => (single ? single.file : d.name))
+        )
+        const moves = downloaded.map((d, i) => ({ d, dst: dsts[i] }))
         // The plan is saved before the first file moves: a process that stops between two moves, or before the next
         // save, comes back with `placing` and finishes the moves (`finishPlacing`). It must not download again: the
         // next import adds the files.

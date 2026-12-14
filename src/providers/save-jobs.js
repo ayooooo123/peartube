@@ -9,7 +9,7 @@ import {
   writeFileSync
 } from 'node:fs'
 import { basename, join } from 'node:path'
-import { ALBUM_PIN, freePath, noteMirrored } from './staging.js'
+import { ALBUM_PIN, freePaths, noteMirrored } from './staging.js'
 
 // A job that has placed nothing yet. Cancel works until the album's own import starts: while it waits for another
 // import, nothing is placed yet.
@@ -117,6 +117,9 @@ export function skippedNote(job, count, noun) {
 // `placed` gets the name of each file placed. With `pin` (`{ release, title, artist }`), the folder must be empty or
 // pinned to the same release: a pin written into a folder of the owner's files would re-file them under the
 // provider's release. `sidecar`: the text of a `<name>.json` written beside the file, or null.
+// Every name is chosen before the folder or the pin is written: a folder with no free name for one file fails the
+// save before it places any file. A file placed before a failed move or sidecar write is in the mirrored list, so a
+// removal of the album deletes it.
 export function placeFiles({ finalDir, folderName, pin, files, placed }) {
   if (pin) {
     let pinned = null
@@ -136,19 +139,25 @@ export function placeFiles({ finalDir, folderName, pin, files, placed }) {
         status: 409
       })
   }
+  const dsts = freePaths(
+    finalDir,
+    files.map((f) => f.name)
+  )
   mkdirSync(finalDir, { recursive: true })
   if (pin) writeFileSync(join(finalDir, ALBUM_PIN), JSON.stringify(pin) + '\n')
-  for (const f of files) {
-    const dst = freePath(finalDir, f.name)
-    try {
-      renameSync(f.path, dst)
-    } catch {
-      copyFileSync(f.path, dst)
+  try {
+    for (const [i, f] of files.entries()) {
+      try {
+        renameSync(f.path, dsts[i])
+      } catch {
+        copyFileSync(f.path, dsts[i])
+      }
+      placed.add(basename(dsts[i]))
+      if (f.sidecar) writeFileSync(`${dsts[i]}.json`, f.sidecar)
     }
-    if (f.sidecar) writeFileSync(`${dst}.json`, f.sidecar)
-    placed.add(basename(dst))
+  } finally {
+    if (placed.size) noteMirrored(finalDir, placed)
   }
-  noteMirrored(finalDir, placed)
 }
 
 // Ends a save after the album's own import (`scan`): a placed file that the import refused joins `job.skipped`, and

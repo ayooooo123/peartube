@@ -1,17 +1,9 @@
 // The save jobs of the YouTube, SoundCloud, and Rumble providers: the job list, the progress of one download, the
 // move of the saved files into the import folder, and the result of their import.
-import {
-  copyFileSync,
-  mkdirSync,
-  readFileSync,
-  readdirSync,
-  renameSync,
-  rmSync,
-  writeFileSync
-} from 'node:fs'
+import { copyFileSync, mkdirSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { basename, join } from 'node:path'
 import { logger } from '#logger'
-import { ALBUM_PIN, freePaths, noteMirrored } from './staging.js'
+import { ALBUM_PIN, freePaths, noteMirrored, pinnedRelease } from './staging.js'
 
 // Removes a scratch folder of downloads. A folder that stays is removed at the next start of the relay.
 export function removeScratch(dir, source) {
@@ -127,17 +119,21 @@ export function skippedNote(job, count, noun) {
 // Moves the saved `files` (`{ path, name, sidecar }`) into `finalDir` under free names, and lists them as mirrored.
 // `placed` gets the name of each file placed. With `pin` (`{ release, title, artist }`), the folder must be empty or
 // pinned to the same release: a pin written into a folder of the owner's files would re-file them under the
-// provider's release. `sidecar`: the text of a `<name>.json` written beside the file, or null.
+// provider's release. A pin that cannot be read fails the save, and stays as it is. `sidecar`: the text of a
+// `<name>.json` written beside the file, or null.
 // Every name is chosen before the folder or the pin is written: a folder with no free name for one file fails the
 // save before it places any file. A file placed before a failed move or sidecar write is in the mirrored list, so a
 // removal of the album deletes it.
 export function placeFiles({ finalDir, folderName, pin, files, placed }) {
   if (pin) {
-    let pinned = null
+    let pinned
     try {
-      pinned = JSON.parse(readFileSync(join(finalDir, ALBUM_PIN), 'utf8'))?.release
-    } catch {
-      pinned = null
+      pinned = pinnedRelease(finalDir)
+    } catch (err) {
+      throw Object.assign(
+        new Error(`The folder “${folderName}” holds an album pin that cannot be read`),
+        { status: 409, cause: err }
+      )
     }
     let held = []
     try {

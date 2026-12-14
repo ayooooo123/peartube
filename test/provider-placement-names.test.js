@@ -13,6 +13,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import * as rumble from '../src/providers/rumble.js'
 import * as soundcloud from '../src/providers/soundcloud.js'
+import * as staging from '../src/providers/staging.js'
 import { ALBUM_PIN, MIRRORED_LIST } from '../src/providers/staging.js'
 import { createYoutubePlugin, youtubeRelease } from '../src/providers/youtube.js'
 
@@ -169,6 +170,63 @@ for (const provider of providers) {
     assert.deepEqual(JSON.parse(readFileSync(join(albumDir, MIRRORED_LIST), 'utf8')), [
       '01 - One.m4a'
     ])
+  })
+}
+
+// Pins that do not show whose folder it is: cut short, not an object, or with no release.
+const badPins = ['{"release":"yt:', 'null\n', '{"title":"Album"}\n', '{"release":""}\n']
+
+test('pinnedRelease reads a pin, and fails on every read of a bad pin until the pin goes', (t) => {
+  assert.equal(typeof staging.pinnedRelease, 'function', 'staging.js exports pinnedRelease')
+  const root = mkdtempSync(join(tmpdir(), 'pt-album-pin-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  assert.equal(staging.pinnedRelease(join(root, 'no folder')), null, 'no folder, no pin')
+  const pin = join(root, ALBUM_PIN)
+  writeFileSync(pin, JSON.stringify({ release: 'yt:abc', title: 'Album' }))
+  assert.equal(staging.pinnedRelease(root), 'yt:abc')
+  for (const text of badPins) {
+    writeFileSync(pin, text)
+    for (const read of ['a read', 'the next read'])
+      assert.throws(() => staging.pinnedRelease(root), /state file/i, `${read} of ${text}`)
+    assert.deepEqual(readdirSync(root), [ALBUM_PIN], 'the pin is not moved aside')
+    assert.equal(readFileSync(pin, 'utf8'), text, 'and keeps its bytes')
+  }
+  rmSync(pin)
+  let after
+  assert.doesNotThrow(() => {
+    after = staging.pinnedRelease(root)
+  }, 'a removed bad pin leaves no block')
+  assert.equal(after, null)
+})
+
+for (const provider of providers) {
+  test(`${provider.name}: a pin that cannot be read fails the save and its retry, until the pin goes`, async (t) => {
+    const { albumDir, mirror } = setup(t, provider, (place) => place())
+    mkdirSync(albumDir, { recursive: true })
+    writeFileSync(join(albumDir, ALBUM_PIN), badPins[0])
+    const before = snapshot(albumDir)
+    for (const attempt of ['the save', 'the retry']) {
+      await assert.rejects(mirror(), (err) => {
+        assert.match(err.message, /holds an album pin that cannot be read/, attempt)
+        assert.equal(err.status, 409, attempt)
+        return true
+      })
+      assert.deepEqual(snapshot(albumDir), before, `${attempt} keeps the pin and writes nothing`)
+    }
+
+    rmSync(join(albumDir, ALBUM_PIN))
+    await assert.doesNotReject(mirror(), 'a removed bad pin leaves no block')
+    assert.equal(
+      JSON.parse(readFileSync(join(albumDir, ALBUM_PIN), 'utf8')).release,
+      provider.release,
+      'once the pin is gone, the next retry saves the album'
+    )
+    assert.deepEqual(
+      readdirSync(albumDir)
+        .filter((n) => n.endsWith('.m4a'))
+        .sort(),
+      ['01 - One.m4a', '02 - Two.m4a']
+    )
   })
 }
 

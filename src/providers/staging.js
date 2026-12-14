@@ -2,13 +2,33 @@
 // how the files a relay put there itself are told from the owner's.
 import { existsSync, readdirSync } from 'node:fs'
 import { basename, extname, join } from 'node:path'
-import { readJsonState, writeJsonState } from '../state-file.js'
+import { clearStateFileBlock, readJsonState, writeJsonState } from '../state-file.js'
 
 // A mirror told which album it fills pins its folder to that release in this dot file (skipped by the media walk);
 // the importer then announces every file in the folder under it, whatever the files' tags say. Source bytes are never
 // rewritten, so a mirrored file's sha256 is the hash of exactly what the source served. `{ release, title?, artist? }`:
 // `artist` names the album's artist for files that carry no tags the importer reads (M4A).
 export const ALBUM_PIN = '.peartube-album.json'
+
+// The release that the ALBUM_PIN of `dir` names, or null when `dir` has no pin. Throws when a pin is there but cannot
+// be read or names no release: then nothing shows whose folder it is, so no save may take it or write a new pin. The
+// pin stays where it is (no quarantine), and the failed read leaves no block, so a later save reads the folder again.
+export function pinnedRelease(dir) {
+  const path = join(dir, ALBUM_PIN)
+  try {
+    return (
+      readJsonState(path, {
+        onMissing: () => null,
+        quarantine: false,
+        validate: (pin) => typeof pin?.release === 'string' && pin.release !== ''
+      })?.release ?? null
+    )
+  } catch (err) {
+    clearStateFileBlock(path)
+    throw err
+  }
+}
+
 // `yt:`, `sc:`, and `rmb:` are source-provider namespaces: an album saved from them never answers for an
 // `mb:`/`discogs:`/`album:` release, so nobody asking for a release is handed a lossy copy.
 export const RELEASE_ID =

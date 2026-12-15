@@ -243,6 +243,9 @@ data class TvCanonicalMediaIdentity(
         get() = !isMovie && season != null && episode != null && season > 0 && episode > 0
 }
 
+/** A video's blocks as the player reads them over the binary engine bridge: the node's key for it, and its size. */
+data class TvDirectSource(val key: String, val size: Long)
+
 data class TvActivePlayback(
     val kind: TvPlaybackKind,
     val title: String,
@@ -252,6 +255,7 @@ data class TvActivePlayback(
     val entry: Entry? = null,
     val external: ActiveExternalPlayback? = null,
     val castCommandSeq: Long? = null,
+    val castSource: TvDirectSource? = null,
     val sessionId: Long = TvStateLogic.nextPlaybackSessionId(),
     val canonicalTarget: TvCanonicalMediaIdentity? = null,
 ) {
@@ -749,6 +753,18 @@ object TvStateLogic {
      */
     fun chapterFurthestKey(entryKey: String?, discoverUrl: String?): String? =
         discoverUrl?.takeIf { it.isNotBlank() }?.let { "ext:$it" } ?: entryKey?.takeIf { it.isNotBlank() }
+
+    /** The blocks a cast reads over the binary bridge, or null for its HTTP stream URL. */
+    fun castDirectSource(source: TvDirectSource?, streamUrl: String, binaryBridge: Boolean): TvDirectSource? =
+        source?.takeIf { binaryBridge && isP2PMediaTarget(it.key, streamUrl) }
+
+    /** The blocks a playback reads over the binary bridge, a cast like library playback, or null for its HTTP URL. */
+    fun directSource(play: TvActivePlayback, binaryBridge: Boolean): TvDirectSource? {
+        if (play.kind == TvPlaybackKind.Cast) return castDirectSource(play.castSource, play.streamUrl, binaryBridge)
+        val entry = play.entry ?: return null
+        if (!binaryBridge || !isP2PMediaTarget(entry.key, play.streamUrl, entry.locked, entry.sourceKind)) return null
+        return TvDirectSource(entry.key, entry.size)
+    }
 
     fun nextQueueItemId(): String = "vq-${queueItemCounter.getAndIncrement()}"
 
@@ -5297,6 +5313,7 @@ class TvModel(
             entry = null,
             external = null,
             castCommandSeq = cmd.seq,
+            castSource = cmd.castSource,
         )
         clearActivePlaybackSegments()
         syncStreamingFlag()
@@ -5317,6 +5334,7 @@ class TvModel(
             entryKey = playback.entry?.key.orEmpty(),
             entryId = playback.entry?.id.orEmpty(),
             mediaKind = "music",
+            castSource = playback.castSource,
         )
         openCastMusic(
             cmd = syntheticCmd,
@@ -6191,12 +6209,26 @@ class TvModel(
         _navState.value = TvStateLogic.dismissOverlay(_navState.value)
         stopMusicInternal(reportCastIdle = false)
         val meta = TvMusicCastLogic.parseCastTrackMetadata(cmd, matchedEntry)
+        val bridge = ActiveEngineBridge.current()?.takeIf { it.isBinaryRpc }
+        val direct = TvStateLogic.castDirectSource(cmd.castSource, url, bridge != null)
         musicOpenJob = scope.launch {
             val job = coroutineContext[Job]
             val opened = withContext(Dispatchers.IO + NonCancellable) {
                 runCatching {
-                    val resolvedUrl = LocalStreamProxy.resolvePlayerUrl(url)
-                    NativePlayer.openWithOptions(resolvedUrl, null, "auto", "off", false)
+                    if (bridge != null && direct != null) {
+                        NativePlayer.openWithSource(
+                            direct.size.takeIf { it > 0L } ?: -1L,
+                            null,
+                            null,
+                            "auto",
+                            "off",
+                            false,
+                            IpcByteSource(bridge, direct.key),
+                        )
+                    } else {
+                        val resolvedUrl = LocalStreamProxy.resolvePlayerUrl(url)
+                        NativePlayer.openWithOptions(resolvedUrl, null, "auto", "off", false)
+                    }
                 }.getOrDefault(0L)
             }
             if (musicOpenJob !== job) {

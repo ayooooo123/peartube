@@ -31,6 +31,7 @@ import {
   resolvePeerStorage
 } from '../src/cast.js'
 import {
+  adoptLegacyNodeStore,
   createDebouncedUpdate,
   createQueue,
   ipv4s,
@@ -374,6 +375,14 @@ const methods = {
       lastTrackersDir = trackersDir || null
       lastDefaultFolder = defaultFolder || null
       await close()
+      // A guest start stays a guest: the host chose it because node/ held no account.
+      if (!keepCurrentStorage && !guest) {
+        adoptLegacyNodeStore(storageDir, {
+          tracker: opts.tracker,
+          masterSeed: masterSeed || opts.masterSeed,
+          mnemonic: opts.mnemonic
+        })
+      }
       lastSettings = nextSettings
       const opened = await createNode({
         storage: storageDir,

@@ -508,8 +508,11 @@ export async function createReceiver({
     const lead =
       readers.filter((r) => r.sent >= 2 * 1024 * 1024).sort((a, b) => b.at - a.at)[0] ||
       readers[readers.length - 1]
+    // A player reading the blocks over the media session is no HTTP reader: the node knows the byte it last read.
+    const direct = lead ? undefined : node.streamProgress?.().get(media.coreKeyHex)
     let leadByte = 0
     if (lead) leadByte = lead.pos
+    else if (direct !== undefined) leadByte = direct
     else if (state.durationMs > 0)
       leadByte = Math.floor((state.positionMs / state.durationMs) * blob.byteLength)
     const avg =
@@ -754,7 +757,7 @@ export async function createReceiver({
         .catch(() => {})
     }
     lastLoadedBlobs = blobs
-    await node.openUri(cmd.magnetUrl)
+    const opened = await node.openUri(cmd.magnetUrl)
     const core = await node.blobCore(blobs)
     const token = randomHex(16)
     activeMedia = {
@@ -773,12 +776,14 @@ export async function createReceiver({
       window: null
     }
     rememberStream(activeMedia)
-    // The player reads the windowed route (bounded read-ahead), not the node's blob server, which would download to
-    // the end of the film.
+    // A player on the media session reads this node's own key for the film (`mediaKey`) like any library entry; one
+    // that only speaks HTTP reads the windowed route (bounded read-ahead), not the node's blob server, which would
+    // download to the end of the film.
     return {
       entry,
       mode: node.privateRouting ? 'private-p2p' : 'p2p',
-      streamUrl: `http://127.0.0.1:${actualPort}/cast/v1/p2p/${token}`
+      streamUrl: `http://127.0.0.1:${actualPort}/cast/v1/p2p/${token}`,
+      mediaKey: opened.entry.key
     }
   }
 
@@ -820,6 +825,7 @@ export async function createReceiver({
         entry: prepared.entry,
         mode: prepared.mode,
         streamUrl: prepared.streamUrl,
+        mediaKey: prepared.mediaKey,
         startPositionMs
       }
       if (onCommand) await onCommand(fullCmd, { updateState, getState: () => state })

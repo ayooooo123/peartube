@@ -82,13 +82,22 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.RoundRect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.ClipOp
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.clipPath
+import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
@@ -2296,7 +2305,7 @@ internal fun MiniPlayerContent(
                 }
                 .size(miniW, miniH)
                 .testTag("videoMiniPlayer")
-                .shadow(elevation, shape)
+                .outsideShadow(elevation, cornerRadius)
                 .clip(shape)
                 .pointerInput(Unit) {
                     detectTapGestures(
@@ -2518,6 +2527,26 @@ internal fun MiniPlayerContent(
                     )
                 }
             }
+        }
+    }
+}
+
+/**
+ * A drop shadow painted only outside the rounded box. The mini player's box is a hole in the UI over
+ * the video SurfaceView, so nothing opaque covers its inside. A layer shadow ([shadow]) also paints
+ * its inner fade under the box, and that fade showed over the video as a faint dark border.
+ */
+private fun Modifier.outsideShadow(elevation: Dp, cornerRadius: Dp): Modifier = drawWithCache {
+    val radius = cornerRadius.toPx()
+    val blur = elevation.toPx()
+    val box = Path().apply { addRoundRect(RoundRect(0f, 0f, size.width, size.height, CornerRadius(radius))) }
+    val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+        color = android.graphics.Color.BLACK
+        setShadowLayer(blur, 0f, blur / 3f, Color.Black.copy(alpha = 0.45f).toArgb())
+    }
+    onDrawBehind {
+        clipPath(box, ClipOp.Difference) {
+            drawIntoCanvas { it.nativeCanvas.drawRoundRect(0f, 0f, size.width, size.height, radius, radius, paint) }
         }
     }
 }

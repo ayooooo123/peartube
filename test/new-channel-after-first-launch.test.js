@@ -3,10 +3,11 @@
 // refuses forever, and a `founded` record still naming the first launch's channel (Pixel 5a and 9 Pro, 2026-12-15).
 import test, { after } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
+import createTestnet from 'hyperdht/testnet.js'
 import { createNode } from '../src/index.js'
 import { deriveIdentity } from '../src/mnemonic.js'
 
@@ -144,41 +145,88 @@ test('Create channel keeps the first launch channel as a source for the local li
   assert.deepEqual(readIdentity(storage).formerFounded, [firstChannel])
 })
 
-test('a Create retried after a hung first attempt ends writable, with init, owner and the founded record', async () => {
+// The first attempt opens the phrase's channel and account by key without their signers (a Create whose `found`
+// did not arrive), and its device claim hangs until the app gives up. Then Create runs again with the same phrase.
+async function retryCreate({ firstLaunch }) {
   const storage = mkdtempSync(join(tmpdir(), 'peartube-new-channel-retry-'))
-  dirs.push(storage)
-  const first = await createNode({ storage, bootstrap: [] })
-  await first.close()
-
-  // The first attempt opens the phrase's channel by key without its signer (a Create whose `found` did not
-  // arrive), and its device claim hangs until the app gives up.
+  const linked = mkdtempSync(join(tmpdir(), 'peartube-new-channel-linked-'))
+  dirs.push(storage, linked)
+  if (firstLaunch) await (await createNode({ storage, bootstrap: [] })).close()
   const failed = await createNode({ storage, bootstrap: [], tracker: channelKey, mnemonic: PHRASE })
   const hung = failed.claimWithMnemonic(PHRASE, { alias: 'Phone' }).catch(() => {})
   await Promise.race([hung, new Promise((resolve) => setTimeout(resolve, 500))])
   await failed.close()
 
+  const testnet = await createTestnet(3)
+  const { bootstrap } = testnet
   const retried = await createNode({
     storage,
-    bootstrap: [],
+    bootstrap,
     tracker: channelKey,
     mnemonic: PHRASE,
     found: true
   })
+  let other = null
   try {
     assert.equal(retried.status().writer, channelKey, 'the retry opens the genesis writer')
     await retried.channel.update()
     const owner = await retried.channel.view.get(Buffer.from('meta/owner'))
     assert.equal(owner?.value.toString(), ownerPublicKey, 'the channel has its init and owner')
     await within(retried.claimWithMnemonic(PHRASE, { alias: 'Phone' }), 10_000, 'the device claim')
+    await within(retried.accountPut(WATCH_KEY, watch(1_000)), 10_000, 'the account write')
+
+    // A second device of the phrase claims into the account; apply admits it only against the account's owner.
+    other = await createNode({ storage: linked, bootstrap, mnemonic: PHRASE, join: true })
+    await other.connectPeer(retried.peerKey)
+    await within(other.accountClaimDevice('Tablet'), 30_000, 'the second device claim')
     await assert.doesNotReject(
-      within(retried.accountPut(WATCH_KEY, watch(1_000)), 10_000, 'the account write'),
-      'the retry founds the account'
+      within(other.accountPut(WATCH_KEY, watch(5_000)), 20_000, 'the second device write'),
+      'the account has its init and owner, so apply admits the second device'
     )
+    let synced = null
+    for (let i = 0; i < 100 && synced !== 5_000; i++) {
+      synced = (await retried.accountGet(WATCH_KEY))?.value.positionMs
+      if (synced !== 5_000) await new Promise((resolve) => setTimeout(resolve, 100))
+    }
+    assert.equal(synced, 5_000, 'the second device write reaches this device')
   } finally {
-    await retried.close()
+    await Promise.allSettled([retried.close(), other?.close()])
+    await testnet.destroy()
   }
   assert.equal(readIdentity(storage).founded, channelKey, 'the retry records the founded channel')
   await assertWritable(storage)
+  const next = await createNode({ storage, bootstrap: [], tracker: channelKey })
+  try {
+    await assert.doesNotReject(
+      within(next.accountPut(WATCH_KEY, watch(9_000)), 10_000, 'the next account write'),
+      'the account stays founded here on the next start'
+    )
+  } finally {
+    await next.close()
+  }
+}
+
+test('a Create retried after a hung first attempt ends writable, with init, owner and the founded record', () =>
+  retryCreate({ firstLaunch: true }))
+
+test('a Create retried after a hung first attempt on a fresh install founds the account with its owner', () =>
+  retryCreate({ firstLaunch: false }))
+
+test('a store folder left behind with a malformed formerFounded list is not marked complete', async () => {
+  const { storage: left } = await createChannelAfterFirstLaunch()
+  const file = join(left, 'identity.json')
+  const identity = JSON.parse(readFileSync(file, 'utf8'))
+  writeFileSync(file, JSON.stringify({ ...identity, formerFounded: identity.formerFounded[0] }))
+  const storage = mkdtempSync(join(tmpdir(), 'peartube-new-channel-active-'))
+  dirs.push(storage)
+  const node = await createNode({ storage, bootstrap: [] })
+  try {
+    const res = await node.migrateLocalLibrary({ legacyDirs: [left] })
+    assert.equal(res.dirs[0]?.complete, false, 'the folder may still hold an older channel')
+    assert.ok(res.failed > 0, 'the malformed list is reported')
+  } finally {
+    await node.close()
+  }
 })
 
 test('a store folder left behind keeps its first launch channel as an import source', async () => {

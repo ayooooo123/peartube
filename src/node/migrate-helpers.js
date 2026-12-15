@@ -4,7 +4,7 @@ import { Readable } from 'streamx'
 import { HEX48 } from '../crypto-primitives.js'
 import { normalizeMnemonic, validateMnemonic } from '../mnemonic.js'
 import { seedHexFromMnemonic } from './identity.js'
-import { HEX64 } from '../protocol.js'
+import { HEX64, str } from '../protocol.js'
 import { readJsonState } from '../state-file.js'
 import { logger } from '#logger'
 
@@ -16,12 +16,18 @@ function isValidOptionalFounded(val) {
   return HEX64.test(val.trim().toLowerCase())
 }
 
+// Channels founded before `founded` replaced them. A malformed list keeps the folder, as a malformed `founded` does.
+function isValidOptionalFormerFounded(val) {
+  return val === undefined || (Array.isArray(val) && val.every((k) => str(k, HEX64)))
+}
+
 function isValidIdentityForDiscovery(val) {
   return (
     val !== null &&
     typeof val === 'object' &&
     !Array.isArray(val) &&
-    isValidOptionalFounded(val.founded)
+    isValidOptionalFounded(val.founded) &&
+    isValidOptionalFormerFounded(val.formerFounded)
   )
 }
 
@@ -71,9 +77,7 @@ export function readLegacyIdentity(dir) {
     if (typeof raw?.founded === 'string' && raw.founded.trim()) {
       founded = raw.founded.trim().toLowerCase()
     }
-    if (Array.isArray(raw?.formerFounded)) {
-      formerFounded = raw.formerFounded.filter((k) => typeof k === 'string' && HEX64.test(k))
-    }
+    if (raw?.formerFounded) formerFounded = raw.formerFounded
     const rawSeed = typeof raw?.masterSeed === 'string' ? raw.masterSeed.trim().toLowerCase() : ''
     const phrase = typeof raw?.mnemonic === 'string' ? normalizeMnemonic(raw.mnemonic) : ''
     if (HEX64.test(rawSeed)) seed = rawSeed

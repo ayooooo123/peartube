@@ -115,7 +115,7 @@ export function createIdentity({
     foundedKey = vaultMeta.founded
   }
   // Channels this device founded before `foundedKey` replaced them; same-store migration still imports their items.
-  const formerFounded = new Set(
+  let formerFounded = new Set(
     Array.isArray(savedIdentity.formerFounded)
       ? savedIdentity.formerFounded.filter((k) => typeof k === 'string' && HEX64.test(k))
       : []
@@ -396,7 +396,7 @@ export function createIdentity({
     const prevVaultRaw = hadVaultFile ? readFileSync(vaultFile) : null
     const prevSeedBuf = currentSeedHex ? b4a.from(currentSeedHex, 'hex') : null
     const prevFounded = foundedKey
-    const prevFormerFounded = [...formerFounded]
+    const prevFormerFounded = new Set(formerFounded)
     let settled = false
     const cleanup = () => {
       if (prevSeedBuf) sodium.sodium_memzero(prevSeedBuf)
@@ -418,8 +418,7 @@ export function createIdentity({
             idVault = null
           }
           foundedKey = prevFounded
-          formerFounded.clear()
-          for (const k of prevFormerFounded) formerFounded.add(k)
+          formerFounded = prevFormerFounded
           const lockedNow = vault.isLocked()
           if (lockedNow) {
             // Restore the encrypted vault.enc bytes on disk and reload the vault manager in locked state.

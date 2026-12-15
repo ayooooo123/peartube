@@ -5,6 +5,7 @@ import { HEX64, cleanText, decodeOp } from '../protocol.js'
 import { createLandingTracker } from './channel-landings.js'
 import { createChannelWriters } from './channel-writers.js'
 import { channelAppendSkip } from './dry-run.js'
+import { settleChannelFounder } from './founder.js'
 import { logger } from '#logger'
 
 // Reads take a tracker's view as far as Autobee has applied it, waiting at most a second for more. A fresh
@@ -146,36 +147,7 @@ export async function createChannel(ctx) {
   if (initScope !== primaryScope) ctx.replication.renameScope(initScope, primaryScope)
   ctx.replication.registerTopic(channel.discoveryKey, primaryScope)
   let channelHasEntries = false
-  // The genesis signer is the local writer. A Create retried after a failed one reopens a bootstrap first opened by
-  // key, and that bootstrap session stays read-only.
-  const genesisWritable = channel.local.writable && b4a.equals(channel.local.key, channel.key)
-  if (!isGuest) {
-    // The active identity's genesis writer founded it, also over an earlier seed's channel (first launch). An older
-    // channel whose genesis key is still in the store must not take the record from the active identity.
-    if (
-      genesisWritable &&
-      (!ctx.identity.foundedKey() || ctx.identity.idVault?.channelKey === primaryKey)
-    )
-      ctx.identity.markFounded(primaryKey)
-    if (ctx.identity.isDirty()) {
-      try {
-        ctx.identity.saveIdentity()
-        // ast-grep-ignore: js-no-empty-catch -- best-effort identity persistence at startup
-      } catch {}
-    }
-    if (!targetKey && channel.local.length === 0 && genesisWritable) {
-      await channel.append(
-        b4a.from(
-          JSON.stringify({
-            type: 'init',
-            owner: ctx.identity.idVault?.ownerPublicKey || undefined,
-            epoch: 1
-          })
-        )
-      )
-      await channel.updated()
-    }
-  }
+  if (!isGuest) await settleChannelFounder(ctx, channel, { primaryKey, founding: !targetKey })
   const hasLocalOps = !isGuest && channel.local.length > 1
   let usePrimaryChannel =
     !isGuest &&

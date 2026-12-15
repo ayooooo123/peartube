@@ -11565,10 +11565,11 @@ const DOVI_RGB2020_LMS = [0.412036387, 0.523911912, 0.0640549816, 0.166660219, 0
 const DOVI_LMS_RGB709 = [6.17353266, -5.32089882, 0.147354885, -1.32403191, 2.56026977, -0.236238618, -0.0115983879, -0.264921447, 1.27652634]
 const DOVI_LMS2IPT = [0.4, 0.4, 0.2, 4.455, -4.851, 0.396, 0.8056, 0.3572, -1.1628]
 const DOVI_IPT2LMS = [1, 0.0975689, 0.205226, 1, -0.113876, 0.133217, 1, 0.0326151, -0.676887]
-// Carrier tag: BT.601 full range, chroma centred at 2^(n-1) / (2^n - 1).
+// Carrier tag: BT.601 full range. Chromium's decoded RGB has chroma centred at 128/255, not 512/1023 (measured in
+// Brave); inverting with 512/1023 shifts every pixel by about 1.5 10-bit chroma codes.
 const DOVI_CARRIER_KR = 0.299
 const DOVI_CARRIER_KB = 0.114
-const DOVI_CARRIER_MID = 512 / 1023
+const DOVI_CARRIER_MID = 128 / 255
 
 function doviPqEotf (x) {
   const p = Math.pow(Math.max(x, 0), 1 / DOVI_PQ_M2)

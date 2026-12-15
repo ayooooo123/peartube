@@ -1,9 +1,13 @@
 // Persists channel catalog snapshots (primary + followed channels) so locally downloaded media
 // remains visible and playable offline across restarts. Uses plaintext catalog-cache.json when
 // no Recovery Vault is configured, and encrypted catalog-cache.enc (VMK AEAD) when Vault is active.
-import { existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, unlinkSync } from 'node:fs'
 import { join } from 'node:path'
+import { decodeOp } from '../protocol.js'
 import { indexChannelRecords } from './sources-view.js'
+import { isStreamableAnnounce } from './catalog.js'
+import { clearStateFileBlock, readJsonState, writeJsonState } from '../state-file.js'
+import { logger } from '#logger'
 
 export function createCatalogCache(ctx, { storage, extraSources, registerCachedKeys }) {
   const catalogCacheFile = join(storage, 'catalog-cache.json')
@@ -13,7 +17,25 @@ export function createCatalogCache(ctx, { storage, extraSources, registerCachedK
     try {
       unlinkSync(catalogCacheFile)
     } catch (err) {
-      if (err?.code !== 'ENOENT') throw err
+      if (err?.code !== 'ENOENT') {
+        logger.warn('catalog-cache.json cleanup failed:', err?.message || err)
+      }
+    }
+  }
+
+  function readDerivedCache(file) {
+    try {
+      return readJsonState(file, {
+        onMissing: () => null,
+        validate: (val) => val !== null && typeof val === 'object' && !Array.isArray(val)
+      })
+    } catch (err) {
+      logger.warn(`catalog cache load failed (${file}):`, err?.message || err)
+      // Derived cache: after quarantining a corrupt file aside, allow rebuilding on next flush.
+      if (err?.code === 'STATE_FILE_CORRUPT' && err.quarantinePath) {
+        clearStateFileBlock(file)
+      }
+      return null
     }
   }
 
@@ -21,8 +43,9 @@ export function createCatalogCache(ctx, { storage, extraSources, registerCachedK
     if (ctx.identity.isVaultConfigured()) {
       removePlaintextCatalogCache()
       if (ctx.identity.isVaultLocked()) return { channels: {}, primary: null }
+      const envelope = readDerivedCache(catalogCacheEncFile)
+      if (!envelope) return { channels: {}, primary: null }
       try {
-        const envelope = JSON.parse(readFileSync(catalogCacheEncFile, 'utf8'))
         const decrypted = ctx.identity.decryptAtRest?.(envelope)
         if (decrypted && typeof decrypted === 'object') {
           return {
@@ -34,19 +57,17 @@ export function createCatalogCache(ctx, { storage, extraSources, registerCachedK
               decrypted.primary && typeof decrypted.primary === 'object' ? decrypted.primary : null
           }
         }
-        // ast-grep-ignore: js-no-empty-catch -- missing or corrupt encrypted cache falls back to empty catalog
-      } catch {}
+      } catch (err) {
+        logger.warn('catalog-cache.enc decrypt failed:', err?.message || err)
+      }
       return { channels: {}, primary: null }
     }
-    try {
-      const parsed = JSON.parse(readFileSync(catalogCacheFile, 'utf8'))
-      return {
-        channels: parsed?.channels && typeof parsed.channels === 'object' ? parsed.channels : {},
-        primary: parsed?.primary && typeof parsed.primary === 'object' ? parsed.primary : null
-      }
-      // ast-grep-ignore: js-no-empty-catch -- missing or corrupt cache falls back to empty catalog
-    } catch {}
-    return { channels: {}, primary: null }
+    const parsed = readDerivedCache(catalogCacheFile)
+    if (!parsed) return { channels: {}, primary: null }
+    return {
+      channels: parsed.channels && typeof parsed.channels === 'object' ? parsed.channels : {},
+      primary: parsed.primary && typeof parsed.primary === 'object' ? parsed.primary : null
+    }
   }
 
   let savedPayload = loadPayload()
@@ -59,7 +80,10 @@ export function createCatalogCache(ctx, { storage, extraSources, registerCachedK
     const entriesList = []
     for (const pair of cached.entries) {
       if (Array.isArray(pair) && typeof pair[0] === 'string' && pair[1]?.type === 'announce') {
-        entriesList.push({ sub: pair[0], entry: pair[1] })
+        const op = decodeOp(JSON.stringify(pair[1]))
+        if (isStreamableAnnounce(op)) {
+          entriesList.push({ sub: pair[0], entry: op })
+        }
       }
     }
     indexChannelRecords(src, entriesList, Array.isArray(cached.discovered) ? cached.discovered : [])
@@ -88,9 +112,10 @@ export function createCatalogCache(ctx, { storage, extraSources, registerCachedK
     const entriesList = []
     for (const pair of primarySnap.entries) {
       if (Array.isArray(pair) && typeof pair[0] === 'string' && pair[1]?.type === 'announce') {
-        entriesList.push({ sub: pair[0], entry: pair[1] })
-        if (pair[1].blobs) {
-          ctx.replication.registerKey(pair[1].blobs, `channel:${ctx.channel.primaryKey}`)
+        const op = decodeOp(JSON.stringify(pair[1]))
+        if (isStreamableAnnounce(op)) {
+          entriesList.push({ sub: pair[0], entry: op })
+          ctx.replication.registerKey(op.blobs, `channel:${ctx.channel.primaryKey}`)
         }
       }
     }
@@ -148,18 +173,17 @@ export function createCatalogCache(ctx, { storage, extraSources, registerCachedK
       if (useVault) {
         const enc = ctx.identity.encryptAtRest?.(payload)
         if (!enc) return
-        const tmp = `${catalogCacheEncFile}.tmp.${process.pid}`
-        writeFileSync(tmp, JSON.stringify({ version: 1, nonce: enc.nonce, ct: enc.ct }), {
-          mode: 0o600
-        })
-        renameSync(tmp, catalogCacheEncFile)
+        writeJsonState(
+          catalogCacheEncFile,
+          { version: 1, nonce: enc.nonce, ct: enc.ct },
+          { mode: 0o600, spaces: 0 }
+        )
       } else {
-        const tmp = `${catalogCacheFile}.tmp.${process.pid}`
-        writeFileSync(tmp, JSON.stringify(payload), { mode: 0o600 })
-        renameSync(tmp, catalogCacheFile)
+        writeJsonState(catalogCacheFile, payload, { mode: 0o600, spaces: 0 })
       }
-      // ast-grep-ignore: js-no-empty-catch -- disk cache write is best-effort
-    } catch {}
+    } catch (err) {
+      logger.warn('catalog cache flush failed:', err?.message || err)
+    }
   }
 
   function scheduleSave() {

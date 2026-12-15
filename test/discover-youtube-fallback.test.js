@@ -219,6 +219,44 @@ test('discover-video prefers InnerTube before ubit and does not poison direct wa
   assert.equal(ytCalls, 4)
 })
 
+test('audio requests skip cached video and keep trying until an audio quality is available', async () => {
+  platforms.resetYoutubeInnerTubeStateForTest()
+  const url = 'https://www.youtube.com/watch?v=audFall1234'
+  const audioUrl = 'https://cdn.example/audio.m4a'
+  const video = { formats: [{ height: 360, url: 'https://cdn.example/video.mp4' }] }
+  const audio = { adaptiveFormats: [{ itag: 140, url: audioUrl }] }
+  const incomplete = { adaptiveFormats: [{ itag: 251, url: 'https://cdn.example/audio.webm' }] }
+  const replies = [video, video, incomplete, audio]
+  const fetchBytes = async (endpoint) => {
+    const data = endpoint.includes('/player') ? { streamingData: replies.shift() } : {}
+    return { status: 200, body: b4a.from(JSON.stringify(data)) }
+  }
+  const dv = createDiscoverVideo({ fetchBytes })
+  assert.equal((await dv.watch({ url })).selectedQuality, '360p')
+  const track = await dv.watch({ url, audioOnly: true })
+  assert.equal(track.selectedQuality, 'audio')
+  assert.equal(track.directUrl, audioUrl)
+  assert.equal((await dv.watch({ url, quality: 'audio' })).directUrl, audioUrl)
+})
+
+test('YouTube watch skips an unusable manifest and does not return video for audio-only playback', async () => {
+  platforms.resetYoutubeInnerTubeStateForTest()
+  const url = 'https://www.youtube.com/watch?v=hlsOnly1234'
+  const video = { formats: [{ height: 360, url: 'https://cdn.example/video.mp4' }] }
+  let first = true
+  const fetchBytes = async (endpoint) => {
+    if (!endpoint.includes('/player')) return { status: 200, body: b4a.from('{}') }
+    const streamingData = first ? { hlsManifestUrl: 'https://cdn.example/live.m3u8' } : video
+    first = false
+    return { status: 200, body: b4a.from(JSON.stringify({ streamingData })) }
+  }
+  const dv = createDiscoverVideo({ fetchBytes, ubitInfo: async () => video })
+  const watch = await dv.watch({ url })
+  assert.equal(watch.selectedQuality, '360p')
+  assert.equal(watch.directUrl, video.formats[0].url)
+  await assert.rejects(dv.watch({ url, quality: 'audio' }), /No playable stream formats/)
+})
+
 test('virtual-webm coalesces consecutive contiguous video clusters into one upstream range request', async () => {
   const vWebm = makeMiniWebm('V_VP9', [0, 5000], 0x30)
   const aWebm = makeMiniWebm('A_OPUS', [0], 0x40)

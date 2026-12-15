@@ -7,11 +7,11 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
-import android.content.IntentFilter
 import android.content.res.Configuration
 import android.graphics.drawable.Icon
 import android.os.Build
 import android.os.Bundle
+import android.util.Log
 import android.util.Rational
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
@@ -35,11 +35,20 @@ class MainActivity : FragmentActivity() {
     private val pipActionReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             val model = (application as? PearTubeApp)?.model ?: return
-            when (intent?.action) {
-                ACTION_PIP_REWIND -> model.dispatchVideoMediaAction(MediaAction.SkipBack)
-                ACTION_PIP_PLAY_PAUSE -> model.dispatchVideoMediaAction(MediaAction.TogglePlayPause)
-                ACTION_PIP_FORWARD -> model.dispatchVideoMediaAction(MediaAction.SkipForward)
-            }
+            routePipAction(
+                intent?.action,
+                onMediaAction = { model.dispatchVideoMediaAction(it) },
+                onBackgroundAudio = {
+                    if (model.enterBackgroundAudioMode()) {
+                        player.setBackgroundAudioHidden(true)
+                        runCatching { setPictureInPictureParams(buildPipParams(model)) }
+                            .onFailure { Log.w("PearTubePiP", "Failed to update PiP params for background audio", it) }
+                        if (isInPictureInPictureMode) {
+                            moveTaskToBack(true)
+                        }
+                    }
+                },
+            )
         }
     }
 
@@ -95,6 +104,7 @@ class MainActivity : FragmentActivity() {
         newConfig: Configuration,
     ) {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        player.setPipMode(isInPictureInPictureMode)
         val model = (application as PearTubeApp).model
         val dismissed = !isInPictureInPictureMode && lifecycle.currentState == Lifecycle.State.CREATED
         model.onSystemPipChanged(inPip = isInPictureInPictureMode, isDismissed = dismissed)
@@ -138,8 +148,10 @@ class MainActivity : FragmentActivity() {
             .setAspectRatio(Rational(numerator, 1000))
             .setActions(buildPipActions(playing))
 
-        model.videoSourceRect.value?.takeIf { !it.isEmpty }?.let { rect ->
-            builder.setSourceRectHint(rect)
+        if (shouldReportPipSourceRect(model.videoMode.value, isInPictureInPictureMode)) {
+            model.videoSourceRect.value?.takeIf { !it.isEmpty }?.let { rect ->
+                builder.setSourceRectHint(rect)
+            }
         }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -149,34 +161,37 @@ class MainActivity : FragmentActivity() {
         return builder.build()
     }
 
-    private fun buildPipActions(playing: Boolean): List<RemoteAction> {
-        val rewIntent = pipPendingIntent(ACTION_PIP_REWIND, 201)
-        val toggleIntent = pipPendingIntent(ACTION_PIP_PLAY_PAUSE, 202)
-        val fwdIntent = pipPendingIntent(ACTION_PIP_FORWARD, 203)
-
-        val rew = RemoteAction(
-            Icon.createWithResource(this, android.R.drawable.ic_media_rew),
-            "Back 10s",
-            "Seek back 10 seconds",
-            rewIntent,
-        )
-        val toggle = RemoteAction(
-            Icon.createWithResource(
-                this,
-                if (playing) android.R.drawable.ic_media_pause else android.R.drawable.ic_media_play,
-            ),
-            if (playing) "Pause" else "Play",
-            if (playing) "Pause video" else "Play video",
-            toggleIntent,
-        )
-        val fwd = RemoteAction(
-            Icon.createWithResource(this, android.R.drawable.ic_media_ff),
-            "Forward 10s",
-            "Seek forward 10 seconds",
-            fwdIntent,
-        )
-        return listOf(rew, toggle, fwd)
-    }
+    /**
+     * The System PiP buttons for this device's action budget (see [selectPipActionKinds]).
+     * As in Grayjay, the play button sends Pause while [playing] and Play while paused: each tap sends the command its
+     * icon shows, so a button drawn before the state changed cannot invert playback the way a toggle can.
+     */
+    internal fun buildPipActions(playing: Boolean): List<RemoteAction> =
+        selectPipActionKinds(maxNumPictureInPictureActions).map { kind ->
+            when (kind) {
+                PipActionKind.BackgroundAudio -> RemoteAction(
+                    Icon.createWithResource(this, R.drawable.ic_pip_headphones),
+                    "Background",
+                    "Play audio in background",
+                    pipPendingIntent(ACTION_PIP_BACKGROUND, 204),
+                )
+                PipActionKind.PlayPause -> if (playing) {
+                    RemoteAction(
+                        Icon.createWithResource(this, android.R.drawable.ic_media_pause),
+                        "Pause",
+                        "Pause video",
+                        pipPendingIntent(ACTION_PIP_PAUSE, 202),
+                    )
+                } else {
+                    RemoteAction(
+                        Icon.createWithResource(this, android.R.drawable.ic_media_play),
+                        "Play",
+                        "Play video",
+                        pipPendingIntent(ACTION_PIP_PLAY, 205),
+                    )
+                }
+            }
+        }
 
     private fun pipPendingIntent(action: String, requestCode: Int): PendingIntent {
         val intent = Intent(action).setPackage(packageName)
@@ -186,11 +201,7 @@ class MainActivity : FragmentActivity() {
 
     private fun registerPipReceiver() {
         if (pipReceiverRegistered) return
-        val filter = IntentFilter().apply {
-            addAction(ACTION_PIP_REWIND)
-            addAction(ACTION_PIP_PLAY_PAUSE)
-            addAction(ACTION_PIP_FORWARD)
-        }
+        val filter = pipActionFilter()
         runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 registerReceiver(pipActionReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
@@ -252,10 +263,6 @@ class MainActivity : FragmentActivity() {
             val act = activeRef?.get() ?: return null
             return if (act.isFinishing || act.isDestroyed) null else act
         }
-
-        private const val ACTION_PIP_REWIND = "com.peartube.app.action.PIP_REWIND"
-        private const val ACTION_PIP_PLAY_PAUSE = "com.peartube.app.action.PIP_PLAY_PAUSE"
-        private const val ACTION_PIP_FORWARD = "com.peartube.app.action.PIP_FORWARD"
     }
 }
 

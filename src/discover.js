@@ -26,6 +26,7 @@ import {
   sha256Hex,
   sniffImageMime
 } from './discover-feeds.js'
+import { logger } from '#logger'
 
 export { DISCOVER_SOURCES, parseYoutubeFeedXml }
 
@@ -73,7 +74,6 @@ export function createDiscover({
 }) {
   const store = createDiscoverStore({
     storage,
-    maxCreators: MAX_CREATORS,
     isVaultConfigured,
     isVaultLocked,
     encryptAtRest,
@@ -116,8 +116,15 @@ export function createDiscover({
   let creators = store.loadInitial()
   registerCreatorThumbs(creators)
 
-  const persist = () => {
-    store.save(creators)
+  const persist = (nextCreators) => {
+    const saved = store.save(nextCreators)
+    if (!saved) {
+      throw Object.assign(new Error('Failed to persist followed creators'), {
+        status: 503,
+        code: 'DISCOVER_PERSIST_FAILED'
+      })
+    }
+    creators = nextCreators
     onchange?.()
   }
 
@@ -130,6 +137,25 @@ export function createDiscover({
     registerCreatorThumbs(creators)
     if (changed) onchange?.()
     return changed
+  }
+
+  // Adds the follows saved in a pre-unification store folder to this list; on the same creator this list wins.
+  // True only once every one of them is durably saved here, so the caller may delete that folder.
+  function importLegacyFollows(dir) {
+    const legacy = store.loadFrom(dir)
+    if (!legacy) return false
+    const have = new Set(creators.map((c) => c.id))
+    const missing = legacy.filter((c) => !have.has(c.id))
+    if (missing.length === 0) return true
+    if (creators.length + missing.length > MAX_CREATORS) return false
+    try {
+      persist([...creators, ...missing])
+    } catch (err) {
+      logger.warn('legacy discover follows import failed:', err?.message || err)
+      return false
+    }
+    registerCreatorThumbs(missing)
+    return true
   }
 
   function clearForVaultLock() {
@@ -269,30 +295,35 @@ export function createDiscover({
         }
       else record = await resolveRumbleCreator(detected, fallbackName)
     }
-    const idx = creators.findIndex((c) => c.id === record.id)
+    const nextCreators = [...creators]
+    const idx = nextCreators.findIndex((c) => c.id === record.id)
     if (idx >= 0) {
-      record.followedAt = creators[idx].followedAt || record.followedAt
-      if (!record.avatarUrl && creators[idx].avatarUrl) record.avatarUrl = creators[idx].avatarUrl
-      creators[idx] = record
+      record.followedAt = nextCreators[idx].followedAt || record.followedAt
+      if (!record.avatarUrl && nextCreators[idx].avatarUrl) {
+        record.avatarUrl = nextCreators[idx].avatarUrl
+      }
+      nextCreators[idx] = record
     } else {
-      if (creators.length >= MAX_CREATORS)
+      if (nextCreators.length >= MAX_CREATORS)
         throw Object.assign(new Error(`You can follow at most ${MAX_CREATORS} creators`), {
           status: 400
         })
-      creators.unshift(record)
+      nextCreators.unshift(record)
     }
+    persist(nextCreators)
     feedCache.delete(record.id)
-    persist()
     return { creator: hydrateCreator(record), creators: listCreators().creators }
   }
 
   function unfollowCreator(rawId) {
     const id = decodeURIComponent(String(rawId || '')).trim()
-    const before = creators.length
-    creators = creators.filter((c) => c.id !== id)
-    feedCache.delete(id)
-    if (creators.length !== before) persist()
-    return { removed: creators.length !== before, creators: listCreators().creators }
+    const nextCreators = creators.filter((c) => c.id !== id)
+    const removed = nextCreators.length !== creators.length
+    if (removed) {
+      persist(nextCreators)
+      feedCache.delete(id)
+    }
+    return { removed, creators: listCreators().creators }
   }
 
   async function fetchCreatorItems(creator) {
@@ -448,6 +479,7 @@ export function createDiscover({
     browse,
     thumb,
     reloadFromVault,
+    importLegacyFollows,
     clearForVaultLock,
     watch: video.watch,
     channel: video.channel,

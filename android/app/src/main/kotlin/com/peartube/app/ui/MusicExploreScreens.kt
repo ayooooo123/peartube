@@ -75,6 +75,7 @@ import com.peartube.app.SongCollectionReducer
 import com.peartube.app.canonicalSongId
 import com.peartube.app.fold
 import com.peartube.app.isMatchingExternalTrack
+import com.peartube.app.isPlayableMusicEntry
 import com.peartube.app.trackName
 import com.peartube.app.plural
 import com.peartube.app.sleeveHash
@@ -724,7 +725,8 @@ fun ExternalAlbumDetailScreen(
             failed = false
         } else {
             val localFallback = catalog.findAlbumByMeta(initialTitle, initialArtist)
-            if (localFallback != null && localFallback.items.isNotEmpty()) {
+            val playableLocal = localFallback?.items?.filter { isPlayableMusicEntry(it.entry) }.orEmpty()
+            if (localFallback != null && playableLocal.isNotEmpty()) {
                 page = YtmAlbumPage(
                     browseId = browseId,
                     title = localFallback.album.ifBlank { localFallback.title },
@@ -732,7 +734,7 @@ fun ExternalAlbumDetailScreen(
                     artistBrowseId = "",
                     year = localFallback.year.orEmpty(),
                     artUrl = initialArtUrl,
-                    tracks = localFallback.items.map { item ->
+                    tracks = playableLocal.map { item ->
                         YtmSongItem(
                             videoId = "",
                             title = trackName(item.entry),

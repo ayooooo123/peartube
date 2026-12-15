@@ -22,8 +22,8 @@ serde_json = "1"
 # The video player: peartube-media's engine, OxideAV codecs and the platform
 # video decoders. sync-player.py keeps this rev and the pins below in step
 # with desktop/Cargo.toml.
-player = { git = "https://github.com/ayooooo123/peartube-media", rev = "f5e5a98ebd2cb583cf9259ac308447343ed08455" }
-codecs = { git = "https://github.com/ayooooo123/peartube-media", rev = "f5e5a98ebd2cb583cf9259ac308447343ed08455", default-features = false, features = ["android"] }
+player = { git = "https://github.com/ayooooo123/peartube-media", rev = "7f6183a66b8f5c424b7936e07fbcd6f1cb88a538" }
+codecs = { git = "https://github.com/ayooooo123/peartube-media", rev = "7f6183a66b8f5c424b7936e07fbcd6f1cb88a538", default-features = false, features = ["android"] }
 oxideav-core = "*"
 
 # Stripped, fat LTO, one codegen unit. LTO drops code nothing references;
@@ -87,7 +87,7 @@ opt-level = 3
 # BEGIN pin-oxideav
 [patch.crates-io]
 oxideav-aac = { git = "https://github.com/ayooooo123/oxideav-aac", rev = "9383aaf6f78f3759ff70b6a4ffd3a2e1c93f35f2" }
-oxideav-ac3 = { git = "https://github.com/OxideAV/oxideav-ac3", rev = "e427c5c0e8d0da184826721065a4abff56efd3a2" }
+oxideav-ac3 = { git = "https://github.com/ayooooo123/oxideav-ac3", rev = "e5a10f268d93f8e8ac98f9eaad5d24685fdc924b" }
 oxideav-adpcm = { git = "https://github.com/ayooooo123/oxideav-adpcm", rev = "15be27040d474381e487115b178d80f2cbf9787c" }
 oxideav-ass = { git = "https://github.com/OxideAV/oxideav-ass", rev = "8a5b530b6f69d23d9cab8ca591fe9c8ecac33905" }
 oxideav-av1 = { git = "https://github.com/ayooooo123/oxideav-av1", rev = "423d2eea5dd330a7cf799beeb3ddee83fc1e5d28" }

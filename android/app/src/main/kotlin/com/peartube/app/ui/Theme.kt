@@ -5,11 +5,13 @@ import android.content.ClipboardManager
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -39,6 +41,8 @@ import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.testTagsAsResourceId
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -121,8 +125,8 @@ val AmbientAccentGlow = Color(0x1645D08A)
 val PearlHighlight = Color(0xFFFFFDF8)
 val PearlMid = Color(0xFFDAD3C5)
 val PearlRim = Color(0xFF474B59)
-val MiniScrim = Color(0x9906070A)
-val MiniButtonBg = Color(0x9912151F)
+val MiniScrim = Color(0xA606070A)
+val MiniButtonBg = Color(0xB312151F)
 val OverlayPanelBg = Color(0xF20B0D14)
 val OpticalFrameDarkHighlightTop = Color(0x36FFFFFF) // #FFFFFF subtle top light roll-off on OLED
 val OpticalFrameDarkHighlightMid = Color(0x24EBEBEB) // #EBEBEB mid roll-off into neutral hairline
@@ -204,6 +208,12 @@ fun Modifier.ditheredCubicScrim(
     }
 }
 
+/**
+ * The app's Compose root. It also turns every `testTag` below it (all [ContractIds]) into the
+ * Android resource id, so UiAutomator (`By.res("nav.menu")`) and other E2E tools that read the
+ * accessibility tree can find the nodes. Dialogs and popups are separate windows and need the
+ * same semantics on their own root.
+ */
 @Composable
 fun PearTubeTheme(content: @Composable () -> Unit) {
     MaterialTheme(
@@ -223,8 +233,12 @@ fun PearTubeTheme(content: @Composable () -> Unit) {
             outlineVariant = Line,
             error = Danger,
         ),
-        content = content,
-    )
+    ) {
+        // propagateMinConstraints keeps the window's exact size for the content, as without the Box.
+        Box(Modifier.fillMaxSize().semantics { testTagsAsResourceId = true }, propagateMinConstraints = true) {
+            content()
+        }
+    }
 }
 
 @Composable

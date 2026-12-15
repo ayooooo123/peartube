@@ -14,6 +14,7 @@ import {
 } from './meta-http.js'
 import { isStoryboardSheetToken } from './discover-storyboard.js'
 import { enrichExternalCastPayload } from './external/sessions.js'
+import { withoutSubtitles } from './discover-video.js'
 import { RECEIVER_HTML, RECEIVER_JS } from './chromecast-receiver.js'
 import { MEDIA_FILE, ipv6Groups, mediaFormat, parseUri, safeEqual } from './protocol.js'
 
@@ -669,7 +670,8 @@ export function createApi(state) {
         const payload = await body(req)
         // Storyboards are optional clearnet egress: refuse them while a privacy mode is on.
         if (payload?.storyboardOnly && isClearnetMetaBlocked(state)) return { storyboard: null }
-        return state.discover.watch(payload)
+        const reply = await state.discover.watch(payload)
+        return isClearnetMetaBlocked(state) ? withoutSubtitles(reply) : reply
       }
       if (req.method === 'POST' && path === '/v1/discover/channel') {
         return state.discover.channel(await body(req))
@@ -923,8 +925,34 @@ export function createApi(state) {
     }
     if (req.method === 'POST' && path === '/v1/cache/clear') {
       const n = requireNode(node)
-      const { key = null } = await body(req).catch(() => ({}))
-      return n.clearCache(key)
+      const payload = await body(req)
+      if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+        throw Object.assign(new Error('Body must be a JSON object'), { status: 400 })
+      }
+      if (Object.hasOwn(payload, 'key') && payload.key !== null) {
+        if (typeof payload.key !== 'string' || !payload.key.trim()) {
+          throw Object.assign(new Error('key must be a non-empty string'), { status: 400 })
+        }
+        return n.clearCache(payload.key)
+      }
+      if (payload.all === true) {
+        const res = await n.clearCache(null)
+        const ext = await state.external?.clearCache?.().catch((err) => {
+          console.error('external cache clear failed:', err?.message || err)
+          return { reclaimedBytes: 0 }
+        })
+        const extra = Number(ext?.reclaimedBytes) || 0
+        if (extra > 0) {
+          return {
+            clearedBytes: Number(res?.clearedBytes) || 0,
+            reclaimedBytes: (Number(res?.reclaimedBytes) || 0) + extra
+          }
+        }
+        return res
+      }
+      throw Object.assign(new Error('Provide "key" or { "all": true } to clear cache'), {
+        status: 400
+      })
     }
     if (req.method === 'POST' && path === '/v1/acquire') {
       if (!acquirer)
@@ -1317,6 +1345,12 @@ export function createApi(state) {
     if (discoverSubMatch) {
       if (!state.discover?.serveSubtitle) {
         res.writeHead(404, CORS)
+        res.end()
+        return
+      }
+      // Checked per request, so a privacy mode turned on after the watch reply still holds.
+      if (isClearnetMetaBlocked(state)) {
+        res.writeHead(204, CORS)
         res.end()
         return
       }

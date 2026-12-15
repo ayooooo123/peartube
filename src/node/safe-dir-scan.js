@@ -4,10 +4,12 @@ import {
   fstatSync,
   lstatSync,
   openSync,
-  readdirSync
+  readdirSync,
+  rmSync,
+  unlinkSync
 } from 'node:fs'
 import { arch, platform } from 'node:os'
-import { resolve } from 'node:path'
+import { join, resolve } from 'node:path'
 import { logger } from '#logger'
 
 // Scans start at the directory the app names (its own private storage), opened with O_NOFOLLOW, and walk down
@@ -307,3 +309,71 @@ export const isDirScanSupported = defaultScanner.isSupported
 export const safeDirStats = defaultScanner.safeDirStats
 export const listDirectSubdirs = defaultScanner.listDirectSubdirs
 export const scanDbDir = defaultScanner.scanDbDir
+
+/**
+ * Deletes regular files and real subdirectories inside [dir] without following symlinks
+ * and without removing [dir] itself. Returns total bytes of regular files deleted.
+ */
+export function purgeDirContentsSafe(dir, maxDepth = 8) {
+  if (!dir || typeof dir !== 'string') return 0
+  let rootStat
+  try {
+    rootStat = lstatSync(dir)
+  } catch (err) {
+    if (!IGNORABLE_FS_CODES.has(err?.code)) {
+      logger.debug('safe-dir-scan purge stat failed:', err?.code || err?.message || err)
+    }
+    return 0
+  }
+  if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) return 0
+
+  function walkAndDelete(currentDir, depth) {
+    if (depth > maxDepth) return 0
+    let entries
+    try {
+      entries = readdirSync(currentDir)
+    } catch (err) {
+      if (!IGNORABLE_FS_CODES.has(err?.code)) {
+        logger.debug('safe-dir-scan purge readdir failed:', err?.code || err?.message || err)
+      }
+      return 0
+    }
+    let freed = 0
+    for (const name of entries) {
+      if (!name || name === '.' || name === '..') continue
+      const full = join(currentDir, name)
+      let st
+      try {
+        st = lstatSync(full)
+      } catch (err) {
+        if (!IGNORABLE_FS_CODES.has(err?.code)) {
+          logger.debug('safe-dir-scan purge child stat failed:', err?.code || err?.message || err)
+        }
+        continue
+      }
+      if (st.isSymbolicLink()) continue
+      if (st.isFile()) {
+        try {
+          unlinkSync(full)
+          freed += Number(st.size) || 0
+        } catch (err) {
+          if (!IGNORABLE_FS_CODES.has(err?.code)) {
+            logger.debug('safe-dir-scan purge unlink failed:', err?.code || err?.message || err)
+          }
+        }
+      } else if (st.isDirectory()) {
+        freed += walkAndDelete(full, depth + 1)
+        try {
+          rmSync(full, { recursive: false, force: true })
+        } catch (err) {
+          if (!IGNORABLE_FS_CODES.has(err?.code)) {
+            logger.debug('safe-dir-scan purge rmdir failed:', err?.code || err?.message || err)
+          }
+        }
+      }
+    }
+    return freed
+  }
+
+  return walkAndDelete(dir, 0)
+}

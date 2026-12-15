@@ -4,6 +4,8 @@
 import { request as httpRequest } from 'node:http'
 import { join } from 'node:path'
 import { Readable } from 'streamx'
+import { logger } from '#logger'
+import { purgeDirContentsSafe } from '../node/safe-dir-scan.js'
 import { createDebridClient, resolveWithDebrid } from './debrid.js'
 import { httpJson } from './http-client.js'
 import { testIndexer } from './indexers.js'
@@ -146,6 +148,25 @@ export function createEmbeddedTorrentResolver({ storage, getConfig = null, getNo
     async releaseSession(sessionId) {
       if (!engine || closed || !sessionId) return
       await engine.releaseSession(sessionId).catch(() => {})
+    },
+    async clearCache() {
+      if (closed) return { reclaimedBytes: 0 }
+      if (loading) {
+        try {
+          await loading
+        } catch (err) {
+          logger.debug('embedded-torrent clearCache load wait failed:', err?.message || err)
+        }
+      }
+      if (engine) {
+        const st = engine.status?.() || {}
+        if (Number(st.activeTorrents) > 0) return { reclaimedBytes: 0 }
+        engine.close()
+        engine = null
+        lastSig = ''
+      }
+      const reclaimedBytes = purgeDirContentsSafe(join(storage, 'torrent-cache'))
+      return { reclaimedBytes }
     },
     async close() {
       if (closed) return

@@ -7,7 +7,7 @@ import java.io.File
 import java.io.FileOutputStream
 
 private fun normalizeCanonicalTitle(title: String): String =
-    TrackMatchVerifier.normalizePunctTitle(title)
+    TrackIdentityMatcher.normalizePunctTitle(title)
 
 /**
  * Canonical cross-source song identity so starring a streamed song stays starred once a local or
@@ -20,7 +20,7 @@ fun canonicalSongId(
     entryKey: String = "",
     externalVideoId: String = "",
 ): String {
-    val canonical = TrackMatchVerifier.canonicalRecordingKey(artist, title)
+    val canonical = TrackIdentityMatcher.canonicalRecordingKey(artist, title)
     if (canonical != null) {
         val (artistKey, normTitle) = canonical
         return "sig:v3:${artistKey.length}:$artistKey|${normTitle.length}:$normTitle"
@@ -76,10 +76,12 @@ data class SavedSongRecord(
      * streamable [TrackItem] that [MusicPlayerController] resolves on demand.
      */
     fun toPlayableTrackItem(catalog: LibraryCatalog): TrackItem {
-        val rawKeyMatch = entryKey.takeIf { it.isNotBlank() }?.let { catalog.trackByEntryKey(it) }
+        val rawKeyMatch = entryKey.takeIf { it.isNotBlank() }
+            ?.let { catalog.trackByEntryKey(it) }
+            ?.takeIf { isPlayableMusicEntry(it.entry) }
         val rejectedKeyMatch = rawKeyMatch != null &&
             (artist.isNotBlank() || title.isNotBlank()) &&
-            TrackMatchVerifier.evaluateMatch(
+            TrackIdentityMatcher.evaluateMatch(
                 targetArtist = artist,
                 targetTitle = title,
                 candArtist = rawKeyMatch.artist,
@@ -89,7 +91,7 @@ data class SavedSongRecord(
         val bySig = if (byKey == null && artist.isNotBlank() && title.isNotBlank()) {
             catalog.candidateTracksForTitle(title, artist)
                 .filter {
-                    TrackMatchVerifier.evaluateMatch(
+                    isPlayableMusicEntry(it.entry) && TrackIdentityMatcher.evaluateMatch(
                         targetArtist = artist,
                         targetTitle = title,
                         candArtist = it.artist,
@@ -315,7 +317,7 @@ object SongCollectionReducer {
             if ((artist.isBlank() && title.isBlank()) || (existing.artist.isBlank() && existing.title.isBlank())) {
                 return true
             }
-            return TrackMatchVerifier.evaluateMatch(
+            return TrackIdentityMatcher.evaluateMatch(
                 targetArtist = artist,
                 targetTitle = title,
                 candArtist = existing.artist,
@@ -323,7 +325,7 @@ object SongCollectionReducer {
             ) == true
         }
         if (artist.isNotBlank() && title.isNotBlank() && existing.artist.isNotBlank() && existing.title.isNotBlank()) {
-            return TrackMatchVerifier.evaluateMatch(
+            return TrackIdentityMatcher.evaluateMatch(
                 targetArtist = artist,
                 targetTitle = title,
                 candArtist = existing.artist,

@@ -126,6 +126,17 @@ function parseHttpUrl(rawUrl) {
   return u
 }
 
+function resolveRedirectUrl(location, base) {
+  try {
+    return new URL(location, base)
+  } catch (err) {
+    throw Object.assign(new Error(`Invalid redirect URL: ${err?.message || err}`), {
+      status: 502,
+      cause: err
+    })
+  }
+}
+
 function stripCrossOriginAuth(headers) {
   const out = {}
   for (const [k, v] of Object.entries(headers || {})) {
@@ -220,7 +231,13 @@ export function httpFetch(url, opts = {}) {
         const code = res.statusCode || 0
         if (REDIRECT_CODES.has(code) && res.headers.location && redirects < MAX_REDIRECTS) {
           res.resume?.()
-          const nextUrl = new URL(res.headers.location, u)
+          let nextUrl
+          try {
+            nextUrl = resolveRedirectUrl(res.headers.location, u)
+          } catch (err) {
+            done(err)
+            return
+          }
           if (allowHop && !allowHop(nextUrl.href)) {
             done(Object.assign(new Error('Redirect blocked by request policy'), { status: 451 }))
             return
@@ -371,7 +388,13 @@ export function openUpstreamStream(url, opts = {}) {
         const code = res.statusCode || 0
         if (REDIRECT_CODES.has(code) && res.headers.location && redirects < MAX_REDIRECTS) {
           res.resume?.()
-          const nextUrl = new URL(res.headers.location, u)
+          let nextUrl
+          try {
+            nextUrl = resolveRedirectUrl(res.headers.location, u)
+          } catch (err) {
+            done(err)
+            return
+          }
           const nextHeaders = nextUrl.origin === u.origin ? headers : stripCrossOriginAuth(headers)
           done(
             null,

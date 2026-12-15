@@ -23,6 +23,7 @@ import { serveHttpProxiedStream } from './external/http-proxy.js'
 import { privateUrlsAllowed } from './ssrf.js'
 import { createVirtualWebmSession } from './virtual-webm.js'
 import {
+  buildDirectQualities,
   buildUbitQualities,
   createHlsTsSession,
   describeStreamEntry,
@@ -37,6 +38,13 @@ const TOKEN_TTL_MS = 4 * 60 * 60 * 1000
 const MAX_STREAM_TOKENS = 128
 const MAX_SUB_TOKENS = 128
 const TOKEN_RE = /^[0-9a-f]{48}$/
+// Upstream Retry-After values the relay passes on with a caption 429: delta-seconds or an HTTP date.
+const RETRY_AFTER = /^(?:\d{1,6}|[A-Za-z]{3}, \d{2} [A-Za-z]{3} \d{4} \d{2}:\d{2}:\d{2} GMT)$/
+
+// Captions are optional clearnet egress: while a privacy mode is on, a watch reply offers none.
+export function withoutSubtitles(reply) {
+  return reply?.subtitles?.length ? { ...reply, subtitles: [] } : reply
+}
 
 function isPeertubeVideoUrl(rawUrl) {
   try {
@@ -187,7 +195,8 @@ export function createDiscoverVideo({
     const info = await ubitInfo(rawUrl, { timeoutMs: 25_000 })
     const qualities = buildUbitQualities(info, registerStream, qualityLabelFor)
     const picked = pickPreferredQuality(qualities, quality, audioOnly)
-    if (!picked)
+    const needsAudio = sourceHint === 'youtube' && (audioOnly || quality === 'audio')
+    if (!picked || (needsAudio && picked.id !== 'audio'))
       throw Object.assign(
         new Error(`No direct playable video streams found for ${info?.site || 'this page'}`),
         { status: 502 }
@@ -269,21 +278,7 @@ export function createDiscoverVideo({
   }
 
   async function finalizeDirectWatch(raw, { quality = '', audioOnly = false } = {}) {
-    const qualities = (raw.streams || []).map((s) => ({
-      id: s.id,
-      label: s.label,
-      height: s.height,
-      codec: s.codec,
-      directUrl: s.url,
-      streamUrl: registerStream({
-        kind: 'http',
-        resolved: { url: s.url, filename: s.filename, sizeBytes: s.sizeBytes || 0 },
-        contentType: 'video/mp4',
-        headers: {},
-        height: s.height,
-        directUrl: s.url
-      })
-    }))
+    const qualities = buildDirectQualities(raw.streams, registerStream)
     const picked = pickPreferredQuality(qualities, quality, audioOnly)
     if (!picked)
       throw Object.assign(new Error('No playable streams available for this video'), {
@@ -311,6 +306,7 @@ export function createDiscoverVideo({
       },
       selectedQuality: picked.id,
       streamUrl: picked.streamUrl,
+      ...(picked.directUrl ? { directUrl: picked.directUrl } : {}),
       qualities,
       chapters: raw.chapters || [],
       subtitles: (raw.subtitles || [])
@@ -468,6 +464,16 @@ export function createDiscoverVideo({
     }
     try {
       const r = await fetchBytes(entry.url, { timeoutMs: 10_000, maxBytes: 2 * 1024 * 1024 })
+      // A rate limit is not a missing track: the player keeps playing and asks again later.
+      if (r.status === 429) {
+        const retryAfter = String(r.headers?.['retry-after'] || '').trim()
+        res.writeHead(
+          429,
+          RETRY_AFTER.test(retryAfter) ? { ...cors, 'retry-after': retryAfter } : cors
+        )
+        res.end()
+        return
+      }
       if (r.status < 200 || r.status >= 300) {
         res.writeHead(502, cors)
         res.end()

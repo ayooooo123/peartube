@@ -237,7 +237,7 @@ class AudioStreamCache(
         var resolvedUrl: String
         var alreadyComplete = false
         try {
-            conn = (URL(url).openConnection() as HttpURLConnection).apply {
+            conn = FreshSessionNetwork.openFreshSessionConnection(URL(url)).apply {
                 requestMethod = "GET"
                 connectTimeout = CONNECT_TIMEOUT_MS
                 readTimeout = READ_TIMEOUT_MS
@@ -386,7 +386,7 @@ class AudioStreamCache(
         if (expected <= 0) return null
         var conn: HttpURLConnection? = null
         return try {
-            conn = (URL(url).openConnection() as HttpURLConnection).apply {
+            conn = FreshSessionNetwork.openFreshSessionConnection(URL(url)).apply {
                 requestMethod = "GET"
                 connectTimeout = CONNECT_TIMEOUT_MS
                 readTimeout = READ_TIMEOUT_MS
@@ -532,7 +532,7 @@ class AudioStreamCache(
     private fun fetchSmallBytes(url: String, userAgent: String, maxBytes: Int): ByteArray? {
         var conn: HttpURLConnection? = null
         return try {
-            conn = (URL(url).openConnection() as HttpURLConnection).apply {
+            conn = FreshSessionNetwork.openFreshSessionConnection(URL(url)).apply {
                 requestMethod = "GET"
                 connectTimeout = CONNECT_TIMEOUT_MS
                 readTimeout = READ_TIMEOUT_MS
@@ -585,6 +585,32 @@ class AudioStreamCache(
         }
     }
 
+    /** Clears all unpinned cached tracks (excluding [keepKey]), returning total bytes freed. */
+    fun clearUnpinned(keepKey: String? = null): Long {
+        synchronized(pruneLock) {
+            if (!cacheDir.isDirectory) return 0L
+            val files = cacheDir.listFiles() ?: return 0L
+            val keepSanitized = keepKey?.takeIf { it.isNotBlank() }?.let(::sanitizeKey)
+            val pinnedSanitized = pinnedKeys.map(::sanitizeKey).toHashSet()
+            var freed = 0L
+            for (file in files) {
+                if (!file.isFile) continue
+                val base = when {
+                    file.name.endsWith(AUDIO_EXT) -> file.name.removeSuffix(AUDIO_EXT)
+                    file.name.endsWith(SRC_EXT) -> file.name.removeSuffix(SRC_EXT)
+                    file.name.endsWith(TMP_EXT) -> file.name.removeSuffix(TMP_EXT)
+                    else -> continue
+                }
+                if (base == keepSanitized || base in pinnedSanitized) continue
+                val len = file.length()
+                if (file.delete()) {
+                    freed += len
+                }
+            }
+            return freed
+        }
+    }
+
     internal fun pruneIfNeeded(keepKey: String? = null) {
         synchronized(pruneLock) {
             if (!cacheDir.isDirectory) return
@@ -629,7 +655,7 @@ class AudioStreamCache(
                     }
                     var conn: HttpURLConnection? = null
                     try {
-                        conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                        conn = FreshSessionNetwork.openFreshSessionConnection(URL(url)).apply {
                             requestMethod = "GET"
                             connectTimeout = CONNECT_TIMEOUT_MS
                             readTimeout = READ_TIMEOUT_MS

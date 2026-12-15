@@ -23,6 +23,7 @@ use gpui_kit::component::{Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use peartube::keychain;
+use peartube::media_source::{DownloadSource, download_source};
 use peartube::settings::{Settings, SourceSpec};
 use peartube::soundfont;
 use peartube::worker::{
@@ -9648,10 +9649,10 @@ impl PearTube {
         if self.downloads.contains_key(&entry.key) {
             return;
         }
-        if entry.stream_url.is_empty() {
+        let Some(source) = download_source(&entry) else {
             self.fail("This file has no local stream URL yet.".into(), cx);
             return;
-        }
+        };
         let downloaded = Arc::new(AtomicU64::new(0));
         let cancel = Arc::new(AtomicBool::new(false));
         self.downloads.insert(
@@ -9665,25 +9666,20 @@ impl PearTube {
         let title = label_override.unwrap_or_else(|| entry.title.clone());
         self.show_notice(format!("Downloading “{title}” to Downloads…").into(), cx);
 
-        let warm_key = entry.key.clone();
         let dl_key = entry.key.clone();
-        let dl_entry = entry.clone();
-        let download_url = entry.download_url.as_deref().unwrap_or(&entry.stream_url).to_string();
-        let expected_size = entry.size;
         let (done_tx, mut done_rx) = futures_channel::mpsc::unbounded::<Result<PathBuf, String>>();
 
         std::thread::spawn(move || {
-            let res = if peartube::media_source::is_p2p_entry(&dl_entry) {
-                peartube::media_source::download_p2p_entry(&dl_entry, &downloaded, &cancel)
-            } else {
-                stream_entry_to_downloads(&download_url, &title, expected_size, &downloaded, &cancel)
+            let res = match source {
+                DownloadSource::P2p => peartube::media_source::download_p2p_entry(&entry, &downloaded, &cancel),
+                DownloadSource::Http(url) => stream_entry_to_downloads(&url, &title, entry.size, &downloaded, &cancel),
             };
             let _ = done_tx.unbounded_send(res);
         });
 
         cx.spawn(async move |this, cx| {
             if let Ok(w) = worker() {
-                let _ = w.warm(&warm_key).await;
+                let _ = w.warm(&dl_key).await;
             }
             loop {
                 match done_rx.try_recv() {
@@ -10074,8 +10070,12 @@ async fn refresh(this: &WeakEntity<PearTube>, cx: &mut AsyncApp) {
                     this.clear_personal_memory_on_lock();
                 } else {
                     count_changed = this.entries.len() != entries.len();
-                    this.catalog = build_catalog(&entries);
-                    this.entries = entries;
+                    // The catalog is a pure function of the entries, and every other writer
+                    // clears both together: an unchanged reply keeps the catalog it built.
+                    if this.entries != entries {
+                        this.catalog = build_catalog(&entries);
+                        this.entries = entries;
+                    }
                     let api_base = this.status.as_ref().and_then(|s| s.api_url.as_deref());
                     if this.music_queue.refresh_entries(&this.entries, api_base)
                         && !this.vault.configured

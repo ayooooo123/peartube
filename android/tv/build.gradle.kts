@@ -1,7 +1,10 @@
 import peartube.buildlogic.NativeEngineTask
+import peartube.buildlogic.nativeEngineCommit
 import peartube.buildlogic.registerNativeEngine
 import peartube.buildlogic.releaseSigning
 import peartube.buildlogic.resolveCargo
+import peartube.buildlogic.sourceRevision
+import java.security.MessageDigest
 import javax.inject.Inject
 
 plugins {
@@ -25,6 +28,13 @@ require(engine == "js" || engine == "rust") { "peartube.engine must be js or rus
 val nativeLocal = providers.gradleProperty("peartube.nativeLocal").orNull
 val nativePrebuilt = providers.gradleProperty("peartube.nativePrebuilt").orNull
 val targetAbi = providers.gradleProperty("peartube.abi").orNull ?: "arm64-v8a"
+// Account > About this build: the commit and engine this APK was built from.
+val buildSource = sourceRevision(checkout)
+val nativeCommit = nativeEngineCommit(
+    engine,
+    nativeLock,
+    localNative = listOf(nativeLocal, nativePrebuilt).any { !it.isNullOrBlank() },
+)
 require(targetAbi == "arm64-v8a" || targetAbi == "armeabi-v7a") {
     "peartube.abi must be arm64-v8a or armeabi-v7a, not $targetAbi"
 }
@@ -100,15 +110,53 @@ abstract class TvCargoTask @Inject constructor(private val exec: ExecOperations)
         val clang = bin.resolve(if (isArmv7) "armv7a-linux-androideabi29-clang" else "aarch64-linux-android29-clang").path
         val cargo = resolveCargo()
         val manifest = crate.get().asFile.resolve("Cargo.toml")
+        val home = System.getProperty("user.home")
+        val remapHome = home?.takeIf { it.isNotBlank() }
+        var cc = clang
+        var cxx = "$clang++"
+        if (isArmv7 && remapHome != null) {
+            // Pass -ffile-prefix-map via compiler wrappers instead of CFLAGS so spaces/apostrophes
+            // never split in cc-rs and callers' CC_SHELL_ESCAPED_FLAGS parsing mode stays intact.
+            fun shQuote(value: String): String = "'${value.replace("'", "'\\''")}'"
+            val digest = MessageDigest.getInstance("SHA-256")
+                .digest("$clang\u0000$remapHome".toByteArray())
+                .take(8)
+                .joinToString("") { "%02x".format(it) }
+            val wrapperRoot = temporaryDir.resolve("armv7-cc")
+            wrapperRoot.listFiles()?.forEach { if (it.name != digest) it.deleteRecursively() }
+            val wrapperDir = wrapperRoot.resolve(digest).apply { mkdirs() }
+            fun writeWrapper(name: String, compiler: String): String {
+                val script = wrapperDir.resolve(name)
+                val content = "#!/bin/sh\n" +
+                    "if [ \"\${1-}\" != \"-cc1\" ]; then\n" +
+                    "  exec ${shQuote(compiler)} ${shQuote("-ffile-prefix-map=$remapHome=~")} \"\$@\"\n" +
+                    "else\n" +
+                    "  exec ${shQuote(compiler)} \"\$@\"\n" +
+                    "fi\n"
+                if (!script.isFile || script.readText() != content) {
+                    script.writeText(content)
+                }
+                check(script.setExecutable(true)) { "failed to mark ${script.path} executable" }
+                return script.path
+            }
+            cc = writeWrapper("peartube-armv7-cc.sh", clang)
+            cxx = writeWrapper("peartube-armv7-cxx.sh", "$clang++")
+        }
         exec.exec {
             commandLine(cargo, "build", "--manifest-path", manifest.path, "--target", triple, "--profile", profile.get())
             environment("CARGO_TARGET_${tripleUpper}_LINKER", "$clang++")
-            environment("CC_$tripleEnv", clang)
-            environment("CXX_$tripleEnv", "$clang++")
+            environment("CC_$tripleEnv", cc)
+            environment("CXX_$tripleEnv", cxx)
             environment("AR_$tripleEnv", bin.resolve("llvm-ar").path)
-            val home = System.getProperty("user.home")
+            if (isArmv7) {
+                // Pin ARMv7-A + Thumb + NEON at API 29 so compiler-cache shims cannot let cc-rs
+                // fall back to --target=arm-none-linux-android (ARMv4T, 0-byte lock-free atomics).
+                val cFlags = "--target=armv7a-linux-androideabi29 -march=armv7-a -mthumb -mfpu=neon"
+                environment("CFLAGS_$tripleEnv", cFlags)
+                environment("CXXFLAGS_$tripleEnv", cFlags)
+            }
             val linkArg = if (isArmv7) {
-                "-Clink-arg=-Wl,-z,max-page-size=16384,--icf=all,--gc-sections,--no-undefined,--strip-all"
+                "-Clink-arg=-Wl,-soname,libpeartube.so,-z,max-page-size=16384,--icf=all,--gc-sections,--no-undefined,--strip-all"
             } else {
                 "-Clink-arg=-Wl,-z,max-page-size=16384,--icf=all,--gc-sections,--pack-dyn-relocs=relr,--no-undefined,--strip-all"
             }
@@ -139,6 +187,9 @@ android {
         versionName = appVersion
         ndk { abiFilters += targetAbi }
         buildConfigField("String", "ENGINE", "\"$engine\"")
+        buildConfigField("String", "SOURCE_COMMIT", "\"${buildSource.commit}\"")
+        buildConfigField("boolean", "SOURCE_MODIFIED", "${buildSource.modified}")
+        buildConfigField("String", "NATIVE_COMMIT", "\"$nativeCommit\"")
     }
     ndkVersion = "29.0.14206865"
 
@@ -240,6 +291,7 @@ val sharedAppTask = tasks.register<TvSharedAppTask>("syncSharedAppModels") {
         sharedAppDir.resolve("ThumbHash.kt"),
         sharedAppDir.resolve("MusicPlayer.kt"),
         sharedAppDir.resolve("AudioStreamCache.kt"),
+        sharedAppDir.resolve("FreshSessionNetwork.kt"),
         sharedAppDir.resolve("GlobalRadioEngine.kt"),
         sharedAppDir.resolve("LikedSongsStore.kt"),
         sharedAppDir.resolve("LocalStreamProxy.kt"),
@@ -247,6 +299,8 @@ val sharedAppTask = tasks.register<TvSharedAppTask>("syncSharedAppModels") {
         sharedAppDir.resolve("SmartAcquire.kt"),
         sharedAppDir.resolve("PlaybackContinuity.kt"),
         sharedAppDir.resolve("ChapterNav.kt"),
+        sharedAppDir.resolve("PipPolicy.kt"),
+        sharedAppDir.resolve("SafeDirScanner.kt"),
     )
     outDir.set(layout.buildDirectory.dir("generated/shared-app/kotlin"))
 }
@@ -283,7 +337,23 @@ androidComponents {
     }
 }
 
+// Robolectric downloads its Android SDK jar from Maven Central while tests run, with no retry, and keeps it in
+// ~/.m2/repository. CI does not cache ~/.m2, so each fresh runner downloads it again, and an HTTP error from Maven
+// Central fails a test class. Gradle resolves the same jar instead: CI caches it with ~/.gradle/caches, and Gradle
+// retries transient errors. Robolectric then reads it offline from its directory.
+// The version is Robolectric 4.15.1's jar for @Config(sdk = [29]); change it with the Robolectric version.
+val robolectricSdk: Configuration by configurations.creating { isTransitive = false }
+
+tasks.withType<Test>().configureEach {
+    inputs.files(robolectricSdk).withPropertyName("robolectricSdk").withPathSensitivity(PathSensitivity.NAME_ONLY)
+    // Gradle keeps the jar under its artifact-version file name, which is the name Robolectric looks for.
+    jvmArgumentProviders += CommandLineArgumentProvider {
+        listOf("-Drobolectric.dependency.dir=${robolectricSdk.singleFile.parent}")
+    }
+}
+
 dependencies {
+    robolectricSdk("org.robolectric:android-all-instrumented:10-robolectric-5803371-i7")
     val compose = platform("androidx.compose:compose-bom:2025.08.01")
     implementation(compose)
     implementation("androidx.compose.ui:ui")
@@ -297,6 +367,6 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.8.1")
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")
-    testImplementation("org.robolectric:robolectric:4.15.1")
+    testImplementation("org.robolectric:robolectric:4.15.1") // keep robolectricSdk in step
     testImplementation("androidx.compose.ui:ui-test-junit4")
 }

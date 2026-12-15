@@ -1,5 +1,7 @@
 package com.peartube.receiver
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -11,6 +13,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -30,6 +33,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
@@ -40,6 +44,7 @@ import com.peartube.app.IdentityInfo
 import com.peartube.app.LoopbackApi
 import com.peartube.app.RelayPeerSettings
 import com.peartube.app.VaultStatus
+import com.peartube.shared.BuildProvenance
 import com.peartube.shared.QrCodeView
 import com.peartube.shared.formatBytes
 import kotlinx.coroutines.delay
@@ -416,7 +421,54 @@ fun TvAccountScreen(model: TvModel) {
                     }
                 }
             }
+
+            item { TvAboutThisBuild() }
         }
+    }
+}
+
+/** Which build this is: version, source commit, engine and build type, with a button that copies it as one line. */
+@Composable
+private fun TvAboutThisBuild() {
+    val build = remember {
+        BuildProvenance(
+            versionName = BuildConfig.VERSION_NAME,
+            versionCode = BuildConfig.VERSION_CODE,
+            sourceCommit = BuildConfig.SOURCE_COMMIT,
+            sourceModified = BuildConfig.SOURCE_MODIFIED,
+            engine = BuildConfig.ENGINE,
+            nativeCommit = BuildConfig.NATIVE_COMMIT,
+            buildType = BuildConfig.BUILD_TYPE,
+        )
+    }
+    val context = LocalContext.current
+    var copied by remember { mutableStateOf(false) }
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(18.dp))
+            .background(TvCard)
+            .padding(18.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(16.dp),
+    ) {
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text("About this build", color = TvInk, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+            build.rows.forEach { (label, value) ->
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text(label, color = TvDim, fontSize = 14.sp, modifier = Modifier.width(80.dp))
+                    Text(value, color = TvInk, fontSize = 14.sp)
+                }
+            }
+        }
+        TvFocusButton(
+            label = if (copied) "Copied" else "Copy Build Info",
+            onClick = {
+                context.getSystemService(ClipboardManager::class.java)
+                    ?.setPrimaryClip(ClipData.newPlainText("PearTube", build.summary))
+                copied = true
+            },
+        )
     }
 }
 

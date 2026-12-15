@@ -126,34 +126,7 @@ export function extractChaptersFromDescription(description, durationSec = 0) {
   })
 }
 
-const WATCHABLE_WEBM_AUDIO_ITAGS = new Set([251, 250, 249])
-
-function hasWatchableYoutubeAudio(data) {
-  const sd = data?.streamingData
-  if (!sd) return false
-  const adaptive = Array.isArray(sd.adaptiveFormats) ? sd.adaptiveFormats : []
-  return adaptive.some((f) => {
-    if (!f?.url) return false
-    const itag = Number(f?.itag)
-    if (itag === 140 || /^audio\/mp4/i.test(f?.mimeType || '')) return true
-    return (
-      WATCHABLE_WEBM_AUDIO_ITAGS.has(itag) &&
-      Boolean(f?.indexRange?.end) &&
-      Number(f?.contentLength) > 0
-    )
-  })
-}
-
-function hasWatchableYoutubeStream(data) {
-  const sd = data?.streamingData
-  if (!sd) return false
-  if (Array.isArray(sd.formats) && sd.formats.some((f) => Boolean(f?.url))) return true
-  return hasWatchableYoutubeAudio(data)
-}
-
-function hasPlayableYoutubeUrl(data, requireWatchable = false, requireAudio = false) {
-  if (requireAudio) return hasWatchableYoutubeAudio(data)
-  if (requireWatchable) return hasWatchableYoutubeStream(data)
+function hasPlayableYoutubeUrl(data) {
   const sd = data?.streamingData
   if (!sd) return false
   const hasDirect = (list) => Array.isArray(list) && list.some((f) => Boolean(f?.url))
@@ -255,8 +228,7 @@ async function tryYoutubePlayerLadder({
   clients,
   initialVisitor,
   requireStreams,
-  requireWatchable = false,
-  requireAudio = false
+  acceptStreams
 }) {
   // Keep visitor updates in memory until a client succeeds so a failed attempt
   // or failed retry never overwrites the cached visitor.
@@ -334,7 +306,7 @@ async function tryYoutubePlayerLadder({
       lastErr = Object.assign(new Error(`YouTube video unavailable: ${reason}`), { status: 403 })
       continue
     }
-    if (requireStreams && !hasPlayableYoutubeUrl(data, requireWatchable, requireAudio)) {
+    if (requireStreams && !acceptStreams(data)) {
       lastErr = Object.assign(
         new Error('No playable stream formats found for this YouTube video'),
         { status: 502 }
@@ -361,8 +333,7 @@ export async function fetchYoutubeInnerTubePlayer(
     apiBase = 'https://www.youtube.com',
     forceRefresh = false,
     requireStreams = true,
-    requireWatchable = false,
-    requireAudio = false,
+    acceptStreams = hasPlayableYoutubeUrl,
     preferSeekable = false
   } = {}
 ) {
@@ -374,7 +345,7 @@ export async function fetchYoutubeInnerTubePlayer(
     if (
       cached &&
       now - cached.at < YT_PLAYER_CACHE_TTL_MS &&
-      (!requireStreams || hasPlayableYoutubeUrl(cached.data, requireWatchable, requireAudio)) &&
+      (!requireStreams || acceptStreams(cached.data)) &&
       (!preferSeekable || cached.seekable)
     ) {
       return cached.data
@@ -395,8 +366,7 @@ export async function fetchYoutubeInnerTubePlayer(
     clients,
     initialVisitor,
     requireStreams,
-    requireWatchable,
-    requireAudio
+    acceptStreams
   })
   if (!outcome.ok && preferSeekable && savedVisitor) {
     // Hold the fresh visitor in memory only; persist it only if the retry succeeds,
@@ -410,8 +380,7 @@ export async function fetchYoutubeInnerTubePlayer(
         clients,
         initialVisitor: freshVisitor,
         requireStreams,
-        requireWatchable,
-        requireAudio
+        acceptStreams
       })
       if (retry.ok) outcome = retry
     }
@@ -422,7 +391,8 @@ export async function fetchYoutubeInnerTubePlayer(
     cachedYtVisitorData = outcome.visitor
     cachedYtVisitorAt = Date.now()
   }
-  if (hasPlayableYoutubeUrl(outcome.result, requireWatchable, requireAudio)) {
+  // Cache only a response that this request accepts, so a later request for the same stream kind reuses it.
+  if (acceptStreams(outcome.result)) {
     ytPlayerCache.set(cacheKey, {
       at: Date.now(),
       data: outcome.result,

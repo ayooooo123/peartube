@@ -49,6 +49,26 @@ pub fn is_p2p_entry(entry: &Entry) -> bool {
     !url.starts_with("http://")
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum DownloadSource {
+    P2p,
+    Http(String),
+}
+
+pub fn download_source(entry: &Entry) -> Option<DownloadSource> {
+    // The worklet opens library blobs by key, even without a local HTTP server.
+    if is_p2p_entry(entry) {
+        return Some(DownloadSource::P2p);
+    }
+    let url = entry
+        .download_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .unwrap_or_else(|| entry.stream_url.trim());
+    (!url.is_empty()).then(|| DownloadSource::Http(url.to_owned()))
+}
+
 fn infer_extension_from_title(title: &str) -> Option<String> {
     let trimmed = title.trim();
     let (_, ext) = trimmed.rsplit_once('.')?;
@@ -367,6 +387,33 @@ pub fn download_p2p_entry(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn downloads_open_library_entries_by_key_without_a_stream_server() {
+        let entry = Entry {
+            key: "channel:aa/album:123:s01e05".into(),
+            ..Entry::default()
+        };
+        assert_eq!(download_source(&entry), Some(DownloadSource::P2p));
+        assert_eq!(download_source(&Entry::default()), None);
+    }
+
+    #[test]
+    fn external_downloads_prefer_the_download_url_and_require_a_source() {
+        let mut entry = Entry {
+            key: "external:track".into(),
+            ..Entry::default()
+        };
+        assert_eq!(download_source(&entry), None);
+        let download = "http://127.0.0.1:8174/v1/external/download/track";
+        entry.download_url = Some(download.into());
+        assert_eq!(download_source(&entry), Some(DownloadSource::Http(download.into())));
+        let stream = "http://127.0.0.1:8174/v1/external/stream/track";
+        entry.stream_url = stream.into();
+        assert_eq!(download_source(&entry), Some(DownloadSource::Http(download.into())));
+        entry.download_url = Some(" ".into());
+        assert_eq!(download_source(&entry), Some(DownloadSource::Http(stream.into())));
+    }
 
     #[test]
     fn p2p_detection_handles_stale_loopback_and_external_urls() {

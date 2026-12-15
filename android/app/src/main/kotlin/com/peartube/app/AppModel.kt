@@ -167,7 +167,7 @@ internal fun resolveStreamSaveState(
     if (track.artist.isNotBlank() &&
         track.title.isNotBlank() &&
         catalog.candidateTracksForTitle(track.title, track.artist).any { row ->
-            TrackMatchVerifier.evaluateMatch(
+            TrackIdentityMatcher.evaluateMatch(
                 targetArtist = track.artist,
                 targetTitle = track.title,
                 candArtist = row.artist,
@@ -360,13 +360,8 @@ interface VideoControlBridge {
     fun seekBy(deltaMs: Long)
     fun seekTo(positionMs: Long)
     fun stop()
-}
-
-enum class VideoDisplayMode {
-    Closed,
-    Fullscreen,
-    Mini,
-    Pip,
+    fun enterBackgroundAudio() {}
+    fun exitBackgroundAudio() {}
 }
 
 data class ActiveVideo(
@@ -1040,6 +1035,8 @@ data class ActiveExternalPlayback(
     val selectedQualityId: String = "",
     val discoverChapters: List<VideoChapter> = emptyList(),
     val discoverStoryboard: VideoStoryboard? = null,
+    /** Timed caption tracks of a Discover video, with URLs the app can open; empty in a privacy mode. */
+    val discoverCaptions: List<VideoSubtitleTrack> = emptyList(),
 ) {
     val isDiscoverVideo: Boolean
         get() = discoverUrl.isNotBlank()
@@ -1080,7 +1077,6 @@ data class CatalogShelfBrowseState(
 )
 
 /** Store folders older builds created directly under no-backup storage. */
-private val LEGACY_STORE_DIR_NAMES = listOf("peartube", "default", "linked", "channels-v2")
 
 /** Legacy store cleanup runs at most once per app process. */
 private val legacyStorageReclaimStarted = AtomicBoolean(false)
@@ -1285,6 +1281,9 @@ class AppModel(private val app: Application) {
     val streamingSavedKeys = MutableStateFlow<Set<String>>(emptySet())
     val downloads = MutableStateFlow<Map<String, DownloadProgress>>(emptyMap())
     private val downloadJobs = ConcurrentHashMap<String, Job>()
+
+    /** Everything the user asked to keep on this device, with how much of each is held now. */
+    val pinnedItems = MutableStateFlow<List<PinnedItem>>(emptyList())
     private val historyFile = AtomicFile(File(dataDir, "watch-history.json"))
     val watchHistory = MutableStateFlow(loadWatchHistory())
     private val likedSongsStore = SongCollectionFileStore(File(dataDir, "liked-songs.json"))
@@ -2282,8 +2281,9 @@ class AppModel(private val app: Application) {
             startPositionMs = startPositionMs,
             playbackId = nextVideoPlaybackId.getAndIncrement(),
         )
-        if (!preserveMode || videoMode.value == VideoDisplayMode.Closed) {
-            videoMode.value = VideoDisplayMode.Fullscreen
+        videoMode.value = resolveVideoModeOnOpen(videoMode.value, preserveMode)
+        if (videoMode.value == VideoDisplayMode.BackgroundAudio) {
+            videoSourceRect.value = null
         }
         isVideoPlaying.value = true
         videoBuffering.value = true
@@ -2304,9 +2304,27 @@ class AppModel(private val app: Application) {
     }
 
     fun expandVideo() {
-        if (activeVideo.value != null) {
-            videoMode.value = VideoDisplayMode.Fullscreen
-        }
+        applyExpandVideoTransition(
+            hasActiveVideo = activeVideo.value != null,
+            videoModeFlow = videoMode,
+            onExitBackgroundAudio = {
+                videoControlBridge?.exitBackgroundAudio()
+                applyBackgroundPolicy()
+            },
+        )
+    }
+
+    /** Sends active video playback to audio-only background without pausing or re-entering PiP. */
+    fun enterBackgroundAudioMode(): Boolean {
+        val entered = applyEnterBackgroundAudioTransition(
+            hasActiveVideo = activeVideo.value != null,
+            videoModeFlow = videoMode,
+            onEnterBackgroundAudio = { videoControlBridge?.enterBackgroundAudio() },
+        )
+        if (!entered) return false
+        videoSourceRect.value = null
+        applyBackgroundPolicy()
+        return true
     }
 
     fun closeVideo() {
@@ -2332,8 +2350,11 @@ class AppModel(private val app: Application) {
         if (hadVideo) refreshes.trySend(Unit)
     }
 
-    fun hasActivePlayingVideo(): Boolean =
-        activeVideo.value != null && videoMode.value != VideoDisplayMode.Closed && isVideoPlaying.value
+    fun hasActivePlayingVideo(): Boolean = shouldAllowAutoPip(
+        hasActiveVideo = activeVideo.value != null,
+        mode = videoMode.value,
+        isPlaying = isVideoPlaying.value,
+    )
 
     fun registerVideoControls(bridge: VideoControlBridge?) {
         videoControlBridge = bridge
@@ -2384,7 +2405,7 @@ class AppModel(private val app: Application) {
             MediaAction.Pause -> bridge.pause()
             MediaAction.TogglePlayPause -> bridge.togglePlayPause()
             MediaAction.Next -> if (_videoQueue.value.hasNext) {
-                playNextInVideoQueue()
+                playNextInVideoQueue(preserveMode = shouldPreserveVideoModeOnQueueAdvance(videoMode.value))
             } else {
                 bridge.seekBy(10_000L)
             }
@@ -2437,6 +2458,7 @@ class AppModel(private val app: Application) {
             val e = vid.entry
             val ext = activeExternalPlayback.value
             val sub = buildList {
+                if (videoMode.value == VideoDisplayMode.BackgroundAudio) add("Background audio")
                 ext?.discoverCreatorName?.takeIf { it.isNotBlank() }?.let { add(it) }
                 if (e.isEpisode) add(e.episodeLabel)
                 e.year?.takeIf { it.isNotBlank() }?.let { add(it) }
@@ -2486,21 +2508,27 @@ class AppModel(private val app: Application) {
     }
 
     fun onSystemPipChanged(inPip: Boolean, isDismissed: Boolean = false) {
-        if (inPip) {
-            if (activeVideo.value != null) {
-                val cur = videoMode.value
-                if (cur == VideoDisplayMode.Fullscreen || cur == VideoDisplayMode.Mini) {
-                    prePipMode = cur
-                }
-                videoMode.value = VideoDisplayMode.Pip
+        val cur = videoMode.value
+        if (inPip && activeVideo.value != null && (cur == VideoDisplayMode.Fullscreen || cur == VideoDisplayMode.Mini)) {
+            prePipMode = cur
+        }
+        when (
+            val next = resolveVideoModeOnPipChange(
+                currentMode = cur,
+                hasActiveVideo = activeVideo.value != null,
+                inPip = inPip,
+                isDismissed = isDismissed,
+            )
+        ) {
+            PipModeTransition.Close -> closeVideo()
+            is PipModeTransition.SetMode -> {
+                videoMode.value = next.mode
                 applyBackgroundPolicy()
             }
-        } else {
-            if (isDismissed) {
-                closeVideo()
-            } else if (activeVideo.value != null && videoMode.value == VideoDisplayMode.Pip) {
-                videoMode.value = VideoDisplayMode.Fullscreen
-                applyBackgroundPolicy()
+            is PipModeTransition.Stay -> {
+                if (next.mode == VideoDisplayMode.BackgroundAudio) {
+                    applyBackgroundPolicy()
+                }
             }
         }
     }
@@ -2746,6 +2774,7 @@ class AppModel(private val app: Application) {
         localOnly: Boolean = false,
         startPositionMs: Long? = null,
         preserveQueue: Boolean = false,
+        preserveMode: Boolean = false,
     ) {
         if (entry.locked) {
             error.value = "Subscriber pass needed: paste this channel's peartube://access/… pass in Search or Add to library."
@@ -2762,7 +2791,12 @@ class AppModel(private val app: Application) {
             if (receiver != null && entry.streamUrl.isNotBlank()) {
                 castEntryToReceiver(receiver, entry, startPositionMs ?: 0L)
             } else {
-                openVideo(entry, startPositionMs, externalPlayback = activeExternalPlayback.value)
+                openVideo(
+                    entry = entry,
+                    startPositionMs = startPositionMs,
+                    externalPlayback = activeExternalPlayback.value,
+                    preserveMode = preserveMode,
+                )
             }
             return
         }
@@ -2773,7 +2807,7 @@ class AppModel(private val app: Application) {
             if (receiver != null) {
                 castToReceiver(receiver, current.key, "auto", start)
             } else {
-                openVideo(current, startPositionMs)
+                openVideo(current, startPositionMs, preserveMode = preserveMode)
             }
         }
     }
@@ -3036,6 +3070,7 @@ class AppModel(private val app: Application) {
     private fun playVideoQueueItemAt(
         index: Int,
         startPositionMs: Long? = null,
+        preserveMode: Boolean = false,
     ) {
         val state = _videoQueue.value
         val item = state.items.getOrNull(index) ?: return
@@ -3060,6 +3095,7 @@ class AppModel(private val app: Application) {
                                 watch = watch,
                                 startMs = startPositionMs ?: 0L,
                                 fromQueue = true,
+                                preserveMode = preserveMode,
                             )
                         },
                         onFailure = { err ->
@@ -3079,6 +3115,7 @@ class AppModel(private val app: Application) {
                 fallbackImdb = item.imdbId.takeIf { it.isNotBlank() },
                 startPositionMs = startPositionMs,
                 preserveQueue = true,
+                preserveMode = preserveMode,
             )
             return
         }
@@ -3095,6 +3132,7 @@ class AppModel(private val app: Application) {
             season = item.season,
             episode = item.episode,
             preserveQueue = true,
+            preserveMode = preserveMode,
         )
     }
 
@@ -3238,11 +3276,11 @@ class AppModel(private val app: Application) {
         }
     }
 
-    fun playNextInVideoQueue(): Boolean {
+    fun playNextInVideoQueue(preserveMode: Boolean = false): Boolean {
         val nextState = VideoQueueLogic.advance(_videoQueue.value) ?: return false
         _videoQueue.value = nextState
         val startPos = if (nextState.shuffleMode) 0L else null
-        playVideoQueueItemAt(nextState.currentIndex, startPositionMs = startPos)
+        playVideoQueueItemAt(nextState.currentIndex, startPositionMs = startPos, preserveMode = preserveMode)
         return true
     }
 
@@ -3280,7 +3318,7 @@ class AppModel(private val app: Application) {
 
     fun onVideoPlaybackEnded(): Boolean {
         if (_videoQueue.value.hasNext) {
-            return playNextInVideoQueue()
+            return playNextInVideoQueue(preserveMode = shouldPreserveVideoModeOnQueueAdvance(videoMode.value))
         }
         closeVideo()
         return false
@@ -3807,7 +3845,7 @@ class AppModel(private val app: Application) {
         for (pick in radioPicks) {
             val localMatch = if (pick.artist.isNotBlank() && pick.title.isNotBlank()) {
                 currentCatalog.candidateTracksForTitle(pick.title, pick.artist).firstOrNull { row ->
-                    TrackMatchVerifier.evaluateMatch(
+                    isPlayableMusicEntry(row.entry) && TrackIdentityMatcher.evaluateMatch(
                         targetArtist = pick.artist,
                         targetTitle = pick.title,
                         candArtist = row.artist,
@@ -4037,7 +4075,7 @@ class AppModel(private val app: Application) {
         val items = songs.mapIndexed { idx, song ->
             val localMatch = if (song.artist.isNotBlank() && song.title.isNotBlank()) {
                 currentCatalog.candidateTracksForTitle(song.title, song.artist).firstOrNull { row ->
-                    TrackMatchVerifier.evaluateMatch(
+                    isPlayableMusicEntry(row.entry) && TrackIdentityMatcher.evaluateMatch(
                         targetArtist = song.artist,
                         targetTitle = song.title,
                         candArtist = row.artist,
@@ -5790,9 +5828,20 @@ class AppModel(private val app: Application) {
     val soundFontSelected = MutableStateFlow(SoundFont.file(dataDir).isFile)
     val soundFontBusy = MutableStateFlow(false)
     val soundFontError = MutableStateFlow<String?>(null)
-    val storageBreakdown = MutableStateFlow<StorageBreakdown?>(null)
-    val storageBreakdownBusy = MutableStateFlow(false)
-    val storageBreakdownError = MutableStateFlow<String?>(null)
+    private val storageInspection = StorageInspection(scope) {
+        val raw = worker.storageBreakdown()
+        val dataDir = app.applicationInfo?.dataDir?.let(::File)
+        val androidDirs = SafeDirScanner.scanAppStorageDirs(
+            dataDir = dataDir,
+            noBackupDir = app.noBackupFilesDir,
+            filesDir = app.filesDir,
+            cacheDir = app.cacheDir,
+        )
+        StorageBreakdown.from(raw, androidDirs)
+    }
+    val storageBreakdown = storageInspection.breakdown
+    val storageBreakdownBusy = storageInspection.busy
+    val storageBreakdownError = storageInspection.error
 
     private val starts = Channel<Settings>(Channel.UNLIMITED)
     private val refreshes = Channel<Unit>(Channel.CONFLATED)
@@ -5953,6 +6002,7 @@ class AppModel(private val app: Application) {
                 if (apiUrl != null && apiUrl != lastLoadedApiUrl) {
                     lastLoadedApiUrl = apiUrl
                     refreshAcquireJobs()
+                    refreshPins()
                     refreshPlugins()
                     refreshSoulseekSettings()
                     refreshMetaSources()
@@ -5976,6 +6026,14 @@ class AppModel(private val app: Application) {
                     refreshAcquireJobs()
                     delay(2_000L)
                 }
+            }
+        }
+        // Pins download in the engine; poll them so the background policy sees each one finish.
+        scope.launch {
+            while (true) {
+                pinnedItems.first { downloadingPins(it).isNotEmpty() }
+                delay(5_000L)
+                loadPins()
             }
         }
         scope.launch {
@@ -6248,6 +6306,7 @@ class AppModel(private val app: Application) {
             (activeVideo.value != null && videoMode.value != VideoDisplayMode.Closed) ||
             downloads.value.isNotEmpty() ||
             acquireJobs.value.any { it.isActive } ||
+            downloadingPins(pinnedItems.value).isNotEmpty() ||
             System.currentTimeMillis() < backgroundSyncUntil
 
     // The one rule for the background: in front, or behind with a cast, active music, a download or
@@ -6272,7 +6331,7 @@ class AppModel(private val app: Application) {
             if (wifiLock.isHeld) wifiLock.release()
             if (multicastLock.isHeld) multicastLock.release()
         }
-        TransferService.sync(app, acquireJobs.value, downloads.value)
+        TransferService.sync(app, acquireJobs.value, downloads.value, pinnedItems.value)
         MediaPlaybackService.sync(app, currentMediaSnapshot())
     }
 
@@ -6876,14 +6935,35 @@ class AppModel(private val app: Application) {
         scope.launch {
             try {
                 notice.value = "Clearing cache & compacting storage…"
-                val (cleared, reclaimed) = worker.clearCache(key)
-                refresh()
-                if (storageBreakdown.value != null) inspectStorageBreakdown()
-                notice.value = when {
-                    reclaimed > 0L -> "Freed ${formatBytes(reclaimed)} on device"
-                    cleared > 0L -> "Cleared ${formatBytes(cleared)} from cache"
-                    else -> "Storage cache compacted"
-                }
+                storageInspection.mutate(
+                    mutation = {
+                        val (cleared, workerReclaimed) = worker.clearCache(key)
+                        var reclaimed = workerReclaimed
+                        if (key == null) {
+                            val extraFreed = withContext(Dispatchers.IO) {
+                                var extra = 0L
+                                val vaultLocked = vaultStatus.value.configured && vaultStatus.value.locked
+                                if (!vaultLocked) {
+                                    extra += reclaimLegacyStorageNow()
+                                }
+                                extra += runCatching { music.clearAudioCache() }.getOrDefault(0L)
+                                extra += runCatching { ExternalImageCache.clearDiskCache() }.getOrDefault(0L)
+                                extra += SafeDirScanner.purgeDirFiles(File(app.cacheDir, "tmp"))
+                                extra
+                            }
+                            reclaimed += extraFreed
+                        }
+                        cleared to reclaimed
+                    },
+                    followUp = { (cleared, reclaimed) ->
+                        refresh()
+                        notice.value = when {
+                            reclaimed > 0L -> "Freed ${formatBytes(reclaimed)} on device"
+                            cleared > 0L -> "Cleared ${formatBytes(cleared)} from cache"
+                            else -> "Storage cache compacted"
+                        }
+                    },
+                )
             } catch (e: Exception) {
                 error.value = e.message
             }
@@ -6897,40 +6977,21 @@ class AppModel(private val app: Application) {
             storageBreakdownError.value = "Storage inspection is only available on the JS engine"
             return
         }
-        if (storageBreakdownBusy.value) return
-        storageBreakdownBusy.value = true
-        storageBreakdownError.value = null
-        scope.launch(Dispatchers.IO) {
-            try {
-                val raw = worker.storageBreakdown()
-                val dataDir = app.applicationInfo?.dataDir?.let(::File)
-                val androidDirs = SafeDirScanner.scanAppStorageDirs(
-                    dataDir = dataDir,
-                    noBackupDir = app.noBackupFilesDir,
-                    filesDir = app.filesDir,
-                    cacheDir = app.cacheDir,
-                )
-                val parsed = StorageBreakdown.from(raw, androidDirs)
-                storageBreakdown.value = parsed
-            } catch (e: Exception) {
-                storageBreakdownError.value = e.message ?: "Failed to inspect storage"
-            } finally {
-                storageBreakdownBusy.value = false
-            }
-        }
+        storageInspection.request()
     }
 
-    /** Everything the user asked to keep on this device, with how much of each is held now. */
-    val pinnedItems = MutableStateFlow<List<PinnedItem>>(emptyList())
-
     fun refreshPins() {
-        scope.launch {
-            try {
-                pinnedItems.value = worker.pins()
-            } catch (e: Exception) {
-                if (e is CancellationException) throw e
-                android.util.Log.w("PearTube", "pins failed: ${e.message}")
-            }
+        scope.launch { loadPins() }
+    }
+
+    private suspend fun loadPins() {
+        try {
+            val wasDownloading = downloadingPins(pinnedItems.value).isNotEmpty()
+            pinnedItems.value = worker.pins()
+            if (wasDownloading || downloadingPins(pinnedItems.value).isNotEmpty()) applyBackgroundPolicy()
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            android.util.Log.w("PearTube", "pins failed: ${e.message}")
         }
     }
 
@@ -6952,10 +7013,13 @@ class AppModel(private val app: Application) {
     fun dropStagedCopies() {
         scope.launch {
             try {
-                val res = worker.stagedCopies(drop = true)
-                notice.value = "Freed ${formatBytes(res?.droppedBytes ?: 0L)} of downloaded files"
-                stagedCopies.value = worker.stagedCopies()
-                if (storageBreakdown.value != null) inspectStorageBreakdown()
+                storageInspection.mutate(
+                    mutation = { worker.stagedCopies(drop = true) },
+                    followUp = { res ->
+                        notice.value = "Freed ${formatBytes(res?.droppedBytes ?: 0L)} of downloaded files"
+                        stagedCopies.value = worker.stagedCopies()
+                    },
+                )
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
                 error.value = e.message
@@ -7021,34 +7085,38 @@ class AppModel(private val app: Application) {
     }
 
     /**
-     * Older builds kept separate stores under no-backup storage. Once per process, after the worker starts,
-     * the node moves owned media out of them and deletes the ones it finished. Runs in the background and only logs.
+     * Older builds kept separate stores under no-backup storage. Once per process (and again after
+     * vault unlock if locked legacy items remained), the node moves owned media out of them and
+     * deletes the ones it finished.
      */
+    private suspend fun reclaimLegacyStorageNow(): Long {
+        val dirs = SafeDirScanner.findLegacyStoreDirs(app.noBackupFilesDir)
+        if (dirs.isEmpty()) return 0L
+        val res = worker.reclaimLegacyStorage(dirs)
+        val freed = res.optLong("freedBytes", 0L)
+        val kept = res.optInt("kept", 0)
+        android.util.Log.i(
+            "PearTube",
+            "reclaimLegacyStorage: migrated=${res.optInt("migrated")} removed=${res.optInt("removed")} " +
+                "kept=$kept freed=$freed",
+        )
+        val trackers = File(app.noBackupFilesDir, "trackers")
+        if (trackers.isDirectory && trackers.list()?.isEmpty() == true) trackers.delete()
+        if (kept > 0) {
+            // Vault may have been locked during boot; allow retry once unlocked or on Clear Cache.
+            legacyStorageReclaimStarted.set(false)
+        }
+        return freed
+    }
+
     private fun reclaimLegacyStorageOnce() {
         if (!legacyStorageReclaimStarted.compareAndSet(false, true)) return
         scope.launch(Dispatchers.IO) {
             try {
-                val root = app.noBackupFilesDir
-                val trackers = File(root, "trackers")
-                val candidates = trackers.listFiles()?.toList().orEmpty() +
-                    LEGACY_STORE_DIR_NAMES.map { File(root, it) }
-                val dirs = candidates
-                    .filter { dir ->
-                        dir.name != "node" && dir.name != "cast" &&
-                            !java.nio.file.Files.isSymbolicLink(dir.toPath()) &&
-                            dir.isDirectory && File(dir, "corestore").isDirectory
-                    }
-                    .map { it.absolutePath }
-                if (dirs.isEmpty()) return@launch
-                val res = worker.reclaimLegacyStorage(dirs)
-                android.util.Log.i(
-                    "PearTube",
-                    "reclaimLegacyStorage: migrated=${res.optInt("migrated")} removed=${res.optInt("removed")} " +
-                        "kept=${res.optInt("kept")} freed=${res.optLong("freedBytes")}",
-                )
-                if (trackers.isDirectory && trackers.list()?.isEmpty() == true) trackers.delete()
+                reclaimLegacyStorageNow()
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
+                legacyStorageReclaimStarted.set(false)
                 android.util.Log.w("PearTube", "reclaimLegacyStorage failed: ${e.message}", e)
             }
         }
@@ -7426,6 +7494,9 @@ class AppModel(private val app: Application) {
             if (prev.locked || !furthestStore.loaded) scope.launch { loadVaultFurthest() }
             if (prev.locked || watchHistory.value.isEmpty() || _recentWatches.value.isEmpty()) {
                 scope.launch { loadVaultPersonalState() }
+            }
+            if (prev.locked) {
+                reclaimLegacyStorageOnce()
             }
             if (hasLegacyPlaintextPersonalFiles()) {
                 scope.launch { migrateAndScrubPlaintextPersonalFiles() }
@@ -8087,6 +8158,11 @@ class AppModel(private val app: Application) {
         scope.launch {
             loopbackApi.retryJob(jobId).fold(
                 onSuccess = { job ->
+                    val refusal = job.retryRefusal()
+                    if (refusal != null) {
+                        error.value = refusal
+                        return@fold
+                    }
                     recordSubmittedJob(job)
                     notice.value = "Resuming ${job.title.ifBlank { "download" }}…"
                 },
@@ -9211,6 +9287,9 @@ class AppModel(private val app: Application) {
             selectedQualityId = activeQualityId,
             discoverChapters = watch.chapters,
             discoverStoryboard = watch.storyboard,
+            discoverCaptions = watch.subtitles.mapNotNull { track ->
+                resolveLoopbackStreamUrl(base, track.url).takeIf { it.isNotEmpty() }?.let { track.copy(url = it) }
+            },
         )
         return selectedEntry to session
     }
@@ -9220,6 +9299,7 @@ class AppModel(private val app: Application) {
         qualityId: String? = null,
         startMs: Long = 0L,
         fromQueue: Boolean = false,
+        preserveMode: Boolean = false,
     ) {
         val (selectedEntry, session) = resolveExternalVideoSelection(watch, qualityId) ?: return
         recordWatchedDiscoverUrl(watchedDiscoverUrls, watch.webpageUrl)
@@ -9248,6 +9328,7 @@ class AppModel(private val app: Application) {
             entry = selectedEntry,
             startPositionMs = startMs.takeIf { it > 0L },
             externalPlayback = session,
+            preserveMode = preserveMode,
         )
         if (watch.wantsStoryboardFollowUp) fetchStoryboardLater(watch.webpageUrl)
     }
@@ -10780,10 +10861,16 @@ class AppModel(private val app: Application) {
         fallbackImdb: String? = null,
         startPositionMs: Long? = null,
         preserveQueue: Boolean = false,
+        preserveMode: Boolean = false,
     ) {
         val heldLocally = entry.local || (entry.size > 0L && entry.cachedBytes >= entry.size)
         if (heldLocally && !entry.locked) {
-            playEntry(entry = entry, startPositionMs = startPositionMs, preserveQueue = preserveQueue)
+            playEntry(
+                entry = entry,
+                startPositionMs = startPositionMs,
+                preserveQueue = preserveQueue,
+                preserveMode = preserveMode,
+            )
             return
         }
         val imdb = tile?.imdb?.takeIf { it.isNotBlank() }
@@ -10792,7 +10879,12 @@ class AppModel(private val app: Application) {
         val isSeries = tile?.kind == LibraryKind.Series || entry.isEpisode
         val isMovieOrSeries = tile?.kind == LibraryKind.Movie || isSeries || !imdb.isNullOrBlank()
         if (!isMovieOrSeries) {
-            playEntry(entry = entry, startPositionMs = startPositionMs, preserveQueue = preserveQueue)
+            playEntry(
+                entry = entry,
+                startPositionMs = startPositionMs,
+                preserveQueue = preserveQueue,
+                preserveMode = preserveMode,
+            )
             return
         }
         val cleanTitle = tile?.title?.takeIf { it.isNotBlank() }
@@ -10814,6 +10906,7 @@ class AppModel(private val app: Application) {
             season = entry.season,
             episode = entry.episode,
             preserveQueue = preserveQueue,
+            preserveMode = preserveMode,
         )
     }
 
@@ -11054,6 +11147,7 @@ class AppModel(private val app: Application) {
         query: String = "",
         preferExternal: Boolean = false,
         preserveQueue: Boolean = false,
+        preserveMode: Boolean = false,
     ) {
         if (!preserveQueue) {
             clearVideoQueueInternal()
@@ -11084,6 +11178,7 @@ class AppModel(private val app: Application) {
                         season = season,
                         episode = episode,
                         preserveQueue = preserveQueue,
+                        preserveMode = preserveMode,
                     )
                 }.onFailure { err ->
                     val msg = err.message ?: "Could not find a playable stream."
@@ -11692,7 +11787,7 @@ class AppModel(private val app: Application) {
             val ptEntry = result.entry
             if (ptEntry != null && isPlayableEntryTarget(ptEntry.key, ptEntry.streamUrl, ptEntry.locked, ptEntry.sourceKind)) {
                 activeExternalPlayback.value = null
-                playEntry(ptEntry, preserveQueue = preserveQueue)
+                playEntry(ptEntry, preserveQueue = preserveQueue, preserveMode = preserveMode)
                 return
             }
         }

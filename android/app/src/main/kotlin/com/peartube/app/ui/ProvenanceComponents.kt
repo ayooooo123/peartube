@@ -45,6 +45,7 @@ import com.peartube.app.LibraryTile
 import com.peartube.app.Status
 import com.peartube.app.downloadingLabel
 import com.peartube.app.isDownloading
+import com.peartube.app.isPlayableMusicEntry
 import com.peartube.app.isSaved
 import com.peartube.app.isSc
 import com.peartube.app.isYt
@@ -99,18 +100,23 @@ internal fun buildAlbumProvenance(
     val entries = album.items.map { it.entry }
     val primary = entries.firstOrNull()
     val totalCount = entries.size
-    val savedCount = entries.count { isSaved(it) }
+    val allLocked = totalCount > 0 && entries.all { it.locked }
+    val playableCount = entries.count { isPlayableMusicEntry(it) }
+    val unplayable = totalCount == 0 || playableCount == 0
+    val savedCount = entries.count { isSaved(it) && isPlayableMusicEntry(it) }
     val ytCount = entries.count { isYt(it) }
-    val nonYtSaved = entries.count { isSaved(it) && !isYt(it) }
+    val nonYtSaved = entries.count { isSaved(it) && !isYt(it) && isPlayableMusicEntry(it) }
     val allSaved = totalCount > 0 && savedCount == totalCount
     val cachedTotal = entries.sumOf { it.cachedBytes }
-    val downloading = entries.filter { isDownloading(it) }
+    val downloading = entries.filter { isDownloading(it) && isPlayableMusicEntry(it) }
     val totalSize = album.totalSize
     val sizeText = totalSize.takeIf { it > 0L }?.let { formatBytes(it) }
     val origin = resolveEntryOriginLabel(primary, status)
     val verifiedLossless = mediaInfo?.isLosslessAudio == true || hasVerifiedLosslessUrl(primary)
 
     val truthLine = when {
+        allLocked -> "Subscriber pass needed ▾"
+        unplayable -> "Unavailable ▾"
         nonYtSaved > 0 && ytCount > 0 -> "$nonYtSaved saved · $ytCount YouTube ▾"
         album.isYoutubeOnly && allSaved -> listOfNotNull("AAC 128 kbps", "On device", sizeText).joinToString(" · ") + " ▾"
         album.isYoutubeOnly -> "Stream · YouTube ▾"
@@ -124,6 +130,8 @@ internal fun buildAlbumProvenance(
     }
 
     val originRow = when {
+        allLocked -> "$origin (Encrypted pass required)"
+        unplayable -> "Unavailable"
         nonYtSaved > 0 && ytCount > 0 -> "$nonYtSaved on device · $ytCount YouTube"
         album.isYoutubeOnly && allSaved -> "On device (YouTube copy)"
         album.isYoutubeOnly -> "YouTube"
@@ -133,6 +141,8 @@ internal fun buildAlbumProvenance(
     }
 
     val storageRow = when {
+        allLocked -> "Pass required to play"
+        unplayable -> "No playable stream"
         allSaved && sizeText != null -> "$sizeText · Saved on device"
         allSaved -> "Saved on device (${plural(totalCount, "track", "tracks")})"
         downloading.isNotEmpty() -> downloadingLabel(downloading)
@@ -142,6 +152,8 @@ internal fun buildAlbumProvenance(
     }
 
     val fitRow = when {
+        allLocked -> "Encrypted · Pass required"
+        unplayable -> "Unavailable"
         mediaInfo != null -> mediaInfo.audioFitSummary().ifBlank {
             if (verifiedLossless) "Lossless audio" else "Verified audio"
         }
@@ -156,9 +168,9 @@ internal fun buildAlbumProvenance(
         originValue = originRow,
         storageValue = storageRow,
         fitValue = fitRow,
-        mediaDeferred = mediaDeferred && mediaInfo == null,
-        onDeviceDot = allSaved && !album.isYoutubeOnly,
-        isLosslessOrHiRes = verifiedLossless,
+        mediaDeferred = mediaDeferred && mediaInfo == null && !allLocked && !unplayable,
+        onDeviceDot = allSaved && !album.isYoutubeOnly && !unplayable,
+        isLosslessOrHiRes = verifiedLossless && !unplayable,
         isYoutubeMuted = album.isYoutubeOnly,
     )
 }

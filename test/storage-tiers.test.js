@@ -218,6 +218,9 @@ test(
     const nestingDir = tmp('nesting')
     const activeDir = join(nestingDir, 'node')
     mkdirSync(activeDir)
+    // Synthetic account seed. Reclaim deletes only folders of the active account, so the old install linked
+    // this account before the upgrade.
+    const account = '33'.repeat(32)
     const seed = async (dir, id) => {
       const old = await createNode({ storage: dir, bootstrap: [] })
       const op = await old.put(
@@ -225,11 +228,12 @@ test(
         Readable.from([randomBytes(600 * KiB + 7)])
       )
       await old.append(op)
+      await old.claimWithSeed(account)
       await old.close()
     }
     await seed(legacyDir, 'imdb:tt9200005')
     await seed(nestingDir, 'imdb:tt9200006')
-    const node = await createNode({ storage: activeDir, bootstrap: [] })
+    const node = await createNode({ storage: activeDir, bootstrap: [], masterSeed: account })
     t.after(async () => {
       await node.close().catch(() => {})
       rmSync(legacyDir, { recursive: true, force: true })

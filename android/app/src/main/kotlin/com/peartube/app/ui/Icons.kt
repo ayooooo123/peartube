@@ -74,6 +74,7 @@ val ArrowDownIcon = icon("Descending", "M20 12l-1.41-1.41L13 16.17V4h-2v12.17l-5
 // LUMEN v4.4 icons: mini-player, music discovery, and previews
 val MinimizeIcon = icon("Minimize", "M7.41 8.59L12 13.17l4.59-4.58L18 10l-6 6-6-6 1.41-1.41z")
 val ExpandMiniIcon = icon("Expand", "M21 11V3h-8l3.29 3.29-10 10L3 13v8h8l-3.29-3.29 10-10L21 11z")
+val HeadphonesIcon = icon("Background audio", "M12 3a9 9 0 0 0-9 9v7c0 1.1.9 2 2 2h4v-8H5v-1c0-3.87 3.13-7 7-7s7 3.13 7 7v1h-4v8h4c1.1 0 2-.9 2-2v-7a9 9 0 0 0-9-9z")
 val MusicNoteIcon = icon("Music", "M12 3v10.55c-.59-.34-1.27-.55-2-.55-2.21 0-4 1.79-4 4s1.79 4 4 4 4-1.79 4-4V7h4V3h-6z")
 val SparklesIcon = icon("Explore", "M19 9l1.25-2.75L23 5l-2.75-1.25L19 1l-1.25 2.75L15 5l2.75 1.25L19 9zm-7.5.5L9 4 6.5 9.5 1 12l5.5 2.5L9 20l2.5-5.5L17 12l-5.5-2.5zM19 15l-1.25 2.75L15 19l2.75 1.25L19 23l1.25-2.75L23 19l-2.75-1.25L19 15z")
 val PlayPreviewIcon = icon("Play preview", "M8 5v14l11-7z")

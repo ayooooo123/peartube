@@ -1,11 +1,9 @@
 import b4a from 'b4a'
-import Corestore from 'corestore'
-import CoreStorage from 'hypercore-storage'
 import { getDiskUsage, getUsage } from 'rocksdb-usage'
 import os from 'node:os'
 import { join } from 'node:path'
-import { unlinkSync } from 'node:fs'
 import { logger } from '#logger'
+import { openCorestore } from './corestore-open.js'
 import { inspectStorageBreakdown } from './storage-breakdown.js'
 
 const BITFIELD_BITS_PER_PAGE = 32768
@@ -61,24 +59,7 @@ export async function createStorage(ctx) {
         treeCache: { maxSize: 512 }
       }
     : undefined
-  let coreStorage = new CoreStorage(csDir, storageOpts)
-  let store = new Corestore(coreStorage)
-  try {
-    await store.ready()
-  } catch (err) {
-    if (!/Invalid device file/i.test(err?.message || '')) throw err
-    await store.close().catch(() => {})
-    try {
-      unlinkSync(join(csDir, 'CORESTORE'))
-    } catch (err) {
-      if (err?.code !== 'ENOENT') {
-        logger.warn('storage CORESTORE unlink failed:', err?.message || err)
-      }
-    }
-    coreStorage = new CoreStorage(csDir, storageOpts)
-    store = new Corestore(coreStorage)
-    await store.ready()
-  }
+  const { store, coreStorage } = await openCorestore(csDir, storageOpts)
   ctx.undo.push(() => store.close())
   async function usage() {
     if (ctx.life.closing || coreStorage.closed || !coreStorage.db) return null

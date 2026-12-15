@@ -510,6 +510,7 @@ export async function createMeta(ctx) {
     searchIndex,
     peerStats: () => peerMesh.stats(),
     cacheLimits: caches.limits,
+    clearCaches: caches.clearCaches,
     isP2pOnly: () => p2pOnly,
     setP2pOnly: (on) => (p2pOnly = Boolean(on)),
     isSeedFull: () => globalSeedFull,

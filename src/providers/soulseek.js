@@ -16,20 +16,31 @@ import {
   existsSync,
   fstatSync,
   mkdirSync,
+  mkdtempSync,
   openSync,
   readFileSync,
   readSync,
   renameSync,
+  rmdirSync,
   rmSync,
   statSync,
   writeFileSync
 } from 'node:fs'
 import process from 'node:process'
-import { basename, extname, join } from 'node:path'
+import { basename, dirname, extname, join, relative, resolve, sep } from 'node:path'
 import b4a from 'b4a'
 import { ID, MAX_TITLE, MEDIA_FILE } from '../protocol.js'
 import { albumKey, parseTags } from '../tags.js'
-import { ALBUM_PIN, formatAlbumDir, freePath, noteMirrored, safeSegment } from './staging.js'
+import {
+  ALBUM_PIN,
+  formatAlbumDir,
+  freePath,
+  freePaths,
+  noteMirrored,
+  safeSegment
+} from './staging.js'
+import { readJsonState, writeJsonState } from '../state-file.js'
+import { logger } from '#logger'
 
 // Maximum normalised file candidates returned by `POST /v1/providers/soulseek/search` after ranking.
 export const SOULSEEK_SEARCH_CAP = 200
@@ -49,6 +60,41 @@ const DURABLE_RETRY_BACKOFF_MS = [5_000, 15_000, 45_000, 120_000, 300_000]
 const MAX_AUTO_WAKE_RESUMES = 3
 const STALE_JOB_TTL_MS = 7 * 24 * 60 * 60 * 1000
 const JOBS_FILENAME = 'soulseek-jobs.json'
+
+// The temp folder a placement makes for itself in the import folder (`mkdtempSync`). Its `owner` file holds a random
+// token that the job records before the first copy: a name alone does not make a folder the job's.
+const PART_DIR_PREFIX = '.slsk-part-'
+const PART_DIR_NAME = /^\.slsk-part-[A-Za-z0-9]{6}$/
+const PART_OWNER = 'owner'
+const PART_FILE = 'part'
+
+const placingError = (failure) =>
+  `Moving the saved files into the import folder failed: ${failure}. The app tries again when it restarts.`
+
+// Moves `from` to `to`, and never replaces a file at `to`. When a rename cannot move it (another file system), it copies
+// into `partDir`, the placement's own temp folder on the side of `to`, and renames the copy onto `to`: a part copy never
+// sits at a name that another file can have. `rename` is for tests.
+export function moveIntoPlace(from, to, partDir, rename = renameSync) {
+  const free = () => {
+    if (existsSync(to))
+      throw Object.assign(new Error(`${basename(to)} is already in the folder`), { code: 'EEXIST' })
+  }
+  free()
+  try {
+    rename(from, to)
+    return
+  } catch (err) {
+    logger.debug(
+      `soulseek rename of ${basename(from)} failed, copying it instead:`,
+      err?.message || err
+    )
+  }
+  const part = join(partDir, PART_FILE)
+  copyFileSync(from, part)
+  free()
+  rename(part, to)
+  rmSync(from, { force: true })
+}
 
 // BareKit worklets on macOS/iOS (JSC/QuickJS) do not support dynamic `import()`, so
 // `worklet/worker.js` statically imports `peartube-soulseek-bare` and registers it here at boot.
@@ -394,7 +440,9 @@ export function createSoulseekPlugin({
   noConnectMs = NO_CONNECT_MS,
   persistJobs = false,
   onchange = null,
-  loadAddon = null
+  loadAddon = null,
+  // `(from, to, partDir)`: moves one downloaded file into its album folder (`moveIntoPlace`).
+  moveFile = moveIntoPlace
 }) {
   const listenPort =
     Number.isInteger(Number(slskListenPort)) &&
@@ -641,8 +689,10 @@ export function createSoulseekPlugin({
     })
   }
 
+  // Writes the job list. Returns false when the write failed (it logs a warning): only the save of a placement plan
+  // must hold up the work that follows it.
   function saveJobs() {
-    if (!persistJobs || !storage) return
+    if (!persistJobs || !storage) return true
     const now = Date.now()
     const snapshot = []
     for (const [id, j] of jobs) {
@@ -663,45 +713,62 @@ export function createSoulseekPlugin({
         fileIndex: j.fileIndex || 1,
         error: j.error || null,
         note: j.note || null,
+        ...(j.saved ? { saved: true } : {}),
+        ...(j.placing ? { placing: j.placing } : {}),
+        ...(j.partDir ? { partDir: j.partDir } : {}),
         transientFailure: Boolean(meta.transientFailure),
         autoResumes: Number(meta.autoResumes) || 0
       })
     }
     const path = join(storage, JOBS_FILENAME)
-    const tmp = `${path}.tmp`
     try {
-      mkdirSync(storage, { recursive: true })
-      writeFileSync(tmp, JSON.stringify({ version: 1, jobs: snapshot }), { mode: 0o600 })
-      renameSync(tmp, path)
-    } catch {
-      // Disk persistence is best-effort; in-memory queue continues
-      return
+      writeJsonState(path, { version: 1, jobs: snapshot }, { mode: 0o600, spaces: 0 })
+    } catch (err) {
+      logger.warn('soulseek jobs save failed:', err?.message || err)
+      return false
     }
+    return true
   }
 
   function loadPersistedJobs() {
     if (!persistJobs || !storage) return
     const path = join(storage, JOBS_FILENAME)
-    if (!existsSync(path)) return
     let parsed = null
     try {
-      parsed = JSON.parse(readFileSync(path, 'utf8'))
-    } catch {
-      // ast-grep-ignore: js-no-empty-catch -- corrupt persisted snapshot falls back to empty queue
+      parsed = readJsonState(path, {
+        onMissing: () => null,
+        validate: (val) =>
+          Boolean(val && typeof val === 'object' && !Array.isArray(val) && Array.isArray(val.jobs))
+      })
+    } catch (err) {
+      logger.error('soulseek jobs load failed:', err?.message || err)
       return
     }
+    if (!parsed) return
     const now = Date.now()
-    for (const entry of Array.isArray(parsed?.jobs) ? parsed.jobs : []) {
+    for (const entry of parsed.jobs) {
       if (
         !entry?.id ||
         !Array.isArray(entry.items) ||
         !entry.items.length ||
-        !entry.request?.username
+        !entry.request?.username ||
+        entry.items.some(
+          (item) =>
+            !item ||
+            typeof item !== 'object' ||
+            typeof item.base !== 'string' ||
+            typeof item.filename !== 'string'
+        )
       )
         continue
       const workDir = join(storage, `.slsk-job-${entry.id}`)
       const age = now - Math.max(Number(entry.updated) || 0, Number(entry.created) || 0)
-      if (age > STALE_JOB_TTL_MS && (entry.status === 'done' || entry.status === 'failed')) {
+      // A job with a pending `placing` keeps its download folder at any age: it holds the only full copy.
+      if (
+        !Array.isArray(entry.placing) &&
+        age > STALE_JOB_TTL_MS &&
+        (entry.status === 'done' || entry.status === 'failed')
+      ) {
         cleanupDir(workDir)
         continue
       }
@@ -714,6 +781,17 @@ export function createSoulseekPlugin({
         entry.status !== 'announcing'
       )
         continue
+      // A saved album whose library write still ran at close: the next import adds its files; a new download would
+      // place a second copy.
+      const saved = Boolean(entry.saved)
+      const closedWhileSaving = saved && status === 'queued'
+      if (closedWhileSaving) status = 'failed'
+      removePartDir(entry.partDir)
+      const unplaced = Array.isArray(entry.placing) ? finishPlacing(workDir, entry.placing) : null
+      let error = entry.error || null
+      if (unplaced) error = placingError(unplaced)
+      else if (closedWhileSaving || Array.isArray(entry.placing))
+        error = 'The app closed before the file reached the library. The next import adds it.'
 
       let diskBytes = 0
       if (status !== 'done' && existsSync(workDir)) {
@@ -766,8 +844,10 @@ export function createSoulseekPlugin({
         listenPort: 0,
         bytes,
         total: entry.total ?? albumTotal,
-        error: entry.error || null,
+        error,
         ...(entry.note ? { note: entry.note } : {}),
+        ...(saved ? { saved: true } : {}),
+        ...(unplaced ? { placing: entry.placing } : {}),
         ...(status === 'done' ? { size: bytes, sha256s: [] } : {}),
         cancelled: false,
         progressAt: now
@@ -784,6 +864,99 @@ export function createSoulseekPlugin({
       })
     }
     if (jobs.size > 0) saveJobs()
+  }
+
+  // A placement the process did not finish: `placing` was saved before the first file moved. Moves what is still in the
+  // download folder, so the next import finds every file and nothing is downloaded again. Returns null once every
+  // file is in place, else the first error: then the plan and the download folder stay for the next restart, because
+  // the download folder can hold the only full copy of a track.
+  function finishPlacing(workDir, placing) {
+    const root = resolve(stagingRoot)
+    let partDir
+    try {
+      partDir = makePartDir()
+    } catch (err) {
+      return err?.message || String(err)
+    }
+    // Every planned destination, then the name each file moved to: a file moved to a new name does not take a name
+    // that another file of the plan holds, in any case or Unicode form (`freePath`).
+    const reserved = placing.map((p) => resolve(root, String(p?.to || '')))
+    let failure = null
+    try {
+      for (const [i, p] of placing.entries()) {
+        const planned = reserved[i]
+        if (
+          !planned.startsWith(root + sep) ||
+          typeof p.from !== 'string' ||
+          p.from !== basename(p.from)
+        )
+          continue
+        try {
+          // This file's own planned name is not reserved against itself.
+          const others = reserved.filter((_, j) => j !== i)
+          const dst = placeSaved(join(workDir, p.from), planned, others, partDir.dir)
+          if (!dst) continue
+          reserved[i] = dst
+          p.to = relative(root, dst)
+          if (typeof p.sidecar === 'string' && !existsSync(`${dst}.json`))
+            writeFileSync(`${dst}.json`, p.sidecar)
+          noteMirrored(dirname(dst), [basename(dst)])
+        } catch (err) {
+          failure ||= err?.message || String(err)
+          logger.warn('soulseek placement finish failed:', failure)
+        }
+      }
+    } finally {
+      removePartDir(partDir)
+    }
+    if (!failure) cleanupDir(workDir)
+    return failure
+  }
+
+  // A new temp folder for one placement, `{ dir, token }`. It is in the import folder, so that its copies are on the
+  // file system of the album folders.
+  function makePartDir() {
+    mkdirSync(stagingRoot, { recursive: true })
+    const dir = mkdtempSync(join(stagingRoot, PART_DIR_PREFIX))
+    const token = randomUUID()
+    writeFileSync(join(dir, PART_OWNER), token)
+    return { dir, token }
+  }
+
+  // Removes the two files that a placement puts in its temp folder, then the folder if it is empty. A folder is the
+  // placement's only when it is directly in the import folder and its `owner` file holds the recorded token. Any other
+  // folder, and any other file in the folder, stays.
+  function removePartDir(record) {
+    const dir = record?.dir
+    if (
+      typeof dir !== 'string' ||
+      typeof record.token !== 'string' ||
+      dirname(resolve(dir)) !== resolve(stagingRoot) ||
+      !PART_DIR_NAME.test(basename(dir))
+    )
+      return
+    try {
+      if (readFileSync(join(dir, PART_OWNER), 'utf8') !== record.token) return
+      rmSync(join(dir, PART_FILE), { force: true })
+      rmSync(join(dir, PART_OWNER))
+      rmdirSync(dir)
+    } catch (err) {
+      if (err?.code !== 'ENOENT')
+        logger.warn('soulseek temp folder removal failed:', err?.message || err)
+    }
+  }
+
+  // Moves one saved download `src` to its `planned` name, or to a free name (`freePath`) when a file or a sidecar in
+  // the folder, or a path in `reserved`, takes that name in any case or Unicode form. Returns where it went. Returns
+  // null when `src` is gone: nothing then shows which file at the planned name is this download, so no file there is
+  // marked as mirrored or gets a sidecar. A file at the planned name is never taken as this download, even with the
+  // same bytes: only a file that this call moved is the provider's, and only that file can be removed.
+  function placeSaved(src, planned, reserved, partDir) {
+    if (!existsSync(src)) return null
+    const dst = freePath(dirname(planned), basename(planned), reserved)
+    mkdirSync(dirname(dst), { recursive: true })
+    moveFile(src, dst, partDir)
+    return dst
   }
 
   async function loginWithBackoff(job) {
@@ -1071,6 +1244,9 @@ export function createSoulseekPlugin({
       const placed = new Set()
       const place = () => {
         mkdirSync(finalAlbumDir, { recursive: true })
+        // The list comes before the pin: a folder with a pin and no list counts every file in it as mirrored, and a
+        // stop before the moves must not leave the files of another program in such a folder.
+        noteMirrored(finalAlbumDir, [])
         const pinPath = join(finalAlbumDir, ALBUM_PIN)
         if (callerRelease)
           writeFileSync(
@@ -1085,52 +1261,129 @@ export function createSoulseekPlugin({
             pinPath,
             JSON.stringify({ release: single.release, title: single.albumTitle }) + '\n'
           )
-        for (const d of downloaded) {
-          const dst = freePath(finalAlbumDir, single ? single.file : d.name)
-          placed.add(basename(dst))
-          try {
-            renameSync(d.tmpPath, dst)
-          } catch {
-            copyFileSync(d.tmpPath, dst)
-            rmSync(d.tmpPath, { force: true })
+        const sidecar =
+          downloaded.length === 1 && !single && !callerRelease && callerId && ID.test(callerId)
+            ? JSON.stringify({ id: callerId, title: job.title })
+            : null
+        const dsts = freePaths(
+          finalAlbumDir,
+          downloaded.map((d) => (single ? single.file : d.name))
+        )
+        const moves = downloaded.map((d, i) => ({ d, dst: dsts[i] }))
+        // The plan is saved before the first file moves: a process that stops between two moves, or before the next
+        // save, comes back with `placing` and finishes the moves (`finishPlacing`). It must not download again: the
+        // next import adds the files.
+        job.placing = moves.map(({ d, dst }) => ({
+          from: basename(d.tmpPath),
+          to: relative(stagingRoot, dst),
+          ...(sidecar ? { sidecar } : {})
+        }))
+        // The temp folder is recorded with the plan, before any copy into it.
+        const wasSaved = job.saved
+        job.partDir = makePartDir()
+        Object.assign(job, { phase: 'importing', saved: true })
+        // A plan that is not saved cannot finish after a stop between two moves: no file moves, and the downloads
+        // stay in the download folder.
+        if (!saveJobs()) {
+          removePartDir(job.partDir)
+          delete job.partDir
+          delete job.placing
+          job.saved = wasSaved
+          throw new Error(
+            'The job list could not be saved, so no file was moved. The download is kept.'
+          )
+        }
+        try {
+          for (const { d, dst } of moves) {
+            placed.add(basename(dst))
+            moveFile(d.tmpPath, dst, job.partDir.dir)
+            if (sidecar) writeFileSync(`${dst}.json`, sidecar)
           }
-          if (
-            downloaded.length === 1 &&
-            !single &&
-            !callerRelease &&
-            callerId &&
-            ID.test(callerId)
-          ) {
-            writeFileSync(`${dst}.json`, JSON.stringify({ id: callerId, title: job.title }))
-          }
+        } finally {
+          removePartDir(job.partDir)
+          delete job.partDir
         }
         noteMirrored(finalAlbumDir, placed)
+        delete job.placing
+        saveJobs()
         cleanupDir(workDir)
-        job.phase = 'importing'
         onchange?.()
       }
       let finalScan = { scanned: 0, ingested: 0, items: [] }
       if (placeAndScan)
-        finalScan = await placeAndScan(place, ctx, { cancelled: () => closed || job.cancelled })
+        finalScan = await placeAndScan(place, ctx, {
+          cancelled: () => closed || job.cancelled,
+          awaitLate: false
+        })
       else place()
-
-      Object.assign(job, {
-        status: 'done',
-        size: completedBytes,
-        bytes: completedBytes,
-        total: completedBytes,
-        sha256s: (finalScan?.items || [])
-          .filter((it) => placed.has(it.file) && it.rel === `${folderName}/${it.file}`)
-          .map((it) => it.sha256)
-      })
-      saveJobs()
-      onchange?.()
+      const mine = (it) => placed.has(it.file) && it.rel === `${folderName}/${it.file}`
+      // A placed file counts only on evidence: this import's write of it landed (with the sha256 of the bytes
+      // written), or the ledger records it from an earlier import (src/providers/save-jobs.js `finishSave`).
+      const wrote = new Map((finalScan?.items || []).filter(mine).map((it) => [it.file, it.sha256]))
+      const recorded = finalScan?.recorded
+      const shaOf = (name) => wrote.get(name) ?? recorded?.(`${folderName}/${name}`) ?? null
+      const finish = (sha256s) => {
+        Object.assign(job, {
+          status: 'done',
+          error: null,
+          size: completedBytes,
+          bytes: completedBytes,
+          total: completedBytes,
+          sha256s
+        })
+        saveJobs()
+        onchange?.()
+      }
+      // A track the import refused is not in the library: the job fails with the reason, never "done". The files stay
+      // saved for the next import; `saved` keeps Retry from downloading and placing them a second time.
+      const notAdded = (count, reason) =>
+        placed.size === 1
+          ? `The track was not added to the library: ${reason}. The file is saved, and the next import tries it again.`
+          : `${count} of ${placed.size} tracks were not added to the library: ${reason}. The files are saved, and the next import tries them again.`
+      // The files are saved, but a channel write ran past its limit (src/mirror.js `scanFolder`). The job is not done
+      // until that write lands: it shows the reason meanwhile.
+      const pending = (finalScan?.late || []).filter(mine)
+      const open = new Set(
+        [...(finalScan?.failed || []), ...pending].filter(mine).map((it) => it.file)
+      )
+      // A placed file with no evidence is not in the library: the import stopped before it (at a close), or another
+      // write of that path still ran. It fails the job as a refused file does; at a close, the job is kept for the
+      // restart, which reports it.
+      const missed = recorded ? [...placed].filter((n) => !open.has(n) && !shaOf(n)) : []
+      const refused = [
+        ...(finalScan?.failed || []).filter(mine),
+        ...missed.map((file) => ({ file, error: 'the import did not reach it' }))
+      ]
+      const shas = [...placed]
+        .filter((n) => !open.has(n))
+        .map(shaOf)
+        .filter(Boolean)
+      if (pending.length) {
+        Object.assign(job, { phase: 'importing', error: pending[0].error })
+        saveJobs()
+        onchange?.()
+        Promise.all(pending.map((it) => it.written)).then((ops) => {
+          if (closed || job.cancelled || job.status !== 'announcing') return
+          const lost = ops.filter((op) => !op).length
+          if (!lost && !refused.length) return finish([...shas, ...ops.map((op) => op.sha256)])
+          Object.assign(job, {
+            status: 'failed',
+            phase: 'failed',
+            error: notAdded(lost + refused.length, refused[0]?.error || 'the library write failed')
+          })
+          saveJobs()
+          onchange?.()
+        })
+      } else if (refused.length)
+        throw Object.assign(new Error(notAdded(refused.length, refused[0].error)), { status: 500 })
+      else finish(shas)
       return {
         jobId,
         folder: folderName,
         files: downloaded.length,
         bytes: completedBytes,
         ingested: finalScan?.ingested || 0,
+        ...(pending.length ? { pending: pending.length } : {}),
         items: finalScan?.items || [],
         ...(single
           ? {
@@ -1154,8 +1407,9 @@ export function createSoulseekPlugin({
         job.status = 'failed'
         job.phase = 'failed'
         job.error = scrub(err?.message || String(err), secrets())
-        meta.transientFailure = isTransientError(err)
-        if (persistJobs) job.note = 'Progress saved — tap Retry to continue.'
+        meta.transientFailure = !job.saved && isTransientError(err)
+        if (job.saved) job.note = 'The files are saved, and the next import tries them again.'
+        else if (persistJobs) job.note = 'Progress saved — tap Retry to continue.'
         notePeerFailure(err)
       }
       job.speed = 0
@@ -1170,6 +1424,8 @@ export function createSoulseekPlugin({
   function trimJobs() {
     if (jobs.size <= 48) return
     for (const [id, j] of jobs) {
+      // A job with a pending `placing` holds the only full copy of its tracks in its download folder.
+      if (j.placing) continue
       if (j.status === 'done' || j.status === 'failed' || j.status === 'cancelled') {
         const meta = jobMeta.get(id)
         if (persistJobs && meta?.workDir) cleanupDir(meta.workDir)
@@ -1315,11 +1571,11 @@ export function createSoulseekPlugin({
 
   // `idleMs`: how long a waiting or transferring job has gone without a phase change or a new byte, so a client can
   // tell a slow peer from a stuck one without comparing clocks.
-  function publicSlskJob({ cancelled: _c, progressAt, ...rest }) {
+  function publicSlskJob({ cancelled: _c, progressAt, placing: _p, partDir: _d, ...rest }) {
     const waiting = rest.status === 'queued' || rest.status === 'transferring'
     return {
       ...rest,
-      ...(persistJobs && rest.status === 'failed' ? { retryable: true } : {}),
+      ...(persistJobs && rest.status === 'failed' && !rest.saved ? { retryable: true } : {}),
       idleMs: waiting ? Date.now() - progressAt : null
     }
   }
@@ -1352,6 +1608,17 @@ export function createSoulseekPlugin({
       return publicSlskJob(j)
     }
     if (j.status !== 'announcing') {
+      // A job with files not yet placed holds the only full copy: it goes only once the moves succeed.
+      if (j.placing && meta) {
+        const failure = finishPlacing(meta.workDir, j.placing)
+        if (failure) {
+          j.error = placingError(failure)
+          saveJobs()
+          onchange?.()
+          return publicSlskJob(j)
+        }
+        delete j.placing
+      }
       if (persistJobs && meta?.workDir) cleanupDir(meta.workDir)
       jobs.delete(jobId)
       jobMeta.delete(jobId)
@@ -1368,7 +1635,7 @@ export function createSoulseekPlugin({
     const j = jobs.get(jobId)
     const meta = jobMeta.get(jobId)
     if (!j || !meta) return null
-    if (j.status !== 'failed' || meta.activeRunner) return publicSlskJob(j)
+    if (j.status !== 'failed' || j.saved || meta.activeRunner) return publicSlskJob(j)
     Object.assign(j, {
       status: 'queued',
       phase: 'queued',
@@ -1414,6 +1681,8 @@ export function createSoulseekPlugin({
         active++
         continue
       }
+      // A saved album is imported by the next scan; resuming it would download and place it a second time.
+      if (j.saved) continue
       const resumeQueued = j.status === 'queued'
       const resumeTransient =
         j.status === 'failed' && meta.transientFailure && meta.autoResumes < MAX_AUTO_WAKE_RESUMES

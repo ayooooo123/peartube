@@ -18,6 +18,13 @@ internal object SafeDirScanner {
 
     private val hexOnlyRegex = Regex("^[0-9a-fA-F]{12,}$")
 
+    private val allowedDataChildren = listOf(
+        "databases",
+        "shared_prefs",
+        "datastore",
+        "app_webview",
+    )
+
     private val allowedNoBackupChildren = setOf(
         "node",
         "cast",
@@ -92,7 +99,6 @@ internal object SafeDirScanner {
             emptyList()
         }
 
-    @Suppress("UNUSED_PARAMETER")
     internal fun scanAppStorageDirs(
         dataDir: File?,
         noBackupDir: File?,
@@ -119,6 +125,16 @@ internal object SafeDirScanner {
             addFixed("cache/tmp", File(cacheDir, "tmp"))
         }
 
+        val dataRoot = dataDir?.toPath()?.let(::realDir)
+        if (dataRoot != null) {
+            for (name in allowedDataChildren) {
+                val child = realDir(dataRoot.resolve(name)) ?: continue
+                val (b, f) = walk(child)
+                if (b <= 0L && f <= 0) continue
+                dirs.add(StorageDirUsage(name = "data/$name", bytes = b, files = f))
+            }
+        }
+
         val noBackupRoot = noBackupDir?.toPath()?.let(::realDir)
         if (noBackupRoot != null) {
             val unknownIndex = intArrayOf(0)
@@ -137,5 +153,71 @@ internal object SafeDirScanner {
             }
         }
         return dirs.sortedByDescending { it.bytes }
+    }
+
+    /**
+     * Finds pre-unification legacy store folders under [noBackupDir] (both children of `trackers` and any
+     * direct non-symlink child other than `node`, `cast`, and `trackers`) that hold a real `corestore` dir.
+     */
+    internal fun findLegacyStoreDirs(noBackupDir: File?): List<String> {
+        val root = noBackupDir?.toPath()?.let(::realDir) ?: return emptyList()
+        val found = LinkedHashSet<String>()
+        val trackers = realDir(root.resolve("trackers"))
+        if (trackers != null) {
+            for (child in listChildDirs(trackers)) {
+                val name = child.fileName?.toString().orEmpty()
+                if (name == "node" || name == "cast") continue
+                if (realDir(child.resolve("corestore")) != null) {
+                    found.add(child.toFile().absolutePath)
+                }
+            }
+        }
+        for (child in listChildDirs(root)) {
+            val name = child.fileName?.toString().orEmpty()
+            if (name == "node" || name == "cast" || name == "trackers") continue
+            if (realDir(child.resolve("corestore")) != null) {
+                found.add(child.toFile().absolutePath)
+            }
+        }
+        return found.toList()
+    }
+
+    /**
+     * Deletes regular files (and empty real subdirs) inside [dir] without following symlinks and
+     * without deleting [dir] itself. Returns total bytes of deleted regular files.
+     */
+    internal fun purgeDirFiles(dir: File?, keepNames: Set<String> = emptySet()): Long {
+        val root = dir?.toPath()?.let(::realDir) ?: return 0L
+        var freed = 0L
+        fun purge(current: Path, depth: Int) {
+            if (depth > MAX_DEPTH) return
+            try {
+                Files.newDirectoryStream(current).use { stream ->
+                    for (entry in stream) {
+                        val name = entry.fileName?.toString().orEmpty()
+                        if (depth == 0 && name in keepNames) continue
+                        val attrs = readAttrsNoFollow(entry) ?: continue
+                        if (attrs.isSymbolicLink) continue
+                        if (attrs.isRegularFile) {
+                            if (runCatching { Files.deleteIfExists(entry) }.getOrDefault(false)) {
+                                freed += attrs.size()
+                            }
+                        } else if (attrs.isDirectory) {
+                            purge(entry, depth + 1)
+                            try {
+                                Files.deleteIfExists(entry)
+                            } catch (_: IOException) {
+                                // Directory may still hold kept or symlinked entries.
+                            } catch (_: SecurityException) {
+                            }
+                        }
+                    }
+                }
+            } catch (_: IOException) {
+            } catch (_: SecurityException) {
+            }
+        }
+        purge(root, 0)
+        return freed
     }
 }

@@ -6,16 +6,20 @@ import b4a from 'b4a'
 import { createGuardedHttpsAgent, openUpstreamStream } from './external/http-client.js'
 import {
   audioTrackScore,
+  buildDirectQualities,
   buildRangeRequestTarget,
   buildUbitQualities,
   describeStreamEntry,
   fetchRangeBytes,
   pickPreferredAudio
 } from './discover-formats.js'
+import { createTsRebaser } from './ts-rebase.js'
 
 const MAX_PARTIAL_BYTES = 4 * 1024 * 1024
+const MAX_PLAYLIST_BYTES = 16 * 1024 * 1024
 const CACHE_BLOCK_SIZE = 256 * 1024
 const MAX_CACHE_BLOCKS = 32
+const LIVE_SNAPSHOT_STALE_MS = 2000
 
 function parseRRangeSize(segUrl) {
   try {
@@ -66,12 +70,17 @@ function parseHlsTsSegments(playlistUrl, body) {
     nextBrOff = 0,
     hasEndlist = false,
     mediaSequence = 0,
-    targetDuration = 4
+    targetDuration = 4,
+    pendingDiscontinuity = false
   for (const raw of String(body || '').split(/\r?\n/)) {
     const line = raw.trim()
     if (!line) continue
     if (line === '#EXT-X-ENDLIST' || line.startsWith('#EXT-X-ENDLIST:')) {
       hasEndlist = true
+      continue
+    }
+    if (line === '#EXT-X-DISCONTINUITY') {
+      pendingDiscontinuity = true
       continue
     }
     if (line.startsWith('#EXT-X-MEDIA-SEQUENCE:')) {
@@ -110,8 +119,10 @@ function parseHlsTsSegments(playlistUrl, body) {
       offset,
       size,
       upstreamOffset,
-      mediaSequence: mediaSequence + segments.length
+      mediaSequence: mediaSequence + segments.length,
+      discontinuity: pendingDiscontinuity
     })
+    pendingDiscontinuity = false
     offset += size
   }
   if (!segments.length)
@@ -164,6 +175,7 @@ function makeAbortHook(res) {
 async function fetchText(url, headers, allowPrivate, agent = false) {
   const {
     status,
+    url: finalUrl,
     req: upReq,
     res: stream
   } = await openUpstreamStream(url, { headers, allowPrivate, agent, timeoutMs: 15_000 })
@@ -178,7 +190,7 @@ async function fetchText(url, headers, allowPrivate, agent = false) {
     for await (const raw of stream) {
       const chunk = typeof raw === 'string' ? b4a.from(raw) : raw
       bytes += chunk.length
-      if (bytes > 4 * 1024 * 1024) {
+      if (bytes > MAX_PLAYLIST_BYTES) {
         stream.destroy?.()
         upReq?.destroy?.()
         throw Object.assign(new Error('HLS playlist too large'), { status: 502 })
@@ -190,7 +202,7 @@ async function fetchText(url, headers, allowPrivate, agent = false) {
     upReq?.destroy?.()
     throw err
   }
-  return b4a.toString(b4a.concat(chunks), 'utf8')
+  return { url: finalUrl || url, text: b4a.toString(b4a.concat(chunks), 'utf8') }
 }
 
 function findSegmentIndex(segments, offset) {
@@ -230,7 +242,7 @@ async function fetchVirtualRange(segments, vStart, vEnd, opts) {
   return parts.length === 1 ? parts[0] : b4a.concat(parts)
 }
 
-async function streamSegmentToRes(segUrl, opts, res, onAbort) {
+async function streamSegmentToRes(segUrl, opts, res, onAbort, transform = null) {
   const {
     status,
     req: upReq,
@@ -259,7 +271,8 @@ async function streamSegmentToRes(segUrl, opts, res, onAbort) {
         return false
       }
       const chunk = typeof raw === 'string' ? b4a.from(raw) : raw
-      if (!res.write(chunk)) await waitDrainOrClose(res)
+      const out = transform ? transform(chunk) : chunk
+      if (out.byteLength && !res.write(out)) await waitDrainOrClose(res)
     }
     return true
   } finally {
@@ -296,27 +309,44 @@ function waitLivePollOrClose(ms, res) {
   })
 }
 
-async function serveLive({ activeUrl, parsed, opts }, req, res, cors) {
-  res.writeHead(200, { ...cors, 'content-type': 'video/mp2t' })
+async function serveLive(liveState, req, res, cors) {
+  res.writeHead(200, { ...cors, 'content-type': 'video/mp2t', 'cache-control': 'no-store' })
   if (req.method === 'HEAD') {
     res.end()
     return
   }
+  const { activeUrl, opts } = liveState
   const onAbort = makeAbortHook(res)
-  let current = parsed,
-    lastSeq = null,
+  const rebaser = createTsRebaser()
+  let current = liveState.parsed
+  let activeBaseUrl = activeUrl
+  let lastSeq = null,
     firstIter = true,
     pollErrors = 0
+  const stale = liveState.usedOnce || Date.now() - liveState.parsedAt > LIVE_SNAPSHOT_STALE_MS
+  liveState.usedOnce = true
+  if (stale) {
+    try {
+      const fresh = await fetchText(activeUrl, opts.headers, opts.allowPrivate, opts.agent)
+      activeBaseUrl = fresh.url
+      current = parseHlsTsSegments(activeBaseUrl, fresh.text)
+      liveState.parsed = current
+      liveState.parsedAt = Date.now()
+    } catch {
+      pollErrors += 1
+    }
+  }
   while (!res.destroyed) {
     if (!firstIter) {
       const waitMs = Math.max(1000, Math.min(3000, Math.round((current.targetDuration || 4) * 500)))
       await waitLivePollOrClose(waitMs, res)
       if (res.destroyed) return
       try {
-        current = parseHlsTsSegments(
-          activeUrl,
-          await fetchText(activeUrl, opts.headers, opts.allowPrivate, opts.agent)
-        )
+        const fetched = await fetchText(activeUrl, opts.headers, opts.allowPrivate, opts.agent)
+        activeBaseUrl = fetched.url
+        current = parseHlsTsSegments(activeBaseUrl, fetched.text)
+        liveState.parsed = current
+        liveState.parsedAt = Date.now()
         pollErrors = 0
       } catch {
         if (++pollErrors >= 6) break
@@ -330,12 +360,23 @@ async function serveLive({ activeUrl, parsed, opts }, req, res, cors) {
         : current.segments.filter((s) => s.mediaSequence > lastSeq)
     for (const seg of nextSegs) {
       if (res.destroyed) return
-      await streamSegmentToRes(seg.url, opts, res, onAbort).catch(() => false)
+      if (seg.discontinuity && lastSeq !== null) rebaser.markDiscontinuity()
+      await streamSegmentToRes(seg.url, opts, res, onAbort, (c) => rebaser.push(c)).catch(
+        () => false
+      )
+      const pending = rebaser.flushPending()
+      if (pending.byteLength && !res.destroyed && !res.write(pending)) {
+        await waitDrainOrClose(res)
+      }
       lastSeq = seg.mediaSequence
     }
     if (!current.isLive) break
   }
-  if (!res.destroyed) res.end()
+  if (!res.destroyed) {
+    const tail = rebaser.flush()
+    if (tail.byteLength) res.write(tail)
+    res.end()
+  }
 }
 
 async function createHlsTsSession({ playlistUrl, headers = {}, allowPrivate = false }) {
@@ -345,7 +386,9 @@ async function createHlsTsSession({ playlistUrl, headers = {}, allowPrivate = fa
     parsed
   try {
     for (let hop = 0; hop < 2; hop++) {
-      body = await fetchText(activeUrl, headers, allowPrivate, agent)
+      const fetched = await fetchText(activeUrl, headers, allowPrivate, agent)
+      activeUrl = fetched.url
+      body = fetched.text
       if (hop === 0 && body.includes('#EXT-X-STREAM-INF:')) {
         const variant = parseMasterBestVariant(activeUrl, body)
         if (variant) {
@@ -363,6 +406,7 @@ async function createHlsTsSession({ playlistUrl, headers = {}, allowPrivate = fa
   const { segments, totalSize, isLive } = parsed
 
   const netOpts = { headers, allowPrivate, agent }
+  const liveState = { activeUrl, parsed, parsedAt: Date.now(), usedOnce: false, opts: netOpts }
   const blockCache = new Map()
   const inFlight = new Map()
 
@@ -394,7 +438,7 @@ async function createHlsTsSession({ playlistUrl, headers = {}, allowPrivate = fa
   }
 
   async function serve(req, res, cors = {}) {
-    if (isLive) return serveLive({ activeUrl, parsed, opts: netOpts }, req, res, cors)
+    if (isLive) return serveLive(liveState, req, res, cors)
     if (totalSize === 0) return serveUnbounded(segments, netOpts, req, res, cors)
     let status = 200,
       start = 0,
@@ -470,6 +514,7 @@ async function createHlsTsSession({ playlistUrl, headers = {}, allowPrivate = fa
 
 export {
   audioTrackScore,
+  buildDirectQualities,
   buildRangeRequestTarget,
   buildUbitQualities,
   createHlsTsSession,

@@ -533,6 +533,10 @@ data class PinnedItem(
     }
 }
 
+/** Pins whose file is still downloading to this device. */
+internal fun downloadingPins(pins: List<PinnedItem>): List<PinnedItem> =
+    pins.filter { it.size > 0L && it.localBytes < it.size }
+
 /** Mirror downloads and the subset with a complete copy in the library on this device. */
 data class StagedCopies(
     val files: Int,

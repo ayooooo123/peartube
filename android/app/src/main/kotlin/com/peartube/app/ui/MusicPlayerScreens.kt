@@ -116,6 +116,7 @@ import com.peartube.app.canonicalSongId
 import com.peartube.app.downloadingLabel
 import com.peartube.app.fold
 import com.peartube.app.isDownloading
+import com.peartube.app.isPlayableMusicEntry
 import com.peartube.app.isSaved
 import com.peartube.app.isSc
 import com.peartube.app.isYt
@@ -263,6 +264,8 @@ internal fun describeTrackAudio(
             }
             if (provider != null) "Streaming ($provider)" else "Streaming"
         }
+        entry.locked -> "Subscriber pass needed"
+        !isExternalStream && !isPlayableMusicEntry(entry) -> "Unavailable"
         isYt(entry) -> if (isSaved(entry)) "Saved from YouTube" else "YouTube copy (Swarm)"
         isSc(entry) -> if (isSaved(entry)) "Saved from SoundCloud" else "SoundCloud copy (Swarm)"
         isSaved(entry) -> "Saved on device"

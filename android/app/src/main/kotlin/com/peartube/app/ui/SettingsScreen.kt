@@ -25,6 +25,7 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -65,6 +66,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.peartube.app.AppModel
+import com.peartube.app.BuildConfig
 import com.peartube.app.LoopbackApi
 import com.peartube.app.MainActivity
 import com.peartube.app.PodcastImportFormat
@@ -72,6 +74,7 @@ import com.peartube.app.RelayPeerSettings
 import com.peartube.app.ShareImportMode
 import com.peartube.app.clampCacheMaxGb
 import com.peartube.app.findFragmentActivity
+import com.peartube.shared.BuildProvenance
 import com.peartube.shared.formatBytes
 import kotlinx.coroutines.launch
 import org.json.JSONArray
@@ -1082,11 +1085,14 @@ fun SettingsScreen(model: AppModel) {
                                                 fontWeight = FontWeight.Medium,
                                             )
                                         }
-                                        storageBreakdown?.let { report ->
+                                        if (storageBreakdown != null) {
                                             Box(
                                                 modifier = Modifier
                                                     .cardSurface(PillShape)
                                                     .tactilePress {
+                                                        // Copy the totals that the model holds at the tap: a clear can drop
+                                                        // the shown ones before this screen draws again.
+                                                        val report = model.storageBreakdown.value ?: return@tactilePress
                                                         val cm = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
                                                         cm?.setPrimaryClip(android.content.ClipData.newPlainText("PearTube Storage Breakdown", report.rawJson))
                                                         model.notice.value = "Copied storage breakdown JSON"
@@ -1264,6 +1270,8 @@ fun SettingsScreen(model: AppModel) {
                         }
                     }
                 }
+
+                AboutThisBuildRow()
             }
         }
 
@@ -1491,6 +1499,44 @@ fun SettingsScreen(model: AppModel) {
         }
 
         null -> Unit
+    }
+}
+
+/** Which build this is: version, source commit, engine and build type. A tap copies it as one line for bug reports. */
+@Composable
+private fun AboutThisBuildRow() {
+    val build = remember {
+        BuildProvenance(
+            versionName = BuildConfig.VERSION_NAME,
+            versionCode = BuildConfig.VERSION_CODE,
+            sourceCommit = BuildConfig.SOURCE_COMMIT,
+            sourceModified = BuildConfig.SOURCE_MODIFIED,
+            engine = BuildConfig.ENGINE,
+            nativeCommit = BuildConfig.NATIVE_COMMIT,
+            buildType = BuildConfig.BUILD_TYPE,
+        )
+    }
+    val copyText = rememberCopyText()
+    var copied by remember { mutableStateOf(false) }
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .cardSurface(CardShape)
+            .tactilePress {
+                copyText(build.summary)
+                copied = true
+            }
+            .padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Text("About this build", color = Ink, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+        build.rows.forEach { (label, value) ->
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(label, color = Dim, fontSize = 12.sp, modifier = Modifier.width(64.dp))
+                Text(value, color = Ink, fontSize = 12.sp, fontFamily = FontFamily.Monospace)
+            }
+        }
+        Text(if (copied) "Copied" else "Tap to copy for a bug report", color = Dim, fontSize = 11.5.sp)
     }
 }
 

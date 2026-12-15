@@ -918,7 +918,7 @@ internal fun isMatchingExternalTrack(
     val targetTitle = song.title.trim()
     if (targetTitle.isEmpty() || current.title.isBlank()) return false
     val targetArtist = song.artist.ifBlank { fallbackArtist }.trim()
-    return TrackMatchVerifier.evaluateMatch(
+    return TrackIdentityMatcher.evaluateMatch(
         targetArtist = targetArtist,
         targetTitle = targetTitle,
         candArtist = current.artist,
@@ -1296,6 +1296,12 @@ class MusicPlayerController(
                 maybeRefillAutoplay()
             }
         }
+    }
+
+    fun clearAudioCache(): Long {
+        val current = _state.value.currentTrack
+        val keepKey = current?.let { AudioStreamCache.cacheKeyFor(it) }?.takeIf { it.isNotBlank() }
+        return audioCache.clearUnpinned(keepKey = keepKey)
     }
 
     fun clearUpNext() {

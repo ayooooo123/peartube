@@ -38,6 +38,13 @@ const TOKEN_TTL_MS = 4 * 60 * 60 * 1000
 const MAX_STREAM_TOKENS = 128
 const MAX_SUB_TOKENS = 128
 const TOKEN_RE = /^[0-9a-f]{48}$/
+// Upstream Retry-After values the relay passes on with a caption 429: delta-seconds or an HTTP date.
+const RETRY_AFTER = /^(?:\d{1,6}|[A-Za-z]{3}, \d{2} [A-Za-z]{3} \d{4} \d{2}:\d{2}:\d{2} GMT)$/
+
+// Captions are optional clearnet egress: while a privacy mode is on, a watch reply offers none.
+export function withoutSubtitles(reply) {
+  return reply?.subtitles?.length ? { ...reply, subtitles: [] } : reply
+}
 
 function isPeertubeVideoUrl(rawUrl) {
   try {
@@ -457,6 +464,16 @@ export function createDiscoverVideo({
     }
     try {
       const r = await fetchBytes(entry.url, { timeoutMs: 10_000, maxBytes: 2 * 1024 * 1024 })
+      // A rate limit is not a missing track: the player keeps playing and asks again later.
+      if (r.status === 429) {
+        const retryAfter = String(r.headers?.['retry-after'] || '').trim()
+        res.writeHead(
+          429,
+          RETRY_AFTER.test(retryAfter) ? { ...cors, 'retry-after': retryAfter } : cors
+        )
+        res.end()
+        return
+      }
       if (r.status < 200 || r.status >= 300) {
         res.writeHead(502, cors)
         res.end()

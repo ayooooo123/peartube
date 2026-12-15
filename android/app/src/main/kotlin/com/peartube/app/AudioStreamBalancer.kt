@@ -146,6 +146,9 @@ internal object AudioStreamBalancer {
 /**
  * Strict symmetric artist/title/duration relevance check used across YouTube fallback, Bandcamp,
  * SoundCloud, Audius, and Odysee so obscure tracks never silently resolve to a different song.
+ *
+ * Mirrors `is_strong_track_match_strict` in peartube-native `src/discover_audio.rs`. The shared
+ * cases in `test/fixtures/audio-track-match-cases.json` hold both engines to the same verdicts.
  */
 internal object TrackMatchVerifier {
     private val STOP_WORDS = setOf(
@@ -168,28 +171,93 @@ internal object TrackMatchVerifier {
         "drum solo", "drum cover", "guitar cover", "bass cover", "piano cover", "vocal cover",
         "cover", "covers", "karaoke", "instrumental", "instrumentals", "tutorial", "how to play",
         "lesson", "reaction", "nightcore", "sped up", "slowed", "8d audio", "8-bit", "8 bit",
-        "lullaby", "remix", "remixes", "mashup", "medley", "parody", "tribute", "full album",
+        "lullaby", "mashup", "medley", "parody", "tribute", "full album",
         "live", "concert", "unplugged", "acoustic", "demo", "demos", "reprise", "excerpt",
         "preview", "snippet", "teaser", "orchestral", "symphonic", "string quartet", "lo-fi",
         "lofi",
     )
 
-    private val TITLE_ARTIST_SEPARATORS = listOf(" - ", " – ", " — ", " | ", ": ")
-
-    private val NOISE_PARENS_RE = Regex(
-        """[\(\[][^\)\]]*(official|audio|video|lyric|remaster|explicit|clean|hd|hq|4k|feat\.?|ft\.?)[^\)\]]*[\)\]]""",
-        RegexOption.IGNORE_CASE,
+    /**
+     * Words that mark a remix or rework of a song. A candidate with one of them is rejected unless the
+     * target names it too, and a bracket group with one of them is never stripped as edition noise.
+     */
+    private val REMIX_MARKERS = listOf(
+        "remix", "remixes", "remixed", "rmx", "rework", "reworked", "re-edit", "bootleg", "vip mix",
+        "dub mix",
     )
+
+    private val REJECTED_MARKERS = UNWANTED_VARIANT_MARKERS + REMIX_MARKERS
+
+    /** A bracket group that contains one of these (as a substring) is edition noise, not title words. */
+    private val EDITION_NOISE = listOf(
+        "official", "audio", "video", "lyric", "remaster", "explicit", "clean", "hd", "hq", "4k",
+        "feat", "ft.", "original mix",
+    )
+
+    /** Checked in this order: the first separator found after the first 2 bytes ends the primary artist. */
+    private val PRIMARY_ARTIST_SEPARATORS = listOf(
+        " feat.", " feat ", " ft.", " ft ", " featuring ", " & ", " x ", ", ",
+    )
+
+    private val TITLE_ARTIST_SEPARATORS = listOf(" - ", " – ", " — ", " | ", ": ")
 
     private val TOKEN_SPLIT_RE = Regex("""[^a-z0-9]+""")
 
-    internal fun cleanTitleForQuery(rawTitle: String): String {
-        val stripped = NOISE_PARENS_RE.replace(rawTitle, " ").trim()
-        return stripped.replace(Regex("""\s+"""), " ")
+    /** Unicode White_Space, the set that Rust `split_whitespace` uses. */
+    private val WHITESPACE_RE = Regex("""(?U)\s+""")
+
+    /** Lowercases A-Z only, so a non-ASCII letter never becomes an ASCII token letter. */
+    private fun asciiLower(raw: String): String = buildString(raw.length) {
+        for (c in raw) append(if (c in 'A'..'Z') c + ('a' - 'A') else c)
+    }
+
+    private fun isAsciiAlnum(c: Char): Boolean = c in 'a'..'z' || c in 'A'..'Z' || c in '0'..'9'
+
+    /** Removes `(...)`/`[...]` groups that hold edition noise, and keeps a group that names a remix. */
+    internal fun stripEditionParens(raw: String): String {
+        val out = StringBuilder(raw.length)
+        var i = 0
+        while (i < raw.length) {
+            val open = raw[i]
+            if (open == '(' || open == '[') {
+                val end = raw.indexOf(if (open == '(') ')' else ']', startIndex = i + 1)
+                if (end >= 0) {
+                    val inner = asciiLower(raw.substring(i + 1, end))
+                    val namesRemix = REMIX_MARKERS.any { containsWordPhrase(inner, it) }
+                    if (!namesRemix && EDITION_NOISE.any { inner.contains(it) }) {
+                        out.append(' ')
+                        i = end + 1
+                        continue
+                    }
+                }
+            }
+            out.append(open)
+            i++
+        }
+        return WHITESPACE_RE.split(out).filter { it.isNotEmpty() }.joinToString(" ")
+    }
+
+    internal fun cleanTitleForQuery(rawTitle: String): String = stripEditionParens(rawTitle)
+
+    /**
+     * The first artist of a credit ("A feat. B", "A & B", "A x B", "A, B"). Byte offsets match the
+     * engine, so a one-character CJK name before " & " still counts as an artist.
+     */
+    internal fun primaryArtist(rawArtist: String): String {
+        val trimmed = rawArtist.trim()
+        if (trimmed.isEmpty()) return ""
+        val low = asciiLower(trimmed)
+        for (sep in PRIMARY_ARTIST_SEPARATORS) {
+            val idx = low.indexOf(sep)
+            if (idx < 0) continue
+            val head = trimmed.substring(0, idx)
+            if (head.toByteArray(Charsets.UTF_8).size >= 2) return head.trim()
+        }
+        return trimmed
     }
 
     internal fun meaningfulTokens(raw: String): List<String> {
-        val cleaned = NOISE_PARENS_RE.replace(raw.lowercase(Locale.ROOT), " ")
+        val cleaned = asciiLower(stripEditionParens(raw))
         return TOKEN_SPLIT_RE.split(cleaned)
             .map { it.trim() }
             .filter { tok ->
@@ -204,7 +272,7 @@ internal object TrackMatchVerifier {
         tok.isNotEmpty() && (tok.all(Char::isDigit) || tok in ROMAN_OR_PART_TOKENS)
 
     private fun titleTokensAndParts(raw: String): Pair<List<String>, Set<String>> {
-        val cleaned = NOISE_PARENS_RE.replace(raw.lowercase(Locale.ROOT), " ")
+        val cleaned = asciiLower(stripEditionParens(raw))
             .replace("'", "")
             .replace("\u2019", "")
         val rawToks = TOKEN_SPLIT_RE.split(cleaned).map { it.trim() }.filter { it.isNotEmpty() }
@@ -250,9 +318,9 @@ internal object TrackMatchVerifier {
         while (true) {
             val idx = haystack.indexOf(phrase, startIndex = from)
             if (idx < 0) return false
-            val beforeOk = idx == 0 || !haystack[idx - 1].isLetterOrDigit()
+            val beforeOk = idx == 0 || !isAsciiAlnum(haystack[idx - 1])
             val afterIdx = idx + phrase.length
-            val afterOk = afterIdx >= haystack.length || !haystack[afterIdx].isLetterOrDigit()
+            val afterOk = afterIdx >= haystack.length || !isAsciiAlnum(haystack[afterIdx])
             if (beforeOk && afterOk) return true
             from = afterIdx
             if (from >= haystack.length) return false
@@ -275,17 +343,18 @@ internal object TrackMatchVerifier {
         if (cTitle.isEmpty()) return false
 
         // Duration guard: reject short snippets and tracks whose runtime diverges sharply.
+        // Math.round rounds half up, as the engine does; kotlin.math.round rounds half to even.
         if (candDurationSec > 0) {
             val minFloor = if (expectedDurationSec in 1..60) 15 else 45
             val minDur = if (expectedDurationSec > 60) {
-                maxOf(minFloor, kotlin.math.round(expectedDurationSec * 0.65).toInt())
+                maxOf(minFloor, Math.round(expectedDurationSec * 0.65).toInt())
             } else {
                 minFloor
             }
             if (candDurationSec < minDur) return false
             if (expectedDurationSec > 0) {
                 val maxDur = maxOf(
-                    kotlin.math.round(expectedDurationSec * 1.45).toInt(),
+                    Math.round(expectedDurationSec * 1.45).toInt(),
                     expectedDurationSec + 60,
                 )
                 if (candDurationSec > maxDur) return false
@@ -294,19 +363,26 @@ internal object TrackMatchVerifier {
             }
         }
 
-        val combinedTargetLow = "$tArtist $tTitle".lowercase(Locale.ROOT)
-        val combinedCandLow = "$cArtist $cTitle".lowercase(Locale.ROOT)
+        val combinedTargetLow = asciiLower("$tArtist $tTitle")
+        val combinedCandLow = asciiLower("$cArtist $cTitle")
 
         // Reject covers, acoustic/live/demo variants, remixes, karaoke, tributes unless requested.
-        for (marker in UNWANTED_VARIANT_MARKERS) {
+        for (marker in REJECTED_MARKERS) {
             if (containsWordPhrase(combinedCandLow, marker) && !containsWordPhrase(combinedTargetLow, marker)) {
                 return false
             }
         }
 
         // 1. Artist check.
-        val primaryArtist = ExternalDiscoveryApi.extractPrimaryArtist(tArtist).ifBlank { tArtist }
-        val artistTokens = meaningfulTokens(primaryArtist)
+        val primaryArtist = primaryArtist(tArtist)
+        val artistTokens = meaningfulTokens(primaryArtist.ifEmpty { tArtist })
+        // A strict source states its artist. With no Latin tokens to compare (an empty or non-Latin
+        // name), require the same name instead of skipping the artist check.
+        if (strictArtistField && artistTokens.isEmpty() &&
+            (primaryArtist.isEmpty() || cArtist.lowercase(Locale.ROOT) != primaryArtist.lowercase(Locale.ROOT))
+        ) {
+            return false
+        }
         if (artistTokens.isNotEmpty()) {
             if (strictArtistField) {
                 val candArtistTokens = meaningfulTokens(cArtist).toSet()

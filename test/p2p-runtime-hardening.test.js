@@ -9,10 +9,12 @@ import { join } from 'node:path'
 import b4a from 'b4a'
 import Corestore from 'corestore'
 import CoreStorage from 'hypercore-storage'
+import storageKeys from 'hypercore-storage/lib/keys.js'
 import createTestnet from 'hyperdht/testnet.js'
 import { createNode } from '../src/index.js'
 import { createNetwork } from '../src/node/network.js'
 import { createStorage } from '../src/node/storage.js'
+import { openCorestore } from '../src/node/corestore-open.js'
 import { createBlobRangeServer } from '../src/blob-server.js'
 // Dynamic imports: on a base without these modules, the tests fail by assertion instead of at load.
 const { loadDhtNodes, saveDhtNodes } = await import('../src/node/dht-cache.js').catch(() => ({}))
@@ -145,6 +147,11 @@ test('network: relayThrough pre-decoded Buffer[], deferRandomPunch, and empty re
 
   assert.equal(node.swarm.dht._deferRandomPunch, true, 'deferRandomPunch: true reaches HyperDHT')
   assert.equal(
+    nodeEmpty.swarm.dht._deferRandomPunch,
+    false,
+    'without a relay, randomized-NAT punches are not deferred (HyperDHT would abort them)'
+  )
+  assert.equal(
     nodeEmpty.swarm.relayThrough,
     null,
     'empty relayThrough leaves swarm.relayThrough null'
@@ -158,12 +165,18 @@ test('storage: Corestore { suspend: true }, Hypercore.SMALL_WANTS enabled, and f
     life: { closing: false, suspended: false },
     undo: []
   }
-  const storage = await createStorage(ctx)
+  const opened = []
+  const open = (...args) => {
+    opened.push(args[2])
+    return openCorestore(...args)
+  }
+  const storage = await createStorage(ctx, { open })
   t.after(async () => {
     await storage.store.close().catch(() => {})
   })
 
-  assert.equal(storage.store.shouldSuspend, true, 'Corestore opened with { suspend: true }')
+  // Corestore suspends by default except on Android, so check the option itself, not shouldSuspend.
+  assert.deepEqual(opened, [{ suspend: true }], 'Corestore opened with { suspend: true }')
   const wants = require('hypercore/lib/wants.js')
   assert.equal(wants.WANT_BATCH, 4096, 'Hypercore.SMALL_WANTS is enabled (WANT_BATCH = 4096)')
   assert.equal(typeof storage.flushWal, 'function', 'storage exposes flushWal()')
@@ -173,6 +186,15 @@ test('storage: Corestore { suspend: true }, Hypercore.SMALL_WANTS enabled, and f
   await core.append(b4a.from('wal-block'))
   await storage.flushWal()
   await core.close()
+
+  // A failed WAL sync must reach the caller, so a close that could not sync is not reported as clean.
+  const db = storage.coreStorage.db
+  const flushWAL = db.flushWAL
+  db.flushWAL = async () => {
+    throw new Error('wal sync failed')
+  }
+  await assert.rejects(() => storage.flushWal(), /wal sync failed/)
+  db.flushWAL = flushWAL
 })
 
 test('core-watch: weak anomaly monitor observes cores without pinning them and cleans up on unwatch', async (t) => {
@@ -486,6 +508,102 @@ test('lifecycle: resume() mirrors suspend() and close() isolates sibling errors 
   )
 })
 
+test('core-watch: a core reopened while its old monitor closes gets a new monitor', () => {
+  assert.equal(
+    typeof attachCoreAnomalyWatch,
+    'function',
+    'core-watch exports attachCoreAnomalyWatch'
+  )
+  let onCore = null
+  const opened = []
+  const store = {
+    watch(fn) {
+      onCore = fn
+    },
+    get() {
+      const session = new EventEmitter()
+      session.closing = null
+      session.closed = false
+      session.ready = async () => {}
+      session.close = async () => {}
+      opened.push(session)
+      return session
+    }
+  }
+  attachCoreAnomalyWatch({ storage: { store }, life: { closing: false } })
+  const raw = { key: b4a.alloc(32, 7), discoveryKey: b4a.alloc(32, 8) }
+
+  onCore(raw)
+  onCore(raw)
+  assert.equal(opened.length, 1, 'one monitor per open core')
+
+  opened[0].closing = Promise.resolve()
+  onCore(raw)
+  assert.equal(opened.length, 2, 'the reopened core gets a monitor while the old one is closing')
+
+  opened[0].emit('close')
+  onCore(raw)
+  assert.equal(opened.length, 2, 'the old monitor closing does not drop the new one')
+})
+
+function minimalLifecycleCtx(order, store) {
+  const step = (name) => () => {
+    order.push(name)
+  }
+  return {
+    life: { closing: false, suspended: false },
+    identity: { lockVault() {} },
+    storage: { flushWal: async () => order.push('flushWal'), store },
+    net: {
+      flushDhtCache: step('flushDhtCache'),
+      swarm: { suspend: async () => order.push('swarm.suspend'), resume: step('swarm.resume') },
+      close: step('net.close')
+    },
+    replication: { destroy: step('replication.destroy') },
+    search: { suspend() {}, close() {} },
+    magnetIndex: { suspend() {}, close() {} },
+    account: { suspend: step('account.suspend'), resume: step('account.resume'), close() {} },
+    blobs: { suspend: step('blobs.suspend'), resume: step('blobs.resume'), close() {} },
+    meta: { close() {} },
+    pairing: { close() {} },
+    sources: { close() {} },
+    channel: { close() {} }
+  }
+}
+
+test('lifecycle: a half-done store suspend is rolled back, or left for resume() to reopen', async () => {
+  assert.equal(typeof createLifecycle, 'function', 'lifecycle exports createLifecycle')
+  const order = []
+  let resumeFails = false
+  const store = {
+    async suspend() {
+      order.push('store.suspend')
+      throw new Error('flock release failed')
+    },
+    async resume() {
+      order.push('store.resume')
+      if (resumeFails) throw new Error('reopen failed')
+    },
+    async close() {}
+  }
+  const ctx = minimalLifecycleCtx(order, store)
+  const lc = createLifecycle(ctx)
+
+  await assert.rejects(() => lc.suspend(), /flock release failed/)
+  assert.ok(order.includes('store.resume'), 'the failed suspend reopens the store at once')
+  assert.equal(ctx.life.suspended, false, 'the rolled-back store is not suspended')
+
+  order.length = 0
+  resumeFails = true
+  await assert.rejects(() => lc.suspend(), /flock release failed/)
+  assert.equal(ctx.life.suspended, true, 'a store that could not be reopened stays suspended')
+  resumeFails = false
+  order.length = 0
+  await lc.resume()
+  assert.equal(order[0], 'store.resume', 'the next resume() reopens the store')
+  assert.equal(ctx.life.suspended, false)
+})
+
 test('network: swarm.on(connection) closing guard destroys late inbound connections without attaching replication', async (t) => {
   const testnet = await createTestnet(2)
   const dir = makeTmpDir('pt-closing-guard-', t)
@@ -559,7 +677,30 @@ test('blobs: targeted compactClearedRange succeeds cleanly on a cleared core blo
 
   await core.clear(0, 8)
   assert.equal(typeof node.compactClearedRange, 'function', 'node exposes compactClearedRange')
+  const db = node.store.storage.db
+  const compacted = []
+  const compactRange = db.compactRange
+  db.compactRange = function (start, end, opts) {
+    compacted.push({ start, end })
+    return compactRange.call(this, start, end, opts)
+  }
   const res = await node.compactClearedRange(core, 0, 8)
+  db.compactRange = compactRange
+  const info = await node.store.storage.getInfo(core.discoveryKey, {
+    auth: false,
+    head: false,
+    hints: false
+  })
+  const dataPointer = info.core.dataPointer
+  assert.equal(compacted.length, 1, 'RocksDB compaction ran once')
+  assert.ok(
+    b4a.equals(compacted[0].start, b4a.from(storageKeys.core.block(dataPointer, 0))),
+    'compaction starts at the first cleared block'
+  )
+  assert.ok(
+    b4a.equals(compacted[0].end, b4a.from(storageKeys.core.block(dataPointer, 8))),
+    'compaction stops at the end of the cleared range, before the live blocks'
+  )
   assert.equal(typeof res.beforeBytes, 'number')
   assert.equal(typeof res.afterBytes, 'number')
   assert.ok(res.reclaimedBytes >= 0)
@@ -573,6 +714,57 @@ test('blobs: targeted compactClearedRange succeeds cleanly on a cleared core blo
   const blk8 = await core.get(8)
   assert.ok(b4a.equals(blk8, payload), 'untouched block content verified byte-for-byte')
   await core.close()
+})
+
+test('blob-server: a request still resolving when suspend() starts gets 503, not a stream', async (t) => {
+  const dir = makeTmpDir('pt-blob-srv-race-', t)
+  const cs = new CoreStorage(join(dir, 'corestore'))
+  const store = new Corestore(cs, { suspend: true })
+  await store.ready()
+  const core = store.get({ name: 'race' })
+  await core.ready()
+  await core.append([b4a.alloc(1024, 1), b4a.alloc(1024, 2)])
+  await core.close()
+
+  let resolving = null
+  const resolveStarted = new Promise((resolve) => {
+    resolving = resolve
+  })
+  let release = null
+  const gate = new Promise((resolve) => {
+    release = resolve
+  })
+  const srv = createBlobRangeServer(store, {
+    port: 0,
+    token: null,
+    resolve: async (key) => {
+      resolving()
+      await gate
+      return { key }
+    }
+  })
+  await srv.listen()
+  t.after(async () => {
+    await srv.close().catch(() => {})
+  })
+
+  assert.equal(typeof srv.suspend, 'function', 'blob server exposes suspend()')
+  const link = srv.getLink(core.key, {
+    host: '127.0.0.1',
+    blob: { blockOffset: 0, blockLength: 2, byteOffset: 0, byteLength: 2048 }
+  })
+  const status = new Promise((resolve, reject) => {
+    http
+      .get(link, (res) => {
+        res.resume()
+        res.once('end', () => resolve(res.statusCode))
+      })
+      .once('error', reject)
+  })
+  await resolveStarted
+  await srv.suspend()
+  release()
+  assert.equal(await status, 503, 'the stream does not start after suspend() began')
 })
 
 test('blob-server: suspend() drops idle sockets and returns 503 while suspended; resume() restores serving', async (t) => {

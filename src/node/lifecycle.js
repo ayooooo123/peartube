@@ -31,11 +31,21 @@ export function createLifecycle(ctx) {
       if (ctx.life.closing || ctx.life.suspended) return
       ctx.life.suspended = true
       ctx.net.flushDhtCache?.()
-      await ctx.storage.flushWal?.()
+      // A failed WAL sync is logged, not fatal: parking RocksDB and the flock before the OS deadline matters more.
+      await ctx.storage.flushWal?.().catch((err) => {
+        logger.warn('storage WAL sync before suspend failed:', err?.message || err)
+      })
       try {
         await ctx.storage.store.suspend()
       } catch (err) {
-        ctx.life.suspended = false
+        // A partial suspend (RocksDB parked, flock release failed) is rolled back. If the rollback fails, the store
+        // stays marked suspended so the next resume() reopens it.
+        try {
+          await ctx.storage.store.resume()
+          ctx.life.suspended = false
+        } catch (rollbackErr) {
+          logger.warn('store suspend rollback failed:', rollbackErr?.message || rollbackErr)
+        }
         throw err
       }
       ctx.search.suspend()

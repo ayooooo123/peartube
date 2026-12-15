@@ -119,7 +119,9 @@ export async function createNetwork(ctx) {
         maxParallel: 16,
         bootstrap,
         nodes: cachedNodes.length ? cachedNodes : undefined,
-        deferRandomPunch: true,
+        // Deferring random punches only waits when a relay can carry the handshake meanwhile; without one, HyperDHT
+        // aborts randomized-NAT punches for the first 20 s (hyperdht/lib/connect.js, roundPunch).
+        deferRandomPunch: Boolean(relayThrough?.length),
         port: dhtPort || [0, 0],
         firewall,
         keyPair: keyPair || undefined,

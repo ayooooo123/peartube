@@ -41,7 +41,8 @@ function countBitfieldPageBits(page, pageIndex, totalLength) {
   return count
 }
 
-export async function createStorage(ctx) {
+// `open` is a seam for tests that check the options the store is opened with.
+export async function createStorage(ctx, { open = openCorestore } = {}) {
   const { storage, worklet: isWorklet } = ctx.opts
   const csDir = join(storage, 'corestore')
   // The node owns its hypercore-storage so compaction and core lookups go through that instance, not Corestore internals.
@@ -64,17 +65,14 @@ export async function createStorage(ctx) {
         treeCache: { maxSize: 512 }
       }
     : undefined
-  const { store, coreStorage } = await openCorestore(csDir, storageOpts, { suspend: true })
+  const { store, coreStorage } = await open(csDir, storageOpts, { suspend: true })
   ctx.undo.push(() => store.close())
 
+  // Throws on failure: a close that could not sync the WAL is not a clean close (see lifecycle.close).
   async function flushWal() {
     if (coreStorage.closed) return
-    try {
-      if (typeof coreStorage.db?.flushWAL === 'function') await coreStorage.db.flushWAL()
-      else if (typeof coreStorage.flush === 'function') await coreStorage.flush()
-    } catch (err) {
-      logger.debug('storage flushWal failed:', err?.message || err)
-    }
+    if (typeof coreStorage.db?.flushWAL === 'function') await coreStorage.db.flushWAL()
+    else if (typeof coreStorage.flush === 'function') await coreStorage.flush()
   }
   async function usage() {
     if (ctx.life.closing || coreStorage.closed || !coreStorage.db) return null

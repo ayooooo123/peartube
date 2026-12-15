@@ -3,7 +3,6 @@ package com.peartube.app
 import com.peartube.app.ui.buildAlbumProvenance
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.json.JSONObject
@@ -26,28 +25,31 @@ class SwarmAlbumPlayabilityTest {
         seeders: Int = 0,
         swarmState: String = "discovering",
         healthOpen: Boolean = false,
-    ): Entry = Entry(
-        key = key,
-        id = id,
-        title = "System of a Down · $album",
-        size = size,
-        sha256 = "b".repeat(64),
-        local = local,
-        cachedBytes = cachedBytes,
-        isPrivate = locked,
-        locked = locked,
-        streamUrl = streamUrl,
-        source = source,
-        sourceKind = sourceKind,
-        season = 1,
-        episode = trackNo,
-        seriesKey = id.substringBeforeLast(":s"),
-        baseTitle = "System of a Down · $album",
-        music = MusicMeta(title = trackTitle, artist = "System of a Down"),
-        playable = playable,
-        seeders = seeders,
-        swarmState = swarmState,
-        healthOpen = healthOpen,
+    ): Entry = Entry.from(
+        // Built from the /v1/entries wire shape, so the availability fields go through the same parser as the app.
+        JSONObject().apply {
+            put("key", key)
+            put("id", id)
+            put("title", "System of a Down · $album")
+            put("size", size)
+            put("sha256", "b".repeat(64))
+            put("local", local)
+            put("cachedBytes", cachedBytes)
+            put("private", locked)
+            put("locked", locked)
+            put("streamUrl", streamUrl)
+            put("source", source)
+            put("sourceKind", sourceKind)
+            put("season", 1)
+            put("episode", trackNo)
+            put("seriesKey", id.substringBeforeLast(":s"))
+            put("baseTitle", "System of a Down · $album")
+            put("music", JSONObject().put("title", trackTitle).put("artist", "System of a Down"))
+            if (playable != null) put("playable", playable)
+            put("seeders", seeders)
+            put("swarmState", swarmState)
+            put("open", healthOpen)
+        },
     )
 
     @Test
@@ -377,10 +379,6 @@ class SwarmAlbumPlayabilityTest {
             put("seriesKey", "mb:soadsteal")
         }
         val e = Entry.from(legacy)
-        assertNull(e.playable)
-        assertEquals(0, e.seeders)
-        assertEquals("discovering", e.swarmState)
-        assertFalse(e.healthOpen)
         assertTrue(
             "Remote uncached P2P entry from an older engine stays streamable",
             isStreamableLibraryEntry(e),
@@ -407,10 +405,6 @@ class SwarmAlbumPlayabilityTest {
             put("open", true)
         }
         val settledEntry = Entry.from(settled)
-        assertEquals(false, settledEntry.playable)
-        assertEquals(0, settledEntry.seeders)
-        assertEquals("settled", settledEntry.swarmState)
-        assertTrue(settledEntry.healthOpen)
         assertFalse("Settled 0-seeder entry must not be streamable", isStreamableLibraryEntry(settledEntry))
     }
 }

@@ -37,11 +37,11 @@ No paid Apple Developer membership, JIT entitlement, raw multicast entitlement, 
   node ios/e2e.mjs --simulator <simulator-UDID> [--lan]
   node ios/e2e.mjs --device <iPhone-UDID> --team <Personal-Team-ID> --lan
   ```
-  For account-free first-run tests against a remote fixture host (`node ios/first-run-network.mjs film.mp4 --serve <host-IPv4>`, copying its JSON line to `ios/build/private-e2e/fixture.json`), run under `/usr/bin/lockf /tmp/mac-heavy.lock`:
+  For account-free first-run tests against a remote fixture host (`node ios/first-run-network.mjs film.mp4 --serve <host-IPv4>`, copying its JSON line to `ios/build/private-e2e/fixture.json`), run `node ios/project.mjs` again after copying the fixture (the project includes it only if it exists at generation time), then run under `/usr/bin/lockf /tmp/mac-heavy.lock`:
   ```sh
   /usr/bin/lockf /tmp/mac-heavy.lock xcodebuild -project ios/PearTube.xcodeproj \
     -scheme PearTube -destination 'platform=iOS Simulator,id=<simulator-UDID>' \
     -derivedDataPath ios/build/simulator -parallel-testing-enabled NO \
     -only-testing:PearTubeUITests/FirstRunTests -resultBundlePath ios/build/FirstRun.xcresult test
   ```
-  Keep raw XCTest bundles, fixture keys, and pairing-code screenshots out of exported evidence.
+  Check that all three `FirstRunTests` ran and none was skipped. Stop the fixture with Ctrl-C, shut down the simulator, and remove the copied JSON. Keep raw XCTest bundles, fixture keys, and pairing-code screenshots out of exported evidence.

@@ -60,14 +60,50 @@ cd dist-wasm-demo && npx wrangler pages deploy . --project-name peartube-wasm-de
 
 > **Cloudflare `workerd` #6830 gotcha:** `HEAD` over HTTP/3 can drop `Content-Length`. Verify both `GET` and `HEAD`, comparing `curl --http2 -sSI` vs `curl --http3 -sSI` if `HEAD` lacks `Content-Length`.
 
+Run every check before sharing the demo:
+
 ```sh
 BASE="https://<your-domain>"
-curl -sS -H 'Accept-Encoding: br' "$BASE/assets/peartube_web_lite.wasm" -o /tmp/lite.wasm.br
-cmp /tmp/lite.wasm.br web/assets/peartube_web_lite.wasm.br && rm -f /tmp/lite.wasm.br
-curl -sSD - -o /dev/null -H 'Accept-Encoding: br;q=0, gzip;q=1' "$BASE/assets/peartube_web_lite.wasm" | grep -iE '^(http/|content-encoding|content-length|vary)'
-curl -sSD - -o /dev/null -H 'Accept-Encoding;' -H 'Accept-Encoding: ' "$BASE/assets/peartube_web_lite.wasm" | grep -iE '^(http/|content-encoding|vary)'
-curl -sSD - -o /dev/null -H 'Accept-Encoding: br' "$BASE/assets/peartube_web_lite.wasm?v=test" | grep -i '^cache-control'
+
+# 1. GET headers + exact compressed-wire SHA-256 AND decompressed WASM SHA-256 (lite)
+#    Expected headers: HTTP/2 200, content-encoding: br, content-type: application/wasm, content-length = size of web/assets/peartube_web_lite.wasm.br
+curl -sSD - -o /tmp/lite.wasm.br -H 'Accept-Encoding: br' "$BASE/assets/peartube_web_lite.wasm" \
+  | grep -iE '^(http/|content-type|content-encoding|content-length|cache-control|vary)'
+sha256sum /tmp/lite.wasm.br web/assets/peartube_web_lite.wasm.br
+brotli -dc /tmp/lite.wasm.br | sha256sum && sha256sum web/assets/peartube_web_lite.wasm
+
+# 2. HEAD parity check (verify status, matching representation headers, and 0-byte body;
+#    if Content-Length is missing on HEAD, compare `curl --http2 -sSI` vs `curl --http3 -sSI` per workerd#6830)
+curl -sSI -H 'Accept-Encoding: br' "$BASE/assets/peartube_web_lite.wasm" \
+  | grep -iE '^(http/|content-type|content-encoding|content-length|cache-control|vary)'
+curl -sS --head -H 'Accept-Encoding: br' "$BASE/assets/peartube_web_lite.wasm" -o /dev/null -w 'head_body_bytes=%{size_download}\n'
+
+# 3. GET exact compressed-wire SHA-256 AND decompressed WASM SHA-256 (full)
+curl -sS -H 'Accept-Encoding: br' "$BASE/assets/peartube_web.wasm" -o /tmp/full.wasm.br
+sha256sum /tmp/full.wasm.br web/assets/peartube_web.wasm.br
+brotli -dc /tmp/full.wasm.br | sha256sum && sha256sum web/assets/peartube_web.wasm
+
+# 4. RFC 9110 q=0 rejection check: br;q=0, gzip -> MUST return content-encoding: gzip (size of the .wasm.gz sibling), NOT br
+curl -sSD - -o /dev/null -H 'Accept-Encoding: br;q=0, gzip;q=1' "$BASE/assets/peartube_web_lite.wasm" \
+  | grep -iE '^(http/|content-type|content-encoding|content-length|vary)'
+
+# 5. Explicitly empty Accept-Encoding -> MUST return uncompressed identity (no content-encoding: br/gzip)
+curl -sSD - -o /dev/null -H 'Accept-Encoding;' -H 'Accept-Encoding: ' "$BASE/assets/peartube_web_lite.wasm" \
+  | grep -iE '^(http/|content-type|content-encoding|content-length|vary)'
+
+# 6. Versioned ?v= URL -> MUST include immutable; unversioned -> MUST NOT include immutable
+curl -sSD - -o /dev/null -H 'Accept-Encoding: br' "$BASE/assets/peartube_web_lite.wasm?v=test" \
+  | grep -iE '^cache-control'
+rm -f /tmp/lite.wasm.br /tmp/full.wasm.br
 ```
+
+### Browser and functional checks
+
+- [ ] Open `https://<your-domain>/demo/` in Chrome, Safari, and Firefox with DevTools Network tab open (Disable cache checked).
+- [ ] Confirm `peartube_web_lite.wasm` shows `Content-Encoding: br`, `200`, an encoded payload the size of `web/assets/peartube_web_lite.wasm.br`, and `peartube_web.wasm` is **NOT** fetched on page load.
+- [ ] Drop a local `.mkv` (H.264/HEVC + AC-3/DTS/TrueHD + SRT/PGS + chapters): verify instant playback, the `lite · … br` pill stays green, HUD preserves `0 SW video decoders`, shows MSE HW + Rust/WASM audio + open/seek timing, and zero network requests leave the browser for the local file.
+- [ ] Drop a local `.avi` or Vorbis clip: verify live `lite -> full` lazy upgrade (`peartube_web.wasm` fetched on demand, HUD updates to `full · … br / … raw (lazy)`).
+- [ ] Verify mobile Safari / iOS Safari inline playback (`playsinline`, `muted` video + Web Audio unlock button).
 
 ## Optional: Externally Hosted Sample Clips
 

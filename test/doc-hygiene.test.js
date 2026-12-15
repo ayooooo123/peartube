@@ -53,7 +53,14 @@ const ALLOWED_IMAGE_PATHS = [
   /^desktop\/assets\//
 ]
 
-const REPO_AUTHORED_DOCS = ['README.md', 'ios/README.md', 'tvos/README.md', 'web/demo/DEPLOY.md']
+// Every tracked guide outside vendored code and GitHub templates; AGENTS.md must link each one.
+const REPO_AUTHORED_DOCS = listRepoFiles().filter(
+  (rel) =>
+    rel.endsWith('.md') &&
+    rel !== 'AGENTS.md' &&
+    !rel.startsWith('.github/') &&
+    !rel.split('/').includes('vendor')
+)
 
 test('repo tracks no plan/archive/doc-bloat directories or PR screenshots', () => {
   const files = listRepoFiles()

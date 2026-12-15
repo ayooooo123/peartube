@@ -1,97 +1,109 @@
-// A publisher removes songs that a follower has just streamed. The follower still holds each blob core open, so it
-// asks the publisher for that core again while the publisher deletes it. The publisher must stay up, remove the songs,
-// and the songs must leave the follower's library. Each removal is one chance to hit the purge window, so four songs
-// make a missed window on a broken build very unlikely.
+// A publisher removes a song that a follower has streamed. The follower still holds the blob core, so it asks the
+// publisher for that core again while the publisher deletes it. If the publisher opens the core during the delete,
+// the new core reads a half-deleted header, Hypercore throws a TypeError for it, and the relay process stops. The test
+// pauses the publisher's storage delete so the follower's request always arrives inside that window.
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { randomBytes } from 'node:crypto'
-import { createServer } from 'node:http'
+import { mkdtempSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { Readable } from 'node:stream'
 import { setTimeout as delay } from 'node:timers/promises'
-import { startRelay, startTestnet } from './e2e_unified/lib/relay-harness.mjs'
-import { waitFor } from './e2e_unified/lib/assertions.mjs'
+import b4a from 'b4a'
+import createTestnet from 'hyperdht/testnet.js'
+import hypercoreCrypto from 'hypercore-crypto'
+import { createNode } from '../src/index.js'
 
-const NAMES = ['followeda', 'followedb', 'followedc', 'followedd']
-const IDS = NAMES.map((name) => `music:${name}`)
+const ID = 'music:followedremove'
+const tmp = (label) => mkdtempSync(join(tmpdir(), `peartube-followed-remove-${label}-`))
+
+async function until(fn, ms, label) {
+  const end = Date.now() + ms
+  for (;;) {
+    const value = await fn()
+    if (value) return value
+    if (Date.now() > end) throw new Error(`timed out: ${label}`)
+    await delay(100)
+  }
+}
 
 test(
-  'remove after a follower streamed the songs: the publisher stays up',
-  { timeout: 180_000 },
+  'remove after a follower streamed the song: the publisher never opens the core it deletes',
+  { timeout: 120_000 },
   async (t) => {
-    const songs = new Map(NAMES.map((name) => [`/${name}.mp3`, randomBytes(512 * 1024)]))
-    const media = createServer((req, res) => {
-      const song = songs.get(req.url)
-      if (!song) return res.writeHead(404).end()
-      res.writeHead(200, { 'content-type': 'audio/mpeg', 'content-length': song.length })
-      res.end(song)
-    })
-    await new Promise((resolve) => media.listen(0, '127.0.0.1', resolve))
-    const testnet = await startTestnet(3)
-    const [publisher, follower] = await Promise.all([
-      startRelay({ bootstrap: testnet.bootstrap }),
-      startRelay({ bootstrap: testnet.bootstrap })
-    ])
+    const testnet = await createTestnet(3)
+    const pub = await createNode({ storage: tmp('pub'), bootstrap: testnet.bootstrap })
+    const viewer = await createNode({ storage: tmp('viewer'), bootstrap: testnet.bootstrap })
+    let release = () => {}
     t.after(async () => {
-      await Promise.all([publisher.close(), follower.close()])
-      await new Promise((resolve) => media.close(resolve))
-      await testnet.close()
+      release()
+      await viewer.close().catch(() => {})
+      await pub.close().catch(() => {})
+      await testnet.destroy()
     })
-    const entries = async (relay) => (await relay.apiJson('/v1/entries')).data.results
-    const alive = (what) => (err) =>
-      assert.fail(`publisher ${what}: ${err.message}\n${publisher.logs.slice(-10).join('\n')}`)
 
-    for (const name of NAMES) {
-      const job = await publisher.apiJson('/v1/acquire', {
-        method: 'POST',
-        body: {
-          id: `music:${name}`,
-          title: name,
-          source: { url: `http://127.0.0.1:${media.address().port}/${name}.mp3` }
-        }
-      })
-      assert.equal(job.status, 200, job.text)
-      await waitFor(
-        async () => (await publisher.apiJson('/v1/jobs/' + job.data.jobId)).data?.status === 'done',
-        { timeoutMs: 30_000, label: `${name} stored on the publisher` }
-      )
-    }
-    const channel = (await publisher.apiJson('/v1/status')).data.channel
-    await follower.apiJson('/v1/sources', {
-      method: 'POST',
-      body: { key: channel, kind: 'channel' }
-    })
-    const followed = await waitFor(
-      async () => {
-        const list = (await entries(follower)).filter((e) => IDS.includes(e.id))
-        return list.length === IDS.length && list
-      },
-      { timeoutMs: 60_000, intervalMs: 250, label: 'the songs in the follower library' }
+    const song = randomBytes(256 * 1024)
+    const published = await pub.publish({ id: ID, title: 'Followed Remove' }, Readable.from([song]))
+    const channel = pub.status().channel
+    await viewer.addSource(channel)
+    await until(
+      async () => (await viewer.search(ID)).length === 1,
+      30_000,
+      'the follower syncs the song'
     )
-    for (const entry of followed) {
-      const streamed = await fetch(follower.url + '/v1/blob?' + entry.streamUrl.split('?')[1])
-      const want = songs.get(`/${entry.id.slice('music:'.length)}.mp3`)
-      assert.ok(
-        Buffer.from(await streamed.arrayBuffer()).equals(want),
-        `the follower streams all of ${entry.id}`
-      )
+    const streamed = await viewer.blobCore(published.blobs, { sourceKey: channel })
+    const first = await streamed.get(0, { timeout: 30_000 })
+    assert.ok(b4a.equals(first, song.subarray(0, first.length)), 'the follower streams the song')
+
+    // Pause the publisher's storage delete and record every storage lookup of the song's core while it waits.
+    const storage = pub.store.storage
+    const discHex = b4a.toString(
+      hypercoreCrypto.discoveryKey(b4a.from(published.blobs, 'hex')),
+      'hex'
+    )
+    const gate = new Promise((resolve) => {
+      release = resolve
+    })
+    let deleting = null
+    const reached = new Promise((resolve) => {
+      deleting = resolve
+    })
+    let paused = false
+    const lookups = []
+    const deleteCore = storage.deleteCore
+    storage.deleteCore = async function (ptr) {
+      storage.deleteCore = deleteCore
+      paused = true
+      deleting()
+      await gate
+      paused = false
+      return deleteCore.call(this, ptr)
+    }
+    for (const method of ['hasCore', 'resumeCore']) {
+      const original = storage[method]
+      storage[method] = function (discoveryKey, ...rest) {
+        if (paused && discoveryKey && b4a.toString(discoveryKey, 'hex') === discHex)
+          lookups.push(method)
+        return original.call(this, discoveryKey, ...rest)
+      }
     }
 
-    const removed = await publisher
-      .apiJson('/v1/entries/remove', { method: 'POST', body: { ids: IDS } })
-      .catch(alive('dropped the remove'))
-    assert.equal(removed.status, 200, removed.text)
-    assert.equal(removed.data.removed.length, IDS.length)
-    // The follower asks for the deleted cores again after the remove returns; the publisher must survive that too.
-    await delay(2000)
-    const status = await publisher.apiJson('/v1/status').catch(alive('died after the remove'))
-    assert.equal(status.status, 200)
-    assert.equal(
-      (await entries(publisher)).some((e) => IDS.includes(e.id)),
-      false
+    const [{ key }] = await pub.search(ID)
+    const removing = pub.remove(key)
+    await reached
+    // The follower still holds the core and asks for it again once the publisher's copy closes.
+    await delay(1500)
+    const seen = [...lookups]
+    release()
+    await removing
+
+    assert.deepEqual(seen, [], 'the publisher opened the core it was deleting')
+    assert.equal((await pub.search(ID)).length, 0, 'the song leaves the publisher')
+    await until(
+      async () => (await viewer.search(ID)).length === 0,
+      30_000,
+      'the song leaves the follower'
     )
-    await waitFor(async () => !(await entries(follower)).some((e) => IDS.includes(e.id)), {
-      timeoutMs: 30_000,
-      intervalMs: 250,
-      label: 'the removed songs to leave the follower library'
-    })
   }
 )

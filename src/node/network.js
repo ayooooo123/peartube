@@ -228,6 +228,7 @@ export async function createNetwork(ctx) {
     next.on('peer-topic', (conn, topic) => {
       ctx.replication.grantTopicsOnConn(conn, [topic])
     })
+    topics.attachLan(next)
     try {
       await next.ready()
     } catch (err) {

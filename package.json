@@ -146,7 +146,7 @@
     "hrpc": "^4.3.2",
     "hyperbee2": "^2.22.0",
     "hyperblobs": "^2.13.0",
-    "hypercore": "github:ayooooo123/hypercore#8655d9f791d845930abde2012ede349dcf288cb3",
+    "hypercore": "github:ayooooo123/hypercore#7d69eaf3e3a4350cf0fd84e2b2983e498fced7e7",
     "hypercore-byte-stream": "2.0.4",
     "hypercore-crypto": "^3.7.0",
     "hypercore-stats": "^2.5.2",

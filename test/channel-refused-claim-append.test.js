@@ -128,3 +128,17 @@ test('a bounded write gives its reason on time while the owner record is slow to
     `the write ended as: ${outcome?.message ?? outcome}`
   )
 })
+
+// The acquirer's own bound (20 s) is longer than the owner read takes here. The read ending the write first (a 5 s
+// timeout) never sent the claim and gave the job a generic error instead of the reason.
+test('a bounded write longer than a slow owner read ends with the reason, not the read', async (t) => {
+  const { node, op } = await seedHolder(t)
+  const reads = slowOwnerRecord(t)
+  const outcome = await settle(node.append(op, { unadmittedWaitMs: 7_000 }), 9_000)
+  assert.ok(reads() > 0, 'the write read the owner record')
+  assert.equal(
+    outcome?.code,
+    'CHANNEL_NOT_WRITABLE',
+    `the write ended as: ${outcome?.message ?? outcome}`
+  )
+})

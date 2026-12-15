@@ -426,22 +426,21 @@ export async function createChannel(ctx) {
             if (ctx.blobs.isRetiredOwned?.(op.blobs)) {
               throw new Error('Blob core was retired before announcement')
             }
-            return appendUnlocked(op, bounded)
+            return appendUnlocked(op)
           })
-        : appendUnlocked(op, bounded)
+        : appendUnlocked(op)
     const landing = started.then((res) => (res?.landing ? res.landing : res))
     return bounded ? boundAdmission(landing, unadmittedWaitMs, () => channel.writable) : landing
   }
 
-  async function appendUnlocked(op, bounded) {
+  async function appendUnlocked(op) {
     usePrimaryChannel = true
     ctx.net.joinOverlayTopic(`channel:${primaryKey}`, channel.key, channel.discoveryKey)
     const writerHex = b4a.toString(channel.local.key, 'hex')
-    // Only a bounded caller fails on an owner record this view cannot read in time; a claim op must not.
-    const readOpts = bounded ? { timeout: VIEW_READ_TIMEOUT_MS } : undefined
+    // No read timeout: a slow owner record must not end the write. A bounded caller's wait covers this read too.
     const ownerRec =
       !channel.writable && ctx.identity.idVault
-        ? await channel.view.get(b4a.from('meta/owner'), readOpts)
+        ? await channel.view.get(b4a.from('meta/owner'))
         : null
     const idVault = ctx.identity.idVault
     const canClaim = Boolean(

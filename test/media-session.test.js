@@ -50,14 +50,38 @@ async function createSeededBlob(t, blobSpecEncoding, size = 1_400_000) {
 }
 
 // One replication stream between two stores whose writer-to-reader half can be cut: the reader keeps the peer, as the
-// Pi kept a silent LAN UDX stream to the relay open, but no block arrives over it.
-function joinStores(writer, reader) {
+// Pi kept a silent LAN UDX stream to the relay open, but no block arrives over it. With `trickle`, the half forwards
+// sliceBytes every everyMs, and counts them on the reader's raw stream as UDX counts the bytes of each packet.
+function joinStores(writer, reader, { trickle = null } = {}) {
   let cut = false
   const a = writer.replicate(true)
   const b = reader.replicate(false)
+  const slices = []
+  let timer = null
   const gate = new Transform({
     transform(data, cb) {
-      if (!cut) this.push(data)
+      if (cut) return cb()
+      if (!trickle) {
+        this.push(data)
+        return cb()
+      }
+      for (let i = 0; i < data.byteLength; i += trickle.sliceBytes)
+        slices.push(data.subarray(i, i + trickle.sliceBytes))
+      timer ??= setInterval(() => {
+        const slice = slices.shift()
+        if (!slice) {
+          clearInterval(timer)
+          timer = null
+          return
+        }
+        // b is the raw stream under the reader's NoiseSecretStream (peer.stream.rawStream).
+        b.bytesReceived = (b.bytesReceived || 0) + slice.byteLength
+        gate.push(slice)
+      }, trickle.everyMs)
+      cb()
+    },
+    destroy(cb) {
+      clearInterval(timer)
       cb()
     }
   })
@@ -71,14 +95,14 @@ function joinStores(writer, reader) {
   return { readerSide: b, cut: () => (cut = true) }
 }
 
-async function createReaderOf(t, writer, hex) {
+async function createReaderOf(t, writer, hex, linkOpts) {
   const dir = mkdtempSync(join(tmpdir(), 'peartube-media-reader-'))
   const reader = new Corestore(dir)
   t.after(async () => {
     await reader.close()
     rmSync(dir, { recursive: true, force: true })
   })
-  const link = joinStores(writer, reader)
+  const link = joinStores(writer, reader, linkOpts)
   const core = reader.get({ key: b4a.from(hex, 'hex') })
   await core.ready()
   await core.update({ wait: true })
@@ -338,6 +362,41 @@ test('media session closes a connection that stops delivering blocks, so the rea
   deadline.abort()
   assert.equal(outcome, 'done', 'a read on a silent connection must finish over a fresh one')
   assert.equal(joins, 2)
+  assert.ok(b4a.equals(b4a.concat(received), payload))
+})
+
+test('media session keeps a slow connection that still delivers a block packet by packet', async (t) => {
+  const { blobSpecEncoding, createMediaSessionManager } = await loadMediaSession()
+  const { store: writer, hex, blobSpec, payload } = await createSeededBlob(t, blobSpecEncoding)
+  // About 400 KiB/s: one 512 KiB block takes over a second, far past stallMs, yet bytes arrive all the time.
+  const { reader, link } = await createReaderOf(t, writer, hex, {
+    trickle: { sliceBytes: 16 * 1024, everyMs: 40 }
+  })
+  let closed = false
+  link.readerSide.once('close', () => (closed = true))
+
+  const mgr = createMediaSessionManager({
+    getStore: () => reader.session(),
+    resolveBlob: async (keyBuf) => ({ key: keyBuf, active: true }),
+    stallMs: 300
+  })
+  t.after(() => mgr.abortAll())
+  const opened = await mgr.open({ kind: 'p2p', key: 'slow', blobs: hex, blobSpec, purpose: 'play' })
+  const received = []
+  const read = mgr.readStream(
+    { handle: opened.handle, offset: 0, length: payload.byteLength },
+    async (ch) => {
+      received.push(ch)
+    }
+  )
+  const deadline = new AbortController()
+  const outcome = await Promise.race([
+    read.then(() => 'done'),
+    sleep(20_000, 'still waiting', { signal: deadline.signal }).catch(() => 'cancelled')
+  ])
+  deadline.abort()
+  assert.equal(closed, false, 'a slow link that still delivers must not be closed')
+  assert.equal(outcome, 'done')
   assert.ok(b4a.equals(b4a.concat(received), payload))
 })
 

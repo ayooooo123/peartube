@@ -1,0 +1,121 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { EventEmitter } from 'node:events'
+import { existsSync } from 'node:fs'
+import { join } from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+import b4a from 'b4a'
+import { CAST } from '../spec/protocols.js'
+
+const ROOT = fileURLToPath(new URL('..', import.meta.url))
+
+async function loadStallGuard() {
+  const modPath = join(ROOT, 'src/media-stall.js')
+  assert.ok(existsSync(modPath), 'expected src/media-stall.js to exist')
+  return (await import(pathToFileURL(modPath).href)).createStallGuard
+}
+
+// A peer of a Hypercore as the guard sees it: requests in flight, a connection with byte counters, and its channels.
+function fakePeer(keyByte, { inflight = 1, cast = false } = {}) {
+  const peer = {
+    inflight,
+    remotePublicKey: b4a.alloc(32, keyByte),
+    stream: {
+      rawBytesRead: 0,
+      rawStream: { bytesReceived: 0 },
+      destroyed: false,
+      destroy() {
+        this.destroyed = true
+      }
+    },
+    protomux: { opened: ({ protocol }) => cast && protocol === CAST.protocol }
+  }
+  return peer
+}
+
+function harness(t, createStallGuard, stallMs) {
+  let clock = 0
+  const guard = createStallGuard({ stallMs, now: () => clock })
+  const core = Object.assign(new EventEmitter(), { peers: [] })
+  const logs = []
+  const original = console.error
+  console.error = (line) => logs.push(String(line))
+  t.after(() => (console.error = original))
+  const w = guard.watch(core, { hex: 'ab'.repeat(32), position: () => 0 })
+  t.after(() => w.stop())
+  // Moves the clock in 100 ms steps, as the timer would check, calling each(t) first.
+  const runTo = (to, each = () => {}) => {
+    while (clock < to) {
+      clock += 100
+      each(clock)
+      w.check()
+    }
+  }
+  return { core, logs, runTo, block: (from) => core.emit('download', 0, 1024, from) }
+}
+
+test('the wait grows with the gap between blocks, so a slow read that still moves is not reset', async (t) => {
+  const createStallGuard = await loadStallGuard()
+  const { core, runTo, block } = harness(t, createStallGuard, 1000)
+  const peer = fakePeer(1)
+  core.peers.push(peer)
+  // Packets flow and a block completes every 2 s, so the wait becomes 3 x 2 s = 6 s. Then the connection goes silent.
+  for (let at = 2000; at <= 6000; at += 2000) {
+    runTo(at, () => (peer.stream.rawStream.bytesReceived += 1400))
+    block(peer)
+  }
+  runTo(6000 + 5000)
+  assert.equal(
+    peer.stream.destroyed,
+    false,
+    'no reset after 5 s of silence when blocks came every 2 s'
+  )
+  runTo(6000 + 6100)
+  assert.equal(peer.stream.destroyed, true, 'a reset once the silence passes 3 gaps')
+})
+
+test('a connection that receives packets is kept although no block completes', async (t) => {
+  const createStallGuard = await loadStallGuard()
+  const { core, runTo } = harness(t, createStallGuard, 1000)
+  const peer = fakePeer(1)
+  core.peers.push(peer)
+  // Packets of one large block arrive; the frame, and so rawBytesRead, completes only at the end.
+  runTo(5000, () => (peer.stream.rawStream.bytesReceived += 1400))
+  assert.equal(peer.stream.destroyed, false)
+})
+
+test('a connection that carries cast control or has no requests is kept; a wedged one is reset', async (t) => {
+  const createStallGuard = await loadStallGuard()
+  const { core, logs, runTo } = harness(t, createStallGuard, 1000)
+  const cast = fakePeer(1, { cast: true })
+  const idle = fakePeer(2, { inflight: 0 })
+  const wedged = fakePeer(3)
+  core.peers.push(cast, idle, wedged)
+  // The first report (1 s) finds the peers quiet for less than the wait; the next one (2 s) acts.
+  runTo(2100)
+  assert.equal(cast.stream.destroyed, false, 'closing the cast control link would end the cast')
+  assert.equal(idle.stream.destroyed, false)
+  assert.equal(wedged.stream.destroyed, true)
+  assert.match(logs.at(-1), /peer 01010101 .*kept: carries cast control/)
+  assert.match(logs.at(-1), /peer 02020202 .*kept: no requests/)
+  assert.match(logs.at(-1), /peer 03030303 .*reset 1\/4/)
+  assert.doesNotMatch(logs.join('\n'), /\d+\.\d+\.\d+\.\d+/, 'no peer address in the log')
+})
+
+test('a peer is reset at most 4 times, each wait twice the one before', async (t) => {
+  const createStallGuard = await loadStallGuard()
+  const { core, runTo } = harness(t, createStallGuard, 1000)
+  const resetAt = []
+  core.peers.push(fakePeer(9))
+  // Each reset closes the connection and discovery dials the same peer again on a fresh one.
+  runTo(40_000, (now) => {
+    if (!core.peers[0].stream.destroyed) return
+    resetAt.push(now - 100)
+    core.peers[0] = fakePeer(9)
+  })
+  assert.equal(resetAt.length, 4, `resets at ${resetAt}`)
+  const waits = resetAt.slice(1).map((at, i) => at - resetAt[i])
+  for (const [i, wait] of waits.entries()) {
+    assert.ok(wait >= 1000 * 2 ** (i + 1), `wait ${i + 1} was ${wait} ms`)
+  }
+})

@@ -1026,6 +1026,8 @@ data class ActiveExternalPlayback(
     val selectedQualityId: String = "",
     val discoverChapters: List<VideoChapter> = emptyList(),
     val discoverStoryboard: VideoStoryboard? = null,
+    /** Timed caption tracks of a Discover video, with URLs the app can open; empty in a privacy mode. */
+    val discoverCaptions: List<VideoSubtitleTrack> = emptyList(),
 ) {
     val isDiscoverVideo: Boolean
         get() = discoverUrl.isNotBlank()
@@ -9146,6 +9148,9 @@ class AppModel(private val app: Application) {
             selectedQualityId = activeQualityId,
             discoverChapters = watch.chapters,
             discoverStoryboard = watch.storyboard,
+            discoverCaptions = watch.subtitles.mapNotNull { track ->
+                resolveLoopbackStreamUrl(base, track.url).takeIf { it.isNotEmpty() }?.let { track.copy(url = it) }
+            },
         )
         return selectedEntry to session
     }

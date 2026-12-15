@@ -16,6 +16,10 @@ import {
   updateMetaSources
 } from './meta-http.js'
 import { isStoryboardSheetToken } from './discover-storyboard.js'
+import { withoutSubtitles } from './discover-video.js'
+
+// Relay paths the app opens over the HTTP bridge: streams and caption tracks.
+const BRIDGE_PATH = /^\/v1\/(?:external\/stream|discover\/stream|discover\/sub)\//
 
 function requireFeature(obj, label) {
   if (!obj) throw new Error(`${label} unavailable on this peer`)
@@ -25,9 +29,7 @@ function requireFeature(obj, label) {
 const VIRTUAL_IPC_ORIGIN = 'http://peartube.ipc'
 
 function hasProxyStreamPath(value) {
-  if (typeof value === 'string') {
-    return value.startsWith('/v1/external/stream/') || value.startsWith('/v1/discover/stream/')
-  }
+  if (typeof value === 'string') return BRIDGE_PATH.test(value)
   if (Array.isArray(value)) return value.some(hasProxyStreamPath)
   if (value && typeof value === 'object') {
     return Object.values(value).some(hasProxyStreamPath)
@@ -38,12 +40,7 @@ function hasProxyStreamPath(value) {
 function qualifyProxyStreamUrls(value, base) {
   const cleanBase = String(base || '').replace(/\/+$/, '')
   if (!cleanBase) return value
-  if (typeof value === 'string') {
-    if (value.startsWith('/v1/external/stream/') || value.startsWith('/v1/discover/stream/')) {
-      return `${cleanBase}${value}`
-    }
-    return value
-  }
+  if (typeof value === 'string') return BRIDGE_PATH.test(value) ? `${cleanBase}${value}` : value
   if (Array.isArray(value)) return value.map((item) => qualifyProxyStreamUrls(item, cleanBase))
   if (value && typeof value === 'object') {
     const out = {}
@@ -168,7 +165,8 @@ function buildHandlers(getState, { ensureHttpBridge = null, notify = null } = {}
     'discover.watch': async (params = {}) => {
       // Storyboards are optional clearnet egress: refuse them while a privacy mode is on.
       if (params?.storyboardOnly && isClearnetMetaBlocked(S())) return { storyboard: null }
-      const res = await requireFeature(S().discover, 'Discover').watch(params)
+      const watched = await requireFeature(S().discover, 'Discover').watch(params)
+      const res = isClearnetMetaBlocked(S()) ? withoutSubtitles(watched) : watched
       if (ensureHttpBridge && hasProxyStreamPath(res)) {
         const bridge = await ensureHttpBridge({ bindAll: false, needBlobServer: false })
         if (bridge?.url) return qualifyProxyStreamUrls(res, bridge.url)

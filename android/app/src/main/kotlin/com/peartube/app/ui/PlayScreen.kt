@@ -219,6 +219,7 @@ fun VideoSessionHost(
     val status by model.status.collectAsState()
     val entries by model.entries.collectAsState()
     val activeExternal by model.activeExternalPlayback.collectAsState()
+    val captions = rememberExternalCaptions(activeExternal?.discoverCaptions.orEmpty())
     val externalSaveBusy by model.externalSaveBusy.collectAsState()
     val externalPlayBusy by model.externalPlayBusy.collectAsState()
     val videoRecovery by model.videoRecovery.collectAsState()
@@ -886,12 +887,25 @@ fun VideoSessionHost(
     val audio = state.tracks.filter { it.kind == "audio" }
     val subtitles = state.tracks.filter { it.kind == "subtitle" }
     val audioOptions = if (audio.size > 1) audio.map { Option(it.label, it.stream, it.stream == state.audio) } else emptyList()
-    val subtitleOptions = if (subtitles.isEmpty()) emptyList() else {
-        listOf(Option("Off", -1, subtitles.none { it.stream == state.subtitle })) +
-            subtitles.map { Option(it.label, it.stream, it.stream == state.subtitle) }
+    // Subtitles in the stream come first; an external video's caption tracks fill in when it has none.
+    val externalCaptions = subtitles.isEmpty() && captions.tracks.isNotEmpty()
+    val subtitleOptions = when {
+        subtitles.isNotEmpty() ->
+            listOf(Option("Off", -1, subtitles.none { it.stream == state.subtitle })) +
+                subtitles.map { Option(it.label, it.stream, it.stream == state.subtitle) }
+        externalCaptions -> {
+            val selected = captions.selected
+            listOf(Option("Off", -1, selected == null)) +
+                captions.tracks.mapIndexed { idx, track -> Option(captionLabel(track), idx, track == selected) }
+        }
+        else -> emptyList()
     }
     val selectAudio: (Int) -> Unit = { if (handle != 0L) NativePlayer.selectAudio(handle, it) }
-    val selectSubtitle: (Int) -> Unit = { if (handle != 0L) NativePlayer.selectSubtitle(handle, it) }
+    val selectSubtitle: (Int) -> Unit = if (externalCaptions) {
+        { captions.select(captions.tracks.getOrNull(it)) }
+    } else {
+        { if (handle != 0L) NativePlayer.selectSubtitle(handle, it) }
+    }
     val clockText = when {
         state.durationMs != null -> "${clock(shown)} / ${clock(length)}"
         state.buffering || state.positionMs == 0L -> "Loading…"
@@ -1025,6 +1039,9 @@ fun VideoSessionHost(
                 ) {
                     Text("10s »", color = Ink, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
                 }
+            }
+            if (externalCaptions) {
+                ExternalCaptionLine(captions, shown, raised = controls || !state.playing)
             }
             AnimatedVisibility(controls || !state.playing || !hasFirstFrame || infoOpen, enter = fadeIn(), exit = fadeOut()) {
                 Box(Modifier.fillMaxSize().background(Scrim)) {

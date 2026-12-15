@@ -59,6 +59,10 @@ function validatePersistedIdentity(val) {
     const clean = val.founded.trim().toLowerCase()
     if (clean && !HEX64.test(clean)) return false
   }
+  if (val.formerFounded !== undefined) {
+    if (!Array.isArray(val.formerFounded)) return false
+    if (!val.formerFounded.every((k) => typeof k === 'string' && HEX64.test(k))) return false
+  }
   if (val.accessKeys !== undefined) {
     if (
       val.accessKeys === null ||
@@ -115,11 +119,7 @@ export function createIdentity({
     foundedKey = vaultMeta.founded
   }
   // Channels this device founded before `foundedKey` replaced them; same-store migration still imports their items.
-  let formerFounded = new Set(
-    Array.isArray(savedIdentity.formerFounded)
-      ? savedIdentity.formerFounded.filter((k) => typeof k === 'string' && HEX64.test(k))
-      : []
-  )
+  let formerFounded = new Set(savedIdentity.formerFounded || [])
   const founderRecord = () => ({ founded: foundedKey || '', formerFounded: [...formerFounded] })
   let dirty = false
 

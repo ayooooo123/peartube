@@ -3,7 +3,7 @@
 // refuses forever, and a `founded` record still naming the first launch's channel (Pixel 5a and 9 Pro, 2026-12-15).
 import test, { after } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
@@ -211,6 +211,31 @@ test('a Create retried after a hung first attempt ends writable, with init, owne
 
 test('a Create retried after a hung first attempt on a fresh install founds the account with its owner', () =>
   retryCreate({ firstLaunch: false }))
+
+test('a malformed formerFounded list stops the start and keeps its bytes, as a malformed founded does', async () => {
+  const { storage } = await createChannelAfterFirstLaunch()
+  const file = join(storage, 'identity.json')
+  const identity = JSON.parse(readFileSync(file, 'utf8'))
+  const malformed = JSON.stringify({ ...identity, formerFounded: identity.formerFounded[0] })
+  writeFileSync(file, malformed)
+  let node = null
+  try {
+    await assert.rejects(
+      (async () => {
+        node = await createNode({ storage, bootstrap: [], tracker: channelKey })
+      })(),
+      /Corrupt state file/,
+      'the start refuses the list instead of dropping the older channel'
+    )
+  } finally {
+    await node?.close()
+  }
+  const kept = readdirSync(storage).filter((name) => name.startsWith('identity.json'))
+  assert.ok(
+    kept.some((name) => readFileSync(join(storage, name), 'utf8') === malformed),
+    'the malformed list is kept as written'
+  )
+})
 
 test('a store folder left behind with a malformed formerFounded list is not marked complete', async () => {
   const { storage: left } = await createChannelAfterFirstLaunch()

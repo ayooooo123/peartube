@@ -161,6 +161,24 @@ async function emitChunked(chunk, chunkBytes, emit, isAborted) {
   }
 }
 
+// A read that waited stallMs for a block the network should bring hangs on a wedged connection: the Pi's LAN UDX stream
+// to a relay went silent but stayed open (UDX retransmits only after twice an RTO capped at 30 s), and each retry of
+// the player's 20 s read rode the same stream until playback failed. Log each peer's transport so the cause shows in
+// logcat, then close the core's peer connections: discovery dials fresh ones, and the DHT path, refused while a LAN
+// connection to the same peer lives, can take over.
+function resetStalledPeers(core, hex, offset, waitedMs) {
+  const peers = [...core.peers]
+  const routes = peers.map((p) => {
+    const raw = p.stream.rawStream
+    return `${raw?.remoteHost || '?'} rtt=${raw?.rtt ?? '?'} inflight=${raw?.inflight ?? '?'} retransmits=${raw?.retransmits ?? '?'}`
+  })
+  console.error(
+    `Media read stalled ${waitedMs} ms at ${hex.slice(0, 12)} byte ${offset}: ${peers.length} peer(s)` +
+      (routes.length ? `; ${routes.join('; ')}` : '')
+  )
+  for (const p of peers) p.stream.destroy()
+}
+
 export function createMediaSessionManager(opts = {}) {
   const {
     getStore,
@@ -169,7 +187,8 @@ export function createMediaSessionManager(opts = {}) {
     openExternal = null,
     openDiscover = null,
     windowBytes = 96 * 1024 * 1024,
-    sniffTimeoutMs = 1500
+    sniffTimeoutMs = 1500,
+    stallMs = 6000
   } = opts
 
   let nextHandle = 1
@@ -364,18 +383,34 @@ export function createMediaSessionManager(opts = {}) {
     advanceWindow()
 
     let served = 0
+    // Only the wait on the core counts: a player that holds back the stream (emit pending) is not a stall.
+    let waitingSince = Date.now()
+    const watchdog = localBlob
+      ? null
+      : setInterval(
+          () => {
+            if (!waitingSince || stopped || Date.now() - waitingSince < stallMs) return
+            resetStalledPeers(core, hex, start + served, Date.now() - waitingSince)
+            waitingSince = Date.now()
+          },
+          Math.max(50, stallMs >> 2)
+        )
+    watchdog?.unref?.()
     try {
       for await (const rawChunk of rs) {
+        waitingSince = 0
         if (stopped || signal?.aborted) break
         chunksRead++
         served += rawChunk.byteLength
         if (trackPlayhead) progress.set(hex, start + served)
         advanceWindow()
         await emitChunked(rawChunk, chunkBytes, emit, () => stopped || Boolean(signal?.aborted))
+        waitingSince = Date.now()
       }
     } catch (err) {
       if (!stopped && !signal?.aborted) throw err
     } finally {
+      clearInterval(watchdog)
       activeReads.delete(abortRead)
       if (signal) signal.removeEventListener('abort', onSignalAbort)
       abortRead()

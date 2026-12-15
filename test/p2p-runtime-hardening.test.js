@@ -11,12 +11,13 @@ import Corestore from 'corestore'
 import CoreStorage from 'hypercore-storage'
 import createTestnet from 'hyperdht/testnet.js'
 import { createNode } from '../src/index.js'
-import { loadDhtNodes, saveDhtNodes } from '../src/node/dht-cache.js'
 import { createNetwork } from '../src/node/network.js'
 import { createStorage } from '../src/node/storage.js'
-import { attachCoreAnomalyWatch } from '../src/node/core-watch.js'
-import { createLifecycle } from '../src/node/lifecycle.js'
 import { createBlobRangeServer } from '../src/blob-server.js'
+// Dynamic imports: on a base without these modules, the tests fail by assertion instead of at load.
+const { loadDhtNodes, saveDhtNodes } = await import('../src/node/dht-cache.js').catch(() => ({}))
+const { attachCoreAnomalyWatch } = await import('../src/node/core-watch.js').catch(() => ({}))
+const { createLifecycle } = await import('../src/node/lifecycle.js').catch(() => ({}))
 
 const require = createRequire(import.meta.url)
 
@@ -27,6 +28,8 @@ function makeTmpDir(prefix, t) {
 }
 
 test('dht-cache: round-trip, validation of malformed entries, 64-entry cap, and missing/corrupt fallback', (t) => {
+  assert.equal(typeof loadDhtNodes, 'function', 'dht-cache exports loadDhtNodes')
+  assert.equal(typeof saveDhtNodes, 'function', 'dht-cache exports saveDhtNodes')
   const dir = makeTmpDir('pt-dht-cache-', t)
 
   assert.deepEqual(loadDhtNodes(dir), [], 'missing cache file returns []')
@@ -173,6 +176,11 @@ test('storage: Corestore { suspend: true }, Hypercore.SMALL_WANTS enabled, and f
 })
 
 test('core-watch: weak anomaly monitor observes cores without pinning them and cleans up on unwatch', async (t) => {
+  assert.equal(
+    typeof attachCoreAnomalyWatch,
+    'function',
+    'core-watch exports attachCoreAnomalyWatch'
+  )
   const dir = makeTmpDir('pt-core-watch-', t)
   const cs = new CoreStorage(join(dir, 'corestore'))
   const store = new Corestore(cs, { suspend: true })
@@ -193,6 +201,7 @@ test('core-watch: weak anomaly monitor observes cores without pinning them and c
 })
 
 test('lifecycle: suspend() parks storage before swarm, resume() mirrors, and close() serializes behind in-flight suspend()', async () => {
+  assert.equal(typeof createLifecycle, 'function', 'lifecycle exports createLifecycle')
   const events = []
   let releaseStoreSuspend
   const suspendGate = new Promise((resolve) => {
@@ -359,6 +368,7 @@ test('lifecycle: suspend() parks storage before swarm, resume() mirrors, and clo
 })
 
 test('lifecycle: resume() mirrors suspend() and close() isolates sibling errors while preserving store state on child failure', async () => {
+  assert.equal(typeof createLifecycle, 'function', 'lifecycle exports createLifecycle')
   const order = []
   const ctx = {
     life: { closing: false, suspended: false },
@@ -548,6 +558,7 @@ test('blobs: targeted compactClearedRange succeeds cleanly on a cleared core blo
   }
 
   await core.clear(0, 8)
+  assert.equal(typeof node.compactClearedRange, 'function', 'node exposes compactClearedRange')
   const res = await node.compactClearedRange(core, 0, 8)
   assert.equal(typeof res.beforeBytes, 'number')
   assert.equal(typeof res.afterBytes, 'number')
@@ -588,6 +599,7 @@ test('blob-server: suspend() drops idle sockets and returns 503 while suspended;
   assert.equal(await reqOnce(), 404, 'open server answers normal requests')
   assert.ok(srv.connections.size >= 1, 'keep-alive socket tracked')
 
+  assert.equal(typeof srv.suspend, 'function', 'blob server exposes suspend()')
   await srv.suspend()
   await new Promise((r) => setTimeout(r, 25))
   assert.equal(srv.connections.size, 0, 'suspend() destroys idle keep-alive sockets')

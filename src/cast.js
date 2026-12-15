@@ -758,6 +758,13 @@ export async function createReceiver({
     }
     lastLoadedBlobs = blobs
     const opened = await node.openUri(cmd.magnetUrl)
+    // A link that names no channel (a global-search hit, src/search.js) leaves the film's own topic as the only way to
+    // its peers, and a relay announces only part of what it holds there. Ask global search for the film as the
+    // sender found it: a relay that answers holds it whole and serves it on that connection.
+    if (!watch.sourceKey) {
+      const ask = watch.entry.id ? { id: watch.entry.id } : { query: watch.entry.title }
+      node.searchGlobal?.(ask).catch(() => {})
+    }
     const core = await node.blobCore(blobs)
     const token = randomHex(16)
     activeMedia = {

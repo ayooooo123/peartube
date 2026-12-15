@@ -587,7 +587,7 @@ export const page = `<!doctype html>
   #pBackdrop { position: absolute; inset: -32px; background: center / cover no-repeat; filter: blur(28px) brightness(.36); transform: scale(1.06); opacity: 0; transition: opacity .35s ease; pointer-events: none; }
   #pBackdrop.vis { opacity: 1; }
   #pVideo, #pGlCanvas, #pCanvas { position: relative; z-index: 1; max-width: 100%; max-height: 100%; width: 100%; height: 100%; object-fit: contain; display: none; }
-  #pDoviCanvas { position: absolute; z-index: 1; inset: 0; width: 100%; height: 100%; object-fit: contain; display: none; pointer-events: none; }
+  #pDoviCanvas, #pDoviHdrCanvas { position: absolute; z-index: 1; inset: 0; width: 100%; height: 100%; object-fit: contain; display: none; pointer-events: none; }
   #pSubCanvas { position: absolute; z-index: 2; inset: 0; width: 100%; height: 100%; object-fit: contain; pointer-events: none; }
   #pSubText { position: absolute; z-index: 2; left: 8%; right: 8%; bottom: 13%; text-align: center; font-size: clamp(16px, 2.2vw, 28px); font-weight: 600; color: var(--on-media); text-shadow: 0 2px 6px #000, 0 0 3px #000, 1px 1px 0 #000, -1px -1px 0 #000; white-space: pre-wrap; pointer-events: none; }
   @keyframes pSpin { to { transform: rotate(360deg); } }
@@ -1966,6 +1966,7 @@ export const page = `<!doctype html>
     <div id="pBackdrop"></div>
     <video id="pVideo" muted playsinline></video>
     <canvas id="pDoviCanvas"></canvas>
+    <canvas id="pDoviHdrCanvas"></canvas>
     <canvas id="pGlCanvas"></canvas>
     <canvas id="pCanvas"></canvas>
     <canvas id="pSubCanvas"></canvas>
@@ -11544,8 +11545,12 @@ function getYuvGl () {
 // IPT-PQ-c2 codes. The worker hands the stream to MSE as plain HEVC tagged BT.601 full range and sends each frame's
 // RPU parameters (layout: web/src/dovi_p5.rs). This pass inverts the carrier matrix to recover the codes, then follows
 // libplacebo 7.360 (pl_shader_dovi_reshape, the DV decode in pl_shader_decode_color, and pl_shader_color_map_ex with
-// bt2390 tone mapping in IPT) to SDR BT.709 sRGB. doviP5Shade is the same math in JS for tests.
+// bt2390 tone mapping in IPT) to SDR BT.709 sRGB through WebGL2, or on an HDR screen through WebGPU to extended linear
+// BT.709 (1 = 203 nits, Chromium's SDR white for PQ video) with highlights mapped into DOVI_HDR_PEAK nits.
+// doviP5Shade is the same math in JS for tests.
 const DOVI_P5_HEADER = 28
+// HDR target peak: the common HDR10 mastering peak. Displays with less headroom clip above their own peak.
+const DOVI_HDR_PEAK = 1000
 const DOVI_P5_COMP = 234
 const DOVI_P5_LEN = DOVI_P5_HEADER + 3 * DOVI_P5_COMP
 const DOVI_PQ_M1 = 2610 / 16384
@@ -11601,7 +11606,8 @@ function doviP5Parse (buf) {
 }
 
 // Shader inputs for one parameter set: reshape tables, colour matrices, and bt2390 constants (pl_tone_map_params_infer).
-function doviP5Uniforms (params) {
+// hdr targets DOVI_HDR_PEAK nits with HDR black; otherwise SDR 203 nits at 1000:1 contrast.
+function doviP5Uniforms (params, hdr) {
   const piv = new Float32Array(24).fill(1e9)
   const rng = new Float32Array(6)
   const coef = new Float32Array(96)
@@ -11624,8 +11630,8 @@ function doviP5Uniforms (params) {
   const inMin = pq(1e-6)
   let inMax = params[23] > 0 ? params[23] : params[22]
   if (!(inMax > 0)) inMax = 1
-  let outMax = pq(203)
-  const outMin = pq(0.203)
+  let outMax = pq(hdr ? DOVI_HDR_PEAK : 203)
+  const outMin = hdr ? inMin : pq(0.203)
   inMax = Math.max(inMax, Math.min(outMax, pq(100)))
   outMax = Math.min(outMax, inMax)
   const span = inMax - inMin
@@ -11644,7 +11650,8 @@ function doviP5Uniforms (params) {
     scale: params[25] || 1,
     tone: [inMin, inMax, outMin, outMax],
     knee: [minL, maxL, 2 * maxL - 1, bp],
-    gain
+    gain,
+    hdr: Boolean(hdr)
   }
 }
 
@@ -11687,7 +11694,8 @@ function doviP5Reshape (u, c, sig) {
   return Math.min(Math.max(v, u.rng[c * 2]), u.rng[c * 2 + 1])
 }
 
-// One pixel: carrier RGB as the browser decodes it (0..1) to display sRGB (0..1). Mirrors DOVI_P5_FS line by line.
+// One pixel: carrier RGB as the browser decodes it (0..1) to display sRGB (0..1), or with u.hdr to extended linear
+// BT.709. Mirrors DOVI_P5_FS and DOVI_P5_WGSL line by line.
 function doviP5Shade (u, rgb) {
   const y = DOVI_CARRIER_KR * rgb[0] + (1 - DOVI_CARRIER_KR - DOVI_CARRIER_KB) * rgb[1] + DOVI_CARRIER_KB * rgb[2]
   const code = [y, (rgb[2] - y) / (2 - 2 * DOVI_CARRIER_KB) + DOVI_CARRIER_MID, (rgb[0] - y) / (2 - 2 * DOVI_CARRIER_KR) + DOVI_CARRIER_MID]
@@ -11702,7 +11710,9 @@ function doviP5Shade (u, rgb) {
   const h1 = ((i1 - 6) * i1 + 9) * i1
   const k = Math.min(i0 / i1, h1 / h0)
   const lms2 = doviMul(DOVI_IPT2LMS, [i1, ipt[1] * k, ipt[2] * k]).map(v => doviPqEotf(v) * 10000 / 203)
-  return doviMul(DOVI_LMS_RGB709, lms2).map(v => {
+  const out = doviMul(DOVI_LMS_RGB709, lms2)
+  if (u.hdr) return out
+  return out.map(v => {
     v = Math.max((v - 0.001) / 0.999, 0)
     return Math.min(v <= 0.0031308 ? 12.92 * v : 1.055 * Math.pow(v, 1 / 2.4) - 0.055, 1)
   })
@@ -11741,10 +11751,225 @@ const DOVI_P5_FS = [
   'o=vec4(min(mix(12.92*rgb,1.055*pow(rgb,vec3(1.0/2.4))-0.055,step(vec3(0.0031308),rgb)),1.0),1.0);}'
 ].join(String.fromCharCode(10))
 
-// Draws each presented MSE frame through DOVI_P5_FS, keyed by requestVideoFrameCallback mediaTime.
-// onLost runs once if the browser drops the WebGL context; the pass is dead after that.
-function createDoviP5 (video, canvas, onLost) {
+// The HDR pass in WGSL: DOVI_P5_FS up to the tone map, then extended linear BT.709 out. Uniforms: doviP5Pack.
+const doviWgslMat = m => 'mat3x3f(' + [0, 3, 6, 1, 4, 7, 2, 5, 8].map(i => m[i].toFixed(10)).join(',') + ')'
+const DOVI_P5_WGSL = [
+  'struct P{piv:array<vec4f,6>,rng:array<vec4f,3>,coef:array<vec4f,24>,mmr:array<vec4f,144>,nl:mat3x3f,lms2rgb:mat3x3f,off:vec4f,tone:vec4f,knee:vec4f,misc:vec4f};',
+  '@group(0) @binding(0) var smp:sampler;@group(0) @binding(1) var tex:texture_external;@group(0) @binding(2) var<uniform> u:P;',
+  'struct V{@builtin(position) pos:vec4f,@location(0) uv:vec2f};',
+  '@vertex fn vs(@builtin(vertex_index) i:u32)->V{let p=vec2f(f32((i<<1u)&2u),f32(i&2u));var o:V;o.pos=vec4f(p*2.0-1.0,0.0,1.0);o.uv=vec2f(p.x,1.0-p.y);return o;}',
+  'const M1=' + DOVI_PQ_M1.toFixed(10) + ';const M2=' + DOVI_PQ_M2.toFixed(10) + ';const C1=' + DOVI_PQ_C1.toFixed(10) + ';const C2=' + DOVI_PQ_C2.toFixed(10) + ';const C3=' + DOVI_PQ_C3.toFixed(10) + ';',
+  'fn eotf(x:vec3f)->vec3f{let p=pow(max(x,vec3f(0.0)),vec3f(1.0/M2));return pow(max(p-C1,vec3f(0.0))/(C2-C3*p),vec3f(1.0/M1));}',
+  'fn oetf(y:vec3f)->vec3f{let p=pow(max(y,vec3f(0.0)),vec3f(M1));return pow((C1+C2*p)/(1.0+C3*p),vec3f(M2));}',
+  'fn reshape(c:i32,sig:vec3f)->f32{let s=sig[c];let one=vec4f(1.0);let z=vec4f(0.0);',
+  'let i=i32(dot(select(z,one,vec4f(s)>=u.piv[2*c]),one)+dot(select(z,one,vec4f(s)>=u.piv[2*c+1]),one));',
+  'let k=u.coef[c*8+i];var v:f32;',
+  'if(k.w==0.0){v=(k.z*s+k.y)*s+k.x;}else{let m=c*48+i32(k.y);let x=vec4f(sig.x*sig.y,sig.x*sig.z,sig.y*sig.z,sig.x*sig.y*sig.z);',
+  'v=k.x+dot(u.mmr[m].xyz,sig)+dot(u.mmr[m+1],x);',
+  'if(k.w>=2.0){v+=dot(u.mmr[m+2].xyz,sig*sig)+dot(u.mmr[m+3],x*x);}',
+  'if(k.w>=3.0){v+=dot(u.mmr[m+4].xyz,sig*sig*sig)+dot(u.mmr[m+5],x*x*x);}}',
+  'return clamp(v,u.rng[c].x,u.rng[c].y);}',
+  'fn tone(x0:f32)->f32{var x=(clamp(x0,u.tone.x,u.tone.y)-u.tone.x)/(u.tone.y-u.tone.x);let ks=u.knee.z;',
+  'if(ks<1.0&&x>=ks){let t=(x-ks)/(1.0-ks);let t2=t*t;let t3=t2*t;x=(2.0*t3-3.0*t2+1.0)*ks+(t3-2.0*t2+t)*(1.0-ks)+(-2.0*t3+3.0*t2)*u.knee.y;}',
+  'if(x<1.0){x+=u.knee.x*pow(1.0-x,u.knee.w);x=u.misc.y*(x-u.knee.x)+u.knee.x;}',
+  'return clamp(x*(u.tone.y-u.tone.x)+u.tone.x,u.tone.z,u.tone.w);}',
+  '@fragment fn fs(f:V)->@location(0) vec4f{let c=textureSampleBaseClampToEdge(tex,smp,f.uv).rgb;',
+  'let y=dot(c,vec3f(' + DOVI_CARRIER_KR + ',' + (1 - DOVI_CARRIER_KR - DOVI_CARRIER_KB).toFixed(10) + ',' + DOVI_CARRIER_KB + '));',
+  'let sig=clamp(vec3f(y,(c.b-y)/' + (2 - 2 * DOVI_CARRIER_KB).toFixed(10) + '+' + DOVI_CARRIER_MID.toFixed(10) + ',(c.r-y)/' + (2 - 2 * DOVI_CARRIER_KR).toFixed(10) + '+' + DOVI_CARRIER_MID.toFixed(10) + ')*u.misc.x,vec3f(0.0),vec3f(1.0));',
+  'let lms=eotf(u.nl*(vec3f(reshape(0,sig),reshape(1,sig),reshape(2,sig))-u.off.xyz));',
+  'let lin=max(u.lms2rgb*lms,vec3f(0.0))*(10000.0/203.0);',
+  'let ipt=' + doviWgslMat(DOVI_LMS2IPT) + '*oetf(' + doviWgslMat(DOVI_RGB2020_LMS) + '*lin*(203.0/10000.0));',
+  'let i0=ipt.x;let i1=tone(i0);var h=vec2f(i0,i1);h=((h-6.0)*h+9.0)*h;',
+  'let rgb=' + doviWgslMat(DOVI_LMS_RGB709) + '*(eotf(' + doviWgslMat(DOVI_IPT2LMS) + '*vec3f(i1,ipt.yz*min(i0/i1,h.y/h.x)))*(10000.0/203.0));',
+  'return vec4f(rgb,1.0);}'
+].join(String.fromCharCode(10))
+const DOVI_P5_WGSL_FLOATS = 748
+// doviP5Uniforms in the DOVI_P5_WGSL struct layout: vec4 arrays, mat3x3f as three padded columns.
+function doviP5Pack (u) {
+  const f = new Float32Array(DOVI_P5_WGSL_FLOATS)
+  f.set(u.piv, 0)
+  for (let c = 0; c < 3; c++) f.set(u.rng.subarray(c * 2, c * 2 + 2), 24 + c * 4)
+  f.set(u.coef, 36)
+  f.set(u.mmr, 132)
+  for (let j = 0; j < 3; j++) {
+    for (let r = 0; r < 3; r++) {
+      f[708 + j * 4 + r] = u.nl[r * 3 + j]
+      f[720 + j * 4 + r] = u.lms2rgb[r * 3 + j]
+    }
+  }
+  f.set(u.off, 732)
+  f.set(u.tone, 736)
+  f.set(u.knee, 740)
+  f[744] = u.scale
+  f[745] = u.gain
+  return f
+}
+
+// Parameter sets by presentation time, from the worker's per-segment messages.
+function createDoviP5Frames (video) {
+  let frames = []
+  return {
+    ingest (buf) {
+      const add = doviP5Parse(buf)
+      if (!add || add.length === 0) return
+      add.sort((a, b) => a.pts - b.pts)
+      const lo = add[0].pts - 0.0005
+      const hi = add[add.length - 1].pts + 0.0005
+      const keepFrom = (video.currentTime || 0) - 30
+      frames = frames.filter(f => f.pts >= keepFrom && (f.pts < lo || f.pts > hi)).concat(add)
+      frames.sort((a, b) => a.pts - b.pts)
+    },
+    // The set of the last frame at or before t (1 ms slack for rounding of the 90 kHz clock).
+    pick (t) {
+      let lo = 0
+      let hi = frames.length - 1
+      if (hi < 0 || t < frames[0].pts - 0.001) return null
+      while (lo < hi) {
+        const mid = (lo + hi + 1) >> 1
+        if (frames[mid].pts <= t + 0.001) lo = mid
+        else hi = mid - 1
+      }
+      return frames[lo].set
+    }
+  }
+}
+
+// Draws each presented MSE frame keyed by requestVideoFrameCallback mediaTime: WebGPU with extended range on an HDR
+// screen, WebGL2 SDR otherwise or when WebGPU fails. It switches when the window moves between SDR and HDR screens.
+// onFail(err) runs once if the pass cannot draw any more (no WebGL2, or its context is lost).
+function createDoviP5 (video, onFail) {
   if (typeof video.requestVideoFrameCallback !== 'function') throw new Error('no requestVideoFrameCallback')
+  const frames = createDoviP5Frames(video)
+  const hdrQuery = window.matchMedia('(dynamic-range: high)')
+  let out = null
+  let gen = 0
+  let cb = 0
+  let lastTime = -1
+  let stopped = false
+  const fail = err => { if (!stopped) onFail(err) }
+  const draw = t => {
+    const set = frames.pick(t)
+    if (!set || !out || !out.draw(set)) return false
+    lastTime = t
+    return true
+  }
+  const use = r => {
+    out?.stop()
+    out = r
+    if (lastTime >= 0) draw(lastTime)
+  }
+  const useGl = () => use(createDoviP5Gl(video, $('pDoviCanvas'), () => fail(new Error('WebGL context lost'))))
+  const choose = () => {
+    const g = ++gen
+    if (!hdrQuery.matches || !navigator.gpu) {
+      if (!out || out.hdr) useGl()
+      return
+    }
+    // WebGPU trouble (setup or a lost device) costs HDR only: the pass carries on in SDR.
+    const toSdr = err => {
+      if (stopped || g !== gen) return
+      gen++
+      console.warn('[peartube] dolby vision HDR pass, using SDR', err)
+      try { useGl() } catch (e) { fail(e) }
+    }
+    createDoviP5Gpu(video, $('pDoviHdrCanvas'), toSdr).then(r => {
+      if (stopped || g !== gen) r.stop()
+      else use(r)
+    }, toSdr)
+  }
+  const onFrame = (now, meta) => {
+    cb = video.requestVideoFrameCallback(onFrame)
+    draw(meta.mediaTime)
+  }
+  // On an SDR screen a missing WebGL2 throws here, so the caller hears about it at once.
+  choose()
+  const onRange = () => { try { choose() } catch (e) { fail(e) } }
+  hdrQuery.addEventListener('change', onRange)
+  cb = video.requestVideoFrameCallback(onFrame)
+  return {
+    ingest (buf) { frames.ingest(buf) },
+    redraw () { return lastTime >= 0 && draw(lastTime) },
+    stop () {
+      stopped = true
+      gen++
+      hdrQuery.removeEventListener('change', onRange)
+      if (cb) { try { video.cancelVideoFrameCallback(cb) } catch {} cb = 0 }
+      out?.stop()
+      out = null
+    }
+  }
+}
+
+// HDR renderer: imports the frame as an external texture each draw and writes extended linear BT.709.
+async function createDoviP5Gpu (video, canvas, onLost) {
+  const adapter = await navigator.gpu.requestAdapter()
+  if (!adapter) throw new Error('no WebGPU adapter')
+  const device = await adapter.requestDevice()
+  let stopped = false
+  try {
+    const ctx = canvas.getContext('webgpu')
+    if (!ctx) throw new Error('no WebGPU canvas context')
+    // Extended tone mapping keeps values above 1 (SDR white) up to the screen's HDR headroom.
+    ctx.configure({ device, format: 'rgba16float', colorSpace: 'srgb-linear', toneMapping: { mode: 'extended' }, alphaMode: 'opaque' })
+    if (ctx.getConfiguration?.().toneMapping?.mode !== 'extended') throw new Error('no extended-range canvas')
+    const module = device.createShaderModule({ code: DOVI_P5_WGSL })
+    const errors = (await module.getCompilationInfo()).messages.filter(m => m.type === 'error')
+    if (errors.length) throw new Error('dovi wgsl: ' + errors.map(m => m.lineNum + ': ' + m.message).join('; '))
+    const pipeline = await device.createRenderPipelineAsync({
+      layout: 'auto',
+      vertex: { module, entryPoint: 'vs' },
+      fragment: { module, entryPoint: 'fs', targets: [{ format: 'rgba16float' }] },
+      primitive: { topology: 'triangle-list' }
+    })
+    const sampler = device.createSampler({ magFilter: 'linear', minFilter: 'linear' })
+    const ubuf = device.createBuffer({ size: DOVI_P5_WGSL_FLOATS * 4, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST })
+    const packed = new WeakMap()
+    let bound = null
+    device.lost.then(info => { if (!stopped) onLost(new Error('WebGPU device lost: ' + info.message)) })
+    return {
+      hdr: true,
+      draw (set) {
+        const w = video.videoWidth
+        const h = video.videoHeight
+        if (!w || !h) return false
+        if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h }
+        let f = packed.get(set)
+        if (!f) { f = doviP5Pack(doviP5Uniforms(set, true)); packed.set(set, f) }
+        if (f !== bound) { device.queue.writeBuffer(ubuf, 0, f); bound = f }
+        const bindGroup = device.createBindGroup({
+          layout: pipeline.getBindGroupLayout(0),
+          entries: [
+            { binding: 0, resource: sampler },
+            { binding: 1, resource: device.importExternalTexture({ source: video }) },
+            { binding: 2, resource: { buffer: ubuf } }
+          ]
+        })
+        const enc = device.createCommandEncoder()
+        const pass = enc.beginRenderPass({ colorAttachments: [{ view: ctx.getCurrentTexture().createView(), loadOp: 'clear', storeOp: 'store', clearValue: { r: 0, g: 0, b: 0, a: 1 } }] })
+        pass.setPipeline(pipeline)
+        pass.setBindGroup(0, bindGroup)
+        pass.draw(3)
+        pass.end()
+        device.queue.submit([enc.finish()])
+        canvas.style.display = 'block'
+        return true
+      },
+      stop () {
+        stopped = true
+        canvas.style.display = 'none'
+        ctx.unconfigure()
+        device.destroy()
+      }
+    }
+  } catch (err) {
+    stopped = true
+    device.destroy()
+    throw err
+  }
+}
+
+// SDR renderer: DOVI_P5_FS on a WebGL2 canvas, the frame uploaded as RGBA16F.
+function createDoviP5Gl (video, canvas, onLost) {
   const gl = canvas.getContext('webgl2', { alpha: false, antialias: false, depth: false, stencil: false, preserveDrawingBuffer: false })
   if (!gl || gl.isContextLost()) throw new Error('no WebGL2 context')
   const compile = (type, src) => {
@@ -11777,21 +12002,7 @@ function createDoviP5 (video, canvas, onLost) {
   for (const n of ['u_tex', 'u_scale', 'u_piv', 'u_rng', 'u_coef', 'u_mmr', 'u_nl', 'u_off', 'u_lms2rgb', 'u_tone', 'u_knee', 'u_gain']) loc[n] = gl.getUniformLocation(prog, n)
   gl.uniform1i(loc.u_tex, 0)
   const uniformsOf = new WeakMap()
-  let frames = []
   let bound = null
-  let cb = 0
-  let lastTime = -1
-  const pick = t => {
-    let lo = 0
-    let hi = frames.length - 1
-    if (hi < 0 || t < frames[0].pts - 0.001) return null
-    while (lo < hi) {
-      const mid = (lo + hi + 1) >> 1
-      if (frames[mid].pts <= t + 0.001) lo = mid
-      else hi = mid - 1
-    }
-    return frames[lo].set
-  }
   const bind = set => {
     let u = uniformsOf.get(set)
     if (!u) { u = doviP5Uniforms(set); uniformsOf.set(set, u) }
@@ -11809,44 +12020,24 @@ function createDoviP5 (video, canvas, onLost) {
     gl.uniform4fv(loc.u_knee, u.knee)
     gl.uniform1f(loc.u_gain, u.gain)
   }
-  const draw = mediaTime => {
-    const set = pick(mediaTime)
-    const w = video.videoWidth
-    const h = video.videoHeight
-    if (!set || !w || !h) return false
-    if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h }
-    gl.viewport(0, 0, w, h)
-    bind(set)
-    // A float texture keeps the 10-bit carrier codes; an 8-bit upload bands the IPT signal.
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, gl.RGBA, gl.HALF_FLOAT, video)
-    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
-    lastTime = mediaTime
-    canvas.style.display = 'block'
-    return true
-  }
-  const onFrame = (now, meta) => {
-    cb = video.requestVideoFrameCallback(onFrame)
-    draw(meta.mediaTime)
-  }
-  cb = video.requestVideoFrameCallback(onFrame)
   const lost = () => onLost()
   canvas.addEventListener('webglcontextlost', lost, { once: true })
   return {
-    ingest (buf) {
-      const add = doviP5Parse(buf)
-      if (!add || add.length === 0) return
-      add.sort((a, b) => a.pts - b.pts)
-      const lo = add[0].pts - 0.0005
-      const hi = add[add.length - 1].pts + 0.0005
-      const keepFrom = (video.currentTime || 0) - 30
-      frames = frames.filter(f => f.pts >= keepFrom && (f.pts < lo || f.pts > hi)).concat(add)
-      frames.sort((a, b) => a.pts - b.pts)
+    draw (set) {
+      const w = video.videoWidth
+      const h = video.videoHeight
+      if (!w || !h) return false
+      if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h }
+      gl.viewport(0, 0, w, h)
+      bind(set)
+      // A float texture keeps the 10-bit carrier codes; an 8-bit upload bands the IPT signal.
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, gl.RGBA, gl.HALF_FLOAT, video)
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
+      canvas.style.display = 'block'
+      return true
     },
-    redraw () { return lastTime >= 0 && draw(lastTime) },
     stop () {
-      if (cb) { try { video.cancelVideoFrameCallback(cb) } catch {} cb = 0 }
       canvas.removeEventListener('webglcontextlost', lost)
-      frames = []
       bound = null
       canvas.style.display = 'none'
       gl.deleteTexture(tex)
@@ -15241,7 +15432,7 @@ function openPlayer (entry, at = 0) {
       tellDoviP5Failure(p)
       if (!p.doviP5 && !p.doviP5Failed) {
         try {
-          p.doviP5 = createDoviP5(video, $('pDoviCanvas'), () => { if (player === p) failDoviP5(p, new Error('WebGL context lost')) })
+          p.doviP5 = createDoviP5(video, err => { if (player === p) failDoviP5(p, err) })
         } catch (err) {
           failDoviP5(p, err)
         }

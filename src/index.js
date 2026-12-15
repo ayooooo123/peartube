@@ -388,6 +388,8 @@ async function openNode(
     isLanConnection: (conn) => ctx.net.lanPeers.has(conn),
     joinLanTopic: ctx.net.joinLanTopic,
     evictBehind: ctx.blobs.evictBehind,
+    // hex -> the byte each video's player last read, over HTTP or the media session.
+    streamProgress: ctx.blobs.streamProgress,
     refreshBlockCount: (core) => ctx.blobs.syncBlockCounter(core),
     channel: ctx.channel.channel,
     swarm: ctx.net.swarm,

@@ -11,6 +11,7 @@ import { existsSync, readdirSync, rmSync } from 'node:fs'
 import { join, resolve, sep } from 'node:path'
 import { makeApply, makeIsTrusted } from '../apply.js'
 import { HEX64, decodeOp, isSystemViewKey } from '../protocol.js'
+import { LOCAL_DB_CF } from './local-db.js'
 import { readJsonState, writeJsonState } from '../state-file.js'
 import {
   WORKLET_READ_STORAGE_OPTS,
@@ -292,7 +293,9 @@ async function migrateLegacyDir(ctx, legacyDir, existing, migratedChannels, forc
   const { founded, errors: foundedErrors } = readLegacyIdentity(legacyDir)
   const coreStorage = new CoreStorage(
     csDir,
-    ctx.opts.worklet ? WORKLET_READ_STORAGE_OPTS : undefined
+    ctx.opts.worklet
+      ? { ...WORKLET_READ_STORAGE_OPTS, columnFamilies: [LOCAL_DB_CF] }
+      : { columnFamilies: [LOCAL_DB_CF] }
   )
   const oldStore = new Corestore(coreStorage)
   let hadFailure = foundedErrors.length > 0

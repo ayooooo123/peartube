@@ -13,19 +13,19 @@ import { BLOB_BLOCK_SIZE, isUniform512 } from './protocol.js'
 const noop = () => {}
 
 const blobId = {
-  preencode (state, b) {
+  preencode(state, b) {
     c.uint.preencode(state, b.blockOffset)
     c.uint.preencode(state, b.blockLength)
     c.uint.preencode(state, b.byteOffset)
     c.uint.preencode(state, b.byteLength)
   },
-  encode (state, b) {
+  encode(state, b) {
     c.uint.encode(state, b.blockOffset)
     c.uint.encode(state, b.blockLength)
     c.uint.encode(state, b.byteOffset)
     c.uint.encode(state, b.byteLength)
   },
-  decode (state) {
+  decode(state) {
     return {
       blockOffset: c.uint.decode(state),
       blockLength: c.uint.decode(state),
@@ -35,7 +35,7 @@ const blobId = {
   }
 }
 
-function parseRange (raw) {
+function parseRange(raw) {
   if (!raw || !raw.startsWith('bytes=')) return null
   const parts = raw.slice(6).split('-')
   if (parts.length !== 2 || !/^\d*$/.test(parts[0]) || !/^\d*$/.test(parts[1])) return null
@@ -51,7 +51,7 @@ function parseRange (raw) {
   }
 }
 
-function decodeRequest (req) {
+function decodeRequest(req) {
   try {
     const info = {
       head: req.method === 'HEAD',
@@ -77,9 +77,9 @@ function decodeRequest (req) {
   }
 }
 
-function bindPort (httpServer, port, address) {
+function bindPort(httpServer, port, address) {
   return new Promise((resolve, reject) => {
-    const onError = err => {
+    const onError = (err) => {
       httpServer.removeListener('listening', onListen)
       reject(err)
     }
@@ -93,19 +93,22 @@ function bindPort (httpServer, port, address) {
   })
 }
 
-export function createBlobRangeServer (store, opts = {}) {
+export function createBlobRangeServer(store, opts = {}) {
   const host = opts.host || '127.0.0.1'
   const address = opts.address || host
   const anyPort = opts.anyPort !== false
   const windowBytes = opts.windowBytes ?? 96 * 1024 * 1024
-  const resolve = opts.resolve || (key => ({ key }))
-  const token = opts.token === null ? null : (opts.token || b4a.toString(hypercoreCrypto.randomBytes(32), 'hex'))
+  const resolve = opts.resolve || ((key) => ({ key }))
+  const token =
+    opts.token === null ? null : opts.token || b4a.toString(hypercoreCrypto.randomBytes(32), 'hex')
 
   const connections = new Set()
+  const busySockets = new Set()
   const activeStreams = new Set()
   const progress = new Map() // hex -> farthest byte read
   let listeningPromise = null
   let closingPromise = null
+  let suspended = false
 
   const server = {
     host,
@@ -113,17 +116,21 @@ export function createBlobRangeServer (store, opts = {}) {
     port: opts.port || 0,
     token,
     connections,
-    get activeStreams () { return activeStreams.size },
+    get activeStreams() {
+      return activeStreams.size
+    },
     // Hexes currently serving a Range: the cache ceiling must never evict
     // one, or a playing film would be truncated mid-request.
-    streamingHexes () {
+    streamingHexes() {
       const hexes = new Set()
       for (const rec of activeStreams) if (rec?.hex) hexes.add(rec.hex)
       return hexes
     },
     // Farthest byte served per film, for the sliding-window trim.
-    streamProgress () { return progress },
-    listen () {
+    streamProgress() {
+      return progress
+    },
+    listen() {
       if (listeningPromise) return listeningPromise
       listeningPromise = (async () => {
         try {
@@ -135,17 +142,26 @@ export function createBlobRangeServer (store, opts = {}) {
       })()
       return listeningPromise
     },
-    getLink (key, linkOpts = {}) {
+    getLink(key, linkOpts = {}) {
       const linkHost = linkOpts.host || server.host
       const linkPort = linkOpts.port || server.port
       const protocol = linkOpts.protocol || 'http'
       const blob = linkOpts.blob
-      const mime = linkOpts.type || linkOpts.mimeType || linkOpts.mimetype || 'application/octet-stream'
-      if (!blob || !Number.isSafeInteger(blob.blockOffset) || !Number.isSafeInteger(blob.blockLength) ||
-          !Number.isSafeInteger(blob.byteOffset) || !Number.isSafeInteger(blob.byteLength)) {
+      const mime =
+        linkOpts.type || linkOpts.mimeType || linkOpts.mimetype || 'application/octet-stream'
+      if (
+        !blob ||
+        !Number.isSafeInteger(blob.blockOffset) ||
+        !Number.isSafeInteger(blob.blockLength) ||
+        !Number.isSafeInteger(blob.byteOffset) ||
+        !Number.isSafeInteger(blob.byteLength)
+      ) {
         throw new Error('Must specify a valid blob')
       }
-      const portPart = (protocol === 'http' && linkPort === 80) || (protocol === 'https' && linkPort === 443) ? '' : `:${linkPort}`
+      const portPart =
+        (protocol === 'http' && linkPort === 80) || (protocol === 'https' && linkPort === 443)
+          ? ''
+          : `:${linkPort}`
       const k = typeof key === 'string' ? key : HypercoreId.encode(key)
       const b = z32.encode(c.encode(blobId, blob))
       const t = encodeURIComponent(mime)
@@ -153,7 +169,7 @@ export function createBlobRangeServer (store, opts = {}) {
       return `${protocol}://${linkHost}${portPart}/?key=${k}&blob=${b}&type=${t}${tok}`
     },
     // Clamps any open ByteStream and its download range shut immediately when Master wipes cached blocks.
-    abortStreams (filterHex = null, { exceptHex = null } = {}) {
+    abortStreams(filterHex = null, { exceptHex = null } = {}) {
       const closing = []
       for (const rec of [...activeStreams]) {
         if (exceptHex && rec.hex === exceptHex) continue
@@ -162,14 +178,27 @@ export function createBlobRangeServer (store, opts = {}) {
       }
       return Promise.all(closing)
     },
-    close () {
+    async suspend() {
+      suspended = true
+      await server.abortStreams()
+      httpServer.closeIdleConnections?.()
+      for (const sock of [...connections]) {
+        if (!busySockets.has(sock)) sock.destroy()
+      }
+    },
+    resume() {
+      suspended = false
+    },
+    close() {
       if (closingPromise) return closingPromise
       closingPromise = (async () => {
         if (listeningPromise) await listeningPromise.catch(noop)
         await server.abortStreams()
-        await new Promise(resolveClose => {
+        await new Promise((resolveClose) => {
           let waiting = 1
-          const done = () => { if (--waiting === 0) resolveClose() }
+          const done = () => {
+            if (--waiting === 0) resolveClose()
+          }
           waiting++
           httpServer.close(() => done())
           for (const sock of connections) {
@@ -186,9 +215,21 @@ export function createBlobRangeServer (store, opts = {}) {
   }
 
   const httpServer = createServer((req, res) => {
+    const sock = req.socket
+    if (sock) {
+      busySockets.add(sock)
+      const release = () => busySockets.delete(sock)
+      res.once('finish', release)
+      res.once('close', release)
+    }
     res.setHeader('Access-Control-Allow-Origin', '*')
     res.setHeader('Access-Control-Allow-Headers', 'Range, If-Range')
     res.setHeader('Access-Control-Expose-Headers', 'Accept-Ranges, Content-Length, Content-Range')
+    if (suspended || closingPromise) {
+      res.statusCode = 503
+      res.end()
+      return
+    }
     if (req.method === 'OPTIONS') {
       res.statusCode = 204
       res.end()
@@ -210,21 +251,27 @@ export function createBlobRangeServer (store, opts = {}) {
     })
   })
 
-  httpServer.on('connection', sock => {
+  httpServer.on('connection', (sock) => {
     connections.add(sock)
-    sock.once('close', () => connections.delete(sock))
+    sock.once('close', () => {
+      connections.delete(sock)
+      busySockets.delete(sock)
+    })
   })
 
   // `resolve` may answer with another core holding the same file (`blob` names where in that core): the bytes are
   // the same, so the request is served from there.
-  async function serveBlob (info, req, res) {
+  async function serveBlob(info, req, res) {
     let resolved = null
     let core = null
     let onEarlyClose = null
     try {
       resolved = await resolve(info.key, info.probe ? { ...info, head: true } : info)
       if (!resolved) {
-        if (!res.destroyed) { res.statusCode = 404; res.end() }
+        if (!res.destroyed) {
+          res.statusCode = 404
+          res.end()
+        }
         return
       }
       if (res.destroyed) return
@@ -237,7 +284,10 @@ export function createBlobRangeServer (store, opts = {}) {
     } catch {
       if (onEarlyClose) res.removeListener('close', onEarlyClose)
       if (core) await core.close().catch(noop)
-      if (!res.destroyed) { res.statusCode = 404; res.end() }
+      if (!res.destroyed) {
+        res.statusCode = 404
+        res.end()
+      }
       return
     }
     if (res.destroyed) {
@@ -258,9 +308,10 @@ export function createBlobRangeServer (store, opts = {}) {
         res.end()
         return
       }
-      const end = info.range.suffix > 0
-        ? total - 1
-        : (info.range.end === -1 ? total - 1 : Math.min(info.range.end, total - 1))
+      const end =
+        info.range.suffix > 0 || info.range.end === -1
+          ? total - 1
+          : Math.min(info.range.end, total - 1)
       start = info.range.suffix > 0 ? Math.max(0, total - info.range.suffix) : info.range.start
       if (start >= total || start > end) {
         res.removeListener('close', onEarlyClose)
@@ -289,24 +340,40 @@ export function createBlobRangeServer (store, opts = {}) {
       return
     }
 
-    const needPrefetch = windowBytes > 0 && !core.writable && resolved.active !== false && info.blob.blockLength > 0
-    const uniform512 = info.blob.byteOffset === 0 && info.blob.blockLength > 0 && isUniform512(info.blob)
-    const bs = uniform512 ? BLOB_BLOCK_SIZE : (info.blob.blockLength > 0 ? Math.max(4096, Math.ceil(total / info.blob.blockLength)) : BLOB_BLOCK_SIZE)
+    const needPrefetch =
+      windowBytes > 0 && !core.writable && resolved.active !== false && info.blob.blockLength > 0
+    const uniform512 =
+      info.blob.byteOffset === 0 && info.blob.blockLength > 0 && isUniform512(info.blob)
+    let bs = BLOB_BLOCK_SIZE
+    if (!uniform512 && info.blob.blockLength > 0) {
+      bs = Math.max(4096, Math.ceil(total / info.blob.blockLength))
+    }
     let startBlock = info.blob.blockOffset
     let endBlock = info.blob.blockOffset + info.blob.blockLength
     if (needPrefetch) {
       if (uniform512) {
         startBlock = info.blob.blockOffset + Math.floor(start / BLOB_BLOCK_SIZE)
-        endBlock = Math.min(endBlock, info.blob.blockOffset + Math.ceil((start + length) / BLOB_BLOCK_SIZE))
+        endBlock = Math.min(
+          endBlock,
+          info.blob.blockOffset + Math.ceil((start + length) / BLOB_BLOCK_SIZE)
+        )
       } else {
         if (start > 0) {
           const s0 = await core.seek(info.blob.byteOffset + start).catch(() => null)
-          if (res.destroyed) { res.removeListener('close', onEarlyClose); await core.close().catch(noop); return }
+          if (res.destroyed) {
+            res.removeListener('close', onEarlyClose)
+            await core.close().catch(noop)
+            return
+          }
           if (s0) startBlock = s0[0]
         }
         if (start + length < total) {
           const s1 = await core.seek(info.blob.byteOffset + start + length - 1).catch(() => null)
-          if (res.destroyed) { res.removeListener('close', onEarlyClose); await core.close().catch(noop); return }
+          if (res.destroyed) {
+            res.removeListener('close', onEarlyClose)
+            await core.close().catch(noop)
+            return
+          }
           if (s1) endBlock = Math.min(endBlock, s1[0] + 1)
         }
       }
@@ -317,9 +384,26 @@ export function createBlobRangeServer (store, opts = {}) {
       await core.close().catch(noop)
       return
     }
+    // suspend() aborts only registered streams: a request still resolving when it began must not start one now.
+    if (suspended || closingPromise) {
+      await core.close().catch(noop)
+      if (res.headersSent) res.destroy()
+      else {
+        res.removeHeader('Content-Range')
+        res.removeHeader('Content-Length')
+        res.statusCode = 503
+        res.end()
+      }
+      return
+    }
 
     // Feed ByteStream with prefetch off and slide one tight download window ahead of the live HTTP block cursor.
-    const rs = new ByteStream(core, info.blob, { start, length, prefetch: false, highWaterMark: 2 * 1024 * 1024 })
+    const rs = new ByteStream(core, info.blob, {
+      start,
+      length,
+      prefetch: false,
+      highWaterMark: 2 * 1024 * 1024
+    })
     const hex = b4a.toString(info.key, 'hex')
     const winBlocks = needPrefetch ? Math.max(16, Math.ceil(windowBytes / bs)) : 0
     const lowWater = Math.max(8, winBlocks - Math.max(8, winBlocks >> 2))
@@ -343,11 +427,14 @@ export function createBlobRangeServer (store, opts = {}) {
       if (prev) prev.destroy()
     }
 
-    const cleanup = abortRes => {
+    const cleanup = (abortRes) => {
       if (!done) {
         done = true
         activeStreams.delete(streamRec)
-        if (dlRange) { dlRange.destroy(); dlRange = null }
+        if (dlRange) {
+          dlRange.destroy()
+          dlRange = null
+        }
         rs.destroy()
         closeDone = core.close().catch(noop)
         if (abortRes && !res.destroyed) res.destroy()
@@ -360,7 +447,7 @@ export function createBlobRangeServer (store, opts = {}) {
     let served = 0
     advanceWindow()
 
-    rs.on('data', chunk => {
+    rs.on('data', (chunk) => {
       chunksRead++
       served += chunk.byteLength
       // Where the viewer's playhead is: the ceiling keeps a window around this
@@ -369,10 +456,15 @@ export function createBlobRangeServer (store, opts = {}) {
       advanceWindow()
       if (!res.write(chunk)) rs.pause()
     })
-    res.on('drain', () => { if (!done && !ended) rs.resume() })
+    res.on('drain', () => {
+      if (!done && !ended) rs.resume()
+    })
     rs.once('end', () => {
       ended = true
-      if (dlRange) { dlRange.destroy(); dlRange = null }
+      if (dlRange) {
+        dlRange.destroy()
+        dlRange = null
+      }
       activeStreams.delete(streamRec)
       res.end()
     })

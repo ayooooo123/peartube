@@ -1052,7 +1052,13 @@ test(
 
     // Downgrade that remote cached blob core record to version=1 and ensure cache-lru.json tracks it.
     const Corestore = req('corestore')
-    const rawStore = new Corestore(join(viewerDir, 'corestore'))
+    const CoreStorage = req('hypercore-storage')
+    // The node mounts its local-db column family on this RocksDB, so a raw opener must list it.
+    const { LOCAL_DB_CF } = await import('../src/node/local-db.js').catch(() => ({}))
+    assert.equal(typeof LOCAL_DB_CF, 'string', 'local-db exports LOCAL_DB_CF')
+    const rawStore = new Corestore(
+      new CoreStorage(join(viewerDir, 'corestore'), { columnFamilies: [LOCAL_DB_CF] })
+    )
     await rawStore.ready()
     try {
       const v1RemoteDisc = hypercoreCrypto.discoveryKey(Buffer.from(pubV1.blobs, 'hex'))
@@ -1090,7 +1096,9 @@ test(
     // Verify the cleared legacy v1 core actually has 0 blocks on disk after restart.
     await viewer.close()
     viewer = null
-    const verifyV1Store = new Corestore(join(viewerDir, 'corestore'))
+    const verifyV1Store = new Corestore(
+      new CoreStorage(join(viewerDir, 'corestore'), { columnFamilies: [LOCAL_DB_CF] })
+    )
     await verifyV1Store.ready()
     try {
       const verifyV1Core = verifyV1Store.get({

@@ -1216,8 +1216,19 @@ private fun TvRemoteConsoleCard(
     val haptic = LocalHapticFeedback.current
     var tvSearchQuery by remember(session.device.id) { mutableStateOf("") }
     var scrubMs by remember(session.title) { mutableStateOf<Long?>(null) }
+    // The seek command answers asynchronously, and the TV may report its old position first: hold the target.
+    var seekHold by remember(session.title) { mutableStateOf<CastSeekHold?>(null) }
+    LaunchedEffect(session.positionMs, seekHold) {
+        val hold = seekHold ?: return@LaunchedEffect
+        if (hold.settled(session.positionMs, System.currentTimeMillis())) {
+            seekHold = null
+        } else {
+            delay((hold.startedMs + CastSeekHold.HOLD_MS - System.currentTimeMillis()).coerceAtLeast(0L))
+            seekHold = null
+        }
+    }
 
-    val displayPosMs = scrubMs ?: session.positionMs
+    val displayPosMs = scrubMs ?: seekHold?.targetMs ?: session.positionMs
     val tabs = session.tabs.ifEmpty { listOf("home", "library", "discover", "search", "providers", "account") }
     val audioTracks = remember(session.tracks) { session.tracks.filter { it.kind.equals("audio", ignoreCase = true) } }
     val subtitleTracks = remember(session.tracks) { session.tracks.filter { it.kind.equals("subtitle", ignoreCase = true) } }
@@ -1361,6 +1372,7 @@ private fun TvRemoteConsoleCard(
                             },
                             onScrubEnd = { frac ->
                                 val targetMs = (frac.coerceIn(0f, 1f) * session.durationMs).toLong()
+                                seekHold = CastSeekHold(targetMs, System.currentTimeMillis())
                                 scrubMs = null
                                 onCommand("seek", targetMs, null, null, null, null)
                             },
@@ -1403,6 +1415,10 @@ private fun TvRemoteConsoleCard(
                             label = "-10s",
                             onClick = {
                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                seekHold = CastSeekHold(
+                                    castSkipTarget(displayPosMs, -10_000L, session.durationMs),
+                                    System.currentTimeMillis(),
+                                )
                                 onCommand("skip", null, -10_000L, null, null, null)
                             },
                         )
@@ -1434,6 +1450,10 @@ private fun TvRemoteConsoleCard(
                             label = "+10s",
                             onClick = {
                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                seekHold = CastSeekHold(
+                                    castSkipTarget(displayPosMs, 10_000L, session.durationMs),
+                                    System.currentTimeMillis(),
+                                )
                                 onCommand("skip", null, 10_000L, null, null, null)
                             },
                         )

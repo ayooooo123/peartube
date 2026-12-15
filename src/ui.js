@@ -11889,7 +11889,6 @@ function createDoviP5 (video, onFail) {
   cb = video.requestVideoFrameCallback(onFrame)
   return {
     ingest (buf) { frames.ingest(buf) },
-    redraw () { return lastTime >= 0 && draw(lastTime) },
     stop () {
       stopped = true
       gen++
@@ -11981,9 +11980,14 @@ function createDoviP5Gl (video, canvas, onLost) {
     return s
   }
   const prog = gl.createProgram()
-  gl.attachShader(prog, compile(gl.VERTEX_SHADER, '#version 300 es' + String.fromCharCode(10) + 'in vec2 a_pos;out vec2 v_uv;void main(){v_uv=vec2(a_pos.x*0.5+0.5,0.5-a_pos.y*0.5);gl_Position=vec4(a_pos,0.0,1.0);}'))
-  gl.attachShader(prog, compile(gl.FRAGMENT_SHADER, DOVI_P5_FS))
+  const shaders = [
+    compile(gl.VERTEX_SHADER, '#version 300 es' + String.fromCharCode(10) + 'in vec2 a_pos;out vec2 v_uv;void main(){v_uv=vec2(a_pos.x*0.5+0.5,0.5-a_pos.y*0.5);gl_Position=vec4(a_pos,0.0,1.0);}'),
+    compile(gl.FRAGMENT_SHADER, DOVI_P5_FS)
+  ]
+  for (const s of shaders) gl.attachShader(prog, s)
   gl.linkProgram(prog)
+  // The linked program keeps the code; the shader objects are not needed after the link.
+  for (const s of shaders) { gl.detachShader(prog, s); gl.deleteShader(s) }
   if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error('dovi link: ' + gl.getProgramInfoLog(prog))
   gl.useProgram(prog)
   const quad = gl.createBuffer()

@@ -92,14 +92,36 @@ function pageApi() {
   const main = scripts.find((s) => s.includes('function doviP5Shade ('))
   assert.ok(main, 'page script with the Dolby Vision pass')
   const start = main.indexOf('const DOVI_P5_HEADER = ')
-  const end = main.indexOf('const doviGlMat = ', start)
+  const end = main.indexOf('// Draws each presented MSE frame keyed', start)
   assert.ok(start >= 0 && end > start, 'Dolby Vision math block')
   const ctx = vm.createContext({})
   vm.runInContext(
-    main.slice(start, end) + ';globalThis.api = { doviP5Parse, doviP5Uniforms, doviP5Shade }',
+    main.slice(start, end) +
+      ';globalThis.api = { doviP5Parse, doviP5Uniforms, doviP5Shade, doviP5ToneMap, doviPqOetf,' +
+      ' doviP5Pack, DOVI_P5_WGSL, DOVI_P5_WGSL_FLOATS, DOVI_P5_LEN, createDoviP5Frames }',
     ctx
   )
   return ctx.api
+}
+
+// Float offsets of the WGSL uniform struct by the WGSL layout rules (every member here is 16-byte aligned).
+function wgslLayout(wgsl) {
+  const body = wgsl.match(/struct P\{([^}]*)\}/)[1]
+  const size = (type) => {
+    const arr = type.match(/^array<vec4f,(\d+)>$/)
+    if (arr) return 4 * Number(arr[1])
+    if (type === 'mat3x3f') return 12
+    if (type === 'vec4f') return 4
+    throw new Error('unexpected member type ' + type)
+  }
+  const at = {}
+  let next = 0
+  for (const member of body.split(/,(?![^<]*>)/)) {
+    const [name, type] = member.split(':')
+    at[name] = next
+    next += size(type)
+  }
+  return { at, floats: next }
 }
 
 function packFixtureRpu() {
@@ -188,6 +210,105 @@ test('HDR output matches libplacebo PQ output in linear light', () => {
       )
     }
   }
+})
+
+test('the WebGPU uniform buffer holds every uniform where the WGSL struct reads it', () => {
+  const api = pageApi()
+  const u = api.doviP5Uniforms(api.doviP5Parse(packFixtureRpu())[0].set, true)
+  const f = api.doviP5Pack(u)
+  const { at, floats } = wgslLayout(api.DOVI_P5_WGSL)
+  assert.equal(floats, api.DOVI_P5_WGSL_FLOATS)
+  assert.equal(f.length, floats)
+  const same = (got, want, what) =>
+    assert.deepEqual(Array.from(got), Array.from(want, Math.fround), what)
+  same(f.subarray(at.piv, at.piv + 24), u.piv, 'piv')
+  for (let c = 0; c < 3; c++)
+    same(f.subarray(at.rng + 4 * c, at.rng + 4 * c + 2), u.rng.subarray(2 * c, 2 * c + 2), 'rng')
+  same(f.subarray(at.coef, at.coef + 96), u.coef, 'coef')
+  same(f.subarray(at.mmr, at.mmr + 576), u.mmr, 'mmr')
+  // mat3x3f: three columns, each padded to a vec4.
+  for (const name of ['nl', 'lms2rgb']) {
+    for (let j = 0; j < 3; j++) {
+      same(
+        f.subarray(at[name] + 4 * j, at[name] + 4 * j + 3),
+        [u[name][j], u[name][3 + j], u[name][6 + j]],
+        name + ' column ' + j
+      )
+    }
+  }
+  same(f.subarray(at.off, at.off + 3), u.off, 'off')
+  same(f.subarray(at.tone, at.tone + 4), u.tone, 'tone')
+  same(f.subarray(at.knee, at.knee + 4), u.knee, 'knee')
+  same(f.subarray(at.misc, at.misc + 2), [u.scale, u.gain], 'misc')
+})
+
+test('HDR output keeps content up to 1000 nits and maps brighter masters to 1000 nits', () => {
+  const { doviP5Parse, doviP5Uniforms, doviP5ToneMap, doviPqOetf } = pageApi()
+  const set = Float32Array.from(doviP5Parse(packFixtureRpu())[0].set)
+  const pq = (nits) => doviPqOetf(nits / 10000)
+  set[23] = pq(4000) // L1 max of a 4000-nit master
+  const u = doviP5Uniforms(set, true)
+  assert.ok(
+    Math.abs(doviP5ToneMap(u, pq(4000)) - pq(1000)) < 1e-6,
+    'the 4000-nit peak lands at 1000 nits'
+  )
+  for (const nits of [0.1, 10, 100]) {
+    assert.ok(
+      Math.abs(doviP5ToneMap(u, pq(nits)) - pq(nits)) < 0.002,
+      `${nits} nits passes unchanged`
+    )
+  }
+})
+
+test('the frame store picks the parameters of the frame on screen', () => {
+  const { createDoviP5Frames, DOVI_P5_LEN } = pageApi()
+  const message = (marks, frames) => {
+    const f = new Float64Array(2 + marks.length * DOVI_P5_LEN + frames.length * 2)
+    f[0] = marks.length
+    f[1] = frames.length
+    marks.forEach((m, i) => {
+      f[2 + i * DOVI_P5_LEN] = m
+    })
+    frames.forEach(([pts, set], j) => {
+      f[2 + marks.length * DOVI_P5_LEN + j * 2] = pts
+      f[3 + marks.length * DOVI_P5_LEN + j * 2] = set
+    })
+    return f.buffer
+  }
+  const video = { currentTime: 1 }
+  const store = createDoviP5Frames(video)
+  const mark = (t) => store.pick(t)?.[0] ?? null
+  store.ingest(
+    message(
+      [1, 2],
+      [
+        [1, 0],
+        [1.0417, 1],
+        [1.0833, 0],
+        [1.125, 1]
+      ]
+    )
+  )
+  assert.equal(mark(0.99), null, 'no parameters before the first frame')
+  assert.equal(mark(0.9995), 1, 'mediaTime 0.5 ms early still finds its frame')
+  assert.equal(mark(1.0397), 1, 'between frames: the earlier frame')
+  assert.equal(mark(1.0412), 2, '90 kHz rounding: 0.5 ms early is the next frame')
+  assert.equal(mark(50), 2, 'after the last frame: the last frame')
+  store.ingest(
+    message(
+      [3],
+      [
+        [1, 0],
+        [1.0833, 0]
+      ]
+    )
+  )
+  assert.equal(mark(1.05), 3, 'a resent segment replaces every frame in its span')
+  assert.equal(mark(1.13), 2, 'frames after the resent segment stay')
+  video.currentTime = 100
+  store.ingest(message([4], [[100, 0]]))
+  assert.equal(mark(1.05), null, 'frames 30 s behind playback are dropped')
+  assert.equal(mark(100), 4)
 })
 
 test('without the pass the same pixels turn green', () => {

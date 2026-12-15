@@ -5811,6 +5811,41 @@ mod tests {
     }
 
     #[test]
+    fn profile5_hevc_goes_to_mse_as_plain_hvc1_with_the_carrier_tag() {
+        // Chromium rejects a profile 5 dvcC on an hvc1 SourceBuffer; the page shader decodes the IPT carrier instead.
+        let mut params = CodecParameters::video("hevc".into());
+        params.width = Some(3840);
+        params.height = Some(2160);
+        params.options.insert(OPT_CONTAINER_DOVI, hex_encode(&build_dovi_record(5, 6, true, false, true, 0)));
+        let mut colr_nclx = Some((9, 16, 9, false));
+        let (_, _, dovi_config) =
+            extract_hdr_and_dovi_boxes(&params, None, NalFraming::LengthPrefixed(4), &[], &mut colr_nclx);
+        assert_eq!(dovi_config, Some(DoviSignal::P5Shader));
+        assert_eq!(colr_nclx, Some((1, 13, 6, true)));
+
+        let cfg = MseVideoConfig {
+            kind: VideoCodecKind::Hevc,
+            width: 3840,
+            height: 2160,
+            framing: NalFraming::LengthPrefixed(4),
+            container: MseContainer::Fmp4,
+            config_box_fourcc: *b"hvcC",
+            sample_entry_fourcc: *b"hvc1",
+            config_payload: vec![1u8; 23],
+            codec_string: "hvc1.2.4.L153.B0".to_string(),
+            frame_ticks_90k: 3750,
+            colr_nclx,
+            mdcv: None,
+            clli: None,
+            dovi_config,
+            pasp: None,
+        };
+        let init = build_fmp4_init(&cfg);
+        assert!(!init.windows(4).any(|w| w == b"dvcC" || w == b"dvvC"), "profile 5 init must not carry a Dolby Vision record");
+        assert!(init.windows(15).any(|w| w == b"colrnclx\x00\x01\x00\x0d\x00\x06\x80"), "profile 5 init tags the carrier BT.601 full range");
+    }
+
+    #[test]
     fn probe_mse_video_extracts_sei_and_mkv_ebml_hdr_and_dovi_boxes() {
         // Build an HEVC Prefix SEI (NAL type 39) carrying SEI 137 (mdcv) and SEI 144 (clli: MaxCLL=1200, MaxFALL=350).
         let mut sei_nal = vec![39 << 1, 1];

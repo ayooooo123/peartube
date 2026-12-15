@@ -104,6 +104,19 @@ function pageApi() {
   return ctx.api
 }
 
+// The page's player block run against browser stand-ins in `env`.
+function playerApi(env) {
+  const scripts = [...page.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi)].map((m) => m[1])
+  const main = scripts.find((s) => s.includes('function createDoviP5 ('))
+  assert.ok(main, 'page script with the Dolby Vision player')
+  const start = main.indexOf('const DOVI_P5_HEADER = ')
+  const end = main.indexOf('function stopDoviP5 (', start)
+  assert.ok(start >= 0 && end > start, 'Dolby Vision player block')
+  const ctx = vm.createContext(env)
+  vm.runInContext(main.slice(start, end) + ';globalThis.api = { createDoviP5 }', ctx)
+  return ctx.api
+}
+
 // Float offsets of the WGSL uniform struct by the WGSL layout rules (every member here is 16-byte aligned).
 function wgslLayout(wgsl) {
   const body = wgsl.match(/struct P\{([^}]*)\}/)[1]
@@ -309,6 +322,80 @@ test('the frame store picks the parameters of the frame on screen', () => {
   store.ingest(message([4], [[100, 0]]))
   assert.equal(mark(1.05), null, 'frames 30 s behind playback are dropped')
   assert.equal(mark(100), 4)
+})
+
+test("a stopped player's late WebGPU setup leaves the next player's HDR canvas alone", async () => {
+  // The page has one HDR canvas for every player, so its WebGPU context is shared as well.
+  const log = []
+  const gpuCtx = {
+    config: null,
+    configure(config) {
+      this.config = config
+      log.push(`configure ${config.device.owner}`)
+    },
+    unconfigure() {
+      this.config = null
+      log.push('unconfigure')
+    },
+    getConfiguration() {
+      return this.config
+    }
+  }
+  const hdrCanvas = {
+    style: { display: 'block' },
+    getContext: (kind) => (kind === 'webgpu' ? gpuCtx : null)
+  }
+  const device = (owner) => ({
+    owner,
+    lost: new Promise(() => {}),
+    createShaderModule: () => ({ getCompilationInfo: async () => ({ messages: [] }) }),
+    createRenderPipelineAsync: async () => ({ getBindGroupLayout: () => ({}) }),
+    createSampler: () => ({}),
+    createBuffer: () => ({}),
+    destroy: () => log.push(`destroy ${owner}`)
+  })
+  // Each player's adapter request waits until the test hands it an owner.
+  const adapters = []
+  const { createDoviP5 } = playerApi({
+    console,
+    GPUBufferUsage: { UNIFORM: 64, COPY_DST: 8 },
+    window: {
+      matchMedia: () => ({ matches: true, addEventListener() {}, removeEventListener() {} })
+    },
+    navigator: {
+      gpu: {
+        requestAdapter: () =>
+          new Promise((resolve) => {
+            adapters.push((owner) => resolve({ requestDevice: async () => device(owner) }))
+          })
+      }
+    },
+    $: (id) => (id === 'pDoviHdrCanvas' ? hdrCanvas : { style: {}, getContext: () => null })
+  })
+  const video = () => ({ requestVideoFrameCallback: () => 1, cancelVideoFrameCallback() {} })
+  const settle = async () => {
+    for (let i = 0; i < 20; i++) await new Promise((resolve) => setImmediate(resolve))
+  }
+  const failures = []
+  const first = createDoviP5(video(), (err) => failures.push(err))
+  first.stop()
+  createDoviP5(video(), (err) => failures.push(err))
+  assert.equal(adapters.length, 2, 'each player starts a WebGPU setup')
+
+  adapters[1]('second')
+  await settle()
+  assert.deepEqual(log, ['configure second'], 'the playing pass configures the canvas')
+
+  adapters[0]('first')
+  await settle()
+  assert.equal(gpuCtx.config?.device.owner, 'second', "the canvas keeps the playing pass's device")
+  assert.deepEqual(
+    log.filter((line) => line !== 'destroy first'),
+    ['configure second'],
+    'the stopped setup neither configures nor unconfigures the shared canvas'
+  )
+  assert.equal(hdrCanvas.style.display, 'block', 'the stopped setup does not hide the canvas')
+  assert.deepEqual(failures, [])
 })
 
 test('without the pass the same pixels turn green', () => {

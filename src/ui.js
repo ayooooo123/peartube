@@ -11873,7 +11873,8 @@ function createDoviP5 (video, onFail) {
       console.warn('[peartube] dolby vision HDR pass, using SDR', err)
       try { useGl() } catch (e) { fail(e) }
     }
-    createDoviP5Gpu(video, $('pDoviHdrCanvas'), toSdr).then(r => {
+    createDoviP5Gpu(video, $('pDoviHdrCanvas'), toSdr, () => !stopped && g === gen).then(r => {
+      if (!r) return
       if (stopped || g !== gen) r.stop()
       else use(r)
     }, toSdr)
@@ -11901,17 +11902,15 @@ function createDoviP5 (video, onFail) {
 }
 
 // HDR renderer: imports the frame as an external texture each draw and writes extended linear BT.709.
-async function createDoviP5Gpu (video, canvas, onLost) {
+// Every player shares the canvas, so the setup touches it only while current() says it still belongs to the pass
+// that asked; a setup that a stop or a newer setup replaced resolves to null and leaves the canvas alone.
+async function createDoviP5Gpu (video, canvas, onLost, current) {
   const adapter = await navigator.gpu.requestAdapter()
   if (!adapter) throw new Error('no WebGPU adapter')
   const device = await adapter.requestDevice()
   let stopped = false
+  let ctx = null
   try {
-    const ctx = canvas.getContext('webgpu')
-    if (!ctx) throw new Error('no WebGPU canvas context')
-    // Extended tone mapping keeps values above 1 (SDR white) up to the screen's HDR headroom.
-    ctx.configure({ device, format: 'rgba16float', colorSpace: 'srgb-linear', toneMapping: { mode: 'extended' }, alphaMode: 'opaque' })
-    if (ctx.getConfiguration?.().toneMapping?.mode !== 'extended') throw new Error('no extended-range canvas')
     const module = device.createShaderModule({ code: DOVI_P5_WGSL })
     const errors = (await module.getCompilationInfo()).messages.filter(m => m.type === 'error')
     if (errors.length) throw new Error('dovi wgsl: ' + errors.map(m => m.lineNum + ': ' + m.message).join('; '))
@@ -11921,6 +11920,16 @@ async function createDoviP5Gpu (video, canvas, onLost) {
       fragment: { module, entryPoint: 'fs', targets: [{ format: 'rgba16float' }] },
       primitive: { topology: 'triangle-list' }
     })
+    if (!current()) {
+      stopped = true
+      device.destroy()
+      return null
+    }
+    ctx = canvas.getContext('webgpu')
+    if (!ctx) throw new Error('no WebGPU canvas context')
+    // Extended tone mapping keeps values above 1 (SDR white) up to the screen's HDR headroom.
+    ctx.configure({ device, format: 'rgba16float', colorSpace: 'srgb-linear', toneMapping: { mode: 'extended' }, alphaMode: 'opaque' })
+    if (ctx.getConfiguration?.().toneMapping?.mode !== 'extended') throw new Error('no extended-range canvas')
     const sampler = device.createSampler({ magFilter: 'linear', minFilter: 'linear' })
     const ubuf = device.createBuffer({ size: DOVI_P5_WGSL_FLOATS * 4, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST })
     const packed = new WeakMap()
@@ -11963,6 +11972,7 @@ async function createDoviP5Gpu (video, canvas, onLost) {
     }
   } catch (err) {
     stopped = true
+    ctx?.unconfigure()
     device.destroy()
     throw err
   }

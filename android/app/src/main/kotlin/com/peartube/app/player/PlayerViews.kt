@@ -158,7 +158,7 @@ class PlayerHost(private val activity: Activity) {
         val interactive = runCatching {
             activity.getSystemService(PowerManager::class.java)?.isInteractive != false
         }.getOrDefault(true)
-        publish(drain.reset(hiddenForBackgroundAudio || !interactive))
+        publish(drain.reset(hidden = hiddenForBackgroundAudio, audioOnly = !interactive))
         hdrRefresh.reset()
         forgetPicture()
         beginRetirement()
@@ -320,7 +320,7 @@ class PlayerHost(private val activity: Activity) {
         miniMode = false
         miniCornerRadiusPx = 0f
         hiddenForBackgroundAudio = false
-        publish(drain.reset(false))
+        publish(drain.reset(hidden = false, audioOnly = false))
         stopVsyncSampling()
         restoreDisplayMode()
         beginRetirement()
@@ -378,11 +378,11 @@ class PlayerHost(private val activity: Activity) {
                 it.fit(aspect)
                 it.setMiniMode(miniMode, miniCornerRadiusPx)
                 if (frameRate > 0f) it.setSurfaceFrameRate(frameRate)
-                if (hiddenForBackgroundAudio) {
-                    it.setBackgroundAudioHidden(true, null)
-                } else if (pipMode) {
+                // Hide first, so PiP layout does not show views that open hidden.
+                if (hiddenForBackgroundAudio) it.setBackgroundAudioHidden(true, null)
+                if (pipMode) {
                     it.setPipMode(true, if (hasFrame) frame else null)
-                } else if (hasFrame) {
+                } else if (hasFrame && !hiddenForBackgroundAudio) {
                     it.place(frame)
                 }
             }

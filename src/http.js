@@ -13,6 +13,7 @@ import {
   isClearnetMetaBlocked
 } from './meta-http.js'
 import { isStoryboardSheetToken } from './discover-storyboard.js'
+import { withoutSubtitles } from './discover-video.js'
 import { RECEIVER_HTML, RECEIVER_JS } from './chromecast-receiver.js'
 import { MEDIA_FILE, ipv6Groups, mediaFormat, parseUri, safeEqual } from './protocol.js'
 
@@ -668,7 +669,8 @@ export function createApi(state) {
         const payload = await body(req)
         // Storyboards are optional clearnet egress: refuse them while a privacy mode is on.
         if (payload?.storyboardOnly && isClearnetMetaBlocked(state)) return { storyboard: null }
-        return state.discover.watch(payload)
+        const reply = await state.discover.watch(payload)
+        return isClearnetMetaBlocked(state) ? withoutSubtitles(reply) : reply
       }
       if (req.method === 'POST' && path === '/v1/discover/channel') {
         return state.discover.channel(await body(req))
@@ -1340,6 +1342,12 @@ export function createApi(state) {
     if (discoverSubMatch) {
       if (!state.discover?.serveSubtitle) {
         res.writeHead(404, CORS)
+        res.end()
+        return
+      }
+      // Checked per request, so a privacy mode turned on after the watch reply still holds.
+      if (isClearnetMetaBlocked(state)) {
+        res.writeHead(204, CORS)
         res.end()
         return
       }

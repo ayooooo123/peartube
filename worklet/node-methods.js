@@ -1,18 +1,23 @@
 import { join } from 'node:path'
 import { generateRecoveryPhrase } from '../src/mnemonic.js'
 import { purgeDirContentsSafe } from '../src/node/safe-dir-scan.js'
+import { removeEntries } from '../src/http.js'
 
-const IDLE_WORK_DIRS = ['youtube-work', 'rumble-work', 'soundcloud-work']
+// Only the save jobs of these providers write `<name>-work` (src/providers/youtube.js, rumble.js, soundcloud.js).
+// Acquire jobs use their own `ubit-dl-*` folders, and Soulseek uses `.slsk-job-*`, so neither of them holds these.
+const WORK_PROVIDERS = ['youtube', 'rumble', 'soundcloud']
+
+// A save job may still have files in its work folder until it ends. Save jobs (src/providers/save-jobs.js) carry
+// `status`; any word other than these three means the job is live.
+const SETTLED = new Set(['done', 'failed', 'cancelled'])
+const live = (j) => Boolean(j) && !SETTLED.has(j.status)
 
 function clearIdleWorkDirs(storage, api) {
   if (!storage) return 0
-  const activeAcquire = api?.acquirer
-    ?.list?.()
-    ?.some((j) => j && (j.state === 'queued' || j.state === 'running'))
-  if (activeAcquire) return 0
+  if (api?.state?.mirror?.listProviderJobs?.(WORK_PROVIDERS)?.some(live)) return 0
   let freed = 0
-  for (const name of IDLE_WORK_DIRS) {
-    freed += purgeDirContentsSafe(join(storage, name))
+  for (const name of WORK_PROVIDERS) {
+    freed += purgeDirContentsSafe(join(storage, `${name}-work`))
   }
   return freed
 }
@@ -57,9 +62,17 @@ export function createNodeMethods({
       const res = await n.removeSource(key)
       return { ...res, sources: n.listSources(), discovered: await n.discoveredSources() }
     },
+    // The same removal as the library's Delete (POST /v1/entries/remove): the file's other announces go too, and a
+    // copy this device staged or mirrored for it is deleted. A plain channel remove left that copy on disk with no
+    // library row, so Delete Copies (stagedCopies) could never reclaim it.
     remove: async ({ key }) => {
-      await (await current()).remove(key)
-      update()
+      const res = await removeEntries(
+        await current(),
+        getPeerApi()?.state || {},
+        { notify: () => update() },
+        { key }
+      )
+      if (!res.removed.length) throw new Error(res.notRemoved[0]?.reason || 'Remove failed')
       return { removed: true, key }
     },
     identity: async ({ revealMnemonic = false } = {}) =>

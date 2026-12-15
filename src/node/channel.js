@@ -147,8 +147,8 @@ export async function createChannel(ctx) {
   ctx.replication.registerTopic(channel.discoveryKey, primaryScope)
   let channelHasEntries = false
   if (!isGuest) {
-    if (channel.bootstrap.writable && !ctx.identity.foundedKey())
-      ctx.identity.markFounded(primaryKey)
+    // The genesis writer founded it, also when the record kept the channel of an earlier seed (first launch).
+    if (channel.bootstrap.writable) ctx.identity.markFounded(primaryKey)
     if (ctx.identity.isDirty()) {
       try {
         ctx.identity.saveIdentity()

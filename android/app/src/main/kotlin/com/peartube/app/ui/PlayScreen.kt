@@ -534,6 +534,7 @@ fun VideoSessionHost(
             st.videoFps?.let { host.matchFrameRate(it) }
             host.shown(st.positionMs)
             host.dynamicRange(st.videoDynamicRange, st.presentedFrames)
+            host.showSubtitles(st.tracks.any { it.kind == "subtitle" && it.stream == st.subtitle })
             state = st
             model.updateVideoPlaybackState(
                 playing = st.playing && !st.ended,

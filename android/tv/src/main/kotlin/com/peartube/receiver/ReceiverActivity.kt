@@ -1251,6 +1251,7 @@ private fun TvAppRoot(
                     }
                     snap.displayAspect?.let { host.fit(it) }
                     snap.videoFps?.let { host.matchFrameRate(it) }
+                    host.showSubtitles(snap.tracks.any { it.kind == "subtitle" && it.stream == snap.subtitle })
                     val nowUptimeMs = SystemClock.uptimeMillis()
                     val readinessStep = TvStateLogic.advancePromptReadiness(
                         current = promptReadiness,

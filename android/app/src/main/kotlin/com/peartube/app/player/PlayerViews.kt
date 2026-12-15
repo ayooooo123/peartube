@@ -35,6 +35,8 @@ import com.peartube.app.shouldApplyScreenEdgesForMode
 import com.peartube.app.shouldSkipLetterboxSamplingForMode
 import kotlinx.coroutines.flow.StateFlow
 import kotlin.math.abs
+import kotlin.math.ceil
+import kotlin.math.floor
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 
@@ -87,6 +89,7 @@ class PlayerHost(private val activity: Activity) {
     private var miniMode = false
     private var miniCornerRadiusPx = 0f
     private var hiddenForBackgroundAudio = false
+    private var subtitlesShown = false
 
     /**
      * Switches the native video container into or out of full-bleed PiP layout immediately when
@@ -174,24 +177,32 @@ class PlayerHost(private val activity: Activity) {
         }.getOrDefault(true)
         publish(drain.reset(hidden = hiddenForBackgroundAudio, audioOnly = !interactive))
         hdrRefresh.reset()
+        subtitlesShown = false
         forgetPicture()
         beginRetirement()
         advance()
         requestVsyncSample()
     }
 
-    /** Moves the views over [left, top, width, height] in window pixels. */
+    /**
+     * Moves the views over [left, top, width, height] in window pixels. The edges grow out to
+     * even pixels: a 4:2:0 video plane takes only even positions and sizes on the screen.
+     */
     fun place(left: Int, top: Int, width: Int, height: Int) {
         val content = activity.findViewById<ViewGroup>(android.R.id.content)
         val origin = IntArray(2).also { content.getLocationInWindow(it) }
-        val nextLeft = left - origin[0]
-        val nextTop = top - origin[1]
+        val evenLeft = evenDown(left)
+        val evenTop = evenDown(top)
+        val evenWidth = evenUp(left + width) - evenLeft
+        val evenHeight = evenUp(top + height) - evenTop
+        val nextLeft = evenLeft - origin[0]
+        val nextTop = evenTop - origin[1]
         // Never poke Android's layout pass unless the slot truly moved, so SurfaceFlinger stays locked on its hardware plane.
-        if (hasFrame && frame[0] == nextLeft && frame[1] == nextTop && frame[2] == width && frame[3] == height) return
+        if (hasFrame && frame[0] == nextLeft && frame[1] == nextTop && frame[2] == evenWidth && frame[3] == evenHeight) return
         frame[0] = nextLeft
         frame[1] = nextTop
-        frame[2] = width
-        frame[3] = height
+        frame[2] = evenWidth
+        frame[3] = evenHeight
         hasFrame = true
         if (!pipMode) {
             views?.takeUnless { it.closing }?.place(frame)
@@ -210,8 +221,19 @@ class PlayerHost(private val activity: Activity) {
     }
 
     /**
+     * Shows the subtitle surface only while the stream draws subtitles on it. A shown surface is
+     * one more layer on the screen above the video, even with nothing drawn.
+     */
+    fun showSubtitles(shown: Boolean) {
+        if (subtitlesShown == shown) return
+        subtitlesShown = shown
+        views?.takeUnless { it.closing }?.showSubtitles(shown)
+    }
+
+    /**
      * Playback reached [positionMs], so a new frame may be on screen: read it back and look for
-     * bars encoded into it. Frames drive this, never a clock; one read-back runs at a time.
+     * bars encoded into it. Frames drive this, never a clock; one read-back runs at a time, and
+     * none once [Letterbox.settled].
      */
     fun shown(positionMs: Long) {
         val currentMode = when {
@@ -221,7 +243,7 @@ class PlayerHost(private val activity: Activity) {
             else -> VideoDisplayMode.Fullscreen
         }
         if (shouldSkipLetterboxSamplingForMode(currentMode, pipMode || activity.isInPictureInPictureMode)) return
-        if (positionMs == readPosition || reading || aspect <= 0f) return
+        if (positionMs == readPosition || reading || aspect <= 0f || letterbox.settled) return
         val current = views?.takeUnless { it.closing } ?: return
         readPosition = positionMs
         val bitmap = sample ?: Bitmap.createBitmap(SAMPLE, SAMPLE, Bitmap.Config.ARGB_8888).also {
@@ -390,6 +412,7 @@ class PlayerHost(private val activity: Activity) {
             views = PlayerViews(activity, this, handler).also {
                 it.crop(crop)
                 it.fit(aspect)
+                it.showSubtitles(subtitlesShown)
                 it.setMiniMode(miniMode, miniCornerRadiusPx)
                 if (frameRate > 0f) it.setSurfaceFrameRate(frameRate)
                 // Hide first, so PiP layout does not show views that open hidden.
@@ -409,6 +432,7 @@ private class PlayerViews(private val activity: Activity, host: PlayerHost, priv
     private val video = SurfaceView(activity)
     private val videoCallback = SurfaceCallback(activity, host, handler, 1)
     private val subtitleCallback = SurfaceCallback(activity, host, handler, 2)
+    private val subtitles = SurfaceView(activity)
 
     // The slot's size, the picture's width over its height (0: unknown, fill the slot), and
     // the part of the frame that is picture rather than encoded bars (null: all of it).
@@ -428,7 +452,6 @@ private class PlayerViews(private val activity: Activity, host: PlayerHost, priv
 
     init {
         video.holder.addCallback(videoCallback)
-        val subtitles = SurfaceView(activity)
         subtitles.setZOrderMediaOverlay(true)
         subtitles.holder.setFormat(PixelFormat.TRANSLUCENT)
         subtitles.holder.addCallback(subtitleCallback)
@@ -576,6 +599,12 @@ private class PlayerViews(private val activity: Activity, host: PlayerHost, priv
         layoutVideo()
     }
 
+    /** A gone surface view has no surface, so no layer on the screen. */
+    fun showSubtitles(shown: Boolean) {
+        if (closing) return
+        subtitles.visibility = if (shown) View.VISIBLE else View.GONE
+    }
+
     fun crop(crop: Crop?) {
         if (closing || this.crop == crop) return
         this.crop = crop
@@ -612,7 +641,9 @@ private class PlayerViews(private val activity: Activity, host: PlayerHost, priv
     // The picture, less its encoded bars, as large as the slot allows, with every pixel of it on
     // the screen: clear of the rounded corners and the camera hole ([visibleFit]). The view holds
     // the whole frame at that scale, so the encoded bars fall around it, off the screen where the
-    // picture spans it. Resizing the view keeps its surface; only surfaceChanged follows.
+    // picture spans it. Resizing the view keeps its surface; only surfaceChanged follows. The
+    // view's edges grow out to even pixels, like the slot's in [PlayerHost.place], so the 4:2:0
+    // video plane gets an even position and size on the screen.
     private fun layoutVideo() {
         val (w, h) = slotWidth to slotHeight
         val next = if (aspect <= 0f || w <= 0 || h <= 0) {
@@ -623,11 +654,13 @@ private class PlayerViews(private val activity: Activity, host: PlayerHost, priv
             val picture = visibleFit(w.toFloat(), h.toFloat(), aspect * c.width / c.height, corners, holes)
             val frameW = picture.width / c.width
             val frameH = picture.height / c.height
+            val left = evenDown(floor(picture.left - c.left * frameW).toInt())
+            val top = evenDown(floor(picture.top - c.top * frameH).toInt())
             intArrayOf(
-                frameW.roundToInt(),
-                frameH.roundToInt(),
-                (picture.left - c.left * frameW).roundToInt(),
-                (picture.top - c.top * frameH).roundToInt(),
+                evenUp(ceil(picture.left - c.left * frameW + frameW).toInt()) - left,
+                evenUp(ceil(picture.top - c.top * frameH + frameH).toInt()) - top,
+                left,
+                top,
             )
         }
         if (next.contentEquals(appliedVideo)) return
@@ -697,6 +730,12 @@ private class PlayerViews(private val activity: Activity, host: PlayerHost, priv
 }
 
 private val FULL_FRAME = Crop(0f, 0f, 1f, 1f)
+
+/** [v] or the even pixel below it. */
+private fun evenDown(v: Int) = v and -2
+
+/** [v] or the even pixel above it. */
+private fun evenUp(v: Int) = (v + 1) and -2
 
 private class SurfaceCallback(
     private val activity: Activity,

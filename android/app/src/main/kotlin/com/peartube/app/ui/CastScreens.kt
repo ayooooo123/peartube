@@ -1877,7 +1877,8 @@ fun CastRemoteBar(model: AppModel) {
     val lastCastSession by model.lastCastSession.collectAsState()
     val ccStatus by model.chromecastStatus.collectAsState()
     val lanTvSession by model.lanTvSession.collectAsState()
-    val lanTvUnreachable by model.lanTvUnreachable.collectAsState()
+    val lanTvReach by model.lanTvReach.collectAsState()
+    val lanTvUnreachable = lanTvReach.unreachable
     val density = LocalDensity.current
     val upThresholdPx = remember(density) { with(density) { 40.dp.toPx() } }
 

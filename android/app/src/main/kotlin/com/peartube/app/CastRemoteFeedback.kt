@@ -41,6 +41,24 @@ internal data class CastSeekHold(val targetMs: Long, val startedMs: Long) {
     }
 }
 
+/**
+ * Whether the connected LAN TV answers status reads. Only reads of [deviceId] count, so a late result from a
+ * TV the user left changes nothing, and any successful read clears the misses. Connect to a TV with a new value.
+ */
+data class LanTvReach(val deviceId: String? = null, val misses: Int = 0) {
+    val unreachable: Boolean get() = misses >= MISSES_UNTIL_UNREACHABLE
+
+    fun read(id: String, ok: Boolean): LanTvReach = when {
+        id != deviceId -> this
+        ok -> copy(misses = 0)
+        else -> copy(misses = misses + 1)
+    }
+
+    companion object {
+        const val MISSES_UNTIL_UNREACHABLE = 2
+    }
+}
+
 /** Where a skip of [deltaMs] from the position the remote shows lands, kept inside the media. */
 internal fun castSkipTarget(shownMs: Long, deltaMs: Long, durationMs: Long): Long {
     val target = (shownMs + deltaMs).coerceAtLeast(0L)

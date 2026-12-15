@@ -55,6 +55,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
@@ -1207,8 +1208,11 @@ class AppModel(private val app: Application) {
     private var chromecastPollJob: Job? = null
     private var lanTvPollJob: Job? = null
 
-    /** True after two status reads in a row from the connected LAN TV failed; the remote bar says so. */
-    val lanTvUnreachable = MutableStateFlow(false)
+    /** Failed status reads from the connected LAN TV; the remote bar says when it stops answering. */
+    val lanTvReach = MutableStateFlow(LanTvReach())
+
+    private fun recordLanTvRead(deviceId: String, ok: Boolean) = lanTvReach.update { it.read(deviceId, ok) }
+
     private var lastChromecastScanMs: Long = 0L
     private var castPresearchTarget: ExternalCastTarget? = null
     private var castPresearchDeferred: Deferred<Result<ExternalSearchResult>>? = null
@@ -4734,6 +4738,7 @@ class AppModel(private val app: Application) {
                     if (lanTvSession.value?.device?.id == found.id) {
                         lanTvSession.value = st
                     }
+                    recordLanTvRead(found.id, ok = true)
                 }.onFailure { err ->
                     android.util.Log.w("PearTube", "LanTv probe failed for ${found.name} (${found.host}:${found.port}): ${err.message}")
                 }
@@ -4745,14 +4750,16 @@ class AppModel(private val app: Application) {
         chromecastError.value = null
         val preview = lanTvPreviews.value[device.id]
         lanTvSession.value = preview ?: LanTvCastSession(device = device)
-        lanTvUnreachable.value = false
+        lanTvReach.value = LanTvReach(device.id)
         ensureLanTvPolling()
         showTvsDialog.value = true
         scope.launch {
             LanTvCastClient.fetchState(device).onSuccess { st ->
                 lanTvSession.value = st
                 lanTvPreviews.value = lanTvPreviews.value + (device.id to st)
+                recordLanTvRead(device.id, ok = true)
             }.onFailure { err ->
+                recordLanTvRead(device.id, ok = false)
                 android.util.Log.w("PearTube", "LanTv connect failed for ${device.name}: ${err.message}")
                 chromecastError.value = err.message ?: "Could not connect to ${device.name}."
             }
@@ -4761,7 +4768,7 @@ class AppModel(private val app: Application) {
 
     fun disconnectLanTv() {
         lanTvSession.value = null
-        lanTvUnreachable.value = false
+        lanTvReach.value = LanTvReach()
         lanTvPollJob?.cancel()
     }
 
@@ -4769,18 +4776,15 @@ class AppModel(private val app: Application) {
     private fun ensureLanTvPolling() {
         if (lanTvPollJob?.isActive == true) return
         lanTvPollJob = scope.launch {
-            var misses = 0
             while (true) {
                 delay(3_000)
                 val active = lanTvSession.value ?: break
                 if (showTvsDialog.value) continue
                 LanTvCastClient.fetchState(active.device).onSuccess { st ->
-                    misses = 0
-                    lanTvUnreachable.value = false
                     if (lanTvSession.value?.device?.id == active.device.id) lanTvSession.value = st
+                    recordLanTvRead(active.device.id, ok = true)
                 }.onFailure {
-                    misses++
-                    if (misses >= 2) lanTvUnreachable.value = true
+                    recordLanTvRead(active.device.id, ok = false)
                 }
             }
         }
@@ -4796,6 +4800,9 @@ class AppModel(private val app: Application) {
                         lanTvSession.value = st
                     }
                     lanTvPreviews.value = lanTvPreviews.value + (active.device.id to st)
+                    recordLanTvRead(active.device.id, ok = true)
+                }.onFailure {
+                    recordLanTvRead(active.device.id, ok = false)
                 }
             }
         }
@@ -4845,7 +4852,7 @@ class AppModel(private val app: Application) {
                     startPositionMs = pending.startPositionMs,
                 ).onSuccess { st ->
                     lanTvSession.value = st
-                    lanTvUnreachable.value = false
+                    lanTvReach.value = LanTvReach(device.id)
                     ensureLanTvPolling()
                     pendingCast.value = null
                     showTvsDialog.value = false
@@ -4892,6 +4899,7 @@ class AppModel(private val app: Application) {
                     lanTvSession.value = st
                 }
                 lanTvPreviews.value = lanTvPreviews.value + (active.device.id to st)
+                recordLanTvRead(active.device.id, ok = true)
             }.onFailure { err ->
                 android.util.Log.w("PearTube", "LanTv command '$action' failed for ${active.device.name}: ${err.message}")
                 error.value = err.message

@@ -31,7 +31,12 @@ function makeMkvPayload(size) {
   return buf
 }
 
-async function createSeededBlob(t, blobSpecEncoding, size = 1_400_000) {
+async function createSeededBlob(
+  t,
+  blobSpecEncoding,
+  size = 1_400_000,
+  blockSize = BLOB_BLOCK_SIZE
+) {
   const dir = mkdtempSync(join(tmpdir(), 'peartube-media-session-'))
   const store = new Corestore(dir)
   t.after(async () => {
@@ -41,7 +46,7 @@ async function createSeededBlob(t, blobSpecEncoding, size = 1_400_000) {
 
   const core = store.get({ name: 'test-video' })
   await core.ready()
-  const blobs = new Hyperblobs(core, { blockSize: BLOB_BLOCK_SIZE })
+  const blobs = new Hyperblobs(core, { blockSize })
   const payload = makeMkvPayload(size)
   const blob = await blobs.put(payload)
   const hex = b4a.toString(core.key, 'hex')
@@ -363,6 +368,47 @@ test('media session closes a connection that stops delivering blocks, so the rea
   assert.equal(outcome, 'done', 'a read on a silent connection must finish over a fresh one')
   assert.equal(joins, 2)
   assert.ok(b4a.equals(b4a.concat(received), payload))
+})
+
+test('media session guards the seek of a non-uniform blob, so a read past its start finishes over a fresh connection', async (t) => {
+  const { blobSpecEncoding, createMediaSessionManager } = await loadMediaSession()
+  // 64 KiB blocks: a read that starts past byte 0 first seeks the Merkle tree over the network for its block.
+  const {
+    store: writer,
+    hex,
+    blobSpec,
+    payload
+  } = await createSeededBlob(t, blobSpecEncoding, 1_400_000, 64 * 1024)
+  const { reader, link } = await createReaderOf(t, writer, hex)
+  let joins = 1
+  link.readerSide.once('close', () => {
+    joins++
+    joinStores(writer, reader)
+  })
+  link.cut()
+
+  const mgr = createMediaSessionManager({
+    getStore: () => reader.session(),
+    resolveBlob: async (keyBuf) => ({ key: keyBuf, active: true }),
+    stallMs: 300
+  })
+  t.after(() => mgr.abortAll())
+  const opened = await mgr.open({ kind: 'p2p', key: 'seek', blobs: hex, blobSpec, purpose: 'play' })
+  const offset = 700_000
+  const received = []
+  const read = mgr.readStream({ handle: opened.handle, offset, length: 100_000 }, async (ch) => {
+    received.push(ch)
+  })
+  // The in-memory link holds no handle and the watchdog timer is unref'd: this deadline keeps the event loop alive.
+  const deadline = new AbortController()
+  const outcome = await Promise.race([
+    read.then(() => 'done'),
+    sleep(5000, 'still waiting', { signal: deadline.signal }).catch(() => 'cancelled')
+  ])
+  deadline.abort()
+  assert.equal(outcome, 'done', 'a seek on a silent connection must finish over a fresh one')
+  assert.equal(joins, 2)
+  assert.ok(b4a.equals(b4a.concat(received), payload.subarray(offset, offset + 100_000)))
 })
 
 test('media session keeps a slow connection that still delivers a block packet by packet', async (t) => {

@@ -74,6 +74,28 @@ test('the wait grows with the gap between blocks, so a slow read that still move
   assert.equal(peer.stream.destroyed, true, 'a reset once the silence passes 3 gaps')
 })
 
+test('a peer idle without requests gets the full wait once a new request goes out', async (t) => {
+  const createStallGuard = await loadStallGuard()
+  const { core, runTo } = harness(t, createStallGuard, 1000)
+  const peer = fakePeer(1, { inflight: 0 })
+  core.peers.push(peer)
+  // The player holds back for 5.5 s, then asks again: the silence before the request does not count against it.
+  runTo(5500)
+  peer.inflight = 1
+  runTo(6900)
+  assert.equal(
+    peer.stream.destroyed,
+    false,
+    'no reset 1.4 s into a 1 s wait that started with the request'
+  )
+  runTo(7000)
+  assert.equal(
+    peer.stream.destroyed,
+    true,
+    'a reset once the request has gone unanswered for the wait'
+  )
+})
+
 test('a connection that receives packets is kept although no block completes', async (t) => {
   const createStallGuard = await loadStallGuard()
   const { core, runTo } = harness(t, createStallGuard, 1000)

@@ -313,12 +313,21 @@ export function createMediaSessionManager(opts = {}) {
     const needPrefetch = windowBytes > 0 && !localBlob && blob.blockLength > 0
     const span = computeBlockSpan(core, blob, start, length)
     let { startBlock, endBlock } = span
+    let served = 0
+    // A read that waits on the network gets a stall watch (src/media-stall.js) from its first network wait, the seeks
+    // of a non-uniform blob included; a fully local blob needs none.
+    const stallWatch = localBlob
+      ? null
+      : stallGuard.watch(core, { hex, position: () => start + served })
     if (needPrefetch && !span.uniform512) {
       const resolvedSpan = await resolveNonUniformSpan(core, blob, start, length, span)
       startBlock = resolvedSpan.startBlock
       endBlock = resolvedSpan.endBlock
     }
-    if (signal?.aborted) return
+    if (signal?.aborted) {
+      stallWatch?.stop()
+      return
+    }
 
     // ByteStream closes its passed core session on teardown; hand it a child session
     // so the media handle's core remains open across sequential and concurrent reads.
@@ -366,11 +375,6 @@ export function createMediaSessionManager(opts = {}) {
     if (suspended) abortRead(suspendedError())
     advanceWindow()
 
-    let served = 0
-    // A read that waits on the network gets a stall watch (src/media-stall.js); a fully local blob needs none.
-    const stallWatch = localBlob
-      ? null
-      : stallGuard.watch(core, { hex, position: () => start + served })
     try {
       for await (const rawChunk of rs) {
         if (stopped || signal?.aborted) break

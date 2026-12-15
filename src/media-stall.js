@@ -1,13 +1,16 @@
 // Finds a P2P media read that hangs on a wedged peer connection, and closes that connection so discovery dials a fresh
-// one. On a TV the LAN UDX stream to a relay went silent but stayed open (UDX retransmits only after twice an RTO
-// capped at 30 s), and each retry of the player's 20 s read rode that stream until playback failed. While the LAN
-// connection lived, the node also refused a DHT connection to the same relay.
+// one. On a TV the LAN UDX stream to a relay went silent but stayed open, and each retry of the player's 20 s read rode
+// that stream until playback failed. libudx arms its first retransmit at one RTO (1 s to 30 s), re-arms at twice the
+// RTO after each timeout, and closes the stream only after more than 6 timeouts in a row, so a silent stream can
+// outlast several player retries. While the LAN connection lived, the node also refused a DHT connection to the same
+// relay.
 //
 // The guard closes a peer's connection only when all of these hold for the wait time: the core got no block, the peer
-// has requests in flight for the core, and the connection received no bytes. The wait time is stallMs, or three times
-// the longest recent gap between blocks, so a slow read that still moves gets more time. A connection that carries
-// cast control stays open, because closing it would end the cast. Each peer gets at most MAX_RESETS resets, and the
-// wait before each one doubles. The log names a peer by a key prefix, never by its address.
+// has had requests in flight for the core the whole time, and the connection received no bytes. The wait time is
+// stallMs, or three times the longest recent gap between blocks, so a slow read that still moves gets more time. A
+// connection that carries cast control stays open, because closing it would end the cast. Each peer gets at most
+// MAX_RESETS resets, and the wait before each one doubles. The log names a peer by a key prefix, never by its address.
+// A read starts its watch before its first network wait, the seeks of a non-uniform blob included.
 import b4a from 'b4a'
 import { CAST } from '../spec/protocols.js'
 
@@ -46,7 +49,9 @@ export function createStallGuard({ stallMs = 6000, now = Date.now } = {}) {
       for (const peer of core.peers) {
         const bytes = received(peer.stream)
         const seen = conns.get(peer.stream)
-        if (!seen || seen.bytes !== bytes) conns.set(peer.stream, { bytes, at: t })
+        // Silence counts only while the peer has requests in flight: a request sent after an idle spell starts fresh.
+        if (!seen || seen.bytes !== bytes || peer.inflight === 0)
+          conns.set(peer.stream, { bytes, at: t })
       }
     }
 

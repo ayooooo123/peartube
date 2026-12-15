@@ -138,6 +138,29 @@ test('desktop/bundle.sh validates --native-prebuilt arguments and mutual exclusi
   }
 })
 
+test('desktop/bundle.sh resolves literal ~/ in native prebuilt paths', () => {
+  const temp = realpathSync(mkdtempSync(join(tmpdir(), 'desktop-bundle-home-')))
+  try {
+    const { binDir, logFile } = makeStubCargo(temp)
+    const prebuiltDir = join(temp, 'prebuilt')
+    mkdirSync(prebuiltDir)
+    writeFileSync(join(prebuiltDir, 'libpeartube_native_ffi.dylib'), 'fake-dylib')
+    const envWithStub = { HOME: temp, PATH: `${binDir}:${process.env.PATH}` }
+
+    for (const [args, extraEnv] of [
+      [['--engine', 'rust', '--native-prebuilt', '~/prebuilt'], {}],
+      [['--engine', 'rust'], { PEARTUBE_NATIVE_PREBUILT: '~/prebuilt' }]
+    ]) {
+      const result = runBundle(args, { env: { ...envWithStub, ...extraEnv } })
+      assert.equal(result.status, 42, `expected stub cargo exit 42, stderr: ${result.stderr}`)
+      assert.equal(readFileSync(logFile, 'utf8').split('\n')[0], `PREBUILT=${prebuiltDir}`)
+      rmSync(logFile)
+    }
+  } finally {
+    rmSync(temp, { recursive: true, force: true })
+  }
+})
+
 test('desktop/bundle.sh passes resolved PEARTUBE_NATIVE_PREBUILT to cargo and forwards it in --engine both', () => {
   const temp = realpathSync(mkdtempSync(join(tmpdir(), 'desktop-bundle-forward-')))
   try {

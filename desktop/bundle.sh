@@ -63,7 +63,7 @@ done
 if [ -n "$native_prebuilt" ]; then
   case "$native_prebuilt" in
     /*) ;;
-    "~/"*) native_prebuilt="$HOME/${native_prebuilt#~/}" ;;
+    "~/"*) native_prebuilt="$HOME/${native_prebuilt#\~/}" ;;
     *) native_prebuilt="$orig_pwd/$native_prebuilt" ;;
   esac
 fi

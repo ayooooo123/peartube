@@ -1,9 +1,10 @@
 import { existsSync, lstatSync, readdirSync, renameSync, rmdirSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
+import b4a from 'b4a'
 import { logger } from '#logger'
 import {
-  deriveIdentity,
   deriveIdentityFromSeed,
+  mnemonicToMasterSeed,
   normalizeMnemonic,
   validateMnemonic
 } from '../src/mnemonic.js'
@@ -240,32 +241,43 @@ function isUnusedDir(dir) {
   }
 }
 
-// The channel of the account that the start names: its tracker, else its master seed, else its recovery phrase.
-// '' when it names none. null when it names one that is not valid, so that no old folder moves for it.
-function namedChannel({ tracker, masterSeed, mnemonic }) {
+// The account that the start names: its channel (the tracker, else the channel of its seed) and the seed that the
+// node will load (the master seed, else the one from the recovery phrase). Both '' when it names none. null when a
+// name is not valid, so that no old folder moves for it.
+function namedAccount({ tracker, masterSeed, mnemonic }) {
   const key = String(tracker || '')
     .trim()
     .toLowerCase()
-  if (key) return HEX64.test(key) ? key : null
-  const seed = String(masterSeed || '')
+  if (key && !HEX64.test(key)) return null
+  let seed = String(masterSeed || '')
     .trim()
     .toLowerCase()
-  if (seed) return HEX64.test(seed) ? channelKeyOf(seed) : null
-  const phrase = normalizeMnemonic(mnemonic || '')
-  if (!phrase) return ''
-  if (!validateMnemonic(phrase)) return null
-  const id = deriveIdentity(phrase)
-  const channel = id.channelKey
-  id.zeroize()
-  return channel
+  if (seed && !HEX64.test(seed)) return null
+  const phrase = seed ? '' : normalizeMnemonic(mnemonic || '')
+  if (phrase) {
+    if (!validateMnemonic(phrase)) return null
+    const buf = mnemonicToMasterSeed(phrase)
+    seed = b4a.toString(buf, 'hex')
+    buf.fill(0)
+  }
+  return { channel: key || (seed ? channelKeyOf(seed) : ''), seed }
 }
 
 // The old folder of the account that the start names: the folder named after its channel, as builds before #769
 // named it, or else the only one whose identity owns that channel. When the start names no account, the only old
-// folder that holds an identity.
-function pickLegacyStore(trackersDir, account) {
-  const owner = namedChannel(account)
-  if (owner === null) return null
+// folder that holds an identity. Never a folder whose saved seed the start's seed would replace.
+function pickLegacyStore(trackersDir, names) {
+  const account = namedAccount(names)
+  if (!account) return null
+  const dir = findLegacyStore(trackersDir, account.channel)
+  if (dir && account.seed && !keepsSeed(dir, account.seed)) {
+    logger.warn(`not moving the old node store ${dir}: it holds another account's seed`)
+    return null
+  }
+  return dir
+}
+
+function findLegacyStore(trackersDir, owner) {
   let names
   try {
     names = readdirSync(trackersDir)
@@ -294,6 +306,16 @@ function isNodeStore(dir) {
   } catch {
     return false
   }
+}
+
+// The node loads the start's seed over the folder's own (src/node/identity.js), so a folder keeps its account only
+// when it holds that same seed, a vault for the same channel, or no seed at all.
+function keepsSeed(dir, seed) {
+  const { channelKey, seed: saved, errors } = readLegacyIdentity(dir)
+  if (errors.length > 0) return false
+  if (existsSync(join(dir, 'vault.enc')))
+    return channelKey !== '' && channelKey === channelKeyOf(seed)
+  return saved === '' || saved === seed
 }
 
 function ownsChannel(dir, key) {

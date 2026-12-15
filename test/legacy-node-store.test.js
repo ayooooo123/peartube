@@ -10,6 +10,7 @@ const OPTS = { bootstrap: [], worklet: true, streamServer: false }
 const SEED_A = 'ab'.repeat(32)
 const SEED_B = 'cd'.repeat(32)
 const VAULTED_KEY = 'ef'.repeat(32)
+const FOLLOWED_KEY = '12'.repeat(32)
 const PHRASE =
   'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about'
 
@@ -119,6 +120,18 @@ test('without a channel folder, only the old folder of this account moves', asyn
 
     // A vaulted folder keeps its seed encrypted; its vault header names the channel.
     assert.equal(adoptLegacyNodeStore(nodeDir, { tracker: VAULTED_KEY }), vaulted)
+    rmSync(nodeDir, { recursive: true })
+
+    // The node loads the start's seed over the folder's own, so a folder with another seed stays.
+    const followed = oldStore(FOLLOWED_KEY, SEED_A)
+    assert.equal(adoptLegacyNodeStore(nodeDir, { tracker: FOLLOWED_KEY, masterSeed: SEED_B }), null)
+    assert.equal(adoptLegacyNodeStore(nodeDir, { tracker: FOLLOWED_KEY, mnemonic: PHRASE }), null)
+    assert.ok(existsSync(followed))
+    // A granted writer follows a channel that its own seed does not derive.
+    assert.equal(
+      adoptLegacyNodeStore(nodeDir, { tracker: FOLLOWED_KEY, masterSeed: SEED_A }),
+      followed
+    )
     rmSync(nodeDir, { recursive: true })
 
     // With one old account left, it moves when the start names no account.

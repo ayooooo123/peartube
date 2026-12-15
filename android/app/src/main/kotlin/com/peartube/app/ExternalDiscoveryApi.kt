@@ -3058,50 +3058,54 @@ object ExternalDiscoveryApi {
         if (encodedJson.isEmpty()) return null
         val jsonText = unescapeHtmlEntities(encodedJson)
         val root = runCatching { JSONObject(jsonText) }.getOrNull() ?: return null
-        val artistName = root.optString("artist").trim()
+        // optString turns a JSON null into "null"; read the artist names as strings only.
+        val artistName = (root.opt("artist") as? String).orEmpty().trim()
         val trackInfo = root.optJSONArray("trackinfo") ?: return null
-        if (trackInfo.length() == 0) return null
+        val remixerNamedTokens = TrackMatchVerifier.meaningfulTokens(targetTitle).toSet()
 
-        var best: JSONObject? = null
         for (i in 0 until trackInfo.length()) {
             val item = trackInfo.optJSONObject(i) ?: continue
             val candTitle = item.optString("title").trim()
+            // Split releases and compilations name each track's own artist; it wins over the album's.
+            val ownArtist = (item.opt("artist") as? String)?.trim()?.takeIf { it.isNotEmpty() }
             val durSec = item.optDouble("duration", 0.0).toInt().coerceAtLeast(0)
             val fileObj = item.optJSONObject("file") ?: continue
-            val hasStream = fileObj.optString("mp3-128").trim().isNotEmpty() || fileObj.keys().hasNext()
-            if (!hasStream) continue
-            if (TrackMatchVerifier.isStrongMatch(
-                    targetArtist = targetArtist,
-                    targetTitle = targetTitle,
-                    candArtist = artistName,
-                    candTitle = candTitle,
-                    candDurationSec = durSec,
-                    expectedDurationSec = expectedDurationSec,
-                    strictArtistField = true,
-                )
-            ) {
-                best = item
-                break
+            val rawUrl = ((fileObj.opt("mp3-128") as? String)
+                ?: fileObj.keys().asSequence().firstNotNullOfOrNull { fileObj.opt(it) as? String })
+                .orEmpty()
+                .trim()
+            if (rawUrl.isEmpty()) continue
+            fun matches(candArtist: String) = TrackMatchVerifier.isStrongMatch(
+                targetArtist = targetArtist,
+                targetTitle = targetTitle,
+                candArtist = candArtist,
+                candTitle = candTitle,
+                candDurationSec = durSec,
+                expectedDurationSec = expectedDurationSec,
+                strictArtistField = true,
+            )
+            // Remix releases name the remixer as the track artist. When the target title names that
+            // remixer, the album artist must match instead.
+            val remixerNamed = ownArtist != null && TrackMatchVerifier.meaningfulTokens(ownArtist).let { toks ->
+                toks.isNotEmpty() && toks.all { it in remixerNamedTokens }
             }
-        }
-        val picked = best ?: return null
-        val fileObj = picked.optJSONObject("file") ?: return null
-        var rawUrl = fileObj.optString("mp3-128").trim()
-        if (rawUrl.isEmpty()) {
-            val keys = fileObj.keys()
-            while (keys.hasNext()) {
-                val candUrl = fileObj.optString(keys.next()).trim()
-                if (candUrl.isNotEmpty()) {
-                    rawUrl = candUrl
-                    break
-                }
+            if (!(matches(ownArtist ?: artistName) || (remixerNamed && matches(artistName)))) continue
+            val streamUrl = when {
+                rawUrl.startsWith("//") -> "https:$rawUrl"
+                rawUrl.startsWith("https://") -> rawUrl
+                else -> continue
             }
+            return resolvedBandcampStream(item, streamUrl, pageUrl, fallbackVideoId)
         }
-        val streamUrl = when {
-            rawUrl.startsWith("//") -> "https:$rawUrl"
-            rawUrl.startsWith("https://", ignoreCase = true) -> rawUrl
-            else -> return null
-        }
+        return null
+    }
+
+    private fun resolvedBandcampStream(
+        picked: JSONObject,
+        streamUrl: String,
+        pageUrl: String,
+        fallbackVideoId: String,
+    ): ResolvedAudioStream {
         val durMs = (picked.optDouble("duration", 0.0) * 1000.0).toLong().coerceAtLeast(0L)
         return ResolvedAudioStream(
             videoId = fallbackVideoId,

@@ -710,6 +710,11 @@ export async function createReceiver({
     return state
   }
 
+  async function findHolder({ id, title }) {
+    if (id && (await node.searchGlobal({ id })).length > 0) return
+    if (title) await node.searchGlobal({ query: title })
+  }
+
   async function prepareMediaLoad(cmd) {
     activeMedia = null
     // Bounded as it travels (src/cast-control.js): this entry goes into every later state push.
@@ -760,11 +765,10 @@ export async function createReceiver({
     const opened = await node.openUri(cmd.magnetUrl)
     // A link that names no channel (a global-search hit, src/search.js) leaves the film's own topic as the only way to
     // its peers, and a relay announces only part of what it holds there. Ask global search for the film as the
-    // sender found it: a relay that answers holds it whole and serves it on that connection.
-    if (!watch.sourceKey) {
-      const ask = watch.entry.id ? { id: watch.entry.id } : { query: watch.entry.title }
-      node.searchGlobal?.(ask).catch(() => {})
-    }
+    // sender found it: a relay that answers holds it whole and serves it on that connection. Only the id and title the
+    // link names can match. A sender that casts a link without an id sends the clip: id its parseUri made up, so a
+    // search by id that finds nothing asks by title next.
+    if (!watch.sourceKey && node.searchGlobal) findHolder(watch.named).catch(() => {})
     const core = await node.blobCore(blobs)
     const token = randomHex(16)
     activeMedia = {

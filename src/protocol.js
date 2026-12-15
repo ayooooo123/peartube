@@ -311,9 +311,10 @@ export function parseUri(input) {
     }
     const sha256 =
       q.sha256 && HEX64.test(q.sha256.toLowerCase()) ? q.sha256.toLowerCase() : '0'.repeat(64)
-    const fallbackId = `clip:${(q.sha256 || blobs).toLowerCase().slice(0, 12)}`
-    const id = str(q.id?.toLowerCase(), ID) ? q.id.toLowerCase() : fallbackId
-    const title = cleanText(q.title, id)
+    const namedId = str(q.id?.toLowerCase(), ID) ? q.id.toLowerCase() : null
+    const namedTitle = cleanText(q.title, '')
+    const id = namedId || `clip:${(q.sha256 || blobs).toLowerCase().slice(0, 12)}`
+    const title = namedTitle || cleanText(q.title, id)
     const sourceKey =
       q.kind !== 'tracker' && q.source && HEX64.test(q.source.toLowerCase())
         ? q.source.toLowerCase()
@@ -322,6 +323,8 @@ export function parseUri(input) {
       action: 'watch',
       sourceKey,
       sourceKind: 'channel',
+      // What the link itself names; entry.id and entry.title fill in what it lacks.
+      named: { id: namedId, title: namedTitle },
       entry: {
         type: 'announce',
         id,

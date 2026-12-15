@@ -7,9 +7,9 @@ import { logger } from '#logger'
 // hypercore-storage refuses a store whose CORESTORE device file no longer matches the file on disk
 // (for example a restored or rewritten app data folder). The database beside it stays intact, so
 // remove only the stale device file and open again: the store then writes a fresh one.
-export async function openCorestore(dir, storageOpts) {
+export async function openCorestore(dir, storageOpts, storeOpts) {
   let coreStorage = new CoreStorage(dir, storageOpts)
-  let store = new Corestore(coreStorage)
+  let store = new Corestore(coreStorage, storeOpts)
   try {
     await store.ready()
   } catch (err) {
@@ -25,7 +25,7 @@ export async function openCorestore(dir, storageOpts) {
       }
     }
     coreStorage = new CoreStorage(dir, storageOpts)
-    store = new Corestore(coreStorage)
+    store = new Corestore(coreStorage, storeOpts)
     await store.ready()
   }
   return { store, coreStorage }

@@ -195,7 +195,9 @@ async function shutdown() {
     }
     process.exit(1)
   }, 3000).unref()
+  for (const server of [api, apiHttps]) server?.closeIdleConnections?.()
   api.close()
+  for (const server of [api, apiHttps]) server?.closeAllConnections?.()
   const guardStopped = stopGuard()
   // A step in flight gets 2 s to end by itself. An open that finishes in that time has its node closed below, not cut
   // off mid-open. A reopen ends with its stop, because `start` opens nothing from now on; if that stop takes longer,

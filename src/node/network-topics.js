@@ -1,6 +1,7 @@
 import hypercoreCrypto from 'hypercore-crypto'
 import b4a from 'b4a'
 import { HEX64, str } from '../protocol.js'
+import { topicToken } from '../lan.js'
 import { logger } from '#logger'
 
 function topicError(err) {
@@ -333,7 +334,56 @@ export async function createNetworkTopics(ctx, { swarm, isPrivate, getLan, conte
     }
   }
 
+  // A LAN peer looks a file up that this node holds whole but does not announce (past MAX_ANNOUNCED, waiting for its
+  // turn in the rotation): announce it now, so the peer finds this node on the LAN and the DHT. A LAN record does not
+  // say whether a token is a lookup or an announce, so other relays' announces match too: these announces take their
+  // own LAN_SLOTS, oldest out first, and at most one new file every LAN_GAP_MS, so they never churn the rotation.
+  const LAN_SLOTS = 8
+  const LAN_GAP_MS = 5_000
+  const lanAnnounced = new Set() // blobsHex announced for a LAN peer, oldest first
+  let lastLanAnnounce = 0
+  const lanTokens = new Map() // blobsHex -> its LAN token
+  function lanToken(hex) {
+    let tok = lanTokens.get(hex)
+    if (!tok) {
+      if (lanTokens.size >= 8192) lanTokens.clear()
+      tok = topicToken(hypercoreCrypto.discoveryKey(b4a.from(hex, 'hex')))
+      lanTokens.set(hex, tok)
+    }
+    return tok
+  }
+  function lanWanted(wanted) {
+    for (const hex of ctx.blobs.ownedBlobs.keys()) {
+      if (!announced.has(hex) && wanted.has(lanToken(hex))) return hex
+    }
+    if (!announceCache) return null
+    for (const hex of ctx.blobs.cachedBlobs.keys()) {
+      if (!announced.has(hex) && wanted.has(lanToken(hex)) && holdsAll(hex)) return hex
+    }
+    return null
+  }
+  function onLanWants(tokens) {
+    if (!Array.isArray(tokens) || !tokens.length || ctx.life.closing || ctx.life.suspended) return
+    const now = Date.now()
+    if (now - lastLanAnnounce < LAN_GAP_MS) return
+    const hex = lanWanted(new Set(tokens))
+    if (!hex) return
+    lastLanAnnounce = now
+    for (const old of lanAnnounced) {
+      if (!announced.has(old)) lanAnnounced.delete(old)
+    }
+    if (lanAnnounced.size >= LAN_SLOTS) {
+      const oldest = lanAnnounced.values().next().value
+      lanAnnounced.delete(oldest)
+      dropTopic(announced, oldest)
+    }
+    // The slot freed above, or the least recently served title when the pool is not full yet.
+    announceContent(hex)
+    if (announced.has(hex)) lanAnnounced.add(hex)
+  }
+
   function joinLan(next) {
+    next.on?.('remote-tokens', onLanWants)
     for (const discKey of lanTopics.values()) next.join(discKey)
     for (const held of [...announced.values(), ...lookups.values(), ...contentBuckets.values()])
       next.join(held.topic)

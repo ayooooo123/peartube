@@ -791,6 +791,16 @@ fun App(model: AppModel, player: PlayerHost) {
             }
         }
 
+        // Volume keys over HDR video change the volume without the system panel, which would dim the video.
+        val volumeLevel by player.volume.collectAsState()
+        VolumeHud(
+            level = volumeLevel,
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .statusBarsPadding()
+                .padding(top = 16.dp),
+        )
+
         // Layer 3: Opaque Vault Lock Gate rendered above hoisted video so active video/YouTube audio
         // continues seamlessly across screen lock without disposing NativePlayer.
         if (vaultLockedGate) {

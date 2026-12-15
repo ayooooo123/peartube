@@ -7,6 +7,7 @@ import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Outline
 import android.graphics.PixelFormat
+import android.media.AudioManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -16,6 +17,7 @@ import android.util.Log
 import android.view.Choreographer
 import android.view.Display
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.PixelCopy
 import android.view.RoundedCorner
 import android.view.Surface
@@ -31,6 +33,7 @@ import com.peartube.app.VideoDisplayMode
 import com.peartube.app.shouldAllowNonSeamlessFrameRate
 import com.peartube.app.shouldApplyScreenEdgesForMode
 import com.peartube.app.shouldSkipLetterboxSamplingForMode
+import kotlinx.coroutines.flow.StateFlow
 import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
@@ -78,6 +81,7 @@ class PlayerHost(private val activity: Activity) {
     private var generation = 0
     private val drain = VideoDrain()
     private val hdrRefresh = HdrLayerRefresh()
+    private val volumeKeys = HdrVolumeKeys(activity.getSystemService(AudioManager::class.java))
     private var backgroundAudioListener: ((Boolean) -> Unit)? = null
     private var pipMode = false
     private var miniMode = false
@@ -140,6 +144,16 @@ class PlayerHost(private val activity: Activity) {
     fun dynamicRange(range: String?, presentedFrames: Long) {
         if (!hdrRefresh.due(range, presentedFrames)) return
         if (views?.takeUnless { it.closing }?.refreshHdrLayer() == true) hdrRefresh.done()
+    }
+
+    /** The media volume to show after a volume key that [onKey] took; null until the first. */
+    val volume: StateFlow<VolumeLevel?> get() = volumeKeys.level
+
+    /** Takes the volume keys while HDR video is on screen ([HdrVolumeKeys]). True when the key was taken. */
+    fun onKey(event: KeyEvent): Boolean {
+        val hdrOnScreen = wanted && !destroyed && hdrRefresh.hdr && !hiddenForBackgroundAudio &&
+            !pipMode && !activity.isInPictureInPictureMode
+        return volumeKeys.onKey(event, hdrOnScreen)
     }
 
     internal fun videoSurfaceLost() = publish(drain.surfaceLost())

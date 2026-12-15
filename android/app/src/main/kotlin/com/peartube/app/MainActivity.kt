@@ -13,6 +13,7 @@ import android.os.Build
 import android.os.Bundle
 import android.util.Log
 import android.util.Rational
+import android.view.KeyEvent
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -68,6 +69,9 @@ class MainActivity : FragmentActivity() {
         )
         setContent { PearTubeTheme { App(model, player) } }
     }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean =
+        player.onKey(event) || super.dispatchKeyEvent(event)
 
     override fun onResume() {
         super.onResume()

@@ -2801,7 +2801,7 @@ function jobItem (j) {
     h('div', { class: 'info' },
       h('div', { class: 'name' }, j.title || 'Untitled'),
       h('div', { class: 'meta' }, h('span', { class: tagClass }, status), j.status === 'done' && j.size ? ' ' + size(j.size) : ''),
-      j.error && j.status === 'failed' ? h('div', { class: 'meta err wrap' }, j.error) : null,
+      j.error && (j.status === 'failed' || j.status === 'announcing') ? h('div', { class: 'meta err wrap' }, j.error) : null,
       moving ? h('div', { class: 'bar-track' }, h('div', { style: 'width:' + (pct == null ? 100 : pct) + '%' })) : null),
     h('div', { class: 'acts' }, h('button', { class: 'btn quiet', onclick: e => act(e.currentTarget, async () => { await api('/v1/jobs/' + j.jobId, { method: 'DELETE' }); refresh() }) }, active ? 'Cancel' : 'Dismiss')))
 }

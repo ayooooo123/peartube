@@ -3,6 +3,7 @@ import b4a from 'b4a'
 import { makeApply, makeIsTrusted } from '../apply.js'
 import { HEX64, cleanText, decodeOp } from '../protocol.js'
 import { createLandingTracker } from './channel-landings.js'
+import { boundAdmission } from './admission.js'
 import { createChannelWriters } from './channel-writers.js'
 import { channelAppendSkip } from './dry-run.js'
 import { logger } from '#logger'
@@ -414,24 +415,29 @@ export async function createChannel(ctx) {
     ctx.update()
   }
 
-  // `unadmittedWaitMs` bounds the wait of a write that this device can neither make nor claim (see appendUnlocked).
-  // Only a caller that retries and shows why passes it (src/acquire.js); others wait for the grant as before.
-  async function append(op, { unadmittedWaitMs = Infinity } = {}) {
-    if (op?.type === 'announce' && op.blobs && ctx.blobs?.withBlobGate) {
-      return ctx.blobs.withBlobGate(op.blobs, () => {
-        if (ctx.blobs.isRetiredOwned?.(op.blobs)) {
-          throw new Error('Blob core was retired before announcement')
-        }
-        return appendUnlocked(op, unadmittedWaitMs)
-      })
-    }
-    return appendUnlocked(op, unadmittedWaitMs)
+  // `unadmittedWaitMs` bounds the wait of a write that this device cannot get admitted (src/node/admission.js). Only
+  // a caller that retries and shows why passes it (src/acquire.js); others wait for the grant as before.
+  function append(op, { unadmittedWaitMs = Infinity } = {}) {
+    const bounded = Number.isFinite(unadmittedWaitMs)
+    // The blob gate covers the write until Autobee holds it, not its landing: playback takes that gate too.
+    const started =
+      op?.type === 'announce' && op.blobs && ctx.blobs?.withBlobGate
+        ? ctx.blobs.withBlobGate(op.blobs, () => {
+            if (ctx.blobs.isRetiredOwned?.(op.blobs)) {
+              throw new Error('Blob core was retired before announcement')
+            }
+            return appendUnlocked(op)
+          })
+        : appendUnlocked(op)
+    const landing = started.then((res) => (res?.landing ? res.landing : res))
+    return bounded ? boundAdmission(landing, unadmittedWaitMs, () => channel.writable) : landing
   }
 
-  async function appendUnlocked(op, unadmittedWaitMs) {
+  async function appendUnlocked(op) {
     usePrimaryChannel = true
     ctx.net.joinOverlayTopic(`channel:${primaryKey}`, channel.key, channel.discoveryKey)
     const writerHex = b4a.toString(channel.local.key, 'hex')
+    // No read timeout: a slow owner record must not end the write. A bounded caller's wait covers this read too.
     const ownerRec =
       !channel.writable && ctx.identity.idVault
         ? await channel.view.get(b4a.from('meta/owner'))
@@ -442,13 +448,13 @@ export async function createChannel(ctx) {
       (idVault.channelKey === primaryKey ||
         (ownerRec && b4a.toString(ownerRec.value) === idVault.ownerPublicKey))
     )
-    // src/apply.js admits an unknown writer through a valid claim or a writer's grant. Without a claim, Autobase
+    // src/apply.js admits an unknown writer through a valid claim or a writer's grant. Without either, Autobase
     // holds the write until a grant arrives (a relay may publish before the grant syncs, and a fresh joiner of a
-    // large tracker can take minutes to apply it). With `unadmittedWaitMs`, the caller gets CHANNEL_NOT_WRITABLE
-    // after that wait, and the held write still lands if a grant comes later.
+    // large tracker can take minutes to apply it). A claim is no promise: apply checks it against the owner key in
+    // this device's view and refuses it while that record is missing there or names another owner, so a claimer
+    // waits too.
     const unadmitted = !channel.writable && !canClaim && op.type !== 'claim'
     if (unadmitted && ctx.identity.isVaultLocked()) throw new Error('Vault is locked')
-    const giveUpAt = unadmitted ? Date.now() + unadmittedWaitMs : Infinity
     const payload =
       !channel.writable && canClaim && idVault && op.type !== 'claim'
         ? { ...op, claim: idVault.signClaim(primaryKey, writerHex) }
@@ -459,17 +465,13 @@ export async function createChannel(ctx) {
     if (op.type === 'announce' || op.type === 'source') channelHasEntries = true
     const before = channel.local.length
     await channel.append(b4a.from(JSON.stringify(payload)), { optimistic: !channel.writable })
+    return { landing: landed(op, before) }
+  }
+
+  async function landed(op, before) {
     await channel.updated()
     while (channel.local.length <= before) {
       if (ctx.life.closing) throw new Error('Node closed before the write was durable')
-      if (Date.now() >= giveUpAt) {
-        throw Object.assign(
-          new Error(
-            'This device cannot add to this channel: it is not a writer, cannot claim it, and no grant has arrived. Link the device to the channel again.'
-          ),
-          { code: 'CHANNEL_NOT_WRITABLE' }
-        )
-      }
       await new Promise((resolve) => setTimeout(resolve, 500))
       await channel.update()
     }

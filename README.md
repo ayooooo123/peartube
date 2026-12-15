@@ -13,11 +13,16 @@ PearTube is a self-hosted media library and CDN on the [Holepunch](https://holep
 
 ### Relay (Docker / Podman)
 
-Use `--network host` on a Linux LAN host so mDNS and ephemeral LAN UDP reach the network; use port publishing on a WAN VPS or macOS Docker Desktop:
+Use `--network host` on a Linux LAN host so mDNS and ephemeral LAN UDP reach the network; use port publishing on a WAN VPS or macOS Docker Desktop. Both forms start from the same data directory and token:
 
 ```sh
 mkdir -p /srv/peartube-data && chmod 700 /srv/peartube-data
 API_TOKEN=$(openssl rand -hex 32)
+```
+
+Linux LAN host:
+
+```sh
 docker run -d --name peartube-relay --restart unless-stopped \
   --network host \
   -e PEARTUBE_LAN_HOST=<lan-ipv4-if-on-lan> \
@@ -26,7 +31,7 @@ docker run -d --name peartube-relay --restart unless-stopped \
   ghcr.io/ayooooo123/peartube-relay:latest
 ```
 
-On macOS Docker Desktop or a WAN VPS, publish the ports instead (add `-p 8443:8443` for HTTPS and `-p 50300:50300` for Soulseek uploads):
+On macOS Docker Desktop or a WAN VPS, publish the ports instead. Add `-p 8443:8443` for HTTPS, and `-p 50300:50300` for `PEARTUBE_SLSK_LISTEN_PORT`, the TCP port Soulseek peers connect back to when they send a file (forward it on the router too, or downloads never start):
 
 ```sh
 docker run -d --name peartube-relay --restart unless-stopped \
@@ -175,6 +180,8 @@ python3 sync-native.py check                         # check Rust port contract 
 python3 release-check.py                             # release pin & open-PR gate
 ```
 
+`sh web/build.sh` rebuilds the WebAssembly player (`web/assets/peartube_web.wasm` and `peartube_web_lite.wasm`, each with `.gz` and `.br` siblings). Run it and commit the outputs after changing `web/` sources or the pinned `peartube-media` revision: `test/player-pin-sync.test.js` compares only the Cargo manifests and lockfiles, not the built WASM.
+
 Android release APKs are built and signed only on the release Mac (`android/release.sh` / `android/release-tv.sh` pass `-Ppeartube.signRelease` and verify the pinned release key).
 
 ## Settings and Environment
@@ -271,6 +278,7 @@ A job is `done` only once its announce is on disk.
 ## Privacy & Architecture Boundaries
 
 - **Corestore holds public data only:** replication serves any stored core a peer can name. Private credentials, source URLs, feed URLs, and tokens live in local `0600` files (`settings.json`, `jobs.json`, `identity.json`) and are never replicated.
+- **LAN viewing privacy:** only a node that published a video announces that topic, and a relay announces its complete cached copies too; an app never announces what it watched on the DHT, though a lookup still joins the title's hashed topic in this node's LAN mDNS advertisement, so LAN neighbours can see it.
 - **Recovery phrase derivation:** `src/mnemonic.js` uses the BIP-39 English wordlist and checksum with domain-separated SHA-256 (not PBKDF2-HMAC-SHA512), so third-party BIP-39 wallets derive different keys.
 - **MIDI SoundFonts:** no SoundFont bank is bundled; supply your own `.sf2` (up to 256 MiB).
 

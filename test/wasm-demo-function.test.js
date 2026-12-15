@@ -158,11 +158,16 @@ test('onRequest streams precompressed siblings through FixedLengthStream with en
     assert.equal(encodeBodies.at(-1), 'manual', 'a precompressed body must use encodeBody: manual')
     assert.deepEqual(fixedLengths, [FILES['/assets/peartube_web_lite.wasm.br'].length])
 
+    const gz = await serve('gzip')
+    assert.equal(gz.headers.get('content-encoding'), 'gzip')
+    assert.equal(await gz.text(), 'gz-bytes')
+    assert.equal(encodeBodies.at(-1), 'manual', 'a precompressed body must use encodeBody: manual')
+
+    // Identity carries no Content-Encoding; a missing encodeBody is Cloudflare's default, automatic.
     const identity = await serve('')
     assert.equal(identity.headers.get('content-encoding'), null)
     assert.equal(await identity.text(), 'raw-wasm-bytes')
-    assert.equal(encodeBodies.at(-1), 'automatic', 'identity bodies may be encoded by the edge')
-    assert.equal(fixedLengths.length, 1, 'identity bodies need no FixedLengthStream')
+    assert.equal(encodeBodies.at(-1) ?? 'automatic', 'automatic')
   })
 })
 

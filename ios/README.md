@@ -37,7 +37,7 @@ No paid Apple Developer membership, JIT entitlement, raw multicast entitlement, 
   node ios/e2e.mjs --simulator <simulator-UDID> [--lan]
   node ios/e2e.mjs --device <iPhone-UDID> --team <Personal-Team-ID> --lan
   ```
-  For account-free first-run tests against a remote fixture host (`node ios/first-run-network.mjs film.mp4 --serve <host-IPv4>`, copying its JSON line to `ios/build/private-e2e/fixture.json`), run `node ios/project.mjs` again after copying the fixture (the project includes it only if it exists at generation time), then run under `/usr/bin/lockf /tmp/mac-heavy.lock`:
+  For account-free first-run tests against a remote fixture host: on that host, supply a small film that runs for at least 15 seconds (playback must progress for at least two seconds) and run `node ios/first-run-network.mjs film.mp4 --serve <host-IPv4>`. Keep its input open (end of input stops the fixture relay). Copy its one line of JSON to `ios/build/private-e2e/fixture.json`, run `node ios/project.mjs` again after copying the fixture (the project includes it only if it exists at generation time), then run under `/usr/bin/lockf /tmp/mac-heavy.lock`:
   ```sh
   /usr/bin/lockf /tmp/mac-heavy.lock xcodebuild -project ios/PearTube.xcodeproj \
     -scheme PearTube -destination 'platform=iOS Simulator,id=<simulator-UDID>' \

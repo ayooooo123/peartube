@@ -6214,6 +6214,7 @@ fun SearchScreen(
                                         PearTubeGlobalSourceRow(
                                             hit = hit,
                                             onPlay = { model.playExternalGlobalHit(hit, usePickerTarget = false) },
+                                            onCopyLink = rememberLinkCopier(model),
                                         )
                                     }
                                 }
@@ -6239,6 +6240,7 @@ fun SearchScreen(
                                             saving = unifiedExternal.savingCandidateId == candidate.id,
                                             anyBusy = unifiedExternal.resolvingCandidateId != null || unifiedExternal.savingCandidateId != null,
                                             onPlay = { model.playExternalCandidate(candidate, usePickerTarget = false) },
+                                            onCopyLink = rememberLinkCopier(model),
                                             onSaveDefault = {
                                                 model.saveExternalCandidate(
                                                     candidate = candidate,
@@ -6274,6 +6276,7 @@ fun SearchScreen(
                                         RelayHitCard(
                                             row = row,
                                             onPlay = { model.openUriOrKey(row.magnetUrl) },
+                                            onCopyLink = rememberLinkCopier(model),
                                         )
                                     }
                                 }
@@ -6681,6 +6684,7 @@ private fun SearchClipRow(
 private fun RelayHitCard(
     row: GlobalHit,
     onPlay: () -> Unit,
+    onCopyLink: (String) -> Unit,
 ) {
     Row(
         Modifier
@@ -6704,6 +6708,7 @@ private fun RelayHitCard(
                 fontSize = 12.sp,
             )
         }
+        row.magnetUrl.trim().takeIf { it.isNotEmpty() }?.let { link -> CopyLinkButton(link, onCopyLink) }
         TextButton(onClick = onPlay) {
             Text("Play", color = Brand, fontWeight = FontWeight.SemiBold)
         }

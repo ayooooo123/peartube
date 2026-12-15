@@ -2908,6 +2908,7 @@ private fun TvSearchScreen(
                                 onSaveRelay = if (canSaveRelay) {
                                     { model.saveExternalCandidate(cand, target = "relay", usePickerTarget = false) }
                                 } else null,
+                                onCopyLink = model::copyLink,
                             )
                         }
                     }

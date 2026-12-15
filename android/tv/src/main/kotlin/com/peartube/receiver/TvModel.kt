@@ -1,5 +1,7 @@
 package com.peartube.receiver
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.media.AudioManager
 import android.os.Build
@@ -59,6 +61,7 @@ import com.peartube.app.detectSkipCreditsOrNextPrompt
 import com.peartube.app.normalizePlaybackChapters
 import com.peartube.shared.ActiveEngineBridge
 import com.peartube.shared.IpcByteSource
+import com.peartube.shared.isMagnetLink
 import com.peartube.shared.isP2PMediaTarget
 import com.peartube.shared.isPlayableEntryTarget
 import com.peartube.app.browseCatalog
@@ -2141,6 +2144,7 @@ object TvStateLogic {
             sha256 = "",
             local = false,
             streamUrl = playResult.playbackUrl,
+            magnetUrl = playResult.candidate?.magnetLink.orEmpty(),
             source = playResult.provider.ifBlank { "external" },
             sourceKind = "external",
             season = effSeason,
@@ -2753,6 +2757,13 @@ class TvModel(
 
     fun defaultTvName(): String =
         Build.MODEL?.takeIf { it.isNotBlank() }?.let { "PearTube TV · $it" } ?: "PearTube TV"
+
+    /** Puts [link] on the system clipboard (for a paired phone or keyboard) and confirms it. */
+    fun copyLink(link: String) {
+        val clipboard = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
+        clipboard.setPrimaryClip(ClipData.newPlainText("PearTube", link))
+        _notice.value = if (isMagnetLink(link)) "Magnet link copied" else "Link copied"
+    }
 
     fun clearNotice() {
         _notice.value = null
@@ -5678,6 +5689,7 @@ class TvModel(
             sha256 = "",
             local = false,
             streamUrl = streamUrl,
+            magnetUrl = result.candidate?.magnetLink.orEmpty(),
             source = result.provider.ifBlank { "external" },
             sourceKind = "external",
             season = effSeason,

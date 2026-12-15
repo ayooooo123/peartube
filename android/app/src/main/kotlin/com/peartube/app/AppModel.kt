@@ -11694,6 +11694,7 @@ class AppModel(private val app: Application) {
             sha256 = "",
             local = false,
             streamUrl = streamUrl,
+            magnetUrl = result.candidate?.magnetLink.orEmpty(),
             source = result.provider.ifBlank { "external" },
             sourceKind = "external",
             season = season,

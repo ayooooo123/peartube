@@ -28,7 +28,12 @@ import {
 import { createStreamSessions } from './sessions.js'
 import { createExternalStore } from './store.js'
 import { createTorrentAdapter } from './torrent.js'
-import { executeUnifiedSearch, formatPlayResponse, normalizeSearchRequest } from './unified.js'
+import {
+  executeUnifiedSearch,
+  formatPlayResponse,
+  normalizeSearchRequest,
+  playReplyCandidate
+} from './unified.js'
 import { resolveUsenetCandidate } from './usenet.js'
 
 export function createExternalStreaming({
@@ -231,15 +236,7 @@ export function createExternalStreaming({
       sizeBytes: resolved.sizeBytes,
       provider: resolved.provider,
       cached: Boolean(candidate.cached),
-      candidate: {
-        id: candidate.id,
-        title: candidate.title,
-        kind: candidate.kind,
-        badges: candidate.badges || [],
-        cached: Boolean(candidate.cached),
-        sizeBytes: candidate.sizeBytes || resolved.sizeBytes || 0,
-        indexers: candidate.indexers || []
-      },
+      candidate: playReplyCandidate(candidate, resolved.sizeBytes),
       canSaveToPearTube: canSave,
       homeRelayConfigured: Boolean(cfg.homeRelay.enabled && cfg.homeRelay.url)
     })

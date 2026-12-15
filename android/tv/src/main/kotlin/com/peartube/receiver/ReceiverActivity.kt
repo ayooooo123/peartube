@@ -3,6 +3,7 @@ package com.peartube.receiver
 import android.app.Activity
 import com.peartube.shared.ActiveEngineBridge
 import com.peartube.shared.IpcByteSource
+import com.peartube.shared.isMagnetLink
 import com.peartube.shared.isP2PMediaTarget
 import android.os.Bundle
 import android.os.SystemClock
@@ -76,6 +77,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -2780,6 +2782,18 @@ private fun TvAppRoot(
                                     InfoRow("Network", "$badgeTxt · ${info?.p2pPeers ?: 0} P2P peers")
                                     info?.let { formatStorageFree(it.storageFreeBytes, it.externalStorage) }?.let { diskTxt ->
                                         InfoRow("Seed Storage", diskTxt)
+                                    }
+                                    currentPlay?.entry?.magnetUrl?.trim()?.takeIf { it.isNotEmpty() }?.let { link ->
+                                        Text(if (isMagnetLink(link)) "Magnet Link" else "PearTube Link", color = TvDim, fontSize = 14.sp)
+                                        Text(
+                                            link,
+                                            color = TvInk,
+                                            fontSize = 12.sp,
+                                            fontFamily = FontFamily.Monospace,
+                                            maxLines = 4,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        TvFocusButton("Copy Link", onClick = { model.copyLink(link) })
                                     }
                                 }
                             }

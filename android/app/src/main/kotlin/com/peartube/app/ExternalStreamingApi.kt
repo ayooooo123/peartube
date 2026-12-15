@@ -6,6 +6,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
+import com.peartube.shared.buildMagnetLink
 import java.net.URLEncoder
 import java.util.Locale
 
@@ -534,6 +535,9 @@ data class ExternalCandidate(
     val channels: String = "",
 ) {
     val displayTitle: String get() = title.ifBlank { filename }.ifBlank { "Release" }
+
+    /** The full BitTorrent magnet link of this release, or null when it has no info hash (direct or Usenet). */
+    val magnetLink: String? get() = buildMagnetLink(infoHash, title, trackers)
     val isP2pMagnet: Boolean
         get() = sourceKind.equals("p2p-magnet", ignoreCase = true) ||
             indexers.any { it.equals("PearTube P2P", ignoreCase = true) }

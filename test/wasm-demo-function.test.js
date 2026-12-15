@@ -1,6 +1,15 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { cacheControlFor, onRequest, rankEncodings } from '../web/demo/cf-pages-assets-function.js'
+// Dynamic import: on a base without the module, the tests fail by assertion instead of at load.
+const fn = await import('../web/demo/cf-pages-assets-function.js').catch(() => ({}))
+
+function exported(name) {
+  assert.equal(typeof fn[name], 'function', `cf-pages-assets-function exports ${name}`)
+  return fn[name]
+}
+const rankEncodings = (...args) => exported('rankEncodings')(...args)
+const cacheControlFor = (...args) => exported('cacheControlFor')(...args)
+const onRequest = (...args) => exported('onRequest')(...args)
 
 function mockEnv(files) {
   const seen = []

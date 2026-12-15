@@ -4,10 +4,14 @@ import { existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync }
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createNode } from '../src/index.js'
+import { mnemonicToMasterSeed } from '../src/mnemonic.js'
 
 const OPTS = { bootstrap: [], worklet: true, streamServer: false }
 const SEED_A = 'ab'.repeat(32)
 const SEED_B = 'cd'.repeat(32)
+const VAULTED_KEY = 'ef'.repeat(32)
+const PHRASE =
+  'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about'
 
 const announce = (id, title) => ({
   type: 'announce',
@@ -76,27 +80,48 @@ test('without a channel folder, only the old folder of this account moves', asyn
   const root = mkdtempSync(join(tmpdir(), 'pt-legacy-node-'))
   try {
     const trackers = join(root, 'trackers')
-    const oldStore = (name, masterSeed) => {
+    const oldStore = (name, masterSeed, vault = null) => {
       const dir = join(trackers, name)
       mkdirSync(join(dir, 'corestore'), { recursive: true })
       writeFileSync(join(dir, 'identity.json'), JSON.stringify({ masterSeed, founded: '' }))
+      if (vault) writeFileSync(join(dir, 'vault.enc'), JSON.stringify(vault))
       return dir
     }
-    const a = oldStore('channels-v2', SEED_A)
-    const b = oldStore('linked', SEED_B)
     const nodeDir = join(root, 'node')
+    const a = oldStore('channels-v2', SEED_A)
 
-    // Two accounts and nothing to choose by: neither folder moves.
-    assert.equal(adoptLegacyNodeStore(nodeDir), null)
-    assert.ok(existsSync(a) && existsSync(b))
-
-    // The seed names the account, not the folder.
-    assert.equal(adoptLegacyNodeStore(nodeDir, { masterSeed: SEED_B }), b)
-    assert.ok(existsSync(join(nodeDir, 'corestore')))
+    // A start that names another account never takes the one old folder.
+    assert.equal(adoptLegacyNodeStore(nodeDir, { mnemonic: PHRASE }), null)
+    assert.equal(adoptLegacyNodeStore(nodeDir, { masterSeed: SEED_B }), null)
+    assert.equal(adoptLegacyNodeStore(nodeDir, { mnemonic: 'not a valid phrase' }), null)
+    // A store that is not node/ never takes an old folder.
+    assert.equal(adoptLegacyNodeStore(join(root, 'peer')), null)
     assert.ok(existsSync(a))
 
-    // With one old account left, it moves without a tracker or a seed.
+    const phraseSeed = Buffer.from(mnemonicToMasterSeed(PHRASE)).toString('hex')
+    const linked = oldStore('linked', phraseSeed)
+    const vaulted = oldStore('default', '', {
+      v: 1,
+      nonce: '0'.repeat(48),
+      ct: 'sealed',
+      founded: '',
+      channelKey: VAULTED_KEY
+    })
+
+    // Several accounts and nothing to choose by: no folder moves.
+    assert.equal(adoptLegacyNodeStore(nodeDir), null)
+    assert.ok(existsSync(a) && existsSync(linked) && existsSync(vaulted))
+
+    // The recovery phrase names the account, not the folder.
+    assert.equal(adoptLegacyNodeStore(nodeDir, { mnemonic: PHRASE }), linked)
+    assert.ok(existsSync(join(nodeDir, 'corestore')))
     rmSync(nodeDir, { recursive: true })
+
+    // A vaulted folder keeps its seed encrypted; its vault header names the channel.
+    assert.equal(adoptLegacyNodeStore(nodeDir, { tracker: VAULTED_KEY }), vaulted)
+    rmSync(nodeDir, { recursive: true })
+
+    // With one old account left, it moves when the start names no account.
     assert.equal(adoptLegacyNodeStore(nodeDir), a)
   } finally {
     rmSync(root, { recursive: true, force: true })

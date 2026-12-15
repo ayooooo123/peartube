@@ -375,10 +375,12 @@ const methods = {
       lastTrackersDir = trackersDir || null
       lastDefaultFolder = defaultFolder || null
       await close()
-      if (!keepCurrentStorage) {
+      // A guest start stays a guest: the host chose it because node/ held no account.
+      if (!keepCurrentStorage && !guest) {
         adoptLegacyNodeStore(storageDir, {
           tracker: opts.tracker,
-          masterSeed: masterSeed || opts.masterSeed
+          masterSeed: masterSeed || opts.masterSeed,
+          mnemonic: opts.mnemonic
         })
       }
       lastSettings = nextSettings

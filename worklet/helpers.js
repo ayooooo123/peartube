@@ -1,7 +1,12 @@
 import { existsSync, lstatSync, readdirSync, renameSync, rmdirSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
 import { logger } from '#logger'
-import { deriveIdentityFromSeed } from '../src/mnemonic.js'
+import {
+  deriveIdentity,
+  deriveIdentityFromSeed,
+  normalizeMnemonic,
+  validateMnemonic
+} from '../src/mnemonic.js'
 import { readLegacyIdentity } from '../src/node/migrate-helpers.js'
 import { API_PORT, HEX64 } from '../src/protocol.js'
 
@@ -197,9 +202,16 @@ export function resolveStartStorageDir({
 // the channel that the settings name. Copying only the seed is not enough either: a granted writer's access lives in
 // its writer core, and a founder that appends from an empty genesis core forks the core that its peers hold.
 // Returns the folder it moved, or null when `storageDir` is in use or no old folder clearly belongs to this account.
-export function adoptLegacyNodeStore(storageDir, { tracker = '', masterSeed = '' } = {}) {
-  if (!storageDir || !isUnusedDir(storageDir)) return null
-  const dir = pickLegacyStore(join(dirname(storageDir), 'trackers'), { tracker, masterSeed })
+export function adoptLegacyNodeStore(
+  storageDir,
+  { tracker = '', masterSeed = '', mnemonic = '' } = {}
+) {
+  if (!storageDir || basename(storageDir) !== 'node' || !isUnusedDir(storageDir)) return null
+  const dir = pickLegacyStore(join(dirname(storageDir), 'trackers'), {
+    tracker,
+    masterSeed,
+    mnemonic
+  })
   if (!dir) return null
   try {
     if (existsSync(storageDir)) rmdirSync(storageDir)
@@ -219,13 +231,41 @@ function isUnusedDir(dir) {
   } catch (err) {
     return err?.code === 'ENOENT'
   }
-  return stat.isDirectory() && readdirSync(dir).length === 0
+  if (!stat.isDirectory()) return false
+  try {
+    return readdirSync(dir).length === 0
+  } catch (err) {
+    logger.warn(`reading ${dir} failed:`, err?.message || err)
+    return false
+  }
 }
 
-// The old folder of the account that `tracker` (else `masterSeed`) names: the folder named after the channel, as
-// builds before #769 named it, or else the only one whose identity owns that channel. With neither, the only old
+// The channel of the account that the start names: its tracker, else its master seed, else its recovery phrase.
+// '' when it names none. null when it names one that is not valid, so that no old folder moves for it.
+function namedChannel({ tracker, masterSeed, mnemonic }) {
+  const key = String(tracker || '')
+    .trim()
+    .toLowerCase()
+  if (key) return HEX64.test(key) ? key : null
+  const seed = String(masterSeed || '')
+    .trim()
+    .toLowerCase()
+  if (seed) return HEX64.test(seed) ? channelKeyOf(seed) : null
+  const phrase = normalizeMnemonic(mnemonic || '')
+  if (!phrase) return ''
+  if (!validateMnemonic(phrase)) return null
+  const id = deriveIdentity(phrase)
+  const channel = id.channelKey
+  id.zeroize()
+  return channel
+}
+
+// The old folder of the account that the start names: the folder named after its channel, as builds before #769
+// named it, or else the only one whose identity owns that channel. When the start names no account, the only old
 // folder that holds an identity.
-function pickLegacyStore(trackersDir, { tracker, masterSeed }) {
+function pickLegacyStore(trackersDir, account) {
+  const owner = namedChannel(account)
+  if (owner === null) return null
   let names
   try {
     names = readdirSync(trackersDir)
@@ -234,13 +274,6 @@ function pickLegacyStore(trackersDir, { tracker, masterSeed }) {
     return null
   }
   const stores = names.map((name) => join(trackersDir, name)).filter(isNodeStore)
-  const key = String(tracker || '')
-    .trim()
-    .toLowerCase()
-  const seed = String(masterSeed || '')
-    .trim()
-    .toLowerCase()
-  const owner = HEX64.test(key) ? key : HEX64.test(seed) ? channelKeyOf(seed) : ''
   if (owner) {
     const named = stores.find((dir) => basename(dir) === owner)
     if (named) return named
@@ -264,9 +297,9 @@ function isNodeStore(dir) {
 }
 
 function ownsChannel(dir, key) {
-  const { founded, seed, errors } = readLegacyIdentity(dir)
+  const { founded, channelKey, seed, errors } = readLegacyIdentity(dir)
   if (errors.length > 0) return false
-  return founded === key || (seed !== '' && channelKeyOf(seed) === key)
+  return founded === key || channelKey === key || (seed !== '' && channelKeyOf(seed) === key)
 }
 
 function channelKeyOf(seed) {

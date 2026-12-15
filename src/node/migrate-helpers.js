@@ -52,9 +52,11 @@ export const WORKLET_READ_STORAGE_OPTS = {
 }
 
 // Reads the account a legacy store folder belonged to: its founded channel and, when saved in plaintext, its
-// master seed. A vaulted folder keeps the seed encrypted, so `seed` stays ''.
+// master seed. A vaulted folder keeps the seed encrypted, so `seed` stays '', and `channelKey` comes from the vault
+// header instead.
 export function readLegacyIdentity(dir) {
   let founded = ''
+  let channelKey = ''
   let seed = ''
   const errors = []
   try {
@@ -80,10 +82,13 @@ export function readLegacyIdentity(dir) {
     if (!founded && typeof rawVault?.founded === 'string' && rawVault.founded.trim()) {
       founded = rawVault.founded.trim().toLowerCase()
     }
+    const rawKey =
+      typeof rawVault?.channelKey === 'string' ? rawVault.channelKey.trim().toLowerCase() : ''
+    if (HEX64.test(rawKey)) channelKey = rawKey
   } catch (err) {
     errors.push(`legacy vault.enc read failed: ${err?.message || err}`)
   }
-  return { founded, seed, errors }
+  return { founded, channelKey, seed, errors }
 }
 
 export function entryFingerprint(op) {

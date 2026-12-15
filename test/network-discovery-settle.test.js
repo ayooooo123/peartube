@@ -88,6 +88,7 @@ test('a failed topic lookup keeps the blob discovering until a later round succe
     await net.destroySwarm()
     await testnet.destroy()
   })
+  assert.equal(typeof net.isDiscoverySettled, 'function', 'network exposes isDiscoverySettled')
 
   // The DHT query for the topic fails. Hyperswarm reports that round as false, but swarm.flush() still
   // resolves, so the blob must not settle with a seeder count that nobody looked up.

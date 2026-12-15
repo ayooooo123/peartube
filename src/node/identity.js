@@ -59,6 +59,10 @@ function validatePersistedIdentity(val) {
     const clean = val.founded.trim().toLowerCase()
     if (clean && !HEX64.test(clean)) return false
   }
+  if (val.formerFounded !== undefined) {
+    if (!Array.isArray(val.formerFounded)) return false
+    if (!val.formerFounded.every((k) => typeof k === 'string' && HEX64.test(k))) return false
+  }
   if (val.accessKeys !== undefined) {
     if (
       val.accessKeys === null ||
@@ -114,6 +118,9 @@ export function createIdentity({
   } else if (vaultMeta?.founded && HEX64.test(vaultMeta.founded)) {
     foundedKey = vaultMeta.founded
   }
+  // Channels this device founded before `foundedKey` replaced them; same-store migration still imports their items.
+  let formerFounded = new Set(savedIdentity.formerFounded || [])
+  const founderRecord = () => ({ founded: foundedKey || '', formerFounded: [...formerFounded] })
   let dirty = false
 
   if (vault.isConfigured()) {
@@ -170,13 +177,13 @@ export function createIdentity({
           sealPublicKey: idVault?.sealPublicKey || vault.metadata()?.sealPublicKey || ''
         }
       )
-      writePlaintextIdentity({ masterSeed: '', founded: foundedKey || '', accessKeys: {} })
+      writePlaintextIdentity({ masterSeed: '', ...founderRecord(), accessKeys: {} })
       dirty = false
       return
     }
     const payload = {
       masterSeed: currentSeedHex || '',
-      founded: foundedKey || '',
+      ...founderRecord(),
       accessKeys: Object.fromEntries(accessKeys)
     }
     writePlaintextIdentity(payload)
@@ -240,7 +247,7 @@ export function createIdentity({
       vmkHex: opts.vmkHex || '',
       slot
     })
-    writePlaintextIdentity({ masterSeed: '', founded: foundedKey || '', accessKeys: {} })
+    writePlaintextIdentity({ masterSeed: '', ...founderRecord(), accessKeys: {} })
     dirty = false
     for (const fn of setupListeners) {
       try {
@@ -389,6 +396,7 @@ export function createIdentity({
     const prevVaultRaw = hadVaultFile ? readFileSync(vaultFile) : null
     const prevSeedBuf = currentSeedHex ? b4a.from(currentSeedHex, 'hex') : null
     const prevFounded = foundedKey
+    const prevFormerFounded = new Set(formerFounded)
     let settled = false
     const cleanup = () => {
       if (prevSeedBuf) sodium.sodium_memzero(prevSeedBuf)
@@ -410,6 +418,7 @@ export function createIdentity({
             idVault = null
           }
           foundedKey = prevFounded
+          formerFounded = prevFormerFounded
           const lockedNow = vault.isLocked()
           if (lockedNow) {
             // Restore the encrypted vault.enc bytes on disk and reload the vault manager in locked state.
@@ -483,11 +492,13 @@ export function createIdentity({
     ensureVaultPersisted,
     beginSeedSwitch,
     foundedKey: () => foundedKey,
+    formerFoundedKeys: () => [...formerFounded],
     markFounded: (key) => {
-      if (foundedKey !== key) {
-        foundedKey = key
-        dirty = true
-      }
+      if (foundedKey === key) return
+      if (foundedKey) formerFounded.add(foundedKey)
+      formerFounded.delete(key)
+      foundedKey = key
+      dirty = true
     },
     isDirty: () => dirty,
     isVaultConfigured: () => vault.isConfigured(),

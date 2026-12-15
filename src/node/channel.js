@@ -6,6 +6,7 @@ import { createLandingTracker } from './channel-landings.js'
 import { boundAdmission } from './admission.js'
 import { createChannelWriters } from './channel-writers.js'
 import { channelAppendSkip } from './dry-run.js'
+import { settleChannelFounder } from './founder.js'
 import { logger } from '#logger'
 
 // Reads take a tracker's view as far as Autobee has applied it, waiting at most a second for more. A fresh
@@ -147,28 +148,7 @@ export async function createChannel(ctx) {
   if (initScope !== primaryScope) ctx.replication.renameScope(initScope, primaryScope)
   ctx.replication.registerTopic(channel.discoveryKey, primaryScope)
   let channelHasEntries = false
-  if (!isGuest) {
-    if (channel.bootstrap.writable && !ctx.identity.foundedKey())
-      ctx.identity.markFounded(primaryKey)
-    if (ctx.identity.isDirty()) {
-      try {
-        ctx.identity.saveIdentity()
-        // ast-grep-ignore: js-no-empty-catch -- best-effort identity persistence at startup
-      } catch {}
-    }
-    if (!targetKey && channel.local.length === 0 && channel.bootstrap.writable) {
-      await channel.append(
-        b4a.from(
-          JSON.stringify({
-            type: 'init',
-            owner: ctx.identity.idVault?.ownerPublicKey || undefined,
-            epoch: 1
-          })
-        )
-      )
-      await channel.updated()
-    }
-  }
+  if (!isGuest) await settleChannelFounder(ctx, channel, { primaryKey, founding: !targetKey })
   const hasLocalOps = !isGuest && channel.local.length > 1
   let usePrimaryChannel =
     !isGuest &&

@@ -162,6 +162,7 @@ export function formatWatchUri(entry, source = '', sourceKind = '') {
     `title=${encodeURIComponent(cleanText(entry.title, entry.id))}`
   ]
   if (str(entry.sha256, HEX64)) q.push(`sha256=${entry.sha256}`)
+  if (entry.synthetic === true) q.push('synthetic=1')
   if (sourceKind === 'channel' && str(source, HEX64)) {
     q.push(`source=${source}`, 'kind=channel')
   }
@@ -329,7 +330,8 @@ export function parseUri(input) {
         size: byteLength,
         sha256,
         blobs,
-        blob: { blockOffset, blockLength, byteOffset, byteLength }
+        blob: { blockOffset, blockLength, byteOffset, byteLength },
+        ...(q.synthetic === '1' ? { synthetic: true } : {})
       }
     }
   }
@@ -377,8 +379,6 @@ export function decodeOp(value) {
     return null
   if (op.epoch !== undefined && (!Number.isSafeInteger(op.epoch) || op.epoch < 1)) return null
   if (op.wrappedKey !== undefined && !str(op.wrappedKey, HEX144)) return null
-  // Test media that a fixture writer marked; normal browsing skips it (catalog `collect`).
-  if (op.synthetic !== undefined && typeof op.synthetic !== 'boolean') return null
   const { blockOffset, blockLength, byteOffset, byteLength } = op.blob || {}
   if (
     ![blockOffset, blockLength, byteOffset, byteLength].every(

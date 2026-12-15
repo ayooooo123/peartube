@@ -1,5 +1,5 @@
 import b4a from 'b4a'
-import { cleanText } from './protocol.js'
+import { cleanText, parseUri } from './protocol.js'
 import { formatAccessUri, generateRecoveryPhrase } from './mnemonic.js'
 import { createStorage } from './node/storage.js'
 import { createIdentity } from './node/identity.js'
@@ -401,7 +401,13 @@ async function openNode(
     },
     search: ctx.catalog.search,
     // Global search (src/search.js): ask relays this node does not follow, and, on a relay, answer them.
-    searchGlobal: ctx.search.searchGlobal,
+    // A relay that lists fixture media marks those links; only a node that opts in keeps them.
+    searchGlobal: async (query) => {
+      const rows = await ctx.search.searchGlobal(query)
+      return includeSynthetic === true
+        ? rows
+        : rows.filter((row) => !parseUri(row.magnetUrl).entry.synthetic)
+    },
     serveSearch: ctx.search.serve,
     publishMagnets: ctx.magnetIndex.publishMagnets,
     searchMagnets: ctx.magnetIndex.searchMagnets,

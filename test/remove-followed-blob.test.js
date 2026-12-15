@@ -36,9 +36,8 @@ test(
       await testnet.close()
     })
     const entries = async (relay) => (await relay.apiJson('/v1/entries')).data.results
-    const alive = (what) => (err) => {
-      throw new Error(`publisher ${what}: ${err.message}\n${publisher.logs.slice(-10).join('\n')}`)
-    }
+    const alive = (what) => (err) =>
+      assert.fail(`publisher ${what}: ${err.message}\n${publisher.logs.slice(-10).join('\n')}`)
 
     for (const name of NAMES) {
       const job = await publisher.apiJson('/v1/acquire', {

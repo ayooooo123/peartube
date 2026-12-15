@@ -377,6 +377,8 @@ export function decodeOp(value) {
     return null
   if (op.epoch !== undefined && (!Number.isSafeInteger(op.epoch) || op.epoch < 1)) return null
   if (op.wrappedKey !== undefined && !str(op.wrappedKey, HEX144)) return null
+  // Test media that a fixture writer marked; normal browsing skips it (catalog `collect`).
+  if (op.synthetic !== undefined && typeof op.synthetic !== 'boolean') return null
   const { blockOffset, blockLength, byteOffset, byteLength } = op.blob || {}
   if (
     ![blockOffset, blockLength, byteOffset, byteLength].every(

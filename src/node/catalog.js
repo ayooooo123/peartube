@@ -203,6 +203,8 @@ export function createCatalog(ctx) {
     }
     for (const { key, entry, source, sourceKind } of raw) {
       if (!isStreamableAnnounce(entry)) continue
+      // An explicit flag, never the title, keeps fixture media out of every listing on a normal node.
+      if (entry.synthetic === true && !ctx.opts?.includeSynthetic) continue
       const isPrivateEntry = Boolean(entry.wrappedKey)
       const vk = isPrivateEntry ? ctx.blobs.resolveVideoKey(entry, source) : null
       const locked = Boolean(isPrivateEntry && !vk)

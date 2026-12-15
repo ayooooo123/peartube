@@ -1993,7 +1993,8 @@ export async function createBlobs(ctx) {
       private: isPrivate = false,
       epoch: explicitEpoch = null,
       store: storeName = null,
-      music = null
+      music = null,
+      synthetic = false
     } = meta
     if (!str(id, ID)) throw new Error(`Invalid id ${id}`)
     const wantPrivate = Boolean(isPrivate || explicitEpoch)
@@ -2182,6 +2183,7 @@ export async function createBlobs(ctx) {
         blobs: keyHex,
         blob,
         ...(music ? { music: cleanMusic(music) } : {}),
+        ...(synthetic === true ? { synthetic: true } : {}),
         ...(videoKey ? { epoch: ep, wrappedKey } : {})
       }
     } catch (err) {

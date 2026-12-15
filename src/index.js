@@ -118,6 +118,8 @@ async function openNode(
     tombstoneMax = null,
     shareMagnetIndex = true,
     magnetIndexIdleMs = undefined,
+    // Test harnesses only: list announces that a fixture writer marked `synthetic`.
+    includeSynthetic = false,
     onchange = null
   },
   undo
@@ -157,6 +159,7 @@ async function openNode(
     detailCacheMax,
     detailCacheMaxBytes,
     tombstoneMax,
+    includeSynthetic: includeSynthetic === true,
     onchange
   }
 

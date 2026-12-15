@@ -217,15 +217,17 @@ export async function createAccountSync(ctx) {
     const isExistingFounder = hasLocal && localHex === targetAccKey
     // Connecting to a home relay or third-party content tracker does NOT mean joining another
     // device's personal Account Autobee (which is keyed by idVault.accountKey).
-    const joiningOwnChannel = Boolean(ctx.opts.tracker && ctx.opts.tracker === idVault?.channelKey)
-    // The genesis writer of the identity's channel founds its account: "Create channel" names that channel as the
-    // tracker, and a start that opened the account as a joiner (#894 before this fix) left a local writer behind.
-    const foundedOwnChannel = Boolean(founded && founded === idVault?.channelKey)
+    // "Create channel" (`found`) names its own channel as the tracker and founds the account too.
+    const joiningOwnChannel = Boolean(
+      !ctx.opts.found && ctx.opts.tracker && ctx.opts.tracker === idVault?.channelKey
+    )
     const isNewFounder =
+      !hasLocal &&
       !joinOpt &&
       !join &&
       !ctx.identity.isGuest() &&
-      (foundedOwnChannel || (!hasLocal && !joiningOwnChannel && !founded))
+      !joiningOwnChannel &&
+      (!founded || founded === idVault.channelKey)
     const useFounder = Boolean(!canBlind && idVault && (isExistingFounder || isNewFounder))
     accountBee = new Autobee(ns, useFounder ? null : b4a.from(targetAccKey, 'hex'), {
       ...(useFounder ? { keyPair: idVault.accountKeyPair } : {}),

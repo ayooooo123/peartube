@@ -58,6 +58,7 @@ export const WORKLET_READ_STORAGE_OPTS = {
 // encrypted, so `seed` stays '', and `channelKey` comes from the vault header instead.
 export function readLegacyIdentity(dir) {
   let founded = ''
+  let formerFounded = []
   let channelKey = ''
   let seed = ''
   const errors = []
@@ -69,6 +70,9 @@ export function readLegacyIdentity(dir) {
     })
     if (typeof raw?.founded === 'string' && raw.founded.trim()) {
       founded = raw.founded.trim().toLowerCase()
+    }
+    if (Array.isArray(raw?.formerFounded)) {
+      formerFounded = raw.formerFounded.filter((k) => typeof k === 'string' && HEX64.test(k))
     }
     const rawSeed = typeof raw?.masterSeed === 'string' ? raw.masterSeed.trim().toLowerCase() : ''
     const phrase = typeof raw?.mnemonic === 'string' ? normalizeMnemonic(raw.mnemonic) : ''
@@ -93,7 +97,7 @@ export function readLegacyIdentity(dir) {
   } catch (err) {
     errors.push(`legacy vault.enc read failed: ${err?.message || err}`)
   }
-  return { founded, channelKey, seed, errors }
+  return { founded, formerFounded, channelKey, seed, errors }
 }
 
 export function entryFingerprint(op) {

@@ -11,7 +11,7 @@ import { createNode } from '../src/index.js'
 import { deriveIdentity } from '../src/mnemonic.js'
 
 const PHRASE = 'legal winner thank year wave sausage worth useful legal winner thank yellow'
-const { channelKey } = deriveIdentity(PHRASE)
+const { channelKey, ownerPublicKey } = deriveIdentity(PHRASE)
 const WATCH_KEY = 'watch:imdb:tt0894001'
 const watch = (positionMs) => ({
   key: 'imdb:tt0894001',
@@ -142,6 +142,61 @@ test('Create channel keeps the first launch channel as a source for the local li
     }
   })
   assert.deepEqual(readIdentity(storage).formerFounded, [firstChannel])
+})
+
+test('a Create retried after a hung first attempt ends writable, with init, owner and the founded record', async () => {
+  const storage = mkdtempSync(join(tmpdir(), 'peartube-new-channel-retry-'))
+  dirs.push(storage)
+  const first = await createNode({ storage, bootstrap: [] })
+  await first.close()
+
+  // The first attempt opens the phrase's channel by key without its signer (a Create whose `found` did not
+  // arrive), and its device claim hangs until the app gives up.
+  const failed = await createNode({ storage, bootstrap: [], tracker: channelKey, mnemonic: PHRASE })
+  const hung = failed.claimWithMnemonic(PHRASE, { alias: 'Phone' }).catch(() => {})
+  await Promise.race([hung, new Promise((resolve) => setTimeout(resolve, 500))])
+  await failed.close()
+
+  const retried = await createNode({
+    storage,
+    bootstrap: [],
+    tracker: channelKey,
+    mnemonic: PHRASE,
+    found: true
+  })
+  try {
+    assert.equal(retried.status().writer, channelKey, 'the retry opens the genesis writer')
+    await retried.channel.update()
+    const owner = await retried.channel.view.get(Buffer.from('meta/owner'))
+    assert.equal(owner?.value.toString(), ownerPublicKey, 'the channel has its init and owner')
+    await within(retried.claimWithMnemonic(PHRASE, { alias: 'Phone' }), 10_000, 'the device claim')
+    await assert.doesNotReject(
+      within(retried.accountPut(WATCH_KEY, watch(1_000)), 10_000, 'the account write'),
+      'the retry founds the account'
+    )
+  } finally {
+    await retried.close()
+  }
+  assert.equal(readIdentity(storage).founded, channelKey, 'the retry records the founded channel')
+  await assertWritable(storage)
+})
+
+test('a store folder left behind keeps its first launch channel as an import source', async () => {
+  const id = 'yt:firstlaunch2:s01e01'
+  const { storage: left } = await createChannelAfterFirstLaunch({
+    firstSave: { id, title: 'Saved before Create' }
+  })
+  const storage = mkdtempSync(join(tmpdir(), 'peartube-new-channel-active-'))
+  dirs.push(storage)
+  const node = await createNode({ storage, bootstrap: [] })
+  try {
+    const res = await node.migrateLocalLibrary({ legacyDirs: [left] })
+    assert.equal(res.failed, 0, res.errors.join('; '))
+    const [hit] = await node.search(id)
+    assert.equal(hit?.title, 'Saved before Create', 'the first launch item moved over')
+  } finally {
+    await node.close()
+  }
 })
 
 test('opening an older channel of this store keeps the founded record of the active identity', async () => {

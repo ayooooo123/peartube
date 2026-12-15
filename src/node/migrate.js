@@ -291,7 +291,7 @@ async function migrateLegacyDir(ctx, legacyDir, existing, migratedChannels, forc
     return { copied, skipped, locked, complete: false, hadFailure: false, errors: [] }
   }
 
-  const { founded, errors: foundedErrors } = readLegacyIdentity(legacyDir)
+  const { founded, formerFounded, errors: foundedErrors } = readLegacyIdentity(legacyDir)
   const coreStorage = new CoreStorage(
     csDir,
     ctx.opts.worklet
@@ -309,7 +309,11 @@ async function migrateLegacyDir(ctx, legacyDir, existing, migratedChannels, forc
       { auth: false, head: true, hints: false }
     )
     holdsActive = Number(activeInfo?.head?.length) > 0
-    const candidates = await discoverCandidateChannels(oldStore, [founded], ctx.channel.primaryKey)
+    const candidates = await discoverCandidateChannels(
+      oldStore,
+      [founded, ...formerFounded],
+      ctx.channel.primaryKey
+    )
     for (const { nsName, keyHex } of candidates) {
       if (ctx.life.closing) {
         hadFailure = true

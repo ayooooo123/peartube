@@ -221,6 +221,14 @@ export async function openPeerApi({
     storage,
     fetchBytes,
     ubitInfo: (u, opts) => ubitInfo(u, { configDir: ubitConfigDir, ...opts }),
+    homeRelayWatch: (payload) => {
+      if (!state.external) {
+        return Promise.reject(
+          Object.assign(new Error('Home relay is unavailable on this peer'), { status: 503 })
+        )
+      }
+      return state.external.watchHomeRelay(payload)
+    },
     getMirror: () => state.mirror,
     getEntries: () => state.node?.search(null) ?? [],
     allowPrivateUrls,

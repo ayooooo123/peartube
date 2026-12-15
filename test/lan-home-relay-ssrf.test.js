@@ -9,6 +9,8 @@ import { runExternalConnectionTest } from '../src/external/embedded-torrent.js'
 import { httpFetch, httpJson, openUpstreamStream } from '../src/external/http-client.js'
 import { searchIndexers, testIndexer } from '../src/external/indexers.js'
 import { createExternalStreaming } from '../src/external/manager.js'
+import { createDiscover } from '../src/discover.js'
+import { createApi } from '../src/http.js'
 import { executeUnifiedSearch } from '../src/external/unified.js'
 import { checkUrlHost, guardedLookup } from '../src/ssrf.js'
 
@@ -407,4 +409,141 @@ test('runExternalConnectionTest allows LAN homeRelay and indexers while still bl
   assert.equal(savedRelay.job.jobId, 'lan-job-1')
   assert.equal(acquiredPayloads.length, 1)
   assert.equal(acquiredPayloads[0].id, 'imdb:tt0133093')
+})
+
+test('home relay watch resolves audio and proxies Range bytes through the local loopback', async (t) => {
+  const lanIp = findLocalLanIpv4()
+  if (!lanIp) return t.skip('no LAN IPv4 address on this host')
+  const relayToken = 'd'.repeat(48)
+  const audioBytes = Buffer.from('relay-audio-payload')
+  let watchPayload = null
+  let watchAuth = null
+  let streamRange = null
+  const relay = createHttpServer((req, res) => {
+    const u = new URL(req.url, `http://${lanIp}`)
+    if (u.pathname === '/v1/discover/watch' && req.method === 'POST') {
+      watchAuth = req.headers.authorization
+      const chunks = []
+      req.on('data', (c) => chunks.push(c))
+      req.once('end', () => {
+        watchPayload = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(
+          JSON.stringify({
+            id: 'youtube:fJ9rUzIMcZQ',
+            source: 'youtube',
+            title: 'Bohemian Rhapsody',
+            duration: 355,
+            selectedQuality: 'audio',
+            streamUrl: `/v1/discover/stream/${relayToken}`,
+            directUrl: 'https://rr1.googlevideo.example/direct',
+            qualities: [
+              {
+                id: 'audio',
+                label: 'Audio only',
+                height: 0,
+                codec: 'opus',
+                streamUrl: `/v1/discover/stream/${relayToken}`,
+                directUrl: 'https://rr1.googlevideo.example/audio'
+              }
+            ]
+          })
+        )
+      })
+      return
+    }
+    if (u.pathname === `/v1/discover/stream/${relayToken}`) {
+      streamRange = req.headers.range || null
+      const m = /^bytes=(\d+)-(\d+)$/.exec(streamRange || '')
+      if (m) {
+        const start = Number(m[1])
+        const end = Math.min(audioBytes.length - 1, Number(m[2]))
+        res.writeHead(206, {
+          'content-type': 'audio/mp4',
+          'accept-ranges': 'bytes',
+          'content-range': `bytes ${start}-${end}/${audioBytes.length}`,
+          'content-length': String(end - start + 1)
+        })
+        res.end(req.method === 'HEAD' ? undefined : audioBytes.subarray(start, end + 1))
+        return
+      }
+      res.writeHead(200, {
+        'content-type': 'audio/mp4',
+        'accept-ranges': 'bytes',
+        'content-length': String(audioBytes.length)
+      })
+      res.end(req.method === 'HEAD' ? undefined : audioBytes)
+      return
+    }
+    res.writeHead(404)
+    res.end()
+  })
+  await new Promise((resolve, reject) => {
+    relay.once('error', reject)
+    relay.listen(0, lanIp, resolve)
+  })
+  t.after(() => new Promise((resolve) => relay.close(() => resolve())))
+  const baseUrl = `http://${lanIp}:${relay.address().port}`
+
+  const dir = mkdtempSync(join(tmpdir(), 'peartube-relay-watch-'))
+  const ext = createExternalStreaming({
+    storage: dir,
+    getNode: () => null,
+    getAcquirer: () => null,
+    allowPrivateUrls: false
+  })
+  t.after(async () => {
+    await ext.close()
+    rmSync(dir, { recursive: true, force: true })
+  })
+  await ext.updateConfig({
+    homeRelay: { enabled: true, url: baseUrl, apiToken: 'lan-tok' }
+  })
+
+  const discover = createDiscover({
+    storage: dir,
+    fetchBytes: async () => {
+      throw new Error('local fetch must not run for preferHomeRelay')
+    },
+    ubitInfo: async () => {
+      throw new Error('local ubit must not run for preferHomeRelay')
+    },
+    homeRelayWatch: (payload) => ext.watchHomeRelay(payload),
+    allowPrivateUrls: false
+  })
+  const api = createApi({ node: null, discover, fallbackStatus: { peers: 0 } })
+  await new Promise((resolve) => api.listen(0, '127.0.0.1', resolve))
+  t.after(() => new Promise((resolve) => api.close(resolve)))
+  const apiBase = `http://127.0.0.1:${api.address().port}`
+
+  const url = 'https://www.youtube.com/watch?v=fJ9rUzIMcZQ'
+  const watchRes = await fetch(`${apiBase}/v1/discover/watch`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      url,
+      source: 'youtube',
+      quality: 'audio',
+      audioOnly: true,
+      preferHomeRelay: true
+    })
+  })
+  assert.equal(watchRes.status, 200)
+  const watch = await watchRes.json()
+  assert.equal(watchAuth, 'Bearer lan-tok')
+  assert.deepEqual(watchPayload, { url, source: 'youtube', quality: 'audio', audioOnly: true })
+  assert.match(watch.streamUrl, /^\/v1\/discover\/stream\/[0-9a-f]{48}$/)
+  const audio = watch.qualities.find((q) => q.id === 'audio')
+  assert.ok(audio)
+  assert.equal(audio.streamUrl, watch.streamUrl)
+  assert.equal('directUrl' in audio, false)
+
+  const streamRes = await fetch(`${apiBase}${watch.streamUrl}`, {
+    headers: { range: 'bytes=0-4' }
+  })
+  assert.equal(streamRes.status, 206)
+  assert.equal(streamRes.headers.get('content-type'), 'audio/mp4')
+  assert.equal(streamRes.headers.get('content-range'), `bytes 0-4/${audioBytes.length}`)
+  assert.equal(streamRange, 'bytes=0-4')
+  assert.equal(await streamRes.text(), 'relay')
 })

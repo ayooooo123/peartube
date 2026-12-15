@@ -422,3 +422,44 @@ export function openUpstreamStream(url, opts = {}) {
     req.end()
   })
 }
+
+// Sends a Discover watch request to the user's configured Home Relay.
+export function createHomeRelayWatch({ store, allowPrivateUrls = false }) {
+  return async function watchHomeRelay(payload = {}) {
+    const cfg = store.get()
+    if (!cfg.homeRelay.enabled || !cfg.homeRelay.url) {
+      throw Object.assign(new Error('Home relay is not enabled or configured'), { status: 503 })
+    }
+    const base = cfg.homeRelay.url.replace(/\/+$/, '')
+    const headers = cfg.homeRelay.apiToken
+      ? { authorization: `Bearer ${cfg.homeRelay.apiToken}` }
+      : {}
+    const res = await httpJson(`${base}/v1/discover/watch`, {
+      method: 'POST',
+      headers,
+      body: {
+        url: String(payload?.url || '').trim(),
+        source: String(payload?.source || '')
+          .trim()
+          .toLowerCase(),
+        quality: String(payload?.quality || '').trim(),
+        audioOnly: Boolean(payload?.audioOnly)
+      },
+      timeoutMs: 25_000,
+      allowPrivate: allowPrivateUrls,
+      allowLan: true
+    })
+    if (res.status < 200 || res.status >= 300) {
+      throw Object.assign(
+        new Error(res.data?.error || `Home relay refused watch (HTTP ${res.status})`),
+        { status: 502 }
+      )
+    }
+    if (!res.data || typeof res.data !== 'object' || Array.isArray(res.data)) {
+      throw Object.assign(new Error('Home relay returned an invalid watch reply'), {
+        status: 502
+      })
+    }
+    return { baseUrl: base, watch: res.data }
+  }
+}

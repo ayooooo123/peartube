@@ -25,6 +25,7 @@ export async function serveHttpProxiedStream({
   res,
   cors = {},
   allowPrivateUrls = false,
+  allowLan = false,
   opts = {}
 }) {
   const contentType = opts.contentType || 'video/x-matroska'
@@ -45,6 +46,7 @@ export async function serveHttpProxiedStream({
       method: req.method,
       headers: upHeaders,
       allowPrivate: allowPrivateUrls,
+      allowLan,
       agent: reqAgent,
       onAbort
     })
@@ -75,6 +77,7 @@ export async function serveHttpProxiedStream({
         method: 'GET',
         headers: probeHeaders,
         allowPrivate: allowPrivateUrls,
+        allowLan,
         agent: reqAgent,
         onAbort
       })

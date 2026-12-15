@@ -16,7 +16,7 @@ import {
   resolveDebridWithTorrentFallback,
   runExternalConnectionTest
 } from './embedded-torrent.js'
-import { httpJson } from './http-client.js'
+import { createHomeRelayWatch, httpJson } from './http-client.js'
 import { formatAcquireTitle, parseCanonicalId, pickPlayableLibraryEntry } from './ids.js'
 import {
   directPlayUrlFor,
@@ -530,6 +530,7 @@ export function createExternalStreaming({
     resolvePlay,
     prewarmPlay,
     saveToPearTube,
+    watchHomeRelay: createHomeRelayWatch({ store, allowPrivateUrls }),
     openAcquireStream,
     proxyStream,
     close,

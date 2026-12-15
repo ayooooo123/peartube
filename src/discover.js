@@ -56,6 +56,7 @@ export function createDiscover({
   storage,
   fetchBytes = null,
   ubitInfo = null,
+  homeRelayWatch = null,
   getMirror = null,
   getEntries = null,
   youtubeSiteBase = 'https://www.youtube.com',
@@ -458,6 +459,7 @@ export function createDiscover({
   const video = createDiscoverVideo({
     fetchBytes: (...a) => requireFetch()(...a),
     ubitInfo,
+    homeRelayWatch,
     registerThumb,
     getEntries: () => (typeof getEntries === 'function' ? getEntries() : []),
     getFollowedCreators: () => creators,

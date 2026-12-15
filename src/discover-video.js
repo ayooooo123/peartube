@@ -31,6 +31,7 @@ import {
 } from './hls-ts.js'
 import { enrichRumbleWatch } from './discover-rumble.js'
 import { createYoutubeStoryboardLookup } from './discover-storyboard.js'
+import { adaptHomeRelayWatch } from './discover-home-relay.js'
 import { createDiscoverYoutube, pickPreferredQuality, qualityLabelFor } from './discover-youtube.js'
 import { createDiscoverChannel } from './discover-video-channel.js'
 
@@ -51,6 +52,7 @@ function isPeertubeVideoUrl(rawUrl) {
 export function createDiscoverVideo({
   fetchBytes,
   ubitInfo = null,
+  homeRelayWatch = null,
   registerThumb = () => '',
   getEntries = () => [],
   getFollowedCreators = () => [],
@@ -323,6 +325,20 @@ export function createDiscoverVideo({
     if (source === 'youtube' || extractYoutubeVideoId(rawUrl)) {
       // Chapter frames come in a separate, later request so the watch reply never waits for them.
       if (payload.storyboardOnly) return { storyboard: await youtubeStoryboard(rawUrl) }
+      if (payload.preferHomeRelay) {
+        if (typeof homeRelayWatch !== 'function') {
+          throw Object.assign(new Error('Home relay is not configured on this peer'), {
+            status: 503
+          })
+        }
+        const relayed = await homeRelayWatch({
+          url: rawUrl,
+          source: 'youtube',
+          quality: opts.quality,
+          audioOnly: opts.audioOnly
+        })
+        return adaptHomeRelayWatch(relayed, opts, registerStream)
+      }
       if (typeof ubitInfo === 'function' && Date.now() - ytDirectFailedAt < 300_000) {
         const viaUbit = await watchViaUbit(rawUrl, 'youtube', opts).catch(() => null)
         if (viaUbit) return viaUbit
@@ -431,13 +447,14 @@ export function createDiscoverVideo({
         return
       }
     }
-    if (!entry.agent) entry.agent = createGuardedHttpsAgent(allowPrivateUrls)
+    if (entry.agent === undefined) entry.agent = createGuardedHttpsAgent(allowPrivateUrls)
     return serveHttpProxiedStream({
       resolved: entry.resolved,
       req,
       res,
       cors,
       allowPrivateUrls,
+      allowLan: entry.allowLan === true,
       opts: { contentType: entry.contentType || 'video/mp4', agent: entry.agent }
     })
   }

@@ -1085,11 +1085,14 @@ fun SettingsScreen(model: AppModel) {
                                                 fontWeight = FontWeight.Medium,
                                             )
                                         }
-                                        storageBreakdown?.let { report ->
+                                        if (storageBreakdown != null) {
                                             Box(
                                                 modifier = Modifier
                                                     .cardSurface(PillShape)
                                                     .tactilePress {
+                                                        // Copy the totals that the model holds at the tap: a clear can drop
+                                                        // the shown ones before this screen draws again.
+                                                        val report = model.storageBreakdown.value ?: return@tactilePress
                                                         val cm = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
                                                         cm?.setPrimaryClip(android.content.ClipData.newPlainText("PearTube Storage Breakdown", report.rawJson))
                                                         model.notice.value = "Copied storage breakdown JSON"

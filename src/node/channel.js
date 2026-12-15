@@ -6,6 +6,10 @@ import { createLandingTracker } from './channel-landings.js'
 import { createChannelWriters } from './channel-writers.js'
 import { logger } from '#logger'
 
+// How long a write from a device that is neither a writer nor able to claim waits for a grant before it fails.
+// Under the acquirer's 60 s announce attempt (src/acquire.js), so a job shows this reason.
+const UNADMITTED_WRITE_MS = 20_000
+
 // Reads take a tracker's view as far as Autobee has applied it, waiting at most a second for more. A fresh
 // joiner of a large tracker takes minutes to catch up (V8 on a Mac: about two; a phone's QuickJS: far longer),
 // and starting, listing and playback must not wait that out: the list fills in as it applies, and Autobee's
@@ -440,9 +444,15 @@ export async function createChannel(ctx) {
       (idVault.channelKey === primaryKey ||
         (ownerRec && b4a.toString(ownerRec.value) === idVault.ownerPublicKey))
     )
-    if (!channel.writable && !canClaim && op.type !== 'claim' && ctx.identity.isVaultLocked()) {
-      throw new Error('Vault is locked')
-    }
+    // src/apply.js admits an unknown writer through a valid claim or a writer's grant. Without a claim, Autobase
+    // holds the write until a grant arrives (a relay may publish before the grant syncs), so the wait below is
+    // bounded: after `unadmittedWriteMs` the caller gets CHANNEL_NOT_WRITABLE, and the held write still lands if a
+    // grant comes later.
+    const unadmitted = !channel.writable && !canClaim && op.type !== 'claim'
+    if (unadmitted && ctx.identity.isVaultLocked()) throw new Error('Vault is locked')
+    const giveUpAt = unadmitted
+      ? Date.now() + (ctx.opts.unadmittedWriteMs ?? UNADMITTED_WRITE_MS)
+      : Infinity
     const payload =
       !channel.writable && canClaim && idVault && op.type !== 'claim'
         ? { ...op, claim: idVault.signClaim(primaryKey, writerHex) }
@@ -452,6 +462,14 @@ export async function createChannel(ctx) {
     await channel.updated()
     while (channel.local.length <= before) {
       if (ctx.life.closing) throw new Error('Node closed before the write was durable')
+      if (Date.now() >= giveUpAt) {
+        throw Object.assign(
+          new Error(
+            'This device cannot add to this channel: it is not a writer, cannot claim it, and no grant has arrived. Link the device to the channel again.'
+          ),
+          { code: 'CHANNEL_NOT_WRITABLE' }
+        )
+      }
       await new Promise((resolve) => setTimeout(resolve, 500))
       await channel.update()
     }

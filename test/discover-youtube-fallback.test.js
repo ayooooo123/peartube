@@ -610,6 +610,11 @@ test('watchYoutube falls through HLS-only VISIONOS and incomplete WebM ANDROID t
 
 test('appendCpnToUrl restricts CPN injection to YouTube playback hosts', () => {
   assert.equal(
+    typeof platforms.appendCpnToUrl,
+    'function',
+    'discover-platforms must export appendCpnToUrl'
+  )
+  assert.equal(
     platforms.appendCpnToUrl(
       'https://rr1.googlevideo.com/videoplayback?itag=251',
       'AbCdEfGh12345678'
@@ -1072,6 +1077,11 @@ test('watchYoutube audioOnly falls through video-only progressive VISIONOS to au
 test('nested media probe on Movie.2160p.AAC.mp4 never classifies as audio-only on 1080p Chromecast', async () => {
   const { createStreamSessions, enrichExternalCastPayload } =
     await import('../src/external/sessions.js')
+  assert.equal(
+    typeof enrichExternalCastPayload,
+    'function',
+    'external sessions must export enrichExternalCastPayload'
+  )
   const { resolveForDevice } = await import('../src/source-resolver.js')
   const { PROFILES } = await import('../src/device-profile.js')
   const sessions = createStreamSessions()

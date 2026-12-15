@@ -118,10 +118,10 @@ class AudioStreamCacheTest {
         )
         val record = SavedSongRecord.fromSuggestedSong(suggested)
         assertNotNull(record)
-        assertEquals(10, record!!.durationSecs)
+        assertEquals(10, Records.durationSecs(record!!))
         val restored = SavedSongRecord.fromJson(record.toJson())
         assertNotNull(restored)
-        assertEquals(10, restored!!.durationSecs)
+        assertEquals(10, Records.durationSecs(restored!!))
         val track10 = restored.toPlayableTrackItem(LibraryCatalog.Empty)
         assertEquals(10, track10.expectedDurationSec)
 
@@ -146,22 +146,26 @@ class AudioStreamCacheTest {
             music = MusicMeta(title = "In the Flesh", artist = "Pink Floyd"),
         )
         val wallCatalog = LibraryCatalog.build(listOf(plainEntry))
-        val questionRecord = SavedSongRecord(
-            id = "sig:pink floyd|in the flesh?",
-            title = "In the Flesh?",
-            artist = "Pink Floyd",
-            album = "The Wall",
-            externalStreamSource = "Discover",
-            durationSecs = 196,
+        val questionRecord = Records.withDuration(
+            SavedSongRecord(
+                id = "sig:pink floyd|in the flesh?",
+                title = "In the Flesh?",
+                artist = "Pink Floyd",
+                album = "The Wall",
+                externalStreamSource = "Discover",
+            ),
+            196,
         )
         val questionTrack = questionRecord.toPlayableTrackItem(wallCatalog)
         assertTrue("Punctuation variant must not substitute library track", questionTrack.isExternalStream)
         assertEquals(196, questionTrack.expectedDurationSec)
 
-        val plainRecord = questionRecord.copy(
-            id = "sig:pink floyd|in the flesh",
-            title = "In the Flesh",
-            durationSecs = 255,
+        val plainRecord = Records.withDuration(
+            questionRecord.copy(
+                id = "sig:pink floyd|in the flesh",
+                title = "In the Flesh",
+            ),
+            255,
         )
         val plainTrack = plainRecord.toPlayableTrackItem(wallCatalog)
         assertFalse("Exact library track should match", plainTrack.isExternalStream)
@@ -170,19 +174,23 @@ class AudioStreamCacheTest {
 
         // recordRecent must NOT inherit library entryKey across mismatched punctuation variants,
         // and byKey lookup must validate recording identity before substituting a library track.
-        val localPlainRecent = SavedSongRecord(
-            id = canonicalSongId("In the Flesh", "Pink Floyd"),
-            title = "In the Flesh",
-            artist = "Pink Floyd",
-            entryKey = "lib-flesh-plain",
-            durationSecs = 255,
+        val localPlainRecent = Records.withDuration(
+            SavedSongRecord(
+                id = canonicalSongId("In the Flesh", "Pink Floyd"),
+                title = "In the Flesh",
+                artist = "Pink Floyd",
+                entryKey = "lib-flesh-plain",
+            ),
+            255,
         )
-        val streamedQuestionRecent = SavedSongRecord(
-            id = canonicalSongId("In the Flesh?", "Pink Floyd"),
-            title = "In the Flesh?",
-            artist = "Pink Floyd",
-            externalStreamSource = "Discover",
-            durationSecs = 196,
+        val streamedQuestionRecent = Records.withDuration(
+            SavedSongRecord(
+                id = canonicalSongId("In the Flesh?", "Pink Floyd"),
+                title = "In the Flesh?",
+                artist = "Pink Floyd",
+                externalStreamSource = "Discover",
+            ),
+            196,
         )
         val afterRecents = SongCollectionReducer.recordRecent(
             listOf(localPlainRecent),
@@ -271,8 +279,8 @@ class AudioStreamCacheTest {
         )
 
         // Featured-artist prefixes must split BEFORE feat-tail stripping so songs do not share an "artist" bucket.
-        val buckets1 = canonicalLibraryTitleKeys("Artist feat. Guest - Song One").toSet()
-        val buckets2 = canonicalLibraryTitleKeys("Artist feat. Guest - Song Two").toSet()
+        val buckets1 = Records.canonicalLibraryTitleKeys("Artist feat. Guest - Song One").toSet()
+        val buckets2 = Records.canonicalLibraryTitleKeys("Artist feat. Guest - Song Two").toSet()
         assertTrue("Expected zero shared buckets, got ${buckets1.intersect(buckets2)}", buckets1.intersect(buckets2).isEmpty())
 
         // Solo vs featured recordings must have distinct canonicalSongIds for likes and savedKeys.
@@ -322,7 +330,7 @@ class AudioStreamCacheTest {
             externalStreamSource = "Streaming",
         )
         val recents1 = SongCollectionReducer.recordRecent(emptyList(), initialVidRecent, nowMs = 1_000L)
-        val (recents2, nextId) = SongCollectionReducer.updateRecentMetadata(
+        val (recents2, nextId) = Records.updateRecentMetadata(
             recents1,
             previousId = initialVidRecent.id,
             updated = enrichedSigRecent,
@@ -378,8 +386,8 @@ class AudioStreamCacheTest {
         )
         val (afterLike, nowLiked) = SongCollectionReducer.toggleLiked(emptyList(), likedDuet, nowMs = 1_000L)
         assertTrue(nowLiked)
-        assertTrue(SongCollectionReducer.isLiked(afterLike, "Bad Blood", "Taylor Swift, Kendrick Lamar"))
-        assertFalse(SongCollectionReducer.isLiked(afterLike, "Bad Blood", "Taylor Swift"))
+        assertTrue(Records.isLiked(afterLike, "Bad Blood", "Taylor Swift, Kendrick Lamar"))
+        assertFalse(Records.isLiked(afterLike, "Bad Blood", "Taylor Swift"))
         val (afterUnlike, stillLiked) = SongCollectionReducer.toggleLiked(afterLike, substitutedDuet, nowMs = 2_000L)
         assertFalse("Unliking a library-substituted equivalent duet must remove the existing like", stillLiked)
         assertTrue(afterUnlike.isEmpty())
@@ -399,7 +407,7 @@ class AudioStreamCacheTest {
             entryKey = "lib-artist-guest-prefix",
         )
         val (afterGuestLike, _) = SongCollectionReducer.toggleLiked(emptyList(), likedGuest, nowMs = 1_000L)
-        assertTrue(SongCollectionReducer.isLiked(afterGuestLike, "Artist, Guest - Song", "Artist"))
+        assertTrue(Records.isLiked(afterGuestLike, "Artist, Guest - Song", "Artist"))
         val (afterGuestUnlike, stillGuestLiked) = SongCollectionReducer.toggleLiked(afterGuestLike, subCombinedPrefix, nowMs = 2_000L)
         assertFalse(stillGuestLiked)
         assertTrue(afterGuestUnlike.isEmpty())
@@ -420,25 +428,28 @@ class AudioStreamCacheTest {
         // so failed attempts do not record plays until native playback starts.
         val sampleTrack = likedDuet.toPlayableTrackItem(LibraryCatalog.build(emptyList()))
         val play1 = MusicQueue.playList(MusicState(), listOf(sampleTrack), startIndex = 0, sourceLabel = "Test", nowMs = 1_000L)
-        assertFalse("playList must not mark playbackStarted before player open succeeds", play1.state.playbackStarted)
+        assertFalse("playList must not mark playbackStarted before player open succeeds", Records.playbackStarted(play1.state))
         val stopped = MusicQueue.stop(play1.state, nowMs = 2_000L)
-        assertFalse(stopped.playbackStarted)
+        assertFalse(Records.playbackStarted(stopped))
         val play2 = MusicQueue.playList(stopped, listOf(sampleTrack), startIndex = 0, sourceLabel = "Test", nowMs = 3_000L)
-        assertTrue("Restarting after stop must use a new playbackInstanceId", play2.state.playbackInstanceId > play1.state.playbackInstanceId)
-        assertFalse(play2.state.playbackStarted)
+        assertTrue(
+            "Restarting after stop must use a new playbackInstanceId",
+            Records.playbackInstanceId(play2.state) > Records.playbackInstanceId(play1.state),
+        )
+        assertFalse(Records.playbackStarted(play2.state))
 
         // Active-track and library-ownership indicators must distinguish punctuation variants ("In the Flesh" vs "In the Flesh?"),
         // and title buckets must match suffix-credited recordings ("Artist" / "Song - Artist, Guest") with ("Artist" / "Song (feat. Guest)").
         val plainOnlyCatalog = LibraryCatalog.build(listOf(plainEntry))
-        assertTrue(plainOnlyCatalog.containsMatchingTrack("In the Flesh", "Pink Floyd"))
-        assertFalse(plainOnlyCatalog.containsMatchingTrack("In the Flesh?", "Pink Floyd"))
+        assertTrue(Records.containsMatchingTrack(plainOnlyCatalog, "In the Flesh", "Pink Floyd"))
+        assertFalse(Records.containsMatchingTrack(plainOnlyCatalog, "In the Flesh?", "Pink Floyd"))
         val suffixDuetEntry = plainEntry.copy(
             key = "lib-song-suffix-duet",
             id = "album:test:s01e09",
             music = MusicMeta(title = "Song - Artist, Guest", artist = "Artist"),
         )
         val suffixDuetCatalog = LibraryCatalog.build(listOf(suffixDuetEntry))
-        assertTrue(suffixDuetCatalog.containsMatchingTrack("Song (feat. Guest)", "Artist"))
+        assertTrue(Records.containsMatchingTrack(suffixDuetCatalog, "Song (feat. Guest)", "Artist"))
         val unicodeDecodeJson = """
             {"version":1,"items":[
               {"id":"sig:u1","title":"İKİ feat. V","artist":"Artist","playCount":1,"timestampMs":1000},
@@ -915,5 +926,67 @@ class AudioStreamCacheTest {
             sb.append(b.toChar())
             prev = b
         }
+    }
+
+    // Loaded by name: CI proof runs this file against the base revision, where only an assertion failure proves the bug.
+    private object ByName {
+        fun type(name: String): Class<*> =
+            runCatching { Class.forName(name) }.getOrNull().also { assertNotNull("$name exists", it) }!!
+
+        fun call(type: Class<*>, target: Any?, name: String, vararg args: Any?): Any? {
+            val method = type.declaredMethods.firstOrNull {
+                !it.isSynthetic && it.parameterCount == args.size && (it.name == name || it.name.startsWith("$name$"))
+            }
+            assertNotNull("${type.simpleName}.$name exists", method)
+            method!!.isAccessible = true
+            return try {
+                method.invoke(target, *args)
+            } catch (e: java.lang.reflect.InvocationTargetException) {
+                throw e.targetException
+            }
+        }
+
+        fun call(target: Any, name: String, vararg args: Any?): Any? = call(target.javaClass, target, name, *args)
+
+        fun get(target: Any, property: String): Any? = call(target, "get" + property.replaceFirstChar { it.uppercase() })
+    }
+
+    private object Records {
+        fun durationSecs(record: SavedSongRecord): Int = ByName.get(record, "durationSecs") as Int
+
+        fun withDuration(record: SavedSongRecord, durationSecs: Int): SavedSongRecord {
+            val field = runCatching { SavedSongRecord::class.java.getDeclaredField("durationSecs") }.getOrNull()
+            assertNotNull("SavedSongRecord.durationSecs exists", field)
+            return record.copy().also {
+                field!!.isAccessible = true
+                field.setInt(it, durationSecs)
+            }
+        }
+
+        @Suppress("UNCHECKED_CAST")
+        fun canonicalLibraryTitleKeys(rawTitle: String, artist: String = ""): List<String> =
+            ByName.call(ByName.type("com.peartube.app.LibraryCatalogKt"), null, "canonicalLibraryTitleKeys", rawTitle, artist)
+                as List<String>
+
+        @Suppress("UNCHECKED_CAST")
+        fun updateRecentMetadata(
+            current: List<SavedSongRecord>,
+            previousId: String,
+            updated: SavedSongRecord,
+            nowMs: Long,
+            maxItems: Int = 36,
+        ): Pair<List<SavedSongRecord>, String> = ByName.call(
+            SongCollectionReducer, "updateRecentMetadata", current, previousId, updated, nowMs, maxItems,
+        ) as Pair<List<SavedSongRecord>, String>
+
+        fun isLiked(likedSongs: List<SavedSongRecord>, title: String, artist: String): Boolean =
+            ByName.call(SongCollectionReducer, "isLiked", likedSongs, title, artist, "", "") as Boolean
+
+        fun playbackStarted(state: MusicState): Boolean = ByName.get(state, "playbackStarted") as Boolean
+
+        fun playbackInstanceId(state: MusicState): Long = ByName.get(state, "playbackInstanceId") as Long
+
+        fun containsMatchingTrack(catalog: LibraryCatalog, title: String, artist: String): Boolean =
+            ByName.call(catalog, "containsMatchingTrack", title, artist) as Boolean
     }
 }

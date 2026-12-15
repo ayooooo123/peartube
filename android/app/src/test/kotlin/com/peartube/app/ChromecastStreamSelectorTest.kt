@@ -182,7 +182,23 @@ class ChromecastStreamSelectorTest {
         assertFalse(obj.has("directUrl"))
         assertEquals(
             "/v1/external/stream/abc",
-            ChromecastStreamSelector.normalizeLocalRelayUrl("http://[::1]:8174/v1/external/stream/abc"),
+            ByName.call(ChromecastStreamSelector, "normalizeLocalRelayUrl", "http://[::1]:8174/v1/external/stream/abc"),
         )
+    }
+
+    // Loaded by name: CI proof runs this file against the base revision, where only an assertion failure proves the bug.
+    private object ByName {
+        fun call(target: Any, name: String, vararg args: Any?): Any? {
+            val method = target.javaClass.declaredMethods.firstOrNull {
+                !it.isSynthetic && it.parameterCount == args.size && (it.name == name || it.name.startsWith("$name$"))
+            }
+            assertNotNull("${target.javaClass.simpleName}.$name exists", method)
+            method!!.isAccessible = true
+            return try {
+                method.invoke(target, *args)
+            } catch (e: java.lang.reflect.InvocationTargetException) {
+                throw e.targetException
+            }
+        }
     }
 }

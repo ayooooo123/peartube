@@ -100,7 +100,7 @@ class AudioStreamBalancerTest {
     fun trackMatchVerifierRejectsStemsRemixesMashupsAndCovers() {
         // Must reject unrelated drum solo and M.I.A. for Mike Linden - Paper Planes II: 1903.
         assertFalse(
-            TrackIdentityMatcher.isStrongMatch(
+            Identity.isStrongMatch(
                 targetArtist = "Mike Linden",
                 targetTitle = "Paper Planes II: 1903",
                 candArtist = "JPBouvet",
@@ -109,7 +109,7 @@ class AudioStreamBalancerTest {
             ),
         )
         assertFalse(
-            TrackIdentityMatcher.isStrongMatch(
+            Identity.isStrongMatch(
                 targetArtist = "Mike Linden",
                 targetTitle = "Paper Planes II: 1903",
                 candArtist = "M.I.A.",
@@ -119,7 +119,7 @@ class AudioStreamBalancerTest {
         )
         // Must reject Bandcamp clicktrack stems, hyphenated re-mixes, and mashup beat edits.
         assertFalse(
-            TrackIdentityMatcher.isStrongMatch(
+            Identity.isStrongMatch(
                 targetArtist = "Arctic Monkeys",
                 targetTitle = "R U Mine?",
                 candArtist = "Arctic Monkeys (First to Eleven Stems)",
@@ -129,7 +129,7 @@ class AudioStreamBalancerTest {
             ),
         )
         assertFalse(
-            TrackIdentityMatcher.isStrongMatch(
+            Identity.isStrongMatch(
                 targetArtist = "Rammstein",
                 targetTitle = "Ich Will",
                 candArtist = "Alex Santana / Rammstein",
@@ -139,7 +139,7 @@ class AudioStreamBalancerTest {
             ),
         )
         assertFalse(
-            TrackIdentityMatcher.isStrongMatch(
+            Identity.isStrongMatch(
                 targetArtist = "Linkin Park",
                 targetTitle = "Faint",
                 candArtist = "DIGANTA",
@@ -150,7 +150,7 @@ class AudioStreamBalancerTest {
         )
         // Must accept authentic uploads matching artist + title.
         assertTrue(
-            TrackIdentityMatcher.isStrongMatch(
+            Identity.isStrongMatch(
                 targetArtist = "System of a Down",
                 targetTitle = "Chop Suey!",
                 candArtist = "System of a Down",
@@ -159,7 +159,7 @@ class AudioStreamBalancerTest {
             ),
         )
         assertTrue(
-            TrackIdentityMatcher.isStrongMatch(
+            Identity.isStrongMatch(
                 targetArtist = "Arctic Monkeys",
                 targetTitle = "R U Mine?",
                 candArtist = "Arctic Monkeys",
@@ -170,7 +170,7 @@ class AudioStreamBalancerTest {
         )
         // Must reject covers/remixes unless requested.
         assertFalse(
-            TrackIdentityMatcher.isStrongMatch(
+            Identity.isStrongMatch(
                 targetArtist = "Daft Punk",
                 targetTitle = "One More Time",
                 candArtist = "Sury Have Dubz",
@@ -396,10 +396,10 @@ class AudioStreamBalancerTest {
             val audioText = audioM3u8.toString(Charsets.UTF_8)
             assertEquals(
                 audioUrl,
-                AudioStreamCache.resolveHlsMasterAudioPlaylistUrl(masterText, masterUrl),
+                Cache.resolveHlsMasterAudioPlaylistUrl(masterText, masterUrl),
             )
             // Media playlists with #EXT-X-MEDIA-SEQUENCE must NOT be mistaken for master manifests.
-            assertEquals(null, AudioStreamCache.resolveHlsMasterAudioPlaylistUrl(audioText, audioUrl))
+            assertEquals(null, Cache.resolveHlsMasterAudioPlaylistUrl(audioText, audioUrl))
             assertEquals(2, AudioStreamCache.parseHlsVodAudioPlaylist(audioText, audioUrl).size)
             // Master manifests must never be parsed as raw media segments.
             assertTrue(AudioStreamCache.parseHlsVodAudioPlaylist(masterText, masterUrl).isEmpty())
@@ -411,7 +411,7 @@ class AudioStreamBalancerTest {
             // Assembled segments must be served with their sniffed media type, never a playlist MIME.
             val cachedFile = cache.getCachedFile("yt_hls_master_test")
             assertNotNull(cachedFile)
-            val sniffedType = AudioStreamCache.sniffAssembledMediaContentType(
+            val sniffedType = Cache.sniffAssembledMediaContentType(
                 cachedFile!!,
                 "application/vnd.apple.mpegurl",
             )
@@ -431,7 +431,7 @@ class AudioStreamBalancerTest {
             val unknownFile = File(tempDir, "unknown.audio").apply { writeBytes(ByteArray(16) { 1 }) }
             assertEquals(
                 "audio/mp4",
-                AudioStreamCache.sniffAssembledMediaContentType(unknownFile, "application/vnd.apple.mpegurl"),
+                Cache.sniffAssembledMediaContentType(unknownFile, "application/vnd.apple.mpegurl"),
             )
         } finally {
             runCatching { server.close() }
@@ -559,21 +559,21 @@ class AudioStreamBalancerTest {
                 source = "youtube",
                 videoId = "goodVid1234",
             )
-            assertTrue(cache.isCached("yt_goodVid1234", requireVerifiedSource = true))
+            assertTrue(Cache.isCached(cache, "yt_goodVid1234", requireVerifiedSource = true))
             assertEquals(
                 goodAudio.absolutePath,
-                cache.getCachedFile("yt_goodVid1234", requireVerifiedSource = true)?.absolutePath,
+                Cache.getCachedFile(cache, "yt_goodVid1234", requireVerifiedSource = true)?.absolutePath,
             )
 
             // Unmarked legacy .audio files without .src metadata must be evicted when verified origin is required,
             // including before saving fresh .src metadata on a changed-key transition (sig_ -> yt_<vid>).
             val unmarkedAudio = File(tempDir, "yt_legacyNoSrc1.audio").apply { writeBytes(ByteArray(256) { 5 }) }
-            assertFalse(cache.isCached("yt_legacyNoSrc1", requireVerifiedSource = true))
-            assertEquals(null, cache.getCachedFile("yt_legacyNoSrc1", requireVerifiedSource = true))
+            assertFalse(Cache.isCached(cache, "yt_legacyNoSrc1", requireVerifiedSource = true))
+            assertEquals(null, Cache.getCachedFile(cache, "yt_legacyNoSrc1", requireVerifiedSource = true))
             assertFalse(unmarkedAudio.exists())
 
             val legacyChangedKeyAudio = File(tempDir, "yt_changedKey99.audio").apply { writeBytes(ByteArray(256) { 6 }) }
-            cache.evictIfUnverified("yt_changedKey99")
+            Cache.evictIfUnverified(cache, "yt_changedKey99")
             assertFalse(legacyChangedKeyAudio.exists())
             cache.saveSourceMeta(
                 cacheKey = "yt_changedKey99",
@@ -581,7 +581,7 @@ class AudioStreamBalancerTest {
                 source = "youtube",
                 videoId = "changedKey99",
             )
-            assertEquals(null, cache.getCachedFile("yt_changedKey99", requireVerifiedSource = true))
+            assertEquals(null, Cache.getCachedFile(cache, "yt_changedKey99", requireVerifiedSource = true))
 
             // Restored queue items pointing at disabled third-party URLs must be rejected across playback/cast/prefetch.
             val bandcampTrack = TrackItem(
@@ -604,7 +604,7 @@ class AudioStreamBalancerTest {
                 externalSaveUrl = "https://firsttoelevenstems.bandcamp.com/track/r-u-mine-mix-stems-clicktrack",
                 externalSaveKind = "bandcamp",
             )
-            assertEquals("", MusicPlayerController.sanitizePersistedStreamUrl(bandcampTrack))
+            assertEquals("", Player.sanitizePersistedStreamUrl(bandcampTrack))
             val youtubeTrack = bandcampTrack.copy(
                 entry = bandcampTrack.entry.copy(streamUrl = "https://rr1.googlevideo.com/videoplayback?itag=251"),
                 externalSaveUrl = "https://www.youtube.com/watch?v=VQH8ZTgna3Q",
@@ -612,7 +612,7 @@ class AudioStreamBalancerTest {
             )
             assertEquals(
                 "https://rr1.googlevideo.com/videoplayback?itag=251",
-                MusicPlayerController.sanitizePersistedStreamUrl(youtubeTrack),
+                Player.sanitizePersistedStreamUrl(youtubeTrack),
             )
             // User-explicit direct audio links (saveKind == "url") must be preserved even on
             // hosts that were previously used by automatic fallbacks.
@@ -622,7 +622,7 @@ class AudioStreamBalancerTest {
             )
             assertEquals(
                 "https://t4.bcbits.com/stream/abc/mp3-128/123",
-                MusicPlayerController.sanitizePersistedStreamUrl(explicitUrlTrack),
+                Player.sanitizePersistedStreamUrl(explicitUrlTrack),
             )
             val explicitAudio = File(tempDir, "url_explicit1.audio").apply { writeBytes(ByteArray(128) { 3 }) }
             cache.saveSourceMeta(
@@ -632,28 +632,28 @@ class AudioStreamBalancerTest {
             )
             assertEquals(
                 explicitAudio.absolutePath,
-                cache.getCachedFile("url_explicit1", requireVerifiedSource = true)?.absolutePath,
+                Cache.getCachedFile(cache, "url_explicit1", requireVerifiedSource = true)?.absolutePath,
             )
 
             // Unfinished / live HLS playlists without #EXT-X-ENDLIST must NOT be cached as VOD audio.
             assertFalse(
-                AudioStreamCache.isCompletedHlsVodPlaylist(
+                Cache.isCompletedHlsVodPlaylist(
                     "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-MEDIA-SEQUENCE:42\n#EXTINF:6.0,\nseg42.ts\n",
                 ),
             )
             assertTrue(
-                AudioStreamCache.isCompletedHlsVodPlaylist(
+                Cache.isCompletedHlsVodPlaylist(
                     "#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:6.0,\nseg0.ts\n#EXT-X-ENDLIST\n",
                 ),
             )
             assertTrue(
-                AudioStreamCache.isDisabledThirdPartySource(
+                Cache.isDisabledThirdPartySource(
                     "",
                     "https://t4.bcbits.com/stream/abc/mp3-128/123",
                 ),
             )
             assertFalse(
-                AudioStreamCache.isDisabledThirdPartySource(
+                Cache.isDisabledThirdPartySource(
                     "youtube",
                     "https://rr1.googlevideo.com/videoplayback?itag=251",
                 ),
@@ -664,79 +664,79 @@ class AudioStreamBalancerTest {
 
         // Unicode titles, distinct Roman numerals (incl. I vs bare Part), parenthesized parts,
         // standalone single-letter titles/artists (rejecting "DJ V"), and third-party uploaders.
-        assertTrue(TrackIdentityMatcher.isStrongMatch("YOASOBI", "夜に駆ける", "YOASOBI", "夜に駆ける", 261, 261))
-        assertFalse(TrackIdentityMatcher.isStrongMatch("YOASOBI", "夜に駆ける", "Other Artist", "夜に駆ける", 261, 261))
-        assertFalse(TrackIdentityMatcher.isStrongMatch("Bach", "Suite Part I", "Bach", "Suite Part", 200, 200))
-        assertTrue(TrackIdentityMatcher.isStrongMatch("Bach", "Suite Part I", "Bach", "Suite Part I", 200, 200))
-        assertFalse(TrackIdentityMatcher.isStrongMatch("Bach", "Suite I", "Bach", "Suite", 200, 200))
-        assertFalse(TrackIdentityMatcher.isStrongMatch("Bach", "Suite (I - Remastered)", "Bach", "Suite (II - Remastered)", 200, 200))
-        assertTrue(TrackIdentityMatcher.isStrongMatch("Bach", "Suite (I - Remastered)", "Bach", "Suite (I - Remastered)", 200, 200))
-        assertTrue(TrackIdentityMatcher.isStrongMatch("Bach", "Bach: Goldberg Variations", "Bach", "Bach: Goldberg Variations", 240, 240))
-        assertFalse(TrackIdentityMatcher.isStrongMatch("Bach", "Bach: Suite I - Prelude", "Bach", "Bach: Suite II - Prelude", 200, 200))
-        assertFalse(TrackIdentityMatcher.isStrongMatch("Bach", "Bach: I - Prelude", "Bach", "Bach: V - Prelude", 200, 200))
-        assertFalse(TrackIdentityMatcher.isStrongMatch("Bach", "Suite 1 Part 2", "Bach", "Suite 2 Part 1", 200, 200))
-        assertFalse(TrackIdentityMatcher.isStrongMatch("Daft Punk", "One More Time", "Daft Punk", "One More Time (Remixed)", 320, 320))
-        assertFalse(TrackIdentityMatcher.isStrongMatch("V", "Suite Part", "V", "Suite Part V", 200, 200))
-        assertTrue(TrackIdentityMatcher.isStrongMatch("The 1975", "The 1975 - Somebody Else", "The 1975", "Somebody Else", 347, 347))
-        assertFalse(TrackIdentityMatcher.isStrongMatch("Bach", "Suite (1 - Remastered)", "Bach", "Suite (2 - Remastered)", 200, 200))
-        assertFalse(TrackIdentityMatcher.isStrongMatch("Little Mix", "Black Magic", "Little Mix", "Black Magic (Mix)", 211, 211))
-        assertTrue(TrackIdentityMatcher.isStrongMatch("Little Mix", "Black Magic", "Little Mix", "Black Magic", 211, 211))
-        assertFalse(TrackIdentityMatcher.isStrongMatch("Chopin", "Prelude in E Minor", "Chopin", "Prelude in B Minor", 180, 180))
-        assertFalse(TrackIdentityMatcher.isStrongMatch("Chopin", "Prelude in C Minor", "Chopin", "Prelude in C# Minor", 180, 180))
-        assertFalse(TrackIdentityMatcher.isStrongMatch("Chopin", "Prelude in C Minor", "Chopin", "Prelude in C Sharp Minor", 180, 180))
-        assertFalse(TrackIdentityMatcher.isStrongMatch("Little Mix", "Little Mix - Black Magic", "Little Mix", "Black Magic (Mix)", 211, 211))
-        assertFalse(TrackIdentityMatcher.isStrongMatch("DJ V", "Slow Dancing", "DJ M, V", "Slow Dancing", 187, 187))
-        assertFalse(TrackIdentityMatcher.isStrongMatch("DJ V", "Slow Dancing", "DJ M,V", "Slow Dancing", 187, 187))
-        assertFalse(TrackIdentityMatcher.isStrongMatch("DJ V", "Slow Dancing", "DJ M&V", "Slow Dancing", 187, 187))
-        assertFalse(TrackIdentityMatcher.isStrongMatch("DJ V", "Slow Dancing", "DJ, V", "Slow Dancing", 187, 187))
-        assertFalse(TrackIdentityMatcher.isStrongMatch("DJ V", "Slow Dancing", "DJ M feat.V", "Slow Dancing", 187, 187))
-        assertFalse(TrackIdentityMatcher.isStrongMatch("DJ V", "Slow Dancing", "DJ M feat. V", "Slow Dancing", 187, 187))
-        assertTrue(TrackIdentityMatcher.isStrongMatch("AC/DC", "Back in Black", "AC/DC", "Back in Black", 255, 255))
-        assertTrue(TrackIdentityMatcher.isStrongMatch("Simon & Garfunkel", "The Sound of Silence", "Simon & Garfunkel", "The Sound of Silence", 185, 185))
-        assertTrue(TrackIdentityMatcher.isStrongMatch("Simon & Garfunkel", "The Sound of Silence", "Simon & Garfunkel - Topic", "The Sound of Silence", 185, 185))
-        assertFalse(TrackIdentityMatcher.isStrongMatch("Simon & Garfunkel", "The Sound of Silence", "Paul Simon", "The Sound of Silence", 185, 185))
-        assertFalse(TrackIdentityMatcher.isStrongMatch("Chopin", "Prelude (C Minor - Remastered)", "Chopin", "Prelude (C# Minor - Remastered)", 180, 180))
-        assertFalse(TrackIdentityMatcher.isStrongMatch("Little Mix feat. Jason Derulo", "Little Mix feat. Jason Derulo - Secret Love Song", "Little Mix feat. Jason Derulo", "Little Mix feat. Jason Derulo - Secret Love Song (Mix)", 249, 249))
-        assertFalse(TrackIdentityMatcher.isStrongMatch("Linkin Park", "Faint", "Linkin Park", "Faint - Linkin Park (Official Remix)", 162, 162))
-        assertFalse(TrackIdentityMatcher.isStrongMatch("Linkin Park", "Faint", "Linkin Park", "Faint (Official Click-Track Audio)", 162, 162))
-        assertTrue(TrackIdentityMatcher.isStrongMatch("Linkin Park", "Faint", "Linkin Park", "Faint - Linkin Park (Official Audio)", 162, 162))
-        assertFalse(TrackIdentityMatcher.isStrongMatch("Wings", "Live and Let Die", "Wings", "Live and Let Die (Live)", 193, 193))
-        assertFalse(TrackIdentityMatcher.isStrongMatch("Wings", "Live and Let Die (Live)", "Wings", "Live and Let Die", 193, 193))
-        assertTrue(TrackIdentityMatcher.isStrongMatch("Wings", "Live and Let Die", "Wings", "Live and Let Die", 193, 193))
-        assertTrue(TrackIdentityMatcher.isStrongMatch("Wings", "Live and Let Die (Live)", "Wings", "Live and Let Die (Live)", 193, 193))
-        assertFalse(TrackIdentityMatcher.isStrongMatch("+44", "When Your Heart Stops Beating", "44", "When Your Heart Stops Beating", 192, 192))
-        assertTrue(TrackIdentityMatcher.isStrongMatch("+44", "When Your Heart Stops Beating", "+44 - Topic", "When Your Heart Stops Beating", 192, 192))
-        assertFalse(TrackIdentityMatcher.isStrongMatch("Pink Floyd", "Money", "The Australian Pink Floyd Show", "Money", 382, 382))
-        assertFalse(TrackIdentityMatcher.isStrongMatch("Pink Floyd", "Money", "Pink Floyd (Unofficial Orchestra)", "Money", 382, 382))
-        assertTrue(TrackIdentityMatcher.isStrongMatch("Pink Floyd", "Money", "Pink Floyd - Topic", "Money", 382, 382))
-        assertFalse(TrackIdentityMatcher.isStrongMatch("!!!", "Me and Giuliani Down by the School Yard", "Other Artist", "Me and Giuliani Down by the School Yard", 543, 543))
-        assertTrue(TrackIdentityMatcher.isStrongMatch("!!!", "Me and Giuliani Down by the School Yard", "!!!", "Me and Giuliani Down by the School Yard", 543, 543))
-        assertFalse(TrackIdentityMatcher.isStrongMatch("The The", "This Is the Day", "The The", "This Is the Day - The Remix", 297, 297))
-        assertFalse(TrackIdentityMatcher.isStrongMatch("Simon & Garfunkel", "The Sound of Silence", "Simon & Garfunkel (Unofficial Orchestra)", "The Sound of Silence", 185, 185))
-        assertFalse(TrackIdentityMatcher.isStrongMatch("Live", "Lightning Crashes", "Live", "Lightning Crashes - Live", 325, 325))
-        assertTrue(TrackIdentityMatcher.isStrongMatch("Live", "Lightning Crashes", "Live", "Lightning Crashes", 325, 325))
-        assertFalse(TrackIdentityMatcher.isStrongMatch("+44", "When Your Heart Stops Beating", "+44", "44 - When Your Heart Stops Beating", 192, 192))
-        assertFalse(TrackIdentityMatcher.isStrongMatch("Wings feat. Live", "Live and Let Die", "Wings", "Live and Let Die", 193, 193))
-        assertFalse(TrackIdentityMatcher.isStrongMatch("Wings feat. Live", "Live and Let Die", "", "Wings - Live and Let Die", 193, 193))
-        assertFalse(TrackIdentityMatcher.isStrongMatch("Earth, Wind & Fire", "September", "Earth, Wind & Fire (Unofficial Orchestra)", "September", 215, 215))
-        assertTrue(TrackIdentityMatcher.isStrongMatch("Earth, Wind & Fire", "September", "Earth, Wind & Fire - Topic", "September", 215, 215))
-        assertTrue(TrackIdentityMatcher.isStrongMatch("V & IU", "Love wins all", "V, IU", "Love wins all", 271, 271))
-        assertTrue(TrackIdentityMatcher.isStrongMatch("V & IU", "Love wins all", "V, IU", "V, IU - Love wins all", 271, 271))
-        assertTrue(TrackIdentityMatcher.isStrongMatch("V & IU", "Love wins all", "", "V, IU - Love wins all", 271, 271))
-        assertTrue(TrackIdentityMatcher.isStrongMatch("V & IU", "Love wins all", "", "Love wins all - V, IU (Official Audio)", 271, 271))
-        assertFalse(TrackIdentityMatcher.isStrongMatch("Linkin Park", "Faint", "Linkin Park", "Faint (Official Mash-Up)", 162, 162))
-        assertFalse(TrackIdentityMatcher.isStrongMatch("Linkin Park", "Faint", "Linkin Park", "Faint (Official Vocals Only)", 162, 162))
-        assertFalse(TrackIdentityMatcher.isStrongMatch("Daft Punk", "One More Time", "Daft Punk", "One More Time (Official Piano Version)", 320, 320))
-        assertFalse(TrackIdentityMatcher.isStrongMatch("Daft Punk", "One More Time", "Daft Punk", "One More Time - Official Piano Version", 320, 320))
-        assertFalse(TrackIdentityMatcher.isStrongMatch("The Piano Guys", "A Thousand Years", "The Piano Guys", "A Thousand Years - Official Piano Version", 286, 286))
-        assertFalse(TrackIdentityMatcher.isStrongMatch("Years & Years", "King", "Years", "King", 215, 215))
-        assertFalse(TrackIdentityMatcher.isStrongMatch("Years & Years", "King", "", "Years - King - Years", 215, 215))
-        assertFalse(TrackIdentityMatcher.isStrongMatch("Years & Years", "Years of Love", "", "Years of Love - Years & Love - Love & Years", 215, 215))
-        assertFalse(TrackIdentityMatcher.isStrongMatch("Billy Joel", "Piano Man", "Billy Joel", "Piano Man - Official Piano Version", 339, 339))
-        assertTrue(TrackIdentityMatcher.isStrongMatch("Daft Punk", "Intro", "Daft Punk", "Intro", 10, 10))
-        assertFalse(TrackIdentityMatcher.isStrongMatch("Daft Punk", "Intro", "Daft Punk", "Intro", 60, 10))
-        assertFalse(TrackIdentityMatcher.isStrongMatch("Taylor Swift feat. Kendrick Lamar", "Bad Blood", "Taylor Swift", "Bad Blood", 200, 200))
-        assertTrue(TrackIdentityMatcher.isStrongMatch("Taylor Swift feat. Kendrick Lamar", "Bad Blood", "Taylor Swift, Kendrick Lamar", "Bad Blood", 200, 200))
+        assertTrue(Identity.isStrongMatch("YOASOBI", "夜に駆ける", "YOASOBI", "夜に駆ける", 261, 261))
+        assertFalse(Identity.isStrongMatch("YOASOBI", "夜に駆ける", "Other Artist", "夜に駆ける", 261, 261))
+        assertFalse(Identity.isStrongMatch("Bach", "Suite Part I", "Bach", "Suite Part", 200, 200))
+        assertTrue(Identity.isStrongMatch("Bach", "Suite Part I", "Bach", "Suite Part I", 200, 200))
+        assertFalse(Identity.isStrongMatch("Bach", "Suite I", "Bach", "Suite", 200, 200))
+        assertFalse(Identity.isStrongMatch("Bach", "Suite (I - Remastered)", "Bach", "Suite (II - Remastered)", 200, 200))
+        assertTrue(Identity.isStrongMatch("Bach", "Suite (I - Remastered)", "Bach", "Suite (I - Remastered)", 200, 200))
+        assertTrue(Identity.isStrongMatch("Bach", "Bach: Goldberg Variations", "Bach", "Bach: Goldberg Variations", 240, 240))
+        assertFalse(Identity.isStrongMatch("Bach", "Bach: Suite I - Prelude", "Bach", "Bach: Suite II - Prelude", 200, 200))
+        assertFalse(Identity.isStrongMatch("Bach", "Bach: I - Prelude", "Bach", "Bach: V - Prelude", 200, 200))
+        assertFalse(Identity.isStrongMatch("Bach", "Suite 1 Part 2", "Bach", "Suite 2 Part 1", 200, 200))
+        assertFalse(Identity.isStrongMatch("Daft Punk", "One More Time", "Daft Punk", "One More Time (Remixed)", 320, 320))
+        assertFalse(Identity.isStrongMatch("V", "Suite Part", "V", "Suite Part V", 200, 200))
+        assertTrue(Identity.isStrongMatch("The 1975", "The 1975 - Somebody Else", "The 1975", "Somebody Else", 347, 347))
+        assertFalse(Identity.isStrongMatch("Bach", "Suite (1 - Remastered)", "Bach", "Suite (2 - Remastered)", 200, 200))
+        assertFalse(Identity.isStrongMatch("Little Mix", "Black Magic", "Little Mix", "Black Magic (Mix)", 211, 211))
+        assertTrue(Identity.isStrongMatch("Little Mix", "Black Magic", "Little Mix", "Black Magic", 211, 211))
+        assertFalse(Identity.isStrongMatch("Chopin", "Prelude in E Minor", "Chopin", "Prelude in B Minor", 180, 180))
+        assertFalse(Identity.isStrongMatch("Chopin", "Prelude in C Minor", "Chopin", "Prelude in C# Minor", 180, 180))
+        assertFalse(Identity.isStrongMatch("Chopin", "Prelude in C Minor", "Chopin", "Prelude in C Sharp Minor", 180, 180))
+        assertFalse(Identity.isStrongMatch("Little Mix", "Little Mix - Black Magic", "Little Mix", "Black Magic (Mix)", 211, 211))
+        assertFalse(Identity.isStrongMatch("DJ V", "Slow Dancing", "DJ M, V", "Slow Dancing", 187, 187))
+        assertFalse(Identity.isStrongMatch("DJ V", "Slow Dancing", "DJ M,V", "Slow Dancing", 187, 187))
+        assertFalse(Identity.isStrongMatch("DJ V", "Slow Dancing", "DJ M&V", "Slow Dancing", 187, 187))
+        assertFalse(Identity.isStrongMatch("DJ V", "Slow Dancing", "DJ, V", "Slow Dancing", 187, 187))
+        assertFalse(Identity.isStrongMatch("DJ V", "Slow Dancing", "DJ M feat.V", "Slow Dancing", 187, 187))
+        assertFalse(Identity.isStrongMatch("DJ V", "Slow Dancing", "DJ M feat. V", "Slow Dancing", 187, 187))
+        assertTrue(Identity.isStrongMatch("AC/DC", "Back in Black", "AC/DC", "Back in Black", 255, 255))
+        assertTrue(Identity.isStrongMatch("Simon & Garfunkel", "The Sound of Silence", "Simon & Garfunkel", "The Sound of Silence", 185, 185))
+        assertTrue(Identity.isStrongMatch("Simon & Garfunkel", "The Sound of Silence", "Simon & Garfunkel - Topic", "The Sound of Silence", 185, 185))
+        assertFalse(Identity.isStrongMatch("Simon & Garfunkel", "The Sound of Silence", "Paul Simon", "The Sound of Silence", 185, 185))
+        assertFalse(Identity.isStrongMatch("Chopin", "Prelude (C Minor - Remastered)", "Chopin", "Prelude (C# Minor - Remastered)", 180, 180))
+        assertFalse(Identity.isStrongMatch("Little Mix feat. Jason Derulo", "Little Mix feat. Jason Derulo - Secret Love Song", "Little Mix feat. Jason Derulo", "Little Mix feat. Jason Derulo - Secret Love Song (Mix)", 249, 249))
+        assertFalse(Identity.isStrongMatch("Linkin Park", "Faint", "Linkin Park", "Faint - Linkin Park (Official Remix)", 162, 162))
+        assertFalse(Identity.isStrongMatch("Linkin Park", "Faint", "Linkin Park", "Faint (Official Click-Track Audio)", 162, 162))
+        assertTrue(Identity.isStrongMatch("Linkin Park", "Faint", "Linkin Park", "Faint - Linkin Park (Official Audio)", 162, 162))
+        assertFalse(Identity.isStrongMatch("Wings", "Live and Let Die", "Wings", "Live and Let Die (Live)", 193, 193))
+        assertFalse(Identity.isStrongMatch("Wings", "Live and Let Die (Live)", "Wings", "Live and Let Die", 193, 193))
+        assertTrue(Identity.isStrongMatch("Wings", "Live and Let Die", "Wings", "Live and Let Die", 193, 193))
+        assertTrue(Identity.isStrongMatch("Wings", "Live and Let Die (Live)", "Wings", "Live and Let Die (Live)", 193, 193))
+        assertFalse(Identity.isStrongMatch("+44", "When Your Heart Stops Beating", "44", "When Your Heart Stops Beating", 192, 192))
+        assertTrue(Identity.isStrongMatch("+44", "When Your Heart Stops Beating", "+44 - Topic", "When Your Heart Stops Beating", 192, 192))
+        assertFalse(Identity.isStrongMatch("Pink Floyd", "Money", "The Australian Pink Floyd Show", "Money", 382, 382))
+        assertFalse(Identity.isStrongMatch("Pink Floyd", "Money", "Pink Floyd (Unofficial Orchestra)", "Money", 382, 382))
+        assertTrue(Identity.isStrongMatch("Pink Floyd", "Money", "Pink Floyd - Topic", "Money", 382, 382))
+        assertFalse(Identity.isStrongMatch("!!!", "Me and Giuliani Down by the School Yard", "Other Artist", "Me and Giuliani Down by the School Yard", 543, 543))
+        assertTrue(Identity.isStrongMatch("!!!", "Me and Giuliani Down by the School Yard", "!!!", "Me and Giuliani Down by the School Yard", 543, 543))
+        assertFalse(Identity.isStrongMatch("The The", "This Is the Day", "The The", "This Is the Day - The Remix", 297, 297))
+        assertFalse(Identity.isStrongMatch("Simon & Garfunkel", "The Sound of Silence", "Simon & Garfunkel (Unofficial Orchestra)", "The Sound of Silence", 185, 185))
+        assertFalse(Identity.isStrongMatch("Live", "Lightning Crashes", "Live", "Lightning Crashes - Live", 325, 325))
+        assertTrue(Identity.isStrongMatch("Live", "Lightning Crashes", "Live", "Lightning Crashes", 325, 325))
+        assertFalse(Identity.isStrongMatch("+44", "When Your Heart Stops Beating", "+44", "44 - When Your Heart Stops Beating", 192, 192))
+        assertFalse(Identity.isStrongMatch("Wings feat. Live", "Live and Let Die", "Wings", "Live and Let Die", 193, 193))
+        assertFalse(Identity.isStrongMatch("Wings feat. Live", "Live and Let Die", "", "Wings - Live and Let Die", 193, 193))
+        assertFalse(Identity.isStrongMatch("Earth, Wind & Fire", "September", "Earth, Wind & Fire (Unofficial Orchestra)", "September", 215, 215))
+        assertTrue(Identity.isStrongMatch("Earth, Wind & Fire", "September", "Earth, Wind & Fire - Topic", "September", 215, 215))
+        assertTrue(Identity.isStrongMatch("V & IU", "Love wins all", "V, IU", "Love wins all", 271, 271))
+        assertTrue(Identity.isStrongMatch("V & IU", "Love wins all", "V, IU", "V, IU - Love wins all", 271, 271))
+        assertTrue(Identity.isStrongMatch("V & IU", "Love wins all", "", "V, IU - Love wins all", 271, 271))
+        assertTrue(Identity.isStrongMatch("V & IU", "Love wins all", "", "Love wins all - V, IU (Official Audio)", 271, 271))
+        assertFalse(Identity.isStrongMatch("Linkin Park", "Faint", "Linkin Park", "Faint (Official Mash-Up)", 162, 162))
+        assertFalse(Identity.isStrongMatch("Linkin Park", "Faint", "Linkin Park", "Faint (Official Vocals Only)", 162, 162))
+        assertFalse(Identity.isStrongMatch("Daft Punk", "One More Time", "Daft Punk", "One More Time (Official Piano Version)", 320, 320))
+        assertFalse(Identity.isStrongMatch("Daft Punk", "One More Time", "Daft Punk", "One More Time - Official Piano Version", 320, 320))
+        assertFalse(Identity.isStrongMatch("The Piano Guys", "A Thousand Years", "The Piano Guys", "A Thousand Years - Official Piano Version", 286, 286))
+        assertFalse(Identity.isStrongMatch("Years & Years", "King", "Years", "King", 215, 215))
+        assertFalse(Identity.isStrongMatch("Years & Years", "King", "", "Years - King - Years", 215, 215))
+        assertFalse(Identity.isStrongMatch("Years & Years", "Years of Love", "", "Years of Love - Years & Love - Love & Years", 215, 215))
+        assertFalse(Identity.isStrongMatch("Billy Joel", "Piano Man", "Billy Joel", "Piano Man - Official Piano Version", 339, 339))
+        assertTrue(Identity.isStrongMatch("Daft Punk", "Intro", "Daft Punk", "Intro", 10, 10))
+        assertFalse(Identity.isStrongMatch("Daft Punk", "Intro", "Daft Punk", "Intro", 60, 10))
+        assertFalse(Identity.isStrongMatch("Taylor Swift feat. Kendrick Lamar", "Bad Blood", "Taylor Swift", "Bad Blood", 200, 200))
+        assertTrue(Identity.isStrongMatch("Taylor Swift feat. Kendrick Lamar", "Bad Blood", "Taylor Swift, Kendrick Lamar", "Bad Blood", 200, 200))
         // TrackItem must preserve expectedDurationSec across JSON serialization for queue/prefetch/cast.
         val shortEntry = Entry(key = "ext:song:short", id = "ext:song:short", title = "Intro", size = 0L, sha256 = "", local = false, streamUrl = "")
         val shortTrack = TrackItem(
@@ -762,61 +762,61 @@ class AudioStreamBalancerTest {
         )
         val resolved10s = resolved60s.copy(durationMs = 10_000L, videoId = "right10s123")
         assertFalse(
-            ExternalDiscoveryApi.isAcceptableResolvedAudioStream(
+            Discovery.isAcceptableResolvedAudioStream(
                 stream = resolved60s,
                 metadataDerived = true,
                 expectedDurationSec = 10,
             ),
         )
         assertTrue(
-            ExternalDiscoveryApi.isAcceptableResolvedAudioStream(
+            Discovery.isAcceptableResolvedAudioStream(
                 stream = resolved10s,
                 metadataDerived = true,
                 expectedDurationSec = 10,
             ),
         )
         assertTrue(
-            ExternalDiscoveryApi.isAcceptableResolvedAudioStream(
+            Discovery.isAcceptableResolvedAudioStream(
                 stream = resolved60s,
                 metadataDerived = false,
                 expectedDurationSec = 10,
             ),
         )
         // Candidate ranking and strict punctuation-mismatch duration validation (Pink Floyd "In the Flesh?" vs "In the Flesh").
-        val fleshQ = ExternalDiscoveryApi.RankedTrackCandidate("fleshQ12345", "Pink Floyd", "In the Flesh?", 196)
-        val fleshP = ExternalDiscoveryApi.RankedTrackCandidate("fleshP12345", "Pink Floyd", "In the Flesh", 255)
-        assertEquals("fleshQ12345" to true, ExternalDiscoveryApi.pickBestMatchingCandidate(listOf(fleshP, fleshQ), "Pink Floyd", "In the Flesh?", 196))
-        assertEquals("fleshQ12345" to true, ExternalDiscoveryApi.pickBestMatchingCandidate(listOf(fleshQ, fleshP), "Pink Floyd", "In the Flesh?", 196))
-        assertEquals("fleshP12345" to true, ExternalDiscoveryApi.pickBestMatchingCandidate(listOf(fleshP, fleshQ), "Pink Floyd", "In the Flesh", 255))
-        assertEquals("fleshP12345" to true, ExternalDiscoveryApi.pickBestMatchingCandidate(listOf(fleshQ, fleshP), "Pink Floyd", "In the Flesh", 255))
-        assertEquals(null, ExternalDiscoveryApi.pickBestMatchingCandidate(listOf(fleshP), "Pink Floyd", "In the Flesh?", 196))
-        assertEquals(null, ExternalDiscoveryApi.pickBestMatchingCandidate(listOf(fleshQ), "Pink Floyd", "In the Flesh", 255))
-        assertEquals("fleshQ12345" to true, ExternalDiscoveryApi.pickBestMatchingCandidate(listOf(fleshP, fleshQ), "Pink Floyd", "Pink Floyd - In the Flesh?", 0))
-        assertEquals("fleshQ12345" to true, ExternalDiscoveryApi.pickBestMatchingCandidate(listOf(fleshQ, fleshP), "Pink Floyd", "Pink Floyd - In the Flesh?", 0))
-        assertFalse(TrackIdentityMatcher.resolvedDurationMatches(255, 196, exactPunctTitle = false))
-        assertFalse(TrackIdentityMatcher.resolvedDurationMatches(196, 255, exactPunctTitle = false))
-        assertTrue(TrackIdentityMatcher.resolvedDurationMatches(202, 201, exactPunctTitle = false))
+        val fleshQ = Discovery.rankedTrackCandidate("fleshQ12345", "Pink Floyd", "In the Flesh?", 196)
+        val fleshP = Discovery.rankedTrackCandidate("fleshP12345", "Pink Floyd", "In the Flesh", 255)
+        assertEquals("fleshQ12345" to true, Discovery.pickBestMatchingCandidate(listOf(fleshP, fleshQ), "Pink Floyd", "In the Flesh?", 196))
+        assertEquals("fleshQ12345" to true, Discovery.pickBestMatchingCandidate(listOf(fleshQ, fleshP), "Pink Floyd", "In the Flesh?", 196))
+        assertEquals("fleshP12345" to true, Discovery.pickBestMatchingCandidate(listOf(fleshP, fleshQ), "Pink Floyd", "In the Flesh", 255))
+        assertEquals("fleshP12345" to true, Discovery.pickBestMatchingCandidate(listOf(fleshQ, fleshP), "Pink Floyd", "In the Flesh", 255))
+        assertEquals(null, Discovery.pickBestMatchingCandidate(listOf(fleshP), "Pink Floyd", "In the Flesh?", 196))
+        assertEquals(null, Discovery.pickBestMatchingCandidate(listOf(fleshQ), "Pink Floyd", "In the Flesh", 255))
+        assertEquals("fleshQ12345" to true, Discovery.pickBestMatchingCandidate(listOf(fleshP, fleshQ), "Pink Floyd", "Pink Floyd - In the Flesh?", 0))
+        assertEquals("fleshQ12345" to true, Discovery.pickBestMatchingCandidate(listOf(fleshQ, fleshP), "Pink Floyd", "Pink Floyd - In the Flesh?", 0))
+        assertFalse(Identity.resolvedDurationMatches(255, 196, exactPunctTitle = false))
+        assertFalse(Identity.resolvedDurationMatches(196, 255, exactPunctTitle = false))
+        assertTrue(Identity.resolvedDurationMatches(202, 201, exactPunctTitle = false))
         // Cross-field featured-artist credit equivalence without accepting solo-vs-duet substitutions.
-        assertTrue(TrackIdentityMatcher.isStrongMatch("Taylor Swift", "Bad Blood (feat. Kendrick Lamar)", "Taylor Swift, Kendrick Lamar", "Bad Blood", 200, 200))
-        assertFalse(TrackIdentityMatcher.isStrongMatch("Taylor Swift", "Bad Blood (feat. Kendrick Lamar)", "Taylor Swift", "Bad Blood", 200, 200))
-        assertTrue(TrackIdentityMatcher.isStrongMatch("Taylor Swift, Kendrick Lamar", "Bad Blood", "Taylor Swift", "Bad Blood (feat. Kendrick Lamar)", 200, 200))
-        assertFalse(TrackIdentityMatcher.isStrongMatch("Taylor Swift", "Bad Blood", "Taylor Swift", "Bad Blood (feat. Kendrick Lamar)", 200, 200))
-        assertFalse(TrackIdentityMatcher.isStrongMatch("Taylor Swift", "Bad Blood", "Taylor Swift, Kendrick Lamar", "Bad Blood", 200, 200))
-        assertTrue(TrackIdentityMatcher.isStrongMatch("Nathan Dawe", "No Time for Tears (feat. Little Mix)", "Nathan Dawe, Little Mix", "No Time for Tears", 196, 196))
-        assertTrue(TrackIdentityMatcher.isStrongMatch("Nathan Dawe, Little Mix", "No Time for Tears", "Nathan Dawe", "No Time for Tears (feat. Little Mix)", 196, 196))
-        assertFalse(TrackIdentityMatcher.isStrongMatch("Nathan Dawe", "No Time for Tears (feat. Little Mix)", "Nathan Dawe, Little Mix", "No Time for Tears (Mix)", 196, 196))
+        assertTrue(Identity.isStrongMatch("Taylor Swift", "Bad Blood (feat. Kendrick Lamar)", "Taylor Swift, Kendrick Lamar", "Bad Blood", 200, 200))
+        assertFalse(Identity.isStrongMatch("Taylor Swift", "Bad Blood (feat. Kendrick Lamar)", "Taylor Swift", "Bad Blood", 200, 200))
+        assertTrue(Identity.isStrongMatch("Taylor Swift, Kendrick Lamar", "Bad Blood", "Taylor Swift", "Bad Blood (feat. Kendrick Lamar)", 200, 200))
+        assertFalse(Identity.isStrongMatch("Taylor Swift", "Bad Blood", "Taylor Swift", "Bad Blood (feat. Kendrick Lamar)", 200, 200))
+        assertFalse(Identity.isStrongMatch("Taylor Swift", "Bad Blood", "Taylor Swift, Kendrick Lamar", "Bad Blood", 200, 200))
+        assertTrue(Identity.isStrongMatch("Nathan Dawe", "No Time for Tears (feat. Little Mix)", "Nathan Dawe, Little Mix", "No Time for Tears", 196, 196))
+        assertTrue(Identity.isStrongMatch("Nathan Dawe, Little Mix", "No Time for Tears", "Nathan Dawe", "No Time for Tears (feat. Little Mix)", 196, 196))
+        assertFalse(Identity.isStrongMatch("Nathan Dawe", "No Time for Tears (feat. Little Mix)", "Nathan Dawe, Little Mix", "No Time for Tears (Mix)", 196, 196))
         // Strict default duration check on native-resolved metadata matches rejects 255s for 196s.
         val resolved255s = resolved60s.copy(durationMs = 255_000L, videoId = "fleshP12345")
         val resolved196s = resolved60s.copy(durationMs = 196_000L, videoId = "fleshQ12345")
         assertFalse(
-            ExternalDiscoveryApi.isAcceptableResolvedAudioStream(
+            Discovery.isAcceptableResolvedAudioStream(
                 stream = resolved255s,
                 metadataDerived = true,
                 expectedDurationSec = 196,
             ),
         )
         assertTrue(
-            ExternalDiscoveryApi.isAcceptableResolvedAudioStream(
+            Discovery.isAcceptableResolvedAudioStream(
                 stream = resolved196s,
                 metadataDerived = true,
                 expectedDurationSec = 196,
@@ -824,13 +824,13 @@ class AudioStreamBalancerTest {
         )
         // In-memory metadata cache key must be collision-free across delimiter characters.
         assertTrue(
-            ExternalDiscoveryApi.buildResolvedAudioCacheKey("", "A|B", "C", 180) !=
-                ExternalDiscoveryApi.buildResolvedAudioCacheKey("", "A", "B|C", 180),
+            Discovery.buildResolvedAudioCacheKey("", "A|B", "C", 180) !=
+                Discovery.buildResolvedAudioCacheKey("", "A", "B|C", 180),
         )
         // Featured-artist multiplicity ("Years & Years") and combined-prefix exact ranking.
-        assertTrue(TrackIdentityMatcher.isStrongMatch("Jax Jones", "Play (feat. Years & Years)", "Jax Jones, Years & Years", "Play", 186, 186))
-        assertFalse(TrackIdentityMatcher.isStrongMatch("Jax Jones", "Play (feat. Years & Years)", "Jax Jones, Years", "Play", 186, 186))
-        val combinedPrefixCand = ExternalDiscoveryApi.RankedTrackCandidate(
+        assertTrue(Identity.isStrongMatch("Jax Jones", "Play (feat. Years & Years)", "Jax Jones, Years & Years", "Play", 186, 186))
+        assertFalse(Identity.isStrongMatch("Jax Jones", "Play (feat. Years & Years)", "Jax Jones, Years", "Play", 186, 186))
+        val combinedPrefixCand = Discovery.rankedTrackCandidate(
             "tears123456",
             "Nathan Dawe, Little Mix",
             "Nathan Dawe, Little Mix - No Time for Tears",
@@ -838,7 +838,7 @@ class AudioStreamBalancerTest {
         )
         assertEquals(
             "tears123456" to true,
-            ExternalDiscoveryApi.pickBestMatchingCandidate(
+            Discovery.pickBestMatchingCandidate(
                 listOf(combinedPrefixCand),
                 "Nathan Dawe",
                 "No Time for Tears (feat. Little Mix)",
@@ -871,17 +871,17 @@ class AudioStreamBalancerTest {
             }
             """.trimIndent(),
         )
-        val parsedDuet = ExternalDiscoveryApi.parseYtmSongFromRow(ytmDuetRow, "duet1234567", "Bad Blood", "")
+        val parsedDuet = Discovery.parseYtmSongFromRow(ytmDuetRow, "duet1234567", "Bad Blood", "")
         assertNotNull(parsedDuet)
         assertEquals("Taylor Swift & Kendrick Lamar", parsedDuet!!.artist)
-        val duetCand = ExternalDiscoveryApi.RankedTrackCandidate(parsedDuet.videoId, parsedDuet.artist, parsedDuet.title, parsedDuet.durationSecs)
+        val duetCand = Discovery.rankedTrackCandidate(parsedDuet.videoId, parsedDuet.artist, parsedDuet.title, parsedDuet.durationSecs)
         assertEquals(
             "duet1234567" to true,
-            ExternalDiscoveryApi.pickBestMatchingCandidate(listOf(duetCand), "Taylor Swift", "Bad Blood (feat. Kendrick Lamar)", 200),
+            Discovery.pickBestMatchingCandidate(listOf(duetCand), "Taylor Swift", "Bad Blood (feat. Kendrick Lamar)", 200),
         )
         assertEquals(
             null,
-            ExternalDiscoveryApi.pickBestMatchingCandidate(listOf(duetCand), "Taylor Swift", "Bad Blood", 200),
+            Discovery.pickBestMatchingCandidate(listOf(duetCand), "Taylor Swift", "Bad Blood", 200),
         )
         val partialYtmRow = org.json.JSONObject(
             """
@@ -907,24 +907,24 @@ class AudioStreamBalancerTest {
             }
             """.trimIndent(),
         )
-        val parsedPartial = ExternalDiscoveryApi.parseYtmSongFromRow(partialYtmRow, "part1234567", "Slow Dancing", "")
+        val parsedPartial = Discovery.parseYtmSongFromRow(partialYtmRow, "part1234567", "Slow Dancing", "")
         assertNotNull(parsedPartial)
         assertEquals("V & IU", parsedPartial!!.artist)
-        val partialCand = ExternalDiscoveryApi.RankedTrackCandidate(parsedPartial.videoId, parsedPartial.artist, parsedPartial.title, parsedPartial.durationSecs)
-        assertEquals(null, ExternalDiscoveryApi.pickBestMatchingCandidate(listOf(partialCand), "V", "Slow Dancing", 187))
-        assertEquals("part1234567" to true, ExternalDiscoveryApi.pickBestMatchingCandidate(listOf(partialCand), "V, IU", "Slow Dancing", 187))
+        val partialCand = Discovery.rankedTrackCandidate(parsedPartial.videoId, parsedPartial.artist, parsedPartial.title, parsedPartial.durationSecs)
+        assertEquals(null, Discovery.pickBestMatchingCandidate(listOf(partialCand), "V", "Slow Dancing", 187))
+        assertEquals("part1234567" to true, Discovery.pickBestMatchingCandidate(listOf(partialCand), "V, IU", "Slow Dancing", 187))
         // Combined prefix preserves guest credits even when artist column lists only primary artist.
-        assertTrue(TrackIdentityMatcher.isStrongMatch("Nathan Dawe", "No Time for Tears (feat. Little Mix)", "Nathan Dawe", "Nathan Dawe, Little Mix - No Time for Tears", 196, 196))
-        assertFalse(TrackIdentityMatcher.isStrongMatch("Nathan Dawe", "No Time for Tears (feat. Little Mix)", "Other Performer", "Nathan Dawe, Little Mix - No Time for Tears", 196, 196))
+        assertTrue(Identity.isStrongMatch("Nathan Dawe", "No Time for Tears (feat. Little Mix)", "Nathan Dawe", "Nathan Dawe, Little Mix - No Time for Tears", 196, 196))
+        assertFalse(Identity.isStrongMatch("Nathan Dawe", "No Time for Tears (feat. Little Mix)", "Other Performer", "Nathan Dawe, Little Mix - No Time for Tears", 196, 196))
         // Clean vs Explicit qualifiers must not collapse into identical titles.
-        assertFalse(TrackIdentityMatcher.isStrongMatch("Artist", "Song (Clean)", "Artist", "Song (Explicit)", 200, 200))
-        assertTrue(TrackIdentityMatcher.isStrongMatch("Artist", "Song (Clean)", "Artist", "Song (Clean)", 200, 200))
+        assertFalse(Identity.isStrongMatch("Artist", "Song (Clean)", "Artist", "Song (Explicit)", 200, 200))
+        assertTrue(Identity.isStrongMatch("Artist", "Song (Clean)", "Artist", "Song (Clean)", 200, 200))
         assertEquals(
             "clen1234567" to true,
-            ExternalDiscoveryApi.pickBestMatchingCandidate(
+            Discovery.pickBestMatchingCandidate(
                 listOf(
-                    ExternalDiscoveryApi.RankedTrackCandidate("expl1234567", "Artist", "Song (Explicit)", 200),
-                    ExternalDiscoveryApi.RankedTrackCandidate("clen1234567", "Artist", "Song (Clean)", 200),
+                    Discovery.rankedTrackCandidate("expl1234567", "Artist", "Song (Explicit)", 200),
+                    Discovery.rankedTrackCandidate("clen1234567", "Artist", "Song (Clean)", 200),
                 ),
                 "Artist",
                 "Song (Clean)",
@@ -943,13 +943,13 @@ class AudioStreamBalancerTest {
             }
             """.trimIndent(),
         )
-        val parsedExplicit = ExternalDiscoveryApi.parseYtmSongFromRow(rawExplicitRow, "expl1234567", "Song (Explicit)", "")
+        val parsedExplicit = Discovery.parseYtmSongFromRow(rawExplicitRow, "expl1234567", "Song (Explicit)", "")
         assertNotNull(parsedExplicit)
         assertEquals("Song (Explicit)", parsedExplicit!!.title)
-        val explicitCand = ExternalDiscoveryApi.RankedTrackCandidate(parsedExplicit.videoId, parsedExplicit.artist, parsedExplicit.title, parsedExplicit.durationSecs)
-        assertEquals(null, ExternalDiscoveryApi.pickBestMatchingCandidate(listOf(explicitCand), "Artist", "Song (Clean)", 200))
-        assertEquals(null, ExternalDiscoveryApi.pickBestMatchingCandidate(listOf(explicitCand), "Artist", "Song", 200))
-        assertEquals("expl1234567" to true, ExternalDiscoveryApi.pickBestMatchingCandidate(listOf(explicitCand), "Artist", "Song (Explicit)", 200))
+        val explicitCand = Discovery.rankedTrackCandidate(parsedExplicit.videoId, parsedExplicit.artist, parsedExplicit.title, parsedExplicit.durationSecs)
+        assertEquals(null, Discovery.pickBestMatchingCandidate(listOf(explicitCand), "Artist", "Song (Clean)", 200))
+        assertEquals(null, Discovery.pickBestMatchingCandidate(listOf(explicitCand), "Artist", "Song", 200))
+        assertEquals("expl1234567" to true, Discovery.pickBestMatchingCandidate(listOf(explicitCand), "Artist", "Song (Explicit)", 200))
 
         val coldplayDuetRow = org.json.JSONObject(
             """
@@ -961,36 +961,36 @@ class AudioStreamBalancerTest {
             }
             """.trimIndent(),
         )
-        val parsedColdplay = ExternalDiscoveryApi.parseYtmSongFromRow(coldplayDuetRow, "univ1234567", "My Universe", "", defaultArtist = "Coldplay")
+        val parsedColdplay = Discovery.parseYtmSongFromRow(coldplayDuetRow, "univ1234567", "My Universe", "", defaultArtist = "Coldplay")
         assertNotNull(parsedColdplay)
         assertEquals("Coldplay & BTS", parsedColdplay!!.artist)
         assertEquals("1.2B plays", parsedColdplay.playsText)
-        val coldplayCand = ExternalDiscoveryApi.RankedTrackCandidate(parsedColdplay.videoId, parsedColdplay.artist, parsedColdplay.title, parsedColdplay.durationSecs)
-        assertEquals(null, ExternalDiscoveryApi.pickBestMatchingCandidate(listOf(coldplayCand), "Coldplay", "My Universe", 228))
-        assertEquals("univ1234567" to true, ExternalDiscoveryApi.pickBestMatchingCandidate(listOf(coldplayCand), "Coldplay & BTS", "My Universe", 228))
+        val coldplayCand = Discovery.rankedTrackCandidate(parsedColdplay.videoId, parsedColdplay.artist, parsedColdplay.title, parsedColdplay.durationSecs)
+        assertEquals(null, Discovery.pickBestMatchingCandidate(listOf(coldplayCand), "Coldplay", "My Universe", 228))
+        assertEquals("univ1234567" to true, Discovery.pickBestMatchingCandidate(listOf(coldplayCand), "Coldplay & BTS", "My Universe", 228))
 
         // Channel-suffixed artist + artist-prefixed title, featured-only title requests, reversed roles,
         // artist names ending in X, and Mono/Stereo/Single/Album qualifiers.
-        assertTrue(TrackIdentityMatcher.isStrongMatch("Linkin Park", "Faint", "Linkin Park Official", "Linkin Park - Faint", 162, 162))
-        assertTrue(TrackIdentityMatcher.isStrongMatch("Linkin Park", "Faint", "Linkin Park Official", "Linkin Park VEVO - Faint", 162, 162))
-        assertTrue(TrackIdentityMatcher.isStrongMatch("Lil Nas X", "Old Town Road", "Lil Nas X Official", "Lil Nas X - Old Town Road", 157, 157))
-        assertTrue(TrackIdentityMatcher.isStrongMatch("", "Bad Blood (feat. Kendrick Lamar)", "Taylor Swift, Kendrick Lamar", "Bad Blood", 200, 200))
-        assertTrue(TrackIdentityMatcher.isStrongMatch("", "Bad Blood (feat. Kendrick Lamar)", "Taylor Swift", "Bad Blood (feat. Kendrick Lamar)", 200, 200))
-        assertFalse(TrackIdentityMatcher.isStrongMatch("", "Bad Blood (feat. Kendrick Lamar)", "Kendrick Lamar", "Bad Blood", 200, 200))
-        assertFalse(TrackIdentityMatcher.isStrongMatch("", "Bad Blood (feat. Kendrick Lamar)", "Kendrick Lamar", "Bad Blood (feat. Taylor Swift)", 200, 200))
-        assertFalse(TrackIdentityMatcher.isStrongMatch("", "Bad Blood (feat. Kendrick Lamar)", "Kendrick Lamar", "Bad Blood (feat. Kendrick Lamar)", 200, 200))
-        assertFalse(TrackIdentityMatcher.isStrongMatch("Taylor Swift", "Bad Blood (feat. Kendrick Lamar)", "Kendrick Lamar", "Bad Blood (feat. Taylor Swift)", 200, 200))
-        assertFalse(TrackIdentityMatcher.isStrongMatch("Taylor Swift feat. Kendrick Lamar", "Bad Blood", "Kendrick Lamar feat. Taylor Swift", "Bad Blood", 200, 200))
-        assertTrue(TrackIdentityMatcher.isStrongMatch("Taylor Swift, Kendrick Lamar", "Bad Blood (feat. Kendrick Lamar)", "Taylor Swift", "Bad Blood (feat. Kendrick Lamar)", 200, 200))
-        assertTrue(TrackIdentityMatcher.isStrongMatch("Lil Nas X & Billy Ray Cyrus", "Old Town Road", "Lil Nas X, Billy Ray Cyrus", "Old Town Road", 157, 157))
-        assertTrue(TrackIdentityMatcher.isStrongMatch("Artist", "?", "Artist", "?", 180, 180))
-        assertFalse(TrackIdentityMatcher.isStrongMatch("Artist", "?", "Artist", "!", 180, 180))
-        assertTrue(TrackIdentityMatcher.isStrongMatch("Artist", "❤️", "Artist", "❤️", 180, 180))
-        assertFalse(TrackIdentityMatcher.isStrongMatch("Artist", "#", "Artist", "Sharp", 180, 180))
-        assertTrue(TrackIdentityMatcher.isStrongMatch("Artist", "#", "Artist", "#", 180, 180))
-        assertTrue(TrackIdentityMatcher.isStrongMatch("Artist, Guest feat. Guest", "Song", "Artist, Guest feat. Guest", "Song", 200, 200))
-        assertFalse(TrackIdentityMatcher.isStrongMatch("Kendrick Lamar, Taylor Swift", "Taylor Swift feat. Kendrick Lamar - Bad Blood", "Kendrick Lamar feat. Taylor Swift", "Bad Blood", 200, 200))
-        assertTrue(TrackIdentityMatcher.isStrongMatch("Lil Nas X feat. Billy Ray Cyrus", "Old Town Road", "Lil Nas X", "Lil Nas X - Old Town Road (feat. Billy Ray Cyrus)", 157, 157))
+        assertTrue(Identity.isStrongMatch("Linkin Park", "Faint", "Linkin Park Official", "Linkin Park - Faint", 162, 162))
+        assertTrue(Identity.isStrongMatch("Linkin Park", "Faint", "Linkin Park Official", "Linkin Park VEVO - Faint", 162, 162))
+        assertTrue(Identity.isStrongMatch("Lil Nas X", "Old Town Road", "Lil Nas X Official", "Lil Nas X - Old Town Road", 157, 157))
+        assertTrue(Identity.isStrongMatch("", "Bad Blood (feat. Kendrick Lamar)", "Taylor Swift, Kendrick Lamar", "Bad Blood", 200, 200))
+        assertTrue(Identity.isStrongMatch("", "Bad Blood (feat. Kendrick Lamar)", "Taylor Swift", "Bad Blood (feat. Kendrick Lamar)", 200, 200))
+        assertFalse(Identity.isStrongMatch("", "Bad Blood (feat. Kendrick Lamar)", "Kendrick Lamar", "Bad Blood", 200, 200))
+        assertFalse(Identity.isStrongMatch("", "Bad Blood (feat. Kendrick Lamar)", "Kendrick Lamar", "Bad Blood (feat. Taylor Swift)", 200, 200))
+        assertFalse(Identity.isStrongMatch("", "Bad Blood (feat. Kendrick Lamar)", "Kendrick Lamar", "Bad Blood (feat. Kendrick Lamar)", 200, 200))
+        assertFalse(Identity.isStrongMatch("Taylor Swift", "Bad Blood (feat. Kendrick Lamar)", "Kendrick Lamar", "Bad Blood (feat. Taylor Swift)", 200, 200))
+        assertFalse(Identity.isStrongMatch("Taylor Swift feat. Kendrick Lamar", "Bad Blood", "Kendrick Lamar feat. Taylor Swift", "Bad Blood", 200, 200))
+        assertTrue(Identity.isStrongMatch("Taylor Swift, Kendrick Lamar", "Bad Blood (feat. Kendrick Lamar)", "Taylor Swift", "Bad Blood (feat. Kendrick Lamar)", 200, 200))
+        assertTrue(Identity.isStrongMatch("Lil Nas X & Billy Ray Cyrus", "Old Town Road", "Lil Nas X, Billy Ray Cyrus", "Old Town Road", 157, 157))
+        assertTrue(Identity.isStrongMatch("Artist", "?", "Artist", "?", 180, 180))
+        assertFalse(Identity.isStrongMatch("Artist", "?", "Artist", "!", 180, 180))
+        assertTrue(Identity.isStrongMatch("Artist", "❤️", "Artist", "❤️", 180, 180))
+        assertFalse(Identity.isStrongMatch("Artist", "#", "Artist", "Sharp", 180, 180))
+        assertTrue(Identity.isStrongMatch("Artist", "#", "Artist", "#", 180, 180))
+        assertTrue(Identity.isStrongMatch("Artist, Guest feat. Guest", "Song", "Artist, Guest feat. Guest", "Song", 200, 200))
+        assertFalse(Identity.isStrongMatch("Kendrick Lamar, Taylor Swift", "Taylor Swift feat. Kendrick Lamar - Bad Blood", "Kendrick Lamar feat. Taylor Swift", "Bad Blood", 200, 200))
+        assertTrue(Identity.isStrongMatch("Lil Nas X feat. Billy Ray Cyrus", "Old Town Road", "Lil Nas X", "Lil Nas X - Old Town Road (feat. Billy Ray Cyrus)", 157, 157))
         // Radio renderer must preserve collaborating artists from longBylineText when shortBylineText is absent.
         val radioJson = """
             {
@@ -1047,35 +1047,35 @@ class AudioStreamBalancerTest {
         assertEquals("Taylor Swift & Kendrick Lamar", truncatedRadioTracks[0].artist)
         // Symmetric combined artist prefixes, reconciled target primaries, exact featured-only
         // credits, and omitted-duration long/short recordings must match native semantics.
-        assertTrue(TrackIdentityMatcher.isStrongMatch("Artist", "Song (feat. Guest)", "Artist", "Artist, Guest - Song", 200, 200))
-        assertTrue(TrackIdentityMatcher.isStrongMatch("Artist", "Artist, Guest - Song", "Artist", "Song (feat. Guest)", 200, 200))
-        assertFalse(TrackIdentityMatcher.isStrongMatch("Artist", "Song (feat. Guest)", "Artist", "Guest, Artist - Song", 200, 200))
-        assertFalse(TrackIdentityMatcher.isStrongMatch("Artist", "Guest, Artist - Song", "Artist", "Song (feat. Guest)", 200, 200))
-        assertTrue(TrackIdentityMatcher.isStrongMatch("Artist", "Artist, Guest - Song (feat. Other)", "Artist, Guest feat. Other", "Song", 200, 200))
-        assertTrue(TrackIdentityMatcher.isStrongMatch("Artist, Guest feat. Other", "Song", "Artist", "Artist, Guest - Song (feat. Other)", 200, 200))
-        assertTrue(TrackIdentityMatcher.isStrongMatch("Artist", "Song (feat. Roxy Music)", "Artist, Roxy Music", "Song", 200, 200))
-        assertFalse(TrackIdentityMatcher.isStrongMatch("", "Bad Blood", "Taylor Swift (feat. Kendrick Lamar)", "Bad Blood", 200, 0))
-        assertFalse(TrackIdentityMatcher.isStrongMatch("", "Bad Blood", "Taylor Swift (with Kendrick Lamar)", "Bad Blood", 200, 0))
-        assertTrue(TrackIdentityMatcher.isStrongMatch("Artist (feat. Guest)", "Artist - Song", "Artist", "Song (feat. Guest)", 200, 200))
-        assertTrue(TrackIdentityMatcher.isStrongMatch("Artist", "Song (feat. Guest)", "Artist (feat. Guest)", "Artist - Song", 200, 200))
-        assertTrue(TrackIdentityMatcher.isStrongMatch("Artist", "Song (feat. Guest)", "Artist", "Artist (feat. Guest) - Song", 200, 200))
-        assertTrue(TrackIdentityMatcher.isStrongMatch("Artist", "Artist (feat. Guest) - Song", "Artist", "Song (feat. Guest)", 200, 200))
-        assertTrue(TrackIdentityMatcher.isStrongMatch("Artist", "Artist (feat. Guest) - Song", "Artist", "Artist, Guest - Song", 200, 200))
-        assertTrue(TrackIdentityMatcher.isStrongMatch("Artist", "Artist, Guest - Song", "Artist", "Artist (feat. Guest) - Song", 200, 200))
+        assertTrue(Identity.isStrongMatch("Artist", "Song (feat. Guest)", "Artist", "Artist, Guest - Song", 200, 200))
+        assertTrue(Identity.isStrongMatch("Artist", "Artist, Guest - Song", "Artist", "Song (feat. Guest)", 200, 200))
+        assertFalse(Identity.isStrongMatch("Artist", "Song (feat. Guest)", "Artist", "Guest, Artist - Song", 200, 200))
+        assertFalse(Identity.isStrongMatch("Artist", "Guest, Artist - Song", "Artist", "Song (feat. Guest)", 200, 200))
+        assertTrue(Identity.isStrongMatch("Artist", "Artist, Guest - Song (feat. Other)", "Artist, Guest feat. Other", "Song", 200, 200))
+        assertTrue(Identity.isStrongMatch("Artist, Guest feat. Other", "Song", "Artist", "Artist, Guest - Song (feat. Other)", 200, 200))
+        assertTrue(Identity.isStrongMatch("Artist", "Song (feat. Roxy Music)", "Artist, Roxy Music", "Song", 200, 200))
+        assertFalse(Identity.isStrongMatch("", "Bad Blood", "Taylor Swift (feat. Kendrick Lamar)", "Bad Blood", 200, 0))
+        assertFalse(Identity.isStrongMatch("", "Bad Blood", "Taylor Swift (with Kendrick Lamar)", "Bad Blood", 200, 0))
+        assertTrue(Identity.isStrongMatch("Artist (feat. Guest)", "Artist - Song", "Artist", "Song (feat. Guest)", 200, 200))
+        assertTrue(Identity.isStrongMatch("Artist", "Song (feat. Guest)", "Artist (feat. Guest)", "Artist - Song", 200, 200))
+        assertTrue(Identity.isStrongMatch("Artist", "Song (feat. Guest)", "Artist", "Artist (feat. Guest) - Song", 200, 200))
+        assertTrue(Identity.isStrongMatch("Artist", "Artist (feat. Guest) - Song", "Artist", "Song (feat. Guest)", 200, 200))
+        assertTrue(Identity.isStrongMatch("Artist", "Artist (feat. Guest) - Song", "Artist", "Artist, Guest - Song", 200, 200))
+        assertTrue(Identity.isStrongMatch("Artist", "Artist, Guest - Song", "Artist", "Artist (feat. Guest) - Song", 200, 200))
         // Duet target prefix must not match solo candidate, Unicode 'İ' expansion must not throw,
         // single-linked artist with comma must match featured-only title requests, and title-only
         // searches must allow legitimate artist names containing marker words ("Little Mix").
-        assertFalse(TrackIdentityMatcher.isStrongMatch("Artist", "Artist, Guest - Song", "Artist", "Song", 200, 200))
-        assertFalse(TrackIdentityMatcher.isStrongMatch("Artist", "Song", "Artist", "Artist, Guest - Song", 200, 200))
-        assertTrue(TrackIdentityMatcher.isStrongMatch("Artist", "İKİ feat. V", "Artist", "İKİ feat. V", 200, 200))
-        assertTrue(TrackIdentityMatcher.isStrongMatch("", "Black Magic", "Little Mix", "Black Magic", 211, 0))
-        assertFalse(TrackIdentityMatcher.isStrongMatch("", "Black Magic", "Little Mix", "Black Magic (Remix)", 211, 0))
-        assertTrue(TrackIdentityMatcher.isStrongMatch("", "No Time for Tears (feat. Little Mix)", "Nathan Dawe, Little Mix", "No Time for Tears", 196, 196))
+        assertFalse(Identity.isStrongMatch("Artist", "Artist, Guest - Song", "Artist", "Song", 200, 200))
+        assertFalse(Identity.isStrongMatch("Artist", "Song", "Artist", "Artist, Guest - Song", 200, 200))
+        assertTrue(Identity.isStrongMatch("Artist", "İKİ feat. V", "Artist", "İKİ feat. V", 200, 200))
+        assertTrue(Identity.isStrongMatch("", "Black Magic", "Little Mix", "Black Magic", 211, 0))
+        assertFalse(Identity.isStrongMatch("", "Black Magic", "Little Mix", "Black Magic (Remix)", 211, 0))
+        assertTrue(Identity.isStrongMatch("", "No Time for Tears (feat. Little Mix)", "Nathan Dawe, Little Mix", "No Time for Tears", 196, 196))
         assertEquals(
             "seeYouAg123" to true,
-            ExternalDiscoveryApi.pickBestMatchingCandidate(
+            Discovery.pickBestMatchingCandidate(
                 candidates = listOf(
-                    ExternalDiscoveryApi.RankedTrackCandidate(
+                    Discovery.rankedTrackCandidate(
                         videoId = "seeYouAg123",
                         artist = "Tyler, The Creator",
                         title = "See You Again (feat. Kali Uchis)",
@@ -1090,9 +1090,9 @@ class AudioStreamBalancerTest {
         )
         assertEquals(
             "seeYouLink1" to true,
-            ExternalDiscoveryApi.pickBestMatchingCandidate(
+            Discovery.pickBestMatchingCandidate(
                 candidates = listOf(
-                    ExternalDiscoveryApi.RankedTrackCandidate(
+                    Discovery.rankedTrackCandidate(
                         videoId = "seeYouLink1",
                         artist = "Tyler, The Creator & Kali Uchis",
                         title = "See You Again",
@@ -1105,14 +1105,14 @@ class AudioStreamBalancerTest {
                 expectedDurationSec = 0,
             ),
         )
-        assertFalse(TrackIdentityMatcher.isStrongMatch("", "Faint", "Karaoke Version", "Faint", 162, 162))
-        assertFalse(TrackIdentityMatcher.isStrongMatch("", "No Time for Tears (feat. Little Mix)", "Karaoke Version, Little Mix", "No Time for Tears", 196, 196))
-        assertTrue(TrackIdentityMatcher.isStrongMatch("", "Lightning Crashes", "Live", "Lightning Crashes", 325, 325))
+        assertFalse(Identity.isStrongMatch("", "Faint", "Karaoke Version", "Faint", 162, 162))
+        assertFalse(Identity.isStrongMatch("", "No Time for Tears (feat. Little Mix)", "Karaoke Version, Little Mix", "No Time for Tears", 196, 196))
+        assertTrue(Identity.isStrongMatch("", "Lightning Crashes", "Live", "Lightning Crashes", 325, 325))
         assertEquals(
             "playYears01" to true,
-            ExternalDiscoveryApi.pickBestMatchingCandidate(
+            Discovery.pickBestMatchingCandidate(
                 candidates = listOf(
-                    ExternalDiscoveryApi.RankedTrackCandidate(
+                    Discovery.rankedTrackCandidate(
                         videoId = "playYears01",
                         artist = "Jax Jones & Years & Years",
                         title = "Play",
@@ -1127,9 +1127,9 @@ class AudioStreamBalancerTest {
         )
         assertEquals(
             "seeYouLink2" to true,
-            ExternalDiscoveryApi.pickBestMatchingCandidate(
+            Discovery.pickBestMatchingCandidate(
                 candidates = listOf(
-                    ExternalDiscoveryApi.RankedTrackCandidate(
+                    Discovery.rankedTrackCandidate(
                         videoId = "seeYouLink2",
                         artist = "Tyler, The Creator & Kali Uchis",
                         title = "Tyler, The Creator & Kali Uchis - See You Again",
@@ -1144,9 +1144,9 @@ class AudioStreamBalancerTest {
         )
         assertEquals(
             null,
-            ExternalDiscoveryApi.pickBestMatchingCandidate(
+            Discovery.pickBestMatchingCandidate(
                 candidates = listOf(
-                    ExternalDiscoveryApi.RankedTrackCandidate(
+                    Discovery.rankedTrackCandidate(
                         videoId = "badbloodD12",
                         artist = "Taylor Swift",
                         title = "Taylor Swift, Kendrick Lamar - Bad Blood",
@@ -1161,7 +1161,7 @@ class AudioStreamBalancerTest {
         )
         // Separate linked artist segments must all be collected, while individual linked artist
         // boundaries ("Tyler, The Creator") are preserved for title-only searches.
-        val splitLinkedMeta = ExternalDiscoveryApi.extractYtmArtistMeta(
+        val splitLinkedMeta = Discovery.extractYtmArtistMeta(
             org.json.JSONArray(
                 """[
                     {"text":"Song"},
@@ -1176,7 +1176,7 @@ class AudioStreamBalancerTest {
         )
         assertEquals("Taylor Swift, Kendrick Lamar", splitLinkedMeta.artist)
         assertEquals(listOf("Taylor Swift", "Kendrick Lamar"), splitLinkedMeta.linkedArtists)
-        val tylerMeta = ExternalDiscoveryApi.extractYtmArtistMeta(
+        val tylerMeta = Discovery.extractYtmArtistMeta(
             org.json.JSONArray(
                 """[
                     {"text":"Tyler, The Creator","navigationEndpoint":{"browseEndpoint":{"browseId":"UC3333333333333333333333","browseEndpointContextSupportedConfigs":{"browseEndpointContextMusicConfig":{"pageType":"MUSIC_PAGE_TYPE_ARTIST"}}}}},
@@ -1189,9 +1189,9 @@ class AudioStreamBalancerTest {
         assertEquals(listOf("Tyler, The Creator"), tylerMeta.linkedArtists)
         assertEquals(
             "earfquake12" to true,
-            ExternalDiscoveryApi.pickBestMatchingCandidate(
+            Discovery.pickBestMatchingCandidate(
                 candidates = listOf(
-                    ExternalDiscoveryApi.RankedTrackCandidate(
+                    Discovery.rankedTrackCandidate(
                         videoId = "earfquake12",
                         artist = tylerMeta.artist,
                         title = "EARFQUAKE",
@@ -1205,13 +1205,13 @@ class AudioStreamBalancerTest {
             ),
         )
         // Three-artist lead-position mismatch must reject symmetrically in both directions.
-        assertFalse(TrackIdentityMatcher.isStrongMatch("A, B feat. C", "Song", "A", "B, A, C - Song", 200, 200))
-        assertFalse(TrackIdentityMatcher.isStrongMatch("A", "B, A, C - Song", "A, B feat. C", "Song", 200, 200))
-        assertTrue(TrackIdentityMatcher.isStrongMatch("A, B feat. C", "Song", "A", "A, B, C - Song", 200, 200))
-        assertTrue(TrackIdentityMatcher.isStrongMatch("A", "A, B, C - Song", "A, B feat. C", "Song", 200, 200))
+        assertFalse(Identity.isStrongMatch("A, B feat. C", "Song", "A", "B, A, C - Song", 200, 200))
+        assertFalse(Identity.isStrongMatch("A", "B, A, C - Song", "A, B feat. C", "Song", 200, 200))
+        assertTrue(Identity.isStrongMatch("A, B feat. C", "Song", "A", "A, B, C - Song", 200, 200))
+        assertTrue(Identity.isStrongMatch("A", "A, B, C - Song", "A, B feat. C", "Song", 200, 200))
         // Consecutive X tokens and title-only multi-artist candidates must match native rules.
-        assertTrue(TrackIdentityMatcher.isStrongMatch("Lil Nas X x Billy Ray Cyrus", "Old Town Road", "Lil Nas X, Billy Ray Cyrus", "Old Town Road", 157, 157))
-        assertFalse(TrackIdentityMatcher.isStrongMatch("", "Bad Blood", "Taylor Swift, Kendrick Lamar", "Bad Blood", 200, 0))
+        assertTrue(Identity.isStrongMatch("Lil Nas X x Billy Ray Cyrus", "Old Town Road", "Lil Nas X, Billy Ray Cyrus", "Old Town Road", 157, 157))
+        assertFalse(Identity.isStrongMatch("", "Bad Blood", "Taylor Swift, Kendrick Lamar", "Bad Blood", 200, 0))
         // Radio shortBylineText containing only a non-artist nav link must not resurrect rejected text,
         // and mixed artist+non-artist segments must drop the non-artist link piece.
         val navLinkRadioJson = """
@@ -1242,7 +1242,7 @@ class AudioStreamBalancerTest {
         assertEquals(1, navRadioTracks.size)
         assertEquals("Real Artist", navRadioTracks[0].artist)
         assertTrue(
-            TrackIdentityMatcher.isStrongMatch(
+            Identity.isStrongMatch(
                 "Kendrick Lamar, Taylor Swift",
                 "Taylor Swift feat. Kendrick Lamar - Bad Blood",
                 "Taylor Swift",
@@ -1252,7 +1252,7 @@ class AudioStreamBalancerTest {
             ),
         )
         assertTrue(
-            TrackIdentityMatcher.isStrongMatch(
+            Identity.isStrongMatch(
                 "Kendrick Lamar, Taylor Swift",
                 "Taylor Swift feat. Kendrick Lamar - Bad Blood",
                 "",
@@ -1262,7 +1262,7 @@ class AudioStreamBalancerTest {
             ),
         )
         assertFalse(
-            TrackIdentityMatcher.isStrongMatch(
+            Identity.isStrongMatch(
                 "",
                 "Bad Blood (feat. Kendrick Lamar)",
                 "Taylor Swift feat. Kendrick Lamar & Another Guest",
@@ -1272,7 +1272,7 @@ class AudioStreamBalancerTest {
             ),
         )
         assertFalse(
-            TrackIdentityMatcher.isStrongMatch(
+            Identity.isStrongMatch(
                 "",
                 "Bad Blood (feat. Kendrick Lamar)",
                 "Taylor Swift, Kendrick Lamar, Another Guest",
@@ -1281,13 +1281,13 @@ class AudioStreamBalancerTest {
                 200,
             ),
         )
-        assertTrue(TrackIdentityMatcher.isStrongMatch("Pink Floyd", "Echoes", "Pink Floyd", "Echoes", 1412, 0))
-        assertTrue(TrackIdentityMatcher.isStrongMatch("The Beatles", "Her Majesty", "The Beatles", "Her Majesty", 23, 0))
-        assertFalse(TrackIdentityMatcher.isStrongMatch("Artist", "Song (Mono)", "Artist", "Song (Stereo)", 200, 200))
-        assertTrue(TrackIdentityMatcher.isStrongMatch("Artist", "Song (Mono)", "Artist", "Song (Mono)", 200, 200))
-        assertFalse(TrackIdentityMatcher.isStrongMatch("Artist", "Song (Single Version)", "Artist", "Song (Album Version)", 200, 200))
-        assertTrue(TrackIdentityMatcher.isStrongMatch("Artist", "Song (Single Version)", "Artist", "Song (Single Version)", 200, 200))
-        assertTrue(TrackIdentityMatcher.isStrongMatch("Years & Years", "King", "Years & Years - Topic", "King", 215, 215))
+        assertTrue(Identity.isStrongMatch("Pink Floyd", "Echoes", "Pink Floyd", "Echoes", 1412, 0))
+        assertTrue(Identity.isStrongMatch("The Beatles", "Her Majesty", "The Beatles", "Her Majesty", 23, 0))
+        assertFalse(Identity.isStrongMatch("Artist", "Song (Mono)", "Artist", "Song (Stereo)", 200, 200))
+        assertTrue(Identity.isStrongMatch("Artist", "Song (Mono)", "Artist", "Song (Mono)", 200, 200))
+        assertFalse(Identity.isStrongMatch("Artist", "Song (Single Version)", "Artist", "Song (Album Version)", 200, 200))
+        assertTrue(Identity.isStrongMatch("Artist", "Song (Single Version)", "Artist", "Song (Single Version)", 200, 200))
+        assertTrue(Identity.isStrongMatch("Years & Years", "King", "Years & Years - Topic", "King", 215, 215))
         // HLS master variant selection must skip low-bandwidth video-only variants and pick audio-bearing variants.
         val videoOnlyMaster = """
             #EXTM3U
@@ -1298,7 +1298,7 @@ class AudioStreamBalancerTest {
         """.trimIndent()
         assertEquals(
             "https://cdn.example/hls/audio_aac.m3u8",
-            AudioStreamCache.resolveHlsMasterAudioPlaylistUrl(videoOnlyMaster, "https://cdn.example/hls/master.m3u8"),
+            Cache.resolveHlsMasterAudioPlaylistUrl(videoOnlyMaster, "https://cdn.example/hls/master.m3u8"),
         )
         val dvSupplementalMaster = """
             #EXTM3U
@@ -1307,7 +1307,7 @@ class AudioStreamBalancerTest {
         """.trimIndent()
         assertEquals(
             "https://cdn.example/hls/dv_muxed.m3u8",
-            AudioStreamCache.resolveHlsMasterAudioPlaylistUrl(dvSupplementalMaster, "https://cdn.example/hls/master.m3u8"),
+            Cache.resolveHlsMasterAudioPlaylistUrl(dvSupplementalMaster, "https://cdn.example/hls/master.m3u8"),
         )
         val silentOnlyMaster = """
             #EXTM3U
@@ -1316,19 +1316,19 @@ class AudioStreamBalancerTest {
         """.trimIndent()
         assertEquals(
             null,
-            AudioStreamCache.resolveHlsMasterAudioPlaylistUrl(silentOnlyMaster, "https://cdn.example/hls/master.m3u8"),
+            Cache.resolveHlsMasterAudioPlaylistUrl(silentOnlyMaster, "https://cdn.example/hls/master.m3u8"),
         )
-        assertFalse(TrackIdentityMatcher.isStrongMatch("Bach", "Suite Part V", "Bach", "Suite Part X", 200, 200))
-        assertTrue(TrackIdentityMatcher.isStrongMatch("Bach", "Suite Part V", "Bach", "Suite Part V", 200, 200))
-        assertFalse(TrackIdentityMatcher.isStrongMatch("Bach", "Suite (Part A - Remastered)", "Bach", "Suite (Part B - Remastered)", 200, 200))
-        assertTrue(TrackIdentityMatcher.isStrongMatch("Kendrick Lamar", "i", "Kendrick Lamar", "i", 232, 232))
-        assertFalse(TrackIdentityMatcher.isStrongMatch("Kendrick Lamar", "i", "Kendrick Lamar", "u", 232, 232))
-        assertTrue(TrackIdentityMatcher.isStrongMatch("Artist", "A", "Artist", "A", 180, 180))
-        assertFalse(TrackIdentityMatcher.isStrongMatch("Artist", "A", "Artist", "B", 180, 180))
-        assertTrue(TrackIdentityMatcher.isStrongMatch("V", "Slow Dancing", "V", "Slow Dancing", 187, 187))
-        assertFalse(TrackIdentityMatcher.isStrongMatch("V", "Slow Dancing", "DJ V", "Slow Dancing", 187, 187))
-        assertFalse(TrackIdentityMatcher.isStrongMatch("V", "Slow Dancing", "Other Performer", "Slow Dancing", 187, 187))
-        assertFalse(TrackIdentityMatcher.isStrongMatch("Linkin Park", "Faint", "Other Performer", "Linkin Park - Faint", 162, 162))
+        assertFalse(Identity.isStrongMatch("Bach", "Suite Part V", "Bach", "Suite Part X", 200, 200))
+        assertTrue(Identity.isStrongMatch("Bach", "Suite Part V", "Bach", "Suite Part V", 200, 200))
+        assertFalse(Identity.isStrongMatch("Bach", "Suite (Part A - Remastered)", "Bach", "Suite (Part B - Remastered)", 200, 200))
+        assertTrue(Identity.isStrongMatch("Kendrick Lamar", "i", "Kendrick Lamar", "i", 232, 232))
+        assertFalse(Identity.isStrongMatch("Kendrick Lamar", "i", "Kendrick Lamar", "u", 232, 232))
+        assertTrue(Identity.isStrongMatch("Artist", "A", "Artist", "A", 180, 180))
+        assertFalse(Identity.isStrongMatch("Artist", "A", "Artist", "B", 180, 180))
+        assertTrue(Identity.isStrongMatch("V", "Slow Dancing", "V", "Slow Dancing", 187, 187))
+        assertFalse(Identity.isStrongMatch("V", "Slow Dancing", "DJ V", "Slow Dancing", 187, 187))
+        assertFalse(Identity.isStrongMatch("V", "Slow Dancing", "Other Performer", "Slow Dancing", 187, 187))
+        assertFalse(Identity.isStrongMatch("Linkin Park", "Faint", "Other Performer", "Linkin Park - Faint", 162, 162))
     }
 
     @Test
@@ -1549,5 +1549,128 @@ class AudioStreamBalancerTest {
                 targetTitle = "Paper Planes II: 1903",
             ),
         )
+    }
+
+    // Loaded by name: CI proof runs this file against the base revision, where only an assertion failure proves the bug.
+    private object ByName {
+        fun type(name: String): Class<*> =
+            runCatching { Class.forName(name) }.getOrNull().also { assertNotNull("$name exists", it) }!!
+
+        fun instance(name: String): Any = type(name).getField("INSTANCE").get(null)
+
+        fun call(target: Any, name: String, vararg args: Any?): Any? {
+            val method = target.javaClass.declaredMethods.firstOrNull {
+                !it.isSynthetic && it.parameterCount == args.size && (it.name == name || it.name.startsWith("$name$"))
+            }
+            assertNotNull("${target.javaClass.simpleName}.$name exists", method)
+            method!!.isAccessible = true
+            return try {
+                method.invoke(target, *args)
+            } catch (e: java.lang.reflect.InvocationTargetException) {
+                throw e.targetException
+            }
+        }
+
+        fun get(target: Any, property: String): Any? = call(target, "get" + property.replaceFirstChar { it.uppercase() })
+    }
+
+    private object Identity {
+        private fun matcher() = ByName.instance("com.peartube.app.TrackIdentityMatcher")
+
+        fun isStrongMatch(
+            targetArtist: String,
+            targetTitle: String,
+            candArtist: String,
+            candTitle: String,
+            candDurationSec: Int = 0,
+            expectedDurationSec: Int = 0,
+        ): Boolean = ByName.call(
+            matcher(), "isStrongMatch", targetArtist, targetTitle, candArtist, candTitle, candDurationSec, expectedDurationSec,
+        ) as Boolean
+
+        fun resolvedDurationMatches(resolvedDurSec: Int, expectedDurationSec: Int, exactPunctTitle: Boolean = true): Boolean =
+            ByName.call(matcher(), "resolvedDurationMatches", resolvedDurSec, expectedDurationSec, exactPunctTitle) as Boolean
+    }
+
+    private object Cache {
+        fun resolveHlsMasterAudioPlaylistUrl(playlistText: String, baseUrl: String): String? =
+            ByName.call(AudioStreamCache.Companion, "resolveHlsMasterAudioPlaylistUrl", playlistText, baseUrl) as String?
+
+        fun sniffAssembledMediaContentType(file: File, fallback: String = "audio/mp4"): String =
+            ByName.call(AudioStreamCache.Companion, "sniffAssembledMediaContentType", file, fallback) as String
+
+        fun isCompletedHlsVodPlaylist(playlistText: String): Boolean =
+            ByName.call(AudioStreamCache.Companion, "isCompletedHlsVodPlaylist", playlistText) as Boolean
+
+        fun isDisabledThirdPartySource(source: String, url: String = ""): Boolean =
+            ByName.call(AudioStreamCache.Companion, "isDisabledThirdPartySource", source, url) as Boolean
+
+        fun isCached(cache: AudioStreamCache, cacheKey: String, requireVerifiedSource: Boolean): Boolean =
+            ByName.call(cache, "isCached", cacheKey, requireVerifiedSource) as Boolean
+
+        fun getCachedFile(cache: AudioStreamCache, cacheKey: String, requireVerifiedSource: Boolean): File? =
+            ByName.call(cache, "getCachedFile", cacheKey, requireVerifiedSource) as File?
+
+        fun evictIfUnverified(cache: AudioStreamCache, cacheKey: String) {
+            ByName.call(cache, "evictIfUnverified", cacheKey)
+        }
+    }
+
+    private object Player {
+        fun sanitizePersistedStreamUrl(track: TrackItem): String =
+            ByName.call(MusicPlayerController.Companion, "sanitizePersistedStreamUrl", track) as String
+    }
+
+    private data class ArtistMeta(val artist: String, val linkedArtists: List<String>)
+
+    private object Discovery {
+        fun rankedTrackCandidate(
+            videoId: String,
+            artist: String,
+            title: String,
+            durationSec: Int,
+            linkedArtists: List<String> = emptyList(),
+        ): Any = ByName.type("com.peartube.app.ExternalDiscoveryApi\$RankedTrackCandidate").declaredConstructors
+            .first { it.parameterCount == 5 }
+            .newInstance(videoId, artist, title, durationSec, linkedArtists)
+
+        @Suppress("UNCHECKED_CAST")
+        fun pickBestMatchingCandidate(
+            candidates: List<Any>,
+            cleanArtist: String,
+            cleanTitle: String,
+            expectedDurationSec: Int,
+        ): Pair<String, Boolean>? = ByName.call(
+            ExternalDiscoveryApi, "pickBestMatchingCandidate", candidates, cleanArtist, cleanTitle, expectedDurationSec,
+        ) as Pair<String, Boolean>?
+
+        fun isAcceptableResolvedAudioStream(
+            stream: ResolvedAudioStream,
+            metadataDerived: Boolean,
+            expectedDurationSec: Int,
+            exactPunctTitle: Boolean = false,
+        ): Boolean = ByName.call(
+            ExternalDiscoveryApi, "isAcceptableResolvedAudioStream", stream, metadataDerived, expectedDurationSec, exactPunctTitle,
+        ) as Boolean
+
+        fun buildResolvedAudioCacheKey(videoId: String, artist: String, title: String, expectedDurationSec: Int): String =
+            ByName.call(ExternalDiscoveryApi, "buildResolvedAudioCacheKey", videoId, artist, title, expectedDurationSec) as String
+
+        fun parseYtmSongFromRow(
+            r: org.json.JSONObject,
+            videoId: String,
+            rawTitle: String,
+            thumb: String,
+            defaultArtist: String = "",
+            defaultAlbum: String = "",
+        ): YtmSongItem? = ByName.call(
+            ExternalDiscoveryApi, "parseYtmSongFromRow", r, videoId, rawTitle, thumb, defaultArtist, defaultAlbum,
+        ) as YtmSongItem?
+
+        @Suppress("UNCHECKED_CAST")
+        fun extractYtmArtistMeta(runs: org.json.JSONArray): ArtistMeta {
+            val meta = ByName.call(ExternalDiscoveryApi, "extractYtmArtistMeta", runs)!!
+            return ArtistMeta(ByName.get(meta, "artist") as String, ByName.get(meta, "linkedArtists") as List<String>)
+        }
     }
 }

@@ -4,8 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync }
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createNode } from '../src/index.js'
-import { deriveIdentityFromSeed } from '../src/mnemonic.js'
-import { seedHexFromMnemonic } from '../src/node/identity.js'
+import { deriveIdentityFromSeed, mnemonicToMasterSeed } from '../src/mnemonic.js'
 
 const OPTS = { bootstrap: [], worklet: true, streamServer: false }
 const SEED_A = 'ab'.repeat(32)
@@ -101,7 +100,7 @@ test('without a channel folder, only the old folder of this account moves', asyn
     assert.equal(adoptLegacyNodeStore(join(root, 'peer')), null)
     assert.ok(existsSync(a))
 
-    const linked = oldStore('linked', seedHexFromMnemonic(PHRASE))
+    const linked = oldStore('linked', Buffer.from(mnemonicToMasterSeed(PHRASE)).toString('hex'))
     const seedC = deriveIdentityFromSeed(SEED_C)
     const vaultedKey = seedC.channelKey
     seedC.zeroize()

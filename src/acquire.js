@@ -7,7 +7,7 @@ import { cleanMusic } from './protocol.js'
 import { privateUrlsAllowed } from './ssrf.js'
 import { TERMINAL_STATUS, createResumableHttp, mergeHeaders } from './acquire-http.js'
 import { copyExistingFromPeers } from './acquire-copy.js'
-import { joinedWrites } from './announce-within.js'
+import { UNADMITTED_WAIT, joinedWrites } from './announce-within.js'
 import { readJsonState, writeJsonState } from './state-file.js'
 import { logger } from '#logger'
 
@@ -138,7 +138,7 @@ export function createAcquirer(
 
   // A write that lands after its run gave up finishes the job here; one a run still awaits is left to that run.
   const announce = joinedWrites(
-    (op) => node.append(op),
+    (op) => node.append(op, UNADMITTED_WAIT),
     announceTimeout,
     (jobId) => {
       const job = jobs.find((j) => j.jobId === jobId)
@@ -404,7 +404,7 @@ export function createAcquirer(
           : await node.heldBytes?.(job.announce).catch(() => 0)
         if (!(held >= (job.announce.size || 0))) continue
         try {
-          await node.append(job.announce)
+          await node.append(job.announce, UNADMITTED_WAIT)
           job.announcedVerified = true
           save()
           onDone?.(publicJob(job), job.announce)

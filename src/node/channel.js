@@ -6,10 +6,6 @@ import { createLandingTracker } from './channel-landings.js'
 import { createChannelWriters } from './channel-writers.js'
 import { logger } from '#logger'
 
-// How long a write from a device that is neither a writer nor able to claim waits for a grant before it fails.
-// Under the acquirer's 60 s announce attempt (src/acquire.js), so a job shows this reason.
-const UNADMITTED_WRITE_MS = 20_000
-
 // Reads take a tracker's view as far as Autobee has applied it, waiting at most a second for more. A fresh
 // joiner of a large tracker takes minutes to catch up (V8 on a Mac: about two; a phone's QuickJS: far longer),
 // and starting, listing and playback must not wait that out: the list fills in as it applies, and Autobee's
@@ -417,19 +413,21 @@ export async function createChannel(ctx) {
     ctx.update()
   }
 
-  async function append(op) {
+  // `unadmittedWaitMs` bounds the wait of a write that this device can neither make nor claim (see appendUnlocked).
+  // Only a caller that retries and shows why passes it (src/acquire.js); others wait for the grant as before.
+  async function append(op, { unadmittedWaitMs = Infinity } = {}) {
     if (op?.type === 'announce' && op.blobs && ctx.blobs?.withBlobGate) {
       return ctx.blobs.withBlobGate(op.blobs, () => {
         if (ctx.blobs.isRetiredOwned?.(op.blobs)) {
           throw new Error('Blob core was retired before announcement')
         }
-        return appendUnlocked(op)
+        return appendUnlocked(op, unadmittedWaitMs)
       })
     }
-    return appendUnlocked(op)
+    return appendUnlocked(op, unadmittedWaitMs)
   }
 
-  async function appendUnlocked(op) {
+  async function appendUnlocked(op, unadmittedWaitMs) {
     usePrimaryChannel = true
     if (op.type === 'announce' || op.type === 'source') channelHasEntries = true
     ctx.net.joinOverlayTopic(`channel:${primaryKey}`, channel.key, channel.discoveryKey)
@@ -445,14 +443,12 @@ export async function createChannel(ctx) {
         (ownerRec && b4a.toString(ownerRec.value) === idVault.ownerPublicKey))
     )
     // src/apply.js admits an unknown writer through a valid claim or a writer's grant. Without a claim, Autobase
-    // holds the write until a grant arrives (a relay may publish before the grant syncs), so the wait below is
-    // bounded: after `unadmittedWriteMs` the caller gets CHANNEL_NOT_WRITABLE, and the held write still lands if a
-    // grant comes later.
+    // holds the write until a grant arrives (a relay may publish before the grant syncs, and a fresh joiner of a
+    // large tracker can take minutes to apply it). With `unadmittedWaitMs`, the caller gets CHANNEL_NOT_WRITABLE
+    // after that wait, and the held write still lands if a grant comes later.
     const unadmitted = !channel.writable && !canClaim && op.type !== 'claim'
     if (unadmitted && ctx.identity.isVaultLocked()) throw new Error('Vault is locked')
-    const giveUpAt = unadmitted
-      ? Date.now() + (ctx.opts.unadmittedWriteMs ?? UNADMITTED_WRITE_MS)
-      : Infinity
+    const giveUpAt = unadmitted ? Date.now() + unadmittedWaitMs : Infinity
     const payload =
       !channel.writable && canClaim && idVault && op.type !== 'claim'
         ? { ...op, claim: idVault.signClaim(primaryKey, writerHex) }

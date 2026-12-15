@@ -4735,9 +4735,7 @@ class AppModel(private val app: Application) {
                 lanTvDevices.value = next
                 LanTvCastClient.fetchState(found).onSuccess { st ->
                     lanTvPreviews.value = lanTvPreviews.value + (found.id to st)
-                    if (lanTvSession.value?.device?.id == found.id) {
-                        lanTvSession.value = st
-                    }
+                    lanTvSession.update { lanTvSessionAfterRead(it, st) }
                     recordLanTvRead(found.id, ok = true)
                 }.onFailure { err ->
                     android.util.Log.w("PearTube", "LanTv probe failed for ${found.name} (${found.host}:${found.port}): ${err.message}")
@@ -4755,13 +4753,15 @@ class AppModel(private val app: Application) {
         showTvsDialog.value = true
         scope.launch {
             LanTvCastClient.fetchState(device).onSuccess { st ->
-                lanTvSession.value = st
+                lanTvSession.update { lanTvSessionAfterRead(it, st) }
                 lanTvPreviews.value = lanTvPreviews.value + (device.id to st)
                 recordLanTvRead(device.id, ok = true)
             }.onFailure { err ->
                 recordLanTvRead(device.id, ok = false)
                 android.util.Log.w("PearTube", "LanTv connect failed for ${device.name}: ${err.message}")
-                chromecastError.value = err.message ?: "Could not connect to ${device.name}."
+                if (lanTvSession.value?.device?.id == device.id) {
+                    chromecastError.value = err.message ?: "Could not connect to ${device.name}."
+                }
             }
         }
     }
@@ -4781,7 +4781,7 @@ class AppModel(private val app: Application) {
                 val active = lanTvSession.value ?: break
                 if (showTvsDialog.value) continue
                 LanTvCastClient.fetchState(active.device).onSuccess { st ->
-                    if (lanTvSession.value?.device?.id == active.device.id) lanTvSession.value = st
+                    lanTvSession.update { lanTvSessionAfterRead(it, st) }
                     recordLanTvRead(active.device.id, ok = true)
                 }.onFailure {
                     recordLanTvRead(active.device.id, ok = false)
@@ -4796,9 +4796,7 @@ class AppModel(private val app: Application) {
         if (active != null) {
             scope.launch {
                 LanTvCastClient.fetchState(active.device).onSuccess { st ->
-                    if (lanTvSession.value?.device?.id == active.device.id) {
-                        lanTvSession.value = st
-                    }
+                    lanTvSession.update { lanTvSessionAfterRead(it, st) }
                     lanTvPreviews.value = lanTvPreviews.value + (active.device.id to st)
                     recordLanTvRead(active.device.id, ok = true)
                 }.onFailure {
@@ -4895,9 +4893,7 @@ class AppModel(private val app: Application) {
                 volume = volume,
                 muted = muted,
             ).onSuccess { st ->
-                if (lanTvSession.value?.device?.id == active.device.id) {
-                    lanTvSession.value = st
-                }
+                lanTvSession.update { lanTvSessionAfterRead(it, st) }
                 lanTvPreviews.value = lanTvPreviews.value + (active.device.id to st)
                 recordLanTvRead(active.device.id, ok = true)
             }.onFailure { err ->

@@ -59,6 +59,13 @@ data class LanTvReach(val deviceId: String? = null, val misses: Int = 0) {
     }
 }
 
+/**
+ * A LAN TV state read replaces the remote's session only while that TV is still the connected one, so a slow
+ * answer from a TV the user left (or disconnected) never replaces the current session.
+ */
+fun lanTvSessionAfterRead(current: LanTvCastSession?, read: LanTvCastSession): LanTvCastSession? =
+    if (current?.device?.id == read.device.id) read else current
+
 /** Where a skip of [deltaMs] from the position the remote shows lands, kept inside the media. */
 internal fun castSkipTarget(shownMs: Long, deltaMs: Long, durationMs: Long): Long {
     val target = (shownMs + deltaMs).coerceAtLeast(0L)

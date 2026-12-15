@@ -1,5 +1,6 @@
 package com.peartube.app
 
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
@@ -41,6 +42,28 @@ class LanTvReachTest {
         assertFalse(reach.unreachable)
         // A late success from the old TV does not hide misses on the new one either.
         assertTrue(reach.read("living-room", ok = true).read("bedroom", ok = false).unreachable)
+    }
+
+    private fun afterRead(current: LanTvCastSession?, read: LanTvCastSession): LanTvCastSession? {
+        val file = runCatching { Class.forName("com.peartube.app.CastRemoteFeedbackKt") }.getOrNull()
+        assertNotNull("the remote checks which TV a state read came from", file)
+        val method = file!!.getMethod("lanTvSessionAfterRead", LanTvCastSession::class.java, LanTvCastSession::class.java)
+        return method.invoke(null, current, read) as LanTvCastSession?
+    }
+
+    @Test
+    fun aLateReadFromTheTvTheUserLeftDoesNotReplaceTheNewSession() {
+        val livingRoom = LanTvCastDevice(id = "living-room", name = "Living room", host = "192.0.2.10", port = 8080)
+        val bedroom = LanTvCastDevice(id = "bedroom", name = "Bedroom", host = "192.0.2.11", port = 8080)
+        // The user selects the living room TV, then the bedroom TV before the living room TV answers.
+        val connected = LanTvCastSession(device = bedroom)
+        val lateLivingRoom = LanTvCastSession(device = livingRoom, title = "Old show", playing = true)
+        assertEquals(connected, afterRead(connected, lateLivingRoom))
+        // After a disconnect, a late answer does not reconnect the TV.
+        assertEquals(null, afterRead(null, lateLivingRoom))
+        // The bedroom TV's own answer does replace its placeholder.
+        val bedroomState = LanTvCastSession(device = bedroom, title = "New show", playing = true)
+        assertEquals(bedroomState, afterRead(connected, bedroomState))
     }
 
     @Test

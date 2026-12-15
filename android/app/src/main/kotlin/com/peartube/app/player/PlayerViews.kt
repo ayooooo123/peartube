@@ -233,7 +233,7 @@ class PlayerHost(private val activity: Activity) {
     /**
      * Playback reached [positionMs], so a new frame may be on screen: read it back and look for
      * bars encoded into it. Frames drive this, never a clock; one read-back runs at a time, and
-     * none once [Letterbox.settled].
+     * only one frame in [Letterbox.SPARSE] once [Letterbox.settled] ([Letterbox.wantsFrame]).
      */
     fun shown(positionMs: Long) {
         val currentMode = when {
@@ -243,8 +243,8 @@ class PlayerHost(private val activity: Activity) {
             else -> VideoDisplayMode.Fullscreen
         }
         if (shouldSkipLetterboxSamplingForMode(currentMode, pipMode || activity.isInPictureInPictureMode)) return
-        if (positionMs == readPosition || reading || aspect <= 0f || letterbox.settled) return
         val current = views?.takeUnless { it.closing } ?: return
+        if (positionMs == readPosition || reading || aspect <= 0f || !letterbox.wantsFrame()) return
         readPosition = positionMs
         val bitmap = sample ?: Bitmap.createBitmap(SAMPLE, SAMPLE, Bitmap.Config.ARGB_8888).also {
             sample = it

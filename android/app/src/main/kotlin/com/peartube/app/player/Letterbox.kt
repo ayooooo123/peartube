@@ -17,9 +17,11 @@ internal data class Crop(val left: Float, val top: Float, val right: Float, val 
  * skipped, and nothing is cut until [AGREE] different bright frames are in, so a logo on black
  * or a paused frame cannot set it. No clock: frames drive it.
  *
- * Each read-back costs a GPU copy of a full video frame, so reads stop once the answer holds:
- * [settled] after [STABLE] more different bright frames leave the area as it is, or after
- * [MAX_SAMPLES] frames of any kind. A scene that opens up after that keeps the cut.
+ * Each read-back costs a GPU copy of a full video frame, so reads thin out once the answer
+ * holds: [settled] after [STABLE] more different bright frames leave the area as it is, or after
+ * [MAX_SAMPLES] frames of any kind. From then on [wantsFrame] asks for one shown frame in
+ * [SPARSE]. A dark opening scene can read like bars at its edges; a later scene that lights them
+ * still widens the area, a few seconds late, so a dark intro never crops the whole video.
  */
 internal class Letterbox {
     private var width = 0
@@ -30,15 +32,25 @@ internal class Letterbox {
     private var samples = 0
     // Different bright frames since the lit area last grew.
     private var quiet = 0
+    // Shown frames passed over since the last read once settled.
+    private var passed = 0
     // Everything lit so far, in sample pixels, inclusive; empty while right < 0.
     private var left = 0
     private var top = 0
     private var right = -1
     private var bottom = -1
 
-    /** True when more frames would not change the result: stop reading frames back. */
+    /** True when more frames are unlikely to change the result: read only one frame in [SPARSE]. */
     val settled: Boolean
         get() = samples >= MAX_SAMPLES || (bright >= AGREE && quiet >= STABLE)
+
+    /** Whether to read the newly shown frame back: every frame until [settled], then one in [SPARSE]. */
+    fun wantsFrame(): Boolean {
+        if (!settled) return true
+        if (++passed < SPARSE) return false
+        passed = 0
+        return true
+    }
 
     fun reset() {
         width = 0
@@ -46,6 +58,7 @@ internal class Letterbox {
         bright = 0
         samples = 0
         quiet = 0
+        passed = 0
         right = -1
         bottom = -1
     }
@@ -133,9 +146,11 @@ internal class Letterbox {
         const val CHANGED = 2
         /** Different bright frames seen before anything is cut. */
         const val AGREE = 6
-        /** Different bright frames that leave the area as it is before reads stop. */
+        /** Different bright frames that leave the area as it is before reads thin out. */
         const val STABLE = 12
-        /** Frames read, bright or not, before reads stop anyway (a minute at four a second). */
+        /** Frames read, bright or not, before reads thin out anyway (a minute at four a second). */
         const val MAX_SAMPLES = 240
+        /** Once settled, one shown frame in this many is read back (one each 5 s at four a second). */
+        const val SPARSE = 20
     }
 }

@@ -147,8 +147,13 @@ export async function createChannel(ctx) {
   ctx.replication.registerTopic(channel.discoveryKey, primaryScope)
   let channelHasEntries = false
   if (!isGuest) {
-    // The genesis writer founded it, also when the record kept the channel of an earlier seed (first launch).
-    if (channel.bootstrap.writable) ctx.identity.markFounded(primaryKey)
+    // The active identity's genesis writer founded it, also over an earlier seed's channel (first launch). An older
+    // channel whose genesis key is still in the store must not take the record from the active identity.
+    if (
+      channel.bootstrap.writable &&
+      (!ctx.identity.foundedKey() || ctx.identity.idVault?.channelKey === primaryKey)
+    )
+      ctx.identity.markFounded(primaryKey)
     if (ctx.identity.isDirty()) {
       try {
         ctx.identity.saveIdentity()

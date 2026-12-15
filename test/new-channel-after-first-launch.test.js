@@ -12,6 +12,14 @@ import { deriveIdentity } from '../src/mnemonic.js'
 
 const PHRASE = 'legal winner thank year wave sausage worth useful legal winner thank yellow'
 const { channelKey } = deriveIdentity(PHRASE)
+const WATCH_KEY = 'watch:imdb:tt0894001'
+const watch = (positionMs) => ({
+  key: 'imdb:tt0894001',
+  id: 'imdb:tt0894001',
+  positionMs,
+  durationMs: 600_000,
+  updatedAt: 1_700_000_000_000 + positionMs
+})
 
 const dirs = []
 after(() => {
@@ -26,12 +34,21 @@ const within = (promise, ms, what) =>
     )
   ])
 
-// First launch (no phrase), then "Create channel" with the phrase, as AppModel.confirmNewChannelPhraseAndStart does.
-async function createChannelAfterFirstLaunch() {
+async function save(node, id, title) {
+  const op = await node.put({ id, title }, Readable.from([Buffer.alloc(1000, 7)]))
+  await within(node.append(op, { unadmittedWaitMs: 500 }), 10_000, 'the write')
+}
+
+// First launch (no phrase), optionally saving an item, then "Create channel" with the phrase, as
+// AppModel.confirmNewChannelPhraseAndStart does. Returns the store and the first launch's channel; `use` runs on the
+// node "Create channel" opened.
+async function createChannelAfterFirstLaunch({ firstSave = null, use = null } = {}) {
   const storage = mkdtempSync(join(tmpdir(), 'peartube-new-channel-'))
   dirs.push(storage)
   const first = await createNode({ storage, bootstrap: [] })
-  assert.notEqual(first.status().channel, channelKey)
+  const firstChannel = first.status().channel
+  assert.notEqual(firstChannel, channelKey)
+  if (firstSave) await save(first, firstSave.id, firstSave.title)
   await first.close()
 
   const created = await createNode({
@@ -49,10 +66,11 @@ async function createChannelAfterFirstLaunch() {
       'Create opens the channel as its genesis writer'
     )
     await within(created.claimWithMnemonic(PHRASE, { alias: 'Phone' }), 10_000, 'the device claim')
+    if (use) await use(created)
   } finally {
     await created.close()
   }
-  return storage
+  return { storage, firstChannel }
 }
 
 async function assertWritable(storage) {
@@ -67,11 +85,7 @@ async function assertWritable(storage) {
       channelKey,
       'the next start opens it as its genesis writer again'
     )
-    const op = await node.put(
-      { id: 'yt:newchannel1:s01e01', title: 'First save' },
-      Readable.from([Buffer.alloc(1000, 7)])
-    )
-    await within(node.append(op, { unadmittedWaitMs: 500 }), 10_000, 'the write')
+    await save(node, 'yt:newchannel1:s01e01', 'First save')
     const [hit] = await node.search('yt:newchannel1:s01e01')
     assert.equal(hit?.title, 'First save', 'the write landed in the library')
   } finally {
@@ -79,13 +93,69 @@ async function assertWritable(storage) {
   }
 }
 
+function readIdentity(storage) {
+  return JSON.parse(readFileSync(join(storage, 'identity.json'), 'utf8'))
+}
+
 test('a channel created after the first launch stays writable on the next start and takes a write', async () => {
-  const storage = await createChannelAfterFirstLaunch()
-  assertFounded(storage, channelKey)
+  const { storage } = await createChannelAfterFirstLaunch()
+  assert.equal(
+    readIdentity(storage).founded,
+    channelKey,
+    'identity.json records the channel this device founded'
+  )
   await assertWritable(storage)
 })
 
-function assertFounded(storage, key) {
-  const { founded } = JSON.parse(readFileSync(join(storage, 'identity.json'), 'utf8'))
-  assert.equal(founded, key, 'identity.json records the channel this device founded')
-}
+test('Create channel founds the account too, so device sync takes writes now and on the next start', async () => {
+  const { storage } = await createChannelAfterFirstLaunch({
+    use: async (created) => {
+      // Offline (no peers), only the account's genesis writer can index a write.
+      await assert.doesNotReject(
+        within(created.accountPut(WATCH_KEY, watch(1_000)), 10_000, 'the account write'),
+        'this device founded the account, so it indexes its own write'
+      )
+      assert.equal((await created.accountGet(WATCH_KEY))?.value.positionMs, 1_000)
+    }
+  })
+  const node = await createNode({ storage, bootstrap: [], tracker: channelKey })
+  try {
+    assert.equal((await node.accountGet(WATCH_KEY))?.value.positionMs, 1_000)
+    await assert.doesNotReject(
+      within(node.accountPut(WATCH_KEY, watch(2_000)), 10_000, 'the next account write')
+    )
+    assert.equal((await node.accountGet(WATCH_KEY))?.value.positionMs, 2_000)
+  } finally {
+    await node.close()
+  }
+})
+
+test('Create channel keeps the first launch channel as a source for the local library import', async () => {
+  const id = 'yt:firstlaunch1:s01e01'
+  const { storage, firstChannel } = await createChannelAfterFirstLaunch({
+    firstSave: { id, title: 'Saved on first launch' },
+    use: async (created) => {
+      const res = await created.migrateLocalLibrary()
+      assert.equal(res.failed, 0, res.errors.join('; '))
+      const [hit] = await created.search(id)
+      assert.equal(hit?.title, 'Saved on first launch', 'the first launch item moved over')
+    }
+  })
+  assert.deepEqual(readIdentity(storage).formerFounded, [firstChannel])
+})
+
+test('opening an older channel of this store keeps the founded record of the active identity', async () => {
+  const { storage, firstChannel } = await createChannelAfterFirstLaunch()
+  const node = await createNode({ storage, bootstrap: [], tracker: firstChannel })
+  try {
+    assert.equal(node.status().channel, firstChannel)
+    assert.equal(
+      (await node.identity()).accessUri,
+      undefined,
+      'no subscriber pass from the active seed for a channel of another seed'
+    )
+  } finally {
+    await node.close()
+  }
+  assert.equal(readIdentity(storage).founded, channelKey)
+})

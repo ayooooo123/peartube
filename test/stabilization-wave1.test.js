@@ -1136,6 +1136,7 @@ test('JS #6: migrateLocalLibrary does not delete ghost source or write marker wh
     life: { closing: false },
     identity: {
       foundedKey: () => '',
+      formerFoundedKeys: () => [],
       isVaultLocked: () => false,
       idVault: { channelKey: activeNode.status().channel }
     },
@@ -1214,6 +1215,7 @@ test('JS #6: migration propagates bee.update() failure, founded-key lookup failu
       life: { closing: false },
       identity: {
         foundedKey: () => '',
+        formerFoundedKeys: () => [],
         isVaultLocked: () => false,
         idVault: { channelKey: activeKey }
       },

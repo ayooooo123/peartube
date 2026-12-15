@@ -1412,26 +1412,31 @@ export async function createBlobs(ctx) {
             warmFull.delete(tag)
           }
         }
-        const openSession = blobCores.get(entry.blobs)
-        blobCores.delete(entry.blobs)
-        if (openSession) await openSession.close().catch(() => {})
-        if (ctx.life.closing || (await hasLiveBlobReference(entry.blobs, null))) return
-        ctx.net.leaveContent(entry.blobs)
-        retiredOwned.add(entry.blobs)
-        await dropOwned(entry.blobs)
-        const victim = ctx.storage.store.get({
-          key: b4a.from(entry.blobs, 'hex'),
-          active: false,
-          createIfMissing: false
+        const blobsKey = b4a.from(entry.blobs, 'hex')
+        const purged = await ctx.replication.withCoreHeld(blobsKey, async () => {
+          const openSession = blobCores.get(entry.blobs)
+          blobCores.delete(entry.blobs)
+          if (openSession) await openSession.close().catch(() => {})
+          if (ctx.life.closing || (await hasLiveBlobReference(entry.blobs, null))) return false
+          ctx.net.leaveContent(entry.blobs)
+          retiredOwned.add(entry.blobs)
+          await dropOwned(entry.blobs)
+          const victim = ctx.storage.store.get({
+            key: blobsKey,
+            active: false,
+            createIfMissing: false
+          })
+          try {
+            await victim.ready()
+            await victim.purge()
+          } catch (err) {
+            if (err?.code !== 'STORAGE_EMPTY') throw err
+          } finally {
+            await victim.close().catch(() => {})
+          }
+          return true
         })
-        try {
-          await victim.ready()
-          await victim.purge()
-        } catch (err) {
-          if (err?.code !== 'STORAGE_EMPTY') throw err
-        } finally {
-          await victim.close().catch(() => {})
-        }
+        if (!purged) return
         const beaconDisc = await ctx.storage.coreStorage
           .getAlias({
             name: `hiverelay-beacon-${entry.blobs.slice(0, 16)}`,

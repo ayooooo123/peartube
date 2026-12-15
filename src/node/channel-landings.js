@@ -68,8 +68,13 @@ export function createLandingTracker(ctx, { isWorklet = false } = {}) {
         closeWhenWhole(rec.hex)
         continue
       }
-      await dropLanding(rec.hex)
-      await ctx.storage.store.purge(b4a.from(rec.hex, 'hex'), { force: true }).catch(() => {})
+      const key = b4a.from(rec.hex, 'hex')
+      await ctx.replication
+        .withCoreHeld(key, async () => {
+          await dropLanding(rec.hex)
+          await ctx.storage.store.purge(key, { force: true })
+        })
+        .catch(() => {})
     }
   }
 

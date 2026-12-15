@@ -4296,6 +4296,10 @@ function pump () {
         buf: ab,
         byteLen: n
       }, [ab])
+    } else if (code === ABI.step.doviP5Params) {
+      const { ab, len: n } = copyPooledSlice([], ptr, len)
+      const exact = n === ab.byteLength ? ab : ab.slice(0, n)
+      self.postMessage({ type: 'doviP5', seq, buf: exact }, [exact])
     } else if (code === ABI.step.mseAudioInit) {
       const { ab, len: n } = copyPooledSlice([], ptr, len)
       const exact = n === ab.byteLength ? ab : ab.slice(0, n)

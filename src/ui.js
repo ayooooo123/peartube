@@ -587,6 +587,7 @@ export const page = `<!doctype html>
   #pBackdrop { position: absolute; inset: -32px; background: center / cover no-repeat; filter: blur(28px) brightness(.36); transform: scale(1.06); opacity: 0; transition: opacity .35s ease; pointer-events: none; }
   #pBackdrop.vis { opacity: 1; }
   #pVideo, #pGlCanvas, #pCanvas { position: relative; z-index: 1; max-width: 100%; max-height: 100%; width: 100%; height: 100%; object-fit: contain; display: none; }
+  #pDoviCanvas { position: absolute; z-index: 1; inset: 0; width: 100%; height: 100%; object-fit: contain; display: none; pointer-events: none; }
   #pSubCanvas { position: absolute; z-index: 2; inset: 0; width: 100%; height: 100%; object-fit: contain; pointer-events: none; }
   #pSubText { position: absolute; z-index: 2; left: 8%; right: 8%; bottom: 13%; text-align: center; font-size: clamp(16px, 2.2vw, 28px); font-weight: 600; color: var(--on-media); text-shadow: 0 2px 6px #000, 0 0 3px #000, 1px 1px 0 #000, -1px -1px 0 #000; white-space: pre-wrap; pointer-events: none; }
   @keyframes pSpin { to { transform: rotate(360deg); } }
@@ -1964,6 +1965,7 @@ export const page = `<!doctype html>
   <div class="p-stage" id="pStage">
     <div id="pBackdrop"></div>
     <video id="pVideo" muted playsinline></video>
+    <canvas id="pDoviCanvas"></canvas>
     <canvas id="pGlCanvas"></canvas>
     <canvas id="pCanvas"></canvas>
     <canvas id="pSubCanvas"></canvas>
@@ -11538,6 +11540,323 @@ function getYuvGl () {
   return yuvGl
 }
 
+// Dolby Vision profile 5 colour pass. Profile 5 has no compatible base layer: the HEVC picture holds reshaped
+// IPT-PQ-c2 codes. The worker hands the stream to MSE as plain HEVC tagged BT.601 full range and sends each frame's
+// RPU parameters (layout: web/src/dovi_p5.rs). This pass inverts the carrier matrix to recover the codes, then follows
+// libplacebo 7.360 (pl_shader_dovi_reshape, the DV decode in pl_shader_decode_color, and pl_shader_color_map_ex with
+// bt2390 tone mapping in IPT) to SDR BT.709 sRGB. doviP5Shade is the same math in JS for tests.
+const DOVI_P5_HEADER = 28
+const DOVI_P5_COMP = 234
+const DOVI_P5_LEN = DOVI_P5_HEADER + 3 * DOVI_P5_COMP
+const DOVI_PQ_M1 = 2610 / 16384
+const DOVI_PQ_M2 = 2523 / 4096 * 128
+const DOVI_PQ_C1 = 3424 / 4096
+const DOVI_PQ_C2 = 2413 / 4096 * 32
+const DOVI_PQ_C3 = 2392 / 4096 * 32
+// Row-major 3x3 matrices. DOVI_LMS2RGB is libplacebo's dovi_lms2rgb; the IPT matrices are pl_ipt_lms2ipt and
+// pl_ipt_ipt2lms; RGB2020_LMS is pl_ipt_rgb2lms(BT.2020) and LMS_RGB709 is pl_ipt_lms2rgb(BT.709).
+const DOVI_LMS2RGB = [3.06441879, -2.16597676, 0.10155818, -0.65612108, 1.78554118, -0.12943749, 0.01736321, -0.04725154, 1.03004253]
+const DOVI_RGB2020_LMS = [0.412036387, 0.523911912, 0.0640549816, 0.166660219, 0.720395213, 0.112946123, 0.0241123586, 0.0754749628, 0.900407937]
+const DOVI_LMS_RGB709 = [6.17353266, -5.32089882, 0.147354885, -1.32403191, 2.56026977, -0.236238618, -0.0115983879, -0.264921447, 1.27652634]
+const DOVI_LMS2IPT = [0.4, 0.4, 0.2, 4.455, -4.851, 0.396, 0.8056, 0.3572, -1.1628]
+const DOVI_IPT2LMS = [1, 0.0975689, 0.205226, 1, -0.113876, 0.133217, 1, 0.0326151, -0.676887]
+// Carrier tag: BT.601 full range, chroma centred at 2^(n-1) / (2^n - 1).
+const DOVI_CARRIER_KR = 0.299
+const DOVI_CARRIER_KB = 0.114
+const DOVI_CARRIER_MID = 512 / 1023
+
+function doviPqEotf (x) {
+  const p = Math.pow(Math.max(x, 0), 1 / DOVI_PQ_M2)
+  return Math.pow(Math.max(p - DOVI_PQ_C1, 0) / (DOVI_PQ_C2 - DOVI_PQ_C3 * p), 1 / DOVI_PQ_M1)
+}
+function doviPqOetf (y) {
+  const p = Math.pow(Math.max(y, 0), DOVI_PQ_M1)
+  return Math.pow((DOVI_PQ_C1 + DOVI_PQ_C2 * p) / (1 + DOVI_PQ_C3 * p), DOVI_PQ_M2)
+}
+function doviMul (m, v) {
+  return [m[0] * v[0] + m[1] * v[1] + m[2] * v[2], m[3] * v[0] + m[4] * v[1] + m[5] * v[2], m[6] * v[0] + m[7] * v[1] + m[8] * v[2]]
+}
+function doviMatMul (a, b) {
+  const o = new Array(9)
+  for (let r = 0; r < 3; r++) for (let c = 0; c < 3; c++) o[r * 3 + c] = a[r * 3] * b[c] + a[r * 3 + 1] * b[3 + c] + a[r * 3 + 2] * b[6 + c]
+  return o
+}
+
+// Worker message layout (f64): [setCount, frameCount, setCount x DOVI_P5_LEN params, frameCount x (ptsSecs, setIndex)].
+function doviP5Parse (buf) {
+  if (!buf || buf.byteLength < 16 || buf.byteLength % 8) return null
+  const f = new Float64Array(buf)
+  const nSets = f[0]
+  const nFrames = f[1]
+  if (!(nSets > 0) || !(nFrames > 0) || f.length !== 2 + nSets * DOVI_P5_LEN + nFrames * 2) return null
+  const sets = []
+  for (let i = 0; i < nSets; i++) sets.push(Float32Array.from(f.subarray(2 + i * DOVI_P5_LEN, 2 + (i + 1) * DOVI_P5_LEN)))
+  const frames = []
+  const at = 2 + nSets * DOVI_P5_LEN
+  for (let j = 0; j < nFrames; j++) {
+    const set = sets[f[at + j * 2 + 1]]
+    if (set) frames.push({ pts: f[at + j * 2], set })
+  }
+  return frames
+}
+
+// Shader inputs for one parameter set: reshape tables, colour matrices, and bt2390 constants (pl_tone_map_params_infer).
+function doviP5Uniforms (params) {
+  const piv = new Float32Array(24).fill(1e9)
+  const rng = new Float32Array(6)
+  const coef = new Float32Array(96)
+  const mmr = new Float32Array(576)
+  for (let c = 0; c < 3; c++) {
+    const b = DOVI_P5_HEADER + c * DOVI_P5_COMP
+    const n = params[b]
+    if (n >= 2) {
+      for (let i = 1; i < n - 1; i++) piv[c * 8 + i - 1] = params[b + i + 1]
+      rng[c * 2] = params[b + 1]
+      rng[c * 2 + 1] = params[b + n]
+      coef.set(params.subarray(b + 10, b + 42), c * 32)
+      mmr.set(params.subarray(b + 42, b + 234), c * 192)
+    } else {
+      rng[c * 2 + 1] = 1
+      coef[c * 32 + 1] = 1
+    }
+  }
+  const pq = nits => doviPqOetf(nits / 10000)
+  const inMin = pq(1e-6)
+  let inMax = params[23] > 0 ? params[23] : params[22]
+  if (!(inMax > 0)) inMax = 1
+  let outMax = pq(203)
+  const outMin = pq(0.203)
+  inMax = Math.max(inMax, Math.min(outMax, pq(100)))
+  outMax = Math.min(outMax, inMax)
+  const span = inMax - inMin
+  const minL = (outMin - inMin) / span
+  const maxL = (outMax - inMin) / span
+  const bp = minL > 0 ? Math.min(1 / minL, 4) : 4
+  const gain = maxL < 1 ? 1 / (1 + minL / maxL * Math.pow(1 - maxL, bp)) : 1
+  return {
+    piv,
+    rng,
+    coef,
+    mmr,
+    nl: Array.from(params.subarray(0, 9)),
+    off: Array.from(params.subarray(9, 12)),
+    lms2rgb: doviMatMul(DOVI_LMS2RGB, Array.from(params.subarray(12, 21))),
+    scale: params[25] || 1,
+    tone: [inMin, inMax, outMin, outMax],
+    knee: [minL, maxL, 2 * maxL - 1, bp],
+    gain
+  }
+}
+
+function doviP5ToneMap (u, x) {
+  const [inMin, inMax, outMin, outMax] = u.tone
+  const [minL, maxL, ks, bp] = u.knee
+  x = (Math.min(Math.max(x, inMin), inMax) - inMin) / (inMax - inMin)
+  if (ks < 1 && x >= ks) {
+    const t = (x - ks) / (1 - ks)
+    const t2 = t * t
+    const t3 = t2 * t
+    x = (2 * t3 - 3 * t2 + 1) * ks + (t3 - 2 * t2 + t) * (1 - ks) + (-2 * t3 + 3 * t2) * maxL
+  }
+  if (x < 1) {
+    x += minL * Math.pow(1 - x, bp)
+    x = u.gain * (x - minL) + minL
+  }
+  return Math.min(Math.max(x * (inMax - inMin) + inMin, outMin), outMax)
+}
+
+function doviP5Reshape (u, c, sig) {
+  const s = sig[c]
+  let i = 0
+  for (let k = 0; k < 8; k++) if (s >= u.piv[c * 8 + k]) i++
+  const k = c * 32 + i * 4
+  let v
+  if (u.coef[k + 3] === 0) {
+    v = (u.coef[k + 2] * s + u.coef[k + 1]) * s + u.coef[k]
+  } else {
+    const m = c * 192 + u.coef[k + 1] * 4
+    const x = [sig[0] * sig[1], sig[0] * sig[2], sig[1] * sig[2], sig[0] * sig[1] * sig[2]]
+    v = u.coef[k]
+    for (let o = 0; o < u.coef[k + 3]; o++) {
+      const at = m + o * 8
+      const p = o + 1
+      for (let j = 0; j < 3; j++) v += u.mmr[at + j] * Math.pow(sig[j], p)
+      for (let j = 0; j < 4; j++) v += u.mmr[at + 4 + j] * Math.pow(x[j], p)
+    }
+  }
+  return Math.min(Math.max(v, u.rng[c * 2]), u.rng[c * 2 + 1])
+}
+
+// One pixel: carrier RGB as the browser decodes it (0..1) to display sRGB (0..1). Mirrors DOVI_P5_FS line by line.
+function doviP5Shade (u, rgb) {
+  const y = DOVI_CARRIER_KR * rgb[0] + (1 - DOVI_CARRIER_KR - DOVI_CARRIER_KB) * rgb[1] + DOVI_CARRIER_KB * rgb[2]
+  const code = [y, (rgb[2] - y) / (2 - 2 * DOVI_CARRIER_KB) + DOVI_CARRIER_MID, (rgb[0] - y) / (2 - 2 * DOVI_CARRIER_KR) + DOVI_CARRIER_MID]
+  const sig = code.map(v => Math.min(Math.max(v * u.scale, 0), 1))
+  const shaped = [doviP5Reshape(u, 0, sig), doviP5Reshape(u, 1, sig), doviP5Reshape(u, 2, sig)]
+  const lms = doviMul(u.nl, shaped.map((v, i) => v - u.off[i])).map(doviPqEotf)
+  const lin = doviMul(u.lms2rgb, lms).map(v => Math.max(v, 0) * 10000 / 203)
+  const ipt = doviMul(DOVI_LMS2IPT, doviMul(DOVI_RGB2020_LMS, lin).map(v => doviPqOetf(v * 203 / 10000)))
+  const i0 = ipt[0]
+  const i1 = doviP5ToneMap(u, i0)
+  const h0 = ((i0 - 6) * i0 + 9) * i0
+  const h1 = ((i1 - 6) * i1 + 9) * i1
+  const k = Math.min(i0 / i1, h1 / h0)
+  const lms2 = doviMul(DOVI_IPT2LMS, [i1, ipt[1] * k, ipt[2] * k]).map(v => doviPqEotf(v) * 10000 / 203)
+  return doviMul(DOVI_LMS_RGB709, lms2).map(v => {
+    v = Math.max((v - 0.001) / 0.999, 0)
+    return Math.min(v <= 0.0031308 ? 12.92 * v : 1.055 * Math.pow(v, 1 / 2.4) - 0.055, 1)
+  })
+}
+
+const doviGlMat = m => 'mat3(' + [0, 3, 6, 1, 4, 7, 2, 5, 8].map(i => m[i].toFixed(10)).join(',') + ')'
+const DOVI_P5_FS = [
+  '#version 300 es',
+  'precision highp float;in vec2 v_uv;out vec4 o;uniform sampler2D u_tex;uniform float u_scale;',
+  'uniform vec4 u_piv[6];uniform vec2 u_rng[3];uniform vec4 u_coef[24];uniform vec4 u_mmr[144];',
+  'uniform mat3 u_nl;uniform vec3 u_off;uniform mat3 u_lms2rgb;uniform vec4 u_tone;uniform vec4 u_knee;uniform float u_gain;',
+  'const float M1=' + DOVI_PQ_M1.toFixed(10) + ',M2=' + DOVI_PQ_M2.toFixed(10) + ',C1=' + DOVI_PQ_C1.toFixed(10) + ',C2=' + DOVI_PQ_C2.toFixed(10) + ',C3=' + DOVI_PQ_C3.toFixed(10) + ';',
+  'vec3 eotf(vec3 x){x=pow(max(x,0.0),vec3(1.0/M2));return pow(max(x-C1,0.0)/(C2-C3*x),vec3(1.0/M1));}',
+  'vec3 oetf(vec3 y){y=pow(max(y,0.0),vec3(M1));return pow((C1+C2*y)/(1.0+C3*y),vec3(M2));}',
+  'float reshape(int c,vec3 sig){float s=sig[c];',
+  'int i=int(dot(vec4(greaterThanEqual(vec4(s),u_piv[2*c])),vec4(1.0))+dot(vec4(greaterThanEqual(vec4(s),u_piv[2*c+1])),vec4(1.0)));',
+  'vec4 k=u_coef[c*8+i];float v;',
+  'if(k.w==0.0){v=(k.z*s+k.y)*s+k.x;}else{int m=c*48+int(k.y);vec4 x=vec4(sig.x*sig.y,sig.x*sig.z,sig.y*sig.z,sig.x*sig.y*sig.z);',
+  'v=k.x+dot(u_mmr[m].xyz,sig)+dot(u_mmr[m+1],x);',
+  'if(k.w>=2.0){v+=dot(u_mmr[m+2].xyz,sig*sig)+dot(u_mmr[m+3],x*x);}',
+  'if(k.w>=3.0){v+=dot(u_mmr[m+4].xyz,sig*sig*sig)+dot(u_mmr[m+5],x*x*x);}}',
+  'return clamp(v,u_rng[c].x,u_rng[c].y);}',
+  'float tone(float x){x=(clamp(x,u_tone.x,u_tone.y)-u_tone.x)/(u_tone.y-u_tone.x);float ks=u_knee.z;',
+  'if(ks<1.0&&x>=ks){float t=(x-ks)/(1.0-ks);float t2=t*t;float t3=t2*t;x=(2.0*t3-3.0*t2+1.0)*ks+(t3-2.0*t2+t)*(1.0-ks)+(-2.0*t3+3.0*t2)*u_knee.y;}',
+  'if(x<1.0){x+=u_knee.x*pow(1.0-x,u_knee.w);x=u_gain*(x-u_knee.x)+u_knee.x;}',
+  'return clamp(x*(u_tone.y-u_tone.x)+u_tone.x,u_tone.z,u_tone.w);}',
+  'void main(){vec3 c=texture(u_tex,v_uv).rgb;',
+  'float y=dot(c,vec3(' + DOVI_CARRIER_KR + ',' + (1 - DOVI_CARRIER_KR - DOVI_CARRIER_KB).toFixed(10) + ',' + DOVI_CARRIER_KB + '));',
+  'vec3 sig=clamp(vec3(y,(c.b-y)/' + (2 - 2 * DOVI_CARRIER_KB).toFixed(10) + '+' + DOVI_CARRIER_MID.toFixed(10) + ',(c.r-y)/' + (2 - 2 * DOVI_CARRIER_KR).toFixed(10) + '+' + DOVI_CARRIER_MID.toFixed(10) + ')*u_scale,0.0,1.0);',
+  'vec3 lms=eotf(u_nl*(vec3(reshape(0,sig),reshape(1,sig),reshape(2,sig))-u_off));',
+  'vec3 lin=max(u_lms2rgb*lms,0.0)*(10000.0/203.0);',
+  'vec3 ipt=' + doviGlMat(DOVI_LMS2IPT) + '*oetf(' + doviGlMat(DOVI_RGB2020_LMS) + '*lin*(203.0/10000.0));',
+  'float i0=ipt.x;float i1=tone(i0);vec2 h=vec2(i0,i1);h=((h-6.0)*h+9.0)*h;ipt.yz*=min(i0/i1,h.y/h.x);ipt.x=i1;',
+  'vec3 rgb=' + doviGlMat(DOVI_LMS_RGB709) + '*(eotf(' + doviGlMat(DOVI_IPT2LMS) + '*ipt)*(10000.0/203.0));',
+  'rgb=max((rgb-0.001)/0.999,0.0);',
+  'o=vec4(min(mix(12.92*rgb,1.055*pow(rgb,vec3(1.0/2.4))-0.055,step(vec3(0.0031308),rgb)),1.0),1.0);}'
+].join(String.fromCharCode(10))
+
+// Draws each presented MSE frame through DOVI_P5_FS, keyed by requestVideoFrameCallback mediaTime.
+function createDoviP5 (video, canvas) {
+  if (typeof video.requestVideoFrameCallback !== 'function') return null
+  const gl = canvas.getContext('webgl2', { alpha: false, antialias: false, depth: false, stencil: false, preserveDrawingBuffer: false })
+  if (!gl) return null
+  const compile = (type, src) => {
+    const s = gl.createShader(type)
+    gl.shaderSource(s, src)
+    gl.compileShader(s)
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error('dovi shader: ' + gl.getShaderInfoLog(s))
+    return s
+  }
+  const prog = gl.createProgram()
+  gl.attachShader(prog, compile(gl.VERTEX_SHADER, '#version 300 es' + String.fromCharCode(10) + 'in vec2 a_pos;out vec2 v_uv;void main(){v_uv=vec2(a_pos.x*0.5+0.5,0.5-a_pos.y*0.5);gl_Position=vec4(a_pos,0.0,1.0);}'))
+  gl.attachShader(prog, compile(gl.FRAGMENT_SHADER, DOVI_P5_FS))
+  gl.linkProgram(prog)
+  if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error('dovi link: ' + gl.getProgramInfoLog(prog))
+  gl.useProgram(prog)
+  const quad = gl.createBuffer()
+  gl.bindBuffer(gl.ARRAY_BUFFER, quad)
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW)
+  const aPos = gl.getAttribLocation(prog, 'a_pos')
+  gl.enableVertexAttribArray(aPos)
+  gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 0, 0)
+  const tex = gl.createTexture()
+  gl.activeTexture(gl.TEXTURE0)
+  gl.bindTexture(gl.TEXTURE_2D, tex)
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR)
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR)
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
+  const loc = {}
+  for (const n of ['u_tex', 'u_scale', 'u_piv', 'u_rng', 'u_coef', 'u_mmr', 'u_nl', 'u_off', 'u_lms2rgb', 'u_tone', 'u_knee', 'u_gain']) loc[n] = gl.getUniformLocation(prog, n)
+  gl.uniform1i(loc.u_tex, 0)
+  const uniformsOf = new WeakMap()
+  let frames = []
+  let bound = null
+  let cb = 0
+  let lastTime = -1
+  const pick = t => {
+    let lo = 0
+    let hi = frames.length - 1
+    if (hi < 0 || t < frames[0].pts - 0.001) return null
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1
+      if (frames[mid].pts <= t + 0.001) lo = mid
+      else hi = mid - 1
+    }
+    return frames[lo].set
+  }
+  const bind = set => {
+    let u = uniformsOf.get(set)
+    if (!u) { u = doviP5Uniforms(set); uniformsOf.set(set, u) }
+    if (u === bound) return
+    bound = u
+    gl.uniform1f(loc.u_scale, u.scale)
+    gl.uniform4fv(loc.u_piv, u.piv)
+    gl.uniform2fv(loc.u_rng, u.rng)
+    gl.uniform4fv(loc.u_coef, u.coef)
+    gl.uniform4fv(loc.u_mmr, u.mmr)
+    gl.uniformMatrix3fv(loc.u_nl, true, u.nl)
+    gl.uniform3fv(loc.u_off, u.off)
+    gl.uniformMatrix3fv(loc.u_lms2rgb, true, u.lms2rgb)
+    gl.uniform4fv(loc.u_tone, u.tone)
+    gl.uniform4fv(loc.u_knee, u.knee)
+    gl.uniform1f(loc.u_gain, u.gain)
+  }
+  const draw = mediaTime => {
+    const set = pick(mediaTime)
+    const w = video.videoWidth
+    const h = video.videoHeight
+    if (!set || !w || !h) return false
+    if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h }
+    gl.viewport(0, 0, w, h)
+    bind(set)
+    // A float texture keeps the 10-bit carrier codes; an 8-bit upload bands the IPT signal.
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, gl.RGBA, gl.HALF_FLOAT, video)
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
+    lastTime = mediaTime
+    canvas.style.display = 'block'
+    return true
+  }
+  const onFrame = (now, meta) => {
+    cb = video.requestVideoFrameCallback(onFrame)
+    draw(meta.mediaTime)
+  }
+  cb = video.requestVideoFrameCallback(onFrame)
+  return {
+    ingest (buf) {
+      const add = doviP5Parse(buf)
+      if (!add || add.length === 0) return
+      add.sort((a, b) => a.pts - b.pts)
+      const lo = add[0].pts - 0.0005
+      const hi = add[add.length - 1].pts + 0.0005
+      const keepFrom = (video.currentTime || 0) - 30
+      frames = frames.filter(f => f.pts >= keepFrom && (f.pts < lo || f.pts > hi)).concat(add)
+      frames.sort((a, b) => a.pts - b.pts)
+    },
+    redraw () { return lastTime >= 0 && draw(lastTime) },
+    stop () {
+      if (cb) { try { video.cancelVideoFrameCallback(cb) } catch {} cb = 0 }
+      frames = []
+      bound = null
+      canvas.style.display = 'none'
+      gl.deleteTexture(tex)
+      gl.deleteBuffer(quad)
+      gl.deleteProgram(prog)
+    }
+  }
+}
+function stopDoviP5 (p) {
+  if (!p?.doviP5) return
+  p.doviP5.stop()
+  p.doviP5 = null
+}
+
 function audioOutTime (ctx) {
   if (!ctx) return 0
   const ts = ctx.getOutputTimestamp ? ctx.getOutputTimestamp() : null
@@ -12822,6 +13141,7 @@ function closePlayer (opts = {}) {
   p.mseNewStart = null
   p.mseNewEnd = null
   p.mseInFlightItem = null
+  stopDoviP5(p)
   for (const c of p.subCues) { c.closed = true; try { c.bitmap?.close?.() } catch {} }
   p.subCues.length = 0
   p.lastSubBmp = null
@@ -14722,6 +15042,7 @@ function openPlayer (entry, at = 0) {
     video.load()
     if (p.msUrl) { try { URL.revokeObjectURL(p.msUrl) } catch {} p.msUrl = '' }
     video.style.display = 'none'
+    stopDoviP5(p)
     ensureFallbackAudio()
     p.allowWebCodecs = Boolean(p.manifest?.webCodecs && p.webCodecsSupported)
     p.usingWebCodecs = p.allowWebCodecs
@@ -14849,6 +15170,7 @@ function openPlayer (entry, at = 0) {
         setupMse(p.startAt)
       } else {
         video.style.display = 'none'
+        stopDoviP5(p)
         if (p.msUrl) {
           video.pause()
           video.muted = true
@@ -14895,8 +15217,22 @@ function openPlayer (entry, at = 0) {
       p.useMseAudio = Boolean(p.useMse && p.mseAudioSupported && p.audioStream >= 0)
       updateBadge()
       seekTo(currentMediaTime(), { forceFull: true })
+    } else if (m.type === 'doviP5') {
+      if (!p.doviP5) {
+        try { p.doviP5 = createDoviP5(video, $('pDoviCanvas')) } catch (err) { console.warn('[peartube] dolby vision pass', err) }
+      }
+      p.doviP5AwaitParams = false
+      p.doviP5?.ingest(m.buf)
     } else if (m.type === 'mseInit' || m.type === 'mseSeg') {
-      if (m.type === 'mseInit') p.mseInitSentStream = p.videoStream
+      if (m.type === 'mseInit') {
+        p.mseInitSentStream = p.videoStream
+        // The worker sends Dolby Vision parameters before every profile 5 segment; a segment without them after a
+        // new init means the stream is not profile 5.
+        p.doviP5AwaitParams = true
+      } else if (p.doviP5AwaitParams) {
+        p.doviP5AwaitParams = false
+        stopDoviP5(p)
+      }
       if (m.type === 'mseSeg') {
         if (typeof m.maxEvictCap === 'number' && m.maxEvictCap > 0) p.rustMaxEvictCap = m.maxEvictCap
         if (typeof m.netBps === 'number' && m.netBps > 0) p.measuredNetBps = m.netBps

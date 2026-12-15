@@ -2,8 +2,6 @@
 // Never attached to public store.replicate(conn); replicates ONLY over peers that mutually
 // authenticate with accountAuthKey over peartube/account-auth/v1.
 import Autobee from 'autobee'
-import Corestore from 'corestore'
-import CoreStorage from 'hypercore-storage'
 import ProtomuxWakeup from 'protomux-wakeup'
 import b4a from 'b4a'
 import { join } from 'node:path'
@@ -23,6 +21,7 @@ import {
   groupAccountRecords
 } from '../account-sync.js'
 import { createAccountAuth } from './account-auth.js'
+import { openCorestore } from './corestore-open.js'
 import { WORKLET_ACCOUNT_STORAGE_OPTS, createAccountFlush } from './account-flush.js'
 import { applied } from './channel.js'
 
@@ -166,12 +165,9 @@ export async function createAccountSync(ctx) {
     await closeUnlocked()
     if (cancelled()) return
 
-    const coreStorage = new CoreStorage(
-      accDir,
-      isWorklet ? WORKLET_ACCOUNT_STORAGE_OPTS : undefined
-    )
-    accountStore = new Corestore(coreStorage)
-    await accountStore.ready()
+    accountStore = (
+      await openCorestore(accDir, isWorklet ? WORKLET_ACCOUNT_STORAGE_OPTS : undefined)
+    ).store
     if (cancelled()) return
     accountWakeup = new ProtomuxWakeup()
     currentAccountKey = targetAccKey

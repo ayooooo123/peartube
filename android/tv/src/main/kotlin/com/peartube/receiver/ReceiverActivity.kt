@@ -4,7 +4,6 @@ import android.app.Activity
 import com.peartube.shared.ActiveEngineBridge
 import com.peartube.shared.IpcByteSource
 import com.peartube.shared.isMagnetLink
-import com.peartube.shared.isP2PMediaTarget
 import android.os.Bundle
 import android.os.SystemClock
 import android.view.KeyEvent
@@ -1005,16 +1004,16 @@ private fun TvAppRoot(
         val opened = withContext(Dispatchers.IO + NonCancellable) {
             try {
                 val bridge = ActiveEngineBridge.current()?.takeIf { it.isBinaryRpc }
-                val entry = play.entry
-                if (bridge != null && entry != null && isP2PMediaTarget(entry.key, play.streamUrl, entry.locked, entry.sourceKind)) {
+                val direct = TvStateLogic.directSource(play, bridge != null)
+                if (bridge != null && direct != null) {
                     NativePlayer.openWithSource(
-                        knownSize = entry.size.takeIf { it > 0L } ?: -1L,
+                        knownSize = direct.size.takeIf { it > 0L } ?: -1L,
                         extensionHint = null,
                         soundfont = null,
                         audioMode = "auto",
                         frameRateMode = "exact",
                         preferFel12Bit = false,
-                        source = IpcByteSource(bridge, entry.key),
+                        source = IpcByteSource(bridge, direct.key),
                     )
                 } else {
                     val resolvedUrl = LocalStreamProxy.resolvePlayerUrl(play.streamUrl)

@@ -14,7 +14,8 @@ import { HEX64 } from '../protocol.js'
 import { readJsonState, writeJsonState } from '../state-file.js'
 import { createVaultManager } from '../vault.js'
 
-function seedHexFromMnemonic(phrase) {
+// The master seed of a recovery phrase as 64 hex. The seed buffer is wiped before it returns.
+export function seedHexFromMnemonic(phrase) {
   const buf = mnemonicToMasterSeed(phrase)
   try {
     return b4a.toString(buf, 'hex')

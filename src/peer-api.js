@@ -80,6 +80,7 @@ export async function openPeerApi({
   let bridgeInit = null
   let url = null
   let mirrorHost = null
+  let suspended = false
 
   const notify = (event = 'update') => {
     server?.notify(event)
@@ -405,12 +406,24 @@ export async function openPeerApi({
     state.node = null
   }
 
+  function suspend() {
+    suspended = true
+    server?.closeIdleConnections?.()
+  }
+
+  function resume() {
+    suspended = false
+  }
+
   return {
     get url() {
       return url
     },
     get server() {
       return server
+    },
+    get suspended() {
+      return suspended
     },
     state,
     storage,
@@ -421,6 +434,8 @@ export async function openPeerApi({
     ready: mirrorStarting,
     ensureHttpBridge,
     notify,
+    suspend,
+    resume,
     close
   }
 }

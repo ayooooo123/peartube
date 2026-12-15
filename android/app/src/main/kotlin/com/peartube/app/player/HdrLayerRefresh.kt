@@ -20,6 +20,9 @@ internal class HdrLayerRefresh {
     private var since = 0L
     private var step = 0
 
+    /** True while the last reported range is HDR. */
+    val hdr: Boolean get() = range != null
+
     /** New views or a newly bound video Surface: their layer has had no refresh yet. */
     fun reset() {
         range = null

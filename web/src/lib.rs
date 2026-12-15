@@ -5870,7 +5870,7 @@ mod tests {
         );
 
         let mut colr_nclx = None;
-        let (mdcv, clli, dovi_config) = extract_hdr_and_dovi_boxes(
+        let (mdcv, clli, dovi_signal) = extract_hdr_and_dovi_boxes(
             &params,
             Some(&keyframe),
             NalFraming::LengthPrefixed(4),
@@ -5880,9 +5880,14 @@ mod tests {
         assert_eq!(mdcv, Some([0x44; 24]));
         assert_eq!(clli, Some([0x04, 0xB0, 0x01, 0x5E]));
         // Profile 7 container record promotes to Profile 8.1 (`dvvC`) and forces PQ BT.2020 `colr`.
+        // Only a box record passes: the profile 5 shader signal and no signal both read as None.
+        let dovi_config = match &dovi_signal {
+            Some(DoviSignal::Record(fourcc, record)) => Some((*fourcc, *record)),
+            _ => None,
+        };
         assert_eq!(
             dovi_config,
-            Some(DoviSignal::Record(*b"dvvC", build_dovi_record(8, 6, true, false, true, 1)))
+            Some((*b"dvvC", build_dovi_record(8, 6, true, false, true, 1)))
         );
         assert_eq!(colr_nclx, Some((9, 16, 9, false)));
 
@@ -5900,7 +5905,7 @@ mod tests {
             colr_nclx,
             mdcv,
             clli,
-            dovi_config,
+            dovi_config: dovi_signal,
             pasp: None,
         };
         let init = build_fmp4_init(&cfg);

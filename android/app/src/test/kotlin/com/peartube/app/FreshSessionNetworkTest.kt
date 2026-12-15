@@ -18,7 +18,6 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
-import org.junit.Assume.assumeTrue
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLSocketFactory
 import org.junit.Before
@@ -272,8 +271,8 @@ class FreshSessionNetworkTest {
         val loopback = InetAddress.getByName("127.0.0.1")
         val source = InetAddress.getByName("127.0.0.2")
         Fsn.rebind(Socket(), "media.test", 1, loopback, { emptyList() }) { _, _ -> true }
-        assumeTrue(
-            "needs 127.0.0.2 (Linux loopback)",
+        assertTrue(
+            "This test needs 127.0.0.2 as a loopback address (Linux)",
             runCatching { Socket().use { it.bind(InetSocketAddress(source, 0)) } }.isSuccess,
         )
         ServerSocket(0, 50, loopback).use { server ->
@@ -292,8 +291,8 @@ class FreshSessionNetworkTest {
     fun ipv6SourceReachesAnIpv6AddressWhenTheDefaultRoutePickedIpv4() {
         // Android may connect over IPv4 first; the IPv6 source then needs an IPv6 address of the host.
         val v6 = InetAddress.getByName("::1")
-        assumeTrue(
-            "needs IPv6 loopback",
+        assertTrue(
+            "This test needs the IPv6 loopback address",
             runCatching { Socket().use { it.bind(InetSocketAddress(v6, 0)) } }.isSuccess,
         )
         ServerSocket(0, 50, InetAddress.getByName("::")).use { server ->
@@ -317,8 +316,8 @@ class FreshSessionNetworkTest {
         // createSocket(socket, host, port, true) of the connection's SSL factory.
         val v6 = InetAddress.getByName("::1")
         val factory = Fsn.bindingFactory(v6)
-        assumeTrue(
-            "needs IPv6 loopback on the IPv4 loopback interface",
+        assertTrue(
+            "This test needs ::1 on the interface of 127.0.0.1",
             runCatching { Socket().use { it.bind(InetSocketAddress(v6, 0)) } }.isSuccess &&
                 NetworkInterface.getByInetAddress(InetAddress.getByName("127.0.0.1"))
                     ?.inetAddresses?.toList()?.contains(v6) == true,
@@ -361,8 +360,8 @@ class FreshSessionNetworkTest {
     fun usableSourceOffTheRouteIsNeverTried() {
         val v6 = InetAddress.getByName("::1")
         Fsn.rebind(Socket(), "media.test", 1, v6, { emptyList() }) { _, _ -> true }
-        assumeTrue(
-            "needs IPv6 loopback",
+        assertTrue(
+            "This test needs the IPv6 loopback address",
             runCatching { Socket().use { it.bind(InetSocketAddress(v6, 0)) } }.isSuccess,
         )
         ServerSocket(0, 50, InetAddress.getByName("::")).use { server ->

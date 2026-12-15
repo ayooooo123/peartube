@@ -2907,6 +2907,7 @@ export async function createBlobs(ctx) {
     gcStorage,
     gcUnreferencedSlotBlob,
     evictBehind,
+    streamProgress: allStreamProgress,
     cachedTotalBytes,
     get cacheMaxBytes() {
       return cacheMaxBytes

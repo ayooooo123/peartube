@@ -45,6 +45,10 @@ function makeNetCtx(opts) {
 }
 
 const tick = () => new Promise((resolve) => setImmediate(resolve))
+// A real DHT round on the testnet takes a few round trips: wait for it, but give up after about 5 s.
+const until = async (ready) => {
+  for (let i = 0; i < 500 && !ready(); i++) await new Promise((resolve) => setTimeout(resolve, 10))
+}
 const keyHex = () => randomBytes(32).toString('hex')
 
 test('a blob settles only when its discovery flush finishes; a failed flush keeps it discovering', async (t) => {
@@ -71,6 +75,50 @@ test('a blob settles only when its discovery flush finishes; a failed flush keep
   const settled = keyHex()
   net.swarm.flush = () => Promise.resolve()
   net.lookupContent(settled)
-  await tick()
+  await until(() => net.isDiscoverySettled(settled))
   assert.equal(net.isDiscoverySettled(settled), true, 'resolved flush marks the blob settled')
+})
+
+test('a failed topic lookup keeps the blob discovering until a later round succeeds', async (t) => {
+  const testnet = await createTestnet(4)
+  const net = await createNetwork(makeNetCtx({ bootstrap: testnet.bootstrap }))
+  t.after(async () => {
+    clearInterval(net.rotateTimer)
+    clearInterval(net.refreshTimer)
+    await net.destroySwarm()
+    await testnet.destroy()
+  })
+
+  // The DHT query for the topic fails. Hyperswarm reports that round as false, but swarm.flush() still
+  // resolves, so the blob must not settle with a seeder count that nobody looked up.
+  const dht = net.swarm.dht
+  const lookup = dht.lookup
+  let queries = 0
+  dht.lookup = () => {
+    queries++
+    return {
+      closestNodes: null,
+      destroy() {},
+      [Symbol.asyncIterator]: () => ({ next: () => Promise.reject(new Error('dht down')) })
+    }
+  }
+  const hex = keyHex()
+  net.lookupContent(hex)
+  assert.equal(await net.swarm.flush(), true, 'the swarm flush ignores the failed topic round')
+  await tick()
+  assert.equal(queries, 1, 'the lookup queried the DHT once')
+  assert.equal(
+    net.isDiscoverySettled(hex),
+    false,
+    'a failed topic lookup leaves the blob discovering'
+  )
+
+  // The DHT answers again. The next read after the 5 s refresh gap starts a new round, which settles the blob.
+  dht.lookup = lookup
+  const later = Date.now() + 6_000
+  const clock = t.mock.method(Date, 'now', () => later)
+  net.lookupContent(hex)
+  clock.mock.restore()
+  await until(() => net.isDiscoverySettled(hex))
+  assert.equal(net.isDiscoverySettled(hex), true, 'a later round that succeeds settles the blob')
 })

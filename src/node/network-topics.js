@@ -195,10 +195,25 @@ export async function createNetworkTopics(ctx, { swarm, isPrivate, getLan, conte
   const announced = new Map() // blobsHex -> { topic, session }, least recently served first
   const lookups = new Map() // the same, least recently read first
   const lastLookupRefresh = new Map()
-  // A blob's swarm state settles once its first client lookup flushes: the catalog then knows the seeder
-  // count, so an open core with 0 whole peers is a real 'no seeders' verdict, not 'still connecting'.
-  // Reading this never touches the DHT, and a catalog listing never writes it.
+  // A blob's swarm state settles once a lookup round for its own topic finishes and the swarm flushes the
+  // connections it found: the catalog then knows the seeder count, so an open core with 0 whole peers is a
+  // real 'no seeders' verdict, not 'still connecting'. Reading this never touches the DHT, and a catalog
+  // listing never writes it.
   const isDiscoverySettled = (hex) => lookups.get(hex)?.settled === true
+  // One lookup round for a held topic; a round already in flight is joined, not repeated. Hyperswarm reports
+  // a failed topic query as false (or a rejection when joined), and swarm.flush() resolves true anyway, so
+  // only the topic's own result counts. A failed round proves nothing about the seeder count: the blob stays
+  // 'discovering' until a later round for the same topic succeeds. A suspended swarm runs no query at all.
+  function lookupRound(hex, held) {
+    held.session
+      .refresh()
+      .then(async (found) => {
+        if (found === false || swarm.suspended) return
+        await swarm.flush()
+        if (lookups.get(hex) === held) held.settled = true
+      })
+      .catch(topicError)
+  }
   const usable = (hex) => !isPrivate && !ctx.life.closing && str(hex, HEX64)
   const holdsAll = (hex) => {
     const meta = ctx.blobs.cachedBlobs.get(hex)
@@ -250,7 +265,7 @@ export async function createNetworkTopics(ctx, { swarm, isPrivate, getLan, conte
     if (touch(lookups, hex)) {
       if (now - (lastLookupRefresh.get(hex) || 0) >= 5_000) {
         lastLookupRefresh.set(hex, now)
-        lookups.get(hex)?.session.refresh?.().catch(topicError)
+        lookupRound(hex, lookups.get(hex))
       }
       return
     }
@@ -258,14 +273,7 @@ export async function createNetworkTopics(ctx, { swarm, isPrivate, getLan, conte
     lastLookupRefresh.set(hex, now)
     const held = joinTopic(hex, { server: false, client: true })
     lookups.set(hex, held)
-    // Only a flush that finished settles the round: a failed discovery proves nothing about the seeder
-    // count, so the blob stays 'discovering' instead of being hidden as a dead swarm.
-    swarm.flush().then(
-      () => {
-        held.settled = true
-      },
-      () => {}
-    )
+    lookupRound(hex, held)
   }
   // A title about to be read: find its peers, unless this node holds all of it.
   function wantContent(hex) {

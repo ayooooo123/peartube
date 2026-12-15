@@ -762,6 +762,38 @@ private fun directHttpUrlOrBlank(raw: String): String {
     }
 }
 
+/**
+ * The library-shaped [Entry] for an external stream that phone and TV play. Its `magnetUrl`
+ * holds the magnet of the resolved release, so player info shows and copies that link
+ * instead of the loopback stream URL.
+ */
+fun externalPlaybackEntry(
+    result: ExternalPlayResult,
+    streamUrl: String,
+    key: String,
+    id: String,
+    title: String,
+    baseTitle: String,
+    season: Int?,
+    episode: Int?,
+    year: String?,
+): Entry = Entry(
+    key = key,
+    id = id,
+    title = title,
+    size = result.sizeBytes,
+    sha256 = "",
+    local = false,
+    streamUrl = streamUrl,
+    magnetUrl = result.candidate?.magnetLink.orEmpty(),
+    source = result.provider.ifBlank { "external" },
+    sourceKind = "external",
+    season = season,
+    episode = episode,
+    baseTitle = baseTitle,
+    year = year,
+)
+
 data class ExternalPlayResult(
     val mode: String,
     val kind: String = "",

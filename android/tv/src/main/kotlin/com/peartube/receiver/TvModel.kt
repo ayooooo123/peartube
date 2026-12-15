@@ -28,6 +28,7 @@ import com.peartube.app.ExternalDiscoveryApi
 import com.peartube.app.ExternalGlobalHit
 import com.peartube.app.ExternalImageCache
 import com.peartube.app.ExternalPlayResult
+import com.peartube.app.externalPlaybackEntry
 import com.peartube.app.ExternalSearchResult
 import com.peartube.app.ExternalStreamingConfig
 import com.peartube.app.ExternalTestResult
@@ -2136,20 +2137,15 @@ object TvStateLogic {
             season = effSeason,
             episode = effEpisode,
         )
-        val synthEntry = Entry(
+        val synthEntry = externalPlaybackEntry(
+            result = playResult,
+            streamUrl = playResult.playbackUrl,
             key = "ext-stream:${extSession.token.ifBlank { "preview" }}",
             id = canonicalId.ifBlank { "ext:preview" },
             title = extSession.title,
-            size = playResult.sizeBytes,
-            sha256 = "",
-            local = false,
-            streamUrl = playResult.playbackUrl,
-            magnetUrl = playResult.candidate?.magnetLink.orEmpty(),
-            source = playResult.provider.ifBlank { "external" },
-            sourceKind = "external",
+            baseTitle = TvRecentWatchLogic.stripEpisodeSuffix(fallbackTitle.ifBlank { extSession.title }),
             season = effSeason,
             episode = effEpisode,
-            baseTitle = TvRecentWatchLogic.stripEpisodeSuffix(fallbackTitle.ifBlank { extSession.title }),
             year = extSession.year?.toString(),
         )
         val playback = TvActivePlayback(
@@ -5681,20 +5677,15 @@ class TvModel(
             .filter { !it.rejected && it.id.isNotBlank() && it.id !in allTried }
             .distinctBy { it.id }
             .toList()
-        val synthEntry = Entry(
+        val synthEntry = externalPlaybackEntry(
+            result = result,
+            streamUrl = streamUrl,
             key = "ext-stream:$tokenKey",
             id = canonicalId.ifBlank { "ext:$tokenKey" },
             title = cleanTitle,
-            size = result.sizeBytes,
-            sha256 = "",
-            local = false,
-            streamUrl = streamUrl,
-            magnetUrl = result.candidate?.magnetLink.orEmpty(),
-            source = result.provider.ifBlank { "external" },
-            sourceKind = "external",
+            baseTitle = TvRecentWatchLogic.stripEpisodeSuffix(fallbackTitle.trim().ifBlank { cleanTitle }).ifBlank { cleanTitle },
             season = effSeason,
             episode = effEpisode,
-            baseTitle = TvRecentWatchLogic.stripEpisodeSuffix(fallbackTitle.trim().ifBlank { cleanTitle }).ifBlank { cleanTitle },
             year = fallbackYear?.toString(),
         )
         val extImdb = canonicalTarget?.imdbId?.takeIf { it.isNotBlank() }

@@ -11686,20 +11686,15 @@ class AppModel(private val app: Application) {
             .filter { !it.rejected && it.id.isNotBlank() && it.id !in allTried }
             .distinctBy { it.id }
             .toList()
-        val entry = Entry(
+        val entry = externalPlaybackEntry(
+            result = result,
+            streamUrl = streamUrl,
             key = "ext-stream:$tokenKey",
             id = canonicalId.ifBlank { "ext:$tokenKey" },
             title = cleanTitle,
-            size = result.sizeBytes,
-            sha256 = "",
-            local = false,
-            streamUrl = streamUrl,
-            magnetUrl = result.candidate?.magnetLink.orEmpty(),
-            source = result.provider.ifBlank { "external" },
-            sourceKind = "external",
+            baseTitle = fallbackTitle.trim().ifBlank { cleanTitle },
             season = season,
             episode = episode,
-            baseTitle = fallbackTitle.trim().ifBlank { cleanTitle },
             year = fallbackYear?.toString(),
         )
         val session = ActiveExternalPlayback(

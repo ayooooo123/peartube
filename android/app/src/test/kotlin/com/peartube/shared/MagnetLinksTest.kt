@@ -1,7 +1,9 @@
 package com.peartube.shared
 
+import com.peartube.app.Entry
 import com.peartube.app.ExternalCandidate
 import com.peartube.app.ExternalPlayResult
+import com.peartube.app.copyableVideoSourceLink
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -89,22 +91,40 @@ class MagnetLinksTest {
     }
 
     @Test
+    fun playbackEntryCopiesTheMagnetInsteadOfTheLoopbackStream() {
+        val result = ExternalPlayResult.from(sintelReply(), "http://127.0.0.1:1")
+        val cls = runCatching { Class.forName("com.peartube.app.ExternalStreamingApiKt") }.getOrNull()
+        val build = cls?.methods?.firstOrNull { it.name == "externalPlaybackEntry" }
+        assertNotNull("externalPlaybackEntry is missing", build)
+        val entry = build!!.invoke(
+            null, result, "http://127.0.0.1:1/v1/external/stream/tok", "ext-stream:tok", "ext:tok",
+            "Sintel", "Sintel", null, null, null,
+        ) as Entry
+        assertEquals("external", entry.sourceKind)
+        assertEquals(
+            "magnet:?xt=urn:btih:dd8255ecdc7ca55fb0bbf81323d87062db1f6d1c&dn=Sintel",
+            copyableVideoSourceLink(entry, null),
+        )
+    }
+
+    private fun sintelReply(): JSONObject = JSONObject()
+        .put("mode", "external")
+        .put("kind", "stream")
+        .put("token", "tok")
+        .put("streamUrl", "/v1/external/stream/tok")
+        .put(
+            "candidate",
+            JSONObject()
+                .put("id", "magnet:dd8255ecdc7ca55fb0bbf81323d87062db1f6d1c")
+                .put("title", "Sintel")
+                .put("kind", "magnet")
+                .put("infoHash", "dd8255ecdc7ca55fb0bbf81323d87062db1f6d1c")
+                .put("trackers", JSONArray()),
+        )
+
+    @Test
     fun playReplyCandidateCarriesTheMagnetIntoPlayback() {
-        val reply = JSONObject()
-            .put("mode", "external")
-            .put("kind", "stream")
-            .put("token", "tok")
-            .put("streamUrl", "/v1/external/stream/tok")
-            .put(
-                "candidate",
-                JSONObject()
-                    .put("id", "magnet:dd8255ecdc7ca55fb0bbf81323d87062db1f6d1c")
-                    .put("title", "Sintel")
-                    .put("kind", "magnet")
-                    .put("infoHash", "dd8255ecdc7ca55fb0bbf81323d87062db1f6d1c")
-                    .put("trackers", JSONArray()),
-            )
-        val result = ExternalPlayResult.from(reply, "http://127.0.0.1:1")
+        val result = ExternalPlayResult.from(sintelReply(), "http://127.0.0.1:1")
         assertEquals(
             "magnet:?xt=urn:btih:dd8255ecdc7ca55fb0bbf81323d87062db1f6d1c&dn=Sintel",
             magnetOf(result.candidate!!),

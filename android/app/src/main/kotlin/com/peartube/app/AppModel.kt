@@ -1339,6 +1339,8 @@ class AppModel(private val app: Application) {
     val discoverCreatorFilter = MutableStateFlow("")
     val discoverActiveTopic = MutableStateFlow<String?>(null)
     val discoverSubmittingIds = MutableStateFlow<Set<String>>(emptySet())
+    /** Saves started on the external video page, keyed by [externalSaveKey] of the watch id. */
+    val externalSaves = MutableStateFlow(ExternalSaves())
     val creatorsShelfResults = MutableStateFlow<Map<String, DiscoverBrowseResult>>(emptyMap())
     val creatorsShelvesLoading = MutableStateFlow(false)
     val creatorsShelvesError = MutableStateFlow<String?>(null)
@@ -7964,6 +7966,7 @@ class AppModel(private val app: Application) {
                     it.isDone && (it.jobId in previousActiveJobIds || newlySeenDone.any { done -> done.jobId == it.jobId })
                 }
                 val vanishedDone = previousActiveJobIds.filter { oldId -> jobs.none { it.jobId == oldId } }
+                externalSaves.value = externalSaves.value.reconcile(jobs, vanishedDone.toSet())
                 val jobsById = jobs.associateBy { it.jobId }
                 val trackedSaves = streamingSaveJobs.value
                 if (trackedSaves.isNotEmpty()) {
@@ -9253,7 +9256,9 @@ class AppModel(private val app: Application) {
         } else {
             null
         }
+        val saveKey = externalSaveKey(submitKey, audioOnly)
         discoverSubmittingIds.value = discoverSubmittingIds.value + submitKey
+        externalSaves.value = externalSaves.value.requested(saveKey)
         scope.launch {
             try {
                 val ytVid = if (audioOnly) extractYouTubeVideoId(targetUrl) else null
@@ -9285,14 +9290,12 @@ class AppModel(private val app: Application) {
                 }
                 result.fold(
                     onSuccess = { job ->
+                        externalSaves.value = externalSaves.value.submitted(saveKey, job)
                         recordSubmittedJob(job)
                         notice.value = if (audioOnly) {
                             "Saving audio for ${watch.title}…"
                         } else {
                             "Saving ${watch.title}…"
-                        }
-                        if (!audioOnly && _externalVideoWatch.value?.id == watch.id) {
-                            _externalVideoWatch.value = _externalVideoWatch.value?.copy(inLibrary = true)
                         }
                     },
                     onFailure = { err ->
@@ -9301,6 +9304,7 @@ class AppModel(private val app: Application) {
                 )
             } finally {
                 discoverSubmittingIds.value = discoverSubmittingIds.value - submitKey
+                externalSaves.value = externalSaves.value.requestEnded(saveKey)
             }
         }
     }

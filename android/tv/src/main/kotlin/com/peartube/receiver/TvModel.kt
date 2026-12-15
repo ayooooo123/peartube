@@ -26,9 +26,11 @@ import com.peartube.app.ExternalDiscoveryApi
 import com.peartube.app.ExternalGlobalHit
 import com.peartube.app.ExternalImageCache
 import com.peartube.app.ExternalPlayResult
+import com.peartube.app.ExternalSaves
 import com.peartube.app.ExternalSearchResult
 import com.peartube.app.ExternalStreamingConfig
 import com.peartube.app.ExternalTestResult
+import com.peartube.app.externalSaveKey
 import com.peartube.app.GlobalHit
 import com.peartube.app.GlobalSearch
 import com.peartube.app.IdentityInfo
@@ -2530,7 +2532,11 @@ class TvModel(
     val discoverFollowBusy: StateFlow<Boolean> = _discoverFollowBusy.asStateFlow()
 
     private val _discoverSavingUrls = MutableStateFlow<Set<String>>(emptySet())
-    val discoverSavingUrls: StateFlow<Set<String>> = _discoverSavingUrls.asStateFlow()
+
+    /** Saves started on the external video page, keyed by [externalSaveKey] of the page URL. */
+    private val _externalSaves = MutableStateFlow(ExternalSaves())
+    val externalSaves: StateFlow<ExternalSaves> = _externalSaves.asStateFlow()
+    private var externalSavesPoll: Job? = null
 
     private val _searchExternalVideos = MutableStateFlow<List<DiscoverItem>>(emptyList())
     val searchExternalVideos: StateFlow<List<DiscoverItem>> = _searchExternalVideos.asStateFlow()
@@ -3115,8 +3121,28 @@ class TvModel(
 
     fun refreshAcquireJobs() {
         if (_apiUrl.value.isNullOrBlank()) return
-        scope.launch {
-            loopbackApi.listJobs().onSuccess { _acquireJobs.value = it }
+        scope.launch { loadAcquireJobs() }
+    }
+
+    private suspend fun loadAcquireJobs() {
+        loopbackApi.listJobs().onSuccess { jobs ->
+            val vanishedDone = _acquireJobs.value
+                .filter { old -> old.isActive && jobs.none { it.jobId == old.jobId } }
+                .map { it.jobId }
+                .toSet()
+            _externalSaves.value = _externalSaves.value.reconcile(jobs, vanishedDone)
+            _acquireJobs.value = jobs
+        }
+    }
+
+    /** Reads the job list every 2 s while a save from the external video page runs, so its button follows it. */
+    private fun pollExternalSaves() {
+        if (externalSavesPoll?.isActive == true) return
+        externalSavesPoll = scope.launch {
+            while (_externalSaves.value.pending) {
+                delay(2_000L)
+                if (!_apiUrl.value.isNullOrBlank()) loadAcquireJobs()
+            }
         }
     }
 
@@ -3806,7 +3832,9 @@ class TvModel(
         } else {
             null
         }
+        val saveKey = externalSaveKey(cleanUrl, audioOnly)
         _discoverSavingUrls.value = _discoverSavingUrls.value + cleanUrl
+        _externalSaves.value = _externalSaves.value.requested(saveKey)
         scope.launch {
             try {
                 loopbackApi.acquire(
@@ -3816,25 +3844,23 @@ class TvModel(
                     page = true,
                     audio = audioOnly,
                     music = music,
-                ).onSuccess {
+                ).onSuccess { job ->
                     _notice.value = if (audioOnly) {
                         "Saving audio for \"$cleanTitle\" to PearTube…"
                     } else {
                         "Saving \"$cleanTitle\" to PearTube…"
                     }
-                    if (!audioOnly) {
-                        _externalVideoWatch.value?.let { cur ->
-                            if (cur.webpageUrl.equals(cleanUrl, ignoreCase = true)) {
-                                _externalVideoWatch.value = cur.copy(inLibrary = true)
-                            }
-                        }
-                    }
+                    _externalSaves.value = _externalSaves.value.submitted(saveKey, job)
+                    // List the job now, so a job that leaves the list before the next read counts as done.
+                    _acquireJobs.value = listOf(job) + _acquireJobs.value.filterNot { it.jobId == job.jobId }
                     refreshAcquireJobs()
+                    pollExternalSaves()
                 }.onFailure { err ->
                     _notice.value = err.message ?: "Could not save \"$cleanTitle\"."
                 }
             } finally {
                 _discoverSavingUrls.value = _discoverSavingUrls.value - cleanUrl
+                _externalSaves.value = _externalSaves.value.requestEnded(saveKey)
             }
         }
     }

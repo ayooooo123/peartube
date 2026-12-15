@@ -3,6 +3,8 @@ package com.peartube.app
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.net.HttpURLConnection
+import java.net.Inet6Address
+import java.net.InetAddress
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URL
@@ -21,6 +23,33 @@ import org.junit.Test
  * (fresh visitor data, new connection) resolves a stream.
  */
 class FreshSessionNetworkTest {
+
+    /**
+     * Reaches FreshSessionNetwork by name, so a tree without it still compiles and every test
+     * fails by assertion. Internal members carry Kotlin's `$module` suffix on the JVM.
+     */
+    private object Fsn {
+        private val cls: Class<*>? =
+            runCatching { Class.forName("com.peartube.app.FreshSessionNetwork") }.getOrNull()
+
+        private fun call(name: String, vararg args: Any?): Any? {
+            assertNotNull("FreshSessionNetwork is missing", cls)
+            val method = cls!!.methods.firstOrNull {
+                (it.name == name || it.name.startsWith("$name$")) && it.parameterCount == args.size
+            }
+            assertNotNull("FreshSessionNetwork.$name is missing", method)
+            return method!!.invoke(cls.getField("INSTANCE").get(null), *args)
+        }
+
+        fun reset() { call("resetForTesting") }
+        fun setAddresses(value: List<Inet6Address>?) { call("setAddressesForTesting", value) }
+        fun setFactory(value: ((URL, InetAddress?) -> HttpURLConnection)?) {
+            call("setConnectionFactoryForTesting", value)
+        }
+        fun held(): InetAddress? = call("heldSourceAddress") as InetAddress?
+        fun next(): InetAddress? = call("nextSourceAddress") as InetAddress?
+        fun open(url: URL): HttpURLConnection = call("openFreshSessionConnection", url) as HttpURLConnection
+    }
 
     private class StubConnection(
         private val body: String,
@@ -58,14 +87,16 @@ class FreshSessionNetworkTest {
     fun setUp() {
         AudioStreamBalancer.clearCooldowns()
         ExternalDiscoveryApi.clearVisitorDataCacheForTesting()
-        FreshSessionNetwork.resetForTesting()
-        FreshSessionNetwork.addressesForTesting = listOf(
-            java.net.InetAddress.getByName("2001:db8:1::10") as java.net.Inet6Address,
-            java.net.InetAddress.getByName("2001:db8:2::20") as java.net.Inet6Address,
+        Fsn.reset()
+        Fsn.setAddresses(
+            listOf(
+                InetAddress.getByName("2001:db8:1::10") as Inet6Address,
+                InetAddress.getByName("2001:db8:2::20") as Inet6Address,
+            ),
         )
-        FreshSessionNetwork.connectionFactoryForTesting = { url, _ ->
+        Fsn.setFactory { url, _ ->
             if (url.toString().contains("/youtubei/v1/player")) {
-                val freshSession = FreshSessionNetwork.heldSourceAddress() != null
+                val freshSession = Fsn.held() != null
                 playerCalls.add(Triple(url.toString(), freshSession, latestVisitorId))
                 StubConnection(if (freshSession) okBody else visitorCheckBody)
             } else if (url.toString().contains("/youtubei/v1/visitor_id")) {
@@ -82,9 +113,9 @@ class FreshSessionNetworkTest {
 
     @After
     fun tearDown() {
-        FreshSessionNetwork.connectionFactoryForTesting = null
-        FreshSessionNetwork.resetForTesting()
-        FreshSessionNetwork.addressesForTesting = null
+        Fsn.setFactory(null)
+        Fsn.reset()
+        Fsn.setAddresses(null)
         AudioStreamBalancer.clearCooldowns()
         ExternalDiscoveryApi.clearVisitorDataCacheForTesting()
         ExternalDiscoveryApi.clearnetRequestHook = null
@@ -156,7 +187,7 @@ class FreshSessionNetworkTest {
         )
         assertTrue(
             "Retry must ride a rotated source identity (held address after rotation)",
-            FreshSessionNetwork.heldSourceAddress() != null,
+            Fsn.held() != null,
         )
     }
 
@@ -164,23 +195,21 @@ class FreshSessionNetworkTest {
     fun onlyYoutubeHostsFollowTheHeldSourceAddress() {
         // Engage a held IPv6 address, then check host routing: googlevideo binds,
         // unrelated discovery hosts (iTunes) stay on the default route.
-        FreshSessionNetwork.addressesForTesting = listOf(
-            java.net.InetAddress.getByName("2001:db8:1::10") as java.net.Inet6Address,
-        )
-        val bound = FreshSessionNetwork.nextSourceAddress()
+        Fsn.setAddresses(listOf(InetAddress.getByName("2001:db8:1::10") as Inet6Address))
+        val bound = Fsn.next()
         assertNotNull("Expected a held source address after rotation", bound)
         // The JVM's URLConnection impl for https is not castable in unit tests, so
         // observe routing through the test factory: record whether each host was
         // offered the held source address (second argument).
-        var googlevideoOffered: java.net.InetAddress? = null
-        var itunesOffered: java.net.InetAddress? = null
-        FreshSessionNetwork.connectionFactoryForTesting = { url, src ->
+        var googlevideoOffered: InetAddress? = null
+        var itunesOffered: InetAddress? = null
+        Fsn.setFactory { url, src ->
             if (url.host.endsWith(".googlevideo.com")) googlevideoOffered = src
             if (url.host == "itunes.apple.com") itunesOffered = src
             StubConnection("{}")
         }
-        FreshSessionNetwork.openFreshSessionConnection(URL("https://rr3---sn-x.googlevideo.com/videoplayback"))
-        FreshSessionNetwork.openFreshSessionConnection(URL("https://itunes.apple.com/search?term=jazz"))
+        Fsn.open(URL("https://rr3---sn-x.googlevideo.com/videoplayback"))
+        Fsn.open(URL("https://itunes.apple.com/search?term=jazz"))
         assertEquals(
             "googlevideo must follow the held source address",
             bound,
@@ -197,10 +226,8 @@ class FreshSessionNetworkTest {
     fun freshSessionConnectionsAreNeverReused() {
         // The production open path must set Connection: close on every fresh
         // connection so no keep-alive socket is reused across sessions.
-        FreshSessionNetwork.connectionFactoryForTesting = null
-        val real = FreshSessionNetwork.openFreshSessionConnection(
-            URL("https://www.youtube.com/youtubei/v1/visitor_id"),
-        )
+        Fsn.setFactory(null)
+        val real = Fsn.open(URL("https://www.youtube.com/youtubei/v1/visitor_id"))
         assertEquals(
             "Fresh-session connections must request Connection: close",
             "close",

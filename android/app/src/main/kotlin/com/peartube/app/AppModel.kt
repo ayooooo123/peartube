@@ -1205,6 +1205,10 @@ class AppModel(private val app: Application) {
     val chromecastStatusText = MutableStateFlow<String?>(null)
     val chromecastError = MutableStateFlow<String?>(null)
     private var chromecastPollJob: Job? = null
+    private var lanTvPollJob: Job? = null
+
+    /** True after two status reads in a row from the connected LAN TV failed; the remote bar says so. */
+    val lanTvUnreachable = MutableStateFlow(false)
     private var lastChromecastScanMs: Long = 0L
     private var castPresearchTarget: ExternalCastTarget? = null
     private var castPresearchDeferred: Deferred<Result<ExternalSearchResult>>? = null
@@ -4741,6 +4745,8 @@ class AppModel(private val app: Application) {
         chromecastError.value = null
         val preview = lanTvPreviews.value[device.id]
         lanTvSession.value = preview ?: LanTvCastSession(device = device)
+        lanTvUnreachable.value = false
+        ensureLanTvPolling()
         showTvsDialog.value = true
         scope.launch {
             LanTvCastClient.fetchState(device).onSuccess { st ->
@@ -4755,6 +4761,29 @@ class AppModel(private val app: Application) {
 
     fun disconnectLanTv() {
         lanTvSession.value = null
+        lanTvUnreachable.value = false
+        lanTvPollJob?.cancel()
+    }
+
+    // The TVs sheet polls while it is open; this keeps the remote bar's state current after the sheet closes.
+    private fun ensureLanTvPolling() {
+        if (lanTvPollJob?.isActive == true) return
+        lanTvPollJob = scope.launch {
+            var misses = 0
+            while (true) {
+                delay(3_000)
+                val active = lanTvSession.value ?: break
+                if (showTvsDialog.value) continue
+                LanTvCastClient.fetchState(active.device).onSuccess { st ->
+                    misses = 0
+                    lanTvUnreachable.value = false
+                    if (lanTvSession.value?.device?.id == active.device.id) lanTvSession.value = st
+                }.onFailure {
+                    misses++
+                    if (misses >= 2) lanTvUnreachable.value = true
+                }
+            }
+        }
     }
 
     fun refreshLanTvSession() {
@@ -4816,6 +4845,8 @@ class AppModel(private val app: Application) {
                     startPositionMs = pending.startPositionMs,
                 ).onSuccess { st ->
                     lanTvSession.value = st
+                    lanTvUnreachable.value = false
+                    ensureLanTvPolling()
                     pendingCast.value = null
                     showTvsDialog.value = false
                     if (pending.isAudio) {

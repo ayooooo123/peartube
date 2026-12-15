@@ -1,0 +1,48 @@
+package com.peartube.app
+
+/** How the phone's cast remote colors a TV state: live playback, a wait the user should see, or a failure. */
+enum class CastTone { Live, Waiting, Failed }
+
+/** [line] is the remote bar's status line; [badge] is the short chip on the remote console. */
+data class CastStateLabel(val line: String, val badge: String, val tone: CastTone)
+
+/**
+ * The remote's words for a PearTube TV cast, from the receiver's reported state (src/cast.js sets `status` to
+ * idle, loading, playing, paused, buffering, ended, or error). A wait or a failure is named, never shown as playing.
+ */
+internal fun castStateLabel(state: CastPlaybackState, receiverName: String, reconnecting: Boolean): CastStateLabel =
+    when {
+        reconnecting -> CastStateLabel("Reconnecting to $receiverName…", "Reconnecting", CastTone.Waiting)
+        !state.error.isNullOrBlank() || state.status == "error" ->
+            CastStateLabel("Playback stopped on $receiverName", "Error", CastTone.Failed)
+        state.status == "loading" -> CastStateLabel("Starting on $receiverName…", "Starting…", CastTone.Waiting)
+        state.buffering || state.status == "buffering" ->
+            CastStateLabel("Buffering on $receiverName…", "Buffering…", CastTone.Waiting)
+        state.ended || state.status == "ended" -> CastStateLabel("Finished on $receiverName", "Finished", CastTone.Waiting)
+        state.playing -> CastStateLabel("Casting to $receiverName", "P2P Direct", CastTone.Live)
+        else -> CastStateLabel("Paused on $receiverName", "P2P Direct", CastTone.Live)
+    }
+
+/**
+ * A seek the TV has not reported yet. Status polls arrive every 2-3 s, so without a hold the scrubber jumps back
+ * to the old position after a seek, and a second skip starts from that old position.
+ */
+internal data class CastSeekHold(val targetMs: Long, val startedMs: Long) {
+    /** True once the TV reports a position at the target (plus the playback since the seek), or the hold expired. */
+    fun settled(reportedMs: Long, nowMs: Long): Boolean {
+        val elapsed = (nowMs - startedMs).coerceAtLeast(0L)
+        if (elapsed >= HOLD_MS) return true
+        return reportedMs in (targetMs - SETTLE_MS)..(targetMs + SETTLE_MS + elapsed)
+    }
+
+    companion object {
+        const val HOLD_MS = 5_000L
+        const val SETTLE_MS = 1_500L
+    }
+}
+
+/** Where a skip of [deltaMs] from the position the remote shows lands, kept inside the media. */
+internal fun castSkipTarget(shownMs: Long, deltaMs: Long, durationMs: Long): Long {
+    val target = (shownMs + deltaMs).coerceAtLeast(0L)
+    return if (durationMs > 0L) target.coerceAtMost(durationMs) else target
+}

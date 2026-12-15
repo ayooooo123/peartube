@@ -20,14 +20,17 @@ import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.VectorConverter
 import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
@@ -79,12 +82,22 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.RoundRect
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.ClipOp
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.clipPath
+import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
@@ -98,6 +111,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import com.peartube.shared.clock
@@ -108,6 +122,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.lerp
 import androidx.compose.ui.unit.min
 import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
@@ -213,6 +228,7 @@ fun VideoSessionHost(
     val status by model.status.collectAsState()
     val entries by model.entries.collectAsState()
     val activeExternal by model.activeExternalPlayback.collectAsState()
+    val captions = rememberExternalCaptions(activeExternal?.discoverCaptions.orEmpty())
     val externalSaveBusy by model.externalSaveBusy.collectAsState()
     val externalPlayBusy by model.externalPlayBusy.collectAsState()
     val videoRecovery by model.videoRecovery.collectAsState()
@@ -517,6 +533,7 @@ fun VideoSessionHost(
             st.displayAspect?.let { host.fit(it) }
             st.videoFps?.let { host.matchFrameRate(it) }
             host.shown(st.positionMs)
+            host.dynamicRange(st.videoDynamicRange, st.presentedFrames)
             state = st
             model.updateVideoPlaybackState(
                 playing = st.playing && !st.ended,
@@ -844,22 +861,18 @@ fun VideoSessionHost(
 
     // Mode 2: Refined floating draggable Mini-Player with spring corner snap, double-tap enlarge, and background audio
     if (mode == VideoDisplayMode.Mini) {
-        val videoAspect by model.videoAspectRatio.collectAsState()
         FloatingVideoMiniPlayer(
+            model = model,
             host = host,
             title = liveEntry.title,
-            aspectRatio = videoAspect,
-            playing = state.playing,
+            state = state,
             busy = busy,
             hasFirstFrame = hasFirstFrame,
             error = visibleError,
-            progress = if (length > 0L) (shown.toFloat() / length).coerceIn(0f, 1f) else 0f,
+            shown = shown,
             bottomClearance = miniBottomClearance,
-            onExpand = { model.expandVideo() },
-            onSendToBackground = { model.enterBackgroundAudioMode() },
             onTogglePlay = ::playPause,
-            onSeekBack = { seekTo(shown - 10_000L) },
-            onSeekForward = { seekTo(shown + 10_000L) },
+            seekTo = ::seekTo,
             onClose = ::leave,
             onCutoutProviderChanged = onMiniCutoutProviderChanged,
             onSourceRectChanged = { rect ->
@@ -883,12 +896,25 @@ fun VideoSessionHost(
     val audio = state.tracks.filter { it.kind == "audio" }
     val subtitles = state.tracks.filter { it.kind == "subtitle" }
     val audioOptions = if (audio.size > 1) audio.map { Option(it.label, it.stream, it.stream == state.audio) } else emptyList()
-    val subtitleOptions = if (subtitles.isEmpty()) emptyList() else {
-        listOf(Option("Off", -1, subtitles.none { it.stream == state.subtitle })) +
-            subtitles.map { Option(it.label, it.stream, it.stream == state.subtitle) }
+    // Subtitles in the stream come first; an external video's caption tracks fill in when it has none.
+    val externalCaptions = subtitles.isEmpty() && captions.tracks.isNotEmpty()
+    val subtitleOptions = when {
+        subtitles.isNotEmpty() ->
+            listOf(Option("Off", -1, subtitles.none { it.stream == state.subtitle })) +
+                subtitles.map { Option(it.label, it.stream, it.stream == state.subtitle) }
+        externalCaptions -> {
+            val selected = captions.selected
+            listOf(Option("Off", -1, selected == null)) +
+                captions.tracks.mapIndexed { idx, track -> Option(captionLabel(track), idx, track == selected) }
+        }
+        else -> emptyList()
     }
     val selectAudio: (Int) -> Unit = { if (handle != 0L) NativePlayer.selectAudio(handle, it) }
-    val selectSubtitle: (Int) -> Unit = { if (handle != 0L) NativePlayer.selectSubtitle(handle, it) }
+    val selectSubtitle: (Int) -> Unit = if (externalCaptions) {
+        { captions.select(captions.tracks.getOrNull(it)) }
+    } else {
+        { if (handle != 0L) NativePlayer.selectSubtitle(handle, it) }
+    }
     val clockText = when {
         state.durationMs != null -> "${clock(shown)} / ${clock(length)}"
         state.buffering || state.positionMs == 0L -> "Loading…"
@@ -1022,6 +1048,9 @@ fun VideoSessionHost(
                 ) {
                     Text("10s »", color = Ink, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
                 }
+            }
+            if (externalCaptions) {
+                ExternalCaptionLine(captions, shown, raised = controls || !state.playing)
             }
             AnimatedVisibility(controls || !state.playing || !hasFirstFrame || infoOpen, enter = fadeIn(), exit = fadeOut()) {
                 Box(Modifier.fillMaxSize().background(Scrim)) {
@@ -2080,6 +2109,47 @@ private fun BackgroundAudioBar(
 
 @Composable
 private fun FloatingVideoMiniPlayer(
+    model: AppModel,
+    host: PlayerHost,
+    title: String,
+    state: PlayerState,
+    busy: Boolean,
+    hasFirstFrame: Boolean,
+    error: String?,
+    shown: Long,
+    bottomClearance: Dp,
+    onTogglePlay: () -> Unit,
+    seekTo: (Long) -> Unit,
+    onClose: () -> Unit,
+    onCutoutProviderChanged: ((() -> MiniCutoutRect?)?) -> Unit,
+    onSourceRectChanged: (Rect?) -> Unit,
+) {
+    val videoAspect by model.videoAspectRatio.collectAsState()
+    val length = state.durationMs ?: 0L
+    MiniPlayerContent(
+        host = host,
+        title = title,
+        aspectRatio = videoAspect,
+        playing = state.playing,
+        busy = busy,
+        hasFirstFrame = hasFirstFrame,
+        error = error,
+        progress = if (length > 0L) (shown.toFloat() / length).coerceIn(0f, 1f) else 0f,
+        bottomClearance = bottomClearance,
+        onExpand = { model.expandVideo() },
+        onSendToBackground = { model.enterBackgroundAudioMode() },
+        onTogglePlay = onTogglePlay,
+        onSeekBack = { seekTo(shown - 10_000L) },
+        onSeekForward = { seekTo(shown + 10_000L) },
+        onClose = onClose,
+        onCutoutProviderChanged = onCutoutProviderChanged,
+        onSourceRectChanged = onSourceRectChanged,
+    )
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+internal fun MiniPlayerContent(
     host: PlayerHost,
     title: String,
     aspectRatio: Float,
@@ -2101,7 +2171,6 @@ private fun FloatingVideoMiniPlayer(
     val density = LocalDensity.current
     val haptics = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
-    val latestOnExpand by rememberUpdatedState(onExpand)
     val clampedAspect = aspectRatio.takeIf { it.isFinite() }?.coerceIn(1.35f, 2.0f) ?: (16f / 9f)
     val cornerRadius = 18.dp
     val shape = PanelShape
@@ -2111,6 +2180,19 @@ private fun FloatingVideoMiniPlayer(
     var initialized by remember { mutableStateOf(false) }
     var dragging by remember { mutableStateOf(false) }
     var showControls by remember { mutableStateOf(true) }
+    // Double tap toggles a bigger in-app mini player; only the Expand button goes fullscreen.
+    var enlarged by remember { mutableStateOf(false) }
+    val toggleSizeOnDoubleTap = {
+        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+        showControls = false
+        enlarged = !enlarged
+    }
+    val enlargeFraction by animateFloatAsState(
+        targetValue = if (enlarged) 1f else 0f,
+        animationSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMediumLow),
+        label = "miniEnlarge",
+    )
+    val resizing = enlargeFraction != (if (enlarged) 1f else 0f)
     var touchTick by remember { mutableIntStateOf(0) }
     var containerOriginInRoot by remember { mutableStateOf(Offset.Zero) }
     var containerOriginInWindow by remember { mutableStateOf(Offset.Zero) }
@@ -2138,13 +2220,17 @@ private fun FloatingVideoMiniPlayer(
                 containerOriginInWindow = coords.positionInWindow()
             },
     ) {
-        val miniW = (maxWidth * 0.62f).coerceIn(236.dp, 288.dp)
-        val miniH = (miniW / clampedAspect).coerceIn(136.dp, 180.dp)
-        val miniWpx = with(density) { miniW.toPx() }
-        val miniHpx = with(density) { miniH.toPx() }
-
         val marginX = 14.dp
         val topMargin = 68.dp
+        val compactW = (maxWidth * 0.56f).coerceIn(208.dp, 252.dp)
+        val enlargedW = (maxWidth * 0.92f).coerceAtMost(maxWidth - marginX * 2)
+            .coerceAtMost((maxHeight - topMargin - bottomClearance) * clampedAspect)
+            .coerceAtLeast(compactW)
+        val miniW = lerp(compactW, enlargedW, enlargeFraction)
+        val miniH = miniW / clampedAspect
+        val miniWpx = with(density) { miniW.toPx() }
+        val miniHpx = with(density) { miniH.toPx() }
+        val liveMiniSize by rememberUpdatedState(Size(miniWpx, miniHpx))
         val minX = with(density) { marginX.toPx() }
         val maxX = with(density) { (maxWidth - miniW - marginX).coerceAtLeast(marginX).toPx() }
         val minY = with(density) { topMargin.toPx() }
@@ -2156,14 +2242,16 @@ private fun FloatingVideoMiniPlayer(
 
         // Provide live cutout coordinates read directly in App's draw pass so BlendMode.Clear
         // stays locked to the exact same frame as FloatingVideoMiniPlayer and SurfaceView.
-        DisposableEffect(onCutoutProviderChanged, miniWpx, miniHpx, cornerRadiusPx) {
+        // Size is read from state too, so the cutout follows every frame of the enlarge animation.
+        DisposableEffect(onCutoutProviderChanged, cornerRadiusPx) {
             onCutoutProviderChanged {
                 val pos = if (initialized) posAnim.value else latestTargetOffset
+                val size = liveMiniSize
                 MiniCutoutRect(
                     left = containerOriginInRoot.x + pos.x.roundToInt(),
                     top = containerOriginInRoot.y + pos.y.roundToInt(),
-                    width = miniWpx,
-                    height = miniHpx,
+                    width = size.width,
+                    height = size.height,
                     cornerRadiusPx = cornerRadiusPx,
                 )
             }
@@ -2181,6 +2269,9 @@ private fun FloatingVideoMiniPlayer(
             if (!initialized) {
                 posAnim.snapTo(dest)
                 initialized = true
+            } else if (resizing && !dragging) {
+                // Bounds move every frame while the size animates: pin the corner so it never clips off-screen.
+                posAnim.snapTo(dest)
             } else if (!dragging && !posAnim.isRunning) {
                 posAnim.animateTo(
                     targetValue = dest,
@@ -2193,8 +2284,8 @@ private fun FloatingVideoMiniPlayer(
         }
 
         // Report PictureInPictureParams sourceRectHint only on settle (never mid-drag or mid-fling).
-        LaunchedEffect(initialized, dragging, posAnim.isRunning, corner, minX, maxX, minY, maxY, containerOriginInWindow) {
-            if (initialized && shouldReportMiniSourceRect(VideoDisplayMode.Mini, inSystemPip = false, dragging = dragging, animating = posAnim.isRunning)) {
+        LaunchedEffect(initialized, dragging, posAnim.isRunning, resizing, corner, minX, maxX, minY, maxY, containerOriginInWindow) {
+            if (initialized && shouldReportMiniSourceRect(VideoDisplayMode.Mini, inSystemPip = false, dragging = dragging, animating = posAnim.isRunning || resizing)) {
                 val pos = posAnim.value
                 val left = (containerOriginInWindow.x + pos.x).roundToInt()
                 val top = (containerOriginInWindow.y + pos.y).roundToInt()
@@ -2213,7 +2304,8 @@ private fun FloatingVideoMiniPlayer(
                     IntOffset(pos.x.roundToInt(), pos.y.roundToInt())
                 }
                 .size(miniW, miniH)
-                .shadow(elevation, shape)
+                .testTag("videoMiniPlayer")
+                .outsideShadow(elevation, cornerRadius)
                 .clip(shape)
                 .pointerInput(Unit) {
                     detectTapGestures(
@@ -2224,7 +2316,7 @@ private fun FloatingVideoMiniPlayer(
                         onDoubleTap = {
                             haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                             showControls = false
-                            latestOnExpand()
+                            enlarged = !enlarged
                         },
                     )
                 }
@@ -2370,6 +2462,7 @@ private fun FloatingVideoMiniPlayer(
                             MiniSeekGlassButton(
                                 description = "Back 10 seconds",
                                 mirrored = false,
+                                onDoubleClick = toggleSizeOnDoubleTap,
                                 onClick = {
                                     touchTick++
                                     onSeekBack()
@@ -2381,7 +2474,7 @@ private fun FloatingVideoMiniPlayer(
                                     .shadow(10.dp, CircleShape)
                                     .clip(CircleShape)
                                     .background(Pearl)
-                                    .clickable {
+                                    .combinedClickable(onDoubleClick = toggleSizeOnDoubleTap) {
                                         touchTick++
                                         onTogglePlay()
                                     },
@@ -2405,6 +2498,7 @@ private fun FloatingVideoMiniPlayer(
                             MiniSeekGlassButton(
                                 description = "Forward 10 seconds",
                                 mirrored = true,
+                                onDoubleClick = toggleSizeOnDoubleTap,
                                 onClick = {
                                     touchTick++
                                     onSeekForward()
@@ -2437,6 +2531,26 @@ private fun FloatingVideoMiniPlayer(
     }
 }
 
+/**
+ * A drop shadow painted only outside the rounded box. The mini player's box is a hole in the UI over
+ * the video SurfaceView, so nothing opaque covers its inside. A layer shadow ([shadow]) also paints
+ * its inner fade under the box, and that fade showed over the video as a faint dark border.
+ */
+private fun Modifier.outsideShadow(elevation: Dp, cornerRadius: Dp): Modifier = drawWithCache {
+    val radius = cornerRadius.toPx()
+    val blur = elevation.toPx()
+    val box = Path().apply { addRoundRect(RoundRect(0f, 0f, size.width, size.height, CornerRadius(radius))) }
+    val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+        color = android.graphics.Color.BLACK
+        setShadowLayer(blur, 0f, blur / 3f, Color.Black.copy(alpha = 0.45f).toArgb())
+    }
+    onDrawBehind {
+        clipPath(box, ClipOp.Difference) {
+            drawIntoCanvas { it.nativeCanvas.drawRoundRect(0f, 0f, size.width, size.height, radius, radius, paint) }
+        }
+    }
+}
+
 @Composable
 private fun MiniGlassIconButton(
     icon: ImageVector,
@@ -2464,10 +2578,12 @@ private fun MiniGlassIconButton(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun MiniSeekGlassButton(
     description: String,
     mirrored: Boolean,
+    onDoubleClick: () -> Unit,
     onClick: () -> Unit,
 ) {
     Box(
@@ -2475,7 +2591,7 @@ private fun MiniSeekGlassButton(
             .size(44.dp)
             .clip(CircleShape)
             .semantics { contentDescription = description }
-            .clickable(onClick = onClick),
+            .combinedClickable(onDoubleClick = onDoubleClick, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
         Box(

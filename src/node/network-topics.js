@@ -1,7 +1,11 @@
 import hypercoreCrypto from 'hypercore-crypto'
 import b4a from 'b4a'
-import { logger } from '#logger'
 import { HEX64, str } from '../protocol.js'
+import { logger } from '#logger'
+
+function topicError(err) {
+  logger.debug('Discovery topic update failed:', err?.code || err?.name)
+}
 
 // How many videos a node announces at once, and how often one past that cap gets its turn on the DHT.
 const MAX_ANNOUNCED = 48
@@ -11,23 +15,18 @@ const MAX_LOOKUPS = 4
 // Ephemeral watch-link source swarms and opt-in coarse 256-bucket content topics.
 const MAX_EPHEMERAL_SOURCES = 4
 const MAX_CONTENT_BUCKETS = 16
-const HEX64_CI = /^[0-9a-f]{64}$/i
 
-// Coarse 256-bucket content discovery topic (`00`..`ff`), keyed by the first byte of a file's SHA-256.
-export function contentBucketTopic(sha256Hex) {
-  if (typeof sha256Hex !== 'string' || !HEX64_CI.test(sha256Hex)) {
-    throw new Error('Expected a 64-character hex SHA-256 digest')
-  }
-  return hypercoreCrypto.hash(
-    b4a.from(`peartube/content-bucket/v1/${sha256Hex.slice(0, 2).toLowerCase()}`)
-  )
+export function scopeOfOverlayId(id) {
+  if (id.startsWith('source-swarm:')) return `channel:${id.slice(13)}`
+  return id
 }
 
-export async function createContentDiscovery(deps) {
-  const { ctx, swarm, isPrivate, announceCache, getLan, scopeOfOverlayId } = deps
+export async function createNetworkTopics(ctx, { swarm, isPrivate, getLan, contentBucketTopic }) {
+  const { announceCache = false } = ctx.opts
   const discoveries = new Map()
   const lanTopics = new Map()
   const lastOverlayRefresh = new Map()
+
   const overlayDiscKeys = new Map() // id -> discKey
 
   function joinOverlayTopic(id, keyBuf, discKey) {
@@ -51,7 +50,7 @@ export async function createContentDiscovery(deps) {
     const now = Date.now()
     if (!disc?.refresh || now - (lastOverlayRefresh.get(id) || 0) < minIntervalMs) return false
     lastOverlayRefresh.set(id, now)
-    disc.refresh().catch((err) => logger.debug('discovery refresh failed:', err?.message || err))
+    disc.refresh().catch(topicError)
     if (!isPrivate && lanTopics.get(id)) getLan()?.join(lanTopics.get(id))
     return true
   }
@@ -95,14 +94,8 @@ export async function createContentDiscovery(deps) {
       if (![...lanTopics.values()].some((held) => b4a.equals(held, discKey)))
         getLan()?.leave?.(discKey)
     }
-    if (typeof swarm.leaveSource === 'function')
-      await swarm
-        .leaveSource(id)
-        .catch((err) => logger.debug('discovery leave failed:', err?.message || err))
-    else if (disc)
-      await disc
-        .destroy()
-        .catch((err) => logger.debug('discovery destroy failed:', err?.message || err))
+    if (typeof swarm.leaveSource === 'function') await swarm.leaveSource(id).catch(topicError)
+    else if (disc) await disc.destroy().catch(topicError)
   }
 
   // Joins a channel's swarm ephemerally for a watch link on both public Hyperswarm and 2-hop privateRouting,
@@ -122,9 +115,7 @@ export async function createContentDiscovery(deps) {
     while (ephemeralSources.size > MAX_EPHEMERAL_SOURCES) {
       const oldest = ephemeralSources.values().next().value
       ephemeralSources.delete(oldest)
-      leaveOverlayTopic(`source-swarm:${oldest}`).catch((err) =>
-        logger.debug('ephemeral source eviction failed:', err?.message || err)
-      )
+      leaveOverlayTopic(`source-swarm:${oldest}`).catch(topicError)
     }
     return true
   }
@@ -145,15 +136,18 @@ export async function createContentDiscovery(deps) {
     if (!held) return false
     contentBuckets.delete(prefix)
     ctx.replication.unregisterTopic(held.topic, `bucket:${prefix}`)
-    held.session
-      .destroy()
-      .catch((err) => logger.debug('content bucket destroy failed:', err?.message || err))
+    held.session.destroy().catch(topicError)
     getLan()?.leave?.(held.topic)
     return true
   }
 
   function joinContentBucket(sha256Hex, { server = false, client = true } = {}) {
-    if (isPrivate || ctx.life.closing || typeof sha256Hex !== 'string' || !HEX64_CI.test(sha256Hex))
+    if (
+      isPrivate ||
+      ctx.life.closing ||
+      typeof sha256Hex !== 'string' ||
+      !HEX64.test(sha256Hex.toLowerCase())
+    )
       return null
     const prefix = sha256Hex.slice(0, 2).toLowerCase()
     const wantServer = Boolean(server)
@@ -167,7 +161,7 @@ export async function createContentDiscovery(deps) {
         existing.client = existing.client || wantClient
         existing.session
           .refresh({ server: existing.server, client: existing.client })
-          .catch((err) => logger.debug('content bucket refresh failed:', err?.message || err))
+          .catch(topicError)
       }
       return existing
     }
@@ -218,9 +212,7 @@ export async function createContentDiscovery(deps) {
     if (!announced.has(hex) && !lookups.has(hex)) {
       ctx.replication.unregisterTopic(held.topic, `watch:${hex}`)
     }
-    held.session
-      .destroy()
-      .catch((err) => logger.debug('topic destroy failed:', err?.message || err))
+    held.session.destroy().catch(topicError)
     getLan()?.leave?.(held.topic)
   }
   function joinTopic(hex, opts) {
@@ -249,9 +241,7 @@ export async function createContentDiscovery(deps) {
     }
     const looked = lookups.get(hex)
     lookups.delete(hex)
-    looked?.session
-      .refresh({ server: true, client: false })
-      .catch((err) => logger.debug('announce refresh failed:', err?.message || err))
+    looked?.session.refresh({ server: true, client: false }).catch(topicError)
     announced.set(hex, looked || joinTopic(hex, { server: true, client: false }))
   }
   function lookupContent(hex) {
@@ -260,10 +250,7 @@ export async function createContentDiscovery(deps) {
     if (touch(lookups, hex)) {
       if (now - (lastLookupRefresh.get(hex) || 0) >= 5_000) {
         lastLookupRefresh.set(hex, now)
-        lookups
-          .get(hex)
-          ?.session.refresh?.()
-          .catch((err) => logger.debug('lookup refresh failed:', err?.message || err))
+        lookups.get(hex)?.session.refresh?.().catch(topicError)
       }
       return
     }
@@ -355,35 +342,41 @@ export async function createContentDiscovery(deps) {
       ctx.channel.channel
         .update()
         .then(() => (ctx.life.closing ? null : ctx.blobs.hydrateOwned()))
-        .catch((err) => logger.warn('channel update failed:', err?.message || err))
+        .catch(topicError)
     }
   }
+
+  function joinLan(next) {
+    for (const discKey of lanTopics.values()) next.join(discKey)
+    for (const held of [...announced.values(), ...lookups.values(), ...contentBuckets.values()])
+      next.join(held.topic)
+  }
   return {
-    discoveries,
-    lanTopics,
-    announced,
-    lookups,
-    contentBuckets,
-    rotateTimer,
-    isStarted: () => started,
-    isDiscoverySettled,
-    announceContent,
-    lookupContent,
-    wantContent,
-    leaveContent,
-    releaseContent,
-    offerCopy,
-    joinOverlayTopic,
-    refreshOverlayTopic,
-    refreshAllOverlayTopics,
-    leaveOverlayTopic,
-    joinEphemeralSource,
-    leaveEphemeralSource,
-    joinContentBucket,
-    leaveContentBucket,
-    joinLanTopic,
-    leaveLanTopic,
-    syncDiscovery,
-    start
+    joinLan,
+    api: {
+      syncDiscovery,
+      start,
+      isStarted: () => started,
+      isDiscoverySettled,
+      discoveries,
+      joinOverlayTopic,
+      refreshOverlayTopic,
+      refreshAllOverlayTopics,
+      leaveOverlayTopic,
+      joinEphemeralSource,
+      leaveEphemeralSource,
+      joinContentBucket,
+      leaveContentBucket,
+      contentBuckets,
+      announceContent,
+      lookupContent,
+      wantContent,
+      leaveContent,
+      releaseContent,
+      offerCopy,
+      joinLanTopic,
+      leaveLanTopic,
+      rotateTimer
+    }
   }
 }

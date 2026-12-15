@@ -2,6 +2,8 @@ import { lstatSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { Readable } from 'streamx'
 import { HEX48 } from '../crypto-primitives.js'
+import { normalizeMnemonic, validateMnemonic } from '../mnemonic.js'
+import { seedHexFromMnemonic } from './identity.js'
 import { HEX64 } from '../protocol.js'
 import { readJsonState } from '../state-file.js'
 import { logger } from '#logger'
@@ -51,8 +53,13 @@ export const WORKLET_READ_STORAGE_OPTS = {
   treeCache: { maxSize: 128 }
 }
 
-export function readFoundedFromDir(dir) {
+// Reads the account a legacy store folder belonged to: its founded channel and, when saved in plaintext, its
+// master seed (or the seed of the recovery phrase that older builds saved). A vaulted folder keeps the seed
+// encrypted, so `seed` stays '', and `channelKey` comes from the vault header instead.
+export function readLegacyIdentity(dir) {
   let founded = ''
+  let channelKey = ''
+  let seed = ''
   const errors = []
   try {
     const raw = readJsonState(join(dir, 'identity.json'), {
@@ -63,6 +70,11 @@ export function readFoundedFromDir(dir) {
     if (typeof raw?.founded === 'string' && raw.founded.trim()) {
       founded = raw.founded.trim().toLowerCase()
     }
+    const rawSeed = typeof raw?.masterSeed === 'string' ? raw.masterSeed.trim().toLowerCase() : ''
+    const phrase = typeof raw?.mnemonic === 'string' ? normalizeMnemonic(raw.mnemonic) : ''
+    if (HEX64.test(rawSeed)) seed = rawSeed
+    else if (phrase && validateMnemonic(phrase)) seed = seedHexFromMnemonic(phrase)
+    else if (phrase) errors.push('legacy identity.json holds a recovery phrase that is not valid')
   } catch (err) {
     errors.push(`legacy identity.json read failed: ${err?.message || err}`)
   }
@@ -75,10 +87,13 @@ export function readFoundedFromDir(dir) {
     if (!founded && typeof rawVault?.founded === 'string' && rawVault.founded.trim()) {
       founded = rawVault.founded.trim().toLowerCase()
     }
+    const rawKey =
+      typeof rawVault?.channelKey === 'string' ? rawVault.channelKey.trim().toLowerCase() : ''
+    if (HEX64.test(rawKey)) channelKey = rawKey
   } catch (err) {
     errors.push(`legacy vault.enc read failed: ${err?.message || err}`)
   }
-  return { founded, errors }
+  return { founded, channelKey, seed, errors }
 }
 
 export function entryFingerprint(op) {

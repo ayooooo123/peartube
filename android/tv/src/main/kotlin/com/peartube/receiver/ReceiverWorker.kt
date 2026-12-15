@@ -106,6 +106,7 @@ data class TvCommand(
     val album: String = "",
     val artUrl: String = "",
     val mediaKind: String = "",
+    val castSource: TvDirectSource? = null,
 ) {
     companion object {
         fun from(json: JSONObject): TvCommand {
@@ -132,6 +133,8 @@ data class TvCommand(
                     ?: json.optString("artUrl").orEmpty(),
                 mediaKind = entry?.optString("mediaKind")?.takeIf { it.isNotBlank() }
                     ?: json.optString("mediaKind").orEmpty(),
+                castSource = json.optString("mediaKey").takeUnless { json.isNull("mediaKey") || it.isEmpty() }
+                    ?.let { TvDirectSource(it, entry?.optLong("size", 0L) ?: 0L) },
             )
         }
     }

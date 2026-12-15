@@ -173,6 +173,7 @@ export function createMediaSessionManager(opts = {}) {
   } = opts
 
   let nextHandle = 1
+  let suspended = false
   const sessions = new Map() // handle -> session record
   const progress = new Map() // hex -> farthest byte served
 
@@ -343,9 +344,12 @@ export function createMediaSessionManager(opts = {}) {
       if (prev) prev.destroy()
     }
 
-    const abortRead = () => {
+    // `err` is set only by suspend(): the reader must see a failure, not a clean end of a truncated read.
+    let abortError = null
+    const abortRead = (err = null) => {
       if (stopped) return
       stopped = true
+      abortError = err
       if (dlRange) {
         dlRange.destroy()
         dlRange = null
@@ -353,8 +357,10 @@ export function createMediaSessionManager(opts = {}) {
       rs.destroy()
     }
 
+    const onSignalAbort = () => abortRead()
     activeReads.add(abortRead)
-    if (signal) signal.addEventListener('abort', abortRead, { once: true })
+    if (signal) signal.addEventListener('abort', onSignalAbort, { once: true })
+    if (suspended) abortRead(suspendedError())
     advanceWindow()
 
     let served = 0
@@ -371,9 +377,10 @@ export function createMediaSessionManager(opts = {}) {
       if (!stopped && !signal?.aborted) throw err
     } finally {
       activeReads.delete(abortRead)
-      if (signal) signal.removeEventListener('abort', abortRead)
+      if (signal) signal.removeEventListener('abort', onSignalAbort)
       abortRead()
     }
+    if (abortError) throw abortError
   }
 
   async function readStream(req, emit, signal = null) {
@@ -423,14 +430,36 @@ export function createMediaSessionManager(opts = {}) {
     await Promise.allSettled(targets.map(async (h) => close(h)))
   }
 
+  const suspendedError = () =>
+    Object.assign(new Error('Media read stopped: the node is suspending'), {
+      code: 'MEDIA_SUSPENDED'
+    })
+
+  function suspend() {
+    suspended = true
+    for (const session of [...sessions.values()]) {
+      for (const abortRead of [...session.activeReads]) abortRead(suspendedError())
+      session.activeReads.clear()
+    }
+  }
+
+  function resume() {
+    suspended = false
+  }
+
   return {
     get activeCount() {
       return sessions.size
+    },
+    get suspended() {
+      return suspended
     },
     open,
     readStream,
     close,
     abortAll,
+    suspend,
+    resume,
     streamingHexes,
     streamProgress
   }

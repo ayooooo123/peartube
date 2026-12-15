@@ -5,9 +5,21 @@ import { tuneUdxSocket } from '../lan.js'
 import { createPrivateSwarm } from '../private-overlay.js'
 import { SEARCH_TOPIC } from '../search.js'
 import { MAGNET_INDEX_TOPIC } from '../magnet-index.js'
-import { createContentDiscovery } from './content-discovery.js'
+import { createNetworkTopics, scopeOfOverlayId } from './network-topics.js'
+import { loadDhtNodes, saveDhtNodes } from './dht-cache.js'
 
-export { contentBucketTopic } from './content-discovery.js'
+const ignore = () => {}
+
+const HEX64_CI = /^[0-9a-f]{64}$/i
+
+// Coarse 256-bucket content discovery topic (`00`..`ff`), keyed by the first byte of a file's SHA-256.
+export function contentBucketTopic(sha256Hex) {
+  if (typeof sha256Hex !== 'string' || !HEX64_CI.test(sha256Hex))
+    throw new Error('Expected a 64-character hex SHA-256 digest')
+  return hypercoreCrypto.hash(
+    b4a.from(`peartube/content-bucket/v1/${sha256Hex.slice(0, 2).toLowerCase()}`)
+  )
+}
 
 export async function createNetwork(ctx) {
   const {
@@ -15,12 +27,9 @@ export async function createNetwork(ctx) {
     privateHost = null,
     dhtPort,
     privateRouting = false,
-    relayThrough = null,
-    allowedPeers = null,
-    worklet: isWorklet = false,
-    announceCache = false,
-    keyPair = null
+    relayThrough = null
   } = ctx.opts
+  const { allowedPeers = null, worklet: isWorklet = false, keyPair = null } = ctx.opts
 
   const host =
     privateHost ??
@@ -95,6 +104,7 @@ export async function createNetwork(ctx) {
     ctx.replication.attach(conn, peerInfo)
     for (const fn of connListeners) fn(conn)
   }
+  const cachedNodes = !isPrivate && !bootstrap ? loadDhtNodes(ctx.opts.storage) : []
   const swarm = isPrivate
     ? await createPrivateSwarm({
         host,
@@ -108,12 +118,20 @@ export async function createNetwork(ctx) {
     : new Hyperswarm({
         maxParallel: 16,
         bootstrap,
+        nodes: cachedNodes.length ? cachedNodes : undefined,
+        // Deferring random punches only waits when a relay can carry the handshake meanwhile; without one, HyperDHT
+        // aborts randomized-NAT punches for the first 20 s (hyperdht/lib/connect.js, roundPunch).
+        deferRandomPunch: Boolean(relayThrough?.length),
         port: dhtPort || [0, 0],
         firewall,
         keyPair: keyPair || undefined,
-        relayThrough:
-          relayThrough && ((force) => (force ? relayThrough.map((k) => b4a.from(k, 'hex')) : null))
+        // Let Hyperswarm select relays on randomized networks as well as forced retries.
+        relayThrough: relayThrough?.length
+          ? relayThrough.map((key) => (typeof key === 'string' ? b4a.from(key, 'hex') : key))
+          : undefined
       })
+  const flushDhtCache = () =>
+    !isPrivate && !bootstrap ? saveDhtNodes(ctx.opts.storage, swarm.dht) : 0
   if (!isPrivate) tuneDht(swarm.dht)
   // dht-rpc takes another port without an error when the fixed one is busy, so a port forward would point at nothing.
   // It binds one tick after construction: listen in the same turn, with no await in between.
@@ -129,6 +147,11 @@ export async function createNetwork(ctx) {
     })
   }
   swarm.on('connection', (conn, peerInfo) => {
+    if (ctx.life.closing) {
+      conn.on('error', ignore)
+      conn.destroy()
+      return
+    }
     if (hasLanPeer(conn.remotePublicKey)) {
       conn.destroy()
       return
@@ -158,48 +181,13 @@ export async function createNetwork(ctx) {
     ctx.life.closing = true
     ctx.replication.destroy()
   })
-  // lanPeers declared above so swarm firewall yields to direct LAN sockets
   let lan = null
-  function scopeOfOverlayId(id) {
-    if (id.startsWith('source-swarm:')) return `channel:${id.slice(13)}`
-    return id
-  }
-  const discovery = await createContentDiscovery({
-    ctx,
+  const topics = await createNetworkTopics(ctx, {
     swarm,
     isPrivate,
-    announceCache,
     getLan: () => lan,
-    scopeOfOverlayId
+    contentBucketTopic
   })
-  const {
-    discoveries,
-    lanTopics,
-    announced,
-    lookups,
-    contentBuckets,
-    rotateTimer,
-    isStarted,
-    isDiscoverySettled,
-    syncDiscovery,
-    start,
-    announceContent,
-    lookupContent,
-    wantContent,
-    leaveContent,
-    releaseContent,
-    offerCopy,
-    joinOverlayTopic,
-    refreshOverlayTopic,
-    refreshAllOverlayTopics,
-    leaveOverlayTopic,
-    joinEphemeralSource,
-    leaveEphemeralSource,
-    joinContentBucket,
-    leaveContentBucket,
-    joinLanTopic,
-    leaveLanTopic
-  } = discovery
 
   let refreshTimer = null
 
@@ -210,6 +198,11 @@ export async function createNetwork(ctx) {
     if (!factory || ctx.life.closing || isPrivate) return
     const next = factory(swarm.keyPair)
     next.on('connection', (conn, info) => {
+      if (ctx.life.closing) {
+        conn.on('error', ignore)
+        conn.destroy()
+        return
+      }
       if (
         allowedSet &&
         conn.remotePublicKey &&
@@ -245,9 +238,7 @@ export async function createNetwork(ctx) {
       await next.destroy()
       return
     }
-    for (const discKey of lanTopics.values()) next.join(discKey)
-    for (const held of [...announced.values(), ...lookups.values(), ...contentBuckets.values()])
-      next.join(held.topic)
+    topics.joinLan(next)
     lan = next
   }
 
@@ -255,7 +246,7 @@ export async function createNetwork(ctx) {
     if (isPrivate) {
       refreshTimer = setInterval(() => {
         if (ctx.life.closing || swarm.connections.size >= 16) return
-        for (const d of discoveries.values()) d.refresh().catch(() => {})
+        for (const d of topics.api.discoveries.values()) d.refresh().catch(() => {})
       }, 20_000)
       refreshTimer?.unref?.()
       ctx.undo.push(() => clearInterval(refreshTimer))
@@ -281,7 +272,7 @@ export async function createNetwork(ctx) {
   async function close() {
     clearInterval(refreshTimer)
     refreshTimer = null
-    clearInterval(rotateTimer)
+    clearInterval(topics.api.rotateTimer)
     await lan?.destroy()
     lan = null
     await destroySwarm()
@@ -371,13 +362,12 @@ export async function createNetwork(ctx) {
     swarm,
     destroySwarm,
     close,
+    flushDhtCache,
     isPrivate: () => isPrivate,
     prefersLanWait: () => !isPrivate && Boolean(lan),
     supportsTopicDiscovery: () => Boolean(swarm.supportsTopicDiscovery?.() ?? true),
     recommendedInflightRange,
-    syncDiscovery,
-    start,
-    isStarted,
+    ...topics.api,
     get lan() {
       return lan
     },
@@ -386,26 +376,6 @@ export async function createNetwork(ctx) {
     peerConns,
     connListeners,
     sample,
-    discoveries,
-    joinOverlayTopic,
-    refreshOverlayTopic,
-    refreshAllOverlayTopics,
-    leaveOverlayTopic,
-    joinEphemeralSource,
-    leaveEphemeralSource,
-    joinContentBucket,
-    leaveContentBucket,
-    contentBuckets,
-    announceContent,
-    lookupContent,
-    wantContent,
-    leaveContent,
-    releaseContent,
-    offerCopy,
-    isDiscoverySettled,
-    joinLanTopic,
-    leaveLanTopic,
-    rotateTimer,
     get refreshTimer() {
       return refreshTimer
     },

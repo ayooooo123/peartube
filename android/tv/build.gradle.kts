@@ -1,7 +1,9 @@
 import peartube.buildlogic.NativeEngineTask
+import peartube.buildlogic.nativeEngineCommit
 import peartube.buildlogic.registerNativeEngine
 import peartube.buildlogic.releaseSigning
 import peartube.buildlogic.resolveCargo
+import peartube.buildlogic.sourceRevision
 import java.security.MessageDigest
 import javax.inject.Inject
 
@@ -26,6 +28,13 @@ require(engine == "js" || engine == "rust") { "peartube.engine must be js or rus
 val nativeLocal = providers.gradleProperty("peartube.nativeLocal").orNull
 val nativePrebuilt = providers.gradleProperty("peartube.nativePrebuilt").orNull
 val targetAbi = providers.gradleProperty("peartube.abi").orNull ?: "arm64-v8a"
+// Account > About this build: the commit and engine this APK was built from.
+val buildSource = sourceRevision(checkout)
+val nativeCommit = nativeEngineCommit(
+    engine,
+    nativeLock,
+    localNative = listOf(nativeLocal, nativePrebuilt).any { !it.isNullOrBlank() },
+)
 require(targetAbi == "arm64-v8a" || targetAbi == "armeabi-v7a") {
     "peartube.abi must be arm64-v8a or armeabi-v7a, not $targetAbi"
 }
@@ -178,6 +187,9 @@ android {
         versionName = appVersion
         ndk { abiFilters += targetAbi }
         buildConfigField("String", "ENGINE", "\"$engine\"")
+        buildConfigField("String", "SOURCE_COMMIT", "\"${buildSource.commit}\"")
+        buildConfigField("boolean", "SOURCE_MODIFIED", "${buildSource.modified}")
+        buildConfigField("String", "NATIVE_COMMIT", "\"$nativeCommit\"")
     }
     ndkVersion = "29.0.14206865"
 
@@ -279,6 +291,7 @@ val sharedAppTask = tasks.register<TvSharedAppTask>("syncSharedAppModels") {
         sharedAppDir.resolve("ThumbHash.kt"),
         sharedAppDir.resolve("MusicPlayer.kt"),
         sharedAppDir.resolve("AudioStreamCache.kt"),
+        sharedAppDir.resolve("FreshSessionNetwork.kt"),
         sharedAppDir.resolve("GlobalRadioEngine.kt"),
         sharedAppDir.resolve("LikedSongsStore.kt"),
         sharedAppDir.resolve("LocalStreamProxy.kt"),
@@ -324,7 +337,23 @@ androidComponents {
     }
 }
 
+// Robolectric downloads its Android SDK jar from Maven Central while tests run, with no retry, and keeps it in
+// ~/.m2/repository. CI does not cache ~/.m2, so each fresh runner downloads it again, and an HTTP error from Maven
+// Central fails a test class. Gradle resolves the same jar instead: CI caches it with ~/.gradle/caches, and Gradle
+// retries transient errors. Robolectric then reads it offline from its directory.
+// The version is Robolectric 4.15.1's jar for @Config(sdk = [29]); change it with the Robolectric version.
+val robolectricSdk: Configuration by configurations.creating { isTransitive = false }
+
+tasks.withType<Test>().configureEach {
+    inputs.files(robolectricSdk).withPropertyName("robolectricSdk").withPathSensitivity(PathSensitivity.NAME_ONLY)
+    // Gradle keeps the jar under its artifact-version file name, which is the name Robolectric looks for.
+    jvmArgumentProviders += CommandLineArgumentProvider {
+        listOf("-Drobolectric.dependency.dir=${robolectricSdk.singleFile.parent}")
+    }
+}
+
 dependencies {
+    robolectricSdk("org.robolectric:android-all-instrumented:10-robolectric-5803371-i7")
     val compose = platform("androidx.compose:compose-bom:2025.08.01")
     implementation(compose)
     implementation("androidx.compose.ui:ui")
@@ -338,6 +367,6 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.8.1")
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")
-    testImplementation("org.robolectric:robolectric:4.15.1")
+    testImplementation("org.robolectric:robolectric:4.15.1") // keep robolectricSdk in step
     testImplementation("androidx.compose.ui:ui-test-junit4")
 }

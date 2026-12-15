@@ -1,4 +1,4 @@
-import { unlinkSync } from 'node:fs'
+import { existsSync, unlinkSync } from 'node:fs'
 import { join } from 'node:path'
 import { DISCOVER_SOURCE_SET } from './discover-feeds.js'
 import { readJsonState, writeJsonState } from './state-file.js'
@@ -110,7 +110,8 @@ export function buildDirectCreatorRecord(payload, now) {
   }
 }
 
-export function mergeCreatorLists(primary, fallback, maxCreators = 200) {
+// No cap: a merge of saved follow files must not drop a saved follow. The follow cap applies to new follows only.
+export function mergeCreatorLists(primary, fallback) {
   const merged = []
   const seen = new Set()
   for (const list of [primary, fallback]) {
@@ -120,7 +121,7 @@ export function mergeCreatorLists(primary, fallback, maxCreators = 200) {
       merged.push(c)
     }
   }
-  return merged.slice(0, maxCreators)
+  return merged
 }
 
 /**
@@ -130,7 +131,6 @@ export function mergeCreatorLists(primary, fallback, maxCreators = 200) {
  */
 export function createDiscoverStore({
   storage,
-  maxCreators = 200,
   isVaultConfigured = () => false,
   isVaultLocked = () => false,
   encryptAtRest = null,
@@ -164,10 +164,10 @@ export function createDiscoverStore({
     if (!encRes.ok || !plainRes.ok) {
       if (!encRes.ok) encryptedBlocked = true
       plaintextMerged = false
-      return mergeCreatorLists(encRes.creators, plainRes.creators, maxCreators)
+      return mergeCreatorLists(encRes.creators, plainRes.creators)
     }
     encryptedBlocked = false
-    const merged = mergeCreatorLists(encRes.creators, plainRes.creators, maxCreators)
+    const merged = mergeCreatorLists(encRes.creators, plainRes.creators)
     if (saveEncryptedCreators(encFile, merged, encryptAtRest)) {
       plaintextMerged = true
       removePlaintext()
@@ -202,15 +202,13 @@ export function createDiscoverStore({
       plaintextMerged = false
       return mergeCreatorLists(
         currentCreators,
-        mergeCreatorLists(encRes.creators, plainRes.creators, maxCreators),
-        maxCreators
+        mergeCreatorLists(encRes.creators, plainRes.creators)
       )
     }
     encryptedBlocked = false
     const merged = mergeCreatorLists(
       currentCreators,
-      mergeCreatorLists(encRes.creators, plainRes.creators, maxCreators),
-      maxCreators
+      mergeCreatorLists(encRes.creators, plainRes.creators)
     )
     if (saveEncryptedCreators(encFile, merged, encryptAtRest)) {
       plaintextMerged = true
@@ -230,5 +228,17 @@ export function createDiscoverStore({
     }
   }
 
-  return { loadInitial, save, loadForVaultUnlock, flushBeforeLock }
+  // Another store folder's follow list, read with this store's vault key. Null when any follow file there cannot be
+  // read or decrypted (corrupt, another vault, or this vault locked), so the caller keeps that folder.
+  function loadFrom(dir) {
+    const plainRes = loadPlaintextCreators(join(dir, 'discover.json'))
+    if (!plainRes.ok) return null
+    const legacyEnc = join(dir, 'discover.enc')
+    if (!existsSync(legacyEnc)) return plainRes.creators
+    if (!isVaultConfigured() || isVaultLocked()) return null
+    const encRes = loadEncryptedCreators(legacyEnc, decryptAtRest)
+    return encRes.ok ? mergeCreatorLists(encRes.creators, plainRes.creators) : null
+  }
+
+  return { loadInitial, save, loadForVaultUnlock, flushBeforeLock, loadFrom }
 }

@@ -1026,6 +1026,8 @@ data class ActiveExternalPlayback(
     val selectedQualityId: String = "",
     val discoverChapters: List<VideoChapter> = emptyList(),
     val discoverStoryboard: VideoStoryboard? = null,
+    /** Timed caption tracks of a Discover video, with URLs the app can open; empty in a privacy mode. */
+    val discoverCaptions: List<VideoSubtitleTrack> = emptyList(),
 ) {
     val isDiscoverVideo: Boolean
         get() = discoverUrl.isNotBlank()
@@ -1270,6 +1272,9 @@ class AppModel(private val app: Application) {
     val streamingSavedKeys = MutableStateFlow<Set<String>>(emptySet())
     val downloads = MutableStateFlow<Map<String, DownloadProgress>>(emptyMap())
     private val downloadJobs = ConcurrentHashMap<String, Job>()
+
+    /** Everything the user asked to keep on this device, with how much of each is held now. */
+    val pinnedItems = MutableStateFlow<List<PinnedItem>>(emptyList())
     private val historyFile = AtomicFile(File(dataDir, "watch-history.json"))
     val watchHistory = MutableStateFlow(loadWatchHistory())
     private val likedSongsStore = SongCollectionFileStore(File(dataDir, "liked-songs.json"))
@@ -4083,6 +4088,7 @@ class AppModel(private val app: Application) {
                     externalSaveUrl = song.videoId.takeIf { it.isNotBlank() }?.let { "https://www.youtube.com/watch?v=$it" },
                     externalSaveKind = if (song.videoId.isNotBlank()) "youtube" else null,
                     externalVideoId = song.videoId,
+                    expectedDurationSec = song.durationSecs,
                 )
             }
         }
@@ -5683,9 +5689,20 @@ class AppModel(private val app: Application) {
     val soundFontSelected = MutableStateFlow(SoundFont.file(dataDir).isFile)
     val soundFontBusy = MutableStateFlow(false)
     val soundFontError = MutableStateFlow<String?>(null)
-    val storageBreakdown = MutableStateFlow<StorageBreakdown?>(null)
-    val storageBreakdownBusy = MutableStateFlow(false)
-    val storageBreakdownError = MutableStateFlow<String?>(null)
+    private val storageInspection = StorageInspection(scope) {
+        val raw = worker.storageBreakdown()
+        val dataDir = app.applicationInfo?.dataDir?.let(::File)
+        val androidDirs = SafeDirScanner.scanAppStorageDirs(
+            dataDir = dataDir,
+            noBackupDir = app.noBackupFilesDir,
+            filesDir = app.filesDir,
+            cacheDir = app.cacheDir,
+        )
+        StorageBreakdown.from(raw, androidDirs)
+    }
+    val storageBreakdown = storageInspection.breakdown
+    val storageBreakdownBusy = storageInspection.busy
+    val storageBreakdownError = storageInspection.error
 
     private val starts = Channel<Settings>(Channel.UNLIMITED)
     private val refreshes = Channel<Unit>(Channel.CONFLATED)
@@ -5846,6 +5863,7 @@ class AppModel(private val app: Application) {
                 if (apiUrl != null && apiUrl != lastLoadedApiUrl) {
                     lastLoadedApiUrl = apiUrl
                     refreshAcquireJobs()
+                    refreshPins()
                     refreshPlugins()
                     refreshSoulseekSettings()
                     refreshMetaSources()
@@ -5869,6 +5887,14 @@ class AppModel(private val app: Application) {
                     refreshAcquireJobs()
                     delay(2_000L)
                 }
+            }
+        }
+        // Pins download in the engine; poll them so the background policy sees each one finish.
+        scope.launch {
+            while (true) {
+                pinnedItems.first { downloadingPins(it).isNotEmpty() }
+                delay(5_000L)
+                loadPins()
             }
         }
         scope.launch {
@@ -6141,6 +6167,7 @@ class AppModel(private val app: Application) {
             (activeVideo.value != null && videoMode.value != VideoDisplayMode.Closed) ||
             downloads.value.isNotEmpty() ||
             acquireJobs.value.any { it.isActive } ||
+            downloadingPins(pinnedItems.value).isNotEmpty() ||
             System.currentTimeMillis() < backgroundSyncUntil
 
     // The one rule for the background: in front, or behind with a cast, active music, a download or
@@ -6165,7 +6192,7 @@ class AppModel(private val app: Application) {
             if (wifiLock.isHeld) wifiLock.release()
             if (multicastLock.isHeld) multicastLock.release()
         }
-        TransferService.sync(app, acquireJobs.value, downloads.value)
+        TransferService.sync(app, acquireJobs.value, downloads.value, pinnedItems.value)
         MediaPlaybackService.sync(app, currentMediaSnapshot())
     }
 
@@ -6769,29 +6796,35 @@ class AppModel(private val app: Application) {
         scope.launch {
             try {
                 notice.value = "Clearing cache & compacting storage…"
-                val (cleared, workerReclaimed) = worker.clearCache(key)
-                var reclaimed = workerReclaimed
-                if (key == null) {
-                    val extraFreed = withContext(Dispatchers.IO) {
-                        var extra = 0L
-                        val vaultLocked = vaultStatus.value.configured && vaultStatus.value.locked
-                        if (!vaultLocked) {
-                            extra += reclaimLegacyStorageNow()
+                storageInspection.mutate(
+                    mutation = {
+                        val (cleared, workerReclaimed) = worker.clearCache(key)
+                        var reclaimed = workerReclaimed
+                        if (key == null) {
+                            val extraFreed = withContext(Dispatchers.IO) {
+                                var extra = 0L
+                                val vaultLocked = vaultStatus.value.configured && vaultStatus.value.locked
+                                if (!vaultLocked) {
+                                    extra += reclaimLegacyStorageNow()
+                                }
+                                extra += runCatching { music.clearAudioCache() }.getOrDefault(0L)
+                                extra += runCatching { ExternalImageCache.clearDiskCache() }.getOrDefault(0L)
+                                extra += SafeDirScanner.purgeDirFiles(File(app.cacheDir, "tmp"))
+                                extra
+                            }
+                            reclaimed += extraFreed
                         }
-                        extra += runCatching { music.clearAudioCache() }.getOrDefault(0L)
-                        extra += runCatching { ExternalImageCache.clearDiskCache() }.getOrDefault(0L)
-                        extra += SafeDirScanner.purgeDirFiles(File(app.cacheDir, "tmp"))
-                        extra
-                    }
-                    reclaimed += extraFreed
-                }
-                refresh()
-                if (storageBreakdown.value != null) inspectStorageBreakdown()
-                notice.value = when {
-                    reclaimed > 0L -> "Freed ${formatBytes(reclaimed)} on device"
-                    cleared > 0L -> "Cleared ${formatBytes(cleared)} from cache"
-                    else -> "Storage cache compacted"
-                }
+                        cleared to reclaimed
+                    },
+                    followUp = { (cleared, reclaimed) ->
+                        refresh()
+                        notice.value = when {
+                            reclaimed > 0L -> "Freed ${formatBytes(reclaimed)} on device"
+                            cleared > 0L -> "Cleared ${formatBytes(cleared)} from cache"
+                            else -> "Storage cache compacted"
+                        }
+                    },
+                )
             } catch (e: Exception) {
                 error.value = e.message
             }
@@ -6805,40 +6838,21 @@ class AppModel(private val app: Application) {
             storageBreakdownError.value = "Storage inspection is only available on the JS engine"
             return
         }
-        if (storageBreakdownBusy.value) return
-        storageBreakdownBusy.value = true
-        storageBreakdownError.value = null
-        scope.launch(Dispatchers.IO) {
-            try {
-                val raw = worker.storageBreakdown()
-                val dataDir = app.applicationInfo?.dataDir?.let(::File)
-                val androidDirs = SafeDirScanner.scanAppStorageDirs(
-                    dataDir = dataDir,
-                    noBackupDir = app.noBackupFilesDir,
-                    filesDir = app.filesDir,
-                    cacheDir = app.cacheDir,
-                )
-                val parsed = StorageBreakdown.from(raw, androidDirs)
-                storageBreakdown.value = parsed
-            } catch (e: Exception) {
-                storageBreakdownError.value = e.message ?: "Failed to inspect storage"
-            } finally {
-                storageBreakdownBusy.value = false
-            }
-        }
+        storageInspection.request()
     }
 
-    /** Everything the user asked to keep on this device, with how much of each is held now. */
-    val pinnedItems = MutableStateFlow<List<PinnedItem>>(emptyList())
-
     fun refreshPins() {
-        scope.launch {
-            try {
-                pinnedItems.value = worker.pins()
-            } catch (e: Exception) {
-                if (e is CancellationException) throw e
-                android.util.Log.w("PearTube", "pins failed: ${e.message}")
-            }
+        scope.launch { loadPins() }
+    }
+
+    private suspend fun loadPins() {
+        try {
+            val wasDownloading = downloadingPins(pinnedItems.value).isNotEmpty()
+            pinnedItems.value = worker.pins()
+            if (wasDownloading || downloadingPins(pinnedItems.value).isNotEmpty()) applyBackgroundPolicy()
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            android.util.Log.w("PearTube", "pins failed: ${e.message}")
         }
     }
 
@@ -6860,10 +6874,13 @@ class AppModel(private val app: Application) {
     fun dropStagedCopies() {
         scope.launch {
             try {
-                val res = worker.stagedCopies(drop = true)
-                notice.value = "Freed ${formatBytes(res?.droppedBytes ?: 0L)} of downloaded files"
-                stagedCopies.value = worker.stagedCopies()
-                if (storageBreakdown.value != null) inspectStorageBreakdown()
+                storageInspection.mutate(
+                    mutation = { worker.stagedCopies(drop = true) },
+                    followUp = { res ->
+                        notice.value = "Freed ${formatBytes(res?.droppedBytes ?: 0L)} of downloaded files"
+                        stagedCopies.value = worker.stagedCopies()
+                    },
+                )
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
                 error.value = e.message
@@ -8002,6 +8019,11 @@ class AppModel(private val app: Application) {
         scope.launch {
             loopbackApi.retryJob(jobId).fold(
                 onSuccess = { job ->
+                    val refusal = job.retryRefusal()
+                    if (refusal != null) {
+                        error.value = refusal
+                        return@fold
+                    }
                     recordSubmittedJob(job)
                     notice.value = "Resuming ${job.title.ifBlank { "download" }}…"
                 },
@@ -9126,6 +9148,9 @@ class AppModel(private val app: Application) {
             selectedQualityId = activeQualityId,
             discoverChapters = watch.chapters,
             discoverStoryboard = watch.storyboard,
+            discoverCaptions = watch.subtitles.mapNotNull { track ->
+                resolveLoopbackStreamUrl(base, track.url).takeIf { it.isNotEmpty() }?.let { track.copy(url = it) }
+            },
         )
         return selectedEntry to session
     }

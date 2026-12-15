@@ -457,20 +457,31 @@ class TransferService : Service() {
             context: Context,
             jobs: List<AcquireJob>,
             localDownloads: Map<String, DownloadProgress>,
+            pins: List<PinnedItem> = emptyList(),
         ) {
+            coordinator.onSync(payload(jobs, localDownloads, pins), createBridge(context, activeInstance))
+        }
+
+        /** The notification for the active transfers, or null when none runs and the service should stop. */
+        internal fun payload(
+            jobs: List<AcquireJob>,
+            localDownloads: Map<String, DownloadProgress>,
+            pins: List<PinnedItem>,
+        ): TransferNotificationPayload? {
             val activeJobs = jobs.filter { it.isActive }
-            val totalActive = activeJobs.size + localDownloads.size
-            if (totalActive == 0) {
-                coordinator.onSync(null, createBridge(context, activeInstance))
-                return
-            }
+            val activePins = downloadingPins(pins)
+            val totalActive = activeJobs.size + localDownloads.size + activePins.size
+            if (totalActive == 0) return null
 
             val lead = activeJobs.firstOrNull()
             val title = when {
                 lead != null && totalActive > 1 -> "${lead.title.ifBlank { "Downloading" }} (+${totalActive - 1} more)"
                 lead != null -> lead.title.ifBlank { "Downloading to PearTube" }
-                localDownloads.size == 1 -> "Saving to Downloads"
-                else -> "Saving ${localDownloads.size} files to Downloads"
+                activePins.isEmpty() && localDownloads.size == 1 -> "Saving to Downloads"
+                activePins.isEmpty() -> "Saving ${localDownloads.size} files to Downloads"
+                localDownloads.isEmpty() && activePins.size == 1 ->
+                    activePins.single().title.ifBlank { "Downloading to this device" }
+                else -> "Downloading $totalActive files to this device"
             }
             val detail = when {
                 lead != null -> lead.note?.takeIf { it.isNotBlank() } ?: lead.statusLabel()
@@ -479,18 +490,14 @@ class TransferService : Service() {
             val leadFraction = lead?.progressFraction
             val progress = when {
                 leadFraction != null -> (leadFraction * 100f).toInt().coerceIn(0, 100)
-                localDownloads.isNotEmpty() -> {
-                    val bytes = localDownloads.values.sumOf { it.bytes }
-                    val total = localDownloads.values.sumOf { it.total }
+                localDownloads.isNotEmpty() || activePins.isNotEmpty() -> {
+                    val bytes = localDownloads.values.sumOf { it.bytes } + activePins.sumOf { it.localBytes }
+                    val total = localDownloads.values.sumOf { it.total } + activePins.sumOf { it.size }
                     if (total > 0L) ((bytes * 100L) / total).toInt().coerceIn(0, 100) else -1
                 }
                 else -> -1
             }
-
-            coordinator.onSync(
-                TransferNotificationPayload(title, detail, progress),
-                createBridge(context, activeInstance),
-            )
+            return TransferNotificationPayload(title, detail, progress)
         }
     }
 }

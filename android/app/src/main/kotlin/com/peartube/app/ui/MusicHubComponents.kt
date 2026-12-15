@@ -41,10 +41,10 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.peartube.app.AppModel
 import com.peartube.app.ExternalDiscoveryApi
 import com.peartube.app.GLOBAL_RADIO_SOURCE_LABEL
 import com.peartube.app.LibraryCatalog
+import com.peartube.app.ListenGridCell
 import com.peartube.app.MUSIC_MOODS
 import com.peartube.app.MusicState
 import com.peartube.app.SavedSongRecord
@@ -53,6 +53,7 @@ import com.peartube.app.SuggestedArtist
 import com.peartube.app.SuggestedSong
 import com.peartube.app.buildArtists
 import com.peartube.app.fold
+import com.peartube.app.listenGridCells
 import com.peartube.app.plural
 import com.peartube.app.sleeveHash
 
@@ -68,6 +69,8 @@ internal data class HomeArtistCircleItem(
     val subtitle: String,
     val artUrl: String,
     val hue: Int,
+    /** True for an artist from the library, false for a Discover suggestion. */
+    val inLibrary: Boolean,
     val onClick: () -> Unit,
 )
 
@@ -113,7 +116,7 @@ internal fun buildQuickPickTracks(
 internal fun buildMusicArtists(
     catalog: LibraryCatalog,
     discoverArtists: List<SuggestedArtist>,
-    model: AppModel,
+    onOpenSuggestedArtist: (SuggestedArtist) -> Unit,
     onOpenArtist: (String) -> Unit,
 ): List<HomeArtistCircleItem> {
     val result = mutableListOf<HomeArtistCircleItem>()
@@ -135,6 +138,7 @@ internal fun buildMusicArtists(
                 subtitle = plural(artist.albumCount, "album", "albums"),
                 artUrl = cachedArt,
                 hue = hue,
+                inLibrary = true,
                 onClick = { onOpenArtist(artist.key) },
             ),
         )
@@ -152,11 +156,27 @@ internal fun buildMusicArtists(
                 subtitle = artist.genre,
                 artUrl = artist.artUrl,
                 hue = hue,
-                onClick = { model.openExternalArtist(name = artist.name, artUrl = artist.artUrl) },
+                inLibrary = false,
+                onClick = { onOpenSuggestedArtist(artist) },
             ),
         )
     }
     return result
+}
+
+/**
+ * The Artists tab fallback grid, for when no library artist passes the tab's filter: [buildMusicArtists] items with
+ * library artists unlabelled, then the suggested ones. With [savedOnly] the fallback is empty. The library grid is
+ * then empty only because no album has a saved track, so every library artist here has no saved music, and
+ * suggestions stay hidden.
+ */
+internal fun listenArtistFallbackCells(
+    items: List<HomeArtistCircleItem>,
+    savedOnly: Boolean,
+): List<ListenGridCell<HomeArtistCircleItem, HomeArtistCircleItem>> {
+    if (savedOnly) return emptyList()
+    val (owned, suggested) = items.partition { it.inLibrary }
+    return listenGridCells(owned, suggested, savedOnly = false)
 }
 
 /**

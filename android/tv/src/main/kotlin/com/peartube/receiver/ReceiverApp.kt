@@ -8,6 +8,8 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.os.Build
 import android.os.PowerManager
+import android.os.Process
+import android.os.SystemClock
 import android.system.Os
 import android.util.Log
 import com.peartube.app.Settings
@@ -36,6 +38,7 @@ class ReceiverApp : Application() {
     private var cpuWakeLock: PowerManager.WakeLock? = null
 
     private var running = false
+    private val startedAtMs = SystemClock.elapsedRealtime()
 
     override fun onCreate() {
         super.onCreate()
@@ -54,7 +57,31 @@ class ReceiverApp : Application() {
             onLoad = { req -> model.handleRemoteLoad(req) },
         )
         model.attachRemoteServer(remoteServer)
+        appScope.launch {
+            worker.events.collect { if (it == ReceiverEvent.Exited) recoverEngine() }
+        }
         ensureRunning()
+    }
+
+    /**
+     * The worklet and its bridge are created once per process, so a stopped engine only comes
+     * back in a new process. An engine that stops during startup keeps the banner instead.
+     */
+    private fun recoverEngine() {
+        val uptimeMs = SystemClock.elapsedRealtime() - startedAtMs
+        val recovery = EngineRestartPolicy.afterExit(uptimeMs, screenVisible = worker.activityResumed)
+        Log.e("PearTubeTV", "Receiver engine stopped after ${uptimeMs}ms; recovery=$recovery")
+        when (recovery) {
+            EngineRecovery.Banner -> return
+            EngineRecovery.RelaunchScreen -> runCatching {
+                startActivity(
+                    Intent(this, ReceiverActivity::class.java)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK),
+                )
+            }.onFailure { Log.e("PearTubeTV", "Receiver relaunch failed", it) }
+            EngineRecovery.RestartProcess -> Unit
+        }
+        Process.killProcess(Process.myPid())
     }
 
     /**

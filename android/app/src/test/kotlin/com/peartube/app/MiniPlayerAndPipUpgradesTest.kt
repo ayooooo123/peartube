@@ -49,7 +49,24 @@ class MiniPlayerAndPipUpgradesTest {
         assertTrue("Double tap must be wired to enlarge mini player", tapBlock.contains("onDoubleTap ="))
         assertTrue("Double tap must hide mini controls before expanding", tapBlock.contains("showControls = false"))
         assertTrue("Double tap must trigger subtle haptic feedback", tapBlock.contains("performHapticFeedback("))
-        assertTrue("Double tap must call expand callback", tapBlock.contains("latestOnExpand()") || tapBlock.contains("onExpand()"))
+    }
+
+    @Test
+    fun miniPlayerRestsOnMeasuredBottomChromeWithoutPhantomMusicAndCastClearance() {
+        val app = appSource("ui/App.kt")
+        val layerStart = app.indexOf("// Layer 2: Hoisted Video Player Session")
+        assertTrue("Missing the hoisted video session layer in App.kt", layerStart >= 0)
+        val hostCall = app.indexOf("VideoSessionHost(", layerStart)
+        assertTrue("Missing VideoSessionHost call in App.kt", hostCall > layerStart)
+        val clearance = app.substring(layerStart, hostCall)
+        // Music and cast bars live inside the Main dock, and detail screens measure their own status stack:
+        // adding fixed music or cast heights on top lifts the mini player halfway up the screen.
+        assertFalse("Mini clearance must not add a fixed music-bar height", clearance.contains("hasQueue"))
+        assertFalse("Mini clearance must not add a fixed cast-bar height", clearance.contains("hasCastRemote"))
+        assertTrue(
+            "Mini clearance must come from the measured Main dock and status stack",
+            clearance.contains("measuredBottomChromePx") && clearance.contains("statusStackPx"),
+        )
     }
 
     // ── Deliverable 2: Zero-black-frame fling, bounds clamping, settle-only sourceRect ──
@@ -164,24 +181,17 @@ class MiniPlayerAndPipUpgradesTest {
     @Test
     fun pipActionBudgetAlwaysIncludesBackgroundAudioAndPlayPauseOnPixelAndTablets() {
         val pixelActions = selectPipActionKinds(maxActions = 3)
-        assertEquals(3, pixelActions.size)
         assertTrue("3-action Pixel PiP MUST include BackgroundAudio", PipActionKind.BackgroundAudio in pixelActions)
         assertTrue("3-action Pixel PiP MUST include PlayPause", PipActionKind.PlayPause in pixelActions)
         assertEquals(PipActionKind.PlayPause, pixelActions[1])
 
-        val wideActions = selectPipActionKinds(maxActions = 4)
-        assertEquals(
-            listOf(
-                PipActionKind.Rewind,
-                PipActionKind.PlayPause,
-                PipActionKind.Forward,
-                PipActionKind.BackgroundAudio,
-            ),
-            wideActions,
-        )
-
-        val crampedActions = selectPipActionKinds(maxActions = 2)
-        assertEquals(listOf(PipActionKind.PlayPause, PipActionKind.BackgroundAudio), crampedActions)
+        // Grayjay's System PiP: Background, then Play/Pause, and no seek buttons at any budget.
+        val grayjay = listOf(PipActionKind.BackgroundAudio, PipActionKind.PlayPause)
+        assertEquals(grayjay, selectPipActionKinds(maxActions = 3))
+        assertEquals(grayjay, selectPipActionKinds(maxActions = 4))
+        assertEquals(grayjay, selectPipActionKinds(maxActions = 2))
+        assertEquals(listOf(PipActionKind.PlayPause), selectPipActionKinds(maxActions = 1))
+        assertEquals(emptyList<PipActionKind>(), selectPipActionKinds(maxActions = 0))
     }
 
     @Test

@@ -7,22 +7,25 @@ import Corestore from 'corestore'
 import CoreStorage from 'hypercore-storage'
 import b4a from 'b4a'
 import hypercoreCrypto from 'hypercore-crypto'
-import { existsSync, rmSync } from 'node:fs'
+import { existsSync, readdirSync, rmSync } from 'node:fs'
 import { join, resolve, sep } from 'node:path'
 import { makeApply, makeIsTrusted } from '../apply.js'
 import { HEX64, decodeOp, isSystemViewKey } from '../protocol.js'
+import { LOCAL_DB_CF } from './local-db.js'
 import { readJsonState, writeJsonState } from '../state-file.js'
 import {
   WORKLET_READ_STORAGE_OPTS,
   dirBytes,
   entryFingerprint,
   hasWholeBlob,
-  readFoundedFromDir,
+  readLegacyIdentity,
   streamCoreRange
 } from './migrate-helpers.js'
 import { logger } from '#logger'
 
 const MIGRATION_MARKER_VERSION = 2
+// discover.json, discover.enc, and their quarantined `.corrupt-*` copies or write blocks.
+const DISCOVER_FILE = /^discover\.(json|enc)(\.|$)/
 
 async function discoverCandidateChannels(store, foundedHex, primaryKey) {
   const found = []
@@ -287,10 +290,12 @@ async function migrateLegacyDir(ctx, legacyDir, existing, migratedChannels, forc
     return { copied, skipped, locked, complete: false, hadFailure: false, errors: [] }
   }
 
-  const { founded, errors: foundedErrors } = readFoundedFromDir(legacyDir)
+  const { founded, errors: foundedErrors } = readLegacyIdentity(legacyDir)
   const coreStorage = new CoreStorage(
     csDir,
-    ctx.opts.worklet ? WORKLET_READ_STORAGE_OPTS : undefined
+    ctx.opts.worklet
+      ? { ...WORKLET_READ_STORAGE_OPTS, columnFamilies: [LOCAL_DB_CF] }
+      : { columnFamilies: [LOCAL_DB_CF] }
   )
   const oldStore = new Corestore(coreStorage)
   let hadFailure = foundedErrors.length > 0
@@ -389,6 +394,33 @@ async function cleanupGhostSources(ctx, migratedChannels) {
   return cleaned
 }
 
+// True only when the folder's saved identity proves it belongs to the active account: an equal master seed, or,
+// when either seed is unknown (vaulted folder, locked node), an equal founded channel. A missing, unreadable, or
+// different identity is treated as another account.
+function isActiveAccountDir(ctx, dir) {
+  const legacy = readLegacyIdentity(dir)
+  if (legacy.errors.length > 0) return false
+  const activeSeed = ctx.identity.idVault?.masterSeedHex() || ''
+  if (legacy.seed && activeSeed) return legacy.seed === activeSeed
+  const activeFounded = String(ctx.identity.foundedKey() || '').toLowerCase()
+  return legacy.founded !== '' && legacy.founded === activeFounded
+}
+
+// True when `dir` holds no Discover follows, or all of them were durably imported into the active store.
+async function discoverFollowsMoved(dir, importDiscoverFollows) {
+  try {
+    const found = readdirSync(dir).filter((name) => DISCOVER_FILE.test(name))
+    if (found.length === 0) return true
+    // A quarantined copy or an interrupted write cannot be imported, so the folder stays.
+    if (found.some((name) => !/^discover\.(json|enc)$/.test(name))) return false
+    if (typeof importDiscoverFollows !== 'function') return false
+    return (await importDiscoverFollows(dir)) === true
+  } catch (err) {
+    logger.warn('legacy discover follows check failed:', err?.message || err)
+    return false
+  }
+}
+
 export function createMigrator(ctx) {
   let inflight = null
 
@@ -460,8 +492,14 @@ export function createMigrator(ctx) {
 
   // Pre-unification installs left whole store folders behind. Copy what the user owns out of each, then delete
   // the folders whose copy finished with nothing private left behind. The active store, anything inside it or
-  // above it, and the protected folders (the cast store) are never deleted.
-  async function reclaimLegacyStorage({ legacyDirs = [], protectDirs = [] } = {}) {
+  // above it, and the protected folders (the cast store) are never deleted. A folder of another or unproven
+  // account is never deleted and its follows are never imported. A folder holding Discover follows is deleted
+  // only after `importDiscoverFollows(dir)` returns true (every follow durably saved in the active store).
+  async function reclaimLegacyStorage({
+    legacyDirs = [],
+    protectDirs = [],
+    importDiscoverFollows = null
+  } = {}) {
     const res = await migrateLocalLibrary({ legacyDirs, cleanupGhosts: true })
     const guarded = [ctx.opts.storage, ...protectDirs]
       .filter(Boolean)
@@ -472,7 +510,17 @@ export function createMigrator(ctx) {
     let kept = 0
     let freedBytes = 0
     for (const { dir, complete, locked } of res.dirs || []) {
-      if (!complete || locked > 0 || overlaps(dir) || resolve(dir, '..') === dir) {
+      if (
+        !complete ||
+        locked > 0 ||
+        overlaps(dir) ||
+        resolve(dir, '..') === dir ||
+        !isActiveAccountDir(ctx, dir)
+      ) {
+        kept++
+        continue
+      }
+      if (!(await discoverFollowsMoved(dir, importDiscoverFollows))) {
         kept++
         continue
       }

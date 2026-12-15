@@ -26,6 +26,7 @@ import {
   sha256Hex,
   sniffImageMime
 } from './discover-feeds.js'
+import { logger } from '#logger'
 
 export { DISCOVER_SOURCES, parseYoutubeFeedXml }
 
@@ -73,7 +74,6 @@ export function createDiscover({
 }) {
   const store = createDiscoverStore({
     storage,
-    maxCreators: MAX_CREATORS,
     isVaultConfigured,
     isVaultLocked,
     encryptAtRest,
@@ -137,6 +137,25 @@ export function createDiscover({
     registerCreatorThumbs(creators)
     if (changed) onchange?.()
     return changed
+  }
+
+  // Adds the follows saved in a pre-unification store folder to this list; on the same creator this list wins.
+  // True only once every one of them is durably saved here, so the caller may delete that folder.
+  function importLegacyFollows(dir) {
+    const legacy = store.loadFrom(dir)
+    if (!legacy) return false
+    const have = new Set(creators.map((c) => c.id))
+    const missing = legacy.filter((c) => !have.has(c.id))
+    if (missing.length === 0) return true
+    if (creators.length + missing.length > MAX_CREATORS) return false
+    try {
+      persist([...creators, ...missing])
+    } catch (err) {
+      logger.warn('legacy discover follows import failed:', err?.message || err)
+      return false
+    }
+    registerCreatorThumbs(missing)
+    return true
   }
 
   function clearForVaultLock() {
@@ -460,6 +479,7 @@ export function createDiscover({
     browse,
     thumb,
     reloadFromVault,
+    importLegacyFollows,
     clearForVaultLock,
     watch: video.watch,
     channel: video.channel,

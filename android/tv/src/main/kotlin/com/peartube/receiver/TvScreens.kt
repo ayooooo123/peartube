@@ -1288,6 +1288,7 @@ private fun TvLibraryScreen(
     onQuickMenu: (TvQuickActionMenu) -> Unit,
 ) {
     val catalog by model.catalog.collectAsState()
+    val libraryLoad by model.libraryLoad.collectAsState()
     val firstRunState by model.firstRunState.collectAsState()
     val watchHistory by model.watchHistory.collectAsState()
     val recentlyWatched by model.recentlyWatched.collectAsState()
@@ -1346,6 +1347,16 @@ private fun TvLibraryScreen(
         delay(100)
         runCatching { initialLibraryFocus.requestFocus() }
     }
+    // A Retry goes away when a list arrives. If it had the focus, the focus goes to the filter tabs, not nowhere.
+    // The holder is not Compose state: its value is read in the composition where the failure ends, before the
+    // button leaves and its focus clears.
+    val retryFocus = remember { booleanArrayOf(false) }
+    val retryHadFocus = remember(libraryLoad.failed) { retryFocus[0] }
+    LaunchedEffect(libraryLoad.failed) {
+        // The filter tabs are on screen in each filter, so their requester is attached.
+        if (!libraryLoad.failed && retryHadFocus) initialLibraryFocus.requestFocus()
+    }
+    val retryModifier = Modifier.onFocusChanged { retryFocus[0] = it.hasFocus }
 
     val historyLegacyCacheUrls = remember(filter, effectiveHistoryBackdropItem, apiUrl) {
         if (filter == TvLibraryFilter.History && effectiveHistoryBackdropItem != null) {
@@ -1430,7 +1441,27 @@ private fun TvLibraryScreen(
                         .tvPanel(RoundedCornerShape(18.dp)),
                     contentAlignment = Alignment.Center,
                 ) {
-                    if (firstRunState.accountMode.isGuestLike) {
+                    val view = libraryLoad.view(hasTiles = false)
+                    if (view == TvLibraryView.Unlinked) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Text("Your library is not available", color = TvInk, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                            Text("Linking this TV did not finish. Link it again to show your library.", color = TvDim, fontSize = 15.sp)
+                            TvFocusButton("Link this TV", onClick = model::startLinkCandidate, primary = true)
+                        }
+                    } else if (view == TvLibraryView.Loading) {
+                        Text("Loading your library…", color = TvInk, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                    } else if (view == TvLibraryView.Failed) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Text("Your library could not be loaded", color = TvInk, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                            Text(
+                                if (libraryLoad.refreshing) "Trying again…" else "Check the connection, then try again.",
+                                color = TvDim,
+                                fontSize = 15.sp,
+                            )
+                            // The button stays while the retry runs, so the focus stays on it.
+                            TvFocusButton("Retry", onClick = model::retryLibrary, modifier = retryModifier, primary = true)
+                        }
+                    } else if (firstRunState.accountMode.isGuestLike) {
                         TvGuestChannelGate(onLinkTv = model::startLinkCandidate, containerColor = TvSurface)
                     } else {
                         Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -1444,6 +1475,17 @@ private fun TvLibraryScreen(
                     }
                 }
             } else {
+                // A failed refresh keeps the tiles of the last list, and the focus on them.
+                if (libraryLoad.failed) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Text(
+                            if (libraryLoad.refreshing) "Trying again…" else "The library could not be refreshed. These titles are from the last refresh.",
+                            color = TvDim,
+                            fontSize = 15.sp,
+                        )
+                        TvFocusButton("Retry", onClick = model::retryLibrary, modifier = retryModifier)
+                    }
+                }
                 Box(Modifier.weight(1f).fillMaxWidth()) {
                     Row(Modifier.fillMaxSize(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         val rows = remember(tiles, columns) { tiles.chunked(columns) }

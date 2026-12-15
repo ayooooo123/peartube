@@ -203,6 +203,8 @@ data class AcquireJob(
     val error: String? = null,
     val note: String? = null,
     val retryable: Boolean = false,
+    // The files are saved: the next import adds them, and a new download would place a second copy.
+    val saved: Boolean = false,
     val peer: String? = null,
     val queuePlace: Int? = null,
     val tracksDone: Int? = null,
@@ -213,6 +215,14 @@ data class AcquireJob(
     val isDone: Boolean get() = status.lowercase(Locale.ROOT) in DONE_JOB_STATUSES
     val isFailed: Boolean get() = status.lowercase(Locale.ROOT) in FAILED_JOB_STATUSES
     val isRetrying: Boolean get() = phase.equals("retrying", ignoreCase = true)
+
+    // Relays that predate `retryable` retry any failed Soulseek job, unless its files are saved.
+    val canRetry: Boolean
+        get() = isFailed && !saved && (retryable || plugin.equals("soulseek", ignoreCase = true))
+
+    /** Why a Retry reply did not start the job again, or null when it runs again. */
+    fun retryRefusal(): String? =
+        if (isActive) null else error?.takeIf { it.isNotBlank() } ?: "This download cannot be retried."
 
     val progressFraction: Float?
         get() {
@@ -247,7 +257,14 @@ data class AcquireJob(
                     else -> "Downloading…"
                 }
             }
-            "saving", "importing", "processing", "muxing", "verifying", "scanning", "publishing", "announcing" -> "Saving"
+            // The engine retries a channel write that failed or ran past its limit: show why instead of "Saving".
+            "saving", "importing", "processing", "muxing", "verifying", "scanning", "publishing", "announcing" -> when {
+                !error.isNullOrBlank() -> "Retrying: $error"
+                phase.equals("waiting", ignoreCase = true) -> "Waiting to import"
+                phase.equals("importing", ignoreCase = true) || st == "importing" -> "Importing"
+                st == "announcing" || st == "publishing" -> "Adding to library"
+                else -> "Saving"
+            }
             "done", "completed", "complete", "added" -> "Added"
             "cancelled", "canceled" -> "Cancelled"
             "failed", "error", "dead" -> if (!error.isNullOrBlank()) "Failed: $error" else "Failed"
@@ -270,6 +287,7 @@ data class AcquireJob(
                 error = json.optString("error").takeUnless { json.isNull("error") || it.isBlank() },
                 note = json.optString("note").takeUnless { json.isNull("note") || it.isBlank() },
                 retryable = json.optBoolean("retryable", false),
+                saved = json.optBoolean("saved", false),
                 peer = json.optString("peer").takeUnless { json.isNull("peer") || it.isBlank() },
                 queuePlace = optNonNegativeInt(json, "queuePlace"),
                 tracksDone = optNonNegativeInt(json, "tracksDone") ?: optNonNegativeInt(json, "fileIndex"),

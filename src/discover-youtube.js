@@ -13,6 +13,28 @@ import { pickPreferredAudio } from './hls-ts.js'
 const WEBM_VIDEO_ITAGS = new Set([315, 313, 308, 271, 303, 248, 302, 247, 244, 243, 242, 278])
 const WEBM_AUDIO_ITAGS = [251, 250, 249]
 
+function indexedWebm(f) {
+  return f?.url && f.indexRange?.end && Number(f.contentLength) > 0
+}
+
+function isM4a(f) {
+  return f?.url && (Number(f.itag) === 140 || /^audio\/mp4/i.test(f.mimeType || ''))
+}
+
+// Only accept responses that buildYoutubeQualities can turn into the requested stream.
+function hasAudio(data) {
+  const formats = data?.streamingData?.adaptiveFormats
+  return (
+    Array.isArray(formats) &&
+    formats.some((f) => isM4a(f) || (indexedWebm(f) && WEBM_AUDIO_ITAGS.includes(Number(f.itag))))
+  )
+}
+
+function hasWatchStream(data) {
+  const muxed = data?.streamingData?.formats
+  return (Array.isArray(muxed) && muxed.some((f) => f?.url)) || hasAudio(data)
+}
+
 export function pickPreferredQuality(qualities, requestedQuality, audioOnly) {
   if (!qualities.length) return null
   if (audioOnly || requestedQuality === 'audio') {
@@ -52,16 +74,11 @@ export function createDiscoverYoutube({
     const headers = { 'user-agent': playerData?._ytUserAgent || YT_ANDROID_UA }
 
     const bestAudioWebm = WEBM_AUDIO_ITAGS.map((id) =>
-      pickPreferredAudio(
-        adaptive.filter(
-          (f) =>
-            Number(f?.itag) === id && f?.url && f?.indexRange?.end && Number(f?.contentLength) > 0
-        )
-      )
+      pickPreferredAudio(adaptive.filter((f) => Number(f?.itag) === id && indexedWebm(f)))
     ).find(Boolean)
     const bestAudioM4a =
       pickPreferredAudio(adaptive.filter((f) => Number(f?.itag) === 140 && f?.url)) ||
-      pickPreferredAudio(adaptive.filter((f) => /^audio\/mp4/i.test(f?.mimeType || '') && f?.url))
+      pickPreferredAudio(adaptive.filter(isM4a))
 
     const qualities = []
     const seenHeights = new Set()
@@ -69,13 +86,7 @@ export function createDiscoverYoutube({
 
     if (bestAudioWebm) {
       const webmVideos = adaptive
-        .filter(
-          (f) =>
-            WEBM_VIDEO_ITAGS.has(Number(f?.itag)) &&
-            f?.url &&
-            f?.indexRange?.end &&
-            Number(f?.contentLength) > 0
-        )
+        .filter((f) => WEBM_VIDEO_ITAGS.has(Number(f?.itag)) && indexedWebm(f))
         .sort(
           (a, b) =>
             (Number(b.height) || 0) - (Number(a.height) || 0) ||
@@ -171,7 +182,8 @@ export function createDiscoverYoutube({
     const [playerData, nextMeta] = await Promise.all([
       fetchYoutubeInnerTubePlayer(videoId, fetchBytes, {
         apiBase: youtubeApiBase,
-        preferSeekable: true
+        preferSeekable: true,
+        acceptStreams: audioOnly || quality === 'audio' ? hasAudio : hasWatchStream
       }),
       fetchYoutubeNextMeta(videoId, fetchBytes, registerThumb, { apiBase: youtubeApiBase })
     ])

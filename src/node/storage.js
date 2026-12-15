@@ -1,12 +1,14 @@
 import b4a from 'b4a'
-import Corestore from 'corestore'
-import CoreStorage from 'hypercore-storage'
+import Hypercore from 'hypercore'
 import { getDiskUsage, getUsage } from 'rocksdb-usage'
 import os from 'node:os'
 import { join } from 'node:path'
-import { unlinkSync } from 'node:fs'
 import { logger } from '#logger'
+import { openCorestore } from './corestore-open.js'
+import { LOCAL_DB_CF } from './local-db.js'
 import { inspectStorageBreakdown } from './storage-breakdown.js'
+
+Hypercore.enable(Hypercore.SMALL_WANTS)
 
 const BITFIELD_BITS_PER_PAGE = 32768
 const POPCOUNT = new Uint8Array(256)
@@ -40,12 +42,15 @@ function countBitfieldPageBits(page, pageIndex, totalLength) {
   return count
 }
 
-export async function createStorage(ctx) {
+// `open` is a seam for tests that check the options the store is opened with.
+export async function createStorage(ctx, { open = openCorestore } = {}) {
   const { storage, worklet: isWorklet } = ctx.opts
   const csDir = join(storage, 'corestore')
   // The node owns its hypercore-storage so compaction and core lookups go through that instance, not Corestore internals.
   // App worklets keep RocksDB caches and open SST readers small: a 50 GB library rides the OS page cache instead of app RAM.
   const isMobileWorklet = isWorklet && os.platform() !== 'darwin'
+  // Never set blobGarbageCollectionAgeCutOff: 1 globally on HypercoreStorage: on a relay holding
+  // live owned `.blob` files, RocksDB would rewrite live blobs during compaction.
   const storageOpts = isWorklet
     ? {
         writeBufferSize: isMobileWorklet ? 12 * 1024 * 1024 : 32 * 1024 * 1024,
@@ -58,28 +63,19 @@ export async function createStorage(ctx) {
         partitionPinningTier: 0,
         unpartitionedPinningTier: 0,
         optimizeFiltersForMemory: true,
-        treeCache: { maxSize: 512 }
+        treeCache: { maxSize: 512 },
+        columnFamilies: [LOCAL_DB_CF]
       }
-    : undefined
-  let coreStorage = new CoreStorage(csDir, storageOpts)
-  let store = new Corestore(coreStorage)
-  try {
-    await store.ready()
-  } catch (err) {
-    if (!/Invalid device file/i.test(err?.message || '')) throw err
-    await store.close().catch(() => {})
-    try {
-      unlinkSync(join(csDir, 'CORESTORE'))
-    } catch (err) {
-      if (err?.code !== 'ENOENT') {
-        logger.warn('storage CORESTORE unlink failed:', err?.message || err)
-      }
-    }
-    coreStorage = new CoreStorage(csDir, storageOpts)
-    store = new Corestore(coreStorage)
-    await store.ready()
-  }
+    : { columnFamilies: [LOCAL_DB_CF] }
+  const { store, coreStorage } = await open(csDir, storageOpts, { suspend: true })
   ctx.undo.push(() => store.close())
+
+  // Throws on failure: a close that could not sync the WAL is not a clean close (see lifecycle.close).
+  async function flushWal() {
+    if (coreStorage.closed) return
+    if (typeof coreStorage.db?.flushWAL === 'function') await coreStorage.db.flushWAL()
+    else if (typeof coreStorage.flush === 'function') await coreStorage.flush()
+  }
   async function usage() {
     if (ctx.life.closing || coreStorage.closed || !coreStorage.db) return null
     try {
@@ -169,6 +165,7 @@ export async function createStorage(ctx) {
     coreStorage,
     store,
     isMobileWorklet,
+    flushWal,
     usage,
     readCoreStats,
     breakdown: (opts = {}) => inspectStorageBreakdown(ctx, opts)

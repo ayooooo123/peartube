@@ -1,0 +1,76 @@
+{
+  "schema_version": 1,
+  "description": "Phase-2 rootless netns + tc (tbf/netem gemodel) + nftables NAT emulation profiles",
+  "profiles": {
+    "clean_wan": {
+      "description": "Symmetric clean residential WAN link",
+      "downlink_mbit": 100,
+      "uplink_mbit": 100,
+      "tbf_burst_kbit": 256,
+      "tbf_latency_ms": 50,
+      "delay_ms": 15,
+      "jitter_ms": 2,
+      "distribution": "normal",
+      "loss_model": null,
+      "nat": "full_cone"
+    },
+    "bursty_wireless": {
+      "description": "Lossy Wi-Fi / wireless link modeled with Gilbert-Elliott burst loss (gemodel)",
+      "downlink_mbit": 50,
+      "uplink_mbit": 20,
+      "tbf_burst_kbit": 128,
+      "tbf_latency_ms": 80,
+      "delay_ms": 22,
+      "jitter_ms": 12,
+      "distribution": "normal",
+      "loss_model": {
+        "kind": "gemodel",
+        "p_good_to_bad_pct": 2.0,
+        "p_bad_to_good_pct": 25.0,
+        "p_loss_in_bad_pct": 98.0,
+        "p_loss_in_good_pct": 0.5
+      },
+      "nat": "address_restricted"
+    },
+    "4g_capped": {
+      "description": "Rate-capped asymmetric 4G LTE link using tc tbf + netem",
+      "downlink_mbit": 12,
+      "uplink_mbit": 4,
+      "tbf_burst_kbit": 64,
+      "tbf_latency_ms": 100,
+      "delay_ms": 32,
+      "jitter_ms": 18,
+      "distribution": "normal",
+      "loss_model": {
+        "kind": "gemodel",
+        "p_good_to_bad_pct": 1.0,
+        "p_bad_to_good_pct": 35.0,
+        "p_loss_in_bad_pct": 95.0,
+        "p_loss_in_good_pct": 0.2
+      },
+      "nat": "symmetric"
+    },
+    "wifi_cell_handoff": {
+      "description": "Mid-transfer switch from bursty_wireless to 4g_capped with UDP NAT rebind",
+      "initial_profile": "bursty_wireless",
+      "handoff_after_s": 4.0,
+      "handoff_profile": "4g_capped",
+      "rebind_udp_ports": true,
+      "nat": "symmetric"
+    }
+  },
+  "nat_modes": {
+    "full_cone": {
+      "description": "Endpoint-independent mapping and filtering (RFC 4787 EIM/EIF)",
+      "nft_masquerade_flags": ["persistent"]
+    },
+    "address_restricted": {
+      "description": "Endpoint-independent mapping, address-dependent filtering",
+      "nft_masquerade_flags": ["persistent"]
+    },
+    "symmetric": {
+      "description": "Endpoint-dependent mapping with per-flow randomized source ports",
+      "nft_masquerade_flags": ["fully-random"]
+    }
+  }
+}

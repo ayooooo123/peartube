@@ -7,6 +7,7 @@ import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Outline
 import android.graphics.PixelFormat
+import android.media.AudioManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -16,9 +17,11 @@ import android.util.Log
 import android.view.Choreographer
 import android.view.Display
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.PixelCopy
 import android.view.RoundedCorner
 import android.view.Surface
+import android.view.SurfaceControl
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
@@ -30,6 +33,7 @@ import com.peartube.app.VideoDisplayMode
 import com.peartube.app.shouldAllowNonSeamlessFrameRate
 import com.peartube.app.shouldApplyScreenEdgesForMode
 import com.peartube.app.shouldSkipLetterboxSamplingForMode
+import kotlinx.coroutines.flow.StateFlow
 import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
@@ -39,6 +43,9 @@ private const val RELEASE_WAIT_MS = 1_000L
 
 /** Read-backs of the shown frame are this many pixels square: bars are found to 1/256th. */
 private const val SAMPLE = 256
+
+/** The video layer's alpha for one transaction of an HDR refresh: one step below opaque. */
+private const val HDR_REFRESH_ALPHA = 254f / 255f
 
 /**
  * The surfaces the player draws on: video, and subtitles above it. They sit behind the
@@ -72,7 +79,9 @@ class PlayerHost(private val activity: Activity) {
     private var readPosition = Long.MIN_VALUE
     // Bumped whenever the picture changes, so a read-back of the last one is dropped.
     private var generation = 0
-    private var backgroundAudio = false
+    private val drain = VideoDrain()
+    private val hdrRefresh = HdrLayerRefresh()
+    private val volumeKeys = HdrVolumeKeys(activity.getSystemService(AudioManager::class.java))
     private var backgroundAudioListener: ((Boolean) -> Unit)? = null
     private var pipMode = false
     private var miniMode = false
@@ -105,22 +114,52 @@ class PlayerHost(private val activity: Activity) {
         if (destroyed || hiddenForBackgroundAudio == hidden) return
         hiddenForBackgroundAudio = hidden
         if (hidden) {
-            setBackgroundAudio(true)
+            publish(drain.hide())
         }
         views?.takeUnless { it.closing }?.setBackgroundAudioHidden(hidden, if (hasFrame) frame else null)
+        if (!hidden) {
+            publish(drain.reveal())
+        }
     }
 
     /** Observes whether the video surface is absent in background audio mode; fires immediately with current state. */
     fun setBackgroundAudioListener(listener: ((Boolean) -> Unit)?) {
         backgroundAudioListener = listener
-        listener?.invoke(backgroundAudio)
+        listener?.invoke(drain.audioOnly)
     }
 
-    internal fun setBackgroundAudio(enabled: Boolean) {
-        if (backgroundAudio != enabled) {
-            backgroundAudio = enabled
-            backgroundAudioListener?.invoke(enabled)
-        }
+    internal fun setBackgroundAudio(enabled: Boolean) = publish(drain.set(enabled))
+
+    internal fun videoSurfaceBound() {
+        hdrRefresh.reset()
+        publish(drain.surfaceBound())
+    }
+
+    /**
+     * A playback state sample: the stream's dynamic range ("SDR", "HDR10", ...) and the native
+     * `presentedFrames` count. Once HDR pictures have reached the screen, makes SurfaceFlinger
+     * report the video layer to the display again ([HdrLayerRefresh]); otherwise HDR video can
+     * stay at SDR brightness. Retries on later samples until the layer takes each refresh.
+     */
+    fun dynamicRange(range: String?, presentedFrames: Long) {
+        if (!hdrRefresh.due(range, presentedFrames)) return
+        if (views?.takeUnless { it.closing }?.refreshHdrLayer() == true) hdrRefresh.done()
+    }
+
+    /** The media volume to show after a volume key that [onKey] took; null until the first. */
+    val volume: StateFlow<VolumeLevel?> get() = volumeKeys.level
+
+    /** Takes the volume keys while HDR video is on screen ([HdrVolumeKeys]). True when the key was taken. */
+    fun onKey(event: KeyEvent): Boolean {
+        val hdrOnScreen = wanted && !destroyed && hdrRefresh.hdr && !hiddenForBackgroundAudio &&
+            !pipMode && !activity.isInPictureInPictureMode
+        return volumeKeys.onKey(event, hdrOnScreen)
+    }
+
+    internal fun videoSurfaceLost() = publish(drain.surfaceLost())
+
+    private fun publish(changed: Boolean) {
+        if (changed) backgroundAudioListener?.invoke(drain.audioOnly)
     }
 
     /** Requests fresh views; old ones stay attached until native retirement is proved. */
@@ -133,7 +172,8 @@ class PlayerHost(private val activity: Activity) {
         val interactive = runCatching {
             activity.getSystemService(PowerManager::class.java)?.isInteractive != false
         }.getOrDefault(true)
-        setBackgroundAudio(hiddenForBackgroundAudio || !interactive)
+        publish(drain.reset(hidden = hiddenForBackgroundAudio, audioOnly = !interactive))
+        hdrRefresh.reset()
         forgetPicture()
         beginRetirement()
         advance()
@@ -294,7 +334,7 @@ class PlayerHost(private val activity: Activity) {
         miniMode = false
         miniCornerRadiusPx = 0f
         hiddenForBackgroundAudio = false
-        setBackgroundAudio(false)
+        publish(drain.reset(hidden = false, audioOnly = false))
         stopVsyncSampling()
         restoreDisplayMode()
         beginRetirement()
@@ -352,11 +392,11 @@ class PlayerHost(private val activity: Activity) {
                 it.fit(aspect)
                 it.setMiniMode(miniMode, miniCornerRadiusPx)
                 if (frameRate > 0f) it.setSurfaceFrameRate(frameRate)
-                if (hiddenForBackgroundAudio) {
-                    it.setBackgroundAudioHidden(true, null)
-                } else if (pipMode) {
+                // Hide first, so PiP layout does not show views that open hidden.
+                if (hiddenForBackgroundAudio) it.setBackgroundAudioHidden(true, null)
+                if (pipMode) {
                     it.setPipMode(true, if (hasFrame) frame else null)
-                } else if (hasFrame) {
+                } else if (hasFrame && !hiddenForBackgroundAudio) {
                     it.place(frame)
                 }
             }
@@ -547,6 +587,20 @@ private class PlayerViews(private val activity: Activity, host: PlayerHost, priv
         videoCallback.setDesiredFrameRate(fps)
     }
 
+    /**
+     * Makes one visible-region change on the video layer without a visible change: alpha one step
+     * down, then opaque again. SurfaceFlinger then reports the layer's HDR frames to the display.
+     * The video view sits below its window, so SurfaceView never sets this layer's alpha itself.
+     * Returns false when no shown layer took the change.
+     */
+    fun refreshHdrLayer(): Boolean {
+        if (closing || hiddenForBackgroundAudio) return false
+        val layer = video.surfaceControl?.takeIf { it.isValid } ?: return false
+        SurfaceControl.Transaction().use { it.setAlpha(layer, HDR_REFRESH_ALPHA).apply() }
+        SurfaceControl.Transaction().use { it.setAlpha(layer, 1f).apply() }
+        return true
+    }
+
     /** Copies the video surface's latest frame, whatever the view's size, scaled into [into]. */
     fun read(into: Bitmap, done: (Boolean) -> Unit): Boolean {
         if (closing || !video.holder.surface.isValid) return false
@@ -718,7 +772,7 @@ private class SurfaceCallback(
         // Switch the native player into background audio-only drain mode BEFORE retiring the
         // SurfaceView so MediaCodec releases cleanly while AAudio plays with zero buffering.
         if (role == 1 && !closed) {
-            host.setBackgroundAudio(true)
+            host.videoSurfaceLost()
         }
         retire(abandonReceipt = false, forced = true)
     }
@@ -751,7 +805,7 @@ private class SurfaceCallback(
                     val error = NativePlayer.surfaceRegistrationError(id)
                     if (error == null) {
                         if (role == 1) {
-                            host.setBackgroundAudio(false)
+                            host.videoSurfaceBound()
                         }
                         return
                     }

@@ -243,6 +243,9 @@ data class TvCanonicalMediaIdentity(
         get() = !isMovie && season != null && episode != null && season > 0 && episode > 0
 }
 
+/** A video's blocks as the player reads them over the binary engine bridge: the node's key for it, and its size. */
+data class TvDirectSource(val key: String, val size: Long)
+
 data class TvActivePlayback(
     val kind: TvPlaybackKind,
     val title: String,
@@ -252,6 +255,7 @@ data class TvActivePlayback(
     val entry: Entry? = null,
     val external: ActiveExternalPlayback? = null,
     val castCommandSeq: Long? = null,
+    val castSource: TvDirectSource? = null,
     val sessionId: Long = TvStateLogic.nextPlaybackSessionId(),
     val canonicalTarget: TvCanonicalMediaIdentity? = null,
 ) {
@@ -749,6 +753,18 @@ object TvStateLogic {
      */
     fun chapterFurthestKey(entryKey: String?, discoverUrl: String?): String? =
         discoverUrl?.takeIf { it.isNotBlank() }?.let { "ext:$it" } ?: entryKey?.takeIf { it.isNotBlank() }
+
+    /** The blocks a cast reads over the binary bridge, or null for its HTTP stream URL. */
+    fun castDirectSource(source: TvDirectSource?, streamUrl: String, binaryBridge: Boolean): TvDirectSource? =
+        source?.takeIf { binaryBridge && isP2PMediaTarget(it.key, streamUrl) }
+
+    /** The blocks a playback reads over the binary bridge, a cast like library playback, or null for its HTTP URL. */
+    fun directSource(play: TvActivePlayback, binaryBridge: Boolean): TvDirectSource? {
+        if (play.kind == TvPlaybackKind.Cast) return castDirectSource(play.castSource, play.streamUrl, binaryBridge)
+        val entry = play.entry ?: return null
+        if (!binaryBridge || !isP2PMediaTarget(entry.key, play.streamUrl, entry.locked, entry.sourceKind)) return null
+        return TvDirectSource(entry.key, entry.size)
+    }
 
     fun nextQueueItemId(): String = "vq-${queueItemCounter.getAndIncrement()}"
 
@@ -2164,6 +2180,7 @@ object TvStateLogic {
 class TvModel(
     private val appContext: Context,
     val worker: ReceiverWorker,
+    librarySearch: (suspend () -> List<Entry>)? = null,
 ) {
     companion object {
         private val EPISODE_CODE_RE = Regex("""s(\d{1,2})e(\d{1,3})""", RegexOption.IGNORE_CASE)
@@ -2195,6 +2212,16 @@ class TvModel(
 
     private val _catalog = MutableStateFlow(LibraryCatalog.Empty)
     val catalog: StateFlow<LibraryCatalog> = _catalog.asStateFlow()
+
+    private val library = TvLibraryLoader(
+        search = librarySearch ?: { worker.search() },
+        publish = { list, built ->
+            _entries.value = list
+            _catalog.value = built
+        },
+    )
+    val libraryLoad: StateFlow<TvLibraryLoad> = library.state
+    private val libraryLinking = TvLibraryLinking(library)
 
     private val _watchHistory = MutableStateFlow(loadLocalWatchHistory())
     val watchHistory: StateFlow<Map<String, WatchProgress>> = _watchHistory.asStateFlow()
@@ -2327,8 +2354,12 @@ class TvModel(
         TvLinkingAndSyncWiring(
             scope = scope,
             firstRunState = _firstRunState,
-            engine = worker.asLinkingEngine(),
+            engine = libraryLinking.engine(worker.asLinkingEngine()),
             callbacks = object : TvLinkingAndSyncStateCallbacks {
+                // The library shows no list of the new account until the link is verified and saved, or, after the
+                // link flow ended without it, until a new link or a new status shows the node on the saved account.
+                override fun onLinkedAccountReopening() = libraryLinking.onReopening()
+                override fun onLinkedAccountReopenEnded() = libraryLinking.onReopenEnded()
                 override fun currentSettings(): Settings = _settings.value
                 override fun currentStatus(): Status? = _status.value
                 override fun currentWatchHistory(): Map<String, WatchProgress> = _watchHistory.value
@@ -2407,8 +2438,7 @@ class TvModel(
                     _status.value = status
                     _identity.value = identity
                     _accountSyncStatus.value = syncStatus
-                    _entries.value = entries
-                    _catalog.value = withContext(Dispatchers.Default) { LibraryCatalog.build(entries) }
+                    libraryLinking.onApplied(entries)
                 }
                 override fun onVaultStatusUpdated(status: VaultStatus) {
                     _vaultStatus.value = status
@@ -3048,17 +3078,25 @@ class TvModel(
     fun refreshCore() {
         refreshJob?.cancel()
         refreshJob = scope.launch {
-            runCatching { worker.status() }.onSuccess { st ->
-                _status.value = st
-                handleApiUrlCandidate(st.apiUrl)
-            }
-            runCatching { worker.search() }.onSuccess { list ->
-                val built = withContext(Dispatchers.Default) { LibraryCatalog.build(list) }
-                _entries.value = list
-                _catalog.value = built
-            }
+            library.recoverWith(
+                status = {
+                    runCatching { worker.status() }.onSuccess { st ->
+                        _status.value = st
+                        handleApiUrlCandidate(st.apiUrl)
+                    }.getOrNull()
+                },
+                serves = { st -> servesSavedAccount(st, _settings.value, _firstRunState.value.accountMode.isGuestLike) },
+            )
+            // runCatching above also catches a cancel; recoverWith ends a cancelled refresh before its search, so it
+            // does not replace a newer library search.
+            library.refresh()
             refreshAccountDetailsInternal()
         }
+    }
+
+    // Searches the library again; the Retry of the library screen. A search still running gives way to this one.
+    fun retryLibrary() {
+        scope.launch { library.refresh() }
     }
 
     fun refreshAccountDetails() {
@@ -5275,6 +5313,7 @@ class TvModel(
             entry = null,
             external = null,
             castCommandSeq = cmd.seq,
+            castSource = cmd.castSource,
         )
         clearActivePlaybackSegments()
         syncStreamingFlag()
@@ -5295,6 +5334,7 @@ class TvModel(
             entryKey = playback.entry?.key.orEmpty(),
             entryId = playback.entry?.id.orEmpty(),
             mediaKind = "music",
+            castSource = playback.castSource,
         )
         openCastMusic(
             cmd = syntheticCmd,
@@ -6169,12 +6209,26 @@ class TvModel(
         _navState.value = TvStateLogic.dismissOverlay(_navState.value)
         stopMusicInternal(reportCastIdle = false)
         val meta = TvMusicCastLogic.parseCastTrackMetadata(cmd, matchedEntry)
+        val bridge = ActiveEngineBridge.current()?.takeIf { it.isBinaryRpc }
+        val direct = TvStateLogic.castDirectSource(cmd.castSource, url, bridge != null)
         musicOpenJob = scope.launch {
             val job = coroutineContext[Job]
             val opened = withContext(Dispatchers.IO + NonCancellable) {
                 runCatching {
-                    val resolvedUrl = LocalStreamProxy.resolvePlayerUrl(url)
-                    NativePlayer.openWithOptions(resolvedUrl, null, "auto", "off", false)
+                    if (bridge != null && direct != null) {
+                        NativePlayer.openWithSource(
+                            direct.size.takeIf { it > 0L } ?: -1L,
+                            null,
+                            null,
+                            "auto",
+                            "off",
+                            false,
+                            IpcByteSource(bridge, direct.key),
+                        )
+                    } else {
+                        val resolvedUrl = LocalStreamProxy.resolvePlayerUrl(url)
+                        NativePlayer.openWithOptions(resolvedUrl, null, "auto", "off", false)
+                    }
                 }.getOrDefault(0L)
             }
             if (musicOpenJob !== job) {

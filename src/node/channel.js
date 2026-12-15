@@ -4,6 +4,7 @@ import { makeApply, makeIsTrusted } from '../apply.js'
 import { HEX64, cleanText, decodeOp } from '../protocol.js'
 import { createLandingTracker } from './channel-landings.js'
 import { createChannelWriters } from './channel-writers.js'
+import { channelAppendSkip } from './dry-run.js'
 import { logger } from '#logger'
 
 // Reads take a tracker's view as far as Autobee has applied it, waiting at most a second for more. A fresh
@@ -315,7 +316,7 @@ export async function createChannel(ctx) {
     ctx.sources.indexChannelRecords(primaryCache, entriesList, discoveredList)
     if (entriesList.length > 0 || discoveredList.length > 0) {
       channelHasEntries = true
-      ctx.sources.scheduleCatalogSave?.()
+      ctx.sources.scheduleCatalogSave?.('primary')
     }
   }
 
@@ -413,21 +414,22 @@ export async function createChannel(ctx) {
     ctx.update()
   }
 
-  async function append(op) {
+  // `unadmittedWaitMs` bounds the wait of a write that this device can neither make nor claim (see appendUnlocked).
+  // Only a caller that retries and shows why passes it (src/acquire.js); others wait for the grant as before.
+  async function append(op, { unadmittedWaitMs = Infinity } = {}) {
     if (op?.type === 'announce' && op.blobs && ctx.blobs?.withBlobGate) {
       return ctx.blobs.withBlobGate(op.blobs, () => {
         if (ctx.blobs.isRetiredOwned?.(op.blobs)) {
           throw new Error('Blob core was retired before announcement')
         }
-        return appendUnlocked(op)
+        return appendUnlocked(op, unadmittedWaitMs)
       })
     }
-    return appendUnlocked(op)
+    return appendUnlocked(op, unadmittedWaitMs)
   }
 
-  async function appendUnlocked(op) {
+  async function appendUnlocked(op, unadmittedWaitMs) {
     usePrimaryChannel = true
-    if (op.type === 'announce' || op.type === 'source') channelHasEntries = true
     ctx.net.joinOverlayTopic(`channel:${primaryKey}`, channel.key, channel.discoveryKey)
     const writerHex = b4a.toString(channel.local.key, 'hex')
     const ownerRec =
@@ -440,18 +442,34 @@ export async function createChannel(ctx) {
       (idVault.channelKey === primaryKey ||
         (ownerRec && b4a.toString(ownerRec.value) === idVault.ownerPublicKey))
     )
-    if (!channel.writable && !canClaim && op.type !== 'claim' && ctx.identity.isVaultLocked()) {
-      throw new Error('Vault is locked')
-    }
+    // src/apply.js admits an unknown writer through a valid claim or a writer's grant. Without a claim, Autobase
+    // holds the write until a grant arrives (a relay may publish before the grant syncs, and a fresh joiner of a
+    // large tracker can take minutes to apply it). With `unadmittedWaitMs`, the caller gets CHANNEL_NOT_WRITABLE
+    // after that wait, and the held write still lands if a grant comes later.
+    const unadmitted = !channel.writable && !canClaim && op.type !== 'claim'
+    if (unadmitted && ctx.identity.isVaultLocked()) throw new Error('Vault is locked')
+    const giveUpAt = unadmitted ? Date.now() + unadmittedWaitMs : Infinity
     const payload =
       !channel.writable && canClaim && idVault && op.type !== 'claim'
         ? { ...op, claim: idVault.signClaim(primaryKey, writerHex) }
         : op
+    // An unadmitted writer has no role yet, so the dry-run would drop the write that Autobase holds for a grant.
+    const skipped = unadmitted ? null : await channelAppendSkip(channel, payload, writerHex)
+    if (skipped) return skipped
+    if (op.type === 'announce' || op.type === 'source') channelHasEntries = true
     const before = channel.local.length
     await channel.append(b4a.from(JSON.stringify(payload)), { optimistic: !channel.writable })
     await channel.updated()
     while (channel.local.length <= before) {
       if (ctx.life.closing) throw new Error('Node closed before the write was durable')
+      if (Date.now() >= giveUpAt) {
+        throw Object.assign(
+          new Error(
+            'This device cannot add to this channel: it is not a writer, cannot claim it, and no grant has arrived. Link the device to the channel again.'
+          ),
+          { code: 'CHANNEL_NOT_WRITABLE' }
+        )
+      }
       await new Promise((resolve) => setTimeout(resolve, 500))
       await channel.update()
     }

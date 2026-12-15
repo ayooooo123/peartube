@@ -7,6 +7,7 @@ import { cleanMusic } from './protocol.js'
 import { privateUrlsAllowed } from './ssrf.js'
 import { TERMINAL_STATUS, createResumableHttp, mergeHeaders } from './acquire-http.js'
 import { copyExistingFromPeers } from './acquire-copy.js'
+import { UNADMITTED_WAIT, joinedWrites } from './announce-within.js'
 import { readJsonState, writeJsonState } from './state-file.js'
 import { logger } from '#logger'
 
@@ -45,6 +46,8 @@ export function createAcquirer(
     onDone = null,
     // A copy of another channel's core that gains no block for this long gives way to the job's own URL.
     copyStall = 120_000,
+    // One attempt at the channel write of a stored file (`announceWithin`); the job then retries and shows why.
+    announceTimeout = 60_000,
     // Loopback and private source hosts (src/ssrf.js); link-local is refused either way.
     allowPrivateUrls = privateUrlsAllowed(),
     // Optional in-process handler for `http://peartube.internal/external/stream/<token>`.
@@ -119,6 +122,32 @@ export function createAcquirer(
     return copyExistingFromPeers({ node, job, controller, copyStall, save, releaseKeptCopy })
   }
 
+  function markAnnounced(job) {
+    Object.assign(job, {
+      status: 'done',
+      error: null,
+      announcedVerified: true,
+      retryAt: 0,
+      size: job.announce.size,
+      sha256: job.announce.sha256,
+      hashState: null,
+      hashBytes: 0
+    })
+    onDone?.(publicJob(job), job.announce)
+  }
+
+  // A write that lands after its run gave up finishes the job here; one a run still awaits is left to that run.
+  const announce = joinedWrites(
+    (op) => node.append(op, UNADMITTED_WAIT),
+    announceTimeout,
+    (jobId) => {
+      const job = jobs.find((j) => j.jobId === jobId)
+      if (!job || closed || running.has(job) || job.status !== 'announcing') return
+      markAnnounced(job)
+      safeSave('late announce')
+    }
+  )
+
   // A job is spent only once its announce is durable; save the stored blob's announce immediately after put()
   // without triggering foreign-cache GC so a restart re-announces instead of orphaning the core and re-fetching.
   async function run(job) {
@@ -138,7 +167,8 @@ export function createAcquirer(
       // A private job from before per-job keys existed gets one now, or a restart reopens its core under a second key.
       if (job.private && job.store && !job.storeKey) job.storeKey = randomBytes(32).toString('hex')
       job.status = job.announce ? 'announcing' : 'running'
-      job.error = null
+      // An announce that failed keeps its reason on show until a retry lands.
+      if (!job.announce) job.error = null
       save()
       if (!job.announce && job.existing) {
         const op = await copyExisting(job, controller)
@@ -279,22 +309,14 @@ export function createAcquirer(
         Object.assign(job, { status: 'announcing', announce: op, source: null })
         save()
       }
-      await node.append(job.announce)
-      Object.assign(job, {
-        status: 'done',
-        announcedVerified: true,
-        retryAt: 0,
-        size: job.announce.size,
-        sha256: job.announce.sha256,
-        hashState: null,
-        hashBytes: 0
-      })
-      onDone?.(publicJob(job), job.announce)
+      await announce(job.jobId, job.announce)
+      markAnnounced(job)
     } catch (err) {
       if (job.status !== 'cancelled') job.status = job.announce ? 'announcing' : 'failed'
       job.error = err.message
       if (job.status === 'announcing' && !closed) {
-        const waitMs = /vault is locked/i.test(String(err?.message)) ? 15_000 : 3_000
+        const blocked = err.code === 'CHANNEL_NOT_WRITABLE' || /vault is locked/i.test(err.message)
+        const waitMs = blocked ? 15_000 : 3_000
         job.retryAt = Date.now() + waitMs
         setTimeout(() => {
           if (!node.closing && !closed) next()
@@ -332,13 +354,22 @@ export function createAcquirer(
     }
   }
 
+  // While announces and downloads both wait, free slots alternate between the two kinds. Two stalled announces that
+  // take turns cannot hold one slot from a queued download for good, and a long queue cannot hold it from an announce.
+  // Among ready announces, the one that came due first (the lowest `retryAt`) goes first: two that never land cannot
+  // take every turn from a third.
+  let announcedLast = false
   function next() {
     const now = Date.now()
     while (!closed && running.size < concurrency) {
-      const job =
-        jobs.find((j) => !running.has(j) && j.status === 'announcing' && !(j.retryAt > now)) ||
-        jobs.find((j) => !running.has(j) && j.status === 'queued')
+      let announcing = null
+      for (const j of jobs)
+        if (!running.has(j) && j.status === 'announcing' && !(j.retryAt > now))
+          if (!announcing || (j.retryAt || 0) < (announcing.retryAt || 0)) announcing = j
+      const queued = jobs.find((j) => !running.has(j) && j.status === 'queued')
+      const job = announcedLast ? queued || announcing : announcing || queued
       if (!job) break
+      announcedLast = job === announcing
       run(job).catch((err) => {
         running.delete(job)
         logger.error('acquire job execution failed:', err?.message || err)
@@ -373,7 +404,7 @@ export function createAcquirer(
           : await node.heldBytes?.(job.announce).catch(() => 0)
         if (!(held >= (job.announce.size || 0))) continue
         try {
-          await node.append(job.announce)
+          await node.append(job.announce, UNADMITTED_WAIT)
           job.announcedVerified = true
           save()
           onDone?.(publicJob(job), job.announce)

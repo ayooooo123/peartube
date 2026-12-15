@@ -59,6 +59,10 @@ data class MediaSessionSnapshot(
         get() = "$active|$isVideo|$isCast|$title|$subtitle|$album|$playing|$buffering|$durationMs|${artworkUrl.orEmpty()}"
 }
 
+/** What playback must do after an audio-focus request returned [result]; null keeps it as it is. */
+internal fun actionAfterFocusRequest(result: Int): MediaAction? =
+    if (result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) null else MediaAction.Pause
+
 internal interface MediaForegroundBridge {
     fun startForegroundServiceSync(): Boolean
     fun stopServiceDirect()
@@ -730,9 +734,14 @@ class MediaPlaybackService : Service() {
             am.requestAudioFocus(req)
         } catch (err: Exception) {
             Log.w(TAG, "requestAudioFocus failed", err)
-            AudioManager.AUDIOFOCUS_REQUEST_FAILED
+            null
         }
         hasAudioFocus = result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+        val action = result?.let(::actionAfterFocusRequest) ?: return
+        // A denied request (a call, or another app holding focus) must stop playback. Posted, so
+        // this snapshot finishes applying before the paused one arrives.
+        pausedByTransientFocusLoss = false
+        serviceScope.launch(Dispatchers.Main) { appModelOrNull()?.dispatchMediaAction(action) }
     }
 
     private fun abandonAudioFocus() {

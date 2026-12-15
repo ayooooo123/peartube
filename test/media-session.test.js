@@ -329,10 +329,13 @@ test('media session closes a connection that stops delivering blocks, so the rea
       received.push(ch)
     }
   )
+  // The in-memory link holds no handle and the watchdog timer is unref'd: this deadline keeps the event loop alive.
+  const deadline = new AbortController()
   const outcome = await Promise.race([
     read.then(() => 'done'),
-    sleep(5000, 'still waiting', { ref: false })
+    sleep(5000, 'still waiting', { signal: deadline.signal }).catch(() => 'cancelled')
   ])
+  deadline.abort()
   assert.equal(outcome, 'done', 'a read on a silent connection must finish over a fresh one')
   assert.equal(joins, 2)
   assert.ok(b4a.equals(b4a.concat(received), payload))

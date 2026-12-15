@@ -59,6 +59,9 @@ data class MediaSessionSnapshot(
         get() = "$active|$isVideo|$isCast|$title|$subtitle|$album|$playing|$buffering|$durationMs|${artworkUrl.orEmpty()}"
 }
 
+/** What playback must do after an audio-focus request returned [result]; null keeps it as it is. */
+internal fun actionAfterFocusRequest(result: Int): MediaAction? = null
+
 internal interface MediaForegroundBridge {
     fun startForegroundServiceSync(): Boolean
     fun stopServiceDirect()

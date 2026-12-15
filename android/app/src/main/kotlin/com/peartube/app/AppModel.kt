@@ -6799,10 +6799,10 @@ class AppModel(private val app: Application) {
                             }
                             reclaimed += extraFreed
                         }
-                        refresh()
                         cleared to reclaimed
                     },
                     followUp = { (cleared, reclaimed) ->
+                        refresh()
                         notice.value = when {
                             reclaimed > 0L -> "Freed ${formatBytes(reclaimed)} on device"
                             cleared > 0L -> "Cleared ${formatBytes(cleared)} from cache"
@@ -6859,12 +6859,11 @@ class AppModel(private val app: Application) {
         scope.launch {
             try {
                 storageInspection.mutate(
-                    mutation = {
-                        val res = worker.stagedCopies(drop = true)
+                    mutation = { worker.stagedCopies(drop = true) },
+                    followUp = { res ->
                         notice.value = "Freed ${formatBytes(res?.droppedBytes ?: 0L)} of downloaded files"
                         stagedCopies.value = worker.stagedCopies()
                     },
-                    followUp = {},
                 )
             } catch (e: Exception) {
                 if (e is CancellationException) throw e

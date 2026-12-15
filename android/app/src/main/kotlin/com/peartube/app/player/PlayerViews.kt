@@ -19,6 +19,7 @@ import android.view.Gravity
 import android.view.PixelCopy
 import android.view.RoundedCorner
 import android.view.Surface
+import android.view.SurfaceControl
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
@@ -39,6 +40,9 @@ private const val RELEASE_WAIT_MS = 1_000L
 
 /** Read-backs of the shown frame are this many pixels square: bars are found to 1/256th. */
 private const val SAMPLE = 256
+
+/** The video layer's alpha for one transaction of an HDR refresh: one step below opaque. */
+private const val HDR_REFRESH_ALPHA = 254f / 255f
 
 /**
  * The surfaces the player draws on: video, and subtitles above it. They sit behind the
@@ -73,6 +77,7 @@ class PlayerHost(private val activity: Activity) {
     // Bumped whenever the picture changes, so a read-back of the last one is dropped.
     private var generation = 0
     private val drain = VideoDrain()
+    private val hdrRefresh = HdrLayerRefresh()
     private var backgroundAudioListener: ((Boolean) -> Unit)? = null
     private var pipMode = false
     private var miniMode = false
@@ -121,7 +126,21 @@ class PlayerHost(private val activity: Activity) {
 
     internal fun setBackgroundAudio(enabled: Boolean) = publish(drain.set(enabled))
 
-    internal fun videoSurfaceBound() = publish(drain.surfaceBound())
+    internal fun videoSurfaceBound() {
+        hdrRefresh.reset()
+        publish(drain.surfaceBound())
+    }
+
+    /**
+     * A playback state sample: the stream's dynamic range ("SDR", "HDR10", ...) and the native
+     * `presentedFrames` count. Once HDR pictures have reached the screen, makes SurfaceFlinger
+     * report the video layer to the display again ([HdrLayerRefresh]); otherwise HDR video can
+     * stay at SDR brightness. Retries on later samples until the layer takes each refresh.
+     */
+    fun dynamicRange(range: String?, presentedFrames: Long) {
+        if (!hdrRefresh.due(range, presentedFrames)) return
+        if (views?.takeUnless { it.closing }?.refreshHdrLayer() == true) hdrRefresh.done()
+    }
 
     internal fun videoSurfaceLost() = publish(drain.surfaceLost())
 
@@ -140,6 +159,7 @@ class PlayerHost(private val activity: Activity) {
             activity.getSystemService(PowerManager::class.java)?.isInteractive != false
         }.getOrDefault(true)
         publish(drain.reset(hiddenForBackgroundAudio || !interactive))
+        hdrRefresh.reset()
         forgetPicture()
         beginRetirement()
         advance()
@@ -551,6 +571,20 @@ private class PlayerViews(private val activity: Activity, host: PlayerHost, priv
     fun setSurfaceFrameRate(fps: Float) {
         if (closing) return
         videoCallback.setDesiredFrameRate(fps)
+    }
+
+    /**
+     * Makes one visible-region change on the video layer without a visible change: alpha one step
+     * down, then opaque again. SurfaceFlinger then reports the layer's HDR frames to the display.
+     * The video view sits below its window, so SurfaceView never sets this layer's alpha itself.
+     * Returns false when no shown layer took the change.
+     */
+    fun refreshHdrLayer(): Boolean {
+        if (closing || hiddenForBackgroundAudio) return false
+        val layer = video.surfaceControl?.takeIf { it.isValid } ?: return false
+        SurfaceControl.Transaction().use { it.setAlpha(layer, HDR_REFRESH_ALPHA).apply() }
+        SurfaceControl.Transaction().use { it.setAlpha(layer, 1f).apply() }
+        return true
     }
 
     /** Copies the video surface's latest frame, whatever the view's size, scaled into [into]. */

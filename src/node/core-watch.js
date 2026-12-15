@@ -14,7 +14,9 @@ export function attachCoreAnomalyWatch(ctx) {
     const discoveryKey = raw.discoveryKey || null
     if (!key && !discoveryKey) return
     const id = discoveryKey ? b4a.toString(discoveryKey, 'hex') : b4a.toString(key, 'hex')
-    if (monitors.has(id)) return
+    // A monitor that is closing (its core was just dropped) must not block the monitor for the reopened core.
+    const prev = monitors.get(id)
+    if (prev && !prev.closing && !prev.closed) return
 
     const opts = key
       ? { key, discoveryKey: discoveryKey || undefined, weak: true, active: false }
@@ -39,9 +41,12 @@ export function attachCoreAnomalyWatch(ctx) {
     session.on('invalid-request', (err) => {
       logger.warn('hypercore invalid-request:', tag, err?.message || err)
     })
-    session.once('close', () => monitors.delete(id))
+    const forget = () => {
+      if (monitors.get(id) === session) monitors.delete(id)
+    }
+    session.once('close', forget)
     session.ready().catch((err) => {
-      monitors.delete(id)
+      forget()
       if (!ctx.life?.closing && err?.code !== 'STORAGE_EMPTY') {
         logger.debug('core-watch monitor ready failed:', tag, err?.message || err)
       }

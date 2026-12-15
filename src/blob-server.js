@@ -384,6 +384,18 @@ export function createBlobRangeServer(store, opts = {}) {
       await core.close().catch(noop)
       return
     }
+    // suspend() aborts only registered streams: a request still resolving when it began must not start one now.
+    if (suspended || closingPromise) {
+      await core.close().catch(noop)
+      if (res.headersSent) res.destroy()
+      else {
+        res.removeHeader('Content-Range')
+        res.removeHeader('Content-Length')
+        res.statusCode = 503
+        res.end()
+      }
+      return
+    }
 
     // Feed ByteStream with prefetch off and slide one tight download window ahead of the live HTTP block cursor.
     const rs = new ByteStream(core, info.blob, {

@@ -315,3 +315,39 @@ test('media session ignores MKV trailing Cues tail probe in streamProgress and t
   )
   assert.equal(mgr.streamProgress().get(hex), 512 * 1024 + 131_072)
 })
+
+test('media session suspend() fails an in-flight P2P read instead of ending it cleanly', async (t) => {
+  const { blobSpecEncoding, createMediaSessionManager } = await loadMediaSession()
+  const { store, hex, blob, payload } = await createSeededBlob(t, blobSpecEncoding, 1_500_000)
+  const mgr = createMediaSessionManager({
+    getStore: () => store.session(),
+    resolveBlob: async (keyBuf) => ({ key: keyBuf, active: false })
+  })
+  t.after(async () => {
+    await mgr.abortAll()
+  })
+  const sess = await mgr.open({
+    kind: 'p2p',
+    key: 'film',
+    blobs: hex,
+    blobSpec: c.encode(blobSpecEncoding, blob),
+    purpose: 'play'
+  })
+
+  // A clean return would let HRPC send a successful end of stream for a truncated file.
+  let received = 0
+  await assert.rejects(
+    mgr.readStream({ handle: sess.handle, offset: 0, length: payload.byteLength }, async (ch) => {
+      received += ch.byteLength
+      mgr.suspend()
+    }),
+    { code: 'MEDIA_SUSPENDED' }
+  )
+  assert.ok(received < payload.byteLength, 'the read stopped early')
+  await assert.rejects(
+    mgr.readStream({ handle: sess.handle, offset: 0, length: 1024 }, async () => {}),
+    { code: 'MEDIA_SUSPENDED' },
+    'a read started while suspended fails too'
+  )
+  mgr.resume()
+})

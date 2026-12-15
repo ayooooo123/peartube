@@ -163,7 +163,13 @@ function spawnProductionWorklet() {
       },
       emit() {}
     }
+    const hostListeners = {}
     globalThis.__peartubeStowAttach = (ipc) => ({
+      // The real runtime is an event emitter that relays host control frames such as `configure`.
+      on(name, fn) {
+        hostListeners[name] = fn
+        return this
+      },
       run(getFactory) {
         const factory = getFactory()
         stopWorker = factory({ ipc }, () => {
@@ -182,6 +188,13 @@ function spawnProductionWorklet() {
     }
     assert.equal(readyCalled, true, 'production worklet/worker.js must call ready()')
     assert.equal(typeof stopWorker, 'function', 'production worklet/worker.js must return stop()')
+    // bare-stow-runtime exits the worker once the host's grace passes, so teardown must be sized from it.
+    assert.equal(
+      typeof hostListeners.configure,
+      'function',
+      "production worklet/worker.js must read the host's shutdown grace from `configure`"
+    )
+    hostListeners.configure({ grace: 5000 })
 
     const hrpc = new HRPC(clientStream)
     hrpc.onWorkerEvent(({ name, payloadJson }) => {

@@ -494,6 +494,10 @@ const methods = {
     })
 }
 
+// bare-stow-runtime exits the worker once the host's grace passes (5 s by default: DEFAULT_GRACE in the Android
+// host's stow Ipc.kt), so teardown gets the grace minus 1 s to report its own timeout and exit code first.
+let teardownMs = 4_000
+
 // Non-fatal background warnings log to native system log and notify the host; keep the
 // P2P node alive across transient peer/socket/mDNS errors instead of letting
 // bare-stow-runtime tear down RocksDB and exit the worklet.
@@ -546,13 +550,16 @@ function start({ ipc: channel }, ready) {
   return async function stop() {
     clearInterval(lanTimer)
     clearInterval(transferTimer)
-    await withTimeout(serial(close), 15_000, 'worklet teardown')
+    await withTimeout(serial(close), teardownMs, 'worklet teardown')
   }
 }
 
 const prevUncaught = new Set(Bare.listeners('uncaughtException'))
 const prevRejection = new Set(Bare.listeners('unhandledRejection'))
 const stow = runtime.attach(Bare.IPC)
+stow.on('configure', ({ grace }) => {
+  teardownMs = Math.max(1_000, Number(grace) - 1_000 || 4_000)
+})
 for (const fn of Bare.listeners('uncaughtException')) {
   if (!prevUncaught.has(fn)) Bare.off('uncaughtException', fn)
 }

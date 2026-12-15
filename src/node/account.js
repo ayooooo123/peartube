@@ -273,8 +273,13 @@ export async function createAccountSync(ctx) {
         ? { ...op, claim: idVault.signClaim(currentAccountKey, writerHex) }
         : op
     const dry = await dryRunAccountOp(bee, payload, writerHex)
-    if (!dry.ok || !dry.changed)
-      return { skipped: true, ok: dry.ok, changed: false, reason: dry.reason || 'noop' }
+    // apply would drop a rejected op, so the caller must not report it as written.
+    if (!dry.ok) {
+      throw Object.assign(new Error(`Account write rejected: ${dry.reason}`), {
+        code: 'ACCOUNT_WRITE_REJECTED'
+      })
+    }
+    if (!dry.changed) return { skipped: true, ok: true, changed: false, reason: 'noop' }
     const before = bee.local.length
     await bee.append(b4a.from(JSON.stringify(payload)), { optimistic: !bee.writable })
     await bee.updated()

@@ -9,18 +9,17 @@ import Corestore from 'corestore'
 import CoreStorage from 'hypercore-storage'
 import { createNode } from '../src/index.js'
 import { createCatalogCache } from '../src/node/catalog-cache.js'
-import { createLocalDb, LOCAL_DB_CF } from '../src/node/local-db.js'
-import { dryRunAccountOp, dryRunChannelOp } from '../src/node/dry-run.js'
-import {
-  createDebouncedLock,
-  createRuntimeGuards,
-  createSyncLimiter,
-  withPermits,
-  yieldIfBusy
-} from '../src/node/runtime-guards.js'
 import { makeApply } from '../src/apply.js'
 import { encryptAccountValue, makeAccountApply } from '../src/account-apply.js'
 import { deriveIdentityFromSeed } from '../src/mnemonic.js'
+// Dynamic imports: on a base without these modules, the tests fail by assertion instead of at load.
+const localDbMod = await import('../src/node/local-db.js').catch(() => ({}))
+const dryRunMod = await import('../src/node/dry-run.js').catch(() => ({}))
+const guardsMod = await import('../src/node/runtime-guards.js').catch(() => ({}))
+const { createLocalDb, LOCAL_DB_CF } = localDbMod
+const { dryRunAccountOp, dryRunChannelOp } = dryRunMod
+const { createDebouncedLock, createRuntimeGuards, createSyncLimiter, withPermits, yieldIfBusy } =
+  guardsMod
 
 const HEX_A = 'a'.repeat(64)
 const HEX_B = 'b'.repeat(64)
@@ -48,6 +47,8 @@ function makeAnnounce(id, title, blobs = HEX_B) {
 }
 
 test('local-db: CF CRUD, atomic batch, scanPrefix, WAL-pin flush, and zero disturbance to existing Hypercores', async (t) => {
+  assert.equal(typeof createLocalDb, 'function', 'local-db exports createLocalDb')
+  assert.equal(typeof LOCAL_DB_CF, 'string', 'local-db exports LOCAL_DB_CF')
   const dir = makeTmpDir('pt-wave-a-localdb-', t)
   const csDir = join(dir, 'corestore')
 
@@ -138,6 +139,8 @@ test('local-db: CF CRUD, atomic batch, scanPrefix, WAL-pin flush, and zero distu
 })
 
 test('catalog-cache: incremental per-channel CF writes only dirty keys and migrates legacy catalog-cache.json', async (t) => {
+  assert.equal(typeof createLocalDb, 'function', 'local-db exports createLocalDb')
+  assert.equal(typeof LOCAL_DB_CF, 'string', 'local-db exports LOCAL_DB_CF')
   const dir = makeTmpDir('pt-wave-a-catcache-', t)
   const cs = new CoreStorage(join(dir, 'corestore'), { columnFamilies: [LOCAL_DB_CF] })
   const store = new Corestore(cs, { suspend: true })
@@ -310,6 +313,7 @@ test('catalog-cache: incremental per-channel CF writes only dirty keys and migra
 })
 
 test('dryRunChannelOp: rejects invalid, unauthorized, stale, and noop ops without growing writer core length', async (t) => {
+  assert.equal(typeof dryRunChannelOp, 'function', 'dry-run exports dryRunChannelOp')
   const dir = makeTmpDir('pt-wave-a-dry-ch-', t)
   const node = await createNode({ storage: dir, bootstrap: [], streamServer: false })
   t.after(async () => {
@@ -417,6 +421,7 @@ test('dryRunChannelOp: rejects invalid, unauthorized, stale, and noop ops withou
 })
 
 test('dryRunAccountOp: rejects unauthorized and stale rev/ts writes without growing writer core length', async (t) => {
+  assert.equal(typeof dryRunAccountOp, 'function', 'dry-run exports dryRunAccountOp')
   const dir = makeTmpDir('pt-wave-a-dry-acc-', t)
   const cs = new CoreStorage(join(dir, 'account-store'))
   const store = new Corestore(cs)
@@ -508,6 +513,11 @@ test('dryRunAccountOp: rejects unauthorized and stale rev/ts writes without grow
 })
 
 test('runtime-guards: TaskBackoff, ReadyGuard, debounced ScopeLock, Promaphore, and node.close() cleanup', async (t) => {
+  assert.equal(typeof createDebouncedLock, 'function', 'runtime-guards exports createDebouncedLock')
+  assert.equal(typeof createRuntimeGuards, 'function', 'runtime-guards exports createRuntimeGuards')
+  assert.equal(typeof createSyncLimiter, 'function', 'runtime-guards exports createSyncLimiter')
+  assert.equal(typeof withPermits, 'function', 'runtime-guards exports withPermits')
+  assert.equal(typeof yieldIfBusy, 'function', 'runtime-guards exports yieldIfBusy')
   // 1. ScopeLock({ debounce: true }) coalesces a burst of concurrent triggers.
   const lock = createDebouncedLock()
   let runs = 0
@@ -593,6 +603,7 @@ test('runtime-guards: TaskBackoff, ReadyGuard, debounced ScopeLock, Promaphore, 
 })
 
 test('makeApply helper sanity: direct dryRunChannelOp matches apply.js on standalone Autobee', async (t) => {
+  assert.equal(typeof dryRunChannelOp, 'function', 'dry-run exports dryRunChannelOp')
   const dir = makeTmpDir('pt-wave-a-standalone-', t)
   const cs = new CoreStorage(join(dir, 'cs'))
   const store = new Corestore(cs)

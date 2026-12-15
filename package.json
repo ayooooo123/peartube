@@ -108,6 +108,7 @@
     "test:cast": "node --test test/cast.e2e.js",
     "test:web": "node --test test/web-player.e2e.js",
     "e2e:sm": "node scripts/e2e-state-machines.mjs",
+    "e2e:gate": "node scripts/e2e-device-gate.mjs",
     "test:quarantine": "PEARTUBE_QUARANTINE=1 node --test --test-name-pattern='roaming from LAN to public DHT|a native receiver reads ahead one bounded window' test/lan.test.js test/cast.e2e.js",
     "app": "sh desktop/bundle.sh --open",
     "app:rust": "sh desktop/bundle.sh --engine rust --open",

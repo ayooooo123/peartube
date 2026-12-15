@@ -57,7 +57,7 @@ run_cargo_wasm() {
 
 compress_asset() {
   SRC="$1"
-  gzip -9 -c "$SRC" > "${SRC}.gz"
+  gzip -9 -n -c "$SRC" > "${SRC}.gz"
   if command -v brotli >/dev/null 2>&1; then
     brotli -q 11 -f -o "${SRC}.br" "$SRC"
   elif command -v node >/dev/null 2>&1; then
@@ -100,9 +100,12 @@ compress_asset "$ROOT/web/assets/peartube_web.wasm"
 
 # The pins this build came from; test/ui.e2e.js fails when web/Cargo.lock has moved on without a rebuild.
 shasum -a 256 "$ROOT/web/Cargo.lock" | cut -d' ' -f1 > "$ROOT/web/assets/peartube_web.lock.sha256"
-# The sources and pins this build came from; test/web-wasm-inputs.test.js computes the same hash and fails when any
-# input changed without a rebuild. Format: sha256 over "<sha256>  <path>\n" per input, paths sorted bytewise.
-(cd "$ROOT" && { find web/src web/.cargo -type f; printf '%s\n' web/Cargo.toml web/Cargo.lock web/build.sh; } \
-  | LC_ALL=C sort | while IFS= read -r f; do shasum -a 256 "$f"; done) \
-  | shasum -a 256 | cut -d' ' -f1 > "$ROOT/web/assets/peartube_web.inputs.sha256"
+# The sources and pins this build came from, and the files it wrote. test/web-wasm-inputs.test.js computes both
+# hashes and fails when an input changed without a rebuild, or when the WASM is not the file this build wrote.
+# Each line: sha256 over "<sha256>  <path>\n" per file, paths sorted bytewise, then the group name.
+digest() { (cd "$ROOT" && LC_ALL=C sort | while IFS= read -r f; do shasum -a 256 "$f"; done) | shasum -a 256 | cut -d' ' -f1; }
+{
+  printf '%s  inputs\n' "$( (cd "$ROOT" && find web/src web/.cargo -type f; printf '%s\n' web/Cargo.toml web/Cargo.lock web/build.sh) | digest)"
+  printf '%s  outputs\n' "$(for t in peartube_web peartube_web_lite; do for s in '' .br .gz; do echo "web/assets/$t.wasm$s"; done; done | digest)"
+} > "$ROOT/web/assets/peartube_web.inputs.sha256"
 ls -lh "$ROOT/web/assets"/peartube_web*.wasm*

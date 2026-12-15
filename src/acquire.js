@@ -65,10 +65,7 @@ export function createAcquirer(
   }
   let jobs = []
   try {
-    jobs = readJsonState(file, {
-      onMissing: () => [],
-      validate: validateJobList
-    })
+    jobs = readJsonState(file, { onMissing: () => [], validate: validateJobList })
   } catch (err) {
     logger.error('acquire jobs load failed:', err?.message || err)
   }
@@ -481,8 +478,8 @@ export function createAcquirer(
   }
 
   // Cancels a queued or running job; a finished, failed, cancelled or announcing one is dismissed from the list.
-  // An announcing job keeps its finished file: its write may already be held by Autobee and land later, and the
-  // library then refers to that core (its Remove reclaims it).
+  // An announcing job gives up its slot at once and keeps its finished file: its write may be held by Autobee and
+  // land later, and the library then refers to that core (its Remove reclaims it).
   // shortcut: a file whose write never lands stays on disk unreferenced; add a sweep of owned cores no entry names
   // if such orphans add up.
   function cancel(jobId) {
@@ -514,6 +511,7 @@ export function createAcquirer(
       jobs = nextJobs
       job.status = 'removed'
       drop()
+      if (running.delete(job) && !node.closing && !closed) next()
     }
     return publicJob(job)
   }

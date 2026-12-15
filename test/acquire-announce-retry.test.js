@@ -6,6 +6,7 @@ import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createAcquirer } from '../src/acquire.js'
+import { joinedWrites } from '../src/announce-within.js'
 
 // One acquirer with one slot over the given saved jobs. `put` and `append` wait until the test settles them, so each
 // run ends where the test says; Date is mocked, so each announce backoff ends where the test says.
@@ -51,7 +52,7 @@ function oneSlot(t, records) {
     pending.delete(key)
     for (let i = 0; i < 5; i++) await settle()
   }
-  return { calls, fail, settle, tick: (ms) => t.mock.timers.tick(ms) }
+  return { acq, calls, fail, settle, tick: (ms) => t.mock.timers.tick(ms) }
 }
 
 test('two stalled announces that take turns leave the one slot to a queued download', async (t) => {
@@ -315,4 +316,46 @@ test('Cancel of an announcing job whose write fails keeps its file and kept copy
   assert.deepEqual(acq.list(), [])
   assert.deepEqual(saved(), [])
   assert.deepEqual(done, [])
+})
+
+// Run() can wait minutes for a cancelled job's write to settle; the slot it held went to nobody until then.
+test('Cancel of an announcing job whose write hangs gives its slot to a queued download at once', async (t) => {
+  const { acq, calls, settle } = oneSlot(t, [
+    { jobId: 'a', status: 'announcing' },
+    { jobId: 'b', status: 'queued' }
+  ])
+  await settle()
+  assert.deepEqual(calls, ['append a'])
+  assert.equal(acq.cancel('a')?.status, 'removed')
+  for (let i = 0; i < 5; i++) await settle()
+  assert.deepEqual(calls, ['append a', 'put b'])
+})
+
+// A write refused for now still waits in Autobee and lands once the device is granted. A retry that appended the op
+// again each time (every ~35 s) left copies that all landed after the grant.
+test('a retry after a write was refused for now joins that write, and the write still finishes the job', async () => {
+  const appended = []
+  const landed = []
+  let land = null
+  const write = joinedWrites(
+    (op) => {
+      appended.push(op)
+      const landing = new Promise((resolve) => {
+        land = resolve
+      })
+      return Promise.reject(
+        Object.assign(new Error('not admitted'), { code: 'CHANNEL_NOT_WRITABLE', landing })
+      )
+    },
+    1_000,
+    (key) => landed.push(key)
+  )
+  await assert.rejects(write('job', { id: 'x' }), { code: 'CHANNEL_NOT_WRITABLE' })
+  await assert.rejects(write('job', { id: 'x' }), { code: 'CHANNEL_NOT_WRITABLE' })
+  assert.equal(appended.length, 1, 'the retry did not append the op again')
+  land()
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.deepEqual(landed, ['job'])
+  await assert.rejects(write('job', { id: 'x' }), { code: 'CHANNEL_NOT_WRITABLE' })
+  assert.equal(appended.length, 2, 'a write after the landing is a new one')
 })

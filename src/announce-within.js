@@ -1,5 +1,5 @@
-// How long the acquirer's channel write waits for a grant when this device can neither write nor claim the channel
-// (src/node/channel.js `append`). It is under the 60 s announce attempt, so a job shows CHANNEL_NOT_WRITABLE.
+// How long the acquirer's channel write waits to be admitted when this device is not a writer yet, with or without a
+// claim (src/node/channel.js `append`). It is under the 60 s announce attempt, so a job shows CHANNEL_NOT_WRITABLE.
 export const UNADMITTED_WAIT = { unadmittedWaitMs: 20_000 }
 
 // A channel write (src/node/channel.js `append`) waits on Autobee and has no limit of its own. A file that is saved must

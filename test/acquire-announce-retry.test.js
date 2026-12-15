@@ -2,7 +2,7 @@
 // next() skipped the job until that time, and nothing in the new process ever woke it again (network.test.js hung).
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createAcquirer } from '../src/acquire.js'
@@ -224,4 +224,95 @@ test('a channel write that never returns ends each attempt with a reason and fin
   } finally {
     acq.close()
   }
+})
+
+// One saved job left `announcing` whose channel write the test lands or fails. Cancel did nothing for it: the job sat
+// in the list for good while its write hung (Pixel 9 Pro, four songs).
+function announcingJob(t, { jobId, existing = null }) {
+  const jobsFile = join(mkdtempSync(join(tmpdir(), 'peartube-announce-cancel-')), 'jobs.json')
+  const announce = {
+    type: 'announce',
+    id: `imdb:tt99000${jobId.length}`,
+    title: jobId,
+    size: 1,
+    sha256: '3'.repeat(64),
+    blobs: (existing ? '4' : '5').repeat(64)
+  }
+  writeFileSync(
+    jobsFile,
+    JSON.stringify([
+      {
+        jobId,
+        id: announce.id,
+        title: jobId,
+        plugin: 'http-acquire',
+        channel: true,
+        status: 'announcing',
+        created: Date.now(),
+        store: 'video:' + 'a'.repeat(32),
+        ...(existing ? { existing } : {}),
+        announce,
+        source: null
+      }
+    ])
+  )
+  const calls = []
+  let write = null
+  const node = {
+    closing: false,
+    append: () =>
+      new Promise((resolve, reject) => {
+        write = { resolve, reject }
+      }),
+    dropStore: async (name) => calls.push(`drop ${name}`),
+    keepCopy: async (hex, on) => calls.push(`keep ${hex.slice(0, 4)} ${on}`)
+  }
+  const done = []
+  const acq = createAcquirer(node, jobsFile, {
+    concurrency: 1,
+    onDone: (job) => done.push(job.jobId)
+  })
+  t.after(() => acq.close())
+  const settle = async () => {
+    for (let i = 0; i < 10; i++) await new Promise((resolve) => setImmediate(resolve))
+  }
+  const saved = () => JSON.parse(readFileSync(jobsFile, 'utf8')).map((j) => j.jobId)
+  return { acq, calls, done, saved, settle, write: () => write }
+}
+
+test('Cancel removes an announcing job whose write hangs, and a late landing does not bring it back', async (t) => {
+  const { acq, calls, done, saved, settle, write } = announcingJob(t, { jobId: 'hung' })
+  await settle()
+  assert.ok(write(), 'the announce runs')
+  const removed = acq.cancel('hung')
+  assert.equal(removed?.status, 'removed')
+  assert.equal(removed.jobId, 'hung')
+  assert.deepEqual(acq.list(), [])
+  assert.deepEqual(saved(), [])
+  write().resolve()
+  await settle()
+  assert.equal(acq.get('hung'), null, 'the landed write does not bring the job back')
+  assert.deepEqual(saved(), [])
+  assert.deepEqual(done, [])
+  assert.deepEqual(calls, [], 'a landed announce keeps its file: the library holds it')
+})
+
+// Autobee may hold a write it refused for now (src/node/channel.js `append`) and land it later; the library then
+// refers to the job's core, so a cancelled announce keeps its file and its kept copy.
+test('Cancel of an announcing job whose write fails keeps its file and kept copy and stays gone', async (t) => {
+  const existing = { key: null, size: 1, sha256: '3'.repeat(64), blobs: '4'.repeat(64), blob: {} }
+  const { acq, calls, done, saved, settle, write } = announcingJob(t, {
+    jobId: 'failing',
+    existing
+  })
+  await settle()
+  assert.equal(acq.cancel('failing')?.status, 'removed')
+  write().reject(Object.assign(new Error('refused'), { code: 'CHANNEL_NOT_WRITABLE' }))
+  await settle()
+  acq.kick()
+  await settle()
+  assert.deepEqual(calls, [])
+  assert.deepEqual(acq.list(), [])
+  assert.deepEqual(saved(), [])
+  assert.deepEqual(done, [])
 })

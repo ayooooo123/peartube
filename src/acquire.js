@@ -310,7 +310,8 @@ export function createAcquirer(
         save()
       }
       await announce(job.jobId, job.announce)
-      markAnnounced(job)
+      // Cancelled while its write ran: the job left the list, and a late landing must not bring it back.
+      if (job.status !== 'removed') markAnnounced(job)
     } catch (err) {
       if (job.status !== 'cancelled') job.status = job.announce ? 'announcing' : 'failed'
       job.error = err.message
@@ -479,7 +480,11 @@ export function createAcquirer(
     return publicJob(job)
   }
 
-  // Cancels a queued or running job; a finished, failed or cancelled one is dismissed from the list.
+  // Cancels a queued or running job; a finished, failed, cancelled or announcing one is dismissed from the list.
+  // An announcing job keeps its finished file: its write may already be held by Autobee and land later, and the
+  // library then refers to that core (its Remove reclaims it).
+  // shortcut: a file whose write never lands stays on disk unreferenced; add a sweep of owned cores no entry names
+  // if such orphans add up.
   function cancel(jobId) {
     const job = jobs.find((j) => j.jobId === jobId)
     if (!job) return null
@@ -503,7 +508,7 @@ export function createAcquirer(
       }
       controller?.abort()
       if (!controller) drop()
-    } else if (job.status !== 'announcing') {
+    } else {
       const nextJobs = jobs.filter((j) => j !== job)
       save(nextJobs)
       jobs = nextJobs

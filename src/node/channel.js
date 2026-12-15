@@ -434,7 +434,7 @@ export async function createChannel(ctx) {
     const writerHex = b4a.toString(channel.local.key, 'hex')
     const ownerRec =
       !channel.writable && ctx.identity.idVault
-        ? await channel.view.get(b4a.from('meta/owner'))
+        ? await channel.view.get(b4a.from('meta/owner'), { timeout: VIEW_READ_TIMEOUT_MS })
         : null
     const idVault = ctx.identity.idVault
     const canClaim = Boolean(
@@ -442,13 +442,15 @@ export async function createChannel(ctx) {
       (idVault.channelKey === primaryKey ||
         (ownerRec && b4a.toString(ownerRec.value) === idVault.ownerPublicKey))
     )
-    // src/apply.js admits an unknown writer through a valid claim or a writer's grant. Without a claim, Autobase
+    // src/apply.js admits an unknown writer through a valid claim or a writer's grant. Without either, Autobase
     // holds the write until a grant arrives (a relay may publish before the grant syncs, and a fresh joiner of a
-    // large tracker can take minutes to apply it). With `unadmittedWaitMs`, the caller gets CHANNEL_NOT_WRITABLE
-    // after that wait, and the held write still lands if a grant comes later.
+    // large tracker can take minutes to apply it). A claim is no promise: apply checks it against the owner key in
+    // this device's view and refuses it while that record is missing there or names another owner, so a claimer
+    // waits too. With `unadmittedWaitMs`, the caller gets CHANNEL_NOT_WRITABLE after that wait, and the held write
+    // still lands if a grant comes later.
     const unadmitted = !channel.writable && !canClaim && op.type !== 'claim'
     if (unadmitted && ctx.identity.isVaultLocked()) throw new Error('Vault is locked')
-    const giveUpAt = unadmitted ? Date.now() + unadmittedWaitMs : Infinity
+    const giveUpAt = channel.writable ? Infinity : Date.now() + unadmittedWaitMs
     const payload =
       !channel.writable && canClaim && idVault && op.type !== 'claim'
         ? { ...op, claim: idVault.signClaim(primaryKey, writerHex) }
@@ -465,7 +467,7 @@ export async function createChannel(ctx) {
       if (Date.now() >= giveUpAt) {
         throw Object.assign(
           new Error(
-            'This device cannot add to this channel: it is not a writer, cannot claim it, and no grant has arrived. Link the device to the channel again.'
+            'This device cannot add to this channel: it is not a writer, no claim of it was accepted, and no grant has arrived. Link the device to the channel again.'
           ),
           { code: 'CHANNEL_NOT_WRITABLE' }
         )

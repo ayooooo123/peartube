@@ -34,14 +34,24 @@ class ExternalSaveStatusTest {
         fun requested(saves: Any, key: String): Any =
             saves().getMethod("requested", String::class.java).invoke(saves, key)
 
-        fun submitted(saves: Any, key: String, job: AcquireJob): Any =
-            saves().getMethod("submitted", String::class.java, AcquireJob::class.java).invoke(saves, key, job)
+        /** [after] is the number of the next job list request, as the model passes it. */
+        fun submitted(saves: Any, key: String, job: AcquireJob, after: Long): Any =
+            method(saves(), "submitted", String::class.java, AcquireJob::class.java, Long::class.javaPrimitiveType!!)
+                .invoke(saves, key, job, after)
 
         fun requestEnded(saves: Any, key: String): Any =
             saves().getMethod("requestEnded", String::class.java).invoke(saves, key)
 
-        fun reconcile(saves: Any, listed: List<AcquireJob>, vanishedDone: Set<String>): Any =
-            saves().getMethod("reconcile", List::class.java, Set::class.java).invoke(saves, listed, vanishedDone)
+        /** Applies the job list of request number [snapshot]. */
+        fun reconcile(saves: Any, listed: List<AcquireJob>, snapshot: Long): Any =
+            method(saves(), "reconcile", List::class.java, Long::class.javaPrimitiveType!!)
+                .invoke(saves, listed, snapshot)
+
+        private fun method(type: Class<*>, name: String, vararg params: Class<*>): java.lang.reflect.Method {
+            val found = runCatching { type.getMethod(name, *params) }.getOrNull()
+            assertNotNull("ExternalSaves.$name tells job lists apart by request order", found)
+            return found!!
+        }
 
         /** The (video, audio) button states, by name: Unsaved, Saving or Saved. */
         fun status(
@@ -92,13 +102,13 @@ class ExternalSaveStatusTest {
         assertEquals("tap", "Saving", audio(saves))
 
         val running = job("j1", "yt:0011223344556677889a:s01e01", "downloading")
-        saves = Api.requestEnded(Api.submitted(saves, key, running), key)
+        saves = Api.requestEnded(Api.submitted(saves, key, running, after = 1), key)
         assertEquals("job runs", "Saving", audio(saves, listOf(running)))
-        saves = Api.reconcile(saves, listOf(running), emptySet())
+        saves = Api.reconcile(saves, listOf(running), snapshot = 1)
         assertEquals("job still runs", "Saving", audio(saves, listOf(running)))
 
         val done = running.copy(status = "done")
-        saves = Api.reconcile(saves, listOf(done), emptySet())
+        saves = Api.reconcile(saves, listOf(done), snapshot = 2)
         assertEquals("job done", "Saved", audio(saves, listOf(done)))
         assertEquals("the video button stays", "Unsaved", video(saves, listOf(done)))
     }
@@ -110,11 +120,11 @@ class ExternalSaveStatusTest {
         assertEquals("tap", "Saving", video(saves))
 
         val running = job("j2", watch.acquireId, "queued")
-        saves = Api.requestEnded(Api.submitted(saves, key, running), key)
+        saves = Api.requestEnded(Api.submitted(saves, key, running, after = 1), key)
         assertEquals("job runs", "Saving", video(saves, listOf(running)))
 
         val done = running.copy(status = "done")
-        saves = Api.reconcile(saves, listOf(done), emptySet())
+        saves = Api.reconcile(saves, listOf(done), snapshot = 1)
         assertEquals("job done", "Saved", video(saves, listOf(done)))
         assertEquals("the audio button stays", "Unsaved", audio(saves, listOf(done)))
     }
@@ -122,20 +132,39 @@ class ExternalSaveStatusTest {
     @Test
     fun jobThatLeavesTheListAfterRunningCountsAsDone() {
         val key = Api.key(pageId, audioOnly = true)
-        val saves = Api.submitted(Api.requested(Api.empty(), key), key, job("j3", "yt:x:s01e01", "downloading"))
+        val running = job("j3", "yt:x:s01e01", "downloading")
+        val saves = Api.submitted(Api.requested(Api.empty(), key), key, running, after = 1)
 
-        assertEquals("not listed yet", "Saving", audio(Api.reconcile(saves, emptyList(), emptySet())))
-        assertEquals("gone after running", "Saved", audio(Api.reconcile(saves, emptyList(), setOf("j3"))))
+        assertEquals("never listed", "Saving", audio(Api.reconcile(saves, emptyList(), snapshot = 1)))
+        val listed = Api.reconcile(saves, listOf(running), snapshot = 1)
+        assertEquals("gone after running", "Saved", audio(Api.reconcile(listed, emptyList(), snapshot = 2)))
+    }
+
+    // A job list request that started before the acquire request returned cannot show the new job. Its late
+    // answer must never end the save, even after a newer list showed the job running.
+    @Test
+    fun jobListOlderThanTheSaveNeverEndsIt() {
+        val key = Api.key(pageId, audioOnly = true)
+        val running = job("j5", "yt:x:s01e01", "downloading")
+        var saves = Api.submitted(Api.requested(Api.empty(), key), key, running, after = 5)
+
+        saves = Api.reconcile(saves, emptyList(), snapshot = 4)
+        assertEquals("old list before the new one", "Saving", audio(saves, listOf(running)))
+        saves = Api.reconcile(saves, listOf(running), snapshot = 5)
+        saves = Api.reconcile(saves, emptyList(), snapshot = 4)
+        assertEquals("old list after the new one", "Saving", audio(saves, listOf(running)))
+        saves = Api.reconcile(saves, listOf(running.copy(status = "done")), snapshot = 6)
+        assertEquals("job done", "Saved", audio(saves))
     }
 
     @Test
     fun failedOrCancelledSaveBringsTheButtonBack() {
         val key = Api.key(pageId, audioOnly = true)
         val running = job("j4", "yt:x:s01e01", "downloading")
-        val saves = Api.submitted(Api.requested(Api.empty(), key), key, running)
+        val saves = Api.submitted(Api.requested(Api.empty(), key), key, running, after = 1)
 
-        assertEquals("job failed", "Unsaved", audio(Api.reconcile(saves, listOf(running.copy(status = "failed")), emptySet())))
-        assertEquals("job cancelled", "Unsaved", audio(Api.reconcile(saves, listOf(running.copy(status = "cancelled")), emptySet())))
+        assertEquals("job failed", "Unsaved", audio(Api.reconcile(saves, listOf(running.copy(status = "failed")), snapshot = 1)))
+        assertEquals("job cancelled", "Unsaved", audio(Api.reconcile(saves, listOf(running.copy(status = "cancelled")), snapshot = 1)))
         assertEquals("request failed", "Unsaved", audio(Api.requestEnded(Api.requested(Api.empty(), key), key)))
     }
 

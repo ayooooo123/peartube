@@ -13,14 +13,24 @@ fun externalSaveKey(pageId: String, audioOnly: Boolean): String =
     (if (audioOnly) "audio|" else "video|") + pageId.trim().lowercase(Locale.ROOT)
 
 /**
- * Saves that started on an external video page. [jobs] maps a save key to its acquire job id, or to "" while
- * the acquire request is in flight. A key moves to [saved] when its job is done.
+ * One running save. [jobId] is "" while the acquire request is in flight. Only a job list whose request
+ * started at snapshot [after] or later can show the job. [seen] is true once such a list showed it running.
+ */
+data class ExternalSaveJob(val jobId: String = "", val after: Long = 0L, val seen: Boolean = false)
+
+/**
+ * Saves that started on an external video page. [jobs] maps a save key to its running save. A key moves to
+ * [saved] when its job is done.
  *
  * The page cannot use the acquire id of the watch result for this: an audio save gets a different acquire
  * id (a music track id), so only the job id that the acquire request returns identifies the save.
+ *
+ * The caller numbers its job list requests in the order they start (snapshot 1, 2, …). A list from a
+ * request that started before the acquire request returned may not show the job yet, so it never changes
+ * that save.
  */
 data class ExternalSaves(
-    val jobs: Map<String, String> = emptyMap(),
+    val jobs: Map<String, ExternalSaveJob> = emptyMap(),
     val saved: Set<String> = emptySet(),
 ) {
     val pending: Boolean get() = jobs.isNotEmpty()
@@ -31,37 +41,42 @@ data class ExternalSaves(
         else -> ExternalSaveState.Unsaved
     }
 
-    fun requested(key: String): ExternalSaves = copy(jobs = jobs + (key to ""), saved = saved - key)
+    fun requested(key: String): ExternalSaves = copy(jobs = jobs + (key to ExternalSaveJob()), saved = saved - key)
 
-    fun submitted(key: String, job: AcquireJob): ExternalSaves = when {
-        job.isActive -> copy(jobs = jobs + (key to job.jobId))
+    /** Binds [key] to [job]. [after] is the number of the next job list request that starts. */
+    fun submitted(key: String, job: AcquireJob, after: Long): ExternalSaves = when {
+        job.isActive -> copy(jobs = jobs + (key to ExternalSaveJob(job.jobId, after)))
         job.isDone -> copy(jobs = jobs - key, saved = saved + key)
         else -> copy(jobs = jobs - key)
     }
 
     /** Drops [key] when its acquire request ended without a job (an error or a cancelled request). */
-    fun requestEnded(key: String): ExternalSaves = if (jobs[key] == "") copy(jobs = jobs - key) else this
+    fun requestEnded(key: String): ExternalSaves = if (jobs[key]?.jobId == "") copy(jobs = jobs - key) else this
 
     /**
-     * Applies a fresh job list. A job that is gone from [listed] but was active in the list before
-     * ([vanishedDone]) counts as done. A failed or cancelled job drops its key, so the button comes back.
+     * Applies the job list of request [snapshot]. A job that this list no longer shows, after an earlier
+     * list showed it running, counts as done. A failed or cancelled job drops its key, so the button comes
+     * back.
      */
-    fun reconcile(listed: List<AcquireJob>, vanishedDone: Set<String>): ExternalSaves {
+    fun reconcile(listed: List<AcquireJob>, snapshot: Long): ExternalSaves {
         if (jobs.isEmpty()) return this
         val byId = listed.associateBy { it.jobId }
-        val left = LinkedHashMap<String, String>(jobs.size)
+        val left = LinkedHashMap<String, ExternalSaveJob>(jobs.size)
         val done = HashSet<String>()
-        for ((key, jobId) in jobs) {
-            val job = byId[jobId]
+        for ((key, save) in jobs) {
+            if (save.jobId.isEmpty() || snapshot < save.after) {
+                left[key] = save
+                continue
+            }
+            val job = byId[save.jobId]
             when {
-                jobId.isEmpty() -> left[key] = jobId
-                job == null -> if (jobId in vanishedDone) done += key else left[key] = jobId
-                job.isActive -> left[key] = jobId
+                job == null -> if (save.seen) done += key else left[key] = save
+                job.isActive -> left[key] = save.copy(seen = true)
                 job.isDone -> done += key
             }
         }
-        if (left.size == jobs.size) return this
-        return ExternalSaves(left, saved + done)
+        val next = ExternalSaves(left, saved + done)
+        return if (next == this) this else next
     }
 }
 

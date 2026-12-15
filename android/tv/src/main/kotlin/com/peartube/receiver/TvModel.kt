@@ -2537,6 +2537,8 @@ class TvModel(
     private val _externalSaves = MutableStateFlow(ExternalSaves())
     val externalSaves: StateFlow<ExternalSaves> = _externalSaves.asStateFlow()
     private var externalSavesPoll: Job? = null
+    /** Counts job list requests in the order they start; see [ExternalSaves]. */
+    private var jobListSnapshot = 0L
 
     private val _searchExternalVideos = MutableStateFlow<List<DiscoverItem>>(emptyList())
     val searchExternalVideos: StateFlow<List<DiscoverItem>> = _searchExternalVideos.asStateFlow()
@@ -3125,12 +3127,9 @@ class TvModel(
     }
 
     private suspend fun loadAcquireJobs() {
+        val snapshot = ++jobListSnapshot
         loopbackApi.listJobs().onSuccess { jobs ->
-            val vanishedDone = _acquireJobs.value
-                .filter { old -> old.isActive && jobs.none { it.jobId == old.jobId } }
-                .map { it.jobId }
-                .toSet()
-            _externalSaves.value = _externalSaves.value.reconcile(jobs, vanishedDone)
+            _externalSaves.value = _externalSaves.value.reconcile(jobs, snapshot)
             _acquireJobs.value = jobs
         }
     }
@@ -3850,9 +3849,7 @@ class TvModel(
                     } else {
                         "Saving \"$cleanTitle\" to PearTube…"
                     }
-                    _externalSaves.value = _externalSaves.value.submitted(saveKey, job)
-                    // List the job now, so a job that leaves the list before the next read counts as done.
-                    _acquireJobs.value = listOf(job) + _acquireJobs.value.filterNot { it.jobId == job.jobId }
+                    _externalSaves.value = _externalSaves.value.submitted(saveKey, job, after = jobListSnapshot + 1)
                     refreshAcquireJobs()
                     pollExternalSaves()
                 }.onFailure { err ->

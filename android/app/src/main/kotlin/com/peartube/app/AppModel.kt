@@ -1512,6 +1512,8 @@ class AppModel(private val app: Application) {
     private val cinemaDiscoverCache = ConcurrentHashMap<String, CinemaDiscoverData>()
     private var featuredCreatorsLoaded = false
     private var previousActiveJobIds: Set<String> = emptySet()
+    /** Counts job list requests in the order they start; see [ExternalSaves]. */
+    private var jobListSnapshot = 0L
     private var seenDoneJobIds: Set<String> = emptySet()
     private var seenDoneJobIdsSeeded = false
     private var lastLoadedApiUrl: String? = null
@@ -7953,6 +7955,7 @@ class AppModel(private val app: Application) {
     fun refreshAcquireJobs() {
         if (status.value?.apiUrl.isNullOrBlank()) return
         scope.launch {
+            val snapshot = ++jobListSnapshot
             loopbackApi.listJobs().onSuccess { jobs ->
                 val doneIds = jobs.filter { it.isDone }.map { it.jobId }.toSet()
                 val newlySeenDone = if (seenDoneJobIdsSeeded) {
@@ -7966,7 +7969,7 @@ class AppModel(private val app: Application) {
                     it.isDone && (it.jobId in previousActiveJobIds || newlySeenDone.any { done -> done.jobId == it.jobId })
                 }
                 val vanishedDone = previousActiveJobIds.filter { oldId -> jobs.none { it.jobId == oldId } }
-                externalSaves.value = externalSaves.value.reconcile(jobs, vanishedDone.toSet())
+                externalSaves.value = externalSaves.value.reconcile(jobs, snapshot)
                 val jobsById = jobs.associateBy { it.jobId }
                 val trackedSaves = streamingSaveJobs.value
                 if (trackedSaves.isNotEmpty()) {
@@ -9290,7 +9293,7 @@ class AppModel(private val app: Application) {
                 }
                 result.fold(
                     onSuccess = { job ->
-                        externalSaves.value = externalSaves.value.submitted(saveKey, job)
+                        externalSaves.value = externalSaves.value.submitted(saveKey, job, after = jobListSnapshot + 1)
                         recordSubmittedJob(job)
                         notice.value = if (audioOnly) {
                             "Saving audio for ${watch.title}…"

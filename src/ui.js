@@ -11742,10 +11742,11 @@ const DOVI_P5_FS = [
 ].join(String.fromCharCode(10))
 
 // Draws each presented MSE frame through DOVI_P5_FS, keyed by requestVideoFrameCallback mediaTime.
-function createDoviP5 (video, canvas) {
-  if (typeof video.requestVideoFrameCallback !== 'function') return null
+// onLost runs once if the browser drops the WebGL context; the pass is dead after that.
+function createDoviP5 (video, canvas, onLost) {
+  if (typeof video.requestVideoFrameCallback !== 'function') throw new Error('no requestVideoFrameCallback')
   const gl = canvas.getContext('webgl2', { alpha: false, antialias: false, depth: false, stencil: false, preserveDrawingBuffer: false })
-  if (!gl) return null
+  if (!gl || gl.isContextLost()) throw new Error('no WebGL2 context')
   const compile = (type, src) => {
     const s = gl.createShader(type)
     gl.shaderSource(s, src)
@@ -11828,6 +11829,8 @@ function createDoviP5 (video, canvas) {
     draw(meta.mediaTime)
   }
   cb = video.requestVideoFrameCallback(onFrame)
+  const lost = () => onLost()
+  canvas.addEventListener('webglcontextlost', lost, { once: true })
   return {
     ingest (buf) {
       const add = doviP5Parse(buf)
@@ -11842,6 +11845,7 @@ function createDoviP5 (video, canvas) {
     redraw () { return lastTime >= 0 && draw(lastTime) },
     stop () {
       if (cb) { try { video.cancelVideoFrameCallback(cb) } catch {} cb = 0 }
+      canvas.removeEventListener('webglcontextlost', lost)
       frames = []
       bound = null
       canvas.style.display = 'none'
@@ -11855,6 +11859,21 @@ function stopDoviP5 (p) {
   if (!p?.doviP5) return
   p.doviP5.stop()
   p.doviP5 = null
+}
+// Without the pass the carrier plays with wrong colours: say so once instead of retrying every segment.
+function failDoviP5 (p, err) {
+  stopDoviP5(p)
+  if (p.doviP5Failed) return
+  p.doviP5Failed = true
+  console.warn('[peartube] dolby vision pass', err)
+  p.updateBadge?.()
+  tellDoviP5Failure(p)
+}
+// Start-up statuses replace the toast, so it waits until playback runs; the next parameters message retries.
+function tellDoviP5Failure (p) {
+  if (!p.doviP5Failed || p.doviP5Told || !p.primed) return
+  p.doviP5Told = true
+  showStatus('Dolby Vision colours are not available in this browser', true)
 }
 
 function audioOutTime (ctx) {
@@ -15071,6 +15090,7 @@ function openPlayer (entry, at = 0) {
       parts.push(vt.codec + tag)
     }
     if (at) parts.push(at.codec)
+    if (p.doviP5Failed) parts.push('Dolby Vision colours off')
     $('pBadge').textContent = parts.join(' \\u00b7 ')
   }
   p.updateBadge = updateBadge
@@ -15218,8 +15238,13 @@ function openPlayer (entry, at = 0) {
       updateBadge()
       seekTo(currentMediaTime(), { forceFull: true })
     } else if (m.type === 'doviP5') {
-      if (!p.doviP5) {
-        try { p.doviP5 = createDoviP5(video, $('pDoviCanvas')) } catch (err) { console.warn('[peartube] dolby vision pass', err) }
+      tellDoviP5Failure(p)
+      if (!p.doviP5 && !p.doviP5Failed) {
+        try {
+          p.doviP5 = createDoviP5(video, $('pDoviCanvas'), () => { if (player === p) failDoviP5(p, new Error('WebGL context lost')) })
+        } catch (err) {
+          failDoviP5(p, err)
+        }
       }
       p.doviP5AwaitParams = false
       p.doviP5?.ingest(m.buf)

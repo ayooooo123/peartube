@@ -1,4 +1,9 @@
-import { API_PORT } from '../src/protocol.js'
+import { existsSync, lstatSync, readdirSync, renameSync, rmdirSync } from 'node:fs'
+import { basename, dirname, join } from 'node:path'
+import { logger } from '#logger'
+import { deriveIdentityFromSeed } from '../src/mnemonic.js'
+import { readLegacyIdentity } from '../src/node/migrate-helpers.js'
+import { API_PORT, HEX64 } from '../src/protocol.js'
 
 export function noteFor({ node, lanWanted, suspended, lanHost, lanError, seen }) {
   if (!node || !lanWanted) return null
@@ -185,4 +190,88 @@ export function resolveStartStorageDir({
   }
   if (explicitStorageDir) return explicitStorageDir
   return opts.storage
+}
+
+// Builds before #769 kept the node in `<root>/trackers/<folder>`. Since #769 every host starts it in `<root>/node`.
+// On the first start after that upgrade, this moves the old folder into `node/` whole. A fresh seed cannot write to
+// the channel that the settings name. Copying only the seed is not enough either: a granted writer's access lives in
+// its writer core, and a founder that appends from an empty genesis core forks the core that its peers hold.
+// Returns the folder it moved, or null when `storageDir` is in use or no old folder clearly belongs to this account.
+export function adoptLegacyNodeStore(storageDir, { tracker = '', masterSeed = '' } = {}) {
+  if (!storageDir || !isUnusedDir(storageDir)) return null
+  const dir = pickLegacyStore(join(dirname(storageDir), 'trackers'), { tracker, masterSeed })
+  if (!dir) return null
+  try {
+    if (existsSync(storageDir)) rmdirSync(storageDir)
+    renameSync(dir, storageDir)
+  } catch (err) {
+    logger.warn(`moving the old node store ${dir} failed:`, err?.message || err)
+    return null
+  }
+  logger.info(`moved the old node store ${dir} to ${storageDir}`)
+  return dir
+}
+
+function isUnusedDir(dir) {
+  let stat
+  try {
+    stat = lstatSync(dir)
+  } catch (err) {
+    return err?.code === 'ENOENT'
+  }
+  return stat.isDirectory() && readdirSync(dir).length === 0
+}
+
+// The old folder of the account that `tracker` (else `masterSeed`) names: the folder named after the channel, as
+// builds before #769 named it, or else the only one whose identity owns that channel. With neither, the only old
+// folder that holds an identity.
+function pickLegacyStore(trackersDir, { tracker, masterSeed }) {
+  let names
+  try {
+    names = readdirSync(trackersDir)
+  } catch (err) {
+    if (err?.code !== 'ENOENT') logger.warn(`reading ${trackersDir} failed:`, err?.message || err)
+    return null
+  }
+  const stores = names.map((name) => join(trackersDir, name)).filter(isNodeStore)
+  const key = String(tracker || '')
+    .trim()
+    .toLowerCase()
+  const seed = String(masterSeed || '')
+    .trim()
+    .toLowerCase()
+  const owner = HEX64.test(key) ? key : HEX64.test(seed) ? channelKeyOf(seed) : ''
+  if (owner) {
+    const named = stores.find((dir) => basename(dir) === owner)
+    if (named) return named
+    const owned = stores.filter((dir) => ownsChannel(dir, owner))
+    return owned.length === 1 ? owned[0] : null
+  }
+  const withIdentity = stores.filter(
+    (dir) => existsSync(join(dir, 'identity.json')) || existsSync(join(dir, 'vault.enc'))
+  )
+  return withIdentity.length === 1 ? withIdentity[0] : null
+}
+
+function isNodeStore(dir) {
+  const name = basename(dir)
+  if (name === 'node' || name === 'cast') return false
+  try {
+    return lstatSync(dir).isDirectory() && lstatSync(join(dir, 'corestore')).isDirectory()
+  } catch {
+    return false
+  }
+}
+
+function ownsChannel(dir, key) {
+  const { founded, seed, errors } = readLegacyIdentity(dir)
+  if (errors.length > 0) return false
+  return founded === key || (seed !== '' && channelKeyOf(seed) === key)
+}
+
+function channelKeyOf(seed) {
+  const id = deriveIdentityFromSeed(seed)
+  const key = id.channelKey
+  id.zeroize()
+  return key
 }

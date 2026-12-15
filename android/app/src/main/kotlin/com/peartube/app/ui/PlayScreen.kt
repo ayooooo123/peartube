@@ -20,6 +20,7 @@ import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.VectorConverter
 import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -83,6 +84,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
@@ -100,6 +102,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import com.peartube.shared.clock
@@ -110,6 +113,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.lerp
 import androidx.compose.ui.unit.min
 import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
@@ -2141,7 +2145,6 @@ internal fun MiniPlayerContent(
     val density = LocalDensity.current
     val haptics = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
-    val latestOnExpand by rememberUpdatedState(onExpand)
     val clampedAspect = aspectRatio.takeIf { it.isFinite() }?.coerceIn(1.35f, 2.0f) ?: (16f / 9f)
     val cornerRadius = 18.dp
     val shape = PanelShape
@@ -2151,11 +2154,19 @@ internal fun MiniPlayerContent(
     var initialized by remember { mutableStateOf(false) }
     var dragging by remember { mutableStateOf(false) }
     var showControls by remember { mutableStateOf(true) }
-    val expandOnDoubleTap = {
+    // Double tap toggles a bigger in-app mini player; only the Expand button goes fullscreen.
+    var enlarged by remember { mutableStateOf(false) }
+    val toggleSizeOnDoubleTap = {
         haptics.performHapticFeedback(HapticFeedbackType.LongPress)
         showControls = false
-        latestOnExpand()
+        enlarged = !enlarged
     }
+    val enlargeFraction by animateFloatAsState(
+        targetValue = if (enlarged) 1f else 0f,
+        animationSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMediumLow),
+        label = "miniEnlarge",
+    )
+    val resizing = enlargeFraction != (if (enlarged) 1f else 0f)
     var touchTick by remember { mutableIntStateOf(0) }
     var containerOriginInRoot by remember { mutableStateOf(Offset.Zero) }
     var containerOriginInWindow by remember { mutableStateOf(Offset.Zero) }
@@ -2183,13 +2194,17 @@ internal fun MiniPlayerContent(
                 containerOriginInWindow = coords.positionInWindow()
             },
     ) {
-        val miniW = (maxWidth * 0.62f).coerceIn(236.dp, 288.dp)
-        val miniH = (miniW / clampedAspect).coerceIn(136.dp, 180.dp)
-        val miniWpx = with(density) { miniW.toPx() }
-        val miniHpx = with(density) { miniH.toPx() }
-
         val marginX = 14.dp
         val topMargin = 68.dp
+        val compactW = (maxWidth * 0.56f).coerceIn(208.dp, 252.dp)
+        val enlargedW = (maxWidth * 0.92f).coerceAtMost(maxWidth - marginX * 2)
+            .coerceAtMost((maxHeight - topMargin - bottomClearance) * clampedAspect)
+            .coerceAtLeast(compactW)
+        val miniW = lerp(compactW, enlargedW, enlargeFraction)
+        val miniH = miniW / clampedAspect
+        val miniWpx = with(density) { miniW.toPx() }
+        val miniHpx = with(density) { miniH.toPx() }
+        val liveMiniSize by rememberUpdatedState(Size(miniWpx, miniHpx))
         val minX = with(density) { marginX.toPx() }
         val maxX = with(density) { (maxWidth - miniW - marginX).coerceAtLeast(marginX).toPx() }
         val minY = with(density) { topMargin.toPx() }
@@ -2201,14 +2216,16 @@ internal fun MiniPlayerContent(
 
         // Provide live cutout coordinates read directly in App's draw pass so BlendMode.Clear
         // stays locked to the exact same frame as FloatingVideoMiniPlayer and SurfaceView.
-        DisposableEffect(onCutoutProviderChanged, miniWpx, miniHpx, cornerRadiusPx) {
+        // Size is read from state too, so the cutout follows every frame of the enlarge animation.
+        DisposableEffect(onCutoutProviderChanged, cornerRadiusPx) {
             onCutoutProviderChanged {
                 val pos = if (initialized) posAnim.value else latestTargetOffset
+                val size = liveMiniSize
                 MiniCutoutRect(
                     left = containerOriginInRoot.x + pos.x.roundToInt(),
                     top = containerOriginInRoot.y + pos.y.roundToInt(),
-                    width = miniWpx,
-                    height = miniHpx,
+                    width = size.width,
+                    height = size.height,
                     cornerRadiusPx = cornerRadiusPx,
                 )
             }
@@ -2226,6 +2243,9 @@ internal fun MiniPlayerContent(
             if (!initialized) {
                 posAnim.snapTo(dest)
                 initialized = true
+            } else if (resizing && !dragging) {
+                // Bounds move every frame while the size animates: pin the corner so it never clips off-screen.
+                posAnim.snapTo(dest)
             } else if (!dragging && !posAnim.isRunning) {
                 posAnim.animateTo(
                     targetValue = dest,
@@ -2238,8 +2258,8 @@ internal fun MiniPlayerContent(
         }
 
         // Report PictureInPictureParams sourceRectHint only on settle (never mid-drag or mid-fling).
-        LaunchedEffect(initialized, dragging, posAnim.isRunning, corner, minX, maxX, minY, maxY, containerOriginInWindow) {
-            if (initialized && shouldReportMiniSourceRect(VideoDisplayMode.Mini, inSystemPip = false, dragging = dragging, animating = posAnim.isRunning)) {
+        LaunchedEffect(initialized, dragging, posAnim.isRunning, resizing, corner, minX, maxX, minY, maxY, containerOriginInWindow) {
+            if (initialized && shouldReportMiniSourceRect(VideoDisplayMode.Mini, inSystemPip = false, dragging = dragging, animating = posAnim.isRunning || resizing)) {
                 val pos = posAnim.value
                 val left = (containerOriginInWindow.x + pos.x).roundToInt()
                 val top = (containerOriginInWindow.y + pos.y).roundToInt()
@@ -2258,6 +2278,7 @@ internal fun MiniPlayerContent(
                     IntOffset(pos.x.roundToInt(), pos.y.roundToInt())
                 }
                 .size(miniW, miniH)
+                .testTag("videoMiniPlayer")
                 .shadow(elevation, shape)
                 .clip(shape)
                 .pointerInput(Unit) {
@@ -2269,7 +2290,7 @@ internal fun MiniPlayerContent(
                         onDoubleTap = {
                             haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                             showControls = false
-                            latestOnExpand()
+                            enlarged = !enlarged
                         },
                     )
                 }
@@ -2415,7 +2436,7 @@ internal fun MiniPlayerContent(
                             MiniSeekGlassButton(
                                 description = "Back 10 seconds",
                                 mirrored = false,
-                                onDoubleClick = expandOnDoubleTap,
+                                onDoubleClick = toggleSizeOnDoubleTap,
                                 onClick = {
                                     touchTick++
                                     onSeekBack()
@@ -2427,7 +2448,7 @@ internal fun MiniPlayerContent(
                                     .shadow(10.dp, CircleShape)
                                     .clip(CircleShape)
                                     .background(Pearl)
-                                    .combinedClickable(onDoubleClick = expandOnDoubleTap) {
+                                    .combinedClickable(onDoubleClick = toggleSizeOnDoubleTap) {
                                         touchTick++
                                         onTogglePlay()
                                     },
@@ -2451,7 +2472,7 @@ internal fun MiniPlayerContent(
                             MiniSeekGlassButton(
                                 description = "Forward 10 seconds",
                                 mirrored = true,
-                                onDoubleClick = expandOnDoubleTap,
+                                onDoubleClick = toggleSizeOnDoubleTap,
                                 onClick = {
                                     touchTick++
                                     onSeekForward()

@@ -12,6 +12,7 @@ import androidx.compose.ui.test.click
 import androidx.compose.ui.test.doubleClick
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performTouchInput
@@ -40,6 +41,8 @@ class MiniPlayerTouchTest {
         }
     }
     private val pause get() = rule.onNodeWithContentDescription("Pause video")
+    private fun miniBounds() = rule.onNodeWithTag("videoMiniPlayer").fetchSemanticsNode().boundsInRoot
+    private fun rootBounds() = rule.onRoot().fetchSemanticsNode().boundsInRoot
 
     @Before fun showPlayer() {
         val activity = Robolectric.buildActivity(ComponentActivity::class.java).setup().windowFocusChanged(true).get()
@@ -59,9 +62,17 @@ class MiniPlayerTouchTest {
         rule.waitForIdle()
     }
 
-    private fun assertExpanded() {
-        rule.mainClock.advanceTimeBy(500)
-        rule.runOnIdle { assertEquals(listOf(HapticFeedbackType.LongPress, "expand"), events) }
+    // Double tap enlarges the floating player in the app; it never goes fullscreen.
+    private fun assertEnlargedInApp() {
+        rule.mainClock.advanceTimeBy(1_000)
+        rule.runOnIdle { assertEquals(listOf(HapticFeedbackType.LongPress), events) }
+        val mini = miniBounds()
+        val root = rootBounds()
+        assertTrue("Enlarged width ${mini.width} of ${root.width}", mini.width > root.width * 0.85f)
+        assertTrue(
+            "Enlarged mini player $mini must stay inside $root",
+            mini.left >= root.left && mini.right <= root.right && mini.top >= root.top && mini.bottom <= root.bottom,
+        )
         pause.assertDoesNotExist()
         rule.onNodeWithContentDescription("Back 10 seconds").assertDoesNotExist()
         rule.onNodeWithContentDescription("Forward 10 seconds").assertDoesNotExist()
@@ -69,7 +80,7 @@ class MiniPlayerTouchTest {
 
     private fun doubleTap(description: String) {
         rule.onNodeWithContentDescription(description).performTouchInput { doubleClick() }
-        assertExpanded()
+        assertEnlargedInApp()
     }
 
     @Test fun doubleTapPause() = doubleTap("Pause video")
@@ -81,7 +92,24 @@ class MiniPlayerTouchTest {
         rule.mainClock.advanceTimeBy(3500)
         pause.assertDoesNotExist()
         rule.onRoot().performTouchInput { doubleClick(point) }
-        assertExpanded()
+        assertEnlargedInApp()
+    }
+
+    @Test fun secondDoubleTapRestoresCompact() {
+        val point = pause.fetchSemanticsNode().boundsInRoot.center
+        rule.onRoot().performTouchInput { doubleClick(point) }
+        assertEnlargedInApp()
+        val center = miniBounds().center
+        rule.onRoot().performTouchInput { doubleClick(center) }
+        rule.mainClock.advanceTimeBy(1_000)
+        rule.runOnIdle { assertEquals(listOf(HapticFeedbackType.LongPress, HapticFeedbackType.LongPress), events) }
+        assertTrue("Compact width ${miniBounds().width} of ${rootBounds().width}", miniBounds().width < rootBounds().width * 0.7f)
+    }
+
+    @Test fun expandButtonGoesFullscreen() {
+        rule.onNodeWithContentDescription("Expand video").performTouchInput { click() }
+        rule.mainClock.advanceTimeBy(500)
+        rule.runOnIdle { assertEquals(listOf<Any>("expand"), events) }
     }
 
     @Test fun singleTapTogglesControls() {

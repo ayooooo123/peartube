@@ -34,6 +34,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
@@ -293,6 +294,7 @@ fun TvSourcesPickerOverlay(model: TvModel) {
                         onSaveRelay = if (canSaveRelay) {
                             { model.saveExternalCandidate(cand, target = "relay") }
                         } else null,
+                        onCopyLink = model::copyLink,
                         containerColor = TvSurface,
                     )
                 }
@@ -374,8 +376,10 @@ fun TvExternalCandidateRow(
     onPlay: () -> Unit,
     onSaveLocal: (() -> Unit)?,
     onSaveRelay: (() -> Unit)?,
+    onCopyLink: (String) -> Unit,
     containerColor: Color = TvCardElevated,
 ) {
+    val magnetLink = candidate.magnetLink
     val qualityTag = candidate.resolution.ifBlank { candidate.quality }.ifBlank {
         if (candidate.isP2pMagnet) "P2P" else "HD"
     }
@@ -458,6 +462,16 @@ fun TvExternalCandidateRow(
             if (meta.isNotBlank()) {
                 Text(meta, color = TvDim, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
+            magnetLink?.let { link ->
+                Text(
+                    link,
+                    color = TvDim,
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
         }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
             TvFocusButton("Play", primary = true, busy = resolving, onClick = onPlay)
@@ -466,6 +480,9 @@ fun TvExternalCandidateRow(
             }
             if (onSaveLocal != null) {
                 TvFocusButton("Save", busy = saving, onClick = onSaveLocal)
+            }
+            if (magnetLink != null) {
+                TvFocusButton("Copy magnet", onClick = { onCopyLink(magnetLink) })
             }
         }
     }

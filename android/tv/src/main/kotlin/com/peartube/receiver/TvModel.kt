@@ -1,5 +1,7 @@
 package com.peartube.receiver
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.media.AudioManager
 import android.os.Build
@@ -26,6 +28,7 @@ import com.peartube.app.ExternalDiscoveryApi
 import com.peartube.app.ExternalGlobalHit
 import com.peartube.app.ExternalImageCache
 import com.peartube.app.ExternalPlayResult
+import com.peartube.app.externalPlaybackEntry
 import com.peartube.app.ExternalSearchResult
 import com.peartube.app.ExternalStreamingConfig
 import com.peartube.app.ExternalTestResult
@@ -59,6 +62,7 @@ import com.peartube.app.detectSkipCreditsOrNextPrompt
 import com.peartube.app.normalizePlaybackChapters
 import com.peartube.shared.ActiveEngineBridge
 import com.peartube.shared.IpcByteSource
+import com.peartube.shared.isMagnetLink
 import com.peartube.shared.isP2PMediaTarget
 import com.peartube.shared.isPlayableEntryTarget
 import com.peartube.app.browseCatalog
@@ -2149,19 +2153,15 @@ object TvStateLogic {
             season = effSeason,
             episode = effEpisode,
         )
-        val synthEntry = Entry(
+        val synthEntry = externalPlaybackEntry(
+            result = playResult,
+            streamUrl = playResult.playbackUrl,
             key = "ext-stream:${extSession.token.ifBlank { "preview" }}",
             id = canonicalId.ifBlank { "ext:preview" },
             title = extSession.title,
-            size = playResult.sizeBytes,
-            sha256 = "",
-            local = false,
-            streamUrl = playResult.playbackUrl,
-            source = playResult.provider.ifBlank { "external" },
-            sourceKind = "external",
+            baseTitle = TvRecentWatchLogic.stripEpisodeSuffix(fallbackTitle.ifBlank { extSession.title }),
             season = effSeason,
             episode = effEpisode,
-            baseTitle = TvRecentWatchLogic.stripEpisodeSuffix(fallbackTitle.ifBlank { extSession.title }),
             year = extSession.year?.toString(),
         )
         val playback = TvActivePlayback(
@@ -2769,6 +2769,13 @@ class TvModel(
 
     fun defaultTvName(): String =
         Build.MODEL?.takeIf { it.isNotBlank() }?.let { "PearTube TV · $it" } ?: "PearTube TV"
+
+    /** Puts [link] on the system clipboard (for a paired phone or keyboard) and confirms it. */
+    fun copyLink(link: String) {
+        val clipboard = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
+        clipboard.setPrimaryClip(ClipData.newPlainText("PearTube", link))
+        _notice.value = if (isMagnetLink(link)) "Magnet link copied" else "Link copied"
+    }
 
     fun clearNotice() {
         _notice.value = null
@@ -5688,19 +5695,15 @@ class TvModel(
             .filter { !it.rejected && it.id.isNotBlank() && it.id !in allTried }
             .distinctBy { it.id }
             .toList()
-        val synthEntry = Entry(
+        val synthEntry = externalPlaybackEntry(
+            result = result,
+            streamUrl = streamUrl,
             key = "ext-stream:$tokenKey",
             id = canonicalId.ifBlank { "ext:$tokenKey" },
             title = cleanTitle,
-            size = result.sizeBytes,
-            sha256 = "",
-            local = false,
-            streamUrl = streamUrl,
-            source = result.provider.ifBlank { "external" },
-            sourceKind = "external",
+            baseTitle = TvRecentWatchLogic.stripEpisodeSuffix(fallbackTitle.trim().ifBlank { cleanTitle }).ifBlank { cleanTitle },
             season = effSeason,
             episode = effEpisode,
-            baseTitle = TvRecentWatchLogic.stripEpisodeSuffix(fallbackTitle.trim().ifBlank { cleanTitle }).ifBlank { cleanTitle },
             year = fallbackYear?.toString(),
         )
         val extImdb = canonicalTarget?.imdbId?.takeIf { it.isNotBlank() }

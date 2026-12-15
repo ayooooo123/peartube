@@ -267,6 +267,24 @@ export function sanitizePublicCandidate(candidate) {
   }
 }
 
+/**
+ * The resolved release in a play reply. infoHash and trackers are public in the search reply
+ * too; the apps build the copyable magnet link of the playing release from them.
+ */
+export function playReplyCandidate(candidate, resolvedSizeBytes = 0) {
+  return {
+    id: candidate.id,
+    title: candidate.title,
+    kind: candidate.kind,
+    infoHash: extractInfoHash(candidate.infoHash) || extractInfoHash(candidate.magnet),
+    trackers: candidate.trackers || [],
+    badges: candidate.badges || [],
+    cached: Boolean(candidate.cached),
+    sizeBytes: candidate.sizeBytes || resolvedSizeBytes || 0,
+    indexers: candidate.indexers || []
+  }
+}
+
 export function formatPearTubeHits(library = [], global = []) {
   const lib = library.map((e) => ({ ...e, sourceKind: 'peartube-library' }))
   const glob = global.map((e) => ({ ...e, sourceKind: 'peartube-global' }))

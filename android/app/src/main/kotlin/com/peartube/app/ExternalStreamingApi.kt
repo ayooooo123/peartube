@@ -6,6 +6,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
+import com.peartube.shared.buildMagnetLink
 import java.net.URLEncoder
 import java.util.Locale
 
@@ -534,6 +535,9 @@ data class ExternalCandidate(
     val channels: String = "",
 ) {
     val displayTitle: String get() = title.ifBlank { filename }.ifBlank { "Release" }
+
+    /** The full BitTorrent magnet link of this release, or null when it has no info hash (direct or Usenet). */
+    val magnetLink: String? get() = buildMagnetLink(infoHash, title, trackers)
     val isP2pMagnet: Boolean
         get() = sourceKind.equals("p2p-magnet", ignoreCase = true) ||
             indexers.any { it.equals("PearTube P2P", ignoreCase = true) }
@@ -757,6 +761,38 @@ private fun directHttpUrlOrBlank(raw: String): String {
         ""
     }
 }
+
+/**
+ * The library-shaped [Entry] for an external stream that phone and TV play. Its `magnetUrl`
+ * holds the magnet of the resolved release, so player info shows and copies that link
+ * instead of the loopback stream URL.
+ */
+fun externalPlaybackEntry(
+    result: ExternalPlayResult,
+    streamUrl: String,
+    key: String,
+    id: String,
+    title: String,
+    baseTitle: String,
+    season: Int?,
+    episode: Int?,
+    year: String?,
+): Entry = Entry(
+    key = key,
+    id = id,
+    title = title,
+    size = result.sizeBytes,
+    sha256 = "",
+    local = false,
+    streamUrl = streamUrl,
+    magnetUrl = result.candidate?.magnetLink.orEmpty(),
+    source = result.provider.ifBlank { "external" },
+    sourceKind = "external",
+    season = season,
+    episode = episode,
+    baseTitle = baseTitle,
+    year = year,
+)
 
 data class ExternalPlayResult(
     val mode: String,

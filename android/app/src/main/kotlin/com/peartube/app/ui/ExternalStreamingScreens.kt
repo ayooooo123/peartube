@@ -20,8 +20,10 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
@@ -73,6 +75,7 @@ import com.peartube.app.ExternalUsenetServerConfig
 import com.peartube.app.IndexerProviderType
 import com.peartube.app.Screen
 import com.peartube.shared.formatBytes
+import com.peartube.shared.isMagnetLink
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URI
@@ -306,6 +309,7 @@ fun ExternalSourcesSheet(
                             PearTubeGlobalSourceRow(
                                 hit = hit,
                                 onPlay = { model.playExternalGlobalHit(hit) },
+                                onCopyLink = rememberLinkCopier(model),
                             )
                         }
                     }
@@ -350,6 +354,7 @@ fun ExternalSourcesSheet(
                             anyBusy = searchState.resolvingCandidateId != null || searchState.savingCandidateId != null,
                             onPlay = { model.playExternalCandidate(topPick) },
                             onCast = { model.castExternalCandidate(topPick) },
+                            onCopyLink = rememberLinkCopier(model),
                             onSaveDefault = {
                                 model.saveExternalCandidate(topPick, target = if (canSaveRelay) "relay" else "local")
                             },
@@ -383,6 +388,7 @@ fun ExternalSourcesSheet(
                                     anyBusy = searchState.resolvingCandidateId != null || searchState.savingCandidateId != null,
                                     onPlay = { model.playExternalCandidate(candidate) },
                                     onCast = { model.castExternalCandidate(candidate) },
+                                    onCopyLink = rememberLinkCopier(model),
                                     onSaveDefault = {
                                         model.saveExternalCandidate(candidate, target = if (canSaveRelay) "relay" else "local")
                                     },
@@ -468,6 +474,7 @@ fun ExternalSourcesSheet(
                                     anyBusy = searchState.resolvingCandidateId != null || searchState.savingCandidateId != null,
                                     onPlay = { model.playExternalCandidate(candidate) },
                                     onCast = { model.castExternalCandidate(candidate) },
+                                    onCopyLink = rememberLinkCopier(model),
                                     onSaveDefault = {
                                         model.saveExternalCandidate(candidate, target = if (canSaveRelay) "relay" else "local")
                                     },
@@ -538,10 +545,38 @@ internal fun PearTubeLibrarySourceRow(
     }
 }
 
+/** Copies a magnet or PearTube link and confirms it with a notice that names the link kind. */
+@Composable
+internal fun rememberLinkCopier(model: AppModel): (String) -> Unit {
+    val copyText = rememberCopyText()
+    return remember(copyText, model) {
+        { link ->
+            copyText(link)
+            model.notice.value = if (isMagnetLink(link)) "Magnet link copied" else "Link copied"
+        }
+    }
+}
+
+/** A round "copy" button for source rows; it copies [link] through [onCopyLink]. */
+@Composable
+internal fun CopyLinkButton(link: String, onCopyLink: (String) -> Unit) {
+    Box(
+        modifier = Modifier
+            .size(34.dp)
+            .clip(CircleShape)
+            .background(CardElevated)
+            .clickable { onCopyLink(link) },
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(CopyIcon, if (isMagnetLink(link)) "Copy magnet link" else "Copy link", tint = Ink, modifier = Modifier.size(16.dp))
+    }
+}
+
 @Composable
 internal fun PearTubeGlobalSourceRow(
     hit: ExternalGlobalHit,
     onPlay: () -> Unit,
+    onCopyLink: (String) -> Unit,
 ) {
     Row(
         modifier = Modifier
@@ -561,6 +596,7 @@ internal fun PearTubeGlobalSourceRow(
             }.joinToString(" · ")
             Text(meta, color = Dim, fontSize = 11.5.sp)
         }
+        hit.magnetUrl.trim().takeIf { it.isNotEmpty() }?.let { link -> CopyLinkButton(link, onCopyLink) }
         Box(
             modifier = Modifier
                 .size(34.dp)
@@ -588,9 +624,11 @@ internal fun ExternalCandidateRow(
     onCast: (() -> Unit)? = null,
     onSaveDefault: () -> Unit,
     onSaveLocal: (() -> Unit)?,
+    onCopyLink: (String) -> Unit,
     recommended: Boolean = false,
 ) {
     var showRawActions by remember(candidate.id) { mutableStateOf(false) }
+    val magnetLink = remember(candidate) { candidate.magnetLink }
     val resShort = remember(candidate) { candidateResolutionShort(candidate) }
     val hdrTag = remember(candidate) { candidateDynamicRange(candidate) }
     val headline = remember(candidate) { synthesizeEditionHeadline(candidate) }
@@ -773,7 +811,7 @@ internal fun ExternalCandidateRow(
         if (showRawActions) {
             HorizontalDivider(thickness = 0.5.dp, color = ListDivider)
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
@@ -793,6 +831,20 @@ internal fun ExternalCandidateRow(
                 )
                 if (onSaveLocal != null) {
                     CompactGlassPill(text = "Local", enabled = !anyBusy, onClick = onSaveLocal)
+                }
+                if (magnetLink != null) {
+                    CompactGlassPill(text = "Copy magnet", icon = CopyIcon, onClick = { onCopyLink(magnetLink) })
+                }
+            }
+            magnetLink?.let { link ->
+                SelectionContainer {
+                    Text(
+                        link,
+                        color = Dim,
+                        fontSize = 10.5.sp,
+                        fontFamily = FontFamily.Monospace,
+                        lineHeight = 14.sp,
+                    )
                 }
             }
         }

@@ -117,6 +117,7 @@ import androidx.compose.ui.semantics.semantics
 import com.peartube.shared.clock
 import com.peartube.shared.prettyCodec
 import com.peartube.shared.setImmersive
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -135,6 +136,7 @@ import com.peartube.app.AppModel
 import com.peartube.app.BufferingStallTracker
 import com.peartube.app.ResumeSeekController
 import com.peartube.app.copyableVideoSourceLink
+import com.peartube.shared.isMagnetLink
 import com.peartube.app.discoverBufferingStallTracker
 import com.peartube.app.Entry
 import com.peartube.app.LocalStreamProxy
@@ -2820,6 +2822,7 @@ private fun PlayerInfoPanel(
             SpecRow("Subtitles", subSpec)
             SpecRow("Source", sourceSpec)
             copyableStreamLink?.let { link ->
+                val magnet = isMagnetLink(link)
                 Row(
                     Modifier.fillMaxWidth().padding(top = 2.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -2829,7 +2832,8 @@ private fun PlayerInfoPanel(
                         text = link,
                         color = Dim,
                         fontSize = 11.5.sp,
-                        maxLines = 1,
+                        fontFamily = if (magnet) FontFamily.Monospace else null,
+                        maxLines = if (magnet) 4 else 1,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f).padding(end = 10.dp),
                     )
@@ -2839,14 +2843,14 @@ private fun PlayerInfoPanel(
                             .background(CardBg)
                             .clickable {
                                 copyText(link)
-                                model.notice.value = "Stream link copied"
+                                model.notice.value = if (magnet) "Magnet link copied" else "Stream link copied"
                             }
                             .padding(horizontal = 10.dp, vertical = 5.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(5.dp),
                     ) {
                         Icon(CopyIcon, null, tint = Ink, modifier = Modifier.size(13.dp))
-                        Text("Copy link", color = Ink, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                        Text(if (magnet) "Copy magnet" else "Copy link", color = Ink, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
                     }
                 }
             }

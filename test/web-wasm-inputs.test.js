@@ -3,7 +3,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { readdirSync, readFileSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { join, relative } from 'node:path'
 
@@ -28,7 +28,8 @@ function inputsHash() {
 }
 
 test('web/assets WASM was built from the current web sources and pins', () => {
-  const built = readFileSync(join(root, 'web/assets/peartube_web.inputs.sha256'), 'utf8').trim()
+  const stamp = join(root, 'web/assets/peartube_web.inputs.sha256')
+  const built = existsSync(stamp) ? readFileSync(stamp, 'utf8').trim() : 'missing'
   assert.equal(
     built,
     inputsHash(),

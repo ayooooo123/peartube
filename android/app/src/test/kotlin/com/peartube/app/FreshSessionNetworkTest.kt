@@ -5,6 +5,10 @@ import java.io.ByteArrayOutputStream
 import java.net.HttpURLConnection
 import java.net.Inet6Address
 import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.NetworkInterface
+import java.net.ServerSocket
+import java.net.Socket
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URL
@@ -14,6 +18,9 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
+import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLSocketFactory
 import org.junit.Before
 import org.junit.Test
 
@@ -49,6 +56,42 @@ class FreshSessionNetworkTest {
         fun held(): InetAddress? = call("heldSourceAddress") as InetAddress?
         fun next(): InetAddress? = call("nextSourceAddress") as InetAddress?
         fun open(url: URL): HttpURLConnection = call("openFreshSessionConnection", url) as HttpURLConnection
+        fun rebind(
+            connected: Socket,
+            host: String,
+            port: Int,
+            source: InetAddress,
+            resolve: (String) -> List<InetAddress>,
+            onRoute: (InetAddress, InetAddress) -> Boolean,
+        ): Socket = call("rebindConnected", connected, host, port, source, resolve, onRoute) as Socket
+
+        /** The SSL factory Android's HttpsURLConnection gets for a held source address. */
+        fun bindingFactory(source: InetAddress): SSLSocketFactory {
+            val factory = runCatching { Class.forName("com.peartube.app.BindingSSLSocketFactory") }.getOrNull()
+            assertNotNull("BindingSSLSocketFactory is missing", factory)
+            return factory!!.getDeclaredConstructor(SSLSocketFactory::class.java, InetAddress::class.java)
+                .newInstance(SSLContext.getDefault().socketFactory, source) as SSLSocketFactory
+        }
+    }
+
+    /** The second connection [server] sees within a short wait, or null when none arrives. */
+    private fun nextPeer(server: ServerSocket): Socket? {
+        server.soTimeout = 3_000
+        return runCatching { server.accept() }.getOrNull()
+    }
+
+    /** Opens a socket the way HttpsURLConnection does, then asks for the rebound replacement. */
+    private fun rebindThroughServer(
+        server: ServerSocket,
+        connectTo: InetAddress,
+        source: InetAddress,
+        resolve: (String) -> List<InetAddress>,
+    ): Triple<Socket, Socket, Socket?> {
+        server.soTimeout = 5_000
+        val connected = Socket(connectTo, server.localPort)
+        server.accept().close()
+        val rebound = Fsn.rebind(connected, "media.test", server.localPort, source, resolve) { _, _ -> true }
+        return Triple(connected, rebound, nextPeer(server))
     }
 
     private class StubConnection(
@@ -220,6 +263,134 @@ class FreshSessionNetworkTest {
             null,
             itunesOffered,
         )
+    }
+
+    @Test
+    fun connectedSocketIsReplacedByOneFromTheSourceAddress() {
+        // 127.0.0.2 is a loopback address the kernel never picks on its own for 127.0.0.1,
+        // so the server sees it only if the replacement socket was bound before connect.
+        val loopback = InetAddress.getByName("127.0.0.1")
+        val source = InetAddress.getByName("127.0.0.2")
+        Fsn.rebind(Socket(), "media.test", 1, loopback, { emptyList() }) { _, _ -> true }
+        assumeTrue(
+            "needs 127.0.0.2 (Linux loopback)",
+            runCatching { Socket().use { it.bind(InetSocketAddress(source, 0)) } }.isSuccess,
+        )
+        ServerSocket(0, 50, loopback).use { server ->
+            val (connected, rebound, seen) = rebindThroughServer(server, loopback, source) { emptyList() }
+            seen.use {
+                rebound.use {
+                    assertEquals("The server must see the source address", source, seen?.inetAddress)
+                    assertEquals("The replacement must leave from the source", source, rebound.localAddress)
+                    assertTrue("The default-route socket must be closed", connected.isClosed)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun ipv6SourceReachesAnIpv6AddressWhenTheDefaultRoutePickedIpv4() {
+        // Android may connect over IPv4 first; the IPv6 source then needs an IPv6 address of the host.
+        val v6 = InetAddress.getByName("::1")
+        assumeTrue(
+            "needs IPv6 loopback",
+            runCatching { Socket().use { it.bind(InetSocketAddress(v6, 0)) } }.isSuccess,
+        )
+        ServerSocket(0, 50, InetAddress.getByName("::")).use { server ->
+            val (connected, rebound, seen) = rebindThroughServer(
+                server,
+                InetAddress.getByName("127.0.0.1"),
+                v6,
+            ) { listOf(InetAddress.getByName("127.0.0.1"), v6) }
+            seen.use {
+                rebound.use {
+                    assertEquals("The server must see the IPv6 source", v6, seen?.inetAddress)
+                    assertTrue("The IPv4 socket must be closed", connected.isClosed)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun androidTlsLayeringLeavesFromTheHeldSourceAddress() {
+        // Android's HttpsURLConnection connects a plain socket itself, then calls the layered
+        // createSocket(socket, host, port, true) of the connection's SSL factory.
+        val v6 = InetAddress.getByName("::1")
+        val factory = Fsn.bindingFactory(v6)
+        assumeTrue(
+            "needs IPv6 loopback on the IPv4 loopback interface",
+            runCatching { Socket().use { it.bind(InetSocketAddress(v6, 0)) } }.isSuccess &&
+                NetworkInterface.getByInetAddress(InetAddress.getByName("127.0.0.1"))
+                    ?.inetAddresses?.toList()?.contains(v6) == true,
+        )
+        ServerSocket(0, 50, InetAddress.getByName("::")).use { server ->
+            server.soTimeout = 5_000
+            val connected = Socket(InetAddress.getByName("127.0.0.1"), server.localPort)
+            server.accept().close()
+            factory.createSocket(connected, "::1", server.localPort, true).use { tls ->
+                nextPeer(server).use { seen ->
+                    assertEquals("The server must see the held IPv6 source", v6, seen?.inetAddress)
+                    assertEquals("TLS must ride the rebound socket", v6, tls.localAddress)
+                    assertTrue("The default-route socket must be closed", connected.isClosed)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun sourceOnAnotherInterfaceKeepsTheDefaultRouteAndEndsTheHold() {
+        // A held address on a VPN or the idle cellular link cannot carry Wi-Fi traffic.
+        val held = InetAddress.getByName("2001:db8:1::10") as Inet6Address
+        Fsn.setAddresses(listOf(held))
+        assertEquals("Expected the address to be held", held, Fsn.next())
+        val factory = Fsn.bindingFactory(held)
+        ServerSocket(0, 50, InetAddress.getByName("127.0.0.1")).use { server ->
+            server.soTimeout = 5_000
+            Socket(server.inetAddress, server.localPort).use { connected ->
+                server.accept().close()
+                factory.createSocket(connected, "127.0.0.1", server.localPort, true).use {
+                    assertTrue("The request must keep its default-route socket", !connected.isClosed)
+                    assertEquals("No second connection may be attempted", null, nextPeer(server))
+                    assertEquals("A source that failed must stop being held", null, Fsn.held())
+                }
+            }
+        }
+    }
+
+    @Test
+    fun usableSourceOffTheRouteIsNeverTried() {
+        val v6 = InetAddress.getByName("::1")
+        Fsn.rebind(Socket(), "media.test", 1, v6, { emptyList() }) { _, _ -> true }
+        assumeTrue(
+            "needs IPv6 loopback",
+            runCatching { Socket().use { it.bind(InetSocketAddress(v6, 0)) } }.isSuccess,
+        )
+        ServerSocket(0, 50, InetAddress.getByName("::")).use { server ->
+            server.soTimeout = 5_000
+            Socket(InetAddress.getByName("127.0.0.1"), server.localPort).use { connected ->
+                server.accept().close()
+                val kept = Fsn.rebind(connected, "media.test", server.localPort, v6, { listOf(v6) }) { _, _ -> false }
+                assertTrue("A source off the route must not replace the socket", kept === connected)
+                assertEquals("No connection may leave from it", null, nextPeer(server))
+            }
+        }
+    }
+
+    @Test
+    fun connectedSocketIsKeptWhenNoAddressMatchesTheSourceFamily() {
+        ServerSocket(0, 50, InetAddress.getByName("127.0.0.1")).use { server ->
+            Socket(server.inetAddress, server.localPort).use { connected ->
+                val kept = Fsn.rebind(
+                    connected,
+                    "media.test",
+                    server.localPort,
+                    InetAddress.getByName("2001:db8:1::10"),
+                    { emptyList() },
+                ) { _, _ -> true }
+                assertTrue("Without an IPv6 peer the request must keep its socket", kept === connected)
+                assertTrue("The kept socket must stay open", !connected.isClosed)
+            }
+        }
     }
 
     @Test

@@ -3,7 +3,11 @@ package com.peartube.app
 import java.net.HttpURLConnection
 import java.net.Inet6Address
 import java.net.InetAddress
+import java.net.InetSocketAddress
 import java.net.NetworkInterface
+import java.net.Proxy
+import java.net.ProxySelector
+import java.net.Socket
 import java.net.URL
 import java.util.Locale
 import java.security.SecureRandom
@@ -81,7 +85,9 @@ internal object FreshSessionNetwork {
         // any global-scope IPv6 address is treated as rotatable (Android generates
         // a new privacy-extension temporary address every few hours and cycles through
         // them for new connections).
-        return !isLinkLocalAddress && !isLoopbackAddress && !isMulticastAddress
+        // Unique-local (fc00::/7) addresses never reach the internet.
+        val uniqueLocal = (address[0].toInt() and 0xfe) == 0xfc
+        return !isLinkLocalAddress && !isLoopbackAddress && !isMulticastAddress && !uniqueLocal
     }
 
     /**
@@ -117,7 +123,8 @@ internal object FreshSessionNetwork {
         connectionFactoryForTesting?.let { return it(url, heldForHost) }
         val conn = url.openConnection() as HttpURLConnection
         conn.setRequestProperty("Connection", "close")
-        if (heldForHost != null) {
+        // Through a proxy the TLS layer rides a tunnel, so a fresh direct socket would bypass it.
+        if (heldForHost != null && !usesProxy(url)) {
             (conn as? HttpsURLConnection)?.let { https ->
                 (heldForHost as? Inet6Address)?.let { addr ->
                     https.sslSocketFactory = boundFactory(https.sslSocketFactory, addr)
@@ -125,6 +132,77 @@ internal object FreshSessionNetwork {
             }
         }
         return conn
+    }
+
+    private fun usesProxy(url: URL): Boolean =
+        runCatching { ProxySelector.getDefault()?.select(url.toURI()) }
+            .getOrNull()
+            .orEmpty()
+            .any { it.type() != Proxy.Type.DIRECT }
+
+    /**
+     * Android's HttpsURLConnection connects the plain socket with the default factory and
+     * only then asks the SSL factory to layer TLS over it, so the source address is already
+     * fixed. This opens a replacement socket bound to [source], connected to the same port
+     * (the peer [connected] reached when its family matches, else an address of [host] from
+     * [resolve] in the family of [source]), and closes [connected]. It returns [connected]
+     * unchanged when [onRoute] says [source] is not on the interface [connected] left from
+     * (a VPN or the idle cellular link), or when no replacement connects within the budget,
+     * so the request still goes out on the default route.
+     */
+    internal fun rebindConnected(
+        connected: Socket,
+        host: String,
+        port: Int,
+        source: InetAddress,
+        resolve: (String) -> List<InetAddress>,
+        onRoute: (InetAddress, InetAddress) -> Boolean,
+    ): Socket {
+        val local = connected.localAddress ?: return connected
+        if (!onRoute(local, source)) return connected
+        val deadline = System.currentTimeMillis() + REBIND_BUDGET_MS
+        val sameFamily = { a: InetAddress -> (a is Inet6Address) == (source is Inet6Address) }
+        val peer = (connected.remoteSocketAddress as? InetSocketAddress)?.address
+        val targets = buildList {
+            if (peer != null && sameFamily(peer)) add(peer)
+            runCatching { resolve(host) }.getOrNull().orEmpty().filter(sameFamily).forEach {
+                if (it != peer) add(it)
+            }
+        }
+        for (target in targets) {
+            val left = (deadline - System.currentTimeMillis()).toInt()
+            if (left <= 0) break
+            val fresh = Socket()
+            val ok = runCatching {
+                fresh.bind(InetSocketAddress(source, 0))
+                fresh.connect(InetSocketAddress(target, port), left)
+                fresh.soTimeout = connected.soTimeout
+                fresh.tcpNoDelay = connected.tcpNoDelay
+            }.isSuccess
+            if (ok) {
+                runCatching { connected.close() }
+                return fresh
+            }
+            runCatching { fresh.close() }
+        }
+        return connected
+    }
+
+    /** Total time one request may spend reaching the host from the source address. */
+    private const val REBIND_BUDGET_MS = 3_000
+
+    /** True when [source] is an address of the interface that owns [local]. */
+    internal fun sharesInterface(local: InetAddress, source: InetAddress): Boolean =
+        runCatching {
+            NetworkInterface.getByInetAddress(local)?.inetAddresses?.toList()?.contains(source) == true
+        }.getOrDefault(false)
+
+    /**
+     * Ends the hold on [source] after it could not carry a request, so later fetches use
+     * the default route at once instead of failing over again for the rest of the hold.
+     */
+    internal fun releaseSourceAddress(source: InetAddress) {
+        if (pinnedAddress == source) pinnedUntilMs = 0L
     }
 
     private fun isSourceBoundHost(host: String?): Boolean {
@@ -167,7 +245,7 @@ internal object FreshSessionNetwork {
  * Delegating [SSLSocketFactory] that binds every socket to a fixed IPv6 source
  * address before connect, so the remote site sees the rotated host.
  */
-private class BindingSSLSocketFactory(
+internal class BindingSSLSocketFactory(
     private val delegate: SSLSocketFactory,
     private val source: InetAddress,
 ) : SSLSocketFactory() {
@@ -175,15 +253,29 @@ private class BindingSSLSocketFactory(
 
     override fun getSupportedCipherSuites(): Array<String> = delegate.supportedCipherSuites
 
-    // Every variant binds the rotated source address BEFORE connecting: after connect
-    // the local address is fixed and the remote site already saw the old one.
-    override fun createSocket(s: java.net.Socket, host: String, port: Int, autoClose: Boolean): javax.net.ssl.SSLSocket {
-        if (!s.isBound && !s.isConnected) {
-            val bound = runCatching { s.bind(java.net.InetSocketAddress(source, 0)) }
-            if (bound.isFailure) return delegate.createSocket(s, host, port, autoClose) as javax.net.ssl.SSLSocket
+    // Every TLS socket must leave from the rotated source address. The layered variant is
+    // the one HttpsURLConnection calls, with a socket that is already connected: replace it
+    // with one bound to the source before TLS starts, so no request bytes use the old address.
+    override fun createSocket(s: Socket, host: String, port: Int, autoClose: Boolean): javax.net.ssl.SSLSocket {
+        val plain = if (s.isConnected) {
+            FreshSessionNetwork.rebindConnected(
+                s,
+                host,
+                port,
+                source,
+                { InetAddress.getAllByName(it).toList() },
+                FreshSessionNetwork::sharesInterface,
+            ).also { if (it === s) FreshSessionNetwork.releaseSourceAddress(source) }
+        } else {
+            s.also { if (!it.isBound) runCatching { it.bind(InetSocketAddress(source, 0)) } }
         }
-        return delegate.createSocket(s, host, port, autoClose) as javax.net.ssl.SSLSocket
+        // A replacement socket belongs to this TLS socket alone, so closing TLS must close it.
+        return delegate.createSocket(plain, host, port, autoClose || plain !== s) as javax.net.ssl.SSLSocket
     }
+
+    // The JDK client asks for an unconnected socket first and connects it itself.
+    override fun createSocket(): Socket =
+        delegate.createSocket().also { runCatching { it.bind(InetSocketAddress(source, 0)) } }
 
     override fun createSocket(host: String, port: Int): javax.net.ssl.SSLSocket =
         delegate.createSocket(host, port, source, 0) as javax.net.ssl.SSLSocket

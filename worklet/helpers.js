@@ -1,13 +1,8 @@
 import { existsSync, lstatSync, readdirSync, renameSync, rmdirSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
-import b4a from 'b4a'
 import { logger } from '#logger'
-import {
-  deriveIdentityFromSeed,
-  mnemonicToMasterSeed,
-  normalizeMnemonic,
-  validateMnemonic
-} from '../src/mnemonic.js'
+import { deriveIdentityFromSeed, normalizeMnemonic, validateMnemonic } from '../src/mnemonic.js'
+import { seedHexFromMnemonic } from '../src/node/identity.js'
 import { readLegacyIdentity } from '../src/node/migrate-helpers.js'
 import { API_PORT, HEX64 } from '../src/protocol.js'
 
@@ -256,9 +251,7 @@ function namedAccount({ tracker, masterSeed, mnemonic }) {
   const phrase = seed ? '' : normalizeMnemonic(mnemonic || '')
   if (phrase) {
     if (!validateMnemonic(phrase)) return null
-    const buf = mnemonicToMasterSeed(phrase)
-    seed = b4a.toString(buf, 'hex')
-    buf.fill(0)
+    seed = seedHexFromMnemonic(phrase)
   }
   return { channel: key || (seed ? channelKeyOf(seed) : ''), seed }
 }

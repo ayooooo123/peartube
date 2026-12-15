@@ -4,13 +4,15 @@ import { existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync }
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createNode } from '../src/index.js'
-import { mnemonicToMasterSeed } from '../src/mnemonic.js'
+import { deriveIdentityFromSeed } from '../src/mnemonic.js'
+import { seedHexFromMnemonic } from '../src/node/identity.js'
 
 const OPTS = { bootstrap: [], worklet: true, streamServer: false }
 const SEED_A = 'ab'.repeat(32)
 const SEED_B = 'cd'.repeat(32)
-const VAULTED_KEY = 'ef'.repeat(32)
+const SEED_C = 'ef'.repeat(32)
 const FOLLOWED_KEY = '12'.repeat(32)
+const PHRASE_FOLDER_KEY = '34'.repeat(32)
 const PHRASE =
   'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about'
 
@@ -81,10 +83,10 @@ test('without a channel folder, only the old folder of this account moves', asyn
   const root = mkdtempSync(join(tmpdir(), 'pt-legacy-node-'))
   try {
     const trackers = join(root, 'trackers')
-    const oldStore = (name, masterSeed, vault = null) => {
+    const oldStore = (name, masterSeed, vault = null, identity = { masterSeed, founded: '' }) => {
       const dir = join(trackers, name)
       mkdirSync(join(dir, 'corestore'), { recursive: true })
-      writeFileSync(join(dir, 'identity.json'), JSON.stringify({ masterSeed, founded: '' }))
+      writeFileSync(join(dir, 'identity.json'), JSON.stringify(identity))
       if (vault) writeFileSync(join(dir, 'vault.enc'), JSON.stringify(vault))
       return dir
     }
@@ -99,14 +101,16 @@ test('without a channel folder, only the old folder of this account moves', asyn
     assert.equal(adoptLegacyNodeStore(join(root, 'peer')), null)
     assert.ok(existsSync(a))
 
-    const phraseSeed = Buffer.from(mnemonicToMasterSeed(PHRASE)).toString('hex')
-    const linked = oldStore('linked', phraseSeed)
+    const linked = oldStore('linked', seedHexFromMnemonic(PHRASE))
+    const seedC = deriveIdentityFromSeed(SEED_C)
+    const vaultedKey = seedC.channelKey
+    seedC.zeroize()
     const vaulted = oldStore('default', '', {
       v: 1,
       nonce: '0'.repeat(48),
       ct: 'sealed',
       founded: '',
-      channelKey: VAULTED_KEY
+      channelKey: vaultedKey
     })
 
     // Several accounts and nothing to choose by: no folder moves.
@@ -119,7 +123,12 @@ test('without a channel folder, only the old folder of this account moves', asyn
     rmSync(nodeDir, { recursive: true })
 
     // A vaulted folder keeps its seed encrypted; its vault header names the channel.
-    assert.equal(adoptLegacyNodeStore(nodeDir, { tracker: VAULTED_KEY }), vaulted)
+    assert.equal(adoptLegacyNodeStore(nodeDir, { tracker: vaultedKey, masterSeed: SEED_B }), null)
+    assert.ok(existsSync(vaulted))
+    assert.equal(
+      adoptLegacyNodeStore(nodeDir, { tracker: vaultedKey, masterSeed: SEED_C }),
+      vaulted
+    )
     rmSync(nodeDir, { recursive: true })
 
     // The node loads the start's seed over the folder's own, so a folder with another seed stays.
@@ -127,6 +136,17 @@ test('without a channel folder, only the old folder of this account moves', asyn
     assert.equal(adoptLegacyNodeStore(nodeDir, { tracker: FOLLOWED_KEY, masterSeed: SEED_B }), null)
     assert.equal(adoptLegacyNodeStore(nodeDir, { tracker: FOLLOWED_KEY, mnemonic: PHRASE }), null)
     assert.ok(existsSync(followed))
+    // Older builds saved the recovery phrase itself; its seed counts as the folder's seed.
+    const phraseOnly = oldStore(PHRASE_FOLDER_KEY, '', null, { mnemonic: PHRASE })
+    assert.equal(
+      adoptLegacyNodeStore(nodeDir, { tracker: PHRASE_FOLDER_KEY, masterSeed: SEED_B }),
+      null
+    )
+    assert.equal(
+      adoptLegacyNodeStore(nodeDir, { tracker: PHRASE_FOLDER_KEY, mnemonic: PHRASE }),
+      phraseOnly
+    )
+    rmSync(nodeDir, { recursive: true })
     // A granted writer follows a channel that its own seed does not derive.
     assert.equal(
       adoptLegacyNodeStore(nodeDir, { tracker: FOLLOWED_KEY, masterSeed: SEED_A }),

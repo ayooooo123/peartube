@@ -1962,7 +1962,9 @@ export async function createBlobs(ctx) {
         if (!slotSet.has(entry.blobs) && blobCores.has(entry.blobs)) {
           const openCore = blobCores.get(entry.blobs)
           blobCores.delete(entry.blobs)
-          await openCore.close().catch(() => {})
+          await openCore.close().catch((err) => {
+            logger.debug('blobs clear openCore close failed:', err?.message || err)
+          })
         }
         if (
           ctx.life.closing ||
@@ -2037,7 +2039,11 @@ export async function createBlobs(ctx) {
           }
           throw err
         } finally {
-          if (!isSlot) await core.close().catch(() => {})
+          if (!isSlot) {
+            await core.close().catch((err) => {
+              logger.debug('blobs clear core close failed:', err?.message || err)
+            })
+          }
         }
       })
       let reclaimedBytes = 0

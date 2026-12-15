@@ -31,6 +31,7 @@ export function createLifecycle(ctx) {
       if (ctx.life.closing || ctx.life.suspended) return
       ctx.life.suspended = true
       ctx.net.flushDhtCache?.()
+      await ctx.localDb?.suspend?.()
       // A failed WAL sync is logged, not fatal: parking RocksDB and the flock before the OS deadline matters more.
       await ctx.storage.flushWal?.().catch((err) => {
         logger.warn('storage WAL sync before suspend failed:', err?.message || err)
@@ -42,6 +43,7 @@ export function createLifecycle(ctx) {
         // stays marked suspended so the next resume() reopens it.
         try {
           await ctx.storage.store.resume()
+          ctx.localDb?.resume?.()
           ctx.life.suspended = false
         } catch (rollbackErr) {
           logger.warn('store suspend rollback failed:', rollbackErr?.message || rollbackErr)
@@ -59,6 +61,7 @@ export function createLifecycle(ctx) {
     inOrder(async () => {
       if (ctx.life.closing || !ctx.life.suspended) return
       await ctx.storage.store.resume()
+      ctx.localDb?.resume?.()
       ctx.blobs.resume?.()
       await ctx.net.swarm.resume()
       ctx.life.suspended = false
@@ -75,6 +78,7 @@ export function createLifecycle(ctx) {
       await runCloseStep(errors, 'search', () => ctx.search.close())
       await runCloseStep(errors, 'magnetIndex', () => ctx.magnetIndex.close())
       await runCloseStep(errors, 'coreWatch', () => ctx.coreWatch?.())
+      await runCloseStep(errors, 'guards', () => ctx.guards?.destroy?.())
       if (ctx.life.suspended) {
         await runCloseStep(errors, 'store.resume', () => ctx.storage.store.resume())
         ctx.life.suspended = false
@@ -88,6 +92,7 @@ export function createLifecycle(ctx) {
       await runCloseStep(errors, 'account', () => ctx.account.close())
       await runCloseStep(errors, 'sources', () => ctx.sources.close())
       await runCloseStep(errors, 'channel', () => ctx.channel.close())
+      await runCloseStep(errors, 'localDb', () => ctx.localDb?.close?.())
       // Only flush WAL and close Corestore when every corestore-holding subsystem closed cleanly;
       // closing the store underneath a failed child handle masks unclean relay exits.
       if (errors.length === 0) {

@@ -377,11 +377,7 @@ const methods = {
       await close()
       // A guest start stays a guest: the host chose it because node/ held no account.
       if (!keepCurrentStorage && !guest) {
-        adoptLegacyNodeStore(storageDir, {
-          tracker: opts.tracker,
-          masterSeed: masterSeed || opts.masterSeed,
-          mnemonic: opts.mnemonic
-        })
+        adoptLegacyNodeStore(storageDir, { ...opts, masterSeed: masterSeed || opts.masterSeed })
       }
       lastSettings = nextSettings
       const opened = await createNode({

@@ -4,6 +4,7 @@ import { makeApply, makeIsTrusted } from '../apply.js'
 import { HEX64, cleanText, decodeOp } from '../protocol.js'
 import { createLandingTracker } from './channel-landings.js'
 import { createChannelWriters } from './channel-writers.js'
+import { channelAppendSkip } from './dry-run.js'
 import { logger } from '#logger'
 
 // Reads take a tracker's view as far as Autobee has applied it, waiting at most a second for more. A fresh
@@ -315,7 +316,7 @@ export async function createChannel(ctx) {
     ctx.sources.indexChannelRecords(primaryCache, entriesList, discoveredList)
     if (entriesList.length > 0 || discoveredList.length > 0) {
       channelHasEntries = true
-      ctx.sources.scheduleCatalogSave?.()
+      ctx.sources.scheduleCatalogSave?.('primary')
     }
   }
 
@@ -429,7 +430,6 @@ export async function createChannel(ctx) {
 
   async function appendUnlocked(op, unadmittedWaitMs) {
     usePrimaryChannel = true
-    if (op.type === 'announce' || op.type === 'source') channelHasEntries = true
     ctx.net.joinOverlayTopic(`channel:${primaryKey}`, channel.key, channel.discoveryKey)
     const writerHex = b4a.toString(channel.local.key, 'hex')
     const ownerRec =
@@ -453,6 +453,10 @@ export async function createChannel(ctx) {
       !channel.writable && canClaim && idVault && op.type !== 'claim'
         ? { ...op, claim: idVault.signClaim(primaryKey, writerHex) }
         : op
+    // An unadmitted writer has no role yet, so the dry-run would drop the write that Autobase holds for a grant.
+    const skipped = unadmitted ? null : await channelAppendSkip(channel, payload, writerHex)
+    if (skipped) return skipped
+    if (op.type === 'announce' || op.type === 'source') channelHasEntries = true
     const before = channel.local.length
     await channel.append(b4a.from(JSON.stringify(payload)), { optimistic: !channel.writable })
     await channel.updated()

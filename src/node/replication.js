@@ -14,6 +14,7 @@ import {
   renameScopeState,
   toHex
 } from './replication-scopes.js'
+import { createCoreHolds } from './core-holds.js'
 
 // Single-Corestore scoped replication: keeps ONE RocksDB Corestore while tracking which Hypercores and
 // ProtomuxWakeup topics belong to each scope (`channel:<hex>`, `watch:<hex>`, `meta:<hex>`, `search`).
@@ -27,6 +28,7 @@ export function createReplication(ctx) {
   const scopeWakeups = new Map() // scopeId -> ProtomuxWakeup
   const scopeAliases = new Map() // oldScopeId -> currentScopeId
   const conns = new Map() // conn -> ConnState
+  const holds = createCoreHolds()
 
   function resolveScope(scopeId) {
     let cur = scopeId
@@ -308,14 +310,18 @@ export function createReplication(ctx) {
   }
 
   async function openWeakCore(store, state, discoveryKey) {
+    const discHex = toHex(discoveryKey)
+    if (holds.isHeld(discHex)) return
     const core = store.get({ discoveryKey, active: false, weak: true })
-    try {
-      await core.ready()
-    } catch {
-      await core.close().catch(() => {})
-      return
-    }
-    if (ctx.life.closing || state.closed || state.conn.destroyed || store.closing || store.closed) {
+    const opened = await holds.openUnheld(discHex, core.ready()).catch(() => false)
+    if (
+      !opened ||
+      ctx.life.closing ||
+      state.closed ||
+      state.conn.destroyed ||
+      store.closing ||
+      store.closed
+    ) {
       await core.close().catch(() => {})
       return
     }
@@ -538,6 +544,7 @@ export function createReplication(ctx) {
     grantTopicsOnConn,
     grantScopeOnPeerTopics,
     allowCoreOnConn,
+    withCoreHeld: holds.withCoreHeld,
     isSearchOnlyConn: (conn) => {
       const s = conns.get(conn)
       return Boolean(

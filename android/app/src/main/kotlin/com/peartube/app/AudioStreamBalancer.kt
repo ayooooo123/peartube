@@ -148,7 +148,7 @@ internal object AudioStreamBalancer {
  * SoundCloud, Audius, and Odysee so obscure tracks never silently resolve to a different song.
  *
  * Mirrors `is_strong_track_match_strict` in peartube-native `src/discover_audio.rs`. The shared
- * cases in `test/fixtures/audio-track-match-cases.json` hold both engines to the same verdicts.
+ * cases in `AudioTrackMatchParityTest` hold both engines to the same verdicts.
  */
 internal object TrackMatchVerifier {
     private val STOP_WORDS = setOf(

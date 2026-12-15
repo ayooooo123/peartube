@@ -98,6 +98,9 @@ run_cargo_wasm release
 optimize_wasm "$ROOT/web/target/wasm32-unknown-unknown/release/peartube_web.wasm" "$ROOT/web/assets/peartube_web.wasm" "-O3"
 compress_asset "$ROOT/web/assets/peartube_web.wasm"
 
-# The pins this build came from; test/ui.e2e.js fails when web/Cargo.lock has moved on without a rebuild.
-shasum -a 256 "$ROOT/web/Cargo.lock" | cut -d' ' -f1 > "$ROOT/web/assets/peartube_web.lock.sha256"
+# The sources and pins this build came from; test/web-wasm-inputs.test.js computes the same hash and fails when any
+# input changed without a rebuild. Format: sha256 over "<sha256>  <path>\n" per input, paths sorted bytewise.
+(cd "$ROOT" && { find web/src web/.cargo -type f; printf '%s\n' web/Cargo.toml web/Cargo.lock web/build.sh; } \
+  | LC_ALL=C sort | while IFS= read -r f; do shasum -a 256 "$f"; done) \
+  | shasum -a 256 | cut -d' ' -f1 > "$ROOT/web/assets/peartube_web.inputs.sha256"
 ls -lh "$ROOT/web/assets"/peartube_web*.wasm*

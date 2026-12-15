@@ -6,6 +6,7 @@ import { httpFetch, httpJson } from './http-client.js'
 import { createSimilarEngine } from './similar.js'
 
 const CATALOG_TTL_MS = 10 * 60_000
+const CATALOG_PAGE_SIZE = 60
 const DETAIL_TTL_MS = 15 * 60_000
 const IMDB_RE = /^tt\d{5,10}$/
 const MAX_WRITE_THROUGH_ART_BYTES = 256 * 1024
@@ -243,16 +244,45 @@ export function createCatalogService({
 
   async function browse({ type = 'movie', list = 'top', genre = '', query = '', skip = 0 } = {}) {
     const mediaType = type === 'series' ? 'series' : 'movie'
+    // Check the current policy before reading results cached while clearnet was allowed.
+    const base = clearnetBase()
+    if (!base) {
+      const term = query.trim()
+      const meta = getNode?.()?.meta
+      if (!term || !meta?.searchIndex) {
+        return { items: [], source: 'p2p-only', note: 'Clearnet metadata disabled' }
+      }
+      // The snapshot index has a 200-hit window. Count only catalog IDs toward the offset.
+      const hits = await meta.searchIndex(mediaType, term, { limit: 200 })
+      let remaining = Math.max(0, Math.trunc(Number(skip) || 0))
+      const items = []
+      for (const hit of hits) {
+        if (!hit.id.startsWith('imdb:')) continue
+        if (remaining > 0) {
+          remaining--
+          continue
+        }
+        const item = normalizeCatalogItem(
+          {
+            id: hit.id.slice(5),
+            title: hit.title,
+            year: hit.year,
+            description: hit.subtitle,
+            poster: hit.posterHash ? `/v1/art/${hit.posterHash}` : ''
+          },
+          mediaType
+        )
+        if (item) items.push(item)
+        if (items.length === CATALOG_PAGE_SIZE) break
+      }
+      return { items: items.length ? await annotate(items) : [], source: 'p2p' }
+    }
+
     const catalogId = list === 'popular' ? 'top' : list || 'top'
     const key = `${mediaType}:${catalogId}:${genre}:${query}:${skip}`
     const cached = catalogCache.get(key)
     if (cached && Date.now() - cached.at < CATALOG_TTL_MS) {
       return { items: await annotate(cached.items), source: cached.source }
-    }
-
-    const base = clearnetBase()
-    if (!base) {
-      return { items: [], source: 'p2p-only', note: 'Clearnet metadata disabled' }
     }
 
     const extra = []
@@ -268,7 +298,7 @@ export function createCatalogService({
     const items = res.data.metas
       .map((m) => normalizeCatalogItem(m, mediaType))
       .filter(Boolean)
-      .slice(0, 60)
+      .slice(0, CATALOG_PAGE_SIZE)
     if (catalogCache.size > 128) catalogCache.clear()
     catalogCache.set(key, { items, source: 'cinemeta', at: Date.now() })
     const node = getNode?.()

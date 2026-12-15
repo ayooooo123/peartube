@@ -13,6 +13,9 @@ internal class VideoDrain {
         private set
     private var surfaceBound = false
 
+    // Hidden for Background Audio: a Surface bound behind the hidden player keeps the drain.
+    private var hidden = false
+
     /** Each call returns true when [audioOnly] changed. */
     fun set(enabled: Boolean): Boolean {
         if (audioOnly == enabled) return false
@@ -21,14 +24,15 @@ internal class VideoDrain {
     }
 
     /** New or closed views: no video Surface of theirs is bound yet. */
-    fun reset(audioOnly: Boolean): Boolean {
+    fun reset(hidden: Boolean, audioOnly: Boolean): Boolean {
         surfaceBound = false
-        return set(audioOnly)
+        this.hidden = hidden
+        return set(hidden || audioOnly)
     }
 
     fun surfaceBound(): Boolean {
         surfaceBound = true
-        return set(false)
+        return !hidden && set(false)
     }
 
     fun surfaceLost(): Boolean {
@@ -36,8 +40,14 @@ internal class VideoDrain {
         return set(true)
     }
 
-    fun hide(): Boolean = set(true)
+    fun hide(): Boolean {
+        hidden = true
+        return set(true)
+    }
 
     /** A Surface that stayed bound while hidden shows frames again; a lost one waits for its rebind. */
-    fun reveal(): Boolean = surfaceBound && set(false)
+    fun reveal(): Boolean {
+        hidden = false
+        return surfaceBound && set(false)
+    }
 }

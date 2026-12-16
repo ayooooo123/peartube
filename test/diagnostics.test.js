@@ -152,3 +152,23 @@ test('on Bare, the log file is created on a first start and keeps every line', a
   assert.deepEqual(JSON.parse(run.stdout.trim().split('\n').pop()), { active: true, error: null })
   assert.match(readFileSync(join(nodeDir, 'diagnostics.log'), 'utf8'), /first start/)
 })
+
+// The cap is on disk bytes: a burst of non-Latin text is up to 3 bytes a character.
+test('a burst of multibyte log lines keeps the log file under its 256 KiB cap', async () => {
+  assert.ok(
+    existsSync(new URL('../src/diagnostics.js', import.meta.url)),
+    'src/diagnostics.js exists'
+  )
+  const { attachLogFile, flush, record, LOG_FILE } = await import('../src/diagnostics.js')
+  const dir = mkdtempSync(join(tmpdir(), 'peartube-diag-utf8-'))
+  attachLogFile(dir)
+  for (let i = 0; i < 150; i++) record('warn', 'test', `${i} ${'字幕'.repeat(750)}`)
+  flush()
+  for (const name of [LOG_FILE, LOG_FILE + '.1']) {
+    const path = join(dir, name)
+    if (!existsSync(path)) continue
+    assert.ok(statSync(path).size <= 256 * 1024, `${name} is ${statSync(path).size} bytes`)
+    for (const line of readFileSync(path, 'utf8').trim().split('\n')) JSON.parse(line)
+  }
+  assert.match(readFileSync(join(dir, LOG_FILE), 'utf8'), /"149 字幕/)
+})

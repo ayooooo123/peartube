@@ -76,6 +76,7 @@ import com.peartube.app.appBuildProvenance
 import com.peartube.app.clampCacheMaxGb
 import com.peartube.app.findFragmentActivity
 import com.peartube.shared.formatBytes
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
@@ -1545,6 +1546,10 @@ private fun DiagnosticsRow(model: AppModel) {
         scope.launch {
             try {
                 then(model.diagnosticsExport())
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                note = "PearTube couldn't build the diagnostics."
             } finally {
                 busy = false
             }
@@ -1563,7 +1568,7 @@ private fun DiagnosticsRow(model: AppModel) {
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             listOf(
                 "Copy diagnostics" to { text: String -> copyText(text); note = "Copied" },
-                "Share diagnostics" to { text: String -> Diagnostics.share(context, text) },
+                "Share diagnostics" to { text: String -> note = Diagnostics.share(context, text) },
             ).forEach { (label, then) ->
                 Box(
                     modifier = Modifier

@@ -130,11 +130,18 @@ export function flush() {
   clearTimeout(flushTimer)
   flushTimer = null
   if (!filePath || !pending.length) return
-  let chunk = pending.join('')
+  const lines = pending
   pending = []
-  // A burst bigger than the cap keeps its newest whole lines.
-  if (chunk.length > FILE_MAX) chunk = chunk.slice(chunk.indexOf('\n', chunk.length - FILE_MAX) + 1)
-  const bytes = b4a.byteLength(chunk)
+  // A burst bigger than the cap keeps its newest whole lines. The cap counts UTF-8 bytes, not characters.
+  let bytes = 0
+  let from = lines.length
+  while (from > 0) {
+    const n = b4a.byteLength(lines[from - 1])
+    if (bytes + n > FILE_MAX) break
+    bytes += n
+    from--
+  }
+  const chunk = lines.slice(from).join('')
   try {
     if (fileBytes + bytes > FILE_MAX) {
       renameSync(filePath, filePath + '.1')

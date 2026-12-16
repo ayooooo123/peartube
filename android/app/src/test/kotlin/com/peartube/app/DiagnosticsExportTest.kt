@@ -1,5 +1,6 @@
 package com.peartube.app
 
+import android.app.Application
 import com.peartube.shared.BuildProvenance
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -8,6 +9,10 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.annotation.Config
 import java.io.File
 import java.nio.file.Files
 
@@ -120,5 +125,24 @@ class DiagnosticsExportTest {
         assertTrue("a new name", (second as File).name != first.name)
         assertEquals(listOf(first), earlier)
         assertFalse("the earlier export is gone", first.exists())
+    }
+}
+
+/** Settings > Share diagnostics when the cache cannot take the file: a note instead of a crash. */
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [29], application = Application::class)
+class DiagnosticsShareTest {
+    @Test
+    fun aCacheThatCannotTakeTheFileReturnsANoteInsteadOfThrowing() {
+        val context = RuntimeEnvironment.getApplication()
+        // A file where the export folder goes: nothing can be written under it, as on a full cache.
+        File(context.cacheDir, "diagnostics").apply { deleteRecursively(); writeText("") }
+        val diagnostics = runCatching { Class.forName("com.peartube.app.Diagnostics").getField("INSTANCE").get(null) }
+            .getOrNull()
+        assertNotNull("com.peartube.app.Diagnostics exists", diagnostics)
+        val share = requireNotNull(diagnostics).javaClass.methods.first { it.name == "share" }
+        val note = runCatching { share.invoke(diagnostics, context, "{}") }
+        assertTrue("share does not throw: ${note.exceptionOrNull()?.cause}", note.isSuccess)
+        assertEquals("PearTube couldn't save the file. Use Copy diagnostics instead.", note.getOrNull())
     }
 }

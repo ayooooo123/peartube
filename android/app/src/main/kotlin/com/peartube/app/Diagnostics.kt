@@ -9,6 +9,7 @@ import com.peartube.shared.BuildProvenance
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.IOException
 import java.time.Instant
 
 /**
@@ -116,8 +117,11 @@ object Diagnostics {
         return File(dir, "peartube-diagnostics-${java.util.UUID.randomUUID().toString().take(8)}.json") to earlier
     }
 
-    /** Shares [text] as a .json file through the system share sheet (FileProvider `<package>.diagnostics`). */
-    fun share(context: Context, text: String) {
+    /**
+     * Shares [text] as a .json file through the system share sheet (FileProvider `<package>.diagnostics`). Returns why it
+     * could not, or null: a full cache must leave Settings with a note, not crash it.
+     */
+    fun share(context: Context, text: String): String? {
         val authority = "${context.packageName}.diagnostics"
         val (file, earlier) = nextExportFile(File(context.cacheDir, "diagnostics"))
         for (old in earlier) {
@@ -126,7 +130,12 @@ object Diagnostics {
                 Intent.FLAG_GRANT_READ_URI_PERMISSION,
             )
         }
-        file.writeText(text)
+        try {
+            file.writeText(text)
+        } catch (e: IOException) {
+            file.delete()
+            return "PearTube couldn't save the file. Use Copy diagnostics instead."
+        }
         val uri = FileProvider.getUriForFile(context, authority, file)
         val send = Intent(Intent.ACTION_SEND)
             .setType("application/json")
@@ -135,6 +144,7 @@ object Diagnostics {
             .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         send.clipData = ClipData.newRawUri("PearTube diagnostics", uri)
         context.startActivity(Intent.createChooser(send, "Share diagnostics"))
+        return null
     }
 
     private val UUID = Regex("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", RegexOption.IGNORE_CASE)

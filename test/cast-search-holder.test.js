@@ -138,27 +138,49 @@ test('a cast of a global-search hit reads from the relay that answered it, and s
 })
 
 test('the relay a cast link names can read nothing else from the TV', async (t) => {
-  const { relay, tvNode, castHit, readMiddle, relayConns } = await setup(t)
+  const { relay, tvNode, held, castHit, readMiddle, relayConns } = await setup(t)
   // A file on the TV that it announces to no one.
   const other = await tvNode.put(
     { id: 'imdb:tt0000001', title: 'Not For The Relay' },
     Readable.from([randomBytes(MiB)])
   )
   await castHit()
-  await readMiddle()
-  const [conn] = relayConns()
+  const [conn] = await until(
+    async () => relayConns().length > 0 && relayConns(),
+    'the TV to reach the relay'
+  ).catch(() => [])
   const peerConn = [...relay.swarm.connections].find(
     (c) => b4a.toString(c.remotePublicKey, 'hex') === tvNode.peerKey
   )
-  assert.ok(conn && peerConn, 'the TV and the relay are connected')
-  const core = relay.openStoreSession().get({ key: b4a.from(other.blobs, 'hex') })
-  await core.ready()
-  core.replicate(peerConn)
+  assert.ok(conn && peerConn, 'the cast connected the TV to the relay')
+  const blocked = relay.openStoreSession().get({ key: b4a.from(other.blobs, 'hex') })
+  await blocked.ready()
+  blocked.replicate(peerConn)
   await assert.rejects(
-    core.get(0, { timeout: 5000 }),
+    blocked.get(0, { timeout: 5000 }),
     'the TV sends the relay no block of another core'
   )
-  await core.close()
+  await blocked.close()
+
+  // On the same connection, the TV does send the relay a block of the film it read.
+  await readMiddle()
+  const key = b4a.from(parseUri(held.magnetUrl).entry.blobs, 'hex')
+  const tvCore = tvNode.openStoreSession().get({ key })
+  const relayCore = relay.openStoreSession().get({ key })
+  await Promise.all([tvCore.ready(), relayCore.ready()])
+  let index = tvCore.length - 1
+  while (index >= 0 && !(await tvCore.has(index))) index--
+  assert.ok(index >= 0, 'the TV holds a block of the film')
+  await relayCore.clear(index)
+  assert.equal(await relayCore.has(index), false)
+  assert.ok(relayConns().includes(conn), 'the TV still reads over the first connection')
+  const block = await relayCore.get(index, { timeout: 5000 })
+  assert.deepEqual(
+    block,
+    await tvCore.get(index),
+    'the TV sent the relay the film block it asked for'
+  )
+  await Promise.all([tvCore.close(), relayCore.close()])
 })
 
 test('a cast reads from a relay that keeps its connection with the TV to search', async (t) => {

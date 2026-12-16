@@ -29,7 +29,6 @@ import {
   urlIsLoopback
 } from './cast-relay.js'
 import { qrSvg } from './qr.js'
-import { validId } from './search.js'
 import { CAST } from '../spec/protocols.js'
 import {
   boundedEntry,
@@ -712,11 +711,11 @@ export async function createReceiver({
   }
 
   // A relay answers with at most 20 versions of an id, and a relay lets this node read only the cores it answered with,
-  // so only a hit on the core being loaded ends the search. An id that global search refuses (validId: at most 80
-  // characters) goes straight to the title.
+  // so only a hit on the core being loaded ends the search. searchGlobal rejects an id that a link may still name
+  // (validId in src/search.js: at most 80 characters); the title search then runs instead.
   async function findHolder({ id, title }, blobs) {
     const found = (hits) => hits.some((hit) => parseUri(hit.magnetUrl)?.entry?.blobs === blobs)
-    if (validId(id) && found(await node.searchGlobal({ id }))) return
+    if (id && found(await node.searchGlobal({ id }).catch(() => []))) return
     if (title) await node.searchGlobal({ query: title })
   }
 

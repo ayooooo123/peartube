@@ -1416,7 +1416,12 @@ export async function createBlobs(ctx) {
   let blobCopy = null
   let compactAfterCopy = false
   function reclaimBlobGarbage() {
-    if (!ctx.storage.reclaimBlobGarbage || ctx.life.closing || allStreamingHexes().size > 0) {
+    if (
+      !ctx.storage.reclaimBlobGarbage ||
+      ctx.life.closing ||
+      allStreamingHexes().size > 0 ||
+      pairingActive()
+    ) {
       return Promise.resolve()
     }
     blobCopy ||= ctx.storage
@@ -1441,10 +1446,18 @@ export async function createBlobs(ctx) {
     if (!ctx.storage.reclaimBlobGarbage || blobGarbageTimer || ctx.life.closing) return
     blobGarbageTimer = setTimeout(() => {
       blobGarbageTimer = null
-      if (allStreamingHexes().size > 0) return deferBlobGarbagePass()
+      if (allStreamingHexes().size > 0 || pairingActive()) return deferBlobGarbagePass()
       reclaimBlobGarbage()
     }, BLOB_GARBAGE_IDLE_MS)
     blobGarbageTimer.unref?.()
+  }
+
+  // No copy starts while a TV pairs: linking reopens the node, and RocksDB closes only once a running copy ends. The
+  // TV pauses its link watchdog during that reopen (TvFirstRunState.kt finalizeCandidateLink), so a copy that is already
+  // running makes the link slower but never fails it.
+  function pairingActive() {
+    const st = ctx.pairing?.status()
+    return Boolean(st?.active || st?.joining || st?.accepting)
   }
 
   // Targeted RocksDB range compaction for a single cleared core/block span: forces BlobDB GC strictly

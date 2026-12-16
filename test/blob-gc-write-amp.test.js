@@ -265,3 +265,30 @@ test('a phone node suspends within the 5 s budget when the blob garbage pass is 
     release()
   }
 })
+
+// Linking reopens the TV's node, and the reopen waits for a running copy, so no copy starts while the TV pairs.
+test('a guest TV starts no blob copy while it pairs, and copies again once the pairing ends', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'peartube-blob-gc-pairing-'))
+  const tv = await createNode({
+    storage: dir,
+    bootstrap: [],
+    worklet: true,
+    suspendable: false,
+    guest: true
+  })
+  t.after(async () => {
+    await tv.close()
+    rmSync(dir, { recursive: true, force: true })
+  })
+  const counts = dueBlobPass(t)
+  tv.pairStart({ mode: 'candidate', deviceName: 'TV' })
+  await tv.reclaimBlobGarbage()
+  assert.equal(counts.passes, 0, 'no copy starts while the TV pairs')
+  tv.pairCancel('cancelled')
+  tv.pairStart({ mode: 'candidate', deviceName: 'TV' })
+  await tv.reclaimBlobGarbage()
+  assert.equal(counts.passes, 0, 'no copy starts after a cancel and a new start')
+  tv.pairCancel('cancelled')
+  await tv.reclaimBlobGarbage()
+  assert.equal(counts.passes, 1, 'the copy runs once no pairing is active')
+})

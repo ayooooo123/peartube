@@ -30,7 +30,8 @@ commit the Rust port matches, or the check fails. Two commits count: the lock's
 `jsRef` (a release pinned in the same PR: `commit`, `jsRef`, `abiVersion` and
 `assets` must equal the release's ffi-manifest.json, and `jsRef` the `JS_REF`
 GitHub serves for that commit), or the `JS_REF` that GitHub serves for the
-lock's `pending` peartube-native commit:
+lock's `pending` peartube-native commit. A PR that changes any pinned field
+gets that release check first, even if it changes no contract file:
 
     "pending": {"commit": "<full peartube-native hash>", "pr": <peartube-native PR>}
 
@@ -57,6 +58,7 @@ REPO = "https://github.com/ayooooo123/peartube-native"
 NATIVE_RAW = "https://raw.githubusercontent.com/ayooooo123/peartube-native"
 CONTRACT = ("src", "bin", "worklet/worker.js", ":!src/ui.js")
 FULL_HASH = re.compile(r"[0-9a-f]{40}")
+PINNED = ("release", "commit", "jsRef", "abiVersion", "assets")
 ASSET_KEYS = ("android-arm64", "android-arm64-dev", "android-armv7", "darwin-arm64", "header")
 OPTIONAL_ASSET_KEYS = frozenset(("android-armv7",))
 HEADER = "peartube_native.h"
@@ -303,7 +305,7 @@ def check_release(lock, jsref, base_lock=None):
     published = release_lock(release)
     stale = [field for field in ("commit", "jsRef", "abiVersion", "assets") if lock.get(field) != published[field]]
     if stale:
-        fail(f"native.lock {', '.join(stale)} differ from release {release}'s ffi-manifest.json; {repin}")
+        fail(f"native.lock does not match release {release}'s ffi-manifest.json in {', '.join(stale)}; {repin}")
     js_ref = native_js_ref(commit, f"release {release}'s peartube-native commit")
     if js_ref != jsref:
         fail(f"native.lock jsRef {jsref[:9]} is not release {release}'s JS_REF {js_ref[:9]} "
@@ -319,6 +321,14 @@ def pending_port(lock):
     if not isinstance(commit, str) or not FULL_HASH.fullmatch(commit):
         fail('native.lock "pending" must be {"commit": "<full peartube-native hash>", "pr": <number>}')
     return commit, native_js_ref(commit, "pending peartube-native commit")
+
+
+def require_jsref(jsref):
+    if not jsref:
+        fail("native.lock has no jsRef; pin a peartube-native release with `python3 sync-native.py pin <ffi-tag>`")
+    if not have_commit(jsref):
+        fail(f"native.lock jsRef {jsref} is not in this checkout's history and origin does not serve it; "
+             "fetch full history (fetch-depth: 0) or re-pin a release whose JS_REF is an app commit on GitHub")
 
 
 def cmd_gate(args):
@@ -338,16 +348,22 @@ def cmd_gate(args):
         if merge_base.returncode != 0:
             fail(f"no merge base between {base} and HEAD")
         merge_base = merge_base.stdout.strip()
+        shown = git("show", f"{merge_base}:native.lock")
+        try:
+            base_lock = json.loads(shown.stdout) if shown.returncode == 0 else None
+        except ValueError:
+            base_lock = None
+        # A PR that re-pins must pin a whole published release, whatever else it changes.
+        repinned = base_lock is None or any(base_lock.get(field) != lock.get(field) for field in PINNED)
+        if repinned:
+            require_jsref(jsref)
+            check_release(lock, jsref, base_lock)
         changed = changed_between(merge_base, "HEAD", CONTRACT)
         if not changed:
             print("this PR changes no engine contract file.")
             return 0
         scope = [f":(literal){name}" for name in changed]
-    if not jsref:
-        fail("native.lock has no jsRef; pin a peartube-native release with `python3 sync-native.py pin <ffi-tag>`")
-    if not have_commit(jsref):
-        fail(f"native.lock jsRef {jsref} is not in this checkout's history and origin does not serve it; "
-             "fetch full history (fetch-depth: 0) or re-pin a release whose JS_REF is an app commit on GitHub")
+    require_jsref(jsref)
     if base is None:
         # Main's drift is measured from jsRef, so a hand-edited jsRef would hide it.
         check_release(lock, jsref)
@@ -357,12 +373,8 @@ def cmd_gate(args):
             return 0
         scope = list(CONTRACT)
     elif not changed_between(jsref, "HEAD", scope):
-        shown = git("show", f"{merge_base}:native.lock")
-        try:
-            base_lock = json.loads(shown.stdout) if shown.returncode == 0 else None
-        except ValueError:
-            base_lock = None
-        check_release(lock, jsref, base_lock)
+        if not repinned:
+            check_release(lock, jsref, base_lock)
         print(f"native.lock jsRef {jsref[:9]} (release {lock['release']}) matches every changed contract file.")
         return 0
     port = pending_port(lock)

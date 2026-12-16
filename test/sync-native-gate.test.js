@@ -166,7 +166,7 @@ test('editing commit and jsRef while keeping the old release and assets fails', 
   assert.equal(res.status, 1, res.stdout + res.stderr)
   assert.match(
     res.stderr,
-    /native\.lock commit, jsRef differ from release ffi-ccccccccc's ffi-manifest\.json/
+    /native\.lock does not match release ffi-ccccccccc's ffi-manifest\.json in commit, jsRef;/
   )
 })
 
@@ -189,7 +189,7 @@ test('asset hashes that differ from the release manifest fail', (t) => {
   assert.equal(res.status, 1, res.stdout + res.stderr)
   assert.match(
     res.stderr,
-    /native\.lock assets differ from release ffi-bbbbbbbbb's ffi-manifest\.json/
+    /native\.lock does not match release ffi-bbbbbbbbb's ffi-manifest\.json in assets;/
   )
 })
 
@@ -264,6 +264,62 @@ test('a contract change paired with a pending native port passes, in the PR and 
   assert.match(
     drift.stdout,
     /ports app commit [0-9a-f]{9}, which differs from HEAD in:\n {2}src\/b\.js\n/
+  )
+})
+
+test('a lock-only PR with a partial pin fails', (t) => {
+  const { commit, lock, port, check, base } = fixture(t)
+  port(NEW_RELEASE, base)
+  commit(
+    { 'native.lock': lock({ commit: NEW_RELEASE, jsRef: base }) },
+    'point the lock at a new commit, keep the old binaries'
+  )
+  const res = check('--pr', base)
+  assert.equal(res.status, 1, res.stdout + res.stderr)
+  assert.match(
+    res.stderr,
+    /native\.lock does not match release ffi-ccccccccc's ffi-manifest\.json in commit, jsRef;/
+  )
+})
+
+test('a lock-only PR with a coherent pin passes', (t) => {
+  const { commit, lock, publish, check, base } = fixture(t)
+  publish('ffi-bbbbbbbbb', NEW_RELEASE, base, 'b')
+  commit(
+    {
+      'native.lock': lock({
+        release: 'ffi-bbbbbbbbb',
+        commit: NEW_RELEASE,
+        jsRef: base,
+        assets: assets('b')
+      })
+    },
+    'pin a release'
+  )
+  const res = check('--pr', base)
+  assert.equal(res.status, 0, res.stdout + res.stderr)
+  assert.match(res.stdout, /changes no engine contract file/)
+})
+
+test('a pending port does not excuse a partial pin in the same PR', (t) => {
+  const { commit, lock, port, check, first, base } = fixture(t)
+  const changed = commit({ 'src/a.js': 'a2\n' }, 'change a')
+  port(NATIVE_COMMIT, changed)
+  commit(
+    {
+      'native.lock': lock({
+        commit: NEW_RELEASE,
+        jsRef: first,
+        pending: { commit: NATIVE_COMMIT, pr: 1 }
+      })
+    },
+    'pair, and point the lock at a commit the release does not have'
+  )
+  const res = check('--pr', base)
+  assert.equal(res.status, 1, res.stdout + res.stderr)
+  assert.match(
+    res.stderr,
+    /native\.lock does not match release ffi-ccccccccc's ffi-manifest\.json in commit;/
   )
 })
 

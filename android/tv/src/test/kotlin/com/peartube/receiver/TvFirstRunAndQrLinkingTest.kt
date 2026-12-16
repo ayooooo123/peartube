@@ -18,6 +18,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.channels.Channel
@@ -551,6 +552,10 @@ class TvFirstRunAndQrLinkingTest {
                 skipAutoMigrate: Boolean,
             ): Pair<Status, String?> {
                 reopenCalls++
+                return fakeStatus(expectedChannel) to null
+            }
+            // The watchdog runs once the node has reopened: block the first post-reopen fetch instead.
+            override suspend fun fetchStatus(): Status {
                 if (!reopenStarted.isCompleted) reopenStarted.complete(Unit)
                 try {
                     withTimeout(5_000L) { reopenBlocked.await() }
@@ -562,9 +567,8 @@ class TvFirstRunAndQrLinkingTest {
                     if (!reopenCancelled.isCompleted) reopenCancelled.complete(true)
                     throw e
                 }
-                return fakeStatus(expectedChannel) to null
+                return fakeStatus(expectedChannel)
             }
-            override suspend fun fetchStatus() = fakeStatus(expectedChannel)
             override suspend fun fetchIdentity() = IdentityInfo(channel = expectedChannel)
             override suspend fun fetchAccountSyncStatus() = AccountSyncStatus(open = true, accountKey = expectedAccount)
             override suspend fun fetchLibraryEntries() = emptyList<Entry>()
@@ -667,6 +671,76 @@ class TvFirstRunAndQrLinkingTest {
             reopenBlocked.complete(Unit)
             pairCancelBlocked.complete(Unit)
         }
+    }
+
+    @Test
+    fun aReopenThatOutlastsTheWatchdogDoesNotFailTheLink(): Unit = runBlocking {
+        val qr = "peartube://pair/${"A".repeat(64)}?m=c&pk=${"1".repeat(64)}"
+        val expectedChannel = "a".repeat(64)
+        val expectedAccount = "c".repeat(64)
+        val stateFlow = MutableStateFlow(TvFirstRunState(accountMode = TvAccountMode.Guest))
+        var verifiedCalls = 0
+        val host = object : TvCandidateLinkingHost {
+            override fun isVaultLocked() = false
+            override fun defaultDeviceName() = "TV"
+            override fun currentSettings() = Settings()
+            override fun currentStatus() = fakeStatus("", guest = true)
+            override fun guestDataSummary() = TvGuestDataSummary()
+            override suspend fun pairStartCandidate(deviceName: String, ttlMs: Long) =
+                PairStatus(active = true, mode = "candidate", sessionId = "sess-slow", qrPayload = qr, expiresAt = 999_999L)
+            override suspend fun pairCancel(reason: String) = PairStatus()
+            // Closing the guest node waits for a running blob copy: the reopen outlasts the watchdog.
+            override suspend fun reopenLinkedNode(
+                settings: Settings,
+                deviceName: String,
+                keepCurrentStorage: Boolean,
+                skipAutoMigrate: Boolean,
+            ): Pair<Status, String?> {
+                delay(1_500L)
+                return fakeStatus(expectedChannel) to null
+            }
+            override suspend fun fetchStatus() = fakeStatus(expectedChannel)
+            override suspend fun fetchIdentity() = IdentityInfo(channel = expectedChannel)
+            override suspend fun fetchAccountSyncStatus() = AccountSyncStatus(open = true, accountKey = expectedAccount)
+            override suspend fun fetchLibraryEntries() = emptyList<Entry>()
+            override suspend fun onLinkedVerified(
+                verifiedChannelKey: String,
+                settings: Settings,
+                status: Status,
+                identity: IdentityInfo,
+                syncStatus: AccountSyncStatus,
+                entries: List<Entry>,
+                newState: TvFirstRunState,
+            ) {
+                verifiedCalls++
+            }
+        }
+        val controller = TvCandidateLinkingController(
+            scope = this,
+            stateFlow = stateFlow,
+            host = host,
+            finishingTimeoutMs = 500L,
+        )
+        controller.startLinkCandidate()
+        withTimeout(5_000L) {
+            stateFlow.first { (it.activeStep as? TvFirstRunStep.ShowQr)?.subState == TvLinkQrSubState.Waiting }
+        }
+        val event = PairEvent(
+            sessionId = "sess-slow",
+            channelKey = expectedChannel,
+            accountKey = expectedAccount,
+            reopenNeeded = true,
+        )
+        controller.handlePairEvent(event.copy(type = "verifying"))
+        controller.handlePairEvent(event.copy(type = "linked"))
+        val done = withTimeout(5_000L) {
+            stateFlow.first {
+                it.accountMode == TvAccountMode.Linked || (it.activeStep as? TvFirstRunStep.Finishing)?.failure != null
+            }
+        }
+        assertNull((done.activeStep as? TvFirstRunStep.Finishing)?.failure)
+        assertEquals(TvAccountMode.Linked, done.accountMode)
+        assertEquals(1, verifiedCalls)
     }
 
     @Test

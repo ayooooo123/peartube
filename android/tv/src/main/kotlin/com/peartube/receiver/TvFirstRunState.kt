@@ -1217,10 +1217,7 @@ class TvCandidateLinkingController(
         when (event.type.lowercase(Locale.ROOT)) {
             "reopening", "verifying", "refreshing" ->
                 startFinishingTimeoutWatchdog(attemptId = attemptId, sessionId = sessionId)
-            "linked" -> {
-                startFinishingTimeoutWatchdog(attemptId = attemptId, sessionId = sessionId)
-                finalizeCandidateLink(attemptId = attemptId, sessionId = sessionId, event = event)
-            }
+            "linked" -> finalizeCandidateLink(attemptId = attemptId, sessionId = sessionId, event = event)
             "failed" -> {
                 finishingTimeoutJob?.cancel()
                 finishingTimeoutJob = null
@@ -1315,6 +1312,10 @@ class TvCandidateLinkingController(
                 var reopenedStatus: Status? = null
                 if (needsReopen) {
                     reopened = true
+                    // The watchdog times the network pairing, not local storage: closing the node waits for a running
+                    // blob copy (src/node/blobs.js), which can take minutes. It starts again once the node is back.
+                    finishingTimeoutJob?.cancel()
+                    finishingTimeoutJob = null
                     reopenedStatus = host.reopenLinkedNode(
                         settings = nextSettings,
                         deviceName = host.defaultDeviceName(),
@@ -1323,6 +1324,7 @@ class TvCandidateLinkingController(
                     ).first
                 }
                 if (!isSessionActive(attemptId, sessionId)) return@launch
+                startFinishingTimeoutWatchdog(attemptId = attemptId, sessionId = sessionId)
 
                 // Fetch actual post-reopen status, identity, account sync status, and library entries.
                 val latestStatus = host.fetchStatus()

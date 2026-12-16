@@ -1420,7 +1420,7 @@ export async function createBlobs(ctx) {
       !ctx.storage.reclaimBlobGarbage ||
       ctx.life.closing ||
       allStreamingHexes().size > 0 ||
-      !blobCopyAllowed()
+      pairingActive()
     ) {
       return Promise.resolve()
     }
@@ -1446,25 +1446,18 @@ export async function createBlobs(ctx) {
     if (!ctx.storage.reclaimBlobGarbage || blobGarbageTimer || ctx.life.closing) return
     blobGarbageTimer = setTimeout(() => {
       blobGarbageTimer = null
-      if (allStreamingHexes().size > 0 || !blobCopyAllowed()) return deferBlobGarbagePass()
+      if (allStreamingHexes().size > 0 || pairingActive()) return deferBlobGarbagePass()
       reclaimBlobGarbage()
     }, BLOB_GARBAGE_IDLE_MS)
     blobGarbageTimer.unref?.()
   }
 
-  // Linking a guest or standalone TV to a phone reopens its node, and RocksDB closes only once a running copy ends:
-  // past the TV's 60 s link deadline. So only a TV linked to an account copies, and Add Another Device never reopens
-  // it. It still copies only while no pairing is active. Nothing waits on a copy. The cache ceiling bounds the
-  // garbage of the TVs that never copy (`enforceCacheCeiling`).
-  function linkableTv() {
-    if (ctx.channel.isGuest) return true
-    const founded = ctx.identity.foundedKey()
-    return Boolean(founded) && founded === ctx.channel.primaryKey
-  }
-  function blobCopyAllowed() {
-    if (linkableTv()) return false
+  // No copy starts while a TV pairs: linking reopens the node, and RocksDB closes only once a running copy ends. The
+  // TV pauses its link watchdog during that reopen (TvFirstRunState.kt finalizeCandidateLink), so a copy that is already
+  // running makes the link slower but never fails it.
+  function pairingActive() {
     const st = ctx.pairing?.status()
-    return !(st?.active || st?.joining || st?.accepting)
+    return Boolean(st?.active || st?.joining || st?.accepting)
   }
 
   // Targeted RocksDB range compaction for a single cleared core/block span: forces BlobDB GC strictly
@@ -1909,17 +1902,13 @@ export async function createBlobs(ctx) {
         logger.warn('blobs orphan adoption failed:', err?.message || err)
       })
       const budget = cacheMaxBytes
-      // A TV that never copies blobs frees a `.blob` file only once every block in it is cleared, so the cleared blocks
-      // still on disk count against the budget: evicting the oldest films clears whole files.
-      const garbage =
-        ctx.storage.blobGarbageBytes && linkableTv() ? await ctx.storage.blobGarbageBytes() : 0
-      let total = cachedTotalBytes() + garbage
+      let total = cachedTotalBytes()
       // The contribution is a promise to the user, but the filesystem has the final say: never fill the disk even
       // when the budget is larger (or unlimited), and give space back to downloads when they need it.
       const spare = cacheFloorBytes()
       const diskLimit = Number.isFinite(spare) ? Math.max(0, total + spare) : Infinity
       const limit = budget > 0 ? Math.min(budget, diskLimit) : diskLimit
-      if (total <= limit) return { evicted: 0, cachedBytes: total - garbage }
+      if (total <= limit) return { evicted: 0, cachedBytes: total }
       // Evict to 90 % of the budget: without hysteresis one film's trickle
       // would trigger a pass every couple of seconds.
       const target = Math.floor(limit * 0.9)
@@ -1986,7 +1975,7 @@ export async function createBlobs(ctx) {
               maxBytes: Math.max(0, total - target)
             }
           ).catch(() => 0)
-          total = cachedTotalBytes() + garbage
+          total = cachedTotalBytes()
           evicted += Math.max(0, beforeTrim - total)
         }
       }
@@ -2000,7 +1989,7 @@ export async function createBlobs(ctx) {
         }
         ctx.update()
       }
-      return { evicted, cachedBytes: total - garbage }
+      return { evicted, cachedBytes: total }
     })().finally(() => {
       ceilingPass = null
     })

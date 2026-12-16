@@ -185,19 +185,12 @@ export async function createStorage(ctx, { open = openCorestore } = {}) {
     return true
   }
 
-  // Bytes of cleared blocks still on disk in partly dead `.blob` files.
-  async function blobGarbageBytes() {
-    if (ctx.life.closing || coreStorage.closed) return 0
-    return Number(await coreStorage.db.getProperty('rocksdb.live-blob-file-garbage-size')) || 0
-  }
-
   return {
     coreStorage,
     store,
     isMobileWorklet,
     flushWal,
     reclaimBlobGarbage: copiesBlobGarbage ? reclaimBlobGarbage : null,
-    blobGarbageBytes: copiesBlobGarbage ? blobGarbageBytes : null,
     usage,
     readCoreStats,
     breakdown: (opts = {}) => inspectStorageBreakdown(ctx, opts)

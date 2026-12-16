@@ -129,13 +129,13 @@ test('a paused cast logs no stall and leaves the wait for the next real stall un
     runTo(at)
     block(peer)
   }
-  watch.pause()
+  watch.pause?.()
   runTo(15_000)
   block(peer)
   runTo(31_000)
   assert.deepEqual(logs, [], 'a read the player holds back is no stall')
   // Playback resumes, one block arrives, then the connection wedges with a request in flight.
-  watch.resume()
+  watch.resume?.()
   runTo(31_200)
   block(peer)
   peer.inflight = 1

@@ -22,6 +22,8 @@ class PearTubeApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        // First, so a crash anywhere after this leaves its crash.json (Diagnostics.kt) for the next export.
+        Diagnostics.installCrashCapture(Diagnostics.crashDir(this))
         // Native Rust/Bare addons (including peartube-ubit-bare audio_config) read $TMPDIR
         // via std::env::temp_dir(); without it Android falls back to /data/local/tmp (EACCES).
         runCatching {

@@ -17,7 +17,7 @@ import os from 'bare-os'
 import runtime from 'bare-stow-runtime'
 import Suspendify from 'suspendify'
 import { logger } from '#logger'
-import { createNode, followedSources, idleStatus } from '../src/index.js'
+import { createNode, diagnosticsReport, followedSources, idleStatus } from '../src/index.js'
 import { parseUri } from '../src/protocol.js'
 import { nodeOptions, normalizeAppSettings } from '../src/app-settings.js'
 import { openPeerApi } from '../src/peer-api.js'
@@ -429,6 +429,8 @@ const methods = {
       requireChannel,
       previous: node ? { sources: node.listSources() } : lastSettings
     }),
+  // Settings > Share diagnostics. Never waits on `serial`, so it answers while a start or a call hangs there.
+  diagnostics: async () => diagnosticsReport(peerApi?.state || { node }, { nodeOwner, suspended }),
   // The app asks for status the moment Settings opens, which can be before a queued start has
   // finished: answer with an empty node rather than throwing into the UI.
   status: async () => {

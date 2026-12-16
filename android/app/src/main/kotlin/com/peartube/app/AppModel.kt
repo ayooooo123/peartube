@@ -5741,6 +5741,33 @@ class AppModel(private val app: Application) {
     val storageBreakdownBusy = storageInspection.busy
     val storageBreakdownError = storageInspection.error
 
+    /**
+     * Settings > Copy / Share diagnostics: the engine's report, or when it does not answer within 5 s (a hang, or the
+     * Rust engine) its log file read directly, plus the build, the device and the last app crash.
+     */
+    suspend fun diagnosticsExport(): String {
+        var engineError: String? = null
+        val engine = try {
+            withTimeoutOrNull(5_000) { worker.diagnostics() }
+                ?: null.also { engineError = "The engine did not answer within 5 s" }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            engineError = e.message ?: e.toString()
+            null
+        }
+        return withContext(Dispatchers.IO) {
+            Diagnostics.export(
+                build = appBuildProvenance(),
+                device = Diagnostics.device(),
+                engine = engine,
+                engineError = engineError,
+                nodeDir = worker.nodeDir,
+                crashDir = Diagnostics.crashDir(app),
+            )
+        }
+    }
+
     private val starts = Channel<Settings>(Channel.UNLIMITED)
     private val refreshes = Channel<Unit>(Channel.CONFLATED)
 

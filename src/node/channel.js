@@ -128,6 +128,7 @@ export async function createChannel(ctx) {
     wakeup
   })
   ctx.undo.push(() => channel.close())
+  logger.event('info', 'channel', 'opening', { founding: Boolean(founderKeyPair), guest: isGuest })
   await channel.ready()
   if (typeof channel.isIndexer !== 'boolean') {
     Object.defineProperty(channel, 'isIndexer', {
@@ -137,9 +138,11 @@ export async function createChannel(ctx) {
   }
   await refreshLocalIndexer()
   channel.on('writable', () => {
+    logger.event('info', 'channel', 'writable')
     refreshLocalIndexer().catch(() => {})
   })
   channel.on('unwritable', () => {
+    logger.event('warn', 'channel', 'unwritable')
     localIndexer = false
   })
 
@@ -149,6 +152,11 @@ export async function createChannel(ctx) {
   ctx.replication.registerTopic(channel.discoveryKey, primaryScope)
   let channelHasEntries = false
   if (!isGuest) await settleChannelFounder(ctx, channel, { primaryKey, founding: !targetKey })
+  logger.event('info', 'channel', 'open', {
+    writable: channel.writable,
+    founder: ctx.identity.foundedKey() === primaryKey,
+    localLength: channel.local.length
+  })
   const hasLocalOps = !isGuest && channel.local.length > 1
   let usePrimaryChannel =
     !isGuest &&
@@ -222,11 +230,12 @@ export async function createChannel(ctx) {
       const writerHex = b4a.toString(channel.local.key, 'hex')
       // Not awaited: the claim lands only once this device's view holds the owner record (src/apply.js), which can
       // take a peer, and opening the node must not wait for one.
+      logger.event('info', 'channel', 'claim sent')
       append({
         type: 'claim',
         sig: claimVault.signClaim(primaryKey, writerHex),
         alias: ''
-      }).catch((err) => logger.warn('channel claim failed:', err?.message || err))
+      }).catch((err) => logger.event('warn', 'channel', 'claim failed', { error: err }))
     }
   }
 
@@ -452,6 +461,8 @@ export async function createChannel(ctx) {
     // waits too.
     const unadmitted = !channel.writable && !canClaim && op.type !== 'claim'
     if (unadmitted && ctx.identity.isVaultLocked()) throw new Error('Vault is locked')
+    if (!channel.writable)
+      logger.event('info', 'channel', 'unadmitted', { op: op.type, canClaim, owner: !!ownerRec })
     const payload =
       !channel.writable && canClaim && idVault && op.type !== 'claim'
         ? { ...op, claim: idVault.signClaim(primaryKey, writerHex) }

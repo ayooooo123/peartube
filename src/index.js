@@ -93,6 +93,8 @@ async function openNode(
     accountKey = null,
     accountAuthKey = null,
     join: joinOpt = false,
+    // "Create channel": open the phrase's channel as its genesis writer (src/node/channel.js).
+    found: foundOpt = false,
     guest: guestOpt = false,
     sources: initialSources = [],
     allowedPeers = null,
@@ -137,6 +139,7 @@ async function openNode(
     accountKey,
     accountAuthKey,
     join: joinOpt,
+    found: Boolean(foundOpt),
     guest: Boolean(guestOpt),
     sources: initialSources,
     allowedPeers,

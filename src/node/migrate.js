@@ -27,7 +27,7 @@ const MIGRATION_MARKER_VERSION = 2
 // discover.json, discover.enc, and their quarantined `.corrupt-*` copies or write blocks.
 const DISCOVER_FILE = /^discover\.(json|enc)(\.|$)/
 
-async function discoverCandidateChannels(store, foundedHex, primaryKey) {
+async function discoverCandidateChannels(store, foundedKeys, primaryKey) {
   const found = []
   const seen = new Set()
   const add = (nsName, keyHex) => {
@@ -36,7 +36,8 @@ async function discoverCandidateChannels(store, foundedHex, primaryKey) {
     found.push({ nsName, keyHex })
   }
 
-  if (HEX64.test(foundedHex) && foundedHex !== primaryKey) {
+  for (const foundedHex of foundedKeys) {
+    if (!HEX64.test(foundedHex) || foundedHex === primaryKey || seen.has(foundedHex)) continue
     for (const nsName of ['tracker', `channel:${foundedHex}`]) {
       const ns = store.namespace(nsName)
       const core = ns.get({ key: b4a.from(foundedHex, 'hex'), active: false })
@@ -107,7 +108,7 @@ async function migrateSameStore(ctx, existing, migratedChannels) {
   let skipped = 0
   let hadFailure = false
   const errors = []
-  const founded = ctx.identity.foundedKey()
+  const founded = [ctx.identity.foundedKey(), ...ctx.identity.formerFoundedKeys()]
   let candidates = []
   try {
     candidates = await discoverCandidateChannels(ctx.storage.store, founded, ctx.channel.primaryKey)
@@ -290,7 +291,7 @@ async function migrateLegacyDir(ctx, legacyDir, existing, migratedChannels, forc
     return { copied, skipped, locked, complete: false, hadFailure: false, errors: [] }
   }
 
-  const { founded, errors: foundedErrors } = readLegacyIdentity(legacyDir)
+  const { founded, formerFounded, errors: foundedErrors } = readLegacyIdentity(legacyDir)
   const coreStorage = new CoreStorage(
     csDir,
     ctx.opts.worklet
@@ -308,7 +309,11 @@ async function migrateLegacyDir(ctx, legacyDir, existing, migratedChannels, forc
       { auth: false, head: true, hints: false }
     )
     holdsActive = Number(activeInfo?.head?.length) > 0
-    const candidates = await discoverCandidateChannels(oldStore, founded, ctx.channel.primaryKey)
+    const candidates = await discoverCandidateChannels(
+      oldStore,
+      [founded, ...formerFounded],
+      ctx.channel.primaryKey
+    )
     for (const { nsName, keyHex } of candidates) {
       if (ctx.life.closing) {
         hadFailure = true

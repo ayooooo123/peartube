@@ -1,6 +1,7 @@
 import hypercoreCrypto from 'hypercore-crypto'
 import b4a from 'b4a'
 import { HEX64, str } from '../protocol.js'
+import { topicToken } from '../lan.js'
 import { logger } from '#logger'
 
 function topicError(err) {
@@ -329,8 +330,94 @@ export async function createNetworkTopics(ctx, { swarm, isPrivate, getLan, conte
       ctx.channel.channel
         .update()
         .then(() => (ctx.life.closing ? null : ctx.blobs.hydrateOwned()))
+        .then(scheduleLanDrain)
         .catch(topicError)
     }
+    // The LAN browses before the cache hydrates (src/index.js), so a first drain can find nothing held and stop.
+    scheduleLanDrain()
+  }
+
+  // A LAN peer looks a file up that this node holds whole but does not announce (past MAX_ANNOUNCED, waiting for its
+  // turn in the rotation): announce it now, so the peer finds this node on the LAN and the DHT. A LAN record does not
+  // say whether a token is a lookup or an announce, so other relays' announces match too: these announces take their
+  // own LAN_SLOTS, oldest out first, and at most one new file every LAN_GAP_MS, so they never churn the rotation.
+  // Tokens seen in the gap wait in lanDemand, as mDNS may not repeat a record for a minute.
+  const LAN_SLOTS = 8
+  const LAN_GAP_MS = 5_000
+  const LAN_DEMAND_MAX = 1024
+  const LAN_DEMAND_TTL_MS = 5 * 60_000
+  const lanAnnounced = new Set() // blobsHex announced for a LAN peer, oldest first
+  const lanDemand = new Map() // LAN token -> when a peer last advertised it, oldest first
+  let lastLanAnnounce = 0
+  let lanTimer = null
+  ctx.undo.push(() => clearTimeout(lanTimer))
+  const lanTokens = new Map() // blobsHex -> its LAN token
+  function lanToken(hex) {
+    let tok = lanTokens.get(hex)
+    if (!tok) {
+      if (lanTokens.size >= 8192) lanTokens.clear()
+      tok = topicToken(hypercoreCrypto.discoveryKey(b4a.from(hex, 'hex')))
+      lanTokens.set(hex, tok)
+    }
+    return tok
+  }
+  function lanWanted(wanted) {
+    for (const hex of ctx.blobs.ownedBlobs.keys()) {
+      if (!announced.has(hex) && wanted.has(lanToken(hex))) return hex
+    }
+    if (!announceCache) return null
+    for (const hex of ctx.blobs.cachedBlobs.keys()) {
+      if (!announced.has(hex) && wanted.has(lanToken(hex)) && holdsAll(hex)) return hex
+    }
+    return null
+  }
+  function onLanWants(tokens) {
+    if (!Array.isArray(tokens) || ctx.life.closing) return
+    const now = Date.now()
+    for (const tok of tokens) {
+      if (typeof tok !== 'string') continue
+      lanDemand.delete(tok)
+      lanDemand.set(tok, now)
+    }
+    while (lanDemand.size > LAN_DEMAND_MAX) lanDemand.delete(lanDemand.keys().next().value)
+    scheduleLanDrain()
+  }
+  function scheduleLanDrain() {
+    if (lanTimer || !lanDemand.size || ctx.life.closing) return
+    lanTimer = setTimeout(drainLanDemand, Math.max(0, lastLanAnnounce + LAN_GAP_MS - Date.now()))
+    lanTimer.unref?.()
+  }
+  // Announces one wanted file this node holds, then waits LAN_GAP_MS for the next. Nothing held: it stops until a
+  // record brings new tokens.
+  function drainLanDemand() {
+    lanTimer = null
+    if (ctx.life.closing || ctx.life.suspended) return
+    const now = Date.now()
+    for (const [tok, at] of lanDemand) {
+      if (now - at <= LAN_DEMAND_TTL_MS) break
+      lanDemand.delete(tok)
+    }
+    const hex = lanWanted(new Set(lanDemand.keys()))
+    if (!hex) return
+    lanDemand.delete(lanToken(hex))
+    lastLanAnnounce = now
+    for (const old of lanAnnounced) {
+      if (!announced.has(old)) lanAnnounced.delete(old)
+    }
+    if (lanAnnounced.size >= LAN_SLOTS) {
+      const oldest = lanAnnounced.values().next().value
+      lanAnnounced.delete(oldest)
+      dropTopic(announced, oldest)
+    }
+    // The slot freed above, or the least recently served title when the pool is not full yet.
+    announceContent(hex)
+    if (announced.has(hex)) lanAnnounced.add(hex)
+    scheduleLanDrain()
+  }
+
+  // Before the LAN starts browsing: the first records arrive while it opens.
+  function attachLan(next) {
+    next.on('remote-tokens', onLanWants)
   }
 
   function joinLan(next) {
@@ -339,6 +426,7 @@ export async function createNetworkTopics(ctx, { swarm, isPrivate, getLan, conte
       next.join(held.topic)
   }
   return {
+    attachLan,
     joinLan,
     api: {
       syncDiscovery,

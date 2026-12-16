@@ -47,7 +47,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.peartube.app.DiscoverCreator
 import com.peartube.app.DiscoverItem
+import com.peartube.app.ExternalSaveState
 import com.peartube.app.VideoChapter
+import com.peartube.app.externalSaveStatus
 import com.peartube.app.resolveLoopbackThumbUrl
 import com.peartube.shared.clock
 import kotlinx.coroutines.delay
@@ -365,7 +367,7 @@ fun TvExternalVideoDetailScreen(model: TvModel, route: TvRoute.ExternalVideo) {
     val selectedQuality by model.externalVideoQuality.collectAsState()
     val creators by model.discoverCreators.collectAsState()
     val followBusy by model.discoverFollowBusy.collectAsState()
-    val savingUrls by model.discoverSavingUrls.collectAsState()
+    val externalSaves by model.externalSaves.collectAsState()
     val entries by model.entries.collectAsState()
     val acquireJobs by model.acquireJobs.collectAsState()
     val apiUrl by model.apiUrl.collectAsState()
@@ -500,10 +502,15 @@ fun TvExternalVideoDetailScreen(model: TvModel, route: TvRoute.ExternalVideo) {
                 val activeQualityOption = data.qualities.firstOrNull {
                     it.id.equals(activeQualityId, ignoreCase = true)
                 } ?: data.qualities.firstOrNull()
-                val isInLibrary = data.inLibrary ||
-                    (data.acquireId.isNotBlank() && data.acquireId.lowercase(Locale.ROOT) in libraryIds)
-                val isSaving = targetUrl in savingUrls ||
-                    (data.acquireId.isNotBlank() && data.acquireId.lowercase(Locale.ROOT) in activeAcquireIds)
+                val saveStatus = externalSaveStatus(
+                    watch = data,
+                    pageId = targetUrl.trim(),
+                    saves = externalSaves,
+                    libraryIds = libraryIds,
+                    activeAcquireIds = activeAcquireIds,
+                )
+                val videoSaving = saveStatus.video == ExternalSaveState.Saving
+                val audioSaving = saveStatus.audio == ExternalSaveState.Saving
                 val creatorSource = data.creator.source.ifBlank { data.source }
                 val isCreatorFollowed = data.creator.followed || TvStateLogic.isCreatorFollowed(
                     creators = creators,
@@ -750,7 +757,7 @@ fun TvExternalVideoDetailScreen(model: TvModel, route: TvRoute.ExternalVideo) {
                                         },
                                     )
                                     if (!isGuest) {
-                                        if (isInLibrary) {
+                                        if (saveStatus.video == ExternalSaveState.Saved) {
                                             TvBadge(
                                                 text = "In PearTube Library",
                                                 color = TvAccent,
@@ -758,8 +765,8 @@ fun TvExternalVideoDetailScreen(model: TvModel, route: TvRoute.ExternalVideo) {
                                             )
                                         } else {
                                             TvFocusButton(
-                                                label = if (isSaving) "Saving…" else "Save to PearTube",
-                                                busy = isSaving,
+                                                label = if (videoSaving) "Saving…" else "Save to PearTube",
+                                                busy = videoSaving,
                                                 onClick = {
                                                     model.saveExternalVideo(
                                                         url = targetUrl,
@@ -769,17 +776,25 @@ fun TvExternalVideoDetailScreen(model: TvModel, route: TvRoute.ExternalVideo) {
                                                 },
                                             )
                                         }
-                                        TvFocusButton(
-                                            label = "Save Audio",
-                                            busy = isSaving,
-                                            onClick = {
-                                                model.saveExternalVideo(
-                                                    url = targetUrl,
-                                                    title = cleanTitle,
-                                                    audioOnly = true,
-                                                )
-                                            },
-                                        )
+                                        if (saveStatus.audio == ExternalSaveState.Saved) {
+                                            TvBadge(
+                                                text = "Audio saved",
+                                                color = TvAccent,
+                                                background = TvAccentSoft,
+                                            )
+                                        } else {
+                                            TvFocusButton(
+                                                label = if (audioSaving) "Saving audio…" else "Save Audio",
+                                                busy = audioSaving || videoSaving,
+                                                onClick = {
+                                                    model.saveExternalVideo(
+                                                        url = targetUrl,
+                                                        title = cleanTitle,
+                                                        audioOnly = true,
+                                                    )
+                                                },
+                                            )
+                                        }
                                     }
                                 }
                                 if (isGuest) {

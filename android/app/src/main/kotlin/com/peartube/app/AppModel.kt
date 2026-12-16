@@ -1347,6 +1347,8 @@ class AppModel(private val app: Application) {
     val discoverCreatorFilter = MutableStateFlow("")
     val discoverActiveTopic = MutableStateFlow<String?>(null)
     val discoverSubmittingIds = MutableStateFlow<Set<String>>(emptySet())
+    /** Saves started on the external video page, keyed by [externalSaveKey] of the watch id. */
+    val externalSaves = MutableStateFlow(ExternalSaves())
     val creatorsShelfResults = MutableStateFlow<Map<String, DiscoverBrowseResult>>(emptyMap())
     val creatorsShelvesLoading = MutableStateFlow(false)
     val creatorsShelvesError = MutableStateFlow<String?>(null)
@@ -1518,6 +1520,7 @@ class AppModel(private val app: Application) {
     private val cinemaDiscoverCache = ConcurrentHashMap<String, CinemaDiscoverData>()
     private var featuredCreatorsLoaded = false
     private var previousActiveJobIds: Set<String> = emptySet()
+    private val jobLists = JobListOrder()
     private var seenDoneJobIds: Set<String> = emptySet()
     private var seenDoneJobIdsSeeded = false
     private var lastLoadedApiUrl: String? = null
@@ -5915,13 +5918,21 @@ class AppModel(private val app: Application) {
         }
         scope.launch {
             while (true) {
-                val shouldPoll = combine(acquireJobs, showAddSheet, status) { jobs, sheetOpen, st ->
-                    !st?.apiUrl.isNullOrBlank() && (sheetOpen || jobs.any { it.isActive })
+                val shouldPoll = combine(acquireJobs, showAddSheet, status, externalSaves) { jobs, sheetOpen, st, saves ->
+                    !st?.apiUrl.isNullOrBlank() && (sheetOpen || saves.pending || jobs.any { it.isActive })
                 }.first { it }
                 if (shouldPoll) {
                     refreshAcquireJobs()
                     delay(2_000L)
                 }
+            }
+        }
+        // A finished external save follows the library once the library shows its item.
+        scope.launch {
+            combine(entries, externalSaves) { list, saves -> list.takeIf { saves.unlisted } }.collect { list ->
+                if (list == null) return@collect
+                val ids = list.mapTo(HashSet(list.size)) { it.id.lowercase(Locale.ROOT) }
+                externalSaves.value = externalSaves.value.library(ids)
             }
         }
         // Pins download in the engine; poll them so the background policy sees each one finish.
@@ -7986,7 +7997,9 @@ class AppModel(private val app: Application) {
     fun refreshAcquireJobs() {
         if (status.value?.apiUrl.isNullOrBlank()) return
         scope.launch {
+            val snapshot = jobLists.start()
             loopbackApi.listJobs().onSuccess { jobs ->
+                if (!jobLists.accept(snapshot)) return@onSuccess
                 val doneIds = jobs.filter { it.isDone }.map { it.jobId }.toSet()
                 val newlySeenDone = if (seenDoneJobIdsSeeded) {
                     jobs.filter { it.isDone && it.jobId !in seenDoneJobIds }
@@ -7999,6 +8012,7 @@ class AppModel(private val app: Application) {
                     it.isDone && (it.jobId in previousActiveJobIds || newlySeenDone.any { done -> done.jobId == it.jobId })
                 }
                 val vanishedDone = previousActiveJobIds.filter { oldId -> jobs.none { it.jobId == oldId } }
+                externalSaves.value = externalSaves.value.reconcile(jobs, snapshot)
                 val jobsById = jobs.associateBy { it.jobId }
                 val trackedSaves = streamingSaveJobs.value
                 if (trackedSaves.isNotEmpty()) {
@@ -9288,7 +9302,9 @@ class AppModel(private val app: Application) {
         } else {
             null
         }
+        val saveKey = externalSaveKey(submitKey, audioOnly)
         discoverSubmittingIds.value = discoverSubmittingIds.value + submitKey
+        externalSaves.value = externalSaves.value.requested(saveKey)
         scope.launch {
             try {
                 val ytVid = if (audioOnly) extractYouTubeVideoId(targetUrl) else null
@@ -9320,14 +9336,12 @@ class AppModel(private val app: Application) {
                 }
                 result.fold(
                     onSuccess = { job ->
+                        externalSaves.value = externalSaves.value.submitted(saveKey, job, after = jobLists.next)
                         recordSubmittedJob(job)
                         notice.value = if (audioOnly) {
                             "Saving audio for ${watch.title}…"
                         } else {
                             "Saving ${watch.title}…"
-                        }
-                        if (!audioOnly && _externalVideoWatch.value?.id == watch.id) {
-                            _externalVideoWatch.value = _externalVideoWatch.value?.copy(inLibrary = true)
                         }
                     },
                     onFailure = { err ->
@@ -9336,6 +9350,7 @@ class AppModel(private val app: Application) {
                 )
             } finally {
                 discoverSubmittingIds.value = discoverSubmittingIds.value - submitKey
+                externalSaves.value = externalSaves.value.requestEnded(saveKey)
             }
         }
     }

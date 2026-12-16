@@ -53,7 +53,9 @@ import androidx.compose.ui.unit.sp
 import com.peartube.app.AppModel
 import com.peartube.app.DiscoverItem
 import com.peartube.app.DiscoverWatchResult
+import com.peartube.app.ExternalSaveState
 import com.peartube.app.VideoChapter
+import com.peartube.app.externalSaveStatus
 import com.peartube.shared.clock
 import java.util.Locale
 
@@ -107,7 +109,7 @@ fun ExternalVideoWatchScreen(
     val status by model.status.collectAsState()
     val entries by model.entries.collectAsState()
     val acquireJobs by model.acquireJobs.collectAsState()
-    val submittingIds by model.discoverSubmittingIds.collectAsState()
+    val externalSaves by model.externalSaves.collectAsState()
     val followedCreators by model.discoverCreators.collectAsState()
     val followBusy by model.discoverFollowBusy.collectAsState()
 
@@ -220,11 +222,13 @@ fun ExternalVideoWatchScreen(
                     it.id.equals(activeQualityId, ignoreCase = true)
                 } ?: data.qualities.firstOrNull()
 
-                val isInLibrary = data.inLibrary ||
-                    (data.acquireId.isNotBlank() && data.acquireId.lowercase(Locale.ROOT) in libraryIds)
-                val submitKey = data.id.ifBlank { data.webpageUrl }
-                val isSaving = submitKey in submittingIds ||
-                    (data.acquireId.isNotBlank() && data.acquireId.lowercase(Locale.ROOT) in activeAcquireIds)
+                val saveStatus = externalSaveStatus(
+                    watch = data,
+                    pageId = data.id.ifBlank { data.webpageUrl.trim() },
+                    saves = externalSaves,
+                    libraryIds = libraryIds,
+                    activeAcquireIds = activeAcquireIds,
+                )
 
                 val matchedFollowed = remember(followedCreators, data.creator) {
                     val c = data.creator
@@ -401,34 +405,10 @@ fun ExternalVideoWatchScreen(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                when {
-                                    isInLibrary -> {
-                                        Row(
-                                            modifier = Modifier
-                                                .clip(PillShape)
-                                                .background(Accent.copy(alpha = 0.16f))
-                                                .border(0.75.dp, Accent.copy(alpha = 0.50f), PillShape)
-                                                .padding(horizontal = 14.dp, vertical = 10.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(5.dp),
-                                        ) {
-                                            Icon(CheckIcon, null, tint = Accent, modifier = Modifier.size(16.dp))
-                                            Text("In library", color = Accent, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                                        }
-                                    }
-                                    isSaving -> {
-                                        Row(
-                                            modifier = Modifier
-                                                .cardSurface(PillShape)
-                                                .padding(horizontal = 14.dp, vertical = 10.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                        ) {
-                                            CircularProgressIndicator(color = Brand, strokeWidth = 2.dp, modifier = Modifier.size(15.dp))
-                                            Text("Saving…", color = Ink, fontSize = 13.sp, fontWeight = FontWeight.Medium)
-                                        }
-                                    }
-                                    else -> {
+                                when (saveStatus.video) {
+                                    ExternalSaveState.Saved -> SaveDonePill("In library")
+                                    ExternalSaveState.Saving -> SaveBusyPill("Saving…")
+                                    ExternalSaveState.Unsaved -> {
                                         QuietActionButton(
                                             text = "Save video",
                                             icon = DownloadIcon,
@@ -436,12 +416,16 @@ fun ExternalVideoWatchScreen(
                                         )
                                     }
                                 }
-                                if (!isSaving) {
-                                    QuietActionButton(
-                                        text = "Save audio",
-                                        icon = AudioIcon,
-                                        onClick = { model.saveDiscoverVideo(data, audioOnly = true) },
-                                    )
+                                when (saveStatus.audio) {
+                                    ExternalSaveState.Saved -> SaveDonePill("Audio saved")
+                                    ExternalSaveState.Saving -> SaveBusyPill("Saving audio…")
+                                    ExternalSaveState.Unsaved -> if (saveStatus.video != ExternalSaveState.Saving) {
+                                        QuietActionButton(
+                                            text = "Save audio",
+                                            icon = AudioIcon,
+                                            onClick = { model.saveDiscoverVideo(data, audioOnly = true) },
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -1690,5 +1674,35 @@ private fun ChannelVideoCard(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun SaveDonePill(text: String) {
+    Row(
+        modifier = Modifier
+            .clip(PillShape)
+            .background(Accent.copy(alpha = 0.16f))
+            .border(0.75.dp, Accent.copy(alpha = 0.50f), PillShape)
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+    ) {
+        Icon(CheckIcon, null, tint = Accent, modifier = Modifier.size(16.dp))
+        Text(text, color = Accent, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+    }
+}
+
+@Composable
+private fun SaveBusyPill(text: String) {
+    Row(
+        modifier = Modifier
+            .cardSurface(PillShape)
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        CircularProgressIndicator(color = Brand, strokeWidth = 2.dp, modifier = Modifier.size(15.dp))
+        Text(text, color = Ink, fontSize = 13.sp, fontWeight = FontWeight.Medium)
     }
 }

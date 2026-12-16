@@ -241,7 +241,7 @@ test('a dial still under way when the cast stops leaves no connection open', asy
 })
 
 test('the relay a cast link names can read nothing else from the TV', async (t) => {
-  const { relay, tvNode, held, castHit, readMiddle, relayConns } = await setup(t)
+  const { relay, sender, tvNode, held, castHit, readMiddle, relayConns } = await setup(t)
   // A file on the TV that it announces to no one.
   const other = await tvNode.put(
     { id: 'imdb:tt0000001', title: 'Not For The Relay' },
@@ -283,10 +283,12 @@ test('the relay a cast link names can read nothing else from the TV', async (t) 
   const key = b4a.from(parseUri(held.magnetUrl).entry.blobs, 'hex')
   const tvCore = tvNode.openStoreSession().get({ key })
   const relayCore = relay.openStoreSession().get({ key })
-  await Promise.all([tvCore.ready(), relayCore.ready()])
+  const senderCore = sender.openStoreSession().get({ key })
+  await Promise.all([tvCore.ready(), relayCore.ready(), senderCore.ready()])
+  // The sender, the one other peer with the film, read its start and end: a block it lacks can come only from the TV.
   let index = tvCore.length - 1
-  while (index >= 0 && !(await tvCore.has(index))) index--
-  assert.ok(index >= 0, 'the TV holds a block of the film')
+  while (index >= 0 && !((await tvCore.has(index)) && !(await senderCore.has(index)))) index--
+  assert.ok(index >= 0, 'the TV holds a block of the film that the sender does not')
   await relayCore.clear(index)
   assert.equal(await relayCore.has(index), false)
   assert.ok(relayConns().includes(conn), 'the TV still reads over the first connection')
@@ -301,7 +303,7 @@ test('the relay a cast link names can read nothing else from the TV', async (t) 
     await tvCore.get(index),
     'the TV sent the relay the film block it asked for'
   )
-  await Promise.all([tvCore.close(), relayCore.close()])
+  await Promise.all([tvCore.close(), relayCore.close(), senderCore.close()])
 })
 
 test('a cast reads from a relay that keeps its connection with the TV to search', async (t) => {

@@ -2682,6 +2682,8 @@ class TvModel(
     private var lastPrewarmedKey: String? = null
     private val watchedDiscoverUrls = LinkedHashSet<String>()
     private var musicHandle: Long = 0L
+    // The command seq of the cast load the music player plays, which its idle and failed reports name.
+    private var musicCastSeq: Long? = null
     private var musicOpenJob: Job? = null
     private var musicPollJob: Job? = null
     @Volatile private var sessionVaultKey: String? = null
@@ -6244,6 +6246,7 @@ class TvModel(
         clearActivePlayback()
         _navState.value = TvStateLogic.dismissOverlay(_navState.value)
         stopMusicInternal(reportCastIdle = false)
+        musicCastSeq = cmd.seq
         val meta = TvMusicCastLogic.parseCastTrackMetadata(cmd, matchedEntry)
         val bridge = ActiveEngineBridge.current()?.takeIf { it.isBinaryRpc }
         val direct = TvStateLogic.castDirectSource(cmd.castSource, url, bridge != null)
@@ -6281,13 +6284,18 @@ class TvModel(
                 val errMsg = "Could not play ${meta.title}"
                 _errorBanner.value = errMsg
                 _musicState.value = TvMusicPlayerState(error = errMsg)
+                // The cast ends here: tell the receiver, so it stops reading for this load.
+                val loadSeq = musicCastSeq
+                musicCastSeq = null
                 runCatching {
                     worker.reportState(
                         JSONObject()
+                            .put("failed", true)
                             .put("playing", false)
                             .put("buffering", false)
                             .put("ended", false)
-                            .put("error", errMsg),
+                            .put("error", errMsg)
+                            .apply { if (loadSeq != null) put("seq", loadSeq) },
                     )
                 }
                 return@launch
@@ -6881,9 +6889,18 @@ class TvModel(
         }
     }
 
-    private fun reportCastMusicStateAsync(state: TvMusicPlayerState, ended: Boolean = false, idle: Boolean = false) {
+    private fun reportCastMusicStateAsync(
+        state: TvMusicPlayerState,
+        ended: Boolean = false,
+        idle: Boolean = false,
+        seq: Long? = null,
+    ) {
         scope.launch {
-            runCatching { worker.reportState(TvMusicCastLogic.buildCastMusicReportJson(state, ended = ended, idle = idle)) }
+            runCatching {
+                val report = TvMusicCastLogic.buildCastMusicReportJson(state, ended = ended, idle = idle)
+                if (seq != null) report.put("seq", seq)
+                worker.reportState(report)
+            }
         }
     }
 
@@ -6897,8 +6914,10 @@ class TvModel(
         if (h != 0L) {
             runCatching { NativePlayer.close(h) }
         }
+        val loadSeq = musicCastSeq
+        musicCastSeq = null
         if (reportCastIdle) {
-            reportCastMusicStateAsync(TvMusicPlayerState(), idle = true)
+            reportCastMusicStateAsync(TvMusicPlayerState(), idle = true, seq = loadSeq)
         }
         syncStreamingFlag()
     }

@@ -1100,12 +1100,13 @@ export async function createReceiver({
     reportState(patch) {
       if (!patch || typeof patch !== 'object') return state
       // The player stopped (idle) or could not start (failed). A report that names its load by `seq` ends only that
-      // load: it frees the peers read for it, and a report for an older load changes nothing. One without `seq`, from
-      // an older player, acts as before.
+      // load: it frees the peers read for it and stops reading ahead, and a report for an older load changes nothing.
+      // One without `seq`, from an older player, acts as before.
       const ends = Boolean(patch.idle || patch.failed)
       if (ends && patch.seq != null) {
         if (Number(patch.seq) !== loadSeq) return state
         releaseHolders()
+        activeMedia = null
       }
       if (patch.idle) {
         activeMedia = null

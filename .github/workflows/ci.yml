@@ -129,7 +129,9 @@ jobs:
             desktop/target/e2e/ui-audit/design
           if-no-files-found: ignore
 
-  # Lists contract files changed since native.lock's jsRef: needs history, not file contents, so a blobless clone.
+  # Keeps the Rust engine in step with the app: a PR that changes a contract file fails unless native.lock pairs it
+  # with its peartube-native port (a matching jsRef, or a `pending` port whose JS_REF has these files); each push to
+  # main fails on any drift since jsRef that no pending port covers. Needs history, not file contents: a blobless clone.
   contract:
     runs-on: ubuntu-latest
     timeout-minutes: 2
@@ -138,7 +140,10 @@ jobs:
         with:
           fetch-depth: 0
           filter: blob:none
-      - run: python3 sync-native.py check
+      - if: github.event_name == 'pull_request'
+        run: python3 sync-native.py check --pr ${{ github.event.pull_request.base.sha }}
+      - if: github.event_name == 'push'
+        run: python3 sync-native.py check --main
 
   image-build:
     # Builds linux/amd64 and linux/arm64 on native runners (no QEMU: bare-tls's BoringSSL SIGILLs and hangs under qemu-aarch64).

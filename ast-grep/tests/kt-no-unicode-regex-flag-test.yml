@@ -1,0 +1,17 @@
+id: kt-no-unicode-regex-flag
+valid:
+  - |
+    private val TOKEN_SPLIT_RE = Regex("""[^a-z0-9]+""")
+  - |
+    val spaces = Regex("[\\s\\p{Z}]+")
+  - |
+    val ignoreCase = Regex("(?i)remix")
+invalid:
+  - |
+    private val WHITESPACE_RE = Regex("""(?U)\s+""")
+  - |
+    val words = Regex("(?U)\\w+")
+  - |
+    val mixed = Regex("(?iU)\\s+")
+  - |
+    val p = Pattern.compile("\\s+", Pattern.UNICODE_CHARACTER_CLASS)

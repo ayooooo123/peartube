@@ -1,0 +1,16 @@
+id: kt-no-unicode-regex-flag
+language: kotlin
+severity: error
+message: Android's ICU regex engine rejects the (?U) flag and UNICODE_CHARACTER_CLASS; the Regex throws PatternSyntaxException when it is built, which crashes the app.
+note: |
+  ICU's \s, \w and \d already match Unicode on Android, but JVM unit tests use java.util.regex, where they match ASCII only.
+  For a fixed character set, test chars directly (see TrackMatchVerifier.isWhiteSpace in AudioStreamBalancer.kt) or write the set explicitly, e.g. [\s\p{Z}].
+files:
+  - android/**/src/main/**/*.kt
+rule:
+  any:
+    # Both "..." and """...""" parse as string_literal.
+    - kind: string_literal
+      regex: \(\?[a-zA-Z]*U
+    - kind: simple_identifier
+      regex: ^UNICODE_CHARACTER_CLASS$

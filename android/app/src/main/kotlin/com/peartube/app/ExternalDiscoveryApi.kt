@@ -181,7 +181,7 @@ data class ExternalVideoPick(
 )
 
 const val YT_VISIONOS_USER_AGENT =
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15"
+    "com.google.visionos.youtube/1.04(RealityDevice17,1; U; CPU visionOS 26_6_0 like Mac OS X; US)"
 
 const val YT_ANDROID_USER_AGENT =
     "com.google.android.youtube/20.10.38 (Linux; U; Android 15) gzip"
@@ -251,6 +251,7 @@ data class YtmSongItem(
     val durationSecs: Int = 0,
     val playsText: String = "",
     val artUrl: String = "",
+    val linkedArtists: List<String> = emptyList(),
 )
 
 data class YtmAlbumSummary(
@@ -1684,13 +1685,6 @@ object ExternalDiscoveryApi {
     private const val EXTERNAL_VIDEOS_TTL_MS = 15 * 60_000L
     private const val RESOLVED_AUDIO_TTL_MS = 30 * 60_000L
 
-    /** Text-search audio sources that the engine's `discover.audio` must never use for a track. */
-    private val TEXT_SEARCH_AUDIO_SOURCES = setOf(
-        AudioStreamSource.BANDCAMP,
-        AudioStreamSource.SOUNDCLOUD,
-        AudioStreamSource.AUDIUS,
-        AudioStreamSource.ODYSEE,
-    )
     private const val RADIO_NEXT_TTL_MS = 15 * 60_000L
     private const val YTM_CACHE_TTL_MS = 15 * 60_000L
     private const val YTM_SEARCH_SONGS_PARAMS = "EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D"
@@ -2393,7 +2387,44 @@ object ExternalDiscoveryApi {
         parsed
     }
 
-    private data class YtAudioClientProfile(
+    internal data class YouTubePlayerRequestSpec(
+        val url: String,
+        val headers: Map<String, String>,
+        val body: String,
+        val cpn: String,
+    )
+
+    private const val YT_NONCE_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+
+    internal fun generateYouTubeNonce(length: Int): String {
+        val rng = java.security.SecureRandom()
+        val sb = StringBuilder(length)
+        repeat(length) {
+            sb.append(YT_NONCE_ALPHABET[rng.nextInt(YT_NONCE_ALPHABET.length)])
+        }
+        return sb.toString()
+    }
+
+    internal fun appendCpnToUrl(rawUrl: String, cpn: String): String {
+        if (rawUrl.isEmpty() || cpn.isEmpty()) return rawUrl
+        if (rawUrl.contains("?cpn=") || rawUrl.contains("&cpn=")) return rawUrl
+        val parsed = runCatching { java.net.URL(rawUrl) }.getOrNull() ?: return rawUrl
+        val proto = parsed.protocol.lowercase(Locale.ROOT)
+        if (proto != "http" && proto != "https") return rawUrl
+        val host = parsed.host.lowercase(Locale.ROOT)
+        val isGoogleVideo = host == "googlevideo.com" || host.endsWith(".googlevideo.com")
+        val isYoutubePlayback = (
+            host == "youtube.com" ||
+                host.endsWith(".youtube.com") ||
+                host == "youtube-nocookie.com" ||
+                host.endsWith(".youtube-nocookie.com")
+            ) && (parsed.path ?: "").lowercase(Locale.ROOT).contains("/videoplayback")
+        if (!isGoogleVideo && !isYoutubePlayback) return rawUrl
+        val sep = if (rawUrl.contains('?')) "&cpn=" else "?cpn="
+        return "$rawUrl$sep$cpn"
+    }
+
+    internal data class YtAudioClientProfile(
         val nameId: String,
         val clientName: String,
         val clientVersion: String,
@@ -2401,19 +2432,24 @@ object ExternalDiscoveryApi {
         val extraFields: Map<String, Any> = emptyMap(),
     )
 
-    private val ytAudioClientLadder = listOf(
-        YtAudioClientProfile(
-            nameId = "101",
-            clientName = "VISIONOS",
-            clientVersion = "1.02",
-            userAgent = YT_VISIONOS_USER_AGENT,
-            extraFields = mapOf(
-                "deviceMake" to "Apple",
-                "deviceModel" to "RealityDevice17,1",
-                "osName" to "visionOS",
-                "osVersion" to "26.5.23O471",
-            ),
+    internal val ytVisionOsClientProfile = YtAudioClientProfile(
+        nameId = "101",
+        clientName = "VISIONOS",
+        clientVersion = "1.04",
+        userAgent = YT_VISIONOS_USER_AGENT,
+        extraFields = mapOf(
+            "clientScreen" to "WATCH",
+            "platform" to "MOBILE",
+            "deviceMake" to "Apple",
+            "deviceModel" to "RealityDevice17,1",
+            "osName" to "visionOS",
+            "osVersion" to "26.6.0.23O770",
+            "utcOffsetMinutes" to 0,
         ),
+    )
+
+    private val ytAudioClientLadder = listOf(
+        ytVisionOsClientProfile,
         YtAudioClientProfile(
             nameId = "3",
             clientName = "ANDROID",
@@ -2470,44 +2506,110 @@ object ExternalDiscoveryApi {
         ),
     )
 
-    private suspend fun tryYouTubeAudioPlayerLadder(
-        cleanId: String,
-        initialVisitor: String,
-    ): Pair<AudioStreamResolveOutcome, String> {
-        var activeVisitor = initialVisitor
-        var lastFailure: AudioStreamResolveOutcome? = null
-        for (profile in ytAudioClientLadder) {
-            currentCoroutineContext().ensureActive()
-            val clientObj = JSONObject()
-                .put("clientName", profile.clientName)
-                .put("clientVersion", profile.clientVersion)
-                .put("hl", "en")
-                .put("gl", "US")
-                .apply {
-                    for ((k, v) in profile.extraFields) {
-                        put(k, v)
-                    }
-                    if (activeVisitor.isNotEmpty()) put("visitorData", activeVisitor)
+    internal fun buildYouTubePlayerRequest(
+        videoId: String,
+        profile: YtAudioClientProfile,
+        visitorData: String,
+        cpnOverride: String = "",
+        tOverride: String = "",
+    ): YouTubePlayerRequestSpec {
+        val isVisionOs = profile.clientName == "VISIONOS"
+        val cpn = if (isVisionOs) cpnOverride.ifBlank { generateYouTubeNonce(16) } else ""
+        val clientObj = JSONObject()
+            .put("clientName", profile.clientName)
+            .put("clientVersion", profile.clientVersion)
+            .put("hl", "en")
+            .put("gl", "US")
+            .apply {
+                for ((k, v) in profile.extraFields) {
+                    put(k, v)
                 }
-            val payload = JSONObject()
-                .put("videoId", cleanId)
-                .put("contentCheckOk", true)
-                .put("racyCheckOk", true)
-                .put("context", JSONObject().put("client", clientObj))
+                if (visitorData.isNotEmpty()) put("visitorData", visitorData)
+            }
+        val contextObj = JSONObject().put("client", clientObj).apply {
+            if (isVisionOs) {
+                put(
+                    "request",
+                    JSONObject()
+                        .put("internalExperimentFlags", JSONArray())
+                        .put("useSsl", true),
+                )
+                put("user", JSONObject().put("lockedSafetyMode", false))
+            }
+        }
+        val payload = JSONObject()
+            .put("videoId", videoId)
+            .put("contentCheckOk", true)
+            .put("racyCheckOk", true)
+            .put("context", contextObj)
+            .apply {
+                if (isVisionOs) put("cpn", cpn)
+            }
+        return if (isVisionOs) {
+            val tParam = tOverride.ifBlank { generateYouTubeNonce(12) }
+            YouTubePlayerRequestSpec(
+                url = "https://youtubei.googleapis.com/youtubei/v1/player?prettyPrint=false&t=$tParam&id=$videoId",
+                headers = linkedMapOf(
+                    "Content-Type" to "application/json",
+                    "User-Agent" to profile.userAgent,
+                    "X-Goog-Api-Format-Version" to "2",
+                ),
+                body = payload.toString(),
+                cpn = cpn,
+            )
+        } else {
             val headers = LinkedHashMap<String, String>().apply {
                 put("Content-Type", "application/json")
                 put("User-Agent", profile.userAgent)
                 put("X-YouTube-Client-Name", profile.nameId)
                 put("X-YouTube-Client-Version", profile.clientVersion)
-                if (activeVisitor.isNotEmpty()) put("X-Goog-Visitor-Id", activeVisitor)
+                if (visitorData.isNotEmpty()) put("X-Goog-Visitor-Id", visitorData)
             }
-            val body = httpPostText(
+            YouTubePlayerRequestSpec(
                 url = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
-                body = payload.toString(),
                 headers = headers,
+                body = payload.toString(),
+                cpn = "",
+            )
+        }
+    }
+
+    internal suspend fun tryYouTubeAudioPlayerLadder(
+        cleanId: String,
+        initialVisitor: String,
+        directFallbackTimeoutMs: Long = 3_500L,
+        deadlineMs: Long = System.currentTimeMillis() + RESOLVE_AUDIO_TIMEOUT_MS,
+        hlsReserveMs: Long = 1_000L,
+        fetchPlayer: suspend (YouTubePlayerRequestSpec) -> String? = { req ->
+            httpPostText(
+                url = req.url,
+                body = req.body,
+                headers = req.headers,
                 connectTimeoutMs = AUDIO_PLAYER_CONNECT_TIMEOUT_MS,
                 readTimeoutMs = AUDIO_PLAYER_READ_TIMEOUT_MS,
-            ) ?: continue
+            )
+        },
+    ): Pair<AudioStreamResolveOutcome, String> {
+        var activeVisitor = initialVisitor
+        var lastFailure: AudioStreamResolveOutcome? = null
+        var hlsFallback: Pair<AudioStreamResolveOutcome, String>? = null
+        for (profile in ytAudioClientLadder) {
+            currentCoroutineContext().ensureActive()
+            val req = buildYouTubePlayerRequest(
+                videoId = cleanId,
+                profile = profile,
+                visitorData = activeVisitor,
+            )
+            val body = if (hlsFallback != null && directFallbackTimeoutMs > 0L) {
+                // Share one remaining budget across subsequent direct-stream probes and reserve
+                // time before the outer deadline so a valid HLS fallback is never cancelled.
+                val remainingMs = (deadlineMs - hlsReserveMs - System.currentTimeMillis())
+                    .coerceAtMost(directFallbackTimeoutMs)
+                if (remainingMs <= 0L) break
+                withTimeoutOrNull(remainingMs) { fetchPlayer(req) }
+            } else {
+                fetchPlayer(req)
+            } ?: continue
             val nextVisitor = runCatching {
                 JSONObject(body)
                     .optJSONObject("responseContext")
@@ -2518,9 +2620,17 @@ object ExternalDiscoveryApi {
             if (nextVisitor.isNotEmpty()) {
                 activeVisitor = nextVisitor
             }
-            val outcome = parseYouTubeAudioStreamOutcome(body, cleanId, profile.userAgent)
+            val outcome = parseYouTubeAudioStreamOutcome(body, cleanId, profile.userAgent, cpn = req.cpn)
             if (outcome.stream != null) {
-                return outcome to activeVisitor
+                if (!outcome.stream.isHls) {
+                    return outcome to activeVisitor
+                }
+                // Keep HLS as a fallback while continuing the ladder so a direct stream from
+                // ANDROID/IOS wins over HLS assembly (avoiding the segment cap and extra latency).
+                if (hlsFallback == null) {
+                    hlsFallback = outcome to activeVisitor
+                }
+                continue
             }
             if (!outcome.errorMessage.isNullOrBlank()) {
                 lastFailure = outcome
@@ -2530,6 +2640,9 @@ object ExternalDiscoveryApi {
                 // so we do not amplify rate-limiting on this IP.
                 break
             }
+        }
+        if (hlsFallback != null) {
+            return hlsFallback
         }
         return (lastFailure ?: AudioStreamResolveOutcome()) to activeVisitor
     }
@@ -2542,7 +2655,8 @@ object ExternalDiscoveryApi {
         val audioQuality = watch.qualities.firstOrNull {
             it.id.equals("audio", ignoreCase = true) && it.streamUrl.isNotBlank()
         }
-        val rawUrl = audioQuality?.streamUrl?.trim() ?: return null
+        val rawUrl = audioQuality?.streamUrl?.trim().orEmpty()
+        if (rawUrl.isEmpty()) return null
         val absoluteUrl = if (rawUrl.startsWith("/")) {
             val base = localApiBaseUrl?.trimEnd('/') ?: return null
             "$base$rawUrl"
@@ -2604,6 +2718,7 @@ object ExternalDiscoveryApi {
                 return@withContext AudioStreamResolveOutcome(stream = cached)
             }
         }
+        val deadlineMs = now + totalTimeoutMs.coerceAtLeast(1L)
         withTimeoutOrNull(totalTimeoutMs.coerceAtLeast(1L)) {
             var outcome = AudioStreamResolveOutcome()
             val ytAllowed = AudioStreamSource.YOUTUBE !in excludeSources &&
@@ -2616,7 +2731,11 @@ object ExternalDiscoveryApi {
                 val visitorData = fetchYouTubeVisitorData(cleanId)
                 currentCoroutineContext().ensureActive()
 
-                val firstAttempt = tryYouTubeAudioPlayerLadder(cleanId, visitorData)
+                val firstAttempt = tryYouTubeAudioPlayerLadder(
+                    cleanId = cleanId,
+                    initialVisitor = visitorData,
+                    deadlineMs = deadlineMs,
+                )
                 outcome = firstAttempt.first
                 var nextVisitor = firstAttempt.second
                 if (outcome.networkBlocked) {
@@ -2644,7 +2763,11 @@ object ExternalDiscoveryApi {
                     // Retry once with a fresh visitor_id only when the failure is not an egress bot-check.
                     val freshVisitor = fetchYouTubeVisitorData(cleanId, forceFresh = true)
                     if (freshVisitor.isNotEmpty() && freshVisitor != visitorData) {
-                        val (retryOutcome, retryVisitor) = tryYouTubeAudioPlayerLadder(cleanId, freshVisitor)
+                        val (retryOutcome, retryVisitor) = tryYouTubeAudioPlayerLadder(
+                            cleanId = cleanId,
+                            initialVisitor = freshVisitor,
+                            deadlineMs = deadlineMs,
+                        )
                         if (retryOutcome.stream != null) {
                             outcome = retryOutcome
                             nextVisitor = retryVisitor
@@ -2715,22 +2838,31 @@ object ExternalDiscoveryApi {
 
     private suspend fun fetchYouTubeVisitorIdFromEndpoint(): String {
         val visionClient = JSONObject()
-            .put("clientName", "VISIONOS")
-            .put("clientVersion", "1.02")
-            .put("deviceMake", "Apple")
-            .put("deviceModel", "RealityDevice17,1")
-            .put("osName", "visionOS")
-            .put("osVersion", "26.5.23O471")
+            .put("clientName", ytVisionOsClientProfile.clientName)
+            .put("clientVersion", ytVisionOsClientProfile.clientVersion)
             .put("hl", "en")
             .put("gl", "US")
+            .apply {
+                for ((k, v) in ytVisionOsClientProfile.extraFields) {
+                    put(k, v)
+                }
+            }
+        val contextObj = JSONObject()
+            .put("client", visionClient)
+            .put(
+                "request",
+                JSONObject()
+                    .put("internalExperimentFlags", JSONArray())
+                    .put("useSsl", true),
+            )
+            .put("user", JSONObject().put("lockedSafetyMode", false))
         val body = httpPostText(
             url = "https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false",
-            body = JSONObject().put("context", JSONObject().put("client", visionClient)).toString(),
+            body = JSONObject().put("context", contextObj).toString(),
             headers = mapOf(
                 "Content-Type" to "application/json",
                 "User-Agent" to YT_VISIONOS_USER_AGENT,
-                "X-YouTube-Client-Name" to "101",
-                "X-YouTube-Client-Version" to "1.02",
+                "X-Goog-Api-Format-Version" to "2",
             ),
             connectTimeoutMs = VISITOR_DATA_CONNECT_TIMEOUT_MS,
             readTimeoutMs = VISITOR_DATA_READ_TIMEOUT_MS,
@@ -2855,6 +2987,13 @@ object ExternalDiscoveryApi {
             streamUrl.startsWith("https://", ignoreCase = true)
         ) {
             val sourceId = json.optString("source").trim().ifEmpty { AudioStreamSource.YOUTUBE.id }
+            if (sourceId.lowercase(Locale.ROOT) in AudioStreamSource.DISABLED_FALLBACK_SOURCE_IDS) {
+                return AudioStreamResolveOutcome(
+                    stream = null,
+                    errorMessage = errMsg,
+                    networkBlocked = networkBlocked,
+                )
+            }
             AudioStreamSource.fromId(sourceId)?.let { AudioStreamBalancer.recordSuccess(it) }
             val resolvedVid = json.optString("videoId").trim().ifEmpty { fallbackVideoId }
             val isHls = json.optBoolean("isHls", false)
@@ -2892,42 +3031,6 @@ object ExternalDiscoveryApi {
         )
     }
 
-    internal suspend fun raceFirstAudioStream(
-        tasks: List<suspend () -> ResolvedAudioStream?>,
-    ): ResolvedAudioStream? {
-        if (tasks.isEmpty()) return null
-        if (tasks.size == 1) return runCatching { tasks[0]() }.getOrNull()
-        return coroutineScope {
-            val channel = Channel<ResolvedAudioStream?>(tasks.size)
-            val jobs = tasks.map { task ->
-                launch(Dispatchers.IO) {
-                    val result = try {
-                        task()
-                    } catch (ce: CancellationException) {
-                        throw ce
-                    } catch (_: Exception) {
-                        null
-                    }
-                    channel.trySend(result)
-                }
-            }
-            var winner: ResolvedAudioStream? = null
-            try {
-                for (i in 0 until tasks.size) {
-                    val item = channel.receive()
-                    if (item != null) {
-                        winner = item
-                        break
-                    }
-                }
-            } finally {
-                jobs.forEach { it.cancel() }
-                channel.close()
-            }
-            winner
-        }
-    }
-
     /**
      * Audio resolver with automatic bot-check circuit breaking. It plays only authentic YouTube audio:
      * 1. Primary path: Rust `peartube-native` + `ubit` (`discover.audio` HRPC).
@@ -2951,11 +3054,7 @@ object ExternalDiscoveryApi {
             return@withContext AudioStreamResolveOutcome()
         }
 
-        val cacheKey = if (cleanVid.isNotEmpty()) {
-            cleanVid
-        } else {
-            "${cleanArtist.lowercase(Locale.ROOT)}|${cleanTitle.lowercase(Locale.ROOT)}"
-        }
+        val cacheKey = buildResolvedAudioCacheKey(cleanVid, cleanArtist, cleanTitle, expectedDurationSec)
         val now = System.currentTimeMillis()
         resolvedAudioCache[cacheKey]?.let { (ts, cached) ->
             val src = AudioStreamSource.fromId(cached.source)
@@ -2964,41 +3063,61 @@ object ExternalDiscoveryApi {
             }
         }
 
-        // Primary unified path: delegate to `peartube-native` (`discover.audio` over HRPC, powered
-        // by in-process `ubit` extractors + parallel source racing).
+        val metadataDerived = cleanVid.isEmpty()
+
+        // Primary unified path: delegate to `peartube-native` (`discover.audio` over HRPC).
+        // Always exclude third-party fallback IDs so older native FFI builds cannot return them,
+        // and apply strict duration validation when exact punctuation title match is not reported.
         if (localApiBaseUrl != null || ActiveEngineBridge.current()?.isBinaryRpc == true) {
+            val engineExcludes = excludeSources.map { it.id }.toSet() +
+                AudioStreamSource.DISABLED_FALLBACK_SOURCE_IDS
             val engineJson = localMetaClient.discoverAudio(
                 videoId = cleanVid,
                 artist = cleanArtist,
                 title = cleanTitle,
                 durationSec = expectedDurationSec,
                 // Engines older than peartube-native #114 still race these text searches unless excluded.
-                excludeSources = (excludeSources + TEXT_SEARCH_AUDIO_SOURCES).mapTo(HashSet()) { it.id },
+                excludeSources = engineExcludes,
                 preferWebm = true,
             ).getOrNull()
             if (engineJson != null) {
                 val engineOutcome = parseDiscoverAudioOutcome(engineJson, fallbackVideoId = cleanVid)
                 val engineStream = engineOutcome.stream
+                val nativeExactPunct = engineJson.optBoolean("exactPunctTitle", false)
                 if (engineStream != null) {
-                    resolvedAudioCache[cacheKey] = System.currentTimeMillis() to engineStream
-                    return@withContext engineOutcome
-                }
-                if (!engineOutcome.errorMessage.isNullOrBlank()) {
+                    if (isAcceptableResolvedAudioStream(
+                            stream = engineStream,
+                            metadataDerived = metadataDerived,
+                            expectedDurationSec = expectedDurationSec,
+                            exactPunctTitle = nativeExactPunct,
+                        )
+                    ) {
+                        resolvedAudioCache[cacheKey] = System.currentTimeMillis() to engineStream
+                        return@withContext engineOutcome
+                    }
+                } else if (!engineOutcome.errorMessage.isNullOrBlank()) {
                     return@withContext engineOutcome
                 }
             }
         }
 
         var lastOutcome = AudioStreamResolveOutcome()
+        val ytOk = AudioStreamSource.YOUTUBE !in excludeSources &&
+            AudioStreamBalancer.isAvailable(AudioStreamSource.YOUTUBE)
+        val relayOk = AudioStreamSource.HOME_RELAY !in excludeSources &&
+            AudioStreamBalancer.isAvailable(AudioStreamSource.HOME_RELAY)
+        val ytOrRelayEligible = ytOk || relayOk
+
+        val (resolvedVid, exactPunctTitle) = if (!metadataDerived) {
+            cleanVid to true
+        } else if (ytOrRelayEligible && (cleanArtist.isNotEmpty() || cleanTitle.isNotEmpty())) {
+            findMatchingYouTubeVideoId(cleanArtist, cleanTitle, expectedDurationSec)
+        } else {
+            "" to true
+        }
+
         var winner: ResolvedAudioStream? = null
-        val ytOrRelayEligible = (AudioStreamSource.YOUTUBE !in excludeSources &&
-            AudioStreamBalancer.isAvailable(AudioStreamSource.YOUTUBE)) ||
-            (AudioStreamSource.HOME_RELAY !in excludeSources &&
-                AudioStreamBalancer.isAvailable(AudioStreamSource.HOME_RELAY))
         if (ytOrRelayEligible) {
-            val resolvedVid = cleanVid.ifEmpty {
-                findMatchingYouTubeVideoId(cleanArtist, cleanTitle, expectedDurationSec)
-            }
             if (resolvedVid.isNotEmpty()) {
                 currentCoroutineContext().ensureActive()
                 val ytOutcome = resolveYouTubeAudioStreamOutcome(
@@ -3020,9 +3139,17 @@ object ExternalDiscoveryApi {
         }
 
         if (winner != null) {
-            AudioStreamSource.fromId(winner.source)?.let { AudioStreamBalancer.recordSuccess(it) }
-            resolvedAudioCache[cacheKey] = System.currentTimeMillis() to winner
-            return@withContext AudioStreamResolveOutcome(stream = winner)
+            if (isAcceptableResolvedAudioStream(
+                    stream = winner,
+                    metadataDerived = metadataDerived,
+                    expectedDurationSec = expectedDurationSec,
+                    exactPunctTitle = exactPunctTitle,
+                )
+            ) {
+                AudioStreamSource.fromId(winner.source)?.let { AudioStreamBalancer.recordSuccess(it) }
+                resolvedAudioCache[cacheKey] = System.currentTimeMillis() to winner
+                return@withContext AudioStreamResolveOutcome(stream = winner)
+            }
         }
 
         val finalMessage = when {
@@ -3033,7 +3160,7 @@ object ExternalDiscoveryApi {
             !lastOutcome.errorMessage.isNullOrBlank() ->
                 lastOutcome.errorMessage
             else ->
-                "Track stream is not available right now — try Find Lossless on Soulseek."
+                "YouTube audio is unavailable right now — try your library or Soulseek."
         }
         AudioStreamResolveOutcome(
             stream = null,
@@ -3042,45 +3169,134 @@ object ExternalDiscoveryApi {
         )
     }
 
+    internal fun buildResolvedAudioCacheKey(
+        videoId: String,
+        artist: String,
+        title: String,
+        expectedDurationSec: Int,
+    ): String {
+        val cleanVid = videoId.trim()
+        if (cleanVid.isNotEmpty()) return "vid:$cleanVid"
+        val normArtist = artist.trim().lowercase(Locale.ROOT)
+        val normTitle = title.trim().lowercase(Locale.ROOT)
+        val dur = expectedDurationSec.coerceAtLeast(0)
+        return "meta:v2:${normArtist.length}:$normArtist|${normTitle.length}:$normTitle|$dur"
+    }
+
+    internal fun isAcceptableResolvedAudioStream(
+        stream: ResolvedAudioStream,
+        metadataDerived: Boolean,
+        expectedDurationSec: Int,
+        exactPunctTitle: Boolean = false,
+    ): Boolean {
+        if (!metadataDerived) return true
+        val resolvedDurSec = if (stream.durationMs > 0L) ((stream.durationMs + 500L) / 1000L).toInt() else 0
+        return TrackIdentityMatcher.resolvedDurationMatches(
+            resolvedDurSec = resolvedDurSec,
+            expectedDurationSec = expectedDurationSec,
+            exactPunctTitle = exactPunctTitle,
+        )
+    }
+
+    internal data class RankedTrackCandidate(
+        val videoId: String,
+        val artist: String,
+        val title: String,
+        val durationSec: Int,
+        val linkedArtists: List<String> = emptyList(),
+    )
+
+    internal fun pickBestMatchingCandidate(
+        candidates: List<RankedTrackCandidate>,
+        cleanArtist: String,
+        cleanTitle: String,
+        expectedDurationSec: Int,
+    ): Pair<String, Boolean>? {
+        var best: Pair<String, Boolean>? = null
+        var bestExactRank = Int.MAX_VALUE
+        var bestDurKnownRank = Int.MAX_VALUE
+        var bestDurDiff = Int.MAX_VALUE
+        var bestIdx = Int.MAX_VALUE
+        candidates.forEachIndexed { idx, cand ->
+            val vid = cand.videoId.trim()
+            if (vid.isEmpty()) return@forEachIndexed
+            val exactPunct = TrackIdentityMatcher.evaluateMatch(
+                targetArtist = cleanArtist,
+                targetTitle = cleanTitle,
+                candArtist = cand.artist,
+                candTitle = cand.title,
+                candDurationSec = cand.durationSec,
+                expectedDurationSec = expectedDurationSec,
+                candLinkedArtists = cand.linkedArtists,
+            ) ?: return@forEachIndexed
+            val exactRank = if (exactPunct) 0 else 1
+            val durKnownRank = if (expectedDurationSec > 0 && cand.durationSec <= 0) 1 else 0
+            val durDiff = if (expectedDurationSec > 0 && cand.durationSec > 0) {
+                kotlin.math.abs(cand.durationSec - expectedDurationSec)
+            } else {
+                Int.MAX_VALUE
+            }
+            val isBetter = when {
+                exactRank != bestExactRank -> exactRank < bestExactRank
+                durKnownRank != bestDurKnownRank -> durKnownRank < bestDurKnownRank
+                durDiff != bestDurDiff -> durDiff < bestDurDiff
+                else -> idx < bestIdx
+            }
+            if (isBetter) {
+                bestExactRank = exactRank
+                bestDurKnownRank = durKnownRank
+                bestDurDiff = durDiff
+                bestIdx = idx
+                best = vid to exactPunct
+            }
+        }
+        return best
+    }
+
     private suspend fun findMatchingYouTubeVideoId(
         cleanArtist: String,
         cleanTitle: String,
         expectedDurationSec: Int,
-    ): String {
-        val cleanedTitle = TrackMatchVerifier.cleanTitleForQuery(cleanTitle).ifBlank { cleanTitle }
+    ): Pair<String, Boolean> {
+        val cleanedTitle = TrackIdentityMatcher.cleanTitleForQuery(cleanTitle).ifBlank { cleanTitle }
         val baseQuery = listOf(cleanArtist, cleanedTitle).filter { it.isNotEmpty() }.joinToString(" ")
-        if (baseQuery.length < 2) return ""
+        if (baseQuery.isEmpty()) return "" to true
         val ytmSongs = searchYouTubeMusic(baseQuery, skipLocalMeta = true).songs
         currentCoroutineContext().ensureActive()
-        val ytmPick = ytmSongs.firstOrNull { song ->
-            song.videoId.isNotBlank() &&
-                TrackMatchVerifier.isStrongMatch(
-                    targetArtist = cleanArtist,
-                    targetTitle = cleanTitle,
-                    candArtist = song.artist,
-                    candTitle = song.title,
-                    candDurationSec = song.durationSecs,
-                    expectedDurationSec = expectedDurationSec,
+        val ytmPick = pickBestMatchingCandidate(
+            candidates = ytmSongs.map { song ->
+                RankedTrackCandidate(
+                    videoId = song.videoId,
+                    artist = song.artist,
+                    title = song.title,
+                    durationSec = song.durationSecs,
+                    linkedArtists = song.linkedArtists,
                 )
-        }
-        if (ytmPick != null) return ytmPick.videoId
+            },
+            cleanArtist = cleanArtist,
+            cleanTitle = cleanTitle,
+            expectedDurationSec = expectedDurationSec,
+        )
+        if (ytmPick != null) return ytmPick
 
         val candidates = discoverYouTubeVideos("$baseQuery official audio").ifEmpty {
             currentCoroutineContext().ensureActive()
             discoverYouTubeVideos(baseQuery)
         }
-        val ytPick = candidates.firstOrNull { cand ->
-            cand.videoId.isNotBlank() &&
-                TrackMatchVerifier.isStrongMatch(
-                    targetArtist = cleanArtist,
-                    targetTitle = cleanTitle,
-                    candArtist = cand.channelName,
-                    candTitle = cand.title,
-                    candDurationSec = parseDurationTextSeconds(cand.durationText) ?: 0,
-                    expectedDurationSec = expectedDurationSec,
+        val ytPick = pickBestMatchingCandidate(
+            candidates = candidates.map { cand ->
+                RankedTrackCandidate(
+                    videoId = cand.videoId,
+                    artist = cand.channelName,
+                    title = cand.title,
+                    durationSec = parseDurationTextSeconds(cand.durationText) ?: 0,
                 )
-        }
-        return ytPick?.videoId.orEmpty()
+            },
+            cleanArtist = cleanArtist,
+            cleanTitle = cleanTitle,
+            expectedDurationSec = expectedDurationSec,
+        )
+        return ytPick ?: ("" to true)
     }
 
     private val BANDCAMP_TRALBUM_RE = Regex("""data-tralbum="([^"]+)"""")
@@ -3185,21 +3401,10 @@ object ExternalDiscoveryApi {
     ): List<RadioTrackSuggestion> = withContext(Dispatchers.IO) {
         if (failClosedMeta) return@withContext emptyList()
         val seedId = seedVideoId?.trim()?.takeIf { it.length == 11 } ?: run {
-            val baseQuery = listOf(artist.trim(), title.trim()).filter { it.isNotEmpty() }.joinToString(" ")
-            if (baseQuery.length < 2) return@withContext emptyList()
-            val ytmSeed = searchYouTubeMusic(baseQuery, skipLocalMeta = true).songs
-                .firstOrNull { it.videoId.length == 11 }
-                ?.videoId
-            ytmSeed ?: run {
-                currentCoroutineContext().ensureActive()
-                val candidates = discoverYouTubeVideos("$baseQuery official audio").ifEmpty {
-                    currentCoroutineContext().ensureActive()
-                    discoverYouTubeVideos(baseQuery)
-                }
-                val pick = candidates.firstOrNull { (parseDurationTextSeconds(it.durationText) ?: 0) in 60..900 }
-                    ?: candidates.firstOrNull()
-                pick?.videoId?.trim().orEmpty()
-            }
+            val cleanArtist = artist.trim()
+            val cleanTitle = title.trim()
+            if (cleanArtist.isEmpty() && cleanTitle.isEmpty()) return@withContext emptyList()
+            findMatchingYouTubeVideoId(cleanArtist, cleanTitle, expectedDurationSec = 0).first
         }
         if (seedId.length != 11) return@withContext emptyList()
         currentCoroutineContext().ensureActive()
@@ -3305,7 +3510,7 @@ object ExternalDiscoveryApi {
         }
     }
 
-    private fun parseRadioRenderer(r: JSONObject): RadioTrackSuggestion? {
+    internal fun parseRadioRenderer(r: JSONObject): RadioTrackSuggestion? {
         val videoId = r.optString("videoId").trim()
         if (videoId.length != 11) return null
         val rawTitle = readYtText(r.optJSONObject("title")).trim()
@@ -3315,9 +3520,25 @@ object ExternalDiscoveryApi {
         // Skip very short bumpers or hour-long full-album compilations in radio autoplay.
         if (durationSecs < 45 || durationSecs > 1200) return null
 
-        val shortByline = readYtText(r.optJSONObject("shortBylineText")).trim()
+        val shortBylineObj = r.optJSONObject("shortBylineText")
+        val shortRuns = shortBylineObj?.optJSONArray("runs")
+        val shortSeg = shortRuns?.let { extractYtmArtistSegment(it) }
+        // Only fall back to unstructured simpleText when runs are absent; never resurrect a
+        // rejected non-artist navigation link from runs.
+        val shortArtist = if (shortRuns != null) {
+            shortSeg?.first.orEmpty()
+        } else {
+            readYtText(shortBylineObj).trim()
+        }
         val longRuns = r.optJSONObject("longBylineText")?.optJSONArray("runs")
-        var artist = shortByline
+        val longSeg = longRuns?.let { extractYtmArtistSegment(it) }
+        val artist = when {
+            longSeg != null && longSeg.first.isNotEmpty() && longSeg.second.isNotEmpty() -> longSeg.first
+            shortSeg != null && shortSeg.first.isNotEmpty() && shortSeg.second.isNotEmpty() -> shortSeg.first
+            longSeg != null && longSeg.first.isNotEmpty() &&
+                (shortArtist.isEmpty() || longSeg.first.length > shortArtist.length) -> longSeg.first
+            else -> shortArtist
+        }
         var album = ""
         if (longRuns != null) {
             for (i in 0 until longRuns.length()) {
@@ -3330,9 +3551,7 @@ object ExternalDiscoveryApi {
                     ?.optJSONObject("browseEndpointContextMusicConfig")
                     ?.optString("pageType")
                     .orEmpty()
-                if (artist.isEmpty() && (pageType.contains("ARTIST") || i == 0)) {
-                    artist = text
-                } else if (album.isEmpty() && pageType == "MUSIC_PAGE_TYPE_ALBUM") {
+                if (album.isEmpty() && pageType == "MUSIC_PAGE_TYPE_ALBUM") {
                     album = text
                 }
             }
@@ -3920,7 +4139,7 @@ object ExternalDiscoveryApi {
         skipLocalMeta: Boolean = false,
     ): YtmSearchResult = withContext(Dispatchers.IO) {
         val clean = query.trim()
-        if (clean.length < 2) return@withContext YtmSearchResult(query = clean)
+        if (clean.isEmpty()) return@withContext YtmSearchResult(query = clean)
         val baseKey = clean.lowercase(Locale.ROOT)
         val cacheKey = if (skipLocalMeta) "ytm:$baseKey" else baseKey
         val now = System.currentTimeMillis()
@@ -4396,9 +4615,19 @@ object ExternalDiscoveryApi {
                 if (seenSongs.add(watchVideoId)) {
                     val parts = subtitle.split("•").map { it.trim() }
                     val durText = parts.firstOrNull { DURATION_MMSS_RE.matches(it) }.orEmpty()
-                    val artistPart = parts.firstOrNull {
-                        it.isNotEmpty() && !it.equals("Song", true) && !it.equals("Video", true) && !DURATION_MMSS_RE.matches(it) && !it.contains("plays", true) && !it.contains("views", true)
-                    }.orEmpty()
+                    val subtitleRuns = card.optJSONObject("subtitle")?.optJSONArray("runs")
+                    val artistMeta = subtitleRuns?.let { extractYtmArtistMeta(it) }
+                    val artistPart = if (subtitleRuns != null) {
+                        artistMeta?.artist.orEmpty()
+                    } else {
+                        parts.firstOrNull {
+                            it.isNotEmpty() &&
+                                !it.equals("Song", true) &&
+                                !it.equals("Video", true) &&
+                                !DURATION_MMSS_RE.matches(it) &&
+                                !PLAYS_OR_VIEWS_COUNT_RE.matches(it)
+                        }.orEmpty()
+                    }
                     val menuAlbumBrowseId = extractMenuAlbumBrowseId(card.optJSONObject("menu"))
                     songs.add(
                         0,
@@ -4406,10 +4635,12 @@ object ExternalDiscoveryApi {
                             videoId = watchVideoId,
                             title = cleanMediaTitle(title).ifBlank { title },
                             artist = cleanChannelName(artistPart),
+                            artistBrowseId = artistMeta?.browseId.orEmpty(),
                             albumBrowseId = menuAlbumBrowseId,
                             durationText = durText,
                             durationSecs = parseDurationTextSeconds(durText) ?: 0,
                             artUrl = thumb,
+                            linkedArtists = artistMeta?.linkedArtists.orEmpty(),
                         ),
                     )
                 }
@@ -4518,7 +4749,125 @@ object ExternalDiscoveryApi {
         }
     }
 
-    private fun parseYtmSongFromRow(
+    private val PLAYS_OR_VIEWS_COUNT_RE = Regex(
+        """^\s*\d[\d.,]*\s*[KMBT]?\+?\s+(?:plays?|views?)\s*$""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    internal data class YtmArtistMeta(
+        val artist: String,
+        val browseId: String,
+        val linkedArtists: List<String>,
+    )
+
+    private fun isArtistSeparatorPiece(piece: String): Boolean {
+        val trimmed = piece.trim()
+        if (trimmed.isEmpty()) return true
+        return when (trimmed.lowercase(Locale.ROOT)) {
+            ",", "&", "and", "x", "/", ";" -> true
+            else -> false
+        }
+    }
+
+    internal fun extractYtmArtistMeta(runs: JSONArray): YtmArtistMeta {
+        data class Seg(
+            val linkedArtistPieces: MutableList<String> = ArrayList(),
+            var hasUnlinkedArtist: Boolean = false,
+            var hasNonArtistLink: Boolean = false,
+            var firstBrowseId: String = "",
+            val pieces: MutableList<String> = ArrayList(),
+        )
+        val segments = ArrayList<Seg>().apply { add(Seg()) }
+        for (i in 0 until runs.length()) {
+            val run = runs.optJSONObject(i) ?: continue
+            val raw = run.optString("text")
+            if (raw.isEmpty()) continue
+            val nav = run.optJSONObject("navigationEndpoint")
+            val be = nav?.optJSONObject("browseEndpoint")
+            val bid = be?.optString("browseId").orEmpty().trim()
+            val pt = be?.optJSONObject("browseEndpointContextSupportedConfigs")
+                ?.optJSONObject("browseEndpointContextMusicConfig")
+                ?.optString("pageType")
+                .orEmpty()
+            val isArtistLink = pt == "MUSIC_PAGE_TYPE_ARTIST" || bid.startsWith("UC")
+            val isNonArtistLink = !isArtistLink && nav != null && nav.length() > 0
+            val parts = raw.split('•', '·')
+            parts.forEachIndexed { idx, piece ->
+                if (idx > 0) segments.add(Seg())
+                if (piece.isNotEmpty()) {
+                    val cur = segments.last()
+                    if (isArtistLink && piece.trim().isNotEmpty()) {
+                        cur.linkedArtistPieces.add(piece.trim())
+                        if (cur.firstBrowseId.isEmpty() && bid.isNotEmpty()) {
+                            cur.firstBrowseId = bid
+                        }
+                        cur.pieces.add(piece)
+                    } else if (isNonArtistLink && piece.trim().isNotEmpty()) {
+                        cur.hasNonArtistLink = true
+                    } else if (!isNonArtistLink) {
+                        if (!isArtistSeparatorPiece(piece)) cur.hasUnlinkedArtist = true
+                        cur.pieces.add(piece)
+                    }
+                }
+            }
+        }
+        fun joinSeg(pieces: List<String>): String {
+            val sb = StringBuilder()
+            for (piece in pieces) {
+                if (sb.isEmpty()) {
+                    sb.append(piece)
+                } else {
+                    val prevEnd = sb[sb.length - 1]
+                    val nextStart = piece[0]
+                    if (prevEnd.isLetterOrDigit() && nextStart.isLetterOrDigit()) {
+                        sb.append(", ")
+                    }
+                    sb.append(piece)
+                }
+            }
+            return sb.toString().trim()
+        }
+        val linkedTexts = ArrayList<String>()
+        val allLinkedArtists = ArrayList<String>()
+        var firstBrowseId = ""
+        var anyUnlinkedArtist = false
+        for (seg in segments) {
+            if (seg.linkedArtistPieces.isNotEmpty()) {
+                val joined = joinSeg(seg.pieces)
+                if (joined.isNotEmpty()) {
+                    linkedTexts.add(joined)
+                    allLinkedArtists.addAll(seg.linkedArtistPieces)
+                    if (firstBrowseId.isEmpty() && seg.firstBrowseId.isNotEmpty()) {
+                        firstBrowseId = seg.firstBrowseId
+                    }
+                    if (seg.hasUnlinkedArtist) anyUnlinkedArtist = true
+                }
+            }
+        }
+        if (linkedTexts.isNotEmpty()) {
+            return YtmArtistMeta(
+                artist = linkedTexts.joinToString(", "),
+                browseId = firstBrowseId,
+                linkedArtists = if (anyUnlinkedArtist) emptyList() else allLinkedArtists,
+            )
+        }
+        for (seg in segments) {
+            if (seg.hasNonArtistLink) continue
+            val joined = joinSeg(seg.pieces)
+            if (joined.isEmpty()) continue
+            val low = joined.lowercase(Locale.ROOT)
+            if (low == "song" || low == "video" || low == "single" || low == "ep") continue
+            if (DURATION_MMSS_RE.matches(joined)) continue
+            if (PLAYS_OR_VIEWS_COUNT_RE.matches(joined)) continue
+            return YtmArtistMeta(artist = joined, browseId = "", linkedArtists = emptyList())
+        }
+        return YtmArtistMeta(artist = "", browseId = "", linkedArtists = emptyList())
+    }
+
+    internal fun extractYtmArtistSegment(runs: JSONArray): Pair<String, String> =
+        extractYtmArtistMeta(runs).let { it.artist to it.browseId }
+
+    internal fun parseYtmSongFromRow(
         r: JSONObject,
         videoId: String,
         rawTitle: String,
@@ -4529,6 +4878,7 @@ object ExternalDiscoveryApi {
         val flex = r.optJSONArray("flexColumns")
         var artist = ""
         var artistBrowseId = ""
+        var linkedArtists: List<String> = emptyList()
         var album = ""
         var albumBrowseId = ""
         var durationText = ""
@@ -4540,6 +4890,14 @@ object ExternalDiscoveryApi {
                     ?.optJSONObject("musicResponsiveListItemFlexColumnRenderer")
                     ?.optJSONObject("text")
                     ?.optJSONArray("runs") ?: continue
+                if (artist.isEmpty()) {
+                    val artistMeta = extractYtmArtistMeta(runs)
+                    if (artistMeta.artist.isNotEmpty() && (artistMeta.browseId.isNotEmpty() || c == 1)) {
+                        artist = artistMeta.artist
+                        artistBrowseId = artistMeta.browseId
+                        linkedArtists = artistMeta.linkedArtists
+                    }
+                }
                 for (i in 0 until runs.length()) {
                     val run = runs.optJSONObject(i) ?: continue
                     val text = run.optString("text").trim()
@@ -4551,12 +4909,6 @@ object ExternalDiscoveryApi {
                         ?.optString("pageType")
                         .orEmpty()
                     when {
-                        pt == "MUSIC_PAGE_TYPE_ARTIST" -> {
-                            if (artist.isEmpty()) {
-                                artist = text
-                                artistBrowseId = bid
-                            }
-                        }
                         pt == "MUSIC_PAGE_TYPE_ALBUM" -> {
                             if (album.isEmpty()) {
                                 album = text
@@ -4564,10 +4916,7 @@ object ExternalDiscoveryApi {
                             }
                         }
                         DURATION_MMSS_RE.matches(text) -> durationText = text
-                        text.contains("play", ignoreCase = true) || text.contains("view", ignoreCase = true) -> playsText = text
-                        !text.equals("Song", true) && !text.equals("Video", true) && artist.isEmpty() && c == 1 -> {
-                            artist = text
-                        }
+                        PLAYS_OR_VIEWS_COUNT_RE.matches(text) -> playsText = text
                     }
                 }
             }
@@ -4599,6 +4948,7 @@ object ExternalDiscoveryApi {
             durationSecs = parseDurationTextSeconds(durationText) ?: 0,
             playsText = playsText,
             artUrl = thumb,
+            linkedArtists = linkedArtists,
         )
     }
 
@@ -5127,12 +5477,14 @@ object ExternalDiscoveryApi {
         body: String,
         videoId: String,
         userAgent: String = YT_VISIONOS_USER_AGENT,
-    ): ResolvedAudioStream? = parseYouTubeAudioStreamOutcome(body, videoId, userAgent).stream
+        cpn: String = "",
+    ): ResolvedAudioStream? = parseYouTubeAudioStreamOutcome(body, videoId, userAgent, cpn).stream
 
     internal fun parseYouTubeAudioStreamOutcome(
         body: String,
         videoId: String,
         userAgent: String = YT_VISIONOS_USER_AGENT,
+        cpn: String = "",
     ): AudioStreamResolveOutcome {
         return try {
             val root = JSONObject(body)
@@ -5228,7 +5580,35 @@ object ExternalDiscoveryApi {
                     }
                 }
             }
-            if (allAudio.isEmpty()) return AudioStreamResolveOutcome()
+            val videoDetails = root.optJSONObject("videoDetails")
+            val isLive = videoDetails?.optBoolean("isLive", false) == true
+            val fallbackDurMs = videoDetails
+                ?.optString("lengthSeconds")
+                ?.toLongOrNull()
+                ?.takeIf { it > 0L }
+                ?.times(1000L)
+                ?: 0L
+            if (allAudio.isEmpty()) {
+                val hlsUrl = streamingData.optString("hlsManifestUrl").trim()
+                if (!isLive &&
+                    (hlsUrl.startsWith("https://", ignoreCase = true) ||
+                        hlsUrl.startsWith("http://", ignoreCase = true))
+                ) {
+                    return AudioStreamResolveOutcome(
+                        stream = ResolvedAudioStream(
+                            videoId = videoId,
+                            streamUrl = hlsUrl,
+                            durationMs = fallbackDurMs,
+                            userAgent = userAgent,
+                            watchUrl = "https://www.youtube.com/watch?v=$videoId",
+                            isHls = true,
+                            contentType = "audio/mp4",
+                            contentLength = -1L,
+                        ),
+                    )
+                }
+                return AudioStreamResolveOutcome()
+            }
             // Prefer WebM/Opus (itag 251): EBML Info + Tracks + Cues sit in the first ~1 KiB, so
             // oxideav-mkv opens on the first read (~300 ms) instead of oxideav-mp4 walking every
             // DASH moof fragment to EOF across serial Range chunks (~4–20 s).
@@ -5241,17 +5621,11 @@ object ExternalDiscoveryApi {
             }
             val best = chosenPool.maxByOrNull { it.bitrate }
                 ?: return AudioStreamResolveOutcome()
-            val fallbackDurMs = root.optJSONObject("videoDetails")
-                ?.optString("lengthSeconds")
-                ?.toLongOrNull()
-                ?.takeIf { it > 0L }
-                ?.times(1000L)
-                ?: 0L
             val durMs = if (best.durationMs > 0L) best.durationMs else fallbackDurMs
             AudioStreamResolveOutcome(
                 stream = ResolvedAudioStream(
                     videoId = videoId,
-                    streamUrl = best.url,
+                    streamUrl = appendCpnToUrl(best.url, cpn),
                     durationMs = durMs,
                     userAgent = userAgent,
                     watchUrl = "https://www.youtube.com/watch?v=$videoId",

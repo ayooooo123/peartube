@@ -6,21 +6,13 @@ import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
 
-private val SONG_FEAT_PAREN_RE = Regex("\\s*[\\(\\[]\\s*(?:feat\\.?|ft\\.?|featuring)\\b[^\\)\\]]*[\\)\\]]", RegexOption.IGNORE_CASE)
-private val SONG_FEAT_TAIL_RE = Regex("\\s+(?:feat\\.?|ft\\.?|featuring)\\b.*$", RegexOption.IGNORE_CASE)
-
-private fun normalizeCanonicalTitle(title: String): String {
-    val stripped = title
-        .replace(SONG_FEAT_PAREN_RE, "")
-        .replace(SONG_FEAT_TAIL_RE, "")
-        .trim()
-    return fold(stripped.ifEmpty { title })
-}
+private fun normalizeCanonicalTitle(title: String): String =
+    TrackIdentityMatcher.normalizePunctTitle(title)
 
 /**
  * Canonical cross-source song identity so starring a streamed song stays starred once a local or
- * swarm copy is added to the library, and vice versa. Strips featuring credits so YouTube Music
- * and album/library metadata unify cleanly.
+ * swarm copy is added to the library, and vice versa. Preserves recording-distinguishing
+ * punctuation (e.g. "In the Flesh?" vs "In the Flesh") while unifying whitespace and casing.
  */
 fun canonicalSongId(
     title: String,
@@ -28,11 +20,12 @@ fun canonicalSongId(
     entryKey: String = "",
     externalVideoId: String = "",
 ): String {
-    val normArtist = fold(artist)
-    val normTitle = normalizeCanonicalTitle(title)
-    if (normArtist.isNotEmpty() && normTitle.isNotEmpty()) {
-        return "sig:$normArtist|$normTitle"
+    val canonical = TrackIdentityMatcher.canonicalRecordingKey(artist, title)
+    if (canonical != null) {
+        val (artistKey, normTitle) = canonical
+        return "sig:v3:${artistKey.length}:$artistKey|${normTitle.length}:$normTitle"
     }
+    val normTitle = normalizeCanonicalTitle(title)
     val cleanVid = externalVideoId.trim()
     if (cleanVid.isNotEmpty()) return "vid:$cleanVid"
     val cleanKey = entryKey.trim()
@@ -55,6 +48,7 @@ data class SavedSongRecord(
     val seed: Long = 0L,
     val timestampMs: Long = 0L,
     val playCount: Int = 1,
+    val durationSecs: Int = 0,
 ) {
     val monogramText: String get() = monogram(album.ifBlank { title })
 
@@ -70,6 +64,7 @@ data class SavedSongRecord(
         .put("externalVideoId", externalVideoId)
         .apply {
             externalStreamSource?.takeIf { it.isNotBlank() }?.let { put("externalStreamSource", it) }
+            if (durationSecs > 0) put("durationSecs", durationSecs)
         }
         .put("hue", hue)
         .put("seed", seed)
@@ -81,15 +76,28 @@ data class SavedSongRecord(
      * streamable [TrackItem] that [MusicPlayerController] resolves on demand.
      */
     fun toPlayableTrackItem(catalog: LibraryCatalog): TrackItem {
-        val playableTracks = catalog.allTracks.filter { isPlayableMusicEntry(it.entry) }
-        val byKey = entryKey.takeIf { it.isNotBlank() }?.let { key ->
-            playableTracks.firstOrNull { it.entry.key == key }
-        }
+        val rawKeyMatch = entryKey.takeIf { it.isNotBlank() }
+            ?.let { catalog.trackByEntryKey(it) }
+            ?.takeIf { isPlayableMusicEntry(it.entry) }
+        val rejectedKeyMatch = rawKeyMatch != null &&
+            (artist.isNotBlank() || title.isNotBlank()) &&
+            TrackIdentityMatcher.evaluateMatch(
+                targetArtist = artist,
+                targetTitle = title,
+                candArtist = rawKeyMatch.artist,
+                candTitle = rawKeyMatch.name,
+            ) != true
+        val byKey = if (rejectedKeyMatch) null else rawKeyMatch
         val bySig = if (byKey == null && artist.isNotBlank() && title.isNotBlank()) {
-            val targetArtist = fold(artist)
-            val targetTitle = fold(title)
-            playableTracks
-                .filter { fold(it.artist) == targetArtist && fold(it.name) == targetTitle }
+            catalog.candidateTracksForTitle(title, artist)
+                .filter {
+                    isPlayableMusicEntry(it.entry) && TrackIdentityMatcher.evaluateMatch(
+                        targetArtist = artist,
+                        targetTitle = title,
+                        candArtist = it.artist,
+                        candTitle = it.name,
+                    ) == true
+                }
                 .sortedWith(
                     compareByDescending<TrackRow> { isSaved(it.entry) }
                         .thenBy { isYt(it.entry) || isSc(it.entry) },
@@ -100,22 +108,23 @@ data class SavedSongRecord(
         }
         val localMatch = byKey ?: bySig
         if (localMatch != null) {
-            return localMatch.toTrackItem().let { item ->
+            return localMatch.toTrackItem(expectedDurationSec = durationSecs.coerceAtLeast(0)).let { item ->
                 if (item.artUrl.isBlank() && artUrl.isNotBlank()) item.copy(artUrl = artUrl) else item
             }
         }
+        val safeEntryKey = if (rejectedKeyMatch) "" else entryKey
         val resolvedKey = when {
             externalVideoId.isNotBlank() -> "ext:ytm:$externalVideoId"
-            entryKey.isNotBlank() -> entryKey
+            safeEntryKey.isNotBlank() -> safeEntryKey
             else -> "ext:saved:${id.hashCode().toUInt()}"
         }
         val resolvedSeed = if (seed != 0L) seed else sleeveHash("$artist|$album|$title|$id")
         val resolvedHue = if (seed != 0L) hue else (((resolvedSeed % 360L).toInt()) + 360) % 360
         // Preserve library-backed tracks when catalog hasn't hydrated yet instead of misrouting them
-        // to an external YouTube search.
-        val isLibraryRecord = entryKey.isNotBlank() &&
-            !entryKey.startsWith("ext:", ignoreCase = true) &&
-            !entryKey.startsWith("discover:", ignoreCase = true) &&
+        // to an external YouTube search, but never reuse a library key that failed identity checks.
+        val isLibraryRecord = safeEntryKey.isNotBlank() &&
+            !safeEntryKey.startsWith("ext:", ignoreCase = true) &&
+            !safeEntryKey.startsWith("discover:", ignoreCase = true) &&
             externalVideoId.isBlank() &&
             externalStreamSource.isNullOrBlank()
         val entry = Entry(
@@ -145,6 +154,7 @@ data class SavedSongRecord(
             externalSaveUrl = externalVideoId.takeIf { it.isNotBlank() }?.let { "https://www.youtube.com/watch?v=$it" },
             externalSaveKind = if (isLibraryRecord) null else "youtube",
             externalVideoId = externalVideoId,
+            expectedDurationSec = durationSecs.coerceAtLeast(0),
         )
     }
 
@@ -155,7 +165,15 @@ data class SavedSongRecord(
             val entryKey = json.optString("entryKey").trim()
             val videoId = json.optString("externalVideoId").trim()
             val rawId = json.optString("id").trim()
-            val id = rawId.ifBlank { canonicalSongId(title, artist, entryKey, videoId) }
+            val computedId = canonicalSongId(title, artist, entryKey, videoId)
+            // Migrate legacy `sig:` / `sig:v2:` IDs to `sig:v3:` recording-normalized IDs on load
+            // so upgrades unify equivalent featured-credit forms without merging solo/featured or punctuation variants.
+            val isLegacySig = rawId.startsWith("sig:") && !rawId.startsWith("sig:v3:")
+            val id = if (rawId.isBlank() || (isLegacySig && computedId.startsWith("sig:v3:"))) {
+                computedId
+            } else {
+                rawId
+            }
             if (id.isBlank() || title.isBlank()) return null
             val album = json.optString("album").trim()
             val seed = json.optLong("seed", 0L).let { if (it != 0L) it else sleeveHash("$artist|$album|$title|$id") }
@@ -179,6 +197,7 @@ data class SavedSongRecord(
                 seed = seed,
                 timestampMs = json.optLong("timestampMs", 0L),
                 playCount = json.optInt("playCount", 1).coerceAtLeast(1),
+                durationSecs = json.optInt("durationSecs", 0).coerceAtLeast(0),
             )
         }
 
@@ -204,6 +223,7 @@ data class SavedSongRecord(
                 hue = track.hue,
                 seed = track.seed,
                 timestampMs = nowMs,
+                durationSecs = track.expectedDurationSec.coerceAtLeast(0),
             )
         }
 
@@ -251,6 +271,7 @@ data class SavedSongRecord(
                 hue = hue,
                 seed = seed,
                 timestampMs = nowMs,
+                durationSecs = song.durationSecs.coerceAtLeast(0),
             )
         }
 
@@ -273,6 +294,7 @@ data class SavedSongRecord(
                 hue = hue,
                 seed = seed,
                 timestampMs = nowMs,
+                durationSecs = song.durationSecs.coerceAtLeast(0),
             )
         }
     }
@@ -280,14 +302,65 @@ data class SavedSongRecord(
 
 /** Pure immutable operations on liked songs and recent plays, shared by UI and unit tests. */
 object SongCollectionReducer {
+    fun matchesRecord(
+        existing: SavedSongRecord,
+        id: String,
+        title: String,
+        artist: String,
+    ): Boolean {
+        val exactId = id.isNotBlank() && (
+            existing.id == id ||
+                existing.id.startsWith("$id#") ||
+                id.startsWith("${existing.id}#")
+            )
+        if (exactId) {
+            if ((artist.isBlank() && title.isBlank()) || (existing.artist.isBlank() && existing.title.isBlank())) {
+                return true
+            }
+            return TrackIdentityMatcher.evaluateMatch(
+                targetArtist = artist,
+                targetTitle = title,
+                candArtist = existing.artist,
+                candTitle = existing.title,
+            ) == true
+        }
+        if (artist.isNotBlank() && title.isNotBlank() && existing.artist.isNotBlank() && existing.title.isNotBlank()) {
+            return TrackIdentityMatcher.evaluateMatch(
+                targetArtist = artist,
+                targetTitle = title,
+                candArtist = existing.artist,
+                candTitle = existing.title,
+            ) == true
+        }
+        return false
+    }
+
+    fun isLiked(
+        likedSongs: List<SavedSongRecord>,
+        title: String,
+        artist: String,
+        entryKey: String = "",
+        externalVideoId: String = "",
+    ): Boolean {
+        val id = canonicalSongId(title, artist, entryKey, externalVideoId)
+        if (id.isBlank()) return false
+        return likedSongs.any { matchesRecord(it, id, title, artist) }
+    }
+
     fun toggleLiked(
         current: List<SavedSongRecord>,
         record: SavedSongRecord,
         nowMs: Long = System.currentTimeMillis(),
     ): Pair<List<SavedSongRecord>, Boolean> {
-        val existingIdx = current.indexOfFirst { it.id == record.id }
+        val exactIdx = current.indexOfFirst { it.id == record.id }
+        val existingIdx = if (exactIdx >= 0) {
+            exactIdx
+        } else {
+            current.indexOfFirst { matchesRecord(it, record.id, record.title, record.artist) }
+        }
         return if (existingIdx >= 0) {
-            current.filterNot { it.id == record.id } to false
+            val targetId = current[existingIdx].id
+            current.filterNot { it.id == targetId } to false
         } else {
             (listOf(record.copy(timestampMs = nowMs)) + current) to true
         }
@@ -297,7 +370,9 @@ object SongCollectionReducer {
         current: List<SavedSongRecord>,
         record: SavedSongRecord,
     ): List<SavedSongRecord> {
-        if (current.any { it.id == record.id }) return current
+        if (current.any { it.id == record.id || matchesRecord(it, record.id, record.title, record.artist) }) {
+            return current
+        }
         return (listOf(record) + current).sortedByDescending { it.timestampMs }
     }
 
@@ -307,18 +382,92 @@ object SongCollectionReducer {
         nowMs: Long = System.currentTimeMillis(),
         maxItems: Int = 36,
     ): List<SavedSongRecord> {
-        val prev = current.firstOrNull { it.id == record.id }
+        val exactIdx = current.indexOfFirst { existing ->
+            val idFamilyMatches = existing.id == record.id || existing.id.startsWith("${record.id}#")
+            idFamilyMatches && matchesRecord(existing, record.id, record.title, record.artist)
+        }
+        val matchingIdx = if (exactIdx >= 0) {
+            exactIdx
+        } else {
+            current.indexOfFirst { existing -> matchesRecord(existing, record.id, record.title, record.artist) }
+        }
+        val inheritPrev = if (matchingIdx >= 0) current[matchingIdx] else null
+        val resolvedId = when {
+            inheritPrev != null -> inheritPrev.id
+            current.any { it.id == record.id } -> {
+                val disambig = sleeveHash("${record.artist}|${record.title}|${record.externalVideoId}").toUInt()
+                "${record.id}#$disambig"
+            }
+            else -> record.id
+        }
         val merged = record.copy(
-            artUrl = record.artUrl.ifBlank { prev?.artUrl.orEmpty() },
-            album = record.album.ifBlank { prev?.album.orEmpty() },
-            albumKey = record.albumKey.ifBlank { prev?.albumKey.orEmpty() },
-            entryKey = record.entryKey.ifBlank { prev?.entryKey.orEmpty() },
-            externalVideoId = record.externalVideoId.ifBlank { prev?.externalVideoId.orEmpty() },
-            albumBrowseId = record.albumBrowseId.ifBlank { prev?.albumBrowseId.orEmpty() },
+            id = resolvedId,
+            artUrl = record.artUrl.ifBlank { inheritPrev?.artUrl.orEmpty() },
+            album = record.album.ifBlank { inheritPrev?.album.orEmpty() },
+            albumKey = record.albumKey.ifBlank { inheritPrev?.albumKey.orEmpty() },
+            entryKey = record.entryKey.ifBlank { inheritPrev?.entryKey.orEmpty() },
+            externalVideoId = record.externalVideoId.ifBlank { inheritPrev?.externalVideoId.orEmpty() },
+            albumBrowseId = record.albumBrowseId.ifBlank { inheritPrev?.albumBrowseId.orEmpty() },
             timestampMs = nowMs,
-            playCount = (prev?.playCount ?: 0) + 1,
+            playCount = (inheritPrev?.playCount ?: 0) + 1,
+            durationSecs = if (record.durationSecs > 0) record.durationSecs else (inheritPrev?.durationSecs ?: 0),
         )
-        return (listOf(merged) + current.filterNot { it.id == record.id }).take(maxItems)
+        val remaining = current.filterNot { it.id == resolvedId }
+        return (listOf(merged) + remaining).take(maxItems)
+    }
+
+    /**
+     * Updates an already-recorded recent play in place when mid-playback metadata enrichment
+     * refines the track's identity (e.g. `vid:<id>` -> `sig:v2:...`) without counting one play twice.
+     */
+    fun updateRecentMetadata(
+        current: List<SavedSongRecord>,
+        previousId: String,
+        updated: SavedSongRecord,
+        nowMs: Long = System.currentTimeMillis(),
+        maxItems: Int = 36,
+    ): Pair<List<SavedSongRecord>, String> {
+        val prevEntry = current.firstOrNull { it.id == previousId }
+            ?: return recordRecent(current, updated, nowMs = nowMs, maxItems = maxItems).let { list ->
+                list to (list.firstOrNull()?.id ?: updated.id)
+            }
+        val withoutPrev = current.filterNot { it.id == previousId }
+        val exactTargetIdx = withoutPrev.indexOfFirst { existing ->
+            val idFamilyMatches = existing.id == updated.id || existing.id.startsWith("${updated.id}#")
+            idFamilyMatches && matchesRecord(existing, updated.id, updated.title, updated.artist)
+        }
+        val existingMatchIdx = if (exactTargetIdx >= 0) {
+            exactTargetIdx
+        } else {
+            withoutPrev.indexOfFirst { existing -> matchesRecord(existing, updated.id, updated.title, updated.artist) }
+        }
+        val existingTarget = if (existingMatchIdx >= 0) withoutPrev[existingMatchIdx] else null
+        val resolvedId = when {
+            existingTarget != null -> existingTarget.id
+            withoutPrev.any { it.id == updated.id } -> {
+                val disambig = sleeveHash("${updated.artist}|${updated.title}|${updated.externalVideoId}").toUInt()
+                "${updated.id}#$disambig"
+            }
+            else -> updated.id
+        }
+        val merged = updated.copy(
+            id = resolvedId,
+            artUrl = updated.artUrl.ifBlank { existingTarget?.artUrl.orEmpty() }.ifBlank { prevEntry.artUrl },
+            album = updated.album.ifBlank { existingTarget?.album.orEmpty() }.ifBlank { prevEntry.album },
+            albumKey = updated.albumKey.ifBlank { existingTarget?.albumKey.orEmpty() }.ifBlank { prevEntry.albumKey },
+            entryKey = updated.entryKey.ifBlank { existingTarget?.entryKey.orEmpty() }.ifBlank { prevEntry.entryKey },
+            externalVideoId = updated.externalVideoId.ifBlank { existingTarget?.externalVideoId.orEmpty() }.ifBlank { prevEntry.externalVideoId },
+            albumBrowseId = updated.albumBrowseId.ifBlank { existingTarget?.albumBrowseId.orEmpty() }.ifBlank { prevEntry.albumBrowseId },
+            timestampMs = maxOf(prevEntry.timestampMs, nowMs),
+            playCount = (existingTarget?.playCount ?: 0) + prevEntry.playCount.coerceAtLeast(1),
+            durationSecs = when {
+                updated.durationSecs > 0 -> updated.durationSecs
+                existingTarget != null && existingTarget.durationSecs > 0 -> existingTarget.durationSecs
+                else -> prevEntry.durationSecs
+            },
+        )
+        val remaining = withoutPrev.filterNot { it.id == resolvedId }
+        return (listOf(merged) + remaining).take(maxItems) to resolvedId
     }
 
     fun encode(items: List<SavedSongRecord>): String {
@@ -330,13 +479,58 @@ object SongCollectionReducer {
     fun decode(raw: String): List<SavedSongRecord> = runCatching {
         val obj = JSONObject(raw)
         val arr = obj.optJSONArray("items") ?: return emptyList()
-        val seen = HashSet<String>(arr.length())
-        buildList(arr.length()) {
-            for (i in 0 until arr.length()) {
-                val item = arr.optJSONObject(i)?.let(SavedSongRecord::fromJson) ?: continue
-                if (seen.add(item.id)) add(item)
+        val out = ArrayList<SavedSongRecord>(arr.length())
+        val byId = HashMap<String, Int>(arr.length())
+        val byTitleBucket = HashMap<String, MutableList<Int>>(arr.length())
+        for (i in 0 until arr.length()) {
+            val item = arr.optJSONObject(i)?.let(SavedSongRecord::fromJson) ?: continue
+            val buckets = canonicalLibraryTitleKeys(item.title, item.artist)
+            var existingIdx = byId[item.id]?.takeIf { idx ->
+                matchesRecord(out[idx], item.id, item.title, item.artist)
+            } ?: -1
+            if (existingIdx < 0) {
+                outer@ for (bucket in buckets) {
+                    val candidates = byTitleBucket[bucket] ?: continue
+                    for (idx in candidates) {
+                        if (matchesRecord(out[idx], item.id, item.title, item.artist)) {
+                            existingIdx = idx
+                            break@outer
+                        }
+                    }
+                }
+            }
+            if (existingIdx >= 0) {
+                val prev = out[existingIdx]
+                val newer = if (item.timestampMs > prev.timestampMs) item else prev
+                val older = if (item.timestampMs > prev.timestampMs) prev else item
+                val merged = newer.copy(
+                    id = prev.id,
+                    artUrl = newer.artUrl.ifBlank { older.artUrl },
+                    album = newer.album.ifBlank { older.album },
+                    albumKey = newer.albumKey.ifBlank { older.albumKey },
+                    entryKey = newer.entryKey.ifBlank { older.entryKey },
+                    externalVideoId = newer.externalVideoId.ifBlank { older.externalVideoId },
+                    albumBrowseId = newer.albumBrowseId.ifBlank { older.albumBrowseId },
+                    timestampMs = maxOf(prev.timestampMs, item.timestampMs),
+                    playCount = prev.playCount.coerceAtLeast(1) + item.playCount.coerceAtLeast(1),
+                    durationSecs = if (newer.durationSecs > 0) newer.durationSecs else older.durationSecs,
+                )
+                out[existingIdx] = merged
+                byId.putIfAbsent(item.id, existingIdx)
+                for (bucket in buckets) {
+                    val list = byTitleBucket.getOrPut(bucket) { ArrayList(2) }
+                    if (existingIdx !in list) list.add(existingIdx)
+                }
+            } else {
+                val newIdx = out.size
+                out.add(item)
+                byId.putIfAbsent(item.id, newIdx)
+                for (bucket in buckets) {
+                    byTitleBucket.getOrPut(bucket) { ArrayList(2) }.add(newIdx)
+                }
             }
         }
+        out
     }.getOrDefault(emptyList())
 }
 

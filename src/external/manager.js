@@ -532,6 +532,7 @@ export function createExternalStreaming({
     saveToPearTube,
     openAcquireStream,
     proxyStream,
+    describeStreamToken: (token) => sessions.describeStreamToken(token),
     close,
     clearCache: async () => {
       sessions.clearPrewarm()

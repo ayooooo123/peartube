@@ -86,6 +86,7 @@ import com.peartube.app.ThumbHash
 import com.peartube.app.TrackMenuTarget
 import com.peartube.app.VideoResumeInfo
 import com.peartube.app.WatchProgress
+import com.peartube.app.SongCollectionReducer
 import com.peartube.app.canonicalSongId
 import com.peartube.app.extractImdbId
 import com.peartube.app.findStartedVideos
@@ -537,10 +538,16 @@ fun HomeScreen(
         // (avoids duplicating the active track already displayed in the floating MiniPlayerDock).
         if (pausedForVideoTrack != null) {
             item(key = "home-resume-music") {
-                val trackId = canonicalSongId(pausedForVideoTrack.title, pausedForVideoTrack.artist, pausedForVideoTrack.key, pausedForVideoTrack.externalVideoId)
+                val trackLiked = SongCollectionReducer.isLiked(
+                    likedSongs,
+                    pausedForVideoTrack.title,
+                    pausedForVideoTrack.artist,
+                    pausedForVideoTrack.key,
+                    pausedForVideoTrack.externalVideoId,
+                )
                 ResumeMusicCard(
                     state = musicState,
-                    liked = trackId in likedIds,
+                    liked = trackLiked,
                     onOpenPlayer = onOpenMusicPlayer,
                     onTogglePlay = { model.music.togglePlayPause() },
                     onToggleLike = { model.toggleLikeTrack(pausedForVideoTrack) },
@@ -605,7 +612,7 @@ fun HomeScreen(
                     title = "Quick Picks",
                     tracks = quickPickTracks,
                     activeTrackId = activeTrackId,
-                    likedIds = likedIds,
+                    likedSongs = likedSongs,
                     loading = musicDiscoverLoading,
                     showMoodPills = false,
                     selectedMood = musicMood,
@@ -668,7 +675,13 @@ fun HomeScreen(
                         itemsIndexed(recentSongs.take(12), key = { _, s -> "rec-${s.id}" }) { idx, song ->
                             RecentSongShelfCard(
                                 song = song,
-                                liked = song.id in likedIds,
+                                liked = SongCollectionReducer.isLiked(
+                                    likedSongs,
+                                    song.title,
+                                    song.artist,
+                                    song.entryKey,
+                                    song.externalVideoId,
+                                ),
                                 isPlaying = song.id == activeTrackId,
                                 onPlay = {
                                     model.playSavedSongsList(

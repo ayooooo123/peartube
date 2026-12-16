@@ -423,6 +423,154 @@ class ExternalDiscoveryApiTest {
         )
         assertEquals(-1L, untypedNative.stream?.contentLength)
 
+        // VISIONOS 1.04 request spec matches NewPipe v0.27.1 wire format and appends &cpn=.
+        val visionReq = Youtube.buildVisionOsPlayerRequest(
+            videoId = "VQH8ZTgna3Q",
+            visitorData = "CgtVISITOR99",
+            cpnOverride = "AbCdEfGh12345678",
+            tOverride = "tParam123456",
+        )
+        assertEquals(
+            "https://youtubei.googleapis.com/youtubei/v1/player?prettyPrint=false&t=tParam123456&id=VQH8ZTgna3Q",
+            visionReq.url,
+        )
+        assertEquals(YT_VISIONOS_USER_AGENT, visionReq.headers["User-Agent"])
+        assertEquals("2", visionReq.headers["X-Goog-Api-Format-Version"])
+        assertEquals(null, visionReq.headers["X-YouTube-Client-Name"])
+        val visionBody = JSONObject(visionReq.body)
+        assertEquals("AbCdEfGh12345678", visionBody.optString("cpn"))
+        val visionClient = visionBody.getJSONObject("context").getJSONObject("client")
+        assertEquals("1.04", visionClient.optString("clientVersion"))
+        assertEquals("WATCH", visionClient.optString("clientScreen"))
+        assertEquals("MOBILE", visionClient.optString("platform"))
+        assertEquals("26.6.0.23O770", visionClient.optString("osVersion"))
+        assertEquals("CgtVISITOR99", visionClient.optString("visitorData"))
+
+        val withCpn = Youtube.parseYouTubeAudioStream(
+            payload,
+            "abc123XYZ89",
+            cpn = "AbCdEfGh12345678",
+        )
+        assertEquals("https://rr1.googlevideo.com/aac128?cpn=AbCdEfGh12345678", withCpn?.streamUrl)
+        assertEquals(
+            "https://cdn.example/videoplayback?itag=140",
+            Youtube.appendCpnToUrl("https://cdn.example/videoplayback?itag=140", "AbCdEfGh12345678"),
+        )
+        assertEquals(
+            "http://127.0.0.1:8080/yt-360.mp4",
+            Youtube.appendCpnToUrl("http://127.0.0.1:8080/yt-360.mp4", "AbCdEfGh12345678"),
+        )
+
+        // HLS manifest fallback when VISIONOS returns hlsManifestUrl without direct adaptive URLs.
+        val hlsPayload = JSONObject()
+            .put("playabilityStatus", JSONObject().put("status", "OK"))
+            .put("videoDetails", JSONObject().put("lengthSeconds", "201"))
+            .put(
+                "streamingData",
+                JSONObject()
+                    .put("adaptiveFormats", JSONArray())
+                    .put(
+                        "hlsManifestUrl",
+                        "https://manifest.googlevideo.com/api/manifest/hls_variant/id/VQH8ZTgna3Q/file/index.m3u8",
+                    ),
+            )
+            .toString()
+        val hlsResolved = ExternalDiscoveryApi.parseYouTubeAudioStream(hlsPayload, "VQH8ZTgna3Q")
+        assertNotNull(hlsResolved)
+        assertEquals(true, hlsResolved?.isHls)
+        assertEquals("audio/mp4", hlsResolved?.contentType)
+        assertEquals(201_000L, hlsResolved?.durationMs)
+        assertEquals(-1L, hlsResolved?.contentLength)
+
+        // Direct streams from later ladder clients must win over an HLS-only VISIONOS response,
+        // while VISIONOS HLS is still returned when no client yields a direct stream.
+        val seenLadderClients = mutableListOf<String>()
+        val directWins = kotlinx.coroutines.runBlocking {
+            Youtube.tryYouTubeAudioPlayerLadder("VQH8ZTgna3Q", "CgtVISITOR99") { req ->
+                val clientName = JSONObject(req.body)
+                    .optJSONObject("context")
+                    ?.optJSONObject("client")
+                    ?.optString("clientName")
+                    .orEmpty()
+                seenLadderClients.add(clientName)
+                when (clientName) {
+                    "VISIONOS" -> hlsPayload
+                    "ANDROID" -> payload
+                    else -> null
+                }
+            }
+        }
+        assertEquals(listOf("VISIONOS", "ANDROID"), seenLadderClients)
+        assertEquals(false, directWins.first.stream?.isHls)
+        assertEquals("https://rr1.googlevideo.com/aac128", directWins.first.stream?.streamUrl)
+
+        val hlsFallbackWins = kotlinx.coroutines.runBlocking {
+            Youtube.tryYouTubeAudioPlayerLadder("VQH8ZTgna3Q", "CgtVISITOR99") { req ->
+                val clientName = JSONObject(req.body)
+                    .optJSONObject("context")
+                    ?.optJSONObject("client")
+                    ?.optString("clientName")
+                    .orEmpty()
+                if (clientName == "VISIONOS") hlsPayload else null
+            }
+        }
+        assertEquals(true, hlsFallbackWins.first.stream?.isHls)
+        assertEquals(
+            "https://manifest.googlevideo.com/api/manifest/hls_variant/id/VQH8ZTgna3Q/file/index.m3u8",
+            hlsFallbackWins.first.stream?.streamUrl,
+        )
+
+        // Live HLS manifests must not be returned as cacheable VOD audio streams.
+        val liveHlsPayload = JSONObject()
+            .put("playabilityStatus", JSONObject().put("status", "OK"))
+            .put("videoDetails", JSONObject().put("isLive", true).put("lengthSeconds", "0"))
+            .put(
+                "streamingData",
+                JSONObject()
+                    .put("adaptiveFormats", JSONArray())
+                    .put(
+                        "hlsManifestUrl",
+                        "https://manifest.googlevideo.com/api/manifest/hls_variant/id/liveVid1234/file/index.m3u8",
+                    ),
+            )
+            .toString()
+        assertEquals(null, ExternalDiscoveryApi.parseYouTubeAudioStream(liveHlsPayload, "liveVid1234"))
+
+        // Cumulative probe budget must reserve time inside an outer deadline so slow subsequent
+        // clients never cause the outer timeout to cancel and discard a usable VISIONOS HLS result.
+        val outerTimeoutMs = 200L
+        val delayedHlsPreserved = kotlinx.coroutines.runBlocking {
+            val deadlineMs = System.currentTimeMillis() + outerTimeoutMs
+            kotlinx.coroutines.withTimeoutOrNull(outerTimeoutMs) {
+                Youtube.tryYouTubeAudioPlayerLadder(
+                    cleanId = "VQH8ZTgna3Q",
+                    initialVisitor = "CgtVISITOR99",
+                    directFallbackTimeoutMs = 150L,
+                    deadlineMs = deadlineMs,
+                    hlsReserveMs = 60L,
+                ) { req ->
+                    val clientName = JSONObject(req.body)
+                        .optJSONObject("context")
+                        ?.optJSONObject("client")
+                        ?.optString("clientName")
+                        .orEmpty()
+                    if (clientName == "VISIONOS") {
+                        kotlinx.coroutines.delay(50L)
+                        hlsPayload
+                    } else {
+                        kotlinx.coroutines.delay(120L)
+                        payload
+                    }
+                }
+            }
+        }
+        assertNotNull(delayedHlsPreserved)
+        assertEquals(true, delayedHlsPreserved!!.first.stream?.isHls)
+        assertEquals(
+            "https://manifest.googlevideo.com/api/manifest/hls_variant/id/VQH8ZTgna3Q/file/index.m3u8",
+            delayedHlsPreserved.first.stream?.streamUrl,
+        )
+
         // Merging resolved stream fields must preserve concurrent album enrichment and clear stale size.
         val enrichedTrack = TrackItem(
             entry = Entry(
@@ -1569,5 +1717,82 @@ class ExternalDiscoveryApiTest {
         assertEquals("MPREb_shutTheMindUp", releases[0].browseId)
         assertEquals("Shut The Mind Up", releases[0].title)
         assertEquals("2020", releases[0].year)
+    }
+
+    // Loaded by name: CI proof runs this file against the base revision, where only an assertion failure proves the bug.
+    private object ByName {
+        fun call(target: Any, name: String, vararg args: Any?): Any? {
+            val method = target.javaClass.declaredMethods.firstOrNull {
+                !it.isSynthetic && it.parameterCount == args.size && (it.name == name || it.name.startsWith("$name$"))
+            }
+            assertNotNull("${target.javaClass.simpleName}.$name exists", method)
+            method!!.isAccessible = true
+            return try {
+                method.invoke(target, *args)
+            } catch (e: java.lang.reflect.InvocationTargetException) {
+                throw e.targetException
+            }
+        }
+
+        fun get(target: Any, property: String): Any? = call(target, "get" + property.replaceFirstChar { it.uppercase() })
+    }
+
+    private data class PlayerRequest(val url: String, val headers: Map<String, String>, val body: String)
+
+    private object Youtube {
+        @Suppress("UNCHECKED_CAST")
+        private fun request(spec: Any) = PlayerRequest(
+            url = ByName.get(spec, "url") as String,
+            headers = ByName.get(spec, "headers") as Map<String, String>,
+            body = ByName.get(spec, "body") as String,
+        )
+
+        fun buildVisionOsPlayerRequest(
+            videoId: String,
+            visitorData: String,
+            cpnOverride: String = "",
+            tOverride: String = "",
+        ): PlayerRequest {
+            val profile = ByName.get(ExternalDiscoveryApi, "ytVisionOsClientProfile")
+            val spec = ByName.call(
+                ExternalDiscoveryApi, "buildYouTubePlayerRequest", videoId, profile, visitorData, cpnOverride, tOverride,
+            )
+            return request(spec!!)
+        }
+
+        fun parseYouTubeAudioStream(
+            body: String,
+            videoId: String,
+            userAgent: String = YT_VISIONOS_USER_AGENT,
+            cpn: String = "",
+        ): ResolvedAudioStream? =
+            ByName.call(ExternalDiscoveryApi, "parseYouTubeAudioStream", body, videoId, userAgent, cpn) as ResolvedAudioStream?
+
+        fun appendCpnToUrl(rawUrl: String, cpn: String): String =
+            ByName.call(ExternalDiscoveryApi, "appendCpnToUrl", rawUrl, cpn) as String
+
+        suspend fun tryYouTubeAudioPlayerLadder(
+            cleanId: String,
+            initialVisitor: String,
+            directFallbackTimeoutMs: Long = 3_500L,
+            deadlineMs: Long = System.currentTimeMillis() + ExternalDiscoveryApi.RESOLVE_AUDIO_TIMEOUT_MS,
+            hlsReserveMs: Long = 1_000L,
+            fetchPlayer: suspend (PlayerRequest) -> String?,
+        ): Pair<AudioStreamResolveOutcome, String> {
+            val fetchSpec: suspend (Any) -> String? = { spec -> fetchPlayer(request(spec)) }
+            return kotlin.coroutines.intrinsics.suspendCoroutineUninterceptedOrReturn<Pair<AudioStreamResolveOutcome, String>> { cont ->
+                ByName.call(
+                    ExternalDiscoveryApi,
+                    "tryYouTubeAudioPlayerLadder",
+                    cleanId,
+                    initialVisitor,
+                    directFallbackTimeoutMs,
+                    deadlineMs,
+                    hlsReserveMs,
+                    fetchSpec,
+                    cont,
+                )
+            }
+        }
     }
 }

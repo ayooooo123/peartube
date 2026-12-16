@@ -163,4 +163,42 @@ class ChromecastStreamSelectorTest {
         assertEquals("aac", obj.getString("acodec"))
         assertTrue(obj.getBoolean("hls"))
     }
+
+    @Test
+    fun buildChromecastFormatsJsonNormalizesAbsoluteLoopbackRelayUrls() {
+        val qualities = listOf(
+            VideoQualityOption(
+                id = "720p",
+                height = 720,
+                codec = "mp4",
+                streamUrl = "http://127.0.0.1:8174/v1/discover/stream/aaa?t=1",
+                directUrl = "http://127.0.0.1:8174/v1/external/stream/bbb",
+            ),
+        )
+        val fmts = ChromecastStreamSelector.buildChromecastFormatsJson(qualities) { it }
+        assertEquals(1, fmts.length())
+        val obj = fmts.getJSONObject(0)
+        assertEquals("/v1/discover/stream/aaa?t=1", obj.getString("url"))
+        assertFalse(obj.has("directUrl"))
+        assertEquals(
+            "/v1/external/stream/abc",
+            ByName.call(ChromecastStreamSelector, "normalizeLocalRelayUrl", "http://[::1]:8174/v1/external/stream/abc"),
+        )
+    }
+
+    // Loaded by name: CI proof runs this file against the base revision, where only an assertion failure proves the bug.
+    private object ByName {
+        fun call(target: Any, name: String, vararg args: Any?): Any? {
+            val method = target.javaClass.declaredMethods.firstOrNull {
+                !it.isSynthetic && it.parameterCount == args.size && (it.name == name || it.name.startsWith("$name$"))
+            }
+            assertNotNull("${target.javaClass.simpleName}.$name exists", method)
+            method!!.isAccessible = true
+            return try {
+                method.invoke(target, *args)
+            } catch (e: java.lang.reflect.InvocationTargetException) {
+                throw e.targetException
+            }
+        }
+    }
 }

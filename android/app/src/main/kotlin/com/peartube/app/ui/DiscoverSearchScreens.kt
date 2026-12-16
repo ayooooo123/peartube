@@ -133,6 +133,8 @@ import com.peartube.app.TrackMenuTarget
 import com.peartube.app.TrackRow
 import com.peartube.app.VideoQueueItem
 import com.peartube.app.YouTubeCandidate
+import com.peartube.app.SongCollectionReducer
+import com.peartube.app.TrackMatchVerifier
 import com.peartube.app.canonicalSongId
 import com.peartube.app.findIn
 import com.peartube.app.fold
@@ -831,6 +833,7 @@ fun DiscoverScreen(
                                             album = song.album,
                                             artUrl = song.artUrl,
                                             sourceLabel = "Streaming",
+                                            durationSecs = song.durationSecs,
                                         )
                                     },
                                     onGet = { model.openSearchFor("${song.artist} ${song.title}", askRelays = true) },
@@ -3808,7 +3811,7 @@ fun SearchScreen(
 
     // Live debounced pre-flight spellcheck + Music + Movies & TV + Creators + Videos (YouTube/Rumble/Odysee/PeerTube)
     LaunchedEffect(trimmed, isLink, skipSpellCheckQuery) {
-        if (isLink || trimmed.length < 2) {
+        if (isLink || trimmed.isEmpty()) {
             effectiveQuery = trimmed
             correctedFrom = null
             dispatchedQuery = ""
@@ -3832,18 +3835,25 @@ fun SearchScreen(
             correctedFrom = if (fixed != null) trimmed else null
 
             model.searchMusicCatalog(activeQ)
-            model.searchExternalCatalog(activeQ)
-            model.searchCreatorSuggestions(activeQ)
-            if (activeQ.startsWith("tt", ignoreCase = true) || activeQ.startsWith("imdb:", ignoreCase = true)) {
-                model.searchUnifiedExternal(activeQ)
-            } else if (activeQ.length >= 2) {
-                model.searchExternalVideoSources(activeQ)
+            if (activeQ.length >= 2) {
+                model.searchExternalCatalog(activeQ)
+                model.searchCreatorSuggestions(activeQ)
+                if (activeQ.startsWith("tt", ignoreCase = true) || activeQ.startsWith("imdb:", ignoreCase = true)) {
+                    model.searchUnifiedExternal(activeQ)
+                } else {
+                    model.searchExternalVideoSources(activeQ)
+                }
+            } else {
+                model.clearCreatorSuggestions()
+                model.searchExternalCatalog("")
+                model.searchUnifiedExternal("")
+                model.clearSearchExternalVideos()
             }
             dispatchedQuery = trimmed
         }
     }
 
-    val searchDispatchPending = !isLink && trimmed.length >= 2 && dispatchedQuery != trimmed
+    val searchDispatchPending = !isLink && trimmed.isNotEmpty() && dispatchedQuery != trimmed
 
     val activeQuery = if (effectiveQuery.isNotBlank() && (correctedFrom == null || correctedFrom.equals(trimmed, ignoreCase = true))) {
         effectiveQuery
@@ -3896,16 +3906,15 @@ fun SearchScreen(
 
     val libraryCount = matchedFilms.size + matchedAlbums.size + matchedTracks.size + matchedClips.size
     val hasLibraryHits = libraryCount > 0
-    val ownedTrackSignatures = remember(catalog.allTracks) {
-        catalog.allTracks.map { "${fold(it.artist)}|${fold(it.name)}" }.toHashSet()
-    }
+    fun isSongInLibrary(song: com.peartube.app.YtmSongItem): Boolean =
+        catalog.containsMatchingTrack(song.title, song.artist)
     val musicCatalogMatch = rawYtmSearch.query.equals(activeQuery, ignoreCase = true)
     val musicResult = remember(rawYtmSearch, musicCatalogMatch, activeQuery) {
         if (musicCatalogMatch) SearchRanking.rankMusicResult(activeQuery, rawYtmSearch)
         else com.peartube.app.YtmSearchResult(activeQuery)
     }
     val musicCount = musicResult.totalCount
-    val musicBusy = activeQuery.length >= 2 && !activeQuery.startsWith("@") && !isLink && ytmSearchBusy
+    val musicBusy = activeQuery.isNotEmpty() && !activeQuery.startsWith("@") && !isLink && ytmSearchBusy
 
     // Merge multi-platform creators (Rumble, Odysee, PeerTube, YouTube from /v1/discover/browse)
     // with YouTube typeahead & local swarm channels so official Rumble/Odysee/PeerTube creators rank natively.
@@ -4529,7 +4538,7 @@ fun SearchScreen(
                             }
                             val catalogItems = rankedCatalogItems
                             val showCatalogPreview = activeQuery.length >= 2 && !activeQuery.startsWith("@") && (catalogItems.isNotEmpty() || catalogBusy)
-                            val showMusicPreview = activeQuery.length >= 2 && !activeQuery.startsWith("@") && (musicCount > 0 || musicBusy)
+                            val showMusicPreview = activeQuery.isNotEmpty() && !activeQuery.startsWith("@") && (musicCount > 0 || musicBusy)
                             val showCreatorsPreview = activeQuery.length >= 2 && (
                                 activeQuery.startsWith("@") ||
                                     creatorSuggestions.isNotEmpty() ||
@@ -4788,9 +4797,14 @@ fun SearchScreen(
                                                     ) {
                                                         val previewSongs = musicResult.songs.take(4)
                                                         previewSongs.forEachIndexed { idx, song ->
-                                                            val inLib = "${fold(song.artist)}|${fold(song.title)}" in ownedTrackSignatures
-                                                            val songId = canonicalSongId(song.title, song.artist, externalVideoId = song.videoId)
+                                                            val inLib = isSongInLibrary(song)
                                                             val isActive = isMatchingExternalTrack(musicState.currentTrack, song)
+                                                            val songLiked = SongCollectionReducer.isLiked(
+                                                                likedSongs,
+                                                                song.title,
+                                                                song.artist,
+                                                                externalVideoId = song.videoId,
+                                                            )
                                                             YtmSongListRow(
                                                                 song = song,
                                                                 indexLabel = null,
@@ -4798,7 +4812,7 @@ fun SearchScreen(
                                                                 isActive = isActive,
                                                                 isBuffering = isActive && musicState.buffering && musicState.playing,
                                                                 isPlaying = isActive && musicState.playing,
-                                                                liked = songId in likedIds,
+                                                                liked = songLiked,
                                                                 onToggleLike = { model.toggleLikeYtmSong(song) },
                                                                 onPlay = {
                                                                     focusManager.clearFocus()
@@ -5208,8 +5222,8 @@ fun SearchScreen(
                             } else if (noTopResultsYet) {
                                 item(key = "top-empty-all") {
                                     Text(
-                                        text = if (activeQuery.length < 2) {
-                                            "Type at least two characters to search."
+                                        text = if (activeQuery.isEmpty()) {
+                                            "Type to search."
                                         } else {
                                             "No results found for \"$activeQuery\"."
                                         },
@@ -5411,9 +5425,14 @@ fun SearchScreen(
                                         SectionHeader(title = "Songs")
                                     }
                                     itemsIndexed(musicResult.songs, key = { idx, s -> "ms-song-$idx-${s.videoId}" }) { idx, song ->
-                                        val inLib = "${fold(song.artist)}|${fold(song.title)}" in ownedTrackSignatures
-                                        val songId = canonicalSongId(song.title, song.artist, externalVideoId = song.videoId)
+                                        val inLib = isSongInLibrary(song)
                                         val isActive = isMatchingExternalTrack(musicState.currentTrack, song)
+                                        val songLiked = SongCollectionReducer.isLiked(
+                                            likedSongs,
+                                            song.title,
+                                            song.artist,
+                                            externalVideoId = song.videoId,
+                                        )
                                         YtmSongListRow(
                                             song = song,
                                             indexLabel = null,
@@ -5421,7 +5440,7 @@ fun SearchScreen(
                                             isActive = isActive,
                                             isBuffering = isActive && musicState.buffering && musicState.playing,
                                             isPlaying = isActive && musicState.playing,
-                                            liked = songId in likedIds,
+                                            liked = songLiked,
                                             onToggleLike = { model.toggleLikeYtmSong(song) },
                                             onPlay = {
                                                 focusManager.clearFocus()

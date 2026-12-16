@@ -149,8 +149,8 @@ internal fun streamSaveLookupKeys(
     if (trackKey.isNotBlank()) keys.add(trackKey)
     val cleanVid = videoId.trim()
     if (cleanVid.isNotBlank()) keys.add("ytv:$cleanVid")
-    val sig = "${fold(artist)}|${fold(title)}"
-    if (sig != "|") keys.add("sig:$sig")
+    val canonicalId = canonicalSongId(title = title, artist = artist)
+    if (canonicalId.startsWith("sig:")) keys.add(canonicalId)
     return keys
 }
 
@@ -165,8 +165,17 @@ internal fun resolveStreamSaveState(
     if (!track.isExternalStream) return StreamSaveState.Saved
     val keys = streamSaveLookupKeys(track.key, track.externalVideoId, track.artist, track.title)
     if (keys.any { it in savedKeys }) return StreamSaveState.Saved
-    val sig = "${fold(track.artist)}|${fold(track.title)}"
-    if (sig != "|" && catalog.allTracks.any { "${fold(it.artist)}|${fold(it.name)}" == sig }) {
+    if (track.artist.isNotBlank() &&
+        track.title.isNotBlank() &&
+        catalog.candidateTracksForTitle(track.title, track.artist).any { row ->
+            TrackIdentityMatcher.evaluateMatch(
+                targetArtist = track.artist,
+                targetTitle = track.title,
+                candArtist = row.artist,
+                candTitle = row.name,
+            ) == true
+        }
+    ) {
         return StreamSaveState.Saved
     }
     val jobsById = jobs.associateBy { it.jobId }
@@ -1293,6 +1302,7 @@ class AppModel(private val app: Application) {
     private val recentSongsStore = SongCollectionFileStore(File(dataDir, "recent-songs.json"))
     val recentSongs = MutableStateFlow(recentSongsStore.load())
     private var lastRecordedRecentTrackId: String = ""
+    private var lastRecordedRecentTrackKey: String = ""
     val onboardingCompleted = MutableStateFlow(
         loadOnboardingCompleted() || settings.value.hasSources || watchHistory.value.isNotEmpty() || vaultStatus.value.configured,
     )
@@ -1570,15 +1580,34 @@ class AppModel(private val app: Application) {
     val musicState: StateFlow<MusicState> = music.state
 
     private fun recordRecentFromSnapshot(snapshot: MusicState) {
-        val track = snapshot.currentTrack ?: return
+        val track = snapshot.currentTrack
+        if (track == null || !snapshot.hasQueue || snapshot.finished) {
+            lastRecordedRecentTrackKey = ""
+            lastRecordedRecentTrackId = ""
+            return
+        }
+        if (!snapshot.playbackStarted) return
         if (!snapshot.playing && snapshot.positionMs <= 0L) return
         if (snapshot.sourceLabel == GLOBAL_RADIO_SOURCE_LABEL) {
             recordGlobalRadioPlayed(track)
         }
         val record = SavedSongRecord.fromTrackItem(track) ?: return
-        if (record.id == lastRecordedRecentTrackId) return
-        lastRecordedRecentTrackId = record.id
-        val updated = SongCollectionReducer.recordRecent(recentSongs.value, record)
+        val instanceKey = "${snapshot.playbackInstanceId}#${track.key}#${snapshot.index}"
+        val updated = if (instanceKey == lastRecordedRecentTrackKey) {
+            if (record.id == lastRecordedRecentTrackId) return
+            val (nextList, nextId) = SongCollectionReducer.updateRecentMetadata(
+                recentSongs.value,
+                previousId = lastRecordedRecentTrackId,
+                updated = record,
+            )
+            lastRecordedRecentTrackId = nextId
+            nextList
+        } else {
+            lastRecordedRecentTrackKey = instanceKey
+            val nextList = SongCollectionReducer.recordRecent(recentSongs.value, record)
+            lastRecordedRecentTrackId = nextList.firstOrNull()?.id ?: record.id
+            nextList
+        }
         recentSongs.value = updated
         refreshGlobalRadioSubtitle()
         scope.launch(Dispatchers.IO) {
@@ -3821,21 +3850,24 @@ class AppModel(private val app: Application) {
         streamSource: String,
     ): List<TrackItem> {
         if (radioPicks.isEmpty()) return emptyList()
-        val libraryTracks = catalog.value.allTracks.filter { isPlayableMusicEntry(it.entry) }
-        val byArtistTitle = HashMap<String, TrackRow>(libraryTracks.size)
-        for (row in libraryTracks) {
-            val sig = "${fold(row.artist)}|${fold(row.name)}"
-            if (sig != "|" && !byArtistTitle.containsKey(sig)) {
-                byArtistTitle[sig] = row
-            }
-        }
+        val currentCatalog = catalog.value
         val out = ArrayList<TrackItem>(radioPicks.size)
         val seenKeys = HashSet<String>(radioPicks.size)
         for (pick in radioPicks) {
-            val sig = "${fold(pick.artist)}|${fold(pick.title)}"
-            val localMatch = byArtistTitle[sig]
+            val localMatch = if (pick.artist.isNotBlank() && pick.title.isNotBlank()) {
+                currentCatalog.candidateTracksForTitle(pick.title, pick.artist).firstOrNull { row ->
+                    isPlayableMusicEntry(row.entry) && TrackIdentityMatcher.evaluateMatch(
+                        targetArtist = pick.artist,
+                        targetTitle = pick.title,
+                        candArtist = row.artist,
+                        candTitle = row.name,
+                    ) == true
+                }
+            } else {
+                null
+            }
             val item = if (localMatch != null) {
-                trackItemFromRow(localMatch)
+                trackItemFromRow(localMatch, expectedDurationSec = pick.durationSecs.coerceAtLeast(0))
             } else {
                 val itemSeed = sleeveHash("${pick.artist}|${pick.album}|${pick.title}|${pick.videoId}")
                 val hue = ((itemSeed % 360L).toInt() + 360) % 360
@@ -3974,7 +4006,7 @@ class AppModel(private val app: Application) {
         }
     }
 
-    private fun trackItemFromRow(row: TrackRow): TrackItem = TrackItem(
+    private fun trackItemFromRow(row: TrackRow, expectedDurationSec: Int = 0): TrackItem = TrackItem(
         entry = row.entry,
         title = row.name,
         artist = row.artist,
@@ -3985,13 +4017,14 @@ class AppModel(private val app: Application) {
         trackNo = row.number,
         disc = row.item.season,
         track = row.item.episode,
+        expectedDurationSec = expectedDurationSec.coerceAtLeast(0),
     )
 
     fun searchMusicCatalog(rawQuery: String) {
         val q = rawQuery.trim()
         ytmSearchJob?.cancel()
         val seq = ++ytmSearchSeq
-        if (q.length < 2 || q.startsWith("@") || isSearchLink(q)) {
+        if (q.isEmpty() || q.startsWith("@") || isSearchLink(q)) {
             ytmSearch.value = YtmSearchResult("")
             ytmSearchBusy.value = false
             return
@@ -4049,19 +4082,22 @@ class AppModel(private val app: Application) {
         shuffleOn: Boolean? = null,
     ) {
         if (songs.isEmpty()) return
-        val libraryTracks = catalog.value.allTracks.filter { isPlayableMusicEntry(it.entry) }
-        val byArtistTitle = HashMap<String, TrackRow>(libraryTracks.size)
-        for (row in libraryTracks) {
-            val sig = "${fold(row.artist)}|${fold(row.name)}"
-            if (sig != "|" && !byArtistTitle.containsKey(sig)) {
-                byArtistTitle[sig] = row
-            }
-        }
+        val currentCatalog = catalog.value
         val items = songs.mapIndexed { idx, song ->
-            val sig = "${fold(song.artist)}|${fold(song.title)}"
-            val localMatch = byArtistTitle[sig]
+            val localMatch = if (song.artist.isNotBlank() && song.title.isNotBlank()) {
+                currentCatalog.candidateTracksForTitle(song.title, song.artist).firstOrNull { row ->
+                    isPlayableMusicEntry(row.entry) && TrackIdentityMatcher.evaluateMatch(
+                        targetArtist = song.artist,
+                        targetTitle = song.title,
+                        candArtist = row.artist,
+                        candTitle = row.name,
+                    ) == true
+                }
+            } else {
+                null
+            }
             if (localMatch != null) {
-                trackItemFromRow(localMatch)
+                trackItemFromRow(localMatch, expectedDurationSec = song.durationSecs.coerceAtLeast(0))
             } else {
                 val seed = sleeveHash("${song.artist}|${song.album}|${song.title}|${song.videoId}")
                 val hue = ((seed % 360L).toInt() + 360) % 360
@@ -4099,7 +4135,7 @@ class AppModel(private val app: Application) {
                     externalSaveUrl = song.videoId.takeIf { it.isNotBlank() }?.let { "https://www.youtube.com/watch?v=$it" },
                     externalSaveKind = if (song.videoId.isNotBlank()) "youtube" else null,
                     externalVideoId = song.videoId,
-                    expectedDurationSec = song.durationSecs,
+                    expectedDurationSec = song.durationSecs.coerceAtLeast(0),
                 )
             }
         }
@@ -4333,6 +4369,7 @@ class AppModel(private val app: Application) {
         artUrl: String = "",
         videoId: String? = null,
         sourceLabel: String = "Streaming",
+        durationSecs: Int = 0,
     ) {
         val extKey = "ext:$id"
         if (music.state.value.currentTrack?.key == extKey) {
@@ -4374,6 +4411,7 @@ class AppModel(private val app: Application) {
             externalSaveUrl = videoId?.trim()?.takeIf { it.isNotEmpty() }?.let { "https://www.youtube.com/watch?v=$it" },
             externalSaveKind = "youtube",
             externalVideoId = videoId?.trim().orEmpty(),
+            expectedDurationSec = durationSecs.coerceAtLeast(0),
         )
         music.playTrackList(listOf(track), 0, cleanSource, shuffleOn = false)
         if (cleanAlbum.isBlank()) {
@@ -4573,7 +4611,9 @@ class AppModel(private val app: Application) {
     ): Result<AcquireJob>? {
         val cleanId = videoId.trim()
         if (cleanId.length != 11) return null
-        val resolved = ExternalDiscoveryApi.resolveYouTubeAudioStream(cleanId) ?: return null
+        val resolved = ExternalDiscoveryApi.resolveYouTubeAudioStream(cleanId)
+            ?.takeIf { !it.isHls }
+            ?: return null
         val cleanTitle = title.trim().ifBlank { "Track" }
         val cleanArtist = artist.trim().ifBlank { "YouTube" }
         val cleanAlbum = album.trim().ifBlank { cleanTitle }
@@ -4913,7 +4953,7 @@ class AppModel(private val app: Application) {
             entryKey = track.entry.key,
             title = castTitle,
             startPositionMs = startPositionMs.coerceAtLeast(0L),
-            streamUrl = if (isLibrary) "" else track.entry.streamUrl.trim(),
+            streamUrl = if (isLibrary) "" else MusicPlayerController.sanitizePersistedStreamUrl(track),
             id = castId,
             size = track.entry.size,
             entry = track.entry,
@@ -5233,11 +5273,20 @@ class AppModel(private val app: Application) {
                 fun toAbs(raw: String): String =
                     if (raw.startsWith("/")) "$apiBase$raw" else raw
 
+                fun toCastUrl(raw: String): String {
+                    val normalized = ChromecastStreamSelector.normalizeLocalRelayUrl(raw)
+                    if (normalized.isEmpty() || normalized.startsWith("/")) return normalized
+                    return toAbs(normalized)
+                }
+
                 fun buildPlayPayload(
                     mediaUrl: String,
                     title: String,
                     startMs: Long,
                     qualities: List<VideoQualityOption> = emptyList(),
+                    libraryKey: String = "",
+                    candidate: ExternalCandidate? = null,
+                    filename: String = "",
                 ): JSONObject {
                     val payload = JSONObject()
                         .put("deviceId", device.id)
@@ -5249,11 +5298,38 @@ class AppModel(private val app: Application) {
                         .put("currentTime", startMs.coerceAtLeast(0L) / 1000.0)
                         .put("autoplay", false)
                         .put("autoTranscode", false)
+                        .put("audioOnly", target.isAudio)
                     if (mediaUrl.isNotBlank()) {
-                        payload.put("url", toAbs(mediaUrl))
+                        payload.put("url", toCastUrl(mediaUrl))
+                    } else if (libraryKey.isNotBlank()) {
+                        payload.put("key", libraryKey)
+                    }
+                    if (candidate != null || filename.isNotBlank()) {
+                        val effectiveCand = candidate?.let {
+                            if (filename.isNotBlank() && it.filename.isBlank()) it.copy(filename = filename) else it
+                        }
+                        val container = effectiveCand?.let { ChromecastStreamSelector.inferContainer(it) }
+                            ?.ifBlank { "" }
+                            ?: when {
+                                filename.endsWith(".mp4", true) || filename.endsWith(".m4v", true) -> "mp4"
+                                filename.endsWith(".webm", true) -> "webm"
+                                filename.endsWith(".mkv", true) -> "mkv"
+                                filename.endsWith(".ts", true) || filename.endsWith(".m3u8", true) -> "ts"
+                                else -> ""
+                            }
+                        val vcodec = effectiveCand?.let { ChromecastStreamSelector.inferVideoCodec(it) }.orEmpty()
+                        val acodec = effectiveCand?.let { ChromecastStreamSelector.inferAudioCodec(it) }.orEmpty()
+                        val height = effectiveCand?.let { ChromecastStreamSelector.extractHeight(it) } ?: 0
+                        if (container.isNotBlank()) {
+                            payload.put("container", if (container == "hls") "ts" else container)
+                            if (container == "hls") payload.put("hls", true)
+                        }
+                        if (vcodec.isNotBlank()) payload.put("video", vcodec)
+                        if (acodec.isNotBlank()) payload.put("audio", acodec)
+                        if (height > 0) payload.put("height", height)
                     }
                     if (qualities.isNotEmpty()) {
-                        val fmts = ChromecastStreamSelector.buildChromecastFormatsJson(qualities, ::toAbs)
+                        val fmts = ChromecastStreamSelector.buildChromecastFormatsJson(qualities, ::toCastUrl)
                         if (fmts.length() > 0) {
                             payload.put("formats", fmts)
                         }
@@ -5323,6 +5399,8 @@ class AppModel(private val app: Application) {
                             mediaUrl = resolvedUrl,
                             title = target.title,
                             startMs = target.startPositionMs,
+                            candidate = playResult.candidate ?: cand,
+                            filename = playResult.filename,
                         )
                         val castRes = loopbackApi.chromecastPlay(payload)
                         if (castRes.isSuccess) {
@@ -5362,7 +5440,13 @@ class AppModel(private val app: Application) {
                     if (playResult != null) {
                         val resolvedUrl = playResult.streamUrl.ifBlank { playResult.directUrl }
                         val castRes = loopbackApi.chromecastPlay(
-                            buildPlayPayload(resolvedUrl, target.title, target.startPositionMs),
+                            buildPlayPayload(
+                                mediaUrl = resolvedUrl,
+                                title = target.title,
+                                startMs = target.startPositionMs,
+                                candidate = playResult.candidate ?: explicitCand,
+                                filename = playResult.filename,
+                            ),
                         )
                         if (castRes.isSuccess) {
                             castRes.getOrNull()?.let { onCastSuccess(it) }
@@ -5408,21 +5492,75 @@ class AppModel(private val app: Application) {
                 }
 
                 // Path 3: Direct library / YouTube / Rumble / already-playing stream.
-                var mediaUrl = target.streamUrl.trim()
-                if (mediaUrl.isBlank() && target.entryKey.isNotBlank()) {
-                    mediaUrl = "$apiBase/v1/blob?key=${Uri.encode(target.entryKey)}"
-                } else if (mediaUrl.startsWith("/")) {
-                    mediaUrl = "$apiBase$mediaUrl"
+                var mediaUrl = if (target.musicTrack != null && target.musicTrack.isExternalStream) {
+                    val mTrack = target.musicTrack
+                    val persisted = MusicPlayerController.sanitizePersistedStreamUrl(mTrack)
+                        .takeIf { it.isNotBlank() && !ExternalImageCache.isLoopbackUrl(it) }
+                    if (persisted != null) {
+                        persisted
+                    } else {
+                        val directVid = mTrack.externalVideoId.trim().takeIf { it.length == 11 }
+                        val resolvedOutcome = if (directVid == null) {
+                            ExternalDiscoveryApi.resolveBestAudioStreamOutcome(
+                                videoId = mTrack.externalVideoId,
+                                artist = mTrack.artist,
+                                title = mTrack.title,
+                                expectedDurationSec = mTrack.expectedDurationSec,
+                            ).stream
+                        } else {
+                            null
+                        }
+                        val ytVid = directVid ?: resolvedOutcome?.videoId?.trim()?.takeIf { it.length == 11 }
+                        val relayedUrl = if (ytVid != null) {
+                            loopbackApi.discoverWatch(
+                                url = "https://www.youtube.com/watch?v=$ytVid",
+                                quality = "audio",
+                                audioOnly = true,
+                            ).getOrNull()?.let { w ->
+                                // Require an explicit audio quality; never fall back to a video streamUrl.
+                                w.qualities.firstOrNull {
+                                    it.id.equals("audio", ignoreCase = true) && it.streamUrl.isNotBlank()
+                                }?.streamUrl?.trim()?.takeIf { it.isNotBlank() }
+                            }
+                        } else {
+                            null
+                        }
+                        relayedUrl ?: run {
+                            val upstream = resolvedOutcome
+                                ?: ExternalDiscoveryApi.resolveBestAudioStreamOutcome(
+                                    videoId = ytVid.orEmpty(),
+                                    artist = mTrack.artist,
+                                    title = mTrack.title,
+                                    expectedDurationSec = mTrack.expectedDurationSec,
+                                ).stream
+                            upstream
+                                ?.takeIf { !it.isHls && it.streamUrl.isNotBlank() && !ExternalImageCache.isLoopbackUrl(it.streamUrl) }
+                                ?.streamUrl
+                                ?.trim()
+                                .orEmpty()
+                        }
+                    }
+                } else {
+                    target.streamUrl.trim()
+                }
+                if (mediaUrl.isBlank() && target.musicTrack != null && target.musicTrack.isExternalStream) {
+                    chromecastError.value = "Could not resolve audio stream for ${device.name}."
+                    return@launch
                 }
 
+                val isLibraryCast = mediaUrl.isBlank() && target.entryKey.isNotBlank()
                 val watch = externalVideoWatch.value
-                val watchQualities = target.watchQualities.ifEmpty {
-                    watch?.takeIf { w ->
-                        (w.streamUrl.isNotBlank() && mediaUrl.endsWith(w.streamUrl)) ||
-                            (w.title.isNotBlank() && w.title == target.title)
-                    }?.qualities.orEmpty()
+                val watchQualities = if (target.isAudio || isLibraryCast) {
+                    emptyList()
+                } else {
+                    target.watchQualities.ifEmpty {
+                        watch?.takeIf { w ->
+                            (w.streamUrl.isNotBlank() && mediaUrl.endsWith(w.streamUrl)) ||
+                                (w.title.isNotBlank() && w.title == target.title)
+                        }?.qualities.orEmpty()
+                    }
                 }
-                val bestWatchQuality = if (watchQualities.isNotEmpty()) {
+                val bestWatchQuality = if (!target.isAudio && !isLibraryCast && watchQualities.isNotEmpty()) {
                     ChromecastStreamSelector.selectWatchQualityForChromecast(watchQualities, device.profile)
                 } else {
                     null
@@ -5430,7 +5568,7 @@ class AppModel(private val app: Application) {
                 if (bestWatchQuality != null) {
                     val preferredUrl = bestWatchQuality.directUrl.ifBlank { bestWatchQuality.streamUrl }
                     if (preferredUrl.isNotBlank()) {
-                        mediaUrl = toAbs(preferredUrl)
+                        mediaUrl = toCastUrl(preferredUrl)
                     }
                 }
 
@@ -5439,6 +5577,7 @@ class AppModel(private val app: Application) {
                     title = target.title,
                     startMs = target.startPositionMs,
                     qualities = watchQualities,
+                    libraryKey = if (mediaUrl.isBlank()) target.entryKey else "",
                 )
 
                 val castRes = loopbackApi.chromecastPlay(payload)

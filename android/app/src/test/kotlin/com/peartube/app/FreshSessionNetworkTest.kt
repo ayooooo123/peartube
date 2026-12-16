@@ -200,7 +200,8 @@ class FreshSessionNetworkTest {
         val outcome = ExternalDiscoveryApi.resolveYouTubeAudioStreamOutcome("abc123XYZ89")
 
         assertNotNull("Expected a stream after the fresh-session retry", outcome.stream)
-        assertEquals("https://rr1.googlevideo.com/aac128", outcome.stream!!.streamUrl)
+        // The resolver appends a per-playback `cpn` to googlevideo URLs.
+        assertEquals("https://rr1.googlevideo.com/aac128", outcome.stream!!.streamUrl.substringBefore("?cpn="))
         assertEquals(
             "The visitor check must be answered by a fresh session, not surfaced to the user",
             false,

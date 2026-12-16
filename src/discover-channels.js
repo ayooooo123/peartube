@@ -303,7 +303,10 @@ export async function resolveYoutubeChannelIdInnerTube(
   if (direct) return direct[1]
   const vid = extractYoutubeVideoId(s)
   if (vid) {
-    const player = await fetchYoutubeInnerTubePlayer(vid, fetchBytes, { apiBase })
+    const player = await fetchYoutubeInnerTubePlayer(vid, fetchBytes, {
+      apiBase,
+      requireStreams: false
+    })
     const cid = String(player?.videoDetails?.channelId || '').trim()
     if (/^UC[A-Za-z0-9_-]{20,30}$/.test(cid)) return cid
   }

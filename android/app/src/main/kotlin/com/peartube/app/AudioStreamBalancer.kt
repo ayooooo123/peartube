@@ -19,14 +19,26 @@ enum class AudioStreamSource(val id: String, val label: String) {
     companion object {
         fun fromId(id: String): AudioStreamSource? =
             entries.firstOrNull { it.id.equals(id.trim(), ignoreCase = true) }
+
+        /**
+         * Third-party text-search fallback sources that are disabled for original-track
+         * resolution so PearTube never plays a cover, stem, click track, or remix while
+         * claiming to play the original recording.
+         */
+        val DISABLED_FALLBACK_SOURCE_IDS: Set<String> = setOf(
+            BANDCAMP.id,
+            SOUNDCLOUD.id,
+            AUDIUS.id,
+            ODYSEE.id,
+        )
     }
 }
 
 /**
- * Health-tracked multi-source circuit breaker and load balancer for external audio streams.
+ * Health-tracked circuit breaker for external audio streams (YouTube and Home Relay).
  *
  * Prevents hammering YouTube's InnerTube `/player` API when an egress IP is bot-checked,
- * routes around degraded providers automatically, and recovers once cooldowns expire.
+ * routes to the user's configured Home Relay when available, and recovers once cooldowns expire.
  */
 internal object AudioStreamBalancer {
     private data class SourceHealth(
@@ -112,29 +124,6 @@ internal object AudioStreamBalancer {
                 lastReason = reason,
             )
         }
-    }
-
-    /**
-     * Returns fallback non-YouTube audio sources ordered by live health (healthy & proven
-     * sources first, natural quality order Bandcamp -> SoundCloud -> Audius -> Odysee on ties).
-     */
-    fun orderedFallbackSources(
-        excludeSources: Set<AudioStreamSource> = emptySet(),
-        nowMs: Long = System.currentTimeMillis(),
-    ): List<AudioStreamSource> {
-        val base = listOf(
-            AudioStreamSource.BANDCAMP,
-            AudioStreamSource.SOUNDCLOUD,
-            AudioStreamSource.AUDIUS,
-            AudioStreamSource.ODYSEE,
-        )
-        return base
-            .filter { it !in excludeSources && isAvailable(it, nowMs) }
-            .sortedWith(
-                compareBy<AudioStreamSource> { health[it]?.consecutiveFailures ?: 0 }
-                    .thenByDescending { health[it]?.successCount ?: 0L }
-                    .thenBy { base.indexOf(it) },
-            )
     }
 
     fun clearCooldowns() {

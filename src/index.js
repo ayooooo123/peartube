@@ -299,6 +299,7 @@ async function openNode(
   }
 
   ctx.pairing = createDevicePairing(ctx, { claimWithSeed, claimWithMnemonic })
+  ctx.pairing.onChange(ctx.blobs.notePairing)
   undo.push(() => ctx.pairing.close())
   ctx.migrator = createMigrator(ctx)
   await ctx.net.initLan(createLan)
@@ -490,6 +491,7 @@ async function openNode(
     enforceCacheCeiling: ctx.blobs.enforceCacheCeiling,
     gcStorage: ctx.blobs.gcStorage,
     reclaimBlobGarbage: ctx.blobs.reclaimBlobGarbage,
+    beforePairing: ctx.blobs.beforePairing,
     compactClearedRange: ctx.blobs.compactClearedRange,
     storageUsage: ctx.storage.usage,
     storageBreakdown: ctx.storage.breakdown,

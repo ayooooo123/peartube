@@ -10,8 +10,8 @@
 // stallMs, or three times the longest recent gap between blocks, so a slow read that still moves gets more time. A
 // connection that carries cast control stays open, because closing it would end the cast. Each peer gets at most
 // MAX_RESETS resets, and the wait before each one doubles. The log names a peer by a key prefix, never by its address.
-// Hypercore counts a request done when its block arrives, before it verifies and stores the block, so a peer whose
-// blocks wait on a slow disk shows no requests; the log counts those blocks as `storing`.
+// Hypercore counts a request done when its data arrives, before it verifies and stores it, so a peer whose data waits
+// on a slow disk shows no requests; the log counts the data the peer sent that is still being processed.
 // A read starts its watch before its first network wait, the seeks of a non-uniform blob included. While the player
 // holds the read back, the read waits on the player, not on the network: the watch pauses, logs nothing, and a block
 // that lands meanwhile adds no gap, so a paused cast neither logs stalls nor stretches the wait for the next real one.
@@ -86,7 +86,8 @@ export function createStallGuard({ stallMs = 6000, now = Date.now } = {}) {
         const quiet = t - conns.get(peer.stream).at
         let verdict
         if (peer.inflight === 0)
-          verdict = peer.dataProcessing > 0 ? 'kept: its blocks are being stored' : 'kept: no requests'
+          verdict =
+            peer.dataProcessing > 0 ? 'kept: its data is being processed' : 'kept: no requests'
         else if (quiet < wait) verdict = 'kept: still receiving'
         else if (peer.protomux.opened({ protocol: CAST.protocol }))
           verdict = 'kept: carries cast control'
@@ -99,7 +100,7 @@ export function createStallGuard({ stallMs = 6000, now = Date.now } = {}) {
         }
         return (
           `peer ${b4a.toString(peer.remotePublicKey, 'hex').slice(0, 8)} inflight=${peer.inflight}` +
-          ` storing=${peer.dataProcessing ?? '?'}` +
+          ` processing=${peer.dataProcessing ?? '?'}` +
           ` rtt=${raw?.rtt ?? '?'} retransmits=${raw?.retransmits ?? '?'} quiet=${quiet} ms: ${verdict}`
         )
       })

@@ -16,9 +16,10 @@ async function loadStallGuard() {
 }
 
 // A peer of a Hypercore as the guard sees it: requests in flight, a connection with byte counters, and its channels.
-function fakePeer(keyByte, { inflight = 1, cast = false } = {}) {
+function fakePeer(keyByte, { inflight = 1, cast = false, dataProcessing = 0 } = {}) {
   const peer = {
     inflight,
+    dataProcessing,
     remotePublicKey: b4a.alloc(32, keyByte),
     stream: {
       rawBytesRead: 0,
@@ -163,15 +164,22 @@ test('a connection that carries cast control or has no requests is kept; a wedge
   const cast = fakePeer(1, { cast: true })
   const idle = fakePeer(2, { inflight: 0 })
   const wedged = fakePeer(3)
-  core.peers.push(cast, idle, wedged)
+  // Its data arrived, so Hypercore counts no request, but the read waits while that data is verified and stored.
+  const processing = fakePeer(4, { inflight: 0, dataProcessing: 2 })
+  core.peers.push(cast, idle, wedged, processing)
   // The first report (1 s) finds the peers quiet for less than the wait; the next one (2 s) acts.
   runTo(2100)
   assert.equal(cast.stream.destroyed, false, 'closing the cast control link would end the cast')
   assert.equal(idle.stream.destroyed, false)
   assert.equal(wedged.stream.destroyed, true)
   assert.match(logs.at(-1), /peer 01010101 .*kept: carries cast control/)
-  assert.match(logs.at(-1), /peer 02020202 .*kept: no requests/)
   assert.match(logs.at(-1), /peer 03030303 .*reset 1\/4/)
+  assert.equal(processing.stream.destroyed, false)
+  assert.match(logs.at(-1), /peer 02020202 inflight=0 processing=0 .*kept: no requests/)
+  assert.match(
+    logs.at(-1),
+    /peer 04040404 inflight=0 processing=2 .*kept: its data is being processed/
+  )
   assert.doesNotMatch(logs.join('\n'), /\d+\.\d+\.\d+\.\d+/, 'no peer address in the log')
 })
 

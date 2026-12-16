@@ -1387,7 +1387,7 @@ export async function createBlobs(ctx) {
           bottommostLevelCompaction: full && !streaming ? 2 : 0
         })
       }
-      await reclaimBlobGarbage(streaming)
+      deferBlobGarbagePass()
       const afterBytes = dbDiskBytes()
       return { beforeBytes, afterBytes, reclaimedBytes: Math.max(0, beforeBytes - afterBytes) }
     }
@@ -1398,11 +1398,26 @@ export async function createBlobs(ctx) {
 
   // App worklets copy no blobs in automatic compactions (src/node/storage.js), so a clear's leftovers in partly dead
   // `.blob` files go here, never while a film streams: the copy would compete with its reads on an SD card.
-  async function reclaimBlobGarbage(streaming) {
-    if (!isWorklet || streaming || ctx.life.closing || allStreamingHexes().size > 0) return
+  async function reclaimBlobGarbage() {
+    if (!isWorklet || ctx.life.closing || allStreamingHexes().size > 0) return
     await ctx.storage.reclaimBlobGarbage().catch((err) => {
       logger.warn('blob garbage pass failed:', err?.message || err)
     })
+  }
+
+  // The pass copies every live blob: minutes on an SD card. A clear only asks for it, so a clear someone waits on (a
+  // cast starting on a full disk) frees the wholly dead files and returns; the copy runs after a quiet minute.
+  const BLOB_GARBAGE_IDLE_MS = 60_000
+  let blobGarbageTimer = null
+  function deferBlobGarbagePass() {
+    if (!isWorklet || blobGarbageTimer || ctx.life.closing) return
+    blobGarbageTimer = setTimeout(() => {
+      blobGarbageTimer = null
+      if (allStreamingHexes().size > 0) return deferBlobGarbagePass()
+      const next = gcQueue.then(reclaimBlobGarbage, reclaimBlobGarbage)
+      gcQueue = next.catch(emptyGcResult)
+    }, BLOB_GARBAGE_IDLE_MS)
+    blobGarbageTimer.unref?.()
   }
 
   // Targeted RocksDB range compaction for a single cleared core/block span: forces BlobDB GC strictly
@@ -1456,7 +1471,7 @@ export async function createBlobs(ctx) {
               }
         )
       }
-      await reclaimBlobGarbage(false)
+      deferBlobGarbagePass()
       const afterBytes = dbDiskBytes()
       return { beforeBytes, afterBytes, reclaimedBytes: Math.max(0, beforeBytes - afterBytes) }
     }
@@ -2947,6 +2962,8 @@ export async function createBlobs(ctx) {
       }
       clearTimeout(ceilingTimer)
       ceilingTimer = null
+      clearTimeout(blobGarbageTimer)
+      blobGarbageTimer = null
       clearTimeout(cacheBootTimer)
       cacheBootTimer = null
       clearTimeout(pinBootTimer)
@@ -3045,6 +3062,7 @@ export async function createBlobs(ctx) {
     adoptOrphanCores,
     orphanScanStats: () => orphanScanStats,
     gcStorage,
+    reclaimBlobGarbage,
     compactClearedRange,
     gcUnreferencedSlotBlob,
     evictBehind,

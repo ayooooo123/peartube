@@ -4,9 +4,9 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { randomBytes } from 'node:crypto'
-import { mkdtempSync, readdirSync, rmSync } from 'node:fs'
+import fs, { mkdtempSync, readdirSync, rmSync } from 'node:fs'
 import { request } from 'node:http'
-import { createRequire } from 'node:module'
+import { createRequire, syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
@@ -87,9 +87,9 @@ test('a clear that leaves blob files mostly dead is reclaimed by one pass', asyn
   assert.ok(blobFiles().length >= 1)
 })
 
-// The TV's own player reads a cast over the receiver's HTTP route, which neither the blob server nor the media
-// sessions see. The pass copies every live blob, so run during a cast it competed with the film for the SD card.
-test('the blob garbage pass waits while a cast is read over HTTP', async (t) => {
+// A sender casts a film to a worklet TV node. The blob garbage pass is due (half the blob bytes are garbage), and
+// `passes` counts the full-database blob copies the TV node runs; `cheap` counts every other compaction.
+async function castToWorkletTv(t, { beforeLoad = null } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'peartube-blob-gc-cast-'))
   const testnet = await createTestnet(3)
   const sender = await createNode({ storage: join(dir, 'sender'), bootstrap: testnet.bootstrap })
@@ -126,10 +126,7 @@ test('the blob garbage pass waits while a cast is read over HTTP', async (t) => 
     Readable.from([randomBytes(4 * 1024 * 1024)])
   )
   const paired = await cast.pairReceiver({ uri: tv.info().pairingUri })
-  await cast.castPlay({ receiverId: paired.id, key: published.key })
-  assert.ok(load?.streamUrl, 'the TV was sent the HTTP route')
 
-  // Half the blob bytes are garbage, so the pass is due; each forced blob-GC compaction is one pass.
   const RocksDB = createRequire(import.meta.url)('rocksdb-native')
   const getProperty = RocksDB.prototype.getProperty
   t.mock.method(RocksDB.prototype, 'getProperty', function (name) {
@@ -138,12 +135,23 @@ test('the blob garbage pass waits while a cast is read over HTTP', async (t) => 
     return getProperty.call(this, name)
   })
   const compactRange = RocksDB.prototype.compactRange
-  let passes = 0
+  const counts = { passes: 0, cheap: 0 }
   t.mock.method(RocksDB.prototype, 'compactRange', function (...args) {
-    if (args.some((a) => a?.blobGarbageCollectionPolicy === 1)) passes++
+    if (args.length === 1 && args[0]?.blobGarbageCollectionPolicy === 1) counts.passes++
+    else counts.cheap++
     return compactRange.apply(this, args)
   })
 
+  beforeLoad?.()
+  await cast.castPlay({ receiverId: paired.id, key: published.key })
+  assert.ok(load?.streamUrl, 'the TV was sent the HTTP route')
+  return { tvNode, load, counts }
+}
+
+// The TV's own player reads a cast over the receiver's HTTP route, which neither the blob server nor the media
+// sessions see. The pass copies every live blob, so run during a cast it competed with the film for the SD card.
+test('the blob garbage pass waits while a cast is read over HTTP', async (t) => {
+  const { tvNode, load, counts } = await castToWorkletTv(t)
   const res = await new Promise((resolve, reject) => {
     request(load.streamUrl, resolve).once('error', reject).end()
   })
@@ -151,13 +159,30 @@ test('the blob garbage pass waits while a cast is read over HTTP', async (t) => 
   await new Promise((resolve) => res.once('data', resolve))
   res.pause()
   await tvNode.gcStorage({ full: false })
-  assert.equal(passes, 0, 'no pass while the cast is being read')
+  await tvNode.reclaimBlobGarbage?.()
+  assert.equal(counts.passes, 0, 'no pass while the cast is being read')
 
   res.destroy()
   const end = Date.now() + 5_000
-  while (passes === 0 && Date.now() < end) {
+  while (counts.passes === 0 && Date.now() < end) {
     await new Promise((resolve) => setTimeout(resolve, 100))
-    await tvNode.gcStorage({ full: false })
+    await tvNode.reclaimBlobGarbage?.()
   }
-  assert.equal(passes, 1, 'the pass runs once the read has closed')
+  assert.equal(counts.passes, 1, 'the pass runs once the read has closed')
+})
+
+// A cast on a nearly full disk clears the cache before the TV opens the film, and the sender gives the TV 20 s. The
+// clear frees wholly dead blob files; copying the live ones would take minutes on an SD card, so it waits.
+test('a cast that starts on a nearly full disk does not wait for the blob garbage pass', async (t) => {
+  const statfsSync = fs.statfsSync
+  const { counts } = await castToWorkletTv(t, {
+    beforeLoad: () => {
+      t.mock.method(fs, 'statfsSync', (dir) => ({ ...statfsSync(dir), bavail: 1, bsize: 4096 }))
+      syncBuiltinESMExports()
+    }
+  })
+  t.mock.restoreAll()
+  syncBuiltinESMExports()
+  assert.ok(counts.cheap > 0, 'the low-disk clear compacted what it cleared')
+  assert.equal(counts.passes, 0, 'the clear left the blob copy for later')
 })

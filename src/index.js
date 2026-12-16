@@ -482,6 +482,7 @@ async function openNode(
     setCacheMaxBytes: ctx.blobs.setCacheMaxBytes,
     enforceCacheCeiling: ctx.blobs.enforceCacheCeiling,
     gcStorage: ctx.blobs.gcStorage,
+    reclaimBlobGarbage: ctx.blobs.reclaimBlobGarbage,
     compactClearedRange: ctx.blobs.compactClearedRange,
     storageUsage: ctx.storage.usage,
     storageBreakdown: ctx.storage.breakdown,

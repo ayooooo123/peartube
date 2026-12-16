@@ -165,3 +165,104 @@ test('a settled lookup lists the connected peers it found, so the catalog can wa
   )
   assert.deepEqual(net.discoveredPeers(keyHex()), [], 'a blob with no lookup lists no peers')
 })
+
+test('a settled lookup goes stale when its seeder leaves, and a failed refresh keeps it discovering', async (t) => {
+  const testnet = await createTestnet(4)
+  const net = await createNetwork(makeNetCtx({ bootstrap: testnet.bootstrap }))
+  const seeder = new Hyperswarm({ bootstrap: testnet.bootstrap })
+  seeder.on('connection', (conn) => conn.on('error', () => {}))
+  net.swarm.on('connection', (conn) => conn.on('error', () => {}))
+  t.after(async () => {
+    clearInterval(net.rotateTimer)
+    clearInterval(net.refreshTimer)
+    await net.destroySwarm()
+    await seeder.destroy()
+    await testnet.destroy()
+  })
+  assert.equal(typeof net.discoveredPeers, 'function', 'network exposes discoveredPeers')
+
+  const hex = keyHex()
+  await seeder
+    .join(hypercoreCrypto.discoveryKey(b4a.from(hex, 'hex')), { server: true, client: false })
+    .flushed()
+  net.lookupContent(hex)
+  await until(() => net.isDiscoverySettled(hex) && net.discoveredPeers(hex).length === 1)
+  assert.equal(net.isDiscoverySettled(hex), true, 'the lookup that found the seeder settles')
+
+  // The seeder leaves. The settled verdict counted it, so it no longer stands: the catalog would read the empty
+  // peer list as a swarm with no seeders.
+  await seeder.destroy()
+  await until(() => net.discoveredPeers(hex).length === 0 && !net.isDiscoverySettled(hex))
+  assert.equal(net.discoveredPeers(hex).length, 0, 'the seeder disconnected')
+  assert.equal(net.isDiscoverySettled(hex), false, 'a seeder that left makes the verdict stale')
+
+  // The next round fails at the DHT: the blob stays discovering.
+  const dht = net.swarm.dht
+  let queries = 0
+  dht.lookup = () => {
+    queries++
+    return {
+      closestNodes: null,
+      destroy() {},
+      [Symbol.asyncIterator]: () => ({ next: () => Promise.reject(new Error('dht down')) })
+    }
+  }
+  const later = Date.now() + 6_000
+  const clock = t.mock.method(Date, 'now', () => later)
+  net.lookupContent(hex)
+  clock.mock.restore()
+  await until(() => queries > 0)
+  await net.swarm.flush()
+  await tick()
+  assert.equal(queries, 1, 'the refresh queried the DHT once')
+  assert.equal(net.isDiscoverySettled(hex), false, 'a failed refresh keeps the blob discovering')
+})
+
+test('a refresh clears the verdict, and an older round that finishes late does not settle the blob', async (t) => {
+  const testnet = await createTestnet(4)
+  const net = await createNetwork(makeNetCtx({ bootstrap: testnet.bootstrap }))
+  t.after(async () => {
+    clearInterval(net.rotateTimer)
+    clearInterval(net.refreshTimer)
+    await net.destroySwarm()
+    await testnet.destroy()
+  })
+  assert.equal(typeof net.isDiscoverySettled, 'function', 'network exposes isDiscoverySettled')
+
+  // A round settles.
+  const hex = keyHex()
+  net.lookupContent(hex)
+  await until(() => net.isDiscoverySettled(hex))
+  assert.equal(net.isDiscoverySettled(hex), true, 'the first round settles')
+
+  // The second round holds at its flush; while it runs, the old verdict does not stand.
+  const flushes = []
+  const realNow = Date.now
+  net.swarm.flush = () => new Promise((resolve) => flushes.push(resolve))
+  const clock = t.mock.method(Date, 'now', () => realNow() + 6_000)
+  net.lookupContent(hex)
+  assert.equal(net.isDiscoverySettled(hex), false, 'a refresh clears the last verdict')
+  await until(() => flushes.length === 1)
+  assert.equal(flushes.length, 1, 'the second round reached its flush')
+
+  // A third round starts and fails at the DHT. Then the second round's flush finishes late.
+  const dht = net.swarm.dht
+  let queries = 0
+  dht.lookup = () => {
+    queries++
+    return {
+      closestNodes: null,
+      destroy() {},
+      [Symbol.asyncIterator]: () => ({ next: () => Promise.reject(new Error('dht down')) })
+    }
+  }
+  clock.mock.mockImplementation(() => realNow() + 12_000)
+  net.lookupContent(hex)
+  clock.mock.restore()
+  await until(() => queries > 0)
+  for (let i = 0; i < 20; i++) await tick()
+  flushes[0](true)
+  for (let i = 0; i < 20; i++) await tick()
+  assert.equal(queries, 1, 'the third round queried the DHT once')
+  assert.equal(net.isDiscoverySettled(hex), false, 'a late older round does not settle the blob')
+})

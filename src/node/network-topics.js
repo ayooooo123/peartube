@@ -195,11 +195,17 @@ export async function createNetworkTopics(ctx, { swarm, isPrivate, getLan, conte
   const announced = new Map() // blobsHex -> { topic, session }, least recently served first
   const lookups = new Map() // the same, least recently read first
   const lastLookupRefresh = new Map()
-  // A blob's discovery settles once a lookup round for its own topic finishes and the swarm flushes the
-  // connections it found. The seeder count is not known yet: each found peer must still open the core and send
-  // its ranges (`rangesKnown` in blobs.js checks that against `discoveredPeers`). Reading this never touches
-  // the DHT, and a catalog listing never writes it.
-  const isDiscoverySettled = (hex) => lookups.get(hex)?.settled === true
+  // A blob's discovery settles once the latest lookup round for its own topic finishes and the swarm flushes the
+  // connections it found. The verdict holds only while every peer that round found is still connected: a seeder
+  // that left makes it stale until a later round settles again. The seeder count is not known yet either: each
+  // found peer must still open the core and send its ranges (`rangesKnown` in blobs.js checks that against
+  // `discoveredPeers`). Reading this never touches the DHT, and a catalog listing never writes it.
+  function isDiscoverySettled(hex) {
+    const held = lookups.get(hex)
+    if (held?.settled !== true) return false
+    const connected = new Set(discoveredPeers(hex).map((key) => b4a.toString(key, 'hex')))
+    return held.found.every((key) => connected.has(key))
+  }
   // The connected peers that the swarm found on this blob's topic. Hyperswarm records every topic it found a
   // peer on.
   function discoveredPeers(hex) {
@@ -216,13 +222,21 @@ export async function createNetworkTopics(ctx, { swarm, isPrivate, getLan, conte
   // a failed topic query as false (or a rejection when joined), and swarm.flush() resolves true anyway, so
   // only the topic's own result counts. A failed round proves nothing about the seeder count: the blob stays
   // 'discovering' until a later round for the same topic succeeds. A suspended swarm runs no query at all.
+  // Each round clears the last verdict, and only the latest round may settle: an older round that finishes late
+  // says nothing about the peers now.
   function lookupRound(hex, held) {
+    const round = (held.round || 0) + 1
+    held.round = round
+    held.settled = false
+    const latest = () => lookups.get(hex) === held && held.round === round
     held.session
       .refresh()
       .then(async (found) => {
-        if (found === false || swarm.suspended) return
+        if (found === false || swarm.suspended || !latest()) return
         await swarm.flush()
-        if (lookups.get(hex) === held) held.settled = true
+        if (!latest()) return
+        held.found = discoveredPeers(hex).map((key) => b4a.toString(key, 'hex'))
+        held.settled = true
       })
       .catch(topicError)
   }

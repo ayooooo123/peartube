@@ -33,10 +33,14 @@ export function createNodeMethods({
   getStorageContext
 }) {
   // A link reopens the node, which waits for a TV's running blob copy (src/node/blobs.js), so pairing waits for it
-  // first: before the QR shows and before the TV's 60 s link deadline starts.
+  // first: before the QR shows and before the TV's 60 s link deadline starts. The TV shows "Getting a code ready…"
+  // meanwhile. A cancel or a newer pairing call during the wait drops this one, so no stale session starts.
+  let pairingTurn = 0
   const pairing = (method) => async (params) => {
     const n = await current()
+    const turn = ++pairingTurn
     await n.beforePairing()
+    if (turn !== pairingTurn) throw new Error('Pairing cancelled')
     return n[method](params)
   }
   return {
@@ -147,7 +151,10 @@ export function createNodeMethods({
       return res
     },
     pairStart: pairing('pairStart'),
-    pairCancel: async ({ reason = 'cancelled' } = {}) => (await current()).pairCancel(reason),
+    pairCancel: async ({ reason = 'cancelled' } = {}) => {
+      pairingTurn++
+      return (await current()).pairCancel(reason)
+    },
     pairStatus: async () => (await current()).pairStatus(),
     pairApprove: async ({ requestId = '' } = {}) => (await current()).pairApprove(requestId),
     pairDeny: async ({ requestId = '', reason = 'denied' } = {}) =>

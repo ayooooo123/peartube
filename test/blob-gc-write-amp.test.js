@@ -268,7 +268,8 @@ test('a phone node suspends within the 5 s budget when the blob garbage pass is 
 })
 
 // A link reopens the TV's node, and the reopen waits for a running copy: past the TV's 60 s link deadline.
-test('a TV pairing waits for a running blob copy before it starts, and no copy starts while it pairs', async (t) => {
+// A guest TV whose blob copy is running, held until `release()`, and the worker's methods over it.
+async function pairingTv(t) {
   const dir = mkdtempSync(join(tmpdir(), 'peartube-blob-gc-pair-'))
   const tv = await createNode({
     storage: dir,
@@ -286,11 +287,15 @@ test('a TV pairing waits for a running blob copy before it starts, and no copy s
   counts.hold = new Promise((resolve) => {
     release = resolve
   })
-  const methods = createNodeMethods({ current: async () => tv, send() {} })
+  tv.reclaimBlobGarbage()
+  await sleep(200)
+  assert.equal(counts.passes, 1, 'a copy is running')
+  return { tv, counts, release, methods: createNodeMethods({ current: async () => tv, send() {} }) }
+}
+
+test('a TV pairing waits for a running blob copy before it starts, and no copy starts while it pairs', async (t) => {
+  const { tv, counts, release, methods } = await pairingTv(t)
   try {
-    tv.reclaimBlobGarbage()
-    await sleep(200)
-    assert.equal(counts.passes, 1, 'a copy is running')
     let started = false
     const pairing = methods.pairStart({ mode: 'candidate', deviceName: 'TV' }).finally(() => {
       started = true
@@ -304,4 +309,27 @@ test('a TV pairing waits for a running blob copy before it starts, and no copy s
   } finally {
     release()
   }
+})
+
+test('a TV pairing cancelled while it waits for a blob copy starts no session, and copies run again', async (t) => {
+  const { tv, counts, release, methods } = await pairingTv(t)
+  try {
+    const pairing = methods.pairStart({ mode: 'candidate', deviceName: 'TV' })
+    await sleep(200)
+    await methods.pairCancel({ reason: 'cancelled' })
+    release()
+    await assert.rejects(pairing, /Pairing cancelled/)
+    assert.equal((await methods.pairStatus()).active, false, 'no pairing session started')
+  } finally {
+    release()
+  }
+  counts.hold = null
+  // A quiet minute after the cancel.
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() + 61_000 })
+  try {
+    await tv.reclaimBlobGarbage()
+  } finally {
+    t.mock.timers.reset()
+  }
+  assert.equal(counts.passes, 2, 'the copy runs again')
 })

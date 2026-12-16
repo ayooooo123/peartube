@@ -13,6 +13,27 @@ fun externalSaveKey(pageId: String, audioOnly: Boolean): String =
     (if (audioOnly) "audio|" else "video|") + pageId.trim().lowercase(Locale.ROOT)
 
 /**
+ * Numbers the requests for the job list in the order they start. An answer older than one already applied
+ * is stale: [accept] rejects it, so it never replaces newer job state. Use it from one thread only.
+ */
+class JobListOrder {
+    private var started = 0L
+    private var applied = 0L
+
+    /** The number that the next request gets. */
+    val next: Long get() = started + 1
+
+    fun start(): Long = ++started
+
+    /** True when the answer of request [snapshot] is newer than every answer applied so far. */
+    fun accept(snapshot: Long): Boolean {
+        if (snapshot <= applied) return false
+        applied = snapshot
+        return true
+    }
+}
+
+/**
  * One running save. [jobId] is "" while the acquire request is in flight. Only a job list whose request
  * started at snapshot [after] or later can show the job. [seen] is true once such a list showed it running.
  */

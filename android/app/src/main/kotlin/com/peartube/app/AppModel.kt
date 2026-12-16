@@ -1512,8 +1512,7 @@ class AppModel(private val app: Application) {
     private val cinemaDiscoverCache = ConcurrentHashMap<String, CinemaDiscoverData>()
     private var featuredCreatorsLoaded = false
     private var previousActiveJobIds: Set<String> = emptySet()
-    /** Counts job list requests in the order they start; see [ExternalSaves]. */
-    private var jobListSnapshot = 0L
+    private val jobLists = JobListOrder()
     private var seenDoneJobIds: Set<String> = emptySet()
     private var seenDoneJobIdsSeeded = false
     private var lastLoadedApiUrl: String? = null
@@ -5884,8 +5883,8 @@ class AppModel(private val app: Application) {
         }
         scope.launch {
             while (true) {
-                val shouldPoll = combine(acquireJobs, showAddSheet, status) { jobs, sheetOpen, st ->
-                    !st?.apiUrl.isNullOrBlank() && (sheetOpen || jobs.any { it.isActive })
+                val shouldPoll = combine(acquireJobs, showAddSheet, status, externalSaves) { jobs, sheetOpen, st, saves ->
+                    !st?.apiUrl.isNullOrBlank() && (sheetOpen || saves.pending || jobs.any { it.isActive })
                 }.first { it }
                 if (shouldPoll) {
                     refreshAcquireJobs()
@@ -7955,8 +7954,9 @@ class AppModel(private val app: Application) {
     fun refreshAcquireJobs() {
         if (status.value?.apiUrl.isNullOrBlank()) return
         scope.launch {
-            val snapshot = ++jobListSnapshot
+            val snapshot = jobLists.start()
             loopbackApi.listJobs().onSuccess { jobs ->
+                if (!jobLists.accept(snapshot)) return@onSuccess
                 val doneIds = jobs.filter { it.isDone }.map { it.jobId }.toSet()
                 val newlySeenDone = if (seenDoneJobIdsSeeded) {
                     jobs.filter { it.isDone && it.jobId !in seenDoneJobIds }
@@ -9293,7 +9293,7 @@ class AppModel(private val app: Application) {
                 }
                 result.fold(
                     onSuccess = { job ->
-                        externalSaves.value = externalSaves.value.submitted(saveKey, job, after = jobListSnapshot + 1)
+                        externalSaves.value = externalSaves.value.submitted(saveKey, job, after = jobLists.next)
                         recordSubmittedJob(job)
                         notice.value = if (audioOnly) {
                             "Saving audio for ${watch.title}…"

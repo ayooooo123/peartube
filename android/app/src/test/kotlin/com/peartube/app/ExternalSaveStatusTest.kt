@@ -1,7 +1,9 @@
 package com.peartube.app
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
@@ -26,6 +28,20 @@ class ExternalSaveStatusTest {
         }
 
         fun empty(): Any = saves().getDeclaredConstructor().newInstance()
+
+        private val orderType = runCatching { Class.forName("com.peartube.app.JobListOrder") }.getOrNull()
+
+        fun order(): Any {
+            assertNotNull("the job list rejects an answer older than one already applied", orderType)
+            return orderType!!.getDeclaredConstructor().newInstance()
+        }
+
+        fun start(order: Any): Long = order.javaClass.getMethod("start").invoke(order) as Long
+
+        fun next(order: Any): Long = order.javaClass.getMethod("getNext").invoke(order) as Long
+
+        fun accept(order: Any, snapshot: Long): Boolean =
+            order.javaClass.getMethod("accept", Long::class.javaPrimitiveType!!).invoke(order, snapshot) as Boolean
 
         fun key(pageId: String, audioOnly: Boolean): String =
             top().getMethod("externalSaveKey", String::class.java, Boolean::class.javaPrimitiveType)
@@ -155,6 +171,25 @@ class ExternalSaveStatusTest {
         assertEquals("old list after the new one", "Saving", audio(saves, listOf(running)))
         saves = Api.reconcile(saves, listOf(running.copy(status = "done")), snapshot = 6)
         assertEquals("job done", "Saved", audio(saves))
+    }
+
+    // A list that started before the save answers after a newer list showed the save running. Applied, its
+    // empty job list would replace the running job, and the phone would stop its poll with Saving stuck.
+    @Test
+    fun lateAnswerOfAnOlderJobListIsRejected() {
+        val order = Api.order()
+        val key = Api.key(pageId, audioOnly = true)
+        val running = job("j6", "yt:x:s01e01", "downloading")
+
+        val beforeSave = Api.start(order)
+        var saves = Api.submitted(Api.requested(Api.empty(), key), key, running, after = Api.next(order))
+        val fresh = Api.start(order)
+        assertTrue("fresh list", Api.accept(order, fresh))
+        saves = Api.reconcile(saves, listOf(running), fresh)
+
+        assertFalse("late answer of the older list", Api.accept(order, beforeSave))
+        assertEquals("still saving", "Saving", audio(saves, listOf(running)))
+        assertTrue("a newer list", Api.accept(order, Api.start(order)))
     }
 
     @Test

@@ -34,6 +34,7 @@ import com.peartube.app.externalSaveKey
 import com.peartube.app.GlobalHit
 import com.peartube.app.GlobalSearch
 import com.peartube.app.IdentityInfo
+import com.peartube.app.JobListOrder
 import com.peartube.app.LibraryCatalog
 import com.peartube.app.LibraryKind
 import com.peartube.app.LibraryTile
@@ -2537,8 +2538,7 @@ class TvModel(
     private val _externalSaves = MutableStateFlow(ExternalSaves())
     val externalSaves: StateFlow<ExternalSaves> = _externalSaves.asStateFlow()
     private var externalSavesPoll: Job? = null
-    /** Counts job list requests in the order they start; see [ExternalSaves]. */
-    private var jobListSnapshot = 0L
+    private val jobLists = JobListOrder()
 
     private val _searchExternalVideos = MutableStateFlow<List<DiscoverItem>>(emptyList())
     val searchExternalVideos: StateFlow<List<DiscoverItem>> = _searchExternalVideos.asStateFlow()
@@ -3127,8 +3127,9 @@ class TvModel(
     }
 
     private suspend fun loadAcquireJobs() {
-        val snapshot = ++jobListSnapshot
+        val snapshot = jobLists.start()
         loopbackApi.listJobs().onSuccess { jobs ->
+            if (!jobLists.accept(snapshot)) return@onSuccess
             _externalSaves.value = _externalSaves.value.reconcile(jobs, snapshot)
             _acquireJobs.value = jobs
         }
@@ -3849,7 +3850,7 @@ class TvModel(
                     } else {
                         "Saving \"$cleanTitle\" to PearTube…"
                     }
-                    _externalSaves.value = _externalSaves.value.submitted(saveKey, job, after = jobListSnapshot + 1)
+                    _externalSaves.value = _externalSaves.value.submitted(saveKey, job, after = jobLists.next)
                     refreshAcquireJobs()
                     pollExternalSaves()
                 }.onFailure { err ->

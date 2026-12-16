@@ -1380,7 +1380,8 @@ export async function createBlobs(ctx) {
       if (ctx.life.closing || ctx.storage.coreStorage.closed) return emptyGcResult()
       const beforeBytes = dbDiskBytes()
       await ctx.storage.coreStorage.flush().catch(() => {})
-      if (!ctx.life.closing && !ctx.storage.coreStorage.closed) {
+      if (blobCopy) compactAfterCopy = true
+      else if (!ctx.life.closing && !ctx.storage.coreStorage.closed) {
         await ctx.storage.coreStorage.compact({
           exclusive: false,
           blobGarbageCollectionPolicy: 2,
@@ -1398,15 +1399,28 @@ export async function createBlobs(ctx) {
 
   // App worklets copy no blobs in automatic compactions (src/node/storage.js), so a clear's leftovers in partly dead
   // `.blob` files go here, never while a film streams: the copy would compete with its reads on an SD card.
-  async function reclaimBlobGarbage() {
-    if (!isWorklet || ctx.life.closing || allStreamingHexes().size > 0) return
-    await ctx.storage.reclaimBlobGarbage().catch((err) => {
-      logger.warn('blob garbage pass failed:', err?.message || err)
-    })
+  // The copy is one RocksDB job of minutes on an SD card, so it has its own lane, never `gcQueue`: a clear meanwhile
+  // (a cast starting on a full disk) skips its compaction, which RocksDB would hold behind the copy, and one runs after.
+  let blobCopy = null
+  let compactAfterCopy = false
+  function reclaimBlobGarbage() {
+    if (!isWorklet || ctx.life.closing || allStreamingHexes().size > 0) return Promise.resolve()
+    blobCopy ||= ctx.storage
+      .reclaimBlobGarbage()
+      .catch((err) => {
+        logger.warn('blob garbage pass failed:', err?.message || err)
+      })
+      .finally(() => {
+        blobCopy = null
+        if (!compactAfterCopy) return
+        compactAfterCopy = false
+        gcStorage().catch(() => {})
+      })
+    return blobCopy
   }
 
-  // The pass copies every live blob: minutes on an SD card. A clear only asks for it, so a clear someone waits on (a
-  // cast starting on a full disk) frees the wholly dead files and returns; the copy runs after a quiet minute.
+  // A clear only asks for the copy, so a clear someone waits on frees the wholly dead files and returns; the copy
+  // runs after a quiet minute.
   const BLOB_GARBAGE_IDLE_MS = 60_000
   let blobGarbageTimer = null
   function deferBlobGarbagePass() {
@@ -1414,8 +1428,7 @@ export async function createBlobs(ctx) {
     blobGarbageTimer = setTimeout(() => {
       blobGarbageTimer = null
       if (allStreamingHexes().size > 0) return deferBlobGarbagePass()
-      const next = gcQueue.then(reclaimBlobGarbage, reclaimBlobGarbage)
-      gcQueue = next.catch(emptyGcResult)
+      reclaimBlobGarbage()
     }, BLOB_GARBAGE_IDLE_MS)
     blobGarbageTimer.unref?.()
   }
@@ -1452,7 +1465,8 @@ export async function createBlobs(ctx) {
       )
       const beforeBytes = dbDiskBytes()
       await cs.flush().catch(() => {})
-      if (!ctx.life.closing && !cs.closed) {
+      if (blobCopy) compactAfterCopy = true
+      else if (!ctx.life.closing && !cs.closed) {
         const hasLocalBlobs = ownedBlobs.size > 0 || blobSlots.some((s) => localBlocks(s.core) > 0)
         await cs.db.compactRange(
           startKey,
@@ -3003,6 +3017,7 @@ export async function createBlobs(ctx) {
       warmRanges.clear()
       warmFull.clear()
       await gcQueue.catch(() => {})
+      await blobCopy
     })()
     return closingPromise
   }

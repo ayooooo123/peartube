@@ -138,19 +138,6 @@ export async function resolvePeerStorage(candidate, fallback) {
   return ok ? candidate : fallback
 }
 
-export function normalizePairCode(raw) {
-  return String(raw || '')
-    .replace(/[^a-zA-Z0-9]/g, '')
-    .toUpperCase()
-}
-
-function generatePairCode() {
-  const bytes = hypercoreCrypto.randomBytes(6)
-  let out = ''
-  for (let i = 0; i < 6; i++) out += CODE_ALPHABET[bytes[i] % CODE_ALPHABET.length]
-  return out
-}
-
 // A cast load's watch link, cut to what the wire carries. The title gives way first, a whole character at a time, so
 // the channel and its kind stay; relay peer hints go only when the link is still too long without a title.
 function castWatchLink(raw, source, peers) {
@@ -166,6 +153,19 @@ function castWatchLink(raw, source, peers) {
     link = formatWatchUri(cut, source, 'channel', peers)
   }
   return link
+}
+
+export function normalizePairCode(raw) {
+  return String(raw || '')
+    .replace(/[^a-zA-Z0-9]/g, '')
+    .toUpperCase()
+}
+
+function generatePairCode() {
+  const bytes = hypercoreCrypto.randomBytes(6)
+  let out = ''
+  for (let i = 0; i < 6; i++) out += CODE_ALPHABET[bytes[i] % CODE_ALPHABET.length]
+  return out
 }
 
 function randomHex(bytes = 16) {

@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs'
 
 const ASSET_VER = (() => {
   try {
-    const lock = readFileSync(new URL('../web/assets/peartube_web.lock.sha256', import.meta.url), 'utf8').trim()
+    const lock = readFileSync(new URL('../web/assets/peartube_web.inputs.sha256', import.meta.url), 'utf8').trim()
     const wrk = readFileSync(new URL('../web/assets/player-worker.js', import.meta.url))
     let h = 0x811c9dc5
     for (let i = 0; i < wrk.length; i++) h = Math.imul(h ^ wrk[i], 0x01000193) >>> 0

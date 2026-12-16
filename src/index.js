@@ -341,6 +341,7 @@ async function openNode(
     offlineReady: () => ctx.offlineBoot.ready(),
     onlineReady: () => ctx.onlineBoot.ready(),
     findEntry: ctx.catalog.findEntry,
+    sourceOf: ctx.catalog.sourceOf,
     blobCore: ctx.blobs.blobCore,
     seedableCores,
     privateRouting: ctx.net.isPrivate(),

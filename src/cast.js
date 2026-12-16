@@ -1464,13 +1464,13 @@ export function createCastController({
     if (!key) throw new Error('Entry key or watch URI required to cast')
     const raw = await node.findEntry(key)
     if (!raw) throw new Error(`Entry not found: ${key}`)
-    // Listed under its own source: across all of them, another listing of the same file (a followed channel's, for an
-    // opened watch link) takes the key's place, and the cast link would lose the channel where the TV finds the file.
-    const source =
-      /^channel:([0-9a-f]{64})\//.exec(key)?.[1] || (key.startsWith('watch/') ? 'direct' : null)
-    const list = await node.search(raw.id, { source })
+    // A search across all sources, so every copy of the file stays in its failover group. The search lists one key per
+    // file, and another channel's key can win over this one (a followed channel's, for an opened watch link); the link
+    // still names this key's own channel, where the TV finds the file.
+    const list = await node.search(raw.id)
     const item = list.find((e) => e.key === key) || {
       key,
+      source: node.sourceOf(key),
       id: raw.id,
       title: raw.title,
       size: raw.size,

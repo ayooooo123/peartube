@@ -24,6 +24,44 @@ internal fun castStateLabel(state: CastPlaybackState, receiverName: String, reco
     }
 
 /**
+ * The badge on the LAN remote console when its TV also carries the P2P cast [session]: the cast's reported state,
+ * so an ended or failed cast does not read "P2P Direct". Null when the console belongs to another TV.
+ */
+fun linkedCastBadge(session: CastSession?, sameTv: Boolean, reconnecting: Boolean): String? =
+    session?.takeIf { sameTv }?.let { castStateLabel(it.state, it.receiverName, reconnecting).badge }
+
+/** The status line of one PearTube TV row in the TVs sheet. */
+data class CastRowStatus(val text: String, val tone: CastTone)
+
+/**
+ * A row shows what the TV reports: the LAN remote's media first (it carries the title), then the state of a cast
+ * on this receiver, so an ended, buffering, or failed cast is never shown as playing.
+ */
+fun castReceiverRowStatus(
+    current: Boolean,
+    lanPreview: LanTvCastSession?,
+    castState: CastPlaybackState?,
+    reconnecting: Boolean,
+    remoteConnected: Boolean,
+    needsPairCode: Boolean,
+): CastRowStatus = when {
+    !current -> CastRowStatus("Needs an update", CastTone.Failed)
+    lanPreview?.hasMedia == true && lanPreview.title.isNotBlank() ->
+        CastRowStatus("${if (lanPreview.playing) "Playing" else "Paused"} · ${lanPreview.title}", CastTone.Live)
+    castState != null -> castStateLabel(castState, "", reconnecting).let { label ->
+        val text = when {
+            label.tone != CastTone.Live -> label.badge
+            castState.playing -> "Playing"
+            else -> "Paused"
+        }
+        CastRowStatus(text, label.tone)
+    }
+    remoteConnected -> CastRowStatus("Remote connected", CastTone.Live)
+    needsPairCode -> CastRowStatus("Needs pair code", CastTone.Waiting)
+    else -> CastRowStatus("Ready", CastTone.Live)
+}
+
+/**
  * A seek the TV has not reported yet. Status polls arrive every 2-3 s, so without a hold the scrubber jumps back
  * to the old position after a seek, and a second skip starts from that old position.
  */

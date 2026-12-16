@@ -69,8 +69,10 @@ import com.peartube.app.CastSeekHold
 import com.peartube.app.CastTone
 import com.peartube.app.LanTvCastSession
 import com.peartube.app.LanTvRemoteLogic
+import com.peartube.app.castReceiverRowStatus
 import com.peartube.app.castSkipTarget
 import com.peartube.app.castStateLabel
+import com.peartube.app.linkedCastBadge
 import com.peartube.shared.clock
 import kotlinx.coroutines.delay
 import org.json.JSONObject
@@ -282,11 +284,7 @@ fun TvsDialog(model: AppModel) {
 
                 // Connected PearTube TV Remote Console (unified with active P2P cast session when on the same TV)
                 lanTvSession?.let { tvSession ->
-                    val linkedCastMode = if (lanMatchesCast) {
-                        if (reconnecting) "Reconnecting" else "P2P Direct"
-                    } else {
-                        null
-                    }
+                    val linkedCastMode = linkedCastBadge(session, lanMatchesCast, reconnecting)
                     item(key = "cast-active-tv-remote") {
                         TvRemoteConsoleCard(
                             session = tvSession,
@@ -624,21 +622,16 @@ fun TvsDialog(model: AppModel) {
                         val isRemoteConnected = lanMatch != null && lanTvSession?.device?.id == lanMatch.id
                         val lanPreview = if (isRemoteConnected) lanTvSession else lanMatch?.let { lanTvPreviews[it.id] }
                         val isPlayingHere = session?.receiverId == receiver.id || lanPreview?.hasMedia == true
-                        val statusText = when {
-                            !receiver.current -> "Needs an update"
-                            lanPreview?.hasMedia == true && lanPreview.title.isNotBlank() ->
-                                "${if (lanPreview.playing) "Playing" else "Paused"} · ${lanPreview.title}"
-                            session?.receiverId == receiver.id -> "Playing"
-                            isRemoteConnected -> "Remote connected"
-                            !receiver.paired && receiver.auth != "open" -> "Needs pair code"
-                            else -> "Ready"
-                        }
-                        val statusColor = when {
-                            statusText == "Needs an update" -> Danger
-                            statusText == "Needs pair code" -> Warn
-                            isPlayingHere || isRemoteConnected -> Accent
-                            else -> Accent
-                        }
+                        val rowStatus = castReceiverRowStatus(
+                            current = receiver.current,
+                            lanPreview = lanPreview,
+                            castState = session?.takeIf { it.receiverId == receiver.id }?.state,
+                            reconnecting = reconnecting,
+                            remoteConnected = isRemoteConnected,
+                            needsPairCode = !receiver.paired && receiver.auth != "open",
+                        )
+                        val statusText = rowStatus.text
+                        val statusColor = rowStatus.tone.color()
                         val canSelect = receiver.current && (receiver.paired || receiver.auth == "open")
                         Row(
                             Modifier

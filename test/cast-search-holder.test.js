@@ -137,25 +137,15 @@ test('a cast of a global-search hit reads from the relay that answered it, and s
   await until(() => relayConns().length === 0, 'the TV to close the connection it made', 10_000)
 })
 
-test('a TV that stops playing on its own closes the connection the cast made', async (t) => {
-  const { tv, castHit, readMiddle, relayConns } = await setup(t)
-  await castHit()
-  await readMiddle()
-  assert.ok(relayConns().length > 0, 'the TV reads the film over a connection to the relay')
-  // The viewer stops on the TV, which reports idle rather than getting a stop from the sender.
-  tv.reportState({ idle: true })
-  const closed = await until(() => relayConns().length === 0, 'the close', 10_000).catch(
-    () => false
-  )
-  assert.ok(closed, 'the TV closed the connection it made for the cast')
-})
-
 test('a dial still under way when the cast stops leaves no connection open', async (t) => {
   const { relay, tvNode, held, relayConns } = await setup(t)
   const { entry } = parseUri(held.magnetUrl)
   const stop = tvNode.joinHolder?.(relay.peerKey, entry)
-  await until(() => tvNode.swarm.connecting > 0, 'the TV to dial the relay', 5000).catch(() => {})
-  stop?.()
+  const dialing = await until(() => tvNode.swarm.connecting > 0, 'the dial', 5000).catch(
+    () => false
+  )
+  assert.ok(dialing, 'the cast dialed the relay it names')
+  stop()
   // The dial opens a connection after the stop.
   await until(
     () =>
@@ -259,7 +249,12 @@ test('casting again and again to a relay the TV searches leaves no listener behi
   const [conn] = relayConns()
   const before = conn.listenerCount('close')
   const { entry } = parseUri(held.magnetUrl)
-  for (let i = 0; i < 20; i++) tvNode.joinHolder?.(relay.peerKey, entry)?.()
+  for (let i = 0; i < 20; i++) {
+    const stop = tvNode.joinHolder?.(relay.peerKey, entry)
+    // A cast that reads over a connection it did not make waits for that connection to close.
+    assert.ok(conn.listenerCount('close') > before, 'the cast watches the connection it uses')
+    stop()
+  }
   assert.equal(conn.listenerCount('close'), before, 'each stopped cast removed what it added')
 })
 

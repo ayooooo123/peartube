@@ -7,9 +7,6 @@ const ASK_RETRY_MS = 2000
 const ASK_RETRY_MAX_MS = 30_000
 // Answers after which asking again cannot help: the peer does not serve search, or not to this node.
 const FINAL_ASK_ERRORS = new Set(['off', 'bad query', 'This peer does not answer searches'])
-// Leaving a peer does not cancel a dial to it already under way; a connection that dial opens this long after a cast
-// stopped is still closed.
-const LATE_DIAL_MS = 60_000
 
 export function createNodeRuntime(ctx) {
   // Tit-for-tat reciprocity: seeders holding cached/published blocks earn wider inflight windows than empty leechers.
@@ -301,14 +298,27 @@ export function createNodeRuntime(ctx) {
       made.clear()
       if (!joined) return
       leavePeer(keyHex)
-      // A dial already under way still opens a connection with no scope, which nothing else asked for unless the peer
-      // was joined again meanwhile.
+      // Leaving a peer cancels no dial to it already under way or queued, and that dial still opens a connection with
+      // no scope. Hyperswarm keeps the peer listed while it dials, queues or holds a connection to it, so this waits
+      // for the next outgoing connection to the peer until the peer is gone from the list or joined again.
+      const swarm = ctx.net.swarm
+      const done = () => {
+        ctx.net.connListeners.delete(late)
+        swarm.off('update', check)
+      }
+      const check = () => {
+        const info = swarm.peers?.get(keyHex)
+        if (!info || info.explicit) done()
+      }
       const late = (conn) => {
-        if (!isPeer(conn) || ctx.net.swarm.peers?.get(keyHex)?.explicit) return
+        if (!isPeer(conn) || !conn.isInitiator) return
+        done()
+        if (swarm.peers?.get(keyHex)?.explicit) return
         if (ctx.replication.markStrictIfUnscoped(conn, 'search')) conn.destroy()
       }
       ctx.net.connListeners.add(late)
-      setTimeout(() => ctx.net.connListeners.delete(late), LATE_DIAL_MS).unref?.()
+      swarm.on('update', check)
+      check()
     }
   }
 

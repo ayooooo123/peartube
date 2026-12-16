@@ -372,6 +372,7 @@ async function openNode(
     evictBehind: ctx.blobs.evictBehind,
     // hex -> the byte each video's player last read, over HTTP or the media session.
     streamProgress: ctx.blobs.streamProgress,
+    trackRead: ctx.blobs.trackRead,
     refreshBlockCount: (core) => ctx.blobs.syncBlockCounter(core),
     channel: ctx.channel.channel,
     swarm: ctx.net.swarm,
@@ -488,6 +489,7 @@ async function openNode(
     setCacheMaxBytes: ctx.blobs.setCacheMaxBytes,
     enforceCacheCeiling: ctx.blobs.enforceCacheCeiling,
     gcStorage: ctx.blobs.gcStorage,
+    reclaimBlobGarbage: ctx.blobs.reclaimBlobGarbage,
     compactClearedRange: ctx.blobs.compactClearedRange,
     storageUsage: ctx.storage.usage,
     storageBreakdown: ctx.storage.breakdown,

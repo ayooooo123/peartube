@@ -54,8 +54,8 @@ export async function createStorage(ctx, { open = openCorestore } = {}) {
   // hypercore-storage's default (0.25) makes every automatic compaction copy the live blobs of the oldest quarter of
   // `.blob` files, garbage or not. Blocks are immutable: on the Pi TV receiver this copied 11.8 GB of blobs in 2.7 h to
   // reclaim nothing, 4x the download, while a cast stalled on the SD card. So a TV receiver copies no blobs in
-  // compactions, and a `.blob` file is freed once all its blocks are cleared. A node the host suspends (a phone) keeps
-  // the default.
+  // compactions, and a `.blob` file is freed once all its blocks are cleared; reclaimBlobGarbage() frees partly dead
+  // files. That copy takes minutes and a suspend waits for it, so a node the host suspends (a phone) keeps the default.
   const tvReceiver = isWorklet && ctx.opts.suspendable === false
   const storageOpts = isWorklet
     ? {
@@ -168,11 +168,29 @@ export async function createStorage(ctx, { open = openCorestore } = {}) {
     }
   }
 
+  // Copies every live blob into new files once garbage is half the blob bytes: each byte written frees at least one,
+  // and garbage stays at most equal to the live data. Garbage is counted by the compactions that drop cleared blocks.
+  async function reclaimBlobGarbage() {
+    if (ctx.life.closing || coreStorage.closed) return false
+    const db = coreStorage.db
+    const live = Number(await db.getProperty('rocksdb.live-blob-file-size'))
+    const garbage = Number(await db.getProperty('rocksdb.live-blob-file-garbage-size'))
+    if (!(garbage > 0) || garbage * 2 < live) return false
+    await db.compactRange({
+      exclusive: false,
+      blobGarbageCollectionPolicy: 1,
+      blobGarbageCollectionAgeCutoff: 1,
+      bottommostLevelCompaction: 2
+    })
+    return true
+  }
+
   return {
     coreStorage,
     store,
     isMobileWorklet,
     flushWal,
+    reclaimBlobGarbage: tvReceiver ? reclaimBlobGarbage : null,
     usage,
     readCoreStats,
     breakdown: (opts = {}) => inspectStorageBreakdown(ctx, opts)

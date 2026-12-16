@@ -150,6 +150,20 @@ function generatePairCode() {
   return out
 }
 
+// What a cast load link carries, for the sender's log: its kind, the first 8 hex digits of its media key and the names
+// of its query parameters, with the number of peer hints. Never a value: a key, a source or a peer is a capability, and
+// a stream URL can name a host.
+export function describeCastLink(link) {
+  const s = String(link || '')
+  if (/^https?:\/\//i.test(s)) return 'http stream'
+  const m = /^peartube:\/\/(\w+)\/([0-9a-f]{8})?[^?]*(?:\?(.*))?$/i.exec(s)
+  if (!m) return 'unknown link'
+  const params = [...new URLSearchParams(m[3] || '')].map(([k, v]) =>
+    k === 'peers' ? `peers(${v.split(',').filter(Boolean).length})` : k
+  )
+  return `${m[1]} ${m[2] ? m[2].toLowerCase() + '…' : '?'} params=${params.join(',') || 'none'}`
+}
+
 function randomHex(bytes = 16) {
   return b4a.toString(hypercoreCrypto.randomBytes(bytes), 'hex')
 }
@@ -1579,6 +1593,7 @@ export function createCastController({
       } else {
         streamRelay.clear()
       }
+      logger.info('cast load link:', describeCastLink(magnetUrl))
       try {
         return await startSession(
           receiverId,
@@ -1618,6 +1633,7 @@ export function createCastController({
       peers = peers.slice(0, -1)
       magnetUrl = formatWatchUri(raw, source, 'channel', peers)
     }
+    logger.info('cast load link:', describeCastLink(magnetUrl))
     return startSession(
       receiverId,
       {

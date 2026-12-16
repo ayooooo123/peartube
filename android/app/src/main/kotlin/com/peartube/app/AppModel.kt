@@ -8532,10 +8532,15 @@ class AppModel(private val app: Application) {
                 onSuccess = { updated ->
                     soulseekSettings.value = updated
                     soulseekBusy.value = false
-                    soulseekMessage.value = if (updated.username.isNotBlank()) {
+                    val saved = if (updated.username.isNotBlank()) {
                         "Saved Soulseek account for ${updated.username}."
                     } else {
                         "Cleared Soulseek account."
+                    }
+                    soulseekMessage.value = if (updated.shareRestartNeeded) {
+                        "$saved The sharing change applies after PearTube restarts."
+                    } else {
+                        saved
                     }
                     if (cleanUser.isNotBlank()) {
                         pushAccountPut(

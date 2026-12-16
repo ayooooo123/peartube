@@ -350,12 +350,13 @@ test('peerCommands settings.update saves a Soulseek account and applies the chan
     }
   }
   const commands = createPeerCommands(() => peerState)
+  const update = (params) =>
+    commands.dispatchControl('settings.update', params).catch((err) => ({ error: err.message }))
 
-  const res = await commands.dispatchControl('settings.update', {
-    slskUser: 'listener',
-    slskPass: 'hunter22',
-    slskShare: true
-  })
+  const res = await update({ slskUser: 'listener', slskPass: 'hunter22', slskShare: true })
+  assert.equal(res.error, undefined, 'saving the account answers without an error')
+  // Sharing is read at start; the phone tells the user a restart applies it.
+  assert.ok(res.restartNeeded.includes('slskShare'), 'a sharing change waits for a restart')
   assert.deepEqual(res.changed.toSorted(), ['slskPass', 'slskShare', 'slskUser'])
   assert.deepEqual(
     applied.map((keys) => keys.toSorted()),
@@ -365,13 +366,13 @@ test('peerCommands settings.update saves a Soulseek account and applies the chan
   assert.equal(peerState.settings.get('slskUser'), 'listener')
 
   // Saving the same account again changes nothing and applies nothing.
-  const again = await commands.dispatchControl('settings.update', { slskUser: 'listener' })
+  const again = await update({ slskUser: 'listener' })
   assert.deepEqual(again.changed, [])
   assert.equal(applied.length, 1)
 
   // A failed apply keeps the saved value and comes back as a warning, not an error.
   failApply = true
-  const warned = await commands.dispatchControl('settings.update', { slskUser: 'other' })
+  const warned = await update({ slskUser: 'other' })
   assert.deepEqual(warned.changed, ['slskUser'])
   assert.equal(warned.warning, 'reopen failed')
   assert.equal(peerState.settings.get('slskUser'), 'other')

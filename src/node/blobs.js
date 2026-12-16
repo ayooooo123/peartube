@@ -1373,12 +1373,22 @@ export async function createBlobs(ctx) {
           bottommostLevelCompaction: full && !streaming ? 2 : 0
         })
       }
+      await reclaimBlobGarbage(streaming)
       const afterBytes = dbDiskBytes()
       return { beforeBytes, afterBytes, reclaimedBytes: Math.max(0, beforeBytes - afterBytes) }
     }
     const next = gcQueue.then(run, run)
     gcQueue = next.catch(emptyGcResult)
     return next
+  }
+
+  // App worklets copy no blobs in automatic compactions (src/node/storage.js), so a clear's leftovers in partly dead
+  // `.blob` files go here, never while a film streams: the copy would compete with its reads on an SD card.
+  async function reclaimBlobGarbage(streaming) {
+    if (!isWorklet || streaming || ctx.life.closing || allStreamingHexes().size > 0) return
+    await ctx.storage.reclaimBlobGarbage().catch((err) => {
+      logger.warn('blob garbage pass failed:', err?.message || err)
+    })
   }
 
   // Targeted RocksDB range compaction for a single cleared core/block span: forces BlobDB GC strictly
@@ -1432,6 +1442,7 @@ export async function createBlobs(ctx) {
               }
         )
       }
+      await reclaimBlobGarbage(false)
       const afterBytes = dbDiskBytes()
       return { beforeBytes, afterBytes, reclaimedBytes: Math.max(0, beforeBytes - afterBytes) }
     }

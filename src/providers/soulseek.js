@@ -52,6 +52,8 @@ const TAG_READ_LIMIT = 1024 * 1024
 const BROWSE_TIMEOUT_MS = 30_000
 const BROWSE_TTL_MS = 5 * 60_000
 const BROWSE_CACHE_MAX = 16
+// The addon drops a closed client's pending replies, so calls still waiting on it reject with this `reason` instead.
+const SESSION_CLOSED = 'session-closed'
 // A download whose peer never answers (no queue place, no transfer) or says "ready" but never opens the file
 // connection is failed with the reason; a peer that reported a queue place is waited on.
 const NO_ANSWER_MS = 3 * 60_000
@@ -461,6 +463,7 @@ export function createSoulseekPlugin({
   let addonError = null
   let client = null
   let clientKey = ''
+  const clientCalls = new WeakMap() // client -> Set of reject functions for its calls still waiting on the addon
   let loginPromise = null
   let closed = false
   const jobs = new Map() // jobId -> job record for /v1/jobs progress
@@ -509,15 +512,47 @@ export function createSoulseekPlugin({
     return addonPromise
   }
 
+  // Settles with the addon call, or rejects with SESSION_CLOSED when its client closes first.
+  function whileOpen(c, call) {
+    const calls = clientCalls.get(c)
+    if (!calls) return call
+    return new Promise((resolve, reject) => {
+      calls.add(reject)
+      call.then(
+        (value) => {
+          calls.delete(reject)
+          resolve(value)
+        },
+        (err) => {
+          calls.delete(reject)
+          reject(err)
+        }
+      )
+    })
+  }
+
   function closeClient() {
     loginPromise = null
     clientKey = ''
+    // A peer's cached browse came over the closed session: the next browse asks again on the new one.
+    browseCache.clear()
     if (!client) return
+    const c = client
+    client = null
     try {
-      client.close()
+      c.close()
       // ast-grep-ignore: js-no-empty-catch -- best-effort close of stale Soulseek client handle
     } catch {}
-    client = null
+    const calls = clientCalls.get(c)
+    clientCalls.delete(c)
+    for (const reject of calls || []) {
+      reject(
+        Object.assign(
+          new Error('The Soulseek connection closed before the request finished. Try again.'),
+          { status: 503, reason: SESSION_CLOSED }
+        )
+      )
+    }
   }
 
   async function ensureLoggedIn() {
@@ -541,26 +576,30 @@ export function createSoulseekPlugin({
       process.env.PEARTUBE_SLSK_SHARE_MAX_FILES = String(slskShareMaxFiles)
       client = new mod.Soulseek({ listenPort })
       clientKey = wantKey
+      clientCalls.set(client, new Set())
     }
     const st = client.state()
     if (st?.connected && st?.logged_in) return client
     if (!loginPromise) {
-      loginPromise = client
-        .login(host, port, creds.user, creds.pass)
+      // A login outlived by its client (closed on a settings change) must not close or clear the next one's.
+      const c = client
+      const pending = whileOpen(c, c.login(host, port, creds.user, creds.pass))
         .then((res) => {
           if (!res?.logged_in) throw new Error('Soulseek login rejected')
-          return client
+          return c
         })
         .catch((err) => {
-          closeClient()
+          if (err?.reason === SESSION_CLOSED) throw err
+          if (client === c) closeClient()
           throw Object.assign(
             new Error(scrub(err?.message || 'Soulseek login failed', secrets())),
             { status: 502 }
           )
         })
         .finally(() => {
-          loginPromise = null
+          if (loginPromise === pending) loginPromise = null
         })
+      loginPromise = pending
     }
     return loginPromise
   }
@@ -583,8 +622,9 @@ export function createSoulseekPlugin({
         : searchTimeoutMs
     let hits
     try {
-      hits = await c.search(q, waitMs)
+      hits = await whileOpen(c, c.search(q, waitMs))
     } catch (err) {
+      if (err?.reason === SESSION_CLOSED) throw err
       throw Object.assign(new Error(scrub(err?.message || 'Soulseek search failed', secrets())), {
         status: 502
       })
@@ -641,14 +681,15 @@ export function createSoulseekPlugin({
     }
     const c = await ensureLoggedIn()
     const at = Date.now()
-    const promise = c.browse(user, browseTimeoutMs).then(
+    const promise = whileOpen(c, c.browse(user, browseTimeoutMs)).then(
       (records) => {
         const res = { ...normalizeSoulseekBrowse(records, user), at }
         remember(res.files)
         return res
       },
       (err) => {
-        browseCache.delete(user)
+        if (browseCache.get(user)?.promise === promise) browseCache.delete(user)
+        if (err?.reason === SESSION_CLOSED) throw err
         const e = peerError(err, user, advertisedPort(), secrets())
         notePeerFailure(e)
         onchange?.()
@@ -1043,8 +1084,9 @@ export function createSoulseekPlugin({
           }
         }, 1000)
         watchdog.unref?.()
-        activeClient
-          .download(username, item.filename, tmpDest, (prog) => {
+        whileOpen(
+          activeClient,
+          activeClient.download(username, item.filename, tmpDest, (prog) => {
             if (settled) return
             const next = String(prog?.phase || phase)
             const got = Number(prog?.bytes) || 0
@@ -1054,7 +1096,9 @@ export function createSoulseekPlugin({
             if (Number.isInteger(prog?.queue) && prog.queue >= 0) answered = true
             onProgress(prog, phase)
           })
-          .then(ok, (err) => fail(peerError(err, username, port, secrets())))
+        ).then(ok, (err) =>
+          fail(err?.reason === SESSION_CLOSED ? err : peerError(err, username, port, secrets()))
+        )
       })
 
     const downloadOne = async (activeClientRef, item, tmpDest, onProgress) => {
@@ -1066,9 +1110,12 @@ export function createSoulseekPlugin({
           activeClientRef.client = activeClient
           return res
         } catch (err) {
-          const retryable = persistJobs
-            ? isTransientError(err)
-            : /server session disconnected/i.test(String(err?.message || ''))
+          // A download cut off by a settings change starts again on the new connection.
+          const retryable =
+            err?.reason === SESSION_CLOSED ||
+            (persistJobs
+              ? isTransientError(err)
+              : /server session disconnected/i.test(String(err?.message || '')))
           if (attempt === maxRetries || closed || job.cancelled || !retryable) throw err
           const waitMs = persistJobs ? DURABLE_RETRY_BACKOFF_MS[attempt] : 2000 * (attempt + 1)
           Object.assign(job, {
@@ -1806,7 +1853,6 @@ export function createSoulseekPlugin({
     }
     notifyWake()
     saveJobs()
-    browseCache.clear()
     closeClient()
   }
 

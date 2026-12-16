@@ -552,10 +552,6 @@ class TvFirstRunAndQrLinkingTest {
                 skipAutoMigrate: Boolean,
             ): Pair<Status, String?> {
                 reopenCalls++
-                return fakeStatus(expectedChannel) to null
-            }
-            // The watchdog runs once the node has reopened: block the first post-reopen fetch instead.
-            override suspend fun fetchStatus(): Status {
                 if (!reopenStarted.isCompleted) reopenStarted.complete(Unit)
                 try {
                     withTimeout(5_000L) { reopenBlocked.await() }
@@ -567,8 +563,9 @@ class TvFirstRunAndQrLinkingTest {
                     if (!reopenCancelled.isCompleted) reopenCancelled.complete(true)
                     throw e
                 }
-                return fakeStatus(expectedChannel)
+                return fakeStatus(expectedChannel) to null
             }
+            override suspend fun fetchStatus() = fakeStatus(expectedChannel)
             override suspend fun fetchIdentity() = IdentityInfo(channel = expectedChannel)
             override suspend fun fetchAccountSyncStatus() = AccountSyncStatus(open = true, accountKey = expectedAccount)
             override suspend fun fetchLibraryEntries() = emptyList<Entry>()

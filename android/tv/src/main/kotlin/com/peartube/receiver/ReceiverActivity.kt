@@ -1381,6 +1381,7 @@ private fun TvAppRoot(
                             scope.launch {
                                 runCatching { worker.reportState(playerStateJson(snap, endedOverride = true, includeTracks = includeTracks)) }
                             }
+                            model.finishCast(curPlay)
                             closeStream(clearModelPlayback = true, reportCastIdle = false)
                             break
                         }

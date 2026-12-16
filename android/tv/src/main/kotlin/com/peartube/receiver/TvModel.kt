@@ -5386,6 +5386,11 @@ class TvModel(
         playback.castCommandSeq?.let { castLoads.music(it) }
     }
 
+    /** The cast that [playback] plays reached its end; the video player closes next, and the load stays ended. */
+    fun finishCast(playback: TvActivePlayback) {
+        playback.castCommandSeq?.let(castLoads::finish)
+    }
+
     fun promoteActiveCastToMusic(
         playback: TvActivePlayback,
         positionMs: Long,
@@ -6385,6 +6390,7 @@ class TvModel(
                             runCatching {
                                 worker.reportState(TvMusicCastLogic.buildCastMusicReportJson(updated, ended = true))
                             }
+                            castLoads.musicSeq?.let(castLoads::finish)
                             stopMusic(reportCastIdle = false)
                             break
                         }

@@ -24,6 +24,7 @@ class TvCastLoadOwnerTest {
         fun video(seq: Long?) = call("video", java.lang.Long::class.java, seq)
         fun music(seq: Long?) = call("music", java.lang.Long::class.java, seq)
         fun releaseMusic(seq: Long) = call("releaseMusic", Long::class.javaPrimitiveType!!, seq) as Boolean
+        fun finish(seq: Long) = call("finish", Long::class.javaPrimitiveType!!, seq)
         val musicSeq: Long? get() = value.javaClass.getMethod("getMusicSeq").invoke(value) as Long?
     }
 
@@ -39,6 +40,24 @@ class TvCastLoadOwnerTest {
         assertEquals("the receiver keeps reading for the moved cast", emptyList<Long>(), owner.ended)
         owner.music(null)
         assertEquals(listOf(5L), owner.ended)
+    }
+
+    @Test
+    fun aCastThatPlayedToItsEndStaysEndedWhenItsPlayerCloses() {
+        val owner = Owner()
+        // The music player reported the track ended, then stopped.
+        owner.music(5)
+        owner.finish(5)
+        owner.music(null)
+        // The video player reported the film ended, then closed.
+        owner.video(6)
+        owner.finish(6)
+        owner.video(null)
+        assertEquals("the sender still shows both as finished", emptyList<Long>(), owner.ended)
+        // A later cast that stops early ends as before.
+        owner.video(7)
+        owner.video(null)
+        assertEquals(listOf(7L), owner.ended)
     }
 
     @Test

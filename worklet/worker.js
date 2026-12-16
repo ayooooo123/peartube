@@ -124,6 +124,9 @@ let lanWanted = false
 let lanHost = null
 let lanError = null
 let lanNote = null
+// Every node this worklet opens. The Android TV app starts it with `--receiver` (ReceiverWorker.kt) and never suspends
+// it, so each of its nodes (guest, linked or the receiver's own) may free partly dead blob files with copies of minutes.
+const workletNode = { worklet: true, suspendable: Bare.argv?.includes('--receiver') !== true }
 let suspended = false
 
 function currentDeviceIp() {
@@ -265,9 +268,7 @@ async function openReceiverNode(receiverOpts = null) {
       vaultKey: vaultKey || null,
       guest: Boolean(guest),
       onchange: update,
-      worklet: true,
-      // The TV never suspends its node, so the node may free partly dead blob files with copies of minutes.
-      suspendable: false,
+      ...workletNode,
       streamServer: !isHrpcClient(),
       keyPair: receiverKeyPair(castStorage),
       ...extra
@@ -400,7 +401,7 @@ const methods = {
         p2pOnlyMetadata: opts.p2pOnlyMetadata,
         seedFullMetadata: opts.seedFullMetadata,
         keyPair: useReceiverKey && castStorage ? receiverKeyPair(castStorage) : null,
-        worklet: true,
+        ...workletNode,
         streamServer: !isHrpcClient(),
         onchange: update
       })

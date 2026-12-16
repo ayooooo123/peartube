@@ -60,6 +60,7 @@ export function createTrafficGate({ node, uploadMbps = 0 }) {
       for (const rec of busyChannels.values()) {
         try {
           rec.msg.send(viewing ? 1 : 0)
+          // ast-grep-ignore: js-no-empty-catch -- the channel may already be closed; its onclose drops it
         } catch {}
       }
     }
@@ -149,6 +150,7 @@ export function createTrafficGate({ node, uploadMbps = 0 }) {
         if (bulkPaused && bulkConns.has(conn)) conn.resume()
         try {
           rec.msg.send(viewing ? 1 : 0)
+          // ast-grep-ignore: js-no-empty-catch -- the channel may already be closed; its onclose drops it
         } catch {}
       },
       onclose() {
@@ -165,6 +167,7 @@ export function createTrafficGate({ node, uploadMbps = 0 }) {
     })
     try {
       channel.open()
+      // ast-grep-ignore: js-no-empty-catch -- the mux may already be destroyed; the connection is closing
     } catch {}
   }
   // A busy claim counts only from a peer that has sent this node verified blocks: any stranger can open the channel,

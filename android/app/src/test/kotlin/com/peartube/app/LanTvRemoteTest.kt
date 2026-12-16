@@ -13,6 +13,24 @@ import java.net.ServerSocket
 import kotlin.concurrent.thread
 
 class LanTvRemoteTest {
+    /**
+     * Looked up by name: CI proof runs this file against the base revision too, where the function is missing,
+     * and only an assertion failure there proves the regression.
+     */
+    private fun withFound(devices: List<LanTvCastDevice>, found: LanTvCastDevice, answered: Boolean): List<LanTvCastDevice> {
+        val method = runCatching {
+            LanTvRemoteLogic::class.java.getMethod(
+                "withFound",
+                List::class.java,
+                LanTvCastDevice::class.java,
+                Boolean::class.javaPrimitiveType,
+            )
+        }.getOrNull()
+        assertNotNull("a TV's record keeps its address until its new one answers", method)
+        @Suppress("UNCHECKED_CAST")
+        return method!!.invoke(LanTvRemoteLogic, devices, found, answered) as List<LanTvCastDevice>
+    }
+
     @Test
     fun aKilledTvsCachedRecordDoesNotReplaceTheTvThatAnswers() {
         val live = LanTvCastDevice(id = "tv-pi", name = "PearTube TV · Pi 4", host = "10.0.10.129", port = 44963, platform = "androidtv")
@@ -20,21 +38,21 @@ class LanTvRemoteTest {
         val other = live.copy(id = "tv-den", port = 40000)
 
         // The live record resolved first and answered; the killed process's record resolves later and refuses.
-        var list = LanTvRemoteLogic.withFound(emptyList(), live, answered = false)
-        list = LanTvRemoteLogic.withFound(list, live, answered = true)
-        list = LanTvRemoteLogic.withFound(list, stale, answered = false)
+        var list = withFound(emptyList(), live, answered = false)
+        list = withFound(list, live, answered = true)
+        list = withFound(list, stale, answered = false)
         assertEquals(listOf(live), list)
 
         // The stale record resolved first; the live one replaces it once it answers.
-        list = LanTvRemoteLogic.withFound(emptyList(), stale, answered = false)
+        list = withFound(emptyList(), stale, answered = false)
         assertEquals(listOf(stale), list)
-        list = LanTvRemoteLogic.withFound(list, live, answered = false)
+        list = withFound(list, live, answered = false)
         assertEquals(listOf(stale), list)
-        list = LanTvRemoteLogic.withFound(list, live, answered = true)
+        list = withFound(list, live, answered = true)
         assertEquals(listOf(live), list)
 
         // Another TV is listed as soon as it is found.
-        assertEquals(listOf(live, other), LanTvRemoteLogic.withFound(list, other, answered = false))
+        assertEquals(listOf(live, other), withFound(list, other, answered = false))
     }
 
     @Test

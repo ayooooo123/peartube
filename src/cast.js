@@ -1425,15 +1425,16 @@ export function createCastController({
     return session
   }
 
-  // The newest cast or attach until it settles. A connection carries one cast channel, so a newer one waits for it
-  // before it opens its own, and an attach to the same TV shares it while no stop came after it.
-  let opening = null
+  // Per TV, the newest cast or attach until it settles. A connection carries one cast channel, so a newer one to the
+  // same TV waits for it before it opens its own, and an attach to that TV shares it while no stop came after it. A TV
+  // slow to answer never holds up another one.
+  const opening = new Map()
   function startSession(receiverId, command, timeoutMs) {
-    const done = openAndSend(receiverId, command, timeoutMs, opening?.done)
-    const mine = { receiverId, done, attempt }
-    opening = mine
+    const done = openAndSend(receiverId, command, timeoutMs, opening.get(receiverId)?.done)
+    const mine = { done, attempt }
+    opening.set(receiverId, mine)
     const settle = () => {
-      if (opening === mine) opening = null
+      if (opening.get(receiverId) === mine) opening.delete(receiverId)
     }
     done.then(settle, settle)
     return done
@@ -1535,7 +1536,8 @@ export function createCastController({
           20_000
         )
       } catch (err) {
-        streamRelay.clear()
+        // Only this cast's stream: a newer cast that replaced this one may already have exposed its own.
+        streamRelay.release(magnetUrl)
         throw err
       }
     }
@@ -1566,7 +1568,8 @@ export function createCastController({
   // Reconnects as a remote control to a TV receiver that is already playing on its own. While a TV is slow to answer,
   // the app may ask again from several places; those asks share the one in flight, so none replaces it before it opens.
   function castAttach({ receiverId }) {
-    if (opening?.receiverId === receiverId && opening.attempt === attempt) return opening.done
+    const inFlight = opening.get(receiverId)
+    if (inFlight?.attempt === attempt) return inFlight.done
     return startSession(receiverId, { action: 'status' }, 10_000)
   }
 

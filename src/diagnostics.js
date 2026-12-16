@@ -184,10 +184,11 @@ export function withDiagnostics(sink) {
     info: tee('info'),
     warn: tee('warn'),
     error: tee('error'),
-    // A structured event: what happened in `area`, with small fields a support reader can filter on.
+    // A structured event: what happened in `area`, with small fields a support reader can filter on. Only a warning or
+    // an error also reaches the console: Node's console.info writes to stdout, which CLIs keep for their JSON output.
     event(level, area, msg, fields = null) {
       const e = record(level, area, msg, fields)
-      sink[level](`[${area}] ${e.msg}${e.fields ? ' ' + json(e.fields) : ''}`)
+      if (level !== 'info') sink[level](`[${area}] ${e.msg}${e.fields ? ' ' + json(e.fields) : ''}`)
     }
   }
 }

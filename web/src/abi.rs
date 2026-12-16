@@ -16,6 +16,26 @@ pub unsafe extern "C" fn pt_free(ptr: *mut u8, len: usize) {
     }
 }
 
+/// Packs one profile 5 RPU NAL (`ptr..ptr + len`) into the output buffer in the `doviP5Params` step layout,
+/// as a one-frame segment at pts 0. Returns the byte length, or 0 if the RPU does not parse.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pt_dovi_p5_params(ptr: *const u8, len: usize) -> usize {
+    if ptr.is_null() || len == 0 {
+        return 0;
+    }
+    let nal = unsafe { core::slice::from_raw_parts(ptr, len) };
+    let mut data_4byte = Vec::with_capacity(4 + len);
+    data_4byte.extend_from_slice(&(len as u32).to_be_bytes());
+    data_4byte.extend_from_slice(nal);
+    let pkt = GopPacket { pts_90k: 0, sync: true, data_4byte };
+    let bytes = dovi_p5_params_bytes(&mut dovi_p5::P5Tracker::default(), &[pkt]).unwrap_or_default();
+    STATE.with(|c| {
+        let mut st = c.borrow_mut();
+        st.out_buf = OutBytes::Owned(bytes);
+        st.out_buf.len()
+    })
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn pt_json_ptr() -> *const u8 {
     STATE.with(|c| c.borrow().json_buf.as_ptr())
@@ -41,6 +61,7 @@ pub const STEP_YIELD: i32 = 9;
 pub const STEP_YIELD_BLOCK: i32 = 10;
 pub const STEP_MSE_AUDIO_INIT: i32 = 11;
 pub const STEP_MSE_AUDIO_SEGMENT: i32 = 12;
+pub const STEP_DOVI_P5_PARAMS: i32 = 13;
 
 pub const MODE_SOFTWARE: i32 = 0;
 pub const MODE_MSE: i32 = 1;
@@ -55,7 +76,7 @@ pub extern "C" fn pt_abi_json() -> usize {
     STATE.with(|c| {
         let mut st = c.borrow_mut();
         st.json_buf = format!(
-            r#"{{"tier":"{tier}","step":{{"needBytes":{STEP_NEED_BYTES},"needsFull":{STEP_NEEDS_FULL},"eof":{STEP_EOF},"mseInit":{STEP_MSE_INIT},"mseSegment":{STEP_MSE_SEGMENT},"mseAudioInit":{STEP_MSE_AUDIO_INIT},"mseAudioSegment":{STEP_MSE_AUDIO_SEGMENT},"videoRgba":{STEP_VIDEO_RGBA},"audioPlanarF32":{STEP_AUDIO_PLANAR_F32},"subText":{STEP_SUB_TEXT},"subBitmap":{STEP_SUB_BITMAP},"videoYuv420":{STEP_VIDEO_YUV420},"videoPacket":{STEP_VIDEO_PACKET},"yield":{STEP_YIELD},"yieldBlock":{STEP_YIELD_BLOCK}}},"mode":{{"software":{MODE_SOFTWARE},"mse":{MODE_MSE},"webcodecs":{MODE_WEBCODECS}}},"limits":{{"maxHiddenGops":{MAX_HIDDEN_GOPS},"maxGopPkts":{MAX_GOP_PKTS},"prefetchInFlight":{pf_in_flight},"prefetchLookahead":{pf_lookahead},"maxCacheBlocks":{max_cache_blocks}}}}}"#
+            r#"{{"tier":"{tier}","step":{{"needBytes":{STEP_NEED_BYTES},"needsFull":{STEP_NEEDS_FULL},"eof":{STEP_EOF},"mseInit":{STEP_MSE_INIT},"mseSegment":{STEP_MSE_SEGMENT},"mseAudioInit":{STEP_MSE_AUDIO_INIT},"mseAudioSegment":{STEP_MSE_AUDIO_SEGMENT},"doviP5Params":{STEP_DOVI_P5_PARAMS},"videoRgba":{STEP_VIDEO_RGBA},"audioPlanarF32":{STEP_AUDIO_PLANAR_F32},"subText":{STEP_SUB_TEXT},"subBitmap":{STEP_SUB_BITMAP},"videoYuv420":{STEP_VIDEO_YUV420},"videoPacket":{STEP_VIDEO_PACKET},"yield":{STEP_YIELD},"yieldBlock":{STEP_YIELD_BLOCK}}},"mode":{{"software":{MODE_SOFTWARE},"mse":{MODE_MSE},"webcodecs":{MODE_WEBCODECS}}},"limits":{{"maxHiddenGops":{MAX_HIDDEN_GOPS},"maxGopPkts":{MAX_GOP_PKTS},"prefetchInFlight":{pf_in_flight},"prefetchLookahead":{pf_lookahead},"maxCacheBlocks":{max_cache_blocks}}}}}"#
         ).into_bytes();
         st.json_buf.len()
     })
@@ -382,6 +403,7 @@ pub unsafe extern "C" fn pt_open(ext_ptr: *const u8, ext_len: usize) -> i32 {
     STATE.with(|cell| {
         let mut st = cell.borrow_mut();
         st.session = None;
+        let native_dovi_p5 = st.native_dovi_p5;
         controller::CACHE.with(|c| c.borrow_mut().clear_miss());
         let core_ctx = &*CORE_REGISTRY;
         let streaming_io = Arc::new(AtomicBool::new(false));
@@ -620,7 +642,7 @@ pub unsafe extern "C" fn pt_open(ext_ptr: *const u8, ext_len: usize) -> i32 {
         let stream_len = ffi::stream_len();
         let mse_no_kf = first_video
             .and_then(|vi| streams.iter().find(|s| s.index == vi))
-            .and_then(|vs| probe_mse_video(vs, None));
+            .and_then(|vs| probe_mse_video(vs, None, native_dovi_p5));
         let first_kf_off = seek_cues
             .first()
             .map(|c| c.cluster_off)
@@ -646,7 +668,7 @@ pub unsafe extern "C" fn pt_open(ext_ptr: *const u8, ext_len: usize) -> i32 {
         let mse_cfg = if first_kf_bytes.is_some() {
             first_video
                 .and_then(|vi| streams.iter().find(|s| s.index == vi))
-                .and_then(|vs| probe_mse_video(vs, first_kf_bytes))
+                .and_then(|vs| probe_mse_video(vs, first_kf_bytes, native_dovi_p5))
         } else {
             mse_no_kf
         };
@@ -821,6 +843,7 @@ pub unsafe extern "C" fn pt_open(ext_ptr: *const u8, ext_len: usize) -> i32 {
             out_queue: VecDeque::new(),
             frame_pool: Vec::with_capacity(6),
             mse_seg_buf: None,
+            dovi_p5: Default::default(),
             video_idx: first_video,
             seek_idx: first_video,
             audio_idx: first_audio,
@@ -941,6 +964,13 @@ pub extern "C" fn pt_configure(video_stream: i32, audio_stream: i32, sub_stream:
         }
         0
     })
+}
+
+/// Tells the next `pt_open` whether the browser decodes Dolby Vision profile 5 in MSE. With it, profile 5 keeps its
+/// `dvcC` record; without it, profile 5 goes out as plain HEVC with per-segment shader parameters.
+#[unsafe(no_mangle)]
+pub extern "C" fn pt_set_native_dovi_p5(enabled: i32) {
+    STATE.with(|cell| cell.borrow_mut().native_dovi_p5 = enabled != 0);
 }
 
 /// Enables or disables native lossless FLAC fMP4 audio output for MSE dual-SourceBuffer playback.
@@ -2128,6 +2158,10 @@ fn run_step_inner(st: &mut WasmState, yield_ctx: Option<(bool, bool, u64, f64)>)
             st.out_dur = end;
             st.out_w = key_ms;
             STEP_MSE_SEGMENT
+        }
+        Some(OutItem::DoviP5Params(data)) => {
+            st.out_buf = OutBytes::Owned(data);
+            STEP_DOVI_P5_PARAMS
         }
         Some(OutItem::MseAudioInit { data, rate }) => {
             st.out_buf = OutBytes::Owned(data);

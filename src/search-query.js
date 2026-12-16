@@ -5,7 +5,6 @@ import { ID, parseUri } from './protocol.js'
 export const MAX_URI = 2048 // UTF-8 bytes
 const MAX_QUERY = 120
 const MAX_WORDS = 8
-const HOLDER_FILES = 64
 const HOLDERS_PER_FILE = 4
 
 // A query and a title fold the same way: case, width and the accents of Latin and Greek letters go; a mark stays
@@ -52,24 +51,20 @@ export function checkHit(hit) {
   return entry
 }
 
-// The relays that answered a hit for each file (`<blobs>:<blockOffset>`), the newest kept: 4 per file, 64 files.
-export function createHolders() {
-  const files = new Map() // file -> Set of relay hexes, newest last; newest file last
-  return {
-    add(entry, hex) {
-      const file = `${entry.blobs}:${entry.blob.blockOffset}`
-      const held = files.get(file) || new Set()
-      files.delete(file)
-      files.set(file, held)
-      held.delete(hex)
-      held.add(hex)
-      if (held.size > HOLDERS_PER_FILE) held.delete(held.values().next().value)
-      if (files.size > HOLDER_FILES) files.delete(files.keys().next().value)
-    },
-    // The ones in `live` first, then the newest.
-    of(file, live) {
-      const newest = [...(files.get(file) || [])].reverse()
-      return [...newest.filter((hex) => live.has(hex)), ...newest.filter((hex) => !live.has(hex))]
+// The relays that answered a hit for a file (`<blobs>:<blockOffset>`) in the searches kept (`runs`, newest last, each
+// row's relays newest last): those in `live` first, then the newest, at most 4. Every result a search shows is a row
+// of its run, so each keeps its relays as long as the search is kept.
+export function holdersIn(runs, file, live) {
+  const newest = new Set()
+  for (const run of [...runs.values()].reverse()) {
+    for (const { entry, relays } of run.rows.values()) {
+      if (`${entry.blobs}:${entry.blob.blockOffset}` !== file) continue
+      for (const hex of [...relays].reverse()) newest.add(hex)
     }
   }
+  const all = [...newest]
+  return [...all.filter((hex) => live.has(hex)), ...all.filter((hex) => !live.has(hex))].slice(
+    0,
+    HOLDERS_PER_FILE
+  )
 }

@@ -482,6 +482,7 @@ export async function createReceiver({
   let adHandle = null
   let holders = [] // stops reading from the peers the loaded link names as holding the film
   let loads = 0 // counts loads and stops, so a load that another one or a stop overtook dials no one
+  let loadSeq = 0 // the command seq of the load now playing; the player's reports that end it name it
   // Wrong pairing codes, counted apart for LAN links and all others: a stranger across the internet cannot lock out
   // pairing in the room.
   const pairFailures = { lan: [], far: [], peers: new Map() }
@@ -716,6 +717,7 @@ export async function createReceiver({
   function releaseHolders() {
     for (const leave of holders) leave()
     holders = []
+    loadSeq = 0
   }
 
   // A load that a newer load, a stop or close overtook while it waited goes no further: it must not install its film
@@ -845,8 +847,9 @@ export async function createReceiver({
         subtitle: null,
         error: null
       })
+      loadSeq = ++commandSeq
       const fullCmd = {
-        seq: ++commandSeq,
+        seq: loadSeq,
         action: 'load',
         entry: prepared.entry,
         mode: prepared.mode,
@@ -1096,6 +1099,14 @@ export async function createReceiver({
     state: () => state,
     reportState(patch) {
       if (!patch || typeof patch !== 'object') return state
+      // The player stopped (idle) or could not start (failed). A report that names its load by `seq` ends only that
+      // load: it frees the peers read for it, and a report for an older load changes nothing. One without `seq`, from
+      // an older player, acts as before.
+      const ends = Boolean(patch.idle || patch.failed)
+      if (ends && patch.seq != null) {
+        if (Number(patch.seq) !== loadSeq) return state
+        releaseHolders()
+      }
       if (patch.idle) {
         activeMedia = null
         return updateState(idleCastState())

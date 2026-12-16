@@ -846,6 +846,8 @@ private fun TvAppRoot(
             )
         }
         if (closeAction.reportCastIdle) {
+            // `seq` names the load this player played, so the receiver can tell this report from one for a newer load.
+            val loadSeq = closingPlay?.castCommandSeq
             scope.launch {
                 runCatching {
                     worker.reportState(
@@ -854,7 +856,8 @@ private fun TvAppRoot(
                             .put("playing", false)
                             .put("buffering", false)
                             .put("ended", true)
-                            .put("positionMs", 0),
+                            .put("positionMs", 0)
+                            .apply { if (loadSeq != null) put("seq", loadSeq) },
                     )
                 }
             }
@@ -1056,6 +1059,20 @@ private fun TvAppRoot(
                 model.recoverFromPlaybackError(play, errMsg, play.startPositionMs)
             } else {
                 openError = errMsg
+                // The cast ends here: tell the receiver, so it stops reading for this load.
+                val loadSeq = play.castCommandSeq
+                scope.launch {
+                    runCatching {
+                        worker.reportState(
+                            JSONObject()
+                                .put("failed", true)
+                                .put("error", errMsg)
+                                .put("playing", false)
+                                .put("buffering", false)
+                                .apply { if (loadSeq != null) put("seq", loadSeq) },
+                        )
+                    }
+                }
                 model.clearActivePlayback()
             }
         }

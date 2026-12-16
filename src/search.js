@@ -12,7 +12,7 @@ import { SEARCH } from '../spec/protocols.js'
 import { openChannel, serveChannel } from './control-channel.js'
 import { describeEntry, formatWatchUri } from './protocol.js'
 import { diversityBucketForAddress } from './private-overlay.js'
-import { MAX_URI, checkHit, createHolders, fold, validId, words } from './search-query.js'
+import { MAX_URI, checkHit, fold, holdersIn, validId, words } from './search-query.js'
 
 export const SEARCH_TOPIC = hypercoreCrypto.hash(b4a.from('peartube/search/v2/0'))
 const MAX_HITS = 20
@@ -74,7 +74,6 @@ export function createGlobalSearch({
   const peerHits = new Map() // peerHex -> stamp[]
   const unpairs = new Map() // conn -> stop answering
   const nodeHits = []
-  const holders = createHolders()
 
   function pruneRefused(now = Date.now()) {
     for (const [conn, until] of refusedConns) {
@@ -311,7 +310,6 @@ export function createGlobalSearch({
       const entry = checkHit(hit)
       if (!entry) continue
       allowCoreOnConn?.(conn, entry.blobs)
-      holders.add(entry, hex)
       const b = entry.blob
       const key = `search/${entry.blobs}:${b.blockOffset}:${b.blockLength}:${b.byteOffset}:${b.byteLength}`
       let row = run.rows.get(key)
@@ -319,10 +317,9 @@ export function createGlobalSearch({
         row = { key, entry, relays: new Set(), exact: run.mid && entry.id === run.mid ? 1 : 0 }
         run.rows.set(key, row)
       }
-      if (!row.relays.has(hex)) {
-        row.relays.add(hex)
-        added = true
-      }
+      // Newest last: a cast link names the relays that answered most recently.
+      if (!row.relays.delete(hex)) added = true
+      row.relays.add(hex)
     }
     if (added && run.delivered) onUpdate?.()
   }
@@ -523,7 +520,7 @@ export function createGlobalSearch({
   // The relays that answered a hit for the file at `<blobs>:<blockOffset>`, the ones this node is connected to first,
   // then the newest: a cast link names them, so the TV can ask them for it.
   const holdersOf = (file) =>
-    holders.of(file, new Set([...peerConnections()].filter((c) => !c.destroyed).map(hexOf)))
+    holdersIn(runs, file, new Set([...peerConnections()].filter((c) => !c.destroyed).map(hexOf)))
 
   // Asks the peer on `conn` for one file by its id and title. A relay lets the asker read the core of each file it
   // answers with on that connection, even on one it keeps to search; the answer itself is not used.

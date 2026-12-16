@@ -36,12 +36,19 @@ class JobListOrder {
 /**
  * One running save. [jobId] is "" while the acquire request is in flight. Only a job list whose request
  * started at snapshot [after] or later can show the job. [seen] is true once such a list showed it running.
+ * [acquireId] is the lowercase id that the saved item gets in the library.
  */
-data class ExternalSaveJob(val jobId: String = "", val after: Long = 0L, val seen: Boolean = false)
+data class ExternalSaveJob(
+    val jobId: String = "",
+    val after: Long = 0L,
+    val seen: Boolean = false,
+    val acquireId: String = "",
+)
 
 /**
  * Saves that started on an external video page. [jobs] maps a save key to its running save. A key moves to
- * [saved] when its job is done.
+ * [saved] when its job is done. [saved] maps the key to the lowercase library id of the saved item, so
+ * [removed] can bring the Save button back when that item leaves the library.
  *
  * The page cannot use the acquire id of the watch result for this: an audio save gets a different acquire
  * id (a music track id), so only the job id that the acquire request returns identifies the save.
@@ -52,7 +59,7 @@ data class ExternalSaveJob(val jobId: String = "", val after: Long = 0L, val see
  */
 data class ExternalSaves(
     val jobs: Map<String, ExternalSaveJob> = emptyMap(),
-    val saved: Set<String> = emptySet(),
+    val saved: Map<String, String> = emptyMap(),
 ) {
     val pending: Boolean get() = jobs.isNotEmpty()
 
@@ -66,9 +73,16 @@ data class ExternalSaves(
 
     /** Binds [key] to [job]. [after] is the number of the next job list request that starts. */
     fun submitted(key: String, job: AcquireJob, after: Long): ExternalSaves = when {
-        job.isActive -> copy(jobs = jobs + (key to ExternalSaveJob(job.jobId, after)))
-        job.isDone -> copy(jobs = jobs - key, saved = saved + key)
+        job.isActive -> copy(jobs = jobs + (key to ExternalSaveJob(job.jobId, after, acquireId = libraryId(job))))
+        job.isDone -> copy(jobs = jobs - key, saved = saved + (key to libraryId(job)))
         else -> copy(jobs = jobs - key)
+    }
+
+    /** Forgets every finished save of the item with library id [acquireId], after the user removed it. */
+    fun removed(acquireId: String): ExternalSaves {
+        val id = acquireId.trim().lowercase(Locale.ROOT)
+        if (id.isEmpty() || id !in saved.values) return this
+        return copy(saved = saved.filterValues { it != id })
     }
 
     /** Drops [key] when its acquire request ended without a job (an error or a cancelled request). */
@@ -83,7 +97,7 @@ data class ExternalSaves(
         if (jobs.isEmpty()) return this
         val byId = listed.associateBy { it.jobId }
         val left = LinkedHashMap<String, ExternalSaveJob>(jobs.size)
-        val done = HashSet<String>()
+        val done = HashMap<String, String>()
         for ((key, save) in jobs) {
             if (save.jobId.isEmpty() || snapshot < save.after) {
                 left[key] = save
@@ -91,14 +105,16 @@ data class ExternalSaves(
             }
             val job = byId[save.jobId]
             when {
-                job == null -> if (save.seen) done += key else left[key] = save
+                job == null -> if (save.seen) done[key] = save.acquireId else left[key] = save
                 job.isActive -> left[key] = save.copy(seen = true)
-                job.isDone -> done += key
+                job.isDone -> done[key] = libraryId(job).ifEmpty { save.acquireId }
             }
         }
         val next = ExternalSaves(left, saved + done)
         return if (next == this) this else next
     }
+
+    private fun libraryId(job: AcquireJob): String = job.id.trim().lowercase(Locale.ROOT)
 }
 
 /**

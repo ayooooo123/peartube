@@ -6738,9 +6738,14 @@ class AppModel(private val app: Application) {
     }
 
     fun removeChannelEntry(key: String) {
+        val libraryId = entries.value.firstOrNull { it.key == key }?.id
         scope.launch {
             runCatching { worker.removeEntry(key) }
-                .onSuccess { notice.value = "Removed from channel"; refresh() }
+                .onSuccess {
+                    if (libraryId != null) externalSaves.value = externalSaves.value.removed(libraryId)
+                    notice.value = "Removed from channel"
+                    refresh()
+                }
                 .onFailure { error.value = it.message }
         }
     }

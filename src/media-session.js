@@ -392,7 +392,10 @@ export function createMediaSessionManager(opts = {}) {
           served += rawChunk.byteLength
           if (trackPlayhead) progress.set(hex, start + served)
           advanceWindow()
+          // A player that holds the read back is no network stall (src/media-stall.js).
+          stallWatch?.pause()
           await emitChunked(rawChunk, chunkBytes, emit, () => stopped || Boolean(signal?.aborted))
+          stallWatch?.resume()
         }
       }
     } catch (err) {

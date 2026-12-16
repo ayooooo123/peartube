@@ -11,9 +11,9 @@ function hexFor(i) {
 }
 
 // Builds a catalog ctx whose in-memory swarm state is fixed per entry, so every
-// (owned/cache, open, wholePeers, topicSettled) combination is deterministic and the listing can be
-// proven to read only in-memory state: `entryHealth` for open/wholePeers and `isDiscoverySettled` for
-// the discovery round. Any DHT lookup/announce/bucket join or core open during the listing is recorded
+// (owned/cache, open, wholePeers, settled, rangesKnown) combination is deterministic and the listing can
+// be proven to read only in-memory state: `entryHealth` reports all of them for the core that serves. The
+// listed copy's own topic (`isDiscoverySettled`) can differ from it after a failover (`ownTopicSettled`). Any DHT lookup/announce/bucket join or core open during the listing is recorded
 // (or throws), so the test fails if the availability fields ever provoke network traffic.
 function makeAvailabilityCtx(specs) {
   const rawEntries = specs.map((s, i) => ({ sub: `${s.id}/w/${i}:0`, entry: s.entry }))
@@ -21,14 +21,19 @@ function makeAvailabilityCtx(specs) {
   const ownedBlobs = new Map()
   const cachedBlobs = new Map()
   const health = new Map()
-  const settled = new Map()
+  const ownTopic = new Map()
   const cachedByHex = new Map()
   for (const s of specs) {
     const hex = s.entry.blobs
     if (s.owned) ownedBlobs.set(hex, {})
     if (!s.owned && s.cached > 0) cachedBlobs.set(hex, { blocks: 1, length: 1 })
-    health.set(hex, { open: s.open, wholePeers: s.wholePeers, rangesKnown: s.rangesKnown })
-    settled.set(hex, s.settled)
+    health.set(hex, {
+      open: s.open,
+      wholePeers: s.wholePeers,
+      discoverySettled: s.settled,
+      rangesKnown: s.rangesKnown
+    })
+    ownTopic.set(hex, s.ownTopicSettled ?? s.settled)
     cachedByHex.set(hex, s.cached)
   }
   const calls = { entryHealth: 0, lookups: [] }
@@ -79,7 +84,7 @@ function makeAvailabilityCtx(specs) {
     },
     net: {
       offerCopy: () => {},
-      isDiscoverySettled: (hex) => settled.get(hex) === true,
+      isDiscoverySettled: (hex) => ownTopic.get(hex) === true,
       lookupContent: () => {
         calls.lookups.push('lookupContent')
       },
@@ -243,4 +248,38 @@ test('a complete local copy plays offline regardless of open/seeders/discovery',
   assert.equal(r.seeders, 0)
   assert.equal(r.swarmState, 'discovering')
   assert.equal(r.playable, true)
+})
+
+test('after a failover, the swarm state follows the copy that serves, not the listed copy topic', async () => {
+  const spec = (n, ownTopicSettled, settled) => {
+    const id = `mb:failover:s01e0${n}`
+    return {
+      id,
+      owned: false,
+      cached: 0,
+      open: true,
+      wholePeers: 0,
+      settled,
+      ownTopicSettled,
+      rangesKnown: true,
+      entry: {
+        type: 'announce',
+        id,
+        title: `Failover ${n}`,
+        size: SIZE,
+        sha256: hexFor(0x400000 + n),
+        blobs: hexFor(0x410000 + n),
+        blob: { blockOffset: 0, blockLength: 55, byteOffset: 0, byteLength: SIZE }
+      }
+    }
+  }
+  // 1: the listed copy's lookup never settles, the serving copy's lookup did. 2: the reverse.
+  const { ctx } = makeAvailabilityCtx([spec(1, false, true), spec(2, true, false)])
+  const byId = new Map((await createCatalog(ctx).search()).map((r) => [r.id, r]))
+  assert.equal(byId.get('mb:failover:s01e01').swarmState, 'settled', 'the serving copy settled')
+  assert.equal(
+    byId.get('mb:failover:s01e02').swarmState,
+    'discovering',
+    'a settled listed copy does not settle a serving copy that is still discovering'
+  )
 })

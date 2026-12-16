@@ -266,3 +266,43 @@ test('a refresh clears the verdict, and an older round that finishes late does n
   assert.equal(queries, 1, 'the third round queried the DHT once')
   assert.equal(net.isDiscoverySettled(hex), false, 'a late older round does not settle the blob')
 })
+
+test('a seeder that leaves before the flush ends keeps the round from settling', async (t) => {
+  const testnet = await createTestnet(4)
+  const net = await createNetwork(makeNetCtx({ bootstrap: testnet.bootstrap }))
+  const seeder = new Hyperswarm({ bootstrap: testnet.bootstrap })
+  seeder.on('connection', (conn) => conn.on('error', () => {}))
+  net.swarm.on('connection', (conn) => conn.on('error', () => {}))
+  t.after(async () => {
+    clearInterval(net.rotateTimer)
+    clearInterval(net.refreshTimer)
+    await net.destroySwarm()
+    await seeder.destroy()
+    await testnet.destroy()
+  })
+  assert.equal(typeof net.discoveredPeers, 'function', 'network exposes discoveredPeers')
+
+  const hex = keyHex()
+  await seeder
+    .join(hypercoreCrypto.discoveryKey(b4a.from(hex, 'hex')), { server: true, client: false })
+    .flushed()
+  // The round finds the seeder and connects to it, then holds at its flush.
+  const flushes = []
+  net.swarm.flush = () => new Promise((resolve) => flushes.push(resolve))
+  net.lookupContent(hex)
+  await until(() => flushes.length === 1 && net.discoveredPeers(hex).length === 1)
+  assert.equal(net.discoveredPeers(hex).length, 1, 'the round connected to the seeder')
+  assert.equal(flushes.length, 1, 'the round reached its flush')
+
+  // The sole seeder leaves before the flush ends. The round found it, so the verdict must not stand.
+  await seeder.destroy()
+  await until(() => net.discoveredPeers(hex).length === 0)
+  assert.equal(net.discoveredPeers(hex).length, 0, 'the seeder disconnected')
+  flushes[0](true)
+  for (let i = 0; i < 20; i++) await tick()
+  assert.equal(
+    net.isDiscoverySettled(hex),
+    false,
+    'a seeder lost before the flush ended keeps the blob discovering'
+  )
+})

@@ -196,14 +196,15 @@ export async function createNetworkTopics(ctx, { swarm, isPrivate, getLan, conte
   const lookups = new Map() // the same, least recently read first
   const lastLookupRefresh = new Map()
   // A blob's discovery settles once the latest lookup round for its own topic finishes and the swarm flushes the
-  // connections it found. The verdict holds only while every peer that round found is still connected: a seeder
-  // that left makes it stale until a later round settles again. The seeder count is not known yet either: each
-  // found peer must still open the core and send its ranges (`rangesKnown` in blobs.js checks that against
-  // `discoveredPeers`). Reading this never touches the DHT, and a catalog listing never writes it.
+  // connections it found. The verdict holds only while every peer that the round found is still connected, also a
+  // peer that left before the flush ended: a seeder that left makes the verdict stale until a later round settles
+  // again. The seeder count is not known yet either: each found peer must still open the core and send its ranges
+  // (`rangesKnown` in blobs.js checks that against `discoveredPeers`). Reading this never touches the DHT, and a
+  // catalog listing never writes it.
   function isDiscoverySettled(hex) {
     const held = lookups.get(hex)
     if (held?.settled !== true) return false
-    const connected = new Set(discoveredPeers(hex).map((key) => b4a.toString(key, 'hex')))
+    const connected = new Set(discoveredPeers(hex).map(keyHex))
     return held.found.every((key) => connected.has(key))
   }
   // The connected peers that the swarm found on this blob's topic. Hyperswarm records every topic it found a
@@ -218,6 +219,21 @@ export async function createNetworkTopics(ctx, { swarm, isPrivate, getLan, conte
     }
     return found
   }
+  const keyHex = (key) => b4a.toString(key, 'hex')
+  // A round counts every peer that is connected on its topic at any moment while it runs. Hyperswarm can add a
+  // topic to the record of a peer that is already connected, so a peer is noted when it connects and again when
+  // it disconnects.
+  function notePeer(conn, info) {
+    if (!info) return
+    for (const held of lookups.values()) {
+      if (held.seen && info.topics.some((t) => b4a.equals(t, held.topic)))
+        held.seen.add(keyHex(conn.remotePublicKey))
+    }
+  }
+  swarm.on('connection', (conn, info) => {
+    notePeer(conn, info)
+    conn.once('close', () => notePeer(conn, info))
+  })
   // One lookup round for a held topic; a round already in flight is joined, not repeated. Hyperswarm reports
   // a failed topic query as false (or a rejection when joined), and swarm.flush() resolves true anyway, so
   // only the topic's own result counts. A failed round proves nothing about the seeder count: the blob stays
@@ -228,6 +244,7 @@ export async function createNetworkTopics(ctx, { swarm, isPrivate, getLan, conte
     const round = (held.round || 0) + 1
     held.round = round
     held.settled = false
+    held.seen = new Set(discoveredPeers(hex).map(keyHex))
     const latest = () => lookups.get(hex) === held && held.round === round
     held.session
       .refresh()
@@ -235,7 +252,8 @@ export async function createNetworkTopics(ctx, { swarm, isPrivate, getLan, conte
         if (found === false || swarm.suspended || !latest()) return
         await swarm.flush()
         if (!latest()) return
-        held.found = discoveredPeers(hex).map((key) => b4a.toString(key, 'hex'))
+        for (const key of discoveredPeers(hex)) held.seen.add(keyHex(key))
+        held.found = [...held.seen]
         held.settled = true
       })
       .catch(topicError)

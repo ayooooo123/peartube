@@ -304,9 +304,11 @@ export function createCatalog(ctx) {
     const fullCache = Number(rest.size) > 0 && Number(rest.cachedBytes) >= Number(rest.size)
     // Settled needs both a finished lookup and the ranges of every peer it found: a seeder that connected but
     // has not sent its ranges yet counts as 0 whole peers, and Android hides a settled entry with no seeders.
-    const topicSettled = ctx.net.isDiscoverySettled(entry.blobs)
+    // Both come from the core that serves, which after a failover is the other copy.
     const swarmState =
-      open && topicSettled && health.rangesKnown === true ? 'settled' : 'discovering'
+      open && health.discoverySettled === true && health.rangesKnown === true
+        ? 'settled'
+        : 'discovering'
     const playable = Boolean(local || fullCache || (open && seeders > 0))
     return {
       ...rest,

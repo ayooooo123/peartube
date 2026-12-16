@@ -1,4 +1,7 @@
 import b4a from 'b4a'
+import { logger } from '#logger'
+import { attachLogFile } from './diagnostics.js'
+export { diagnosticsReport } from './diagnostics.js'
 import { cleanText, parseUri } from './protocol.js'
 import { formatAccessUri, generateRecoveryPhrase } from './mnemonic.js'
 import { createStorage } from './node/storage.js'
@@ -193,6 +196,8 @@ async function openNode(
 
   ctx.offlineBoot.enter()
   ctx.storage = await createStorage(ctx)
+  attachLogFile(storage)
+  logger.event('info', 'node', 'storage open', { worklet: isWorklet, guest: Boolean(guestOpt) })
   ctx.localDb = createLocalDb(ctx)
   await ctx.localDb.ready()
   undo.push(() => ctx.localDb.close())
@@ -211,12 +216,14 @@ async function openNode(
   ctx.channel = await createChannel(ctx)
   ctx.blobs = await createBlobs(ctx)
   ctx.net = await createNetwork(ctx)
+  logger.event('info', 'node', 'network up')
   ctx.telemetry = createTelemetry(ctx)
   ctx.account = await createAccountSync(ctx)
   undo.push(() => ctx.account.close())
   ctx.sources = await createSources(ctx)
   ctx.offlineBoot.exit()
   ctx.meta = await createMeta(ctx)
+  logger.event('info', 'node', 'open')
 
   async function finalizeClaim(nextVault, alias) {
     if (nextVault.channelKey !== ctx.channel.primaryKey) {

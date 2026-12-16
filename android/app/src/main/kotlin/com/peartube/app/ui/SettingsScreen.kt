@@ -66,15 +66,15 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.peartube.app.AppModel
-import com.peartube.app.BuildConfig
+import com.peartube.app.Diagnostics
 import com.peartube.app.LoopbackApi
 import com.peartube.app.MainActivity
 import com.peartube.app.PodcastImportFormat
 import com.peartube.app.RelayPeerSettings
 import com.peartube.app.ShareImportMode
+import com.peartube.app.appBuildProvenance
 import com.peartube.app.clampCacheMaxGb
 import com.peartube.app.findFragmentActivity
-import com.peartube.shared.BuildProvenance
 import com.peartube.shared.formatBytes
 import kotlinx.coroutines.launch
 import org.json.JSONArray
@@ -1272,6 +1272,7 @@ fun SettingsScreen(model: AppModel) {
                 }
 
                 AboutThisBuildRow()
+                DiagnosticsRow(model)
             }
         }
 
@@ -1505,17 +1506,7 @@ fun SettingsScreen(model: AppModel) {
 /** Which build this is: version, source commit, engine and build type. A tap copies it as one line for bug reports. */
 @Composable
 private fun AboutThisBuildRow() {
-    val build = remember {
-        BuildProvenance(
-            versionName = BuildConfig.VERSION_NAME,
-            versionCode = BuildConfig.VERSION_CODE,
-            sourceCommit = BuildConfig.SOURCE_COMMIT,
-            sourceModified = BuildConfig.SOURCE_MODIFIED,
-            engine = BuildConfig.ENGINE,
-            nativeCommit = BuildConfig.NATIVE_COMMIT,
-            buildType = BuildConfig.BUILD_TYPE,
-        )
-    }
+    val build = remember { appBuildProvenance() }
     val copyText = rememberCopyText()
     var copied by remember { mutableStateOf(false) }
     Column(
@@ -1537,6 +1528,54 @@ private fun AboutThisBuildRow() {
             }
         }
         Text(if (copied) "Copied" else "Tap to copy for a bug report", color = Dim, fontSize = 11.5.sp)
+    }
+}
+
+/** Copy / Share diagnostics: a redacted log for bug reports that still works when the engine is stuck. */
+@Composable
+private fun DiagnosticsRow(model: AppModel) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val copyText = rememberCopyText()
+    var busy by remember { mutableStateOf(false) }
+    var note by remember { mutableStateOf<String?>(null) }
+    fun export(then: (String) -> Unit) {
+        busy = true
+        note = null
+        scope.launch {
+            try {
+                then(model.diagnosticsExport())
+            } finally {
+                busy = false
+            }
+        }
+    }
+    Column(
+        modifier = Modifier.fillMaxWidth().cardSurface(CardShape).padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Text("Diagnostics", color = Ink, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+        Text(
+            note ?: "The engine log, the last crash and this build, for a bug report. No keys, phrases or addresses.",
+            color = Dim,
+            fontSize = 11.5.sp,
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            listOf(
+                "Copy diagnostics" to { text: String -> copyText(text); note = "Copied" },
+                "Share diagnostics" to { text: String -> Diagnostics.share(context, text) },
+            ).forEach { (label, then) ->
+                Box(
+                    modifier = Modifier
+                        .clip(PillShape)
+                        .background(Pearl)
+                        .tactilePress(enabled = !busy) { export(then) }
+                        .padding(horizontal = 13.dp, vertical = 7.dp),
+                ) {
+                    Text(if (busy) "…" else label, color = PearlInk, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                }
+            }
+        }
     }
 }
 

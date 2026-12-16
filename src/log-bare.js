@@ -1,11 +1,5 @@
-// Bare runtime logger backed by native OS logging (os_log, Logcat, syslog, TraceLogging).
+// Bare runtime logger backed by native OS logging (os_log, Logcat, syslog, TraceLogging), teed into diagnostics.
 import SystemLog from 'bare-system-logger'
+import { withDiagnostics } from './diagnostics.js'
 
-const sys = new SystemLog()
-
-export const logger = {
-  debug: (...args) => sys.debug(...args),
-  info: (...args) => sys.info(...args),
-  warn: (...args) => sys.warn(...args),
-  error: (...args) => sys.error(...args)
-}
+export const logger = withDiagnostics(new SystemLog())

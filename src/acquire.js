@@ -169,6 +169,7 @@ export function createAcquirer(
       // An announce that failed keeps its reason on show until a retry lands.
       if (!job.announce) job.error = null
       save()
+      logger.event('info', 'acquire', 'job started', { jobId: job.jobId, status: job.status })
       if (!job.announce && job.existing) {
         const op = await copyExisting(job, controller)
         if (closed) throw new Error('Closed')
@@ -311,6 +312,7 @@ export function createAcquirer(
       await announce(job.jobId, job.announce)
       // Cancelled while its write ran: the job left the list, and a late landing must not bring it back.
       if (job.status !== 'removed') markAnnounced(job)
+      logger.event('info', 'acquire', 'job done', { jobId: job.jobId, status: job.status })
     } catch (err) {
       if (job.status !== 'cancelled') job.status = job.announce ? 'announcing' : 'failed'
       job.error = err.message
@@ -327,6 +329,9 @@ export function createAcquirer(
         // Dead-letter 401/403/404/410 sources once instead of choking concurrency slots forever.
         if (TERMINAL_STATUS.has(err.status) || job.attempts >= maxAttempts) job.source = null
       }
+      const level = job.status === 'cancelled' || closed ? 'info' : 'warn'
+      const failure = { status: job.status, code: err.code, http: err.status, reason: err.message }
+      logger.event(level, 'acquire', 'job failed', { jobId: job.jobId, ...failure })
       // A job that will never run again must not leave a half-written core sitting on the array, nor a copy kept.
       if (job.status === 'cancelled' || (job.status === 'failed' && !job.source)) {
         if (job.store) node.dropStore?.(job.store)?.catch?.(() => {})
@@ -468,6 +473,7 @@ export function createAcquirer(
     const nextJobs = [...jobs, job]
     save(nextJobs)
     jobs = nextJobs
+    logger.event('info', 'acquire', 'job queued', { jobId: job.jobId, plugin })
     next()
     return publicJob(job)
   }
@@ -500,6 +506,7 @@ export function createAcquirer(
       }
       controller?.abort()
       if (!controller) drop()
+      logger.event('info', 'acquire', 'job cancelled', { jobId, was: prevStatus })
     } else {
       const nextJobs = jobs.filter((j) => j !== job)
       save(nextJobs)

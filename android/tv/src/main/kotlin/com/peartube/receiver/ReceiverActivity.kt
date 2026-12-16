@@ -1257,6 +1257,7 @@ private fun TvAppRoot(
                     latestHolder.snap = snap
                     model.updateRemoteVideoSnapshot(curPlay, snap)
                     if (curPlay.kind == TvPlaybackKind.Cast && TvMusicCastLogic.isAudioOnlyTracks(snap.tracks)) {
+                        model.handCastToMusic(curPlay)
                         closeStream(clearModelPlayback = true, reportCastIdle = false)
                         model.promoteActiveCastToMusic(
                             playback = curPlay,

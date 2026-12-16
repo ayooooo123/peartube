@@ -1454,11 +1454,15 @@ export async function createBlobs(ctx) {
 
   // Linking a guest or standalone TV to a phone reopens its node, and RocksDB closes only once a running copy ends:
   // past the TV's 60 s link deadline. So only a TV linked to an account copies, and Add Another Device never reopens
-  // it. It still copies only while no pairing is active. Nothing waits on a copy.
-  function blobCopyAllowed() {
-    if (ctx.channel.isGuest) return false
+  // it. It still copies only while no pairing is active. Nothing waits on a copy. The cache ceiling bounds the
+  // garbage of the TVs that never copy (`enforceCacheCeiling`).
+  function linkableTv() {
+    if (ctx.channel.isGuest) return true
     const founded = ctx.identity.foundedKey()
-    if (founded && founded === ctx.channel.primaryKey) return false
+    return Boolean(founded) && founded === ctx.channel.primaryKey
+  }
+  function blobCopyAllowed() {
+    if (linkableTv()) return false
     const st = ctx.pairing?.status()
     return !(st?.active || st?.joining || st?.accepting)
   }
@@ -1905,13 +1909,17 @@ export async function createBlobs(ctx) {
         logger.warn('blobs orphan adoption failed:', err?.message || err)
       })
       const budget = cacheMaxBytes
-      let total = cachedTotalBytes()
+      // A TV that never copies blobs frees a `.blob` file only once every block in it is cleared, so the cleared blocks
+      // still on disk count against the budget: evicting the oldest films clears whole files.
+      const garbage =
+        ctx.storage.blobGarbageBytes && linkableTv() ? await ctx.storage.blobGarbageBytes() : 0
+      let total = cachedTotalBytes() + garbage
       // The contribution is a promise to the user, but the filesystem has the final say: never fill the disk even
       // when the budget is larger (or unlimited), and give space back to downloads when they need it.
       const spare = cacheFloorBytes()
       const diskLimit = Number.isFinite(spare) ? Math.max(0, total + spare) : Infinity
       const limit = budget > 0 ? Math.min(budget, diskLimit) : diskLimit
-      if (total <= limit) return { evicted: 0, cachedBytes: total }
+      if (total <= limit) return { evicted: 0, cachedBytes: total - garbage }
       // Evict to 90 % of the budget: without hysteresis one film's trickle
       // would trigger a pass every couple of seconds.
       const target = Math.floor(limit * 0.9)
@@ -1978,7 +1986,7 @@ export async function createBlobs(ctx) {
               maxBytes: Math.max(0, total - target)
             }
           ).catch(() => 0)
-          total = cachedTotalBytes()
+          total = cachedTotalBytes() + garbage
           evicted += Math.max(0, beforeTrim - total)
         }
       }
@@ -1992,7 +2000,7 @@ export async function createBlobs(ctx) {
         }
         ctx.update()
       }
-      return { evicted, cachedBytes: total }
+      return { evicted, cachedBytes: total - garbage }
     })().finally(() => {
       ceilingPass = null
     })

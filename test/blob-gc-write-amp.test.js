@@ -320,3 +320,45 @@ test('a linked TV starts no blob copy while it adds a device, and copies again o
   await tv.reclaimBlobGarbage()
   assert.equal(counts.passes, 1, 'the copy runs once no pairing is active')
 })
+
+// A guest or standalone TV never copies, so its cleared blocks stay on disk until every block in their file is
+// cleared: they count against the cache budget, and evicting the oldest film clears its files.
+test('a guest TV counts uncopied blob garbage against its cache budget and evicts the oldest film', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'peartube-blob-gc-budget-'))
+  const pub = await createNode({ storage: join(dir, 'pub'), bootstrap: [] })
+  const tv = await createNode({
+    storage: join(dir, 'tv'),
+    bootstrap: [],
+    worklet: true,
+    suspendable: false,
+    guest: true
+  })
+  t.after(async () => {
+    await Promise.all([tv.close(), pub.close()])
+    rmSync(dir, { recursive: true, force: true })
+  })
+  const upstream = pub.store.replicate(true, { keepAlive: false })
+  upstream.pipe(tv.store.replicate(false, { keepAlive: false })).pipe(upstream)
+  const films = []
+  for (let i = 0; i < 2; i++) {
+    const { blobs } = await pub.put(
+      { id: `imdb:tt920000${i + 1}`, title: `Garbage Budget ${i + 1}` },
+      Readable.from([randomBytes(1536 * 1024)])
+    )
+    const core = await tv.blobCore(blobs)
+    await core.update({ wait: true })
+    await core.download({ start: 0, end: core.length }).done()
+    films.push(core)
+  }
+  tv.setCacheMaxBytes(4 * 1024 * 1024)
+  const RocksDB = createRequire(import.meta.url)('rocksdb-native')
+  const getProperty = RocksDB.prototype.getProperty
+  t.mock.method(RocksDB.prototype, 'getProperty', function (name) {
+    if (name === 'rocksdb.live-blob-file-garbage-size')
+      return Promise.resolve(String(2 * 1024 * 1024))
+    return getProperty.call(this, name)
+  })
+  await tv.enforceCacheCeiling()
+  assert.equal(await films[0].count(0, films[0].length), 0, 'the oldest film is evicted')
+  assert.ok((await films[1].count(0, films[1].length)) > 0, 'the newest film stays')
+})

@@ -53,6 +53,7 @@ const CAST_SERVICE_TYPE = 'peartube-cast'
 const CAST_LAN_TOPIC = hypercoreCrypto.hash(b4a.from('peartube-cast/v2'))
 // The mDNS TXT `v` of a receiver this version can cast to. Senders list any other as not current and never dial it.
 const CAST_TXT_VERSION = '3'
+const MAX_LINK = 2048 // the most of a load's link the wire carries (`commandToWire`, src/cast-control.js)
 const CORS = {
   'access-control-allow-origin': '*',
   'access-control-allow-methods': 'GET, HEAD, POST, DELETE, OPTIONS',
@@ -479,7 +480,8 @@ export async function createReceiver({
   let state = idleCastState()
   let activeMedia = null
   let adHandle = null
-  let holders = [] // stops dialing the peers the loaded link names as holding the film
+  let holders = [] // stops reading from the peers the loaded link names as holding the film
+  let loads = 0 // counts loads and stops, so a load that another one or a stop overtook dials no one
   // Wrong pairing codes, counted apart for LAN links and all others: a stranger across the internet cannot lock out
   // pairing in the room.
   const pairFailures = { lan: [], far: [], peers: new Map() }
@@ -717,6 +719,7 @@ export async function createReceiver({
   }
 
   async function prepareMediaLoad(cmd) {
+    const load = ++loads
     activeMedia = null
     releaseHolders()
     // Bounded as it travels (src/cast-control.js): this entry goes into every later state push.
@@ -766,8 +769,11 @@ export async function createReceiver({
     lastLoadedBlobs = blobs
     const opened = await node.openUri(cmd.magnetUrl)
     // A link without a channel names the relays that answered the sender's global search with this film; they hold
-    // it whole. Dialed until the next load or stop, and asked for this core alone.
-    holders = watch.peers.map((hex) => node.joinHolder(hex, blobs))
+    // it whole. Read from until the next load, a stop or close, and only for this file.
+    if (load === loads && !closing) {
+      releaseHolders()
+      holders = watch.peers.map((hex) => node.joinHolder(hex, watch.entry))
+    }
     const core = await node.blobCore(blobs)
     const token = randomHex(16)
     activeMedia = {
@@ -845,6 +851,7 @@ export async function createReceiver({
     if (action === 'stop') {
       // Keep seededBlobs downloading & seeding in Corestore so this TV remains a normal swarm peer!
       activeMedia = null
+      loads++
       releaseHolders()
       const fullCmd = { seq: ++commandSeq, action: 'stop' }
       if (onCommand) await onCommand(fullCmd, { updateState, getState: () => state })
@@ -1543,6 +1550,17 @@ export function createCastController({
     // does not leaves the download to the TV: no second 4K stream onto a phone's Wi-Fi.
     if (item.local || (item.cachedBytes || 0) > 0) await node.warm(raw)
     streamRelay.clear()
+    // With its channel, so the TV joins that channel's swarm; without one (a global-search hit), with the relays that
+    // answered the search with it, as many as fit in the link the wire carries.
+    const source = item.source || ''
+    let peers = HEX64.test(source)
+      ? []
+      : node.searchHolders?.(`${raw.blobs}:${raw.blob.blockOffset}`) || []
+    let magnetUrl = formatWatchUri(raw, source, 'channel', peers)
+    while (peers.length && magnetUrl.length > MAX_LINK) {
+      peers = peers.slice(0, -1)
+      magnetUrl = formatWatchUri(raw, source, 'channel', peers)
+    }
     return startSession(
       receiverId,
       {
@@ -1554,16 +1572,7 @@ export function createCastController({
           size: item.size,
           sha256: item.sha256
         },
-        // With its channel, so the TV joins that channel's swarm; without one (a global-search hit), with the relays
-        // that answered the search with it.
-        magnetUrl: formatWatchUri(
-          raw,
-          item.source || '',
-          'channel',
-          HEX64.test(item.source || '')
-            ? []
-            : node.searchHolders?.(`${raw.blobs}:${raw.blob.blockOffset}`) || []
-        ),
+        magnetUrl,
         startPositionMs: startPos
       },
       20_000

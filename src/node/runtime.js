@@ -227,24 +227,55 @@ export function createNodeRuntime(ctx) {
     })
   }
 
-  // Dials a peer named as holding a file (a cast link's `peers`) and asks it for that file's core alone. Returns the
-  // function that stops: it leaves the peer only if this dialed it, so a peer other parts of the node keep stays.
-  function joinHolder(keyHex, blobsHex) {
+  // Reads one file (`entry`) from a peer named as holding it, a cast link's `peers`. On each connection to the peer,
+  // this node asks the peer for the file by its id and title (a relay grants the file's core to a peer that asks, even
+  // on a connection it keeps to search), and only then offers that core alone there. The peer is dialed only when no
+  // connection is open (or once that one closes) and no other part of the node has joined it. A connection made for
+  // it is kept to that core like a search connection, so the peer can read nothing else here. Returns the function
+  // that stops: it leaves the peer and closes the connections this made, unless something else uses them by then.
+  function joinHolder(keyHex, entry) {
+    const blobsHex = entry?.blobs
     if (!str(keyHex, HEX64) || !str(blobsHex, HEX64)) return () => {}
     const key = b4a.from(keyHex, 'hex')
-    const dialed = ![...ctx.net.peerConns].some(
-      (conn) => !conn.destroyed && conn.remotePublicKey && b4a.equals(conn.remotePublicKey, key)
-    )
-    let left = false
-    connectPeer(keyHex).then(
-      (conn) => {
-        if (!left) ctx.replication.allowCoreOnConn(conn, blobsHex)
-      },
-      () => {}
-    )
+    if (b4a.equals(key, ctx.net.swarm.keyPair.publicKey)) return () => {}
+    const isPeer = (conn) =>
+      !conn.destroyed && conn.remotePublicKey && b4a.equals(conn.remotePublicKey, key)
+    const made = new Set()
+    let stopped = false
+    let joined = false
+    const join = () => {
+      if (stopped || joined || ctx.net.swarm.peers?.get(keyHex)?.explicit) return
+      joined = true
+      joinPeer(keyHex)
+    }
+    const use = async (conn) => {
+      await ctx.search.askFile(conn, entry).catch(() => {})
+      if (!stopped && !conn.destroyed) ctx.replication.allowCoreOnConn(conn, blobsHex)
+    }
+    const onconn = (conn) => {
+      if (stopped || !isPeer(conn)) return
+      if (joined) {
+        ctx.replication.markStrictIfUnscoped(conn, 'search')
+        made.add(conn)
+        conn.once('close', () => made.delete(conn))
+      }
+      use(conn)
+    }
+    ctx.net.connListeners.add(onconn)
+    const open = [...ctx.net.peerConns].find(isPeer)
+    if (open) {
+      use(open)
+      open.once('close', join)
+    } else {
+      join()
+    }
     return () => {
-      left = true
-      if (dialed) leavePeer(keyHex)
+      stopped = true
+      ctx.net.connListeners.delete(onconn)
+      if (joined) leavePeer(keyHex)
+      // Leaving a peer does not close an open connection to it.
+      for (const conn of made) if (ctx.replication.isSearchOnlyConn(conn)) conn.destroy()
+      made.clear()
     }
   }
 

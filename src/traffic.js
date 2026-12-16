@@ -38,6 +38,12 @@ export function createTrafficGate ({ node, uploadMbps = 0 }) {
   let viewing = false
   let tickTimer = null
   function tick () {
+    // Closed bulk connections go with no cap too: every relay marks its relay peers bulk, and each reconnect would
+    // otherwise keep one more. Same rule as an unmark: the peer stays bulk while another of its connections still is
+    // (a LAN dial replacing a DHT one).
+    for (const conn of [...bulkConns.keys()]) {
+      if (conn.destroyed) unmarkBulk(conn)
+    }
     let viewerBytes = 0
     for (const conn of node.peerConnections()) {
       if (conn.destroyed || bulkConns.has(conn)) continue
@@ -55,11 +61,6 @@ export function createTrafficGate ({ node, uploadMbps = 0 }) {
     if (!bulkBytesPerTick) return
     let sent = 0
     for (const [conn, prev] of bulkConns) {
-      if (conn.destroyed) {
-        // Same rule as an unmark: the peer stays bulk while another of its connections still is (a LAN dial replacing a DHT one).
-        unmarkBulk(conn)
-        continue
-      }
       const now = rawWritten(conn)
       if (!busyChannels.has(conn)) sent += Math.max(0, now - prev)
       bulkConns.set(conn, now)

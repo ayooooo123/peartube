@@ -88,9 +88,17 @@ function buildHandlers(getState, { ensureHttpBridge = null, notify = null } = {}
     'settings.update': async (params = {}) => {
       const st = S()
       const settings = requireFeature(st.settings, 'Settings')
-      const res = settings.update(params)
-      if (res.live.length && st.applySettings) await st.applySettings(res.live)
-      return { ...settings.view(), ...res }
+      // Same reply as PUT /v1/settings: changes apply before it, and a failed apply is a warning.
+      const { changed } = settings.update(params)
+      let warning
+      if (changed.length) {
+        try {
+          await st.applySettings?.(changed)
+        } catch (err) {
+          warning = err.message
+        }
+      }
+      return { changed, ...settings.view(), ...(warning ? { warning } : {}) }
     },
 
     // Identify & Acquire & Jobs

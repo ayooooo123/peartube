@@ -330,8 +330,11 @@ export async function createNetworkTopics(ctx, { swarm, isPrivate, getLan, conte
       ctx.channel.channel
         .update()
         .then(() => (ctx.life.closing ? null : ctx.blobs.hydrateOwned()))
+        .then(scheduleLanDrain)
         .catch(topicError)
     }
+    // The LAN browses before the cache hydrates (src/index.js), so a first drain can find nothing held and stop.
+    scheduleLanDrain()
   }
 
   // A LAN peer looks a file up that this node holds whole but does not announce (past MAX_ANNOUNCED, waiting for its

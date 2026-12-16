@@ -47,7 +47,7 @@ async function relayTopics(t, held, getLan) {
     for (const undo of ctx.undo) undo()
   })
   const isAnnounced = (hex) => announced.has(b4a.toString(topicOf(hex), 'hex'))
-  return { topics, isAnnounced }
+  return { topics, isAnnounced, cachedBlobs: ctx.blobs.cachedBlobs }
 }
 
 async function until(fn, ms) {
@@ -126,5 +126,25 @@ test('a relay announces each wanted whole copy in turn, also those asked for wit
   assert.ok(
     await until(() => isAnnounced(second), 7000),
     'the second wanted file is announced after the gap'
+  )
+})
+
+test('a relay announces a file a LAN peer asked for before the cache hydrated, once the node starts', async (t) => {
+  assert.equal(typeof lan.topicToken, 'function', 'lan.js exports topicToken')
+  const film = blobsHex(4)
+  const fakeLan = Object.assign(new EventEmitter(), { join() {}, leave() {} })
+  // src/index.js starts the LAN, then hydrates the cache, then starts the network: the first record finds no copy.
+  const { topics, isAnnounced, cachedBlobs } = await relayTopics(t, [], () => fakeLan)
+  topics.attachLan?.(fakeLan)
+  topics.joinLan(fakeLan)
+  fakeLan.emit('remote-tokens', [lanTokenOf(film)])
+  await sleep(200)
+  assert.equal(isAnnounced(film), false, 'nothing to announce before the cache hydrates')
+  cachedBlobs.set(film, { length: 4, blocks: 4 })
+  topics.api.start()
+  // No record repeats: mDNS may not send the peer's record again for a minute.
+  assert.ok(
+    await until(() => isAnnounced(film), 1000),
+    'the film is announced once the node starts'
   )
 })

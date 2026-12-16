@@ -102,10 +102,11 @@ test("a cast load logs its link's kind, key prefix and parameter names, never a 
   assert.ok(!line.includes(load.mediaKey))
 })
 
-test('a link longer than the wire carries logs the parameters that went out, not the ones cut off', async (t) => {
-  // 220 CJK characters encode to 1980 bytes of the link, so the wire's 2048 cuts the channel source and kind off.
+test('a film whose title is too long for the wire logs a link that keeps its channel', async (t) => {
+  // 220 CJK characters encode to 1980 bytes of the link. The sender cuts the title to fit the wire's 2048, so the
+  // channel source and kind go out and the wire cuts nothing.
   const { line } = await castLogLine(t, { title: '鉄'.repeat(220) })
-  assert.match(line, /^cast load link: watch [0-9a-f]{8}… params=id,title \(trimmed\)$/)
+  assert.match(line, /^cast load link: watch [0-9a-f]{8}… params=id,title,sha256,source,kind$/)
 })
 
 test('the logged link tells a channel source from relay peer hints, and a stream from both', () => {

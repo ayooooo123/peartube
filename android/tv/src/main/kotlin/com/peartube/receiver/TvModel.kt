@@ -2682,6 +2682,24 @@ class TvModel(
     private var lastPrewarmedKey: String? = null
     private val watchedDiscoverUrls = LinkedHashSet<String>()
     private var musicHandle: Long = 0L
+    // The cast load that the video or music player holds. Whenever a load ends or another playback replaces it (a
+    // stop, a failed start, local playback, a newer cast, even one still opening), the receiver hears its seq here,
+    // so it stops reading for that load.
+    private val castLoads = TvCastLoadOwner { seq ->
+        scope.launch {
+            runCatching {
+                worker.reportState(
+                    JSONObject()
+                        .put("idle", true)
+                        .put("playing", false)
+                        .put("buffering", false)
+                        .put("ended", true)
+                        .put("positionMs", 0)
+                        .put("seq", seq),
+                )
+            }
+        }
+    }
     private var musicOpenJob: Job? = null
     private var musicPollJob: Job? = null
     @Volatile private var sessionVaultKey: String? = null
@@ -2702,6 +2720,11 @@ class TvModel(
         }
         updateLocalMetaConfig()
         scope.launch { _vaultStatus.collect(::followVaultForChapterFurthest) }
+        scope.launch {
+            _activePlayback.collect { playback ->
+                castLoads.video(playback?.takeIf { it.kind == TvPlaybackKind.Cast }?.castCommandSeq)
+            }
+        }
 
         scope.launch {
             worker.info.collect { recInfo ->
@@ -5355,11 +5378,25 @@ class TvModel(
         syncStreamingFlag()
     }
 
+    /**
+     * The music player takes the cast load that [playback] plays, before the video player closes, so the receiver
+     * keeps reading for it while the audio-only cast moves to the music player.
+     */
+    fun handCastToMusic(playback: TvActivePlayback) {
+        playback.castCommandSeq?.let { castLoads.music(it) }
+    }
+
+    /** The cast that [playback] plays reached its end; the video player closes next, and the load stays ended. */
+    fun finishCast(playback: TvActivePlayback) {
+        playback.castCommandSeq?.let(castLoads::finish)
+    }
+
     fun promoteActiveCastToMusic(
         playback: TvActivePlayback,
         positionMs: Long,
         durationMs: Long?,
     ) {
+        // The music player took the load before the video player let it go (handCastToMusic).
         val syntheticCmd = TvCommand(
             seq = playback.castCommandSeq ?: 0L,
             action = "load",
@@ -6241,9 +6278,11 @@ class TvModel(
         matchedEntry: Entry?,
         initialDurationMs: Long = 0L,
     ) {
+        // The music player takes the load before the video player lets it go, so a cast moved to music never looks
+        // ended in between.
+        stopMusicInternal(reportCastIdle = false, castSeq = cmd.seq)
         clearActivePlayback()
         _navState.value = TvStateLogic.dismissOverlay(_navState.value)
-        stopMusicInternal(reportCastIdle = false)
         val meta = TvMusicCastLogic.parseCastTrackMetadata(cmd, matchedEntry)
         val bridge = ActiveEngineBridge.current()?.takeIf { it.isBinaryRpc }
         val direct = TvStateLogic.castDirectSource(cmd.castSource, url, bridge != null)
@@ -6281,14 +6320,21 @@ class TvModel(
                 val errMsg = "Could not play ${meta.title}"
                 _errorBanner.value = errMsg
                 _musicState.value = TvMusicPlayerState(error = errMsg)
-                runCatching {
-                    worker.reportState(
-                        JSONObject()
-                            .put("playing", false)
-                            .put("buffering", false)
-                            .put("ended", false)
-                            .put("error", errMsg),
-                    )
+                // The cast ends here: tell the receiver, so it stops reading for this load. A newer load may have
+                // taken the music player while this one opened; this reports and frees only its own load.
+                if (castLoads.musicSeq == cmd.seq) {
+                    runCatching {
+                        worker.reportState(
+                            JSONObject()
+                                .put("failed", true)
+                                .put("playing", false)
+                                .put("buffering", false)
+                                .put("ended", false)
+                                .put("error", errMsg)
+                                .put("seq", cmd.seq),
+                        )
+                    }
+                    castLoads.releaseMusic(cmd.seq)
                 }
                 return@launch
             }
@@ -6344,6 +6390,9 @@ class TvModel(
                             runCatching {
                                 worker.reportState(TvMusicCastLogic.buildCastMusicReportJson(updated, ended = true))
                             }
+                            // A newer track may have taken the music player during the report; leave it playing.
+                            if (musicHandle != opened || castLoads.musicSeq != cmd.seq) break
+                            castLoads.finish(cmd.seq)
                             stopMusic(reportCastIdle = false)
                             break
                         }
@@ -6881,13 +6930,23 @@ class TvModel(
         }
     }
 
-    private fun reportCastMusicStateAsync(state: TvMusicPlayerState, ended: Boolean = false, idle: Boolean = false) {
+    private fun reportCastMusicStateAsync(
+        state: TvMusicPlayerState,
+        ended: Boolean = false,
+        idle: Boolean = false,
+        seq: Long? = null,
+    ) {
         scope.launch {
-            runCatching { worker.reportState(TvMusicCastLogic.buildCastMusicReportJson(state, ended = ended, idle = idle)) }
+            runCatching {
+                val report = TvMusicCastLogic.buildCastMusicReportJson(state, ended = ended, idle = idle)
+                if (seq != null) report.put("seq", seq)
+                worker.reportState(report)
+            }
         }
     }
 
-    private fun stopMusicInternal(reportCastIdle: Boolean = false) {
+    // [castSeq]: the cast load that the music player opens next, which takes the stopped one's place in one step.
+    private fun stopMusicInternal(reportCastIdle: Boolean = false, castSeq: Long? = null) {
         musicOpenJob?.cancel()
         musicOpenJob = null
         musicPollJob?.cancel()
@@ -6897,8 +6956,9 @@ class TvModel(
         if (h != 0L) {
             runCatching { NativePlayer.close(h) }
         }
+        val loadSeq = castLoads.music(castSeq)
         if (reportCastIdle) {
-            reportCastMusicStateAsync(TvMusicPlayerState(), idle = true)
+            reportCastMusicStateAsync(TvMusicPlayerState(), idle = true, seq = loadSeq)
         }
         syncStreamingFlag()
     }

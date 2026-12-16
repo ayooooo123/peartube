@@ -329,7 +329,8 @@ async function openNode(
     ctx.magnetIndex.close()
   })
 
-  const { status, seedableCores, joinPeer, leavePeer, connectPeer } = createNodeRuntime(ctx)
+  const { status, seedableCores, joinPeer, leavePeer, connectPeer, joinHolder } =
+    createNodeRuntime(ctx)
   ctx.status = status
 
   const { suspend, resume, close } = createLifecycle(ctx)
@@ -385,6 +386,8 @@ async function openNode(
         : rows.filter((row) => !parseUri(row.magnetUrl).entry.synthetic)
     },
     serveSearch: ctx.search.serve,
+    searchHolders: ctx.search.holdersOf,
+    joinHolder,
     publishMagnets: ctx.magnetIndex.publishMagnets,
     searchMagnets: ctx.magnetIndex.searchMagnets,
     serveMagnetIndex: ctx.magnetIndex.serve,

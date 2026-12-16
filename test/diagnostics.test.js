@@ -2,6 +2,8 @@
 // RPC (`GET /v1/diagnostics` on a relay) and the node folder's diagnostics.log, which the Android app reads itself
 // when the engine is stuck. Neither may carry a key, a recovery phrase, a token, a home path or a LAN address.
 import test from 'node:test'
+import { spawnSync } from 'node:child_process'
+import { pathToFileURL } from 'node:url'
 import assert from 'node:assert/strict'
 import { randomBytes } from 'node:crypto'
 import { existsSync, mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs'
@@ -125,4 +127,28 @@ test('the diagnostics export names what failed and never a key, phrase, token, h
   assert.ok(existsSync(join(dir, LOG_FILE + '.1')), 'the full file rotated')
   assert.ok(statSync(join(dir, LOG_FILE)).size <= 256 * 1024)
   assert.ok(statSync(join(dir, LOG_FILE + '.1')).size <= 256 * 1024)
+})
+
+// The worklet runs on Bare, where `node:fs` maps to bare-fs. A first start has no log file yet.
+test('on Bare, the log file is created on a first start and keeps every line', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'peartube-diag-bare-'))
+  const nodeDir = join(dir, 'node')
+  const script = join(dir, 'run.mjs')
+  writeFileSync(
+    script,
+    [
+      `import { attachLogFile, diagnosticsReport, flush, record } from ${JSON.stringify(pathToFileURL(join(process.cwd(), 'src/diagnostics.js')).href)}`,
+      `attachLogFile(${JSON.stringify(nodeDir)})`,
+      "record('warn', 'test', 'first start')",
+      'flush()',
+      'console.log(JSON.stringify(diagnosticsReport().logFile))'
+    ].join('\n')
+  )
+  const run = spawnSync(join(process.cwd(), 'node_modules/.bin/bare'), [script], {
+    encoding: 'utf8',
+    timeout: 30_000
+  })
+  assert.equal(run.status, 0, run.stderr)
+  assert.deepEqual(JSON.parse(run.stdout.trim().split('\n').pop()), { active: true, error: null })
+  assert.match(readFileSync(join(nodeDir, 'diagnostics.log'), 'utf8'), /first start/)
 })

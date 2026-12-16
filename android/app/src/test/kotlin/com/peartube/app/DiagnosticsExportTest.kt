@@ -107,4 +107,18 @@ class DiagnosticsExportTest {
         assertFalse(out.has("engineLog"))
         assertTrue(out.isNull("lastCrash"))
     }
+
+    // A share grant follows the URI: reusing one file name would hand a later export to every app that got an
+    // earlier one.
+    @Test
+    fun everyExportGetsANewFileAndEarlierOnesAreRemoved() {
+        val dir = File(Files.createTempDirectory("peartube-diagnostics").toFile(), "diagnostics")
+        val (first, none) = call("nextExportFile", dir) as Pair<*, *>
+        assertEquals(emptyList<File>(), none)
+        (first as File).writeText("{}")
+        val (second, earlier) = call("nextExportFile", dir) as Pair<*, *>
+        assertTrue("a new name", (second as File).name != first.name)
+        assertEquals(listOf(first), earlier)
+        assertFalse("the earlier export is gone", first.exists())
+    }
 }

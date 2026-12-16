@@ -106,11 +106,28 @@ object Diagnostics {
         return out.toString(2)
     }
 
+    /**
+     * A new file in [dir] for one export, under a name no earlier export used. Earlier exports are deleted and returned,
+     * so the caller can revoke their grants: an app that got one export can never read a later one through its URI.
+     */
+    fun nextExportFile(dir: File): Pair<File, List<File>> {
+        dir.mkdirs()
+        val earlier = dir.listFiles()?.filter { it.isFile && it.delete() }.orEmpty()
+        return File(dir, "peartube-diagnostics-${java.util.UUID.randomUUID().toString().take(8)}.json") to earlier
+    }
+
     /** Shares [text] as a .json file through the system share sheet (FileProvider `<package>.diagnostics`). */
     fun share(context: Context, text: String) {
-        val dir = File(context.cacheDir, "diagnostics").apply { mkdirs() }
-        val file = File(dir, "peartube-diagnostics.json").apply { writeText(text) }
-        val uri = FileProvider.getUriForFile(context, "${context.packageName}.diagnostics", file)
+        val authority = "${context.packageName}.diagnostics"
+        val (file, earlier) = nextExportFile(File(context.cacheDir, "diagnostics"))
+        for (old in earlier) {
+            context.revokeUriPermission(
+                FileProvider.getUriForFile(context, authority, old),
+                Intent.FLAG_GRANT_READ_URI_PERMISSION,
+            )
+        }
+        file.writeText(text)
+        val uri = FileProvider.getUriForFile(context, authority, file)
         val send = Intent(Intent.ACTION_SEND)
             .setType("application/json")
             .putExtra(Intent.EXTRA_STREAM, uri)

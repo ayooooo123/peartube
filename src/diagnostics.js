@@ -149,6 +149,16 @@ export function flush() {
   }
 }
 
+// Bare's fs (bare-fs) ignores `throwIfNoEntry`: a log file that does not exist yet throws ENOENT there.
+function sizeOf(path) {
+  try {
+    return statSync(path).size
+  } catch (err) {
+    if (err.code === 'ENOENT') return 0
+    throw err
+  }
+}
+
 // Called once a node's storage dir is open. Events from before (a failed start, an init error) are written too.
 export function attachLogFile(dir) {
   flush()
@@ -156,7 +166,7 @@ export function attachLogFile(dir) {
   if (next === filePath) return
   try {
     mkdirSync(dir, { recursive: true })
-    fileBytes = statSync(next, { throwIfNoEntry: false })?.size || 0
+    fileBytes = sizeOf(next)
   } catch (err) {
     fileError = redact(err.message)
     return

@@ -143,9 +143,10 @@ class CastRemoteFeedbackTest {
     @Test
     fun lanMediaThatBuffersOrFailsIsNotShownAsPlayingOrPaused() {
         val device = LanTvCastDevice(id = "living-room", name = "Living room", host = "192.0.2.10", port = 8080)
-        // TvRemoteServer keeps playing=true while it buffers, and reports an error with playing=false.
+        // TvRemoteServer copies the player's playing flag beside status, so it stays true while the TV buffers
+        // and can stay true when playback fails.
         val buffering = LanTvCastSession(device = device, status = "buffering", playing = true, buffering = true, title = "Stalker")
-        val failed = LanTvCastSession(device = device, status = "error", error = "decode failed", title = "Stalker")
+        val failed = LanTvCastSession(device = device, status = "error", playing = true, error = "decode failed", title = "Stalker")
         val playing = LanTvCastSession(device = device, status = "playing", playing = true, title = "Stalker")
 
         assertEquals(listOf("Buffering… · Stalker", "Waiting"), Feedback.row(buffering, null))

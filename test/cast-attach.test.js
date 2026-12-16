@@ -101,7 +101,7 @@ test('a TV slow to answer a cast does not hold up an attach to another TV', asyn
 
 test("a stream cast replaced by a newer one leaves the newer cast's stream playable", async (t) => {
   const lanHost = lanAddress(networkInterfaces())
-  if (!lanHost) return t.skip('no private LAN address to relay the stream on')
+  assert.ok(lanHost, 'this machine has a private LAN address to relay the stream on')
   const upstream = createServer((req, res) => res.end('film bytes'))
   await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve))
   t.after(() => new Promise((resolve) => upstream.close(resolve)))

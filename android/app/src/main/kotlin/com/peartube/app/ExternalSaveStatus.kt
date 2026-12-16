@@ -96,6 +96,9 @@ data class ExternalSaves(
         else -> copy(jobs = jobs - key)
     }
 
+    /** True when [key] has a finished save whose item the library has shown. */
+    fun listed(key: String): Boolean = saved[key]?.listed == true
+
     /** Marks the finished saves whose item the library shows. [libraryIds] holds lowercase ids. */
     fun library(libraryIds: Set<String>): ExternalSaves {
         if (saved.values.none { !it.listed && it.acquireId in libraryIds }) return this
@@ -140,6 +143,10 @@ data class ExternalSaves(
  * The save states for the page of [watch]. [pageId] is the id that the save call used for its key.
  * [libraryIds] and [activeAcquireIds] hold lowercase acquire ids. They cover a video that is already in the
  * library or that another screen is saving.
+ *
+ * `watch.inLibrary` comes from the relay when the page loaded, and it also matches an item by title, so an
+ * audio copy of this video sets it too. Once the library has shown a save of this page, the live
+ * [libraryIds] decide alone: the flag can be out of date, or it can come from that audio copy.
  */
 fun externalSaveStatus(
     watch: DiscoverWatchResult,
@@ -149,13 +156,16 @@ fun externalSaveStatus(
     activeAcquireIds: Set<String>,
 ): ExternalSaveStatus {
     val acquireId = watch.acquireId.trim().lowercase(Locale.ROOT)
-    val tracked = saves.state(externalSaveKey(pageId, audioOnly = false), libraryIds)
+    val videoKey = externalSaveKey(pageId, audioOnly = false)
+    val audioKey = externalSaveKey(pageId, audioOnly = true)
+    val tracked = saves.state(videoKey, libraryIds)
+    val live = saves.listed(videoKey) || saves.listed(audioKey)
     val video = when {
-        tracked == ExternalSaveState.Saved || watch.inLibrary ||
+        tracked == ExternalSaveState.Saved || (watch.inLibrary && !live) ||
             (acquireId.isNotEmpty() && acquireId in libraryIds) -> ExternalSaveState.Saved
         tracked == ExternalSaveState.Saving ||
             (acquireId.isNotEmpty() && acquireId in activeAcquireIds) -> ExternalSaveState.Saving
         else -> ExternalSaveState.Unsaved
     }
-    return ExternalSaveStatus(video = video, audio = saves.state(externalSaveKey(pageId, audioOnly = true), libraryIds))
+    return ExternalSaveStatus(video = video, audio = saves.state(audioKey, libraryIds))
 }

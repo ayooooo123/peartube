@@ -103,9 +103,14 @@ class ExternalSaveStatusTest {
 
     private fun job(jobId: String, id: String, status: String) = AcquireJob(jobId = jobId, id = id, status = status)
 
-    private fun status(saves: Any, jobs: List<AcquireJob> = emptyList(), library: Set<String> = emptySet()) =
+    private fun status(
+        saves: Any,
+        jobs: List<AcquireJob> = emptyList(),
+        library: Set<String> = emptySet(),
+        page: DiscoverWatchResult = watch,
+    ) =
         Api.status(
-            watch = watch,
+            watch = page,
             pageId = pageId,
             saves = saves,
             libraryIds = library,
@@ -242,5 +247,34 @@ class ExternalSaveStatusTest {
     @Test
     fun videoAlreadyInLibraryShowsInLibraryAndAudioStaysSaveable() {
         assertEquals("Saved" to "Unsaved", status(Api.empty(), library = setOf(watch.acquireId)))
+        assertEquals("relay flag only", "Saved" to "Unsaved", status(Api.empty(), page = watch.copy(inLibrary = true)))
+    }
+
+    /** A save of [job] for [key] that finished and that the library has shown. */
+    private fun listedSave(key: String, job: AcquireJob): Any {
+        val saves = Api.submitted(Api.requested(Api.empty(), key), key, job.copy(status = "done"), after = 1)
+        return Api.library(saves, setOf(job.id.lowercase()))
+    }
+
+    // The page reloaded while the saved video was in the library, so the relay set inLibrary. Then another
+    // device removed the video. The live library no longer holds it, and that must win over the old flag.
+    @Test
+    fun liveLibraryWinsOverAnOldInLibraryFlagAfterRemoval() {
+        val reloaded = watch.copy(inLibrary = true)
+        val saves = listedSave(Api.key(pageId, audioOnly = false), job("j9", watch.acquireId, "done"))
+
+        assertEquals("in library", "Saved", status(saves, library = setOf(watch.acquireId), page = reloaded).first)
+        assertEquals("removed elsewhere", "Unsaved", status(saves, page = reloaded).first)
+    }
+
+    // The relay also sets inLibrary when an item has the same title. A saved audio copy of this video has that
+    // title, but the video itself is not in the library, so Save video must stay.
+    @Test
+    fun audioCopyWithTheSameTitleLeavesSaveVideo() {
+        val audioId = "yt:0011223344556677889a:s01e01"
+        val reloaded = watch.copy(inLibrary = true)
+        val saves = listedSave(Api.key(pageId, audioOnly = true), job("j10", audioId, "done"))
+
+        assertEquals("Unsaved" to "Saved", status(saves, library = setOf(audioId), page = reloaded))
     }
 }

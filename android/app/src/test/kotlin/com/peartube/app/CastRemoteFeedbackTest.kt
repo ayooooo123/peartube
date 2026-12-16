@@ -67,6 +67,14 @@ class CastRemoteFeedbackTest {
             return listOf("getText", "getTone").map { status.javaClass.getMethod(it).invoke(status).toString() }
         }
 
+        /** [text, tone] */
+        fun bar(session: LanTvCastSession, unreachable: Boolean = false): List<String> {
+            assertNotNull("the LAN TV remote bar names the TV's reported state", file)
+            val method = file!!.getMethod("lanTvBarStatus", LanTvCastSession::class.java, Boolean::class.javaPrimitiveType)
+            val status = method.invoke(null, session, unreachable)!!
+            return listOf("getText", "getTone").map { status.javaClass.getMethod(it).invoke(status).toString() }
+        }
+
         fun skipTarget(shownMs: Long, deltaMs: Long, durationMs: Long): Long {
             assertNotNull("the remote computes skip targets", file)
             val long = Long::class.javaPrimitiveType
@@ -130,6 +138,25 @@ class CastRemoteFeedbackTest {
         // LAN media carries the title, so it still wins while the TV reports it.
         val playingRemote = LanTvCastSession(device = device, status = "playing", playing = true, title = "Stalker")
         assertEquals("Playing · Stalker", Feedback.row(playingRemote, state(status = "ended", playing = false, ended = true))[0])
+    }
+
+    @Test
+    fun lanMediaThatBuffersOrFailsIsNotShownAsPlayingOrPaused() {
+        val device = LanTvCastDevice(id = "living-room", name = "Living room", host = "192.0.2.10", port = 8080)
+        // TvRemoteServer keeps playing=true while it buffers, and reports an error with playing=false.
+        val buffering = LanTvCastSession(device = device, status = "buffering", playing = true, buffering = true, title = "Stalker")
+        val failed = LanTvCastSession(device = device, status = "error", error = "decode failed", title = "Stalker")
+        val playing = LanTvCastSession(device = device, status = "playing", playing = true, title = "Stalker")
+
+        assertEquals(listOf("Buffering… · Stalker", "Waiting"), Feedback.row(buffering, null))
+        assertEquals(listOf("Error · Stalker", "Failed"), Feedback.row(failed, null))
+        assertEquals(listOf("Playing · Stalker", "Live"), Feedback.row(playing, null))
+
+        assertEquals(listOf("Buffering on Living room…", "Waiting"), Feedback.bar(buffering))
+        assertEquals(listOf("Playback stopped on Living room · Tap for Remote", "Failed"), Feedback.bar(failed))
+        assertEquals(listOf("Playing on Living room · Tap for Remote", "Live"), Feedback.bar(playing))
+        assertEquals("Can't reach Living room · Retrying…", Feedback.bar(playing, unreachable = true)[0])
+        assertEquals("Live", Feedback.bar(LanTvCastSession(device = device))[1])
     }
 
     @Test

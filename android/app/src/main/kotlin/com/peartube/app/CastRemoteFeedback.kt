@@ -47,7 +47,7 @@ fun castReceiverRowStatus(
 ): CastRowStatus = when {
     !current -> CastRowStatus("Needs an update", CastTone.Failed)
     lanPreview?.hasMedia == true && lanPreview.title.isNotBlank() ->
-        CastRowStatus("${if (lanPreview.playing) "Playing" else "Paused"} · ${lanPreview.title}", CastTone.Live)
+        lanTvPlayback(lanPreview).let { CastRowStatus("${it.text} · ${lanPreview.title}", it.tone) }
     castState != null -> castStateLabel(castState, "", reconnecting).let { label ->
         val text = when {
             label.tone != CastTone.Live -> label.badge
@@ -59,6 +59,45 @@ fun castReceiverRowStatus(
     remoteConnected -> CastRowStatus("Remote connected", CastTone.Live)
     needsPairCode -> CastRowStatus("Needs pair code", CastTone.Waiting)
     else -> CastRowStatus("Ready", CastTone.Live)
+}
+
+/**
+ * A LAN TV's own playback report, in the TV's order (TvRemoteServer): an error or a wait comes before playing,
+ * because the TV keeps playing=true while it buffers.
+ */
+private enum class LanPlayback(val word: String, val tone: CastTone) {
+    Error("Error", CastTone.Failed),
+    Starting("Starting…", CastTone.Waiting),
+    Buffering("Buffering…", CastTone.Waiting),
+    Playing("Playing", CastTone.Live),
+    Paused("Paused", CastTone.Live),
+}
+
+private fun lanPlayback(session: LanTvCastSession): LanPlayback = when {
+    !session.error.isNullOrBlank() || session.status == "error" -> LanPlayback.Error
+    session.status == "loading" -> LanPlayback.Starting
+    session.buffering || session.status == "buffering" -> LanPlayback.Buffering
+    session.playing -> LanPlayback.Playing
+    else -> LanPlayback.Paused
+}
+
+private fun lanTvPlayback(session: LanTvCastSession): CastRowStatus =
+    lanPlayback(session).let { CastRowStatus(it.word, it.tone) }
+
+/** The LAN TV remote bar's status line. */
+fun lanTvBarStatus(session: LanTvCastSession, unreachable: Boolean): CastRowStatus {
+    val tv = session.device.name
+    if (unreachable) return CastRowStatus("Can't reach $tv · Retrying…", CastTone.Failed)
+    if (!session.hasMedia) return CastRowStatus("TV Remote connected · ${session.device.platformLabel}", CastTone.Live)
+    val playback = lanPlayback(session)
+    val text = when (playback) {
+        LanPlayback.Error -> "Playback stopped on $tv · Tap for Remote"
+        LanPlayback.Starting -> "Starting on $tv…"
+        LanPlayback.Buffering -> "Buffering on $tv…"
+        LanPlayback.Playing -> "Playing on $tv · Tap for Remote"
+        LanPlayback.Paused -> "Paused on $tv · Tap for Remote"
+    }
+    return CastRowStatus(text, playback.tone)
 }
 
 /**

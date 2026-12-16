@@ -72,6 +72,7 @@ import com.peartube.app.LanTvRemoteLogic
 import com.peartube.app.castReceiverRowStatus
 import com.peartube.app.castSkipTarget
 import com.peartube.app.castStateLabel
+import com.peartube.app.lanTvBarStatus
 import com.peartube.app.linkedCastBadge
 import com.peartube.shared.clock
 import kotlinx.coroutines.delay
@@ -1884,13 +1885,7 @@ fun CastRemoteBar(model: AppModel) {
             0f
         }
         val title = if (hasMedia && activeLan.title.isNotBlank()) activeLan.title else activeLan.device.name
-        val subtitle = when {
-            lanTvUnreachable -> "Can't reach ${activeLan.device.name} · Retrying…"
-            hasMedia && activeLan.buffering -> "Buffering on ${activeLan.device.name}…"
-            hasMedia && activeLan.playing -> "Playing on ${activeLan.device.name} · Tap for Remote"
-            hasMedia -> "Paused on ${activeLan.device.name} · Tap for Remote"
-            else -> "TV Remote connected · ${activeLan.device.platformLabel}"
-        }
+        val barStatus = lanTvBarStatus(activeLan, lanTvUnreachable)
         Column(
             Modifier
                 .fillMaxWidth()
@@ -1913,12 +1908,7 @@ fun CastRemoteBar(model: AppModel) {
                     .padding(start = 14.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                val tone = when {
-                    lanTvUnreachable -> CastTone.Failed
-                    hasMedia && activeLan.buffering -> CastTone.Waiting
-                    else -> CastTone.Live
-                }
-                Icon(TvIcon, null, tint = tone.color(), modifier = Modifier.size(20.dp))
+                Icon(TvIcon, null, tint = barStatus.tone.color(), modifier = Modifier.size(20.dp))
                 Column(Modifier.weight(1f).padding(horizontal = 12.dp), verticalArrangement = Arrangement.spacedBy(1.dp)) {
                     Text(
                         text = title,
@@ -1929,8 +1919,8 @@ fun CastRemoteBar(model: AppModel) {
                         overflow = TextOverflow.Ellipsis,
                     )
                     Text(
-                        text = subtitle,
-                        color = tone.color(),
+                        text = barStatus.text,
+                        color = barStatus.tone.color(),
                         fontSize = 11.5.sp,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,

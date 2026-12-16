@@ -221,8 +221,8 @@ export async function createNetworkTopics(ctx, { swarm, isPrivate, getLan, conte
   }
   const keyHex = (key) => b4a.toString(key, 'hex')
   // A round counts every peer that is connected on its topic at any moment while it runs. Hyperswarm can add a
-  // topic to the record of a peer that is already connected, so a peer is noted when it connects and again when
-  // it disconnects.
+  // topic to the record of a peer that is already connected, so network.js notes each swarm connection that it
+  // keeps when it connects and again when it disconnects.
   function notePeer(conn, info) {
     if (!info) return
     for (const held of lookups.values()) {
@@ -230,10 +230,6 @@ export async function createNetworkTopics(ctx, { swarm, isPrivate, getLan, conte
         held.seen.add(keyHex(conn.remotePublicKey))
     }
   }
-  swarm.on('connection', (conn, info) => {
-    notePeer(conn, info)
-    conn.once('close', () => notePeer(conn, info))
-  })
   // One lookup round for a held topic; a round already in flight is joined, not repeated. Hyperswarm reports
   // a failed topic query as false (or a rejection when joined), and swarm.flush() resolves true anyway, so
   // only the topic's own result counts. A failed round proves nothing about the seeder count: the blob stays
@@ -405,6 +401,7 @@ export async function createNetworkTopics(ctx, { swarm, isPrivate, getLan, conte
   }
   return {
     joinLan,
+    notePeer,
     api: {
       syncDiscovery,
       start,

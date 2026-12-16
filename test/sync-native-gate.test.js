@@ -10,15 +10,27 @@ const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const NATIVE_COMMIT = 'a'.repeat(40)
 const NEW_RELEASE = 'b'.repeat(40)
 const BASE_RELEASE = 'c'.repeat(40)
-// Loads the copied script so its ROOT and native.lock are the fixture repo's, and points
-// NATIVE_RAW at a directory laid out like raw.githubusercontent.com/<repo>/<commit>/JS_REF.
+const ASSET_FILES = {
+  'android-arm64': 'peartube_native_ffi-android-arm64.so',
+  'android-arm64-dev': 'peartube_native_ffi-android-arm64-dev.so',
+  'darwin-arm64': 'peartube_native_ffi-darwin-arm64.dylib',
+  header: 'peartube_native.h'
+}
+const assets = (digit) =>
+  Object.fromEntries(
+    Object.entries(ASSET_FILES).map(([key, file]) => [key, { file, sha256: digit.repeat(64) }])
+  )
+// Loads the copied script so its ROOT and native.lock are the fixture repo's, points NATIVE_RAW at a
+// directory laid out like raw.githubusercontent.com/<repo>/<commit>/JS_REF and REPO at one laid out
+// like github.com/<repo>/releases/download/<tag>/ffi-manifest.json.
 const HARNESS = `
 import importlib.util, sys
 spec = importlib.util.spec_from_file_location("sync_native", sys.argv[1])
 mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
 mod.NATIVE_RAW = sys.argv[2]
-sys.exit(mod.main(sys.argv[3:]))
+mod.REPO = sys.argv[3]
+sys.exit(mod.main(sys.argv[4:]))
 `
 
 function fixture(t) {
@@ -26,6 +38,7 @@ function fixture(t) {
   t.after(() => rmSync(dir, { recursive: true, force: true }))
   const repo = join(dir, 'repo')
   const native = join(dir, 'native')
+  const releases = join(dir, 'releases')
   mkdirSync(join(repo, 'src'), { recursive: true })
   mkdirSync(native)
   copyFileSync(join(ROOT, 'sync-native.py'), join(repo, 'sync-native.py'))
@@ -56,13 +69,30 @@ function fixture(t) {
   }
   const lock = (fields) =>
     JSON.stringify(
-      { release: 'ffi-ccccccccc', commit: BASE_RELEASE, abiVersion: 2, ...fields },
+      {
+        release: 'ffi-ccccccccc',
+        commit: BASE_RELEASE,
+        abiVersion: 2,
+        assets: assets('c'),
+        ...fields
+      },
       null,
       2
     )
   const port = (nativeCommit, jsRef) => {
     mkdirSync(join(native, nativeCommit), { recursive: true })
     writeFileSync(join(native, nativeCommit, 'JS_REF'), `${jsRef}\n`)
+  }
+  // A published release: its ffi-manifest.json, and JS_REF at its peartube-native commit.
+  const publish = (tag, nativeCommit, jsRef, digit) => {
+    const dest = join(releases, 'releases', 'download', tag)
+    mkdirSync(dest, { recursive: true })
+    const files = Object.fromEntries(
+      Object.values(ASSET_FILES).map((file) => [file, digit.repeat(64)])
+    )
+    const manifest = { commit: nativeCommit, jsRef, abiVersion: 2, assets: files }
+    writeFileSync(join(dest, 'ffi-manifest.json'), JSON.stringify(manifest))
+    port(nativeCommit, jsRef)
   }
   const check = (...args) =>
     spawnSync(
@@ -73,6 +103,7 @@ function fixture(t) {
         HARNESS,
         join(repo, 'sync-native.py'),
         pathToFileURL(native).href,
+        pathToFileURL(releases).href,
         'check',
         ...args
       ],
@@ -84,9 +115,9 @@ function fixture(t) {
 
   git('init', '-q', '-b', 'main')
   const first = commit({ 'src/a.js': 'a1\n', 'src/b.js': 'b1\n', 'README.md': 'r1\n' }, 'app')
-  port(BASE_RELEASE, first)
+  publish('ffi-ccccccccc', BASE_RELEASE, first, 'c')
   const base = commit({ 'native.lock': lock({ jsRef: first }) }, 'pin')
-  return { git, commit, lock, port, check, first, base }
+  return { git, commit, lock, port, publish, check, first, base }
 }
 
 test('a PR that changes no contract file passes', (t) => {
@@ -123,13 +154,60 @@ test('editing only jsRef, with no new release behind it, fails', (t) => {
   )
 })
 
-test('a new release whose JS_REF is not the lock jsRef fails', (t) => {
-  const { commit, lock, port, check, first, base } = fixture(t)
+test('editing commit and jsRef while keeping the old release and assets fails', (t) => {
+  const { commit, lock, port, check, base } = fixture(t)
   const changed = commit({ 'src/a.js': 'a2\n' }, 'change a')
+  port(NEW_RELEASE, changed)
+  commit(
+    { 'native.lock': lock({ commit: NEW_RELEASE, jsRef: changed }) },
+    'point the lock at a new commit, keep the old binaries'
+  )
+  const res = check('--pr', base)
+  assert.equal(res.status, 1, res.stdout + res.stderr)
+  assert.match(
+    res.stderr,
+    /native\.lock commit, jsRef differ from release ffi-ccccccccc's ffi-manifest\.json/
+  )
+})
+
+test('asset hashes that differ from the release manifest fail', (t) => {
+  const { commit, lock, publish, check, base } = fixture(t)
+  const changed = commit({ 'src/a.js': 'a2\n' }, 'change a')
+  publish('ffi-bbbbbbbbb', NEW_RELEASE, changed, 'b')
+  commit(
+    {
+      'native.lock': lock({
+        release: 'ffi-bbbbbbbbb',
+        commit: NEW_RELEASE,
+        jsRef: changed,
+        assets: assets('d')
+      })
+    },
+    'pin with the wrong hashes'
+  )
+  const res = check('--pr', base)
+  assert.equal(res.status, 1, res.stdout + res.stderr)
+  assert.match(
+    res.stderr,
+    /native\.lock assets differ from release ffi-bbbbbbbbb's ffi-manifest\.json/
+  )
+})
+
+test('a new release whose JS_REF is not the lock jsRef fails', (t) => {
+  const { commit, lock, port, publish, check, first, base } = fixture(t)
+  const changed = commit({ 'src/a.js': 'a2\n' }, 'change a')
+  publish('ffi-bbbbbbbbb', NEW_RELEASE, changed, 'b')
   port(NEW_RELEASE, first)
   commit(
-    { 'native.lock': lock({ release: 'ffi-bbbbbbbbb', commit: NEW_RELEASE, jsRef: changed }) },
-    'pin a release that ports older JS'
+    {
+      'native.lock': lock({
+        release: 'ffi-bbbbbbbbb',
+        commit: NEW_RELEASE,
+        jsRef: changed,
+        assets: assets('b')
+      })
+    },
+    'pin a release whose commit ports older JS'
   )
   const res = check('--pr', base)
   assert.equal(res.status, 1, res.stdout + res.stderr)
@@ -139,12 +217,19 @@ test('a new release whose JS_REF is not the lock jsRef fails', (t) => {
   )
 })
 
-test('a contract change pinned to a release whose JS_REF has it passes', (t) => {
-  const { commit, lock, port, check, base } = fixture(t)
+test('a contract change with a coherent pin of a release whose JS_REF has it passes', (t) => {
+  const { commit, lock, publish, check, base } = fixture(t)
   const changed = commit({ 'src/a.js': 'a2\n' }, 'change a')
-  port(NEW_RELEASE, changed)
+  publish('ffi-bbbbbbbbb', NEW_RELEASE, changed, 'b')
   commit(
-    { 'native.lock': lock({ release: 'ffi-bbbbbbbbb', commit: NEW_RELEASE, jsRef: changed }) },
+    {
+      'native.lock': lock({
+        release: 'ffi-bbbbbbbbb',
+        commit: NEW_RELEASE,
+        jsRef: changed,
+        assets: assets('b')
+      })
+    },
     'pin the matching release'
   )
   const res = check('--pr', base)

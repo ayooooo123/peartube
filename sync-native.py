@@ -27,9 +27,10 @@ build linking the pinned Rust engine runs.
 `check --pr <base-sha>` is CI's per-PR gate: when the PR (merge-base..HEAD)
 changes a contract file, that file must read the same at HEAD as at an app
 commit the Rust port matches, or the check fails. Two commits count: the lock's
-`jsRef` (a release pinned in the same PR; it must equal the `JS_REF` GitHub
-serves for the lock's release `commit`), or the `JS_REF` that GitHub serves
-for the lock's `pending` peartube-native commit:
+`jsRef` (a release pinned in the same PR: `commit`, `jsRef`, `abiVersion` and
+`assets` must equal the release's ffi-manifest.json, and `jsRef` the `JS_REF`
+GitHub serves for that commit), or the `JS_REF` that GitHub serves for the
+lock's `pending` peartube-native commit:
 
     "pending": {"commit": "<full peartube-native hash>", "pr": <peartube-native PR>}
 
@@ -202,10 +203,8 @@ def cmd_fetch(args):
     return 0
 
 
-def cmd_pin(args):
-    if len(args) != 1:
-        fail("usage: pin <release-tag>")
-    tag = args[0]
+def release_lock(tag):
+    """The lock fields `pin <tag>` writes, read from the release's ffi-manifest.json."""
     url = f"{REPO}/releases/download/{tag}/ffi-manifest.json"
     with tempfile.TemporaryDirectory(prefix="peartube-native-manifest-") as work:
         manifest_path = pathlib.Path(work) / "ffi-manifest.json"
@@ -232,17 +231,22 @@ def cmd_pin(args):
         if not isinstance(digest, str) or len(digest) != 64:
             fail(f"ffi-manifest.json has no sha256 for {name}")
         resolved[key] = {"file": name, "sha256": digest}
-    previous = load_lock() if LOCK.is_file() else {}
-    lock = {
+    return {
         "release": tag,
         "commit": manifest.get("commit", ""),
         "jsRef": manifest.get("jsRef", ""),
         "abiVersion": manifest.get("abiVersion", 1),
         "assets": resolved,
-        "engine": previous.get("engine") or dict(ENGINES),
     }
+
+
+def cmd_pin(args):
+    if len(args) != 1:
+        fail("usage: pin <release-tag>")
+    previous = load_lock() if LOCK.is_file() else {}
+    lock = {**release_lock(args[0]), "engine": previous.get("engine") or dict(ENGINES)}
     LOCK.write_text(json.dumps(lock, indent=2) + "\n")
-    print(f"native.lock pinned to {tag} ({lock['commit'][:9] or 'no commit'}); "
+    print(f"native.lock pinned to {lock['release']} ({lock['commit'][:9] or 'no commit'}); "
           f"engines: {', '.join(f'{k}={v}' for k, v in lock['engine'].items())}")
     return 0
 
@@ -295,6 +299,11 @@ def check_release(lock, jsref, base_lock=None):
     repin = "pin the release that ports it with `python3 sync-native.py pin <ffi-tag>` instead of editing jsRef"
     if base_lock is not None and base_lock.get("jsRef") != jsref and base_lock.get("commit") == commit:
         fail(f"native.lock jsRef moved to {jsref[:9]} but release {release} ({commit[:9]}) did not change; {repin}")
+    # Builds download the assets named by the release tag, so every pinned field must be that release's.
+    published = release_lock(release)
+    stale = [field for field in ("commit", "jsRef", "abiVersion", "assets") if lock.get(field) != published[field]]
+    if stale:
+        fail(f"native.lock {', '.join(stale)} differ from release {release}'s ffi-manifest.json; {repin}")
     js_ref = native_js_ref(commit, f"release {release}'s peartube-native commit")
     if js_ref != jsref:
         fail(f"native.lock jsRef {jsref[:9]} is not release {release}'s JS_REF {js_ref[:9]} "

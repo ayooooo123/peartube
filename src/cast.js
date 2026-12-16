@@ -479,6 +479,7 @@ export async function createReceiver({
   let state = idleCastState()
   let activeMedia = null
   let adHandle = null
+  let holders = [] // stops dialing the peers the loaded link names as holding the film
   // Wrong pairing codes, counted apart for LAN links and all others: a stranger across the internet cannot lock out
   // pairing in the room.
   const pairFailures = { lan: [], far: [], peers: new Map() }
@@ -710,8 +711,14 @@ export async function createReceiver({
     return state
   }
 
+  function releaseHolders() {
+    for (const leave of holders) leave()
+    holders = []
+  }
+
   async function prepareMediaLoad(cmd) {
     activeMedia = null
+    releaseHolders()
     // Bounded as it travels (src/cast-control.js): this entry goes into every later state push.
     const entry = boundedEntry(
       cmd.entry
@@ -758,6 +765,9 @@ export async function createReceiver({
     }
     lastLoadedBlobs = blobs
     const opened = await node.openUri(cmd.magnetUrl)
+    // A link without a channel names the relays that answered the sender's global search with this film; they hold
+    // it whole. Dialed until the next load or stop, and asked for this core alone.
+    holders = watch.peers.map((hex) => node.joinHolder(hex, blobs))
     const core = await node.blobCore(blobs)
     const token = randomHex(16)
     activeMedia = {
@@ -835,6 +845,7 @@ export async function createReceiver({
     if (action === 'stop') {
       // Keep seededBlobs downloading & seeding in Corestore so this TV remains a normal swarm peer!
       activeMedia = null
+      releaseHolders()
       const fullCmd = { seq: ++commandSeq, action: 'stop' }
       if (onCommand) await onCommand(fullCmd, { updateState, getState: () => state })
       return updateState(idleCastState())
@@ -1121,6 +1132,7 @@ export async function createReceiver({
       for (const media of streams.values()) media.window?.range.destroy()
       streams.clear()
       activeMedia = null
+      releaseHolders()
       const prevAd = adHandle
       adHandle = null
       if (prevAd) await Promise.resolve(prevAd.stop?.()).catch(() => {})
@@ -1542,8 +1554,16 @@ export function createCastController({
           size: item.size,
           sha256: item.sha256
         },
-        // With its channel, so the TV joins that channel's swarm.
-        magnetUrl: formatWatchUri(raw, item.source || '', 'channel'),
+        // With its channel, so the TV joins that channel's swarm; without one (a global-search hit), with the relays
+        // that answered the search with it.
+        magnetUrl: formatWatchUri(
+          raw,
+          item.source || '',
+          'channel',
+          HEX64.test(item.source || '')
+            ? []
+            : node.searchHolders?.(`${raw.blobs}:${raw.blob.blockOffset}`) || []
+        ),
         startPositionMs: startPos
       },
       20_000

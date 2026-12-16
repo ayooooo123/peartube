@@ -94,6 +94,7 @@ export function createGlobalSearch ({
   const peerHits = new Map() // peerHex -> stamp[]
   const unpairs = new Map() // conn -> stop answering
   const nodeHits = []
+  const holders = new Map() // `blobs:blockOffset` -> relay hexes that answered a hit for that file, newest file last
 
   function pruneRefused (now = Date.now()) {
     for (const [conn, until] of refusedConns) {
@@ -298,6 +299,12 @@ export function createGlobalSearch ({
       if (!entry) continue
       allowCoreOnConn?.(conn, entry.blobs)
       const b = entry.blob
+      const file = `${entry.blobs}:${b.blockOffset}`
+      const held = holders.get(file) || new Set()
+      holders.delete(file)
+      holders.set(file, held)
+      if (held.size < 4) held.add(hex)
+      if (holders.size > 64) holders.delete(holders.keys().next().value)
       const key = `search/${entry.blobs}:${b.blockOffset}:${b.blockLength}:${b.byteOffset}:${b.byteLength}`
       let row = run.rows.get(key)
       if (!row) {
@@ -469,6 +476,9 @@ export function createGlobalSearch ({
 
   return {
     searchGlobal,
+    // The relays that answered a hit for the file at `<blobs>:<blockOffset>`: a cast link names them, so the TV can
+    // ask them for it.
+    holdersOf: file => [...(holders.get(file) || [])],
     serve,
     suspend: endSearch,
     close () {

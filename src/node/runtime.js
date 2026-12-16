@@ -227,5 +227,26 @@ export function createNodeRuntime(ctx) {
     })
   }
 
-  return { status, seedableCores, joinPeer, leavePeer, connectPeer }
+  // Dials a peer named as holding a file (a cast link's `peers`) and asks it for that file's core alone. Returns the
+  // function that stops: it leaves the peer only if this dialed it, so a peer other parts of the node keep stays.
+  function joinHolder(keyHex, blobsHex) {
+    if (!str(keyHex, HEX64) || !str(blobsHex, HEX64)) return () => {}
+    const key = b4a.from(keyHex, 'hex')
+    const dialed = ![...ctx.net.peerConns].some(
+      (conn) => !conn.destroyed && conn.remotePublicKey && b4a.equals(conn.remotePublicKey, key)
+    )
+    let left = false
+    connectPeer(keyHex).then(
+      (conn) => {
+        if (!left) ctx.replication.allowCoreOnConn(conn, blobsHex)
+      },
+      () => {}
+    )
+    return () => {
+      left = true
+      if (dialed) leavePeer(keyHex)
+    }
+  }
+
+  return { status, seedableCores, joinPeer, leavePeer, connectPeer, joinHolder }
 }

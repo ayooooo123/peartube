@@ -155,7 +155,8 @@ function parseQuery(raw) {
 }
 
 // A watch link carries only read-only channel attribution, never a writable key.
-export function formatWatchUri(entry, source = '', sourceKind = '') {
+// `peers`: keys of peers that hold the file, for a link without a channel (a global-search hit). At most 2 go in.
+export function formatWatchUri(entry, source = '', sourceKind = '', peers = []) {
   const b = entry.blob || {}
   const q = [
     `id=${encodeURIComponent(entry.id)}`,
@@ -166,6 +167,8 @@ export function formatWatchUri(entry, source = '', sourceKind = '') {
   if (sourceKind === 'channel' && str(source, HEX64)) {
     q.push(`source=${source}`, 'kind=channel')
   }
+  const hints = peers.filter((p) => str(p, HEX64)).slice(0, 2)
+  if (hints.length) q.push(`peers=${hints.join(',')}`)
   return `peartube://watch/${entry.blobs}:${b.blockOffset}:${b.blockLength}:${b.byteOffset}:${b.byteLength}?${q.join('&')}`
 }
 
@@ -319,10 +322,19 @@ export function parseUri(input) {
       q.kind !== 'tracker' && q.source && HEX64.test(q.source.toLowerCase())
         ? q.source.toLowerCase()
         : null
+    const peers = [
+      ...new Set(
+        String(q.peers || '')
+          .toLowerCase()
+          .split(',')
+          .filter((p) => HEX64.test(p))
+      )
+    ].slice(0, 2)
     return {
       action: 'watch',
       sourceKey,
       sourceKind: 'channel',
+      peers,
       entry: {
         type: 'announce',
         id,

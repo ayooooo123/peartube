@@ -128,7 +128,9 @@ fun App(model: AppModel, player: PlayerHost) {
     val castReconnecting by model.castReconnecting.collectAsState()
     val lastCastSession by model.lastCastSession.collectAsState()
     val ccStatus by model.chromecastStatus.collectAsState()
-    val hasCastRemote = cast.session != null || (castReconnecting && lastCastSession != null) || ccStatus.active
+    val lanTvSession by model.lanTvSession.collectAsState()
+    val hasCastRemote = cast.session != null || (castReconnecting && lastCastSession != null) || ccStatus.active ||
+        lanTvSession != null
     val musicState by model.musicState.collectAsState()
     val activeVideo by model.activeVideo.collectAsState()
     val isVideoPlaying by model.isVideoPlaying.collectAsState()
@@ -1194,7 +1196,10 @@ private fun FloatingStatusStack(
     val castReconnecting by model.castReconnecting.collectAsState()
     val lastCastSession by model.lastCastSession.collectAsState()
     val ccStatus by model.chromecastStatus.collectAsState()
-    val hasCastRemote = cast.session != null || (castReconnecting && lastCastSession != null) || ccStatus.active
+    val lanTvSession by model.lanTvSession.collectAsState()
+    // A connected LAN TV remote counts too: casting to a LAN TV closes the TVs sheet, and this bar is the way back.
+    val hasCastRemote = cast.session != null || (castReconnecting && lastCastSession != null) || ccStatus.active ||
+        lanTvSession != null
 
     Column(Modifier.fillMaxWidth().onSizeChanged { onHeightChanged(it.height) }) {
         AutoAcquireToastBar(model)

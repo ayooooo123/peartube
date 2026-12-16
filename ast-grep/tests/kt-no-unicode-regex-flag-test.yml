@@ -3,9 +3,13 @@ valid:
   - |
     private val TOKEN_SPLIT_RE = Regex("""[^a-z0-9]+""")
   - |
-    val spaces = Regex("[\\s\\p{Z}]+")
-  - |
     val ignoreCase = Regex("(?i)remix")
+  - |
+    val help = "Do not use (?U) in Android regexes"
+  - |
+    val p = Pattern.compile("\\s+", Pattern.CASE_INSENSITIVE)
+  - |
+    val size = listOf(256, 0x100)
 invalid:
   - |
     private val WHITESPACE_RE = Regex("""(?U)\s+""")
@@ -14,4 +18,12 @@ invalid:
   - |
     val mixed = Regex("(?iU)\\s+")
   - |
+    val cleared = Regex("(?-U)\\s+")
+  - |
+    val r = """(?U)\s+""".toRegex()
+  - |
     val p = Pattern.compile("\\s+", Pattern.UNICODE_CHARACTER_CLASS)
+  - |
+    val p = Pattern.compile("\\s+", 0x100)
+  - |
+    val p = Pattern.compile("\\s+", 256)

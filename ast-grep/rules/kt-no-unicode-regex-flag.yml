@@ -1,16 +1,37 @@
 id: kt-no-unicode-regex-flag
 language: kotlin
 severity: error
-message: Android's ICU regex engine rejects the (?U) flag and UNICODE_CHARACTER_CLASS; the Regex throws PatternSyntaxException when it is built, which crashes the app.
+message: Android's ICU regex engine rejects the U flag ((?U), (?-U)) and UNICODE_CHARACTER_CLASS (0x100); building the Regex or Pattern throws PatternSyntaxException, which crashes the app.
 note: |
   ICU's \s, \w and \d already match Unicode on Android, but JVM unit tests use java.util.regex, where they match ASCII only.
-  For a fixed character set, test chars directly (see TrackMatchVerifier.isWhiteSpace in AudioStreamBalancer.kt) or write the set explicitly, e.g. [\s\p{Z}].
+  So no regex class behaves the same on both. For a fixed character set, test chars directly
+  (see TrackMatchVerifier.isWhiteSpace in AudioStreamBalancer.kt).
 files:
   - android/**/src/main/**/*.kt
+utils:
+  # Regex("..."), "...".toRegex(), Pattern.compile("...") and Pattern.matches("...", ...).
+  regex-call:
+    kind: call_expression
+    regex: ^(Regex\(|Pattern\.(compile|matches)\()|\.toRegex\(
+  pattern-compile:
+    kind: call_expression
+    regex: ^Pattern\.compile\(
 rule:
   any:
-    # Both "..." and """...""" parse as string_literal.
+    # Inline flags, set or cleared: (?U), (?iU), (?-U), (?i-U:...).
     - kind: string_literal
-      regex: \(\?[a-zA-Z]*U
+      regex: \(\?[a-zA-Z-]*U
+      inside:
+        matches: regex-call
+        stopBy: end
     - kind: simple_identifier
       regex: ^UNICODE_CHARACTER_CLASS$
+    # Pattern.compile(re, 0x100) or Pattern.compile(re, 256).
+    - any:
+        - kind: hex_literal
+          regex: ^0[xX]0*100$
+        - kind: integer_literal
+          regex: ^256$
+      inside:
+        matches: pattern-compile
+        stopBy: end

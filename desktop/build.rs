@@ -21,6 +21,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+mod build_native;
+
 fn main() {
     println!("cargo:rerun-if-env-changed=PEARTUBE_DESKTOP_DIR");
     let manifest = env::var_os("PEARTUBE_DESKTOP_DIR")
@@ -89,45 +91,76 @@ fn build_macos_auth(manifest: &Path, out: &Path) {
     println!("cargo:rustc-link-lib=framework=QuartzCore");
 }
 
-/// The Rust engine: sync-native.py's pinned library, linked by the C ABI.
+/// The Rust engine: sync-native.py's pinned library, a local checkout, or a prebuilt dylib,
+/// linked by the C ABI.
 fn rust_engine(manifest: &Path, root: &Path, out: &Path, host: &str) {
     for path in ["native.lock", "sync-native.py"] {
         println!("cargo:rerun-if-changed={}", root.join(path).display());
     }
     println!("cargo:rerun-if-env-changed=PEARTUBE_NATIVE_LOCAL");
-    if host != "darwin-arm64" {
-        panic!("the pinned Rust engine ships for darwin-arm64 only, not {host}");
-    }
-    let native = out.join("native");
+    println!("cargo:rerun-if-env-changed=PEARTUBE_NATIVE_PREBUILT");
     let local = env::var_os("PEARTUBE_NATIVE_LOCAL");
-    // A local checkout is unpinned on purpose: it cannot drift from itself.
-    if local.is_none() {
-        run(Command::new("python3").arg(root.join("sync-native.py")).arg("check").arg("--strict").current_dir(root));
-    }
-    let mut fetch = Command::new("python3");
-    fetch.arg(root.join("sync-native.py")).arg("fetch");
-    if let Some(local) = &local {
-        fetch.arg("--local").arg(local);
-    }
-    run(fetch.arg(host).arg("header").arg(&native).current_dir(root));
+    let prebuilt = env::var_os("PEARTUBE_NATIVE_PREBUILT");
+    let source = build_native::resolve_native_source(local.as_deref(), prebuilt.as_deref(), host)
+        .unwrap_or_else(|err| panic!("{err}"));
 
-    // The library's install name is @rpath/libpeartube_native_ffi.dylib; the
-    // fetched asset carries the release's name, so give it the name it asks for.
+    let native = out.join("native");
     let lib = native.join("libpeartube_native_ffi.dylib");
-    if let Ok(entries) = fs::read_dir(&native) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path != lib && path.extension().is_some_and(|ext| ext == "dylib") {
-                fs::rename(&path, &lib).unwrap_or_else(|err| panic!("{}: {err}", path.display()));
+
+    match source {
+        build_native::NativeSource::Prebuilt(prebuilt) => {
+            // An explicit prebuilt override skips `sync-native.py check --strict` and network fetch,
+            // matching Android's NativeEngine.kt `--native-prebuilt` contract. Desktop declares the
+            // C ABI in `src/worker.rs` directly, so a sibling `peartube_native.h` is watched and
+            // copied when present but not required.
+            if let Some(dir) = &prebuilt.watch_dir {
+                println!("cargo:rerun-if-changed={}", dir.display());
+            }
+            println!("cargo:rerun-if-changed={}", prebuilt.dylib.display());
+            fs::create_dir_all(&native).unwrap();
+            copy_if_distinct(&prebuilt.dylib, &lib);
+            if let Some(header) = &prebuilt.header {
+                println!("cargo:rerun-if-changed={}", header.display());
+                copy_if_distinct(header, &native.join("peartube_native.h"));
             }
         }
-    }
-    assert!(lib.is_file(), "sync-native.py fetch left no dylib in {}", native.display());
+        build_native::NativeSource::Pinned | build_native::NativeSource::Local(_) => {
+            if host != "darwin-arm64" {
+                panic!("the pinned Rust engine ships for darwin-arm64 only, not {host}");
+            }
+            // A local checkout is unpinned on purpose: it cannot drift from itself.
+            if matches!(source, build_native::NativeSource::Pinned) {
+                run(Command::new("python3")
+                    .arg(root.join("sync-native.py"))
+                    .arg("check")
+                    .arg("--strict")
+                    .current_dir(root));
+            }
+            let mut fetch = Command::new("python3");
+            fetch.arg(root.join("sync-native.py")).arg("fetch");
+            if let build_native::NativeSource::Local(local_dir) = &source {
+                fetch.arg("--local").arg(local_dir);
+            }
+            run(fetch.arg(host).arg("header").arg(&native).current_dir(root));
 
-    // desktop/bundle.sh copies the library the build linked, local or pinned.
+            // The library's install name is @rpath/libpeartube_native_ffi.dylib; the
+            // fetched asset carries the release's name, so give it the name it asks for.
+            if let Ok(entries) = fs::read_dir(&native) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path != lib && path.extension().is_some_and(|ext| ext == "dylib") {
+                        fs::rename(&path, &lib).unwrap_or_else(|err| panic!("{}: {err}", path.display()));
+                    }
+                }
+            }
+            assert!(lib.is_file(), "sync-native.py fetch left no dylib in {}", native.display());
+        }
+    }
+
+    // desktop/bundle.sh copies the library the build linked (pinned, local checkout, or prebuilt).
     let stage = manifest.join("target/native").join(host);
     fs::create_dir_all(&stage).unwrap();
-    fs::copy(&lib, stage.join("libpeartube_native_ffi.dylib")).unwrap();
+    copy_if_distinct(&lib, &stage.join("libpeartube_native_ffi.dylib"));
 
     println!("cargo:rustc-link-search=native={}", native.display());
     println!("cargo:rustc-link-lib=dylib=peartube_native_ffi");
@@ -135,6 +168,21 @@ fn rust_engine(manifest: &Path, root: &Path, out: &Path, host: &str) {
     for rpath in [native.display().to_string(), "@executable_path/../Frameworks".into()] {
         println!("cargo:rustc-link-arg=-Wl,-rpath,{rpath}");
     }
+}
+
+fn copy_if_distinct(src: &Path, dst: &Path) {
+    let same = match (fs::canonicalize(src), fs::canonicalize(dst)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    };
+    if same {
+        return;
+    }
+    if dst.exists() {
+        fs::remove_file(dst).unwrap_or_else(|err| panic!("remove {}: {err}", dst.display()));
+    }
+    fs::copy(src, dst)
+        .unwrap_or_else(|err| panic!("copy {} -> {}: {err}", src.display(), dst.display()));
 }
 
 /// The JS engine: worklet/worker.js packed with bare-pack and run by bare-kit-rust.

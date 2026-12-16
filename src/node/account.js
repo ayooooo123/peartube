@@ -4,6 +4,7 @@
 import Autobee from 'autobee'
 import ProtomuxWakeup from 'protomux-wakeup'
 import b4a from 'b4a'
+import { logger } from '#logger'
 import { join } from 'node:path'
 import { HEX64, cleanText } from '../protocol.js'
 import {
@@ -22,8 +23,14 @@ import {
 } from '../account-sync.js'
 import { createAccountAuth } from './account-auth.js'
 import { openCorestore } from './corestore-open.js'
-import { WORKLET_ACCOUNT_STORAGE_OPTS, createAccountFlush } from './account-flush.js'
+import { signsGenesis as localSignsGenesis, storeSignsGenesis } from './founder.js'
+import {
+  WORKLET_ACCOUNT_STORAGE_OPTS,
+  announceAccountWakeup,
+  createAccountFlush
+} from './account-flush.js'
 import { applied } from './channel.js'
+import { dryRunAccountOp } from './dry-run.js'
 
 export async function createAccountSync(ctx) {
   const {
@@ -208,10 +215,15 @@ export async function createAccountSync(ctx) {
     }
 
     if (cancelled()) return
-    const isExistingFounder = hasLocal && localHex === targetAccKey
+    // A Create retried over an account first opened by key founded it there; that core never stores its signer.
+    const isExistingFounder =
+      (hasLocal && localHex === targetAccKey) || (await storeSignsGenesis(ns, targetAccKey))
     // Connecting to a home relay or third-party content tracker does NOT mean joining another
     // device's personal Account Autobee (which is keyed by idVault.accountKey).
-    const joiningOwnChannel = Boolean(ctx.opts.tracker && ctx.opts.tracker === idVault?.channelKey)
+    // "Create channel" (`found`) names its own channel as the tracker and founds the account too.
+    const joiningOwnChannel = Boolean(
+      !ctx.opts.found && ctx.opts.tracker && ctx.opts.tracker === idVault?.channelKey
+    )
     const isNewFounder =
       !hasLocal &&
       !joinOpt &&
@@ -235,7 +247,7 @@ export async function createAccountSync(ctx) {
     await accountBee.ready()
     if (cancelled()) return
 
-    if (useFounder && accountBee.local.length === 0 && accountBee.bootstrap.writable && idVault) {
+    if (useFounder && accountBee.local.length === 0 && localSignsGenesis(accountBee) && idVault) {
       await accountBee.append(
         b4a.from(JSON.stringify({ type: 'init', owner: idVault.ownerPublicKey }))
       )
@@ -266,6 +278,14 @@ export async function createAccountSync(ctx) {
       !bee.writable && op.type !== 'claim'
         ? { ...op, claim: idVault.signClaim(currentAccountKey, writerHex) }
         : op
+    const dry = await dryRunAccountOp(bee, payload, writerHex)
+    // apply would drop a rejected op, so the caller must not report it as written.
+    if (!dry.ok) {
+      throw Object.assign(new Error(`Account write rejected: ${dry.reason}`), {
+        code: 'ACCOUNT_WRITE_REJECTED'
+      })
+    }
+    if (!dry.changed) return { skipped: true, ok: true, changed: false, reason: 'noop' }
     const before = bee.local.length
     await bee.append(b4a.from(JSON.stringify(payload)), { optimistic: !bee.writable })
     await bee.updated()
@@ -280,23 +300,7 @@ export async function createAccountSync(ctx) {
       await bee.update()
     }
     await syncWriterCores()
-    if (accountWakeup && accountBee) {
-      const hint = [{ key: accountBee.local.key, length: accountBee.local.length }]
-      for (const session of accountWakeup.getSessions(accountBee.key, {
-        discoveryKey: accountBee.discoveryKey
-      })) {
-        for (const peer of session.peers) {
-          try {
-            session.announce(peer, hint)
-            // ast-grep-ignore: js-no-empty-catch -- wakeup announce is best-effort
-          } catch {}
-        }
-        try {
-          session.broadcastLookup()
-          // ast-grep-ignore: js-no-empty-catch -- wakeup broadcast is best-effort
-        } catch {}
-      }
-    }
+    announceAccountWakeup(accountWakeup, accountBee)
     notifyChange()
   }
 
@@ -498,31 +502,34 @@ export async function createAccountSync(ctx) {
 
   const { scheduleFlush } = createAccountFlush(ctx, { canFlush, put, del })
   flushScheduler = scheduleFlush
-
+  const logVaultTransition = (err) => {
+    logger.debug('account vault transition failed:', err?.message || err)
+  }
   ctx.identity.onVaultLock(() => {
     lockEpoch++
-    serial(() => closeUnlocked()).catch(() => {})
+    serial(() => closeUnlocked()).catch(logVaultTransition)
   })
-  ctx.identity.onVaultUnlock(() => {
+  ctx.identity.onVaultUnlock(() =>
     serial(() => openUnlocked())
-      .then(() => scheduleFlush())
-      .catch(() => {})
-  })
-
+      .then(scheduleFlush)
+      .catch(logVaultTransition)
+  )
   await serial(() => openUnlocked())
   void scheduleFlush()
 
+  const close = () => {
+    ctx.net.connListeners.delete(onPeerConnection)
+    return serial(() => closeUnlocked())
+  }
+  const onChange = (fn) => (changeListeners.add(fn), () => changeListeners.delete(fn))
+  const localWriterKey = () => (accountBee ? b4a.toString(accountBee.local.key, 'hex') : '')
+  const resume = () =>
+    serial(() => openUnlocked({ resuming: true })).then(() => (canFlush() ? scheduleFlush() : null))
   return {
     open: (opts) => serial(() => openUnlocked(opts)),
     suspend: () => serial(() => closeUnlocked()),
-    resume: () =>
-      serial(() => openUnlocked({ resuming: true })).then(() =>
-        canFlush() ? scheduleFlush() : undefined
-      ),
-    close: () => {
-      ctx.net.connListeners.delete(onPeerConnection)
-      return serial(() => closeUnlocked())
-    },
+    resume,
+    close,
     put,
     del,
     get,
@@ -531,10 +538,7 @@ export async function createAccountSync(ctx) {
     revokeWriter,
     state,
     status,
-    localWriterKey: () => (accountBee ? b4a.toString(accountBee.local.key, 'hex') : ''),
-    onChange: (fn) => {
-      changeListeners.add(fn)
-      return () => changeListeners.delete(fn)
-    }
+    localWriterKey,
+    onChange
   }
 }

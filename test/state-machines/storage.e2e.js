@@ -3,9 +3,7 @@
 // - On the follower, Clear Cache drops the cached copy of a followed song, the song stays listed, and the next play
 //   fetches it again from the publisher.
 // - The follower cannot remove a song another channel published.
-// - The publisher removes its song: it leaves both libraries. Known bug (todo): after a follower has streamed the song,
-//   the publisher relay crashes in hypercore Core._tryOpen (unslab of an undefined header) during the remove. A
-//   remove with no follower passes.
+// - The publisher removes its song after the follower streamed it: it leaves both libraries.
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
@@ -91,9 +89,7 @@ test('storage: Clear Cache and remove', { timeout: 180_000 }, async (t) => {
     assert.equal(res.data.notRemoved[0]?.reason, 'Published by another channel')
   })
 
-  const crash =
-    'publisher crashes on remove after a follower streamed the song (unslab in Core._tryOpen)'
-  await t.test('remove: the song leaves both libraries', { todo: crash }, async () => {
+  await t.test('remove: the song leaves both libraries', async () => {
     const res = await publisher.apiJson('/v1/entries/remove', {
       method: 'POST',
       body: { ids: [ID] }

@@ -6,6 +6,9 @@ import { createPrivateSwarm } from '../private-overlay.js'
 import { SEARCH_TOPIC } from '../search.js'
 import { MAGNET_INDEX_TOPIC } from '../magnet-index.js'
 import { createNetworkTopics, scopeOfOverlayId } from './network-topics.js'
+import { loadDhtNodes, saveDhtNodes } from './dht-cache.js'
+
+const ignore = () => {}
 
 const HEX64_CI = /^[0-9a-f]{64}$/i
 
@@ -101,6 +104,7 @@ export async function createNetwork(ctx) {
     ctx.replication.attach(conn, peerInfo)
     for (const fn of connListeners) fn(conn)
   }
+  const cachedNodes = !isPrivate && !bootstrap ? loadDhtNodes(ctx.opts.storage) : []
   const swarm = isPrivate
     ? await createPrivateSwarm({
         host,
@@ -114,6 +118,10 @@ export async function createNetwork(ctx) {
     : new Hyperswarm({
         maxParallel: 16,
         bootstrap,
+        nodes: cachedNodes.length ? cachedNodes : undefined,
+        // Deferring random punches only waits when a relay can carry the handshake meanwhile; without one, HyperDHT
+        // aborts randomized-NAT punches for the first 20 s (hyperdht/lib/connect.js, roundPunch).
+        deferRandomPunch: Boolean(relayThrough?.length),
         port: dhtPort || [0, 0],
         firewall,
         keyPair: keyPair || undefined,
@@ -122,6 +130,8 @@ export async function createNetwork(ctx) {
           ? relayThrough.map((key) => (typeof key === 'string' ? b4a.from(key, 'hex') : key))
           : undefined
       })
+  const flushDhtCache = () =>
+    !isPrivate && !bootstrap ? saveDhtNodes(ctx.opts.storage, swarm.dht) : 0
   if (!isPrivate) tuneDht(swarm.dht)
   // dht-rpc takes another port without an error when the fixed one is busy, so a port forward would point at nothing.
   // It binds one tick after construction: listen in the same turn, with no await in between.
@@ -137,6 +147,11 @@ export async function createNetwork(ctx) {
     })
   }
   swarm.on('connection', (conn, peerInfo) => {
+    if (ctx.life.closing) {
+      conn.on('error', ignore)
+      conn.destroy()
+      return
+    }
     if (hasLanPeer(conn.remotePublicKey)) {
       conn.destroy()
       return
@@ -183,6 +198,11 @@ export async function createNetwork(ctx) {
     if (!factory || ctx.life.closing || isPrivate) return
     const next = factory(swarm.keyPair)
     next.on('connection', (conn, info) => {
+      if (ctx.life.closing) {
+        conn.on('error', ignore)
+        conn.destroy()
+        return
+      }
       if (
         allowedSet &&
         conn.remotePublicKey &&
@@ -342,6 +362,7 @@ export async function createNetwork(ctx) {
     swarm,
     destroySwarm,
     close,
+    flushDhtCache,
     isPrivate: () => isPrivate,
     prefersLanWait: () => !isPrivate && Boolean(lan),
     supportsTopicDiscovery: () => Boolean(swarm.supportsTopicDiscovery?.() ?? true),

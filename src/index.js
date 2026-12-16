@@ -2,6 +2,8 @@ import b4a from 'b4a'
 import { cleanText, parseUri } from './protocol.js'
 import { formatAccessUri, generateRecoveryPhrase } from './mnemonic.js'
 import { createStorage } from './node/storage.js'
+import { createLocalDb } from './node/local-db.js'
+import { createRuntimeGuards } from './node/runtime-guards.js'
 import { createIdentity } from './node/identity.js'
 import { createReplication } from './node/replication.js'
 import { createChannel } from './node/channel.js'
@@ -21,6 +23,8 @@ import {
 } from './node/devices.js'
 import { createDevicePairing } from './node/pairing.js'
 import { createMigrator } from './node/migrate.js'
+import { attachCoreAnomalyWatch } from './node/core-watch.js'
+import { createLifecycle } from './node/lifecycle.js'
 import { createGlobalSearch } from './search.js'
 import { createMagnetIndex } from './magnet-index.js'
 
@@ -89,6 +93,8 @@ async function openNode(
     accountKey = null,
     accountAuthKey = null,
     join: joinOpt = false,
+    // "Create channel": open the phrase's channel as its genesis writer (src/node/channel.js).
+    found: foundOpt = false,
     guest: guestOpt = false,
     sources: initialSources = [],
     allowedPeers = null,
@@ -135,6 +141,7 @@ async function openNode(
     accountKey,
     accountAuthKey,
     join: joinOpt,
+    found: Boolean(foundOpt),
     guest: Boolean(guestOpt),
     sources: initialSources,
     allowedPeers,
@@ -173,7 +180,20 @@ async function openNode(
     }
   }
 
+  const guards = createRuntimeGuards({ maxDelay: 100, syncConcurrency: isWorklet ? 2 : 4 })
+  ctx.guards = guards
+  ctx.backoff = guards.backoff
+  ctx.offlineBoot = guards.offlineBoot
+  ctx.onlineBoot = guards.onlineBoot
+  undo.push(() => guards.destroy())
+
+  ctx.offlineBoot.enter()
   ctx.storage = await createStorage(ctx)
+  ctx.localDb = createLocalDb(ctx)
+  await ctx.localDb.ready()
+  undo.push(() => ctx.localDb.close())
+  ctx.coreWatch = attachCoreAnomalyWatch(ctx)
+  undo.push(() => ctx.coreWatch?.())
   ctx.identity = createIdentity({
     storage,
     mnemonic: mnemonicOpt,
@@ -191,6 +211,7 @@ async function openNode(
   ctx.account = await createAccountSync(ctx)
   undo.push(() => ctx.account.close())
   ctx.sources = await createSources(ctx)
+  ctx.offlineBoot.exit()
   ctx.meta = await createMeta(ctx)
 
   async function finalizeClaim(nextVault, alias) {
@@ -311,65 +332,17 @@ async function openNode(
   const { status, seedableCores, joinPeer, leavePeer, connectPeer } = createNodeRuntime(ctx)
   ctx.status = status
 
-  // One at a time, in the order of the calls: a resume that overtook a suspend in progress left the DHT suspended
-  // under a node that reported itself resumed (Hyperswarm sets `suspended` at once but suspends its DHT later).
-  let turn = Promise.resolve()
-  const inOrder = (work) => {
-    const done = turn.then(work)
-    turn = done.catch(() => {})
-    return done
-  }
+  const { suspend, resume, close } = createLifecycle(ctx)
 
-  // Suspends swarm sockets before parking RocksDB + CORESTORE flock so iOS never slaughters backgrounded worklets.
-  // Unlocked vault keys stay in RAM across brief suspend/resume cycles; close() and explicit lockVault() zeroize them.
-  const suspend = () =>
-    inOrder(async () => {
-      if (ctx.life.closing || ctx.life.suspended) return
-      ctx.life.suspended = true
-      ctx.search.suspend()
-      ctx.magnetIndex.suspend()
-      await ctx.account.suspend()
-      await ctx.net.swarm.suspend()
-      await ctx.storage.store.suspend()
-    })
-
-  const resume = () =>
-    inOrder(async () => {
-      if (ctx.life.closing || !ctx.life.suspended) return
-      await ctx.storage.store.resume()
-      await ctx.net.swarm.resume()
-      ctx.life.suspended = false
-      await ctx.account.resume()
-    })
-
-  let closingPromise = null
-  function close() {
-    if (closingPromise) return closingPromise
-    ctx.life.closing = true
-    ctx.identity.lockVault()
-    ctx.search.close()
-    ctx.magnetIndex.close()
-    closingPromise = (async () => {
-      if (ctx.life.suspended) {
-        await ctx.storage.store.resume().catch(() => {})
-        ctx.life.suspended = false
-      }
-      await ctx.blobs.close()
-      await ctx.meta.close()
-      ctx.replication.destroy()
-      ctx.pairing.close()
-      await ctx.net.close()
-      await ctx.account.close()
-      await ctx.sources.close()
-      await ctx.channel.close()
-      await ctx.storage.store.close()
-    })()
-    return closingPromise
-  }
-
+  ctx.onlineBoot.enter()
   ctx.net.start()
+  ctx.onlineBoot.exit()
   return {
     store: ctx.storage.store,
+    localDb: ctx.localDb,
+    backoff: ctx.backoff,
+    offlineReady: () => ctx.offlineBoot.ready(),
+    onlineReady: () => ctx.onlineBoot.ready(),
     findEntry: ctx.catalog.findEntry,
     blobCore: ctx.blobs.blobCore,
     seedableCores,
@@ -391,6 +364,8 @@ async function openNode(
     isLanConnection: (conn) => ctx.net.lanPeers.has(conn),
     joinLanTopic: ctx.net.joinLanTopic,
     evictBehind: ctx.blobs.evictBehind,
+    // hex -> the byte each video's player last read, over HTTP or the media session.
+    streamProgress: ctx.blobs.streamProgress,
     refreshBlockCount: (core) => ctx.blobs.syncBlockCounter(core),
     channel: ctx.channel.channel,
     swarm: ctx.net.swarm,
@@ -505,6 +480,7 @@ async function openNode(
     setCacheMaxBytes: ctx.blobs.setCacheMaxBytes,
     enforceCacheCeiling: ctx.blobs.enforceCacheCeiling,
     gcStorage: ctx.blobs.gcStorage,
+    compactClearedRange: ctx.blobs.compactClearedRange,
     storageUsage: ctx.storage.usage,
     storageBreakdown: ctx.storage.breakdown,
     telemetry: ctx.telemetry.snapshot,

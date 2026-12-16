@@ -5892,6 +5892,14 @@ class AppModel(private val app: Application) {
                 }
             }
         }
+        // A finished external save follows the library once the library shows its item.
+        scope.launch {
+            combine(entries, externalSaves) { list, saves -> list.takeIf { saves.unlisted } }.collect { list ->
+                if (list == null) return@collect
+                val ids = list.mapTo(HashSet(list.size)) { it.id.lowercase(Locale.ROOT) }
+                externalSaves.value = externalSaves.value.library(ids)
+            }
+        }
         // Pins download in the engine; poll them so the background policy sees each one finish.
         scope.launch {
             while (true) {
@@ -6738,14 +6746,9 @@ class AppModel(private val app: Application) {
     }
 
     fun removeChannelEntry(key: String) {
-        val libraryId = entries.value.firstOrNull { it.key == key }?.id
         scope.launch {
             runCatching { worker.removeEntry(key) }
-                .onSuccess {
-                    if (libraryId != null) externalSaves.value = externalSaves.value.removed(libraryId)
-                    notice.value = "Removed from channel"
-                    refresh()
-                }
+                .onSuccess { notice.value = "Removed from channel"; refresh() }
                 .onFailure { error.value = it.message }
         }
     }

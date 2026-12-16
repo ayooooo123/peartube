@@ -63,9 +63,9 @@ class ExternalSaveStatusTest {
             method(saves(), "reconcile", List::class.java, Long::class.javaPrimitiveType!!)
                 .invoke(saves, listed, snapshot)
 
-        /** The user removed the library item with id [acquireId]. */
-        fun removed(saves: Any, acquireId: String): Any =
-            method(saves(), "removed", String::class.java).invoke(saves, acquireId)
+        /** The library now holds the items with these lowercase ids. */
+        fun library(saves: Any, libraryIds: Set<String>): Any =
+            method(saves(), "library", Set::class.java).invoke(saves, libraryIds)
 
         private fun method(type: Class<*>, name: String, vararg params: Class<*>): java.lang.reflect.Method {
             val found = runCatching { type.getMethod(name, *params) }.getOrNull()
@@ -112,8 +112,10 @@ class ExternalSaveStatusTest {
             activeAcquireIds = jobs.filter { it.isActive }.map { it.id }.toSet(),
         )
 
-    private fun video(saves: Any, jobs: List<AcquireJob> = emptyList()) = status(saves, jobs).first
-    private fun audio(saves: Any, jobs: List<AcquireJob> = emptyList()) = status(saves, jobs).second
+    private fun video(saves: Any, jobs: List<AcquireJob> = emptyList(), library: Set<String> = emptySet()) =
+        status(saves, jobs, library).first
+    private fun audio(saves: Any, jobs: List<AcquireJob> = emptyList(), library: Set<String> = emptySet()) =
+        status(saves, jobs, library).second
 
     @Test
     fun audioSaveShowsSavingUntilItsJobIsDoneThenSaved() {
@@ -196,26 +198,34 @@ class ExternalSaveStatusTest {
         assertTrue("a newer list", Api.accept(order, Api.start(order)))
     }
 
-    // After the user removes a saved item, the library is empty again. The page must offer Save, not keep
-    // the old "saved" state until the app restarts.
+    // A finished save counts as saved until the library shows its item, then only while the library holds it.
+    // After the user removes the item (here, on another device, or with a new library after a settings
+    // change), the page must offer Save again, not keep the old saved state until the app restarts.
     @Test
-    fun removedSaveBringsTheButtonBack() {
+    fun finishedSaveFollowsTheLibraryOnceItShowsTheItem() {
         val audioKey = Api.key(pageId, audioOnly = true)
         val videoKey = Api.key(pageId, audioOnly = false)
-        val audioJob = job("j7", "yt:0011223344556677889a:s01e01", "downloading")
+        val audioId = "yt:0011223344556677889a:s01e01"
+        val audioJob = job("j7", audioId.uppercase(), "downloading")
         val clipJob = job("j8", watch.acquireId, "downloading")
         var saves = Api.submitted(Api.requested(Api.empty(), audioKey), audioKey, audioJob, after = 1)
         saves = Api.submitted(Api.requested(saves, videoKey), videoKey, clipJob, after = 1)
         saves = Api.reconcile(saves, listOf(audioJob, clipJob), snapshot = 1)
         saves = Api.reconcile(saves, listOf(audioJob.copy(status = "done")), snapshot = 2)
-        assertEquals("audio saved", "Saved", audio(saves))
-        assertEquals("video saved after its job left the list", "Saved", video(saves))
+        assertEquals("audio saved, library not loaded yet", "Saved", audio(saves))
+        assertEquals("video saved, library not loaded yet", "Saved", video(saves))
 
-        saves = Api.removed(saves, "YT:0011223344556677889A:S01E01")
-        assertEquals("audio removed", "Unsaved", audio(saves))
-        assertEquals("video stays", "Saved", video(saves))
-        saves = Api.removed(saves, watch.acquireId)
-        assertEquals("video removed", "Unsaved", video(saves))
+        val both = setOf(audioId, watch.acquireId)
+        saves = Api.library(saves, both)
+        assertEquals("audio in library", "Saved", audio(saves, library = both))
+        assertEquals("video in library", "Saved", video(saves, library = both))
+
+        val onlyVideo = setOf(watch.acquireId)
+        assertEquals("audio removed", "Unsaved", audio(saves, library = onlyVideo))
+        assertEquals("video stays", "Saved", video(saves, library = onlyVideo))
+        assertEquals("video removed", "Unsaved", video(saves, library = setOf(audioId)))
+        assertEquals("empty library", "Unsaved", audio(saves))
+        assertEquals("library loaded again", "Saved", audio(saves, library = both))
     }
 
     @Test

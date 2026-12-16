@@ -100,6 +100,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -2539,6 +2540,17 @@ class TvModel(
     val externalSaves: StateFlow<ExternalSaves> = _externalSaves.asStateFlow()
     private var externalSavesPoll: Job? = null
     private val jobLists = JobListOrder()
+
+    init {
+        // A finished external save follows the library once the library shows its item.
+        scope.launch {
+            combine(_entries, _externalSaves) { list, saves -> list.takeIf { saves.unlisted } }.collect { list ->
+                if (list == null) return@collect
+                val ids = list.mapTo(HashSet(list.size)) { it.id.lowercase(Locale.ROOT) }
+                _externalSaves.value = _externalSaves.value.library(ids)
+            }
+        }
+    }
 
     private val _searchExternalVideos = MutableStateFlow<List<DiscoverItem>>(emptyList())
     val searchExternalVideos: StateFlow<List<DiscoverItem>> = _searchExternalVideos.asStateFlow()

@@ -46,9 +46,16 @@ data class ExternalSaveJob(
 )
 
 /**
+ * A finished save. [acquireId] is the lowercase library id of the saved item. [listed] is true once the
+ * library showed that id; from then on the save counts only while the library still holds the item.
+ */
+data class ExternalSaved(val acquireId: String, val listed: Boolean = false)
+
+/**
  * Saves that started on an external video page. [jobs] maps a save key to its running save. A key moves to
- * [saved] when its job is done. [saved] maps the key to the lowercase library id of the saved item, so
- * [removed] can bring the Save button back when that item leaves the library.
+ * [saved] when its job is done. The library can lag behind a finished job, so a save counts as saved until
+ * the library shows its item ([library]). After that it follows the library, so the Save button comes back
+ * when the item leaves it: removed here, on another device, or with a new library after a settings change.
  *
  * The page cannot use the acquire id of the watch result for this: an audio save gets a different acquire
  * id (a music track id), so only the job id that the acquire request returns identifies the save.
@@ -59,14 +66,25 @@ data class ExternalSaveJob(
  */
 data class ExternalSaves(
     val jobs: Map<String, ExternalSaveJob> = emptyMap(),
-    val saved: Map<String, String> = emptyMap(),
+    val saved: Map<String, ExternalSaved> = emptyMap(),
 ) {
     val pending: Boolean get() = jobs.isNotEmpty()
 
-    fun state(key: String): ExternalSaveState = when (key) {
-        in saved -> ExternalSaveState.Saved
-        in jobs -> ExternalSaveState.Saving
-        else -> ExternalSaveState.Unsaved
+    /** True while a finished save waits for the library to show its item. */
+    val unlisted: Boolean get() = saved.values.any { !it.listed && it.acquireId.isNotEmpty() }
+
+    /** The state of [key]. [libraryIds] holds the lowercase ids of the library items. */
+    fun state(key: String, libraryIds: Set<String>): ExternalSaveState {
+        val done = saved[key]
+        return when {
+            done != null -> if (done.listed && done.acquireId !in libraryIds) {
+                ExternalSaveState.Unsaved
+            } else {
+                ExternalSaveState.Saved
+            }
+            key in jobs -> ExternalSaveState.Saving
+            else -> ExternalSaveState.Unsaved
+        }
     }
 
     fun requested(key: String): ExternalSaves = copy(jobs = jobs + (key to ExternalSaveJob()), saved = saved - key)
@@ -74,15 +92,16 @@ data class ExternalSaves(
     /** Binds [key] to [job]. [after] is the number of the next job list request that starts. */
     fun submitted(key: String, job: AcquireJob, after: Long): ExternalSaves = when {
         job.isActive -> copy(jobs = jobs + (key to ExternalSaveJob(job.jobId, after, acquireId = libraryId(job))))
-        job.isDone -> copy(jobs = jobs - key, saved = saved + (key to libraryId(job)))
+        job.isDone -> copy(jobs = jobs - key, saved = saved + (key to ExternalSaved(libraryId(job))))
         else -> copy(jobs = jobs - key)
     }
 
-    /** Forgets every finished save of the item with library id [acquireId], after the user removed it. */
-    fun removed(acquireId: String): ExternalSaves {
-        val id = acquireId.trim().lowercase(Locale.ROOT)
-        if (id.isEmpty() || id !in saved.values) return this
-        return copy(saved = saved.filterValues { it != id })
+    /** Marks the finished saves whose item the library shows. [libraryIds] holds lowercase ids. */
+    fun library(libraryIds: Set<String>): ExternalSaves {
+        if (saved.values.none { !it.listed && it.acquireId in libraryIds }) return this
+        return copy(saved = saved.mapValues { (_, done) ->
+            if (!done.listed && done.acquireId in libraryIds) done.copy(listed = true) else done
+        })
     }
 
     /** Drops [key] when its acquire request ended without a job (an error or a cancelled request). */
@@ -97,7 +116,7 @@ data class ExternalSaves(
         if (jobs.isEmpty()) return this
         val byId = listed.associateBy { it.jobId }
         val left = LinkedHashMap<String, ExternalSaveJob>(jobs.size)
-        val done = HashMap<String, String>()
+        val done = HashMap<String, ExternalSaved>()
         for ((key, save) in jobs) {
             if (save.jobId.isEmpty() || snapshot < save.after) {
                 left[key] = save
@@ -105,9 +124,9 @@ data class ExternalSaves(
             }
             val job = byId[save.jobId]
             when {
-                job == null -> if (save.seen) done[key] = save.acquireId else left[key] = save
+                job == null -> if (save.seen) done[key] = ExternalSaved(save.acquireId) else left[key] = save
                 job.isActive -> left[key] = save.copy(seen = true)
-                job.isDone -> done[key] = libraryId(job).ifEmpty { save.acquireId }
+                job.isDone -> done[key] = ExternalSaved(libraryId(job).ifEmpty { save.acquireId })
             }
         }
         val next = ExternalSaves(left, saved + done)
@@ -130,7 +149,7 @@ fun externalSaveStatus(
     activeAcquireIds: Set<String>,
 ): ExternalSaveStatus {
     val acquireId = watch.acquireId.trim().lowercase(Locale.ROOT)
-    val tracked = saves.state(externalSaveKey(pageId, audioOnly = false))
+    val tracked = saves.state(externalSaveKey(pageId, audioOnly = false), libraryIds)
     val video = when {
         tracked == ExternalSaveState.Saved || watch.inLibrary ||
             (acquireId.isNotEmpty() && acquireId in libraryIds) -> ExternalSaveState.Saved
@@ -138,5 +157,5 @@ fun externalSaveStatus(
             (acquireId.isNotEmpty() && acquireId in activeAcquireIds) -> ExternalSaveState.Saving
         else -> ExternalSaveState.Unsaved
     }
-    return ExternalSaveStatus(video = video, audio = saves.state(externalSaveKey(pageId, audioOnly = true)))
+    return ExternalSaveStatus(video = video, audio = saves.state(externalSaveKey(pageId, audioOnly = true), libraryIds))
 }

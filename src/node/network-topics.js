@@ -195,11 +195,23 @@ export async function createNetworkTopics(ctx, { swarm, isPrivate, getLan, conte
   const announced = new Map() // blobsHex -> { topic, session }, least recently served first
   const lookups = new Map() // the same, least recently read first
   const lastLookupRefresh = new Map()
-  // A blob's swarm state settles once a lookup round for its own topic finishes and the swarm flushes the
-  // connections it found: the catalog then knows the seeder count, so an open core with 0 whole peers is a
-  // real 'no seeders' verdict, not 'still connecting'. Reading this never touches the DHT, and a catalog
-  // listing never writes it.
+  // A blob's discovery settles once a lookup round for its own topic finishes and the swarm flushes the
+  // connections it found. The seeder count is not known yet: each found peer must still open the core and send
+  // its ranges (`rangesKnown` in blobs.js checks that against `discoveredPeers`). Reading this never touches
+  // the DHT, and a catalog listing never writes it.
   const isDiscoverySettled = (hex) => lookups.get(hex)?.settled === true
+  // The connected peers that the swarm found on this blob's topic. Hyperswarm records every topic it found a
+  // peer on.
+  function discoveredPeers(hex) {
+    const held = lookups.get(hex)
+    if (!held) return []
+    const found = []
+    for (const conn of swarm.connections) {
+      const info = swarm.peers.get(b4a.toString(conn.remotePublicKey, 'hex'))
+      if (info?.topics.some((t) => b4a.equals(t, held.topic))) found.push(conn.remotePublicKey)
+    }
+    return found
+  }
   // One lookup round for a held topic; a round already in flight is joined, not repeated. Hyperswarm reports
   // a failed topic query as false (or a rejection when joined), and swarm.flush() resolves true anyway, so
   // only the topic's own result counts. A failed round proves nothing about the seeder count: the blob stays
@@ -366,6 +378,7 @@ export async function createNetworkTopics(ctx, { swarm, isPrivate, getLan, conte
       start,
       isStarted: () => started,
       isDiscoverySettled,
+      discoveredPeers,
       discoveries,
       joinOverlayTopic,
       refreshOverlayTopic,

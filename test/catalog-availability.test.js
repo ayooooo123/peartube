@@ -27,7 +27,7 @@ function makeAvailabilityCtx(specs) {
     const hex = s.entry.blobs
     if (s.owned) ownedBlobs.set(hex, {})
     if (!s.owned && s.cached > 0) cachedBlobs.set(hex, { blocks: 1, length: 1 })
-    health.set(hex, { open: s.open, wholePeers: s.wholePeers })
+    health.set(hex, { open: s.open, wholePeers: s.wholePeers, rangesKnown: s.rangesKnown })
     settled.set(hex, s.settled)
     cachedByHex.set(hex, s.cached)
   }
@@ -111,32 +111,34 @@ test('catalog availability: exact open/seeders/swarmState/playable across every 
     { name: 'cached-partial', owned: false, cached: Math.floor(SIZE / 2) },
     { name: 'uncached', owned: false, cached: 0 }
   ]
+  // What this node has open: a closed core, or an open one with 0 or 2 whole peers whose ranges are known or not.
+  const swarms = [{ open: false, wholePeers: 0, rangesKnown: false }]
+  for (const wholePeers of [0, 2]) {
+    for (const rangesKnown of [false, true]) swarms.push({ open: true, wholePeers, rangesKnown })
+  }
   let n = 0
   for (const s of states) {
-    for (const open of [false, true]) {
-      for (const wholePeers of open ? [0, 2] : [0]) {
-        for (const settled of [false, true]) {
-          const id = `mb:avail${n.toString(16)}:s01e01`
-          specs.push({
+    for (const swarm of swarms) {
+      for (const settled of [false, true]) {
+        const id = `mb:avail${n.toString(16)}:s01e01`
+        specs.push({
+          id,
+          owned: s.owned,
+          cached: s.cached,
+          ...swarm,
+          settled,
+          entry: {
+            type: 'announce',
             id,
-            owned: s.owned,
-            cached: s.cached,
-            open,
-            wholePeers,
-            settled,
-            entry: {
-              type: 'announce',
-              id,
-              title: `Availability ${n}`,
-              size: SIZE,
-              sha256: hexFor(0x100000 + n + 1),
-              blobs: hexFor(n + 1),
-              blob: { blockOffset: 0, blockLength: 55, byteOffset: 0, byteLength: SIZE },
-              music: { artist: 'System of a Down', title: `Track ${n}` }
-            }
-          })
-          n++
-        }
+            title: `Availability ${n}`,
+            size: SIZE,
+            sha256: hexFor(0x100000 + n + 1),
+            blobs: hexFor(n + 1),
+            blob: { blockOffset: 0, blockLength: 55, byteOffset: 0, byteLength: SIZE },
+            music: { artist: 'System of a Down', title: `Track ${n}` }
+          }
+        })
+        n++
       }
     }
   }
@@ -165,7 +167,8 @@ test('catalog availability: exact open/seeders/swarmState/playable across every 
     assert.ok(r, `missing result for ${s.id}`)
     const fullCache = s.cached >= SIZE && SIZE > 0
     const seeders = s.open ? s.wholePeers : 0
-    const swarmState = s.open && s.settled ? 'settled' : 'discovering'
+    // A seeder whose ranges have not arrived reads as 0 whole peers, so only known ranges settle the entry.
+    const swarmState = s.open && s.settled && s.rangesKnown ? 'settled' : 'discovering'
     const playable = Boolean(s.owned || fullCache || (s.open && seeders > 0))
     assert.equal(r.open, s.open, `open for ${s.id}`)
     assert.equal(r.seeders, seeders, `seeders for ${s.id}`)
@@ -189,6 +192,7 @@ test('an opened core with 0 whole peers after discovery settles reports settled/
     open: true,
     wholePeers: 0,
     settled: true,
+    rangesKnown: true,
     entry: {
       type: 'announce',
       id,
@@ -219,6 +223,7 @@ test('a complete local copy plays offline regardless of open/seeders/discovery',
     open: false,
     wholePeers: 0,
     settled: false,
+    rangesKnown: false,
     entry: {
       type: 'announce',
       id,

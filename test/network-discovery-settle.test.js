@@ -2,6 +2,9 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { randomBytes } from 'node:crypto'
 import createTestnet from 'hyperdht/testnet.js'
+import hypercoreCrypto from 'hypercore-crypto'
+import Hyperswarm from 'hyperswarm'
+import b4a from 'b4a'
 import { createNetwork } from '../src/node/network.js'
 
 // A minimal catalog-free ctx: enough for createNetwork to initialise a public swarm and hand back its
@@ -65,10 +68,18 @@ test('a blob settles only when its discovery flush finishes; a failed flush keep
 
   // A DHT failure during discovery proves nothing about the seeder count, so the blob must stay
   // 'discovering' (never hidden as a dead swarm) rather than being marked settled with zero seeders.
+  // The flush comes after the topic's DHT round, so wait until the round reached the rejecting stub before
+  // the next case replaces it.
   const failing = keyHex()
-  net.swarm.flush = () => Promise.reject(new Error('dht down'))
+  let rejected = 0
+  net.swarm.flush = () => {
+    rejected++
+    return Promise.reject(new Error('dht down'))
+  }
   net.lookupContent(failing)
+  await until(() => rejected > 0)
   await tick()
+  assert.ok(rejected > 0, 'the lookup round reached the rejecting flush')
   assert.equal(net.isDiscoverySettled(failing), false, 'rejected flush leaves the blob discovering')
 
   // Control: the same path marks the blob settled once its flush actually finishes.
@@ -122,4 +133,35 @@ test('a failed topic lookup keeps the blob discovering until a later round succe
   clock.mock.restore()
   await until(() => net.isDiscoverySettled(hex))
   assert.equal(net.isDiscoverySettled(hex), true, 'a later round that succeeds settles the blob')
+})
+
+test('a settled lookup lists the connected peers it found, so the catalog can wait for their ranges', async (t) => {
+  const testnet = await createTestnet(4)
+  const net = await createNetwork(makeNetCtx({ bootstrap: testnet.bootstrap }))
+  const seeder = new Hyperswarm({ bootstrap: testnet.bootstrap })
+  seeder.on('connection', (conn) => conn.on('error', () => {}))
+  // The node's replication handles connection errors; this minimal ctx has none.
+  net.swarm.on('connection', (conn) => conn.on('error', () => {}))
+  t.after(async () => {
+    clearInterval(net.rotateTimer)
+    clearInterval(net.refreshTimer)
+    await net.destroySwarm()
+    await seeder.destroy()
+    await testnet.destroy()
+  })
+  assert.equal(typeof net.discoveredPeers, 'function', 'network exposes discoveredPeers')
+
+  const hex = keyHex()
+  await seeder
+    .join(hypercoreCrypto.discoveryKey(b4a.from(hex, 'hex')), { server: true, client: false })
+    .flushed()
+  net.lookupContent(hex)
+  await until(() => net.isDiscoverySettled(hex))
+  assert.equal(net.isDiscoverySettled(hex), true, 'the lookup settles')
+  assert.deepEqual(
+    net.discoveredPeers(hex).map((key) => b4a.toString(key, 'hex')),
+    [b4a.toString(seeder.keyPair.publicKey, 'hex')],
+    'the seeder that the lookup found and connected is listed'
+  )
+  assert.deepEqual(net.discoveredPeers(keyHex()), [], 'a blob with no lookup lists no peers')
 })

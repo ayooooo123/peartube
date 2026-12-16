@@ -266,6 +266,8 @@ async function openReceiverNode(receiverOpts = null) {
       guest: Boolean(guest),
       onchange: update,
       worklet: true,
+      // The TV never suspends its node, so the node may free partly dead blob files with copies of minutes.
+      suspendable: false,
       streamServer: !isHrpcClient(),
       keyPair: receiverKeyPair(castStorage),
       ...extra

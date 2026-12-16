@@ -1397,14 +1397,16 @@ export async function createBlobs(ctx) {
     return next
   }
 
-  // App worklets copy no blobs in automatic compactions (src/node/storage.js), so a clear's leftovers in partly dead
+  // A TV receiver copies no blobs in automatic compactions (src/node/storage.js), so a clear's leftovers in partly dead
   // `.blob` files go here, never while a film streams: the copy would compete with its reads on an SD card.
   // The copy is one RocksDB job of minutes on an SD card, so it has its own lane, never `gcQueue`: a clear meanwhile
   // (a cast starting on a full disk) skips its compaction, which RocksDB would hold behind the copy, and one runs after.
   let blobCopy = null
   let compactAfterCopy = false
   function reclaimBlobGarbage() {
-    if (!isWorklet || ctx.life.closing || allStreamingHexes().size > 0) return Promise.resolve()
+    if (!ctx.storage.reclaimBlobGarbage || ctx.life.closing || allStreamingHexes().size > 0) {
+      return Promise.resolve()
+    }
     blobCopy ||= ctx.storage
       .reclaimBlobGarbage()
       .catch((err) => {
@@ -1424,7 +1426,7 @@ export async function createBlobs(ctx) {
   const BLOB_GARBAGE_IDLE_MS = 60_000
   let blobGarbageTimer = null
   function deferBlobGarbagePass() {
-    if (!isWorklet || blobGarbageTimer || ctx.life.closing) return
+    if (!ctx.storage.reclaimBlobGarbage || blobGarbageTimer || ctx.life.closing) return
     blobGarbageTimer = setTimeout(() => {
       blobGarbageTimer = null
       if (allStreamingHexes().size > 0) return deferBlobGarbagePass()

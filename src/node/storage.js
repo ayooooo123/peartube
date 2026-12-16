@@ -53,11 +53,13 @@ export async function createStorage(ctx, { open = openCorestore } = {}) {
   // live owned `.blob` files, RocksDB would rewrite live blobs during compaction.
   // hypercore-storage's default (0.25) makes every automatic compaction copy the live blobs of the oldest quarter of
   // `.blob` files, garbage or not. Blocks are immutable: on the Pi TV receiver this copied 11.8 GB of blobs in 2.7 h to
-  // reclaim nothing, 4x the download, while a cast stalled on the SD card. App worklets copy nothing in compactions;
-  // reclaimBlobGarbage() frees partly dead files instead.
+  // reclaim nothing, 4x the download, while a cast stalled on the SD card. A TV receiver copies nothing in compactions;
+  // reclaimBlobGarbage() frees partly dead files instead. That copy takes minutes and a suspend waits for it, so a
+  // node the host suspends (a phone) keeps the default.
+  const copiesBlobGarbage = isWorklet && ctx.opts.suspendable === false
   const storageOpts = isWorklet
     ? {
-        blobGarbageCollectionAgeCutOff: 0,
+        ...(copiesBlobGarbage ? { blobGarbageCollectionAgeCutOff: 0 } : {}),
         writeBufferSize: isMobileWorklet ? 12 * 1024 * 1024 : 32 * 1024 * 1024,
         maxOpenFiles: 48,
         maxBackgroundJobs: isMobileWorklet ? 3 : 4,
@@ -188,7 +190,7 @@ export async function createStorage(ctx, { open = openCorestore } = {}) {
     store,
     isMobileWorklet,
     flushWal,
-    reclaimBlobGarbage,
+    reclaimBlobGarbage: copiesBlobGarbage ? reclaimBlobGarbage : null,
     usage,
     readCoreStats,
     breakdown: (opts = {}) => inspectStorageBreakdown(ctx, opts)

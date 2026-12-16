@@ -18,9 +18,14 @@ import { createStorage } from '../src/node/storage.js'
 const BLOCK = 8192 // over hypercore-storage's 4096-byte minBlobSize, so each block is a blob
 const BATCH = 64
 
+// As the TV receiver opens its storage (worklet/worker.js).
 async function openWorkletStorage(t) {
   const dir = mkdtempSync(join(tmpdir(), 'peartube-blob-gc-'))
-  const ctx = { opts: { storage: dir, worklet: true }, life: { closing: false }, undo: [] }
+  const ctx = {
+    opts: { storage: dir, worklet: true, suspendable: false },
+    life: { closing: false },
+    undo: []
+  }
   const storage = await createStorage(ctx)
   t.after(async () => {
     await storage.store.close().catch(() => {})
@@ -87,9 +92,31 @@ test('a clear that leaves blob files mostly dead is reclaimed by one pass', asyn
   assert.ok(blobFiles().length >= 1)
 })
 
-// A sender is ready to cast a film to a worklet TV node. The blob garbage pass is due (half the blob bytes are
-// garbage). `passes` counts the full-database blob copies the TV node starts, and a copy waits on `hold` when set;
-// `cheap` counts every other compaction. `lowDisk()` makes the TV's disk report almost no free space.
+// Makes the blob garbage pass due: half the blob bytes are garbage. `passes` counts the full-database blob copies
+// started, and a copy waits on `hold` when set; `cheap` counts every other compaction.
+function dueBlobPass(t) {
+  const RocksDB = createRequire(import.meta.url)('rocksdb-native')
+  const getProperty = RocksDB.prototype.getProperty
+  t.mock.method(RocksDB.prototype, 'getProperty', function (name) {
+    if (name === 'rocksdb.live-blob-file-size' || name === 'rocksdb.live-blob-file-garbage-size')
+      return Promise.resolve('1048576')
+    return getProperty.call(this, name)
+  })
+  const compactRange = RocksDB.prototype.compactRange
+  const counts = { passes: 0, cheap: 0, hold: null }
+  t.mock.method(RocksDB.prototype, 'compactRange', async function (...args) {
+    if (args.length === 1 && args[0]?.blobGarbageCollectionPolicy === 1) {
+      counts.passes++
+      // Held as a RocksDB call in flight, as the copy's native job is: a suspend waits for those.
+      await this._state._runWithIO(() => counts.hold)
+    } else counts.cheap++
+    return compactRange.apply(this, args)
+  })
+  return counts
+}
+
+// A sender is ready to cast a film to a TV receiver node, whose blob garbage pass is due (`dueBlobPass`).
+// `lowDisk()` makes the TV's disk report almost no free space.
 async function workletTv(t) {
   const dir = mkdtempSync(join(tmpdir(), 'peartube-blob-gc-cast-'))
   const testnet = await createTestnet(3)
@@ -97,7 +124,8 @@ async function workletTv(t) {
   const tvNode = await createNode({
     storage: join(dir, 'tv'),
     bootstrap: testnet.bootstrap,
-    worklet: true
+    worklet: true,
+    suspendable: false
   })
   let load = null
   const tv = await createReceiver({
@@ -130,22 +158,7 @@ async function workletTv(t) {
   )
   const paired = await cast.pairReceiver({ uri: tv.info().pairingUri })
 
-  const RocksDB = createRequire(import.meta.url)('rocksdb-native')
-  const getProperty = RocksDB.prototype.getProperty
-  t.mock.method(RocksDB.prototype, 'getProperty', function (name) {
-    if (name === 'rocksdb.live-blob-file-size' || name === 'rocksdb.live-blob-file-garbage-size')
-      return Promise.resolve('1048576')
-    return getProperty.call(this, name)
-  })
-  const compactRange = RocksDB.prototype.compactRange
-  const counts = { passes: 0, cheap: 0, hold: null }
-  t.mock.method(RocksDB.prototype, 'compactRange', async function (...args) {
-    if (args.length === 1 && args[0]?.blobGarbageCollectionPolicy === 1) {
-      counts.passes++
-      await counts.hold
-    } else counts.cheap++
-    return compactRange.apply(this, args)
-  })
+  const counts = dueBlobPass(t)
 
   const statfsSync = fs.statfsSync
   const lowDisk = () => {
@@ -218,6 +231,36 @@ test('a cast that starts on a nearly full disk does not wait for a blob copy alr
     playing.catch(() => {})
     const outcome = await Promise.race([playing, sleep(8_000).then(() => 'waited')])
     assert.equal(outcome, 'opened', 'the TV opened the film while the copy ran')
+  } finally {
+    release()
+  }
+})
+
+// iOS gives a suspending app 5 s, and the node's suspend waits for every RocksDB call in flight; the copy is one call
+// of minutes on a big library. A phone's node never starts it.
+test('a phone node suspends within the 5 s budget when the blob garbage pass is due', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'peartube-blob-gc-phone-'))
+  const phone = await createNode({ storage: dir, bootstrap: [], worklet: true })
+  t.after(async () => {
+    await phone.close()
+    rmSync(dir, { recursive: true, force: true })
+  })
+  const counts = dueBlobPass(t)
+  let release = null
+  counts.hold = new Promise((resolve) => {
+    release = resolve
+  })
+  try {
+    await phone.gcStorage({ full: false })
+    // As the quiet-minute timer does.
+    phone.reclaimBlobGarbage?.()
+    await sleep(500)
+    const outcome = await Promise.race([
+      phone.suspend().then(() => 'suspended'),
+      sleep(5_000).then(() => 'waited')
+    ])
+    assert.equal(outcome, 'suspended', 'the suspend finished inside the budget')
+    assert.equal(counts.passes, 0, 'the phone started no copy')
   } finally {
     release()
   }

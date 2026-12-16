@@ -7,6 +7,8 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import b4a from 'b4a'
+import Autobee from 'autobee'
+import Hyperswarm from 'hyperswarm'
 import createTestnet from 'hyperdht/testnet.js'
 import { createNode } from '../src/index.js'
 import { mnemonicToMasterSeed } from '../src/mnemonic.js'
@@ -46,4 +48,34 @@ test('a device with the channel seed is admitted by its claim at open, with no o
     await new Promise((resolve) => setTimeout(resolve, 100))
   }
   assert.equal(device.channel.writable, true, 'the claim sent at open was admitted')
+})
+
+// The claim at open waits for its write to land, polling the channel every 500 ms. An open that fails before the
+// network registers its undo (which sets `closing`) only closes the channel; a retry of the open (bin/relay.js) then
+// added one more poll each time.
+test('a claim at open stops polling when the open fails', async (t) => {
+  const tmp = () => {
+    const dir = mkdtempSync(join(tmpdir(), 'peartube-claim-at-open-'))
+    t.after(() => rmSync(dir, { recursive: true, force: true }))
+    return dir
+  }
+  const owner = await createNode({ storage: tmp(), masterSeed: SEED, bootstrap: [] })
+  const channel = owner.status().channel
+  await owner.close()
+
+  // No peer serves this joiner, so its claim cannot land; the network then fails to start.
+  const on = Hyperswarm.prototype.on
+  t.mock.method(Hyperswarm.prototype, 'on', function (name, fn) {
+    if (name === 'connection') throw new Error('network failed to start')
+    return on.call(this, name, fn)
+  })
+  const update = t.mock.method(Autobee.prototype, 'update')
+  await assert.rejects(
+    createNode({ storage: tmp(), tracker: channel, masterSeed: SEED, join: true, bootstrap: [] }),
+    /network failed to start/
+  )
+  await new Promise((resolve) => setTimeout(resolve, 600))
+  const polls = update.mock.callCount()
+  await new Promise((resolve) => setTimeout(resolve, 1600))
+  assert.equal(update.mock.callCount(), polls, 'no channel update after the failed open')
 })

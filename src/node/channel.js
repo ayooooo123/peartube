@@ -461,7 +461,10 @@ export async function createChannel(ctx) {
   async function landed(op, before) {
     await channel.updated()
     while (channel.local.length <= before) {
-      if (ctx.life.closing) throw new Error('Node closed before the write was durable')
+      // A failed open closes the channel before the network's undo sets `closing`, and update() on a closed channel
+      // resolves without advancing: without the channel check, the claim at open polled on after the node was gone.
+      if (ctx.life.closing || channel.closing)
+        throw new Error('Node closed before the write was durable')
       await new Promise((resolve) => setTimeout(resolve, 500))
       await channel.update()
     }

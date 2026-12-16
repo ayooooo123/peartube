@@ -10,7 +10,9 @@
 // stallMs, or three times the longest recent gap between blocks, so a slow read that still moves gets more time. A
 // connection that carries cast control stays open, because closing it would end the cast. Each peer gets at most
 // MAX_RESETS resets, and the wait before each one doubles. The log names a peer by a key prefix, never by its address.
-// A read starts its watch before its first network wait, the seeks of a non-uniform blob included.
+// A read starts its watch before its first network wait, the seeks of a non-uniform blob included. While the player
+// holds the read back, the read waits on the player, not on the network: the watch pauses, logs nothing, and a block
+// that lands meanwhile adds no gap, so a paused cast neither logs stalls nor stretches the wait for the next real one.
 import b4a from 'b4a'
 import { CAST } from '../spec/protocols.js'
 
@@ -42,6 +44,7 @@ export function createStallGuard({ stallMs = 6000, now = Date.now } = {}) {
     let lastBlockAt = start
     let blocks = 0
     let reportedAt = 0
+    let paused = false
     const gaps = []
     // peer connection -> { bytes, at, busy }: when its received byte count last changed or its requests began
     const conns = new Map()
@@ -60,8 +63,9 @@ export function createStallGuard({ stallMs = 6000, now = Date.now } = {}) {
 
     const onDownload = (index, byteLength, from) => {
       const t = now()
-      // The time to the first block includes the seek, so only the gaps between blocks count.
-      if (blocks++ > 0) gaps.push(t - lastBlockAt)
+      // The time to the first block includes the seek, and a block that lands while the player holds the read back
+      // measures the player, so only the gaps the read waited through count.
+      if (blocks++ > 0 && !paused) gaps.push(t - lastBlockAt)
       if (gaps.length > RECENT_GAPS) gaps.shift()
       lastBlockAt = t
       const seen = from && conns.get(from.stream)
@@ -71,6 +75,7 @@ export function createStallGuard({ stallMs = 6000, now = Date.now } = {}) {
     function check() {
       const t = now()
       observe(t)
+      if (paused) return
       const wait = Math.max(stallMs, GAP_FACTOR * Math.max(0, ...gaps))
       if (t - lastBlockAt < wait || t - reportedAt < wait) return
       reportedAt = t
@@ -106,6 +111,15 @@ export function createStallGuard({ stallMs = 6000, now = Date.now } = {}) {
     timer.unref?.()
     return {
       check,
+      // The player stopped taking bytes: the read waits on it until resume().
+      pause() {
+        paused = true
+      },
+      // The player takes bytes again: the read waits on the network from now.
+      resume() {
+        paused = false
+        lastBlockAt = now()
+      },
       stop() {
         clearInterval(timer)
         core.off('download', onDownload)

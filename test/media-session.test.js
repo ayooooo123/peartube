@@ -521,6 +521,13 @@ test('media session keeps the connection while the player holds back a read', as
     blobSpec,
     purpose: 'play'
   })
+  const stalls = []
+  const original = console.error
+  console.error = (line, ...rest) => {
+    if (String(line).startsWith('Media read stalled')) stalls.push(String(line))
+    else original(line, ...rest)
+  }
+  t.after(() => (console.error = original))
   const received = []
   await mgr.readStream(
     { handle: opened.handle, offset: 0, length: payload.byteLength },
@@ -531,6 +538,7 @@ test('media session keeps the connection while the player holds back a read', as
   )
   assert.ok(b4a.equals(b4a.concat(received), payload))
   assert.equal(closed, false, 'a paused player must not cost the connection')
+  assert.deepEqual(stalls, [], 'a paused player is no stall to log')
 })
 
 test('media session ignores MKV trailing Cues tail probe in streamProgress and tracks backward seeks', async (t) => {

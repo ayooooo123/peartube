@@ -51,7 +51,7 @@ function harness(t, createStallGuard, stallMs) {
       w.check()
     }
   }
-  return { core, logs, runTo, block: (from) => core.emit('download', 0, 1024, from) }
+  return { core, logs, runTo, watch: w, block: (from) => core.emit('download', 0, 1024, from) }
 }
 
 test('the wait grows with the gap between blocks, so a slow read that still moves is not reset', async (t) => {
@@ -116,6 +116,34 @@ test('a request sent between two checks gets the full wait from the first check 
     peer.stream.destroyed,
     true,
     'a reset once the request has gone unanswered for the wait'
+  )
+})
+
+test('a paused cast logs no stall and leaves the wait for the next real stall unchanged', async (t) => {
+  const createStallGuard = await loadStallGuard()
+  const { core, logs, runTo, watch, block } = harness(t, createStallGuard, 1000)
+  const peer = fakePeer(1, { inflight: 0 })
+  core.peers.push(peer)
+  // Blocks every 200 ms, then the player holds the read back for 30 s. One prefetched block lands meanwhile.
+  for (let at = 200; at <= 1000; at += 200) {
+    runTo(at)
+    block(peer)
+  }
+  watch.pause()
+  runTo(15_000)
+  block(peer)
+  runTo(31_000)
+  assert.deepEqual(logs, [], 'a read the player holds back is no stall')
+  // Playback resumes, one block arrives, then the connection wedges with a request in flight.
+  watch.resume()
+  runTo(31_200)
+  block(peer)
+  peer.inflight = 1
+  runTo(33_500)
+  assert.equal(
+    peer.stream.destroyed,
+    true,
+    'the wedge is reset after about the 1 s wait, not 3 x the 30 s pause'
   )
 })
 

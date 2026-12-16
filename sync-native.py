@@ -30,15 +30,15 @@ commit the Rust port matches, or the check fails. Two commits count: the lock's
 `jsRef` (a release pinned in the same PR: `commit`, `jsRef`, `abiVersion` and
 `assets` must equal the release's ffi-manifest.json, and `jsRef` the `JS_REF`
 GitHub serves for that commit), or the `JS_REF` that GitHub serves for the
-lock's `pending` peartube-native commit. A PR that changes any pinned field
-gets that release check first, even if it changes no contract file:
+lock's `pending` peartube-native commit:
 
     "pending": {"commit": "<full peartube-native hash>", "pr": <peartube-native PR>}
 
 `pending` needs no release: push the port, set its `JS_REF` to this PR's app
-commit, then name it here. `pin` drops it. `check --main` checks `jsRef`
-against the release the same way, then runs the test for every contract file
-changed since `jsRef`, on each push to main.
+commit, then name it here. `pin` drops it. A PR that changes any pinned field
+gets the release check first, even if it changes no contract file.
+`check --main` checks `jsRef` against the release the same way, then runs the
+test for every contract file changed since `jsRef`, on each push to main.
 """
 import hashlib
 import json

@@ -1098,6 +1098,7 @@ export async function createReceiver({
       if (!patch || typeof patch !== 'object') return state
       if (patch.idle) {
         activeMedia = null
+        releaseHolders()
         return updateState(idleCastState())
       }
       const playing = Boolean(patch.playing)
@@ -1131,7 +1132,10 @@ export async function createReceiver({
         error
       })
       // Playback finished, yet our Corestore keeps seeding the cached video P2P to the swarm!
-      if (ended) activeMedia = null
+      if (ended) {
+        activeMedia = null
+        releaseHolders()
+      }
       return next
     },
     command: applyCommand,

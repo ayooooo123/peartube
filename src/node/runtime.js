@@ -7,6 +7,9 @@ const ASK_RETRY_MS = 2000
 const ASK_RETRY_MAX_MS = 30_000
 // Answers after which asking again cannot help: the peer does not serve search, or not to this node.
 const FINAL_ASK_ERRORS = new Set(['off', 'bad query', 'This peer does not answer searches'])
+// Leaving a peer does not cancel a dial to it already under way; a connection that dial opens this long after a cast
+// stopped is still closed.
+const LATE_DIAL_MS = 60_000
 
 export function createNodeRuntime(ctx) {
   // Tit-for-tat reciprocity: seeders holding cached/published blocks earn wider inflight windows than empty leechers.
@@ -289,13 +292,23 @@ export function createNodeRuntime(ctx) {
       join()
     }
     return () => {
+      if (stopped) return
       stopped = true
       ctx.net.connListeners.delete(onconn)
       open?.off('close', join)
-      if (joined) leavePeer(keyHex)
       // Leaving a peer does not close an open connection to it.
       for (const conn of made) if (ctx.replication.isSearchOnlyConn(conn)) conn.destroy()
       made.clear()
+      if (!joined) return
+      leavePeer(keyHex)
+      // A dial already under way still opens a connection with no scope, which nothing else asked for unless the peer
+      // was joined again meanwhile.
+      const late = (conn) => {
+        if (!isPeer(conn) || ctx.net.swarm.peers?.get(keyHex)?.explicit) return
+        if (ctx.replication.markStrictIfUnscoped(conn, 'search')) conn.destroy()
+      }
+      ctx.net.connListeners.add(late)
+      setTimeout(() => ctx.net.connListeners.delete(late), LATE_DIAL_MS).unref?.()
     }
   }
 

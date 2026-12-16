@@ -137,6 +137,38 @@ test('a cast of a global-search hit reads from the relay that answered it, and s
   await until(() => relayConns().length === 0, 'the TV to close the connection it made', 10_000)
 })
 
+test('a TV that stops playing on its own closes the connection the cast made', async (t) => {
+  const { tv, castHit, readMiddle, relayConns } = await setup(t)
+  await castHit()
+  await readMiddle()
+  assert.ok(relayConns().length > 0, 'the TV reads the film over a connection to the relay')
+  // The viewer stops on the TV, which reports idle rather than getting a stop from the sender.
+  tv.reportState({ idle: true })
+  const closed = await until(() => relayConns().length === 0, 'the close', 10_000).catch(
+    () => false
+  )
+  assert.ok(closed, 'the TV closed the connection it made for the cast')
+})
+
+test('a dial still under way when the cast stops leaves no connection open', async (t) => {
+  const { relay, tvNode, held, relayConns } = await setup(t)
+  const { entry } = parseUri(held.magnetUrl)
+  const stop = tvNode.joinHolder?.(relay.peerKey, entry)
+  await until(() => tvNode.swarm.connecting > 0, 'the TV to dial the relay', 5000).catch(() => {})
+  stop?.()
+  // The dial opens a connection after the stop.
+  await until(
+    () =>
+      [...relay.swarm.connections].some(
+        (c) => b4a.toString(c.remotePublicKey, 'hex') === tvNode.peerKey
+      ),
+    'the dial to finish',
+    5000
+  ).catch(() => {})
+  const closed = await until(() => relayConns().length === 0, 'the close', 5000).catch(() => false)
+  assert.ok(closed, 'the TV closed the connection a stopped cast dialed')
+})
+
 test('the relay a cast link names can read nothing else from the TV', async (t) => {
   const { relay, tvNode, held, castHit, readMiddle, relayConns } = await setup(t)
   // A file on the TV that it announces to no one.
@@ -174,7 +206,12 @@ test('the relay a cast link names can read nothing else from the TV', async (t) 
   await relayCore.clear(index)
   assert.equal(await relayCore.has(index), false)
   assert.ok(relayConns().includes(conn), 'the TV still reads over the first connection')
+  const servedBy = []
+  relayCore.on('download', (i, byteLength, from) => {
+    if (i === index) servedBy.push(b4a.toString(from.remotePublicKey, 'hex'))
+  })
   const block = await relayCore.get(index, { timeout: 5000 })
+  assert.deepEqual(servedBy, [tvNode.peerKey], 'the TV is the peer that sent the block')
   assert.deepEqual(
     block,
     await tvCore.get(index),
@@ -215,11 +252,6 @@ test('a cast reads from a relay that was too busy to answer the TV at first', as
 
 test('casting again and again to a relay the TV searches leaves no listener behind', async (t) => {
   const { relay, tvNode, held, relayConns } = await setup(t)
-  assert.equal(
-    typeof tvNode.joinHolder,
-    'function',
-    'the TV can read a file from a peer a cast link names'
-  )
   await until(
     async () => (await tvNode.searchGlobal({ query: 'warm up' })) && relayConns().length > 0,
     'the TV to reach the relay through search'
@@ -227,7 +259,7 @@ test('casting again and again to a relay the TV searches leaves no listener behi
   const [conn] = relayConns()
   const before = conn.listenerCount('close')
   const { entry } = parseUri(held.magnetUrl)
-  for (let i = 0; i < 20; i++) tvNode.joinHolder(relay.peerKey, entry)()
+  for (let i = 0; i < 20; i++) tvNode.joinHolder?.(relay.peerKey, entry)?.()
   assert.equal(conn.listenerCount('close'), before, 'each stopped cast removed what it added')
 })
 

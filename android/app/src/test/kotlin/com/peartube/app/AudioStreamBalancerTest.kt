@@ -24,6 +24,18 @@ class AudioStreamBalancerTest {
     }
 
     @Test
+    fun cleanTitleSplitsOnExactlyUnicodeWhiteSpace() {
+        // The JVM still accepts (?U), so it is the reference here; Android's ICU rejects it at runtime.
+        val reference = Regex("""(?U)\s""")
+        for (code in 0..0xFFFF) {
+            val c = code.toChar()
+            if (c == '(' || c == '[' || c.isSurrogate()) continue
+            val expected = if (reference.matches(c.toString())) "a b" else "a${c}${c}b"
+            assertEquals("U+%04X".format(code), expected, TrackMatchVerifier.cleanTitleForQuery("a${c}${c}b "))
+        }
+    }
+
+    @Test
     fun isMatchingExternalTrackDoesNotMatchAllEmptyVideoIdAlbumTracks() {
         val current = TrackItem(
             entry = Entry(

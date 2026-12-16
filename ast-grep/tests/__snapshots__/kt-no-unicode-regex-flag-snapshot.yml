@@ -1,0 +1,158 @@
+id: kt-no-unicode-regex-flag
+snapshots:
+  ? |
+    private val WHITESPACE_RE = Regex("""(?U)\s+""")
+  : labels:
+    - source: '"""(?U)\s+"""'
+      style: primary
+      start: 34
+      end: 47
+    - source: Regex("""(?U)\s+""")
+      style: secondary
+      start: 28
+      end: 48
+    - source: ("""(?U)\s+""")
+      style: secondary
+      start: 33
+      end: 48
+    - source: ("""(?U)\s+""")
+      style: secondary
+      start: 33
+      end: 48
+    - source: '"""(?U)\s+"""'
+      style: secondary
+      start: 34
+      end: 47
+  ? |
+    val cleared = Regex("(?-U)\\s+")
+  : labels:
+    - source: '"(?-U)\\s+"'
+      style: primary
+      start: 20
+      end: 31
+    - source: Regex("(?-U)\\s+")
+      style: secondary
+      start: 14
+      end: 32
+    - source: ("(?-U)\\s+")
+      style: secondary
+      start: 19
+      end: 32
+    - source: ("(?-U)\\s+")
+      style: secondary
+      start: 19
+      end: 32
+    - source: '"(?-U)\\s+"'
+      style: secondary
+      start: 20
+      end: 31
+  ? |
+    val mixed = Regex("(?iU)\\s+")
+  : labels:
+    - source: '"(?iU)\\s+"'
+      style: primary
+      start: 18
+      end: 29
+    - source: Regex("(?iU)\\s+")
+      style: secondary
+      start: 12
+      end: 30
+    - source: ("(?iU)\\s+")
+      style: secondary
+      start: 17
+      end: 30
+    - source: ("(?iU)\\s+")
+      style: secondary
+      start: 17
+      end: 30
+    - source: '"(?iU)\\s+"'
+      style: secondary
+      start: 18
+      end: 29
+  ? |
+    val p = Pattern.compile("\\s+", Pattern.UNICODE_CHARACTER_CLASS)
+  : labels:
+    - source: UNICODE_CHARACTER_CLASS
+      style: primary
+      start: 40
+      end: 63
+  ? |
+    val p = java.util.regex.Pattern.compile("(?U)\\s+")
+  : labels:
+    - source: '"(?U)\\s+"'
+      style: primary
+      start: 40
+      end: 50
+    - source: java.util.regex.Pattern.compile("(?U)\\s+")
+      style: secondary
+      start: 8
+      end: 51
+    - source: ("(?U)\\s+")
+      style: secondary
+      start: 39
+      end: 51
+    - source: ("(?U)\\s+")
+      style: secondary
+      start: 39
+      end: 51
+    - source: '"(?U)\\s+"'
+      style: secondary
+      start: 40
+      end: 50
+  ? |
+    val qualified = kotlin.text.Regex("(?U)\\s+")
+  : labels:
+    - source: '"(?U)\\s+"'
+      style: primary
+      start: 34
+      end: 44
+    - source: kotlin.text.Regex("(?U)\\s+")
+      style: secondary
+      start: 16
+      end: 45
+    - source: ("(?U)\\s+")
+      style: secondary
+      start: 33
+      end: 45
+    - source: ("(?U)\\s+")
+      style: secondary
+      start: 33
+      end: 45
+    - source: '"(?U)\\s+"'
+      style: secondary
+      start: 34
+      end: 44
+  ? |
+    val r = """(?U)\s+""".toRegex()
+  : labels:
+    - source: '"""(?U)\s+"""'
+      style: primary
+      start: 8
+      end: 21
+    - source: '"""(?U)\s+""".toRegex()'
+      style: secondary
+      start: 8
+      end: 31
+  ? |
+    val words = Regex("(?U)\\w+")
+  : labels:
+    - source: '"(?U)\\w+"'
+      style: primary
+      start: 18
+      end: 28
+    - source: Regex("(?U)\\w+")
+      style: secondary
+      start: 12
+      end: 29
+    - source: ("(?U)\\w+")
+      style: secondary
+      start: 17
+      end: 29
+    - source: ("(?U)\\w+")
+      style: secondary
+      start: 17
+      end: 29
+    - source: '"(?U)\\w+"'
+      style: secondary
+      start: 18
+      end: 28

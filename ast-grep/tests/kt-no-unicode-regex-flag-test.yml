@@ -1,0 +1,29 @@
+id: kt-no-unicode-regex-flag
+valid:
+  - |
+    private val TOKEN_SPLIT_RE = Regex("""[^a-z0-9]+""")
+  - |
+    val ignoreCase = Regex("(?i)remix")
+  - |
+    val help = "Do not use (?U) in Android regexes"
+  - |
+    val ok = Pattern.matches("x", "(?U)")
+  - |
+    val p = Pattern.compile("\\s+", Pattern.CASE_INSENSITIVE)
+invalid:
+  - |
+    private val WHITESPACE_RE = Regex("""(?U)\s+""")
+  - |
+    val words = Regex("(?U)\\w+")
+  - |
+    val mixed = Regex("(?iU)\\s+")
+  - |
+    val cleared = Regex("(?-U)\\s+")
+  - |
+    val qualified = kotlin.text.Regex("(?U)\\s+")
+  - |
+    val p = java.util.regex.Pattern.compile("(?U)\\s+")
+  - |
+    val r = """(?U)\s+""".toRegex()
+  - |
+    val p = Pattern.compile("\\s+", Pattern.UNICODE_CHARACTER_CLASS)

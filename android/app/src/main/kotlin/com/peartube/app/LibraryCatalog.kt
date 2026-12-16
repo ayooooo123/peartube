@@ -201,8 +201,17 @@ fun isSaved(e: Entry): Boolean = e.local
  */
 fun isStreamableLibraryEntry(e: Entry): Boolean {
     if (e.key.isBlank()) return false
+    // A swarm we actually probed that reports no seeders and no complete local copy is genuinely
+    // unplayable: hide it and let the external/Discover fallback take over. While the swarm is still
+    // 'discovering' (or an older engine sent no field), keep the structural rule so a cold boot never
+    // flickers the library empty.
+    if (e.swarmState.equals("settled", ignoreCase = true) && e.playable == false) return false
     val isP2pSource = e.sourceKind.equals("channel", ignoreCase = true) ||
-        e.sourceKind.equals("watch", ignoreCase = true)
+        e.sourceKind.equals("watch", ignoreCase = true) ||
+        // Relay catalog entries surfaced by global search are swarm announces too; treat them like a
+        // channel so the settled/seeders rule applies. Magnet and indexer hits stay external candidates.
+        e.sourceKind.equals("peartube-library", ignoreCase = true) ||
+        e.sourceKind.equals("peartube-global", ignoreCase = true)
     if (isP2pSource && e.size <= 0L) return false
     if (e.streamUrl.isNotBlank()) return true
     if (e.sourceKind.equals("external", ignoreCase = true) ||

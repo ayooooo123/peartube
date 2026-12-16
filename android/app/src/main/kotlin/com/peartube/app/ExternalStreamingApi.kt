@@ -1432,6 +1432,10 @@ private fun parseSafeEntry(json: JSONObject, baseUrl: String?): Entry? {
         baseTitle = extCleanString(json, "baseTitle").ifBlank { title },
         year = extCleanString(json, "year").takeIf { it.isNotEmpty() },
         music = MusicMeta.from(json.optJSONObject("music")),
+        playable = if (json.has("playable") && !json.isNull("playable")) json.optBoolean("playable", false) else null,
+        seeders = json.optInt("seeders", 0),
+        swarmState = extCleanString(json, "swarmState").ifBlank { "discovering" },
+        healthOpen = json.optBoolean("open", false),
     )
 }
 

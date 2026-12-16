@@ -146,6 +146,9 @@ export async function createNetwork(ctx) {
       }
     })
   }
+  // The topics note each swarm connection that is kept, for the lookup round that runs (see `notePeer` there).
+  // They exist only after the await below; no lookup runs before that, so a connection before then needs no note.
+  let notePeer = () => {}
   swarm.on('connection', (conn, peerInfo) => {
     if (ctx.life.closing) {
       conn.on('error', ignore)
@@ -157,6 +160,8 @@ export async function createNetwork(ctx) {
       return
     }
     trackConn(conn, isPrivate ? traffic.private : traffic.public, peerInfo)
+    notePeer(conn, peerInfo)
+    conn.once('close', () => notePeer(conn, peerInfo))
     if (isPrivate) ctx.channel.channel.update().catch(() => {})
   })
   swarm.on('update', () => {
@@ -188,6 +193,7 @@ export async function createNetwork(ctx) {
     getLan: () => lan,
     contentBucketTopic
   })
+  notePeer = topics.notePeer
 
   let refreshTimer = null
 

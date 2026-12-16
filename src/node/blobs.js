@@ -38,6 +38,18 @@ async function sha256StateApi() {
 // How often the running state is checkpointed to the job: the gap re-read on resume is at most this plus one write batch.
 const HASH_CHECKPOINT = 64 * 1024 * 1024
 
+// Whether the peers of an open core have told it their ranges, so a count of whole peers is a verdict. Each
+// peer that discovery found (`found`, public keys) has opened the core's channel, each peer has sent its sync
+// (Hypercore sends a peer's first ranges in the same batch), and no peer is longer than the local core, which
+// would mean the length that whole peers are counted against is still being fetched.
+export function rangesKnown(core, found) {
+  const peers = core.peers
+  return (
+    peers.every((p) => p.remoteSynced === true && p.remoteLength <= core.length) &&
+    found.every((key) => peers.some((p) => b4a.equals(p.remotePublicKey, key)))
+  )
+}
+
 export async function createBlobs(ctx) {
   const { storage, worklet: isWorklet } = ctx.opts
 
@@ -2853,9 +2865,10 @@ export async function createBlobs(ctx) {
 
   // How well a file can stream here now, read only from what this node already has open: no lookup, no announce, no
   // message to any peer. A core no one opened (no viewer, no player, no peer's request) reports `open: false`.
-  // Display only: Hypercore documents `core.peers` but not its peers' fields, so `remoteContiguousLength` (a peer
-  // with every block) is read the way `status()` reads `inflight`, and nothing decides on it. When another copy is
-  // serving (`usingOtherCopy`), the numbers are that copy's. On a legacy shared slot they count the whole slot.
+  // Hypercore documents `core.peers` but not its peers' fields, so `remoteContiguousLength` (a peer with every
+  // block) is read the way `status()` reads `inflight`. The catalog trusts `wholePeers` only with `rangesKnown`.
+  // When another copy is serving (`usingOtherCopy`), the numbers are that copy's. On a legacy shared slot they
+  // count the whole slot.
   function entryHealth(entry) {
     if (!entry?.blobs || !entry?.blob) {
       return {
@@ -2899,6 +2912,9 @@ export async function createBlobs(ctx) {
       peers: peers.length,
       wholePeers: peers.filter((p) => core.length > 0 && p.remoteContiguousLength >= core.length)
         .length,
+      // Both read the serving core's own topic: after a failover, the lookup and the peers are the other copy's.
+      discoverySettled: ctx.net.isDiscoverySettled(serving),
+      rangesKnown: rangesKnown(core, ctx.net.discoveredPeers(serving)),
       lanPeers: peers.filter((p) => ctx.net.hasLanPeer(p.remotePublicKey)).length,
       ...readMeter(serving)
     }

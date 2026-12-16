@@ -710,8 +710,11 @@ export async function createReceiver({
     return state
   }
 
-  async function findHolder({ id, title }) {
-    if (id && (await node.searchGlobal({ id })).length > 0) return
+  // A relay answers with at most 20 versions of an id, and a relay lets this node read only the cores it answered with,
+  // so only a hit on the core being loaded ends the search.
+  async function findHolder({ id, title }, blobs) {
+    const found = (hits) => hits.some((hit) => parseUri(hit.magnetUrl)?.entry?.blobs === blobs)
+    if (id && found(await node.searchGlobal({ id }))) return
     if (title) await node.searchGlobal({ query: title })
   }
 
@@ -768,7 +771,7 @@ export async function createReceiver({
     // sender found it: a relay that answers holds it whole and serves it on that connection. Only the id and title the
     // link names can match. A sender that casts a link without an id sends the clip: id its parseUri made up, so a
     // search by id that finds nothing asks by title next.
-    if (!watch.sourceKey && node.searchGlobal) findHolder(watch.named).catch(() => {})
+    if (!watch.sourceKey && node.searchGlobal) findHolder(watch.named, blobs).catch(() => {})
     const core = await node.blobCore(blobs)
     const token = randomHex(16)
     activeMedia = {

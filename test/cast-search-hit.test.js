@@ -9,10 +9,13 @@ import createTestnet from 'hyperdht/testnet.js'
 import { createCastController, createReceiver } from '../src/cast.js'
 import { createNode } from '../src/index.js'
 import { createMediaSessionManager } from '../src/media-session.js'
+import { parseUri } from '../src/protocol.js'
 
 const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex')
 const MiB = 1024 * 1024
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+const coreOf = (hit) => parseUri(hit.magnetUrl).entry.blobs
+const ID = 'imdb:tt4154796'
 
 async function until(fn, label, ms = 60_000) {
   const end = Date.now() + ms
@@ -27,12 +30,14 @@ async function until(fn, label, ms = 60_000) {
 // A film found by global search is cast with the hit's link, which names no channel (src/search.js), as `castLink`
 // passes it on. The relay that answered holds the film whole but does not announce it, as a relay that holds more
 // than it announces at once. The sender's warm-up fetched only the head and tail, so the middle of the film is on the
-// relay alone. Returns the middle MiB the TV read, or less when the read gave up after 20 s.
-async function castSearchHit(t, castLink) {
+// relay alone. With `decoys`, the relay also holds that many other versions of the same id. Returns the middle MiB the
+// TV read, or less when the read gave up after 20 s.
+async function castSearchHit(t, castLink, { decoys = 0 } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'peartube-cast-search-hit-'))
   const testnet = await createTestnet(3)
   const open = (name) => createNode({ storage: join(dir, name), bootstrap: testnet.bootstrap })
   const origin = await open('origin')
+  const others = decoys ? await open('others') : null
   const relay = await open('relay')
   const sender = await open('sender')
   const tvNode = await open('tv')
@@ -62,32 +67,54 @@ async function castSearchHit(t, castLink) {
     await media.abortAll()
     await cast.close()
     await tv.close()
-    for (const node of [tvNode, sender, relay, origin]) await node.close().catch(() => {})
+    for (const node of [tvNode, sender, relay, origin, others]) await node?.close().catch(() => {})
     await testnet.destroy()
     rmSync(dir, { recursive: true, force: true })
   })
 
   const bytes = randomBytes(12 * MiB)
   bytes.set([0x1a, 0x45, 0xdf, 0xa3], 0)
-  await origin.publish({ id: 'imdb:tt4154796', title: 'Search Hit Cast' }, Readable.from([bytes]))
+  await origin.publish({ id: ID, title: 'Search Hit Cast' }, Readable.from([bytes]))
+  // The relay offers its sources in the order it added them, so the other versions come first in its answer.
+  for (let i = 0; i < decoys; i++) {
+    const other = randomBytes(64 * 1024)
+    other.set([0x1a, 0x45, 0xdf, 0xa3], 0)
+    await others.publish({ id: ID, title: `Other Cut ${i}` }, Readable.from([other]))
+  }
+  if (others)
+    await relay.addSource({ key: others.status().channel, kind: 'channel', alias: 'others' })
   await relay.addSource({ key: origin.status().channel, kind: 'channel', alias: 'origin' })
-  const held = await until(
-    async () => (await relay.search('imdb:tt4154796'))[0],
-    'the relay to list the film'
-  )
-  await relay.pin(held.key)
+  const held = await until(async () => {
+    const rows = await relay.search(ID)
+    return rows.length === decoys + 1 && rows
+  }, 'the relay to list every version')
+  for (const row of held) await relay.pin(row.key)
   await until(
-    async () => (await relay.search('imdb:tt4154796'))[0]?.cachedBytes >= bytes.length,
-    'the relay to hold the whole film'
+    async () => (await relay.search(ID)).every((row) => row.cachedBytes >= row.size),
+    'the relay to hold every version whole'
   )
   await origin.close()
+  await others?.close()
   relay.serveSearch({ isMedia: () => true })
 
   const hit = await until(
-    async () => (await sender.searchGlobal({ id: 'imdb:tt4154796' }))[0],
+    async () =>
+      (await sender.searchGlobal({ query: 'Search Hit Cast' })).find(
+        (row) => row.title === 'Search Hit Cast'
+      ),
     'the sender to find the film by global search'
   )
   assert.ok(!hit.magnetUrl.includes('source='), 'a search hit names no channel')
+  if (decoys) {
+    const byId = await until(async () => {
+      const rows = await sender.searchGlobal({ id: ID })
+      return rows.length >= 20 && rows
+    }, 'the relay to answer the id')
+    assert.ok(
+      !byId.some((row) => coreOf(row) === coreOf(hit)),
+      'the relay answers the id with other versions only'
+    )
+  }
   const paired = await cast.pairReceiver({ uri: tv.info().pairingUri })
   await cast.castPlay({ receiverId: paired.id, uri: castLink(hit.magnetUrl) })
   assert.ok(load?.mediaKey, 'the TV took the cast')
@@ -111,6 +138,14 @@ async function castSearchHit(t, castLink) {
 
 test('a cast of a global-search hit reads the film from the relay that answered the search', async (t) => {
   const { got, want } = await castSearchHit(t, (uri) => uri)
+  assert.equal(got.length, MiB, 'the TV read the middle of the film within 20 s')
+  assert.equal(sha256(got), sha256(want))
+})
+
+// A relay answers an id with at most 20 versions, and the TV may read only what it answered with: when the cast film is
+// not among them, the TV asks by title.
+test('a cast of a search hit finds the relay by the title when the id brings 20 other versions', async (t) => {
+  const { got, want } = await castSearchHit(t, (uri) => uri, { decoys: 20 })
   assert.equal(got.length, MiB, 'the TV read the middle of the film within 20 s')
   assert.equal(sha256(got), sha256(want))
 })

@@ -16,6 +16,7 @@ import {
   HEX64,
   RECEIVER_PORT,
   cleanName,
+  cleanText,
   formatReceiverUri,
   formatWatchUri,
   parseUri,
@@ -137,6 +138,23 @@ export async function resolvePeerStorage(candidate, fallback) {
   return ok ? candidate : fallback
 }
 
+// A cast load's watch link, cut to what the wire carries. The title gives way first, a whole character at a time, so
+// the channel and its kind stay; relay peer hints go only when the link is still too long without a title.
+function castWatchLink(raw, source, peers) {
+  let link = formatWatchUri(raw, source, 'channel', peers)
+  let over = link.length - MAX_LINK
+  if (over <= 0) return link
+  const title = [...cleanText(raw.title, raw.id)]
+  while (over > 0 && title.length) over -= encodeURIComponent(title.pop()).length
+  const cut = { ...raw, title: title.join('') }
+  link = formatWatchUri(cut, source, 'channel', peers)
+  while (peers.length && link.length > MAX_LINK) {
+    peers = peers.slice(0, -1)
+    link = formatWatchUri(cut, source, 'channel', peers)
+  }
+  return link
+}
+
 export function normalizePairCode(raw) {
   return String(raw || '')
     .replace(/[^a-zA-Z0-9]/g, '')
@@ -148,6 +166,20 @@ function generatePairCode() {
   let out = ''
   for (let i = 0; i < 6; i++) out += CODE_ALPHABET[bytes[i] % CODE_ALPHABET.length]
   return out
+}
+
+// What a cast load link carries, for the sender's log: its kind, the first 8 hex digits of its media key and the names
+// of its query parameters, with the number of peer hints. Never a value: a key, a source or a peer is a capability, and
+// a stream URL can name a host.
+export function describeCastLink(link) {
+  const s = String(link || '')
+  if (/^https?:\/\//i.test(s)) return 'http stream'
+  const m = /^peartube:\/\/(\w+)\/([0-9a-f]{8})?[^?]*(?:\?(.*))?$/i.exec(s)
+  if (!m) return 'unknown link'
+  const params = [...new URLSearchParams(m[3] || '')].map(([k, v]) =>
+    k === 'peers' ? `peers(${v.split(',').filter(Boolean).length})` : k
+  )
+  return `${m[1]} ${m[2] ? m[2].toLowerCase() + '…' : '?'} params=${params.join(',') || 'none'}`
 }
 
 function randomHex(bytes = 16) {
@@ -1508,6 +1540,15 @@ export function createCastController({
     // The older one has lost to this one: it closes its channel once its open or command settles.
     await older?.catch(() => {})
     if (mine !== attempt) throw new Error('A newer cast or stop replaced this one')
+    const wire = commandToWire(command, target.token)
+    // The link as the wire carries it: a link longer than the wire's limit loses its tail, parameters included.
+    if (wire.action === 'load') {
+      const trimmed = wire.magnetUrl.length < String(command.magnetUrl || '').length
+      logger.info(
+        'cast load link:',
+        describeCastLink(wire.magnetUrl) + (trimmed ? ' (trimmed)' : '')
+      )
+    }
     // A LAN link can replace the DHT link while the channel opens, closing the channel with the old connection. One
     // retry opens the session again on the link that is left, instead of making the sender wait out the command timeout.
     for (let tries = 0; ; tries++) {
@@ -1515,9 +1556,7 @@ export function createCastController({
       try {
         session = await openSession(receiverId, target)
         await session.control.call('subscribe', subscribeToWire(target.token))
-        session.state = stateFromWire(
-          await session.control.call('command', commandToWire(command, target.token), timeoutMs)
-        )
+        session.state = stateFromWire(await session.control.call('command', wire, timeoutMs))
         claim(mine, session)
         emitChange()
         return status()
@@ -1610,14 +1649,10 @@ export function createCastController({
     // With its channel, so the TV joins that channel's swarm; without one (a global-search hit), with the relays that
     // answered the search with it, as many as fit in the link the wire carries.
     const source = item.source || ''
-    let peers = HEX64.test(source)
+    const peers = HEX64.test(source)
       ? []
       : node.searchHolders?.(`${raw.blobs}:${raw.blob.blockOffset}`) || []
-    let magnetUrl = formatWatchUri(raw, source, 'channel', peers)
-    while (peers.length && magnetUrl.length > MAX_LINK) {
-      peers = peers.slice(0, -1)
-      magnetUrl = formatWatchUri(raw, source, 'channel', peers)
-    }
+    const magnetUrl = castWatchLink(raw, source, peers)
     return startSession(
       receiverId,
       {

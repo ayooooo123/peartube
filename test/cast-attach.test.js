@@ -2,14 +2,13 @@ import assert from 'node:assert/strict'
 import { randomBytes } from 'node:crypto'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { createServer } from 'node:http'
-import { networkInterfaces, tmpdir } from 'node:os'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
 import test from 'node:test'
 import createTestnet from 'hyperdht/testnet.js'
 import { createCastController, createReceiver } from '../src/cast.js'
 import { createNode } from '../src/index.js'
-import { lanAddress } from '../src/lan.js'
 
 // A sender paired with a TV by its link, so the cast runs over the HyperDHT connection alone.
 async function setup(t, { onCommand = async () => {}, lanHost = null } = {}) {
@@ -100,8 +99,8 @@ test('a TV slow to answer a cast does not hold up an attach to another TV', asyn
 })
 
 test("a stream cast replaced by a newer one leaves the newer cast's stream playable", async (t) => {
-  const lanHost = lanAddress(networkInterfaces())
-  assert.ok(lanHost, 'this machine has a private LAN address to relay the stream on')
+  // As in cast-relay.test.js: advertise a private address, then fetch the stream through loopback.
+  const lanHost = '192.168.1.25'
   const upstream = createServer((req, res) => res.end('film bytes'))
   await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve))
   t.after(() => new Promise((resolve) => upstream.close(resolve)))
@@ -121,7 +120,7 @@ test("a stream cast replaced by a newer one leaves the newer cast's stream playa
   const [, done] = await Promise.allSettled([older, newer])
   assert.equal(done.status, 'fulfilled', done.reason?.message)
   assert.ok(loads.get('Newer'), 'the TV got the newer cast')
-  const res = await fetch(loads.get('Newer'))
+  const res = await fetch(loads.get('Newer').replace(lanHost, '127.0.0.1'))
   assert.equal(res.status, 200, "the older cast's cleanup left the newer stream in place")
   assert.equal(await res.text(), 'film bytes')
 })

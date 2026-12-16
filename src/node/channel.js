@@ -416,6 +416,9 @@ export async function createChannel(ctx) {
   // `unadmittedWaitMs` bounds the wait of a write that this device can neither make nor claim (see appendUnlocked).
   // Only a caller that retries and shows why passes it (src/acquire.js); others wait for the grant as before.
   async function append(op, { unadmittedWaitMs = Infinity } = {}) {
+    // Checked when this node writes, not in decodeOp: replicated apply must index the same ops as older nodes do.
+    if (op?.type === 'announce' && op.synthetic !== undefined && typeof op.synthetic !== 'boolean')
+      throw new Error('synthetic must be true or false')
     if (op?.type === 'announce' && op.blobs && ctx.blobs?.withBlobGate) {
       return ctx.blobs.withBlobGate(op.blobs, () => {
         if (ctx.blobs.isRetiredOwned?.(op.blobs)) {

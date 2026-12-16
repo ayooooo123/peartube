@@ -48,6 +48,15 @@ test('a synthetic flag keeps fixture media out of normal browsing without title 
       /synthetic must be true or false/,
       'the writer refuses a flag that is not a boolean'
     )
+    const raw = await writer.put(
+      { id: 'imdb:tt0071563', title: 'Real Film' },
+      Readable.from([randomBytes(4096)])
+    )
+    await assert.rejects(
+      writer.append({ ...raw, synthetic: 1 }),
+      /synthetic must be true or false/,
+      'a direct append refuses it too'
+    )
     assert.deepEqual(
       ids(await writer.search()),
       ['imdb:tt0068646', 'imdb:tt0111161'],

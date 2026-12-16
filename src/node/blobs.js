@@ -2236,8 +2236,6 @@ export async function createBlobs(ctx) {
       ? await put(metaOrOp, source)
       : decodeOp(JSON.stringify({ ...metaOrOp, type: 'announce' }))
     if (!isStreamableAnnounce(op)) throw new Error('Invalid channel announce payload')
-    if (op.synthetic !== undefined && typeof op.synthetic !== 'boolean')
-      throw new Error('synthetic must be true or false')
     await ctx.channel.append(op)
     if (isOwnedBlob(op.blobs)) ctx.net.announceContent(op.blobs)
     const writerHex = b4a.toString(ctx.channel.channel.local.key, 'hex')

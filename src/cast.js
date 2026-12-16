@@ -365,7 +365,7 @@ async function holdIfThin(media, reader) {
 // downloads from the read position to the end of the file on every request (the player asks for `bytes=N-`), so a
 // 77 GB film filled a Pi's SD card; the receiver's read-ahead (`steerReadAhead`) keeps one sliding window instead.
 // Each open response is a reader whose position the window follows.
-function serveWindowedStream(media, req, res, onReader) {
+function serveWindowedStream(media, req, res, onReader, trackRead) {
   const total = media.blob.byteLength
   const parsed = parseHttpRange(req.headers.range, total)
   if (parsed.invalid) {
@@ -402,9 +402,12 @@ function serveWindowedStream(media, req, res, onReader) {
     length: end - start + 1,
     prefetch: false
   })
+  // The node counts this read, so a clear or a blob garbage pass does not compete with the film for the disk.
+  const untrack = trackRead?.(media.coreKeyHex)
   const finish = () => {
     reader.closed = true
     media.readers.delete(reader)
+    untrack?.()
     rs.destroy()
   }
   const resume = () => {
@@ -439,6 +442,7 @@ function serveWindowedStream(media, req, res, onReader) {
   })
   rs.once('end', () => {
     media.readers.delete(reader)
+    untrack?.()
     res.end()
   })
   rs.once('error', () => {
@@ -886,7 +890,7 @@ export async function createReceiver({
         (req.method === 'GET' || req.method === 'HEAD') &&
         p.match(/^\/cast\/v1\/p2p\/([0-9a-f]{32})$/)
       const media = streamMatch && streams.get(streamMatch[1])
-      if (media) return serveWindowedStream(media, req, res, steerStreams)
+      if (media) return serveWindowedStream(media, req, res, steerStreams, node.trackRead)
       // Playback telemetry for a tool on this device (android/capture-network.mjs through `adb forward`).
       if (req.method === 'GET' && p === '/cast/v1/info') {
         res.writeHead(200, { 'content-type': 'application/json' })

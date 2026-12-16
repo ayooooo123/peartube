@@ -783,8 +783,22 @@ export async function createBlobs(ctx) {
   const registerMediaSessions = (mgr) => {
     mediaSessions = mgr
   }
+  // Readers outside the blob server and the media sessions (the cast receiver's HTTP route) count here, so the cache
+  // ceiling, clears and the blob garbage pass see every film being read.
+  const openReads = new Map() // hex -> open reads
+  function trackRead(hex) {
+    openReads.set(hex, (openReads.get(hex) || 0) + 1)
+    let open = true
+    return () => {
+      if (!open) return
+      open = false
+      const left = openReads.get(hex) - 1
+      if (left > 0) openReads.set(hex, left)
+      else openReads.delete(hex)
+    }
+  }
   const allStreamingHexes = () => {
-    const out = new Set()
+    const out = new Set(openReads.keys())
     for (const h of server?.streamingHexes?.() || []) out.add(h)
     for (const h of mediaSessions?.streamingHexes?.() || []) out.add(h)
     return out
@@ -3035,6 +3049,7 @@ export async function createBlobs(ctx) {
     gcUnreferencedSlotBlob,
     evictBehind,
     streamProgress: allStreamProgress,
+    trackRead,
     cachedTotalBytes,
     get cacheMaxBytes() {
       return cacheMaxBytes

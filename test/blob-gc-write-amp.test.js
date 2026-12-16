@@ -3,9 +3,16 @@
 // reclaim. App worklets copy no blobs in compactions, and free partly dead files in one bounded pass instead.
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { randomBytes } from 'node:crypto'
 import { mkdtempSync, readdirSync, rmSync } from 'node:fs'
+import { request } from 'node:http'
+import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { Readable } from 'node:stream'
+import createTestnet from 'hyperdht/testnet.js'
+import { createCastController, createReceiver } from '../src/cast.js'
+import { createNode } from '../src/index.js'
 import { createStorage } from '../src/node/storage.js'
 
 const BLOCK = 8192 // over hypercore-storage's 4096-byte minBlobSize, so each block is a blob
@@ -78,4 +85,79 @@ test('a clear that leaves blob files mostly dead is reclaimed by one pass', asyn
   assert.equal(await property('rocksdb.live-blob-file-garbage-size'), 0)
   assert.equal((await core.get(BATCH - 1))[0], 1, 'a kept block reads back')
   assert.ok(blobFiles().length >= 1)
+})
+
+// The TV's own player reads a cast over the receiver's HTTP route, which neither the blob server nor the media
+// sessions see. The pass copies every live blob, so run during a cast it competed with the film for the SD card.
+test('the blob garbage pass waits while a cast is read over HTTP', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'peartube-blob-gc-cast-'))
+  const testnet = await createTestnet(3)
+  const sender = await createNode({ storage: join(dir, 'sender'), bootstrap: testnet.bootstrap })
+  const tvNode = await createNode({
+    storage: join(dir, 'tv'),
+    bootstrap: testnet.bootstrap,
+    worklet: true
+  })
+  let load = null
+  const tv = await createReceiver({
+    storage: join(dir, 'tv-cast'),
+    port: 0,
+    lanHost: null,
+    node: tvNode,
+    onCommand: async (cmd) => {
+      if (cmd.action === 'load') load = cmd
+    }
+  })
+  const cast = createCastController({
+    storage: join(dir, 'sender-cast'),
+    getNode: () => sender,
+    getLanHost: () => null
+  })
+  t.after(async () => {
+    await cast.close()
+    await tv.close()
+    await tvNode.close()
+    await sender.close()
+    await testnet.destroy()
+    rmSync(dir, { recursive: true, force: true })
+  })
+  const published = await sender.publish(
+    { id: 'imdb:tt0093779', title: 'Cast While Reclaiming' },
+    Readable.from([randomBytes(4 * 1024 * 1024)])
+  )
+  const paired = await cast.pairReceiver({ uri: tv.info().pairingUri })
+  await cast.castPlay({ receiverId: paired.id, key: published.key })
+  assert.ok(load?.streamUrl, 'the TV was sent the HTTP route')
+
+  // Half the blob bytes are garbage, so the pass is due; each forced blob-GC compaction is one pass.
+  const RocksDB = createRequire(import.meta.url)('rocksdb-native')
+  const getProperty = RocksDB.prototype.getProperty
+  t.mock.method(RocksDB.prototype, 'getProperty', function (name) {
+    if (name === 'rocksdb.live-blob-file-size' || name === 'rocksdb.live-blob-file-garbage-size')
+      return Promise.resolve('1048576')
+    return getProperty.call(this, name)
+  })
+  const compactRange = RocksDB.prototype.compactRange
+  let passes = 0
+  t.mock.method(RocksDB.prototype, 'compactRange', function (...args) {
+    if (args.some((a) => a?.blobGarbageCollectionPolicy === 1)) passes++
+    return compactRange.apply(this, args)
+  })
+
+  const res = await new Promise((resolve, reject) => {
+    request(load.streamUrl, resolve).once('error', reject).end()
+  })
+  assert.equal(res.statusCode, 200)
+  await new Promise((resolve) => res.once('data', resolve))
+  res.pause()
+  await tvNode.gcStorage({ full: false })
+  assert.equal(passes, 0, 'no pass while the cast is being read')
+
+  res.destroy()
+  const end = Date.now() + 5_000
+  while (passes === 0 && Date.now() < end) {
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    await tvNode.gcStorage({ full: false })
+  }
+  assert.equal(passes, 1, 'the pass runs once the read has closed')
 })

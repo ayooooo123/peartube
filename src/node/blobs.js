@@ -1420,7 +1420,7 @@ export async function createBlobs(ctx) {
       !ctx.storage.reclaimBlobGarbage ||
       ctx.life.closing ||
       allStreamingHexes().size > 0 ||
-      pairingBusy()
+      !blobCopyAllowed()
     ) {
       return Promise.resolve()
     }
@@ -1446,27 +1446,21 @@ export async function createBlobs(ctx) {
     if (!ctx.storage.reclaimBlobGarbage || blobGarbageTimer || ctx.life.closing) return
     blobGarbageTimer = setTimeout(() => {
       blobGarbageTimer = null
-      if (allStreamingHexes().size > 0 || pairingBusy()) return deferBlobGarbagePass()
+      if (allStreamingHexes().size > 0 || !blobCopyAllowed()) return deferBlobGarbagePass()
       reclaimBlobGarbage()
     }, BLOB_GARBAGE_IDLE_MS)
     blobGarbageTimer.unref?.()
   }
 
-  // Linking reopens the node, and RocksDB closes only once the copy ends: past the TV's 60 s link deadline. So no copy
-  // starts while pairing is active or within a quiet minute of its last change, and a pairing that starts waits for a
-  // copy already running, before a phone can link.
-  let pairingChangedAt = 0
-  function notePairing() {
-    pairingChangedAt = Date.now()
-  }
-  function pairingBusy() {
+  // Linking a guest or standalone TV to a phone reopens its node, and RocksDB closes only once a running copy ends:
+  // past the TV's 60 s link deadline. So only a TV linked to an account copies, and Add Another Device never reopens
+  // it. It still copies only while no pairing is active. Nothing waits on a copy.
+  function blobCopyAllowed() {
+    if (ctx.channel.isGuest) return false
+    const founded = ctx.identity.foundedKey()
+    if (founded && founded === ctx.channel.primaryKey) return false
     const st = ctx.pairing?.status()
-    if (st?.active || st?.joining || st?.accepting) return true
-    return Date.now() - pairingChangedAt < BLOB_GARBAGE_IDLE_MS
-  }
-  async function beforePairing() {
-    notePairing()
-    await blobCopy
+    return !(st?.active || st?.joining || st?.accepting)
   }
 
   // Targeted RocksDB range compaction for a single cleared core/block span: forces BlobDB GC strictly
@@ -3118,8 +3112,6 @@ export async function createBlobs(ctx) {
     orphanScanStats: () => orphanScanStats,
     gcStorage,
     reclaimBlobGarbage,
-    notePairing,
-    beforePairing,
     compactClearedRange,
     gcUnreferencedSlotBlob,
     evictBehind,

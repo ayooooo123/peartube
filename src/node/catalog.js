@@ -462,12 +462,21 @@ export function createCatalog(ctx) {
     }
   }
 
+  // The channel a listing key comes from: the one a followed channel's key names, or the one an opened watch link
+  // named ('direct' when it named none). Null for any other key.
+  function sourceOf(key) {
+    const watch = ephemeralWatches.get(key)
+    if (watch) return watch.source
+    return /^(?:channel|tracker):([0-9a-f]{64})\//.exec(key)?.[1] || null
+  }
+
   return {
     ephemeralWatches,
     search,
     publicEntries,
     discoveredSources,
     findEntry,
+    sourceOf,
     openUri
   }
 }

@@ -51,8 +51,15 @@ export async function createStorage(ctx, { open = openCorestore } = {}) {
   const isMobileWorklet = isWorklet && os.platform() !== 'darwin'
   // Never set blobGarbageCollectionAgeCutOff: 1 globally on HypercoreStorage: on a relay holding
   // live owned `.blob` files, RocksDB would rewrite live blobs during compaction.
+  // hypercore-storage's default (0.25) makes every automatic compaction copy the live blobs of the oldest quarter of
+  // `.blob` files, garbage or not. Blocks are immutable: on the Pi TV receiver this copied 11.8 GB of blobs in 2.7 h to
+  // reclaim nothing, 4x the download, while a cast stalled on the SD card. A TV receiver copies nothing in compactions;
+  // reclaimBlobGarbage() frees partly dead files instead. That copy takes minutes and a suspend waits for it, so a
+  // node the host suspends (a phone) keeps the default.
+  const copiesBlobGarbage = isWorklet && ctx.opts.suspendable === false
   const storageOpts = isWorklet
     ? {
+        ...(copiesBlobGarbage ? { blobGarbageCollectionAgeCutOff: 0 } : {}),
         writeBufferSize: isMobileWorklet ? 12 * 1024 * 1024 : 32 * 1024 * 1024,
         maxOpenFiles: 48,
         maxBackgroundJobs: isMobileWorklet ? 3 : 4,
@@ -161,11 +168,29 @@ export async function createStorage(ctx, { open = openCorestore } = {}) {
     }
   }
 
+  // Copies every live blob into new files once garbage is half the blob bytes: each byte written frees at least one,
+  // and garbage stays at most equal to the live data. Garbage is counted by the compactions that drop cleared blocks.
+  async function reclaimBlobGarbage() {
+    if (ctx.life.closing || coreStorage.closed) return false
+    const db = coreStorage.db
+    const live = Number(await db.getProperty('rocksdb.live-blob-file-size'))
+    const garbage = Number(await db.getProperty('rocksdb.live-blob-file-garbage-size'))
+    if (!(garbage > 0) || garbage * 2 < live) return false
+    await db.compactRange({
+      exclusive: false,
+      blobGarbageCollectionPolicy: 1,
+      blobGarbageCollectionAgeCutoff: 1,
+      bottommostLevelCompaction: 2
+    })
+    return true
+  }
+
   return {
     coreStorage,
     store,
     isMobileWorklet,
     flushWal,
+    reclaimBlobGarbage: copiesBlobGarbage ? reclaimBlobGarbage : null,
     usage,
     readCoreStats,
     breakdown: (opts = {}) => inspectStorageBreakdown(ctx, opts)

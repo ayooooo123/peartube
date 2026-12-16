@@ -114,6 +114,9 @@ async function openNode(
     keyPair = null,
     // Set by the apps' worklet (worklet/worker.js): small request windows for phones' UDP buffers.
     worklet: isWorklet = false,
+    // False where the host never suspends the node (the Android TV receiver): it may run RocksDB jobs of minutes,
+    // which a phone's suspend (5 s on iOS) would wait for.
+    suspendable = true,
     metaSources = [],
     p2pOnlyMetadata = false,
     seedFullMetadata = false,
@@ -158,6 +161,7 @@ async function openNode(
     announceCache,
     keyPair,
     worklet: isWorklet,
+    suspendable,
     metaSources,
     p2pOnlyMetadata,
     seedFullMetadata,
@@ -368,6 +372,7 @@ async function openNode(
     evictBehind: ctx.blobs.evictBehind,
     // hex -> the byte each video's player last read, over HTTP or the media session.
     streamProgress: ctx.blobs.streamProgress,
+    trackRead: ctx.blobs.trackRead,
     refreshBlockCount: (core) => ctx.blobs.syncBlockCounter(core),
     channel: ctx.channel.channel,
     swarm: ctx.net.swarm,
@@ -484,6 +489,7 @@ async function openNode(
     setCacheMaxBytes: ctx.blobs.setCacheMaxBytes,
     enforceCacheCeiling: ctx.blobs.enforceCacheCeiling,
     gcStorage: ctx.blobs.gcStorage,
+    reclaimBlobGarbage: ctx.blobs.reclaimBlobGarbage,
     compactClearedRange: ctx.blobs.compactClearedRange,
     storageUsage: ctx.storage.usage,
     storageBreakdown: ctx.storage.breakdown,

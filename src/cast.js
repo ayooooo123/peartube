@@ -1522,6 +1522,15 @@ export function createCastController({
     // The older one has lost to this one: it closes its channel once its open or command settles.
     await older?.catch(() => {})
     if (mine !== attempt) throw new Error('A newer cast or stop replaced this one')
+    const wire = commandToWire(command, target.token)
+    // The link as the wire carries it: a link longer than the wire's limit loses its tail, parameters included.
+    if (wire.action === 'load') {
+      const trimmed = wire.magnetUrl.length < String(command.magnetUrl || '').length
+      logger.info(
+        'cast load link:',
+        describeCastLink(wire.magnetUrl) + (trimmed ? ' (trimmed)' : '')
+      )
+    }
     // A LAN link can replace the DHT link while the channel opens, closing the channel with the old connection. One
     // retry opens the session again on the link that is left, instead of making the sender wait out the command timeout.
     for (let tries = 0; ; tries++) {
@@ -1529,9 +1538,7 @@ export function createCastController({
       try {
         session = await openSession(receiverId, target)
         await session.control.call('subscribe', subscribeToWire(target.token))
-        session.state = stateFromWire(
-          await session.control.call('command', commandToWire(command, target.token), timeoutMs)
-        )
+        session.state = stateFromWire(await session.control.call('command', wire, timeoutMs))
         claim(mine, session)
         emitChange()
         return status()
@@ -1593,7 +1600,6 @@ export function createCastController({
       } else {
         streamRelay.clear()
       }
-      logger.info('cast load link:', describeCastLink(magnetUrl))
       try {
         return await startSession(
           receiverId,
@@ -1633,7 +1639,6 @@ export function createCastController({
       peers = peers.slice(0, -1)
       magnetUrl = formatWatchUri(raw, source, 'channel', peers)
     }
-    logger.info('cast load link:', describeCastLink(magnetUrl))
     return startSession(
       receiverId,
       {

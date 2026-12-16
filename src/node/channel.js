@@ -220,11 +220,13 @@ export async function createChannel(ctx) {
     const claimVault = ctx.identity.idVault
     if (!channel.writable && claimVault && claimVault.channelKey === primaryKey) {
       const writerHex = b4a.toString(channel.local.key, 'hex')
-      await append({
+      // Not awaited: the claim lands only once this device's view holds the owner record (src/apply.js), which can
+      // take a peer, and opening the node must not wait for one.
+      append({
         type: 'claim',
         sig: claimVault.signClaim(primaryKey, writerHex),
         alias: ''
-      }).catch(() => {})
+      }).catch((err) => logger.warn('channel claim failed:', err?.message || err))
     }
   }
 
@@ -259,7 +261,9 @@ export async function createChannel(ctx) {
   }
   await ensureOwnerAndClaim()
   const unsubUnlock = ctx.identity.onVaultUnlock?.(() => {
-    ensureOwnerAndClaim().catch(() => {})
+    ensureOwnerAndClaim().catch((err) =>
+      logger.warn('channel owner/claim failed:', err?.message || err)
+    )
   })
 
   async function refreshPrimaryCache({ force = false } = {}) {
@@ -418,14 +422,17 @@ export async function createChannel(ctx) {
 
   async function appendUnlocked(op) {
     usePrimaryChannel = true
-    ctx.net.joinOverlayTopic(`channel:${primaryKey}`, channel.key, channel.discoveryKey)
+    // The claim at open runs before the network exists; its start() joins this topic then, as usePrimaryChannel is set.
+    ctx.net?.joinOverlayTopic(`channel:${primaryKey}`, channel.key, channel.discoveryKey)
     const writerHex = b4a.toString(channel.local.key, 'hex')
-    // No read timeout: a slow owner record must not end the write. A bounded caller's wait covers this read too.
+    const idVault = ctx.identity.idVault
+    // Read only when the vault is another channel's: this channel's vault can claim without it, and a joiner that no
+    // peer has served the record yet would wait here with nothing written. No read timeout: a slow owner record must
+    // not end the write. A bounded caller's wait covers this read too.
     const ownerRec =
-      !channel.writable && ctx.identity.idVault
+      !channel.writable && idVault && idVault.channelKey !== primaryKey
         ? await channel.view.get(b4a.from('meta/owner'))
         : null
-    const idVault = ctx.identity.idVault
     const canClaim = Boolean(
       idVault &&
       (idVault.channelKey === primaryKey ||
@@ -454,7 +461,10 @@ export async function createChannel(ctx) {
   async function landed(op, before) {
     await channel.updated()
     while (channel.local.length <= before) {
-      if (ctx.life.closing) throw new Error('Node closed before the write was durable')
+      // A failed open closes the channel before the network's undo sets `closing`, and update() on a closed channel
+      // resolves without advancing: without the channel check, the claim at open polled on after the node was gone.
+      if (ctx.life.closing || channel.closing)
+        throw new Error('Node closed before the write was durable')
       await new Promise((resolve) => setTimeout(resolve, 500))
       await channel.update()
     }

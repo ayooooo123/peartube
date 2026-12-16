@@ -43,15 +43,18 @@ export function createStallGuard({ stallMs = 6000, now = Date.now } = {}) {
     let blocks = 0
     let reportedAt = 0
     const gaps = []
-    const conns = new Map() // peer connection -> { bytes, at }: when its received byte count last changed
+    // peer connection -> { bytes, at, busy }: when its received byte count last changed or its requests began
+    const conns = new Map()
 
     function observe(t) {
       for (const peer of core.peers) {
         const bytes = received(peer.stream)
+        const busy = peer.inflight > 0
         const seen = conns.get(peer.stream)
-        // Silence counts only while the peer has requests in flight: a request sent after an idle spell starts fresh.
-        if (!seen || seen.bytes !== bytes || peer.inflight === 0)
-          conns.set(peer.stream, { bytes, at: t })
+        // Silence counts only while the peer has requests in flight. The check runs every stallMs / 4, so a request
+        // sent after an idle spell starts its silence at the first check that sees it.
+        if (!seen || seen.bytes !== bytes || !busy || !seen.busy)
+          conns.set(peer.stream, { bytes, at: t, busy })
       }
     }
 

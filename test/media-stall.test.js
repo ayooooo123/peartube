@@ -43,10 +43,10 @@ function harness(t, createStallGuard, stallMs) {
   t.after(() => (console.error = original))
   const w = guard.watch(core, { hex: 'ab'.repeat(32), position: () => 0 })
   t.after(() => w.stop())
-  // Moves the clock in 100 ms steps, as the timer would check, calling each(t) first.
-  const runTo = (to, each = () => {}) => {
+  // Moves the clock in `step` ms steps, as the timer would check, calling each(t) first.
+  const runTo = (to, each = () => {}, step = 100) => {
     while (clock < to) {
-      clock += 100
+      clock += step
       each(clock)
       w.check()
     }
@@ -89,6 +89,29 @@ test('a peer idle without requests gets the full wait once a new request goes ou
     'no reset 1.4 s into a 1 s wait that started with the request'
   )
   runTo(7000)
+  assert.equal(
+    peer.stream.destroyed,
+    true,
+    'a reset once the request has gone unanswered for the wait'
+  )
+})
+
+test('a request sent between two checks gets the full wait from the first check that sees it', async (t) => {
+  const createStallGuard = await loadStallGuard()
+  const { core, runTo } = harness(t, createStallGuard, 6000)
+  const peer = fakePeer(1, { inflight: 0 })
+  core.peers.push(peer)
+  // The timer checks every stallMs / 4 = 1.5 s. The peer is idle at the 6 s check and gets a request before the 7.5 s
+  // check, for example at 7.4 s.
+  runTo(6000, () => {}, 1500)
+  peer.inflight = 1
+  runTo(12_000, () => {}, 1500)
+  assert.equal(
+    peer.stream.destroyed,
+    false,
+    'no reset 4.5 s after the first check that saw the request'
+  )
+  runTo(18_000, () => {}, 1500)
   assert.equal(
     peer.stream.destroyed,
     true,

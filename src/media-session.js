@@ -314,35 +314,20 @@ export function createMediaSessionManager(opts = {}) {
     const span = computeBlockSpan(core, blob, start, length)
     let { startBlock, endBlock } = span
     let served = 0
-    // A read that waits on the network gets a stall watch (src/media-stall.js) from its first network wait, the seeks
-    // of a non-uniform blob included; a fully local blob needs none.
-    const stallWatch = localBlob
-      ? null
-      : stallGuard.watch(core, { hex, position: () => start + served })
-    if (needPrefetch && !span.uniform512) {
-      const resolvedSpan = await resolveNonUniformSpan(core, blob, start, length, span)
-      startBlock = resolvedSpan.startBlock
-      endBlock = resolvedSpan.endBlock
-    }
-    if (signal?.aborted) {
-      stallWatch?.stop()
-      return
-    }
-
-    // ByteStream closes its passed core session on teardown; hand it a child session
-    // so the media handle's core remains open across sequential and concurrent reads.
-    const rs = new ByteStream(core.session(), blob, {
-      start,
-      length,
-      prefetch: false,
-      highWaterMark: 2 * 1024 * 1024
-    })
+    let rs = null
     const winBlocks = needPrefetch ? Math.max(16, Math.ceil(windowBytes / span.bs)) : 0
     const lowWater = Math.max(8, winBlocks - Math.max(8, winBlocks >> 2))
     let dlRange = null
     let dlEnd = startBlock
     let chunksRead = 0
     let stopped = false
+    let onStopped = null
+    const whenStopped = new Promise((resolve) => (onStopped = resolve))
+    // A read that waits on the network gets a stall watch (src/media-stall.js) from its first network wait, the seeks
+    // of a non-uniform blob included; a fully local blob needs none.
+    const stallWatch = localBlob
+      ? null
+      : stallGuard.watch(core, { hex, position: () => start + served })
 
     const advanceWindow = () => {
       if (!needPrefetch || stopped) return
@@ -362,32 +347,57 @@ export function createMediaSessionManager(opts = {}) {
       if (stopped) return
       stopped = true
       abortError = err
+      stallWatch?.stop()
       if (dlRange) {
         dlRange.destroy()
         dlRange = null
       }
-      rs.destroy()
+      rs?.destroy()
+      onStopped()
     }
 
+    // Registered before the first network wait: an abort or suspend during a seek ends the read and its stall watch at
+    // once, and the seek may finish later on its own.
     const onSignalAbort = () => abortRead()
     activeReads.add(abortRead)
     if (signal) signal.addEventListener('abort', onSignalAbort, { once: true })
     if (suspended) abortRead(suspendedError())
-    advanceWindow()
+    if (signal?.aborted) abortRead()
 
     try {
-      for await (const rawChunk of rs) {
-        if (stopped || signal?.aborted) break
-        chunksRead++
-        served += rawChunk.byteLength
-        if (trackPlayhead) progress.set(hex, start + served)
+      if (needPrefetch && !span.uniform512 && !stopped) {
+        const resolvedSpan = await Promise.race([
+          resolveNonUniformSpan(core, blob, start, length, span),
+          whenStopped
+        ])
+        if (resolvedSpan) {
+          startBlock = resolvedSpan.startBlock
+          endBlock = resolvedSpan.endBlock
+          dlEnd = startBlock
+        }
+      }
+      if (!stopped) {
+        // ByteStream closes its passed core session on teardown; hand it a child session
+        // so the media handle's core remains open across sequential and concurrent reads.
+        rs = new ByteStream(core.session(), blob, {
+          start,
+          length,
+          prefetch: false,
+          highWaterMark: 2 * 1024 * 1024
+        })
         advanceWindow()
-        await emitChunked(rawChunk, chunkBytes, emit, () => stopped || Boolean(signal?.aborted))
+        for await (const rawChunk of rs) {
+          if (stopped || signal?.aborted) break
+          chunksRead++
+          served += rawChunk.byteLength
+          if (trackPlayhead) progress.set(hex, start + served)
+          advanceWindow()
+          await emitChunked(rawChunk, chunkBytes, emit, () => stopped || Boolean(signal?.aborted))
+        }
       }
     } catch (err) {
       if (!stopped && !signal?.aborted) throw err
     } finally {
-      stallWatch?.stop()
       activeReads.delete(abortRead)
       if (signal) signal.removeEventListener('abort', onSignalAbort)
       abortRead()

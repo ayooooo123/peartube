@@ -411,6 +411,61 @@ test('media session guards the seek of a non-uniform blob, so a read past its st
   assert.ok(b4a.equals(b4a.concat(received), payload.subarray(offset, offset + 100_000)))
 })
 
+// A read whose seek waits on a silent connection, with no connection to replace it. `stop(mgr, signal)` ends the read
+// 100 ms in, before the 300 ms stall wait. Returns how the read ended and whether the guard closed the connection.
+async function stopDuringSeek(t, stop) {
+  const { blobSpecEncoding, createMediaSessionManager } = await loadMediaSession()
+  const {
+    store: writer,
+    hex,
+    blobSpec
+  } = await createSeededBlob(t, blobSpecEncoding, 1_400_000, 64 * 1024)
+  const { reader, link } = await createReaderOf(t, writer, hex)
+  let closed = false
+  link.readerSide.once('close', () => (closed = true))
+  link.cut()
+  const mgr = createMediaSessionManager({
+    getStore: () => reader.session(),
+    resolveBlob: async (keyBuf) => ({ key: keyBuf, active: true }),
+    stallMs: 300
+  })
+  t.after(() => mgr.abortAll())
+  const opened = await mgr.open({ kind: 'p2p', key: 'stop', blobs: hex, blobSpec, purpose: 'play' })
+  const ac = new AbortController()
+  const read = mgr.readStream(
+    { handle: opened.handle, offset: 700_000, length: 100_000 },
+    async () => {},
+    ac.signal
+  )
+  await sleep(100)
+  stop(mgr, ac)
+  // The in-memory link holds no handle and the watchdog timer is unref'd: this deadline keeps the event loop alive.
+  const deadline = new AbortController()
+  const outcome = await Promise.race([
+    read.then(
+      () => 'done',
+      (err) => `failed: ${err.message}`
+    ),
+    sleep(2000, 'still waiting', { signal: deadline.signal }).catch(() => 'cancelled')
+  ])
+  deadline.abort()
+  // Well past the stall wait: a watch left running would have closed the connection by now.
+  await sleep(1000)
+  return { outcome, closed }
+}
+
+test('media session ends a read aborted during its seek, and stops its stall watch', async (t) => {
+  const { outcome, closed } = await stopDuringSeek(t, (mgr, ac) => ac.abort())
+  assert.equal(outcome, 'done', 'an aborted read ends at once')
+  assert.equal(closed, false, 'no reset after the read ended')
+})
+
+test('media session fails a read suspended during its seek, and stops its stall watch', async (t) => {
+  const { outcome, closed } = await stopDuringSeek(t, (mgr) => mgr.suspend())
+  assert.match(outcome, /^failed: /, 'a suspended read fails at once')
+  assert.equal(closed, false, 'no reset after the read ended')
+})
+
 test('media session keeps a slow connection that still delivers a block packet by packet', async (t) => {
   const { blobSpecEncoding, createMediaSessionManager } = await loadMediaSession()
   const { store: writer, hex, blobSpec, payload } = await createSeededBlob(t, blobSpecEncoding)

@@ -32,10 +32,15 @@ class TvCastLoadOwner(private val onEnded: (Long) -> Unit) {
         return old
     }
 
-    /** The load [seq] played to its end; its player lets go of it next. */
+    /**
+     * The load [seq] played to its end; its player lets go of it next. Returns false, and marks nothing, when a
+     * player already holds another load in its place.
+     */
     @Synchronized
-    fun finish(seq: Long) {
+    fun finish(seq: Long): Boolean {
+        if (held != seq) return false
         finished = seq
+        return true
     }
 
     /** The music player lets go of [seq], unless another load has taken its place. Returns whether it let go. */

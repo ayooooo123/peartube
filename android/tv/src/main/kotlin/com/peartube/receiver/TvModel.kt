@@ -6390,7 +6390,9 @@ class TvModel(
                             runCatching {
                                 worker.reportState(TvMusicCastLogic.buildCastMusicReportJson(updated, ended = true))
                             }
-                            castLoads.musicSeq?.let(castLoads::finish)
+                            // A newer track may have taken the music player during the report; leave it playing.
+                            if (musicHandle != opened || castLoads.musicSeq != cmd.seq) break
+                            castLoads.finish(cmd.seq)
                             stopMusic(reportCastIdle = false)
                             break
                         }

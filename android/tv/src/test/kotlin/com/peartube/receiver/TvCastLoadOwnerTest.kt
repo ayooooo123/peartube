@@ -24,7 +24,7 @@ class TvCastLoadOwnerTest {
         fun video(seq: Long?) = call("video", java.lang.Long::class.java, seq)
         fun music(seq: Long?) = call("music", java.lang.Long::class.java, seq)
         fun releaseMusic(seq: Long) = call("releaseMusic", Long::class.javaPrimitiveType!!, seq) as Boolean
-        fun finish(seq: Long) = call("finish", Long::class.javaPrimitiveType!!, seq)
+        fun finish(seq: Long) = call("finish", Long::class.javaPrimitiveType!!, seq) as Boolean
         val musicSeq: Long? get() = value.javaClass.getMethod("getMusicSeq").invoke(value) as Long?
     }
 
@@ -58,6 +58,19 @@ class TvCastLoadOwnerTest {
         owner.video(7)
         owner.video(null)
         assertEquals(listOf(7L), owner.ended)
+    }
+
+    @Test
+    fun aTrackThatEndsAfterANewerTrackTookItsPlaceLeavesTheNewerOneAlone() {
+        val owner = Owner()
+        owner.music(5)
+        // Track 5 reported its end; while that report was under way, track 7 took the music player.
+        owner.music(7)
+        assertFalse("the old track's end marks nothing", owner.finish(5))
+        assertEquals(7L, owner.musicSeq)
+        // Track 7 stops early: the sender hears that it ended, as for any stop.
+        owner.music(null)
+        assertEquals(listOf(5L, 7L), owner.ended)
     }
 
     @Test

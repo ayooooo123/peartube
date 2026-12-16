@@ -429,10 +429,17 @@ export async function createChannel(ctx) {
     // Read only when the vault is another channel's: this channel's vault can claim without it, and a joiner that no
     // peer has served the record yet would wait here with nothing written. No read timeout: a slow owner record must
     // not end the write. A bounded caller's wait covers this read too.
-    const ownerRec =
-      !channel.writable && idVault && idVault.channelKey !== primaryKey
-        ? await channel.view.get(b4a.from('meta/owner'))
-        : null
+    let ownerRec = null
+    if (!channel.writable && idVault && idVault.channelKey !== primaryKey) {
+      ownerRec = await channel.view.get(b4a.from('meta/owner'))
+      // A lock or a seed switch during the read zeroized this vault's secret keys, while its public key still matches
+      // the record: signing then would send a claim of a cleared key.
+      if (ctx.identity.idVault !== idVault) {
+        throw new Error(
+          ctx.identity.isVaultLocked() ? 'Vault is locked' : 'Vault changed during the write'
+        )
+      }
+    }
     const canClaim = Boolean(
       idVault &&
       (idVault.channelKey === primaryKey ||

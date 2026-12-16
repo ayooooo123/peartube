@@ -14,6 +14,7 @@ import createTestnet from 'hyperdht/testnet.js'
 import { createCastController, createReceiver } from '../src/cast.js'
 import { createNode } from '../src/index.js'
 import { createStorage } from '../src/node/storage.js'
+import { createNodeMethods } from '../worklet/node-methods.js'
 
 const BLOCK = 8192 // over hypercore-storage's 4096-byte minBlobSize, so each block is a blob
 const BATCH = 64
@@ -261,6 +262,45 @@ test('a phone node suspends within the 5 s budget when the blob garbage pass is 
     ])
     assert.equal(outcome, 'suspended', 'the suspend finished inside the budget')
     assert.equal(counts.passes, 0, 'the phone started no copy')
+  } finally {
+    release()
+  }
+})
+
+// A link reopens the TV's node, and the reopen waits for a running copy: past the TV's 60 s link deadline.
+test('a TV pairing waits for a running blob copy before it starts, and no copy starts while it pairs', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'peartube-blob-gc-pair-'))
+  const tv = await createNode({
+    storage: dir,
+    bootstrap: [],
+    worklet: true,
+    suspendable: false,
+    guest: true
+  })
+  t.after(async () => {
+    await tv.close()
+    rmSync(dir, { recursive: true, force: true })
+  })
+  const counts = dueBlobPass(t)
+  let release = null
+  counts.hold = new Promise((resolve) => {
+    release = resolve
+  })
+  const methods = createNodeMethods({ current: async () => tv, send() {} })
+  try {
+    tv.reclaimBlobGarbage()
+    await sleep(200)
+    assert.equal(counts.passes, 1, 'a copy is running')
+    let started = false
+    const pairing = methods.pairStart({ mode: 'candidate', deviceName: 'TV' }).finally(() => {
+      started = true
+    })
+    await sleep(500)
+    assert.equal(started, false, 'the pairing waits for the copy')
+    release()
+    assert.equal((await pairing).active, true)
+    await tv.reclaimBlobGarbage()
+    assert.equal(counts.passes, 1, 'no copy starts while the TV pairs')
   } finally {
     release()
   }

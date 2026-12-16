@@ -1416,7 +1416,12 @@ export async function createBlobs(ctx) {
   let blobCopy = null
   let compactAfterCopy = false
   function reclaimBlobGarbage() {
-    if (!ctx.storage.reclaimBlobGarbage || ctx.life.closing || allStreamingHexes().size > 0) {
+    if (
+      !ctx.storage.reclaimBlobGarbage ||
+      ctx.life.closing ||
+      allStreamingHexes().size > 0 ||
+      pairingBusy()
+    ) {
       return Promise.resolve()
     }
     blobCopy ||= ctx.storage
@@ -1441,10 +1446,27 @@ export async function createBlobs(ctx) {
     if (!ctx.storage.reclaimBlobGarbage || blobGarbageTimer || ctx.life.closing) return
     blobGarbageTimer = setTimeout(() => {
       blobGarbageTimer = null
-      if (allStreamingHexes().size > 0) return deferBlobGarbagePass()
+      if (allStreamingHexes().size > 0 || pairingBusy()) return deferBlobGarbagePass()
       reclaimBlobGarbage()
     }, BLOB_GARBAGE_IDLE_MS)
     blobGarbageTimer.unref?.()
+  }
+
+  // Linking reopens the node, and RocksDB closes only once the copy ends: past the TV's 60 s link deadline. So no copy
+  // starts while pairing is active or within a quiet minute of its last change, and a pairing that starts waits for a
+  // copy already running, before a phone can link.
+  let pairingChangedAt = 0
+  function notePairing() {
+    pairingChangedAt = Date.now()
+  }
+  function pairingBusy() {
+    const st = ctx.pairing?.status()
+    if (st?.active || st?.joining || st?.accepting) return true
+    return Date.now() - pairingChangedAt < BLOB_GARBAGE_IDLE_MS
+  }
+  async function beforePairing() {
+    notePairing()
+    await blobCopy
   }
 
   // Targeted RocksDB range compaction for a single cleared core/block span: forces BlobDB GC strictly
@@ -3096,6 +3118,8 @@ export async function createBlobs(ctx) {
     orphanScanStats: () => orphanScanStats,
     gcStorage,
     reclaimBlobGarbage,
+    notePairing,
+    beforePairing,
     compactClearedRange,
     gcUnreferencedSlotBlob,
     evictBehind,

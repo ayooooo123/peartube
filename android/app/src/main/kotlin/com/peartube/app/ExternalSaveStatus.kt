@@ -67,6 +67,8 @@ data class ExternalSaved(val acquireId: String, val listed: Boolean = false)
 data class ExternalSaves(
     val jobs: Map<String, ExternalSaveJob> = emptyMap(),
     val saved: Map<String, ExternalSaved> = emptyMap(),
+    /** Keys whose finished save the library has shown at some time. A new save of the key keeps it. */
+    val listedKeys: Set<String> = emptySet(),
 ) {
     val pending: Boolean get() = jobs.isNotEmpty()
 
@@ -96,15 +98,17 @@ data class ExternalSaves(
         else -> copy(jobs = jobs - key)
     }
 
-    /** True when [key] has a finished save whose item the library has shown. */
-    fun listed(key: String): Boolean = saved[key]?.listed == true
+    /** True when the library has shown a finished save of [key], also before a later new save of it. */
+    fun listed(key: String): Boolean = key in listedKeys
 
     /** Marks the finished saves whose item the library shows. [libraryIds] holds lowercase ids. */
     fun library(libraryIds: Set<String>): ExternalSaves {
-        if (saved.values.none { !it.listed && it.acquireId in libraryIds }) return this
-        return copy(saved = saved.mapValues { (_, done) ->
-            if (!done.listed && done.acquireId in libraryIds) done.copy(listed = true) else done
-        })
+        val shown = saved.filterValues { !it.listed && it.acquireId in libraryIds }.keys
+        if (shown.isEmpty()) return this
+        return copy(
+            saved = saved.mapValues { (key, done) -> if (key in shown) done.copy(listed = true) else done },
+            listedKeys = listedKeys + shown,
+        )
     }
 
     /** Drops [key] when its acquire request ended without a job (an error or a cancelled request). */
@@ -132,7 +136,7 @@ data class ExternalSaves(
                 job.isDone -> done[key] = ExternalSaved(libraryId(job).ifEmpty { save.acquireId })
             }
         }
-        val next = ExternalSaves(left, saved + done)
+        val next = copy(jobs = left, saved = saved + done)
         return if (next == this) this else next
     }
 

@@ -257,14 +257,24 @@ class ExternalSaveStatusTest {
     }
 
     // The page reloaded while the saved video was in the library, so the relay set inLibrary. Then another
-    // device removed the video. The live library no longer holds it, and that must win over the old flag.
+    // device removed the video. The live library no longer holds it, and that must win over the old flag, also
+    // while the user saves the video again and after that new save fails.
     @Test
     fun liveLibraryWinsOverAnOldInLibraryFlagAfterRemoval() {
         val reloaded = watch.copy(inLibrary = true)
-        val saves = listedSave(Api.key(pageId, audioOnly = false), job("j9", watch.acquireId, "done"))
+        val key = Api.key(pageId, audioOnly = false)
+        var saves = listedSave(key, job("j9", watch.acquireId, "done"))
 
         assertEquals("in library", "Saved", status(saves, library = setOf(watch.acquireId), page = reloaded).first)
         assertEquals("removed elsewhere", "Unsaved", status(saves, page = reloaded).first)
+
+        saves = Api.requested(saves, key)
+        assertEquals("save again", "Saving", status(saves, page = reloaded).first)
+        val retry = job("j11", watch.acquireId, "downloading")
+        saves = Api.submitted(saves, key, retry, after = 2)
+        assertEquals("new job runs", "Saving", status(saves, listOf(retry), page = reloaded).first)
+        saves = Api.reconcile(saves, listOf(retry.copy(status = "failed")), snapshot = 2)
+        assertEquals("new save failed", "Unsaved", status(saves, page = reloaded).first)
     }
 
     // The relay also sets inLibrary when an item has the same title. A saved audio copy of this video has that

@@ -14,6 +14,30 @@ import kotlin.concurrent.thread
 
 class LanTvRemoteTest {
     @Test
+    fun aKilledTvsCachedRecordDoesNotReplaceTheTvThatAnswers() {
+        val live = LanTvCastDevice(id = "tv-pi", name = "PearTube TV · Pi 4", host = "10.0.10.129", port = 44963, platform = "androidtv")
+        val stale = live.copy(port = 46101)
+        val other = live.copy(id = "tv-den", port = 40000)
+
+        // The live record resolved first and answered; the killed process's record resolves later and refuses.
+        var list = LanTvRemoteLogic.withFound(emptyList(), live, answered = false)
+        list = LanTvRemoteLogic.withFound(list, live, answered = true)
+        list = LanTvRemoteLogic.withFound(list, stale, answered = false)
+        assertEquals(listOf(live), list)
+
+        // The stale record resolved first; the live one replaces it once it answers.
+        list = LanTvRemoteLogic.withFound(emptyList(), stale, answered = false)
+        assertEquals(listOf(stale), list)
+        list = LanTvRemoteLogic.withFound(list, live, answered = false)
+        assertEquals(listOf(stale), list)
+        list = LanTvRemoteLogic.withFound(list, live, answered = true)
+        assertEquals(listOf(live), list)
+
+        // Another TV is listed as soon as it is found.
+        assertEquals(listOf(live, other), LanTvRemoteLogic.withFound(list, other, answered = false))
+    }
+
+    @Test
     fun parsesRichRemoteSessionWithVideoTracksAndNavigationState() {
         val dev = LanTvCastDevice(
             id = "tv-living-room",

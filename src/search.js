@@ -59,7 +59,7 @@ function fold (s) {
 function words (q) {
   return fold(q).slice(0, MAX_QUERY).split(/[\s!-/:-@[-`{-~]+/).filter(w => w.length >= 2).slice(0, MAX_WORDS)
 }
-const validId = mid => typeof mid === 'string' && mid.length <= 80 && ID.test(mid.toLowerCase()) ? mid.toLowerCase() : null
+export const validId = mid => typeof mid === 'string' && mid.length <= 80 && ID.test(mid.toLowerCase()) ? mid.toLowerCase() : null
 
 // A hit as the watch entry it names, or null. Hits are a stranger's claims: only the shape is checked here, and
 // Hypercore checks every byte the link later reads.

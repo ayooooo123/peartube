@@ -30,9 +30,9 @@ async function until(fn, label, ms = 60_000) {
 // A film found by global search is cast with the hit's link, which names no channel (src/search.js), as `castLink`
 // passes it on. The relay that answered holds the film whole but does not announce it, as a relay that holds more
 // than it announces at once. The sender's warm-up fetched only the head and tail, so the middle of the film is on the
-// relay alone. With `decoys`, the relay also holds that many other versions of the same id. Returns the middle MiB the
-// TV read, or less when the read gave up after 20 s.
-async function castSearchHit(t, castLink, { decoys = 0 } = {}) {
+// relay alone. The film has the id `id`. With `decoys`, the relay also holds that many other versions of the same id.
+// Returns the middle MiB the TV read, or less when the read gave up after 20 s.
+async function castSearchHit(t, castLink, { id = ID, decoys = 0 } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'peartube-cast-search-hit-'))
   const testnet = await createTestnet(3)
   const open = (name) => createNode({ storage: join(dir, name), bootstrap: testnet.bootstrap })
@@ -74,23 +74,23 @@ async function castSearchHit(t, castLink, { decoys = 0 } = {}) {
 
   const bytes = randomBytes(12 * MiB)
   bytes.set([0x1a, 0x45, 0xdf, 0xa3], 0)
-  await origin.publish({ id: ID, title: 'Search Hit Cast' }, Readable.from([bytes]))
+  await origin.publish({ id, title: 'Search Hit Cast' }, Readable.from([bytes]))
   // The relay offers its sources in the order it added them, so the other versions come first in its answer.
   for (let i = 0; i < decoys; i++) {
     const other = randomBytes(64 * 1024)
     other.set([0x1a, 0x45, 0xdf, 0xa3], 0)
-    await others.publish({ id: ID, title: `Other Cut ${i}` }, Readable.from([other]))
+    await others.publish({ id, title: `Other Cut ${i}` }, Readable.from([other]))
   }
   if (others)
     await relay.addSource({ key: others.status().channel, kind: 'channel', alias: 'others' })
   await relay.addSource({ key: origin.status().channel, kind: 'channel', alias: 'origin' })
   const held = await until(async () => {
-    const rows = await relay.search(ID)
+    const rows = await relay.search(id)
     return rows.length === decoys + 1 && rows
   }, 'the relay to list every version')
   for (const row of held) await relay.pin(row.key)
   await until(
-    async () => (await relay.search(ID)).every((row) => row.cachedBytes >= row.size),
+    async () => (await relay.search(id)).every((row) => row.cachedBytes >= row.size),
     'the relay to hold every version whole'
   )
   await origin.close()
@@ -107,7 +107,7 @@ async function castSearchHit(t, castLink, { decoys = 0 } = {}) {
   assert.ok(!hit.magnetUrl.includes('source='), 'a search hit names no channel')
   if (decoys) {
     const byId = await until(async () => {
-      const rows = await sender.searchGlobal({ id: ID })
+      const rows = await sender.searchGlobal({ id })
       return rows.length >= 20 && rows
     }, 'the relay to answer the id')
     assert.ok(
@@ -146,6 +146,21 @@ test('a cast of a global-search hit reads the film from the relay that answered 
 // not among them, the TV asks by title.
 test('a cast of a search hit finds the relay by the title when the id brings 20 other versions', async (t) => {
   const { got, want } = await castSearchHit(t, (uri) => uri, { decoys: 20 })
+  assert.equal(got.length, MiB, 'the TV read the middle of the film within 20 s')
+  assert.equal(sha256(got), sha256(want))
+})
+
+// A link may name an id longer than the 80 characters global search takes: the TV goes straight to the title.
+test('a cast of a search hit whose id is too long for global search finds the relay by the title', async (t) => {
+  const longId = `clip:${'a'.repeat(76)}`
+  const { got, want } = await castSearchHit(
+    t,
+    (uri) => {
+      assert.equal(parseUri(uri).entry.id, longId, 'the hit names the long id')
+      return uri
+    },
+    { id: longId }
+  )
   assert.equal(got.length, MiB, 'the TV read the middle of the film within 20 s')
   assert.equal(sha256(got), sha256(want))
 })

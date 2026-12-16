@@ -718,6 +718,14 @@ export async function createReceiver({
     holders = []
   }
 
+  // A load that a newer load, a stop or close overtook while it waited goes no further: it must not install its film
+  // or start the player after them.
+  function checkLoad(load) {
+    if (load !== loads || closing) {
+      throw Object.assign(new Error('A newer load or stop replaced this one'), { status: 409 })
+    }
+  }
+
   async function prepareMediaLoad(cmd) {
     const load = ++loads
     activeMedia = null
@@ -748,7 +756,7 @@ export async function createReceiver({
           status: 400
         })
       }
-      return { entry, mode: 'http', streamUrl: magnet }
+      return { load, entry, mode: 'http', streamUrl: magnet }
     }
     // The film comes over the swarm this node is on, public or private as the node is set: a cast never switches it.
     const watch = magnet.startsWith('peartube://watch/') ? parseUri(magnet) : null
@@ -765,16 +773,16 @@ export async function createReceiver({
       await node
         .clearCache?.(null, { keepBlobsHex: freeNow < LOW_DISK_STREAM_BYTES ? null : blobs })
         .catch(() => {})
+      checkLoad(load)
     }
     lastLoadedBlobs = blobs
     const opened = await node.openUri(cmd.magnetUrl)
+    checkLoad(load)
     // A link without a channel names the relays that answered the sender's global search with this film; they hold
     // it whole. Read from until the next load, a stop or close, and only for this file.
-    if (load === loads && !closing) {
-      releaseHolders()
-      holders = watch.peers.map((hex) => node.joinHolder(hex, watch.entry))
-    }
+    holders = watch.peers.map((hex) => node.joinHolder(hex, watch.entry))
     const core = await node.blobCore(blobs)
+    checkLoad(load)
     const token = randomHex(16)
     activeMedia = {
       token,
@@ -796,6 +804,7 @@ export async function createReceiver({
     // that only speaks HTTP reads the windowed route (bounded read-ahead), not the node's blob server, which would
     // download to the end of the film.
     return {
+      load,
       entry,
       mode: node.privateRouting ? 'private-p2p' : 'p2p',
       streamUrl: `http://127.0.0.1:${actualPort}/cast/v1/p2p/${token}`,
@@ -816,6 +825,7 @@ export async function createReceiver({
         activeMedia?.blob,
         prepared.entry.size
       )
+      checkLoad(prepared.load)
       const stNode = node.status()
       const p2pPeers = stNode.peers + stNode.lanPeers
       updateState({

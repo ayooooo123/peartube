@@ -1,6 +1,13 @@
 import b4a from 'b4a'
 import { BLOB_BLOCK_SIZE, HEX64, str } from '../protocol.js'
 
+// How soon a holder that refused a cast's ask as busy is asked again, doubling up to the most. A relay counts searches
+// in 10 s windows (src/search.js).
+const ASK_RETRY_MS = 2000
+const ASK_RETRY_MAX_MS = 30_000
+// Answers after which asking again cannot help: the peer does not serve search, or not to this node.
+const FINAL_ASK_ERRORS = new Set(['off', 'bad query', 'This peer does not answer searches'])
+
 export function createNodeRuntime(ctx) {
   // Tit-for-tat reciprocity: seeders holding cached/published blocks earn wider inflight windows than empty leechers.
   function applyReciprocity(seededBytes, txBytes, rxBytes, contributingPeers) {
@@ -248,9 +255,21 @@ export function createNodeRuntime(ctx) {
       joined = true
       joinPeer(keyHex)
     }
+    // A relay answers a few searches per peer each window and refuses the rest as 'busy'; it grants the core only on
+    // an answer, so a busy relay is asked again, less often each time, until it answers, says a final no, or the
+    // cast ends.
     const use = async (conn) => {
-      await ctx.search.askFile(conn, entry).catch(() => {})
-      if (!stopped && !conn.destroyed) ctx.replication.allowCoreOnConn(conn, blobsHex)
+      for (let wait = ASK_RETRY_MS; ; wait = Math.min(wait * 2, ASK_RETRY_MAX_MS)) {
+        const err = await ctx.search.askFile(conn, entry).then(
+          () => null,
+          (e) => e
+        )
+        if (stopped || conn.destroyed) return
+        if (!err || FINAL_ASK_ERRORS.has(err.message)) break
+        await new Promise((resolve) => setTimeout(resolve, wait).unref?.())
+        if (stopped || conn.destroyed) return
+      }
+      ctx.replication.allowCoreOnConn(conn, blobsHex)
     }
     const onconn = (conn) => {
       if (stopped || !isPeer(conn)) return
@@ -272,6 +291,7 @@ export function createNodeRuntime(ctx) {
     return () => {
       stopped = true
       ctx.net.connListeners.delete(onconn)
+      open?.off('close', join)
       if (joined) leavePeer(keyHex)
       // Leaving a peer does not close an open connection to it.
       for (const conn of made) if (ctx.replication.isSearchOnlyConn(conn)) conn.destroy()

@@ -10,6 +10,7 @@ import createTestnet from 'hyperdht/testnet.js'
 import { createCastController, createReceiver } from '../src/cast.js'
 import { createNode } from '../src/index.js'
 import { createMediaSessionManager } from '../src/media-session.js'
+import { formatWatchUri, parseUri } from '../src/protocol.js'
 
 const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex')
 const MiB = 1024 * 1024
@@ -91,24 +92,25 @@ async function setup(t) {
       (conn) => !conn.destroyed && b4a.toString(conn.remotePublicKey, 'hex') === relay.peerKey
     )
 
-  async function castHit() {
+  async function castHit(beforeCast = async () => {}) {
     const hit = await until(
       async () => (await sender.searchGlobal({ query: TITLE })).find((row) => row.title === TITLE),
       'the sender to find the film'
     )
     const opened = await sender.openUri(hit.magnetUrl)
     const paired = await cast.pairReceiver({ uri: tv.info().pairingUri })
+    await beforeCast()
     await cast.castPlay({ receiverId: paired.id, key: opened.entry.key })
     assert.ok(load?.mediaKey, 'the TV took the cast')
   }
 
-  // The TV reads the middle 1 MiB of the film within 20 s.
-  async function readMiddle() {
+  // The TV reads the middle 1 MiB of the film within `ms`.
+  async function readMiddle(ms = 20_000) {
     const session = await media.open({ kind: 'p2p', key: load.mediaKey, purpose: 'play' })
     const offset = 6 * MiB
     const chunks = []
     const ac = new AbortController()
-    const deadline = setTimeout(() => ac.abort(), 20_000)
+    const deadline = setTimeout(() => ac.abort(), ms)
     await media.readStream(
       { handle: session.handle, offset, length: MiB },
       (chunk) => {
@@ -119,11 +121,11 @@ async function setup(t) {
     clearTimeout(deadline)
     await media.close(session.handle)
     const got = Buffer.concat(chunks)
-    assert.equal(got.length, MiB, 'the TV read the middle of the film within 20 s')
+    assert.equal(got.length, MiB, `the TV read the middle of the film within ${ms / 1000} s`)
     assert.equal(sha256(got), sha256(bytes.subarray(offset, offset + MiB)))
   }
 
-  return { relay, tvNode, cast, castHit, readMiddle, relayConns }
+  return { relay, tvNode, tv, held, cast, castHit, readMiddle, relayConns }
 }
 
 test('a cast of a global-search hit reads from the relay that answered it, and stop closes that connection', async (t) => {
@@ -174,4 +176,75 @@ test('a cast reads from a relay that keeps its connection with the TV to search'
   assert.ok(relayConns().length > 0, 'the TV reached the relay through search')
   await castHit()
   await readMiddle()
+})
+
+test('a cast reads from a relay that was too busy to answer the TV at first', async (t) => {
+  const { tvNode, castHit, readMiddle, relayConns } = await setup(t)
+  await castHit(async () => {
+    // Just before the cast, the TV spends the searches the relay answers it in one 10 s window.
+    await tvNode.searchGlobal({ query: 'warm up' })
+    assert.ok(relayConns().length > 0, 'the TV reached the relay through search')
+    await Promise.all(
+      ['one', 'two', 'three', 'four'].map((word) => tvNode.searchGlobal({ query: `spent ${word}` }))
+    )
+  })
+  await readMiddle(40_000)
+})
+
+test('casting again and again to a relay the TV searches leaves no listener behind', async (t) => {
+  const { relay, tvNode, held, relayConns } = await setup(t)
+  assert.equal(
+    typeof tvNode.joinHolder,
+    'function',
+    'the TV can read a file from a peer a cast link names'
+  )
+  await until(
+    async () => (await tvNode.searchGlobal({ query: 'warm up' })) && relayConns().length > 0,
+    'the TV to reach the relay through search'
+  )
+  const [conn] = relayConns()
+  const before = conn.listenerCount('close')
+  const { entry } = parseUri(held.magnetUrl)
+  for (let i = 0; i < 20; i++) tvNode.joinHolder(relay.peerKey, entry)()
+  assert.equal(conn.listenerCount('close'), before, 'each stopped cast removed what it added')
+})
+
+test('a load that a stop overtook starts no playback', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'peartube-cast-overtaken-'))
+  const testnet = await createTestnet(3)
+  const tvNode = await createNode({ storage: join(dir, 'tv'), bootstrap: testnet.bootstrap })
+  const played = []
+  const tv = await createReceiver({
+    storage: join(dir, 'tv-cast'),
+    port: 0,
+    lanHost: null,
+    node: tvNode,
+    onCommand: async (cmd) => {
+      if (cmd.action === 'load') played.push(cmd.entry.title)
+    }
+  })
+  t.after(async () => {
+    await tv.close()
+    await tvNode.close().catch(() => {})
+    await testnet.destroy()
+    rmSync(dir, { recursive: true, force: true })
+  })
+  const film = await tvNode.publish({ id: ID, title: TITLE }, Readable.from([randomBytes(MiB)]))
+  const magnetUrl = formatWatchUri(await tvNode.findEntry(film.key))
+  // The TV is slow to open the film, and the sender stops the cast meanwhile.
+  const openUri = tvNode.openUri
+  let release
+  const opening = new Promise((resolve) => (release = resolve))
+  tvNode.openUri = async (...args) => {
+    await opening
+    return openUri(...args)
+  }
+  const load = tv.command({ action: 'load', entry: { id: ID, title: TITLE }, magnetUrl })
+  load.catch(() => {})
+  await sleep(200)
+  await tv.command({ action: 'stop' })
+  release()
+  await load.catch(() => {})
+  assert.deepEqual(played, [], 'the player never got the stopped load')
+  assert.equal((await tv.command({ action: 'status' })).status, 'idle')
 })

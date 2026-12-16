@@ -232,7 +232,7 @@ export function createGlobalSearch({
       (a, b) =>
         b.exact - a.exact ||
         b.relays.size - a.relays.size ||
-        (a.entry.title < b.entry.title ? -1 : a.entry.title > b.entry.title ? 1 : 0)
+        (a.entry.title > b.entry.title) - (a.entry.title < b.entry.title)
     )
     return out.slice(0, limit).map(({ key, entry, relays }) => ({
       key,

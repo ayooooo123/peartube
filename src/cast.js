@@ -75,6 +75,9 @@ const STREAM_RESERVE_BYTES = 1024 * 1024 * 1024
 const STREAM_FLOOR_BYTES = 256 * 1024 * 1024
 const DEFAULT_STREAM_BYTES_PER_SEC = 8 * 1024 * 1024
 const EVICT_EVERY_MS = 15_000
+// A load the TV shows no sign of playing for this long ends: no state report from its player and no read of its film.
+// The TV's players and the desktop's video player report at least every 1.2 s, paused too.
+const LOAD_IDLE_MS = 120_000
 
 // Checks how much free flesh the filesystem still has for non-root UIDs before RocksDB gags on ENOSPC.
 function freeDiskBytes(dir) {
@@ -465,7 +468,9 @@ export async function createReceiver({
   // No pairing for senders in the same room: any sender on a LAN link may cast.
   openAuth = false,
   onCommand = null,
-  onChange = null
+  onChange = null,
+  // How long a load lasts that the TV shows no sign of playing.
+  loadIdleMs = LOAD_IDLE_MS
 }) {
   if (!node) throw new Error('A receiver needs a node')
   const identity = loadIdentity(storage, name)
@@ -483,6 +488,7 @@ export async function createReceiver({
   let holders = [] // stops reading from the peers the loaded link names as holding the film
   let loads = 0 // counts loads and stops, so a load that another one or a stop overtook dials no one
   let loadSeq = 0 // the command seq of the load now playing; the player's reports that end it name it
+  let loadSeenAt = 0 // when the TV last showed it plays the current load
   // Wrong pairing codes, counted apart for LAN links and all others: a stranger across the internet cannot lock out
   // pairing in the room.
   const pairFailures = { lan: [], far: [], peers: new Map() }
@@ -586,6 +592,13 @@ export async function createReceiver({
     steering = true
     try {
       const now = Date.now()
+      // A player reading the film, over HTTP or the media session, plays the load.
+      if (activeMedia) {
+        const read = `${activeMedia.servedBytes}:${node.streamProgress?.().get(activeMedia.coreKeyHex)}`
+        if (read !== activeMedia.lastRead) loadSeenAt = now
+        activeMedia.lastRead = read
+      }
+      if (loadSeq && now - loadSeenAt > loadIdleMs) endLoad()
       for (const media of streams.values()) {
         const seconds = Math.max(0.25, (now - media.rateAt) / 1000)
         media.readRate =
@@ -714,10 +727,13 @@ export async function createReceiver({
     return state
   }
 
-  function releaseHolders() {
+  // Ends what the current load reads: the peers its link names as holders (with their busy-relay retries) and its
+  // read-ahead. Every place that ends or replaces the load calls this.
+  function endLoad() {
     for (const leave of holders) leave()
     holders = []
     loadSeq = 0
+    activeMedia = null
   }
 
   // A load that a newer load, a stop or close overtook while it waited goes no further: it must not install its film
@@ -730,8 +746,7 @@ export async function createReceiver({
 
   async function prepareMediaLoad(cmd) {
     const load = ++loads
-    activeMedia = null
-    releaseHolders()
+    endLoad()
     // Bounded as it travels (src/cast-control.js): this entry goes into every later state push.
     const entry = boundedEntry(
       cmd.entry
@@ -848,6 +863,7 @@ export async function createReceiver({
         error: null
       })
       loadSeq = ++commandSeq
+      loadSeenAt = Date.now()
       const fullCmd = {
         seq: loadSeq,
         action: 'load',
@@ -863,9 +879,8 @@ export async function createReceiver({
 
     if (action === 'stop') {
       // Keep seededBlobs downloading & seeding in Corestore so this TV remains a normal swarm peer!
-      activeMedia = null
       loads++
-      releaseHolders()
+      endLoad()
       const fullCmd = { seq: ++commandSeq, action: 'stop' }
       if (onCommand) await onCommand(fullCmd, { updateState, getState: () => state })
       return updateState(idleCastState())
@@ -1103,11 +1118,9 @@ export async function createReceiver({
       // load: it frees the peers read for it and stops reading ahead, and a report for an older load changes nothing.
       // One without `seq`, from an older player, acts as before.
       const ends = Boolean(patch.idle || patch.failed)
-      if (ends && patch.seq != null) {
-        if (Number(patch.seq) !== loadSeq) return state
-        releaseHolders()
-        activeMedia = null
-      }
+      if (patch.seq != null && Number(patch.seq) !== loadSeq) return state
+      loadSeenAt = Date.now()
+      if (ends && patch.seq != null) endLoad()
       if (patch.idle) {
         activeMedia = null
         return updateState(idleCastState())
@@ -1160,8 +1173,7 @@ export async function createReceiver({
       clearInterval(readAheadTimer)
       for (const media of streams.values()) media.window?.range.destroy()
       streams.clear()
-      activeMedia = null
-      releaseHolders()
+      endLoad()
       const prevAd = adHandle
       adHandle = null
       if (prevAd) await Promise.resolve(prevAd.stop?.()).catch(() => {})

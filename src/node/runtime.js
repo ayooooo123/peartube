@@ -5,10 +5,36 @@ import { BLOB_BLOCK_SIZE, HEX64, str } from '../protocol.js'
 // in 10 s windows (src/search.js).
 const ASK_RETRY_MS = 2000
 const ASK_RETRY_MAX_MS = 30_000
+// A holder still busy after this long is not asked again.
+const ASK_RETRY_FOR_MS = 120_000
+// After a cast stops, an outgoing connection to a holder it dialed that opens within this long is closed: leaving a
+// peer cancels no dial already under way or queued. At most this many stopped holders are watched.
+const LEFT_HOLDER_MS = 120_000
+const MAX_LEFT_HOLDERS = 64
 // Answers after which asking again cannot help: the peer does not serve search, or not to this node.
 const FINAL_ASK_ERRORS = new Set(['off', 'bad query', 'This peer does not answer searches'])
 
 export function createNodeRuntime(ctx) {
+  // Holders a stopped cast dialed: peer hex -> until when. One listener serves them all, so a stop leaves no listener
+  // behind, whether the peer is online or not.
+  const leftHolders = new Map()
+  ctx.net.connListeners.add((conn) => {
+    if (!leftHolders.size || !conn.isInitiator || !conn.remotePublicKey) return
+    const hex = b4a.toString(conn.remotePublicKey, 'hex')
+    const until = leftHolders.get(hex)
+    if (until === undefined) return
+    leftHolders.delete(hex)
+    if (until < Date.now() || ctx.net.swarm.peers?.get(hex)?.explicit) return
+    if (ctx.replication.markStrictIfUnscoped(conn, 'search')) conn.destroy()
+  })
+  function leftHolder(hex) {
+    const now = Date.now()
+    for (const [k, until] of leftHolders) if (until < now) leftHolders.delete(k)
+    leftHolders.delete(hex)
+    leftHolders.set(hex, now + LEFT_HOLDER_MS)
+    if (leftHolders.size > MAX_LEFT_HOLDERS) leftHolders.delete(leftHolders.keys().next().value)
+  }
+
   // Tit-for-tat reciprocity: seeders holding cached/published blocks earn wider inflight windows than empty leechers.
   function applyReciprocity(seededBytes, txBytes, rxBytes, contributingPeers) {
     let tier = 'leecher'
@@ -245,6 +271,7 @@ export function createNodeRuntime(ctx) {
     if (!str(keyHex, HEX64) || !str(blobsHex, HEX64)) return () => {}
     const key = b4a.from(keyHex, 'hex')
     if (b4a.equals(key, ctx.net.swarm.keyPair.publicKey)) return () => {}
+    leftHolders.delete(keyHex)
     const isPeer = (conn) =>
       !conn.destroyed && conn.remotePublicKey && b4a.equals(conn.remotePublicKey, key)
     const made = new Set()
@@ -256,9 +283,10 @@ export function createNodeRuntime(ctx) {
       joinPeer(keyHex)
     }
     // A relay answers a few searches per peer each window and refuses the rest as 'busy'; it grants the core only on
-    // an answer, so a busy relay is asked again, less often each time, until it answers, says a final no, or the
-    // cast ends.
+    // an answer, so a busy relay is asked again, less often each time, until it answers, says a final no, the cast
+    // ends, or ASK_RETRY_FOR_MS passes.
     const use = async (conn) => {
+      const giveUpAt = Date.now() + ASK_RETRY_FOR_MS
       for (let wait = ASK_RETRY_MS; ; wait = Math.min(wait * 2, ASK_RETRY_MAX_MS)) {
         const err = await ctx.search.askFile(conn, entry).then(
           () => null,
@@ -266,6 +294,7 @@ export function createNodeRuntime(ctx) {
         )
         if (stopped || conn.destroyed) return
         if (!err || FINAL_ASK_ERRORS.has(err.message)) break
+        if (Date.now() + wait > giveUpAt) return
         await new Promise((resolve) => setTimeout(resolve, wait).unref?.())
         if (stopped || conn.destroyed) return
       }
@@ -298,27 +327,8 @@ export function createNodeRuntime(ctx) {
       made.clear()
       if (!joined) return
       leavePeer(keyHex)
-      // Leaving a peer cancels no dial to it already under way or queued, and that dial still opens a connection with
-      // no scope. Hyperswarm keeps the peer listed while it dials, queues or holds a connection to it, so this waits
-      // for the next outgoing connection to the peer until the peer is gone from the list or joined again.
-      const swarm = ctx.net.swarm
-      const done = () => {
-        ctx.net.connListeners.delete(late)
-        swarm.off('update', check)
-      }
-      const check = () => {
-        const info = swarm.peers?.get(keyHex)
-        if (!info || info.explicit) done()
-      }
-      const late = (conn) => {
-        if (!isPeer(conn) || !conn.isInitiator) return
-        done()
-        if (swarm.peers?.get(keyHex)?.explicit) return
-        if (ctx.replication.markStrictIfUnscoped(conn, 'search')) conn.destroy()
-      }
-      ctx.net.connListeners.add(late)
-      swarm.on('update', check)
-      check()
+      // A dial still under way or queued opens a connection with no scope after this.
+      leftHolder(keyHex)
     }
   }
 

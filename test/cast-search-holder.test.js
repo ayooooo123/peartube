@@ -31,7 +31,7 @@ async function until(fn, label, ms = 60_000) {
 // Only a relay that follows the film's channel holds the film, and it answers global search; it does not announce the
 // film itself, so the TV can find it only through the cast link. The sender found the film with global search, so
 // its link names no channel.
-async function setup(t) {
+async function setup(t, receiverOpts = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'peartube-cast-search-holder-'))
   const testnet = await createTestnet(3)
   const extra = []
@@ -52,7 +52,8 @@ async function setup(t) {
     node: tvNode,
     onCommand: async (cmd) => {
       if (cmd.action === 'load') load = cmd
-    }
+    },
+    ...receiverOpts
   })
   const cast = createCastController({
     storage: join(dir, 'sender-cast'),
@@ -107,6 +108,7 @@ async function setup(t) {
     await beforeCast()
     await cast.castPlay({ receiverId: paired.id, key: opened.entry.key })
     assert.ok(load?.mediaKey, 'the TV took the cast')
+    return paired
   }
 
   // The TV reads the middle 1 MiB of the film within `ms`.
@@ -169,6 +171,62 @@ test('a stop the TV reports for the playing load closes the connection, an older
   tv.reportState({ idle: true, seq: loaded().seq })
   const closed = await until(() => conn.destroyed, 'the close', 10_000).catch(() => false)
   assert.ok(closed, 'the stop of the playing load closed the connection made for it')
+})
+
+test('a newer cast that replaces one still starting closes the connection made for the first', async (t) => {
+  const { sender, cast, castHit, relayConns } = await setup(t)
+  const paired = await castHit()
+  const [conn] = await until(
+    async () => relayConns().length > 0 && relayConns(),
+    'the TV to reach the relay',
+    15_000
+  ).catch(() => [])
+  // Before the TV's player reads anything, the sender casts another film.
+  const other = await sender.publish(
+    { id: 'imdb:tt0000003', title: 'The Next Film' },
+    Readable.from([randomBytes(MiB)])
+  )
+  cast.castPlay({ receiverId: paired.id, key: other.key }).catch(() => {})
+  const closed = await until(() => !conn || conn.destroyed, 'the close', 10_000).catch(() => false)
+  assert.ok(closed, 'the newer cast closed the connection made for the first')
+  assert.ok(conn, 'the first cast read from the relay')
+})
+
+test('a cast the TV shows no sign of playing ends its reading after a while', async (t) => {
+  const { tv, castHit, relayConns, loaded } = await setup(t, { loadIdleMs: 3000 })
+  await castHit()
+  const [conn] = await until(
+    async () => relayConns().length > 0 && relayConns(),
+    'the TV to reach the relay',
+    15_000
+  ).catch(() => [])
+  // While the TV's player reports, the cast goes on.
+  for (let i = 0; i < 10; i++) {
+    tv.reportState({ playing: true, buffering: false, positionMs: i * 500 })
+    await sleep(500)
+  }
+  const kept = Boolean(conn && !conn.destroyed)
+  // Then the TV plays something of its own, which it does not report, and reads nothing of the film.
+  const closed = await until(() => !conn || conn.destroyed, 'the close', 15_000).catch(() => false)
+  assert.ok(closed, 'the cast no one plays closed its connection')
+  assert.ok(kept, 'a cast whose player reports kept its connection')
+  assert.ok(conn && loaded().seq, 'the cast read from the relay')
+})
+
+test('a stop of a cast whose relay is offline leaves no listener behind', async (t) => {
+  const { tvNode, held } = await setup(t)
+  const { entry } = parseUri(held.magnetUrl)
+  const offline = b4a.toString(randomBytes(32), 'hex')
+  const before = tvNode.swarm.listenerCount('update')
+  const stop = tvNode.joinHolder?.(offline, entry)
+  const dialed = tvNode.swarm.peers.has(offline)
+  stop?.()
+  assert.equal(
+    tvNode.swarm.listenerCount('update'),
+    before,
+    'the stop left no listener on the swarm'
+  )
+  assert.ok(dialed, 'the cast dialed the relay it names')
 })
 
 test('a player that fails to start its load closes the connection made for it', async (t) => {

@@ -6,15 +6,16 @@ import { join } from 'node:path'
 import { Readable } from 'node:stream'
 import test from 'node:test'
 import createTestnet from 'hyperdht/testnet.js'
-import { createCastController, createReceiver } from '../src/cast.js'
+import * as castModule from '../src/cast.js'
 import { createNode } from '../src/index.js'
 import { createMediaSessionManager } from '../src/media-session.js'
 
+const { createCastController, createReceiver } = castModule
 const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex')
 const MiB = 1024 * 1024
 
 // A sender casts `bytes` to a TV node; the TV's media sessions are wired as worklet/worker.js wires them.
-async function castToTv(t, bytes, { windowBytes } = {}) {
+async function castToTv(t, bytes, { windowBytes, title = 'Direct Cast' } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'peartube-cast-media-key-'))
   const testnet = await createTestnet(3)
   const sender = await createNode({ storage: join(dir, 'sender'), bootstrap: testnet.bootstrap })
@@ -51,10 +52,7 @@ async function castToTv(t, bytes, { windowBytes } = {}) {
     rmSync(dir, { recursive: true, force: true })
   })
 
-  const published = await sender.publish(
-    { id: 'imdb:tt0088763', title: 'Direct Cast' },
-    Readable.from([bytes])
-  )
+  const published = await sender.publish({ id: 'imdb:tt0088763', title }, Readable.from([bytes]))
   const paired = await cast.pairReceiver({ uri: tv.info().pairingUri })
   await cast.castPlay({ receiverId: paired.id, key: published.key, startPositionMs: 2500 })
 
@@ -82,6 +80,49 @@ test('a cast load names a key the TV reads the film by over its media session, a
   // The cast's read-ahead and trimming follow this byte when no HTTP reader is open.
   assert.ok([...tvNode.streamProgress().values()].includes(bytes.length))
   await media.close(opened.handle)
+})
+
+// The sender's 'cast load link:' line for one cast.
+async function castLogLine(t, opts) {
+  const lines = []
+  const original = console.info
+  console.info = (...args) => lines.push(args.join(' '))
+  t.after(() => (console.info = original))
+  const { load } = await castToTv(t, randomBytes(MiB), opts)
+  console.info = original
+  const line = lines.find((l) => l.startsWith('cast load link:'))
+  assert.ok(line, `no cast load link line in ${JSON.stringify(lines)}`)
+  return { line, load }
+}
+
+test("a cast load logs its link's kind, key prefix and parameter names, never a key", async (t) => {
+  const { line, load } = await castLogLine(t)
+  assert.match(line, /^cast load link: watch [0-9a-f]{8}… params=id,title,/)
+  assert.doesNotMatch(line, /[0-9a-f]{32}/, 'no key, source or peer in the log')
+  assert.ok(!line.includes(load.mediaKey))
+})
+
+test('a film whose title is too long for the wire logs a link that keeps its channel', async (t) => {
+  // 220 CJK characters encode to 1980 bytes of the link. The sender cuts the title to fit the wire's 2048, so the
+  // channel source and kind go out and the wire cuts nothing.
+  const { line } = await castLogLine(t, { title: '鉄'.repeat(220) })
+  assert.match(line, /^cast load link: watch [0-9a-f]{8}… params=id,title,sha256,source,kind$/)
+})
+
+test('the logged link tells a channel source from relay peer hints, and a stream from both', () => {
+  const { describeCastLink } = castModule
+  assert.equal(typeof describeCastLink, 'function', 'src/cast.js exports describeCastLink')
+  const key = 'ab'.repeat(32)
+  const peer = 'cd'.repeat(32)
+  assert.equal(
+    describeCastLink(`peartube://watch/${key}:0:2:0:9?id=x&title=y&source=${peer}&kind=channel`),
+    'watch abababab… params=id,title,source,kind'
+  )
+  assert.equal(
+    describeCastLink(`peartube://watch/${key}:0:2:0:9?id=x&title=y&peers=${peer},${key}`),
+    'watch abababab… params=id,title,peers(2)'
+  )
+  assert.equal(describeCastLink('http://10.0.0.5:8174/v1/blob?key=secret'), 'http stream')
 })
 
 test('a cast read over the media session downloads one window ahead, never to the end of the film', async (t) => {

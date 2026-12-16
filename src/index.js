@@ -114,6 +114,9 @@ async function openNode(
     keyPair = null,
     // Set by the apps' worklet (worklet/worker.js): small request windows for phones' UDP buffers.
     worklet: isWorklet = false,
+    // False where the host never suspends the node (the Android TV receiver): it may run RocksDB jobs of minutes,
+    // which a phone's suspend (5 s on iOS) would wait for.
+    suspendable = true,
     metaSources = [],
     p2pOnlyMetadata = false,
     seedFullMetadata = false,
@@ -158,6 +161,7 @@ async function openNode(
     announceCache,
     keyPair,
     worklet: isWorklet,
+    suspendable,
     metaSources,
     p2pOnlyMetadata,
     seedFullMetadata,

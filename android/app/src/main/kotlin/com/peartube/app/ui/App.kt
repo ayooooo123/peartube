@@ -106,6 +106,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.peartube.app.AppModel
+import com.peartube.app.BottomCompanion
 import com.peartube.app.ERROR_BANNER_AUTO_DISMISS_MS
 import com.peartube.app.MainActivity
 import com.peartube.app.NOTICE_BANNER_AUTO_DISMISS_MS
@@ -114,6 +115,7 @@ import com.peartube.app.Screen
 import com.peartube.app.Status
 import com.peartube.app.DiscoverTab
 import com.peartube.app.VideoDisplayMode
+import com.peartube.app.bottomCompanion
 import com.peartube.app.findFragmentActivity
 import com.peartube.app.player.PlayerHost
 import kotlinx.coroutines.delay
@@ -129,9 +131,17 @@ fun App(model: AppModel, player: PlayerHost) {
     val lastCastSession by model.lastCastSession.collectAsState()
     val ccStatus by model.chromecastStatus.collectAsState()
     val lanTvSession by model.lanTvSession.collectAsState()
-    val hasCastRemote = cast.session != null || (castReconnecting && lastCastSession != null) || ccStatus.active ||
-        lanTvSession != null
+    val lanTvReach by model.lanTvReach.collectAsState()
     val musicState by model.musicState.collectAsState()
+    val companion = bottomCompanion(
+        p2pSession = cast.session,
+        castReconnecting = castReconnecting,
+        lastCastSession = lastCastSession,
+        chromecast = ccStatus,
+        lanTvSession = lanTvSession,
+        lanTvUnreachable = lanTvReach.unreachable,
+        music = musicState,
+    )
     val activeVideo by model.activeVideo.collectAsState()
     val isVideoPlaying by model.isVideoPlaying.collectAsState()
     val videoMode by model.videoMode.collectAsState()
@@ -416,7 +426,7 @@ fun App(model: AppModel, player: PlayerHost) {
                                             AutoAcquireToastBar(model)
                                         }
 
-                                        val liveMusicProgress = if (musicState.hasQueue) {
+                                        val liveMusicProgress = if (companion == BottomCompanion.Music) {
                                             musicState.durationMs?.takeIf { it > 0L }
                                                 ?.let { (musicState.positionMs.toFloat() / it).coerceIn(0f, 1f) }
                                         } else {
@@ -428,8 +438,8 @@ fun App(model: AppModel, player: PlayerHost) {
                                             expanded = navExpanded,
                                             onExpandedChange = { navExpanded = it },
                                             musicProgress = liveMusicProgress,
-                                            menuBadgeActive = hasCastRemote || activeTransferCount > 0,
-                                            hasCast = hasCastRemote,
+                                            menuBadgeActive = companion is BottomCompanion.Cast || activeTransferCount > 0,
+                                            companion = companion,
                                             peerCount = (status?.routes?.totalPeers ?: 0L).toInt(),
                                             onSelect = { model.selectRoom(it) },
                                             onOpenMusicFull = { model.pushScreen(Screen.MusicPlayerFull) },
@@ -453,7 +463,7 @@ fun App(model: AppModel, player: PlayerHost) {
                                             onOpenAlbum = { model.pushScreen(Screen.AlbumDetail(it)) },
                                         )
                                     }
-                                    FloatingStatusStack(model, musicState.hasQueue, onOpenFull = { model.pushScreen(Screen.MusicPlayerFull) }, onHeightChanged = { statusStackPx[current] = it })
+                                    FloatingStatusStack(model, companion, onOpenFull = { model.pushScreen(Screen.MusicPlayerFull) }, onHeightChanged = { statusStackPx[current] = it })
                                 }
                             }
                             is Screen.ArtistDetail -> {
@@ -466,7 +476,7 @@ fun App(model: AppModel, player: PlayerHost) {
                                             onOpenAlbum = { model.pushScreen(Screen.AlbumDetail(it)) },
                                         )
                                     }
-                                    FloatingStatusStack(model, musicState.hasQueue, onOpenFull = { model.pushScreen(Screen.MusicPlayerFull) }, onHeightChanged = { statusStackPx[current] = it })
+                                    FloatingStatusStack(model, companion, onOpenFull = { model.pushScreen(Screen.MusicPlayerFull) }, onHeightChanged = { statusStackPx[current] = it })
                                 }
                             }
                             is Screen.ExternalArtistDetail -> {
@@ -488,7 +498,7 @@ fun App(model: AppModel, player: PlayerHost) {
                                             },
                                         )
                                     }
-                                    FloatingStatusStack(model, musicState.hasQueue, onOpenFull = { model.pushScreen(Screen.MusicPlayerFull) }, onHeightChanged = { statusStackPx[current] = it })
+                                    FloatingStatusStack(model, companion, onOpenFull = { model.pushScreen(Screen.MusicPlayerFull) }, onHeightChanged = { statusStackPx[current] = it })
                                 }
                             }
                             is Screen.ExternalAlbumDetail -> {
@@ -507,7 +517,7 @@ fun App(model: AppModel, player: PlayerHost) {
                                             },
                                         )
                                     }
-                                    FloatingStatusStack(model, musicState.hasQueue, onOpenFull = { model.pushScreen(Screen.MusicPlayerFull) }, onHeightChanged = { statusStackPx[current] = it })
+                                    FloatingStatusStack(model, companion, onOpenFull = { model.pushScreen(Screen.MusicPlayerFull) }, onHeightChanged = { statusStackPx[current] = it })
                                 }
                             }
                             is Screen.TitleDetail -> {
@@ -519,7 +529,7 @@ fun App(model: AppModel, player: PlayerHost) {
                                             onBack = { model.popScreen() },
                                         )
                                     }
-                                    FloatingStatusStack(model, musicState.hasQueue, onOpenFull = { model.pushScreen(Screen.MusicPlayerFull) }, onHeightChanged = { statusStackPx[current] = it })
+                                    FloatingStatusStack(model, companion, onOpenFull = { model.pushScreen(Screen.MusicPlayerFull) }, onHeightChanged = { statusStackPx[current] = it })
                                 }
                             }
                             is Screen.ShelfDetail -> {
@@ -531,7 +541,7 @@ fun App(model: AppModel, player: PlayerHost) {
                                             onBack = { model.popScreen() },
                                         )
                                     }
-                                    FloatingStatusStack(model, musicState.hasQueue, onOpenFull = { model.pushScreen(Screen.MusicPlayerFull) }, onHeightChanged = { statusStackPx[current] = it })
+                                    FloatingStatusStack(model, companion, onOpenFull = { model.pushScreen(Screen.MusicPlayerFull) }, onHeightChanged = { statusStackPx[current] = it })
                                 }
                             }
                             is Screen.SoulseekBrowser -> {
@@ -543,7 +553,7 @@ fun App(model: AppModel, player: PlayerHost) {
                                             onBack = { model.popScreen() },
                                         )
                                     }
-                                    FloatingStatusStack(model, musicState.hasQueue, onOpenFull = { model.pushScreen(Screen.MusicPlayerFull) }, onHeightChanged = { statusStackPx[current] = it })
+                                    FloatingStatusStack(model, companion, onOpenFull = { model.pushScreen(Screen.MusicPlayerFull) }, onHeightChanged = { statusStackPx[current] = it })
                                 }
                             }
                             is Screen.ExternalVideo -> {
@@ -557,7 +567,7 @@ fun App(model: AppModel, player: PlayerHost) {
                                             onBack = { model.popScreen() },
                                         )
                                     }
-                                    FloatingStatusStack(model, musicState.hasQueue, onOpenFull = { model.pushScreen(Screen.MusicPlayerFull) }, onHeightChanged = { statusStackPx[current] = it })
+                                    FloatingStatusStack(model, companion, onOpenFull = { model.pushScreen(Screen.MusicPlayerFull) }, onHeightChanged = { statusStackPx[current] = it })
                                 }
                             }
                             is Screen.CreatorChannel -> {
@@ -572,7 +582,7 @@ fun App(model: AppModel, player: PlayerHost) {
                                             onBack = { model.popScreen() },
                                         )
                                     }
-                                    FloatingStatusStack(model, musicState.hasQueue, onOpenFull = { model.pushScreen(Screen.MusicPlayerFull) }, onHeightChanged = { statusStackPx[current] = it })
+                                    FloatingStatusStack(model, companion, onOpenFull = { model.pushScreen(Screen.MusicPlayerFull) }, onHeightChanged = { statusStackPx[current] = it })
                                 }
                             }
                             is Screen.CatalogShelfBrowse -> {
@@ -588,7 +598,7 @@ fun App(model: AppModel, player: PlayerHost) {
                                             onBack = { model.popScreen() },
                                         )
                                     }
-                                    FloatingStatusStack(model, musicState.hasQueue, onOpenFull = { model.pushScreen(Screen.MusicPlayerFull) }, onHeightChanged = { statusStackPx[current] = it })
+                                    FloatingStatusStack(model, companion, onOpenFull = { model.pushScreen(Screen.MusicPlayerFull) }, onHeightChanged = { statusStackPx[current] = it })
                                 }
                             }
                             Screen.MusicPlayerFull -> Box(Modifier.fillMaxSize().background(Bg))
@@ -603,7 +613,7 @@ fun App(model: AppModel, player: PlayerHost) {
                                             onOpenArtist = { model.pushScreen(Screen.ArtistDetail(it)) },
                                         )
                                     }
-                                    FloatingStatusStack(model, musicState.hasQueue, onOpenFull = { model.pushScreen(Screen.MusicPlayerFull) }, onHeightChanged = { statusStackPx[current] = it })
+                                    FloatingStatusStack(model, companion, onOpenFull = { model.pushScreen(Screen.MusicPlayerFull) }, onHeightChanged = { statusStackPx[current] = it })
                                 }
                             }
                             Screen.Network -> {
@@ -614,7 +624,7 @@ fun App(model: AppModel, player: PlayerHost) {
                                             onBack = { model.popScreen() },
                                         )
                                     }
-                                    FloatingStatusStack(model, musicState.hasQueue, onOpenFull = { model.pushScreen(Screen.MusicPlayerFull) }, onHeightChanged = { statusStackPx[current] = it })
+                                    FloatingStatusStack(model, companion, onOpenFull = { model.pushScreen(Screen.MusicPlayerFull) }, onHeightChanged = { statusStackPx[current] = it })
                                 }
                             }
                             Screen.Settings -> SettingsScreen(model)
@@ -812,7 +822,7 @@ fun App(model: AppModel, player: PlayerHost) {
                 playbackActive = musicState.playing ||
                     isVideoPlaying ||
                     (currentVideo != null && videoMode != VideoDisplayMode.Closed) ||
-                    hasCastRemote ||
+                    companion is BottomCompanion.Cast ||
                     activeTransferCount > 0,
                 vaultError = vaultError,
                 onUnlock = {
@@ -829,6 +839,7 @@ fun App(model: AppModel, player: PlayerHost) {
         if (showHood) {
             UnderTheHoodSheet(
                 model = model,
+                companion = companion,
                 onClose = { showHood = false },
                 onOpenNetwork = {
                     showHood = false
@@ -1188,25 +1199,16 @@ internal fun miniPlayerBottomClearance(mainDockRow: Dp?, statusStack: Dp): Dp =
 @Composable
 private fun FloatingStatusStack(
     model: AppModel,
-    hasMusicQueue: Boolean,
+    companion: BottomCompanion,
     onOpenFull: () -> Unit,
     onHeightChanged: (Int) -> Unit,
 ) {
-    val cast by model.cast.collectAsState()
-    val castReconnecting by model.castReconnecting.collectAsState()
-    val lastCastSession by model.lastCastSession.collectAsState()
-    val ccStatus by model.chromecastStatus.collectAsState()
-    val lanTvSession by model.lanTvSession.collectAsState()
-    // A connected LAN TV remote counts too: casting to a LAN TV closes the TVs sheet, and this bar is the way back.
-    val hasCastRemote = cast.session != null || (castReconnecting && lastCastSession != null) || ccStatus.active ||
-        lanTvSession != null
-
     Column(Modifier.fillMaxWidth().onSizeChanged { onHeightChanged(it.height) }) {
         AutoAcquireToastBar(model)
-        if (hasCastRemote) {
-            CastRemoteBar(model)
-        } else if (hasMusicQueue) {
-            MiniPlayerDock(model, onOpenFull = onOpenFull)
+        when (companion) {
+            is BottomCompanion.Cast -> CastRemoteBar(model, companion)
+            BottomCompanion.Music -> MiniPlayerDock(model, onOpenFull = onOpenFull)
+            BottomCompanion.None -> Unit
         }
     }
 }

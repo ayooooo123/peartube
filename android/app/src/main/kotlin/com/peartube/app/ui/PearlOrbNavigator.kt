@@ -87,7 +87,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.peartube.app.AppModel
+import com.peartube.app.BottomCompanion
 import com.peartube.app.Room
+import com.peartube.app.lanTvBarStatus
 import com.peartube.shared.clock
 import kotlinx.coroutines.launch
 import org.json.JSONObject
@@ -122,7 +124,7 @@ fun PearlOrbNavigator(
     onExpandedChange: (Boolean) -> Unit,
     musicProgress: Float?,
     menuBadgeActive: Boolean,
-    hasCast: Boolean,
+    companion: BottomCompanion,
     peerCount: Int,
     onSelect: (Room) -> Unit,
     onOpenMusicFull: () -> Unit,
@@ -140,7 +142,7 @@ fun PearlOrbNavigator(
             onExpandedChange = onExpandedChange,
             musicProgress = musicProgress,
             menuBadgeActive = menuBadgeActive,
-            hasCast = hasCast,
+            companion = companion,
             peerCount = peerCount,
             onSelect = onSelect,
             onOpenMusicFull = onOpenMusicFull,
@@ -157,7 +159,7 @@ fun PearlOrbNavigator(
             onExpandedChange = onExpandedChange,
             musicProgress = musicProgress,
             menuBadgeActive = menuBadgeActive,
-            hasCast = hasCast,
+            companion = companion,
             peerCount = peerCount,
             onSelect = onSelect,
             onOpenMusicFull = onOpenMusicFull,
@@ -174,7 +176,7 @@ fun PearlOrbNavigator(
             onExpandedChange = onExpandedChange,
             musicProgress = musicProgress,
             menuBadgeActive = menuBadgeActive,
-            hasCast = hasCast,
+            companion = companion,
             peerCount = peerCount,
             onSelect = onSelect,
             onOpenMusicFull = onOpenMusicFull,
@@ -198,7 +200,7 @@ private fun OpticalLoupeNavigator(
     onExpandedChange: (Boolean) -> Unit,
     musicProgress: Float?,
     menuBadgeActive: Boolean,
-    hasCast: Boolean,
+    companion: BottomCompanion,
     peerCount: Int,
     onSelect: (Room) -> Unit,
     onOpenMusicFull: () -> Unit,
@@ -208,9 +210,8 @@ private fun OpticalLoupeNavigator(
     onOpenSettings: () -> Unit,
     onHeightChanged: (Int) -> Unit,
 ) {
-    val musicState by model.musicState.collectAsState()
-    val hasMusic = musicState.hasQueue && musicState.currentTrack != null
-    val hasLiveCompanion = hasMusic || hasCast
+    val hasCast = companion is BottomCompanion.Cast
+    val hasLiveCompanion = companion != BottomCompanion.None
     val haptics = LocalHapticFeedback.current
     val density = LocalDensity.current
 
@@ -234,11 +235,11 @@ private fun OpticalLoupeNavigator(
         scrubIndex = null
     }
 
-    LaunchedEffect(hasLiveCompanion, expanded) {
-        if (!hasLiveCompanion || expanded) {
-            loupeUnfurled = false
-            scrubIndex = null
-        }
+    // The loupe folds back whenever the companion comes or goes, the menu opens or closes, or the room changes from
+    // anywhere (search toggle, Back to Home, a deep link), the same as picking a room in the loupe does.
+    LaunchedEffect(hasLiveCompanion, expanded, current) {
+        loupeUnfurled = false
+        scrubIndex = null
     }
 
     val highlightIdx = scrubIndex ?: currentIndex
@@ -317,10 +318,12 @@ private fun OpticalLoupeNavigator(
                 }
             }
 
-            // Main Row: Floating Optical Capsule + Detached 48dp Circular P2P Utility Puck
+            // Main Row: Floating Optical Capsule + Detached 48dp Circular P2P Utility Puck.
+            // Fixed at the fused height, so the 56 <-> 60dp capsule spring never moves the reported content inset.
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .height(60.dp)
                     .onSizeChanged { if (it.height > 0) onHeightChanged(it.height) },
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -332,10 +335,10 @@ private fun OpticalLoupeNavigator(
                     label = "loupeHeight",
                 )
                 val capsuleShape = RoundedCornerShape(30.dp)
-                val rimAccent = when {
-                    hasCast -> Accent.copy(alpha = 0.36f)
-                    hasMusic -> BrandHover.copy(alpha = 0.34f)
-                    else -> FloatEdge
+                val rimAccent = when (companion) {
+                    is BottomCompanion.Cast -> Accent.copy(alpha = 0.36f)
+                    BottomCompanion.Music -> BrandHover.copy(alpha = 0.34f)
+                    BottomCompanion.None -> FloatEdge
                 }
 
                 Box(
@@ -489,17 +492,19 @@ private fun OpticalLoupeNavigator(
                                 }
                                 Spacer(Modifier.width(6.dp))
                                 Box(Modifier.width(0.5.dp).height(26.dp).background(ListDivider))
-                                if (hasCast) {
-                                    FusedIslandCastStrip(
+                                when (companion) {
+                                    is BottomCompanion.Cast -> FusedIslandCastStrip(
                                         model = model,
+                                        cast = companion,
                                         modifier = Modifier.weight(1f).fillMaxHeight(),
                                     )
-                                } else if (hasMusic) {
-                                    FusedIslandMiniPlayer(
+                                    BottomCompanion.Music -> FusedIslandMiniPlayer(
                                         model = model,
                                         onOpenFull = onOpenMusicFull,
                                         modifier = Modifier.weight(1f).fillMaxHeight(),
                                     )
+                                    // showFullRooms is true without a companion, so this branch never draws.
+                                    BottomCompanion.None -> Unit
                                 }
                             }
                         }
@@ -534,7 +539,7 @@ private fun OpticalLoupeNavigator(
                             radius = size.minDimension / 2f - sw,
                             style = Stroke(width = sw),
                         )
-                        val prog = if (hasCast) null else musicProgress
+                        val prog = musicProgress
                         if (!expanded && prog != null && prog > 0f) {
                             drawArc(
                                 color = Brand,
@@ -571,7 +576,7 @@ private fun HiFiMonolithNavigator(
     onExpandedChange: (Boolean) -> Unit,
     musicProgress: Float?,
     menuBadgeActive: Boolean,
-    hasCast: Boolean,
+    companion: BottomCompanion,
     peerCount: Int,
     onSelect: (Room) -> Unit,
     onOpenMusicFull: () -> Unit,
@@ -582,21 +587,8 @@ private fun HiFiMonolithNavigator(
     onHeightChanged: (Int) -> Unit,
 ) {
     val musicState by model.musicState.collectAsState()
-    val castState by model.cast.collectAsState()
-    val ccStatus by model.chromecastStatus.collectAsState()
-    val hasMusic = musicState.hasQueue && musicState.currentTrack != null
-    val hasLiveCompanion = hasMusic || hasCast
-    val castProgress = remember(castState, ccStatus) {
-        val session = castState.session
-        if (session != null) {
-            val dur = session.state.durationMs ?: 0L
-            if (dur > 0L) (session.state.positionMs.toFloat() / dur.toFloat()).coerceIn(0f, 1f) else 0f
-        } else if (ccStatus.active && ccStatus.duration > 0.0) {
-            (ccStatus.currentTime / ccStatus.duration).toFloat().coerceIn(0f, 1f)
-        } else {
-            0f
-        }
-    }
+    val hasCast = companion is BottomCompanion.Cast
+    val hasLiveCompanion = companion != BottomCompanion.None
     val haptics = LocalHapticFeedback.current
     val density = LocalDensity.current
 
@@ -664,7 +656,7 @@ private fun HiFiMonolithNavigator(
                 .fillMaxWidth()
                 .navigationBarsPadding()
                 .padding(horizontal = 10.dp, vertical = 10.dp)
-                .onSizeChanged { if (it.height > 0 && !expanded) onHeightChanged(it.height) }
+                .onSizeChanged { if (it.height > 0) onHeightChanged(it.height) }
                 .shadow(24.dp, monolithShape)
                 .cardSurface(monolithShape)
                 .border(StrokeHairline, FloatEdge, monolithShape)
@@ -749,22 +741,25 @@ private fun HiFiMonolithNavigator(
                             .height(48.dp)
                             .padding(horizontal = 4.dp),
                     ) {
-                        if (hasCast) {
-                            FusedIslandCastStrip(
+                        when (companion) {
+                            is BottomCompanion.Cast -> FusedIslandCastStrip(
                                 model = model,
+                                cast = companion,
+                                showBottomBar = false,
                                 modifier = Modifier.fillMaxSize(),
                             )
-                        } else if (hasMusic) {
-                            FusedIslandMiniPlayer(
+                            BottomCompanion.Music -> FusedIslandMiniPlayer(
                                 model = model,
                                 onOpenFull = onOpenMusicFull,
                                 showBottomBar = false,
                                 modifier = Modifier.fillMaxSize(),
                             )
+                            BottomCompanion.None -> Unit
                         }
                     }
 
-                    if (hasCast) {
+                    if (companion is BottomCompanion.Cast) {
+                        val filled = castProgress(companion)
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -779,11 +774,11 @@ private fun HiFiMonolithNavigator(
                                     .clip(PillShape)
                                     .background(Accent.copy(alpha = 0.22f)),
                             ) {
-                                if (castProgress > 0f) {
+                                if (filled > 0f) {
                                     Box(
                                         modifier = Modifier
                                             .fillMaxHeight()
-                                            .fillMaxWidth(castProgress.coerceIn(0f, 1f))
+                                            .fillMaxWidth(filled)
                                             .clip(PillShape)
                                             .background(Accent),
                                     )
@@ -805,7 +800,7 @@ private fun HiFiMonolithNavigator(
                                 .padding(horizontal = 12.dp)
                                 .onSizeChanged { if (it.width > 0) grooveWidthPx = it.width }
                                 .pointerInput(durationMs) {
-                                    if (!hasMusic || durationMs <= 0L) return@pointerInput
+                                    if (durationMs <= 0L) return@pointerInput
                                     var lastStep = -1
                                     detectHorizontalDragGestures(
                                         onDragStart = { offset ->
@@ -948,8 +943,7 @@ private fun HiFiMonolithNavigator(
                     }
                 }
 
-                // Tucked spinning-art jewel (or Cast untuck badge when casting without music!) OR Utility toggle button
-                val track = musicState.currentTrack
+                // Tucked spinning-art jewel (or Cast untuck badge) beside the Utility toggle, which always stays reachable
                 if (hasLiveCompanion && mediaTucked) {
                     Box(
                         modifier = Modifier
@@ -960,6 +954,7 @@ private fun HiFiMonolithNavigator(
                             .tactilePress { mediaTucked = false },
                         contentAlignment = Alignment.Center,
                     ) {
+                        val track = musicState.currentTrack
                         if (hasCast) {
                             Icon(CastConnectedIcon, null, tint = Accent, modifier = Modifier.size(20.dp))
                         } else if (track != null) {
@@ -974,28 +969,25 @@ private fun HiFiMonolithNavigator(
                                 fontSize = 10.sp,
                                 modifier = Modifier.size(34.dp),
                             )
-                        } else {
-                            Icon(CastConnectedIcon, null, tint = Accent, modifier = Modifier.size(20.dp))
                         }
                     }
-                } else {
-                    Box(
-                        modifier = Modifier
-                            .size(44.dp)
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(if (expanded) Pearl else CardElevated)
-                            .testTag(ContractIds.navMenu)
-                            .semantics { contentDescription = "More controls" }
-                            .tactilePress { onExpandedChange(!expanded) },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(
-                            imageVector = if (expanded) CloseIcon else MoreVertIcon,
-                            contentDescription = null,
-                            tint = if (expanded) PearlInk else Ink,
-                            modifier = Modifier.size(19.dp),
-                        )
-                    }
+                }
+                Box(
+                    modifier = Modifier
+                        .size(44.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(if (expanded) Pearl else CardElevated)
+                        .testTag(ContractIds.navMenu)
+                        .semantics { contentDescription = "More controls" }
+                        .tactilePress { onExpandedChange(!expanded) },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = if (expanded) CloseIcon else MoreVertIcon,
+                        contentDescription = null,
+                        tint = if (expanded) PearlInk else Ink,
+                        modifier = Modifier.size(19.dp),
+                    )
                 }
             }
         }
@@ -1014,7 +1006,7 @@ private fun KineticPendulumNavigator(
     onExpandedChange: (Boolean) -> Unit,
     musicProgress: Float?,
     menuBadgeActive: Boolean,
-    hasCast: Boolean,
+    companion: BottomCompanion,
     peerCount: Int,
     onSelect: (Room) -> Unit,
     onOpenMusicFull: () -> Unit,
@@ -1024,8 +1016,7 @@ private fun KineticPendulumNavigator(
     onHeightChanged: (Int) -> Unit,
 ) {
     val musicState by model.musicState.collectAsState()
-    val hasMusic = musicState.hasQueue && musicState.currentTrack != null
-    val hasLiveCompanion = hasMusic || hasCast
+    val hasCast = companion is BottomCompanion.Cast
     val onRight = NavbarLabState.pendulumOnRight
 
     val currentIndex = when (current) {
@@ -1140,7 +1131,7 @@ private fun KineticPendulumNavigator(
 
             // Resting Minimal Corner Anchor OR Art Jewel + Ribbon
             val anchorShape = PillShape
-            if (!hasLiveCompanion) {
+            if (companion == BottomCompanion.None) {
                 // Ultra-minimal 54dp corner pill (~82% of bottom edge remains open!)
                 Row(
                     modifier = Modifier
@@ -1190,33 +1181,8 @@ private fun KineticPendulumNavigator(
             } else {
                 // Playing or casting state: Asymmetric Jewel + compact Ribbon (~72% max width)
                 val track = musicState.currentTrack
-                val castState by model.cast.collectAsState()
-                val castReconnecting by model.castReconnecting.collectAsState()
-                val lastCastSession by model.lastCastSession.collectAsState()
-                val ccStatus by model.chromecastStatus.collectAsState()
-                val isCc = castState.session == null && ccStatus.active
-                val castSession = if (isCc) null else (castState.session ?: lastCastSession.takeIf { castReconnecting })
-                val castReceiverName = if (isCc) {
-                    ccStatus.device?.name.orEmpty().ifBlank { "Chromecast" }
-                } else {
-                    castSession?.receiverName.orEmpty().ifBlank { "TV" }
-                }
-                val castTitle = if (isCc) {
-                    ccStatus.title.ifBlank { castReceiverName }
-                } else {
-                    castSession?.state?.entry?.title?.ifBlank { castReceiverName } ?: castReceiverName
-                }
-                val castPlaying = if (isCc) {
-                    ccStatus.playerState.equals("PLAYING", ignoreCase = true) ||
-                        ccStatus.playerState.equals("BUFFERING", ignoreCase = true)
-                } else {
-                    castSession?.state?.playing == true
-                }
-                val castSubtitle = when {
-                    !isCc && castState.session == null && castReconnecting -> "Reconnecting…"
-                    castPlaying -> "Casting to $castReceiverName"
-                    else -> "Paused on $castReceiverName"
-                }
+                val castView = (companion as? BottomCompanion.Cast)?.let(::castStripView)
+                val openCompanion = if (castView != null) onOpenCast else onOpenMusicFull
                 Row(
                     modifier = Modifier
                         .widthIn(max = 290.dp)
@@ -1257,27 +1223,25 @@ private fun KineticPendulumNavigator(
                     Box(
                         modifier = Modifier
                             .size(42.dp)
-                            .tactilePress {
-                                if (hasCast) onOpenCast() else if (hasMusic) onOpenMusicFull() else onOpenCast()
-                            },
+                            .tactilePress { openCompanion() },
                         contentAlignment = Alignment.Center,
                     ) {
-                        if (hasCast) {
+                        if (castView != null) {
                             Box(
                                 modifier = Modifier
                                     .size(34.dp)
                                     .clip(RoundedCornerShape(8.dp))
-                                    .background(Accent.copy(alpha = 0.16f)),
+                                    .background(castView.tint.copy(alpha = 0.16f)),
                                 contentAlignment = Alignment.Center,
                             ) {
                                 Icon(
-                                    imageVector = if (isCc) CastIcon else TvIcon,
+                                    imageVector = castView.icon,
                                     contentDescription = null,
-                                    tint = Accent,
+                                    tint = castView.tint,
                                     modifier = Modifier.size(18.dp),
                                 )
                             }
-                        } else if (hasMusic && track != null) {
+                        } else if (track != null) {
                             AlbumSleeve(
                                 hue = track.hue,
                                 seed = track.seed,
@@ -1304,8 +1268,6 @@ private fun KineticPendulumNavigator(
                                     )
                                 }
                             }
-                        } else {
-                            Icon(TvIcon, null, tint = Accent, modifier = Modifier.size(20.dp))
                         }
                     }
 
@@ -1313,10 +1275,10 @@ private fun KineticPendulumNavigator(
                     Column(
                         modifier = Modifier
                             .weight(1f)
-                            .clickable { if (hasCast) onOpenCast() else if (hasMusic) onOpenMusicFull() else onOpenCast() },
+                            .clickable { openCompanion() },
                     ) {
                         Text(
-                            text = if (hasCast) castTitle else (track?.title ?: "Casting"),
+                            text = castView?.title ?: track?.title.orEmpty(),
                             color = Ink,
                             fontSize = 12.5.sp,
                             fontWeight = FontWeight.SemiBold,
@@ -1324,29 +1286,23 @@ private fun KineticPendulumNavigator(
                             overflow = TextOverflow.Ellipsis,
                         )
                         Text(
-                            text = if (hasCast) castSubtitle else (track?.artist?.ifBlank { track.album } ?: "Live TV"),
-                            color = if (hasCast) Accent else Dim,
+                            text = castView?.subtitle ?: track?.artist?.ifBlank { track.album }.orEmpty(),
+                            color = castView?.tint ?: Dim,
                             fontSize = 10.5.sp,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
-                    if (hasCast) {
+                    if (castView != null) {
                         CompactCinemaIcon(
-                            icon = if (castPlaying) PauseIcon else PlayIcon,
-                            description = if (castPlaying) "Pause" else "Play",
+                            icon = if (castView.playing) PauseIcon else PlayIcon,
+                            description = if (castView.playing) "Pause" else "Play",
                             tint = Pearl,
                             size = 34.dp,
                             iconSize = 19.dp,
-                            onClick = {
-                                if (isCc) {
-                                    model.controlChromecast(if (castPlaying) "pause" else "play")
-                                } else {
-                                    model.sendCastControl(JSONObject().put("action", "togglePlay"))
-                                }
-                            },
+                            onClick = { model.toggleCastPlay(castView) },
                         )
-                    } else if (hasMusic) {
+                    } else {
                         CompactCinemaIcon(
                             icon = if (musicState.playing) PauseIcon else PlayIcon,
                             description = if (musicState.playing) "Pause" else "Play",
@@ -1675,107 +1631,172 @@ private fun FusedIslandMiniPlayer(
     }
 }
 
+/** What a navigator draws for a live cast. Every cast backend maps here, so a fused bar never has an empty body. */
+private class CastStripView(
+    val cast: BottomCompanion.Cast,
+    val title: String,
+    val subtitle: String,
+    val tint: Color,
+    val icon: ImageVector,
+    val playing: Boolean,
+    val closeDescription: String,
+)
+
+private fun castStripView(cast: BottomCompanion.Cast): CastStripView {
+    val receiver = cast.receiverName
+    return when (cast) {
+        is BottomCompanion.P2pCast -> {
+            val state = cast.session.state
+            CastStripView(
+                cast = cast,
+                title = state.entry?.title?.ifBlank { receiver } ?: receiver,
+                subtitle = when {
+                    cast.reconnecting -> "Reconnecting…"
+                    state.playing -> "Casting to $receiver"
+                    else -> "Paused on $receiver"
+                },
+                tint = if (cast.reconnecting) Warn else Accent,
+                icon = TvIcon,
+                playing = state.playing,
+                closeDescription = "Stop casting",
+            )
+        }
+        is BottomCompanion.Chromecast -> {
+            val playing = cast.status.playerState.equals("PLAYING", ignoreCase = true) ||
+                cast.status.playerState.equals("BUFFERING", ignoreCase = true)
+            CastStripView(
+                cast = cast,
+                title = cast.status.title.ifBlank { receiver },
+                subtitle = if (playing) "Casting to $receiver" else "Paused on $receiver",
+                tint = Accent,
+                icon = CastIcon,
+                playing = playing,
+                closeDescription = "Stop casting",
+            )
+        }
+        // Same title, status line and actions as the LAN branch of CastRemoteBar.
+        is BottomCompanion.LanTv -> {
+            val status = lanTvBarStatus(cast.session, cast.unreachable)
+            CastStripView(
+                cast = cast,
+                title = cast.session.title.ifBlank { receiver },
+                subtitle = status.text,
+                tint = status.tone.color(),
+                icon = TvIcon,
+                playing = cast.session.playing,
+                closeDescription = "Disconnect remote",
+            )
+        }
+    }
+}
+
+private fun castProgress(cast: BottomCompanion.Cast): Float {
+    val (positionMs, durationMs) = when (cast) {
+        is BottomCompanion.P2pCast -> cast.session.state.positionMs to (cast.session.state.durationMs ?: 0L)
+        is BottomCompanion.Chromecast -> (cast.status.currentTime * 1000.0).toLong() to (cast.status.duration * 1000.0).toLong()
+        is BottomCompanion.LanTv -> cast.session.positionMs to cast.session.durationMs
+    }
+    return if (durationMs > 0L) (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f) else 0f
+}
+
+private fun AppModel.toggleCastPlay(view: CastStripView) {
+    when (view.cast) {
+        is BottomCompanion.P2pCast -> sendCastControl(JSONObject().put("action", "togglePlay"))
+        is BottomCompanion.Chromecast -> controlChromecast(if (view.playing) "pause" else "play")
+        is BottomCompanion.LanTv -> controlLanTv("togglePlay")
+    }
+}
+
+private fun AppModel.closeCast(cast: BottomCompanion.Cast) {
+    when (cast) {
+        is BottomCompanion.P2pCast -> stopCasting()
+        is BottomCompanion.Chromecast -> stopChromecast()
+        is BottomCompanion.LanTv -> disconnectLanTv()
+    }
+}
+
 @Composable
 private fun FusedIslandCastStrip(
     model: AppModel,
+    cast: BottomCompanion.Cast,
+    showBottomBar: Boolean = true,
     modifier: Modifier = Modifier,
 ) {
-    val cast by model.cast.collectAsState()
-    val castReconnecting by model.castReconnecting.collectAsState()
-    val lastCastSession by model.lastCastSession.collectAsState()
-    val ccStatus by model.chromecastStatus.collectAsState()
     val haptics = LocalHapticFeedback.current
+    val view = castStripView(cast)
 
-    val isCc = cast.session == null && ccStatus.active
-    val reconnecting = !isCc && cast.session == null && castReconnecting
-    val session = if (isCc) null else (cast.session ?: lastCastSession.takeIf { reconnecting })
-    if (!isCc && session == null) return
-
-    val receiverName = if (isCc) {
-        ccStatus.device?.name.orEmpty().ifBlank { "Chromecast" }
-    } else {
-        session?.receiverName.orEmpty().ifBlank { "TV" }
-    }
-    val title = if (isCc) {
-        ccStatus.title.ifBlank { receiverName }
-    } else {
-        session?.state?.entry?.title?.ifBlank { receiverName } ?: receiverName
-    }
-    val playing = if (isCc) {
-        ccStatus.playerState.equals("PLAYING", ignoreCase = true) ||
-            ccStatus.playerState.equals("BUFFERING", ignoreCase = true)
-    } else {
-        session?.state?.playing == true
-    }
-    val subtitle = when {
-        reconnecting -> "Reconnecting…"
-        playing -> "Casting to $receiverName"
-        else -> "Paused on $receiverName"
-    }
-    val badgeTint = if (reconnecting) Warn else Accent
-
-    Row(
-        modifier = modifier
-            .clickable { model.openCastSheet() }
-            .padding(start = 10.dp, end = 6.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Box(
+    Box(modifier = modifier.clickable { model.openCastSheet() }) {
+        Row(
             modifier = Modifier
-                .size(34.dp)
-                .clip(RoundedCornerShape(8.dp))
-                .background(badgeTint.copy(alpha = 0.16f)),
-            contentAlignment = Alignment.Center,
+                .fillMaxSize()
+                .padding(start = 10.dp, end = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            Icon(
-                imageVector = if (isCc) CastIcon else TvIcon,
-                contentDescription = null,
-                tint = badgeTint,
-                modifier = Modifier.size(18.dp),
+            Box(
+                modifier = Modifier
+                    .size(34.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(view.tint.copy(alpha = 0.16f)),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = view.icon,
+                    contentDescription = null,
+                    tint = view.tint,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+            Spacer(Modifier.width(9.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = view.title,
+                    color = Ink,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = view.subtitle,
+                    color = view.tint,
+                    fontSize = 11.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            CompactCinemaIcon(
+                icon = if (view.playing) PauseIcon else PlayIcon,
+                description = if (view.playing) "Pause" else "Play",
+                tint = Pearl,
+                size = 34.dp,
+                iconSize = 20.dp,
+                onClick = { model.toggleCastPlay(view) },
+            )
+            CompactCinemaIcon(
+                icon = CloseIcon,
+                description = view.closeDescription,
+                tint = Dim,
+                size = 30.dp,
+                iconSize = 18.dp,
+                onClick = {
+                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    model.closeCast(cast)
+                },
             )
         }
-        Spacer(Modifier.width(9.dp))
-        Column(modifier = Modifier.weight(1f)) {
-            Text(
-                text = title,
-                color = Ink,
-                fontSize = 13.sp,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Text(
-                text = subtitle,
-                color = badgeTint,
-                fontSize = 11.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
+        if (showBottomBar) {
+            val progress = castProgress(cast)
+            if (progress > 0f) {
+                LinearProgressIndicator(
+                    progress = { progress },
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .height(2.dp),
+                    color = Accent,
+                    trackColor = Color.Transparent,
+                )
+            }
         }
-        CompactCinemaIcon(
-            icon = if (playing) PauseIcon else PlayIcon,
-            description = if (playing) "Pause" else "Play",
-            tint = Pearl,
-            size = 34.dp,
-            iconSize = 20.dp,
-            onClick = {
-                if (isCc) {
-                    model.controlChromecast(if (playing) "pause" else "play")
-                } else {
-                    model.sendCastControl(JSONObject().put("action", "togglePlay"))
-                }
-            },
-        )
-        CompactCinemaIcon(
-            icon = CloseIcon,
-            description = "Stop casting",
-            tint = Dim,
-            size = 30.dp,
-            iconSize = 18.dp,
-            onClick = {
-                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                if (isCc) model.stopChromecast() else model.stopCasting()
-            },
-        )
     }
 }

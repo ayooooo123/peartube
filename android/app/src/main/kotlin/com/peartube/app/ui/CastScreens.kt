@@ -65,6 +65,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.peartube.app.AppModel
+import com.peartube.app.BottomCompanion
 import com.peartube.app.CastSeekHold
 import com.peartube.app.CastTone
 import com.peartube.app.LanTvCastSession
@@ -793,7 +794,7 @@ fun TvsDialog(model: AppModel) {
     }
 }
 
-private fun CastTone.color(): Color = when (this) {
+internal fun CastTone.color(): Color = when (this) {
     CastTone.Live -> Accent
     CastTone.Waiting -> Warn
     CastTone.Failed -> Danger
@@ -1865,19 +1866,12 @@ private fun TvRemoteActionButton(
 }
 
 @Composable
-fun CastRemoteBar(model: AppModel) {
-    val cast by model.cast.collectAsState()
-    val castReconnecting by model.castReconnecting.collectAsState()
-    val lastCastSession by model.lastCastSession.collectAsState()
-    val ccStatus by model.chromecastStatus.collectAsState()
-    val lanTvSession by model.lanTvSession.collectAsState()
-    val lanTvReach by model.lanTvReach.collectAsState()
-    val lanTvUnreachable = lanTvReach.unreachable
+fun CastRemoteBar(model: AppModel, companion: BottomCompanion.Cast) {
     val density = LocalDensity.current
     val upThresholdPx = remember(density) { with(density) { 40.dp.toPx() } }
 
-    val activeLan = lanTvSession
-    if (cast.session == null && !ccStatus.active && activeLan != null) {
+    if (companion is BottomCompanion.LanTv) {
+        val activeLan = companion.session
         val hasMedia = activeLan.hasMedia
         val ratio = if (activeLan.durationMs > 0L) {
             (activeLan.positionMs.toFloat() / activeLan.durationMs.toFloat()).coerceIn(0f, 1f)
@@ -1885,7 +1879,7 @@ fun CastRemoteBar(model: AppModel) {
             0f
         }
         val title = if (hasMedia && activeLan.title.isNotBlank()) activeLan.title else activeLan.device.name
-        val barStatus = lanTvBarStatus(activeLan, lanTvUnreachable)
+        val barStatus = lanTvBarStatus(activeLan, companion.unreachable)
         Column(
             Modifier
                 .fillMaxWidth()
@@ -1947,8 +1941,9 @@ fun CastRemoteBar(model: AppModel) {
         return
     }
 
-    if (cast.session == null && ccStatus.active) {
-        val devName = ccStatus.device?.name?.ifBlank { "Chromecast" } ?: "Chromecast"
+    if (companion is BottomCompanion.Chromecast) {
+        val ccStatus = companion.status
+        val devName = companion.receiverName
         val title = ccStatus.title.ifBlank { devName }
         val curMs = (ccStatus.currentTime.coerceAtLeast(0.0) * 1000.0).toLong()
         val durMs = (ccStatus.duration.coerceAtLeast(0.0) * 1000.0).toLong()
@@ -2052,8 +2047,8 @@ fun CastRemoteBar(model: AppModel) {
         return
     }
 
-    val reconnecting = cast.session == null && castReconnecting
-    val session = cast.session ?: lastCastSession.takeIf { reconnecting } ?: return
+    val session = (companion as BottomCompanion.P2pCast).session
+    val reconnecting = companion.reconnecting
     val state = session.state
     val title = state.entry?.title?.ifBlank { session.receiverName } ?: session.receiverName
     val label = castStateLabel(state, session.receiverName, reconnecting)

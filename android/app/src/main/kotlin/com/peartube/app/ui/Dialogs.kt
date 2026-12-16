@@ -74,6 +74,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.peartube.app.AcquireJob
 import com.peartube.app.AppModel
+import com.peartube.app.BottomCompanion
 import com.peartube.app.DetectedMediaKind
 import com.peartube.app.ShareImportMode
 import com.peartube.app.classifyLinkAcquisition
@@ -86,6 +87,7 @@ import com.peartube.shared.formatBytes
 @Composable
 fun UnderTheHoodSheet(
     model: AppModel,
+    companion: BottomCompanion,
     onClose: () -> Unit,
     onOpenNetwork: () -> Unit,
     onOpenSettings: () -> Unit,
@@ -102,9 +104,6 @@ fun UnderTheHoodSheet(
     val settings by model.settings.collectAsState()
     val networkHistory by model.networkHistory.collectAsState()
     val identity by model.identity.collectAsState()
-    val cast by model.cast.collectAsState()
-    val castReconnecting by model.castReconnecting.collectAsState()
-    val lastCastSession by model.lastCastSession.collectAsState()
     val acquireJobs by model.acquireJobs.collectAsState()
     val downloads by model.downloads.collectAsState()
     val copyText = rememberCopyText()
@@ -128,8 +127,7 @@ fun UnderTheHoodSheet(
     val upBps = status?.upBps ?: 0L
     val rttMs = status?.rtt ?: 0L
     val ratio = status?.reciprocity?.ratio ?: 0.0
-    val activeCast = cast.session ?: lastCastSession.takeIf { castReconnecting }
-    val casting = activeCast != null
+    val activeCast = companion as? BottomCompanion.Cast
     val channel = status?.channel.orEmpty()
     val passUri = identity?.accessUri.orEmpty()
     val savedCache = status?.cachedBytes ?: 0L
@@ -584,9 +582,9 @@ fun UnderTheHoodSheet(
                 NodeKeycapTile(
                     icon = TvIcon,
                     label = "Cast",
-                    sublabel = if (casting) (activeCast?.receiverName?.ifBlank { "Active" } ?: "Active") else "TVs",
-                    tint = if (casting) Accent else Ink,
-                    ringColor = if (casting) Accent.copy(alpha = 0.45f) else null,
+                    sublabel = activeCast?.receiverName?.ifBlank { "Active" } ?: "TVs",
+                    tint = if (activeCast != null) Accent else Ink,
+                    ringColor = if (activeCast != null) Accent.copy(alpha = 0.45f) else null,
                     onClick = onOpenTvs,
                     modifier = Modifier.weight(1f),
                 )

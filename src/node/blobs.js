@@ -2101,9 +2101,12 @@ export async function createBlobs(ctx) {
       private: isPrivate = false,
       epoch: explicitEpoch = null,
       store: storeName = null,
-      music = null
+      music = null,
+      synthetic = false
     } = meta
     if (!str(id, ID)) throw new Error(`Invalid id ${id}`)
+    // Checked here, not in decodeOp: replicated apply must index the same ops as older nodes do.
+    if (typeof synthetic !== 'boolean') throw new Error('synthetic must be true or false')
     const wantPrivate = Boolean(isPrivate || explicitEpoch)
     let videoKey = null
     let ep = 0
@@ -2290,6 +2293,7 @@ export async function createBlobs(ctx) {
         blobs: keyHex,
         blob,
         ...(music ? { music: cleanMusic(music) } : {}),
+        ...(synthetic === true ? { synthetic: true } : {}),
         ...(videoKey ? { epoch: ep, wrappedKey } : {})
       }
     } catch (err) {

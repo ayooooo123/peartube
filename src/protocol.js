@@ -162,6 +162,7 @@ export function formatWatchUri(entry, source = '', sourceKind = '') {
     `title=${encodeURIComponent(cleanText(entry.title, entry.id))}`
   ]
   if (str(entry.sha256, HEX64)) q.push(`sha256=${entry.sha256}`)
+  if (entry.synthetic === true) q.push('synthetic=1')
   if (sourceKind === 'channel' && str(source, HEX64)) {
     q.push(`source=${source}`, 'kind=channel')
   }
@@ -329,7 +330,8 @@ export function parseUri(input) {
         size: byteLength,
         sha256,
         blobs,
-        blob: { blockOffset, blockLength, byteOffset, byteLength }
+        blob: { blockOffset, blockLength, byteOffset, byteLength },
+        ...(q.synthetic === '1' ? { synthetic: true } : {})
       }
     }
   }

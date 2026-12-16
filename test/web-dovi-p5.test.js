@@ -405,3 +405,87 @@ test('without the pass the same pixels turn green', () => {
     assert.ok(g > r + 0.05 && g > b + 0.05, `unfixed ${[r, g, b]} is not green`)
   }
 })
+
+// The page's MSE probe: the block in the video open path that builds the codec list for the worker.
+function mseProbe(window) {
+  const scripts = [...page.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi)].map((m) => m[1])
+  const main = scripts.find((s) => s.includes('const supportedMseCodecs = []'))
+  assert.ok(main, 'page script with the MSE codec probe')
+  const start = main.indexOf(
+    'const MS = window.MediaSource || window.ManagedMediaSource\n  const supportedMseCodecs'
+  )
+  const end = main.indexOf('const autoStart = {', start)
+  assert.ok(start >= 0 && end > start, 'MSE codec probe block')
+  const ctx = vm.createContext({ window })
+  vm.runInContext(
+    main.slice(start, end) +
+      ';globalThis.out = { nativeDoviP5: typeof nativeDoviP5 === "boolean" ? nativeDoviP5 : undefined }',
+    ctx
+  )
+  return ctx.out
+}
+
+test('the page asks for native profile 5 where MediaSource or ManagedMediaSource decodes dvh1.05', () => {
+  const safari = { isTypeSupported: (t) => t.includes('hvc1') || t.includes('dvh1.05') }
+  const chromium = { isTypeSupported: (t) => t.includes('hvc1') }
+  assert.equal(mseProbe({ MediaSource: safari }).nativeDoviP5, true, 'Safari MediaSource')
+  assert.equal(
+    mseProbe({ ManagedMediaSource: safari }).nativeDoviP5,
+    true,
+    'Safari ManagedMediaSource'
+  )
+  assert.equal(mseProbe({ MediaSource: chromium }).nativeDoviP5, false, 'Chromium MediaSource')
+  assert.equal(mseProbe({}).nativeDoviP5, false, 'no MSE')
+})
+
+test('the worker tells WASM which profile 5 path to use before every pt_open', async () => {
+  const src = readFileSync(new URL('../web/assets/player-worker.js', import.meta.url), 'utf8')
+  const calls = []
+  const ctx = vm.createContext({
+    self: { performance: { timeOrigin: 0, now: () => 0 }, postMessage: () => {}, onmessage: null },
+    performance: { timeOrigin: 0, now: () => 0 },
+    TextDecoder,
+    TextEncoder,
+    AbortController,
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    fetch: async () => ({ ok: false, status: 404 }),
+    WebAssembly
+  })
+  vm.runInContext(src, ctx)
+  ctx.fake = {
+    pt_close: () => {},
+    pt_alloc: () => 0,
+    pt_free: () => {},
+    pt_set_native_dovi_p5: (on) => calls.push('native ' + on),
+    pt_open: () => calls.push('open') && -1
+  }
+  vm.runInContext(
+    'wasm = fake; probeStream = async () => {}; ensureWasm = async () => wasm; readJson = () => ({ error: "stop" })',
+    ctx
+  )
+  for (const nativeDoviP5 of [true, false]) {
+    const msg = {
+      cmd: 'open',
+      seq: 1,
+      streamUrl: 'http://media/a.mkv',
+      ext: 'mkv',
+      autoStart: { nativeDoviP5 }
+    }
+    vm.runInContext('activeSeq = 1', ctx)
+    await ctx.handleCmd(msg)
+  }
+  assert.deepEqual(calls, ['native 1', 'open', 'native 0', 'open'])
+})
+
+test('both WASM tiers export the native profile 5 switch', () => {
+  for (const tier of ['peartube_web.wasm', 'peartube_web_lite.wasm']) {
+    const mod = new WebAssembly.Module(
+      readFileSync(new URL('../web/assets/' + tier, import.meta.url))
+    )
+    const names = WebAssembly.Module.exports(mod).map((e) => e.name)
+    assert.ok(names.includes('pt_set_native_dovi_p5'), tier + ' exports pt_set_native_dovi_p5')
+  }
+})

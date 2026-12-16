@@ -2495,6 +2495,7 @@ fn extract_hdr_and_dovi_boxes(
     framing: NalFraming,
     extra_sei_nals: &[Vec<u8>],
     colr_nclx: &mut Option<(u8, u8, u8, bool)>,
+    native_dovi_p5: bool,
 ) -> (Option<[u8; 24]>, Option<[u8; 4]>, Option<DoviSignal>) {
     let mut mdcv: Option<[u8; 24]> = None;
     let mut clli: Option<[u8; 4]> = None;
@@ -2598,11 +2599,12 @@ fn extract_hdr_and_dovi_boxes(
             },
         };
         if let Some((profile, record, compat_id)) = resolved {
-            if profile == 5 && matches!(codec_id, "h265" | "hevc") {
+            // A browser with a profile 5 decoder (Safari on Apple hardware) gets the native `dvcC` signaling.
+            if profile == 5 && !native_dovi_p5 && matches!(codec_id, "h265" | "hevc") {
                 *colr_nclx = Some(P5_CARRIER_NCLX);
                 dovi_config = Some(DoviSignal::P5Shader);
             } else {
-                if compat_id == 1 {
+                if profile == 5 || compat_id == 1 {
                     let full = colr_nclx.is_some_and(|(_, _, _, f)| f);
                     *colr_nclx = Some((9, 16, 9, full));
                 } else if compat_id == 4 {
@@ -2618,7 +2620,7 @@ fn extract_hdr_and_dovi_boxes(
     (mdcv, clli, dovi_config)
 }
 
-fn probe_mse_video(stream: &StreamInfo, first_keyframe: Option<&[u8]>) -> Option<MseVideoConfig> {
+fn probe_mse_video(stream: &StreamInfo, first_keyframe: Option<&[u8]>, native_dovi_p5: bool) -> Option<MseVideoConfig> {
     let params = &stream.params;
     let w = params.width.unwrap_or(0);
     let h = params.height.unwrap_or(0);
@@ -2645,7 +2647,7 @@ fn probe_mse_video(stream: &StreamInfo, first_keyframe: Option<&[u8]>) -> Option
                 let len_size = (extra[4] & 3) + 1;
                 let framing = NalFraming::LengthPrefixed(len_size);
                 let (mdcv, clli, dovi_config) =
-                    extract_hdr_and_dovi_boxes(params, first_keyframe, framing, &[], &mut colr_nclx);
+                    extract_hdr_and_dovi_boxes(params, first_keyframe, framing, &[], &mut colr_nclx, native_dovi_p5);
                 let mut rec = extra.clone();
                 rec[4] |= 0x03;
                 let codec_string = format!("avc1.{:02x}{:02x}{:02x}", extra[1], extra[2], extra[3]);
@@ -2681,7 +2683,7 @@ fn probe_mse_video(stream: &StreamInfo, first_keyframe: Option<&[u8]>) -> Option
                 let (sps, pps) = (sps?, pps?);
                 let framing = NalFraming::AnnexB;
                 let (mdcv, clli, dovi_config) =
-                    extract_hdr_and_dovi_boxes(params, first_keyframe, framing, &[], &mut colr_nclx);
+                    extract_hdr_and_dovi_boxes(params, first_keyframe, framing, &[], &mut colr_nclx, native_dovi_p5);
                 let codec_string = format!("avc1.{:02x}{:02x}{:02x}", sps[1], sps[2], sps[3]);
                 let mut rec = Vec::with_capacity(11 + sps.len() + pps.len());
                 rec.extend_from_slice(&[1, sps[1], sps[2], sps[3], 0xFF, 0xE1]);
@@ -2755,6 +2757,7 @@ fn probe_mse_video(stream: &StreamInfo, first_keyframe: Option<&[u8]>) -> Option
                     framing,
                     &extra_sei_nals,
                     &mut colr_nclx,
+                    native_dovi_p5,
                 );
                 let mut rec = Vec::with_capacity(23 + 256);
                 rec.extend_from_slice(&header_22);
@@ -2806,7 +2809,7 @@ fn probe_mse_video(stream: &StreamInfo, first_keyframe: Option<&[u8]>) -> Option
                 let (vps, sps, pps) = (vps?, sps?, pps?);
                 let framing = NalFraming::AnnexB;
                 let (mdcv, clli, dovi_config) =
-                    extract_hdr_and_dovi_boxes(params, first_keyframe, framing, &[], &mut colr_nclx);
+                    extract_hdr_and_dovi_boxes(params, first_keyframe, framing, &[], &mut colr_nclx, native_dovi_p5);
                 let sps_rbsp = unescape_rbsp_prefix(&sps, 20);
                 if sps_rbsp.len() < 15 {
                     return None;
@@ -2852,6 +2855,7 @@ fn probe_mse_video(stream: &StreamInfo, first_keyframe: Option<&[u8]>) -> Option
                 NalFraming::RawPassthrough,
                 &[],
                 &mut colr_nclx,
+                native_dovi_p5,
             );
             Some(MseVideoConfig {
                 kind: VideoCodecKind::Av1,
@@ -2882,6 +2886,7 @@ fn probe_mse_video(stream: &StreamInfo, first_keyframe: Option<&[u8]>) -> Option
                 NalFraming::RawPassthrough,
                 &[],
                 &mut colr_nclx,
+                native_dovi_p5,
             );
             Some(MseVideoConfig {
                 kind: VideoCodecKind::Vp9,
@@ -3913,6 +3918,8 @@ struct WasmState {
     sub_backfill_offset: u64,
     sub_backfill_len: u32,
     step_slot: StepSlot,
+    /// The page's browser decodes Dolby Vision profile 5 (`dvh1.05`) in MSE; set before `pt_open`.
+    native_dovi_p5: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -5819,7 +5826,7 @@ mod tests {
         params.options.insert(OPT_CONTAINER_DOVI, hex_encode(&build_dovi_record(5, 6, true, false, true, 0)));
         let mut colr_nclx = Some((9, 16, 9, false));
         let (_, _, dovi_config) =
-            extract_hdr_and_dovi_boxes(&params, None, NalFraming::LengthPrefixed(4), &[], &mut colr_nclx);
+            extract_hdr_and_dovi_boxes(&params, None, NalFraming::LengthPrefixed(4), &[], &mut colr_nclx, false);
         assert_eq!(dovi_config, Some(DoviSignal::P5Shader));
         assert_eq!(colr_nclx, Some((1, 13, 6, true)));
 
@@ -5843,6 +5850,43 @@ mod tests {
         let init = build_fmp4_init(&cfg);
         assert!(!init.windows(4).any(|w| w == b"dvcC" || w == b"dvvC"), "profile 5 init must not carry a Dolby Vision record");
         assert!(init.windows(15).any(|w| w == b"colrnclx\x00\x01\x00\x0d\x00\x06\x80"), "profile 5 init tags the carrier BT.601 full range");
+    }
+
+    #[test]
+    fn profile5_hevc_keeps_dvcc_and_pq_tag_for_a_browser_that_decodes_profile_5() {
+        // Safari (MediaSource or ManagedMediaSource) decodes profile 5 itself from the dvcC record.
+        let record = build_dovi_record(5, 6, true, false, true, 0);
+        let mut params = CodecParameters::video("hevc".into());
+        params.width = Some(3840);
+        params.height = Some(2160);
+        params.options.insert(OPT_CONTAINER_DOVI, hex_encode(&record));
+        let mut colr_nclx = None;
+        let (_, _, dovi_config) =
+            extract_hdr_and_dovi_boxes(&params, None, NalFraming::LengthPrefixed(4), &[], &mut colr_nclx, true);
+        assert_eq!(dovi_config, Some(DoviSignal::Record(*b"dvcC", record)));
+        assert_eq!(colr_nclx, Some((9, 16, 9, false)), "profile 5 keeps the PQ BT.2020 tag");
+
+        let cfg = MseVideoConfig {
+            kind: VideoCodecKind::Hevc,
+            width: 3840,
+            height: 2160,
+            framing: NalFraming::LengthPrefixed(4),
+            container: MseContainer::Fmp4,
+            config_box_fourcc: *b"hvcC",
+            sample_entry_fourcc: *b"hvc1",
+            config_payload: vec![1u8; 23],
+            codec_string: "hvc1.2.4.L153.B0".to_string(),
+            frame_ticks_90k: 3750,
+            colr_nclx,
+            mdcv: None,
+            clli: None,
+            dovi_config,
+            pasp: None,
+        };
+        assert!(!cfg.is_dovi_p5(), "no shader parameters for a native profile 5 decoder");
+        let init = build_fmp4_init(&cfg);
+        assert!(init.windows(8).any(|w| w == b"\x00\x00\x00\x20dvcC"), "profile 5 init carries the 32-byte dvcC box");
+        assert!(init.windows(15).any(|w| w == b"colrnclx\x00\x09\x00\x10\x00\x09\x00"), "profile 5 init tags PQ BT.2020");
     }
 
     #[test]
@@ -5876,6 +5920,7 @@ mod tests {
             NalFraming::LengthPrefixed(4),
             &[],
             &mut colr_nclx,
+            false,
         );
         assert_eq!(mdcv, Some([0x44; 24]));
         assert_eq!(clli, Some([0x04, 0xB0, 0x01, 0x5E]));

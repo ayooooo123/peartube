@@ -403,6 +403,7 @@ pub unsafe extern "C" fn pt_open(ext_ptr: *const u8, ext_len: usize) -> i32 {
     STATE.with(|cell| {
         let mut st = cell.borrow_mut();
         st.session = None;
+        let native_dovi_p5 = st.native_dovi_p5;
         controller::CACHE.with(|c| c.borrow_mut().clear_miss());
         let core_ctx = &*CORE_REGISTRY;
         let streaming_io = Arc::new(AtomicBool::new(false));
@@ -641,7 +642,7 @@ pub unsafe extern "C" fn pt_open(ext_ptr: *const u8, ext_len: usize) -> i32 {
         let stream_len = ffi::stream_len();
         let mse_no_kf = first_video
             .and_then(|vi| streams.iter().find(|s| s.index == vi))
-            .and_then(|vs| probe_mse_video(vs, None));
+            .and_then(|vs| probe_mse_video(vs, None, native_dovi_p5));
         let first_kf_off = seek_cues
             .first()
             .map(|c| c.cluster_off)
@@ -667,7 +668,7 @@ pub unsafe extern "C" fn pt_open(ext_ptr: *const u8, ext_len: usize) -> i32 {
         let mse_cfg = if first_kf_bytes.is_some() {
             first_video
                 .and_then(|vi| streams.iter().find(|s| s.index == vi))
-                .and_then(|vs| probe_mse_video(vs, first_kf_bytes))
+                .and_then(|vs| probe_mse_video(vs, first_kf_bytes, native_dovi_p5))
         } else {
             mse_no_kf
         };
@@ -963,6 +964,13 @@ pub extern "C" fn pt_configure(video_stream: i32, audio_stream: i32, sub_stream:
         }
         0
     })
+}
+
+/// Tells the next `pt_open` whether the browser decodes Dolby Vision profile 5 in MSE. With it, profile 5 keeps its
+/// `dvcC` record; without it, profile 5 goes out as plain HEVC with per-segment shader parameters.
+#[unsafe(no_mangle)]
+pub extern "C" fn pt_set_native_dovi_p5(enabled: i32) {
+    STATE.with(|cell| cell.borrow_mut().native_dovi_p5 = enabled != 0);
 }
 
 /// Enables or disables native lossless FLAC fMP4 audio output for MSE dual-SourceBuffer playback.

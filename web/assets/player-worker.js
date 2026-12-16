@@ -10,6 +10,8 @@ let wasmFull = null
 let wasmFullReady = null
 let lastWasmFullUrl = ''
 let lastOpenExt = ''
+// The page's MSE decodes Dolby Vision profile 5 itself (Safari), so WASM keeps the dvcC record and sends no shader params.
+let nativeDoviP5 = false
 let headProbeBytes = null
 let slotPtr = 0
 let slotBuf = null
@@ -3662,6 +3664,7 @@ function openInActiveWasm (ext) {
     ptr = wasm.pt_alloc(extBytes.length) >>> 0
     if (ptr) new Uint8Array(wasm.memory.buffer, ptr, extBytes.length).set(extBytes)
   }
+  wasm.pt_set_native_dovi_p5?.(nativeDoviP5 ? 1 : 0)
   const rc = wasm.pt_open(ptr, ptr ? extBytes.length : 0)
   if (ptr) wasm.pt_free(ptr, extBytes.length)
   return { rc, payload: readJson() }
@@ -4665,6 +4668,7 @@ async function handleCmd (msg) {
     if (msg.streamUrl !== streamUrl) netEst.reset()
     streamUrl = msg.streamUrl
     lastOpenExt = msg.ext || ''
+    nativeDoviP5 = msg.autoStart?.nativeDoviP5 === true
     abortDeferredTail()
     headProbeBytes = null
     tailProbeBytes = null

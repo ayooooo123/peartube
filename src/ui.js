@@ -13514,6 +13514,7 @@ function openPlayer (entry, at = 0) {
   const MS = window.MediaSource || window.ManagedMediaSource
   const supportedMseCodecs = []
   let mseAudioSupported = false
+  let nativeDoviP5 = false
   if (MS && typeof MS.isTypeSupported === 'function') {
     for (const [pref, probe] of [
       ['avc1', 'video/mp4; codecs="avc1.640028"'],
@@ -13525,12 +13526,15 @@ function openPlayer (entry, at = 0) {
       try { if (MS.isTypeSupported(probe)) supportedMseCodecs.push(pref) } catch {}
     }
     try { mseAudioSupported = Boolean(MS.isTypeSupported('audio/mp4; codecs="flac"')) } catch {}
+    // Safari decodes Dolby Vision profile 5 in MediaSource and ManagedMediaSource; it keeps the native dvcC path.
+    try { nativeDoviP5 = Boolean(MS.isTypeSupported('video/mp4; codecs="dvh1.05.06"')) } catch {}
   }
   const autoStart = {
     time: Math.max(0, Number(at) || 0),
     preferMse: Boolean(MS),
     preferMseAudio: mseAudioSupported,
     mseCodecs: supportedMseCodecs,
+    nativeDoviP5,
     allowWebCodecs: true,
     subStream: -1
   }

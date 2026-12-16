@@ -108,6 +108,20 @@ object LanTvRemoteLogic {
         return null
     }
 
+    /**
+     * The LAN TV list after discovery resolved [found]. A TV listed under the same id keeps its address until the new
+     * one [answered]: mDNS caches can still hold the record of a TV process that was killed, with a port that is now
+     * closed, beside the TV's current one.
+     */
+    fun withFound(devices: List<LanTvCastDevice>, found: LanTvCastDevice, answered: Boolean): List<LanTvCastDevice> {
+        val i = devices.indexOfFirst { it.id == found.id }
+        return when {
+            i < 0 -> devices + found
+            answered -> devices.toMutableList().also { it[i] = found }
+            else -> devices
+        }
+    }
+
     fun unmatchedLanDevices(receivers: List<CastReceiver>, lanDevices: List<LanTvCastDevice>): List<LanTvCastDevice> {
         if (receivers.isEmpty()) return lanDevices
         val matchedIds = receivers.mapNotNull { findMatchingLanDevice(it, lanDevices)?.id }.toSet()

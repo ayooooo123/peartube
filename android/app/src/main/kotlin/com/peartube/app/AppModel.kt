@@ -4729,14 +4729,9 @@ class AppModel(private val app: Application) {
         stopLanTvDiscovery?.invoke()
         stopLanTvDiscovery = LanTvCastClient.startDiscovery(app) { found ->
             scope.launch {
-                val cur = lanTvDevices.value
-                val next = if (cur.any { it.id == found.id }) {
-                    cur.map { if (it.id == found.id) found else it }
-                } else {
-                    cur + found
-                }
-                lanTvDevices.value = next
+                lanTvDevices.value = LanTvRemoteLogic.withFound(lanTvDevices.value, found, answered = false)
                 LanTvCastClient.fetchState(found).onSuccess { st ->
+                    lanTvDevices.value = LanTvRemoteLogic.withFound(lanTvDevices.value, found, answered = true)
                     lanTvPreviews.value = lanTvPreviews.value + (found.id to st)
                     lanTvSession.update { lanTvSessionAfterRead(it, st) }
                     recordLanTvRead(found.id, ok = true)
@@ -4762,6 +4757,10 @@ class AppModel(private val app: Application) {
             }.onFailure { err ->
                 recordLanTvRead(device.id, ok = false)
                 android.util.Log.w("PearTube", "LanTv connect failed for ${device.name}: ${err.message}")
+                // Nothing listens on that port: the TV restarted on another one. Look it up again.
+                if (generateSequence(err) { it.cause }.any { it is java.net.ConnectException }) {
+                    discoverLanTvDevices(force = true)
+                }
                 if (lanTvSession.value?.device?.id == device.id) {
                     chromecastError.value = err.message ?: "Could not connect to ${device.name}."
                 }

@@ -1425,14 +1425,32 @@ export function createCastController({
     return session
   }
 
+  // Per TV, the newest cast or attach until it settles. A connection carries one cast channel, so a newer one to the
+  // same TV waits for it before it opens its own, and an attach to that TV shares it while no stop came after it. A TV
+  // slow to answer never holds up another one.
+  const opening = new Map()
+  function startSession(receiverId, command, timeoutMs) {
+    const done = openAndSend(receiverId, command, timeoutMs, opening.get(receiverId)?.done)
+    const mine = { done, attempt }
+    opening.set(receiverId, mine)
+    const settle = () => {
+      if (opening.get(receiverId) === mine) opening.delete(receiverId)
+    }
+    done.then(settle, settle)
+    return done
+  }
+
   // Opens a session with a receiver and sends it `command`: a load, or a status read to take over a TV that plays.
-  async function startSession(receiverId, command, timeoutMs) {
+  async function openAndSend(receiverId, command, timeoutMs, older) {
     const target = receiverTarget(receiverId)
     if (!target.token && target.auth !== 'open') {
       throw new Error(`Pair with ${target.name} using its 6-character TV code before casting`)
     }
     closeActiveTransport()
     const mine = attempt
+    // The older one has lost to this one: it closes its channel once its open or command settles.
+    await older?.catch(() => {})
+    if (mine !== attempt) throw new Error('A newer cast or stop replaced this one')
     // A LAN link can replace the DHT link while the channel opens, closing the channel with the old connection. One
     // retry opens the session again on the link that is left, instead of making the sender wait out the command timeout.
     for (let tries = 0; ; tries++) {
@@ -1522,7 +1540,8 @@ export function createCastController({
           20_000
         )
       } catch (err) {
-        streamRelay.clear()
+        // Only this cast's stream: a newer cast that replaced this one may already have exposed its own.
+        streamRelay.release(magnetUrl)
         throw err
       }
     }
@@ -1550,8 +1569,11 @@ export function createCastController({
     )
   }
 
-  // Reconnects as a remote control to a TV receiver that is already playing on its own.
+  // Reconnects as a remote control to a TV receiver that is already playing on its own. While a TV is slow to answer,
+  // the app may ask again from several places; those asks share the one in flight, so none replaces it before it opens.
   function castAttach({ receiverId }) {
+    const inFlight = opening.get(receiverId)
+    if (inFlight?.attempt === attempt) return inFlight.done
     return startSession(receiverId, { action: 'status' }, 10_000)
   }
 

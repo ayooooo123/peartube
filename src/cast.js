@@ -16,6 +16,7 @@ import {
   HEX64,
   RECEIVER_PORT,
   cleanName,
+  cleanText,
   formatReceiverUri,
   formatWatchUri,
   parseUri,
@@ -148,6 +149,23 @@ function generatePairCode() {
   let out = ''
   for (let i = 0; i < 6; i++) out += CODE_ALPHABET[bytes[i] % CODE_ALPHABET.length]
   return out
+}
+
+// A cast load's watch link, cut to what the wire carries. The title gives way first, a whole character at a time, so
+// the channel and its kind stay; relay peer hints go only when the link is still too long without a title.
+function castWatchLink(raw, source, peers) {
+  let link = formatWatchUri(raw, source, 'channel', peers)
+  let over = link.length - MAX_LINK
+  if (over <= 0) return link
+  const title = [...cleanText(raw.title, raw.id)]
+  while (over > 0 && title.length) over -= encodeURIComponent(title.pop()).length
+  const cut = { ...raw, title: title.join('') }
+  link = formatWatchUri(cut, source, 'channel', peers)
+  while (peers.length && link.length > MAX_LINK) {
+    peers = peers.slice(0, -1)
+    link = formatWatchUri(cut, source, 'channel', peers)
+  }
+  return link
 }
 
 function randomHex(bytes = 16) {
@@ -1610,14 +1628,10 @@ export function createCastController({
     // With its channel, so the TV joins that channel's swarm; without one (a global-search hit), with the relays that
     // answered the search with it, as many as fit in the link the wire carries.
     const source = item.source || ''
-    let peers = HEX64.test(source)
+    const peers = HEX64.test(source)
       ? []
       : node.searchHolders?.(`${raw.blobs}:${raw.blob.blockOffset}`) || []
-    let magnetUrl = formatWatchUri(raw, source, 'channel', peers)
-    while (peers.length && magnetUrl.length > MAX_LINK) {
-      peers = peers.slice(0, -1)
-      magnetUrl = formatWatchUri(raw, source, 'channel', peers)
-    }
+    const magnetUrl = castWatchLink(raw, source, peers)
     return startSession(
       receiverId,
       {

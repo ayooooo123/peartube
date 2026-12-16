@@ -20,6 +20,7 @@ Decentralized CDN and media provider on the Holepunch stack.
 - **P2P & HTTP safety:** Replicate `Corestore`, never `bee.replicate()` / `channel.replicate()`; wrap Protomux `addMessage` in `guardedFrame(...)`; pass explicit `agent` with `lookup: guardedLookup(...)`; pair `typeof x === 'object'` with `x !== null`; guard `ctx.identity.idVault?.<prop>`.
 - **Relay writes & privacy:** Keep private state (`<PEARTUBE_STORAGE>/{settings,jobs}.json`, local stores) in `PEARTUBE_STORAGE` (`0600`), never in Corestore. Mutating `/v1/*` routes in `src/http.js` must enforce `sameOrigin` plus token/private-LAN checks.
 - **UI & design system:** No resting borders using `var(--line)`, `var(--hairline)`, `var(--on-media-line)`, or white (`ast-grep/rules/*-no-line-border.yml`). Never put `display: flex` on `<summary>` (`test/repo-invariants.test.js`).
+- **Rust pairing:** A PR touching `src/`, `bin/` or `worklet/worker.js` fails CI until `native.lock` names its port: `"pending": {"commit", "pr"}`, a pushed peartube-native commit whose `JS_REF` has these files (see `sync-native.py`).
 - **Tests & PR policy:** Put new invariant tests in a new `test/*.test.js` file (`scripts/ci/test_guard.py` flags weakened existing tests). PRs require `Model:` commit trailers and `Lead-model:` / cross-maker `Reviewed-by-model:` (`.github/PULL_REQUEST_TEMPLATE.md`). Never track plan/archive folders or PR screenshots (`test/doc-hygiene.test.js`).
 
 ## Docs & Ops

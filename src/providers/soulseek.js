@@ -961,8 +961,8 @@ export function createSoulseekPlugin({
   // Returns null once every file is in place (the plan goes), else the first error: then the plan and the download
   // folder stay for the next restart, because the download folder can hold the only full copy of a track.
   function finishPlacing(job, workDir) {
-    const placing = job.placing
-    const root = planRoot(placing) ?? resolve(stagingRoot)
+    const named = planRoot(job.placing)
+    const root = named ?? resolve(stagingRoot)
     // A temp folder of an earlier placement that did not go keeps the only record of its copy: a new one would take
     // the job's record.
     if (job.partDir)
@@ -970,10 +970,18 @@ export function createSoulseekPlugin({
     if (!importFolderUp(root)) return `the import folder ${root} is not available`
     let partDir
     try {
-      partDir = recordPartDir(job, root)
+      // A plan from before plans named their import folder takes the one it places into, in the same save as the
+      // record of the temp folder: a later start that falls back to another folder (the drive is offline) still
+      // looks for the temp folder, and places, there.
+      partDir = recordPartDir(
+        job,
+        root,
+        named ? {} : { placing: job.placing.map((p) => ({ ...p, root })) }
+      )
     } catch (err) {
       return err?.message || String(err)
     }
+    const placing = job.placing
     // Every planned destination, then the name each file moved to: a file moved to a new name does not take a name
     // that another file of the plan holds, in any case or Unicode form (`freePath`).
     const reserved = placing.map((p) => resolve(root, String(p?.to || '')))

@@ -248,61 +248,71 @@ test('a placement that fails part way lists the files it moved as mirrored, and 
   await second.stop()
 })
 
-test(
-  'a track whose list write failed after its move is listed by the restart',
-  { skip: process.platform === 'win32' && 'no file identity off Unix' },
-  async (t) => {
-    const storage = mkdtempSync(join(tmpdir(), 'pt-slsk-list-write-'))
-    const albumDir = join(storage, 'staging', 'Artist - Album')
-    t.after(() => {
-      if (existsSync(albumDir)) chmodSync(albumDir, 0o755)
-      rmSync(storage, { recursive: true, force: true })
-    })
-    const served = new Map([
-      ['Music\\Artist - Album\\One.flac', [track(74)]],
-      ['Music\\Artist - Album\\Two.flac', [track(75)]]
-    ])
-    const moved = []
-    // The first move lands; then the album folder takes no new file, as on a full disk, so the list write after the
-    // move fails.
-    const first = plugin(storage, {
-      served,
-      move: (from, to) => {
-        renameSync(from, to)
-        moved.push(to)
-        chmodSync(dirname(to), 0o555)
-      }
-    })
-    await assert.rejects(
-      first.mirror({
-        username: 'peer',
-        title: 'Artist - Album (2024)',
-        wait: true,
-        files: ['One.flac', 'Two.flac'].map((n) => ({
-          filename: `Music\\Artist - Album\\${n}`,
-          size: track(0).length
-        }))
-      })
-    )
-    chmodSync(albumDir, 0o755)
-    assert.deepEqual(moved, [join(albumDir, 'One.flac')], 'one track moved')
-    const list = join(albumDir, MIRRORED_LIST)
-    const listed = () => (existsSync(list) ? JSON.parse(readFileSync(list, 'utf8')).sort() : [])
-    assert.deepEqual(listed(), [], 'the failed write listed nothing')
-    await first.stop()
-
-    const second = plugin(storage, { served })
-    assert.deepEqual(
-      readdirSync(albumDir)
-        .filter((n) => n.endsWith('.flac'))
-        .sort(),
-      ['One.flac', 'Two.flac'],
-      'the restart moved the second track'
-    )
-    assert.deepEqual(listed(), ['One.flac', 'Two.flac'], 'every track is on the list')
-    await second.stop()
+// Off Unix a file has no identity (`fileIdentity`): the restart cannot tell the moved track from another file at its
+// name, so it leaves that file unlisted and lists only the track that it moves itself.
+test('a track whose list write failed after its move is listed by the restart', async (t) => {
+  const storage = mkdtempSync(join(tmpdir(), 'pt-slsk-list-write-'))
+  const albumDir = join(storage, 'staging', 'Artist - Album')
+  t.after(() => rmSync(storage, { recursive: true, force: true }))
+  const served = new Map([
+    ['Music\\Artist - Album\\One.flac', [track(74)]],
+    ['Music\\Artist - Album\\Two.flac', [track(75)]]
+  ])
+  const moved = []
+  const list = join(albumDir, MIRRORED_LIST)
+  // The first move lands; then the disk is full for the list, so the list write after the move fails.
+  const rename = fs.renameSync
+  let full = false
+  fs.renameSync = (from, to) => {
+    if (full && to === list)
+      throw Object.assign(new Error('no space left on device'), { code: 'ENOSPC' })
+    return rename(from, to)
   }
-)
+  syncBuiltinESMExports()
+  t.after(() => {
+    fs.renameSync = rename
+    syncBuiltinESMExports()
+  })
+  const first = plugin(storage, {
+    served,
+    move: (from, to) => {
+      rename(from, to)
+      moved.push(to)
+      full = true
+    }
+  })
+  await assert.rejects(
+    first.mirror({
+      username: 'peer',
+      title: 'Artist - Album (2024)',
+      wait: true,
+      files: ['One.flac', 'Two.flac'].map((n) => ({
+        filename: `Music\\Artist - Album\\${n}`,
+        size: track(0).length
+      }))
+    })
+  )
+  full = false
+  assert.deepEqual(moved, [join(albumDir, 'One.flac')], 'one track moved')
+  const listed = () => (existsSync(list) ? JSON.parse(readFileSync(list, 'utf8')).sort() : [])
+  assert.deepEqual(listed(), [], 'the failed write listed nothing')
+  await first.stop()
+
+  const second = plugin(storage, { served })
+  assert.deepEqual(
+    readdirSync(albumDir)
+      .filter((n) => n.endsWith('.flac'))
+      .sort(),
+    ['One.flac', 'Two.flac'],
+    'the restart moved the second track'
+  )
+  assert.deepEqual(
+    listed(),
+    process.platform === 'win32' ? ['Two.flac'] : ['One.flac', 'Two.flac'],
+    'the moved track is listed where it has an identity, and the track the restart moved is listed'
+  )
+  await second.stop()
+})
 
 test('a placement whose plan cannot be saved moves no file, and a restart keeps the download', async (t) => {
   const storage = mkdtempSync(join(tmpdir(), 'pt-slsk-plan-save-'))
@@ -609,6 +619,74 @@ test('a recovery stopped in the middle of a copy leaves a part copy that the nex
     sha(full)
   )
   assert.equal(JSON.parse(readFileSync(jobsFile, 'utf8')).jobs[0].partDir, undefined)
+})
+
+// A plan from before plans named their import folder takes the one that its recovery places into, saved with the
+// record of the temp folder: a later start that falls back to another folder while the drive is offline keeps both,
+// and once the drive is back a start removes the part copy and places the file there.
+test('a recovery of a plan without its import folder saves that folder with its temp folder', async (t) => {
+  const storage = mkdtempSync(join(tmpdir(), 'pt-slsk-legacy-root-'))
+  const watch = join(storage, 'watch')
+  const offline = join(storage, 'watch-offline')
+  t.after(() => rmSync(storage, { recursive: true, force: true }))
+  const jobsFile = join(storage, 'soulseek-jobs.json')
+  const full = track(87)
+  mkdirSync(watch)
+  writeFileSync(join(watch, 'library.txt'), 'the library')
+  const legacy = jobFixture(storage, {
+    id: 'legacy',
+    files: { '01 - One.flac': full },
+    placing: [{ from: '01 - One.flac', to: join('Artist', 'Album', '01 - One.flac') }]
+  })
+  writeJobs(storage, [legacy.entry])
+  // The process stops while it copies: the job list and the temp folder stay as they are at that moment.
+  let stop = null
+  await plugin(storage, {
+    stagingRoot: watch,
+    move: (from, to, partDir) => {
+      writeFileSync(join(partDir, 'part'), full.subarray(0, 10))
+      stop = { partDir, jobs: readFileSync(jobsFile, 'utf8') }
+      throw new Error('the process stopped')
+    }
+  }).stop()
+  assert.ok(stop, 'the recovery copied')
+  const saved = JSON.parse(stop.jobs).jobs[0]
+  assert.equal(saved.placing[0].root, resolve(watch), 'the plan names the folder it places into')
+  assert.equal(
+    saved.partDir?.dir,
+    stop.partDir,
+    'the temp folder was on the job list before the copy'
+  )
+  writeFileSync(jobsFile, stop.jobs)
+  mkdirSync(stop.partDir, { recursive: true })
+  writeFileSync(join(stop.partDir, 'owner'), saved.partDir.token)
+  writeFileSync(join(stop.partDir, 'part'), full.subarray(0, 10))
+
+  // The drive is offline: the start falls back to the storage's own folder.
+  renameSync(watch, offline)
+  await plugin(storage).stop()
+  const waiting = JSON.parse(readFileSync(jobsFile, 'utf8')).jobs[0]
+  assert.deepEqual(waiting.partDir, saved.partDir, 'the record of the temp folder stays')
+  assert.ok(Array.isArray(waiting.placing), 'the plan stays')
+  assert.equal(
+    sha(readFileSync(join(legacy.workDir, '01 - One.flac'))),
+    sha(full),
+    'the download stays'
+  )
+  assert.equal(
+    existsSync(join(storage, 'staging', 'Artist')),
+    false,
+    'nothing went to the fallback folder'
+  )
+
+  // The drive is back; the start still falls back, and the plan's own folder is used.
+  renameSync(offline, watch)
+  await plugin(storage).stop()
+  assert.equal(existsSync(stop.partDir), false, 'the temp folder and its copy are gone')
+  assert.equal(sha(readFileSync(join(watch, 'Artist', 'Album', '01 - One.flac'))), sha(full))
+  const placed = JSON.parse(readFileSync(jobsFile, 'utf8')).jobs[0]
+  assert.equal(placed.partDir, undefined)
+  assert.equal(placed.placing, undefined)
 })
 
 // A restart while the drive of the plan's import folder is offline or read-only keeps the record of the temp folder

@@ -381,6 +381,64 @@ test('a placement whose plan cannot be saved moves no file, and a restart keeps 
   await second.stop()
 })
 
+// An unmounted drive can leave an empty mount folder: a temp folder that is not found there is not proven gone, so the
+// restart keeps its record.
+test('an empty mount folder keeps the record of a temp folder', async (t) => {
+  const storage = mkdtempSync(join(tmpdir(), 'pt-slsk-empty-mount-'))
+  t.after(() => rmSync(storage, { recursive: true, force: true }))
+  const watch = join(storage, 'watch')
+  mkdirSync(watch)
+  const part = join(watch, '.slsk-part-Abc123')
+  const unmounted = jobFixture(storage, {
+    id: 'unmounted',
+    files: { '01 - One.flac': track(80) },
+    placing: [{ from: '01 - One.flac', to: join('Artist', 'Album', '01 - One.flac'), root: watch }],
+    partDir: { dir: part, token: 'token' }
+  })
+  writeJobs(storage, [unmounted.entry])
+  await plugin(storage).stop()
+  assert.deepEqual(
+    JSON.parse(readFileSync(join(storage, 'soulseek-jobs.json'), 'utf8')).jobs[0].partDir,
+    { dir: part, token: 'token' },
+    'the record of the temp folder stays'
+  )
+})
+
+// The temp folder that a stopped copy left goes before the placement is tried again: its part copy could take the
+// room that the new copy needs.
+test('a stopped copy’s temp folder goes before the placement is tried again', async (t) => {
+  const storage = mkdtempSync(join(tmpdir(), 'pt-slsk-part-first-'))
+  t.after(() => rmSync(storage, { recursive: true, force: true }))
+  const staging = join(storage, 'staging')
+  const part = join(staging, '.slsk-part-Abc123')
+  mkdirSync(part, { recursive: true })
+  writeFileSync(join(part, 'owner'), 'token')
+  writeFileSync(join(part, 'part'), 'half a copy')
+  const full = track(81)
+  const stopped = jobFixture(storage, {
+    id: 'stopped',
+    files: { '01 - One.flac': full },
+    placing: [
+      { from: '01 - One.flac', to: join('Artist', 'Album', '01 - One.flac'), root: staging }
+    ],
+    partDir: { dir: part, token: 'token' }
+  })
+  writeJobs(storage, [stopped.entry])
+  const seen = []
+  await plugin(storage, {
+    move: (from, to) => {
+      seen.push(existsSync(part))
+      renameSync(from, to)
+    }
+  }).stop()
+  assert.deepEqual(seen, [false], 'the old temp folder was gone when the move ran')
+  assert.equal(sha(readFileSync(join(staging, 'Artist', 'Album', '01 - One.flac'))), sha(full))
+  assert.equal(
+    JSON.parse(readFileSync(join(storage, 'soulseek-jobs.json'), 'utf8')).jobs[0].partDir,
+    undefined
+  )
+})
+
 // A restart while the drive of the plan's import folder is offline or read-only keeps the record of the temp folder
 // that a stopped copy left there, and removes it once it can.
 test('a temp folder on an offline drive keeps its record', async (t) => {

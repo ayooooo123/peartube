@@ -865,13 +865,12 @@ export function createSoulseekPlugin({
       const saved = Boolean(entry.saved) || Array.isArray(entry.placing)
       const closedWhileSaving = saved && status === 'queued'
       if (closedWhileSaving) status = 'failed'
-      // The temp folder is in the import folder that the plan was made in.
-      const partRoot = (Array.isArray(entry.placing) && planRoot(entry.placing)) || stagingRoot
-      const unplaced = Array.isArray(entry.placing) ? finishPlacing(workDir, entry.placing) : null
-      // Its record stays while the folder does not go (the drive is offline or read-only): it is the only way to find
-      // the copy that a stopped move left there.
+      // The temp folder that a stopped placement left goes before the placement is tried again. Its record stays while
+      // the folder does not go (the drive is offline or read-only): it is the only way to find the copy that a stopped
+      // move left there.
       const partDir =
-        entry.partDir && !removePartDir(entry.partDir, partRoot) ? entry.partDir : null
+        entry.partDir && !removeStalePartDir(entry.partDir, entry.placing) ? entry.partDir : null
+      const unplaced = Array.isArray(entry.placing) ? finishPlacing(workDir, entry.placing) : null
       let error = entry.error || null
       if (unplaced) error = placingError(unplaced)
       else if (closedWhileSaving || Array.isArray(entry.placing))
@@ -1023,9 +1022,9 @@ export function createSoulseekPlugin({
   // Removes the two files that a placement puts in its temp folder, then the folder if it is empty. A folder is the
   // placement's only when it is directly in the import folder `root` and its `owner` file holds the recorded token.
   // Any other folder, and any other file in the folder, stays. Answers whether nothing of the placement can be left
-  // there: false while the import folder is gone (an offline drive) or a file of the folder does not go, so the record
-  // stays for a later try.
-  function removePartDir(record, root = stagingRoot) {
+  // there: false while a file of the folder does not go, or the folder is not found without proof that the drive is
+  // there.
+  function removePartDir(record, root = stagingRoot, album = null) {
     const dir = record?.dir
     if (
       typeof dir !== 'string' ||
@@ -1041,11 +1040,22 @@ export function createSoulseekPlugin({
       rmdirSync(dir)
       return true
     } catch (err) {
-      // The folder is gone, unless the import folder is: an offline drive still holds it.
-      if (err?.code === 'ENOENT') return isDirectory(root)
+      // A folder that is not found is gone only while `album`, the album folder that the placement made before it, is
+      // there: an unmounted drive can leave an empty mount folder, and the drive still holds the temp folder.
+      if (err?.code === 'ENOENT') return album !== null && isDirectory(album)
       logger.warn('soulseek temp folder removal failed:', err?.message || err)
       return false
     }
+  }
+
+  // Removes the temp folder that a stopped placement of `placing` left, before the placement is tried again: its part
+  // copy can take the room that the new copy needs. The folder is in the import folder of the plan. Answers whether
+  // the record can go.
+  function removeStalePartDir(record, placing) {
+    const root = (Array.isArray(placing) && planRoot(placing)) || resolve(stagingRoot)
+    const to = Array.isArray(placing) ? placing[0]?.to : undefined
+    const album = typeof to === 'string' ? dirname(resolve(root, to)) : null
+    return removePartDir(record, root, album)
   }
 
   // Moves one saved download `src` to its `planned` name, or to a free name (`freePath`) when a file or a sidecar in
@@ -1402,7 +1412,7 @@ export function createSoulseekPlugin({
         // A plan that is not saved cannot finish after a stop between two moves: no file moves, and the downloads
         // stay in the download folder.
         if (!saveJobs()) {
-          removePartDir(job.partDir)
+          removePartDir(job.partDir, stagingRoot, finalAlbumDir)
           delete job.partDir
           delete job.placing
           job.saved = wasSaved
@@ -1425,7 +1435,7 @@ export function createSoulseekPlugin({
         } finally {
           // A temp folder that does not go (the drive went offline) keeps its record, so a restart removes the copy
           // that a stopped move left in it.
-          if (removePartDir(job.partDir)) delete job.partDir
+          if (removePartDir(job.partDir, stagingRoot, finalAlbumDir)) delete job.partDir
         }
         delete job.placing
         saveJobs()
@@ -1733,6 +1743,9 @@ export function createSoulseekPlugin({
     if (j.status !== 'announcing') {
       // A job with files not yet placed holds the only full copy: it goes only once the moves succeed.
       if (j.placing && meta) {
+        // A temp folder that a restart could not remove goes first: its part copy can take the room that the moves
+        // need.
+        if (removeStalePartDir(j.partDir, j.placing)) delete j.partDir
         const failure = finishPlacing(meta.workDir, j.placing)
         if (failure) {
           j.error = placingError(failure)
@@ -1740,9 +1753,6 @@ export function createSoulseekPlugin({
           onchange?.()
           return publicSlskJob(j)
         }
-        // The import folder of the plan is back: so is a temp folder that a restart could not remove.
-        removePartDir(j.partDir, planRoot(j.placing) || stagingRoot)
-        delete j.partDir
         delete j.placing
       }
       if (persistJobs && meta?.workDir) cleanupDir(meta.workDir)

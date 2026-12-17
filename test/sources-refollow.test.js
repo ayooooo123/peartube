@@ -7,10 +7,7 @@ import Corestore from 'corestore'
 import hypercoreCrypto from 'hypercore-crypto'
 import { createSources } from '../src/node/sources.js'
 
-// A follow sent while an unfollow of the same channel cleans up waits for that cleanup. Side by
-// side, the follow made a new record and joined the topic, and the unfollow's last
-// `leaveOverlayTopic` then left it: the channel looked awake with no subscription.
-test('a refollow waits for the unfollow of the same channel to leave its topic', async (t) => {
+async function setup(t) {
   const dir = mkdtempSync(join(tmpdir(), 'peartube-refollow-'))
   const store = new Corestore(join(dir, 'corestore'))
   await store.ready()
@@ -82,6 +79,14 @@ test('a refollow waits for the unfollow of the same channel to leave its topic',
 
   await sources.addSource({ key, kind: 'channel' })
   assert.ok(topics.has(topic))
+  return { sources, key, topic, topics, purging, releasePurge }
+}
+
+// A follow sent while an unfollow of the same channel cleans up waits for that cleanup. Side by
+// side, the follow made a new record and joined the topic, and the unfollow's last
+// `leaveOverlayTopic` then left it: the channel looked awake with no subscription.
+test('a refollow waits for the unfollow of the same channel to leave its topic', async (t) => {
+  const { sources, key, topic, topics, purging, releasePurge } = await setup(t)
   const removing = sources.removeSource(key)
   await purging
   const following = sources.addSource({ key, kind: 'channel' })
@@ -91,4 +96,32 @@ test('a refollow waits for the unfollow of the same channel to leave its topic',
   assert.deepEqual(await removing, { removed: true })
   await following
   assert.ok(topics.has(topic), 'the unfollow left the topic of the channel followed again')
+})
+
+// Unfollow, follow, and unfollow again while the first unfollow still cleans up. The second
+// unfollow found no record (the follow waited for the cleanup), answered `removed: false`, and the
+// follow then subscribed the channel the user unfollowed last.
+test('an unfollow sent after a waiting refollow runs after it', async (t) => {
+  const { sources, key, topic, topics, purging, releasePurge } = await setup(t)
+  const removing = sources.removeSource(key)
+  await purging
+  const following = sources.addSource({ key, kind: 'channel' })
+  let answered = false
+  const unfollowingAgain = sources.removeSource(key).then((res) => {
+    answered = true
+    return res
+  })
+  await new Promise((resolve) => setTimeout(resolve, 100))
+  const answeredEarly = answered
+  releasePurge()
+  assert.equal(
+    answeredEarly,
+    false,
+    'the second unfollow answered before the follow sent ahead of it'
+  )
+  assert.deepEqual(await removing, { removed: true })
+  await following
+  assert.deepEqual(await unfollowingAgain, { removed: true })
+  assert.equal(topics.has(topic), false, 'the channel unfollowed last is still followed')
+  assert.equal(sources.extraSources.has(key), false, 'the channel unfollowed last is still listed')
 })

@@ -259,8 +259,8 @@ async function migrateLegacyDir(ctx, legacyDir, existing, migratedChannels, forc
   let locked = 0
   let holdsActive = false
   const marker = join(legacyDir, `.migrated-to-${ctx.channel.primaryKey.slice(0, 16)}`)
-  // Only trust versioned markers written after failure-safe verification. Pre-fix unversioned
-  // markers from origin/main could be written after incomplete copies and must trigger a fresh scan.
+  // Only trust versioned markers that record `unmigrated: 0`. Unversioned markers and older native v2
+  // markers could be written after incomplete copies, so they trigger a fresh scan and get rewritten.
   let prev = null
   if (!force) {
     try {
@@ -274,7 +274,8 @@ async function migrateLegacyDir(ctx, legacyDir, existing, migratedChannels, forc
     prev.to === ctx.channel.primaryKey &&
     typeof prev.holdsActive === 'boolean' &&
     Number.isSafeInteger(prev.locked) &&
-    prev.locked >= 0
+    prev.locked >= 0 &&
+    prev.unmigrated === 0
   ) {
     return {
       copied,
@@ -334,15 +335,8 @@ async function migrateLegacyDir(ctx, legacyDir, existing, migratedChannels, forc
       unmigrated += res.unmigrated
       if (res.errors.length) errors.push(...res.errors)
       if (res.hadFailure || res.incomplete) hadFailure = true
-      if (
-        !ctx.life.closing &&
-        !res.hadFailure &&
-        !res.incomplete &&
-        res.locked === 0 &&
-        res.unmigrated === 0
-      ) {
-        migratedChannels.add(keyHex)
-      }
+      const clean = !res.hadFailure && !res.incomplete && res.locked === 0 && res.unmigrated === 0
+      if (!ctx.life.closing && clean) migratedChannels.add(keyHex)
     }
   } finally {
     await oldStore.close().catch((err) => {
@@ -361,7 +355,8 @@ async function migrateLegacyDir(ctx, legacyDir, existing, migratedChannels, forc
           at: Date.now(),
           copied,
           locked,
-          holdsActive
+          holdsActive,
+          unmigrated
         },
         { mode: 0o600 }
       )

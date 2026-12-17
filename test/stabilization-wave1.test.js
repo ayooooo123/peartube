@@ -1266,6 +1266,35 @@ test('JS #6: migration propagates bee.update() failure, founded-key lookup failu
   assert.deepEqual(failCopy.removedSources, [])
   rmSync(marker, { force: true })
 
+  // 1b. A version 2 marker without `unmigrated` (older native builds wrote it after skipping
+  // incomplete blobs) must not be trusted either.
+  writeFileSync(
+    marker,
+    JSON.stringify({
+      version: 2,
+      to: activeKey,
+      at: Date.now(),
+      copied: 0,
+      locked: 0,
+      holdsActive: false
+    }),
+    { mode: 0o600 }
+  )
+  const failCopyV2 = buildMigrator(async () => {
+    throw new Error('simulated copy failure on rescan')
+  })
+  const reclaimV2Marker = await failCopyV2.migrator.reclaimLegacyStorage({
+    legacyDirs: [legacyDir]
+  })
+  assert.equal(
+    reclaimV2Marker.removed,
+    0,
+    'a v2 marker without unmigrated must not delete legacyDir'
+  )
+  assert.equal(existsSync(legacyDir), true, 'legacyDir with uncopied media must survive reclaim')
+  assert.deepEqual(failCopyV2.removedSources, [])
+  rmSync(marker, { force: true })
+
   // 2. bee.update() failure must propagate, preventing marker write and ghost-source deletion.
   const origUpdate = Autobee.prototype.update
   Autobee.prototype.update = async function () {

@@ -35,6 +35,7 @@ import { createChromecastController } from '../src/cast-chromecast.js'
 import { NS, APP } from '../src/castv2.js'
 import { createCatalogCache } from '../src/node/catalog-cache.js'
 import { createMigrator } from '../src/node/migrate.js'
+import { readLegacyIdentity } from '../src/node/migrate-helpers.js'
 import { createNode } from '../src/index.js'
 import { StateFileError, readJsonState, writeJsonState } from '../src/state-file.js'
 
@@ -1207,7 +1208,7 @@ test('JS #6: migration propagates bee.update() failure, founded-key lookup failu
   await oldNode.append(op)
   await oldNode.close()
 
-  const buildMigrator = (putFn) => {
+  const buildMigrator = (putFn, activeSeed = '') => {
     const removedSources = []
     const deletedAccountKeys = []
     const migrator = createMigrator({
@@ -1217,7 +1218,7 @@ test('JS #6: migration propagates bee.update() failure, founded-key lookup failu
         foundedKey: () => '',
         formerFoundedKeys: () => [],
         isVaultLocked: () => false,
-        idVault: { channelKey: activeKey }
+        idVault: { channelKey: activeKey, masterSeedHex: () => activeSeed }
       },
       storage: { store: activeNode.store },
       channel: {
@@ -1267,7 +1268,10 @@ test('JS #6: migration propagates bee.update() failure, founded-key lookup failu
   rmSync(marker, { force: true })
 
   // 1b. A version 2 marker without `unmigrated` (older native builds wrote it after skipping
-  // incomplete blobs) must not be trusted either.
+  // incomplete blobs) must not be trusted either. The folder belongs to the active account here,
+  // so a trusted marker would let reclaim delete it.
+  const legacySeed = readLegacyIdentity(legacyDir).seed
+  assert.ok(legacySeed, 'the legacy folder records its account seed')
   writeFileSync(
     marker,
     JSON.stringify({
@@ -1282,7 +1286,7 @@ test('JS #6: migration propagates bee.update() failure, founded-key lookup failu
   )
   const failCopyV2 = buildMigrator(async () => {
     throw new Error('simulated copy failure on rescan')
-  })
+  }, legacySeed)
   const reclaimV2Marker = await failCopyV2.migrator.reclaimLegacyStorage({
     legacyDirs: [legacyDir]
   })

@@ -1344,13 +1344,15 @@ export function createSoulseekPlugin({
           for (const { d, dst } of moves) {
             placed.add(basename(dst))
             moveFile(d.tmpPath, dst, job.partDir.dir)
+            // Noted as it lands: a later move that fails leaves this file out of its download folder, so a restart's
+            // `finishPlacing` skips it and only this note keeps it on the list of files the relay mirrored.
+            noteMirrored(finalAlbumDir, [basename(dst)])
             if (sidecar) writeFileSync(`${dst}.json`, sidecar)
           }
         } finally {
           removePartDir(job.partDir)
           delete job.partDir
         }
-        noteMirrored(finalAlbumDir, placed)
         delete job.placing
         saveJobs()
         cleanupDir(workDir)

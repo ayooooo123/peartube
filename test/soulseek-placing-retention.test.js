@@ -207,6 +207,43 @@ test('a placement gives each file its own name: One.flac in the folder, then One
   await second.stop()
 })
 
+test('a placement that fails part way lists the files it moved as mirrored, and a restart lists the rest', async (t) => {
+  const storage = mkdtempSync(join(tmpdir(), 'pt-slsk-part-moved-'))
+  t.after(() => rmSync(storage, { recursive: true, force: true }))
+  const served = new Map([
+    ['Music\\Artist - Album\\One.flac', [track(80)]],
+    ['Music\\Artist - Album\\Two.flac', [track(81)]]
+  ])
+  let calls = 0
+  const first = plugin(storage, {
+    served,
+    move: (from, to) => {
+      if (++calls === 2) throw new Error('disk is full')
+      renameSync(from, to)
+    }
+  })
+  await assert.rejects(
+    first.mirror({
+      username: 'peer',
+      title: 'Artist - Album (2024)',
+      wait: true,
+      files: ['One.flac', 'Two.flac'].map((n) => ({
+        filename: `Music\\Artist - Album\\${n}`,
+        size: track(0).length
+      }))
+    }),
+    /disk is full/
+  )
+  const list = join(storage, 'staging', 'Artist - Album', MIRRORED_LIST)
+  const listed = () => (existsSync(list) ? JSON.parse(readFileSync(list, 'utf8')).sort() : [])
+  assert.deepEqual(listed(), ['One.flac'], 'the moved track is listed as mirrored')
+  await first.stop()
+
+  const second = plugin(storage, { served })
+  assert.deepEqual(listed(), ['One.flac', 'Two.flac'], 'the restart placed and listed the rest')
+  await second.stop()
+})
+
 test('a placement whose plan cannot be saved moves no file, and a restart keeps the download', async (t) => {
   const storage = mkdtempSync(join(tmpdir(), 'pt-slsk-plan-save-'))
   t.after(() => rmSync(storage, { recursive: true, force: true }))

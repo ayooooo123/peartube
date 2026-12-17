@@ -949,8 +949,15 @@ export function createSoulseekPlugin({
     const root = planRoot(placing) ?? current
     // A plan for another import folder waits while that folder is gone: a folder made here would hold the files where
     // no import looks. A read-only one fails below, and waits too.
-    if (root !== current && !statSync(root, { throwIfNoEntry: false })?.isDirectory())
-      return `the import folder ${root} is not available`
+    // bare-fs ignores `throwIfNoEntry`, so a missing folder throws there.
+    if (root !== current) {
+      const gone = `the import folder ${root} is not available`
+      try {
+        if (!statSync(root).isDirectory()) return gone
+      } catch {
+        return gone
+      }
+    }
     let partDir
     try {
       partDir = makePartDir(root)

@@ -21,6 +21,7 @@ import {
   openSync,
   readFileSync,
   readSync,
+  readdirSync,
   renameSync,
   rmdirSync,
   rmSync,
@@ -93,6 +94,12 @@ function fileIdentity(path) {
 function planRoot(placing) {
   const root = placing[0]?.root
   return typeof root === 'string' ? resolve(root) : null
+}
+
+// The album folder of a plan in its import folder `root`: the placement made it before its temp folder.
+function planAlbum(root, placing) {
+  const to = placing[0]?.to
+  return typeof to === 'string' ? dirname(resolve(root, to)) : null
 }
 
 // Whether `path` is a folder. A stat of a missing path throws: bare-fs has no option to answer undefined.
@@ -958,8 +965,20 @@ export function createSoulseekPlugin({
     const current = resolve(stagingRoot)
     const root = planRoot(placing) ?? current
     // A plan for another import folder waits while that folder is gone: a folder made here would hold the files where
-    // no import looks. A read-only one fails below, and waits too.
-    if (root !== current && !isDirectory(root)) return `the import folder ${root} is not available`
+    // no import looks. A read-only one fails below, and waits too. So does one with no entry at all while the album
+    // folder of the plan is missing: an unmounted drive can leave its empty mount folder, and the files would go to the
+    // disk under it. An album folder deleted from a library that holds anything still places.
+    const unmounted = () => {
+      const album = planAlbum(root, placing)
+      if (album !== null && isDirectory(album)) return false
+      try {
+        return readdirSync(root).length === 0
+      } catch {
+        return false
+      }
+    }
+    if (root !== current && (!isDirectory(root) || unmounted()))
+      return `the import folder ${root} is not available`
     let partDir
     try {
       partDir = makePartDir(root)
@@ -1053,9 +1072,7 @@ export function createSoulseekPlugin({
   // the record can go.
   function removeStalePartDir(record, placing) {
     const root = (Array.isArray(placing) && planRoot(placing)) || resolve(stagingRoot)
-    const to = Array.isArray(placing) ? placing[0]?.to : undefined
-    const album = typeof to === 'string' ? dirname(resolve(root, to)) : null
-    return removePartDir(record, root, album)
+    return removePartDir(record, root, Array.isArray(placing) ? planAlbum(root, placing) : null)
   }
 
   // Moves one saved download `src` to its `planned` name, or to a free name (`freePath`) when a file or a sidecar in

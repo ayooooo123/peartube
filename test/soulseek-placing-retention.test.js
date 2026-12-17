@@ -381,6 +381,37 @@ test('a placement whose plan cannot be saved moves no file, and a restart keeps 
   await second.stop()
 })
 
+// A restart with an empty mount folder for the plan's import folder (an unmounted drive, its album folder missing)
+// places nothing there and keeps the plan and the download, until the folder holds any entry.
+test('a plan waits while its import folder is an empty mount folder', async (t) => {
+  const storage = mkdtempSync(join(tmpdir(), 'pt-slsk-mount-wait-'))
+  t.after(() => rmSync(storage, { recursive: true, force: true }))
+  const jobsFile = join(storage, 'soulseek-jobs.json')
+  const watch = join(storage, 'watch')
+  mkdirSync(watch)
+  const full = track(82)
+  const mount = jobFixture(storage, {
+    id: 'mount',
+    files: { '01 - One.flac': full },
+    placing: [{ from: '01 - One.flac', to: join('Artist', 'Album', '01 - One.flac'), root: watch }]
+  })
+  writeJobs(storage, [mount.entry])
+  await plugin(storage).stop()
+  assert.deepEqual(readdirSync(watch), [], 'nothing went to the mount folder')
+  const saved = JSON.parse(readFileSync(jobsFile, 'utf8')).jobs[0]
+  assert.ok(Array.isArray(saved.placing), 'the plan stays')
+  assert.match(saved.error, /is not available/)
+  assert.equal(sha(readFileSync(join(mount.workDir, '01 - One.flac'))), sha(full))
+
+  // The drive is mounted: its folder holds something.
+  writeFileSync(join(watch, 'library.txt'), '')
+  await plugin(storage).stop()
+  const album = join(watch, 'Artist', 'Album')
+  assert.equal(sha(readFileSync(join(album, '01 - One.flac'))), sha(full))
+  assert.deepEqual(JSON.parse(readFileSync(join(album, MIRRORED_LIST), 'utf8')), ['01 - One.flac'])
+  assert.equal(JSON.parse(readFileSync(jobsFile, 'utf8')).jobs[0].placing, undefined)
+})
+
 // An unmounted drive can leave an empty mount folder: a temp folder that is not found there is not proven gone, so the
 // restart keeps its record.
 test('an empty mount folder keeps the record of a temp folder', async (t) => {
@@ -469,7 +500,9 @@ test('a temp folder on an offline drive keeps its record', async (t) => {
   }
 
   await kept('offline')
-  // The drive is back, with the folder and the copy that the stopped move left in it.
+  // The drive is back, with the album folder that the placement made, and the temp folder and the copy that the
+  // stopped move left.
+  mkdirSync(join(watch, 'Artist', 'Album'), { recursive: true })
   mkdirSync(part, { recursive: true })
   writeFileSync(join(part, 'owner'), 'token')
   writeFileSync(join(part, 'part'), full.subarray(0, 10))
@@ -525,6 +558,8 @@ test('a plan for an import folder that is gone waits for it', async (t) => {
 
   assert.match(await waits('gone'), /is not available/)
   mkdirSync(watch)
+  // A mounted drive: its folder holds something.
+  writeFileSync(join(watch, 'library.txt'), '')
   if (process.platform !== 'win32' && process.getuid?.() !== 0) {
     chmodSync(watch, 0o555)
     await waits('read-only')

@@ -19,6 +19,7 @@ import { createCatalog } from './node/catalog.js'
 import { createAccountSync } from './node/account.js'
 import { createNodeRuntime } from './node/runtime.js'
 import {
+  createWriterOrder,
   overlayDeviceNames,
   recordSelfDeviceLink,
   renameDevice,
@@ -256,6 +257,8 @@ async function openNode(
     return finalizeClaim(ctx.identity.switchMnemonic(phrase), alias)
   }
 
+  const inWriterOrder = createWriterOrder()
+
   async function rotateEpoch() {
     if (ctx.identity.isVaultLocked()) throw new Error('Vault is locked')
     if (!ctx.identity.idVault) throw new Error('Account vault required to rotate subscriber epochs')
@@ -485,8 +488,8 @@ async function openNode(
     onPairChange: ctx.pairing.onChange,
     onPairEvent: ctx.pairing.onEvent,
     grantWriter: ctx.channel.grantWriter,
-    renameWriter: (writerKey, name) => renameDevice(ctx, writerKey, name),
-    revokeWriter: (writerKey, opts) => revokeDevice(ctx, writerKey, opts),
+    renameWriter: (writerKey, name) => inWriterOrder(() => renameDevice(ctx, writerKey, name)),
+    revokeWriter: (writerKey, opts) => inWriterOrder(() => revokeDevice(ctx, writerKey, opts)),
     claimWithSeed,
     claimWithMnemonic,
     generateRecoveryPhrase,

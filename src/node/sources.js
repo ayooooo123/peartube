@@ -20,6 +20,8 @@ export async function createSources(ctx) {
   // and overlay topics open in RAM while hibernated channels serve instant cached views and rotate smoothly.
   const activeSourceCap = Math.max(1, Number(maxActiveSources) || (isWorklet ? 8 : 24))
   const extraSources = new Map()
+  // Unfollows still cleaning up, by key: `addSource` of the key waits for the promise.
+  const unfollowing = new Map()
   const activeSources = new Set()
   let primaryAlias = ''
   let touchClock = 0
@@ -363,6 +365,9 @@ export async function createSources(ctx) {
         )
       }
     }
+    // An unfollow of this channel still cleaning up leaves its topic and purges its landing at the
+    // end; a record made before then would lose both, so the follow waits for it.
+    while (!extraSources.has(key) && unfollowing.has(key)) await unfollowing.get(key)
     const { src, existed } = ensureSourceRecord(key, alias)
     if (wake) await wakeSource(key, { touch: true })
     if (!existed || alias) ctx.update()
@@ -376,12 +381,22 @@ export async function createSources(ctx) {
     const src = extraSources.get(k)
     if (!src) return { removed: false }
     extraSources.delete(k)
-    src.refreshLock.destroy()
-    catalogCache.deleteChannel(k)
-    scheduleCatalogSave()
-    if (src.opening) await src.opening.catch(() => {})
-    await hibernateSource(src, { purge: true })
-    await ctx.net.leaveOverlayTopic(`channel:${k}`)
+    let cleaned
+    const cleaning = new Promise((resolve) => {
+      cleaned = resolve
+    })
+    unfollowing.set(k, cleaning)
+    try {
+      src.refreshLock.destroy()
+      catalogCache.deleteChannel(k)
+      scheduleCatalogSave()
+      if (src.opening) await src.opening.catch(() => {})
+      await hibernateSource(src, { purge: true })
+      await ctx.net.leaveOverlayTopic(`channel:${k}`)
+    } finally {
+      if (unfollowing.get(k) === cleaning) unfollowing.delete(k)
+      cleaned()
+    }
     ctx.update()
     return { removed: true }
   }

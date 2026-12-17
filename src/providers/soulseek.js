@@ -965,10 +965,12 @@ export function createSoulseekPlugin({
     const current = resolve(stagingRoot)
     const root = planRoot(placing) ?? current
     // A plan for another import folder waits while that folder is gone: a folder made here would hold the files where
-    // no import looks. A read-only one fails below, and waits too. So does one with no entry at all while the album
-    // folder of the plan is missing: an unmounted drive can leave its empty mount folder, and the files would go to the
-    // disk under it. An album folder deleted from a library that holds anything still places.
+    // no import looks. A read-only one fails below, and waits too. Any import folder but the storage's own `staging`
+    // waits while it holds no entry at all and the album folder of the plan is missing: an unmounted drive can leave
+    // its empty mount folder, which the host then takes as the import folder, and the files would go to the disk under
+    // it. An album folder deleted from a library that holds anything still places.
     const unmounted = () => {
+      if (root === resolve(storage, 'staging')) return false
       const album = planAlbum(root, placing)
       if (album !== null && isDirectory(album)) return false
       try {
@@ -977,7 +979,7 @@ export function createSoulseekPlugin({
         return false
       }
     }
-    if (root !== current && (!isDirectory(root) || unmounted()))
+    if ((root !== current && !isDirectory(root)) || unmounted())
       return `the import folder ${root} is not available`
     let partDir
     try {

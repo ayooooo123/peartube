@@ -18,7 +18,7 @@ import fs, {
 } from 'node:fs'
 import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { createSoulseekPlugin } from '../src/providers/soulseek.js'
 import { MIRRORED_LIST, freePath } from '../src/providers/staging.js'
 
@@ -107,11 +107,14 @@ function plugin(
     failMoves = false,
     moves = { fail: failMoves },
     served,
-    move = (from, to) => renameSync(from, to)
+    move = (from, to) => renameSync(from, to),
+    // The import folder, as the host passes a writable `watch-dir`.
+    stagingRoot = join(storage, 'staging')
   } = {}
 ) {
   return createSoulseekPlugin({
     storage,
+    stagingRoot,
     slskUser: 'tester',
     slskPass: 'secret',
     persistJobs: true,
@@ -410,6 +413,65 @@ test('a plan waits while its import folder is an empty mount folder', async (t) 
   assert.equal(sha(readFileSync(join(album, '01 - One.flac'))), sha(full))
   assert.deepEqual(JSON.parse(readFileSync(join(album, MIRRORED_LIST), 'utf8')), ['01 - One.flac'])
   assert.equal(JSON.parse(readFileSync(jobsFile, 'utf8')).jobs[0].placing, undefined)
+})
+
+// The host takes a writable empty mount folder (an unmounted drive) as the import folder: a restart places nothing
+// there while the album folder of the plan is missing, and keeps the plan and the download until the folder holds any
+// entry.
+test('a plan waits while the current import folder is an empty mount folder', async (t) => {
+  const storage = mkdtempSync(join(tmpdir(), 'pt-slsk-current-mount-'))
+  t.after(() => rmSync(storage, { recursive: true, force: true }))
+  const jobsFile = join(storage, 'soulseek-jobs.json')
+  const watch = resolve(storage, 'watch')
+  mkdirSync(watch)
+  const full = track(83)
+  const current = jobFixture(storage, {
+    id: 'current',
+    files: { '01 - One.flac': full },
+    placing: [{ from: '01 - One.flac', to: join('Artist', 'Album', '01 - One.flac'), root: watch }]
+  })
+  writeJobs(storage, [current.entry])
+  await plugin(storage, { stagingRoot: watch }).stop()
+  assert.deepEqual(readdirSync(watch), [], 'nothing went to the mount folder')
+  const saved = JSON.parse(readFileSync(jobsFile, 'utf8')).jobs[0]
+  assert.ok(Array.isArray(saved.placing), 'the plan stays')
+  assert.match(saved.error, /is not available/)
+  assert.equal(sha(readFileSync(join(current.workDir, '01 - One.flac'))), sha(full))
+
+  // The drive is mounted: its folder holds something.
+  writeFileSync(join(watch, 'library.txt'), '')
+  await plugin(storage, { stagingRoot: watch }).stop()
+  assert.equal(sha(readFileSync(join(watch, 'Artist', 'Album', '01 - One.flac'))), sha(full))
+  assert.equal(JSON.parse(readFileSync(jobsFile, 'utf8')).jobs[0].placing, undefined)
+})
+
+// The storage's own `staging` folder is never a mount: a plan for it places even while it is empty and the import
+// folder is another one.
+test('an empty storage staging folder still takes its plan', async (t) => {
+  const storage = mkdtempSync(join(tmpdir(), 'pt-slsk-own-staging-'))
+  t.after(() => rmSync(storage, { recursive: true, force: true }))
+  const staging = resolve(storage, 'staging')
+  mkdirSync(staging)
+  const watch = join(storage, 'watch')
+  mkdirSync(watch)
+  writeFileSync(join(watch, 'library.txt'), '')
+  const full = track(84)
+  const own = jobFixture(storage, {
+    id: 'own',
+    files: { '01 - One.flac': full },
+    placing: [
+      { from: '01 - One.flac', to: join('Artist', 'Album', '01 - One.flac'), root: staging }
+    ]
+  })
+  writeJobs(storage, [own.entry])
+  await plugin(storage, { stagingRoot: watch }).stop()
+  const placed = join(staging, 'Artist', 'Album', '01 - One.flac')
+  assert.ok(existsSync(placed), 'the plan placed into the storage’s staging folder')
+  assert.equal(sha(readFileSync(placed)), sha(full))
+  assert.equal(
+    JSON.parse(readFileSync(join(storage, 'soulseek-jobs.json'), 'utf8')).jobs[0].placing,
+    undefined
+  )
 })
 
 // An unmounted drive can leave an empty mount folder: a temp folder that is not found there is not proven gone, so the

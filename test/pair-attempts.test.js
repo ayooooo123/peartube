@@ -98,18 +98,24 @@ test('a failed join keeps the code of the join beside it', async (t) => {
   const started = owner.pairStart({ deviceName: 'Owner' })
   const joining = device.pairJoin({ uri: started.uri, deviceName: 'Phone', timeoutMs: 20_000 })
   joining.catch(() => {})
-  let request = null
-  while (!request) {
-    request = owner.pairStatus()?.pendingRequest || null
-    if (!request) await new Promise((resolve) => setTimeout(resolve, 50))
+  // The request the owner holds, once the device shows its code. A request whose connection the
+  // swarm dropped goes again with a new code, which replaces both.
+  const shownRequest = async () => {
+    for (let i = 0; i < 100; i++) {
+      const request = owner.pairStatus()?.pendingRequest
+      if (request && device.pairStatus()?.joining?.sasCode === request.sasCode) return request
+      await new Promise((resolve) => setTimeout(resolve, 100))
+    }
+    return null
   }
+  while (!owner.pairStatus()?.pendingRequest) {
+    await new Promise((resolve) => setTimeout(resolve, 50))
+  }
+  assert.ok(await shownRequest(), 'the device shows no code of its request')
   const nowhere = createPairInvite({ peerKey: NOWHERE })
   await assert.rejects(device.pairJoin({ uri: nowhere.uri, timeoutMs: 1_000 }))
-  assert.equal(
-    device.pairStatus()?.joining?.sasCode,
-    request.sasCode,
-    'the failed join cleared the code of the join beside it'
-  )
+  const request = await shownRequest()
+  assert.ok(request, 'the failed join cleared the code of the join beside it')
   owner.pairDeny(request.requestId, 'denied')
   await assert.rejects(joining)
 })

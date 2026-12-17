@@ -95,6 +95,15 @@ function planRoot(placing) {
   return typeof root === 'string' ? resolve(root) : null
 }
 
+// Whether `path` is a folder. A stat of a missing path throws: bare-fs has no option to answer undefined.
+function isDirectory(path) {
+  try {
+    return statSync(path).isDirectory()
+  } catch {
+    return false
+  }
+}
+
 // Sets or clears a plan entry's `identity`; an entry without one is written without the field.
 function setIdentity(p, identity) {
   if (identity) p.identity = identity
@@ -857,11 +866,12 @@ export function createSoulseekPlugin({
       const closedWhileSaving = saved && status === 'queued'
       if (closedWhileSaving) status = 'failed'
       // The temp folder is in the import folder that the plan was made in.
-      removePartDir(
-        entry.partDir,
-        (Array.isArray(entry.placing) && planRoot(entry.placing)) || stagingRoot
-      )
+      const partRoot = (Array.isArray(entry.placing) && planRoot(entry.placing)) || stagingRoot
       const unplaced = Array.isArray(entry.placing) ? finishPlacing(workDir, entry.placing) : null
+      // Its record stays while the folder does not go (the drive is offline or read-only): it is the only way to find
+      // the copy that a stopped move left there.
+      const partDir =
+        entry.partDir && !removePartDir(entry.partDir, partRoot) ? entry.partDir : null
       let error = entry.error || null
       if (unplaced) error = placingError(unplaced)
       else if (closedWhileSaving || Array.isArray(entry.placing))
@@ -922,6 +932,7 @@ export function createSoulseekPlugin({
         ...(entry.note ? { note: entry.note } : {}),
         ...(saved ? { saved: true } : {}),
         ...(unplaced ? { placing: entry.placing } : {}),
+        ...(partDir ? { partDir } : {}),
         ...(status === 'done' ? { size: bytes, sha256s: [] } : {}),
         cancelled: false,
         progressAt: now
@@ -949,15 +960,7 @@ export function createSoulseekPlugin({
     const root = planRoot(placing) ?? current
     // A plan for another import folder waits while that folder is gone: a folder made here would hold the files where
     // no import looks. A read-only one fails below, and waits too.
-    // bare-fs ignores `throwIfNoEntry`, so a missing folder throws there.
-    if (root !== current) {
-      const gone = `the import folder ${root} is not available`
-      try {
-        if (!statSync(root).isDirectory()) return gone
-      } catch {
-        return gone
-      }
-    }
+    if (root !== current && !isDirectory(root)) return `the import folder ${root} is not available`
     let partDir
     try {
       partDir = makePartDir(root)
@@ -1019,7 +1022,9 @@ export function createSoulseekPlugin({
 
   // Removes the two files that a placement puts in its temp folder, then the folder if it is empty. A folder is the
   // placement's only when it is directly in the import folder `root` and its `owner` file holds the recorded token.
-  // Any other folder, and any other file in the folder, stays.
+  // Any other folder, and any other file in the folder, stays. Answers whether nothing of the placement can be left
+  // there: false while the import folder is gone (an offline drive) or a file of the folder does not go, so the record
+  // stays for a later try.
   function removePartDir(record, root = stagingRoot) {
     const dir = record?.dir
     if (
@@ -1028,15 +1033,18 @@ export function createSoulseekPlugin({
       dirname(resolve(dir)) !== resolve(root) ||
       !PART_DIR_NAME.test(basename(dir))
     )
-      return
+      return true
     try {
-      if (readFileSync(join(dir, PART_OWNER), 'utf8') !== record.token) return
+      if (readFileSync(join(dir, PART_OWNER), 'utf8') !== record.token) return true
       rmSync(join(dir, PART_FILE), { force: true })
       rmSync(join(dir, PART_OWNER))
       rmdirSync(dir)
+      return true
     } catch (err) {
-      if (err?.code !== 'ENOENT')
-        logger.warn('soulseek temp folder removal failed:', err?.message || err)
+      // The folder is gone, unless the import folder is: an offline drive still holds it.
+      if (err?.code === 'ENOENT') return isDirectory(root)
+      logger.warn('soulseek temp folder removal failed:', err?.message || err)
+      return false
     }
   }
 
@@ -1415,8 +1423,9 @@ export function createSoulseekPlugin({
             if (sidecar) writeFileSync(`${dst}.json`, sidecar)
           }
         } finally {
-          removePartDir(job.partDir)
-          delete job.partDir
+          // A temp folder that does not go (the drive went offline) keeps its record, so a restart removes the copy
+          // that a stopped move left in it.
+          if (removePartDir(job.partDir)) delete job.partDir
         }
         delete job.placing
         saveJobs()
@@ -1731,6 +1740,9 @@ export function createSoulseekPlugin({
           onchange?.()
           return publicSlskJob(j)
         }
+        // The import folder of the plan is back: so is a temp folder that a restart could not remove.
+        removePartDir(j.partDir, planRoot(j.placing) || stagingRoot)
+        delete j.partDir
         delete j.placing
       }
       if (persistJobs && meta?.workDir) cleanupDir(meta.workDir)

@@ -381,6 +381,56 @@ test('a placement whose plan cannot be saved moves no file, and a restart keeps 
   await second.stop()
 })
 
+// A restart while the drive of the plan's import folder is offline or read-only keeps the record of the temp folder
+// that a stopped copy left there, and removes it once it can.
+test('a temp folder on an offline drive keeps its record', async (t) => {
+  const storage = mkdtempSync(join(tmpdir(), 'pt-slsk-part-offline-'))
+  const watch = join(storage, 'watch')
+  const part = join(watch, '.slsk-part-Abc123')
+  t.after(() => {
+    if (existsSync(watch)) chmodSync(watch, 0o755)
+    if (existsSync(part)) chmodSync(part, 0o755)
+    rmSync(storage, { recursive: true, force: true })
+  })
+  const jobsFile = join(storage, 'soulseek-jobs.json')
+  const full = track(79)
+  const offline = jobFixture(storage, {
+    id: 'offline',
+    files: { '01 - One.flac': full },
+    placing: [{ from: '01 - One.flac', to: join('Artist', 'Album', '01 - One.flac'), root: watch }],
+    partDir: { dir: part, token: 'token' }
+  })
+  writeJobs(storage, [offline.entry])
+  const kept = async (why) => {
+    await plugin(storage).stop()
+    assert.deepEqual(
+      JSON.parse(readFileSync(jobsFile, 'utf8')).jobs[0].partDir,
+      { dir: part, token: 'token' },
+      `${why}: the record of the temp folder stays`
+    )
+  }
+
+  await kept('offline')
+  // The drive is back, with the folder and the copy that the stopped move left in it.
+  mkdirSync(part, { recursive: true })
+  writeFileSync(join(part, 'owner'), 'token')
+  writeFileSync(join(part, 'part'), full.subarray(0, 10))
+  if (process.platform !== 'win32' && process.getuid?.() !== 0) {
+    // A read-only drive: neither folder takes a change.
+    chmodSync(part, 0o555)
+    chmodSync(watch, 0o555)
+    await kept('read-only')
+    assert.ok(existsSync(join(part, 'part')))
+    chmodSync(watch, 0o755)
+    chmodSync(part, 0o755)
+  }
+
+  await plugin(storage).stop()
+  assert.equal(existsSync(part), false, 'the temp folder and its copy are gone')
+  assert.equal(sha(readFileSync(join(watch, 'Artist', 'Album', '01 - One.flac'))), sha(full))
+  assert.equal(JSON.parse(readFileSync(jobsFile, 'utf8')).jobs[0].partDir, undefined)
+})
+
 // A restart that sweeps another import folder (the one of the plan is gone or read-only) keeps the plan and the
 // download until that folder is back, then places the files there.
 test('a plan for an import folder that is gone waits for it', async (t) => {

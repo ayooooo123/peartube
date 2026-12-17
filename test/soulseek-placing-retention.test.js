@@ -7,6 +7,7 @@ import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import fs, {
   chmodSync,
+  cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -14,11 +15,12 @@ import fs, {
   readdirSync,
   renameSync,
   rmSync,
+  rmdirSync,
   writeFileSync
 } from 'node:fs'
 import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 import { createSoulseekPlugin } from '../src/providers/soulseek.js'
 import { MIRRORED_LIST, freePath } from '../src/providers/staging.js'
 
@@ -799,17 +801,17 @@ test('a placement whose temp folder fails keeps no plan', async (t) => {
   const storage = mkdtempSync(join(tmpdir(), 'pt-slsk-part-fail-'))
   t.after(() => rmSync(storage, { recursive: true, force: true }))
   const jobsFile = join(storage, 'soulseek-jobs.json')
-  const mkdtemp = fs.mkdtempSync
+  const mkdir = fs.mkdirSync
   const restore = () => {
-    fs.mkdtempSync = mkdtemp
+    fs.mkdirSync = mkdir
     syncBuiltinESMExports()
   }
   t.after(restore)
   // Each new placement temp folder fails, as on a full disk.
-  fs.mkdtempSync = (prefix, ...rest) => {
-    if (prefix.includes('.slsk-part-'))
+  fs.mkdirSync = (path, ...rest) => {
+    if (String(path).includes('.slsk-part-'))
       throw Object.assign(new Error('no space left on device'), { code: 'ENOSPC' })
-    return mkdtemp(prefix, ...rest)
+    return mkdir(path, ...rest)
   }
   syncBuiltinESMExports()
   const one = track(77)
@@ -1333,4 +1335,254 @@ test('a mirror with no free name fails before it moves a file, and keeps every d
     'both downloads stay in the download folder'
   )
   await p.stop()
+})
+
+// The placement matrix. A placement (a restart's recovery, or a dismissal) stops at each of its steps; the next start
+// meets the plan's import folder in each state; later the drive is back. After every start and dismissal:
+// (I1) a temp folder in an import folder has its record on the job list;
+// (I2) nothing lands outside the plan's import folder: nothing in the fallback folder, nothing in an empty mount, and no
+//      folder made where an offline drive was;
+// (I3) until the track is placed, the job, its plan and its download stay;
+// (I4) once the drive is back, the track is placed once and no part copy is left.
+// A plan saved before plans named their import folder (`legacy`) places into the folder of the start that recovers it.
+// If the stop came before that folder was saved, the next start, with the drive offline, falls back and places there.
+const STOPS = [
+  'before the record',
+  'after the record',
+  'before the copy',
+  'mid-copy',
+  'after the move',
+  'before the last save',
+  'after the last save'
+]
+const DRIVES = [
+  'up',
+  'offline',
+  'empty mount',
+  ...(process.platform !== 'win32' && process.getuid?.() !== 0 ? ['unreadable'] : []),
+  'legacy'
+]
+
+// Runs one cell; answers the first rule it breaks, or null.
+async function placementCell(kind, stopAt, drive) {
+  const storage = mkdtempSync(join(tmpdir(), 'pt-slsk-matrix-'))
+  const watch = join(storage, 'watch')
+  const offline = join(storage, 'watch-offline')
+  const staging = join(storage, 'staging')
+  const jobsFile = join(storage, 'soulseek-jobs.json')
+  const snapshot = mkdtempSync(join(tmpdir(), 'pt-slsk-matrix-stop-'))
+  const rename = fs.renameSync
+  const full = track(88)
+  const legacy = drive === 'legacy'
+  const home = legacy && stopAt === 'before the record' ? staging : watch
+  try {
+    mkdirSync(watch)
+    writeFileSync(join(watch, 'library.txt'), 'the library')
+    const job = jobFixture(storage, {
+      id: 'cell',
+      files: { '01 - One.flac': full },
+      placing: [
+        {
+          from: '01 - One.flac',
+          to: join('Artist', 'Album', '01 - One.flac'),
+          ...(legacy ? {} : { root: resolve(watch) })
+        }
+      ]
+    })
+    writeJobs(storage, [job.entry])
+
+    // The stopping placement. The process stops at `stopAt`: the files stay as they are at that moment.
+    let taken = false
+    let moved = false
+    let recorded = false
+    let last = false
+    const take = (at) => {
+      if (at !== stopAt || taken) return
+      taken = true
+      cpSync(storage, snapshot, {
+        recursive: true,
+        filter: (src) => !basename(src).startsWith('soulseek-jobs.json.tmp')
+      })
+    }
+    const move = (from, to, partDir) => {
+      take('before the copy')
+      writeFileSync(join(partDir, 'part'), full.subarray(0, 10))
+      take('mid-copy')
+      rmSync(join(partDir, 'part'))
+      renameSync(from, to)
+      moved = true
+      take('after the move')
+    }
+    if (kind === 'dismissal') renameSync(watch, offline)
+    fs.renameSync = (from, to) => {
+      if (to !== jobsFile) return rename(from, to)
+      const entry = JSON.parse(readFileSync(from, 'utf8')).jobs.find((j) => j.id === 'cell')
+      const at =
+        !recorded && entry?.partDir
+          ? 'record'
+          : moved && !last && !entry?.placing
+            ? 'last save'
+            : null
+      if (at === 'record') recorded = true
+      if (at === 'last save') last = true
+      if (at) take(`before the ${at}`)
+      rename(from, to)
+      if (at) take(`after the ${at}`)
+    }
+    syncBuiltinESMExports()
+    if (kind === 'restart') {
+      await plugin(storage, { stagingRoot: watch, move }).stop()
+    } else {
+      // The start meets no import folder and waits; the drive is back, and the dismissal places.
+      const run = plugin(storage, { stagingRoot: watch, move })
+      rename(offline, watch)
+      run.cancelJob('cell')
+      await run.stop()
+    }
+    fs.renameSync = rename
+    syncBuiltinESMExports()
+    assert.ok(taken, `the placement reached "${stopAt}"`)
+    rmSync(storage, { recursive: true, force: true })
+    cpSync(snapshot, storage, { recursive: true })
+
+    const down = () => {
+      if (drive === 'up') return
+      if (drive === 'unreadable') return chmodSync(watch, 0)
+      renameSync(watch, offline)
+      if (drive === 'empty mount') mkdirSync(watch)
+    }
+    const back = () => {
+      if (drive === 'up') return
+      if (drive === 'unreadable') return chmodSync(watch, 0o755)
+      if (drive === 'empty mount') rmdirSync(watch)
+      renameSync(offline, watch)
+    }
+    const files = (dir, out = []) => {
+      if (!existsSync(dir)) return out
+      for (const e of readdirSync(dir, { withFileTypes: true })) {
+        const path = join(dir, e.name)
+        if (e.isDirectory()) files(path, out)
+        else out.push(path)
+      }
+      return out
+    }
+    const check = (phase, placed) => {
+      const locked = drive === 'unreadable' && existsSync(watch) && !readable(watch)
+      if (locked) chmodSync(watch, 0o755)
+      try {
+        const saved = existsSync(jobsFile)
+          ? JSON.parse(readFileSync(jobsFile, 'utf8')).jobs.find((j) => j.id === 'cell')
+          : undefined
+        const disk = existsSync(offline) ? offline : watch
+        // I1
+        for (const [dir, named] of [
+          [disk, watch],
+          [staging, staging]
+        ])
+          for (const name of existsSync(dir) ? readdirSync(dir) : [])
+            if (name.startsWith('.slsk-part-'))
+              assert.equal(
+                saved?.partDir?.dir,
+                join(named, name),
+                `${phase}: I1 ${name} has its record`
+              )
+        // I2
+        const flacs = (dir) =>
+          files(dir).filter((p) => p.endsWith('.flac') && !p.includes('.slsk-part-'))
+        assert.deepEqual(
+          home === watch ? files(staging) : flacs(disk),
+          [],
+          `${phase}: I2 nothing outside the plan's import folder`
+        )
+        if (disk === offline && drive !== 'empty mount')
+          assert.equal(existsSync(watch), false, `${phase}: I2 no folder where the drive was`)
+        if (disk === offline && drive === 'empty mount')
+          assert.deepEqual(readdirSync(watch), [], `${phase}: I2 nothing in the empty mount`)
+        // I3
+        const copies = flacs(home === watch ? disk : staging)
+        const download = join(job.workDir, '01 - One.flac')
+        if (!copies.some((p) => sha(readFileSync(p)) === sha(full))) {
+          assert.ok(Array.isArray(saved?.placing), `${phase}: I3 the plan stays`)
+          assert.ok(
+            existsSync(download) && sha(readFileSync(download)) === sha(full),
+            `${phase}: I3 the download stays`
+          )
+        }
+        // I4
+        if (placed) {
+          assert.deepEqual(
+            copies.map((p) => [
+              p.slice((home === watch ? disk : staging).length + 1),
+              sha(readFileSync(p))
+            ]),
+            [[join('Artist', 'Album', '01 - One.flac'), sha(full)]],
+            `${phase}: I4 the track is placed once`
+          )
+          assert.deepEqual(
+            [...files(disk), ...files(staging)].filter(
+              (p) => p.includes('.slsk-part-') || basename(p) === 'part'
+            ),
+            [],
+            `${phase}: I4 no part copy is left`
+          )
+          assert.equal(saved?.placing, undefined, `${phase}: I4 the plan is done`)
+          assert.equal(saved?.partDir, undefined, `${phase}: I4 the temp folder record is done`)
+        }
+      } finally {
+        if (locked) chmodSync(watch, 0)
+      }
+    }
+
+    down()
+    const first = plugin(storage, {
+      stagingRoot: drive === 'up' || drive === 'empty mount' ? watch : staging
+    })
+    if (kind === 'dismissal') first.cancelJob('cell')
+    check(`the start with the drive ${drive}`, drive === 'up' || home === staging)
+    if (kind === 'dismissal') {
+      back()
+      first.cancelJob('cell')
+      check('the dismissal once the drive is back', true)
+    }
+    await first.stop()
+    if (kind === 'restart') back()
+    await plugin(storage, { stagingRoot: watch }).stop()
+    check('the start once the drive is back', true)
+    return null
+  } catch (err) {
+    return String(err?.message ?? err).split('\n')[0]
+  } finally {
+    fs.renameSync = rename
+    syncBuiltinESMExports()
+    for (const dir of [watch, offline]) if (existsSync(dir)) chmodSync(dir, 0o755)
+    rmSync(storage, { recursive: true, force: true })
+    rmSync(snapshot, { recursive: true, force: true })
+  }
+}
+
+function readable(dir) {
+  try {
+    readdirSync(dir)
+    return true
+  } catch {
+    return false
+  }
+}
+
+test('a placement that stops at any step keeps the placement rules in every state of the drive', async (t) => {
+  const failed = []
+  t.diagnostic(
+    `${'placement'.padEnd(10)}${'stop'.padEnd(22)}${DRIVES.map((d) => d.padEnd(12)).join('')}`
+  )
+  for (const kind of ['restart', 'dismissal'])
+    for (const stopAt of STOPS) {
+      const row = []
+      for (const drive of DRIVES) {
+        const broken = await placementCell(kind, stopAt, drive)
+        row.push((broken ? 'FAIL' : 'pass').padEnd(12))
+        if (broken) failed.push(`${kind} / ${stopAt} / ${drive}: ${broken}`)
+      }
+      t.diagnostic(`${kind.padEnd(10)}${stopAt.padEnd(22)}${row.join('')}`)
+    }
+  assert.deepEqual(failed, [], 'every cell keeps the rules')
 })

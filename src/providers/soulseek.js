@@ -9,7 +9,7 @@
 //     A single track lands in its album's folder as `NN - Title.ext`, or fails when nothing names its album
 //   - Jobs report `queued` (waiting on the peer) / `transferring` / `failed` with a plain reason; a peer that never
 //     answers or never connects back fails the job instead of leaving it at 0 bytes
-import { createHash, randomUUID } from 'node:crypto'
+import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import {
   closeSync,
   copyFileSync,
@@ -17,7 +17,6 @@ import {
   fstatSync,
   lstatSync,
   mkdirSync,
-  mkdtempSync,
   openSync,
   readFileSync,
   readSync,
@@ -65,10 +64,11 @@ const MAX_AUTO_WAKE_RESUMES = 3
 const STALE_JOB_TTL_MS = 7 * 24 * 60 * 60 * 1000
 const JOBS_FILENAME = 'soulseek-jobs.json'
 
-// The temp folder a placement makes for itself in the import folder (`mkdtempSync`). Its `owner` file holds a random
+// The temp folder a placement makes for itself in the import folder (`recordPartDir`). Its `owner` file holds a random
 // token that the job records before the first copy: a name alone does not make a folder the job's.
 const PART_DIR_PREFIX = '.slsk-part-'
 const PART_DIR_NAME = /^\.slsk-part-[A-Za-z0-9]{6}$/
+const PART_NAME_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789'
 const PART_OWNER = 'owner'
 const PART_FILE = 'part'
 
@@ -1038,33 +1038,67 @@ export function createSoulseekPlugin({
     return resolve(root) === resolve(storage, 'staging') || hasEntries(resolve(root))
   }
 
-  // Makes the temp folder of a placement of `job` in the import folder `root`, and saves its record on the job list,
-  // with `fields` (the plan of a first placement), before any file is copied into it: a stop in the middle of a copy
-  // leaves a part copy that a restart can find and remove. Throws when the folder cannot be made or the list cannot be
-  // saved; then nothing of the placement is left, and the job is as it was.
+  // Saves the record of a new temp folder of a placement of `job` on the job list, with `fields` (the plan of a first
+  // placement), then makes the folder, in the import folder `root` so that its copies are on the file system of the
+  // album folders. A stop at any point leaves no temp folder without its record, and a stop in the middle of a copy
+  // leaves a part copy that a restart can find and remove. Throws when the list cannot be saved or the folder cannot be
+  // made; then nothing of the placement is left, and the job is as it was.
   function recordPartDir(job, root, fields = {}) {
-    const partDir = makePartDir(root)
+    mkdirSync(root, { recursive: true })
+    const partDir = { dir: freePartDir(root), token: randomUUID() }
     const before = Object.fromEntries(
       [...Object.keys(fields), 'partDir'].map((key) => [key, job[key]])
     )
-    Object.assign(job, fields, { partDir })
-    if (saveJobs()) return partDir
-    removePartDir(partDir, root)
-    for (const [key, value] of Object.entries(before)) {
-      if (value === undefined) delete job[key]
-      else job[key] = value
+    const restore = () => {
+      for (const [key, value] of Object.entries(before)) {
+        if (value === undefined) delete job[key]
+        else job[key] = value
+      }
     }
-    throw new Error('The job list could not be saved, so no file was moved. The download is kept.')
+    Object.assign(job, fields, { partDir })
+    if (!saveJobs()) {
+      restore()
+      throw new Error(
+        'The job list could not be saved, so no file was moved. The download is kept.'
+      )
+    }
+    let made = false
+    try {
+      mkdirSync(partDir.dir, { mode: 0o700 })
+      made = true
+      writeFileSync(join(partDir.dir, PART_OWNER), partDir.token)
+      return partDir
+    } catch (err) {
+      // The record goes with the folder. If this save fails, the record of a folder that is not there goes at the next
+      // start that finds the import folder.
+      if (!made || removeEmptyDir(partDir.dir)) {
+        restore()
+        saveJobs()
+      }
+      throw err
+    }
   }
 
-  // A new temp folder for one placement, `{ dir, token }`. It is in the import folder `root`, so that its copies are
-  // on the file system of the album folders.
-  function makePartDir(root = stagingRoot) {
-    mkdirSync(root, { recursive: true })
-    const dir = mkdtempSync(join(root, PART_DIR_PREFIX))
-    const token = randomUUID()
-    writeFileSync(join(dir, PART_OWNER), token)
-    return { dir, token }
+  // A name for a new temp folder in `root` that no file takes.
+  function freePartDir(root) {
+    for (;;) {
+      const name = [...randomBytes(6)].map((byte) => PART_NAME_CHARS[byte % 62]).join('')
+      const dir = join(root, `${PART_DIR_PREFIX}${name}`)
+      if (!existsSync(dir)) return dir
+    }
+  }
+
+  // Removes a temp folder that this placement just made, with the part of its owner file that was written. Answers
+  // whether the folder is gone.
+  function removeEmptyDir(dir) {
+    try {
+      rmSync(join(dir, PART_OWNER), { force: true })
+      rmdirSync(dir)
+      return true
+    } catch (err) {
+      logger.warn('soulseek temp folder removal failed:', err?.message || err)
+      return false
+    }
   }
 
   // Removes the two files that a placement puts in its temp folder, then the folder if it is empty. A folder is the

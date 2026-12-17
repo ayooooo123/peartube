@@ -566,6 +566,51 @@ test('a stopped copy’s temp folder goes before the placement is tried again', 
   )
 })
 
+// A restart that finishes a plan saves the record of its new temp folder before it copies into it: a stop in the
+// middle of that copy leaves a part copy that the next restart removes before it places the file.
+test('a recovery stopped in the middle of a copy leaves a part copy that the next restart removes', async (t) => {
+  const storage = mkdtempSync(join(tmpdir(), 'pt-slsk-recovery-stop-'))
+  t.after(() => rmSync(storage, { recursive: true, force: true }))
+  const jobsFile = join(storage, 'soulseek-jobs.json')
+  const full = track(86)
+  const job = jobFixture(storage, {
+    id: 'stopped',
+    files: { '01 - One.flac': full },
+    placing: [{ from: '01 - One.flac', to: join('Artist', 'Album', '01 - One.flac') }]
+  })
+  writeJobs(storage, [job.entry])
+  // The process stops while it copies: the job list and the temp folder stay as they are at that moment.
+  let stop = null
+  await plugin(storage, {
+    move: (from, to, partDir) => {
+      writeFileSync(join(partDir, 'part'), full.subarray(0, 10))
+      stop = { partDir, jobs: readFileSync(jobsFile, 'utf8') }
+      throw new Error('the process stopped')
+    }
+  }).stop()
+  assert.ok(stop, 'the recovery copied')
+  const record = JSON.parse(stop.jobs).jobs[0].partDir
+  assert.equal(record?.dir, stop.partDir, 'the temp folder was on the job list before the copy')
+  writeFileSync(jobsFile, stop.jobs)
+  mkdirSync(stop.partDir, { recursive: true })
+  writeFileSync(join(stop.partDir, 'owner'), record.token)
+  writeFileSync(join(stop.partDir, 'part'), full.subarray(0, 10))
+
+  const seen = []
+  await plugin(storage, {
+    move: (from, to) => {
+      seen.push(existsSync(stop.partDir))
+      renameSync(from, to)
+    }
+  }).stop()
+  assert.deepEqual(seen, [false], 'the part copy was gone when the move ran')
+  assert.equal(
+    sha(readFileSync(join(storage, 'staging', 'Artist', 'Album', '01 - One.flac'))),
+    sha(full)
+  )
+  assert.equal(JSON.parse(readFileSync(jobsFile, 'utf8')).jobs[0].partDir, undefined)
+})
+
 // A restart while the drive of the plan's import folder is offline or read-only keeps the record of the temp folder
 // that a stopped copy left there, and removes it once it can.
 test('a temp folder on an offline drive keeps its record', async (t) => {

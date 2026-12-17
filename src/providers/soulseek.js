@@ -96,25 +96,10 @@ function planRoot(placing) {
   return typeof root === 'string' ? resolve(root) : null
 }
 
-// The album folder of a plan in its import folder `root`: the placement made it before its temp folder.
-function planAlbum(root, placing) {
-  const to = placing[0]?.to
-  return typeof to === 'string' ? dirname(resolve(root, to)) : null
-}
-
 // Whether `path` is a folder that can be read and holds an entry. A missing, unreadable or empty folder answers false.
 function hasEntries(path) {
   try {
     return readdirSync(path).length > 0
-  } catch {
-    return false
-  }
-}
-
-// Whether `path` is a folder. A stat of a missing path throws: bare-fs has no option to answer undefined.
-function isDirectory(path) {
-  try {
-    return statSync(path).isDirectory()
   } catch {
     return false
   }
@@ -886,10 +871,10 @@ export function createSoulseekPlugin({
       // move left there.
       const partDir =
         entry.partDir && !removeStalePartDir(entry.partDir, entry.placing) ? entry.partDir : null
-      const unplaced = Array.isArray(entry.placing) ? finishPlacing(workDir, entry.placing) : null
+      // A plan is finished once every job is loaded (below): its temp folder goes on the saved job list first.
+      const placing = Array.isArray(entry.placing) ? entry.placing : null
       let error = entry.error || null
-      if (unplaced) error = placingError(unplaced)
-      else if (closedWhileSaving || Array.isArray(entry.placing))
+      if (closedWhileSaving || placing)
         error = 'The app closed before the file reached the library. The next import adds it.'
 
       let diskBytes = 0
@@ -946,7 +931,7 @@ export function createSoulseekPlugin({
         error,
         ...(entry.note ? { note: entry.note } : {}),
         ...(saved ? { saved: true } : {}),
-        ...(unplaced ? { placing: entry.placing } : {}),
+        ...(placing ? { placing } : {}),
         ...(partDir ? { partDir } : {}),
         ...(status === 'done' ? { size: bytes, sha256s: [] } : {}),
         cancelled: false,
@@ -963,25 +948,29 @@ export function createSoulseekPlugin({
         autoResumes: Number(entry.autoResumes) || 0
       })
     }
+    for (const [id, job] of jobs) {
+      if (!job.placing) continue
+      const unplaced = finishPlacing(job, jobMeta.get(id).workDir)
+      if (unplaced) job.error = placingError(unplaced)
+    }
     if (jobs.size > 0) saveJobs()
   }
 
-  // A placement the process did not finish: `placing` was saved before the first file moved. Moves what is still in the
-  // download folder, so the next import finds every file and nothing is downloaded again. Returns null once every
-  // file is in place, else the first error: then the plan and the download folder stay for the next restart, because
-  // the download folder can hold the only full copy of a track.
-  function finishPlacing(workDir, placing) {
+  // A placement of `job` the process did not finish: `placing` was saved before the first file moved. Moves what is
+  // still in the download folder `workDir`, so the next import finds every file and nothing is downloaded again.
+  // Returns null once every file is in place (the plan goes), else the first error: then the plan and the download
+  // folder stay for the next restart, because the download folder can hold the only full copy of a track.
+  function finishPlacing(job, workDir) {
+    const placing = job.placing
     const root = planRoot(placing) ?? resolve(stagingRoot)
-    // Only the storage's own `staging` folder is never a mount: it may be made here. Any other import folder, the
-    // current one too, waits while it is missing, cannot be read or holds no entry at all: an unmounted drive leaves
-    // no folder or an empty one, and the files would go to the disk under it, where no import looks once the drive is
-    // back. The album folder of a plan is an entry, so a folder that holds it places; so does a library that holds
-    // anything after its album folder was deleted. A read-only folder fails below, and waits too.
-    if (root !== resolve(storage, 'staging') && !hasEntries(root))
-      return `the import folder ${root} is not available`
+    // A temp folder of an earlier placement that did not go keeps the only record of its copy: a new one would take
+    // the job's record.
+    if (job.partDir)
+      return `the temp folder ${job.partDir.dir} of an earlier placement could not be removed`
+    if (!importFolderUp(root)) return `the import folder ${root} is not available`
     let partDir
     try {
-      partDir = makePartDir(root)
+      partDir = recordPartDir(job, root)
     } catch (err) {
       return err?.message || String(err)
     }
@@ -1022,10 +1011,42 @@ export function createSoulseekPlugin({
         }
       }
     } finally {
-      removePartDir(partDir, root)
+      // A temp folder that does not go keeps its record, so a restart removes the copy that a stopped move left.
+      if (removePartDir(partDir, root)) delete job.partDir
     }
-    if (!failure) cleanupDir(workDir)
-    return failure
+    if (failure) return failure
+    delete job.placing
+    cleanupDir(workDir)
+    return null
+  }
+
+  // Whether the import folder `root` is there. Only the storage's own `staging` folder is never a mount: it may be
+  // made. Any other import folder, the current one too, is not there while it is missing, cannot be read or holds no
+  // entry at all: an unmounted drive leaves no folder or an empty one, and files would go to the disk under it, where
+  // no import looks once the drive is back. The album folder of a plan is an entry, so a folder that holds it is
+  // there; so is a library that holds anything after its album folder was deleted. A read-only folder fails at the
+  // temp folder, and waits too.
+  function importFolderUp(root) {
+    return resolve(root) === resolve(storage, 'staging') || hasEntries(resolve(root))
+  }
+
+  // Makes the temp folder of a placement of `job` in the import folder `root`, and saves its record on the job list,
+  // with `fields` (the plan of a first placement), before any file is copied into it: a stop in the middle of a copy
+  // leaves a part copy that a restart can find and remove. Throws when the folder cannot be made or the list cannot be
+  // saved; then nothing of the placement is left, and the job is as it was.
+  function recordPartDir(job, root, fields = {}) {
+    const partDir = makePartDir(root)
+    const before = Object.fromEntries(
+      [...Object.keys(fields), 'partDir'].map((key) => [key, job[key]])
+    )
+    Object.assign(job, fields, { partDir })
+    if (saveJobs()) return partDir
+    removePartDir(partDir, root)
+    for (const [key, value] of Object.entries(before)) {
+      if (value === undefined) delete job[key]
+      else job[key] = value
+    }
+    throw new Error('The job list could not be saved, so no file was moved. The download is kept.')
   }
 
   // A new temp folder for one placement, `{ dir, token }`. It is in the import folder `root`, so that its copies are
@@ -1043,7 +1064,7 @@ export function createSoulseekPlugin({
   // Any other folder, and any other file in the folder, stays. Answers whether nothing of the placement can be left
   // there: false while a file of the folder does not go, or the folder is not found without proof that the drive is
   // there.
-  function removePartDir(record, root = stagingRoot, album = null) {
+  function removePartDir(record, root = stagingRoot) {
     const dir = record?.dir
     if (
       typeof dir !== 'string' ||
@@ -1059,9 +1080,9 @@ export function createSoulseekPlugin({
       rmdirSync(dir)
       return true
     } catch (err) {
-      // A folder that is not found is gone only while `album`, the album folder that the placement made before it, is
-      // there: an unmounted drive can leave an empty mount folder, and the drive still holds the temp folder.
-      if (err?.code === 'ENOENT') return album !== null && isDirectory(album)
+      // A folder that is not found is gone only while the import folder is there (`importFolderUp`): an unmounted
+      // drive leaves no folder or an empty one, and the drive still holds the temp folder.
+      if (err?.code === 'ENOENT') return importFolderUp(root)
       logger.warn('soulseek temp folder removal failed:', err?.message || err)
       return false
     }
@@ -1071,8 +1092,10 @@ export function createSoulseekPlugin({
   // copy can take the room that the new copy needs. The folder is in the import folder of the plan. Answers whether
   // the record can go.
   function removeStalePartDir(record, placing) {
-    const root = (Array.isArray(placing) && planRoot(placing)) || resolve(stagingRoot)
-    return removePartDir(record, root, Array.isArray(placing) ? planAlbum(root, placing) : null)
+    return removePartDir(
+      record,
+      (Array.isArray(placing) && planRoot(placing)) || resolve(stagingRoot)
+    )
   }
 
   // Moves one saved download `src` to its `planned` name, or to a free name (`freePath`) when a file or a sidecar in
@@ -1405,9 +1428,6 @@ export function createSoulseekPlugin({
           downloaded.map((d) => (single ? single.file : d.name))
         )
         const moves = downloaded.map((d, i) => ({ d, dst: dsts[i] }))
-        // The temp folder comes first: a placement that cannot make it has set nothing, so the job keeps no plan and
-        // may still be retried.
-        const partDir = makePartDir()
         // The plan is saved before the first file moves: a process that stops between two moves, or before the next
         // save, comes back with `placing` and finishes the moves (`finishPlacing`). It must not download again: the
         // next import adds the files. `root` is the import folder at plan time: a restart can sweep another folder
@@ -1422,21 +1442,10 @@ export function createSoulseekPlugin({
           setIdentity(p, fileIdentity(d.tmpPath))
           return p
         })
-        // The plan, its temp folder and `saved` are set in one step: a job with a plan is saved, so it is never
-        // downloaded again (`retryJob`).
-        const wasSaved = job.saved
-        Object.assign(job, { placing, partDir, phase: 'importing', saved: true })
-        // A plan that is not saved cannot finish after a stop between two moves: no file moves, and the downloads
-        // stay in the download folder.
-        if (!saveJobs()) {
-          removePartDir(job.partDir, stagingRoot, finalAlbumDir)
-          delete job.partDir
-          delete job.placing
-          job.saved = wasSaved
-          throw new Error(
-            'The job list could not be saved, so no file was moved. The download is kept.'
-          )
-        }
+        // The plan, its temp folder and `saved` are saved in one step: a job with a plan is saved, so it is never
+        // downloaded again (`retryJob`). A plan that is not saved cannot finish after a stop between two moves: no
+        // file moves, the job keeps no plan and may still be retried, and the downloads stay in the download folder.
+        recordPartDir(job, stagingRoot, { placing, phase: 'importing', saved: true })
         try {
           for (const [i, { d, dst }] of moves.entries()) {
             placed.add(basename(dst))
@@ -1452,7 +1461,7 @@ export function createSoulseekPlugin({
         } finally {
           // A temp folder that does not go (the drive went offline) keeps its record, so a restart removes the copy
           // that a stopped move left in it.
-          if (removePartDir(job.partDir, stagingRoot, finalAlbumDir)) delete job.partDir
+          if (removePartDir(job.partDir, stagingRoot)) delete job.partDir
         }
         delete job.placing
         saveJobs()
@@ -1763,14 +1772,13 @@ export function createSoulseekPlugin({
         // A temp folder that a restart could not remove goes first: its part copy can take the room that the moves
         // need.
         if (removeStalePartDir(j.partDir, j.placing)) delete j.partDir
-        const failure = finishPlacing(meta.workDir, j.placing)
+        const failure = finishPlacing(j, meta.workDir)
         if (failure) {
           j.error = placingError(failure)
           saveJobs()
           onchange?.()
           return publicSlskJob(j)
         }
-        delete j.placing
       }
       if (persistJobs && meta?.workDir) cleanupDir(meta.workDir)
       jobs.delete(jobId)

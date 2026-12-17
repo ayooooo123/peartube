@@ -392,9 +392,13 @@ export function createMediaSessionManager(opts = {}) {
           served += rawChunk.byteLength
           if (trackPlayhead) progress.set(hex, start + served)
           advanceWindow()
-          // A player that holds the read back is no network stall (src/media-stall.js).
+          // A player that holds the read back is no network stall (src/media-stall.js). Its write waits for a drain
+          // that a suspended player never gives, so the write ends with the read's stop too.
           stallWatch?.pause()
-          await emitChunked(rawChunk, chunkBytes, emit, () => stopped || Boolean(signal?.aborted))
+          await Promise.race([
+            emitChunked(rawChunk, chunkBytes, emit, () => stopped || Boolean(signal?.aborted)),
+            whenStopped
+          ])
           stallWatch?.resume()
         }
       }

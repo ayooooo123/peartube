@@ -834,7 +834,15 @@ export async function createReceiver({
     // A link without a channel names the relays that answered the sender's global search with this film; they hold
     // it whole. Read from until the next load, a stop or close, and only for this file.
     holders = watch.peers.map((hex) => node.joinHolder(hex, watch.entry))
-    const core = await node.blobCore(blobs)
+    let core
+    try {
+      core = await node.blobCore(blobs)
+    } catch (err) {
+      // This load never gets a seq, so the idle check never ends it: leave its holders now, unless a newer load or a
+      // stop already did and the holders are theirs.
+      if (load === loads) endLoad()
+      throw err
+    }
     checkLoad(load)
     const token = randomHex(16)
     activeMedia = {

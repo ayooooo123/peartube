@@ -445,6 +445,40 @@ test('a plan waits while the current import folder is an empty mount folder', as
   assert.equal(JSON.parse(readFileSync(jobsFile, 'utf8')).jobs[0].placing, undefined)
 })
 
+// The current import folder can go after the start (an unmounted drive): a restart and a dismissal wait and make no
+// folder there, and the dismissal places the plan once the folder is back.
+test('a plan waits while the current import folder is gone after the start', async (t) => {
+  const storage = mkdtempSync(join(tmpdir(), 'pt-slsk-current-gone-'))
+  t.after(() => rmSync(storage, { recursive: true, force: true }))
+  const jobsFile = join(storage, 'soulseek-jobs.json')
+  const watch = resolve(storage, 'watch')
+  const full = track(85)
+  const gone = jobFixture(storage, {
+    id: 'gone',
+    files: { '01 - One.flac': full },
+    placing: [{ from: '01 - One.flac', to: join('Artist', 'Album', '01 - One.flac'), root: watch }]
+  })
+  writeJobs(storage, [gone.entry])
+  const first = plugin(storage, { stagingRoot: watch })
+  t.after(() => first.stop())
+  assert.equal(existsSync(watch), false, 'the restart made no import folder')
+  const saved = JSON.parse(readFileSync(jobsFile, 'utf8')).jobs[0]
+  assert.ok(Array.isArray(saved.placing), 'the restart kept the plan')
+  assert.match(saved.error, /is not available/)
+
+  const kept = first.cancelJob('gone')
+  assert.equal(kept.status, 'failed', 'the dismissal kept the job')
+  assert.match(kept.error, /is not available/)
+  assert.equal(existsSync(watch), false, 'the dismissal made no import folder')
+  assert.equal(sha(readFileSync(join(gone.workDir, '01 - One.flac'))), sha(full))
+
+  // The drive is back: its folder holds something.
+  mkdirSync(watch)
+  writeFileSync(join(watch, 'library.txt'), '')
+  assert.equal(first.cancelJob('gone').status, 'removed')
+  assert.equal(sha(readFileSync(join(watch, 'Artist', 'Album', '01 - One.flac'))), sha(full))
+})
+
 // The storage's own `staging` folder is never a mount: a plan for it places even while it is empty and the import
 // folder is another one.
 test('an empty storage staging folder still takes its plan', async (t) => {

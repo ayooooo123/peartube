@@ -102,6 +102,15 @@ function planAlbum(root, placing) {
   return typeof to === 'string' ? dirname(resolve(root, to)) : null
 }
 
+// Whether `path` is a folder that can be read and holds an entry. A missing, unreadable or empty folder answers false.
+function hasEntries(path) {
+  try {
+    return readdirSync(path).length > 0
+  } catch {
+    return false
+  }
+}
+
 // Whether `path` is a folder. A stat of a missing path throws: bare-fs has no option to answer undefined.
 function isDirectory(path) {
   try {
@@ -962,24 +971,13 @@ export function createSoulseekPlugin({
   // file is in place, else the first error: then the plan and the download folder stay for the next restart, because
   // the download folder can hold the only full copy of a track.
   function finishPlacing(workDir, placing) {
-    const current = resolve(stagingRoot)
-    const root = planRoot(placing) ?? current
-    // A plan for another import folder waits while that folder is gone: a folder made here would hold the files where
-    // no import looks. A read-only one fails below, and waits too. Any import folder but the storage's own `staging`
-    // waits while it holds no entry at all and the album folder of the plan is missing: an unmounted drive can leave
-    // its empty mount folder, which the host then takes as the import folder, and the files would go to the disk under
-    // it. An album folder deleted from a library that holds anything still places.
-    const unmounted = () => {
-      if (root === resolve(storage, 'staging')) return false
-      const album = planAlbum(root, placing)
-      if (album !== null && isDirectory(album)) return false
-      try {
-        return readdirSync(root).length === 0
-      } catch {
-        return false
-      }
-    }
-    if ((root !== current && !isDirectory(root)) || unmounted())
+    const root = planRoot(placing) ?? resolve(stagingRoot)
+    // Only the storage's own `staging` folder is never a mount: it may be made here. Any other import folder, the
+    // current one too, waits while it is missing, cannot be read or holds no entry at all: an unmounted drive leaves
+    // no folder or an empty one, and the files would go to the disk under it, where no import looks once the drive is
+    // back. The album folder of a plan is an entry, so a folder that holds it places; so does a library that holds
+    // anything after its album folder was deleted. A read-only folder fails below, and waits too.
+    if (root !== resolve(storage, 'staging') && !hasEntries(root))
       return `the import folder ${root} is not available`
     let partDir
     try {

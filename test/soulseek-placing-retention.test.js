@@ -381,6 +381,133 @@ test('a placement whose plan cannot be saved moves no file, and a restart keeps 
   await second.stop()
 })
 
+// A restart that sweeps another import folder (the one of the plan is gone or read-only) keeps the plan and the
+// download until that folder is back, then places the files there.
+test('a plan for an import folder that is gone waits for it', async (t) => {
+  const storage = mkdtempSync(join(tmpdir(), 'pt-slsk-plan-root-'))
+  const watch = join(storage, 'watch')
+  t.after(() => {
+    if (existsSync(watch)) chmodSync(watch, 0o755)
+    rmSync(storage, { recursive: true, force: true })
+  })
+  const jobsFile = join(storage, 'soulseek-jobs.json')
+  const full = track(76)
+  const away = jobFixture(storage, {
+    id: 'away',
+    files: { '01 - One.flac': full },
+    placing: [{ from: '01 - One.flac', to: join('Artist', 'Album', '01 - One.flac'), root: watch }]
+  })
+  writeJobs(storage, [away.entry])
+  const waits = async (why) => {
+    await plugin(storage).stop()
+    const saved = JSON.parse(readFileSync(jobsFile, 'utf8')).jobs[0]
+    assert.ok(Array.isArray(saved.placing), `${why}: the plan stays`)
+    assert.equal(
+      sha(readFileSync(join(away.workDir, '01 - One.flac'))),
+      sha(full),
+      `${why}: the download stays`
+    )
+    assert.equal(
+      existsSync(join(storage, 'staging', 'Artist')),
+      false,
+      `${why}: nothing went to the folder of this start`
+    )
+    return saved.error
+  }
+
+  assert.match(await waits('gone'), /is not available/)
+  mkdirSync(watch)
+  if (process.platform !== 'win32' && process.getuid?.() !== 0) {
+    chmodSync(watch, 0o555)
+    await waits('read-only')
+    chmodSync(watch, 0o755)
+  }
+
+  await plugin(storage).stop()
+  const album = join(watch, 'Artist', 'Album')
+  assert.equal(sha(readFileSync(join(album, '01 - One.flac'))), sha(full))
+  assert.deepEqual(JSON.parse(readFileSync(join(album, MIRRORED_LIST), 'utf8')), ['01 - One.flac'])
+  assert.equal(JSON.parse(readFileSync(jobsFile, 'utf8')).jobs[0].placing, undefined)
+  assert.equal(existsSync(away.workDir), false)
+})
+
+// A placement whose temp folder cannot be made has set no plan: a restart does not move the download of a job that a
+// retry may download again.
+test('a placement whose temp folder fails keeps no plan', async (t) => {
+  const storage = mkdtempSync(join(tmpdir(), 'pt-slsk-part-fail-'))
+  t.after(() => rmSync(storage, { recursive: true, force: true }))
+  const jobsFile = join(storage, 'soulseek-jobs.json')
+  const mkdtemp = fs.mkdtempSync
+  const restore = () => {
+    fs.mkdtempSync = mkdtemp
+    syncBuiltinESMExports()
+  }
+  t.after(restore)
+  // Each new placement temp folder fails, as on a full disk.
+  fs.mkdtempSync = (prefix, ...rest) => {
+    if (prefix.includes('.slsk-part-'))
+      throw Object.assign(new Error('no space left on device'), { code: 'ENOSPC' })
+    return mkdtemp(prefix, ...rest)
+  }
+  syncBuiltinESMExports()
+  const one = track(77)
+  const served = new Map([['Music\\Artist - Album\\01 - One.flac', [one]]])
+  const first = plugin(storage, { served })
+  await assert.rejects(
+    first.mirror({
+      username: 'peer',
+      title: 'Artist - Album (2024)',
+      wait: true,
+      files: [{ filename: 'Music\\Artist - Album\\01 - One.flac', size: track(0).length }]
+    }),
+    /no space left/
+  )
+  restore()
+  await first.stop()
+  const saved = JSON.parse(readFileSync(jobsFile, 'utf8')).jobs[0]
+  assert.deepEqual(
+    [saved.status, saved.saved ?? false, saved.placing ?? null],
+    ['failed', false, null],
+    'the job keeps no plan and is not marked as saved'
+  )
+
+  await plugin(storage, { served }).stop()
+  const workDirs = readdirSync(storage).filter((n) => n.startsWith('.slsk-job-'))
+  assert.equal(workDirs.length, 1, 'the download folder is still there')
+  const kept = readdirSync(join(storage, workDirs[0])).map((n) =>
+    sha(readFileSync(join(storage, workDirs[0], n)))
+  )
+  assert.ok(kept.includes(sha(one)), 'the restart moved no track of a retryable job')
+})
+
+// A plan saved without `saved` (as an earlier version could) still marks its job saved: the restart places the files,
+// so a retry would download them again.
+test('a restored plan is never downloaded again', async (t) => {
+  const storage = mkdtempSync(join(tmpdir(), 'pt-slsk-plan-saved-'))
+  t.after(() => rmSync(storage, { recursive: true, force: true }))
+  const full = track(78)
+  const unsaved = jobFixture(storage, {
+    id: 'unsaved',
+    files: { '01 - One.flac': full },
+    placing: [{ from: '01 - One.flac', to: join('Artist', 'Album', '01 - One.flac') }]
+  })
+  delete unsaved.entry.saved
+  writeJobs(storage, [unsaved.entry])
+  const provider = plugin(storage)
+  assert.equal(
+    sha(readFileSync(join(storage, 'staging', 'Artist', 'Album', '01 - One.flac'))),
+    sha(full),
+    'the restart placed the file'
+  )
+  const view = provider.retryJob('unsaved')
+  await provider.stop()
+  assert.equal(view.status, 'failed', 'the retry is refused')
+  assert.equal(
+    JSON.parse(readFileSync(join(storage, 'soulseek-jobs.json'), 'utf8')).jobs[0].saved,
+    true
+  )
+})
+
 test('a restore keeps every file it did not put at a planned name, and removes only its own temp folder', async (t) => {
   const storage = mkdtempSync(join(tmpdir(), 'pt-slsk-restore-names-'))
   t.after(() => rmSync(storage, { recursive: true, force: true }))

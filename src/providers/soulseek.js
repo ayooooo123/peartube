@@ -89,6 +89,12 @@ function fileIdentity(path) {
   }
 }
 
+// The import folder that a plan was made in (absolute), when the plan records it.
+function planRoot(placing) {
+  const root = placing[0]?.root
+  return typeof root === 'string' ? resolve(root) : null
+}
+
 // Sets or clears a plan entry's `identity`; an entry without one is written without the field.
 function setIdentity(p, identity) {
   if (identity) p.identity = identity
@@ -845,11 +851,16 @@ export function createSoulseekPlugin({
       )
         continue
       // A saved album whose library write still ran at close: the next import adds its files; a new download would
-      // place a second copy.
-      const saved = Boolean(entry.saved)
+      // place a second copy. A job with a plan is saved too, also one that an earlier version left unsaved: the plan
+      // puts its files in the import folder.
+      const saved = Boolean(entry.saved) || Array.isArray(entry.placing)
       const closedWhileSaving = saved && status === 'queued'
       if (closedWhileSaving) status = 'failed'
-      removePartDir(entry.partDir)
+      // The temp folder is in the import folder that the plan was made in.
+      removePartDir(
+        entry.partDir,
+        (Array.isArray(entry.placing) && planRoot(entry.placing)) || stagingRoot
+      )
       const unplaced = Array.isArray(entry.placing) ? finishPlacing(workDir, entry.placing) : null
       let error = entry.error || null
       if (unplaced) error = placingError(unplaced)
@@ -934,10 +945,15 @@ export function createSoulseekPlugin({
   // file is in place, else the first error: then the plan and the download folder stay for the next restart, because
   // the download folder can hold the only full copy of a track.
   function finishPlacing(workDir, placing) {
-    const root = resolve(stagingRoot)
+    const current = resolve(stagingRoot)
+    const root = planRoot(placing) ?? current
+    // A plan for another import folder waits while that folder is gone: a folder made here would hold the files where
+    // no import looks. A read-only one fails below, and waits too.
+    if (root !== current && !statSync(root, { throwIfNoEntry: false })?.isDirectory())
+      return `the import folder ${root} is not available`
     let partDir
     try {
-      partDir = makePartDir()
+      partDir = makePartDir(root)
     } catch (err) {
       return err?.message || String(err)
     }
@@ -978,31 +994,31 @@ export function createSoulseekPlugin({
         }
       }
     } finally {
-      removePartDir(partDir)
+      removePartDir(partDir, root)
     }
     if (!failure) cleanupDir(workDir)
     return failure
   }
 
-  // A new temp folder for one placement, `{ dir, token }`. It is in the import folder, so that its copies are on the
-  // file system of the album folders.
-  function makePartDir() {
-    mkdirSync(stagingRoot, { recursive: true })
-    const dir = mkdtempSync(join(stagingRoot, PART_DIR_PREFIX))
+  // A new temp folder for one placement, `{ dir, token }`. It is in the import folder `root`, so that its copies are
+  // on the file system of the album folders.
+  function makePartDir(root = stagingRoot) {
+    mkdirSync(root, { recursive: true })
+    const dir = mkdtempSync(join(root, PART_DIR_PREFIX))
     const token = randomUUID()
     writeFileSync(join(dir, PART_OWNER), token)
     return { dir, token }
   }
 
   // Removes the two files that a placement puts in its temp folder, then the folder if it is empty. A folder is the
-  // placement's only when it is directly in the import folder and its `owner` file holds the recorded token. Any other
-  // folder, and any other file in the folder, stays.
-  function removePartDir(record) {
+  // placement's only when it is directly in the import folder `root` and its `owner` file holds the recorded token.
+  // Any other folder, and any other file in the folder, stays.
+  function removePartDir(record, root = stagingRoot) {
     const dir = record?.dir
     if (
       typeof dir !== 'string' ||
       typeof record.token !== 'string' ||
-      dirname(resolve(dir)) !== resolve(stagingRoot) ||
+      dirname(resolve(dir)) !== resolve(root) ||
       !PART_DIR_NAME.test(basename(dir))
     )
       return
@@ -1347,22 +1363,27 @@ export function createSoulseekPlugin({
           downloaded.map((d) => (single ? single.file : d.name))
         )
         const moves = downloaded.map((d, i) => ({ d, dst: dsts[i] }))
+        // The temp folder comes first: a placement that cannot make it has set nothing, so the job keeps no plan and
+        // may still be retried.
+        const partDir = makePartDir()
         // The plan is saved before the first file moves: a process that stops between two moves, or before the next
         // save, comes back with `placing` and finishes the moves (`finishPlacing`). It must not download again: the
-        // next import adds the files.
-        job.placing = moves.map(({ d, dst }) => {
+        // next import adds the files. `root` is the import folder at plan time: a restart can sweep another folder
+        // (this one was read-only or gone), and the files still go here.
+        const placing = moves.map(({ d, dst }) => {
           const p = {
             from: basename(d.tmpPath),
             to: relative(stagingRoot, dst),
+            root: resolve(stagingRoot),
             ...(sidecar ? { sidecar } : {})
           }
           setIdentity(p, fileIdentity(d.tmpPath))
           return p
         })
-        // The temp folder is recorded with the plan, before any copy into it.
+        // The plan, its temp folder and `saved` are set in one step: a job with a plan is saved, so it is never
+        // downloaded again (`retryJob`).
         const wasSaved = job.saved
-        job.partDir = makePartDir()
-        Object.assign(job, { phase: 'importing', saved: true })
+        Object.assign(job, { placing, partDir, phase: 'importing', saved: true })
         // A plan that is not saved cannot finish after a stop between two moves: no file moves, and the downloads
         // stay in the download folder.
         if (!saveJobs()) {

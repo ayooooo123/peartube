@@ -705,6 +705,8 @@ data class SoulseekPeerSettings(
     val username: String = "",
     val passwordSet: Boolean = false,
     val sharePublicMusic: Boolean = false,
+    // The peer reads the sharing settings only when it starts, so a saved change waits for a restart.
+    val shareRestartNeeded: Boolean = false,
 ) {
     val isConfigured: Boolean get() = username.isNotBlank() && passwordSet
 
@@ -730,10 +732,15 @@ data class SoulseekPeerSettings(
                 nested.has("slskShare") -> nested.optBoolean("slskShare", false)
                 else -> false
             }
+            val restart = json.optJSONArray("restartNeeded")
+            val shareRestartNeeded = restart != null && (0 until restart.length()).any {
+                restart.optString(it).startsWith("slskShare")
+            }
             return SoulseekPeerSettings(
                 username = username.trim(),
                 passwordSet = passwordSet,
                 sharePublicMusic = share,
+                shareRestartNeeded = shareRestartNeeded,
             )
         }
     }

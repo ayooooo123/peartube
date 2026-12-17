@@ -31,6 +31,7 @@ import {
 
 export function createCandidateDialer(ctx, { notify, emitEvent } = {}) {
   let accepting = null
+  let dials = 0 // the last dial's number, which names its LAN topic hold
 
   function cleanup(cur, { notifyPeerReason = '' } = {}) {
     if (!cur) return
@@ -46,7 +47,7 @@ export function createCandidateDialer(ctx, { notify, emitEvent } = {}) {
       cur.ctrl?.close()
       // ast-grep-ignore: js-no-empty-catch -- control channel may already be closed
     } catch {}
-    ctx.net.leaveLanTopic('pair-cand:dial')
+    ctx.net.leaveLanTopic(cur.lanTopicName)
     if (cur.topicSess && !ctx.life.closing) cur.topicSess.destroy?.().catch(() => {})
     zeroizeBuf(cur.inviteSecret)
     zeroizeKeys(cur.keys)
@@ -79,7 +80,10 @@ export function createCandidateDialer(ctx, { notify, emitEvent } = {}) {
     if (accepting) cleanup(accepting, { notifyPeerReason: 'replaced' })
 
     const topicSess = ctx.net.swarm.join(keys.pairTopic, { server: false, client: true })
-    ctx.net.joinLanTopic('pair-cand:dial', keys.pairTopic)
+    // Each dial holds the LAN topic under its own name: two accepts run side by side, and the
+    // first one's end released the other's hold.
+    const lanTopicName = `pair-cand:dial:${++dials}`
+    ctx.net.joinLanTopic(lanTopicName, keys.pairTopic)
     const skipConns = new WeakSet()
     const deadline = Date.now() + timeoutMs
     const localPub = ctx.net.swarm.keyPair.publicKey
@@ -110,7 +114,7 @@ export function createCandidateDialer(ctx, { notify, emitEvent } = {}) {
           invite,
           pairTopic: keys.pairTopic,
           topicSess,
-          lanTopicName: 'pair-cand:dial',
+          lanTopicName,
           deadline,
           skipConns,
           spec: PAIR_CANDIDATE,
@@ -232,7 +236,10 @@ export function createCandidateDialer(ctx, { notify, emitEvent } = {}) {
         cleanName(ack.deviceName, 'PearTube TV'),
         PAIR_CANDIDATE_MAX_NAME_BYTES
       )
+      // Another accept that finished meanwhile is replaced, as one that ran before is.
+      if (accepting) cleanup(accepting, { notifyPeerReason: 'replaced' })
       accepting = {
+        lanTopicName,
         requestId,
         sessionId: b4a.from(invite.sessionId),
         sessionIdHex,
@@ -277,7 +284,7 @@ export function createCandidateDialer(ctx, { notify, emitEvent } = {}) {
     } finally {
       if (!kept) {
         opened?.ch?.close()
-        ctx.net.leaveLanTopic('pair-cand:dial')
+        ctx.net.leaveLanTopic(lanTopicName)
         if (topicSess && !ctx.life.closing) topicSess.destroy?.().catch(() => {})
         zeroizeBuf(nonceO)
         zeroizeBuf(invite.candidateSecret)

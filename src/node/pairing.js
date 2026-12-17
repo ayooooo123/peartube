@@ -30,6 +30,10 @@ export function createDevicePairing(
 ) {
   let active = null // { sessionId, inviteSecret, inviteAuthKey, inviteEncKey, pairTopic, topicSession, uri, code, expiresAt, deviceName, timer, pending }
   let joining = null // { sasCode, deviceName, startedAt }
+  // The pairJoin attempt that set `joining`: attempts run side by side (a retry with another code
+  // while the first still looks for its inviter), and an attempt that ends clears only its own.
+  let joiningAttempt = 0
+  let joinAttempts = 0
   let lastEvent = null
   const changeListeners = new Set()
   const eventListeners = new Set()
@@ -377,13 +381,20 @@ export function createDevicePairing(
   }
 
   function join(opts = {}) {
+    const attempt = ++joinAttempts
     return runPairJoin(
       ctx,
       {
         claimWithSeed,
         claimWithMnemonic,
+        lanTopicName: `pair:join:${attempt}`,
         setJoining: (next) => {
-          joining = next
+          if (next) {
+            joining = next
+            joiningAttempt = attempt
+          } else if (joiningAttempt === attempt) {
+            joining = null
+          }
         },
         notify
       },

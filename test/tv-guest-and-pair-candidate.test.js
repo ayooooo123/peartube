@@ -1590,7 +1590,7 @@ test(
         dialerTopics.every((t) => t.destroyed),
         true
       )
-      assert.ok(dialerLanLeft.includes('pair-cand:dial'))
+      assert.ok(dialerLanLeft.some((name) => name.startsWith('pair-cand:dial:')))
       assert.ok(
         zeroedBufs.length >= 10,
         `expected >=10 zeroized buffers across host+dialer on deny, got ${zeroedBufs.length}`

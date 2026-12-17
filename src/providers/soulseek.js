@@ -15,6 +15,7 @@ import {
   copyFileSync,
   existsSync,
   fstatSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   openSync,
@@ -72,6 +73,27 @@ const PART_FILE = 'part'
 
 const placingError = (failure) =>
   `Moving the saved files into the import folder failed: ${failure}. The app tries again when it restarts.`
+
+// A plain file's identity on disk, `dev:ino` in decimal as the native engine writes it; a rename keeps it, so a
+// placement that finds it at the planned name knows the file there is its download. Undefined off Unix (as natively),
+// for anything but a plain file, and for a number past 2^53 that bare-fs and Node's non-bigint stat cannot hold exactly.
+function fileIdentity(path) {
+  if (process.platform === 'win32') return undefined
+  try {
+    const st = lstatSync(path)
+    if (!st.isFile() || !Number.isSafeInteger(st.dev) || !Number.isSafeInteger(st.ino))
+      return undefined
+    return `${st.dev}:${st.ino}`
+  } catch {
+    return undefined
+  }
+}
+
+// Sets or clears a plan entry's `identity`; an entry without one is written without the field.
+function setIdentity(p, identity) {
+  if (identity) p.identity = identity
+  else delete p.identity
+}
 
 // Moves `from` to `to`, and never replaces a file at `to`. When a rename cannot move it (another file system), it copies
 // into `partDir`, the placement's own temp folder on the side of `to`, and renames the copy onto `to`: a part copy never
@@ -935,10 +957,18 @@ export function createSoulseekPlugin({
         try {
           // This file's own planned name is not reserved against itself.
           const others = reserved.filter((_, j) => j !== i)
-          const dst = placeSaved(join(workDir, p.from), planned, others, partDir.dir)
-          if (!dst) continue
-          reserved[i] = dst
-          p.to = relative(root, dst)
+          let dst = placeSaved(join(workDir, p.from), planned, others, partDir.dir)
+          if (dst) {
+            reserved[i] = dst
+            p.to = relative(root, dst)
+            // A copy across file systems is a new file: a list write that fails below keeps the proof of which file
+            // at `to` is this download.
+            setIdentity(p, fileIdentity(dst))
+          } else if (typeof p.identity === 'string' && fileIdentity(planned) === p.identity) {
+            // The download moved before the stop, and the list write after it may not have landed: the file at the
+            // planned name is this download only when it has the identity in the plan.
+            dst = planned
+          } else continue
           if (typeof p.sidecar === 'string' && !existsSync(`${dst}.json`))
             writeFileSync(`${dst}.json`, p.sidecar)
           noteMirrored(dirname(dst), [basename(dst)])
@@ -989,9 +1019,9 @@ export function createSoulseekPlugin({
 
   // Moves one saved download `src` to its `planned` name, or to a free name (`freePath`) when a file or a sidecar in
   // the folder, or a path in `reserved`, takes that name in any case or Unicode form. Returns where it went. Returns
-  // null when `src` is gone: nothing then shows which file at the planned name is this download, so no file there is
-  // marked as mirrored or gets a sidecar. A file at the planned name is never taken as this download, even with the
-  // same bytes: only a file that this call moved is the provider's, and only that file can be removed.
+  // null when `src` is gone: then only the plan's `identity` (`fileIdentity`) shows which file at the planned name is
+  // this download. A file at the planned name is never taken as this download for its bytes alone: only a file that
+  // this placement moved is the provider's, and only that file can be removed.
   function placeSaved(src, planned, reserved, partDir) {
     if (!existsSync(src)) return null
     const dst = freePath(dirname(planned), basename(planned), reserved)
@@ -1320,11 +1350,15 @@ export function createSoulseekPlugin({
         // The plan is saved before the first file moves: a process that stops between two moves, or before the next
         // save, comes back with `placing` and finishes the moves (`finishPlacing`). It must not download again: the
         // next import adds the files.
-        job.placing = moves.map(({ d, dst }) => ({
-          from: basename(d.tmpPath),
-          to: relative(stagingRoot, dst),
-          ...(sidecar ? { sidecar } : {})
-        }))
+        job.placing = moves.map(({ d, dst }) => {
+          const p = {
+            from: basename(d.tmpPath),
+            to: relative(stagingRoot, dst),
+            ...(sidecar ? { sidecar } : {})
+          }
+          setIdentity(p, fileIdentity(d.tmpPath))
+          return p
+        })
         // The temp folder is recorded with the plan, before any copy into it.
         const wasSaved = job.saved
         job.partDir = makePartDir()
@@ -1341,9 +1375,12 @@ export function createSoulseekPlugin({
           )
         }
         try {
-          for (const { d, dst } of moves) {
+          for (const [i, { d, dst }] of moves.entries()) {
             placed.add(basename(dst))
             moveFile(d.tmpPath, dst, job.partDir.dir)
+            // A copy across file systems is a new file: the plan takes its identity, so a list write that fails below
+            // leaves the proof of which file at `to` is this download (the failed job's save writes the plan).
+            setIdentity(job.placing[i], fileIdentity(dst))
             // Noted as it lands: a later move that fails leaves this file out of its download folder, so a restart's
             // `finishPlacing` skips it and only this note keeps it on the list of files the relay mirrored.
             noteMirrored(finalAlbumDir, [basename(dst)])

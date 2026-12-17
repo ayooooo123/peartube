@@ -6,6 +6,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import fs, {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -243,6 +244,62 @@ test('a placement that fails part way lists the files it moved as mirrored, and 
   assert.deepEqual(listed(), ['One.flac', 'Two.flac'], 'the restart placed and listed the rest')
   await second.stop()
 })
+
+test(
+  'a track whose list write failed after its move is listed by the restart',
+  { skip: process.platform === 'win32' && 'no file identity off Unix' },
+  async (t) => {
+    const storage = mkdtempSync(join(tmpdir(), 'pt-slsk-list-write-'))
+    const albumDir = join(storage, 'staging', 'Artist - Album')
+    t.after(() => {
+      if (existsSync(albumDir)) chmodSync(albumDir, 0o755)
+      rmSync(storage, { recursive: true, force: true })
+    })
+    const served = new Map([
+      ['Music\\Artist - Album\\One.flac', [track(74)]],
+      ['Music\\Artist - Album\\Two.flac', [track(75)]]
+    ])
+    const moved = []
+    // The first move lands; then the album folder takes no new file, as on a full disk, so the list write after the
+    // move fails.
+    const first = plugin(storage, {
+      served,
+      move: (from, to) => {
+        renameSync(from, to)
+        moved.push(to)
+        chmodSync(dirname(to), 0o555)
+      }
+    })
+    await assert.rejects(
+      first.mirror({
+        username: 'peer',
+        title: 'Artist - Album (2024)',
+        wait: true,
+        files: ['One.flac', 'Two.flac'].map((n) => ({
+          filename: `Music\\Artist - Album\\${n}`,
+          size: track(0).length
+        }))
+      })
+    )
+    chmodSync(albumDir, 0o755)
+    assert.deepEqual(moved, [join(albumDir, 'One.flac')], 'one track moved')
+    const list = join(albumDir, MIRRORED_LIST)
+    const listed = () => (existsSync(list) ? JSON.parse(readFileSync(list, 'utf8')).sort() : [])
+    assert.deepEqual(listed(), [], 'the failed write listed nothing')
+    await first.stop()
+
+    const second = plugin(storage, { served })
+    assert.deepEqual(
+      readdirSync(albumDir)
+        .filter((n) => n.endsWith('.flac'))
+        .sort(),
+      ['One.flac', 'Two.flac'],
+      'the restart moved the second track'
+    )
+    assert.deepEqual(listed(), ['One.flac', 'Two.flac'], 'every track is on the list')
+    await second.stop()
+  }
+)
 
 test('a placement whose plan cannot be saved moves no file, and a restart keeps the download', async (t) => {
   const storage = mkdtempSync(join(tmpdir(), 'pt-slsk-plan-save-'))

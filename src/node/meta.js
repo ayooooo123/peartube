@@ -53,6 +53,7 @@ export async function createMeta(ctx) {
   const caches = createMetaCaches(ctx, () => globalSeedFull)
   const { artCache, cardCache, detailCache, segmentsCache, removedMeta } = caches
   const sources = new Map() // metaKeyHex -> SourceState
+  const removing = new Map() // metaKeyHex -> removal still closing, which addSource waits for
   let peerMesh = null
   const metaApplyHooks = caches.createApplyHooks(() => peerMesh)
 
@@ -176,6 +177,8 @@ export async function createMeta(ctx) {
 
   async function addSource(spec, opts = {}) {
     const parsed = parseMetaSpec(spec, opts)
+    // A removal still closing destroys the wakeup at its end: a source opened before would lose it.
+    while (!sources.has(parsed.key) && removing.has(parsed.key)) await removing.get(parsed.key)
     const existing = sources.get(parsed.key)
     if (existing) {
       if (parsed.alias) existing.alias = parsed.alias
@@ -231,7 +234,10 @@ export async function createMeta(ctx) {
     if (!src) return { removed: false }
     sources.delete(k)
     removedMeta.clearSource(k)
-    await closeSourceRecord(src)
+    const closing = Promise.resolve().then(() => closeSourceRecord(src))
+    const gone = () => removing.delete(k)
+    removing.set(k, closing.then(gone, gone))
+    await closing
     ctx.update()
     return { removed: true }
   }

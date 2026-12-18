@@ -595,8 +595,9 @@ test('account-sync canonicalization: normalizeTsMs, all 8 namespaces, 11-field m
     updatedAt: 1006
   })
 
-  const fav = canonicalizeAccountWrite('favorites:movies', { ids: ['tt1'], updatedAt: 1_700_000_500 })
-  assert.equal(fav.value.updatedAt, 1_700_000_500_000)
+  const ext = canonicalizeAccountWrite('external:config', { ids: ['tt1'], updatedAt: 1_700_000_500 })
+  assert.equal(ext.value.updatedAt, 1_700_000_500_000)
+  assert.throws(() => canonicalizeAccountWrite('favorites:movies', {}), /Unknown account key/)
 
   const grouped = groupAccountRecords(
     new Map([

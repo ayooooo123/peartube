@@ -1,7 +1,7 @@
 #!/usr/bin/env bare
 import 'bare-process/global'
 import { createServer as createHttpsServer } from 'node:https'
-import { mkdirSync, unlinkSync } from 'node:fs'
+import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import os from 'node:os'
 import { createNode, idleStatus } from '../src/index.js'
@@ -93,21 +93,17 @@ const {
   saveSources,
   syncDirectory,
   fallbackJobs,
-  readSavedMetaChannelKey,
-  saveMetaChannelKey
+  readSavedMetaChannel,
+  saveMetaChannelKey,
+  noteMetaSources
 } = createRelayPersistence({ storage, env, cfg, getNode: () => state.node })
 state.onSourcesChanged = saveSources
 state.fallbackJobs = fallbackJobs
 state.onMetaSourcesChanged = (list) => {
-  const savedLocal = readSavedMetaChannelKey()
-  if (savedLocal && !list.some((s) => s.key === savedLocal)) {
-    try {
-      unlinkSync(metaChannelFile)
-    } catch (err) {
-      if (err?.code !== 'ENOENT') {
-        console.error(JSON.stringify({ msg: 'meta-channel unlink failed', error: reasonOf(err) }))
-      }
-    }
+  try {
+    noteMetaSources(list)
+  } catch (err) {
+    console.error(JSON.stringify({ msg: 'meta-channel pause update failed', error: reasonOf(err) }))
   }
   try {
     settings.update({ metaSources: list.map((s) => s.key) })
@@ -280,7 +276,8 @@ const searchServe = () =>
 
 const autoMirror = createAutoMirrorController({
   cfg,
-  readSavedMetaChannelKey,
+  metaChannelFile,
+  readSavedMetaChannel,
   saveMetaChannelKey,
   getStateNode: () => state.node,
   isShuttingDown: () => shuttingDown
@@ -333,9 +330,9 @@ async function start() {
   })
   await state.external?.applyNodeState?.().catch(() => {})
   state.external?.syncFromAccount().catch(() => {})
-  const savedLocalMeta = readSavedMetaChannelKey()
-  if (savedLocalMeta)
-    await node.meta?.addSource?.(savedLocalMeta).catch((err) => {
+  const savedLocalMeta = readSavedMetaChannel()
+  if (savedLocalMeta && !savedLocalMeta.paused)
+    await node.meta?.addSource?.(savedLocalMeta.key).catch((err) => {
       void err
     })
   node.serveSearch(searchServe())
@@ -480,7 +477,8 @@ state.extraStatus = () => {
   return {
     lan: lan ? { host: lan.host, port: lan.port } : null,
     privateRouting: Boolean(state.node?.privateRouting),
-    privateGuard: guardCtrl.status()
+    privateGuard: guardCtrl.status(),
+    metaChannel: autoMirror.status()
   }
 }
 // Live settings apply in place; any other change reopens the node. A failed reopen leaves its keys in `restartNeeded`.

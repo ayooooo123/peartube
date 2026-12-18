@@ -131,7 +131,9 @@ export function createRelayPersistence({ storage, env, cfg, getNode }) {
     ).map(publicJob)
   }
 
-  function readSavedMetaChannelKey() {
+  // The relay's own metadata channel: `{ key }`, plus `paused: true` while the operator has unfollowed it. The record
+  // is never deleted here: its key names the Corestore namespace that holds the channel's only signing key.
+  function readSavedMetaChannel() {
     const saved = readRelayJson(
       metaChannelFile,
       {
@@ -140,13 +142,22 @@ export function createRelayPersistence({ storage, env, cfg, getNode }) {
       },
       'meta-channel.json'
     )
-    return typeof saved?.key === 'string' && /^[0-9a-f]{64}$/i.test(saved.key)
-      ? saved.key.toLowerCase()
-      : ''
+    if (typeof saved?.key !== 'string' || !/^[0-9a-f]{64}$/i.test(saved.key)) return null
+    return { key: saved.key.toLowerCase(), paused: saved.paused === true }
   }
 
-  function saveMetaChannelKey(key) {
-    writeJsonState(metaChannelFile, { key }, { mode: 0o600 })
+  function saveMetaChannelKey(key, { paused = false } = {}) {
+    writeJsonState(metaChannelFile, paused ? { key, paused } : { key }, { mode: 0o600 })
+  }
+
+  // The followed metadata sources changed. Unfollowing the relay's own channel pauses its mirroring; following it
+  // again resumes it. Neither creates nor forgets a channel.
+  function noteMetaSources(list) {
+    const saved = readSavedMetaChannel()
+    if (!saved) return
+    const followed = list.some((s) => s.key === saved.key)
+    if (followed === !saved.paused) return
+    saveMetaChannelKey(saved.key, { paused: !followed })
   }
 
   return {
@@ -156,9 +167,20 @@ export function createRelayPersistence({ storage, env, cfg, getNode }) {
     saveSources,
     syncDirectory,
     fallbackJobs,
-    readSavedMetaChannelKey,
-    saveMetaChannelKey
+    readSavedMetaChannel,
+    saveMetaChannelKey,
+    noteMetaSources
   }
+}
+
+// Why the saved own metadata channel cannot be used, and what the operator can do about it.
+function lostMetaChannelError(metaChannelFile, key, reason) {
+  return (
+    `The relay's metadata channel ${key} is saved in ${metaChannelFile} but is not writable here (${reason}). ` +
+    'Its signing key lives only in this relay\'s corestore, so subscribers still follow it. Restore the corestore ' +
+    `from a backup to keep it, or delete ${metaChannelFile} to found a new channel (subscribers must then follow ` +
+    'the new key). Mirroring is stopped until then.'
+  )
 }
 
 export function createGuardController({ env, cfg, onUpdate, guardScript }) {
@@ -262,29 +284,46 @@ export function createGuardController({ env, cfg, onUpdate, guardScript }) {
   return { stopGuard, applyGuard, status }
 }
 
+// A channel is founded only on first setup, when no channel is saved; the operator asks for a new one by deleting the
+// saved record. A saved channel that is lost (its corestore gone) or paused is reported in `status()`, never replaced.
 export function createAutoMirrorController({
   cfg,
-  readSavedMetaChannelKey,
+  metaChannelFile,
+  readSavedMetaChannel,
   saveMetaChannelKey,
   getStateNode,
   isShuttingDown
 }) {
   let task = null
+  // `{ key, state: 'ok' | 'paused' | 'lost', error }` once a run has looked at the channel.
+  let channelStatus = null
 
   async function run(node) {
-    let metaKey = readSavedMetaChannelKey()
-    let writable = false
+    const saved = readSavedMetaChannel()
+    let metaKey = saved?.key || ''
+    if (saved?.paused) {
+      channelStatus = { key: metaKey, state: 'paused', error: '' }
+      return
+    }
     if (metaKey) {
+      let reason = 'it opened read-only'
+      let writable = false
       try {
         writable = Boolean((await node.meta.addSource(metaKey))?.writable)
       } catch (err) {
-        console.error(JSON.stringify({ msg: 'meta-channel open failed', error: reasonOf(err) }))
+        reason = reasonOf(err)
       }
-    }
-    if (!writable) {
+      if (!writable) {
+        const error = lostMetaChannelError(metaChannelFile, metaKey, reason)
+        channelStatus = { key: metaKey, state: 'lost', error }
+        console.error(JSON.stringify({ msg: 'meta-channel lost', key: metaKey, error }))
+        return
+      }
+    } else {
       metaKey = (await node.meta.createChannel({ alias: 'Local Relay' })).key
       saveMetaChannelKey(metaKey)
     }
+    channelStatus = { key: metaKey, state: 'ok', error: '' }
     if (isShuttingDown() || getStateNode() !== node) return
     const mirror = createMetaMirror({ node, metaKey, cinemetaUrl: cfg('cinemetaUrl') })
     const res = await mirror.mirrorNodeCatalog({ limit: 25 })
@@ -316,7 +355,7 @@ export function createAutoMirrorController({
     }
   }
 
-  return { trigger, wait }
+  return { trigger, wait, status: () => channelStatus }
 }
 
 export async function applyLiveRelaySettings({

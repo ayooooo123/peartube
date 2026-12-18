@@ -9,6 +9,8 @@ import { formatAccessUri } from './mnemonic.js'
 import { HEX64, cleanText } from './protocol.js'
 
 const MAX_KEY_LEN = 512
+const UNKNOWN_ACCOUNT_KEY =
+  'Unknown account key: use source:, watch:, discover:, access:, shelf:, device:, art:, meta:, music:state, soulseek:config, prefs:network or external:config'
 const MAX_QUEUE_KEYS = 500
 const isPlainObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v)
 
@@ -59,7 +61,12 @@ export function canonicalizeAccountKey(logicalKey) {
   const trimmed = logicalKey.trim()
   if (!trimmed || trimmed.length > MAX_KEY_LEN) throw new Error('Invalid logical account key')
   const lower = trimmed.toLowerCase()
-  if (lower === 'music:state' || lower === 'soulseek:config' || lower === 'prefs:network')
+  if (
+    lower === 'music:state' ||
+    lower === 'soulseek:config' ||
+    lower === 'prefs:network' ||
+    lower === 'external:config'
+  )
     return lower
   if (lower.startsWith('source:')) {
     const ch = lower.slice(7).trim()
@@ -98,7 +105,17 @@ export function canonicalizeAccountKey(logicalKey) {
     if (!HEX64.test(writer)) throw new Error('Account device key must be 64 hex characters')
     return `device:${writer}`
   }
-  return trimmed
+  if (lower.startsWith('art:')) {
+    const album = lower.slice(4).trim()
+    if (!album) throw new Error('Account art key requires an album')
+    return `art:${album}`
+  }
+  if (lower.startsWith('meta:')) {
+    const ch = lower.slice(5).trim()
+    if (!HEX64.test(ch)) throw new Error('Account meta key must be 64 hex characters')
+    return `meta:${ch}`
+  }
+  throw new Error(UNKNOWN_ACCOUNT_KEY)
 }
 
 function normalizeMusicOrder(rawOrder, len) {

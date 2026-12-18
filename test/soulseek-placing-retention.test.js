@@ -799,49 +799,46 @@ test('a plan for an import folder that is gone waits for it', async (t) => {
 // save: the download is gone from the download folder, and only the identity that the recovery saved with its temp
 // folder shows which file at the planned name is the download, so the next start puts it on the list of mirrored files.
 // Windows has no identity (`fileIdentity`): there a recovery lists only the files that it moves itself.
-test(
-  'a restart that stops after a rename lists the file that it moved',
-  async (t) => {
-    const storage = mkdtempSync(join(tmpdir(), 'pt-slsk-rename-stop-'))
-    t.after(() => rmSync(storage, { recursive: true, force: true }))
-    const watch = join(storage, 'watch')
-    mkdirSync(watch)
-    writeFileSync(join(watch, 'library.txt'), 'the library')
-    const full = track(89)
-    const job = jobFixture(storage, {
-      id: 'renamed',
-      files: { '01 - One.flac': full },
-      placing: [
-        {
-          from: '01 - One.flac',
-          to: join('Artist', 'Album', '01 - One.flac'),
-          root: resolve(watch)
-        }
-      ]
-    })
-    writeJobs(storage, [job.entry])
-    // The process stops right after the rename: nothing after it runs.
-    const stopping = (from, to) => {
-      renameSync(from, to)
-      throw new Error('the process stopped')
-    }
-    await plugin(storage, { stagingRoot: watch, move: stopping }).stop()
-    await plugin(storage, { stagingRoot: watch }).stop()
-    const album = join(watch, 'Artist', 'Album')
-    assert.deepEqual(
-      readdirSync(album).filter((n) => n.endsWith('.flac')),
-      ['01 - One.flac']
-    )
-    const list = join(album, MIRRORED_LIST)
-    assert.deepEqual(
-      existsSync(list) ? JSON.parse(readFileSync(list, 'utf8')) : [],
-      process.platform === 'win32' ? [] : ['01 - One.flac'],
-      'the moved file is on the list of mirrored files'
-    )
-    const saved = JSON.parse(readFileSync(join(storage, 'soulseek-jobs.json'), 'utf8')).jobs[0]
-    assert.equal(saved.placing, undefined, 'the plan is done')
+test('a restart that stops after a rename lists the file that it moved', async (t) => {
+  const storage = mkdtempSync(join(tmpdir(), 'pt-slsk-rename-stop-'))
+  t.after(() => rmSync(storage, { recursive: true, force: true }))
+  const watch = join(storage, 'watch')
+  mkdirSync(watch)
+  writeFileSync(join(watch, 'library.txt'), 'the library')
+  const full = track(89)
+  const job = jobFixture(storage, {
+    id: 'renamed',
+    files: { '01 - One.flac': full },
+    placing: [
+      {
+        from: '01 - One.flac',
+        to: join('Artist', 'Album', '01 - One.flac'),
+        root: resolve(watch)
+      }
+    ]
+  })
+  writeJobs(storage, [job.entry])
+  // The process stops right after the rename: nothing after it runs.
+  const stopping = (from, to) => {
+    renameSync(from, to)
+    throw new Error('the process stopped')
   }
-)
+  await plugin(storage, { stagingRoot: watch, move: stopping }).stop()
+  await plugin(storage, { stagingRoot: watch }).stop()
+  const album = join(watch, 'Artist', 'Album')
+  assert.deepEqual(
+    readdirSync(album).filter((n) => n.endsWith('.flac')),
+    ['01 - One.flac']
+  )
+  const list = join(album, MIRRORED_LIST)
+  assert.deepEqual(
+    existsSync(list) ? JSON.parse(readFileSync(list, 'utf8')) : [],
+    process.platform === 'win32' ? [] : ['01 - One.flac'],
+    'the moved file is on the list of mirrored files'
+  )
+  const saved = JSON.parse(readFileSync(join(storage, 'soulseek-jobs.json'), 'utf8')).jobs[0]
+  assert.equal(saved.placing, undefined, 'the plan is done')
+})
 
 // A placement whose temp folder cannot be made has set no plan: a restart does not move the download of a job that a
 // retry may download again.

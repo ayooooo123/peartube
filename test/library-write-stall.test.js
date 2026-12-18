@@ -34,21 +34,25 @@ async function until(ok, what, ms = 10_000) {
   assert.ok(await ok(), what)
 }
 
-// The next import of `n` files that no write covers: it writes each file once, and each lands in the library. A scan
-// counts only the writes that land within the host's 200 ms limit; on a busy machine a write can take longer and land
-// after the scan returns. The user sees the library, so that is what this checks, by a deadline.
-async function nextImportAdds({ mirror, ctl, inLibrary }, what, n = 1) {
+// The next import of `n` files that no write covers: this one import starts one write per file, and each of those
+// writes lands in the library. A scan counts only the writes that land within the host's 200 ms limit; on a busy
+// machine a write can take longer and land after the scan returns. The user sees the library, so the check waits, by
+// a deadline, for the writes this import started. No second import runs: one that skipped a file fails here.
+async function nextImportAdds({ mirror, ctl, inLibrary }, what, n = 1, ms = 10_000) {
   const from = ctl.appends.length
-  await until(async () => {
-    if (ctl.appends.length - from < n) await mirror.run('watch-dir')
-    return ctl.appends.length - from >= n
-  }, `${what}: the import writes it`)
+  const res = await mirror.run('watch-dir')
+  assert.ok(!res.busy, `${what}: the import ran`)
   const ops = ctl.appends.slice(from)
+  assert.equal(ops.length, n, `${what}: this import writes it once`)
+  assert.ok(
+    res.items.every((item) => ops.some((op) => op.sha256 === item.sha256)),
+    `${what}: what it counts is what it wrote`
+  )
   await until(
     async () => (await Promise.all(ops.map((op) => inLibrary(op.sha256)))).every(Boolean),
-    what
+    `${what}: its write lands`,
+    ms
   )
-  assert.equal(ctl.appends.length - from, n, `${what}: one write per file`)
   return ops
 }
 
@@ -813,6 +817,33 @@ test(
     } finally {
       for (const e of ctl.held) e.release?.()
     }
+  }
+)
+
+// The check of "the next import adds it" fails when that import skipped the file or the write it started failed,
+// though a later import adds the file: it never runs a second import.
+test(
+  'the next-import check fails when that import skips the file or its write fails',
+  { timeout: 120_000 },
+  async (t) => {
+    const { ctl, host, watchDir, inLibrary } = await setup(t)
+    const mirror = await host({})
+    const check = { mirror, ctl, inLibrary }
+    writeFileSync(
+      join(watchDir, 'Drop.m4a'),
+      Buffer.concat([Buffer.from([0, 0, 0, 24]), Buffer.from('ftypM4A '), Buffer.from('drop')])
+    )
+    // The import cannot read the file into the library, so it starts no write.
+    ctl.holdNextPut()
+    ctl.nextPut.stop()
+    await assert.rejects(nextImportAdds(check, 'skipped'), /skipped: this import writes it once/)
+    // The import starts the write, and the write fails.
+    ctl.mode = 'rejectOnce'
+    await assert.rejects(nextImportAdds(check, 'failed', 1, 1_000), /failed: its write lands/)
+    // The import after them adds the file.
+    const [op] = await nextImportAdds(check, 'added')
+    assert.equal(ctl.appends.length, 2, 'two writes started: the failed one and this one')
+    assert.ok(await inLibrary(op.sha256))
   }
 )
 

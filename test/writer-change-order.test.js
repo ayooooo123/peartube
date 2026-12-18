@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createNode } from '../src/index.js'
-import { createWriterChanges } from '../src/node/devices.js'
+import * as devices from '../src/node/devices.js'
 
 const dirs = []
 after(() => {
@@ -51,7 +51,12 @@ test('a renameWriter sent after a grantWriter keeps the role it granted', async 
   const grantGo = gate()
   const renameGo = gate()
   let grants = 0
-  const changes = createWriterChanges({
+  assert.equal(
+    typeof devices.createWriterChanges,
+    'function',
+    'devices.js has no writer order for grants and renames'
+  )
+  const changes = devices.createWriterChanges({
     account: null,
     identity: { idVault: null, isVaultConfigured: () => false, isVaultLocked: () => false },
     channel: {

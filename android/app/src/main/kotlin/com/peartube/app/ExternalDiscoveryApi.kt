@@ -2528,15 +2528,18 @@ object ExternalDiscoveryApi {
         val itag = itagOf(refusedUrl) ?: return@withContext null
         val visitor = fetchYouTubeVisitorData(origin.videoId)
         val body = postYouTubePlayer(origin.videoId, origin.profile, visitor) ?: return@withContext null
-        val formats = runCatching {
-            JSONObject(body).optJSONObject("streamingData")?.optJSONArray("adaptiveFormats")
-        }.getOrNull() ?: return@withContext null
-        for (i in 0 until formats.length()) {
-            val f = formats.optJSONObject(i) ?: continue
-            val url = f.optString("url").trim()
-            if (url.isEmpty() || f.optString("itag").ifEmpty { itagOf(url).orEmpty() } != itag) continue
-            youTubeStreamOrigins[url] = origin
-            return@withContext url to (f.optString("contentLength").toLongOrNull() ?: -1L)
+        val streamingData = runCatching { JSONObject(body).optJSONObject("streamingData") }.getOrNull()
+            ?: return@withContext null
+        // The same lists, in the same order, that the first resolve picks from.
+        for (list in listOf("adaptiveFormats", "formats")) {
+            val formats = streamingData.optJSONArray(list) ?: continue
+            for (i in 0 until formats.length()) {
+                val f = formats.optJSONObject(i) ?: continue
+                val url = f.optString("url").trim()
+                if (url.isEmpty() || f.optString("itag").ifEmpty { itagOf(url).orEmpty() } != itag) continue
+                youTubeStreamOrigins[url] = origin
+                return@withContext url to (f.optString("contentLength").toLongOrNull() ?: -1L)
+            }
         }
         null
     }

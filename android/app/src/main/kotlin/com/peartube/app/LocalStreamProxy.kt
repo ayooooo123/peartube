@@ -34,7 +34,10 @@ internal object LocalStreamProxy {
         @Volatile var contentLength: Long = -1L,
         @Volatile var contentType: String = "audio/mp4",
         @Volatile var touchedAt: Long = 0L,
-    )
+    ) {
+        /** Outcome of the one re-resolve for each refused URL; guarded by the target's monitor. */
+        val refreshes = HashMap<String, Boolean>()
+    }
 
     private const val UPSTREAM_CHUNK_BYTES = 1024L * 1024L // 1 MiB chunks avoid upstream throttling
     private const val MAX_TARGETS = 32
@@ -608,17 +611,24 @@ internal object LocalStreamProxy {
         return openUpstreamOnce(target, range, initialMethod)
     }
 
-    /** True when [target] now has a URL other than [refused]; concurrent refusals share one re-resolve. */
+    /**
+     * True when [target] now has a URL other than [refused]. Each refused URL is re-resolved once:
+     * every request refused on it, concurrent or later, reuses that outcome, success or failure.
+     */
     private fun refreshTarget(target: Target, refused: String): Boolean = synchronized(target) {
-        if (target.url != refused) return true
-        val (url, length) = runCatching {
-            runBlocking { ExternalDiscoveryApi.refreshYouTubeAudioUrl(refused) }
-        }.getOrNull() ?: return false
-        // Another length means other bytes; offsets the player already holds would be wrong.
-        if (target.contentLength > 0L && length != target.contentLength) return false
-        target.url = url
-        target.resolvedUrl = ""
-        true
+        target.refreshes.getOrPut(refused) {
+            val fresh = runCatching {
+                runBlocking { ExternalDiscoveryApi.refreshYouTubeAudioUrl(refused) }
+            }.getOrNull()
+            // Another length means other bytes; offsets the player already holds would be wrong.
+            if (fresh == null || (target.contentLength > 0L && fresh.second != target.contentLength)) {
+                false
+            } else {
+                target.url = fresh.first
+                target.resolvedUrl = ""
+                true
+            }
+        }
     }
 
     private fun openUpstreamOnce(target: Target, range: String?, initialMethod: String): HttpURLConnection {

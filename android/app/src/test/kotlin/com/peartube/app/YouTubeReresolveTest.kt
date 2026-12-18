@@ -61,24 +61,32 @@ class YouTubeReresolveTest {
         override fun getInputStream(): InputStream = span().let { (s, e) -> payload.inputStream(s.toInt(), (e - s + 1).toInt()) }
     }
 
-    private fun playerBody(videoId: String) = JSONObject()
-        .put("playabilityStatus", JSONObject().put("status", "OK"))
-        .put(
-            "streamingData",
-            JSONObject().put(
-                "adaptiveFormats",
-                JSONArray().put(
-                    JSONObject()
-                        .put("itag", 251)
-                        .put("mimeType", "audio/webm; codecs=\"opus\"")
-                        .put("bitrate", 150_000)
-                        .put("approxDurationMs", "4000")
-                        .put("contentLength", size.toString())
-                        .put("url", "https://rr1.googlevideo.com/videoplayback?id=$videoId&itag=251&n=${playerClients.size}"),
-                ),
-            ),
-        )
-        .toString()
+    /** Serve the track as a progressive (video+audio) format only, as some videos do. */
+    @Volatile
+    private var progressive = false
+
+    /** Content length the re-resolved format reports. */
+    @Volatile
+    private var refreshedLength = size
+
+    private fun playerBody(videoId: String): String {
+        val n = playerClients.size
+        val itag = if (progressive) 18 else 251
+        val format = JSONObject()
+            .put("itag", itag)
+            .put("mimeType", if (progressive) "video/mp4; codecs=\"avc1.42001E, mp4a.40.2\"" else "audio/webm; codecs=\"opus\"")
+            .put("bitrate", 150_000)
+            .put("approxDurationMs", "4000")
+            .put("contentLength", (if (n == 0) size else refreshedLength).toString())
+            .put("url", "https://rr1.googlevideo.com/videoplayback?id=$videoId&itag=$itag&n=$n")
+        return JSONObject()
+            .put("playabilityStatus", JSONObject().put("status", "OK"))
+            .put(
+                "streamingData",
+                JSONObject().put(if (progressive) "formats" else "adaptiveFormats", JSONArray().put(format)),
+            )
+            .toString()
+    }
 
     @Before
     fun setUp() {
@@ -141,5 +149,34 @@ class YouTubeReresolveTest {
 
         assertEquals(403, get(proxy, "bytes=40000-").first)
         assertEquals("exactly one re-resolve for the refusal", 2, playerClients.size)
+    }
+
+    @Test
+    fun concurrentRefusalsShareOneFailedReresolve() {
+        serves = { url, hit -> !url.endsWith("n=0") || hit == 1 }
+        // The re-resolved format has other bytes, so the re-resolve fails.
+        refreshedLength = size + 1
+        val proxy = play("reresolveShared1")
+        assertEquals(206, get(proxy, "bytes=0-1023").first)
+
+        val codes = CopyOnWriteArrayList<Int>()
+        val seeks = (1..4).map { i -> Thread { codes.add(get(proxy, "bytes=${i * 10_000}-").first) } }
+        seeks.forEach(Thread::start)
+        seeks.forEach { it.join(10_000) }
+        codes.add(get(proxy, "bytes=50000-").first)
+        assertEquals(List(5) { 403 }, codes)
+        assertEquals("one re-resolve for the refused URL, reused by every later refusal", 2, playerClients.size)
+    }
+
+    @Test
+    fun progressiveOnlyTrackIsReresolvedFromTheSameFormatList() {
+        progressive = true
+        serves = { url, hit -> !url.endsWith("n=0") || hit == 1 }
+        val proxy = play("reresolveProgressive1")
+        assertEquals(206, get(proxy, "bytes=0-1023").first)
+
+        val (code, body) = get(proxy, "bytes=40000-")
+        assertEquals("the progressive format must be found again", 206, code)
+        assertArrayEquals(payload.copyOfRange(40000, size), body)
     }
 }

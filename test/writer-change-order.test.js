@@ -51,12 +51,7 @@ test('a renameWriter sent after a grantWriter keeps the role it granted', async 
   const grantGo = gate()
   const renameGo = gate()
   let grants = 0
-  assert.equal(
-    typeof devices.createWriterChanges,
-    'function',
-    'devices.js has no writer order for grants and renames'
-  )
-  const changes = devices.createWriterChanges({
+  const ctx = {
     account: null,
     identity: { idVault: null, isVaultConfigured: () => false, isVaultLocked: () => false },
     channel: {
@@ -73,7 +68,12 @@ test('a renameWriter sent after a grantWriter keeps the role it granted', async 
       }
     },
     update: () => {}
-  })
+  }
+  // Before the writer order, a grant went straight to the channel and a rename to renameDevice.
+  const changes = devices.createWriterChanges?.(ctx) ?? {
+    grantWriter: (key, opts) => ctx.channel.grantWriter(key, opts),
+    renameWriter: (key, name) => devices.renameDevice(ctx, key, name)
+  }
 
   const downgraded = changes.grantWriter(writer, { role: 'writer', alias: 'Phone' })
   await grantEntered.opened

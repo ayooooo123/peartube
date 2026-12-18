@@ -41,6 +41,13 @@ internal object LocalStreamProxy {
     private const val CONNECT_TIMEOUT_MS = 8_000
     private const val READ_TIMEOUT_MS = 15_000
 
+    private val proxyStatus = Regex("""HTTP (?:GET|HEAD) http://127\.0\.0\.1:\d+/s/\S+ .*?status (\d{3})\b""")
+
+    fun playbackError(message: String): String {
+        val status = proxyStatus.find(message)?.groupValues?.get(1) ?: return message
+        return "HTTP $status: audio stream request failed"
+    }
+
     private val started = AtomicBoolean(false)
     private val targets = ConcurrentHashMap<String, Target>()
     private val touchSeq = AtomicLong(0L)
@@ -205,13 +212,26 @@ internal object LocalStreamProxy {
                 return
             }
 
+            // A signed YouTube URL can return 403 by the time playback reaches the second MiB.
+            // Keep oxideav's open-ended read on one response; a seek still starts at its requested byte.
+            if (rangeHeader != null && rangeHeader.endsWith('-') &&
+                URL(target.url).host.endsWith(".googlevideo.com", ignoreCase = true)
+            ) {
+                val start = parseRangeHint(rangeHeader)?.first
+                if (start != null && rangeHeader == "bytes=$start-") {
+                    serveUpstreamRange(target, start, rangeHeader, output)
+                    return
+                }
+            }
+
             // Avoid an extra throwaway probe round-trip on the very first ranged GET request:
             // fetch the initial span (capped at 1 MiB) directly and learn total Content-Length from Content-Range.
             // Non-ranged requests (rangeHeader == null) go straight to direct passthrough without a 1 MiB cap.
             if (rangeHeader != null && target.contentLength <= 0L) {
                 val hint = parseRangeHint(rangeHeader)
                 if (hint != null) {
-                    serveFirstSpanAndLearnTotal(target, hint.first, hint.second, output)
+                    val end = minOf(hint.second ?: Long.MAX_VALUE, hint.first + UPSTREAM_CHUNK_BYTES - 1L)
+                    serveUpstreamRange(target, hint.first, "bytes=${hint.first}-$end", output)
                     return
                 }
                 probeTarget(target)
@@ -317,17 +337,15 @@ internal object LocalStreamProxy {
         output.flush()
     }
 
-    private fun serveFirstSpanAndLearnTotal(
+    private fun serveUpstreamRange(
         target: Target,
         start: Long,
-        endHint: Long?,
+        range: String,
         output: OutputStream,
     ) {
         var conn: HttpURLConnection? = null
         try {
-            val cappedEnd = start + UPSTREAM_CHUNK_BYTES - 1L
-            val reqEnd = if (endHint != null && endHint >= start) minOf(endHint, cappedEnd) else cappedEnd
-            conn = openUpstream(target, "bytes=$start-$reqEnd")
+            conn = openUpstream(target, range)
             val code = conn.responseCode
             if (code != 206 && code != 200) {
                 writeUpstreamFailure(output, code)

@@ -624,14 +624,35 @@ internal object LocalStreamProxy {
             val fresh = runCatching {
                 runBlocking { ExternalDiscoveryApi.refreshYouTubeAudioUrl(refused) }
             }.getOrNull()
-            // Another length means other bytes; offsets the player already holds would be wrong.
-            if (fresh == null || (target.contentLength > 0L && fresh.second != target.contentLength)) {
+            // The listed length may be missing, so the fresh URL's own 206 decides. Another
+            // length means other bytes; offsets the player already holds would be wrong.
+            val total = fresh?.let { rangeTotal(target, it) }
+            if (fresh == null || total == null || (target.contentLength > 0L && total != target.contentLength)) {
                 false
             } else {
-                target.url = fresh.first
+                target.url = fresh
                 target.redirect = null
+                target.contentLength = total
                 true
             }
+        }
+    }
+
+    /** Total length from [url]'s own 206 `Content-Range`; null when it serves none. */
+    private fun rangeTotal(target: Target, url: String): Long? {
+        val conn = runCatching { openUpstreamOnce(target, url, "bytes=0-0", "GET") }.getOrNull() ?: return null
+        return try {
+            if (conn.responseCode != 206) {
+                null
+            } else {
+                AudioStreamCache.parseTotalFromContentRange(conn.getHeaderField("Content-Range").orEmpty())
+                    ?.takeIf { it > 0L }
+            }
+        } catch (_: Exception) {
+            null
+        } finally {
+            runCatching { conn.inputStream.close() }
+            runCatching { conn.disconnect() }
         }
     }
 

@@ -64,7 +64,7 @@ class YouTubeReresolveTest {
         override fun getHeaderField(name: String) = if (status == 302 && name.equals("location", true)) {
             url.toString().replace("://rr1.", "://rr2.")
         } else if (status != 206) null else when (name.lowercase()) {
-            "content-range" -> span().let { (s, e) -> "bytes $s-$e/$size" }
+            "content-range" -> span().let { (s, e) -> "bytes $s-$e/${totalFor(url.toString())}" }
             "content-length" -> span().let { (s, e) -> (e - s + 1).toString() }
             "content-type" -> "audio/webm"
             else -> null
@@ -76,9 +76,13 @@ class YouTubeReresolveTest {
     @Volatile
     private var progressive = false
 
-    /** Content length the re-resolved format reports. */
+    /** Content length the player response lists for the format; null leaves it out. */
     @Volatile
-    private var refreshedLength = size
+    private var listedLength: Int? = size
+
+    /** Total googlevideo reports in `Content-Range` for [url]. */
+    @Volatile
+    private var totalFor: (url: String) -> Int = { size }
 
     /** Formats of the [n]-th player response (0 = first resolve), replacing the single default. */
     @Volatile
@@ -108,8 +112,8 @@ class YouTubeReresolveTest {
             .put("mimeType", if (progressive) "video/mp4; codecs=\"avc1.42001E, mp4a.40.2\"" else "audio/webm; codecs=\"opus\"")
             .put("bitrate", 150_000)
             .put("approxDurationMs", "4000")
-            .put("contentLength", (if (n == 0) size else refreshedLength).toString())
             .put("url", "https://rr1.googlevideo.com/videoplayback?id=$videoId&itag=$itag&n=$n")
+        listedLength?.let { format.put("contentLength", it.toString()) }
         return JSONObject()
             .put("playabilityStatus", JSONObject().put("status", "OK"))
             .put(
@@ -185,8 +189,8 @@ class YouTubeReresolveTest {
     @Test
     fun concurrentRefusalsShareOneFailedReresolve() {
         serves = { url, hit -> !url.endsWith("n=0") || hit == 1 }
-        // The re-resolved format has other bytes, so the re-resolve fails.
-        refreshedLength = size + 1
+        // The re-resolved URL serves another total, so the re-resolve fails.
+        totalFor = { url -> if (url.endsWith("n=0")) size else size + 1 }
         val proxy = play("reresolveShared1")
         assertEquals(206, get(proxy, "bytes=0-1023").first)
 
@@ -227,7 +231,34 @@ class YouTubeReresolveTest {
         val (code, body) = get(proxy, "bytes=40000-")
         assertEquals("the English track must be found again", 206, code)
         assertArrayEquals(payload.copyOfRange(40000, size), body)
-        assertEquals(1, mediaHits.keys.count { it.contains("lang=en&n=1") })
+        assertEquals(emptyList<String>(), mediaHits.keys.filter { it.contains("lang=de") })
+    }
+
+    @Test
+    fun progressiveTrackWithoutListedLengthIsReresolvedByItsOwn206() {
+        progressive = true
+        listedLength = null
+        serves = { url, hit -> !url.endsWith("n=0") || hit == 1 }
+        val proxy = play("reresolveUnlisted1")
+        // The proxy learns the length from this 206; the player response never listed it.
+        assertEquals(206, get(proxy, "bytes=0-1023").first)
+
+        val (code, body) = get(proxy, "bytes=40000-")
+        assertEquals("an unlisted length must not block the refresh", 206, code)
+        assertArrayEquals(payload.copyOfRange(40000, size), body)
+    }
+
+    @Test
+    fun freshUrlServingAnotherTotalGetsTheRefusalStatus() {
+        progressive = true
+        serves = { url, hit -> !url.endsWith("n=0") || hit == 1 }
+        // The listing matches, but the fresh URL's own 206 reports another total.
+        totalFor = { url -> if (url.endsWith("n=0")) size else size + 7 }
+        val proxy = play("reresolveOtherTotal1")
+        assertEquals(206, get(proxy, "bytes=0-1023").first)
+
+        assertEquals("other bytes must not be served", 403, get(proxy, "bytes=40000-").first)
+        assertEquals("the refresh was tried once", 2, playerClients.size)
     }
 
     @Test

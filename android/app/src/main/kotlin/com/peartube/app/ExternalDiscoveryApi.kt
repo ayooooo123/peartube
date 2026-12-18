@@ -2529,7 +2529,7 @@ object ExternalDiscoveryApi {
      * the same video, client and user agent, and the same itag and audio track. Null when
      * [refusedUrl] was not resolved here, or the player no longer offers that exact format.
      */
-    internal suspend fun refreshYouTubeAudioUrl(refusedUrl: String): Pair<String, Long>? = withContext(Dispatchers.IO) {
+    internal suspend fun refreshYouTubeAudioUrl(refusedUrl: String): String? = withContext(Dispatchers.IO) {
         val origin = youTubeStreamOrigins[refusedUrl] ?: return@withContext null
         val visitor = fetchYouTubeVisitorData(origin.videoId)
         val body = postYouTubePlayer(origin.videoId, origin.profile, visitor) ?: return@withContext null
@@ -2538,7 +2538,7 @@ object ExternalDiscoveryApi {
         val same = youTubeAudioCandidates(streamingData).filter { it.formatId == origin.format }
         val best = pickYouTubeAudio(same) ?: return@withContext null
         youTubeStreamOrigins[best.url] = origin
-        best.url to best.contentLength
+        best.url
     }
 
     private class AudioCand(

@@ -6,7 +6,6 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
@@ -21,7 +20,6 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -43,10 +41,8 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -56,7 +52,6 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -94,11 +89,7 @@ import androidx.compose.ui.unit.sp
 import com.peartube.app.AppModel
 import com.peartube.app.BottomCompanion
 import com.peartube.app.Room
-import com.peartube.app.lanTvBarStatus
 import com.peartube.shared.clock
-import kotlinx.coroutines.launch
-import org.json.JSONObject
-import kotlin.math.abs
 import kotlin.math.roundToInt
 
 internal data class IslandRoomSlot(
@@ -296,7 +287,7 @@ private fun OpticalLoupeNavigator(
                     expanded = expanded,
                     rimAccent = when (companion) {
                         is BottomCompanion.Cast -> Accent.copy(alpha = 0.36f)
-                        BottomCompanion.Music -> BrandHover.copy(alpha = 0.34f)
+                        BottomCompanion.Music, is BottomCompanion.SoundOnlyVideo -> BrandHover.copy(alpha = 0.34f)
                         BottomCompanion.None -> FloatEdge
                     },
                     onPick = { idx ->
@@ -305,12 +296,7 @@ private fun OpticalLoupeNavigator(
                     },
                     modifier = Modifier.weight(1f),
                 ) { stageModifier ->
-                    when (companion) {
-                        is BottomCompanion.Cast -> FusedIslandCastStrip(model = model, cast = companion, modifier = stageModifier)
-                        BottomCompanion.Music -> FusedIslandMiniPlayer(model = model, onOpenFull = onOpenMusicFull, modifier = stageModifier)
-                        // The rooms never fold without a companion, so this branch never draws.
-                        BottomCompanion.None -> Unit
-                    }
+                    CompanionStage(model = model, companion = companion, onOpenMusicFull = onOpenMusicFull, modifier = stageModifier)
                 }
 
                 // Detached 48dp Circular Pearl Utility Puck ringed by live P2P status arc
@@ -393,7 +379,8 @@ internal fun LiftCapsule(
     val drag = remember(density, rooms.size) {
         with(density) { LiftDrag(LiftDragThreshold.toPx(), LiftTrackInset.toPx(), LiftLensStretch.toPx(), rooms.size) }
     }
-    val lensHitZonePx = remember(density) { with(density) { 64.dp.toPx() } }
+    // A slide may start anywhere on the folded room circle.
+    val lensHitZonePx = remember(density) { with(density) { (LiftFoldInset + LiftFoldSize).toPx() } }
 
     BackHandler(enabled = loupeUnfurled) {
         loupeUnfurled = false
@@ -442,10 +429,13 @@ internal fun LiftCapsule(
                 .cardSurface(capsuleShape)
                 .border(StrokeHairline, rimAccent, capsuleShape)
                 .pointerInput(drag, lensHitZonePx) {
+                    // The drag starts once the thumb crossed the touch slop, so a press on the circle's edge arrives
+                    // up to one slop past it.
+                    val foldZonePx = lensHitZonePx + viewConfiguration.touchSlop
                     detectHorizontalDragGestures(
                         onDragStart = { start ->
                             val live = latestFolded && !latestUnfurled
-                            drag.start(start.x, accepted = !live || start.x <= lensHitZonePx)
+                            drag.start(start.x, accepted = !live || start.x <= foldZonePx)
                         },
                         onDragEnd = {
                             drag.end()?.let { latestPickRoom(it) }
@@ -544,19 +534,19 @@ internal fun LiftCapsule(
                     }
                 }
             } else {
-                // FUSED 68dp BAR: [Room Lens] | [Live Media / Cast Stage] + flush 2dp progress filament
+                // FUSED 68dp BAR: [room circle with its label] [live stage] + flush 2dp progress filament
                 Row(
                     modifier = Modifier.fillMaxSize(),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    // Left Room Lens trigger (tap to unfurl rooms, or slide right to scrub!)
-                    Box(
+                    // The room circle: tap to unfold the rooms, or slide from it to pick one.
+                    Column(
                         modifier = Modifier
-                            .padding(start = 6.dp)
-                            .size(44.dp)
+                            .padding(start = LiftFoldInset)
+                            .size(LiftFoldSize)
                             .clip(CircleShape)
                             .background(Pearl.copy(alpha = 0.14f))
-                            .border(0.75.dp, Pearl.copy(alpha = 0.36f), CircleShape)
+                            .border(0.75.dp, Pearl.copy(alpha = 0.40f), CircleShape)
                             .testTag("nav.anchor")
                             .semantics {
                                 contentDescription = "Navigation: ${activeRoom.label}. Tap or slide right to switch rooms"
@@ -565,17 +555,25 @@ internal fun LiftCapsule(
                                 haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                 loupeUnfurled = true
                             },
-                        contentAlignment = Alignment.Center,
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(1.dp, Alignment.CenterVertically),
                     ) {
                         Icon(
                             imageVector = activeRoom.icon,
                             contentDescription = null,
                             tint = Pearl,
-                            modifier = Modifier.size(19.dp),
+                            modifier = Modifier.size(LiftFoldIconSize),
+                        )
+                        Text(
+                            text = activeRoom.label,
+                            color = Pearl,
+                            fontSize = LiftFoldLabelSize,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
-                    Spacer(Modifier.width(6.dp))
-                    Box(Modifier.width(0.5.dp).height(26.dp).background(ListDivider))
+                    // The stage's art starts 10 dp in, which is the gap after the circle.
                     stage(Modifier.weight(1f).fillMaxHeight())
                 }
             }
@@ -599,6 +597,13 @@ private val LiftTrackInset = 4.dp
 private val LiftIconSize = 22.dp
 private val LiftLabelSize = 11.5.sp
 private const val LiftDimAlpha = 0.45f
+
+// The folded room circle while something plays: 56 dp with its label, 6 dp in from the capsule's edge, then the
+// stage's own 10 dp inset as the gap.
+private val LiftFoldInset = 6.dp
+private val LiftFoldSize = 56.dp
+private val LiftFoldIconSize = 20.dp
+private val LiftFoldLabelSize = 10.5.sp
 
 /** A slide only starts past this, so a tap stays a tap. */
 private val LiftDragThreshold = 14.dp
@@ -847,24 +852,19 @@ private fun HiFiMonolithNavigator(
                             .height(48.dp)
                             .padding(horizontal = 4.dp),
                     ) {
-                        when (companion) {
-                            is BottomCompanion.Cast -> FusedIslandCastStrip(
-                                model = model,
-                                cast = companion,
-                                showBottomBar = false,
-                                modifier = Modifier.fillMaxSize(),
-                            )
-                            BottomCompanion.Music -> FusedIslandMiniPlayer(
-                                model = model,
-                                onOpenFull = onOpenMusicFull,
-                                showBottomBar = false,
-                                modifier = Modifier.fillMaxSize(),
-                            )
-                            BottomCompanion.None -> Unit
-                        }
+                        // A sound-only video keeps its own progress line: the groove below scrubs music.
+                        CompanionStage(
+                            model = model,
+                            companion = companion,
+                            onOpenMusicFull = onOpenMusicFull,
+                            showBottomBar = companion is BottomCompanion.SoundOnlyVideo,
+                            modifier = Modifier.fillMaxSize(),
+                        )
                     }
 
-                    if (companion is BottomCompanion.Cast) {
+                    if (companion is BottomCompanion.SoundOnlyVideo) {
+                        Spacer(Modifier.height(10.dp))
+                    } else if (companion is BottomCompanion.Cast) {
                         val filled = castProgress(companion)
                         Box(
                             modifier = Modifier
@@ -1286,9 +1286,14 @@ private fun KineticPendulumNavigator(
                 }
             } else {
                 // Playing or casting state: Asymmetric Jewel + compact Ribbon (~72% max width)
-                val track = musicState.currentTrack
-                val castView = (companion as? BottomCompanion.Cast)?.let(::castStripView)
-                val openCompanion = if (castView != null) onOpenCast else onOpenMusicFull
+                val videoPlaying by model.isVideoPlaying.collectAsState()
+                val videoBuffering by model.videoBuffering.collectAsState()
+                val stage = stageView(companion, musicState, VideoTransport(videoPlaying, videoBuffering))
+                val openCompanion = when (companion) {
+                    is BottomCompanion.Cast -> onOpenCast
+                    is BottomCompanion.SoundOnlyVideo -> model::expandVideo
+                    BottomCompanion.Music, BottomCompanion.None -> onOpenMusicFull
+                }
                 Row(
                     modifier = Modifier
                         .widthIn(max = 290.dp)
@@ -1332,33 +1337,9 @@ private fun KineticPendulumNavigator(
                             .tactilePress { openCompanion() },
                         contentAlignment = Alignment.Center,
                     ) {
-                        if (castView != null) {
-                            Box(
-                                modifier = Modifier
-                                    .size(34.dp)
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(castView.tint.copy(alpha = 0.16f)),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Icon(
-                                    imageVector = castView.icon,
-                                    contentDescription = null,
-                                    tint = castView.tint,
-                                    modifier = Modifier.size(18.dp),
-                                )
-                            }
-                        } else if (track != null) {
-                            AlbumSleeve(
-                                hue = track.hue,
-                                seed = track.seed,
-                                monogramText = track.monogramText,
-                                artist = track.artist,
-                                albumName = track.album.ifBlank { track.title },
-                                artUrl = track.artUrl.takeIf { it.isNotBlank() },
-                                cornerRadius = 18.dp,
-                                fontSize = 10.sp,
-                                modifier = Modifier.size(34.dp),
-                            )
+                        if (stage != null) {
+                            val round = stage.art !is StageArt.Glyph
+                            StageArtTile(stage.art, size = 34.dp, cornerRadius = if (round) 18.dp else 8.dp, fontSize = 10.sp)
                             val prog = musicProgress ?: 0f
                             if (prog > 0f) {
                                 Canvas(modifier = Modifier.fillMaxSize()) {
@@ -1384,7 +1365,7 @@ private fun KineticPendulumNavigator(
                             .clickable { openCompanion() },
                     ) {
                         Text(
-                            text = castView?.title ?: track?.title.orEmpty(),
+                            text = stage?.title.orEmpty(),
                             color = Ink,
                             fontSize = 12.5.sp,
                             fontWeight = FontWeight.SemiBold,
@@ -1392,30 +1373,21 @@ private fun KineticPendulumNavigator(
                             overflow = TextOverflow.Ellipsis,
                         )
                         Text(
-                            text = castView?.subtitle ?: track?.artist?.ifBlank { track.album }.orEmpty(),
-                            color = castView?.tint ?: Dim,
+                            text = stage?.subtitle.orEmpty(),
+                            color = stage?.subtitleColor ?: Dim,
                             fontSize = 10.5.sp,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
-                    if (castView != null) {
+                    if (stage != null) {
                         CompactCinemaIcon(
-                            icon = if (castView.playing) PauseIcon else PlayIcon,
-                            description = if (castView.playing) "Pause" else "Play",
+                            icon = if (stage.playing) PauseIcon else PlayIcon,
+                            description = if (stage.playing) "Pause" else "Play",
                             tint = Pearl,
                             size = 34.dp,
                             iconSize = 19.dp,
-                            onClick = { model.toggleCastPlay(castView) },
-                        )
-                    } else {
-                        CompactCinemaIcon(
-                            icon = if (musicState.playing) PauseIcon else PlayIcon,
-                            description = if (musicState.playing) "Pause" else "Play",
-                            tint = Pearl,
-                            size = 34.dp,
-                            iconSize = 19.dp,
-                            onClick = { model.music.togglePlayPause() },
+                            onClick = { model.toggleStage(companion, stage.playing) },
                         )
                     }
                 }
@@ -1563,346 +1535,5 @@ private fun IslandUtilityItem(
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
-    }
-}
-
-@Composable
-private fun FusedIslandMiniPlayer(
-    model: AppModel,
-    onOpenFull: () -> Unit,
-    showBottomBar: Boolean = true,
-    modifier: Modifier = Modifier,
-) {
-    val state by model.musicState.collectAsState()
-    val track = state.currentTrack ?: return
-    val progress = state.durationMs?.takeIf { it > 0L }
-        ?.let { (state.positionMs.toFloat() / it).coerceIn(0f, 1f) }
-        ?: 0f
-    val density = LocalDensity.current
-    val haptics = LocalHapticFeedback.current
-    val scope = rememberCoroutineScope()
-    val latestOnOpenFull by rememberUpdatedState(onOpenFull)
-    val horizThresholdPx = remember(density) { with(density) { 48.dp.toPx() } }
-    val downThresholdPx = remember(density) { with(density) { 36.dp.toPx() } }
-    val upThresholdPx = remember(density) { with(density) { 36.dp.toPx() } }
-    val maxDragPx = remember(density) { with(density) { 88.dp.toPx() } }
-    val dragX = remember { Animatable(0f) }
-    val dragY = remember { Animatable(0f) }
-
-    Box(
-        modifier = modifier
-            .graphicsLayer {
-                translationX = dragX.value * 0.35f
-                val pullDown = dragY.value.coerceAtLeast(0f)
-                translationY = pullDown * 0.5f
-                alpha = (1f - (pullDown / (downThresholdPx * 2.2f))).coerceIn(0.35f, 1f)
-            }
-            .pointerInput(horizThresholdPx, upThresholdPx, downThresholdPx) {
-                var totalX = 0f
-                var totalY = 0f
-                detectDragGestures(
-                    onDragStart = {
-                        totalX = 0f
-                        totalY = 0f
-                        scope.launch { dragX.stop(); dragY.stop() }
-                    },
-                    onDragEnd = {
-                        val dismissed = abs(totalY) > abs(totalX) && totalY > downThresholdPx
-                        when {
-                            dismissed -> {
-                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                model.music.stopMusic()
-                            }
-                            abs(totalY) > abs(totalX) && totalY < -upThresholdPx -> {
-                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                latestOnOpenFull()
-                            }
-                            totalX < -horizThresholdPx -> {
-                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                model.music.next()
-                            }
-                            totalX > horizThresholdPx -> {
-                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                model.music.previous()
-                            }
-                        }
-                        scope.launch {
-                            dragX.animateTo(0f, spring(Spring.DampingRatioMediumBouncy, Spring.StiffnessMediumLow))
-                        }
-                        if (!dismissed) {
-                            scope.launch {
-                                dragY.animateTo(0f, spring(Spring.DampingRatioMediumBouncy, Spring.StiffnessMediumLow))
-                            }
-                        }
-                    },
-                    onDragCancel = {
-                        scope.launch { dragX.animateTo(0f) }
-                        scope.launch { dragY.animateTo(0f) }
-                    },
-                ) { change, dragAmount ->
-                    totalX += dragAmount.x
-                    totalY += dragAmount.y
-                    if (abs(totalX) >= abs(totalY)) {
-                        change.consume()
-                        scope.launch { dragX.snapTo(totalX.coerceIn(-maxDragPx, maxDragPx)) }
-                    } else if (totalY > 0f) {
-                        change.consume()
-                        scope.launch { dragY.snapTo(totalY.coerceIn(0f, maxDragPx)) }
-                    } else if (totalY < 0f) {
-                        change.consume()
-                    }
-                }
-            }
-            .clickable(onClick = onOpenFull),
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(start = 10.dp, end = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            AlbumSleeve(
-                hue = track.hue,
-                seed = track.seed,
-                monogramText = track.monogramText,
-                artist = track.artist,
-                albumName = track.album.ifBlank { track.title },
-                artUrl = track.artUrl.takeIf { it.isNotBlank() },
-                cornerRadius = 8.dp,
-                fontSize = 11.sp,
-                modifier = Modifier.size(34.dp),
-            )
-            Spacer(Modifier.width(9.dp))
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = track.title,
-                    color = Ink,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                val sub = when {
-                    state.pausedForVideo -> "Paused for video"
-                    track.artist.isNotBlank() -> track.artist
-                    else -> track.album
-                }
-                if (sub.isNotBlank()) {
-                    Text(
-                        text = sub,
-                        color = if (state.pausedForVideo) Warn else Dim,
-                        fontSize = 11.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-            }
-            if (state.buffering && state.playing) {
-                Box(Modifier.size(34.dp), contentAlignment = Alignment.Center) {
-                    CircularProgressIndicator(Modifier.size(16.dp), color = Pearl, strokeWidth = 2.dp)
-                }
-            } else {
-                CompactCinemaIcon(
-                    icon = if (state.playing) PauseIcon else PlayIcon,
-                    description = if (state.playing) "Pause" else "Play",
-                    tint = Pearl,
-                    size = 34.dp,
-                    iconSize = 20.dp,
-                    onClick = { model.music.togglePlayPause() },
-                )
-            }
-            CompactCinemaIcon(
-                icon = CloseIcon,
-                description = "Stop and close music",
-                tint = Dim,
-                size = 30.dp,
-                iconSize = 18.dp,
-                onClick = {
-                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                    model.music.stopMusic()
-                },
-            )
-        }
-        if (showBottomBar) {
-            LinearProgressIndicator(
-                progress = { progress },
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .fillMaxWidth()
-                    .height(2.dp),
-                color = BrandHover,
-                trackColor = Color.Transparent,
-            )
-        }
-    }
-}
-
-/** What a navigator draws for a live cast. Every cast backend maps here, so a fused bar never has an empty body. */
-private class CastStripView(
-    val cast: BottomCompanion.Cast,
-    val title: String,
-    val subtitle: String,
-    val tint: Color,
-    val icon: ImageVector,
-    val playing: Boolean,
-    val closeDescription: String,
-)
-
-private fun castStripView(cast: BottomCompanion.Cast): CastStripView {
-    val receiver = cast.receiverName
-    return when (cast) {
-        is BottomCompanion.P2pCast -> {
-            val state = cast.session.state
-            CastStripView(
-                cast = cast,
-                title = state.entry?.title?.ifBlank { receiver } ?: receiver,
-                subtitle = when {
-                    cast.reconnecting -> "Reconnecting…"
-                    state.playing -> "Casting to $receiver"
-                    else -> "Paused on $receiver"
-                },
-                tint = if (cast.reconnecting) Warn else Accent,
-                icon = TvIcon,
-                playing = state.playing,
-                closeDescription = "Stop casting",
-            )
-        }
-        is BottomCompanion.Chromecast -> {
-            val playing = cast.status.playerState.equals("PLAYING", ignoreCase = true) ||
-                cast.status.playerState.equals("BUFFERING", ignoreCase = true)
-            CastStripView(
-                cast = cast,
-                title = cast.status.title.ifBlank { receiver },
-                subtitle = if (playing) "Casting to $receiver" else "Paused on $receiver",
-                tint = Accent,
-                icon = CastIcon,
-                playing = playing,
-                closeDescription = "Stop casting",
-            )
-        }
-        // Same title, status line and actions as the LAN branch of CastRemoteBar.
-        is BottomCompanion.LanTv -> {
-            val status = lanTvBarStatus(cast.session, cast.unreachable)
-            CastStripView(
-                cast = cast,
-                title = cast.session.title.ifBlank { receiver },
-                subtitle = status.text,
-                tint = status.tone.color(),
-                icon = TvIcon,
-                playing = cast.session.playing,
-                closeDescription = "Disconnect remote",
-            )
-        }
-    }
-}
-
-private fun castProgress(cast: BottomCompanion.Cast): Float {
-    val (positionMs, durationMs) = when (cast) {
-        is BottomCompanion.P2pCast -> cast.session.state.positionMs to (cast.session.state.durationMs ?: 0L)
-        is BottomCompanion.Chromecast -> (cast.status.currentTime * 1000.0).toLong() to (cast.status.duration * 1000.0).toLong()
-        is BottomCompanion.LanTv -> cast.session.positionMs to cast.session.durationMs
-    }
-    return if (durationMs > 0L) (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f) else 0f
-}
-
-private fun AppModel.toggleCastPlay(view: CastStripView) {
-    when (view.cast) {
-        is BottomCompanion.P2pCast -> sendCastControl(JSONObject().put("action", "togglePlay"))
-        is BottomCompanion.Chromecast -> controlChromecast(if (view.playing) "pause" else "play")
-        is BottomCompanion.LanTv -> controlLanTv("togglePlay")
-    }
-}
-
-private fun AppModel.closeCast(cast: BottomCompanion.Cast) {
-    when (cast) {
-        is BottomCompanion.P2pCast -> stopCasting()
-        is BottomCompanion.Chromecast -> stopChromecast()
-        is BottomCompanion.LanTv -> disconnectLanTv()
-    }
-}
-
-@Composable
-private fun FusedIslandCastStrip(
-    model: AppModel,
-    cast: BottomCompanion.Cast,
-    showBottomBar: Boolean = true,
-    modifier: Modifier = Modifier,
-) {
-    val haptics = LocalHapticFeedback.current
-    val view = castStripView(cast)
-
-    Box(modifier = modifier.clickable { model.openCastSheet() }) {
-        Row(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(start = 10.dp, end = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Box(
-                modifier = Modifier
-                    .size(34.dp)
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(view.tint.copy(alpha = 0.16f)),
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(
-                    imageVector = view.icon,
-                    contentDescription = null,
-                    tint = view.tint,
-                    modifier = Modifier.size(18.dp),
-                )
-            }
-            Spacer(Modifier.width(9.dp))
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = view.title,
-                    color = Ink,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Text(
-                    text = view.subtitle,
-                    color = view.tint,
-                    fontSize = 11.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-            CompactCinemaIcon(
-                icon = if (view.playing) PauseIcon else PlayIcon,
-                description = if (view.playing) "Pause" else "Play",
-                tint = Pearl,
-                size = 34.dp,
-                iconSize = 20.dp,
-                onClick = { model.toggleCastPlay(view) },
-            )
-            CompactCinemaIcon(
-                icon = CloseIcon,
-                description = view.closeDescription,
-                tint = Dim,
-                size = 30.dp,
-                iconSize = 18.dp,
-                onClick = {
-                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                    model.closeCast(cast)
-                },
-            )
-        }
-        if (showBottomBar) {
-            val progress = castProgress(cast)
-            if (progress > 0f) {
-                LinearProgressIndicator(
-                    progress = { progress },
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .fillMaxWidth()
-                        .height(2.dp),
-                    color = Accent,
-                    trackColor = Color.Transparent,
-                )
-            }
-        }
     }
 }

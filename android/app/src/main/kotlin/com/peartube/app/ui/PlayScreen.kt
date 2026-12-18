@@ -219,6 +219,7 @@ fun VideoSessionHost(
     playbackId: Long = 0L,
     mode: VideoDisplayMode = VideoDisplayMode.Fullscreen,
     miniBottomClearance: Dp = 92.dp,
+    soundOnlyInBar: Boolean = false,
     onMiniCutoutProviderChanged: ((() -> MiniCutoutRect?)?) -> Unit = {},
     vaultLocked: Boolean = false,
 ) {
@@ -832,6 +833,7 @@ fun VideoSessionHost(
                 mode = mode,
                 inSystemPip = activity.isInPictureInPictureMode,
                 vaultLocked = vaultLocked,
+                inNavBar = soundOnlyInBar,
             )
         ) {
             BackgroundAudioBar(

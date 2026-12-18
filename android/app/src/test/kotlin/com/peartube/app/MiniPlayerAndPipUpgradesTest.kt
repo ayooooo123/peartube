@@ -336,6 +336,14 @@ class MiniPlayerAndPipUpgradesTest {
                 vaultLocked = true,
             ),
         )
+        // The rooms' nav bar plays it, so a second bar would only duplicate it.
+        assertFalse(
+            shouldShowBackgroundAudioBar(
+                hasActiveVideo = true,
+                mode = VideoDisplayMode.BackgroundAudio,
+                inNavBar = true,
+            ),
+        )
     }
 
     @Test

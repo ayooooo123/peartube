@@ -133,6 +133,9 @@ fun App(model: AppModel, player: PlayerHost) {
     val lanTvSession by model.lanTvSession.collectAsState()
     val lanTvReach by model.lanTvReach.collectAsState()
     val musicState by model.musicState.collectAsState()
+    val activeVideo by model.activeVideo.collectAsState()
+    val isVideoPlaying by model.isVideoPlaying.collectAsState()
+    val videoMode by model.videoMode.collectAsState()
     val companion = bottomCompanion(
         p2pSession = cast.session,
         castReconnecting = castReconnecting,
@@ -140,11 +143,10 @@ fun App(model: AppModel, player: PlayerHost) {
         chromecast = ccStatus,
         lanTvSession = lanTvSession,
         lanTvUnreachable = lanTvReach.unreachable,
+        video = activeVideo,
+        videoMode = videoMode,
         music = musicState,
     )
-    val activeVideo by model.activeVideo.collectAsState()
-    val isVideoPlaying by model.isVideoPlaying.collectAsState()
-    val videoMode by model.videoMode.collectAsState()
     val showTvs by model.showTvsDialog.collectAsState()
     val showAdd by model.showAddSheet.collectAsState()
     val showMusicPlayer by model.showMusicPlayer.collectAsState()
@@ -749,6 +751,8 @@ fun App(model: AppModel, player: PlayerHost) {
                     playbackId = currentVideo.playbackId,
                     mode = videoMode,
                     miniBottomClearance = miniBottomClearance,
+                    // The rooms' bar plays a sound-only video itself; elsewhere the video keeps its own bar.
+                    soundOnlyInBar = screen == Screen.Main && companion is BottomCompanion.SoundOnlyVideo,
                     onMiniCutoutProviderChanged = { provider -> miniCutoutProvider = provider },
                     vaultLocked = vaultLockedGate,
                 )
@@ -1208,7 +1212,8 @@ private fun FloatingStatusStack(
         when (companion) {
             is BottomCompanion.Cast -> CastRemoteBar(model, companion)
             BottomCompanion.Music -> MiniPlayerDock(model, onOpenFull = onOpenFull)
-            BottomCompanion.None -> Unit
+            // The video's own Background audio bar floats above this stack.
+            is BottomCompanion.SoundOnlyVideo, BottomCompanion.None -> Unit
         }
     }
 }

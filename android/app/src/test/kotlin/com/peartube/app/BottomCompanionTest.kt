@@ -4,7 +4,10 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Test
 
-/** Which live companion the phone's bottom bar fuses with: a cast remote, the music player, or none (the four rooms). */
+/**
+ * Which live companion the phone's bottom bar fuses with: a cast remote, a video playing as sound only, the music
+ * player, or none (the four rooms).
+ */
 class BottomCompanionTest {
     /**
      * Loaded by name: CI proof runs this file against the base revision too, where the reducer is missing,
@@ -19,6 +22,8 @@ class BottomCompanionTest {
             ChromecastStatus::class.java,
             LanTvCastSession::class.java,
             Boolean::class.javaPrimitiveType,
+            ActiveVideo::class.java,
+            VideoDisplayMode::class.java,
             MusicState::class.java,
         )
     }.getOrNull()
@@ -30,10 +35,12 @@ class BottomCompanionTest {
         chromecast: ChromecastStatus = ChromecastStatus(),
         lan: LanTvCastSession? = null,
         lanUnreachable: Boolean = false,
+        video: ActiveVideo? = null,
+        videoMode: VideoDisplayMode = VideoDisplayMode.Closed,
         music: MusicState = MusicState(),
     ): Any {
         assertNotNull("the bottom bar decides its live companion in one place", reducer)
-        return reducer!!.invoke(null, p2p, reconnecting, last, chromecast, lan, lanUnreachable, music)!!
+        return reducer!!.invoke(null, p2p, reconnecting, last, chromecast, lan, lanUnreachable, video, videoMode, music)!!
     }
 
     private fun kind(companion: Any): String = companion.javaClass.simpleName
@@ -67,6 +74,72 @@ class BottomCompanionTest {
         seed = 1L,
     )
     private val playingMusic = MusicState(queue = listOf(track), order = listOf(0), index = 0, playing = true)
+    private val film = Entry(
+        key = "v1",
+        id = "tt0816692",
+        title = "Interstellar",
+        size = 1L,
+        sha256 = "sha",
+        local = true,
+        streamUrl = "http://127.0.0.1/v1",
+    )
+    private val video = ActiveVideo(entry = film)
+
+    /** One live session per row; the bar shows exactly one, by the priority in the expected column. */
+    @Test
+    fun theBarShowsOneSessionByPriority() {
+        val musicPausedForVideo = playingMusic.copy(playing = false, pausedForVideo = true)
+        val sound = VideoDisplayMode.BackgroundAudio
+        val rows = listOf(
+            Row("nothing live", "None"),
+            Row("music", "Music", music = playingMusic),
+            Row("p2p cast", "P2pCast", p2p = p2p),
+            Row("Chromecast", "Chromecast", chromecast = chromecast),
+            Row("LAN TV playing", "LanTv", lan = lanPlaying),
+            Row("sound-only video", "SoundOnlyVideo", video = video, videoMode = sound),
+            Row("sound-only video over paused music", "SoundOnlyVideo", video = video, videoMode = sound, music = musicPausedForVideo),
+            Row("video on screen over paused music", "Music", video = video, videoMode = VideoDisplayMode.Fullscreen, music = musicPausedForVideo),
+            Row("video in its mini window", "None", video = video, videoMode = VideoDisplayMode.Mini),
+            Row("video in PiP", "None", video = video, videoMode = VideoDisplayMode.Pip),
+            Row("closed video", "None", video = video, videoMode = VideoDisplayMode.Closed),
+            Row("sound mode without a video", "Music", videoMode = sound, music = playingMusic),
+            Row("cast and music", "P2pCast", p2p = p2p, music = playingMusic),
+            Row("cast and sound-only video", "P2pCast", p2p = p2p, video = video, videoMode = sound),
+            Row("Chromecast and sound-only video", "Chromecast", chromecast = chromecast, video = video, videoMode = sound),
+            Row("LAN TV and sound-only video", "LanTv", lan = lanPlaying, video = video, videoMode = sound),
+            Row("idle LAN remote and sound-only video", "SoundOnlyVideo", lan = idleRemote, video = video, videoMode = sound),
+            Row("reconnecting cast and sound-only video", "P2pCast", reconnecting = true, last = p2p, video = video, videoMode = sound),
+            Row(
+                "everything at once",
+                "P2pCast",
+                p2p = p2p,
+                chromecast = chromecast,
+                lan = lanPlaying,
+                video = video,
+                videoMode = sound,
+                music = playingMusic,
+            ),
+        )
+        for (row in rows) {
+            val live = companion(row.p2p, row.reconnecting, row.last, row.chromecast, row.lan, false, row.video, row.videoMode, row.music)
+            assertEquals(row.name, row.expected, kind(live))
+        }
+        val sounding = companion(video = video, videoMode = sound, music = playingMusic)
+        assertEquals("the bar plays the video's own entry", film, field(sounding, "getEntry"))
+    }
+
+    private data class Row(
+        val name: String,
+        val expected: String,
+        val p2p: CastSession? = null,
+        val reconnecting: Boolean = false,
+        val last: CastSession? = null,
+        val chromecast: ChromecastStatus = ChromecastStatus(),
+        val lan: LanTvCastSession? = null,
+        val video: ActiveVideo? = null,
+        val videoMode: VideoDisplayMode = VideoDisplayMode.Closed,
+        val music: MusicState = MusicState(),
+    )
 
     @Test
     fun anIdleLanRemoteLeftConnectedAfterACastShowsTheRooms() {

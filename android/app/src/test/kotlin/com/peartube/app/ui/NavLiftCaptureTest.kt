@@ -32,12 +32,24 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
+import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.peartube.app.ActiveVideo
+import com.peartube.app.CastEntryMeta
+import com.peartube.app.CastPlaybackState
+import com.peartube.app.CastSession
+import com.peartube.app.ChromecastStatus
+import com.peartube.app.Entry
+import com.peartube.app.MusicState
 import com.peartube.app.Room
+import com.peartube.app.TrackItem
+import com.peartube.app.VideoDisplayMode
+import com.peartube.app.bottomCompanion
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -52,7 +64,8 @@ import kotlin.math.abs
 import kotlin.math.roundToInt
 
 /**
- * The phone bar's thumb slide drawn and driven end to end: press, slide over Watch and Find, lift.
+ * The phone bar's thumb slide drawn and driven end to end: press, slide over Watch and Find, lift; and the one
+ * embedded slot for each live session (music, a cast, a video playing as sound only).
  * Each step is saved as a PNG under build/nav-lift/ at the size of the design's nav-lift-*.png (390 x 330 dp at 2x).
  */
 @RunWith(RobolectricTestRunner::class)
@@ -65,7 +78,11 @@ class NavLiftCaptureTest {
     private val picks = mutableListOf<Int>()
     private val density = 2f
 
-    private fun show(folded: Boolean = false, reducedMotion: Boolean = false) {
+    /** What the slot shows; null shows the four rooms. */
+    private var live by mutableStateOf<StageView?>(null)
+
+    private fun show(stage: StageView? = null, reducedMotion: Boolean = false) {
+        live = stage
         activity = Robolectric.buildActivity(ComponentActivity::class.java).setup().windowFocusChanged(true).get()
         activity.actionBar?.hide()
         val recorder = object : HapticFeedback {
@@ -90,19 +107,18 @@ class NavLiftCaptureTest {
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
+                        val view = live
                         LiftCapsule(
                             rooms = ISLAND_ROOMS,
                             current = current,
-                            folded = folded,
+                            folded = view != null,
                             expanded = false,
                             rimAccent = FloatEdge,
                             onPick = { picks += it; current = ISLAND_ROOMS[it].room },
                             modifier = Modifier.weight(1f).testTag(CAPSULE),
                             reducedMotion = reducedMotion,
-                        ) { stage ->
-                            Box(stage.padding(start = 12.dp), contentAlignment = Alignment.CenterStart) {
-                                Text("Weird Fishes", color = Ink, fontSize = 14.sp)
-                            }
+                        ) { slot ->
+                            if (view != null) FusedStage(view = view, onTogglePlay = {}, onClose = {}, modifier = slot)
                         }
                         Box(Modifier.size(50.dp).clip(CircleShape).background(CardBg))
                     }
@@ -210,18 +226,89 @@ class NavLiftCaptureTest {
         assertEquals("key cap face is solid Pearl at once", Pearl.toArgb(), pixel)
     }
 
-    @Test fun aSlideFromTheFoldedRoomCircleUnfoldsAndLiftsTheRoom() {
-        show(folded = true)
+    @Test fun aSlideFromAnywhereOnTheFoldedRoomCircleUnfoldsAndLiftsTheRoom() {
+        show(stage(music = playingMusic))
         val anchor = rule.onNodeWithTag("nav.anchor").fetchSemanticsNode().boundsInWindow
+        assertEquals("the folded room circle is 56 dp", 56f, anchor.width / density, 0.5f)
+        rule.onNodeWithText("Home").assertIsDisplayed()
         capture("lift-folded")
-        press(Offset(anchor.center.x - capsule.left, capsule.height / 2))
+        // Start near the circle's right edge, not its center.
+        press(Offset(anchor.right - 6 * density - capsule.left, capsule.height / 2))
         slideTo(roomCenter(1))
         capture("lift-folded-watch")
         assertKeyCapOver(1)
         rule.onNodeWithTag(CAPSULE).performTouchInput { up() }
         rule.waitForIdle()
         assertEquals(listOf(1), picks)
+        // From the circle's edge the slide unfolds the rooms with the thumb already over Watch: one tick, then the lift.
+        assertEquals(listOf(HapticFeedbackType.SegmentTick, HapticFeedbackType.Confirm), haptics)
     }
+
+    /** The one slot, filled by whichever session the bar's single source of truth picks. */
+    @Test fun eachLiveSessionFillsTheOneSlot() {
+        show()
+        capture("slot-none")
+        assertEquals("nothing live: the four rooms", 0, rule.onAllNodesWithTag("nav.anchor").fetchSemanticsNodes().size)
+
+        live = stage(music = playingMusic)
+        capture("slot-music")
+        rule.onNodeWithText("Karma Police").assertIsDisplayed()
+        rule.onNodeWithText("Radiohead").assertIsDisplayed()
+
+        live = stage(p2p = tvCast, music = playingMusic)
+        capture("slot-cast")
+        rule.onNodeWithText("Dune: Part Two").assertIsDisplayed()
+        rule.onNodeWithText("Casting to Living room TV").assertIsDisplayed()
+
+        live = stage(video = film, videoMode = VideoDisplayMode.BackgroundAudio, music = playingMusic.copy(playing = false, pausedForVideo = true))
+        capture("slot-sound-only")
+        rule.onNodeWithText("Interstellar").assertIsDisplayed()
+        rule.onNodeWithText("Background audio").assertIsDisplayed()
+        rule.onNodeWithText("Home").assertIsDisplayed()
+    }
+
+    /** The slot's view for these sessions, picked by [bottomCompanion] as App does. */
+    private fun stage(
+        p2p: CastSession? = null,
+        video: ActiveVideo? = null,
+        videoMode: VideoDisplayMode = VideoDisplayMode.Closed,
+        music: MusicState = MusicState(),
+    ): StageView? {
+        val companion = bottomCompanion(p2p, false, null, ChromecastStatus(), null, false, video, videoMode, music)
+        return stageView(companion, music, VideoTransport(playing = true, positionMs = 2_400_000L, durationMs = 10_140_000L))
+    }
+
+    private val track = TrackItem(
+        entry = Entry(key = "t1", id = "album:ok:01", title = "Karma Police", size = 1L, sha256 = "sha", local = true, streamUrl = ""),
+        title = "Karma Police",
+        artist = "Radiohead",
+        album = "OK Computer",
+        albumKey = "album:ok",
+        hue = 210,
+        seed = 7L,
+    )
+    private val playingMusic = MusicState(
+        queue = listOf(track),
+        order = listOf(0),
+        index = 0,
+        playing = true,
+        positionMs = 80_000L,
+        durationMs = 264_000L,
+    )
+    private val tvCast = CastSession(
+        receiverId = "tv-1",
+        receiverName = "Living room TV",
+        state = CastPlaybackState(
+            status = "playing",
+            playing = true,
+            entry = CastEntryMeta(title = "Dune: Part Two"),
+            positionMs = 3_000_000L,
+            durationMs = 9_960_000L,
+        ),
+    )
+    private val film = ActiveVideo(
+        entry = Entry(key = "v1", id = "local:interstellar", title = "Interstellar", size = 1L, sha256 = "sha", local = true, streamUrl = ""),
+    )
 
     private companion object {
         const val CAPSULE = "nav.capsule"

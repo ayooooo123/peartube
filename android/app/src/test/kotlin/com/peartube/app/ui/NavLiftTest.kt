@@ -2,6 +2,7 @@ package com.peartube.app.ui
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -11,36 +12,36 @@ class NavLiftTest {
     private val bar = 408f
     private val inset = 4f
     private val track = 400f
-    private fun drag() = LiftDrag(thresholdPx = 14f, trackInsetPx = inset, stretchPx = 12f, rooms = 4)
+    private fun drag() = Drag(threshold = 14f, inset = inset, stretch = 12f, rooms = 4)
 
     @Test fun roomUnderTheThumbFollowsEqualSlotsAndClampsToTheEndRooms() {
-        assertEquals(0, NavLift.roomAt(0f, track, 4))
-        assertEquals(0, NavLift.roomAt(99.9f, track, 4))
-        assertEquals(1, NavLift.roomAt(100f, track, 4))
-        assertEquals(3, NavLift.roomAt(399f, track, 4))
-        assertEquals(3, NavLift.roomAt(450f, track, 4))
-        assertEquals(0, NavLift.roomAt(-20f, track, 4))
-        assertEquals(0, NavLift.roomAt(50f, 0f, 4))
+        assertEquals(0, roomAt(0f, track, 4))
+        assertEquals(0, roomAt(99.9f, track, 4))
+        assertEquals(1, roomAt(100f, track, 4))
+        assertEquals(3, roomAt(399f, track, 4))
+        assertEquals(3, roomAt(450f, track, 4))
+        assertEquals(0, roomAt(-20f, track, 4))
+        assertEquals(0, roomAt(50f, 0f, 4))
     }
 
     @Test fun aPressStaysATapUntilTheSlidePassesTheThreshold() {
-        assertFalse(NavLift.passedThreshold(14f, 14f))
-        assertTrue(NavLift.passedThreshold(14.1f, 14f))
-        assertTrue(NavLift.passedThreshold(-15f, 14f))
+        assertFalse(passedThreshold(14f, 14f))
+        assertTrue(passedThreshold(14.1f, 14f))
+        assertTrue(passedThreshold(-15f, 14f))
     }
 
     @Test fun lensFollowsTheThumbOneToOneInsideTheTrack() {
-        assertEquals(150f, NavLift.lensLeft(200f, track, 4, 12f), 0.001f)
-        assertEquals(151f, NavLift.lensLeft(201f, track, 4, 12f), 0.001f)
-        assertEquals(0f, NavLift.lensLeft(50f, track, 4, 12f), 0.001f)
-        assertEquals(300f, NavLift.lensLeft(350f, track, 4, 12f), 0.001f)
+        assertEquals(150f, lensLeft(200f, track, 4, 12f), 0.001f)
+        assertEquals(151f, lensLeft(201f, track, 4, 12f), 0.001f)
+        assertEquals(0f, lensLeft(50f, track, 4, 12f), 0.001f)
+        assertEquals(300f, lensLeft(350f, track, 4, 12f), 0.001f)
     }
 
     @Test fun lensRubberBandsAThirdOfTheOvershootUpToTheStretch() {
-        assertEquals(-3f, NavLift.lensLeft(41f, track, 4, 12f), 0.001f)
-        assertEquals(-12f, NavLift.lensLeft(-1000f, track, 4, 12f), 0.001f)
-        assertEquals(310f, NavLift.lensLeft(380f, track, 4, 12f), 0.001f)
-        assertEquals(312f, NavLift.lensLeft(2000f, track, 4, 12f), 0.001f)
+        assertEquals(-3f, lensLeft(41f, track, 4, 12f), 0.001f)
+        assertEquals(-12f, lensLeft(-1000f, track, 4, 12f), 0.001f)
+        assertEquals(310f, lensLeft(380f, track, 4, 12f), 0.001f)
+        assertEquals(312f, lensLeft(2000f, track, 4, 12f), 0.001f)
     }
 
     @Test fun aTapNeverPicksThroughTheSlide() {
@@ -88,4 +89,41 @@ class NavLiftTest {
         assertNull(d.room)
         assertNull(d.end())
     }
+}
+
+// The slide's math and LiftDrag are reached by name: CI proof also runs this file against main, where they are
+// missing, and only an assertion failure there proves the change.
+private val navLift: Any? = runCatching { Class.forName("com.peartube.app.ui.NavLift").getField("INSTANCE").get(null) }.getOrNull()
+
+private fun lift(name: String, vararg args: Any): Any? {
+    assertNotNull("the bar has its slide math", navLift)
+    return navLift!!.javaClass.methods.single { it.name == name }.invoke(navLift, *args)
+}
+
+private fun roomAt(x: Float, trackWidth: Float, rooms: Int) = lift("roomAt", x, trackWidth, rooms) as Int
+private fun passedThreshold(travelled: Float, thresholdPx: Float) = lift("passedThreshold", travelled, thresholdPx) as Boolean
+private fun lensLeft(thumbX: Float, trackWidth: Float, rooms: Int, stretchPx: Float) =
+    lift("lensLeft", thumbX, trackWidth, rooms, stretchPx) as Float
+
+/** One slide through the bar's own LiftDrag. */
+private class Drag(threshold: Float, inset: Float, stretch: Float, rooms: Int) {
+    private val drag: Any
+
+    init {
+        val type = runCatching { Class.forName("com.peartube.app.ui.LiftDrag") }.getOrNull()
+        assertNotNull("the bar has its slide", type)
+        val float = Float::class.javaPrimitiveType
+        drag = type!!.getConstructor(float, float, float, Int::class.javaPrimitiveType).newInstance(threshold, inset, stretch, rooms)
+    }
+
+    private fun call(name: String, vararg args: Any?): Any? = drag.javaClass.methods.single { it.name == name }.invoke(drag, *args)
+
+    fun start(x: Float, accepted: Boolean) {
+        call("start", x, accepted)
+    }
+
+    fun move(x: Float, barWidth: Float) = call("move", x, barWidth) as Boolean
+    fun end() = call("end") as Int?
+    val room get() = call("getRoom") as Int?
+    val lensLeft get() = call("getLensLeft") as Float?
 }

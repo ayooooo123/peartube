@@ -38,6 +38,9 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -168,22 +171,22 @@ private fun castStageView(cast: BottomCompanion.Cast): StageView {
                 subtitleColor = tint,
                 art = StageArt.Glyph(TvIcon, tint),
                 playing = state.playing,
-                busy = false,
+                busy = state.buffering && state.playing && !cast.reconnecting,
                 progress = castProgress(cast),
                 progressColor = Accent,
                 closeDescription = "Stop casting",
             )
         }
         is BottomCompanion.Chromecast -> {
-            val playing = cast.status.playerState.equals("PLAYING", ignoreCase = true) ||
-                cast.status.playerState.equals("BUFFERING", ignoreCase = true)
+            val buffering = cast.status.playerState.equals("BUFFERING", ignoreCase = true)
+            val playing = buffering || cast.status.playerState.equals("PLAYING", ignoreCase = true)
             StageView(
                 title = cast.status.title.ifBlank { receiver },
                 subtitle = if (playing) "Casting to $receiver" else "Paused on $receiver",
                 subtitleColor = Accent,
                 art = StageArt.Glyph(CastIcon, Accent),
                 playing = playing,
-                busy = false,
+                busy = buffering,
                 progress = castProgress(cast),
                 progressColor = Accent,
                 closeDescription = "Stop casting",
@@ -199,7 +202,7 @@ private fun castStageView(cast: BottomCompanion.Cast): StageView {
                 subtitleColor = tint,
                 art = StageArt.Glyph(TvIcon, tint),
                 playing = cast.session.playing,
-                busy = false,
+                busy = cast.session.buffering && cast.session.playing,
                 progress = castProgress(cast),
                 progressColor = Accent,
                 closeDescription = "Disconnect remote",
@@ -406,17 +409,22 @@ internal fun FusedStage(
                     )
                 }
             }
-            if (view.busy) {
-                Box(Modifier.size(34.dp), contentAlignment = Alignment.Center) {
-                    CircularProgressIndicator(Modifier.size(16.dp), color = Pearl, strokeWidth = 2.dp)
+            // While it loads, a ring circles the button; the button still pauses, as on the full player.
+            Box(Modifier.size(34.dp), contentAlignment = Alignment.Center) {
+                if (view.busy) {
+                    CircularProgressIndicator(
+                        Modifier.matchParentSize().padding(1.dp).clearAndSetSemantics {},
+                        color = Pearl.copy(alpha = 0.7f),
+                        strokeWidth = 2.dp,
+                    )
                 }
-            } else {
                 CompactCinemaIcon(
                     icon = if (view.playing) PauseIcon else PlayIcon,
                     description = if (view.playing) "Pause" else "Play",
                     tint = Pearl,
                     size = 34.dp,
                     iconSize = 20.dp,
+                    modifier = if (view.busy) Modifier.semantics { stateDescription = "Loading" } else Modifier,
                     onClick = { onTogglePlay(view.playing) },
                 )
             }

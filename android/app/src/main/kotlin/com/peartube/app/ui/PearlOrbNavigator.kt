@@ -295,7 +295,7 @@ private fun OpticalLoupeNavigator(
                         onExpandedChange(false)
                         onSelect(ISLAND_ROOMS[idx].room)
                     },
-                    modifier = Modifier.weight(1f).testTag("nav.capsule"),
+                    modifier = Modifier.weight(1f),
                 ) { stageModifier ->
                     CompanionStage(model = model, companion = companion, onOpenMusicFull = onOpenMusicFull, modifier = stageModifier)
                 }

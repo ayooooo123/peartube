@@ -22,14 +22,22 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.hapticfeedback.HapticFeedback
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.SemanticsProperties
-import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.TouchInjectionScope
+import androidx.compose.ui.test.assertHasClickAction
+import androidx.compose.ui.test.hasContentDescription
+import androidx.compose.ui.test.hasStateDescription
+import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onRoot
+import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.onAllNodesWithTag
@@ -55,6 +63,7 @@ import kotlinx.coroutines.cancel
 import com.peartube.app.MusicState
 import com.peartube.app.Room
 import com.peartube.app.TrackItem
+import com.peartube.app.VideoControlBridge
 import com.peartube.app.VideoDisplayMode
 import org.junit.Assert.assertEquals
 import org.junit.After
@@ -67,6 +76,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import java.io.File
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -140,32 +150,42 @@ class NavLiftCaptureTest {
             }
         }
         rule.waitForIdle()
+        if (stage == BottomCompanion.None) {
+            rooms = listOf("Home", "Watch", "Listen", "Find").map { label ->
+                rule.onNode(SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Tab) and hasContentDescription(label))
+                    .fetchSemanticsNode().boundsInWindow
+            }
+        }
     }
 
-    private val capsule get() = rule.onNodeWithTag(CAPSULE).fetchSemanticsNode().boundsInWindow
+    /** The four room tabs at rest, in window coordinates, as the user sees them. */
+    private lateinit var rooms: List<Rect>
 
-    /** Center of room [i] in the capsule's own coordinates (the track sits 4 dp inside the capsule). */
-    private fun roomCenter(i: Int): Offset {
-        val inset = 4 * density
-        val slot = (capsule.width - inset * 2) / 4
-        return Offset(inset + slot * (i + 0.5f), capsule.height / 2)
+    private fun roomCenter(i: Int): Offset = rooms[i].center
+
+    /** Touches in window coordinates, so a gesture can cross from one part of the bar to another. */
+    private fun touch(block: TouchInjectionScope.(toLocal: (Offset) -> Offset) -> Unit) {
+        val origin = rule.onRoot().fetchSemanticsNode().boundsInWindow.topLeft
+        rule.onRoot().performTouchInput { block { it - origin } }
     }
 
     private var thumb = Offset.Zero
 
     private fun press(at: Offset) {
         thumb = at
-        rule.onNodeWithTag(CAPSULE).performTouchInput { down(at) }
+        touch { local -> down(local(at)) }
     }
 
     private fun slideTo(target: Offset) {
         val from = thumb
         thumb = target
-        rule.onNodeWithTag(CAPSULE).performTouchInput {
+        touch { local ->
             val steps = (abs(target.x - from.x) / 8f).roundToInt().coerceAtLeast(1)
-            for (s in 1..steps) moveTo(Offset(from.x + (target.x - from.x) * s / steps, target.y))
+            for (s in 1..steps) moveTo(local(Offset(from.x + (target.x - from.x) * s / steps, target.y)))
         }
     }
+
+    private fun lift() = touch { up() }
 
     private fun keyCaps() = rule.onAllNodesWithTag(KEY_CAP, useUnmergedTree = true).fetchSemanticsNodes()
 
@@ -180,14 +200,14 @@ class NavLiftCaptureTest {
         return image
     }
 
-    /** The key cap rises over room [room]: centered on it and at least 14 dp above the bar. */
+    /** The key cap rises over room [room]: centered on it and clear of the bar (15 dp above it, the room's tab sits 4 dp inside). */
     private fun assertKeyCapOver(room: Int) {
         val caps = keyCaps()
         assertEquals("one key cap", 1, caps.size)
         val cap = caps.single().boundsInWindow
-        val roomX = capsule.left + roomCenter(room).x
-        assertEquals("key cap centered on room $room", roomX, cap.center.x, 2 * density)
-        assertTrue("key cap clears the bar by 14 dp (gap ${(capsule.top - cap.bottom) / density} dp)", capsule.top - cap.bottom >= 14 * density)
+        assertEquals("key cap centered on room $room", roomCenter(room).x, cap.center.x, 2 * density)
+        val gap = rooms[room].top - cap.bottom
+        assertTrue("key cap clears the room by 18 dp (gap ${gap / density} dp)", gap >= 18 * density)
     }
 
     @Test fun slideLiftsEachRoomAboveTheThumbAndOpensTheLastOnLift() {
@@ -204,7 +224,7 @@ class NavLiftCaptureTest {
         capture("lift-search")
         assertKeyCapOver(3)
 
-        rule.onNodeWithTag(CAPSULE).performTouchInput { up() }
+        lift()
         capture("lift-release")
         assertEquals("the lift opens Find", listOf(3), picks)
         assertEquals("the key cap drops on lift", 0, keyCaps().size)
@@ -216,11 +236,33 @@ class NavLiftCaptureTest {
         )
     }
 
+    @Test fun aShortSlideStaysATapAndASlidePastTheEndKeepsFind() {
+        show()
+        press(roomCenter(1))
+        slideTo(roomCenter(1) + Offset(10 * density, 0f))
+        assertEquals("10 dp is still a tap", 0, keyCaps().size)
+        lift()
+        rule.waitForIdle()
+        assertEquals("the tap opens Watch", listOf(1), picks)
+
+        haptics.clear()
+        press(roomCenter(2))
+        slideTo(Offset(rooms[3].right + 40 * density, roomCenter(3).y))
+        assertKeyCapOver(3)
+        slideTo(roomCenter(3))
+        assertKeyCapOver(3)
+        lift()
+        rule.waitForIdle()
+        assertEquals("the slide opens Find", listOf(1, 3), picks)
+        val tick = HapticFeedbackType.SegmentTick
+        assertEquals("one tick per room, none for wandering inside Find", listOf(tick, tick, HapticFeedbackType.Confirm), haptics)
+    }
+
     @Test fun aTapOpensTheRoomAndNeverLiftsAKeyCap() {
         show()
         press(roomCenter(2))
         assertEquals(0, keyCaps().size)
-        rule.onNodeWithTag(CAPSULE).performTouchInput { up() }
+        lift()
         rule.waitForIdle()
         assertEquals(listOf(2), picks)
         assertEquals(listOf(HapticFeedbackType.Confirm), haptics)
@@ -234,6 +276,7 @@ class NavLiftCaptureTest {
         // Step frame by frame to the first frame that draws the key cap.
         var frames = 0
         while (keyCaps().isEmpty() && frames++ < 10) rule.mainClock.advanceTimeByFrame()
+        assertEquals("the slide lifts a key cap", 1, keyCaps().size)
         val image = capture("lift-reduced-motion")
         val cap = keyCaps().single().boundsInWindow
         val pixel = image.getPixel(cap.center.x.roundToInt(), (cap.top + 6 * density).roundToInt())
@@ -241,18 +284,20 @@ class NavLiftCaptureTest {
     }
 
     @Test fun aSlideFromAnywhereOnTheFoldedRoomCircleUnfoldsAndLiftsTheRoom() {
-        show(stage(music = playingMusic))
+        show()
+        live = stage(music = playingMusic)
+        rule.waitForIdle()
         val anchor = rule.onNodeWithTag("nav.anchor").fetchSemanticsNode().boundsInWindow
         assertEquals("the folded room circle is 56 dp", 56f, anchor.width / density, 0.5f)
         rule.onNodeWithText("Home").assertIsDisplayed()
         capture("lift-folded")
         // Start near the circle's right edge, not its center.
-        press(Offset(anchor.right - density - capsule.left, capsule.height / 2))
+        press(Offset(anchor.right - density, anchor.center.y))
         val watch = roomCenter(1)
-        rule.onNodeWithTag(CAPSULE).performTouchInput { moveTo(watch) }
+        touch { local -> moveTo(local(Offset(watch.x, anchor.center.y))) }
         capture("lift-folded-watch")
         assertKeyCapOver(1)
-        rule.onNodeWithTag(CAPSULE).performTouchInput { up() }
+        lift()
         rule.waitForIdle()
         assertEquals(listOf(1), picks)
         // From the circle's edge the slide unfolds the rooms with the thumb already over Watch: one tick, then the lift.
@@ -321,6 +366,50 @@ class NavLiftCaptureTest {
         }
     }
 
+    /**
+     * While the media loads, every style keeps the slot's Pause button clickable, with a loading ring around it, and
+     * a tap pauses (music, sound-only video) or sends the cast's toggle; it never opens the player instead.
+     */
+    @Test fun everyStyleKeepsPauseWorkingWhileTheSessionLoads() {
+        show()
+        var videoToggles = 0
+        model.registerVideoControls(object : VideoControlBridge {
+            override fun play() = Unit
+            override fun pause() = Unit
+            override fun togglePlayPause() { videoToggles++ }
+            override fun seekBy(deltaMs: Long) = Unit
+            override fun seekTo(positionMs: Long) = Unit
+            override fun stop() = Unit
+        })
+        model.videoBuffering.value = true
+        @Suppress("UNCHECKED_CAST")
+        val musicFlow = model.music.javaClass.getDeclaredField("_state").apply { isAccessible = true }
+            .get(model.music) as MutableStateFlow<MusicState>
+        val loadingCast = tvCast.copy(state = tvCast.state.copy(buffering = true))
+        for (style in NavbarStyle.entries) {
+            NavbarLabState.style = style
+            for (name in listOf("music", "cast", "sound-only video")) {
+                musicFlow.value = playingMusic.copy(buffering = true)
+                val togglesBefore = videoToggles
+                live = when (name) {
+                    "music" -> stage(music = playingMusic)
+                    "cast" -> stage(p2p = loadingCast)
+                    else -> stage(video = film, videoMode = VideoDisplayMode.BackgroundAudio)
+                }
+                rule.waitForIdle()
+                val pause = rule.onNode(hasContentDescription("Pause") and hasStateDescription("Loading"))
+                pause.assertIsDisplayed().assertHasClickAction()
+                if (name == "cast") continue
+                pause.performClick()
+                rule.waitForIdle()
+                when (name) {
+                    "music" -> assertEquals("$style: Pause stops the loading music", false, model.musicState.value.playing)
+                    else -> assertEquals("$style: Pause reaches the loading video", togglesBefore + 1, videoToggles)
+                }
+            }
+        }
+    }
+
     private fun stage(
         p2p: CastSession? = null,
         video: ActiveVideo? = null,
@@ -361,7 +450,6 @@ class NavLiftCaptureTest {
     )
 
     private companion object {
-        const val CAPSULE = "nav.capsule"
         const val KEY_CAP = "nav.keycap"
     }
 }

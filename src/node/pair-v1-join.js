@@ -13,7 +13,7 @@ import {
   derivePairSessionKey,
   parsePairInvite
 } from '../pairing.js'
-import { isConnClosedErr, openPairProtoChannel, zeroizeBuf } from './pair-transport.js'
+import { isConnClosedErr, openPairProtoChannel, releasePeer, zeroizeBuf } from './pair-transport.js'
 
 export async function runPairJoin(
   ctx,
@@ -171,6 +171,7 @@ export async function runPairJoin(
     setJoining(null)
     ctrl?.close()
     ctx.net.leaveLanTopic(lanTopicName)
+    releasePeer(ctx.net.swarm, lanTopicName)
     if (topicSess && !ctx.life.closing) topicSess.destroy?.().catch(() => {})
     zeroizeBuf(sessionKey)
     zeroizeBuf(invite.inviteSecret)

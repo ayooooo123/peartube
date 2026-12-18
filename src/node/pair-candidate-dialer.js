@@ -25,6 +25,7 @@ import {
   isConnClosedErr,
   lockedVaultError,
   openPairProtoChannel,
+  releasePeer,
   zeroizeBuf,
   zeroizeKeys
 } from './pair-transport.js'
@@ -48,6 +49,7 @@ export function createCandidateDialer(ctx, { notify, emitEvent } = {}) {
       // ast-grep-ignore: js-no-empty-catch -- control channel may already be closed
     } catch {}
     ctx.net.leaveLanTopic(cur.lanTopicName)
+    releasePeer(ctx.net.swarm, cur.lanTopicName)
     if (cur.topicSess && !ctx.life.closing) cur.topicSess.destroy?.().catch(() => {})
     zeroizeBuf(cur.inviteSecret)
     zeroizeKeys(cur.keys)
@@ -82,7 +84,10 @@ export function createCandidateDialer(ctx, { notify, emitEvent } = {}) {
     const topicSess = ctx.net.swarm.join(keys.pairTopic, { server: false, client: true })
     // Each dial holds the LAN topic under its own name: two accepts run side by side, and the
     // first one's end released the other's hold.
-    const lanTopicName = `pair-cand:dial:${++dials}`
+    // The dial's number is also its generation: an accept that started later supersedes this
+    // one, whichever finishes first.
+    const dial = ++dials
+    const lanTopicName = `pair-cand:dial:${dial}`
     ctx.net.joinLanTopic(lanTopicName, keys.pairTopic)
     const skipConns = new WeakSet()
     const deadline = Date.now() + timeoutMs
@@ -239,8 +244,15 @@ export function createCandidateDialer(ctx, { notify, emitEvent } = {}) {
         cleanName(ack.deviceName, 'PearTube TV'),
         PAIR_CANDIDATE_MAX_NAME_BYTES
       )
-      // Another accept that finished meanwhile is replaced, as one that ran before is.
-      if (accepting) cleanup(accepting, { notifyPeerReason: 'replaced' })
+      // A later accept supersedes this one: its TV hears `replaced`, and the newer session stays.
+      // The newest accept took any earlier session when it started.
+      if (dial !== dials) {
+        try {
+          opened.ch.emit('result', { linked: false, reason: 'replaced', rolledBack: false })
+          // ast-grep-ignore: js-no-empty-catch -- control channel may already be closed
+        } catch {}
+        throw Object.assign(new Error('replaced'), { code: 'replaced' })
+      }
       accepting = {
         lanTopicName,
         requestId,
@@ -288,6 +300,7 @@ export function createCandidateDialer(ctx, { notify, emitEvent } = {}) {
       if (!kept) {
         opened?.ch?.close()
         ctx.net.leaveLanTopic(lanTopicName)
+        releasePeer(ctx.net.swarm, lanTopicName)
         if (topicSess && !ctx.life.closing) topicSess.destroy?.().catch(() => {})
         zeroizeBuf(nonceO)
         zeroizeBuf(invite.candidateSecret)

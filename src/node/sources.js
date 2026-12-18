@@ -331,49 +331,55 @@ export async function createSources(ctx) {
   async function addSource(spec, { wake = true } = {}) {
     const parsed = parseUri(typeof spec === 'string' ? spec : spec.uri || spec.key)
     if (parsed.action === 'access') {
-      await ctx.identity.addAccessKey({
-        channel: parsed.channel,
-        epoch: parsed.epoch,
-        key: parsed.epochKey
+      const alias = cleanText(spec?.alias ?? parsed.alias)
+      // In the channel's order from the start: saving the epoch key waits for the identity, and an
+      // unfollow sent after the link must not end first and leave the link to follow it again.
+      return inKeyOrder(parsed.channel, async () => {
+        await ctx.identity.addAccessKey({
+          channel: parsed.channel,
+          epoch: parsed.epoch,
+          key: parsed.epochKey
+        })
+        if (parsed.channel === ctx.channel.primaryKey) return followPrimary(alias)
+        return followSource(parsed.channel, alias, wake)
       })
-      return addSource(
-        { key: parsed.channel, kind: 'channel', alias: spec?.alias ?? parsed.alias },
-        { wake }
-      )
     }
     if (parsed.action !== 'source') throw new Error('Expected a channel source, not a watch URI')
     const { key } = parsed
     const alias = cleanText(spec?.alias ?? parsed.alias)
-    if (key === ctx.channel.primaryKey) {
-      if (alias) primaryAlias = alias
-      ctx.channel.markUsePrimary()
-      if (ctx.net.isStarted?.() ?? true) {
-        ctx.net.joinOverlayTopic(
-          `channel:${ctx.channel.primaryKey}`,
-          ctx.channel.channel.key,
-          ctx.channel.channel.discoveryKey
-        )
-      }
-      ctx.update()
-      return {
-        key,
-        kind: 'channel',
-        alias: primaryAlias,
-        primary: true,
-        writable: Boolean(
-          ctx.channel.channel.writable ||
-          ctx.identity.idVault?.channelKey === ctx.channel.primaryKey
-        )
-      }
-    }
+    if (key === ctx.channel.primaryKey) return followPrimary(alias)
     // After the unfollows of this channel sent before it (their topic leave and purge would undo a
     // record made earlier), and before those sent after it.
-    return inKeyOrder(key, async () => {
-      const { src, existed } = ensureSourceRecord(key, alias)
-      if (wake) await wakeSource(key, { touch: true })
-      if (!existed || alias) ctx.update()
-      return { key, kind: 'channel', alias: src.alias, primary: false, writable: false }
-    })
+    return inKeyOrder(key, () => followSource(key, alias, wake))
+  }
+
+  function followPrimary(alias) {
+    if (alias) primaryAlias = alias
+    ctx.channel.markUsePrimary()
+    if (ctx.net.isStarted?.() ?? true) {
+      ctx.net.joinOverlayTopic(
+        `channel:${ctx.channel.primaryKey}`,
+        ctx.channel.channel.key,
+        ctx.channel.channel.discoveryKey
+      )
+    }
+    ctx.update()
+    return {
+      key: ctx.channel.primaryKey,
+      kind: 'channel',
+      alias: primaryAlias,
+      primary: true,
+      writable: Boolean(
+        ctx.channel.channel.writable || ctx.identity.idVault?.channelKey === ctx.channel.primaryKey
+      )
+    }
+  }
+
+  async function followSource(key, alias, wake) {
+    const { src, existed } = ensureSourceRecord(key, alias)
+    if (wake) await wakeSource(key, { touch: true })
+    if (!existed || alias) ctx.update()
+    return { key, kind: 'channel', alias: src.alias, primary: false, writable: false }
   }
 
   async function removeSource(key) {

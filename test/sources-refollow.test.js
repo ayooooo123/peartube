@@ -23,6 +23,16 @@ async function setup(t) {
   const purgeHeld = new Promise((resolve) => {
     releasePurge = resolve
   })
+  // An access link's epoch key save says it started, then waits, as it waits for the identity
+  // another call holds.
+  let saveEntered
+  const saving = new Promise((resolve) => {
+    saveEntered = resolve
+  })
+  let releaseSave
+  const saveHeld = new Promise((resolve) => {
+    releaseSave = resolve
+  })
   const ctx = {
     opts: { storage: dir, worklet: false, maxActiveSources: 2, sources: [] },
     life: { closing: false, suspended: false },
@@ -31,7 +41,11 @@ async function setup(t) {
       isVaultConfigured: () => false,
       isVaultLocked: () => false,
       onVaultLock: () => () => {},
-      onVaultUnlock: () => () => {}
+      onVaultUnlock: () => () => {},
+      addAccessKey: async () => {
+        saveEntered()
+        await saveHeld
+      }
     },
     channel: {
       primaryKey: 'a'.repeat(64),
@@ -79,7 +93,7 @@ async function setup(t) {
 
   await sources.addSource({ key, kind: 'channel' })
   assert.ok(topics.has(topic))
-  return { sources, key, topic, topics, purging, releasePurge }
+  return { sources, key, topic, topics, purging, releasePurge, saving, releaseSave }
 }
 
 // A follow sent while an unfollow of the same channel cleans up waits for that cleanup. Side by
@@ -123,5 +137,32 @@ test('an unfollow sent after a waiting refollow runs after it', async (t) => {
   await following
   assert.deepEqual(await unfollowingAgain, { removed: true })
   assert.equal(topics.has(topic), false, 'the channel unfollowed last is still followed')
+  assert.equal(sources.extraSources.has(key), false, 'the channel unfollowed last is still listed')
+})
+
+// An unfollow sent after an access link of the same channel runs after it, though the link first
+// waits for the identity to save its epoch key. With its place taken after that wait, the unfollow
+// ended first, finding nothing, and the link then followed the channel the user unfollowed last.
+test('an unfollow sent after an access link runs after it', async (t) => {
+  const { sources, topics, saving, releaseSave } = await setup(t)
+  const key = hypercoreCrypto.keyPair().publicKey.toString('hex')
+  const following = sources.addSource(`peartube://access/${key}:1:${'cd'.repeat(32)}`)
+  await saving
+  let answered = false
+  const unfollowing = sources.removeSource(key).then((res) => {
+    answered = true
+    return res
+  })
+  await new Promise((resolve) => setTimeout(resolve, 100))
+  const answeredEarly = answered
+  releaseSave()
+  assert.equal(
+    answeredEarly,
+    false,
+    'the unfollow answered before the access link sent ahead of it'
+  )
+  assert.equal((await following).key, key)
+  assert.deepEqual(await unfollowing, { removed: true })
+  assert.equal(topics.has(`channel:${key}`), false, 'the channel unfollowed last is still followed')
   assert.equal(sources.extraSources.has(key), false, 'the channel unfollowed last is still listed')
 })

@@ -29,10 +29,11 @@ export function createDevicePairing(
   { claimWithSeed = null, claimWithMnemonic = null, verifyCandidateLink = null } = {}
 ) {
   let active = null // { sessionId, inviteSecret, inviteAuthKey, inviteEncKey, pairTopic, topicSession, uri, code, expiresAt, deviceName, timer, pending }
-  let joining = null // { sasCode, deviceName, startedAt }
-  // The pairJoin attempt that set `joining`: attempts run side by side (a retry with another code
-  // while the first still looks for its inviter), and an attempt that ends clears only its own.
-  let joiningAttempt = 0
+  // Each live pairJoin attempt's verification code ({ sasCode, deviceName, startedAt } or null),
+  // in start order. Attempts run side by side (a retry with another code while the first still
+  // looks for its inviter): the device shows the newest attempt's code, so a late answer of an
+  // older one neither replaces it nor clears it.
+  const joinCodes = new Map()
   let joinAttempts = 0
   let lastEvent = null
   const changeListeners = new Set()
@@ -63,13 +64,19 @@ export function createDevicePairing(
   const candHost = createCandidateHost(ctx, { notify, emitEvent, verifyCandidateLink })
   const candDialer = createCandidateDialer(ctx, { notify, emitEvent })
 
+  function shownJoining() {
+    let newest = null
+    for (const code of joinCodes.values()) newest = code
+    return newest ? { ...newest } : null
+  }
+
   function status() {
     const hostSt = candHost.status()
     const acceptSt = candDialer.status()
     if (hostSt) {
       return {
         ...hostSt,
-        joining: joining ? { ...joining } : null,
+        joining: shownJoining(),
         accepting: acceptSt,
         lastEvent
       }
@@ -96,7 +103,7 @@ export function createDevicePairing(
               : null
           }
         : {}),
-      joining: joining ? { ...joining } : null,
+      joining: shownJoining(),
       accepting: acceptSt,
       lastEvent
     }
@@ -382,6 +389,7 @@ export function createDevicePairing(
 
   function join(opts = {}) {
     const attempt = ++joinAttempts
+    joinCodes.set(attempt, null)
     return runPairJoin(
       ctx,
       {
@@ -389,17 +397,15 @@ export function createDevicePairing(
         claimWithMnemonic,
         lanTopicName: `pair:join:${attempt}`,
         setJoining: (next) => {
-          if (next) {
-            joining = next
-            joiningAttempt = attempt
-          } else if (joiningAttempt === attempt) {
-            joining = null
-          }
+          if (joinCodes.has(attempt)) joinCodes.set(attempt, next || null)
         },
         notify
       },
       opts
-    )
+    ).finally(() => {
+      joinCodes.delete(attempt)
+      notify()
+    })
   }
 
   return {

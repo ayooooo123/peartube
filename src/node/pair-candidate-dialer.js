@@ -91,8 +91,11 @@ export function createCandidateDialer(ctx, { notify, emitEvent } = {}) {
     let nonceO = null
     let kept = false
 
-    const onRemoteResult = (res) => {
-      if (!accepting) return
+    // The TV's `result` and the channel's close end only the session of the channel they came
+    // on: a dial still in its handshake, or one another accept replaced, ended the session that
+    // waits for approval.
+    const onRemoteResult = (res, control) => {
+      if (!accepting || accepting.ctrl !== control) return
       const cur = accepting
       cur.abortedReason = capUtf8Bytes(res?.reason || 'cancelled', PAIR_CANDIDATE_MAX_ERROR_BYTES)
       cleanup(cur)
@@ -125,8 +128,8 @@ export function createCandidateDialer(ctx, { notify, emitEvent } = {}) {
           unreachableMessage:
             'Could not reach the TV. Check the QR code and keep both devices online.',
           events: { result: onRemoteResult },
-          onClose(closedConn) {
-            if (accepting && accepting.conn === closedConn) {
+          onClose(_conn, closedCtrl) {
+            if (accepting && accepting.ctrl === closedCtrl) {
               const cur = accepting
               cleanup(cur)
               emitEvent({

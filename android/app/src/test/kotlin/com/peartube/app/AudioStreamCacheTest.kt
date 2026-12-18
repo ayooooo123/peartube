@@ -553,6 +553,50 @@ class AudioStreamCacheTest {
         }
     }
 
+    @Test
+    fun youtubePlaybackDoesNotReopenTheSignedUrlAtOneMiB() {
+        val size = 1024 * 1024 + 17
+        val payload = ByteArray(size) { (it % 251).toByte() }
+        val hits = AtomicInteger()
+        val previous = FreshSessionNetwork.connectionFactoryForTesting
+        try {
+            FreshSessionNetwork.connectionFactoryForTesting = { url, _ ->
+                object : HttpURLConnection(url) {
+                    override fun connect() {}
+                    override fun disconnect() {}
+                    override fun usingProxy() = false
+                    private val status = if (hits.incrementAndGet() == 1) 206 else 403
+                    override fun getResponseCode() = status
+                    private fun end() = LocalStreamProxy.parseRangeHeader(getRequestProperty("Range"), size.toLong())!!.second
+                    override fun getHeaderField(name: String) = when (name.lowercase()) {
+                        "content-range" -> "bytes 0-${end()}/$size"
+                        "content-length" -> (end() + 1).toString()
+                        "content-type" -> "audio/webm"
+                        else -> null
+                    }
+                    override fun getInputStream() = payload.inputStream(0, end().toInt() + 1)
+                }
+            }
+            val proxy = LocalStreamProxy.register(
+                "https://audio.googlevideo.com/videoplayback",
+                contentLength = size.toLong(),
+                contentType = "audio/webm",
+            )
+            val conn = URL(proxy).openConnection() as HttpURLConnection
+            conn.setRequestProperty("Range", "bytes=0-")
+            assertEquals(206, conn.responseCode)
+            assertArrayEquals(payload, conn.inputStream.use { it.readBytes() })
+        } finally {
+            FreshSessionNetwork.connectionFactoryForTesting = previous
+        }
+    }
+
+    @Test
+    fun playbackErrorLeadsWithStatusInsteadOfLoopbackUrl() {
+        val error = "demux error: I/O error: HTTP GET http://127.0.0.1:38155/s/abc bytes=1048576-: status 403 Forbidden"
+        assertEquals("HTTP 403: audio stream request failed", LocalStreamProxy.playbackError(error))
+    }
+
     private fun readHttpLine(inp: BufferedInputStream): String? {
         val sb = StringBuilder()
         var prev = -1

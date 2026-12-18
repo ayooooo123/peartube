@@ -2070,7 +2070,7 @@ class MusicPlayerController(
                         durationMs = ps.durationMs ?: cur.durationMs,
                         playing = ps.playing,
                         buffering = ps.buffering && ps.error == null,
-                        error = ps.error,
+                        error = ps.error?.let(LocalStreamProxy::playbackError),
                         audioCodec = activeAudioCodec ?: cur.audioCodec,
                         audioOutput = activeAudioOutput ?: cur.audioOutput,
                     )

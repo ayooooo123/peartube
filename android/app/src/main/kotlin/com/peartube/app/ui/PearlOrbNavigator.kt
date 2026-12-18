@@ -9,6 +9,7 @@ import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -67,6 +68,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -77,13 +79,16 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.peartube.app.AppModel
@@ -94,14 +99,15 @@ import com.peartube.shared.clock
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 import kotlin.math.abs
+import kotlin.math.roundToInt
 
-private data class IslandRoomSlot(
+internal data class IslandRoomSlot(
     val room: Room,
     val label: String,
     val icon: ImageVector,
 )
 
-private val ISLAND_ROOMS = listOf(
+internal val ISLAND_ROOMS = listOf(
     IslandRoomSlot(Room.Home, "Home", HomeIcon),
     IslandRoomSlot(Room.Watch, "Watch", WatchIcon),
     IslandRoomSlot(Room.Listen, "Listen", ListenIcon),
@@ -211,56 +217,11 @@ private fun OpticalLoupeNavigator(
     onHeightChanged: (Int) -> Unit,
 ) {
     val hasCast = companion is BottomCompanion.Cast
-    val hasLiveCompanion = companion != BottomCompanion.None
-    val haptics = LocalHapticFeedback.current
-    val density = LocalDensity.current
-
-    val currentIndex = when (current) {
-        Room.Home -> 0
-        Room.Watch -> 1
-        Room.Listen -> 2
-        Room.Search -> 3
-        else -> 0
-    }
-    val activeRoom = ISLAND_ROOMS[currentIndex]
-
-    var loupeUnfurled by remember { mutableStateOf(false) }
-    var scrubIndex by remember { mutableStateOf<Int?>(null) }
-    var barWidthPx by remember { mutableIntStateOf(1) }
-    val dragThresholdPx = remember(density) { with(density) { 14.dp.toPx() } }
-    val lensHitZonePx = remember(density) { with(density) { 64.dp.toPx() } }
-
-    BackHandler(enabled = loupeUnfurled) {
-        loupeUnfurled = false
-        scrubIndex = null
-    }
-
-    // The loupe folds back whenever the companion comes or goes, the menu opens or closes, or the room changes from
-    // anywhere (search toggle, Back to Home, a deep link), the same as picking a room in the loupe does.
-    LaunchedEffect(hasLiveCompanion, expanded, current) {
-        loupeUnfurled = false
-        scrubIndex = null
-    }
-
-    val highlightIdx = scrubIndex ?: currentIndex
     val scrimAlpha by animateFloatAsState(
         targetValue = if (expanded) 1f else 0f,
         animationSpec = tween(180),
         label = "loupeScrim",
     )
-
-    fun pickRoom(idx: Int) {
-        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-        loupeUnfurled = false
-        scrubIndex = null
-        onExpandedChange(false)
-        onSelect(ISLAND_ROOMS[idx.coerceIn(0, 3)].room)
-    }
-
-    val latestHasLive by rememberUpdatedState(hasLiveCompanion)
-    val latestUnfurled by rememberUpdatedState(loupeUnfurled)
-    val latestWidth by rememberUpdatedState(barWidthPx)
-    val latestPickRoom by rememberUpdatedState(::pickRoom)
 
     Box(modifier = Modifier.fillMaxSize()) {
         if (scrimAlpha > 0.01f) {
@@ -281,7 +242,7 @@ private fun OpticalLoupeNavigator(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .fillMaxWidth()
-                    .height(84.dp)
+                    .height(92.dp)
                     .background(Brush.verticalGradient(0.0f to Color.Transparent, 1.0f to Bg.copy(alpha = 0.88f))),
             )
         }
@@ -319,195 +280,36 @@ private fun OpticalLoupeNavigator(
             }
 
             // Main Row: Floating Optical Capsule + Detached 48dp Circular P2P Utility Puck.
-            // Fixed at the fused height, so the 56 <-> 60dp capsule spring never moves the reported content inset.
+            // Fixed at the fused height, so the 64 <-> 68dp capsule spring never moves the reported content inset.
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(60.dp)
+                    .height(LiftFusedBarHeight)
                     .onSizeChanged { if (it.height > 0) onHeightChanged(it.height) },
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                val showFullRooms = !hasLiveCompanion || loupeUnfurled
-                val capsuleHeight by animateDpAsState(
-                    targetValue = if (hasLiveCompanion && !loupeUnfurled) 60.dp else 56.dp,
-                    animationSpec = spring(dampingRatio = 0.82f, stiffness = 520f),
-                    label = "loupeHeight",
-                )
-                val capsuleShape = RoundedCornerShape(30.dp)
-                val rimAccent = when (companion) {
-                    is BottomCompanion.Cast -> Accent.copy(alpha = 0.36f)
-                    BottomCompanion.Music -> BrandHover.copy(alpha = 0.34f)
-                    BottomCompanion.None -> FloatEdge
-                }
-
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(capsuleHeight)
-                        .onSizeChanged { if (it.width > 0) barWidthPx = it.width }
-                        .shadow(18.dp, capsuleShape)
-                        .cardSurface(capsuleShape)
-                        .border(StrokeHairline, rimAccent, capsuleShape)
-                        .pointerInput(dragThresholdPx, lensHitZonePx) {
-                            var dragging = false
-                            var currentX = 0f
-                            var totalX = 0f
-                            detectHorizontalDragGestures(
-                                onDragStart = { start ->
-                                    val live = latestHasLive && !latestUnfurled
-                                    val hitLens = !live || start.x <= lensHitZonePx
-                                    dragging = hitLens
-                                    currentX = start.x
-                                    totalX = 0f
-                                },
-                                onDragEnd = {
-                                    if (dragging && scrubIndex != null) {
-                                        latestPickRoom(scrubIndex ?: currentIndex)
-                                    }
-                                    dragging = false
-                                    scrubIndex = null
-                                },
-                                onDragCancel = {
-                                    dragging = false
-                                    scrubIndex = null
-                                },
-                                onHorizontalDrag = { change, dragAmount ->
-                                    if (!dragging) return@detectHorizontalDragGestures
-                                    totalX += dragAmount
-                                    currentX += dragAmount
-                                    if (abs(totalX) > dragThresholdPx) {
-                                        change.consume()
-                                        if (latestHasLive && !latestUnfurled) {
-                                            loupeUnfurled = true
-                                        }
-                                        val w = latestWidth.coerceAtLeast(1)
-                                        val idx = ((currentX / w.toFloat()) * 4f).toInt().coerceIn(0, 3)
-                                        if (scrubIndex != idx) {
-                                            scrubIndex = idx
-                                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                        }
-                                    }
-                                },
-                            )
-                        },
-                ) {
-                    if (showFullRooms) {
-                        // Full 4-room Refractive Pearl Loupe track
-                        BoxWithConstraints(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .padding(4.dp),
-                        ) {
-                            val slotW = maxWidth / 4
-                            val loupeX by animateDpAsState(
-                                targetValue = slotW * highlightIdx,
-                                animationSpec = spring(dampingRatio = 0.74f, stiffness = 520f),
-                                label = "loupeLensX",
-                            )
-                            // Refractive frosted Pearl optical lens
-                            Box(
-                                modifier = Modifier
-                                    .offset(x = loupeX)
-                                    .width(slotW)
-                                    .fillMaxHeight()
-                                    .clip(PillShape)
-                                    .background(Pearl.copy(alpha = 0.16f))
-                                    .border(0.75.dp, Pearl.copy(alpha = 0.42f), PillShape),
-                            )
-                            Row(
-                                modifier = Modifier.fillMaxSize(),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                ISLAND_ROOMS.forEachIndexed { idx, slot ->
-                                    val active = idx == highlightIdx
-                                    val scale by animateFloatAsState(
-                                        targetValue = if (scrubIndex == idx) 1.12f else 1f,
-                                        animationSpec = spring(dampingRatio = 0.65f, stiffness = 620f),
-                                        label = "loupeScale$idx",
-                                    )
-                                    Column(
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .fillMaxHeight()
-                                            .graphicsLayer { scaleX = scale; scaleY = scale }
-                                            .clip(PillShape)
-                                            .semantics {
-                                                role = Role.Tab
-                                                selected = currentIndex == idx
-                                                contentDescription = slot.label
-                                            }
-                                            .clickable { pickRoom(idx) },
-                                        horizontalAlignment = Alignment.CenterHorizontally,
-                                        verticalArrangement = Arrangement.Center,
-                                    ) {
-                                        Icon(
-                                            imageVector = slot.icon,
-                                            contentDescription = null,
-                                            tint = if (active) Pearl else Dim,
-                                            modifier = Modifier.size(18.dp),
-                                        )
-                                        Text(
-                                            text = slot.label,
-                                            color = if (active) Pearl else Dim,
-                                            fontSize = 10.sp,
-                                            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
-                                            maxLines = 1,
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    } else {
-                        // FUSED 60dp BAR: [Room Lens] | [Live Media / Cast Stage] + flush 2dp progress filament
-                        Box(modifier = Modifier.fillMaxSize()) {
-                            Row(
-                                modifier = Modifier.fillMaxSize(),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                // Left Room Lens trigger (tap to unfurl rooms, or slide right to scrub!)
-                                Box(
-                                    modifier = Modifier
-                                        .padding(start = 6.dp)
-                                        .size(44.dp)
-                                        .clip(CircleShape)
-                                        .background(Pearl.copy(alpha = 0.14f))
-                                        .border(0.75.dp, Pearl.copy(alpha = 0.36f), CircleShape)
-                                        .testTag("nav.anchor")
-                                        .semantics {
-                                            contentDescription = "Navigation: ${activeRoom.label}. Tap or slide right to switch rooms"
-                                        }
-                                        .clickable {
-                                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                            loupeUnfurled = true
-                                        },
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    Icon(
-                                        imageVector = activeRoom.icon,
-                                        contentDescription = null,
-                                        tint = Pearl,
-                                        modifier = Modifier.size(19.dp),
-                                    )
-                                }
-                                Spacer(Modifier.width(6.dp))
-                                Box(Modifier.width(0.5.dp).height(26.dp).background(ListDivider))
-                                when (companion) {
-                                    is BottomCompanion.Cast -> FusedIslandCastStrip(
-                                        model = model,
-                                        cast = companion,
-                                        modifier = Modifier.weight(1f).fillMaxHeight(),
-                                    )
-                                    BottomCompanion.Music -> FusedIslandMiniPlayer(
-                                        model = model,
-                                        onOpenFull = onOpenMusicFull,
-                                        modifier = Modifier.weight(1f).fillMaxHeight(),
-                                    )
-                                    // showFullRooms is true without a companion, so this branch never draws.
-                                    BottomCompanion.None -> Unit
-                                }
-                            }
-                        }
+                LiftCapsule(
+                    rooms = ISLAND_ROOMS,
+                    current = current,
+                    folded = companion != BottomCompanion.None,
+                    expanded = expanded,
+                    rimAccent = when (companion) {
+                        is BottomCompanion.Cast -> Accent.copy(alpha = 0.36f)
+                        BottomCompanion.Music -> BrandHover.copy(alpha = 0.34f)
+                        BottomCompanion.None -> FloatEdge
+                    },
+                    onPick = { idx ->
+                        onExpandedChange(false)
+                        onSelect(ISLAND_ROOMS[idx].room)
+                    },
+                    modifier = Modifier.weight(1f),
+                ) { stageModifier ->
+                    when (companion) {
+                        is BottomCompanion.Cast -> FusedIslandCastStrip(model = model, cast = companion, modifier = stageModifier)
+                        BottomCompanion.Music -> FusedIslandMiniPlayer(model = model, onOpenFull = onOpenMusicFull, modifier = stageModifier)
+                        // The rooms never fold without a companion, so this branch never draws.
+                        BottomCompanion.None -> Unit
                     }
                 }
 
@@ -520,10 +322,7 @@ private fun OpticalLoupeNavigator(
                         .background(if (expanded) Pearl else CardBg)
                         .testTag(ContractIds.navMenu)
                         .semantics { contentDescription = if (expanded) "Close utilities" else "Open node and settings" }
-                        .tactilePress {
-                            loupeUnfurled = false
-                            onExpandedChange(!expanded)
-                        },
+                        .tactilePress { onExpandedChange(!expanded) },
                     contentAlignment = Alignment.Center,
                 ) {
                     Canvas(modifier = Modifier.fillMaxSize()) {
@@ -560,6 +359,313 @@ private fun OpticalLoupeNavigator(
                     )
                 }
             }
+        }
+    }
+}
+
+/**
+ * The room capsule: four rooms under a sliding lens, tap one or slide the thumb across them. With a live
+ * [stage] (music or cast) the rooms fold into one circle beside it; a tap or a slide from the circle unfolds them.
+ */
+@Composable
+internal fun LiftCapsule(
+    rooms: List<IslandRoomSlot>,
+    current: Room,
+    folded: Boolean,
+    expanded: Boolean,
+    rimAccent: Color,
+    onPick: (Int) -> Unit,
+    modifier: Modifier = Modifier,
+    reducedMotion: Boolean = rememberReducedMotion(),
+    stage: @Composable (Modifier) -> Unit,
+) {
+    val haptics = LocalHapticFeedback.current
+    val density = LocalDensity.current
+    val currentIndex = rooms.indexOfFirst { it.room == current }.coerceAtLeast(0)
+    val activeRoom = rooms[currentIndex]
+
+    var loupeUnfurled by remember { mutableStateOf(false) }
+    // The room under the thumb once a slide passed the threshold (it rises as the key cap), and the lens's left
+    // edge on the track while the slide lasts; both null otherwise.
+    var scrubIndex by remember { mutableStateOf<Int?>(null) }
+    var dragLensPx by remember { mutableStateOf<Float?>(null) }
+    var barWidthPx by remember { mutableIntStateOf(1) }
+    val drag = remember(density, rooms.size) {
+        with(density) { LiftDrag(LiftDragThreshold.toPx(), LiftTrackInset.toPx(), LiftLensStretch.toPx(), rooms.size) }
+    }
+    val lensHitZonePx = remember(density) { with(density) { 64.dp.toPx() } }
+
+    BackHandler(enabled = loupeUnfurled) {
+        loupeUnfurled = false
+        scrubIndex = null
+        dragLensPx = null
+    }
+
+    // The loupe folds back whenever the companion comes or goes, the menu opens or closes, or the room changes from
+    // anywhere (search toggle, Back to Home, a deep link), the same as picking a room in the loupe does.
+    LaunchedEffect(folded, expanded, current) {
+        loupeUnfurled = false
+        scrubIndex = null
+        dragLensPx = null
+    }
+
+    val highlightIdx = scrubIndex ?: currentIndex
+
+    fun pickRoom(idx: Int) {
+        haptics.performHapticFeedback(HapticFeedbackType.Confirm)
+        loupeUnfurled = false
+        scrubIndex = null
+        dragLensPx = null
+        onPick(idx.coerceIn(0, rooms.lastIndex))
+    }
+
+    val latestFolded by rememberUpdatedState(folded)
+    val latestUnfurled by rememberUpdatedState(loupeUnfurled)
+    val latestWidth by rememberUpdatedState(barWidthPx)
+    val latestPickRoom by rememberUpdatedState(::pickRoom)
+
+    val showFullRooms = !folded || loupeUnfurled
+    val capsuleHeight by animateDpAsState(
+        targetValue = if (folded && !loupeUnfurled) LiftFusedBarHeight else LiftBarHeight,
+        animationSpec = spring(dampingRatio = 0.82f, stiffness = 520f),
+        label = "loupeHeight",
+    )
+    val capsuleShape = RoundedCornerShape(LiftFusedBarHeight / 2)
+
+    // The capsule clips its content, so the key cap rises from this unclipped box around it.
+    Box(modifier = modifier.height(capsuleHeight)) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .onSizeChanged { if (it.width > 0) barWidthPx = it.width }
+                .shadow(18.dp, capsuleShape)
+                .cardSurface(capsuleShape)
+                .border(StrokeHairline, rimAccent, capsuleShape)
+                .pointerInput(drag, lensHitZonePx) {
+                    detectHorizontalDragGestures(
+                        onDragStart = { start ->
+                            val live = latestFolded && !latestUnfurled
+                            drag.start(start.x, accepted = !live || start.x <= lensHitZonePx)
+                        },
+                        onDragEnd = {
+                            drag.end()?.let { latestPickRoom(it) }
+                            scrubIndex = null
+                            dragLensPx = null
+                        },
+                        onDragCancel = {
+                            drag.cancel()
+                            scrubIndex = null
+                            dragLensPx = null
+                        },
+                        onHorizontalDrag = { change, _ ->
+                            val entered = drag.move(change.position.x, latestWidth.toFloat())
+                            val room = drag.room ?: return@detectHorizontalDragGestures
+                            change.consume()
+                            if (latestFolded && !latestUnfurled) loupeUnfurled = true
+                            scrubIndex = room
+                            dragLensPx = drag.lensLeft
+                            if (entered) haptics.performHapticFeedback(HapticFeedbackType.SegmentTick)
+                        },
+                    )
+                },
+        ) {
+            if (showFullRooms) {
+                // Full 4-room Refractive Pearl Loupe track
+                BoxWithConstraints(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(LiftTrackInset),
+                ) {
+                    val slotW = maxWidth / rooms.size
+                    // While sliding the lens sits under the thumb 1:1 in the same frame; the animation tracks it, so
+                    // on the lift the lens springs from the thumb into its room.
+                    val slideLens = dragLensPx?.let { with(density) { it.toDp() } }
+                    val springX by animateDpAsState(
+                        targetValue = slideLens ?: (slotW * highlightIdx),
+                        animationSpec = if (slideLens != null) snap() else spring(dampingRatio = 0.74f, stiffness = 520f),
+                        label = "loupeLensX",
+                    )
+                    val loupeX = slideLens ?: springX
+                    // Refractive frosted Pearl optical lens
+                    Box(
+                        modifier = Modifier
+                            .offset(x = loupeX)
+                            .width(slotW)
+                            .fillMaxHeight()
+                            .clip(PillShape)
+                            .background(Pearl.copy(alpha = 0.16f))
+                            .border(0.75.dp, Pearl.copy(alpha = 0.42f), PillShape),
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxSize(),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        rooms.forEachIndexed { idx, slot ->
+                            val active = idx == highlightIdx
+                            val scale by animateFloatAsState(
+                                targetValue = if (scrubIndex == idx) 1.12f else 1f,
+                                animationSpec = spring(dampingRatio = 0.65f, stiffness = 620f),
+                                label = "loupeScale$idx",
+                            )
+                            // While a room is lifted, the others step back.
+                            val dimTarget = if (scrubIndex != null && !active) LiftDimAlpha else 1f
+                            val dimAnimated by animateFloatAsState(dimTarget, tween(120), label = "loupeDim$idx")
+                            val roomAlpha = if (reducedMotion) dimTarget else dimAnimated
+                            Column(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxHeight()
+                                    .graphicsLayer { scaleX = scale; scaleY = scale; alpha = roomAlpha }
+                                    .clip(PillShape)
+                                    .semantics {
+                                        role = Role.Tab
+                                        selected = currentIndex == idx
+                                        contentDescription = slot.label
+                                    }
+                                    .clickable { pickRoom(idx) },
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.Center,
+                            ) {
+                                Icon(
+                                    imageVector = slot.icon,
+                                    contentDescription = null,
+                                    tint = if (active) Pearl else Dim,
+                                    modifier = Modifier.size(LiftIconSize),
+                                )
+                                Text(
+                                    text = slot.label,
+                                    color = if (active) Pearl else Dim,
+                                    fontSize = LiftLabelSize,
+                                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                    }
+                }
+            } else {
+                // FUSED 68dp BAR: [Room Lens] | [Live Media / Cast Stage] + flush 2dp progress filament
+                Row(
+                    modifier = Modifier.fillMaxSize(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    // Left Room Lens trigger (tap to unfurl rooms, or slide right to scrub!)
+                    Box(
+                        modifier = Modifier
+                            .padding(start = 6.dp)
+                            .size(44.dp)
+                            .clip(CircleShape)
+                            .background(Pearl.copy(alpha = 0.14f))
+                            .border(0.75.dp, Pearl.copy(alpha = 0.36f), CircleShape)
+                            .testTag("nav.anchor")
+                            .semantics {
+                                contentDescription = "Navigation: ${activeRoom.label}. Tap or slide right to switch rooms"
+                            }
+                            .clickable {
+                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                loupeUnfurled = true
+                            },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = activeRoom.icon,
+                            contentDescription = null,
+                            tint = Pearl,
+                            modifier = Modifier.size(19.dp),
+                        )
+                    }
+                    Spacer(Modifier.width(6.dp))
+                    Box(Modifier.width(0.5.dp).height(26.dp).background(ListDivider))
+                    stage(Modifier.weight(1f).fillMaxHeight())
+                }
+            }
+        }
+        scrubIndex?.let { lifted ->
+            val insetPx = with(density) { LiftTrackInset.toPx() }
+            val slotPx = (barWidthPx - insetPx * 2f) / rooms.size
+            LiftKeyCap(
+                slot = rooms[lifted],
+                centerXPx = insetPx + slotPx * (lifted + 0.5f),
+                reducedMotion = reducedMotion,
+                modifier = Modifier.align(Alignment.TopStart),
+            )
+        }
+    }
+}
+
+private val LiftBarHeight = 64.dp
+private val LiftFusedBarHeight = 68.dp
+private val LiftTrackInset = 4.dp
+private val LiftIconSize = 22.dp
+private val LiftLabelSize = 11.5.sp
+private const val LiftDimAlpha = 0.45f
+
+/** A slide only starts past this, so a tap stays a tap. */
+private val LiftDragThreshold = 14.dp
+
+/** How far the lens may stretch past the end rooms. */
+private val LiftLensStretch = 12.dp
+
+private val KeyCapWidth = 96.dp
+private val KeyCapHeight = 76.dp
+private val KeyCapRise = 15.dp
+private val KeyCapShape = RoundedCornerShape(20.dp)
+
+/**
+ * The room under the thumb, raised above it like a key on a phone keyboard, so the thumb never hides the answer.
+ * Centered on [centerXPx] (the room's center in the capsule) and [KeyCapRise] above the capsule, pointing down at it.
+ * TalkBack skips it: the rooms below already speak.
+ */
+@Composable
+private fun LiftKeyCap(
+    slot: IslandRoomSlot,
+    centerXPx: Float,
+    reducedMotion: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val slidX by animateFloatAsState(centerXPx, spring(dampingRatio = 0.8f, stiffness = 700f), label = "keyCapX")
+    val x = if (reducedMotion) centerXPx else slidX
+    val rise = remember { Animatable(if (reducedMotion) 1f else 0f) }
+    LaunchedEffect(Unit) { rise.animateTo(1f, spring(dampingRatio = 0.72f, stiffness = 600f)) }
+    Box(
+        modifier = modifier
+            .offset { IntOffset((x - KeyCapWidth.toPx() / 2f).roundToInt(), -(KeyCapHeight + KeyCapRise).roundToPx()) }
+            .size(KeyCapWidth, KeyCapHeight)
+            .graphicsLayer {
+                val p = rise.value
+                alpha = p.coerceIn(0f, 1f)
+                translationY = (1f - p) * 10.dp.toPx()
+                scaleX = 0.9f + 0.1f * p
+                scaleY = scaleX
+                transformOrigin = TransformOrigin(0.5f, 1f)
+            }
+            .clearAndSetSemantics { testTag = "nav.keycap" },
+    ) {
+        Box(
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .offset(y = 7.dp)
+                .size(14.dp)
+                .graphicsLayer { rotationZ = 45f }
+                .background(Pearl, RoundedCornerShape(3.dp)),
+        )
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .shadow(14.dp, KeyCapShape)
+                .background(Pearl, KeyCapShape),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(2.dp, Alignment.CenterVertically),
+        ) {
+            Icon(imageVector = slot.icon, contentDescription = null, tint = PearlInk, modifier = Modifier.size(26.dp))
+            Text(
+                text = slot.label,
+                color = PearlInk,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
         }
     }
 }

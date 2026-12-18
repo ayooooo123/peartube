@@ -26,7 +26,12 @@ const ZERO_NONCE = b4a.alloc(24)
 
 export function createDevicePairing(
   ctx,
-  { claimWithSeed = null, claimWithMnemonic = null, verifyCandidateLink = null } = {}
+  {
+    claimWithSeed = null,
+    claimWithMnemonic = null,
+    verifyCandidateLink = null,
+    inWriterOrder = (fn) => fn()
+  } = {}
 ) {
   let active = null // { sessionId, inviteSecret, inviteAuthKey, inviteEncKey, pairTopic, topicSession, uri, code, expiresAt, deviceName, timer, pending }
   let joining = null // { sasCode, deviceName, startedAt }
@@ -335,13 +340,15 @@ export function createDevicePairing(
         !/^0+$/.test(req.channelWriterKeyHex) &&
         req.channelWriterKeyHex !== ctx.channel.primaryKey
       ) {
-        await ctx.channel
-          .grantWriter(req.channelWriterKeyHex, {
+        // A writer change, in the node's order of them: a rename of this writer reads its role
+        // after this grant, or writes before it.
+        await inWriterOrder(() =>
+          ctx.channel.grantWriter(req.channelWriterKeyHex, {
             role: 'owner',
             alias: req.deviceName,
             indexer: true
           })
-          .catch(() => {})
+        ).catch(() => {})
       }
       const { nonce, ciphertext } = encryptPairPayload(sessionKey, {
         masterSeed: idVault.masterSeedHex(),

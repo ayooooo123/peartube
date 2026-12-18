@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createNode } from '../src/index.js'
+import { createWriterChanges } from '../src/node/devices.js'
 
 const dirs = []
 after(() => {
@@ -31,4 +32,52 @@ test('a renameWriter starts once the revokeWriter requested before it ended', as
   )
   const record = await node.accountGet(`device:${writer}`).catch(() => null)
   assert.equal(record?.value ?? null, null, 'the rename wrote back the revoked device record')
+})
+
+// A rename sent while a grant of the same writer is still landing reads the role after it. Outside
+// the writer order, the rename read the owner role before a grant downgraded it and granted it back
+// after, so the downgrade was lost. The channel here lands each grant once the test lets it.
+test('a renameWriter sent after a grantWriter keeps the role it granted', async () => {
+  const writer = '34'.repeat(32)
+  let role = 'owner'
+  const gate = () => {
+    let open
+    const opened = new Promise((resolve) => {
+      open = resolve
+    })
+    return { opened, open }
+  }
+  const grantEntered = gate()
+  const grantGo = gate()
+  const renameGo = gate()
+  let grants = 0
+  const changes = createWriterChanges({
+    account: null,
+    identity: { idVault: null, isVaultConfigured: () => false, isVaultLocked: () => false },
+    channel: {
+      listWriters: async () => [{ key: writer, role, alias: 'Phone', indexer: false }],
+      grantWriter: async (key, opts) => {
+        if (grants++ === 0) {
+          grantEntered.open()
+          await grantGo.opened
+        } else {
+          await renameGo.opened
+        }
+        role = opts.role
+        return { granted: true, writer: key, role: opts.role, alias: opts.alias }
+      }
+    },
+    update: () => {}
+  })
+
+  const downgraded = changes.grantWriter(writer, { role: 'writer', alias: 'Phone' })
+  await grantEntered.opened
+  const renamed = changes.renameWriter(writer, 'TV')
+  // A rename that does not wait reads the role here.
+  await new Promise((resolve) => setTimeout(resolve, 100))
+  grantGo.open()
+  await downgraded
+  renameGo.open()
+  await renamed
+  assert.equal(role, 'writer', 'the rename granted back the role the grant took away')
 })

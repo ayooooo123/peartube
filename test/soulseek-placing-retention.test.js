@@ -20,8 +20,8 @@ import fs, {
 } from 'node:fs'
 import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
-import { basename, dirname, join, resolve } from 'node:path'
-import { createSoulseekPlugin } from '../src/providers/soulseek.js'
+import { basename, dirname, join, relative, resolve } from 'node:path'
+import { createSoulseekPlugin, moveIntoPlace } from '../src/providers/soulseek.js'
 import { MIRRORED_LIST, freePath } from '../src/providers/staging.js'
 
 // `A (2).flac` to `A (<last>).flac`: the numbered names that `freePath` gives after `A.flac`.
@@ -1346,15 +1346,20 @@ test('a mirror with no free name fails before it moves a file, and keeps every d
 // (I4) once the drive is back, the track is placed once and no part copy is left.
 // A plan saved before plans named their import folder (`legacy`) places into the folder of the start that recovers it.
 // If the stop came before that folder was saved, the next start, with the drive offline, falls back and places there.
-const STOPS = [
-  'before the record',
-  'after the record',
-  'before the copy',
-  'mid-copy',
-  'after the move',
-  'before the last save',
-  'after the last save'
-]
+// The moves are a rename (one file system) or a move across file systems (`moveIntoPlace`: a copy into the temp
+// folder, a rename onto the album folder, then the source goes).
+const STOPS = {
+  rename: [
+    'before the record',
+    'after the record',
+    'before the copy',
+    'mid-copy',
+    'after the move',
+    'before the last save',
+    'after the last save'
+  ],
+  copy: ['mid-copy', 'after the copy', 'after the rename', 'after the source removal']
+}
 const DRIVES = [
   'up',
   'offline',
@@ -1364,7 +1369,7 @@ const DRIVES = [
 ]
 
 // Runs one cell; answers the first rule it breaks, or null.
-async function placementCell(kind, stopAt, drive) {
+async function placementCell(kind, mode, stopAt, drive) {
   const storage = mkdtempSync(join(tmpdir(), 'pt-slsk-matrix-'))
   const watch = join(storage, 'watch')
   const offline = join(storage, 'watch-offline')
@@ -1396,15 +1401,17 @@ async function placementCell(kind, stopAt, drive) {
     let moved = false
     let recorded = false
     let last = false
-    const take = (at) => {
+    // `edit` makes, in the snapshot, the files of a moment between two calls that the test sees.
+    const take = (at, edit) => {
       if (at !== stopAt || taken) return
       taken = true
       cpSync(storage, snapshot, {
         recursive: true,
         filter: (src) => !basename(src).startsWith('soulseek-jobs.json.tmp')
       })
+      edit?.((path) => join(snapshot, relative(storage, path)))
     }
-    const move = (from, to, partDir) => {
+    const renaming = (from, to, partDir) => {
       take('before the copy')
       writeFileSync(join(partDir, 'part'), full.subarray(0, 10))
       take('mid-copy')
@@ -1413,6 +1420,25 @@ async function placementCell(kind, stopAt, drive) {
       moved = true
       take('after the move')
     }
+    const copying = (from, to, partDir) => {
+      moveIntoPlace(from, to, partDir, (a, b) => {
+        if (a === from) {
+          take('mid-copy', (at) => writeFileSync(at(join(partDir, 'part')), full.subarray(0, 10)))
+          throw Object.assign(new Error('cross-device link not permitted'), { code: 'EXDEV' })
+        }
+        take('after the copy')
+        renameSync(a, b)
+        take('after the rename')
+        take('after the source removal', (at) => rmSync(at(from)))
+      })
+      moved = true
+    }
+    const move = mode === 'copy' ? copying : renaming
+    // The moves of the later starts.
+    const later =
+      mode === 'copy'
+        ? (from, to, partDir) => moveIntoPlace(from, to, partDir, crossDeviceRename)
+        : undefined
     if (kind === 'dismissal') renameSync(watch, offline)
     fs.renameSync = (from, to) => {
       if (to !== jobsFile) return rename(from, to)
@@ -1535,7 +1561,8 @@ async function placementCell(kind, stopAt, drive) {
 
     down()
     const first = plugin(storage, {
-      stagingRoot: drive === 'up' || drive === 'empty mount' ? watch : staging
+      stagingRoot: drive === 'up' || drive === 'empty mount' ? watch : staging,
+      move: later
     })
     if (kind === 'dismissal') first.cancelJob('cell')
     check(`the start with the drive ${drive}`, drive === 'up' || home === staging)
@@ -1546,7 +1573,7 @@ async function placementCell(kind, stopAt, drive) {
     }
     await first.stop()
     if (kind === 'restart') back()
-    await plugin(storage, { stagingRoot: watch }).stop()
+    await plugin(storage, { stagingRoot: watch, move: later }).stop()
     check('the start once the drive is back', true)
     return null
   } catch (err) {
@@ -1572,17 +1599,19 @@ function readable(dir) {
 test('a placement that stops at any step keeps the placement rules in every state of the drive', async (t) => {
   const failed = []
   t.diagnostic(
-    `${'placement'.padEnd(10)}${'stop'.padEnd(22)}${DRIVES.map((d) => d.padEnd(12)).join('')}`
+    `${'placement'.padEnd(10)}${'move'.padEnd(8)}${'stop'.padEnd(26)}${DRIVES.map((d) => d.padEnd(12)).join('')}`
   )
-  for (const kind of ['restart', 'dismissal'])
-    for (const stopAt of STOPS) {
-      const row = []
-      for (const drive of DRIVES) {
-        const broken = await placementCell(kind, stopAt, drive)
-        row.push((broken ? 'FAIL' : 'pass').padEnd(12))
-        if (broken) failed.push(`${kind} / ${stopAt} / ${drive}: ${broken}`)
-      }
-      t.diagnostic(`${kind.padEnd(10)}${stopAt.padEnd(22)}${row.join('')}`)
+  const rows = ['restart', 'dismissal'].flatMap((kind) =>
+    Object.entries(STOPS).flatMap(([mode, stops]) => stops.map((stopAt) => [kind, mode, stopAt]))
+  )
+  for (const [kind, mode, stopAt] of rows) {
+    const row = []
+    for (const drive of DRIVES) {
+      const broken = await placementCell(kind, mode, stopAt, drive)
+      row.push((broken ? 'FAIL' : 'pass').padEnd(12))
+      if (broken) failed.push(`${kind} / ${mode} / ${stopAt} / ${drive}: ${broken}`)
     }
+    t.diagnostic(`${kind.padEnd(10)}${mode.padEnd(8)}${stopAt.padEnd(26)}${row.join('')}`)
+  }
   assert.deepEqual(failed, [], 'every cell keeps the rules')
 })

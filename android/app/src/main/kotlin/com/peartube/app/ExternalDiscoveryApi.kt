@@ -205,6 +205,8 @@ data class ResolvedAudioStream(
     val isHls: Boolean = false,
     val contentType: String = "audio/mp4",
     val contentLength: Long = -1L,
+    /** Identity of the chosen YouTube format: itag, audio track id and xtags. */
+    val youTubeFormat: String = "",
 )
 
 data class AudioStreamResolveOutcome(
@@ -2507,7 +2509,11 @@ object ExternalDiscoveryApi {
         )
     }
 
-    private data class YouTubeStreamOrigin(val videoId: String, val profile: YtAudioClientProfile)
+    private data class YouTubeStreamOrigin(
+        val videoId: String,
+        val profile: YtAudioClientProfile,
+        val format: String,
+    )
 
     /** Which video and client signed each recently resolved googlevideo URL. */
     private val youTubeStreamOrigins = java.util.Collections.synchronizedMap(
@@ -2519,29 +2525,83 @@ object ExternalDiscoveryApi {
     private fun itagOf(url: String): String? = Regex("""[?&]itag=(\d+)""").find(url)?.groupValues?.get(1)
 
     /**
-     * A new signed URL for the same format as [refusedUrl] once googlevideo starts refusing it:
-     * the same video, client, user agent and itag. Null when [refusedUrl] was not resolved here,
-     * or the player no longer offers that itag.
+     * A new signed URL for the format behind [refusedUrl] once googlevideo starts refusing it:
+     * the same video, client and user agent, and the same itag and audio track. Null when
+     * [refusedUrl] was not resolved here, or the player no longer offers that exact format.
      */
     internal suspend fun refreshYouTubeAudioUrl(refusedUrl: String): Pair<String, Long>? = withContext(Dispatchers.IO) {
         val origin = youTubeStreamOrigins[refusedUrl] ?: return@withContext null
-        val itag = itagOf(refusedUrl) ?: return@withContext null
         val visitor = fetchYouTubeVisitorData(origin.videoId)
         val body = postYouTubePlayer(origin.videoId, origin.profile, visitor) ?: return@withContext null
         val streamingData = runCatching { JSONObject(body).optJSONObject("streamingData") }.getOrNull()
             ?: return@withContext null
-        // The same lists, in the same order, that the first resolve picks from.
-        for (list in listOf("adaptiveFormats", "formats")) {
-            val formats = streamingData.optJSONArray(list) ?: continue
+        val same = youTubeAudioCandidates(streamingData).filter { it.formatId == origin.format }
+        val best = pickYouTubeAudio(same) ?: return@withContext null
+        youTubeStreamOrigins[best.url] = origin
+        best.url to best.contentLength
+    }
+
+    private class AudioCand(
+        val url: String,
+        val formatId: String,
+        val isWebm: Boolean,
+        val isMp4: Boolean,
+        val contentType: String,
+        val bitrate: Long,
+        val durationMs: Long,
+        val contentLength: Long,
+    )
+
+    /** Playable audio formats: adaptive audio, or progressive formats when there is none. */
+    private fun youTubeAudioCandidates(streamingData: JSONObject): List<AudioCand> {
+        fun read(list: String, accept: (String) -> Boolean): List<AudioCand> {
+            val formats = streamingData.optJSONArray(list) ?: return emptyList()
+            val out = ArrayList<AudioCand>()
             for (i in 0 until formats.length()) {
                 val f = formats.optJSONObject(i) ?: continue
                 val url = f.optString("url").trim()
-                if (url.isEmpty() || f.optString("itag").ifEmpty { itagOf(url).orEmpty() } != itag) continue
-                youTubeStreamOrigins[url] = origin
-                return@withContext url to (f.optString("contentLength").toLongOrNull() ?: -1L)
+                val mime = f.optString("mimeType").trim()
+                if (url.isEmpty() || !accept(mime)) continue
+                val baseMime = mime.substringBefore(';').trim().lowercase(Locale.ROOT)
+                val approxDur = f.optString("approxDurationMs").toLongOrNull()
+                    ?: f.optLong("approxDurationMs", 0L)
+                val contentLen = (
+                    f.optString("contentLength").toLongOrNull()
+                        ?: f.optLong("contentLength", -1L)
+                    ).takeIf { it > 0L } ?: -1L
+                val itag = f.optString("itag").ifEmpty { itagOf(url).orEmpty() }
+                val track = f.optJSONObject("audioTrack")?.optString("id").orEmpty()
+                out.add(
+                    AudioCand(
+                        url = url,
+                        formatId = "$itag|$track|${f.optString("xtags")}",
+                        isWebm = baseMime == "audio/webm",
+                        isMp4 = baseMime == "audio/mp4" || baseMime == "video/mp4",
+                        contentType = baseMime.ifBlank { "audio/mp4" },
+                        bitrate = f.optLong("bitrate", 0L).coerceAtLeast(0L),
+                        durationMs = approxDur.coerceAtLeast(0L),
+                        contentLength = contentLen,
+                    ),
+                )
             }
+            return out
         }
-        null
+        return read("adaptiveFormats") { it.startsWith("audio/", ignoreCase = true) }
+            .ifEmpty { read("formats") { true } }
+    }
+
+    private fun pickYouTubeAudio(candidates: List<AudioCand>): AudioCand? {
+        // Prefer WebM/Opus (itag 251): EBML Info + Tracks + Cues sit in the first ~1 KiB, so
+        // oxideav-mkv opens on the first read (~300 ms) instead of oxideav-mp4 walking every
+        // DASH moof fragment to EOF across serial Range chunks (~4–20 s).
+        val webmPool = candidates.filter { it.isWebm }
+        val mp4Pool = candidates.filter { it.isMp4 }
+        val chosenPool = when {
+            webmPool.isNotEmpty() -> webmPool
+            mp4Pool.isNotEmpty() -> mp4Pool
+            else -> candidates
+        }
+        return chosenPool.maxByOrNull { it.bitrate }
     }
 
     private suspend fun tryYouTubeAudioPlayerLadder(
@@ -2565,7 +2625,8 @@ object ExternalDiscoveryApi {
             }
             val outcome = parseYouTubeAudioStreamOutcome(body, cleanId, profile.userAgent)
             if (outcome.stream != null) {
-                youTubeStreamOrigins[outcome.stream.streamUrl] = YouTubeStreamOrigin(cleanId, profile)
+                youTubeStreamOrigins[outcome.stream.streamUrl] =
+                    YouTubeStreamOrigin(cleanId, profile, outcome.stream.youTubeFormat)
                 return outcome to activeVisitor
             }
             if (!outcome.errorMessage.isNullOrBlank()) {
@@ -5206,87 +5267,7 @@ object ExternalDiscoveryApi {
             }
             val streamingData = root.optJSONObject("streamingData")
                 ?: return AudioStreamResolveOutcome()
-            val formats = streamingData.optJSONArray("adaptiveFormats")
-            data class AudioCand(
-                val url: String,
-                val isWebm: Boolean,
-                val isMp4: Boolean,
-                val contentType: String,
-                val bitrate: Long,
-                val durationMs: Long,
-                val contentLength: Long,
-            )
-            val allAudio = ArrayList<AudioCand>()
-            if (formats != null) {
-                for (i in 0 until formats.length()) {
-                    val f = formats.optJSONObject(i) ?: continue
-                    val mime = f.optString("mimeType").trim()
-                    val url = f.optString("url").trim()
-                    if (url.isEmpty() || !mime.startsWith("audio/", ignoreCase = true)) continue
-                    val baseMime = mime.substringBefore(';').trim().lowercase(Locale.ROOT)
-                    val bitrate = f.optLong("bitrate", 0L).coerceAtLeast(0L)
-                    val approxDur = f.optString("approxDurationMs").toLongOrNull()
-                        ?: f.optLong("approxDurationMs", 0L)
-                    val contentLen = (
-                        f.optString("contentLength").toLongOrNull()
-                            ?: f.optLong("contentLength", -1L)
-                        ).takeIf { it > 0L } ?: -1L
-                    allAudio.add(
-                        AudioCand(
-                            url = url,
-                            isWebm = baseMime == "audio/webm",
-                            isMp4 = baseMime == "audio/mp4",
-                            contentType = baseMime.ifBlank { "audio/mp4" },
-                            bitrate = bitrate,
-                            durationMs = approxDur.coerceAtLeast(0L),
-                            contentLength = contentLen,
-                        ),
-                    )
-                }
-            }
-            if (allAudio.isEmpty()) {
-                val progressive = streamingData.optJSONArray("formats")
-                if (progressive != null) {
-                    for (i in 0 until progressive.length()) {
-                        val f = progressive.optJSONObject(i) ?: continue
-                        val url = f.optString("url").trim()
-                        if (url.isEmpty()) continue
-                        val mime = f.optString("mimeType").trim()
-                        val baseMime = mime.substringBefore(';').trim().lowercase(Locale.ROOT)
-                        val bitrate = f.optLong("bitrate", 0L).coerceAtLeast(0L)
-                        val approxDur = f.optString("approxDurationMs").toLongOrNull()
-                            ?: f.optLong("approxDurationMs", 0L)
-                        val contentLen = (
-                            f.optString("contentLength").toLongOrNull()
-                                ?: f.optLong("contentLength", -1L)
-                            ).takeIf { it > 0L } ?: -1L
-                        allAudio.add(
-                            AudioCand(
-                                url = url,
-                                isWebm = baseMime == "audio/webm",
-                                isMp4 = baseMime == "video/mp4" || baseMime == "audio/mp4",
-                                contentType = baseMime.ifBlank { "audio/mp4" },
-                                bitrate = bitrate,
-                                durationMs = approxDur.coerceAtLeast(0L),
-                                contentLength = contentLen,
-                            ),
-                        )
-                    }
-                }
-            }
-            if (allAudio.isEmpty()) return AudioStreamResolveOutcome()
-            // Prefer WebM/Opus (itag 251): EBML Info + Tracks + Cues sit in the first ~1 KiB, so
-            // oxideav-mkv opens on the first read (~300 ms) instead of oxideav-mp4 walking every
-            // DASH moof fragment to EOF across serial Range chunks (~4–20 s).
-            val webmPool = allAudio.filter { it.isWebm }
-            val mp4Pool = allAudio.filter { it.isMp4 }
-            val chosenPool = when {
-                webmPool.isNotEmpty() -> webmPool
-                mp4Pool.isNotEmpty() -> mp4Pool
-                else -> allAudio
-            }
-            val best = chosenPool.maxByOrNull { it.bitrate }
-                ?: return AudioStreamResolveOutcome()
+            val best = pickYouTubeAudio(youTubeAudioCandidates(streamingData)) ?: return AudioStreamResolveOutcome()
             val fallbackDurMs = root.optJSONObject("videoDetails")
                 ?.optString("lengthSeconds")
                 ?.toLongOrNull()
@@ -5303,6 +5284,7 @@ object ExternalDiscoveryApi {
                     watchUrl = "https://www.youtube.com/watch?v=$videoId",
                     contentType = best.contentType,
                     contentLength = best.contentLength,
+                    youTubeFormat = best.formatId,
                 ),
             )
         } catch (e: Exception) {

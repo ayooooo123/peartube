@@ -30,6 +30,14 @@ class YouTubeReresolveTest {
     @Volatile
     private var serves: (url: String, hit: Int) -> Boolean = { _, _ -> true }
 
+    /** Status googlevideo answers for [url] on its [hit]-th request; 302 redirects rr1 to rr2. */
+    @Volatile
+    private var respond: (url: String, hit: Int) -> Int = { url, hit -> if (serves(url, hit)) 206 else 403 }
+
+    /** Runs before googlevideo answers, on the requesting thread. */
+    @Volatile
+    private var beforeAnswer: (url: String, hit: Int) -> Unit = { _, _ -> }
+
     private open inner class Stub(url: URL) : HttpURLConnection(url) {
         override fun connect() {}
         override fun disconnect() {}
@@ -48,11 +56,14 @@ class YouTubeReresolveTest {
     private inner class Media(url: URL) : Stub(url) {
         private val status by lazy {
             val hit = mediaHits.getOrPut(url.toString()) { AtomicInteger() }.incrementAndGet()
-            if (serves(url.toString(), hit)) 206 else 403
+            beforeAnswer(url.toString(), hit)
+            respond(url.toString(), hit)
         }
         private fun span() = LocalStreamProxy.parseRangeHeader(getRequestProperty("Range"), size.toLong())!!
         override fun getResponseCode() = status
-        override fun getHeaderField(name: String) = if (status != 206) null else when (name.lowercase()) {
+        override fun getHeaderField(name: String) = if (status == 302 && name.equals("location", true)) {
+            url.toString().replace("://rr1.", "://rr2.")
+        } else if (status != 206) null else when (name.lowercase()) {
             "content-range" -> span().let { (s, e) -> "bytes $s-$e/$size" }
             "content-length" -> span().let { (s, e) -> (e - s + 1).toString() }
             "content-type" -> "audio/webm"
@@ -69,8 +80,28 @@ class YouTubeReresolveTest {
     @Volatile
     private var refreshedLength = size
 
+    /** Formats of the [n]-th player response (0 = first resolve), replacing the single default. */
+    @Volatile
+    private var formats: ((n: Int, videoId: String) -> JSONArray)? = null
+
+    private fun track(videoId: String, n: Int, lang: String, bitrate: Int, length: Int) = JSONObject()
+        .put("itag", 251)
+        .put("mimeType", "audio/webm; codecs=\"opus\"")
+        .put("bitrate", bitrate)
+        .put("approxDurationMs", "4000")
+        .put("contentLength", length.toString())
+        .put("audioTrack", JSONObject().put("id", "$lang.4").put("audioIsDefault", lang == "en"))
+        .put("xtags", "lang=$lang")
+        .put("url", "https://rr1.googlevideo.com/videoplayback?id=$videoId&itag=251&lang=$lang&n=$n")
+
     private fun playerBody(videoId: String): String {
         val n = playerClients.size
+        formats?.let { custom ->
+            return JSONObject()
+                .put("playabilityStatus", JSONObject().put("status", "OK"))
+                .put("streamingData", JSONObject().put("adaptiveFormats", custom(n, videoId)))
+                .toString()
+        }
         val itag = if (progressive) 18 else 251
         val format = JSONObject()
             .put("itag", itag)
@@ -178,5 +209,59 @@ class YouTubeReresolveTest {
         val (code, body) = get(proxy, "bytes=40000-")
         assertEquals("the progressive format must be found again", 206, code)
         assertArrayEquals(payload.copyOfRange(40000, size), body)
+    }
+
+    @Test
+    fun reresolveKeepsTheAudioTrackTheFirstResolveChose() {
+        // Two language tracks share itag 251. The first resolve picks English (higher bitrate);
+        // the refresh lists German first, with another length.
+        formats = { n, id ->
+            val en = track(id, n, "en", bitrate = 160_000, length = size)
+            val de = track(id, n, "de", bitrate = 140_000, length = size + 5)
+            if (n == 0) JSONArray().put(en).put(de) else JSONArray().put(de).put(en)
+        }
+        serves = { url, hit -> !url.endsWith("n=0") || hit == 1 }
+        val proxy = play("reresolveTrack1")
+        assertEquals(206, get(proxy, "bytes=0-1023").first)
+
+        val (code, body) = get(proxy, "bytes=40000-")
+        assertEquals("the English track must be found again", 206, code)
+        assertArrayEquals(payload.copyOfRange(40000, size), body)
+        assertEquals(1, mediaHits.keys.count { it.contains("lang=en&n=1") })
+    }
+
+    @Test
+    fun redirectFromARequestOlderThanTheReresolveIsDropped() {
+        // The first URL redirects to rr2 once, then refuses; rr2 serves once, then refuses.
+        respond = { url, hit ->
+            when {
+                url.startsWith("https://rr1.") && url.endsWith("n=0") -> if (hit == 1) 302 else 403
+                url.startsWith("https://rr2.") -> if (hit == 1) 206 else 403
+                else -> 206
+            }
+        }
+        val olderWaiting = java.util.concurrent.CountDownLatch(1)
+        val reresolved = java.util.concurrent.CountDownLatch(1)
+        beforeAnswer = { url, _ ->
+            if (url.startsWith("https://rr2.")) {
+                olderWaiting.countDown()
+                reresolved.await(10, java.util.concurrent.TimeUnit.SECONDS)
+            }
+        }
+        val proxy = play("reresolveRedirect1")
+        // The older request follows the redirect and waits there for the rr2 answer.
+        val older = Thread { get(proxy, "bytes=10000-") }
+        older.start()
+        olderWaiting.await(10, java.util.concurrent.TimeUnit.SECONDS)
+        // Meanwhile the first URL is refused and re-resolved.
+        assertEquals(206, get(proxy, "bytes=40000-").first)
+        reresolved.countDown()
+        older.join(10_000)
+
+        val (code, body) = get(proxy, "bytes=20000-")
+        assertEquals(206, code)
+        assertArrayEquals(payload.copyOfRange(20000, size), body)
+        assertEquals("the stale redirect must not be used again", 1, mediaHits.getValue(mediaHits.keys.single { it.startsWith("https://rr2.") }).get())
+        assertEquals("no second re-resolve", 2, playerClients.size)
     }
 }

@@ -2,7 +2,6 @@ package com.peartube.app
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
@@ -337,15 +336,14 @@ class MiniPlayerAndPipUpgradesTest {
                 vaultLocked = true,
             ),
         )
-        // The rooms' nav bar plays it, so a second bar would only duplicate it. Reached by name: CI proof also runs
-        // this file against main, where the nav bar never plays it, and only an assertion failure there proves it.
-        val flag = Boolean::class.javaPrimitiveType
-        val withNavBar = runCatching {
-            Class.forName("com.peartube.app.PipPolicyKt")
-                .getMethod("shouldShowBackgroundAudioBar", flag, VideoDisplayMode::class.java, flag, flag, flag)
-        }.getOrNull()
-        assertNotNull("the floating bar knows when the nav bar plays the video", withNavBar)
-        assertEquals(false, withNavBar!!.invoke(null, true, VideoDisplayMode.BackgroundAudio, false, false, true))
+        // The old policy cannot see the embedded player and leaves the floating copy visible.
+        val policy = Class.forName("com.peartube.app.PipPolicyKt").methods.single { it.name == "shouldShowBackgroundAudioBar" }
+        val visible = if (policy.parameterCount == 4) {
+            shouldShowBackgroundAudioBar(true, VideoDisplayMode.BackgroundAudio)
+        } else {
+            policy.invoke(null, true, VideoDisplayMode.BackgroundAudio, false, false, true) as Boolean
+        }
+        assertFalse("the floating bar duplicates the embedded player", visible)
     }
 
     @Test

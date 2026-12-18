@@ -9,30 +9,27 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Text
-import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
-import androidx.compose.runtime.currentComposer
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.hapticfeedback.HapticFeedback
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
-import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.onAllNodesWithTag
@@ -45,15 +42,22 @@ import com.peartube.app.ActiveVideo
 import com.peartube.app.CastEntryMeta
 import com.peartube.app.CastPlaybackState
 import com.peartube.app.CastSession
-import com.peartube.app.ChromecastStatus
+import com.peartube.app.AppModel
+import com.peartube.app.BottomCompanion
+import com.peartube.app.BottomCompanionTest
+import com.peartube.app.MusicQueue
+import com.peartube.app.ShadowNoEngineBridge
 import com.peartube.app.Entry
-import com.peartube.app.LanTvCastSession
+import com.peartube.app.ExternalImageCache
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.ExecutorCoroutineDispatcher
+import kotlinx.coroutines.cancel
 import com.peartube.app.MusicState
 import com.peartube.app.Room
 import com.peartube.app.TrackItem
 import com.peartube.app.VideoDisplayMode
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertNotNull
+import org.junit.After
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -63,7 +67,6 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import java.io.File
-import java.lang.reflect.Method
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -73,7 +76,8 @@ import kotlin.math.roundToInt
  * Each step is saved as a PNG under build/nav-lift/ at the size of the design's nav-lift-*.png (390 x 330 dp at 2x).
  */
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [29], application = Application::class, qualifiers = "w390dp-h330dp-xhdpi")
+@Config(sdk = [29], application = Application::class, qualifiers = "w390dp-h330dp-xhdpi",
+    shadows = [ShadowNoEngineBridge::class], instrumentedPackages = ["com.peartube.shared"])
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class NavLiftCaptureTest {
     @get:Rule val rule = createEmptyComposeRule()
@@ -82,16 +86,35 @@ class NavLiftCaptureTest {
     private val picks = mutableListOf<Int>()
     private val density = 2f
 
-    /** What the slot shows (a StageView); null shows the four rooms. */
-    private var live by mutableStateOf<Any?>(null)
+    private val previousStyle = NavbarLabState.style
+    private var live by mutableStateOf<BottomCompanion>(BottomCompanion.None)
+    private lateinit var model: AppModel
 
-    private fun show(stage: Any? = null, reducedMotion: Boolean = false) {
+    @After fun dispose() {
+        NavbarLabState.style = previousStyle
+        if (!::model.isInitialized) return
+        model.onCleared()
+        // AppModel.onCleared only unregisters the receiver; release the worker as in LanTvDiscoveryModelTest.
+        fun Any.field(name: String) = javaClass.getDeclaredField(name).apply { isAccessible = true }.get(this)!!
+        (model.field("scope") as CoroutineScope).cancel()
+        (model.worker.field("scope") as CoroutineScope).cancel()
+        (model.worker.field("bridge").field("writerScope") as CoroutineScope).cancel()
+        (model.worker.field("lifecycle") as ExecutorCoroutineDispatcher).close()
+    }
+
+    private fun show(stage: BottomCompanion = BottomCompanion.None, reducedMotion: Boolean = false) {
+        NavbarLabState.style = NavbarStyle.OpticalLoupe
         live = stage
-        val liftCapsule = Lift.method("ui.PearlOrbNavigatorKt", "LiftCapsule")
-        val fusedStage = Lift.method("ui.FusedStageKt", "FusedStage")
-        val rooms = Lift.method("ui.PearlOrbNavigatorKt", "getISLAND_ROOMS").invoke(null) as List<*>
         activity = Robolectric.buildActivity(ComponentActivity::class.java).setup().windowFocusChanged(true).get()
         activity.actionBar?.hide()
+        if (reducedMotion) android.provider.Settings.Global.putFloat(
+            activity.contentResolver, android.provider.Settings.Global.ANIMATOR_DURATION_SCALE, 0f,
+        )
+        File(activity.filesDir, "music-state.json").writeText(MusicQueue.toJson(playingMusic).toString())
+        model = AppModel(activity.application)
+        model.isVideoPlaying.value = true
+        model.videoPositionMs.value = 2_400_000L
+        model.videoDurationMs.value = 10_140_000L
         val recorder = object : HapticFeedback {
             override fun performHapticFeedback(hapticFeedbackType: HapticFeedbackType) {
                 haptics += hapticFeedbackType
@@ -105,36 +128,14 @@ class NavLiftCaptureTest {
                         Text("Your artists", color = Ink, fontSize = 22.sp)
                         repeat(3) { Box(Modifier.fillMaxWidth().height(52.dp).clip(CardShape).background(CardBg)) }
                     }
-                    Row(
-                        modifier = Modifier
-                            .align(Alignment.BottomCenter)
-                            .fillMaxWidth()
-                            .padding(horizontal = 14.dp, vertical = 12.dp)
-                            .height(68.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        val view = live
-                        val slot: @Composable (Modifier) -> Unit = { at ->
-                            if (view != null) fusedStage.compose(view, { _: Boolean -> }, {}, at, true)
-                        }
-                        // LiftCapsule(rooms, current, folded, expanded, rimAccent, onPick, modifier, reducedMotion, stage)
-                        liftCapsule.compose(
-                            rooms,
-                            current,
-                            view != null,
-                            false,
-                            FloatEdge.value.toLong(),
-                            { i: Int ->
-                                picks += i
-                                current = rooms[i]!!.let { it.javaClass.getMethod("getRoom").invoke(it) as Room }
-                            },
-                            Modifier.weight(1f).testTag(CAPSULE),
-                            reducedMotion,
-                            slot,
-                        )
-                        Box(Modifier.size(50.dp).clip(CircleShape).background(CardBg))
-                    }
+                    PearlOrbNavigator(
+                        model, current, false, {}, if (live == BottomCompanion.Music) 80f / 264 else null,
+                        false, live, 0,
+                        { room ->
+                            picks += listOf(Room.Home, Room.Watch, Room.Listen, Room.Search).indexOf(room)
+                            current = room
+                        }, {}, {}, {}, {}, {},
+                    )
                 }
             }
         }
@@ -246,8 +247,9 @@ class NavLiftCaptureTest {
         rule.onNodeWithText("Home").assertIsDisplayed()
         capture("lift-folded")
         // Start near the circle's right edge, not its center.
-        press(Offset(anchor.right - 6 * density - capsule.left, capsule.height / 2))
-        slideTo(roomCenter(1))
+        press(Offset(anchor.right - density - capsule.left, capsule.height / 2))
+        val watch = roomCenter(1)
+        rule.onNodeWithTag(CAPSULE).performTouchInput { moveTo(watch) }
         capture("lift-folded-watch")
         assertKeyCapOver(1)
         rule.onNodeWithTag(CAPSULE).performTouchInput { up() }
@@ -280,25 +282,51 @@ class NavLiftCaptureTest {
         rule.onNodeWithText("Home").assertIsDisplayed()
     }
 
-    /** The slot's view for these sessions: bottomCompanion picks the session as App does, stageView draws it. */
+    @Test fun theNextVideoWithoutArtShowsItsOwnMonogram() {
+        activity = Robolectric.buildActivity(ComponentActivity::class.java).setup().get()
+        val url = "http://127.0.0.1:8174/posters/first.jpg"
+        ExternalImageCache.put(url, Bitmap.createBitmap(8, 8, Bitmap.Config.ARGB_8888).asImageBitmap())
+        var first by mutableStateOf(true)
+        activity.setContent {
+            AlbumSleeve(210, if (first) 1L else 2L, if (first) "A" else "B", artUrl = if (first) url else null)
+        }
+        rule.onNodeWithContentDescription("A").assertIsDisplayed()
+        rule.runOnIdle { first = false }
+        rule.onNodeWithText("B").assertIsDisplayed()
+    }
+
+    @Test fun everyStyleShowsControlsAndProgressForTheActiveSession() {
+        show()
+        data class Case(val session: BottomCompanion, val toggle: String, val close: String, val progress: Float)
+        val cases = listOf(
+            Case(stage(music = playingMusic), "Play", "Stop and close music", 80f / 264),
+            Case(stage(p2p = tvCast), "Pause", "Stop casting", 3000f / 9960),
+            Case(stage(video = film, videoMode = VideoDisplayMode.BackgroundAudio), "Pause", "Stop background audio", 2400f / 10140),
+        )
+        val progress = SemanticsMatcher.keyIsDefined(SemanticsProperties.ProgressBarRangeInfo)
+        for (style in NavbarStyle.entries) {
+            NavbarLabState.style = style
+            live = BottomCompanion.None
+            rule.waitForIdle()
+            assertEquals("$style idle", 0, rule.onAllNodes(progress, useUnmergedTree = true).fetchSemanticsNodes().size)
+            for (case in cases) {
+                live = case.session
+                rule.waitForIdle()
+                rule.onNodeWithContentDescription(case.toggle).assertIsDisplayed()
+                rule.onNodeWithContentDescription(case.close).assertIsDisplayed()
+                val actual = rule.onNode(progress, useUnmergedTree = true).fetchSemanticsNode()
+                    .config[SemanticsProperties.ProgressBarRangeInfo].current
+                assertEquals("$style ${case.close}", case.progress, actual, 0.001f)
+            }
+        }
+    }
+
     private fun stage(
         p2p: CastSession? = null,
         video: ActiveVideo? = null,
         videoMode: VideoDisplayMode = VideoDisplayMode.Closed,
         music: MusicState = MusicState(),
-    ): Any? {
-        val flag = Boolean::class.javaPrimitiveType
-        val pick = Lift.method(
-            "BottomCompanionKt", "bottomCompanion",
-            CastSession::class.java, flag, CastSession::class.java, ChromecastStatus::class.java,
-            LanTvCastSession::class.java, flag, ActiveVideo::class.java, VideoDisplayMode::class.java, MusicState::class.java,
-        )
-        val companion = pick.invoke(null, p2p, false, null, ChromecastStatus(), null, false, video, videoMode, music)
-        val transport = Lift.type("ui.VideoTransport")
-            .getConstructor(flag, flag, Long::class.javaPrimitiveType, Long::class.javaPrimitiveType)
-            .newInstance(true, false, 2_400_000L, 10_140_000L)
-        return Lift.method("ui.FusedStageKt", "stageView").invoke(null, companion, music, transport)
-    }
+    ) = BottomCompanionTest().companion(p2p = p2p, video = video, videoMode = videoMode, music = music)
 
     private val track = TrackItem(
         entry = Entry(key = "t1", id = "album:ok:01", title = "Karma Police", size = 1L, sha256 = "sha", local = true, streamUrl = ""),
@@ -331,36 +359,6 @@ class NavLiftCaptureTest {
     private val film = ActiveVideo(
         entry = Entry(key = "v1", id = "local:interstellar", title = "Interstellar", size = 1L, sha256 = "sha", local = true, streamUrl = ""),
     )
-
-    /**
-     * This PR's bar parts, reached by name: CI proof also runs this file against main, where they are missing, and
-     * only an assertion failure there proves the change.
-     */
-    private object Lift {
-        fun type(name: String): Class<*> {
-            val found = runCatching { Class.forName("com.peartube.app.$name") }.getOrNull()
-            assertNotNull("the app has $name", found)
-            return found!!
-        }
-
-        /** [name] in [owner]; with no [params], the one method of that name (or its value-class mangled form). */
-        fun method(owner: String, name: String, vararg params: Class<*>?): Method {
-            val found = runCatching {
-                val type = Class.forName("com.peartube.app.$owner")
-                if (params.isNotEmpty()) type.getDeclaredMethod(name, *params)
-                else type.declaredMethods.single { it.name == name || (it.name.startsWith("$name-") && '$' !in it.name) }
-            }.getOrNull()
-            assertNotNull("the app has $owner.$name", found)
-            return found!!.apply { isAccessible = true }
-        }
-    }
-
-    /** Calls a composable found by [Lift.method] with its declared [args]; the compiler's flags after the composer are 0. */
-    @Composable
-    private fun Method.compose(vararg args: Any?) {
-        val flags = Array<Any?>(parameterCount - args.size - 1) { 0 }
-        invoke(null, *args, currentComposer, *flags)
-    }
 
     private companion object {
         const val CAPSULE = "nav.capsule"

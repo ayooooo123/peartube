@@ -20,6 +20,9 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.progressSemantics
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -154,7 +157,6 @@ fun PearlOrbNavigator(
             current = current,
             expanded = expanded,
             onExpandedChange = onExpandedChange,
-            musicProgress = musicProgress,
             menuBadgeActive = menuBadgeActive,
             companion = companion,
             peerCount = peerCount,
@@ -171,7 +173,6 @@ fun PearlOrbNavigator(
             current = current,
             expanded = expanded,
             onExpandedChange = onExpandedChange,
-            musicProgress = musicProgress,
             menuBadgeActive = menuBadgeActive,
             companion = companion,
             peerCount = peerCount,
@@ -294,7 +295,7 @@ private fun OpticalLoupeNavigator(
                         onExpandedChange(false)
                         onSelect(ISLAND_ROOMS[idx].room)
                     },
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier.weight(1f).testTag("nav.capsule"),
                 ) { stageModifier ->
                     CompanionStage(model = model, companion = companion, onOpenMusicFull = onOpenMusicFull, modifier = stageModifier)
                 }
@@ -429,34 +430,35 @@ internal fun LiftCapsule(
                 .cardSurface(capsuleShape)
                 .border(StrokeHairline, rimAccent, capsuleShape)
                 .pointerInput(drag, lensHitZonePx) {
-                    // The drag starts once the thumb crossed the touch slop, so a press on the circle's edge arrives
-                    // up to one slop past it.
-                    val foldZonePx = lensHitZonePx + viewConfiguration.touchSlop
-                    detectHorizontalDragGestures(
-                        onDragStart = { start ->
-                            val live = latestFolded && !latestUnfurled
-                            drag.start(start.x, accepted = !live || start.x <= foldZonePx)
-                        },
-                        onDragEnd = {
-                            drag.end()?.let { latestPickRoom(it) }
-                            scrubIndex = null
-                            dragLensPx = null
-                        },
-                        onDragCancel = {
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false)
+                        if (latestFolded && !latestUnfurled && down.position.x > lensHitZonePx) return@awaitEachGesture
+                        drag.start(down.position.x, accepted = true)
+                        try {
+                            while (true) {
+                                val change = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
+                                if (change.isConsumed) break
+                                if (!change.pressed) {
+                                    drag.end()?.let {
+                                        change.consume()
+                                        latestPickRoom(it)
+                                    }
+                                    break
+                                }
+                                val entered = drag.move(change.position.x, latestWidth.toFloat())
+                                val room = drag.room ?: continue
+                                change.consume()
+                                if (latestFolded && !latestUnfurled) loupeUnfurled = true
+                                scrubIndex = room
+                                dragLensPx = drag.lensLeft
+                                if (entered) haptics.performHapticFeedback(HapticFeedbackType.SegmentTick)
+                            }
+                        } finally {
                             drag.cancel()
                             scrubIndex = null
                             dragLensPx = null
-                        },
-                        onHorizontalDrag = { change, _ ->
-                            val entered = drag.move(change.position.x, latestWidth.toFloat())
-                            val room = drag.room ?: return@detectHorizontalDragGestures
-                            change.consume()
-                            if (latestFolded && !latestUnfurled) loupeUnfurled = true
-                            scrubIndex = room
-                            dragLensPx = drag.lensLeft
-                            if (entered) haptics.performHapticFeedback(HapticFeedbackType.SegmentTick)
-                        },
-                    )
+                        }
+                    }
                 },
         ) {
             if (showFullRooms) {
@@ -685,7 +687,6 @@ private fun HiFiMonolithNavigator(
     current: Room,
     expanded: Boolean,
     onExpandedChange: (Boolean) -> Unit,
-    musicProgress: Float?,
     menuBadgeActive: Boolean,
     companion: BottomCompanion,
     peerCount: Int,
@@ -732,7 +733,9 @@ private fun HiFiMonolithNavigator(
         label = "monolithScrim",
     )
     val monolithShape = RoundedCornerShape(26.dp)
-    val liveProgress = musicProgress ?: 0f
+    val liveProgress = if (companion == BottomCompanion.Music) {
+        stageView(companion, musicState, VideoTransport())?.progress ?: 0f
+    } else 0f
     val displayFraction = if (scrubbingGroove) scrubFraction else liveProgress
     val durationMs = musicState.durationMs ?: 0L
 
@@ -857,40 +860,13 @@ private fun HiFiMonolithNavigator(
                             model = model,
                             companion = companion,
                             onOpenMusicFull = onOpenMusicFull,
-                            showBottomBar = companion is BottomCompanion.SoundOnlyVideo,
+                            showBottomBar = companion != BottomCompanion.Music,
                             modifier = Modifier.fillMaxSize(),
                         )
                     }
 
-                    if (companion is BottomCompanion.SoundOnlyVideo) {
+                    if (companion != BottomCompanion.Music) {
                         Spacer(Modifier.height(10.dp))
-                    } else if (companion is BottomCompanion.Cast) {
-                        val filled = castProgress(companion)
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(10.dp)
-                                .padding(horizontal = 12.dp),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(2.dp)
-                                    .clip(PillShape)
-                                    .background(Accent.copy(alpha = 0.22f)),
-                            ) {
-                                if (filled > 0f) {
-                                    Box(
-                                        modifier = Modifier
-                                            .fillMaxHeight()
-                                            .fillMaxWidth(filled)
-                                            .clip(PillShape)
-                                            .background(Accent),
-                                    )
-                                }
-                            }
-                        }
                     } else {
                         // SIGNATURE INTERACTION: Illuminated Center Progress Groove
                         // Comfortable 18dp resting touch strip (visual 2dp groove) swells to 26dp while scrubbing!
@@ -903,6 +879,7 @@ private fun HiFiMonolithNavigator(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .height(grooveHeight)
+                                .progressSemantics(displayFraction)
                                 .padding(horizontal = 12.dp)
                                 .onSizeChanged { if (it.width > 0) grooveWidthPx = it.width }
                                 .pointerInput(durationMs) {
@@ -1060,21 +1037,8 @@ private fun HiFiMonolithNavigator(
                             .tactilePress { mediaTucked = false },
                         contentAlignment = Alignment.Center,
                     ) {
-                        val track = musicState.currentTrack
-                        if (hasCast) {
-                            Icon(CastConnectedIcon, null, tint = Accent, modifier = Modifier.size(20.dp))
-                        } else if (track != null) {
-                            AlbumSleeve(
-                                hue = track.hue,
-                                seed = track.seed,
-                                monogramText = track.monogramText,
-                                artist = track.artist,
-                                albumName = track.album.ifBlank { track.title },
-                                artUrl = track.artUrl.takeIf { it.isNotBlank() },
-                                cornerRadius = 18.dp,
-                                fontSize = 10.sp,
-                                modifier = Modifier.size(34.dp),
-                            )
+                        stageView(companion, musicState, VideoTransport())?.let {
+                            StageArtTile(it.art, 34.dp, 18.dp, 10.sp)
                         }
                     }
                 }
@@ -1110,7 +1074,6 @@ private fun KineticPendulumNavigator(
     current: Room,
     expanded: Boolean,
     onExpandedChange: (Boolean) -> Unit,
-    musicProgress: Float?,
     menuBadgeActive: Boolean,
     companion: BottomCompanion,
     peerCount: Int,
@@ -1121,7 +1084,6 @@ private fun KineticPendulumNavigator(
     onOpenSettings: () -> Unit,
     onHeightChanged: (Int) -> Unit,
 ) {
-    val musicState by model.musicState.collectAsState()
     val hasCast = companion is BottomCompanion.Cast
     val onRight = NavbarLabState.pendulumOnRight
 
@@ -1286,14 +1248,6 @@ private fun KineticPendulumNavigator(
                 }
             } else {
                 // Playing or casting state: Asymmetric Jewel + compact Ribbon (~72% max width)
-                val videoPlaying by model.isVideoPlaying.collectAsState()
-                val videoBuffering by model.videoBuffering.collectAsState()
-                val stage = stageView(companion, musicState, VideoTransport(videoPlaying, videoBuffering))
-                val openCompanion = when (companion) {
-                    is BottomCompanion.Cast -> onOpenCast
-                    is BottomCompanion.SoundOnlyVideo -> model::expandVideo
-                    BottomCompanion.Music, BottomCompanion.None -> onOpenMusicFull
-                }
                 Row(
                     modifier = Modifier
                         .widthIn(max = 290.dp)
@@ -1330,66 +1284,7 @@ private fun KineticPendulumNavigator(
                         )
                     }
 
-                    // Cast badge or Art Jewel with 360-degree violet progress ring
-                    Box(
-                        modifier = Modifier
-                            .size(42.dp)
-                            .tactilePress { openCompanion() },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        if (stage != null) {
-                            val round = stage.art !is StageArt.Glyph
-                            StageArtTile(stage.art, size = 34.dp, cornerRadius = if (round) 18.dp else 8.dp, fontSize = 10.sp)
-                            val prog = musicProgress ?: 0f
-                            if (prog > 0f) {
-                                Canvas(modifier = Modifier.fillMaxSize()) {
-                                    val sw = 2.dp.toPx()
-                                    drawArc(
-                                        color = BrandHover,
-                                        startAngle = -90f,
-                                        sweepAngle = 360f * prog.coerceIn(0.03f, 1f),
-                                        useCenter = false,
-                                        topLeft = Offset(sw / 2f, sw / 2f),
-                                        size = Size(size.width - sw, size.height - sw),
-                                        style = Stroke(width = sw, cap = StrokeCap.Round),
-                                    )
-                                }
-                            }
-                        }
-                    }
-
-                    // Compact title ribbon + Play/Pause
-                    Column(
-                        modifier = Modifier
-                            .weight(1f)
-                            .clickable { openCompanion() },
-                    ) {
-                        Text(
-                            text = stage?.title.orEmpty(),
-                            color = Ink,
-                            fontSize = 12.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        Text(
-                            text = stage?.subtitle.orEmpty(),
-                            color = stage?.subtitleColor ?: Dim,
-                            fontSize = 10.5.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    if (stage != null) {
-                        CompactCinemaIcon(
-                            icon = if (stage.playing) PauseIcon else PlayIcon,
-                            description = if (stage.playing) "Pause" else "Play",
-                            tint = Pearl,
-                            size = 34.dp,
-                            iconSize = 19.dp,
-                            onClick = { model.toggleStage(companion, stage.playing) },
-                        )
-                    }
+                    CompanionStage(model, companion, onOpenMusicFull, Modifier.weight(1f).fillMaxHeight())
                 }
             }
         }

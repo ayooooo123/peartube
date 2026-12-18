@@ -9,26 +9,8 @@ import org.junit.Test
  * player, or none (the four rooms).
  */
 class BottomCompanionTest {
-    /**
-     * Loaded by name: CI proof runs this file against the base revision too, where the reducer is missing,
-     * and only an assertion failure there proves the regression.
-     */
-    private val reducer = runCatching {
-        Class.forName("com.peartube.app.BottomCompanionKt").getMethod(
-            "bottomCompanion",
-            CastSession::class.java,
-            Boolean::class.javaPrimitiveType,
-            CastSession::class.java,
-            ChromecastStatus::class.java,
-            LanTvCastSession::class.java,
-            Boolean::class.javaPrimitiveType,
-            ActiveVideo::class.java,
-            VideoDisplayMode::class.java,
-            MusicState::class.java,
-        )
-    }.getOrNull()
-
-    private fun companion(
+    // Run the same inputs against the original music/cast reducer or its video-aware successor.
+    internal fun companion(
         p2p: CastSession? = null,
         reconnecting: Boolean = false,
         last: CastSession? = null,
@@ -38,9 +20,15 @@ class BottomCompanionTest {
         video: ActiveVideo? = null,
         videoMode: VideoDisplayMode = VideoDisplayMode.Closed,
         music: MusicState = MusicState(),
-    ): Any {
+    ): BottomCompanion {
+        val reducer = runCatching { Class.forName("com.peartube.app.BottomCompanionKt") }.getOrNull()
+            ?.methods?.singleOrNull { it.name == "bottomCompanion" }
         assertNotNull("the bottom bar decides its live companion in one place", reducer)
-        return reducer!!.invoke(null, p2p, reconnecting, last, chromecast, lan, lanUnreachable, video, videoMode, music)!!
+        val common = arrayOf(p2p, reconnecting, last, chromecast, lan, lanUnreachable)
+        return when (reducer!!.parameterCount) {
+            7 -> reducer.invoke(null, *common, music)
+            else -> reducer.invoke(null, *common, video, videoMode, music)
+        } as BottomCompanion
     }
 
     private fun kind(companion: Any): String = companion.javaClass.simpleName

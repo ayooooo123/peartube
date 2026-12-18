@@ -17,6 +17,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.runBlocking
 
 /**
  * Lightweight loopback-only (127.0.0.1) HTTP Range proxy that bridges HTTPS audio streams
@@ -26,14 +27,18 @@ import java.util.concurrent.atomic.AtomicLong
  */
 internal object LocalStreamProxy {
     private data class Target(
-        val url: String = "",
+        @Volatile var url: String = "",
         val userAgent: String = "",
         val localFile: File? = null,
-        @Volatile var resolvedUrl: String = "",
+        /** Last redirect, tagged with the [url] it was reached from. */
+        @Volatile var redirect: Pair<String, String>? = null,
         @Volatile var contentLength: Long = -1L,
         @Volatile var contentType: String = "audio/mp4",
         @Volatile var touchedAt: Long = 0L,
-    )
+    ) {
+        /** Outcome of the one re-resolve for each refused URL; guarded by the target's monitor. */
+        val refreshes = HashMap<String, Boolean>()
+    }
 
     private const val UPSTREAM_CHUNK_BYTES = 1024L * 1024L // 1 MiB chunks avoid upstream throttling
     private const val MAX_TARGETS = 32
@@ -345,7 +350,8 @@ internal object LocalStreamProxy {
     ) {
         var conn: HttpURLConnection? = null
         try {
-            conn = openUpstream(target, range)
+            val up = openUpstream(target, range)
+            conn = up.conn
             val code = conn.responseCode
             if (code != 206 && code != 200) {
                 writeUpstreamFailure(output, code)
@@ -356,16 +362,12 @@ internal object LocalStreamProxy {
                 return
             }
             val ct = conn.contentType?.substringBefore(';')?.trim().orEmpty().ifBlank { target.contentType }
-            target.contentType = ct
             val cr = conn.getHeaderField("Content-Range").orEmpty()
             val cl = conn.contentLengthLong
-            if (code == 206) {
-                val parsedTotal = AudioStreamCache.parseTotalFromContentRange(cr)
-                if (parsedTotal != null && parsedTotal > 0L) {
-                    target.contentLength = parsedTotal
-                }
-            } else if (cl > 0L) {
-                target.contentLength = cl
+            val total = if (code == 206) AudioStreamCache.parseTotalFromContentRange(cr) else cl
+            publish(target, up.origin) {
+                target.contentType = ct
+                if (total != null && total > 0L) target.contentLength = total
             }
             val statusText = if (code == 206) "Partial Content" else "OK"
             val sb = StringBuilder()
@@ -413,27 +415,19 @@ internal object LocalStreamProxy {
         var conn: HttpURLConnection? = null
         var lastStatus = 502
         try {
-            conn = openUpstream(target, "bytes=0-1023")
+            val up = openUpstream(target, "bytes=0-1023")
+            conn = up.conn
             val code = conn.responseCode
             lastStatus = code
             val ct = conn.contentType?.substringBefore(';')?.trim()
-            if (!ct.isNullOrBlank()) {
-                target.contentType = ct
+            val total = when (code) {
+                206 -> AudioStreamCache.parseTotalFromContentRange(conn.getHeaderField("Content-Range").orEmpty())
+                200 -> conn.contentLengthLong
+                else -> null
             }
-            if (code == 206) {
-                val cr = conn.getHeaderField("Content-Range").orEmpty()
-                val slash = cr.lastIndexOf('/')
-                if (slash > 0) {
-                    val parsedTotal = cr.substring(slash + 1).trim().toLongOrNull()
-                    if (parsedTotal != null && parsedTotal > 0L) {
-                        target.contentLength = parsedTotal
-                    }
-                }
-            } else if (code == 200) {
-                val cl = conn.contentLengthLong
-                if (cl > 0L) {
-                    target.contentLength = cl
-                }
+            publish(target, up.origin) {
+                if (!ct.isNullOrBlank()) target.contentType = ct
+                if (total != null && total > 0L) target.contentLength = total
             }
             runCatching { conn.inputStream.close() }
         } catch (_: Exception) {
@@ -448,17 +442,18 @@ internal object LocalStreamProxy {
         if (lastStatus == 200 || lastStatus == 416) {
             var headConn: HttpURLConnection? = null
             try {
-                headConn = openUpstream(target, range = null, initialMethod = "HEAD")
+                val up = openUpstream(target, range = null, initialMethod = "HEAD")
+                headConn = up.conn
                 val headCode = headConn.responseCode
                 lastStatus = headCode
                 if (headCode in 200..299) {
                     val ct = headConn.contentType?.substringBefore(';')?.trim()
-                    if (!ct.isNullOrBlank()) target.contentType = ct
                     val cl = headConn.contentLengthLong
-                    if (cl > 0L) {
-                        target.contentLength = cl
-                        return 200
+                    publish(target, up.origin) {
+                        if (!ct.isNullOrBlank()) target.contentType = ct
+                        if (cl > 0L) target.contentLength = cl
                     }
+                    if (cl > 0L) return 200
                 }
             } catch (_: Exception) {
                 return 502
@@ -479,7 +474,7 @@ internal object LocalStreamProxy {
     ) {
         var conn: HttpURLConnection? = null
         try {
-            conn = openUpstream(target, "bytes=$start-$spanEnd")
+            conn = openUpstream(target, "bytes=$start-$spanEnd").conn
             val code = conn.responseCode
             if (code == 200) {
                 if (start > 0L) {
@@ -549,17 +544,18 @@ internal object LocalStreamProxy {
     ) {
         var conn: HttpURLConnection? = null
         try {
-            conn = openUpstream(target, rangeHeader)
+            val up = openUpstream(target, rangeHeader)
+            conn = up.conn
             val code = conn.responseCode
             if (code !in 200..299) {
                 writeSimpleStatus(output, 502, "Bad Gateway")
                 return
             }
             val ct = conn.contentType?.substringBefore(';')?.trim().orEmpty().ifBlank { target.contentType }
-            target.contentType = ct
             val cl = conn.contentLengthLong
-            if (code == 200 && cl > 0L && target.contentLength <= 0L) {
-                target.contentLength = cl
+            publish(target, up.origin) {
+                target.contentType = ct
+                if (code == 200 && cl > 0L && target.contentLength <= 0L) target.contentLength = cl
             }
             val cr = conn.getHeaderField("Content-Range")
             val statusText = if (code == 206) "Partial Content" else "OK"
@@ -591,8 +587,77 @@ internal object LocalStreamProxy {
         }
     }
 
-    private fun openUpstream(target: Target, range: String?, initialMethod: String = "GET"): HttpURLConnection {
-        var currentUrl = target.resolvedUrl.ifBlank { target.url }
+    /**
+     * Signed googlevideo URLs can be refused (403/410) long before they expire. Re-resolve the
+     * same format once and retry; a second refusal reaches the player with its status.
+     */
+    private fun openUpstream(target: Target, range: String?, initialMethod: String = "GET"): Upstream {
+        val used = target.url
+        val conn = openUpstreamOnce(target, used, range, initialMethod)
+        val code = conn.responseCode
+        if ((code != 403 && code != 410) || !URL(used).host.endsWith(".googlevideo.com", ignoreCase = true)) {
+            return Upstream(conn, used)
+        }
+        if (!refreshTarget(target, used)) return Upstream(conn, used)
+        runCatching { conn.disconnect() }
+        val fresh = target.url
+        return Upstream(openUpstreamOnce(target, fresh, range, initialMethod), fresh)
+    }
+
+    /** An upstream response and the target URL it was requested from. */
+    private class Upstream(val conn: HttpURLConnection, val origin: String)
+
+    /**
+     * Runs [write] only while [origin] is still the target's URL, so a request that started
+     * before a re-resolve cannot put the old URL's redirect or metadata back.
+     */
+    private inline fun publish(target: Target, origin: String, write: () -> Unit) = synchronized(target) {
+        if (target.url == origin) write()
+    }
+
+    /**
+     * True when [target] now has a URL other than [refused]. Each refused URL is re-resolved once:
+     * every request refused on it, concurrent or later, reuses that outcome, success or failure.
+     */
+    private fun refreshTarget(target: Target, refused: String): Boolean = synchronized(target) {
+        target.refreshes.getOrPut(refused) {
+            val fresh = runCatching {
+                runBlocking { ExternalDiscoveryApi.refreshYouTubeAudioUrl(refused) }
+            }.getOrNull()
+            // The listed length may be missing, so the fresh URL's own 206 decides. Another
+            // length means other bytes; offsets the player already holds would be wrong.
+            val total = fresh?.let { rangeTotal(target, it) }
+            if (fresh == null || total == null || (target.contentLength > 0L && total != target.contentLength)) {
+                false
+            } else {
+                target.url = fresh
+                target.redirect = null
+                target.contentLength = total
+                true
+            }
+        }
+    }
+
+    /** Total length from [url]'s own 206 `Content-Range`; null when it serves none. */
+    private fun rangeTotal(target: Target, url: String): Long? {
+        val conn = runCatching { openUpstreamOnce(target, url, "bytes=0-0", "GET") }.getOrNull() ?: return null
+        return try {
+            if (conn.responseCode != 206) {
+                null
+            } else {
+                AudioStreamCache.parseTotalFromContentRange(conn.getHeaderField("Content-Range").orEmpty())
+                    ?.takeIf { it > 0L }
+            }
+        } catch (_: Exception) {
+            null
+        } finally {
+            runCatching { conn.inputStream.close() }
+            runCatching { conn.disconnect() }
+        }
+    }
+
+    private fun openUpstreamOnce(target: Target, origin: String, range: String?, initialMethod: String): HttpURLConnection {
+        var currentUrl = target.redirect?.takeIf { it.first == origin }?.second ?: origin
         var method = initialMethod
         var redirects = 0
         while (true) {
@@ -620,8 +685,9 @@ internal object LocalStreamProxy {
                 code == 307 ||
                 code == 308
             if (!isRedirect || redirects >= MAX_REDIRECTS) {
-                if (code in 200..299 && currentUrl != target.url) {
-                    target.resolvedUrl = currentUrl
+                if (code in 200..299 && currentUrl != origin) {
+                    val reached = currentUrl
+                    publish(target, origin) { target.redirect = origin to reached }
                 }
                 return conn
             }

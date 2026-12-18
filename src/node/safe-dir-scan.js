@@ -243,7 +243,8 @@ export function createDirScanner(overrides = {}) {
     return { available: true, entries: out }
   }
 
-  function scanDbDir(storage) {
+  // `logBytes` are RocksDB's info logs (`LOG`, `LOG.old.*`), also counted in `otherBytes`.
+  function scanDbDir(storage, store = 'corestore') {
     const stats = {
       available: false,
       totalBytes: 0,
@@ -254,7 +255,9 @@ export function createDirScanner(overrides = {}) {
       walBytes: 0,
       walCount: 0,
       otherBytes: 0,
-      otherCount: 0
+      otherCount: 0,
+      logBytes: 0,
+      logCount: 0
     }
     if (!checkProcFdSupport()) return stats
     stats.available = true
@@ -265,7 +268,7 @@ export function createDirScanner(overrides = {}) {
     let corestoreFd = null
     let dbFd = null
     try {
-      const cs = openChildDirFd(storageOpened.fd, 'corestore')
+      const cs = openChildDirFd(storageOpened.fd, store)
       if (cs.fd === null) return stats
       corestoreFd = cs.fd
       const db = openChildDirFd(corestoreFd, 'db')
@@ -291,6 +294,10 @@ export function createDirScanner(overrides = {}) {
         } else {
           stats.otherBytes += size
           stats.otherCount++
+          if (ent.name === 'LOG' || ent.name.startsWith('LOG.old.')) {
+            stats.logBytes += size
+            stats.logCount++
+          }
         }
       }
     } finally {

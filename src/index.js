@@ -493,6 +493,7 @@ async function openNode(
     rotateEpoch,
     setAllowedPeers: ctx.net.setAllowedPeers,
     clearCache: ctx.blobs.clearCache,
+    removeSavedMedia: ctx.blobs.removeSavedMedia,
     setCacheMaxBytes: ctx.blobs.setCacheMaxBytes,
     enforceCacheCeiling: ctx.blobs.enforceCacheCeiling,
     gcStorage: ctx.blobs.gcStorage,

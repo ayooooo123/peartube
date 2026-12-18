@@ -194,6 +194,14 @@ export function createNodeMethods({
       update()
       return res
     },
+    // Local only: never unpublishes. See blobs.removeSavedMedia.
+    removeSavedMedia: async ({ include = [] } = {}) => {
+      const res = await (await current()).removeSavedMedia({
+        include: Array.isArray(include) ? include.filter((k) => typeof k === 'string') : []
+      })
+      update()
+      return res
+    },
     clearCache: async ({ key = null } = {}) => {
       const n = await current()
       const res = await n.clearCache(key)
@@ -216,7 +224,15 @@ export function createNodeMethods({
       return res
     },
     pins: async () => (await current()).pins(),
-    storageBreakdown: async () => (await current()).storageBreakdown(getStorageContext?.() || {}),
+    // Staged files the library also holds in full count as copies. While an import runs they count as plain
+    // downloads: stagedCopies refuses to read the folder then.
+    storageBreakdown: async () => {
+      const n = await current()
+      const stagedCopies = await getPeerApi()
+        ?.state?.mirror?.stagedCopies?.()
+        .catch((err) => (err?.message?.startsWith('An import is running') ? null : Promise.reject(err)))
+      return n.storageBreakdown({ ...getStorageContext?.(), stagedCopies })
+    },
     setCacheMax: async ({ maxBytes = 0 } = {}) => {
       const cacheMaxBytes = (await current()).setCacheMaxBytes(maxBytes)
       getPeerApi()

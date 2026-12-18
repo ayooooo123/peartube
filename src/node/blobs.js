@@ -14,6 +14,8 @@ import { unwrapVideoKey, wrapVideoKey } from '../mnemonic.js'
 import { logger } from '#logger'
 import { readJsonState, writeJsonState } from '../state-file.js'
 import { collectKnownSystemDiscs } from './storage-breakdown.js'
+import { pruneInfoLogs } from './corestore-open.js'
+import { purgeCacheStores } from './store-registry.js'
 import { isStreamableAnnounce } from './catalog.js'
 import {
   BLOB_BLOCK_SIZE,
@@ -928,7 +930,7 @@ export async function createBlobs(ctx) {
     const c = ctx.storage.store.get({ key: b4a.from(hex, 'hex'), active: false })
     try {
       await c.ready()
-      if (c.writable && c.length > 0) {
+      if (c.writable && c.length > 0 && c.contiguousLength > 0) {
         registerOwned(hex, { length: c.length, byteLength: c.byteLength })
         ctx.net?.announceContent?.(hex)
         return true
@@ -971,7 +973,8 @@ export async function createBlobs(ctx) {
           const c = ctx.storage.store.get({ key: b4a.from(hex, 'hex') })
           try {
             await c.ready()
-            if (c.writable && c.length > 0) {
+            // A released file (removeSavedMedia) keeps its length but holds no blocks here.
+            if (c.writable && c.length > 0 && c.contiguousLength > 0) {
               registerOwned(hex, { length: c.length, byteLength: c.byteLength })
             }
           } finally {
@@ -1413,10 +1416,15 @@ export async function createBlobs(ctx) {
   // `.blob` files go here, never while a film streams: the copy would compete with its reads on an SD card.
   // The copy is one RocksDB job of minutes on an SD card, so it has its own lane, never `gcQueue`: a clear meanwhile
   // (a cast starting on a full disk) skips its compaction, which RocksDB would hold behind the copy, and one runs after.
+  // `now` is Clear Cache, which a phone runs too. The copy is one RocksDB call, a suspend waits for it, and the host
+  // gives a suspending app 5 s, so a phone copies at most SUSPENDABLE_COPY_BYTES of saved media; the dead space it
+  // leaves shows in the storage breakdown.
+  const SUSPENDABLE_COPY_BYTES = 256 * 1024 * 1024
   let blobCopy = null
   let compactAfterCopy = false
-  function reclaimBlobGarbage() {
+  function reclaimBlobGarbage({ now = false } = {}) {
     if (
+      !(now || ctx.storage.copiesBlobGarbage) ||
       !ctx.storage.reclaimBlobGarbage ||
       ctx.life.closing ||
       allStreamingHexes().size > 0 ||
@@ -1424,8 +1432,10 @@ export async function createBlobs(ctx) {
     ) {
       return Promise.resolve()
     }
+    const maxCopyBytes =
+      isWorklet && ctx.opts.suspendable !== false ? SUSPENDABLE_COPY_BYTES : Infinity
     blobCopy ||= ctx.storage
-      .reclaimBlobGarbage()
+      .reclaimBlobGarbage({ maxCopyBytes })
       .catch((err) => {
         logger.warn('blob garbage pass failed:', err?.message || err)
       })
@@ -1438,12 +1448,18 @@ export async function createBlobs(ctx) {
     return blobCopy
   }
 
+  async function reclaimDeadBlobSpace() {
+    const beforeBytes = dbDiskBytes()
+    await reclaimBlobGarbage({ now: true })
+    return Math.max(0, beforeBytes - dbDiskBytes())
+  }
+
   // A clear only asks for the copy, so a clear someone waits on frees the wholly dead files and returns; the copy
   // runs after a quiet minute.
   const BLOB_GARBAGE_IDLE_MS = 60_000
   let blobGarbageTimer = null
   function deferBlobGarbagePass() {
-    if (!ctx.storage.reclaimBlobGarbage || blobGarbageTimer || ctx.life.closing) return
+    if (!ctx.storage.copiesBlobGarbage || blobGarbageTimer || ctx.life.closing) return
     blobGarbageTimer = setTimeout(() => {
       blobGarbageTimer = null
       if (allStreamingHexes().size > 0 || pairingActive()) return deferBlobGarbagePass()
@@ -2017,7 +2033,7 @@ export async function createBlobs(ctx) {
     return cacheMaxBytes
   }
 
-  async function clearCache(key = null, { keepBlobsHex = null } = {}) {
+  async function clearCache(key = null, { keepBlobsHex = null, copyBlobs = true } = {}) {
     if (key) {
       const entry = await ctx.catalog.findEntry(key)
       if (!entry?.blobs || !entry?.blob || isOwnedBlob(entry.blobs) || isHeld(entry.blobs))
@@ -2163,9 +2179,63 @@ export async function createBlobs(ctx) {
       clearedBytes += await clearBlobHex(hex).catch(() => 0)
     }
     const { reclaimedBytes } = await gcStorage({ full: true })
-    const metaReclaimed = ctx.meta?.clearCaches?.() || 0
+    // The compaction frees only wholly dead `.blob` files. A file that also holds saved media keeps its dead bytes
+    // until its live blobs are copied out: 213 MB of a Pixel 5a's 268 MB file, 846 MB on a Pixel 9. A cast on a
+    // nearly full disk waits on its clear and has no room for the copy, so it passes `copyBlobs: false`.
+    const copiedOut = copyBlobs ? await reclaimDeadBlobSpace() : 0
+    // Local-db writes pin the WAL files after them until that column family flushes.
+    await ctx.localDb?.flush?.().catch((err) => {
+      logger.debug('blobs clear local-db flush failed:', err?.message || err)
+    })
+    const logBytes =
+      pruneInfoLogs(dbDir, { keep: 0 }) + pruneInfoLogs(join(storage, 'account-store', 'db'), { keep: 0 })
+    const metaReclaimed = (ctx.meta?.clearCaches?.() || 0) + purgeCacheStores(storage)
     ctx.update()
-    return { clearedBytes, reclaimedBytes: reclaimedBytes + metaReclaimed }
+    return { clearedBytes, reclaimedBytes: reclaimedBytes + copiedOut + logBytes + metaReclaimed }
+  }
+
+  // Remove all saved media, on this device only: every pin and kept copy goes back to the cache, then Clear Cache
+  // frees it. The library is not touched (no channel op), so each entry stays listed everywhere and fetches again on
+  // play. Files this channel published are kept: this device may hold their only copy, so each one is cleared only
+  // when its key is in `include` (the user ticked it). The rest come back as `onlyCopy`.
+  async function removeSavedMedia({ include = [] } = {}) {
+    const ticked = new Set(include)
+    for (const key of [...pins.keys()]) await pin(key, false)
+    for (const hex of [...kept]) await keepCopy(hex, false)
+    const onlyCopy = []
+    let released = 0
+    for (const row of await ctx.catalog.search(null)) {
+      if (!row.local) continue
+      const hex = (await ctx.catalog.findEntry(row.key))?.blobs
+      if (!hex || !ownedBlobs.has(hex) || slotSet.has(hex)) continue
+      if (!ticked.has(row.key)) {
+        onlyCopy.push({ key: row.key, title: row.title, bytes: row.size || 0 })
+        continue
+      }
+      released += await releaseOwned(hex)
+    }
+    const { clearedBytes, reclaimedBytes } = await clearCache(null)
+    return { onlyCopy, clearedBytes: clearedBytes + released, reclaimedBytes }
+  }
+
+  // Frees this device's blocks of a file it published, and stops treating the file as held here. The core keeps its
+  // length and key, so peers' copies still verify, and the entry plays again from them.
+  async function releaseOwned(hex) {
+    const meta = ownedBlobs.get(hex)
+    await withHexGate(hex, async () => {
+      const c = ctx.storage.store.get({ key: b4a.from(hex, 'hex'), active: false })
+      try {
+        await c.ready()
+        if (c.length > 0) await c.clear(0, c.length)
+      } finally {
+        await c.close().catch((err) => {
+          logger.debug('blobs release close failed:', err?.message || err)
+        })
+      }
+    })
+    await dropOwned(hex)
+    ctx.update()
+    return meta?.byteLength || 0
   }
 
   // Mints a dedicated 512 KiB-piece Hypercore per video (`blockOffset: 0`) and closes the write session at rest so Corestore wakes it lazily on demand.
@@ -3121,6 +3191,7 @@ export async function createBlobs(ctx) {
     enforceCacheCeiling,
     setCacheMaxBytes,
     clearCache,
+    removeSavedMedia,
     put,
     dropStore,
     publish,

@@ -55,7 +55,7 @@ export async function createStorage(ctx, { open = openCorestore } = {}) {
   // `.blob` files, garbage or not. Blocks are immutable: on the Pi TV receiver this copied 11.8 GB of blobs in 2.7 h to
   // reclaim nothing, 4x the download, while a cast stalled on the SD card. A TV receiver copies nothing in compactions;
   // reclaimBlobGarbage() frees partly dead files instead. That copy takes minutes and a suspend waits for it, so a
-  // node the host suspends (a phone) keeps the default.
+  // node the host suspends (a phone) keeps the default, and copies only on Clear Cache, bounded by `maxCopyBytes`.
   const copiesBlobGarbage = isWorklet && ctx.opts.suspendable === false
   const storageOpts = isWorklet
     ? {
@@ -168,14 +168,22 @@ export async function createStorage(ctx, { open = openCorestore } = {}) {
     }
   }
 
+  // Bytes in `.blob` files that no block references any more. The compactions that drop cleared blocks count them;
+  // RocksDB frees them only by copying the live blobs of their files into new files.
+  async function blobGarbageBytes() {
+    if (ctx.life.closing || coreStorage.closed) return 0
+    return Number(await coreStorage.db.getProperty('rocksdb.live-blob-file-garbage-size')) || 0
+  }
+
   // Copies every live blob into new files once garbage is half the blob bytes: each byte written frees at least one,
   // and garbage stays at most equal to the live data. Garbage is counted by the compactions that drop cleared blocks.
-  async function reclaimBlobGarbage() {
+  // `maxCopyBytes` bounds the live bytes the copy may write: a suspend waits for the copy, a single RocksDB call.
+  async function reclaimBlobGarbage({ maxCopyBytes = Infinity } = {}) {
     if (ctx.life.closing || coreStorage.closed) return false
     const db = coreStorage.db
     const live = Number(await db.getProperty('rocksdb.live-blob-file-size'))
     const garbage = Number(await db.getProperty('rocksdb.live-blob-file-garbage-size'))
-    if (!(garbage > 0) || garbage * 2 < live) return false
+    if (!(garbage > 0) || garbage * 2 < live || live - garbage > maxCopyBytes) return false
     await db.compactRange({
       exclusive: false,
       blobGarbageCollectionPolicy: 1,
@@ -190,7 +198,9 @@ export async function createStorage(ctx, { open = openCorestore } = {}) {
     store,
     isMobileWorklet,
     flushWal,
-    reclaimBlobGarbage: copiesBlobGarbage ? reclaimBlobGarbage : null,
+    copiesBlobGarbage,
+    blobGarbageBytes,
+    reclaimBlobGarbage,
     usage,
     readCoreStats,
     breakdown: (opts = {}) => inspectStorageBreakdown(ctx, opts)

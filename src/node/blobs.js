@@ -2188,7 +2188,8 @@ export async function createBlobs(ctx) {
       logger.debug('blobs clear local-db flush failed:', err?.message || err)
     })
     const logBytes =
-      pruneInfoLogs(dbDir, { keep: 0 }) + pruneInfoLogs(join(storage, 'account-store', 'db'), { keep: 0 })
+      pruneInfoLogs(dbDir, { keep: 0 }) +
+      pruneInfoLogs(join(storage, 'account-store', 'db'), { keep: 0 })
     const metaReclaimed = (ctx.meta?.clearCaches?.() || 0) + purgeCacheStores(storage)
     ctx.update()
     return { clearedBytes, reclaimedBytes: reclaimedBytes + copiedOut + logBytes + metaReclaimed }

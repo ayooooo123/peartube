@@ -196,7 +196,9 @@ export function createNodeMethods({
     },
     // Local only: never unpublishes. See blobs.removeSavedMedia.
     removeSavedMedia: async ({ include = [] } = {}) => {
-      const res = await (await current()).removeSavedMedia({
+      const res = await (
+        await current()
+      ).removeSavedMedia({
         include: Array.isArray(include) ? include.filter((k) => typeof k === 'string') : []
       })
       update()
@@ -230,7 +232,9 @@ export function createNodeMethods({
       const n = await current()
       const stagedCopies = await getPeerApi()
         ?.state?.mirror?.stagedCopies?.()
-        .catch((err) => (err?.message?.startsWith('An import is running') ? null : Promise.reject(err)))
+        .catch((err) =>
+          err?.message?.startsWith('An import is running') ? null : Promise.reject(err)
+        )
       return n.storageBreakdown({ ...getStorageContext?.(), stagedCopies })
     },
     setCacheMax: async ({ maxBytes = 0 } = {}) => {

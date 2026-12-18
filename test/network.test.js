@@ -368,7 +368,7 @@ test('acquirer strips cross-origin auth on redirect, resumes mid-stream resets a
   t.after(async () => { await a.close(); await b.close(); await testnet.destroy() })
 
   // Seed a foreign clip on `a` and pull it into `b`'s cache first so we prove `acquire` never wipes peer cache
-  // and explicit `b.clearCache()` reclaims foreign cache without relocating `b`'s owned `.blob` files.
+  // and explicit `b.clearCache()` reclaims foreign cache and keeps `b`'s owned film whole.
   const foreignBytes = randomBytes(8 * 1024 * 1024)
   await a.publish({ id: 'imdb:tt0000040', title: 'Foreign Cache Clip' }, Readable.from([foreignBytes]))
   const [foreignHit] = await until(async () => (await b.search('imdb:tt0000040')).length && b.search('imdb:tt0000040'))
@@ -468,7 +468,8 @@ test('acquirer strips cross-origin auth on redirect, resumes mid-stream resets a
   const streamed = Buffer.from(await (await fetch(hit.streamUrl)).arrayBuffer())
   assert.equal(createHash('sha256').update(streamed).digest('hex'), done.sha256)
 
-  // Flush `b`'s owned `.blob` file to disk, then prove `b.clearCache()` clears the foreign cache without rewriting live `.blob` files.
+  // Flush `b`'s owned `.blob` file to disk, then prove `b.clearCache()` clears the foreign cache and keeps the owned film whole, even when it
+  // copies the film's blobs out of files the clear left mostly dead.
   await b.gcStorage()
   const bDb = join(bDir, 'corestore', 'db')
   const blobsBefore = readdirSync(bDb).filter(f => f.endsWith('.blob')).sort()
@@ -477,7 +478,9 @@ test('acquirer strips cross-origin auth on redirect, resumes mid-stream resets a
   assert.equal(cleared.clearedBytes, foreignBytes.byteLength)
   assert.equal(b.status().cachedBytes, 0)
   const blobsAfterClear = readdirSync(bDb).filter(f => f.endsWith('.blob')).sort()
-  assert.equal(blobsAfterClear.some(f => blobsBefore.includes(f)), true, 'owned live .blob file must not be relocated into new blob files during clearCache')
+  const [own] = await b.search('imdb:tt0000042')
+  const ownBytes = Buffer.from(await (await fetch(own.streamUrl)).arrayBuffer())
+  assert.equal(createHash('sha256').update(ownBytes).digest('hex'), done.sha256, 'the owned film reads whole after clearCache')
   const noopClear = await b.clearCache()
   assert.deepEqual(noopClear, { clearedBytes: 0, reclaimedBytes: 0 })
   assert.deepEqual(readdirSync(bDb).filter(f => f.endsWith('.blob')).sort(), blobsAfterClear, 'zero-byte clearCache must be a complete RocksDB no-op')

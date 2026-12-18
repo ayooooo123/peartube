@@ -118,7 +118,8 @@ export function purgeCacheStores(storage) {
     try {
       rmdirSync(dir)
     } catch (err) {
-      if (err?.code !== 'ENOENT') logger.debug('store registry rmdir failed:', err?.code || err?.message)
+      if (err?.code !== 'ENOENT')
+        logger.debug('store registry rmdir failed:', err?.code || err?.message)
     }
   }
   return freed
@@ -129,7 +130,15 @@ export function purgeCacheStores(storage) {
 // info logs go to `logs`; `.blob` and `.sst` bytes beyond the live data (dead blobs in files that also hold live ones,
 // compacted-away tables) to `deadSpace`; its journal and manifest to `dbIndex`. Staged files whose library copy is
 // complete (`stagedCopies`, src/mirror.js) are `copies`: the same song is on disk twice.
-export function storageCategories({ entries, db, accountDb, rocksdb, buckets, ownChannelBytes, stagedCopies }) {
+export function storageCategories({
+  entries,
+  db,
+  accountDb,
+  rocksdb,
+  buckets,
+  ownChannelBytes,
+  stagedCopies
+}) {
   const bytes = Object.fromEntries(Object.keys(STORAGE_CATEGORIES).map((id) => [id, 0]))
   for (const e of entries) {
     if (e.name === 'corestore') {

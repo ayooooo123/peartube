@@ -4,7 +4,15 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { randomBytes } from 'node:crypto'
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  rmSync,
+  writeFileSync
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
@@ -41,7 +49,12 @@ const ROWS = [
   { path: 'tmp/partial.part', bytes: 24 * KiB, expect: 'removed' },
   { path: 'meta-card-cache/0123abcd.card.tmp-lost', bytes: 8 * KiB, expect: 'removed' },
   { path: 'staging/Artist - Song.flac', bytes: 96 * KiB, expect: 'kept', category: 'downloads' },
-  { path: '.slsk-job-7f3a/Artist - Song.flac', bytes: 80 * KiB, expect: 'kept', category: 'unfinished' },
+  {
+    path: '.slsk-job-7f3a/Artist - Song.flac',
+    bytes: 80 * KiB,
+    expect: 'kept',
+    category: 'unfinished'
+  },
   { path: 'soulseek-jobs.json', bytes: 2 * KiB, expect: 'kept', category: 'unfinished' },
   { path: 'meta-channel.json', bytes: 1 * KiB, expect: 'kept', category: 'appData' },
   { path: 'vault.enc', bytes: 4 * KiB, expect: 'kept', category: 'account' },
@@ -62,12 +75,18 @@ test('Clear Cache frees every removable storage class, keeps user data, and the 
   const scratch = node.store.get({ name: 'scratch' })
   await scratch.ready()
   await scratch.append(Array.from({ length: SCRATCH_BLOCKS }, () => randomBytes(8 * KiB)))
-  await node.publish({ id: 'imdb:tt7700001', title: 'Owned Film' }, Readable.from([randomBytes(OWNED_BYTES)]))
+  await node.publish(
+    { id: 'imdb:tt7700001', title: 'Owned Film' },
+    Readable.from([randomBytes(OWNED_BYTES)])
+  )
   await node.gcStorage({ full: false })
   await scratch.clear(0, SCRATCH_BLOCKS)
   await scratch.close()
   const deadAndLive = blobFileBytes(dir)
-  assert.ok(deadAndLive >= OWNED_BYTES + SCRATCH_BLOCKS * 8 * KiB, `blob files hold both (${deadAndLive})`)
+  assert.ok(
+    deadAndLive >= OWNED_BYTES + SCRATCH_BLOCKS * 8 * KiB,
+    `blob files hold both (${deadAndLive})`
+  )
 
   for (const row of ROWS) {
     mkdirSync(join(dir, row.path, '..'), { recursive: true })
@@ -80,10 +99,20 @@ test('Clear Cache frees every removable storage class, keeps user data, and the 
 
   const res = await node.clearCache(null)
   const left = blobFileBytes(dir)
-  assert.ok(left < OWNED_BYTES + 256 * KiB, `Clear Cache freed the dead blob space (${left} of ${deadAndLive} left)`)
-  assert.ok(res.reclaimedBytes >= SCRATCH_BLOCKS * 8 * KiB, `reported as freed (${res.reclaimedBytes})`)
+  assert.ok(
+    left < OWNED_BYTES + 256 * KiB,
+    `Clear Cache freed the dead blob space (${left} of ${deadAndLive} left)`
+  )
+  assert.ok(
+    res.reclaimedBytes >= SCRATCH_BLOCKS * 8 * KiB,
+    `reported as freed (${res.reclaimedBytes})`
+  )
   for (const row of ROWS) {
-    assert.equal(existsSync(join(dir, row.path)), row.expect === 'kept', `${row.path}: ${row.expect}`)
+    assert.equal(
+      existsSync(join(dir, row.path)),
+      row.expect === 'kept',
+      `${row.path}: ${row.expect}`
+    )
   }
   assert.ok(!existsSync(join(dir, 'meta-art-cache')), 'the ownerless art cache folder is gone')
   const film = (await node.search(null)).find((r) => r.id === 'imdb:tt7700001')
@@ -100,12 +129,16 @@ test('Clear Cache frees every removable storage class, keeps user data, and the 
     const sum = Object.values(byId).reduce((a, b) => a + b, 0)
     assert.equal(sum, report.storageBytes, 'the categories add up to the storage folder')
     const onDisk = treeBytes(dir)
-    assert.ok(Math.abs(onDisk - report.storageBytes) <= 64 * KiB, `the total matches the disk (${onDisk})`)
+    assert.ok(
+      Math.abs(onDisk - report.storageBytes) <= 64 * KiB,
+      `the total matches the disk (${onDisk})`
+    )
   }
 
   // Reopen: RocksDB rotates its info log at each open, and the node keeps one old log, so they cannot pile up.
   await node.close()
-  for (let i = 0; i < 4; i++) writeFileSync(join(dir, 'corestore', 'db', `LOG.old.170000000000001${i}`), 'x')
+  for (let i = 0; i < 4; i++)
+    writeFileSync(join(dir, 'corestore', 'db', `LOG.old.170000000000001${i}`), 'x')
   node = await createNode({ storage: dir, bootstrap: [], worklet: true })
   assert.ok(oldLogs(join(dir, 'corestore', 'db')).length <= 1, 'one old info log kept at open')
 })
@@ -122,7 +155,10 @@ test('Remove all saved media frees this device only: entries stay listed and no 
     { id: 'imdb:tt7700011', title: 'Mine A' },
     Readable.from([randomBytes(3 * OWNED_BYTES)])
   )
-  const b = await node.publish({ id: 'imdb:tt7700012', title: 'Mine B' }, Readable.from([randomBytes(OWNED_BYTES)]))
+  const b = await node.publish(
+    { id: 'imdb:tt7700012', title: 'Mine B' },
+    Readable.from([randomBytes(OWNED_BYTES)])
+  )
   const keyOf = async (id) => (await node.search(null)).find((r) => r.id === id)
   const rowA = await keyOf('imdb:tt7700011')
   await node.pin(rowA.key, true)
@@ -153,5 +189,8 @@ test('Remove all saved media frees this device only: entries stay listed and no 
   assert.equal(afterA.local, false, 'its bytes are gone from this device')
   assert.ok((await keyOf('imdb:tt7700012')).local, 'the unticked file stays')
   assert.equal(node.channel.local.length, ops, 'no channel op was written')
-  assert.ok(blobFileBytes(dir) < before - 2 * OWNED_BYTES, `the freed blocks left the disk (${blobFileBytes(dir)})`)
+  assert.ok(
+    blobFileBytes(dir) < before - 2 * OWNED_BYTES,
+    `the freed blocks left the disk (${blobFileBytes(dir)})`
+  )
 })

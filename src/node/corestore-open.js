@@ -14,7 +14,8 @@ export function pruneInfoLogs(dbDir, { keep = 1 } = {}) {
   try {
     names = readdirSync(dbDir)
   } catch (err) {
-    if (err?.code !== 'ENOENT') logger.debug('storage info log listing failed:', err?.message || err)
+    if (err?.code !== 'ENOENT')
+      logger.debug('storage info log listing failed:', err?.message || err)
     return 0
   }
   const old = names
@@ -31,7 +32,8 @@ export function pruneInfoLogs(dbDir, { keep = 1 } = {}) {
       unlinkSync(path)
       freed += st.size
     } catch (err) {
-      if (err?.code !== 'ENOENT') logger.debug('storage info log removal failed:', err?.message || err)
+      if (err?.code !== 'ENOENT')
+        logger.debug('storage info log removal failed:', err?.message || err)
     }
   }
   return freed

@@ -795,24 +795,72 @@ test('a plan for an import folder that is gone waits for it', async (t) => {
   assert.equal(existsSync(away.workDir), false)
 })
 
+// A plan without identities (an earlier version wrote none) whose recovery stops after a rename and before the next
+// save: the download is gone from the download folder, and only the identity that the recovery saved with its temp
+// folder shows which file at the planned name is the download, so the next start puts it on the list of mirrored files.
+test(
+  'a restart that stops after a rename lists the file that it moved',
+  { skip: process.platform === 'win32' },
+  async (t) => {
+    const storage = mkdtempSync(join(tmpdir(), 'pt-slsk-rename-stop-'))
+    t.after(() => rmSync(storage, { recursive: true, force: true }))
+    const watch = join(storage, 'watch')
+    mkdirSync(watch)
+    writeFileSync(join(watch, 'library.txt'), 'the library')
+    const full = track(89)
+    const job = jobFixture(storage, {
+      id: 'renamed',
+      files: { '01 - One.flac': full },
+      placing: [
+        {
+          from: '01 - One.flac',
+          to: join('Artist', 'Album', '01 - One.flac'),
+          root: resolve(watch)
+        }
+      ]
+    })
+    writeJobs(storage, [job.entry])
+    // The process stops right after the rename: nothing after it runs.
+    const stopping = (from, to) => {
+      renameSync(from, to)
+      throw new Error('the process stopped')
+    }
+    await plugin(storage, { stagingRoot: watch, move: stopping }).stop()
+    await plugin(storage, { stagingRoot: watch }).stop()
+    const album = join(watch, 'Artist', 'Album')
+    assert.deepEqual(
+      readdirSync(album).filter((n) => n.endsWith('.flac')),
+      ['01 - One.flac']
+    )
+    assert.deepEqual(
+      JSON.parse(readFileSync(join(album, MIRRORED_LIST), 'utf8')),
+      ['01 - One.flac'],
+      'the moved file is on the list of mirrored files'
+    )
+    const saved = JSON.parse(readFileSync(join(storage, 'soulseek-jobs.json'), 'utf8')).jobs[0]
+    assert.equal(saved.placing, undefined, 'the plan is done')
+  }
+)
+
 // A placement whose temp folder cannot be made has set no plan: a restart does not move the download of a job that a
 // retry may download again.
 test('a placement whose temp folder fails keeps no plan', async (t) => {
   const storage = mkdtempSync(join(tmpdir(), 'pt-slsk-part-fail-'))
   t.after(() => rmSync(storage, { recursive: true, force: true }))
   const jobsFile = join(storage, 'soulseek-jobs.json')
-  const mkdir = fs.mkdirSync
+  const made = { mkdirSync: fs.mkdirSync, mkdtempSync: fs.mkdtempSync }
   const restore = () => {
-    fs.mkdirSync = mkdir
+    Object.assign(fs, made)
     syncBuiltinESMExports()
   }
   t.after(restore)
-  // Each new placement temp folder fails, as on a full disk.
-  fs.mkdirSync = (path, ...rest) => {
-    if (String(path).includes('.slsk-part-'))
-      throw Object.assign(new Error('no space left on device'), { code: 'ENOSPC' })
-    return mkdir(path, ...rest)
-  }
+  // Each new placement temp folder fails, as on a full disk, whichever call makes it.
+  for (const [name, make] of Object.entries(made))
+    fs[name] = (path, ...rest) => {
+      if (String(path).includes('.slsk-part-'))
+        throw Object.assign(new Error('no space left on device'), { code: 'ENOSPC' })
+      return make(path, ...rest)
+    }
   syncBuiltinESMExports()
   const one = track(77)
   const served = new Map([['Music\\Artist - Album\\01 - One.flac', [one]]])
@@ -1347,7 +1395,9 @@ test('a mirror with no free name fails before it moves a file, and keeps every d
 // A plan saved before plans named their import folder (`legacy`) places into the folder of the start that recovers it.
 // If the stop came before that folder was saved, the next start, with the drive offline, falls back and places there.
 // The moves are a rename (one file system) or a move across file systems (`moveIntoPlace`: a copy into the temp
-// folder, a rename onto the album folder, then the source goes).
+// folder, a rename onto the album folder, then the source goes). A source that does not go (`EACCES`) fails that
+// placement, which then ends; one that keeps failing (`EBUSY`) fails the next start's placement too, until the drive is
+// back.
 const STOPS = {
   rename: [
     'before the record',
@@ -1358,7 +1408,14 @@ const STOPS = {
     'before the last save',
     'after the last save'
   ],
-  copy: ['mid-copy', 'after the copy', 'after the rename', 'after the source removal']
+  copy: [
+    'mid-copy',
+    'after the copy',
+    'after the rename',
+    'after the source removal',
+    'source removal fails',
+    'source removal keeps failing'
+  ]
 }
 const DRIVES = [
   'up',
@@ -1377,6 +1434,7 @@ async function placementCell(kind, mode, stopAt, drive) {
   const jobsFile = join(storage, 'soulseek-jobs.json')
   const snapshot = mkdtempSync(join(tmpdir(), 'pt-slsk-matrix-stop-'))
   const rename = fs.renameSync
+  const rm = fs.rmSync
   const full = track(88)
   const legacy = drive === 'legacy'
   const home = legacy && stopAt === 'before the record' ? staging : watch
@@ -1440,6 +1498,17 @@ async function placementCell(kind, mode, stopAt, drive) {
         ? (from, to, partDir) => moveIntoPlace(from, to, partDir, crossDeviceRename)
         : undefined
     if (kind === 'dismissal') renameSync(watch, offline)
+    const source = resolve(job.workDir, '01 - One.flac')
+    let refusing = { 'source removal fails': 'EACCES', 'source removal keeps failing': 'EBUSY' }[
+      stopAt
+    ]
+    fs.rmSync = (path, ...rest) => {
+      if (refusing && resolve(String(path)) === source)
+        throw Object.assign(new Error(`${refusing}: the source cannot be removed`), {
+          code: refusing
+        })
+      return rm(path, ...rest)
+    }
     fs.renameSync = (from, to) => {
       if (to !== jobsFile) return rename(from, to)
       const entry = JSON.parse(readFileSync(from, 'utf8')).jobs.find((j) => j.id === 'cell')
@@ -1465,6 +1534,10 @@ async function placementCell(kind, mode, stopAt, drive) {
       run.cancelJob('cell')
       await run.stop()
     }
+    // A failed removal stops nothing: the files are as the placement left them.
+    take('source removal fails')
+    take('source removal keeps failing')
+    if (refusing === 'EACCES') refusing = null
     fs.renameSync = rename
     syncBuiltinESMExports()
     assert.ok(taken, `the placement reached "${stopAt}"`)
@@ -1478,6 +1551,7 @@ async function placementCell(kind, mode, stopAt, drive) {
       if (drive === 'empty mount') mkdirSync(watch)
     }
     const back = () => {
+      refusing = null
       if (drive === 'up') return
       if (drive === 'unreadable') return chmodSync(watch, 0o755)
       if (drive === 'empty mount') rmdirSync(watch)
@@ -1551,6 +1625,18 @@ async function placementCell(kind, mode, stopAt, drive) {
             [],
             `${phase}: I4 no part copy is left`
           )
+          // The snapshot copies every file, so no file keeps its inode: after a rename, only the plan's identity
+          // (`dev:ino`) proves which file at the planned name is the download, and that proof cannot hold across
+          // the snapshot. 'a restart that stops after a rename lists the file that it moved' covers that stop.
+          const album = join(home === watch ? disk : staging, 'Artist', 'Album')
+          if (mode === 'copy' || stopAt !== 'after the move')
+            assert.deepEqual(
+              existsSync(join(album, MIRRORED_LIST))
+                ? JSON.parse(readFileSync(join(album, MIRRORED_LIST), 'utf8'))
+                : [],
+              ['01 - One.flac'],
+              `${phase}: I4 the track is on the list of mirrored files`
+            )
           assert.equal(saved?.placing, undefined, `${phase}: I4 the plan is done`)
           assert.equal(saved?.partDir, undefined, `${phase}: I4 the temp folder record is done`)
         }
@@ -1565,7 +1651,7 @@ async function placementCell(kind, mode, stopAt, drive) {
       move: later
     })
     if (kind === 'dismissal') first.cancelJob('cell')
-    check(`the start with the drive ${drive}`, drive === 'up' || home === staging)
+    check(`the start with the drive ${drive}`, (drive === 'up' || home === staging) && !refusing)
     if (kind === 'dismissal') {
       back()
       first.cancelJob('cell')
@@ -1580,6 +1666,7 @@ async function placementCell(kind, mode, stopAt, drive) {
     return String(err?.message ?? err).split('\n')[0]
   } finally {
     fs.renameSync = rename
+    fs.rmSync = rm
     syncBuiltinESMExports()
     for (const dir of [watch, offline]) if (existsSync(dir)) chmodSync(dir, 0o755)
     rmSync(storage, { recursive: true, force: true })

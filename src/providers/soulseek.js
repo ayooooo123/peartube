@@ -115,8 +115,9 @@ function setIdentity(p, identity) {
 // Moves `from` to `to`, and never replaces a file at `to`. When a rename cannot move it (another file system), it copies
 // into `partDir`, the placement's own temp folder on the side of `to`, and renames the copy onto `to`: a part copy never
 // sits at a name that another file can have. Before that rename, a note in the temp folder (`PART_INTO`) names the
-// source, `to` and the copy's size: a stop after the rename and before the source goes leaves both files, and the
-// restart finds by the note that the copy landed (`landStoppedMove`). `rename` is for tests.
+// source, `to` and the copy's size: a stop after the rename, or a source that does not go, leaves both files, and the
+// next placement finds by the note that the copy landed (`landStoppedMove`). The note goes only once the source is
+// gone, and a temp folder that still holds a note takes no other move. `rename` is for tests.
 export function moveIntoPlace(from, to, partDir, rename = renameSync) {
   const free = () => {
     if (existsSync(to))
@@ -134,6 +135,10 @@ export function moveIntoPlace(from, to, partDir, rename = renameSync) {
   }
   const part = join(partDir, PART_FILE)
   const into = join(partDir, PART_INTO)
+  if (existsSync(into))
+    throw Object.assign(new Error('an earlier move in the temp folder has not finished'), {
+      code: 'EEXIST'
+    })
   copyFileSync(from, part)
   free()
   writeFileSync(
@@ -984,11 +989,17 @@ export function createSoulseekPlugin({
       // A plan from before plans named their import folder takes the one it places into, in the same save as the
       // record of the temp folder: a later start that falls back to another folder (the drive is offline) still
       // looks for the temp folder, and places, there.
-      partDir = recordPartDir(
-        job,
-        root,
-        named ? {} : { placing: job.placing.map((p) => ({ ...p, root })) }
-      )
+      // A plan entry without an identity (an earlier version wrote none) takes its download's in the same save: a
+      // rename keeps it, so a stop after the move and before the next save still finds which file at `to` is this
+      // download, and lists it as mirrored.
+      partDir = recordPartDir(job, root, {
+        placing: job.placing.map((p) => {
+          const entry = named ? { ...p } : { ...p, root }
+          if (!entry.identity && typeof p?.from === 'string' && p.from === basename(p.from))
+            setIdentity(entry, fileIdentity(join(workDir, p.from)))
+          return entry
+        })
+      })
     } catch (err) {
       return err?.message || String(err)
     }
@@ -1122,6 +1133,10 @@ export function createSoulseekPlugin({
     if (!partDirIn(record, root)) return true
     try {
       if (readFileSync(join(dir, PART_OWNER), 'utf8') !== record.token) return true
+      // The note of a copy that landed while its source is still there is the only proof that the file at its name
+      // is that download: the folder and its record stay until the source goes (`landStoppedMove`).
+      const landed = landedNote(record)
+      if (landed && existsSync(landed.from)) return false
       // The note goes first: a note without its part copy says that the copy landed.
       rmSync(join(dir, PART_INTO), { force: true })
       rmSync(join(dir, PART_FILE), { force: true })
@@ -1157,47 +1172,63 @@ export function createSoulseekPlugin({
     return removePartDir(record, root)
   }
 
-  // A move across file systems (`moveIntoPlace`) that stopped after the rename of its copy and before its source went
-  // left both files. The copy landed when the temp folder is the placement's, holds the note of the move and no part
-  // copy (only that rename takes it), and a file of the copy's size is at the noted name in the import folder `root`.
-  // Then the source in the download folder `workDir` goes, and its plan entry names where the file is, so the
-  // placement does not copy it again.
-  function landStoppedMove(record, placing, workDir, root) {
-    if (!Array.isArray(placing) || !partDirIn(record, root)) return
+  // The note of the move whose copy landed in the placement's temp folder `record`, or null. The copy landed when the
+  // folder holds the note of the move and no part copy (only the rename onto `to` takes it), and a file of the copy's
+  // size is at the noted name.
+  function landedNote(record) {
     let note
     try {
-      if (readFileSync(join(record.dir, PART_OWNER), 'utf8') !== record.token) return
-      if (existsSync(join(record.dir, PART_FILE))) return
+      if (readFileSync(join(record.dir, PART_OWNER), 'utf8') !== record.token) return null
+      if (existsSync(join(record.dir, PART_FILE))) return null
       note = JSON.parse(readFileSync(join(record.dir, PART_INTO), 'utf8'))
     } catch {
       // No note, or one that a stop cut: the copy did not land.
-      return
+      return null
     }
-    const to = typeof note?.to === 'string' ? resolve(note.to) : null
+    if (typeof note?.from !== 'string' || typeof note.to !== 'string') return null
+    let stat
+    try {
+      stat = lstatSync(note.to)
+    } catch {
+      // Nothing at the noted name: the copy did not land there.
+      return null
+    }
+    return stat.isFile() && stat.size === note.size ? note : null
+  }
+
+  // A move across file systems (`moveIntoPlace`) that stopped after the rename of its copy, or whose source did not
+  // go, left both files. When the temp folder holds the note of a copy that landed (`landedNote`) in the import folder
+  // `root`, the source in the download folder `workDir` goes, then the steps that follow a move: the sidecar and the
+  // list of mirrored files. The plan entry names where the file is, so the placement does not copy it again. A source
+  // that does not go keeps the note, and the placement waits.
+  function landStoppedMove(record, placing, workDir, root) {
+    if (!Array.isArray(placing) || !partDirIn(record, root)) return
+    const note = landedNote(record)
+    const to = note && resolve(note.to)
     const p = placing.find(
       (p) =>
         typeof p?.from === 'string' &&
         p.from === basename(p.from) &&
         resolve(workDir, p.from) === note?.from
     )
-    if (!p || !to?.startsWith(resolve(root) + sep)) return
-    let stat
-    try {
-      stat = lstatSync(to)
-    } catch {
-      // Nothing at the noted name: the copy did not land there.
-      return
-    }
-    if (!stat.isFile() || stat.size !== note.size) return
+    if (!p || !to.startsWith(resolve(root) + sep)) return
     try {
       rmSync(note.from, { force: true })
     } catch (err) {
-      // A source that does not go keeps the plan as it is.
       logger.warn('soulseek source removal failed:', err?.message || err)
       return
     }
     p.to = relative(resolve(root), to)
     setIdentity(p, fileIdentity(to))
+    // The note goes with the temp folder before the plan is saved again: the sidecar and the list are written now.
+    // One that fails here is written by the placement, which finds the file by its identity.
+    try {
+      if (typeof p.sidecar === 'string' && !existsSync(`${to}.json`))
+        writeFileSync(`${to}.json`, p.sidecar)
+      noteMirrored(dirname(to), [basename(to)])
+    } catch (err) {
+      logger.warn('soulseek finishing a stopped move failed:', err?.message || err)
+    }
   }
 
   // Moves one saved download `src` to its `planned` name, or to a free name (`freePath`) when a file or a sidecar in

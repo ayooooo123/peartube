@@ -10,6 +10,7 @@ import {
   derivePairSessionKey
 } from '../pairing.js'
 import { HEX64, cleanName } from '../protocol.js'
+import { joinPeer } from './peer-refs.js'
 
 export function zeroizeBuf(buf) {
   if (buf && buf.byteLength > 0) sodium.sodium_memzero(buf)
@@ -23,35 +24,6 @@ export function zeroizeKeys(keys) {
 
 export function lockedVaultError() {
   return Object.assign(new Error('vault_locked'), { code: 'vault_locked', status: 423 })
-}
-
-// The peers that pairing dials named for themselves, per swarm, by dial (the dial's LAN topic
-// name). A dial owns its peer's name when no other part of the node had named the peer, or
-// another dial owns it; a dial that found the peer named elsewhere holds nothing, so its end
-// leaves the peer named.
-const peerHolds = new WeakMap()
-
-function holdPeer(swarm, id, key) {
-  let holds = peerHolds.get(swarm)
-  if (!holds) peerHolds.set(swarm, (holds = new Map()))
-  const hex = b4a.toString(key, 'hex')
-  if (!holds.has(id) && ([...holds.values()].includes(hex) || !swarm.peers?.get(hex)?.explicit)) {
-    holds.set(id, hex)
-  }
-  try {
-    swarm.joinPeer(key)
-    // ast-grep-ignore: js-no-empty-catch -- peer join may be skipped if already joined
-  } catch {}
-}
-
-// The dial `id` ended: the swarm leaves its peer when that dial named the peer and no other dial
-// still holds it.
-export function releasePeer(swarm, id) {
-  const holds = peerHolds.get(swarm)
-  const hex = holds?.get(id)
-  if (!hex) return
-  holds.delete(id)
-  if (![...holds.values()].includes(hex)) swarm.leavePeer?.(b4a.from(hex, 'hex'))
 }
 
 export function isUsableConn(conn, targetKey, skipConns) {
@@ -96,7 +68,8 @@ export async function findPairConn(
       if (invite.lanHost && invite.lanPort > 0) {
         ctx.net.lan?.dialDirect?.(invite.peerKey, invite.lanHost, invite.lanPort)
       }
-      holdPeer(ctx.net.swarm, lanTopicName, targetKey)
+      // The dial joins its peer under its own name; its end leaves that join (`leavePeer`).
+      joinPeer(ctx.net.swarm, lanTopicName, invite.peerKey)
     }
     ctx.net.joinLanTopic(lanTopicName, pairTopic)
   })

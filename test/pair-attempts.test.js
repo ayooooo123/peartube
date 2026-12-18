@@ -11,6 +11,7 @@ import { PAIR_CANDIDATE } from '../spec/protocols.js'
 import { serveChannel } from '../src/control-channel.js'
 import { createNode } from '../src/index.js'
 import { createDevicePairing } from '../src/node/pairing.js'
+import { createNodeRuntime } from '../src/node/runtime.js'
 import {
   createPairCandidateInvite,
   createPairInvite,
@@ -31,6 +32,17 @@ function namingSwarm(fields) {
     ...fields,
     named,
     peers: { get: (hex) => (named.has(hex) ? { explicit: true } : undefined) },
+    joinPeer: (key) => named.add(b4a.toString(key, 'hex')),
+    leavePeer: (key) => named.delete(b4a.toString(key, 'hex'))
+  }
+}
+
+// The private overlay's swarm: it names the peers it joins in a map of its own and has no `peers`.
+function privateSwarm(fields) {
+  const named = new Set()
+  return {
+    ...fields,
+    named,
     joinPeer: (key) => named.add(b4a.toString(key, 'hex')),
     leavePeer: (key) => named.delete(b4a.toString(key, 'hex'))
   }
@@ -118,6 +130,10 @@ test('a pairing dial leaves only the peer it named', async (t) => {
     life: { closing: false },
     update: () => {}
   })
+  const node = createNodeRuntime({
+    net: { swarm, lan: null, peerConns: new Set(), connListeners: new Set() },
+    life: { closing: false }
+  })
   const join = (peerKey, timeoutMs) =>
     pairing.join({ uri: createPairInvite({ peerKey }).uri, timeoutMs })
 
@@ -129,9 +145,72 @@ test('a pairing dial leaves only the peer it named', async (t) => {
   assert.ok(!swarm.named.has(NOWHERE), 'the last dial end left the peer named')
 
   const known = 'cd'.repeat(32)
-  swarm.joinPeer(b4a.from(known, 'hex'))
+  node.joinPeer(known)
   await assert.rejects(join(known, 200))
   assert.ok(swarm.named.has(known), 'a peer named elsewhere stays named')
+})
+
+// Pairing and cast join the same peer directly (a phone that pairs with the TV it casts to). Each
+// end leaves only its own join, whichever joined first: pairing's end left cast's join and so its
+// connection to the TV. The private overlay keeps the peers it joins apart from `swarm.peers`, so
+// pairing could not see that cast had joined the peer there at all.
+test('pairing and cast each leave only their own join of a peer', async (t) => {
+  const alive = setInterval(() => {}, 1_000)
+  t.after(() => clearInterval(alive))
+  const failures = []
+  for (const routing of ['public', 'private']) {
+    const session = () => ({ refresh: async () => {}, destroy: async () => {} })
+    const fields = { join: session, keyPair: { publicKey: Buffer.alloc(32, 1) } }
+    const swarm = routing === 'public' ? namingSwarm(fields) : privateSwarm(fields)
+    const net = {
+      swarm,
+      lan: null,
+      peerConns: new Set(),
+      connListeners: new Set(),
+      joinLanTopic: () => {},
+      leaveLanTopic: () => {},
+      prefersLanWait: () => false,
+      hasLanPeer: () => false
+    }
+    const life = { closing: false }
+    const pairing = createDevicePairing({
+      identity: {
+        idVault: { channelKey: 'c'.repeat(64) },
+        isVaultLocked: () => false,
+        onVaultLock: () => () => {}
+      },
+      net,
+      channel: { primaryKey: 'c'.repeat(64), channel: { writable: false } },
+      account: { open: async () => {}, claimDevice: async () => {} },
+      life,
+      update: () => {}
+    })
+    const node = createNodeRuntime({ net, life })
+    const tv = 'ef'.repeat(32)
+    const join = (timeoutMs) =>
+      pairing.join({ uri: createPairInvite({ peerKey: tv }).uri, timeoutMs })
+    // Cast's dial to the TV: it waits for the connection while cast plays.
+    const cast = () => node.connectPeer(tv, { owner: 'cast', timeoutMs: 60_000 }).catch(() => {})
+    const check = (held, what) => {
+      if (!held) failures.push(`${routing}: ${what}`)
+    }
+
+    const pairingFirst = join(300)
+    pairingFirst.catch(() => {})
+    cast()
+    await assert.rejects(pairingFirst)
+    check(swarm.named.has(tv), "pairing's end left cast's join (pairing first)")
+    node.leavePeer(tv, { owner: 'cast' })
+    check(!swarm.named.has(tv), "cast's end kept the peer joined (pairing first)")
+
+    cast()
+    await assert.rejects(join(200))
+    check(swarm.named.has(tv), "pairing's end left cast's join (cast first)")
+    node.leavePeer(tv, { owner: 'cast' })
+    check(!swarm.named.has(tv), "cast's end kept the peer joined (cast first)")
+    pairing.close()
+  }
+  assert.deepEqual(failures, [])
 })
 
 // A pairJoin that fails beside one waiting for the owner's approval cleared the verification code
@@ -225,11 +304,16 @@ function fakeDevice() {
       return session
     }
   })
+  // The vault: `lockVault` locks it as a suspend does, and its lock listeners hear it.
+  const vault = { locked: false, listeners: new Set() }
   const ctx = {
     identity: {
       idVault: { channelKey: 'c'.repeat(64), masterSeedHex: 'd'.repeat(64) },
-      isVaultLocked: () => false,
-      onVaultLock: () => () => {}
+      isVaultLocked: () => vault.locked,
+      onVaultLock: (fn) => {
+        vault.listeners.add(fn)
+        return () => vault.listeners.delete(fn)
+      }
     },
     net: {
       swarm,
@@ -259,6 +343,10 @@ function fakeDevice() {
     connListeners,
     hooks,
     pairing,
+    lockVault() {
+      vault.locked = true
+      for (const fn of [...vault.listeners]) fn()
+    },
     // The swarm's `connection`: the connection joins the list and the listeners see it.
     attach(conn) {
       peerConns.add(conn)
@@ -591,6 +679,52 @@ async function runLateAcceptCell(cell) {
   return found
 }
 
+// An accept that the phone cancels, the vault lock ends or the node's close ends while it still
+// connects to its TV: the TV is reached only after that end. The handshake went on and showed
+// its code, so a cancelled or locked phone asked the user to compare codes for a pairing no one
+// wanted any more.
+async function runEndedAcceptCell(cell) {
+  const found = new Findings()
+  const phone = fakeDevice()
+  const tv = fakeDevice()
+  let listeners = phone.connListeners.size
+  if (cell === 'CloseWhileConnecting') {
+    // A closed pairing holds no listeners of its own: what a closed idle device keeps is the mark.
+    const idle = fakeDevice()
+    idle.pairing.close()
+    listeners = idle.connListeners.size
+  }
+  const qr = tv.pairing.start({ mode: 'candidate', deviceName: 'TV' }).qrPayload
+
+  const accepting = phone.pairing.accept({ uri: qr, phoneName: 'Phone', timeoutMs: 30_000 })
+  accepting.catch(() => {})
+  let reason = 'node_closed'
+  if (cell === 'CancelWhileConnecting') {
+    phone.pairing.cancel('cancelled')
+    reason = 'cancelled'
+  } else if (cell === 'VaultLockWhileConnecting') {
+    phone.lockVault()
+    reason = 'vault_locked'
+  } else {
+    phone.pairing.close()
+  }
+
+  const linked = await link(phone, tv)
+  const end = await settled(accepting)
+  found.check(
+    'P1',
+    end.error === reason,
+    `the handshake after the end did not fail with ${reason}: ${JSON.stringify(end)}`
+  )
+  found.check('P1', !phone.pairing.status().accepting, 'the handshake after the end shows its code')
+
+  await released(phone, [tv.key], listeners, found)
+  linked.close()
+  phone.pairing.close()
+  tv.pairing.close()
+  return found
+}
+
 test('overlapping pairing attempts keep the pairing invariants', async (t) => {
   const alive = setInterval(() => {}, 1_000)
   t.after(() => clearInterval(alive))
@@ -603,7 +737,10 @@ test('overlapping pairing attempts keep the pairing invariants', async (t) => {
     'CallerDropped',
     'RemoteCancelWhileBAccepts',
     'ASucceedsLateAfterBShows',
-    'ASucceedsLateAfterBFinishes'
+    'ASucceedsLateAfterBFinishes',
+    'CancelWhileConnecting',
+    'VaultLockWhileConnecting',
+    'CloseWhileConnecting'
   ]
   const rows = [`${'cell'.padEnd(28)} P1  P2  P3  P4`]
   const failures = []
@@ -613,7 +750,9 @@ test('overlapping pairing attempts keep the pairing invariants', async (t) => {
         ? await runAcceptCell()
         : cell.startsWith('ASucceedsLate')
           ? await runLateAcceptCell(cell)
-          : await runJoinCell(cell)
+          : cell.endsWith('WhileConnecting')
+            ? await runEndedAcceptCell(cell)
+            : await runJoinCell(cell)
     const mark = (invariant) => (found.broke(invariant) ? 'X ' : 'ok')
     rows.push(`${cell.padEnd(28)} ${mark('P1')}  ${mark('P2')}  ${mark('P3')}  ${mark('P4')}`)
     for (const [invariant, what] of found.list) failures.push(`${cell} ${invariant}: ${what}`)

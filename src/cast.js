@@ -1400,7 +1400,7 @@ export function createCastController({
     const node = getNode() || (ensureNode ? await ensureNode() : null)
     if (!node) throw new Error('P2P node is not started')
     node.joinLanTopic('cast', CAST_LAN_TOPIC)
-    const conn = await node.connectPeer(publicKey, { lan })
+    const conn = await node.connectPeer(publicKey, { lan, owner: 'cast' })
     const control = await openControl(conn, handlers)
     control.transport = node.isLanConnection(conn) ? 'lan' : 'p2p'
     return control
@@ -1455,7 +1455,7 @@ export function createCastController({
         }
       } finally {
         control.close()
-        getNode()?.leavePeer?.(key)
+        getNode()?.leavePeer?.(key, { owner: 'cast' })
       }
     }
     saved.set(record.id, record)
@@ -1481,7 +1481,7 @@ export function createCastController({
     const session = active
     active = null
     session?.control?.close()
-    if (session?.publicKey) getNode()?.leavePeer?.(session.publicKey)
+    if (session?.publicKey) getNode()?.leavePeer?.(session.publicKey, { owner: 'cast' })
   }
   function claim(mine, session) {
     if (mine !== attempt) {

@@ -38,6 +38,7 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
@@ -290,6 +291,7 @@ private fun MusicStage(
     val view = stageView(BottomCompanion.Music, state, VideoTransport()) ?: return
     val density = LocalDensity.current
     val haptics = LocalHapticFeedback.current
+    val direction = LocalLayoutDirection.current
     val scope = rememberCoroutineScope()
     val latestOnOpenFull by rememberUpdatedState(onOpenFull)
     val horizThresholdPx = remember(density) { with(density) { 48.dp.toPx() } }
@@ -306,12 +308,13 @@ private fun MusicStage(
         showBottomBar = showBottomBar,
         modifier = modifier
             .graphicsLayer {
-                translationX = dragX.value * 0.35f
+                // dragX runs start to end; the layer moves on screen axes.
+                translationX = NavLift.startX(dragX.value * 0.35f, 0f, direction)
                 val pullDown = dragY.value.coerceAtLeast(0f)
                 translationY = pullDown * 0.5f
                 alpha = (1f - (pullDown / (downThresholdPx * 2.2f))).coerceIn(0.35f, 1f)
             }
-            .pointerInput(horizThresholdPx, upThresholdPx, downThresholdPx) {
+            .pointerInput(horizThresholdPx, upThresholdPx, downThresholdPx, direction) {
                 var totalX = 0f
                 var totalY = 0f
                 detectDragGestures(
@@ -354,7 +357,8 @@ private fun MusicStage(
                         scope.launch { dragY.animateTo(0f) }
                     },
                 ) { change, dragAmount ->
-                    totalX += dragAmount.x
+                    // Toward the start skips ahead, in either layout direction.
+                    totalX += NavLift.startX(dragAmount.x, 0f, direction)
                     totalY += dragAmount.y
                     if (abs(totalX) >= abs(totalY)) {
                         change.consume()

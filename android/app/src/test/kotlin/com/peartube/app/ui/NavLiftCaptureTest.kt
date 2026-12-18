@@ -28,6 +28,8 @@ import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.hapticfeedback.HapticFeedback
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
@@ -112,9 +114,17 @@ class NavLiftCaptureTest {
         (model.worker.field("lifecycle") as ExecutorCoroutineDispatcher).close()
     }
 
-    private fun show(stage: BottomCompanion = BottomCompanion.None, reducedMotion: Boolean = false) {
+    /** Right-to-left mirrors the whole bar (Arabic, Hebrew); touches still arrive in screen coordinates. */
+    private var direction by mutableStateOf(LayoutDirection.Ltr)
+
+    private fun show(
+        stage: BottomCompanion = BottomCompanion.None,
+        reducedMotion: Boolean = false,
+        layout: LayoutDirection = LayoutDirection.Ltr,
+    ) {
         NavbarLabState.style = NavbarStyle.OpticalLoupe
         live = stage
+        direction = layout
         activity = Robolectric.buildActivity(ComponentActivity::class.java).setup().windowFocusChanged(true).get()
         activity.actionBar?.hide()
         if (reducedMotion) android.provider.Settings.Global.putFloat(
@@ -132,7 +142,7 @@ class NavLiftCaptureTest {
         }
         activity.setContent {
             var current by remember { mutableStateOf(Room.Home) }
-            CompositionLocalProvider(LocalHapticFeedback provides recorder) {
+            CompositionLocalProvider(LocalHapticFeedback provides recorder, LocalLayoutDirection provides direction) {
                 Box(Modifier.fillMaxSize().background(Bg)) {
                     Column(Modifier.padding(22.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
                         Text("Your artists", color = Ink, fontSize = 22.sp)
@@ -152,7 +162,7 @@ class NavLiftCaptureTest {
         rule.waitForIdle()
         if (stage == BottomCompanion.None) {
             rooms = listOf("Home", "Watch", "Listen", "Find").map { label ->
-                rule.onNode(SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Tab) and hasContentDescription(label))
+                rule.onNode(tab and hasContentDescription(label))
                     .fetchSemanticsNode().boundsInWindow
             }
         }
@@ -161,7 +171,14 @@ class NavLiftCaptureTest {
     /** The four room tabs at rest, in window coordinates, as the user sees them. */
     private lateinit var rooms: List<Rect>
 
+    private val tab = SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Tab)
+
     private fun roomCenter(i: Int): Offset = rooms[i].center
+
+    /** +1 when Find lies right of Home on screen, -1 when the bar is mirrored. */
+    private val towardFind get() = if (rooms[3].center.x > rooms[0].center.x) 1f else -1f
+
+    private val suffix get() = if (direction == LayoutDirection.Rtl) "-rtl" else ""
 
     /** Touches in window coordinates, so a gesture can cross from one part of the bar to another. */
     private fun touch(block: TouchInjectionScope.(toLocal: (Offset) -> Offset) -> Unit) {
@@ -210,22 +227,26 @@ class NavLiftCaptureTest {
         assertTrue("key cap clears the room by 18 dp (gap ${gap / density} dp)", gap >= 18 * density)
     }
 
-    @Test fun slideLiftsEachRoomAboveTheThumbAndOpensTheLastOnLift() {
-        show()
+    @Test fun slideLiftsEachRoomAboveTheThumbAndOpensTheLastOnLift() = slideOverEachRoom(LayoutDirection.Ltr)
+
+    @Test fun rightToLeftSlideLiftsTheRoomUnderTheThumb() = slideOverEachRoom(LayoutDirection.Rtl)
+
+    private fun slideOverEachRoom(layout: LayoutDirection) {
+        show(layout = layout)
         press(roomCenter(0))
-        capture("lift-press")
+        capture("lift-press$suffix")
         assertEquals("a press alone lifts nothing", 0, keyCaps().size)
 
         slideTo(roomCenter(1))
-        capture("lift-watch")
+        capture("lift-watch$suffix")
         assertKeyCapOver(1)
 
         slideTo(roomCenter(3))
-        capture("lift-search")
+        capture("lift-search$suffix")
         assertKeyCapOver(3)
 
         lift()
-        capture("lift-release")
+        capture("lift-release$suffix")
         assertEquals("the lift opens Find", listOf(3), picks)
         assertEquals("the key cap drops on lift", 0, keyCaps().size)
         val tick = HapticFeedbackType.SegmentTick
@@ -236,10 +257,14 @@ class NavLiftCaptureTest {
         )
     }
 
-    @Test fun aShortSlideStaysATapAndASlidePastTheEndKeepsFind() {
-        show()
+    @Test fun aShortSlideStaysATapAndASlidePastTheEndKeepsFind() = shortSlideAndOvershoot(LayoutDirection.Ltr)
+
+    @Test fun rightToLeftShortSlideStaysATapAndTheOvershootKeepsFind() = shortSlideAndOvershoot(LayoutDirection.Rtl)
+
+    private fun shortSlideAndOvershoot(layout: LayoutDirection) {
+        show(layout = layout)
         press(roomCenter(1))
-        slideTo(roomCenter(1) + Offset(10 * density, 0f))
+        slideTo(roomCenter(1) + Offset(10 * density * towardFind, 0f))
         assertEquals("10 dp is still a tap", 0, keyCaps().size)
         lift()
         rule.waitForIdle()
@@ -247,7 +272,8 @@ class NavLiftCaptureTest {
 
         haptics.clear()
         press(roomCenter(2))
-        slideTo(Offset(rooms[3].right + 40 * density, roomCenter(3).y))
+        val pastFind = if (towardFind > 0) rooms[3].right + 40 * density else rooms[3].left - 40 * density
+        slideTo(Offset(pastFind, roomCenter(3).y))
         assertKeyCapOver(3)
         slideTo(roomCenter(3))
         assertKeyCapOver(3)
@@ -283,25 +309,48 @@ class NavLiftCaptureTest {
         assertEquals("key cap face is solid Pearl at once", Pearl.toArgb(), pixel)
     }
 
-    @Test fun aSlideFromAnywhereOnTheFoldedRoomCircleUnfoldsAndLiftsTheRoom() {
-        show()
+    @Test fun aSlideFromAnywhereOnTheFoldedRoomCircleUnfoldsAndLiftsTheRoom() = slideFromFoldedCircle(LayoutDirection.Ltr)
+
+    @Test fun rightToLeftSlideFromTheFoldedRoomCircleLiftsTheRoom() = slideFromFoldedCircle(LayoutDirection.Rtl)
+
+    private fun slideFromFoldedCircle(layout: LayoutDirection) {
+        show(layout = layout)
+        val sideOfFind = towardFind
         live = stage(music = playingMusic)
         rule.waitForIdle()
         val anchor = rule.onNodeWithTag("nav.anchor").fetchSemanticsNode().boundsInWindow
         assertEquals("the folded room circle is 56 dp", 56f, anchor.width / density, 0.5f)
         rule.onNodeWithText("Home").assertIsDisplayed()
-        capture("lift-folded")
-        // Start near the circle's right edge, not its center.
-        press(Offset(anchor.right - density, anchor.center.y))
+        capture("lift-folded$suffix")
+        // Start 1 dp inside the circle's edge that faces the rooms, not at its center.
+        press(Offset(if (sideOfFind > 0) anchor.right - density else anchor.left + density, anchor.center.y))
         val watch = roomCenter(1)
         touch { local -> moveTo(local(Offset(watch.x, anchor.center.y))) }
-        capture("lift-folded-watch")
+        capture("lift-folded-watch$suffix")
         assertKeyCapOver(1)
         lift()
         rule.waitForIdle()
         assertEquals(listOf(1), picks)
         // From the circle's edge the slide unfolds the rooms with the thumb already over Watch: one tick, then the lift.
         assertEquals(listOf(HapticFeedbackType.SegmentTick, HapticFeedbackType.Confirm), haptics)
+    }
+
+    @Test fun aTapOnTheFoldedRoomCircleUnfoldsTheRoomsInEitherDirection() {
+        show()
+        for (layout in LayoutDirection.entries) {
+            direction = layout
+            live = BottomCompanion.None
+            rule.waitForIdle()
+            live = stage(music = playingMusic)
+            rule.waitForIdle()
+            rule.onNodeWithTag("nav.anchor").performClick()
+            rule.waitForIdle()
+            assertEquals("$layout: a tap unfolds the four rooms", 4, rule.onAllNodes(tab).fetchSemanticsNodes().size)
+            rule.onNode(tab and hasContentDescription("Listen")).performClick()
+            rule.waitForIdle()
+            assertEquals("$layout: then a tap picks Listen", listOf(2), picks)
+            picks.clear()
+        }
     }
 
     /** The one slot, filled by whichever session the bar's single source of truth picks. */
@@ -349,11 +398,12 @@ class NavLiftCaptureTest {
             Case(stage(video = film, videoMode = VideoDisplayMode.BackgroundAudio), "Pause", "Stop background audio", 2400f / 10140),
         )
         val progress = SemanticsMatcher.keyIsDefined(SemanticsProperties.ProgressBarRangeInfo)
-        for (style in NavbarStyle.entries) {
+        for (layout in LayoutDirection.entries) for (style in NavbarStyle.entries) {
+            direction = layout
             NavbarLabState.style = style
             live = BottomCompanion.None
             rule.waitForIdle()
-            assertEquals("$style idle", 0, rule.onAllNodes(progress, useUnmergedTree = true).fetchSemanticsNodes().size)
+            assertEquals("$layout $style idle", 0, rule.onAllNodes(progress, useUnmergedTree = true).fetchSemanticsNodes().size)
             for (case in cases) {
                 live = case.session
                 rule.waitForIdle()
@@ -361,7 +411,7 @@ class NavLiftCaptureTest {
                 rule.onNodeWithContentDescription(case.close).assertIsDisplayed()
                 val actual = rule.onNode(progress, useUnmergedTree = true).fetchSemanticsNode()
                     .config[SemanticsProperties.ProgressBarRangeInfo].current
-                assertEquals("$style ${case.close}", case.progress, actual, 0.001f)
+                assertEquals("$layout $style ${case.close}", case.progress, actual, 0.001f)
             }
         }
     }
@@ -386,7 +436,8 @@ class NavLiftCaptureTest {
         val musicFlow = model.music.javaClass.getDeclaredField("_state").apply { isAccessible = true }
             .get(model.music) as MutableStateFlow<MusicState>
         val loadingCast = tvCast.copy(state = tvCast.state.copy(buffering = true))
-        for (style in NavbarStyle.entries) {
+        for (layout in LayoutDirection.entries) for (style in NavbarStyle.entries) {
+            direction = layout
             NavbarLabState.style = style
             for (name in listOf("music", "cast", "sound-only video")) {
                 musicFlow.value = playingMusic.copy(buffering = true)
@@ -403,8 +454,8 @@ class NavLiftCaptureTest {
                 pause.performClick()
                 rule.waitForIdle()
                 when (name) {
-                    "music" -> assertEquals("$style: Pause stops the loading music", false, model.musicState.value.playing)
-                    else -> assertEquals("$style: Pause reaches the loading video", togglesBefore + 1, videoToggles)
+                    "music" -> assertEquals("$layout $style: Pause stops the loading music", false, model.musicState.value.playing)
+                    else -> assertEquals("$layout $style: Pause reaches the loading video", togglesBefore + 1, videoToggles)
                 }
             }
         }

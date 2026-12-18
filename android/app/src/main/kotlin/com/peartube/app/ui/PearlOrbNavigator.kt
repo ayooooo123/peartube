@@ -75,6 +75,8 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -382,6 +384,7 @@ internal fun LiftCapsule(
     }
     // A slide may start anywhere on the folded room circle.
     val lensHitZonePx = remember(density) { with(density) { (LiftFoldInset + LiftFoldSize).toPx() } }
+    val direction = LocalLayoutDirection.current
 
     BackHandler(enabled = loupeUnfurled) {
         loupeUnfurled = false
@@ -409,7 +412,6 @@ internal fun LiftCapsule(
 
     val latestFolded by rememberUpdatedState(folded)
     val latestUnfurled by rememberUpdatedState(loupeUnfurled)
-    val latestWidth by rememberUpdatedState(barWidthPx)
     val latestPickRoom by rememberUpdatedState(::pickRoom)
 
     val showFullRooms = !folded || loupeUnfurled
@@ -429,11 +431,13 @@ internal fun LiftCapsule(
                 .shadow(18.dp, capsuleShape)
                 .cardSurface(capsuleShape)
                 .border(StrokeHairline, rimAccent, capsuleShape)
-                .pointerInput(drag, lensHitZonePx) {
+                .pointerInput(drag, lensHitZonePx, direction) {
                     awaitEachGesture {
+                        val width = size.width.toFloat()
                         val down = awaitFirstDown(requireUnconsumed = false)
-                        if (latestFolded && !latestUnfurled && down.position.x > lensHitZonePx) return@awaitEachGesture
-                        drag.start(down.position.x, accepted = true)
+                        val downX = NavLift.startX(down.position.x, width, direction)
+                        if (latestFolded && !latestUnfurled && downX > lensHitZonePx) return@awaitEachGesture
+                        drag.start(downX, accepted = true)
                         try {
                             while (true) {
                                 val change = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
@@ -445,7 +449,7 @@ internal fun LiftCapsule(
                                     }
                                     break
                                 }
-                                val entered = drag.move(change.position.x, latestWidth.toFloat())
+                                val entered = drag.move(NavLift.startX(change.position.x, width, direction), width)
                                 val room = drag.room ?: continue
                                 change.consume()
                                 if (latestFolded && !latestUnfurled) loupeUnfurled = true
@@ -551,7 +555,8 @@ internal fun LiftCapsule(
                             .border(0.75.dp, Pearl.copy(alpha = 0.40f), CircleShape)
                             .testTag("nav.anchor")
                             .semantics {
-                                contentDescription = "Navigation: ${activeRoom.label}. Tap or slide right to switch rooms"
+                                val toward = if (direction == LayoutDirection.Rtl) "left" else "right"
+                                contentDescription = "Navigation: ${activeRoom.label}. Tap or slide $toward to switch rooms"
                             }
                             .clickable {
                                 haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
@@ -716,6 +721,7 @@ private fun HiFiMonolithNavigator(
     var scrubbingGroove by remember { mutableStateOf(false) }
     var scrubFraction by remember { mutableFloatStateOf(0f) }
     var grooveWidthPx by remember { mutableIntStateOf(1) }
+    val direction = LocalLayoutDirection.current
     val swipeThresholdPx = remember(density) { with(density) { 28.dp.toPx() } }
 
     LaunchedEffect(hasLiveCompanion, hasCast) {
@@ -882,14 +888,17 @@ private fun HiFiMonolithNavigator(
                                 .progressSemantics(displayFraction)
                                 .padding(horizontal = 12.dp)
                                 .onSizeChanged { if (it.width > 0) grooveWidthPx = it.width }
-                                .pointerInput(durationMs) {
+                                .pointerInput(durationMs, direction) {
                                     if (durationMs <= 0L) return@pointerInput
+                                    fun fractionAt(x: Float): Float {
+                                        val w = grooveWidthPx.coerceAtLeast(1).toFloat()
+                                        return (NavLift.startX(x, w, direction) / w).coerceIn(0f, 1f)
+                                    }
                                     var lastStep = -1
                                     detectHorizontalDragGestures(
                                         onDragStart = { offset ->
                                             scrubbingGroove = true
-                                            val w = grooveWidthPx.coerceAtLeast(1)
-                                            scrubFraction = (offset.x / w.toFloat()).coerceIn(0f, 1f)
+                                            scrubFraction = fractionAt(offset.x)
                                             haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                                         },
                                         onDragEnd = {
@@ -900,8 +909,7 @@ private fun HiFiMonolithNavigator(
                                         onDragCancel = { scrubbingGroove = false },
                                         onHorizontalDrag = { change, _ ->
                                             change.consume()
-                                            val w = grooveWidthPx.coerceAtLeast(1)
-                                            scrubFraction = (change.position.x / w.toFloat()).coerceIn(0f, 1f)
+                                            scrubFraction = fractionAt(change.position.x)
                                             val step = (scrubFraction * 24f).toInt()
                                             if (step != lastStep) {
                                                 lastStep = step

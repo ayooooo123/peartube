@@ -1,11 +1,21 @@
 package com.peartube.app.ui
 
+import androidx.compose.ui.unit.LayoutDirection
 import kotlin.math.abs
 import kotlin.math.floor
 import kotlin.math.min
 
 /** The bottom bar's thumb slide in pure numbers, so it is tested without Compose. Positions are pixels. */
 internal object NavLift {
+    /**
+     * A pointer's [x] (pixels from the left, as touches arrive) measured from the start edge of a box [width] wide,
+     * the edge that Compose lays rows and offsets out from: the right edge in a right-to-left layout. Every hit test
+     * and room pick in the bar goes through this. With [width] 0 it turns a left-to-right distance into a
+     * start-to-end one.
+     */
+    fun startX(x: Float, width: Float, direction: LayoutDirection): Float =
+        if (direction == LayoutDirection.Rtl) width - x else x
+
     /** The room under [x] on a track of [trackWidth] split into [rooms] equal slots; outside the track, the end room. */
     fun roomAt(x: Float, trackWidth: Float, rooms: Int): Int {
         if (trackWidth <= 0f) return 0
@@ -33,7 +43,7 @@ internal object NavLift {
 
 /**
  * One thumb slide across the rooms: [start] at the press, [move] to each new thumb x, [end] at the lift.
- * x is measured from the bar's left edge; [trackInsetPx] is the bar's padding around the room track.
+ * x is measured from the bar's start edge ([NavLift.startX]); [trackInsetPx] is the bar's padding around the room track.
  */
 internal class LiftDrag(
     private val thresholdPx: Float,

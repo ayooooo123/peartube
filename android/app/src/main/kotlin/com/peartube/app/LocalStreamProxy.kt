@@ -17,6 +17,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.runBlocking
 
 /**
  * Lightweight loopback-only (127.0.0.1) HTTP Range proxy that bridges HTTPS audio streams
@@ -26,7 +27,7 @@ import java.util.concurrent.atomic.AtomicLong
  */
 internal object LocalStreamProxy {
     private data class Target(
-        val url: String = "",
+        @Volatile var url: String = "",
         val userAgent: String = "",
         val localFile: File? = null,
         @Volatile var resolvedUrl: String = "",
@@ -591,8 +592,38 @@ internal object LocalStreamProxy {
         }
     }
 
+    /**
+     * Signed googlevideo URLs can be refused (403/410) long before they expire. Re-resolve the
+     * same format once and retry; a second refusal reaches the player with its status.
+     */
     private fun openUpstream(target: Target, range: String?, initialMethod: String = "GET"): HttpURLConnection {
-        var currentUrl = target.resolvedUrl.ifBlank { target.url }
+        val used = target.url
+        val conn = openUpstreamOnce(target, range, initialMethod)
+        val code = conn.responseCode
+        if ((code != 403 && code != 410) || !URL(used).host.endsWith(".googlevideo.com", ignoreCase = true)) {
+            return conn
+        }
+        if (!refreshTarget(target, used)) return conn
+        runCatching { conn.disconnect() }
+        return openUpstreamOnce(target, range, initialMethod)
+    }
+
+    /** True when [target] now has a URL other than [refused]; concurrent refusals share one re-resolve. */
+    private fun refreshTarget(target: Target, refused: String): Boolean = synchronized(target) {
+        if (target.url != refused) return true
+        val (url, length) = runCatching {
+            runBlocking { ExternalDiscoveryApi.refreshYouTubeAudioUrl(refused) }
+        }.getOrNull() ?: return false
+        // Another length means other bytes; offsets the player already holds would be wrong.
+        if (target.contentLength > 0L && length != target.contentLength) return false
+        target.url = url
+        target.resolvedUrl = ""
+        true
+    }
+
+    private fun openUpstreamOnce(target: Target, range: String?, initialMethod: String): HttpURLConnection {
+        val startUrl = target.url
+        var currentUrl = target.resolvedUrl.ifBlank { startUrl }
         var method = initialMethod
         var redirects = 0
         while (true) {
@@ -620,7 +651,7 @@ internal object LocalStreamProxy {
                 code == 307 ||
                 code == 308
             if (!isRedirect || redirects >= MAX_REDIRECTS) {
-                if (code in 200..299 && currentUrl != target.url) {
+                if (code in 200..299 && currentUrl != startUrl) {
                     target.resolvedUrl = currentUrl
                 }
                 return conn

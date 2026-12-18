@@ -2470,6 +2470,77 @@ object ExternalDiscoveryApi {
         ),
     )
 
+    private suspend fun postYouTubePlayer(
+        cleanId: String,
+        profile: YtAudioClientProfile,
+        visitor: String,
+    ): String? {
+        val clientObj = JSONObject()
+            .put("clientName", profile.clientName)
+            .put("clientVersion", profile.clientVersion)
+            .put("hl", "en")
+            .put("gl", "US")
+            .apply {
+                for ((k, v) in profile.extraFields) {
+                    put(k, v)
+                }
+                if (visitor.isNotEmpty()) put("visitorData", visitor)
+            }
+        val payload = JSONObject()
+            .put("videoId", cleanId)
+            .put("contentCheckOk", true)
+            .put("racyCheckOk", true)
+            .put("context", JSONObject().put("client", clientObj))
+        val headers = LinkedHashMap<String, String>().apply {
+            put("Content-Type", "application/json")
+            put("User-Agent", profile.userAgent)
+            put("X-YouTube-Client-Name", profile.nameId)
+            put("X-YouTube-Client-Version", profile.clientVersion)
+            if (visitor.isNotEmpty()) put("X-Goog-Visitor-Id", visitor)
+        }
+        return httpPostText(
+            url = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
+            body = payload.toString(),
+            headers = headers,
+            connectTimeoutMs = AUDIO_PLAYER_CONNECT_TIMEOUT_MS,
+            readTimeoutMs = AUDIO_PLAYER_READ_TIMEOUT_MS,
+        )
+    }
+
+    private data class YouTubeStreamOrigin(val videoId: String, val profile: YtAudioClientProfile)
+
+    /** Which video and client signed each recently resolved googlevideo URL. */
+    private val youTubeStreamOrigins = java.util.Collections.synchronizedMap(
+        object : LinkedHashMap<String, YouTubeStreamOrigin>() {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, YouTubeStreamOrigin>) = size > 64
+        },
+    )
+
+    private fun itagOf(url: String): String? = Regex("""[?&]itag=(\d+)""").find(url)?.groupValues?.get(1)
+
+    /**
+     * A new signed URL for the same format as [refusedUrl] once googlevideo starts refusing it:
+     * the same video, client, user agent and itag. Null when [refusedUrl] was not resolved here,
+     * or the player no longer offers that itag.
+     */
+    internal suspend fun refreshYouTubeAudioUrl(refusedUrl: String): Pair<String, Long>? = withContext(Dispatchers.IO) {
+        val origin = youTubeStreamOrigins[refusedUrl] ?: return@withContext null
+        val itag = itagOf(refusedUrl) ?: return@withContext null
+        val visitor = fetchYouTubeVisitorData(origin.videoId)
+        val body = postYouTubePlayer(origin.videoId, origin.profile, visitor) ?: return@withContext null
+        val formats = runCatching {
+            JSONObject(body).optJSONObject("streamingData")?.optJSONArray("adaptiveFormats")
+        }.getOrNull() ?: return@withContext null
+        for (i in 0 until formats.length()) {
+            val f = formats.optJSONObject(i) ?: continue
+            val url = f.optString("url").trim()
+            if (url.isEmpty() || f.optString("itag").ifEmpty { itagOf(url).orEmpty() } != itag) continue
+            youTubeStreamOrigins[url] = origin
+            return@withContext url to (f.optString("contentLength").toLongOrNull() ?: -1L)
+        }
+        null
+    }
+
     private suspend fun tryYouTubeAudioPlayerLadder(
         cleanId: String,
         initialVisitor: String,
@@ -2478,36 +2549,7 @@ object ExternalDiscoveryApi {
         var lastFailure: AudioStreamResolveOutcome? = null
         for (profile in ytAudioClientLadder) {
             currentCoroutineContext().ensureActive()
-            val clientObj = JSONObject()
-                .put("clientName", profile.clientName)
-                .put("clientVersion", profile.clientVersion)
-                .put("hl", "en")
-                .put("gl", "US")
-                .apply {
-                    for ((k, v) in profile.extraFields) {
-                        put(k, v)
-                    }
-                    if (activeVisitor.isNotEmpty()) put("visitorData", activeVisitor)
-                }
-            val payload = JSONObject()
-                .put("videoId", cleanId)
-                .put("contentCheckOk", true)
-                .put("racyCheckOk", true)
-                .put("context", JSONObject().put("client", clientObj))
-            val headers = LinkedHashMap<String, String>().apply {
-                put("Content-Type", "application/json")
-                put("User-Agent", profile.userAgent)
-                put("X-YouTube-Client-Name", profile.nameId)
-                put("X-YouTube-Client-Version", profile.clientVersion)
-                if (activeVisitor.isNotEmpty()) put("X-Goog-Visitor-Id", activeVisitor)
-            }
-            val body = httpPostText(
-                url = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
-                body = payload.toString(),
-                headers = headers,
-                connectTimeoutMs = AUDIO_PLAYER_CONNECT_TIMEOUT_MS,
-                readTimeoutMs = AUDIO_PLAYER_READ_TIMEOUT_MS,
-            ) ?: continue
+            val body = postYouTubePlayer(cleanId, profile, activeVisitor) ?: continue
             val nextVisitor = runCatching {
                 JSONObject(body)
                     .optJSONObject("responseContext")
@@ -2520,6 +2562,7 @@ object ExternalDiscoveryApi {
             }
             val outcome = parseYouTubeAudioStreamOutcome(body, cleanId, profile.userAgent)
             if (outcome.stream != null) {
+                youTubeStreamOrigins[outcome.stream.streamUrl] = YouTubeStreamOrigin(cleanId, profile)
                 return outcome to activeVisitor
             }
             if (!outcome.errorMessage.isNullOrBlank()) {

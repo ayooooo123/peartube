@@ -798,9 +798,9 @@ test('a plan for an import folder that is gone waits for it', async (t) => {
 // A plan without identities (an earlier version wrote none) whose recovery stops after a rename and before the next
 // save: the download is gone from the download folder, and only the identity that the recovery saved with its temp
 // folder shows which file at the planned name is the download, so the next start puts it on the list of mirrored files.
+// Windows has no identity (`fileIdentity`): there a recovery lists only the files that it moves itself.
 test(
   'a restart that stops after a rename lists the file that it moved',
-  { skip: process.platform === 'win32' },
   async (t) => {
     const storage = mkdtempSync(join(tmpdir(), 'pt-slsk-rename-stop-'))
     t.after(() => rmSync(storage, { recursive: true, force: true }))
@@ -832,9 +832,10 @@ test(
       readdirSync(album).filter((n) => n.endsWith('.flac')),
       ['01 - One.flac']
     )
+    const list = join(album, MIRRORED_LIST)
     assert.deepEqual(
-      JSON.parse(readFileSync(join(album, MIRRORED_LIST), 'utf8')),
-      ['01 - One.flac'],
+      existsSync(list) ? JSON.parse(readFileSync(list, 'utf8')) : [],
+      process.platform === 'win32' ? [] : ['01 - One.flac'],
       'the moved file is on the list of mirrored files'
     )
     const saved = JSON.parse(readFileSync(join(storage, 'soulseek-jobs.json'), 'utf8')).jobs[0]

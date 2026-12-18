@@ -591,10 +591,68 @@ class AudioStreamCacheTest {
         }
     }
 
+    // The player (oxideav-http) answers a short body with `Range: bytes=<received>-`; the proxy must
+    // serve the rest from that byte with a new upstream request.
     @Test
-    fun playbackErrorLeadsWithStatusInsteadOfLoopbackUrl() {
-        val error = "demux error: I/O error: HTTP GET http://127.0.0.1:38155/s/abc bytes=1048576-: status 403 Forbidden"
-        assertEquals("HTTP 403: audio stream request failed", LocalStreamProxy.playbackError(error))
+    fun youtubeResponseCutMidSongResumesFromTheCut() {
+        val size = 64 * 1024
+        val cut = 20_000
+        val payload = ByteArray(size) { (it % 241).toByte() }
+        val ranges = java.util.Collections.synchronizedList(ArrayList<String>())
+        val previous = FreshSessionNetwork.connectionFactoryForTesting
+        try {
+            FreshSessionNetwork.connectionFactoryForTesting = { url, _ ->
+                object : HttpURLConnection(url) {
+                    override fun connect() {}
+                    override fun disconnect() {}
+                    override fun usingProxy() = false
+                    override fun getResponseCode() = 206
+                    private fun span() = LocalStreamProxy.parseRangeHeader(getRequestProperty("Range"), size.toLong())!!
+                    override fun getHeaderField(name: String) = when (name.lowercase()) {
+                        "content-range" -> span().let { (s, e) -> "bytes $s-$e/$size" }
+                        "content-length" -> span().let { (s, e) -> (e - s + 1).toString() }
+                        "content-type" -> "audio/webm"
+                        else -> null
+                    }
+                    override fun getInputStream(): java.io.InputStream {
+                        ranges.add(getRequestProperty("Range"))
+                        val (s, e) = span()
+                        val body = payload.copyOfRange(s.toInt(), e.toInt() + 1)
+                        if (s > 0L) return body.inputStream()
+                        // The first response drops after `cut` bytes, as a reset connection does.
+                        return object : java.io.InputStream() {
+                            private var pos = 0
+                            override fun read(): Int {
+                                if (pos >= cut) throw java.io.IOException("connection reset")
+                                return body[pos++].toInt() and 0xff
+                            }
+                        }
+                    }
+                }
+            }
+            val proxy = LocalStreamProxy.register(
+                "https://audio.googlevideo.com/videoplayback",
+                contentLength = size.toLong(),
+                contentType = "audio/webm",
+            )
+            fun read(range: String): ByteArray {
+                val conn = URL(proxy).openConnection() as HttpURLConnection
+                conn.setRequestProperty("Range", range)
+                assertEquals(206, conn.responseCode)
+                val out = java.io.ByteArrayOutputStream()
+                runCatching { conn.inputStream.use { it.copyTo(out) } }
+                conn.disconnect()
+                return out.toByteArray()
+            }
+            val head = read("bytes=0-")
+            assertEquals("the cut response ends at the cut", cut, head.size)
+            val rest = read("bytes=${head.size}-")
+            assertArrayEquals(payload, head + rest)
+            assertEquals(2, ranges.size)
+            assertEquals(cut.toLong(), LocalStreamProxy.parseRangeHeader(ranges[1], size.toLong())!!.first)
+        } finally {
+            FreshSessionNetwork.connectionFactoryForTesting = previous
+        }
     }
 
     private fun readHttpLine(inp: BufferedInputStream): String? {

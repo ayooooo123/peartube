@@ -4,7 +4,8 @@
 //! desktop/bundle.sh sets together) runs worklet/updater.js in a second bare-kit worklet beside
 //! the engine. pear-runtime-updater follows the link's drive and stages each newer app bundle
 //! under `<data>/pear-runtime/next`, and the worklet reports what it does as [`Event`]s. A build
-//! without a link has no updater: [`start`] returns [`Status::Off`].
+//! without a link has no updater: [`start`] returns [`Status::Off`]. Its Corestore lives in the
+//! app's cache folder (`<store>/pear-runtime/corestore`), which backups skip: peers serve it again.
 
 use std::ffi::CString;
 use std::fs;
@@ -12,6 +13,7 @@ use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use futures_channel::mpsc;
@@ -41,7 +43,7 @@ pub enum Plan {
     Off,
     /// An update swaps the app bundle for the staged one with a rename beside the app's data,
     /// which cannot happen here: on a disk image or another volume than the data, or in a
-    /// folder this user cannot write.
+    /// folder this user cannot write (as /Applications is for a standard user).
     MoveToApplications,
     /// The updater runs with this config.
     Run(Config),
@@ -50,8 +52,11 @@ pub enum Plan {
 /// The updater's options: worklet/updater-core.js's `startUpdater` options.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Config {
-    /// The app's data folder; the updater keeps its store and staged bundles in `pear-runtime/`.
+    /// The app's data folder; the updater stages bundles in `pear-runtime/next`, on the app's
+    /// volume.
     pub dir: PathBuf,
+    /// The updater's Corestore, in the app's cache folder.
+    pub store: PathBuf,
     /// The pear:// link of the drive that publishes the app.
     pub upgrade: String,
     /// The running app's version.
@@ -62,15 +67,15 @@ pub struct Config {
     pub name: String,
     /// A version that failed to start on this machine, which the updater leaves alone.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub skip: Option<String>,
+    pub rejected: Option<String>,
     /// DHT bootstrap nodes, for test builds on a local testnet.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bootstrap: Option<Vec<String>>,
 }
 
-/// Plans the updater for the executable `exe`, which keeps its data in `data_dir` and updates
-/// from `link`.
-pub fn plan(link: Option<&str>, exe: &Path, data_dir: &Path) -> Plan {
+/// Plans the updater for the executable `exe`, which keeps its data in `data_dir` and its
+/// stores in `store_dir`, and updates from `link`.
+pub fn plan(link: Option<&str>, exe: &Path, data_dir: &Path, store_dir: &Path) -> Plan {
     let (Some(upgrade), Some(app)) = (link.filter(|link| !link.is_empty()), bundle_of(exe)) else {
         return Plan::Off;
     };
@@ -79,11 +84,12 @@ pub fn plan(link: Option<&str>, exe: &Path, data_dir: &Path) -> Plan {
     }
     Plan::Run(Config {
         dir: data_dir.to_path_buf(),
+        store: store_dir.join("pear-runtime").join("corestore"),
         upgrade: upgrade.to_owned(),
         version: VERSION.to_owned(),
         app: app.to_path_buf(),
         name: BUNDLE_NAME.to_owned(),
-        skip: None,
+        rejected: None,
         bootstrap: UPGRADE_BOOTSTRAP.map(|nodes| nodes.split(',').map(str::to_owned).collect()),
     })
 }
@@ -157,41 +163,83 @@ pub enum Status {
     Off,
     /// See [`Plan::MoveToApplications`].
     MoveToApplications,
-    /// The updater runs, and reports on `events`. Dropping `updater` stops it.
-    Running { updater: Updater, events: mpsc::UnboundedReceiver<Event> },
+    /// The updater runs until [`stop`], and reports on `events`.
+    Running { events: mpsc::UnboundedReceiver<Event> },
 }
 
-/// The running updater worklet. Dropping it stops the updater.
+/// How long the updater may take to close its swarm and store before it is terminated.
+#[cfg(feature = "updater")]
+const CLOSE_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The running updater worklet. Dropping it closes the updater: see [`Updater::close`].
 pub struct Updater {
     #[cfg(feature = "updater")]
     worklet: std::sync::Arc<bare_kit::Worklet>,
+    /// Whether [`Updater::close`] ran: the pipe ends once.
+    #[cfg(feature = "updater")]
+    closing: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(feature = "updater")]
+impl Updater {
+    /// Asks the updater to close its swarm and store, waits up to [`CLOSE_GRACE`] for the
+    /// worklet to exit, then terminates it. Whether it exited on its own, in time.
+    pub fn close(&self) -> bool {
+        let again = self.closing.swap(true, std::sync::atomic::Ordering::SeqCst);
+        if again || self.worklet.exit_code().is_some() {
+            return self.worklet.exit_code().is_some();
+        }
+        self.worklet.end();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worklet = std::sync::Arc::clone(&self.worklet);
+        let waiter = std::thread::Builder::new().name("peartube-updater-exit".into()).spawn(move || {
+            let _ = tx.send(worklet.wait());
+        });
+        let exited = waiter.is_ok() && rx.recv_timeout(CLOSE_GRACE).is_ok();
+        if !exited {
+            self.worklet.terminate();
+        }
+        exited
+    }
 }
 
 #[cfg(feature = "updater")]
 impl Drop for Updater {
     fn drop(&mut self) {
-        self.worklet.terminate();
+        self.close();
     }
 }
 
-/// Starts the updater this build plans for the running app, which keeps its data in `data_dir`.
+/// The updater [`start`] started, until [`stop`].
+static RUNNING: Mutex<Option<Updater>> = Mutex::new(None);
+
+/// Starts the updater this build plans for the running app, which keeps its data in `data_dir`
+/// and its stores in `store_dir`.
 #[cfg(feature = "updater")]
-pub fn start(data_dir: &Path) -> io::Result<Status> {
+pub fn start(data_dir: &Path, store_dir: &Path) -> io::Result<Status> {
     let exe = fs::canonicalize(std::env::current_exe()?)?;
-    Ok(match plan(UPGRADE_LINK, &exe, data_dir) {
+    Ok(match plan(UPGRADE_LINK, &exe, data_dir, store_dir) {
         Plan::Off => Status::Off,
         Plan::MoveToApplications => Status::MoveToApplications,
         Plan::Run(config) => {
             let (updater, events) = spawn(&config)?;
-            Status::Running { updater, events }
+            let previous = RUNNING.lock().unwrap_or_else(|err| err.into_inner()).replace(updater);
+            drop(previous);
+            Status::Running { events }
         }
     })
 }
 
 /// This build has no updater.
 #[cfg(not(feature = "updater"))]
-pub fn start(_data_dir: &Path) -> io::Result<Status> {
+pub fn start(_data_dir: &Path, _store_dir: &Path) -> io::Result<Status> {
     Ok(Status::Off)
+}
+
+/// Closes the running updater, if any, as the app quits: see [`Updater::close`].
+pub fn stop() {
+    let updater = RUNNING.lock().unwrap_or_else(|err| err.into_inner()).take();
+    drop(updater);
 }
 
 /// worklet/updater.js, packed by build.rs.
@@ -215,10 +263,11 @@ pub fn spawn(config: &Config) -> io::Result<(Updater, mpsc::UnboundedReceiver<Ev
         .arg(options)
         .start("/updater.bundle")
         .map_err(|err| io::Error::other(format!("start the updater worklet: {err}")))?;
-    let worklet = Arc::new(worklet);
+    // From here on, a failure drops `updater`, which closes the worklet's swarm and store.
+    let updater = Updater { worklet: Arc::new(worklet), closing: Default::default() };
     let (tx, rx) = mpsc::unbounded();
     let next = config.dir.join("pear-runtime").join("next");
-    let reader = Arc::clone(&worklet);
+    let reader = Arc::clone(&updater.worklet);
     std::thread::Builder::new().name("peartube-updater".into()).spawn(move || {
         // Lines until the worklet exits.
         for line in io::BufReader::new(&*reader).lines() {
@@ -231,7 +280,7 @@ pub fn spawn(config: &Config) -> io::Result<(Updater, mpsc::UnboundedReceiver<Ev
             }
         }
     })?;
-    Ok((Updater { worklet }, rx))
+    Ok((updater, rx))
 }
 
 /// Appends `line` to `<data>/pear-runtime/update.log`, which starts over past 64 KiB: what the
@@ -280,10 +329,10 @@ mod tests {
     fn an_app_without_a_link_or_a_bundle_has_no_updater() {
         let dir = temp_dir("off");
         let exe = install_app(&dir);
-        assert_eq!(plan(None, &exe, &dir), Plan::Off);
-        assert_eq!(plan(Some(""), &exe, &dir), Plan::Off);
+        assert_eq!(plan(None, &exe, &dir, &dir), Plan::Off);
+        assert_eq!(plan(Some(""), &exe, &dir, &dir), Plan::Off);
         // `cargo run`: no bundle to replace.
-        assert_eq!(plan(LINK, &dir.join("target/debug/PearTube"), &dir), Plan::Off);
+        assert_eq!(plan(LINK, &dir.join("target/debug/PearTube"), &dir, &dir), Plan::Off);
         fs::remove_dir_all(&dir).expect("remove the temp dir");
     }
 
@@ -293,11 +342,14 @@ mod tests {
         let exe = install_app(&dir.join("Applications"));
         let data = dir.join("data");
         fs::create_dir_all(&data).expect("create the data dir");
-        let Plan::Run(config) = plan(LINK, &exe, &data) else {
+        let caches = dir.join("Caches");
+        let Plan::Run(config) = plan(LINK, &exe, &data, &caches) else {
             panic!("a writable bundle beside its data runs the updater");
         };
         assert_eq!(config.app, dir.join("Applications/PearTube.app"));
         assert_eq!(config.dir, data);
+        // Peers serve the store again: it stays out of backups, in the cache folder.
+        assert_eq!(config.store, caches.join("pear-runtime/corestore"));
         fs::remove_dir_all(&dir).expect("remove the temp dir");
     }
 
@@ -308,12 +360,12 @@ mod tests {
         let exe = install_app(&volume);
         // A folder this user cannot write, as a mounted disk image is.
         fs::set_permissions(&volume, fs::Permissions::from_mode(0o555)).expect("make it read-only");
-        let read_only = plan(LINK, &exe, &dir);
+        let read_only = plan(LINK, &exe, &dir, &dir);
         fs::set_permissions(&volume, fs::Permissions::from_mode(0o755)).expect("make it writable");
         assert_eq!(read_only, Plan::MoveToApplications);
         // The system volume: read-only, and not the data's volume.
         let system = Path::new("/System/Applications/Calculator.app/Contents/MacOS/Calculator");
-        assert_eq!(plan(LINK, system, &dir), Plan::MoveToApplications);
+        assert_eq!(plan(LINK, system, &dir, &dir), Plan::MoveToApplications);
         fs::remove_dir_all(&dir).expect("remove the temp dir");
     }
 
@@ -379,17 +431,19 @@ mod worklet_tests {
         let dir = temp_dir("bad-link");
         let config = Config {
             dir: dir.clone(),
+            store: dir.join("store"),
             upgrade: "pear://not-a-drive".into(),
             version: VERSION.into(),
             app: dir.join(BUNDLE_NAME),
             name: BUNDLE_NAME.into(),
-            skip: None,
+            rejected: None,
             bootstrap: None,
         };
         let (updater, events) = spawn(&config).expect("start the updater worklet");
         let event = events_of(events).recv_timeout(Duration::from_secs(60)).expect("an event within a minute");
-        drop(updater);
+        let closed = updater.close();
         assert!(matches!(event, Event::Error { .. }), "{event:?}");
+        assert!(closed, "an updater that failed to start exits once the app ends its pipe");
         fs::remove_dir_all(&dir).expect("remove the temp dir");
     }
 
@@ -407,11 +461,12 @@ mod worklet_tests {
         let dir = temp_dir("testnet");
         let config = Config {
             dir: dir.clone(),
+            store: dir.join("store"),
             upgrade: published.link,
             version: "0.5.0".into(),
             app: dir.join(BUNDLE_NAME),
             name: BUNDLE_NAME.into(),
-            skip: None,
+            rejected: None,
             bootstrap: Some(published.bootstrap),
         };
         let (updater, events) = spawn(&config).expect("start the updater worklet");
@@ -423,10 +478,12 @@ mod worklet_tests {
                 _ => {}
             }
         };
-        drop(updater);
+        // The worklet exits on its own only once it has closed its swarm and store.
+        let closed = updater.close();
         drop(drive.stdin.take());
         drive.wait().expect("the fixture exits once its stdin ends");
 
+        assert!(closed, "the updater closes its swarm and store and exits when the app ends its pipe");
         assert_eq!(version, "0.5.1");
         assert!(app.starts_with(dir.join("pear-runtime/next")), "{}", app.display());
         let binary = fs::read_to_string(app.join("Contents/MacOS/PearTube")).expect("the staged binary");

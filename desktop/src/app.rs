@@ -30,7 +30,7 @@ use peartube::update;
 use peartube::worker::{
     AccountAccessKeysPlan, AccountDiscoverCreatorsPlan, AccountMergePlan, AccountMusicMergePlan,
     AccountNetworkPrefsPlan, AccountSoulseekPlan, AccountSourcesPlan, AccountSyncStatus,
-    AccountVisitedShelvesPlan, AccountWatchHistoryPlan, CastPlayTarget, CastStatus, DATA_DIR, DiscoveredSource,
+    AccountVisitedShelvesPlan, AccountWatchHistoryPlan, CastPlayTarget, CastStatus, DATA_DIR, DiscoveredSource, STORE_DIR,
     Entry, Event, GlobalHit, MusicMeta, OpenUriResult, PairStatus, RecoveryPhraseDraft, Status,
     VaultStatus, worker,
 };
@@ -9905,12 +9905,17 @@ async fn follow_urls(this: WeakEntity<PearTube>, mut rx: UnboundedReceiver<Strin
 /// `<data>/pear-runtime/update.log`.
 async fn follow_updates(_this: WeakEntity<PearTube>, cx: &mut AsyncApp) {
     let data_dir = DATA_DIR.as_path();
-    let status = cx.background_executor().spawn(async move { update::start(data_dir) }).await;
-    let (_updater, mut events) = match status {
+    let store_dir = STORE_DIR.as_path();
+    let status = cx.background_executor().spawn(async move { update::start(data_dir, store_dir) }).await;
+    let mut events = match status {
         Ok(update::Status::Off) => return,
-        Ok(update::Status::Running { updater, events }) => (updater, events),
+        Ok(update::Status::Running { events }) => events,
         Ok(update::Status::MoveToApplications) => {
-            log_update(data_dir, "this app cannot replace itself where it is: move it to Applications");
+            log_update(
+                data_dir,
+                "no updates: this user cannot replace the app in its folder (a disk image, another volume \
+                 than the app's data, or a folder only an administrator can write)",
+            );
             return;
         }
         Err(err) => {

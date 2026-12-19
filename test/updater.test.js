@@ -1,12 +1,13 @@
 // The Mac app's Pear OTA updater (worklet/updater-core.js) against a throwaway drive on a
 // private hyperdht testnet (test/update-drive.mjs): it stages a newer app bundle, leaves
-// alone a version that failed to start on this machine, and reports a minimum version that
-// it is too old for.
+// alone a version that failed to start on this machine, reports a minimum version that
+// it is too old for, and closes its store when it closes or cannot start.
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, sep } from 'node:path'
+import Corestore from 'corestore'
 
 const CORE = new URL('../worklet/updater-core.js', import.meta.url)
 
@@ -20,7 +21,8 @@ async function setup(t) {
   ])
   const dir = mkdtempSync(join(tmpdir(), 'peartube-updater-'))
   const drive = await createUpdateDrive()
-  const updaters = []
+  const store = join(dir, 'store')
+  const updaters = new Set()
   t.after(async () => {
     for (const updater of updaters) await updater.close()
     await drive.close()
@@ -29,6 +31,7 @@ async function setup(t) {
 
   return {
     dir,
+    store,
     drive,
     APP,
     BINARY,
@@ -39,6 +42,7 @@ async function setup(t) {
       const updater = await startUpdater(
         {
           dir,
+          store,
           upgrade: drive.link,
           version,
           app: join(dir, 'PearTube.app'),
@@ -51,9 +55,13 @@ async function setup(t) {
           for (const check of checks) check()
         }
       )
-      updaters.push(updater)
+      updaters.add(updater)
       return {
         events,
+        close() {
+          updaters.delete(updater)
+          return updater.close()
+        },
         // The first `name` event, or the first error.
         next(name) {
           return new Promise((resolve) => {
@@ -95,7 +103,7 @@ test(
   async (t) => {
     const { drive, BINARY, follow } = await setup(t)
     await drive.publish('0.5.1')
-    const updater = await follow('0.5.0', { skip: '0.5.1' })
+    const updater = await follow('0.5.0', { rejected: '0.5.1' })
 
     assert.deepEqual(await updater.next('skipped'), { event: 'skipped', version: '0.5.1' })
     await drive.publish('0.5.2')
@@ -127,3 +135,47 @@ test(
     )
   }
 )
+
+// RocksDB refuses a second open of a store in the same process: the store reopens only if
+// the updater closed it.
+async function reopens(store) {
+  const reopened = new Corestore(store)
+  await reopened.ready()
+  await reopened.close()
+}
+
+test('the updater closes its store when it closes', { timeout: 60_000 }, async (t) => {
+  const { store, drive, follow } = await setup(t)
+  await drive.publish('0.5.1')
+  const updater = await follow('0.5.0')
+
+  const updated = await updater.next('updated')
+  assert.equal(updated.event, 'updated', updated.message)
+  await updater.close()
+  await reopens(store)
+})
+
+test('the updater closes its store when it cannot start', { timeout: 60_000 }, async (t) => {
+  const { dir, store, drive } = await setup(t)
+  const { startUpdater } = await import(CORE.href)
+  // A data folder that is a file: the updater opens its store, then fails to clear
+  // <dir>/pear-runtime/next.
+  const file = join(dir, 'not-a-folder')
+  writeFileSync(file, '')
+  await assert.rejects(
+    startUpdater(
+      {
+        dir: file,
+        store,
+        upgrade: drive.link,
+        version: '0.5.0',
+        app: join(dir, 'PearTube.app'),
+        name: 'PearTube.app',
+        bootstrap: drive.bootstrap
+      },
+      () => {}
+    ),
+    { code: 'ENOTDIR' }
+  )
+  await reopens(store)
+})

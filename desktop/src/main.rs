@@ -131,6 +131,7 @@ fn main() {
         cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
         cx.on_action(|_: &Quit, cx| {
             peartube::worker::lock_vault_if_running();
+            peartube::update::stop();
             cx.quit();
         });
         cx.set_menus([Menu { name: "PearTube".into(), items: vec![MenuItem::action("Quit PearTube", Quit)], disabled: false }]);
@@ -161,6 +162,7 @@ fn main() {
                     let _ = win.update(cx, |_, window, _| window.remove_window());
                 }
                 peartube::worker::lock_vault_if_running();
+                peartube::update::stop();
                 cx.quit();
             }
         })

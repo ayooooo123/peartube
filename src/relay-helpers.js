@@ -136,15 +136,10 @@ export function createRelayPersistence({ storage, env, cfg, getNode }) {
   // The relay's own metadata channel: `{ key }`, plus `paused: true` while the operator has unfollowed it. The record
   // is never deleted here: its key names the Corestore namespace that holds the channel's only signing key.
   function readSavedMetaChannel() {
-    const saved = readRelayJson(
-      metaChannelFile,
-      {
-        onMissing: () => null,
-        validate: (v) => v !== null && typeof v === 'object' && !Array.isArray(v)
-      },
-      'meta-channel.json'
-    )
-    if (typeof saved?.key !== 'string' || !/^[0-9a-f]{64}$/i.test(saved.key)) return null
+    const saved = readJsonState(metaChannelFile, {
+      validate: (v) => typeof v?.key === 'string' && /^[0-9a-f]{64}$/i.test(v.key)
+    })
+    if (!saved) return null
     return { key: saved.key.toLowerCase(), paused: saved.paused === true }
   }
 
@@ -306,6 +301,7 @@ export function createAutoMirrorController({
   let again = false
   // Aborted by a pause: stops the running scan before its next outside request.
   let stop = null
+  let activeKey = ''
   // `{ key, state: 'ok' | 'paused' | 'lost', error }` once a run has looked at the channel.
   let channelStatus = null
   const mirroring = () =>
@@ -316,6 +312,7 @@ export function createAutoMirrorController({
     const { signal } = stop
     const saved = readSavedMetaChannel()
     let metaKey = saved?.key || ''
+    activeKey = metaKey
     if (channelStatus?.state === 'paused' && channelStatus.key === metaKey) return
     if (saved?.paused) {
       channelStatus = { key: metaKey, state: 'paused', error: '' }
@@ -339,6 +336,7 @@ export function createAutoMirrorController({
     } else {
       if (!mirroring()) return
       metaKey = (await node.meta.createChannel({ alias: 'Local Relay' })).key
+      activeKey = metaKey
       saveMetaChannelKey(metaKey)
     }
     channelStatus = { key: metaKey, state: 'ok', error: '' }
@@ -376,11 +374,17 @@ export function createAutoMirrorController({
   // following it again resumes it, at once; any other change (a lost channel missing from the list) leaves it as it
   // is. `sources` is the followed list after the change. Neither creates nor forgets a channel.
   function noteMetaSources(sources, { added, removed } = {}) {
+    const removedKey = metaKeyOf(removed)
+    // An in-flight scan knows its channel even when the disk has become unreadable.
+    if (removedKey && removedKey === activeKey) {
+      stop.abort()
+      channelStatus = { key: activeKey, state: 'paused', error: 'Pause not saved; retry unfollow' }
+    }
     const saved = readSavedMetaChannel()
     if (!saved) return
     let followed
     if (metaKeyOf(added) === saved.key) followed = true
-    else if (metaKeyOf(removed) === saved.key) followed = false
+    else if (removedKey === saved.key) followed = false
     else return
     if (followed) {
       if (!saved.paused && channelStatus?.state !== 'paused') return

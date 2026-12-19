@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { once } from 'node:events'
 import { tmpdir } from 'node:os'
@@ -287,58 +287,79 @@ for (const refollow of [false, true]) {
   })
 }
 
-test('failed pause storage stops the scan, rejects DELETE and allows retry', async () => {
-  let saved = { key: OLD }
-  let writes = 0
-  let lookups = 0
-  let release
-  const pending = new Promise((resolve) => {
-    release = resolve
-  })
-  let started
-  const scanning = new Promise((resolve) => {
-    started = resolve
-  })
-  const node = {
-    search: async () => catalog(3).map((id) => ({ id })),
-    meta: {
-      addSource: writable,
-      removeSource: async () => ({ removed: false }),
-      listSources: () => [],
-      getCard: async () => {
-        lookups++
-        started()
-        return pending
+test('unreadable channel state blocks founding until a valid record is restored', async (t) => {
+  const r = relay(t, { open: writable })
+  const file = join(r.storage, 'meta-channel.json')
+  mkdirSync(file)
+  await assert.rejects(r.start([]), /meta-channel.json/)
+  assert.deepEqual(r.calls, [])
+  rmSync(file, { recursive: true })
+  writeFileSync(file, JSON.stringify({ key: OLD }))
+  await r.start([])
+  assert.deepEqual(r.calls, [`addSource ${OLD}`, 'mirror'])
+})
+
+for (const failure of ['read', 'write']) {
+  test(`failed pause ${failure} stops the scan, rejects DELETE and allows retry`, async () => {
+    let saved = { key: OLD }
+    let failRead = false
+    let writes = 0
+    let lookups = 0
+    let release
+    const pending = new Promise((resolve) => {
+      release = resolve
+    })
+    let started
+    const scanning = new Promise((resolve) => {
+      started = resolve
+    })
+    const node = {
+      search: async () => catalog(3).map((id) => ({ id })),
+      meta: {
+        addSource: writable,
+        removeSource: async () => ({ removed: false }),
+        listSources: () => [],
+        getCard: async () => {
+          lookups++
+          started()
+          return pending
+        }
       }
     }
-  }
-  const ctrl = createAutoMirrorController({
-    cfg: (key) => ON[key],
-    getStateNode: () => node,
-    isShuttingDown: () => false,
-    readSavedMetaChannel: () => saved,
-    saveMetaChannelKey(key, { paused }) {
-      if (++writes === 1) throw new Error('disk full')
-      saved = { key, paused }
-    }
-  })
-  const unfollow = () =>
-    deleteMetaSource({ node, onMetaSourcesChanged: ctrl.noteMetaSources }, OLD, {
-      requireNode: () => node
+    const ctrl = createAutoMirrorController({
+      cfg: (key) => ON[key],
+      getStateNode: () => node,
+      isShuttingDown: () => false,
+      readSavedMetaChannelKey: () => saved.key,
+      readSavedMetaChannel: () => {
+        if (failRead) throw new Error('disk unreadable')
+        return saved
+      },
+      saveMetaChannelKey(key, { paused }) {
+        if (++writes === 1 && failure === 'write') throw new Error('disk full')
+        saved = { key, paused }
+      }
     })
-  ctrl.trigger()
-  await scanning
-  await assert.rejects(unfollow(), /disk full/)
-  release(null)
-  await ctrl.wait()
-  ctrl.trigger()
-  await ctrl.wait()
-  assert.equal(lookups, 1)
-  assert.match(ctrl.status({ owner: true }).error, /retry unfollow/)
-  await unfollow()
-  assert.deepEqual(saved, { key: OLD, paused: true })
-  assert.equal(ctrl.status({ owner: true }).error, '')
-})
+    const unfollow = () =>
+      deleteMetaSource({ node, onMetaSourcesChanged: ctrl.noteMetaSources }, OLD, {
+        requireNode: () => node
+      })
+    ctrl.trigger()
+    await scanning
+    failRead = failure === 'read'
+    await assert.rejects(unfollow(), failure === 'read' ? /disk unreadable/ : /disk full/)
+    failRead = false
+    release(null)
+    await ctrl.wait()
+    ctrl.trigger()
+    await ctrl.wait()
+    assert.equal(lookups, 1)
+    assert.match(ctrl.status({ owner: true }).error, /retry unfollow/)
+    await unfollow()
+    assert.deepEqual(saved, { key: OLD, paused: true })
+    assert.equal(ctrl.status({ owner: true }).error, '')
+  })
+}
 
 test('a Bare relay recovers its saved channel without a global AbortController', async (t) => {
   const r = relay(t, { saved: { key: OLD }, open: writable })

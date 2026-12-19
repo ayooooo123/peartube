@@ -19,7 +19,7 @@ use player::{ByteSource, Event, Player, PlayerOptions};
 
 use crate::ipc_schema::peartube_ipc::{MediaOpenReq, MediaReadReq};
 use crate::playback::CODECS;
-use crate::worker::{Entry, worker};
+use crate::worker::{Entry, worker_blocking};
 
 /// Returns `true` when `entry` is a P2P library/channel/watch blob that should
 /// stream directly over HRPC `MediaSession` instead of HTTP.
@@ -146,7 +146,7 @@ impl IpcByteSource {
         if let Some(h) = *guard {
             return Ok(h);
         }
-        let w = worker().map_err(|e| io::Error::other(format!("worker unavailable: {e}")))?;
+        let w = worker_blocking().map_err(|e| io::Error::other(format!("worker unavailable: {e}")))?;
         let opened = w
             .media_open_blocking(self.open_req.clone())
             .map_err(|e| io::Error::other(format!("IPC mediaOpen failed: {e}")))?;
@@ -163,7 +163,7 @@ impl Drop for IpcByteSource {
         self.cancelled.store(true, Ordering::Release);
         self.cancel_notify.notify_waiters();
         if let Some(h) = self.handle.lock().take()
-            && let Ok(w) = worker()
+            && let Ok(w) = worker_blocking()
         {
             w.media_close_async(h);
         }
@@ -187,7 +187,7 @@ impl ByteSource for IpcByteSource {
             ));
         }
         let handle = self.ensure_open()?;
-        let w = worker().map_err(|e| io::Error::other(format!("worker unavailable: {e}")))?;
+        let w = worker_blocking().map_err(|e| io::Error::other(format!("worker unavailable: {e}")))?;
         let mut written = 0usize;
         let max_len = buf.len();
         let res = w.media_read_stream_blocking(
@@ -253,7 +253,7 @@ pub fn read_p2p_range(entry_key: &str, offset: u64, length: u64) -> Option<Vec<u
     if entry_key.trim().is_empty() || length == 0 {
         return None;
     }
-    let w = worker().ok()?;
+    let w = worker_blocking().ok()?;
     let opened = w
         .media_open_blocking(MediaOpenReq {
             kind: "p2p".into(),
@@ -319,7 +319,7 @@ pub fn download_p2p_entry(
     downloaded: &Arc<AtomicU64>,
     cancel: &Arc<AtomicBool>,
 ) -> Result<PathBuf, String> {
-    let w = worker()?;
+    let w = worker_blocking()?;
     let opened = w.media_open_blocking(MediaOpenReq {
         kind: "p2p".into(),
         key: entry.key.clone(),

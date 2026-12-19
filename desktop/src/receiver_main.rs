@@ -52,7 +52,7 @@ use peartube::video_queue::{
 use peartube::worker::{
     AccountState, AccountSyncStatus, CastEntryMeta, Entry, Event as WorkerEvent, GlobalHit,
     IdentityInfo, PairStatus, ReceiverCommand, ReceiverInfo, Status, VaultStatus,
-    has_linked_account_storage, set_app_dir_name, worker, worker_ready,
+    has_linked_account_storage, set_app_dir_name, worker,
 };
 use player::{AudioOutputMode, Event, FrameRateMode, Player, PlayerOptions, State, Track, TrackKind};
 use serde_json::{Value, json};
@@ -424,7 +424,7 @@ impl TvReceiverApp {
     ) {
         peartube::worker::library_ready().await;
         let _ = this.update(cx, |_, cx| cx.notify());
-        let w = match worker_ready().await {
+        let w = match worker().await {
             Ok(w) => w,
             Err(err) => {
                 let _ = this.update(cx, |this, cx| {
@@ -705,7 +705,7 @@ impl TvReceiverApp {
 
     pub(crate) fn refresh_library(&mut self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
-            let Ok(w) = worker() else { return };
+            let Ok(w) = worker().await else { return };
             let st = w.status().await.ok();
             let list = w.search(None).await.ok();
             let _ = this.update(cx, |this, cx| {
@@ -732,7 +732,7 @@ impl TvReceiverApp {
 
     pub(crate) fn refresh_account_meta(&mut self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
-            let Ok(w) = worker() else { return };
+            let Ok(w) = worker().await else { return };
             let id = w.identity(false).await.ok();
             let vault = w.vault_status().await.ok();
             let sync = w.account_sync_status().await.ok();
@@ -846,7 +846,7 @@ impl TvReceiverApp {
         cx.spawn(async move |this, cx| {
             let q_glob = q.clone();
             let glob_fut = async move {
-                match worker() {
+                match worker().await {
                     Ok(w) => w.search_global(&q_glob).await.unwrap_or_default(),
                     Err(_) => Vec::new(),
                 }
@@ -884,7 +884,7 @@ impl TvReceiverApp {
         self.error = None;
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
-            let res = match worker() {
+            let res = match worker().await {
                 Ok(w) => w.open_uri(&uri).await,
                 Err(err) => Err(err),
             };
@@ -1612,9 +1612,7 @@ impl TvReceiverApp {
     }
 
     fn finish_ended(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if should_report_cast_state(self.playback_origin)
-            && let Ok(w) = worker()
-        {
+        if should_report_cast_state(self.playback_origin) {
             let payload = json!({
                 "positionMs": self.state.duration.unwrap_or(self.state.position).as_millis() as u64,
                 "durationMs": self.state.duration.map(|d| d.as_millis() as u64),
@@ -1622,7 +1620,7 @@ impl TvReceiverApp {
                 "buffering": false,
                 "ended": true,
             });
-            cx.background_executor().spawn(async move { let _ = w.receiver_report_state(payload).await; }).detach();
+            report_state(payload, cx);
         }
         if self.playback_origin == PlaybackOrigin::LocalOrExternal
             && self.play_next_in_video_queue(window, cx)
@@ -1638,9 +1636,9 @@ impl TvReceiverApp {
         let was_cast = should_report_cast_state(self.playback_origin);
         self.reset_video_queue_state();
         self.stop_playback(window);
-        if was_cast && let Ok(w) = worker() {
+        if was_cast {
             let payload = json!({ "idle": true, "playing": false, "buffering": false, "ended": true, "positionMs": 0 });
-            cx.background_executor().spawn(async move { let _ = w.receiver_report_state(payload).await; }).detach();
+            report_state(payload, cx);
         }
         cx.notify();
     }
@@ -1728,7 +1726,7 @@ impl TvReceiverApp {
             let key = entry.key.clone();
             cx.background_executor()
                 .spawn(async move {
-                    if let Ok(w) = worker() {
+                    if let Ok(w) = worker().await {
                         let _ = w
                             .account_put(
                                 &format!("watch:{key}"),
@@ -1777,9 +1775,7 @@ impl TvReceiverApp {
             "audioOutput": st.audio_output,
             "droppedFrames": st.dropped_frames,
         });
-        if let Ok(w) = worker() {
-            cx.background_executor().spawn(async move { let _ = w.receiver_report_state(payload).await; }).detach();
-        }
+        report_state(payload, cx);
     }
 
     fn on_seek(&mut self, _: &Entity<SliderState>, event: &SliderEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -2015,7 +2011,7 @@ impl TvReceiverApp {
         self.open_overlay(TvOverlay::PairApprove, cx);
         let name = self.receiver_name.clone();
         cx.spawn(async move |this, cx| {
-            let res = match worker() {
+            let res = match worker().await {
                 Ok(w) => w.pair_start(json!({ "deviceName": name })).await,
                 Err(e) => Err(e),
             };
@@ -2034,7 +2030,7 @@ impl TvReceiverApp {
     pub(crate) fn cancel_add_device(&mut self, cx: &mut Context<Self>) {
         self.overlay = None;
         cx.background_executor().spawn(async move {
-            if let Ok(w) = worker() {
+            if let Ok(w) = worker().await {
                 let _ = w.pair_cancel().await;
             }
         }).detach();
@@ -2045,7 +2041,7 @@ impl TvReceiverApp {
         self.pair_busy = true;
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let res = match worker() {
+            let res = match worker().await {
                 Ok(w) => w.pair_approve(&request_id).await,
                 Err(e) => Err(e),
             };
@@ -2070,7 +2066,7 @@ impl TvReceiverApp {
         self.pair_busy = true;
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let _ = match worker() {
+            let _ = match worker().await {
                 Ok(w) => w.pair_deny(&request_id).await,
                 Err(e) => Err(e),
             };
@@ -2098,7 +2094,7 @@ impl TvReceiverApp {
         cx.notify();
 
         cx.spawn_in(window, async move |this, cx| {
-            let Ok(w) = worker_ready().await else { return };
+            let Ok(w) = worker().await else { return };
             if need_node && let Err(err) = w.start_with_options(&boot_settings, None, None, true).await {
                 let _ = this.update(cx, |this, cx| {
                     this.pair_busy = false;
@@ -2151,7 +2147,7 @@ impl TvReceiverApp {
         self.pair_error = None;
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
-            let res = match worker() {
+            let res = match worker().await {
                 Ok(w) => w.normalize_settings(json!({ "mnemonic": raw }), false).await,
                 Err(e) => Err(e),
             };
@@ -2204,7 +2200,7 @@ impl TvReceiverApp {
         let vault_key = self.cached_vault_key.clone();
 
         cx.spawn_in(window, async move |this, cx| {
-            let Ok(w) = worker_ready().await else { return };
+            let Ok(w) = worker().await else { return };
             let mut boot = next.clone();
             if creds.master_seed.is_empty() && !creds.mnemonic.is_empty() {
                 boot.mnemonic = creds.mnemonic.clone();
@@ -2248,7 +2244,7 @@ impl TvReceiverApp {
         self.vault_error = None;
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
-            let Ok(w) = worker() else { return };
+            let Ok(w) = worker().await else { return };
             let res: Result<(VaultStatus, Option<String>), String> = if setup_mode {
                 w.vault_setup(json!({ "kind": "passphrase", "label": "TV Passphrase", "passphrase": pass }))
                     .await
@@ -2287,7 +2283,7 @@ impl TvReceiverApp {
             vp.clear();
         }
         cx.spawn(async move |this, cx| {
-            if let Ok(w) = worker()
+            if let Ok(w) = worker().await
                 && let Ok(vs) = w.vault_lock().await
             {
                 let _ = this.update(cx, |this, cx| {
@@ -2306,7 +2302,7 @@ impl TvReceiverApp {
         self.account_syncing = true;
         let locked = self.vault.configured && self.vault.locked;
         cx.spawn_in(window, async move |this, cx| {
-            let Ok(w) = worker() else { return };
+            let Ok(w) = worker().await else { return };
             let status = w.account_sync_status().await.ok();
             let state = if !locked && status.as_ref().is_some_and(|s| s.open && !s.blind_mirror) {
                 w.account_state().await.ok()
@@ -2355,7 +2351,7 @@ impl TvReceiverApp {
         }
         if !sources_to_add.is_empty() {
             cx.spawn(async move |this, cx| {
-                if let Ok(w) = worker() {
+                if let Ok(w) = worker().await {
                     for (k, a) in sources_to_add {
                         let _ = w.add_source(&k, &a).await;
                     }
@@ -2371,7 +2367,7 @@ impl TvReceiverApp {
 
     pub(crate) fn revoke_writer(&mut self, writer: String, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
-            if let Ok(w) = worker()
+            if let Ok(w) = worker().await
                 && w.revoke_writer(&writer, false).await.is_ok()
             {
                 let _ = this.update(cx, |this, cx| this.refresh_account_meta(cx));
@@ -2405,7 +2401,7 @@ impl TvReceiverApp {
         self.clear_notice(cx);
 
         cx.spawn_in(window, async move |this, cx| {
-            let Ok(w) = worker_ready().await else { return };
+            let Ok(w) = worker().await else { return };
             if has_account {
                 match w.start_with_options(&next, None, vault_key.as_deref(), true).await {
                     Ok(st) => {
@@ -2495,7 +2491,7 @@ impl TvReceiverApp {
 
     pub(crate) fn clear_cache(&mut self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
-            if let Ok(w) = worker()
+            if let Ok(w) = worker().await
                 && w.clear_cache(None).await.is_ok()
             {
                 let _ = this.update(cx, |this, cx| {
@@ -3612,6 +3608,17 @@ fn hold_single_instance() -> Option<std::fs::File> {
             None
         }
     }
+}
+
+/// Reports playback state to the cast sender once the engine is up; during the library move it waits, not drops.
+fn report_state(payload: Value, cx: &App) {
+    cx.background_executor()
+        .spawn(async move {
+            if let Ok(w) = worker().await {
+                let _ = w.receiver_report_state(payload).await;
+            }
+        })
+        .detach();
 }
 
 fn main() {

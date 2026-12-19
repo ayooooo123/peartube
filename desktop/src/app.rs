@@ -31,7 +31,7 @@ use peartube::worker::{
     AccountNetworkPrefsPlan, AccountSoulseekPlan, AccountSourcesPlan, AccountSyncStatus,
     AccountVisitedShelvesPlan, AccountWatchHistoryPlan, CastPlayTarget, CastStatus, DATA_DIR, DiscoveredSource,
     Entry, Event, GlobalHit, MusicMeta, OpenUriResult, PairStatus, RecoveryPhraseDraft, Status,
-    VaultStatus, worker, worker_ready,
+    VaultStatus, worker,
 };
 use player::{Event as PlayerEvent, State as PlayerState};
 use serde::{Deserialize, Serialize};
@@ -2228,7 +2228,7 @@ impl PearTube {
 
     pub fn focus_source_bg(&self, key: String, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
-            if let Ok(w) = worker() {
+            if let Ok(w) = worker().await {
                 let _ = w.focus_source(&key).await;
                 refresh(&this, cx).await;
             }
@@ -2238,7 +2238,7 @@ impl PearTube {
 
     pub fn start(&mut self, settings: Settings, cx: &mut Context<Self>) {
         self.start = Some(cx.spawn(async move |this, cx| {
-            let started = match worker_ready().await {
+            let started = match worker().await {
                 Ok(w) => w.start(&settings).await.map(drop),
                 Err(err) => Err(err),
             };
@@ -2721,7 +2721,7 @@ impl PearTube {
         if !warm_key.starts_with("discover-song:") {
             cx.background_executor()
                 .spawn(async move {
-                    if let Ok(w) = worker() {
+                    if let Ok(w) = worker().await {
                         let _ = w.warm(&warm_key).await;
                     }
                 })
@@ -3411,7 +3411,7 @@ impl PearTube {
         let _ = self.settings.save_for_vault(self.vault.configured);
         self.push_account_delete(format!("source:{}", key.to_ascii_lowercase()), cx);
         cx.spawn(async move |this, cx| {
-            if let Ok(w) = worker() {
+            if let Ok(w) = worker().await {
                 let _ = w.remove_source(&key).await;
                 refresh(&this, cx).await;
             }
@@ -3529,7 +3529,7 @@ impl PearTube {
         }
         let pending_cast = self.cast_modal.as_ref().and_then(|f| f.pending_entry.clone());
         cx.spawn(async move |this, cx| {
-            let Ok(w) = worker() else { return };
+            let Ok(w) = worker().await else { return };
             match w.open_uri(&trimmed).await {
                 Ok(res) => {
                     let receiver_id = res
@@ -3593,7 +3593,7 @@ impl PearTube {
         self.global.busy = true;
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let Ok(w) = worker() else { return };
+            let Ok(w) = worker().await else { return };
             let res = w.search_global(&query).await;
             let _ = this.update(cx, |this, cx| {
                 if this.global.query != query {
@@ -5820,7 +5820,7 @@ impl PearTube {
 
     pub fn clear_cache(&mut self, key: Option<String>, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
-            if let Ok(w) = worker() {
+            if let Ok(w) = worker().await {
                 let _ = w.clear_cache(key.as_deref()).await;
                 refresh(&this, cx).await;
             }
@@ -5839,7 +5839,7 @@ impl PearTube {
         }
         let bytes = u64::from(gb) * 1_000_000_000;
         cx.spawn(async move |this, cx| {
-            if let Ok(w) = worker() {
+            if let Ok(w) = worker().await {
                 let _ = w.set_cache_max(bytes).await;
                 refresh(&this, cx).await;
             }
@@ -5850,7 +5850,7 @@ impl PearTube {
 
     pub fn remove_channel_entry(&mut self, key: String, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
-            if let Ok(w) = worker() {
+            if let Ok(w) = worker().await {
                 if let Err(err) = w.remove_entry(&key).await {
                     let _ = this.update(cx, |this, cx| this.fail(err, cx));
                 } else {
@@ -5863,7 +5863,7 @@ impl PearTube {
 
     pub fn rotate_subscriber_pass(&mut self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
-            if let Ok(w) = worker() {
+            if let Ok(w) = worker().await {
                 match w.rotate_epoch().await {
                     Ok(_) => refresh(&this, cx).await,
                     Err(err) => {
@@ -5880,7 +5880,7 @@ impl PearTube {
             self.rename_writer_target = None;
         }
         cx.spawn(async move |this, cx| {
-            if let Ok(w) = worker() {
+            if let Ok(w) = worker().await {
                 match w.revoke_writer(&writer_key, false).await {
                     Ok(()) => refresh(&this, cx).await,
                     Err(err) => {
@@ -5929,7 +5929,7 @@ impl PearTube {
 
     pub fn rename_linked_writer(&mut self, writer_key: String, name: String, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
-            if let Ok(w) = worker() {
+            if let Ok(w) = worker().await {
                 match w.rename_writer(&writer_key, &name).await {
                     Ok(()) => refresh(&this, cx).await,
                     Err(err) => {
@@ -6005,7 +6005,7 @@ impl PearTube {
                 }
             };
 
-            let setup_res = match worker() {
+            let setup_res = match worker().await {
                 Ok(w) => {
                     let res = w
                         .vault_setup(json!({
@@ -6186,7 +6186,7 @@ impl PearTube {
             let unlock_res = if trimmed.len() != 64 {
                 Err("Stored vault key has an invalid length.".to_string())
             } else {
-                match worker() {
+                match worker().await {
                     Ok(w) => w.vault_unlock(json!({ "vmkHex": trimmed })).await,
                     Err(err) => Err(err),
                 }
@@ -6233,7 +6233,7 @@ impl PearTube {
         cx.notify();
 
         cx.spawn(async move |this, cx| {
-            let lock_res = match worker() {
+            let lock_res = match worker().await {
                 Ok(w) => w.vault_lock().await,
                 Err(err) => Err(err),
             };
@@ -6275,7 +6275,7 @@ impl PearTube {
         self.load_external_config(window, cx);
         if self.settings.is_onboarded() {
             cx.spawn(async move |this, cx| {
-                let Ok(w) = worker() else { return };
+                let Ok(w) = worker().await else { return };
                 let (acc, pair) = futures_util::join!(w.account_sync_status(), w.pair_status());
                 let _ = this.update(cx, |this, cx| {
                     if let Ok(st) = acc {
@@ -6322,7 +6322,7 @@ impl PearTube {
         cx.notify();
 
         cx.spawn(async move |this, cx| {
-            let res = match worker() {
+            let res = match worker().await {
                 Ok(w) => w.generate_recovery_phrase(12).await,
                 Err(err) => Err(err),
             };
@@ -6379,7 +6379,7 @@ impl PearTube {
         cx.notify();
 
         cx.spawn_in(window, async move |this, cx| {
-            let w = match worker_ready().await {
+            let w = match worker().await {
                 Ok(w) => w,
                 Err(err) => {
                     keychain::zeroize_string(&mut mnemonic);
@@ -6465,7 +6465,7 @@ impl PearTube {
 
         let dev_name = local_device_name();
         cx.spawn(async move |this, cx| {
-            let res = match worker() {
+            let res = match worker().await {
                 Ok(w) => w.pair_start(json!({ "deviceName": dev_name })).await,
                 Err(err) => Err(err),
             };
@@ -6493,7 +6493,7 @@ impl PearTube {
         cx.notify();
 
         cx.spawn(async move |this, cx| {
-            let res = match worker() {
+            let res = match worker().await {
                 Ok(w) => w.pair_cancel().await,
                 Err(err) => Err(err),
             };
@@ -6519,7 +6519,7 @@ impl PearTube {
         cx.notify();
 
         cx.spawn(async move |this, cx| {
-            let res = match worker() {
+            let res = match worker().await {
                 Ok(w) => w.pair_approve(&request_id).await,
                 Err(err) => Err(err),
             };
@@ -6559,11 +6559,11 @@ impl PearTube {
         cx.notify();
 
         cx.spawn(async move |this, cx| {
-            let res = match worker() {
+            let res = match worker().await {
                 Ok(w) => w.pair_deny(&request_id).await,
                 Err(err) => Err(err),
             };
-            let next_status = match worker() {
+            let next_status = match worker().await {
                 Ok(w) => w.pair_status().await.ok(),
                 Err(_) => None,
             };
@@ -6610,7 +6610,7 @@ impl PearTube {
 
         let dev_name = local_device_name();
         cx.spawn(async move |this, cx| {
-            let w = match worker_ready().await {
+            let w = match worker().await {
                 Ok(w) => w,
                 Err(err) => {
                     let _ = this.update(cx, |this, cx| {
@@ -6681,7 +6681,7 @@ impl PearTube {
         cx.notify();
 
         cx.spawn_in(window, async move |this, cx| {
-            let norm = match worker() {
+            let norm = match worker().await {
                 Ok(w) => w.normalize_settings(json!({ "mnemonic": raw }), false).await,
                 Err(err) => Err(err),
             };
@@ -6859,7 +6859,7 @@ impl PearTube {
                 None
             };
 
-            let w = match worker_ready().await {
+            let w = match worker().await {
                 Ok(w) => w,
                 Err(err) => {
                     keychain::zeroize_string(&mut master_seed);
@@ -7026,7 +7026,7 @@ impl PearTube {
             return;
         }
         cx.spawn(async move |this, cx| {
-            let Ok(w) = worker() else { return };
+            let Ok(w) = worker().await else { return };
             if let Ok(res) = w.account_put(&logical_key, value).await
                 && res.get("queued").and_then(Value::as_bool) == Some(true)
                 && let Some(count) = res.get("pendingCount").and_then(Value::as_u64)
@@ -7045,7 +7045,7 @@ impl PearTube {
             return;
         }
         cx.spawn(async move |this, cx| {
-            let Ok(w) = worker() else { return };
+            let Ok(w) = worker().await else { return };
             if let Ok(res) = w.account_delete(&logical_key).await
                 && res.get("queued").and_then(Value::as_bool) == Some(true)
                 && let Some(count) = res.get("pendingCount").and_then(Value::as_u64)
@@ -7168,7 +7168,7 @@ impl PearTube {
         let locked = self.vault.configured && self.vault.locked;
         let local_snapshot = self.build_account_local_snapshot();
         cx.spawn(async move |this, cx| {
-            let Ok(w) = worker() else {
+            let Ok(w) = worker().await else {
                 let _ = this.update(cx, |this, _| this.account_syncing = false);
                 return;
             };
@@ -7407,7 +7407,7 @@ impl PearTube {
         }
         if !to_add.is_empty() || !to_remove.is_empty() {
             cx.spawn(async move |this, cx| {
-                if let Ok(w) = worker() {
+                if let Ok(w) = worker().await {
                     for (key, alias) in to_add {
                         let _ = w.add_source(&key, &alias).await;
                     }
@@ -7560,7 +7560,7 @@ impl PearTube {
             return;
         }
         cx.spawn(async move |this, cx| {
-            let Ok(w) = worker() else { return };
+            let Ok(w) = worker().await else { return };
             let mut failed_ids = Vec::new();
             let mut any_ok = false;
             for (id, uri) in to_open {
@@ -8105,7 +8105,7 @@ impl PearTube {
         cx.notify();
 
         cx.spawn_in(window, async move |this, cx| {
-            let Ok(w) = worker() else { return };
+            let Ok(w) = worker().await else { return };
             match w.cast_pair(params).await {
                 Ok(st) => {
                     let _ = this.update_in(cx, |this, window, cx| {
@@ -8206,7 +8206,7 @@ impl PearTube {
                     let warm_key = entry.key;
                     cx.background_executor()
                         .spawn(async move {
-                            if let Ok(w) = worker() {
+                            if let Ok(w) = worker().await {
                                 let _ = w.warm(&warm_key).await;
                             }
                         })
@@ -8692,7 +8692,7 @@ impl PearTube {
         if let Some(sess) = &self.cast.session {
             let rec_id = sess.receiver_id.clone();
             cx.spawn(async move |this, cx| {
-                let Ok(w) = worker() else { return };
+                let Ok(w) = worker().await else { return };
                 match w.cast_play_target(&rec_id, &target, "auto").await {
                     Ok(st) => {
                         let _ = this.update(cx, |this, cx| {
@@ -8712,7 +8712,7 @@ impl PearTube {
         {
             let rec_id = self.cast.receivers[0].id.clone();
             cx.spawn(async move |this, cx| {
-                let Ok(w) = worker() else { return };
+                let Ok(w) = worker().await else { return };
                 match w.cast_play_target(&rec_id, &target, "auto").await {
                     Ok(st) => {
                         let _ = this.update(cx, |this, cx| {
@@ -8733,7 +8733,7 @@ impl PearTube {
 
     pub fn refresh_cast(&mut self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
-            let Ok(w) = worker() else { return };
+            let Ok(w) = worker().await else { return };
             if let Ok(st) = w.cast_status().await {
                 let _ = this.update(cx, |this, cx| {
                     this.cast = st;
@@ -8756,7 +8756,7 @@ impl PearTube {
             return;
         };
         cx.spawn_in(window, async move |this, cx| {
-            let Ok(w) = worker() else { return };
+            let Ok(w) = worker().await else { return };
             match w.cast_play_target(&receiver_id, &target, "auto").await {
                 Ok(st) => {
                     let _ = this.update_in(cx, |this, window, cx| {
@@ -8786,7 +8786,7 @@ impl PearTube {
 
     pub fn remove_cast_receiver(&mut self, id: String, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
-            let Ok(w) = worker() else { return };
+            let Ok(w) = worker().await else { return };
             if let Ok(st) = w.cast_remove(&id).await {
                 let _ = this.update(cx, |this, cx| {
                     this.cast = st;
@@ -8799,7 +8799,7 @@ impl PearTube {
 
     pub fn send_cast_control(&mut self, params: serde_json::Value, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
-            let Ok(w) = worker() else { return };
+            let Ok(w) = worker().await else { return };
             if let Ok(st) = w.cast_control(params).await {
                 let _ = this.update(cx, |this, cx| {
                     this.cast = st;
@@ -8812,7 +8812,7 @@ impl PearTube {
 
     pub fn stop_casting(&mut self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
-            let Ok(w) = worker() else { return };
+            let Ok(w) = worker().await else { return };
             if let Ok(st) = w.cast_stop(true).await {
                 let _ = this.update(cx, |this, cx| {
                     this.cast = st;
@@ -8893,7 +8893,7 @@ impl PearTube {
         let warm_key = entry.key.clone();
         cx.background_executor()
             .spawn(async move {
-                if let Ok(w) = worker() {
+                if let Ok(w) = worker().await {
                     let _ = w.set_player_active(true).await;
                     if !is_external {
                         let _ = w.warm(&warm_key).await;
@@ -9605,7 +9605,7 @@ impl PearTube {
     pub fn notify_pip_closed(&mut self, cx: &mut Context<Self>) {
         cx.background_executor()
             .spawn(async move {
-                if let Ok(w) = worker() {
+                if let Ok(w) = worker().await {
                     let _ = w.set_player_active(false).await;
                 }
             })
@@ -9635,7 +9635,7 @@ impl PearTube {
         self.player_observer = None;
         cx.background_executor()
             .spawn(async move {
-                if let Ok(w) = worker() {
+                if let Ok(w) = worker().await {
                     let _ = w.set_player_active(false).await;
                 }
             })
@@ -9685,7 +9685,7 @@ impl PearTube {
         });
 
         cx.spawn(async move |this, cx| {
-            if let Ok(w) = worker() {
+            if let Ok(w) = worker().await {
                 let _ = w.warm(&dl_key).await;
             }
             loop {
@@ -9801,7 +9801,7 @@ fn local_device_name() -> String {
 }
 
 async fn follow(this: WeakEntity<PearTube>, cx: &mut AsyncApp) {
-    let w = match worker() {
+    let w = match worker().await {
         Ok(w) => w,
         Err(err) => {
             let _ = this.update(cx, |this, cx| this.fail(err, cx));
@@ -9964,7 +9964,7 @@ async fn poll_network_status(
         if !should_poll {
             continue;
         }
-        if let Ok(w) = worker()
+        if let Ok(w) = worker().await
             && let Ok(st) = w.status().await
         {
             let _ = this.update(cx, |this, cx| {
@@ -10009,7 +10009,7 @@ async fn poll_network_status(
 }
 
 async fn refresh(this: &WeakEntity<PearTube>, cx: &mut AsyncApp) {
-    let Ok(w) = worker() else { return };
+    let Ok(w) = worker().await else { return };
     let (onboarded, playing) = this
         .read_with(cx, |this, _| (this.settings.is_onboarded(), matches!(this.screen, Screen::Play(_))))
         .unwrap_or((false, false));

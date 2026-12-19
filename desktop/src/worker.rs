@@ -1074,23 +1074,18 @@ static WORKER: LazyLock<Result<Worker, String>> = LazyLock::new(|| {
     res
 });
 
-/// What `worker()` answers while the library moves out of Caches: the engine must not start on a half-moved folder.
-pub const MOVING_LIBRARY: &str = "Moving your library — PearTube starts when it is done.";
-
-/// The P2P worker, once the library has moved out of Caches. Until then it starts the move on a background thread
-/// (if nothing has) and returns `MOVING_LIBRARY` without blocking; engine starts await `worker_ready()` instead.
-pub fn worker() -> Result<&'static Worker, String> {
-    if library_moving() {
-        begin_library_move();
-        return Err(MOVING_LIBRARY.to_string());
-    }
-    WORKER.as_ref().map_err(Clone::clone)
+/// The P2P worker. While the library moves out of Caches it waits, without blocking the calling thread, and hands the
+/// worker out once the move has finished; the engine never opens a half-moved folder and no caller fails for it.
+pub async fn worker() -> Result<&'static Worker, String> {
+    begin_library_move();
+    LIBRARY.engine(|| WORKER.as_ref().map_err(Clone::clone)).await
 }
 
-/// `worker()` after the library move has finished, awaited without blocking the calling thread.
-pub async fn worker_ready() -> Result<&'static Worker, String> {
-    library_ready().await;
-    worker()
+/// `worker()` for threads that may block (the local API server, media readers, downloads); never the UI thread. During
+/// the library move it blocks until the move has finished.
+pub fn worker_blocking() -> Result<&'static Worker, String> {
+    begin_library_move();
+    WORKER.as_ref().map_err(Clone::clone)
 }
 
 /// Immediately sends `vaultLock` to the running worker (without spawning a new worker if none was started).
@@ -1098,7 +1093,7 @@ pub fn lock_vault_if_running() {
     if !WORKER_STARTED.load(Ordering::SeqCst) {
         return;
     }
-    if let Ok(w) = worker() {
+    if let Ok(w) = worker_blocking() {
         w.lock_vault_now();
     }
 }
@@ -1713,16 +1708,56 @@ static STORAGE: LazyLock<Storage> = LazyLock::new(|| {
     }
 });
 
-static LIBRARY_MOVED: AtomicBool = AtomicBool::new(false);
-static LIBRARY_WAITERS: parking_lot::Mutex<Vec<futures_channel::oneshot::Sender<()>>> =
-    parking_lot::const_mutex(Vec::new());
+/// Holds every engine caller until the library move has finished: callers wait in arrival order and never fail.
+struct MoveGate {
+    moved: AtomicBool,
+    waiters: parking_lot::Mutex<Vec<futures_channel::oneshot::Sender<()>>>,
+}
+
+impl MoveGate {
+    const fn new() -> Self {
+        Self { moved: AtomicBool::new(false), waiters: parking_lot::const_mutex(Vec::new()) }
+    }
+
+    fn is_open(&self) -> bool {
+        self.moved.load(Ordering::SeqCst)
+    }
+
+    fn open(&self) {
+        self.moved.store(true, Ordering::SeqCst);
+        for waiter in self.waiters.lock().drain(..) {
+            let _ = waiter.send(());
+        }
+    }
+
+    async fn opened(&self) {
+        let done = {
+            let mut waiters = self.waiters.lock();
+            if self.is_open() {
+                return;
+            }
+            let (tx, rx) = futures_channel::oneshot::channel();
+            waiters.push(tx);
+            rx
+        };
+        let _ = done.await;
+    }
+
+    /// `engine()` once the move has finished.
+    async fn engine<T>(&self, engine: impl FnOnce() -> T) -> T {
+        self.opened().await;
+        engine()
+    }
+}
+
+static LIBRARY: MoveGate = MoveGate::new();
 
 fn storage() -> &'static Storage {
     &STORAGE
 }
 
 /// Starts the one-time library move on a background thread, so a long cross-volume copy never blocks the UI.
-/// Idempotent; the apps call it first thing, and `worker()` calls it too.
+/// Idempotent; the apps call it first thing, and `worker()` and `worker_blocking()` call it too.
 pub fn begin_library_move() {
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
@@ -1737,30 +1772,18 @@ pub fn begin_library_move() {
 
 fn finish_library_move() {
     LazyLock::force(&STORAGE);
-    LIBRARY_MOVED.store(true, Ordering::SeqCst);
-    for waiter in LIBRARY_WAITERS.lock().drain(..) {
-        let _ = waiter.send(());
-    }
+    LIBRARY.open();
 }
 
 /// `true` until the library move has finished; the apps show a "moving your library" state meanwhile.
 pub fn library_moving() -> bool {
-    !LIBRARY_MOVED.load(Ordering::SeqCst)
+    !LIBRARY.is_open()
 }
 
 /// Resolves once the library move has finished, without blocking the calling thread.
 pub async fn library_ready() {
     begin_library_move();
-    let done = {
-        let mut waiters = LIBRARY_WAITERS.lock();
-        if !library_moving() {
-            return;
-        }
-        let (tx, rx) = futures_channel::oneshot::channel();
-        waiters.push(tx);
-        rx
-    };
-    let _ = done.await;
+    LIBRARY.opened().await;
 }
 
 /// The folder to open after a move attempt: the new one unless the old one still holds data the move left behind.
@@ -2176,6 +2199,63 @@ mod tests {
             assert_eq!(&pick_engine_dir(&old, &new), expected, "{name}");
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Every startup and link entry point reaches the engine through `worker()`, which is `MoveGate::engine`. With the
+    /// move held open, each must wait rather than fail, then get the engine after release, in arrival order.
+    #[test]
+    fn startup_and_links_wait_for_the_library_move_and_none_fails() {
+        use futures_util::task::LocalSpawnExt;
+        use std::{cell::RefCell, rc::Rc};
+        #[derive(Clone, Copy)]
+        enum When {
+            Held,
+            Released,
+        }
+        use When::*;
+        let cases: [(&str, &[(&'static str, When)]); 8] = [
+            ("Mac startup (follow)", &[("follow", Held)]),
+            ("receiver boot (run_worker_loop)", &[("run_worker_loop", Held)]),
+            ("launch link before startup", &[("open_uri_or_key", Held), ("follow", Held)]),
+            ("launch link during startup", &[("follow", Held), ("start", Held), ("open_uri_or_key", Held)]),
+            ("two links keep their order", &[("follow", Held), ("link 1", Held), ("link 2", Held)]),
+            ("receiver boot and pairing link", &[("run_worker_loop", Held), ("pair link", Held)]),
+            ("link after the move", &[("follow", Held), ("open_uri_or_key", Released)]),
+            ("startup after the move", &[("follow", Released)]),
+        ];
+        for (name, callers) in cases {
+            let gate = Rc::new(MoveGate::new());
+            let handled = Rc::new(RefCell::new(Vec::<String>::new()));
+            let mut pool = futures_executor::LocalPool::new();
+            let spawner = pool.spawner();
+            let ask = |who: &'static str| {
+                let (gate, handled) = (gate.clone(), handled.clone());
+                let task = async move {
+                    let got = gate.engine(|| Ok::<_, String>("engine")).await;
+                    handled.borrow_mut().push(match got {
+                        Ok(_) => who.to_string(),
+                        Err(err) => format!("{who} failed: {err}"),
+                    });
+                };
+                assert!(spawner.spawn_local(task).is_ok(), "{name}: spawn {who}");
+            };
+            for (who, when) in callers {
+                if let Held = when {
+                    ask(*who);
+                }
+            }
+            pool.run_until_stalled();
+            assert_eq!(*handled.borrow(), Vec::<String>::new(), "{name}: nothing is handled while the move is held");
+            gate.open();
+            for (who, when) in callers {
+                if let Released = when {
+                    ask(*who);
+                }
+            }
+            pool.run_until_stalled();
+            let expected: Vec<String> = callers.iter().map(|(who, _)| who.to_string()).collect();
+            assert_eq!(*handled.borrow(), expected, "{name}: every caller gets the engine after release, in order");
+        }
     }
 
     #[test]

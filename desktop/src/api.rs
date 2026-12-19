@@ -1044,7 +1044,7 @@ fn map_route_to_hrpc(method: &str, raw_path: &str, body: Option<&Value>) -> Opti
 }
 
 fn try_dispatch_hrpc(method: &str, raw_path: &str, body: Option<&Value>) -> Option<Result<Value, String>> {
-    let w = crate::worker::worker().ok()?;
+    let w = crate::worker::worker_blocking().ok()?;
     let path = raw_path.split_once('?').map_or(raw_path, |(p, _)| p);
     if method == "POST" && path == "/v1/search/sources" {
         let params = body.cloned().unwrap_or_else(|| json!({}));
@@ -1066,7 +1066,7 @@ fn try_dispatch_hrpc(method: &str, raw_path: &str, body: Option<&Value>) -> Opti
 }
 
 fn try_fetch_art_hrpc(raw_path: &str) -> Option<Result<Vec<u8>, String>> {
-    let w = crate::worker::worker().ok()?;
+    let w = crate::worker::worker_blocking().ok()?;
     let path = raw_path.split_once('?').map_or(raw_path, |(p, _)| p);
     let (kind, id, provider) = if let Some(hex) = path.strip_prefix("/v1/art/") {
         ("p2p", percent_decode(hex), String::new())

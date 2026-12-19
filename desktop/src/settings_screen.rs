@@ -597,7 +597,7 @@ impl PearTube {
         });
 
         cx.spawn(async move |this, cx| {
-            let normalized = match worker() {
+            let normalized = match worker().await {
                 Ok(w) => w.normalize_settings(raw, require_channel).await,
                 Err(err) => Err(err),
             };

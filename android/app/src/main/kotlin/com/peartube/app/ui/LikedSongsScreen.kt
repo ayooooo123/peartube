@@ -326,8 +326,12 @@ fun LikedSongsContent(
         }
     }
 
-    val activeTrackId = musicState.currentTrack?.let { cur ->
-        canonicalSongId(cur.title, cur.artist, cur.key, cur.externalVideoId)
+    val activeTrackIds = remember(catalog, musicState.currentTrack) {
+        buildSet {
+            musicState.currentTrack?.let { cur ->
+                catalog.addLikeId(this, canonicalSongId(cur.title, cur.artist, cur.key, cur.externalVideoId))
+            }
+        }
     }
 
     Box(Modifier.fillMaxSize()) {
@@ -701,7 +705,7 @@ fun LikedSongsContent(
                 }
             } else {
                 itemsIndexed(visibleSongs, key = { _, song -> song.id }) { idx, song ->
-                    val isPlaying = song.id == activeTrackId
+                    val isPlaying = song.id in activeTrackIds
                     val inLibrary = isInLibrary(song)
                     val isIndividuallyLiked = song.id in individuallyLikedIds
                     LikedSongRow(
@@ -924,7 +928,7 @@ private fun LikedSongRow(
                         .background(Bg.copy(alpha = 0.56f)),
                     contentAlignment = Alignment.Center,
                 ) {
-                    Icon(PlayIcon, null, tint = BrandHover, modifier = Modifier.size(18.dp))
+                    Icon(PlayIcon, "Now playing", tint = BrandHover, modifier = Modifier.size(18.dp))
                 }
             }
         }

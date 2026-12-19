@@ -10,6 +10,10 @@ import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onFirst
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.text.font.FontWeight
 import com.peartube.app.AppModel
 import com.peartube.app.Entry
 import com.peartube.app.ExternalDiscoveryApi
@@ -25,6 +29,7 @@ import com.peartube.app.SongCollectionReducer
 import com.peartube.app.Screen
 import com.peartube.app.ShadowNoEngineBridge
 import com.peartube.app.SourceSpec
+import com.peartube.app.TrackMenuTarget
 import com.peartube.app.YtmSongItem
 import com.peartube.app.fold
 import kotlinx.coroutines.CancellationException
@@ -197,12 +202,18 @@ class MusicRoomTest {
         assertTrue("saved here, four other copies", exists(hasContentDescription("On this phone. 4 other copies seen.")))
     }
 
+    private fun followLibrary(model: AppModel, key: String = fold("Artist A")) {
+        model.pushScreen(Screen.ArtistDetail(key))
+        rule.waitForIdle()
+        press(hasText("Follow"))
+    }
+
     @Test fun everyFollowedArtistsListOpensTheLibraryArtist() {
-        val model = start {
-            it.entries.value = listOf(song("a-1", "Song"))
-            it.toggleFavoriteArtist("", "Artist A")
-            it.openMusicLibrary(ListenTab.Artists)
-        }
+        val model = start { it.entries.value = listOf(song("a-1", "Song")) }
+        followLibrary(model)
+        model.popScreen()
+        model.openMusicLibrary(ListenTab.Artists)
+        rule.waitForIdle()
         assertTrue("followed artists shelf", exists(hasText("Followed Artists")))
         press(hasText("Artist A"))
         assertEquals("from Music", Screen.ArtistDetail(fold("Artist A")), model.screen.value)
@@ -215,6 +226,66 @@ class MusicRoomTest {
         assertEquals("from Liked Songs", Screen.ArtistDetail(fold("Artist A")), model.screen.value)
     }
 
+    @Test fun libraryAndSameNameExternalSheetFollowsStayIndependent() {
+        val model = start { it.entries.value = listOf(song("a-1", "Song")) }
+        // Load the linked Material sheet strings without packaging the native worklet assets.
+        val resources = File("build/intermediates/linked_resources_binary_format/debug/processDebugResources")
+            .listFiles()!!.single { it.extension == "ap_" }
+        activity.assets.javaClass.getMethod("addAssetPath", String::class.java).invoke(activity.assets, resources.absolutePath)
+        followLibrary(model)
+        fun sheet(id: String) {
+            model.openTrackMenu(TrackMenuTarget(
+                title = "Other Song", artist = "Artist A", artistBrowseId = id,
+                album = "External Album", albumBrowseId = "album-x", isExternal = true,
+            ))
+            rule.waitForIdle()
+        }
+        fun ids() = model.favoriteArtists.value.map { it.browseId }.sorted()
+        sheet("artist-x")
+        assertTrue("a library follow does not mark the external sheet Following", exists(hasText("Follow Artist A")))
+        press(hasText("Follow Artist A"))
+        sheet("artist-y")
+        press(hasText("Follow Artist A"))
+        assertEquals(listOf("", "artist-x", "artist-y"), ids())
+        model.updateFavoriteArtistDiscography("artist-x", "Artist A", listOf(YtmSongItem("externalso1", "Other Song", "Artist A")))
+        val file = File(activity.filesDir, "favorite-artists.json")
+        awaitSave(file) { text -> FavoriteArtistReducer.decode(text).any { it.browseId == "artist-x" && it.songs.isNotEmpty() } }
+        model.favoriteArtists.value = FavoriteArtistFileStore(file).load()
+        assertEquals(listOf("", "artist-x", "artist-y"), ids())
+        assertEquals(mapOf("" to listOf("Song"), "artist-x" to listOf("Other Song"), "artist-y" to emptyList()),
+            model.favoriteArtists.value.associate { it.browseId to it.songs.map { song -> song.title } })
+        sheet("artist-x")
+        press(hasText("Following Artist A"))
+        assertEquals(listOf("", "artist-y"), ids())
+        press(hasText("Following"))
+        assertEquals(listOf("artist-y"), ids())
+        model.pushScreen(Screen.LikedSongs)
+        rule.waitForIdle()
+        press(hasText("Artist A"))
+        assertEquals(Screen.ExternalArtistDetail("artist-y", "Artist A", ""), model.screen.value)
+    }
+
+    @Test fun likedAlternateAloneShowsPlayingWhenItsSavedCopyWins() {
+        val original = song("a-1", "First Song", artist = "", local = false)
+        val other = song("a-2", "Second Song", artist = "")
+        val model = start { it.entries.value = listOf(original, other) }
+        model.catalog.value.allTracks.forEach { model.toggleLikeTrackRow(it) }
+        model.entries.value = listOf(original, other, song("b-1", "First Song", artist = ""))
+        rule.waitForIdle()
+        model.pushScreen(Screen.LikedSongs)
+        rule.waitForIdle()
+        press(hasText("First Song"))
+        assertEquals("b-1", model.musicState.value.currentTrack?.key)
+        fun weight(title: String): FontWeight? {
+            val result = mutableListOf<TextLayoutResult>()
+            rule.onAllNodes(hasText(title), useUnmergedTree = true).onFirst()
+                .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(result) }
+            return result.single().layoutInput.style.fontWeight
+        }
+        assertEquals("only the original liked row is playing", listOf(FontWeight.SemiBold, FontWeight.Medium),
+            listOf(weight("First Song"), weight("Second Song")))
+        assertEquals(1, rule.onAllNodes(hasContentDescription("Now playing")).fetchSemanticsNodes().size)
+    }
     @Test fun aFollowedArtistWithoutLibrarySongsKeepsTheYouTubeMusicRoute() {
         // A Quick Pick follow can carry a name and no browse id; the library has no songs by it.
         val model = start {
@@ -286,8 +357,9 @@ class MusicRoomTest {
 
     @Test fun rapidFollowAndUnfollowPersistInTapOrder() {
         val model = start { it.entries.value = listOf(song("a-1", "Song")) }
-        fun toggle() { model.toggleFavoriteArtist("", "Artist A") }
-        delayFirstSave(model, ::toggle, ::toggle)
+        model.pushScreen(Screen.ArtistDetail(fold("Artist A")))
+        rule.waitForIdle()
+        delayFirstSave(model, { press(hasText("Follow")) }, { press(hasText("Following")) })
         assertTrue("unfollowed in memory", model.favoriteArtists.value.isEmpty())
         val file = File(activity.filesDir, "favorite-artists.json")
         assertTrue("the unfollow reached disk", file.exists())
@@ -298,7 +370,7 @@ class MusicRoomTest {
         val original = song("a-1", "First Song", artist = "", local = false)
         val other = song("a-2", "Second Song", artist = "")
         val model = start { it.entries.value = listOf(original, other) }
-        model.toggleFavoriteArtist("", "Unknown artist")
+        followLibrary(model, "unknown")
         model.entries.value = listOf(original, other, song("b-1", "First Song", artist = ""))
         rule.waitForIdle()
         model.toggleLikeTrackRow(model.catalog.value.allTracks.single { it.entry.key == "b-1" })
@@ -422,12 +494,14 @@ class MusicRoomTest {
 
     @Test fun followingALibraryArtistDoesNotSearchYouTubeMusicByName() {
         val model = start { it.entries.value = listOf(song("a-1", "Song")) }
+        model.pushScreen(Screen.ArtistDetail(fold("Artist A")))
+        rule.waitForIdle()
         val asked = CountDownLatch(1)
         ExternalDiscoveryApi.clearnetRequestHook = {
             asked.countDown()
             throw CancellationException("network disabled in test")
         }
-        model.toggleFavoriteArtist(browseId = "", name = "Artist A")
+        press(hasText("Follow"))
         assertFalse("no YouTube Music backfill by name", asked.await(3, TimeUnit.SECONDS))
     }
 
@@ -519,7 +593,7 @@ class MusicRoomTest {
         rule.waitForIdle()
         assertTrue("the artist page has Follow", exists(hasText("Follow")))
         press(hasText("Follow"))
-        assertTrue("Follow adds the artist", FavoriteArtistReducer.isFavorited(model.favoriteArtists.value, "", "Artist A"))
+        assertEquals("Follow adds the artist", "Artist A", model.favoriteArtists.value.single().name)
         assertTrue("the button now says Following", exists(hasText("Following")))
     }
 

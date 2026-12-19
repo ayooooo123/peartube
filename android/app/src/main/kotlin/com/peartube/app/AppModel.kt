@@ -1688,10 +1688,8 @@ class AppModel(private val app: Application) {
         return toggleLikeSong(record)
     }
 
-    fun isArtistFavorited(browseId: String, name: String): Boolean =
-        FavoriteArtistReducer.isFavorited(favoriteArtists.value, browseId, name)
-
     fun toggleFavoriteArtist(
+        source: FollowSource,
         browseId: String,
         name: String,
         artUrl: String = "",
@@ -1700,11 +1698,8 @@ class AppModel(private val app: Application) {
     ): Boolean {
         val cleanName = name.trim()
         if (cleanName.isEmpty()) return false
-        // A library artist's songs are its library tracks; only other artists are looked up on YouTube Music.
-        val libraryArtist = catalog.value.libraryArtist(cleanName)
-        // Distinct ids, as the store reloads them.
-        val fromLibrary = songs.isEmpty() && libraryArtist != null
-        val savedSongs = if (fromLibrary) {
+        val savedSongs = if (source == FollowSource.Library) {
+            val libraryArtist = catalog.value.libraryArtist(cleanName) ?: return false
             libraryArtist.tracks.mapNotNull { SavedSongRecord.fromTrackRow(it) }.distinctBy { it.id }
         } else {
             songs.mapNotNull { SavedSongRecord.fromYtmSong(it, fallbackArtist = cleanName) }.distinctBy { it.id }
@@ -1716,11 +1711,11 @@ class AppModel(private val app: Application) {
             artUrl = artUrl.trim(),
             subscribers = subscribers.trim(),
             songs = savedSongs,
-            source = if (fromLibrary) FollowSource.Library else FollowSource.External,
+            source = source,
         )
         val (updated, nowFavorited) = FavoriteArtistReducer.toggleFavorite(favoriteArtists.value, record)
         setFavoriteArtists(updated)
-        if (nowFavorited && libraryArtist == null && savedSongs.size < 10) {
+        if (nowFavorited && source == FollowSource.External && savedSongs.size < 10) {
             // Backfill the artist's full discography so "Include followed artists" in Liked Songs has all tracks.
             scope.launch {
                 val page = ExternalDiscoveryApi.loadYtmArtist(
@@ -1758,7 +1753,7 @@ class AppModel(private val app: Application) {
         artUrl: String = "",
         subscribers: String = "",
     ) {
-        if (!isArtistFavorited(browseId, name)) return
+        if (!FavoriteArtistReducer.isFavorited(favoriteArtists.value, browseId, name, FollowSource.External)) return
         val savedSongs = songs.mapNotNull { SavedSongRecord.fromYtmSong(it, fallbackArtist = name) }
         val updated = FavoriteArtistReducer.updateArtistMetadata(
             current = favoriteArtists.value,

@@ -62,6 +62,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.peartube.app.AppModel
 import com.peartube.app.ExternalDiscoveryApi
+import com.peartube.app.FavoriteArtistReducer
+import com.peartube.app.FollowSource
 import com.peartube.app.LibraryCatalog
 import com.peartube.app.ResolvedTrackAlbumMeta
 import com.peartube.app.SavedSongRecord
@@ -219,7 +221,7 @@ fun ExternalArtistDetailScreen(
     val displayName = page?.name?.ifBlank { initialName } ?: initialName.ifBlank { "Artist" }
     val heroArt = page?.artUrl?.ifBlank { initialArtUrl } ?: initialArtUrl
     val isFavorited = remember(favoriteArtists, resolvedBrowseId, displayName) {
-        favoriteArtists.any { it.matches(resolvedBrowseId, displayName) }
+        FavoriteArtistReducer.isFavorited(favoriteArtists, resolvedBrowseId, displayName, FollowSource.External)
     }
     val seed = remember(displayName) { sleeveHash(fold(displayName)) }
     val hue = remember(seed) { (((seed % 360L).toInt()) + 360) % 360 }
@@ -375,6 +377,7 @@ fun ExternalArtistDetailScreen(
                                 .clickable {
                                     haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                                     model.toggleFavoriteArtist(
+                                        source = FollowSource.External,
                                         browseId = resolvedBrowseId,
                                         name = displayName,
                                         artUrl = heroArt,
@@ -1444,8 +1447,12 @@ fun TrackDetailActionSheet(
     val isLiked = remember(likedSongs, songId, catalog) {
         songId.isNotBlank() && catalog.isLiked(likedSongs, songId)
     }
-    val isArtistFollowed = remember(favoriteArtists, target.artistBrowseId, effectiveArtist) {
-        effectiveArtist.isNotBlank() && favoriteArtists.any { it.matches(target.artistBrowseId, effectiveArtist) }
+    val localArtist = if (!target.isExternal && target.artistBrowseId.isBlank() && effectiveArtist.isNotBlank()) {
+        catalog.libraryArtist(effectiveArtist)
+    } else null
+    val source = if (localArtist == null) FollowSource.External else FollowSource.Library
+    val isArtistFollowed = remember(favoriteArtists, target.artistBrowseId, effectiveArtist, source) {
+        FavoriteArtistReducer.isFavorited(favoriteArtists, target.artistBrowseId, effectiveArtist, source)
     }
     val localAlbumMatch = remember(catalog.albums, target.albumKey, effectiveAlbum, effectiveArtist) {
         target.albumKey.takeIf { it.isNotBlank() }?.let(catalog::albumByKey)
@@ -1475,19 +1482,14 @@ fun TrackDetailActionSheet(
 
     fun openArtist() {
         onDismiss()
-        if (target.isExternal || target.artistBrowseId.isNotBlank()) {
+        if (localArtist != null) {
+            onOpenLocalArtist(localArtist.key)
+        } else {
             model.openExternalArtist(
                 browseId = target.artistBrowseId,
                 name = effectiveArtist,
                 artUrl = "",
             )
-        } else {
-            val local = effectiveArtist.takeIf { it.isNotBlank() }?.let(catalog::libraryArtist)
-            if (local != null) {
-                onOpenLocalArtist(local.key)
-            } else {
-                model.openExternalArtist(name = effectiveArtist)
-            }
         }
     }
 
@@ -1700,6 +1702,7 @@ fun TrackDetailActionSheet(
                         onClick = {
                             haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                             model.toggleFavoriteArtist(
+                                source = source,
                                 browseId = target.artistBrowseId,
                                 name = effectiveArtist,
                                 artUrl = "",

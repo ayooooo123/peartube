@@ -75,6 +75,7 @@ import com.peartube.app.libraryArtistKey
 import com.peartube.app.Entry
 import com.peartube.app.FavoriteArtistRecord
 import com.peartube.app.FavoriteArtistReducer
+import com.peartube.app.FollowSource
 import com.peartube.app.FollowedChannel
 import com.peartube.app.LibraryTile
 import com.peartube.app.SuggestedAlbum
@@ -125,14 +126,14 @@ private fun SuggestedHeading() {
     }
 }
 
-/** Every Followed Artists list: an artist with library songs opens its library page; any other its YouTube Music page. */
+/** External follows keep their own page even if the library contains a namesake. */
 internal fun openFollowedArtist(
     model: AppModel,
     catalog: LibraryCatalog,
     artist: FavoriteArtistRecord,
     onOpenArtist: (String) -> Unit,
 ) {
-    val local = catalog.libraryArtist(artist.name)
+    val local = if (artist.source == FollowSource.Library) catalog.libraryArtist(artist.name) else null
     if (local != null) onOpenArtist(local.key)
     else model.openExternalArtist(browseId = artist.browseId, name = artist.name, artUrl = artist.artUrl)
 }
@@ -1738,7 +1739,7 @@ fun ArtistDetailScreen(
     var moreMenu by remember { mutableStateOf(false) }
     val favoriteArtists by model.favoriteArtists.collectAsState()
     // The same list Library › Artists shows under Followed Artists.
-    val following = FavoriteArtistReducer.isFavorited(favoriteArtists, "", artist.name)
+    val following = FavoriteArtistReducer.isFavorited(favoriteArtists, "", artist.name, FollowSource.Library)
     val catalog by model.catalog.collectAsState()
     val likedIds = remember(likedSongs, catalog) { catalog.likedIds(likedSongs) }
     val followed by model.followedChannels.collectAsState()
@@ -1827,7 +1828,7 @@ fun ArtistDetailScreen(
                                 text = if (following) "Following" else "Follow",
                                 icon = if (following) CheckIcon else AddIcon,
                                 shape = PillShape,
-                                onClick = { model.toggleFavoriteArtist(browseId = "", name = artist.name) },
+                                onClick = { model.toggleFavoriteArtist(FollowSource.Library, browseId = "", name = artist.name) },
                                 modifier = Modifier.weight(1f).heightIn(min = 46.dp),
                             )
                             Box {

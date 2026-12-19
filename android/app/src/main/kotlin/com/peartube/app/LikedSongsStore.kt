@@ -398,16 +398,10 @@ data class FavoriteArtistRecord(
     val source: FollowSource = FollowSource.External,
 ) {
     val stableKey: String
-        get() = browseId.trim().ifEmpty { "name:${fold(name)}" }
-
-    fun matches(otherBrowseId: String, otherName: String): Boolean {
-        val bid = browseId.trim()
-        val obid = otherBrowseId.trim()
-        if (bid.isNotEmpty() && obid.isNotEmpty() && bid == obid) return true
-        val n1 = fold(name)
-        val n2 = fold(otherName)
-        return n1.isNotEmpty() && n1 == n2
-    }
+        get() = when (source) {
+            FollowSource.Library -> "library:${libraryArtistKey(name)}"
+            FollowSource.External -> if (browseId.isBlank()) "name:${fold(name)}" else "external:${browseId.trim()}"
+        }
 
     fun toJson(): JSONObject = JSONObject()
         .put("browseId", browseId)
@@ -452,17 +446,45 @@ data class FavoriteArtistRecord(
 
 /** Pure immutable operations on followed/favorite artists and Liked Songs blending. */
 object FavoriteArtistReducer {
-    fun isFavorited(current: List<FavoriteArtistRecord>, browseId: String, name: String): Boolean =
-        current.any { it.matches(browseId, name) }
+    // A name-only Quick Pick may gain a browse ID later. Never guess between namesakes.
+    private fun find(
+        current: List<FavoriteArtistRecord>,
+        browseId: String,
+        name: String,
+        source: FollowSource,
+    ): FavoriteArtistRecord? {
+        if (source == FollowSource.Library) {
+            val key = libraryArtistKey(name)
+            return current.firstOrNull { it.source == source && libraryArtistKey(it.name) == key }
+        }
+        val id = browseId.trim()
+        if (id.isNotEmpty()) {
+            current.firstOrNull { it.source == source && it.browseId.trim() == id }?.let { return it }
+        }
+        val key = fold(name)
+        if (key.isEmpty()) return null
+        current.firstOrNull {
+            it.source == source && it.browseId.isBlank() && fold(it.name) == key
+        }?.let { return it }
+        if (id.isNotEmpty()) return null
+        return current.singleOrNull { it.source == source && fold(it.name) == key }
+    }
+
+    fun isFavorited(
+        current: List<FavoriteArtistRecord>,
+        browseId: String,
+        name: String,
+        source: FollowSource = FollowSource.External,
+    ): Boolean = find(current, browseId, name, source) != null
 
     fun toggleFavorite(
         current: List<FavoriteArtistRecord>,
         record: FavoriteArtistRecord,
         nowMs: Long = System.currentTimeMillis(),
     ): Pair<List<FavoriteArtistRecord>, Boolean> {
-        val existingIdx = current.indexOfFirst { it.matches(record.browseId, record.name) }
-        return if (existingIdx >= 0) {
-            current.filterNot { it.matches(record.browseId, record.name) } to false
+        val existing = find(current, record.browseId, record.name, record.source)
+        return if (existing != null) {
+            current.filterNot { it === existing } to false
         } else {
             val clean = record.copy(favoritedAtMs = nowMs)
             (listOf(clean) + current) to true
@@ -477,13 +499,11 @@ object FavoriteArtistReducer {
         artUrl: String = "",
         subscribers: String = "",
     ): List<FavoriteArtistRecord> {
-        var changed = false
-        val updated = current.map { existing ->
-            // A library follow keeps its library songs; YouTube Music never writes over it.
-            if (!existing.matches(browseId, name) || existing.source == FollowSource.Library) {
+        val target = find(current, browseId, name, FollowSource.External) ?: return current
+        return current.map { existing ->
+            if (existing !== target) {
                 existing
             } else {
-                changed = true
                 existing.copy(
                     browseId = existing.browseId.ifBlank { browseId.trim() },
                     artUrl = artUrl.trim().ifBlank { existing.artUrl },
@@ -492,7 +512,6 @@ object FavoriteArtistReducer {
                 )
             }
         }
-        return if (changed) updated else current
     }
 
     fun mergeLikedWithFollowedArtists(
@@ -525,11 +544,11 @@ object FavoriteArtistReducer {
         val obj = JSONObject(raw)
         val arr = obj.optJSONArray("artists") ?: return emptyList()
         val out = ArrayList<FavoriteArtistRecord>(arr.length())
+        val seen = HashSet<String>()
         for (i in 0 until arr.length()) {
             val rec = arr.optJSONObject(i)?.let(FavoriteArtistRecord::fromJson) ?: continue
-            if (out.none { it.matches(rec.browseId, rec.name) }) {
-                out.add(rec)
-            }
+            // A name-only row must not hide either of two distinct browse IDs on reload.
+            if (seen.add(rec.stableKey)) out.add(rec)
         }
         out
     }.getOrDefault(emptyList())

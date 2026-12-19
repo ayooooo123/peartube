@@ -69,6 +69,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -739,6 +740,26 @@ private fun NodeKeycapTile(
     }
 }
 
+@Composable
+internal fun EntrySheetHandle() {
+    Box(Modifier.padding(top = 12.dp).size(width = 40.dp, height = 5.dp).clip(PillShape).background(Line))
+}
+
+@Composable
+internal fun EntrySheetHeader(title: String, closeLabel: String, onClose: () -> Unit) {
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Text(
+            title.uppercase(Locale.ROOT),
+            modifier = Modifier.weight(1f),
+            color = Dim,
+            fontSize = 13.sp,
+            letterSpacing = 1.sp,
+            fontWeight = FontWeight.Bold,
+        )
+        CinemaIcon(CloseIcon, closeLabel, Ink, onClick = onClose)
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AddToLibrarySheet(
@@ -786,9 +807,11 @@ fun AddToLibrarySheet(
 
     ModalBottomSheet(
         onDismissRequest = ::requestClose,
-        containerColor = CardBg,
+        containerColor = CardElevated,
+        shape = RoundedCornerShape(26.dp),
+        dragHandle = { EntrySheetHandle() },
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-        modifier = Modifier.statusBarsPadding(),
+        modifier = Modifier.statusBarsPadding().padding(horizontal = 10.dp).padding(bottom = 10.dp),
     ) {
         if (scanner) {
             QrScannerView(
@@ -813,21 +836,19 @@ fun AddToLibrarySheet(
                     .fillMaxWidth()
                     .verticalScroll(rememberScrollState())
                     .navigationBarsPadding()
-                    .padding(horizontal = 20.dp)
-                    .padding(bottom = 24.dp),
-                verticalArrangement = Arrangement.spacedBy(14.dp),
+                    .padding(horizontal = 18.dp)
+                    .padding(bottom = 18.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("Add to library", color = Ink, fontSize = 20.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
-                    CinemaIcon(CloseIcon, "Close", Ink, onClick = ::requestClose)
-                }
-                Text("Paste a SoundCloud, YouTube, Rumble, media URL, or peartube:// link", color = Dim, fontSize = 13.sp)
+                EntrySheetHeader("Add a link", "Close", ::requestClose)
                 OutlinedTextField(
                     value = sheet.rawInput,
                     onValueChange = model::updateAddInput,
                     singleLine = true,
-                    placeholder = { Text("https://… or peartube://channel/…", fontSize = 14.sp) },
+                    label = { Text("Link", color = Ink) },
+                    placeholder = { Text("https://", fontSize = 14.sp) },
                     keyboardOptions = KeyboardOptions(
+                        keyboardType = KeyboardType.Uri,
                         capitalization = KeyboardCapitalization.None,
                         autoCorrectEnabled = false,
                         imeAction = ImeAction.Done,
@@ -837,25 +858,27 @@ fun AddToLibrarySheet(
                     colors = fieldColors(),
                     modifier = Modifier.fillMaxWidth(),
                 )
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
-                    PrimaryLightButton(
-                        text = when {
-                            isWebUrl && sheet.identifying -> "Identifying…"
-                            isWebUrl && sheet.identified == null -> "Identify"
-                            isWebUrl && sheet.submitting -> "Saving…"
-                            isWebUrl -> "Save to library"
-                            else -> "Add"
-                        },
-                        onClick = ::submit,
-                        enabled = trimmed.isNotBlank() && !sheet.identifying && !sheet.submitting,
-                        modifier = Modifier.weight(1f),
-                    )
-                    QuietActionButton(
-                        text = "Scan QR",
-                        icon = QrCodeScannerIcon,
-                        onClick = { scanner = true },
-                    )
-                }
+                Text("YouTube, SoundCloud, Rumble, media URLs or peartube:// links", color = Dim, fontSize = 13.sp)
+                HeroPrimaryButton(
+                    shape = ControlShape,
+                    text = when {
+                        isWebUrl && sheet.identifying -> "Identifying…"
+                        isWebUrl && sheet.identified == null -> "Identify"
+                        isWebUrl && sheet.submitting -> "Saving…"
+                        isWebUrl -> "Save to library"
+                        else -> "Add"
+                    },
+                    onClick = ::submit,
+                    enabled = trimmed.isNotBlank() && !sheet.identifying && !sheet.submitting,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                QuietActionButton(
+                    text = "Scan QR",
+                    icon = QrCodeScannerIcon,
+                    containerColor = CardBg,
+                    onClick = { scanner = true },
+                    modifier = Modifier.fillMaxWidth(),
+                )
 
                 if (sheet.identifying) {
                     Row(

@@ -152,9 +152,13 @@ async function fullPlayback () {
   const clockOf = ns => ns.find(n => clockPattern.test(n.desc))
   const seconds = node => node.desc.match(clockPattern)[1].split(':').reduce((s, part) => s * 60 + Number(part), 0)
   const clock1 = await waitFor('the player clock', clockOf, 60_000)
-  const immediate = await waitFor('vertical fullscreen playback', ns => ns.rotation === 0 && clockOf(ns) && ns, 15_000)
-  const initialVideo = clockOf(immediate)
-  checks.fullscreen = initialVideo.w >= immediate[0].w * 0.95 && initialVideo.h >= immediate[0].h * 0.95
+  function videoPage (ns) {
+    const video = clockOf(ns)
+    const details = ns.find(n => n.desc.startsWith('Content info'))
+    return ns.rotation === 0 && video && video.w >= ns[0].w * 0.95 &&
+      Math.abs(video.h - video.w * 9 / 16) <= 2 && details && details.y > video.y + video.h / 2 && ns
+  }
+  await waitFor('full-width 16:9 video with details below', videoPage, 15_000)
   async function playerButton (description) {
     for (let i = 0; i < 5; i++) {
       await sleep(3600)
@@ -172,7 +176,7 @@ async function fullPlayback () {
     tap(button)
   }
   if (opts['private-routing']) {
-    await pressPlayerButton('Content info')
+    tap(await waitFor('video details', ns => ns.find(n => n.desc.startsWith('Content info'))))
     const info = await waitFor('content information', ns => ns.find(n => n.text === 'Decoder'))
     checks.info = Boolean(info)
     const metadata = nodes()
@@ -214,26 +218,25 @@ async function fullPlayback () {
   checks.audio = shell('dumpsys audio').split('\n').some(l => l.includes(`u/pid:${uid}/`) && l.includes('state:started'))
   shot('play.png')
 
-  // The player opens vertically edge-to-edge. Exercise the orientation toggle into landscape
-  // and back to vertical via KEYCODE_BACK, retaining full-window and exact HUD-position assertions.
-  const back = await playerButton('Back')
-  await pressPlayerButton('Toggle orientation')
+  // Landscape is edge-to-edge. Back returns to the same portrait page, then makes the video small.
+  const back = await playerButton('Make small. Keeps playing')
+  await pressPlayerButton('Full screen')
   const sideways = await waitFor('landscape fullscreen', ns => ns.rotation % 2 === 1 && clockOf(ns) && ns, 15_000)
   shot('fullscreen.png')
   const full = clockOf(sideways)
   result.fullscreen = { video: [full.w, full.h], window: [sideways[0].w, sideways[0].h] }
-  checks.fullscreen = checks.fullscreen && full.w >= sideways[0].w * 0.95 && full.h >= sideways[0].h * 0.95
+  checks.fullscreen = full.w >= sideways[0].w * 0.95 && full.h >= sideways[0].h * 0.95
   shell('input keyevent KEYCODE_BACK')
-  const upright = await waitFor('vertical fullscreen again', ns => ns.rotation === 0 && clockOf(ns) && ns, 10_000)
-  const portraitVideo = clockOf(upright)
-  checks.fullscreen = checks.fullscreen && portraitVideo.w >= upright[0].w * 0.95 && portraitVideo.h >= upright[0].h * 0.95
-  const backAgain = await playerButton('Back')
+  await waitFor('the portrait video and details again', videoPage, 10_000)
+  const backAgain = await playerButton('Make small. Keeps playing')
   shot('after-fullscreen.png')
   result.back = { before: [back.x, back.y], after: [backAgain.x, backAgain.y] }
   checks.backInPlace = Math.abs(backAgain.x - back.x) <= 2 && Math.abs(backAgain.y - back.y) <= 2
   shell('input keyevent KEYCODE_BACK')
-  await waitFor('portrait library', ns => ns.rotation === 0, 10_000)
-  checks.backToList = Boolean(await waitFor('the list again', ns => ns.find(n => n.text === 'PearTube'), 15_000))
+  checks.backToList = Boolean(await waitFor('the mini player over the list', ns =>
+    ns.rotation === 0 && (ns.some(n => n.text === 'PearTube') ||
+      (ns.some(n => n.text === 'Watch') && ns.some(n => n.text === 'My list'))) &&
+    ns.some(n => n.desc === 'Expand video') && ns.some(n => n.desc === 'Close video'), 15_000))
 }
 
 let installed = false

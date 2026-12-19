@@ -137,8 +137,12 @@ test('Search source hints stay within the 12-word taste gate', () => {
 test('computeDetailSignature changes when a track alternate copy is removed', () => {
   const fnMatch = page.match(/function computeDetailSignature \(\) \{[\s\S]*?\n\}/)
   assert.ok(fnMatch, 'expected computeDetailSignature in src/ui.js')
+  const related = page.match(/function relatedAlbums \(t\) \{[\s\S]*?\n\}/)
+  assert.ok(related, 'expected relatedAlbums in src/ui.js')
+  const held = page.match(/const heldBytes = [^\n]+/)
+  assert.ok(held, 'expected heldBytes in src/ui.js')
 
-  const runSig = (tile) => {
+  const runSig = (tile, tab = 'album') => {
     const fn = new Function(
       'tab',
       'placeArg',
@@ -152,11 +156,13 @@ test('computeDetailSignature changes when a track alternate copy is removed', ()
       'watchId',
       'detailSeason',
       'blurSpoilers',
-      `${fnMatch[0]}\nreturn computeDetailSignature()`
+      'history',
+      'savedMusicView',
+      `${held[0]}\n${related[0]}\n${fnMatch[0]}\nreturn computeDetailSignature()`
     )
     return fn(
-      'album',
-      tile.key,
+      tab,
+      tab === 'artist' ? tile.artist : tile.key,
       { loaded: true, status: { privateRouting: false }, cast: false, chromecast: false },
       false,
       new Set(),
@@ -166,7 +172,9 @@ test('computeDetailSignature changes when a track alternate copy is removed', ()
       {},
       (e) => e.id,
       null,
-      false
+      false,
+      { state: null },
+      () => false
     )
   }
 
@@ -206,5 +214,10 @@ test('computeDetailSignature changes when a track alternate copy is removed', ()
     runSig(merged),
     runSig(flacOnly),
     'removing a folded YouTube copy must invalidate the detail render signature'
+  )
+  assert.notEqual(
+    runSig(merged, 'artist'),
+    runSig(flacOnly, 'artist'),
+    'removing a folded copy must invalidate the artist playback choices'
   )
 })

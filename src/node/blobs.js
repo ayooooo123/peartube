@@ -1307,7 +1307,7 @@ export async function createBlobs(ctx) {
     })
   }
 
-  async function entryCachedBytes(core, entry) {
+  async function entryCachedBytes(core, entry, usage) {
     if (!entry?.blob) return 0
     const { blockOffset, blockLength } = entry.blob
     if (blockLength <= 0) return 0
@@ -1325,6 +1325,7 @@ export async function createBlobs(ctx) {
         c.slices.set(tag, blocks)
       }
       if (blocks <= 0) return 0
+      if (usage) usage.blocks = blocks
       return blocks >= blockLength
         ? entry.size
         : Math.min(entry.size, Math.round((blocks / blockLength) * entry.size))
@@ -1349,6 +1350,7 @@ export async function createBlobs(ctx) {
       meta.slices.set(tag, blocks)
     }
     if (blocks <= 0) return 0
+    if (usage) usage.blocks = blocks
     return blocks >= blockLength
       ? entry.size
       : Math.min(entry.size, Math.round((blocks / blockLength) * entry.size))

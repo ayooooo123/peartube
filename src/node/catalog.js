@@ -185,6 +185,10 @@ export function createCatalog(ctx) {
     // The same bytes in separate cores (two uploads of one file), public ones only: the blob server can read any of
     // them for the others (`setAlternates`).
     const copies = new Map() // `sha256:size` -> Map<blobsHex, { blobs, blob }>
+    // Per title (`id/sha256`), the bytes held here of each copy. Every copy of a title held here is the title's: after
+    // a failover the node holds bytes of both copies, and the listing keeps one of them.
+    const heldCopies = new Map() // `id/sha256` -> Map<`blobsHex/blockOffset`, bytes>
+    const range = (entry) => `${entry.blobs}/${entry.blob.blockOffset}/${entry.blob.blockLength}`
     const rank = (r) => {
       const p = r.key.split('/')
       return [
@@ -210,13 +214,18 @@ export function createCatalog(ctx) {
       const locked = Boolean(isPrivateEntry && !vk)
       const owned = ctx.blobs.ownedBlobs.get(entry.blobs)
       let cached = 0
+      let usage
       if (owned) {
         cached = entry.size
       } else {
         const core = ctx.blobs.blobCores.get(entry.blobs)
         const meta = ctx.blobs.cachedBlobs.get(entry.blobs)
         if (core?.opened || (meta && meta.blocks > 0)) {
-          cached = await ctx.blobs.entryCachedBytes(core, entry)
+          const sourceCore = core?.opened ? core : meta
+          if (sourceCore.length > entry.blob.blockLength || entry.blob.blockOffset > 0) {
+            usage = { length: sourceCore.length, byteLength: sourceCore.byteLength }
+          }
+          cached = await ctx.blobs.entryCachedBytes(core, entry, usage)
         }
       }
       if (!owned && cached > 0 && cached >= entry.size) ctx.net.offerCopy(entry.blobs)
@@ -242,6 +251,14 @@ export function createCatalog(ctx) {
         sourceKind
       }
       const fk = `${rec.id}/${rec.sha256}`
+      if (cached > 0) {
+        const copy = range(entry)
+        if (!heldCopies.has(fk)) heldCopies.set(fk, new Map())
+        const held = heldCopies.get(fk)
+        const bytes = Math.min(cached, entry.size)
+        if (!held.has(copy) || held.get(copy).bytes < bytes)
+          held.set(copy, { bytes, usage, key: entry.blobs })
+      }
       if (!files.has(fk) || better(rec, files.get(fk))) files.set(fk, rec)
       if (!isPrivateEntry && !entry.epoch && str(entry.sha256, HEX64)) {
         const ck = `${entry.sha256}:${entry.size}`
@@ -253,6 +270,35 @@ export function createCatalog(ctx) {
     }
     for (const group of copies.values()) {
       if (group.size > 1) ctx.blobs.setAlternates([...group.values()])
+    }
+    // A mirror can publish one range under several IDs. All belong in Saved here,
+    // but only the first contributes those bytes to the library total.
+    const counted = new Set()
+    const covered = new Map()
+    for (const [fk, held] of heldCopies) {
+      const rec = files.get(fk)
+      const own = range(rec.entry)
+      let copyBytes = 0
+      let listedBytes = 0
+      for (const [copy, { bytes, usage, key }] of held) {
+        if (copy !== own) copyBytes += bytes
+        if (counted.has(copy)) continue
+        counted.add(copy)
+        if (!usage?.blocks) {
+          listedBytes += bytes
+          continue
+        }
+        // Status scales blocks by core size, not file size. Round cumulative
+        // coverage once so splitting a core into files cannot create spare bytes.
+        const before = covered.get(key) || 0
+        const after = before + usage.blocks
+        const estimate = (n) => Math.round((n / usage.length) * usage.byteLength)
+        listedBytes += estimate(after) - estimate(before)
+        covered.set(key, after)
+      }
+      if (copyBytes > 0) rec.copyBytes = copyBytes
+      if (listedBytes !== Math.min(rec.cachedBytes, rec.size) + copyBytes)
+        rec.listedBytes = listedBytes
     }
 
     return [...files.values()]

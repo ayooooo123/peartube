@@ -81,15 +81,38 @@ const placingError = (failure) =>
 // placement that finds it at the planned name knows the file there is its download. Undefined off Unix (as natively),
 // for anything but a plain file, and for a number past 2^53 that bare-fs and Node's non-bigint stat cannot hold exactly.
 function fileIdentity(path) {
-  if (process.platform === 'win32') return undefined
   try {
-    const st = lstatSync(path)
-    if (!st.isFile() || !Number.isSafeInteger(st.dev) || !Number.isSafeInteger(st.ino))
-      return undefined
-    return `${st.dev}:${st.ino}`
+    return identityAt(path)
   } catch {
     return undefined
   }
+}
+
+// `fileIdentity` for a recovery: a lookup that fails other than by a missing path (`found`) throws, and is never
+// another file.
+function identityAt(path) {
+  if (process.platform === 'win32') return undefined
+  const st = found(() => lstatSync(path))
+  if (!st?.isFile() || !Number.isSafeInteger(st.dev) || !Number.isSafeInteger(st.ino))
+    return undefined
+  return `${st.dev}:${st.ino}`
+}
+
+// What `read` returns, or null only when its path is not found (ENOENT). Any other failure (a folder that denies
+// access, a drive that fails) throws: a recovery that cannot see a file keeps what proves it, says why, and tries
+// again at the next start.
+function found(read) {
+  try {
+    return read()
+  } catch (err) {
+    if (err?.code === 'ENOENT') return null
+    throw err
+  }
+}
+
+// Whether `path` is there, through a link: false only when it is not found (`found`).
+function isThere(path) {
+  return found(() => statSync(path)) !== null
 }
 
 // The import folder that a plan was made in (absolute), when the plan records it.
@@ -122,7 +145,7 @@ function setIdentity(p, identity) {
 // mirrored files. A temp folder that still holds a note takes no other move. `rename` is for tests.
 export function moveIntoPlace(from, to, partDir, rename = renameSync) {
   const free = () => {
-    if (existsSync(to))
+    if (isThere(to))
       throw Object.assign(new Error(`${basename(to)} is already in the folder`), { code: 'EEXIST' })
   }
   free()
@@ -137,7 +160,7 @@ export function moveIntoPlace(from, to, partDir, rename = renameSync) {
   }
   const part = join(partDir, PART_FILE)
   const into = join(partDir, PART_INTO)
-  if (existsSync(into))
+  if (isThere(into))
     throw Object.assign(new Error('an earlier move in the temp folder has not finished'), {
       code: 'EEXIST'
     })
@@ -169,7 +192,7 @@ export function listPlaced(dir, name, partDir) {
 // is there. The write is durable and whole (`writeJsonState`): the note of a move goes only after it (`listPlaced`),
 // and a sidecar that a stop cut would never be written again.
 export function writeSidecar(file, text) {
-  if (!existsSync(`${file}.json`)) writeJsonState(`${file}.json`, JSON.parse(text), { spaces: 0 })
+  if (!isThere(`${file}.json`)) writeJsonState(`${file}.json`, JSON.parse(text), { spaces: 0 })
 }
 
 // BareKit worklets on macOS/iOS (JSC/QuickJS) do not support dynamic `import()`, so
@@ -1060,9 +1083,10 @@ export function createSoulseekPlugin({
             // A copy across file systems is a new file: a list write that fails below keeps the proof of which file
             // at `to` is this download.
             setIdentity(p, fileIdentity(dst))
-          } else if (typeof p.identity === 'string' && fileIdentity(planned) === p.identity) {
+          } else if (typeof p.identity === 'string' && identityAt(planned) === p.identity) {
             // The download moved before the stop, and the list write after it may not have landed: the file at the
-            // planned name is this download only when it has the identity in the plan.
+            // planned name is this download only when it has the identity in the plan. A lookup that fails (an album
+            // folder that denies access) keeps the plan for the next start.
             dst = planned
           } else continue
           if (typeof p.sidecar === 'string') writeSidecar(dst, p.sidecar)
@@ -1070,8 +1094,14 @@ export function createSoulseekPlugin({
         } catch (err) {
           failure ||= err?.message || String(err)
           logger.warn('soulseek placement finish failed:', failure)
-          // Listing a later entry must not clear this move's recovery note.
-          if (existsSync(join(partDir.dir, PART_INTO))) break
+          // Listing a later entry must not clear this move's recovery note, nor one that cannot be looked up.
+          let noted
+          try {
+            noted = isThere(join(partDir.dir, PART_INTO))
+          } catch {
+            noted = true
+          }
+          if (noted) break
         }
       }
     } finally {
@@ -1140,7 +1170,7 @@ export function createSoulseekPlugin({
     for (;;) {
       const name = [...randomBytes(6)].map((byte) => PART_NAME_CHARS[byte % 62]).join('')
       const dir = join(root, `${PART_DIR_PREFIX}${name}`)
-      if (!existsSync(dir)) return dir
+      if (!isThere(dir)) return dir
     }
   }
 
@@ -1207,26 +1237,22 @@ export function createSoulseekPlugin({
 
   // The note of the move whose copy landed in the placement's temp folder `record`, or null. The copy landed when the
   // folder holds the note of the move and no part copy (only the rename onto `to` takes it), and a file of the copy's
-  // size is at the noted name.
+  // size is at the noted name. No note, or one that a stop cut: the copy did not land. A lookup that fails other than
+  // by a missing path (`found`) throws, and is never a copy that did not land: the note stays.
   function landedNote(record) {
+    const owner = found(() => readFileSync(join(record.dir, PART_OWNER), 'utf8'))
+    if (owner !== record.token || isThere(join(record.dir, PART_FILE))) return null
+    const text = found(() => readFileSync(join(record.dir, PART_INTO), 'utf8'))
+    if (text === null) return null
     let note
     try {
-      if (readFileSync(join(record.dir, PART_OWNER), 'utf8') !== record.token) return null
-      if (existsSync(join(record.dir, PART_FILE))) return null
-      note = JSON.parse(readFileSync(join(record.dir, PART_INTO), 'utf8'))
+      note = JSON.parse(text)
     } catch {
-      // No note, or one that a stop cut: the copy did not land.
       return null
     }
     if (typeof note?.from !== 'string' || typeof note.to !== 'string') return null
-    let stat
-    try {
-      stat = lstatSync(note.to)
-    } catch {
-      // Nothing at the noted name: the copy did not land there.
-      return null
-    }
-    return stat.isFile() && stat.size === note.size ? note : null
+    const stat = found(() => lstatSync(note.to))
+    return stat?.isFile() && stat.size === note.size ? note : null
   }
 
   // A move across file systems (`moveIntoPlace`) that stopped after the rename of its copy, or whose source did not
@@ -1237,7 +1263,13 @@ export function createSoulseekPlugin({
   // the placement waits.
   function landStoppedMove(record, placing, workDir, root) {
     if (!Array.isArray(placing) || !partDirIn(record, root)) return
-    const note = landedNote(record)
+    let note
+    try {
+      note = landedNote(record)
+    } catch (err) {
+      logger.warn('soulseek finding a stopped move failed:', err?.message || err)
+      return
+    }
     const to = note && resolve(note.to)
     const p = placing.find(
       (p) =>
@@ -1269,7 +1301,7 @@ export function createSoulseekPlugin({
   // this download. A file at the planned name is never taken as this download for its bytes alone: only a file that
   // this placement moved is the provider's, and only that file can be removed.
   function placeSaved(src, planned, reserved, partDir, renamed) {
-    if (!existsSync(src)) return null
+    if (!isThere(src)) return null
     const dst = freePath(dirname(planned), basename(planned), reserved)
     if (dst !== planned) renamed(dst)
     mkdirSync(dirname(dst), { recursive: true })

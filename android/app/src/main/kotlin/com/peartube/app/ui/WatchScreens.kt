@@ -1201,7 +1201,7 @@ private fun FollowingChannels(
             ) {
                 Text(
                     text = when {
-                        creators.isNotEmpty() -> "${creators.size} channels"
+                        creators.isNotEmpty() -> plural(creators.size, "channel", "channels")
                         load == FollowsLoad.Loaded -> "You follow no channels yet"
                         load == FollowsLoad.Loading -> "Loading followed channels…"
                         load == FollowsLoad.Offline -> "Followed channels load when PearTube is connected"

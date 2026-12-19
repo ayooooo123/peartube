@@ -7,26 +7,28 @@ import { randomBytes } from 'node:crypto'
 import { HEX48, hmacSha256, sha256 } from './crypto-primitives.js'
 import { HEX64, HEX128, cleanText, str } from './protocol.js'
 import { verifyClaim } from './mnemonic.js'
+import { checkAccountKeyLength } from './account-library.js'
 
-const MAX_KEY_LEN = 512
 const MAX_CT_HEX = 512 * 1024
 
-export function accountTopic (accountKeyHex) {
-  const clean = String(accountKeyHex || '').trim().toLowerCase()
+export function accountTopic(accountKeyHex) {
+  const clean = String(accountKeyHex || '')
+    .trim()
+    .toLowerCase()
   if (!HEX64.test(clean)) throw new Error('Account key must be 64 hex characters')
   return hypercoreCrypto.hash(b4a.from(`peartube:account-topic:v1:${clean}`))
 }
 
-export function deriveAccountSlotKey (accountEncryptionKey, logicalKey) {
+export function deriveAccountSlotKey(accountEncryptionKey, logicalKey) {
   if (!accountEncryptionKey || accountEncryptionKey.byteLength !== 32) {
     throw new Error('Account encryption key must be 32 bytes')
   }
   const key = String(logicalKey || '').trim()
-  if (!key || key.length > MAX_KEY_LEN) throw new Error('Invalid logical account key')
+  checkAccountKeyLength(key)
   return b4a.toString(hmacSha256(accountEncryptionKey, `peartube:account-key:v1:${key}`), 'hex')
 }
 
-export function deriveAccountOpKey (accountEncryptionKey, accountKeyHex, slotKeyHex, rev, ts) {
+export function deriveAccountOpKey(accountEncryptionKey, accountKeyHex, slotKeyHex, rev, ts) {
   return sha256(
     'peartube:account-op:v1:',
     accountEncryptionKey,
@@ -41,7 +43,12 @@ export function deriveAccountOpKey (accountEncryptionKey, accountKeyHex, slotKey
   )
 }
 
-export function encryptAccountValue (accountEncryptionKey, accountKeyHex, { logicalKey, deleted = false, value = null, rev = 1, ts = Date.now() }, nonceBuf = null) {
+export function encryptAccountValue(
+  accountEncryptionKey,
+  accountKeyHex,
+  { logicalKey, deleted = false, value = null, rev = 1, ts = Date.now() },
+  nonceBuf = null
+) {
   const slotKey = deriveAccountSlotKey(accountEncryptionKey, logicalKey)
   const opKey = deriveAccountOpKey(accountEncryptionKey, accountKeyHex, slotKey, rev, ts)
   const payload = deleted ? { k: logicalKey, d: true } : { k: logicalKey, d: false, v: value }
@@ -64,12 +71,17 @@ export function encryptAccountValue (accountEncryptionKey, accountKeyHex, { logi
   }
 }
 
-export function decryptAccountValue (accountEncryptionKey, accountKeyHex, rec) {
+export function decryptAccountValue(accountEncryptionKey, accountKeyHex, rec) {
   if (!accountEncryptionKey || accountEncryptionKey.byteLength !== 32 || !rec) return null
   const slotKey = String(rec.slotKey || '').toLowerCase()
   const nonceHex = String(rec.nonce || '').toLowerCase()
   const ctHex = String(rec.ct || '').toLowerCase()
-  if (!HEX64.test(slotKey) || !HEX48.test(nonceHex) || ctHex.length < sodium.crypto_secretbox_MACBYTES * 2 || ctHex.length % 2 !== 0) {
+  if (
+    !HEX64.test(slotKey) ||
+    !HEX48.test(nonceHex) ||
+    ctHex.length < sodium.crypto_secretbox_MACBYTES * 2 ||
+    ctHex.length % 2 !== 0
+  ) {
     return null
   }
   if (!/^[0-9a-f]+$/.test(ctHex)) return null
@@ -92,8 +104,12 @@ export function decryptAccountValue (accountEncryptionKey, accountKeyHex, rec) {
   }
 }
 
-export function computeAccountAuthMac (accountAuthKey, { role, initiatorPub, responderPub, nonceA, nonceB }) {
-  if (!accountAuthKey || accountAuthKey.byteLength !== 32) throw new Error('Account auth key must be 32 bytes')
+export function computeAccountAuthMac(
+  accountAuthKey,
+  { role, initiatorPub, responderPub, nonceA, nonceB }
+) {
+  if (!accountAuthKey || accountAuthKey.byteLength !== 32)
+    throw new Error('Account auth key must be 32 bytes')
   const msg = b4a.concat([
     b4a.from(`peartube:account-auth:v1:${role}:`),
     initiatorPub,
@@ -104,9 +120,13 @@ export function computeAccountAuthMac (accountAuthKey, { role, initiatorPub, res
   return hmacSha256(accountAuthKey, msg)
 }
 
-export function decodeAccountOp (value) {
+export function decodeAccountOp(value) {
   let op
-  try { op = JSON.parse(typeof value === 'string' ? value : b4a.toString(value)) } catch { return null }
+  try {
+    op = JSON.parse(typeof value === 'string' ? value : b4a.toString(value))
+  } catch {
+    return null
+  }
   if (op === null || typeof op !== 'object') return null
   if (op.claim !== undefined && !str(op.claim, HEX128)) return null
   if (op.type === 'init') {
@@ -120,28 +140,38 @@ export function decodeAccountOp (value) {
   if (!str(op.slotKey, HEX64) || !str(op.nonce, HEX48)) return null
   if (!Number.isSafeInteger(op.rev) || op.rev < 1) return null
   if (!Number.isSafeInteger(op.ts) || op.ts < 0) return null
-  if (typeof op.ct !== 'string' || op.ct.length < 32 || op.ct.length > MAX_CT_HEX || op.ct.length % 2 !== 0 || !/^[0-9a-f]+$/.test(op.ct)) {
+  if (
+    typeof op.ct !== 'string' ||
+    op.ct.length < 32 ||
+    op.ct.length > MAX_CT_HEX ||
+    op.ct.length % 2 !== 0 ||
+    !/^[0-9a-f]+$/.test(op.ct)
+  ) {
     return null
   }
   return op
 }
 
-function isNewerSlot (op, writer, cur) {
+function isNewerSlot(op, writer, cur) {
   if (!cur) return true
   if (op.rev !== cur.rev) return op.rev > cur.rev
   if (op.ts !== cur.ts) return op.ts > cur.ts
   return writer > String(cur.writer || '')
 }
 
-function parseAccountJson (buf) {
+function parseAccountJson(buf) {
   if (!buf) return null
-  try { return JSON.parse(b4a.toString(buf)) } catch { return null }
+  try {
+    return JSON.parse(b4a.toString(buf))
+  } catch {
+    return null
+  }
 }
 
 // Deterministic, blind apply() for the private Account Sync Autobee:
 // only owner devices (genesis or verified 12-word claim) may write, and apply() never needs accountEncryptionKey.
-export function makeAccountApply (getAccountHex) {
-  return async function apply (nodes, view, host) {
+export function makeAccountApply(getAccountHex) {
+  return async function apply(nodes, view, host) {
     const accHex = getAccountHex()
     const owners = new Map()
     const revokedCache = new Map()
@@ -149,24 +179,28 @@ export function makeAccountApply (getAccountHex) {
     let ownerHex = null
     const ops = []
 
-    async function getOwner () {
+    async function getOwner() {
       if (ownerHex !== null) return ownerHex
       const n = await view.get(b4a.from('meta/owner'))
       ownerHex = n ? b4a.toString(n.value) : ''
       return ownerHex
     }
-    async function isRevoked (wHex) {
+    async function isRevoked(wHex) {
       if (revokedCache.has(wHex)) return revokedCache.get(wHex)
       const r = Boolean(await view.get(b4a.from(`revoked/${wHex}`)))
       revokedCache.set(wHex, r)
       return r
     }
-    async function getSlot (slotKey) {
+    async function getSlot(slotKey) {
       if (slotCache.has(slotKey)) return slotCache.get(slotKey)
       const n = await view.get(b4a.from(`a/${slotKey}`))
       let rec = null
       if (n) {
-        try { rec = JSON.parse(b4a.toString(n.value)) } catch { rec = null }
+        try {
+          rec = JSON.parse(b4a.toString(n.value))
+        } catch {
+          rec = null
+        }
       }
       slotCache.set(slotKey, rec)
       return rec
@@ -194,7 +228,12 @@ export function makeAccountApply (getAccountHex) {
       if (!isOwner) {
         const curOwner = await getOwner()
         const claimSig = op.type === 'claim' ? op.sig : op.claim
-        if (claimSig && curOwner && !(await isRevoked(writer)) && verifyClaim(accHex, writer, curOwner, claimSig)) {
+        if (
+          claimSig &&
+          curOwner &&
+          !(await isRevoked(writer)) &&
+          verifyClaim(accHex, writer, curOwner, claimSig)
+        ) {
           await host.addWriter(node.key, { isIndexer: true })
           isOwner = true
           owners.set(writer, true)
@@ -205,12 +244,22 @@ export function makeAccountApply (getAccountHex) {
       }
       if (!isOwner) continue
       if (claimedHere) {
-        ops.push(['put', b4a.from(`writer/${writer}`), b4a.from(JSON.stringify({ role: 'owner', alias: cleanText(op.alias || ''), indexer: true }))])
+        ops.push([
+          'put',
+          b4a.from(`writer/${writer}`),
+          b4a.from(
+            JSON.stringify({ role: 'owner', alias: cleanText(op.alias || ''), indexer: true })
+          )
+        ])
         if (op.type === 'claim') continue
       }
       if (op.type === 'init' && writer === accHex) {
         owners.set(writer, true)
-        ops.push(['put', b4a.from(`writer/${writer}`), b4a.from(JSON.stringify({ role: 'owner', alias: 'primary' }))])
+        ops.push([
+          'put',
+          b4a.from(`writer/${writer}`),
+          b4a.from(JSON.stringify({ role: 'owner', alias: 'primary' }))
+        ])
         if (op.owner) {
           ownerHex = op.owner
           ops.push(['put', b4a.from('meta/owner'), b4a.from(op.owner)])
@@ -219,13 +268,19 @@ export function makeAccountApply (getAccountHex) {
         ownerHex = op.owner
         ops.push(['put', b4a.from('meta/owner'), b4a.from(op.owner)])
       } else if (op.type === 'revoke' && op.writer !== writer) {
-        const targetRec = op.writer === accHex ? null : await view.get(b4a.from(`writer/${op.writer}`))
-        const targetWasIndexer = op.writer === accHex || Boolean(parseAccountJson(targetRec?.value)?.indexer)
+        const targetRec =
+          op.writer === accHex ? null : await view.get(b4a.from(`writer/${op.writer}`))
+        const targetWasIndexer =
+          op.writer === accHex || Boolean(parseAccountJson(targetRec?.value)?.indexer)
         if (targetWasIndexer) {
           await host.addWriter(node.key, { isIndexer: true })
           const selfRec = await view.get(b4a.from(`writer/${writer}`))
           const selfAlias = cleanText(parseAccountJson(selfRec?.value)?.alias || '')
-          ops.push(['put', b4a.from(`writer/${writer}`), b4a.from(JSON.stringify({ role: 'owner', alias: selfAlias, indexer: true }))])
+          ops.push([
+            'put',
+            b4a.from(`writer/${writer}`),
+            b4a.from(JSON.stringify({ role: 'owner', alias: selfAlias, indexer: true }))
+          ])
         }
         await host.removeWriter(b4a.from(op.writer, 'hex'))
         owners.set(op.writer, false)
@@ -253,8 +308,8 @@ export function makeAccountApply (getAccountHex) {
   }
 }
 
-export function makeAccountIsTrusted (getAccountHex) {
-  return async function isTrusted (key, reference) {
+export function makeAccountIsTrusted(getAccountHex) {
+  return async function isTrusted(key, reference) {
     const hex = b4a.toString(key, 'hex')
     if (!reference) return hex === getAccountHex()
     try {
@@ -262,6 +317,8 @@ export function makeAccountIsTrusted (getAccountHex) {
       if (hex === getAccountHex()) return true
       const rec = await reference.get(b4a.from(`writer/${hex}`), { timeout: 5_000 })
       return JSON.parse(b4a.toString(rec.value)).role === 'owner'
-    } catch { return false }
+    } catch {
+      return false
+    }
   }
 }

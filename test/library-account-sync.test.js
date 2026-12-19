@@ -13,6 +13,34 @@ const PHRASE =
   'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about'
 const SEED = b4a.toString(mnemonicToMasterSeed(PHRASE), 'hex')
 
+test('library keys survive 511, 512, 513 and full folded metadata without collisions', async () => {
+  const { canonicalizeAccountKey } = await import('../src/account-sync.js')
+  const { deriveAccountSlotKey } = await import('../src/account-apply.js')
+  const key = b4a.alloc(32)
+  const full = 'ﷺ'.repeat(300).normalize('NFKD')
+  const slots = new Set()
+  for (const prefix of ['like:', 'artist:']) {
+    for (const id of [
+      ...[511, 512, 513].map((n) => 'a'.repeat(n - prefix.length)),
+      `sig:${full}|${full}`,
+      `sig:${full}|${full.slice(0, -1)}z`
+    ]) {
+      const raw = prefix + id
+      assert.equal(
+        await Promise.resolve()
+          .then(() => canonicalizeAccountKey(raw))
+          .catch(() => null),
+        raw
+      )
+      const slot = deriveAccountSlotKey(key, raw)
+      assert.ok(!slots.has(slot))
+      slots.add(slot)
+    }
+    assert.throws(() => canonicalizeAccountKey(prefix + 'a'.repeat(12289 - prefix.length)))
+  }
+  assert.throws(() => canonicalizeAccountKey('shelf:' + 'a'.repeat(507)))
+})
+
 // Every library collection a device keeps in its own store and must share with the account's other devices.
 const COLLECTIONS = [
   {

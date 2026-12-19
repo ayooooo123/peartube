@@ -14,6 +14,13 @@ export const LIBRARY_SETS = [
   }
 ]
 
+// Two 300-unit music fields can each expand 18-fold under NFKD. Keep the full
+// logical id; the encrypted account slot is still a fixed-size digest.
+export function checkAccountKeyLength(key) {
+  if (!key || (key.length > 512 && (key.length > 12288 || !/^(like|artist):/i.test(key))))
+    throw new Error('Invalid logical account key')
+}
+
 const cleanField = (v) => (typeof v === 'string' ? cleanText(v).trim() : '')
 const httpUrl = (v) => (typeof v === 'string' && /^https?:\/\//i.test(v.trim()) ? v.trim() : '')
 

@@ -7,6 +7,7 @@ import {
 import {
   LIBRARY_SETS,
   canonicalizeLibraryKey,
+  checkAccountKeyLength,
   normalizeLibraryValue,
   planLibrarySet
 } from './account-library.js'
@@ -24,7 +25,6 @@ import { HEX64, cleanText } from './protocol.js'
 
 export { normalizeTsMs }
 
-const MAX_KEY_LEN = 512
 const MAX_QUEUE_KEYS = 500
 const isPlainObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v)
 
@@ -44,7 +44,7 @@ function arraysEqual(a, b) {
 export function canonicalizeAccountKey(logicalKey) {
   if (typeof logicalKey !== 'string') throw new Error('Account key must be a string')
   const trimmed = logicalKey.trim()
-  if (!trimmed || trimmed.length > MAX_KEY_LEN) throw new Error('Invalid logical account key')
+  checkAccountKeyLength(trimmed)
   const lower = trimmed.toLowerCase()
   if (lower === 'music:state' || lower === 'soulseek:config' || lower === 'prefs:network')
     return lower
@@ -81,7 +81,10 @@ export function canonicalizeAccountKey(logicalKey) {
     return `shelf:${peer}`
   }
   const libraryKey = canonicalizeLibraryKey(trimmed, lower)
-  if (libraryKey) return libraryKey
+  if (libraryKey) {
+    checkAccountKeyLength(libraryKey)
+    return libraryKey
+  }
   if (lower.startsWith('device:')) {
     const writer = lower.slice(7).trim()
     if (!HEX64.test(writer)) throw new Error('Account device key must be 64 hex characters')

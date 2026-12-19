@@ -89,7 +89,8 @@ function fakeNode(t, { fault, faulted, answer = (n, reply) => reply(), at = asyn
                 await at('subscribe', n)
                 return stateToWire(idleCastState())
               },
-              command: (wire) => {
+              command: async (wire) => {
+                if (wire.action === 'stop') await at('stop', n)
                 commands.push({ n, action: wire.action, url: wire.magnetUrl })
                 if (wire.action === 'load') node.playing = wire.magnetUrl
                 return answer(n, () => stateToWire(idleCastState()))
@@ -109,7 +110,10 @@ function worker(t, { lan, at } = {}) {
   t.after(() => rmSync(storage, { recursive: true, force: true }))
   writeFileSync(
     join(storage, 'cast-receivers.json'),
-    JSON.stringify([{ id: 'tv', name: 'TV', publicKey: TV, token: 't' }])
+    JSON.stringify([
+      { id: 'tv', name: 'TV', publicKey: TV, token: 't' },
+      { id: 'b', name: 'B', publicKey: randomBytes(32).toString('hex'), token: 'b' }
+    ])
   )
   const node = fakeNode(t, { at })
   const cast = createCastController({
@@ -171,6 +175,59 @@ test('a stopped warm cannot revoke the next stream on the TV', async (t) => {
     ['load']
   )
 })
+
+for (const method of ['castStop', 'castControl']) {
+  for (const stage of ['warming', 'playing']) {
+    for (const outcome of ['success', 'error']) {
+      test(`late ${method} ${outcome} from A leaves B ${stage}`, async (t) => {
+        const stopping = Promise.withResolvers()
+        const reply = Promise.withResolvers()
+        const warming = Promise.withResolvers()
+        const resume = Promise.withResolvers()
+        const { methods, node } = worker(t, {
+          async at(point) {
+            if (point === 'stop') {
+              stopping.resolve()
+              await reply.promise
+              if (outcome === 'error') throw new Error('TV refused Stop')
+            }
+            if (point === 'warm') {
+              warming.resolve()
+              await resume.promise
+            }
+          }
+        })
+        await methods.castPlay({ receiverId: 'tv', streamUrl: 'https://media.example/A' })
+        // Replacing A can close its channel before its Stop reply arrives.
+        const stopped = Promise.allSettled([methods[method]({ action: 'stop' })])
+        await stopping.promise
+        const server = createServer((req, res) => res.end('film B'))
+        await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+        t.after(() => server.close())
+        const play = methods.castPlay({
+          receiverId: 'b',
+          ...(stage === 'warming'
+            ? { key: 'film-key' }
+            : { streamUrl: `http://127.0.0.1:${server.address().port}/b` })
+        })
+        if (stage === 'warming') await warming.promise
+        else await play
+        reply.resolve()
+        await stopped
+        resume.resolve()
+        const [result] = await Promise.allSettled([play])
+        assert.equal(result.status, 'fulfilled', result.reason?.message)
+        assert.equal((await methods.castStatus()).session?.receiverId, 'b')
+        if (stage === 'warming') assert.match(node.playing, /^peartube:\/\/watch/)
+        else {
+          const res = await fetch(node.playing.replace('192.168.1.25', '127.0.0.1'))
+          assert.equal(res.status, 200)
+          assert.equal(await res.text(), 'film B')
+        }
+      })
+    }
+  }
+}
 
 // Each place a sender opens a channel: `run` starts it, then (for a dropped session) opens the faulted one.
 const SITES = {

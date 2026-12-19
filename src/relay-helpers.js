@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import b4a from 'b4a'
+import { createAbortController } from './abort-controller.js'
 import { followedSources } from './index.js'
 import { publicJob, validateJobList } from './acquire.js'
 import { createMetaMirror } from './meta-mirror.js'
@@ -311,7 +312,8 @@ export function createAutoMirrorController({
     cfg('autoMirrorMetadata') && !cfg('privateRouting') && !cfg('p2pOnlyMetadata')
 
   async function run(node) {
-    const { signal } = (stop = new AbortController())
+    stop = createAbortController()
+    const { signal } = stop
     const saved = readSavedMetaChannel()
     let metaKey = saved?.key || ''
     if (saved?.paused) {
@@ -326,6 +328,7 @@ export function createAutoMirrorController({
       } catch (err) {
         reason = reasonOf(err)
       }
+      if (signal.aborted) return
       if (!writable) {
         const error = lostMetaChannelError(metaChannelFile, metaKey, reason)
         channelStatus = { key: metaKey, state: 'lost', error }
@@ -337,8 +340,6 @@ export function createAutoMirrorController({
       metaKey = (await node.meta.createChannel({ alias: 'Local Relay' })).key
       saveMetaChannelKey(metaKey)
     }
-    // Paused while it opened: the pause already reported it.
-    if (signal.aborted) return
     channelStatus = { key: metaKey, state: 'ok', error: '' }
     if (!mirroring() || isShuttingDown() || getStateNode() !== node) return
     const mirror = createMetaMirror({ node, metaKey, cinemetaUrl: cfg('cinemetaUrl'), signal })

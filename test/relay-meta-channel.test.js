@@ -1,6 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:http'
+import { once } from 'node:events'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createApi } from '../src/http.js'
@@ -259,6 +261,53 @@ for (const c of SCANS) {
     )
     assert.deepEqual(savedFile(r.storage), c.file, 'saved channel')
     assert.equal(r.ctrl.status({ owner: true })?.state, c.state)
+  })
+}
+
+test('a Bare relay recovers its saved channel without a global AbortController', async (t) => {
+  const r = relay(t, { saved: { key: OLD }, open: writable })
+  const original = globalThis.AbortController
+  try {
+    globalThis.AbortController = undefined
+    await r.start([OLD])
+  } finally {
+    globalThis.AbortController = original
+  }
+  assert.deepEqual(r.calls, [`addSource ${OLD}`, 'mirror'])
+})
+
+for (const paused of [true, false]) {
+  test(`Cinemeta redirect while ${paused ? 'paused' : 'running'}`, async (t) => {
+    const stop = new AbortController()
+    const paths = []
+    const server = createServer((req, res) => {
+      paths.push(req.url)
+      if (req.url === '/target') return res.end('{"meta":{"name":"Movie","videos":[]}}')
+      res.writeHead(302, { location: '/target' })
+      if (paused) stop.abort()
+      res.end()
+    })
+    server.listen(0, '127.0.0.1')
+    await once(server, 'listening')
+    t.after(() => server.close())
+    const mirror = createMetaMirror({
+      node: {
+        search: async () => catalog(1).map((id) => ({ id })),
+        meta: {
+          getCard: async () => null,
+          putCard: async (_, card) => card,
+          putDetail: async (_, detail) => detail
+        }
+      },
+      metaKey: OLD,
+      signal: stop.signal,
+      cinemetaUrl: `http://127.0.0.1:${server.address().port}`,
+      allowPrivate: true
+    })
+    const result = await mirror.mirrorNodeCatalog()
+    const first = '/meta/movie/tt0000001.json'
+    assert.deepEqual(paths, paused ? [first] : [first, '/target'])
+    assert.equal(result.mirrored, paused ? 0 : 1)
   })
 }
 

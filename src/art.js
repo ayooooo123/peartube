@@ -20,11 +20,13 @@ export function send(
     timeoutMs = 10_000,
     maxBytes = Infinity,
     redirects = 0,
+    signal = null,
     allowPrivate = privateUrlsAllowed(),
     binary = false
   } = {}
 ) {
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(signal.reason)
     let u
     try {
       u = new URL(url)
@@ -90,6 +92,7 @@ export function send(
             timeoutMs,
             maxBytes,
             redirects: redirects + 1,
+            signal,
             allowPrivate,
             binary
           }).then(

@@ -398,7 +398,14 @@ export function createMetaMirror({
       }
       return toBytes(res)
     }
-    const res = await send(url, { binary: true, maxBytes, allowPrivate, headers, timeoutMs })
+    const res = await send(url, {
+      binary: true,
+      maxBytes,
+      allowPrivate,
+      headers,
+      timeoutMs,
+      signal
+    })
     if (res.status < 200 || res.status >= 300) throw new Error(`HTTP ${res.status} fetching ${url}`)
     return res.body
   }

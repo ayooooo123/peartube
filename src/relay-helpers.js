@@ -299,6 +299,7 @@ export function createAutoMirrorController({
 }) {
   let task = null
   let queued = null
+  const started = new WeakSet()
   // Aborted by a pause: stops the running scan before its next outside request.
   let stop = null
   let activeKey = ''
@@ -308,6 +309,8 @@ export function createAutoMirrorController({
     cfg('autoMirrorMetadata') && !cfg('privateRouting') && !cfg('p2pOnlyMetadata')
 
   async function run(node, resume) {
+    const recover = !resume && !started.has(node)
+    started.add(node)
     stop = createAbortController()
     const { signal } = stop
     const saved = readSavedMetaChannel()
@@ -322,12 +325,12 @@ export function createAutoMirrorController({
       let reason = 'it opened read-only'
       let writable = false
       try {
-        // A follow already opened its source. A later DELETE may be closing it now;
-        // never queue another open behind that removal.
-        const source = resume
-          ? node.meta.listSources().find((s) => s.key === metaKey)
-          : await node.meta.addSource(metaKey)
-        if (resume && !source) return
+        // Only startup opens a saved source. Any live trigger can overlap DELETE
+        // before its pause is persisted, so it must never enqueue another open.
+        const source = recover
+          ? await node.meta.addSource(metaKey)
+          : node.meta.listSources().find((s) => s.key === metaKey)
+        if (!recover && !source) return
         writable = Boolean(source?.writable)
       } catch (err) {
         reason = reasonOf(err)

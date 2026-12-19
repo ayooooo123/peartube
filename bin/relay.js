@@ -319,6 +319,8 @@ async function start() {
   }
   state.fallbackStatus.tracker = node.status().tracker
   state.node = node
+  // Queue recovery before any owner request can start removing this source.
+  triggerAutoMirrorMetadata()
   node.setCacheMaxBytes(cfg('cacheMaxGb') * 1e9)
   node.onAccountChange?.(() => {
     state.external?.syncFromAccount().catch(() => {})
@@ -385,7 +387,6 @@ async function start() {
       )
     }
   )
-  triggerAutoMirrorMetadata()
   api.notify('update')
 }
 

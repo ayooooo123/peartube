@@ -10,7 +10,11 @@ import { createNode } from '../src/index.js'
 import { deleteMetaSource } from '../src/meta-http.js'
 import { createMetaMirror } from '../src/meta-mirror.js'
 import { parseMetaSpec } from '../src/node/meta-helpers.js'
-import { createAutoMirrorController, createRelayPersistence } from '../src/relay-helpers.js'
+import {
+  applyLiveRelaySettings,
+  createAutoMirrorController,
+  createRelayPersistence
+} from '../src/relay-helpers.js'
 
 const OLD = 'ab'.repeat(32)
 const NEW = 'cd'.repeat(32)
@@ -369,6 +373,69 @@ for (const refollow of [false, true]) {
       )
       assert.equal(ctrl.status()?.state, 'ok')
     }
+  })
+}
+
+for (const failed of [false, true]) {
+  test(`enable mirroring during DELETE; removal fails=${failed}`, async (t) => {
+    const storage = mkdtempSync(join(tmpdir(), 'meta-settings-'))
+    const node = await createNode({ storage, bootstrap: [] })
+    t.after(async () => {
+      await node.close()
+      rmSync(storage, { recursive: true, force: true })
+    })
+    const { key } = await node.meta.createChannel({ alias: 'Local Relay' })
+    const persistence = createRelayPersistence({
+      storage,
+      env: {},
+      cfg: () => false,
+      getNode: () => node
+    })
+    persistence.saveMetaChannelKey(key)
+    let enabled = false
+    const cfg = (k) => (k === 'autoMirrorMetadata' ? enabled : ON[k])
+    const make = () =>
+      createAutoMirrorController({
+        ...persistence,
+        cfg,
+        getStateNode: () => node,
+        isShuttingDown: () => false
+      })
+    const ctrl = make()
+    ctrl.trigger()
+    await ctrl.wait()
+    const state = {
+      node: {
+        meta: {
+          ...node.meta,
+          async removeSource(k) {
+            const result = await node.meta.removeSource(k)
+            enabled = true
+            await applyLiveRelaySettings({
+              state,
+              cfg,
+              changed: ['autoMirrorMetadata'],
+              triggerAutoMirrorMetadata: () => ctrl.trigger()
+            })
+            await ctrl.wait()
+            if (failed) throw new Error('removal refused')
+            return result
+          }
+        }
+      },
+      onMetaSourcesChanged: ctrl.noteMetaSources
+    }
+    const remove = () => deleteMetaSource(state, key, { requireNode: (n) => n })
+    if (failed) await assert.rejects(remove(), /removal refused/)
+    else await remove()
+    const subscribed = () => node.meta.listSources().some((s) => s.key === key)
+    assert.equal(subscribed(), false, 'settings never resurrect a removed source')
+    assert.equal(Boolean(savedFile(storage).paused), !failed)
+    const restarted = make()
+    restarted.trigger()
+    await restarted.wait()
+    assert.equal(subscribed(), failed, 'restart respects the persisted decision')
+    assert.equal(restarted.status?.()?.state, failed ? 'ok' : 'paused')
   })
 }
 

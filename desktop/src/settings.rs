@@ -47,6 +47,9 @@ pub struct Settings {
     /// True once the user finished first-run onboarding (either started a new channel or linked a device).
     #[serde(default)]
     pub onboarding_completed: bool,
+    /// The engine may have replaced its identity, but the new settings are not committed yet.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub link_pending: bool,
     /// When true, the PiP mini-player stays docked/bound inside the main PearTube window instead of
     /// floating as a separate macOS window.
     #[serde(default)]
@@ -68,6 +71,7 @@ impl Default for Settings {
             p2p_only_metadata: false,
             seed_full_metadata: false,
             onboarding_completed: false,
+            link_pending: false,
             pip_bound_to_app: false,
         }
     }
@@ -80,7 +84,21 @@ impl Settings {
 
     /// Existing installs with any configured tracker, mnemonic, or followed channel are treated as onboarded.
     pub fn is_onboarded(&self) -> bool {
-        self.onboarding_completed || self.has_sources()
+        !self.link_pending && (self.onboarding_completed || self.has_sources())
+    }
+
+    /// The worker can replace identity.json or vault.enc before start returns.
+    /// On interruption, require an explicit link rather than opening the old
+    /// tracker with whichever identity reached disk.
+    pub fn begin_account_switch(&mut self, vaulted: bool) -> Result<(), String> {
+        if self.is_onboarded() {
+            self.link_pending = true;
+            if let Err(err) = self.save_for_vault(vaulted) {
+                self.link_pending = false;
+                return Err(err);
+            }
+        }
+        Ok(())
     }
 
     pub fn load() -> Settings {
@@ -114,9 +132,16 @@ impl Settings {
         let file = DATA_DIR.join("settings.json");
         let tmp = file.with_extension("json.tmp");
         std::fs::create_dir_all(&*DATA_DIR).map_err(|err| err.to_string())?;
-        std::fs::write(&tmp, serde_json::to_vec_pretty(&to_write).map_err(|err| err.to_string())?)
-            .map_err(|err| err.to_string())?;
-        std::fs::rename(&tmp, &file).map_err(|err| err.to_string())
+        let mut output = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
+        serde_json::to_writer_pretty(&mut output, &to_write).map_err(|e| e.to_string())?;
+        if self.link_pending {
+            output.sync_all().map_err(|e| e.to_string())?;
+        }
+        std::fs::rename(&tmp, &file).map_err(|err| err.to_string())?;
+        if self.link_pending {
+            std::fs::File::open(&*DATA_DIR).and_then(|f| f.sync_all()).map_err(|e| e.to_string())?;
+        }
+        Ok(())
     }
 
     pub fn format_sources(&self) -> String {
@@ -189,6 +214,22 @@ mod tests {
         assert!(!parsed.p2p_only_metadata);
         assert!(!parsed.seed_full_metadata);
         assert!(!parsed.pip_bound_to_app);
+    }
+
+    #[test]
+    fn interrupted_account_switch_cannot_reopen_old_settings_with_new_identity() {
+        let pending = Settings {
+            tracker: "a".repeat(64),
+            onboarding_completed: true,
+            link_pending: true,
+            ..Settings::default()
+        };
+        let persisted = serde_json::to_vec(&pending).unwrap();
+        let mut restarted: Settings = serde_json::from_slice(&persisted).unwrap();
+        assert!(!restarted.is_onboarded(), "starting A could write to B's persisted identity");
+        restarted.tracker = "b".repeat(64);
+        restarted.link_pending = false;
+        assert!(restarted.is_onboarded());
     }
 
     #[test]

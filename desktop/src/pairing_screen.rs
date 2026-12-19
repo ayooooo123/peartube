@@ -609,7 +609,7 @@ impl PearTube {
                         Button::new("welcome-link-back")
                             .ghost()
                             .small()
-                            .disabled(self.pairing.busy() || self.vault_busy)
+                            .disabled(self.pairing.busy() || self.vault_busy || self.settings.link_pending)
                             .icon(Icon::new(Lucide::ChevronLeft))
                             .label("Back")
                             .on_click(cx.listener(|this, _, window, cx| {

@@ -56,7 +56,7 @@ use crate::cast_screen::CastSheetForm;
 use crate::catalog::{ArtistGroup, Catalog, TrackRow, VideoTile, build_catalog, is_music_entry, is_saved};
 use crate::catalog_shelves::WatchedTitleMeta;
 use crate::liked_songs::{
-    SavedSongRecord, SongList, canonical_song_id, open_song_lists, record_recent, restore_liked, toggle_liked,
+    SavedSongRecord, SongList, canonical_song_id, library_folder, open_song_lists, record_recent, restore_liked, toggle_liked,
 };
 pub use crate::mini_drag::MiniCorner;
 use crate::mini_drag::{
@@ -463,6 +463,8 @@ pub struct PearTube {
     pub cmdk_open: bool,
     pub home_hero_index: usize,
     pub home_scope: HomeScope,
+    library_gate: Arc<tokio::sync::Mutex<()>>,
+    library_epoch: u64,
     pub liked_songs: SongList,
     pub recent_songs: SongList,
     pub liked_filter: Entity<InputState>,
@@ -889,7 +891,7 @@ impl PearTube {
 
     pub fn new(url_rx: UnboundedReceiver<String>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let settings = Settings::load();
-        let music_queue = MusicQueue::load();
+        let interrupted_link = settings.link_pending;
         let inputs = Self::build_app_inputs(window, cx);
         let screen = if !settings.is_onboarded() { Screen::Welcome } else { Screen::List };
         peartube::keychain::configure_main_window_metal_memory();
@@ -922,7 +924,7 @@ impl PearTube {
             account_sync: AccountSyncStatus::default(),
             pair_status: PairStatus::default(),
             pairing: Pairing::default(),
-            pair_error: None,
+            pair_error: interrupted_link.then(|| "Account switch interrupted. Link again with an invite or recovery phrase.".into()),
             pair_code_input: inputs.pair_code_input,
             recovery_phrase_input: inputs.recovery_phrase_input,
             rename_writer_target: None,
@@ -930,7 +932,7 @@ impl PearTube {
             pending_local_migration: None,
             onboarding_phrase: None,
             onboarding_phrase_confirmed: false,
-            welcome_mode: WelcomeMode::Choice,
+            welcome_mode: if interrupted_link { WelcomeMode::LinkDevice } else { WelcomeMode::Choice },
             settings_link_open: false,
             settings_link_fallback: false,
             pair_ttl_tick: None,
@@ -1054,6 +1056,8 @@ impl PearTube {
             cmdk_open: false,
             home_hero_index: 0,
             home_scope: HomeScope::All,
+            library_gate: Arc::default(),
+            library_epoch: 0,
             liked_songs: SongList::default(),
             recent_songs: SongList::default(),
             liked_filter: inputs.liked_filter,
@@ -1077,7 +1081,7 @@ impl PearTube {
             visited_shelves: Vec::new(),
             synced_album_art: HashMap::new(),
             jobs: Vec::new(),
-            music_queue,
+            music_queue: MusicQueue::default(),
             music_audio: MusicAudio::default(),
             music_state: PlayerState::default(),
             music_seek: None,
@@ -1641,7 +1645,11 @@ impl PearTube {
         }
         self.net_down_hist.push_back(status.down_bps);
         self.net_up_hist.push_back(status.up_bps);
+        let changed = self.status.as_ref().is_none_or(|old| old.channel != status.channel);
         self.status = Some(status);
+        if changed {
+            self.load_active_library();
+        }
     }
 
     pub fn open_detail(&mut self, detail: DetailView, cx: &mut Context<Self>) {
@@ -3513,6 +3521,9 @@ impl PearTube {
             let turn = turn.await;
             if trimmed.to_ascii_lowercase().starts_with("peartube://pair/") {
                 let _ = this.update(cx, |this, cx| this.start_pair_join_with_code(trimmed, Some(turn), cx));
+                return;
+            }
+            if this.read_with(cx, |this, _| this.settings.link_pending).unwrap_or(true) {
                 return;
             }
             if let Some(target) = unwrap_peartube_add(&trimmed).or_else(|| is_web_url(&trimmed).then_some(trimmed.clone()))
@@ -5935,6 +5946,24 @@ impl PearTube {
         .detach();
     }
 
+    fn load_active_library(&mut self) {
+        self.liked_songs = SongList::default();
+        self.recent_songs = SongList::default();
+        self.liked_undo = None;
+        self.liked_undo_dismiss_task = None;
+        if self.vault_epoch == 0 || !self.settings.is_onboarded() || (self.vault.configured && self.vault.locked) {
+            return;
+        }
+        let Some(status) = self.status.as_ref().filter(|s| !s.channel.is_empty()) else { return };
+        match library_folder(&DATA_DIR, &status.channel) {
+            Ok(dir) => {
+                (self.liked_songs, self.recent_songs) = open_song_lists(&dir, &self.vault);
+                self.music_queue = MusicQueue::load(&dir);
+            }
+            Err(err) => eprintln!("PearTube: cannot select the active music library: {err}"),
+        }
+    }
+
     fn apply_vault_status(&mut self, status: VaultStatus) {
         let locked = status.configured && status.locked;
         let was_locked = self.vault.configured && self.vault.locked;
@@ -5945,17 +5974,15 @@ impl PearTube {
                 self.visited_shelves = load_visited_shelves();
             }
         }
-        // Hydrate before making the unlocked screen or its edit handlers available.
-        if self.vault_epoch == 0 || locked != was_locked {
-            (self.liked_songs, self.recent_songs) = open_song_lists(&DATA_DIR, &status);
+        let reload = self.vault_epoch == 0 || locked != was_locked;
+        self.vault_epoch = self.vault_epoch.wrapping_add(1);
+        self.vault = status;
+        if reload {
+            self.load_active_library();
             if locked {
-                self.liked_undo = None;
-                self.liked_undo_dismiss_task = None;
                 self.clear_personal_memory_on_lock();
             }
         }
-        self.vault_epoch = self.vault_epoch.wrapping_add(1);
-        self.vault = status;
     }
 
     fn purge_plaintext_personal_files(&mut self) {
@@ -6358,7 +6385,7 @@ impl PearTube {
     }
 
     pub(crate) fn back_from_welcome(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.vault_busy {
+        if self.vault_busy || (self.settings.link_pending && self.welcome_mode == WelcomeMode::LinkDevice) {
             return;
         }
         let Some(next) = self.pairing.back(self.welcome_mode) else { return };
@@ -6636,7 +6663,9 @@ impl PearTube {
             let Some(operation) = self.pairing.begin() else { return };
             operation
         };
-        let boot_settings = self.status.is_none().then(|| self.settings.clone());
+        let boot_settings = self.status.is_none().then(|| {
+            if self.settings.link_pending { Settings::default() } else { self.settings.clone() }
+        });
         self.pair_error = None;
         cx.notify();
 
@@ -6856,9 +6885,39 @@ impl PearTube {
         let old_shelves = self.visited_shelves.clone();
         let old_api = self.api_client();
 
-        // Stage the link in memory. Until the engine opens, a retry still needs
-        // the recovery form, not a normal startup without the recovery phrase.
+        // Before replacing an existing identity, make an interrupted launch
+        // require explicit credentials. A failed first write leaves A running.
+        if self.settings.is_onboarded() {
+            let staged = library_folder(&DATA_DIR, old_channel.as_deref().unwrap_or_default())
+                .map_err(|err| err.to_string())
+                .and_then(|_| self.settings.begin_account_switch(self.vault.configured));
+            if let Err(err) = staged {
+                keychain::zeroize_string(&mut master_seed);
+                keychain::zeroize_string(&mut mnemonic);
+                self.pairing.finish(operation);
+                self.pair_error = Some(format!("Could not prepare account switch: {err}").into());
+                cx.notify();
+                return Task::ready(());
+            }
+        }
+        self.library_epoch += 1;
+        self.account_syncing = false;
+        let gate = self.library_gate.clone();
+        if self.settings.link_pending {
+            self.status = None;
+            self.identity = None;
+            self.vault_epoch = 0;
+            self.clear_personal_memory_on_lock();
+            self.load_active_library();
+            self.music_tick = None;
+            self.music_audio.close();
+            self.music_queue = MusicQueue::default();
+            self.settings_link_open = false;
+            self.show_welcome(cx);
+            self.welcome_mode = if master_seed.is_empty() { WelcomeMode::RecoveryPhrase } else { WelcomeMode::LinkDevice };
+        }
         let mut boot_settings = self.settings.clone();
+        boot_settings.link_pending = false;
         boot_settings.tracker = channel_key;
         keychain::zeroize_string(&mut boot_settings.mnemonic);
         boot_settings.onboarding_completed = true;
@@ -6887,6 +6946,8 @@ impl PearTube {
                 None
             };
 
+            // Let writes already sent by A finish. Queued work rechecks its epoch.
+            let _guard = gate.lock().await;
             if master_seed.is_empty() && !mnemonic.is_empty() {
                 boot_settings.mnemonic = mnemonic.clone();
             }
@@ -7057,37 +7118,38 @@ impl PearTube {
     }
 
     pub fn push_account_put(&self, logical_key: String, value: Value, cx: &mut Context<Self>) {
-        if !self.settings.is_onboarded() {
-            return;
-        }
-        cx.spawn(async move |this, cx| {
-            let Ok(w) = worker().await else { return };
-            if let Ok(res) = w.account_put(&logical_key, value).await
-                && res.get("queued").and_then(Value::as_bool) == Some(true)
-                && let Some(count) = res.get("pendingCount").and_then(Value::as_u64)
-            {
-                let _ = this.update(cx, |this, cx| {
-                    this.vault.pending_count = count;
-                    cx.notify();
-                });
-            }
-        })
-        .detach();
+        self.push_account_change(logical_key, Some(value), cx);
     }
 
     pub fn push_account_delete(&self, logical_key: String, cx: &mut Context<Self>) {
-        if !self.settings.is_onboarded() {
+        self.push_account_change(logical_key, None, cx);
+    }
+
+    fn push_account_change(&self, key: String, value: Option<Value>, cx: &mut Context<Self>) {
+        if !self.settings.is_onboarded() || self.pairing.busy() {
             return;
         }
+        let gate = self.library_gate.clone();
+        let epoch = self.library_epoch;
         cx.spawn(async move |this, cx| {
+            let _guard = gate.lock().await;
             let Ok(w) = worker().await else { return };
-            if let Ok(res) = w.account_delete(&logical_key).await
+            if !this.read_with(cx, |this, _| this.library_epoch == epoch && !this.pairing.busy()).unwrap_or(false) {
+                return;
+            }
+            let result = match value {
+                Some(value) => w.account_put(&key, value).await,
+                None => w.account_delete(&key).await,
+            };
+            if let Ok(res) = result
                 && res.get("queued").and_then(Value::as_bool) == Some(true)
                 && let Some(count) = res.get("pendingCount").and_then(Value::as_u64)
             {
                 let _ = this.update(cx, |this, cx| {
-                    this.vault.pending_count = count;
-                    cx.notify();
+                    if this.library_epoch == epoch {
+                        this.vault.pending_count = count;
+                        cx.notify();
+                    }
                 });
             }
         })
@@ -7202,7 +7264,13 @@ impl PearTube {
         self.account_syncing = true;
         let locked = self.vault.configured && self.vault.locked;
         let local_snapshot = self.build_account_local_snapshot();
+        let gate = self.library_gate.clone();
+        let epoch = self.library_epoch;
         cx.spawn(async move |this, cx| {
+            let _guard = gate.lock().await;
+            if !this.read_with(cx, |this, _| this.library_epoch == epoch).unwrap_or(false) {
+                return;
+            }
             let Ok(w) = worker().await else {
                 let _ = this.update(cx, |this, _| this.account_syncing = false);
                 return;
@@ -7214,6 +7282,9 @@ impl PearTube {
                 None
             };
             let _ = this.update(cx, |this, cx| {
+                if this.library_epoch != epoch {
+                    return;
+                }
                 this.account_syncing = false;
                 if let Some(st) = status {
                     this.account_sync = st;
@@ -9861,7 +9932,9 @@ async fn follow(this: WeakEntity<PearTube>, cx: &mut AsyncApp) {
                 Event::Sources(list) => {
                     needs_refresh = true;
                     let _ = this.update(cx, |this, _| {
-                        sync_sources_from_daemon(&mut this.settings, list, this.vault.configured)
+                        if !this.settings.link_pending {
+                            sync_sources_from_daemon(&mut this.settings, list, this.vault.configured);
+                        }
                     });
                 }
                 Event::Cast(st) => {
@@ -9872,6 +9945,9 @@ async fn follow(this: WeakEntity<PearTube>, cx: &mut AsyncApp) {
                 }
                 Event::Vault(st) => {
                     let _ = this.update(cx, |this, cx| {
+                        if this.settings.link_pending {
+                            return;
+                        }
                         let now_locked = st.configured && st.locked;
                         this.apply_vault_status(st);
                         if now_locked {
@@ -10026,18 +10102,22 @@ async fn poll_network_status(
                 continue;
             }
         }
-        let should_poll = this
+        let Some(epoch) = this
             .read_with(cx, |this, _| {
-                this.settings.is_onboarded() && !matches!(this.screen, Screen::Play(_))
+                (this.settings.is_onboarded() && !matches!(this.screen, Screen::Play(_))).then_some(this.library_epoch)
             })
-            .unwrap_or(false);
-        if !should_poll {
+            .ok()
+            .flatten()
+        else {
             continue;
-        }
+        };
         if let Ok(w) = worker().await
             && let Ok(st) = w.status().await
         {
             let _ = this.update(cx, |this, cx| {
+                if this.library_epoch != epoch {
+                    return;
+                }
                 let prev = this.status.as_ref();
                 let visible_changed = on_net_room
                     || prev.is_none_or(|p| {
@@ -10080,15 +10160,20 @@ async fn poll_network_status(
 
 async fn refresh(this: &WeakEntity<PearTube>, cx: &mut AsyncApp) {
     let Ok(w) = worker().await else { return };
-    let (onboarded, playing) = this
-        .read_with(cx, |this, _| (this.settings.is_onboarded(), this.vault_epoch != 0 && matches!(this.screen, Screen::Play(_))))
-        .unwrap_or((false, false));
+    let (onboarded, playing, epoch) = this
+        .read_with(cx, |this, _| {
+            (this.settings.is_onboarded(), this.vault_epoch != 0 && matches!(this.screen, Screen::Play(_)), this.library_epoch)
+        })
+        .unwrap_or_default();
     if !onboarded {
         return;
     }
     if playing {
         let st = w.status().await;
         let _ = this.update(cx, |this, cx| {
+            if this.library_epoch != epoch {
+                return;
+            }
             let prev_err = this.error.clone();
             match st {
                 Ok(status) => {
@@ -10118,6 +10203,9 @@ async fn refresh(this: &WeakEntity<PearTube>, cx: &mut AsyncApp) {
     );
     let mut count_changed = false;
     let _ = this.update(cx, |this, cx| {
+        if this.library_epoch != epoch {
+            return;
+        }
         if let Ok(ident) = result.2 {
             this.identity = Some(ident);
         }

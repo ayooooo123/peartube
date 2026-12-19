@@ -5,12 +5,13 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_channel::mpsc::{UnboundedReceiver, unbounded};
 use peartube::soundfont;
-use peartube::worker::{AccountMusicStatePlan, DATA_DIR, Entry};
+use peartube::worker::{AccountMusicStatePlan, Entry};
 use player::{AppleBackend, AudioOutputMode, Event, Player, PlayerOptions, State};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -219,6 +220,8 @@ pub struct MusicQueue {
     pub finished: bool,
     #[serde(skip)]
     pub pending_remote: Option<AccountMusicStatePlan>,
+    #[serde(skip)]
+    path: Option<PathBuf>,
 }
 
 fn now_epoch_ms() -> u64 {
@@ -299,11 +302,13 @@ fn shuffle_slice(slice: &mut [usize], mut seed: u64) {
 }
 
 impl MusicQueue {
-    pub fn load() -> Self {
-        let mut loaded: Self = std::fs::read(DATA_DIR.join("music-state.json"))
+    pub fn load(dir: &Path) -> Self {
+        let path = dir.join("music-state.json");
+        let mut loaded: Self = std::fs::read(&path)
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
+        loaded.path = Some(path);
         // Ephemeral /v1/discover/stream/ tokens never survive a relay restart; drop them on load
         // so reopening the app never shows a dead 404 player.
         let before = loaded.queue.len();
@@ -323,13 +328,14 @@ impl MusicQueue {
     }
 
     pub fn save(&self) {
-        let file = DATA_DIR.join("music-state.json");
+        let Some(file) = &self.path else { return };
         let tmp = file.with_extension("json.tmp");
-        let _ = std::fs::create_dir_all(&*DATA_DIR);
-        if let Ok(bytes) = serde_json::to_vec(self)
+        if let Some(dir) = file.parent()
+            && std::fs::create_dir_all(dir).is_ok()
+            && let Ok(bytes) = serde_json::to_vec(self)
             && std::fs::write(&tmp, bytes).is_ok()
         {
-            let _ = std::fs::rename(&tmp, &file);
+            let _ = std::fs::rename(&tmp, file);
         }
     }
 

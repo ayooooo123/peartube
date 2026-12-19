@@ -349,6 +349,32 @@ impl SongList {
     }
 }
 
+/// The first known channel owns the original files. Other channels never open
+/// that owner's likes, recent plays or queue. An empty marker reserves files
+/// whose owner could not be established before a switch.
+pub fn library_folder(root: &Path, channel: &str) -> std::io::Result<PathBuf> {
+    use std::io::Write;
+
+    if !channel.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return Err(std::io::Error::other("invalid library channel"));
+    }
+    let channel = channel.to_ascii_lowercase();
+    let owner = root.join("library-owner");
+    match std::fs::File::create_new(&owner) {
+        Ok(mut file) => {
+            file.write_all(channel.as_bytes())?;
+            file.sync_all()?;
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(err) => return Err(err),
+    }
+    if channel.is_empty() || std::fs::read_to_string(owner)? == channel {
+        Ok(root.to_path_buf())
+    } else {
+        Ok(root.join("libraries").join(channel))
+    }
+}
+
 /// Only the worker knows which node it opened after migration and legacy adoption.
 pub fn open_song_lists(root: &Path, vault: &VaultStatus) -> (SongList, SongList) {
     if vault.configured && vault.locked {
@@ -490,6 +516,28 @@ mod tests {
         let (mut liked, _) = open_song_lists(&root, &plain);
         assert!(liked.edit(|items| restore_liked(items, record("undo"))).is_none());
         assert_eq!(std::fs::read(&broken).unwrap(), b"{");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn switching_library_keeps_each_channels_likes_and_recent_plays_on_restart() {
+        let root = std::env::temp_dir().join(format!("peartube-song-owner-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let vault = VaultStatus::default();
+        for channel in ["AA", "BB"] {
+            let dir = library_folder(&root, channel).unwrap();
+            let (mut liked, mut recent) = open_song_lists(&dir, &vault);
+            assert!(liked.is_empty() && recent.is_empty());
+            let item = SavedSongRecord { id: channel.into(), title: channel.into(), ..Default::default() };
+            liked.edit(|items| toggle_liked(items, item.clone())).unwrap();
+            recent.edit(|items| record_recent(items, item)).unwrap();
+        }
+        for channel in ["aa", "bb"] {
+            let dir = library_folder(&root, channel).unwrap();
+            let (liked, recent) = open_song_lists(&dir, &vault);
+            assert_eq!(liked[0].id, channel.to_uppercase());
+            assert_eq!(recent[0].id, channel.to_uppercase());
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 

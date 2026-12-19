@@ -338,6 +338,74 @@ for (const locked of [false, true]) {
     })
   }
 
+  for (const relike of [false, true]) {
+    for (const reject of [false, true]) {
+      test(`quota replacement relike=${relike} rejected=${reject} survives fresh sessions, locks=${locked}`, async () => {
+        const { acct, load, storage } = await setup()
+        withLocks(storage)
+        const a = load()
+        const liked = ['sig:test band|dawn']
+        if (relike) {
+          a.toggle(DAWN)
+          await flush()
+        }
+        acct.state.offlinePuts = !relike
+        acct.state.failDeletes = relike ? 1 : 0
+        a.toggle(DAWN)
+        await flush()
+        assert.deepEqual(acct.ids(), relike ? liked : [])
+        storage.full = true
+        acct.state.offlinePuts = relike && reject
+        acct.state.failDeletes = !relike && reject ? 1 : 0
+        a.toggle(DAWN)
+        await flush()
+        if (reject) {
+          assert.ok(a.retries())
+          acct.state.offlinePuts = false
+          const retry = load()
+          await retry.sync()
+          assert.deepEqual(retry.liked(), relike ? liked : [])
+        }
+        for (const full of [true, false]) {
+          storage.full = full
+          storage.session = new Map()
+          const fresh = load()
+          await fresh.sync()
+          assert.deepEqual(acct.ids(), relike ? liked : [])
+          assert.deepEqual(fresh.liked(), acct.ids())
+        }
+      })
+    }
+  }
+
+  test(`a quota replacement cannot retire a different tab's newer pending edit, locks=${locked}`, async () => {
+    const { acct, storage, load } = await setup()
+    withLocks(storage)
+    const a = load()
+    acct.state.offlinePuts = true
+    a.toggle(DAWN)
+    await flush()
+    storage.full = true
+    acct.state.holdDeletes = true
+    a.toggle(DAWN)
+    await flush()
+    storage.session = new Map()
+    storage.full = false
+    const b = load()
+    b.toggle(DAWN)
+    b.toggle(DAWN)
+    await flush()
+    acct.state.holdDeletes = false
+    acct.release()
+    await flush()
+    acct.state.offlinePuts = false
+    storage.session = new Map()
+    const fresh = load()
+    await fresh.sync()
+    assert.deepEqual(acct.ids(), ['sig:test band|dawn'])
+    assert.deepEqual(fresh.liked(), acct.ids())
+  })
+
   test(`ack quota cannot roll back an online re-like when a held delete finishes, locks=${locked}`, async () => {
     const { acct, load, storage } = await setup()
     withLocks(storage)

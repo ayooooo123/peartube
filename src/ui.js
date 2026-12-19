@@ -3340,6 +3340,8 @@ async function drainLikeWrites () {
           if (generation !== S.likedGeneration) return
           try { readLikeEdit(id) } catch (err) { /* storage disabled */ }
           if (likeWrites.get(id) !== w) return
+          const pending = unsavedLikes.get(id)
+          const predecessor = pending?.w === w ? pending.base : undefined
           if (w.op === 'put') await api('/v1/account/item?' + owner, { method: 'PUT', body: { key: 'like:' + id, value: w.value } })
           else await api('/v1/account/item?' + owner, { method: 'DELETE', body: { key: 'like:' + id } })
           if (generation !== S.likedGeneration) return
@@ -3347,17 +3349,21 @@ async function drainLikeWrites () {
           if (w.version.startsWith('p:')) {
             try { localStorage.removeItem(pendingLikeKey(w.version)) } catch (err) { /* storage disabled */ }
           }
-          if (backup) {
-            if (backup.w === w && likeWrites.get(id) === w) {
-              likeWrites.delete(id)
-              if (backup.base) likeVersions.set(id, backup.base)
-              else likeVersions.delete(id)
-              confirmLikeBackup(id, backup.base, w.value || null)
-            }
-            return
+          // Quota left the previous operation in shared storage. Only its
+          // replacement's success retires it, never a failure or a different tab's edit.
+          if (predecessor?.startsWith('p:')) {
+            try { localStorage.removeItem(pendingLikeKey(predecessor)) } catch (err) { /* storage disabled */ }
           }
+          if (backup && backup.w !== w) return
           try {
             const latest = JSON.parse(localStorage.getItem(editPrefix() + id) || 'null')
+            if (backup && latest?.version === predecessor) {
+              likeWrites.delete(id)
+              if (predecessor) likeVersions.set(id, predecessor)
+              else likeVersions.delete(id)
+              confirmLikeBackup(id, predecessor, w.value || null)
+              return
+            }
             // Without Web Locks a superseded request can land last. Reassert
             // the newer intent, never replace its payload with the old one.
             if (latest?.version !== w.version && latest?.version.startsWith('p:')) {

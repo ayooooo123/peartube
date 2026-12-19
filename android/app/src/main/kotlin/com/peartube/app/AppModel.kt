@@ -12880,6 +12880,33 @@ data class CreatorsVideoShelf(
     val items: List<DiscoverItem> = emptyList(),
 )
 
+/**
+ * Every filter control on Creators › Feed: the platform chips and the topic chips. Every Feed section asks [shows].
+ * CreatorsFeedFilterTest walks every value of every property here, so a new control fails it until it has values.
+ */
+data class CreatorsFeedFilter(val platform: String = "", val topic: String = "") {
+    /**
+     * Whether something from [source] about [topic] shows. [topic] is "" when unknown: followed creators' and followed
+     * PearTube channels' own videos and the featured channels carry none, so a specific topic hides them.
+     */
+    fun shows(source: String, topic: String): Boolean =
+        (platform.isEmpty() || source.trim().equals(platform, ignoreCase = true)) &&
+            (this.topic.isEmpty() || topic.trim().equals(this.topic, ignoreCase = true))
+
+    companion object {
+        /** The topic chips are hidden under private routing and on SoundCloud. */
+        fun topicChipsShown(platform: String, privateRouting: Boolean): Boolean =
+            !privateRouting && !platform.trim().equals("soundcloud", ignoreCase = true)
+
+        /** The filter the screen applies: a stored topic counts only while its chips are on screen. */
+        fun of(platform: String, topic: String, privateRouting: Boolean): CreatorsFeedFilter {
+            val cleanPlatform = platform.trim().lowercase(Locale.ROOT)
+            val cleanTopic = if (topicChipsShown(cleanPlatform, privateRouting)) topic.trim().lowercase(Locale.ROOT) else ""
+            return CreatorsFeedFilter(cleanPlatform, cleanTopic)
+        }
+    }
+}
+
 data class CreatorsShelfQuerySpec(
     val id: String,
     val title: String,
@@ -13065,12 +13092,6 @@ object CreatorsShelfLogic {
     /** The source of videos from followed PearTube channels; no external platform chip selects it. */
     const val PEARTUBE_SOURCE = "peartube"
 
-    /** Whether a Feed item from [source] shows under the platform chip [sourceFilter] ("" is All). */
-    fun matchesPlatform(source: String, sourceFilter: String): Boolean {
-        val filter = sourceFilter.trim()
-        return filter.isEmpty() || source.trim().equals(filter, ignoreCase = true)
-    }
-
     fun isPlayableCard(item: DiscoverItem, allowAudioOnly: Boolean = false): Boolean =
         item.url.isNotBlank() && item.title.isNotBlank() && (allowAudioOnly || !item.audioOnly)
 
@@ -13210,16 +13231,17 @@ object CreatorsShelfLogic {
         recommendedLimit: Int = 6,
         shelfItemLimit: Int = 12,
     ): CreatorsFeedBundle {
-        val cleanSource = sourceFilter.trim().lowercase(Locale.ROOT)
-        val cleanTopic = topicFilter.trim().lowercase(Locale.ROOT)
+        val filter = CreatorsFeedFilter.of(sourceFilter, topicFilter, privateRouting)
+        val cleanSource = filter.platform
         val allowAudioOnly = cleanSource == "soundcloud"
 
-        fun matchesFilter(item: DiscoverItem): Boolean =
-            isPlayableCard(item, allowAudioOnly = allowAudioOnly) && matchesPlatform(item.source, cleanSource)
+        fun matchesFilter(item: DiscoverItem, topic: String): Boolean =
+            isPlayableCard(item, allowAudioOnly = allowAudioOnly) && filter.shows(item.source, topic)
 
         val followedDedup = LinkedHashMap<String, DiscoverItem>()
         followedFeedItems
-            .filter(::matchesFilter)
+            // Followed creators' videos carry no topic.
+            .filter { matchesFilter(it, topic = "") }
             .sortedByDescending { it.publishedAt }
             .forEach { item ->
                 val key = canonicalVideoKey(item)
@@ -13254,8 +13276,8 @@ object CreatorsShelfLogic {
         val seenKeys = LinkedHashSet<String>()
         val recommended = ArrayList<DiscoverItem>(recommendedLimit.coerceAtLeast(0))
 
-        // Seed Recommended with freshest followed-creator videos (only on unfiltered topic view).
-        val followedForShelf = if (cleanTopic.isEmpty() && followedOrdered.isNotEmpty()) {
+        // Seed Recommended with freshest followed-creator videos (the filter leaves none under a topic).
+        val followedForShelf = if (followedOrdered.isNotEmpty()) {
             val seedCount = when {
                 followedOrdered.size >= 5 -> minOf(2, recommendedLimit)
                 else -> minOf(followedOrdered.size, recommendedLimit)
@@ -13274,8 +13296,8 @@ object CreatorsShelfLogic {
         // Fill remaining Recommended slots round-robin across Wave 1 shelf sources for platform diversity.
         val primarySpecs = shelfSpecs.filter { it.wave <= 1 }.ifEmpty { shelfSpecs }
         val queues = primarySpecs.map { spec ->
-            ArrayDeque(
-                shelfResults[spec.id]?.items.orEmpty().filter(::matchesFilter),
+                ArrayDeque(
+                shelfResults[spec.id]?.items.orEmpty().filter { matchesFilter(it, spec.topic) },
             )
         }.toMutableList()
         while (recommended.size < recommendedLimit) {
@@ -13322,7 +13344,7 @@ object CreatorsShelfLogic {
             if (rawItems.isEmpty()) continue
             val unique = ArrayList<DiscoverItem>()
             for (item in rawItems) {
-                if (!matchesFilter(item)) continue
+                if (!matchesFilter(item, spec.topic)) continue
                 val key = canonicalVideoKey(item)
                 if (key.isNotEmpty() && seenKeys.add(key)) {
                     unique.add(item)
@@ -13355,7 +13377,7 @@ object CreatorsShelfLogic {
             val res = shelfResults[spec.id] ?: continue
             for (creator in res.creators) {
                 val src = creator.source.trim().lowercase(Locale.ROOT)
-                if (cleanSource.isNotEmpty() && src != cleanSource) continue
+                if (!filter.shows(src, spec.topic)) continue
                 val disp = creator.displayName.trim()
                 if (disp.isEmpty() || disp.lowercase(Locale.ROOT) in GENERIC_CREATOR_NAMES) continue
                 if (creator.url.isBlank() && creator.id.isBlank()) continue

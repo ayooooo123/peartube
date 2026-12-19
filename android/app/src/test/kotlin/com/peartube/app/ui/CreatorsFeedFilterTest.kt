@@ -14,7 +14,9 @@ import androidx.compose.ui.test.onFirst
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToNode
 import com.peartube.app.AppModel
+import com.peartube.app.CreatorSuggestion
 import com.peartube.app.CreatorsShelfLogic
+import com.peartube.app.DiscoverBrowseResult
 import com.peartube.app.DiscoverFeed
 import com.peartube.app.DiscoverItem
 import com.peartube.app.Entry
@@ -37,11 +39,13 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import java.io.File
+import java.lang.reflect.Modifier
 
 /**
- * Creators › Feed under every platform chip: the latest videos of followed PearTube channels show only where their
- * platform matches the chip, like the rest of the Feed, and the empty state shows exactly when nothing else does.
- * Each case starts the full app, opens Creators, taps the chip and reads the screen.
+ * Creators › Feed under every value of every Feed filter (the properties of `CreatorsFeedFilter`): every section
+ * (followed PearTube channels, followed creators' videos, browse shelves, featured channels) shows only what the
+ * filter allows, and the empty state shows exactly when no video does. Each case starts the full app, opens
+ * Creators, taps the chips and reads the screen.
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [29], application = Application::class, qualifiers = "w390dp-h800dp-xhdpi",
@@ -56,22 +60,32 @@ class CreatorsFeedFilterTest {
         ExternalDiscoveryApi.clearnetRequestHook = null
     }
 
-    @Test fun everyPlatformChipFiltersEveryFeedSectionAndTheEmptyStateFollows() {
+    @Test fun everyFeedFilterValueFiltersEveryFeedSectionAndTheEmptyStateFollows() {
         // Refused as a cancellation, so a composable that asks for cover art stops quietly instead of crashing.
         ExternalDiscoveryApi.clearnetRequestHook = { throw CancellationException("network disabled in test") }
-        val chips = CreatorsShelfLogic.buildPlatformChips(
-            configuredPlatforms = CreatorsShelfLogic.resolveConfiguredPlatforms(),
-            feedItems = FEED,
+        val dimensions = linkedMapOf(
+            "platform" to CreatorsShelfLogic.buildPlatformChips(
+                configuredPlatforms = CreatorsShelfLogic.resolveConfiguredPlatforms(),
+                feedItems = FEED,
+            ),
+            "topic" to CreatorsShelfLogic.TOPIC_CHIPS,
         )
-        val unlisted = chips.map { it.first }.filterNot { it in SHOWS_CHANNELS }
+        val failures = mutableListOf<String>()
+        // By name, so the cases below still run (and report) where the type is missing.
+        val fields = runCatching { Class.forName(FILTER_CLASS) }.getOrNull()?.declaredFields
+            ?.filterNot { Modifier.isStatic(it.modifiers) }?.map { it.name }?.toSet()
+        if (fields != dimensions.keys) failures += "every Feed filter needs values here; have ${dimensions.keys}, $FILTER_CLASS has $fields"
+        val unlisted = dimensions.getValue("platform").map { it.first }.filterNot { it in SHOWS_CHANNELS }
         assertTrue("every platform chip has a row; missing: $unlisted", unlisted.isEmpty())
 
-        val failures = mutableListOf<String>()
-        for ((chip, label) in chips) for (channels in listOf(true, false)) for (others in listOf(true, false)) {
-            for (privateRouting in listOf(true, false)) {
-                val case = "$label, channels=${yes(channels)}, other sections=${yes(others)}, private=${yes(privateRouting)}"
-                runCatching { failures += check(chip, label, channels, others, privateRouting).map { "$case: $it" } }
-                    .exceptionOrNull()?.let { failures += "$case: ${it.message?.lineSequence()?.first()}" }
+        for ((platform, platformLabel) in dimensions.getValue("platform")) for ((topic, topicLabel) in dimensions.getValue("topic")) {
+            for (channels in listOf(true, false)) for (others in listOf(true, false)) for (privateRouting in listOf(true, false)) {
+                val case = "$platformLabel + $topicLabel, channels=${yes(channels)}, other sections=${yes(others)}, " +
+                    "private=${yes(privateRouting)}"
+                runCatching {
+                    failures += check(platform to platformLabel, topic to topicLabel, channels, others, privateRouting)
+                        .map { "$case: $it" }
+                }.exceptionOrNull()?.let { failures += "$case: ${it.message?.lineSequence()?.first()}" }
             }
         }
         assertTrue(
@@ -80,7 +94,15 @@ class CreatorsFeedFilterTest {
         )
     }
 
-    private fun check(chip: String, label: String, channels: Boolean, others: Boolean, privateRouting: Boolean): List<String> {
+    private fun check(
+        platformChip: Pair<String, String>,
+        topicChip: Pair<String, String>,
+        channels: Boolean,
+        others: Boolean,
+        privateRouting: Boolean,
+    ): List<String> {
+        val (platform, platformLabel) = platformChip
+        val (topic, topicLabel) = topicChip
         val app = Robolectric.buildActivity(ComponentActivity::class.java).setup().windowFocusChanged(true)
         val activity = app.get()
         File(activity.filesDir, "ui-prefs.json").writeText(JSONObject().put("onboardingCompleted", true).toString())
@@ -100,19 +122,51 @@ class CreatorsFeedFilterTest {
             assertTrue("the bar has no Creators", exists(bar))
             rule.onAllNodes(bar).onFirst().performClick()
             rule.waitForIdle()
-            assertTrue("no $label chip", shown(hasText(label)))
-            rule.onAllNodes(hasText(label)).onFirst().performClick()
+            assertTrue("no $platformLabel chip", shown(hasText(platformLabel)))
+            rule.onAllNodes(hasText(platformLabel)).onFirst().performClick()
             rule.waitForIdle()
-            assertTrue("tapping $label did not select it", model.discoverSourceFilter.value == chip)
+            assertTrue("tapping $platformLabel did not select it", model.discoverSourceFilter.value == platform)
+            if (privateRouting) {
+                // The topic chips are hidden under private routing; a topic stored earlier must not apply.
+                assertTrue("the $topicLabel chip shows under private routing", !exists(hasText(topicLabel)))
+                model.creatorsTopicFilter.value = topic
+            } else {
+                assertTrue("no $topicLabel chip", shown(hasText(topicLabel)))
+                rule.onAllNodes(hasText(topicLabel)).onFirst().performClick()
+                assertTrue("tapping $topicLabel did not select it", model.creatorsTopicFilter.value == topic)
+            }
+            // What the browse queries for this filter return: one video per query, on that query's platform and topic.
+            val shelfVideos = if (others && !privateRouting) {
+                CreatorsShelfLogic.buildShelfSpecs(CreatorsShelfLogic.resolveConfiguredPlatforms(), platform, topic)
+                    .mapIndexed { i, spec ->
+                        spec.id to DiscoverItem(
+                            id = "shelf-$i", source = spec.sourceTag, title = "Shelf video ${i + 1}",
+                            creatorName = "Shelf creator ${i + 1}", url = "https://example.invalid/shelf-$i",
+                        )
+                    }
+            } else {
+                emptyList()
+            }
+            model.creatorsShelfResults.value = shelfVideos.associate { (id, item) -> id to DiscoverBrowseResult(items = listOf(item)) }
+            model.featuredCreators.value = if (others) listOf(FEATURED) else emptyList()
+            rule.waitForIdle()
 
+            // Followed channels and creators and the featured channels carry no topic, so only "For You" shows them.
+            val topicApplies = !privateRouting && topic.isNotEmpty()
             val problems = mutableListOf<String>()
-            val wantShelf = channels && SHOWS_CHANNELS.getValue(chip)
+            val wantShelf = channels && SHOWS_CHANNELS.getValue(platform) && !topicApplies
             val shelf = shown(hasText(SHELF_TITLE)) && shown(hasText("Clip 1"))
             if (shelf != wantShelf) problems += if (shelf) "the followed-channel shelf shows" else "the followed-channel shelf is missing"
-            val wantFeed = if (!others) emptyList() else FEED.filter { chip.isEmpty() || it.source == chip }.map { it.title }
+            val wantFeed = if (!others || topicApplies) emptyList() else FEED.filter { platform.isEmpty() || it.source == platform }.map { it.title }
             val feed = FEED.map { it.title }.filter { shown(hasText(it)) }
-            if (feed.toSet() != wantFeed.toSet()) problems += "feed videos shown $feed, expected $wantFeed"
-            val wantEmpty = !wantShelf && wantFeed.isEmpty()
+            if (feed.toSet() != wantFeed.toSet()) problems += "followed creators' videos shown $feed, expected $wantFeed"
+            val wantBrowse = shelfVideos.isNotEmpty()
+            val browse = shelfVideos.any { (_, item) -> shown(hasText(item.title)) }
+            if (browse != wantBrowse) problems += if (browse) "browse videos show" else "no browse video shows"
+            val wantFeatured = others && !privateRouting && !topicApplies && (platform.isEmpty() || platform == FEATURED.source)
+            val featured = shown(hasText(FEATURED.name))
+            if (featured != wantFeatured) problems += if (featured) "the featured channel shows" else "the featured channel is missing"
+            val wantEmpty = !wantShelf && wantFeed.isEmpty() && !wantBrowse
             val empty = shown(hasText(if (privateRouting) "No followed videos yet" else "No videos match this filter yet"))
             if (empty != wantEmpty) problems += if (empty) "the empty state shows" else "the empty state is missing"
             return problems
@@ -150,6 +204,7 @@ class CreatorsFeedFilterTest {
     }
 
     private companion object {
+        const val FILTER_CLASS = "com.peartube.app.CreatorsFeedFilter"
         const val SHELF_TITLE = "Latest from channels you follow"
         const val CHANNEL_KEY = "video-channel-a"
 
@@ -158,6 +213,12 @@ class CreatorsFeedFilterTest {
          * platform, so only All does. A chip with no entry here fails the test.
          */
         val SHOWS_CHANNELS = mapOf("" to true, "youtube" to false, "rumble" to false, "odysee" to false, "peertube" to false)
+
+        /** Neutral test input: a featured channel on one platform. */
+        val FEATURED = CreatorSuggestion(
+            id = "featured-1", name = "Featured channel 1", handle = "", subscribers = "", avatarUrl = "",
+            url = "https://example.invalid/featured-1", source = "youtube",
+        )
 
         /** Neutral test input: a followed PearTube channel's video. */
         val CLIP = Entry(

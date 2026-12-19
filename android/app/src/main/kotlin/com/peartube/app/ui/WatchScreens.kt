@@ -93,6 +93,7 @@ import com.peartube.app.CinemaEpisodeMeta
 import com.peartube.app.CinemaTitleMeta
 import com.peartube.app.CreatorSuggestion
 import com.peartube.app.CreatorsFeedBundle
+import com.peartube.app.CreatorsFeedFilter
 import com.peartube.app.CreatorsShelfLogic
 import com.peartube.app.CreatorsVideoShelf
 import com.peartube.app.DiscoverCreator
@@ -768,7 +769,7 @@ fun WatchScreen(
     }
 }
 
-/** What Creators › Feed shows under the selected platform chip; every section passes the same filter. */
+/** What Creators › Feed shows under its filter ([CreatorsFeedFilter]); every section passes the same filter. */
 internal data class CreatorsFeedView(
     val videoChannels: List<PorchPersonRow>,
     val recommended: List<DiscoverItem>,
@@ -780,10 +781,10 @@ internal data class CreatorsFeedView(
     val isEmpty: Boolean get() = videoChannels.isEmpty() && !hasExternal
 }
 
-/** [bundle] is already scoped to [sourceFilter]; followed PearTube channels pass the same platform check. */
-internal fun creatorsFeedView(videoChannels: List<PorchPersonRow>, bundle: CreatorsFeedBundle, sourceFilter: String) =
+/** [bundle] is already built with [filter]; followed PearTube channels (no topic) pass the same [CreatorsFeedFilter.shows]. */
+internal fun creatorsFeedView(videoChannels: List<PorchPersonRow>, bundle: CreatorsFeedBundle, filter: CreatorsFeedFilter) =
     CreatorsFeedView(
-        videoChannels = if (CreatorsShelfLogic.matchesPlatform(CreatorsShelfLogic.PEARTUBE_SOURCE, sourceFilter)) videoChannels else emptyList(),
+        videoChannels = if (filter.shows(CreatorsShelfLogic.PEARTUBE_SOURCE, topic = "")) videoChannels else emptyList(),
         recommended = bundle.recommended,
         shelves = bundle.shelves,
     )
@@ -995,11 +996,14 @@ private fun WatchCreatorsBrowser(
             feedItems = feedItems,
         )
     }
-    val shelfSpecs = remember(configuredPlatforms, sourceFilter, topicFilter) {
+    val filter = remember(sourceFilter, topicFilter, privateRouting) {
+        CreatorsFeedFilter.of(sourceFilter, topicFilter, privateRouting)
+    }
+    val shelfSpecs = remember(configuredPlatforms, filter) {
         CreatorsShelfLogic.buildShelfSpecs(
             configuredPlatforms = configuredPlatforms,
-            sourceFilter = sourceFilter,
-            topicFilter = topicFilter,
+            sourceFilter = filter.platform,
+            topicFilter = filter.topic,
         )
     }
     val bundle = remember(
@@ -1016,8 +1020,8 @@ private fun WatchCreatorsBrowser(
             followedCreators = creators,
             shelfSpecs = shelfSpecs,
             shelfResults = shelfResults,
-            sourceFilter = sourceFilter,
-            topicFilter = topicFilter,
+            sourceFilter = filter.platform,
+            topicFilter = filter.topic,
             privateRouting = privateRouting,
             recommendedLimit = 6,
             shelfItemLimit = 12,
@@ -1054,13 +1058,13 @@ private fun WatchCreatorsBrowser(
         creators.map { "${it.source.lowercase(Locale.ROOT)}:${it.displayName.lowercase(Locale.ROOT)}" }.toSet()
     }
 
-    val discoverChannels = remember(bundle.discoveredCreators, featured, sourceFilter, followedIds, followedUrls, followedNames, privateRouting) {
+    val discoverChannels = remember(bundle.discoveredCreators, featured, filter, followedIds, followedUrls, followedNames, privateRouting) {
         if (privateRouting) return@remember emptyList<WatchCreatorChannelCandidate>()
         val seen = LinkedHashSet<String>()
         val out = ArrayList<WatchCreatorChannelCandidate>()
+        // The bundle already kept only the creators that pass the filter.
         bundle.discoveredCreators.forEach { c ->
             val src = c.source.trim().lowercase(Locale.ROOT)
-            if (sourceFilter.isNotBlank() && !src.equals(sourceFilter, ignoreCase = true)) return@forEach
             val urlKey = normalizeDiscoverUrlKey(c.url)
             val nameKey = "$src:${c.displayName.lowercase(Locale.ROOT)}"
             val key = if (urlKey.isNotEmpty()) "$src:$urlKey" else nameKey
@@ -1082,7 +1086,8 @@ private fun WatchCreatorsBrowser(
         }
         featured.forEach { s ->
             val src = s.source.trim().lowercase(Locale.ROOT)
-            if (sourceFilter.isNotBlank() && !src.equals(sourceFilter, ignoreCase = true)) return@forEach
+            // Featured channels carry no topic.
+            if (!filter.shows(src, topic = "")) return@forEach
             val urlKey = normalizeDiscoverUrlKey(s.url)
             val nameKey = "$src:${s.name.lowercase(Locale.ROOT)}"
             val key = if (urlKey.isNotEmpty()) "$src:$urlKey" else nameKey
@@ -1130,7 +1135,7 @@ private fun WatchCreatorsBrowser(
         )
     }
 
-    val feed = remember(videoChannels, bundle, sourceFilter) { creatorsFeedView(videoChannels, bundle, sourceFilter) }
+    val feed = remember(videoChannels, bundle, filter) { creatorsFeedView(videoChannels, bundle, filter) }
     val isRefreshing = (loading || shelvesLoading) && feed.hasExternal
     val showSkeleton = (loading || shelvesLoading) && !feed.hasExternal
 
@@ -1303,7 +1308,7 @@ private fun WatchCreatorsBrowser(
                             }
                         }
                     }
-                    if (!privateRouting && !sourceFilter.equals("soundcloud", ignoreCase = true)) {
+                    if (CreatorsFeedFilter.topicChipsShown(sourceFilter, privateRouting)) {
                         LazyRow(
                             contentPadding = PaddingValues(horizontal = 16.dp),
                             horizontalArrangement = Arrangement.spacedBy(7.dp),
@@ -1508,11 +1513,11 @@ private fun WatchCreatorsBrowser(
             // 3. Recommended Videos Feed (YouTube / Rumble style full-width 16:9 cards)
             if (feed.recommended.isNotEmpty()) {
                 val recTitle = when {
-                    topicFilter.isNotEmpty() -> {
+                    filter.topic.isNotEmpty() -> {
                         val tLabel = CreatorsShelfLogic.TOPIC_CHIPS
-                            .firstOrNull { it.first.equals(topicFilter, ignoreCase = true) }
+                            .firstOrNull { it.first.equals(filter.topic, ignoreCase = true) }
                             ?.second
-                            ?: topicFilter.replaceFirstChar { it.uppercase(Locale.ROOT) }
+                            ?: filter.topic.replaceFirstChar { it.uppercase(Locale.ROOT) }
                         if (sourceFilter.isNotEmpty()) "$tLabel on ${CreatorsShelfLogic.platformLabel(sourceFilter)}" else tLabel
                     }
                     sourceFilter.isNotEmpty() -> "Recommended on ${CreatorsShelfLogic.platformLabel(sourceFilter)}"

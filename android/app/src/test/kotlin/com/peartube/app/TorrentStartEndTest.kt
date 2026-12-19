@@ -2,6 +2,19 @@ package com.peartube.app
 
 import android.app.Application
 import android.os.Looper
+import android.view.Surface
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.test.junit4.createEmptyComposeRule
+import com.peartube.app.player.NativePlayer
+import com.peartube.app.player.PlayerHost
+import com.peartube.app.ui.MiniCutoutRect
+import com.peartube.app.ui.VideoSessionHost
+import org.junit.Rule
+import org.robolectric.Robolectric
+import org.robolectric.annotation.Implementation
+import org.robolectric.annotation.Implements
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExecutorCoroutineDispatcher
 import kotlinx.coroutines.job
@@ -26,10 +39,75 @@ import java.util.concurrent.TimeUnit
 @Config(
     sdk = [29],
     application = Application::class,
-    shadows = [ShadowNoEngineBridge::class],
-    instrumentedPackages = ["com.peartube.shared"],
+    shadows = [ShadowNoEngineBridge::class, TorrentStartEndTest.StreamPlayer::class],
+    instrumentedPackages = ["com.peartube.shared", "com.peartube.app.player"],
 )
 class TorrentStartEndTest {
+    @get:Rule val compose = createEmptyComposeRule()
+
+    @Implements(value = NativePlayer::class, isInAndroidSdk = false)
+    class StreamPlayer {
+        companion object {
+            @Volatile var timeout = false
+            @Volatile var opens = 0L
+            @JvmStatic @Implementation fun __staticinitialize__() {}
+            @JvmStatic @Implementation fun openWithOptions(url: String, font: String?, audio: String?, rate: String?, fel: Boolean) = ++opens
+            @JvmStatic @Implementation fun state(handle: Long): String {
+                val error = if (handle == 1L && timeout) "\"read timeout\"" else "null"
+                return """{"tracks":[],"positionMs":0,"durationMs":null,"playing":false,"buffering":true,"ended":false,"error":$error}"""
+            }
+            @JvmStatic @Implementation fun close(handle: Long) {}
+            @JvmStatic @Implementation fun registerSurface(surface: Surface, role: Int) = 1L
+            @JvmStatic @Implementation fun surfaceRegistrationError(id: Long): String? = null
+            @JvmStatic @Implementation fun retireSurface(id: Long, keepReceipt: Boolean) = 1
+            @JvmStatic @Implementation fun surfaceRetirementStatus(id: Long) = 1
+            @JvmStatic @Implementation fun setDisplayVsync(hwVsyncNs: Long, periodNs: Long) {}
+            @JvmStatic @Implementation fun setBackgroundAudio(handle: Long, enabled: Boolean) {}
+        }
+    }
+
+    @Test fun minimizedVideoKeepsItsCutoutAcrossFirstPieceTimeoutUntilExit() {
+        StreamPlayer.timeout = false
+        StreamPlayer.opens = 0L
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup().windowFocusChanged(true)
+        val activity = controller.get()
+        val model = AppModel(activity.application)
+        val host = PlayerHost(activity)
+        val entry = Entry("t", "t", "Torrent", 100L, "", false, streamUrl = "http://127.0.0.1:8174/v1/external/stream/t", sourceKind = "external")
+        val mounted = mutableStateOf(true)
+        var provider: (() -> MiniCutoutRect?)? = null
+        val publish: ((() -> MiniCutoutRect?)?) -> Unit = { provider = it }
+        try {
+            model.activeExternalPlayback.value = ActiveExternalPlayback("t", "t", entry.title, provider = "bittorrent")
+            model.activeVideo.value = ActiveVideo(entry)
+            model.videoMode.value = VideoDisplayMode.Mini
+            activity.setContent {
+                if (mounted.value) VideoSessionHost(model, host, entry, mode = VideoDisplayMode.Mini, onMiniCutoutProviderChanged = publish)
+            }
+            compose.waitForIdle()
+            compose.waitUntil(10_000) { StreamPlayer.opens == 1L }
+            val initial = compose.runOnIdle { provider!! }
+            assertTrue(initial()!!.width > 0 && initial()!!.height > 0)
+            StreamPlayer.timeout = true
+            compose.mainClock.advanceTimeBy(600)
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
+            while (StreamPlayer.opens < 2L && System.nanoTime() < deadline) {
+                compose.mainClock.advanceTimeBy(300)
+                shadowOf(Looper.getMainLooper()).idle()
+            }
+            compose.runOnIdle {
+                assertEquals("timeout reopens the stream", 2L, StreamPlayer.opens)
+                assertTrue("the mounted mini player still exposes its video region after reopening", provider === initial)
+                assertTrue(provider!!()!!.width > 0 && provider!!()!!.height > 0)
+                mounted.value = false
+            }
+            compose.runOnIdle { assertEquals("exit removes the cutout", null, provider) }
+        } finally {
+            controller.pause().stop().destroy()
+            shutDown(model)
+        }
+    }
+
     /**
      * endTorrentStart, loaded by name: CI proof runs this file against the base revision too, where it is
      * missing, and only an assertion failure there proves the regression.

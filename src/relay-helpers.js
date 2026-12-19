@@ -303,12 +303,15 @@ export function createAutoMirrorController({
 }) {
   let task = null
   let again = false
+  // Aborted by a pause: stops the running scan before its next outside request.
+  let stop = null
   // `{ key, state: 'ok' | 'paused' | 'lost', error }` once a run has looked at the channel.
   let channelStatus = null
   const mirroring = () =>
     cfg('autoMirrorMetadata') && !cfg('privateRouting') && !cfg('p2pOnlyMetadata')
 
   async function run(node) {
+    const { signal } = (stop = new AbortController())
     const saved = readSavedMetaChannel()
     let metaKey = saved?.key || ''
     if (saved?.paused) {
@@ -334,11 +337,13 @@ export function createAutoMirrorController({
       metaKey = (await node.meta.createChannel({ alias: 'Local Relay' })).key
       saveMetaChannelKey(metaKey)
     }
+    // Paused while it opened: the pause already reported it.
+    if (signal.aborted) return
     channelStatus = { key: metaKey, state: 'ok', error: '' }
     if (!mirroring() || isShuttingDown() || getStateNode() !== node) return
-    const mirror = createMetaMirror({ node, metaKey, cinemetaUrl: cfg('cinemetaUrl') })
+    const mirror = createMetaMirror({ node, metaKey, cinemetaUrl: cfg('cinemetaUrl'), signal })
     const res = await mirror.mirrorNodeCatalog({ limit: 25 })
-    if (!isShuttingDown() && getStateNode() === node && res.mirrored > 0) {
+    if (!signal.aborted && !isShuttingDown() && getStateNode() === node && res.mirrored > 0) {
       await mirror.rebuildSnapshot()
     }
   }
@@ -380,7 +385,10 @@ export function createAutoMirrorController({
     if (followed) {
       channelStatus = null
       trigger()
-    } else channelStatus = { key: saved.key, state: 'paused', error: '' }
+    } else {
+      stop?.abort()
+      channelStatus = { key: saved.key, state: 'paused', error: '' }
+    }
   }
 
   // The followed sources the node opens itself: every one but the relay's own channel, in any spelling the node takes.

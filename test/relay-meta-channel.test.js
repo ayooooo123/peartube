@@ -10,7 +10,13 @@ import { createAutoMirrorController, createRelayPersistence } from '../src/relay
 const OLD = 'ab'.repeat(32)
 const NEW = 'cd'.repeat(32)
 const TOKEN = 'relay-meta-channel-token'
-const ON = { autoMirrorMetadata: true, privateRouting: false, p2pOnlyMetadata: false }
+// Cinemeta at a closed local port: every record the mirror fetches fails, and nothing leaves the machine.
+const ON = {
+  autoMirrorMetadata: true,
+  privateRouting: false,
+  p2pOnlyMetadata: false,
+  cinemetaUrl: 'http://127.0.0.1:9'
+}
 
 const savedFile = (storage) => {
   const file = join(storage, 'meta-channel.json')
@@ -20,7 +26,7 @@ const savedFile = (storage) => {
 // A relay as bin/relay.js wires it: createNode opens the followed metadata sources it is given (src/node/meta.js),
 // then the controller runs; the meta UI's follow and unfollow land in the controller. `open` answers each open of the
 // saved channel; `calls` records every open, every founding and every mirror run.
-function relay(t, { saved, open: firstOpen }) {
+function relay(t, { saved, open: firstOpen, catalog = [], onLookup = () => {} }) {
   let open = firstOpen
   const storage = mkdtempSync(join(tmpdir(), 'relay-meta-channel-'))
   t.after(() => rmSync(storage, { recursive: true, force: true }))
@@ -32,12 +38,19 @@ function relay(t, { saved, open: firstOpen }) {
     getNode: () => null
   })
   const calls = []
+  // Each catalog record the mirror looks up without a card is then fetched from Cinemeta.
+  const lookups = []
   const node = {
     search: async () => {
       calls.push('mirror')
-      return []
+      return catalog.map((id) => ({ id }))
     },
     meta: {
+      getCard: async (id) => {
+        lookups.push(id)
+        await onLookup(lookups.length, r)
+        return null
+      },
       // The node takes a key in any case or a peartube://meta/ link, and opens it by its 64-hex key.
       addSource: async (spec) => {
         const key = parseMetaSpec(spec).key
@@ -78,9 +91,10 @@ function relay(t, { saved, open: firstOpen }) {
     ctrl = make()
     await start(followed)
   }
-  return {
+  const r = {
     storage,
     calls,
+    lookups,
     get ctrl() {
       return ctrl
     },
@@ -88,6 +102,7 @@ function relay(t, { saved, open: firstOpen }) {
     follow,
     restart
   }
+  return r
 }
 
 const writable = () => ({ writable: true })
@@ -207,6 +222,42 @@ for (const c of LIFECYCLE) {
       assert.match(status.error, c.error)
       assert.ok(status.error.includes(join(r.storage, 'meta-channel.json')), 'owner sees the file')
     } else assert.equal(status.error, c.status.error)
+  })
+}
+
+// A mirror scan costs a bounded number of outside requests: an unfollow stops it before its next record, and records
+// that fail count toward its limit of 25.
+const catalog = (n) =>
+  Array.from({ length: n }, (_, i) => `imdb:tt${String(i + 1).padStart(7, '0')}`)
+const SCANS = [
+  {
+    name: 'an unfollow mid-scan stops it before its next record',
+    catalog: catalog(5),
+    onLookup: (n, r) => n === 2 && r.ctrl.noteMetaSources([], { removed: OLD }),
+    lookups: 2,
+    file: { key: OLD, paused: true },
+    state: 'paused'
+  },
+  {
+    name: 'records that all fail stop the scan at its limit',
+    catalog: catalog(40),
+    lookups: 25,
+    file: { key: OLD },
+    state: 'ok'
+  }
+]
+
+for (const c of SCANS) {
+  test(`relay metadata mirror: ${c.name}`, async (t) => {
+    const r = relay(t, { saved: { key: OLD }, open: writable, ...c })
+    await r.start([OLD])
+    assert.equal(
+      r.lookups.length,
+      c.lookups,
+      'records looked up; each one past an unfollow or the limit would be fetched'
+    )
+    assert.deepEqual(savedFile(r.storage), c.file, 'saved channel')
+    assert.equal(r.ctrl.status({ owner: true })?.state, c.state)
   })
 }
 

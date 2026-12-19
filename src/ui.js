@@ -3170,7 +3170,10 @@ try {
 function saveLikeWrites () {
   try { localStorage.setItem(LIKE_WRITES_KEY, JSON.stringify([...likeWrites].map(([id, w]) => ({ id, ...w })))) } catch (err) { /* ignore storage errors */ }
 }
+// A merge may arrive after the account has already acknowledged a newer edit.
+let likedMergeEdits = null
 function writeLike (id, w) {
+  likedMergeEdits?.add(id)
   likeWrites.set(id, w)
   saveLikeWrites()
   drainLikeWrites()
@@ -3203,10 +3206,9 @@ async function drainLikeWrites () {
   }
 }
 let likedSyncAt = 0
-let likedSyncing = false
 async function syncLikedWithAccount () {
-  if (likedSyncing || !S.settings || needsToken || (S.vault && S.vault.locked) || Date.now() < likedSyncAt) return
-  likedSyncing = true
+  if (likedMergeEdits || !S.settings || needsToken || (S.vault && S.vault.locked) || Date.now() < likedSyncAt) return
+  likedMergeEdits = new Set(likeWrites.keys())
   likedSyncAt = Date.now() + 5000
   try {
     drainLikeWrites()
@@ -3214,20 +3216,19 @@ async function syncLikedWithAccount () {
     const localSnapshot = { likedSongs: mine.map(r => ({ id: r.id, likedAt: r.addedAt || 0 })) }
     const plan = (await api('/v1/account/merge-plan', { body: { localSnapshot } })).likedSongs || {}
     let changed = false
-    // A song with a write still waiting keeps what this page last did to it.
-    for (const id of plan.remove || []) if (!likeWrites.has(id)) changed = likedMap.delete(id) || changed
+    for (const id of plan.remove || []) if (!likedMergeEdits.has(id)) changed = likedMap.delete(id) || changed
     for (const r of plan.put || []) {
-      if (likeWrites.has(r.id)) continue
+      if (likedMergeEdits.has(r.id)) continue
       likedMap.set(r.id, likedFromAccount(r))
       changed = true
     }
     if (changed) { saveLiked(); syncLikedUi() }
-    for (const id of plan.upload || []) if (likedMap.has(id) && !likeWrites.has(id)) writeLike(id, { op: 'put', value: likeRecord(likedMap.get(id)) })
+    for (const id of plan.upload || []) if (likedMap.has(id) && !likedMergeEdits.has(id)) writeLike(id, { op: 'put', value: likeRecord(likedMap.get(id)) })
   } catch (err) {
     // No account on this relay yet, or it refused a write: ask again in a minute, not on every refresh.
     likedSyncAt = Date.now() + 60000
   } finally {
-    likedSyncing = false
+    likedMergeEdits = null
   }
 }
 function canonicalSongId (e, t) {

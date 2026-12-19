@@ -46,7 +46,7 @@ function account(clock) {
   async function api(url, opts = {}) {
     if (url === '/v1/account/merge-plan') {
       const local = opts.body.localSnapshot.likedSongs
-      return {
+      const plan = {
         likedSongs: R.library.planLibrarySet(
           R.library.LIBRARY_SETS[0],
           local,
@@ -55,6 +55,8 @@ function account(clock) {
           ts
         )
       }
+      if (state.holdMerge) await new Promise((resolve) => held.push(resolve))
+      return plan
     }
     if (opts.method === 'PUT' && url === '/v1/account/item') {
       const key = opts.body.key
@@ -213,6 +215,61 @@ test('two unlikes made together both reach the account when the first delete fai
   await p.sync()
   assert.deepEqual(p.liked(), [])
   assert.deepEqual(acct.ids(), [], 'neither delete is lost')
+})
+
+test('a delayed merge cannot restore an acknowledged retry, but still imports other songs', async () => {
+  const { acct, load } = await setup()
+  const first = load()
+  first.toggle(DAWN)
+  await flush()
+  acct.state.failDeletes = 1
+  first.toggle(DAWN)
+  await flush()
+
+  await acct.api('/v1/account/item', {
+    method: 'PUT',
+    body: {
+      key: 'like:sig:test band|dusk',
+      value: { title: 'Dusk', artist: 'Test Band' }
+    }
+  })
+  assert.deepEqual(acct.ids(), ['sig:test band|dawn', 'sig:test band|dusk'])
+  acct.state.holdDeletes = true
+  acct.state.holdMerge = true
+  const page = load()
+  const syncing = page.sync()
+  acct.state.holdDeletes = false
+  acct.release()
+  await syncing
+  assert.deepEqual(acct.ids(), ['sig:test band|dusk'])
+  assert.deepEqual(page.liked(), acct.ids())
+  assert.deepEqual(load().liked(), acct.ids())
+})
+
+test('a delayed removal cannot undo a new like acknowledged during the merge', async () => {
+  const { acct, load } = await setup()
+  const page = load()
+  page.toggle(DAWN)
+  await flush()
+  await acct.api('/v1/account/item?key=' + encodeURIComponent('like:sig:test band|dawn'), {
+    method: 'DELETE'
+  })
+  acct.state.holdMerge = true
+  const syncing = page.sync()
+  page.toggle(DAWN)
+  page.toggle(DAWN)
+  await flush()
+  assert.deepEqual(acct.ids(), ['sig:test band|dawn'])
+  acct.release()
+  await syncing
+  assert.deepEqual(load().liked(), acct.ids())
+
+  acct.state.holdMerge = false
+  await acct.api('/v1/account/item?key=' + encodeURIComponent('like:sig:test band|dawn'), {
+    method: 'DELETE'
+  })
+  await page.sync()
+  assert.deepEqual(load().liked(), [], 'a later valid removal still applies')
 })
 
 test('a like made while its unlike is still going out ends liked on the account', async () => {

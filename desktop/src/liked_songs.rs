@@ -437,14 +437,13 @@ impl LibraryWrites {
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
-        let mut writes = Self {
+        // Never enqueue during recovery: persisting a prefix could lose the rest on interruption.
+        // Loaded writes have sequence zero; replacements start at one.
+        Self {
             path: Some(path),
+            pending,
             ..Self::default()
-        };
-        for w in pending {
-            writes.enqueue(w.key, w.value);
         }
-        writes
     }
 
     pub fn load() -> Self {
@@ -637,6 +636,33 @@ mod tests {
         reloaded.finish(&retry, true);
         assert!(!reloaded.waits(DAWN));
         assert!(reloaded.next().is_none());
+    }
+
+    #[test]
+    fn loading_pending_deletes_never_replaces_the_durable_queue() {
+        use std::os::unix::fs::MetadataExt;
+
+        let path = writes_file("restart");
+        let mut writes = LibraryWrites::load_at(path.clone());
+        writes.enqueue(DAWN.into(), None);
+        writes.enqueue(DUSK.into(), None);
+        // Keep the original open so an atomic replacement cannot reuse its inode.
+        let original = std::fs::File::open(&path).expect("saved queue");
+        drop(LibraryWrites::load_at(path.clone()));
+        assert_eq!(
+            std::fs::metadata(&path).expect("queue after startup").ino(),
+            original.metadata().expect("original queue").ino(),
+            "a crash during startup must never leave a partially replayed queue on disk"
+        );
+        let mut restarted = LibraryWrites::load_at(path.clone());
+        let first = restarted.next().expect("first pending delete");
+        assert_eq!(first.key, DAWN);
+        restarted.finish(&first, true);
+        let mut recovered = LibraryWrites::load_at(path);
+        assert!(!recovered.waits(DAWN));
+        let second = recovered.next().expect("second pending delete");
+        assert_eq!(second.key, DUSK);
+        assert!(second.value.is_none());
     }
 
     #[test]

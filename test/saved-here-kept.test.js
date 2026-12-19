@@ -13,19 +13,32 @@ function helpers() {
   const end = script.indexOf('const playable = e =>')
   assert.ok(start >= 0 && end > start, 'library helper block is contiguous')
   const block = script.slice(start, end)
-  for (const name of ['heldHere', 'keptBytes'])
-    assert.match(block, new RegExp('\\b' + name + '\\b'), name + ' is defined')
   const state = script.slice(script.indexOf('function tileState'))
   const tileState = state.slice(0, state.indexOf('\n}\n') + 2)
   assert.ok(tileState.startsWith('function tileState'), 'found tileState')
-  return new Function(
+  // A page from before these helpers existed gets its own rules instead, so it fails on the bytes, not on a missing
+  // name: the filter kept only titles saved whole, a partial tile was one with some cached bytes, and Kept showed
+  // the cache alone.
+  const before = {
+    heldHere: (t) => t.items.every((i) => i.e.local || i.e.cachedBytes >= i.e.size),
+    partlyHere: (rows) =>
+      rows.some((i) => !(i.e.local || i.e.cachedBytes >= i.e.size) && i.e.cachedBytes > 0),
+    keptBytes: (st) => ({ total: Number(st.cachedBytes) || 0, unlisted: 0 }),
+    keptText: (st) => 'Kept ' + (Number(st.cachedBytes) || 0) + ' B'
+  }
+  const found = new Function(
     'size',
     block +
       '\n' +
       tileState +
-      '\nreturn { saved, heldHere, keptBytes, keptText, tileState,' +
-      " partlyHere: typeof partlyHere === 'function' ? partlyHere : null }"
+      '\nreturn { saved, tileState, ' +
+      Object.keys(before)
+        .map((name) => `${name}: typeof ${name} === 'function' ? ${name} : null`)
+        .join(', ') +
+      ' }'
   )((n) => n + ' B')
+  for (const name of Object.keys(before)) found[name] ??= before[name]
+  return found
 }
 
 const GB = 1e9
@@ -77,6 +90,12 @@ const KINDS = {
     tiles: [track(file({ cachedBytes: 10 * GB }), file({ size: 20 * GB }))],
     unlisted: 0
   },
+  // The listing keeps one entry per film; the bytes of the copy it played before failing over ride on that entry.
+  "film failed over from one publisher's copy to another's": {
+    status: { cachedBytes: 3 * GB + 1_000_000 },
+    tiles: [tile(file({ cachedBytes: 3 * GB, copyBytes: 1_000_000 }))],
+    unlisted: 0
+  },
   'one orphan block, no titles': { status: { cachedBytes: 524_288 }, tiles: [], unlisted: 524_288 },
   'orphan core': { status: { cachedBytes: 7 * GB }, tiles: [tile(file())], unlisted: 7 * GB },
   'dead space': {
@@ -89,7 +108,7 @@ const KINDS = {
 function listedByFilter({ heldHere }, tiles) {
   let bytes = 0
   for (const t of tiles.filter(heldHere))
-    for (const e of filesOf([t])) bytes += Math.min(e.cachedBytes, e.size)
+    for (const e of filesOf([t])) bytes += Math.min(e.cachedBytes, e.size) + (e.copyBytes || 0)
   return bytes
 }
 
@@ -114,7 +133,6 @@ for (const [kind, c] of Object.entries(KINDS)) {
 
 test('an album whose only bytes here are in another copy reads as partly saved', () => {
   const h = helpers()
-  assert.ok(h.partlyHere, 'partlyHere is defined')
   const rows = track(file({ size: 20 * GB }), file({ size: 5 * GB, cachedBytes: 3 * GB })).items
   const t = { kind: 'album', items: rows, saved: 0, partial: h.partlyHere(rows) }
   assert.ok(h.heldHere(t), 'Saved here lists it')

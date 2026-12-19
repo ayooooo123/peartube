@@ -2820,8 +2820,10 @@ function renderJobs () {
 // numbered from the id, since their titles are usually just the show's name.
 // A replica that has every block holds the file as fully as its owner does.
 const saved = e => e.local || e.cachedBytes >= e.size
-// What this relay holds of one file: an owned file reports its whole size, a mirrored or pinned one what is on disk.
-const heldBytes = e => Math.min(Number(e.cachedBytes) || 0, Number(e.size) || 0)
+// What this relay holds of one file: an owned file reports its whole size, a mirrored or pinned one what is on disk,
+// plus the other copies of that file the listing folded into the entry (copyBytes: a film that failed over to a
+// second publisher's copy holds bytes of both).
+const heldBytes = e => Math.min(Number(e.cachedBytes) || 0, Number(e.size) || 0) + (Number(e.copyBytes) || 0)
 // A row holds its own file and the other copies merged into it (an album track saved from two releases).
 const rowHeldBytes = i => heldBytes(i.e) + (i.alts || []).reduce((n, a) => n + heldBytes(a), 0)
 // "Saved here" keeps every title with any of its bytes on this relay, in any copy of any row: a series with one

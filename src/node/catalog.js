@@ -185,6 +185,10 @@ export function createCatalog(ctx) {
     // The same bytes in separate cores (two uploads of one file), public ones only: the blob server can read any of
     // them for the others (`setAlternates`).
     const copies = new Map() // `sha256:size` -> Map<blobsHex, { blobs, blob }>
+    // Per title (`id/sha256`), the bytes held here of each copy. Every copy of a title held here is the title's: after
+    // a failover the node holds bytes of both copies, and the listing keeps one of them.
+    const heldCopies = new Map() // `id/sha256` -> Map<`blobsHex/blockOffset`, bytes>
+    const copyOf = new Map() // listed record -> its `blobsHex/blockOffset`
     const rank = (r) => {
       const p = r.key.split('/')
       return [
@@ -242,6 +246,11 @@ export function createCatalog(ctx) {
         sourceKind
       }
       const fk = `${rec.id}/${rec.sha256}`
+      const copy = `${entry.blobs}/${entry.blob.blockOffset}`
+      if (!heldCopies.has(fk)) heldCopies.set(fk, new Map())
+      const held = heldCopies.get(fk)
+      held.set(copy, Math.max(held.get(copy) || 0, Math.min(cached, entry.size)))
+      copyOf.set(rec, copy)
       if (!files.has(fk) || better(rec, files.get(fk))) files.set(fk, rec)
       if (!isPrivateEntry && !entry.epoch && str(entry.sha256, HEX64)) {
         const ck = `${entry.sha256}:${entry.size}`
@@ -253,6 +262,12 @@ export function createCatalog(ctx) {
     }
     for (const group of copies.values()) {
       if (group.size > 1) ctx.blobs.setAlternates([...group.values()])
+    }
+    for (const [fk, rec] of files) {
+      let copyBytes = 0
+      for (const [copy, bytes] of heldCopies.get(fk))
+        if (copy !== copyOf.get(rec)) copyBytes += bytes
+      if (copyBytes > 0) rec.copyBytes = copyBytes
     }
 
     return [...files.values()]

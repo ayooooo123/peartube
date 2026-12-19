@@ -283,3 +283,31 @@ test('after a failover, the swarm state follows the copy that serves, not the li
     'a settled listed copy does not settle a serving copy that is still discovering'
   )
 })
+
+test('a film that failed over between two copies owns the bytes held of both', async () => {
+  const copy = (n, cached) => ({
+    cached,
+    open: true,
+    wholePeers: 1,
+    settled: true,
+    rangesKnown: true,
+    entry: {
+      type: 'announce',
+      id: 'imdb:tt0133093',
+      title: 'The Matrix',
+      size: SIZE,
+      sha256: hexFor(0x420000),
+      blobs: hexFor(0x430000 + n),
+      blob: { blockOffset: 0, blockLength: 55, byteOffset: 0, byteLength: SIZE }
+    }
+  })
+  // It played the first publisher's copy for 1 MB, then failed over to the second.
+  const { ctx } = makeAvailabilityCtx([copy(1, 1_000_000), copy(2, 3_000_000)])
+  const results = await createCatalog(ctx).search()
+  assert.equal(results.length, 1, 'one film, listed once')
+  assert.deepEqual(
+    [results[0].cachedBytes, results[0].copyBytes],
+    [3_000_000, 1_000_000],
+    'the listed copy and the copy it failed over from'
+  )
+})

@@ -105,7 +105,7 @@ internal data class IslandRoomSlot(
 
 internal val ISLAND_ROOMS = listOf(
     IslandRoomSlot(Room.Music, Room.Music.label, MusicNoteIcon),
-    IslandRoomSlot(Room.Watch, Room.Watch.label, WatchIcon),
+    IslandRoomSlot(Room.Watch, Room.Watch.label, WatchRoomIcon),
     IslandRoomSlot(Room.Creators, Room.Creators.label, CreatorsIcon),
     IslandRoomSlot(Room.Search, Room.Search.label, SearchIcon),
 )

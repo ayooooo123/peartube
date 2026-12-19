@@ -3,7 +3,6 @@ package com.peartube.app.ui
 import android.app.Application
 import android.graphics.Bitmap
 import android.graphics.Canvas
-import android.util.AtomicFile
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
@@ -236,8 +235,9 @@ class RoomsCaptureTest {
         val creators = Room.entries.firstOrNull { it.name == "Creators" }
         assertNotNull("there is a Creators room", creators)
         restart().selectRoom(creators!!)
-        // The room is saved off the main thread; read it as the next start does, through the same atomic file.
-        fun saved() = runCatching { JSONObject(String(AtomicFile(prefs).readFully())).optString("room") }.getOrNull()
+        // The room is saved off the main thread. The finished save replaces the whole file at once, so poll the file
+        // itself: reading through AtomicFile here would delete the save that is still in progress.
+        fun saved() = runCatching { JSONObject(prefs.readText()).optString("room") }.getOrNull()
         val deadline = System.nanoTime() + 5_000_000_000L
         while (saved() != "Creators" && System.nanoTime() < deadline) Thread.sleep(20)
         assertEquals("the room survives a restart", "Creators", restart().currentRoom.value.name)

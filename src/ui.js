@@ -4610,17 +4610,26 @@ function renderWatchChannels (all) {
   return [onNow, h('div', { class: 'guide', role: 'group', 'aria-label': 'Guide', tabindex: '0' },
     h('div', { class: 'guide-in' }, timesRow, ...guideRows, h('span', { class: 'guide-now', style: 'left:' + nowLeft + 'px' })))]
 }
+// Selection and queues use held rows. Leave the original tile intact for
+// availability, version counts and the partial-save badge.
+function watchCandidates (t) {
+  return watchSaved ? { ...t, items: t.items.filter(i => rowHeldBytes(i) > 0) } : t
+}
+function playWatchItem (t, i) {
+  if (t.kind === 'show') return startShowQueue(watchCandidates(t), i, false)
+  play(i.e)
+}
 function renderWatchHero (all, keep) {
   const box = $('watchHero')
   const first = keep[0] || null
   const feat = first ? first.t : all.find(t => t.saved === t.items.length) || all[0]
   if (!feat) { box.hidden = true; box.replaceChildren(); return }
   box.hidden = false
-  const up = first ? { i: first.i } : nextUp(feat)
+  const up = first ? { i: first.i } : nextUp(watchCandidates(feat))
   const savedHere = feat.saved === feat.items.length
   const sub = first ? [feat.kind === 'show' && first.i.season ? epWords(first.i) : '', timeLeft(first.w.dur - first.w.at)].filter(Boolean).join(' · ') : tileLine(feat)
   const acts = [
-    h('button', { class: 'btn primary', type: 'button', onclick: () => play(up.i.e) }, heroIcon('play'), first ? 'Continue' : 'Play'),
+    h('button', { class: 'btn primary', type: 'button', onclick: () => playWatchItem(feat, up.i) }, heroIcon('play'), first ? 'Continue' : 'Play'),
     h('a', { class: 'btn', href: '#title/' + encodeURIComponent(feat.key) }, 'Details')
   ]
   box.replaceChildren(h('div', { class: 'watch-hero', style: '--h:' + hueOf(feat.title) },
@@ -4641,11 +4650,11 @@ function renderLibrary (force) {
   const mode = watchMode()
   const kind = libKind()
   const list = all.filter(t => kind === 'all' || t.kind === kind)
-  const keep = mode === 'rows' && kind === 'all' ? resumeTiles(all) : []
+  const keep = mode === 'rows' && kind === 'all' ? resumeTiles(watchSaved ? all.map(watchCandidates) : all) : []
   // Progress polls arrive every few seconds; redraw only when what the room shows has changed.
   const signature = [mode, kind, libShown, watchSaved, tonightPickKey, S.offline, S.loaded, needsToken, tiles.length - every.length,
     ...keep.map(k => k.i.e.key + Math.round(k.pct * 100)),
-    ...list.slice(0, libShown).map(t => t.key + tileState(t)[0] + t.items.length)].join('|')
+    ...list.slice(0, libShown).map(t => t.key + tileState(t)[0] + t.items.length + (watchSaved ? watchCandidates(t).items.map(i => i.e.key).join('/') : ''))].join('|')
   if (!force && signature === libSignature) return
   libSignature = signature
   $('watchHead').hidden = !every.length
@@ -4683,7 +4692,7 @@ function renderLibrary (force) {
     ...shown.map(t => wide ? wideTile(t, tileLine(t), 0, () => openDetail(t.key)) : videoTile(t)),
     ...(main.length > libShown ? [h('div', { class: 'more', id: 'libMore' }, h('button', { class: 'btn', onclick: showMore }, 'Show more'))] : []))
   const parts = []
-  if (keep.length) parts.push(homeRow('Keep watching', '', '', h('div', { class: 'grid wide-grid' }, keep.map(k => wideTile(k.t, timeLeft(k.w.dur - k.w.at), k.pct, () => play(k.i.e))))))
+  if (keep.length) parts.push(homeRow('Keep watching', '', '', h('div', { class: 'grid wide-grid' }, keep.map(k => wideTile(k.t, timeLeft(k.w.dur - k.w.at), k.pct, () => playWatchItem(k.t, k.i))))))
   const extra = kind === 'all' && films.length ? clips : []
   parts.push(keep.length || extra.length ? homeRow(wide ? 'Clips' : 'Movies and series', '', '', grid) : grid)
   if (extra.length) parts.push(homeRow('Clips', 'All clips', '#watch/clips', h('div', { class: 'grid wide-grid' }, extra.slice(0, 12).map(t => wideTile(t, tileLine(t), 0, () => openDetail(t.key))))))
@@ -7264,13 +7273,14 @@ function isSeriesEpisodeEntry (e) {
   return e.season != null && e.episode != null
 }
 function startClipQueue (e, startAt) {
-  const clipTiles = libraryTiles().filter(t => t.kind === 'video')
+  const savedOnly = watchSaved && (tab === 'watch' || tab === 'title') && heldBytes(e) > 0
+  const clipTiles = libraryTiles().filter(t => t.kind === 'video' && (!savedOnly || heldHere(t)))
   const curIdx = clipTiles.findIndex(t => t.items.some(i => i.e.key === e.key || (e.id && i.e.id === e.id)))
   if (curIdx < 0) return false
   const rotated = [...clipTiles.slice(curIdx + 1), ...clipTiles.slice(0, curIdx)]
   const nextItems = []
   for (const t of rotated) {
-    const it = t.items.find(i => playable(i.e))
+    const it = t.items.find(i => playable(i.e) && (!savedOnly || rowHeldBytes(i) > 0))
     if (!it) continue
     if (it.e.key === e.key || (e.id && it.e.id === e.id)) continue
     if (isEpisodeWatched(it.e)) continue
@@ -8775,7 +8785,8 @@ function cinemaBackdropEl (imdb, pageEl) {
 function renderTitlePage (box, t) {
   $('placeName').textContent = t.title
   const kindWord = t.kind === 'movie' ? 'Movie' : t.kind === 'show' ? 'Series' : 'Clip'
-  const up = nextUp(t)
+  const candidates = watchSaved && heldHere(t) ? watchCandidates(t) : t
+  const up = nextUp(candidates)
   const e = up.i.e
   prewarmEntry(e)
   const from = sourceName(t.items[0].e.source)
@@ -8793,10 +8804,10 @@ function renderTitlePage (box, t) {
     h('div', { class: 'page-acts' },
       !playable(e)
         ? h('span', { class: 'tag warn' }, e.locked ? 'Subscriber pass needed' : 'No playable file')
-        : h('button', { class: 'btn primary', 'data-play': true, onpointerenter: () => prewarmEntry(e), onpointerdown: () => prewarmEntry(e), onclick: ev => (t.kind === 'show' ? startShowQueue(t, up.i, false) : playOrCascade(e, t, ev.currentTarget)) }, playIcon(),
+        : h('button', { class: 'btn primary', 'data-play': true, onpointerenter: () => prewarmEntry(e), onpointerdown: () => prewarmEntry(e), onclick: ev => (t.kind === 'show' ? startShowQueue(candidates, up.i, false) : playOrCascade(e, t, ev.currentTarget)) }, playIcon(),
           h('span', null, up.verb + (t.kind === 'show' ? ' ' + epWords(up.i) : ''))),
-      t.kind === 'show' && t.items.filter(i => playable(i.e)).length > 1
-        ? h('button', { class: 'btn', 'data-shuffle': true, onclick: () => startShowQueue(t, null, true) }, heroIcon('shuffle'), 'Shuffle')
+      t.kind === 'show' && candidates.items.filter(i => playable(i.e)).length > 1
+        ? h('button', { class: 'btn', 'data-shuffle': true, onclick: () => startShowQueue(candidates, null, true) }, heroIcon('shuffle'), 'Shuffle')
         : null,
       playable(e) && t.kind !== 'show'
         ? h('button', { class: 'btn', onclick: () => enqueueVideo({ kind: 'entry', entry: e, title: t.title, sub: kindWord, id: e.id }) }, 'Add to queue')
@@ -8809,7 +8820,7 @@ function renderTitlePage (box, t) {
       e.locked ? null : downloadBtn(e),
       moreMenu('More actions', [copyBtn('Copy link', e.magnetUrl), deleteBtn(e, false)])),
     provenanceBlock(t),
-    h('div', { class: 'page-body' }, titleBody(t)))
+    h('div', { class: 'page-body' }, titleBody(candidates)))
   let simHost = null
   if ((t.kind === 'movie' || t.kind === 'show') && !(S.status && S.status.privateRouting)) {
     const mediaType = t.kind === 'show' ? 'series' : 'movie'

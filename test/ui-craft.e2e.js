@@ -239,6 +239,52 @@ async function launchBrowser() {
   return { send, evaluate, waitFor, issues, close }
 }
 
+async function withLibrary(results, run) {
+  const server = createServer((req, res) => {
+    const path = req.url.split('?')[0]
+    res.setHeader('content-type', path === '/' ? 'text/html' : 'application/json')
+    res.end(path === '/' ? page : JSON.stringify({ results, sources: [], jobs: [], plugins: [] }))
+  })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  let browser
+  try {
+    browser = await launchBrowser()
+    await run(browser, `http://127.0.0.1:${server.address().port}/`)
+  } finally {
+    await browser?.close()
+    server.close()
+  }
+}
+
+for (const show of [false, true]) {
+  for (const savedOnly of [false, true]) {
+    test(`Watch hero: ${show ? 'episodes' : 'versions'}, Saved here ${savedOnly}`, async () => {
+      const results = ['remote', 'held'].map((key, i) => ({
+        key,
+        title: show ? 'Episodes' : 'Versions',
+        id: 'imdb:tt0133093' + (show ? ':s01e0' + (i + 1) : ''),
+        season: show ? 1 : null,
+        episode: show ? i + 1 : null,
+        sha256: String(i).repeat(64),
+        size: i ? 1080 : 4096,
+        cachedBytes: i ? 1080 : 0,
+        streamUrl: '/video/' + key
+      }))
+      results.push({ ...results[0], id: 'imdb:tt9999999', title: 'Z', key: 'other' })
+      await withLibrary(results, async ({ send, evaluate, waitFor }, base) => {
+        await send('Page.navigate', { url: base + '#watch' })
+        await waitFor(`document.querySelector('#watchHero .primary')`, 'watch hero')
+        if (savedOnly) await evaluate(`$('watchSaved').click()`)
+        await evaluate(`document.querySelector('#watchHero .primary').click()`)
+        await waitFor(`playerEntry`, 'selected playback file')
+        assert.equal(await evaluate('playerEntry.key'), savedOnly ? 'held' : 'remote')
+        if (show && savedOnly)
+          assert.deepEqual(await evaluate('videoQueue.map(q => q.entry.key)'), ['held'])
+      })
+    })
+  }
+}
+
 test('Saved here filters Tracks, Liked and Play all within a partial album', async () => {
   const results = ['Held', 'Remote'].map((name, i) => ({
     key: name,
@@ -253,17 +299,8 @@ test('Saved here filters Tracks, Liked and Play all within a partial album', asy
     cachedBytes: i ? 0 : 50,
     streamUrl: '/audio/' + name
   }))
-  const server = createServer((req, res) => {
-    const path = req.url.split('?')[0]
-    res.setHeader('content-type', path === '/' ? 'text/html' : 'application/json')
-    res.end(path === '/' ? page : JSON.stringify({ results, sources: [], jobs: [], plugins: [] }))
-  })
-  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
-  let browser
-  try {
-    browser = await launchBrowser()
-    const { send, evaluate, waitFor } = browser
-    const url = `http://127.0.0.1:${server.address().port}/#listen/tracks`
+  await withLibrary(results, async ({ send, evaluate, waitFor }, base) => {
+    const url = base + '#listen/tracks'
     await send('Page.navigate', { url })
     const rows = `document.querySelectorAll('#albums [data-track]')`
     await waitFor(`${rows}.length === 2`, 'both tracks')
@@ -283,10 +320,7 @@ test('Saved here filters Tracks, Liked and Play all within a partial album', asy
     )
     await evaluate(`$('listenSaved').click()`)
     assert.equal(await evaluate(`${rows}.length`), 2, 'unfiltered tracks')
-  } finally {
-    await browser?.close()
-    server.close()
-  }
+  })
 })
 
 test('Socratic Craft & Liked Songs real browser E2E', { timeout: 120_000 }, async () => {

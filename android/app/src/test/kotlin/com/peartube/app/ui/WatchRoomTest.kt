@@ -25,6 +25,7 @@ import androidx.compose.ui.test.swipeUp
 import com.peartube.app.AppModel
 import com.peartube.app.Entry
 import com.peartube.app.ExternalDiscoveryApi
+import com.peartube.app.Screen
 import com.peartube.app.ShadowNoEngineBridge
 import com.peartube.app.SourceSpec
 import com.peartube.app.WatchFilter
@@ -109,8 +110,8 @@ class WatchRoomTest {
         home.onFirst().performTouchInput { swipeUp() }
         rule.waitForIdle()
         val before = homeScroll()
-        assertTrue("Watch › Home did not scroll", before > 0f)
         assertTrue("Watch › Home has no See all for Movies", reveal(hasTestTag(SEE_ALL_MOVIES)))
+        assertTrue("Watch › Home did not scroll", before > 0f)
         val scrolled = homeScroll()
         open(SEE_ALL_MOVIES, "Movies")
         back()
@@ -173,10 +174,11 @@ class WatchRoomTest {
     }
 
     @Test fun theTitlePageShowsItsKindAndKeepsEveryAction() {
-        start()
-        open(SEE_ALL_MOVIES, "Movies")
-        rule.onAllNodes(hasText("Movie A") and hasAnyAncestor(hasTestTag(SEE_ALL_GRID))).onFirst().performClick()
+        val model = start()
+        // Opened by its route, so the page itself is what is checked, not how Home reaches it.
+        model.pushScreen(Screen.TitleDetail("movie:tt0000101"))
         rule.waitForIdle()
+        assertTrue("Movie A's page did not open", exists(hasText("Movie A")))
         val wrong = mutableListOf<String>()
         if (!exists(hasText("FILM"))) wrong += "no FILM tag over the title"
         if (!exists(hasContentDescription("Download"))) wrong += "no Download button beside Play"

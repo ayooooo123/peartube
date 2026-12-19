@@ -193,7 +193,8 @@ internal fun WatchKindPill(word: String) {
 }
 
 /**
- * The one place the title page draws its ripeness (design B: pear + word). It draws nothing until the shared
+ * Where the Watch room draws ripeness (design B: pear + word): the Home hero's facts line, the title page and
+ * each My list row. It draws nothing until the shared
  * Ripeness component (Redesign S2) lands; then it reads that component for [tile]'s files.
  */
 @Composable
@@ -3426,6 +3427,7 @@ private fun WatchFeaturedHero(
                 fontWeight = FontWeight.Medium,
                 maxLines = 1,
             )
+            TitleRipeness(heroTile)
         }
         if (started != null && started.progress.positionMs > 0L && started.progress.durationMs > 0L) {
             LinearProgressIndicator(

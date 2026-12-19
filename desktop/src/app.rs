@@ -56,8 +56,7 @@ use crate::cast_screen::CastSheetForm;
 use crate::catalog::{ArtistGroup, Catalog, TrackRow, VideoTile, build_catalog, is_music_entry, is_saved};
 use crate::catalog_shelves::WatchedTitleMeta;
 use crate::liked_songs::{
-    SavedSongRecord, canonical_song_id, load_liked_songs, load_recent_songs, record_recent,
-    restore_liked, save_liked_songs, save_recent_songs, toggle_liked,
+    SavedSongRecord, SongList, canonical_song_id, open_song_lists, record_recent, restore_liked, toggle_liked,
 };
 pub use crate::mini_drag::MiniCorner;
 use crate::mini_drag::{
@@ -330,6 +329,7 @@ pub struct PearTube {
     pub status: Option<Status>,
     pub identity: Option<peartube::worker::IdentityInfo>,
     pub vault: VaultStatus,
+    /// Zero until the engine reports the active node's first vault status.
     vault_epoch: u64,
     pub vault_busy: bool,
     pub vault_error: Option<SharedString>,
@@ -463,8 +463,8 @@ pub struct PearTube {
     pub cmdk_open: bool,
     pub home_hero_index: usize,
     pub home_scope: HomeScope,
-    pub liked_songs: Vec<SavedSongRecord>,
-    pub recent_songs: Vec<SavedSongRecord>,
+    pub liked_songs: SongList,
+    pub recent_songs: SongList,
     pub liked_filter: Entity<InputState>,
     _liked_filter: Subscription,
     pub liked_sort: LikedSort,
@@ -590,16 +590,6 @@ fn save_watch_history(map: &HashMap<String, WatchProgress>) {
     {
         let _ = std::fs::rename(&tmp, &file);
     }
-}
-
-fn vault_enc_exists_on_disk(settings: &Settings) -> bool {
-    let trackers = DATA_DIR.join("trackers");
-    let mut folders: Vec<&str> = Vec::new();
-    if !settings.tracker.is_empty() {
-        folders.push(settings.tracker.as_str());
-    }
-    folders.extend(["linked", "default", "local", "desktop"]);
-    folders.into_iter().any(|f| trackers.join(f).join("vault.enc").exists())
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -899,17 +889,6 @@ impl PearTube {
 
     pub fn new(url_rx: UnboundedReceiver<String>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let settings = Settings::load();
-        let initial_vault_locked = settings.is_onboarded() && vault_enc_exists_on_disk(&settings);
-        let (watch_history, visited_shelves, liked_songs, recent_songs) = if initial_vault_locked {
-            (HashMap::new(), Vec::new(), Vec::new(), Vec::new())
-        } else {
-            (
-                load_watch_history(),
-                load_visited_shelves(),
-                load_liked_songs(),
-                load_recent_songs(),
-            )
-        };
         let music_queue = MusicQueue::load();
         let inputs = Self::build_app_inputs(window, cx);
         let screen = if !settings.is_onboarded() { Screen::Welcome } else { Screen::List };
@@ -936,11 +915,7 @@ impl PearTube {
             settings,
             status: None,
             identity: None,
-            vault: VaultStatus {
-                configured: initial_vault_locked,
-                locked: initial_vault_locked,
-                ..VaultStatus::default()
-            },
+            vault: VaultStatus::default(),
             vault_epoch: 0,
             vault_busy: false,
             vault_error: None,
@@ -1079,8 +1054,8 @@ impl PearTube {
             cmdk_open: false,
             home_hero_index: 0,
             home_scope: HomeScope::All,
-            liked_songs,
-            recent_songs,
+            liked_songs: SongList::default(),
+            recent_songs: SongList::default(),
             liked_filter: inputs.liked_filter,
             _liked_filter: inputs.liked_filter_sub,
             liked_sort: LikedSort::Recent,
@@ -1090,7 +1065,7 @@ impl PearTube {
             blur_unwatched_spoilers: false,
             revealed_spoiler_keys: HashSet::new(),
             channel_tab: ChannelLibraryTab::All,
-            watch_history,
+            watch_history: HashMap::new(),
             downloads: HashMap::new(),
             notice: None,
             notice_dismiss_task: None,
@@ -1099,7 +1074,7 @@ impl PearTube {
             source_search: SourceSearchState::default(),
             unified_search: UnifiedSearchState::default(),
             shelf: ShelfState::default(),
-            visited_shelves,
+            visited_shelves: Vec::new(),
             synced_album_art: HashMap::new(),
             jobs: Vec::new(),
             music_queue,
@@ -2268,10 +2243,19 @@ impl PearTube {
                     peartube::worker::release_unused_memory();
                 }
                 Err(err) => {
-                    let _ = this.update(cx, |this, cx| this.fail(err, cx));
+                    let _ = this.update(cx, |this, cx| this.fail_start(err, cx));
                 }
             }
         }));
+    }
+
+    fn fail_start(&mut self, error: String, cx: &mut Context<Self>) {
+        if self.vault_epoch == 0 {
+            self.vault_error = Some(error.into());
+            cx.notify();
+        } else {
+            self.fail(error, cx);
+        }
     }
 
     pub(crate) fn fail(&mut self, error: String, cx: &mut Context<Self>) {
@@ -2723,8 +2707,7 @@ impl PearTube {
         self.push_music_state_to_account(true, cx);
 
         if let Some(rec) = track.to_saved_song_record() {
-            record_recent(&mut self.recent_songs, rec);
-            save_recent_songs(&self.recent_songs);
+            self.recent_songs.edit(|items| record_recent(items, rec));
         }
 
         let warm_key = track.entry.key.clone();
@@ -2884,8 +2867,9 @@ impl PearTube {
     }
 
     pub fn toggle_like_record(&mut self, record: SavedSongRecord, cx: &mut Context<Self>) -> bool {
-        let (added, removed) = toggle_liked(&mut self.liked_songs, record);
-        save_liked_songs(&self.liked_songs);
+        let Some((added, removed)) = self.liked_songs.edit(|items| toggle_liked(items, record)) else {
+            return false;
+        };
         if added {
             self.liked_undo = None;
             self.liked_undo_dismiss_task = None;
@@ -2936,15 +2920,14 @@ impl PearTube {
     }
 
     pub fn restore_liked_song(&mut self, record: SavedSongRecord, cx: &mut Context<Self>) {
-        restore_liked(&mut self.liked_songs, record);
-        save_liked_songs(&self.liked_songs);
+        self.liked_songs.edit(|items| restore_liked(items, record));
         self.liked_undo = None;
         self.liked_undo_dismiss_task = None;
         cx.notify();
     }
 
     pub fn play_liked_songs(&mut self, shuffle: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let songs = self.liked_songs.clone();
+        let songs = self.liked_songs.to_vec();
         self.play_saved_songs_at(&songs, 0, "Liked Songs".to_string(), shuffle, window, cx);
     }
 
@@ -5952,6 +5935,29 @@ impl PearTube {
         .detach();
     }
 
+    fn apply_vault_status(&mut self, status: VaultStatus) {
+        let locked = status.configured && status.locked;
+        let was_locked = self.vault.configured && self.vault.locked;
+        if self.vault_epoch == 0 {
+            self.vault_error = None;
+            if !status.configured {
+                self.watch_history = load_watch_history();
+                self.visited_shelves = load_visited_shelves();
+            }
+        }
+        // Hydrate before making the unlocked screen or its edit handlers available.
+        if self.vault_epoch == 0 || locked != was_locked {
+            (self.liked_songs, self.recent_songs) = open_song_lists(&DATA_DIR, &status);
+            if locked {
+                self.liked_undo = None;
+                self.liked_undo_dismiss_task = None;
+                self.clear_personal_memory_on_lock();
+            }
+        }
+        self.vault_epoch = self.vault_epoch.wrapping_add(1);
+        self.vault = status;
+    }
+
     fn purge_plaintext_personal_files(&mut self) {
         let _ = std::fs::remove_file(DATA_DIR.join("watch-history.json"));
         let _ = std::fs::remove_file(DATA_DIR.join("visited-shelves.json"));
@@ -6133,8 +6139,7 @@ impl PearTube {
                 match setup_res {
                     Ok(mut res) => {
                         keychain::zeroize_string(&mut res.vmk_hex);
-                        this.vault_epoch = this.vault_epoch.wrapping_add(1);
-                        this.vault = res.status;
+                        this.apply_vault_status(res.status);
                         this.vault_error = None;
                         this.discover_thumbs_failed.clear();
                         if !this.settings.mnemonic.is_empty() {
@@ -6209,8 +6214,7 @@ impl PearTube {
                 this.vault_busy = false;
                 match unlock_res {
                     Ok(res) => {
-                        this.vault_epoch = this.vault_epoch.wrapping_add(1);
-                        this.vault = res.status;
+                        this.apply_vault_status(res.status);
                         this.vault_error = None;
                         this.discover_thumbs_failed.clear();
                         let pending = res.pending.len();
@@ -6253,10 +6257,8 @@ impl PearTube {
                 this.vault_busy = false;
                 match lock_res {
                     Ok(st) => {
-                        this.vault_epoch = this.vault_epoch.wrapping_add(1);
-                        this.vault = st;
+                        this.apply_vault_status(st);
                         this.vault_error = None;
-                        this.clear_personal_memory_on_lock();
                         this.purge_plaintext_personal_files();
                         this.show_notice("Vault locked — keys cleared from memory.".into(), cx);
                     }
@@ -9847,7 +9849,7 @@ async fn follow(this: WeakEntity<PearTube>, cx: &mut AsyncApp) {
     let w = match launch.worker() {
         Ok(w) => w,
         Err(err) => {
-            let _ = this.update(cx, |this, cx| this.fail(err, cx));
+            let _ = this.update(cx, |this, cx| this.fail_start(err, cx));
             return;
         }
     };
@@ -9880,10 +9882,8 @@ async fn follow(this: WeakEntity<PearTube>, cx: &mut AsyncApp) {
                 Event::Vault(st) => {
                     let _ = this.update(cx, |this, cx| {
                         let now_locked = st.configured && st.locked;
-                        this.vault_epoch = this.vault_epoch.wrapping_add(1);
-                        this.vault = st;
+                        this.apply_vault_status(st);
                         if now_locked {
-                            this.clear_personal_memory_on_lock();
                             this.purge_plaintext_personal_files();
                         }
                         cx.notify();
@@ -10090,7 +10090,7 @@ async fn poll_network_status(
 async fn refresh(this: &WeakEntity<PearTube>, cx: &mut AsyncApp) {
     let Ok(w) = worker().await else { return };
     let (onboarded, playing) = this
-        .read_with(cx, |this, _| (this.settings.is_onboarded(), matches!(this.screen, Screen::Play(_))))
+        .read_with(cx, |this, _| (this.settings.is_onboarded(), this.vault_epoch != 0 && matches!(this.screen, Screen::Play(_))))
         .unwrap_or((false, false));
     if !onboarded {
         return;
@@ -10130,10 +10130,15 @@ async fn refresh(this: &WeakEntity<PearTube>, cx: &mut AsyncApp) {
         if let Ok(ident) = result.2 {
             this.identity = Some(ident);
         }
-        if let Ok(vs) = result.3
-            && this.vault_epoch == vault_epoch_before
-        {
-            this.vault = vs;
+        match result.3 {
+            Ok(vs) if this.vault_epoch == vault_epoch_before && (this.vault_epoch == 0 || this.vault != vs) => {
+                this.apply_vault_status(vs);
+            }
+            Err(err) if this.vault_epoch == 0 => {
+                this.fail_start(err, cx);
+                return;
+            }
+            _ => {}
         }
         if let Ok(acc) = result.4 {
             this.account_sync = acc;
@@ -10507,6 +10512,24 @@ impl Render for PearTube {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if peartube::worker::library_moving() {
             return render_library_moving().into_any_element();
+        }
+        if self.vault_epoch == 0 && self.settings.is_onboarded() {
+            return v_flex()
+                .size_full()
+                .bg(rgb(BG))
+                .text_color(rgb(INK))
+                .items_center()
+                .justify_center()
+                .gap_3()
+                .child(self.vault_error.clone().unwrap_or_else(|| "Opening your library…".into()))
+                .when(self.vault_error.is_some(), |col| {
+                    col.child(Button::new("retry-library").label("Try again").on_click(cx.listener(|this, _, _, cx| {
+                        this.vault_error = None;
+                        this.start(this.settings.clone(), cx);
+                        cx.notify();
+                    })))
+                })
+                .into_any_element();
         }
         if self.vault.configured && self.vault.locked {
             self.close_floating_pip(cx);

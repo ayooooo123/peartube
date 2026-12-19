@@ -61,6 +61,7 @@ function listenHost(srv, preferredPort, host = '127.0.0.1') {
 export async function openPeerApi({
   node,
   storage,
+  discoverStorage = storage,
   externalStorage = storage,
   legacyExternalStorageDirs = [],
   preferredPort = API_PORT,
@@ -219,7 +220,7 @@ export async function openPeerApi({
     })
 
   state.discover = createDiscover({
-    storage,
+    storage: discoverStorage,
     fetchBytes,
     ubitInfo: (u, opts) => ubitInfo(u, { configDir: ubitConfigDir, ...opts }),
     getMirror: () => state.mirror,

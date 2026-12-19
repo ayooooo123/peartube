@@ -1194,6 +1194,7 @@ impl Worker {
         let params = json!({
             "storageDir": storage().engine.to_string_lossy(),
             "settings": settings_json,
+            "accountScopedDiscover": true,
             "useReceiverKey": false,
         });
         self.call_as("start", params).await
@@ -1213,6 +1214,7 @@ impl Worker {
         let mut params = json!({
             "storageDir": storage().engine.to_string_lossy(),
             "settings": settings,
+            "accountScopedDiscover": true,
             "useReceiverKey": use_receiver_key,
         });
         if let Some(seed) = master_seed.filter(|s| !s.is_empty()) {

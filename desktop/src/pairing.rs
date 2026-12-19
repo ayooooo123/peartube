@@ -89,9 +89,30 @@ pub fn verify_claim(
     Ok(())
 }
 
+pub fn verify_upload_import(report: &serde_json::Value) -> Result<(), String> {
+    let Some(failed) = report["failed"].as_u64() else {
+        return Err("Cannot confirm whether all uploads were imported. Retry the import.".into());
+    };
+    if failed > 0 {
+        // Worker error details can contain private paths and channel IDs.
+        return Err(format!("Upload import incomplete ({failed} failed). Retry to import the remaining uploads."));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn partial_uploads_are_not_success_even_when_the_worker_replies() {
+        let partial = serde_json::json!({"migrated": 1, "failed": 2, "errors": ["private path", "private channel"]});
+        let message = verify_upload_import(&partial).unwrap_err();
+        assert!(message.contains('2') && !message.contains("private"));
+        assert!(verify_upload_import(&serde_json::json!({"migrated": 0})).is_err());
+        // A retry skips the already imported items, which is not a failure.
+        assert!(verify_upload_import(&serde_json::json!({"migrated": 2, "skipped": 1, "failed": 0})).is_ok());
+    }
 
     #[test]
     fn only_a_completed_claim_for_the_opened_account_can_finish_recovery() {

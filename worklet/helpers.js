@@ -5,6 +5,7 @@ import { deriveIdentityFromSeed, normalizeMnemonic, validateMnemonic } from '../
 import { seedHexFromMnemonic } from '../src/node/identity.js'
 import { readLegacyIdentity } from '../src/node/migrate-helpers.js'
 import { API_PORT, HEX64 } from '../src/protocol.js'
+import { readJsonState, writeJsonState } from '../src/state-file.js'
 
 export function noteFor({ node, lanWanted, suspended, lanHost, lanError, seen }) {
   if (!node || !lanWanted) return null
@@ -112,11 +113,35 @@ export async function recoverExternalLegacyDirs({
   }
 }
 
+// createNode can replace identity.json on a seed/phrase start. Bind any
+// pre-upgrade list to its original owner first; never infer one afterward.
+export function preserveDiscoverOwner(storage) {
+  const file = join(storage, 'discover-owner.json')
+  if (existsSync(file)) return
+  if (!existsSync(join(storage, 'discover.json')) && !existsSync(join(storage, 'discover.enc'))) {
+    return
+  }
+  const { channelKey, seed, founded, errors } = readLegacyIdentity(storage)
+  if (errors.length) throw new Error('Cannot identify the previous Discover account')
+  const owner = channelKey || (seed ? channelKeyOf(seed) : founded)
+  // An unowned list stays untouched, not available to the next account.
+  writeJsonState(file, { owner }, { mode: 0o600 })
+}
+
+function discoverStorageFor(storage, node) {
+  const channel = node.status().channel.toLowerCase()
+  if (!HEX64.test(channel)) throw new Error('Missing Discover account identity')
+  const legacy = readJsonState(join(storage, 'discover-owner.json'), { quarantine: false })
+  if (legacy?.owner === channel) return storage
+  return join(storage, 'discover', channel)
+}
+
 export async function openOrRecoverPeerApi({
   peerApi,
   openPeerApi,
   node,
   storage,
+  accountScopedDiscover = false,
   castStorage,
   castPeerStorage,
   lastTrackersDir,
@@ -146,6 +171,7 @@ export async function openOrRecoverPeerApi({
   return openPeerApi({
     node,
     storage,
+    discoverStorage: accountScopedDiscover ? discoverStorageFor(storage, node) : storage,
     externalStorage,
     legacyExternalStorageDirs,
     preferredPort: API_PORT,

@@ -37,6 +37,7 @@ import {
   ipv4s,
   noteFor,
   openOrRecoverPeerApi,
+  preserveDiscoverOwner,
   receiverNodeExtra,
   recoverExternalLegacyDirs,
   rememberLegacyDirs,
@@ -213,12 +214,13 @@ const externalCtx = () => ({
   extraLegacyDirs
 })
 
-async function openNodePeerApi(storage) {
+async function openNodePeerApi(storage, accountScopedDiscover = false) {
   peerApi = await openOrRecoverPeerApi({
     ...externalCtx(),
     openPeerApi,
     node,
     storage,
+    accountScopedDiscover,
     listen: !isHrpcClient(),
     getCast: () => cast,
     extraStatus: (url) => ({ lan: lanNote, apiUrl: url, lanStats: node?.lanStats?.() ?? null }),
@@ -353,6 +355,7 @@ const methods = {
     vaultKey = null,
     masterSeed = null,
     useReceiverKey = false,
+    accountScopedDiscover = false,
     guest = false,
     peerStorage = null,
     legacyExternalStorageDirs = [],
@@ -382,6 +385,7 @@ const methods = {
       if (!keepCurrentStorage && !guest) {
         adoptLegacyNodeStore(storageDir, { ...opts, masterSeed: masterSeed || opts.masterSeed })
       }
+      if (accountScopedDiscover) preserveDiscoverOwner(storageDir)
       lastSettings = nextSettings
       const opened = await createNode({
         storage: storageDir,
@@ -413,7 +417,7 @@ const methods = {
         opened.setCacheMaxBytes(opts.cacheMaxGb * 1e9)
         lanWanted = opts.lan
         await moveLan()
-        await openNodePeerApi(storageDir)
+        await openNodePeerApi(storageDir, accountScopedDiscover)
         if (node !== opened) return { ...report(), discoveredSources: [] }
         const discovered = await opened.discoveredSources()
         return { ...report(), discoveredSources: discovered }

@@ -4183,6 +4183,7 @@ impl PearTube {
 
         let req_source = source_filter.clone();
         let req_creator = creator_filter.clone();
+        let epoch = self.library_epoch;
         cx.spawn(async move |this, cx| {
             let res = run_blocking(move || {
                 client.get_discover_feed(req_source.as_deref(), req_creator.as_deref(), force_refresh, 40)
@@ -4193,7 +4194,9 @@ impl PearTube {
                 Err(err) => Err(err),
             };
             let _ = this.update(cx, |this, cx| {
-                if this.discover_source_filter != source_filter || this.discover_creator_filter != creator_filter {
+                if this.library_epoch != epoch || this.settings.link_pending
+                    || this.discover_source_filter != source_filter || this.discover_creator_filter != creator_filter
+                {
                     return;
                 }
                 this.discover_loading = false;
@@ -4253,13 +4256,22 @@ impl PearTube {
         self.discover_error = None;
         cx.notify();
 
+        let gate = self.library_gate.clone();
+        let epoch = self.library_epoch;
         cx.spawn(async move |this, cx| {
+            let _guard = gate.lock().await;
+            if !this.read_with(cx, |this, _| this.library_epoch == epoch && !this.settings.link_pending).unwrap_or(false) {
+                return;
+            }
             let res = run_blocking(move || client.follow_discover_creator(&req)).await;
             let outcome = match res {
                 Ok(inner) => inner,
                 Err(err) => Err(err),
             };
             let _ = this.update(cx, |this, cx| {
+                if this.settings.link_pending {
+                    return;
+                }
                 this.discover_follow_busy = false;
                 match outcome {
                     Ok(reply) => {
@@ -4339,8 +4351,17 @@ impl PearTube {
             .map(|c| c.source.clone())
             .unwrap_or_default();
         let target = creator_id.clone();
+        let gate = self.library_gate.clone();
+        let epoch = self.library_epoch;
         cx.spawn(async move |this, cx| {
+            let _guard = gate.lock().await;
+            if !this.read_with(cx, |this, _| this.library_epoch == epoch && !this.settings.link_pending).unwrap_or(false) {
+                return;
+            }
             let res = run_blocking(move || client.unfollow_discover_creator(&target)).await;
+            if !this.read_with(cx, |this, _| !this.settings.link_pending).unwrap_or(false) {
+                return;
+            }
             let outcome = match res {
                 Ok(inner) => inner,
                 Err(err) => Err(err),
@@ -6018,6 +6039,12 @@ impl PearTube {
         self.synced_album_art.clear();
         self.discover_creators.clear();
         self.discover_feed = None;
+        self.discover_creator_filter = None;
+        self.discover_browse = None;
+        self.discover_follow_busy = false;
+        self.discover_loading = false;
+        self.discover_error = None;
+        self.last_watch_sync.clear();
         self.entries.clear();
         self.catalog = Catalog::default();
         self.settings_link_open = false;
@@ -6905,16 +6932,17 @@ impl PearTube {
             meta: self.settings.meta_sources.clone(),
             watch: self.watch_history.clone(),
             shelves: self.visited_shelves.clone(),
-            creators: self.discover_creators.clone(),
+            creators: Vec::new(),
             soulseek: None,
         }));
+        let gate = self.library_gate.clone();
         cx.spawn(async move |this, cx| {
+            // Finish already queued creator edits before taking A's snapshot.
+            let guard = gate.lock().await;
             let prepared = run_blocking(move || -> Result<_, String> {
                 if let Some((client, mut data)) = original {
                     let client = client.ok_or("Wait for your original library to open, then retry the import.")?;
-                    if data.creators.is_empty() {
-                        data.creators = client.list_discover_creators()?;
-                    }
+                    data.creators = client.list_discover_creators()?;
                     let soulseek = client.get_soulseek_settings()?;
                     if !soulseek.user.is_empty() {
                         data.soulseek = Some((soulseek.user, soulseek.share));
@@ -6951,6 +6979,7 @@ impl PearTube {
                     }
                 }
             });
+            drop(guard);
             if let Ok(linking) = next {
                 linking.await;
             }
@@ -6995,6 +7024,13 @@ impl PearTube {
         self.account_syncing = false;
         let gate = self.library_gate.clone();
         if self.settings.link_pending {
+            // Detach all outgoing playback before handing the worker to B.
+            self.player_events = None;
+            self.player_observer = None;
+            self.close_floating_pip(cx);
+            if self.minimized_video.take().is_some() {
+                keychain::set_video_view_in_app_mini(false, 0.0, false);
+            }
             self.status = None;
             self.identity = None;
             self.vault_epoch = 0;
@@ -7073,7 +7109,7 @@ impl PearTube {
             let linked = async {
                 let (w, st, vault) = claimed?;
                 if migration == AccountMigration::Import {
-                    w.migrate_local_library().await?;
+                    peartube::pairing::verify_upload_import(&w.migrate_local_library().await?)?;
                 }
                 if let Some(data) = import {
                     let now_ms = now_epoch_ms();
@@ -7707,7 +7743,13 @@ impl PearTube {
         if to_follow.is_empty() && to_remove.is_empty() {
             return;
         }
+        let gate = self.library_gate.clone();
+        let epoch = self.library_epoch;
         cx.spawn(async move |this, cx| {
+            let _guard = gate.lock().await;
+            if !this.read_with(cx, |this, _| this.library_epoch == epoch && !this.settings.link_pending).unwrap_or(false) {
+                return;
+            }
             let latest = run_blocking(move || {
                 let mut last_creators = None;
                 for req in to_follow {
@@ -7727,6 +7769,9 @@ impl PearTube {
             .flatten();
             if let Some(creators) = latest {
                 let _ = this.update(cx, |this, cx| {
+                    if this.settings.link_pending {
+                        return;
+                    }
                     this.discover_creators = creators;
                     cx.notify();
                 });
@@ -9138,15 +9183,26 @@ impl PearTube {
             .detach();
         }
         self.player_observer = None;
-        self.player_events = Some(cx.subscribe_in(&screen, window, |this, _, event: &PlayEvent, window, cx| {
-            this.handle_play_event(event, window, cx);
+        self.player_events = Some(cx.subscribe_in(&screen, window, |this, player, event: &PlayEvent, window, cx| {
+            this.handle_play_event(player, event, window, cx);
         }));
         self.screen = Screen::Play(screen);
         self.prewarm_next_in_queue(cx);
         cx.notify();
     }
 
-    fn handle_play_event(&mut self, event: &PlayEvent, window: &mut Window, cx: &mut Context<Self>) {
+    fn handle_play_event(
+        &mut self,
+        player: &Entity<PlayScreen>,
+        event: &PlayEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !matches!(&self.screen, Screen::Play(current) if current.entity_id() == player.entity_id())
+            && !self.minimized_video.as_ref().is_some_and(|current| current.entity_id() == player.entity_id())
+        {
+            return;
+        }
         match event {
             PlayEvent::Back => {
                 self.close_player(window, cx);
@@ -9269,8 +9325,8 @@ impl PearTube {
         let _ = self.settings.save_for_vault(self.vault.configured);
         self.close_floating_pip(cx);
         play.update(cx, |p, cx| p.set_minimized(true, cx));
-        let sub = cx.subscribe_in(&play, window, |this, _, event: &PlayEvent, window, cx| {
-            this.handle_play_event(event, window, cx);
+        let sub = cx.subscribe_in(&play, window, |this, player, event: &PlayEvent, window, cx| {
+            this.handle_play_event(player, event, window, cx);
         });
         let obs = cx.observe(&play, |_, _, cx| cx.notify());
         self.player_events = Some(sub);
@@ -9360,8 +9416,8 @@ impl PearTube {
         self.add_modal = None;
         self.sources_picker = None;
         play.update(cx, |p, cx| p.set_minimized(false, cx));
-        let sub = cx.subscribe_in(&play, window, |this, _, event: &PlayEvent, window, cx| {
-            this.handle_play_event(event, window, cx);
+        let sub = cx.subscribe_in(&play, window, |this, player, event: &PlayEvent, window, cx| {
+            this.handle_play_event(player, event, window, cx);
         });
         let obs = cx.observe(&play, |_, _, cx| cx.notify());
         self.player_events = Some(sub);

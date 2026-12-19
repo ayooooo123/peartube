@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createNode } from '../src/index.js'
 import { openPeerApi } from '../src/peer-api.js'
+import { openOrRecoverPeerApi, preserveDiscoverOwner } from '../worklet/helpers.js'
 
 const ACCOUNT_A = 'a1'.repeat(32)
 const ACCOUNT_B = 'b2'.repeat(32)
@@ -23,12 +24,15 @@ const names = (api) =>
 
 // One app session: the worklet opens a node for the account, then the peer API on the same device folder.
 // Every session also closes in `t.after`, so a failed assertion does not leave a node open.
-async function openSession(t, storage, masterSeed) {
+async function openSession(t, storage, masterSeed, accountScopedDiscover = false) {
+  if (accountScopedDiscover) preserveDiscoverOwner(storage)
   const node = await createNode({ storage, bootstrap: [], masterSeed, streamServer: false })
   let changes = 0
-  const api = await openPeerApi({
+  const api = await openOrRecoverPeerApi({
+    openPeerApi,
     node,
     storage,
+    accountScopedDiscover,
     listen: false,
     onchange: () => {
       changes++
@@ -66,4 +70,43 @@ test('Discover follows stay the device list across an A -> B -> A account switch
   assert.equal(a2.node.status().channel, channelA, 'back on account A')
   assert.deepEqual(names(a2.api), ['Creator X', 'Creator Y'], 'A sees the change made under B')
   await a2.close()
+})
+
+test('Mac Replace opens B without A’s follows; Import adds only the selected records', async (t) => {
+  const storage = mkdtempSync(join(tmpdir(), 'pt-discover-mac-'))
+  t.after(() => rmSync(storage, { recursive: true, force: true }))
+  const a = await openSession(t, storage, ACCOUNT_A, true)
+  await a.api.state.discover.followCreator(follow(X))
+  const [original] = a.api.state.discover.listCreators().creators
+  await a.close()
+
+  const b = await openSession(t, storage, ACCOUNT_B, true)
+  assert.deepEqual(names(b.api), [], 'Replace must not open the previous account’s list')
+  await b.api.state.discover.followCreator(follow(Y))
+  await b.close()
+
+  const back = await openSession(t, storage, ACCOUNT_A, true)
+  assert.deepEqual(names(back.api), ['Creator X'], 'A still owns X and does not acquire Y')
+  await back.close()
+
+  const imported = await openSession(t, storage, ACCOUNT_B, true)
+  assert.deepEqual(names(imported.api), ['Creator Y'])
+  await imported.api.state.discover.followCreator(original)
+  await imported.close()
+  const restarted = await openSession(t, storage, ACCOUNT_B, true)
+  assert.deepEqual(names(restarted.api), ['Creator X', 'Creator Y'])
+})
+
+test('a Mac upgrade straight into B reserves the old device list for A before replacing identity', async (t) => {
+  const storage = mkdtempSync(join(tmpdir(), 'pt-discover-upgrade-'))
+  t.after(() => rmSync(storage, { recursive: true, force: true }))
+  const legacy = await openSession(t, storage, ACCOUNT_A)
+  await legacy.api.state.discover.followCreator(follow(X))
+  await legacy.close()
+  const b = await openSession(t, storage, ACCOUNT_B, true)
+  assert.deepEqual(names(b.api), [])
+  await b.api.state.discover.followCreator(follow(Y))
+  await b.close()
+  const restored = await openSession(t, storage, ACCOUNT_A, true)
+  assert.deepEqual(names(restored.api), ['Creator X'])
 })

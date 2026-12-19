@@ -1809,8 +1809,8 @@ class AppModel(private val app: Application) {
 
     /** Jumps directly to Search pre-scoped to Music with keyboard auto-focus. */
     fun openMusicSearch() {
-        searchScope.value = SearchScope.Music
         selectRoom(Room.Search, focusSearch = true)
+        searchScope.value = SearchScope.Music
     }
 
     /** Starts playing cached/saved library music tracks immediately (falling back to all library tracks). */
@@ -2060,13 +2060,22 @@ class AppModel(private val app: Application) {
         }
     }
 
+    private fun scopeForSearchEntry(): SearchScope = when (currentRoom.value) {
+        Room.Music -> SearchScope.Music
+        Room.Watch -> SearchScope.MoviesTv
+        Room.Creators -> SearchScope.Creators
+        Room.Search -> searchScope.value
+    }
+
     /** Opens [room]; [tab] picks one of its tabs, otherwise the room keeps the tab it had. */
     fun selectRoom(room: Room, focusSearch: Boolean = false, tab: Int? = null) {
         if (tab != null) selectRoomTab(room, tab)
         if (room != Room.Music && room != Room.Search) {
             previewPlayer.stop()
         }
-        if (room != Room.Search) {
+        if (room == Room.Search) {
+            searchScope.value = scopeForSearchEntry()
+        } else {
             lastNonSearchRoom = room
         }
         currentRoom.value = room
@@ -2129,7 +2138,7 @@ class AppModel(private val app: Application) {
         previewPlayer.stop()
         query.value = term
         recordRecentSearch(term)
-        searchScope.value = if (term.trim().startsWith("@")) SearchScope.Creators else SearchScope.Top
+        searchScope.value = if (term.trim().startsWith("@")) SearchScope.Creators else scopeForSearchEntry()
         currentRoom.value = Room.Search
         showMusicPlayer.value = false
         cinemaDetailItem.value = null
@@ -11483,7 +11492,12 @@ class AppModel(private val app: Application) {
             catalogSearch.value = CatalogSearchState()
             return
         }
-        catalogSearch.value = catalogSearch.value.copy(query = q, busy = true, error = null)
+        val previous = catalogSearch.value
+        catalogSearch.value = if (previous.query == q) {
+            previous.copy(busy = true, error = null)
+        } else {
+            CatalogSearchState(query = q, busy = true)
+        }
         catalogSearchJob = scope.launch {
             try {
                 coroutineScope {

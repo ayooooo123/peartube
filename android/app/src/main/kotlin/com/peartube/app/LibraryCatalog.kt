@@ -102,6 +102,8 @@ data class LibraryCatalog(
     fun tileByKey(key: String): LibraryTile? = tiles.firstOrNull { it.key == key }
     fun albumByKey(key: String): LibraryTile? = albums.firstOrNull { it.key == key }
     fun artistByKey(key: String): ArtistGroup? = artists.firstOrNull { it.key == key }
+    /** The library artist with songs under [name], if any: the one membership rule for follows. */
+    fun libraryArtist(name: String): ArtistGroup? = artistByKey(fold(name))
     fun albumsByArtist(artistName: String, excludeKey: String? = null): List<LibraryTile> {
         val folded = fold(artistName)
         if (folded.isEmpty()) return emptyList()

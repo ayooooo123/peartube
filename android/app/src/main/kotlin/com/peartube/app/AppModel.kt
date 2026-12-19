@@ -1671,7 +1671,13 @@ class AppModel(private val app: Application) {
     ): Boolean {
         val cleanName = name.trim()
         if (cleanName.isEmpty()) return false
-        val savedSongs = songs.mapNotNull { SavedSongRecord.fromYtmSong(it, fallbackArtist = cleanName) }
+        // A library artist's songs are its library tracks; only other artists are looked up on YouTube Music.
+        val libraryArtist = catalog.value.libraryArtist(cleanName)
+        val savedSongs = if (songs.isEmpty() && libraryArtist != null) {
+            libraryArtist.tracks.mapNotNull { SavedSongRecord.fromTrackRow(it) }
+        } else {
+            songs.mapNotNull { SavedSongRecord.fromYtmSong(it, fallbackArtist = cleanName) }
+        }
         val record = FavoriteArtistRecord(
             browseId = browseId.trim(),
             name = cleanName,
@@ -1684,8 +1690,7 @@ class AppModel(private val app: Application) {
         scope.launch(Dispatchers.IO) {
             favoriteArtistsStore.save(updated)
         }
-        // Without a browse id the name search can pick another artist's songs.
-        if (nowFavorited && record.browseId.isNotBlank() && savedSongs.size < 10) {
+        if (nowFavorited && libraryArtist == null && savedSongs.size < 10) {
             // Backfill the artist's full discography so "Include followed artists" in Liked Songs has all tracks.
             scope.launch {
                 val page = ExternalDiscoveryApi.loadYtmArtist(

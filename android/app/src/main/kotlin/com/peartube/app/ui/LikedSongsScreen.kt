@@ -536,7 +536,7 @@ fun LikedSongsContent(
                                             ?: fav.subscribers,
                                         artUrl = fav.artUrl,
                                     ),
-                                    onClick = { openFollowedArtist(model, fav, onOpenArtist) },
+                                    onClick = { openFollowedArtist(model, catalog, fav, onOpenArtist) },
                                 )
                             }
                         }
@@ -761,9 +761,9 @@ fun LikedSongsContent(
                         },
                         onOpenArtist = if (song.artist.isNotBlank()) {
                             {
-                                val localArtistKey = fold(song.artist)
-                                if (catalog.artistByKey(localArtistKey) != null) {
-                                    onOpenArtist(localArtistKey)
+                                val local = catalog.libraryArtist(song.artist)
+                                if (local != null) {
+                                    onOpenArtist(local.key)
                                 } else {
                                     model.openExternalArtist(name = song.artist)
                                 }

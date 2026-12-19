@@ -125,10 +125,16 @@ private fun SuggestedHeading() {
     }
 }
 
-/** Every Followed Artists list: a library artist (no browse id) opens its library page, a YouTube Music artist its own. */
-internal fun openFollowedArtist(model: AppModel, artist: FavoriteArtistRecord, onOpenArtist: (String) -> Unit) {
-    if (artist.browseId.isBlank()) onOpenArtist(fold(artist.name))
-    else model.openExternalArtist(artist.browseId, artist.name, artist.artUrl)
+/** Every Followed Artists list: an artist with library songs opens its library page; any other its YouTube Music page. */
+internal fun openFollowedArtist(
+    model: AppModel,
+    catalog: LibraryCatalog,
+    artist: FavoriteArtistRecord,
+    onOpenArtist: (String) -> Unit,
+) {
+    val local = catalog.libraryArtist(artist.name)
+    if (local != null) onOpenArtist(local.key)
+    else model.openExternalArtist(browseId = artist.browseId, name = artist.name, artUrl = artist.artUrl)
 }
 
 /** The one rule for a song's pear: an unlocked, playable swarm song (Tracks rows and album page rows). */
@@ -521,7 +527,7 @@ fun ListenScreen(
                                                     ?: fav.subscribers,
                                                 artUrl = fav.artUrl,
                                             ),
-                                            onClick = { openFollowedArtist(model, fav, onOpenArtist) },
+                                            onClick = { openFollowedArtist(model, catalog, fav, onOpenArtist) },
                                         )
                                     }
                                 }
@@ -781,7 +787,7 @@ fun ListenScreen(
                                                 ?: fav.subscribers,
                                             artUrl = fav.artUrl,
                                         ),
-                                        onClick = { openFollowedArtist(model, fav, onOpenArtist) },
+                                        onClick = { openFollowedArtist(model, catalog, fav, onOpenArtist) },
                                     )
                                 }
                             }

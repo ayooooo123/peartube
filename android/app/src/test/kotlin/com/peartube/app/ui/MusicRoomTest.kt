@@ -12,12 +12,14 @@ import androidx.compose.ui.test.performClick
 import com.peartube.app.AppModel
 import com.peartube.app.Entry
 import com.peartube.app.ExternalDiscoveryApi
+import com.peartube.app.FavoriteArtistRecord
 import com.peartube.app.FavoriteArtistReducer
 import com.peartube.app.ListenTab
 import com.peartube.app.MusicMeta
 import com.peartube.app.player.PlayerHost
 import com.peartube.app.SavedSongRecord
 import com.peartube.app.SongCollectionFileStore
+import com.peartube.app.SongCollectionReducer
 import com.peartube.app.Screen
 import com.peartube.app.ShadowNoEngineBridge
 import com.peartube.app.SourceSpec
@@ -193,18 +195,52 @@ class MusicRoomTest {
         assertEquals("from Liked Songs", Screen.ArtistDetail(fold("Artist A")), model.screen.value)
     }
 
+    @Test fun aFollowedArtistWithoutLibrarySongsKeepsTheYouTubeMusicRoute() {
+        // A Quick Pick follow can carry a name and no browse id; the library has no songs by it.
+        val model = start {
+            it.entries.value = listOf(song("a-1", "Song"))
+            it.favoriteArtists.value = listOf(FavoriteArtistRecord(name = "Artist Q"))
+            it.openMusicLibrary(ListenTab.Artists)
+        }
+        press(hasText("Artist Q"))
+        assertEquals(Screen.ExternalArtistDetail(browseId = "", name = "Artist Q", artUrl = ""), model.screen.value)
+    }
+
+    @Test fun aFollowedYouTubeMusicArtistStillOpensItsOwnPage() {
+        val model = start {
+            it.entries.value = listOf(song("a-1", "Song"))
+            it.favoriteArtists.value = listOf(FavoriteArtistRecord(browseId = "artist-r", name = "Artist R"))
+            it.openMusicLibrary(ListenTab.Artists)
+        }
+        press(hasText("Artist R"))
+        assertEquals(Screen.ExternalArtistDetail(browseId = "artist-r", name = "Artist R", artUrl = ""), model.screen.value)
+    }
+
+    @Test fun followingALibraryArtistAddsItsLibrarySongsToLikedSongs() {
+        val model = start {
+            it.entries.value = listOf(song("a-1", "First Song"), song("a-2", "Second Song"))
+            it.setIncludeFollowedArtistsInLiked(true)
+        }
+        model.pushScreen(Screen.ArtistDetail(fold("Artist A")))
+        rule.waitForIdle()
+        press(hasText("Follow"))
+        model.pushScreen(Screen.LikedSongs)
+        rule.waitForIdle()
+        assertTrue("the first library song is in Liked Songs", exists(hasText("First Song")))
+        assertTrue("the second library song is in Liked Songs", exists(hasText("Second Song")))
+    }
+
     @Test fun likingAnAlbumKeepsEveryLikeAfterARestart() {
         val keys = (1..9).map { "a-$it" }
         val model = start { model -> model.entries.value = keys.map { song(it, "Song $it") } }
         val file = File(activity.filesDir, "liked-songs.json")
-        // Waits for the background save, then reads the file as the next launch would.
+        // Waits for the background save without touching it (an AtomicFile read mid-write restores the backup),
+        // then reads the file once as the next launch would.
         fun reloaded(expected: Int): Int {
+            val backup = File(file.path + ".bak")
+            fun saved() = !backup.exists() && file.exists() && SongCollectionReducer.decode(file.readText()).size == expected
             val deadline = System.currentTimeMillis() + 5_000
-            var ids = SongCollectionFileStore(file).load().size
-            while (ids != expected && System.currentTimeMillis() < deadline) {
-                Thread.sleep(50)
-                ids = SongCollectionFileStore(file).load().size
-            }
+            while (!saved() && System.currentTimeMillis() < deadline) Thread.sleep(50)
             Thread.sleep(200) // a late racing save would land here
             return SongCollectionFileStore(file).load().size
         }

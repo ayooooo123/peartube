@@ -5,7 +5,15 @@ import b4a from 'b4a'
 import { downloadPage } from './identify.js'
 import { cleanMusic } from './protocol.js'
 import { privateUrlsAllowed } from './ssrf.js'
-import { TERMINAL_STATUS, createResumableHttp, mergeHeaders } from './acquire-http.js'
+import {
+  PEER_WAIT_TIMEOUT,
+  PeerMeter,
+  TERMINAL_STATUS,
+  createResumableHttp,
+  isInternalStreamUrl,
+  mergeHeaders,
+  servesFromPeers
+} from './acquire-http.js'
 import { copyExistingFromPeers } from './acquire-copy.js'
 import { UNADMITTED_WAIT, joinedWrites } from './announce-within.js'
 import { readJsonState, writeJsonState } from './state-file.js'
@@ -51,7 +59,9 @@ export function createAcquirer(
     // Loopback and private source hosts (src/ssrf.js); link-local is refused either way.
     allowPrivateUrls = privateUrlsAllowed(),
     // Optional in-process handler for `http://peartube.internal/external/stream/<token>`.
-    openInternalStream = null
+    openInternalStream = null,
+    // A BitTorrent source that sends nothing for this long fails the attempt with that reason.
+    peerWaitTimeout = PEER_WAIT_TIMEOUT
   } = {}
 ) {
   const workRoot = dirname(file)
@@ -82,6 +92,12 @@ export function createAcquirer(
     if (job.status === 'announcing') job.retryAt = 0
   }
   const running = new Map()
+  // Running jobs that read from BitTorrent peers; what they show is worked out when a client asks.
+  const peerMeters = new Map()
+  const viewJob = (job) => {
+    const meter = job.status === 'running' ? peerMeters.get(job) : null
+    return meter ? { ...publicJob(job), ...meter.view() } : publicJob(job)
+  }
   // A closed acquirer leaves jobs.json wet as it was at close so the next boot re-queues in-flight work.
   let closed = false
 
@@ -106,7 +122,8 @@ export function createAcquirer(
     maxReconnects,
     allowPrivateUrls,
     openInternalStream,
-    isClosed: () => closed
+    isClosed: () => closed,
+    peerWaitTimeout
   })
 
   function releaseKeptCopy(hex) {
@@ -254,7 +271,11 @@ export function createAcquirer(
                         : {})
                     }
                   : baseHeaders
+              // The engine answers only once peers sent the torrent's metadata, so the wait shows from the start.
+              if (openInternalStream && isInternalStreamUrl(job.source.url) && !peerMeters.has(job))
+                peerMeters.set(job, new PeerMeter())
               const first = await openSource(job.source.url, resumeHeaders, controller)
+              if (servesFromPeers(first) && !peerMeters.has(job)) peerMeters.set(job, new PeerMeter())
               if (start > 0) {
                 const m = String(first.headers['content-range'] || '').match(/^bytes\s+(\d+)-/i)
                 // The bytes on disk only belong to this film if the source still serves the same file from that offset;
@@ -295,7 +316,8 @@ export function createAcquirer(
                 first,
                 total: job.total,
                 controller,
-                startOffset: start
+                startOffset: start,
+                peers: peerMeters.get(job) || null
               })
             },
             (bytes) => {
@@ -354,6 +376,7 @@ export function createAcquirer(
       }
     } finally {
       running.delete(job)
+      peerMeters.delete(job)
       safeSave('finish')
       if (!node.closing && !closed) next()
     }
@@ -539,9 +562,9 @@ export function createAcquirer(
     kick,
     get: (jobId) => {
       const job = jobs.find((j) => j.jobId === jobId)
-      return job ? publicJob(job) : null
+      return job ? viewJob(job) : null
     },
-    list: () => jobs.map(publicJob),
+    list: () => jobs.map(viewJob),
     setConcurrency(n) {
       concurrency = n
       next()

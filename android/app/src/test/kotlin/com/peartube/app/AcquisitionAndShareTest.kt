@@ -173,6 +173,20 @@ class AcquisitionAndShareTest {
         assertEquals("Retrying…", retrying.statusLabel())
         assertEquals("Connection paused — retrying in 15s (2/5)…", retrying.note)
 
+        // A BitTorrent save the relay is still finding peers for is not "Downloading 0%".
+        val findingPeers = AcquireJob.from(
+            JSONObject()
+                .put("jobId", "job-6b")
+                .put("title", "Big Buck Bunny")
+                .put("status", "running")
+                .put("phase", "finding-peers")
+                .put("note", "Finding BitTorrent peers · waited 1m 05s")
+                .put("bytes", 0L)
+                .put("total", 276_134_947L),
+        )
+        assertEquals("Finding peers…", findingPeers.statusLabel())
+        assertEquals("Finding BitTorrent peers · waited 1m 05s", findingPeers.note)
+
         val retryableFailed = AcquireJob.from(
             JSONObject()
                 .put("jobId", "job-7")

@@ -216,6 +216,9 @@ data class AcquireJob(
     val isFailed: Boolean get() = status.lowercase(Locale.ROOT) in FAILED_JOB_STATUSES
     val isRetrying: Boolean get() = phase.equals("retrying", ignoreCase = true)
 
+    // A BitTorrent save with no data coming in: the relay is finding peers, and `note` says for how long.
+    val isFindingPeers: Boolean get() = phase.equals("finding-peers", ignoreCase = true)
+
     // Relays that predate `retryable` retry any failed Soulseek job, unless its files are saved.
     val canRetry: Boolean
         get() = isFailed && !saved && (retryable || plugin.equals("soulseek", ignoreCase = true))
@@ -252,6 +255,8 @@ data class AcquireJob(
                 val tt = tracksTotal
                 when {
                     tt != null && tt > 1 && td != null -> "Downloading ($td/$tt)"
+                    isFindingPeers && bytes == 0L -> "Finding peers…"
+                    isFindingPeers && pct != null -> "Waiting for peers ($pct%)"
                     pct != null -> "Downloading $pct%"
                     bytes > 0L -> "Downloading ${formatBytes(bytes)}"
                     else -> "Downloading…"

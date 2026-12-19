@@ -36,6 +36,8 @@ bare-stow-host = { git = "https://github.com/holepunchto/bare-stow-host-rust", t
 futures-channel = "0.3"
 # GPUI ships no HTTP client of its own; this one fetches artwork (and follows redirects).
 futures-util = "0.3"
+# Resolves ~/Library/Application Support and ~/Library/Caches.
+dirs = "6"
 libc = "0.2"
 parking_lot = "0.12"
 serde = { version = "1", features = ["derive"] }

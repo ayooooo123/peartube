@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 #[cfg(not(feature = "engine-rust"))]
 use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::Duration;
@@ -1160,7 +1160,7 @@ impl Worker {
             obj.insert("found".to_string(), json!(true));
         }
         let params = json!({
-            "storageDir": node_storage_dir().to_string_lossy(),
+            "storageDir": engine_dir().to_string_lossy(),
             "settings": settings_json,
             "useReceiverKey": false,
         });
@@ -1179,7 +1179,7 @@ impl Worker {
         use_receiver_key: bool,
     ) -> Result<Status, String> {
         let mut params = json!({
-            "storageDir": node_storage_dir().to_string_lossy(),
+            "storageDir": engine_dir().to_string_lossy(),
             "settings": settings,
             "useReceiverKey": use_receiver_key,
         });
@@ -1664,41 +1664,329 @@ fn app_dir_name() -> &'static str {
     APP_DIR_NAME.get().copied().unwrap_or("PearTube")
 }
 
-/// Returns the single canonical node storage directory (`<STORE_DIR>/node`).
+/// The engine folder (`<DATA_DIR>/node`) both engines get as `storageDir`. It holds
+/// identity.json, vault.enc, the user's own channel and the only copy of unseeded
+/// uploads, so it lives in Application Support, never in Caches.
 pub fn node_storage_dir() -> PathBuf {
+    DATA_DIR.join("node")
+}
+
+/// Where the engine folder lived before it moved out of Caches.
+fn legacy_node_storage_dir() -> PathBuf {
     STORE_DIR.join("node")
+}
+
+/// The engine folder to open, after the one-time move out of Caches. If the move
+/// fails before the new folder is complete, the engine keeps opening the old one
+/// and the next launch tries again.
+static ENGINE_DIR: LazyLock<PathBuf> = LazyLock::new(|| {
+    let old = legacy_node_storage_dir();
+    let new = node_storage_dir();
+    match move_engine_dir(&old, &new, &|from, to| std::fs::rename(from, to)) {
+        Ok(EngineDirMove::BothExist) => {
+            eprintln!(
+                "PearTube: warning: engine folders exist at both {} and {}; starting on {} and leaving {} untouched",
+                new.display(),
+                old.display(),
+                new.display(),
+                old.display()
+            );
+            new
+        }
+        Ok(EngineDirMove::Renamed | EngineDirMove::Copied | EngineDirMove::FinishedCopy) => {
+            eprintln!("PearTube: moved the engine folder from {} to {}", old.display(), new.display());
+            new
+        }
+        Ok(EngineDirMove::Same | EngineDirMove::Fresh | EngineDirMove::AlreadyMoved) => new,
+        Err(err) => {
+            let open = if new.exists() { new.clone() } else { old.clone() };
+            eprintln!(
+                "PearTube: could not finish moving the engine folder from {} to {}: {err}; starting on {}",
+                old.display(),
+                new.display(),
+                open.display()
+            );
+            open
+        }
+    }
+});
+
+fn engine_dir() -> &'static Path {
+    &ENGINE_DIR
+}
+
+/// What `move_engine_dir` found and did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EngineDirMove {
+    /// Old and new are one path (PEARTUBE_STORAGE is set).
+    Same,
+    /// Neither folder exists: the engine starts fresh.
+    Fresh,
+    /// Only the new folder exists.
+    AlreadyMoved,
+    /// Renamed in one step on the same volume.
+    Renamed,
+    /// Copied across volumes, verified, then the old folder removed.
+    Copied,
+    /// A previous copy was complete; this run removed the old folder.
+    FinishedCopy,
+    /// Both exist without a finished-copy marker: nothing is merged or deleted.
+    BothExist,
+}
+
+/// Inside the new folder while the old one still has to be deleted: the copy is complete.
+const MOVE_MARKER: &str = ".moved-from-caches";
+
+/// Moves the engine folder `old` to `new` once, crash-safe.
+///
+/// `new` only ever appears through an atomic rename, of `old` itself on one volume or
+/// of a complete, synced and verified copy in a sibling staging folder across volumes.
+/// A crash mid-copy leaves `old` intact and a staging folder the next run deletes.
+/// A crash after the copy is in place leaves `MOVE_MARKER` in `new`, and the next run
+/// finishes deleting `old`. If both folders exist without the marker, neither is touched.
+fn move_engine_dir(
+    old: &Path,
+    new: &Path,
+    rename: &dyn Fn(&Path, &Path) -> std::io::Result<()>,
+) -> std::io::Result<EngineDirMove> {
+    if old == new {
+        return Ok(EngineDirMove::Same);
+    }
+    let marker = new.join(MOVE_MARKER);
+    if new.exists() {
+        if !marker.exists() {
+            return Ok(if old.exists() { EngineDirMove::BothExist } else { EngineDirMove::AlreadyMoved });
+        }
+        if old.exists() {
+            std::fs::remove_dir_all(old)?;
+        }
+        std::fs::remove_file(&marker)?;
+        sync_dir(new)?;
+        return Ok(EngineDirMove::FinishedCopy);
+    }
+    if !old.exists() {
+        return Ok(EngineDirMove::Fresh);
+    }
+    let parent = new
+        .parent()
+        .ok_or_else(|| std::io::Error::other(format!("{} has no parent folder", new.display())))?;
+    std::fs::create_dir_all(parent)?;
+    let staging = parent.join(".node-moving");
+    if staging.exists() {
+        std::fs::remove_dir_all(&staging)?;
+    }
+    match rename(old, new) {
+        Ok(()) => {
+            sync_dir(parent)?;
+            return Ok(EngineDirMove::Renamed);
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::CrossesDevices => {}
+        Err(err) => return Err(err),
+    }
+    if let Err(err) = copy_tree(old, &staging).and_then(|()| verify_tree(old, &staging)) {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(err);
+    }
+    std::fs::File::create(staging.join(MOVE_MARKER))?.sync_all()?;
+    sync_dir(&staging)?;
+    rename(&staging, new)?;
+    sync_dir(parent)?;
+    std::fs::remove_dir_all(old)?;
+    std::fs::remove_file(&marker)?;
+    sync_dir(new)?;
+    Ok(EngineDirMove::Copied)
+}
+
+fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    std::fs::File::open(dir)?.sync_all()
+}
+
+/// Copies `from` into the new folder `to`, syncing every file and folder.
+fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        let target = to.join(entry.file_name());
+        if kind.is_dir() {
+            copy_tree(&entry.path(), &target)?;
+        } else if kind.is_symlink() {
+            std::os::unix::fs::symlink(std::fs::read_link(entry.path())?, &target)?;
+        } else if kind.is_file() {
+            std::fs::copy(entry.path(), &target)?;
+            std::fs::File::open(&target)?.sync_all()?;
+        } else {
+            return Err(std::io::Error::other(format!("cannot copy {}", entry.path().display())));
+        }
+    }
+    sync_dir(to)
+}
+
+/// Fails unless every entry under `from` is in `to` with the same kind and bytes.
+fn verify_tree(from: &Path, to: &Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        let source = entry.path();
+        let target = to.join(entry.file_name());
+        let same = if kind.is_dir() {
+            verify_tree(&source, &target)?;
+            true
+        } else if kind.is_symlink() {
+            std::fs::read_link(&source)? == std::fs::read_link(&target)?
+        } else {
+            same_bytes(&source, &target)?
+        };
+        if !same {
+            return Err(std::io::Error::other(format!("copy of {} differs", source.display())));
+        }
+    }
+    Ok(())
+}
+
+fn same_bytes(a: &Path, b: &Path) -> std::io::Result<bool> {
+    let (mut a, mut b) = (std::fs::File::open(a)?, std::fs::File::open(b)?);
+    if a.metadata()?.len() != b.metadata()?.len() {
+        return Ok(false);
+    }
+    let (mut buf_a, mut buf_b) = (vec![0u8; 1 << 20], vec![0u8; 1 << 20]);
+    loop {
+        let n = std::io::Read::read(&mut a, &mut buf_a)?;
+        if n == 0 {
+            return Ok(true);
+        }
+        std::io::Read::read_exact(&mut b, &mut buf_b[..n])?;
+        if buf_a[..n] != buf_b[..n] {
+            return Ok(false);
+        }
+    }
 }
 
 /// Returns `true` when persisted account storage (`node/identity.json` or `node/vault.enc`) exists.
 pub fn has_linked_account_storage() -> bool {
-    let dir = node_storage_dir();
+    let dir = engine_dir();
     dir.join("identity.json").is_file() || dir.join("vault.enc").is_file()
 }
 
-/// Where the app keeps its settings and the engine's unpacked assets: the same
-/// place the Dioxus app used, so an upgrade keeps them. PEARTUBE_STORAGE
-/// overrides this and STORE_DIR.
-pub static DATA_DIR: LazyLock<PathBuf> = LazyLock::new(|| {
-    app_dir(&format!("Library/Application Support/{}", app_dir_name()))
-});
+/// Where the app keeps its settings, the engine's unpacked assets and the engine
+/// folder: the same place the Dioxus app used, so an upgrade keeps them.
+/// PEARTUBE_STORAGE overrides this and STORE_DIR.
+pub static DATA_DIR: LazyLock<PathBuf> = LazyLock::new(|| app_dir(dirs::data_dir()));
 
-/// Where each tracker's Corestore lives. The app only reads, so its stores hold
-/// nothing peers cannot serve again, and they can be large: keep them out of
-/// backups (Time Machine skips Library/Caches).
-static STORE_DIR: LazyLock<PathBuf> = LazyLock::new(|| {
-    app_dir(&format!("Library/Caches/{}", app_dir_name()))
-});
+/// Data the app can lose and rebuild (casting's local state). Anything the user
+/// cannot get back from peers, such as the engine folder, belongs in DATA_DIR:
+/// macOS documents Caches as "cached data that can be regenerated as needed".
+static STORE_DIR: LazyLock<PathBuf> = LazyLock::new(|| app_dir(dirs::cache_dir()));
 
-fn app_dir(in_home: &str) -> PathBuf {
+/// `<platform folder>/<app dir name>`, or PEARTUBE_STORAGE when set.
+fn app_dir(platform: Option<PathBuf>) -> PathBuf {
     if let Some(dir) = std::env::var_os("PEARTUBE_STORAGE") {
         return dir.into();
     }
-    PathBuf::from(std::env::var_os("HOME").expect("HOME is set")).join(in_home)
+    platform.expect("the home folder is known").join(app_dir_name())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn engine_folder_lives_in_application_support_not_caches() {
+        assert_eq!(node_storage_dir(), DATA_DIR.join("node"));
+        assert!(!node_storage_dir().components().any(|c| c.as_os_str() == "Caches"));
+    }
+
+    #[test]
+    fn engine_folder_moves_out_of_caches_once_and_keeps_identity() {
+        #[derive(Clone, Copy)]
+        enum Volume {
+            Same,
+            Other,
+        }
+        struct Case {
+            name: &'static str,
+            old: Option<&'static [u8]>,
+            new: Option<&'static [u8]>,
+            /// A copy interrupted part-way, from an earlier cross-volume run.
+            partial_staging: bool,
+            /// `new` holds a complete copy and the marker: the crash came before deleting `old`.
+            copied_not_deleted: bool,
+            volume: Volume,
+            outcome: EngineDirMove,
+            old_left: Option<&'static [u8]>,
+            new_left: Option<&'static [u8]>,
+        }
+        const OLD: &[u8] = b"{\"identity\":\"old\"}\n";
+        const NEW: &[u8] = b"{\"identity\":\"new\"}\n";
+        let cases = [
+            Case { name: "only old", old: Some(OLD), new: None, partial_staging: false, copied_not_deleted: false,
+                volume: Volume::Same, outcome: EngineDirMove::Renamed, old_left: None, new_left: Some(OLD) },
+            Case { name: "only new", old: None, new: Some(NEW), partial_staging: false, copied_not_deleted: false,
+                volume: Volume::Same, outcome: EngineDirMove::AlreadyMoved, old_left: None, new_left: Some(NEW) },
+            Case { name: "both", old: Some(OLD), new: Some(NEW), partial_staging: false, copied_not_deleted: false,
+                volume: Volume::Same, outcome: EngineDirMove::BothExist, old_left: Some(OLD), new_left: Some(NEW) },
+            Case { name: "neither", old: None, new: None, partial_staging: false, copied_not_deleted: false,
+                volume: Volume::Same, outcome: EngineDirMove::Fresh, old_left: None, new_left: None },
+            Case { name: "crash after copy before delete", old: Some(OLD), new: None, partial_staging: false,
+                copied_not_deleted: true, volume: Volume::Other, outcome: EngineDirMove::FinishedCopy,
+                old_left: None, new_left: Some(OLD) },
+            Case { name: "crash mid-copy", old: Some(OLD), new: None, partial_staging: true, copied_not_deleted: false,
+                volume: Volume::Other, outcome: EngineDirMove::Copied, old_left: None, new_left: Some(OLD) },
+            Case { name: "different volume", old: Some(OLD), new: None, partial_staging: false,
+                copied_not_deleted: false, volume: Volume::Other, outcome: EngineDirMove::Copied, old_left: None,
+                new_left: Some(OLD) },
+        ];
+        let root = std::env::temp_dir().join(format!("peartube-engine-move-test-{}", std::process::id()));
+        for case in cases {
+            let _ = std::fs::remove_dir_all(&root);
+            let old = root.join("Caches/PearTube/node");
+            let new = root.join("Application Support/PearTube/node");
+            let write = |dir: &Path, identity: &[u8]| {
+                std::fs::create_dir_all(dir.join("corestore/cores")).expect("create folder");
+                std::fs::write(dir.join("identity.json"), identity).expect("write identity");
+                std::fs::write(dir.join("vault.enc"), b"vault").expect("write vault");
+                std::fs::write(dir.join("corestore/cores/data"), vec![7u8; 3 << 20]).expect("write core");
+            };
+            if let Some(identity) = case.old {
+                write(&old, identity);
+            }
+            if let Some(identity) = case.new {
+                write(&new, identity);
+            }
+            if case.partial_staging {
+                let staging = root.join("Application Support/PearTube/.node-moving");
+                std::fs::create_dir_all(&staging).expect("create staging");
+                std::fs::write(staging.join("identity.json"), b"{\"iden").expect("write partial");
+            }
+            if case.copied_not_deleted {
+                write(&new, OLD);
+                std::fs::write(new.join(MOVE_MARKER), b"").expect("write marker");
+            }
+            let rename = |from: &Path, to: &Path| match case.volume {
+                Volume::Other if from == old => Err(std::io::Error::from(std::io::ErrorKind::CrossesDevices)),
+                _ => std::fs::rename(from, to),
+            };
+            let outcome = move_engine_dir(&old, &new, &rename).expect(case.name);
+            assert_eq!(outcome, case.outcome, "{}", case.name);
+            let identity = |dir: &Path| std::fs::read(dir.join("identity.json")).ok();
+            assert_eq!(identity(&old).as_deref(), case.old_left, "{}: old identity", case.name);
+            assert_eq!(identity(&new).as_deref(), case.new_left, "{}: new identity", case.name);
+            assert_eq!(old.exists(), case.old_left.is_some(), "{}: old folder", case.name);
+            assert_eq!(new.exists(), case.new_left.is_some(), "{}: new folder", case.name);
+            if case.new_left.is_some() {
+                assert_eq!(std::fs::read(new.join("vault.enc")).ok().as_deref(), Some(&b"vault"[..]), "{}", case.name);
+                assert_eq!(
+                    std::fs::read(new.join("corestore/cores/data")).ok(),
+                    Some(vec![7u8; 3 << 20]),
+                    "{}: core bytes",
+                    case.name
+                );
+            }
+            assert!(!new.join(MOVE_MARKER).exists(), "{}: marker left behind", case.name);
+            assert!(!root.join("Application Support/PearTube/.node-moving").exists(), "{}: staging left", case.name);
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn decode_reply_matches_value_decode_and_keeps_error_kinds() {

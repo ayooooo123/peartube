@@ -6,6 +6,15 @@
 //! under `<data>/pear-runtime/next`, and the worklet reports what it does as [`Event`]s. A build
 //! without a link has no updater: [`start`] returns [`Status::Off`]. Its Corestore lives in the
 //! app's cache folder (`<store>/pear-runtime/corestore`), which backups skip: peers serve it again.
+//!
+//! The user installs a staged bundle by restarting into it ([`restart_into`]): the app records
+//! it in `<data>/pear-runtime/apply.json`, starts this executable as the update helper
+//! ([`FINISH_UPDATE`]), and quits. Once it has quit, the helper ([`finish_update`]) swaps the
+//! bundles, keeps the replaced one in `pear-runtime/previous`, and starts the new version, which
+//! confirms the update as it starts ([`confirm`]). If the new version quits before that, the
+//! helper puts the previous one back and starts it, and the updater leaves that version alone.
+//! The first start of a new version also clears the files of every version from the updater's
+//! store; the next update then downloads its whole bundle again.
 
 use std::ffi::CString;
 use std::fs;
@@ -13,11 +22,14 @@ use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_channel::mpsc;
 use serde::{Deserialize, Serialize};
+
+use crate::state_file::{load_json_state, save_json_state};
 
 /// This build's version: package.json's.
 pub const VERSION: &str = env!("PEARTUBE_VERSION");
@@ -35,6 +47,28 @@ pub const UPGRADE_LINK: Option<&str> = None;
 /// DHT bootstrap nodes (`host:port,...`), for test builds on a local testnet. Releases use the
 /// public DHT.
 const UPGRADE_BOOTSTRAP: Option<&str> = option_env!("PEARTUBE_UPGRADE_BOOTSTRAP");
+
+/// The argument that starts this executable as the update helper instead of the app: [`finish`].
+pub const FINISH_UPDATE: &str = "--finish-update";
+
+// What updates delete is the updater's own, and nothing else. `<data>` is
+// `Library/Application Support/PearTube` and `<store>` is `Library/Caches/PearTube`.
+// - In `<data>/pear-runtime`: the staged bundle under `next/` once it is installed (the
+//   updater also empties `next/` as it starts), then `apply.json` and the replaced bundle in
+//   `previous/` once the new version confirms, is rolled back, or stays ([`finish_update`]).
+// - In `<store>/pear-runtime/corestore`, the updater's Corestore: the blocks of the versions
+//   older than the installed one (worklet/updater-core.js, `clear`).
+// Never the engine's store or the user's files: `<data>/node`, `<store>/node`, `trackers/`,
+// `cast/`, settings, or media.
+
+/// In `<data>/pear-runtime`: the update the user restarted into ([`Apply`]), until the new
+/// version confirms it.
+const APPLY: &str = "apply.json";
+/// In `<data>/pear-runtime`: the version that quit before it confirmed ([`Apply`]), which the
+/// updater leaves alone.
+const REJECTED: &str = "rejected.json";
+/// In `<data>/pear-runtime`: the bundle an update replaced, until the new version confirms.
+const PREVIOUS: &str = "previous";
 
 /// What the updater does for an app.
 #[derive(Debug, PartialEq, Eq)]
@@ -68,6 +102,9 @@ pub struct Config {
     /// A version that failed to start on this machine, which the updater leaves alone.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rejected: Option<String>,
+    /// The app just updated: the updater clears the files of every version from its store.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub clear: bool,
     /// DHT bootstrap nodes, for test builds on a local testnet.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bootstrap: Option<Vec<String>>,
@@ -90,6 +127,7 @@ pub fn plan(link: Option<&str>, exe: &Path, data_dir: &Path, store_dir: &Path) -
         app: app.to_path_buf(),
         name: BUNDLE_NAME.to_owned(),
         rejected: None,
+        clear: false,
         bootstrap: UPGRADE_BOOTSTRAP.map(|nodes| nodes.split(',').map(str::to_owned).collect()),
     })
 }
@@ -131,6 +169,8 @@ pub enum Event {
     Updated { version: String, app: PathBuf },
     /// This version is older than the drive's minimum: it cannot update in place.
     MinverRequired { minver: String },
+    /// The updater cleared the files of every version from its store.
+    Cleared,
     /// The updater failed; it tries again with the next version. `code` names the kind of
     /// failure (`ENOTDIR`, `SESSION_CLOSED`, ...); `message` may hold paths and peer data.
     Error {
@@ -150,6 +190,7 @@ impl Event {
             Event::UpdatingProgress { bytes } => format!("updating-progress bytes={bytes}"),
             Event::Updated { version, .. } => format!("updated version={}", safe_version(version)),
             Event::MinverRequired { minver } => format!("minver-required minver={}", safe_version(minver)),
+            Event::Cleared => "cleared".into(),
             Event::Error { code, .. } => {
                 let category = match code.as_deref() {
                     Some(code @ ("ENOTDIR" | "EACCES" | "ENOSPC" | "ENOENT" | "SESSION_CLOSED"
@@ -194,7 +235,6 @@ fn parse_event(line: &str, next: &Path) -> Event {
 }
 
 /// Whether `path` is below `dir`, with no `.` or `..` on the way.
-#[cfg(feature = "updater")]
 fn is_inside(path: &Path, dir: &Path) -> bool {
     use std::path::Component;
     path != dir
@@ -268,14 +308,17 @@ fn running() -> std::sync::MutexGuard<'static, Running> {
 }
 
 /// Starts the updater this build plans for the running app, which keeps its data in `data_dir`
-/// and its stores in `store_dir`.
+/// and its stores in `store_dir`. `updated`: this start confirmed an update ([`confirm`]), so
+/// the updater clears the files of every version from its store.
 #[cfg(feature = "updater")]
-pub fn start(data_dir: &Path, store_dir: &Path) -> io::Result<Status> {
+pub fn start(data_dir: &Path, store_dir: &Path, updated: bool) -> io::Result<Status> {
     let exe = fs::canonicalize(std::env::current_exe()?)?;
     Ok(match plan(UPGRADE_LINK, &exe, data_dir, store_dir) {
         Plan::Off => Status::Off,
         Plan::MoveToApplications => Status::MoveToApplications,
-        Plan::Run(config) => {
+        Plan::Run(mut config) => {
+            config.rejected = rejected(data_dir)?;
+            config.clear = updated;
             // Serialize startup and registration with stop so quit cannot miss a worklet.
             let mut running = running();
             if running.stopped || running.updater.is_some() {
@@ -290,7 +333,7 @@ pub fn start(data_dir: &Path, store_dir: &Path) -> io::Result<Status> {
 
 /// This build has no updater.
 #[cfg(not(feature = "updater"))]
-pub fn start(_data_dir: &Path, _store_dir: &Path) -> io::Result<Status> {
+pub fn start(_data_dir: &Path, _store_dir: &Path, _updated: bool) -> io::Result<Status> {
     Ok(Status::Off)
 }
 
@@ -364,6 +407,461 @@ pub fn log(data_dir: &Path, line: &str) -> io::Result<()> {
         .open(&path)?;
     let secs = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs());
     writeln!(file, "[{secs}] {line}")
+}
+
+/// An update the user restarts into: the new version, and its bundle staged under `next`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Apply {
+    pub version: String,
+    pub app: PathBuf,
+    /// This restart into the update ([`restart_into`]): only the helper started for it installs
+    /// it, once, and decides how it ended.
+    #[serde(default)]
+    pub attempt: u64,
+    /// The helper swapped the staged bundle in: the app is the new version, which has not
+    /// confirmed yet.
+    #[serde(default)]
+    pub installed: bool,
+    /// The new version is about to open the engine's store, or has: [`opening_store`].
+    #[serde(default)]
+    pub opened: bool,
+    /// The new version quit before it confirmed, after it opened the store, and stays:
+    /// [`Finished::Kept`].
+    #[serde(default)]
+    pub kept: bool,
+}
+
+/// What the app tells the user about updates.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum State {
+    /// Nothing.
+    #[default]
+    Idle,
+    /// See [`Plan::MoveToApplications`].
+    MoveToApplications,
+    /// A new version is staged: restarting installs it.
+    Ready(Apply),
+    /// The newest version quit before it was up on this machine, so the updater leaves it alone.
+    Rejected { version: String },
+    /// The newest version needs at least `minver` to update in place: this version is too old.
+    TooOld { minver: String },
+    /// This version quit as it first started, after it opened the store, so the update could
+    /// not be undone safely and stayed ([`Finished::Kept`]).
+    NotUndone { version: String },
+    /// The updater failed; update.log says how.
+    Failed,
+}
+
+impl State {
+    /// What to tell once the updater reports `event`. A staged update stays on offer until a
+    /// newer one replaces it, whatever the updater reports about the versions after it.
+    pub fn after(self, event: Event) -> Self {
+        match (self, event) {
+            (_, Event::Updated { version, app }) => Self::Ready(Apply { version, app, ..Apply::default() }),
+            (ready @ Self::Ready(_), _) => ready,
+            (_, Event::Skipped { version }) => Self::Rejected { version },
+            (_, Event::MinverRequired { minver }) => Self::TooOld { minver },
+            (_, Event::Error { .. }) => Self::Failed,
+            (state, Event::UpdateScheduled { .. } | Event::UpdatingProgress { .. } | Event::Cleared) => {
+                state
+            }
+        }
+    }
+}
+
+/// Confirms the update the user restarted into, if `apply.json` names this version: the helper
+/// stops waiting for it ([`finish_update`]), and `apply.json` and the bundle it replaced go.
+/// The update it confirmed. Every build confirms, with an updater or not: one that did not
+/// would be rolled back.
+pub fn confirm(data_dir: &Path) -> io::Result<Option<Apply>> {
+    let runtime = data_dir.join("pear-runtime");
+    let apply = runtime.join(APPLY);
+    match load_json_state::<Apply>(&apply).map_err(io::Error::other)? {
+        Some(update) if update.version == VERSION => {
+            fs::remove_file(&apply)?;
+            remove_dir_all_if_exists(&runtime.join(PREVIOUS))?;
+            Ok(Some(update))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Refuses to start this executable when the update helper has just swapped it in for an update
+/// to another version: the drive named one version, and the bundle runs another. It quits
+/// instead, before it opens the engine's store, and the helper puts the previous version back.
+/// main.rs calls it as the app starts, and [`opening_store`] again.
+pub fn check_installed(data_dir: &Path) -> io::Result<()> {
+    match read_apply(&data_dir.join("pear-runtime").join(APPLY))? {
+        Some(update) if is_other_version(&update) => Err(other_version()),
+        _ => Ok(()),
+    }
+}
+
+/// Whether `update` was swapped in, has not opened the store, and is not this version.
+fn is_other_version(update: &Apply) -> bool {
+    update.installed && !update.opened && update.version != VERSION
+}
+
+fn other_version() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "this executable is not the version the update installed")
+}
+
+/// Marks in `apply.json` that this version is about to open the engine's store, if the user
+/// restarted into it and it has not confirmed yet: from then on, rolling back would run the
+/// previous version on a store that this one may have changed ([`finish_update`]). A bundle
+/// swapped in for another version does not start ([`check_installed`]). worker.rs calls it
+/// before it starts the engine.
+pub fn opening_store(data_dir: &Path) -> io::Result<()> {
+    let path = data_dir.join("pear-runtime").join(APPLY);
+    match read_apply(&path)? {
+        Some(update) if is_other_version(&update) => Err(other_version()),
+        Some(update) if update.version == VERSION && !update.opened => {
+            save_json_state(&path, &Apply { opened: true, ..update }).map_err(io::Error::other)
+        }
+        _ => Ok(()),
+    }
+}
+
+fn read_apply(path: &Path) -> io::Result<Option<Apply>> {
+    load_json_state::<Apply>(path).map_err(io::Error::other)
+}
+
+/// The version that quit before it confirmed on this machine, if any.
+#[cfg(feature = "updater")]
+fn rejected(data_dir: &Path) -> io::Result<Option<String>> {
+    let path = data_dir.join("pear-runtime").join(REJECTED);
+    Ok(load_json_state::<Apply>(&path).map_err(io::Error::other)?.map(|update| update.version))
+}
+
+/// Restarts into the staged update `update`: records it as a new attempt, and starts the update
+/// helper for that attempt ([`finish`]), which installs it once this app has quit. The caller
+/// quits next. A second restart before the app quits replaces the first, whose helper then
+/// does nothing.
+pub fn restart_into(data_dir: &Path, update: &Apply) -> io::Result<()> {
+    use std::os::unix::process::CommandExt;
+
+    let attempt = record(data_dir, update)?;
+    // A process group of its own, so that it outlives the app. It keeps the app's environment,
+    // and passes it on to the version it starts.
+    Command::new(std::env::current_exe()?)
+        .arg(FINISH_UPDATE)
+        .arg(attempt.to_string())
+        .stdin(Stdio::null())
+        .process_group(0)
+        .spawn()?;
+    Ok(())
+}
+
+/// Records in `apply.json` a new attempt to restart into `update`, not installed yet. The attempt.
+fn record(data_dir: &Path, update: &Apply) -> io::Result<u64> {
+    use std::hash::{BuildHasher, Hasher};
+
+    // Each RandomState hashes with keys of its own: a number that no other restart has.
+    let attempt = std::hash::RandomState::new().build_hasher().finish();
+    let record = Apply { version: update.version.clone(), app: update.app.clone(), attempt, ..Apply::default() };
+    save_json_state(&data_dir.join("pear-runtime").join(APPLY), &record).map_err(io::Error::other)?;
+    Ok(attempt)
+}
+
+/// The update helper, which main.rs runs for [`FINISH_UPDATE`] and the attempt after it:
+/// [`finish_update`] for this executable. It has no window, so it says how it went in
+/// update.log.
+pub fn finish(data_dir: &Path, attempt: Option<&str>) {
+    let finished = match attempt.and_then(|attempt| attempt.parse::<u64>().ok()) {
+        Some(attempt) => std::env::current_exe()
+            .and_then(fs::canonicalize)
+            .map_err(|err| Failure::new("find this executable", err))
+            .and_then(|exe| finish_update(data_dir, &exe, attempt)),
+        None => Err(Failure::new("tell which restart to finish", io::ErrorKind::InvalidInput.into())),
+    };
+    report(data_dir, &finished);
+}
+
+/// Says in update.log how the helper's restart ended: what happened and the version, or the
+/// step that failed and the kind of error. Never a path or an error's own words, which can
+/// name the user's folders.
+fn report(data_dir: &Path, finished: &Result<Finished, Failure>) {
+    let line = match finished {
+        Ok(finished) => finished.to_string(),
+        Err(failure) => format!("the update did not finish: {failure}"),
+    };
+    if let Err(err) = log(data_dir, &line) {
+        eprintln!("peartube: update.log ({:?}): {line}", err.kind());
+    }
+}
+
+/// Why the update helper did not finish: the step that failed, and the error. Shown as the step
+/// and the error's kind only ([`report`]).
+#[derive(Debug)]
+pub struct Failure {
+    step: &'static str,
+    error: io::Error,
+}
+
+impl Failure {
+    fn new(step: &'static str, error: io::Error) -> Self {
+        Self { step, error }
+    }
+}
+
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "could not {} ({:?})", self.step, self.error.kind())
+    }
+}
+
+/// Names the step that an io error failed: a [`Failure`].
+trait Step<T> {
+    fn step(self, step: &'static str) -> Result<T, Failure>;
+}
+
+impl<T> Step<T> for io::Result<T> {
+    fn step(self, step: &'static str) -> Result<T, Failure> {
+        self.map_err(|error| Failure::new(step, error))
+    }
+}
+
+/// How a restart into an update ended.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Finished {
+    /// The new version is up: it confirmed the update.
+    Confirmed { version: String },
+    /// The new version quit before it confirmed, as `cause` says, and before it opened the
+    /// engine's store: the previous version is back and started, and the updater leaves this
+    /// one alone.
+    RolledBack { version: String, cause: String },
+    /// The new version quit before it confirmed, as `cause` says, but after it opened the
+    /// engine's store, which the previous version may not read: the new version stays and
+    /// starts again, and says so as it confirms ([`State::NotUndone`]).
+    Kept { version: String, cause: String },
+    /// `apply.json` holds another restart than this helper's, or this one installed already:
+    /// its own helper finishes it, and this one changes and starts nothing.
+    Claimed,
+}
+
+/// What update.log says: the version is one that [`staged_bundle`] checked, and the cause an
+/// exit status or an error kind.
+impl std::fmt::Display for Finished {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Confirmed { version } => write!(f, "updated to {version}"),
+            Self::RolledBack { version, cause } => {
+                write!(f, "rolled back from {version}, which quit before it was up: {cause}")
+            }
+            Self::Kept { version, cause } => write!(
+                f,
+                "kept {version}, which quit before it was up but after it opened the store: {cause}"
+            ),
+            Self::Claimed => write!(f, "another update helper finishes this restart"),
+        }
+    }
+}
+
+/// Finishes the restart `attempt` once the app that `exe` runs has quit: installs the update in
+/// `apply.json` ([`install`]) and starts the new version. If that quits before it confirms
+/// ([`confirm`]) and before it opened the engine's store ([`opening_store`]), puts the previous
+/// version back, records the new one in `rejected.json`, and starts the previous one. If it
+/// quits after it opened the store, which the previous version may not read
+/// ([`previous_opens_store`]), the new version stays. If the update cannot be installed, starts
+/// the app as it was. Until the app's lock is free, it changes and starts nothing: the app may
+/// still be quitting.
+pub fn finish_update(data_dir: &Path, exe: &Path, attempt: u64) -> Result<Finished, Failure> {
+    let app = bundle_of(exe).ok_or_else(|| Failure::new("find the app bundle", io::ErrorKind::NotFound.into()))?;
+    let no_app_runs = lock_instance(data_dir).step("wait for the app to quit")?;
+    let version = match install(data_dir, app, exe, attempt) {
+        Ok(Some(version)) => version,
+        Ok(None) => return Ok(Finished::Claimed),
+        Err(failure) => {
+            drop(no_app_runs);
+            Command::new(exe).spawn().step("install the update, nor start the app again")?;
+            return Err(failure);
+        }
+    };
+    drop(no_app_runs);
+    let runtime = data_dir.join("pear-runtime");
+    let apply = runtime.join(APPLY);
+    let cause = match Command::new(exe).spawn() {
+        Ok(child) => match quit_before_confirming(child, &apply).step("wait for the new version")? {
+            None => return Ok(Finished::Confirmed { version }),
+            Some(status) => format!("it quit with {status}"),
+        },
+        Err(err) => format!("it did not start ({:?})", err.kind()),
+    };
+    // A launch of the new version that the user started meanwhile may still be up, and have
+    // confirmed: decide once no PearTube runs. Another restart in `apply.json` came from a
+    // version that was up, so this one confirmed.
+    let no_app_runs = lock_instance(data_dir).step("wait for the new version to quit")?;
+    let update = match read_apply(&apply).step("read apply.json")? {
+        Some(update) if update.attempt == attempt && update.installed => update,
+        _ => return Ok(Finished::Confirmed { version }),
+    };
+    let previous = runtime.join(PREVIOUS);
+    if update.opened && !previous_opens_store(&previous.join(BUNDLE_NAME)).step("read the store's format")? {
+        save_json_state(&apply, &Apply { kept: true, ..update })
+            .map_err(io::Error::other)
+            .step("record that the update stays")?;
+        fs::remove_dir_all(&previous).step("remove the previous version")?;
+        drop(no_app_runs);
+        Command::new(exe).spawn().step("start the new version again")?;
+        return Ok(Finished::Kept { version, cause });
+    }
+    swap(&previous.join(BUNDLE_NAME), app).step("put the previous version back")?;
+    fs::rename(&apply, runtime.join(REJECTED)).step("record the rejected version")?;
+    fs::remove_dir_all(&previous).step("remove the rejected version")?;
+    drop(no_app_runs);
+    Command::new(exe).spawn().step("start the previous version")?;
+    Ok(Finished::RolledBack { version, cause })
+}
+
+/// Installs the restart `attempt` once the app has quit, its lock held: checks the bundle staged
+/// for it ([`staged_bundle`]), swaps that in for `app`, moves the replaced bundle to `previous`,
+/// and records the update as installed. The update's version; none if `apply.json` holds
+/// another restart, or this one installed already, so that a second helper cannot discard the
+/// copy that the first may roll back to.
+fn install(data_dir: &Path, app: &Path, exe: &Path, attempt: u64) -> Result<Option<String>, Failure> {
+    let runtime = data_dir.join("pear-runtime");
+    let apply = runtime.join(APPLY);
+    let update = match read_apply(&apply).step("read apply.json")? {
+        Some(update) if update.attempt == attempt && !update.installed => update,
+        _ => return Ok(None),
+    };
+    let exe_name =
+        exe.file_name().ok_or_else(|| Failure::new("name the app's executable", io::ErrorKind::NotFound.into()))?;
+    let staged = staged_bundle(data_dir, &update, exe_name).step("check the staged update")?;
+    let previous = runtime.join(PREVIOUS);
+    // What an earlier restart that never finished left: no helper rolls back to it any more.
+    remove_dir_all_if_exists(&previous).step("clear an earlier update")?;
+    fs::create_dir_all(&previous).step("make room for the previous version")?;
+    // The old bundle lands where the new one was staged, under `next`, which the updater
+    // empties as it starts: move it out.
+    swap(&staged, app).step("swap the bundles")?;
+    let replaced = previous.join(BUNDLE_NAME);
+    if let Err(err) = fs::rename(&staged, &replaced) {
+        swap(&staged, app).step("swap the bundles back")?;
+        return Err(Failure::new("keep the previous version", err));
+    }
+    let installed = Apply { installed: true, ..update };
+    if let Err(err) = save_json_state(&apply, &installed) {
+        // Not recorded, the update could not be rolled back: undo it.
+        fs::rename(&replaced, &staged).step("undo the update")?;
+        swap(&staged, app).step("undo the update")?;
+        return Err(Failure::new("record the update as installed", io::Error::other(err)));
+    }
+    Ok(Some(installed.version))
+}
+
+/// The bundle staged for `update`, checked as it is about to be swapped in, the app's lock held.
+/// Its real path, which the swap uses. It must be
+/// - where the updater stages bundles, `<data>/pear-runtime/next`, with no link on the way
+///   from the data folder: through one, the swap would move a folder elsewhere in for the app;
+/// - a whole app bundle named as the app's, whose executable `exe_name` is the app's, of
+///   `update.version` (a plain version, which update.log may show);
+/// - sealed by its signature (`codesign --verify --strict`): no file of the release is missing
+///   or changed.
+fn staged_bundle(data_dir: &Path, update: &Apply, exe_name: &std::ffi::OsStr) -> io::Result<PathBuf> {
+    let next = data_dir.join("pear-runtime").join("next");
+    let below = match update.app.strip_prefix(&next) {
+        Ok(below) if is_inside(&update.app, &next) && update.app.ends_with(BUNDLE_NAME) => below,
+        _ => return Err(invalid("the staged update is not a bundle under next")),
+    };
+    let staged = fs::canonicalize(data_dir)?.join("pear-runtime").join("next").join(below);
+    if fs::canonicalize(&staged)? != staged {
+        return Err(invalid("the staged update is reached through a link"));
+    }
+    let contents = staged.join("Contents");
+    for dir in [&staged, &contents, &contents.join("MacOS")] {
+        if !fs::symlink_metadata(dir)?.is_dir() {
+            return Err(invalid("the staged update is not a whole bundle"));
+        }
+    }
+    let executable = fs::symlink_metadata(contents.join("MacOS").join(exe_name))?;
+    if !executable.is_file() || executable.mode() & 0o111 == 0 {
+        return Err(invalid("the staged update has no executable"));
+    }
+    let plist = fs::read_to_string(contents.join("Info.plist"))?;
+    if plist_string(&plist, "CFBundleExecutable") != exe_name.to_str()
+        || plist_string(&plist, "CFBundleShortVersionString") != Some(update.version.as_str())
+        || !is_version(&update.version)
+    {
+        return Err(invalid("the staged update is not the app and version it names"));
+    }
+    let sealed = Command::new("/usr/bin/codesign")
+        .args(["--verify", "--strict"])
+        .arg(&staged)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()?;
+    if !sealed.success() {
+        return Err(invalid("the staged update's signature does not seal it"));
+    }
+    Ok(staged)
+}
+
+fn invalid(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+/// The string that `key` maps to in an XML property list, as desktop/bundle.sh writes Info.plist.
+fn plist_string<'a>(plist: &'a str, key: &str) -> Option<&'a str> {
+    let tag = format!("<key>{key}</key>");
+    let value = plist[plist.find(&tag)? + tag.len()..].trim_start().strip_prefix("<string>")?;
+    value.split_once("</string>").map(|(value, _)| value)
+}
+
+/// Whether `version` is a plain version: letters, digits, `.`, `-` and `+`.
+fn is_version(version: &str) -> bool {
+    (1..=64).contains(&version.len()) && version.bytes().all(|b| b.is_ascii_alphanumeric() || b"+-.".contains(&b))
+}
+
+/// Whether `previous`, the bundle an update replaced, can open the engine's store as the new
+/// version left it: the store's format marker is not newer than the format `previous` reads.
+/// The marker (a storage format guard that refuses a newer store with `STORAGE_FORMAT_TOO_NEW`)
+/// is not in this build yet, so this cannot tell: a store that the new version opened is never
+/// rolled back onto. Reading the marker belongs here, and nowhere else.
+fn previous_opens_store(_previous: &Path) -> io::Result<bool> {
+    Ok(false)
+}
+
+/// Waits until the new version, `child`, confirms (`apply` is gone), or quits first: then how.
+fn quit_before_confirming(mut child: Child, apply: &Path) -> io::Result<Option<ExitStatus>> {
+    loop {
+        let status = child.try_wait()?;
+        if !apply.try_exists()? {
+            return Ok(None);
+        }
+        if status.is_some() {
+            return Ok(status);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Swaps the files at `a` and `b` in one step: both exist, on one volume (`renamex_np(2)`).
+fn swap(a: &Path, b: &Path) -> io::Result<()> {
+    let a = CString::new(a.as_os_str().as_bytes()).map_err(io::Error::other)?;
+    let b = CString::new(b.as_os_str().as_bytes()).map_err(io::Error::other)?;
+    // SAFETY: both are NUL-terminated strings that outlive the call.
+    if unsafe { libc::renamex_np(a.as_ptr(), b.as_ptr(), libc::RENAME_SWAP) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// main.rs's single-instance lock in `data_dir`, once no PearTube holds it.
+fn lock_instance(data_dir: &Path) -> io::Result<fs::File> {
+    let file =
+        fs::OpenOptions::new().create(true).truncate(false).write(true).open(data_dir.join("instance.lock"))?;
+    file.lock()?;
+    Ok(file)
+}
+
+fn remove_dir_all_if_exists(path: &Path) -> io::Result<()> {
+    match fs::remove_dir_all(path) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        removed => removed,
+    }
 }
 
 #[cfg(test)]
@@ -486,6 +984,502 @@ mod tests {
     }
 }
 
+/// Restarting into an update, with signed app bundles whose executables are shell scripts. The
+/// new version's engine is this test binary's [`engine_of_a_test_bundle`]: the app's own checks
+/// before it opens its store.
+#[cfg(test)]
+mod apply_tests {
+    use super::tests::temp_dir;
+    use super::*;
+    use sha2::{Digest, Sha256};
+    use std::collections::BTreeMap;
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Instant;
+
+    /// An app bundle at `app` of `version` whose executable runs `script`, signed ad hoc as
+    /// desktop/bundle.sh signs releases, and that executable.
+    fn script_app(app: &Path, version: &str, script: &str) -> PathBuf {
+        let exe = app.join("Contents/MacOS/PearTube");
+        fs::create_dir_all(exe.parent().expect("the MacOS folder")).expect("create the bundle");
+        fs::write(&exe, format!("#!/bin/sh\n{script}\n")).expect("write the executable");
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).expect("make it executable");
+        let plist = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\">\n<dict>\n  \
+             <key>CFBundleExecutable</key><string>PearTube</string>\n  \
+             <key>CFBundleIdentifier</key><string>com.peartube.test</string>\n  \
+             <key>CFBundleShortVersionString</key><string>{version}</string>\n</dict>\n</plist>\n"
+        );
+        fs::write(app.join("Contents/Info.plist"), plist).expect("write Info.plist");
+        let signed = Command::new("/usr/bin/codesign")
+            .args(["--force", "--sign", "-", "--timestamp=none"])
+            .arg(app)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("run codesign");
+        assert!(signed.success(), "sign {}", app.display());
+        exe
+    }
+
+    /// Where the updater stages the new version's bundle in `data`.
+    fn staged_in(data: &Path) -> PathBuf {
+        data.join("pear-runtime/next/9.0/by-arch/darwin-arm64/app").join(BUNDLE_NAME)
+    }
+
+    /// The installed app in `dir/Applications`, with its data in `data`, restarting into
+    /// `version`, whose executable then runs `update`. As it starts, the installed version
+    /// appends `previous` to `dir/started`, and the update `update`. The installed executable,
+    /// and the attempt.
+    fn restarting(dir: &Path, data: &Path, version: &str, update: &str) -> (PathBuf, u64) {
+        let started = dir.join("started");
+        let installed = dir.join("Applications").join(BUNDLE_NAME);
+        let exe = script_app(&installed, "0.4.0", &format!("echo previous >> '{}'", started.display()));
+        let staged = staged_in(data);
+        script_app(&staged, version, &format!("echo update >> '{}'\n{update}", started.display()));
+        let attempt = record(data, &Apply { version: version.into(), app: staged, ..Apply::default() })
+            .expect("restart into the update");
+        (exe, attempt)
+    }
+
+    /// The app's start, as far as the engine's store: main.rs's check, then the engine's
+    /// ([`opening_store`]), then the engine opens its store, which `<store>/opened` marks. Then it
+    /// confirms the update if `confirms`, and quits.
+    fn engine_starts(data: &Path, store: &Path, confirms: bool) -> io::Result<()> {
+        check_installed(data)?;
+        opening_store(data)?;
+        fs::create_dir_all(store)?;
+        fs::write(store.join("opened"), VERSION)?;
+        if confirms {
+            confirm(data)?;
+        }
+        Ok(())
+    }
+
+    /// The engine of a test bundle that [`engine`] runs: [`engine_starts`], in a process of its
+    /// own. A test run without its variables has nothing for it to do.
+    #[test]
+    fn engine_of_a_test_bundle() {
+        let (Some(data), Some(store)) =
+            (std::env::var_os("PEARTUBE_TEST_DATA"), std::env::var_os("PEARTUBE_TEST_STORE"))
+        else {
+            return;
+        };
+        let confirms = std::env::var_os("PEARTUBE_TEST_CONFIRMS").is_some();
+        engine_starts(Path::new(&data), Path::new(&store), confirms).expect("start the engine");
+    }
+
+    /// What a test bundle runs for its engine, which opens its store in `store` and then
+    /// confirms the update if `confirms`: [`engine_of_a_test_bundle`]. It exits with a failure
+    /// if the app's checks stop it, and appends its exit code to `<store>.exits` ([`exits`]).
+    fn engine(data: &Path, store: &Path, confirms: bool) -> String {
+        let test = std::env::current_exe().expect("this test binary");
+        format!(
+            "PEARTUBE_TEST_DATA='{}' PEARTUBE_TEST_STORE='{}' {} '{}' --exact \
+             update::apply_tests::engine_of_a_test_bundle >/dev/null 2>&1\n\
+             code=$?\necho $code >> '{}.exits'\nexit $code",
+            data.display(),
+            store.display(),
+            if confirms { "PEARTUBE_TEST_CONFIRMS=1" } else { "" },
+            test.display(),
+            store.display()
+        )
+    }
+
+    /// The exit codes of the test engines that ran on `store`, once `count` of them exited.
+    fn exits(store: &Path, count: usize) -> String {
+        let path = PathBuf::from(format!("{}.exits", store.display()));
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let exits = fs::read_to_string(&path).unwrap_or_default();
+            if exits.lines().count() >= count || Instant::now() > deadline {
+                return exits;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// The sha256 of every file under `root` but the updater's own in `<data>/pear-runtime`:
+    /// `apply.json`, `rejected.json`, `next/` and `previous/`.
+    fn files(root: &Path, data: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+        let own = [APPLY, REJECTED, "next", PREVIOUS].map(|name| data.join("pear-runtime").join(name));
+        let mut files = BTreeMap::new();
+        let mut dirs = vec![root.to_path_buf()];
+        while let Some(dir) = dirs.pop() {
+            for entry in fs::read_dir(&dir).expect("list a folder") {
+                let path = entry.expect("read a folder").path();
+                if own.contains(&path) {
+                    continue;
+                }
+                if path.is_dir() {
+                    dirs.push(path);
+                } else {
+                    let sha = Sha256::digest(fs::read(&path).expect("read a file")).to_vec();
+                    files.insert(path, sha);
+                }
+            }
+        }
+        files
+    }
+
+    /// The versions that started in `dir`, once they are `expected`.
+    fn started(dir: &Path, expected: &str) -> String {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let started = fs::read_to_string(dir.join("started")).unwrap_or_default();
+            if started == expected || Instant::now() > deadline {
+                return started;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// What started in `dir` within half a second.
+    fn started_soon(dir: &Path) -> String {
+        std::thread::sleep(Duration::from_millis(500));
+        fs::read_to_string(dir.join("started")).unwrap_or_default()
+    }
+
+    #[test]
+    fn a_restart_installs_the_update_and_starts_it() {
+        let dir = temp_dir("restart");
+        let data = dir.join("data");
+        let (exe, attempt) = restarting(&dir, &data, VERSION, &engine(&data, &dir.join("store"), true));
+        let finished = finish_update(&data, &exe, attempt).expect("finish the update");
+        assert_eq!(finished, Finished::Confirmed { version: VERSION.into() });
+        assert_eq!(exits(&dir.join("store"), 1), "0\n");
+        assert_eq!(started(&dir, "update\n"), "update\n");
+        assert!(fs::read_to_string(&exe).expect("the app").contains("update"));
+        assert!(!data.join("pear-runtime").join(PREVIOUS).exists());
+        fs::remove_dir_all(&dir).expect("remove the temp dir");
+    }
+
+    #[test]
+    fn an_update_that_quits_before_it_opens_the_store_is_rolled_back() {
+        let dir = temp_dir("roll-back");
+        let data = dir.join("data");
+        let (exe, attempt) = restarting(&dir, &data, "0.5.1", "exit 1");
+        let runtime = data.join("pear-runtime");
+        let finished = finish_update(&data, &exe, attempt).expect("finish the update");
+        assert!(matches!(&finished, Finished::RolledBack { version, .. } if version == "0.5.1"), "{finished:?}");
+        // The previous version is the app again, and starts.
+        assert!(fs::read_to_string(&exe).expect("the app").contains("previous"));
+        assert_eq!(started(&dir, "update\nprevious\n"), "update\nprevious\n");
+        // The updater leaves 0.5.1 alone, and nothing of it is left.
+        let rejected = load_json_state::<Apply>(&runtime.join(REJECTED)).expect("read rejected.json");
+        assert_eq!(rejected.map(|update| update.version).as_deref(), Some("0.5.1"));
+        assert!(!runtime.join(APPLY).exists());
+        assert!(!runtime.join(PREVIOUS).exists());
+        fs::remove_dir_all(&dir).expect("remove the temp dir");
+    }
+
+    #[test]
+    fn an_update_that_quits_after_it_opened_the_store_stays_and_says_so() {
+        let dir = temp_dir("kept");
+        let data = dir.join("data");
+        let store = dir.join("store");
+        let runtime = data.join("pear-runtime");
+        let (exe, attempt) = restarting(&dir, &data, VERSION, &engine(&data, &store, false));
+        let finished = finish_update(&data, &exe, attempt).expect("finish the update");
+        assert!(matches!(&finished, Finished::Kept { version, .. } if version == VERSION), "{finished:?}");
+        assert!(store.join("opened").exists());
+        // It stays, and starts again: the previous version might not read the store it opened.
+        assert!(fs::read_to_string(&exe).expect("the app").contains("update"));
+        assert_eq!(started(&dir, "update\nupdate\n"), "update\nupdate\n");
+        assert_eq!(exits(&store, 2), "0\n0\n");
+        assert!(!runtime.join(PREVIOUS).exists());
+        assert!(!runtime.join(REJECTED).exists());
+        // It confirms this update as it starts, and so learns that it could not be undone.
+        let update = load_json_state::<Apply>(&runtime.join(APPLY)).expect("read apply.json");
+        assert!(update.as_ref().is_some_and(|update| update.opened && update.kept), "{update:?}");
+        fs::remove_dir_all(&dir).expect("remove the temp dir");
+    }
+
+    #[test]
+    fn a_bundle_of_another_version_than_the_update_quits_before_it_opens_the_store_and_is_rolled_back() {
+        let dir = temp_dir("other-version");
+        let data = dir.join("data");
+        let store = dir.join("store");
+        let runtime = data.join("pear-runtime");
+        // The drive names this version, and the bundle staged for it says so, but its executable
+        // is this test binary's version: it would confirm nothing, and a quit would roll back.
+        let named = format!("{VERSION}-named");
+        let (exe, attempt) = restarting(&dir, &data, &named, &engine(&data, &store, true));
+        let finished = finish_update(&data, &exe, attempt).expect("finish the update");
+        assert!(matches!(&finished, Finished::RolledBack { version, .. } if *version == named), "{finished:?}");
+        // It quit before its engine opened the store, which the previous version then runs on.
+        assert_eq!(exits(&store, 1), "101\n");
+        assert!(!store.join("opened").exists());
+        assert!(fs::read_to_string(&exe).expect("the app").contains("previous"));
+        assert_eq!(started(&dir, "update\nprevious\n"), "update\nprevious\n");
+        assert!(!runtime.join(APPLY).exists());
+        fs::remove_dir_all(&dir).expect("remove the temp dir");
+    }
+
+    #[test]
+    fn restarting_into_updates_leaves_the_engines_store_and_the_users_files_as_they_were() {
+        let dir = temp_dir("user-files");
+        let home = dir.join("home");
+        let data = home.join("Library/Application Support/PearTube");
+        let caches = home.join("Library/Caches/PearTube");
+        // The engine's stores, the app's other files and the user's, with known bytes, beside the
+        // updater's own.
+        for (path, bytes) in [
+            (data.join("settings.json"), "settings"),
+            (data.join("node/identity.json"), "identity"),
+            (data.join("trackers/list.json"), "trackers"),
+            (data.join("cast/devices.json"), "cast"),
+            (data.join("instance.lock"), ""),
+            (data.join("pear-runtime/update.log"), "earlier"),
+            (caches.join("node/identity.json"), "cached identity"),
+            (caches.join("node/db/CURRENT"), "engine store"),
+            (caches.join("cast/state.json"), "cast state"),
+            (caches.join("pear-runtime/corestore/db/CURRENT"), "updater store"),
+            (home.join("Movies/PearTube/clip.mp4"), "clip"),
+        ] {
+            fs::create_dir_all(path.parent().expect("a folder")).expect("create a folder");
+            fs::write(&path, bytes).expect("write a file");
+        }
+        let before = files(&home, &data);
+        // A restart that is rolled back, one that stays, and a new version that confirms. The
+        // test engine marks its store outside the home folder.
+        let (exe, attempt) = restarting(&dir, &data, "0.5.1", "exit 1");
+        let finished = finish_update(&data, &exe, attempt);
+        assert!(matches!(finished, Ok(Finished::RolledBack { .. })), "{finished:?}");
+        let (exe, attempt) = restarting(&dir, &data, VERSION, &engine(&data, &dir.join("store"), false));
+        let finished = finish_update(&data, &exe, attempt);
+        assert!(matches!(finished, Ok(Finished::Kept { .. })), "{finished:?}");
+        // It started again.
+        assert_eq!(exits(&dir.join("store"), 2), "0\n0\n");
+        let runtime = data.join("pear-runtime");
+        fs::create_dir_all(runtime.join(PREVIOUS).join(BUNDLE_NAME)).expect("keep a previous bundle");
+        engine_starts(&data, &dir.join("store"), true).expect("start this version");
+        assert!(!runtime.join(APPLY).exists());
+        assert_eq!(files(&home, &data), before);
+        fs::remove_dir_all(&dir).expect("remove the temp dir");
+    }
+
+    #[test]
+    fn an_update_that_is_not_a_whole_sealed_bundle_of_its_version_is_not_installed() {
+        type Spoil = fn(&Path, &Path);
+        let cases: [(&str, Spoil); 5] = [
+            // The updater emptied `next` as it started.
+            ("gone", |_: &Path, staged: &Path| fs::remove_dir_all(staged).expect("remove the staged bundle")),
+            ("no-executable", |_: &Path, staged: &Path| {
+                fs::remove_file(staged.join("Contents/MacOS/PearTube")).expect("remove the executable")
+            }),
+            ("changed", |_: &Path, staged: &Path| {
+                let exe = staged.join("Contents/MacOS/PearTube");
+                let script = fs::read_to_string(&exe).expect("read the executable");
+                fs::write(&exe, format!("{script}echo changed\n")).expect("change the executable");
+            }),
+            ("other-version", |_: &Path, staged: &Path| {
+                let plist = staged.join("Contents/Info.plist");
+                let text = fs::read_to_string(&plist).expect("read Info.plist").replace("0.5.1", "0.5.2");
+                fs::write(&plist, text).expect("write Info.plist");
+                let signed = Command::new("/usr/bin/codesign")
+                    .args(["--force", "--sign", "-", "--timestamp=none"])
+                    .arg(staged)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .expect("run codesign");
+                assert!(signed.success());
+            }),
+            // A link on the way: the staged bundle is a folder outside `next`.
+            ("linked", |dir: &Path, staged: &Path| {
+                let version = staged.ancestors().nth(4).expect("the version folder");
+                fs::rename(version, dir.join("outside")).expect("move the version out");
+                fs::write(dir.join("outside/sentinel"), "outside").expect("write a sentinel");
+                std::os::unix::fs::symlink(dir.join("outside"), version).expect("link it back");
+            }),
+        ];
+        for (label, spoil) in cases {
+            let dir = temp_dir(label);
+            let data = dir.join("data");
+            let (exe, attempt) = restarting(&dir, &data, "0.5.1", "exit 0");
+            spoil(&dir, &staged_in(&data));
+            let outside = dir.join("outside").exists().then(|| files(&dir.join("outside"), &data));
+            let finished = finish_update(&data, &exe, attempt);
+            assert!(finished.is_err(), "{label}: {finished:?}");
+            // The app is as it was, and starts again.
+            assert_eq!(started(&dir, "previous\n"), "previous\n", "{label}");
+            assert!(fs::read_to_string(&exe).expect("the app").contains("previous"), "{label}");
+            assert!(!data.join("pear-runtime").join(PREVIOUS).exists(), "{label}");
+            if let Some(outside) = outside {
+                assert_eq!(files(&dir.join("outside"), &data), outside, "{label}");
+            }
+            fs::remove_dir_all(&dir).expect("remove the temp dir");
+        }
+    }
+
+    #[test]
+    fn two_restarts_install_once_and_keep_the_copy_they_roll_back_to() {
+        let dir = temp_dir("two-helpers");
+        let data = dir.join("data");
+        let runtime = data.join("pear-runtime");
+        let (exe, first) = restarting(&dir, &data, "0.5.1", "sleep 0.5\nexit 1");
+        // The app holds its lock while the user restarts twice, so both helpers wait for it.
+        let app_runs = lock_instance(&data).expect("lock as the app");
+        let first = std::thread::spawn({
+            let (data, exe) = (data.clone(), exe.clone());
+            move || finish_update(&data, &exe, first)
+        });
+        let second = record(&data, &Apply { version: "0.5.1".into(), app: staged_in(&data), ..Apply::default() })
+            .expect("restart again");
+        let second = std::thread::spawn({
+            let (data, exe) = (data.clone(), exe.clone());
+            move || finish_update(&data, &exe, second)
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        drop(app_runs);
+        let first = first.join().expect("the first helper");
+        let second = second.join().expect("the second helper");
+        assert!(matches!(first, Ok(Finished::Claimed)), "{first:?}");
+        assert!(matches!(&second, Ok(Finished::RolledBack { version, .. }) if version == "0.5.1"), "{second:?}");
+        assert!(fs::read_to_string(&exe).expect("the app").contains("previous"));
+        assert_eq!(started(&dir, "update\nprevious\n"), "update\nprevious\n");
+        assert!(!runtime.join(PREVIOUS).exists());
+        fs::remove_dir_all(&dir).expect("remove the temp dir");
+    }
+
+    #[test]
+    fn a_helper_that_runs_again_after_its_install_keeps_the_copy_until_the_update_confirms() {
+        let dir = temp_dir("interrupted");
+        let data = dir.join("data");
+        let runtime = data.join("pear-runtime");
+        let (exe, attempt) = restarting(&dir, &data, VERSION, "exit 0");
+        let app = bundle_of(&exe).expect("the app bundle");
+        // The helper installed the update, and was stopped before it started it.
+        let lock = lock_instance(&data).expect("lock as the helper");
+        let installed = install(&data, app, &exe, attempt).expect("install the update");
+        drop(lock);
+        assert_eq!(installed.as_deref(), Some(VERSION));
+        // Run again, it changes and starts nothing: the copy to roll back to stays.
+        let again = finish_update(&data, &exe, attempt);
+        assert!(matches!(again, Ok(Finished::Claimed)), "{again:?}");
+        assert_eq!(started_soon(&dir), "");
+        assert!(runtime.join(PREVIOUS).join(BUNDLE_NAME).exists());
+        assert!(fs::read_to_string(&exe).expect("the app").contains("update"));
+        // The new version starts, and confirms: the copy goes.
+        engine_starts(&data, &dir.join("store"), true).expect("start the new version");
+        assert!(!runtime.join(APPLY).exists());
+        assert!(!runtime.join(PREVIOUS).exists());
+        fs::remove_dir_all(&dir).expect("remove the temp dir");
+    }
+
+    #[test]
+    fn a_helper_that_cannot_lock_the_app_starts_and_changes_nothing() {
+        let dir = temp_dir("no-lock");
+        let data = dir.join("data");
+        let (exe, attempt) = restarting(&dir, &data, "0.5.1", "exit 0");
+        // The lock cannot be opened: the app may still be quitting.
+        fs::create_dir_all(data.join("instance.lock")).expect("block the lock");
+        let finished = finish_update(&data, &exe, attempt);
+        assert!(finished.is_err(), "{finished:?}");
+        assert_eq!(started_soon(&dir), "");
+        assert!(fs::read_to_string(&exe).expect("the app").contains("previous"));
+        let update = load_json_state::<Apply>(&data.join("pear-runtime").join(APPLY)).expect("read apply.json");
+        assert!(update.is_some_and(|update| !update.installed));
+        fs::remove_dir_all(&dir).expect("remove the temp dir");
+    }
+
+    #[test]
+    fn a_helper_waits_for_the_app_to_quit_before_it_installs_or_starts_anything() {
+        let dir = temp_dir("held-lock");
+        let data = dir.join("data");
+        let apply = data.join("pear-runtime").join(APPLY);
+        let (exe, attempt) = restarting(&dir, &data, "0.5.1", &format!("rm '{}'", apply.display()));
+        let app_runs = lock_instance(&data).expect("lock as the app");
+        let helper = std::thread::spawn({
+            let (data, exe) = (data.clone(), exe.clone());
+            move || finish_update(&data, &exe, attempt)
+        });
+        assert_eq!(started_soon(&dir), "");
+        assert!(fs::read_to_string(&exe).expect("the app").contains("previous"));
+        drop(app_runs);
+        let finished = helper.join().expect("the helper");
+        assert_eq!(finished.ok(), Some(Finished::Confirmed { version: "0.5.1".into() }));
+        assert_eq!(started(&dir, "update\n"), "update\n");
+        fs::remove_dir_all(&dir).expect("remove the temp dir");
+    }
+
+    #[test]
+    fn the_helper_logs_what_happened_without_paths_or_error_text() {
+        let dir = temp_dir("log");
+        let data = dir.join("home-sentinel-31f/Library/Application Support/PearTube");
+        let log = data.join("pear-runtime/update.log");
+        let apply = data.join("pear-runtime").join(APPLY);
+        let (exe, attempt) = restarting(&dir, &data, "0.5.1", &format!("rm '{}'", apply.display()));
+        report(&data, &finish_update(&data, &exe, attempt));
+        let updated = fs::read_to_string(&log).expect("read update.log");
+        assert!(updated.contains("updated to 0.5.1"), "{updated}");
+        // A failed install: its errors name the staged bundle's path, and the system's words.
+        let (exe, attempt) = restarting(&dir, &data, "0.5.2", "exit 0");
+        fs::remove_file(staged_in(&data).join("Contents/MacOS/PearTube")).expect("remove the executable");
+        let failed = finish_update(&data, &exe, attempt);
+        assert!(failed.as_ref().is_err_and(|failure| failure.error.to_string().contains("No such file")), "{failed:?}");
+        report(&data, &failed);
+        let logged = fs::read_to_string(&log).expect("read update.log");
+        assert!(logged.contains("the update did not finish: could not check the staged update"), "{logged}");
+        for private in ["home-sentinel", "/", "No such file", "os error"] {
+            assert!(!logged.lines().any(|line| line.contains(private)), "{private}: {logged}");
+        }
+        fs::remove_dir_all(&dir).expect("remove the temp dir");
+    }
+
+    #[test]
+    fn the_new_version_marks_the_store_opened_and_confirms_its_update_as_it_starts() {
+        let dir = temp_dir("confirm");
+        let runtime = dir.join("pear-runtime");
+        let apply = runtime.join(APPLY);
+        fs::create_dir_all(runtime.join(PREVIOUS).join(BUNDLE_NAME)).expect("keep a previous bundle");
+        let staged = runtime.join("next/9.0").join(BUNDLE_NAME);
+        // A restart into another version, not installed yet: not this one's to mark or confirm.
+        let other = Apply { version: format!("{VERSION}-other"), app: staged.clone(), ..Apply::default() };
+        save_json_state(&apply, &other).expect("restart into another version");
+        check_installed(&dir).expect("start as the app was");
+        opening_store(&dir).expect("open the store");
+        assert_eq!(load_json_state::<Apply>(&apply).expect("read apply.json"), Some(other.clone()));
+        assert_eq!(confirm(&dir).expect("check the update"), None);
+        assert!(runtime.join(PREVIOUS).exists());
+        // Installed in this version's place: this version does not start, nor open the store.
+        let installed = Apply { installed: true, ..other };
+        save_json_state(&apply, &installed).expect("install another version");
+        assert!(check_installed(&dir).is_err());
+        assert!(opening_store(&dir).is_err());
+        assert_eq!(load_json_state::<Apply>(&apply).expect("read apply.json"), Some(installed));
+        let this = Apply { version: VERSION.into(), app: staged, installed: true, ..Apply::default() };
+        save_json_state(&apply, &this).expect("restart into this version");
+        check_installed(&dir).expect("start this version");
+        opening_store(&dir).expect("open the store");
+        assert_eq!(confirm(&dir).expect("confirm the update"), Some(Apply { opened: true, ..this }));
+        assert!(!apply.exists());
+        assert!(!runtime.join(PREVIOUS).exists());
+        assert_eq!(confirm(&dir).expect("nothing left to confirm"), None);
+        fs::remove_dir_all(&dir).expect("remove the temp dir");
+    }
+
+    #[test]
+    fn a_staged_update_stays_on_offer_whatever_the_updater_reports_next() {
+        let staged =
+            |version: &str| Event::Updated { version: version.into(), app: format!("/next/{version}").into() };
+        let ready = State::Failed.after(staged("0.5.1"));
+        assert!(matches!(&ready, State::Ready(update) if update.version == "0.5.1"), "{ready:?}");
+        for event in [
+            Event::Error { code: None, message: "offline".into() },
+            Event::MinverRequired { minver: "0.6.0".into() },
+            Event::Skipped { version: "0.5.2".into() },
+        ] {
+            assert_eq!(ready.clone().after(event), ready);
+        }
+        assert!(matches!(ready.after(staged("0.5.2")), State::Ready(update) if update.version == "0.5.2"));
+        // With none staged, what keeps this version shows.
+        let too_old = State::Idle.after(Event::MinverRequired { minver: "0.6.0".into() });
+        assert_eq!(too_old, State::TooOld { minver: "0.6.0".into() });
+        assert_eq!(State::Idle.after(Event::Error { code: None, message: "offline".into() }), State::Failed);
+    }
+}
+
 /// worklet/updater.js in its worklet, as the app runs it.
 #[cfg(all(test, feature = "updater"))]
 mod worklet_tests {
@@ -534,6 +1528,7 @@ mod worklet_tests {
             app: dir.join(BUNDLE_NAME),
             name: BUNDLE_NAME.into(),
             rejected: None,
+            clear: false,
             bootstrap: None,
         };
         let (updater, events) = spawn(&config).expect("start the updater worklet");
@@ -564,6 +1559,7 @@ mod worklet_tests {
             app: dir.join(BUNDLE_NAME),
             name: BUNDLE_NAME.into(),
             rejected: None,
+            clear: false,
             bootstrap: Some(published.bootstrap),
         };
         let (updater, events) = spawn(&config).expect("start the updater worklet");

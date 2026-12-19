@@ -1107,6 +1107,11 @@ pub struct CastPlayTarget {
 
 impl Worker {
     fn spawn() -> Result<Worker, String> {
+        // Before the engine opens its store: an update to this version that has not confirmed
+        // yet can no longer be rolled back onto the previous version, and a bundle swapped in
+        // for another version does not open it.
+        crate::update::opening_store(&DATA_DIR)
+            .map_err(|err| format!("checking the update before the store opens ({:?})", err.kind()))?;
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .thread_name("peartube-ipc-rt")

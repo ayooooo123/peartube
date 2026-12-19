@@ -1,7 +1,7 @@
 // Pear OTA updates for the Mac app. pear-runtime-updater follows the upgrade drive
-// and stages each newer app bundle under <dir>/pear-runtime/next; swapping it in is
-// part 2's work, not done yet. worklet/updater.js runs this in its own worklet; it is a
-// module of its own so that tests can run it under Node.
+// and stages each newer app bundle under <dir>/pear-runtime/next; the app swaps it in
+// when the user restarts (desktop/src/update.rs). worklet/updater.js runs this in its
+// own worklet; it is a module of its own so that tests can run it under Node.
 // https://github.com/holepunchto/pear-runtime-updater
 import { join } from 'node:path'
 import Corestore from 'corestore'
@@ -16,6 +16,7 @@ import { arch, platform } from 'which-runtime'
  *   { event: 'updating-progress', bytes } bytes of the new bundle downloaded so far
  *   { event: 'updated', version, app }    `app` is the new bundle, staged to swap in
  *   { event: 'minver-required', minver }  this version is too old to update in place
+ *   { event: 'cleared' }                  `clear` cleared the files of every version
  *   { event: 'error', code, message }  `code` is the error's code, if it has one
  * The updater keeps its own Corestore at `store`, joins a client-only swarm, and stages
  * bundles under <dir>/pear-runtime. If it cannot start, it closes what it opened and throws.
@@ -27,11 +28,12 @@ import { arch, platform } from 'which-runtime'
  * @param {string} opts.app the running app bundle
  * @param {string} opts.name the bundle's name in the drive: by-arch/<host>/app/<name>
  * @param {string} [opts.rejected] a version that failed to start on this machine
+ * @param {boolean} [opts.clear] the app just updated: clear the files of every version
  * @param {Array<string|{host: string, port: number}>} [opts.bootstrap] DHT bootstrap nodes, for tests
  * @param {(event: object) => void} emit
  */
 export async function startUpdater(
-  { dir, store: storage, upgrade, version, app, name, rejected, bootstrap },
+  { dir, store: storage, upgrade, version, app, name, rejected, clear, bootstrap },
   emit
 ) {
   const store = new Corestore(storage)
@@ -70,6 +72,24 @@ export async function startUpdater(
     )
 
     await updater.ready()
+    // The app confirmed its first start on this version: until the next update, no version
+    // here is read again. Clear the files of every version from the updater's drive, which
+    // is all this Corestore holds (Library/Caches/PearTube/pear-runtime/corestore): no file
+    // of the app, the engine's store or the user goes. The cost: the next update downloads
+    // its whole bundle again, not only what changed. Before the swarm joins, so that no
+    // download runs while it clears; clearAll reads nothing, so it waits for no peer.
+    if (clear) {
+      try {
+        await updater.drive.clearAll()
+        emit({ event: 'cleared' })
+      } catch (err) {
+        emit({
+          event: 'error',
+          code: codeOf(err),
+          message: `clearing old versions: ${err.message}`
+        })
+      }
+    }
     swarm = new Hyperswarm({ keyPair: await store.createKeyPair('pear-runtime'), bootstrap })
     swarm.on('connection', (connection) => store.replicate(connection))
     swarm.join(updater.drive.discoveryKey, { client: true, server: false })

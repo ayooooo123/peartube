@@ -1229,6 +1229,336 @@ test('a mirror whose copy across file systems stops after the move lists the fil
   )
 })
 
+// Links every file of `from` into `to`, in the same folders: each file keeps its inode, so the identity in a plan
+// (`dev:ino`) holds in the copy as it does after a real stop. Every later write replaces a file by a rename or adds
+// one, so the files in `to` keep the bytes of the moment they were linked.
+function linkTree(from, to) {
+  mkdirSync(to, { recursive: true })
+  for (const e of readdirSync(from, { withFileTypes: true })) {
+    if (e.isDirectory()) linkTree(join(from, e.name), join(to, e.name))
+    else fs.linkSync(join(from, e.name), join(to, e.name))
+  }
+}
+
+// The first placement of a clip (`mode`: a rename or a move across file systems) stops at `stopAt`; a restart
+// finishes it. Answers the first rule it breaks, or null.
+async function clipCell(mode, stopAt) {
+  const root = mkdtempSync(join(tmpdir(), 'pt-slsk-clip-stop-'))
+  const storage = join(root, 'storage')
+  const stopped = join(root, 'stopped')
+  const staging = join(storage, 'staging')
+  const jobsFile = join(storage, 'soulseek-jobs.json')
+  const rename = fs.renameSync
+  const rm = fs.rmSync
+  const fsync = fs.fsyncSync
+  const clip = track(67)
+  const peerName = 'Music\\Artist - Album\\Clip.flac'
+  const served = () => new Map([[peerName, [clip]]])
+  const moving =
+    mode === 'copy'
+      ? (from, to, partDir) => moveIntoPlace(from, to, partDir, crossDeviceRename)
+      : undefined
+  try {
+    mkdirSync(storage)
+    // The process stops at `stopAt`: the files stay as they are at that moment.
+    let taken = false
+    let moved = false
+    let recorded = false
+    let part
+    const take = (at) => {
+      if (at !== stopAt || taken) return
+      taken = true
+      linkTree(storage, stopped)
+    }
+    const stopping = (from, to, partDir) => {
+      part = join(partDir, 'part')
+      if (moving) moving(from, to, partDir)
+      else renameSync(from, to)
+      moved = true
+      take('after the move')
+    }
+    fs.rmSync = (path, ...rest) => {
+      rm(path, ...rest)
+      if (
+        basename(String(path)) === 'into' &&
+        basename(dirname(String(path))).startsWith('.slsk-part-')
+      )
+        take('after the note removal')
+    }
+    fs.fsyncSync = (fd) => {
+      fsync(fd)
+      if (part && existsSync(part) && fs.statSync(part).ino === fs.fstatSync(fd).ino)
+        take('after the fsync')
+    }
+    fs.renameSync = (from, to) => {
+      rename(from, to)
+      // The album folder gets an empty list before the move.
+      if (basename(String(to)) === MIRRORED_LIST) return moved && take('after the list')
+      if (String(to).endsWith('.flac.json')) return take('after the sidecar')
+      if (to !== jobsFile) return
+      const entry = JSON.parse(readFileSync(to, 'utf8')).jobs[0]
+      if (!recorded && entry?.partDir) {
+        recorded = true
+        take('after the record')
+      } else if (moved && !entry?.placing) take('after the last save')
+    }
+    syncBuiltinESMExports()
+    const first = plugin(storage, { served: served(), move: stopping })
+    await first.mirror({
+      username: 'peer',
+      title: 'Artist - Clip',
+      id: 'yt:clip1',
+      wait: true,
+      files: [{ filename: peerName, size: clip.length }]
+    })
+    await first.stop()
+    fs.renameSync = rename
+    fs.rmSync = rm
+    fs.fsyncSync = fsync
+    syncBuiltinESMExports()
+    assert.ok(taken, `the placement reached "${stopAt}"`)
+    rmSync(storage, { recursive: true, force: true })
+    renameSync(stopped, storage)
+
+    await plugin(storage, { served: served(), move: moving }).stop()
+    const albums = readdirSync(staging).filter((n) => !n.startsWith('.'))
+    assert.equal(albums.length, 1, 'one album folder')
+    const album = join(staging, albums[0])
+    assert.deepEqual(
+      readdirSync(album).filter((n) => n.endsWith('.flac')),
+      ['Clip.flac'],
+      `the clip is placed once: ${readdirSync(album)}`
+    )
+    assert.equal(shaAt(join(album, 'Clip.flac')), sha(clip), 'the clip is placed whole')
+    assert.deepEqual(
+      readJson(join(album, 'Clip.flac.json')),
+      { id: 'yt:clip1', title: 'Artist - Clip' },
+      'the clip keeps its id and title'
+    )
+    assert.deepEqual(
+      readJson(join(album, MIRRORED_LIST)) ?? [],
+      ['Clip.flac'],
+      'the clip is on the list of mirrored files'
+    )
+    assert.deepEqual(
+      readdirSync(staging).filter((n) => n.startsWith('.slsk-part-')),
+      [],
+      'no temp folder is left'
+    )
+    const saved = readJson(jobsFile).jobs[0]
+    assert.deepEqual(
+      [saved.placing, saved.partDir],
+      [undefined, undefined],
+      'the plan and the temp folder record are done'
+    )
+    return null
+  } catch (err) {
+    return String(err?.message ?? err).split('\n')[0]
+  } finally {
+    fs.renameSync = rename
+    fs.rmSync = rm
+    fs.fsyncSync = fsync
+    syncBuiltinESMExports()
+    rmSync(root, { recursive: true, force: true })
+  }
+}
+
+// A clip's first placement stops at each of its steps, with a rename and with a move across file systems: the restart
+// places the clip once, on the list of mirrored files, with the id and title of its sidecar. A stop after the note of
+// a copy went, before its sidecar was written, left a clip that the restart could not find (the download gone, a new
+// inode), and the import named it by its file name.
+test('a clip whose first placement stops at any step keeps its id and title after a restart', async () => {
+  const stops = {
+    rename: [
+      'after the record',
+      'after the move',
+      'after the sidecar',
+      'after the list',
+      'after the note removal',
+      'after the last save'
+    ],
+    copy: [
+      'after the record',
+      'after the fsync',
+      'after the move',
+      'after the sidecar',
+      'after the list',
+      'after the note removal',
+      'after the last save'
+    ]
+  }
+  const failed = []
+  for (const [mode, list] of Object.entries(stops))
+    for (const stopAt of list) {
+      const broken = await clipCell(mode, stopAt)
+      if (broken) failed.push(`${mode} / ${stopAt}: ${broken}`)
+    }
+  assert.deepEqual(failed, [], 'every stop keeps the clip')
+})
+
+// A restart's recovery (`mode`: a rename or a move across file systems) finds another program's file at the planned
+// name, so it moves the download to a numbered name, and stops at `stopAt`; the next start finishes it. Answers the
+// first rule it breaks, or null.
+async function numberedCell(mode, stopAt) {
+  const root = mkdtempSync(join(tmpdir(), 'pt-slsk-numbered-stop-'))
+  const storage = join(root, 'storage')
+  const stopped = join(root, 'stopped')
+  const watch = join(storage, 'watch')
+  const album = join(watch, 'Artist', 'Album')
+  const jobsFile = join(storage, 'soulseek-jobs.json')
+  const rename = fs.renameSync
+  const rm = fs.rmSync
+  const fsync = fs.fsyncSync
+  const full = track(89)
+  const theirs = Buffer.from('a file of another program')
+  const moving =
+    mode === 'copy'
+      ? (from, to, partDir) => moveIntoPlace(from, to, partDir, crossDeviceRename)
+      : undefined
+  try {
+    mkdirSync(album, { recursive: true })
+    writeFileSync(join(album, '01 - One.flac'), theirs)
+    const job = jobFixture(storage, {
+      id: 'cell',
+      files: { '01 - One.flac': full },
+      placing: [
+        {
+          from: '01 - One.flac',
+          to: join('Artist', 'Album', '01 - One.flac'),
+          root: resolve(watch)
+        }
+      ]
+    })
+    writeJobs(storage, [job.entry])
+    // The process stops at `stopAt`: the files stay as they are at that moment.
+    let taken = false
+    let moved = false
+    let recorded = false
+    let named = false
+    let part
+    const take = (at) => {
+      if (at !== stopAt || taken) return
+      taken = true
+      linkTree(storage, stopped)
+    }
+    const stopping = (from, to, partDir) => {
+      part = join(partDir, 'part')
+      if (moving) moving(from, to, partDir)
+      else renameSync(from, to)
+      moved = true
+      take('after the move')
+    }
+    fs.rmSync = (path, ...rest) => {
+      rm(path, ...rest)
+      if (
+        basename(String(path)) === 'into' &&
+        basename(dirname(String(path))).startsWith('.slsk-part-')
+      )
+        take('after the note removal')
+    }
+    fs.fsyncSync = (fd) => {
+      fsync(fd)
+      if (part && existsSync(part) && fs.statSync(part).ino === fs.fstatSync(fd).ino)
+        take('after the fsync')
+    }
+    fs.renameSync = (from, to) => {
+      rename(from, to)
+      if (basename(String(to)) === MIRRORED_LIST) return moved && take('after the list')
+      if (to !== jobsFile) return
+      const entry = JSON.parse(readFileSync(to, 'utf8')).jobs.find((j) => j.id === 'cell')
+      if (!recorded && entry?.partDir) {
+        recorded = true
+        take('after the record')
+      } else if (!named && !moved && entry?.placing?.[0]?.to?.endsWith('(2).flac')) {
+        named = true
+        take('after the name save')
+      } else if (moved && !entry?.placing) take('after the last save')
+    }
+    syncBuiltinESMExports()
+    await plugin(storage, { stagingRoot: watch, move: stopping }).stop()
+    fs.renameSync = rename
+    fs.rmSync = rm
+    fs.fsyncSync = fsync
+    syncBuiltinESMExports()
+    assert.ok(taken, `the placement reached "${stopAt}"`)
+    rmSync(storage, { recursive: true, force: true })
+    renameSync(stopped, storage)
+
+    await plugin(storage, { stagingRoot: watch, move: moving }).stop()
+    assert.deepEqual(
+      readFileSync(join(album, '01 - One.flac')),
+      theirs,
+      'their file keeps its bytes'
+    )
+    assert.deepEqual(
+      readdirSync(album)
+        .filter((n) => n.endsWith('.flac'))
+        .sort(),
+      ['01 - One (2).flac', '01 - One.flac'],
+      'the track is placed once, at the numbered name'
+    )
+    assert.equal(shaAt(join(album, '01 - One (2).flac')), sha(full), 'the track is placed whole')
+    assert.deepEqual(
+      readJson(join(album, MIRRORED_LIST)) ?? [],
+      ['01 - One (2).flac'],
+      'the track, and not their file, is on the list of mirrored files'
+    )
+    assert.deepEqual(
+      readdirSync(watch).filter((n) => n.startsWith('.slsk-part-')),
+      [],
+      'no temp folder is left'
+    )
+    assert.equal(existsSync(job.workDir), false, 'the download folder is gone')
+    const saved = readJson(jobsFile).jobs.find((j) => j.id === 'cell')
+    assert.deepEqual(
+      [saved?.placing, saved?.partDir],
+      [undefined, undefined],
+      'the plan and the temp folder record are done'
+    )
+    return null
+  } catch (err) {
+    return String(err?.message ?? err).split('\n')[0]
+  } finally {
+    fs.renameSync = rename
+    fs.rmSync = rm
+    fs.fsyncSync = fsync
+    syncBuiltinESMExports()
+    rmSync(root, { recursive: true, force: true })
+  }
+}
+
+// A restart's recovery that moves a download to a numbered name, because another program's file has the planned name,
+// stops at each of its steps, with a rename and with a move across file systems: the next start places the track
+// once, at the numbered name, and lists it. The numbered name goes into the plan before the move: before, a stop after
+// the rename left a plan that named the other file, so the next start skipped the track and never listed it.
+test('a recovery that moves a file to a numbered name and stops at any step lists it after a restart', async () => {
+  const stops = {
+    rename: [
+      'after the record',
+      'after the name save',
+      'after the move',
+      'after the list',
+      'after the last save'
+    ],
+    copy: [
+      'after the record',
+      'after the name save',
+      'after the fsync',
+      'after the move',
+      'after the list',
+      'after the note removal',
+      'after the last save'
+    ]
+  }
+  const failed = []
+  for (const [mode, list] of Object.entries(stops))
+    for (const stopAt of list) {
+      const broken = await numberedCell(mode, stopAt)
+      if (broken) failed.push(`${mode} / ${stopAt}: ${broken}`)
+    }
+  assert.deepEqual(failed, [], 'every stop lists the track')
+})
+
 test('a free name is not beside a sidecar of another program, at the given name or a numbered one', (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'pt-slsk-free-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
@@ -1443,7 +1773,10 @@ test('a mirror with no free name fails before it moves a file, and keeps every d
 // (I2) nothing lands outside the plan's import folder: nothing in the fallback folder, nothing in an empty mount, and no
 //      folder made where an offline drive was;
 // (I3) until the track is placed, the job, its plan and its download stay;
-// (I4) once the drive is back, the track is placed once and no part copy is left.
+// (I4) once the drive is back, the track is placed once and no part copy is left; a clip keeps the id and title of its
+//      sidecar.
+// Each row places an album track, and a clip; only a clip has a sidecar, so 'after the sidecar' is a step of a clip's
+// placement.
 // A plan saved before plans named their import folder (`legacy`) places into the folder of the start that recovers it.
 // If the stop came before that folder was saved, the next start, with the drive offline, falls back and places there.
 // The moves are a rename (one file system) or a move across file systems (`moveIntoPlace`: a copy into the temp
@@ -1457,6 +1790,7 @@ const STOPS = {
     'before the copy',
     'mid-copy',
     'after the move',
+    'after the sidecar',
     'after the list',
     'after the note removal',
     'before the last save',
@@ -1471,6 +1805,7 @@ const STOPS = {
     'source removal fails',
     'source removal keeps failing',
     'after the move',
+    'after the sidecar',
     'after the list',
     'after the note removal',
     'before the last save',
@@ -1485,8 +1820,11 @@ const DRIVES = [
   'legacy'
 ]
 
-// Runs one cell; answers the first rule it breaks, or null.
-async function placementCell(kind, mode, stopAt, drive) {
+// The sidecar of a clip: its id and title, which the import reads.
+const CLIP_SIDECAR = JSON.stringify({ id: 'yt:clip1', title: 'Artist - Clip' })
+
+// Runs one cell (`clip`: the plan places a clip, with its sidecar); answers the first rule it breaks, or null.
+async function placementCell(kind, mode, stopAt, drive, clip) {
   const storage = mkdtempSync(join(tmpdir(), 'pt-slsk-matrix-'))
   const watch = join(storage, 'watch')
   const offline = join(storage, 'watch-offline')
@@ -1509,7 +1847,8 @@ async function placementCell(kind, mode, stopAt, drive) {
         {
           from: '01 - One.flac',
           to: join('Artist', 'Album', '01 - One.flac'),
-          ...(legacy ? {} : { root: resolve(watch) })
+          ...(legacy ? {} : { root: resolve(watch) }),
+          ...(clip ? { sidecar: CLIP_SIDECAR } : {})
         }
       ]
     })
@@ -1587,6 +1926,10 @@ async function placementCell(kind, mode, stopAt, drive) {
       if (basename(String(to)) === MIRRORED_LIST) {
         rename(from, to)
         return take('after the list')
+      }
+      if (String(to).endsWith('.flac.json')) {
+        rename(from, to)
+        return take('after the sidecar')
       }
       if (to !== jobsFile) return rename(from, to)
       const entry = JSON.parse(readFileSync(from, 'utf8')).jobs.find((j) => j.id === 'cell')
@@ -1706,9 +2049,11 @@ async function placementCell(kind, mode, stopAt, drive) {
           )
           // The snapshot copies every file, so no file keeps its inode: after a rename, only the plan's identity
           // (`dev:ino`) proves which file at the planned name is the download, and that proof cannot hold across
-          // the snapshot. 'a restart that stops after a rename lists the file that it moved' covers that stop.
+          // the snapshot. 'a restart that stops after a rename lists the file that it moved' covers that stop; 'a clip whose
+          // first placement stops at any step keeps its id and title after a restart' stops after a rename and its sidecar
+          // with the inodes kept.
           const album = join(home === watch ? disk : staging, 'Artist', 'Album')
-          if (mode === 'copy' || stopAt !== 'after the move')
+          if (mode === 'copy' || (stopAt !== 'after the move' && stopAt !== 'after the sidecar')) {
             assert.deepEqual(
               existsSync(join(album, MIRRORED_LIST))
                 ? JSON.parse(readFileSync(join(album, MIRRORED_LIST), 'utf8'))
@@ -1716,6 +2061,13 @@ async function placementCell(kind, mode, stopAt, drive) {
               ['01 - One.flac'],
               `${phase}: I4 the track is on the list of mirrored files`
             )
+            if (clip)
+              assert.deepEqual(
+                readJson(join(album, '01 - One.flac.json')),
+                JSON.parse(CLIP_SIDECAR),
+                `${phase}: I4 the clip keeps its id and title`
+              )
+          }
           assert.equal(saved?.placing, undefined, `${phase}: I4 the plan is done`)
           assert.equal(saved?.partDir, undefined, `${phase}: I4 the temp folder record is done`)
         }
@@ -1754,6 +2106,15 @@ async function placementCell(kind, mode, stopAt, drive) {
   }
 }
 
+// The JSON in `path`; undefined when it is not there or not JSON.
+function readJson(path) {
+  try {
+    return JSON.parse(readFileSync(path, 'utf8'))
+  } catch {
+    return undefined
+  }
+}
+
 function readable(dir) {
   try {
     readdirSync(dir)
@@ -1766,19 +2127,27 @@ function readable(dir) {
 test('a placement that stops at any step keeps the placement rules in every state of the drive', async (t) => {
   const failed = []
   t.diagnostic(
-    `${'placement'.padEnd(10)}${'move'.padEnd(8)}${'stop'.padEnd(26)}${DRIVES.map((d) => d.padEnd(12)).join('')}`
+    `${'placement'.padEnd(10)}${'item'.padEnd(7)}${'move'.padEnd(8)}${'stop'.padEnd(26)}${DRIVES.map((d) => d.padEnd(12)).join('')}`
   )
   const rows = ['restart', 'dismissal'].flatMap((kind) =>
-    Object.entries(STOPS).flatMap(([mode, stops]) => stops.map((stopAt) => [kind, mode, stopAt]))
+    ['track', 'clip'].flatMap((item) =>
+      Object.entries(STOPS).flatMap(([mode, stops]) =>
+        stops
+          .filter((stopAt) => item === 'clip' || stopAt !== 'after the sidecar')
+          .map((stopAt) => [kind, item, mode, stopAt])
+      )
+    )
   )
-  for (const [kind, mode, stopAt] of rows) {
+  for (const [kind, item, mode, stopAt] of rows) {
     const row = []
     for (const drive of DRIVES) {
-      const broken = await placementCell(kind, mode, stopAt, drive)
+      const broken = await placementCell(kind, mode, stopAt, drive, item === 'clip')
       row.push((broken ? 'FAIL' : 'pass').padEnd(12))
-      if (broken) failed.push(`${kind} / ${mode} / ${stopAt} / ${drive}: ${broken}`)
+      if (broken) failed.push(`${kind} / ${item} / ${mode} / ${stopAt} / ${drive}: ${broken}`)
     }
-    t.diagnostic(`${kind.padEnd(10)}${mode.padEnd(8)}${stopAt.padEnd(26)}${row.join('')}`)
+    t.diagnostic(
+      `${kind.padEnd(10)}${item.padEnd(7)}${mode.padEnd(8)}${stopAt.padEnd(26)}${row.join('')}`
+    )
   }
   assert.deepEqual(failed, [], 'every cell keeps the rules')
 })

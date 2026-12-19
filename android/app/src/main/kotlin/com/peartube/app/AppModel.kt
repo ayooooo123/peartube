@@ -13062,6 +13062,15 @@ object CreatorsShelfLogic {
         return if (keptParams.isEmpty()) basePart else "$basePart?${keptParams.joinToString("&")}"
     }
 
+    /** The source of videos from followed PearTube channels; no external platform chip selects it. */
+    const val PEARTUBE_SOURCE = "peartube"
+
+    /** Whether a Feed item from [source] shows under the platform chip [sourceFilter] ("" is All). */
+    fun matchesPlatform(source: String, sourceFilter: String): Boolean {
+        val filter = sourceFilter.trim()
+        return filter.isEmpty() || source.trim().equals(filter, ignoreCase = true)
+    }
+
     fun isPlayableCard(item: DiscoverItem, allowAudioOnly: Boolean = false): Boolean =
         item.url.isNotBlank() && item.title.isNotBlank() && (allowAudioOnly || !item.audioOnly)
 
@@ -13205,11 +13214,8 @@ object CreatorsShelfLogic {
         val cleanTopic = topicFilter.trim().lowercase(Locale.ROOT)
         val allowAudioOnly = cleanSource == "soundcloud"
 
-        fun matchesFilter(item: DiscoverItem): Boolean {
-            if (!isPlayableCard(item, allowAudioOnly = allowAudioOnly)) return false
-            if (cleanSource.isNotEmpty() && !item.source.equals(cleanSource, ignoreCase = true)) return false
-            return true
-        }
+        fun matchesFilter(item: DiscoverItem): Boolean =
+            isPlayableCard(item, allowAudioOnly = allowAudioOnly) && matchesPlatform(item.source, cleanSource)
 
         val followedDedup = LinkedHashMap<String, DiscoverItem>()
         followedFeedItems

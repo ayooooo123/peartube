@@ -92,6 +92,7 @@ import com.peartube.app.CinemaDiscoverItem
 import com.peartube.app.CinemaEpisodeMeta
 import com.peartube.app.CinemaTitleMeta
 import com.peartube.app.CreatorSuggestion
+import com.peartube.app.CreatorsFeedBundle
 import com.peartube.app.CreatorsShelfLogic
 import com.peartube.app.CreatorsVideoShelf
 import com.peartube.app.DiscoverCreator
@@ -767,6 +768,26 @@ fun WatchScreen(
     }
 }
 
+/** What Creators › Feed shows under the selected platform chip; every section passes the same filter. */
+internal data class CreatorsFeedView(
+    val videoChannels: List<PorchPersonRow>,
+    val recommended: List<DiscoverItem>,
+    val shelves: List<CreatorsVideoShelf>,
+) {
+    /** Sections from the creator platforms (followed feeds and their shelves). */
+    val hasExternal: Boolean get() = recommended.isNotEmpty() || shelves.isNotEmpty()
+    /** Nothing is shown, so the Feed shows its empty state. */
+    val isEmpty: Boolean get() = videoChannels.isEmpty() && !hasExternal
+}
+
+/** [bundle] is already scoped to [sourceFilter]; followed PearTube channels pass the same platform check. */
+internal fun creatorsFeedView(videoChannels: List<PorchPersonRow>, bundle: CreatorsFeedBundle, sourceFilter: String) =
+    CreatorsFeedView(
+        videoChannels = if (CreatorsShelfLogic.matchesPlatform(CreatorsShelfLogic.PEARTUBE_SOURCE, sourceFilter)) videoChannels else emptyList(),
+        recommended = bundle.recommended,
+        shelves = bundle.shelves,
+    )
+
 /** Creators › Feed: new videos from followed channels, recommended channels and the Follow dialog. */
 @Composable
 fun CreatorsFeed(
@@ -1109,8 +1130,9 @@ private fun WatchCreatorsBrowser(
         )
     }
 
-    val isRefreshing = (loading || shelvesLoading) && (bundle.recommended.isNotEmpty() || bundle.shelves.isNotEmpty())
-    val showSkeleton = (loading || shelvesLoading) && bundle.recommended.isEmpty() && bundle.shelves.isEmpty()
+    val feed = remember(videoChannels, bundle, sourceFilter) { creatorsFeedView(videoChannels, bundle, sourceFilter) }
+    val isRefreshing = (loading || shelvesLoading) && feed.hasExternal
+    val showSkeleton = (loading || shelvesLoading) && !feed.hasExternal
 
     PullToRefreshBox(
         isRefreshing = isRefreshing,
@@ -1322,10 +1344,10 @@ private fun WatchCreatorsBrowser(
             }
 
             // The latest item from each followed channel whose newest drop is a video (Home's porch on main).
-            if (videoChannels.isNotEmpty()) {
+            if (feed.videoChannels.isNotEmpty()) {
                 item(key = "watch-creators-latest") {
                     ThePorchSection(
-                        rows = videoChannels,
+                        rows = feed.videoChannels,
                         expanded = showAllVideoChannels,
                         onToggleExpanded = { showAllVideoChannels = !showAllVideoChannels },
                         onOpenAlbum = {},
@@ -1388,7 +1410,7 @@ private fun WatchCreatorsBrowser(
             }
 
             // Error + Retry card if initial HRPC browse failed with nothing cached
-            if (!showSkeleton && shelvesError != null && bundle.recommended.isEmpty() && bundle.shelves.isEmpty()) {
+            if (!showSkeleton && shelvesError != null && !feed.hasExternal) {
                 item(key = "watch-creators-error") {
                     Column(
                         modifier = Modifier
@@ -1427,7 +1449,7 @@ private fun WatchCreatorsBrowser(
             }
 
             // Empty state when private routing is on and user follows 0 creators (or filtered empty)
-            if (!showSkeleton && shelvesError == null && bundle.recommended.isEmpty() && bundle.shelves.isEmpty()) {
+            if (!showSkeleton && shelvesError == null && feed.isEmpty) {
                 item(key = "watch-creators-empty") {
                     Column(
                         modifier = Modifier
@@ -1484,7 +1506,7 @@ private fun WatchCreatorsBrowser(
             }
 
             // 3. Recommended Videos Feed (YouTube / Rumble style full-width 16:9 cards)
-            if (bundle.recommended.isNotEmpty()) {
+            if (feed.recommended.isNotEmpty()) {
                 val recTitle = when {
                     topicFilter.isNotEmpty() -> {
                         val tLabel = CreatorsShelfLogic.TOPIC_CHIPS
@@ -1500,7 +1522,7 @@ private fun WatchCreatorsBrowser(
                     SectionHeader(title = recTitle, horizontalPadding = 16.dp)
                 }
                 items(
-                    items = bundle.recommended,
+                    items = feed.recommended,
                     key = { "wrec-${CreatorsShelfLogic.canonicalVideoKey(it).ifBlank { it.id }}" },
                 ) { item ->
                     WatchCreatorRecommendedCard(
@@ -1519,9 +1541,9 @@ private fun WatchCreatorsBrowser(
             }
 
             // 4. Horizontal Video Shelves by Platform & Topic
-            if (bundle.shelves.isNotEmpty()) {
+            if (feed.shelves.isNotEmpty()) {
                 items(
-                    items = bundle.shelves,
+                    items = feed.shelves,
                     key = { "wshelf-${it.id}" },
                 ) { shelf ->
                     WatchCreatorVideoShelfRow(

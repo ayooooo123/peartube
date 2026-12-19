@@ -2228,6 +2228,7 @@ const ROOM_KEY = 'peartube-room'
 let tab = 'home'
 let placeArg = ''
 let cameFrom = ''
+let savedListenDetail = false
 function lastRoom () {
   let last = ''
   try { last = localStorage.getItem(ROOM_KEY) || '' } catch {}
@@ -2275,9 +2276,23 @@ function goPlace (hash, then) {
 }
 function showTab () {
   const place = readPlace()
+  const fromSavedListen = savedMusicView()
   cameFrom = tab
   tab = place.name
+  // At hashchange history.state already belongs to the destination. Carry
+  // the previous detail's origin separately for album ↔ artist links.
+  if (tab === 'album' || tab === 'artist') {
+    savedListenDetail = history.state?.savedListen ?? fromSavedListen
+    if (history.state?.savedListen == null) history.replaceState({ ...history.state, savedListen: savedListenDetail }, '')
+  } else savedListenDetail = false
   placeArg = place.arg
+  if (tab === 'watch') {
+    watchSaved = history.state?.savedWatch ?? watchSaved
+    if (history.state?.savedWatch == null) history.replaceState({ ...history.state, savedWatch: watchSaved }, '')
+  }
+  if (tab === 'title' && history.state?.savedWatch == null) {
+    history.replaceState({ ...history.state, savedWatch: cameFrom === 'watch' && watchSaved }, '')
+  }
   // #tv (the TV page before the TVs became a dialog) names the room it shows, so Back and a reload come back to it.
   if (place.tvs) history.replaceState(history.state, '', '#' + tab)
   const room = DETAIL_ROOM[tab] || PAGE_ROOM[tab] || tab
@@ -2506,6 +2521,7 @@ async function refresh () {
     ])
     if (generation !== S.likedGeneration || S.restoringLibrary) return
     Object.assign(S, { status: st, sources: src, entries: ent.results || [], jobs: jb.jobs || [], jobsAsked: asked, plugins: pl.plugins || [], offline: false })
+    if (videoQueue.length) updateVideoQueueControls()
     if (typeof recordNetSample === 'function') recordNetSample(st)
     if (set) S.settings = set
     if (ident) S.identity = ident
@@ -2825,6 +2841,33 @@ function renderJobs () {
 // numbered from the id, since their titles are usually just the show's name.
 // A replica that has every block holds the file as fully as its owner does.
 const saved = e => e.local || e.cachedBytes >= e.size
+// What this relay holds of one file: an owned file reports its whole size, a mirrored or pinned one what is on disk,
+// plus the other copies of that file the listing folded into the entry (copyBytes: a film that failed over to a
+// second publisher's copy holds bytes of both).
+const heldBytes = e => Math.min(Number(e.cachedBytes) || 0, Number(e.size) || 0) + (Number(e.copyBytes) || 0)
+// A row holds its own file and the other copies merged into it (an album track saved from two releases).
+const rowHeldBytes = i => heldBytes(i.e) + (i.alts || []).reduce((n, a) => n + heldBytes(a), 0)
+// "Saved here" keeps every title with any of its bytes on this relay, in any copy of any row: a series with one
+// saved episode and a film still downloading both stay. Kept adds up those same bytes, so the filter lists
+// everything the total counts, and whatever no title points to (a removed title's core, blocks outside any file) is
+// named apart instead of hiding inside it.
+const heldHere = t => t.items.some(i => rowHeldBytes(i) > 0)
+// Rows not wholly saved that still hold bytes here in some copy: the tile reads "Partly saved", not "On the network".
+const partlyHere = rows => rows.some(i => !saved(i.e) && rowHeldBytes(i) > 0)
+function keptBytes (st, entries) {
+  const total = (Number(st.blobBytes) || 0) + (Number(st.pinnedBytes) || 0) + (Number(st.cachedBytes) || 0)
+  let listed = 0
+  for (const e of entries) listed += e.listedBytes ?? heldBytes(e)
+  const unlisted = Math.max(0, total - listed)
+  return { total, unlisted }
+}
+function keptText (st, entries) {
+  const k = keptBytes(st, entries)
+  const maxB = Number(st.cacheMaxBytes) || 0
+  return 'Kept ' + size(k.total) +
+    (maxB > 0 ? ' · cache ' + size(Number(st.cachedBytes) || 0) + ' of ' + size(maxB) : '') +
+    (k.unlisted ? ' · ' + size(k.unlisted) + ' in no title' : '')
+}
 const playable = e => Boolean(e?.streamUrl && !e.locked)
 const readableHere = e => playable(e) && !e.private && saved(e)
 const where = e => saved(e) ? 'Saved here' : e.cachedBytes ? 'Partly saved' : 'On the network'
@@ -2861,7 +2904,7 @@ function buildTiles () {
     if (t.kind === 'album') continue
     t.items.sort((a, b) => (a.season - b.season) || (a.episode - b.episode) || (b.e.size - a.e.size))
     t.saved = t.items.filter(i => saved(i.e)).length
-    t.partial = t.items.some(i => !saved(i.e) && i.e.cachedBytes)
+    t.partial = partlyHere(t.items)
   }
   for (const t of mergeAlbums(tiles)) tiles.set(t.key, t)
   return [...tiles.values()].sort((a, b) => (a.album || a.title).localeCompare(b.album || b.title) || a.title.localeCompare(b.title))
@@ -2930,7 +2973,7 @@ function mergeAlbums (tiles) {
       keys: parts.flatMap(p => p.items.map(i => i.e.key)),
       items: rows,
       saved: rows.filter(i => saved(i.e)).length,
-      partial: rows.some(i => !saved(i.e) && i.e.cachedBytes),
+      partial: partlyHere(rows),
       seed: sleeveHash(fold(artist) + '\\n' + fold(album))
     }
   })
@@ -3101,7 +3144,7 @@ const copyQuality = (e, d) => isYt(e) ? YT_LABEL : isSc(e) ? SC_LABEL : shortQua
 const hasYt = t => t.items.some(i => isYt(i.e) || (i.alts || []).some(isYt))
 const allYt = t => t.items.every(i => isYt(i.e) && !(i.alts || []).some(a => !isYt(a)))
 function toggleAlbum (t) {
-  if (tileOf(queue[queueIndex])?.key === t.key) musicToggle()
+  if (tileOf(queue[queueIndex])?.key === t.key && canToggleMusic()) musicToggle('selection')
   else startQueue(albumTracks(t), null, t.title)
 }
 // One card: the album's own cover, its name and who made it. The same card stands in the Listen grid, in a Home
@@ -4986,13 +5029,23 @@ function renderWatchChannels (all) {
   return [onNow, h('div', { class: 'guide', role: 'group', 'aria-label': 'Guide', tabindex: '0' },
     h('div', { class: 'guide-in' }, timesRow, ...guideRows, h('span', { class: 'guide-now', style: 'left:' + nowLeft + 'px' })))]
 }
+// Selection and queues use held rows. Leave the original tile intact for
+// availability, version counts and the partial-save badge.
+function savedWatchView () {
+  return tab === 'watch' ? watchSaved : tab === 'title' && history.state?.savedWatch === true
+}
+function watchCandidates (t, selected = null) {
+  // Keep the explicit Sources choice, but filter every other version before
+  // the show queue chooses one file per episode.
+  return savedWatchView() ? { ...t, items: t.items.filter(i => i === selected || rowHeldBytes(i) > 0) } : t
+}
 function renderWatchHero (all, keep) {
   const box = $('watchHero')
   const first = keep[0] || null
   const feat = first ? first.t : all.find(t => t.saved === t.items.length) || all[0]
   if (!feat) { box.hidden = true; box.replaceChildren(); return }
   box.hidden = false
-  const up = first ? { i: first.i } : nextUp(feat)
+  const up = first ? { i: first.i } : nextUp(watchCandidates(feat))
   const savedHere = feat.saved === feat.items.length
   const sub = first ? [feat.kind === 'show' && first.i.season ? epWords(first.i) : '', timeLeft(first.w.dur - first.w.at)].filter(Boolean).join(' · ') : tileLine(feat)
   const acts = [
@@ -5013,15 +5066,15 @@ function renderWatchHero (all, keep) {
 function renderLibrary (force) {
   const tiles = libraryTiles()
   const every = tiles.filter(t => t.kind !== 'album')
-  const all = watchSaved ? every.filter(t => t.saved === t.items.length) : every
+  const all = watchSaved ? every.filter(heldHere) : every
   const mode = watchMode()
   const kind = libKind()
   const list = all.filter(t => kind === 'all' || t.kind === kind)
-  const keep = mode === 'rows' && kind === 'all' ? resumeTiles(all) : []
+  const keep = mode === 'rows' && kind === 'all' ? resumeTiles(watchSaved ? all.map(watchCandidates) : all) : []
   // Progress polls arrive every few seconds; redraw only when what the room shows has changed.
   const signature = [mode, kind, libShown, watchSaved, tonightPickKey, S.offline, S.loaded, needsToken, tiles.length - every.length,
     ...keep.map(k => k.i.e.key + Math.round(k.pct * 100)),
-    ...list.slice(0, libShown).map(t => t.key + tileState(t)[0] + t.items.length)].join('|')
+    ...list.slice(0, libShown).map(t => t.key + tileState(t)[0] + t.items.length + (watchSaved ? watchCandidates(t).items.map(i => i.e.key).join('/') : ''))].join('|')
   if (!force && signature === libSignature) return
   libSignature = signature
   $('watchHead').hidden = !every.length
@@ -5077,7 +5130,12 @@ function renderLibrary (force) {
   }
 }
 function showMore () { libShown += 60; renderLibrary() }
-$('watchSaved').onclick = () => { watchSaved = !watchSaved; libShown = 60; renderLibrary(true) }
+$('watchSaved').onclick = () => {
+  watchSaved = !watchSaved
+  history.replaceState({ ...history.state, savedWatch: watchSaved }, '')
+  libShown = 60
+  renderLibrary(true)
+}
 
 // ---- Listen: the music room. Albums, artists, tracks or liked songs, with Play all / Shuffle and a sortable Tracks table.
 const LISTEN_VIEWS = [['albums', 'Albums', ''], ['artists', 'Artists', 'artists'], ['tracks', 'Tracks', 'tracks']]
@@ -5190,7 +5248,7 @@ function renderTracksTable (rows, label) {
     const secs = trackSecs(infoData.get(e.key))
     const go = () => {
       if (!canQueue(e)) return
-      if (isCurrent(e)) musicToggle()
+      if (isCurrent(e)) musicToggle('selection')
       else startQueue(queueEntries, e, label)
     }
     return h('div', { class: 'tracks-trow' + (isCurrent(e) ? ' is-playing' : ''), role: 'row', 'data-track': e.key, 'data-name': name },
@@ -5227,27 +5285,117 @@ function renderTracksTable (rows, label) {
 function renderListenActs (list, label) {
   const playableList = list.filter(canQueue)
   const cur = queue.length ? queue[queueIndex] : null
-  const waiting = Boolean(cur && audioEl && audioEl.paused && npState !== 'playing')
+  const waiting = Boolean(cur && audioEl && audioEl.paused && npState !== 'playing' && canResumeMusic())
   const firstBtn = waiting
-    ? h('button', { class: 'btn primary', type: 'button', onclick: () => musicToggle() }, heroIcon('play'), 'Resume')
+    ? h('button', { class: 'btn primary', type: 'button', onclick: () => musicToggle('selection') }, heroIcon('play'), 'Resume')
     : h('button', { class: 'btn primary', type: 'button', disabled: !playableList.length, title: playableList.length ? null : 'No playable tracks yet.', onclick: () => startQueue(playableList, playableList[0], label) }, heroIcon('play'), 'Play all')
   $('listenActs').replaceChildren(
     firstBtn,
     h('button', { class: 'btn', type: 'button', disabled: !playableList.length, title: playableList.length ? null : 'No playable tracks yet.', onclick: () => startQueue(shuffled(playableList), undefined, label, 'Shuffling') }, heroIcon('shuffle'), 'Shuffle'))
 }
+function savedMusicView () {
+  return tab === 'listen' ? listenSaved : savedListenDetail
+}
+// Keep full albums for facts and deletion. Every playback action uses the
+// held rows, promoting a held alternate before ranking likes or queuing.
+function heldAlbum (t) {
+  const items = []
+  for (const i of t.items) {
+    if (heldPlayableSong(i.e)) items.push(i)
+    else {
+      const e = i.alts?.find(heldPlayableSong)
+      if (e) items.push({ ...i, e, alts: i.alts.map(a => a === e ? i.e : a) })
+    }
+  }
+  return { ...t, items }
+}
+// Catalog ranking may switch publishers between refreshes. A replacement
+// key is valid only for the same public file, never a title or episode alone.
+function publicFileId (e) {
+  if (!e.id || e.private || e.locked || e.epoch || !(e.size > 0) || !/^[a-f0-9]{64}$/.test(e.sha256)) return null
+  return e.id + '/' + e.sha256 + '/' + e.size
+}
+let catalogFrom = null
+const catalogByKey = new Map()
+let catalogByFile = null
+function catalogFiles () {
+  if (catalogFrom !== S.entries) {
+    catalogByKey.clear()
+    for (const e of S.entries) catalogByKey.set(e.key, e)
+    catalogByFile = null
+    catalogFrom = S.entries
+  }
+  return catalogByKey
+}
+function currentFile (entry) {
+  const exact = catalogFiles().get(entry.key)
+  if (exact) return exact.id === entry.id && exact.sha256 === entry.sha256 && exact.size === entry.size && Boolean(exact.private) === Boolean(entry.private) ? exact : null
+  return publicFile(publicFileId(entry))
+}
+function publicFile (id) {
+  if (!id) return null
+  if (!catalogByFile) {
+    catalogByFile = new Map()
+    for (const e of S.entries) {
+      const file = publicFileId(e)
+      if (file && playable(e)) catalogByFile.set(file, e)
+    }
+  }
+  return catalogByFile.get(id)
+}
+// Catalog membership survives eviction. Availability only selects which
+// copy can play, never whether two keys identify the same song.
+let songRowsFrom = null
+const songRows = new Map()
+function songRowFor (key) {
+  if (songRowsFrom !== S.entries) {
+    songRows.clear()
+    for (const t of libraryTiles()) {
+      if (t.kind !== 'album') continue
+      for (const row of t.items) {
+        songRows.set(row.e.key, row)
+        for (const copy of row.alts) songRows.set(copy.key, row)
+      }
+    }
+    songRowsFrom = S.entries
+  }
+  return songRows.get(key)
+}
+function songCopy (song, eligible) {
+  const key = currentFile(song)?.key
+  if (!key) return
+  const row = songRowFor(key)
+  if (!row) return
+  if (row.e.key !== key) {
+    const original = row.alts.find(e => e.key === key)
+    if (original && eligible(original)) return original
+  }
+  return eligible(row.e) ? row.e : row.alts.find(eligible)
+}
+const heldSong = song => songCopy(song, heldPlayableSong)
+function heldPlayableSong (e) { return canQueue(e) && heldBytes(e) > 0 }
+function canResumeMusic () {
+  const current = queue[queueIndex]
+  if (!savedMusicView()) return true
+  if (!current || npState === 'error') return false
+  if (npState === 'done') return queue.every(song => song.savedOnly)
+  return Boolean(heldSong(current))
+}
 function renderMusic (force) {
   const every = libraryTiles().filter(t => t.kind === 'album')
-  const all = listenSaved ? every.filter(t => t.saved === t.items.length) : every
+  const all = listenSaved ? every.filter(heldHere) : every
   const view = listenView()
   const artists = view === 'artists' ? artistList(all) : []
-  const tracks = albumTracksList(all)
-  const likedPairs = likedTrackPairs(all, listenSaved)
+  const songs = listenSaved ? all.map(heldAlbum) : all
+  const tracks = albumTracksList(songs)
+  const likedPairs = likedTrackPairs(songs)
   const has = findIn(trackWords)
   const filterTrackList = list => trackWords ? list.filter(p => has.track(trackName(p.i.e), p.t.title + ' ' + ((p.i.e.music && p.i.e.music.artist) || ''))) : list
   const filteredTracks = view === 'tracks' ? filterTrackList(tracks) : tracks
   const filteredLiked = view === 'liked' ? filterTrackList(likedPairs) : likedPairs
   // The copy count is in it too: removing one copy of a track leaves the rows alone but changes what the page says.
   const signature = [view, listenSaved, trackWords, tracksShown, trackSort.key, trackSort.up, likedMap.size, npState, S.offline, S.loaded, needsToken,
+    ...(listenSaved ? tracks.map(p => p.i.e.key) : []),
     ...all.map(t => t.key + tileState(t)[0] + t.items.length + '/' + (t.keys || []).length)].join('|')
   if (!force && signature === musicSignature) return
   musicSignature = signature
@@ -5433,6 +5581,32 @@ function sendGlobal (ask, again) {
     say('globalMsg', err.message, true)
   })
 }
+function playRelayEntry (entry) {
+  if (!isSeriesEpisodeEntry(entry)) return play(entry, 0)
+  if (!playable(entry) || !publicFileId(entry)) return toast('This episode is not available to play.')
+  const chosen = currentFile(entry) || entry
+  if (!playable(chosen) || !publicFileId(chosen)) return toast('This episode is not available to play.')
+  // Sources authorizes this version once, not network playback on later visits
+  // to the occurrence. Keep manual additions and the original traversal rules.
+  const current = videoQueue[videoQueueIdx]
+  if (matchesVideoScope(current, savedWatchView()) && current.entry.id === chosen.id && current.entry.season === chosen.season && current.entry.episode === chosen.episode) {
+    openPlayer(chosen, 0, Boolean(current.savedOnly))
+    return
+  }
+  const show = findShowTileForEntry(chosen)
+  if (show) {
+    const listed = show.items.find(i => i.e.key === chosen.key)
+    if (listed) return startShowQueue(watchCandidates(show, listed), listed, false, 0, true)
+    // Opening a relay link can finish before its watch key reaches the
+    // catalog. Add only this choice to a private copy of the queue candidates.
+    const ep = /:s([0-9]+)e([0-9]+)$/i.exec(chosen.id)
+    const item = { e: chosen, season: ep ? Number(ep[1]) : chosen.season, episode: ep ? Number(ep[2]) : chosen.episode }
+    const candidates = watchCandidates(show)
+    return startShowQueue({ ...show, items: [...candidates.items, item] }, item, false, 0, true)
+  }
+  clearVideoQueue()
+  openPlayer(chosen, 0)
+}
 function renderGlobal (rows) {
   say('globalMsg', rows.length ? '' : 'No relay has it yet. Answers can take a few seconds.')
   $('globalResults').replaceChildren(...rows.map(row => h('div', { class: 'item' },
@@ -5443,7 +5617,7 @@ function renderGlobal (rows) {
       h('button', { class: 'btn primary', onclick: e => act(e.currentTarget, async () => {
         const r = await api('/v1/open', { body: { uri: row.magnetUrl } })
         refresh()
-        play(r.entry, 0)
+        playRelayEntry(r.entry)
       }, 'globalMsg') }, 'Play'),
       copyBtn('Copy link', row.magnetUrl)))))
 }
@@ -7645,40 +7819,45 @@ function isSeriesEpisodeEntry (e) {
   if (typeof e.id === 'string' && /^imdb:tt[0-9]+:s[0-9]+e[0-9]+/i.test(e.id)) return true
   return e.season != null && e.episode != null
 }
-function startClipQueue (e, startAt) {
-  const clipTiles = libraryTiles().filter(t => t.kind === 'video')
+function startClipQueue (e, startAt, savedOnly) {
+  const clipTiles = libraryTiles().filter(t => t.kind === 'video' && (!savedOnly || heldHere(t)))
   const curIdx = clipTiles.findIndex(t => t.items.some(i => i.e.key === e.key || (e.id && i.e.id === e.id)))
   if (curIdx < 0) return false
   const rotated = [...clipTiles.slice(curIdx + 1), ...clipTiles.slice(0, curIdx)]
   const nextItems = []
   for (const t of rotated) {
-    const it = t.items.find(i => playable(i.e))
+    const it = t.items.find(i => playable(i.e) && (!savedOnly || rowHeldBytes(i) > 0))
     if (!it) continue
     if (it.e.key === e.key || (e.id && it.e.id === e.id)) continue
     if (isEpisodeWatched(it.e)) continue
-    nextItems.push({ kind: 'entry', entry: it.e, title: t.title || it.e.title || it.e.id, sub: 'Clip', id: it.e.id })
+    nextItems.push(videoEntry(it.e, t.title, 'Clip', savedOnly))
     if (nextItems.length >= 49) break
   }
-  if (!nextItems.length) return false
+  if (!nextItems.length && !savedOnly) return false
   const curTile = clipTiles[curIdx]
-  const list = [{ kind: 'entry', entry: e, title: (curTile && curTile.title) || e.title || e.id, sub: 'Clip', id: e.id }, ...nextItems]
+  const list = [videoEntry(e, curTile?.title, 'Clip', savedOnly), ...nextItems]
   startVideoQueue(list, 0, { shuffle: false, label: 'Clips', at: startAt == null ? null : startAt })
   return true
 }
-function play (e, at, fromQueue = false) {
+function matchesVideoScope (item, savedOnly) {
+  return item?.kind === 'entry' && Boolean(item.savedOnly) === savedOnly
+}
+function play (e, at, fromQueue = false, savedOnly = savedWatchView()) {
   if (!playable(e)) return toast('This file is not available to play.')
   if (!fromQueue) {
     if (isSeriesEpisodeEntry(e)) {
-      const existingIdx = videoQueue.findIndex(q => q && q.kind === 'entry' && q.entry && (q.entry.key === e.key || (e.id && q.id === e.id)))
+      const matches = q => matchesVideoScope(q, savedOnly) && currentFile(q.entry)?.key === e.key
+      const existingIdx = matches(videoQueue[videoQueueIdx]) ? videoQueueIdx : videoQueue.findIndex(matches)
       if (existingIdx >= 0) {
+        if (savedOnly) return playVideoQueueAt(existingIdx, at)
         videoQueueIdx = existingIdx
         updateVideoQueueControls()
         prewarmNextVideo()
       } else {
         const showTile = findShowTileForEntry(e)
         if (showTile) {
-          const startItem = showTile.items.find(i => i.e.key === e.key || (e.id && i.e.id === e.id)) || { e, season: e.season, episode: e.episode }
-          startShowQueue(showTile, startItem, false, at)
+          const startItem = showTile.items.find(i => i.e.key === e.key) || { e, season: e.season, episode: e.episode }
+          startShowQueue(watchCandidates(showTile), startItem, false, at)
           return
         }
         clearVideoQueue()
@@ -7686,11 +7865,12 @@ function play (e, at, fromQueue = false) {
     } else if (isMovieEntry(e)) {
       clearVideoQueue()
     } else {
+      if (startClipQueue(e, at, savedOnly)) return
+      if (savedOnly) return toast('This file is no longer saved here.')
       clearVideoQueue()
-      if (startClipQueue(e, at)) return
     }
   }
-  openPlayer(e, at == null ? resumeAtFor(e) : at)
+  openPlayer(e, at == null ? resumeAtFor(e) : at, savedOnly)
 }
 function downloadHref (e, nameOverride) {
   if (!e || !e.streamUrl) return ''
@@ -7800,7 +7980,7 @@ function fileRow (label, e, withHealth, labelText, onPlayOverride) {
     h('div', { class: 'grow' }, h('div', { class: 'label' }, label, withHealth ? healthTag(e) : null), h('div', { class: 'meta' }, [size(e.size), where(e), accessNote, from && 'from ' + from].filter(Boolean).join(' · '))),
     h('div', { class: 'acts' },
       !playable(e) ? null : h('button', { class: 'btn primary', 'data-play': true, onpointerenter: () => prewarmEntry(e), onpointerdown: () => prewarmEntry(e), onclick: ev => (onPlayOverride ? onPlayOverride() : playOrCascade(e, null, ev.currentTarget)) }, 'Play'),
-      !playable(e) ? null : h('button', { class: 'btn quiet', onclick: () => enqueueVideo({ kind: 'entry', entry: e, title: text ? (e.title || text) : (e.title || e.id), sub: text || '', id: e.id }) }, 'Queue'),
+      !playable(e) ? null : h('button', { class: 'btn quiet', onclick: () => enqueueVideo(videoEntry(e, e.title || text, text)) }, 'Queue'),
       entrySourcesTarget(e) ? h('button', { class: 'btn quiet', onclick: ev => openExternalSources(entrySourcesTarget(e), ev.currentTarget) }, 'Sources') : null,
       e.locked ? null : castButton(e),
       e.locked ? null : downloadBtn(e, true, dlName),
@@ -7866,7 +8046,7 @@ function trackRow (i, t, common) {
   const d = infoData.get(e.key)
   infoEntries.set(e.key, e)
   if (!d && readableHere(e)) loadInfo(e.key)
-  const go = () => { if (canQueue(e)) isCurrent(e) ? musicToggle() : startQueue(albumTracks(t), e, t.title) }
+  const go = () => { if (canQueue(e)) isCurrent(e) ? musicToggle('selection') : startQueue(albumTracks(t), e, t.title) }
   const btn = h('button', { class: 'track-play', disabled: !canQueue(e), title: cannotQueue(e), 'aria-label': 'Play ' + trackName(e), onclick: ev => { ev.stopPropagation(); go() } }, h('span', { class: 'tn' }, String(i.episode)))
   btn.insertAdjacentHTML('beforeend', ICON_PLAY + ICON_PAUSE)
   const dl = e.streamUrl ? h('a', { class: 'track-dl', href: downloadHref(e, (trackNo(e) ? trackNo(e) + ' ' : '') + trackName(e) + ' — ' + t.title), download: '', title: 'Download', 'aria-label': 'Download ' + trackName(e) }) : null
@@ -7961,7 +8141,18 @@ let lastMusicSave = 0
 let musicRestored = false
 let playedSince = false // sound has come out since this queue was last saved: a pause after that is a person's
 const albumName = title => String(title || '').split(' · ').pop()
-const isCurrent = e => queue.length > 0 && queue[queueIndex].key === e.key
+// Pausing the current audio never starts a file, even if refresh evicted a later song.
+const canToggleMusic = () => (audioEl && !audioEl.paused) || canResumeMusic()
+// The unfiltered row can name the original even after playback switched to
+// its held copy. Only keys folded into that same catalog row can match.
+function matchesCurrentSong (key) {
+  const song = queue[queueIndex]
+  if (!song) return false
+  if (song.key === key) return true
+  const row = songRowFor(currentFile(song)?.key)
+  return Boolean(row && songRowFor(key) === row)
+}
+const isCurrent = e => npState !== 'done' && matchesCurrentSong(e.key) && canToggleMusic()
 const clock = s => duration(s) || '0:00'
 const nowLine = (verb, i) => verb + ' “' + trackName(queue[i]) + '”' + (queue.length > 1 ? ', ' + (i + 1) + ' of ' + queue.length : '')
 
@@ -8040,18 +8231,26 @@ const canQueue = e => !e[accountLike] && playable(e) && e.season != null && e.ep
 const cannotQueue = e => canQueue(e) ? null : 'This file has no track number, so it cannot join the list.'
 const musicPosition = () => audioEl && audioEl.getAttribute('src') ? audioEl.currentTime || 0 : parkedAt
 const musicLength = () => Number.isFinite(audioEl?.duration) ? audioEl.duration : trackSecs(infoData.get(queue[queueIndex]?.key))
+// Save the restriction per occurrence, including additions to mixed queues.
+function queuedSongs (list) {
+  const songs = list.filter(canQueue)
+  if (savedMusicView()) {
+    for (let i = 0; i < songs.length; i++) songs[i] = { ...songs[i], savedOnly: true }
+  }
+  return songs
+}
 function startQueue (list, start, title, verb = 'Playing') {
-  const q = list.filter(canQueue)
+  const q = queuedSongs(list)
   if (!q.length) return
   queue = q
   queueBoundary = q.length
   queueRevision++
   queueTitle = title || q[0].title
-  const i = Math.max(0, q.indexOf(start))
+  const i = start ? Math.max(0, q.findIndex(e => e.key === start.key)) : 0
   playAt(i, i === 0 && q.length > 1 ? verb + ' “' + albumName(queueTitle) + '”, ' + plural(q.length, 'track', 'tracks') : nowLine(verb, i))
 }
 function addToQueue (list, next, title) {
-  const added = list.filter(canQueue)
+  const added = queuedSongs(list)
   if (!added.length) return
   if (!queue.length) {
     // Adding is not Play: a fresh list waits on its first song without starting a sound or opening a file.
@@ -8077,9 +8276,19 @@ function queueOptions (list, title) {
   if (!list.some(canQueue)) return []
   return [['Play next', true], ['Play last', false]].map(([label, next]) => h('button', { class: 'btn quiet', onclick: () => addToQueue(list, next, title) }, label))
 }
-function playAt (i, announce, offset = 0) {
-  const e = queue[i]
-  if (!e) return
+function resolveQueuedSong (i, resumeSaved = false, allowNetwork = false) {
+  const song = queue[i]
+  if (!song?.savedOnly && !resumeSaved) return song
+  // An explicit unrestricted resume may use the same file from the network
+  // once. Keep savedOnly on the occurrence for future traversal and replay.
+  const current = heldSong(song) || (allowNetwork && songCopy(song, canQueue))
+  if (!current) return null
+  if (current.key === song.key && current.streamUrl === song.streamUrl) return song
+  queueRevision++
+  return (queue[i] = { ...current, savedOnly: true })
+}
+function playAt (i, announce, offset = 0, e = resolveQueuedSong(i)) {
+  if (!e) return toast('This song is no longer saved here.')
   hideSeekUndo()
   closePlayer()
   heldForVideo = false
@@ -8091,7 +8300,8 @@ function playAt (i, announce, offset = 0) {
   const a = musicAudio()
   a.preload = 'auto'
   a.src = resolveStreamUrl(e.streamUrl)
-  if (offset > 0) a.currentTime = offset
+  // A second selection can arrive before metadata clears the previous pending seek.
+  a.currentTime = offset
   a.play().catch(err => {
     if (err.name === 'NotAllowedError' && queue[queueIndex] === e) { npState = 'paused'; npAnnounce = ''; paintBar() }
   })
@@ -8100,12 +8310,21 @@ function playAt (i, announce, offset = 0) {
   saveMusic(true)
   paintBar()
 }
-function musicToggle () {
+function musicToggle (intent) {
   const a = audioEl
   if (!a || !queue.length) return
-  if (npState === 'done') playAt(0, nowLine('Playing', 0))
-  else if (npState === 'error' || !a.getAttribute('src')) playAt(queueIndex, '', parkedAt)
-  else if (a.paused) {
+  if (npState === 'done') {
+    for (let i = 0; i < queue.length; i++) {
+      if (resolveQueuedSong(i)) return playAt(i, nowLine('Playing', i))
+    }
+    return toast('No songs in this queue are still saved here.')
+  } else if (a.paused || npState === 'error' || !a.getAttribute('src')) {
+    const previous = queue[queueIndex]
+    const saved = savedMusicView()
+    const current = resolveQueuedSong(queueIndex, saved, intent === 'selection' && !saved)
+    if (!current) return toast('This song is no longer saved here.')
+    if (npState === 'error' || !a.getAttribute('src')) return playAt(queueIndex, '', parkedAt, current)
+    if (current !== previous) return playAt(queueIndex, '', musicPosition(), current)
     closePlayer()
     heldForVideo = false
     a.play().catch(() => { npState = 'paused'; paintBar() })
@@ -8127,13 +8346,21 @@ function skipMusic (i) {
   paintBar()
 }
 function musicNext () {
-  if (queueIndex + 1 < queue.length) skipMusic(queueIndex + 1)
-  else if (repeatList && queue.length) skipMusic(0)
+  const end = repeatList ? queueIndex + queue.length : queue.length - 1
+  for (let n = queueIndex + 1; n <= end; n++) {
+    const i = n % queue.length
+    if (resolveQueuedSong(i)) { skipMusic(i); return true }
+  }
+  return false
 }
 function musicPrev () {
   if (!queue.length) return
   if (queueIndex === 0 || (musicPosition() > 3 && npState !== 'error')) musicSeek(0)
-  else skipMusic(queueIndex - 1)
+  else {
+    for (let i = queueIndex - 1; i >= 0; i--) {
+      if (resolveQueuedSong(i)) { skipMusic(i); break }
+    }
+  }
 }
 function musicSeek (secs) {
   if (!queue.length || !Number.isFinite(secs)) return
@@ -8168,7 +8395,7 @@ function removeUpcoming (i, clear) {
 }
 function trackEnded () {
   if (!audioEl?.ended || heldForVideo || player || !queue.length) return
-  if (queueIndex + 1 < queue.length || repeatList) { musicNext(); return }
+  if (musicNext()) return
   npState = 'done'
   toast('Finished “' + albumName(queueTitle) + '”')
   saveMusic(true)
@@ -8193,7 +8420,7 @@ function saveMusic (now, active = false) {
   lastMusicSave = stamp
   if (active || (!now && audioEl && !audioEl.paused && !heldForVideo)) musicActivity = stamp
   const vol = audioEl ? audioEl.volume : 1
-  musicStore = queue.length ? { keys: queue.map(e => e.key), i: queueIndex, at: musicPosition(), title: queueTitle, t: musicActivity, boundary: queueBoundary, repeat: repeatList, video: heldForVideo, finished: npState === 'done', vol } : { vol, repeat: repeatList }
+  musicStore = queue.length ? { keys: queue.map(e => e.key), files: queue.map(publicFileId), savedOnly: queue.map(e => Boolean(e.savedOnly)), i: queueIndex, at: musicPosition(), title: queueTitle, t: musicActivity, boundary: queueBoundary, repeat: repeatList, video: heldForVideo, finished: npState === 'done', vol } : { vol, repeat: repeatList }
   try { localStorage.setItem(MUSIC_KEY, JSON.stringify(musicStore)) } catch {}
   if (now && tab === 'home') renderHome()
 }
@@ -8204,17 +8431,23 @@ function restoreMusic () {
   musicRestored = true
   const m = musicStore
   if (queue.length || !Array.isArray(m.keys) || !Number.isInteger(m.i)) return
-  const byKey = new Map(S.entries.filter(canQueue).map(e => [e.key, e]))
-  const cur = byKey.get(m.keys[m.i])
+  const byKey = catalogFiles()
+  function restoredSong (n) {
+    const file = m.files?.[n]
+    const exact = byKey.get(m.keys[n])
+    const song = !file || (exact && publicFileId(exact) === file) ? exact : publicFile(file)
+    return canQueue(song) ? song : null
+  }
+  const cur = restoredSong(m.i)
   if (!cur) return
   queue = []
   queueBoundary = 0
   for (let n = 0; n < m.keys.length; n++) {
-    const e = byKey.get(m.keys[n])
+    const e = n === m.i ? cur : restoredSong(n)
     if (!e) continue
     if (n === m.i) queueIndex = queue.length
     if (n < (Number.isInteger(m.boundary) ? m.boundary : m.keys.length)) queueBoundary++
-    queue.push(e)
+    queue.push(m.savedOnly?.[n] === true ? { ...e, savedOnly: true } : e)
   }
   queueRevision++
   queueTitle = m.title || cur.title
@@ -8391,7 +8624,7 @@ function paintRows () {
   const cur = queue[queueIndex]
   const playing = Boolean(cur && audioEl && !audioEl.paused)
   for (const row of document.querySelectorAll('[data-track]')) {
-    const now = Boolean(cur) && row.dataset.track === cur.key
+    const now = matchesCurrentSong(row.dataset.track)
     row.classList.toggle('now', now)
     const btn = row.querySelector('.track-play')
     if (btn) {
@@ -8406,7 +8639,7 @@ function paintRows () {
   }
   const buttons = document.querySelectorAll('[data-album]')
   if (!buttons.length) return
-  const curTile = cur ? (tileOf(cur) || {}).key : null
+  const curTile = cur && canToggleMusic() ? (tileOf(cur) || {}).key : null
   for (const btn of buttons) {
     const mine = Boolean(curTile) && btn.dataset.album === curTile
     const icons = btn.querySelector('.btn-ic')
@@ -8432,7 +8665,10 @@ const transportIcon = {
   Shuffle: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h2c4 0 6 12 11 12h4m-3-3 3 3-3 3M3 18h2c2 0 3-2 5-5m3-4c1-2 2-3 4-3h3m-3-3 3 3-3 3" fill="none" stroke="currentColor" stroke-width="1.8"/></svg>',
   Repeat: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m16 2 4 4-4 4M3 11V9a3 3 0 0 1 3-3h14M8 22l-4-4 4-4m13-1v2a3 3 0 0 1-3 3H4" fill="none" stroke="currentColor" stroke-width="1.8"/></svg>'
 }
-const tileOf = e => e && libraryTiles().find(t => t.kind === 'album' && t.items.some(i => i.e.key === e.key || i.alts.some(a => a.key === e.key)))
+function tileOf (e) {
+  const row = e && songRowFor(currentFile(e)?.key)
+  return row && libraryTiles().find(t => t.kind === 'album' && t.items.includes(row))
+}
 const transportAction = { Prev: musicPrev, Next: musicNext, Play: musicToggle, Shuffle: shuffleUpcoming, Repeat: () => { repeatList = !repeatList; saveMusic(true); paintBar() } }
 function transportButton (prefix, name) {
   const label = name === 'Prev' ? 'Previous' : name
@@ -8781,7 +9017,7 @@ async function readInfo (key, read) {
   }
   const pv = $('detailBody').querySelector('[data-prov]')
   const pt = pv && libraryTiles().find(x => x.key === pv.dataset.prov)
-  if (pt && pt.kind !== 'album' && pt.items.some(i => i.e.key === key)) paintProvenanceBlock(pv, pt)
+  if (pt && pv.dataset.entry === key) paintProvenanceBlock(pv, pt, e)
   queueLengthReady(key)
 }
 function pollInfo () {
@@ -8817,6 +9053,8 @@ function computeDetailSignature () {
   const base = [
     tab,
     placeArg,
+    history.state?.savedWatch,
+    history.state?.savedListen,
     S.loaded ? 1 : 0,
     needsToken ? 1 : 0,
     S.status && S.status.privateRouting ? 1 : 0,
@@ -8826,7 +9064,7 @@ function computeDetailSignature () {
   if (tab === 'artist') {
     const albums = libraryTiles().filter(t => t.kind === 'album' && fold(t.artist || 'Unknown artist') === fold(placeArg || ''))
       .sort((a, b) => a.album.localeCompare(b.album))
-    base.push(artistAll ? 1 : 0, albums.map(a => [a.key, a.album, a.items.map(i => [i.e.key, i.e.size || 0, i.e.cachedBytes || 0, i.e.local ? 1 : 0, i.e.locked ? 1 : 0])]))
+    base.push(artistAll ? 1 : 0, albums.map(a => [a.key, a.album, a.items.map(i => [i.e.key, i.e.size || 0, heldBytes(i.e), i.e.local ? 1 : 0, i.e.locked ? 1 : 0, i.alts?.map(e => [e.key, heldBytes(e)])])]))
     return JSON.stringify(base)
   }
   const t = libraryTiles().find(x => x.key === placeArg)
@@ -8841,7 +9079,7 @@ function computeDetailSignature () {
     return [e.key, e.id || '', e.title || '', e.size || 0, e.cachedBytes || 0, e.local ? 1 : 0, e.locked ? 1 : 0, e.private ? 1 : 0, e.source || '', i.season || 0, i.episode || 0, i.copies || 1, altsSig, w ? Math.round(w.at || 0) : 0, w ? Math.round(w.dur || 0) : 0]
   })
   const moreAlbums = t.kind === 'album' && t.artist
-    ? libraryTiles().filter(x => x.kind === 'album' && x.key !== t.key && fold(x.artist || '') === fold(t.artist)).map(x => x.key).sort()
+    ? relatedAlbums(t).map(x => x.key).sort()
     : []
   base.push(t.key, t.kind, t.title || '', t.album || '', t.artist || '', t.imdb || '', t.year || '', t.saved || 0, t.partial ? 1 : 0, t.releases || 0, (t.keys || []).slice().sort(), detailSeason == null ? '' : detailSeason, blurSpoilers ? 1 : 0, itemsSig, moreAlbums)
   return JSON.stringify(base)
@@ -8874,16 +9112,17 @@ function renderDetail (force = false) {
 }
 
 // ---- Calm Provenance Truth Line (Wave 1 #1): zero background probes; reads local metadata and already-cached infoData only.
-function provenanceData (t) {
+function provenanceData (t, selected) {
   const items = t.items || []
-  const totalBytes = items.reduce((sum, i) => sum + (i.e.size || 0), 0)
-  const sizeText = totalBytes ? size(totalBytes) : ''
-  const firstEntry = items[0] ? items[0].e : null
-  const from = firstEntry ? sourceName(firstEntry.source) : ''
+  // Albums describe the whole release. Video details describe the file
+  // behind Play, with availability still counted across the entire title.
+  const bytes = selected ? selected.size : items.reduce((sum, i) => sum + (i.e.size || 0), 0)
+  const sizeText = bytes ? size(bytes) : ''
+  const from = sourceName(selected ? selected.source : items[0]?.e.source)
   const ytAll = t.kind === 'album' && items.length > 0 && allYt(t)
   const ytMix = t.kind === 'album' && !ytAll && hasYt(t)
-  const scAll = items.length > 0 && items.every(i => isSc(i.e))
-  const allLocal = items.length > 0 && items.every(i => i.e.local)
+  const scAll = selected ? isSc(selected) : items.length > 0 && items.every(i => isSc(i.e))
+  const allLocal = selected ? selected.local : items.length > 0 && items.every(i => i.e.local)
   let summary = ''
   let originRow = ''
   if (ytAll) {
@@ -8896,6 +9135,11 @@ function provenanceData (t) {
     const ytCount = items.filter(i => isYt(i.e)).length
     summary = [t.saved + ' saved', ytCount + ' YouTube', sizeText].filter(Boolean).join(' · ')
     originRow = from ? from + ' · mixed with YouTube' : 'At Home · mixed with YouTube'
+  } else if (selected) {
+    const here = saved(selected)
+    const location = allLocal ? 'At Home' : here ? 'On device' : heldBytes(selected) > 0 ? 'Partly saved' : 'On the network'
+    summary = [from, location, sizeText].filter(Boolean).join(' · ')
+    originRow = from ? from + ' (followed channel)' : allLocal ? 'This relay (At Home)' : here ? 'Cached on this relay' : heldBytes(selected) > 0 ? 'This relay and peers' : 'Peer network'
   } else if (t.saved === items.length) {
     if (from) {
       summary = [from, 'On device', sizeText].filter(Boolean).join(' · ')
@@ -8926,8 +9170,8 @@ function provenanceData (t) {
   } else if (t.kind === 'album') {
     const common = commonQuality(t)
     formatRow = [common || 'Audio file', sizeText].filter(Boolean).join(' · ')
-  } else if (firstEntry) {
-    const cached = infoData.get(firstEntry.key)
+  } else if (selected) {
+    const cached = infoData.get(selected.key)
     const m = cached && cached.media
     const v = m && m.video && m.video[0]
     const a = m && m.audio && m.audio[0]
@@ -8943,8 +9187,8 @@ function provenanceData (t) {
     ]
   }
 }
-function paintProvenanceBlock (wrap, t) {
-  const data = provenanceData(t)
+function paintProvenanceBlock (wrap, t, selected) {
+  const data = provenanceData(t, selected)
   const label = wrap.querySelector('.prov-text')
   if (label) label.textContent = data.summary
   const panel = wrap.querySelector('.prov-panel')
@@ -8954,8 +9198,8 @@ function paintProvenanceBlock (wrap, t) {
       h('span', { class: 'pv' }, v))))
   }
 }
-function provenanceBlock (t) {
-  const data = provenanceData(t)
+function provenanceBlock (t, selected) {
+  const data = provenanceData(t, selected)
   const panel = h('div', { class: 'prov-panel', hidden: true },
     ...data.rows.map(([k, v]) => h('div', { class: 'prov-row' },
       h('span', { class: 'pk' }, k),
@@ -8970,7 +9214,7 @@ function provenanceBlock (t) {
       btn.setAttribute('aria-expanded', String(next))
     }
   }, h('span', { class: 'prov-text' }, data.summary), h('span', { class: 'prov-chev', 'aria-hidden': 'true' }, '▾'))
-  return h('div', { class: 'prov-wrap', 'data-prov': t.key }, btn, panel)
+  return h('div', { class: 'prov-wrap', 'data-prov': t.key, 'data-entry': selected?.key }, btn, panel)
 }
 // ---- An album: its cover stays in view beside the tracks, and what the album is sits above them. What it holds
 // is one line of facts; how it sounds and where it is sit under it, quieter.
@@ -8985,13 +9229,17 @@ function albumQuietLine (t) {
   const rest = [bytes ? size(bytes) : '', tileState(t)[0], t.releases > 1 ? 'from ' + t.releases + ' releases' : ''].filter(Boolean).join(' · ')
   return [h('span', { 'data-av': t.key }, verdict), h('span', null, (verdict && rest ? ' · ' : '') + rest)]
 }
+function relatedAlbums (t) {
+  return libraryTiles().filter(x => x.kind === 'album' && x.key !== t.key && fold(x.artist || '') === fold(t.artist) && (!savedMusicView() || heldHere(x)))
+}
 function renderAlbumPage (box, t) {
   $('placeName').textContent = t.album
-  const list = albumTracks(t)
-  const common = commonQuality(t)
-  const discs = [...new Set(t.items.map(i => i.season))].sort((a, b) => a - b)
+  const songs = savedMusicView() ? heldAlbum(t) : t
+  const list = albumTracks(songs)
+  const common = commonQuality(songs)
+  const discs = [...new Set(songs.items.map(i => i.season))].sort((a, b) => a - b)
   const also = albumAlso(t)
-  const more = t.artist ? libraryTiles().filter(x => x.kind === 'album' && x.key !== t.key && fold(x.artist || '') === fold(t.artist)) : []
+  const more = t.artist ? relatedAlbums(t) : []
   box.replaceChildren(h('div', { class: 'page' },
     h('div', { class: 'page-art' }, albumArt(t, 'xl')),
     h('div', { class: 'page-head' },
@@ -9005,14 +9253,14 @@ function renderAlbumPage (box, t) {
       allYt(t) ? h('div', { class: 'tag-row' }, h('span', { class: 'tag' }, 'Lossy')) : null,
       h('div', { class: 'facts quiet', 'data-ay': t.key, hidden: !also }, also)),
     h('div', { class: 'page-acts' },
-      list.length ? h('button', { class: 'btn primary', 'data-album': t.key, onclick: () => toggleAlbum(t) }, playIcons(), h('span', null, 'Play')) : null,
+      list.length ? h('button', { class: 'btn primary', 'data-album': t.key, onclick: () => toggleAlbum(songs) }, playIcons(), h('span', null, 'Play')) : null,
       list.length > 1 ? h('button', { class: 'btn', onclick: () => startQueue(shuffled(list), null, t.title) }, 'Shuffle') : null,
       moreMenu('More', [...queueOptions(list, t.title), albumDeleteBtn(t)])),
     provenanceBlock(t),
     h('div', { class: 'page-body' },
       discs.map(d => [
         discs.length > 1 ? h('h4', { class: 'disc-head' }, 'Disc ' + d) : null,
-        h('div', { class: 'rows tracks' }, t.items.filter(i => i.season === d).map(i => trackRow(i, t, common)))]).flat(),
+        h('div', { class: 'rows tracks' }, songs.items.filter(i => i.season === d).map(i => trackRow(i, songs, common)))]).flat(),
       more.length ? h('h3', { class: 'sec-head' }, 'More by ' + t.artist) : null,
       more.length ? h('div', { class: 'album-grid' }, more.sort((a, b) => a.album.localeCompare(b.album)).map(albumCard)) : null)))
 }
@@ -9022,12 +9270,13 @@ function renderAlbumPage (box, t) {
 const ARTIST_TRACKS = 8
 let artistAll = false
 function renderArtistPage (box, name) {
-  const albums = libraryTiles().filter(t => t.kind === 'album' && fold(t.artist || 'Unknown artist') === fold(name || ''))
+  const savedOnly = savedMusicView()
+  const albums = libraryTiles().filter(t => t.kind === 'album' && fold(t.artist || 'Unknown artist') === fold(name || '') && (!savedOnly || heldHere(t)))
     .sort((a, b) => a.album.localeCompare(b.album))
   $('placeName').textContent = name || 'Artist'
   if (!albums.length) { box.replaceChildren(goneNote('artist')); return }
   const label = albums[0].artist || 'Unknown artist'
-  const pairs = albums.flatMap(t => t.items.map(i => ({ t, i })))
+  const pairs = (savedOnly ? albums.map(heldAlbum) : albums).flatMap(t => t.items.map(i => ({ t, i })))
   const list = pairs.map(p => p.i.e).filter(canQueue)
   const shown = artistAll ? pairs : pairs.slice(0, ARTIST_TRACKS)
   box.replaceChildren(h('div', { class: 'page wide' },
@@ -9053,10 +9302,10 @@ function renderArtistPage (box, name) {
 function songRow (t, i) {
   const e = i.e
   const by = (e.music && e.music.artist) || t.artist || ''
-  const btn = h('button', { class: 'track-play flat', disabled: !canQueue(e), title: cannotQueue(e), 'aria-label': 'Play ' + trackName(e), onclick: () => isCurrent(e) ? musicToggle() : startQueue(albumTracks(t), e, t.title) })
+  const btn = h('button', { class: 'track-play flat', disabled: !canQueue(e), title: cannotQueue(e), 'aria-label': 'Play ' + trackName(e), onclick: () => isCurrent(e) ? musicToggle('selection') : startQueue(albumTracks(t), e, t.title) })
   btn.insertAdjacentHTML('beforeend', ICON_PLAY + ICON_PAUSE)
   btn.append(h('span', { class: 'track-name' }, trackName(e)))
-  const go = () => { if (canQueue(e)) isCurrent(e) ? musicToggle() : startQueue(albumTracks(t), e, t.title) }
+  const go = () => { if (canQueue(e)) isCurrent(e) ? musicToggle('selection') : startQueue(albumTracks(t), e, t.title) }
   return h('div', { class: 'row-item', 'data-track': e.key, 'data-name': trackName(e) },
     rowHit('Play ' + trackName(e), go),
     btn,
@@ -9115,16 +9364,20 @@ function entrySourcesTarget (e, t) {
   const id = imdbId ? ('imdb:' + imdbId + (season != null && episode != null ? ':s' + String(season).padStart(2, '0') + 'e' + String(episode).padStart(2, '0') : '')) : (e.id || '')
   return { id, imdbId, type: isShow ? 'series' : 'movie', title, year: year ? Number(String(year).slice(0, 4)) || null : null, season, episode }
 }
-async function playOrCascade (e, t, btn, at, fromQueue = false) {
+async function playOrCascade (e, t, btn, at, fromQueue = false, savedOnly = savedWatchView()) {
   if (!e) return
   if (!fromQueue) primeAudioGesture()
-  const held = Boolean(e.local || (e.size > 0 && e.cachedBytes >= e.size))
-  if (held) return play(e, at, fromQueue)
+  if (savedOnly) {
+    const current = fromQueue ? e : heldVideoEntry(e)
+    if (!current) return toast('This file is no longer saved here.')
+    return play(current, at, fromQueue, true)
+  }
+  if (e.local || (e.size > 0 && e.cachedBytes >= e.size)) return play(e, at, fromQueue, false)
   const target = entrySourcesTarget(e, t)
   if (target && extCfg && extCfg.capabilities && extCfg.capabilities.ready) {
     return playExternalTitle(target, btn, fromQueue)
   }
-  return play(e, at, fromQueue)
+  return play(e, at, fromQueue, false)
 }
 const SPOILER_KEY = 'peartube.blurSpoilers.v1'
 let blurSpoilers = false
@@ -9157,10 +9410,15 @@ function cinemaBackdropEl (imdb, pageEl) {
 function renderTitlePage (box, t) {
   $('placeName').textContent = t.title
   const kindWord = t.kind === 'movie' ? 'Movie' : t.kind === 'show' ? 'Series' : 'Clip'
-  const up = nextUp(t)
+  const candidates = watchCandidates(t)
+  if (!candidates.items.length) {
+    box.replaceChildren(h('div', { class: 'empty', id: 'detailTitle' }, t.title + ' is no longer saved here.'))
+    return
+  }
+  const up = nextUp(candidates)
   const e = up.i.e
   prewarmEntry(e)
-  const from = sourceName(t.items[0].e.source)
+  const from = sourceName(e.source)
   const accessNote = e.locked ? 'Subscriber pass needed' : (e.private ? 'Subscribers only' : '')
   const srcTarget = entrySourcesTarget(e, t)
   const pageEl = h('div', { class: 'page title-page' + (t.imdb ? ' has-backdrop' : '') })
@@ -9175,13 +9433,13 @@ function renderTitlePage (box, t) {
     h('div', { class: 'page-acts' },
       !playable(e)
         ? h('span', { class: 'tag warn' }, e.locked ? 'Subscriber pass needed' : 'No playable file')
-        : h('button', { class: 'btn primary', 'data-play': true, onpointerenter: () => prewarmEntry(e), onpointerdown: () => prewarmEntry(e), onclick: ev => (t.kind === 'show' ? startShowQueue(t, up.i, false) : playOrCascade(e, t, ev.currentTarget)) }, playIcon(),
+        : h('button', { class: 'btn primary', 'data-play': true, onpointerenter: () => prewarmEntry(e), onpointerdown: () => prewarmEntry(e), onclick: ev => (t.kind === 'show' ? startShowQueue(candidates, up.i, false) : playOrCascade(e, t, ev.currentTarget)) }, playIcon(),
           h('span', null, up.verb + (t.kind === 'show' ? ' ' + epWords(up.i) : ''))),
-      t.kind === 'show' && t.items.filter(i => playable(i.e)).length > 1
-        ? h('button', { class: 'btn', 'data-shuffle': true, onclick: () => startShowQueue(t, null, true) }, heroIcon('shuffle'), 'Shuffle')
+      t.kind === 'show' && candidates.items.filter(i => playable(i.e)).length > 1
+        ? h('button', { class: 'btn', 'data-shuffle': true, onclick: () => startShowQueue(candidates, null, true) }, heroIcon('shuffle'), 'Shuffle')
         : null,
       playable(e) && t.kind !== 'show'
-        ? h('button', { class: 'btn', onclick: () => enqueueVideo({ kind: 'entry', entry: e, title: t.title, sub: kindWord, id: e.id }) }, 'Add to queue')
+        ? h('button', { class: 'btn', onclick: () => enqueueVideo(videoEntry(e, t.title, kindWord)) }, 'Add to queue')
         : null,
       srcTarget
         ? h('button', { class: 'btn', onclick: ev => openExternalSources(srcTarget, ev.currentTarget) }, 'Sources')
@@ -9190,8 +9448,8 @@ function renderTitlePage (box, t) {
       e.locked ? null : castButton(e),
       e.locked ? null : downloadBtn(e),
       moreMenu('More actions', [copyBtn('Copy link', e.magnetUrl), deleteBtn(e, false)])),
-    provenanceBlock(t),
-    h('div', { class: 'page-body' }, titleBody(t)))
+    provenanceBlock(t, e),
+    h('div', { class: 'page-body' }, titleBody(candidates)))
   let simHost = null
   if ((t.kind === 'movie' || t.kind === 'show') && !(S.status && S.status.privateRouting)) {
     const mediaType = t.kind === 'show' ? 'series' : 'movie'
@@ -9929,7 +10187,7 @@ function renderNetFlow (st) {
     netSvg('rect', { x: 340, y: 210, width: 120, height: 180, rx: 18, fill: 'var(--raised)' }),
     netSvg('rect', { x: 352, y: 222 + 156 * (1 - full), width: 96, height: 156 * full, rx: 10, fill: 'var(--brand)', opacity: 0.55 }),
     netSvg('text', { x: 400, y: 296, 'text-anchor': 'middle', 'font-weight': 800 }, 'This relay'),
-    netSvg('text', { class: 'lbl', x: 400, y: 318, 'text-anchor': 'middle' }, size(cached) + ' kept'))
+    netSvg('text', { class: 'lbl', x: 400, y: 318, 'text-anchor': 'middle' }, size(keptBytes(st, S.entries).total) + ' kept'))
   return netSvg('svg', { class: 'net-flow', viewBox: '0 0 800 600', role: 'img', 'aria-label': 'Network traffic flow' }, ...kids)
 }
 function createP2pStatsPanel () {
@@ -10031,9 +10289,7 @@ function createP2pStatsPanel () {
           h('span', { class: 'p2p-band-bytes' }, bytesTxt))
       }))
 
-      const cached = Number(curSt.cachedBytes) || 0
-      const maxB = Number(curSt.cacheMaxBytes) || 0
-      keptEl.textContent = maxB > 0 ? 'Kept ' + size(cached) + ' of ' + size(maxB) : 'Kept ' + size(cached)
+      keptEl.textContent = keptText(curSt, S.entries)
     }
   }
 }
@@ -10127,9 +10383,7 @@ function renderNetworkViz () {
             h('strong', null, String(v.peers)),
             h('span', { class: 'rate' }, v.peers ? '↓ ' + rate(v.downBps) + '  ↑ ' + rate(v.upBps) : ''))
         }))
-        const cached = Number(curSt.cachedBytes) || 0
-        const maxB = Number(curSt.cacheMaxBytes) || 0
-        keptEl.textContent = maxB > 0 ? 'Kept ' + size(cached) + ' of ' + size(maxB) : 'Kept ' + size(cached)
+        keptEl.textContent = keptText(curSt, S.entries)
       }
     }
   }
@@ -11055,22 +11309,12 @@ function pearTubeSourceRow ({ entry: e, isGlobal }, msgId, onPlayResolve) {
       h('div', { class: 'meta' }, meta)),
     h('div', { class: 'acts' },
       h('button', { class: 'btn primary', onclick: ev => {
-        if (!isGlobal && e.streamUrl) {
-          return act(ev.currentTarget, async () => {
-            if (onPlayResolve) await onPlayResolve()
-            play(e, 0)
-          }, msgId)
-        }
         return act(ev.currentTarget, async () => {
-          if (e.streamUrl) {
-            if (onPlayResolve) await onPlayResolve()
-            play(e, 0)
-            return
-          }
-          const o = await api('/v1/open', { body: { uri: e.magnetUrl } })
-          refresh()
+          const entry = e.streamUrl ? e : (await api('/v1/open', { body: { uri: e.magnetUrl } })).entry
+          if (!e.streamUrl) refresh()
           if (onPlayResolve) await onPlayResolve()
-          play(o.entry, 0)
+          if (isGlobal || publicFileId(entry)) playRelayEntry(entry)
+          else play(entry, 0)
         }, msgId)
       } }, 'Play')))
 }
@@ -11136,6 +11380,16 @@ function renderCatalogItemRow (item) {
 }
 
 // ==== Unified Video Playback Queue (Sequential, Shuffle & Manual Up Next) ====
+// The same file can appear twice, once from Saved here and once from Find.
+// Keep the choice on the occurrence, not the file or the current page.
+function videoEntry (entry, title, sub, savedOnly = savedWatchView()) {
+  return { kind: 'entry', entry, savedOnly, title: title || entry.title || entry.id, sub: sub || '', id: entry.id }
+}
+function heldVideoEntry (entry) {
+  const current = currentFile(entry)
+  return playable(current) && heldBytes(current) > 0 ? current : null
+}
+
 let videoQueue = []
 let videoQueueIdx = -1
 let videoQueueShuffle = false
@@ -11149,6 +11403,7 @@ function cancelVideoAutoAdvance () {
 }
 
 function clearVideoQueue () {
+  checkingVideo = null
   cancelVideoAutoAdvance()
   videoQueue = []
   videoQueueIdx = -1
@@ -11173,6 +11428,9 @@ function startVideoAutoAdvance (p, nextTitle) {
       cancelVideoAutoAdvance()
       return
     }
+    // Keep the remaining seconds while a choice is being checked. Success
+    // cancels this timer; only the latest failed choice can release it.
+    if (checkingVideo) return
     secsLeft -= 1
     if (secsLeft <= 0) {
       cancelVideoAutoAdvance()
@@ -11183,13 +11441,26 @@ function startVideoAutoAdvance (p, nextTitle) {
   }, 1000)
 }
 
+// Skip evicted Saved occurrences without wrapping, removing them or changing
+// the current index. A later refresh can make the same occurrence playable.
+function availableVideoIndex (idx, step) {
+  for (; idx >= 0 && idx < videoQueue.length; idx += step) {
+    const item = videoQueue[idx]
+    if (!item.savedOnly || heldVideoEntry(item.entry)) return idx
+  }
+  return -1
+}
+function nextQueuedVideo () {
+  return videoQueueIdx < 0 ? null : videoQueue[availableVideoIndex(videoQueueIdx + 1, 1)]
+}
+
 function updateVideoQueueControls () {
   const nextBtn = $('pNextBtn')
   const qBtn = $('pQueueBtn')
-  const hasNext = videoQueueIdx >= 0 && videoQueueIdx + 1 < videoQueue.length
+  const next = nextQueuedVideo()
   if (nextBtn) {
-    nextBtn.hidden = !hasNext
-    if (hasNext) nextBtn.title = 'Next: ' + (videoQueue[videoQueueIdx + 1].title || '')
+    nextBtn.hidden = !next
+    if (next) nextBtn.title = 'Next: ' + (next.title || '')
   }
   if (qBtn) {
     qBtn.hidden = videoQueue.length < 2
@@ -11200,22 +11471,52 @@ function updateVideoQueueControls () {
 }
 
 function prewarmNextVideo () {
-  if (videoQueueIdx < 0 || videoQueueIdx + 1 >= videoQueue.length) return
-  const next = videoQueue[videoQueueIdx + 1]
+  const next = nextQueuedVideo()
   if (next && next.kind === 'external' && next.item) {
     api('/v1/external/prewarm', { body: next.item }).catch(() => {})
   }
 }
 
-async function playVideoQueueAt (idx, at = null) {
+let checkingVideo = null
+async function playVideoQueueAt (idx, at = null, step = 0, staged = null) {
+  const list = staged ? staged.list : videoQueue
+  if (idx < 0 || idx >= list.length) return
+  checkingVideo = null
+  if (list[idx].savedOnly && !staged?.direct) {
+    const selection = list[idx]
+    // The full player defers rendering, not availability checks. Never use
+    // an old response after another selection, queue edit or player close.
+    const active = videoQueue
+    const playing = player
+    const request = api('/v1/entries').catch(() => null)
+    checkingVideo = request
+    const entries = await request
+    if (request !== checkingVideo) return
+    checkingVideo = null
+    if (playing !== player || active !== videoQueue || selection !== list[idx]) return
+    if (!Array.isArray(entries?.results)) return toast('Could not check what is saved here.')
+    S.entries = entries.results
+    updateVideoQueueControls()
+    if (step) {
+      idx = availableVideoIndex(idx, step)
+      if (idx < 0) return
+    }
+  }
+  const q = list[idx]
+  const entry = q.savedOnly && !staged?.direct ? heldVideoEntry(q.entry) : q.entry
+  if (q.savedOnly && !entry) return toast('This file is no longer saved here.')
   cancelVideoAutoAdvance()
-  if (idx < 0 || idx >= videoQueue.length) return
+  if (staged) {
+    videoQueue = list
+    videoQueueShuffle = Boolean(staged.shuffle)
+    videoQueueLabel = staged.label || ''
+  }
   videoQueueIdx = idx
-  const q = videoQueue[idx]
   updateVideoQueueControls()
   prewarmNextVideo()
-  if (q.kind === 'entry' && q.entry) {
-    await playOrCascade(q.entry, null, null, at, true)
+  if (q.kind === 'entry' && entry) {
+    if (staged?.direct) play(entry, at, true, Boolean(q.savedOnly))
+    else await playOrCascade(entry, null, null, at, true, Boolean(q.savedOnly))
     updateVideoQueueControls()
     return
   }
@@ -11233,13 +11534,13 @@ async function playVideoQueueAt (idx, at = null) {
 function startVideoQueue (items, startIdx = 0, opts = {}) {
   const list = (items || []).filter(Boolean)
   if (!list.length) return
-  videoQueue = list
-  videoQueueShuffle = Boolean(opts.shuffle)
-  videoQueueLabel = opts.label || ''
-  playVideoQueueAt(Math.max(0, Math.min(startIdx, list.length - 1)), opts.at == null ? null : opts.at)
+  return playVideoQueueAt(Math.max(0, Math.min(startIdx, list.length - 1)), opts.at ?? null, 0, { ...opts, list })
 }
 
-function startShowQueue (t, startItem, doShuffle, startAt) {
+function startShowQueue (t, startItem, doShuffle, startAt, direct = false) {
+  if (startItem && (!playable(startItem.e) || !t.items.some(i => i.e.key === startItem.e.key))) {
+    return toast('This episode is not available to play.')
+  }
   const startSeason = startItem && startItem.season != null
     ? Number(startItem.season)
     : (startItem && startItem.e && startItem.e.season != null ? Number(startItem.e.season) : null)
@@ -11270,20 +11571,15 @@ function startShowQueue (t, startItem, doShuffle, startAt) {
     seenEp.add(epKey)
     deduped.push(i)
   }
-  const ordered = deduped.map(i => ({
-    kind: 'entry',
-    entry: i.e,
-    title: t.title + ' · ' + epCode(i),
-    sub: epWords(i),
-    id: i.e.id
-  }))
+  const ordered = deduped.map(i => videoEntry(i.e, t.title + ' · ' + epCode(i), epWords(i)))
   if (!ordered.length) return toast('No playable episodes yet.')
   if (doShuffle) {
     startVideoQueue(shuffled(ordered), 0, { shuffle: true, label: t.title, at: 0 })
     return
   }
-  const idx = startItem ? Math.max(0, ordered.findIndex(x => x.entry.key === startItem.e.key || (startItem.e.id && x.id === startItem.e.id))) : 0
-  startVideoQueue(ordered, idx, { shuffle: false, label: t.title, at: startAt == null ? null : startAt })
+  const idx = startItem ? ordered.findIndex(x => x.entry.key === startItem.e.key) : 0
+  if (idx < 0) return toast('This episode is not available to play.')
+  startVideoQueue(ordered, idx, { shuffle: false, label: t.title, at: startAt == null ? null : startAt, direct })
 }
 
 async function startCatalogSeriesQueue (item, doShuffle, btn) {
@@ -11333,7 +11629,7 @@ function enqueueVideo (item, playNext = false) {
   if (!item) return
   if (!player || videoQueueIdx < 0 || !videoQueue.length) {
     if (player && playerEntry) {
-      videoQueue = [{ kind: 'entry', entry: playerEntry, title: playerEntry.title || playerEntry.id, sub: 'Now playing', id: playerEntry.id }, item]
+      videoQueue = [videoEntry(playerEntry, playerEntry.title, 'Now playing', player.savedOnly), item]
       videoQueueIdx = 0
       updateVideoQueueControls()
       prewarmNextVideo()
@@ -11350,10 +11646,9 @@ function enqueueVideo (item, playNext = false) {
   toast((playNext ? 'Playing next: ' : 'Queued: ') + (item.title || item.id))
 }
 
-function playNextQueuedVideo () {
-  if (videoQueueIdx >= 0 && videoQueueIdx + 1 < videoQueue.length) {
-    playVideoQueueAt(videoQueueIdx + 1, 0)
-  }
+function playNextQueuedVideo (step = 1) {
+  if (videoQueueIdx < 0 || (step !== 1 && step !== -1)) return
+  return playVideoQueueAt(videoQueueIdx + step, 0, step)
 }
 
 function shuffleUpcomingVideos () {
@@ -11380,7 +11675,11 @@ function renderVideoQueueDialog () {
         h('div', { class: 'name' }, (isNow ? '▶ ' : '') + (item.title || item.id)),
         h('div', { class: 'meta' }, isNow ? 'Now playing' : (item.sub || (item.kind === 'external' ? 'External / PearTube' : 'Library')))),
       h('div', { class: 'acts' },
-        !isNow ? h('button', { class: 'btn primary', onclick: () => { closeOverlay('ui'); playVideoQueueAt(i, 0) } }, 'Play') : null,
+        !isNow ? h('button', { class: 'btn primary', onclick: async () => {
+          // Finish popping the dialog before replacing the player's history entry.
+          await closeOverlay('ui')
+          if (videoQueue[i] === item) playVideoQueueAt(i, 0)
+        } }, 'Play') : null,
         !isNow ? h('button', { class: 'btn quiet', onclick: () => {
           videoQueue.splice(i, 1)
           if (i < videoQueueIdx) videoQueueIdx -= 1
@@ -12660,10 +12959,15 @@ function updateSkipPrompt (p, now) {
   }
   const chapters = (p.manifest && Array.isArray(p.manifest.chapters) && p.manifest.chapters) ||
     (p.entry && Array.isArray(p.entry.chapters) && p.entry.chapters) || []
-  const hasNext = videoQueueIdx >= 0 && videoQueueIdx + 1 < videoQueue.length
-  const nextTitle = hasNext ? (videoQueue[videoQueueIdx + 1].title || 'Next episode') : ''
   let prompt = detectSkipIntro(now, p.duration, chapters, p.isEpisode)
-  if (!prompt) prompt = detectSkipCredits(now, p.duration, chapters, p.isEpisode, hasNext, nextTitle)
+  if (!prompt && videoQueueIdx >= 0 && videoQueueIdx + 1 < videoQueue.length) {
+    prompt = detectSkipCredits(now, p.duration, chapters, p.isEpisode, true, '')
+    if (prompt) {
+      const next = nextQueuedVideo()
+      if (next) prompt.nextTitle = next.title || 'Next episode'
+      else prompt = null
+    }
+  }
   if (prompt && p.dismissedSkipKeys && p.dismissedSkipKeys.has(prompt.key)) prompt = null
   p.activeSkipPrompt = prompt
   const nextKey = prompt ? prompt.key : ''
@@ -13899,7 +14203,8 @@ function prewarmEntry (e) {
   } catch (err) { void err }
 }
 
-function openPlayer (entry, at = 0) {
+function openPlayer (entry, at = 0, savedOnly = false) {
+  checkingVideo = null
   const wasOpen = Boolean(player)
   const opener = wasOpen ? playerOpener : document.activeElement instanceof HTMLElement && document.activeElement !== document.body ? document.activeElement : null
   // Carry a running AudioContext across in-player transitions (such as episode auto-advance)
@@ -14069,6 +14374,7 @@ function openPlayer (entry, at = 0) {
   const initialAt = Math.max(0, Number(at) || 0)
   const p = {
     entry,
+    savedOnly,
     startAt: initialAt,
     streamUrl,
     worker,
@@ -16252,10 +16558,8 @@ function openPlayer (entry, at = 0) {
         hideSkipPrompt()
         hideStatus()
         showPlayerChrome()
-        if (videoQueueIdx >= 0 && videoQueueIdx + 1 < videoQueue.length) {
-          const nextTitle = videoQueue[videoQueueIdx + 1].title || 'Next episode'
-          startVideoAutoAdvance(p, nextTitle)
-        }
+        const next = nextQueuedVideo()
+        if (next) startVideoAutoAdvance(p, next.title || 'Next episode')
       }
     }
 

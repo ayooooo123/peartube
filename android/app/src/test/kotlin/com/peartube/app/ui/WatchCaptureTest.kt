@@ -94,6 +94,36 @@ class WatchCaptureTest {
         assertTrue("See all shows no measured film", reveal(hasText(FILM)))
     }
 
+    // Neutral titles, no measurements: none of these surfaces can claim a copy.
+    @Test
+    @Config(qualifiers = "w320dp-h800dp-xhdpi")
+    fun narrowWatchKeepsThePearOnHomeMyListAndTitlePages() {
+        ExternalDiscoveryApi.clearnetRequestHook = { throw CancellationException("network disabled in test") }
+        val film = Entry(
+            key = "film", id = "imdb:tt0103064", title = "Film A", size = 100, sha256 = "a",
+            local = false, streamUrl = "", sourceKind = "channel",
+        )
+        val show = film.copy(key = "show", id = "imdb:tt0417299:s01e01", title = "Show B", season = 1, episode = 1)
+        val model = show(listOf(film, show))
+        val checking = hasContentDescription("Still checking who has a copy.")
+        tapBar("Watch")
+        capture("narrow-home")
+        val home = exists(checking)
+        rule.onAllNodes(SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Tab) and hasText("My list")).onFirst().performClick()
+        capture("narrow-list")
+        val rows = rule.onAllNodes(checking).fetchSemanticsNodes().size
+        model.pushScreen(Screen.TitleDetail(FILM_KEY))
+        capture("narrow-film")
+        val filmPage = reveal(checking)
+        model.popScreen()
+        model.pushScreen(Screen.TitleDetail(SHOW_KEY))
+        capture("narrow-show")
+        assertTrue("Home hero should report checking", home)
+        assertEquals("My list should report checking on both rows", 2, rows)
+        assertTrue("Film page should report checking", filmPage)
+        assertTrue("Show page should report checking", reveal(checking))
+    }
+
     private fun show(entries: List<Entry>): AppModel {
         activity = Robolectric.buildActivity(ComponentActivity::class.java).setup().windowFocusChanged(true).get()
         activity.actionBar?.hide()

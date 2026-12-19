@@ -96,14 +96,16 @@ internal fun isSwarmSong(entry: Entry): Boolean = isPlayableMusicEntry(entry) &&
  * An album as ripe as its weakest playable swarm song. A fully saved album takes its weakest Here state; otherwise
  * every song must settle before a count is shown.
  */
-fun ripenessOf(entries: List<Entry>): Ripeness? {
-    val songs = entries.filter(::isSwarmSong)
-    if (songs.isEmpty()) return null
-    val settled = songs.all { it.settled() }
+fun ripenessOf(entries: List<Entry>): Ripeness? = weakestRipeness(entries.filter(::isSwarmSong))
+
+/** One required file per song or episode. Alternate versions are not additional copies. */
+internal fun weakestRipeness(files: List<Entry>): Ripeness? {
+    if (files.isEmpty()) return null
+    val settled = files.all { it.settled() }
     return when {
-        songs.all(::isSaved) -> if (settled) hereRipeness(songs.minOf { it.peers() }) else Ripeness.HereChecking
+        files.all(::isSaved) -> if (settled) hereRipeness(files.minOf { it.peers() }) else Ripeness.HereChecking
         !settled -> Ripeness.Checking
-        else -> settledRipeness(songs.minOf { it.copiesSeen() })
+        else -> settledRipeness(files.minOf { it.copiesSeen() })
     }
 }
 

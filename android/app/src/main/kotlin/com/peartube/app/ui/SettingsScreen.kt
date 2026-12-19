@@ -15,6 +15,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -26,6 +28,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.progressSemantics
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -48,6 +51,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
@@ -72,10 +76,10 @@ import com.peartube.app.MainActivity
 import com.peartube.app.PodcastImportFormat
 import com.peartube.app.RelayPeerSettings
 import com.peartube.app.ShareImportMode
+import com.peartube.app.StorageDirUsage
 import com.peartube.app.appBuildProvenance
 import com.peartube.app.clampCacheMaxGb
 import com.peartube.app.findFragmentActivity
-import com.peartube.shared.formatBytes
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import org.json.JSONArray
@@ -97,6 +101,36 @@ private enum class SettingsTray {
     RelayMode,
 }
 
+private const val MEDIA_GB = 1_000_000_000L
+
+private fun mediaSize(bytes: Long): String = when {
+    bytes >= MEDIA_GB -> "%.1f GB".format(Locale.ROOT, bytes.toDouble() / MEDIA_GB)
+    bytes >= 1_000_000L -> "%.1f MB".format(Locale.ROOT, bytes / 1_000_000.0)
+    bytes >= 1_000L -> "${(bytes + 500) / 1_000} KB"
+    else -> "${bytes.coerceAtLeast(0L)} B"
+}
+
+@Composable
+private fun StorageFolders(label: String, folders: List<StorageDirUsage>) {
+    if (folders.none { it.bytes > 0 }) return
+    Text(label, color = Dim, fontSize = 10.5.sp, fontFamily = FontFamily.Monospace)
+    for (folder in folders) {
+        if (folder.bytes <= 0) continue
+        Row(Modifier.fillMaxWidth().semantics(mergeDescendants = true) {}, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(
+                folder.name,
+                modifier = Modifier.weight(1f),
+                color = Ink,
+                fontSize = 12.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(mediaSize(folder.bytes), color = Ink, fontSize = 12.sp, style = TabularNumStyle)
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SettingsScreen(model: AppModel) {
     val settings by model.settings.collectAsState()
@@ -902,9 +936,12 @@ fun SettingsScreen(model: AppModel) {
                                     val choices = listOf(5, 10, 25, 50, 100, 0)
                                     val choiceLabels = listOf("5G", "10G", "25G", "50G", "100G", "∞")
                                     val cachedBytes = status?.cachedBytes ?: 0L
-                                    val savedBytes = (status?.blobBytes ?: 0L) + (status?.pinnedBytes ?: 0L)
+                                    val ownedBytes = (status?.blobBytes ?: 0L).coerceAtLeast(0L)
+                                    // The engine reports the union of pinned and kept copies, excluding owned media.
+                                    val heldBytes = (status?.pinnedBytes ?: 0L).coerceAtLeast(0L)
+                                    val savedBytes = ownedBytes + heldBytes.coerceAtMost(Long.MAX_VALUE - ownedBytes)
                                     val progress = if (cacheMaxGb > 0) {
-                                        (cachedBytes.toFloat() / (cacheMaxGb.toLong() * 1_000_000_000L).toFloat()).coerceIn(0f, 1f)
+                                        (cachedBytes.toFloat() / (cacheMaxGb * MEDIA_GB)).coerceIn(0f, 1f)
                                     } else {
                                         0f
                                     }
@@ -925,7 +962,7 @@ fun SettingsScreen(model: AppModel) {
                                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                                     ) {
                                         Text(
-                                            text = if (savedBytes > 0L) formatBytes(savedBytes) else "0 B",
+                                            text = mediaSize(savedBytes),
                                             color = Ink,
                                             fontSize = 24.sp,
                                             fontWeight = FontWeight.Bold,
@@ -940,6 +977,11 @@ fun SettingsScreen(model: AppModel) {
                                             modifier = Modifier.padding(bottom = 4.dp),
                                         )
                                     }
+                                    Text(
+                                        text = "Your channel: ${mediaSize(ownedBytes)} · Pinned and kept: ${mediaSize(heldBytes)}",
+                                        color = Dim,
+                                        fontSize = 12.sp,
+                                    )
                                     if (pinnedItems.isNotEmpty()) {
                                         val shownPins = pinnedItems.sortedByDescending { it.at }.take(30)
                                         Column(
@@ -965,9 +1007,9 @@ fun SettingsScreen(model: AppModel) {
                                                         )
                                                         Text(
                                                             text = if (pin.size > 0L && pin.localBytes < pin.size) {
-                                                                "${formatBytes(pin.localBytes)} of ${formatBytes(pin.size)} · Downloading…"
+                                                                "${mediaSize(pin.localBytes)} of ${mediaSize(pin.size)} · Downloading…"
                                                             } else {
-                                                                formatBytes(pin.size.coerceAtLeast(pin.localBytes))
+                                                                mediaSize(pin.size.coerceAtLeast(pin.localBytes))
                                                             },
                                                             color = Dim,
                                                             fontSize = 11.sp,
@@ -1010,7 +1052,7 @@ fun SettingsScreen(model: AppModel) {
                                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                                     ) {
                                         Text(
-                                            text = if (cachedBytes > 0L) formatBytes(cachedBytes) else "0 B",
+                                            text = mediaSize(cachedBytes),
                                             color = Ink,
                                             fontSize = 36.sp,
                                             fontWeight = FontWeight.Bold,
@@ -1028,6 +1070,7 @@ fun SettingsScreen(model: AppModel) {
                                     DiscreteLedBar(
                                         fraction = progress,
                                         segments = 24,
+                                        modifier = if (cacheMaxGb > 0) Modifier.progressSemantics(progress) else Modifier,
                                         activeColor = BrandHover,
                                         warnColor = Warn,
                                         barHeight = 8.dp,
@@ -1049,10 +1092,10 @@ fun SettingsScreen(model: AppModel) {
                                         fontSize = 12.5.sp,
                                         lineHeight = 17.5.sp,
                                     )
-                                    Row(
+                                    FlowRow(
                                         modifier = Modifier.fillMaxWidth(),
                                         horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
+                                        verticalArrangement = Arrangement.spacedBy(8.dp),
                                     ) {
                                         if (model.supportsStorageBreakdown) {
                                             Box(
@@ -1118,7 +1161,7 @@ fun SettingsScreen(model: AppModel) {
                                     stagedCopies?.takeIf { it.files > 0 }?.let { staged ->
                                         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                             Text(
-                                                text = "Downloaded files · ${formatBytes(staged.bytes)}",
+                                                text = "Downloaded files · ${mediaSize(staged.bytes)}",
                                                 color = Ink,
                                                 fontSize = 13.sp,
                                                 fontWeight = FontWeight.Medium,
@@ -1126,7 +1169,7 @@ fun SettingsScreen(model: AppModel) {
                                             )
                                             if (staged.copyBytes > 0L) {
                                                 StagedFilesRow(
-                                                    text = "${formatBytes(staged.copyBytes)} also stored in full in your library.",
+                                                    text = "${mediaSize(staged.copyBytes)} also stored in full in your library.",
                                                     action = "Delete Copies",
                                                     onClick = { model.dropStagedCopies() },
                                                 )
@@ -1134,7 +1177,7 @@ fun SettingsScreen(model: AppModel) {
                                             val kept = staged.bytes - staged.copyBytes
                                             if (kept > 0L) {
                                                 Text(
-                                                    text = "${formatBytes(kept)} kept because no complete library copy was found on this device.",
+                                                    text = "${mediaSize(kept)} kept because no complete library copy was found on this device.",
                                                     color = Dim,
                                                     fontSize = 12.sp,
                                                     lineHeight = 16.sp,
@@ -1160,42 +1203,34 @@ fun SettingsScreen(model: AppModel) {
                                                 fontFamily = FontFamily.Monospace,
                                             )
                                             Text(
-                                                text = "DB ${formatBytes(report.corestoreDiskBytes)} · .blob ${formatBytes(report.blobFileBytes)} (${report.blobFileCount}) · .sst ${formatBytes(report.sstBytes)} · WAL ${formatBytes(report.walBytes)}",
+                                                text = "DB ${mediaSize(report.corestoreDiskBytes)} · .blob ${mediaSize(report.blobFileBytes)} (${report.blobFileCount}) · .sst ${mediaSize(report.sstBytes)} · WAL ${mediaSize(report.walBytes)}",
                                                 color = Ink,
                                                 fontSize = 11.5.sp,
                                                 fontFamily = FontFamily.Monospace,
                                             )
                                             if (report.rocksdbLiveBytes != null && report.rocksdbDeadEstimateBytes != null) {
                                                 Text(
-                                                    text = "RocksDB live ${formatBytes(report.rocksdbLiveBytes)} · dead est ${formatBytes(report.rocksdbDeadEstimateBytes)}",
+                                                    text = "RocksDB live ${mediaSize(report.rocksdbLiveBytes)} · dead est ${mediaSize(report.rocksdbDeadEstimateBytes)}",
                                                     color = Dim,
                                                     fontSize = 11.5.sp,
                                                     fontFamily = FontFamily.Monospace,
                                                 )
                                             }
                                             Text(
-                                                text = "CORES (${report.totalCores}): owned ${formatBytes(report.owned.localBytes)} (${report.owned.nonEmptyCount}) · catalog ${formatBytes(report.cachedCatalog.localBytes)} (${report.cachedCatalog.nonEmptyCount}) · kept ${formatBytes(report.kept.localBytes)} · pinned ${formatBytes(report.pinned.localBytes)} (${report.pinned.nonEmptyCount})",
+                                                text = "CORES (${report.totalCores}): owned ${mediaSize(report.owned.localBytes)} (${report.owned.nonEmptyCount}) · catalog ${mediaSize(report.cachedCatalog.localBytes)} (${report.cachedCatalog.nonEmptyCount}) · kept ${mediaSize(report.kept.localBytes)} · pinned ${mediaSize(report.pinned.localBytes)} (${report.pinned.nonEmptyCount})",
                                                 color = Ink,
                                                 fontSize = 11.5.sp,
                                                 fontFamily = FontFamily.Monospace,
                                             )
                                             val unavailSuffix = if (report.unavailableCount > 0) " · ${report.unavailableCount} unreadable" else ""
                                             Text(
-                                                text = "LRU unindexed ${formatBytes(report.cachedLruUnindexed.localBytes)} (${report.cachedLruUnindexed.nonEmptyCount}) · system ${formatBytes(report.channelOrSystem.localBytes)} (${report.channelOrSystem.count}) · unclassified ${formatBytes(report.unclassified.localBytes)} (${report.unclassified.nonEmptyCount})$unavailSuffix",
+                                                text = "LRU unindexed ${mediaSize(report.cachedLruUnindexed.localBytes)} (${report.cachedLruUnindexed.nonEmptyCount}) · system ${mediaSize(report.channelOrSystem.localBytes)} (${report.channelOrSystem.count}) · unclassified ${mediaSize(report.unclassified.localBytes)} (${report.unclassified.nonEmptyCount})$unavailSuffix",
                                                 color = if (report.unclassified.localBytes > 0L || report.cachedLruUnindexed.localBytes > 0L || report.unavailableCount > 0) Warn else Dim,
                                                 fontSize = 11.5.sp,
                                                 fontFamily = FontFamily.Monospace,
                                             )
-                                            if (report.androidDirs.isNotEmpty()) {
-                                                Text(
-                                                    text = "APP DIRS: " + report.androidDirs.filter { it.bytes > 0L }.joinToString(" · ") {
-                                                        "${it.name} ${formatBytes(it.bytes)}"
-                                                    },
-                                                    color = Dim,
-                                                    fontSize = 11.sp,
-                                                    fontFamily = FontFamily.Monospace,
-                                                )
-                                            }
+                                            StorageFolders("STORAGE FOLDERS", report.storageSubdirs)
+                                            StorageFolders("APP DIRS", report.androidDirs)
                                         }
                                     }
                                 }

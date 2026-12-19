@@ -14,7 +14,10 @@ import { Readable } from 'node:stream'
 import createTestnet from 'hyperdht/testnet.js'
 import { createNode } from '../src/index.js'
 import { createApi } from '../src/http.js'
+import { page } from '../src/ui.js'
 import { createSettings } from '../src/settings.js'
+import { createCatalog } from '../src/node/catalog.js'
+import { makeAvailabilityCtx } from './catalog-availability.test.js'
 
 const TOKEN = randomBytes(16).toString('hex')
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
@@ -238,91 +241,1537 @@ async function launchBrowser() {
   return { send, evaluate, waitFor, issues, close }
 }
 
-test(
-  'synced likes without catalog copies stay visible, removable and outside Saved here',
-  { timeout: 60000 },
-  async (t) => {
-    const storage = mkdtempSync(join(tmpdir(), 'peartube-liked-node-'))
-    const testnet = await createTestnet(2)
-    let node, srv, browser
-    t.after(async () => {
-      await browser?.close()
-      srv?.closeAllConnections()
-      if (srv) await new Promise((resolve) => srv.close(resolve))
-      await node?.close()
-      await testnet.destroy()
-      rmSync(storage, { recursive: true, force: true })
+async function withLibrary(
+  results,
+  run,
+  { resolved = results[0], audio, entries, sources = [] } = {}
+) {
+  const externalPlays = []
+  const server = createServer((req, res) => {
+    const path = req.url.split('?')[0]
+    if (audio && path.startsWith('/audio/')) {
+      res.setHeader('content-type', 'audio/flac')
+      res.setHeader('accept-ranges', 'bytes')
+      const range = /^bytes=(\d+)-(\d*)$/.exec(req.headers.range || '')
+      if (!range) return res.end(audio)
+      const start = Number(range[1])
+      const end = range[2] ? Math.min(Number(range[2]), audio.length - 1) : audio.length - 1
+      res.writeHead(206, {
+        'content-range': `bytes ${start}-${end}/${audio.length}`,
+        'content-length': end - start + 1
+      })
+      return res.end(audio.subarray(start, end + 1))
+    }
+    res.setHeader('content-type', path === '/' ? 'text/html' : 'application/json')
+    if (path === '/v1/entries/info' && sources.length) {
+      const key = new URL(req.url, 'http://localhost').searchParams.get('key')
+      const media = sources.find((source) => source.key === key)?.media
+      return res.end(JSON.stringify({ media }))
+    }
+    if (path === '/v1/entries' && entries?.(res)) return
+    if (path === '/v1/external/search')
+      return res.end(
+        JSON.stringify({
+          peartube: {
+            library: [results.at(-1)],
+            global: [{ magnetUrl: 'magnet:?episode', title: 'Remote' }]
+          }
+        })
+      )
+    if (path === '/v1/open') return res.end(JSON.stringify({ entry: resolved }))
+    if (path === '/v1/external/config')
+      return res.end(JSON.stringify({ capabilities: { ready: true } }))
+    if (path === '/v1/external/play') {
+      externalPlays.push(path)
+      return res.end(JSON.stringify({ mode: 'peartube', entry: resolved }))
+    }
+    res.end(
+      path === '/'
+        ? page
+        : JSON.stringify({ results, sources, jobs: [], plugins: [], settings: {} })
+    )
+  })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  let browser
+  try {
+    browser = await launchBrowser()
+    await run(browser, `http://127.0.0.1:${server.address().port}/`, externalPlays)
+  } finally {
+    await browser?.close()
+    server.close()
+  }
+}
+
+// The catalog exposes just the best publisher. A download can change that
+// representative while a previously selected occurrence stays in the queue.
+async function publisherSwitch(file) {
+  const specs = [1, 2].map((n) => ({
+    cached: n === 1 ? 20 : 10,
+    entry: {
+      type: 'announce',
+      id: file.id,
+      title: file.title,
+      size: 100,
+      sha256: file.sha256,
+      blobs: String(n).repeat(64),
+      blob: { blockOffset: 0, blockLength: 10, byteOffset: 0, byteLength: 100 }
+    }
+  }))
+  const { ctx } = makeAvailabilityCtx(specs)
+  for (const [i, s] of specs.entries())
+    ctx.blobs.cachedBlobs.set(s.entry.blobs, { blocks: i ? 1 : 2, length: 10, byteLength: 100 })
+  ctx.blobs.entryCachedBytes = async (_, entry) =>
+    ctx.blobs.cachedBlobs.get(entry.blobs).blocks * 10
+  const catalog = createCatalog(ctx)
+  const [before] = await catalog.search()
+  ctx.blobs.cachedBlobs.get(specs[1].entry.blobs).blocks = 6
+  const [after] = await catalog.search()
+  assert.notEqual(before.key, after.key)
+  assert.deepEqual([before.cachedBytes, after.cachedBytes], [20, 60])
+  return [before, after].map((row, i) => ({
+    ...file,
+    key: row.key,
+    size: row.size,
+    cachedBytes: row.cachedBytes,
+    streamUrl: i ? file.streamUrl + '-new' : file.streamUrl
+  }))
+}
+
+let queueAudio
+for (const action of [
+  'next',
+  'ended',
+  'previous',
+  'shuffle',
+  'repeat',
+  'alternate',
+  'restored',
+  'resume',
+  'pause row',
+  'pause album',
+  'resume row',
+  'resume album',
+  'resume missing',
+  'replacement row',
+  'replacement album',
+  'replacement transport',
+  'replacement missing',
+  'replacement distinct',
+  'replacement stale seek',
+  'publisher row',
+  'publisher album',
+  'publisher reload',
+  'publisher upcoming',
+  'publisher legacy',
+  'publisher private',
+  'replacement leave row',
+  'replacement leave album',
+  'replacement leave transport',
+  'replacement leave network row',
+  'replacement leave network album',
+  'replacement leave network smaller row',
+  'replacement leave network smaller album',
+  'replacement leave network larger row',
+  'replacement leave network larger album',
+  'replacement enter row',
+  'replacement enter album',
+  'replacement enter transport',
+  'into saved row',
+  'into saved album',
+  'out of saved row',
+  'out of saved album',
+  'replay album',
+  'replay transport',
+  'replay missing',
+  'regular'
+]) {
+  test(`Music queue after eviction: ${action}`, async () => {
+    queueAudio ??= makeFlacBytes({
+      artist: 'Band',
+      album: 'Album',
+      title: 'Dawn',
+      trackNo: 1,
+      hz: 440,
+      secs: 90
     })
-    node = await createNode({
-      storage,
-      bootstrap: testnet.bootstrap,
-      streamHost: '127.0.0.1',
-      streamPort: 0
-    })
-    for (const title of ['Dawn', 'Dusk']) {
-      const id = 'sig:test band|' + title.toLowerCase()
-      await node.accountPut('like:' + id, {
-        id,
-        title,
-        artist: 'Test Band',
-        album: 'First Light',
-        externalStreamSource: 'Deezer',
-        likedAt: Date.now()
+    const results = ['Dawn', 'Beacon', 'Coda'].map((key, i) => ({
+      key,
+      title: 'Band · Album',
+      music: { artist: 'Band', album: 'Album', title: key },
+      id: 'mb:album:s01e0' + (i + 1),
+      seriesKey: 'album',
+      season: 1,
+      episode: i + 1,
+      sha256: String(i).repeat(64),
+      size: 100,
+      cachedBytes: 50,
+      streamUrl: '/audio/' + key
+    }))
+    const publisher = action.startsWith('publisher ') && (await publisherSwitch(results[2]))
+    if (action === 'publisher private') publisher[0].private = true
+    if (publisher) results[2] = publisher[0]
+    const replacement = action.startsWith('replacement ')
+    const network = action.includes('network ')
+    const smaller = action.includes('smaller')
+    const mergedNetwork = smaller || action.includes('larger')
+    if (
+      action === 'alternate' ||
+      action === 'resume' ||
+      mergedNetwork ||
+      (replacement && !network && action !== 'replacement missing')
+    ) {
+      const song = results[replacement ? 2 : action === 'resume' ? 0 : 1]
+      results.push({
+        ...song,
+        key: 'copy',
+        id: song.id.replace('album', 'other'),
+        seriesKey: 'other',
+        size: smaller ? 120 : 80,
+        cachedBytes: mergedNetwork ? 0 : song.cachedBytes,
+        sha256: '3'.repeat(64),
+        streamUrl: '/audio/copy'
       })
     }
-    const settings = createSettings(storage, { PEARTUBE_LAN: '0', PEARTUBE_TOKEN: TOKEN })
-    srv = createApi({ node, token: TOKEN, settings })
-    await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve))
-    browser = await launchBrowser()
-    const { send, evaluate, waitFor } = browser
-    await send('Page.navigate', { url: `http://127.0.0.1:${srv.address().port}/#listen/liked` })
-    await waitFor(`document.readyState === 'complete' && !!$('authForm')`, 'page loaded')
-    await evaluate(
-      `localStorage.setItem('peartube.token', ${JSON.stringify(TOKEN)}); location.reload(); true`
+    await withLibrary(
+      results,
+      async ({ send, evaluate, waitFor }, base) => {
+        await send('Page.navigate', { url: base + '#listen' })
+        await waitFor(`document.querySelector('#albums .album-open')`, 'album')
+        const transition = action.includes('saved ')
+        const replay = action.startsWith('replay ')
+        const enter = action.startsWith('replacement enter')
+        const leave = action.startsWith('replacement leave')
+        if (action !== 'regular' && !action.startsWith('into saved') && !enter)
+          await evaluate(`$('listenSaved').click()`)
+        await evaluate(`document.querySelector('#albums .album-open').click()`)
+        await waitFor(`document.querySelector('#detailBody [data-album]')`, 'album Play')
+        const resumeLast = action.startsWith('resume ') || transition || replacement || publisher
+        const last = action === 'previous' || action === 'repeat' || resumeLast || replay
+        await evaluate(
+          `document.querySelectorAll('#detailBody .track-play')[${last ? 2 : 0}].click()`
+        )
+        await waitFor(
+          `audioEl && !audioEl.paused && audioEl.readyState >= 2`,
+          'initial audio playing'
+        )
+        if (transition) {
+          await evaluate(`location.hash = '#listen'`)
+          await waitFor(
+            `tab === 'listen' && document.querySelector('#albums .album-open')`,
+            'return to Listen'
+          )
+          await evaluate(
+            `$('listenSaved').click(); document.querySelector('#albums .album-open').click()`
+          )
+          await waitFor(
+            `tab === 'album' && document.querySelector('#detailBody [data-album]')`,
+            'changed filter'
+          )
+          assert.equal(await evaluate('savedMusicView()'), action.startsWith('into saved'))
+          await evaluate(
+            `document.querySelector('#detailBody [data-track="Coda"] .track-play').click()`
+          )
+          assert.equal(await evaluate('audioEl.paused'), true)
+        }
+        if (replay) {
+          await evaluate('audioEl.currentTime = audioEl.duration - 0.1')
+          await waitFor(`npState === 'done'`, 'finished queue')
+          results[0].cachedBytes = 0
+          const missing = action === 'replay missing'
+          if (missing) for (const song of results) song.cachedBytes = 0
+          await evaluate('refresh()')
+          await waitFor('S.entries[0].cachedBytes === 0', 'first evicted')
+          await evaluate(
+            action === 'replay album'
+              ? `document.querySelector('#detailBody [data-album]').click()`
+              : 'transportAction.Play()'
+          )
+          assert.equal(
+            await evaluate('audioEl.src'),
+            base + 'audio/' + (missing ? 'Coda' : 'Beacon')
+          )
+          assert.equal(await evaluate('queueIndex'), missing ? 2 : 1)
+          assert.deepEqual(await evaluate('queue.map(e => e.key)'), ['Dawn', 'Beacon', 'Coda'])
+          assert.equal(await evaluate('audioEl.paused'), missing)
+          return
+        }
+        const pause = action.startsWith('pause ')
+        if (pause) await waitFor('audioEl.currentTime > 0.1', 'audio progressed')
+        else await evaluate('audioEl.pause()')
+        if (resumeLast) {
+          await waitFor('audioEl.seekable.length && audioEl.seekable.end(0) > 77', 'seekable FLAC')
+          await evaluate('audioEl.currentTime = 77')
+          await waitFor('!audioEl.seeking && audioEl.currentTime >= 77', 'paused at 77 seconds')
+        }
+        if (publisher) {
+          await evaluate(`addToQueue([S.entries[0]], false, 'Dawn')`)
+          if (
+            [
+              'publisher reload',
+              'publisher upcoming',
+              'publisher legacy',
+              'publisher private'
+            ].includes(action)
+          ) {
+            const upcoming = action === 'publisher upcoming'
+            const legacy = action === 'publisher legacy'
+            const restricted = action === 'publisher private'
+            if (upcoming) {
+              await evaluate('playAt(1); audioEl.pause()')
+              await waitFor('audioEl.readyState >= 2', 'second song loaded')
+              await evaluate('audioEl.currentTime = 77; saveMusic(true)')
+            }
+            if (legacy)
+              await evaluate(
+                `(() => { const {files, ...old} = JSON.parse(localStorage.getItem(MUSIC_KEY)); localStorage.setItem(MUSIC_KEY, JSON.stringify(old)) })()`
+              )
+            else results[2] = publisher[1]
+            if (restricted)
+              assert.equal(
+                await evaluate(
+                  `JSON.stringify(JSON.parse(localStorage.getItem(MUSIC_KEY)).files || []).includes(S.entries[2].sha256)`
+                ),
+                false
+              )
+            const before = await evaluate('performance.timeOrigin')
+            await send('Page.reload')
+            await waitFor(`performance.timeOrigin !== ${before} && musicRestored`, 'restored music')
+            if (restricted) {
+              assert.equal(await evaluate('queue.length'), 0)
+              return
+            }
+            assert.deepEqual(await evaluate('queue.map(e=>e.key)'), [
+              'Dawn',
+              'Beacon',
+              results[2].key,
+              'Dawn'
+            ])
+            assert.deepEqual(await evaluate('queue.map(e=>e.savedOnly)'), [true, true, true, true])
+            assert.equal(await evaluate('queueIndex'), upcoming ? 1 : 2)
+            await evaluate('musicToggle()')
+            await waitFor('audioEl.readyState >= 2 && !audioEl.seeking', 'resumed after reload')
+            assert.equal(await evaluate('audioEl.currentTime >= 77'), true)
+            if (upcoming) await evaluate('musicNext()')
+            assert.equal(await evaluate('audioEl.src'), base + results[2].streamUrl.slice(1))
+            return
+          }
+          results[2] = publisher[1]
+          await evaluate('refresh()')
+          await waitFor(`S.entries[2].cachedBytes === 60`, 'new publisher')
+          await evaluate(
+            action.endsWith(' row')
+              ? `document.querySelectorAll('#detailBody .track-play')[2].click()`
+              : `document.querySelector('#detailBody [data-album]').click()`
+          )
+          assert.equal(await evaluate('audioEl.src'), base + 'audio/Coda-new')
+          await waitFor('audioEl.readyState >= 2 && !audioEl.seeking', 'publisher loaded')
+          assert.equal(await evaluate('audioEl.currentTime >= 77'), true)
+          assert.deepEqual(await evaluate('queue.map(e=>e.key)'), [
+            'Dawn',
+            'Beacon',
+            publisher[1].key,
+            'Dawn'
+          ])
+          return
+        }
+        if (replacement) {
+          await evaluate(`addToQueue([S.entries[0]], false, 'Dawn')`)
+          results[2].cachedBytes = 0
+          await evaluate('refresh()')
+          await waitFor('S.entries[2].cachedBytes === 0', 'Coda evicted')
+          if (network)
+            await evaluate(
+              `window.requestsBefore = performance.getEntriesByName(audioEl.src).length`
+            )
+          const displayed = leave && !smaller ? 'Coda' : 'copy'
+          if (enter || leave) {
+            await evaluate(`location.hash = '#listen'`)
+            await waitFor(
+              `tab === 'listen' && document.querySelector('#albums .album-open')`,
+              'Listen after eviction'
+            )
+            await evaluate(
+              `$('listenSaved').click(); document.querySelector('#albums .album-open').click()`
+            )
+            await waitFor(
+              `tab === 'album' && document.querySelector('#detailBody [data-track="${displayed}"] .track-play')`,
+              'visible copy'
+            )
+            assert.equal(await evaluate('savedMusicView()'), enter)
+          }
+          if (network) {
+            assert.equal(await evaluate('audioEl.paused'), true)
+            assert.equal(
+              await evaluate(
+                'performance.getEntriesByName(audioEl.src).length === window.requestsBefore'
+              ),
+              true
+            )
+            await evaluate(
+              action.endsWith(' row')
+                ? `document.querySelector('#detailBody [data-track="${displayed}"] .track-play').click()`
+                : `document.querySelector('#detailBody [data-album]').click()`
+            )
+            assert.equal(await evaluate('audioEl.paused'), false)
+            assert.equal(await evaluate('audioEl.src'), base + 'audio/Coda')
+            assert.equal(await evaluate('audioEl.currentTime >= 77'), true)
+            assert.deepEqual(await evaluate('queue.map(e => e.key)'), [
+              'Dawn',
+              'Beacon',
+              'Coda',
+              'Dawn'
+            ])
+            assert.equal(await evaluate('queueIndex'), 2)
+            await evaluate('musicNext(); musicPrev()')
+            assert.equal(await evaluate('audioEl.src'), base + 'audio/Beacon')
+            assert.equal(await evaluate('queueIndex'), 1)
+            results[0].cachedBytes = 0
+            await evaluate('refresh()')
+            await waitFor('S.entries[0].cachedBytes === 0', 'manual song evicted')
+            assert.equal(await evaluate('musicNext()'), false)
+            assert.equal(await evaluate('audioEl.src'), base + 'audio/Beacon')
+            return
+          }
+          const missing = action === 'replacement missing'
+          const distinct = action === 'replacement distinct'
+          const stale = action === 'replacement stale seek'
+          const click =
+            {
+              'replacement leave row': `document.querySelector('#detailBody [data-track="Coda"] .track-play').click()`,
+              'replacement enter row': `document.querySelector('#detailBody [data-track="copy"] .track-play').click()`,
+              'replacement leave album': `document.querySelector('#detailBody [data-album]').click()`,
+              'replacement enter album': `document.querySelector('#detailBody [data-album]').click()`,
+              'replacement row': `document.querySelector('#detailBody [data-track="copy"] .track-play').click()`,
+              'replacement album': `document.querySelector('#detailBody [data-album]').click()`,
+              'replacement distinct': `document.querySelector('#detailBody [data-track="Beacon"] .track-play').click()`,
+              'replacement stale seek': 'transportAction.Play(); musicNext()'
+            }[action] || 'transportAction.Play()'
+          await evaluate(click)
+          if (!missing)
+            await waitFor(
+              '!audioEl.paused && audioEl.readyState >= 2 && !audioEl.seeking',
+              'playing selected copy'
+            )
+          const expected = missing ? 'Coda' : distinct ? 'Beacon' : stale ? 'Dawn' : 'copy'
+          assert.equal(await evaluate('audioEl.src'), base + 'audio/' + expected)
+          assert.equal(await evaluate('queue[queueIndex].key'), expected)
+          assert.equal(await evaluate('audioEl.paused'), missing)
+          assert.equal(await evaluate('audioEl.currentTime >= 77'), !distinct && !stale)
+          if (enter || leave) {
+            await waitFor(
+              `document.querySelector('#detailBody [data-track="${displayed}"].now .track-play[aria-label="Pause Coda"]')`,
+              'current logical track'
+            )
+            await evaluate(
+              `document.querySelector('#detailBody [data-track="${displayed}"] .track-play').click()`
+            )
+            assert.equal(await evaluate('audioEl.paused'), true)
+          }
+          if (!distinct)
+            assert.deepEqual(await evaluate('queue.map(e => e.key)'), [
+              'Dawn',
+              'Beacon',
+              missing ? 'Coda' : 'copy',
+              'Dawn'
+            ])
+          return
+        }
+        if (action === 'shuffle') await evaluate('shuffleUpcoming()')
+        if (action === 'repeat') await evaluate('transportAction.Repeat()')
+        const evicted =
+          action === 'repeat' || action === 'resume' ? 0 : action === 'shuffle' ? 2 : 1
+        results[evicted].cachedBytes = 0
+        if (action === 'resume missing') results[2].cachedBytes = 0
+        if (action === 'restored') {
+          const before = await evaluate('performance.timeOrigin')
+          await send('Page.reload')
+          await waitFor(
+            `performance.timeOrigin !== ${before} && queue.length === 3`,
+            'queue restored'
+          )
+        } else {
+          await evaluate('refresh()')
+          await waitFor(`S.entries[${evicted}].cachedBytes === 0`, 'refreshed catalog')
+        }
+        if (resumeLast) {
+          const missing = action === 'resume missing'
+          const selector = action.endsWith(' row')
+            ? '[data-track="Coda"] .track-play'
+            : '[data-album]'
+          const state = await evaluate(`(() => {
+            const changes = new MutationObserver(() => {})
+            changes.observe(audioEl, { attributes: true, attributeFilter: ['src'] })
+            ${missing ? 'musicToggle()' : `document.querySelector('#detailBody ${selector}').click()`}
+            const writes = changes.takeRecords().length
+            changes.disconnect()
+            return [queue[queueIndex].key, audioEl.currentTime >= 77, audioEl.paused, writes]
+          })()`)
+          assert.deepEqual(state, ['Coda', true, missing, 0])
+          assert.equal(await evaluate('audioEl.src'), base + 'audio/Coda')
+          assert.deepEqual(await evaluate('queue.map(e => e.key)'), ['Dawn', 'Beacon', 'Coda'])
+          if (missing)
+            assert.match(await evaluate(`$('toast').textContent`), /no longer saved here/)
+          return
+        }
+        if (pause) {
+          const selector =
+            action === 'pause row' ? '[data-track="Dawn"] .track-play' : '[data-album]'
+          const result = await evaluate(`(() => {
+            const q = queue, at = audioEl.currentTime
+            const changes = new MutationObserver(() => {})
+            changes.observe(audioEl, { attributes: true, attributeFilter: ['src'] })
+            const play = audioEl.play
+            let calls = 0
+            audioEl.play = function () { calls++; return play.call(this) }
+            document.querySelector('#detailBody ${selector}').click()
+            audioEl.play = play
+            const writes = changes.takeRecords().length
+            changes.disconnect()
+            return [audioEl.paused, queue === q, audioEl.currentTime >= at, calls, writes]
+          })()`)
+          assert.deepEqual(result, [true, true, true, 0, 0])
+          await evaluate('musicToggle()')
+          await waitFor('!audioEl.paused', 'resumed Dawn')
+          assert.equal(await evaluate('audioEl.src'), base + 'audio/Dawn')
+          await evaluate('musicNext()')
+        } else if (action === 'ended') {
+          await evaluate(`audioEl.currentTime = audioEl.duration - 0.1; musicToggle()`)
+          await waitFor(`queueIndex !== 0`, 'automatic advance')
+        } else
+          await evaluate(
+            action === 'resume'
+              ? 'musicToggle()'
+              : action === 'previous'
+                ? 'musicPrev()'
+                : 'musicNext()'
+          )
+        const expected =
+          {
+            previous: 'Dawn',
+            repeat: 'Beacon',
+            shuffle: 'Beacon',
+            alternate: 'copy',
+            resume: 'copy',
+            regular: 'Beacon'
+          }[action] || 'Coda'
+        assert.equal(await evaluate('audioEl.src'), base + 'audio/' + expected)
+        assert.equal(await evaluate('queue[queueIndex].key'), expected)
+      },
+      { audio: queueAudio }
     )
-    await waitFor(
-      `$('listenLiked').getAttribute('aria-pressed') === 'true' && JSON.parse(localStorage.getItem('peartube.likedSongs.v1') || '[]').length === 2`,
-      'two account likes loaded'
-    )
-    const names = () =>
-      evaluate(
-        `Array.from(document.querySelectorAll('#albums [data-track]'), r => r.dataset.name).sort()`
+  })
+}
+
+for (const action of ['Add to queue', 'Queue', 'mixed', 'evicted']) {
+  test(`Saved movie manual queue: ${action}`, async () => {
+    const results = ['seeded', 'partial'].map((key, i) => ({
+      key,
+      id: 'imdb:tt0133093',
+      title: 'Versions',
+      streamUrl: '/video/' + key,
+      size: i ? 1080 : 4096,
+      cachedBytes: i ? 50 : 0,
+      seeders: i ? 0 : 5,
+      sha256: String(i).repeat(64)
+    }))
+    if (action === 'Queue')
+      results.push({
+        ...results[1],
+        key: 'other',
+        size: 800,
+        streamUrl: '/video/other',
+        sha256: '2'.repeat(64)
+      })
+    await withLibrary(results, async ({ send, evaluate, waitFor }, base, externalPlays) => {
+      await send('Page.navigate', { url: base + '#watch' })
+      await waitFor(`document.querySelector('#watchHero a') && S.settings`, 'movie')
+      await evaluate(`loadExternalConfig()`)
+      assert.equal(await evaluate('extCfg.capabilities.ready'), true)
+      await evaluate(`$('watchSaved').click(); document.querySelector('#watchHero a').click()`)
+      const button = (name) =>
+        `[...document.querySelectorAll('#detailBody button')].find(b => b.textContent === '${name}')`
+      await waitFor(button(action === 'Queue' ? 'Queue' : 'Add to queue'), 'movie queue button')
+      const first = action === 'mixed' || action === 'evicted' ? 'Play' : action
+      await evaluate(
+        `${first === 'Play' ? "document.querySelector('#detailBody [data-play]')" : button(first)}.click()`
       )
-    assert.deepEqual(await names(), ['Dawn', 'Dusk'])
-    assert.equal(
-      await evaluate(`document.querySelectorAll('#albums .t-play-btn:not(:disabled)').length`),
-      0
-    )
-    await evaluate(`$('listenSaved').click(); true`)
-    assert.deepEqual(await names(), [])
-    await evaluate(
-      `$('listenSaved').click(); document.querySelector('#albums [data-name="Dusk"] .heart-btn').click(); true`
-    )
-    assert.deepEqual(await names(), ['Dawn'])
-    await waitFor(`!likeWrites.size`, 'unlike acknowledged')
-    const plan = await node.accountMergePlan({ likedSongs: [] })
-    assert.deepEqual(
-      plan.likedSongs.put.map((r) => r.title),
-      ['Dawn']
-    )
-    const music = { artist: 'Test Band', title: 'Dawn' }
-    const bytes = makeFlacBytes({ ...music, album: 'First Light', trackNo: 1, hz: 440, secs: 1 })
-    await node.append(
-      await node.put(
-        { id: 'album:0123456789abcdef0123:s01e01', title: 'Test Band · First Light', music },
-        Readable.from([bytes])
+      await waitFor('playerEntry', 'initial movie')
+      assert.equal(await evaluate('playerEntry.streamUrl'), '/video/partial')
+      assert.equal(externalPlays.length, 0)
+      if (first !== 'Play') return
+      await evaluate(`$('pMiniBtn').click(); location.hash = '#search/Versions'`)
+      await waitFor(`tab === 'search' && document.querySelector('#findLib [data-tile]')`, 'Find')
+      await evaluate(`document.querySelector('#findLib [data-tile]').click()`)
+      await waitFor(
+        `tab === 'title' && document.querySelectorAll('#detailBody .row-item').length === 2`,
+        'regular detail'
       )
+      await evaluate(
+        `[...document.querySelectorAll('#detailBody button')].filter(b => b.textContent === 'Queue').at(-1).click()`
+      )
+      assert.deepEqual(await evaluate('videoQueue.map(q => q.entry.key)'), ['partial', 'partial'])
+      await evaluate(`$('pNextBtn').click()`)
+      await waitFor(`playerEntry.key === 'seeded'`, 'regular entry uses resolver')
+      assert.equal(externalPlays.length, 1)
+      await evaluate(`$('pMiniBtn').click()`)
+      if (action === 'evicted') {
+        results[1].cachedBytes = 0
+        await evaluate('refresh()')
+        await waitFor(`S.entries.find(e => e.key === 'partial').cachedBytes === 0`, 'eviction')
+      }
+      await evaluate('playVideoQueueAt(0)')
+      assert.equal(
+        await evaluate('playerEntry.streamUrl'),
+        action === 'evicted' ? '/video/seeded' : '/video/partial'
+      )
+      assert.equal(externalPlays.length, 1)
+      assert.equal(await evaluate('videoQueueIdx'), action === 'evicted' ? 1 : 0)
+    })
+  })
+}
+
+for (const action of [
+  'manual',
+  'automatic',
+  'full manual',
+  'full automatic',
+  'mini manual',
+  'mini automatic',
+  'find matching',
+  'find other',
+  'find locked',
+  'find private',
+  'sources matching',
+  'sources other',
+  'sources locked',
+  'sources private',
+  'detail library',
+  'detail global',
+  'detail library fresh',
+  'detail global fresh',
+  'detail library versions',
+  'detail global versions',
+  'detail global versions dialog first',
+  'detail global versions refresh first',
+  'detail library versions automatic',
+  'detail global versions automatic',
+  'detail library versions unrestricted',
+  'detail global versions unrestricted',
+  'detail normal versions',
+  ...['library', 'global'].flatMap((source) =>
+    ['switch', 'switch automatic', 'switch unrestricted', 'same', 'same unrestricted'].map(
+      (mode) => `detail ${source} versions ${mode}`
     )
-    await send('Page.reload', {})
-    await waitFor(
-      `document.querySelector('#albums [data-name="Dawn"] .t-play-btn:not(:disabled)') !== null`,
-      'catalog copy playable'
-    )
-    assert.deepEqual(await names(), ['Dawn'])
-    await evaluate(`$('listenSaved').click(); true`)
-    assert.deepEqual(await names(), ['Dawn'])
+  ),
+  'detail library locked',
+  'detail global locked',
+  'detail global private',
+  'stage evicted',
+  'stage failed',
+  'stage success',
+  'stage delayed',
+  'stage superseded',
+  'stage clip evicted',
+  'stage clip failed',
+  'stage clip success',
+  'stage countdown success',
+  'stage countdown failed',
+  'stage countdown superseded',
+  'reverse',
+  'unavailable',
+  'direct forward',
+  'direct backward',
+  'direct available',
+  'publisher direct',
+  'publisher automatic',
+  'publisher hash',
+  'publisher size',
+  'publisher locked',
+  'publisher private'
+]) {
+  test(`Saved episode traversal: ${action}`, async () => {
+    const results = ['first', 'middle', 'last'].map((key, i) => ({
+      key,
+      title: 'Episodes',
+      id: 'imdb:tt0133093:s01e0' + (i + 1),
+      season: 1,
+      episode: i + 1,
+      sha256: String(i).repeat(64),
+      size: 1080,
+      cachedBytes: 50,
+      streamUrl: '/video/' + key
+    }))
+    if (action.startsWith('detail ')) {
+      const version = {
+        ...results[0],
+        key: 'version',
+        sha256: 'f'.repeat(64),
+        cachedBytes: 0,
+        streamUrl: '/video/version',
+        locked: action.endsWith('locked'),
+        private: action.endsWith('private')
+      }
+      const versions = action.includes('versions')
+      const saved = !action.endsWith('unrestricted')
+      const normal = action === 'detail normal versions'
+      if (versions)
+        results.push({
+          ...results[1],
+          key: 'large',
+          size: 4096,
+          sha256: 'e'.repeat(64),
+          cachedBytes: 0,
+          streamUrl: '/video/large'
+        })
+      const global = action.includes('global')
+      const dialogFirst = action.endsWith('dialog first')
+      const refreshFirst = action.endsWith('refresh first')
+      const remote = { ...version, key: 'watch/remote' }
+      let releaseRefresh
+      let intercept
+      if (!global) results.push(version)
+      const switching = action.includes(' switch')
+      const same = action.includes(' same')
+      if (switching || same) results[0].local = true
+      const fresh = action.endsWith('fresh') || (versions && !switching && !same)
+      await withLibrary(
+        results,
+        async ({ send, evaluate, waitFor }, base, externalPlays) => {
+          await send('Page.navigate', { url: base + '#watch' })
+          await waitFor(`document.querySelector('#watchHero .primary')`, 'watch hero')
+          if (switching ? !saved : saved) await evaluate(`$('watchSaved').click()`)
+          if (!fresh || normal) {
+            await evaluate(`document.querySelector('#watchHero .primary').click()`)
+            await waitFor(`playerEntry?.key === 'first'`, 'initial show')
+            if (normal) {
+              await evaluate('playNextQueuedVideo()')
+              assert.equal(await evaluate('playerEntry.streamUrl'), '/video/middle')
+              assert.equal(externalPlays.length, 0)
+              return
+            }
+            await evaluate(`$('pMiniBtn').click()`)
+          }
+          if (switching || same) {
+            assert.equal(await evaluate('videoQueue[1].savedOnly'), switching ? !saved : saved)
+            await evaluate(
+              `enqueueVideo(videoEntry(S.entries[2],'Manual')); window.initialQueue = videoQueue`
+            )
+            if (switching) await evaluate(`$('watchSaved').click()`)
+          }
+          await evaluate(`document.querySelector('#watchHero a').click()`)
+          const sources = `[...document.querySelectorAll('#detailBody button')].find(b=>b.textContent==='Sources')`
+          await waitFor(
+            `savedWatchView() === ${saved} && tab === 'title' && ${sources}`,
+            'series detail'
+          )
+          await evaluate(`(${sources}).click()`)
+          await waitFor(
+            `document.querySelectorAll('#extSourcesList .primary').length === 2`,
+            'sources dialog'
+          )
+          if (global) {
+            assert.equal(await evaluate(`S.entries.some(e=>e.sha256==='${version.sha256}')`), false)
+            if (refreshFirst)
+              await evaluate(`(() => {
+              const close = closeOverlay
+              closeOverlay = async (...args) => {
+                await new Promise(resolve => { window.finishDialog = resolve })
+                return close(...args)
+              }
+            })()`)
+            intercept = (res) => {
+              intercept = null
+              results.push(remote)
+              const finish = () => res.end(JSON.stringify({ results }))
+              if (dialogFirst) releaseRefresh = finish
+              else finish()
+              return true
+            }
+          }
+          await evaluate(
+            `dismissToast(); document.querySelectorAll('#extSourcesList .primary')[${global ? 1 : 0}].click()`
+          )
+          if (refreshFirst) {
+            await waitFor(
+              `window.finishDialog && S.entries.some(e=>e.key==='watch/remote')`,
+              'refresh before close'
+            )
+            await evaluate('window.finishDialog()')
+          }
+          await waitFor(
+            `playerEntry?.streamUrl === '/video/version' || $('toast').textContent.includes('not available') || $('toast').textContent.includes('no longer saved')`,
+            'selected source'
+          )
+          if (dialogFirst) {
+            assert.equal(await evaluate(`S.entries.some(e=>e.key==='watch/remote')`), false)
+            releaseRefresh()
+            await waitFor(`S.entries.some(e=>e.key==='watch/remote')`, 'refresh after close')
+          }
+          const denied = version.locked || version.private
+          assert.equal(
+            await evaluate('playerEntry.streamUrl'),
+            denied ? '/video/first' : '/video/version'
+          )
+          assert.equal(await evaluate('videoQueueIdx'), 0)
+          if (versions) {
+            if (action.endsWith('automatic')) {
+              await evaluate(`player.ended=true; startVideoAutoAdvance(player,'Middle')`)
+              await waitFor('videoQueueIdx !== 0', 'automatic version selection')
+            } else await evaluate('playNextQueuedVideo()')
+            assert.equal(await evaluate('videoQueueIdx'), 1)
+            assert.equal(await evaluate('videoQueue[1].entry.key'), saved ? 'middle' : 'large')
+            assert.equal(await evaluate('videoQueue[1].savedOnly'), saved)
+            if (saved) {
+              assert.equal(await evaluate('playerEntry.streamUrl'), '/video/middle')
+              assert.equal(externalPlays.length, 0)
+            }
+            if (switching || same) {
+              assert.equal(await evaluate('videoQueue === window.initialQueue'), same)
+              assert.equal(await evaluate(`videoQueue.some(q=>q.title==='Manual')`), same)
+            }
+            return
+          }
+          assert.deepEqual(
+            await evaluate('videoQueue.slice(1).map(q=>[q.entry.key,q.savedOnly])'),
+            [
+              ['middle', true],
+              ['last', true]
+            ]
+          )
+          results[1].cachedBytes = 0
+          await evaluate('playNextQueuedVideo()')
+          assert.equal(await evaluate('playerEntry.streamUrl'), '/video/last')
+          assert.equal(externalPlays.length, 0)
+        },
+        { resolved: remote, entries: (res) => intercept?.(res) }
+      )
+      return
+    }
+    if (action.startsWith('stage ')) {
+      results.push(
+        ...results.slice(0, 2).map((e, i) => ({
+          ...e,
+          id: e.id.replace('0133093', '9999999'),
+          title: 'Other',
+          key: 'other' + i,
+          streamUrl: '/video/other' + i
+        }))
+      )
+      const clip = action.startsWith('stage clip')
+      if (clip)
+        for (const e of results.slice(3))
+          Object.assign(e, { id: 'clip:' + e.key, title: e.key, season: null, episode: null })
+      let intercept
+      await withLibrary(
+        results,
+        async ({ send, evaluate, waitFor }, base) => {
+          await send('Page.navigate', { url: base + '#watch' })
+          await waitFor(`document.querySelector('#watchHero .primary')`, 'watch hero')
+          await evaluate(
+            `$('watchSaved').click(); const firstShow = libraryTiles().find(t=>t.items.some(i=>i.e.key==='first')); startShowQueue(firstShow,firstShow.items[0],false,0)`
+          )
+          await waitFor(`playerEntry?.key === 'first'`, 'initial show')
+          await evaluate(`$('pMiniBtn').click()`)
+          if (action.startsWith('stage countdown')) {
+            await evaluate(`player.ended=true; startVideoAutoAdvance(player,'Middle')`)
+            await waitFor(`$('pUpNextText').textContent.endsWith('1s')`, 'last countdown second')
+            let release
+            const started = new Promise((resolve) => {
+              intercept = (res) => {
+                intercept = null
+                release = () => {
+                  if (action.endsWith('failed')) res.writeHead(503)
+                  res.end(JSON.stringify({ results }))
+                }
+                resolve()
+                return true
+              }
+            })
+            await evaluate('void (window.selected = playVideoQueueAt(2))')
+            await started
+            await evaluate(`new Promise(resolve=>setTimeout(resolve,1150))`)
+            const pending = await evaluate('playerEntry.key')
+            const suspended = await evaluate(
+              `!$('pUpNext').hidden && $('pUpNextText').textContent.endsWith('1s')`
+            )
+            if (action.endsWith('superseded'))
+              await evaluate(
+                `startVideoQueue([videoEntry(S.entries[3],'Other','',false)],0,{direct:true})`
+              )
+            release()
+            await evaluate('window.selected')
+            assert.equal(pending, 'first')
+            assert.equal(suspended, true)
+            if (action.endsWith('failed'))
+              await waitFor(`playerEntry.key === 'middle'`, 'countdown resumed')
+            assert.equal(
+              await evaluate('playerEntry.key'),
+              action.endsWith('failed')
+                ? 'middle'
+                : action.endsWith('superseded')
+                  ? 'other0'
+                  : 'last'
+            )
+            assert.equal(await evaluate('Boolean(videoAutoTimer)'), false)
+            return
+          }
+          const select = clip
+            ? `play(S.entries[3],0)`
+            : `(() => {const t = libraryTiles().find(t=>t.items.some(i=>i.e.key==='other0')); startShowQueue(t,t.items[0],false,0)})()`
+          if (action.endsWith('evicted')) results[3].cachedBytes = 0
+          if (action.endsWith('failed'))
+            intercept = (res) => {
+              res.writeHead(503)
+              res.end('{}')
+              return true
+            }
+          if (action === 'stage delayed' || action === 'stage superseded') {
+            let release
+            const started = new Promise((resolve) => {
+              intercept = (res) => {
+                release = () => res.end(JSON.stringify({ results }))
+                intercept = null
+                resolve()
+                return true
+              }
+            })
+            if (action === 'stage superseded') {
+              await evaluate(
+                `void (window.pendingShow = startVideoQueue([videoEntry(S.entries[3], 'Other', '', true)]))`
+              )
+              await started
+              await evaluate(
+                `startVideoQueue([videoEntry(S.entries[2], 'Last', '', false)], 0, { direct: true })`
+              )
+              release()
+              await evaluate('window.pendingShow')
+              assert.equal(await evaluate('playerEntry.key'), 'last')
+              assert.deepEqual(await evaluate('videoQueue.map(q=>q.entry.key)'), ['last'])
+              return
+            }
+            await evaluate(select)
+            await started
+            await evaluate('void playNextQueuedVideo()')
+            release()
+            await waitFor(`playerEntry?.key !== 'first'`, 'newer selection')
+            assert.equal(await evaluate('playerEntry.key'), 'middle')
+            assert.equal(await evaluate('videoQueueIdx'), 1)
+            return
+          }
+          await evaluate(select)
+          if (action.endsWith('success')) {
+            await waitFor(`playerEntry.key === 'other0'`, 'replacement playback')
+            assert.equal(await evaluate('videoQueueIdx'), 0)
+            assert.deepEqual(await evaluate('videoQueue.map(q=>q.entry.key)'), ['other0', 'other1'])
+            return
+          }
+          await waitFor(
+            `$('toast').textContent.includes(${JSON.stringify(action.endsWith('failed') ? 'Could not check' : 'no longer saved')})`,
+            'selection declined'
+          )
+          intercept = null
+          assert.equal(await evaluate('playerEntry.key'), 'first')
+          assert.equal(await evaluate('videoQueueIdx'), 0)
+          assert.deepEqual(await evaluate('videoQueue.map(q=>q.entry.key)'), [
+            'first',
+            'middle',
+            'last'
+          ])
+          await evaluate('playNextQueuedVideo()')
+          assert.equal(await evaluate('playerEntry.key'), 'middle')
+        },
+        { entries: (res) => intercept?.(res) }
+      )
+      return
+    }
+    if (action.startsWith('find ') || action.startsWith('sources ')) {
+      const remote = { ...results[1], key: 'remote', streamUrl: '/video/remote', cachedBytes: 0 }
+      if (action.endsWith(' other')) {
+        remote.id = 'imdb:tt0133093:s01e04'
+        remote.episode = 4
+        remote.sha256 = '4'.repeat(64)
+      }
+      if (action.endsWith(' locked')) remote.locked = true
+      if (action.endsWith(' private')) remote.private = true
+      await withLibrary(
+        results,
+        async ({ send, evaluate, waitFor }, base) => {
+          await send('Page.navigate', { url: base + '#search/Episodes' })
+          await waitFor('S.entries.length === 3', 'library loaded')
+          await evaluate(
+            action.startsWith('sources ')
+              ? `pearTubeSourceRow({entry:{title:'Episodes',magnetUrl:'magnet:?episode'},isGlobal:true},'globalMsg').querySelector('.primary').click()`
+              : `renderGlobal([{title:'Episodes',magnetUrl:'magnet:?episode'}]); document.querySelector('#globalResults .primary').click()`
+          )
+          await waitFor(
+            `playerEntry || $('toast').textContent.includes('not available')`,
+            'relay response'
+          )
+          assert.equal(
+            await evaluate('playerEntry?.streamUrl || null'),
+            action.endsWith(' matching')
+              ? '/video/middle'
+              : action.endsWith(' other')
+                ? '/video/remote'
+                : null
+          )
+        },
+        { resolved: remote }
+      )
+      return
+    }
+    const publisher = action.startsWith('publisher ') && (await publisherSwitch(results[1]))
+    if (publisher) results[1] = publisher[0]
+    await withLibrary(results, async ({ send, evaluate, waitFor }, base, externalPlays) => {
+      await send('Page.navigate', { url: base + '#watch' })
+      await waitFor(`document.querySelector('#watchHero .primary')`, 'watch hero')
+      await evaluate(
+        `$('watchSaved').click(); document.querySelector('#watchHero .primary').click()`
+      )
+      await waitFor(`playerEntry && videoQueue.length === 3`, 'episode queue')
+      if (action === 'reverse' || action === 'direct backward')
+        await evaluate('playVideoQueueAt(2)')
+      if (!action.startsWith('full ')) await evaluate(`$('pMiniBtn').click()`)
+      results[1].cachedBytes = 0
+      if (action.startsWith('full ') || action.startsWith('mini ')) {
+        if (action.endsWith('automatic')) {
+          await evaluate(`player.ended = true; startVideoAutoAdvance(player, 'Episodes')`)
+          await waitFor('!videoAutoTimer', 'countdown finished')
+        } else await evaluate(`$('pNextBtn').click()`)
+        await waitFor('videoQueueIdx !== 0', 'advanced')
+        assert.equal(await evaluate('playerEntry.streamUrl'), '/video/last')
+        assert.equal(await evaluate('videoQueueIdx'), 2)
+        assert.equal(externalPlays.length, 0)
+        return
+      }
+      if (action === 'unavailable') results[2].cachedBytes = 0
+      if (publisher) {
+        const kind = action.split(' ')[1]
+        results[1] = publisher[1]
+        if (kind === 'hash') results[1].sha256 = 'f'.repeat(64)
+        if (kind === 'size') results[1].size++
+        if (kind === 'locked' || kind === 'private') results[1][kind] = true
+        await evaluate('refresh()')
+        await waitFor('S.entries[1].cachedBytes === 60', 'publisher switched')
+        if (kind === 'automatic') {
+          await evaluate(`player.ended = true; startVideoAutoAdvance(player, 'Episodes')`)
+          await waitFor('!videoAutoTimer && videoQueueIdx === 1', 'automatic publisher selection')
+        } else await evaluate('playVideoQueueAt(1)')
+        const allowed = kind === 'direct' || kind === 'automatic'
+        assert.equal(
+          await evaluate('playerEntry.streamUrl'),
+          allowed ? '/video/middle-new' : '/video/first'
+        )
+        assert.equal(await evaluate('videoQueueIdx'), allowed ? 1 : 0)
+        assert.equal(externalPlays.length, 0)
+        return
+      }
+      await evaluate('refresh()')
+      await waitFor('S.entries[1].cachedBytes === 0', 'middle evicted')
+      if (action.startsWith('direct')) {
+        const available = action === 'direct available'
+        const index = action === 'direct forward' ? 0 : 2
+        if (!available) {
+          await evaluate('playVideoQueueAt(1)')
+          assert.equal(await evaluate('videoQueueIdx'), index)
+          await evaluate('dismissToast()')
+        }
+        const samePlayer = await evaluate(`(async () => {
+          $('pMiniRestore').click()
+          const before = player
+          $('pQueueBtn').click()
+          $('videoQueueList').children[${available ? 2 : 1}].querySelector('.primary').click()
+          await overlayBacking
+          return player === before
+        })()`)
+        await waitFor(
+          available
+            ? 'videoQueueIdx === 2'
+            : `$('toast').textContent.includes('no longer saved here')`,
+          'selection resolved'
+        )
+        assert.equal(await evaluate('videoQueueIdx'), index)
+        assert.equal(await evaluate('playerEntry.streamUrl'), results[index].streamUrl)
+        assert.equal(externalPlays.length, 0)
+        if (!available) {
+          assert.equal(samePlayer, true)
+          assert.match(await evaluate(`$('toast').textContent`), /no longer saved here/)
+        }
+        return
+      }
+      if (action === 'automatic') {
+        await evaluate(`player.ended = true; startVideoAutoAdvance(player, 'Episodes')`)
+        await waitFor('!videoAutoTimer', 'countdown complete')
+      } else if (action === 'reverse') await evaluate('playNextQueuedVideo(-1)')
+      else await evaluate(`$('pNextBtn').click()`)
+      const expected = action === 'reverse' || action === 'unavailable' ? 0 : 2
+      if (action !== 'unavailable') await waitFor(`videoQueueIdx === ${expected}`, 'queue advanced')
+      assert.equal(await evaluate('videoQueueIdx'), expected)
+      assert.equal(await evaluate('playerEntry.streamUrl'), results[expected].streamUrl)
+      assert.equal(externalPlays.length, 0)
+      if (action === 'unavailable') assert.equal(await evaluate(`$('pNextBtn').hidden`), true)
+    })
+  })
+}
+
+for (const savedOnly of [false, true]) {
+  for (const locked of [false, true]) {
+    test(`Episode Continue: locked ${locked}, Saved here ${savedOnly}`, async () => {
+      const results = ['first', 'second'].map((key, i) => ({
+        key,
+        title: 'Episodes',
+        id: 'imdb:tt0133093:s01e0' + (i + 1),
+        season: 1,
+        episode: i + 1,
+        sha256: String(i).repeat(64),
+        size: 1080,
+        cachedBytes: 1080,
+        streamUrl: '/video/' + key,
+        locked: i === 1 && locked
+      }))
+      results.push({
+        ...results[0],
+        key: 'film',
+        id: 'imdb:tt9999999',
+        title: 'Film',
+        season: null,
+        episode: null,
+        sha256: 'a'.repeat(64),
+        streamUrl: '/video/film'
+      })
+      await withLibrary(results, async ({ send, evaluate, waitFor }, base, externalPlays) => {
+        await send('Page.navigate', { url: base + '#watch' })
+        await waitFor(`document.querySelector('#watchHero .primary')`, 'watch hero')
+        await evaluate(
+          `watchStore[watchId(S.entries[1])] = { at: 77, dur: 300, t: Date.now() }; renderLibrary(true)`
+        )
+        if (savedOnly) await evaluate(`$('watchSaved').click()`)
+        await waitFor(
+          `document.querySelector('#watchHero .primary').textContent.includes('Continue')`,
+          'continue'
+        )
+        await evaluate(`document.querySelector('#watchHero .primary').click()`)
+        if (!locked) await waitFor('playerEntry', 'continued episode')
+        assert.equal(await evaluate('playerEntry?.key || null'), locked ? null : 'second')
+        assert.equal(await evaluate('videoQueueIdx'), locked ? -1 : 1)
+        if (!locked) {
+          await evaluate(
+            `$('pMiniBtn').click(); enqueueVideo(videoEntry(S.entries[2], 'Film', 'Movie')); document.querySelector('#watchHero .primary').click()`
+          )
+          assert.equal(await evaluate('playerEntry.streamUrl'), '/video/second')
+          assert.deepEqual(await evaluate('videoQueue.map(q => q.entry.key)'), [
+            'first',
+            'second',
+            'film'
+          ])
+        }
+        assert.equal(externalPlays.length, 0)
+      })
+    })
   }
-)
+}
+
+for (const saved of [false, true]) {
+  test(`Movie version attribution: Saved here ${saved}`, async () => {
+    const sources = ['Alpha', 'Beta'].map((alias, i) => ({
+      key: alias,
+      alias,
+      media: {
+        container: 'mkv',
+        subtitles: [],
+        video: [{ codec: i ? 'AV1' : 'HEVC' }],
+        audio: [{ codec: i ? 'AAC' : 'AC3' }]
+      }
+    }))
+    const results = sources.map(({ key }, i) => ({
+      id: 'imdb:tt0133093',
+      title: 'Versions',
+      key,
+      source: key,
+      sha256: String(i).repeat(64),
+      streamUrl: '/video/' + key,
+      magnetUrl: 'peartube://watch/' + key,
+      size: i ? 2000000 : 4000000,
+      cachedBytes: i ? 500000 : 0
+    }))
+    const chosen = saved ? 'Beta' : 'Alpha'
+    await withLibrary(
+      results,
+      async ({ send, evaluate, waitFor }, base) => {
+        await send('Page.navigate', { url: base + '#watch' })
+        await waitFor(`document.querySelector('#watchHero a')`, 'movie')
+        if (saved) await evaluate(`$('watchSaved').click()`)
+        await evaluate(`document.querySelector('#watchHero a').click()`)
+        await waitFor(`document.querySelector('#detailBody .prov-trigger')`, 'movie details')
+        const actions = `document.querySelector('#detailBody .page-acts')`
+        assert.equal(
+          await evaluate(`${actions}.querySelector('[data-download]').href`),
+          base + 'video/' + chosen + '?download=Versions'
+        )
+        await evaluate(`${actions}.querySelector('.dots').click()`)
+        const copy = `[...document.querySelectorAll('dialog[open] button')].find(b=>b.textContent==='Copy link')`
+        await waitFor(copy, 'copy action')
+        assert.equal(await evaluate(`(${copy}).title`), 'peartube://watch/' + chosen)
+        await evaluate(`closeOverlay('ui')`)
+        await evaluate(`readInfo('${chosen}', true)`)
+        await evaluate(`readInfo('${saved ? 'Alpha' : 'Beta'}', true)`)
+        const facts = await evaluate(
+          `document.querySelector('#detailBody .page-head .facts').textContent`
+        )
+        assert.match(facts, /2 versions/)
+        assert.match(facts, new RegExp('from ' + chosen))
+        const rows = `[...document.querySelectorAll('#detailBody .prov-row .pv')].map(el=>el.textContent)`
+        const [origin, availability, format] = await evaluate(rows)
+        assert.equal(origin, chosen + ' (followed channel)')
+        assert.match(availability, /of 2 saved/)
+        const bytes = await evaluate(`size(${saved ? 2000000 : 4000000})`)
+        assert.equal(format, (saved ? 'AV1 · AAC' : 'HEVC · AC3') + ' · ' + bytes)
+        assert.match(
+          await evaluate(`document.querySelector('#detailBody .prov-text').textContent`),
+          new RegExp('^' + chosen + '.*' + bytes + '$')
+        )
+        await evaluate(`${actions}.querySelector('[data-play]').click()`)
+        await waitFor('playerEntry', 'movie playback')
+        assert.equal(await evaluate('playerEntry.streamUrl'), '/video/' + chosen)
+      },
+      { sources }
+    )
+  })
+}
+
+for (const scenario of ['regular', 'reload', 'back', 'eviction']) {
+  test(`Movie detail playback after ${scenario}`, async () => {
+    const regular = scenario === 'regular'
+    const results = [regular ? 'partial' : 'remote', regular ? 'complete' : 'partial'].map(
+      (key, i) => ({
+        key,
+        id: 'imdb:tt0133093',
+        title: 'Versions',
+        streamUrl: '/video/' + key,
+        size: i ? 1080 : 4096,
+        cachedBytes: key === 'complete' ? 1080 : key === 'partial' ? 50 : 0,
+        local: key === 'complete',
+        seeders: 0,
+        sha256: String(i).repeat(64)
+      })
+    )
+    await withLibrary(
+      results,
+      async ({ send, evaluate, waitFor }, base) => {
+        await send('Page.navigate', { url: base + '#watch' })
+        await waitFor(`document.querySelector('#watchHero a')`, 'movie')
+        if (!regular) await evaluate(`$('watchSaved').click()`)
+        await evaluate(`document.querySelector('#watchHero a').click()`)
+        const ready = `tab === 'title' && document.querySelector('#detailBody [data-play]')`
+        await waitFor(ready, 'movie detail')
+        if (scenario === 'reload' || scenario === 'back') {
+          const before = await evaluate('performance.timeOrigin')
+          await send('Page.reload')
+          await waitFor(`performance.timeOrigin !== ${before} && ${ready}`, 'reloaded detail')
+          if (scenario === 'back') {
+            await evaluate('history.back()')
+            await waitFor(`tab === 'watch'`, 'Watch')
+            assert.equal(await evaluate(`$('watchSaved').getAttribute('aria-pressed')`), 'true')
+            await evaluate('history.forward()')
+            await waitFor(ready, 'forward to detail')
+          }
+        }
+        if (scenario === 'eviction') {
+          results[1].cachedBytes = 0
+          await evaluate('refresh()')
+          assert.equal(
+            await evaluate(`document.querySelectorAll('#detailBody [data-play]').length`),
+            0
+          )
+          assert.match(await evaluate(`$('detailBody').innerText`), /no longer saved here/i)
+          return
+        }
+        await waitFor('S.settings', 'settings available after navigation')
+        await evaluate('loadExternalConfig()')
+        assert.equal(await evaluate('extCfg.capabilities.ready'), true)
+        await evaluate(`document.querySelector('#detailBody [data-play]').click()`)
+        await waitFor('playerEntry', 'video selection')
+        assert.equal(
+          await evaluate('playerEntry.streamUrl'),
+          regular ? '/video/complete' : '/video/partial'
+        )
+      },
+      { resolved: results[regular ? 1 : 0] }
+    )
+  })
+}
+
+test('Saved here prefers a partly held version over the external resolver', async () => {
+  const results = ['remote', 'held'].map((key, i) => ({
+    key,
+    id: 'imdb:tt0133093',
+    title: 'Versions',
+    streamUrl: '/video/' + key,
+    size: i ? 1080 : 4096,
+    cachedBytes: i ? 50 : 0,
+    sha256: String(i).repeat(64)
+  }))
+  await withLibrary(results, async ({ send, evaluate, waitFor }, base) => {
+    await send('Page.navigate', { url: base + '#watch' })
+    await waitFor(`document.querySelector('#watchHero a')`, 'movie')
+    await evaluate(`$('watchSaved').click(); document.querySelector('#watchHero a').click()`)
+    await waitFor(`document.querySelector('#detailBody [data-play]')`, 'version')
+    await evaluate(`loadExternalConfig()`)
+    assert.equal(await evaluate('extCfg.capabilities.ready'), true)
+    await evaluate(`document.querySelector('#detailBody [data-play]').click()`)
+    await waitFor('playerEntry', 'video selection')
+    assert.equal(await evaluate('playerEntry.key'), 'held')
+  })
+})
+
+for (const evict of [false, true]) {
+  test(
+    evict
+      ? 'Album Play drops a queued track evicted on refresh'
+      : 'Artist Play follows album order, not song name',
+    async () => {
+      const results = ['Dawn', 'Beacon'].map((key, i) => ({
+        key,
+        title: 'Band - Album S01E0' + (i + 1),
+        music: { artist: 'Band', album: 'Album', title: key },
+        id: 'mb:album:s01e0' + (i + 1),
+        seriesKey: 'album',
+        season: 1,
+        episode: i + 1,
+        sha256: String(i).repeat(64),
+        size: 100,
+        cachedBytes: 50,
+        streamUrl: '/audio/' + key
+      }))
+      await withLibrary(results, async ({ send, evaluate, waitFor }, base) => {
+        await send('Page.navigate', { url: base + (evict ? '#listen' : '#listen/artists') })
+        const link = evict ? '#albums .album-open' : '#albums .artist-card'
+        await waitFor(`document.querySelector('${link}')`, 'Listen card')
+        await evaluate(`$('listenSaved').click(); document.querySelector('${link}').click()`)
+        const play = `document.querySelector('#detailBody .page-acts .primary')`
+        await waitFor(play, 'play button')
+        await evaluate(`${play}.click()`)
+        if (evict) {
+          assert.deepEqual(await evaluate('queue.map(e => e.key)'), ['Dawn', 'Beacon'])
+          await evaluate('musicAudio().pause()')
+          results[1].cachedBytes = 0
+          await evaluate('refresh()')
+          await waitFor(
+            `document.querySelectorAll('#detailBody [data-track]').length === 1`,
+            'eviction'
+          )
+          await evaluate(`${play}.click()`)
+        }
+        assert.deepEqual(
+          await evaluate('queue.map(e => e.key)'),
+          evict ? ['Dawn'] : ['Dawn', 'Beacon']
+        )
+        assert.equal(await evaluate('musicAudio().src'), base + 'audio/Dawn')
+      })
+    }
+  )
+}
+
+for (const show of [false, true]) {
+  for (const savedOnly of [false, true]) {
+    test(`Watch hero: ${show ? 'episodes' : 'versions'}, Saved here ${savedOnly}`, async () => {
+      const results = ['remote', 'held'].map((key, i) => ({
+        key,
+        title: show ? 'Episodes' : 'Versions',
+        id: 'imdb:tt0133093' + (show ? ':s01e0' + (i + 1) : ''),
+        season: show ? 1 : null,
+        episode: show ? i + 1 : null,
+        sha256: String(i).repeat(64),
+        size: i ? 1080 : 4096,
+        cachedBytes: i ? 1080 : 0,
+        streamUrl: '/video/' + key
+      }))
+      results.push({ ...results[0], id: 'imdb:tt9999999', title: 'Z', key: 'other' })
+      await withLibrary(results, async ({ send, evaluate, waitFor }, base) => {
+        await send('Page.navigate', { url: base + '#watch' })
+        await waitFor(`document.querySelector('#watchHero .primary')`, 'watch hero')
+        if (savedOnly) await evaluate(`$('watchSaved').click()`)
+        await evaluate(`document.querySelector('#watchHero .primary').click()`)
+        await waitFor(`playerEntry`, 'selected playback file')
+        assert.equal(await evaluate('playerEntry.key'), savedOnly ? 'held' : 'remote')
+        if (show && savedOnly)
+          assert.deepEqual(await evaluate('videoQueue.map(q => q.entry.key)'), ['held'])
+      })
+    })
+  }
+}
+
+for (const [origin, action] of [
+  ['album', 'Play'],
+  ['artist', 'Play'],
+  ['artist', 'row'],
+  ['album', 'row'],
+  ['artist', 'Shuffle'],
+  ['nested', 'Shuffle'],
+  ['regular', 'Play'],
+  ['find', 'Play']
+]) {
+  test(`Listen details: ${origin} ${action} chooses the expected audio and queue`, async () => {
+    const results = ['remote', 'held', 'second', 'away'].map((key, i) => {
+      const episode = Math.max(i, 1)
+      const release = i === 1 ? 'alternate' : 'album'
+      return {
+        key,
+        title: 'Band - Album S01E0' + episode,
+        music: { artist: 'Band', album: 'Album', title: 'Song ' + episode },
+        id: 'mb:' + release + ':s01e0' + episode,
+        seriesKey: release,
+        season: 1,
+        episode,
+        sha256: String(i).repeat(64),
+        size: i ? 100 : 200,
+        cachedBytes: i === 1 || i === 2 ? 50 : 0,
+        streamUrl: '/audio/' + key
+      }
+    })
+    await withLibrary(results, async ({ send, evaluate, waitFor }, base) => {
+      const artist = origin === 'artist' || origin === 'nested'
+      await send('Page.navigate', { url: base + (artist ? '#listen/artists' : '#listen') })
+      const link = artist ? '#albums .artist-card' : '#albums .album-open'
+      await waitFor(`document.querySelector('${link}')`, 'Listen card')
+      if (origin !== 'regular') await evaluate(`$('listenSaved').click()`)
+      if (origin === 'find') {
+        await evaluate(`location.hash = '#search/Album'`)
+        await waitFor(`document.querySelector('#findLib .album-open')`, 'Find album')
+        await evaluate(`document.querySelector('#findLib .album-open').click()`)
+      } else await evaluate(`document.querySelector('${link}').click()`)
+      if (origin === 'nested') {
+        await waitFor(
+          `tab === 'artist' && document.querySelector('#detailBody .album-open')`,
+          'artist albums'
+        )
+        await evaluate(`document.querySelector('#detailBody .album-open').click()`)
+      }
+      const page = origin === 'artist' ? 'artist' : 'album'
+      await waitFor(
+        `tab === '${page}' && document.querySelector('#detailBody .page-acts .primary')`,
+        page
+      )
+      const button =
+        action === 'row'
+          ? `document.querySelector('#detailBody .track-play')`
+          : action === 'Shuffle'
+            ? `[...document.querySelectorAll('#detailBody .page-acts button')].find(b => b.textContent === 'Shuffle')`
+            : `document.querySelector('#detailBody .page-acts .primary')`
+      const playback = await evaluate(
+        `(() => { ${button}.click(); return [musicAudio().src, queue.map(e => e.key)] })()`
+      )
+      const restricted = origin !== 'regular' && origin !== 'find'
+      const expected = restricted ? ['held', 'second'] : ['remote', 'second', 'away']
+      assert.equal(
+        playback[0],
+        base + 'audio/' + (action === 'Shuffle' ? playback[1][0] : expected[0])
+      )
+      assert.deepEqual(playback[1].sort(), expected.sort())
+    })
+  })
+}
+
+for (const liked of [false, true]) {
+  test(`Saved here plays the held alternate in ${liked ? 'Liked' : 'Tracks'}`, async () => {
+    const results = ['remote', 'held'].map((key, i) => ({
+      key,
+      title: 'Band - Album S01E01',
+      music: { artist: 'Band', album: 'Album', title: 'Song' },
+      id: 'mb:' + key + ':s01e01',
+      seriesKey: key,
+      season: 1,
+      episode: 1,
+      sha256: String(i).repeat(64),
+      size: i ? 100 : 200,
+      cachedBytes: i ? 50 : 0,
+      streamUrl: '/audio/' + key
+    }))
+    await withLibrary(results, async ({ send, evaluate, waitFor }, base) => {
+      await send('Page.navigate', { url: base + '#listen/tracks' })
+      await waitFor(`document.querySelectorAll('#albums [data-track]').length === 1`, 'merged song')
+      if (liked) {
+        await evaluate(
+          `document.querySelector('#albums .heart-btn').click(); $('listenLiked').click()`
+        )
+        await waitFor(`$('listenLiked').getAttribute('aria-pressed') === 'true'`, 'Liked')
+      }
+      await evaluate(`$('listenSaved').click()`)
+      const url = await evaluate(
+        `(() => { $('listenActs').querySelector('.primary').click(); return musicAudio().src })()`
+      )
+      assert.equal(url, base + 'audio/held')
+    })
+  })
+}
+
+test('Saved here limits Watch details but not the same series opened from Find', async () => {
+  const results = ['remote', 'held'].map((key, i) => ({
+    key,
+    title: 'Episodes',
+    id: 'imdb:tt0133093:s01e0' + (i + 1),
+    season: 1,
+    episode: i + 1,
+    size: 100,
+    cachedBytes: i ? 100 : 0,
+    streamUrl: '/video/' + key,
+    sha256: String(i).repeat(64)
+  }))
+  await withLibrary(results, async ({ send, evaluate, waitFor }, base) => {
+    await send('Page.navigate', { url: base + '#watch' })
+    await waitFor(`document.querySelector('#watchHero a')`, 'hero')
+    await evaluate(`$('watchSaved').click(); document.querySelector('#watchHero a').click()`)
+    const rows = `document.querySelectorAll('#detailBody .page-body .row-item').length`
+    await waitFor(`tab === 'title' && ${rows}`, 'Watch series')
+    assert.equal(await evaluate(rows), 1)
+    await evaluate(`location.hash = '#search/Episodes'`)
+    await waitFor(
+      `tab === 'search' && document.querySelector('#findLib [data-tile]')`,
+      'Find series'
+    )
+    await evaluate(`document.querySelector('#findLib [data-tile]').click()`)
+    await waitFor(`tab === 'title' && ${rows}`, 'Find details')
+    assert.equal(await evaluate(rows), 2)
+  })
+})
+
+test('Saved here filters Tracks, Liked and Play all within a partial album', async () => {
+  const results = ['Held', 'Remote'].map((name, i) => ({
+    key: name,
+    title: 'Band - Album S01E0' + (i + 1),
+    music: { artist: 'Band', album: 'Album', title: name },
+    id: 'mb:album:s01e0' + (i + 1),
+    seriesKey: 'album',
+    season: 1,
+    episode: i + 1,
+    sha256: String(i).repeat(64),
+    size: 100,
+    cachedBytes: i ? 0 : 50,
+    streamUrl: '/audio/' + name
+  }))
+  await withLibrary(results, async ({ send, evaluate, waitFor }, base) => {
+    const url = base + '#listen/tracks'
+    await send('Page.navigate', { url })
+    const rows = `document.querySelectorAll('#albums [data-track]')`
+    await waitFor(`${rows}.length === 2`, 'both tracks')
+    await evaluate(`for (const row of ${rows}) row.querySelector('.heart-btn').click()`)
+    await evaluate(`$('listenLiked').click()`)
+    await waitFor(`location.hash === '#listen/liked' && ${rows}.length === 2`, 'both likes')
+    await evaluate(`$('listenSaved').click()`)
+    assert.equal(await evaluate(`${rows}.length`), 1, 'one saved like')
+    await evaluate(`location.hash = '#listen/tracks'`)
+    await waitFor(`$('listenLiked').getAttribute('aria-pressed') === 'false'`, 'Tracks')
+    assert.equal(await evaluate(`${rows}.length`), 1, 'one saved track')
+    assert.deepEqual(
+      await evaluate(
+        `(() => { $('listenActs').querySelector('button').click(); return queue.map(e => e.key) })()`
+      ),
+      ['Held']
+    )
+    await evaluate(`$('listenSaved').click()`)
+    assert.equal(await evaluate(`${rows}.length`), 2, 'unfiltered tracks')
+  })
+})
 
 test('Socratic Craft & Liked Songs real browser E2E', { timeout: 120_000 }, async () => {
   const storage = mkdtempSync(join(tmpdir(), 'peartube-craft-node-'))
@@ -1102,7 +2551,17 @@ test('Socratic Craft & Liked Songs real browser E2E', { timeout: 120_000 }, asyn
       activeStats.span === '4 samples' || /^Last \d+ s$/.test(activeStats.span),
       'Speed caption reflects real sample count/span: ' + activeStats.span
     )
-    assert.equal(activeStats.kept, 'Kept 512.0 MB of 4.0 GB', 'Kept line matches cached/max bytes')
+    // Kept is the node's own files plus the scripted 512 MB of cache. That cache backs no title in this library, so
+    // Kept names it apart from the titles it counts.
+    const ownBytes = node.status().blobBytes
+    assert.ok(ownBytes > 0, 'the node owns the ingested tracks and episodes')
+    assert.equal(
+      activeStats.kept,
+      'Kept ' +
+        ((ownBytes + 512_000_000) / 1e6).toFixed(1) +
+        ' MB · cache 512.0 MB of 4.0 GB · 512.0 MB in no title',
+      'Kept line: total, cache against its cap, bytes in no title'
+    )
     assert.equal(activeStats.ratio, '1.35x', 'give-and-take ratio renders cleanly')
     assert.ok(
       activeStats.meterKey.includes('Shared 248.0 MB') &&

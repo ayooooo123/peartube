@@ -151,6 +151,7 @@ import com.peartube.app.indexLetter
 import com.peartube.app.downloadingLabel
 import com.peartube.app.isDownloading
 import com.peartube.app.isSaved
+import com.peartube.app.isStreamableLibraryEntry
 import com.peartube.app.nextEpisodeForSeries
 import com.peartube.app.normalizeDiscoverUrlKey
 import com.peartube.app.pickSurpriseVideo
@@ -197,14 +198,37 @@ internal fun WatchKindPill(word: String) {
     )
 }
 
-/**
- * Where the Watch room draws ripeness (design B: pear + word): the Home hero's facts line, the title page and
- * each My list row. It draws nothing until the shared
- * Ripeness component (Redesign S2) lands; then it reads that component for [tile]'s files.
- */
+internal fun Entry.isSwarmVideo(): Boolean = !locked && size > 0 && isStreamableLibraryEntry(this) &&
+    when (sourceKind.lowercase(Locale.ROOT)) {
+        "channel", "watch", "peartube-library", "peartube-global" -> true
+        "" -> !key.startsWith("ext:") && !key.startsWith("disc:") && !key.startsWith("seed-")
+        else -> false
+    }
+
+private fun titleRipeness(tile: LibraryTile): Ripeness? {
+    if (tile.kind == LibraryKind.Album) return null
+    if (tile.kind != LibraryKind.Series) {
+        return tile.items.firstOrNull()?.entry?.takeIf { it.isSwarmVideo() }?.let { ripenessOf(it) }
+    }
+    // Catalog items are ordered by season, episode, then largest version first.
+    // Never omit an unsupported episode: that could make a partial show read as Here.
+    val episodes = ArrayList<Entry>(tile.items.size)
+    for ((index, item) in tile.items.withIndex()) {
+        if (index > 0 && item.season != null && item.episode != null) {
+            val previous = tile.items[index - 1]
+            if (previous.season == item.season && previous.episode == item.episode) continue
+        }
+        if (!item.entry.isSwarmVideo()) return null
+        episodes.add(item.entry)
+    }
+    return weakestRipeness(episodes)
+}
+
 @Composable
-@Suppress("UNUSED_PARAMETER")
-internal fun TitleRipeness(tile: LibraryTile, modifier: Modifier = Modifier) = Unit
+internal fun TitleRipeness(tile: LibraryTile, modifier: Modifier = Modifier, color: Color = Dim) {
+    val ripeness = remember(tile) { titleRipeness(tile) } ?: return
+    RipenessLabel(ripeness, modifier, color)
+}
 
 /** What TalkBack reads for [SavedMark]. */
 internal const val SAVED_MARK = "Saved on this device"
@@ -3512,8 +3536,8 @@ private fun WatchFeaturedHero(
                 fontWeight = FontWeight.Medium,
                 maxLines = 1,
             )
-            TitleRipeness(heroTile)
         }
+        TitleRipeness(heroTile, color = Color.White.copy(alpha = 0.92f))
         if (started != null && started.progress.positionMs > 0L && started.progress.durationMs > 0L) {
             LinearProgressIndicator(
                 progress = { started.fraction.coerceIn(0.03f, 1f) },

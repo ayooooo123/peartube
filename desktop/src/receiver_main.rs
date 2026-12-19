@@ -46,7 +46,7 @@ use peartube::playback_continuity::{
 use peartube::settings::{Settings, SourceSpec};
 use peartube::soundfont;
 use peartube::video_queue::{
-    VideoQueueItem, VideoQueueSnapshot, VideoQueueSource, build_catalog_series_queue,
+    VideoPlay, VideoQueueItem, VideoQueueSnapshot, VideoQueueSource, build_catalog_series_queue,
     build_library_series_queue, extract_imdb_id, fisher_yates_shuffle, random_seed,
 };
 use peartube::worker::{
@@ -156,8 +156,6 @@ pub(crate) struct TvReceiverApp {
     pub(crate) search_cat_series: Vec<CatalogBrowseItem>,
     pub(crate) search_global_hits: Vec<GlobalHit>,
     pub(crate) search_ext_result: Option<peartube::external_api::ExternalSearchResult>,
-    /// A catalog or external play is opening; links count through `LINKS` instead (see `opening`).
-    pub(crate) play_busy: bool,
     pub(crate) poster_cache: HashMap<String, Arc<RenderImage>>,
     pub(crate) poster_pending: HashSet<String>,
     pub(crate) poster_failed: HashSet<String>,
@@ -209,7 +207,7 @@ pub(crate) struct TvReceiverApp {
     pub(crate) video_queue_index: Option<usize>,
     pub(crate) video_queue_shuffle: bool,
     pub(crate) video_queue_label: String,
-    pub(crate) video_queue_play_seq: u64,
+    video_play: VideoPlay,
     pub(crate) dismissed_skip_keys: HashSet<String>,
     pub(crate) play_mode: String,
     pub(crate) player: Option<Arc<Player>>,
@@ -342,12 +340,11 @@ impl TvReceiverApp {
             search_cat_series: Vec::new(),
             search_global_hits: Vec::new(),
             search_ext_result: None,
-            play_busy: false,
             video_queue: Vec::new(),
             video_queue_index: None,
             video_queue_shuffle: false,
             video_queue_label: String::new(),
-            video_queue_play_seq: 0,
+            video_play: VideoPlay::default(),
             dismissed_skip_keys: HashSet::new(),
             poster_cache: HashMap::new(),
             poster_pending: HashSet::new(),
@@ -885,13 +882,14 @@ impl TvReceiverApp {
 
     /// "Opening…": a play is opening or the link queue holds any link, waiting or running.
     pub(crate) fn opening(&self) -> bool {
-        self.play_busy || peartube::worker::LINKS.busy()
+        self.video_play.opening(&peartube::worker::LINKS)
     }
 
     /// Opens a link. Links run one at a time in arrival order (`LINKS`), so the newest link always lands last.
     pub(crate) fn open_global_uri(&mut self, uri: String, window: &mut Window, cx: &mut Context<Self>) {
         self.error = None;
         let turn = peartube::worker::LINKS.join();
+        let seq = self.video_play.select();
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
             let turn = turn.await;
@@ -901,6 +899,8 @@ impl TvReceiverApp {
             };
             let _ = this.update_in(cx, move |this, window, cx| {
                 match res {
+                    // Every link reaches the engine in order, but it must not replace a newer play.
+                    _ if this.video_play.sequence() != seq => {}
                     Ok(open) => {
                         if let Some(entry) = open.entry {
                             this.play_standalone_entry(entry, 0, None, window, cx);
@@ -950,7 +950,7 @@ impl TvReceiverApp {
         if let Some((tt, s, e)) = ep_expand
             && self.video_queue.len() <= 1
         {
-            let seq = self.video_queue_play_seq;
+            let seq = self.video_play.sequence();
             self.expand_series_queue_from_catalog(tt, (s, e), None, seq, cx);
         }
     }
@@ -967,23 +967,20 @@ impl TvReceiverApp {
             self.set_error("Local peer API is still starting.", cx);
             return;
         };
-        self.video_queue_play_seq = self.video_queue_play_seq.wrapping_add(1);
-        let seq = self.video_queue_play_seq;
-        self.play_busy = true;
+        let seq = self.video_play.begin_lookup();
         self.clear_error(cx);
 
         cx.spawn_in(window, async move |this, cx| {
             let res = run_blocking(move || client.external_play(&req)?.into_playable(&meta, &client)).await;
             let outcome = res.and_then(|r| r);
             let _ = this.update_in(cx, |this, window, cx| {
-                if this.video_queue_play_seq != seq {
+                if !this.video_play.finish_lookup(seq) {
                     return;
                 }
-                this.play_busy = false;
                 match outcome {
                     Ok((entry, ext_ctx)) => {
                         this.overlay = None;
-                        this.play_local_entry(entry, start_ms, ext_ctx, window, cx);
+                        this.play_ready_entry(entry, start_ms, ext_ctx, window, cx);
                         this.prewarm_next_queued_video(cx);
                     }
                     Err(err) => {
@@ -1007,14 +1004,16 @@ impl TvReceiverApp {
             p.resolving_id = Some(candidate_id.clone());
             p.error = None;
         }
-        self.play_busy = true;
+        let seq = self.video_play.begin_lookup();
         cx.notify();
 
         cx.spawn_in(window, async move |this, cx| {
             let res = run_blocking(move || client.external_resolve(&candidate_id)?.into_playable(&meta, &client)).await;
             let outcome = res.and_then(|r| r);
             let _ = this.update_in(cx, |this, window, cx| {
-                this.play_busy = false;
+                if !this.video_play.finish_lookup(seq) {
+                    return;
+                }
                 match outcome {
                     Ok((entry, ext_ctx)) => {
                         this.overlay = None;
@@ -1169,6 +1168,19 @@ impl TvReceiverApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.video_play.select();
+        self.play_ready_entry(entry, start_ms, ext_ctx, window, cx);
+    }
+
+    // Already selected: keep the sequence used by an in-flight series expansion.
+    fn play_ready_entry(
+        &mut self,
+        entry: Entry,
+        start_ms: u64,
+        ext_ctx: Option<ExternalPlayContext>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let mode = if entry.source_kind == "external" {
             format!("external:{}", entry.source)
         } else if entry.local {
@@ -1177,8 +1189,8 @@ impl TvReceiverApp {
             "p2p".into()
         };
         let url = entry.stream_url.clone();
+        self.stop_playback(window);
         self.active_entry = Some(entry);
-        self.cast_entry = None;
         self.open_video_player(
             VideoOpenArgs {
                 url,
@@ -1206,7 +1218,7 @@ impl TvReceiverApp {
         self.video_queue_index = None;
         self.video_queue_shuffle = false;
         self.video_queue_label.clear();
-        self.video_queue_play_seq = self.video_queue_play_seq.wrapping_add(1);
+        self.video_play.select();
     }
 
     fn prewarm_next_queued_video(&self, cx: &mut Context<Self>) {
@@ -1259,7 +1271,7 @@ impl TvReceiverApp {
                 return;
             }
             let _ = this.update(cx, |this, cx| {
-                if this.video_queue_play_seq != seq || items.len() <= this.video_queue.len() {
+                if this.video_play.sequence() != seq || items.len() <= this.video_queue.len() {
                     return;
                 }
                 if let Some(entry) = current_entry
@@ -1286,8 +1298,7 @@ impl TvReceiverApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.video_queue_play_seq = self.video_queue_play_seq.wrapping_add(1);
-        let seq = self.video_queue_play_seq;
+        let seq = self.video_play.select();
         let ep_pos = entry
             .season
             .zip(entry.episode)
@@ -1327,7 +1338,7 @@ impl TvReceiverApp {
             self.set_standalone_single_video_queue(VideoQueueItem::from_entry(entry.clone()));
         }
 
-        self.play_local_entry(entry, start_ms, ext_ctx, window, cx);
+        self.play_ready_entry(entry, start_ms, ext_ctx, window, cx);
         self.prewarm_next_queued_video(cx);
     }
 
@@ -1427,7 +1438,6 @@ impl TvReceiverApp {
         let pos = start_ms.unwrap_or(0);
         match item.source {
             VideoQueueSource::Library(entry) => {
-                self.video_queue_play_seq = self.video_queue_play_seq.wrapping_add(1);
                 self.play_local_entry(entry, pos, None, window, cx);
                 self.prewarm_next_queued_video(cx);
             }
@@ -1479,7 +1489,6 @@ impl TvReceiverApp {
         cx: &mut Context<Self>,
     ) {
         self.music.pause_for_video();
-        self.stop_playback(window);
         self.playback_origin = args.origin;
         self.play_mode = args.mode;
         self.external_ctx = args.ext_ctx;
@@ -1516,13 +1525,19 @@ impl TvReceiverApp {
                         let _ = tx.unbounded_send(event);
                     })
                 };
-                self.player = Some(Arc::new(player));
+                let player = Arc::new(player);
+                let source = Arc::downgrade(&player);
+                self.player = Some(player);
                 self.video = Some(video);
                 cx.spawn_in(window, async move |this, cx| {
                     while let Some(ev) = events.next().await {
                         let ended = matches!(ev, Event::Ended);
                         if this
                             .update_in(cx, |this, window, cx| {
+                                // A replaced player can still have an Ended event in its channel.
+                                if this.player.as_ref().is_none_or(|p| Arc::as_ptr(p) != source.as_ptr()) {
+                                    return;
+                                }
                                 this.report_now(cx);
                                 if ended {
                                     this.finish_ended(window, cx);
@@ -1576,7 +1591,7 @@ impl TvReceiverApp {
             let Some(url) = cmd.stream_url.or(cmd.http_stream_url) else { return };
             self.overlay = None;
             self.reset_video_queue_state();
-            self.active_entry = None;
+            self.stop_playback(window);
             self.cast_entry = cmd.entry;
             window.focus(&self.focus, cx);
             let mode = cmd.mode.unwrap_or_else(|| "http".into());

@@ -10,7 +10,45 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::api::{DiscoverItem, DiscoverWatchResult, discover_source_label};
 use crate::catalog::{VideoTile, is_saved};
 use crate::external_api::{CatalogTitleDetail, ExternalSearchRequest, PlayTargetMeta};
-use crate::worker::Entry;
+use crate::worker::{Entry, LinkQueue};
+
+/// The receiver's current video selection. A catalog lookup owns "Opening…" only
+/// until it finishes or another selection replaces it. Links count their own turns.
+#[derive(Default)]
+pub struct VideoPlay {
+    sequence: u64,
+    resolving: bool,
+}
+
+impl VideoPlay {
+    pub fn select(&mut self) -> u64 {
+        self.sequence = self.sequence.wrapping_add(1);
+        self.resolving = false;
+        self.sequence
+    }
+
+    pub fn begin_lookup(&mut self) -> u64 {
+        let sequence = self.select();
+        self.resolving = true;
+        sequence
+    }
+
+    pub fn finish_lookup(&mut self, sequence: u64) -> bool {
+        if self.sequence != sequence || !self.resolving {
+            return false;
+        }
+        self.resolving = false;
+        true
+    }
+
+    pub fn sequence(&self) -> u64 {
+        self.sequence
+    }
+
+    pub fn opening(&self, links: &LinkQueue) -> bool {
+        self.resolving || links.busy()
+    }
+}
 
 #[derive(Clone, Debug)]
 pub enum VideoQueueSource {
@@ -408,6 +446,38 @@ mod tests {
             size,
             ..Entry::default()
         }
+    }
+
+    #[test]
+    fn receiver_catalog_and_p2p_overlap_in_either_completion_order() {
+        static LINKS: LinkQueue = LinkQueue::new();
+        for link_first in [true, false] {
+            let mut play = VideoPlay::default();
+            let catalog = play.begin_lookup();
+            let turn = futures_executor::block_on(LINKS.join());
+            let p2p = play.select();
+            assert!(play.opening(&LINKS));
+            if !link_first {
+                assert!(!play.finish_lookup(catalog));
+                assert!(play.opening(&LINKS), "the link is still opening");
+            }
+            assert_eq!(play.sequence(), p2p);
+            drop(turn);
+            assert!(!play.opening(&LINKS), "Play and Next re-enable when the link drains");
+            if link_first {
+                assert!(!play.finish_lookup(catalog));
+                assert!(!play.opening(&LINKS));
+                assert_eq!(play.sequence(), p2p);
+            }
+        }
+
+        let mut play = VideoPlay::default();
+        let older = play.begin_lookup();
+        let newer = play.begin_lookup();
+        assert!(!play.finish_lookup(older));
+        assert!(play.opening(&LINKS), "a stale lookup cannot clear its successor");
+        assert!(play.finish_lookup(newer));
+        assert!(!play.opening(&LINKS));
     }
 
     #[test]

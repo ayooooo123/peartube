@@ -26,8 +26,6 @@ import androidx.compose.ui.test.swipeUp
 import com.peartube.app.AppModel
 import com.peartube.app.Entry
 import com.peartube.app.ExternalDiscoveryApi
-import com.peartube.app.LibraryCatalog
-import com.peartube.app.WatchHomeFilter
 import com.peartube.app.Screen
 import com.peartube.app.ShadowNoEngineBridge
 import com.peartube.app.SourceSpec
@@ -39,6 +37,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExecutorCoroutineDispatcher
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -180,8 +179,7 @@ class WatchRoomTest {
 
     @Test fun everySavedMarkAgreesWithTheSavedFilter() {
         // Show 2 has two episodes and only the first is on this device: partly saved, so saved like Movie B.
-        val entries = ENTRIES + entry("show-2-e2", "imdb:tt0000202:s01e02", "Show 2", local = false)
-        val model = start(entries)
+        val model = start(ENTRIES + entry("show-2-e2", "imdb:tt0000202:s01e02", "Show 2", local = false))
         val saved = linkedMapOf("Movie B" to true, "Show 2" to true, "Movie A" to false)
         val wrong = mutableListOf<String>()
         fun say(where: String, title: String, marked: Boolean) =
@@ -195,15 +193,23 @@ class WatchRoomTest {
         val tab = SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Tab) and hasText("My list")
         rule.onAllNodes(tab).onFirst().performClick()
         rule.waitForIdle()
-        rule.onAllNodes(hasText("Saved")).onFirst().performClick()
-        rule.waitForIdle()
-        val listed = saved.keys.filter { reveal(hasText(it)) }
-        if (listed != saved.filterValues { it }.keys.toList()) wrong += "My list › Saved lists $listed"
-        rule.onAllNodes(hasText("All")).onFirst().performClick()
-        rule.waitForIdle()
-        for ((title, isSaved) in saved) {
-            val marked = reveal(hasText(title) and hasContentDescription(SAVED_MARK))
-            if (marked != isSaved) wrong += say("My list row", title, marked)
+        if (exists(hasText("Saved"))) {
+            rule.onAllNodes(hasText("Saved")).onFirst().performClick()
+            rule.waitForIdle()
+            val listed = saved.keys.filter { reveal(hasText(it)) }
+            if (listed != saved.filterValues { it }.keys.toList()) wrong += "My list › Saved lists $listed"
+        } else {
+            wrong += "My list has no Saved chip"
+        }
+        if (exists(hasText("All"))) {
+            rule.onAllNodes(hasText("All")).onFirst().performClick()
+            rule.waitForIdle()
+            for ((title, isSaved) in saved) {
+                val marked = reveal(hasText(title) and hasContentDescription(SAVED_MARK))
+                if (marked != isSaved) wrong += say("My list row", title, marked)
+            }
+        } else {
+            wrong += "My list has no All chip"
         }
 
         // The title page's own mark stands alone, beside the facts; marks inside poster cards carry a title.
@@ -217,17 +223,23 @@ class WatchRoomTest {
             rule.waitForIdle()
         }
 
-        // Recently Watched under Saved: a finished library watch stays exactly when its title is saved.
+        // Recently Watched under Saved: a library watch stays exactly when its title is saved. Each card's title
+        // differs from the shelves' so only the Recently Watched card can match.
         val recent = listOf("Show 2" to "show-2", "Movie A" to "movie-a").map { (title, key) ->
-            RecentWatchEntry(id = key, kind = "library", title = title, entryKey = key, positionMs = 1_000L, durationMs = 1_000L)
+            RecentWatchEntry(
+                id = key, kind = "library", title = "Last night: $title", entryKey = key,
+                positionMs = 600_000L, durationMs = 1_000_000L, watchedAtMs = 1L,
+            )
         }
-        val view = watchHomeView(
-            WatchHomeFilter(saved = true), LibraryCatalog.build(entries).videos, emptyMap(), recent,
-            becauseYouWatched = emptyList(), homeShelves = emptyList(), movieShelves = emptyList(), seriesShelves = emptyList(),
-            cinema = null, cinemaLoading = false, privateRouting = false, genreItems = emptyList(), genreBusy = false,
-        )
+        @Suppress("UNCHECKED_CAST")
+        (AppModel::class.java.getDeclaredField("_recentWatches").apply { isAccessible = true }.get(model) as MutableStateFlow<List<RecentWatchEntry>>)
+            .value = recent
+        tapBar("Watch")
+        rule.onAllNodes(SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Tab) and hasText("Home")).onFirst().performClick()
+        model.watchSavedOnly.value = true
+        rule.waitForIdle()
         for ((title, isSaved) in listOf("Show 2" to true, "Movie A" to false)) {
-            val kept = view.recent.any { it.title == title }
+            val kept = reveal(hasText("Last night: $title"))
             if (kept != isSaved) wrong += "Recently Watched under Saved: $title is ${if (kept) "kept, though Saved leaves it out" else "left out, though Saved lists it"}"
         }
         assertTrue("Watch's saved marks disagree with Saved:\n" + wrong.joinToString("\n"), wrong.isEmpty())

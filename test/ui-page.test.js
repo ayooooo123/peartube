@@ -15,7 +15,7 @@ import { join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url))
-const COPIED = ['src/ui.js', 'web/assets']
+const COPIED = ['src/ui.js', 'src/song-id.js', 'web/assets']
 const sha256 = text => createHash('sha256').update(text).digest('hex')
 
 test('the page renders from only the paths that the Rust relay image copies', async t => {

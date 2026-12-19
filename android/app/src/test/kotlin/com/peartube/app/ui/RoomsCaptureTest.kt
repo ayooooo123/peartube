@@ -15,6 +15,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertCountEquals
@@ -28,6 +29,8 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.LayoutDirection
 import com.peartube.app.AcquireJob
 import com.peartube.app.AppModel
@@ -39,6 +42,7 @@ import com.peartube.app.MusicState
 import com.peartube.app.PinnedItem
 import com.peartube.app.Room
 import com.peartube.app.ShadowNoEngineBridge
+import com.peartube.app.StorageBreakdown
 import com.peartube.app.TrackItem
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExecutorCoroutineDispatcher
@@ -303,6 +307,26 @@ class RoomsCaptureTest {
         rule.onNodeWithText("Clip 1").assertIsDisplayed()
         rule.onNode(hasContentDescription("On this phone. Still checking who else has a copy.")).assertIsDisplayed()
         rule.onNodeWithText("Here · checking", useUnmergedTree = true).assertExists()
+    }
+
+    @Test @Config(qualifiers = "w320dp-h800dp-xhdpi")
+    fun storageActionsKeepTheirLabelsOnOneLine() {
+        newActivity()
+        val model = newModel()
+        model.settingsWorkspaceName.value = "Media"
+        model.storageBreakdown.value = StorageBreakdown()
+        activity.setContent { SettingsScreen(model) }
+        rule.onNodeWithText("Copy JSON").performScrollTo()
+        capture("storage-actions")
+        val labels = listOfNotNull("Inspect Storage".takeIf { model.supportsStorageBreakdown }, "Clear Cache", "Copy JSON")
+        for (label in labels) {
+            val layouts = mutableListOf<TextLayoutResult>()
+            rule.onNodeWithText(label).assertIsDisplayed()
+                .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(layouts) }
+            val layout = layouts.single()
+            assertEquals("$label must not wrap", 1, layout.lineCount)
+            assertTrue("$label must not be truncated", !layout.isLineEllipsized(0))
+        }
     }
 
     @Test fun aRestartOpensTheSavedRoomAndOldRoomsMoveToTheirNewHome() {

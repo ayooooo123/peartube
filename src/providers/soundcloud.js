@@ -62,20 +62,19 @@ export function createSoundcloudPlugin({
   apiBase = 'https://api-v2.soundcloud.com',
   searchTracks = null,
   searchTimeoutMs = 20_000,
-  onchange = null
+  onchange: notify = null
 }) {
   const canSearch = typeof searchTracks === 'function' || typeof fetchBytes === 'function'
   const canSave = typeof downloadPage === 'function'
   const available = canSearch && canSave
-  const saveJobs = createSaveJobs({ onchange })
-  const { publicJob, listJobs, getJob, cancelJob } = saveJobs
+  const saveJobs = createSaveJobs({ onchange: notify, storage, name: NAME })
+  const { listJobs, getJob, cancelJob, changed: onchange } = saveJobs
   const thumbUrls = new Map()
   const thumbs = new Map()
   const workRoot = join(storage, 'soundcloud-work')
   // Whatever a killed relay left half-downloaded.
   if (canSave) removeScratch(workRoot, NAME)
   let closed = false
-  let chain = Promise.resolve()
   let cachedClientId = null
   let lastSearchAt = null
   let lastResultCount = null
@@ -177,7 +176,8 @@ export function createSoundcloudPlugin({
     }
   }
 
-  async function mirror(payload = {}, ctx) {
+  // `resumed` (`{ jobId, created }`): a job that a restart runs again.
+  async function mirror(payload = {}, ctx, resumed = null) {
     if (!canSave) throw unavailable()
     const isSingle = !Array.isArray(payload.tracks) && typeof payload.url === 'string'
     let artist
@@ -233,7 +233,7 @@ export function createSoundcloudPlugin({
         `${String(t.track).padStart(2, '0')} - ${t.title}`,
         String(t.track).padStart(2, '0')
       ) + ext
-    const jobId = randomUUID()
+    const jobId = resumed?.jobId || randomUUID()
     const job = {
       jobId,
       id: release,
@@ -244,7 +244,7 @@ export function createSoundcloudPlugin({
       private: false,
       status: 'queued',
       phase: 'queued',
-      created: Date.now(),
+      created: resumed?.created || Date.now(),
       peer: null,
       queuePlace: null,
       file: fileOf(tracks[0], '.mp3'),
@@ -259,7 +259,6 @@ export function createSoundcloudPlugin({
       progressAt: Date.now(),
       controller: { aborted: false, onabort: null }
     }
-    saveJobs.add(job)
 
     const run = async () => {
       let workDir = null
@@ -325,9 +324,11 @@ export function createSoundcloudPlugin({
             name: fileOf(g.item, g.ext),
             sidecar: null
           }))
+          // Saved before the first file moves: a restart never runs a job again that may have placed files. A failed
+          // save fails the job here, before any move.
+          saveJobs.beforePlacing(job)
+          notify?.()
           placeFiles({ finalDir, folderName, pin, files, placed })
-          job.phase = 'importing'
-          onchange?.()
         }
         Object.assign(job, {
           status: 'announcing',
@@ -362,11 +363,7 @@ export function createSoundcloudPlugin({
       }
     }
 
-    const result = chain.then(run)
-    chain = result.catch(() => {})
-    if (payload.wait === true) return result
-    result.catch(() => {})
-    return { queued: true, job: publicJob(job) }
+    return saveJobs.enqueue(job, payload, ctx, resumed, run)
   }
 
   function info() {
@@ -411,8 +408,7 @@ export function createSoundcloudPlugin({
 
   async function stop() {
     closed = true
-    saveJobs.abortAll()
-    await chain
+    await saveJobs.stop()
   }
 
   return {
@@ -427,9 +423,14 @@ export function createSoundcloudPlugin({
     },
     search,
     mirror,
+    jobsReady: saveJobs.jobsReady,
     listJobs,
     getJob,
     cancelJob,
+    // Runs the jobs that the last close interrupted again (`createSaveJobs`).
+    resumePersisted(ctx) {
+      saveJobs.resume((request, resumed) => mirror(request, ctx, resumed))
+    },
     thumbnail,
     status: info,
     info,

@@ -35,6 +35,7 @@ import com.peartube.app.GlobalHit
 import com.peartube.app.GlobalSearch
 import com.peartube.app.IdentityInfo
 import com.peartube.app.JobListOrder
+import com.peartube.app.JobListView
 import com.peartube.app.LibraryCatalog
 import com.peartube.app.LibraryKind
 import com.peartube.app.LibraryTile
@@ -3163,10 +3164,12 @@ class TvModel(
 
     private suspend fun loadAcquireJobs() {
         val snapshot = jobLists.start()
-        loopbackApi.listJobs().onSuccess { jobs ->
+        loopbackApi.listJobs().onSuccess { answer ->
             if (!jobLists.accept(snapshot)) return@onSuccess
-            _externalSaves.value = _externalSaves.value.reconcile(jobs, snapshot)
-            _acquireJobs.value = jobs
+            val view = JobListView(jobs = _acquireJobs.value, saves = _externalSaves.value)
+                .apply(answer.jobs, answer.complete, snapshot).view
+            _externalSaves.value = view.saves
+            _acquireJobs.value = view.jobs
         }
     }
 

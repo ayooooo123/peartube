@@ -115,7 +115,11 @@ function buildHandlers(getState, { ensureHttpBridge = null, notify = null } = {}
       const st = S()
       const base = st.acquirer ? st.acquirer.list() : st.fallbackJobs?.() || []
       const extra = st.mirror?.listProviderJobs?.() || []
-      return { jobs: extra.length ? [...base, ...extra] : base }
+      // `complete`: as GET /v1/jobs.
+      return {
+        jobs: extra.length ? [...base, ...extra] : base,
+        complete: st.mirror?.jobsReady === true
+      }
     },
     'jobs.get': async ({ id } = {}) => {
       const st = S()

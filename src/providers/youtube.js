@@ -91,17 +91,15 @@ export function createYoutubePlugin({
   // `(url) => Promise<{ status, headers, body: bytes }>`: the relay's guarded fetch, for result pictures.
   fetchBytes = null,
   searchTimeoutMs = 20_000,
-  onchange = null
+  onchange: notify = null
 }) {
   const available = typeof ubitInfo === 'function' && typeof downloadPage === 'function'
-  const saveJobs = createSaveJobs({ onchange })
-  const { publicJob, listJobs, getJob, cancelJob } = saveJobs
+  const saveJobs = createSaveJobs({ onchange: notify, storage, name: 'youtube' })
+  const { listJobs, getJob, cancelJob, changed: onchange } = saveJobs
   const workRoot = join(storage, 'youtube-work')
   // Whatever a killed relay left half-downloaded.
   if (available) removeScratch(workRoot, 'youtube')
   let closed = false
-  // `ubit` holds one connection at a time, so saves run one after another across jobs.
-  let chain = Promise.resolve()
   let lastSearchAt = null
   let lastResultCount = null
   let emptyStreak = 0
@@ -156,8 +154,8 @@ export function createYoutubePlugin({
   }
 
   // Artist and album come from the caller: a video title is not album metadata, and guessing it here would file
-  // albums under whatever an uploader typed.
-  async function mirror(payload = {}, ctx) {
+  // albums under whatever an uploader typed. `resumed` (`{ jobId, created }`): a job that a restart runs again.
+  async function mirror(payload = {}, ctx, resumed = null) {
     if (!available) throw unavailable()
     const artist = safeSegment(payload.artist, '').slice(0, 120)
     const album = safeSegment(payload.album, '').slice(0, 120)
@@ -198,7 +196,7 @@ export function createYoutubePlugin({
         `${String(t.track).padStart(2, '0')} - ${t.title}`,
         String(t.track).padStart(2, '0')
       ) + ext
-    const jobId = randomUUID()
+    const jobId = resumed?.jobId || randomUUID()
     const job = {
       jobId,
       id: release,
@@ -210,7 +208,7 @@ export function createYoutubePlugin({
       // 'queued' (behind another save) | 'transferring' | 'announcing' | 'done' | 'failed' | 'cancelled'
       status: 'queued',
       phase: 'queued',
-      created: Date.now(),
+      created: resumed?.created || Date.now(),
       peer: null,
       queuePlace: null,
       file: fileOf(tracks[0], '.m4a'),
@@ -227,7 +225,6 @@ export function createYoutubePlugin({
       progressAt: Date.now(),
       controller: { aborted: false, onabort: null }
     }
-    saveJobs.add(job)
 
     const run = async () => {
       let workDir = null
@@ -317,9 +314,11 @@ export function createYoutubePlugin({
             name: fileOf(g.item, g.ext),
             sidecar: null
           }))
+          // Saved before the first file moves: a restart never runs a job again that may have placed files. A failed
+          // save fails the job here, before any move.
+          saveJobs.beforePlacing(job)
+          notify?.()
           placeFiles({ finalDir, folderName, pin, files, placed })
-          job.phase = 'importing'
-          onchange?.()
         }
         // 'waiting' (for another import to finish; Cancel still works) then 'importing' (this album's own files).
         Object.assign(job, {
@@ -355,11 +354,7 @@ export function createYoutubePlugin({
       }
     }
 
-    const result = chain.then(run)
-    chain = result.catch(() => {})
-    if (payload.wait === true) return result
-    result.catch(() => {})
-    return { queued: true, job: publicJob(job) }
+    return saveJobs.enqueue(job, payload, ctx, resumed, run)
   }
 
   function info() {
@@ -415,10 +410,7 @@ export function createYoutubePlugin({
 
   async function stop() {
     closed = true
-    saveJobs.abortAll()
-    // Each job above ends at its next step (a killed download, the wait's next check), so this is short; it keeps
-    // a job from writing after the host has closed.
-    await chain
+    await saveJobs.stop()
   }
 
   return {
@@ -433,9 +425,14 @@ export function createYoutubePlugin({
     },
     search,
     mirror,
+    jobsReady: saveJobs.jobsReady,
     listJobs,
     getJob,
     cancelJob,
+    // Runs the jobs that the last close interrupted again (`createSaveJobs`).
+    resumePersisted(ctx) {
+      saveJobs.resume((request, resumed) => mirror(request, ctx, resumed))
+    },
     thumbnail,
     stop,
     info

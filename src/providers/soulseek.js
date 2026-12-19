@@ -783,7 +783,7 @@ export function createSoulseekPlugin({
       })
     } catch (err) {
       logger.error('soulseek jobs load failed:', err?.message || err)
-      return
+      return false
     }
     if (!parsed) return
     const now = Date.now()
@@ -1033,8 +1033,6 @@ export function createSoulseekPlugin({
     const { username, callerId, callerRelease, rawTitle, callerTrack } = request
     const albumTotal = () =>
       items.every((f) => f.size > 0) ? items.reduce((sum, f) => sum + f.size, 0) : null
-    mkdirSync(workDir, { recursive: true, mode: 0o700 })
-
     const downloadAttempt = (activeClient, item, tmpDest, onProgress) =>
       new Promise((resolve, reject) => {
         let phase = 'queued'
@@ -1146,6 +1144,10 @@ export function createSoulseekPlugin({
     const downloaded = []
     meta.activeRunner = true
     try {
+      const ready = ctx?.waitForStartup?.(meta)
+      if (ready) await ready
+      if (closed || job.cancelled) throw new Error('Cancelled')
+      mkdirSync(workDir, { recursive: true, mode: 0o700 })
       const activeClientRef = { client: initialClient || (await loginWithBackoff(job)) }
       for (let i = 0; i < items.length; i++) {
         if (closed || job.cancelled) throw new Error('Cancelled')
@@ -1512,7 +1514,8 @@ export function createSoulseekPlugin({
     if (!items.length)
       throw Object.assign(new Error('files must list at least one audio file'), { status: 400 })
 
-    const c = await ensureLoggedIn()
+    const c = ctx?.waitForStartup ? null : await ensureLoggedIn()
+    if (closed) throw Object.assign(new Error('The app is closing.'), { status: 503 })
     const callerId = typeof payload.id === 'string' ? payload.id.trim().toLowerCase() : ''
     const callerRelease = parseRelease(callerId) || parseRelease(payload.releaseId)
     const rawTitle =
@@ -1565,8 +1568,6 @@ export function createSoulseekPlugin({
     })
     saveJobs()
     onchange?.()
-
-    mkdirSync(workDir, { recursive: true, mode: 0o700 })
 
     const runDownload = () => executeJob(jobId, c, ctx)
 
@@ -1648,6 +1649,7 @@ export function createSoulseekPlugin({
     ) {
       j.cancelled = true
       j.status = 'cancelled'
+      meta?.onabort?.()
       notifyWake()
       if (persistJobs && meta && !meta.activeRunner) cleanupDir(meta.workDir)
       saveJobs()
@@ -1756,7 +1758,7 @@ export function createSoulseekPlugin({
     return active
   }
 
-  function configure({ slskUser: nextUser, slskPass: nextPass, slskServer: nextServer } = {}) {
+  function configure({ slskUser: nextUser, slskPass: nextPass, slskServer: nextServer } = {}, ctx) {
     let changed = false
     if (nextUser !== undefined && String(nextUser).trim() !== creds.user) {
       creds.user = String(nextUser).trim()
@@ -1784,7 +1786,7 @@ export function createSoulseekPlugin({
         )
       }
       onchange?.()
-      if (persistJobs) wakeJobs(hostCtx)
+      if (persistJobs) wakeJobs(ctx || hostCtx)
     }
   }
 
@@ -1831,6 +1833,7 @@ export function createSoulseekPlugin({
   async function stop() {
     closed = true
     for (const j of jobs.values()) {
+      jobMeta.get(j.jobId)?.onabort?.()
       if (persistJobs) {
         if (
           j.status === 'queued' ||
@@ -1856,7 +1859,7 @@ export function createSoulseekPlugin({
     closeClient()
   }
 
-  if (persistJobs) loadPersistedJobs()
+  const jobsReady = !persistJobs || loadPersistedJobs() !== false
   // Probe addon availability lazily when configured so /v1/plugins stays unconfigured-inert when credentials are empty,
   // and reports `unavailable` when configured on a platform without a prebuild.
   if (configured())
@@ -1896,6 +1899,7 @@ export function createSoulseekPlugin({
     browse,
     mirror,
     configure,
+    jobsReady,
     listJobs,
     getJob,
     cancelJob,

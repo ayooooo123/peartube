@@ -274,8 +274,8 @@ export async function createMirrorHost({
   // How long an imported file waits for its channel write before the import moves on (`announceWithin`).
   announceTimeoutMs = 60_000,
   onchange = null,
-  // Called with the host before the startup backfill and folder import, so a caller can close it while they run.
-  // A host that is closed inside this call starts neither.
+  // Called with the host (the one this call resolves to) before the startup backfill and folder import, so a caller
+  // can use it, and list every job, while they run, or close it. A host that is closed inside this call starts neither.
   onstarting = null
 }) {
   const plugins = new Map()
@@ -292,6 +292,25 @@ export async function createMirrorHost({
     logger.error('mirror watch ledger load failed:', err?.message || err)
   }
   let closed = null // The close promise, set before the first plugin stops.
+  // Admit jobs immediately, but hold their transfers until the startup scans release the folder.
+  // Cancel and shutdown must settle wait:true without waiting for a blocked scan.
+  let startupWaiters = new Set()
+  function waitForStartup(controller) {
+    if (!startupWaiters) return
+    if (closed || controller.aborted) throw Object.assign(new Error('Cancelled'), { status: 502 })
+    const { promise, resolve, reject } = Promise.withResolvers()
+    const ready = () => {
+      controller.onabort = null
+      resolve()
+    }
+    controller.onabort = () => {
+      startupWaiters.delete(ready)
+      controller.onabort = null
+      reject(Object.assign(new Error('Cancelled'), { status: 502 }))
+    }
+    startupWaiters.add(ready)
+    return promise
+  }
   let stopCaller = null // The plugin whose stop() the host is calling right now: the synchronous part of that call only.
   let othersStopped = null // What a close() call made in that part gets.
   const closeCallers = new Set() // The plugins that made such a call.
@@ -305,6 +324,7 @@ export async function createMirrorHost({
       node,
       storage,
       acquirer,
+      waitForStartup: startupWaiters ? waitForStartup : null,
       async has({ id = null, sha256 = null } = {}) {
         if (acquirer) {
           const active = acquirer
@@ -1656,74 +1676,6 @@ export async function createMirrorHost({
   }
 
   let timer = null
-  onstarting?.({ close })
-  if (mirrorChannel && !closed) {
-    const writable = typeof node.status === 'function' ? node.status()?.writable !== false : true
-    if (writable) await run('channel-backfill').catch(() => {})
-  }
-  if (rechunk && !closed) {
-    run('blob-rechunk').catch(() => {})
-  } else if (!closed) {
-    // Count legacy blobs without moving any, so the UI can offer the migration only when there is something to migrate.
-    node
-      .rechunkLegacyBlobs?.({ limit: 0 })
-      .then((res) => {
-        if (!rechunkProgress.running)
-          rechunkProgress = { ...rechunkProgress, ...res, running: false }
-      })
-      .catch(() => {})
-  }
-  // The folder import stops between files once the host is closed.
-  const canWrite = typeof node.status === 'function' ? node.status()?.writable !== false : true
-  if (watchDir && canWrite && !closed) {
-    mkdirSync(watchDir, { recursive: true })
-    await run('watch-dir').catch(() => {})
-  }
-  if (
-    canWrite &&
-    existsSync(stagingDir) &&
-    (!watchDir || resolve(watchDir) !== resolve(stagingDir)) &&
-    !closed
-  ) {
-    await scanFolder(stagingDir, ctxFor('watch-dir'), 'staging:').catch(() => {})
-  }
-  if (configuredFeeds.length && !closed) {
-    run('feed-mirror').catch(() => {})
-  }
-  if (replicateEnabled && !closed) {
-    run('p2p-replicate').catch(() => {})
-  }
-  if (hiverelayPlugin.enabled() && !closed) {
-    run('hiverelay-seed').catch(() => {})
-  }
-  if (mediaCheckEnabled && !closed) {
-    run('media-check').catch(() => {})
-  }
-  if (!closed) {
-    soulseekPlugin.resumePersisted?.(ctxFor('soulseek'))
-  }
-
-  timer =
-    pollIntervalMs > 0 && !closed
-      ? setInterval(async () => {
-          if (closed) return
-          for (const [name, p] of plugins) {
-            if (typeof p.poll !== 'function') continue
-            try {
-              const res = await p.poll(ctxFor(name))
-              if (res) {
-                const st = stats.get(name)
-                st.lastRunAt = Date.now()
-                st.lastResult = res
-              }
-            } catch (err) {
-              const st = stats.get(name)
-              st.lastError = err.message
-            }
-          }
-        }, pollIntervalMs)
-      : null
-  timer?.unref?.()
 
   function list() {
     return [...plugins.entries()].map(([name, p]) => ({
@@ -1767,11 +1719,10 @@ export async function createMirrorHost({
       if (replicateEnabled) run('p2p-replicate').catch(() => {})
     }
     if (nextSlskUser !== undefined || nextSlskPass !== undefined || nextSlskServer !== undefined) {
-      soulseekPlugin.configure({
-        slskUser: nextSlskUser,
-        slskPass: nextSlskPass,
-        slskServer: nextSlskServer
-      })
+      soulseekPlugin.configure(
+        { slskUser: nextSlskUser, slskPass: nextSlskPass, slskServer: nextSlskServer },
+        ctxFor('soulseek')
+      )
     }
     onchange?.()
   }
@@ -2011,7 +1962,7 @@ export async function createMirrorHost({
     return out
   }
 
-  return {
+  const host = {
     register,
     run,
     list,
@@ -2129,6 +2080,10 @@ export async function createMirrorHost({
         throw Object.assign(new Error(`Unknown provider: ${name}`), { status: 404 })
       return p.mirror(payload, ctxFor(name))
     },
+    get jobsReady() {
+      for (const plugin of plugins.values()) if (plugin.jobsReady === false) return false
+      return true
+    },
     // `names`: list only the jobs of these plugins; without it, every plugin's jobs.
     listProviderJobs(names = null) {
       const out = []
@@ -2160,6 +2115,7 @@ export async function createMirrorHost({
       return null
     },
     wakeProviderJobs() {
+      if (startupWaiters || closed) return 0
       let count = 0
       for (const [name, p] of plugins) {
         count += Number(p.wakeJobs?.(ctxFor(name))) || 0
@@ -2167,4 +2123,78 @@ export async function createMirrorHost({
       return count
     }
   }
+
+  // From here on the host answers, and lists every provider's jobs, while the startup work below runs: a channel
+  // backfill or a first folder import can take minutes.
+  onstarting?.(host)
+  if (mirrorChannel && !closed) {
+    const writable = typeof node.status === 'function' ? node.status()?.writable !== false : true
+    if (writable) await run('channel-backfill').catch(() => {})
+  }
+  if (rechunk && !closed) {
+    run('blob-rechunk').catch(() => {})
+  } else if (!closed) {
+    // Count legacy blobs without moving any, so the UI can offer the migration only when there is something to migrate.
+    node
+      .rechunkLegacyBlobs?.({ limit: 0 })
+      .then((res) => {
+        if (!rechunkProgress.running)
+          rechunkProgress = { ...rechunkProgress, ...res, running: false }
+      })
+      .catch(() => {})
+  }
+  // The folder import stops between files once the host is closed.
+  const canWrite = typeof node.status === 'function' ? node.status()?.writable !== false : true
+  if (watchDir && canWrite && !closed) {
+    mkdirSync(watchDir, { recursive: true })
+    await run('watch-dir').catch(() => {})
+  }
+  if (
+    canWrite &&
+    existsSync(stagingDir) &&
+    (!watchDir || resolve(watchDir) !== resolve(stagingDir)) &&
+    !closed
+  ) {
+    await scanFolder(stagingDir, ctxFor('watch-dir'), 'staging:').catch(() => {})
+  }
+  // A resumed download can finish before the initial scan releases the folder. Don't spend its
+  // ordinary import timeout waiting for startup; the queued jobs were already visible above.
+  for (const ready of startupWaiters) ready()
+  startupWaiters = null
+  if (!closed) for (const [name, p] of plugins) p.resumePersisted?.(ctxFor(name))
+  if (configuredFeeds.length && !closed) {
+    run('feed-mirror').catch(() => {})
+  }
+  if (replicateEnabled && !closed) {
+    run('p2p-replicate').catch(() => {})
+  }
+  if (hiverelayPlugin.enabled() && !closed) {
+    run('hiverelay-seed').catch(() => {})
+  }
+  if (mediaCheckEnabled && !closed) {
+    run('media-check').catch(() => {})
+  }
+
+  timer =
+    pollIntervalMs > 0 && !closed
+      ? setInterval(async () => {
+          if (closed) return
+          for (const [name, p] of plugins) {
+            if (typeof p.poll !== 'function') continue
+            try {
+              const res = await p.poll(ctxFor(name))
+              if (res) {
+                const st = stats.get(name)
+                st.lastRunAt = Date.now()
+                st.lastResult = res
+              }
+            } catch (err) {
+              const st = stats.get(name)
+              st.lastError = err.message
+            }
+          }
+        }, pollIntervalMs)
+      : null
+  timer?.unref?.()
+  return host
 }

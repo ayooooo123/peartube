@@ -2091,9 +2091,13 @@ fn sync_dir(dir: &Path) -> std::io::Result<()> {
     std::fs::File::open(dir)?.sync_all()
 }
 
-/// Copies `from` into the new folder `to`, syncing every file and folder.
+/// Stage each directory privately from creation, then restore its exact mode
+/// after copying its children. The process umask must not change the final mode.
 fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
-    std::fs::create_dir(to)?;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+    let permissions = std::fs::metadata(from)?.permissions();
+    std::fs::DirBuilder::new().mode(permissions.mode() & 0o700).create(to)?;
     for entry in std::fs::read_dir(from)? {
         let entry = entry?;
         let kind = entry.file_type()?;
@@ -2109,11 +2113,15 @@ fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
             return Err(std::io::Error::other(format!("cannot copy {}", entry.path().display())));
         }
     }
+    std::fs::set_permissions(to, permissions)?;
     sync_dir(to)
 }
 
-/// Fails unless every entry under `from` is in `to` with the same kind and bytes.
+/// Verify directory modes as well as file contents before publishing the copy.
 fn verify_tree(from: &Path, to: &Path) -> std::io::Result<()> {
+    if std::fs::metadata(from)?.permissions() != std::fs::metadata(to)?.permissions() {
+        return Err(std::io::Error::other(format!("directory permissions differ for {}", from.display())));
+    }
     for entry in std::fs::read_dir(from)? {
         let entry = entry?;
         let kind = entry.file_type()?;
@@ -2326,6 +2334,48 @@ mod tests {
             check(case.name, "Application Support", &new_root, case.new_left);
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cross_volume_copy_preserves_private_and_shared_directory_modes() -> std::io::Result<()> {
+        use std::cell::Cell;
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!("peartube-copy-modes-{}", std::process::id()));
+        let old = root.join("Caches/cast");
+        let new = root.join("Support/cast");
+        let dirs = [("", 0o700), ("shared", 0o755), ("shared/private", 0o700), ("group", 0o750)];
+        fs::create_dir(&root)?;
+        for (path, mode) in dirs {
+            let dir = old.join(path);
+            fs::create_dir_all(&dir)?;
+            fs::set_permissions(&dir, fs::Permissions::from_mode(mode))?;
+        }
+        let file = "shared/private/receiver.json";
+        fs::write(old.join(file), b"synthetic")?;
+        fs::set_permissions(old.join(file), fs::Permissions::from_mode(0o600))?;
+
+        let modes = |base: &Path| dirs.map(|(path, _)| {
+            fs::metadata(base.join(path)).expect("copied directory").permissions().mode() & 0o777
+        });
+        let staged = Cell::new(None);
+        let outcome = move_folder(&old, &new, &|from, to| {
+            if from == old {
+                return Err(std::io::ErrorKind::CrossesDevices.into());
+            }
+            staged.set(Some(modes(from)));
+            fs::rename(from, to)
+        })?;
+        let installed = modes(&new);
+        let file_mode = fs::metadata(new.join(file))?.permissions().mode() & 0o777;
+        fs::remove_dir_all(&root)?;
+        let expected = dirs.map(|(_, mode)| mode);
+        assert_eq!(outcome, EngineDirMove::Copied);
+        assert_eq!(staged.get(), Some(expected), "before staging is published");
+        assert_eq!(installed, expected, "after migration");
+        assert_eq!(file_mode, 0o600);
+        Ok(())
     }
 
     #[test]

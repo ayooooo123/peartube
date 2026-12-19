@@ -889,7 +889,7 @@ impl TvReceiverApp {
     pub(crate) fn open_global_uri(&mut self, uri: String, window: &mut Window, cx: &mut Context<Self>) {
         self.error = None;
         let turn = peartube::worker::LINKS.join();
-        let seq = self.video_play.select();
+        let seq = self.video_play.begin_lookup();
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
             let turn = turn.await;
@@ -900,7 +900,7 @@ impl TvReceiverApp {
             let _ = this.update_in(cx, move |this, window, cx| {
                 match res {
                     // Every link reaches the engine in order, but it must not replace a newer play.
-                    _ if this.video_play.sequence() != seq => {}
+                    _ if !this.video_play.finish_lookup(seq) => {}
                     Ok(open) => {
                         if let Some(entry) = open.entry {
                             this.play_standalone_entry(entry, 0, None, window, cx);
@@ -1000,11 +1000,12 @@ impl TvReceiverApp {
         cx: &mut Context<Self>,
     ) {
         let Some(client) = self.api_client() else { return };
-        if let Some(TvOverlay::SourcesPicker(p)) = &mut self.overlay {
-            p.resolving_id = Some(candidate_id.clone());
+        let seq = if let Some(TvOverlay::SourcesPicker(p)) = &mut self.overlay {
             p.error = None;
-        }
-        let seq = self.video_play.begin_lookup();
+            self.video_play.begin_source(candidate_id.clone())
+        } else {
+            self.video_play.begin_lookup()
+        };
         cx.notify();
 
         cx.spawn_in(window, async move |this, cx| {
@@ -1021,7 +1022,6 @@ impl TvReceiverApp {
                     }
                     Err(err) => {
                         if let Some(TvOverlay::SourcesPicker(p)) = &mut this.overlay {
-                            p.resolving_id = None;
                             p.error = Some(err.into());
                             cx.notify();
                         } else {
@@ -1040,7 +1040,6 @@ impl TvReceiverApp {
             TvOverlay::SourcesPicker(Box::new(TvSourcesPickerState {
                 meta,
                 loading: true,
-                resolving_id: None,
                 saving_id: None,
                 result: None,
                 error: None,
@@ -1648,6 +1647,12 @@ impl TvReceiverApp {
                 "ended": true,
             });
             report_state(payload, cx);
+        }
+        // Ended belongs to the outgoing player, not the user's pending replacement.
+        if self.video_play.replacement_pending() {
+            self.stop_playback(window);
+            cx.notify();
+            return;
         }
         if self.playback_origin == PlaybackOrigin::LocalOrExternal
             && self.play_next_in_video_queue(window, cx)

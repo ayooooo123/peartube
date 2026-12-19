@@ -12,33 +12,51 @@ use crate::catalog::{VideoTile, is_saved};
 use crate::external_api::{CatalogTitleDetail, ExternalSearchRequest, PlayTargetMeta};
 use crate::worker::{Entry, LinkQueue};
 
-/// The receiver's current video selection. A catalog lookup owns "Opening…" only
-/// until it finishes or another selection replaces it. Links count their own turns.
+/// A single owner for the receiver and Sources picker opening indicators.
 #[derive(Default)]
 pub struct VideoPlay {
     sequence: u64,
-    resolving: bool,
+    pending: Option<PendingPlay>,
+}
+
+enum PendingPlay {
+    Lookup,
+    Source(String),
 }
 
 impl VideoPlay {
     pub fn select(&mut self) -> u64 {
         self.sequence = self.sequence.wrapping_add(1);
-        self.resolving = false;
+        self.pending = None;
         self.sequence
     }
 
     pub fn begin_lookup(&mut self) -> u64 {
         let sequence = self.select();
-        self.resolving = true;
+        self.pending = Some(PendingPlay::Lookup);
         sequence
     }
 
-    pub fn finish_lookup(&mut self, sequence: u64) -> bool {
-        if self.sequence != sequence || !self.resolving {
-            return false;
+    pub fn begin_source(&mut self, id: String) -> u64 {
+        let sequence = self.select();
+        self.pending = Some(PendingPlay::Source(id));
+        sequence
+    }
+
+    pub fn resolving_source(&self) -> Option<&str> {
+        match &self.pending {
+            Some(PendingPlay::Source(id)) => Some(id),
+            _ => None,
         }
-        self.resolving = false;
-        true
+    }
+
+    pub fn finish_lookup(&mut self, sequence: u64) -> bool {
+        self.sequence == sequence && self.pending.take().is_some()
+    }
+
+    /// The outgoing player may end while its replacement is still opening.
+    pub fn replacement_pending(&self) -> bool {
+        self.pending.is_some()
     }
 
     pub fn sequence(&self) -> u64 {
@@ -46,7 +64,7 @@ impl VideoPlay {
     }
 
     pub fn opening(&self, links: &LinkQueue) -> bool {
-        self.resolving || links.busy()
+        self.replacement_pending() || links.busy()
     }
 }
 
@@ -455,13 +473,14 @@ mod tests {
             let mut play = VideoPlay::default();
             let catalog = play.begin_lookup();
             let turn = futures_executor::block_on(LINKS.join());
-            let p2p = play.select();
+            let p2p = play.begin_lookup();
             assert!(play.opening(&LINKS));
             if !link_first {
                 assert!(!play.finish_lookup(catalog));
                 assert!(play.opening(&LINKS), "the link is still opening");
             }
-            assert_eq!(play.sequence(), p2p);
+            assert!(play.finish_lookup(p2p));
+            assert!(play.opening(&LINKS));
             drop(turn);
             assert!(!play.opening(&LINKS), "Play and Next re-enable when the link drains");
             if link_first {
@@ -478,6 +497,25 @@ mod tests {
         assert!(play.opening(&LINKS), "a stale lookup cannot clear its successor");
         assert!(play.finish_lookup(newer));
         assert!(!play.opening(&LINKS));
+    }
+
+    #[test]
+    fn receiver_pending_source_outlives_the_player_but_not_a_new_selection() {
+        let mut play = VideoPlay::default();
+        let first = play.begin_source("first".into());
+        assert!(play.replacement_pending(), "do not auto-advance the outgoing player");
+        assert_eq!(play.resolving_source(), Some("first"));
+        let next = play.begin_source("next".into());
+        assert!(!play.finish_lookup(first));
+        assert_eq!(play.resolving_source(), Some("next"));
+        assert!(play.finish_lookup(next));
+        assert_eq!(play.resolving_source(), None);
+
+        let cancelled = play.begin_source("cancelled".into());
+        play.select();
+        assert_eq!(play.resolving_source(), None);
+        assert!(!play.finish_lookup(cancelled));
+        assert!(!play.replacement_pending());
     }
 
     #[test]

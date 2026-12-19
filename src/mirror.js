@@ -1092,6 +1092,8 @@ export async function createMirrorHost({
       await waitWhileViewersBusy()
       if (replicaStopped() || opened !== epoch) return null
       const handle = {
+        // The stall clock starts here at the earliest: a pacer wait is not the source's silence.
+        openedAt: Date.now(),
         start,
         end,
         range: core.download({ start, end, linear: true }),
@@ -1143,9 +1145,9 @@ export async function createMirrorHost({
             dropNext()
             await waitWhileViewersBusy()
             if (replicaStopped()) return { ok: false, reason: 'closed' }
-            lastProgressAt = Date.now()
             cur = await openWin(resumeAt)
             if (!cur) return { ok: false, reason: 'closed' }
+            lastProgressAt = Math.max(lastProgressAt, cur.openedAt)
             next = openNext(cur)
             continue
           }
@@ -1175,6 +1177,7 @@ export async function createMirrorHost({
         closeWin(cur)
         cur = null
         cur = await next
+        if (cur) lastProgressAt = Math.max(lastProgressAt, cur.openedAt)
         next = openNext(cur)
       }
       return { ok: (await countHave()) >= slice.blockLength, bytes: slice.size }

@@ -201,9 +201,10 @@ export function createTrafficGate({ node, uploadMbps = 0 }) {
   if (!node.privateRouting) {
     detachConnections = node.onConnection(attachConnection)
     for (const conn of node.peerConnections()) attachConnection(conn)
-    tickTimer = setInterval(tick, TICK_MS)
-    tickTimer.unref?.()
   }
+  // Private routing opens no busy channel, but its viewers still hold this relay's backfill.
+  tickTimer = setInterval(tick, TICK_MS)
+  tickTimer.unref?.()
 
   return {
     markBulk,

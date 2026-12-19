@@ -3075,7 +3075,9 @@ export async function createBlobs(ctx) {
     lastUsedAt,
     slotSet,
     blobsKey,
-    lastHttpViewAt: () => lastHttpViewAt,
+    // A viewer is playing over HTTP: a request started within 3 s, or the blob server still streams to one.
+    httpViewing: () =>
+      !isWorklet && (Date.now() - lastHttpViewAt < 3000 || Boolean(server?.viewing(3000))),
     isOwnedBlob,
     adoptOwned,
     resolveVideoKey,

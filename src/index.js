@@ -513,7 +513,7 @@ async function openNode(
     telemetry: ctx.telemetry.snapshot,
     status,
     streamUrl: ctx.blobs.streamUrl,
-    httpViewing: () => Date.now() - ctx.blobs.lastHttpViewAt() < 3000,
+    httpViewing: ctx.blobs.httpViewing,
     markBulkPeer: (hex, on) => {
       if (hex) on ? ctx.blobs.bulkPeers.add(hex) : ctx.blobs.bulkPeers.delete(hex)
     },

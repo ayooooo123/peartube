@@ -72,6 +72,7 @@ import com.peartube.app.ArtistGroup
 import com.peartube.app.EntryMediaInfo
 import com.peartube.app.LibraryCatalog
 import com.peartube.app.Entry
+import com.peartube.app.FavoriteArtistRecord
 import com.peartube.app.FavoriteArtistReducer
 import com.peartube.app.FollowedChannel
 import com.peartube.app.LibraryTile
@@ -122,6 +123,12 @@ private fun SuggestedHeading() {
         Text("Suggested", color = Ink, fontSize = 15.sp, fontWeight = FontWeight.Bold)
         Text("Not in your library", color = Dim, fontSize = 12.sp)
     }
+}
+
+/** Every Followed Artists list: a library artist (no browse id) opens its library page, a YouTube Music artist its own. */
+internal fun openFollowedArtist(model: AppModel, artist: FavoriteArtistRecord, onOpenArtist: (String) -> Unit) {
+    if (artist.browseId.isBlank()) onOpenArtist(fold(artist.name))
+    else model.openExternalArtist(artist.browseId, artist.name, artist.artUrl)
 }
 
 /** The one rule for a song's pear: an unlocked, playable swarm song (Tracks rows and album page rows). */
@@ -356,10 +363,6 @@ fun ListenScreen(
     // On this phone (savedOnly) is its own view: the song list under one predicate, the saved songs. The other
     // chips show the whole library.
     val artists = remember(catalog.albums) { buildArtists(catalog.albums) }
-    fun openFollowedArtist(browseId: String, name: String, artUrl: String) {
-        if (browseId.isBlank()) onOpenArtist(fold(name))
-        else model.openExternalArtist(browseId, name, artUrl)
-    }
     val tracks = remember(catalog.albums, savedOnly, trackFilter, trackSort, sortAsc) {
         listenTrackRows(catalog.albums, savedOnly, trackFilter, trackSort, sortAsc)
     }
@@ -518,9 +521,7 @@ fun ListenScreen(
                                                     ?: fav.subscribers,
                                                 artUrl = fav.artUrl,
                                             ),
-                                            onClick = {
-                                                openFollowedArtist(fav.browseId, fav.name, fav.artUrl)
-                                            },
+                                            onClick = { openFollowedArtist(model, fav, onOpenArtist) },
                                         )
                                     }
                                 }
@@ -780,9 +781,7 @@ fun ListenScreen(
                                                 ?: fav.subscribers,
                                             artUrl = fav.artUrl,
                                         ),
-                                        onClick = {
-                                            openFollowedArtist(fav.browseId, fav.name, fav.artUrl)
-                                        },
+                                        onClick = { openFollowedArtist(model, fav, onOpenArtist) },
                                     )
                                 }
                             }
@@ -1370,10 +1369,8 @@ fun AlbumDetailScreen(
                                 label = if (liked) "Unlike album" else "Like album",
                                 tint = if (liked) BrandHover else Ink,
                             ) {
-                                // Like every song, or unlike every song when the album is liked.
-                                trackItems.associateBy(::albumSongId).forEach { (id, track) ->
-                                    if ((id in likedIds) == liked) model.toggleLikeTrack(track)
-                                }
+                                // Like every song, or unlike every song when the album is liked: one write.
+                                model.setTracksLiked(trackItems, liked = !liked)
                             }
                             Box {
                                 Box(

@@ -50,10 +50,16 @@ sealed interface Ripeness {
         override val spoken = "On this phone. Still checking who else has a copy."
     }
 
-    /** Every playable song on the album is saved. */
-    data object Here : Ripeness {
-        override val word = "Here"
-        override val spoken = "On this phone."
+    /** This phone holds a whole copy; the swarm settled and no other whole copy is connected now. */
+    data object HereNoneSeen : Ripeness {
+        override val word = "Here · none seen"
+        override val spoken = "On this phone. No other copies seen right now."
+    }
+
+    /** This phone holds a whole copy; the swarm settled with [others] other whole copies connected. */
+    data class HereRipe(val others: Int) : Ripeness {
+        override val word = "Here · ripe"
+        override val spoken = if (others == 1) "On this phone. 1 other copy seen." else "On this phone. $others other copies seen."
     }
 
     /** The swarm settled with [copies] whole copies to play from, this phone's included. */
@@ -70,37 +76,34 @@ sealed interface Ripeness {
 }
 
 private fun Entry.settled() = swarmState.equals("settled", ignoreCase = true)
-private fun Entry.copiesSeen() = seeders.coerceAtLeast(0) + if (isSaved(this)) 1 else 0
+private fun Entry.peers() = seeders.coerceAtLeast(0)
+private fun Entry.copiesSeen() = peers() + if (isSaved(this)) 1 else 0
 private fun settledRipeness(copies: Int) = if (copies == 0) Ripeness.NoneSeen else Ripeness.Ripe(copies)
+private fun hereRipeness(others: Int) = if (others == 0) Ripeness.HereNoneSeen else Ripeness.HereRipe(others)
 
+/** A saved title always reads in the Here family; Ripe and None seen are only for titles not on this phone. */
 fun ripenessOf(entry: Entry): Ripeness = when {
-    entry.settled() -> settledRipeness(entry.copiesSeen())
-    isSaved(entry) -> Ripeness.HereChecking
-    else -> Ripeness.Checking
+    !entry.settled() -> if (isSaved(entry)) Ripeness.HereChecking else Ripeness.Checking
+    isSaved(entry) -> hereRipeness(entry.peers())
+    else -> settledRipeness(entry.peers())
 }
 
 // A yt: release can be a channel blob. Direct streams are identified by sourceKind, not release id.
 internal fun isSwarmSong(entry: Entry): Boolean = isPlayableMusicEntry(entry) &&
     !entry.sourceKind.equals("external", ignoreCase = true) && !entry.sourceKind.equals("discover", ignoreCase = true)
 
-/** A saved album is here; otherwise every playable swarm song must settle before we report a count. */
+/**
+ * An album as ripe as its weakest playable swarm song. A fully saved album takes its weakest Here state; otherwise
+ * every song must settle before a count is shown.
+ */
 fun ripenessOf(entries: List<Entry>): Ripeness? {
-    var found = false
-    var saved = true
-    var settled = true
-    var minimum = Int.MAX_VALUE
-    for (entry in entries) {
-        if (!isSwarmSong(entry)) continue
-        found = true
-        if (!isSaved(entry)) saved = false
-        if (!entry.settled()) settled = false
-        if (!saved && !settled) return Ripeness.Checking
-        minimum = minOf(minimum, entry.copiesSeen())
-    }
+    val songs = entries.filter(::isSwarmSong)
+    if (songs.isEmpty()) return null
+    val settled = songs.all { it.settled() }
     return when {
-        !found -> null
-        saved -> Ripeness.Here
-        else -> settledRipeness(minimum)
+        songs.all(::isSaved) -> if (settled) hereRipeness(songs.minOf { it.peers() }) else Ripeness.HereChecking
+        !settled -> Ripeness.Checking
+        else -> settledRipeness(songs.minOf { it.copiesSeen() })
     }
 }
 
@@ -114,7 +117,7 @@ private val pearLeaf by lazy { PathParser().parsePathString("M12.2 4.6c.9-1.3 2.
 
 private fun pearColor(ripeness: Ripeness): Color = when (ripeness) {
     is Ripeness.Ripe -> Warn
-    Ripeness.Here -> BrandHover
+    Ripeness.HereNoneSeen, is Ripeness.HereRipe -> BrandHover
     Ripeness.NoneSeen -> Dim
     Ripeness.Checking, Ripeness.HereChecking -> Ink
 }
@@ -123,7 +126,7 @@ private fun pearColor(ripeness: Ripeness): Color = when (ripeness) {
 @Composable
 fun PearGlyph(ripeness: Ripeness, size: Dp = 14.dp, modifier: Modifier = Modifier) {
     val color = pearColor(ripeness)
-    val filled = ripeness is Ripeness.Ripe || ripeness == Ripeness.Here
+    val filled = ripeness is Ripeness.Ripe || ripeness is Ripeness.HereRipe || ripeness == Ripeness.HereNoneSeen
     val checking = ripeness == Ripeness.Checking || ripeness == Ripeness.HereChecking
     Canvas(modifier.size(size)) {
         val unit = this.size.minDimension / 24f

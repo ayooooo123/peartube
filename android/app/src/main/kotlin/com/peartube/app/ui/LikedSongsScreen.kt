@@ -536,13 +536,7 @@ fun LikedSongsContent(
                                             ?: fav.subscribers,
                                         artUrl = fav.artUrl,
                                     ),
-                                    onClick = {
-                                        model.openExternalArtist(
-                                            browseId = fav.browseId,
-                                            name = fav.name,
-                                            artUrl = fav.artUrl,
-                                        )
-                                    },
+                                    onClick = { openFollowedArtist(model, fav, onOpenArtist) },
                                 )
                             }
                         }

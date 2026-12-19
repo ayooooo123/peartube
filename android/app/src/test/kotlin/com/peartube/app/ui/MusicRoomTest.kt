@@ -17,6 +17,7 @@ import com.peartube.app.ListenTab
 import com.peartube.app.MusicMeta
 import com.peartube.app.player.PlayerHost
 import com.peartube.app.SavedSongRecord
+import com.peartube.app.SongCollectionFileStore
 import com.peartube.app.Screen
 import com.peartube.app.ShadowNoEngineBridge
 import com.peartube.app.SourceSpec
@@ -145,13 +146,12 @@ class MusicRoomTest {
         }
         val here = hasContentDescription("On this phone. Still checking who else has a copy.")
         fun count(m: SemanticsMatcher) = rule.onAllNodes(m, useUnmergedTree = true).fetchSemanticsNodes().size
-        assertEquals("the saved YouTube album is here", 1, count(hasContentDescription("On this phone.")))
+        assertEquals("the saved YouTube album is here", 1, count(here))
         assertEquals("the three others are still checking", 3, count(hasContentDescription("Still checking who has a copy.")))
         assertFalse("an album row shows one state, the pear", exists(hasText("saved", substring = true)))
 
         press(hasText("Album A"))
-        assertEquals("the album pill says here", 1, count(hasContentDescription("On this phone.")))
-        assertEquals("the saved YouTube song row is here", 1, count(here))
+        assertEquals("the album pill and its saved song row both say here", 2, count(here))
         model.popScreen()
         model.openMusicLibrary(ListenTab.Tracks)
         rule.waitForIdle()
@@ -172,10 +172,10 @@ class MusicRoomTest {
         model.pushScreen(Screen.AlbumDetail(model.catalog.value.albums.single().key))
         rule.waitForIdle()
         assertTrue("two library versions", exists(hasText("2 versions", substring = true)))
-        assertTrue("five swarm copies", exists(hasContentDescription("Ripe. 5 copies to play from.")))
+        assertTrue("saved here, four other copies", exists(hasContentDescription("On this phone. 4 other copies seen.")))
     }
 
-    @Test fun followedLibraryArtistReturnsToTheLibraryPage() {
+    @Test fun everyFollowedArtistsListOpensTheLibraryArtist() {
         val model = start {
             it.entries.value = listOf(song("a-1", "Song"))
             it.toggleFavoriteArtist("", "Artist A")
@@ -183,7 +183,39 @@ class MusicRoomTest {
         }
         assertTrue("followed artists shelf", exists(hasText("Followed Artists")))
         press(hasText("Artist A"))
-        assertEquals(Screen.ArtistDetail(fold("Artist A")), model.screen.value)
+        assertEquals("from Music", Screen.ArtistDetail(fold("Artist A")), model.screen.value)
+
+        model.popScreen()
+        model.pushScreen(Screen.LikedSongs)
+        rule.waitForIdle()
+        assertTrue("Liked Songs lists followed artists", exists(hasText("Followed Artists")))
+        press(hasText("Artist A"))
+        assertEquals("from Liked Songs", Screen.ArtistDetail(fold("Artist A")), model.screen.value)
+    }
+
+    @Test fun likingAnAlbumKeepsEveryLikeAfterARestart() {
+        val keys = (1..9).map { "a-$it" }
+        val model = start { model -> model.entries.value = keys.map { song(it, "Song $it") } }
+        val file = File(activity.filesDir, "liked-songs.json")
+        // Waits for the background save, then reads the file as the next launch would.
+        fun reloaded(expected: Int): Int {
+            val deadline = System.currentTimeMillis() + 5_000
+            var ids = SongCollectionFileStore(file).load().size
+            while (ids != expected && System.currentTimeMillis() < deadline) {
+                Thread.sleep(50)
+                ids = SongCollectionFileStore(file).load().size
+            }
+            Thread.sleep(200) // a late racing save would land here
+            return SongCollectionFileStore(file).load().size
+        }
+        model.pushScreen(Screen.AlbumDetail(model.catalog.value.albums.single().key))
+        rule.waitForIdle()
+        press(hasContentDescription("Like album"))
+        assertEquals("every song is liked", 9, model.likedSongs.value.size)
+        assertEquals("all nine likes survive a restart", 9, reloaded(9))
+
+        press(hasContentDescription("Unlike album"))
+        assertEquals("no like survives an album unlike", 0, reloaded(0))
     }
 
     @Test fun followingALibraryArtistDoesNotSearchYouTubeMusicByName() {

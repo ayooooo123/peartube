@@ -59,13 +59,16 @@ class RipenessTest {
         assertEquals("a part cached copy is not here", "Checking | Still checking who has a copy.", of(song(cached = 99)))
     }
 
-    @Test fun settledWithoutConnectedPeersCountsTheSavedCopy() {
-        assertEquals("Ripe · 1 copy | Ripe. 1 copy to play from.", of(song(local = true, swarm = "settled")))
+    @Test fun aSavedSongReadsHereNotRipe() {
+        // Ripe · 1 copy would mean both "one peer, not here" and "here, no peers".
+        assertEquals("Here · none seen | On this phone. No other copies seen right now.", of(song(local = true, swarm = "settled")))
+        assertEquals("Here · ripe | On this phone. 1 other copy seen.", of(song(local = true, seeders = 1, swarm = "settled")))
+        assertEquals("Here · ripe | On this phone. 2 other copies seen.", of(song(local = true, seeders = 2, swarm = "settled")))
     }
 
-    @Test fun settledCopiesCountPeersAndThisPhone() {
+    @Test fun settledCopiesCountPeers() {
         assertEquals("Ripe · 1 copy | Ripe. 1 copy to play from.", of(song(seeders = 1, swarm = "settled")))
-        assertEquals("Ripe · 3 copies | Ripe. 3 copies to play from.", of(song(local = true, seeders = 2, swarm = "settled")))
+        assertEquals("Ripe · 3 copies | Ripe. 3 copies to play from.", of(song(seeders = 3, swarm = "settled")))
     }
 
     @Test fun aSettledSwarmWithNoCopyIsNoneSeen() {
@@ -104,10 +107,35 @@ class RipenessTest {
         assertNull(musicRipeness(blob.copy(sourceKind = "external", streamUrl = "https://example.invalid/a")))
     }
 
-    @Test fun everyPlayableSongSavedMakesTheAlbumHereEvenWhileChecking() {
-        val saved = song(local = true)
-        assertEquals("Here | On this phone.", ofAlbum(listOf(saved, saved.copy(swarmState = "settled"))))
-        assertEquals("Here | On this phone.", ofAlbum(listOf(saved.copy(swarmState = "settled"))))
-        assertEquals("Checking | Still checking who has a copy.", ofAlbum(listOf(saved, song(swarm = "settled"))))
+    @Test fun songsAndTheirAlbumAgreeOnWhatIsHere() {
+        val noneSeen = "Here · none seen | On this phone. No other copies seen right now."
+        val alone = song(local = true, swarm = "settled")
+        val shared = song(local = true, seeders = 3, swarm = "settled")
+        val checking = song(local = true)
+
+        // All saved, no peers: every song and the album read the same.
+        assertEquals(listOf(noneSeen, noneSeen), listOf(of(alone), of(alone)))
+        assertEquals("all saved, no peers", noneSeen, albumRipeness(album(alone, alone))?.let(::said))
+
+        // All saved, mixed: the album takes its weakest Here state.
+        assertEquals("Here · ripe | On this phone. 3 other copies seen.", of(shared))
+        assertEquals("saved with and without peers", noneSeen, ofAlbum(listOf(alone, shared)))
+        assertEquals(
+            "saved with 1 and 3 peers",
+            "Here · ripe | On this phone. 1 other copy seen.",
+            ofAlbum(listOf(song(local = true, seeders = 1, swarm = "settled"), shared)),
+        )
+        assertEquals(
+            "a saved song still checking",
+            "Here · checking | On this phone. Still checking who else has a copy.",
+            ofAlbum(listOf(alone, shared, checking)),
+        )
+
+        // Partly saved: the album is not here, so it counts copies of its least shared song.
+        val streamed = song(seeders = 2, swarm = "settled")
+        assertEquals("Ripe · 2 copies | Ripe. 2 copies to play from.", of(streamed))
+        assertEquals("partly saved", "Ripe · 2 copies | Ripe. 2 copies to play from.", ofAlbum(listOf(shared, streamed)))
+        assertEquals("our copy counts", "Ripe · 1 copy | Ripe. 1 copy to play from.", ofAlbum(listOf(alone, streamed)))
+        assertEquals("Checking | Still checking who has a copy.", ofAlbum(listOf(checking, streamed)))
     }
 }

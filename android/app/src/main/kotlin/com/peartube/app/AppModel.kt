@@ -1603,6 +1603,27 @@ class AppModel(private val app: Application) {
         return nowLiked
     }
 
+    /** Likes or unlikes every track at once: one list update and one file write, so no like races another save. */
+    fun setTracksLiked(tracks: List<TrackItem>, liked: Boolean) {
+        val before = likedSongs.value
+        val records = tracks.mapNotNull(SavedSongRecord::fromTrackItem)
+        val updated = SongCollectionReducer.setLiked(before, records, liked)
+        if (updated === before) return
+        likedSongs.value = updated
+        val newlyLiked = if (liked) {
+            val had = before.mapTo(HashSet()) { it.id }
+            tracks.filter { track -> SavedSongRecord.fromTrackItem(track)?.id?.let(had::add) == true }
+        } else {
+            emptyList()
+        }
+        scope.launch(Dispatchers.IO) {
+            likedSongsStore.save(updated)
+            if (newlyLiked.isEmpty()) return@launch
+            newlyLiked.forEach { tasteFeedbackStore.recordFeedback(it, TrackFeedbackKind.Liked) }
+            refreshGlobalRadioSubtitle()
+        }
+    }
+
     fun restoreLikedSong(record: SavedSongRecord) {
         val updated = SongCollectionReducer.restoreLiked(likedSongs.value, record)
         likedSongs.value = updated

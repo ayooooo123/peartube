@@ -293,6 +293,23 @@ object SongCollectionReducer {
         }
     }
 
+    /** Likes every record not yet liked, or unlikes them all; returns [current] itself when nothing changes. */
+    fun setLiked(
+        current: List<SavedSongRecord>,
+        records: List<SavedSongRecord>,
+        liked: Boolean,
+        nowMs: Long = System.currentTimeMillis(),
+    ): List<SavedSongRecord> {
+        if (!liked) {
+            val ids = records.mapTo(HashSet()) { it.id }
+            val kept = current.filterNot { it.id in ids }
+            return if (kept.size == current.size) current else kept
+        }
+        val have = current.mapTo(HashSet()) { it.id }
+        val added = records.filter { have.add(it.id) }.map { it.copy(timestampMs = nowMs) }
+        return if (added.isEmpty()) current else added + current
+    }
+
     fun restoreLiked(
         current: List<SavedSongRecord>,
         record: SavedSongRecord,

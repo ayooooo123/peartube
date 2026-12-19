@@ -8,6 +8,8 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -136,7 +138,7 @@ internal fun myListFacts(tile: LibraryTile): String = when (tile.kind) {
  * All · Saved · On this phone · Watched, the kind pills Movies · TV Shows (· Videos when clips exist) and ordered
  * A–Z or by Year. Every row and the empty state come from [myListTitles]. Library music lives in Music › Library.
  */
-@OptIn(ExperimentalFoundationApi::class)
+@OptIn(ExperimentalFoundationApi::class, ExperimentalLayoutApi::class)
 @Composable
 fun LibraryScreen(
     model: AppModel,
@@ -304,12 +306,14 @@ fun LibraryScreen(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            SavedMark(tile)
-                            Text(myListFacts(tile), color = Dim, fontSize = 14.sp, maxLines = 1)
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                SavedMark(tile)
+                                Text(myListFacts(tile), color = Dim, fontSize = 14.sp, maxLines = 1)
+                            }
                             TitleRipeness(tile)
                         }
                     }

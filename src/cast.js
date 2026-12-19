@@ -1731,27 +1731,35 @@ export function createCastController({
   }
 
   async function castControl(cmd) {
+    if (cmd.action === 'stop') return stopSession(true, true)
     const session = active
     if (!session) throw new Error('No active cast session')
     session.state = stateFromWire(
       await session.control.call('command', commandToWire(cmd, session.token))
     )
-    if (cmd.action === 'stop' && active === session) {
-      playIntent++
-      streamRelay.clear()
-      closeActiveTransport()
-    }
     emitChange()
     return status()
   }
 
-  async function castStop({ stopPlayback = true } = {}) {
-    // Also retires a cast still negotiating, at once: it sends the TV nothing after this stop.
-    playIntent++
+  function castStop({ stopPlayback = true } = {}) {
+    return stopSession(stopPlayback, false)
+  }
+
+  async function stopSession(stopPlayback, requireReply) {
+    // Retire only work that predates Stop. A newer Play may still be warming when the TV answers.
+    const intent = ++playIntent
     const mine = ++attempt
-    if (active && stopPlayback) await castControl({ action: 'stop' }).catch(() => {})
-    if (mine !== attempt) return status()
-    streamRelay.clear()
+    const session = active
+    if (requireReply && !session) throw new Error('No active cast session')
+    if (session && stopPlayback) {
+      try {
+        await session.control.call('command', commandToWire({ action: 'stop' }, session.token))
+      } catch (err) {
+        if (requireReply) throw err
+      }
+    }
+    if (mine !== attempt || active !== session) return status()
+    if (intent === playIntent) streamRelay.clear()
     closeActiveTransport()
     emitChange()
     return status()

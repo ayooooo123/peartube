@@ -1751,10 +1751,18 @@ export function createSoulseekPlugin({
     return publicSlskJob(j)
   }
 
+  function restoreJobs() {
+    if (!persistJobs || closed || jobWriters.get(jobsPath) !== writer) return false
+    if (parked.some(owner.owns)) {
+      restoreOwned(parked)
+      onchange?.()
+    }
+    return true
+  }
+
   function resumePersisted(ctx) {
     if (ctx) hostCtx = ctx
-    if (!persistJobs || closed || !configured() || jobWriters.get(jobsPath) !== writer) return
-    if (parked.some(owner.owns)) restoreOwned(parked)
+    if (!restoreJobs() || !configured()) return
     let started = false
     for (const [id, j] of jobs) {
       const meta = jobMeta.get(id)
@@ -1770,8 +1778,7 @@ export function createSoulseekPlugin({
   function wakeJobs(ctx) {
     if (ctx) hostCtx = ctx
     notifyWake()
-    if (!persistJobs || closed || !configured() || jobWriters.get(jobsPath) !== writer) return 0
-    if (parked.some(owner.owns)) restoreOwned(parked)
+    if (!restoreJobs() || !configured()) return 0
     let active = 0
     let started = false
     for (const [id, j] of jobs) {
@@ -1956,6 +1963,7 @@ export function createSoulseekPlugin({
     mirror,
     configure,
     jobsReady,
+    restoreJobs,
     listJobs,
     getJob,
     cancelJob,

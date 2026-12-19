@@ -652,7 +652,7 @@ export async function createMirrorHost({
   let scanningWatchDir = false
   // Ledger keys of files whose channel write ran past its limit and still runs: no scan puts them a second time.
   const lateWrites = new Set()
-  async function scanFolder(dir, ctx, prefix = '') {
+  async function scanFolder(dir, ctx, prefix = '', ownedOnly = false) {
     if (!dir || !existsSync(dir)) return { scanned: 0, ingested: 0, items: [] }
     if (scanningWatchDir) return { scanned: 0, ingested: 0, busy: true, items: [] }
     scanningWatchDir = true
@@ -662,7 +662,7 @@ export async function createMirrorHost({
         const folder = dirname(f.full)
         if (!byFolder.has(folder)) byFolder.set(folder, stagedOwners(folder))
         f.accountKey = byFolder.get(folder)(basename(f.full))
-        return f.accountKey === null || (f.accountKey && f.accountKey === node.accountKey)
+        return f.accountKey === null ? !ownedOnly : f.accountKey && f.accountKey === node.accountKey
       })
       // Nested folders are albums, so each is identified once; root files are handled one at a time as before.
       const albums = new Map()
@@ -759,7 +759,7 @@ export async function createMirrorHost({
       // `late`: files whose channel write still runs (not failed); `written` settles with the op once it lands, or null.
       return { scanned, ingested: ingested.length, failed, items: ingested, late }
     } finally {
-      scanningWatchDir = false
+      releaseWatch()
     }
   }
 
@@ -1907,7 +1907,7 @@ export async function createMirrorHost({
       }
       if (changed) saveWatchLedger()
     } finally {
-      scanningWatchDir = false
+      releaseWatch()
     }
     return out
   }
@@ -1992,7 +1992,7 @@ export async function createMirrorHost({
         if (f.dir) dropEmptyAlbumFolder(dirname(f.full), stagingDir)
       }
     } finally {
-      scanningWatchDir = false
+      releaseWatch()
     }
     return out
   }
@@ -2161,9 +2161,51 @@ export async function createMirrorHost({
     }
   }
 
-  const wakeOwnedJobs = () => host.wakeProviderJobs()
+  // A locked startup may have skipped already placed files. Remember a wake that arrives
+  // during another scan, including startup, and run it as soon as the folder is free.
+  let pendingOwner = null
+  let scanningOwner = null
+  let lastOwner = node.accountKey
+  function releaseWatch() {
+    scanningWatchDir = false
+    if (pendingOwner && !scanningOwner && !startupWaiters) queueMicrotask(scanOwned)
+  }
+  async function scanOwned() {
+    if (closed || startupWaiters || scanningWatchDir || scanningOwner || !pendingOwner) return
+    const key = pendingOwner
+    pendingOwner = null
+    if (node.accountKey !== key || node.status?.()?.writable === false) return
+    scanningOwner = key
+    try {
+      const ctx = ctxFor('watch-dir')
+      if (watchDir) await scanFolder(watchDir, ctx, '', true)
+      if (
+        !closed &&
+        node.accountKey === key &&
+        (!watchDir || resolve(watchDir) !== resolve(stagingDir))
+      )
+        await scanFolder(stagingDir, ctx, 'staging:', true)
+    } catch (err) {
+      logger.warn('Could not import saved files after unlock:', err?.message || err)
+    } finally {
+      scanningOwner = null
+      if (pendingOwner) queueMicrotask(scanOwned)
+    }
+  }
+  function wakeOwnedJobs() {
+    if (closed) return
+    lastOwner = node.accountKey
+    soulseekPlugin.restoreJobs()
+    host.wakeProviderJobs()
+    if (lastOwner && lastOwner !== scanningOwner && pendingOwner !== lastOwner) {
+      pendingOwner = lastOwner
+      queueMicrotask(scanOwned)
+    }
+  }
   const unsubUnlock = node.onVaultUnlock?.(wakeOwnedJobs)
-  const unsubAccount = node.onAccountChange?.(wakeOwnedJobs)
+  const unsubAccount = node.onAccountChange?.(() => {
+    if (lastOwner !== node.accountKey) wakeOwnedJobs()
+  })
   try {
     // From here on the host answers, and lists every provider's jobs, while the startup work below runs: a channel
     // backfill or a first folder import can take minutes.
@@ -2206,6 +2248,7 @@ export async function createMirrorHost({
     // ordinary import timeout waiting for startup; the queued jobs were already visible above.
     for (const ready of startupWaiters) ready()
     startupWaiters = null
+    if (pendingOwner) queueMicrotask(scanOwned)
     if (!closed) for (const [name, p] of plugins) p.resumePersisted?.(ctxFor(name))
     if (configuredFeeds.length && !closed) {
       run('feed-mirror').catch(() => {})

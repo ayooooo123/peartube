@@ -865,6 +865,134 @@ test('a switch during a staged put cannot append the previous account’s file',
   assert.deepEqual(appends, ['A'])
 })
 
+test('unlock restores Soulseek history without credentials, then configuration resumes once', async (t) => {
+  const kind = kinds.find((k) => k.name === 'soulseek')
+  const { node, options, jobId } = await interruptedSave(t, kind)
+  const path = join(options.storage, 'soulseek-jobs.json')
+  const state = JSON.parse(readFileSync(path))
+  const [job] = state.jobs
+  state.jobs.push({ ...job, id: 'finished', status: 'done', saved: true })
+  writeFileSync(path, JSON.stringify(state))
+  const calls = []
+  let unlock
+  const session = Object.create(node, {
+    accountKey: { value: '', writable: true },
+    onVaultUnlock: {
+      value: (fn) => {
+        unlock = fn
+      }
+    }
+  })
+  const host = await createMirrorHost({
+    ...options,
+    ...(await completingSoulseek(kind, calls)),
+    node: session,
+    mirrorChannel: false,
+    slskUser: '',
+    slskPass: ''
+  })
+  try {
+    assert.equal(typeof unlock, 'function', 'the engine listens for unlock')
+    session.accountKey = 'other'
+    unlock()
+    assert.deepEqual(host.listProviderJobs(['soulseek']), [])
+    session.accountKey = node.accountKey
+    unlock()
+    unlock()
+    assert.equal(
+      host.getProviderJob('finished')?.status,
+      'done',
+      'history does not require credentials'
+    )
+    assert.equal(host.getProviderJob(jobId)?.status, 'queued')
+    assert.deepEqual(calls, [])
+    host.configure({ slskUser: 'tester', slskPass: 'test' })
+    await until(() => host.getProviderJob(jobId)?.status === 'done', 'configured save finished')
+    assert.deepEqual(
+      calls,
+      kind.payload.files.map((f) => f.filename)
+    )
+  } finally {
+    await host.close()
+  }
+})
+
+for (const busy of [false, true]) {
+  test(`unlock recovers placed files once ${busy ? 'behind another import' : 'without polling'}`, async (t) => {
+    const storage = mkdtempSync(join(tmpdir(), 'pt-owner-wake-'))
+    const watchDir = join(storage, 'watch')
+    const real = await createNode({ storage, bootstrap: [] })
+    const gate = Promise.withResolvers()
+    const imports = []
+    let unlock
+    const node = Object.create(real, {
+      accountKey: { value: '', writable: true },
+      onVaultUnlock: {
+        value: (fn) => {
+          unlock = fn
+        }
+      }
+    })
+    node.put = async (meta, stream) => {
+      imports.push(stream.path)
+      if (stream.path.endsWith('busy.flac')) await gate.promise
+      return real.put(meta, stream)
+    }
+    const files = ['staging', 'watch'].map((root) => {
+      const dir = join(storage, root, 'album')
+      mkdirSync(dir, { recursive: true })
+      const name = `${root}.flac`
+      writeFileSync(join(dir, name), root)
+      writeFileSync(
+        join(dir, '.peartube-owners.json'),
+        JSON.stringify({ version: 1, owners: { [name]: 'A' } })
+      )
+      return join(dir, name)
+    })
+    const host = await createMirrorHost({
+      storage,
+      node,
+      watchDir,
+      mirrorChannel: false,
+      pollIntervalMs: 0
+    })
+    t.after(async () => {
+      gate.resolve()
+      await host.close()
+      await real.close()
+      rmSync(storage, { recursive: true, force: true })
+    })
+    assert.deepEqual(imports, [])
+    assert.equal(typeof unlock, 'function', 'the engine listens for unlock')
+    node.accountKey = 'B'
+    unlock()
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.deepEqual(imports, [], 'another account cannot claim the files')
+    let scan
+    if (busy) {
+      writeFileSync(join(watchDir, 'busy.flac'), 'ordinary')
+      scan = host.run('watch-dir')
+      await until(() => imports.length, 'ordinary watch import started')
+    }
+    node.accountKey = 'A'
+    unlock()
+    unlock()
+    gate.resolve()
+    await scan
+    const owned = () => imports.filter((path) => files.includes(path))
+    await until(() => owned().length === 2, 'both files imported after unlock', 2000)
+    await until(
+      () =>
+        Object.keys(JSON.parse(readFileSync(join(storage, 'mirror-watch.json')))).length ===
+        imports.length,
+      'all appends recorded'
+    )
+    unlock()
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.deepEqual(owned().sort(), files.sort())
+  })
+}
+
 test('a locked host resumes only the matching account on unlock', async (t) => {
   const kind = kinds.find((k) => k.name === 'youtube')
   const { node, options, jobId } = await interruptedSave(t, kind)

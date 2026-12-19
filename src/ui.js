@@ -4889,26 +4889,36 @@ function savedMusicView () {
 function heldAlbum (t) {
   const items = []
   for (const i of t.items) {
-    if (heldBytes(i.e)) items.push(i)
+    if (heldPlayableSong(i.e)) items.push(i)
     else {
-      const e = i.alts?.find(a => heldBytes(a) > 0)
+      const e = i.alts?.find(heldPlayableSong)
       if (e) items.push({ ...i, e, alts: i.alts.map(a => a === e ? i.e : a) })
     }
   }
   return { ...t, items }
 }
-// Queued entries are snapshots. Refresh can evict a song without replacing
-// the queue, so validate its keys against the current catalog before Resume.
+// Only copies folded into the same album row can replace an evicted song.
 let heldMusicFrom = null
-const heldMusicKeys = new Set()
-function canResumeMusic () {
-  if (!savedMusicView() || !queue.length) return true
+const heldMusicCopies = new Map()
+function heldSong (key) {
   if (heldMusicFrom !== S.entries) {
-    heldMusicKeys.clear()
-    for (const e of S.entries) if (canQueue(e) && heldBytes(e)) heldMusicKeys.add(e.key)
+    heldMusicCopies.clear()
+    for (const t of libraryTiles()) {
+      if (t.kind !== 'album') continue
+      for (const { e, alts } of t.items) {
+        const first = heldPlayableSong(e) ? e : alts.find(heldPlayableSong)
+        if (!first) continue
+        heldMusicCopies.set(e.key, first)
+        for (const a of alts) heldMusicCopies.set(a.key, heldPlayableSong(a) ? a : first)
+      }
+    }
     heldMusicFrom = S.entries
   }
-  return queue.every(e => heldMusicKeys.has(e.key))
+  return heldMusicCopies.get(key)
+}
+function heldPlayableSong (e) { return canQueue(e) && heldBytes(e) > 0 }
+function canResumeMusic () {
+  return !savedMusicView() || queue.every(e => e.savedOnly && heldSong(e.key))
 }
 function renderMusic (force) {
   const every = libraryTiles().filter(t => t.kind === 'album')
@@ -7718,18 +7728,26 @@ const canQueue = e => playable(e) && e.season != null && e.episode != null && !S
 const cannotQueue = e => canQueue(e) ? null : 'This file has no track number, so it cannot join the list.'
 const musicPosition = () => audioEl && audioEl.getAttribute('src') ? audioEl.currentTime || 0 : parkedAt
 const musicLength = () => Number.isFinite(audioEl?.duration) ? audioEl.duration : trackSecs(infoData.get(queue[queueIndex]?.key))
+// Save the restriction per occurrence, including additions to mixed queues.
+function queuedSongs (list) {
+  const songs = list.filter(canQueue)
+  if (savedMusicView()) {
+    for (let i = 0; i < songs.length; i++) songs[i] = { ...songs[i], savedOnly: true }
+  }
+  return songs
+}
 function startQueue (list, start, title, verb = 'Playing') {
-  const q = list.filter(canQueue)
+  const q = queuedSongs(list)
   if (!q.length) return
   queue = q
   queueBoundary = q.length
   queueRevision++
   queueTitle = title || q[0].title
-  const i = Math.max(0, q.indexOf(start))
+  const i = start ? Math.max(0, q.findIndex(e => e.key === start.key)) : 0
   playAt(i, i === 0 && q.length > 1 ? verb + ' “' + albumName(queueTitle) + '”, ' + plural(q.length, 'track', 'tracks') : nowLine(verb, i))
 }
 function addToQueue (list, next, title) {
-  const added = list.filter(canQueue)
+  const added = queuedSongs(list)
   if (!added.length) return
   if (!queue.length) {
     // Adding is not Play: a fresh list waits on its first song without starting a sound or opening a file.
@@ -7755,9 +7773,18 @@ function queueOptions (list, title) {
   if (!list.some(canQueue)) return []
   return [['Play next', true], ['Play last', false]].map(([label, next]) => h('button', { class: 'btn quiet', onclick: () => addToQueue(list, next, title) }, label))
 }
+function resolveQueuedSong (i) {
+  const song = queue[i]
+  if (!song?.savedOnly) return song
+  const current = heldSong(song.key)
+  if (!current) return null
+  if (current.key === song.key && current.streamUrl === song.streamUrl) return song
+  queueRevision++
+  return (queue[i] = { ...current, savedOnly: true })
+}
 function playAt (i, announce, offset = 0) {
-  const e = queue[i]
-  if (!e) return
+  const e = resolveQueuedSong(i)
+  if (!e) return toast('This song is no longer saved here.')
   hideSeekUndo()
   closePlayer()
   heldForVideo = false
@@ -7784,6 +7811,10 @@ function musicToggle () {
   if (npState === 'done') playAt(0, nowLine('Playing', 0))
   else if (npState === 'error' || !a.getAttribute('src')) playAt(queueIndex, '', parkedAt)
   else if (a.paused) {
+    const previous = queue[queueIndex]
+    const current = resolveQueuedSong(queueIndex)
+    if (!current) return toast('This song is no longer saved here.')
+    if (current !== previous) return playAt(queueIndex, '', musicPosition())
     closePlayer()
     heldForVideo = false
     a.play().catch(() => { npState = 'paused'; paintBar() })
@@ -7805,13 +7836,21 @@ function skipMusic (i) {
   paintBar()
 }
 function musicNext () {
-  if (queueIndex + 1 < queue.length) skipMusic(queueIndex + 1)
-  else if (repeatList && queue.length) skipMusic(0)
+  const end = repeatList ? queueIndex + queue.length : queue.length - 1
+  for (let n = queueIndex + 1; n <= end; n++) {
+    const i = n % queue.length
+    if (resolveQueuedSong(i)) { skipMusic(i); return true }
+  }
+  return false
 }
 function musicPrev () {
   if (!queue.length) return
   if (queueIndex === 0 || (musicPosition() > 3 && npState !== 'error')) musicSeek(0)
-  else skipMusic(queueIndex - 1)
+  else {
+    for (let i = queueIndex - 1; i >= 0; i--) {
+      if (resolveQueuedSong(i)) { skipMusic(i); break }
+    }
+  }
 }
 function musicSeek (secs) {
   if (!queue.length || !Number.isFinite(secs)) return
@@ -7846,7 +7885,7 @@ function removeUpcoming (i, clear) {
 }
 function trackEnded () {
   if (!audioEl?.ended || heldForVideo || player || !queue.length) return
-  if (queueIndex + 1 < queue.length || repeatList) { musicNext(); return }
+  if (musicNext()) return
   npState = 'done'
   toast('Finished “' + albumName(queueTitle) + '”')
   saveMusic(true)
@@ -7871,7 +7910,7 @@ function saveMusic (now, active = false) {
   lastMusicSave = stamp
   if (active || (!now && audioEl && !audioEl.paused && !heldForVideo)) musicActivity = stamp
   const vol = audioEl ? audioEl.volume : 1
-  musicStore = queue.length ? { keys: queue.map(e => e.key), i: queueIndex, at: musicPosition(), title: queueTitle, t: musicActivity, boundary: queueBoundary, repeat: repeatList, video: heldForVideo, finished: npState === 'done', vol } : { vol, repeat: repeatList }
+  musicStore = queue.length ? { keys: queue.map(e => e.key), savedOnly: queue.map(e => Boolean(e.savedOnly)), i: queueIndex, at: musicPosition(), title: queueTitle, t: musicActivity, boundary: queueBoundary, repeat: repeatList, video: heldForVideo, finished: npState === 'done', vol } : { vol, repeat: repeatList }
   try { localStorage.setItem(MUSIC_KEY, JSON.stringify(musicStore)) } catch {}
   if (now && tab === 'home') renderHome()
 }
@@ -7892,7 +7931,7 @@ function restoreMusic () {
     if (!e) continue
     if (n === m.i) queueIndex = queue.length
     if (n < (Number.isInteger(m.boundary) ? m.boundary : m.keys.length)) queueBoundary++
-    queue.push(e)
+    queue.push(m.savedOnly?.[n] === true ? { ...e, savedOnly: true } : e)
   }
   queueRevision++
   queueTitle = m.title || cur.title

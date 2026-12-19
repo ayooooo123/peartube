@@ -239,10 +239,14 @@ async function launchBrowser() {
   return { send, evaluate, waitFor, issues, close }
 }
 
-async function withLibrary(results, run, resolved = results[0]) {
+async function withLibrary(results, run, resolved = results[0], audio) {
   const externalPlays = []
   const server = createServer((req, res) => {
     const path = req.url.split('?')[0]
+    if (audio && path.startsWith('/audio/')) {
+      res.setHeader('content-type', 'audio/flac')
+      return res.end(audio)
+    }
     res.setHeader('content-type', path === '/' ? 'text/html' : 'application/json')
     if (path === '/v1/external/config')
       return res.end(JSON.stringify({ capabilities: { ready: true } }))
@@ -265,6 +269,114 @@ async function withLibrary(results, run, resolved = results[0]) {
     await browser?.close()
     server.close()
   }
+}
+
+let queueAudio
+for (const action of [
+  'next',
+  'ended',
+  'previous',
+  'shuffle',
+  'repeat',
+  'alternate',
+  'restored',
+  'resume',
+  'regular'
+]) {
+  test(`Music queue after eviction: ${action}`, async () => {
+    queueAudio ??= makeFlacBytes({
+      artist: 'Band',
+      album: 'Album',
+      title: 'Dawn',
+      trackNo: 1,
+      hz: 440,
+      secs: 5
+    })
+    const results = ['Dawn', 'Beacon', 'Coda'].map((key, i) => ({
+      key,
+      title: 'Band · Album',
+      music: { artist: 'Band', album: 'Album', title: key },
+      id: 'mb:album:s01e0' + (i + 1),
+      seriesKey: 'album',
+      season: 1,
+      episode: i + 1,
+      sha256: String(i).repeat(64),
+      size: 100,
+      cachedBytes: 50,
+      streamUrl: '/audio/' + key
+    }))
+    if (action === 'alternate' || action === 'resume') {
+      const song = results[action === 'resume' ? 0 : 1]
+      results.push({
+        ...song,
+        key: 'copy',
+        id: song.id.replace('album', 'other'),
+        seriesKey: 'other',
+        size: 80,
+        sha256: '3'.repeat(64),
+        streamUrl: '/audio/copy'
+      })
+    }
+    await withLibrary(
+      results,
+      async ({ send, evaluate, waitFor }, base) => {
+        await send('Page.navigate', { url: base + '#listen' })
+        await waitFor(`document.querySelector('#albums .album-open')`, 'album')
+        if (action !== 'regular') await evaluate(`$('listenSaved').click()`)
+        await evaluate(`document.querySelector('#albums .album-open').click()`)
+        await waitFor(`document.querySelector('#detailBody [data-album]')`, 'album Play')
+        const last = action === 'previous' || action === 'repeat'
+        await evaluate(
+          `document.querySelectorAll('#detailBody .track-play')[${last ? 2 : 0}].click()`
+        )
+        await waitFor(
+          `audioEl && !audioEl.paused && audioEl.readyState >= 2`,
+          'initial audio playing'
+        )
+        await evaluate('audioEl.pause()')
+        if (action === 'shuffle') await evaluate('shuffleUpcoming()')
+        if (action === 'repeat') await evaluate('transportAction.Repeat()')
+        const evicted =
+          action === 'repeat' || action === 'resume' ? 0 : action === 'shuffle' ? 2 : 1
+        results[evicted].cachedBytes = 0
+        if (action === 'restored') {
+          const before = await evaluate('performance.timeOrigin')
+          await send('Page.reload')
+          await waitFor(
+            `performance.timeOrigin !== ${before} && queue.length === 3`,
+            'queue restored'
+          )
+        } else {
+          await evaluate('refresh()')
+          await waitFor(`S.entries[${evicted}].cachedBytes === 0`, 'refreshed catalog')
+        }
+        if (action === 'ended') {
+          await evaluate(`audioEl.currentTime = audioEl.duration - 0.1; musicToggle()`)
+          await waitFor(`queueIndex !== 0`, 'automatic advance')
+        } else
+          await evaluate(
+            action === 'resume'
+              ? 'musicToggle()'
+              : action === 'previous'
+                ? 'musicPrev()'
+                : 'musicNext()'
+          )
+        const expected =
+          {
+            previous: 'Dawn',
+            repeat: 'Beacon',
+            shuffle: 'Beacon',
+            alternate: 'copy',
+            resume: 'copy',
+            regular: 'Beacon'
+          }[action] || 'Coda'
+        assert.equal(await evaluate('audioEl.src'), base + 'audio/' + expected)
+        assert.equal(await evaluate('queue[queueIndex].key'), expected)
+      },
+      results[0],
+      queueAudio
+    )
+  })
 }
 
 for (const action of ['Add to queue', 'Queue', 'mixed', 'evicted']) {

@@ -92,7 +92,10 @@ function fakeNode(t, { fault, faulted, answer = (n, reply) => reply(), at = asyn
               command: async (wire) => {
                 if (wire.action === 'stop') await at('stop', n)
                 commands.push({ n, action: wire.action, url: wire.magnetUrl })
-                if (wire.action === 'load') node.playing = wire.magnetUrl
+                if (wire.action === 'load') {
+                  node.playing = wire.magnetUrl
+                  await at('load', n)
+                }
                 return answer(n, () => stateToWire(idleCastState()))
               }
             }
@@ -144,6 +147,13 @@ test('Stop during worker LAN setup prevents playback on the TV', async (t) => {
   assert.equal(result.status, 'rejected')
 })
 
+async function serveFilm(t, bytes) {
+  const server = createServer((req, res) => res.end(bytes))
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  t.after(() => server.close())
+  return `http://127.0.0.1:${server.address().port}/film`
+}
+
 test('a stopped warm cannot revoke the next stream on the TV', async (t) => {
   const warming = Promise.withResolvers()
   const resume = Promise.withResolvers()
@@ -154,16 +164,10 @@ test('a stopped warm cannot revoke the next stream on the TV', async (t) => {
       await resume.promise
     }
   })
-  const server = createServer((req, res) => res.end('replacement film'))
-  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
-  t.after(() => server.close())
   const older = methods.castPlay({ receiverId: 'tv', key: 'film-key' })
   await warming.promise
   await methods.castStop()
-  await methods.castPlay({
-    receiverId: 'tv',
-    streamUrl: `http://127.0.0.1:${server.address().port}/film`
-  })
+  await methods.castPlay({ receiverId: 'tv', streamUrl: await serveFilm(t, 'replacement film') })
   const url = node.playing.replace('192.168.1.25', '127.0.0.1')
   resume.resolve()
   await assert.rejects(older, /replaced/)
@@ -201,14 +205,11 @@ for (const method of ['castStop', 'castControl']) {
         // Replacing A can close its channel before its Stop reply arrives.
         const stopped = Promise.allSettled([methods[method]({ action: 'stop' })])
         await stopping.promise
-        const server = createServer((req, res) => res.end('film B'))
-        await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
-        t.after(() => server.close())
         const play = methods.castPlay({
           receiverId: 'b',
           ...(stage === 'warming'
             ? { key: 'film-key' }
-            : { streamUrl: `http://127.0.0.1:${server.address().port}/b` })
+            : { streamUrl: await serveFilm(t, 'film B') })
         })
         const playback = Promise.allSettled([play])
         if (stage === 'warming') await warming.promise
@@ -232,13 +233,7 @@ for (const method of ['castStop', 'castControl']) {
 
 async function playingRelay(t, at) {
   const { methods, node } = worker(t, { at })
-  const server = createServer((req, res) => res.end('film A'))
-  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
-  t.after(() => server.close())
-  await methods.castPlay({
-    receiverId: 'tv',
-    streamUrl: `http://127.0.0.1:${server.address().port}/a`
-  })
+  await methods.castPlay({ receiverId: 'tv', streamUrl: await serveFilm(t, 'film A') })
   const url = node.playing.replace('192.168.1.25', '127.0.0.1')
   assert.equal(await (await fetch(url)).text(), 'film A')
   return { methods, node, url }
@@ -297,6 +292,72 @@ test('without Stop a dropped TV recovers its session and relay after B fails', a
   assert.equal((await methods.castStatus()).session?.receiverId, 'tv')
   assert.equal(await (await fetch(url)).text(), 'film A')
 })
+
+for (const order of ['reply first', 'lookup first']) {
+  for (const outcome of ['missing', 'replacement', 'stop']) {
+    test(`A awaits Load while B resolves: ${order}, ${outcome}`, async (t) => {
+      const loaded = Promise.withResolvers()
+      const reply = Promise.withResolvers()
+      const looking = Promise.withResolvers()
+      const resolve = Promise.withResolvers()
+      const { methods, node } = worker(t, {
+        async at(point, n) {
+          if (point === 'load' && n === 1) {
+            loaded.resolve()
+            await reply.promise
+          }
+          if (point === 'resolve') {
+            looking.resolve()
+            await resolve.promise
+            if (outcome === 'missing') throw new Error('Film missing')
+          }
+        }
+      })
+      const a = Promise.allSettled([
+        methods.castPlay({
+          receiverId: 'tv',
+          streamUrl: await serveFilm(t, 'film A')
+        })
+      ])
+      await loaded.promise
+      const url = node.playing.replace('192.168.1.25', '127.0.0.1')
+      const b = Promise.allSettled([methods.castPlay({ receiverId: 'b', key: 'film-key' })])
+      await looking.promise
+      if (outcome === 'stop') await methods.castStop()
+      if (order === 'reply first') {
+        reply.resolve()
+        await a
+      }
+      resolve.resolve()
+      const [next] = await b
+      reply.resolve()
+      const [first] = await a
+      const winner = outcome === 'missing' ? 'tv' : outcome === 'replacement' ? 'b' : undefined
+      assert.equal(next.status, outcome === 'replacement' ? 'fulfilled' : 'rejected')
+      assert.equal((await methods.castStatus()).session?.receiverId, winner)
+      if (outcome === 'missing') {
+        assert.match(next.reason.message, /Film missing/)
+        assert.equal(first.status, 'fulfilled')
+        const res = await fetch(url)
+        assert.equal(res.status, 200)
+        assert.equal(await res.text(), 'film A')
+      } else {
+        assert.equal((await fetch(url)).status, 404)
+      }
+      if (winner) {
+        await methods.castControl({ action: 'pause' })
+        assert.equal(node.commands.at(-1).action, 'pause')
+        assert.equal(node.commands.at(-1).n, winner === 'tv' ? 1 : 2)
+      } else {
+        assert.equal(first.status, 'rejected')
+        assert.deepEqual(
+          node.commands.map((cmd) => cmd.action),
+          ['load']
+        )
+      }
+    })
+  }
+}
 
 // Each place a sender opens a channel: `run` starts it, then (for a dropped session) opens the faulted one.
 const SITES = {

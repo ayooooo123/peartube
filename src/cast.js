@@ -1501,7 +1501,7 @@ export function createCastController({
 
   // Opens the control channel for a cast or an attach, subscribes, sends `wire` and makes the session the active one
   // unless a newer cast, attach or stop replaced it. The session shows state pushes once it is active.
-  function openSession(receiverId, target, check, wire, timeoutMs) {
+  function openSession(receiverId, target, checkBeforeSend, wire, timeoutMs) {
     const session = {
       receiverId,
       receiverName: target.name,
@@ -1532,11 +1532,14 @@ export function createCastController({
     return withReceiver(target, handlers, async (control, keep) => {
       session.control = control
       session.transport = control.transport
-      check()
+      checkBeforeSend()
       await control.call('subscribe', subscribeToWire(target.token))
-      check()
+      checkBeforeSend()
+      const sent = attempt
       session.state = stateFromWire(await control.call('command', wire, timeoutMs))
-      check()
+      // The TV accepted the command. Keep its controls until Stop or another session takes over;
+      // merely looking up the next film can fail.
+      stillCurrent(sent === attempt)
       session.release = keep()
       active = session
     })

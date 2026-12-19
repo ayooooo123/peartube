@@ -308,6 +308,7 @@ fun LibraryScreen(
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
+                            SavedMark(tile)
                             Text(myListFacts(tile), color = Dim, fontSize = 14.sp, maxLines = 1)
                             TitleRipeness(tile)
                         }
@@ -379,8 +380,6 @@ internal fun CinemaPosterCard(
             LibraryKind.Album -> tile.artist.ifBlank { "Album" }
         }
     }
-    val savedLocally = tile.allSaved
-
     Column(
         modifier = modifier.combinedClickable(
             onClick = onOpen,
@@ -410,14 +409,7 @@ internal fun CinemaPosterCard(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(5.dp),
         ) {
-            if (savedLocally) {
-                Box(
-                    modifier = Modifier
-                        .size(5.dp)
-                        .clip(CircleShape)
-                        .background(Accent),
-                )
-            }
+            SavedMark(tile)
             Text(
                 text = sub,
                 color = Dim,

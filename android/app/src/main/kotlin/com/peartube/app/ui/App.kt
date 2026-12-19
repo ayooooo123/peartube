@@ -139,6 +139,8 @@ fun App(model: AppModel, player: PlayerHost) {
     val catalog by model.catalog.collectAsState()
     // Watch › Home's scroll outlives a title page or See all pushed over it.
     val watchHomeList = rememberLazyListState()
+    // See all's order and scroll outlive a title page pushed over it.
+    val watchSeeAll = remember { WatchSeeAllMemory() }
     val status by model.status.collectAsState()
     val cast by model.cast.collectAsState()
     val castReconnecting by model.castReconnecting.collectAsState()
@@ -635,6 +637,7 @@ fun App(model: AppModel, player: PlayerHost) {
                                             model = model,
                                             catalog = catalog,
                                             kind = current.kind,
+                                            memory = watchSeeAll.of(current),
                                             onOpenTitle = { key -> model.pushScreen(Screen.TitleDetail(key)) },
                                             onBack = { model.popScreen() },
                                         )

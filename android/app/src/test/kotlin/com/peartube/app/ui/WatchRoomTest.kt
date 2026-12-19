@@ -9,6 +9,7 @@ import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasScrollAction
 import androidx.compose.ui.test.hasTestTag
@@ -25,12 +26,15 @@ import androidx.compose.ui.test.swipeUp
 import com.peartube.app.AppModel
 import com.peartube.app.Entry
 import com.peartube.app.ExternalDiscoveryApi
+import com.peartube.app.LibraryCatalog
+import com.peartube.app.WatchHomeFilter
 import com.peartube.app.Screen
 import com.peartube.app.ShadowNoEngineBridge
 import com.peartube.app.SourceSpec
 import com.peartube.app.WatchFilter
 import com.peartube.app.WatchProgress
 import com.peartube.app.player.PlayerHost
+import com.peartube.shared.RecentWatchEntry
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExecutorCoroutineDispatcher
@@ -48,6 +52,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import java.io.File
+import kotlin.math.abs
 
 /**
  * The Watch room (design frames 5–8): Home's one filter over every section, See all and its orders, My list's
@@ -173,6 +178,83 @@ class WatchRoomTest {
         assertTrue("Watch › Home's filter misses a section:\n" + wrong.joinToString("\n"), wrong.isEmpty())
     }
 
+    @Test fun everySavedMarkAgreesWithTheSavedFilter() {
+        // Show 2 has two episodes and only the first is on this device: partly saved, so saved like Movie B.
+        val entries = ENTRIES + entry("show-2-e2", "imdb:tt0000202:s01e02", "Show 2", local = false)
+        val model = start(entries)
+        val saved = linkedMapOf("Movie B" to true, "Show 2" to true, "Movie A" to false)
+        val wrong = mutableListOf<String>()
+        fun say(where: String, title: String, marked: Boolean) =
+            "$where: $title ${if (marked) "has a saved mark, but Saved leaves it out" else "has no saved mark, but Saved lists it"}"
+
+        for ((title, isSaved) in saved) {
+            val marked = reveal(hasText(title) and hasContentDescription(SAVED_MARK))
+            if (marked != isSaved) wrong += say("Watch › Home poster", title, marked)
+        }
+
+        val tab = SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Tab) and hasText("My list")
+        rule.onAllNodes(tab).onFirst().performClick()
+        rule.waitForIdle()
+        rule.onAllNodes(hasText("Saved")).onFirst().performClick()
+        rule.waitForIdle()
+        val listed = saved.keys.filter { reveal(hasText(it)) }
+        if (listed != saved.filterValues { it }.keys.toList()) wrong += "My list › Saved lists $listed"
+        rule.onAllNodes(hasText("All")).onFirst().performClick()
+        rule.waitForIdle()
+        for ((title, isSaved) in saved) {
+            val marked = reveal(hasText(title) and hasContentDescription(SAVED_MARK))
+            if (marked != isSaved) wrong += say("My list row", title, marked)
+        }
+
+        // The title page's own mark stands alone, beside the facts; marks inside poster cards carry a title.
+        val pageMark = hasContentDescription(SAVED_MARK) and !SemanticsMatcher.keyIsDefined(SemanticsProperties.Text)
+        for ((title, key) in listOf("Movie B" to "movie:tt0000102", "Show 2" to "show:tt0000202", "Movie A" to "movie:tt0000101")) {
+            model.pushScreen(Screen.TitleDetail(key))
+            rule.waitForIdle()
+            val marked = exists(pageMark)
+            if (marked != saved.getValue(title)) wrong += say("Title page", title, marked)
+            model.popScreen()
+            rule.waitForIdle()
+        }
+
+        // Recently Watched under Saved: a finished library watch stays exactly when its title is saved.
+        val recent = listOf("Show 2" to "show-2", "Movie A" to "movie-a").map { (title, key) ->
+            RecentWatchEntry(id = key, kind = "library", title = title, entryKey = key, positionMs = 1_000L, durationMs = 1_000L)
+        }
+        val view = watchHomeView(
+            WatchHomeFilter(saved = true), LibraryCatalog.build(entries).videos, emptyMap(), recent,
+            becauseYouWatched = emptyList(), homeShelves = emptyList(), movieShelves = emptyList(), seriesShelves = emptyList(),
+            cinema = null, cinemaLoading = false, privateRouting = false, genreItems = emptyList(), genreBusy = false,
+        )
+        for ((title, isSaved) in listOf("Show 2" to true, "Movie A" to false)) {
+            val kept = view.recent.any { it.title == title }
+            if (kept != isSaved) wrong += "Recently Watched under Saved: $title is ${if (kept) "kept, though Saved leaves it out" else "left out, though Saved lists it"}"
+        }
+        assertTrue("Watch's saved marks disagree with Saved:\n" + wrong.joinToString("\n"), wrong.isEmpty())
+    }
+
+    @Test fun backFromATitleKeepsSeeAllsOrderAndScroll() {
+        // Enough films that See all's grid scrolls.
+        val more = (1..12).map { i -> entry("movie-x$i", "imdb:tt00003${"%02d".format(i)}", "Movie X$i", local = false, year = "${1990 + i}") }
+        val model = start(ENTRIES + more)
+        open(SEE_ALL_MOVIES, "Movies")
+        tapControl("Year")
+        rule.onNode(hasTestTag(SEE_ALL_GRID)).performTouchInput { swipeUp() }
+        rule.waitForIdle()
+        val scrolled = gridScroll()
+        assertTrue("See all did not scroll", scrolled > 0f)
+        rule.onAllNodes(hasAnyAncestor(hasTestTag(SEE_ALL_GRID)) and hasClickAction()).onFirst()
+            .performSemanticsAction(SemanticsActions.OnClick)
+        rule.waitForIdle()
+        assertTrue("a See all poster did not open its title", model.screen.value is Screen.TitleDetail)
+        back()
+        val wrong = mutableListOf<String>()
+        if (!exists(hasText("Year") and isSelected())) wrong += "Back from a title reset See all's order away from Year"
+        val now = gridScroll()
+        if (abs(now - scrolled) > 0.5f) wrong += "Back from a title moved See all's scroll from $scrolled to $now"
+        assertTrue("See all forgot its place:\n" + wrong.joinToString("\n"), wrong.isEmpty())
+    }
+
     @Test fun theTitlePageShowsItsKindAndKeepsEveryAction() {
         val model = start()
         // Opened by its route, so the page itself is what is checked, not how Home reaches it.
@@ -190,13 +272,13 @@ class WatchRoomTest {
 
     // ---- Helpers ----
 
-    private fun start(): AppModel {
+    private fun start(entries: List<Entry> = ENTRIES): AppModel {
         val app = Robolectric.buildActivity(ComponentActivity::class.java).setup().windowFocusChanged(true)
         val activity = app.get()
         File(activity.filesDir, "ui-prefs.json").writeText(JSONObject().put("onboardingCompleted", true).toString())
         val model = AppModel(activity.application).also { models += it }
         model.settings.value = model.settings.value.copy(sources = listOf(SourceSpec(CHANNEL, alias = "Video channel A")))
-        model.entries.value = ENTRIES
+        model.entries.value = entries
         model.watchHistory.value = mapOf(
             "movie-b" to WatchProgress("movie-b", "imdb:tt0000102", positionMs = 600_000L, durationMs = 6_000_000L, updatedAt = 2L),
         )
@@ -246,6 +328,9 @@ class WatchRoomTest {
             .distinct()
     }
 
+    private fun gridScroll(): Float =
+        rule.onNode(hasTestTag(SEE_ALL_GRID)).fetchSemanticsNode().config[SemanticsProperties.VerticalScrollAxisRange].value()
+
     private fun homeScroll(): Float = rule.onAllNodes(SemanticsMatcher.keyIsDefined(SemanticsProperties.VerticalScrollAxisRange))
         .fetchSemanticsNodes().maxOf { it.config[SemanticsProperties.VerticalScrollAxisRange].value() }
 
@@ -277,6 +362,7 @@ class WatchRoomTest {
         const val SEE_ALL_MOVIES = "watch-see-all-movies"
         const val SEE_ALL_SERIES = "watch-see-all-series"
         const val SEE_ALL_GRID = "watch-see-all-grid"
+        const val SAVED_MARK = "Saved on this device"
         const val CHANNEL = "video-channel-a"
 
         fun entry(key: String, id: String, title: String, local: Boolean, pinned: Boolean = false, year: String? = null, source: String = "") =

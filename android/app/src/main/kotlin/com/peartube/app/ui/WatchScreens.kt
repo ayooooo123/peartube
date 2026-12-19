@@ -34,6 +34,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items as gridItems
 import androidx.compose.foundation.combinedClickable
@@ -60,6 +61,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
@@ -93,6 +95,7 @@ import com.peartube.app.WatchHomeFilter
 import com.peartube.app.addedOrder
 import com.peartube.app.entryOrderOf
 import com.peartube.app.watchFacts
+import com.peartube.app.savedTitle
 import com.peartube.app.watchedTitle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -201,15 +204,58 @@ internal fun WatchKindPill(word: String) {
 @Suppress("UNUSED_PARAMETER")
 internal fun TitleRipeness(tile: LibraryTile, modifier: Modifier = Modifier) = Unit
 
-/** A recently watched entry's facts for [WatchHomeFilter]. */
-internal fun watchFacts(item: RecentWatchEntry): WatchFacts = WatchFacts(
+/** What TalkBack reads for [SavedMark]. */
+internal const val SAVED_MARK = "Saved on this device"
+
+/**
+ * The saved dot beside a title's facts (poster card, title page, My list row). It shows exactly when [savedTitle]
+ * holds, the same predicate as the Saved filters, so a partly saved show is marked wherever it is listed.
+ */
+@Composable
+internal fun SavedMark(tile: LibraryTile, size: Dp = 5.dp) {
+    if (!savedTitle(tile)) return
+    Box(
+        Modifier
+            .size(size)
+            .clip(CircleShape)
+            .background(Accent)
+            .semantics { contentDescription = SAVED_MARK },
+    )
+}
+
+/**
+ * See all's order and grid scroll for one pushed See all. It lives with the caller, so a title opened from the grid
+ * and closed with Back finds See all as it was; a newly pushed See all starts at A to Z and the top.
+ */
+internal class WatchSeeAllMemory {
+    private var owner: Screen.WatchSeeAll? = null
+    var sort: MutableState<WatchSeeAllSort> = mutableStateOf(WatchSeeAllSort.AToZ)
+        private set
+    var grid: LazyGridState = LazyGridState()
+        private set
+
+    /** This memory for [screen]: kept when it is the same pushed See all, fresh for a new one. */
+    fun of(screen: Screen.WatchSeeAll): WatchSeeAllMemory = apply {
+        if (owner !== screen) {
+            owner = screen
+            sort = mutableStateOf(WatchSeeAllSort.AToZ)
+            grid = LazyGridState()
+        }
+    }
+}
+
+/**
+ * A recently watched entry's facts for [WatchHomeFilter]. [saved]: the entry belongs to a library title that
+ * [savedTitle] accepts, so Saved keeps it exactly when it keeps that title.
+ */
+internal fun watchFacts(item: RecentWatchEntry, saved: Boolean): WatchFacts = WatchFacts(
     kind = when {
         item.kind == "external_video" || item.mediaType.equals("clip", ignoreCase = true) -> LibraryKind.Clip
         item.mediaType.equals("series", ignoreCase = true) || item.season != null -> LibraryKind.Series
         item.mediaType.equals("movie", ignoreCase = true) -> LibraryKind.Movie
         else -> null
     },
-    saved = false,
+    saved = saved,
     genres = item.genres.ifEmpty { null },
 )
 
@@ -285,6 +331,7 @@ internal fun watchHomeView(
         null
     }
     val startedKeys = started.mapTo(HashSet()) { it.entry.key }
+    val savedKeys = videos.filter(::savedTitle).flatMapTo(HashSet()) { tile -> tile.items.map { it.entry.key } }
     fun kept(shelf: CatalogShelf) =
         shelf.copy(items = shelf.items.filter { filter.shows(watchFacts(it)) }).takeIf { it.items.isNotEmpty() }
     val shelves = when (filter.kind) {
@@ -309,7 +356,8 @@ internal fun watchHomeView(
         series = titles.filter { it.kind == LibraryKind.Series },
         clips = titles.filter { it.kind == LibraryKind.Clip },
         recent = recent.filter { entry ->
-            (entry.kind != "library" || entry.entryKey.isBlank() || entry.entryKey !in startedKeys) && filter.shows(watchFacts(entry))
+            (entry.kind != "library" || entry.entryKey.isBlank() || entry.entryKey !in startedKeys) &&
+                filter.shows(watchFacts(entry, saved = entry.kind == "library" && entry.entryKey in savedKeys))
         }.take(16),
         becauseYouWatched = becauseYouWatched.mapNotNull(::kept).take(3),
         shelves = shelves,
@@ -365,10 +413,11 @@ internal fun watchSeeAllTitles(
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-fun WatchSeeAllScreen(
+internal fun WatchSeeAllScreen(
     model: AppModel,
     catalog: LibraryCatalog,
     kind: LibraryKind,
+    memory: WatchSeeAllMemory,
     onOpenTitle: (String) -> Unit,
     onBack: () -> Unit,
     bottomPadding: Dp = 24.dp,
@@ -379,7 +428,7 @@ fun WatchSeeAllScreen(
     val savedOnly by model.watchSavedOnly.collectAsState()
     val genre by model.watchCatalogGenre.collectAsState()
     val filter = WatchHomeFilter.of(homeKind, savedOnly, genre)
-    var sort by rememberSaveable(kind) { mutableStateOf(WatchSeeAllSort.AToZ) }
+    var sort by memory.sort
     val entryOrder = remember(entries) { entryOrderOf(entries) }
     val titles = remember(filter, kind, catalog.videos, history, entryOrder, sort) {
         watchSeeAllTitles(filter, kind, catalog.videos, history, entryOrder, sort)
@@ -418,6 +467,7 @@ fun WatchSeeAllScreen(
         }
         LazyVerticalGrid(
             columns = GridCells.Fixed(3),
+            state = memory.grid,
             modifier = Modifier.weight(1f).fillMaxWidth().testTag(WATCH_SEE_ALL_GRID),
             contentPadding = PaddingValues(start = 20.dp, end = 20.dp, bottom = bottomPadding),
             horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -3365,7 +3415,7 @@ private fun WatchFeaturedHero(
     val (stateText, isOk) = tileStateLabel(heroTile)
     val eyebrow = when {
         started != null -> "CONTINUE"
-        heroTile.allSaved || heroTile.saved > 0 -> "ON THIS RELAY"
+        savedTitle(heroTile) -> "ON THIS RELAY"
         else -> "FEATURED"
     }
     val isLong = heroTile.title.length > 24
@@ -3893,14 +3943,7 @@ fun TitleDetailScreen(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
-                                if (tile.allSaved) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(6.dp)
-                                            .clip(CircleShape)
-                                            .background(Accent),
-                                    )
-                                }
+                                SavedMark(tile, size = 6.dp)
                                 val joined = metadataParts.joinToString(" · ")
                                 if (joined.isNotBlank()) {
                                     Text(

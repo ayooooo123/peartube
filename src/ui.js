@@ -5166,6 +5166,20 @@ function sendGlobal (ask, again) {
     say('globalMsg', err.message, true)
   })
 }
+function playRelayEntry (entry) {
+  if (!isSeriesEpisodeEntry(entry)) return play(entry, 0)
+  if (!playable(entry) || !publicFileId(entry)) return toast('This episode is not available to play.')
+  const local = currentFile(entry)
+  if (local && (!playable(local) || !publicFileId(local))) return toast('This episode is not available to play.')
+  if (local) {
+    const show = findShowTileForEntry(local)
+    const item = show?.items.find(i => i.e.key === local.key)
+    if (item) return startShowQueue(show, item, false, 0, true)
+  }
+  // An explicit relay result need not belong to the local series yet.
+  clearVideoQueue()
+  openPlayer(local || entry, 0)
+}
 function renderGlobal (rows) {
   say('globalMsg', rows.length ? '' : 'No relay has it yet. Answers can take a few seconds.')
   $('globalResults').replaceChildren(...rows.map(row => h('div', { class: 'item' },
@@ -5176,19 +5190,7 @@ function renderGlobal (rows) {
       h('button', { class: 'btn primary', onclick: e => act(e.currentTarget, async () => {
         const r = await api('/v1/open', { body: { uri: row.magnetUrl } })
         refresh()
-        const entry = r.entry
-        if (!isSeriesEpisodeEntry(entry)) return play(entry, 0)
-        if (!playable(entry) || !publicFileId(entry)) return toast('This episode is not available to play.')
-        const local = currentFile(entry)
-        if (local && (!playable(local) || !publicFileId(local))) return toast('This episode is not available to play.')
-        if (local) {
-          const show = findShowTileForEntry(local)
-          const item = show?.items.find(i => i.e.key === local.key)
-          if (item) return startShowQueue(show, item, false, 0, true)
-        }
-        // An explicit Find result need not belong to the local series yet.
-        clearVideoQueue()
-        openPlayer(local || entry, 0)
+        playRelayEntry(r.entry)
       }, 'globalMsg') }, 'Play'),
       copyBtn('Copy link', row.magnetUrl)))))
 }
@@ -10859,22 +10861,12 @@ function pearTubeSourceRow ({ entry: e, isGlobal }, msgId, onPlayResolve) {
       h('div', { class: 'meta' }, meta)),
     h('div', { class: 'acts' },
       h('button', { class: 'btn primary', onclick: ev => {
-        if (!isGlobal && e.streamUrl) {
-          return act(ev.currentTarget, async () => {
-            if (onPlayResolve) await onPlayResolve()
-            play(e, 0)
-          }, msgId)
-        }
         return act(ev.currentTarget, async () => {
-          if (e.streamUrl) {
-            if (onPlayResolve) await onPlayResolve()
-            play(e, 0)
-            return
-          }
-          const o = await api('/v1/open', { body: { uri: e.magnetUrl } })
-          refresh()
+          const entry = e.streamUrl ? e : (await api('/v1/open', { body: { uri: e.magnetUrl } })).entry
+          if (!e.streamUrl) refresh()
           if (onPlayResolve) await onPlayResolve()
-          play(o.entry, 0)
+          if (isGlobal) playRelayEntry(entry)
+          else play(entry, 0)
         }, msgId)
       } }, 'Play')))
 }
@@ -11034,17 +11026,18 @@ function prewarmNextVideo () {
 }
 
 let videoSelection = 0
-async function playVideoQueueAt (idx, at = null, step = 0, direct = false) {
-  cancelVideoAutoAdvance()
-  if (idx < 0 || idx >= videoQueue.length) return
+async function playVideoQueueAt (idx, at = null, step = 0, staged = null) {
+  const list = staged ? staged.list : videoQueue
+  if (idx < 0 || idx >= list.length) return
   const selection = ++videoSelection
-  if (videoQueue[idx].savedOnly) {
+  if (list[idx].savedOnly) {
     // The full player defers rendering, not availability checks. Never use
     // an old response after another selection, queue edit or player close.
-    const target = videoQueue[idx]
+    const target = list[idx]
+    const active = videoQueue
     const playing = player
     const entries = await api('/v1/entries').catch(() => null)
-    if (selection !== videoSelection || playing !== player || target !== videoQueue[idx]) return
+    if (selection !== videoSelection || playing !== player || active !== videoQueue || target !== list[idx]) return
     if (!Array.isArray(entries?.results)) return toast('Could not check what is saved here.')
     S.entries = entries.results
     updateVideoQueueControls()
@@ -11053,14 +11046,20 @@ async function playVideoQueueAt (idx, at = null, step = 0, direct = false) {
       if (idx < 0) return
     }
   }
-  const q = videoQueue[idx]
+  const q = list[idx]
   const entry = q.savedOnly ? heldVideoEntry(q.entry) : q.entry
   if (q.savedOnly && !entry) return toast('This file is no longer saved here.')
+  cancelVideoAutoAdvance()
+  if (staged) {
+    videoQueue = list
+    videoQueueShuffle = Boolean(staged.shuffle)
+    videoQueueLabel = staged.label || ''
+  }
   videoQueueIdx = idx
   updateVideoQueueControls()
   prewarmNextVideo()
   if (q.kind === 'entry' && entry) {
-    if (direct) play(entry, at, true, Boolean(q.savedOnly))
+    if (staged?.direct) play(entry, at, true, Boolean(q.savedOnly))
     else await playOrCascade(entry, null, null, at, true, Boolean(q.savedOnly))
     updateVideoQueueControls()
     return
@@ -11079,10 +11078,7 @@ async function playVideoQueueAt (idx, at = null, step = 0, direct = false) {
 function startVideoQueue (items, startIdx = 0, opts = {}) {
   const list = (items || []).filter(Boolean)
   if (!list.length) return
-  videoQueue = list
-  videoQueueShuffle = Boolean(opts.shuffle)
-  videoQueueLabel = opts.label || ''
-  playVideoQueueAt(Math.max(0, Math.min(startIdx, list.length - 1)), opts.at == null ? null : opts.at, 0, opts.direct)
+  return playVideoQueueAt(Math.max(0, Math.min(startIdx, list.length - 1)), opts.at ?? null, 0, { ...opts, list })
 }
 
 function startShowQueue (t, startItem, doShuffle, startAt, direct = false) {

@@ -241,7 +241,7 @@ async function launchBrowser() {
   return { send, evaluate, waitFor, issues, close }
 }
 
-async function withLibrary(results, run, resolved = results[0], audio) {
+async function withLibrary(results, run, resolved = results[0], audio, entries) {
   const externalPlays = []
   const server = createServer((req, res) => {
     const path = req.url.split('?')[0]
@@ -259,6 +259,7 @@ async function withLibrary(results, run, resolved = results[0], audio) {
       return res.end(audio.subarray(start, end + 1))
     }
     res.setHeader('content-type', path === '/' ? 'text/html' : 'application/json')
+    if (path === '/v1/entries' && entries?.(res)) return
     if (path === '/v1/open') return res.end(JSON.stringify({ entry: resolved }))
     if (path === '/v1/external/config')
       return res.end(JSON.stringify({ capabilities: { ready: true } }))
@@ -823,6 +824,15 @@ for (const action of [
   'find other',
   'find locked',
   'find private',
+  'sources matching',
+  'sources other',
+  'sources locked',
+  'sources private',
+  'stage evicted',
+  'stage failed',
+  'stage success',
+  'stage delayed',
+  'stage superseded',
   'reverse',
   'unavailable',
   'direct forward',
@@ -847,22 +857,114 @@ for (const action of [
       cachedBytes: 50,
       streamUrl: '/video/' + key
     }))
-    if (action.startsWith('find ')) {
+    if (action.startsWith('stage ')) {
+      results.push(
+        ...results.slice(0, 2).map((e, i) => ({
+          ...e,
+          id: e.id.replace('0133093', '9999999'),
+          title: 'Other',
+          key: 'other' + i,
+          streamUrl: '/video/other' + i
+        }))
+      )
+      let intercept
+      await withLibrary(
+        results,
+        async ({ send, evaluate, waitFor }, base) => {
+          await send('Page.navigate', { url: base + '#watch' })
+          await waitFor(`document.querySelector('#watchHero .primary')`, 'watch hero')
+          await evaluate(
+            `$('watchSaved').click(); const firstShow = libraryTiles().find(t=>t.items.some(i=>i.e.key==='first')); startShowQueue(firstShow,firstShow.items[0],false,0)`
+          )
+          await waitFor(`playerEntry?.key === 'first'`, 'initial show')
+          await evaluate(`$('pMiniBtn').click()`)
+          const select = `(() => {const t = libraryTiles().find(t=>t.items.some(i=>i.e.key==='other0')); startShowQueue(t,t.items[0],false,0)})()`
+          if (action === 'stage evicted') results[3].cachedBytes = 0
+          if (action === 'stage failed')
+            intercept = (res) => {
+              res.writeHead(503)
+              res.end('{}')
+              return true
+            }
+          if (action === 'stage delayed' || action === 'stage superseded') {
+            let release
+            const started = new Promise((resolve) => {
+              intercept = (res) => {
+                release = () => res.end(JSON.stringify({ results }))
+                intercept = null
+                resolve()
+                return true
+              }
+            })
+            if (action === 'stage superseded') {
+              await evaluate(
+                `void (window.pendingShow = startVideoQueue([videoEntry(S.entries[3], 'Other', '', true)]))`
+              )
+              await started
+              await evaluate(
+                `startVideoQueue([videoEntry(S.entries[2], 'Last', '', false)], 0, { direct: true })`
+              )
+              release()
+              await evaluate('window.pendingShow')
+              assert.equal(await evaluate('playerEntry.key'), 'last')
+              assert.deepEqual(await evaluate('videoQueue.map(q=>q.entry.key)'), ['last'])
+              return
+            }
+            await evaluate(select)
+            await started
+            await evaluate('void playNextQueuedVideo()')
+            release()
+            await waitFor(`playerEntry?.key !== 'first'`, 'newer selection')
+            assert.equal(await evaluate('playerEntry.key'), 'middle')
+            assert.equal(await evaluate('videoQueueIdx'), 1)
+            return
+          }
+          await evaluate(select)
+          if (action === 'stage success') {
+            await waitFor(`playerEntry.key === 'other0'`, 'replacement playback')
+            assert.equal(await evaluate('videoQueueIdx'), 0)
+            assert.deepEqual(await evaluate('videoQueue.map(q=>q.entry.key)'), ['other0', 'other1'])
+            return
+          }
+          await waitFor(
+            `$('toast').textContent.includes(${JSON.stringify(action === 'stage failed' ? 'Could not check' : 'no longer saved')})`,
+            'selection declined'
+          )
+          intercept = null
+          assert.equal(await evaluate('playerEntry.key'), 'first')
+          assert.equal(await evaluate('videoQueueIdx'), 0)
+          assert.deepEqual(await evaluate('videoQueue.map(q=>q.entry.key)'), [
+            'first',
+            'middle',
+            'last'
+          ])
+          await evaluate('playNextQueuedVideo()')
+          assert.equal(await evaluate('playerEntry.key'), 'middle')
+        },
+        results[0],
+        null,
+        (res) => intercept?.(res)
+      )
+      return
+    }
+    if (action.startsWith('find ') || action.startsWith('sources ')) {
       const remote = { ...results[1], key: 'remote', streamUrl: '/video/remote', cachedBytes: 0 }
-      if (action === 'find other') {
+      if (action.endsWith(' other')) {
         remote.id = 'imdb:tt0133093:s01e04'
         remote.episode = 4
         remote.sha256 = '4'.repeat(64)
       }
-      if (action === 'find locked') remote.locked = true
-      if (action === 'find private') remote.private = true
+      if (action.endsWith(' locked')) remote.locked = true
+      if (action.endsWith(' private')) remote.private = true
       await withLibrary(
         results,
         async ({ send, evaluate, waitFor }, base) => {
           await send('Page.navigate', { url: base + '#search/Episodes' })
           await waitFor('S.entries.length === 3', 'library loaded')
           await evaluate(
-            `renderGlobal([{title:'Episodes',magnetUrl:'magnet:?episode'}]); document.querySelector('#globalResults .primary').click()`
+            action.startsWith('sources ')
+              ? `pearTubeSourceRow({entry:{title:'Episodes',magnetUrl:'magnet:?episode'},isGlobal:true},'globalMsg').querySelector('.primary').click()`
+              : `renderGlobal([{title:'Episodes',magnetUrl:'magnet:?episode'}]); document.querySelector('#globalResults .primary').click()`
           )
           await waitFor(
             `playerEntry || $('toast').textContent.includes('not available')`,
@@ -870,9 +972,9 @@ for (const action of [
           )
           assert.equal(
             await evaluate('playerEntry?.streamUrl || null'),
-            action === 'find matching'
+            action.endsWith(' matching')
               ? '/video/middle'
-              : action === 'find other'
+              : action.endsWith(' other')
                 ? '/video/remote'
                 : null
           )

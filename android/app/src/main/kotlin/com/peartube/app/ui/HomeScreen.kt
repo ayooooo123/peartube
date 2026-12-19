@@ -163,7 +163,8 @@ fun HomeScreen(
     val entries by model.entries.collectAsState()
     val history by model.watchHistory.collectAsState()
     val musicState by model.musicState.collectAsState()
-    val likedSongs by model.likedSongs.collectAsState()
+    val storedLikes by model.likedSongs.collectAsState()
+    val likedSongs = remember(storedLikes, catalog) { catalog.distinctSongs(storedLikes) }
     val recentSongs by model.recentSongs.collectAsState()
     val musicMood by model.musicDiscoverMood.collectAsState()
     val musicDiscover by model.musicDiscoverData.collectAsState()
@@ -198,7 +199,7 @@ fun HomeScreen(
         model.refreshBecauseYouWatchedShelves(force = false)
     }
 
-    val likedIds = remember(likedSongs) { likedSongs.map { it.id }.toHashSet() }
+    val likedIds = remember(likedSongs, catalog) { catalog.likedIds(likedSongs) }
     val activeTrackId = musicState.currentTrack?.let { cur ->
         canonicalSongId(cur.title, cur.artist, cur.key, cur.externalVideoId)
     }
@@ -391,6 +392,9 @@ fun HomeScreen(
     }
 
     val showMusic = scope == HomeScope.All || scope == HomeScope.Music
+    val jumpBack = remember(showMusic, catalog.albums, recentSongs) {
+        if (showMusic) jumpBackInAlbum(catalog, recentSongs) else null
+    }
     val showWatch = scope == HomeScope.All || scope == HomeScope.Watch
     val showFullBleedStage = showWatch && stageItems.isNotEmpty()
     val listState = rememberLazyListState()
@@ -447,6 +451,134 @@ fun HomeScreen(
                     },
                     onOpenTitle = onOpenTitle,
                     onOpenDiscoverCinema = { model.openCinemaDetail(it) },
+                )
+            }
+        }
+
+        // Music room, design frame 1: Jump back in, Albums you like, Quick Picks, Artists, then the older shelves.
+        if (jumpBack != null) {
+            item(key = "home-jump-back-in") {
+                JumpBackInCard(
+                    album = jumpBack,
+                    onOpen = { onOpenAlbum(jumpBack.key) },
+                    onPlay = { shuffle ->
+                        val tracks = jumpBack.toTrackItems()
+                        if (tracks.isNotEmpty()) {
+                            model.music.playTrackList(tracks, if (shuffle) -1 else 0, jumpBack.album.ifBlank { jumpBack.title }, shuffleOn = shuffle)
+                        }
+                    },
+                    modifier = Modifier.padding(horizontal = 20.dp),
+                )
+            }
+        }
+        if (showMusic) {
+            item(key = "home-albums-you-like") {
+                val liked = remember(catalog.albums, likedIds) { catalog.albums.filter { isAlbumLiked(it, likedIds) } }
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    SectionHeader(
+                        title = "Albums you like",
+                        actionLabel = "See all",
+                        onAction = { model.openMusicLibrary(ListenTab.Liked) },
+                    )
+                    if (liked.isEmpty()) {
+                        Text(
+                            text = "No liked albums yet. Tap the heart on a song.",
+                            color = Dim,
+                            fontSize = 14.sp,
+                            modifier = Modifier.padding(horizontal = 20.dp),
+                        )
+                    } else {
+                        LazyRow(
+                            contentPadding = PaddingValues(horizontal = 20.dp),
+                            horizontalArrangement = Arrangement.spacedBy(14.dp),
+                        ) {
+                            items(liked, key = { "liked-alb-${it.key}" }) { album ->
+                                AlbumShelfCard(
+                                    album = album,
+                                    onOpen = { onOpenAlbum(album.key) },
+                                    onPlay = {
+                                        val tracks = album.toTrackItems()
+                                        if (tracks.isNotEmpty()) {
+                                            model.music.playTrackList(tracks, 0, album.album.ifBlank { album.title }, shuffleOn = false)
+                                        }
+                                    },
+                                    onLongClick = {
+                                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        model.openPeek(PeekTarget.LibraryAlbum(album))
+                                    },
+                                    modifier = Modifier.width(138.dp),
+                                    showPlayOverlay = false,
+                                    showStateLine = false,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Band 4: Quick Picks with its mood chips (they moved here from Listen › For You)
+        if (showMusic && (quickPickTracks.isNotEmpty() || (!settings.privateRouting && musicDiscoverLoading))) {
+            item(key = "home-quick-picks") {
+                QuickPicksPagerSection(
+                    title = "Quick Picks",
+                    tracks = quickPickTracks,
+                    activeTrackId = activeTrackId,
+                    likedIds = likedIds,
+                    loading = musicDiscoverLoading,
+                    showMoodPills = true,
+                    selectedMood = musicMood,
+                    privateRouting = settings.privateRouting,
+                    onSelectMood = { model.loadMusicDiscover(mood = it, query = "") },
+                    onPlayTrack = { idx ->
+                        model.playSavedSongsList(
+                            songs = quickPickTracks.map { it.record },
+                            startIndex = idx,
+                            sourceLabel = "Quick Picks",
+                            shuffleOn = false,
+                        )
+                    },
+                    onPlayAll = {
+                        model.playSavedSongsList(
+                            songs = quickPickTracks.map { it.record },
+                            startIndex = 0,
+                            sourceLabel = "Quick Picks",
+                            shuffleOn = false,
+                        )
+                    },
+                    onToggleLike = { model.toggleLikeSong(it) },
+                    onLongClickTrack = { pick ->
+                        val s = pick.record
+                        model.openTrackMenu(
+                            TrackMenuTarget(
+                                title = s.title,
+                                artist = s.artist,
+                                album = s.album,
+                                albumBrowseId = s.albumBrowseId,
+                                albumKey = s.albumKey,
+                                videoId = s.externalVideoId,
+                                entryKey = s.entryKey,
+                                artUrl = s.artUrl,
+                                inLibrary = pick.inLibrary,
+                                isExternal = !pick.inLibrary,
+                                savedRecord = s,
+                            ),
+                        )
+                    },
+                    actionLabel = "Library",
+                    onAction = { model.openMusicLibrary() },
+                )
+            }
+        }
+
+        // Band 6: Artists (Kopuz circular portraits)
+        if (showMusic && homeArtists.isNotEmpty()) {
+            item(key = "home-artists") {
+                ArtistsCircleShelfSection(
+                    title = "Artists",
+                    artists = homeArtists,
+                    actionLabel = "See all",
+                    onAction = { model.openMusicLibrary(ListenTab.Artists) },
                 )
             }
         }
@@ -562,60 +694,6 @@ fun HomeScreen(
             }
         }
 
-        // Band 4: Quick Picks with its mood chips (they moved here from Listen › For You)
-        if (showMusic && (quickPickTracks.isNotEmpty() || (!settings.privateRouting && musicDiscoverLoading))) {
-            item(key = "home-quick-picks") {
-                QuickPicksPagerSection(
-                    title = "Quick Picks",
-                    tracks = quickPickTracks,
-                    activeTrackId = activeTrackId,
-                    likedIds = likedIds,
-                    loading = musicDiscoverLoading,
-                    showMoodPills = true,
-                    selectedMood = musicMood,
-                    privateRouting = settings.privateRouting,
-                    onSelectMood = { model.loadMusicDiscover(mood = it, query = "") },
-                    onPlayTrack = { idx ->
-                        model.playSavedSongsList(
-                            songs = quickPickTracks.map { it.record },
-                            startIndex = idx,
-                            sourceLabel = "Quick Picks",
-                            shuffleOn = false,
-                        )
-                    },
-                    onPlayAll = {
-                        model.playSavedSongsList(
-                            songs = quickPickTracks.map { it.record },
-                            startIndex = 0,
-                            sourceLabel = "Quick Picks",
-                            shuffleOn = false,
-                        )
-                    },
-                    onToggleLike = { model.toggleLikeSong(it) },
-                    onLongClickTrack = { pick ->
-                        val s = pick.record
-                        model.openTrackMenu(
-                            TrackMenuTarget(
-                                title = s.title,
-                                artist = s.artist,
-                                album = s.album,
-                                albumBrowseId = s.albumBrowseId,
-                                albumKey = s.albumKey,
-                                videoId = s.externalVideoId,
-                                entryKey = s.entryKey,
-                                artUrl = s.artUrl,
-                                inLibrary = pick.inLibrary,
-                                isExternal = !pick.inLibrary,
-                                savedRecord = s,
-                            ),
-                        )
-                    },
-                    actionLabel = "Library",
-                    onAction = { model.openMusicLibrary() },
-                )
-            }
-        }
-
         // Band 5: Listen Again (1:1 borderless covers from actual listening history)
         if (showMusic && recentSongs.isNotEmpty()) {
             item(key = "home-listen-again") {
@@ -646,18 +724,6 @@ fun HomeScreen(
                         }
                     }
                 }
-            }
-        }
-
-        // Band 6: Artists (Kopuz circular portraits)
-        if (showMusic && homeArtists.isNotEmpty()) {
-            item(key = "home-artists") {
-                ArtistsCircleShelfSection(
-                    title = "Artists",
-                    artists = homeArtists,
-                    actionLabel = "See all",
-                    onAction = { model.openMusicLibrary(ListenTab.Artists) },
-                )
             }
         }
 
@@ -2436,6 +2502,72 @@ internal fun ThePorchSection(
                     )
                 }
             }
+        }
+    }
+}
+
+/**
+ * Music Home's "Jump back in": the library album of the newest song in listening history.
+ * No history, or a history of songs outside the library, shows no card.
+ */
+internal fun jumpBackInAlbum(catalog: LibraryCatalog, recentSongs: List<SavedSongRecord>): LibraryTile? {
+    for (song in recentSongs) {
+        if (song.albumKey.isNotBlank()) catalog.albumByKey(song.albumKey)?.let { return it }
+        if (song.entryKey.isNotBlank()) catalog.albumByKey(song.entryKey)?.let { return it }
+    }
+    return null
+}
+
+@Composable
+private fun JumpBackInCard(
+    album: LibraryTile,
+    onOpen: () -> Unit,
+    onPlay: (shuffle: Boolean) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val hue = ((album.hue % 360) + 360) % 360
+    val bloom = Color.hsl(hue.toFloat(), 0.50f, 0.26f)
+    val songs = album.items.size
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(20.dp))
+            .background(Brush.verticalGradient(0.0f to bloom, 1.0f to CardBg))
+            .clickable(onClick = onOpen)
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        Row(horizontalArrangement = Arrangement.spacedBy(14.dp), verticalAlignment = Alignment.CenterVertically) {
+            AlbumSleeve(
+                hue = album.hue,
+                seed = album.seed,
+                monogramText = album.monogramText,
+                cornerRadius = 12.dp,
+                fontSize = 26.sp,
+                modifier = Modifier.size(96.dp),
+            )
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text("JUMP BACK IN", color = BrandHover, fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.4.sp)
+                Text(
+                    text = album.album.ifBlank { album.title },
+                    color = Ink,
+                    fontSize = 22.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = listOf(album.artist, if (songs == 1) "1 song" else "$songs songs").filter { it.isNotBlank() }.joinToString(" · "),
+                    color = Dim,
+                    fontSize = 13.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            HeroPrimaryButton(text = "Play", icon = PlayIcon, shape = PillShape, onClick = { onPlay(false) }, modifier = Modifier.weight(1f))
+            HeroGlassButton(text = "Shuffle", icon = ShuffleIcon, shape = PillShape, onClick = { onPlay(true) }, modifier = Modifier.weight(1f))
         }
     }
 }

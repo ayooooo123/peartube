@@ -1594,23 +1594,71 @@ class AppModel(private val app: Application) {
     }
 
     fun isSongLiked(id: String): Boolean =
-        id.isNotBlank() && likedSongs.value.any { it.id == id }
+        id.isNotBlank() && catalog.value.isLiked(likedSongs.value, id)
+
+    /** Main-thread mutations publish immediately; each file commits in submission order. */
+    private inner class OrderedSave<T>(private val save: (List<T>) -> Unit) {
+        private var last: Job? = null
+
+        fun submit(updated: List<T>) {
+            val previous = last
+            last = scope.launch(Dispatchers.IO) {
+                previous?.join()
+                save(updated)
+            }
+        }
+    }
+
+    private val likeSaves = OrderedSave(likedSongsStore::save)
+    private val followSaves = OrderedSave(favoriteArtistsStore::save)
+
+    private fun setLikedSongs(updated: List<SavedSongRecord>) {
+        likeSaves.submit(updated)
+        likedSongs.value = updated
+    }
+
+    private fun setFavoriteArtists(updated: List<FavoriteArtistRecord>) {
+        followSaves.submit(updated)
+        favoriteArtists.value = updated
+    }
 
     fun toggleLikeSong(record: SavedSongRecord): Boolean {
-        val (updated, nowLiked) = SongCollectionReducer.toggleLiked(likedSongs.value, record)
-        likedSongs.value = updated
-        scope.launch(Dispatchers.IO) {
-            likedSongsStore.save(updated)
+        val current = likedSongs.value
+        if (record.id.startsWith("key:") && isSongLiked(record.id)) {
+            setLikedSongs(SongCollectionReducer.setLiked(current, listOf(record), false, catalog.value))
+            return false
         }
+        val (updated, nowLiked) = SongCollectionReducer.toggleLiked(current, record)
+        setLikedSongs(updated)
         return nowLiked
     }
 
-    fun restoreLikedSong(record: SavedSongRecord) {
-        val updated = SongCollectionReducer.restoreLiked(likedSongs.value, record)
-        likedSongs.value = updated
-        scope.launch(Dispatchers.IO) {
-            likedSongsStore.save(updated)
+    /** Likes or unlikes every track at once: one list update and one file write, so no like races another save. */
+    fun setTracksLiked(tracks: List<TrackItem>, liked: Boolean) {
+        val before = likedSongs.value
+        val records = tracks.mapNotNull(SavedSongRecord::fromTrackItem)
+        val updated = SongCollectionReducer.setLiked(before, records, liked, catalog.value)
+        if (updated === before) return
+        setLikedSongs(updated)
+        val newlyLiked = if (liked) {
+            val library = catalog.value
+            val had = library.likedIds(before)
+            tracks.filter { track ->
+                track.title.isNotBlank() && library.addLikeId(had, canonicalSongId(track.title, track.artist, track.key, track.externalVideoId))
+            }
+        } else {
+            emptyList()
         }
+        if (newlyLiked.isEmpty()) return
+        scope.launch(Dispatchers.IO) {
+            newlyLiked.forEach { tasteFeedbackStore.recordFeedback(it, TrackFeedbackKind.Liked) }
+            refreshGlobalRadioSubtitle()
+        }
+    }
+
+    fun restoreLikedSong(record: SavedSongRecord) {
+        if (isSongLiked(record.id)) return
+        setLikedSongs(SongCollectionReducer.restoreLiked(likedSongs.value, record))
     }
 
     fun toggleLikeTrack(track: TrackItem): Boolean {
@@ -1640,10 +1688,8 @@ class AppModel(private val app: Application) {
         return toggleLikeSong(record)
     }
 
-    fun isArtistFavorited(browseId: String, name: String): Boolean =
-        FavoriteArtistReducer.isFavorited(favoriteArtists.value, browseId, name)
-
     fun toggleFavoriteArtist(
+        source: FollowSource,
         browseId: String,
         name: String,
         artUrl: String = "",
@@ -1652,24 +1698,31 @@ class AppModel(private val app: Application) {
     ): Boolean {
         val cleanName = name.trim()
         if (cleanName.isEmpty()) return false
-        val savedSongs = songs.mapNotNull { SavedSongRecord.fromYtmSong(it, fallbackArtist = cleanName) }
+        val savedSongs = if (source == FollowSource.Library) {
+            val libraryArtist = catalog.value.libraryArtist(cleanName)
+            if (libraryArtist == null && !FavoriteArtistReducer.isFavorited(favoriteArtists.value, "", cleanName, source)) {
+                return false
+            }
+            libraryArtist?.tracks.orEmpty().mapNotNull { SavedSongRecord.fromTrackRow(it) }.distinctBy { it.id }
+        } else {
+            songs.mapNotNull { SavedSongRecord.fromYtmSong(it, fallbackArtist = cleanName) }.distinctBy { it.id }
+                .take(BACKFILLED_ARTIST_SONG_LIMIT)
+        }
         val record = FavoriteArtistRecord(
             browseId = browseId.trim(),
             name = cleanName,
             artUrl = artUrl.trim(),
             subscribers = subscribers.trim(),
             songs = savedSongs,
+            source = source,
         )
         val (updated, nowFavorited) = FavoriteArtistReducer.toggleFavorite(favoriteArtists.value, record)
-        favoriteArtists.value = updated
-        scope.launch(Dispatchers.IO) {
-            favoriteArtistsStore.save(updated)
-        }
-        if (nowFavorited && savedSongs.size < 10) {
+        setFavoriteArtists(updated)
+        if (nowFavorited && source == FollowSource.External && savedSongs.size < 10) {
             // Backfill the artist's full discography so "Include followed artists" in Liked Songs has all tracks.
             scope.launch {
                 val page = ExternalDiscoveryApi.loadYtmArtist(
-                    browseId = browseId.takeIf { it.isNotBlank() },
+                    browseId = record.browseId,
                     artistName = cleanName,
                 ) ?: return@launch
                 val fullSongs = if (page.songsBrowseId.isNotBlank()) {
@@ -1684,7 +1737,7 @@ class AppModel(private val app: Application) {
                 }
                 if (fullSongs.isNotEmpty()) {
                     updateFavoriteArtistDiscography(
-                        browseId = page.browseId,
+                        browseId = record.browseId.ifBlank { page.browseId },
                         name = page.name.ifBlank { cleanName },
                         songs = fullSongs,
                         artUrl = page.artUrl.ifBlank { artUrl },
@@ -1703,7 +1756,7 @@ class AppModel(private val app: Application) {
         artUrl: String = "",
         subscribers: String = "",
     ) {
-        if (!isArtistFavorited(browseId, name)) return
+        if (!FavoriteArtistReducer.isFavorited(favoriteArtists.value, browseId, name, FollowSource.External)) return
         val savedSongs = songs.mapNotNull { SavedSongRecord.fromYtmSong(it, fallbackArtist = name) }
         val updated = FavoriteArtistReducer.updateArtistMetadata(
             current = favoriteArtists.value,
@@ -1713,12 +1766,7 @@ class AppModel(private val app: Application) {
             artUrl = artUrl,
             subscribers = subscribers,
         )
-        if (updated !== favoriteArtists.value) {
-            favoriteArtists.value = updated
-            scope.launch(Dispatchers.IO) {
-                favoriteArtistsStore.save(updated)
-            }
-        }
+        if (updated !== favoriteArtists.value) setFavoriteArtists(updated)
     }
 
     fun setIncludeFollowedArtistsInLiked(include: Boolean) {
@@ -1735,8 +1783,13 @@ class AppModel(private val app: Application) {
     ) {
         if (songs.isEmpty()) return
         val currentCatalog = catalog.value
-        val items = songs.map { it.toPlayableTrackItem(currentCatalog) }
-        music.playTrackList(items, startIndex, sourceLabel, shuffleOn = shuffleOn)
+        val distinct = currentCatalog.distinctSongs(songs)
+        val index = if (distinct.size == songs.size || startIndex !in songs.indices) startIndex else {
+            val selected = currentCatalog.songIdentity(songs[startIndex].id)
+            distinct.indexOfFirst { currentCatalog.songIdentity(it.id) == selected }
+        }
+        val items = distinct.map { it.toPlayableTrackItem(currentCatalog) }
+        music.playTrackList(items, index, sourceLabel, shuffleOn = shuffleOn)
     }
 
     fun playSuggestedSongsList(
@@ -1782,6 +1835,7 @@ class AppModel(private val app: Application) {
             likedSongs = likedSongs.value,
             favoriteArtists = favoriteArtists.value,
             includeFollowed = includeFollowedArtistsInLiked.value,
+            catalog = catalog.value,
         )
         if (merged.isNotEmpty()) {
             playSavedSongsList(
@@ -1987,7 +2041,10 @@ class AppModel(private val app: Application) {
 
     /** Opens Music's Library tab, on [tab] when given. */
     fun openMusicLibrary(tab: ListenTab? = null) {
-        if (tab != null) listenTab.value = tab
+        if (tab != null) {
+            listenSavedOnly.value = false
+            listenTab.value = tab
+        }
         selectRoom(Room.Music, tab = 1)
     }
 
@@ -3782,9 +3839,9 @@ class AppModel(private val app: Application) {
         if (out.isEmpty()) {
             val libraryTracks = catalog.value.allTracks
             if (libraryTracks.isNotEmpty()) {
-                val seedArtistFold = fold(seed.artist)
-                val sameArtist = libraryTracks.filter { seedArtistFold.isNotEmpty() && fold(it.artist) == seedArtistFold }
-                val others = libraryTracks.filter { seedArtistFold.isEmpty() || fold(it.artist) != seedArtistFold }.shuffled()
+                val seedKey = seed.artist.takeIf { it.isNotBlank() }?.let(::libraryArtistKey)
+                val sameArtist = libraryTracks.filter { seedKey != null && libraryArtistKey(it.artist) == seedKey }
+                val others = libraryTracks.filter { seedKey == null || libraryArtistKey(it.artist) != seedKey }.shuffled()
                 val fallback = ArrayList<TrackItem>()
                 (sameArtist.shuffled() + others).take(12).forEach { row ->
                     fallback.add(trackItemFromRow(row))
@@ -3881,6 +3938,7 @@ class AppModel(private val app: Application) {
     ) {
         val cleanName = artistName.trim()
         if (cleanName.isEmpty() && browseId.isBlank()) return
+        val artistKey = cleanName.takeIf { it.isNotEmpty() }?.let(::libraryArtistKey)
         val label = "${cleanName.ifBlank { "Artist" }} · Radio"
         radioStartJob?.cancel()
         radioBackgroundJob?.cancel()
@@ -3916,7 +3974,7 @@ class AppModel(private val app: Application) {
                 var stationItems = radioTrackItemsFromSuggestions(picks, streamSource = label)
                 if (stationItems.isEmpty()) {
                     val topSeed = songsPool.firstOrNull { it.videoId.length == 11 }
-                    val localSeed = catalog.value.allTracks.firstOrNull { fold(it.artist) == fold(cleanName) }
+                    val localSeed = artistKey?.let { key -> catalog.value.allTracks.firstOrNull { libraryArtistKey(it.artist) == key } }
                     val seedItem = topSeed?.let {
                         SavedSongRecord.fromYtmSong(it, fallbackArtist = cleanName)?.toPlayableTrackItem(catalog.value)
                     } ?: localSeed?.let { trackItemFromRow(it) }
@@ -3934,7 +3992,7 @@ class AppModel(private val app: Application) {
                 }
                 if (stationItems.isEmpty()) {
                     val localArtistTracks = catalog.value.allTracks
-                        .filter { fold(it.artist) == fold(cleanName) }
+                        .filter { artistKey != null && libraryArtistKey(it.artist) == artistKey }
                         .shuffled()
                         .map { trackItemFromRow(it) }
                     stationItems = localArtistTracks
@@ -4120,12 +4178,12 @@ class AppModel(private val app: Application) {
     }
 
     private fun nextTrackNumberForAlbum(artist: String, album: String): Int {
-        val fArtist = fold(artist)
+        val artistKey = artist.takeIf { it.isNotBlank() }?.let(::libraryArtistKey)
         val fAlbum = fold(album)
         if (fAlbum.isEmpty()) return 1
         val existing = catalog.value.albums.firstOrNull { tile ->
             fold(tile.album.ifBlank { tile.title }) == fAlbum &&
-                (fArtist.isEmpty() || fold(tile.artist) == fArtist)
+                (artistKey == null || libraryArtistKey(tile.artist) == artistKey)
         } ?: return 1
         val maxEp = existing.items.mapNotNull { it.episode }.maxOrNull() ?: existing.items.size
         return (maxEp + 1).coerceIn(1, 999)
@@ -9829,9 +9887,7 @@ class AppModel(private val app: Application) {
         musicDiscoverJob?.cancel()
         musicDiscoverLoading.value = true
         musicDiscoverError.value = null
-        val seeds = catalog.value.artists
-            .map { it.name }
-            .filter { it.isNotBlank() && it != "Unknown artist" }
+        val seeds = catalog.value.namedArtists()
         musicDiscoverJob = scope.launch {
             try {
                 val data = ExternalDiscoveryApi.discoverMusic(

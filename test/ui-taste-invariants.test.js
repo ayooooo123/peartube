@@ -137,6 +137,8 @@ test('Search source hints stay within the 12-word taste gate', () => {
 test('computeDetailSignature changes when a track alternate copy is removed', () => {
   const fnMatch = page.match(/function computeDetailSignature \(\) \{[\s\S]*?\n\}/)
   assert.ok(fnMatch, 'expected computeDetailSignature in src/ui.js')
+  const related = page.match(/function relatedAlbums \(t\) \{[\s\S]*?\n\}/)
+  assert.ok(related, 'expected relatedAlbums in src/ui.js')
 
   const runSig = (tile) => {
     const fn = new Function(
@@ -152,7 +154,9 @@ test('computeDetailSignature changes when a track alternate copy is removed', ()
       'watchId',
       'detailSeason',
       'blurSpoilers',
-      `${fnMatch[0]}\nreturn computeDetailSignature()`
+      'history',
+      'savedMusicView',
+      `${related[0]}\n${fnMatch[0]}\nreturn computeDetailSignature()`
     )
     return fn(
       'album',
@@ -166,7 +170,9 @@ test('computeDetailSignature changes when a track alternate copy is removed', ()
       {},
       (e) => e.id,
       null,
-      false
+      false,
+      { state: null },
+      () => false
     )
   }
 

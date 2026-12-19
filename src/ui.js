@@ -4885,8 +4885,18 @@ function heldAlbum (t) {
   }
   return { ...t, items }
 }
+// Queued entries are snapshots. Refresh can evict a song without replacing
+// the queue, so validate its keys against the current catalog before Resume.
+let heldMusicFrom = null
+const heldMusicKeys = new Set()
 function canResumeMusic () {
-  return !savedMusicView() || queue.every(e => heldBytes(e) > 0)
+  if (!savedMusicView() || !queue.length) return true
+  if (heldMusicFrom !== S.entries) {
+    heldMusicKeys.clear()
+    for (const e of S.entries) if (canQueue(e) && heldBytes(e)) heldMusicKeys.add(e.key)
+    heldMusicFrom = S.entries
+  }
+  return queue.every(e => heldMusicKeys.has(e.key))
 }
 function renderMusic (force) {
   const every = libraryTiles().filter(t => t.kind === 'album')
@@ -8690,7 +8700,7 @@ function renderArtistPage (box, name) {
   $('placeName').textContent = name || 'Artist'
   if (!albums.length) { box.replaceChildren(goneNote('artist')); return }
   const label = albums[0].artist || 'Unknown artist'
-  const pairs = albumTracksList(savedOnly ? albums.map(heldAlbum) : albums)
+  const pairs = (savedOnly ? albums.map(heldAlbum) : albums).flatMap(t => t.items.map(i => ({ t, i })))
   const list = pairs.map(p => p.i.e).filter(canQueue)
   const shown = artistAll ? pairs : pairs.slice(0, ARTIST_TRACKS)
   box.replaceChildren(h('div', { class: 'page wide' },
@@ -8781,8 +8791,7 @@ function entrySourcesTarget (e, t) {
 async function playOrCascade (e, t, btn, at, fromQueue = false) {
   if (!e) return
   if (!fromQueue) primeAudioGesture()
-  const held = Boolean(e.local || (e.size > 0 && e.cachedBytes >= e.size))
-  if (held) return play(e, at, fromQueue)
+  if (e.local || heldBytes(e) > 0) return play(e, at, fromQueue)
   const target = entrySourcesTarget(e, t)
   if (target && extCfg && extCfg.capabilities && extCfg.capabilities.ready) {
     return playExternalTitle(target, btn, fromQueue)

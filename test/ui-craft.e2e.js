@@ -243,6 +243,10 @@ async function withLibrary(results, run) {
   const server = createServer((req, res) => {
     const path = req.url.split('?')[0]
     res.setHeader('content-type', path === '/' ? 'text/html' : 'application/json')
+    if (path === '/v1/external/config')
+      return res.end(JSON.stringify({ capabilities: { ready: true } }))
+    if (path === '/v1/external/play')
+      return res.end(JSON.stringify({ mode: 'peartube', entry: results[0] }))
     res.end(
       path === '/'
         ? page
@@ -258,6 +262,77 @@ async function withLibrary(results, run) {
     await browser?.close()
     server.close()
   }
+}
+
+test('Saved here prefers a partly held version over the external resolver', async () => {
+  const results = ['remote', 'held'].map((key, i) => ({
+    key,
+    id: 'imdb:tt0133093',
+    title: 'Versions',
+    streamUrl: '/video/' + key,
+    size: i ? 1080 : 4096,
+    cachedBytes: i ? 50 : 0,
+    sha256: String(i).repeat(64)
+  }))
+  await withLibrary(results, async ({ send, evaluate, waitFor }, base) => {
+    await send('Page.navigate', { url: base + '#watch' })
+    await waitFor(`document.querySelector('#watchHero a')`, 'movie')
+    await evaluate(`$('watchSaved').click(); document.querySelector('#watchHero a').click()`)
+    await waitFor(`document.querySelector('#detailBody [data-play]')`, 'version')
+    await evaluate(`loadExternalConfig()`)
+    assert.equal(await evaluate('extCfg.capabilities.ready'), true)
+    await evaluate(`document.querySelector('#detailBody [data-play]').click()`)
+    await waitFor('playerEntry', 'video selection')
+    assert.equal(await evaluate('playerEntry.key'), 'held')
+  })
+})
+
+for (const evict of [false, true]) {
+  test(
+    evict
+      ? 'Album Play drops a queued track evicted on refresh'
+      : 'Artist Play follows album order, not song name',
+    async () => {
+      const results = ['Dawn', 'Beacon'].map((key, i) => ({
+        key,
+        title: 'Band - Album S01E0' + (i + 1),
+        music: { artist: 'Band', album: 'Album', title: key },
+        id: 'mb:album:s01e0' + (i + 1),
+        seriesKey: 'album',
+        season: 1,
+        episode: i + 1,
+        sha256: String(i).repeat(64),
+        size: 100,
+        cachedBytes: 50,
+        streamUrl: '/audio/' + key
+      }))
+      await withLibrary(results, async ({ send, evaluate, waitFor }, base) => {
+        await send('Page.navigate', { url: base + (evict ? '#listen' : '#listen/artists') })
+        const link = evict ? '#albums .album-open' : '#albums .artist-card'
+        await waitFor(`document.querySelector('${link}')`, 'Listen card')
+        await evaluate(`$('listenSaved').click(); document.querySelector('${link}').click()`)
+        const play = `document.querySelector('#detailBody .page-acts .primary')`
+        await waitFor(play, 'play button')
+        await evaluate(`${play}.click()`)
+        if (evict) {
+          assert.deepEqual(await evaluate('queue.map(e => e.key)'), ['Dawn', 'Beacon'])
+          await evaluate('musicAudio().pause()')
+          results[1].cachedBytes = 0
+          await evaluate('refresh()')
+          await waitFor(
+            `document.querySelectorAll('#detailBody [data-track]').length === 1`,
+            'eviction'
+          )
+          await evaluate(`${play}.click()`)
+        }
+        assert.deepEqual(
+          await evaluate('queue.map(e => e.key)'),
+          evict ? ['Dawn'] : ['Dawn', 'Beacon']
+        )
+        assert.equal(await evaluate('musicAudio().src'), base + 'audio/Dawn')
+      })
+    }
+  )
 }
 
 for (const show of [false, true]) {

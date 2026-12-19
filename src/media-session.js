@@ -446,11 +446,20 @@ export function createMediaSessionManager(opts = {}) {
     return { ok: true }
   }
 
-  async function abortAll(filterHex = null, { exceptHex = null } = {}) {
+  async function abortAll(
+    filterHex = null,
+    { exceptHex = null, exceptSlots, startBlock = 0, endBlock = Infinity } = {}
+  ) {
     const targets = []
     for (const session of [...sessions.values()]) {
-      if (exceptHex && session.hex === exceptHex) continue
+      if ((exceptHex && session.hex === exceptHex) || exceptSlots?.has(session.hex)) continue
       if (filterHex && session.hex !== filterHex) continue
+      if (
+        session.blob &&
+        (session.blob.blockOffset >= endBlock ||
+          session.blob.blockOffset + session.blob.blockLength <= startBlock)
+      )
+        continue
       targets.push(session.handle)
     }
     await Promise.allSettled(targets.map(async (h) => close(h)))

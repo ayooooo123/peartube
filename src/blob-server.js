@@ -169,11 +169,20 @@ export function createBlobRangeServer(store, opts = {}) {
       return `${protocol}://${linkHost}${portPart}/?key=${k}&blob=${b}&type=${t}${tok}`
     },
     // Clamps any open ByteStream and its download range shut immediately when Master wipes cached blocks.
-    abortStreams(filterHex = null, { exceptHex = null } = {}) {
+    abortStreams(
+      filterHex = null,
+      { exceptHex = null, exceptSlots, startBlock = 0, endBlock = Infinity } = {}
+    ) {
       const closing = []
       for (const rec of [...activeStreams]) {
-        if (exceptHex && rec.hex === exceptHex) continue
+        if ((exceptHex && rec.hex === exceptHex) || exceptSlots?.has(rec.hex)) continue
         if (filterHex && rec.hex !== filterHex) continue
+        if (
+          rec.blob &&
+          (rec.blob.blockOffset >= endBlock ||
+            rec.blob.blockOffset + rec.blob.blockLength <= startBlock)
+        )
+          continue
         closing.push(rec.abort())
       }
       return Promise.all(closing)
@@ -445,7 +454,7 @@ export function createBlobRangeServer(store, opts = {}) {
       return closeDone
     }
 
-    const streamRec = { hex, abort: () => cleanup(true) }
+    const streamRec = { hex, blob: info.blob, abort: () => cleanup(true) }
     activeStreams.add(streamRec)
     let served = 0
     advanceWindow()

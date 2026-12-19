@@ -465,20 +465,24 @@ export function createCatalog(ctx) {
     const key = `watch/${entry.blobs}:${entry.blob.blockOffset}`
     // Newest last; an opened link that nothing plays any more leaves once 32 are held. A reference to the file, so it
     // lands under the file's gate, as an announce does (src/node/blobs.js removeSavedMedia).
-    await ctx.blobs.withWatchGate(entry.blobs, () => {
-      // Only an admitted watch may acquire scopes or displace another ephemeral source.
-      if (parsed.sourceKey) {
-        ctx.net.joinEphemeralSource(parsed.sourceKey)
-        ctx.replication.registerKey(entry.blobs, `channel:${parsed.sourceKey}`)
-      }
-      ctx.replication.registerKey(entry.blobs, `watch:${entry.blobs}`)
-      ephemeralWatches.delete(key)
-      ephemeralWatches.set(key, {
-        entry,
-        source: parsed.sourceKey || 'direct',
-        sourceKind: 'watch'
-      })
-    })
+    await ctx.blobs.withWatchGate(
+      entry.blobs,
+      () => {
+        // Only an admitted watch may acquire scopes or displace another ephemeral source.
+        if (parsed.sourceKey) {
+          ctx.net.joinEphemeralSource(parsed.sourceKey)
+          ctx.replication.registerKey(entry.blobs, `channel:${parsed.sourceKey}`)
+        }
+        ctx.replication.registerKey(entry.blobs, `watch:${entry.blobs}`)
+        ephemeralWatches.delete(key)
+        ephemeralWatches.set(key, {
+          entry,
+          source: parsed.sourceKey || 'direct',
+          sourceKind: 'watch'
+        })
+      },
+      entry.blob
+    )
     for (const [k, item] of ephemeralWatches) {
       if (ephemeralWatches.size <= MAX_WATCHES) break
       if (k !== key && !ctx.blobs.blobCores.has(item.entry.blobs)) ephemeralWatches.delete(k)

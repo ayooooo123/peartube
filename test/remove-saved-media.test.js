@@ -14,7 +14,7 @@ import hypercoreCrypto from 'hypercore-crypto'
 import Hypercore from 'hypercore'
 import Hyperblobs from 'hyperblobs'
 import { createNode } from '../src/index.js'
-import { decodeOp } from '../src/protocol.js'
+import { decodeOp, formatWatchUri } from '../src/protocol.js'
 import { mnemonicToMasterSeed } from '../src/mnemonic.js'
 
 const FILM_BYTES = 3 * 512 * 1024
@@ -412,6 +412,102 @@ for (const cut of [true, false]) {
   })
 }
 
+test('Late slot watch survives unpin and restart until explicitly removed', async (t) => {
+  const storage = mkdtempSync(join(tmpdir(), 'pt-watch-'))
+  let node = await createNode({ storage, bootstrap: [], worklet: true })
+  const { b, links } = await twoNodes(t)
+  t.after(async () => {
+    await node.close()
+    rmSync(storage, { recursive: true, force: true })
+  })
+  const bytes = randomBytes(3 * 65536)
+  const film = await legacyFilm(node, 'imdb:tt0088763', bytes)
+  let core = await node.blobCore(film.blobs)
+  const copy = b.store.get({ key: core.key })
+  await copy.ready()
+  links.push(link(node, b))
+  await copy.download({ start: 0, end: 3 }).done()
+  links.pop()()
+  await node.removeSavedMedia({ include: [film.key] })
+  assert.equal(await core.count(0, 3), 0)
+  const uri = formatWatchUri({
+    id: 'imdb:tt7654444',
+    title: 'Cut',
+    blobs: film.blobs,
+    sha256: sha256(bytes.subarray(65536)),
+    blob: { blockOffset: 1, blockLength: 2, byteOffset: 65536, byteLength: 131072 }
+  })
+  const opened = await node.openUri(uri)
+  await node.pin(opened.entry.key, true)
+  links.push(link(node, b))
+  assert.ok(await until(async () => (await core.count(1, 3)) === 2, 8000))
+  links.pop()()
+  assert.equal(await core.count(0, 1), 0)
+  await node.removeSavedMedia({})
+  assert.equal(await core.count(1, 3), 2, 'the late watch did not inherit Film consent')
+  await node.close()
+  node = await createNode({ storage, bootstrap: [], worklet: true })
+  core = await node.blobCore(film.blobs)
+  await node.clearCache(null)
+  for (let i = 1; i < 3; i++)
+    assert.equal(
+      sha256(await core.get(i, { wait: false })),
+      sha256(bytes.subarray(i * 65536, (i + 1) * 65536))
+    )
+  const reopened = await node.openUri(uri)
+  await node.removeSavedMedia({ include: [film.key, reopened.entry.key] })
+  assert.equal(await core.count(0, 3), 0, 'fresh consent for all references removes the Cut')
+})
+
+test('Late slot clear leaves unrelated pinned playback readable', async (t) => {
+  const { a, b, links } = await twoNodes(t)
+  const film = await legacyFilm(a, 'imdb:tt0088763', randomBytes(3 * 65536))
+  const bytes = randomBytes(2 * 65536)
+  const other = await legacyFilm(a, 'imdb:tt0133093', bytes)
+  const core = await a.blobCore(film.blobs)
+  const copy = b.store.get({ key: core.key })
+  await copy.ready()
+  links.push(link(a, b))
+  await copy.download({ start: 0, end: 1 }).done()
+  await a.removeSavedMedia({ include: [film.key] })
+  await core.download({ start: 0, end: 1 }).done()
+  links.pop()()
+  await a.pin(other.key, true)
+  const { blobSpecEncoding, createMediaSessionManager } = await import('../src/media-session.js')
+  const media = createMediaSessionManager({
+    getStore: () => a.store.session(),
+    resolveBlob: a.resolveBlob
+  })
+  a.registerMediaSessions(media)
+  t.after(() => media.abortAll())
+  const { handle } = await media.open({
+    kind: 'p2p',
+    key: other.key,
+    blobs: other.blobs,
+    blobSpec: (await import('compact-encoding')).default.encode(blobSpecEncoding, other.blob),
+    purpose: 'play'
+  })
+  const got = []
+  const read = (offset) =>
+    media.readStream({ handle, offset, length: 65536 }, async (chunk) => {
+      got.push(chunk)
+    })
+  await read(0)
+  await a.clearCache(film.key)
+  assert.equal(await core.count(0, 3), 0)
+  links.push(link(a, b))
+  await core.download({ start: 0, end: 1 }).done()
+  links.pop()()
+  await a.clearCache(null)
+  assert.equal(await core.count(0, 3), 0)
+  await read(65536)
+  assert.equal(
+    sha256(Buffer.concat(got)),
+    sha256(bytes),
+    'same reader plays exact bytes across the clear'
+  )
+})
+
 test('Legacy recovery: partial replay obeys entry, global and automatic cleanup after restart', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'pt-replay-'))
   let node = await createNode({ storage: dir, bootstrap: [], worklet: true })
@@ -421,7 +517,8 @@ test('Legacy recovery: partial replay obeys entry, global and automatic cleanup 
     rmSync(dir, { recursive: true, force: true })
   })
   const kept = randomBytes(65536)
-  const film = await legacyFilm(node, 'imdb:tt0088763', randomBytes(3 * 65536))
+  const data = randomBytes(3 * 65536)
+  const film = await legacyFilm(node, 'imdb:tt0088763', data)
   const other = await legacyFilm(node, 'imdb:tt0133093', kept)
   const key = b4a.from(film.blobs, 'hex')
   const copy = b.store.get({ key })
@@ -438,8 +535,24 @@ test('Legacy recovery: partial replay obeys entry, global and automatic cleanup 
   core = await node.blobCore(film.blobs)
   await node.clearCache(other.key)
   assert.equal(await core.count(0, 3), 1)
+  const check = async (cache) => {
+    const { blobBytes, cachedBytes } = node.status()
+    const { summary } = await node.storageBreakdown()
+    assert.deepEqual(
+      [blobBytes, cachedBytes],
+      [65536, cache],
+      'status splits saved and replayed bytes'
+    )
+    assert.deepEqual(
+      [summary.ownedBytes, summary.cachedCatalogBytes],
+      [65536, cache],
+      'storage agrees with eviction'
+    )
+  }
+  await t.test('partial replay accounting before clear', () => check(65536))
   await node.clearCache(null)
   assert.equal(await core.count(0, 3), 0, 'clear after restart frees only the partial replay')
+  await t.test('partial replay accounting after clear', () => check(0))
   for (const entry of [true, false]) {
     links.push(link(node, b))
     await core.download({ start: 0, end: 1 }).done()
@@ -467,6 +580,12 @@ test('Legacy recovery: partial replay obeys entry, global and automatic cleanup 
   })
   await node.clearCache(null)
   assert.equal(await core.count(0, 1), 1, 'a later overlapping cut never inherited release consent')
+  links.push(link(node, b))
+  await core.download({ start: 1, end: 2 }).done()
+  links.pop()()
+  await node.clearCache(null)
+  assert.equal(await core.count(1, 3), 0, 'the remaining released portion is still cache')
+  assert.equal(sha256(await core.get(0, { wait: false })), sha256(data.subarray(0, 65536)))
 })
 
 test('Legacy recovery: a stopped offline pin cannot swallow its replacement', async (t) => {

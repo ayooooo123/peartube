@@ -244,7 +244,6 @@ function estimateKnownBytes(ctx, kind, keyHex, length) {
     if (ownedMeta) return { localBytes: ownedMeta.byteLength, signedBytes: ownedMeta.byteLength }
     const slot = ctx.blobs.blobSlots.find((s) => s.key === keyHex)
     if (slot?.core?.opened && slot.core.length > 0) {
-      ctx.blobs.ensureBlockCounter(slot.core)
       const blocks = ctx.blobs.localBlocks(slot.core)
       let localBytes = 0
       if (blocks >= slot.core.length) {
@@ -379,10 +378,14 @@ async function inspectCoreBuckets(
     await Promise.all(needCountProbe.slice(i, i + 16).map((rec) => probeCoreLocalBytes(ctx, rec)))
   }
 
+  await ctx.blobs.settleSlotCounts()
   let unavailableCount = 0
   let ownChannelBytes = 0
   for (const rec of records) {
-    const localBytes = rec.localBytes || 0
+    const replay =
+      rec.kind === 'owned' && rec.localBytes ? ctx.blobs.slotReplayBytes(rec.keyHex) : 0
+    const localBytes = (rec.localBytes || 0) - replay
+    if (replay) buckets.cachedCatalog.localBytes += replay
     const bucket = buckets[rec.kind]
     if (
       rec.kind === 'channelOrSystem' &&

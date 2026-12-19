@@ -69,14 +69,15 @@ export function createNodeRuntime(ctx) {
       // Display only: Hypercore has no public in-flight count, so read it off the documented `core.peers`.
       for (const p of c.peers) inflightBlocks += p.inflight || 0
     }
-    const cachedBytes = ctx.blobs.cachedTotalBytes()
+    const slotCache = ctx.blobs.slotCacheBytes()
+    const cachedBytes = ctx.blobs.cachedTotalBytes(slotCache)
     let ownedVideoBytes = 0
     for (const v of ctx.blobs.ownedBlobs.values()) ownedVideoBytes += v.byteLength
     const blobBytes =
-      ownedVideoBytes +
+      ownedVideoBytes -
+      slotCache +
       ctx.blobs.blobSlots.reduce((sum, s) => {
         if (s.core.length === 0 || s.core.byteLength === 0) return sum
-        ctx.blobs.ensureBlockCounter(s.core)
         const blocks = ctx.blobs.localBlocks(s.core)
         if (blocks <= 0) return sum
         return (

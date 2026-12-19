@@ -203,11 +203,13 @@ export async function createBlobs(ctx) {
       0
     )
   }
-  async function withWatchGate(hex, record) {
+  async function withWatchGate(hex, record, blob) {
     const opened = await withHexGateWithin(
       hex,
       REMOVE_GATE_WAIT_MS,
       () => {
+        if (slotSet.has(hex) && releasedSlots[hex]?.length)
+          updateReleasedSlot(hex, blob.blockOffset, blob.blockOffset + blob.blockLength, false)
         record()
         return true
       },
@@ -644,6 +646,7 @@ export async function createBlobs(ctx) {
   }
   // Persist first, then change memory: a failed write leaves both as they were.
   function commitPin(key, p) {
+    if (p) protectDiscoveredSpan(p.blobs, p.blob)
     const next = new Map(pins)
     if (p) next.set(key, p)
     else next.delete(key)
@@ -656,6 +659,8 @@ export async function createBlobs(ctx) {
     } else {
       pins.delete(key)
     }
+    if (prev) recountSlot(prev.blobs)
+    if (p && p.blobs !== prev?.blobs) recountSlot(p.blobs)
   }
   const PIN_CONCURRENCY = 3
   const PIN_PEER_WAIT_MS = 30_000
@@ -1039,7 +1044,7 @@ export async function createBlobs(ctx) {
       !ranges.every(
         (span) =>
           Array.isArray(span) &&
-          span.length === 2 &&
+          (span.length === 2 || (span.length === 3 && typeof span[2] === 'boolean')) &&
           Number.isSafeInteger(span[0]) &&
           Number.isSafeInteger(span[1]) &&
           span[0] >= 0 &&
@@ -1049,40 +1054,60 @@ export async function createBlobs(ctx) {
     )
       delete releasedSlots[key]
   }
+  function protectDiscoveredSpan(hex, blob) {
+    const ranges = releasedSlots[hex]
+    if (!ranges?.length || !slotSet.has(hex)) return
+    const start = blob.blockOffset,
+      end = start + blob.blockLength
+    if (!ranges.some(([a, b]) => a === start && b === end))
+      updateReleasedSlot(hex, start, end, false)
+  }
   function updateReleasedSlot(hex, start, end, release) {
     const prev = releasedSlots[hex] || []
-    const ranges = prev.filter(([a, b]) => a >= end || b <= start)
-    // Keep individual boundaries even when the physical free covered one union.
-    if (release)
+    let ranges
+    if (release) {
+      ranges = prev.filter(([a, b]) => a >= end || b <= start)
       for (const { blob } of release)
         ranges.push([blob.blockOffset, blob.blockOffset + blob.blockLength])
-    else if (ranges.length === prev.length) return
+    } else {
+      // Subtract a later reference at the sweep, not by dropping the whole film.
+      // Keep the original boundaries for deciding when that film is whole again.
+      end = Math.min(end, blobCores.get(hex).length)
+      if (
+        start >= end ||
+        !prev.some(([a, b, protectedSpan]) => !protectedSpan && a < end && start < b) ||
+        prev.some(([a, b, protectedSpan]) => protectedSpan && a <= start && end <= b)
+      )
+        return
+      ranges = [...prev, [start, end, true]]
+    }
     writeJsonState(slotPath, { ...releasedSlots, [hex]: ranges }, { mode: 0o600 })
     releasedSlots[hex] = ranges
+    recountSlot(hex)
   }
   const cacheCandidate = (hex) =>
     slotSet.has(hex)
       ? !kept.has(hex) && !!releasedSlots[hex]?.length
       : !isOwnedBlob(hex) && !isHeld(hex)
-  async function slotReplayBytes(hex, clear = false, blob = null) {
+  async function* slotReplayRanges(hex, blob = null) {
     const core = blobCores.get(hex)
+    if (!core?.length || kept.has(hex)) return
     // Count each interval once, and only when it belongs to a partial replay
     // but not to a complete film, a restored cut or a current pin.
     const edges = []
-    for (const [a, b] of releasedSlots[hex] || []) {
+    for (const [a, b, protectedSpan] of releasedSlots[hex] || []) {
       const present = await core.count(a, b)
       if (!present) continue
-      const held = Number(present === b - a)
+      const held = Number(protectedSpan || present === b - a)
       edges.push([a, 1 - held, held], [b, held - 1, -held])
     }
-    if (!edges.length) return 0
+    if (!edges.length) return
     for (const key of pinnedByBlob.get(hex) || []) {
       const { blockOffset: a, blockLength: n } = pins.get(key).blob
       edges.push([a, 0, 1], [a + n, 0, -1])
     }
     edges.sort((a, b) => a[0] - b[0])
-    let bytes = 0,
-      cursor = 0,
+    let cursor = 0,
       replay = 0,
       held = 0
     for (const [at, dReplay, dHeld] of edges) {
@@ -1094,19 +1119,58 @@ export async function createBlobs(ctx) {
       held += dHeld
       if (!eligible || start >= end) continue
       const blocks = await core.count(start, end)
-      if (!blocks) continue
-      if (clear) {
-        if (ctx.life.closing || queuedAnnounces.has(hex) || kept.has(hex) || pendingKeep.has(hex))
-          break
-        for (const key of pinnedByBlob.get(hex) || []) {
-          const { blockOffset: a, blockLength: n } = pins.get(key).blob
-          if (a < end && a + n > start) return bytes
-        }
-        await freeBlocks(core, hex, start, end)
-      }
-      bytes += Math.max(1, Math.round((blocks * core.byteLength) / core.length))
+      if (blocks) yield { start, end, blocks }
     }
-    return bytes
+  }
+  // Keep status synchronous while coalescing downloads during an in-flight recount.
+  // Eviction and storage inspection wait for the same public Hypercore counts.
+  const slotCounts = new Map()
+  function recountSlot(hex) {
+    if (!releasedSlots[hex]?.length || !slotSet.has(hex)) return
+    const core = blobCores.get(hex)
+    let state = slotCounts.get(hex)
+    if (!state) slotCounts.set(hex, (state = { bytes: 0 }))
+    state.dirty = true
+    if (state.pending) return state.pending
+    state.pending = (async () => {
+      try {
+        while (state.dirty && !ctx.life.closing) {
+          state.dirty = false
+          let blocks = 0
+          for await (const range of slotReplayRanges(hex)) blocks += range.blocks
+          if (!state.dirty)
+            state.bytes = blocks ? Math.round((blocks * core.byteLength) / core.length) : 0
+        }
+      } catch (err) {
+        if (!ctx.life.closing) logger.warn('slot count failed:', err?.message || err)
+      } finally {
+        state.pending = null
+      }
+    })()
+    return state.pending
+  }
+  const slotReplayBytes = (hex) => slotCounts.get(hex)?.bytes || 0
+  async function settleSlotCounts() {
+    for (const state of slotCounts.values()) if (state.pending) await state.pending
+  }
+  async function clearSlotReplay(hex, blob = null) {
+    const core = blobCores.get(hex)
+    // Synced channels may add entries without crossing the local announce gate.
+    for (const entry of await ctx.catalog.entriesOfBlob(hex)) protectDiscoveredSpan(hex, entry.blob)
+    let blocks = 0
+    for await (const { start, end, blocks: n } of slotReplayRanges(hex, blob)) {
+      await abortAllStreams(hex, { startBlock: start, endBlock: end })
+      if (ctx.life.closing || queuedAnnounces.has(hex) || kept.has(hex) || pendingKeep.has(hex))
+        break
+      for (const key of pinnedByBlob.get(hex) || []) {
+        const { blockOffset: a, blockLength: length } = pins.get(key).blob
+        if (a < end && a + length > start)
+          return Math.round((blocks * core.byteLength) / core.length)
+      }
+      await freeBlocks(core, hex, start, end)
+      blocks += n
+    }
+    return Math.round((blocks * core.byteLength) / core.length)
   }
 
   async function adoptOwned(op) {
@@ -1114,7 +1178,10 @@ export async function createBlobs(ctx) {
     const hex = op.blobs.toLowerCase()
     ctx.replication.registerKey(hex, `channel:${ctx.channel.primaryKey}`)
     if (op.wrappedKey) resolveVideoKey(op, ctx.channel.primaryKey)
-    return withHexGate(hex, () => adoptLocked(hex))
+    return withHexGate(hex, () => {
+      if (op.blob) protectDiscoveredSpan(hex, op.blob)
+      return adoptLocked(hex)
+    })
   }
 
   async function adoptLocked(hex) {
@@ -1348,6 +1415,7 @@ export async function createBlobs(ctx) {
       c.blocks++
       c.slices.clear()
       if (hex) {
+        recountSlot(hex)
         recordCached(hex, core.length, core.byteLength, c.blocks, c.slices)
         touchCached(hex)
         meter(hex, byteLength, from)
@@ -1981,7 +2049,7 @@ export async function createBlobs(ctx) {
       }
       if (maxTouchSeq && (lastTouchedSeq.get(hex) || 0) > maxTouchSeq) return 0
       if (checkActive && isBlobActive(hex)) return 0
-      if (slotSet.has(hex)) return slotReplayBytes(hex, true)
+      if (slotSet.has(hex)) return clearSlotReplay(hex)
       if (blobCores.has(hex)) {
         const openCore = blobCores.get(hex)
         blobCores.delete(hex)
@@ -2064,8 +2132,13 @@ export async function createBlobs(ctx) {
   // The one estimate the ceiling and `status()` share: open cores through their
   // block counter, closed ones through the ledger, both normalised by length
   // because Hypercore never shrinks `byteLength` when blocks are cleared.
-  function cachedTotalBytes() {
+  function slotCacheBytes() {
     let total = 0
+    for (const hex of slotSet) total += slotReplayBytes(hex)
+    return total
+  }
+  function cachedTotalBytes(slotCache = slotCacheBytes()) {
+    let total = slotCache
     for (const [k, c] of blobCores) {
       if (isOwnedBlob(k) || isHeld(k) || !c.opened || c.length <= 0 || c.byteLength <= 0) continue
       ensureBlockCounter(c, k)
@@ -2110,8 +2183,8 @@ export async function createBlobs(ctx) {
         logger.warn('blobs orphan adoption failed:', err?.message || err)
       })
       const budget = cacheMaxBytes
+      await settleSlotCounts()
       let total = cachedTotalBytes()
-      for (const hex of slotSet) if (cacheCandidate(hex)) total += await slotReplayBytes(hex)
       // The contribution is a promise to the user, but the filesystem has the final say: never fill the disk even
       // when the budget is larger (or unlimited), and give space back to downloads when they need it.
       const spare = cacheFloorBytes()
@@ -2228,7 +2301,7 @@ export async function createBlobs(ctx) {
       const entry = await ctx.catalog.findEntry(key)
       if (!entry?.blobs || !entry?.blob || !cacheCandidate(entry.blobs))
         return { clearedBytes: 0, reclaimedBytes: 0 }
-      await abortAllStreams(entry.blobs)
+      if (!slotSet.has(entry.blobs)) await abortAllStreams(entry.blobs)
       const tag = `${entry.blobs}:${entry.blob.blockOffset}`
       if (warmRanges.has(tag)) {
         for (const r of warmRanges.get(tag)) r.destroy()
@@ -2237,7 +2310,7 @@ export async function createBlobs(ctx) {
       }
       if (slotSet.has(entry.blobs)) {
         const clearedBytes = await withCacheGate(entry.blobs, () =>
-          slotReplayBytes(entry.blobs, true, entry.blob)
+          clearSlotReplay(entry.blobs, entry.blob)
         )
         return { clearedBytes, reclaimedBytes: 0 }
       }
@@ -2346,7 +2419,8 @@ export async function createBlobs(ctx) {
       }
       return { clearedBytes, reclaimedBytes }
     }
-    await abortAllStreams(null, { exceptHex: keepBlobsHex })
+    // Slot readers are checked against the exact cleared block ranges below.
+    await abortAllStreams(null, { exceptHex: keepBlobsHex, exceptSlots: slotSet })
     for (const [tag, ranges] of warmRanges) {
       if (keepBlobsHex && tag.startsWith(`${keepBlobsHex}:`)) continue
       for (const r of ranges) r.destroy()
@@ -2557,6 +2631,7 @@ export async function createBlobs(ctx) {
       await syncBlockCounter(s)
       counted = s
     }
+    await recountSlot(hex)
     if (counted && cachedBlobs.has(hex)) {
       const c = blockCounts.get(counted)
       recordCached(hex, counted.length, counted.byteLength, c.blocks, c.slices)
@@ -3181,7 +3256,10 @@ export async function createBlobs(ctx) {
     ctx.storage.store.watch(onCoreWake)
     ctx.undo.push(() => ctx.storage.store.unwatch(onCoreWake))
 
-    for (const s of blobSlots) ensureBlockCounter(s.core)
+    for (const s of blobSlots) {
+      await ensureBlockCounter(s.core, s.key).ready
+      await recountSlot(s.key)
+    }
     await hydrateCachedLru().catch((err) => {
       logger.warn('blobs boot LRU hydration failed:', err?.message || err)
     })
@@ -3519,6 +3597,9 @@ export async function createBlobs(ctx) {
     streamProgress: allStreamProgress,
     trackRead,
     cachedTotalBytes,
+    slotReplayBytes,
+    slotCacheBytes,
+    settleSlotCounts,
     get cacheMaxBytes() {
       return cacheMaxBytes
     },

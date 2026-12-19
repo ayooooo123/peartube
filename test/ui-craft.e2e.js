@@ -241,7 +241,7 @@ async function launchBrowser() {
   return { send, evaluate, waitFor, issues, close }
 }
 
-async function withLibrary(results, run, resolved = results[0], audio, entries) {
+async function withLibrary(results, run, resolved = results[0], audio, entries, sources = []) {
   const externalPlays = []
   const server = createServer((req, res) => {
     const path = req.url.split('?')[0]
@@ -259,6 +259,11 @@ async function withLibrary(results, run, resolved = results[0], audio, entries) 
       return res.end(audio.subarray(start, end + 1))
     }
     res.setHeader('content-type', path === '/' ? 'text/html' : 'application/json')
+    if (path === '/v1/entries/info' && sources.length) {
+      const key = new URL(req.url, 'http://localhost').searchParams.get('key')
+      const media = sources.find((source) => source.key === key)?.media
+      return res.end(JSON.stringify({ media }))
+    }
     if (path === '/v1/entries' && entries?.(res)) return
     if (path === '/v1/external/search')
       return res.end(
@@ -279,7 +284,7 @@ async function withLibrary(results, run, resolved = results[0], audio, entries) 
     res.end(
       path === '/'
         ? page
-        : JSON.stringify({ results, sources: [], jobs: [], plugins: [], settings: {} })
+        : JSON.stringify({ results, sources, jobs: [], plugins: [], settings: {} })
     )
   })
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
@@ -1365,6 +1370,77 @@ for (const savedOnly of [false, true]) {
       })
     })
   }
+}
+
+for (const saved of [false, true]) {
+  test(`Movie version attribution: Saved here ${saved}`, async () => {
+    const sources = ['Alpha', 'Beta'].map((alias, i) => ({
+      key: alias,
+      alias,
+      media: {
+        container: 'mkv',
+        subtitles: [],
+        video: [{ codec: i ? 'AV1' : 'HEVC' }],
+        audio: [{ codec: i ? 'AAC' : 'AC3' }]
+      }
+    }))
+    const results = sources.map(({ key }, i) => ({
+      id: 'imdb:tt0133093',
+      title: 'Versions',
+      key,
+      source: key,
+      sha256: String(i).repeat(64),
+      streamUrl: '/video/' + key,
+      magnetUrl: 'peartube://watch/' + key,
+      size: i ? 2000000 : 4000000,
+      cachedBytes: i ? 500000 : 0
+    }))
+    const chosen = saved ? 'Beta' : 'Alpha'
+    await withLibrary(
+      results,
+      async ({ send, evaluate, waitFor }, base) => {
+        await send('Page.navigate', { url: base + '#watch' })
+        await waitFor(`document.querySelector('#watchHero a')`, 'movie')
+        if (saved) await evaluate(`$('watchSaved').click()`)
+        await evaluate(`document.querySelector('#watchHero a').click()`)
+        await waitFor(`document.querySelector('#detailBody .prov-trigger')`, 'movie details')
+        const actions = `document.querySelector('#detailBody .page-acts')`
+        assert.equal(
+          await evaluate(`${actions}.querySelector('[data-download]').href`),
+          base + 'video/' + chosen + '?download=Versions'
+        )
+        await evaluate(`${actions}.querySelector('.dots').click()`)
+        const copy = `[...document.querySelectorAll('dialog[open] button')].find(b=>b.textContent==='Copy link')`
+        await waitFor(copy, 'copy action')
+        assert.equal(await evaluate(`(${copy}).title`), 'peartube://watch/' + chosen)
+        await evaluate(`closeOverlay('ui')`)
+        await evaluate(`readInfo('${chosen}', true)`)
+        await evaluate(`readInfo('${saved ? 'Alpha' : 'Beta'}', true)`)
+        const facts = await evaluate(
+          `document.querySelector('#detailBody .page-head .facts').textContent`
+        )
+        assert.match(facts, /2 versions/)
+        assert.match(facts, new RegExp('from ' + chosen))
+        const rows = `[...document.querySelectorAll('#detailBody .prov-row .pv')].map(el=>el.textContent)`
+        const [origin, availability, format] = await evaluate(rows)
+        assert.equal(origin, chosen + ' (followed channel)')
+        assert.match(availability, /of 2 saved/)
+        const bytes = await evaluate(`size(${saved ? 2000000 : 4000000})`)
+        assert.equal(format, (saved ? 'AV1 · AAC' : 'HEVC · AC3') + ' · ' + bytes)
+        assert.match(
+          await evaluate(`document.querySelector('#detailBody .prov-text').textContent`),
+          new RegExp('^' + chosen + '.*' + bytes + '$')
+        )
+        await evaluate(`${actions}.querySelector('[data-play]').click()`)
+        await waitFor('playerEntry', 'movie playback')
+        assert.equal(await evaluate('playerEntry.streamUrl'), '/video/' + chosen)
+      },
+      results[0],
+      null,
+      null,
+      sources
+    )
+  })
 }
 
 for (const scenario of ['regular', 'reload', 'back', 'eviction']) {

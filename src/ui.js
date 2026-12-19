@@ -8604,7 +8604,7 @@ async function readInfo (key, read) {
   }
   const pv = $('detailBody').querySelector('[data-prov]')
   const pt = pv && libraryTiles().find(x => x.key === pv.dataset.prov)
-  if (pt && pt.kind !== 'album' && pt.items.some(i => i.e.key === key)) paintProvenanceBlock(pv, pt)
+  if (pt && pv.dataset.entry === key) paintProvenanceBlock(pv, pt, e)
   queueLengthReady(key)
 }
 function pollInfo () {
@@ -8699,16 +8699,17 @@ function renderDetail (force = false) {
 }
 
 // ---- Calm Provenance Truth Line (Wave 1 #1): zero background probes; reads local metadata and already-cached infoData only.
-function provenanceData (t) {
+function provenanceData (t, selected) {
   const items = t.items || []
-  const totalBytes = items.reduce((sum, i) => sum + (i.e.size || 0), 0)
-  const sizeText = totalBytes ? size(totalBytes) : ''
-  const firstEntry = items[0] ? items[0].e : null
-  const from = firstEntry ? sourceName(firstEntry.source) : ''
+  // Albums describe the whole release. Video details describe the file
+  // behind Play, with availability still counted across the entire title.
+  const bytes = selected ? selected.size : items.reduce((sum, i) => sum + (i.e.size || 0), 0)
+  const sizeText = bytes ? size(bytes) : ''
+  const from = sourceName(selected ? selected.source : items[0]?.e.source)
   const ytAll = t.kind === 'album' && items.length > 0 && allYt(t)
   const ytMix = t.kind === 'album' && !ytAll && hasYt(t)
-  const scAll = items.length > 0 && items.every(i => isSc(i.e))
-  const allLocal = items.length > 0 && items.every(i => i.e.local)
+  const scAll = selected ? isSc(selected) : items.length > 0 && items.every(i => isSc(i.e))
+  const allLocal = selected ? selected.local : items.length > 0 && items.every(i => i.e.local)
   let summary = ''
   let originRow = ''
   if (ytAll) {
@@ -8721,6 +8722,11 @@ function provenanceData (t) {
     const ytCount = items.filter(i => isYt(i.e)).length
     summary = [t.saved + ' saved', ytCount + ' YouTube', sizeText].filter(Boolean).join(' · ')
     originRow = from ? from + ' · mixed with YouTube' : 'At Home · mixed with YouTube'
+  } else if (selected) {
+    const here = saved(selected)
+    const location = allLocal ? 'At Home' : here ? 'On device' : heldBytes(selected) > 0 ? 'Partly saved' : 'On the network'
+    summary = [from, location, sizeText].filter(Boolean).join(' · ')
+    originRow = from ? from + ' (followed channel)' : allLocal ? 'This relay (At Home)' : here ? 'Cached on this relay' : heldBytes(selected) > 0 ? 'This relay and peers' : 'Peer network'
   } else if (t.saved === items.length) {
     if (from) {
       summary = [from, 'On device', sizeText].filter(Boolean).join(' · ')
@@ -8751,8 +8757,8 @@ function provenanceData (t) {
   } else if (t.kind === 'album') {
     const common = commonQuality(t)
     formatRow = [common || 'Audio file', sizeText].filter(Boolean).join(' · ')
-  } else if (firstEntry) {
-    const cached = infoData.get(firstEntry.key)
+  } else if (selected) {
+    const cached = infoData.get(selected.key)
     const m = cached && cached.media
     const v = m && m.video && m.video[0]
     const a = m && m.audio && m.audio[0]
@@ -8768,8 +8774,8 @@ function provenanceData (t) {
     ]
   }
 }
-function paintProvenanceBlock (wrap, t) {
-  const data = provenanceData(t)
+function paintProvenanceBlock (wrap, t, selected) {
+  const data = provenanceData(t, selected)
   const label = wrap.querySelector('.prov-text')
   if (label) label.textContent = data.summary
   const panel = wrap.querySelector('.prov-panel')
@@ -8779,8 +8785,8 @@ function paintProvenanceBlock (wrap, t) {
       h('span', { class: 'pv' }, v))))
   }
 }
-function provenanceBlock (t) {
-  const data = provenanceData(t)
+function provenanceBlock (t, selected) {
+  const data = provenanceData(t, selected)
   const panel = h('div', { class: 'prov-panel', hidden: true },
     ...data.rows.map(([k, v]) => h('div', { class: 'prov-row' },
       h('span', { class: 'pk' }, k),
@@ -8795,7 +8801,7 @@ function provenanceBlock (t) {
       btn.setAttribute('aria-expanded', String(next))
     }
   }, h('span', { class: 'prov-text' }, data.summary), h('span', { class: 'prov-chev', 'aria-hidden': 'true' }, '▾'))
-  return h('div', { class: 'prov-wrap', 'data-prov': t.key }, btn, panel)
+  return h('div', { class: 'prov-wrap', 'data-prov': t.key, 'data-entry': selected?.key }, btn, panel)
 }
 // ---- An album: its cover stays in view beside the tracks, and what the album is sits above them. What it holds
 // is one line of facts; how it sounds and where it is sit under it, quieter.
@@ -8999,7 +9005,7 @@ function renderTitlePage (box, t) {
   const up = nextUp(candidates)
   const e = up.i.e
   prewarmEntry(e)
-  const from = sourceName(t.items[0].e.source)
+  const from = sourceName(e.source)
   const accessNote = e.locked ? 'Subscriber pass needed' : (e.private ? 'Subscribers only' : '')
   const srcTarget = entrySourcesTarget(e, t)
   const pageEl = h('div', { class: 'page title-page' + (t.imdb ? ' has-backdrop' : '') })
@@ -9029,7 +9035,7 @@ function renderTitlePage (box, t) {
       e.locked ? null : castButton(e),
       e.locked ? null : downloadBtn(e),
       moreMenu('More actions', [copyBtn('Copy link', e.magnetUrl), deleteBtn(e, false)])),
-    provenanceBlock(t),
+    provenanceBlock(t, e),
     h('div', { class: 'page-body' }, titleBody(candidates)))
   let simHost = null
   if ((t.kind === 'movie' || t.kind === 'show') && !(S.status && S.status.privateRouting)) {
